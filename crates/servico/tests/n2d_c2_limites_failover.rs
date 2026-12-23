@@ -5851,3 +5851,195 @@ async fn cotas_ativas_preenche_medido_em_e_libera_limitado_janela_desconhecida()
     assert!(m5.is_some_and(|t| t > t_err), "medido_5h_em={m5:?} <= {t_err}");
     assert!(ms.is_some_and(|t| t > t_err), "medido_semanal_em={ms:?} <= {t_err}");
 }
+
+/// Rotina no limite do Claude não troca para o Antigravity (`rotinas_suportadas = false`):
+/// conversas #104234/#104535/#104539/#104575 (21-22/12) nasceram no Antigravity pela troca
+/// cross-motor, com `primeiro_pedido.origem = "colega"`, e a trava de 422 nunca via a rotina.
+/// Com a conversa servindo uma rotina, a troca pula o agente sem rotina, grava a espera mesmo
+/// com `esperar_no_limite = 0` e avisa no sino.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotina_no_limite_do_claude_espera_e_nao_troca_para_antigravity() {
+    let amb = Ambiente::novo().await;
+    let comandos_no = amb
+        .registrar_no(
+            "no-rot",
+            "ana@exemplo.com",
+            &["adm@exemplo.com"],
+            move |nome, dados| match nome {
+                "sessao.abrir" => {
+                    if dados["agente"] == "antigravity" {
+                        json!({ "sessao": "s-rot-ag-1", "agente": "antigravity" })
+                    } else {
+                        json!({ "sessao": "s-rot-cl-1", "agente": "claude" })
+                    }
+                }
+                "sessao.definir" => json!({ "ok": true, "modelo": dados["modelo"] }),
+                "sessao.fechar" => json!({ "ok": true }),
+                "fila.soltar" => json!({ "ok": true, "resultado": { "liberados": 0 } }),
+                "sessao.enviar" => json!({ "ok": true, "situacao": "enviado" }),
+                _ => json!({ "ok": true }),
+            },
+        )
+        .await;
+
+    amb.inserir_conta_pronta(
+        "ct_rot_cl",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "claude",
+        "Claude Rotina",
+        "dono",
+        "no-rot",
+        "p-rot-cl",
+    )
+    .await;
+    amb.inserir_conta_pronta(
+        "ct_rot_agy",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "antigravity",
+        "AGY Rotina",
+        "dono",
+        "no-rot",
+        "p-rot-agy",
+    )
+    .await;
+
+    let pool = amb.srv.banco.pool_nucleo();
+    let agora = util::agora_unix();
+    // `esperar_no_limite = 0`: a conversa de rotina espera mesmo assim.
+    sqlx::query(
+        "INSERT INTO agentes_fila_config \
+         (pessoa, troca_automatica, retornar_a_primaria, esperar_no_limite, aviso_troca_versao, aviso_troca_aceito_em, etag, atualizado_em) \
+         VALUES ('ana@exemplo.com', 1, 0, 0, 'troca-1', ?1, 'etag-rot', ?1)",
+    )
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agentes_fila_itens (pessoa, conta_id, posicao, entra) VALUES \
+         ('ana@exemplo.com', 'ct_rot_cl', 1, 0), \
+         ('ana@exemplo.com', 'ct_rot_agy', 2, 0)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Só o antigravity livre na reserva (o caso real: Claude no limite).
+    let reserva_json = json!([
+        { "agente": "antigravity", "modelo": "gemini-4-neon", "esforco": "high" }
+    ]);
+    let r_ab = req(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes",
+        TOK_ANA,
+        Some(&json!({
+            "no": "no-rot",
+            "agente": "claude",
+            "conta_id": "ct_rot_cl",
+            "pasta": amb.pasta_trabalho,
+            "modo": { "classe": "sem_permissao" },
+            "modelo": "fable",
+            "reserva": reserva_json
+        })),
+    )
+    .await;
+    assert_eq!(r_ab.status, 200, "{}", r_ab.texto());
+
+    // A conversa da sessão recebeu um item de rotina (como a Caixa entrega a da agenda).
+    let agora_ms = agora.saturating_mul(1000);
+    let conv_id: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, estado, \
+         orquestrada, cwd, situacao, situacao_em, situacao_de, modelo_atual, ultima_atividade, \
+         criado_em, atualizado_em) \
+         VALUES ('ana@exemplo.com', 'claude', 's-rot-cl-1', 'Ronda de segurança', \
+         'so-infra/dev-infra', 'trabalho', 'ativa', 1, ?1, 'trabalhando', ?2, 'app', 'fable', ?2, ?2, ?2) RETURNING id",
+    )
+    .bind(&amb.pasta_trabalho)
+    .bind(agora_ms)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO itens (email, texto, area_trabalho, estado, conversa_id, origem, autoridade, \
+         criado_em, decidido_em, entregue_em) \
+         VALUES ('ana@exemplo.com', 'Rodar a ronda', 'trabalho', 'entregue', ?1, 'rotina', 'app', ?2, ?2, ?2)",
+    )
+    .bind(conv_id)
+    .bind(agora_ms)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    comandos_no.lock().unwrap().clear();
+    amb.emitir_evento(
+        "no-rot",
+        json!({
+            "nome": "limite",
+            "sessao": "s-rot-cl-1",
+            "dados": {
+                "perfil": "p-rot-cl",
+                "tipo": "limitado_5h",
+                "grupo_cota": "padrao",
+                "volta_em": agora + 7200,
+                "fonte": "erro_turno"
+            }
+        }),
+    )
+    .await;
+
+    let mut esperou = false;
+    for _ in 0..120 {
+        let espera: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM agenda_esperas_limite \
+              WHERE sessao_id = 's-rot-cl-1' AND estado = 'aguardando'",
+        )
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+        let avisou: Option<String> = sqlx::query_scalar(
+            "SELECT detalhe FROM avisos_central \
+              WHERE destinatario = 'ana@exemplo.com' AND chave_dedupe = 'rotina_espera_cota:s-rot-cl-1'",
+        )
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+        if espera.is_some() && avisou.is_some() {
+            let detalhe = avisou.unwrap_or_default();
+            assert!(
+                detalhe.contains("antigravity") && detalhe.contains("não roda rotina"),
+                "aviso sem a causa: {detalhe}"
+            );
+            esperou = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        esperou,
+        "rotina no limite devia esperar a cota e avisar: {:?}",
+        *comandos_no.lock().unwrap()
+    );
+
+    let log = comandos_no.lock().unwrap().clone();
+    assert!(
+        !log.iter()
+            .any(|c| c["nome"] == "sessao.abrir" && c["dados"]["agente"] == "antigravity"),
+        "rotina não pode abrir sessão no antigravity: {log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|c| c["nome"] == "sessao.fechar" && c["dados"]["sessao"] == "s-rot-cl-1"),
+        "a sessão da rotina fica parada esperando, não fecha: {log:?}"
+    );
+    let (agente, sessao): (String, Option<String>) =
+        sqlx::query_as("SELECT agente, sessao FROM conversas WHERE id = ?1")
+            .bind(conv_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(agente, "claude");
+    assert_eq!(sessao.as_deref(), Some("s-rot-cl-1"));
+}
