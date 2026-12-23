@@ -121,11 +121,15 @@ function renderModelos(v) {
       const nApl = num(ler(dados, 'aplicadas'));
       const nProp = num(ler(dados, 'propostas'));
       const nAa = num(ler(dados, 'modelos_aa_lidos', 'modelosAaLidos'));
+      const nVers = listaDe(dados, 'versoes_disponiveis', 'versoesDisponiveis').length;
+      const nNovosBm = listaDe(dados, 'modelos_novos_benchmarks', 'modelosNovosBenchmarks').length;
       const extraAa = nAa > 0 ? ` · ${nAa} modelos AA` : '';
+      const extraVer = nVers > 0 ? ` · ${nVers} nova${nVers === 1 ? '' : 's'} vers${nVers === 1 ? 'ão' : 'ões'} disponível${nVers === 1 ? '' : 'is'}` : '';
+      const extraBm = nNovosBm > 0 ? ` · ${nNovosBm} novo${nNovosBm === 1 ? '' : 's'} modelo${nNovosBm === 1 ? '' : 's'} nos benchmarks` : '';
       const resumoMud = nApl > 0
         ? `${nApl} troca${nApl === 1 ? '' : 's'} automática${nApl === 1 ? '' : 's'}${nProp > 0 ? ` · ${nProp} proposta${nProp === 1 ? '' : 's'}` : ''}`
         : (nProp > 0 ? `${nProp} proposta${nProp === 1 ? '' : 's'}` : (trocaAuto ? 'rankings já atualizados' : '0 propostas'));
-      avisar(`Benchmarks sincronizados (${nBoards} placares Kaggle · ${resumoMud}${extraAa}).`);
+      avisar(`Benchmarks sincronizados (${nBoards} placares Kaggle · ${resumoMud}${extraAa}${extraVer}${extraBm}).`);
     }));
   }
 
@@ -154,7 +158,30 @@ function renderModelos(v) {
     admin ? null : h('p.apoio', 'Só quem administra muda o perfil e os fixados.'),
   );
 
-  if (!bms.length) return h('div.n3b-corpo', topo, vazioN3b('Sem medições ainda', 'Cada especialidade ganha um ranking de modelos quando houver medição.'));
+  const versoesNovas = listaDe(v.equipe, 'versoesDisponiveis', 'versoes_disponiveis');
+  const blocoVersoes = versoesNovas.length
+    ? h('section.cartao.n3b-cartao.mod-versoes-novas', { 'aria-label': 'Novas versões disponíveis', 'data-versoes-novas': String(versoesNovas.length) },
+        h('div.n3b-barra',
+          h('strong', versoesNovas.length === 1 ? 'Nova versão disponível' : `${versoesNovas.length} novas versões disponíveis`),
+        ),
+        h('ul.mod-versoes-lista', versoesNovas.map((it) => {
+          const rot = txt(ler(it, 'rotulo', 'componente'));
+          const prov = txt(ler(it, 'provedor'));
+          const atual = txt(ler(it, 'versao_atual', 'versaoAtual'));
+          const disp = txt(ler(it, 'versao_disponivel', 'versaoDisponivel'));
+          const reqTab = ler(it, 'requer_tabela', 'requerTabela') === true;
+          const nota = reqTab
+            ? 'pode habilitar novos modelos · exige atualizar o binário no nó e liberar em dados/agentes.toml'
+            : 'já cabe na faixa atual · basta atualizar o binário no nó';
+          return h('li.mod-versao-item',
+            comSimbolo(prov, h('strong', T(rot))),
+            h('span', T(` ${disp} disponível (atual: ${atual}) — ${nota}.`)),
+          );
+        })),
+      )
+    : null;
+
+  if (!bms.length) return h('div.n3b-corpo', blocoVersoes, topo, vazioN3b('Sem medições ainda', 'Cada especialidade ganha um ranking de modelos quando houver medição.'));
 
   const campeoes = h('section.mod-campeoes-sec', { 'aria-label': 'Melhores modelos agora' },
     h('div.mod-campeoes-cab',
@@ -350,7 +377,7 @@ function renderModelos(v) {
       admin ? h('div.n3b-barra', botao('Fixar outro modelo', { classe: 'pequeno', icone: 'fixar', 'data-acao': 'fixar-outro-modelo' }, () => abrirFixarModelo(v, { esp, rotulo, ranking }))) : null,
     );
   });
-  return h('div.n3b-corpo', topo, campeoes, h('div.n3b-lista', cards));
+  return h('div.n3b-corpo', blocoVersoes, topo, campeoes, h('div.n3b-lista', cards));
 }
 
 // ---------- Trocas (W-47) ----------

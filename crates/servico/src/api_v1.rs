@@ -2088,7 +2088,10 @@ async fn sincronizar_modelos_equipe(
             &resumo,
             || async {
                 let _ = crate::modelos_descoberta::sincronizar_modelos_lyber(&srv, true).await;
-                let r = crate::benchmarks_sync::buscar_e_sincronizar_benchmarks(nucleo, &p, agora)
+                let (r, radar, novos_bm) =
+                    crate::benchmarks_sync::buscar_e_sincronizar_benchmarks_com_radar(
+                        &srv, nucleo, &p, agora, true,
+                    )
                     .await?;
                 crate::nucleo::ok_json(json!({
                     "ok": true,
@@ -2100,6 +2103,8 @@ async fn sincronizar_modelos_equipe(
                     "propostas": r.propostas,
                     "aplicadas": r.aplicadas,
                     "mudancas": r.mudancas,
+                    "versoes_disponiveis": radar.disponiveis,
+                    "modelos_novos_benchmarks": novos_bm,
                 }))
             },
         )

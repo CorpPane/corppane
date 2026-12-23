@@ -26,14 +26,19 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use nucleo_equipe::benchmarks::{MAX_LINHAS_KAGGLE, mapear_nome_kaggle};
 use nucleo_fundacao::cofre::EscopoCofre;
-use nucleo_fundacao::ssrf::{OpcoesPostHttp, ResolvedorSistema, requisitar_http_seguro_com};
+use nucleo_fundacao::ssrf::{
+    OpcoesBuscaHttp, OpcoesPostHttp, ResolvedorSistema, buscar_http_seguro_com,
+    requisitar_http_seguro_com,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::Row;
 use zeroize::Zeroizing;
 
 use crate::Srv;
+use crate::agentes_catalogo::CatalogoAgentes;
 use crate::agentes_contas::{emitir_aviso_dedup, escopo_cofre_chave, escopo_cofre_conta};
 use crate::api::ErroApi;
 use crate::config_sistema::{gravar_empresa_config_tx, ler_empresa_config, ler_empresa_config_tx};
@@ -42,16 +47,22 @@ use crate::util;
 
 pub const CHAVE_MODELOS_CONHECIDOS: &str = "modelos_conhecidos_v1_json";
 pub const CHAVE_MODELOS_LYBER: &str = "modelos_lyber_v1_json";
+pub const CHAVE_VERSOES_ADAPTADORES: &str = "versoes_adaptadores_v1_json";
 pub const URL_LYBER_MODELOS: &str = "https://api.lyber.ai/v1/models";
 
 const TTL_CACHE_LYBER: Duration = Duration::from_secs(15 * 60);
 const TTL_CACHE_LYBER_S: i64 = 15 * 60;
+const INTERVALO_CHECK_VERSOES_S: i64 = 6 * 3_600;
 const TIMEOUT_LYBER_MS: u64 = 8_000;
+const TIMEOUT_REGISTRO_MS: u64 = 8_000;
 const MAX_CORPO_LYBER_BYTES: usize = 512 * 1024;
+const MAX_CORPO_REGISTRO_BYTES: usize = 256 * 1024;
 const MAX_MODELOS_POR_PROVEDOR: usize = 256;
 const MAX_MODELOS_HISTORICO_PROVEDOR: usize = 512;
 const MAX_LEN_MODELO_ID: usize = 160;
 const JANELA_DEDUPE_MODELO_NOVO_S: i64 = 365 * 86_400;
+const JANELA_DEDUPE_VERSAO_NOVA_S: i64 = 30 * 86_400;
+const PROVEDOR_BENCHMARKS_KAGGLE: &str = "benchmarks_kaggle";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModeloLyber {
@@ -275,10 +286,21 @@ pub async fn registrar_modelos_provedor(
 
     for modelo_id in &novos {
         let chave_dedupe = chave_dedupe_modelo_novo(&prov, modelo_id);
-        let titulo = format!("Novo modelo detectado em {prov}: {modelo_id}");
-        let detalhe = format!(
-            "O modelo {modelo_id} foi detectado em {prov} e está disponível para seleção na equipe."
-        );
+        let (titulo, detalhe) = if prov == PROVEDOR_BENCHMARKS_KAGGLE {
+            (
+                format!("Novo modelo nos benchmarks: {modelo_id}"),
+                format!(
+                    "O modelo {modelo_id} apareceu nos placares do Kaggle Benchmarks e ainda não está mapeado no catálogo do CorpPane."
+                ),
+            )
+        } else {
+            (
+                format!("Novo modelo detectado em {prov}: {modelo_id}"),
+                format!(
+                    "O modelo {modelo_id} foi detectado em {prov} e está disponível para seleção na equipe."
+                ),
+            )
+        };
         for pessoa in &pessoas {
             emitir_aviso_dedup(
                 srv,
@@ -757,5 +779,892 @@ pub async fn listar_modelos_lyber_com_sync(
                 Ok(db)
             }
         }
+    }
+}
+
+// =========================================================================
+// Radar de novas versões de adaptadores/CLIs e novos modelos (ACP + Kaggle)
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AlvoVersaoAdaptador {
+    pub componente: String,
+    pub provedor: String,
+    pub rotulo: String,
+    pub fonte: String,
+    pub url_consulta: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versao_referencia: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versao_maxima_exclusiva: Option<String>,
+    #[serde(default)]
+    pub sempre_requer_tabela: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EstadoVersaoAdaptador {
+    pub componente: String,
+    pub provedor: String,
+    pub rotulo: String,
+    pub fonte: String,
+    pub versao_disponivel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versao_referencia: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub versao_maxima_exclusiva: Option<String>,
+    #[serde(default)]
+    pub requer_tabela: bool,
+    pub verificado_em: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ultima_avisada: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AtualizacaoDisponivel {
+    pub componente: String,
+    pub provedor: String,
+    pub rotulo: String,
+    pub fonte: String,
+    pub versao_atual: String,
+    pub versao_disponivel: String,
+    pub requer_tabela: bool,
+    pub verificado_em: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResumoRadarVersoes {
+    pub consultados: usize,
+    pub com_sucesso: usize,
+    pub novas_avisadas: Vec<AtualizacaoDisponivel>,
+    pub disponiveis: Vec<AtualizacaoDisponivel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemverSimples {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Option<String>,
+}
+
+fn parsear_semver(bruto: &str) -> Option<SemverSimples> {
+    let limpo = bruto.trim();
+    if limpo.is_empty() || limpo.len() > 64 || limpo.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return None;
+    }
+    let sem_v = limpo
+        .strip_prefix('v')
+        .or_else(|| limpo.strip_prefix('V'))
+        .unwrap_or(limpo);
+    let sem_build = sem_v.split('+').next().unwrap_or(sem_v);
+    let (core, pre) = match sem_build.split_once('-') {
+        Some((c, p)) => {
+            let p = p.trim();
+            (c, (!p.is_empty()).then(|| p.to_owned()))
+        }
+        None => (sem_build, None),
+    };
+    let mut partes = core.split('.');
+    let major = partes.next()?.parse::<u64>().ok()?;
+    let minor = partes.next()?.parse::<u64>().ok()?;
+    let patch = partes.next()?.parse::<u64>().ok()?;
+    if partes.next().is_some() {
+        return None;
+    }
+    Some(SemverSimples {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+fn comparar_pre(a: &str, b: &str) -> std::cmp::Ordering {
+    let pa: Vec<&str> = a.split('.').collect();
+    let pb: Vec<&str> = b.split('.').collect();
+    for (sa, sb) in pa.iter().zip(pb.iter()) {
+        let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+            (Ok(na), Ok(nb)) => na.cmp(&nb),
+            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+            (Err(_), Err(_)) => sa.cmp(sb),
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    pa.len().cmp(&pb.len())
+}
+
+fn comparar_semver(a: &SemverSimples, b: &SemverSimples) -> std::cmp::Ordering {
+    let core = (a.major, a.minor, a.patch).cmp(&(b.major, b.minor, b.patch));
+    if core != std::cmp::Ordering::Equal {
+        return core;
+    }
+    match (&a.pre, &b.pre) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(pa), Some(pb)) => comparar_pre(pa, pb),
+    }
+}
+
+/// Retorna `true` se `candidata` for estritamente mais nova que `referencia`.
+/// Quando a referência é estável, ignora pré-lançamentos (`-alpha`, `-beta`, `-rc`) para evitar ruído.
+pub fn versao_eh_mais_nova(candidata: &str, referencia: &str) -> bool {
+    let (Some(cand), Some(ref_v)) = (parsear_semver(candidata), parsear_semver(referencia)) else {
+        return false;
+    };
+    if ref_v.pre.is_none() && cand.pre.is_some() {
+        return false;
+    }
+    comparar_semver(&cand, &ref_v) == std::cmp::Ordering::Greater
+}
+
+/// Retorna `true` se `candidata` atingir ou ultrapassar `limite_exclusivo` (`dados/agentes.toml`).
+pub fn versao_atinge_ou_passa(candidata: &str, limite_exclusivo: &str) -> bool {
+    let (Some(cand), Some(lim)) = (parsear_semver(candidata), parsear_semver(limite_exclusivo))
+    else {
+        return false;
+    };
+    (cand.major, cand.minor, cand.patch) >= (lim.major, lim.minor, lim.patch)
+}
+
+fn chave_dedupe_versao_nova(componente: &str, versao: &str) -> String {
+    let direta = format!("versao_nova:{componente}:{versao}");
+    if direta.len() <= 128 {
+        return direta;
+    }
+    let h = util::sha256_hex(direta.as_bytes());
+    let mut out = format!("versao_nova:{componente}:");
+    let rest = 128usize.saturating_sub(out.len());
+    out.push_str(&h[..rest.min(h.len())]);
+    out
+}
+
+/// Monta a lista de adaptadores/CLIs verificáveis em registros oficiais públicos (npm / GitHub)
+/// a partir de `dados/agentes.toml`. Se `provedores_ativos` for `Some` e não vazio, filtra aos
+/// provedores com conta ativa (mantendo `claude` sempre monitorado).
+pub fn alvos_versoes_do_catalogo(
+    provedores_ativos: Option<&HashSet<String>>,
+) -> Vec<AlvoVersaoAdaptador> {
+    let cat = CatalogoAgentes::global();
+    let incluir = |prov: &str| -> bool {
+        match provedores_ativos {
+            Some(set) if !set.is_empty() => prov == "claude" || set.contains(prov),
+            _ => true,
+        }
+    };
+    let mut alvos = Vec::new();
+
+    if incluir("claude")
+        && let Some(cl) = cat.entrada("claude")
+        && cl.desligada.is_none()
+    {
+        if let Some(pkg) = cl.pacote_npm() {
+            alvos.push(AlvoVersaoAdaptador {
+                componente: "claude-agent-acp".to_owned(),
+                provedor: "claude".to_owned(),
+                rotulo: "Adaptador Claude (claude-agent-acp)".to_owned(),
+                fonte: format!("npm:{pkg}"),
+                url_consulta: format!("https://registry.npmjs.org/{pkg}/latest"),
+                versao_referencia: cl.versao_referencia_adaptador().map(str::to_owned),
+                versao_maxima_exclusiva: (!cl.versao_maxima_exclusiva.trim().is_empty())
+                    .then(|| cl.versao_maxima_exclusiva.trim().to_owned()),
+                sempre_requer_tabela: false,
+            });
+        }
+        if let Some(rev_ver) = cl.versao_referencia_revisor() {
+            alvos.push(AlvoVersaoAdaptador {
+                componente: "claude-code".to_owned(),
+                provedor: "claude".to_owned(),
+                rotulo: "CLI Claude Code".to_owned(),
+                fonte: "npm:@anthropic-ai/claude-code".to_owned(),
+                url_consulta: "https://registry.npmjs.org/@anthropic-ai/claude-code/latest"
+                    .to_owned(),
+                versao_referencia: Some(rev_ver.to_owned()),
+                versao_maxima_exclusiva: None,
+                sempre_requer_tabela: true,
+            });
+        }
+    }
+
+    if incluir("opencode")
+        && let Some(oc) = cat.entrada("opencode")
+        && oc.desligada.is_none()
+    {
+        alvos.push(AlvoVersaoAdaptador {
+            componente: "opencode".to_owned(),
+            provedor: "opencode".to_owned(),
+            rotulo: "OpenCode".to_owned(),
+            fonte: "github:anomalyco/opencode".to_owned(),
+            url_consulta: "https://api.github.com/repos/anomalyco/opencode/releases/latest"
+                .to_owned(),
+            versao_referencia: oc.versao_referencia_adaptador().map(str::to_owned),
+            versao_maxima_exclusiva: (!oc.versao_maxima_exclusiva.trim().is_empty())
+                .then(|| oc.versao_maxima_exclusiva.trim().to_owned()),
+            sempre_requer_tabela: false,
+        });
+    }
+
+    if incluir("codex")
+        && let Some(cx) = cat.entrada("codex")
+        && cx.desligada.is_none()
+        && let Some(pkg) = cx.pacote_npm()
+    {
+        alvos.push(AlvoVersaoAdaptador {
+            componente: "codex-acp".to_owned(),
+            provedor: "codex".to_owned(),
+            rotulo: "Adaptador Codex (codex-acp)".to_owned(),
+            fonte: format!("npm:{pkg}"),
+            url_consulta: format!("https://registry.npmjs.org/{pkg}/latest"),
+            versao_referencia: cx.versao_referencia_adaptador().map(str::to_owned),
+            versao_maxima_exclusiva: (!cx.versao_maxima_exclusiva.trim().is_empty())
+                .then(|| cx.versao_maxima_exclusiva.trim().to_owned()),
+            sempre_requer_tabela: false,
+        });
+    }
+
+    if incluir("gemini")
+        && let Some(gm) = cat.entrada("gemini")
+        && gm.desligada.is_none()
+        && let Some(pkg) = gm.pacote_npm()
+    {
+        alvos.push(AlvoVersaoAdaptador {
+            componente: "gemini-cli".to_owned(),
+            provedor: "gemini".to_owned(),
+            rotulo: "Gemini CLI".to_owned(),
+            fonte: format!("npm:{pkg}"),
+            url_consulta: format!("https://registry.npmjs.org/{pkg}/latest"),
+            versao_referencia: gm.versao_referencia_adaptador().map(str::to_owned),
+            versao_maxima_exclusiva: (!gm.versao_maxima_exclusiva.trim().is_empty())
+                .then(|| gm.versao_maxima_exclusiva.trim().to_owned()),
+            sempre_requer_tabela: false,
+        });
+    }
+
+    if incluir("deepseek")
+        && let Some(ds) = cat.entrada("deepseek")
+        && ds.desligada.is_none()
+        && let Some(pkg) = ds.pacote_npm()
+    {
+        // `dsh` anuncia `0.0.1` no ACP independente da versão do pacote npm (`0.3.0-rc.4`),
+        // por isso usa linha de base própria na primeira consulta (`versao_referencia = None`).
+        alvos.push(AlvoVersaoAdaptador {
+            componente: "dsh".to_owned(),
+            provedor: "deepseek".to_owned(),
+            rotulo: "DeepSeek Harness (dsh)".to_owned(),
+            fonte: format!("npm:{pkg}"),
+            url_consulta: format!("https://registry.npmjs.org/{pkg}/latest"),
+            versao_referencia: None,
+            versao_maxima_exclusiva: None,
+            sempre_requer_tabela: false,
+        });
+    }
+
+    alvos
+}
+
+/// Extrai uma versão semver limpa do JSON oficial retornado pelo npm ou GitHub Releases.
+pub fn extrair_versao_de_payload(fonte: &str, payload: &Value) -> Option<String> {
+    let bruto = if fonte.starts_with("github:") {
+        if payload
+            .get("draft")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || payload
+                .get("prerelease")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            return None;
+        }
+        payload.get("tag_name").and_then(Value::as_str)?
+    } else {
+        payload
+            .get("version")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                payload
+                    .get("dist-tags")
+                    .and_then(|d| d.get("latest"))
+                    .and_then(Value::as_str)
+            })?
+    };
+    let limpo = bruto
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| bruto.trim().strip_prefix('V'))
+        .unwrap_or(bruto.trim());
+    parsear_semver(limpo)?;
+    Some(limpo.to_owned())
+}
+
+async fn fetch_json_registro_https(url: String) -> Result<Value, String> {
+    if !url.starts_with("https://") {
+        return Err("URL de registro deve usar HTTPS.".to_owned());
+    }
+    let opc = OpcoesBuscaHttp {
+        max_redirects: 3,
+        max_bytes: MAX_CORPO_REGISTRO_BYTES,
+        timeout_ms: TIMEOUT_REGISTRO_MS,
+        accept: "application/json".to_owned(),
+        user_agent: "CorpPane-Radar/1.0".to_owned(),
+    };
+    let conector = ConectorTlsPinado::sistema();
+    let resp = buscar_http_seguro_com(&url, &opc, &ResolvedorSistema, &conector)
+        .await
+        .map_err(|e| format!("falha ao consultar {url}: {}", e.mensagem))?;
+    serde_json::from_slice::<Value>(&resp.corpo)
+        .map_err(|e| format!("JSON inválido de {url}: {e}"))
+}
+
+async fn provedores_com_conta_vigente(srv: &Srv) -> HashSet<String> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT provedor FROM agentes_contas WHERE ciclo = 'vigente'",
+    )
+    .fetch_all(srv.banco.pool_nucleo())
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .filter_map(|p| limpar_provedor(&p))
+    .collect()
+}
+
+fn montar_atualizacoes_disponiveis(
+    mapa: &BTreeMap<String, EstadoVersaoAdaptador>,
+    alvos_vivos: &[AlvoVersaoAdaptador],
+) -> Vec<AtualizacaoDisponivel> {
+    let mut por_comp: HashMap<&str, &AlvoVersaoAdaptador> = HashMap::new();
+    for a in alvos_vivos {
+        por_comp.insert(a.componente.as_str(), a);
+    }
+    let mut out = Vec::new();
+    for est in mapa.values() {
+        let alvo_vivo = por_comp.get(est.componente.as_str()).copied();
+        let ref_atual = alvo_vivo
+            .and_then(|a| a.versao_referencia.as_deref())
+            .or(est.versao_referencia.as_deref());
+        let Some(ref_ver) = ref_atual else {
+            continue;
+        };
+        if !versao_eh_mais_nova(&est.versao_disponivel, ref_ver) {
+            continue;
+        }
+        let max_excl = alvo_vivo
+            .and_then(|a| a.versao_maxima_exclusiva.as_deref())
+            .or(est.versao_maxima_exclusiva.as_deref());
+        let requer_tabela = alvo_vivo.is_some_and(|a| a.sempre_requer_tabela)
+            || est.componente == "claude-code"
+            || max_excl.is_some_and(|lim| versao_atinge_ou_passa(&est.versao_disponivel, lim));
+        out.push(AtualizacaoDisponivel {
+            componente: est.componente.clone(),
+            provedor: est.provedor.clone(),
+            rotulo: est.rotulo.clone(),
+            fonte: est.fonte.clone(),
+            versao_atual: ref_ver.to_owned(),
+            versao_disponivel: est.versao_disponivel.clone(),
+            requer_tabela,
+            verificado_em: est.verificado_em,
+        });
+    }
+    out.sort_by(|a, b| a.componente.cmp(&b.componente));
+    out
+}
+
+/// Lê as atualizações disponíveis já descobertas em `empresa_config` (zero rede),
+/// filtrando em tempo real contra o `dados/agentes.toml` compilado no servidor.
+pub async fn listar_versoes_disponiveis_cache(srv: &Srv) -> Vec<AtualizacaoDisponivel> {
+    let Ok(Some(bruto)) = ler_empresa_config(srv, CHAVE_VERSOES_ADAPTADORES).await else {
+        return Vec::new();
+    };
+    let mapa: BTreeMap<String, EstadoVersaoAdaptador> =
+        serde_json::from_str(&bruto).unwrap_or_default();
+    if mapa.is_empty() {
+        return Vec::new();
+    }
+    let ativos = provedores_com_conta_vigente(srv).await;
+    let alvos = alvos_versoes_do_catalogo(Some(&ativos));
+    let comps_ativos: HashSet<&str> = alvos.iter().map(|a| a.componente.as_str()).collect();
+    let filtrado: BTreeMap<String, EstadoVersaoAdaptador> = mapa
+        .into_iter()
+        .filter(|(k, _)| comps_ativos.contains(k.as_str()))
+        .collect();
+    montar_atualizacoes_disponiveis(&filtrado, &alvos)
+}
+
+/// Retorna `true` se o radar de versões ainda não rodou recentemente (mais de 6 h ou vazio).
+pub async fn precisa_verificar_versoes(srv: &Srv) -> bool {
+    let Ok(Some(bruto)) = ler_empresa_config(srv, CHAVE_VERSOES_ADAPTADORES).await else {
+        return true;
+    };
+    let mapa: BTreeMap<String, EstadoVersaoAdaptador> =
+        serde_json::from_str(&bruto).unwrap_or_default();
+    let ativos = provedores_com_conta_vigente(srv).await;
+    let alvos = alvos_versoes_do_catalogo(Some(&ativos));
+    if alvos.is_empty() {
+        return false;
+    }
+    let agora = util::agora_unix();
+    alvos.iter().any(|a| {
+        mapa.get(&a.componente)
+            .is_none_or(|e| agora.saturating_sub(e.verificado_em) >= INTERVALO_CHECK_VERSOES_S)
+    })
+}
+
+/// Verifica novas versões disponíveis dos adaptadores/CLIs usando um fetcher injetável.
+/// Emite aviso deduplicado em `avisos_central` quando uma versão mais nova que a suportada
+/// é descoberta pela primeira vez.
+pub async fn verificar_versoes_adaptadores_com_fetcher<F, Fut>(
+    srv: &Srv,
+    forcar: bool,
+    alvos_custom: Option<Vec<AlvoVersaoAdaptador>>,
+    fetcher: F,
+) -> Result<ResumoRadarVersoes, ErroApi>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<Value, String>>,
+{
+    let alvos = match alvos_custom {
+        Some(a) => a,
+        None => {
+            let ativos = provedores_com_conta_vigente(srv).await;
+            alvos_versoes_do_catalogo(Some(&ativos))
+        }
+    };
+    if alvos.is_empty() {
+        return Ok(ResumoRadarVersoes::default());
+    }
+
+    let agora = util::agora_unix();
+    let existente_bruto = ler_empresa_config(srv, CHAVE_VERSOES_ADAPTADORES)
+        .await
+        .ok()
+        .flatten();
+    let mapa_atual: BTreeMap<String, EstadoVersaoAdaptador> = existente_bruto
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+
+    if !forcar {
+        let todos_frescos = alvos.iter().all(|a| {
+            mapa_atual
+                .get(&a.componente)
+                .is_some_and(|e| agora.saturating_sub(e.verificado_em) < INTERVALO_CHECK_VERSOES_S)
+        });
+        if todos_frescos {
+            return Ok(ResumoRadarVersoes {
+                consultados: 0,
+                com_sucesso: 0,
+                novas_avisadas: Vec::new(),
+                disponiveis: montar_atualizacoes_disponiveis(&mapa_atual, &alvos),
+            });
+        }
+    }
+
+    let mut respostas: Vec<(&AlvoVersaoAdaptador, String)> = Vec::new();
+    for alvo in &alvos {
+        match fetcher(alvo.url_consulta.clone()).await {
+            Ok(payload) => {
+                if let Some(ver) = extrair_versao_de_payload(&alvo.fonte, &payload) {
+                    respostas.push((alvo, ver));
+                }
+            }
+            Err(msg) => {
+                util::registrar(&format!(
+                    "radar-versoes: falha ao consultar {} ({msg})",
+                    alvo.componente
+                ));
+            }
+        }
+    }
+
+    let com_sucesso = respostas.len();
+    if respostas.is_empty() {
+        return Ok(ResumoRadarVersoes {
+            consultados: alvos.len(),
+            com_sucesso: 0,
+            novas_avisadas: Vec::new(),
+            disponiveis: montar_atualizacoes_disponiveis(&mapa_atual, &alvos),
+        });
+    }
+
+    let (novas_avisadas, disponiveis) = {
+        let _guard = trava_escrita_modelos().lock().await;
+        let pool = srv.banco.pool_nucleo();
+        let mut tx = pool
+            .begin()
+            .await
+            .map_err(|e| ErroApi::interno(&format!("iniciar tx radar versoes: {e}")))?;
+
+        let bruto = ler_empresa_config_tx(&mut tx, CHAVE_VERSOES_ADAPTADORES).await?;
+        let mut mapa: BTreeMap<String, EstadoVersaoAdaptador> = bruto
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+
+        let mut novas = Vec::new();
+        for (alvo, ver_disp) in &respostas {
+            let prev = mapa.get(&alvo.componente).cloned();
+            let (ref_efetiva, eh_baseline) = match alvo.versao_referencia.as_deref() {
+                Some(r) => (r.to_owned(), false),
+                None => match prev.as_ref().and_then(|p| p.versao_referencia.clone()) {
+                    Some(r) => (r, false),
+                    None => (ver_disp.clone(), true),
+                },
+            };
+
+            let tem_nova = !eh_baseline && versao_eh_mais_nova(ver_disp, &ref_efetiva);
+            let requer_tabela = alvo.sempre_requer_tabela
+                || alvo
+                    .versao_maxima_exclusiva
+                    .as_deref()
+                    .is_some_and(|lim| versao_atinge_ou_passa(ver_disp, lim));
+
+            let mut ultima_avisada = prev.as_ref().and_then(|p| p.ultima_avisada.clone());
+            if tem_nova && ultima_avisada.as_deref() != Some(ver_disp.as_str()) {
+                ultima_avisada = Some(ver_disp.clone());
+                novas.push(AtualizacaoDisponivel {
+                    componente: alvo.componente.clone(),
+                    provedor: alvo.provedor.clone(),
+                    rotulo: alvo.rotulo.clone(),
+                    fonte: alvo.fonte.clone(),
+                    versao_atual: ref_efetiva.clone(),
+                    versao_disponivel: ver_disp.clone(),
+                    requer_tabela,
+                    verificado_em: agora,
+                });
+            }
+
+            mapa.insert(
+                alvo.componente.clone(),
+                EstadoVersaoAdaptador {
+                    componente: alvo.componente.clone(),
+                    provedor: alvo.provedor.clone(),
+                    rotulo: alvo.rotulo.clone(),
+                    fonte: alvo.fonte.clone(),
+                    versao_disponivel: ver_disp.clone(),
+                    versao_referencia: Some(ref_efetiva),
+                    versao_maxima_exclusiva: alvo.versao_maxima_exclusiva.clone(),
+                    requer_tabela,
+                    verificado_em: agora,
+                    ultima_avisada,
+                },
+            );
+        }
+
+        let json_str = serde_json::to_string(&mapa)
+            .map_err(|e| ErroApi::interno(&format!("serializar radar versoes: {e}")))?;
+        gravar_empresa_config_tx(&mut tx, CHAVE_VERSOES_ADAPTADORES, &json_str).await?;
+        tx.commit()
+            .await
+            .map_err(|e| ErroApi::interno(&format!("commit radar versoes: {e}")))?;
+
+        let disp = montar_atualizacoes_disponiveis(&mapa, &alvos);
+        (novas, disp)
+    };
+
+    if !novas_avisadas.is_empty() {
+        let pessoas: Vec<String> = sqlx::query_scalar(
+            "SELECT pessoa FROM auth_contas \
+              WHERE estado = 'ativa' AND escopo_acesso = 'completo' \
+              ORDER BY pessoa ASC",
+        )
+        .fetch_all(srv.banco.pool_nucleo())
+        .await
+        .map_err(|e| ErroApi::interno(&format!("listar pessoas para aviso de versao: {e}")))?;
+
+        for item in &novas_avisadas {
+            let chave_dedupe = chave_dedupe_versao_nova(&item.componente, &item.versao_disponivel);
+            let titulo = format!(
+                "Nova versão disponível: {} {} (atual: {})",
+                item.rotulo, item.versao_disponivel, item.versao_atual
+            );
+            let detalhe = if item.requer_tabela {
+                format!(
+                    "{} publicou a versão {} (suportada hoje no CorpPane: {}). Pode habilitar novos modelos; exige atualizar o binário no nó e liberar a versão em dados/agentes.toml.",
+                    item.fonte, item.versao_disponivel, item.versao_atual
+                )
+            } else {
+                format!(
+                    "{} publicou a versão {} (suportada hoje no CorpPane: {}). Já cabe na faixa atual de dados/agentes.toml; basta atualizar o binário no nó.",
+                    item.fonte, item.versao_disponivel, item.versao_atual
+                )
+            };
+            for pessoa in &pessoas {
+                emitir_aviso_dedup(
+                    srv,
+                    pessoa,
+                    "sistema",
+                    &item.provedor,
+                    &chave_dedupe,
+                    "info",
+                    &titulo,
+                    &detalhe,
+                    "/equipe/modelos",
+                    JANELA_DEDUPE_VERSAO_NOVA_S,
+                )
+                .await;
+            }
+        }
+    }
+
+    Ok(ResumoRadarVersoes {
+        consultados: alvos.len(),
+        com_sucesso,
+        novas_avisadas,
+        disponiveis,
+    })
+}
+
+/// Consulta os registros oficiais (npm / GitHub) e notifica em `Por ti › Avisos` quando há
+/// nova versão de adaptador ou CLI disponível.
+pub async fn verificar_versoes_adaptadores(
+    srv: &Srv,
+    forcar: bool,
+) -> Result<ResumoRadarVersoes, ErroApi> {
+    verificar_versoes_adaptadores_com_fetcher(srv, forcar, None, fetch_json_registro_https).await
+}
+
+/// Extrai IDs de modelos a partir do `opcoes_json` medido via ACP numa conta conectada.
+pub fn extrair_modelos_de_opcoes_json(opcoes: &Value) -> Vec<String> {
+    let Some(arr) = opcoes.get("modelos").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut brutos = Vec::new();
+    for m in arr {
+        let id_opt = m
+            .as_str()
+            .or_else(|| {
+                m.get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                m.get("modelo")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                m.get("nome")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            });
+        if let Some(s) = id_opt {
+            brutos.push(s.to_owned());
+        }
+    }
+    normalizar_lista_modelos_ids(&brutos)
+}
+
+/// Varre os `opcoes_json` medidos nas contas vigentes (`agentes_contas_perfis`) e registra os
+/// modelos descobertos por provedor (baseline na primeira vez; aviso em modelos genuinamente novos).
+pub async fn sincronizar_modelos_das_contas_medidas(srv: &Srv) -> Result<usize, ErroApi> {
+    let linhas: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.provedor, p.opcoes_json \
+           FROM agentes_contas_perfis p \
+           JOIN agentes_contas c ON c.conta_id = p.conta_id \
+          WHERE c.ciclo = 'vigente' \
+            AND p.opcoes_json IS NOT NULL \
+            AND length(p.opcoes_json) > 2",
+    )
+    .fetch_all(srv.banco.pool_nucleo())
+    .await
+    .map_err(|e| ErroApi::interno(&format!("ler opcoes_json das contas: {e}")))?;
+
+    let mut por_prov: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (prov, raw) in linhas {
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let ids = extrair_modelos_de_opcoes_json(&val);
+        if !ids.is_empty() {
+            por_prov.entry(prov).or_default().extend(ids);
+        }
+    }
+
+    let mut total_novos = 0usize;
+    for (prov, ids) in por_prov {
+        let novos = registrar_modelos_provedor(srv, &prov, &ids).await?;
+        total_novos = total_novos.saturating_add(novos.len());
+    }
+    Ok(total_novos)
+}
+
+fn eh_familia_monitorada_benchmark(texto_lower: &str) -> bool {
+    let tem_tok = |alvo: &str| {
+        texto_lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+            .any(|t| t == alvo)
+    };
+    tem_tok("claude")
+        || tem_tok("gemini")
+        || tem_tok("grok")
+        || texto_lower.contains("gpt-")
+        || tem_tok("gpt")
+}
+
+fn normalizar_chave_benchmark(slug: &str, nome: &str) -> Option<String> {
+    let base = if !slug.trim().is_empty() {
+        slug.trim()
+    } else {
+        nome.trim()
+    };
+    if base.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(base.len().min(MAX_LEN_MODELO_ID));
+    let mut ultimo_hifen = false;
+    for ch in base.chars() {
+        let c = ch.to_ascii_lowercase();
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/') {
+            out.push(c);
+            ultimo_hifen = false;
+        } else if !ultimo_hifen && !out.is_empty() {
+            out.push('-');
+            ultimo_hifen = true;
+        }
+        if out.len() >= MAX_LEN_MODELO_ID {
+            break;
+        }
+    }
+    let limpo = out.trim_matches('-').to_owned();
+    limpar_modelo_id(&limpo)
+}
+
+/// Extrai modelos das famílias acompanhadas (`claude`, `gemini`, `gpt`, `grok`) que apareceram nos
+/// placares do Kaggle Benchmarks e ainda não estão mapeados em `mapear_nome_kaggle`.
+pub fn extrair_modelos_nao_mapeados_kaggle(boards: &HashMap<String, Value>) -> Vec<String> {
+    let mut vistos = HashSet::new();
+    let mut out = Vec::new();
+    for payload in boards.values() {
+        let Some(rows) = payload.get("rows").and_then(Value::as_array) else {
+            continue;
+        };
+        for linha in rows.iter().take(MAX_LINHAS_KAGGLE) {
+            let slug = linha
+                .get("modelVersionSlug")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let nome = linha
+                .get("modelVersionName")
+                .and_then(Value::as_str)
+                .unwrap_or(slug);
+            let cfg = linha
+                .get("modelVersionConfigName")
+                .and_then(Value::as_str)
+                .or_else(|| linha.get("agentName").and_then(Value::as_str))
+                .unwrap_or("");
+            if mapear_nome_kaggle(slug, nome, cfg).is_some() {
+                continue;
+            }
+            let low = format!("{slug} {nome}").to_ascii_lowercase();
+            if !eh_familia_monitorada_benchmark(&low) {
+                continue;
+            }
+            if let Some(chave) = normalizar_chave_benchmark(slug, nome)
+                && vistos.insert(chave.clone())
+            {
+                out.push(chave);
+                if out.len() >= MAX_MODELOS_POR_PROVEDOR {
+                    return out;
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Registra modelos ainda não mapeados encontrados no Kaggle Benchmarks:
+/// primeira execução grava linha de base silenciosa (sem flood de legados); qualquer modelo
+/// genuinamente novo nas execuções seguintes gera aviso deduplicado em `Por ti › Avisos`.
+pub async fn registrar_modelos_novos_benchmarks(
+    srv: &Srv,
+    boards: &HashMap<String, Value>,
+) -> Result<Vec<String>, ErroApi> {
+    let nao_mapeados = extrair_modelos_nao_mapeados_kaggle(boards);
+    if nao_mapeados.is_empty() {
+        return Ok(Vec::new());
+    }
+    registrar_modelos_provedor(srv, PROVEDOR_BENCHMARKS_KAGGLE, &nao_mapeados).await
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod testes_radar {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn semver_compara_estavel_e_ignora_prerelease_contra_estavel() {
+        assert!(versao_eh_mais_nova("0.120.0", "0.119.2"));
+        assert!(versao_eh_mais_nova("2.6.7", "2.5.1"));
+        assert!(versao_eh_mais_nova("2.1.358", "2.1.357"));
+        assert!(!versao_eh_mais_nova("0.119.2", "0.119.2"));
+        assert!(!versao_eh_mais_nova("0.112.0", "0.119.2"));
+        assert!(!versao_eh_mais_nova("2.7.0-alpha.1", "2.6.0"));
+        assert!(versao_eh_mais_nova("0.3.0-rc.5", "0.3.0-rc.4"));
+        assert!(versao_eh_mais_nova("0.3.0", "0.3.0-rc.4"));
+        assert!(versao_atinge_ou_passa("0.120.0", "0.120.0"));
+        assert!(versao_atinge_ou_passa("0.121.0", "0.120.0"));
+        assert!(!versao_atinge_ou_passa("0.119.3", "0.120.0"));
+    }
+
+    #[test]
+    fn extrai_versao_npm_e_github_ignorando_draft_e_prerelease() {
+        assert_eq!(
+            extrair_versao_de_payload(
+                "npm:@agentclientprotocol/claude-agent-acp",
+                &json!({"version": "0.120.0"})
+            ),
+            Some("0.120.0".to_owned())
+        );
+        assert_eq!(
+            extrair_versao_de_payload(
+                "github:anomalyco/opencode",
+                &json!({"tag_name": "v2.6.7", "draft": false, "prerelease": false})
+            ),
+            Some("2.6.7".to_owned())
+        );
+        assert_eq!(
+            extrair_versao_de_payload(
+                "github:anomalyco/opencode",
+                &json!({"tag_name": "v2.7.0-rc.1", "draft": false, "prerelease": true})
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn extrai_modelos_de_opcoes_json_e_nao_mapeados_do_kaggle() {
+        let opc = json!({
+            "modelos": [
+                {"id": "claude-opus-5-6", "nome": "Claude Opus 5.6"},
+                {"id": "claude-sonnet-5-6", "nome": "Claude Sonnet 5.6"}
+            ]
+        });
+        assert_eq!(
+            extrair_modelos_de_opcoes_json(&opc),
+            vec!["claude-opus-5-6", "claude-sonnet-5-6"]
+        );
+
+        let mut boards = HashMap::new();
+        boards.insert(
+            "livebench".to_owned(),
+            json!({
+                "rows": [
+                    {"modelVersionSlug": "claude-opus-5.5", "modelVersionName": "Claude Opus 5.5", "modelVersionConfigName": "max"},
+                    {"modelVersionSlug": "claude-opus-5.7", "modelVersionName": "Claude Opus 5.7", "modelVersionConfigName": "high"},
+                    {"modelVersionSlug": "claude-opus-5.7", "modelVersionName": "Claude Opus 5.7", "modelVersionConfigName": "max"},
+                    {"modelVersionSlug": "llama-4-maverick", "modelVersionName": "Llama 4 Maverick", "modelVersionConfigName": ""}
+                ]
+            }),
+        );
+        // `claude-opus-5.5` já é mapeado; `llama-4` não é família monitorada; `claude-opus-5.7` deduplica em 1.
+        assert_eq!(
+            extrair_modelos_nao_mapeados_kaggle(&boards),
+            vec!["claude-opus-5.7"]
+        );
     }
 }

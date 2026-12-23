@@ -42,6 +42,7 @@ use tokio::task::JoinHandle;
 
 use crate::api::ErroApi;
 use crate::i2_comum::agora_ms;
+use crate::modelos_descoberta::ResumoRadarVersoes;
 use crate::nucleo::{NucleoDominio, estado::ConectorTlsPinado, recusa_para_erro};
 use crate::{Srv, util};
 
@@ -227,11 +228,11 @@ async fn buscar_catalogo_lyber_opcional(
     parsear_catalogo_lyber(&payload)
 }
 
-pub(crate) async fn buscar_e_sincronizar_benchmarks(
+async fn sincronizar_benchmarks_interno(
     nucleo: &NucleoDominio,
     p: &PessoaEquipe,
     agora_ms: i64,
-) -> Result<ResultadoSincronizacaoCompleta, ErroApi> {
+) -> Result<(ResultadoSincronizacaoCompleta, HashMap<String, serde_json::Value>), ErroApi> {
     let conector = ConectorTlsPinado::sistema();
     let slugs = slugs_kaggle_unicos();
     let mut boards_kaggle: HashMap<String, serde_json::Value> = HashMap::new();
@@ -296,7 +297,45 @@ pub(crate) async fn buscar_e_sincronizar_benchmarks(
         res.mapeados = res.mapeados.saturating_add(ly.ativos);
     }
 
+    Ok((res, boards_kaggle))
+}
+
+#[allow(dead_code)]
+pub(crate) async fn buscar_e_sincronizar_benchmarks(
+    nucleo: &NucleoDominio,
+    p: &PessoaEquipe,
+    agora_ms: i64,
+) -> Result<ResultadoSincronizacaoCompleta, ErroApi> {
+    let (res, _) = sincronizar_benchmarks_interno(nucleo, p, agora_ms).await?;
     Ok(res)
+}
+
+/// Sincroniza benchmarks (Kaggle + AA + Lyber) e executa o radar de novas versões de
+/// adaptadores/CLIs e de modelos novos (contas ACP + não mapeados nos placares Kaggle).
+pub(crate) async fn buscar_e_sincronizar_benchmarks_com_radar(
+    srv: &Srv,
+    nucleo: &NucleoDominio,
+    p: &PessoaEquipe,
+    agora_ms: i64,
+    forcar_versoes: bool,
+) -> Result<(ResultadoSincronizacaoCompleta, ResumoRadarVersoes, Vec<String>), ErroApi> {
+    let (res, boards_kaggle) = sincronizar_benchmarks_interno(nucleo, p, agora_ms).await?;
+
+    let novos_benchmarks = if !boards_kaggle.is_empty() {
+        crate::modelos_descoberta::registrar_modelos_novos_benchmarks(srv, &boards_kaggle)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let _ = crate::modelos_descoberta::sincronizar_modelos_das_contas_medidas(srv).await;
+
+    let radar = crate::modelos_descoberta::verificar_versoes_adaptadores(srv, forcar_versoes)
+        .await
+        .unwrap_or_default();
+
+    Ok((res, radar, novos_benchmarks))
 }
 
 /// Liga o laço periódico de sincronização de benchmarks Kaggle + AA (nada, se desligado ou sem núcleo).
@@ -340,19 +379,53 @@ pub fn iniciar(
             if let Some(espera) =
                 espera_ate_proximo_sync(ultimo, agora_ms(), cfg.intervalo_s, jitter)
             {
+                if crate::modelos_descoberta::precisa_verificar_versoes(&srv).await {
+                    let _ =
+                        crate::modelos_descoberta::sincronizar_modelos_das_contas_medidas(&srv)
+                            .await;
+                    if let Ok(radar) =
+                        crate::modelos_descoberta::verificar_versoes_adaptadores(&srv, false).await
+                        && !radar.disponiveis.is_empty()
+                    {
+                        util::registrar(&format!(
+                            "radar-versoes: {} atualização(ões) disponível(is) ({} nova(s) avisada(s))",
+                            radar.disponiveis.len(),
+                            radar.novas_avisadas.len()
+                        ));
+                    }
+                }
                 tokio::select! {
                     _ = tokio::time::sleep(espera) => {}
                     _ = parar.changed() => break,
                 }
                 continue;
             }
-            let espera = match buscar_e_sincronizar_benchmarks(&nucleo, &ator, agora_ms()).await {
-                Ok(res) => {
+            let _ = crate::modelos_descoberta::sincronizar_modelos_lyber(&srv, false).await;
+            let espera = match buscar_e_sincronizar_benchmarks_com_radar(
+                &srv,
+                &nucleo,
+                &ator,
+                agora_ms(),
+                true,
+            )
+            .await
+            {
+                Ok((res, radar, novos_bm)) => {
                     util::registrar(&formatar_resumo_sync(&res));
+                    if !radar.disponiveis.is_empty() || !novos_bm.is_empty() {
+                        util::registrar(&format!(
+                            "radar-modelos: {} versão(ões) disponível(is) ({} avisada(s)) · {} modelo(s) novo(s) nos benchmarks",
+                            radar.disponiveis.len(),
+                            radar.novas_avisadas.len(),
+                            novos_bm.len()
+                        ));
+                    }
                     Duration::from_secs(cfg.intervalo_s.saturating_add(jitter))
                 }
                 Err(e) => {
                     util::registrar(&format!("benchmarks auto-sync falhou: {}", e.mensagem));
+                    let _ = crate::modelos_descoberta::verificar_versoes_adaptadores(&srv, false)
+                        .await;
                     Duration::from_secs(
                         cfg.intervalo_s.min(RECUO_ERRO_MAX_S).saturating_add(jitter),
                     )

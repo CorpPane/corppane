@@ -7030,6 +7030,13 @@ pub async fn aplicar_resultado_conferencia_no_banco(
     }
 
     let _ = recomputar_estado_conta(srv, conta_id).await?;
+    if let Some(opcoes_val) = res.get("opcoes").filter(|v| v.is_object()) {
+        let ids = crate::modelos_descoberta::extrair_modelos_de_opcoes_json(opcoes_val);
+        if !ids.is_empty() {
+            let _ = crate::modelos_descoberta::registrar_modelos_provedor(srv, provedor, &ids)
+                .await;
+        }
+    }
     Ok(ResultadoConferenciaBanco::Ok)
 }
 
