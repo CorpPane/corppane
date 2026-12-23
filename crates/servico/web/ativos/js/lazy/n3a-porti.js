@@ -30,7 +30,12 @@ import {
   resolverIdentidadeConversa, resolverColaboradores, criarBotaoCopiarId,
   criarSeloAgenteIdent, criarFaixaColaboradores,
 } from './n3a-identidade-conversa.js';
-import { sincronizarPermissoesNaDuvida, decidirPedidoS24 } from './n3a-duvida-permissoes.js';
+import {
+  sincronizarPermissoesNaDuvida,
+  decidirPedidoS24,
+  coletarPermissoesDaDuvida,
+  permissaoPendente,
+} from './n3a-duvida-permissoes.js';
 
 const okConcluidos = new Set();
 
@@ -881,7 +886,7 @@ export function escrevendoEm(raiz) {
   if (!ae || !raiz || typeof raiz.contains !== 'function' || !raiz.contains(ae)) return false;
   if (ae.isContentEditable === true) return true;
   const tag = String(ae.tagName || '').toUpperCase();
-  return tag === 'TEXTAREA' || (tag === 'INPUT' && !NAO_ESCREVE.test(String(ae.type || '')));
+  return tag === 'TEXTAREA' || tag === 'SELECT' || (tag === 'INPUT' && !NAO_ESCREVE.test(String(ae.type || '')));
 }
 
 /** Botão "Atualizar" no cabeçalho e lista parada: `v.fora()` (vistas.js) só desenha se não estiver parada. */
@@ -947,6 +952,12 @@ export function chavesNaTela(v) {
   const tudo = sub === 'tudo';
   const out = [];
   if (tudo || sub === 'permissoes') for (const r of estado.permissoes.values()) if (r && r.p && pendente(r)) out.push(`p:${r.p.pedido}`);
+  if (sub === 'permissoes') {
+    const pe = coletarPermissoesPorTi(v);
+    for (const d of pe.duvidasOrq) out.push(`pd:${d.id}`);
+    for (const d of pe.duvidasN3a) out.push(`pnd:${d.id}`);
+    for (const e of pe.enviosSsh) out.push(`pne:${e.id}`);
+  }
   if (tudo || sub === 'paradas') {
     for (const s of estado.sessoes.values()) if (s && sessaoParada(s)) out.push(`s:${s.sessao}`);
     for (const it of itensComCoordenacao(estado.orqEstado)) out.push(`co:${it.id}`);
@@ -1034,6 +1045,11 @@ function depoisDoRender(v) {
   const sub = v.subvista;
   if (vis) setTimeout(() => marcarVistos(v), 0);
   if (sub === 'envios') return limpar(v.corpo, secaoEnvios(v));
+  if (sub === 'permissoes') {
+    anexarSecao(v, secaoPermissoesNucleo(v));
+    enriquecerIdentidadeEColaboradoresPorTi(v);
+    return;
+  }
   if (sub === 'duvidas') {
     anexarSecao(v, secaoDuvidas(v, false));
     enriquecerIdentidadeEColaboradoresPorTi(v);
@@ -1133,13 +1149,23 @@ export function enriquecerIdentidadeEColaboradoresPorTi(v) {
     }
   }
   const duvOrq = Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : [];
+  const duvN3a = v.n3a && v.n3a.dados && Array.isArray(v.n3a.dados.duvidas) ? v.n3a.dados.duvidas : [];
   const envPendentes = v.n3a && v.n3a.dados && Array.isArray(v.n3a.dados.envios)
     ? v.n3a.dados.envios.filter(pendenteEnvio)
     : [];
+  const marcarDuvidaRespondidaLocal = (id) => {
+    const idStr = String(id);
+    for (const x of duvOrq) if (x && String(x.id) === idStr) { x.respondida = true; x.estado = 'respondida'; }
+    for (const x of duvN3a) if (x && String(x.id) === idStr) { x.respondida = true; x.estado = 'respondida'; }
+    if (v.duvEls) v.duvEls.delete(idStr);
+    if (v.n3a && v.n3a.cartoes) v.n3a.cartoes.delete(`d:${idStr}`);
+  };
   for (const art of v.corpo.querySelectorAll('article.permissao.duvida[data-duvida]')) {
     const did = art.getAttribute('data-duvida');
-    const d = duvOrq.find((x) => x && String(x.id) === String(did)) || null;
-    if (d) {
+    const dBase = duvOrq.find((x) => x && String(x.id) === String(did)) || null;
+    if (dBase) {
+      const dAlt = duvN3a.find((x) => x && String(x.id) === String(did)) || null;
+      const d = mesclarPermissoesDuvida(dBase, dAlt);
       const sid = resolverSessaoDaDuvida(d);
       aplicarIdentidadeNoCartao(art, {
         sessaoId: sid,
@@ -1156,18 +1182,19 @@ export function enriquecerIdentidadeEColaboradoresPorTi(v) {
           return inp ? inp.value : '';
         },
         aoDuvidaRespondida: () => {
-          if (v.duvEls) v.duvEls.delete(String(d.id));
+          marcarDuvidaRespondidaLocal(d.id);
           v.render();
         },
         aoMudar: () => v.render(),
       });
     }
   }
-  const duvN3a = v.n3a && v.n3a.dados && Array.isArray(v.n3a.dados.duvidas) ? v.n3a.dados.duvidas : [];
   for (const art of v.corpo.querySelectorAll('article.permissao.duvida[data-duvida-n3a]')) {
     const did = art.getAttribute('data-duvida-n3a');
-    const d = duvN3a.find((x) => x && String(x.id) === String(did)) || null;
-    if (d) {
+    const dBase = duvN3a.find((x) => x && String(x.id) === String(did)) || null;
+    if (dBase) {
+      const dAlt = duvOrq.find((x) => x && String(x.id) === String(did)) || null;
+      const d = mesclarPermissoesDuvida(dBase, dAlt);
       const sid = resolverSessaoDaDuvida(d);
       aplicarIdentidadeNoCartao(art, {
         sessaoId: sid,
@@ -1184,7 +1211,7 @@ export function enriquecerIdentidadeEColaboradoresPorTi(v) {
           return inp ? inp.value : '';
         },
         aoDuvidaRespondida: () => {
-          if (v.n3a && v.n3a.cartoes) v.n3a.cartoes.delete(`d:${d.id}`);
+          marcarDuvidaRespondidaLocal(d.id);
           v.render();
         },
         aoMudar: () => v.render(),
@@ -1210,6 +1237,12 @@ export function marcarVistos(v) {
   if (sub === 'duvidas' || sub === 'tudo') for (const d of duvidasVisiveis(st)) itens.push(['duvida', d.id]);
   if (sub === 'envios' || sub === 'tudo') for (const e of st.dados.envios.filter(pendenteEnvio)) itens.push(['entrega', e.id]);
   if (sub === 'permissoes' || sub === 'tudo') for (const el of v.corpo.querySelectorAll('[data-pedido]')) itens.push(['permissao', el.getAttribute('data-pedido')]);
+  if (sub === 'permissoes') {
+    const pe = coletarPermissoesPorTi(v);
+    for (const d of pe.duvidasOrq) itens.push(['duvida', d.id]);
+    for (const d of pe.duvidasN3a) itens.push(['duvida', d.id]);
+    for (const e of pe.enviosSsh) itens.push(['entrega', e.id]);
+  }
   let n = 0;
   for (const [tipo, id] of itens) {
     if (id === null || id === undefined) continue;
@@ -1223,12 +1256,105 @@ export function marcarVistos(v) {
 function anexarSecao(v, secao) {
   if (!secao) return;
   const temItens = secao.querySelector && secao.querySelector('.porti-item');
-  if (temItens) for (const vazio of [...v.corpo.querySelectorAll('.estado-vazio, .vazio')]) vazio.remove();
-  else if (v.corpo.querySelector('.porti-item, .estado-vazio, .vazio')) {
+  if (temItens) {
+    for (const vazio of [...v.corpo.querySelectorAll('.estado-vazio'), ...v.corpo.querySelectorAll('.vazio')]) vazio.remove();
+  } else if (v.corpo.querySelector('.porti-item') || v.corpo.querySelector('.estado-vazio') || v.corpo.querySelector('.vazio')) {
     // a base já mostra algo (itens ou vazio): a seção do núcleo só entra se tiver o que mostrar ou estado próprio
     if (!secao.hasAttribute('data-estado-n3a')) return;
   }
   v.corpo.append(secao);
+}
+
+/** Mescla `permissoes_vinculadas` caso uma das fontes (`/api/orq/estado` ou `/api/v1/por-ti/duvidas`) tenha chegado antes. */
+function mesclarPermissoesDuvida(d, fallback) {
+  if (!d || typeof d !== 'object') return d;
+  const tem = Array.isArray(d.permissoes_vinculadas) && d.permissoes_vinculadas.length > 0;
+  if (tem || !fallback || !Array.isArray(fallback.permissoes_vinculadas) || !fallback.permissoes_vinculadas.length) {
+    return d;
+  }
+  return { ...d, permissoes_vinculadas: fallback.permissoes_vinculadas };
+}
+
+/**
+ * Reúne permissões pendentes do núcleo/Orquestrador para Por ti › Permissões:
+ * 1) dúvidas abertas (orq + v1, deduplicadas por id) que carregam permissões pendentes/reautorizáveis,
+ * 2) pedidos S-24 (`servidor_ssh`) pendentes em Envios que não estão cobertos por nenhuma dessas dúvidas.
+ */
+export function coletarPermissoesPorTi(v) {
+  const st = v && v.n3a;
+  const envPendentes = st && st.dados && Array.isArray(st.dados.envios)
+    ? st.dados.envios.filter(pendenteEnvio)
+    : [];
+  const permissoesAcp = [...estado.permissoes.values()];
+  const duvOrqAbertas = (Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : [])
+    .filter((d) => d && duvidaAberta(d) && !duvidasDescartadas.has(String(d.id)));
+  const duvN3aAbertas = duvidasVisiveis(st);
+  const porIdN3a = new Map(duvN3aAbertas.map((d) => [String(d.id), d]));
+
+  const idsDuvidaVistos = new Set();
+  const idsPermCobertos = new Set();
+  const duvidasOrq = [];
+  const duvidasN3a = [];
+
+  for (const dBase of duvOrqAbertas) {
+    const idStr = String(dBase.id);
+    idsDuvidaVistos.add(idStr);
+    const d = mesclarPermissoesDuvida(dBase, porIdN3a.get(idStr));
+    const perms = coletarPermissoesDaDuvida(d, {
+      sessaoId: resolverSessaoDaDuvida(d),
+      enviosPendentes: envPendentes,
+      permissoesAcp,
+    });
+    if (perms.some(permissaoPendente)) {
+      duvidasOrq.push(dBase);
+      for (const p of perms) idsPermCobertos.add(String(p.id));
+    }
+  }
+
+  for (const d of duvN3aAbertas) {
+    const idStr = String(d.id);
+    if (idsDuvidaVistos.has(idStr)) continue;
+    idsDuvidaVistos.add(idStr);
+    const perms = coletarPermissoesDaDuvida(d, {
+      sessaoId: resolverSessaoDaDuvida(d),
+      enviosPendentes: envPendentes,
+      permissoesAcp,
+    });
+    if (perms.some(permissaoPendente)) {
+      duvidasN3a.push(d);
+      for (const p of perms) idsPermCobertos.add(String(p.id));
+    }
+  }
+
+  const enviosSsh = envPendentes.filter(
+    (e) => e && e.canal === 'servidor_ssh' && !idsPermCobertos.has(String(e.id)),
+  );
+  return {
+    duvidasOrq,
+    duvidasN3a,
+    enviosSsh,
+    total: duvidasOrq.length + duvidasN3a.length + enviosSsh.length,
+  };
+}
+
+function secaoPermissoesNucleo(v) {
+  const pe = coletarPermissoesPorTi(v);
+  if (!pe.total) return null;
+  const itens = [];
+  for (const d of pe.duvidasOrq) {
+    if (typeof v.cartaoDuvida === 'function') itens.push(v.cartaoDuvida(d));
+  }
+  for (const d of pe.duvidasN3a) {
+    itens.push(h('li.porti-item', cartaoDuvida(v, d)));
+  }
+  for (const e of pe.enviosSsh) {
+    itens.push(h('li.porti-item', cartaoEnvio(v, e)));
+  }
+  if (!itens.length) return null;
+  return h('section.n3a-porti-sec', {
+    'aria-label': 'Permissões pendentes em dúvidas e servidores',
+    'data-secao-porti': 'permissoes',
+  }, h('ul.lista', itens));
 }
 
 /**
@@ -1397,7 +1523,8 @@ function contarNucleo(v) {
     sessoes: [...estado.sessoes.values()],
     enviosPendentes: envPendentes,
   }).filter((it) => !okConcluidos.has(it.chave)).length;
-  return { nDuv, nAv, nEnv, nOk, totalServidor };
+  const nPerm = coletarPermissoesPorTi(v).total;
+  return { nDuv, nAv, nEnv, nOk, nPerm, totalServidor };
 }
 
 /** Selo do menu e sino: seguem ao vivo mesmo com a lista do Por ti parada. */
@@ -1423,6 +1550,7 @@ function contadores(v) {
     if (id === 'envios') a.cont.textContent = String(x);
     else a.cont.textContent = String((Number(a.cont.textContent) || 0) + x);
   };
+  somar('permissoes', n.nPerm);
   somar('duvidas', n.nDuv);
   somar('avisos', n.nAv);
   somar('envios', n.nEnv);

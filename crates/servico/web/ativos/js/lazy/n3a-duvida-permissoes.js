@@ -2,7 +2,7 @@
 // diretamente no cartão da Dúvida (Por ti e dentro da conversa) e nos cartões de Envios.
 // Preserva 100% das travas S-24 (só pessoa, conteudo_cru visível, resumo exato, origem_entrada=app,
 // visto_ate_evento_id e desafio Nível 3 quando nivel_acao >= 3). 0 B na Faixa 1.
-// CSP C-8 / Trusted Types: só h(), textContent e revelarEm; zero innerHTML ou estilo inline.
+// CSP C-8 / Trusted Types: só h(), textContent e revelarEm; zero HTML cru ou estilo inline.
 
 import { h, botao, limpar } from '../dom.js';
 import { api, chamar, novaChave, ErroApi, mensagemAmigavel, enc } from '../api.js';
@@ -13,13 +13,20 @@ import { rascunhosDuvida } from '../vistas.js';
 import { txt, tempoRelativo } from '../util.js';
 
 const estadoLocalPerm = new Map();
+const nivelLocalPerm = new Map();
 let escutasLigadas = false;
 
 function garantirEscutas() {
   if (escutasLigadas) return;
   escutasLigadas = true;
-  ouvir('estado-limpo', () => estadoLocalPerm.clear());
-  ouvir('area-trocada', () => estadoLocalPerm.clear());
+  ouvir('estado-limpo', () => {
+    estadoLocalPerm.clear();
+    nivelLocalPerm.clear();
+  });
+  ouvir('area-trocada', () => {
+    estadoLocalPerm.clear();
+    nivelLocalPerm.clear();
+  });
 }
 
 const souPessoa = () => !estado.eu || !estado.eu.tipo_ator || estado.eu.tipo_ator === 'pessoa';
@@ -161,6 +168,15 @@ async function responderDuvidaAposEnvio(d, texto, { preferirV1 = false, chamarIm
     chave: novaChave(),
   });
   return true;
+}
+
+/** True se a permissão vinculada ainda espera decisão ou reautorização humana. */
+export function permissaoPendente(p) {
+  if (!p || typeof p !== 'object') return false;
+  const st = txt(p.estado);
+  if (st === 'executado' || st === 'negado' || st === 'erro' || st === 'aprovado') return false;
+  if (st === 'expirado') return Boolean(p.pode_reexecutar_expirado);
+  return st === 'pendente' || Boolean(p.pode_aprovar);
 }
 
 /**
@@ -620,6 +636,7 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
         resultado_resumo: `Salvo: @${funcSlug} → ${rotNivel} (${nivelEscolhido}) em ${alvoRot}`,
         abrirResultado: false,
       });
+      nivelLocalPerm.delete(k);
       if (responderDuvida && d) {
         const obs = txt(lerTextoLivre()).trim();
         const tag = p.tipo === 'servidor_acesso' ? `servidor ${alvoRot}` : `conector ${alvoRot}`;
@@ -670,19 +687,24 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
     );
     if (podeAgir) {
       const listaNiveis = p.tipo === 'servidor_acesso' ? NIVEIS_SSH : NIVEIS_CONECTOR;
-      const inicial = txt(p.nivel_sugerido || (p.tipo === 'servidor_acesso' ? 'operar_com_aprovacao' : 'pede_aprovacao'));
+      const sugerido = txt(p.nivel_sugerido || (p.tipo === 'servidor_acesso' ? 'operar_com_aprovacao' : 'pede_aprovacao'));
+      const guardado = nivelLocalPerm.get(k);
+      const inicial = guardado && listaNiveis.some(([val]) => val === guardado) ? guardado : sugerido;
       selectNivel = h('select.campo.n3a-duv-perm-sel', {
         'aria-label': `Nível de permissão de @${txt(p.funcionario_slug)} em ${txt(p.destino)}`,
         'data-perm-nivel': p.id,
       }, listaNiveis.map(([val, rot]) => h('option', { value: val }, rot)));
       selectNivel.value = inicial;
-      if (p.tipo === 'servidor_acesso' && seloN3El) {
-        const atualizarSeloN3 = () => {
+      const atualizarSeloN3 = () => {
+        if (p.tipo === 'servidor_acesso' && seloN3El) {
           seloN3El.hidden = !acessoSshExigeNivel3(p, selectNivel.value);
-        };
+        }
+      };
+      atualizarSeloN3();
+      selectNivel.addEventListener('change', () => {
+        nivelLocalPerm.set(k, selectNivel.value);
         atualizarSeloN3();
-        selectNivel.addEventListener('change', atualizarSeloN3);
-      }
+      });
       blocoAcessoEl = h('div.n3a-duv-perm-ctrl', desc, selectNivel);
       const btSalvarResp = botao(
         'Salvar permissão e responder',
