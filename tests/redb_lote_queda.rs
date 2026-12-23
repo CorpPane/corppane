@@ -159,7 +159,9 @@ fn queda_nao_perde_estado() {
     let t0 = Instant::now();
     for linha in saida.lines() {
         let linha = linha.expect("ler o filho");
-        let Some(resto) = linha.strip_prefix("ESTADO ") else {
+        // O libtest do filho escreve `test queda_nao_perde_estado ... ` sem
+        // quebrar a linha (`--nocapture`): o primeiro aviso vem colado nele.
+        let Some(resto) = linha.find("ESTADO ").map(|i| &linha[i + "ESTADO ".len()..]) else {
             continue;
         };
         let mut partes = resto.split(' ');
