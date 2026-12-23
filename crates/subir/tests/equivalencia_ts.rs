@@ -21,7 +21,7 @@ use nucleo_subir::fiscal_regua::{
 use nucleo_subir::fiscal_subidas::{
     AcaoFiscalEntrada, EntradaCobrarFiscal, EntradaExecutarAcao, EntradaProporAcao,
     ErroRuntimeConversa, EstadoConversaRuntime, HostFiscalSubidas, PedidoCobrancaFiscal,
-    SLUG_FISCAL_SUBIDAS, ServicoFiscalSubidas, TipoAcaoFiscal, UltimoTurnoRuntime,
+    SLUG_CHEFE, SLUG_FISCAL_SUBIDAS, ServicoFiscalSubidas, TipoAcaoFiscal, UltimoTurnoRuntime,
     chave_watchdog_subida, formatar_diagnostico_texto, ler_estados_watchdog_subidas,
     necessita_atencao, rotulo_canonico_acao,
 };
@@ -1550,5 +1550,429 @@ async fn fiscal_subidas_diagnostico_cobrar_cooldown_propor_acao_e_executar_1_cli
     let r1 = svc_fisc.resumo(&tela, t0 + 4_000).await?;
     let r2 = svc_fisc.resumo(&tela, t0 + 5_000).await?;
     assert_eq!(r1.gerado_em, r2.gerado_em);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fiscal_voltar_aprovada_voltar_e_subir_lote_e_aprovar_dona_e_tentou() -> Res {
+    assert_eq!(TipoAcaoFiscal::parse("aprovar")?, TipoAcaoFiscal::Aprovar);
+    assert_eq!(TipoAcaoFiscal::Aprovar.as_str(), "aprovar");
+    assert_eq!(
+        rotulo_canonico_acao(TipoAcaoFiscal::Aprovar, &[2047], &[]),
+        "Aprovar #2047 para subir"
+    );
+    assert_eq!(
+        rotulo_canonico_acao(TipoAcaoFiscal::Aprovar, &[2047, 2083], &[]),
+        "Aprovar #2047, #2083 para subir"
+    );
+
+    let (_tmp, bancos) = abrir_bancos_temp().await?;
+    let t0 = 1_800_000_000_000_i64;
+    inserir_pessoa(
+        &bancos,
+        "leo@teste.local",
+        "sem_migracao",
+        Some(t0 - 1_000_000),
+        true,
+        "",
+        t0,
+    )
+    .await?;
+    let func_chefe = inserir_funcionario(&bancos, SLUG_CHEFE, "coordenador", None, t0).await?;
+    let conv_chefe = inserir_conversa(
+        &bancos,
+        "leo@teste.local",
+        "claude",
+        "ses-chefe-1",
+        "trabalhando",
+        Some(func_chefe),
+        "[]",
+        t0,
+    )
+    .await?;
+    let conv_dona = inserir_conversa(
+        &bancos,
+        "leo@teste.local",
+        "claude",
+        "ses-dona-2047",
+        "esperando",
+        None,
+        "[]",
+        t0 - 10 * 60_000,
+    )
+    .await?;
+    let conv_sem_sessao = inserir_conversa(
+        &bancos,
+        "leo@teste.local",
+        "claude",
+        "",
+        "concluida",
+        None,
+        "[]",
+        t0 - 10 * 60_000,
+    )
+    .await?;
+
+    let host_rel = Arc::new(HostReleaseMock::default());
+    let svc_sub = Arc::new(ServicoSubida::novo(
+        bancos.nucleo.pool.clone(),
+        bancos.eventos.pool.clone(),
+        host_rel,
+    ));
+    let host_fisc = Arc::new(HostFiscalMock {
+        api_ok: false, // prova que voltar `aprovada` não exige parada de conversa
+        ..HostFiscalMock::default()
+    });
+    let svc_fisc = ServicoFiscalSubidas::novo(
+        Arc::clone(&svc_sub),
+        Arc::clone(&host_fisc) as Arc<dyn HostFiscalSubidas>,
+    );
+
+    let chat = pessoa_chat("leo@teste.local");
+    let tela = pessoa_tela("leo@teste.local");
+
+    // 1. Entrega e1 em lote preso em `aprovada` (sessao=NULL, mandado_em=NULL) + e2 pronta do mesmo produto.
+    let e1 = svc_sub
+        .declarar_entrega_pelo_chat(
+            &chat,
+            conv_dona,
+            &EntradaDeclararEntrega {
+                produto: "nerdofertas-mcp".to_owned(),
+                repo: "produtos/nerdofertas-mcp".to_owned(),
+                branch: "fix/a".to_owned(),
+                sha: "1111111aaaaa".to_owned(),
+                muda: "fix a".to_owned(),
+                alvo: "worker".to_owned(),
+                testes: String::new(),
+                migracao: String::new(),
+                sobe: "release".to_owned(),
+            },
+            t0 - 30 * 60_000,
+        )
+        .await?;
+    let e2 = svc_sub
+        .declarar_entrega_pelo_chat(
+            &chat,
+            conv_dona,
+            &EntradaDeclararEntrega {
+                produto: "nerdofertas-mcp".to_owned(),
+                repo: "produtos/nerdofertas-mcp".to_owned(),
+                branch: "fix/b".to_owned(),
+                sha: "2222222bbbbb".to_owned(),
+                muda: "fix b".to_owned(),
+                alvo: "worker".to_owned(),
+                testes: String::new(),
+                migracao: String::new(),
+                sobe: "release".to_owned(),
+            },
+            t0 - 20 * 60_000,
+        )
+        .await?;
+    let lote_preso = svc_sub
+        .aprovar_lote(
+            &tela,
+            &EntradaAprovarLote {
+                entregas: vec![e1.entrega],
+                auto: false,
+            },
+            t0 - 25 * 60_000,
+        )
+        .await?;
+    assert_eq!(
+        svc_sub
+            .uma_entrega("leo@teste.local", e1.entrega)
+            .await?
+            .lote,
+        Some(lote_preso)
+    );
+
+    // 1a. @chefe propõe Voltar sobre entrega em `aprovada` e titular executa 1-clique.
+    let prop_voltar = svc_fisc
+        .propor_acao(
+            &chat,
+            conv_chefe,
+            &EntradaProporAcao {
+                pergunta: "Destravar lote preso em aprovada?".to_owned(),
+                titulo: Some("Voltar lote preso".to_owned()),
+                contexto: None,
+                acoes: vec![AcaoFiscalEntrada {
+                    acao: TipoAcaoFiscal::Voltar,
+                    entregas: vec![e1.entrega],
+                    parar_conversa: None,
+                }],
+            },
+            t0,
+        )
+        .await?;
+    assert_eq!(
+        prop_voltar.opcoes[0],
+        format!("Voltar #{} pra fila", e1.entrega)
+    );
+    let exec_voltar = svc_fisc
+        .executar_acao_fiscal(
+            &tela,
+            &EntradaExecutarAcao {
+                acao: TipoAcaoFiscal::Voltar,
+                entregas: vec![e1.entrega],
+                parar_conversa: None,
+                duvida_id: Some(prop_voltar.duvida_id),
+            },
+            t0 + 1_000,
+        )
+        .await?;
+    assert!(exec_voltar.ok);
+    assert!(exec_voltar.duvida_fechada);
+    let e1_depois = svc_sub.uma_entrega("leo@teste.local", e1.entrega).await?;
+    assert_eq!(e1_depois.estado, "pronta");
+    assert_eq!(e1_depois.estado_de, "pessoa");
+    assert_eq!(e1_depois.lote, None);
+    assert_eq!(e1_depois.aprovada_em, None);
+
+    // 1b. Recoloca e1 em `aprovada` e testa VoltarESubirLote([e1, e2]) com e1 em `aprovada`.
+    let lote_preso2 = svc_sub
+        .aprovar_lote(
+            &tela,
+            &EntradaAprovarLote {
+                entregas: vec![e1.entrega],
+                auto: false,
+            },
+            t0 + 2_000,
+        )
+        .await?;
+    let prop_lote = svc_fisc
+        .propor_acao(
+            &chat,
+            conv_chefe,
+            &EntradaProporAcao {
+                pergunta: "Voltar aprovada e subir em lote com #2?".to_owned(),
+                titulo: None,
+                contexto: None,
+                acoes: vec![AcaoFiscalEntrada {
+                    acao: TipoAcaoFiscal::VoltarESubirLote,
+                    entregas: vec![e1.entrega, e2.entrega],
+                    parar_conversa: None,
+                }],
+            },
+            t0 + 3_000,
+        )
+        .await?;
+    assert_eq!(
+        prop_lote.opcoes[0],
+        format!("Voltar #{} e subir lote (2)", e1.entrega)
+    );
+    assert_eq!(prop_lote.acoes[0].parar_conversa, None);
+
+    let exec_lote = svc_fisc
+        .executar_acao_fiscal(
+            &tela,
+            &EntradaExecutarAcao {
+                acao: TipoAcaoFiscal::VoltarESubirLote,
+                entregas: vec![e1.entrega, e2.entrega],
+                parar_conversa: None,
+                duvida_id: Some(prop_lote.duvida_id),
+            },
+            t0 + 4_000,
+        )
+        .await?;
+    assert!(exec_lote.ok);
+    assert!(exec_lote.disparado);
+    assert!(exec_lote.duvida_fechada);
+    let novo_lote = exec_lote.lote.expect("novo lote criado");
+    assert_ne!(novo_lote, lote_preso2);
+    for eid in [e1.entrega, e2.entrega] {
+        let row = svc_sub.uma_entrega("leo@teste.local", eid).await?;
+        assert_eq!(row.estado, "aprovada");
+        assert_eq!(row.lote, Some(novo_lote));
+        assert_eq!(row.aprovada_via, "tela");
+    }
+
+    // 2. TipoAcaoFiscal::Aprovar: entrega `sobe="dona"` + `falhou` + `auto_sha == sha` (`tentou`)
+    //    junto com entrega `sobe="release"` de outro produto num único clique.
+    let e_dona = svc_sub
+        .declarar_entrega_pelo_chat(
+            &chat,
+            conv_dona,
+            &EntradaDeclararEntrega {
+                produto: "nota-do-afiliado".to_owned(),
+                repo: "produtos/nota-do-afiliado".to_owned(),
+                branch: "fix/nota-dona".to_owned(),
+                sha: "3333333ccccc".to_owned(),
+                muda: "fix nota".to_owned(),
+                alvo: "worker".to_owned(),
+                testes: String::new(),
+                migracao: String::new(),
+                sobe: "dona".to_owned(),
+            },
+            t0 + 5_000,
+        )
+        .await?;
+    // Simula falha anterior que gravou auto_sha == sha (motivo `tentou`).
+    sqlx::query(
+        "UPDATE entregas SET estado = 'falhou', auto_sha = sha, resultado = 'falha temporária' WHERE id = ?",
+    )
+    .bind(e_dona.entrega)
+    .execute(&bancos.nucleo.pool)
+    .await?;
+
+    let e_rel = svc_sub
+        .declarar_entrega_pelo_chat(
+            &chat,
+            conv_sem_sessao,
+            &EntradaDeclararEntrega {
+                produto: "conta-do-afiliado".to_owned(),
+                repo: "produtos/conta-do-afiliado".to_owned(),
+                branch: "feat/conta".to_owned(),
+                sha: "4444444ddddd".to_owned(),
+                muda: "feat conta".to_owned(),
+                alvo: "worker".to_owned(),
+                testes: String::new(),
+                migracao: String::new(),
+                sobe: "release".to_owned(),
+            },
+            t0 + 5_100,
+        )
+        .await?;
+    let e_dona_orfa = svc_sub
+        .declarar_entrega_pelo_chat(
+            &chat,
+            conv_sem_sessao,
+            &EntradaDeclararEntrega {
+                produto: "painel-orfao".to_owned(),
+                repo: "produtos/painel".to_owned(),
+                branch: "fix/orfao".to_owned(),
+                sha: "5555555eeeee".to_owned(),
+                muda: "fix orfao".to_owned(),
+                alvo: "worker".to_owned(),
+                testes: String::new(),
+                migracao: String::new(),
+                sobe: "dona".to_owned(),
+            },
+            t0 + 5_200,
+        )
+        .await?;
+
+    // 2a. `dona` sem sessão ativa na conversa recusa com 409 no propor_acao.
+    assert_eq!(
+        svc_fisc
+            .propor_acao(
+                &chat,
+                conv_chefe,
+                &EntradaProporAcao {
+                    pergunta: "Aprovar dona órfã?".to_owned(),
+                    titulo: None,
+                    contexto: None,
+                    acoes: vec![AcaoFiscalEntrada {
+                        acao: TipoAcaoFiscal::Aprovar,
+                        entregas: vec![e_dona_orfa.entrega],
+                        parar_conversa: None,
+                    }],
+                },
+                t0 + 6_000,
+            )
+            .await
+            .err()
+            .map(|e| e.status),
+        Some(409)
+    );
+
+    // 2b. Duas entregas do mesmo produto em `aprovar` recusam com 400.
+    let e_rel2 = svc_sub
+        .declarar_entrega_pelo_chat(
+            &chat,
+            conv_dona,
+            &EntradaDeclararEntrega {
+                produto: "conta-do-afiliado".to_owned(),
+                repo: "produtos/conta-do-afiliado".to_owned(),
+                branch: "feat/conta-2".to_owned(),
+                sha: "6666666fffff".to_owned(),
+                muda: "feat conta 2".to_owned(),
+                alvo: "worker".to_owned(),
+                testes: String::new(),
+                migracao: String::new(),
+                sobe: "release".to_owned(),
+            },
+            t0 + 5_300,
+        )
+        .await?;
+    assert_eq!(
+        svc_fisc
+            .propor_acao(
+                &chat,
+                conv_chefe,
+                &EntradaProporAcao {
+                    pergunta: "Aprovar duas do mesmo produto?".to_owned(),
+                    titulo: None,
+                    contexto: None,
+                    acoes: vec![AcaoFiscalEntrada {
+                        acao: TipoAcaoFiscal::Aprovar,
+                        entregas: vec![e_rel.entrega, e_rel2.entrega],
+                        parar_conversa: None,
+                    }],
+                },
+                t0 + 6_100,
+            )
+            .await
+            .err()
+            .map(|e| e.status),
+        Some(400)
+    );
+
+    // 2c. @chefe propõe Aprovar [e_dona (falhou+tentou+dona), e_rel (release sem sessão dona)] e titular executa.
+    let prop_aprov = svc_fisc
+        .propor_acao(
+            &chat,
+            conv_chefe,
+            &EntradaProporAcao {
+                pergunta: "Aprovar nota-do-afiliado (dona) e conta-do-afiliado (release)?"
+                    .to_owned(),
+                titulo: Some("Aprovar pendências".to_owned()),
+                contexto: None,
+                acoes: vec![AcaoFiscalEntrada {
+                    acao: TipoAcaoFiscal::Aprovar,
+                    entregas: vec![e_dona.entrega, e_rel.entrega],
+                    parar_conversa: None,
+                }],
+            },
+            t0 + 7_000,
+        )
+        .await?;
+    assert_eq!(
+        prop_aprov.opcoes[0],
+        format!("Aprovar #{}, #{} para subir", e_dona.entrega, e_rel.entrega)
+    );
+
+    let exec_aprov = svc_fisc
+        .executar_acao_fiscal(
+            &tela,
+            &EntradaExecutarAcao {
+                acao: TipoAcaoFiscal::Aprovar,
+                entregas: vec![e_dona.entrega, e_rel.entrega],
+                parar_conversa: None,
+                duvida_id: Some(prop_aprov.duvida_id),
+            },
+            t0 + 8_000,
+        )
+        .await?;
+    assert!(exec_aprov.ok);
+    assert!(exec_aprov.duvida_fechada);
+    assert!(exec_aprov.disparado);
+    let lote_rel = exec_aprov.lote.expect("lote criado para entrega release");
+
+    let dona_row = svc_sub
+        .uma_entrega("leo@teste.local", e_dona.entrega)
+        .await?;
+    assert_eq!(dona_row.estado, "aprovada");
+    assert_eq!(dona_row.estado_de, "pessoa");
+    assert_eq!(dona_row.aprovada_via, "tela");
+    assert_eq!(dona_row.lote, None);
+    assert_eq!(dona_row.resultado, "");
+
+    let rel_row = svc_sub
+        .uma_entrega("leo@teste.local", e_rel.entrega)
+        .await?;
+    assert_eq!(rel_row.estado, "aprovada");
+    assert_eq!(rel_row.estado_de, "pessoa");
+    assert_eq!(rel_row.aprovada_via, "tela");
+    assert_eq!(rel_row.lote, Some(lote_rel));
     Ok(())
 }
