@@ -5223,6 +5223,47 @@ impl Sessao {
     }
 
     fn gravar(&mut self, evs: Vec<EventoNovo>) -> Result<(), Erro> {
+        // Lote em memória (perf/motor-redb-lote-20261223): só eventos de
+        // volume (pedaço, uso, plano, ferramenta, sinal de vida) ou só o
+        // registro da sessão, sem nada retido do disco cheio nem ACK preso,
+        // vão para o lote do armazenamento sem transação. O registro da
+        // sessão (com `ultima_atividade` e `ultimo_ev_host`) vai junto e
+        // é gravado uma vez por lote, não mais a cada pedaço.
+        let so_volume = evs
+            .iter()
+            .all(|e| crate::armazenamento::evento_de_volume(e.nome));
+        if so_volume
+            && self.retidos_disco.is_empty()
+            && self.perdidos_disco.is_none()
+            && !self.acks_presos
+            && self.regravar_em.is_none()
+            && self.m.arm.lote_em_memoria()
+            && !self.m.arm.esta_cheio()
+        {
+            self.d.ultima_atividade = hora_agora();
+            let dv = serde_json::to_value(&self.d).expect("serializa");
+            let id = self.d.sessao.clone();
+            let novos = evs.clone();
+            return match self.m.arm.gravar_volume(Some((id.as_str(), &dv)), evs) {
+                Ok(()) => {
+                    self.reagiu_disco = false;
+                    self.gravacoes = self.gravacoes.wrapping_add(1);
+                    Ok(())
+                }
+                Err(e) => {
+                    // Só acontece se o disco encheu entre a conferência e a
+                    // gravação (aí `gravar_volume` grava na hora): o mesmo
+                    // tratamento de `gravar_com`.
+                    eprintln!("motor: falha ao gravar a sessão {id}: {e}");
+                    self.prender_acks();
+                    if e.cheio {
+                        self.reter_com_disco_cheio(novos);
+                        self.reagir_disco_cheio();
+                    }
+                    Err(e.para_contrato())
+                }
+            };
+        }
         self.gravar_com(evs, |_| Ok(()))
     }
 

@@ -130,7 +130,25 @@ pub fn agora_ms() -> u64 {
 /// `proximo_seq` em `meta`. Se o motor cair com o lote aberto, os dois
 /// voltam juntos ao último lote fechado, e nenhum número que não ficou
 /// durável chegou a sair.
-pub const PRAZO_LOTE: std::time::Duration = std::time::Duration::from_millis(50);
+///
+/// Lote em memória (perf/motor-redb-lote-20261223). Antes, cada pedaço de
+/// streaming era uma transação própria (registro inteiro da sessão em
+/// `sessoes`, `eventos`, `ev_sessao`, `meta`), e o lote fechava com `fsync`
+/// 5 ms depois: na prática um `fsync` e duas ou três transações por pedaço,
+/// cada uma regravando as páginas das árvores que tocou (~48 GB/dia).
+/// Agora `gravar_volume` só guarda o evento de volume (e o registro mais
+/// novo da sessão) em memória, sem `seq`; a primeira transação seguinte,
+/// seja qual for, grava tudo isso antes do que ela traz, em ordem, e fecha
+/// o lote (`Immediate`). Sem outra transação, quem grava é `fechar_lote`, ao
+/// vencer `PRAZO_LOTE` ou passar dos tetos. Invariante: **toda transação
+/// esvazia o lote em memória**, e a que o esvazia é durável; por isso
+/// `geracao_atual` conta o lote em memória como a próxima geração. Numa
+/// queda do processo só se perde o que estava em memória (pedaços de texto,
+/// uso, plano, ferramenta, sinal de vida); evento de estado, comando,
+/// pedido e pergunta continuam fechando na hora, com `fsync`.
+pub const PRAZO_LOTE: std::time::Duration = std::time::Duration::from_millis(100);
+/// Prazo do comportamento antigo (sem lote em memória), para comparação.
+pub const PRAZO_LOTE_ANTIGO: std::time::Duration = std::time::Duration::from_millis(5);
 pub const TETO_LOTE_GRAVACOES: u64 = 256;
 pub const TETO_LOTE_BYTES: u64 = 1024 * 1024;
 /// Fração alvo do teto após a poda (`3/4` = 75%): evita disparar uma transação
@@ -206,6 +224,19 @@ struct Contadores {
     /// Eventos de volume de cada sessão no lote aberto. Se o lote se
     /// perder (falha de escrita ao fechar), viram `lacuna` (M-72).
     lote_sessoes: HashMap<String, Lacuna>,
+    /// Lote em memória: registro mais novo de cada sessão (sem repetir a
+    /// sessão) e eventos de volume com a hora em que chegaram, em ordem.
+    /// Ainda sem `seq`: ganham o número na transação que os grava.
+    pend_sessoes: Vec<(String, Value)>,
+    pend_eventos: Vec<(EventoNovo, String)>,
+    /// Tamanho aproximado do lote em memória (para o teto).
+    pend_bytes: u64,
+}
+
+impl Contadores {
+    fn tem_pendentes(&self) -> bool {
+        !self.pend_eventos.is_empty() || !self.pend_sessoes.is_empty()
+    }
 }
 
 /// Situação do registro de eventos frente aos degraus do M-72.
@@ -248,6 +279,11 @@ pub struct Armazenamento {
     pub fechar_ja: Notify,
     /// A última tentativa de fechar o lote falhou.
     lote_falhou: AtomicBool,
+    /// `gravar_volume` guarda em memória (padrão). Desligado, volta ao
+    /// comportamento antigo: uma transação por chamada (medição e recuo).
+    lote_em_memoria: AtomicBool,
+    /// Prazo do lote em microssegundos (padrão `PRAZO_LOTE`).
+    prazo_lote_us: std::sync::atomic::AtomicU64,
     /// Só nos testes de unidade (fora do binário): toda escrita falha como
     /// disco cheio, sem passar pelo redb, para exercitar quem desfaz.
     #[cfg(test)]
@@ -387,6 +423,9 @@ impl Armazenamento {
                 lote_bytes: 0,
                 lote_desde: None,
                 lote_sessoes: HashMap::new(),
+                pend_sessoes: Vec::new(),
+                pend_eventos: Vec::new(),
+                pend_bytes: 0,
             }
         };
         tx.commit().map_err(erro)?;
@@ -434,6 +473,8 @@ impl Armazenamento {
             lote_aberto: Notify::new(),
             fechar_ja: Notify::new(),
             lote_falhou: AtomicBool::new(false),
+            lote_em_memoria: AtomicBool::new(true),
+            prazo_lote_us: std::sync::atomic::AtomicU64::new(PRAZO_LOTE.as_micros() as u64),
             #[cfg(test)]
             falhar_escritas: AtomicBool::new(false),
             #[cfg(test)]
@@ -591,7 +632,14 @@ impl Armazenamento {
         self.lote_falhou.store(false, Ordering::SeqCst);
         c.lote_gravacoes = 0;
         c.lote_bytes = 0;
-        c.lote_desde = None;
+        // O lote em memória (se a reabertura o deixou) segue esperando o
+        // próximo fechamento: o prazo recomeça.
+        c.lote_desde = if c.tem_pendentes() {
+            self.lote_aberto.notify_one();
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let seq = c.proximo_seq - 1;
         let antes = self.seq_duravel.swap(seq, Ordering::SeqCst);
         if seq != antes {
@@ -610,36 +658,120 @@ impl Armazenamento {
         c.lote_gravacoes + 1 >= TETO_LOTE_GRAVACOES || c.lote_bytes + bytes >= TETO_LOTE_BYTES
     }
 
-    /// Fecha o lote aberto: uma transação `Immediate` que torna durável tudo
-    /// o que veio antes dela.
+    /// Fecha o lote aberto: uma transação `Immediate` que grava o lote em
+    /// memória e os contadores (inclusive `confirmado_ate`) e torna durável
+    /// tudo o que veio antes dela.
     pub fn fechar_lote(&self) -> Res<()> {
         let mut c = self.escrita.lock().expect("trava de escrita");
-        if c.lote_desde.is_none() {
+        if c.lote_desde.is_none() && !c.tem_pendentes() {
             return Ok(());
         }
         let falhou = |e: ErroArm| {
             self.lote_falhou.store(true, Ordering::SeqCst);
             self.falha(e)
         };
+        let copia = c.clone();
         let tx = self
             .com_db(|d| d.begin_write().map_err(erro))
             .map_err(falhou)?;
-        let r = (|| {
-            let mut meta = tx.open_table(META).map_err(erro)?;
-            meta.insert(
-                "proximo_seq",
-                serde_json::to_vec(&c.proximo_seq).map_err(erro)?.as_slice(),
-            )
-            .map_err(erro)?;
-            Ok(())
-        })();
+        let mut t = Transacao {
+            tx,
+            c: &mut c,
+            arm: self,
+            gravados: 0,
+            estado: true,
+            bytes: 0,
+            volume: Vec::new(),
+        };
+        let r = t.drenar_pendentes().and_then(|_| t.gravar_contadores());
         if let Err(e) = r {
-            let _ = tx.abort();
+            let _ = t.tx.abort();
+            *c = copia;
             return Err(falhou(e));
         }
-        tx.commit().map_err(|e| falhou(erro(e)))?;
+        if let Err(e) = t.tx.commit() {
+            *c = copia;
+            return Err(falhou(erro(e)));
+        }
         self.depois_do_commit(&mut c, true, 0);
         Ok(())
+    }
+
+    /// Guarda eventos de volume (pedaço, uso, plano, ferramenta, sinal de
+    /// vida) e o registro da sessão no lote em memória, sem transação. A
+    /// próxima transação (ou `fechar_lote`, no prazo) grava tudo em ordem.
+    ///
+    /// Evento que não é de volume, disco cheio ou lote em memória desligado:
+    /// grava na hora, numa transação, como antes (`escrever`).
+    pub fn gravar_volume(&self, sessao: Option<(&str, &Value)>, evs: Vec<EventoNovo>) -> Res<()> {
+        let direto = !self.lote_em_memoria()
+            || self.esta_cheio()
+            || evs.iter().any(|e| !evento_de_volume(e.nome));
+        if direto {
+            return self.escrever(|t| {
+                if let Some((id, v)) = sessao {
+                    t.sessao(id, v)?;
+                }
+                for ev in evs {
+                    t.evento(ev)?;
+                }
+                Ok(())
+            });
+        }
+        let mut c = self.escrita.lock().expect("trava de escrita");
+        if let Some((id, v)) = sessao {
+            if let Some(i) = c.pend_sessoes.iter().position(|(s, _)| s == id) {
+                c.pend_sessoes[i].1 = v.clone();
+            } else {
+                c.pend_sessoes.push((id.to_owned(), v.clone()));
+            }
+        }
+        let hora = hora_agora();
+        for ev in evs {
+            let tam = ev.dados["texto"].as_str().map_or(0, str::len) as u64 + 160;
+            c.pend_bytes += tam;
+            c.pend_eventos.push((ev, hora.clone()));
+        }
+        if c.lote_desde.is_none() {
+            c.lote_desde = Some(std::time::Instant::now());
+            self.lote_aberto.notify_one();
+        }
+        if c.pend_eventos.len() as u64 >= TETO_LOTE_GRAVACOES || c.pend_bytes >= TETO_LOTE_BYTES {
+            self.fechar_ja.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Liga ou desliga o lote em memória (desligado = comportamento antigo,
+    /// com `PRAZO_LOTE_ANTIGO`). Para medição e recuo.
+    pub fn definir_lote_em_memoria(&self, ligado: bool) {
+        if !ligado {
+            let _ = self.fechar_lote();
+        }
+        self.lote_em_memoria.store(ligado, Ordering::SeqCst);
+        let prazo = if ligado {
+            PRAZO_LOTE
+        } else {
+            PRAZO_LOTE_ANTIGO
+        };
+        self.prazo_lote_us
+            .store(prazo.as_micros() as u64, Ordering::SeqCst);
+    }
+
+    /// O lote em memória está ligado.
+    pub fn lote_em_memoria(&self) -> bool {
+        // Testes de unidade que simulam falha de escrita contam as
+        // transações de `escrever`: com a falha ligada, grava na hora.
+        #[cfg(test)]
+        if self.falhar_escritas.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.lote_em_memoria.load(Ordering::SeqCst)
+    }
+
+    /// Prazo do lote em vigor.
+    pub fn prazo_lote(&self) -> std::time::Duration {
+        std::time::Duration::from_micros(self.prazo_lote_us.load(Ordering::SeqCst))
     }
 
     /// Hora da primeira gravação do lote aberto.
@@ -654,7 +786,7 @@ impl Armazenamento {
     /// Com o armazenamento falhando, o lote não fecha: devolve o erro, e quem
     /// ia responder manda o erro no lugar.
     pub async fn esperar_duravel(&self) -> Res<()> {
-        let alvo = self.escrita.lock().expect("trava").geracao;
+        let alvo = self.geracao_atual();
         let mut rx = self.duravel.subscribe();
         loop {
             if *rx.borrow_and_update() >= alvo {
@@ -677,11 +809,12 @@ impl Armazenamento {
     }
 
     /// Geração atual de escrita (confirmada em memória; durável quando `observar_duravel()` a alcança).
+    /// Com lote em memória, conta como a próxima geração: a transação que o
+    /// grava é a próxima, sempre `Immediate` (ver `PRAZO_LOTE`), e o ACK ao
+    /// anfitrião só sai quando ela for durável.
     pub fn geracao_atual(&self) -> u64 {
-        self.escrita
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .geracao
+        let c = self.escrita.lock().unwrap_or_else(|e| e.into_inner());
+        c.geracao + u64::from(c.tem_pendentes())
     }
 
     /// Receptor de `watch` que avança sempre que um lote fecha de forma durável (ADR-001).
@@ -730,6 +863,16 @@ impl Armazenamento {
             bytes: 0,
             volume: Vec::new(),
         };
+        // O lote em memória vai antes do que esta transação traz (ordem dos
+        // `seq`), e a transação que o grava é durável (invariante do lote).
+        let drenou = match t.drenar_pendentes() {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = t.tx.abort();
+                *guarda = copia;
+                return Err(self.falha(e));
+            }
+        };
         let r = match f(&mut t) {
             Ok(r) => r,
             Err(e) => {
@@ -742,7 +885,7 @@ impl Armazenamento {
         let volume = std::mem::take(&mut t.volume);
         // Com o disco cheio, toda gravação fecha o lote: a falha aparece
         // para quem gravou, como antes (M-72).
-        let fechar = t.estado || Self::fecha_lote(t.c, bytes) || self.esta_cheio();
+        let fechar = t.estado || drenou || Self::fecha_lote(t.c, bytes) || self.esta_cheio();
         let r_commit = t.gravar_contadores().and_then(|_| {
             let mut tx = t.tx;
             if !fechar {
@@ -828,40 +971,25 @@ impl Armazenamento {
         if ate_valido <= c.confirmado_ate {
             return Ok(ate <= ultimo);
         }
-        let mut tx = self
-            .com_db(|d| d.begin_write().map_err(erro))
-            .map_err(|e| self.falha(e))?;
-        // A confirmação entra no lote: perdê-la numa queda só faz o servidor
+        // A confirmação entra no lote, sem transação própria: muda só em
+        // memória e vai para `meta` na próxima transação (`gravar_contadores`),
+        // que `fechar_lote` faz no prazo. Perdê-la numa queda só faz o servidor
         // receber de novo o que já tem.
-        let fechar = Self::fecha_lote(&c, 0);
-        if !fechar {
-            tx.set_durability(Durability::None)
-                .map_err(|e| self.falha(erro(e)))?;
-        }
         let mut liberados = 0u64;
         {
+            let tx = self.ler()?;
             let ev = tx.open_table(EVENTOS).map_err(erro)?;
             for r in ev.range(c.confirmado_ate + 1..=ate_valido).map_err(erro)? {
                 let (_, v) = r.map_err(erro)?;
                 liberados += v.value().len() as u64;
             }
-            let mut meta = tx.open_table(META).map_err(erro)?;
-            let nb = c.bytes_nao_confirmados.saturating_sub(liberados);
-            meta.insert(
-                "confirmado_ate",
-                serde_json::to_vec(&ate_valido).unwrap().as_slice(),
-            )
-            .map_err(erro)?;
-            meta.insert(
-                "bytes_nao_confirmados",
-                serde_json::to_vec(&nb).unwrap().as_slice(),
-            )
-            .map_err(erro)?;
         }
-        tx.commit().map_err(|e| self.falha(erro(e)))?;
         c.confirmado_ate = ate_valido;
         c.bytes_nao_confirmados = c.bytes_nao_confirmados.saturating_sub(liberados);
-        self.depois_do_commit(&mut c, fechar, 0);
+        if c.lote_desde.is_none() {
+            c.lote_desde = Some(std::time::Instant::now());
+            self.lote_aberto.notify_one();
+        }
         Ok(ate <= ultimo)
     }
 
@@ -877,54 +1005,66 @@ impl Armazenamento {
         }
         let alvo = (self.cfg.teto_registro_bytes.saturating_mul(HISTERESE_PODA_NUM))
             / HISTERESE_PODA_DEN;
+        let copia = c.clone();
         let tx = self
             .com_db(|d| d.begin_write().map_err(erro))
             .map_err(|e| self.falha(e))?;
-        let mut removidos = 0u64;
-        let bytes_antes = c.bytes_total;
-        {
-            let mut ev = tx.open_table(EVENTOS).map_err(erro)?;
-            let mut idx = tx.open_table(EV_SESSAO).map_err(erro)?;
-            while c.bytes_total > alvo {
-                let Some((seq, tam, sessao)) = ev.first().map_err(erro)?.map(|(k, v)| {
-                    let s = serde_json::from_slice::<Value>(v.value())
-                        .ok()
-                        .and_then(|j| j["sessao"].as_str().map(str::to_owned));
-                    (k.value(), v.value().len() as u64, s)
-                }) else {
-                    break;
-                };
-                if seq > c.confirmado_ate {
-                    break;
-                }
-                ev.remove(seq).map_err(erro)?;
-                if let Some(s) = sessao {
-                    idx.remove((s.as_str(), seq)).map_err(erro)?;
-                }
-                c.bytes_total = c.bytes_total.saturating_sub(tam);
-                removidos += 1;
+        let mut t = Transacao {
+            tx,
+            c: &mut c,
+            arm: self,
+            gravados: 0,
+            estado: true,
+            bytes: 0,
+            volume: Vec::new(),
+        };
+        let r = t
+            .drenar_pendentes()
+            .and_then(|_| t.podar_ate(alvo))
+            .and_then(|removidos| t.gravar_contadores().map(|_| removidos));
+        match r {
+            // Nada confirmado para tirar: desfaz sem `fsync`, e o lote em
+            // memória (se havia) volta a esperar o próximo fechamento.
+            Ok(0) => {
+                let _ = t.tx.abort();
+                *c = copia;
+                return Ok(());
             }
-            if removidos > 0 {
-                let mut meta = tx.open_table(META).map_err(erro)?;
-                meta.insert(
-                    "bytes_total",
-                    serde_json::to_vec(&c.bytes_total).unwrap().as_slice(),
-                )
-                .map_err(erro)?;
+            Ok(_) => {}
+            Err(e) => {
+                let _ = t.tx.abort();
+                *c = copia;
+                return Err(self.falha(e));
             }
         }
-        if removidos == 0 {
-            c.bytes_total = bytes_antes;
-            let _ = tx.abort();
-            return Ok(());
+        if let Err(e) = t.tx.commit() {
+            *c = copia;
+            return Err(self.falha(erro(e)));
         }
-        tx.commit().map_err(|e| self.falha(erro(e)))?;
         self.depois_do_commit(&mut c, true, 0);
+        Ok(())
+    }
+
+    /// Leitura que precisa ver o que já foi entregue a `gravar_volume`
+    /// (histórico, registro da sessão): grava o lote em memória antes. Sem
+    /// lote em memória não faz nada. Se a gravação falhar (disco cheio), a
+    /// leitura segue com o que está no arquivo, como antes do lote em
+    /// memória: ler não passa a falhar por causa dele.
+    fn drenar_para_ler(&self) -> Res<()> {
+        let tem = self
+            .escrita
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tem_pendentes();
+        if tem && let Err(e) = self.escrever(|_| Ok(())) {
+            eprintln!("motor: lote em memória não gravou antes da leitura: {e}");
+        }
         Ok(())
     }
 
     /// Eventos com `seq` em `[desde, ...)`, até `limite`, como bytes do envelope.
     pub fn eventos_desde(&self, desde: u64, limite: usize) -> Res<Vec<(u64, Vec<u8>)>> {
+        self.drenar_para_ler()?;
         let tx = self.ler()?;
         let ev = tx.open_table(EVENTOS).map_err(erro)?;
         let mut v = Vec::new();
@@ -972,6 +1112,7 @@ impl Armazenamento {
         desde: u64,
         limite: usize,
     ) -> Res<(Vec<Value>, bool)> {
+        self.drenar_para_ler()?;
         let tx = self.ler()?;
         let idx = tx.open_table(EV_SESSAO).map_err(erro)?;
         let ev = tx.open_table(EVENTOS).map_err(erro)?;
@@ -1005,6 +1146,7 @@ impl Armazenamento {
     }
 
     pub fn sessoes(&self) -> Res<Vec<Value>> {
+        self.drenar_para_ler()?;
         let tx = self.ler()?;
         let t = tx.open_table(SESSOES).map_err(erro)?;
         let mut v = Vec::new();
@@ -1018,6 +1160,7 @@ impl Armazenamento {
     }
 
     pub fn sessao(&self, id: &str) -> Res<Option<Value>> {
+        self.drenar_para_ler()?;
         let tx = self.ler()?;
         let t = tx.open_table(SESSOES).map_err(erro)?;
         Ok(t.get(id)
@@ -1124,6 +1267,7 @@ impl Transacao<'_> {
         let mut meta = self.tx.open_table(META).map_err(erro)?;
         for (k, v) in [
             ("proximo_seq", self.c.proximo_seq),
+            ("confirmado_ate", self.c.confirmado_ate),
             ("bytes_nao_confirmados", self.c.bytes_nao_confirmados),
             ("bytes_total", self.c.bytes_total),
         ] {
@@ -1131,6 +1275,52 @@ impl Transacao<'_> {
                 .map_err(erro)?;
         }
         Ok(())
+    }
+
+    /// Grava o lote em memória (registros de sessão e eventos, em ordem,
+    /// com a hora em que chegaram). Devolve se havia algo.
+    fn drenar_pendentes(&mut self) -> Res<bool> {
+        if !self.c.tem_pendentes() {
+            return Ok(false);
+        }
+        let sessoes = std::mem::take(&mut self.c.pend_sessoes);
+        let eventos = std::mem::take(&mut self.c.pend_eventos);
+        self.c.pend_bytes = 0;
+        for (id, v) in &sessoes {
+            self.sessao(id, v)?;
+        }
+        for (ev, hora) in eventos {
+            self.evento_em(ev, hora)?;
+        }
+        Ok(true)
+    }
+
+    /// M-34: tira os eventos mais antigos **já confirmados** até caber em
+    /// `alvo`. Evento não confirmado não sai por aqui. Devolve quantos saíram.
+    fn podar_ate(&mut self, alvo: u64) -> Res<u64> {
+        let mut removidos = 0u64;
+        let mut ev = self.tx.open_table(EVENTOS).map_err(erro)?;
+        let mut idx = self.tx.open_table(EV_SESSAO).map_err(erro)?;
+        while self.c.bytes_total > alvo {
+            let Some((seq, tam, sessao)) = ev.first().map_err(erro)?.map(|(k, v)| {
+                let s = serde_json::from_slice::<Value>(v.value())
+                    .ok()
+                    .and_then(|j| j["sessao"].as_str().map(str::to_owned));
+                (k.value(), v.value().len() as u64, s)
+            }) else {
+                break;
+            };
+            if seq > self.c.confirmado_ate {
+                break;
+            }
+            ev.remove(seq).map_err(erro)?;
+            if let Some(s) = sessao {
+                idx.remove((s.as_str(), seq)).map_err(erro)?;
+            }
+            self.c.bytes_total = self.c.bytes_total.saturating_sub(tam);
+            removidos += 1;
+        }
+        Ok(removidos)
     }
 
     fn gravar_envelope(&mut self, mut ev: EventoNovo, hora: String) -> Res<u64> {
@@ -1207,7 +1397,11 @@ impl Transacao<'_> {
     /// pedaço de texto não é gravado e devolve `None`; antes do próximo
     /// evento gravado da sessão vai um `lacuna`.
     pub fn evento(&mut self, ev: EventoNovo) -> Res<Option<u64>> {
-        let hora = hora_agora();
+        self.evento_em(ev, hora_agora())
+    }
+
+    /// Como `evento`, com a hora em que o evento chegou (lote em memória).
+    fn evento_em(&mut self, ev: EventoNovo, hora: String) -> Res<Option<u64>> {
         let degrau = self.arm.retencao_de(self.c).degrau;
         if ev.nome == "mensagem.pedaco" && degrau >= 2 {
             let s = ev.sessao.clone().unwrap_or_default();
