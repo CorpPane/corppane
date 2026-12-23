@@ -16,7 +16,7 @@ const RE_SEP = /^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/
 const PULAR_CLASSES = ['n3a-arq-acoes', 'md-tabela-cab', 'codigo-cab'];
 const PULAR_TAGS = new Set(['BUTTON', 'SVG', 'SCRIPT', 'STYLE', 'TEMPLATE', 'INPUT', 'TEXTAREA', 'SELECT', 'AUDIO', 'VIDEO', 'IMG', 'CANVAS']);
 const BLOCO = new Set(['DIV', 'UL', 'OL', 'LI', 'PRE', 'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'BLOCKQUOTE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'DETAILS', 'SUMMARY', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'FIGURE', 'NAV', 'ASIDE', 'DL', 'DT', 'DD', 'HR']);
-const HTML_MANTER = new Set(['P', 'DIV', 'UL', 'OL', 'LI', 'PRE', 'CODE', 'STRONG', 'B', 'EM', 'I', 'A', 'TABLE', 'THEAD', 'TBODY', 'TR', 'TH', 'TD', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE']);
+const HTML_MANTER = new Set(['P', 'DIV', 'UL', 'OL', 'LI', 'PRE', 'CODE', 'STRONG', 'B', 'EM', 'I', 'DEL', 'S', 'A', 'TABLE', 'THEAD', 'TBODY', 'TR', 'TH', 'TD', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE']);
 const ALIN_HTML = { centro: 'center', dir: 'right' };
 
 /** Parágrafos já lidos sem tabela (o formatar.js recria os <p> a cada pedaço; nada muda num <p> lido). */
@@ -120,14 +120,22 @@ function montarTabela(linhas, achado) {
   const corpo = [];
   for (let k = achado.i + 2; k < achado.fim; k++) {
     const cels = cortarCelulas(linhas[k]);
-    const tr = h('tr');
-    for (let col = 0; col < n; col++) tr.append(montarCelula('td', cels[col] || [], alins[col]));
-    corpo.push(tr);
+    corpo.push(Array.from({ length: n }, (_, col) => cels[col] || []));
   }
+  return caixaTabela(cab, corpo, alins);
+}
+
+/**
+ * Caixa da tabela (barra "tabela · N linhas" + Copiar) a partir do conteúdo das células: `cab` e cada
+ * linha de `corpo` são listas de células, e cada célula é uma lista de nós ou textos. Também usada
+ * pelo markdown completo do chat (n3a-markdown-chat.js, #105544).
+ */
+export function caixaTabela(cab, corpo, alins) {
+  const trs = corpo.map((cels) => h('tr', cels.map((c, col) => montarCelula('td', c, alins[col] || 'esq'))));
   const tabela = h('table.md-tabela',
-    h('thead', h('tr', cab.map((c, col) => montarCelula('th', c, alins[col])))),
-    h('tbody', corpo));
-  const qtd = corpo.length;
+    h('thead', h('tr', cab.map((c, col) => montarCelula('th', c, alins[col] || 'esq')))),
+    h('tbody', trs));
+  const qtd = trs.length;
   const rotulo = h('span', qtd > 1 ? `tabela · ${qtd} linhas` : 'tabela');
   const caixa = h('div.md-tabela-chat');
   const bt = botao('Copiar', {
@@ -320,6 +328,7 @@ export function htmlLimpo(raiz) {
     if (no.nodeType !== 1 || pular(no)) return '';
     const tag = tagDe(no);
     if (tag === 'BR') return '<br>';
+    if (tag === 'HR') return '<hr>';
     const cam = caminhoDe(no);
     if (cam) return tag === 'CODE' ? `<code>${escHtml(cam)}</code>` : escHtml(cam);
     const dentro = filhosHtml(no);
