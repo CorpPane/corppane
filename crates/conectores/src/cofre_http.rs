@@ -207,7 +207,7 @@ impl ServicoConectores {
             ));
         }
 
-        let repo = RepositorioC5::novo(self.pool_nucleo.clone(), self.pool_eventos.clone());
+        let repo = self.repo_c5();
         let aberto = repo
             .abrir_item_para_saida(
                 &self.cofre,
@@ -309,7 +309,7 @@ impl ServicoConectores {
         executavel: &str,
     ) -> Result<zeroize::Zeroizing<String>, Recusa> {
         let usuario = self.usuario_item(pessoa, conversa).await?;
-        let repo = RepositorioC5::novo(self.pool_nucleo.clone(), self.pool_eventos.clone());
+        let repo = self.repo_c5();
         let aberto = repo
             .abrir_item_para_saida(
                 &self.cofre,
@@ -342,7 +342,7 @@ impl ServicoConectores {
             funcionario_id: None,
             area_id: AREA_SEM_AREA.to_owned(),
         };
-        let repo = RepositorioC5::novo(self.pool_nucleo.clone(), self.pool_eventos.clone());
+        let repo = self.repo_c5();
         let aberto = repo
             .abrir_item_para_login_cli(
                 &self.cofre,
@@ -371,7 +371,7 @@ impl ServicoConectores {
         } else {
             conversa.agente.trim().to_owned()
         };
-        let repo = RepositorioC5::novo(self.pool_nucleo.clone(), self.pool_eventos.clone());
+        let repo = self.repo_c5();
         let criado = repo
             .criar_pedido_chave(
                 &PedidoCriarChaveSolicitacao {
@@ -395,6 +395,40 @@ impl ServicoConectores {
             "expira_em": criado.expira_em,
             "aviso": "A pessoa vê o pedido na tela de chaves. Quando ela cadastrar, use orq.http com este nome; o valor nunca volta para o agente.",
         }))
+    }
+
+    /// `orq.chave.listar()`: devolve somente metadados (nome, tipo, uso, alvos — zero valores)
+    /// dos itens do cofre liberados para o agente nesta área.
+    pub async fn listar_chaves_para_agente(
+        &self,
+        pessoa: &PessoaConector,
+        conversa: &ConversaConector,
+    ) -> Result<Value, Recusa> {
+        let usuario = self.usuario_item(pessoa, conversa).await?;
+        let repo = self.repo_c5();
+        let itens = repo
+            .listar_itens_para_agente(&usuario, agora_segundos())
+            .await
+            .map_err(|e| Recusa::nova(e.status, e.mensagem))?;
+        Ok(json!({ "chaves": itens, "total": itens.len() }))
+    }
+
+    /// Abre um item `tipo = senha` do cofre (local ou Proton Pass) exclusivamente para envio
+    /// intermediado à extensão Chrome (`preencher_cofre`). Devolve `(nome, valor, alvos)`.
+    pub async fn abrir_senha_para_navegador(
+        &self,
+        pessoa: &PessoaConector,
+        conversa: &ConversaConector,
+        nome: &str,
+        url_ou_origem: Option<&str>,
+    ) -> Result<(String, zeroize::Zeroizing<String>, Vec<String>), Recusa> {
+        let usuario = self.usuario_item(pessoa, conversa).await?;
+        let repo = self.repo_c5();
+        let aberto = repo
+            .abrir_senha_para_navegador(&self.cofre, &usuario, nome, url_ou_origem, agora_segundos())
+            .await
+            .map_err(|e| Recusa::nova(e.status, e.mensagem))?;
+        Ok((aberto.item.nome, aberto.valor, aberto.item.alvos))
     }
 }
 

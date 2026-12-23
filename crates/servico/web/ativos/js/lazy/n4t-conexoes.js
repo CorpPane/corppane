@@ -38,6 +38,31 @@ const normalizarAlvosChave = (alvos) => {
   }
   return [...vistos].sort();
 };
+const parsearAlvosTexto = (bruto) => {
+  const partes = String(bruto || '')
+    .split(/[\n,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => {
+      if (s.startsWith('conector:')) return s.toLowerCase();
+      try {
+        const u = new URL(s.startsWith('http://') || s.startsWith('https://') ? s : `https://${s}`);
+        if (u.protocol === 'https:') return u.origin.toLowerCase();
+      } catch { /* devolve texto aparado para o servidor validar */ }
+      return s;
+    });
+  return normalizarAlvosChave(partes);
+};
+const sugerirNomeChave = (titulo) => {
+  const limpo = String(titulo || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 64);
+  return limpo.length >= 2 ? limpo : '';
+};
 const souAdminPessoa = () => souAdmin() && souPessoa();
 const CAMINHO_PEDIDOS_CONECTOR = '/api/v1/conexoes/conectores/pedidos';
 /** Ações que o servidor ainda não oferece (c7_conectores.rs ROTAS: sem criar/testar conector nem
@@ -911,7 +936,10 @@ export class PainelChaves {
             return h('tr', { 'data-cofre': txt(v.id) },
               h('td', seguro(v.nome)),
               h('td', PROVEDOR[txt(v.provedor)] || txt(v.provedor, '—')),
-              h('td', seloEstado(txt(v.estado, 'nao_testado'))),
+              h('td', seloEstado(txt(v.estado, 'nao_testado')),
+                v.estado === 'erro' && txt(v.ultimo_erro_sanitizado)
+                  ? h('div.apoio', seguro(v.ultimo_erro_sanitizado))
+                  : null),
               h('td.num', String(d.chaves.filter((c) => txt(c.cofre_id) === txt(v.id)).length)),
               h('td', quando(v.ultimo_teste_em)),
               h('td', podeTestar ? botao('Testar', { classe: 'pequeno', 'data-acao': 'testar-cofre' }, () => this.testarCofre(v)) : null));
@@ -932,20 +960,97 @@ export class PainelChaves {
   }
 
   abrirNovaChave(cofres = []) {
-    const locais = lista(cofres).filter((v) => txt(v.id) && txt(v.provedor, 'local_hkdf') === 'local_hkdf');
-    if (!locais.length) {
-      avisar('Crie primeiro um cofre local para guardar chaves.', true);
+    const elegiveis = lista(cofres).filter((v) => txt(v.id) && (txt(v.provedor, 'local_hkdf') === 'local_hkdf' || txt(v.provedor) === 'proton_pass'));
+    if (!elegiveis.length) {
+      avisar('Crie primeiro um cofre local ou conecte o Proton Pass para guardar chaves.', true);
       return;
     }
     const nomeInp = h('input.campo.mono', { type: 'text', autocomplete: 'off', maxlength: '80', placeholder: 'Ex.: OPENAI_API_KEY', 'aria-label': 'Nome da chave' });
-    let cofreId = txt(locais[0].id);
-    const selCofre = seletor('Cofre de destino', locais.map((v) => [txt(v.id), `${txt(v.nome, txt(v.id))} (${ESCOPO_COFRE[txt(v.escopo)] || txt(v.escopo)})`]), cofreId, {
-      'aria-label': 'Cofre de destino',
-      on: { change: (e) => { cofreId = e.target.value; } },
-    });
+    let cofreId = txt(elegiveis[0].id);
+    const cofreAtual = () => elegiveis.find((v) => txt(v.id) === cofreId) || elegiveis[0];
+    const ehProtonAtual = () => txt(cofreAtual().provedor) === 'proton_pass';
+
     const seg = campoSegredo('Valor / segredo');
-    const servInp = h('input.campo', { type: 'text', autocomplete: 'off', maxlength: '80', placeholder: 'Ex.: openai, stripe, cloudflare', 'aria-label': 'Serviço (opcional)' });
+    const refInp = h('input.campo.mono', { type: 'text', autocomplete: 'off', maxlength: '512', placeholder: 'pass://Cofre/Item/password', 'aria-label': 'Referência Proton Pass', 'data-campo': 'referencia-proton' });
+    const caixaProtonLista = h('div.apoio', { hidden: true, 'data-lista-proton': '1' });
+    const btBuscarProton = botao('Buscar itens no Proton Pass', { classe: 'pequeno fantasma', 'data-acao': 'buscar-itens-proton' }, async () => {
+      caixaProtonLista.hidden = false;
+      limpar(caixaProtonLista, 'Carregando metadados do Proton Pass…');
+      try {
+        const { dados } = await ler(`/api/v1/conexoes/cofres/${enc(cofreId)}/itens`);
+        const itens = lista(dados && dados.itens);
+        if (!itens.length) {
+          limpar(caixaProtonLista, 'Nenhum item encontrado nos cofres visíveis deste token.');
+          return;
+        }
+        let idxItem = 0;
+        let campoSel = lista(itens[0].campos)[0] || 'password';
+        const selCampo = seletor('Campo', (lista(itens[0].campos).length ? lista(itens[0].campos) : ['password']).map((c) => [c, c]), campoSel, {
+          'data-campo': 'proton-item-campo',
+          on: { change: (e) => { campoSel = e.target.value; } },
+        });
+        const selItem = seletor('Item no Proton Pass', itens.map((it, i) => [String(i), `${txt(it.cofre)} / ${txt(it.titulo)} (${txt(it.tipo, 'item')})`]), '0', {
+          'data-campo': 'proton-item',
+          on: {
+            change: (e) => {
+              idxItem = Number(e.target.value) || 0;
+              const it = itens[idxItem] || itens[0];
+              const campos = lista(it.campos).length ? lista(it.campos) : ['password'];
+              campoSel = campos[0];
+              limpar(selCampo, ...campos.map((c) => h('option', { value: c }, c)));
+              selCampo.value = campoSel;
+            },
+          },
+        });
+        const btUsar = botao('Usar referência', { classe: 'pequeno', 'data-acao': 'aplicar-item-proton' }, () => {
+          const it = itens[idxItem] || itens[0];
+          const cofreRef = txt(it.cofre) || txt(it.share_id);
+          const itemRef = txt(it.titulo) || txt(it.item_id);
+          refInp.value = `pass://${cofreRef}/${itemRef}/${campoSel}`;
+          if (!nomeInp.value.trim()) nomeInp.value = sugerirNomeChave(it.titulo);
+          if (txt(it.tipo) === 'login' && (campoSel === 'password' || campoSel === 'totp')) {
+            modoUso = 'senha';
+            selModo.value = 'senha';
+            avisoProc.hidden = true;
+          }
+          const origens = parsearAlvosTexto(lista(it.urls).join(', ')).filter((u) => u.startsWith('https://'));
+          if (origens.length && !alvosInp.value.trim()) alvosInp.value = origens.join(', ');
+          avisar(`Referência preenchida (${txt(it.titulo)} · ${campoSel}).`);
+        });
+        limpar(caixaProtonLista, h('div.acoes', selItem, selCampo, btUsar));
+      } catch (e) {
+        limpar(caixaProtonLista, textoErro(e));
+      }
+    });
+    const blocoSegredoLocal = h('div', seg.el);
+    const blocoRefProton = h('div', { hidden: !ehProtonAtual() },
+      h('label.rotulo', 'Referência Proton Pass', refInp),
+      h('div.acoes', btBuscarProton),
+      caixaProtonLista,
+    );
+    const atualizarModoCofre = () => {
+      const p = ehProtonAtual();
+      blocoSegredoLocal.hidden = p;
+      blocoRefProton.hidden = !p;
+      if (!p) caixaProtonLista.hidden = true;
+    };
+    atualizarModoCofre();
+
+    const selCofre = seletor('Cofre de destino', elegiveis.map((v) => {
+      const prov = txt(v.provedor) === 'proton_pass' ? 'Proton Pass · ' : '';
+      return [txt(v.id), `${txt(v.nome, txt(v.id))} (${prov}${ESCOPO_COFRE[txt(v.escopo)] || txt(v.escopo)})`];
+    }), cofreId, {
+      'aria-label': 'Cofre de destino',
+      on: {
+        change: (e) => {
+          cofreId = e.target.value;
+          atualizarModoCofre();
+        },
+      },
+    });
+    const servInp = h('input.campo', { type: 'text', autocomplete: 'off', maxlength: '80', placeholder: 'Ex.: openai, stripe, instagram', 'aria-label': 'Serviço (opcional)' });
     const finInp = h('input.campo', { type: 'text', autocomplete: 'off', maxlength: '240', placeholder: 'Uso da chave (opcional)', 'aria-label': 'Finalidade (opcional)' });
+    const alvosInp = h('input.campo.mono', { type: 'text', autocomplete: 'off', maxlength: '600', placeholder: 'Ex.: origem https do site ou conector:slug (separados por vírgula)', 'aria-label': 'Origens / alvos permitidos (opcional)', 'data-campo': 'alvos-chave' });
     let modoUso = 'intermediado';
     const avisoProc = h('p.alerta', { hidden: true, 'data-aviso-processo': '1' }, AVISO_MODO_PROCESSO);
     const selModo = seletor('Modo de uso', Object.entries(MODOS_CHAVE).map(([k, v]) => [k, v.rotulo]), modoUso, {
@@ -961,20 +1066,27 @@ export class PainelChaves {
       titulo: 'Adicionar chave no cofre',
       rotuloOk: 'Guardar chave',
       corpo: [
-        h('p.apoio', 'O segredo entra cifrado por HKDF e nunca volta na tela nem em logs.'),
+        h('p.apoio', 'O segredo (ou a referência pass:// do Proton Pass) entra cifrado por HKDF e nunca volta na tela nem em logs.'),
         h('label.rotulo', 'Nome', nomeInp),
         h('label.rotulo', 'Cofre', selCofre),
-        seg.el,
+        blocoSegredoLocal,
+        blocoRefProton,
         h('label.rotulo', 'Modo de uso', selModo),
         avisoProc,
+        h('label.rotulo', 'Alvos permitidos (origens https:// ou conector:slug)', alvosInp),
         h('label.rotulo', 'Serviço', servInp),
         h('label.rotulo', 'Finalidade', finInp),
       ],
       enviar: async () => {
         const nome = nomeInp.value.trim().toUpperCase();
         if (!nome) throw 'Informe o nome da chave.';
-        if (!seg.input.value) throw 'Informe o valor da chave.';
-        const alvoCofre = locais.find((v) => txt(v.id) === cofreId) || locais[0];
+        const alvoCofre = cofreAtual();
+        const ehProton = txt(alvoCofre.provedor) === 'proton_pass';
+        if (ehProton) {
+          if (!refInp.value.trim().startsWith('pass://')) throw 'Informe a referência no formato pass://<Cofre>/<Item>/<Campo>.';
+        } else if (!seg.input.value) {
+          throw 'Informe o valor da chave.';
+        }
         const escopo = txt(alvoCofre.escopo, 'time');
         const dono_ou_app_id = escopo === 'pessoal'
           ? txt(estado.eu && estado.eu.pessoa)
@@ -986,9 +1098,10 @@ export class PainelChaves {
           dono_ou_app_id: dono_ou_app_id || null,
         }, this.obter);
         if (!desafio) return false;
-        const valor = seg.lerEZerar();
+        const valor = ehProton ? refInp.value.trim() : seg.lerEZerar();
         const servico = servInp.value.trim();
         const finalidade = finInp.value.trim();
+        const alvos = parsearAlvosTexto(alvosInp.value);
         const criado = await mudar('POST', '/api/v1/conexoes/chaves', {
           nome,
           escopo,
@@ -1001,9 +1114,9 @@ export class PainelChaves {
         });
         const novaId = txt(criado && criado.dados && ((criado.dados.chave && criado.dados.chave.id) || criado.dados.id));
         let avisoModo = null;
-        if (modoUso !== 'intermediado' && novaId) {
+        if ((modoUso !== 'intermediado' || alvos.length > 0) && novaId) {
           const spec = MODOS_CHAVE[modoUso] || MODOS_CHAVE.intermediado;
-          const alvoModelo = { chave_id: novaId, tipo: spec.tipo, uso: spec.uso, alvos: [], area_id: null };
+          const alvoModelo = { chave_id: novaId, tipo: spec.tipo, uso: spec.uso, alvos, area_id: null };
           try {
             const desafioModelo = await desafioCofre(escopo, 'conexoes.chaves.modelo', alvoModelo, this.obter);
             if (!desafioModelo) {
@@ -1012,7 +1125,7 @@ export class PainelChaves {
               await mudar('PUT', `/api/v1/conexoes/chaves/${enc(novaId)}/modelo`, {
                 tipo: spec.tipo,
                 uso: spec.uso,
-                alvos: [],
+                alvos,
                 area_id: null,
                 desafio_id: desafioModelo,
               });
@@ -1087,7 +1200,9 @@ export class PainelChaves {
     return h('article.cartao.orq-card.n4t-chave', { 'data-chave': nome, 'data-destaque': this.destaque === nome ? '1' : undefined },
       h('div.orq-card-cab', h('strong.mono', seguro(nome)), h('span.mono.apoio', txt(c.sufixo_mascarado, '••••')),
         h('span.selo', { 'data-uso-chave': txt(c.uso) || 'intermediado' }, rotuloUsoChave(c)),
+        c.tipo_valor === 'referencia_externa' ? h('span.selo', { 'data-ref-externa': '1' }, 'Ref. externa') : null,
         h('span.selo', { 'data-cofre-chave': txt(c.cofre_id) }, cofre ? seguro(cofre.nome) : 'Cofre não listado')),
+      lista(c.alvos).length ? h('p.apoio.mono', `Alvos: ${lista(c.alvos).join(', ')}`) : null,
       venceLogo ? h('p.alerta', { 'data-vence': '1' }, expira * 1000 < Date.now() ? 'Venceu em ' : 'Vence em ', quando(expira), '.') : null,
       h('div.orq-card-meta', temAgentes ? pilhaAgentes(agentes) : null, h('span', 'Trocada em ', quando(c.rotacionado_em))),
       souPessoa() ? h('div.acoes',
@@ -1125,6 +1240,15 @@ export class PainelChaves {
     if (!id) { avisar('Esta chave veio sem id; recarregue a lista.', true); return; }
     let modo = modoAtualChave(c);
     const avisoProc = h('p.alerta', { hidden: modo !== 'processo', 'data-aviso-processo': '1' }, AVISO_MODO_PROCESSO);
+    const alvosInp = h('input.campo.mono', {
+      type: 'text',
+      autocomplete: 'off',
+      maxlength: '600',
+      value: normalizarAlvosChave(c.alvos).join(', '),
+      placeholder: 'Ex.: origem https do site ou conector:slug (separados por vírgula)',
+      'aria-label': 'Origens / alvos permitidos',
+      'data-campo': 'alvos-chave',
+    });
     const sel = seletor('Modo de uso', Object.entries(MODOS_CHAVE).map(([k, v]) => [k, v.rotulo]), modo, {
       'data-campo': 'modo-chave',
       on: {
@@ -1138,13 +1262,14 @@ export class PainelChaves {
       titulo: `Modo de uso · ${nome}`,
       rotuloOk: 'Aplicar modo',
       corpo: [
-        h('p.apoio', 'Define se a chave fica só no servidor ou se pode ser entregue a comandos/CLIs autorizados nos nós.'),
+        h('p.apoio', 'Define se a chave fica só no servidor (orq.http ou preenchimento de senha no navegador) ou se pode ser entregue a comandos/CLIs autorizados nos nós.'),
         h('label.rotulo', 'Modo de uso', sel),
+        h('label.rotulo', 'Alvos permitidos (origens https:// ou conector:slug)', alvosInp),
         avisoProc,
       ],
       enviar: async () => {
         const spec = MODOS_CHAVE[modo] || MODOS_CHAVE.intermediado;
-        const alvos = normalizarAlvosChave(c.alvos);
+        const alvos = parsearAlvosTexto(alvosInp.value);
         const areaId = txt(c.area_id) || null;
         const alvo = { chave_id: id, tipo: spec.tipo, uso: spec.uso, alvos, area_id: areaId };
         const desafio = await desafioCofre(txt(c.escopo), 'conexoes.chaves.modelo', alvo, this.obter);
@@ -1298,17 +1423,24 @@ export class PainelChaves {
 
   abrirCofreExterno(provedor) {
     const rotulo = PROVEDOR[provedor] || provedor;
+    const ehProton = provedor === 'proton_pass';
     const nome = h('input.campo', { type: 'text', autocomplete: 'off', maxlength: '64', placeholder: `Ex.: ${rotulo} Produção`, 'aria-label': 'Nome do cofre externo' });
     let escopo = 'time';
-    const seg = campoSegredo(`Token / credencial (${rotulo})`);
+    const seg = campoSegredo(ehProton ? 'Personal Access Token (pst_…::…)' : `Token / credencial (${rotulo})`);
+    const visInp = ehProton
+      ? h('input.campo', { type: 'text', autocomplete: 'off', maxlength: '400', placeholder: 'Opcional: nomes dos cofres separados por vírgula (ex.: Agentes, Muse)', 'aria-label': 'Cofres visíveis (opcional)', 'data-campo': 'cofres-visiveis' })
+      : null;
     dialogoForm({
       titulo: `Conectar ${rotulo}`,
       rotuloOk: 'Conectar cofre',
       corpo: [
-        h('p.apoio', `Guarda a credencial do CLI/token do ${rotulo} cifrada em HKDF para validar acesso deste servidor.`),
+        h('p.apoio', ehProton
+          ? 'Cole um Personal Access Token do Proton Pass (gerado via pass-cli pat create ou pass-cli agent create) restrito aos cofres desejados. A credencial fica cifrada em HKDF e o servidor resolve referências pass:// sob demanda sem copiar senhas.'
+          : `Guarda a credencial do CLI/token do ${rotulo} cifrada em HKDF para validar acesso deste servidor.`),
         h('label.rotulo', 'Nome', nome),
         h('label.rotulo', 'Quem usa', segmentos('Escopo do cofre externo', [['time', 'Time'], ['pessoal', 'Só eu']], escopo, (v) => { escopo = v; }, 'escopo-cofre-ext')),
         seg.el,
+        visInp ? h('label.rotulo', 'Cofres visíveis no Proton Pass (opcional)', visInp) : null,
       ],
       enviar: async () => {
         const n = nome.value.trim();
@@ -1318,8 +1450,16 @@ export class PainelChaves {
         const desafio = await desafioCofre(escopo, 'conexoes.cofres.criar', alvo, this.obter);
         if (!desafio) return false;
         const credencial = seg.lerEZerar();
-        await mudar('POST', '/api/v1/conexoes/cofres', { ...alvo, credencial, desafio_id: desafio });
-        avisar(`${rotulo} conectado. Use Testar para verificar o CLI neste servidor.`);
+        const cofres_visiveis = visInp
+          ? visInp.value.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean)
+          : [];
+        await mudar('POST', '/api/v1/conexoes/cofres', {
+          ...alvo,
+          credencial,
+          ...(cofres_visiveis.length ? { cofres_visiveis } : {}),
+          desafio_id: desafio,
+        });
+        avisar(`${rotulo} conectado. Clique em Testar para validar a autenticação real.`);
         this.rec.carregar(true);
       },
     });

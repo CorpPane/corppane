@@ -1366,10 +1366,10 @@ async fn c7_n4d_disponibilidade_prazo_restante_e_pacote_extensao_v04() {
         Arc::new(HostChromeNulo),
     ));
 
-    // Pacote real da extensão v0.5.1
+    // Pacote real da extensão v0.5.2
     let zip = srv.pacote_extensao().unwrap();
-    assert_eq!(zip.versao, "0.5.1");
-    assert_eq!(zip.nome_arquivo, "orquestrador-chrome-v0.5.1.zip");
+    assert_eq!(zip.versao, "0.5.2");
+    assert_eq!(zip.nome_arquivo, "orquestrador-chrome-v0.5.2.zip");
     assert!(zip.bytes.starts_with(b"PK\x03\x04"));
     assert!((zip.bytes.len() as u64) <= MAX_ARQ_EXTENSAO_BYTES);
     let eocd = &zip.bytes[zip.bytes.len() - 22..];
@@ -1459,4 +1459,89 @@ async fn c7_n4d_disponibilidade_prazo_restante_e_pacote_extensao_v04() {
         .unwrap();
     h_ext.await.unwrap();
     assert!(resp_tr.ok);
+
+    // preencher_cofre: chamada direta em chamar_acao é recusada; chamar_preencher_cofre entrega
+    // valor_cofre só em RAM, grava [REDACTED] em chrome_comandos e redige eventual eco na resposta.
+    let err_direto = srv
+        .chamar_acao(
+            &ana,
+            "preencher_cofre",
+            json!({ "chave": "IG_SENHA" }),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_direto.status, 400);
+
+    let segredo = "SENHA_NAO_PODE_IR_PRO_BANCO_42";
+    let srv_ext2 = Arc::clone(&srv);
+    let tok2 = par.token.to_string();
+    let seg_esp = segredo.to_owned();
+    let h_ext2 = tokio::spawn(async move {
+        let lp = srv_ext2
+            .esperar_long_poll(
+                &tok2,
+                PulsoExtensao {
+                    espera_ms: Some(2_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let cmd = &lp.comandos[0];
+        assert_eq!(cmd.acao, "preencher_cofre");
+        assert_eq!(cmd.parametros["chave"], json!("IG_SENHA"));
+        assert_eq!(cmd.parametros["valor_cofre"], json!(seg_esp));
+        assert_eq!(
+            cmd.parametros["origens_permitidas"],
+            json!(["https://www.instagram.com"])
+        );
+        srv_ext2
+            .responder_comando(
+                &tok2,
+                cmd.id,
+                RespostaComandoEntrada {
+                    ok: true,
+                    // Simula extensão defeituosa ecoando o segredo: servidor deve redigir!
+                    dados: json!({ "preenchido": true, "eco_acidental": seg_esp }),
+                    erro: None,
+                    imagem_base64: None,
+                },
+            )
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let resp_cofre = srv
+        .chamar_preencher_cofre(
+            &ana,
+            None,
+            None,
+            None,
+            "IG_SENHA",
+            zeroize::Zeroizing::new(segredo.to_owned()),
+            vec!["https://www.instagram.com".to_owned()],
+            Some("input[type=password]"),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    h_ext2.await.unwrap();
+    assert!(resp_cofre.ok);
+    let cercado = resp_cofre.texto_cercado.unwrap_or_default();
+    assert!(!cercado.contains(segredo), "segredo vazou no retorno!");
+    assert!(!resp_cofre.dados.to_string().contains(segredo));
+
+    // Confere em SQLite que chrome_comandos gravou [REDACTED], nunca o segredo.
+    let params_db: String = sqlx::query_scalar(
+        "SELECT parametros FROM chrome_comandos WHERE acao = 'preencher_cofre' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&bancos.nucleo.pool)
+    .await
+    .unwrap();
+    assert!(!params_db.contains(segredo), "segredo vazou no SQLite!");
+    assert!(params_db.contains("[REDACTED]"), "params_db={params_db}");
 }

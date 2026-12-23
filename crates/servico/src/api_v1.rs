@@ -374,6 +374,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/conexoes/cofres"),
     ("DELETE", "/api/v1/conexoes/cofres/{id}"),
     ("POST", "/api/v1/conexoes/cofres/{id}/testar"),
+    ("GET", "/api/v1/conexoes/cofres/{id}/itens"),
     ("PUT", "/api/v1/conexoes/cofres/{id}/acessos"),
     ("PUT", "/api/v1/conexoes/cofres/{id}/credencial"),
     ("GET", "/api/v1/conexoes/chaves"),

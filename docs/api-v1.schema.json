@@ -31256,6 +31256,93 @@
         }
       }
     },
+    "/api/v1/conexoes/cofres/{id}/itens": {
+      "get": {
+        "summary": "I-2g: lista metadados de itens de cofre externo Proton Pass (zero segredos)",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ok",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "auth.* / permissão (S-44)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "S-44: cofre.nao_encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "S-44: servidor.nao_ligado (provedor sem listagem)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "S-44: chave.cofre_externo_indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "S-44: servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/conexoes/cofres/{id}/acessos": {
       "put": {
         "summary": "I-2g: ligada (Z8)",
@@ -46680,26 +46767,6 @@
               }
             }
           },
-          "409": {
-            "description": "S-44: conflito devolvido pelo domínio da extensão",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Erro"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "S-44: hospedagem.dominio_portal_ausente, extensao.caixa_sem_destino ou servidor.indisponivel",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Erro"
-                }
-              }
-            }
-          },
           "403": {
             "description": "acesso.negado: conta do dono da sessão inativa ou sem acesso à Caixa",
             "content": {
@@ -46710,8 +46777,28 @@
               }
             }
           },
+          "409": {
+            "description": "S-44: conflito devolvido pelo domínio da extensão",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "413": {
             "description": "conteudo.grande_demais: soma dos prints anexados excede 4 MiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "S-44: hospedagem.dominio_portal_ausente, extensao.caixa_sem_destino ou servidor.indisponivel",
             "content": {
               "application/json": {
                 "schema": {

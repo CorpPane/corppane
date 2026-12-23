@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use nucleo_fundacao::cofre::{Cofre, EscopoCofre};
@@ -81,6 +82,15 @@ use crate::c5::versoes::{
     OperacaoHistoricoGit, avaliar_operacao_historico, avaliar_rate_limit_sync,
     classificar_caminho_relativo, deve_emitir_aviso_sync_deduplicado, validar_caminho_relativo_c5,
     validar_config_sync_area,
+};
+use crate::c5::cofre_externo::{
+    ExecutorProtonPassCli, ItemProtonResumo, ReferenciaProtonPass, ResolvedorCofreExterno,
+    ResultadoTesteProton,
+};
+pub use crate::c5::cofre_externo::{
+    CofreProtonResumo, FutCofreExterno, ItemProtonResumo as ItemCofreProtonResumo,
+    ReferenciaProtonPass as ReferenciaProtonPassC5, ResolvedorCofreExterno as PortaCofreExterno,
+    ResultadoTesteProton as ResultadoTesteProtonC5,
 };
 use crate::c5::{
     ErroC5, PapelConta, TipoAtor, contem_controle_ou_m73, gerar_token_csprng_hex,
@@ -5142,6 +5152,7 @@ fn papel_area_str(p: PapelArea) -> &'static str {
 pub struct RepositorioC5 {
     pool_nucleo: SqlitePool,
     pool_eventos: SqlitePool,
+    resolvedor_externo: Arc<dyn ResolvedorCofreExterno>,
 }
 
 impl RepositorioC5 {
@@ -5162,7 +5173,18 @@ impl RepositorioC5 {
         Self {
             pool_nucleo,
             pool_eventos,
+            resolvedor_externo: Arc::new(ExecutorProtonPassCli::padrao()),
         }
+    }
+
+    /// Injeta um resolvedor de cofre externo customizado (usado em testes sem CLI/rede).
+    pub fn com_resolvedor_externo(mut self, resolvedor: Arc<dyn ResolvedorCofreExterno>) -> Self {
+        self.resolvedor_externo = resolvedor;
+        self
+    }
+
+    pub fn resolvedor_externo(&self) -> Arc<dyn ResolvedorCofreExterno> {
+        Arc::clone(&self.resolvedor_externo)
     }
 
     pub fn pool_nucleo(&self) -> &SqlitePool {
@@ -11384,14 +11406,35 @@ impl RepositorioC5 {
         ok: bool,
         agora_s: i64,
     ) -> Result<(), ErroC5> {
+        self.marcar_teste_cofre_com_detalhe(ctx, pessoa_atual, cofre_id, ok, None, agora_s)
+            .await
+    }
+
+    /// Grava o resultado do teste do cofre com resumo sanitizado opcional em caso de erro.
+    pub async fn marcar_teste_cofre_com_detalhe(
+        &self,
+        ctx: &ContextoAutorizacaoC5,
+        pessoa_atual: &str,
+        cofre_id: &str,
+        ok: bool,
+        detalhe_erro: Option<&str>,
+        agora_s: i64,
+    ) -> Result<(), ErroC5> {
         validar_autorizacao_c5(ctx, TipoOperacaoC5::Mutacao, false, false)?;
         let pessoa_ok = validar_identificador_simples(pessoa_atual, "pessoa_atual", 128)?;
         let id_ok = validar_identificador_simples(cofre_id, "cofre_id", 128)?;
         let eh_admin = ctx.papel_conta.eh_administrador();
+        let erro_limpo = detalhe_erro
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| crate::texto::cortar_chars(s, 220, true));
         let (estado, erro_sanitizado): (&str, Option<&str>) = if ok {
             ("ativo", None)
         } else {
-            ("erro", Some("Falha no teste do cofre."))
+            (
+                "erro",
+                Some(erro_limpo.as_deref().unwrap_or("Falha no teste do cofre.")),
+            )
         };
 
         let escopo = tx_imediata!(&self.pool_nucleo, "marcar_teste_cofre", async |conn| {
@@ -11707,7 +11750,7 @@ impl RepositorioC5 {
                     "Chave mestra HKDF indisponível para cifrar segredo.",
                 )
             })?;
-        let sufixo_mascarado = calcular_sufixo_mascarado(&pedido.valor);
+        let sufixo_padrao = calcular_sufixo_mascarado(&pedido.valor);
         let chave_id = format!("chv_{}", gerar_token_csprng_hex(16)?);
         let etag = format!("\"chv-{}\"", gerar_token_csprng_hex(16)?);
 
@@ -11725,10 +11768,13 @@ impl RepositorioC5 {
                     "Cofre destino não encontrado.",
                 ));
             };
-            let tipo_valor = if provedor_str == "local_hkdf" {
-                TipoValorChave::SecretoLocal
+            let (tipo_valor, sufixo_mascarado) = if provedor_str == "local_hkdf" {
+                (TipoValorChave::SecretoLocal, sufixo_padrao.clone())
+            } else if provedor_str == "proton_pass" {
+                let ref_p = ReferenciaProtonPass::parsear(&pedido.valor)?;
+                (TipoValorChave::ReferenciaExterna, ref_p.sufixo_mascarado())
             } else {
-                TipoValorChave::ReferenciaExterna
+                (TipoValorChave::ReferenciaExterna, sufixo_padrao.clone())
             };
 
             sqlx::query(
