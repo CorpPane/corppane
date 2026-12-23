@@ -1226,7 +1226,8 @@ mod testes {
     fn versao_fora_da_faixa_e_desconhecida() {
         let t = Tabela::embutida();
         assert!(t.entrada("claude", "0.111.9").is_none());
-        assert!(t.entrada("claude", "0.113.0").is_none());
+        assert!(t.entrada("claude", "0.119.2").is_some());
+        assert!(t.entrada("claude", "0.120.0").is_none());
         assert!(t.entrada("claude", "0.112.1-preview.2").is_none());
         assert!(t.entrada("outro", "1.0.0").is_none());
     }

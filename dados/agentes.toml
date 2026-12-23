@@ -74,8 +74,8 @@ executavel = "claude-agent-acp"
 argumentos = []
 # Faixa de versões a que esta entrada se aplica: [minima, maxima_exclusiva).
 versao_minima = "0.112.0"
-versao_maxima_exclusiva = "0.113.0"
-versoes_medidas = ["0.112.0"]          # fonte: espec (M-18, M-21, M-27, M-37, M-54)
+versao_maxima_exclusiva = "0.120.0"
+versoes_medidas = ["0.112.0", "0.119.2"] # 0.119.2 medida em 23/12/2026 (Opus 5.6 / Sonnet 5.6, ACP v1, modos e _claude/model preservados)
 protocolo_acp = 1
 
 [agente.credenciais]
@@ -203,9 +203,9 @@ opcoes_proibidas = ["extraArgs", "pathToClaudeCodeExecutable", "executable"]
 # do agente: na entrega 3, com `haiku` fixado, uma resposta veio do Opus.
 uso_modelo_meta = "_claude/model"
 # Consumo integrado no CorpPane: medição ativa de cota via
-# `perfil.conferir { ler_uso: true }`, fixada no CLI `2.1.337` (0 tokens; parsing do texto
-# devolvido por `/usage --output-format json`).
-comando_uso = { executavel = "/opt/corppane/adaptadores/claude-2.1.337/claude", argumentos = ["-p", "/usage", "--output-format", "json"] }
+# `perfil.conferir { ler_uso: true }`, pelo binário ativo em /opt/corppane/adaptadores/bin/claude
+# (provado em 2.1.337 e 2.1.357; 0 tokens; parsing do texto devolvido por `/usage --output-format json`).
+comando_uso = { executavel = "/opt/corppane/adaptadores/bin/claude", argumentos = ["-p", "/usage", "--output-format", "json"] }
 
 [agente.config_imposta]
 # M-56 e regra P-6: onde o agente procura configuração gerenciada no Linux.
@@ -230,12 +230,14 @@ executavel = "claude"
 # Versões que passaram na prova com a CLI real (teste `prova_cli_real_modo_seguro`, só com
 # MOTOR_PROVA_REVISOR_CLI=1). Versão fora da lista não serve até provar de novo (falha fechada).
 # 2.1.337: provada em produção em 15/12/2026 (: `motor-testes-lib` 885d2287…, CLI fixada
-# em /opt/corppane/adaptadores/claude-2.1.337, "PROVA DO REVISOR PASSOU"). Versão nova do nó faz o
-# revisor (e a reserva do roteador da Caixa) responder `revisor_sem_modo_seguro` até a prova dela; o
-# motor deixa uma linha no log por versão fora da lista ("motor: revisor: ... fora de versoes_provadas").
-versoes_provadas = ["2.1.337"]
-# A que a próxima prova roda (a instalada em produção desde 15/12/2026).
-versao_candidata = "2.1.337"
+# em /opt/corppane/adaptadores/claude-2.1.337, "PROVA DO REVISOR PASSOU").
+# 2.1.357: provada em produção em 23/12/2026 (CLAUDE_SECURESTORAGE_CONFIG_DIR + --tools "" +
+# --setting-sources= + --no-session-persistence + dontAsk -> JSON válido, 0 ferramentas).
+# Versão nova do nó faz o revisor (e a reserva do roteador da Caixa) responder `revisor_sem_modo_seguro`
+# até a prova dela; o motor deixa uma linha no log por versão fora da lista.
+versoes_provadas = ["2.1.337", "2.1.357"]
+# A que a próxima prova roda (a instalada em produção desde 23/12/2026).
+versao_candidata = "2.1.357"
 # fonte: `claude --help` da 2.1.331. `--tools ""`: nenhuma ferramenta; `--setting-sources=`
 # (vazio, a mesma forma que o SDK manda): nenhuma configuração de usuário, projeto ou local;
 # `--strict-mcp-config` com lista vazia: nenhum MCP; `--no-session-persistence`: nada gravado;
