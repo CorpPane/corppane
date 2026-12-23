@@ -1629,3 +1629,209 @@ async fn duvida_detecta_acesso_servidor_ssh_e_conector_sem_falsos_positivos() {
         "após salvar kvm4 para @dev-bot, sugestão deve sumir: {j1_depois:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s24_sem_limite_10min_e_autorizar_responde_duvida_vinculada_automaticamente() {
+    use nucleo_servidores::dominio::modelo::{NivelAcao, OperacaoS24};
+    use nucleo_servidores::dominio::repositorio::{NovoPedidoS24Input, RepositorioServidoresSsh};
+
+    let amb = subir().await;
+    let p = amb.porta;
+    let _ = semear_s24(&amb.srv).await;
+    let nucleo = amb.srv.banco.pool_nucleo();
+    let agora = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let ana_email = amb
+        .srv
+        .nucleo()
+        .unwrap()
+        .areas_srv
+        .resolver_identidade_sync("ana@exemplo.com")
+        .unwrap()
+        .email;
+
+    // Semeia as conversas usadas pelas dúvidas do teste.
+    for (cid, titulo, ses) in [
+        (7719_i64, "Teste S-24 citado", "ses-7719"),
+        (7720_i64, "Teste S-24 avulso", "ses-7720"),
+    ] {
+        sqlx::query(
+            "INSERT INTO conversas (id, email, agente, titulo, estado, sessao, area_trabalho, aberta, criado_em, atualizado_em) \
+             VALUES (?1, ?2, 'dev-bot', ?3, 'ativa', ?4, 'trabalho', 1, ?5, ?5)",
+        )
+        .bind(cid)
+        .bind(&ana_email)
+        .bind(titulo)
+        .bind(ses)
+        .bind(agora * 1000)
+        .execute(nucleo)
+        .await
+        .unwrap();
+    }
+
+    // 1) Migração 119 permite TTL muito além de 600 s (TTL_PEDIDO_S24_S = 10 anos).
+    let repo = RepositorioServidoresSsh::novo(
+        nucleo.clone(),
+        amb.srv.banco.pool_eventos().clone(),
+    );
+    let criado_ha_3h = agora - 3 * 3_600;
+    let sp_citado = repo
+        .criar_pedido_s24(
+            &NovoPedidoS24Input {
+                pedido_id: "sp24_0123456789abcdef0000119".to_owned(),
+                servidor_id: "srv_0123456789abcdef0123456a".to_owned(),
+                dono_sessao: "ana@exemplo.com".to_owned(),
+                sessao_id: "conversa:7719".to_owned(),
+                turno_id: String::new(),
+                funcionario_id: None,
+                rotina_id: String::new(),
+                operacao: OperacaoS24::Executar,
+                carga_canonica_json: "{\"comando\":\"echo sem_limite\"}".to_owned(),
+                conteudo_cru: "echo sem_limite".to_owned(),
+                caminhos: Vec::new(),
+                conteudo_sha256: String::new(),
+                snapshot_local_rel: String::new(),
+                tamanho_payload_sftp_bytes: None,
+                motivos: vec!["contaminado_a4".to_owned()],
+                nivel_acao: NivelAcao::Nivel2,
+                contaminado_a4: true,
+                resumo_hmac: RESUMO_64.to_owned(),
+                sinais_texto_json: "[]".to_owned(),
+                mascarado: false,
+                ttl_s: servico::servidores_rotas::TTL_PEDIDO_S24_S,
+            },
+            criado_ha_3h,
+        )
+        .await
+        .expect("migração 119 deve aceitar TTL de 10 anos");
+    assert!(
+        sp_citado.vence_em > agora + 365 * 86_400,
+        "pedido criado há 3 h não deve expirar em 10 min"
+    );
+
+    let sp_avulso = repo
+        .criar_pedido_s24(
+            &NovoPedidoS24Input {
+                pedido_id: "sp24_0123456789abcdef0000120".to_owned(),
+                servidor_id: "srv_0123456789abcdef0123456a".to_owned(),
+                dono_sessao: "ana@exemplo.com".to_owned(),
+                sessao_id: "conversa:7720".to_owned(),
+                turno_id: String::new(),
+                funcionario_id: None,
+                rotina_id: String::new(),
+                operacao: OperacaoS24::Executar,
+                carga_canonica_json: "{\"comando\":\"echo avulso\"}".to_owned(),
+                conteudo_cru: "echo avulso".to_owned(),
+                caminhos: Vec::new(),
+                conteudo_sha256: String::new(),
+                snapshot_local_rel: String::new(),
+                tamanho_payload_sftp_bytes: None,
+                motivos: vec!["contaminado_a4".to_owned()],
+                nivel_acao: NivelAcao::Nivel2,
+                contaminado_a4: true,
+                resumo_hmac: RESUMO_64.to_owned(),
+                sinais_texto_json: "[]".to_owned(),
+                mascarado: false,
+                ttl_s: servico::servidores_rotas::TTL_PEDIDO_S24_S,
+            },
+            criado_ha_3h,
+        )
+        .await
+        .unwrap();
+
+    let duv_citada: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, titulo, area_trabalho, criado_em) \
+         VALUES (?1, 7719, ?2, '[\"Aprovar\"]', 'Aprovar S-24', 'trabalho', ?3) RETURNING id",
+    )
+    .bind(&ana_email)
+    .bind(format!("Aprove {} para continuar.", sp_citado.pedido_id))
+    .bind(agora * 1000)
+    .fetch_one(nucleo)
+    .await
+    .unwrap();
+
+    let duv_nao_relacionada: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, titulo, area_trabalho, criado_em) \
+         VALUES (?1, 7720, 'Qual plano escolher?', '[\"Plano A\",\"Plano B\"]', 'Escolha de plano', 'trabalho', ?2) RETURNING id",
+    )
+    .bind(&ana_email)
+    .bind(agora * 1000)
+    .fetch_one(nucleo)
+    .await
+    .unwrap();
+
+    // 2) Aprovar sp_citado SEM passar duvida_id (como em Por ti › Envios / Permissões)
+    // responde automaticamente a duv_citada mesmo 3 h após a criação (sem vencer em 10 min).
+    amb.srv.avisar_persistido(
+        "permissao.pedida",
+        json!({"pedido": &sp_citado.pedido_id}),
+        "ana@exemplo.com",
+        "",
+    );
+    amb.srv.registrar_seq_entregue("ana@exemplo.com", 1);
+    let auth = bearer(TOKEN_ANA);
+    let r = req(
+        p,
+        "POST",
+        &format!("/api/v1/permissoes/{}/responder", sp_citado.pedido_id),
+        &[
+            ("Authorization", auth.as_str()),
+            ("Origin", ORIGEM_OK),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", chave_nova().as_str()),
+        ],
+        &json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{:?}", r.json());
+    let j = r.json();
+    assert_eq!(j["situacao"], "aplicada");
+    assert_eq!(j["duvida_respondida"], true);
+    assert_eq!(j["duvida_id"], duv_citada);
+
+    let est_citada: String = sqlx::query_scalar("SELECT estado FROM duvidas WHERE id = ?1")
+        .bind(duv_citada)
+        .fetch_one(nucleo)
+        .await
+        .unwrap();
+    assert_eq!(est_citada, "respondida");
+
+    // 3) Aprovar sp_avulso NÃO fecha a dúvida de múltipla escolha que não cita sp_avulso.
+    let r2 = req(
+        p,
+        "POST",
+        &format!("/api/v1/permissoes/{}/responder", sp_avulso.pedido_id),
+        &[
+            ("Authorization", auth.as_str()),
+            ("Origin", ORIGEM_OK),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", chave_nova().as_str()),
+        ],
+        &json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(r2.status, 200, "{:?}", r2.json());
+    assert_eq!(r2.json()["situacao"], "aplicada");
+    assert!(r2.json().get("duvida_respondida").is_none());
+
+    let est_nao_rel: String = sqlx::query_scalar("SELECT estado FROM duvidas WHERE id = ?1")
+        .bind(duv_nao_relacionada)
+        .fetch_one(nucleo)
+        .await
+        .unwrap();
+    assert_eq!(est_nao_rel, "aberta", "dúvida não relacionada deve continuar aberta");
+}

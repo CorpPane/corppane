@@ -40,7 +40,8 @@ use crate::nucleo::{NucleoDominio, recusa_para_erro};
 use crate::{Publico, Srv, util};
 
 pub const PREFIXO_PEDIDO_ADMIN_CHAT: &str = "ac_";
-pub const TTL_PEDIDO_ADMIN_CHAT_S: i64 = 900;
+/// Sem expiração curta (10 anos): pedidos administrativos ficam disponíveis até decisão humana.
+pub const TTL_PEDIDO_ADMIN_CHAT_S: i64 = 10 * 365 * 86_400;
 const ESCOPO_COFRE_ADMIN_CHAT: &str = "admin_chat_pedido";
 const MAX_ENV_ARQUIVO_BYTES: u64 = 65_536;
 const MAX_SENHA_CHARS: usize = 256;

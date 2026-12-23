@@ -447,4 +447,80 @@ describe('Permissões vinculadas na própria Dúvida (S-24)', () => {
     };
     assert.deepEqual(encontrar(webDir), [], 'nenhum ativo web deve referenciar /api/v1/eu');
   });
+
+  test('permissão ACP na dúvida usa opcao/nome/permitir_uma_vez e oferece Permitir e responder', () => {
+    const art = document.createElement('article');
+    const perg = document.createElement('div');
+    perg.className = 'duv-pergunta';
+    art.append(perg);
+
+    const duvida = {
+      id: 109901,
+      conversa_id: 901,
+      sessao: 'ses-acp-901',
+      pergunta: 'Aprove o comando na ferramenta',
+      respondida: false,
+      permissoes_vinculadas: [],
+    };
+    const permAcp = {
+      situacao: 'pendente',
+      p: {
+        pedido: 'perm_acp_901',
+        sessao: 'ses-acp-901',
+        titulo: 'Rodar comando',
+        ferramenta: 'bash',
+        detalhe: 'ls -la',
+        resumo: 'r'.repeat(64),
+        opcoes: [
+          { opcao: 'allow_1', nome: 'Permitir uma vez', tipo: 'permitir_uma_vez' },
+          { opcao: 'deny_1', nome: 'Negar uma vez', tipo: 'negar_uma_vez' },
+        ],
+      },
+    };
+
+    const n = duvPermMod.sincronizarPermissoesNaDuvida(art, duvida, {
+      sessaoId: 'ses-acp-901',
+      permissoesAcp: [permAcp],
+    });
+    assert.equal(n, 1);
+    const btAmbos = art.querySelector('[data-acao="duvida-perm-aprovar-responder"]');
+    assert.ok(btAmbos, 'botão Permitir e responder deve existir para ACP real');
+    assert.equal(btAmbos.textContent, 'Permitir e responder');
+    const ops = art.querySelectorAll('[data-acao="duvida-perm-acp-op"]');
+    assert.equal(ops.length, 2, 'as duas opções ACP devem ser renderizadas');
+  });
+
+  test('S-24 colateral em dúvida de múltipla escolha prioriza Só aprovar para não fechar a dúvida', () => {
+    const art = document.createElement('article');
+    const perg = document.createElement('div');
+    perg.className = 'duv-pergunta';
+    art.append(perg);
+
+    const duvida = {
+      id: 109902,
+      conversa_id: 902,
+      pergunta: 'Qual plano liberar?',
+      opcoes: ['Plano A', 'Plano B', 'Plano C'],
+      respondida: false,
+      permissoes_vinculadas: [{
+        tipo: 'servidor_s24',
+        id: 'sp24_colateral_902',
+        servidor_slug: 'bot-pg-sp',
+        operacao: 'executar',
+        conteudo_cru: 'SELECT 1;',
+        nivel_acao: 3,
+        estado: 'pendente',
+        expirado: false,
+        resumo: 'a'.repeat(64),
+        pode_aprovar: true,
+        mencionado_na_duvida: false,
+      }],
+    };
+    duvPermMod.sincronizarPermissoesNaDuvida(art, duvida, {});
+    const acoesEl = art.querySelector('.n3a-duv-perm-acoes');
+    const bts = acoesEl.querySelectorAll('button');
+    assert.equal(bts[0].getAttribute('data-acao'), 'duvida-perm-aprovar');
+    assert.ok(bts[0].className.includes('primario'), 'Só aprovar deve ser primário em dúvida multi-opção colateral');
+    assert.equal(bts[1].getAttribute('data-acao'), 'duvida-perm-aprovar-responder');
+  });
 });

@@ -1550,9 +1550,9 @@ impl RepositorioServidoresSsh {
     ) -> Result<PedidoS24Ssh, Recusa> {
         validar_id_prefixado(&input.pedido_id, "sp24_", 10)?;
         if input.ttl_s <= 0 || input.ttl_s > MAX_TTL_PEDIDO_S24_S {
-            return Err(Recusa::entrada_invalida(
-                "ttl_s do pedido S-24 deve estar em 1..=600 segundos",
-            ));
+            return Err(Recusa::entrada_invalida(format!(
+                "ttl_s do pedido S-24 deve estar em 1..={MAX_TTL_PEDIDO_S24_S} segundos"
+            )));
         }
         if !eh_hex_64(&input.resumo_hmac) {
             return Err(Recusa::entrada_invalida(
@@ -1918,9 +1918,9 @@ impl RepositorioServidoresSsh {
     ) -> Result<DesfechoRespostaS24, Recusa> {
         validar_id_prefixado(novo_pedido_id, "sp24_", 10)?;
         if ttl_s <= 0 || ttl_s > MAX_TTL_PEDIDO_S24_S {
-            return Err(Recusa::entrada_invalida(
-                "ttl_s do pedido S-24 deve estar em 1..=600 segundos",
-            ));
+            return Err(Recusa::entrada_invalida(format!(
+                "ttl_s do pedido S-24 deve estar em 1..={MAX_TTL_PEDIDO_S24_S} segundos"
+            )));
         }
         if !eh_hex_64(novo_resumo_hmac) {
             return Err(Recusa::entrada_invalida(
