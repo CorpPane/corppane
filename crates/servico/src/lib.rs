@@ -47,6 +47,7 @@ pub mod agentes_rotas;
 pub mod agentes_rotas_extra;
 pub mod agentes_url;
 pub mod ajudante_cliente;
+mod alocador;
 pub mod anexo_entrega;
 pub mod api;
 pub mod api_v1;
