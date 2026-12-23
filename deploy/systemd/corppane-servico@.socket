@@ -1,0 +1,42 @@
+# Ativação por soquete do servidor CorpPane (`servico`): religada sem porta fechada.
+# Arquivo de referência no repositório; instalar no host só com ok do Leo, DEPOIS que o binário
+# com `soquete_herdado` (lib.rs) estiver no ar (o binário antigo não lê LISTEN_FDS e, com a porta
+# já segura por esta unidade, falharia no bind).
+#
+# Destino: /etc/systemd/system/corppane-servico@.socket (instância: corppane-servico@prod.socket)
+# Par: corppane-servico@.service.d/40-soquete.conf (Requires/After desta unidade).
+#
+# Como funciona: quem abre e segura os soquetes é o systemd. Na religada o processo velho para de
+# aceitar e drena o que está em voo (DRENO_API, 3 s); a conexão nova espera na fila do soquete
+# (Backlog) até o processo novo subir e herdá-lo (LISTEN_FDS, fds 3 em diante). A borda vê
+# demora de alguns segundos, nunca "conexão recusada" (502).
+#
+# O servidor casa cada soquete herdado com a configuração pelo endereço/caminho (`endereco_api`,
+# `endereco_nos`, `[cadernos.ip_cliente] soquete_proxy`); o que não casar é fechado com aviso e
+# aberto pelo bind normal. Os valores abaixo são os da instância `prod` (23/12/2026); outra
+# instância troca por drop-in (`ListenStream=` vazio zera a lista, depois as linhas novas).
+
+[Unit]
+Description=CorpPane Servidor (%i) — soquetes da borda e da API (religada sem porta fechada)
+ConditionPathExists=/etc/corppane/%i/servico.toml
+
+[Socket]
+# Soquete do proxy da borda (por onde o portal entra): o mesmo caminho do servico.toml.
+# Dono/grupo/modo iguais aos que o servidor punha (0660); conferir antes com
+#   stat -c '%U:%G %a' /var/lib/corppane/%i/proxy/borda.sock
+ListenStream=/var/lib/corppane/%i/proxy/borda.sock
+SocketUser=corppane-%i
+SocketGroup=corppane-%i
+SocketMode=0660
+# O arquivo do soquete é do systemd: não some quando o serviço religa.
+RemoveOnStop=no
+# Interface de consumo no laço local (endereco_api).
+ListenStream=127.0.0.1:24280
+# Fila larga: segura a rajada de conexões novas durante os 2–9 s da troca.
+Backlog=4096
+NoDelay=yes
+Accept=no
+Service=corppane-servico@%i.service
+
+[Install]
+WantedBy=sockets.target

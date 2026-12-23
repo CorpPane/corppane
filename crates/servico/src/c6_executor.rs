@@ -312,6 +312,16 @@ impl EstadoExecutorA6 {
         !mapa.contains_key(item_id)
     }
 
+    /// Sinaliza `MotivoCancelamento::Desligamento` imediatamente para todas as execuções em voo
+    /// (sem bloquear). Chamado no instante do `SIGTERM` antes do dreno da API HTTP, eliminando a
+    /// corrida entre `filho.wait()` (`Saiu(143)` / `Sinal(15)`) e o encerramento do agendador A6.
+    pub fn sinalizar_desligamento(&self) {
+        let mapa = self.em_voo.lock().unwrap_or_else(|e| e.into_inner());
+        for e in mapa.values() {
+            let _ = e.cancelar_tx.send(Some(MotivoCancelamento::Desligamento));
+        }
+    }
+
     /// Sinaliza cancelamento para todas as execuções em voo e aguarda drenagem até `prazo`.
     pub async fn encerrar_todas(&self, prazo: Duration) {
         let esperas: Vec<watch::Receiver<bool>> = {
@@ -1849,6 +1859,7 @@ async fn executar_item_rotina_agente(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum DesfechoProcesso {
     Saiu(i32),
     Timeout,
@@ -2547,7 +2558,7 @@ async fn executar_comando_confinado_e_capturar(
 
     let desfecho = tokio::select! {
         res = filho.wait() => {
-            match res {
+            let bruto = match res {
                 Ok(status) => {
                     if let Some(cod) = status.code() {
                         DesfechoProcesso::Saiu(cod)
@@ -2563,7 +2574,8 @@ async fn executar_comando_confinado_e_capturar(
                     }
                 }
                 Err(e) => DesfechoProcesso::ErroPreparacao(format!("waitpid falhou: {e}")),
-            }
+            };
+            classificar_desfecho_com_cancelamento(bruto, &mut cancelar_rx, GRACA_CORRIDA_CANCELAMENTO).await
         }
         _ = &mut sono_teto => {
             encerrar_grupo_limpo(&mut filho, #[cfg(unix)] pgid, opcoes.graca_termino()).await;
@@ -2618,6 +2630,56 @@ fn morto_por_memoria(quem: &str, teto_mb: u64, saida: &SaidaCapturadaRedigida) -
     } else {
         format!("{aviso} {resto}")
     }
+}
+
+/// Janela de desempate para quando `SIGTERM` (saída 143 ou sinal 15) derruba o script
+/// no mesmo instante da religada do serviço e `filho.wait()` vence a corrida contra `cancelar_rx`.
+const GRACA_CORRIDA_CANCELAMENTO: Duration = Duration::from_millis(1200);
+
+async fn aguardar_motivo_cancelamento(
+    rx: &mut watch::Receiver<Option<MotivoCancelamento>>,
+    prazo: Duration,
+) -> Option<MotivoCancelamento> {
+    if let Some(motivo) = *rx.borrow() {
+        return Some(motivo);
+    }
+    let esperar = async {
+        loop {
+            if rx.changed().await.is_err() {
+                return None;
+            }
+            if let Some(motivo) = *rx.borrow() {
+                return Some(motivo);
+            }
+        }
+    };
+    tokio::time::timeout(prazo, esperar).await.ok().flatten()
+}
+
+/// Se o filho morreu por `SIGTERM` (sinal 15) ou saiu com código `143` (128 + SIGTERM) durante
+/// um desligamento/cancelamento do serviço, converte para `Cancelado` para não somar falha no
+/// freio de rotinas. Fora de cancelamento, o código real (`Saiu(143)` / `Sinal(Some(15))`) segue.
+async fn classificar_desfecho_com_cancelamento(
+    bruto: DesfechoProcesso,
+    cancelar_rx: &mut watch::Receiver<Option<MotivoCancelamento>>,
+    prazo: Duration,
+) -> DesfechoProcesso {
+    if let Some(motivo) = *cancelar_rx.borrow()
+        && matches!(
+            bruto,
+            DesfechoProcesso::Saiu(143) | DesfechoProcesso::Sinal(Some(15))
+        )
+    {
+        return DesfechoProcesso::Cancelado(motivo);
+    }
+    if matches!(
+        bruto,
+        DesfechoProcesso::Saiu(143) | DesfechoProcesso::Sinal(Some(15))
+    ) && let Some(motivo) = aguardar_motivo_cancelamento(cancelar_rx, prazo).await
+    {
+        return DesfechoProcesso::Cancelado(motivo);
+    }
+    bruto
 }
 
 async fn esperar_cancelamento(rx: &mut watch::Receiver<Option<MotivoCancelamento>>) {
@@ -4014,5 +4076,85 @@ pub(crate) async fn concluir_disparo_sem_lancar_a6(
             ));
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod testes_corrida_desligamento {
+    use super::*;
+
+    #[tokio::test]
+    async fn saida_143_durante_desligamento_vira_cancelado() {
+        let (tx, mut rx) = watch::channel(None);
+        let sinalizador = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = tx.send(Some(MotivoCancelamento::Desligamento));
+        });
+        let d = classificar_desfecho_com_cancelamento(
+            DesfechoProcesso::Saiu(143),
+            &mut rx,
+            Duration::from_millis(500),
+        )
+        .await;
+        let _ = sinalizador.await;
+        assert_eq!(d, DesfechoProcesso::Cancelado(MotivoCancelamento::Desligamento));
+    }
+
+    #[tokio::test]
+    async fn sinal_15_com_desligamento_ja_marcado_vira_cancelado() {
+        let (_tx, mut rx) = watch::channel(Some(MotivoCancelamento::Desligamento));
+        let d = classificar_desfecho_com_cancelamento(
+            DesfechoProcesso::Sinal(Some(15)),
+            &mut rx,
+            Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(d, DesfechoProcesso::Cancelado(MotivoCancelamento::Desligamento));
+    }
+
+    #[tokio::test]
+    async fn saida_143_sem_cancelamento_continua_falha() {
+        let (_tx, mut rx) = watch::channel(None);
+        let d = classificar_desfecho_com_cancelamento(
+            DesfechoProcesso::Saiu(143),
+            &mut rx,
+            Duration::from_millis(40),
+        )
+        .await;
+        assert_eq!(d, DesfechoProcesso::Saiu(143));
+    }
+
+    #[tokio::test]
+    async fn erro_comum_nao_e_engolido_mesmo_com_cancelamento() {
+        let (_tx, mut rx) = watch::channel(Some(MotivoCancelamento::Desligamento));
+        let d = classificar_desfecho_com_cancelamento(
+            DesfechoProcesso::Saiu(1),
+            &mut rx,
+            Duration::from_millis(10),
+        )
+        .await;
+        assert_eq!(d, DesfechoProcesso::Saiu(1));
+    }
+
+    #[test]
+    fn sinalizar_desligamento_notifica_execucoes_em_voo() {
+        let estado = EstadoExecutorA6::novo(4);
+        let (tx, rx) = watch::channel(None);
+        let (fim_tx, _fim_rx) = watch::channel(false);
+        estado
+            .em_voo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                "item-1".to_owned(),
+                ExecucaoEmVoo {
+                    execucao_id: "exec-1".to_owned(),
+                    chave_disparo: "disp-1".to_owned(),
+                    cancelar_tx: tx,
+                    concluida_tx: fim_tx,
+                },
+            );
+        estado.sinalizar_desligamento();
+        assert_eq!(*rx.borrow(), Some(MotivoCancelamento::Desligamento));
     }
 }
