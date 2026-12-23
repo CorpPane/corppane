@@ -708,7 +708,13 @@ impl From<ErroEstadoOrqVoo> for crate::api::ErroApi {
     }
 }
 
-pub type ResultadoEstadoOrqVoo = Result<axum::body::Bytes, ErroEstadoOrqVoo>;
+#[derive(Clone)]
+pub struct RespostaEstadoOrq {
+    pub bytes: axum::body::Bytes,
+    pub etag: String,
+}
+
+pub type ResultadoEstadoOrqVoo = Result<RespostaEstadoOrq, ErroEstadoOrqVoo>;
 
 struct VooEstadoOrq {
     id: u64,

@@ -130,9 +130,16 @@ pub fn agora_ms() -> u64 {
 /// `proximo_seq` em `meta`. Se o motor cair com o lote aberto, os dois
 /// voltam juntos ao último lote fechado, e nenhum número que não ficou
 /// durável chegou a sair.
-pub const PRAZO_LOTE: std::time::Duration = std::time::Duration::from_millis(5);
+pub const PRAZO_LOTE: std::time::Duration = std::time::Duration::from_millis(50);
 pub const TETO_LOTE_GRAVACOES: u64 = 256;
 pub const TETO_LOTE_BYTES: u64 = 1024 * 1024;
+/// Fração alvo do teto após a poda (`3/4` = 75%): evita disparar uma transação
+/// `Durability::Immediate` (com `fsync`) a cada novo evento quando o registro está no teto.
+const HISTERESE_PODA_NUM: u64 = 3;
+const HISTERESE_PODA_DEN: u64 = 4;
+/// Piso de tamanho em disco (256 MiB) a partir do qual o boot tenta compactar um arquivo
+/// `armazenamento.redb` muito maior que o conteúdo lógico guardado nele.
+const PISO_COMPACTACAO_BOOT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Eventos que não fecham o lote (os de volume). Todo o resto é evento de
 /// estado e fecha o lote na hora (M-72).
@@ -319,7 +326,7 @@ impl Armazenamento {
             }
             _ => false,
         };
-        let db = match Database::create(&arquivo) {
+        let mut db = match Database::create(&arquivo) {
             Ok(db) => db,
             Err(motivo) if eh_corrompido(&motivo) => {
                 // Queda abrupta do host/VM (ex.: reboot do Windows com Docker Desktop) pode
@@ -383,6 +390,32 @@ impl Armazenamento {
             }
         };
         tx.commit().map_err(erro)?;
+        // Compacta uma vez no boot se o arquivo físico inchou muito além do conteúdo lógico
+        // (o redb não encolhe o arquivo no filesystem após remoções sem `compact()`).
+        if let Ok(meta_arq) = std::fs::metadata(&arquivo) {
+            let tam_disco = meta_arq.len();
+            let limite_folga = cfg
+                .teto_registro_bytes
+                .saturating_add(PISO_COMPACTACAO_BOOT_BYTES);
+            let muito_vazio = tam_disco >= PISO_COMPACTACAO_BOOT_BYTES
+                && tam_disco > c.bytes_total.saturating_mul(2).max(128 * 1024 * 1024);
+            if tam_disco > limite_folga || muito_vazio {
+                match db.compact(redb::CompactionMode::Balanced) {
+                    Ok(true) => {
+                        let novo_tam = std::fs::metadata(&arquivo).map(|m| m.len()).unwrap_or(tam_disco);
+                        eprintln!(
+                            "motor: armazenamento.redb compactado no boot: {} MiB -> {} MiB",
+                            tam_disco >> 20,
+                            novo_tam >> 20
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        eprintln!("motor: compactação de armazenamento.redb ignorada ({e})");
+                    }
+                }
+            }
+        }
         let seq_duravel = c.proximo_seq - 1;
         Ok(Armazenamento {
             db: RwLock::new(Some(db)),
@@ -739,7 +772,8 @@ impl Armazenamento {
             }
         }
         self.depois_do_commit(&mut guarda, fechar, bytes);
-        let precisa_podar = guarda.bytes_total > self.cfg.teto_registro_bytes;
+        let precisa_podar = guarda.bytes_total > self.cfg.teto_registro_bytes
+            && guarda.bytes_total > guarda.bytes_nao_confirmados;
         drop(guarda);
         if precisa_podar {
             let _ = self.podar();
@@ -831,17 +865,27 @@ impl Armazenamento {
         Ok(ate <= ultimo)
     }
 
-    /// M-34: tira os eventos mais antigos **já confirmados** até caber no
-    /// teto. Evento não confirmado não sai por aqui.
+    /// M-34: tira os eventos mais antigos **já confirmados** em bloco até 75% do teto
+    /// (histerese de 25% para evitar uma transação+fsync de poda a cada evento novo).
+    /// Evento não confirmado não sai por aqui.
     fn podar(&self) -> Res<()> {
         let mut c = self.escrita.lock().expect("trava");
+        if c.bytes_total <= self.cfg.teto_registro_bytes
+            || c.bytes_total <= c.bytes_nao_confirmados
+        {
+            return Ok(());
+        }
+        let alvo = (self.cfg.teto_registro_bytes.saturating_mul(HISTERESE_PODA_NUM))
+            / HISTERESE_PODA_DEN;
         let tx = self
             .com_db(|d| d.begin_write().map_err(erro))
             .map_err(|e| self.falha(e))?;
+        let mut removidos = 0u64;
+        let bytes_antes = c.bytes_total;
         {
             let mut ev = tx.open_table(EVENTOS).map_err(erro)?;
             let mut idx = tx.open_table(EV_SESSAO).map_err(erro)?;
-            while c.bytes_total > self.cfg.teto_registro_bytes {
+            while c.bytes_total > alvo {
                 let Some((seq, tam, sessao)) = ev.first().map_err(erro)?.map(|(k, v)| {
                     let s = serde_json::from_slice::<Value>(v.value())
                         .ok()
@@ -858,13 +902,21 @@ impl Armazenamento {
                     idx.remove((s.as_str(), seq)).map_err(erro)?;
                 }
                 c.bytes_total = c.bytes_total.saturating_sub(tam);
+                removidos += 1;
             }
-            let mut meta = tx.open_table(META).map_err(erro)?;
-            meta.insert(
-                "bytes_total",
-                serde_json::to_vec(&c.bytes_total).unwrap().as_slice(),
-            )
-            .map_err(erro)?;
+            if removidos > 0 {
+                let mut meta = tx.open_table(META).map_err(erro)?;
+                meta.insert(
+                    "bytes_total",
+                    serde_json::to_vec(&c.bytes_total).unwrap().as_slice(),
+                )
+                .map_err(erro)?;
+            }
+        }
+        if removidos == 0 {
+            c.bytes_total = bytes_antes;
+            let _ = tx.abort();
+            return Ok(());
         }
         tx.commit().map_err(|e| self.falha(erro(e)))?;
         self.depois_do_commit(&mut c, true, 0);
@@ -1522,6 +1574,54 @@ mod testes {
             .filter(|e| e.file_name().to_string_lossy().starts_with("armazenamento.redb.corrompido-"))
             .collect();
         assert_eq!(quarentenas.len(), 1, "arquivo corrompido deve ficar isolado em backup");
+        drop(a);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn poda_usa_histerese_sem_fsync_em_cada_evento() {
+        let (raiz, p) = pastas("histerese_poda");
+        let mut c = cfg(10_000, 50_000);
+        c.teto_registro_bytes = 20_000;
+        let a = Armazenamento::abrir(&p, Arc::new(Mascara::nova()), c).unwrap();
+        let corpo = "x".repeat(800);
+
+        // Preenche até ~18 KiB (abaixo do teto) e confirma tudo.
+        for _ in 0..18 {
+            a.escrever(|t| t.evento(pedaco("s1", &corpo))).unwrap();
+        }
+        a.fechar_lote().unwrap();
+        let ult = a.ultimo_seq();
+        a.confirmar(ult).unwrap();
+
+        // Grava eventos de volume até cruzar o teto de 20 KiB: a poda baixa de uma vez para <= 75% (15 KiB).
+        let duravel_antes = *a.observar_duravel().borrow();
+        let mut cruzou = false;
+        for _ in 0..10 {
+            a.escrever(|t| t.evento(pedaco("s1", &corpo))).unwrap();
+            if *a.observar_duravel().borrow() > duravel_antes {
+                cruzou = true;
+                break;
+            }
+        }
+        assert!(cruzou, "deveria ter disparado poda ao ultrapassar o teto");
+        let bytes_pos_poda = a.escrita.lock().unwrap().bytes_total;
+        assert!(
+            bytes_pos_poda <= 15_000,
+            "esperava histerese <= 15 KiB logo após poda, veio {bytes_pos_poda}"
+        );
+        let duravel_apos_poda = *a.observar_duravel().borrow();
+
+        // Próximas 3 gravações de volume NÃO podem disparar nova poda (nem fsync imediato).
+        for _ in 0..3 {
+            a.escrever(|t| t.evento(pedaco("s1", &corpo))).unwrap();
+        }
+        let duravel_depois = *a.observar_duravel().borrow();
+        assert_eq!(
+            duravel_apos_poda, duravel_depois,
+            "histerese deve impedir poda+fsync imediato nas gravações seguintes"
+        );
+
         drop(a);
         std::fs::remove_dir_all(raiz).unwrap();
     }

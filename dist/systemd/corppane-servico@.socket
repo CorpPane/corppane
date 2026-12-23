@@ -1,0 +1,24 @@
+# Socket activation do CorpPane Servidor (`servico`) para reinícios sem 502 na borda.
+# Destino na instalação: /etc/systemd/system/corppane-servico@.socket (instância prod).
+# O kernel mantém `borda.sock` e `127.0.0.1:24280` abertos durante o `systemctl restart`,
+# enfileirando novas conexões do `cloudflared` sem devolver `ECONNREFUSED`.
+#
+# Para ativar com dois sockets nomeados:
+#   /etc/systemd/system/corppane-servico-proxy@.socket (FileDescriptorName=proxy)
+#   /etc/systemd/system/corppane-servico@.socket       (FileDescriptorName=api)
+# ou um único socket `borda` (abaixo) quando o serviço liga só o proxy da borda via systemd.
+
+[Unit]
+Description=CorpPane Servidor (%i) — Soquete da borda (zero-502 em reinício)
+
+[Socket]
+ListenStream=/var/lib/corppane/%i/proxy/borda.sock
+FileDescriptorName=proxy
+SocketUser=corppane-%i
+SocketGroup=corppane-%i
+SocketMode=0660
+Backlog=4096
+RemoveOnStop=no
+
+[Install]
+WantedBy=sockets.target

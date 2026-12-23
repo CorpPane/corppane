@@ -408,11 +408,17 @@ async fn instalacao_nova_chega_na_versao_oficial_com_sementes() -> Res {
     };
     // Em eventos, a 012 das ações de concessão vem depois da 011, a 013 da auditoria Colab
     // GPU/TPU vem depois da 012, a 014 (`medicao_uso` em `agentes_contas_auditoria`) depois da 013
-    // e a 015 (`idx_registro_email_acao_em`) é a última.
+    // e a 015 (`idx_registro_email_acao_em`), seguida da 016 (`idx_ev_consumo_sessao_nome_ev`), última.
     assert_eq!(
         VERSAO_ESQUEMA_EVENTOS,
-        nucleo_fundacao::esquema::VERSAO_MIGRACAO_INDICES_REGISTRO_EVENTOS
+        nucleo_fundacao::esquema::VERSAO_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS
     );
+    const {
+        assert!(
+            nucleo_fundacao::esquema::VERSAO_MIGRACAO_INDICES_REGISTRO_EVENTOS
+                < VERSAO_ESQUEMA_EVENTOS
+        )
+    };
     const {
         assert!(
             nucleo_fundacao::esquema::VERSAO_MIGRACAO_AUDITORIA_MEDICAO_USO_EVENTOS
@@ -901,7 +907,7 @@ fn listas_oficiais_tem_versoes_unicas_crescentes_e_nome_com_o_numero() {
     );
     assert_eq!(
         MIGRACOES_EVENTOS.last().map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS)
     );
     // Ordem por posição (o que vier entre elas na junção não quebra esta conferência).
     let posicao = |nome: &str| MIGRACOES_NUCLEO.iter().position(|m| m.nome == nome);
@@ -961,26 +967,30 @@ fn listas_oficiais_tem_versoes_unicas_crescentes_e_nome_com_o_numero() {
     }
     assert_eq!(
         MIGRACOES_EVENTOS.iter().rev().nth(1).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_AUDITORIA_MEDICAO_USO_EVENTOS)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS)
     );
     assert_eq!(
         MIGRACOES_EVENTOS.iter().rev().nth(2).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_COLAB_GPU_EVENTOS)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_AUDITORIA_MEDICAO_USO_EVENTOS)
     );
     assert_eq!(
         MIGRACOES_EVENTOS.iter().rev().nth(3).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_CONTAS_CONCESSOES_EVENTOS)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_COLAB_GPU_EVENTOS)
     );
     assert_eq!(
         MIGRACOES_EVENTOS.iter().rev().nth(4).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_INSTALACAO_EVENTOS)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_CONTAS_CONCESSOES_EVENTOS)
     );
     assert_eq!(
         MIGRACOES_EVENTOS.iter().rev().nth(5).map(|m| m.nome),
-        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_ATESTACAO_EVENTOS)
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_INSTALACAO_EVENTOS)
     );
     assert_eq!(
         MIGRACOES_EVENTOS.iter().rev().nth(6).map(|m| m.nome),
+        Some(nucleo_fundacao::esquema::NOME_MIGRACAO_ATESTACAO_EVENTOS)
+    );
+    assert_eq!(
+        MIGRACOES_EVENTOS.iter().rev().nth(7).map(|m| m.nome),
         Some(NOME_MIGRACAO_CLIENTES_NATIVOS_EVENTOS)
     );
 }
@@ -4797,5 +4807,58 @@ async fn banco_em_105_sobe_para_107_e_rebaixado_adota_os_satelites() -> Res {
     .fetch_one(&conj.nucleo.pool)
     .await?;
     assert_eq!(linhas, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn migracao_016_indices_eventos_consumo_evitam_full_scan() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(tmp.path()).await?;
+    let p = &conj.eventos.pool;
+    assert_eq!(ler_versao_esquema(p).await?, VERSAO_ESQUEMA_EVENTOS);
+
+    let plano = |sql: &'static str| async move {
+        let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .fetch_all(p)
+            .await
+            .unwrap();
+        rows.into_iter()
+            .map(|(_, _, _, det)| det)
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+
+    let p_plano = plano(
+        "SELECT envelope_json FROM eventos_consumo \
+          WHERE sessao_id = 'ses-1' AND nome = 'plano' AND evento_id IS NOT NULL \
+          ORDER BY evento_id DESC LIMIT 1",
+    )
+    .await;
+    assert!(
+        p_plano.contains("idx_ev_consumo_sessao_nome_ev"),
+        "esperava idx_ev_consumo_sessao_nome_ev, veio: {p_plano}"
+    );
+
+    let p_ev = plano(
+        "SELECT seq_global, evento_id, envelope_json FROM eventos_consumo \
+          WHERE sessao_id = 'ses-1' AND evento_id IS NOT NULL AND evento_id > 10 \
+          ORDER BY evento_id ASC LIMIT 50",
+    )
+    .await;
+    assert!(
+        p_ev.contains("idx_ev_consumo_sessao_ev_cheio") || p_ev.contains("idx_ev_consumo_sessao_ev"),
+        "esperava índice por sessao_id+evento_id, veio: {p_ev}"
+    );
+
+    let p_pessoa = plano(
+        "SELECT seq_global, envelope_json FROM eventos_consumo \
+          WHERE sessao_id = '' AND pessoa = 'leo' AND seq_global > 1 \
+          ORDER BY seq_global ASC LIMIT 50",
+    )
+    .await;
+    assert!(
+        p_pessoa.contains("idx_ev_consumo_pessoa_sessao_seq"),
+        "esperava idx_ev_consumo_pessoa_sessao_seq, veio: {p_pessoa}"
+    );
     Ok(())
 }
