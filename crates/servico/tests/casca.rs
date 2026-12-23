@@ -3251,7 +3251,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/auto-erro.js",
-        "2d581ef55df77e93f22d14c3caa3024d32076eb56e47020b010f4339e64f4e2a",
+        "58ae4f14c354d232e84cdae8997d11e2686cd5994e205f9acb6871d5f955c8c6",
     ),
     (
         "ativos/js/lazy/browser-cartao.js",
