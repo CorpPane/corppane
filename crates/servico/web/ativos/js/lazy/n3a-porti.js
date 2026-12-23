@@ -192,21 +192,106 @@ export function rotaDestinoSegura(bruta) {
   return r;
 }
 
+/** Mapeia um `conversa_id` numérico para o UUID real de sessão já conhecido na memória (nunca devolve o número cru). */
+function resolverSessaoPorConversaId(cid, sessoes = [...estado.sessoes.values()], orqEstado = estado.orqEstado) {
+  const s = cid !== undefined && cid !== null ? String(cid).trim() : '';
+  if (!s || s === '0') return '';
+  if (!/^\d+$/.test(s)) return s;
+  const listaSessoes = Array.isArray(sessoes) ? sessoes : [];
+  const sesMatch = listaSessoes.find((x) => entregaLigaSessao({ conversa_id: s }, x));
+  if (sesMatch && typeof sesMatch.sessao === 'string' && sesMatch.sessao.trim()) return sesMatch.sessao.trim();
+  const convs = orqEstado && Array.isArray(orqEstado.conversas) ? orqEstado.conversas : [];
+  const convMatch = convs.find((c) => c && String(c.id) === s && typeof c.sessao === 'string' && c.sessao.trim());
+  return convMatch ? convMatch.sessao.trim() : '';
+}
+
+/**
+ * Resolve o UUID real de sessão ligado a um aviso:
+ * 1) `a.sessao` (preenchido pelo servidor em `/api/v1/por-ti/avisos`),
+ * 2) `a.conversa_id` mapeado contra `estado.sessoes` / `estado.orqEstado.conversas`,
+ * 3) fallback em `a.origem_id` (`concluida-<cid>`, `duvida-<id>`, `fiscal-acao-<id>`).
+ * Nunca devolve `conversa_id` numérico sem UUID (evita 404 em `GET /api/v1/sessoes/<id>`).
+ */
+export function resolverSessaoDoAviso(
+  a,
+  sessoes = [...estado.sessoes.values()],
+  orqEstado = estado.orqEstado,
+  orqDuvidas = estado.orqDuvidas,
+) {
+  if (!a || typeof a !== 'object') return '';
+  if (typeof a.sessao === 'string' && a.sessao.trim()) {
+    const s = a.sessao.trim();
+    return /^\d+$/.test(s) ? resolverSessaoPorConversaId(s, sessoes, orqEstado) : s;
+  }
+  const cidRaw = a.conversa_id ?? a.conversaId;
+  if (cidRaw !== undefined && cidRaw !== null && String(cidRaw).trim() !== '') {
+    const sid = resolverSessaoPorConversaId(cidRaw, sessoes, orqEstado);
+    if (sid) return sid;
+  }
+  const orig = typeof a.origem_id === 'string' ? a.origem_id.trim() : '';
+  if (!orig) return '';
+  const mConv = /^concluida-(\d+)(?:-|$)/.exec(orig);
+  if (mConv) {
+    const sid = resolverSessaoPorConversaId(mConv[1], sessoes, orqEstado);
+    if (sid) return sid;
+  }
+  const mDuv = /^(?:duvida|fiscal-acao)-(\d+)(?:-|$)/.exec(orig);
+  if (mDuv && Array.isArray(orqDuvidas)) {
+    const duv = orqDuvidas.find((d) => d && String(d.id) === mDuv[1]);
+    if (duv) {
+      if (typeof duv.sessao === 'string' && duv.sessao.trim() && !/^\d+$/.test(duv.sessao.trim())) {
+        return duv.sessao.trim();
+      }
+      const dCid = duv.conversa_id ?? duv.conversaId;
+      const sid = resolverSessaoPorConversaId(dCid, sessoes, orqEstado);
+      if (sid) return sid;
+    }
+  }
+  return '';
+}
+
+function destinoLegadoHash(hash, rota) {
+  if (hash === 'duvidas') return { tipo: 'vista', vista: 'porti', subvista: 'duvidas', rotulo: 'Abrir Dúvidas', rota };
+  if (hash === 'agendados') return { tipo: 'vista', vista: 'agenda', subvista: 'agendados', rotulo: 'Abrir Agendados', rota };
+  if (hash === 'subir') return { tipo: 'vista', vista: 'subir', subvista: null, rotulo: 'Abrir Subir', rota };
+  return null;
+}
+
 /** Resolve o destino de abertura de um aviso: prioriza `rota_destino` do C6 e mantém fallback `sessao`/`vista`. */
 export function resolverDestinoAviso(a) {
   if (!a || typeof a !== 'object') return null;
   const rota = rotaDestinoSegura(a.rota_destino);
+  const sessaoAviso = resolverSessaoDoAviso(a);
   if (rota) {
     const qIdx = rota.search(/[?#]/);
     const camBruto = qIdx >= 0 ? rota.slice(0, qIdx) : rota;
     const p = camBruto.replace(/\/+$/, '') || '/';
+    const hIdx = rota.indexOf('#');
+    const hash = hIdx >= 0 ? rota.slice(hIdx + 1).trim().toLowerCase() : '';
     if (p === '/conversas/nova') return { tipo: 'vista', vista: 'caixa', subvista: null, rotulo: 'Abrir Caixa', rota };
     const mSes = /^\/(?:conversas|sessoes)\/([A-Za-z0-9._:%-]{1,128})$/.exec(p);
     if (mSes) {
       let sid = mSes[1];
       try { sid = decodeURIComponent(sid); } catch { /* usa bruto validado */ }
       if (/^[A-Za-z0-9._:-]{1,128}$/.test(sid)) {
+        if (/^\d+$/.test(sid)) {
+          const resolvido = sessaoAviso || resolverSessaoPorConversaId(sid);
+          if (resolvido) sid = resolvido;
+        }
         return { tipo: 'sessao', sessao: sid, rotulo: 'Abrir conversa', rota };
+      }
+    }
+    if (p === '/' && hash) {
+      const legado = destinoLegadoHash(hash, rota);
+      if (legado) {
+        if (sessaoAviso) {
+          const orig = typeof a.origem_id === 'string' ? a.origem_id.trim() : '';
+          const concluida = orig.startsWith('concluida-');
+          return concluida
+            ? { tipo: 'sessao', sessao: sessaoAviso, rotulo: 'Abrir chat', rota }
+            : { tipo: 'sessao', sessao: sessaoAviso, rotulo: 'Abrir chat', rota, secundario: legado };
+        }
+        return legado;
       }
     }
     if (p === '/' || p === '/caixa' || p === '/orq/caixa') return { tipo: 'vista', vista: 'caixa', subvista: null, rotulo: 'Abrir', rota };
@@ -249,12 +334,8 @@ export function resolverDestinoAviso(a) {
     if (mN3b) return { tipo: 'vista', vista: mN3b[1] === 'arquivos' ? 'conhecimento' : mN3b[1], subvista: mN3b[2], rotulo: 'Abrir', rota };
     return { tipo: 'rota', rota, rotulo: 'Abrir' };
   }
-  if (typeof a.sessao === 'string' && a.sessao.trim()) {
-    return { tipo: 'sessao', sessao: a.sessao.trim(), rotulo: 'Abrir conversa', rota: null };
-  }
-  const sidPorConversa = resolverSessaoDaDuvida(a);
-  if (sidPorConversa) {
-    return { tipo: 'sessao', sessao: sidPorConversa, rotulo: 'Abrir conversa', rota: null };
+  if (sessaoAviso) {
+    return { tipo: 'sessao', sessao: sessaoAviso, rotulo: 'Abrir conversa', rota: null };
   }
   if (typeof a.vista === 'string' && a.vista.trim()) {
     return { tipo: 'vista', vista: a.vista.trim(), subvista: a.subvista ? txt(a.subvista) : null, rotulo: 'Abrir', rota: null };
@@ -2219,14 +2300,28 @@ export function cartaoAviso(v, a) {
     }
   }
   const dest = resolverDestinoAviso(a);
+  const sessaoExtra = (!dest || dest.tipo !== 'sessao') ? resolverSessaoDoAviso(a) : '';
   let btAbrir = null;
+  let btSecundario = null;
   if (dest) {
     if (dest.tipo === 'sessao') {
       btAbrir = botao(dest.rotulo, {
         classe: 'fantasma pequeno',
+        ...(dest.rotulo === 'Abrir chat' ? { icone: 'conversas' } : {}),
         'data-abrir-sessao': dest.sessao,
         ...(dest.rota ? { 'data-rota-destino': dest.rota } : {}),
       }, (e) => emitir('abrir-sessao', { sessao: dest.sessao, origem: e.currentTarget }));
+      if (dest.secundario && dest.secundario.tipo === 'vista') {
+        const sec = dest.secundario;
+        btSecundario = botao(sec.rotulo, {
+          classe: 'fantasma pequeno',
+          'data-abrir-vista': sec.vista,
+          ...(sec.rota ? { 'data-rota-destino': sec.rota } : {}),
+        }, () => {
+          if (sec.cli) emitir('focar-login-cli', { cli: sec.cli });
+          emitir('navegar', { vista: sec.vista, subvista: sec.subvista || null });
+        });
+      }
     } else if (dest.tipo === 'vista') {
       btAbrir = botao(dest.rotulo, {
         classe: 'fantasma pequeno',
@@ -2252,6 +2347,13 @@ export function cartaoAviso(v, a) {
       });
     }
   }
+  const btChatExtra = sessaoExtra
+    ? botao('Abrir chat', {
+      classe: 'fantasma pequeno',
+      icone: 'conversas',
+      'data-abrir-sessao': sessaoExtra,
+    }, (e) => emitir('abrir-sessao', { sessao: sessaoExtra, origem: e.currentTarget }))
+    : null;
   const gravRot = grav === 'critico' ? 'Crítico' : grav === 'atencao' ? 'Atenção' : '';
   return h(`article.cartao.n3a-aviso${a.lido ? '.lido' : ''}`, { 'data-aviso': chaveId, 'data-gravidade': grav },
     h('div.n3a-aviso-cab',
@@ -2264,7 +2366,9 @@ export function cartaoAviso(v, a) {
     btExpandir,
     h('div.acoes',
       !a.lido && souPessoa() ? botao('Marcar como lido', { classe: 'pequeno', 'data-acao': 'aviso-lido' }, () => marcarLidos(v, [a.id])) : null,
+      btChatExtra,
       btAbrir,
+      btSecundario,
     ));
 }
 
