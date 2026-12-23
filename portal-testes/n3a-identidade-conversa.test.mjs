@@ -130,7 +130,7 @@ describe('n3a-identidade-conversa', () => {
     }
   });
 
-  test('ligarTopoConversa e atualizarTopoConversa exibem chip de cópia, identidade e colaboradores', () => {
+  test('ligarTopoConversa e atualizarTopoConversa resumem identidade e #ID sem faixa Trabalhando junto', () => {
     const h = dom.h;
     const elTitulo = h('div.conv-titulo', 'Certificado');
     const convSub = h('div.conv-sub');
@@ -150,6 +150,7 @@ describe('n3a-identidade-conversa', () => {
         estado: 'rodando',
         agente: 'claude',
         modelo: 'sonnet',
+        pasta: '/srv/areas/trabalho',
         funcionario: { slug: 'dev-nota', nome: 'Dev Nota' },
         orq: { conversa_id: 104955 },
         equipe: {
@@ -163,12 +164,16 @@ describe('n3a-identidade-conversa', () => {
       trocarSubvista: () => {},
     };
     assert.equal(topo.ligarTopoConversa(c), true);
-    const btId = raiz.querySelector('button[data-acao="copiar-id-conversa"]');
-    assert.ok(btId);
+    const bar = raiz.querySelector('.n3a-topo-bar');
+    assert.ok(bar && !bar.hidden, 'barra única resumida visível');
+    assert.equal(bar.getAttribute('data-tem-ident'), '1', 'marca identidade para ocultar .conv-meta duplicado');
+    assert.ok(bar.querySelector('.n3a-ident-ag'), 'identidade especialista + modelo dentro da barra única');
+    const btId = bar.querySelector('button[data-acao="copiar-id-conversa"]');
+    assert.ok(btId, 'botão copiar #ID dentro da barra única');
     assert.equal(btId.getAttribute('data-conversa-id'), '104955');
-    assert.ok(raiz.querySelector('.n3a-ident-ag'));
-    assert.ok(raiz.querySelector('.n3a-colabs-bar'));
-    assert.ok(raiz.querySelector('[data-abrir-sessao="s-filha"]'));
+    assert.ok(bar.querySelector('[data-acao="topo-ligadas"]'), 'chip Ligadas preservado');
+    assert.equal(raiz.querySelector('.n3a-colabs-bar'), null, 'faixa Trabalhando junto removida do cabeçalho');
+    assert.equal(raiz.querySelector('.n3a-colabs-slot'), null, 'slot de colaboradores removido do cabeçalho');
   });
 
   test('enriquecerIdentidadeEColaboradoresPorTi adiciona identidade, copiar #ID e colaboradores em Por ti', () => {

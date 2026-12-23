@@ -3051,7 +3051,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3a-topo.css",
-        "233c44512cfb8a25209d16cb19bbca07aef16e85bca1bc9a2ae09c4bbdd30b4c",
+        "c0767d74a4dad5b7f1cad14c5c64d8fa08b1907645688bcf6b26edeb8740ed8c",
     ),
     (
         "ativos/css/lazy/n3a.css",
@@ -3075,7 +3075,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3b-consumo.css",
-        "1377682b58863cd51587c92e0e87cffd425fe611eed20a279ba5000d46b97019",
+        "1a9dc239bbe18b6d7f7e7bbbbd92c077b56977b57dc8770ce6f76b5751b85950",
     ),
     (
         "ativos/css/lazy/n3b-equipe.css",
@@ -3415,7 +3415,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-topo-conversa.js",
-        "8619374701ffbb89399c70c9d78e9ce0c2770d7045f9124c49af75bc50b28382",
+        "765539a8f8bac570172f3094fbd2025b5c0c6548f14a24026e4429be2a680a31",
     ),
     (
         "ativos/js/lazy/n3b-agenda.js",
@@ -3435,7 +3435,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3b-consumo.js",
-        "4352ae3c2eff96290e902c268355c1a977ae12dfab624222448f294728afdb11",
+        "f4c200f2016222d92c946d1755dcab84a883fc4dfefa5b6bdda72d6096084e17",
     ),
     (
         "ativos/js/lazy/n3b-equipe-ficha.js",

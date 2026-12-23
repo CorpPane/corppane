@@ -1109,6 +1109,101 @@ describe('Consumo, Máquinas e Busca', () => {
     assert.match(gaveta.textContent, /Abrir no chat/);
     assert.match(gaveta.textContent, /cache escrito/i);
     assert.match(gaveta.textContent, /Rotina/);
+    const compGav = gaveta.querySelector('[data-grafico="composicao-tokens"]');
+    assert.ok(compGav && compGav.querySelector('svg'), 'gaveta exibe barra de composição de tokens');
+    raiz.remove();
+  });
+
+  test('Consumo gráficos SVG: evolução diária interativa, rosca, composição de cache, anéis de limites e top conversas/tarefas', async () => {
+    const C = await import(js('lazy/n3b-consumo.js'));
+    assert.equal(C.taxaCachePct({ tokens_entrada: 20, tokens_cache_gravada: 10, tokens_cache_lida: 70 }), 70);
+    assert.equal(C.taxaCachePct({ tokens_entrada: 0, tokens_cache_gravada: 0, tokens_cache_lida: 0 }), null);
+    assert.equal(C.rotuloDiaCurto('2026-12-23'), '23/12');
+
+    globalThis.fetch = fetchFalso({
+      'GET /api/v1/agentes/limites': {
+        atualizado_em: Date.now(),
+        contas: [{
+          provedor: 'claude',
+          conta_id: 'c1',
+          apelido: 'Principal',
+          escopo: 'pessoal',
+          estado_conta: 'ativa',
+          grupos: [{ grupo_cota: 'padrao', uso_5h_pct: 42, uso_semanal_pct: 64, livre: true, ritmo_pct: 120, volta_semanal_em: Date.now() + 86400000 }],
+          semanas_anteriores: [
+            { grupo_cota: 'padrao', semana_fim: Date.now() - 86400000, pico_uso_pct: 92, tokens_entrada: 400000, tokens_saida: 80000 },
+            { grupo_cota: 'padrao', semana_fim: Date.now() - 8 * 86400000, pico_uso_pct: 55, tokens_entrada: 200000, tokens_saida: 30000 },
+          ],
+        }],
+        resumo_por_grupo: [{ provedor: 'claude', grupo_cota: 'padrao', contas_total: 2, contas_livres: 1, menor_uso_pct: 42 }],
+        esperas_ativas_qtd: 1,
+      },
+      'GET /api/v1/config/agentes/consumo': {
+        de: '2026-12-17',
+        ate: '2026-12-23',
+        agrupar: 'modelo',
+        total: { turnos: 30, sessoes: 8, tokens_entrada: 100000, tokens_saida: 25000, tokens_cache_gravada: 50000, tokens_cache_lida: 325000, custo_estimado_micros: 12_400_000 },
+        custos: [],
+        linhas: [
+          { chave: 'claude-opus', turnos: 18, sessoes: 5, tokens_entrada: 60000, tokens_saida: 15000, tokens_cache_gravada: 30000, tokens_cache_lida: 200000, custo_estimado_micros: 8_400_000, participacao_pct: 68 },
+          { chave: 'gemini-neon', turnos: 12, sessoes: 3, tokens_entrada: 40000, tokens_saida: 10000, tokens_cache_gravada: 20000, tokens_cache_lida: 125000, custo_estimado_micros: 4_000_000, participacao_pct: 32 },
+        ],
+        por_dia: [
+          { dia: '2026-12-21', turnos: 8, sessoes: 2, tokens_entrada: 20000, tokens_saida: 5000, tokens_cache_gravada: 10000, tokens_cache_lida: 80000, custo_estimado_micros: 3_100_000 },
+          { dia: '2026-12-22', turnos: 10, sessoes: 3, tokens_entrada: 35000, tokens_saida: 9000, tokens_cache_gravada: 18000, tokens_cache_lida: 110000, custo_estimado_micros: 4_200_000 },
+          { dia: '2026-12-23', turnos: 12, sessoes: 3, tokens_entrada: 45000, tokens_saida: 11000, tokens_cache_gravada: 22000, tokens_cache_lida: 135000, custo_estimado_micros: 5_100_000 },
+        ],
+      },
+      'GET /api/orq/gasto': {
+        total: { tokens_total: 500000, tokens_entrada: 100000, tokens_cache_gravada: 50000, tokens_cache_lida: 325000, custo_usd: 12.4, origem_custo: 'estimado' },
+        por_modelo: [
+          { agente: 'claude', modelo: 'claude-opus-5-5', tokens_total: 305000, custo_usd: 8.4 },
+          { agente: 'antigravity', modelo: 'gemini-4-neon', tokens_total: 195000, custo_usd: 4.0 },
+        ],
+        por_pedido: [
+          { sessao: 's-1', titulo: 'Otimização VPS', agente: 'claude', modelo: 'claude-opus-5-5', gasto: { tokens_total: 305000, custo_micros: 8_400_000, custo_usd: 8.4 } },
+        ],
+        por_tarefa: [
+          { tarefa_id: 't-1', titulo: 'Latência /api/orq/estado', status: 'andamento', gasto: { tokens_total: 305000, custo_micros: 8_400_000, custo_usd: 8.4 } },
+        ],
+      },
+    });
+
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const v = new C.VistaConsumo(raiz);
+    v.render();
+    await assentar();
+    assert.ok(raiz.querySelectorAll('svg.n3b-cons-anel').length >= 3, 'Limites exibe medidores circulares SVG');
+    assert.ok(raiz.querySelector('svg.n3b-cons-svg-sem'), 'Limites exibe gráfico de semanas anteriores');
+    assert.match(raiz.textContent, /ritmo 120%/i);
+
+    v.definirSubvista('tokens');
+    await assentar();
+    const grafDia = raiz.querySelector('[data-grafico="evolucao-diaria"]');
+    assert.ok(grafDia && grafDia.querySelector('svg.n3b-cons-svg-dia'), 'Tokens exibe gráfico de evolução diária');
+    assert.equal(grafDia.querySelectorAll('g[data-dia-barra]').length, 3);
+    // Focar barra antiga atualiza o inspetor acima do gráfico
+    grafDia.querySelector('g[data-dia-barra="2026-12-21"]').dispatch('mouseenter');
+    assert.match(grafDia.querySelector('.n3b-cons-inspetor').textContent, /2026-12-21/);
+    // Trocar métrica do gráfico para Tokens renderiza barras empilhadas de cache
+    grafDia.querySelector('button[data-valor="tokens"]').dispatch('click');
+    assert.ok(raiz.querySelector('.n3b-g-barra-cl'), 'modo Tokens exibe barras empilhadas com cache lido');
+    const donutTok = raiz.querySelector('[data-grafico="distribuicao"]');
+    assert.ok(donutTok && donutTok.querySelector('svg.n3b-cons-donut-svg'), 'Tokens exibe gráfico de rosca');
+    const compTok = raiz.querySelector('[data-grafico="composicao-tokens"]');
+    assert.ok(compTok && compTok.querySelector('svg.n3b-cons-comp-svg'), 'Tokens exibe composição de cache');
+    assert.match(raiz.textContent, /Cache hit 68%/);
+
+    v.definirSubvista('conversas');
+    await assentar();
+    const topConv = raiz.querySelector('[data-grafico="top-conversas"]');
+    assert.ok(topConv && topConv.querySelector('button[data-rank-sessao="s-1"]'), 'Conversas exibe ranking clicável');
+    assert.ok(raiz.querySelector('[data-grafico="top-tarefas"]'), 'Conversas exibe tarefas que mais gastaram');
+    const donutConv = raiz.querySelector('[data-grafico="distribuicao"]');
+    assert.ok(donutConv && donutConv.querySelector('svg.n3b-cons-donut-svg'), 'Conversas exibe rosca por modelo');
+    raiz.querySelector('button[data-rank-sessao="s-1"]').dispatch('click');
+    assert.ok(raiz.querySelector('[data-gaveta-conversa="s-1"]'), 'clicar na barra do ranking abre a gaveta');
     raiz.remove();
   });
 
