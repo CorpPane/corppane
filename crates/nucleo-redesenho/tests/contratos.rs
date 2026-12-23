@@ -1006,19 +1006,26 @@ async fn computadores_cota_compartilhada_extensao_chrome_apagar_e_chat()
     assert_eq!(err_sem_func.as_ref().map(|e| e.status), Some(400));
 
     // Ajuda no site aparece no resumo separado.
-    svc.executar_pelo_chat(
-        "leo@x.com",
-        PedidoChatComputador {
-            conversa_id: conv_geral,
-            acao: "ajuda".to_string(),
-            modo: ModoNavegador::Chrome,
-            site_slug: Some(site1.slug.clone()),
-            motivo_ajuda: Some("Resolver 2FA".to_string()),
-            params: json!({}),
-        },
-        agora + 330,
-    )
-    .await?;
+    let r_ajuda = svc
+        .executar_pelo_chat(
+            "leo@x.com",
+            PedidoChatComputador {
+                conversa_id: conv_geral,
+                acao: "ajuda".to_string(),
+                modo: ModoNavegador::Chrome,
+                site_slug: Some(site1.slug.clone()),
+                motivo_ajuda: Some("Resolver 2FA".to_string()),
+                params: json!({}),
+            },
+            agora + 330,
+        )
+        .await?;
+    // O agente recebe o caminho da pessoa: a tela do Navegador interno no perfil do site.
+    let como = r_ajuda.dados["como_a_pessoa_entra"].as_str().unwrap_or("");
+    assert!(
+        como.contains("Navegador interno") && como.contains(&format!("\"Site {}\"", site1.nome)),
+        "{como}"
+    );
 
     let res = svc.resumo("leo@x.com").await?;
     assert_eq!(res.ligados, 1);

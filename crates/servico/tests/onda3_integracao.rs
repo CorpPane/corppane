@@ -38,6 +38,7 @@ use nucleo_navegadores::cliente_unico::{
 use nucleo_navegadores::daemon::{
     ClienteDaemonNavegador, ConfigDaemonNavegador, ServidorDaemonNavegador,
 };
+use nucleo_redesenho::computadores::{PedidoCriarSite, SessaoChamadorComp};
 use nucleo_subir::c4::ciclo_vida_e_ponte::{
     CorpoContextoTelaPonte, CorpoRascunhoPonte, LimitadorJanelaLru, registrar_contexto_tela,
 };
@@ -55,7 +56,9 @@ use servico::config::{
     AppsConfig, AreaConfig, Config, Limites, NavegadorConfig, Papel, TerminalConfig, TipoAtor,
     Token,
 };
-use servico::nucleo::estado::{ConfigNucleoDominio, NucleoDominio, sha256_hex};
+use servico::nucleo::estado::{
+    ConfigNucleoDominio, NucleoDominio, perfil_daemon_do_site, sha256_hex,
+};
 use servico::ouvinte::Ouvinte;
 use servico::retencao::Retencao;
 use servico::seguranca::Par;
@@ -2210,4 +2213,179 @@ async fn onda3_apps_bilhete_single_use_rascunho_cas_m73_rate_limit_e_telas() {
     assert_eq!(telas[0]["app_nome"], "Achados");
     assert_eq!(telas[0]["titulo"].as_str().unwrap().chars().count(), 120);
     assert_eq!(telas[0]["detalhe"].as_str().unwrap().chars().count(), 140);
+}
+
+/// Navegador de site (`navegadores_site`, o do `orq_computador`) na tela do Navegador interno:
+/// o perfil `site:<slug>` aparece no estado, a aba nova abre no endereço inicial do site e cai no
+/// perfil do daemon desse site (`perfil_daemon_do_site`), onde o agente também trabalha. Quem não
+/// tem o site cadastrado não alcança esse perfil: o mesmo slug cai no perfil da área dele.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn onda3_navegador_perfil_de_site_e_o_mesmo_do_orq_computador() {
+    let amb = subir_ambiente(true).await;
+    let email_ana = amb
+        .nucleo
+        .areas_srv
+        .resolver_identidade_sync("ana")
+        .unwrap()
+        .email;
+    let site = amb
+        .nucleo
+        .computadores
+        .criar_site(
+            &SessaoChamadorComp::tela_com_login(email_ana.clone()),
+            PedidoCriarSite {
+                nome: "Kiwify".to_owned(),
+                url_inicial: "https://app.exemplo.com.br/entrar".to_owned(),
+                dominios: vec!["exemplo.com.br".to_owned()],
+                descricao: String::new(),
+                importar_cookies: false,
+                cookies: Vec::new(),
+                storage: Vec::new(),
+            },
+            1_797_000_000_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(site.slug, "kiwify");
+    let perfil_site = perfil_daemon_do_site(&email_ana, site.id, &site.slug);
+    // Mesmo formato de antes (`ExecutorCdpVps`): o perfil já criado pelo agente segue o mesmo.
+    assert_eq!(
+        perfil_site,
+        format!(
+            "site_{}_{}_kiwify",
+            &sha256_hex(&email_ana.trim().to_ascii_lowercase())[..12],
+            site.id
+        )
+    );
+    let cli = ClienteDaemonNavegador::novo(amb._tmp.path().join("nav-daemon.sock"));
+
+    // 1. O estado oferece o navegador de site à dona, e só a ela.
+    let r_est = pedir(
+        amb.porta,
+        "GET",
+        "/api/v1/areas/trabalho/navegador/estado",
+        &[h_bearer(TOK_ANA)],
+        None,
+    )
+    .await;
+    assert_eq!(r_est.status, 200, "{}", r_est.texto());
+    let perfis = r_est.json()["perfis"].as_array().unwrap().clone();
+    let p = perfis
+        .iter()
+        .find(|p| p["id"] == "site:kiwify")
+        .unwrap_or_else(|| panic!("perfil do site no estado: {perfis:?}"));
+    assert_eq!(p["tipo"], "persistente_site");
+    assert_eq!(p["rotulo"], "Site Kiwify");
+    assert_eq!(p["ligado"], false);
+    let r_est_bob = pedir(
+        amb.porta,
+        "GET",
+        "/api/v1/areas/trabalho/navegador/estado",
+        &[h_bearer(TOK_BOB)],
+        None,
+    )
+    .await;
+    assert_eq!(r_est_bob.status, 200, "{}", r_est_bob.texto());
+    assert!(
+        !r_est_bob.json()["perfis"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "site:kiwify"),
+        "Bob não vê o site da Ana: {}",
+        r_est_bob.texto()
+    );
+
+    // 2. Aba nova sem `url` no perfil do site: abre no endereço inicial, no perfil do site.
+    let r_aba = pedir(
+        amb.porta,
+        "POST",
+        "/api/v1/areas/trabalho/navegador/abas",
+        &[h_bearer(TOK_ANA), h_origem(ORIGEM_PORTAL), h_acao()],
+        Some(r#"{"perfil":"site:kiwify","tipo_perfil":"persistente_site"}"#),
+    )
+    .await;
+    assert_eq!(r_aba.status, 201, "{}", r_aba.texto());
+    assert_eq!(r_aba.json()["perfil"], "site:kiwify");
+    let aba_id = r_aba.json()["aba"]["aba_id"].as_str().unwrap().to_owned();
+    let abas_site = cli.listar_abas(&perfil_site).await.unwrap();
+    let aba = abas_site
+        .iter()
+        .find(|a| a.aba_id == aba_id)
+        .unwrap_or_else(|| panic!("aba no perfil do site: {abas_site:?}"));
+    assert!(
+        aba.url.starts_with("https://app.exemplo.com.br/entrar"),
+        "endereço inicial do site: {}",
+        aba.url
+    );
+
+    // 3. A lista da tela e o estado seguem o mesmo perfil.
+    let r_lista = pedir(
+        amb.porta,
+        "GET",
+        "/api/v1/areas/trabalho/navegador/abas?perfil=site:kiwify",
+        &[h_bearer(TOK_ANA)],
+        None,
+    )
+    .await;
+    assert_eq!(r_lista.status, 200, "{}", r_lista.texto());
+    assert!(
+        r_lista.json()["abas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["aba_id"] == aba_id.as_str()),
+        "{}",
+        r_lista.texto()
+    );
+    let r_est2 = pedir(
+        amb.porta,
+        "GET",
+        "/api/v1/areas/trabalho/navegador/estado",
+        &[h_bearer(TOK_ANA)],
+        None,
+    )
+    .await;
+    let perfis2 = r_est2.json()["perfis"].as_array().unwrap().clone();
+    let do_site: Vec<&Value> = perfis2
+        .iter()
+        .filter(|p| p["id"] == "site:kiwify")
+        .collect();
+    assert_eq!(do_site.len(), 1, "o site aparece uma vez: {perfis2:?}");
+    assert_eq!(do_site[0]["ligado"], true);
+
+    // 4. Bob com o mesmo slug: perfil da área dele, nunca o perfil do site da Ana.
+    let r_aba_bob = pedir(
+        amb.porta,
+        "POST",
+        "/api/v1/areas/trabalho/navegador/abas",
+        &[h_bearer(TOK_BOB), h_origem(ORIGEM_PORTAL), h_acao()],
+        Some(r#"{"perfil":"site:kiwify","url":"https://app.exemplo.com.br/"}"#),
+    )
+    .await;
+    assert_eq!(r_aba_bob.status, 201, "{}", r_aba_bob.texto());
+    let aba_bob = r_aba_bob.json()["aba"]["aba_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let abas_site = cli.listar_abas(&perfil_site).await.unwrap();
+    assert!(
+        abas_site.iter().all(|a| a.aba_id != aba_bob),
+        "aba do Bob fora do perfil do site da Ana: {abas_site:?}"
+    );
+
+    // 5. Desligar o perfil pela tela encerra o perfil do site no daemon.
+    let r_enc = pedir(
+        amb.porta,
+        "POST",
+        "/api/v1/areas/trabalho/navegador/encerrar",
+        &[h_bearer(TOK_ANA), h_origem(ORIGEM_PORTAL), h_acao()],
+        Some(r#"{"perfil":"site:kiwify"}"#),
+    )
+    .await;
+    assert_eq!(r_enc.status, 200, "{}", r_enc.texto());
+    match cli.listar_abas(&perfil_site).await {
+        Err(e) => assert_eq!(e.status, 404, "{e:?}"),
+        Ok(abas) => assert!(abas.is_empty(), "perfil do site encerrado: {abas:?}"),
+    }
 }

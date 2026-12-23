@@ -1089,10 +1089,24 @@ impl ServicoComputadores {
                 .execute(&self.nucleo)
                 .await
                 .map_err(|e| Recusa::nova(500, format!("Falha ao registrar ajuda do site: {e}")))?;
+                // A pessoa entra pela tela do Navegador interno, no perfil deste site (o mesmo
+                // perfil do daemon que o agente usa). O rótulo é o que a tela mostra no seletor.
+                let rotulo = match site.nome.trim() {
+                    "" => site.slug.clone(),
+                    nome => nome.to_owned(),
+                };
                 return Ok(ResultadoExecutor {
                     ok: true,
                     detalhe: motivo,
-                    dados: json!({ "site_id": site.id, "slug": site.slug, "ajuda": true }),
+                    dados: json!({
+                        "site_id": site.id,
+                        "slug": site.slug,
+                        "ajuda": true,
+                        "como_a_pessoa_entra": format!(
+                            "No portal: aba nova (+) › Navegador interno › perfil \"Site {rotulo}\" › \
+                             Ligar e depois Assumir. Ela resolve na tela e avisa nesta conversa."
+                        ),
+                    }),
                 });
             }
 
