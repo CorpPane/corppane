@@ -3195,7 +3195,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/api.js",
-        "2fd6f5b51680f47ca9c4319dade6957ed6e59a2a27b38c5dcb88bd12ccd1ef4c",
+        "b734d296966ab88f2a538fd1d7195619bd9d77abd21bf3a2d2d0cb37f9a45d43",
     ),
     (
         "ativos/js/avatar.js",

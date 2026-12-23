@@ -7,9 +7,13 @@ let aoNaoAutenticado = () => {};
 let aoErrApi = null;
 let aoVersao;
 export let versaoAtivos = '';
+// Cache em memória de ETag somente para GET /api/orq/estado (limpo ao deslogar ou em 401).
+const cacheEtagEstado = new Map();
+const MAX_CACHE_ETAG_ESTADO = 16;
 
 export function definirToken(t) {
   tokenEmMemoria = t ? String(t) : null;
+  if (!tokenEmMemoria) cacheEtagEstado.clear();
 }
 export function temToken() {
   return tokenEmMemoria !== null;
@@ -155,6 +159,9 @@ async function chamarUmaVez(caminho, opcoes) {
   if (metodoNorm !== 'GET' && metodoNorm !== 'HEAD') cab['X-Nucleo-Acao'] = '1';
   if (corpo !== undefined) cab['Content-Type'] = 'application/json';
   if (chave) cab['Idempotency-Key'] = chave;
+  const usaEtagEstado = metodoNorm === 'GET' && typeof caminho === 'string' && caminho.startsWith('/api/orq/estado');
+  const emCache = usaEtagEstado ? cacheEtagEstado.get(caminho) : null;
+  if (emCache && emCache.etag) cab['If-None-Match'] = emCache.etag;
   let resp;
   try {
     resp = await fetch(caminho, {
@@ -171,6 +178,9 @@ async function chamarUmaVez(caminho, opcoes) {
   }
   const va = resp.headers.get('x-versao-ativos');
   if (va && (versaoAtivos = va)) aoVersao?.(va);
+  if (resp.status === 304 && emCache) {
+    return { status: 200, dados: emCache.dados };
+  }
   let dados = null;
   const tipo = resp.headers.get('content-type') || '';
   if (tipo.includes('application/json')) {
@@ -181,6 +191,7 @@ async function chamarUmaVez(caminho, opcoes) {
     }
   }
   if (resp.status === 401) {
+    cacheEtagEstado.clear();
     const e = new ErroApi(401, dados && dados.erro);
     if (!/\/sessao-web\/(entrar|atual|dois-passos\/verificar)$/.test(caminho)) aoNaoAutenticado(e);
     throw e;
@@ -191,6 +202,16 @@ async function chamarUmaVez(caminho, opcoes) {
     if (ra && /^\d+$/.test(ra)) e.esperarS = Number(ra);
     if (aoErrApi) { try { aoErrApi({ caminho, metodo: metodoNorm, status: resp.status, erro: e }); } catch {} }
     throw e;
+  }
+  if (usaEtagEstado && dados && typeof dados === 'object') {
+    const et = resp.headers.get('etag');
+    if (et) {
+      if (cacheEtagEstado.size >= MAX_CACHE_ETAG_ESTADO && !cacheEtagEstado.has(caminho)) {
+        const primeiro = cacheEtagEstado.keys().next().value;
+        if (primeiro !== undefined) cacheEtagEstado.delete(primeiro);
+      }
+      cacheEtagEstado.set(caminho, { etag: et, dados });
+    }
   }
   return { status: resp.status, dados: dados || {} };
 }

@@ -468,7 +468,23 @@ pub const SQL_EVENTOS_INDICES_REGISTRO: &str = include_str!(concat!(
     arquivo_migracao_indices_registro_eventos!()
 ));
 
-pub const VERSAO_ESQUEMA_EVENTOS: u32 = VERSAO_MIGRACAO_INDICES_REGISTRO_EVENTOS;
+// Índices não-parciais em `eventos_consumo` para eliminar varreduras completas em `equipe.rs`,
+// `agentes_limites.rs`, `nucleo_despachante.rs` e `banco.rs`.
+macro_rules! arquivo_migracao_indices_eventos_consumo_eventos {
+    () => {
+        "016-indices-eventos-consumo.sql"
+    };
+}
+/// Versão (`user_version`) com índices completos em `eventos_consumo` em `eventos.db`.
+pub const VERSAO_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS: u32 = 16;
+pub const NOME_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS: &str =
+    arquivo_migracao_indices_eventos_consumo_eventos!();
+pub const SQL_EVENTOS_INDICES_EVENTOS_CONSUMO: &str = include_str!(concat!(
+    "../migracoes/eventos/",
+    arquivo_migracao_indices_eventos_consumo_eventos!()
+));
+
+pub const VERSAO_ESQUEMA_EVENTOS: u32 = VERSAO_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS;
 
 // Cofre: modelo do item (`tipo`, `uso`, `alvos_json`, `area_id` em `chaves_cofre`) e concessões de
 // uso por pessoa ou agente (`cofre_concessoes`), M-a de `docs/cofre-e-modo-codigo.md`. Números do
@@ -1046,6 +1062,7 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_INDICES_ORQ_ESTADO_NUCLEO,
     NOME_MIGRACAO_ADMIN_CHAT_NUCLEO,
     NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS,
+    NOME_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS,
 ];
 
 /// Diz se `nome` é migração sujeita à guarda de forma ([`MIGRACOES_COM_GUARDA_DE_FORMA`]). O nome
@@ -1405,6 +1422,11 @@ pub const MIGRACOES_EVENTOS: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_INDICES_REGISTRO_EVENTOS,
         nome: NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS,
         sql: SQL_EVENTOS_INDICES_REGISTRO,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS,
+        nome: NOME_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS,
+        sql: SQL_EVENTOS_INDICES_EVENTOS_CONSUMO,
     },
 ];
 
@@ -1807,6 +1829,12 @@ pub const SENTINELAS_EVENTOS: &[SentinelaMigracao] = &[
         VERSAO_MIGRACAO_INDICES_REGISTRO_EVENTOS,
         "index",
         "idx_registro_email_acao_em",
+    ),
+    // Índices completos em `eventos_consumo` (016).
+    sentinela(
+        VERSAO_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS,
+        "index",
+        "idx_ev_consumo_sessao_nome_ev",
     ),
 ];
 
@@ -3854,10 +3882,22 @@ pub async fn abrir_conjunto_bancos_com_raiz(
     dir_dados: &Path,
     raiz_areas: Option<&Path>,
 ) -> Result<ConjuntoBancos, Recusa> {
+    abrir_conjunto_bancos_com_raiz_e_integridade(dir_dados, raiz_areas, true).await
+}
+
+/// Abre o conjunto de bancos permitindo adiar `PRAGMA quick_check` + `foreign_key_check` para
+/// segundo plano (`conferir_no_boot = false`) em reinícios limpos do serviço, quando todos os
+/// bancos já existiam no disco e nenhuma migração precisou rodar.
+pub async fn abrir_conjunto_bancos_com_raiz_e_integridade(
+    dir_dados: &Path,
+    raiz_areas: Option<&Path>,
+    conferir_no_boot: bool,
+) -> Result<ConjuntoBancos, Recusa> {
     garantir_dir_dados(dir_dados)?;
     let arq_nucleo = dir_dados.join("nucleo.db");
     let arq_eventos = dir_dados.join("eventos.db");
     let arq_busca = dir_dados.join("busca.db");
+    let ja_existiam = arq_nucleo.is_file() && arq_eventos.is_file() && arq_busca.is_file();
 
     for arq in [&arq_nucleo, &arq_eventos, &arq_busca] {
         validar_caminho_nao_symlink(arq)?;
@@ -3882,9 +3922,13 @@ pub async fn abrir_conjunto_bancos_com_raiz(
     for arq in [&arq_nucleo, &arq_eventos, &arq_busca] {
         ajustar_permissao_arquivo_db(arq)?;
     }
-    conferir_integridade(&nucleo.pool).await?;
-    conferir_integridade(&eventos.pool).await?;
-    conferir_integridade(&busca.pool).await?;
+    let migrou_agora =
+        !nucleo.snapshots.is_empty() || !eventos.snapshots.is_empty() || !busca.snapshots.is_empty();
+    if conferir_no_boot || !ja_existiam || migrou_agora {
+        conferir_integridade(&nucleo.pool).await?;
+        conferir_integridade(&eventos.pool).await?;
+        conferir_integridade(&busca.pool).await?;
+    }
 
     Ok(ConjuntoBancos {
         nucleo,

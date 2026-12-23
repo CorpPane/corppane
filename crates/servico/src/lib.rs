@@ -898,22 +898,44 @@ fn coletar_pessoas_iniciais(srv: &Srv) -> Vec<String> {
 /// para de aceitar, fecha as conexões de nó de forma limpa e sai; tudo o
 /// que foi confirmado já está em disco).
 pub async fn executar(cfg: config::Config) -> Result<(), String> {
+    util::configurar_alocador_sistema();
     // I1 (`docs/multi-instalacao.md`): antes de abrir banco ou porta, a pasta de dados fica só
     // deste processo até ele sair (a trava cai com o processo, inclusive num `kill -9`).
     let _trava = instancia::TravaPasta::tomar(&cfg.pasta_dados)?;
     // : tempo de cada fase até a borda ouvir, numa linha só no fim (`subida: …`).
     let inicio_subida = Instant::now();
     let mut fases = FasesSubida::iniciar();
-    // Antes de qualquer conexão SQLite deste processo (ver `aquecer_cache_bancos`).
-    let lidos = banco::aquecer_cache_bancos(&cfg.pasta_dados.join("bancos"));
-    fases.marcar(&format!("cache dos bancos ({} MiB)", lidos >> 20));
+    // Pré-aquecimento síncrono só sob pedido (`ORQ_AQUECER_CACHE_BOOT=1`): em reinícios normais
+    // o page cache do SO já está quente, e ler >1,6 GiB de disco antes de abrir a API travava
+    // o boot por 5–22 s (causando 502 na borda).
+    if std::env::var_os("ORQ_AQUECER_CACHE_BOOT").is_some_and(|v| v == "1") {
+        let lidos = banco::aquecer_cache_bancos(&cfg.pasta_dados.join("bancos"));
+        fases.marcar(&format!("cache dos bancos ({} MiB)", lidos >> 20));
+    }
     let srv = Srv::novo_medindo(cfg, &mut fases)?;
-    let ouvinte_nos = tokio::net::TcpListener::bind(srv.cfg.endereco_nos)
-        .await
-        .map_err(|e| format!("canal dos nós: {e}"))?;
-    let ouvinte_api = tokio::net::TcpListener::bind(srv.cfg.endereco_api)
-        .await
-        .map_err(|e| format!("interface de consumo: {e}"))?;
+    let herdados = ouvinte::adotar_soquetes_systemd();
+    let (h_api, h_proxy, h_nos) = (
+        herdados.api.is_some(),
+        herdados.proxy.is_some(),
+        herdados.nos.is_some(),
+    );
+    if h_api || h_proxy || h_nos {
+        util::registrar(&format!(
+            "systemd socket activation: adotados api={h_api} proxy={h_proxy} nos={h_nos}"
+        ));
+    }
+    let ouvinte_nos = match herdados.nos {
+        Some(l) => l,
+        None => tokio::net::TcpListener::bind(srv.cfg.endereco_nos)
+            .await
+            .map_err(|e| format!("canal dos nós: {e}"))?,
+    };
+    let ouvinte_api = match herdados.api {
+        Some(l) => l,
+        None => tokio::net::TcpListener::bind(srv.cfg.endereco_api)
+            .await
+            .map_err(|e| format!("interface de consumo: {e}"))?,
+    };
     let (end_nos, end_api) = (
         ouvinte_nos.local_addr().map_err(|e| e.to_string())?,
         ouvinte_api.local_addr().map_err(|e| e.to_string())?,
@@ -932,13 +954,20 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
     for aviso in srv.cfg.cadernos.ip_cliente.avisos() {
         util::registrar(&format!("aviso: {aviso}"));
     }
-    let ouvinte_api = match &srv.cfg.cadernos.ip_cliente.soquete_proxy {
-        Some(caminho) => {
+    let ouvinte_api = match (&srv.cfg.cadernos.ip_cliente.soquete_proxy, herdados.proxy) {
+        (Some(caminho), Some(uds)) => {
+            util::registrar(&format!(
+                "proxy da borda: soquete herdado do systemd ({})",
+                caminho.display()
+            ));
+            ouvinte_api.com_proxy_uds(uds, srv.cfg.cadernos.ip_cliente.uids_proxy.clone())
+        }
+        (Some(caminho), None) => {
             let uds = ouvinte::soquete_proxy(caminho)?;
             util::registrar(&format!("proxy da borda: soquete em {}", caminho.display()));
             ouvinte_api.com_proxy_uds(uds, srv.cfg.cadernos.ip_cliente.uids_proxy.clone())
         }
-        None => ouvinte_api,
+        (None, _) => ouvinte_api,
     };
     fases.marcar("portas, TLS e soquete da borda");
     let enderecos = serde_json::json!({"nos": end_nos.to_string(), "api": end_api.to_string(), "servidor": srv.servidor,
