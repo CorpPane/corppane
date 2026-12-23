@@ -118,6 +118,7 @@ pub fn recusa_certa(codigo: &str) -> bool {
                 | "perfil.credencial_indisponivel"
                 | "conta.nenhuma_elegivel"
                 | "agente.nao_instalado"
+                | "agente.falhou_ao_iniciar"
                 | "agente.versao_desconhecida"
                 | "agente.protocolo_incompativel"
                 | "agente.proibido"
@@ -1448,6 +1449,7 @@ mod testes {
             "perfil.credencial_indisponivel",
             "conta.nenhuma_elegivel",
             "agente.versao_desconhecida",
+            "agente.falhou_ao_iniciar",
             "agente.protocolo_incompativel",
             "agente.proibido",
             "no.armazenamento_cheio",
