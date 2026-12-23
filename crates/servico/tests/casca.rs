@@ -3339,7 +3339,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-compositor.js",
-        "3a33912fdecc51a90b6cd5e070a0397c78f0e63262f4d396777b7fd281dcb621",
+        "a1a6d11ebf02e6fc4af66130d1b28e6e20c9c5dc6b484fcf7f2b036841aa1dd1",
     ),
     (
         "ativos/js/lazy/n3a-conversa-folha.js",
