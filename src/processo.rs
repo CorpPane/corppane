@@ -243,6 +243,127 @@ pub fn casa_remocao_env(chave: &std::ffi::OsStr, regra: &str) -> bool {
     }
 }
 
+/// Cache único de pacotes do nó (tarefa 10, 23/12/2026). Os caches do `npm`
+/// (`_cacache`) e o store do `pnpm` são endereçados por hash de conteúdo e
+/// conferidos na leitura (sha512 / `verify-store-integrity`); não guardam
+/// token nem `.npmrc` (esses ficam no `HOME` do perfil, que segue isolado).
+/// Em vez de repetir GBs por perfil, as sessões de todos os perfis **deste
+/// nó** apontam para `<dados do motor>/cache-pacotes/{npm,pnpm/store}`.
+///
+/// Fronteira: o nó roda com um só usuário do SO e todos os perfis já são do
+/// mesmo uid (`0700` do motor), então dividir o cache por perfil não isolaria
+/// nada a mais; pessoas diferentes ficam em nós (usuários do SO) diferentes, e
+/// cada nó tem a própria pasta de dados, logo o próprio cache. A pasta comum é
+/// recusada se for link simbólico, arquivo ou de outro dono.
+///
+/// Não mexe quando o ambiente do motor ou a tabela (`ambiente.fixar`) já
+/// trazem a variável (em qualquer caixa), quando a tabela manda tirá-la
+/// (`ambiente.remover`), quando `MOTOR_CACHE_PACOTES` é `0`/`desligado`, ou
+/// quando a pasta comum não está pronta (falha fechada: o agente usa o cache
+/// do próprio perfil, como antes).
+pub const VAR_CACHE_NPM: &str = "npm_config_cache";
+/// `pnpm` até a 9 lê `npm_config_store_dir`; da 10 em diante, `pnpm_config_store_dir`.
+pub const VARS_STORE_PNPM: [&str; 2] = ["npm_config_store_dir", "pnpm_config_store_dir"];
+
+/// `<dados do motor>/cache-pacotes` a partir de `<dados do motor>/perfis/<perfil>/config`.
+/// `None` se a pasta do perfil não tem essa forma.
+pub fn raiz_cache_pacotes(pasta_config: &Path) -> Option<PathBuf> {
+    if pasta_config.file_name()? != "config" {
+        return None;
+    }
+    let perfis = pasta_config.parent()?.parent()?;
+    if perfis.file_name()? != "perfis" {
+        return None;
+    }
+    Some(perfis.parent()?.join("cache-pacotes"))
+}
+
+pub fn cache_pacotes_desligado(vars: &BTreeMap<OsString, OsString>) -> bool {
+    vars.get(&OsString::from("MOTOR_CACHE_PACOTES"))
+        .map(|v| v.to_string_lossy().trim().to_ascii_lowercase())
+        .is_some_and(|v| {
+            matches!(
+                v.as_str(),
+                "0" | "nao" | "não" | "desligado" | "false" | "off"
+            )
+        })
+}
+
+/// Pasta que existe, é pasta de verdade (não link) e é do uid do motor.
+fn pasta_comum_pronta(p: &Path) -> bool {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                // SAFETY: `geteuid` não falha nem tem pré-condição.
+                m.uid() == unsafe { libc::geteuid() }
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Os pares `variável -> caminho` do cache comum que entram no ambiente `vars`
+/// (já com `fixar` e o ambiente do motor aplicados). Vazio quando não se aplica.
+/// Quem chama confere antes `cache_pacotes_desligado` no ambiente do motor.
+pub fn cache_pacotes_para(
+    e: &Entrada,
+    vars: &BTreeMap<OsString, OsString>,
+    pasta_config: &Path,
+) -> Vec<(&'static str, PathBuf)> {
+    let Some(raiz) = raiz_cache_pacotes(pasta_config) else {
+        return Vec::new();
+    };
+    let explicita = |nome: &str| {
+        vars.iter()
+            .any(|(k, v)| !v.is_empty() && k.to_string_lossy().eq_ignore_ascii_case(nome))
+    };
+    let removida = |nome: &str| {
+        let k = OsString::from(nome);
+        e.ambiente.remover.iter().any(|r| casa_remocao_env(&k, r))
+    };
+    let mut v = Vec::new();
+    let npm = raiz.join("npm");
+    if !explicita(VAR_CACHE_NPM) && !removida(VAR_CACHE_NPM) && pasta_comum_pronta(&npm) {
+        v.push((VAR_CACHE_NPM, npm));
+    }
+    let store = raiz.join("pnpm").join("store");
+    if !VARS_STORE_PNPM.iter().any(|n| explicita(n) || removida(n)) && pasta_comum_pronta(&store) {
+        for n in VARS_STORE_PNPM {
+            v.push((n, store.clone()));
+        }
+    }
+    v
+}
+
+/// Cria (best-effort) `cache-pacotes/{npm,pnpm/store}` com `0o700`, recusando
+/// link simbólico, arquivo no lugar ou pasta de outro dono.
+pub fn preparar_cache_pacotes(pasta_config: &Path) -> std::io::Result<()> {
+    let Some(raiz) = raiz_cache_pacotes(pasta_config) else {
+        return Ok(());
+    };
+    for p in [
+        raiz.clone(),
+        raiz.join("npm"),
+        raiz.join("pnpm"),
+        raiz.join("pnpm").join("store"),
+    ] {
+        pasta_privada(&p)?;
+        if !pasta_comum_pronta(&p) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} não é do dono do motor", p.display()),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl AmbienteAgente {
     /// Parte do ambiente do motor, tira as variáveis da tabela (M-51, M-43),
     /// fixa as da tabela e põe a chave, a pasta do perfil (M-43, M-44) e as
@@ -293,6 +414,7 @@ impl AmbienteAgente {
         let mut vars: BTreeMap<OsString, OsString> = de.into_iter().collect();
         vars.retain(|k, _| !e.ambiente.remover.iter().any(|r| casa_remocao_env(k, r)));
         // Variáveis do próprio motor que não são do agente.
+        let cache_desligado = cache_pacotes_desligado(&vars);
         vars.retain(|k, _| !k.to_string_lossy().starts_with("MOTOR_"));
         // REC-23 (revisão 02/12/2026): retenção longa de histórico (3650 dias),
         // limpeza automática desligada e janela configurável de auto-compactação
@@ -402,6 +524,14 @@ impl AmbienteAgente {
                 );
             }
         }
+        // Tarefa 10: caches de pacotes (npm/pnpm) comuns a todos os perfis do nó;
+        // `HOME`, `XDG_*` e `.npmrc` seguem no perfil/sessão.
+        for (k, p) in (!cache_desligado)
+            .then(|| cache_pacotes_para(e, &vars, pasta_config))
+            .unwrap_or_default()
+        {
+            vars.insert(k.into(), p.into_os_string());
+        }
         // Marca sem segredo que identifica os processos da sessão.
         vars.insert("MOTOR_SESSAO".into(), marca_sessao.into());
         AmbienteAgente { vars, segredo }
@@ -504,6 +634,9 @@ pub fn preparar_pastas_do_perfil(e: &Entrada, pasta_config: &Path) -> std::io::R
     if let Some(cfg_json) = &e.sessao.config_perfil_json {
         aplicar_config_perfil_json(pasta_config, cfg_json)?;
     }
+    // Tarefa 10: falhar aqui não impede a sessão; sem a pasta comum pronta,
+    // `cache_pacotes_para` não aponta nada e o agente usa o cache do perfil.
+    let _ = preparar_cache_pacotes(pasta_config);
     Ok(())
 }
 
@@ -912,6 +1045,177 @@ mod testes {
         assert!(processos_da_sessao(pid).iter().all(|p| {
             std::fs::read_to_string(format!("/proc/{p}/stat")).map_or(true, |s| s.contains(") Z"))
         }));
+    }
+
+    /// Tarefa 10: dois perfis do mesmo nó recebem o mesmo cache de `npm` e store de
+    /// `pnpm`, enquanto `HOME`, `XDG_CONFIG_HOME` e o `.npmrc` (credencial) seguem
+    /// isolados por perfil. Outro nó (outra pasta de dados, outro usuário do SO)
+    /// tem outro cache. Variável explícita, `remover`, desligar e link simbólico
+    /// são respeitados (falha fechada no cache do perfil).
+    #[test]
+    fn cache_pacotes_comum_entre_perfis_e_credenciais_isoladas() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = crate::agentes::Tabela::embutida();
+        let ag = t.entrada("antigravity", "1.5.17").expect("antigravity");
+        let cl = t.entrada("claude", "0.112.0").expect("claude");
+        let raiz = std::env::temp_dir().join(format!("motor-cachepkg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let no1 = raiz.join("no1/motor");
+        let perfil_a = no1.join("perfis/c10-ct_a/config");
+        let perfil_b = no1.join("perfis/c10-ct_b/config");
+        let motor_home = raiz.join("home-motor");
+        std::fs::create_dir_all(&motor_home).unwrap();
+        let base = |extra: &[(&str, &str)]| {
+            let mut v = vec![
+                (OsString::from("HOME"), motor_home.as_os_str().to_owned()),
+                (OsString::from("PATH"), OsString::from("/usr/bin")),
+            ];
+            v.extend(
+                extra
+                    .iter()
+                    .map(|(k, x)| (OsString::from(k), OsString::from(x))),
+            );
+            v
+        };
+        let var = |a: &AmbienteAgente, k: &str| a.vars.get(&OsString::from(k)).cloned();
+
+        preparar_pastas_do_perfil(ag, &perfil_a).unwrap();
+        preparar_pastas_do_perfil(ag, &perfil_b).unwrap();
+        let comum = no1.join("cache-pacotes");
+        assert_eq!(
+            raiz_cache_pacotes(&perfil_a).as_deref(),
+            Some(comum.as_path())
+        );
+        for sub in ["", "npm", "pnpm", "pnpm/store"] {
+            let m = std::fs::metadata(comum.join(sub))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(m, 0o700, "{sub}");
+        }
+        // Credencial do npm no perfil A (fica no HOME do perfil).
+        std::fs::write(
+            perfil_a.join(".npmrc"),
+            "//registry.npmjs.org/:_authToken=npm_falso_a\n",
+        )
+        .unwrap();
+
+        let a =
+            AmbienteAgente::montar_de_ambiente(ag, base(&[]), None, None, &perfil_a, None, "s-a");
+        let b =
+            AmbienteAgente::montar_de_ambiente(ag, base(&[]), None, None, &perfil_b, None, "s-b");
+        let npm = Some(comum.join("npm").into_os_string());
+        let store = Some(comum.join("pnpm/store").into_os_string());
+        for amb in [&a, &b] {
+            assert_eq!(var(amb, "npm_config_cache"), npm);
+            assert_eq!(var(amb, "npm_config_store_dir"), store);
+            assert_eq!(var(amb, "pnpm_config_store_dir"), store);
+            // Nada de credencial nem `.npmrc` apontado para fora do perfil.
+            assert!(var(amb, "npm_config_userconfig").is_none());
+            assert!(var(amb, "NPM_CONFIG_USERCONFIG").is_none());
+        }
+        assert_eq!(var(&a, "HOME"), Some(perfil_a.as_os_str().to_owned()));
+        assert_eq!(var(&b, "HOME"), Some(perfil_b.as_os_str().to_owned()));
+        assert_eq!(
+            var(&b, "XDG_CONFIG_HOME"),
+            Some(perfil_b.join("xdg_config").into_os_string())
+        );
+        let perfil_a_txt = perfil_a.to_string_lossy().into_owned();
+        assert!(
+            b.vars
+                .values()
+                .all(|v| !v.to_string_lossy().contains(&perfil_a_txt)),
+            "o ambiente do perfil B aponta para o perfil A"
+        );
+        // O cache comum não fica dentro de perfil nenhum (nem herda o `.npmrc`).
+        assert!(!comum.starts_with(no1.join("perfis")));
+        assert!(!comum.join("npm/.npmrc").exists());
+
+        // Outro agente (Claude, pasta por `CLAUDE_CONFIG_DIR`) no mesmo nó: mesmo cache.
+        let c =
+            AmbienteAgente::montar_de_ambiente(cl, base(&[]), None, None, &perfil_a, None, "s-c");
+        assert_eq!(var(&c, "npm_config_cache"), npm);
+
+        // Outro nó (outra pasta de dados = outro usuário do SO): outro cache.
+        let perfil_x = raiz.join("no2/motor/perfis/c10-ct_x/config");
+        preparar_pastas_do_perfil(ag, &perfil_x).unwrap();
+        let x =
+            AmbienteAgente::montar_de_ambiente(ag, base(&[]), None, None, &perfil_x, None, "s-x");
+        assert_eq!(
+            var(&x, "npm_config_cache"),
+            Some(raiz.join("no2/motor/cache-pacotes/npm").into_os_string())
+        );
+        assert_ne!(var(&x, "npm_config_cache"), npm);
+
+        // Variável explícita do motor (em qualquer caixa) vence.
+        let exp = AmbienteAgente::montar_de_ambiente(
+            ag,
+            base(&[
+                ("NPM_CONFIG_CACHE", "/cache/escolhido"),
+                ("pnpm_config_store_dir", "/st"),
+            ]),
+            None,
+            None,
+            &perfil_a,
+            None,
+            "s-exp",
+        );
+        assert!(var(&exp, "npm_config_cache").is_none());
+        assert_eq!(
+            var(&exp, "NPM_CONFIG_CACHE"),
+            Some("/cache/escolhido".into())
+        );
+        assert!(var(&exp, "npm_config_store_dir").is_none());
+        assert_eq!(var(&exp, "pnpm_config_store_dir"), Some("/st".into()));
+
+        // Desligado pelo motor: nada muda (e a marca não vaza ao agente).
+        let off = AmbienteAgente::montar_de_ambiente(
+            ag,
+            base(&[("MOTOR_CACHE_PACOTES", "desligado")]),
+            None,
+            None,
+            &perfil_a,
+            None,
+            "s-off",
+        );
+        assert!(var(&off, "npm_config_cache").is_none());
+        assert!(var(&off, "pnpm_config_store_dir").is_none());
+        assert!(var(&off, "MOTOR_CACHE_PACOTES").is_none());
+
+        // `ambiente.remover` da tabela também vence.
+        let mut ag_rem = ag.clone();
+        ag_rem.ambiente.remover.push("npm_config_*".into());
+        let rem = AmbienteAgente::montar_de_ambiente(
+            &ag_rem,
+            base(&[]),
+            None,
+            None,
+            &perfil_a,
+            None,
+            "s-rem",
+        );
+        assert!(var(&rem, "npm_config_cache").is_none());
+        assert!(var(&rem, "npm_config_store_dir").is_none());
+
+        // Pasta fora da forma `<dados>/perfis/<p>/config`: sem cache comum.
+        assert!(raiz_cache_pacotes(Path::new("/tmp/cfg")).is_none());
+        assert!(raiz_cache_pacotes(Path::new("/x/outros/p/config")).is_none());
+
+        // Link simbólico no lugar do cache comum: recusado, volta ao cache do perfil.
+        let no3 = raiz.join("no3/motor");
+        let perfil_l = no3.join("perfis/c10-ct_l/config");
+        std::fs::create_dir_all(no3.join("cache-pacotes")).unwrap();
+        let alvo = raiz.join("alvo-alheio");
+        std::fs::create_dir_all(&alvo).unwrap();
+        std::os::unix::fs::symlink(&alvo, no3.join("cache-pacotes/npm")).unwrap();
+        assert!(preparar_cache_pacotes(&perfil_l).is_err());
+        preparar_pastas_do_perfil(ag, &perfil_l).expect("perfil segue pronto");
+        let l =
+            AmbienteAgente::montar_de_ambiente(ag, base(&[]), None, None, &perfil_l, None, "s-l");
+        assert!(var(&l, "npm_config_cache").is_none());
+
+        let _ = std::fs::remove_dir_all(&raiz);
     }
 
     /// M-44 / M-47 (auditoria): a pasta do perfil e as extras persistentes
