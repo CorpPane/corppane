@@ -3363,7 +3363,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-duvida-permissoes.js",
-        "a5adfa8e931a124ffcd07d9acb538a992a68cecf46b7ba81d7a9967cfc9d93f8",
+        "60daf0290187bd8a620c0eae1d1febd64517b909c77bd4affceb9147e48e642e",
     ),
     (
         "ativos/js/lazy/n3a-espacos.js",
@@ -3399,7 +3399,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "aab75dcfffb0ff617e3eeba2eaa851db8c1186ff70aab1e46594d0d688e6646e",
+        "eb4fafdca0783f93dfd4c675c6402320a29eb0a20e78cb0db6e970784e8ac40c",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",

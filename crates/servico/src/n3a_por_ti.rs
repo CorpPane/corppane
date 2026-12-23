@@ -681,8 +681,12 @@ fn tem_intencao_acesso_servidor(texto_norm: &str) -> bool {
         "servidores_ssh_permissoes",
         "orq.servidor",
         "conexoes/servidores",
+        "acesso ssh",
+        "acesso ao servidor",
+        "dar acesso",
         "permiss",
         "liberar",
+        "libere",
         "liberado",
         "liberei",
         "conceder",
@@ -1113,6 +1117,7 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
                     slug: String,
                     slug_norm: String,
                     nome: String,
+                    nome_norm: String,
                     ambiente: String,
                     etag: String,
                 }
@@ -1130,11 +1135,14 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
                     if slug_norm.len() < 2 {
                         return None;
                     }
+                    let nome: String = r.try_get("nome").unwrap_or_default();
+                    let nome_norm = normalizar_ascii(&nome).trim().to_owned();
                     Some(SrvLinha {
                         id,
                         slug,
                         slug_norm,
-                        nome: r.try_get("nome").unwrap_or_default(),
+                        nome,
+                        nome_norm,
                         ambiente: r.try_get("ambiente").unwrap_or_default(),
                         etag: r.try_get("etag").unwrap_or_default(),
                     })
@@ -1188,7 +1196,11 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
                         }
                         let citados: Vec<&SrvLinha> = srvs
                             .iter()
-                            .filter(|s| contem_palavra(texto_norm, &s.slug_norm))
+                            .filter(|s| {
+                                contem_palavra(texto_norm, &s.slug_norm)
+                                    || (s.nome_norm.len() >= 4
+                                        && contem_palavra(texto_norm, &s.nome_norm))
+                            })
                             .collect();
                         if citados.is_empty() {
                             continue;
@@ -1252,6 +1264,7 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
                     slug: String,
                     slug_norm: String,
                     nome: String,
+                    nome_norm: String,
                 }
                 let cons: Vec<ConLinha> = sqlx::query(
                     "SELECT id, slug, nome FROM conectores ORDER BY nome ASC LIMIT 200",
@@ -1267,11 +1280,14 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
                     if slug_norm.len() < 2 {
                         return None;
                     }
+                    let nome: String = r.try_get("nome").unwrap_or_default();
+                    let nome_norm = normalizar_ascii(&nome).trim().to_owned();
                     Some(ConLinha {
                         id,
                         slug,
                         slug_norm,
-                        nome: r.try_get("nome").unwrap_or_default(),
+                        nome,
+                        nome_norm,
                     })
                 })
                 .collect();
@@ -1301,7 +1317,11 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
                         }
                         let citados: Vec<&ConLinha> = cons
                             .iter()
-                            .filter(|c| contem_palavra(texto_norm, &c.slug_norm))
+                            .filter(|c| {
+                                contem_palavra(texto_norm, &c.slug_norm)
+                                    || (c.nome_norm.len() >= 4
+                                        && contem_palavra(texto_norm, &c.nome_norm))
+                            })
                             .collect();
                         if citados.is_empty() {
                             continue;
@@ -1402,6 +1422,59 @@ pub(crate) async fn enriquecer_estado_orq_duvidas(
         arr,
     )
     .await;
+}
+
+/// Procura a dúvida aberta mais recente desta pessoa que cita explicitamente `pedido_id`
+/// (ex.: `sp24_...` ou `ac_...`) no título, pergunta, contexto ou opções. Só fecha automaticamente
+/// dúvidas cujo texto pede explicitamente esse pedido (evita fechar dúvidas de múltipla escolha
+/// não relacionadas da mesma conversa). Quando `somente_se_unico` é `true` (usado na negação
+/// implícita), ignora dúvidas que também mencionam outro pedido distinto (ex.: "aprove sp24_novo
+/// e recuse sp24_antigo").
+pub(crate) async fn buscar_duvida_aberta_mencionando_pedido(
+    srv: &Srv,
+    ator: &Ator,
+    pedido_id: &str,
+    somente_se_unico: bool,
+) -> Option<i64> {
+    let alvo = pedido_id.trim();
+    if alvo.len() < 8 {
+        return None;
+    }
+    let nucleo = srv.nucleo()?;
+    let ident_res = nucleo.areas_srv.resolver_identidade_sync(&ator.pessoa).ok()?;
+    let rows = sqlx::query(
+        "SELECT id, COALESCE(titulo, '') AS titulo, COALESCE(pergunta, '') AS pergunta, \
+                COALESCE(contexto, '') AS contexto, COALESCE(opcoes, '') AS opcoes \
+           FROM duvidas \
+          WHERE email = ?1 AND estado = 'aberta' \
+          ORDER BY id DESC LIMIT 100",
+    )
+    .bind(&ident_res.email)
+    .fetch_all(nucleo.pool_nucleo())
+    .await
+    .ok()?;
+    for r in rows {
+        let id: i64 = r.try_get("id").ok()?;
+        let mut sp24 = Vec::new();
+        let mut ac = Vec::new();
+        for campo in ["titulo", "pergunta", "contexto", "opcoes"] {
+            let txt: String = r.try_get(campo).unwrap_or_default();
+            if txt.is_empty() {
+                continue;
+            }
+            extrair_ids_prefixo(&txt, "sp24_", 10, &mut sp24);
+            extrair_ids_prefixo(&txt, "ac_", 6, &mut ac);
+        }
+        let citou_alvo = sp24.iter().any(|x| x == alvo) || ac.iter().any(|x| x == alvo);
+        if citou_alvo {
+            let citou_outro = sp24.iter().any(|x| x != alvo) || ac.iter().any(|x| x != alvo);
+            if somente_se_unico && citou_outro {
+                continue;
+            }
+            return Some(id);
+        }
+    }
+    None
 }
 
 /// Responde uma dúvida aberta como consequência direta de uma aprovação/negação `S-24` feita

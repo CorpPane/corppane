@@ -110,8 +110,8 @@ pub const VIDA_MAXIMA_TERMINAL: Duration = Duration::from_secs(12 * 3600);
 /// Tarefas `rodando` por servidor e global (`C13-21.5`).
 pub const MAX_TAREFAS_SERVIDOR: i64 = 8;
 pub const MAX_TAREFAS_GLOBAL: i64 = 32;
-/// TTL do pedido `S-24` (`<= 600 s`, `C13-27.1`).
-pub const TTL_PEDIDO_S24_S: i64 = 600;
+/// TTL do pedido `S-24` (10 anos = sem limite de 10 minutos; migração 119).
+pub const TTL_PEDIDO_S24_S: i64 = nucleo_servidores::dominio::modelo::MAX_TTL_PEDIDO_S24_S;
 /// Retorno de agente (`C13-23.1`).
 pub const MAX_RETORNO_AGENTE_CHARS: usize = 24_000;
 /// Upload HTTP (`C13-20.3`).
@@ -4960,7 +4960,8 @@ async fn reter_s24(
     Ok(RespostaAgente {
         valor: json!({"ok": true, "pendente": true, "pedido_permissao": p.pedido_id,
                       "exigiu_s24": true, "contaminado_a4": ctx.contaminado,
-                      "nivel_acao": nivel.como_i64(), "motivos": motivos, "vence_em": p.vence_em}),
+                      "nivel_acao": nivel.como_i64(), "motivos": motivos,
+                      "sem_limite_tempo": true, "vence_em": p.vence_em}),
         fonte: None,
     })
 }
@@ -6417,7 +6418,7 @@ pub(crate) async fn listar_pedidos_s24_para_duvidas(
         });
     }
 
-    const MAX_IDADE_REEMISSAO_S: i64 = 7 * 86_400;
+    const MAX_IDADE_REEMISSAO_S: i64 = 30 * 86_400;
     const JANELA_CONVERSA_EXPIRADO_S: i64 = 24 * 3_600;
 
     let mut mapa: HashMap<i64, Vec<Value>> = HashMap::new();
@@ -6945,6 +6946,7 @@ async fn responder_s24_interno(
             .unwrap_or_else(|_| servidor_id.clone());
         let mut pedido_executado: Option<String> = None;
         let mut duvida_respondida: Option<bool> = None;
+        let mut duvida_id_resp: Option<i64> = None;
         let mut duvida_erro: Option<String> = None;
         let (situacao, resultado, motivo) = match desfecho {
             DesfechoRespostaS24::SemEfeito { motivo } => {
@@ -6970,9 +6972,20 @@ async fn responder_s24_interno(
                     &Value::Null,
                     c.texto_duvida.as_deref(),
                 );
-                if c.responder_duvida
-                    && let Some(did) = c.duvida_id
-                {
+                let alvo_duvida = if c.responder_duvida && c.duvida_id.is_some() {
+                    c.duvida_id
+                } else if c.duvida_id.is_none() && !vai_negar_expirado {
+                    crate::n3a_por_ti::buscar_duvida_aberta_mencionando_pedido(
+                        srv,
+                        &ch.ator,
+                        pedido,
+                        true,
+                    )
+                    .await
+                } else {
+                    None
+                };
+                if let Some(did) = alvo_duvida {
                     match crate::n3a_por_ti::responder_duvida_de_permissao(
                         srv,
                         &ch.ator,
@@ -6982,10 +6995,17 @@ async fn responder_s24_interno(
                     )
                     .await
                     {
-                        Ok(()) => duvida_respondida = Some(true),
+                        Ok(()) => {
+                            duvida_respondida = Some(true);
+                            duvida_id_resp = Some(did);
+                        }
                         Err(e) => {
-                            duvida_respondida = Some(false);
-                            duvida_erro = Some(e.mensagem);
+                            if c.duvida_id.is_some() {
+                                duvida_respondida = Some(false);
+                                duvida_erro = Some(e.mensagem);
+                            } else {
+                                entregar_relato_s24_conversa(srv, &ch, &p, &relato).await;
+                            }
                         }
                     }
                 } else if c.duvida_id.is_none() {
@@ -7052,9 +7072,20 @@ async fn responder_s24_interno(
                     &v_redigido,
                     c.texto_duvida.as_deref(),
                 );
-                if c.responder_duvida
-                    && let Some(did) = c.duvida_id
-                {
+                let alvo_duvida = if c.responder_duvida && c.duvida_id.is_some() {
+                    c.duvida_id
+                } else if c.duvida_id.is_none() {
+                    crate::n3a_por_ti::buscar_duvida_aberta_mencionando_pedido(
+                        srv,
+                        &ch.ator,
+                        pedido,
+                        false,
+                    )
+                    .await
+                } else {
+                    None
+                };
+                if let Some(did) = alvo_duvida {
                     match crate::n3a_por_ti::responder_duvida_de_permissao(
                         srv,
                         &ch.ator,
@@ -7064,10 +7095,17 @@ async fn responder_s24_interno(
                     )
                     .await
                     {
-                        Ok(()) => duvida_respondida = Some(true),
+                        Ok(()) => {
+                            duvida_respondida = Some(true);
+                            duvida_id_resp = Some(did);
+                        }
                         Err(e) => {
-                            duvida_respondida = Some(false);
-                            duvida_erro = Some(e.mensagem);
+                            if c.duvida_id.is_some() {
+                                duvida_respondida = Some(false);
+                                duvida_erro = Some(e.mensagem);
+                            } else {
+                                entregar_relato_s24_conversa(srv, &ch, &p, &relato).await;
+                            }
                         }
                     }
                 } else if c.duvida_id.is_none() {
@@ -7105,6 +7143,9 @@ async fn responder_s24_interno(
         }
         if let Some(dr) = duvida_respondida {
             v["duvida_respondida"] = json!(dr);
+        }
+        if let Some(did) = duvida_id_resp {
+            v["duvida_id"] = json!(did);
         }
         if let Some(de) = duvida_erro {
             v["duvida_erro"] = json!(de);

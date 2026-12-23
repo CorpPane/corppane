@@ -2469,7 +2469,11 @@ function cartaoEnvio(v, e) {
     try {
       if (ehServidorS24) {
         const aprovar = decisao === 'confirmar';
-        const { dados } = await decidirPedidoS24(e, { aprovar });
+        const { dados } = await decidirPedidoS24(e, {
+          aprovar,
+          reemitirSeExpirado: true,
+          responderDuvida: true,
+        });
         if (dados && dados.situacao === 'sem_efeito') {
           const mot = txt(dados.motivo);
           if (mot === 'resumo_diferente') {
@@ -2483,10 +2487,27 @@ function cartaoEnvio(v, e) {
         }
         e.situacao = aprovar ? 'confirmado' : 'cancelado';
         const okExec = !aprovar || !(dados && dados.resultado && dados.resultado.ok === false);
+        const duvResp = Boolean(dados && dados.duvida_respondida);
+        if (duvResp && dados.duvida_id) {
+          const idStr = String(dados.duvida_id);
+          for (const x of (Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : [])) {
+            if (x && String(x.id) === idStr) { x.respondida = true; x.estado = 'respondida'; }
+          }
+          const duvN3a = v.n3a && v.n3a.dados && Array.isArray(v.n3a.dados.duvidas) ? v.n3a.dados.duvidas : [];
+          for (const x of duvN3a) {
+            if (x && String(x.id) === idStr) { x.respondida = true; x.estado = 'respondida'; }
+          }
+          if (v.duvEls) v.duvEls.delete(idStr);
+          if (v.n3a && v.n3a.cartoes) v.n3a.cartoes.delete(`d:${idStr}`);
+        }
         avisar(aprovar
-          ? (okExec ? 'Operação SSH aprovada e executada.' : 'Operação SSH executada com erro.')
-          : 'Operação SSH negada.');
+          ? (duvResp
+            ? (okExec ? 'Operação SSH aprovada, executada e dúvida respondida.' : 'Operação SSH executada com erro e dúvida respondida.')
+            : (okExec ? 'Operação SSH aprovada e executada.' : 'Operação SSH executada com erro.'))
+          : (duvResp ? 'Operação SSH negada e dúvida respondida.' : 'Operação SSH negada.'));
         emitir('orq-estado');
+        emitir('n3a-porti');
+        emitir('contador');
         v.render();
         return;
       }
@@ -2526,11 +2547,16 @@ function cartaoEnvio(v, e) {
         { classe: 'primario pequeno', 'data-acao': 'envio-confirmar-2' },
         () => decidir('confirmar'),
       )));
+  const exigePasskeyDireto = ehServidorS24 && Number(e.nivel_acao) >= 3;
   const passo1 = h('div.acoes',
     botao(
       ehServidorS24 ? 'Aprovar operação SSH' : ehAdmin ? 'Confirmar alteração' : 'Confirmar envio',
       { classe: 'primario pequeno', 'data-acao': 'envio-confirmar' },
       () => {
+        if (exigePasskeyDireto) {
+          decidir('confirmar');
+          return;
+        }
         passo1.hidden = true;
         passo2.hidden = false;
       },

@@ -982,7 +982,21 @@ pub const SQL_NUCLEO_ADMIN_CHAT: &str = include_str!(concat!(
     arquivo_migracao_admin_chat_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_ADMIN_CHAT_NUCLEO;
+// Remove o limite de 10 minutos nos pedidos S-24 (`servidores_ssh_pedidos_s24`).
+macro_rules! arquivo_migracao_s24_sem_limite_nucleo {
+    () => {
+        "119-s24-sem-limite-10min.sql"
+    };
+}
+/// Versão (`user_version`) que remove o limite de 600 s em `servidores_ssh_pedidos_s24`.
+pub const VERSAO_MIGRACAO_S24_SEM_LIMITE_NUCLEO: u32 = 119;
+pub const NOME_MIGRACAO_S24_SEM_LIMITE_NUCLEO: &str = arquivo_migracao_s24_sem_limite_nucleo!();
+pub const SQL_NUCLEO_S24_SEM_LIMITE: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_s24_sem_limite_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_S24_SEM_LIMITE_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -1045,6 +1059,7 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_AGENTES_DEEPSEEK_NUCLEO,
     NOME_MIGRACAO_INDICES_ORQ_ESTADO_NUCLEO,
     NOME_MIGRACAO_ADMIN_CHAT_NUCLEO,
+    NOME_MIGRACAO_S24_SEM_LIMITE_NUCLEO,
     NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS,
 ];
 
@@ -1332,6 +1347,11 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_ADMIN_CHAT_NUCLEO,
         nome: NOME_MIGRACAO_ADMIN_CHAT_NUCLEO,
         sql: SQL_NUCLEO_ADMIN_CHAT,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_S24_SEM_LIMITE_NUCLEO,
+        nome: NOME_MIGRACAO_S24_SEM_LIMITE_NUCLEO,
+        sql: SQL_NUCLEO_S24_SEM_LIMITE,
     },
 ];
 
@@ -1736,6 +1756,13 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         "table",
         "admin_chat_pedidos",
     ),
+    // Remoção do teto de 600 s em `servidores_ssh_pedidos_s24` (119).
+    SentinelaMigracao {
+        versao: VERSAO_MIGRACAO_S24_SEM_LIMITE_NUCLEO,
+        tipo: "table",
+        nome: "servidores_ssh_pedidos_s24",
+        trecho: Some("315360000"),
+    },
 ];
 
 /// Uma sentinela por migração de [`MIGRACOES_EVENTOS`], na mesma ordem.
