@@ -3055,7 +3055,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3a.css",
-        "04e5ef50683e7ca048c75e1d2e64a836360cf0539f90e1cfe7289959c127c273",
+        "37b95807a5350435824a694908c85c47254fb5eda1d8bcbe22e5c155507c3805",
     ),
     (
         "ativos/css/lazy/n3b-agenda.css",
@@ -3207,7 +3207,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/conversa.js",
-        "6b98c4fc2a0c97b0fb842aa3bc80f5bb88b8bad4ff539751e004275458fdb91d",
+        "8db621d43e8d87cab9c73fff6f9de155b820f03c40ed1e43c360766fe951236c",
     ),
     (
         "ativos/js/dialogos.js",
@@ -3351,7 +3351,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-coordenacao.js",
-        "31f6d48739e28abaccb9ad29ecae22570bfc5431e380fd9ae0b5484ee7054fc7",
+        "cbb1ae1d3c4faf997f64402280c04de9cdd35dea6a659045347ca684bcbcf7b4",
     ),
     (
         "ativos/js/lazy/n3a-ditado.js",
@@ -3359,7 +3359,11 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-duvida-conversa.js",
-        "0d7983c2892c5793809a46bbd4bdcd5e15fdc44dff3a5d572da1db9501b80805",
+        "8dae11c546fed7d6c90256d02ae7cf86dde31752e48b0d442232e0fc3a691795",
+    ),
+    (
+        "ativos/js/lazy/n3a-duvida-permissoes.js",
+        "a5adfa8e931a124ffcd07d9acb538a992a68cecf46b7ba81d7a9967cfc9d93f8",
     ),
     (
         "ativos/js/lazy/n3a-espacos.js",
@@ -3395,7 +3399,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "d9c4c29c9cb2be72cf9823e9d9a38eec669ad503847e9f029963ad11ec0144fe",
+        "dd77a9f3a8cae60ccd9efd246d8f804e032b82edf0bca36751ca1435f3b48e89",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
@@ -3479,7 +3483,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-config-agentes.js",
-        "d24b465e43c095dcf604d8ff9ad73f864cf823a54c28976b38f08a77ffd4b9d8",
+        "9eab6213c2e1d4639ae08092d45515eef9dfdd3ee536a5b1130e0d780a0d20a9",
     ),
     (
         "ativos/js/lazy/n4t-config-b.js",
@@ -3567,7 +3571,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/servidores-api.js",
-        "187b4c494684b302cd34270c424be69d777bd1b0ef0a4b3f87bf89be66c35b27",
+        "c2fc337029fe0ce58ca6d8c5c686ad351489a5d2483eff8d582f18b01c045c5f",
     ),
     (
         "ativos/js/lazy/servidores-arvore.js",
