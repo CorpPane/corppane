@@ -342,6 +342,7 @@ function iniciarMelhoriasVisuais() {
   import('./config.js').then((m) => m.aplicarPadraoEmpresaSeSemPreferencia(), () => {});
   import('./n3a-lembrete.js').then((m) => m.ligarCasca(), () => {});
   import('./n3a-caixa.js').then((m) => m.envolverCaixa(), () => {});
+  import('./mesa-chefe.js').then((m) => m.ligarMesaChefe(), () => {});
 }
 
 export async function iniciarPwa() {
