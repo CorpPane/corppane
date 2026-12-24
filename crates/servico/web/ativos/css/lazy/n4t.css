@@ -276,7 +276,19 @@ dialog.n4t-dlg .acoes { flex-wrap: wrap; }
 .n4t-borda-alvo[hidden] { display: none; }
 .n4t-plano { display: grid; gap: 8px; margin: 0; padding-left: 22px; }
 .n4t-plano li { line-height: 1.45; }
+
+/* ---------- Chaves: paginação, filtro e retorno visual de cofres ---------- */
+.n4t-chaves-filtros { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.n4t-chaves-filtros input.campo { flex: 1 1 240px; min-width: 0; }
+.n4t-chaves-filtros select.campo { flex: 0 1 240px; min-width: 0; }
+.n4t-paginacao { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--linha); }
+.n4t-aviso-cofre { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 10px 12px; border-radius: var(--raio-2); border: 1px solid var(--ok-linha); background: var(--ok-suave); color: var(--ok-texto); }
+.n4t-aviso-cofre[data-aviso-cofre="erro"] { border-color: var(--erro-linha); background: var(--erro-suave); color: var(--erro-texto); }
+.n4t-tabela tr[data-recem-criado="1"] td { background: var(--ok-suave); }
+.n4t-pat-status { margin: 0; }
+.n4t-pat-status[data-pat-status="extraido"], .n4t-pat-status[data-pat-status="ok"] { color: var(--ok-texto); font-weight: 600; }
+.n4t-pat-status[data-pat-status="erro"] { color: var(--erro-texto); font-weight: 600; }
 @media (max-width: 640px) {
   .n4t-rede-grid, .n4t-rede-form-grid, .n4t-borda-alvo { grid-template-columns: minmax(0, 1fr); }
-  .n4t-rede-barra-filtros .campo { flex-basis: 100%; }
+  .n4t-rede-barra-filtros .campo, .n4t-chaves-filtros input.campo, .n4t-chaves-filtros select.campo { flex-basis: 100%; }
 }

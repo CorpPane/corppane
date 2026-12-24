@@ -681,6 +681,74 @@ fn valor_segredo(valor: &str) -> Result<(), ErroApi> {
     validar_valor_segredo(valor).map_err(erro_c5)
 }
 
+fn eh_char_pat_pref(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn eh_char_pat_suf(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'=')
+}
+
+/// Extrai o Personal Access Token (`pst_<id>::<segredo>`) quando o usuário cola o texto completo
+/// de instruções do `pass-cli` do Proton Pass (ou `PROTON_PASS_PERSONAL_ACCESS_TOKEN="..."`).
+fn extrair_pat_proton_pass(bruto: &str) -> Option<&str> {
+    let bytes = bruto.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        let Some(rel) = bruto[i..].find("pst_") else {
+            break;
+        };
+        let ini = i + rel;
+        let antes_ok = ini == 0 || !eh_char_pat_pref(bytes[ini - 1]);
+        if antes_ok {
+            let mut j = ini + 4;
+            while j < bytes.len() && eh_char_pat_pref(bytes[j]) {
+                j += 1;
+            }
+            if j - (ini + 4) >= 8 && j + 2 < bytes.len() && &bytes[j..j + 2] == b"::" {
+                let seg_ini = j + 2;
+                let mut k = seg_ini;
+                while k < bytes.len() && eh_char_pat_suf(bytes[k]) {
+                    k += 1;
+                }
+                let depois_ok = k == bytes.len() || !eh_char_pat_suf(bytes[k]);
+                if k - seg_ini >= 8 && depois_ok {
+                    return Some(&bruto[ini..k]);
+                }
+            }
+        }
+        i = ini + 4;
+    }
+    const CHAVE_ENV: &str = "PROTON_PASS_PERSONAL_ACCESS_TOKEN=";
+    let mut pos = 0;
+    while let Some(rel) = bruto[pos..].find(CHAVE_ENV) {
+        let mut v_ini = pos + rel + CHAVE_ENV.len();
+        while v_ini < bytes.len() && matches!(bytes[v_ini], b' ' | b'\t') {
+            v_ini += 1;
+        }
+        let aspa = if v_ini < bytes.len() && matches!(bytes[v_ini], b'"' | b'\'') {
+            let q = bytes[v_ini];
+            v_ini += 1;
+            Some(q)
+        } else {
+            None
+        };
+        let mut v_fim = v_ini;
+        while v_fim < bytes.len() {
+            let b = bytes[v_fim];
+            if Some(b) == aspa || b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b'`') {
+                break;
+            }
+            v_fim += 1;
+        }
+        if v_fim.saturating_sub(v_ini) >= 8 {
+            return Some(&bruto[v_ini..v_fim]);
+        }
+        pos = v_fim.max(pos + rel + CHAVE_ENV.len());
+    }
+    None
+}
+
 /// Igualdade de identificadores em tempo constante (o tamanho pode vazar; o conteúdo não).
 fn iguais_ct(a: &str, b: &str) -> bool {
     a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
@@ -807,7 +875,15 @@ async fn criar_cofre(
         cofres_visiveis,
         desafio_id,
     } = corpo_sem_eco(&corpo)?;
-    let credencial = credencial.map(Zeroizing::new);
+    let credencial = credencial.map(|raw| {
+        let bruto = Zeroizing::new(raw);
+        if provedor == ProvedorCofre::ProtonPass {
+            if let Some(tok) = extrair_pat_proton_pass(&bruto) {
+                return Zeroizing::new(tok.to_owned());
+            }
+        }
+        bruto
+    });
     let nome = texto_curto(&nome, "nome", 64)?;
     prioridade_valida(prioridade)?;
     lista_pessoas(&lista_acesso)?;
@@ -1327,8 +1403,7 @@ async fn trocar_credencial_cofre(
         etag_base,
         desafio_id,
     } = corpo_sem_eco(&corpo)?;
-    let credencial = Zeroizing::new(raw_credencial);
-    valor_segredo(&credencial)?;
+    let credencial_bruta = Zeroizing::new(raw_credencial);
     let etag = texto_curto(&etag_base, "etag_base", 128)?;
     let cofre = cofre_visivel(&q, &id).await?;
     if cofre.provedor == ProvedorCofre::LocalHkdf {
@@ -1339,6 +1414,16 @@ async fn trocar_credencial_cofre(
             false,
         ));
     }
+    let credencial = if cofre.provedor == ProvedorCofre::ProtonPass {
+        if let Some(tok) = extrair_pat_proton_pass(&credencial_bruta) {
+            Zeroizing::new(tok.to_owned())
+        } else {
+            credencial_bruta
+        }
+    } else {
+        credencial_bruta
+    };
+    valor_segredo(&credencial)?;
     let prova = exigir_admin_para(&q.ator, cofre.escopo == EscopoCofreC5::Pessoal)?;
     let resumo = resumo_corpo_idempotencia(&srv, &corpo)?;
     let alvo = json!({ "cofre_id": cofre.id });
@@ -3340,5 +3425,23 @@ mod testes {
         assert!(iguais_ct("abc", "abc"));
         assert!(!iguais_ct("abc", "abd"));
         assert!(!iguais_ct("abc", "abcd"));
+    }
+
+    #[test]
+    fn extrai_pat_proton_pass_do_bloco_de_instrucoes() {
+        let token = "pst_0123456789abcdef0123456789abcdef::AbCdEfGhIjKlMnOpQrStUvWxYz_012345";
+        let bloco = format!(
+            "# How to use pass-cli\nPROTON_PASS_PERSONAL_ACCESS_TOKEN=\"\" pass-cli login\n- CRITICAL: Save the PAT token (`{token}`) in a safe place.\n"
+        );
+        assert_eq!(extrair_pat_proton_pass(&bloco), Some(token));
+        assert_eq!(extrair_pat_proton_pass(token), Some(token));
+        assert_eq!(
+            extrair_pat_proton_pass("PROTON_PASS_PERSONAL_ACCESS_TOKEN=\"tok_personal_123456\""),
+            Some("tok_personal_123456")
+        );
+        assert_eq!(
+            extrair_pat_proton_pass("PROTON_PASS_PERSONAL_ACCESS_TOKEN=\"\" pass-cli login"),
+            None
+        );
     }
 }
