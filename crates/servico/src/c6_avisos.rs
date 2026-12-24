@@ -97,7 +97,7 @@
     clippy::todo
 )]
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use axum::Router;
@@ -430,21 +430,44 @@ async fn obter_aviso(
         .obter_aviso_por_ref(&ator.pessoa, &referencia)
         .await
         .map_err(erro_c6_sem_oraculo)?;
-    Ok(resposta_privada(
-        StatusCode::OK,
-        json!({
-            "ok": true,
-            "ref": a.ref_push,
-            "titulo": a.titulo,
-            "detalhe": a.detalhe,
-            "gravidade": a.gravidade.as_str(),
-            "categoria": a.categoria_push,
-            "rota_destino": a.rota_destino,
-            "area_id": a.area_id,
-            "criado_em": a.criado_em,
-            "sinais_texto": a.sinais_texto,
-        }),
-    ))
+    let mut corpo = json!({
+        "ok": true,
+        "ref": a.ref_push,
+        "titulo": a.titulo,
+        "detalhe": a.detalhe,
+        "gravidade": a.gravidade.as_str(),
+        "categoria": a.categoria_push,
+        "rota_destino": a.rota_destino,
+        "area_id": a.area_id,
+        "criado_em": a.criado_em,
+        "sinais_texto": a.sinais_texto,
+    });
+    if !por_token_avisos {
+        let conta: Option<(String, String)> = sqlx::query_as(
+            "SELECT escopo_acesso, COALESCE(email, '') FROM auth_contas WHERE pessoa = ?1",
+        )
+        .bind(&ator.pessoa)
+        .fetch_optional(nucleo.pool_nucleo())
+        .await
+        .map_err(|e| ErroApi::interno(&format!("i2l: ler conta do aviso: {e}")))?;
+        if let Some((escopo, email)) = conta
+            && escopo != "so_apps"
+        {
+            let alvos = [(a.origem_id.clone(), a.rota_destino.clone())];
+            let vinculos = resolver_vinculos_sessao(
+                nucleo,
+                &ator.pessoa,
+                &email.trim().to_ascii_lowercase(),
+                &alvos,
+            )
+            .await?;
+            if let Some(v) = vinculos.get(&0) {
+                corpo["sessao"] = Value::String(v.sessao.clone());
+                corpo["conversa_id"] = json!(v.conversa_id);
+            }
+        }
+    }
+    Ok(resposta_privada(StatusCode::OK, corpo))
 }
 
 // ------------------------------------------------------------ POST /api/v1/avisos/emitir
@@ -1036,9 +1059,288 @@ type LinhaAviso = (
     i64,            // atualizado_em
 );
 
-fn visao_linha(l: &LinhaAviso) -> Value {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrigemVinculo {
+    Duvida(i64),
+    Conversa(i64),
+    Agendado(i64),
+    Troca(i64),
+}
+
+#[derive(Debug, Clone)]
+struct VinculoSessao {
+    sessao: String,
+    conversa_id: i64,
+}
+
+fn parse_prefixo_id(valor: &str, prefixo: &str) -> Option<i64> {
+    let resto = valor.strip_prefix(prefixo)?;
+    let digitos = resto.split('-').next()?;
+    if digitos.is_empty() || !digitos.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digitos.parse::<i64>().ok().filter(|&n| n > 0)
+}
+
+/// Identifica a entidade de conversa referenciada por um aviso (`origem_id` ou rota numérica
+/// `/conversas/<id>`). Rotas que já carregam UUID de sessão ficam intactas.
+fn origem_vinculo_aviso(origem_id: &str, rota_destino: &str) -> Option<OrigemVinculo> {
+    let rota = rota_destino.trim();
+    if !rota.is_empty() {
+        let caminho = rota
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('/');
+        if let Some(seg) = caminho
+            .strip_prefix("/conversas/")
+            .or_else(|| caminho.strip_prefix("/sessoes/"))
+            && !seg.is_empty()
+            && !seg.contains('/')
+        {
+            if seg.bytes().all(|b| b.is_ascii_digit()) {
+                return seg
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .map(OrigemVinculo::Conversa);
+            }
+            return None;
+        }
+    }
+    let orig = origem_id.trim();
+    if orig.is_empty() {
+        return None;
+    }
+    if let Some(id) = parse_prefixo_id(orig, "duvida-")
+        .or_else(|| parse_prefixo_id(orig, "fiscal-acao-"))
+    {
+        return Some(OrigemVinculo::Duvida(id));
+    }
+    if let Some(id) = parse_prefixo_id(orig, "concluida-") {
+        return Some(OrigemVinculo::Conversa(id));
+    }
+    if let Some(id) = parse_prefixo_id(orig, "agendado-entregue-")
+        .or_else(|| parse_prefixo_id(orig, "agendado-"))
+    {
+        return Some(OrigemVinculo::Agendado(id));
+    }
+    if let Some(id) = parse_prefixo_id(orig, "espera-troca-") {
+        return Some(OrigemVinculo::Troca(id));
+    }
+    None
+}
+
+fn sessao_autorizada_no_aviso(
+    nucleo: &NucleoDominio,
+    pessoa: &str,
+    sessao_id: &str,
+    area_id: &str,
+) -> bool {
+    if sessao_id.is_empty() {
+        return false;
+    }
+    if area_id.is_empty() {
+        return true;
+    }
+    nucleo.areas_srv.eh_membro_sync(pessoa, area_id)
+}
+
+/// Resolve em lote a sessão viva (`servico_sessoes`) ligada a cada aviso da página, sempre
+/// isolada pela conta (`dono_sessao = pessoa` + `lower(email) = email_lower`) e pela participação
+/// na área. Só devolve sessões reais no banco (evita 404 em histórico antigo migrado).
+async fn resolver_vinculos_sessao(
+    nucleo: &NucleoDominio,
+    pessoa: &str,
+    email_lower: &str,
+    alvos: &[(String, String)],
+) -> Result<HashMap<usize, VinculoSessao>, ErroApi> {
+    let mut out = HashMap::new();
+    if email_lower.is_empty() || alvos.is_empty() {
+        return Ok(out);
+    }
+    let mut duvidas_ids = BTreeSet::new();
+    let mut conversas_ids = BTreeSet::new();
+    let mut agendados_ids = BTreeSet::new();
+    let mut trocas_ids = BTreeSet::new();
+    let mut pedidos: Vec<(usize, OrigemVinculo)> = Vec::new();
+
+    for (idx, (origem_id, rota_destino)) in alvos.iter().enumerate() {
+        if let Some(v) = origem_vinculo_aviso(origem_id, rota_destino) {
+            match v {
+                OrigemVinculo::Duvida(id) => {
+                    duvidas_ids.insert(id);
+                }
+                OrigemVinculo::Conversa(id) => {
+                    conversas_ids.insert(id);
+                }
+                OrigemVinculo::Agendado(id) => {
+                    agendados_ids.insert(id);
+                }
+                OrigemVinculo::Troca(id) => {
+                    trocas_ids.insert(id);
+                }
+            }
+            pedidos.push((idx, v));
+        }
+    }
+    if pedidos.is_empty() {
+        return Ok(out);
+    }
+
+    let pool = nucleo.pool_nucleo();
+    let mut por_duvida: HashMap<i64, VinculoSessao> = HashMap::new();
+    if !duvidas_ids.is_empty() {
+        let ids_json = serde_json::to_string(&duvidas_ids)
+            .map_err(|e| ErroApi::interno(&format!("i2l: serializar ids duvidas: {e}")))?;
+        let linhas: Vec<(i64, i64, String, String)> = sqlx::query_as(
+            "SELECT d.id, c.id, c.sessao, COALESCE(ss.area_id, '') \
+               FROM duvidas d \
+               JOIN conversas c ON c.id = d.conversa_id \
+               JOIN servico_sessoes ss ON ss.sessao_id = c.sessao AND ss.dono_sessao = ?1 \
+              WHERE lower(d.email) = ?2 \
+                AND lower(c.email) = ?2 \
+                AND d.id IN (SELECT value FROM json_each(?3))",
+        )
+        .bind(pessoa)
+        .bind(email_lower)
+        .bind(&ids_json)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| ErroApi::interno(&format!("i2l: resolver sessoes de duvidas: {e}")))?;
+        for (did, cid, sid, area_id) in linhas {
+            if sessao_autorizada_no_aviso(nucleo, pessoa, &sid, &area_id) {
+                por_duvida.insert(
+                    did,
+                    VinculoSessao {
+                        sessao: sid,
+                        conversa_id: cid,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut por_conversa: HashMap<i64, VinculoSessao> = HashMap::new();
+    if !conversas_ids.is_empty() {
+        let ids_json = serde_json::to_string(&conversas_ids)
+            .map_err(|e| ErroApi::interno(&format!("i2l: serializar ids conversas: {e}")))?;
+        let linhas: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT c.id, c.sessao, COALESCE(ss.area_id, '') \
+               FROM conversas c \
+               JOIN servico_sessoes ss ON ss.sessao_id = c.sessao AND ss.dono_sessao = ?1 \
+              WHERE lower(c.email) = ?2 \
+                AND c.id IN (SELECT value FROM json_each(?3))",
+        )
+        .bind(pessoa)
+        .bind(email_lower)
+        .bind(&ids_json)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| ErroApi::interno(&format!("i2l: resolver sessoes de conversas: {e}")))?;
+        for (cid, sid, area_id) in linhas {
+            if sessao_autorizada_no_aviso(nucleo, pessoa, &sid, &area_id) {
+                por_conversa.insert(
+                    cid,
+                    VinculoSessao {
+                        sessao: sid,
+                        conversa_id: cid,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut por_agendado: HashMap<i64, VinculoSessao> = HashMap::new();
+    if !agendados_ids.is_empty() {
+        let ids_json = serde_json::to_string(&agendados_ids)
+            .map_err(|e| ErroApi::interno(&format!("i2l: serializar ids agendados: {e}")))?;
+        let linhas: Vec<(i64, i64, String, String)> = sqlx::query_as(
+            "SELECT a.id, c.id, c.sessao, COALESCE(ss.area_id, '') \
+               FROM agendados a \
+               JOIN conversas c ON c.id = a.conversa_id \
+               JOIN servico_sessoes ss ON ss.sessao_id = c.sessao AND ss.dono_sessao = ?1 \
+              WHERE lower(a.email) = ?2 \
+                AND lower(c.email) = ?2 \
+                AND a.id IN (SELECT value FROM json_each(?3))",
+        )
+        .bind(pessoa)
+        .bind(email_lower)
+        .bind(&ids_json)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| ErroApi::interno(&format!("i2l: resolver sessoes de agendados: {e}")))?;
+        for (aid, cid, sid, area_id) in linhas {
+            if sessao_autorizada_no_aviso(nucleo, pessoa, &sid, &area_id) {
+                por_agendado.insert(
+                    aid,
+                    VinculoSessao {
+                        sessao: sid,
+                        conversa_id: cid,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut por_troca: HashMap<i64, VinculoSessao> = HashMap::new();
+    if !trocas_ids.is_empty() {
+        let ids_json = serde_json::to_string(&trocas_ids)
+            .map_err(|e| ErroApi::interno(&format!("i2l: serializar ids trocas: {e}")))?;
+        let linhas: Vec<(i64, Option<i64>, Option<String>, String)> = sqlx::query_as(
+            "SELECT t.id, \
+                    COALESCE(CASE WHEN ss1.sessao_id IS NOT NULL THEN c1.id END, \
+                             CASE WHEN ss2.sessao_id IS NOT NULL THEN c2.id END), \
+                    COALESCE(ss1.sessao_id, ss2.sessao_id), \
+                    COALESCE(CASE WHEN ss1.sessao_id IS NOT NULL THEN COALESCE(ss1.area_id, '') END, \
+                             COALESCE(ss2.area_id, '')) \
+               FROM trocas t \
+               LEFT JOIN conversas c1 ON c1.id = t.origem_conversa_id AND lower(c1.email) = ?2 \
+               LEFT JOIN servico_sessoes ss1 ON ss1.sessao_id = c1.sessao AND ss1.dono_sessao = ?1 \
+               LEFT JOIN conversas c2 ON c2.id = t.destino_conversa_id AND lower(c2.email) = ?2 \
+               LEFT JOIN servico_sessoes ss2 ON ss2.sessao_id = c2.sessao AND ss2.dono_sessao = ?1 \
+              WHERE lower(t.email) = ?2 \
+                AND t.id IN (SELECT value FROM json_each(?3)) \
+                AND COALESCE(ss1.sessao_id, ss2.sessao_id) IS NOT NULL",
+        )
+        .bind(pessoa)
+        .bind(email_lower)
+        .bind(&ids_json)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| ErroApi::interno(&format!("i2l: resolver sessoes de trocas: {e}")))?;
+        for (tid, cid, sid, area_id) in linhas {
+            if let (Some(cid), Some(sid)) = (cid, sid)
+                && sessao_autorizada_no_aviso(nucleo, pessoa, &sid, &area_id)
+            {
+                por_troca.insert(
+                    tid,
+                    VinculoSessao {
+                        sessao: sid,
+                        conversa_id: cid,
+                    },
+                );
+            }
+        }
+    }
+
+    for (idx, origem) in pedidos {
+        let achado = match origem {
+            OrigemVinculo::Duvida(id) => por_duvida.get(&id),
+            OrigemVinculo::Conversa(id) => por_conversa.get(&id),
+            OrigemVinculo::Agendado(id) => por_agendado.get(&id),
+            OrigemVinculo::Troca(id) => por_troca.get(&id),
+        };
+        if let Some(v) = achado {
+            out.insert(idx, v.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn visao_linha(l: &LinhaAviso, vinculo: Option<&VinculoSessao>) -> Value {
     let sinais: Vec<String> = serde_json::from_str(&l.12).unwrap_or_default();
-    json!({
+    let mut obj = json!({
         "id": l.0,
         "ref": l.1,
         "titulo": l.2,
@@ -1055,7 +1357,12 @@ fn visao_linha(l: &LinhaAviso) -> Value {
         "sinais_texto": sinais,
         "criado_em": l.13,
         "atualizado_em": l.14,
-    })
+    });
+    if let Some(v) = vinculo {
+        obj["sessao"] = Value::String(v.sessao.clone());
+        obj["conversa_id"] = json!(v.conversa_id);
+    }
+    obj
 }
 
 fn filtro_sql(f: FiltroAvisosPorTi) -> &'static str {
@@ -1132,13 +1439,14 @@ async fn listar_por_ti(
         Some(c) => Some(decodificar_cursor(c)?),
     };
 
-    let conta: Option<(String, String)> =
-        sqlx::query_as("SELECT estado, escopo_acesso FROM auth_contas WHERE pessoa = ?1")
-            .bind(&ator.pessoa)
-            .fetch_optional(nucleo.pool_nucleo())
-            .await
-            .map_err(|e| ErroApi::interno(&format!("i2l: ler conta: {e}")))?;
-    let Some((estado, escopo)) = conta else {
+    let conta: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT estado, escopo_acesso, COALESCE(email, '') FROM auth_contas WHERE pessoa = ?1",
+    )
+    .bind(&ator.pessoa)
+    .fetch_optional(nucleo.pool_nucleo())
+    .await
+    .map_err(|e| ErroApi::interno(&format!("i2l: ler conta: {e}")))?;
+    let Some((estado, escopo, email)) = conta else {
         // Pessoa só de token, sem linha em `auth_contas`: não tem aviso nenhum.
         return Ok(resposta_privada(
             StatusCode::OK,
@@ -1206,7 +1514,26 @@ async fn listar_por_ti(
         .obter_contadores_avisos(&ator.pessoa)
         .await
         .map_err(erro_c6)?;
-    let itens: Vec<Value> = linhas.iter().map(visao_linha).collect();
+    let vinculos = if so_apps == 0 {
+        let alvos: Vec<(String, String)> = linhas
+            .iter()
+            .map(|l| (l.7.clone(), l.8.clone()))
+            .collect();
+        resolver_vinculos_sessao(
+            nucleo,
+            &ator.pessoa,
+            &email.trim().to_ascii_lowercase(),
+            &alvos,
+        )
+        .await?
+    } else {
+        HashMap::new()
+    };
+    let itens: Vec<Value> = linhas
+        .iter()
+        .enumerate()
+        .map(|(i, l)| visao_linha(l, vinculos.get(&i)))
+        .collect();
     Ok(resposta_privada(
         StatusCode::OK,
         json!({

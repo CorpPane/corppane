@@ -263,9 +263,106 @@ describe('P0-1 · Cartão de Avisos / Sino (n3a-porti.js)', () => {
       assert.equal(elSeg.querySelector('[data-rota-destino]'), null);
       assert.equal(elSeg.querySelector('.selo').textContent, 'segurança');
       assert.ok(elSeg.querySelector('[data-acao="aviso-lido"]'));
+
+      // Rotas legadas com hash (/#duvidas, /#agendados, /#subir) com sessão resolvida abrem o chat diretamente
+      // e oferecem ação secundária para a vista certa (exceto concluida-*, que só abre o chat)
+      const elDuvChat = porti.cartaoAviso(vFake, {
+        id: 'av-duv-chat', titulo: 'Dúvida de @muse', detalhe: 'Precisa decidir.', gravidade: 'atencao',
+        origem_tipo: 'sistema', origem_id: 'duvida-102741', rota_destino: '/#duvidas',
+        sessao: 'sess-muse-1', conversa_id: 104741, lido: false, criado_em: agoraS,
+      });
+      const btChatDuv = elDuvChat.querySelector('[data-abrir-sessao="sess-muse-1"]');
+      const btIrDuv = elDuvChat.querySelector('[data-abrir-vista="porti"]');
+      assert.ok(btChatDuv && btChatDuv.textContent.includes('Abrir chat'), 'aviso de dúvida com sessão exibe Abrir chat');
+      assert.ok(btIrDuv && btIrDuv.textContent.includes('Abrir Dúvidas'), 'aviso de dúvida mantém atalho Abrir Dúvidas');
+      btChatDuv.dispatch('click');
+      assert.equal(abertas[abertas.length - 1].sessao, 'sess-muse-1');
+      btIrDuv.dispatch('click');
+      assert.deepEqual(navegadas[navegadas.length - 1], { vista: 'porti', subvista: 'duvidas' });
+
+      const elConc = porti.cartaoAviso(vFake, {
+        id: 'av-conc-chat', titulo: 'Concluído: @dev-hp', detalhe: 'Terminou.', gravidade: 'info',
+        origem_tipo: 'sistema', origem_id: 'concluida-104754-1798058825086', rota_destino: '/#duvidas',
+        sessao: 'sess-hp-2', conversa_id: 104754, lido: false, criado_em: agoraS,
+      });
+      const btChatConc = elConc.querySelector('[data-abrir-sessao="sess-hp-2"]');
+      assert.ok(btChatConc && btChatConc.textContent.includes('Abrir chat'));
+      assert.equal(elConc.querySelector('[data-abrir-vista]'), null, 'aviso concluida-* não mostra botão Abrir Dúvidas');
+      btChatConc.dispatch('click');
+      assert.equal(abertas[abertas.length - 1].sessao, 'sess-hp-2');
+
+      // Aviso /#duvidas sem sessão (dúvida de rotina ainda sem chat) vai para Por ti › Dúvidas, nunca Caixa
+      const elDuvSemChat = porti.cartaoAviso(vFake, {
+        id: 'av-duv-sem', titulo: 'Dúvida da rotina', detalhe: 'Sem conversa ainda.', gravidade: 'atencao',
+        origem_tipo: 'sistema', origem_id: 'duvida-99999', rota_destino: '/#duvidas', lido: false, criado_em: agoraS,
+      });
+      assert.equal(elDuvSemChat.querySelector('[data-abrir-sessao]'), null);
+      const btDuvSem = elDuvSemChat.querySelector('[data-abrir-vista="porti"]');
+      assert.ok(btDuvSem);
+      btDuvSem.dispatch('click');
+      assert.deepEqual(navegadas[navegadas.length - 1], { vista: 'porti', subvista: 'duvidas' });
     } finally {
       off1();
       off2();
+    }
+  });
+
+  test('resolverDestinoAviso trata hashes legados (/#duvidas, /#agendados, /#subir), sessao enriquecida e nunca manda conversa_id numérico cru', () => {
+    assert.deepEqual(
+      porti.resolverDestinoAviso({ rota_destino: '/#duvidas' }),
+      { tipo: 'vista', vista: 'porti', subvista: 'duvidas', rotulo: 'Abrir Dúvidas', rota: '/#duvidas' },
+    );
+    assert.deepEqual(
+      porti.resolverDestinoAviso({ rota_destino: '/#agendados' }),
+      { tipo: 'vista', vista: 'agenda', subvista: 'agendados', rotulo: 'Abrir Agendados', rota: '/#agendados' },
+    );
+    assert.deepEqual(
+      porti.resolverDestinoAviso({ rota_destino: '/#subir' }),
+      { tipo: 'vista', vista: 'subir', subvista: null, rotulo: 'Abrir Subir', rota: '/#subir' },
+    );
+    assert.deepEqual(
+      porti.resolverDestinoAviso({ rota_destino: '/#duvidas', origem_id: 'duvida-42', sessao: 'uuid-duv-42' }),
+      {
+        tipo: 'sessao',
+        sessao: 'uuid-duv-42',
+        rotulo: 'Abrir chat',
+        rota: '/#duvidas',
+        secundario: { tipo: 'vista', vista: 'porti', subvista: 'duvidas', rotulo: 'Abrir Dúvidas', rota: '/#duvidas' },
+      },
+    );
+    assert.deepEqual(
+      porti.resolverDestinoAviso({ rota_destino: '/#duvidas', origem_id: 'concluida-77-179805', sessao: 'uuid-conc-77' }),
+      { tipo: 'sessao', sessao: 'uuid-conc-77', rotulo: 'Abrir chat', rota: '/#duvidas' },
+    );
+    assert.deepEqual(
+      porti.resolverDestinoAviso({ rota_destino: '/#agendados', origem_id: 'agendado-10', sessao: 'uuid-ag-10' }),
+      {
+        tipo: 'sessao',
+        sessao: 'uuid-ag-10',
+        rotulo: 'Abrir chat',
+        rota: '/#agendados',
+        secundario: { tipo: 'vista', vista: 'agenda', subvista: 'agendados', rotulo: 'Abrir Agendados', rota: '/#agendados' },
+      },
+    );
+    assert.deepEqual(
+      porti.resolverDestinoAviso({ rota_destino: '/conversas/104754', sessao: 'uuid-real-104754' }),
+      { tipo: 'sessao', sessao: 'uuid-real-104754', rotulo: 'Abrir conversa', rota: '/conversas/104754' },
+    );
+    // Sem UUID resolvido na memória, conversa_id numérico cru não vira destino 404
+    assert.equal(porti.resolverDestinoAviso({ rota_destino: '', conversa_id: 987654 }), null);
+    // Fallback por origem_id contra estado.sessoes / estado.orqDuvidas quando o payload não traz sessao
+    const prevSessoes = new Map(E.estado.sessoes);
+    const prevDuv = E.estado.orqDuvidas;
+    try {
+      E.estado.sessoes.set('uuid-mem-55', { sessao: 'uuid-mem-55', orq: { conversa_id: 55 } });
+      E.estado.orqDuvidas = [{ id: 88, conversa_id: 55 }];
+      assert.equal(porti.resolverSessaoDoAviso({ origem_id: 'concluida-55-12345' }), 'uuid-mem-55');
+      assert.equal(porti.resolverSessaoDoAviso({ origem_id: 'duvida-88' }), 'uuid-mem-55');
+      assert.equal(porti.resolverSessaoDoAviso({ origem_id: 'fiscal-acao-88' }), 'uuid-mem-55');
+    } finally {
+      E.estado.sessoes.clear();
+      for (const [k, v] of prevSessoes) E.estado.sessoes.set(k, v);
+      E.estado.orqDuvidas = prevDuv;
     }
   });
 
