@@ -949,3 +949,195 @@ async fn r2_lembrete_de_uma_vez_da_pessoa_toca_o_sino_central_pelo_host_real() {
             .is_empty()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn i2l_por_ti_enriquece_sessao_e_isola_dono() {
+    let amb = subir().await;
+    let pool = amb.nucleo.pool_nucleo();
+    let agora = servico::util::agora_unix();
+    let agora_ms = agora * 1000;
+
+    // 1) Semeia conversas + servico_sessoes de Ana (vivas) e de Bob (alheia), mais uma conversa
+    // de Ana sem linha em servico_sessoes (histórico antigo que daria 404).
+    let sessoes_seed = [
+        (501_i64, "ana@exemplo.invalid", "sess-ana-duv", "ana", true),
+        (502_i64, "ana@exemplo.invalid", "sess-ana-conc", "ana", true),
+        (503_i64, "ana@exemplo.invalid", "sess-ana-ag", "ana", true),
+        (504_i64, "ana@exemplo.invalid", "sess-ana-troca", "ana", true),
+        (505_i64, "ana@exemplo.invalid", "sess-ana-morta", "ana", false),
+        (601_i64, "bob@exemplo.invalid", "sess-bob-priv", "bob", true),
+    ];
+    for (cid, email, sid, dono, viva) in sessoes_seed {
+        sqlx::query(
+            "INSERT INTO conversas (id, email, agente, sessao, titulo, area, estado, aberta, criado_em, atualizado_em) \
+             VALUES (?1, ?2, 'claude', ?3, 'Teste', 'trabalho', 'ativa', 1, ?4, ?4)",
+        )
+        .bind(cid)
+        .bind(email)
+        .bind(sid)
+        .bind(agora_ms)
+        .execute(pool)
+        .await
+        .unwrap();
+        if viva {
+            sqlx::query(
+                "INSERT INTO servico_sessoes (sessao_id, no_id, dono_sessao, area_id, estado, dados_json, atualizado_em) \
+                 VALUES (?1, 'no-1', ?2, 'trabalho', 'livre', '{}', ?3)",
+            )
+            .bind(sid)
+            .bind(dono)
+            .bind(agora)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    sqlx::query(
+        "INSERT INTO duvidas (id, email, conversa_id, pergunta, estado, criado_em) \
+         VALUES (701, 'ana@exemplo.invalid', 501, 'Pergunta Ana', 'aberta', ?1), \
+                (702, 'bob@exemplo.invalid', 601, 'Pergunta Bob', 'aberta', ?1)",
+    )
+    .bind(agora_ms)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO agendados (id, email, conversa_id, texto, quando, estado, criado_em, atualizado_em) \
+         VALUES (801, 'ana@exemplo.invalid', 503, 'Lembrete chat', ?1, 'pendente', ?1, ?1)",
+    )
+    .bind(agora_ms)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO trocas (id, email, tipo, origem_conversa_id, destino_funcionario_id, destino_conversa_id, assunto, mensagem, estado, criado_em, atualizado_em) \
+         VALUES (901, 'ana@exemplo.invalid', 'pedido', 504, 0, 502, 'Troca', 'Oi', 'aberta', ?1, ?1)",
+    )
+    .bind(agora_ms)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // 2) Insere avisos no formato real gravado pelo sistema (/#duvidas, /#agendados e rota vazia).
+    let avisos_seed = [
+        (
+            "aviso_duv_000001",
+            "00000000000000000000000000000001",
+            "duvida-701",
+            "/#duvidas",
+            "Dúvida Ana",
+        ),
+        (
+            "aviso_fisc_00002",
+            "00000000000000000000000000000002",
+            "fiscal-acao-701",
+            "/#duvidas",
+            "Fiscal Ana",
+        ),
+        (
+            "aviso_conc_00003",
+            "00000000000000000000000000000003",
+            "concluida-502-1798058825",
+            "/#duvidas",
+            "Concluída Ana",
+        ),
+        (
+            "aviso_ag_0000004",
+            "00000000000000000000000000000004",
+            "agendado-entregue-801",
+            "/#agendados",
+            "Agendado Ana",
+        ),
+        (
+            "aviso_tr_0000005",
+            "00000000000000000000000000000005",
+            "espera-troca-901",
+            "",
+            "Troca Ana",
+        ),
+        (
+            "aviso_morta_0006",
+            "00000000000000000000000000000006",
+            "concluida-505-1798058825",
+            "/#duvidas",
+            "Sessão sem servico_sessoes",
+        ),
+        (
+            "aviso_bob_000007",
+            "00000000000000000000000000000007",
+            "duvida-702",
+            "/#duvidas",
+            "Tentativa cross-tenant",
+        ),
+    ];
+    for (idx, (aid, rpush, orig, rota, tit)) in avisos_seed.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO avisos_central \
+             (id, ref_push, destinatario, origem_tipo, origem_id, chave_dedupe, categoria_push, gravidade, \
+              titulo, detalhe, rota_destino, sinais_texto_json, ocorrencias, criado_em, atualizado_em) \
+             VALUES (?1, ?2, 'ana', 'sistema', ?3, ?3, 'aviso', 'info', ?4, 'det', ?5, '[]', 1, ?6, ?6)",
+        )
+        .bind(aid)
+        .bind(rpush)
+        .bind(orig)
+        .bind(tit)
+        .bind(rota)
+        .bind(agora + idx as i64)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    // 3) Listagem /api/v1/por-ti/avisos enriquece sessao + conversa_id preservando rota_destino
+    let l = por_ti(&amb, TOK_ANA, "?filtro=nao_lidos").await;
+    assert_eq!(l.status, 200, "{:?}", l.json());
+    let por_id: std::collections::HashMap<String, Value> = itens(&l)
+        .into_iter()
+        .map(|it| (it["id"].as_str().unwrap().to_owned(), it))
+        .collect();
+
+    assert_eq!(por_id["aviso_duv_000001"]["sessao"], "sess-ana-duv");
+    assert_eq!(por_id["aviso_duv_000001"]["conversa_id"], 501);
+    assert_eq!(por_id["aviso_duv_000001"]["rota_destino"], "/#duvidas");
+
+    assert_eq!(por_id["aviso_fisc_00002"]["sessao"], "sess-ana-duv");
+    assert_eq!(por_id["aviso_fisc_00002"]["conversa_id"], 501);
+
+    assert_eq!(por_id["aviso_conc_00003"]["sessao"], "sess-ana-conc");
+    assert_eq!(por_id["aviso_conc_00003"]["conversa_id"], 502);
+
+    assert_eq!(por_id["aviso_ag_0000004"]["sessao"], "sess-ana-ag");
+    assert_eq!(por_id["aviso_ag_0000004"]["conversa_id"], 503);
+    assert_eq!(por_id["aviso_ag_0000004"]["rota_destino"], "/#agendados");
+
+    assert_eq!(por_id["aviso_tr_0000005"]["sessao"], "sess-ana-troca");
+    assert_eq!(por_id["aviso_tr_0000005"]["conversa_id"], 504);
+
+    // Sessão fora de servico_sessoes e sessão de outro usuário NÃO vazam
+    assert!(
+        por_id["aviso_morta_0006"].get("sessao").is_none(),
+        "{:?}",
+        por_id["aviso_morta_0006"]
+    );
+    assert!(
+        por_id["aviso_bob_000007"].get("sessao").is_none(),
+        "{:?}",
+        por_id["aviso_bob_000007"]
+    );
+
+    // 4) Detalhe GET /api/v1/avisos/{ref} também traz sessao e conversa_id para conta completa
+    let det = pedir(
+        amb.porta,
+        "GET",
+        "/api/v1/avisos/00000000000000000000000000000001",
+        &[bearer(TOK_ANA)],
+        None,
+    )
+    .await;
+    assert_eq!(det.status, 200, "{:?}", det.json());
+    assert_eq!(det.json()["sessao"], "sess-ana-duv");
+    assert_eq!(det.json()["conversa_id"], 501);
+}

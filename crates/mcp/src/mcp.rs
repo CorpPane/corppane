@@ -1439,17 +1439,40 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
         def_tool(
             prefixo,
             "fiscal_subidas",
-            "Fiscaliza entregas abertas: diagnosticar raio-X, cobrar paradas ou propor ação estruturada.",
+            "Fiscaliza entregas abertas: diagnosticar raio-X, provar_git (git read-only), cobrar paradas ou propor_acao estruturada.",
             json!({
                 "type": "object",
                 "properties": {
-                    "acao": { "type": "string", "enum": ["diagnosticar", "cobrar", "propor_acao"] },
+                    "acao": { "type": "string", "enum": ["diagnosticar", "provar_git", "cobrar", "propor_acao"] },
                     "produto": { "type": "string", "maxLength": 60 },
                     "entrega": { "type": "integer" },
                     "lote": { "type": "integer" },
                     "conversa": { "type": "integer" },
                     "motivo": { "type": "string", "maxLength": 300 },
-                    "mensagem": { "type": "string", "maxLength": 1000 }
+                    "mensagem": { "type": "string", "maxLength": 4000 },
+                    "pergunta": { "type": "string", "maxLength": 1500 },
+                    "titulo": { "type": "string", "maxLength": 160 },
+                    "contexto": { "type": "string", "maxLength": 4000 },
+                    "acoes": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 6,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "acao": { "type": "string", "enum": ["voltar", "voltar_e_subir_lote", "retirar", "no_ar"] },
+                                "entregas": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "maxItems": 8,
+                                    "items": { "type": "integer" }
+                                },
+                                "parar_conversa": { "type": "boolean" }
+                            },
+                            "required": ["acao", "entregas"],
+                            "additionalProperties": false
+                        }
+                    }
                 },
                 "required": ["acao"],
                 "additionalProperties": false
@@ -1911,7 +1934,7 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
         def_tool(
             prefixo,
             "chrome",
-            "Opera a extensão Chrome conectada da pessoa (25 ações; cookies apenas metadados, conteúdo cercado como dado). Abrir/trocar/fechar abas (`abrir`, `listar_abas`, `ativar_aba`, `fechar_aba`, `navegar`, com `aguardar: true` opcional), leitura e captura (`ler`, `print`, `capturar`, `pagina_inteira: true`), e interação real via CDP (`isTrusted: true`) com mouse (`clicar` com `seletor`/`texto` ou `(x, y)`, `botao: esquerdo|direito|meio`, `duplo: true`, `mover: true`, `arrastar_para: {x, y}`), teclado (`digitar`, `preencher`, `tecla` com combos tipo `Ctrl+Shift+T`/`Enter`/`Alt+ArrowLeft`) e `rolar` (`mouseWheel`). Em mensageiros pessoais (web.whatsapp.com, web.telegram.org), avaliar (JS) é bloqueado e escrita pede aprovação humana; use fluxo visual passo a passo (ler/print) conferindo destinatários antes de enviar. A ação `muse` opera exclusivamente `https://muse.ai/*` (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, aprovar_todos, recusar, parar, cota), com trava dura contra pagamentos e modos de aprovação automática configuráveis no Side Panel (incluindo opt-in para fila Análise pendente e Sempre permitir).",
+            "Opera a extensão Chrome conectada da pessoa (26 ações; cookies apenas metadados, conteúdo cercado como dado). Abrir/trocar/fechar abas (`abrir`, `listar_abas`, `ativar_aba`, `fechar_aba`, `navegar`, com `aguardar: true` opcional), leitura e captura (`ler`, `print`, `capturar`, `pagina_inteira: true`), interação real via CDP (`isTrusted: true`) com mouse (`clicar` com `seletor`/`texto` ou `(x, y)`, `botao: esquerdo|direito|meio`, `duplo: true`, `mover: true`, `arrastar_para: {x, y}`), teclado (`digitar`, `preencher`, `tecla` com combos tipo `Ctrl+Shift+T`/`Enter`/`Alt+ArrowLeft`), `rolar` (`mouseWheel`) e preenchimento seguro de senha do Cofre (`preencher_cofre` informando `chave`, sem nunca expor o segredo; funciona com Cofre local e Proton Pass para origens em `alvos`). Em mensageiros pessoais (web.whatsapp.com, web.telegram.org), avaliar (JS) é bloqueado e escrita pede aprovação humana; use fluxo visual passo a passo (ler/print) conferindo destinatários antes de enviar. A ação `muse` opera exclusivamente `https://muse.ai/*` (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, aprovar_todos, recusar, parar, cota), com trava dura contra pagamentos e modos de aprovação automática configuráveis no Side Panel (incluindo opt-in para fila Análise pendente e Sempre permitir).",
             schema_objeto_com_blocos(
                 &[
                     json!({
@@ -1920,6 +1943,8 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
                         "url": { "type": "string", "maxLength": 2000 },
                         "tabId": { "type": "integer" },
                         "seletor": { "type": "string", "maxLength": 400 },
+                        "chave": { "type": "string", "maxLength": 80 },
+                        "origem": { "type": "string", "maxLength": 256 },
                         "valor": { "type": "string", "maxLength": 16000 },
                         "rotulo": { "type": "string", "maxLength": 200 },
                         "campos": {
@@ -2356,6 +2381,7 @@ fn compactar_ferramenta(mut f: DefinicaoFerramentaMcp, prefixo: &str) -> Definic
                     "url": { "type": "string" },
                     "tabId": { "type": "integer" },
                     "seletor": { "type": "string" },
+                    "chave": { "type": "string" },
                     "texto": { "type": "string" },
                     "codigo": { "type": "string" },
                     "params": { "type": "object" }
@@ -2684,11 +2710,30 @@ impl Default for ConfigMcp {
     }
 }
 
+/// Segredo `tipo = senha` resolvido pelo servidor no Cofre (local HKDF ou Proton Pass)
+/// exclusivamente para preenchimento intermediado na extensão Chrome (`preencher_cofre`).
+pub struct SenhaCofreNavegador {
+    pub chave: String,
+    pub valor: zeroize::Zeroizing<String>,
+    pub origens_permitidas: Vec<String>,
+}
+
+/// Porta do Cofre para preenchimento intermediado de senhas no Chrome (`preencher_cofre`).
+pub trait PortaCofreChromeMcp: Send + Sync {
+    fn abrir_senha_navegador<'a>(
+        &'a self,
+        ctx: &'a ContextoChamadaMcp,
+        chave: &'a str,
+        url_ou_origem: Option<&'a str>,
+    ) -> FutMcp<'a, Result<SenhaCofreNavegador, Recusa>>;
+}
+
 /// Conjunto de serviços conectados ao servidor MCP.
 #[derive(Default)]
 pub struct ServicosMcp {
     pub validador_conversa: Option<Arc<dyn ValidadorConversaMcp>>,
     pub chrome: Option<Arc<ServicoChrome>>,
+    pub cofre_chrome: Option<Arc<dyn PortaCofreChromeMcp>>,
     pub nuvem: Option<Arc<ServicoNuvem>>,
     pub desktop: Option<Arc<dyn PortaDesktopMcp>>,
     pub porta_generica: Option<Arc<dyn PortaFerramentaMcp>>,
@@ -3714,6 +3759,71 @@ impl ServidorMcp {
                 if let Some(ref chr) = self.servicos.chrome {
                     let pessoa = ctx.pessoa_chat();
                     let sessao_alvo = args_obj.get("sessao").and_then(Value::as_str);
+                    if acao == "preencher_cofre" {
+                        if args_obj.contains_key("valor_cofre")
+                            || args_obj.contains_key("valor")
+                            || args_obj.contains_key("senha")
+                        {
+                            return Err(Recusa::entrada_invalida(
+                                "Não informe a senha diretamente em preencher_cofre: passe apenas o nome da chave em \"chave\".",
+                            ));
+                        }
+                        let chave = args_obj
+                            .get("chave")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                Recusa::entrada_invalida(
+                                    "Informe \"chave\" (nome do item tipo senha no cofre) para preencher_cofre.",
+                                )
+                            })?;
+                        let Some(ref cofre_chrome) = self.servicos.cofre_chrome else {
+                            return Err(Recusa::nova(
+                                501,
+                                "Preenchimento de senha pelo cofre indisponível neste servidor.",
+                            ));
+                        };
+                        let origem_hint = args_obj
+                            .get("origem")
+                            .or_else(|| args_obj.get("url"))
+                            .and_then(Value::as_str);
+                        let resolvida = cofre_chrome
+                            .abrir_senha_navegador(ctx, chave, origem_hint)
+                            .await?;
+                        let seletor = args_obj
+                            .get("seletor")
+                            .or_else(|| args_obj.get("selector"))
+                            .and_then(Value::as_str);
+                        let tab_id = args_obj
+                            .get("tabId")
+                            .or_else(|| args_obj.get("tab_id"))
+                            .and_then(Value::as_i64);
+                        let enviar = args_obj
+                            .get("enviar")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let resp = chr
+                            .chamar_preencher_cofre(
+                                &pessoa,
+                                sessao_alvo,
+                                Some(ctx.conversa_id),
+                                None,
+                                &resolvida.chave,
+                                resolvida.valor,
+                                resolvida.origens_permitidas,
+                                seletor,
+                                tab_id,
+                                enviar,
+                            )
+                            .await?;
+                        if let Some(cercado) = resp.texto_cercado {
+                            return Ok(cercado);
+                        }
+                        return Ok(
+                            serde_json::to_string_pretty(&resp).unwrap_or_else(|_| "{}".to_owned())
+                        );
+                    }
                     let resp = chr
                         .chamar_acao(
                             &pessoa,
@@ -3948,7 +4058,7 @@ impl ServidorMcp {
                 validar_acao_enum(
                     args_obj,
                     "fiscal_subidas",
-                    &["diagnosticar", "cobrar", "propor_acao"],
+                    &["diagnosticar", "provar_git", "cobrar", "propor_acao"],
                 )?;
             }
             "memoria" => {
@@ -4116,7 +4226,7 @@ pub fn escopo_exigido_externo(nome_canonico: &str, args: &Value) -> Option<Escop
             _ => Some(EscopoMcpExterno::Agenda),
         },
         "fiscal_subidas" => match acao {
-            "" | "diagnosticar" => Some(EscopoMcpExterno::Leitura),
+            "" | "diagnosticar" | "provar_git" => Some(EscopoMcpExterno::Leitura),
             _ => Some(EscopoMcpExterno::Entregas),
         },
         "ideias" => match acao {
@@ -4145,7 +4255,7 @@ pub fn ferramenta_requer_conversa_externo(nome_canonico: &str, args: &Value) -> 
         .unwrap_or("");
     match nome_canonico {
         "regras" | "equipe" | "servidores_listar" | "servidor_sondar" => false,
-        "fiscal_subidas" => !matches!(acao, "" | "diagnosticar"),
+        "fiscal_subidas" => !matches!(acao, "" | "diagnosticar" | "provar_git"),
         _ => true,
     }
 }

@@ -3587,6 +3587,45 @@ mod testes {
     }
 
     #[test]
+    fn analisador_pty_reconhece_saida_real_claude_auth_login() {
+        let t = crate::agentes::Tabela::embutida();
+        let cl = t.entrada("claude", "0.119.2").expect("claude 0.119.2");
+        assert_eq!(
+            cl.credenciais.login_imprime_credencial,
+            Some(false),
+            "C10-25.5: claude precisa declarar login_imprime_credencial = false"
+        );
+        let mut a = AnalisadorSaidaLogin::novo(cl.credenciais.login_padroes.as_ref());
+        // Saída real capturada em PTY de `claude auth login` (2.1.357), incluindo OSC-8 e prompt sem `\n`.
+        let amostra = concat!(
+            "Opening browser to sign in…\r\n",
+            "If the browser didn't open, visit:\r\n",
+            "\x1b]8;;https://claude.ai/oauth/authorize?code_challenge=abc123\x07\x1b[94mhttps://claude.ai/oauth/authorize?code_challenge=abc123\x1b[39m\x1b]8;;\x07\r\n",
+            "Paste code here if prompted > "
+        );
+        let sinais = a.alimentar(amostra.as_bytes());
+        let url = sinais
+            .iter()
+            .find_map(|s| match s {
+                SinalLogin::Endereco(u) => Some(u.as_str()),
+                _ => None,
+            })
+            .expect("URL do Claude OAuth capturada");
+        let validada = url_login::validar_url_login(
+            url,
+            &cl.credenciais.login_dominios,
+            &cl.credenciais.login_retornos,
+        )
+        .expect("URL do Claude OAuth deve passar C10-14");
+        assert_eq!(validada.host, "claude.ai");
+        assert!(
+            sinais.contains(&SinalLogin::PedeCodigo),
+            "Prompt `Paste code here if prompted > ` deve disparar PedeCodigo: {sinais:?}"
+        );
+        assert!(!sinais.contains(&SinalLogin::PerguntaInesperada));
+    }
+
+    #[test]
     fn extrai_id_token_email_antigravity_sem_ler_tokens() {
         let base = std::env::temp_dir().join(format!(
             "corppane-agy-email-{}",

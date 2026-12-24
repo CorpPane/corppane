@@ -514,6 +514,27 @@ impl ControleModo {
     }
 }
 
+/// Como este agente aceita injeção imediata no turno em andamento.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModoInjecaoTurno {
+    /// Agente anunciou `_meta.steering.supported = true` no `initialize` e suporta
+    /// o método ACP `_session/steering` (resposta imediata, sem bloquear até o fim do turno).
+    Steering,
+    /// Agente declarou explicitamente `capacidades.injecao_no_turno = true` na tabela.
+    PromptInjetado,
+}
+
+/// Desfecho de uma tentativa de injeção no turno ativo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultadoInjecao {
+    /// O agente aceitou e absorveu a mensagem no turno em andamento.
+    Injetado,
+    /// O agente não consumiu a mensagem (ex.: turno terminou antes do steering chegar com
+    /// `outcome: "promptRequired"`, ou método não suportado `-32601`); o chamador deve
+    /// cair no fallback limpo `furar_fila`, sem erro nem duplicação.
+    RecairParaFila,
+}
+
 struct AgenteVivo {
     transporte: TransporteAgente,
     pid: i32,
@@ -680,13 +701,34 @@ impl AgenteVivo {
         sessao_acp: &str,
         blocos: &[acp::BlocoPedido],
         meta: &Value,
-    ) -> Result<(), Erro> {
+    ) -> Result<ResultadoInjecao, Erro> {
         const PRAZO_INJECAO: Duration = Duration::from_secs(10);
-        match &self.transporte {
-            TransporteAgente::Direto { con, .. } => {
-                let rx = con.pedido(sessao_acp, blocos, meta);
+        let modo = self.modo_injecao_no_turno().ok_or_else(|| {
+            erro_ag(
+                contrato::AGENTE_RECURSO_NAO_SUPORTADO,
+                "Este agente não suporta injeção no turno em andamento.",
+            )
+        })?;
+        match modo {
+            ModoInjecaoTurno::Steering => {
+                let rx = match &self.transporte {
+                    TransporteAgente::Direto { con, .. } => con.pedir(
+                        acp::METODO_STEERING,
+                        acp::params_steering(sessao_acp, blocos, meta),
+                    ),
+                    TransporteAgente::Anfitriao { cliente, .. } => {
+                        cliente.enviar_steering(sessao_acp, blocos, meta)
+                    }
+                    TransporteAgente::DiretoInterno { .. } => {
+                        return Ok(ResultadoInjecao::RecairParaFila);
+                    }
+                };
                 match tokio::time::timeout(PRAZO_INJECAO, rx).await {
-                    Ok(Ok(Ok(_))) => Ok(()),
+                    Ok(Ok(Ok(v))) => match v.get("outcome").and_then(Value::as_str) {
+                        Some("promptRequired") => Ok(ResultadoInjecao::RecairParaFila),
+                        _ => Ok(ResultadoInjecao::Injetado),
+                    },
+                    Ok(Ok(Err(e))) if e.codigo == -32601 => Ok(ResultadoInjecao::RecairParaFila),
                     Ok(Ok(Err(e))) => Err(erro_ag(
                         contrato::AGENTE_MORREU,
                         format!("O agente recusou a injeção no turno: {}", e.mensagem),
@@ -701,46 +743,82 @@ impl AgenteVivo {
                     )),
                 }
             }
-            TransporteAgente::DiretoInterno { con, .. } => {
-                let b = blocos_para_interno(blocos);
-                let rx = con.pedido(sessao_acp, &b, meta);
-                match tokio::time::timeout(PRAZO_INJECAO, rx).await {
-                    Ok(Ok(Ok(_))) => Ok(()),
-                    Ok(Ok(Err(e))) => Err(erro_ag(
-                        contrato::AGENTE_MORREU,
-                        format!("O agente recusou a injeção no turno: {}", e.mensagem),
-                    )),
-                    Ok(Err(_)) => Err(erro_ag(
-                        contrato::AGENTE_MORREU,
-                        "A conexão com o agente fechou antes de confirmar a injeção.",
-                    )),
-                    Err(_) => Err(erro_ag(
-                        contrato::INTERNO,
-                        "Tempo esgotado aguardando confirmação da injeção no turno.",
-                    )),
+            ModoInjecaoTurno::PromptInjetado => match &self.transporte {
+                TransporteAgente::Direto { con, .. } => {
+                    let rx = con.pedido(sessao_acp, blocos, meta);
+                    match tokio::time::timeout(PRAZO_INJECAO, rx).await {
+                        Ok(Ok(Ok(_))) => Ok(ResultadoInjecao::Injetado),
+                        Ok(Ok(Err(e))) => Err(erro_ag(
+                            contrato::AGENTE_MORREU,
+                            format!("O agente recusou a injeção no turno: {}", e.mensagem),
+                        )),
+                        Ok(Err(_)) => Err(erro_ag(
+                            contrato::AGENTE_MORREU,
+                            "A conexão com o agente fechou antes de confirmar a injeção.",
+                        )),
+                        Err(_) => Err(erro_ag(
+                            contrato::INTERNO,
+                            "Tempo esgotado aguardando confirmação da injeção no turno.",
+                        )),
+                    }
                 }
-            }
-            TransporteAgente::Anfitriao { cliente, .. } => {
-                let rx = cliente.enviar_prompt(turno_id, sessao_acp, blocos, meta, true);
-                match tokio::time::timeout(PRAZO_INJECAO, rx).await {
-                    Ok(Ok(Ok(_))) => Ok(()),
-                    Ok(Ok(Err(e))) => Err(erro_ag(
-                        contrato::AGENTE_MORREU,
-                        format!(
-                            "O anfitrião/agente recusou a injeção no turno: {}",
-                            e.mensagem
-                        ),
-                    )),
-                    Ok(Err(_)) => Err(erro_ag(
-                        contrato::AGENTE_MORREU,
-                        "O anfitrião fechou antes de confirmar a injeção.",
-                    )),
-                    Err(_) => Err(erro_ag(
-                        contrato::INTERNO,
-                        "Tempo esgotado aguardando confirmação da injeção no turno.",
-                    )),
+                TransporteAgente::DiretoInterno { con, .. } => {
+                    let b = blocos_para_interno(blocos);
+                    let rx = con.pedido(sessao_acp, &b, meta);
+                    match tokio::time::timeout(PRAZO_INJECAO, rx).await {
+                        Ok(Ok(Ok(_))) => Ok(ResultadoInjecao::Injetado),
+                        Ok(Ok(Err(e))) => Err(erro_ag(
+                            contrato::AGENTE_MORREU,
+                            format!("O agente recusou a injeção no turno: {}", e.mensagem),
+                        )),
+                        Ok(Err(_)) => Err(erro_ag(
+                            contrato::AGENTE_MORREU,
+                            "A conexão com o agente fechou antes de confirmar a injeção.",
+                        )),
+                        Err(_) => Err(erro_ag(
+                            contrato::INTERNO,
+                            "Tempo esgotado aguardando confirmação da injeção no turno.",
+                        )),
+                    }
                 }
-            }
+                TransporteAgente::Anfitriao { cliente, .. } => {
+                    let rx = cliente.enviar_prompt(turno_id, sessao_acp, blocos, meta, true);
+                    match tokio::time::timeout(PRAZO_INJECAO, rx).await {
+                        Ok(Ok(Ok(_))) => Ok(ResultadoInjecao::Injetado),
+                        Ok(Ok(Err(e))) => Err(erro_ag(
+                            contrato::AGENTE_MORREU,
+                            format!(
+                                "O anfitrião/agente recusou a injeção no turno: {}",
+                                e.mensagem
+                            ),
+                        )),
+                        Ok(Err(_)) => Err(erro_ag(
+                            contrato::AGENTE_MORREU,
+                            "O anfitrião fechou antes de confirmar a injeção.",
+                        )),
+                        Err(_) => Err(erro_ag(
+                            contrato::INTERNO,
+                            "Tempo esgotado aguardando confirmação da injeção no turno.",
+                        )),
+                    }
+                }
+            },
+        }
+    }
+
+    /// Determina se (e como) este agente suporta injeção imediata no turno ativo.
+    ///
+    /// Importante: `fatos_medidos.aceita_pedido_com_turno_rodando` (`M-21: fila própria
+    /// em memória`) NÃO indica injeção no turno — em ACP v1 um segundo `session/prompt`
+    /// entra na fila interna do adaptador e só responde ao fim do turno (minutos depois),
+    /// o que travava a sessão por 10 s, estourava `no.interno` (HTTP 502) e duplicava o envio.
+    fn modo_injecao_no_turno(&self) -> Option<ModoInjecaoTurno> {
+        if !self.entrada.usa_adaptador_interno() && self.anuncio.suporta_steering() {
+            Some(ModoInjecaoTurno::Steering)
+        } else if self.entrada.capacidades.injecao_no_turno {
+            Some(ModoInjecaoTurno::PromptInjetado)
+        } else {
+            None
         }
     }
 
@@ -831,6 +909,7 @@ enum ClassificacaoErroRpcAcp {
     LimitePlano {
         tipo: &'static str,
         motivo_parada: &'static str,
+        volta_em: Option<String>,
     },
 }
 
@@ -838,6 +917,13 @@ enum ClassificacaoErroRpcAcp {
 /// com piloto Google AI Ultra: reauth de 7 dias `invalid_grant`, `invalid_dpop_proof`
 /// e esgotamento da franquia mensal devolvido em HTTP 402).
 fn classificar_erro_rpc_acp(e: &ErroTurnoRpc) -> Option<ClassificacaoErroRpcAcp> {
+    classificar_erro_rpc_acp_em(e, time::OffsetDateTime::now_utc())
+}
+
+fn classificar_erro_rpc_acp_em(
+    e: &ErroTurnoRpc,
+    agora: time::OffsetDateTime,
+) -> Option<ClassificacaoErroRpcAcp> {
     if e.codigo == acp::ErroRpc::CONEXAO_ENCERRADA {
         return None;
     }
@@ -903,6 +989,7 @@ fn classificar_erro_rpc_acp(e: &ErroTurnoRpc) -> Option<ClassificacaoErroRpcAcp>
         return Some(ClassificacaoErroRpcAcp::LimitePlano {
             tipo: "limitado_modelo",
             motivo_parada: "limite_modelo",
+            volta_em: parsear_volta_reset_texto(&texto, agora),
         });
     }
     if status_402
@@ -920,6 +1007,7 @@ fn classificar_erro_rpc_acp(e: &ErroTurnoRpc) -> Option<ClassificacaoErroRpcAcp>
         return Some(ClassificacaoErroRpcAcp::LimitePlano {
             tipo: "limitado",
             motivo_parada: "limite_grupo",
+            volta_em: parsear_volta_reset_texto(&texto, agora),
         });
     }
 
@@ -946,6 +1034,110 @@ fn mensagem_aviso_erro_turno_isolada(texto: &str) -> bool {
                 || low.contains("resets ")
                 || low.contains("claude.ai/settings/usage")));
     prefixo_erro && marca_limite
+}
+
+/// Extrai a data/hora UTC de reset anunciada pelo provedor em mensagens de limite
+/// (ex.: `"resets Dec 26, 11pm (UTC)"`, `"resets Jan 2, 3:30pm (UTC)"`, `"resets 5pm (UTC)"`),
+/// devolvendo RFC 3339 quando o instante fica no futuro próximo (até 31 dias).
+fn parsear_volta_reset_texto(texto: &str, agora: time::OffsetDateTime) -> Option<String> {
+    let low = texto.to_ascii_lowercase();
+    let pos = low.find("resets ")?;
+    let cauda = low[pos + "resets ".len()..].trim_start();
+    // Só converte quando o fuso está explicitamente em UTC (evita chutar fuso local desconhecido).
+    let fim_utc = cauda.find("(utc)").or_else(|| cauda.find(" utc"))?;
+    let trecho = cauda[..fim_utc]
+        .trim()
+        .trim_end_matches(['.', ',', ';', '·', '-'])
+        .trim();
+    if trecho.is_empty() || trecho.len() > 48 {
+        return None;
+    }
+
+    let parsear_hora_ampm = |tok: &str| -> Option<(u8, u8)> {
+        let limpo = tok.trim_end_matches(['.', ',', ';']);
+        let (num, eh_pm) = if let Some(n) = limpo.strip_suffix("am") {
+            (n, false)
+        } else {
+            (limpo.strip_suffix("pm")?, true)
+        };
+        let (h_str, m_str) = match num.split_once(':') {
+            Some((h, m)) => (h, m),
+            None => (num, "0"),
+        };
+        let h12: u8 = h_str.parse().ok()?;
+        let min: u8 = m_str.parse().ok()?;
+        if !(1..=12).contains(&h12) || min >= 60 {
+            return None;
+        }
+        let h24 = match (h12, eh_pm) {
+            (12, false) => 0,
+            (12, true) => 12,
+            (h, false) => h,
+            (h, true) => h + 12,
+        };
+        Some((h24, min))
+    };
+
+    let parsear_mes = |m: &str| -> Option<time::Month> {
+        match m.trim_end_matches('.') {
+            "jan" | "january" => Some(time::Month::January),
+            "feb" | "february" => Some(time::Month::February),
+            "mar" | "march" => Some(time::Month::March),
+            "apr" | "april" => Some(time::Month::April),
+            "may" => Some(time::Month::May),
+            "jun" | "june" => Some(time::Month::June),
+            "jul" | "july" => Some(time::Month::July),
+            "aug" | "august" => Some(time::Month::August),
+            "sep" | "sept" | "september" => Some(time::Month::September),
+            "oct" | "october" => Some(time::Month::October),
+            "nov" | "november" => Some(time::Month::November),
+            "dec" | "december" => Some(time::Month::December),
+            _ => None,
+        }
+    };
+
+    let toks: Vec<&str> = trecho
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty() && *t != "at")
+        .collect();
+
+    let dt_opt = match toks.as_slice() {
+        // Ex.: "5pm" ou "5:30am"
+        [hora_tok] => {
+            let (h, m) = parsear_hora_ampm(hora_tok)?;
+            let t = time::Time::from_hms(h, m, 0).ok()?;
+            let mut dt = time::PrimitiveDateTime::new(agora.date(), t).assume_utc();
+            if dt <= agora {
+                dt += time::Duration::days(1);
+            }
+            Some(dt)
+        }
+        // Ex.: "dec", "26", "11pm"
+        [mes_tok, dia_tok, hora_tok] => {
+            let mes = parsear_mes(mes_tok)?;
+            let dia: u8 = dia_tok.parse().ok()?;
+            let (h, m) = parsear_hora_ampm(hora_tok)?;
+            let t = time::Time::from_hms(h, m, 0).ok()?;
+            let ano_atual = agora.year();
+            let mut dt = time::Date::from_calendar_date(ano_atual, mes, dia)
+                .ok()
+                .map(|d| time::PrimitiveDateTime::new(d, t).assume_utc());
+            // Virada de ano (ex.: hoje é 28 dez e o reset é 2 jan).
+            if dt.is_none_or(|d| d <= agora - time::Duration::days(1)) {
+                dt = time::Date::from_calendar_date(ano_atual + 1, mes, dia)
+                    .ok()
+                    .map(|d| time::PrimitiveDateTime::new(d, t).assume_utc());
+            }
+            dt
+        }
+        _ => None,
+    };
+
+    let dt = dt_opt?;
+    if dt <= agora || dt > agora + time::Duration::days(31) {
+        return None;
+    }
+    Some(hora_de(dt))
 }
 
 struct TurnoVivo {
@@ -5470,53 +5662,49 @@ impl Sessao {
                 .as_ref()
                 .filter(|t| !t.cancelado)
                 .map(|t| t.id.clone());
-            let suporta_mid_turn = self.ag.as_ref().is_some_and(|ag| {
-                if ag.entrada.usa_adaptador_interno() {
-                    ag.entrada.capacidades.injecao_no_turno
-                } else {
-                    ag.entrada.capacidades.injecao_no_turno
-                        || ag
-                            .entrada
-                            .fatos_medidos
-                            .get("aceita_pedido_com_turno_rodando")
-                            .and_then(toml::Value::as_bool)
-                            == Some(true)
-                }
-            });
+            let suporta_mid_turn = self
+                .ag
+                .as_ref()
+                .is_some_and(|ag| ag.modo_injecao_no_turno().is_some());
             if let Some(turno_id) = turno_ativo
                 && let Some(ag) = self.ag.as_ref()
                 && suporta_mid_turn
                 && self.perms.is_empty()
                 && item.modo.is_none()
+                && let Some(sessao_acp) = self.d.sessao_acp.as_deref().filter(|s| !s.is_empty())
             {
-                let sessao_acp = self.d.sessao_acp.clone().unwrap_or_default();
+                let sessao_acp = sessao_acp.to_owned();
                 let blocos = Self::montar_blocos_item(&item);
                 let mut meta = acp::meta_do_pedido(&item.origem);
                 if let Some(o) = meta.as_object_mut() {
                     o.insert("prioridade".into(), json!("entrar_ja"));
                 }
                 // BF-12: aguarda a confirmação nos 3 transportes antes de gravar/responder sucesso.
-                ag.enviar_injetado(&turno_id, &sessao_acp, &blocos, &meta)
-                    .await?;
-                // BF-31: mantém `situacao` dentro do conjunto fechado do contrato (`entregue_agora | na_fila`).
-                let r = json!({
-                    "situacao": "entregue_agora",
-                    "item": item.item,
-                    "turno": turno_id,
-                    "prioridade": "entrar_ja",
-                    "injetado": true,
-                });
-                let ev = self.ev(
-                    "sessao.info",
-                    json!({"entrar_ja": {"item": item.item, "turno": turno_id, "origem": item.origem}}),
-                );
-                let reg = Self::reg_resultado(chave.as_deref(), "sessao.enviar", conteudo, &r);
-                self.gravar_com(vec![ev], |t| match &reg {
-                    Some((k, rg)) => t.comando(k, rg),
-                    None => Ok(()),
-                })?;
-                self.atividade = Instant::now();
-                return Ok(r);
+                if ag
+                    .enviar_injetado(&turno_id, &sessao_acp, &blocos, &meta)
+                    .await?
+                    == ResultadoInjecao::Injetado
+                {
+                    // BF-31: mantém `situacao` dentro do conjunto fechado do contrato (`entregue_agora | na_fila`).
+                    let r = json!({
+                        "situacao": "entregue_agora",
+                        "item": item.item,
+                        "turno": turno_id,
+                        "prioridade": "entrar_ja",
+                        "injetado": true,
+                    });
+                    let ev = self.ev(
+                        "sessao.info",
+                        json!({"entrar_ja": {"item": item.item, "turno": turno_id, "origem": item.origem}}),
+                    );
+                    let reg = Self::reg_resultado(chave.as_deref(), "sessao.enviar", conteudo, &r);
+                    self.gravar_com(vec![ev], |t| match &reg {
+                        Some((k, rg)) => t.comando(k, rg),
+                        None => Ok(()),
+                    })?;
+                    self.atividade = Instant::now();
+                    return Ok(r);
+                }
             }
             fallback_entrar_ja = true;
             item.prioridade = contrato::PrioridadeEnvio::FurarFila;
@@ -5566,7 +5754,7 @@ impl Sessao {
             && self
                 .ag
                 .as_ref()
-                .is_none_or(|a| !a.entrada.capacidades.injecao_no_turno);
+                .is_none_or(|a| a.modo_injecao_no_turno().is_none());
         if emitir_aviso_fila {
             self.d.aviso_fila_emitido = true;
             evs.push(self.m.aviso(
@@ -7074,19 +7262,10 @@ impl Sessao {
             .as_ref()
             .filter(|t| !t.cancelado)
             .map(|t| t.id.clone());
-        let suporta_mid_turn = self.ag.as_ref().is_some_and(|ag| {
-            if ag.entrada.usa_adaptador_interno() {
-                ag.entrada.capacidades.injecao_no_turno
-            } else {
-                ag.entrada.capacidades.injecao_no_turno
-                    || ag
-                        .entrada
-                        .fatos_medidos
-                        .get("aceita_pedido_com_turno_rodando")
-                        .and_then(toml::Value::as_bool)
-                        == Some(true)
-            }
-        });
+        let suporta_mid_turn = self
+            .ag
+            .as_ref()
+            .is_some_and(|ag| ag.modo_injecao_no_turno().is_some());
 
         // Caso 1: turno ativo com agente que aceita injeção mid-turn (`entrar_ja`).
         if let Some(turno_id) = turno_ativo
@@ -7094,8 +7273,9 @@ impl Sessao {
             && suporta_mid_turn
             && self.perms.is_empty()
             && self.d.fila[pos].modo.is_none()
+            && let Some(sessao_acp) = self.d.sessao_acp.as_deref().filter(|s| !s.is_empty())
         {
-            let sessao_acp = self.d.sessao_acp.clone().unwrap_or_default();
+            let sessao_acp = sessao_acp.to_owned();
             let item = &self.d.fila[pos];
             let blocos = Self::montar_blocos_item(item);
             let mut meta = acp::meta_do_pedido(&item.origem);
@@ -7104,31 +7284,35 @@ impl Sessao {
             }
             let origem_item = item.origem.clone();
             // Aguarda confirmação do transporte antes de tirar da fila.
-            ag.enviar_injetado(&turno_id, &sessao_acp, &blocos, &meta)
-                .await?;
-            let item_removido = self.d.fila.remove(pos);
-            let r = json!({
-                "situacao": "entregue_agora",
-                "item": item_id,
-                "turno": turno_id,
-                "prioridade": "entrar_ja",
-                "injetado": true,
-            });
-            let ev_info = self.ev(
-                "sessao.info",
-                json!({"entrar_ja": {"item": item_id, "turno": turno_id, "origem": origem_item}}),
-            );
-            let ev_fila = self.ev_fila();
-            let reg = Self::reg_resultado(chave.as_deref(), "fila.promover", conteudo, &r);
-            if let Err(e) = self.gravar_ou_desfazer(vec![ev_info, ev_fila], |t| match &reg {
-                Some((k, rg)) => t.comando(k, rg),
-                None => Ok(()),
-            }) {
-                self.d.fila.insert(pos, item_removido);
-                return Err(e);
+            if ag
+                .enviar_injetado(&turno_id, &sessao_acp, &blocos, &meta)
+                .await?
+                == ResultadoInjecao::Injetado
+            {
+                let item_removido = self.d.fila.remove(pos);
+                let r = json!({
+                    "situacao": "entregue_agora",
+                    "item": item_id,
+                    "turno": turno_id,
+                    "prioridade": "entrar_ja",
+                    "injetado": true,
+                });
+                let ev_info = self.ev(
+                    "sessao.info",
+                    json!({"entrar_ja": {"item": item_id, "turno": turno_id, "origem": origem_item}}),
+                );
+                let ev_fila = self.ev_fila();
+                let reg = Self::reg_resultado(chave.as_deref(), "fila.promover", conteudo, &r);
+                if let Err(e) = self.gravar_ou_desfazer(vec![ev_info, ev_fila], |t| match &reg {
+                    Some((k, rg)) => t.comando(k, rg),
+                    None => Ok(()),
+                }) {
+                    self.d.fila.insert(pos, item_removido);
+                    return Err(e);
+                }
+                self.atividade = Instant::now();
+                return Ok(r);
             }
-            self.atividade = Instant::now();
-            return Ok(r);
         }
 
         // Caso 2: sessão ociosa/parada com agente vivo, sem permissão pendente nem bloqueio de disco/pareamento.
@@ -7912,6 +8096,11 @@ impl Sessao {
                 None
             };
             if let Some(c_acp) = rpc_fallback {
+                let texto_erro_volta = erro_rpc
+                    .map(|e| e.mensagem.as_str())
+                    .unwrap_or(self.texto_turno_buf.trim());
+                let volta_em =
+                    parsear_volta_reset_texto(texto_erro_volta, time::OffsetDateTime::now_utc());
                 classif = match c_acp {
                     ClassificacaoErroRpcAcp::FaltaLogin => ClassificacaoTurno::FaltaLogin,
                     ClassificacaoErroRpcAcp::LimitePlano {
@@ -7919,14 +8108,14 @@ impl Sessao {
                         ..
                     } => ClassificacaoTurno::LimiteModelo {
                         modelo: None,
-                        volta_em: None,
+                        volta_em,
                         grupo_nativo: None,
                     },
                     ClassificacaoErroRpcAcp::LimitePlano { tipo, .. } => {
                         ClassificacaoTurno::LimiteGrupo {
                             tipo,
                             janela: None,
-                            volta_em: None,
+                            volta_em,
                             modelo_do_erro: None,
                             grupo_nativo: None,
                         }
@@ -9162,6 +9351,7 @@ impl Sessao {
             ClassificacaoErroRpcAcp::LimitePlano {
                 tipo,
                 motivo_parada,
+                volta_em,
             } => {
                 let modelo_ef = self
                     .modelo_efetivo_turno
@@ -9184,6 +9374,9 @@ impl Sessao {
                     "uso_pct": 100.0,
                     "fonte": "erro_turno",
                 });
+                if let Some(ve) = volta_em {
+                    d_lim["volta_em"] = json!(ve);
+                }
                 if let Some(m_id) = modelo_ef {
                     d_lim["modelo"] = json!(m_id);
                 }
@@ -10193,6 +10386,7 @@ mod testes {
             Some(ClassificacaoErroRpcAcp::LimitePlano {
                 tipo: "limitado",
                 motivo_parada: "limite_grupo",
+                volta_em: None,
             })
         );
         assert_eq!(
@@ -10204,6 +10398,7 @@ mod testes {
             Some(ClassificacaoErroRpcAcp::LimitePlano {
                 tipo: "limitado",
                 motivo_parada: "limite_grupo",
+                volta_em: None,
             })
         );
 
@@ -10228,29 +10423,82 @@ mod testes {
         );
 
         // Erro real de limite de modelo específico (ex.: "You've hit your Fable limit... Switch to another model...").
+        let base_dez = time::PrimitiveDateTime::new(
+            time::Date::from_calendar_date(2026, time::Month::December, 22).unwrap(),
+            time::Time::from_hms(14, 0, 0).unwrap(),
+        )
+        .assume_utc();
         assert_eq!(
-            classificar_erro_rpc_acp(&ErroTurnoRpc {
-                codigo: -32603,
-                mensagem: "Internal error: You've hit your Fable limit · resets Dec 19, 11pm (UTC). Switch to another model, or manage usage credits at https://claude.ai/settings/usage, to continue.".into(),
-                dados: None,
-            }),
+            classificar_erro_rpc_acp_em(
+                &ErroTurnoRpc {
+                    codigo: -32603,
+                    mensagem: "Internal error: You've hit your Fable limit · resets Dec 26, 11pm (UTC). Switch to another model, or manage usage credits at https://claude.ai/settings/usage, to continue.".into(),
+                    dados: None,
+                },
+                base_dez,
+            ),
             Some(ClassificacaoErroRpcAcp::LimitePlano {
                 tipo: "limitado_modelo",
                 motivo_parada: "limite_modelo",
+                volta_em: Some("2026-12-26T23:00:00.000Z".into()),
             })
         );
 
-        // Limite geral de conta/plano sem modelo específico permanece "limitado" / "limite_grupo".
+        // Limite geral de conta/plano sem modelo específico permanece "limitado" / "limite_grupo" com volta_em extraído.
         assert_eq!(
-            classificar_erro_rpc_acp(&ErroTurnoRpc {
-                codigo: -32603,
-                mensagem: "You've hit your limit · resets 5pm (UTC).".into(),
-                dados: None,
-            }),
+            classificar_erro_rpc_acp_em(
+                &ErroTurnoRpc {
+                    codigo: -32603,
+                    mensagem: "You've hit your limit · resets 5pm (UTC).".into(),
+                    dados: None,
+                },
+                base_dez,
+            ),
             Some(ClassificacaoErroRpcAcp::LimitePlano {
                 tipo: "limitado",
                 motivo_parada: "limite_grupo",
+                volta_em: Some("2026-12-22T17:00:00.000Z".into()),
             })
+        );
+    }
+
+    #[test]
+    fn parsear_volta_reset_texto_extrai_data_e_hora_utc() {
+        let base = time::PrimitiveDateTime::new(
+            time::Date::from_calendar_date(2026, time::Month::December, 22).unwrap(),
+            time::Time::from_hms(14, 0, 0).unwrap(),
+        )
+        .assume_utc();
+
+        assert_eq!(
+            parsear_volta_reset_texto(
+                "Internal error: You've hit your Fable limit · resets Dec 26, 11pm (UTC). Switch to another model.",
+                base,
+            ),
+            Some("2026-12-26T23:00:00.000Z".into())
+        );
+        assert_eq!(
+            parsear_volta_reset_texto("resets Dec 26, 9am (UTC)", base),
+            Some("2026-12-26T09:00:00.000Z".into())
+        );
+        // Virada de ano (22 dez -> 2 jan do ano seguinte)
+        assert_eq!(
+            parsear_volta_reset_texto("resets Jan 2, 3:30pm (UTC)", base),
+            Some("2027-01-02T15:30:00.000Z".into())
+        );
+        // Só horário no mesmo dia vs dia seguinte
+        assert_eq!(
+            parsear_volta_reset_texto("You've hit your limit · resets 5pm (UTC).", base),
+            Some("2026-12-22T17:00:00.000Z".into())
+        );
+        assert_eq!(
+            parsear_volta_reset_texto("You've hit your limit · resets 9am (UTC).", base),
+            Some("2026-12-23T09:00:00.000Z".into())
+        );
+        // Sem fuso UTC explícito não chuta
+        assert_eq!(
+            parsear_volta_reset_texto("You've hit your limit · resets Dec 26, 11pm.", base),
+            None
         );
     }
 
@@ -11015,6 +11263,201 @@ mod testes {
         assert_eq!(s.d.fila.len(), 1);
         assert_eq!(s.d.fila[0].item, "i-a");
         let _rx_cli = h_start.await.unwrap();
+
+        drop(s);
+        drop(m);
+        let _ = std::fs::remove_dir_all(raiz);
+    }
+
+    #[tokio::test]
+    async fn fila_promover_usa_steering_trata_prompt_required_e_ignora_fato_m21() {
+        let (raiz, m) = motor_de_teste("fila-promover-steering");
+        let mut s = sessao_de_teste(m.clone());
+        let (mut ag, mut rx_cli, pendentes) = agente_anfitriao_teste(&m);
+        ag.entrada.capacidades.injecao_no_turno = false;
+        ag.entrada.fatos_medidos.insert(
+            "aceita_pedido_com_turno_rodando".into(),
+            toml::Value::Boolean(true),
+        );
+        s.ag = Some(ag);
+        s.d.sessao_acp = Some("acp-st".into());
+        s.d.estado = "rodando".into();
+        s.d.turno = Some("t-ativo".into());
+        s.turno = Some(TurnoVivo {
+            id: "t-ativo".into(),
+            resposta: None,
+            pedidos: 0,
+            aviso_teto: false,
+            cancelado: false,
+            parar: Vec::new(),
+        });
+        let mk_item = |id: &str, txt: &str| ItemFila {
+            item: id.into(),
+            texto: txt.into(),
+            anexos: json!([]),
+            origem: "pessoa".into(),
+            criado_em: hora_agora(),
+            modo: None,
+            prioridade: contrato::PrioridadeEnvio::Normal,
+        };
+
+        // 1. Apenas `fatos_medidos.aceita_pedido_com_turno_rodando = true` (sem steering nem
+        // `capacidades.injecao_no_turno`): NÃO pode disparar `session/prompt` concorrente —
+        // cai limpo em `furar_fila` sem travar nem falhar com 502.
+        s.d.fila = vec![mk_item("i-1", "primeiro"), mk_item("i-2", "segundo")];
+        let (tx_m21, rx_m21) = oneshot::channel();
+        let _ = s
+            .tratar_msg(Msg::FilaPromover {
+                dados: json!({"item": "i-2"}),
+                chave: None,
+                r: tx_m21,
+            })
+            .await;
+        let r_m21 = rx_m21.await.unwrap().unwrap();
+        assert_eq!(r_m21["situacao"], "na_fila");
+        assert_eq!(r_m21["posicao"], 1);
+        assert_eq!(r_m21["prioridade"], "furar_fila");
+        assert_eq!(r_m21["fallback_de"], "entrar_ja");
+        assert!(
+            rx_cli.try_recv().is_err(),
+            "fato M-21 sem steering não pode mandar RPC concorrente ao anfitrião"
+        );
+        assert_eq!(s.d.fila[0].item, "i-2");
+
+        // 2. Com `_meta.steering.supported = true` no `initialize`: envia `_session/steering`
+        // via RPC (com `idleBehavior = "promptRequired"`) e remove item ao receber `injected`.
+        if let Some(ag) = s.ag.as_mut() {
+            ag.anuncio.resultado = json!({
+                "protocolVersion": 1,
+                "_meta": {"steering": {"supported": true}}
+            });
+        }
+        s.d.fila = vec![mk_item("i-1", "primeiro"), mk_item("i-2", "urgente")];
+        let p_inj = pendentes.clone();
+        let h_inj = tokio::spawn(async move {
+            let txt = rx_cli.recv().await.unwrap();
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            assert_eq!(v["tipo"], "rpc");
+            assert_eq!(v["metodo"], acp::METODO_STEERING);
+            assert_eq!(v["params"]["sessionId"], "acp-st");
+            assert_eq!(
+                v["params"]["_meta"]["steering"]["idleBehavior"],
+                "promptRequired"
+            );
+            let req_id = v["req_id"].as_u64().unwrap();
+            let tx = p_inj.lock().unwrap().remove(&req_id).unwrap();
+            let _ = tx.send(Ok(json!({"outcome": "injected"})));
+            rx_cli
+        });
+        let (tx_inj, rx_inj) = oneshot::channel();
+        let _ = s
+            .tratar_msg(Msg::FilaPromover {
+                dados: json!({"item": "i-2"}),
+                chave: None,
+                r: tx_inj,
+            })
+            .await;
+        let r_inj = rx_inj.await.unwrap().unwrap();
+        assert_eq!(r_inj["situacao"], "entregue_agora");
+        assert_eq!(r_inj["item"], "i-2");
+        assert_eq!(r_inj["turno"], "t-ativo");
+        assert_eq!(r_inj["prioridade"], "entrar_ja");
+        assert_eq!(r_inj["injetado"], true);
+        assert_eq!(s.d.fila.len(), 1);
+        assert_eq!(s.d.fila[0].item, "i-1");
+        let mut rx_cli = h_inj.await.unwrap();
+
+        // 3. Corrida de fim de turno: `_session/steering` devolve `outcome: "promptRequired"` ->
+        // fallback limpo para `furar_fila`, sem erro 502 nem perda/duplicação do item.
+        s.d.fila = vec![mk_item("i-a", "a"), mk_item("i-b", "b")];
+        let p_pr = pendentes.clone();
+        let h_pr = tokio::spawn(async move {
+            let txt = rx_cli.recv().await.unwrap();
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            assert_eq!(v["metodo"], acp::METODO_STEERING);
+            let req_id = v["req_id"].as_u64().unwrap();
+            let tx = p_pr.lock().unwrap().remove(&req_id).unwrap();
+            let _ = tx.send(Ok(json!({
+                "outcome": "promptRequired",
+                "reason": "noRunningTurn"
+            })));
+            rx_cli
+        });
+        let (tx_pr, rx_pr) = oneshot::channel();
+        let _ = s
+            .tratar_msg(Msg::FilaPromover {
+                dados: json!({"item": "i-b"}),
+                chave: None,
+                r: tx_pr,
+            })
+            .await;
+        let r_pr = rx_pr.await.unwrap().unwrap();
+        assert_eq!(r_pr["situacao"], "na_fila");
+        assert_eq!(r_pr["item"], "i-b");
+        assert_eq!(r_pr["posicao"], 1);
+        assert_eq!(r_pr["prioridade"], "furar_fila");
+        assert_eq!(r_pr["fallback_de"], "entrar_ja");
+        assert_eq!(s.d.fila.len(), 2);
+        assert_eq!(s.d.fila[0].item, "i-b");
+        let mut rx_cli = h_pr.await.unwrap();
+
+        // 4. `-32601` (método desconhecido) em `_session/steering` -> fallback limpo para `furar_fila`.
+        let p_nf = pendentes.clone();
+        let h_nf = tokio::spawn(async move {
+            let txt = rx_cli.recv().await.unwrap();
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            let req_id = v["req_id"].as_u64().unwrap();
+            let tx = p_nf.lock().unwrap().remove(&req_id).unwrap();
+            let _ = tx.send(Err(acp::ErroRpc {
+                codigo: -32601,
+                mensagem: "Method not found".into(),
+            }));
+            rx_cli
+        });
+        let (tx_nf, rx_nf) = oneshot::channel();
+        let _ = s
+            .tratar_msg(Msg::FilaPromover {
+                dados: json!({"item": "i-a"}),
+                chave: None,
+                r: tx_nf,
+            })
+            .await;
+        let r_nf = rx_nf.await.unwrap().unwrap();
+        assert_eq!(r_nf["situacao"], "na_fila");
+        assert_eq!(r_nf["item"], "i-a");
+        assert_eq!(r_nf["posicao"], 1);
+        assert_eq!(r_nf["fallback_de"], "entrar_ja");
+        assert_eq!(s.d.fila[0].item, "i-a");
+        let mut rx_cli = h_nf.await.unwrap();
+
+        // 5. `sessao.enviar` com `prioridade: "entrar_ja"` quando `_session/steering` devolve
+        // `outcome: "promptRequired"` -> fallback limpo para `furar_fila`, sem erro.
+        let p_env = pendentes.clone();
+        let h_env = tokio::spawn(async move {
+            let txt = rx_cli.recv().await.unwrap();
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            assert_eq!(v["metodo"], acp::METODO_STEERING);
+            let req_id = v["req_id"].as_u64().unwrap();
+            let tx = p_env.lock().unwrap().remove(&req_id).unwrap();
+            let _ = tx.send(Ok(json!({
+                "outcome": "promptRequired",
+                "reason": "noRunningTurn"
+            })));
+            rx_cli
+        });
+        let (tx_env, rx_env) = oneshot::channel();
+        let _ = s
+            .tratar_msg(Msg::Enviar {
+                dados: json!({"texto": "envio-corrida", "origem": "pessoa", "prioridade": "entrar_ja"}),
+                chave: None,
+                r: tx_env,
+            })
+            .await;
+        let r_env = rx_env.await.unwrap().unwrap();
+        assert_eq!(r_env["situacao"], "na_fila");
+        assert_eq!(r_env["prioridade"], "furar_fila");
+        assert_eq!(r_env["fallback_de"], "entrar_ja");
+        let _rx_cli = h_env.await.unwrap();
 
         drop(s);
         drop(m);

@@ -1296,19 +1296,84 @@ async fn despachar_comando(
     {
         return Err(ErroApi::nao_encontrado("Conversa não encontrada."));
     }
-    let r = q
-        .nucleo
-        .chrome
-        .chamar_acao(
-            &q.pessoa_agenda(),
-            acao,
-            parametros,
-            sessao.as_deref(),
-            c.conversa_id,
-            (!contexto.is_empty()).then_some(contexto),
-        )
-        .await
-        .map_err(er)?;
+    let r = if acao == "preencher_cofre" {
+        let obj = parametros
+            .as_object()
+            .ok_or_else(|| campo_invalido("parametros deve ser um objeto."))?;
+        if obj.contains_key("valor_cofre") || obj.contains_key("valor") || obj.contains_key("senha")
+        {
+            return Err(campo_invalido(
+                "Não informe a senha diretamente: informe apenas o nome da chave em \"chave\".",
+            ));
+        }
+        let chave_nome = obj
+            .get("chave")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| campo_invalido("Informe \"chave\" para preencher_cofre."))?;
+        let origem_hint = obj
+            .get("origem")
+            .or_else(|| obj.get("url"))
+            .and_then(Value::as_str);
+        let seletor = obj
+            .get("seletor")
+            .or_else(|| obj.get("selector"))
+            .and_then(Value::as_str);
+        let tab_id = obj
+            .get("tabId")
+            .or_else(|| obj.get("tab_id"))
+            .and_then(Value::as_i64);
+        let enviar = obj.get("enviar").and_then(Value::as_bool).unwrap_or(false);
+        let pessoa_con = nucleo_conectores::conectores::PessoaConector {
+            email: q.email().to_owned(),
+            nome: q.pessoa().to_owned(),
+            via: "tela".to_owned(),
+        };
+        let conv_con = nucleo_conectores::conectores::ConversaConector {
+            id: c.conversa_id.unwrap_or(0),
+            email: q.email().to_owned(),
+            funcionario_id: None,
+            agente: "tela".to_owned(),
+            sessao: None,
+            cwd: String::new(),
+        };
+        let (nome_ok, valor_sec, alvos) = q
+            .nucleo
+            .conectores
+            .abrir_senha_para_navegador(&pessoa_con, &conv_con, chave_nome, origem_hint)
+            .await
+            .map_err(er)?;
+        q.nucleo
+            .chrome
+            .chamar_preencher_cofre(
+                &q.pessoa_agenda(),
+                sessao.as_deref(),
+                c.conversa_id,
+                (!contexto.is_empty()).then_some(contexto),
+                &nome_ok,
+                valor_sec,
+                alvos,
+                seletor,
+                tab_id,
+                enviar,
+            )
+            .await
+            .map_err(er)?
+    } else {
+        q.nucleo
+            .chrome
+            .chamar_acao(
+                &q.pessoa_agenda(),
+                acao,
+                parametros,
+                sessao.as_deref(),
+                c.conversa_id,
+                (!contexto.is_empty()).then_some(contexto),
+            )
+            .await
+            .map_err(er)?
+    };
     let externo = ACOES_COM_DADO_EXTERNO.contains(&acao);
     let mut v = json!({
         "ok": r.ok,

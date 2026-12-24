@@ -7,9 +7,10 @@
 use nucleo_arquivos_eventos::c5::PapelConta;
 use nucleo_arquivos_eventos::c5::arquivos_e_previas::ContextoAutorizacaoC5;
 use nucleo_arquivos_eventos::c5::repositorio::{
-    AQuemConcessao, EscopoChaveC5, ModeloItemCofre, PedidoConcessaoCofre, PedidoSalvarChave,
-    RepositorioC5, SaidaItemCofre, TipoItemCofre, UsoItemCofre, UsuarioItemCofre,
-    normalizar_alvo_cofre, origem_de_url_cofre,
+    AQuemConcessao, EscopoChaveC5, EscopoCofreC5, ModeloItemCofre, PedidoConcessaoCofre,
+    PedidoCriarCofre, PedidoSalvarChave, ProvedorCofre, RepositorioC5, SaidaItemCofre,
+    TipoItemCofre, TipoValorChave, UsoItemCofre, UsuarioItemCofre, normalizar_alvo_cofre,
+    origem_de_url_cofre,
 };
 use nucleo_fundacao::cofre::Cofre;
 use nucleo_fundacao::esquema::abrir_conjunto_bancos;
@@ -612,4 +613,301 @@ async fn login_cli_admin_abre_chave_time_sem_concessao_mas_nao_pessoal_de_tercei
         )
         .await;
     assert_eq!(r_pessoal.unwrap_err().codigo, "chave.nao_encontrada");
+}
+
+#[derive(Debug)]
+struct FakeProtonResolvedor {
+    segredo: String,
+}
+
+impl nucleo_arquivos_eventos::c5::cofre_externo::ResolvedorCofreExterno for FakeProtonResolvedor {
+    fn testar_proton<'a>(
+        &'a self,
+        credencial: &'a str,
+        cofres_visiveis: &'a [String],
+    ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<
+        'a,
+        nucleo_arquivos_eventos::c5::cofre_externo::ResultadoTesteProton,
+    > {
+        Box::pin(async move {
+            assert!(credencial.starts_with("pst_"));
+            let cofres = vec![
+                nucleo_arquivos_eventos::c5::cofre_externo::CofreProtonResumo {
+                    share_id: "shr_agentes".to_owned(),
+                    nome: "Agentes".to_owned(),
+                },
+            ];
+            let ok = cofres_visiveis.is_empty()
+                || cofres_visiveis
+                    .iter()
+                    .any(|v| v.eq_ignore_ascii_case("Agentes"));
+            Ok(
+                nucleo_arquivos_eventos::c5::cofre_externo::ResultadoTesteProton {
+                    ok,
+                    cli_encontrado: true,
+                    cli_versao: Some("Proton Pass CLI 2.8.2".to_owned()),
+                    cofres,
+                    detalhe: "Proton Pass fake ok".to_owned(),
+                },
+            )
+        })
+    }
+
+    fn listar_itens_proton<'a>(
+        &'a self,
+        _credencial: &'a str,
+        _cofres_visiveis: &'a [String],
+    ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<
+        'a,
+        Vec<nucleo_arquivos_eventos::c5::cofre_externo::ItemProtonResumo>,
+    > {
+        Box::pin(async move {
+            Ok(vec![
+                nucleo_arquivos_eventos::c5::cofre_externo::ItemProtonResumo {
+                    item_id: "itm_ig".to_owned(),
+                    share_id: "shr_agentes".to_owned(),
+                    cofre: "Agentes".to_owned(),
+                    titulo: "Instagram @notas.dev".to_owned(),
+                    tipo: "login".to_owned(),
+                    urls: vec!["https://www.instagram.com".to_owned()],
+                    campos: vec!["password".to_owned(), "username".to_owned()],
+                },
+            ])
+        })
+    }
+
+    fn resolver_referencia_proton<'a>(
+        &'a self,
+        credencial: &'a str,
+        cofres_visiveis: &'a [String],
+        referencia: &'a nucleo_arquivos_eventos::c5::cofre_externo::ReferenciaProtonPass,
+    ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<
+        'a,
+        zeroize::Zeroizing<String>,
+    > {
+        Box::pin(async move {
+            assert!(credencial.starts_with("pst_"));
+            if !nucleo_arquivos_eventos::c5::cofre_externo::cofre_visivel_permitido(
+                cofres_visiveis,
+                &referencia.cofre,
+            ) {
+                return Err(nucleo_arquivos_eventos::c5::ErroC5::proibido(
+                    "chave.cofre_externo_fora_escopo",
+                    "Cofre fora dos cofres_visiveis.",
+                ));
+            }
+            Ok(zeroize::Zeroizing::new(format!(
+                "{}:{}",
+                self.segredo, referencia.campo
+            )))
+        })
+    }
+}
+
+#[tokio::test]
+async fn proton_pass_f14_resolve_referencia_externa_e_preencher_senha_navegador() {
+    let a = amb().await;
+    let segredo_proton = "SENHA_REAL_DO_PROTON_PASS_998877";
+    let repo = a.repo.clone().com_resolvedor_externo(std::sync::Arc::new(
+        FakeProtonResolvedor {
+            segredo: segredo_proton.to_owned(),
+        },
+    ));
+
+    let pat = "pst_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa::chave-secreta";
+    let cofre_proton = repo
+        .criar_cofre(
+            &ContextoAutorizacaoC5::admin_valido(true),
+            "ana",
+            true,
+            &a.cofre,
+            &PedidoCriarCofre {
+                nome: "Proton Agentes".to_owned(),
+                provedor: ProvedorCofre::ProtonPass,
+                escopo: EscopoCofreC5::Pessoal,
+                prioridade: 50,
+                credencial: Some(pat.to_owned()),
+                cofres_visiveis: vec!["Agentes".to_owned()],
+                lista_acesso: Vec::new(),
+            },
+            Some(true),
+            AGORA,
+        )
+        .await
+        .unwrap();
+
+    // 1) Teste real e listagem de metadados do Proton Pass funcionam.
+    let teste = repo
+        .testar_cofre_proton(&a.cofre, &cofre_proton.id)
+        .await
+        .unwrap();
+    assert!(teste.ok);
+    assert_eq!(teste.cofres.len(), 1);
+    let itens = repo
+        .listar_itens_cofre_proton(&a.cofre, &cofre_proton.id)
+        .await
+        .unwrap();
+    assert_eq!(itens.len(), 1);
+    assert_eq!(itens[0].titulo, "Instagram @notas.dev");
+
+    // 2) Salvar referência malformada em cofre proton_pass falha com chave.referencia_invalida.
+    let err_uri = repo
+        .salvar_chave_cofre(
+            &ContextoAutorizacaoC5::admin_valido(true),
+            "ana",
+            true,
+            &a.cofre,
+            &PedidoSalvarChave {
+                nome: "IG_BAD".to_owned(),
+                escopo: EscopoChaveC5::Pessoal,
+                dono_ou_app_id: Some("ana".to_owned()),
+                cofre_id: cofre_proton.id.clone(),
+                valor: "nao-e-pass-uri".to_owned(),
+                servico: "instagram".to_owned(),
+                finalidade: "login".to_owned(),
+                expira_em: None,
+            },
+            AGORA,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_uri.codigo, "chave.referencia_invalida");
+
+    // 3) Salvar referência válida pass:// grava tipo_valor=referencia_externa e sufixo seguro.
+    let ch_ig = repo
+        .salvar_chave_cofre(
+            &ContextoAutorizacaoC5::admin_valido(true),
+            "ana",
+            true,
+            &a.cofre,
+            &PedidoSalvarChave {
+                nome: "INSTAGRAM_NOTAS_DEV".to_owned(),
+                escopo: EscopoChaveC5::Pessoal,
+                dono_ou_app_id: Some("ana".to_owned()),
+                cofre_id: cofre_proton.id.clone(),
+                valor: "pass://Agentes/Instagram @notas.dev/password".to_owned(),
+                servico: "instagram".to_owned(),
+                finalidade: "Login Muse".to_owned(),
+                expira_em: None,
+            },
+            AGORA,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ch_ig.tipo_valor, TipoValorChave::ReferenciaExterna);
+    assert_eq!(ch_ig.sufixo_mascarado, "pass://…/password");
+
+    // Configura como tipo = senha com alvos permitidos (Instagram e Muse).
+    repo.definir_modelo_item(
+        "ana",
+        PapelConta::Usuario,
+        &ch_ig.id,
+        &ModeloItemCofre {
+            tipo: TipoItemCofre::Senha,
+            uso: UsoItemCofre::Intermediado,
+            alvos: vec![
+                "https://www.instagram.com".to_owned(),
+                "https://muse.ai".to_owned(),
+            ],
+            area_id: None,
+        },
+        AGORA,
+    )
+    .await
+    .unwrap();
+
+    // 4) listar_itens_para_agente devolve apenas metadados (zero segredos).
+    let listados = repo
+        .listar_itens_para_agente(&usuario("ana", Some(30), "trabalho"), AGORA)
+        .await
+        .unwrap();
+    assert!(listados.iter().any(|i| i.nome == "INSTAGRAM_NOTAS_DEV"));
+
+    // 5) abrir_senha_para_navegador resolve ao vivo do Proton Pass para origem permitida...
+    let aberto = repo
+        .abrir_senha_para_navegador(
+            &a.cofre,
+            &usuario("ana", Some(30), "trabalho"),
+            "INSTAGRAM_NOTAS_DEV",
+            Some("https://muse.ai/chat/123"),
+            AGORA,
+        )
+        .await
+        .unwrap();
+    assert_eq!(aberto.valor.as_str(), format!("{segredo_proton}:password"));
+
+    // ...e nega para origem fora dos alvos!
+    let neg_origem = repo
+        .abrir_senha_para_navegador(
+            &a.cofre,
+            &usuario("ana", Some(30), "trabalho"),
+            "INSTAGRAM_NOTAS_DEV",
+            Some("https://evil.example/phish"),
+            AGORA,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(neg_origem.codigo, "chave.alvo_nao_permitido");
+
+    // 6) Referência para cofre fora de cofres_visiveis é recusada (chave.cofre_externo_fora_escopo).
+    let ch_fora = repo
+        .salvar_chave_cofre(
+            &ContextoAutorizacaoC5::admin_valido(true),
+            "ana",
+            true,
+            &a.cofre,
+            &PedidoSalvarChave {
+                nome: "API_PROIBIDA".to_owned(),
+                escopo: EscopoChaveC5::Pessoal,
+                dono_ou_app_id: Some("ana".to_owned()),
+                cofre_id: cofre_proton.id.clone(),
+                valor: "pass://OutroCofre/Stripe/token".to_owned(),
+                servico: "stripe".to_owned(),
+                finalidade: "teste".to_owned(),
+                expira_em: None,
+            },
+            AGORA,
+        )
+        .await
+        .unwrap();
+    repo.definir_modelo_item(
+        "ana",
+        PapelConta::Usuario,
+        &ch_fora.id,
+        &ModeloItemCofre {
+            tipo: TipoItemCofre::Api,
+            uso: UsoItemCofre::Intermediado,
+            alvos: vec!["https://api.stripe.com".to_owned()],
+            area_id: None,
+        },
+        AGORA,
+    )
+    .await
+    .unwrap();
+    let neg_cofre = repo
+        .abrir_item_para_saida(
+            &a.cofre,
+            &usuario("ana", Some(30), "trabalho"),
+            "API_PROIBIDA",
+            &SaidaItemCofre::Intermediado {
+                url: "https://api.stripe.com/v1/charges".to_owned(),
+            },
+            AGORA,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(neg_cofre.codigo, "chave.cofre_externo_fora_escopo");
+
+    // 7) Auditoria registrou usar_navegador e nunca gravou o segredo.
+    let ev = repo.pool_eventos().clone();
+    let (n_nav, vazou): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(instr(detalhes_json || alvo || motivo, ?1) > 0), 0) \
+           FROM auditoria_c5 WHERE categoria = 'chave' AND acao = 'usar_navegador'",
+    )
+    .bind(segredo_proton)
+    .fetch_one(&ev)
+    .await
+    .unwrap();
+    assert_eq!(n_nav, 2);
+    assert_eq!(vazou, 0);
 }

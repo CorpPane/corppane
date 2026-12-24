@@ -164,6 +164,11 @@ export function criarSimuladoServidoresN3({ servidores = {}, s24Nivel3 = true, r
     const bruto = init.body === undefined ? '' : String(init.body);
     chamadas.push({ metodo, caminho: u.pathname, query: u.search, cab, corpo: bruto });
 
+    if (metodo !== 'GET' && metodo !== 'HEAD') {
+      if (cab['x-nucleo-acao'] === undefined) return erro(403, 'acesso.cabecalho_acao_obrigatorio');
+      if (cab['x-nucleo-acao'] !== '1') return erro(403, 'acesso.cabecalho_acao_invalido');
+    }
+
     if (metodo === 'POST' && u.pathname === '/api/v1/auth/nivel3/desafios') {
       return emitirDesafio(bruto ? JSON.parse(bruto) : {});
     }

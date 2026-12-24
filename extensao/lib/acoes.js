@@ -62,6 +62,7 @@ export const ACOES_CHROME = Object.freeze([
   'clicar',
   'digitar',
   'preencher',
+  'preencher_cofre',
   'selecionar',
   'tecla',
   'rolar',
@@ -84,6 +85,7 @@ export const ACOES_MUTAVEIS = new Set([
   'clicar',
   'digitar',
   'preencher',
+  'preencher_cofre',
   'selecionar',
   'tecla',
   'rolar',
@@ -98,6 +100,7 @@ export const ACOES_ESCRITA_MENSAGEIRO = new Set([
   'clicar',
   'digitar',
   'preencher',
+  'preencher_cofre',
   'selecionar',
   'tecla',
   'transferir_arquivo',
@@ -258,6 +261,83 @@ function fnLocalizarAlvo(seletor, textoAlvo, x, y) {
     caixa: { x: cx, y: cy, width: Math.round(r.width), height: Math.round(r.height) },
     focavel: ehCampo || typeof el.focus === 'function',
     ehCampo,
+  };
+}
+
+function extrairOrigemHttps(url) {
+  try {
+    const u = new URL(String(url || ''));
+    if (u.protocol !== 'https:') return '';
+    return u.origin.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+function normalizarListaOrigensCofre(lista) {
+  if (!Array.isArray(lista)) return [];
+  const out = [];
+  for (const item of lista) {
+    const orig = extrairOrigemHttps(item);
+    if (orig && !out.includes(orig)) out.push(orig);
+  }
+  return out;
+}
+
+function fnFocarCampoSenhaCofre(seletor) {
+  const idCss = '__orq_destaque_css';
+  if (!document.getElementById(idCss)) {
+    const st = document.createElement('style');
+    st.id = idCss;
+    st.textContent = '[data-orq-destaque="1"]{outline:2px solid #7c3aed !important;outline-offset:2px !important;}';
+    (document.head || document.documentElement).append(st);
+  }
+  const visivel = (el) => {
+    if (!el || el.disabled || el.readOnly) return false;
+    const r = el.getBoundingClientRect?.();
+    return Boolean(r && r.width > 0 && r.height > 0);
+  };
+  let el = null;
+  if (seletor) {
+    el = document.querySelector(seletor);
+  } else {
+    const ativo = document.activeElement;
+    if (
+      ativo &&
+      ativo !== document.body &&
+      (String(ativo.tagName || '').toLowerCase() === 'input' || ativo.isContentEditable) &&
+      visivel(ativo)
+    ) {
+      el = ativo;
+    } else {
+      const senhas = Array.from(document.querySelectorAll('input[type="password"]'));
+      el = senhas.find(visivel) || senhas[0] || null;
+    }
+  }
+  if (!el || el === document.body) {
+    return {
+      ok: false,
+      erro: seletor
+        ? `Campo de senha não encontrado: ${seletor}`
+        : 'Nenhum campo input[type="password"] visível encontrado na aba (informe seletor ou foque o campo).',
+    };
+  }
+  const selMuseBloq =
+    '[data-testid="hatch-inline-approval-card"], [data-testid="approval-panel-header"], [data-testid="hatch-approval-request-preview"], [data-hatch-approval-primary-action], [data-pel-impression="status_pending_approvals_impression"], [data-pel-impression="status_collapsed_approval_impression"], [data-pel-click="status_approval_expand_click"]';
+  if (typeof el.closest === 'function' && el.closest(selMuseBloq)) {
+    return { ok: false, erro: 'Cartão de aprovação da Meta Muse AI só pode ser acionado pela ação muse.' };
+  }
+  el.setAttribute('data-orq-destaque', '1');
+  if (typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  }
+  if (typeof el.focus === 'function') el.focus();
+  const r = el.getBoundingClientRect?.() || { left: 0, top: 0, width: 0, height: 0 };
+  return {
+    ok: true,
+    tag: String(el.tagName || '').toLowerCase(),
+    tipo: String(el.getAttribute?.('type') || '').toLowerCase(),
+    caixa: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) },
   };
 }
 
@@ -1828,6 +1908,7 @@ export function criarExecutorAcoes({
         'clicar',
         'digitar',
         'preencher',
+        'preencher_cofre',
         'selecionar',
         'tecla',
         'rolar',
@@ -2261,6 +2342,90 @@ export function criarExecutorAcoes({
           const res = await executarNaPagina(aba.id, fnDigitarOuPreencher, [campos, true, enviar]);
           if (!res?.ok) throw new Error(res?.erro || 'Não foi possível preencher os campos.');
           return { ok: true, dados: { tab_id: aba.id, via: 'dom', confiavel: false, preenchidos: res.preenchidos } };
+        }
+
+        case 'preencher_cofre': {
+          const valorSegredo = typeof params.valor_cofre === 'string' ? params.valor_cofre : '';
+          const nomeChave = String(params.chave || '').trim();
+          const origensPermitidas = normalizarListaOrigensCofre(params.origens_permitidas);
+          if (!valorSegredo) {
+            throw new Error('Segredo do cofre ausente para preenchimento seguro.');
+          }
+          if (origensPermitidas.length === 0) {
+            throw new Error('preencher_cofre exige origens_permitidas https:// válidas.');
+          }
+          let aba = await resolverAbaAlvo(params, cfg, true);
+          const origemAntes = extrairOrigemHttps(aba?.url || '');
+          if (!origemAntes || !origensPermitidas.includes(origemAntes)) {
+            throw new Error(
+              `Origem da aba (${origemAntes || 'não-https'}) não está autorizada nos alvos da chave ${nomeChave || 'do cofre'}.`,
+            );
+          }
+          garantirNaoAlvoAprovacaoMuseParams(aba, params);
+          aba = await exigirAprovacaoERevalidar('preencher_cofre', aba);
+          // Reconfere origem da aba viva após aprovação para eliminar TOCTOU por navegação.
+          const origemDepois = extrairOrigemHttps(aba?.url || '');
+          if (!origemDepois || !origensPermitidas.includes(origemDepois)) {
+            throw new Error(
+              `A aba mudou para origem não autorizada (${origemDepois || 'não-https'}); preenchimento cancelado.`,
+            );
+          }
+          garantirNaoAlvoAprovacaoMuseParams(aba, params);
+          await garantirGrupoRoxo(aba.id);
+          if (notificarOverlay) {
+            await notificarOverlay(aba.id, {
+              estado: 'executando',
+              acao: 'preencher_cofre',
+              contexto: contexto || `Preencher senha (${nomeChave || 'cofre'})`,
+            });
+          }
+          const seletor = String(params.seletor ?? params.selector ?? '').trim();
+          const enviar = Boolean(params.enviar);
+          const usarReal = params.real !== false && cfg.usar_debugger && Boolean(chromeApi?.debugger?.sendCommand);
+          if (usarReal && (await anexarDebugger(aba.id, cfg))) {
+            const foco = await executarNaPagina(aba.id, fnFocarCampoSenhaCofre, [seletor]);
+            if (foco?.ok) {
+              if (foco.caixa && typeof foco.caixa.x === 'number' && typeof foco.caixa.y === 'number') {
+                await despacharMouseCdp(aba.id, { x: foco.caixa.x, y: foco.caixa.y, cliques: 1 });
+              }
+              await digitarTextoCdpNaAba(aba.id, valorSegredo, { limpar: true, enviar });
+              return {
+                ok: true,
+                dados: {
+                  tab_id: aba.id,
+                  chave: nomeChave,
+                  origem: origemDepois,
+                  preenchido: true,
+                  via: 'cdp',
+                  confiavel: true,
+                },
+              };
+            }
+            if (foco && !foco.ok) {
+              throw new Error(foco.erro || 'Campo de senha não encontrado.');
+            }
+          }
+          const focoDom = await executarNaPagina(aba.id, fnFocarCampoSenhaCofre, [seletor]);
+          if (!focoDom?.ok) {
+            throw new Error(focoDom?.erro || 'Campo de senha não encontrado.');
+          }
+          const res = await executarNaPagina(aba.id, fnDigitarOuPreencher, [
+            [{ seletor: seletor || 'input[type="password"]', valor: valorSegredo }],
+            true,
+            enviar,
+          ]);
+          if (!res?.ok) throw new Error(res?.erro || 'Não foi possível preencher o campo de senha.');
+          return {
+            ok: true,
+            dados: {
+              tab_id: aba.id,
+              chave: nomeChave,
+              origem: origemDepois,
+              preenchido: true,
+              via: 'dom',
+              confiavel: false,
+            },
+          };
         }
 
         case 'selecionar': {

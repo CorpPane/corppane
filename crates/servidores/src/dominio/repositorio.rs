@@ -1550,9 +1550,9 @@ impl RepositorioServidoresSsh {
     ) -> Result<PedidoS24Ssh, Recusa> {
         validar_id_prefixado(&input.pedido_id, "sp24_", 10)?;
         if input.ttl_s <= 0 || input.ttl_s > MAX_TTL_PEDIDO_S24_S {
-            return Err(Recusa::entrada_invalida(
-                "ttl_s do pedido S-24 deve estar em 1..=600 segundos",
-            ));
+            return Err(Recusa::entrada_invalida(format!(
+                "ttl_s do pedido S-24 deve estar em 1..={MAX_TTL_PEDIDO_S24_S} segundos"
+            )));
         }
         if !eh_hex_64(&input.resumo_hmac) {
             return Err(Recusa::entrada_invalida(
@@ -1840,6 +1840,382 @@ impl RepositorioServidoresSsh {
             Ok(DesfechoRespostaS24::Aprovado(atualizado))
         } else {
             Ok(DesfechoRespostaS24::Negado(atualizado))
+        }
+    }
+
+    /// Revalida conta ativa, escopo completo, interseção mínima de permissão e estado do servidor
+    /// dentro da mesma transação `BEGIN IMMEDIATE` (Achado #6 / `C13-27.3`).
+    async fn revalidar_aprovacao_s24_em_conn(
+        conn: &mut sqlx::SqliteConnection,
+        pedido: &PedidoS24Ssh,
+        respondente: &str,
+    ) -> Result<(), Recusa> {
+        let row_conta = sqlx::query(
+            "SELECT papel, escopo_acesso, estado FROM auth_contas WHERE pessoa = ?1",
+        )
+        .bind(respondente)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(mapear_erro_sql)?;
+        let Some(rc) = row_conta else {
+            return Err(Recusa::proibido("servidor.sem_permissao"));
+        };
+        let estado_conta = col_string(&rc, "estado")?;
+        if estado_conta != "ativa" {
+            return Err(Recusa::proibido("servidor.sem_permissao"));
+        }
+        let papel = match col_string(&rc, "papel")?.as_str() {
+            "administrador" => PapelConta::Administrador,
+            "usuario" => PapelConta::Usuario,
+            _ => return Err(Recusa::proibido("servidor.sem_permissao")),
+        };
+        let escopo = match col_string(&rc, "escopo_acesso")?.as_str() {
+            "completo" => EscopoAcesso::Completo,
+            "so_apps" => EscopoAcesso::SoApps,
+            _ => return Err(Recusa::proibido("servidor.sem_permissao")),
+        };
+        let nivel_atual = nivel_efetivo_em_conn(
+            conn,
+            &pedido.servidor_id,
+            respondente,
+            papel,
+            escopo,
+            pedido.funcionario_id,
+        )
+        .await?;
+        if nivel_atual < PerfilAcesso::OperarComAprovacao {
+            return Err(Recusa::proibido("servidor.sem_permissao"));
+        }
+
+        let row_srv = sqlx::query("SELECT estado_conexao FROM servidores_ssh WHERE id = ?1")
+            .bind(&pedido.servidor_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(mapear_erro_sql)?;
+        let estado_srv = EstadoServidor::parsear(&col_string(&row_srv, "estado_conexao")?)?;
+        if estado_srv.bloqueado_para_operacao() {
+            return Err(Recusa::conflito("servidor.indisponivel_para_operacao"));
+        }
+        Ok(())
+    }
+
+    /// Reautoriza atomicamente um pedido `S-24` expirado (máx. 7 dias) a partir da carga imutável
+    /// já inspecionada pelo humano na tela (`ConstantTimeEq(resumo_hmac)` + Nível 3 + Achado #6).
+    /// Grava `{"reemitido_para":"sp24_..."}` no pedido original em CAS único (`resultado_resumo_json`
+    /// vazio) e cria + aprova uma nova instância `sp24_*` na mesma transação `BEGIN IMMEDIATE`,
+    /// garantindo execução estritamente `1×` sem violar `trg_srv_s24_estado_terminal` nem TTL ≤ 600 s.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reemitir_e_aprovar_pedido_s24(
+        &self,
+        pedido_id_original: &str,
+        novo_pedido_id: &str,
+        novo_resumo_hmac: &str,
+        respondente: &str,
+        resumo_fornecido: &str,
+        tem_nivel3: bool,
+        ttl_s: i64,
+        agora: i64,
+    ) -> Result<DesfechoRespostaS24, Recusa> {
+        validar_id_prefixado(novo_pedido_id, "sp24_", 10)?;
+        if ttl_s <= 0 || ttl_s > MAX_TTL_PEDIDO_S24_S {
+            return Err(Recusa::entrada_invalida(format!(
+                "ttl_s do pedido S-24 deve estar em 1..={MAX_TTL_PEDIDO_S24_S} segundos"
+            )));
+        }
+        if !eh_hex_64(novo_resumo_hmac) {
+            return Err(Recusa::entrada_invalida(
+                "resumo_hmac deve ter exatamente 64 caracteres hexadecimais",
+            ));
+        }
+        let mut conn = self.nucleo.acquire().await.map_err(mapear_erro_sql)?;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *conn)
+            .await
+            .map_err(mapear_erro_sql)?;
+
+        let resultado = async {
+            let row =
+                sqlx::query("SELECT * FROM servidores_ssh_pedidos_s24 WHERE pedido_id = ?1")
+                    .bind(pedido_id_original)
+                    .fetch_optional(&mut *conn)
+                    .await
+                    .map_err(mapear_erro_sql)?;
+            let Some(r) = row else {
+                return Err(Recusa::nao_encontrado("servidor.pedido_s24_nao_encontrado"));
+            };
+            let pedido = mapear_pedido_s24_row(&r)?;
+            if pedido.dono_sessao != respondente {
+                return Err(Recusa::proibido("servidor.sem_permissao"));
+            }
+            if !comparar_tempo_constante(
+                resumo_fornecido.as_bytes(),
+                pedido.resumo_hmac.as_bytes(),
+            ) {
+                return Ok(DesfechoRespostaS24::SemEfeito {
+                    motivo: "resumo_diferente".to_owned(),
+                });
+            }
+            match pedido.estado {
+                EstadoPedidoS24::Pendente if pedido.vence_em > agora => {
+                    return self
+                        .responder_pedido_s24_interno(
+                            &mut conn,
+                            pedido_id_original,
+                            respondente,
+                            resumo_fornecido,
+                            true,
+                            tem_nivel3,
+                            agora,
+                        )
+                        .await;
+                }
+                EstadoPedidoS24::Pendente | EstadoPedidoS24::Expirado => {}
+                _ => {
+                    return Ok(DesfechoRespostaS24::SemEfeito {
+                        motivo: "ja_respondida".to_owned(),
+                    });
+                }
+            }
+            const MAX_IDADE_REEMISSAO_S: i64 = 7 * 86_400;
+            if agora.saturating_sub(pedido.criado_em) > MAX_IDADE_REEMISSAO_S {
+                if matches!(pedido.estado, EstadoPedidoS24::Pendente) {
+                    sqlx::query(
+                        "UPDATE servidores_ssh_pedidos_s24 SET estado = 'expirado', decidido_em = ?1 \
+                          WHERE pedido_id = ?2 AND estado = 'pendente'",
+                    )
+                    .bind(agora)
+                    .bind(pedido_id_original)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(mapear_erro_sql)?;
+                }
+                return Ok(DesfechoRespostaS24::SemEfeito {
+                    motivo: "vencida".to_owned(),
+                });
+            }
+            if matches!(pedido.nivel_acao, NivelAcao::Nivel3) && !tem_nivel3 {
+                return Err(Recusa::proibido("servidor.requer_nivel3"));
+            }
+            Self::revalidar_aprovacao_s24_em_conn(&mut conn, &pedido, respondente).await?;
+
+            if matches!(pedido.estado, EstadoPedidoS24::Pendente) {
+                sqlx::query(
+                    "UPDATE servidores_ssh_pedidos_s24 SET estado = 'expirado', decidido_em = ?1 \
+                      WHERE pedido_id = ?2 AND estado = 'pendente'",
+                )
+                .bind(agora)
+                .bind(pedido_id_original)
+                .execute(&mut *conn)
+                .await
+                .map_err(mapear_erro_sql)?;
+            }
+            let marca = serde_json::json!({ "reemitido_para": novo_pedido_id }).to_string();
+            let cas = sqlx::query(
+                "UPDATE servidores_ssh_pedidos_s24
+                    SET resultado_resumo_json = ?1
+                  WHERE pedido_id = ?2
+                    AND estado = 'expirado'
+                    AND (resultado_resumo_json IS NULL OR resultado_resumo_json = '')",
+            )
+            .bind(&marca)
+            .bind(pedido_id_original)
+            .execute(&mut *conn)
+            .await
+            .map_err(mapear_erro_sql)?;
+            if cas.rows_affected() == 0 {
+                return Ok(DesfechoRespostaS24::SemEfeito {
+                    motivo: "ja_respondida".to_owned(),
+                });
+            }
+
+            let caminhos_json = serializar_lista_json(&pedido.caminhos)?;
+            let motivos_json = serializar_lista_json(&pedido.motivos)?;
+            let vence_em = agora.saturating_add(ttl_s);
+            sqlx::query(
+                "INSERT INTO servidores_ssh_pedidos_s24 (
+                    pedido_id, servidor_id, dono_sessao, sessao_id, turno_id,
+                    funcionario_id, rotina_id, operacao, carga_canonica_json,
+                    conteudo_cru, caminhos_json, conteudo_sha256, snapshot_local_rel,
+                    motivos_json, nivel_acao, contaminado_a4, resumo_hmac,
+                    sinais_texto_json, mascarado, estado, criado_em, vence_em
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9,
+                    ?10, ?11, ?12, ?13,
+                    ?14, ?15, ?16, ?17,
+                    ?18, ?19, 'pendente', ?20, ?21
+                )",
+            )
+            .bind(novo_pedido_id)
+            .bind(&pedido.servidor_id)
+            .bind(&pedido.dono_sessao)
+            .bind(&pedido.sessao_id)
+            .bind(&pedido.turno_id)
+            .bind(pedido.funcionario_id)
+            .bind(&pedido.rotina_id)
+            .bind(pedido.operacao.as_str())
+            .bind(&pedido.carga_canonica_json)
+            .bind(&pedido.conteudo_cru)
+            .bind(&caminhos_json)
+            .bind(&pedido.conteudo_sha256)
+            .bind(&pedido.snapshot_local_rel)
+            .bind(&motivos_json)
+            .bind(pedido.nivel_acao.como_i64())
+            .bind(bool_para_i64(pedido.contaminado_a4))
+            .bind(novo_resumo_hmac)
+            .bind(&pedido.sinais_texto_json)
+            .bind(bool_para_i64(pedido.mascarado))
+            .bind(agora)
+            .bind(vence_em)
+            .execute(&mut *conn)
+            .await
+            .map_err(mapear_erro_sql)?;
+
+            sqlx::query(
+                "UPDATE servidores_ssh_pedidos_s24
+                    SET estado = 'aprovado', decidido_por = ?1, decidido_em = ?2
+                  WHERE pedido_id = ?3 AND estado = 'pendente'",
+            )
+            .bind(respondente)
+            .bind(agora)
+            .bind(novo_pedido_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(mapear_erro_sql)?;
+
+            let row_final =
+                sqlx::query("SELECT * FROM servidores_ssh_pedidos_s24 WHERE pedido_id = ?1")
+                    .bind(novo_pedido_id)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(mapear_erro_sql)?;
+            let novo = mapear_pedido_s24_row(&row_final)?;
+            Ok(DesfechoRespostaS24::Aprovado(novo))
+        }
+        .await;
+
+        match resultado {
+            Ok(desfecho) => {
+                sqlx::query("COMMIT")
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(mapear_erro_sql)?;
+                Ok(desfecho)
+            }
+            Err(e) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Registra negação explícita de um pedido `S-24` expirado (impedindo reemissão futura).
+    pub async fn negar_pedido_s24_expirado(
+        &self,
+        pedido_id: &str,
+        respondente: &str,
+        resumo_fornecido: &str,
+        agora: i64,
+    ) -> Result<DesfechoRespostaS24, Recusa> {
+        let mut conn = self.nucleo.acquire().await.map_err(mapear_erro_sql)?;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *conn)
+            .await
+            .map_err(mapear_erro_sql)?;
+
+        let resultado = async {
+            let row = sqlx::query("SELECT * FROM servidores_ssh_pedidos_s24 WHERE pedido_id = ?1")
+                .bind(pedido_id)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(mapear_erro_sql)?;
+            let Some(r) = row else {
+                return Err(Recusa::nao_encontrado("servidor.pedido_s24_nao_encontrado"));
+            };
+            let pedido = mapear_pedido_s24_row(&r)?;
+            if pedido.dono_sessao != respondente {
+                return Err(Recusa::proibido("servidor.sem_permissao"));
+            }
+            if !comparar_tempo_constante(
+                resumo_fornecido.as_bytes(),
+                pedido.resumo_hmac.as_bytes(),
+            ) {
+                return Ok(DesfechoRespostaS24::SemEfeito {
+                    motivo: "resumo_diferente".to_owned(),
+                });
+            }
+            match pedido.estado {
+                EstadoPedidoS24::Pendente if pedido.vence_em > agora => {
+                    return self
+                        .responder_pedido_s24_interno(
+                            &mut conn,
+                            pedido_id,
+                            respondente,
+                            resumo_fornecido,
+                            false,
+                            false,
+                            agora,
+                        )
+                        .await;
+                }
+                EstadoPedidoS24::Pendente | EstadoPedidoS24::Expirado => {}
+                _ => {
+                    return Ok(DesfechoRespostaS24::SemEfeito {
+                        motivo: "ja_respondida".to_owned(),
+                    });
+                }
+            }
+            if matches!(pedido.estado, EstadoPedidoS24::Pendente) {
+                sqlx::query(
+                    "UPDATE servidores_ssh_pedidos_s24 SET estado = 'expirado', decidido_em = ?1 \
+                      WHERE pedido_id = ?2 AND estado = 'pendente'",
+                )
+                .bind(agora)
+                .bind(pedido_id)
+                .execute(&mut *conn)
+                .await
+                .map_err(mapear_erro_sql)?;
+            }
+            let cas = sqlx::query(
+                "UPDATE servidores_ssh_pedidos_s24
+                    SET decidido_por = ?1, resultado_resumo_json = ?2
+                  WHERE pedido_id = ?3
+                    AND estado = 'expirado'
+                    AND (resultado_resumo_json IS NULL OR resultado_resumo_json = '')",
+            )
+            .bind(respondente)
+            .bind(r#"{"negado_apos_expirar":true}"#)
+            .bind(pedido_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(mapear_erro_sql)?;
+            if cas.rows_affected() == 0 {
+                return Ok(DesfechoRespostaS24::SemEfeito {
+                    motivo: "ja_respondida".to_owned(),
+                });
+            }
+            let row_final =
+                sqlx::query("SELECT * FROM servidores_ssh_pedidos_s24 WHERE pedido_id = ?1")
+                    .bind(pedido_id)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(mapear_erro_sql)?;
+            Ok(DesfechoRespostaS24::Negado(mapear_pedido_s24_row(&row_final)?))
+        }
+        .await;
+
+        match resultado {
+            Ok(desfecho) => {
+                sqlx::query("COMMIT")
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(mapear_erro_sql)?;
+                Ok(desfecho)
+            }
+            Err(e) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(e)
+            }
         }
     }
 

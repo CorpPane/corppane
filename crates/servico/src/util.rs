@@ -87,3 +87,23 @@ pub fn pessoa_valida(s: &str) -> bool {
 pub fn registrar(oque: &str) {
     eprintln!("{} servico: {oque}", agora());
 }
+
+/// Configura o alocador glibc no Linux para evitar dezenas de arenas de 64 MiB retendo RAM em
+/// processos multi-thread (`M_ARENA_MAX = 2`, `M_MMAP_THRESHOLD = 128 KiB`).
+pub fn configurar_alocador_sistema() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        // M_MMAP_THRESHOLD (-3): blocos >= 128 KiB vão via mmap e voltam ao kernel no free().
+        let _ = libc::mallopt(-3, 131_072);
+        // M_ARENA_MAX (-8): limita arenas concorrentes do glibc para evitar explosão de RSS.
+        let _ = libc::mallopt(-8, 2);
+    }
+}
+
+/// Devolve ao kernel páginas livres retidas nas arenas do glibc (`malloc_trim(0)`).
+pub fn devolver_memoria_sistema() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        let _ = libc::malloc_trim(0);
+    }
+}

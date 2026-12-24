@@ -540,6 +540,10 @@ async fn atender(m: Arc<Motor>, chave: (String, String), s: <Local as PonteLocal
                         }
                         Err(e) => {
                             let e = m.mascara.texto(&e).unwrap_or(e);
+                            eprintln!(
+                                "motor: ponte-mcp [{}:{}] falha ao falar com o servidor de ferramentas: {e}",
+                                chave.0, chave.1
+                            );
                             id.iter()
                                 .map(|i| {
                                     erro_mcp(

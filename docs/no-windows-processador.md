@@ -1,6 +1,6 @@
 # Nó Processador Linux no PC Windows (`motor` via Docker Desktop / WSL2)
 
-Este guia descreve como conectar um PC Windows potente (ex.: `pc-principal-win`) como **nó processador oficial do motor (`servico_nos`)** rodando em container Linux via Docker Desktop + WSL2, permitindo dividir sessões de IA entre a VPS e o PC quando `[distribuicao] ligada = true`.
+Este guia descreve como usar o seu **PC desktop Windows como núcleo de processamento para tarefas pesadas** (`servico_nos`) rodando o `motor` em container Linux via Docker Desktop + WSL2. Assim você mantém uma **VPS leve 24/7** rodando o servidor `servico`, enquanto builds grandes, testes, mídia e sessões pesadas são distribuídos automaticamente para a CPU/RAM do PC quando `[distribuicao] ligada = true`.
 
 ## Visão geral da arquitetura
 
@@ -81,10 +81,11 @@ Se o `no-conector.mjs` estiver rodando no host Windows, ele detecta automaticame
 
 Na sub-aba **Conexões › Computadores** do portal, o cartão do PC exibe o selo de disponibilidade do nó processador e as CLIs detectadas.
 
-## Credenciais de agentes no nó do PC
+## Credenciais de agentes e TLS no nó do PC
 
-- **Contas `chave_api` (recomendado)**: com `permitir_perfis_geridos = true` habilitado pelo script, o servidor entrega a chave por sessão sem gravar segredos na imagem.
-- **Login no próprio agente (opcional)**: habilite `-PermitirLoginNoAgente` e realize o login dentro do volume persistente:
+- **TLS no pareamento (`raiz_tls`):** prefira parear usando a string de convite (`corppane-convite:...`), que grava a raiz TLS privada diretamente em `pareamento.json` (`raiz_tls`). Evite subir o container com `SSL_CERT_FILE` apontando só para uma CA privada: em Rust (`rustls-native-certs`), `SSL_CERT_FILE` substitui as raízes públicas do sistema e faz a ponte MCP (`ponte-mcp`) falhar ao falar com endpoints HTTPS públicos.
+- **Contas `chave_api` (recomendado):** com `permitir_perfis_geridos = true` habilitado pelo script, o servidor entrega a chave por sessão sem gravar segredos na imagem.
+- **Contas `login_assinatura` (OAuth independente por nó):** habilite `-PermitirLoginNoAgente` e autentique a conta **separadamente dentro do volume do PC** (pelo fluxo de login conduzido / reautenticação por máquina no portal ou dentro do container). **Nunca copie `.credentials.json` da VPS para o PC**: provedores com refresh token de uso único (como o Claude) invalidam o token do outro nó na primeira renovação.
 
   ```powershell
   docker exec -it corppane-no-pc motor perfil criar assinatura --agente claude --tipo login_no_agente

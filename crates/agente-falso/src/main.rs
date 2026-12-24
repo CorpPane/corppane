@@ -89,6 +89,14 @@ struct Roteiro {
     uso_erro: bool,
     /// B2 (TC12-12/13): ferramenta em fundo ignora `session/cancel`.
     ignorar_cancelamento_fundo: bool,
+    /// Anuncia `_meta.steering.supported = true` no `initialize` e aceita `_session/steering`.
+    suporta_steering: bool,
+    /// Força `_session/steering` a devolver `outcome: "promptRequired"` (como quando o turno
+    /// ativo terminou antes do steering chegar).
+    steering_prompt_required: bool,
+    /// Simula ACP v1 `promptQueueing` real (como `claude-agent-acp`): um 2º `session/prompt`
+    /// com turno rodando entra na fila interna e só responde ao fim do 2º turno (não imediato).
+    prompt_enfileira_no_agente: bool,
     passo: Vec<Passo>,
 }
 
@@ -1266,6 +1274,12 @@ impl Agente {
                     }
                     r["_meta"] = json!({"agentVersion": v});
                 }
+                if self.rot.suporta_steering {
+                    if !r.get("_meta").is_some_and(Value::is_object) {
+                        r["_meta"] = json!({});
+                    }
+                    r["_meta"]["steering"] = json!({"supported": true});
+                }
                 self.responder(&id, r);
             }
             (Some("session/new" | "session/load" | "session/resume"), Some(id))
@@ -1388,12 +1402,70 @@ impl Agente {
                     }
                 }
             }
-            (Some("session/prompt"), Some(id)) => {
-                let eh_entrar_ja = p
-                    .get("_meta")
-                    .and_then(|m| m.get("prioridade"))
+            (Some("_session/steering"), Some(id)) => {
+                if !self.rot.suporta_steering {
+                    self.erro(&id, -32601, "método desconhecido");
+                    return;
+                }
+                let sid_ok = p
+                    .get("sessionId")
                     .and_then(Value::as_str)
-                    == Some("entrar_ja");
+                    .is_some_and(|s| !s.is_empty());
+                let prompt_ok = p
+                    .get("prompt")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                if !sid_ok || !prompt_ok {
+                    self.erro(&id, -32602, "steer params invalid");
+                    return;
+                }
+                let idle_behavior = p
+                    .pointer("/_meta/steering/idleBehavior")
+                    .and_then(Value::as_str);
+                let turno_rodando = self.est.lock().unwrap().turno_rodando;
+                if self.rot.steering_prompt_required || !turno_rodando {
+                    self.saida.reg.anotar(
+                        "steering_prompt_required",
+                        json!({"idleBehavior": idle_behavior}),
+                    );
+                    if idle_behavior == Some("promptRequired") {
+                        self.responder(
+                            &id,
+                            json!({"outcome": "promptRequired", "reason": "noRunningTurn"}),
+                        );
+                    } else {
+                        self.responder(&id, json!({"outcome": "startedNewTurn"}));
+                    }
+                    return;
+                }
+                let txt: String = p["prompt"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|b| b["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                self.saida.reg.anotar(
+                    "steering_recebido",
+                    json!({"texto": txt, "idleBehavior": idle_behavior}),
+                );
+                self.saida
+                    .reg
+                    .anotar("entrar_ja_recebido", json!({"texto": txt}));
+                self.atualizar(json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": format!("[entrar_ja:{txt}]")},
+                }));
+                self.responder(&id, json!({"outcome": "injected"}));
+            }
+            (Some("session/prompt"), Some(id)) => {
+                let eh_entrar_ja = !self.rot.prompt_enfileira_no_agente
+                    && p.get("_meta")
+                        .and_then(|m| m.get("prioridade"))
+                        .and_then(Value::as_str)
+                        == Some("entrar_ja");
                 let rodar = {
                     let mut e = self.est.lock().unwrap();
                     if e.turno_rodando {

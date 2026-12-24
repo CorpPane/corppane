@@ -65,7 +65,6 @@ use zeroize::Zeroizing;
 use crate::Publico;
 use crate::api::ErroApi;
 use crate::areas::AreaRegistro;
-use crate::banco::{PERMISSOES, SESSOES};
 use crate::config::{normalizar_caminho_area, normalizar_lexico};
 use crate::nucleo::estado::comparar_hex_constante;
 use crate::nucleo::{
@@ -548,11 +547,13 @@ async fn get_estado(
 
     let srv = std::sync::Arc::clone(&st.srv);
     let nucleo = std::sync::Arc::clone(&st.nucleo);
+    let ator_orq = ch.como_ator();
+    let eh_admin_orq = ch.eh_admin;
     let pessoa_agenda = ch.como_pessoa_agenda();
     let pessoa_casca = ch.pessoa_casca;
     let email = ch.email;
 
-    let bytes = st
+    let resp_orq = st
         .nucleo
         .coalescer_estado_orq(chave, move || async move {
             let agora = agora_ms();
@@ -582,19 +583,107 @@ async fn get_estado(
                 &mut val,
             )
             .await;
+            crate::n3a_por_ti::enriquecer_estado_orq_duvidas(
+                &nucleo,
+                &ator_orq,
+                &email,
+                eh_admin_orq,
+                &mut val,
+            )
+            .await;
             let raw = serde_json::to_vec(&val)
                 .map_err(|e| ErroApi::interno(&format!("codificar estado orq: {e}")))?;
-            Ok(Bytes::from(raw))
+            // Calcula ETag fraco ignorando relógio de parede (`agora` e timestamps sintéticos
+            // de pessoa sem linha ainda), para que dois polls sem mudança real devolvam 304.
+            if let Some(obj) = val.as_object_mut() {
+                obj.remove("agora");
+                if let Some(eu) = obj.get_mut("eu").and_then(Value::as_object_mut) {
+                    if eu.get("criado_em").and_then(Value::as_i64) == Some(agora) {
+                        eu.remove("criado_em");
+                    }
+                    if eu.get("visto_em").and_then(Value::as_i64) == Some(agora) {
+                        eu.remove("visto_em");
+                    }
+                }
+            }
+            let canon = serde_json::to_vec(&val).unwrap_or_else(|_| raw.clone());
+            let etag = format!("W/\"{}\"", &crate::util::sha256_hex(&canon)[..16]);
+            Ok(crate::nucleo::estado::RespostaEstadoOrq {
+                bytes: Bytes::from(raw),
+                etag,
+            })
         })
         .await
         .map_err(ErroApi::from)?;
 
+    let bytes = resp_orq.bytes;
+    let etag = resp_orq.etag;
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let bate_etag = if_none_match
+        .split(',')
+        .map(str::trim)
+        .any(|t| t == "*" || t == etag || t.strip_prefix("W/") == etag.strip_prefix("W/"));
+    let etag_hdr = HeaderValue::from_str(&etag)
+        .unwrap_or_else(|_| HeaderValue::from_static("W/\"0\""));
+    if bate_etag {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag_hdr),
+                (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                (header::VARY, HeaderValue::from_static("Accept-Encoding")),
+            ],
+        )
+            .into_response());
+    }
+
+    let aceita_gzip = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|p| p.split(';').next().is_some_and(|c| c.trim().eq_ignore_ascii_case("gzip")))
+        });
+    if aceita_gzip && bytes.len() >= 1024 {
+        use std::io::Write as _;
+        let mut enc =
+            flate2::write::GzEncoder::new(Vec::with_capacity(bytes.len() / 4), flate2::Compression::fast());
+        if enc.write_all(&bytes).is_ok()
+            && let Ok(comprimido) = enc.finish()
+            && comprimido.len() < bytes.len()
+        {
+            return Ok((
+                StatusCode::OK,
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    ),
+                    (header::CONTENT_ENCODING, HeaderValue::from_static("gzip")),
+                    (header::ETAG, etag_hdr),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                    (header::VARY, HeaderValue::from_static("Accept-Encoding")),
+                ],
+                Bytes::from(comprimido),
+            )
+                .into_response());
+        }
+    }
+
     Ok((
         StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        )],
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
+            (header::ETAG, etag_hdr),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+            (header::VARY, HeaderValue::from_static("Accept-Encoding")),
+        ],
         bytes,
     )
         .into_response())
@@ -657,35 +746,22 @@ async fn get_por_ti_resumo(
         }
     }
 
-    // 2) Permissões ACP pendentes no SQLite da casca
+    // 2) Permissões ACP pendentes no SQLite da casca via SQL direto (sem carregar todas as
+    // sessões/permissões em memória).
     let mut permissoes_acp = 0usize;
-    let sessoes_dono: HashMap<String, String> = st
-        .srv
-        .banco
-        .listar::<Value>(SESSOES)
-        .map_err(|e| ErroApi::interno(&format!("listar sessoes por-ti: {e}")))?
-        .into_iter()
-        .filter(|(_, s)| s["dono_sessao"].as_str() == Some(ch.pessoa_casca.as_str()))
-        .map(|(sid, s)| {
-            let a = st.nucleo.areas_srv.area_da_sessao_sync(&s);
-            (sid, a)
-        })
-        .collect();
-    let permissoes = st
-        .srv
-        .banco
-        .listar::<Value>(PERMISSOES)
-        .map_err(|e| ErroApi::interno(&format!("listar permissoes por-ti: {e}")))?;
-    for (_, p) in permissoes {
-        if p["pendente"] == true
-            && let Some(sid) = p["sessao"].as_str()
-            && let Some(aid) = sessoes_dono.get(sid)
-            && visivel(aid)
-        {
-            *por_area.entry(aid.clone()).or_insert(0) += 1;
-            if area_filtro.as_deref().is_none_or(|f| f == aid) {
-                permissoes_acp += 1;
-            }
+    let perm_por_area = st
+        .nucleo
+        .areas_srv
+        .permissoes_acp_pendentes_por_area(st.nucleo.pool_nucleo(), &ch.pessoa_casca)
+        .await
+        .map_err(|e| ErroApi::interno(&format!("contar permissoes por-ti: {e}")))?;
+    for (aid, qtd) in perm_por_area {
+        if !visivel(&aid) {
+            continue;
+        }
+        *por_area.entry(aid.clone()).or_insert(0) += qtd;
+        if area_filtro.as_deref().is_none_or(|f| f == aid) {
+            permissoes_acp += qtd;
         }
     }
 
@@ -737,8 +813,31 @@ async fn get_por_ti_resumo(
         }
     }
 
-    let total =
-        duvidas_total + permissoes_acp + memorias_disputa + pedidos_conector + pedidos_admin_chat;
+    // 6) Pedidos S-24 de Servidores SSH pendentes (`servidores_ssh_pedidos_s24`).
+    let mut pedidos_servidor_s24 = 0usize;
+    if let Ok(rows_s24) = crate::servidores_rotas::contar_pendentes_s24_por_area(
+        &st.nucleo,
+        &ch.pessoa_casca,
+        &ch.email,
+    )
+    .await
+    {
+        for (aid, qtd) in rows_s24 {
+            if visivel(&aid) {
+                *por_area.entry(aid.clone()).or_insert(0) += qtd;
+                if area_filtro.as_deref().is_none_or(|f| f == aid) {
+                    pedidos_servidor_s24 += qtd;
+                }
+            }
+        }
+    }
+
+    let total = duvidas_total
+        + permissoes_acp
+        + memorias_disputa
+        + pedidos_conector
+        + pedidos_admin_chat
+        + pedidos_servidor_s24;
     ok_json(json!({
         "ok": true,
         "area": area_filtro,
@@ -746,8 +845,9 @@ async fn get_por_ti_resumo(
         "duvidas": duvidas_total,
         "permissoes_acp": permissoes_acp,
         "memorias_disputa": memorias_disputa,
-        "pedidos_conector": pedidos_conector + pedidos_admin_chat,
+        "pedidos_conector": pedidos_conector + pedidos_admin_chat + pedidos_servidor_s24,
         "pedidos_admin_chat": pedidos_admin_chat,
+        "pedidos_servidor_s24": pedidos_servidor_s24,
         "por_area": por_area,
     }))
 }
@@ -2866,7 +2966,17 @@ async fn get_equipe(
         )
         .await
         .map_err(recusa_para_erro)?;
-    ok_json(estado)
+    let mut estado_val = serde_json::to_value(estado)
+        .map_err(|e| ErroApi::interno(&format!("serializar estado equipe: {e}")))?;
+    let versoes_disp =
+        crate::modelos_descoberta::listar_versoes_disponiveis_cache(&st.srv).await;
+    if let Some(obj) = estado_val.as_object_mut() {
+        obj.insert(
+            "versoesDisponiveis".to_owned(),
+            serde_json::to_value(versoes_disp).unwrap_or_else(|_| json!([])),
+        );
+    }
+    ok_json(estado_val)
 }
 
 async fn post_equipe_configurar(
@@ -3299,8 +3409,15 @@ async fn post_equipe_benchmarks_sync(
     let ch = autenticar_humano_resolvido(&st, &headers, uri.query(), &metodo, &par).await?;
     ch.exigir_admin("Sincronizar benchmarks da equipe")?;
     let p = ch.como_pessoa_equipe();
-    let res =
-        crate::benchmarks_sync::buscar_e_sincronizar_benchmarks(&st.nucleo, &p, agora_ms()).await?;
+    let (res, radar, novos_bm) =
+        crate::benchmarks_sync::buscar_e_sincronizar_benchmarks_com_radar(
+            &st.srv,
+            &st.nucleo,
+            &p,
+            agora_ms(),
+            true,
+        )
+        .await?;
     ok_json(json!({
         "ok": true,
         "boardsConsultados": res.boards_consultados,
@@ -3311,6 +3428,8 @@ async fn post_equipe_benchmarks_sync(
         "propostas": res.propostas,
         "aplicadas": res.aplicadas,
         "mudancas": res.mudancas,
+        "versoesDisponiveis": radar.disponiveis,
+        "modelosNovosBenchmarks": novos_bm,
     }))
 }
 

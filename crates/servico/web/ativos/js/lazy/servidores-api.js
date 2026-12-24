@@ -287,7 +287,9 @@ export function criarApiServidores({ fetchImpl, on401, pedirDesafioN3, confirmar
 
   async function chamar(caminho, opcoes = {}) {
     const { metodo = 'GET', corpo, chave, desafioN3, cabecalhos = {}, sinal, bruto = false } = opcoes;
+    const metodoNorm = String(metodo || 'GET').toUpperCase();
     const cab = cabecalhosAuth({ Accept: 'application/json', ...cabecalhos });
+    if (metodoNorm !== 'GET' && metodoNorm !== 'HEAD') cab['X-Nucleo-Acao'] = '1';
     if (chave) cab['Idempotency-Key'] = chave;
     if (desafioN3) cab[CABECALHO_DESAFIO_N3] = String(desafioN3);
     let body;
@@ -384,7 +386,7 @@ export function criarApiServidores({ fetchImpl, on401, pedirDesafioN3, confirmar
         const xhr = new XMLHttpRequest();
         xhr.open('POST', rota, true);
         xhr.withCredentials = true;
-        const cab = cabecalhosAuth({ Accept: 'application/json', 'Content-Type': 'application/octet-stream' });
+        const cab = cabecalhosAuth({ Accept: 'application/json', 'Content-Type': 'application/octet-stream', 'X-Nucleo-Acao': '1' });
         if (chave) cab['Idempotency-Key'] = chave;
         if (desafioN3) cab[CABECALHO_DESAFIO_N3] = String(desafioN3);
         for (const [k, v] of Object.entries(cab)) xhr.setRequestHeader(k, v);

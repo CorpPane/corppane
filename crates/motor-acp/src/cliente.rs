@@ -284,6 +284,10 @@ pub struct Modo {
     pub descricao: Option<String>,
 }
 
+/// Método de extensão ACP para injeção no turno ativo (`_session/steering`),
+/// anunciado pelo agente em `initialize.result._meta.steering.supported = true`.
+pub const METODO_STEERING: &str = "_session/steering";
+
 /// O que o agente anunciou no `initialize`.
 #[derive(Debug, Clone)]
 pub struct Anuncio {
@@ -297,6 +301,17 @@ pub struct Anuncio {
     /// O resultado do `initialize` inteiro, como veio: agente que não manda
     /// `agentInfo` diz a versão em outro lugar (a tabela aponta onde).
     pub resultado: Value,
+}
+
+impl Anuncio {
+    /// Verdadeiro quando o agente anunciou suporte ao protocolo ACP `_session/steering`
+    /// em `initialize.result._meta.steering.supported = true`.
+    pub fn suporta_steering(&self) -> bool {
+        self.resultado
+            .pointer("/_meta/steering/supported")
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
 }
 
 /// Resultado da criação, carga ou retomada de sessão.
@@ -502,6 +517,20 @@ pub fn params_prompt(sessao: &str, blocos: &[BlocoPedido], meta: &Value) -> Valu
         p["_meta"] = meta.clone();
     }
     p
+}
+
+/// Monta os parâmetros de `_session/steering` com `idleBehavior = "promptRequired"`,
+/// para que o agente nunca crie um turno paralelo destacado se o turno ativo já tiver
+/// terminado ao receber o pedido.
+pub fn params_steering(sessao: &str, blocos: &[BlocoPedido], meta: &Value) -> Value {
+    let mut meta_steer = match meta {
+        Value::Object(o) => Value::Object(o.clone()),
+        _ => json!({}),
+    };
+    if let Some(o) = meta_steer.as_object_mut() {
+        o.insert("steering".into(), json!({"idleBehavior": "promptRequired"}));
+    }
+    params_prompt(sessao, blocos, &meta_steer)
 }
 
 /// Lê uma linha delimitada por `\n` com teto `TETO_LINHA`.
@@ -1572,5 +1601,29 @@ mod testes {
                 .get("systemPrompt")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn anuncio_detecta_steering_e_params_steering_inclui_prompt_required() {
+        let sem = anuncio_do_resultado(&json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {"_meta": {"claudeCode": {"promptQueueing": true}}}
+        }));
+        assert!(!sem.suporta_steering());
+
+        let com = anuncio_do_resultado(&json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {},
+            "_meta": {"steering": {"supported": true}}
+        }));
+        assert!(com.suporta_steering());
+
+        let meta = json!({"origem": "pessoa", "prioridade": "entrar_ja"});
+        let p = params_steering("acp-1", &[BlocoPedido::Texto("agora".into())], &meta);
+        assert_eq!(p["sessionId"], "acp-1");
+        assert_eq!(p["prompt"], json!([{"type": "text", "text": "agora"}]));
+        assert_eq!(p["_meta"]["origem"], "pessoa");
+        assert_eq!(p["_meta"]["prioridade"], "entrar_ja");
+        assert_eq!(p["_meta"]["steering"]["idleBehavior"], "promptRequired");
     }
 }

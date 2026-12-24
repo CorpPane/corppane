@@ -2332,3 +2332,57 @@ async fn t_erro_transitorio_nao_trava_idempotencia_e_preserva_detalhe() {
     assert_eq!(r3["repetida"], true, "{r3}");
     assert_eq!(r3["resultado"]["sessao"], s);
 }
+
+/// Regressão do incidente de 22/12/2026 (`#105417` / `#105418`):
+/// falha em `sessao.abrir` não cria sessão, então não pode ficar presa no cache de
+/// idempotência do motor nem provocar `409 contrato.conflito_idempotencia` se a retentativa
+/// com a mesma `Idempotency-Key` vier com outro perfil/parâmetro válido.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_falha_sessao_abrir_nao_trava_idempotencia_ao_rotacionar_perfil() {
+    let mut a = Ambiente::novo("t-falha-abrir-idem").await;
+    a.subir().await;
+    let k = a.chave();
+
+    // 1. Tentativa 1 falha em `sessao.abrir` (pasta fora da política -> pode_repetir: false).
+    let fora = a.dir.join("fora-politica");
+    std::fs::create_dir_all(&fora).unwrap();
+    let dados_err = json!({
+        "agente": "falso",
+        "perfil": "teste-a",
+        "pasta": fora,
+        "modo": {"classe": "pergunta_sempre"},
+    });
+    let r1 = a.srv.comando("sessao.abrir", Some(&k), dados_err).await;
+    assert_eq!(r1["ok"], false, "tentativa inválida deve falhar: {r1}");
+
+    // 2. Retentativa com a MESMA chave e perfil/pasta válidos reexecuta sem 409 e abre.
+    let dados_ok = json!({
+        "agente": "falso",
+        "perfil": "teste",
+        "pasta": a.projeto,
+        "modo": {"classe": "pergunta_sempre"},
+    });
+    let r2 = a.srv.comando("sessao.abrir", Some(&k), dados_ok.clone()).await;
+    assert_eq!(
+        r2["ok"], true,
+        "retentativa após falha em sessao.abrir não pode devolver 409: {r2}"
+    );
+    let s = r2["resultado"]["sessao"].as_str().unwrap().to_owned();
+    assert!(!s.is_empty());
+
+    // 3. Após sucesso, mesma chave com mesmo corpo é idempotente e com outro corpo dá 409.
+    let r3 = a.srv.comando("sessao.abrir", Some(&k), dados_ok).await;
+    assert_eq!(r3["ok"], true, "{r3}");
+    assert_eq!(r3["repetida"], true, "{r3}");
+    assert_eq!(r3["resultado"]["sessao"], s);
+
+    let dados_outro = json!({
+        "agente": "falso",
+        "perfil": "teste-outro",
+        "pasta": a.projeto,
+        "modo": {"classe": "pergunta_sempre"},
+    });
+    let r4 = a.srv.comando("sessao.abrir", Some(&k), dados_outro).await;
+    assert_eq!(r4["ok"], false, "{r4}");
+    assert_eq!(r4["erro"]["codigo"], "contrato.conflito_idempotencia", "{r4}");
+}

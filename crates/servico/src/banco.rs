@@ -20,7 +20,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
-use nucleo_fundacao::esquema::{ConjuntoBancos, abrir_conjunto_bancos_com_raiz};
+use nucleo_fundacao::esquema::{
+    ConjuntoBancos, abrir_conjunto_bancos_com_raiz_e_integridade, conferir_integridade,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -1345,11 +1347,36 @@ impl Banco {
         let pasta_buf = pasta.to_path_buf();
         let pasta_abrir = pasta_buf.clone();
         let raiz_buf = raiz_areas.map(Path::to_path_buf);
+        let conferir_no_boot =
+            std::env::var_os("ORQ_QUICK_CHECK_BOOT").is_some_and(|v| v == "1");
         let conjunto = ponte.executar(move |rt| {
             rt.block_on(async move {
-                let c = abrir_conjunto_bancos_com_raiz(&pasta_abrir, raiz_buf.as_deref())
-                    .await
-                    .map_err(|e| format!("banco: {}", e.mensagem))?;
+                let c = abrir_conjunto_bancos_com_raiz_e_integridade(
+                    &pasta_abrir,
+                    raiz_buf.as_deref(),
+                    conferir_no_boot,
+                )
+                .await
+                .map_err(|e| format!("banco: {}", e.mensagem))?;
+                if !conferir_no_boot {
+                    let pn = c.nucleo.pool.clone();
+                    let pe = c.eventos.pool.clone();
+                    let pb = c.busca.pool.clone();
+                    rt.spawn(async move {
+                        for (nome, pool) in [
+                            ("nucleo.db", pn),
+                            ("eventos.db", pe),
+                            ("busca.db", pb),
+                        ] {
+                            if let Err(e) = conferir_integridade(&pool).await {
+                                crate::util::registrar(&format!(
+                                    "integridade pós-subida ({nome}): {}",
+                                    e.mensagem
+                                ));
+                            }
+                        }
+                    });
+                }
                 // Garante permissão restrita 0700 na pasta de bancos do `servico` (S-37 / TC3-02).
                 std::fs::set_permissions(&pasta_abrir, std::fs::Permissions::from_mode(0o700))
                     .map_err(|e| format!("pasta {}: {e}", pasta_abrir.display()))?;
@@ -2088,7 +2115,11 @@ impl Banco {
         let lista = sessoes.to_vec();
         self.ponte.executar(move |rt| {
             rt.block_on(async move {
-                let mut tx_e = pool_e.begin().await.map_err(erro)?;
+                // `BEGIN IMMEDIATE` evita SQLITE_BUSY_SNAPSHOT (517) ao fazer SELECT -> DELETE em WAL.
+                let mut tx_e = pool_e
+                    .begin_with("BEGIN IMMEDIATE")
+                    .await
+                    .map_err(erro)?;
                 let (mut n, mut bytes) = (0u64, 0u64);
                 let mut ev_ids_apagados: Vec<i64> = Vec::new();
                 for s in &lista {
@@ -2129,7 +2160,10 @@ impl Banco {
                 tx_e.commit().await.map_err(erro)?;
 
                 if !ev_ids_apagados.is_empty() {
-                    let mut tx_n = pool_n.begin().await.map_err(erro)?;
+                    let mut tx_n = pool_n
+                        .begin_with("BEGIN IMMEDIATE")
+                        .await
+                        .map_err(erro)?;
                     for id in ev_ids_apagados {
                         sqlx::query("DELETE FROM servico_eventos_dedup WHERE evento_id = ?1")
                             .bind(id)

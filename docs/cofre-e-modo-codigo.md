@@ -1,5 +1,7 @@
 # Cofre e MCP em modo código: levantamento e desenho
 
+> **Atualização (23/12/2026):** As fatias de ligação do cofre/modo código (N1–N12), **F14 (Proton Pass via `pass-cli` oficial)** — incluindo resolução ao vivo de `pass://<Cofre>/<Item>/<Campo>`, listagem de metadados (`GET /api/v1/conexoes/cofres/{id}/itens`), `orq.chave.listar()` e preenchimento seguro de senha no navegador (`orq_chrome` `preencher_cofre` na extensão Chrome `v0.5.2`) — já estão implementadas. O levantamento histórico abaixo documenta o estado original de 08/12/2026 e o desenho das fatias.
+
 Data: 08/12/2026. Base: `main` em `2dd574c`. Começou como levantamento e desenho; o estado de cada fatia no ramo
 `feat/nucleo-cofre-codemode-20261208` está em §5.1, e o desenho de F13 e F14 em §8 e §9.
 
@@ -72,7 +74,7 @@ Ordenado por gravidade para este pedido.
 | X6 | **Índice curto** pronto para o contexto (nome, uma linha, custo, autorizado) e interruptor **modo código × direto** por conector, área ou conversa |
 | X7 | Classificação de ferramenta que **gasta** ou **envia** (hoje só `leitura` e `destrutiva`, `conectores.rs:630-640`) |
 | X8 | Concessão por agente/funcionário para chave (o "Revogar" da tela não tem modelo por trás) |
-| X9 | Sincronia com cofre externo (Proton Pass, 1Password) — a criação dá `501` antes da prova (`c5_cofres.rs:32-38`) |
+| X9 | Sincronia com cofre externo: **Proton Pass (`pass-cli`) implementado em 23/12/2026** (F14, `cofre_externo.rs` + `GET .../cofres/{id}/itens` + `preencher_cofre` v0.5.2); 1Password (`op`), LastPass e Bitwarden seguem na fase seguinte |
 
 ---
 

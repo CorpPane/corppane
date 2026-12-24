@@ -1,174 +1,297 @@
-# CorpPane
+<p align="center">
+  <a href="https://corppane.com/">
+    <img src="docs/assets/corppane-hero.svg" alt="CorpPane — Central operacional self-hosted para agentes de IA na sua infraestrutura" width="100%" />
+  </a>
+</p>
 
-Central operacional para times e pessoas que conduzem agentes de IA conectados à própria infraestrutura: **vários servidores SSH, múltiplos nós (VPS e PCs), pools de proxies, túneis, navegadores, cofres de segredos, nuvem, GPU e MCPs** sob política local, aprovação humana e auditoria em SQLite.
+<p align="center">
+  <a href="https://corppane.com/"><img src="https://img.shields.io/badge/site-corppane.com-181613?style=flat-square" alt="Site oficial" /></a>
+  <a href="https://demo.corppane.com/"><img src="https://img.shields.io/badge/demo_ao_vivo-demo.corppane.com-4fb3a9?style=flat-square&logoColor=white" alt="Demo ao vivo" /></a>
+  <a href="ONBOARDING-IA.md"><img src="https://img.shields.io/badge/onboarding-ONBOARDING--IA.md-059669?style=flat-square" alt="Onboarding guiado por IA" /></a>
+  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.99.1-b45309?style=flat-square" alt="Rust 1.99.1" /></a>
+  <img src="https://img.shields.io/badge/linux-x86__64%20%7C%20ARM64-334155?style=flat-square" alt="Linux x86_64 e ARM64" />
+  <a href="extensao/manifest.json"><img src="https://img.shields.io/badge/extens%C3%A3o_chrome-v0.5.2-2563eb?style=flat-square" alt="Extensão Chrome v0.5.2" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licen%C3%A7a-SUL--1.0-475569?style=flat-square" alt="Licença SUL-1.0" /></a>
+</p>
 
-Site oficial: [corppane.com](https://corppane.com/) · Demonstração interativa: [demo.corppane.com](https://demo.corppane.com/) · Onboarding guiado por IA: [ONBOARDING-IA.md](ONBOARDING-IA.md)
+<p align="center">
+  <a href="#comece-rapido">Comece rápido</a> ·
+  <a href="#arquitetura">Arquitetura</a> ·
+  <a href="#recursos-principais">Recursos</a> ·
+  <a href="#atualizacao">Atualização</a> ·
+  <a href="docs/README.md">Documentação</a> ·
+  <a href="#estado-real">Estado atual</a> ·
+  <a href="#in-english">English</a>
+</p>
 
-> **Estado: em desenvolvimento, sem versão publicada.** Não há instalador, binário nem pacote oficial. O que existe é código-fonte que compila e passa nos próprios testes no Linux. As cascas de desktop e de celular ainda não geram aplicativo instalável. Leia [Estado real](#estado-real) antes de contar com qualquer parte.
+---
 
-Nomes: o produto se chama **CorpPane**. Dentro do código, componentes ainda usam nomes de trabalho internos (`motor`, `servico`, `nucleo-*`, "Orquestrador" em partes da interface e identificadores). A troca segue em andamento sem mudar o comportamento.
+**CorpPane** é a **central operacional self-hosted para pessoas e times que conduzem agentes de IA conectados à própria infraestrutura** — múltiplos nós (VPS Linux `x86_64`/`ARM64` 24/7 + PC desktop como núcleo pesado de processamento), até 256 servidores SSH, pools de proxies, cofres de segredos (HKDF + Proton Pass), navegador controlado, nuvem, GPU e MCPs, tudo sob política local por máquina (`politica.toml`), aprovação humana (**Por ti**) e auditoria em SQLite.
 
-## Infraestrutura conectada
+> [!NOTE]
+> **Self-hosted em produção diária (compilado do código-fonte).** O servidor (`servico`), o motor Linux (`motor`), o portal web/PWA (desktop e celular), a extensão Chrome (`v0.5.2`) e o nó processador Windows via Docker/WSL2 rodam hoje em operação real. Compila direto do fonte em Rust (`cargo build --release`) em **Linux `x86_64` e `aarch64` (ARM64)**, sem depender de serviço externo. Veja o escopo completo em [Estado atual e roadmap](#estado-real).
 
-Em vez de prender cada agente a um único terminal local, o CorpPane conecta toda a sua operação em um único painel auditável (detalhes técnicos em [`docs/servidores-nos-e-proxies.md`](docs/servidores-nos-e-proxies.md)):
+---
 
-- **Vários servidores SSH conectados (`crates/servidores`, até 256 por instalação):** conexão direta, **ProxyJump / Bastion** (até 2 saltos com criptografia fim a fim, sem `ForwardAgent`), **Cloudflare Access (`cloudflared_access`)** com binário pinado e transporte reservado de nó ponte (`no_ponte`). Inclui pinning de host key `SHA256:` antes de `ssh-userauth`, chaves Ed25519 geradas no Cofre HKDF, pool multiplexado `russh`, telemetria (RTT, carga, CPU, memória, disco), terminal web SSE, SFTP confinado, tarefas longas desanexadas (`flock`), túneis locais (`uds` `0600` + `SO_PEERCRED` e `tcp_loopback` com TTL) e 7 ferramentas MCP (`orq_servidores_listar`, `orq_servidor_sondar/executar/tarefa/arquivos/tunel/gerenciar`).
-- **Múltiplos nós conectados e distribuição de carga (`src/`, `docs/distribuicao-entre-nos.md`):** conecte várias VPS Linux e PCs (inclusive PC Windows como nó processador via Docker Desktop/WSL2 + ponte desktop, [`docs/no-windows-processador.md`](docs/no-windows-processador.md)). Cada nó se conecta por WebSocket sobre TLS 1.3 sem abrir portas locais, impõe sua própria `politica.toml` (pastas, agentes e modos permitidos) e participa da distribuição automática de sessões com `[distribuicao] ligada = true`.
-- **Pools de proxies conectados e saída por região (`crates/servico/src/proxies_rotas.rs`):** gerencie múltiplos proxies **`socks5h`**, **`socks5`**, **`http`**, **`https`** (TLS via `rustls`) e **Cloudflare WARP** local. Senhas cifradas no Cofre v2 (nunca expostas aos agentes), sondas automáticas e manuais de IP de saída e latência, seleção por país/região ou padrão, permissão explícita por proxy (`permitir_agentes`), túneis HTTP loopback efêmeros (`127.0.0.1:0` com TTL) para CLIs/processos, guarda Anti-SSRF R12 em todo destino e ferramenta MCP `orq_proxies`.
-- **Rede, borda e segurança operacional (`docs/rede-e-borda.md`):** integração com Cloudflare Tunnel, Cloudflare Access (Zero Trust / Service Token), WAF, Turnstile e firewall pelo ajudante privilegiado de lista fechada (`nucleo-ajudante`).
-- **Navegadores, nuvem e GPUs:** extensão de navegador Chrome com Side Panel + integração **Muse AI** (`extensao/`, [`docs/extensao-muse.md`](docs/extensao-muse.md)), navegadores remotos/nuvem, sincronização e streaming por faixa com **Cloudflare R2**, **Google Drive** e **GitHub** (`crates/nuvem-arquivos`, [`docs/sincronizacao-nuvem.md`](docs/sincronizacao-nuvem.md)) e execução em **Google Colab** (`crates/colab`, `orq_colab`).
-- **Cofre, MCP em modo código e controle pelo chat:** Cofre local AES-256-GCM + HKDF-SHA256 com suporte a cofres externos (**Proton Pass**, **1Password**, **LastPass**, **Bitwarden**), conectores MCP Streamable HTTP com sandbox QuickJS/TS (`crates/codemode`), MCP externo autenticado (`/mcp`) para clientes como Claude Desktop, Codex, Cursor, Windsurf e OpenCode, e controle administrativo via chat/Caixa com aprovação S-24 em **Por ti › Envios** ou CLI local `servico operar` (`docs/controle-admin-chat-roadmap.md`).
-- **Conhecimento, agenda e apps:** Drive versionado por área, Wiki com busca FTS5 (`crates/wiki`), agenda de rotinas e scripts com webhooks e gatilhos (`crates/agenda`), além de Biblioteca de Apps isolados e Plugins de núcleo com revisão obrigatória por IA (`docs/biblioteca-apps-plugins.md`).
+<a id="comece-rapido"></a>
+## Comece rápido
 
-## Componentes
+> [!TIP]
+> **Jeito mais rápido de instalar (Onboarding guiado por IA):** copie e cole o prompt abaixo no Claude Code, Codex, Antigravity, Cursor ou OpenCode. A IA faz uma entrevista curta de topologia, valida pré-requisitos com `scripts/diagnostico-instalacao.sh` e configura tudo passo a passo com você.
+>
+> ```text
+> Quero instalar e configurar o CorpPane a partir de https://github.com/CorpPane/corppane.
+> Leia ONBOARDING-IA.md antes de rodar qualquer comando e siga a entrevista etapa por etapa.
+> ```
+
+| O que você quer fazer | Comando / Caminho |
+|---|---|
+| **Testar agora no navegador** (sem instalar nada) | Abra [demo.corppane.com](https://demo.corppane.com/) |
+| **Instalar guiado por IA** (recomendado) | Siga [`ONBOARDING-IA.md`](ONBOARDING-IA.md) |
+| **Verificar pré-requisitos do servidor/máquina** | `bash scripts/diagnostico-instalacao.sh` |
+| **Rodar pilha local 100% offline** (agente simulado) | `cargo build --release && scripts/pilha-local.sh` |
+| **Atualizar instalação compilada do código-fonte** | `bash scripts/atualizar-da-fonte.sh` (`--seco` para simular) |
+
+### Topologia recomendada: VPS leve 24/7 + PC desktop como núcleo pesado
+
+Você não precisa pagar por uma VPS gigante para rodar compilações pesadas, suítes de teste, vídeo ou dezenas de sessões simultâneas:
+
+- **VPS enxuta 24/7 (`x86_64` ou `ARM64`):** mantém o servidor `servico`, o portal web/PWA, as rotinas agendadas, o banco SQLite, os servidores SSH e os pools de proxies sempre online.
+- **PC desktop (núcleo pesado):** conecta como nó `motor` adicional via Docker Desktop/WSL2 (`deploy/no-windows/iniciar-no-processador.ps1`) ou Linux nativo, **sem abrir nenhuma porta local**. Com `[distribuicao] ligada = true`, o CorpPane distribui automaticamente as sessões entre a VPS e os PCs conectados ([`docs/distribuicao-entre-nos.md`](docs/distribuicao-entre-nos.md)).
+
+---
+
+<a id="arquitetura"></a>
+## Arquitetura
+
+<p align="center">
+  <img src="docs/assets/corppane-architecture.svg" alt="Arquitetura do CorpPane: Clientes, Servidor Rust+SQLite e Infraestrutura Conectada" width="100%" />
+</p>
+
+Em vez de prender cada agente a um terminal solto ou espalhar segredos por vários servidores, o CorpPane centraliza tudo em um único servidor Rust com SQLite (`nucleo.db`, `eventos.db`, `busca.db`), enquanto cada nó impõe localmente sua própria `politica.toml` e toda ação sensível passa pela fila **Por ti**.
+
+---
+
+<a id="recursos-principais"></a>
+## Recursos principais
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Orquestração Multi-Agente &amp; Radar</h3>
+      <ul>
+        <li>Conduz múltiplos agentes via <a href="https://agentclientprotocol.com">ACP</a> (<strong>Claude Opus/Sonnet 5.6</strong>, OpenCode, Codex, Gemini, Grok, Antigravity, DeepSeek).</li>
+        <li>Login por chave de API ou assinatura conduzida (<code>login_assinatura</code>), controle de cotas e <strong>failover automático</strong> entre contas, modelos e motores.</li>
+        <li><strong>Radar automático (6 h):</strong> monitora novas versões oficiais de adaptadores/CLIs (npm/GitHub) e lançamentos nos benchmarks, avisando em <strong>Por ti › Avisos</strong> e <strong>Equipe › Modelos</strong>.</li>
+        <li>Sessões persistentes com adoção pós-reinício (<a href="docs/anfitriao.md"><code>docs/anfitriao.md</code></a>) e <strong>religada sem 5xx</strong> via <code>corppane-servico@.socket</code>.</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>Malha: Nós, SSH &amp; Proxies</h3>
+      <ul>
+        <li><strong>Múltiplos nós conectados:</strong> VPS Linux (<code>x86_64</code> e <code>ARM64</code>) + PC desktop Windows/WSL2 (<a href="docs/no-windows-processador.md">guia</a>) via WebSocket TLS 1.3 sem portas locais abertas.</li>
+        <li><strong>Até 256 servidores SSH</strong> (<code>direto</code>, <code>ProxyJump</code> Bastion até 2 saltos, <code>cloudflared_access</code>) com pinning <code>SHA256:</code>, chaves Ed25519 no Cofre, telemetria, terminal SSE, SFTP confinado e túneis locais.</li>
+        <li><strong>Pools de proxies:</strong> <code>socks5h</code>, <code>socks5</code>, <code>http</code>, <code>https</code> e Cloudflare WARP com senhas cifradas, sondas de IP/latência, seleção por região e túneis loopback efêmeros (<code>orq_proxies</code>).</li>
+        <li>Detalhes completos em <a href="docs/servidores-nos-e-proxies.md"><code>docs/servidores-nos-e-proxies.md</code></a>.</li>
+      </ul>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>Cofre, Proton Pass &amp; Modo Código</h3>
+      <ul>
+        <li><strong>Agentes usam sem ver:</strong> Cofre local AES-256-GCM + HKDF-SHA256 e integração nativa com <strong>Proton Pass</strong> via <code>pass-cli</code> oficial (seletor <code>pass://&lt;Cofre&gt;/&lt;Item&gt;/&lt;Campo&gt;</code>, <code>orq.chave.listar()</code> e escopo de cofres).</li>
+        <li><strong>Extensão Chrome v0.5.2:</strong> Side Panel, pareamento Ed25519, citação HTML, <strong>Muse AI</strong> e preenchimento de senha <code>preencher_cofre</code> resolvido no servidor com checagem de origem HTTPS anti-TOCTOU.</li>
+        <li><strong>Modo Código QuickJS/TS:</strong> conectores MCP Streamable HTTP com sandbox sem rede, redator de segredos e rastreamento de contaminação (taint tracking).</li>
+      </ul>
+    </td>
+    <td width="50%" valign="top">
+      <h3>Operação, Conhecimento &amp; Borda</h3>
+      <ul>
+        <li><strong>Aprovação humana (Por ti)</strong> com fila S-24, controle administrativo pelo chat e CLI local <code>servico operar</code>.</li>
+        <li><strong>Conhecimento &amp; Rotinas:</strong> Drive versionado por área, Wiki com busca FTS5, agenda de rotinas e scripts com webhooks/gatilhos.</li>
+        <li><strong>Nuvem, GPU &amp; Apps:</strong> sync com Cloudflare R2, Google Drive e GitHub; execução em Google Colab; Biblioteca de Apps isolados e Plugins com revisão obrigatória por IA.</li>
+        <li><strong>Borda segura:</strong> Cloudflare Tunnel, Zero Trust Access (Service Token), WAF, Turnstile e ajudante privilegiado de lista fechada.</li>
+      </ul>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Componentes do repositório
 
 | Componente | Onde | O que faz |
 |---|---|---|
-| **Motor (nó)** | `src/`, `crates/motor-*` | Roda em cada máquina conectada (VPS ou estação). Abre sessões de agentes pelo [Agent Client Protocol](https://agentclientprotocol.com), aplica a `politica.toml` local do dono da máquina e conversa com o servidor sobre WebSocket TLS 1.3. Não escuta porta nenhuma. |
-| **Servidor** | `crates/servico` | Recebe múltiplos nós pareados, gerencia servidores SSH e pools de proxies, serve a API `/api/v1`, o MCP `/api/orq/mcp` (`/mcp`), o portal web embutido e o operador local (`operador.sock`). Guarda estado, eventos e busca em SQLite (`nucleo.db`, `eventos.db`, `busca.db`). |
-| **Domínio** | `crates/fundacao`, `equipe`, `agenda`, `conectores`, `arquivos-eventos`, `wiki`, `regras`, `subir`, `navegadores`, `mcp`, `codemode`, `servidores`, `nuvem-arquivos`, `colab`, `shell-rapido`, `modelos-area`, `clientes-nativos`, `segredo`, `nucleo-redesenho` | Regras de negócio separadas do transporte: pessoas e permissões, agenda/webhooks, conectores e cofres, Drive, Wiki FTS5, publicação de apps, navegadores, ferramentas MCP, sandbox modo código, servidores SSH, sincronização em nuvem, Colab e clientes nativos. |
-| **Ajudante** | `crates/ajudante`, `crates/ajudante-fio` | Processo à parte com privilégio mínimo e lista fechada de operações de sistema/borda que o servidor não deve fazer sozinho. |
-| **Portal web** | `crates/servico/web` | Interface em HTML, CSS e JavaScript puros, sem etapa de build, embutida no executável do servidor com CSP estrita. |
-| **Extensão de navegador** | `extensao/` | Painel lateral para Chrome com pareamento criptográfico Ed25519, ponte de abas para agentes e aba **Muse AI**. Carrega descompactada. |
-| **Desktop** | `desktop/`, `deploy/no-windows/` | Casca Tauri 2 para Windows (ainda não compila como app final) + scripts de conector e nó processador Windows via Docker Desktop/WSL2. |
-| **Celular** | `mobile/` | Casca Capacitor 8 para Android e iOS. Traz os arquivos próprios e a ponte; os projetos nativos completos são gerados fora do repositório. |
+| **Servidor** | `crates/servico` | Recebe múltiplos nós pareados, gerencia SSH, proxies, cofres, API `/api/v1`, MCP (`/api/orq/mcp` e `/mcp`), portal web/PWA embutido e operador local (`operador.sock`), persistindo tudo em SQLite. |
+| **Motor (nó)** | `src/`, `crates/motor-*` | Roda em cada máquina conectada (VPS Linux ou PC Windows via Docker/WSL2). Abre sessões ACP, impõe a `politica.toml` local e conecta via WebSocket TLS 1.3 sem escutar porta local. |
+| **Domínio** | `crates/fundacao`, `equipe`, `agenda`, `conectores`, `arquivos-eventos`, `wiki`, `regras`, `subir`, `navegadores`, `mcp`, `codemode`, `servidores`, `nuvem-arquivos`, `colab`, `shell-rapido`, `modelos-area`, `clientes-nativos`, `segredo`, `nucleo-redesenho` | Regras de negócio desacopladas do transporte: pessoas, permissões, agenda, cofres, Drive, Wiki FTS5, publicação, navegadores, MCP, sandbox QuickJS/TS, SSH, nuvem, Colab e clientes. |
+| **Ajudante** | `crates/ajudante`, `crates/ajudante-fio` | Processo separado com privilégio mínimo e lista fechada de operações de sistema/borda. |
+| **Portal Web / PWA** | `crates/servico/web` | HTML, CSS e JS puros sem build extra, embutidos no binário do servidor com CSP estrita e instalável como PWA no desktop e celular. |
+| **Extensão Chrome** | `extensao/` | Extensão `v0.5.2` com Side Panel, pareamento Ed25519, citação HTML, Caixa direta, `preencher_cofre` e aba **Muse AI**. |
+| **Desktop &amp; Mobile** | `deploy/no-windows/`, `desktop/`, `mobile/` | Nó processador Windows (Docker/WSL2) e ponte desktop prontos; cascas nativas Tauri 2 e Capacitor 8 em evolução. |
 
-Peças só de teste: `crates/agente-falso` (agente roteirizado), `crates/falha-disco` (simula disco cheio), `tests/banco` (servidor e servidor de ferramentas falsos), `portal-testes/servidor-simulado`.
+*Nota sobre nomes internos:* o produto se chama **CorpPane**; identificadores internos como `motor`, `servico`, `nucleo-*` e `orq_*` são mantidos por compatibilidade.
 
-## Estado real
+---
 
-Funciona hoje, coberto por teste automático:
+## Compilar, diagnosticar e rodar
 
-- motor de ponta a ponta contra o agente falso e o servidor falso (testes de aceite em `tests/aceite.rs`);
-- servidor com portal web, pareamento de múltiplos nós, distribuição entre nós, servidores SSH (`direto`, `proxy_jump`, `cloudflared_access`, SFTP, túneis, terminal SSE, tarefas), pools de proxies (`socks5h`/`socks5`/`http`/`https`, sondas, túneis loopback), controle administrativo via chat (S-24) e `servico operar`;
-- pilha local completa offline (`scripts/pilha-local.sh`);
-- API `/api/v1` descrita em `docs/api-v1.schema.json` e conferida contra o código (`scripts/validar-esquema-api-v1.mjs`).
+### Requisitos
 
-Existe, mas com ressalva:
+- **Linux `x86_64` ou `aarch64` (ARM64)** com `systemd` e `cgroup v2` (no Windows, use Docker Desktop + WSL2 conforme [`docs/no-windows-processador.md`](docs/no-windows-processador.md));
+- **Rust 1.99.1**, fixado em `rust-toolchain.toml` (`rustup` instala automaticamente);
+- **Node.js 22+**, para scripts de validação, testes de tela e adaptadores ACP;
+- `git`, `openssl`, `curl`, `jq` (opcionais recomendados: `sqlite3`, `pass-cli`, `cloudflared`);
+- ~8 GB de RAM livre para compilar o workspace inteiro (em VPS de 2–4 GB, crie swap e use `CARGO_BUILD_JOBS=2`).
 
-- **Agentes reais.** A tabela `dados/agentes.toml` descreve como subir agentes de terceiros pelo adaptador de cada um (Claude, OpenCode, Codex, Gemini, Grok, Antigravity, DeepSeek e outros; veja `docs/agentes.md`). O teste com agente real (`tests/real.rs`) é manual, custa dinheiro na conta de quem roda e não entra na integração contínua.
-- **Windows e macOS.** O `servico` e o `motor` nativo dependem de recursos do Linux (systemd, cgroup v2, soquete Unix). No Windows, hoje o nó processador roda via Docker Desktop/WSL2 + conector (`docs/no-windows-processador.md`); `docs/windows.md` lista o que falta para o porte nativo.
-- **Transporte `no_ponte` em servidores SSH.** O enum e as validações já existem, mas o transporte responde `501` até o fechamento do `EP13-02`; use `direto`, `proxy_jump` ou `cloudflared_access`.
-- **Limites por sessão.** O motor ainda não impõe teto de memória e de processos por sessão; ele declara isso e só abre sessão se a política aceitar.
-
-Não existe ainda:
-
-- instalador empacotado, binário de release publicado ou atualização automática ponta a ponta;
-- aplicativo de desktop ou de celular instalável;
-- guia completo de alta disponibilidade / eleição automática de mestre (desenho em `docs/multi-instalacao.md`);
-- garantia de estabilidade da API e do contrato: os dois podem mudar sem aviso até a primeira versão.
-
-## Requisitos
-
-- Linux x86_64 com systemd e cgroup v2 (para o motor);
-- Rust **1.99.1**, fixado em `rust-toolchain.toml` (o `rustup` instala sozinho);
-- Node.js **22** ou mais novo, para os scripts e os testes de tela;
-- `openssl`, `curl` e `jq` no `PATH` (os testes geram a autoridade TLS na hora; a pilha local usa os três);
-- para os testes de ponta a ponta do portal (opcionais): Google Chrome e Playwright instalados na máquina; veja `docs/desenvolvimento.md`;
-- cerca de 8 GB de memória livre para compilar o conjunto todo. Em máquina menor, compile e teste um crate por vez (`-p <crate>`) com `CARGO_BUILD_JOBS=2`.
-
-## Compilar
+### Diagnóstico + build + pilha local offline
 
 ```bash
-cargo build --release
-```
+# 1. Conferir ambiente, arquitetura, memória, política e adaptadores
+bash scripts/diagnostico-instalacao.sh
 
-Os executáveis saem em `target/release/`: `motor`, `servico`, `motor-agente-falso`, `nucleo-ajudante`, `nucleo-navegador`.
+# 2. Compilar servidor e motor em modo release
+cargo build --release --locked --bin servico --bin motor
 
-## Testar
-
-```bash
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test -p <crate> --locked                 # um crate por vez; a lista está em Cargo.toml
-node --test portal-testes/*.test.mjs           # telas, sem navegador
-node --test desktop-testes/*.test.mjs mobile-testes/*.test.mjs extensao-testes/*.test.mjs scripts/*.test.mjs
-node scripts/gate-p10.mjs                      # higiene, licenças e proveniência
-node scripts/validar-esquema-api-v1.mjs        # esquema da API contra as rotas do código
-node scripts/conferir-publicacao.mjs           # nada de segredo, caminho de máquina ou dado interno na ponta
-```
-
-`cargo test` no conjunto inteiro de uma vez consome muita memória na ligação; por isso a integração contínua (`.github/workflows/ci.yml`) roda um crate por job.
-
-## Rodar
-
-Pilha local completa, sem internet e sem credencial de fornecedor (servidor, portal, um motor pareado e o agente falso):
-
-```bash
+# 3. (Opcional) Subir pilha local 100% offline com agente simulado
 cargo build --release
 scripts/pilha-local.sh
 ```
 
-O script imprime uma linha JSON com o endereço do portal e os dados da pilha (as senhas das duas contas de teste ficam em arquivo na pasta temporária) e fica de pé até `Ctrl+C`. `scripts/pilha-local.sh --help` mostra as opções.
+---
 
-Para subir em produção pessoal ou de time: [`ONBOARDING-IA.md`](ONBOARDING-IA.md), [`docs/servico.md`](docs/servico.md), [`docs/instalar.md`](docs/instalar.md) e [`docs/servidores-nos-e-proxies.md`](docs/servidores-nos-e-proxies.md).
+<a id="atualizacao"></a>
+## Atualização 1-clique sem depender de GitHub pago (Linux x86_64 e ARM64)
 
-## Documentação
+O botão **Configurações › Atualizações** funciona **1-clique direto na tela**, sem GitHub Actions pago nem hospedagem paga de binários — usando qualquer servidor Git (Forgejo/Gitea próprio, Codeberg, GitLab, espelho SSH ou GitHub via Git padrão). Guia completo em [`docs/atualizacao-da-fonte.md`](docs/atualizacao-da-fonte.md).
 
-### Início, infraestrutura e operação
+```toml
+# servico.toml — libera "Procurar agora" + "Atualizar para …" na tela
+[cadernos.c8_instalacao]
+repo_dir = "/opt/corppane/src"
+repo_remoto = "origin"
+repo_branch = "main"
+gatilho_atualizacao = "/var/lib/corppane/prod/atualizar-pedido.json"
+```
 
-| Arquivo | Assunto |
-|---|---|
-| [`ONBOARDING-IA.md`](ONBOARDING-IA.md) | **Onboarding guiado por IA** — mande apenas este repositório para uma IA instalar e conectar tudo passo a passo (local, VPS, nós extras, servidores SSH, proxies, Cloudflare Tunnel/Access, cofres, MCP e Biblioteca) |
-| [`docs/servidores-nos-e-proxies.md`](docs/servidores-nos-e-proxies.md) | **Servidores SSH, múltiplos nós, proxies e túneis** — arquitetura, transportes, telemetria, SFTP, egress por região, ferramentas MCP e operação por CLI |
-| [`docs/instalar.md`](docs/instalar.md) | Instalar e parear o `motor` em um nó Linux |
-| [`docs/servico.md`](docs/servico.md) | O servidor (`servico`), `servico.toml`, banco único SQLite, autenticação, SSE, operadores e publicados |
-| [`docs/distribuicao-entre-nos.md`](docs/distribuicao-entre-nos.md) | Distribuição automática de sessões e carga entre múltiplos nós conectados |
-| [`docs/no-windows-processador.md`](docs/no-windows-processador.md) | Conectar um PC Windows como nó processador Linux (`motor` via Docker Desktop / WSL2) + ponte desktop |
-| [`docs/rede-e-borda.md`](docs/rede-e-borda.md) | Rede, firewall, Cloudflare Tunnel/Access, WAF, Turnstile e proxy WARP |
-| [`docs/controle-admin-chat-roadmap.md`](docs/controle-admin-chat-roadmap.md) | Controle administrativo pelo chat (fila S-24 em **Por ti › Envios**, `orq_proxies`, `orq_servidor_gerenciar`) e CLI `servico operar` |
-| [`docs/multi-instalacao.md`](docs/multi-instalacao.md) | Desenho de multi-instalação, convites de pareamento e promoção de mestre |
+```bash
+# Ativar gatilho systemd isolado (sem sudo no usuário do serviço)
+sudo install -m 0644 deploy/systemd/corppane-atualizar.{path,service} /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now corppane-atualizar.path
 
-### Agentes, cofres, nuvem, extensão e apps
+# Ou atualizar direto pelo terminal (compila online, backup SQLite, /saude e rollback automático)
+bash scripts/atualizar-da-fonte.sh --seco
+sudo bash scripts/atualizar-da-fonte.sh
+```
 
-| Arquivo | Assunto |
-|---|---|
-| [`docs/agentes.md`](docs/agentes.md) | Agentes suportados pela tabela `dados/agentes.toml` (ACP, modos, limites) |
-| [`docs/anfitriao.md`](docs/anfitriao.md) | Sessão persistente, adoção pós-reinício e hibernação |
-| [`docs/cofre-e-modo-codigo.md`](docs/cofre-e-modo-codigo.md) | Cofre de segredos (HKDF v2 / cofres externos) e conectores MCP em modo código (QuickJS/TS) |
-| [`docs/contas-compartilhadas.md`](docs/contas-compartilhadas.md) | Contas de IA compartilhadas, limites e concessões |
-| [`docs/sincronizacao-nuvem.md`](docs/sincronizacao-nuvem.md) | Sincronização, offload e streaming por faixa com Cloudflare R2, Google Drive e GitHub |
-| [`docs/extensao-muse.md`](docs/extensao-muse.md) | Extensão Chrome: pareamento criptográfico Ed25519 e integração Meta Muse AI |
-| [`docs/extensao-citar-html.md`](docs/extensao-citar-html.md) | Citação estruturada de elementos HTML pela extensão do navegador |
-| [`docs/biblioteca-apps-plugins.md`](docs/biblioteca-apps-plugins.md) | Biblioteca pública (`catalogo/biblioteca.json`): Apps isolados vs Plugins de núcleo com revisão por IA |
-| [`docs/hospedagem-por-caminho-apps.md`](docs/hospedagem-por-caminho-apps.md) | Hospedagem de apps por caminho (`/app/`) e contrato de identidade |
-| [`docs/integracoes-hermes-openclaw-n8n-paperclip.md`](docs/integracoes-hermes-openclaw-n8n-paperclip.md) | Especificação de integrações ACP/MCP/Webhooks com Hermes Agent, OpenClaw, n8n e Paperclip |
-| [`docs/shell-rapido-usuario-por-area.md`](docs/shell-rapido-usuario-por-area.md) | Isolamento de usuário por área no shell rápido |
-
-### Contratos, desenvolvimento, clientes e governança
-
-| Arquivo | Assunto |
-|---|---|
-| [`docs/contrato.md`](docs/contrato.md), [`docs/contrato.schema.json`](docs/contrato.schema.json) | Contrato motor ↔ servidor, versão 1 |
-| [`docs/api-v1.schema.json`](docs/api-v1.schema.json) | Esquema da API `/api/v1` (gerado por `scripts/esquema-api-v1.mjs`) |
-| [`docs/desenvolvimento.md`](docs/desenvolvimento.md) | Clone limpo: requisitos, memória e grupos de teste |
-| [`docs/windows.md`](docs/windows.md), [`docs/windows-prova-n5.md`](docs/windows-prova-n5.md) | O que falta para o motor nativo no Windows e roteiro de provas |
-| [`desktop/README.md`](desktop/README.md), [`mobile/README.md`](mobile/README.md) | Cascas de desktop (Tauri 2) e de celular (Capacitor 8) |
-| [`CHANGELOG.md`](CHANGELOG.md) | Registro de mudanças |
-| [`PROVENANCE.md`](PROVENANCE.md) | Origem de cada módulo e fontes consultadas |
-| [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) | Dependências e licenças |
-| [`SECURITY.md`](SECURITY.md) | Como relatar uma falha de segurança |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CLA.md`](CLA.md) | Como contribuir e o acordo de contribuição |
-
-## Licença
-
-**Código-fonte disponível, não código aberto.** O CorpPane é licenciado sob a [Sustainable Use License 1.0](LICENSE). Pessoas e empresas podem usar e modificar de graça para os fins internos do próprio negócio, ou para uso pessoal e não comercial, rodando na própria infraestrutura. Vender, revender, sublicenciar ou oferecer o CorpPane a terceiros como produto ou serviço hospedado depende de licença comercial do titular. O que é de graça e o que o titular oferece à parte (subida automática, hospedagem em nuvem, licença de revenda) está em [`COMMERCIAL.md`](COMMERCIAL.md).
-
-- Titular: Nerd Software House LTDA (CNPJ 70.069.666/0001-81). Avisos obrigatórios em [`NOTICE`](NOTICE).
-- O nome e o logotipo CorpPane não são licenciados junto com o código: [`TRADEMARKS.md`](TRADEMARKS.md).
-- Contribuições são aceitas sob o acordo de [`CLA.md`](CLA.md); o caminho está em [`CONTRIBUTING.md`](CONTRIBUTING.md).
-- As dependências têm licenças próprias, listadas em [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
-
-Nomes de produtos e empresas de terceiros citados neste repositório (agentes de código, navegadores, provedores de nuvem, sistemas) pertencem aos seus donos e aparecem só para dizer com o que o CorpPane conversa. O CorpPane não é afiliado a eles nem endossado por eles.
+> [!TIP]
+> Se preferir distribuir binários pré-compilados assinados (modo `feed` Minisign), basta hospedar `release-manifest.json` + `.minisig` em qualquer HTTPS estático gratuito — como **Cloudflare R2** (US$ 0 de egress) ou servidor próprio — igualmente sem depender do GitHub.
 
 ---
 
+## Testar e validar
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test -p <crate> --locked                 # um crate por vez; lista em Cargo.toml
+node --test portal-testes/*.test.mjs           # telas, sem navegador
+node --test desktop-testes/*.test.mjs mobile-testes/*.test.mjs extensao-testes/*.test.mjs scripts/*.test.mjs
+node scripts/gate-p10.mjs                      # higiene, licenças e proveniência
+node scripts/validar-esquema-api-v1.mjs        # esquema da API contra as rotas do código
+node scripts/conferir-publicacao.mjs           # zero segredo, caminho local ou dado interno
+```
+
+---
+
+<a id="estado-real"></a>
+## Estado atual e roadmap
+
+| Área | Status hoje | Observações |
+|---|---|---|
+| **Servidor (`servico`) + Portal Web/PWA** | Pronto · uso diário | Compila do fonte em Linux `x86_64` e `ARM64`; SQLite, API `/api/v1` validada por esquema, religada sem 5xx via socket systemd, portal desktop/mobile |
+| **Motor Linux (`motor`) + Multi-nó** | Pronto · uso diário | Pareamento TLS 1.3 (`corppane-convite:` com `raiz_tls`), distribuição entre nós, sessões persistentes, failover automático e login conduzido Claude/OpenCode/Codex/Grok |
+| **PC Windows como nó processador** | Pronto · uso diário | Via Docker Desktop + WSL2 (`deploy/no-windows/iniciar-no-processador.ps1`) + ponte desktop (`no-conector.mjs`) |
+| **SSH, Proxies, Cofres (+ Proton Pass), MCP, Nuvem, Colab** | Pronto · uso diário | Proton Pass via `pass-cli` oficial + `preencher_cofre`; transporte SSH `no_ponte` reservado para `EP13-02` |
+| **Extensão Chrome (`v0.5.2`)** | Pronto · uso diário | Carrega descompactada (`extensao/`); Side Panel, citação HTML, Caixa direta, `preencher_cofre` e Muse AI |
+| **Radar de novas versões e modelos** | Pronto · uso diário | Verifica adaptadores/CLIs (npm/GitHub), contas ACP e Kaggle Benchmarks a cada 6 h com avisos em **Por ti › Avisos** |
+| **Releases binários assinados (1-clique na tela)** | Roadmap | Hoje a atualização self-hosted roda por `scripts/atualizar-da-fonte.sh` (x86_64 e ARM64); pipeline público de tarballs assinados Minisign segue no roadmap |
+| **Apps nativos empacotados (Tauri 2 / Capacitor 8)** | Roadmap | Cascas e pipelines existem em `desktop/` e `mobile/`; hoje use o portal web/PWA no desktop e celular |
+| **Motor nativo Windows/macOS (sem Docker) e cgroup por sessão** | Roadmap | `docs/windows.md` lista o porte nativo do `motor`; teto de recursos por sessão em cgroup v2 segue no roadmap |
+| **Estabilidade de API/contrato (`0.1.0`)** | Pré-`1.0` | A API `/api/v1` e o contrato motor ↔ servidor podem evoluir até a primeira tag `1.0` |
+
+*Nota sobre testes com agentes reais:* a CI roda 100% offline com `agente-falso`; testes contra provedores reais (`tests/real.rs`) são manuais porque consomem cota/crédito da conta de quem executa.
+
+---
+
+## Documentação
+
+Índice completo por perfil e tarefa em **[`docs/README.md`](docs/README.md)**. Principais guias:
+
+| Guia | Assunto |
+|---|---|
+| [`ONBOARDING-IA.md`](ONBOARDING-IA.md) | **Onboarding interativo guiado por IA** — instalação completa passo a passo, adaptadores, login de contas e troubleshooting |
+| [`docs/atualizacao-da-fonte.md`](docs/atualizacao-da-fonte.md) | **Atualização segura do código-fonte** (`x86_64` e `ARM64`), backups, rollback automático e religada sem 5xx |
+| [`docs/servidores-nos-e-proxies.md`](docs/servidores-nos-e-proxies.md) | **Servidores SSH, múltiplos nós, pools de proxies e túneis** |
+| [`docs/no-windows-processador.md`](docs/no-windows-processador.md) | **PC Windows como nó processador** (Docker Desktop / WSL2) + ponte desktop |
+| [`docs/distribuicao-entre-nos.md`](docs/distribuicao-entre-nos.md) | Distribuição automática de sessões e carga entre VPS e PCs |
+| [`docs/instalar.md`](docs/instalar.md) · [`docs/servico.md`](docs/servico.md) | Instalação manual do `motor`, `politica.toml` e servidor `servico` |
+| [`docs/agentes.md`](docs/agentes.md) · [`docs/anfitriao.md`](docs/anfitriao.md) | Agentes ACP suportados (`dados/agentes.toml`), cotas, failover e sessões persistentes |
+| [`docs/cofre-e-modo-codigo.md`](docs/cofre-e-modo-codigo.md) | Cofre HKDF v2, Proton Pass (`pass-cli`) e MCP em modo código (QuickJS/TS) |
+| [`docs/rede-e-borda.md`](docs/rede-e-borda.md) | Cloudflare Tunnel, Zero Trust Access, WAF, Turnstile e WARP |
+| [`docs/extensao-muse.md`](docs/extensao-muse.md) · [`docs/extensao-citar-html.md`](docs/extensao-citar-html.md) | Extensão Chrome `v0.5.2`, pareamento Ed25519, `preencher_cofre` e Muse AI |
+| [`docs/biblioteca-apps-plugins.md`](docs/biblioteca-apps-plugins.md) · [`docs/sincronizacao-nuvem.md`](docs/sincronizacao-nuvem.md) | Biblioteca de Apps/Plugins com revisão por IA e sync R2 / Drive / GitHub |
+| [`docs/contrato.md`](docs/contrato.md) · [`docs/api-v1.schema.json`](docs/api-v1.schema.json) | Contrato motor ↔ servidor e esquema oficial da API `/api/v1` |
+
+---
+
+## Licença
+
+**Código-fonte disponível (source-available), não código aberto.** O CorpPane é licenciado sob a [Sustainable Use License 1.0](LICENSE). Pessoas e empresas podem usar e modificar de graça para os fins internos do próprio negócio, ou para uso pessoal e não comercial, rodando na própria infraestrutura. Vender, revender, sublicenciar ou oferecer o CorpPane a terceiros como produto ou serviço hospedado depende de licença comercial do titular. O que é gratuito e o que o titular oferece à parte está em [`COMMERCIAL.md`](COMMERCIAL.md).
+
+- Titular: **Nerd Software House LTDA** (CNPJ 70.069.666/0001-81). Avisos obrigatórios em [`NOTICE`](NOTICE).
+- O nome e o logotipo CorpPane não são licenciados junto com o código: [`TRADEMARKS.md`](TRADEMARKS.md).
+- Contribuições são aceitas sob o acordo de [`CLA.md`](CLA.md); fluxo em [`CONTRIBUTING.md`](CONTRIBUTING.md).
+- Segurança: [`SECURITY.md`](SECURITY.md) · Mudanças: [`CHANGELOG.md`](CHANGELOG.md) · Dependências: [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
+
+Nomes de produtos e empresas de terceiros citados neste repositório pertencem aos seus respectivos titulares e aparecem apenas para indicar compatibilidade. O CorpPane não é afiliado a eles nem endossado por eles.
+
+---
+
+<a id="in-english"></a>
 ## In English
 
-**CorpPane** ([corppane.com](https://corppane.com/) · [demo.corppane.com](https://demo.corppane.com/)) is an operational hub for teams and solo builders running AI coding agents across their own infrastructure: **multiple SSH servers** (direct, `ProxyJump` bastions, `cloudflared_access`, SFTP, SSE web terminals, TCP/UDS tunnels, telemetry), **multiple connected nodes** (Linux servers and Windows workstations via Docker/WSL2 + desktop bridge, with load distribution and local per-node policies), **proxy pools** (`socks5h`, `socks5`, `http`, `https`, Cloudflare WARP, exit-IP/latency probes, ephemeral loopback tunnels, Anti-SSRF R12), **browser & cloud integrations** (Chrome extension + Muse AI, Cloudflare R2, Google Drive, GitHub, Google Colab), **HKDF & external secret vaults**, **code-mode MCP**, and **chat-driven admin approvals (S-24)** — all audited in SQLite.
+**CorpPane** ([corppane.com](https://corppane.com/) · [demo.corppane.com](https://demo.corppane.com/)) is a **self-hosted operational control plane for teams and solo builders running AI coding agents across their own infrastructure** — audited in SQLite and enforced by per-machine local policies.
 
-**Status: under development, nothing released.** There are no official installers, binaries or packages yet. The source builds and passes its own tests on Linux. The desktop (Tauri 2) and mobile (Capacitor 8) shells do not produce an installable app yet. The API and the engine–server contract may change without notice.
+### Quick Start
 
-Build with `cargo build --release` (Rust 1.99.1, pinned), then run `scripts/pilha-local.sh` for a complete offline local stack with a scripted fake agent, or hand `ONBOARDING-IA.md` to an AI coding assistant for guided setup. Code, comments and documentation are written in Portuguese.
+- **Try online (zero install):** [demo.corppane.com](https://demo.corppane.com/)
+- **AI-guided setup (recommended):** paste this into Claude Code, Codex, Antigravity, Cursor, or OpenCode:
+  ```text
+  I want to install and configure CorpPane from https://github.com/CorpPane/corppane.
+  Read ONBOARDING-IA.md first and guide me step by step.
+  ```
+- **Preflight & source build (Linux `x86_64` or `aarch64`/ARM64, Rust 1.99.1 pinned, Node.js 22+):**
+  ```bash
+  bash scripts/diagnostico-instalacao.sh
+  cargo build --release --locked --bin servico --bin motor
+  scripts/pilha-local.sh          # optional offline local stack with mock agent
+  ```
+- **Safe source updates (with SQLite backup + automatic rollback):**
+  ```bash
+  bash scripts/atualizar-da-fonte.sh --seco
+  sudo bash scripts/atualizar-da-fonte.sh
+  ```
 
-**Source-available, not open source:** licensed under the Sustainable Use License 1.0 (see `LICENSE` and `NOTICE`). Anyone, companies included, may use and modify it for free for their own internal business purposes or for personal, non-commercial use, on their own infrastructure. Selling, reselling, sublicensing, or offering CorpPane to third parties as a product or hosted service requires a commercial license from the copyright holder, Nerd Software House LTDA (`COMMERCIAL.md`). The CorpPane name and logo are not licensed with the code (`TRADEMARKS.md`). Third-party product names belong to their owners; CorpPane is not affiliated with or endorsed by them.
+### Core Capabilities
+
+- **Multi-node execution (`src/`, `docs/distribuicao-entre-nos.md`):** pair a lightweight 24/7 Linux VPS (`x86_64` or `ARM64`) with **Windows desktop PCs as heavy compute nodes** via Docker Desktop/WSL2 (`deploy/no-windows/iniciar-no-processador.ps1`) or extra Linux machines. Zero open local ports; every node connects outbound over TLS 1.3 WebSockets and enforces its own `politica.toml`.
+- **Multi-agent orchestration, failover & version radar (`dados/agentes.toml`):** runs Claude (Opus/Sonnet 5.6), OpenCode, Codex, Gemini, Grok, Antigravity, and DeepSeek over ACP, with quota tracking, automatic failover, zero-downtime `systemd` socket restarts, and a 6-hour version/model radar that notifies you when new adapters or models ship.
+- **Up to 256 SSH servers & proxy pools (`docs/servidores-nos-e-proxies.md`):** direct, `ProxyJump` bastions (up to 2 hops, no `ForwardAgent`), and pinned `cloudflared_access`, with `SHA256:` host-key pinning, vault Ed25519 keys, SSE web terminals, confined SFTP, local tunnels, plus `socks5h`/`socks5`/`http`/`https`/WARP proxy pools with exit-IP probes and ephemeral loopback tunnels.
+- **Vaults, Proton Pass & browser control:** AES-256-GCM + HKDF v2 vault, native **Proton Pass (`pass-cli`)** integration, QuickJS/TS code-mode MCP sandbox with taint tracking, external `/mcp` server, Cloudflare R2 / Google Drive / GitHub sync, Google Colab execution, and Chrome Extension `v0.5.2` (Side Panel, Ed25519 pairing, HTML citation, Muse AI, and server-side `preencher_cofre` password autofill where agents never see plaintext passwords).
+
+### Current Scope & License
+
+- **Scope:** The Rust server (`servico`), Linux node engine (`motor`), embedded Web/PWA portal, Chrome extension (`v0.5.2`), and Windows Docker/WSL2 compute node are used daily in production (built from source on `x86_64` and `ARM64`). Prebuilt signed release binaries, packaged Tauri 2 / Capacitor 8 native apps, native non-Docker Windows/macOS `motor`, and `1.0` API freeze are on the roadmap. Code and detailed guides are written in Portuguese.
+- **License (Source-Available, not open source):** [Sustainable Use License 1.0](LICENSE) (see `NOTICE` and `COMMERCIAL.md`). Free for internal business or personal non-commercial use on your own infrastructure. Selling, reselling, sublicensing, or offering CorpPane as a hosted service requires a commercial license from **Nerd Software House LTDA** (`corppane@nerdofertas.com`). Trademarks are reserved (`TRADEMARKS.md`).

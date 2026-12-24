@@ -6119,6 +6119,10 @@ impl ServicoRegras {
             .await
             .map_err(|e| Recusa::erro_interno(format!("Falha ao carregar dúvidas: {e}")))?;
         let mut duvs = Vec::new();
+        // Todas as dúvidas abertas/respondidas sempre entram (até 60); dúvidas já encerradas
+        // (`entregue`/`descartada`) ficam limitadas a 12 para não inflar `/api/orq/estado` com
+        // >100 KB de histórico morto a cada atualização.
+        let mut encerradas_qtd = 0usize;
         for r in duv_rows {
             let d = mapear_duvida(&r)?;
             if !emails_permitidos.contains(&d.email) {
@@ -6130,6 +6134,13 @@ impl ServicoRegras {
                 por_id.contains_key(&d.conversa_id)
             };
             if ok_area {
+                let eh_ativa = matches!(d.estado.as_str(), "aberta" | "respondida");
+                if !eh_ativa {
+                    if encerradas_qtd >= 12 {
+                        continue;
+                    }
+                    encerradas_qtd += 1;
+                }
                 duvs.push(d);
                 if duvs.len() >= 60 {
                     break;

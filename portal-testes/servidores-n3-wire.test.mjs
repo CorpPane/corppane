@@ -53,8 +53,9 @@ test('as 12 rotas: desafio com ação e alvo do servidor, no cabeçalho, com Ide
   eq(pedidos.length, 12);
   // Nenhum dos códigos antigos inventados no cliente sobrou.
   for (const p of pedidos) ok(/^servidor\.[a-z0-9_]+$/.test(p.acao), p.acao);
-  // Toda chamada às rotas levou chave e o desafio só no cabeçalho, nunca no corpo.
+  // Toda chamada às rotas levou X-Nucleo-Acao: 1, chave e o desafio só no cabeçalho, nunca no corpo.
   for (const c of sim.chamadas) {
+    eq(c.cab['x-nucleo-acao'], '1', `${c.metodo} ${c.caminho} sem X-Nucleo-Acao: 1`);
     ok(c.cab['idempotency-key'], `${c.metodo} ${c.caminho} sem Idempotency-Key`);
     ok(c.cab['x-nucleo-desafio-n3'], `${c.metodo} ${c.caminho} sem desafio`);
     ok(!c.corpo.includes('desafio_nivel3_id'), `${c.caminho} mandou o desafio no corpo`);
@@ -75,8 +76,12 @@ test('o simulado pega ação ou alvo divergente e falta de Idempotency-Key', asy
   // Ação certa, alvo de outro corpo: recusa também.
   const outroCorpo = A.criarApiServidores({ fetchImpl: sim.fetch, pedirDesafioN3: (a, alvo) => sim.pedirDesafio(a, { ...alvo, corpo_sha256: '0'.repeat(64) }) });
   await rejects(() => outroCorpo.atualizar('sp', { host: 'x' }, { nivel3: true }), (e) => e.codigo === 'auth.desafio_acao_divergente');
+  // Sem X-Nucleo-Acao: 403 (acesso.cabecalho_acao_obrigatorio).
+  const rSemAcao = await sim.fetch('/api/v1/servidores/testar-chave', { method: 'POST', headers: {}, body: '{"host":"h"}' });
+  eq(rSemAcao.status, 403);
+  eq((await rSemAcao.json()).erro.codigo, 'acesso.cabecalho_acao_obrigatorio');
   // Sem Idempotency-Key: 400.
-  const r = await sim.fetch('/api/v1/servidores/testar-chave', { method: 'POST', headers: {}, body: '{"host":"h"}' });
+  const r = await sim.fetch('/api/v1/servidores/testar-chave', { method: 'POST', headers: { 'X-Nucleo-Acao': '1' }, body: '{"host":"h"}' });
   eq(r.status, 400);
   eq((await r.json()).erro.codigo, 'idempotencia.chave_obrigatoria');
 });
@@ -141,6 +146,7 @@ test('pedido real do desafio: POST /api/v1/auth/nivel3/desafios com {acao_codigo
     const api = A.criarApiServidores({ fetchImpl: sim.fetch });
     await api.abrirTunel('sp', { host_remoto: 'db.interno', porta_remota: 5432 }, { nivel3: true });
     const pd = sim.chamadas.find((c) => c.caminho === '/api/v1/auth/nivel3/desafios');
+    eq(pd.cab['x-nucleo-acao'], '1');
     deq(JSON.parse(pd.corpo), { acao_codigo: 'servidor.tunel_abrir', alvo: { alvo: 'sp', operacao: 'servidor.tunel_abrir', destino: 'db.interno:5432' } });
     eq(confirmados.length, 1);
     const tn = sim.chamadas.find((c) => c.caminho === '/api/v1/servidores/sp/tuneis');

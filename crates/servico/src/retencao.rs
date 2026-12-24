@@ -21,12 +21,16 @@ use std::collections::HashSet;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sqlx::Row;
 
-use crate::banco::{self, CODIGOS, PERMISSOES, SESSOES};
+use crate::banco::{self, CODIGOS};
 use crate::canal::Codigo;
 use crate::{Srv, util};
 
 const DIA: u64 = 86_400;
+/// Inatividade mínima (24 h) para que uma sessão em estado `dormindo` (sem permissão pendente)
+/// também possa ter seus eventos de volume podados por idade ou para respeitar `teto_eventos_bytes`.
+const INATIVIDADE_DORMINDO_PODA_S: i64 = 86_400;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -88,43 +92,78 @@ pub fn limpar(srv: &Srv) -> Result<Value, String> {
     let sessoes_web = srv
         .banco
         .transacao(move |tx| crate::sessao_web::limpar_tx(tx, agora))?;
-    // Sessões que podem perder eventos de volume: fechadas e sem permissão
-    // pendente.
-    let pendentes: HashSet<String> = srv
-        .banco
-        .listar::<Value>(PERMISSOES)?
-        .into_iter()
-        .filter(|(_, p)| p["pendente"] == true)
-        .filter_map(|(_, p)| p["sessao"].as_str().map(str::to_owned))
-        .collect();
-    let fechadas: Vec<String> = srv
-        .banco
-        .listar::<Value>(SESSOES)?
-        .into_iter()
-        .filter(|(k, v)| v["estado"] == "fechada" && !pendentes.contains(k))
-        .map(|(k, _)| k)
-        .collect();
+    // Sessões que podem perder eventos de volume: fechadas e sem permissão pendente,
+    // além de sessões `dormindo` inativas há > 24 h (sem permissão pendente). Consulta direta
+    // sem carregar `dados_json` completo de `servico_sessoes` / `servico_permissoes`.
+    let pool_n = srv.banco.pool_nucleo().clone();
+    let corte_dormindo = agora.saturating_sub(INATIVIDADE_DORMINDO_PODA_S);
+    let (fechadas, dormindo_antigas): (Vec<String>, Vec<String>) = srv.banco.executar_async(
+        move || async move {
+            let pend_rows: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT sessao_id FROM servico_permissoes \
+                  WHERE json_extract(dados_json, '$.pendente') = 1",
+            )
+            .fetch_all(&pool_n)
+            .await
+            .map_err(|e| format!("retencao: ler permissoes pendentes: {e}"))?;
+            let pendentes: HashSet<String> = pend_rows.into_iter().collect();
+
+            let ses_rows = sqlx::query(
+                "SELECT sessao_id, estado, atualizado_em FROM servico_sessoes \
+                  WHERE estado IN ('fechada', 'dormindo')",
+            )
+            .fetch_all(&pool_n)
+            .await
+            .map_err(|e| format!("retencao: ler sessoes: {e}"))?;
+
+            let mut fechadas = Vec::new();
+            let mut dormindo_antigas = Vec::new();
+            for row in ses_rows {
+                let sid: String = row.try_get("sessao_id").unwrap_or_default();
+                if sid.is_empty() || pendentes.contains(&sid) {
+                    continue;
+                }
+                let estado: String = row.try_get("estado").unwrap_or_default();
+                let atu: i64 = row.try_get("atualizado_em").unwrap_or(0);
+                if estado == "fechada" {
+                    fechadas.push(sid);
+                } else if estado == "dormindo" && atu > 0 && atu <= corte_dormindo {
+                    dormindo_antigas.push(sid);
+                }
+            }
+            Ok::<_, String>((fechadas, dormindo_antigas))
+        },
+    )?;
+
+    let mut elegiveis_idade = fechadas.clone();
+    elegiveis_idade.extend(dormindo_antigas.iter().cloned());
     let (por_idade, _) = srv.banco.descartar_eventos(
-        &fechadas,
+        &elegiveis_idade,
         de_volume,
         Some(agora.saturating_sub(s(r.volume_s))),
     )?;
-    // Teto: da fechada mais antiga para a mais nova, em bloco.
+    // Teto: primeiro as fechadas (da mais antiga para a mais nova); se ainda passar do teto,
+    // poda também o volume das `dormindo` inativas há > 24 h (da mais antiga para a mais nova).
     let mut por_teto = 0u64;
     let mut tamanho = srv.banco.bytes_de_eventos()?;
     if tamanho > r.teto_eventos_bytes {
-        let mut ordem: Vec<(u64, String)> = fechadas
-            .iter()
-            .map(|f| Ok((srv.banco.ultimo_evento_da_sessao(f)?, f.clone())))
-            .collect::<Result<_, String>>()?;
-        ordem.sort();
-        for (_, f) in ordem {
+        for grupo in [&fechadas, &dormindo_antigas] {
             if tamanho <= r.teto_eventos_bytes {
                 break;
             }
-            let (n, b) = srv.banco.descartar_eventos(&[f], de_volume, None)?;
-            por_teto += n;
-            tamanho = tamanho.saturating_sub(b);
+            let mut ordem: Vec<(u64, String)> = grupo
+                .iter()
+                .map(|f| Ok((srv.banco.ultimo_evento_da_sessao(f)?, f.clone())))
+                .collect::<Result<_, String>>()?;
+            ordem.sort();
+            for (_, f) in ordem {
+                if tamanho <= r.teto_eventos_bytes {
+                    break;
+                }
+                let (n, b) = srv.banco.descartar_eventos(&[f], de_volume, None)?;
+                por_teto += n;
+                tamanho = tamanho.saturating_sub(b);
+            }
         }
     }
     // Poda segura de dedup mantendo o último `seq` por `(no_id, epoca)`.
@@ -134,5 +173,6 @@ pub fn limpar(srv: &Srv) -> Result<Value, String> {
     let mut a = relatorio.clone();
     a["tipo"] = json!("limpeza");
     srv.banco.auditar(a);
+    util::devolver_memoria_sistema();
     Ok(relatorio)
 }

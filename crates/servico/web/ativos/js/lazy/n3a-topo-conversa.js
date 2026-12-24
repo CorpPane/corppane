@@ -10,8 +10,7 @@ import { criarAvatar, definirEstadoAvatar } from '../avatar.js';
 import { txt, resumoPasta } from '../util.js';
 import { atualizarDuvidaConversa } from './n3a-duvida-conversa.js';
 import {
-  resolverIdentidadeConversa, resolverColaboradores, criarBotaoCopiarId,
-  criarSeloAgenteIdent, criarFaixaColaboradores, preencherSlot,
+  resolverIdentidadeConversa, criarBotaoCopiarId, criarSeloAgenteIdent, preencherSlot,
 } from './n3a-identidade-conversa.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -276,8 +275,8 @@ export function ligarTopoConversa(c) {
     hidden: true,
     'data-n3a-acesso-mob': '1',
   });
-  // Leo: barra própria de largura total para identidade clara do agente + botão copiar ID (#conversa ou UUID),
-  // sem comprimir título/estado/ações em `.conv-linha` no painel dividido.
+  // Identidade mobile (<= 620px): no desktop (>= 621px) especialista/modelo e #ID entram
+  // direto na barra única `.n3a-topo-bar`, reduzindo o cabeçalho sem duplicar `.conv-meta`.
   const idSlot = h('span.n3a-cab-id-slot', { hidden: true, 'data-n3a-id-slot': '1' });
   const identSlot = h('div.n3a-cab-ident-slot', { hidden: true, 'data-n3a-ident-slot': '1' });
   const identBar = h('div.n3a-cab-ident-bar', {
@@ -285,18 +284,17 @@ export function ligarTopoConversa(c) {
     'data-n3a-ident-bar': '1',
     'aria-label': 'Identidade da conversa',
   }, identSlot, idSlot);
-  const colabsSlot = h('div.n3a-colabs-slot', { hidden: true, 'data-n3a-colabs-slot': '1' });
   const linha = header.querySelector('.conv-linha');
   if (linha && typeof linha.after === 'function') {
-    linha.after(identBar, bar, mobAcesso, colabsSlot);
+    linha.after(identBar, bar, mobAcesso);
   } else {
-    header.append(identBar, bar, mobAcesso, colabsSlot);
+    header.append(identBar, bar, mobAcesso);
   }
   // Leo: a dúvida aberta da conversa, com as opções, logo acima do campo de mensagem.
   const duvida = h('div.n3a-duvida-conv', { hidden: true, 'data-n3a-duvida': '1', 'aria-label': 'Dúvida esperando tua resposta' });
   const antesDe = (c.elFila && c.elFila.parentNode) ? c.elFila : c.compositor;
   if (antesDe && antesDe.parentNode && typeof antesDe.before === 'function') antesDe.before(duvida);
-  c.n3aTopo = { bar, mobAcesso, identBar, idSlot, identSlot, colabsSlot, duvida, assin: '', identAssin: '' };
+  c.n3aTopo = { bar, mobAcesso, identBar, idSlot, identSlot, duvida, assin: '', identAssin: '' };
   ligarVista(c, header);
   const sairOrq = ouvir('orq-estado', () => {
     if (c.destruida) { sairOrq(); return; }
@@ -347,16 +345,20 @@ export function atualizarTopoConversa(c) {
 
   if (c.n3aTopo.duvida) atualizarDuvidaConversa(c.n3aTopo.duvida, info.orq.conversa_id ?? '');
 
-  // Identidade clara (especialista + @slug + ícone/modelo + botão copiar #ID) e faixa de colaboradores.
+  // Identidade clara (especialista + @slug + ícone/modelo + botão copiar #ID).
+  // A faixa "Trabalhando junto" foi removida do cabeçalho: a barra Equipe logo abaixo das sub-abas
+  // e o chip "Ligadas" já reúnem os subchats/delegados sem duplicar linhas no topo.
   const ident = resolverIdentidadeConversa(info, { sessaoId: c.sessao });
-  const colabs = resolverColaboradores(info, { sessaoId: c.sessao, conversaId: ident.conversaId });
-  const identAssin = JSON.stringify([ident, colabs]);
+  const identAssin = JSON.stringify(ident);
   if (identAssin !== c.n3aTopo.identAssin) {
     c.n3aTopo.identAssin = identAssin;
+    const seloIdentMob = criarSeloAgenteIdent(ident);
     preencherSlot(c.n3aTopo.idSlot, criarBotaoCopiarId(ident, { compacto: true }));
-    preencherSlot(c.n3aTopo.identSlot, criarSeloAgenteIdent(ident));
+    preencherSlot(c.n3aTopo.identSlot, seloIdentMob);
     if (c.n3aTopo.identBar) {
       c.n3aTopo.identBar.hidden = c.n3aTopo.identSlot.hidden && c.n3aTopo.idSlot.hidden;
+      if (seloIdentMob) c.n3aTopo.identBar.setAttribute('data-tem-ident', '1');
+      else c.n3aTopo.identBar.removeAttribute('data-tem-ident');
     }
     const btUuid = c.menu && c.menu.querySelector ? c.menu.querySelector('[data-acao="copiar-uuid-menu"]') : null;
     if (btUuid) btUuid.hidden = !(ident.conversaId > 0 && ident.sessaoId && ident.sessaoId !== String(ident.conversaId));
@@ -368,23 +370,10 @@ export function atualizarTopoConversa(c) {
     } else if (c.avatar) {
       definirEstadoAvatar(c.avatar, info.estado || 'livre', { animar: (info.estado || 'livre') !== 'fechada' });
     }
-    const faixaColabs = criarFaixaColaboradores(colabs, {
-      aoAbrir: (sid, origem, ev, ehPrincipal) => {
-        if (ehPrincipal || (ev && (ev.metaKey || ev.ctrlKey))) {
-          emitir('abrir-sessao', { sessao: sid, origem, emAba: Boolean(ev && (ev.metaKey || ev.ctrlKey)) });
-        } else if (typeof c.n3aFaz === 'function') {
-          c.n3aFaz((m) => m.abrirDelegado(c, sid, origem, ev));
-        } else {
-          emitir('abrir-sessao', { sessao: sid, origem });
-        }
-      },
-      aoExpandir: () => c.alternarEquipe(),
-    });
-    preencherSlot(c.n3aTopo.colabsSlot, faixaColabs);
   }
 
   const assin = JSON.stringify([
-    origem, pasta, nLigadas, nEsperando, c.modoEquipe, nArqs, acessoClasse, herdado, rebaixado,
+    ident, origem, pasta, nLigadas, nEsperando, c.modoEquipe, nArqs, acessoClasse, herdado, rebaixado,
   ]);
   if (assin === c.n3aTopo.assin) return false;
   c.n3aTopo.assin = assin;
@@ -396,8 +385,10 @@ export function atualizarTopoConversa(c) {
   c.n3aTopo.mobAcesso.hidden = !seloMob;
   limpar(c.n3aTopo.mobAcesso, seloMob);
 
-  // 2. Barra única compacta no desktop (>= 621px)
+  // 2. Barra única compacta no desktop (>= 621px): reúne identidade, contexto, chips e #ID
   const esq = [];
+  const seloIdentDesk = criarSeloAgenteIdent(ident);
+  if (seloIdentDesk) esq.push(seloIdentDesk);
   if (origem) {
     const sp = h('span.n3a-topo-chip-txt');
     revelarEm(sp, origem.texto);
@@ -468,8 +459,13 @@ export function atualizarTopoConversa(c) {
     dir.push(btArq);
   }
 
+  const btIdDesk = criarBotaoCopiarId(ident, { compacto: true });
+  if (btIdDesk) dir.push(btIdDesk);
+
   const temAlgo = esq.length > 0 || dir.length > 0;
   c.n3aTopo.bar.hidden = !temAlgo;
+  if (seloIdentDesk) c.n3aTopo.bar.setAttribute('data-tem-ident', '1');
+  else c.n3aTopo.bar.removeAttribute('data-tem-ident');
   limpar(c.n3aTopo.bar,
     esq.length ? h('div.n3a-topo-esq', esq) : h('div.n3a-topo-esq'),
     dir.length ? h('div.n3a-topo-dir', dir) : null,

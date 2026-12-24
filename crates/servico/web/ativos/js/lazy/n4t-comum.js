@@ -364,7 +364,7 @@ export function seletor(rotulo, opcoes, atual, attrs = {}) {
  * Diálogo com formulário. `campos` são nós; `enviar()` devolve true para fechar.
  * Erros S-44 aparecem no próprio diálogo, sem perder o que foi digitado.
  */
-export function dialogoForm({ titulo, corpo, rotuloOk = 'Salvar', perigo = false, enviar, classe = '', mostrarCancelar = true }) {
+export function dialogoForm({ titulo, corpo, rotuloOk = 'Salvar', rotuloEnviando = 'Salvando…', perigo = false, enviar, classe = '', mostrarCancelar = true }) {
   const erro = h('div.alerta', { role: 'alert', hidden: true });
   const btOk = botao(rotuloOk, { classe: perigo ? 'perigo' : 'primario', 'data-acao': 'dialogo-ok' });
   const dlg = abrirDialogo({
@@ -375,6 +375,9 @@ export function dialogoForm({ titulo, corpo, rotuloOk = 'Salvar', perigo = false
   });
   btOk.addEventListener('click', async () => {
     btOk.disabled = true;
+    btOk.setAttribute('aria-busy', 'true');
+    const rotuloOriginal = btOk.textContent;
+    btOk.textContent = rotuloEnviando;
     erro.hidden = true;
     try {
       const ok = await enviar();
@@ -382,8 +385,11 @@ export function dialogoForm({ titulo, corpo, rotuloOk = 'Salvar', perigo = false
     } catch (e) {
       erro.hidden = false;
       erro.textContent = typeof e === 'string' ? e : textoErro(e);
+      if (typeof erro.scrollIntoView === 'function') erro.scrollIntoView({ block: 'nearest' });
     } finally {
       btOk.disabled = false;
+      btOk.removeAttribute('aria-busy');
+      btOk.textContent = rotuloOriginal;
     }
   });
   return dlg;

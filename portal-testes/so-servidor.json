@@ -446,6 +446,10 @@
       "dono": "c5_cofres"
     },
     {
+      "op": "GET /api/v1/conexoes/cofres/{id}/itens",
+      "dono": "c5_cofres"
+    },
+    {
       "op": "POST /api/v1/conexoes/chaves",
       "dono": "c5_cofres"
     },
