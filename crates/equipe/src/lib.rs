@@ -26,3 +26,4 @@ pub mod memorias;
 pub mod modelos_agente;
 pub mod reservas;
 pub mod trocas;
+pub(crate) mod tx;

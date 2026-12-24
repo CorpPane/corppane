@@ -24,6 +24,8 @@ use nucleo_fundacao::recusa::Recusa;
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
 
+use crate::tx::tx_imediata;
+
 pub const ESCOPOS_MEMORIA: &[&str] = &["global", "startup", "setor", "funcionario"];
 pub const TIPOS_MEMORIA: &[&str] = &["regra", "preferencia", "fato", "metodo", "licao"];
 pub const CONFIANCAS_MEMORIA: &[&str] = &["verificada", "aprendida", "externa"];
@@ -204,33 +206,28 @@ pub(crate) fn linha_memoria(r: &sqlx::sqlite::SqliteRow) -> Result<Memoria, Recu
 }
 
 pub async fn sincronizar_fts_memoria(pool_busca: &SqlitePool, m: &Memoria) -> Result<(), Recusa> {
-    let mut tx = pool_busca
-        .begin()
-        .await
-        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-    sqlx::query("DELETE FROM memorias_fts WHERE memoria_id = ?")
-        .bind(m.id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-    if m.estado == "ativa" || m.estado == "em_disputa" {
-        sqlx::query(
-            "INSERT INTO memorias_fts (memoria_id, escopo, escopo_id, titulo, conteudo) \
-             VALUES (?, ?, ?, ?, ?)",
-        )
-        .bind(m.id)
-        .bind(&m.escopo)
-        .bind(&m.escopo_id)
-        .bind(&m.titulo)
-        .bind(&m.conteudo)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-    }
-    tx.commit()
-        .await
-        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-    Ok(())
+    tx_imediata!(pool_busca, |tx| {
+        sqlx::query("DELETE FROM memorias_fts WHERE memoria_id = ?")
+            .bind(m.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        if m.estado == "ativa" || m.estado == "em_disputa" {
+            sqlx::query(
+                "INSERT INTO memorias_fts (memoria_id, escopo, escopo_id, titulo, conteudo) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(m.id)
+            .bind(&m.escopo)
+            .bind(&m.escopo_id)
+            .bind(&m.titulo)
+            .bind(&m.conteudo)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        }
+        Ok(())
+    })
 }
 
 pub async fn remover_fts_memoria(pool_busca: &SqlitePool, id: i64) -> Result<(), Recusa> {
@@ -791,65 +788,129 @@ impl ServicoMemorias {
             .await
             .map_err(Recusa::from)?;
 
-        let mut tx = self
-            .pool_nucleo
-            .begin()
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-
-        let mut vizinhas = Vec::new();
-        for id in &ids_fts {
-            if let Some(row) = sqlx::query(
-                "SELECT * FROM memorias WHERE id = ? AND escopo = ? AND escopo_id = ? AND estado = 'ativa' \
-                 AND area_id IS ?",
-            )
-            .bind(id)
-            .bind(&escopo)
-            .bind(&escopo_id)
-            .bind(area)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?
-            {
-                vizinhas.push(linha_memoria(&row)?);
-            }
-        }
-
-        // Fallback de segurança caso FTS esteja vazio/desatualizado: confere título idêntico no mesmo escopo
-        if vizinhas.is_empty() {
-            let rows_mesmo = sqlx::query(
-                "SELECT * FROM memorias WHERE escopo = ? AND escopo_id = ? AND estado = 'ativa' \
-                 AND area_id IS ? ORDER BY atualizado_em DESC LIMIT 50",
-            )
-            .bind(&escopo)
-            .bind(&escopo_id)
-            .bind(area)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-            let tit_low = titulo.to_lowercase();
-            for r in &rows_mesmo {
-                let m = linha_memoria(r)?;
-                if m.titulo.to_lowercase() == tit_low {
-                    vizinhas.push(m);
+        let (mem_fts, resultado, disputa_titulo) = tx_imediata!(&self.pool_nucleo, |tx| {
+            let mut vizinhas = Vec::new();
+            for id in &ids_fts {
+                if let Some(row) = sqlx::query(
+                    "SELECT * FROM memorias WHERE id = ? AND escopo = ? AND escopo_id = ? AND estado = 'ativa' \
+                     AND area_id IS ?",
+                )
+                .bind(id)
+                .bind(&escopo)
+                .bind(&escopo_id)
+                .bind(area)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?
+                {
+                    vizinhas.push(linha_memoria(&row)?);
                 }
             }
-        }
 
-        let mesma_verificada = if via != "tela" {
-            vizinhas
+            // Fallback de segurança caso FTS esteja vazio/desatualizado: confere título idêntico no mesmo escopo
+            if vizinhas.is_empty() {
+                let rows_mesmo = sqlx::query(
+                    "SELECT * FROM memorias WHERE escopo = ? AND escopo_id = ? AND estado = 'ativa' \
+                     AND area_id IS ? ORDER BY atualizado_em DESC LIMIT 50",
+                )
+                .bind(&escopo)
+                .bind(&escopo_id)
+                .bind(area)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                let tit_low = titulo.to_lowercase();
+                for r in &rows_mesmo {
+                    let m = linha_memoria(r)?;
+                    if m.titulo.to_lowercase() == tit_low {
+                        vizinhas.push(m);
+                    }
+                }
+            }
+
+            let mesma_verificada = if via != "tela" {
+                vizinhas
+                    .iter()
+                    .find(|v| v.confianca == "verificada" && v.tipo == tipo)
+                    .cloned()
+            } else {
+                None
+            };
+
+            if let Some(verif) = mesma_verificada {
+                let row = sqlx::query(
+                    "INSERT INTO memorias \
+                     (area_id, escopo, escopo_id, tipo, titulo, conteudo, confianca, estado, conflita_com, fonte_conversa_id, quote_humano, criado_em, atualizado_em) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, 'em_disputa', ?, ?, ?, ?, ?) RETURNING *",
+                )
+                .bind(area)
+                .bind(&escopo)
+                .bind(&escopo_id)
+                .bind(&tipo)
+                .bind(&titulo)
+                .bind(&conteudo)
+                .bind(&confianca)
+                .bind(verif.id)
+                .bind(fonte_conversa_id)
+                .bind(&quote_humano)
+                .bind(agora_ms)
+                .bind(agora_ms)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                let nova = linha_memoria(&row)?;
+                let res = ResultadoSalvarMemoria {
+                    id: nova.id,
+                    estado: "em_disputa".to_owned(),
+                    conflita_com: Some(verif.id),
+                    atualizada: false,
+                };
+                return Ok((nova, res, Some(verif.titulo)));
+            }
+
+            let tit_low = titulo.to_lowercase();
+            let igual = vizinhas
                 .iter()
-                .find(|v| v.confianca == "verificada" && v.tipo == tipo)
-                .cloned()
-        } else {
-            None
-        };
+                .find(|v| {
+                    v.titulo.to_lowercase() == tit_low
+                        && (via == "tela" || v.confianca != "verificada")
+                })
+                .cloned();
 
-        if let Some(verif) = mesma_verificada {
+            if let Some(mut ig) = igual {
+                let novo_quote = if quote_humano.is_empty() {
+                    ig.quote_humano.clone()
+                } else {
+                    quote_humano.clone()
+                };
+                sqlx::query(
+                    "UPDATE memorias SET conteudo = ?, confianca = ?, quote_humano = ?, atualizado_em = ? WHERE id = ?",
+                )
+                .bind(&conteudo)
+                .bind(&confianca)
+                .bind(&novo_quote)
+                .bind(agora_ms)
+                .bind(ig.id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                ig.conteudo = conteudo.clone();
+                ig.confianca = confianca.clone();
+                ig.quote_humano = novo_quote;
+                ig.atualizado_em = agora_ms;
+                let res = ResultadoSalvarMemoria {
+                    id: ig.id,
+                    estado: "ativa".to_owned(),
+                    conflita_com: None,
+                    atualizada: true,
+                };
+                return Ok((ig, res, None));
+            }
+
             let row = sqlx::query(
                 "INSERT INTO memorias \
-                 (area_id, escopo, escopo_id, tipo, titulo, conteudo, confianca, estado, conflita_com, fonte_conversa_id, quote_humano, criado_em, atualizado_em) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, 'em_disputa', ?, ?, ?, ?, ?) RETURNING *",
+                 (area_id, escopo, escopo_id, tipo, titulo, conteudo, confianca, estado, fonte_conversa_id, quote_humano, criado_em, atualizado_em) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, 'ativa', ?, ?, ?, ?) RETURNING *",
             )
             .bind(area)
             .bind(&escopo)
@@ -858,7 +919,6 @@ impl ServicoMemorias {
             .bind(&titulo)
             .bind(&conteudo)
             .bind(&confianca)
-            .bind(verif.id)
             .bind(fonte_conversa_id)
             .bind(&quote_humano)
             .bind(agora_ms)
@@ -867,102 +927,31 @@ impl ServicoMemorias {
             .await
             .map_err(|e| Recusa::erro_interno(e.to_string()))?;
             let nova = linha_memoria(&row)?;
-            tx.commit()
-                .await
-                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-            sincronizar_fts_memoria(&self.pool_busca, &nova).await?;
-            if let Some(ref sino) = self.sino {
-                sino(AvisoSinoMemoria {
-                    email: email.to_owned(),
-                    texto: format!("Memória em disputa: {}", cortar_chars(&titulo, 70, true)),
-                    detalhe: format!(
-                        "Conflita com regra verificada \"{}\". Revise na aba Memória.",
-                        cortar_chars(&verif.titulo, 80, true)
-                    ),
-                    grave: true,
-                    caminho: "/#memoria".to_owned(),
-                    chave: format!("mem-disputa-{}", nova.id),
-                });
-            }
-            return Ok(ResultadoSalvarMemoria {
+            let res = ResultadoSalvarMemoria {
                 id: nova.id,
-                estado: "em_disputa".to_owned(),
-                conflita_com: Some(verif.id),
-                atualizada: false,
-            });
-        }
-
-        let tit_low = titulo.to_lowercase();
-        let igual = vizinhas
-            .iter()
-            .find(|v| {
-                v.titulo.to_lowercase() == tit_low && (via == "tela" || v.confianca != "verificada")
-            })
-            .cloned();
-
-        if let Some(mut ig) = igual {
-            let novo_quote = if quote_humano.is_empty() {
-                ig.quote_humano.clone()
-            } else {
-                quote_humano
-            };
-            sqlx::query(
-                "UPDATE memorias SET conteudo = ?, confianca = ?, quote_humano = ?, atualizado_em = ? WHERE id = ?",
-            )
-            .bind(&conteudo)
-            .bind(&confianca)
-            .bind(&novo_quote)
-            .bind(agora_ms)
-            .bind(ig.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-            tx.commit()
-                .await
-                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-            ig.conteudo = conteudo;
-            ig.confianca = confianca;
-            ig.quote_humano = novo_quote;
-            ig.atualizado_em = agora_ms;
-            sincronizar_fts_memoria(&self.pool_busca, &ig).await?;
-            return Ok(ResultadoSalvarMemoria {
-                id: ig.id,
                 estado: "ativa".to_owned(),
                 conflita_com: None,
-                atualizada: true,
+                atualizada: false,
+            };
+            Ok((nova, res, None))
+        })?;
+        sincronizar_fts_memoria(&self.pool_busca, &mem_fts).await?;
+        if let Some(verif_titulo) = disputa_titulo
+            && let Some(ref sino) = self.sino
+        {
+            sino(AvisoSinoMemoria {
+                email: email.to_owned(),
+                texto: format!("Memória em disputa: {}", cortar_chars(&titulo, 70, true)),
+                detalhe: format!(
+                    "Conflita com regra verificada \"{}\". Revise na aba Memória.",
+                    cortar_chars(&verif_titulo, 80, true)
+                ),
+                grave: true,
+                caminho: "/#memoria".to_owned(),
+                chave: format!("mem-disputa-{}", resultado.id),
             });
         }
-
-        let row = sqlx::query(
-            "INSERT INTO memorias \
-             (area_id, escopo, escopo_id, tipo, titulo, conteudo, confianca, estado, fonte_conversa_id, quote_humano, criado_em, atualizado_em) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, 'ativa', ?, ?, ?, ?) RETURNING *",
-        )
-        .bind(area)
-        .bind(&escopo)
-        .bind(&escopo_id)
-        .bind(&tipo)
-        .bind(&titulo)
-        .bind(&conteudo)
-        .bind(&confianca)
-        .bind(fonte_conversa_id)
-        .bind(&quote_humano)
-        .bind(agora_ms)
-        .bind(agora_ms)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        let nova = linha_memoria(&row)?;
-        tx.commit()
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        sincronizar_fts_memoria(&self.pool_busca, &nova).await?;
-        Ok(ResultadoSalvarMemoria {
-            id: nova.id,
-            estado: "ativa".to_owned(),
-            conflita_com: None,
-            atualizada: false,
-        })
+        Ok(resultado)
     }
 
     /// Registra aprendizado pós-turno passando obrigatoriamente pelo caminho unificado de `salvar`
@@ -1124,26 +1113,21 @@ impl ServicoMemorias {
 
     async fn abrir_interno(&self, ch: &ChamadorArea, id: i64) -> Result<Memoria, Recusa> {
         self.autorizar_memoria(ch, id, false).await?;
-        let mut tx = self
-            .pool_nucleo
-            .begin()
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        let row = sqlx::query("SELECT * FROM memorias WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?
-            .ok_or_else(|| Recusa::nao_encontrado(format!("Memória #{id} não encontrada.")))?;
-        let mut m = linha_memoria(&row)?;
-        sqlx::query("UPDATE memorias SET usos = usos + 1 WHERE id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        tx.commit()
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let mut m = tx_imediata!(&self.pool_nucleo, |tx| {
+            let row = sqlx::query("SELECT * FROM memorias WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?
+                .ok_or_else(|| Recusa::nao_encontrado(format!("Memória #{id} não encontrada.")))?;
+            let m = linha_memoria(&row)?;
+            sqlx::query("UPDATE memorias SET usos = usos + 1 WHERE id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            Ok(m)
+        })?;
         m.usos += 1;
         Ok(m)
     }
@@ -1185,79 +1169,74 @@ impl ServicoMemorias {
             )));
         }
         self.autorizar_memoria(ch, id, true).await?;
-        let mut tx = self
-            .pool_nucleo
-            .begin()
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        let row = sqlx::query("SELECT * FROM memorias WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?
-            .ok_or_else(|| Recusa::nao_encontrado("Memória não encontrada."))?;
-        let area_m = area_da_linha(&row)?;
-        let m = linha_memoria(&row)?;
-        let antiga_id = m.conflita_com;
+        let (atualizada, antiga_id, substituiu_antiga) = tx_imediata!(&self.pool_nucleo, |tx| {
+            let row = sqlx::query("SELECT * FROM memorias WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?
+                .ok_or_else(|| Recusa::nao_encontrado("Memória não encontrada."))?;
+            let area_m = area_da_linha(&row)?;
+            let m = linha_memoria(&row)?;
+            let antiga_id = m.conflita_com;
 
-        let mut substituiu_antiga = false;
-        match acao {
-            "aceitar_nova" => {
-                if let Some(aid) = antiga_id {
-                    let res = sqlx::query(
-                        "UPDATE memorias SET estado = 'substituida', atualizado_em = ? \
-                         WHERE id = ? AND area_id IS ?",
+            let mut substituiu_antiga = false;
+            match acao {
+                "aceitar_nova" => {
+                    if let Some(aid) = antiga_id {
+                        let res = sqlx::query(
+                            "UPDATE memorias SET estado = 'substituida', atualizado_em = ? \
+                             WHERE id = ? AND area_id IS ?",
+                        )
+                        .bind(agora_ms)
+                        .bind(aid)
+                        .bind(&area_m)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                        substituiu_antiga = res.rows_affected() > 0;
+                    }
+                    sqlx::query(
+                        "UPDATE memorias SET estado = 'ativa', confianca = 'verificada', \
+                         conflita_com = NULL, atualizado_em = ? WHERE id = ?",
                     )
                     .bind(agora_ms)
-                    .bind(aid)
-                    .bind(&area_m)
+                    .bind(id)
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-                    substituiu_antiga = res.rows_affected() > 0;
                 }
-                sqlx::query(
-                    "UPDATE memorias SET estado = 'ativa', confianca = 'verificada', \
-                     conflita_com = NULL, atualizado_em = ? WHERE id = ?",
-                )
-                .bind(agora_ms)
-                .bind(id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                "manter_antiga" | "arquivar" => {
+                    sqlx::query(
+                        "UPDATE memorias SET estado = 'arquivada', atualizado_em = ? WHERE id = ?",
+                    )
+                    .bind(agora_ms)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                }
+                "confirmar" => {
+                    sqlx::query(
+                        "UPDATE memorias SET confianca = 'verificada', estado = 'ativa', atualizado_em = ? WHERE id = ?",
+                    )
+                    .bind(agora_ms)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                }
+                _ => unreachable!(),
             }
-            "manter_antiga" | "arquivar" => {
-                sqlx::query(
-                    "UPDATE memorias SET estado = 'arquivada', atualizado_em = ? WHERE id = ?",
-                )
-                .bind(agora_ms)
-                .bind(id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-            }
-            "confirmar" => {
-                sqlx::query(
-                    "UPDATE memorias SET confianca = 'verificada', estado = 'ativa', atualizado_em = ? WHERE id = ?",
-                )
-                .bind(agora_ms)
-                .bind(id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-            }
-            _ => unreachable!(),
-        }
 
-        let row_pos = sqlx::query("SELECT * FROM memorias WHERE id = ?")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        let atualizada = linha_memoria(&row_pos)?;
-        tx.commit()
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            let row_pos = sqlx::query("SELECT * FROM memorias WHERE id = ?")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            let atualizada = linha_memoria(&row_pos)?;
+            Ok((atualizada, antiga_id, substituiu_antiga))
+        })?;
 
         if substituiu_antiga && let Some(aid) = antiga_id {
             remover_fts_memoria(&self.pool_busca, aid).await?;

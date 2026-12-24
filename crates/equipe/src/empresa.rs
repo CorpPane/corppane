@@ -68,6 +68,7 @@ use crate::trocas::{
     msg_espera_escopo, preparar_escopo, registrar_troca_de_modelo, soltar_escopo_da_tarefa,
     texto_das_colisoes, validar_harness_opcional,
 };
+use crate::tx::{erro_escrita_unicidade, tx_imediata};
 
 pub mod esperas;
 
@@ -1109,99 +1110,92 @@ impl ServicoEquipe {
         entrada: &EntradaConfigEmpresa,
         agora_ms: i64,
     ) -> Result<ConfigEmpresaAtual, Recusa> {
-        let mut tx = self
-            .pool_nucleo
-            .begin()
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-
-        let mut logs: Vec<(&str, String)> = Vec::new();
-        if let Some(perfil) = entrada.perfil_benchmark {
-            sqlx::query(
-                "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES ('perfil_benchmark', ?, ?) \
-                 ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor, atualizado_em = excluded.atualizado_em",
-            )
-            .bind(perfil.as_str())
-            .bind(agora_ms)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-            logs.push(("perfil_benchmark", perfil.as_str().to_owned()));
-        }
-        if let Some(aut) = entrada.autonomia {
-            let lim = aut.limitar();
-            let val =
-                serde_json::to_string(&lim).map_err(|e| Recusa::erro_interno(e.to_string()))?;
-            sqlx::query(
-                "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES ('autonomia', ?, ?) \
-                 ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor, atualizado_em = excluded.atualizado_em",
-            )
-            .bind(&val)
-            .bind(agora_ms)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-            logs.push(("autonomia", val));
-        }
-        if let Some(ob) = entrada.onboarding_concluido {
-            let val = if ob { "1" } else { "0" };
-            sqlx::query(
-                "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES ('onboarding_ok', ?, ?) \
-                 ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor, atualizado_em = excluded.atualizado_em",
-            )
-            .bind(val)
-            .bind(agora_ms)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-            logs.push(("onboarding_ok", val.to_owned()));
-        }
-        if let Some(tnl) = entrada.troca_no_limite {
-            let val = if tnl { "1" } else { "0" };
-            sqlx::query(
-                "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES ('troca_no_limite', ?, ?) \
-                 ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor, atualizado_em = excluded.atualizado_em",
-            )
-            .bind(val)
-            .bind(agora_ms)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-            logs.push(("troca_no_limite", val.to_owned()));
-        }
-        if let Some(tab) = entrada.troca_automatica_benchmark {
-            let val = if tab { "1" } else { "0" };
-            sqlx::query(
-                "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES ('troca_automatica_benchmark', ?, ?) \
-                 ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor, atualizado_em = excluded.atualizado_em",
-            )
-            .bind(val)
-            .bind(agora_ms)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-            logs.push(("troca_automatica_benchmark", val.to_owned()));
-        }
-        if let Some(mc) = entrada.colisao_escopo {
-            let val = match mc {
-                ModoColisao::Avisar => "avisar",
-                ModoColisao::Enfileirar => "enfileirar",
-            };
-            sqlx::query(
-                "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES ('colisao_escopo', ?, ?) \
-                 ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor, atualizado_em = excluded.atualizado_em",
-            )
-            .bind(val)
-            .bind(agora_ms)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-            logs.push(("colisao_escopo", val.to_owned()));
-        }
-
-        tx.commit()
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let logs: Vec<(&'static str, String)> = tx_imediata!(&self.pool_nucleo, |tx| {
+            let mut logs: Vec<(&'static str, String)> = Vec::new();
+            if let Some(perfil) = entrada.perfil_benchmark {
+                sqlx::query(
+                    "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES ('perfil_benchmark', ?, ?) \
+                     ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor, atualizado_em = excluded.atualizado_em",
+                )
+                .bind(perfil.as_str())
+                .bind(agora_ms)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                logs.push(("perfil_benchmark", perfil.as_str().to_owned()));
+            }
+            if let Some(aut) = entrada.autonomia {
+                let lim = aut.limitar();
+                let val =
+                    serde_json::to_string(&lim).map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                sqlx::query(
+                    "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES ('autonomia', ?, ?) \
+                     ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor, atualizado_em = excluded.atualizado_em",
+                )
+                .bind(&val)
+                .bind(agora_ms)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                logs.push(("autonomia", val));
+            }
+            if let Some(ob) = entrada.onboarding_concluido {
+                let val = if ob { "1" } else { "0" };
+                sqlx::query(
+                    "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES ('onboarding_ok', ?, ?) \
+                     ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor, atualizado_em = excluded.atualizado_em",
+                )
+                .bind(val)
+                .bind(agora_ms)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                logs.push(("onboarding_ok", val.to_owned()));
+            }
+            if let Some(tnl) = entrada.troca_no_limite {
+                let val = if tnl { "1" } else { "0" };
+                sqlx::query(
+                    "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES ('troca_no_limite', ?, ?) \
+                     ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor, atualizado_em = excluded.atualizado_em",
+                )
+                .bind(val)
+                .bind(agora_ms)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                logs.push(("troca_no_limite", val.to_owned()));
+            }
+            if let Some(tab) = entrada.troca_automatica_benchmark {
+                let val = if tab { "1" } else { "0" };
+                sqlx::query(
+                    "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES ('troca_automatica_benchmark', ?, ?) \
+                     ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor, atualizado_em = excluded.atualizado_em",
+                )
+                .bind(val)
+                .bind(agora_ms)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                logs.push(("troca_automatica_benchmark", val.to_owned()));
+            }
+            if let Some(mc) = entrada.colisao_escopo {
+                let val = match mc {
+                    ModoColisao::Avisar => "avisar",
+                    ModoColisao::Enfileirar => "enfileirar",
+                };
+                sqlx::query(
+                    "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES ('colisao_escopo', ?, ?) \
+                     ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor, atualizado_em = excluded.atualizado_em",
+                )
+                .bind(val)
+                .bind(agora_ms)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                logs.push(("colisao_escopo", val.to_owned()));
+            }
+            Ok(logs)
+        })?;
         for (k, v) in logs {
             self.anotar(&p.email, &p.via, "empresa-config", k, &v, agora_ms)
                 .await?;
@@ -1259,60 +1253,53 @@ impl ServicoEquipe {
         let cor = entrada.cor.as_deref().unwrap_or("#3b82f6").trim();
         let ativa = i64::from(entrada.ativa.unwrap_or(true));
 
-        let mut tx = self
-            .pool_nucleo
-            .begin()
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-
-        let row = if let Some(id) = entrada.id {
-            sqlx::query(
-                "UPDATE startups SET slug = ?, nome = ?, descricao = ?, area_trabalho = ?, \
-                 cwd_padrao = ?, repos = ?, cor = ?, regras = ?, subida_auto = ?, ativa = ?, \
-                 atualizado_em = ? WHERE id = ? RETURNING *",
-            )
-            .bind(&slug)
-            .bind(nome)
-            .bind(cortar_chars(entrada.descricao.trim(), 400, false))
-            .bind(cortar_chars(entrada.area_trabalho.trim(), 64, false))
-            .bind(&cwd)
-            .bind(&repos_json)
-            .bind(cortar_chars(cor, 24, false))
-            .bind(cortar_chars(entrada.regras.trim(), 4000, false))
-            .bind(&entrada.subida_auto)
-            .bind(ativa)
-            .bind(agora_ms)
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?
-            .ok_or_else(|| Recusa::nao_encontrado("Startup não encontrada."))?
-        } else {
-            sqlx::query(
-                "INSERT INTO startups (slug, nome, descricao, area_trabalho, cwd_padrao, repos, \
-                 cor, regras, subida_auto, ativa, criado_em, atualizado_em) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
-            )
-            .bind(&slug)
-            .bind(nome)
-            .bind(cortar_chars(entrada.descricao.trim(), 400, false))
-            .bind(cortar_chars(entrada.area_trabalho.trim(), 64, false))
-            .bind(&cwd)
-            .bind(&repos_json)
-            .bind(cortar_chars(cor, 24, false))
-            .bind(cortar_chars(entrada.regras.trim(), 4000, false))
-            .bind(&entrada.subida_auto)
-            .bind(ativa)
-            .bind(agora_ms)
-            .bind(agora_ms)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?
-        };
-        let st = linha_startup(&row)?;
-        tx.commit()
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let st = tx_imediata!(&self.pool_nucleo, |tx| {
+            let row = if let Some(id) = entrada.id {
+                sqlx::query(
+                    "UPDATE startups SET slug = ?, nome = ?, descricao = ?, area_trabalho = ?, \
+                     cwd_padrao = ?, repos = ?, cor = ?, regras = ?, subida_auto = ?, ativa = ?, \
+                     atualizado_em = ? WHERE id = ? RETURNING *",
+                )
+                .bind(&slug)
+                .bind(nome)
+                .bind(cortar_chars(entrada.descricao.trim(), 400, false))
+                .bind(cortar_chars(entrada.area_trabalho.trim(), 64, false))
+                .bind(&cwd)
+                .bind(&repos_json)
+                .bind(cortar_chars(cor, 24, false))
+                .bind(cortar_chars(entrada.regras.trim(), 4000, false))
+                .bind(&entrada.subida_auto)
+                .bind(ativa)
+                .bind(agora_ms)
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| erro_escrita_unicidade(e, "Já existe uma startup com esse slug."))?
+                .ok_or_else(|| Recusa::nao_encontrado("Startup não encontrada."))?
+            } else {
+                sqlx::query(
+                    "INSERT INTO startups (slug, nome, descricao, area_trabalho, cwd_padrao, repos, \
+                     cor, regras, subida_auto, ativa, criado_em, atualizado_em) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+                )
+                .bind(&slug)
+                .bind(nome)
+                .bind(cortar_chars(entrada.descricao.trim(), 400, false))
+                .bind(cortar_chars(entrada.area_trabalho.trim(), 64, false))
+                .bind(&cwd)
+                .bind(&repos_json)
+                .bind(cortar_chars(cor, 24, false))
+                .bind(cortar_chars(entrada.regras.trim(), 4000, false))
+                .bind(&entrada.subida_auto)
+                .bind(ativa)
+                .bind(agora_ms)
+                .bind(agora_ms)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| erro_escrita_unicidade(e, "Já existe uma startup com esse slug."))?
+            };
+            linha_startup(&row)
+        })?;
 
         let acao = if entrada.id.is_some() {
             "startup-editar"
@@ -1337,126 +1324,123 @@ impl ServicoEquipe {
         entrada: &EntradaSetor,
         agora_ms: i64,
     ) -> Result<Setor, Recusa> {
-        let mut tx = self
-            .pool_nucleo
-            .begin()
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let setor = tx_imediata!(&self.pool_nucleo, |tx| {
+            let row = if let Some(id) = entrada.id {
+                let ant_row = sqlx::query("SELECT * FROM setores WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?
+                    .ok_or_else(|| Recusa::nao_encontrado("Setor não encontrado."))?;
+                let ant = linha_setor(&ant_row)?;
+                let slug = match entrada.slug.as_deref() {
+                    Some(s) => {
+                        let norm = s.trim().to_ascii_lowercase();
+                        if !slug_entidade_valido(&norm) {
+                            return Err(Recusa::entrada_invalida("Slug de setor inválido."));
+                        }
+                        norm
+                    }
+                    None => ant.slug,
+                };
+                let nome = match entrada.nome.as_deref() {
+                    Some(n) => {
+                        let t = n.trim();
+                        if t.is_empty() || t.chars().count() > 80 {
+                            return Err(Recusa::entrada_invalida("Nome de setor inválido."));
+                        }
+                        t.to_owned()
+                    }
+                    None => ant.nome,
+                };
+                let startup_id = entrada.startup_id.unwrap_or(ant.startup_id);
+                let cor = entrada
+                    .cor
+                    .as_deref()
+                    .map(|s| cortar_chars(s.trim(), 24, false))
+                    .unwrap_or(ant.cor);
+                let icone = entrada
+                    .icone
+                    .as_deref()
+                    .map(|s| cortar_chars(s.trim(), 32, false))
+                    .unwrap_or(ant.icone);
+                let descricao = entrada
+                    .descricao
+                    .as_deref()
+                    .map(|s| cortar_chars(s.trim(), 300, false))
+                    .unwrap_or(ant.descricao);
+                let ativo = entrada.ativo.unwrap_or(ant.ativo);
 
-        let row = if let Some(id) = entrada.id {
-            let ant_row = sqlx::query("SELECT * FROM setores WHERE id = ?")
+                sqlx::query(
+                    "UPDATE setores SET startup_id = ?, slug = ?, nome = ?, cor = ?, icone = ?, \
+                     descricao = ?, ativo = ?, atualizado_em = ? WHERE id = ? RETURNING *",
+                )
+                .bind(startup_id)
+                .bind(&slug)
+                .bind(&nome)
+                .bind(&cor)
+                .bind(&icone)
+                .bind(&descricao)
+                .bind(i64::from(ativo))
+                .bind(agora_ms)
                 .bind(id)
-                .fetch_optional(&mut *tx)
+                .fetch_one(&mut *tx)
                 .await
-                .map_err(|e| Recusa::erro_interno(e.to_string()))?
-                .ok_or_else(|| Recusa::nao_encontrado("Setor não encontrado."))?;
-            let ant = linha_setor(&ant_row)?;
-            let slug = match entrada.slug.as_deref() {
-                Some(s) => {
-                    let norm = s.trim().to_ascii_lowercase();
-                    if !slug_entidade_valido(&norm) {
-                        return Err(Recusa::entrada_invalida("Slug de setor inválido."));
-                    }
-                    norm
-                }
-                None => ant.slug,
-            };
-            let nome = match entrada.nome.as_deref() {
-                Some(n) => {
-                    let t = n.trim();
-                    if t.is_empty() || t.chars().count() > 80 {
-                        return Err(Recusa::entrada_invalida("Nome de setor inválido."));
-                    }
-                    t.to_owned()
-                }
-                None => ant.nome,
-            };
-            let startup_id = entrada.startup_id.unwrap_or(ant.startup_id);
-            let cor = entrada
-                .cor
-                .as_deref()
-                .map(|s| cortar_chars(s.trim(), 24, false))
-                .unwrap_or(ant.cor);
-            let icone = entrada
-                .icone
-                .as_deref()
-                .map(|s| cortar_chars(s.trim(), 32, false))
-                .unwrap_or(ant.icone);
-            let descricao = entrada
-                .descricao
-                .as_deref()
-                .map(|s| cortar_chars(s.trim(), 300, false))
-                .unwrap_or(ant.descricao);
-            let ativo = entrada.ativo.unwrap_or(ant.ativo);
+                .map_err(|e| {
+                    erro_escrita_unicidade(e, "Já existe um setor com esse slug nessa startup.")
+                })?
+            } else {
+                let slug = entrada
+                    .slug
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| slug_entidade_valido(s))
+                    .ok_or_else(|| Recusa::entrada_invalida("Slug de setor inválido."))?;
+                let nome = entrada
+                    .nome
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.chars().count() <= 80)
+                    .ok_or_else(|| Recusa::entrada_invalida("Nome de setor inválido."))?;
+                let startup_id = entrada.startup_id.flatten();
+                let cor = cortar_chars(
+                    entrada.cor.as_deref().unwrap_or("#6366f1").trim(),
+                    24,
+                    false,
+                );
+                let icone = cortar_chars(
+                    entrada.icone.as_deref().unwrap_or("layers").trim(),
+                    32,
+                    false,
+                );
+                let descricao = cortar_chars(
+                    entrada.descricao.as_deref().unwrap_or("").trim(),
+                    300,
+                    false,
+                );
+                let ativo = entrada.ativo.unwrap_or(true);
 
-            sqlx::query(
-                "UPDATE setores SET startup_id = ?, slug = ?, nome = ?, cor = ?, icone = ?, \
-                 descricao = ?, ativo = ?, atualizado_em = ? WHERE id = ? RETURNING *",
-            )
-            .bind(startup_id)
-            .bind(&slug)
-            .bind(&nome)
-            .bind(&cor)
-            .bind(&icone)
-            .bind(&descricao)
-            .bind(i64::from(ativo))
-            .bind(agora_ms)
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?
-        } else {
-            let slug = entrada
-                .slug
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| slug_entidade_valido(s))
-                .ok_or_else(|| Recusa::entrada_invalida("Slug de setor inválido."))?;
-            let nome = entrada
-                .nome
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && s.chars().count() <= 80)
-                .ok_or_else(|| Recusa::entrada_invalida("Nome de setor inválido."))?;
-            let startup_id = entrada.startup_id.flatten();
-            let cor = cortar_chars(
-                entrada.cor.as_deref().unwrap_or("#6366f1").trim(),
-                24,
-                false,
-            );
-            let icone = cortar_chars(
-                entrada.icone.as_deref().unwrap_or("layers").trim(),
-                32,
-                false,
-            );
-            let descricao = cortar_chars(
-                entrada.descricao.as_deref().unwrap_or("").trim(),
-                300,
-                false,
-            );
-            let ativo = entrada.ativo.unwrap_or(true);
-
-            sqlx::query(
-                "INSERT INTO setores (startup_id, slug, nome, cor, icone, descricao, ativo, criado_em, atualizado_em) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
-            )
-            .bind(startup_id)
-            .bind(&slug)
-            .bind(nome)
-            .bind(&cor)
-            .bind(&icone)
-            .bind(&descricao)
-            .bind(i64::from(ativo))
-            .bind(agora_ms)
-            .bind(agora_ms)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?
-        };
-        let setor = linha_setor(&row)?;
-        tx.commit()
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                sqlx::query(
+                    "INSERT INTO setores (startup_id, slug, nome, cor, icone, descricao, ativo, criado_em, atualizado_em) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+                )
+                .bind(startup_id)
+                .bind(&slug)
+                .bind(nome)
+                .bind(&cor)
+                .bind(&icone)
+                .bind(&descricao)
+                .bind(i64::from(ativo))
+                .bind(agora_ms)
+                .bind(agora_ms)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| {
+                    erro_escrita_unicidade(e, "Já existe um setor com esse slug nessa startup.")
+                })?
+            };
+            linha_setor(&row)
+        })?;
 
         let acao = if entrada.id.is_some() {
             "setor-editar"
@@ -1553,338 +1537,333 @@ impl ServicoEquipe {
         if let Some(Some(a)) = &entrada.aparencia {
             a.validar()?;
         }
-        let mut tx = self
-            .pool_nucleo
-            .begin()
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let func = tx_imediata!(&self.pool_nucleo, |tx| {
+            let ant = if let Some(id) = entrada.id {
+                let r = sqlx::query("SELECT * FROM funcionarios WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?
+                    .ok_or_else(|| Recusa::nao_encontrado("Funcionário não encontrado."))?;
+                let a = linha_funcionario(&r)?;
+                if versao_base.is_some_and(|v| v != a.atualizado_em) {
+                    return Err(Recusa::conflito(MSG_VERSAO_DIVERGENTE));
+                }
+                Some(a)
+            } else {
+                None
+            };
 
-        let ant = if let Some(id) = entrada.id {
-            let r = sqlx::query("SELECT * FROM funcionarios WHERE id = ?")
+            let slug = match entrada.slug.as_deref() {
+                Some(s) => {
+                    let norm = s.trim().to_ascii_lowercase();
+                    if !slug_entidade_valido(&norm) {
+                        return Err(Recusa::entrada_invalida("Slug de funcionário inválido."));
+                    }
+                    norm
+                }
+                None => ant
+                    .as_ref()
+                    .map(|a| a.slug.clone())
+                    .ok_or_else(|| Recusa::entrada_invalida("Informe o slug do funcionário."))?,
+            };
+            let nome = match entrada.nome.as_deref() {
+                Some(n) => {
+                    let t = n.trim();
+                    if t.is_empty() || t.chars().count() > 80 {
+                        return Err(Recusa::entrada_invalida("Nome de funcionário inválido."));
+                    }
+                    t.to_owned()
+                }
+                None => ant
+                    .as_ref()
+                    .map(|a| a.nome.clone())
+                    .ok_or_else(|| Recusa::entrada_invalida("Informe o nome do funcionário."))?,
+            };
+
+            let papel = match entrada.papel.as_deref() {
+                Some(v) if PAPEIS.contains(&v) => v.to_owned(),
+                Some(v) => {
+                    return Err(Recusa::entrada_invalida(format!(
+                        "Papel inválido: \"{v}\"."
+                    )));
+                }
+                None => ant
+                    .as_ref()
+                    .map(|a| a.papel.clone())
+                    .unwrap_or_else(|| "executor".to_owned()),
+            };
+            let especialidade = match entrada.especialidade.as_deref() {
+                Some(v) if ESPECIALIDADES.contains(&v) => v.to_owned(),
+                Some(v) => {
+                    return Err(Recusa::entrada_invalida(format!(
+                        "Especialidade inválida: \"{v}\"."
+                    )));
+                }
+                None => ant
+                    .as_ref()
+                    .map(|a| a.especialidade.clone())
+                    .unwrap_or_else(|| "geral".to_owned()),
+            };
+            let modo_modelo = match entrada.modo_modelo.as_deref() {
+                Some(v) if MODOS_MODELO.contains(&v) => v.to_owned(),
+                Some(v) => {
+                    return Err(Recusa::entrada_invalida(format!(
+                        "modo_modelo inválido: \"{v}\"."
+                    )));
+                }
+                None => ant
+                    .as_ref()
+                    .map(|a| a.modo_modelo.clone())
+                    .unwrap_or_else(|| "benchmark".to_owned()),
+            };
+            let harness = match entrada.harness.as_deref() {
+                Some(v) if HARNESSES.contains(&v) => v.to_owned(),
+                Some(v) => {
+                    return Err(Recusa::entrada_invalida(format!(
+                        "Harness inválido: \"{v}\"."
+                    )));
+                }
+                None => ant
+                    .as_ref()
+                    .map(|a| a.harness.clone())
+                    .unwrap_or_else(|| "claude".to_owned()),
+            };
+            let modelo = match entrada.modelo.as_deref() {
+                Some(m) => {
+                    let norm = normalizar_id_modelo(Some(m));
+                    if norm.is_empty() || norm.chars().count() > 80 {
+                        return Err(Recusa::entrada_invalida("Modelo inválido."));
+                    }
+                    norm
+                }
+                None => ant
+                    .as_ref()
+                    .map(|a| a.modelo.clone())
+                    .unwrap_or_else(|| "opus".to_owned()),
+            };
+            let esforco = match entrada.esforco.as_deref() {
+                Some(s) => validar_esforco_opcional_equipe(Some(s))?.unwrap_or_default(),
+                None => ant
+                    .as_ref()
+                    .map(|a| a.esforco.clone())
+                    .unwrap_or_else(|| "medium".to_owned()),
+            };
+            if modo_modelo == "fixo" {
+                let prob = problema_na_escolha(opcoes_conta, &harness, &modelo, &esforco);
+                if !prob.is_empty() {
+                    return Err(Recusa::entrada_invalida(prob));
+                }
+            }
+
+            let fallback_harness = match entrada.fallback_harness.as_deref() {
+                Some("") => String::new(),
+                Some(v) if HARNESSES.contains(&v) => v.to_owned(),
+                Some(v) => {
+                    return Err(Recusa::entrada_invalida(format!(
+                        "fallback_harness inválido: \"{v}\"."
+                    )));
+                }
+                None => ant
+                    .as_ref()
+                    .map(|a| a.fallback_harness.clone())
+                    .unwrap_or_default(),
+            };
+            let fallback_modelo = match entrada.fallback_modelo.as_deref() {
+                Some(m) => cortar_chars(&normalizar_id_modelo(Some(m)), 80, false),
+                None => ant
+                    .as_ref()
+                    .map(|a| a.fallback_modelo.clone())
+                    .unwrap_or_default(),
+            };
+            let nivel_aprovacao = match entrada.nivel_aprovacao.as_deref() {
+                Some(v) if NIVEIS_APROVACAO.contains(&v) => v.to_owned(),
+                Some(v) => {
+                    return Err(Recusa::entrada_invalida(format!(
+                        "nivel_aprovacao inválido: \"{v}\"."
+                    )));
+                }
+                None => ant
+                    .as_ref()
+                    .map(|a| a.nivel_aprovacao.clone())
+                    .unwrap_or_else(|| "arriscado".to_owned()),
+            };
+            let cwd_padrao = match entrada.cwd_padrao.as_deref() {
+                Some(c) => validar_cwd_opcional(c)?,
+                None => ant
+                    .as_ref()
+                    .map(|a| a.cwd_padrao.clone())
+                    .unwrap_or_default(),
+            };
+            let cargo = entrada
+                .cargo
+                .as_deref()
+                .map(|s| cortar_chars(s.trim(), 140, false))
+                .unwrap_or_else(|| ant.as_ref().map(|a| a.cargo.clone()).unwrap_or_default());
+            let conta = entrada
+                .conta
+                .as_deref()
+                .map(|s| cortar_chars(s.trim(), 64, false))
+                .unwrap_or_else(|| ant.as_ref().map(|a| a.conta.clone()).unwrap_or_default());
+            let startup_id = entrada
+                .startup_id
+                .unwrap_or_else(|| ant.as_ref().and_then(|a| a.startup_id));
+            let setor_id = entrada
+                .setor_id
+                .unwrap_or_else(|| ant.as_ref().and_then(|a| a.setor_id));
+            let revisor_id = entrada
+                .revisor_id
+                .unwrap_or_else(|| ant.as_ref().and_then(|a| a.revisor_id));
+            let usar_worktree = entrada
+                .usar_worktree
+                .unwrap_or_else(|| ant.as_ref().is_some_and(|a| a.usar_worktree));
+            let instrucoes = entrada
+                .instrucoes
+                .as_deref()
+                .map(|s| cortar_chars(s.trim(), 6000, false))
+                .unwrap_or_else(|| {
+                    ant.as_ref()
+                        .map(|a| a.instrucoes.clone())
+                        .unwrap_or_default()
+                });
+            let skills = match &entrada.skills {
+                Some(v) => {
+                    if v.len() > 30 {
+                        return Err(Recusa::entrada_invalida(
+                            "Máximo de 30 skills por funcionário.",
+                        ));
+                    }
+                    v.iter()
+                        .map(|s| cortar_chars(s.trim(), 80, false))
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                }
+                None => ant.as_ref().map(|a| a.skills.clone()).unwrap_or_default(),
+            };
+            let escopo_escrita = match &entrada.escopo_escrita {
+                Some(lista) => {
+                    let raiz_str = self.raiz_area.to_string_lossy();
+                    let mut limpos = Vec::new();
+                    let mut vistos = HashSet::new();
+                    for item in lista {
+                        if let Some(norm) = normalizar_padrao(
+                            item,
+                            OndeEscopo {
+                                raiz: (!raiz_str.is_empty()).then_some(raiz_str.as_ref()),
+                                cwd: (!cwd_padrao.is_empty()).then_some(cwd_padrao.as_str()),
+                            },
+                        ) && vistos.insert(norm.clone())
+                        {
+                            limpos.push(norm);
+                        }
+                    }
+                    limpos
+                }
+                None => ant
+                    .as_ref()
+                    .map(|a| a.escopo_escrita.clone())
+                    .unwrap_or_default(),
+            };
+            let gravada = ant.as_ref().and_then(|a| a.aparencia.as_ref());
+            let aparencia = match &entrada.aparencia {
+                Some(Some(corpo)) => corpo.fundir(gravada),
+                Some(None) => None,
+                None => gravada.cloned(),
+            };
+            let ativo = entrada
+                .ativo
+                .unwrap_or_else(|| ant.as_ref().is_none_or(|a| a.ativo));
+
+            let skills_json =
+                serde_json::to_string(&skills).map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            let escopo_json = serde_json::to_string(&escopo_escrita)
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            let ap_json = match &aparencia {
+                Some(a) => {
+                    serde_json::to_string(a).map_err(|e| Recusa::erro_interno(e.to_string()))?
+                }
+                None => String::new(),
+            };
+
+            let row = if let Some(id) = entrada.id {
+                sqlx::query(
+                    "UPDATE funcionarios SET slug = ?, nome = ?, cargo = ?, startup_id = ?, setor_id = ?, \
+                     papel = ?, especialidade = ?, modo_modelo = ?, harness = ?, modelo = ?, esforco = ?, \
+                     conta = ?, escopo_escrita = ?, fallback_harness = ?, fallback_modelo = ?, cwd_padrao = ?, \
+                     usar_worktree = ?, nivel_aprovacao = ?, revisor_id = ?, instrucoes = ?, skills = ?, \
+                     aparencia = ?, ativo = ?, atualizado_em = MAX(?, atualizado_em + 1) \
+                     WHERE id = ? AND (? IS NULL OR atualizado_em = ?) RETURNING *",
+                )
+                .bind(&slug)
+                .bind(&nome)
+                .bind(&cargo)
+                .bind(startup_id)
+                .bind(setor_id)
+                .bind(&papel)
+                .bind(&especialidade)
+                .bind(&modo_modelo)
+                .bind(&harness)
+                .bind(&modelo)
+                .bind(&esforco)
+                .bind(&conta)
+                .bind(&escopo_json)
+                .bind(&fallback_harness)
+                .bind(&fallback_modelo)
+                .bind(&cwd_padrao)
+                .bind(i64::from(usar_worktree))
+                .bind(&nivel_aprovacao)
+                .bind(revisor_id)
+                .bind(&instrucoes)
+                .bind(&skills_json)
+                .bind(&ap_json)
+                .bind(i64::from(ativo))
+                .bind(agora_ms)
                 .bind(id)
+                .bind(versao_base)
+                .bind(versao_base)
                 .fetch_optional(&mut *tx)
                 .await
-                .map_err(|e| Recusa::erro_interno(e.to_string()))?
-                .ok_or_else(|| Recusa::nao_encontrado("Funcionário não encontrado."))?;
-            let a = linha_funcionario(&r)?;
-            if versao_base.is_some_and(|v| v != a.atualizado_em) {
-                return Err(Recusa::conflito(MSG_VERSAO_DIVERGENTE));
-            }
-            Some(a)
-        } else {
-            None
-        };
-
-        let slug = match entrada.slug.as_deref() {
-            Some(s) => {
-                let norm = s.trim().to_ascii_lowercase();
-                if !slug_entidade_valido(&norm) {
-                    return Err(Recusa::entrada_invalida("Slug de funcionário inválido."));
-                }
-                norm
-            }
-            None => ant
-                .as_ref()
-                .map(|a| a.slug.clone())
-                .ok_or_else(|| Recusa::entrada_invalida("Informe o slug do funcionário."))?,
-        };
-        let nome = match entrada.nome.as_deref() {
-            Some(n) => {
-                let t = n.trim();
-                if t.is_empty() || t.chars().count() > 80 {
-                    return Err(Recusa::entrada_invalida("Nome de funcionário inválido."));
-                }
-                t.to_owned()
-            }
-            None => ant
-                .as_ref()
-                .map(|a| a.nome.clone())
-                .ok_or_else(|| Recusa::entrada_invalida("Informe o nome do funcionário."))?,
-        };
-
-        let papel = match entrada.papel.as_deref() {
-            Some(v) if PAPEIS.contains(&v) => v.to_owned(),
-            Some(v) => {
-                return Err(Recusa::entrada_invalida(format!(
-                    "Papel inválido: \"{v}\"."
-                )));
-            }
-            None => ant
-                .as_ref()
-                .map(|a| a.papel.clone())
-                .unwrap_or_else(|| "executor".to_owned()),
-        };
-        let especialidade = match entrada.especialidade.as_deref() {
-            Some(v) if ESPECIALIDADES.contains(&v) => v.to_owned(),
-            Some(v) => {
-                return Err(Recusa::entrada_invalida(format!(
-                    "Especialidade inválida: \"{v}\"."
-                )));
-            }
-            None => ant
-                .as_ref()
-                .map(|a| a.especialidade.clone())
-                .unwrap_or_else(|| "geral".to_owned()),
-        };
-        let modo_modelo = match entrada.modo_modelo.as_deref() {
-            Some(v) if MODOS_MODELO.contains(&v) => v.to_owned(),
-            Some(v) => {
-                return Err(Recusa::entrada_invalida(format!(
-                    "modo_modelo inválido: \"{v}\"."
-                )));
-            }
-            None => ant
-                .as_ref()
-                .map(|a| a.modo_modelo.clone())
-                .unwrap_or_else(|| "benchmark".to_owned()),
-        };
-        let harness = match entrada.harness.as_deref() {
-            Some(v) if HARNESSES.contains(&v) => v.to_owned(),
-            Some(v) => {
-                return Err(Recusa::entrada_invalida(format!(
-                    "Harness inválido: \"{v}\"."
-                )));
-            }
-            None => ant
-                .as_ref()
-                .map(|a| a.harness.clone())
-                .unwrap_or_else(|| "claude".to_owned()),
-        };
-        let modelo = match entrada.modelo.as_deref() {
-            Some(m) => {
-                let norm = normalizar_id_modelo(Some(m));
-                if norm.is_empty() || norm.chars().count() > 80 {
-                    return Err(Recusa::entrada_invalida("Modelo inválido."));
-                }
-                norm
-            }
-            None => ant
-                .as_ref()
-                .map(|a| a.modelo.clone())
-                .unwrap_or_else(|| "opus".to_owned()),
-        };
-        let esforco = match entrada.esforco.as_deref() {
-            Some(s) => validar_esforco_opcional_equipe(Some(s))?.unwrap_or_default(),
-            None => ant
-                .as_ref()
-                .map(|a| a.esforco.clone())
-                .unwrap_or_else(|| "medium".to_owned()),
-        };
-        if modo_modelo == "fixo" {
-            let prob = problema_na_escolha(opcoes_conta, &harness, &modelo, &esforco);
-            if !prob.is_empty() {
-                return Err(Recusa::entrada_invalida(prob));
-            }
-        }
-
-        let fallback_harness = match entrada.fallback_harness.as_deref() {
-            Some("") => String::new(),
-            Some(v) if HARNESSES.contains(&v) => v.to_owned(),
-            Some(v) => {
-                return Err(Recusa::entrada_invalida(format!(
-                    "fallback_harness inválido: \"{v}\"."
-                )));
-            }
-            None => ant
-                .as_ref()
-                .map(|a| a.fallback_harness.clone())
-                .unwrap_or_default(),
-        };
-        let fallback_modelo = match entrada.fallback_modelo.as_deref() {
-            Some(m) => cortar_chars(&normalizar_id_modelo(Some(m)), 80, false),
-            None => ant
-                .as_ref()
-                .map(|a| a.fallback_modelo.clone())
-                .unwrap_or_default(),
-        };
-        let nivel_aprovacao = match entrada.nivel_aprovacao.as_deref() {
-            Some(v) if NIVEIS_APROVACAO.contains(&v) => v.to_owned(),
-            Some(v) => {
-                return Err(Recusa::entrada_invalida(format!(
-                    "nivel_aprovacao inválido: \"{v}\"."
-                )));
-            }
-            None => ant
-                .as_ref()
-                .map(|a| a.nivel_aprovacao.clone())
-                .unwrap_or_else(|| "arriscado".to_owned()),
-        };
-        let cwd_padrao = match entrada.cwd_padrao.as_deref() {
-            Some(c) => validar_cwd_opcional(c)?,
-            None => ant
-                .as_ref()
-                .map(|a| a.cwd_padrao.clone())
-                .unwrap_or_default(),
-        };
-        let cargo = entrada
-            .cargo
-            .as_deref()
-            .map(|s| cortar_chars(s.trim(), 140, false))
-            .unwrap_or_else(|| ant.as_ref().map(|a| a.cargo.clone()).unwrap_or_default());
-        let conta = entrada
-            .conta
-            .as_deref()
-            .map(|s| cortar_chars(s.trim(), 64, false))
-            .unwrap_or_else(|| ant.as_ref().map(|a| a.conta.clone()).unwrap_or_default());
-        let startup_id = entrada
-            .startup_id
-            .unwrap_or_else(|| ant.as_ref().and_then(|a| a.startup_id));
-        let setor_id = entrada
-            .setor_id
-            .unwrap_or_else(|| ant.as_ref().and_then(|a| a.setor_id));
-        let revisor_id = entrada
-            .revisor_id
-            .unwrap_or_else(|| ant.as_ref().and_then(|a| a.revisor_id));
-        let usar_worktree = entrada
-            .usar_worktree
-            .unwrap_or_else(|| ant.as_ref().is_some_and(|a| a.usar_worktree));
-        let instrucoes = entrada
-            .instrucoes
-            .as_deref()
-            .map(|s| cortar_chars(s.trim(), 6000, false))
-            .unwrap_or_else(|| {
-                ant.as_ref()
-                    .map(|a| a.instrucoes.clone())
-                    .unwrap_or_default()
-            });
-        let skills = match &entrada.skills {
-            Some(v) => {
-                if v.len() > 30 {
-                    return Err(Recusa::entrada_invalida(
-                        "Máximo de 30 skills por funcionário.",
-                    ));
-                }
-                v.iter()
-                    .map(|s| cortar_chars(s.trim(), 80, false))
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-            }
-            None => ant.as_ref().map(|a| a.skills.clone()).unwrap_or_default(),
-        };
-        let escopo_escrita = match &entrada.escopo_escrita {
-            Some(lista) => {
-                let raiz_str = self.raiz_area.to_string_lossy();
-                let mut limpos = Vec::new();
-                let mut vistos = HashSet::new();
-                for item in lista {
-                    if let Some(norm) = normalizar_padrao(
-                        item,
-                        OndeEscopo {
-                            raiz: (!raiz_str.is_empty()).then_some(raiz_str.as_ref()),
-                            cwd: (!cwd_padrao.is_empty()).then_some(cwd_padrao.as_str()),
-                        },
-                    ) && vistos.insert(norm.clone())
-                    {
-                        limpos.push(norm);
-                    }
-                }
-                limpos
-            }
-            None => ant
-                .as_ref()
-                .map(|a| a.escopo_escrita.clone())
-                .unwrap_or_default(),
-        };
-        let gravada = ant.as_ref().and_then(|a| a.aparencia.as_ref());
-        let aparencia = match &entrada.aparencia {
-            Some(Some(corpo)) => corpo.fundir(gravada),
-            Some(None) => None,
-            None => gravada.cloned(),
-        };
-        let ativo = entrada
-            .ativo
-            .unwrap_or_else(|| ant.as_ref().is_none_or(|a| a.ativo));
-
-        let skills_json =
-            serde_json::to_string(&skills).map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        let escopo_json = serde_json::to_string(&escopo_escrita)
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        let ap_json = match &aparencia {
-            Some(a) => serde_json::to_string(a).map_err(|e| Recusa::erro_interno(e.to_string()))?,
-            None => String::new(),
-        };
-
-        let row = if let Some(id) = entrada.id {
-            sqlx::query(
-                "UPDATE funcionarios SET slug = ?, nome = ?, cargo = ?, startup_id = ?, setor_id = ?, \
-                 papel = ?, especialidade = ?, modo_modelo = ?, harness = ?, modelo = ?, esforco = ?, \
-                 conta = ?, escopo_escrita = ?, fallback_harness = ?, fallback_modelo = ?, cwd_padrao = ?, \
-                 usar_worktree = ?, nivel_aprovacao = ?, revisor_id = ?, instrucoes = ?, skills = ?, \
-                 aparencia = ?, ativo = ?, atualizado_em = MAX(?, atualizado_em + 1) \
-                 WHERE id = ? AND (? IS NULL OR atualizado_em = ?) RETURNING *",
-            )
-            .bind(&slug)
-            .bind(&nome)
-            .bind(&cargo)
-            .bind(startup_id)
-            .bind(setor_id)
-            .bind(&papel)
-            .bind(&especialidade)
-            .bind(&modo_modelo)
-            .bind(&harness)
-            .bind(&modelo)
-            .bind(&esforco)
-            .bind(&conta)
-            .bind(&escopo_json)
-            .bind(&fallback_harness)
-            .bind(&fallback_modelo)
-            .bind(&cwd_padrao)
-            .bind(i64::from(usar_worktree))
-            .bind(&nivel_aprovacao)
-            .bind(revisor_id)
-            .bind(&instrucoes)
-            .bind(&skills_json)
-            .bind(&ap_json)
-            .bind(i64::from(ativo))
-            .bind(agora_ms)
-            .bind(id)
-            .bind(versao_base)
-            .bind(versao_base)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?
-            .ok_or_else(|| Recusa::conflito(MSG_VERSAO_DIVERGENTE))?
-        } else {
-            sqlx::query(
-                "INSERT INTO funcionarios (slug, nome, cargo, startup_id, setor_id, papel, especialidade, \
-                 modo_modelo, harness, modelo, esforco, conta, escopo_escrita, fallback_harness, \
-                 fallback_modelo, cwd_padrao, usar_worktree, nivel_aprovacao, revisor_id, instrucoes, \
-                 skills, aparencia, ativo, criado_em, atualizado_em) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
-            )
-            .bind(&slug)
-            .bind(&nome)
-            .bind(&cargo)
-            .bind(startup_id)
-            .bind(setor_id)
-            .bind(&papel)
-            .bind(&especialidade)
-            .bind(&modo_modelo)
-            .bind(&harness)
-            .bind(&modelo)
-            .bind(&esforco)
-            .bind(&conta)
-            .bind(&escopo_json)
-            .bind(&fallback_harness)
-            .bind(&fallback_modelo)
-            .bind(&cwd_padrao)
-            .bind(i64::from(usar_worktree))
-            .bind(&nivel_aprovacao)
-            .bind(revisor_id)
-            .bind(&instrucoes)
-            .bind(&skills_json)
-            .bind(&ap_json)
-            .bind(i64::from(ativo))
-            .bind(agora_ms)
-            .bind(agora_ms)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?
-        };
-        let func = linha_funcionario(&row)?;
-        tx.commit()
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                .map_err(|e| erro_escrita_unicidade(e, "Já existe um funcionário com esse slug."))?
+                .ok_or_else(|| Recusa::conflito(MSG_VERSAO_DIVERGENTE))?
+            } else {
+                sqlx::query(
+                    "INSERT INTO funcionarios (slug, nome, cargo, startup_id, setor_id, papel, especialidade, \
+                     modo_modelo, harness, modelo, esforco, conta, escopo_escrita, fallback_harness, \
+                     fallback_modelo, cwd_padrao, usar_worktree, nivel_aprovacao, revisor_id, instrucoes, \
+                     skills, aparencia, ativo, criado_em, atualizado_em) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+                )
+                .bind(&slug)
+                .bind(&nome)
+                .bind(&cargo)
+                .bind(startup_id)
+                .bind(setor_id)
+                .bind(&papel)
+                .bind(&especialidade)
+                .bind(&modo_modelo)
+                .bind(&harness)
+                .bind(&modelo)
+                .bind(&esforco)
+                .bind(&conta)
+                .bind(&escopo_json)
+                .bind(&fallback_harness)
+                .bind(&fallback_modelo)
+                .bind(&cwd_padrao)
+                .bind(i64::from(usar_worktree))
+                .bind(&nivel_aprovacao)
+                .bind(revisor_id)
+                .bind(&instrucoes)
+                .bind(&skills_json)
+                .bind(&ap_json)
+                .bind(i64::from(ativo))
+                .bind(agora_ms)
+                .bind(agora_ms)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| erro_escrita_unicidade(e, "Já existe um funcionário com esse slug."))?
+            };
+            linha_funcionario(&row)
+        })?;
 
         let acao = if entrada.id.is_some() {
             "funcionario-editar"
@@ -1917,87 +1896,80 @@ impl ServicoEquipe {
         if !MODOS_MODELO.contains(&entrada.modo_modelo.as_str()) {
             return Err(Recusa::entrada_invalida("modo_modelo inválido."));
         }
-        let mut tx = self
-            .pool_nucleo
-            .begin()
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        let row = sqlx::query("SELECT * FROM funcionarios WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?
-            .ok_or_else(|| Recusa::nao_encontrado("Funcionário não encontrado."))?;
-        let func = linha_funcionario(&row)?;
+        let atualizado = tx_imediata!(&self.pool_nucleo, |tx| {
+            let row = sqlx::query("SELECT * FROM funcionarios WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?
+                .ok_or_else(|| Recusa::nao_encontrado("Funcionário não encontrado."))?;
+            let func = linha_funcionario(&row)?;
 
-        let harness = match entrada.harness.as_deref() {
-            Some(h) if HARNESSES.contains(&h) => h.to_owned(),
-            Some(h) => {
-                return Err(Recusa::entrada_invalida(format!(
-                    "Harness inválido: \"{h}\"."
-                )));
+            let harness = match entrada.harness.as_deref() {
+                Some(h) if HARNESSES.contains(&h) => h.to_owned(),
+                Some(h) => {
+                    return Err(Recusa::entrada_invalida(format!(
+                        "Harness inválido: \"{h}\"."
+                    )));
+                }
+                None => func.harness.clone(),
+            };
+            let modelo = entrada
+                .modelo
+                .as_deref()
+                .map(|m| normalizar_id_modelo(Some(m)))
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| func.modelo.clone());
+            let esforco = match entrada.esforco.as_deref() {
+                Some(s) => validar_esforco_opcional_equipe(Some(s))?.unwrap_or_default(),
+                None => func.esforco.clone(),
+            };
+
+            if entrada.modo_modelo == "fixo" {
+                let prob = problema_na_escolha(opcoes_conta, &harness, &modelo, &esforco);
+                if !prob.is_empty() {
+                    return Err(Recusa::entrada_invalida(prob));
+                }
             }
-            None => func.harness.clone(),
-        };
-        let modelo = entrada
-            .modelo
-            .as_deref()
-            .map(|m| normalizar_id_modelo(Some(m)))
-            .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| func.modelo.clone());
-        let esforco = match entrada.esforco.as_deref() {
-            Some(s) => validar_esforco_opcional_equipe(Some(s))?.unwrap_or_default(),
-            None => func.esforco.clone(),
-        };
 
-        if entrada.modo_modelo == "fixo" {
-            let prob = problema_na_escolha(opcoes_conta, &harness, &modelo, &esforco);
-            if !prob.is_empty() {
-                let _ = tx.rollback().await;
-                return Err(Recusa::entrada_invalida(prob));
+            // M4: o modelo posto por aqui substitui a lista explícita (fixo sem lista = manual;
+            // benchmark sem lista = o benchmark da hora).
+            sqlx::query("DELETE FROM funcionarios_reserva WHERE funcionario_id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            if entrada.modo_modelo == "fixo" {
+                sqlx::query(
+                    "UPDATE funcionarios SET modo_modelo = 'fixo', harness = ?, modelo = ?, esforco = ?, \
+                     atualizado_em = ? WHERE id = ?",
+                )
+                .bind(&harness)
+                .bind(&modelo)
+                .bind(&esforco)
+                .bind(agora_ms)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            } else {
+                sqlx::query(
+                    "UPDATE funcionarios SET modo_modelo = 'benchmark', atualizado_em = ? WHERE id = ?",
+                )
+                .bind(agora_ms)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
             }
-        }
 
-        // M4: o modelo posto por aqui substitui a lista explícita (fixo sem lista = manual;
-        // benchmark sem lista = o benchmark da hora).
-        sqlx::query("DELETE FROM funcionarios_reserva WHERE funcionario_id = ?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        if entrada.modo_modelo == "fixo" {
-            sqlx::query(
-                "UPDATE funcionarios SET modo_modelo = 'fixo', harness = ?, modelo = ?, esforco = ?, \
-                 atualizado_em = ? WHERE id = ?",
-            )
-            .bind(&harness)
-            .bind(&modelo)
-            .bind(&esforco)
-            .bind(agora_ms)
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        } else {
-            sqlx::query(
-                "UPDATE funcionarios SET modo_modelo = 'benchmark', atualizado_em = ? WHERE id = ?",
-            )
-            .bind(agora_ms)
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        }
-
-        let pos = sqlx::query("SELECT * FROM funcionarios WHERE id = ?")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        let atualizado = linha_funcionario(&pos)?;
-        tx.commit()
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            let pos = sqlx::query("SELECT * FROM funcionarios WHERE id = ?")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            linha_funcionario(&pos)
+        })?;
 
         self.anotar(
             &p.email,
@@ -5117,60 +5089,55 @@ impl ServicoEquipe {
             if norm.is_empty() { modelo } else { norm }
         };
 
-        let mut tx = self
-            .pool_nucleo
-            .begin()
+        let (nova_id, resumo_mig) = tx_imediata!(&self.pool_nucleo, |tx| {
+            let nova_id: i64 = sqlx::query_scalar(
+                "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, estado, \
+                 orquestrada, cwd, situacao, situacao_em, situacao_de, funcionario_id, startup_id, \
+                 modelo_atual, mae_id, item_origem, resumo, rodando, rodando_desde, ultima_atividade, criado_em, atualizado_em) \
+                 VALUES (?, ?, ?, ?, ?, ?, 'ativa', 1, ?, 'trabalhando', ?, 'app', ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?) \
+                 RETURNING id",
+            )
+            .bind(email)
+            .bind(&aberta.agente)
+            .bind(&aberta.sessao)
+            .bind(if aberta.titulo.is_empty() { &titulo } else { &aberta.titulo })
+            .bind(&ant_area)
+            .bind(&ant_area_trab)
+            .bind(if aberta.cwd.is_empty() { &ant_cwd } else { &aberta.cwd })
+            .bind(agora_ms)
+            .bind(ant_func)
+            .bind(ant_startup)
+            .bind(&modelo_final)
+            .bind(ant_mae)
+            .bind(item.as_ref().map(|(iid, _)| *iid).or(ant_item_origem))
+            .bind(cortar_chars(
+                &format!("[Conversa reaberta] Continuação da conversa #{antiga_id}."),
+                200,
+                true,
+            ))
+            .bind(agora_ms)
+            .bind(agora_ms)
+            .bind(agora_ms)
+            .bind(agora_ms)
+            .fetch_one(&mut *tx)
             .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        let nova_id: i64 = sqlx::query_scalar(
-            "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, estado, \
-             orquestrada, cwd, situacao, situacao_em, situacao_de, funcionario_id, startup_id, \
-             modelo_atual, mae_id, item_origem, resumo, rodando, rodando_desde, ultima_atividade, criado_em, atualizado_em) \
-             VALUES (?, ?, ?, ?, ?, ?, 'ativa', 1, ?, 'trabalhando', ?, 'app', ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?) \
-             RETURNING id",
-        )
-        .bind(email)
-        .bind(&aberta.agente)
-        .bind(&aberta.sessao)
-        .bind(if aberta.titulo.is_empty() { &titulo } else { &aberta.titulo })
-        .bind(&ant_area)
-        .bind(&ant_area_trab)
-        .bind(if aberta.cwd.is_empty() { &ant_cwd } else { &aberta.cwd })
-        .bind(agora_ms)
-        .bind(ant_func)
-        .bind(ant_startup)
-        .bind(&modelo_final)
-        .bind(ant_mae)
-        .bind(item.as_ref().map(|(iid, _)| *iid).or(ant_item_origem))
-        .bind(cortar_chars(
-            &format!("[Conversa reaberta] Continuação da conversa #{antiga_id}."),
-            200,
-            true,
-        ))
-        .bind(agora_ms)
-        .bind(agora_ms)
-        .bind(agora_ms)
-        .bind(agora_ms)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|e| Recusa::erro_interno(format!("Falha ao gravar a sucessora: {e}")))?;
-        let resumo_mig = migrar_vinculos_mae_em_tx(
-            &mut tx,
-            &OpcoesMigracao {
-                email,
-                antiga_id,
-                nova_id,
-                agora: agora_ms,
-                motivo: &pedido.motivo,
-                retornos_embutidos: &retornos_ids,
-                migrar_itens: true,
-                arquivar_antiga: true,
-                reserva: Some(reserva),
-            },
-        )
-        .await?;
-        tx.commit().await.map_err(|e| {
-            Recusa::erro_interno(format!("Falha ao gravar a passagem de bastão: {e}"))
+            .map_err(|e| Recusa::erro_interno(format!("Falha ao gravar a sucessora: {e}")))?;
+            let resumo_mig = migrar_vinculos_mae_em_tx(
+                tx,
+                &OpcoesMigracao {
+                    email,
+                    antiga_id,
+                    nova_id,
+                    agora: agora_ms,
+                    motivo: &pedido.motivo,
+                    retornos_embutidos: &retornos_ids,
+                    migrar_itens: true,
+                    arquivar_antiga: true,
+                    reserva: Some(reserva),
+                },
+            )
+            .await?;
+            Ok((nova_id, resumo_mig))
         })?;
 
         self.anotar(
