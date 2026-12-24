@@ -459,6 +459,14 @@ async fn segredos_redacao(est: &EstadoServidores, pessoa: &str) -> SegredosRedac
         if let Some(v) = est.cofre_ssh.cofre.abrir_no_escopo(&ec, &enc)
             && v.len() >= MIN_SEGREDO_REDACAO_BYTES
         {
+            if let Ok(tok) =
+                nucleo_servidores::dominio::ssrf_e_transporte::parsear_cf_access_service_token(
+                    v.as_bytes(),
+                )
+                && tok.client_secret.len() >= MIN_SEGREDO_REDACAO_BYTES
+            {
+                out.push((nome.clone(), tok.client_secret));
+            }
             out.push((nome, Zeroizing::new(v)));
         }
     }
@@ -526,6 +534,12 @@ fn mensagem_de(codigo: &str) -> &'static str {
         "servidor.limite_instalacao" => "Limite de servidores da instalação atingido.",
         "servidor.algoritmo_inseguro" => "Algoritmo de chave não aceito.",
         "servidor.chave_cofre_incompativel" => "Chave do Cofre incompatível.",
+        "servidor.cf_access_token_invalido" => {
+            "Service Token Cloudflare Access inválido no Cofre."
+        }
+        "servidor.cf_access_token_so_cloudflared" => {
+            "Service Token Cloudflare Access só é permitido no transporte cloudflared_access."
+        }
         "servidor.transporte_indisponivel_no_contrato" => {
             "Transporte pelo nó ainda não disponível nesta instalação."
         }
@@ -733,6 +747,7 @@ const CAMPOS_PATCH_SERVIDOR: &[&str] = &[
     "bastion_id",
     "no_ponte_id",
     "hostname_access",
+    "cf_access_token_cofre_id",
     "permitir_destino_privado",
     "permitir_loopback",
     "chave_cofre_id",
@@ -938,7 +953,7 @@ fn novo_id(prefixo: &str) -> Result<String, ErroApi> {
 
 // ------------------------------------------------------------------ rota SSH e empréstimo
 
-fn destino_de(s: &ServidorSsh, rotacionado_em: i64) -> DestinoSsh {
+fn destino_de(s: &ServidorSsh, rotacionado_em: i64, cf_access_rotacionado_em: i64) -> DestinoSsh {
     DestinoSsh {
         servidor_id: s.id.clone(),
         slug: s.slug.clone(),
@@ -946,6 +961,8 @@ fn destino_de(s: &ServidorSsh, rotacionado_em: i64) -> DestinoSsh {
         host: s.host.clone(),
         porta: s.porta,
         hostname_access: s.hostname_access.clone(),
+        cf_access_token_cofre_id: s.cf_access_token_cofre_id.clone(),
+        cf_access_token_rotacionado_em: cf_access_rotacionado_em,
         usuario_remoto: s.usuario_remoto.clone(),
         chave_cofre_id: s.chave_cofre_id.clone(),
         chave_rotacionado_em: rotacionado_em,
@@ -969,7 +986,11 @@ fn destino_de(s: &ServidorSsh, rotacionado_em: i64) -> DestinoSsh {
 /// Rota do servidor com os saltos (`bastion_id`, até 2), com as chaves preparadas no cofre.
 async fn rota_de(srv: &Srv, est: &EstadoServidores, s: &ServidorSsh) -> Result<Rota, ErroApi> {
     let rot = est.cofre_ssh.preparar(srv, &s.chave_cofre_id).await?;
-    let mut rota = Rota::direta(destino_de(s, rot));
+    let cf_rot = match s.cf_access_token_cofre_id.as_deref() {
+        Some(cf_id) => est.cofre_ssh.preparar(srv, cf_id).await?,
+        None => 0,
+    };
+    let mut rota = Rota::direta(destino_de(s, rot, cf_rot));
     let mut proximo = s.bastion_id.clone();
     let mut vistos = vec![s.id.clone()];
     while let Some(bid) = proximo {
@@ -982,9 +1003,13 @@ async fn rota_de(srv: &Srv, est: &EstadoServidores, s: &ServidorSsh) -> Result<R
         }
         let b = buscar_servidor(est, &bid).await?;
         let rot_b = est.cofre_ssh.preparar(srv, &b.chave_cofre_id).await?;
+        let cf_rot_b = match b.cf_access_token_cofre_id.as_deref() {
+            Some(cf_id) => est.cofre_ssh.preparar(srv, cf_id).await?,
+            None => 0,
+        };
         vistos.push(b.id.clone());
         proximo = b.bastion_id.clone();
-        rota.saltos.push(destino_de(&b, rot_b));
+        rota.saltos.push(destino_de(&b, rot_b, cf_rot_b));
     }
     Ok(rota)
 }
@@ -1444,6 +1469,7 @@ fn visao_servidor(s: &ServidorSsh, nivel: PerfilAcesso, terminais_meus: Vec<Valu
         "tuneis_destinos_permitidos": s.tuneis_destinos_permitidos,
         "bastion_id": s.bastion_id, "no_ponte_id": s.no_ponte_id,
         "hostname_access": s.hostname_access,
+        "cf_access_token_cofre_id": s.cf_access_token_cofre_id,
         "permitir_destino_privado": s.permitir_destino_privado,
         "permitir_loopback": s.permitir_loopback,
         "origem_chave": s.origem_chave.as_str(), "chave_cofre_id": s.chave_cofre_id,
@@ -1686,6 +1712,7 @@ struct CorpoCriar {
     bastion_id: Option<String>,
     no_ponte_id: Option<String>,
     hostname_access: Option<String>,
+    cf_access_token_cofre_id: Option<String>,
     #[serde(default)]
     permitir_destino_privado: bool,
     #[serde(default)]
@@ -1842,6 +1869,51 @@ async fn chave_existente(srv: &Srv, chave_id: &str) -> Result<String, ErroApi> {
     cripto::publica_de(&k).map_err(erro_recusa)
 }
 
+/// Valida um Service Token Cloudflare Access no Cofre (`secreto_local`, escopo `time`/`restrito`,
+/// formato JSON `{"client_id","client_secret"}` ou duas linhas `CF-Access-Client-Id/Secret`).
+/// Nunca devolve nem registra o segredo.
+async fn cf_access_token_existente(srv: &Srv, chave_id: &str) -> Result<(), ErroApi> {
+    let row: Option<(String, String, String, String)> = sqlx::query_as(
+        "SELECT escopo, dono_ou_app_id, tipo_valor, valor_enc FROM chaves_cofre WHERE id = ?1",
+    )
+    .bind(chave_id)
+    .fetch_optional(srv.banco.pool_nucleo())
+    .await
+    .map_err(erro_sql)?;
+    let Some((escopo, dono, tipo, enc)) = row else {
+        return Err(erro_codigo(
+            422,
+            "servidor.chave_cofre_incompativel",
+            "Service Token não existe no Cofre.",
+        ));
+    };
+    if tipo != "secreto_local" || !matches!(escopo.as_str(), "time" | "restrito") {
+        return Err(erro_codigo(
+            422,
+            "servidor.chave_cofre_incompativel",
+            mensagem_de("servidor.chave_cofre_incompativel"),
+        ));
+    }
+    let ec = crate::agentes_contas::escopo_cofre_chave(&escopo, &dono);
+    let Some(claro) = srv
+        .agentes
+        .cofre
+        .abrir_no_escopo(&ec, &enc)
+        .map(Zeroizing::new)
+    else {
+        return Err(erro_codigo(
+            422,
+            "servidor.chave_cofre_incompativel",
+            "Service Token ilegível no Cofre.",
+        ));
+    };
+    let _token = nucleo_servidores::dominio::ssrf_e_transporte::parsear_cf_access_service_token(
+        claro.as_bytes(),
+    )
+    .map_err(erro_recusa)?;
+    Ok(())
+}
+
 /// Mesma chave pública OpenSSH: compara tipo e dados, ignora o comentário.
 fn mesma_publica_openssh(a: &str, b: &str) -> bool {
     let partes = |x: &str| {
@@ -1932,6 +2004,43 @@ async fn criar(
         };
         drop(chave_privada);
         drop(passphrase);
+        if let Some(ref cf_id) = c.cf_access_token_cofre_id {
+            if c.transporte != ModoTransporte::CloudflaredAccess {
+                if criada {
+                    let _ = sqlx::query("DELETE FROM chaves_cofre WHERE id = ?1")
+                        .bind(&chave_id)
+                        .execute(srv.banco.pool_nucleo())
+                        .await;
+                }
+                return Err(erro_codigo(
+                    400,
+                    "servidor.cf_access_token_so_cloudflared",
+                    mensagem_de("servidor.cf_access_token_so_cloudflared"),
+                ));
+            }
+            if cf_id == &chave_id {
+                if criada {
+                    let _ = sqlx::query("DELETE FROM chaves_cofre WHERE id = ?1")
+                        .bind(&chave_id)
+                        .execute(srv.banco.pool_nucleo())
+                        .await;
+                }
+                return Err(erro_codigo(
+                    422,
+                    "servidor.cf_access_token_invalido",
+                    mensagem_de("servidor.cf_access_token_invalido"),
+                ));
+            }
+            if let Err(e) = cf_access_token_existente(&srv, cf_id).await {
+                if criada {
+                    let _ = sqlx::query("DELETE FROM chaves_cofre WHERE id = ?1")
+                        .bind(&chave_id)
+                        .execute(srv.banco.pool_nucleo())
+                        .await;
+                }
+                return Err(e);
+            }
+        }
         let input = CadastroServidorInput {
             id: novo_id("srv_")?,
             slug,
@@ -1946,6 +2055,7 @@ async fn criar(
             bastion_id: c.bastion_id,
             no_ponte_id: c.no_ponte_id,
             hostname_access: c.hostname_access,
+            cf_access_token_cofre_id: c.cf_access_token_cofre_id,
             permitir_destino_privado: c.permitir_destino_privado,
             permitir_loopback: c.permitir_loopback,
             origem_chave: c.origem_chave,
@@ -2033,10 +2143,15 @@ async fn editar(
                 false,
             ));
         }
-        let nulos: Vec<&'static str> = ["bastion_id", "no_ponte_id", "hostname_access"]
-            .into_iter()
-            .filter(|k| v.get(*k).is_some_and(Value::is_null))
-            .collect();
+        let nulos: Vec<&'static str> = [
+            "bastion_id",
+            "no_ponte_id",
+            "hostname_access",
+            "cf_access_token_cofre_id",
+        ]
+        .into_iter()
+        .filter(|k| v.get(*k).is_some_and(Value::is_null))
+        .collect();
         let mut patch: AtualizacaoServidorInput = serde_json::from_value(v).map_err(|e| {
             ErroApi::novo(
                 400,
@@ -2050,7 +2165,8 @@ async fn editar(
             match k {
                 "bastion_id" => patch.bastion_id = Some(None),
                 "no_ponte_id" => patch.no_ponte_id = Some(None),
-                _ => patch.hostname_access = Some(None),
+                "hostname_access" => patch.hostname_access = Some(None),
+                _ => patch.cf_access_token_cofre_id = Some(None),
             }
         }
         // R1 `A10` + R2: a chave nova passa pela mesma conferência do cadastro, e a pública gravada é
@@ -2073,6 +2189,17 @@ async fn editar(
             }
             patch.chave_publica_openssh = Some(derivada);
         }
+        if let Some(Some(ref cf_id)) = patch.cf_access_token_cofre_id {
+            let transporte_efetivo = patch.transporte.unwrap_or(s0.transporte);
+            if transporte_efetivo != ModoTransporte::CloudflaredAccess {
+                return Err(erro_codigo(
+                    400,
+                    "servidor.cf_access_token_so_cloudflared",
+                    mensagem_de("servidor.cf_access_token_so_cloudflared"),
+                ));
+            }
+            cf_access_token_existente(&srv, cf_id).await?;
+        }
         // R1 `A9`: ambiente e usuário remoto também mudam o risco (crítico ↔ comum, outra conta).
         let n3 = patch.host.is_some()
             || patch.ambiente.is_some()
@@ -2083,6 +2210,7 @@ async fn editar(
             || patch.bastion_id.is_some()
             || patch.no_ponte_id.is_some()
             || patch.hostname_access.is_some()
+            || patch.cf_access_token_cofre_id.is_some()
             || patch.permitir_destino_privado.is_some()
             || patch.permitir_loopback.is_some()
             || patch.chave_cofre_id.is_some()
@@ -2177,7 +2305,7 @@ async fn remover(
             if c.revogar_chave_cofre {
                 let _ = sqlx::query(
                     "DELETE FROM chaves_cofre WHERE id = ?1 \
-                  AND NOT EXISTS (SELECT 1 FROM servidores_ssh WHERE chave_cofre_id = ?1)",
+                  AND NOT EXISTS (SELECT 1 FROM servidores_ssh WHERE chave_cofre_id = ?1 OR cf_access_token_cofre_id = ?1)",
                 )
                 .bind(&s.chave_cofre_id)
                 .execute(srv.banco.pool_nucleo())
@@ -2210,6 +2338,7 @@ struct CorpoTestar {
     bastion_id: Option<String>,
     no_ponte_id: Option<String>,
     hostname_access: Option<String>,
+    cf_access_token_cofre_id: Option<String>,
     #[serde(default)]
     permitir_destino_privado: bool,
     #[serde(default)]
@@ -2249,6 +2378,19 @@ async fn testar_chave(
                 "Muitos testes de chave. Aguarde.",
             ));
         }
+        let cf_access_token_rotacionado_em = if let Some(ref cf_id) = c.cf_access_token_cofre_id {
+            if c.transporte != ModoTransporte::CloudflaredAccess {
+                return Err(erro_codigo(
+                    400,
+                    "servidor.cf_access_token_so_cloudflared",
+                    mensagem_de("servidor.cf_access_token_so_cloudflared"),
+                ));
+            }
+            cf_access_token_existente(&srv, cf_id).await?;
+            est.cofre_ssh.preparar(&srv, cf_id).await?
+        } else {
+            0
+        };
         let destino = DestinoSsh {
             servidor_id: novo_id("srv_teste_")?,
             slug: "teste".to_owned(),
@@ -2256,6 +2398,8 @@ async fn testar_chave(
             host: c.host.clone(),
             porta: c.porta.unwrap_or(22),
             hostname_access: c.hostname_access,
+            cf_access_token_cofre_id: c.cf_access_token_cofre_id,
+            cf_access_token_rotacionado_em,
             usuario_remoto: c.usuario_remoto.unwrap_or_else(|| "root".to_owned()),
             chave_cofre_id: String::new(),
             chave_rotacionado_em: 0,
@@ -7577,6 +7721,7 @@ pub(crate) async fn criar_servidor_operador(
     let bastion_id = srv_obj_str(obj, "bastion_id");
     let no_ponte_id = srv_obj_str(obj, "no_ponte_id");
     let hostname_access = srv_obj_str(obj, "hostname_access");
+    let cf_access_token_cofre_id = srv_obj_str(obj, "cf_access_token_cofre_id");
     let permitir_destino_privado = srv_obj_bool(obj, "permitir_destino_privado").unwrap_or(false);
     let permitir_loopback = srv_obj_bool(obj, "permitir_loopback").unwrap_or(false);
     let origem_chave = match srv_obj_str(obj, "origem_chave") {
@@ -7604,6 +7749,16 @@ pub(crate) async fn criar_servidor_operador(
             "servidor.campo_invalido",
             "cloudflared_access exige hostname_access.",
         ));
+    }
+    if let Some(ref cf_id) = cf_access_token_cofre_id {
+        if transporte != ModoTransporte::CloudflaredAccess {
+            return Err(erro_codigo(
+                400,
+                "servidor.cf_access_token_so_cloudflared",
+                mensagem_de("servidor.cf_access_token_so_cloudflared"),
+            ));
+        }
+        cf_access_token_existente(srv, cf_id).await?;
     }
 
     if est
@@ -7661,6 +7816,7 @@ pub(crate) async fn criar_servidor_operador(
             "porta": porta,
             "usuario_remoto": usuario_remoto,
             "hostname_access": hostname_access,
+            "cf_access_token_cofre_id": cf_access_token_cofre_id,
             "origem_chave": origem_chave,
             "cofre_destino_id": cofre_id_resolvido,
         }));
@@ -7730,6 +7886,7 @@ pub(crate) async fn criar_servidor_operador(
         bastion_id,
         no_ponte_id,
         hostname_access,
+        cf_access_token_cofre_id,
         permitir_destino_privado,
         permitir_loopback,
         origem_chave,
@@ -7835,10 +7992,15 @@ pub(crate) async fn atualizar_servidor_operador(
     }
     let etag_alvo = srv_obj_str(obj_in, "etag").unwrap_or_else(|| s0.etag.clone());
     limpo.insert("etag".to_owned(), json!(etag_alvo));
-    let nulos: Vec<&'static str> = ["bastion_id", "no_ponte_id", "hostname_access"]
-        .into_iter()
-        .filter(|k| limpo.get(*k).is_some_and(Value::is_null))
-        .collect();
+    let nulos: Vec<&'static str> = [
+        "bastion_id",
+        "no_ponte_id",
+        "hostname_access",
+        "cf_access_token_cofre_id",
+    ]
+    .into_iter()
+    .filter(|k| limpo.get(*k).is_some_and(Value::is_null))
+    .collect();
     let mut patch: AtualizacaoServidorInput = serde_json::from_value(Value::Object(limpo.clone()))
         .map_err(|e| {
             erro_codigo(
@@ -7851,7 +8013,8 @@ pub(crate) async fn atualizar_servidor_operador(
         match k {
             "bastion_id" => patch.bastion_id = Some(None),
             "no_ponte_id" => patch.no_ponte_id = Some(None),
-            _ => patch.hostname_access = Some(None),
+            "hostname_access" => patch.hostname_access = Some(None),
+            _ => patch.cf_access_token_cofre_id = Some(None),
         }
     }
     if patch.chave_cofre_id.is_some() || patch.chave_publica_openssh.is_some() {
@@ -7870,6 +8033,17 @@ pub(crate) async fn atualizar_servidor_operador(
             ));
         }
         patch.chave_publica_openssh = Some(derivada);
+    }
+    if let Some(Some(ref cf_id)) = patch.cf_access_token_cofre_id {
+        let transporte_efetivo = patch.transporte.unwrap_or(s0.transporte);
+        if transporte_efetivo != ModoTransporte::CloudflaredAccess {
+            return Err(erro_codigo(
+                400,
+                "servidor.cf_access_token_so_cloudflared",
+                mensagem_de("servidor.cf_access_token_so_cloudflared"),
+            ));
+        }
+        cf_access_token_existente(srv, cf_id).await?;
     }
     if ensaiar {
         return Ok(json!({
@@ -7941,7 +8115,7 @@ pub(crate) async fn remover_servidor_operador(
     if revogar_chave_cofre {
         let _ = sqlx::query(
             "DELETE FROM chaves_cofre WHERE id = ?1 \
-             AND NOT EXISTS (SELECT 1 FROM servidores_ssh WHERE chave_cofre_id = ?1)",
+             AND NOT EXISTS (SELECT 1 FROM servidores_ssh WHERE chave_cofre_id = ?1 OR cf_access_token_cofre_id = ?1)",
         )
         .bind(&s.chave_cofre_id)
         .execute(srv.banco.pool_nucleo())
@@ -8223,6 +8397,7 @@ async fn preparar_mutacao_admin_chat_servidor(
             for k in [
                 "descricao",
                 "hostname_access",
+                "cf_access_token_cofre_id",
                 "bastion_id",
                 "no_ponte_id",
                 "cofre_destino_id",

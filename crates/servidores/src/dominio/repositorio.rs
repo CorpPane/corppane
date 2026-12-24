@@ -140,7 +140,7 @@ impl RepositorioServidoresSsh {
             "INSERT INTO servidores_ssh (
                 id, slug, nome, descricao, ambiente, estado_conexao, transporte,
                 host, porta, usuario_remoto, usuario_restrito_ro,
-                bastion_id, no_ponte_id, hostname_access,
+                bastion_id, no_ponte_id, hostname_access, cf_access_token_cofre_id,
                 permitir_destino_privado, permitir_loopback,
                 origem_chave, chave_cofre_id, chave_publica_openssh,
                 pasta_padrao, pastas_permitidas_json, tuneis_destinos_permitidos_json,
@@ -149,12 +149,12 @@ impl RepositorioServidoresSsh {
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, 'aguardando_host_key', ?6,
                 ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13,
-                ?14, ?15,
-                ?16, ?17, ?18,
-                ?19, ?20, ?21,
-                ?22, ?23, 0, ?24,
-                ?25, ?26, ?26, ?27
+                ?11, ?12, ?13, ?14,
+                ?15, ?16,
+                ?17, ?18, ?19,
+                ?20, ?21, ?22,
+                ?23, ?24, 0, ?25,
+                ?26, ?27, ?27, ?28
             )",
         )
         .bind(&input.id)
@@ -170,6 +170,7 @@ impl RepositorioServidoresSsh {
         .bind(&input.bastion_id)
         .bind(&input.no_ponte_id)
         .bind(&input.hostname_access)
+        .bind(&input.cf_access_token_cofre_id)
         .bind(bool_para_i64(input.permitir_destino_privado))
         .bind(bool_para_i64(input.permitir_loopback))
         .bind(input.origem_chave.as_str())
@@ -329,6 +330,10 @@ impl RepositorioServidoresSsh {
             .hostname_access
             .clone()
             .unwrap_or_else(|| atual.hostname_access.clone());
+        let cf_access_token_cofre_id = patch
+            .cf_access_token_cofre_id
+            .clone()
+            .unwrap_or_else(|| atual.cf_access_token_cofre_id.clone());
         let permitir_destino_privado = patch
             .permitir_destino_privado
             .unwrap_or(atual.permitir_destino_privado);
@@ -384,8 +389,15 @@ impl RepositorioServidoresSsh {
             bastion_id.as_deref(),
             no_ponte_id.as_deref(),
             hostname_access.as_deref(),
+            cf_access_token_cofre_id.as_deref(),
             permitir_no_ponte,
         )?;
+        if cf_access_token_cofre_id
+            .as_deref()
+            .is_some_and(|cf_id| cf_id == chave_cofre_id)
+        {
+            return Err(Recusa::nova(422, "servidor.cf_access_token_invalido"));
+        }
         for p in &pastas_permitidas {
             validar_pasta_absoluta(p)?;
         }
@@ -400,7 +412,8 @@ impl RepositorioServidoresSsh {
             || bastion_id != atual.bastion_id
             || no_ponte_id != atual.no_ponte_id
             || hostname_access != atual.hostname_access;
-        let mudou_chave = chave_cofre_id != atual.chave_cofre_id;
+        let mudou_chave = chave_cofre_id != atual.chave_cofre_id
+            || cf_access_token_cofre_id != atual.cf_access_token_cofre_id;
 
         let (
             estado_novo,
@@ -488,17 +501,18 @@ impl RepositorioServidoresSsh {
                 SET nome = ?1, descricao = ?2, ambiente = ?3, estado_conexao = ?4,
                     transporte = ?5, host = ?6, porta = ?7, usuario_remoto = ?8,
                     usuario_restrito_ro = ?9, bastion_id = ?10, no_ponte_id = ?11,
-                    hostname_access = ?12, permitir_destino_privado = ?13, permitir_loopback = ?14,
-                    chave_cofre_id = ?15, chave_publica_openssh = ?16,
-                    host_key_algoritmo = ?17, host_key_sha256 = ?18, host_key_publica_openssh = ?19,
-                    host_key_confirmada_por = ?20, host_key_confirmada_em = ?21,
-                    host_key_divergente_algoritmo = ?22, host_key_divergente_sha256 = ?23,
-                    host_key_divergente_em = ?24,
-                    pasta_padrao = ?25, pastas_permitidas_json = ?26,
-                    tuneis_destinos_permitidos_json = ?27, tags_json = ?28,
-                    visibilidade_pessoas = ?29, pausado = ?30, intervalo_sonda_s = ?31,
-                    atualizado_em = ?32, etag = ?33
-              WHERE id = ?34 AND etag = ?35",
+                    hostname_access = ?12, cf_access_token_cofre_id = ?13,
+                    permitir_destino_privado = ?14, permitir_loopback = ?15,
+                    chave_cofre_id = ?16, chave_publica_openssh = ?17,
+                    host_key_algoritmo = ?18, host_key_sha256 = ?19, host_key_publica_openssh = ?20,
+                    host_key_confirmada_por = ?21, host_key_confirmada_em = ?22,
+                    host_key_divergente_algoritmo = ?23, host_key_divergente_sha256 = ?24,
+                    host_key_divergente_em = ?25,
+                    pasta_padrao = ?26, pastas_permitidas_json = ?27,
+                    tuneis_destinos_permitidos_json = ?28, tags_json = ?29,
+                    visibilidade_pessoas = ?30, pausado = ?31, intervalo_sonda_s = ?32,
+                    atualizado_em = ?33, etag = ?34
+              WHERE id = ?35 AND etag = ?36",
         )
         .bind(&nome)
         .bind(&descricao)
@@ -512,6 +526,7 @@ impl RepositorioServidoresSsh {
         .bind(&bastion_id)
         .bind(&no_ponte_id)
         .bind(&hostname_access)
+        .bind(&cf_access_token_cofre_id)
         .bind(bool_para_i64(permitir_destino_privado))
         .bind(bool_para_i64(permitir_loopback))
         .bind(&chave_cofre_id)
@@ -2540,6 +2555,7 @@ fn mapear_servidor_row(r: &SqliteRow) -> Result<ServidorSsh, Recusa> {
         bastion_id: col_opt_string(r, "bastion_id")?,
         no_ponte_id: col_opt_string(r, "no_ponte_id")?,
         hostname_access: col_opt_string(r, "hostname_access")?,
+        cf_access_token_cofre_id: col_opt_string(r, "cf_access_token_cofre_id")?,
         permitir_destino_privado: col_i64(r, "permitir_destino_privado")? != 0,
         permitir_loopback: col_i64(r, "permitir_loopback")? != 0,
         origem_chave: OrigemChave::parsear(&col_string(r, "origem_chave")?)?,
@@ -2736,6 +2752,9 @@ fn mapear_erro_sql(err: sqlx::Error) -> Recusa {
     }
     if msg.contains("servidor.pedido_s24_terminal") {
         return Recusa::conflito("servidor.pedido_s24_terminal");
+    }
+    if msg.contains("servidor.cf_access_token_so_cloudflared") {
+        return Recusa::entrada_invalida("servidor.cf_access_token_so_cloudflared");
     }
     if msg.contains("servidor.auditoria_somente_acrescimo") {
         return Recusa::proibido("servidor.auditoria_somente_acrescimo");

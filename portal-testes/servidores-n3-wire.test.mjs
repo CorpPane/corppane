@@ -156,8 +156,8 @@ test('pedido real do desafio: POST /api/v1/auth/nivel3/desafios com {acao_codigo
   }
 });
 
-test('null explícito em bastion_id/no_ponte_id/hostname_access exige Nível 3, como no Rust', async () => {
-  for (const k of ['bastion_id', 'no_ponte_id', 'hostname_access']) {
+test('null explícito em bastion_id/no_ponte_id/hostname_access/cf_access_token_cofre_id exige Nível 3, como no Rust', async () => {
+  for (const k of ['bastion_id', 'no_ponte_id', 'hostname_access', 'cf_access_token_cofre_id']) {
     ok(A.exigeNivel3Edicao({ [k]: null }), `${k}: null`);
     const { sim, api, pedidos } = montar();
     await api.atualizar('sp', { [k]: null }, { nivel3: A.exigeNivel3Edicao({ [k]: null }) });
@@ -274,5 +274,104 @@ test('sem crypto.subtle (http:// na rede local): a chave da intenção segue est
     deq(sim.atendidas.map((x) => x.rota), ['testar_chave', 'tunel_abrir', 'terminal']);
   } finally {
     if (original) Object.defineProperty(globalThis, 'crypto', original);
+  }
+});
+
+test('UI modalConectar e modalEditar: cf_access_token_cofre_id opcional em cloudflared_access', async () => {
+  const { instalarDomFalso } = await import('./dom-falso.mjs');
+  const { estado } = await import('../crates/servico/web/ativos/js/estado.js');
+  const { abrirModalServidor } = await import('../crates/servico/web/ativos/js/lazy/servidores-modais.js');
+  const esp = (ms = 15) => new Promise((r) => setTimeout(r, ms));
+  const soltar = instalarDomFalso();
+  const prevEu = estado.eu;
+  estado.eu = { tipo_ator: 'pessoa', papel: 'administrador', escopo_acesso: 'completo', pessoa: 'adm' };
+  const avisos = document.createElement('div');
+  avisos.setAttribute('id', 'avisos');
+  document.body.append(avisos);
+  try {
+    const chamadas = [];
+    const apiFake = {
+      async listarChavesCofre() {
+        return {
+          dados: {
+            chaves: [
+              { id: 'chv_cf_1', nome: 'CF_ACCESS_TUNEL', tipo_valor: 'secreto_local', sufixo: '…cf' },
+              { id: 'chv_ext_1', nome: 'EXT_IGNORADA', tipo_valor: 'referencia_externa', sufixo: '' },
+            ],
+          },
+        };
+      },
+      async testarChave(corpo) {
+        chamadas.push({ rota: 'testarChave', corpo });
+        return { dados: { algoritmo: 'ssh-ed25519', tipo_chave: 'ed25519', impressao_digital_sha256: 'SHA256:1234567890123456789012345678901234567890123', rtt_ms: 12 } };
+      },
+      async criar(corpo) {
+        chamadas.push({ rota: 'criar', corpo });
+        return { dados: { servidor: { id: 'srv_novo_1' } } };
+      },
+      async atualizar(id, patch, opts) {
+        chamadas.push({ rota: 'atualizar', id, patch, opts });
+        return { dados: { ok: true } };
+      },
+    };
+    const storeFake = { estado: { capacidades: {}, servidores_ssh: [], nos: [] }, async carregarPainel() {} };
+
+    // 1) modalConectar: ao trocar para cloudflared_access, carrega chaves secreto_local e envia cf_access_token_cofre_id
+    const dlg1 = abrirModalServidor('conectar', null, { api: apiFake, store: storeFake });
+    const selects1 = [...document.querySelectorAll('select')];
+    const selTransp = selects1.find((s) => [...s.querySelectorAll('option')].some((o) => o.value === 'cloudflared_access'));
+    ok(selTransp, 'select de transporte');
+    selTransp.value = 'cloudflared_access';
+    selTransp.dispatch('change');
+    await esp();
+    const selCf = [...document.querySelectorAll('select')].find((s) => [...s.querySelectorAll('option')].some((o) => o.value === 'chv_cf_1'));
+    ok(selCf, 'select de Service Token carregou chv_cf_1');
+    ok(![...selCf.querySelectorAll('option')].some((o) => o.value === 'chv_ext_1'), 'referencia_externa filtrada');
+    const inHostAccess = [...document.querySelectorAll('input')].find(
+      (i) => i.getAttribute('placeholder') === 'ssh.exemplo.com',
+    );
+    ok(inHostAccess, 'input hostname_access');
+    inHostAccess.value = 'ssh.exemplo.com';
+    selCf.value = 'chv_cf_1';
+    const inputs = [...document.querySelectorAll('input')];
+    inputs.find((i) => i.getAttribute('placeholder') === 'vps-prod').value = 'tunel-teste';
+    inputs.find((i) => (i.getAttribute('placeholder') || '').includes('198.51.100.10')).value = 'ssh.exemplo.com';
+    inputs.find((i) => i.getAttribute('placeholder') === 'operador').value = 'ops';
+    const btTestar = [...document.querySelectorAll('button')].find((b) => b.textContent.includes('Testar e obter chave'));
+    btTestar.dispatch('click');
+    await esp();
+    const tCall = chamadas.find((c) => c.rota === 'testarChave');
+    ok(tCall, 'testarChave chamado');
+    eq(tCall.corpo.cf_access_token_cofre_id, 'chv_cf_1');
+    const btSalvar = [...document.querySelectorAll('button')].find((b) => b.textContent.includes('Salvar pendente'));
+    btSalvar.dispatch('click');
+    await esp();
+    const cCall = chamadas.find((c) => c.rota === 'criar');
+    ok(cCall, 'criar chamado');
+    eq(cCall.corpo.cf_access_token_cofre_id, 'chv_cf_1');
+    dlg1.close();
+
+    // 2) modalEditar em cloudflared_access: limpar Service Token envia null e marca Nível 3
+    const srvCf = {
+      id: 'srv_cf_ed', nome: 'Tunel', ambiente: 'desenvolvimento', transporte: 'cloudflared_access',
+      host: 'ssh.exemplo.com', porta: 22, usuario_remoto: 'ops', pasta_padrao: '/',
+      hostname_access: 'ssh.exemplo.com', cf_access_token_cofre_id: 'chv_cf_1', etag: 'et1',
+    };
+    const dlg2 = abrirModalServidor('editar', srvCf, { api: apiFake, store: storeFake });
+    await esp();
+    const selCfEd = [...document.querySelectorAll('select')].find((s) => [...s.querySelectorAll('option')].some((o) => o.value === 'chv_cf_1'));
+    ok(selCfEd, 'select de Service Token no modalEditar');
+    selCfEd.value = '';
+    const btSalvarEd = [...document.querySelectorAll('button')].find((b) => b.textContent.includes('Salvar alterações'));
+    btSalvarEd.dispatch('click');
+    await esp();
+    const uCall = chamadas.find((c) => c.rota === 'atualizar');
+    ok(uCall, 'atualizar chamado');
+    eq(uCall.patch.cf_access_token_cofre_id, null);
+    eq(uCall.opts.nivel3, true);
+    dlg2.close();
+  } finally {
+    estado.eu = prevEu;
+    soltar();
   }
 });

@@ -152,6 +152,7 @@ function modalConectar(apiSrv, store, deps) {
   const inPasta = h('input', { type: 'text', placeholder: '/srv/app' });
 
   const inHostAccess = h('input', { type: 'text', placeholder: 'ssh.exemplo.com' });
+  const selCfAccessToken = h('select', {}, h('option', { value: '' }, 'Nenhum (túnel sem Service Token)'));
   const selBastion = h('select', {},
     h('option', { value: '' }, 'Selecione um servidor bastion…'),
     ...(store.estado.servidores_ssh || [])
@@ -199,8 +200,17 @@ function modalConectar(apiSrv, store, deps) {
 
   function atualizarCondicionais() {
     const t = selTransp.value;
-    if (t === 'cloudflared_access') limpar(boxCond, campo('Hostname Access (FQDN)', inHostAccess));
-    else if (t === 'proxy_jump') limpar(boxCond, campo('Servidor bastion', selBastion));
+    if (t === 'cloudflared_access') {
+      carregarChavesCofre();
+      limpar(boxCond,
+        campo('Hostname Access (FQDN)', inHostAccess),
+        campo(
+          'Service Token Cloudflare Access no cofre (opcional)',
+          selCfAccessToken,
+          'Segredo local (time/restrito) em JSON {"client_id":"...","client_secret":"..."}. Vazio para túneis sem Access.',
+        ),
+      );
+    } else if (t === 'proxy_jump') limpar(boxCond, campo('Servidor bastion', selBastion));
     else if (t === 'no_ponte') limpar(boxCond, campo('Nó intermediário', selNoPonte));
     else limpar(boxCond);
 
@@ -215,12 +225,15 @@ function modalConectar(apiSrv, store, deps) {
     try {
       const { dados } = await apiSrv.listarChavesCofre();
       const elegiveis = (dados.chaves || []).filter((c) => c && c.tipo_valor === 'secreto_local');
-      limpar(selChaveCofre,
-        h('option', { value: '' }, elegiveis.length ? 'Escolha uma chave do cofre…' : 'Nenhuma chave secreto_local elegível'),
+      const opcoes = (vazio) => [
+        h('option', { value: '' }, vazio),
         ...elegiveis.map((c) => h('option', { value: c.id }, `${revelarTexto(c.nome, c.id)} ${c.sufixo ? `(${revelarTexto(c.sufixo)})` : ''}`)),
-      );
+      ];
+      limpar(selChaveCofre, ...opcoes(elegiveis.length ? 'Escolha uma chave do cofre…' : 'Nenhuma chave secreto_local elegível'));
+      limpar(selCfAccessToken, ...opcoes('Nenhum (túnel sem Service Token)'));
     } catch (e) {
       limpar(selChaveCofre, h('option', { value: '' }, mensagemAmigavel(e)));
+      limpar(selCfAccessToken, h('option', { value: '' }, mensagemAmigavel(e)));
     }
   }
 
@@ -261,7 +274,10 @@ function modalConectar(apiSrv, store, deps) {
     };
     const pasta = txt(inPasta.value).trim();
     if (pasta) payload.pasta_padrao = pasta;
-    if (payload.transporte === 'cloudflared_access') payload.hostname_access = txt(inHostAccess.value).trim();
+    if (payload.transporte === 'cloudflared_access') {
+      payload.hostname_access = txt(inHostAccess.value).trim();
+      if (selCfAccessToken.value) payload.cf_access_token_cofre_id = selCfAccessToken.value;
+    }
     if (payload.transporte === 'proxy_jump') payload.bastion_id = selBastion.value;
     if (payload.transporte === 'no_ponte') payload.no_ponte_id = selNoPonte.value;
     if (payload.origem_chave === 'cofre_existente') payload.chave_id = selChaveCofre.value;
@@ -293,6 +309,7 @@ function modalConectar(apiSrv, store, deps) {
         bastion_id: p.bastion_id || undefined,
         no_ponte_id: p.no_ponte_id || undefined,
         hostname_access: p.hostname_access || undefined,
+        cf_access_token_cofre_id: p.cf_access_token_cofre_id || undefined,
         permitir_destino_privado: p.permitir_destino_privado,
         permitir_loopback: p.permitir_loopback,
       };
@@ -844,11 +861,29 @@ function modalEditar(srv, apiSrv, store) {
   const inPorta = h('input', { type: 'number', value: String(srv.porta || 22), min: '1', max: '65535' });
   const inUser = h('input', { type: 'text', value: txt(srv.usuario_remoto) });
   const inPasta = h('input', { type: 'text', value: txt(srv.pasta_padrao) });
+  const ehCfAccess = srv.transporte === 'cloudflared_access';
+  const inHostAccess = ehCfAccess ? h('input', { type: 'text', value: txt(srv.hostname_access), placeholder: 'ssh.exemplo.com' }) : null;
+  const cfAtual = txt(srv.cf_access_token_cofre_id);
+  const selCfAccess = ehCfAccess ? h('select', {},
+    h('option', { value: '' }, 'Nenhum (túnel sem Service Token)'),
+    cfAtual ? h('option', { value: cfAtual, selected: true }, cfAtual) : null,
+  ) : null;
+  if (ehCfAccess) {
+    apiSrv.listarChavesCofre().then(({ dados }) => {
+      const elegiveis = (dados.chaves || []).filter((c) => c && c.tipo_valor === 'secreto_local');
+      const achouAtual = !cfAtual || elegiveis.some((c) => c.id === cfAtual);
+      limpar(selCfAccess,
+        h('option', { value: '', selected: !cfAtual }, 'Nenhum (túnel sem Service Token)'),
+        !achouAtual ? h('option', { value: cfAtual, selected: true }, `${cfAtual} (atual)`) : null,
+        ...elegiveis.map((c) => h('option', { value: c.id, selected: c.id === cfAtual }, `${revelarTexto(c.nome, c.id)} ${c.sufixo ? `(${revelarTexto(c.sufixo)})` : ''}`)),
+      );
+    }).catch(() => {});
+  }
   const chkRo = h('input', { type: 'checkbox', checked: !!srv.usuario_restrito_ro });
   const chkPriv = h('input', { type: 'checkbox', checked: !!srv.permitir_destino_privado });
   const chkLoop = h('input', { type: 'checkbox', checked: !!srv.permitir_loopback });
   const avisoReset = h('div.faixa.vez', { hidden: true },
-    'Alterar host ou porta exige Nível 3, limpa o pin atual e retorna o servidor para aguardando_host_key.');
+    'Alterar host, porta ou hostname Access exige Nível 3, limpa o pin atual e retorna o servidor para aguardando_host_key.');
   const msg = h('p.erro-msg', { hidden: true, role: 'alert' });
 
   function montarPatch() {
@@ -859,6 +894,11 @@ function modalEditar(srv, apiSrv, store) {
     if (Number(inPorta.value) !== Number(srv.porta || 22)) p.porta = Number(inPorta.value);
     if (txt(inUser.value).trim() !== txt(srv.usuario_remoto)) p.usuario_remoto = txt(inUser.value).trim();
     if (txt(inPasta.value).trim() !== txt(srv.pasta_padrao)) p.pasta_padrao = txt(inPasta.value).trim();
+    if (ehCfAccess) {
+      if (txt(inHostAccess.value).trim() !== txt(srv.hostname_access)) p.hostname_access = txt(inHostAccess.value).trim();
+      const novoCf = txt(selCfAccess.value).trim();
+      if (novoCf !== cfAtual) p.cf_access_token_cofre_id = novoCf || null;
+    }
     if (!!chkRo.checked !== !!srv.usuario_restrito_ro) p.usuario_restrito_ro = !!chkRo.checked;
     if (!!chkPriv.checked !== !!srv.permitir_destino_privado) p.permitir_destino_privado = !!chkPriv.checked;
     if (!!chkLoop.checked !== !!srv.permitir_loopback) p.permitir_loopback = !!chkLoop.checked;
@@ -868,6 +908,7 @@ function modalEditar(srv, apiSrv, store) {
   const checarAviso = () => { avisoReset.hidden = !alteraDestinoHostKey(montarPatch(), srv); };
   inHost.addEventListener('input', checarAviso);
   inPorta.addEventListener('input', checarAviso);
+  if (inHostAccess) inHostAccess.addEventListener('input', checarAviso);
 
   let dlg;
   const chaveEdicao = chaveDaIntencao();
@@ -894,6 +935,8 @@ function modalEditar(srv, apiSrv, store) {
         campo('Nome', inNome), campo('Ambiente', selAmb),
         campo('Host', inHost), campo('Porta', inPorta),
         campo('Usuário remoto', inUser), campo('Pasta padrão', inPasta),
+        inHostAccess ? campo('Hostname Access (FQDN)', inHostAccess) : null,
+        selCfAccess ? campo('Service Token Cloudflare Access (cofre)', selCfAccess) : null,
       ),
       h('label.srv-cab', chkRo, h('span', 'Usuário remoto dedicado somente leitura sem privilégios')),
       h('label.srv-cab', chkPriv, h('span', 'Permitir destino privado RFC 1918/ULA/CGNAT (Nível 3)')),

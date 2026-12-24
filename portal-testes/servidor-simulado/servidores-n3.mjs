@@ -8,8 +8,8 @@ import { createHash } from 'node:crypto';
 const CRITICOS = new Set(['producao', 'banco']);
 const CAMPOS_PATCH_N3 = [
   'host', 'ambiente', 'usuario_remoto', 'usuario_restrito_ro', 'porta', 'transporte', 'bastion_id',
-  'no_ponte_id', 'hostname_access', 'permitir_destino_privado', 'permitir_loopback', 'chave_cofre_id',
-  'chave_publica_openssh', 'tuneis_destinos_permitidos',
+  'no_ponte_id', 'hostname_access', 'cf_access_token_cofre_id', 'permitir_destino_privado',
+  'permitir_loopback', 'chave_cofre_id', 'chave_publica_openssh', 'tuneis_destinos_permitidos',
 ];
 
 /** `json_canonico` do servidor: chaves ordenadas recursivamente, sem espaço. */

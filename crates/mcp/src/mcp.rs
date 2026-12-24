@@ -1285,6 +1285,7 @@ pub fn catalogo_ferramentas_servidores(prefixo: &str) -> Vec<DefinicaoFerramenta
                 "usuario_remoto": { "type": "string", "minLength": 1, "maxLength": 64 },
                 "usuario_restrito_ro": { "type": "boolean" },
                 "hostname_access": { "type": "string", "maxLength": 253 },
+                "cf_access_token_cofre_id": { "type": "string", "maxLength": 128 },
                 "bastion_id": { "type": "string", "maxLength": 64 },
                 "no_ponte_id": { "type": "string", "maxLength": 64 },
                 "permitir_destino_privado": { "type": "boolean" },

@@ -52795,6 +52795,9 @@
                   "hostname_access": {
                     "type": "string"
                   },
+                  "cf_access_token_cofre_id": {
+                    "type": "string"
+                  },
                   "permitir_destino_privado": {
                     "type": "boolean"
                   },
@@ -53053,6 +53056,9 @@
                     "type": "string"
                   },
                   "hostname_access": {
+                    "type": "string"
+                  },
+                  "cf_access_token_cofre_id": {
                     "type": "string"
                   },
                   "permitir_destino_privado": {
