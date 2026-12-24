@@ -372,11 +372,13 @@ pub const ROTAS: &[(&str, &str)] = &[
     // I-2g (`c5_cofres.rs`): C5 cofres externos, chaves, pedidos de chave e descoberta de integrações.
     ("GET", "/api/v1/conexoes/cofres"),
     ("POST", "/api/v1/conexoes/cofres"),
+    ("PATCH", "/api/v1/conexoes/cofres/{id}"),
     ("DELETE", "/api/v1/conexoes/cofres/{id}"),
     ("POST", "/api/v1/conexoes/cofres/{id}/testar"),
     ("GET", "/api/v1/conexoes/cofres/{id}/itens"),
     ("PUT", "/api/v1/conexoes/cofres/{id}/acessos"),
     ("PUT", "/api/v1/conexoes/cofres/{id}/credencial"),
+    ("PUT", "/api/v1/conexoes/cofres/{id}/preferido"),
     ("GET", "/api/v1/conexoes/chaves"),
     ("POST", "/api/v1/conexoes/chaves"),
     ("PUT", "/api/v1/conexoes/chaves/{id}"),

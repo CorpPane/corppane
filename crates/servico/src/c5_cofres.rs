@@ -106,7 +106,7 @@ use axum::body::Bytes;
 use axum::extract::{Extension, Path as AxPath, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use nucleo_arquivos_eventos::c5::arquivos_e_previas::{
     ContextoAutorizacaoC5, EscopoAcessoConta, EscopoAparelho, FetchSite, PapelArea, TipoOperacaoC5,
     validar_autorizacao_c5,
@@ -148,11 +148,13 @@ use crate::{Srv, travar, util};
 pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/conexoes/cofres"),
     ("POST", "/api/v1/conexoes/cofres"),
+    ("PATCH", "/api/v1/conexoes/cofres/{id}"),
     ("DELETE", "/api/v1/conexoes/cofres/{id}"),
     ("POST", "/api/v1/conexoes/cofres/{id}/testar"),
     ("GET", "/api/v1/conexoes/cofres/{id}/itens"),
     ("PUT", "/api/v1/conexoes/cofres/{id}/acessos"),
     ("PUT", "/api/v1/conexoes/cofres/{id}/credencial"),
+    ("PUT", "/api/v1/conexoes/cofres/{id}/preferido"),
     ("GET", "/api/v1/conexoes/chaves"),
     ("POST", "/api/v1/conexoes/chaves"),
     ("PUT", "/api/v1/conexoes/chaves/{id}"),
@@ -179,7 +181,10 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
             "/api/v1/conexoes/cofres",
             get(listar_cofres).post(criar_cofre),
         )
-        .route("/api/v1/conexoes/cofres/{id}", delete(remover_cofre))
+        .route(
+            "/api/v1/conexoes/cofres/{id}",
+            patch(editar_cofre).delete(remover_cofre),
+        )
         .route("/api/v1/conexoes/cofres/{id}/testar", post(testar_cofre))
         .route("/api/v1/conexoes/cofres/{id}/itens", get(listar_itens_cofre))
         .route(
@@ -189,6 +194,10 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
         .route(
             "/api/v1/conexoes/cofres/{id}/credencial",
             put(trocar_credencial_cofre),
+        )
+        .route(
+            "/api/v1/conexoes/cofres/{id}/preferido",
+            put(definir_cofre_preferido),
         )
         .route(
             "/api/v1/conexoes/chaves",
@@ -495,6 +504,7 @@ fn nao_ligado_com_prova(prova: Prova, motivo: &str) -> ErroApi {
 /// Códigos de ação das confirmações (`auth_desafios.acao_codigo`). A tela cria o desafio com
 /// este código e o mesmo `alvo` que a rota monta (ver cada handler); o hash confere os dois.
 const ACAO_COFRE_CRIAR: &str = "conexoes.cofres.criar";
+const ACAO_COFRE_EDITAR: &str = "conexoes.cofres.editar";
 const ACAO_COFRE_REMOVER: &str = "conexoes.cofres.remover";
 const ACAO_COFRE_ACESSOS: &str = "conexoes.cofres.acessos";
 const ACAO_COFRE_CREDENCIAL: &str = "conexoes.cofres.credencial";
@@ -810,6 +820,57 @@ async fn cofre_visivel(q: &Quem<'_>, id: &str) -> Result<CofreMetadados, ErroApi
 
 // ------------------------------------------------------------ cofres
 
+fn chave_meta_cofre_preferido(pessoa: &str) -> String {
+    format!("cofre_preferido_pessoa:{}", pessoa.trim().to_ascii_lowercase())
+}
+
+async fn ler_cofre_preferido(srv: &Srv, pessoa: &str) -> Result<Option<String>, ErroApi> {
+    let chave = chave_meta_cofre_preferido(pessoa);
+    let bruto: Option<String> =
+        sqlx::query_scalar("SELECT valor_json FROM servico_meta WHERE chave = ?1")
+            .bind(&chave)
+            .fetch_optional(srv.banco.pool_nucleo())
+            .await
+            .map_err(|e| ErroApi::interno(&format!("c5_cofres: ler cofre preferido: {e}")))?;
+    Ok(bruto.and_then(|s| serde_json::from_str::<String>(&s).ok()))
+}
+
+async fn gravar_cofre_preferido(
+    srv: &Srv,
+    pessoa: &str,
+    cofre_id: Option<&str>,
+    agora_ms_val: i64,
+) -> Result<(), ErroApi> {
+    let chave = chave_meta_cofre_preferido(pessoa);
+    match cofre_id {
+        Some(id) => {
+            let valor_json = serde_json::to_string(id)
+                .map_err(|e| ErroApi::interno(&format!("c5_cofres: serializar preferido: {e}")))?;
+            sqlx::query(
+                "INSERT INTO servico_meta (chave, valor_json, atualizado_em) \
+                 VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(chave) DO UPDATE SET valor_json = excluded.valor_json, atualizado_em = excluded.atualizado_em",
+            )
+            .bind(&chave)
+            .bind(&valor_json)
+            .bind(agora_ms_val)
+            .execute(srv.banco.pool_nucleo())
+            .await
+            .map_err(|e| ErroApi::interno(&format!("c5_cofres: gravar cofre preferido: {e}")))?;
+        }
+        None => {
+            sqlx::query("DELETE FROM servico_meta WHERE chave = ?1")
+                .bind(&chave)
+                .execute(srv.banco.pool_nucleo())
+                .await
+                .map_err(|e| {
+                    ErroApi::interno(&format!("c5_cofres: limpar cofre preferido: {e}"))
+                })?;
+        }
+    }
+    Ok(())
+}
+
 async fn listar_cofres(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
@@ -827,9 +888,17 @@ async fn listar_cofres(
         .map_err(erro_c5)?;
     // A lista já vem na ordem de resolução (pessoal → restritos por prioridade → time, C5-42.2).
     let ordem: Vec<&str> = cofres.iter().map(|c| c.id.as_str()).collect();
+    let preferido_id = ler_cofre_preferido(&srv, &q.ator.pessoa)
+        .await?
+        .filter(|id| cofres.iter().any(|c| c.id == *id));
     Ok(resposta(
         StatusCode::OK,
-        json!({ "ok": true, "cofres": cofres, "ordem_busca": ordem }),
+        json!({
+            "ok": true,
+            "cofres": cofres,
+            "ordem_busca": ordem,
+            "cofre_preferido_id": preferido_id,
+        }),
     ))
 }
 
@@ -1038,6 +1107,14 @@ async fn remover_cofre(
                 .remover_cofre(&q.ctx, &q.ator.pessoa, reauth, &cofre.id, agora_s())
                 .await
                 .map_err(erro_c5)?;
+            if let Ok(valor_json) = serde_json::to_string(&cofre.id) {
+                let _ = sqlx::query(
+                    "DELETE FROM servico_meta WHERE chave LIKE 'cofre_preferido_pessoa:%' AND valor_json = ?1",
+                )
+                .bind(&valor_json)
+                .execute(srv_r.banco.pool_nucleo())
+                .await;
+            }
             Ok(resposta(
                 StatusCode::OK,
                 json!({ "ok": true, "id": cofre.id }),
@@ -1473,6 +1550,190 @@ async fn trocar_credencial_cofre(
         },
     )
     .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpoEditarCofre {
+    #[serde(default)]
+    nome: Option<String>,
+    #[serde(default)]
+    cofres_visiveis: Option<Vec<String>>,
+    #[serde(default)]
+    credencial: Option<String>,
+    etag_base: String,
+    #[serde(default)]
+    desafio_id: Option<String>,
+}
+
+/// `PATCH /conexoes/cofres/{id}`: edita nome, cofres visíveis e/ou rotaciona a credencial de um
+/// cofre numa única confirmação (`conexoes.cofres.editar`). O segredo nunca entra no `alvo` nem
+/// em logs/auditoria.
+async fn editar_cofre(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    AxPath(id): AxPath<String>,
+    cab: HeaderMap,
+    corpo: Bytes,
+) -> Result<Response, ErroApi> {
+    let q = quem_muta(&srv, &ident, &cred, &cab).await?;
+    let chave = exigir_chave_idempotencia(&cab)?;
+    let CorpoEditarCofre {
+        nome,
+        cofres_visiveis,
+        credencial: raw_credencial,
+        etag_base,
+        desafio_id,
+    } = corpo_sem_eco(&corpo)?;
+    let nome = match nome {
+        Some(n) => Some(texto_curto(&n, "nome", 64)?),
+        None => None,
+    };
+    if let Some(vis) = &cofres_visiveis {
+        if vis.len() > 100 {
+            return Err(campo_invalido("cofres_visiveis"));
+        }
+        for v in vis {
+            texto_curto(v, "cofres_visiveis", 128)?;
+        }
+    }
+    let etag = texto_curto(&etag_base, "etag_base", 128)?;
+    let cofre = cofre_visivel(&q, &id).await?;
+    if nome.is_none() && cofres_visiveis.is_none() && raw_credencial.is_none() {
+        return Err(ErroApi::novo(
+            400,
+            "pedido.invalido",
+            "Informe ao menos um campo para editar o cofre.",
+            false,
+        ));
+    }
+    let credencial = match raw_credencial {
+        Some(raw) => {
+            if cofre.provedor == ProvedorCofre::LocalHkdf {
+                return Err(ErroApi::novo(
+                    400,
+                    "cofre.credencial_inesperada",
+                    "Cofre local não tem credencial.",
+                    false,
+                ));
+            }
+            let bruto = Zeroizing::new(raw);
+            let limpo = if cofre.provedor == ProvedorCofre::ProtonPass {
+                if let Some(tok) = extrair_pat_proton_pass(&bruto) {
+                    Zeroizing::new(tok.to_owned())
+                } else {
+                    bruto
+                }
+            } else {
+                bruto
+            };
+            valor_segredo(&limpo)?;
+            Some(limpo)
+        }
+        None => None,
+    };
+    let prova = exigir_admin_para(&q.ator, cofre.escopo == EscopoCofreC5::Pessoal)?;
+    let resumo = resumo_corpo_idempotencia(&srv, &corpo)?;
+    let alvo = json!({
+        "cofre_id": cofre.id,
+        "nome": nome,
+        "cofres_visiveis": cofres_visiveis,
+        "trocar_credencial": credencial.is_some(),
+    });
+    let pessoa = q.ator.pessoa.clone();
+    let rota = format!("/api/v1/conexoes/cofres/{}", cofre.id);
+    let srv_r: &Srv = &srv;
+    let cred_r = &cred;
+    com_idempotencia(
+        srv_r,
+        &pessoa,
+        "PATCH",
+        &rota,
+        &chave,
+        &resumo,
+        || async move {
+            let mut q = q;
+            let reauth = provar(
+                srv_r,
+                &mut q,
+                cred_r,
+                prova,
+                ACAO_COFRE_EDITAR,
+                &alvo,
+                desafio_id.as_deref(),
+            )
+            .await?;
+            let atualizado = q
+                .nucleo
+                .c5
+                .atualizar_cofre(
+                    &q.ctx,
+                    &q.ator.pessoa,
+                    reauth,
+                    &q.nucleo.cofre,
+                    &cofre.id,
+                    nome.as_deref(),
+                    cofres_visiveis.as_deref(),
+                    credencial.as_deref().map(|s| s.as_str()),
+                    &etag,
+                    agora_s(),
+                )
+                .await
+                .map_err(erro_c5)?;
+            Ok(resposta(
+                StatusCode::OK,
+                json!({ "ok": true, "cofre": atualizado }),
+            ))
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpoPreferido {
+    #[serde(default = "preferido_padrao")]
+    preferido: bool,
+}
+
+const fn preferido_padrao() -> bool {
+    true
+}
+
+/// `PUT /conexoes/cofres/{id}/preferido`: marca ou desmarca o cofre preferido da pessoa atual
+/// (salvo em `servico_meta`, usado como padrão ao adicionar chaves e guardar segredos).
+async fn definir_cofre_preferido(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    AxPath(id): AxPath<String>,
+    cab: HeaderMap,
+    corpo: Bytes,
+) -> Result<Response, ErroApi> {
+    let q = quem_muta(&srv, &ident, &cred, &cab).await?;
+    let preferido = if corpo.is_empty() {
+        true
+    } else {
+        corpo_sem_eco::<CorpoPreferido>(&corpo)?.preferido
+    };
+    let cofre = cofre_visivel(&q, &id).await?;
+    let novo_preferido = if preferido {
+        gravar_cofre_preferido(&srv, &q.ator.pessoa, Some(&cofre.id), agora_ms()).await?;
+        Some(cofre.id)
+    } else {
+        let atual = ler_cofre_preferido(&srv, &q.ator.pessoa).await?;
+        if atual.as_deref() == Some(cofre.id.as_str()) {
+            gravar_cofre_preferido(&srv, &q.ator.pessoa, None, agora_ms()).await?;
+            None
+        } else {
+            atual
+        }
+    };
+    Ok(resposta(
+        StatusCode::OK,
+        json!({ "ok": true, "cofre_preferido_id": novo_preferido }),
+    ))
 }
 
 // ------------------------------------------------------------ chaves
