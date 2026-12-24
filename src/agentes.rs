@@ -2062,4 +2062,32 @@ mod testes {
         let ruim_cab = TABELA_EMBUTIDA.replace("\"anthropic-version\"", "\"x-api-key\"");
         assert!(Tabela::ler(&ruim_cab).is_err());
     }
+
+    #[test]
+    fn todo_agente_com_login_conduzido_declara_login_imprime_credencial_false() {
+        let t = Tabela::embutida();
+        for e in &t.agentes {
+            if matches!(
+                e.credenciais.login_forma,
+                Some(
+                    crate::contrato::FormaLogin::LinkCodigoColado
+                        | crate::contrato::FormaLogin::CodigoDispositivo
+                )
+            ) {
+                assert_eq!(
+                    e.credenciais.login_imprime_credencial,
+                    Some(false),
+                    "agente `{}` ({}) com login conduzido precisa declarar login_imprime_credencial = false",
+                    e.id,
+                    e.versao_minima
+                );
+                assert!(
+                    e.credenciais.login.is_some(),
+                    "agente `{}` ({}) com login conduzido precisa declarar comando login",
+                    e.id,
+                    e.versao_minima
+                );
+            }
+        }
+    }
 }
