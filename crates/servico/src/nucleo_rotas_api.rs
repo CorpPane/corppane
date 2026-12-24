@@ -2966,7 +2966,17 @@ async fn get_equipe(
         )
         .await
         .map_err(recusa_para_erro)?;
-    ok_json(estado)
+    let mut estado_val = serde_json::to_value(estado)
+        .map_err(|e| ErroApi::interno(&format!("serializar estado equipe: {e}")))?;
+    let versoes_disp =
+        crate::modelos_descoberta::listar_versoes_disponiveis_cache(&st.srv).await;
+    if let Some(obj) = estado_val.as_object_mut() {
+        obj.insert(
+            "versoesDisponiveis".to_owned(),
+            serde_json::to_value(versoes_disp).unwrap_or_else(|_| json!([])),
+        );
+    }
+    ok_json(estado_val)
 }
 
 async fn post_equipe_configurar(
@@ -3399,8 +3409,15 @@ async fn post_equipe_benchmarks_sync(
     let ch = autenticar_humano_resolvido(&st, &headers, uri.query(), &metodo, &par).await?;
     ch.exigir_admin("Sincronizar benchmarks da equipe")?;
     let p = ch.como_pessoa_equipe();
-    let res =
-        crate::benchmarks_sync::buscar_e_sincronizar_benchmarks(&st.nucleo, &p, agora_ms()).await?;
+    let (res, radar, novos_bm) =
+        crate::benchmarks_sync::buscar_e_sincronizar_benchmarks_com_radar(
+            &st.srv,
+            &st.nucleo,
+            &p,
+            agora_ms(),
+            true,
+        )
+        .await?;
     ok_json(json!({
         "ok": true,
         "boardsConsultados": res.boards_consultados,
@@ -3411,6 +3428,8 @@ async fn post_equipe_benchmarks_sync(
         "propostas": res.propostas,
         "aplicadas": res.aplicadas,
         "mudancas": res.mudancas,
+        "versoesDisponiveis": radar.disponiveis,
+        "modelosNovosBenchmarks": novos_bm,
     }))
 }
 

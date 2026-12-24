@@ -53,6 +53,16 @@ pub struct DestinoRepasse {
     pub auth_prefixo: String,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RevisorCatalogo {
+    #[serde(default)]
+    pub executavel: String,
+    #[serde(default)]
+    pub versoes_provadas: Vec<String>,
+    #[serde(default)]
+    pub versao_candidata: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct EntradaAgente {
     pub id: String,
@@ -61,7 +71,15 @@ pub struct EntradaAgente {
     #[serde(default)]
     pub fornecedor: String,
     #[serde(default)]
+    pub pacote: String,
+    #[serde(default)]
+    pub executavel: String,
+    #[serde(default)]
     pub versao_minima: String,
+    #[serde(default)]
+    pub versao_maxima_exclusiva: String,
+    #[serde(default)]
+    pub versoes_medidas: Vec<String>,
     #[serde(default)]
     pub desligada: Option<String>,
     #[serde(default)]
@@ -70,6 +88,8 @@ pub struct EntradaAgente {
     pub credenciais: CredenciaisAgente,
     #[serde(default)]
     pub grupos_cota: GruposCotaAgente,
+    #[serde(default)]
+    pub revisor: Option<RevisorCatalogo>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -183,6 +203,44 @@ impl EntradaAgente {
         self.credenciais.login_forma.as_deref()
     }
 
+    /// Pacote npm declarado em `dados/agentes.toml` (quando `pacote = "npm:..."`).
+    pub fn pacote_npm(&self) -> Option<&str> {
+        self.pacote
+            .trim()
+            .strip_prefix("npm:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Maior versão já medida no catálogo para o adaptador/executável principal (fallback: `versao_minima`).
+    pub fn versao_referencia_adaptador(&self) -> Option<&str> {
+        self.versoes_medidas
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .max_by_key(|v| versao_numerica(v))
+            .or_else(|| {
+                let m = self.versao_minima.trim();
+                (!m.is_empty()).then_some(m)
+            })
+    }
+
+    /// Maior versão provada para a CLI do revisor (ex.: Claude Code CLI em `[agente.revisor]`).
+    pub fn versao_referencia_revisor(&self) -> Option<&str> {
+        let rev = self.revisor.as_ref()?;
+        rev.versoes_provadas
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .max_by_key(|v| versao_numerica(v))
+            .or_else(|| {
+                rev.versao_candidata
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
     pub fn grupos_cota_conhecidos(&self) -> Vec<String> {
         let mut grupos: Vec<String> = Vec::new();
         for g in self.grupos_cota.prefixos.values() {
@@ -284,6 +342,10 @@ impl CatalogoAgentes {
 
     pub fn entrada(&self, provedor: &str) -> Option<&EntradaAgente> {
         self.entradas.get(provedor)
+    }
+
+    pub fn entradas_ordenadas(&self) -> Vec<&EntradaAgente> {
+        self.entradas.values().collect()
     }
 
     /// Destino permitido para repasse de chave de API (`F8`, §2.9). Provedor fora da lista
@@ -524,5 +586,26 @@ mod testes {
                 "{prov} aceita login_assinatura com prova de isolamento"
             );
         }
+    }
+
+    #[test]
+    fn catalogo_expoe_versoes_e_pacotes_para_radar_de_atualizacoes() {
+        let cat = CatalogoAgentes::global();
+        let cl = cat.entrada("claude").expect("claude");
+        assert_eq!(
+            cl.pacote_npm(),
+            Some("@agentclientprotocol/claude-agent-acp")
+        );
+        assert!(cl.versao_referencia_adaptador().is_some());
+        assert!(cl.versao_referencia_revisor().is_some());
+        assert!(!cl.versao_maxima_exclusiva.is_empty());
+
+        let oc = cat.entrada("opencode").expect("opencode");
+        assert_eq!(oc.versao_referencia_adaptador(), Some("2.5.1"));
+        assert_eq!(oc.versao_maxima_exclusiva, "2.6.0");
+
+        let cx = cat.entrada("codex").expect("codex");
+        assert_eq!(cx.pacote_npm(), Some("@zed-industries/codex-acp"));
+        assert_eq!(cx.versao_referencia_adaptador(), Some("0.16.0"));
     }
 }

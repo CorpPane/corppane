@@ -103,6 +103,9 @@
 .mod-fonte-item a { color: var(--marca-texto); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mod-fonte-item a:hover { text-decoration: underline; }
 .mod-fonte-simples { margin: 0; }
+.mod-versoes-novas { border-color: var(--marca-linha); background: var(--marca-suave); }
+.mod-versoes-lista { display: flex; flex-direction: column; gap: 6px; margin: 6px 0 0; padding: 0; list-style: none; }
+.mod-versao-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: var(--t-apoio); }
 
 /* trocas */
 .troca-par { display: inline-flex; align-items: center; gap: 2px; flex: none; }
