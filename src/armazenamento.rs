@@ -147,7 +147,8 @@ pub fn agora_ms() -> u64 {
 /// uso, plano, ferramenta, sinal de vida); evento de estado, comando,
 /// pedido e pergunta continuam fechando na hora, com `fsync`.
 pub const PRAZO_LOTE: std::time::Duration = std::time::Duration::from_millis(100);
-/// Prazo do comportamento antigo (sem lote em memória), para comparação.
+/// Prazo original do lote, sem lote em memória, para comparação. (Entre os dois
+/// houve 50 ms, ainda com uma transação por pedaço.)
 pub const PRAZO_LOTE_ANTIGO: std::time::Duration = std::time::Duration::from_millis(5);
 pub const TETO_LOTE_GRAVACOES: u64 = 256;
 pub const TETO_LOTE_BYTES: u64 = 1024 * 1024;
@@ -694,6 +695,13 @@ impl Armazenamento {
             return Err(falhou(erro(e)));
         }
         self.depois_do_commit(&mut c, true, 0);
+        // Os eventos de volume entram por aqui, e não só por `escrever`: o
+        // teto do registro vale também num streaming longo sem evento de estado.
+        let precisa_podar = self.precisa_podar(&c);
+        drop(c);
+        if precisa_podar {
+            let _ = self.podar();
+        }
         Ok(())
     }
 
@@ -915,8 +923,7 @@ impl Armazenamento {
             }
         }
         self.depois_do_commit(&mut guarda, fechar, bytes);
-        let precisa_podar = guarda.bytes_total > self.cfg.teto_registro_bytes
-            && guarda.bytes_total > guarda.bytes_nao_confirmados;
+        let precisa_podar = self.precisa_podar(&guarda);
         drop(guarda);
         if precisa_podar {
             let _ = self.podar();
@@ -993,14 +1000,17 @@ impl Armazenamento {
         Ok(ate <= ultimo)
     }
 
+    /// O registro passou do teto e há evento confirmado para tirar.
+    fn precisa_podar(&self, c: &Contadores) -> bool {
+        c.bytes_total > self.cfg.teto_registro_bytes && c.bytes_total > c.bytes_nao_confirmados
+    }
+
     /// M-34: tira os eventos mais antigos **já confirmados** em bloco até 75% do teto
     /// (histerese de 25% para evitar uma transação+fsync de poda a cada evento novo).
     /// Evento não confirmado não sai por aqui.
     fn podar(&self) -> Res<()> {
         let mut c = self.escrita.lock().expect("trava");
-        if c.bytes_total <= self.cfg.teto_registro_bytes
-            || c.bytes_total <= c.bytes_nao_confirmados
-        {
+        if !self.precisa_podar(&c) {
             return Ok(());
         }
         let alvo = (self.cfg.teto_registro_bytes.saturating_mul(HISTERESE_PODA_NUM))
@@ -1768,6 +1778,35 @@ mod testes {
             .filter(|e| e.file_name().to_string_lossy().starts_with("armazenamento.redb.corrompido-"))
             .collect();
         assert_eq!(quarentenas.len(), 1, "arquivo corrompido deve ficar isolado em backup");
+        drop(a);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    /// Streaming só com eventos de volume: quem os grava é `fechar_lote`, e
+    /// o teto do registro vale ali também.
+    #[test]
+    fn fechar_lote_poda_quando_o_lote_em_memoria_passa_do_teto() {
+        let (raiz, p) = pastas("poda_lote_memoria");
+        let mut c = cfg(10_000, 50_000);
+        c.teto_registro_bytes = 20_000;
+        let a = Armazenamento::abrir(&p, Arc::new(Mascara::nova()), c).unwrap();
+        let corpo = "x".repeat(800);
+        let volume = |n: usize| {
+            for _ in 0..n {
+                a.gravar_volume(None, vec![pedaco("s1", &corpo)]).unwrap();
+            }
+            a.fechar_lote().unwrap();
+        };
+        volume(15);
+        a.confirmar(a.ultimo_seq()).unwrap();
+        assert_eq!(a.primeiro_seq().unwrap(), Some(1));
+        volume(10);
+        let bytes = a.escrita.lock().unwrap().bytes_total;
+        assert!(bytes <= 15_000, "esperava <= 75% do teto, veio {bytes}");
+        // Só saíram eventos confirmados; os novos seguem todos lá.
+        assert_eq!(a.ultimo_seq(), 25);
+        let primeiro = a.primeiro_seq().unwrap().unwrap();
+        assert!((2..=16).contains(&primeiro), "primeiro seq {primeiro}");
         drop(a);
         std::fs::remove_dir_all(raiz).unwrap();
     }
