@@ -955,7 +955,7 @@ pub fn catalogo_modelos_curado() -> Vec<ItemCatalogoModelo> {
         cm(
             "claude",
             "opus",
-            "Claude Opus 5.5",
+            "Claude Opus 5.6",
             "max",
             Some(59.1),
             Some(4.0),
@@ -964,7 +964,7 @@ pub fn catalogo_modelos_curado() -> Vec<ItemCatalogoModelo> {
         cm(
             "claude",
             "sonnet",
-            "Claude Sonnet 5.5",
+            "Claude Sonnet 5.6",
             "high",
             Some(41.5),
             Some(2.0),

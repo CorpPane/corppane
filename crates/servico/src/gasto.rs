@@ -65,6 +65,8 @@ impl TabelaPrecos {
         // Aliases conhecidos de versões publicadas da família Claude/Gemini/Grok.
         for (h, m, pi, po) in [
             ("claude", "claude-fable-5-2", 8.0, 40.0),
+            ("claude", "claude-opus-5-6", 4.0, 20.0),
+            ("claude", "claude-sonnet-5-6", 2.0, 10.0),
             ("claude", "claude-opus-5-5", 4.0, 20.0),
             ("claude", "claude-sonnet-5-5", 2.0, 10.0),
             ("claude", "claude-haiku-5-5", 0.10, 0.50),
