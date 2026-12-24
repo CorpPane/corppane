@@ -10,9 +10,16 @@
       <stop offset="100%" stop-color="#4fb3a9" stop-opacity="0"/>
     </radialGradient>
     <radialGradient id="logoGlow" cx="50%" cy="50%" r="55%">
-      <stop offset="0%" stop-color="#4fb3a9" stop-opacity="0.28"/>
-      <stop offset="100%" stop-color="#4fb3a9" stop-opacity="0"/>
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#f59e0b" stop-opacity="0"/>
     </radialGradient>
+    <linearGradient id="mascoteCeu" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2b2110"/>
+      <stop offset="100%" stop-color="#181208"/>
+    </linearGradient>
+    <clipPath id="mascoteClip">
+      <rect width="256" height="256" rx="56"/>
+    </clipPath>
     <pattern id="dots" width="28" height="28" patternUnits="userSpaceOnUse">
       <circle cx="2" cy="2" r="1.1" fill="#efece7" fill-opacity="0.06"/>
     </pattern>
@@ -22,13 +29,38 @@
   <rect x="2" y="2" width="1276" height="356" rx="19" fill="url(#dots)"/>
   <rect x="2" y="2" width="1276" height="356" rx="19" fill="url(#glow)"/>
 
-  <!-- Left: Official CorpPane 4-pane logo mark -->
+  <!-- Left: Official CorpPane pixel-art mascot mark -->
   <circle cx="116" cy="128" r="68" fill="url(#logoGlow)"/>
-  <g transform="translate(68, 80)">
-    <rect width="96" height="96" rx="22" fill="#23211d" stroke="#3c3831" stroke-width="2"/>
-    <rect x="20" y="20" width="56" height="56" rx="10" fill="none" stroke="#efece7" stroke-width="5.2"/>
-    <path d="M48 23v50M23 48h50" stroke="#efece7" stroke-width="4.4"/>
-    <rect x="26.5" y="26.5" width="17.5" height="17.5" rx="3.5" fill="#4fb3a9"/>
+  <g transform="translate(68, 80) scale(0.375)">
+    <g clip-path="url(#mascoteClip)" shape-rendering="crispEdges">
+      <rect width="256" height="256" fill="url(#mascoteCeu)"/>
+      <rect x="32" y="34" width="12" height="12" fill="#ffffff" fill-opacity="0.72"/>
+      <rect x="208" y="48" width="12" height="12" fill="#ffffff" fill-opacity="0.65"/>
+      <rect x="192" y="20" width="10" height="10" fill="#fde68a" fill-opacity="0.5"/>
+      <rect x="64" y="226" width="128" height="14" fill="#000000" fill-opacity="0.45"/>
+      <rect x="74" y="42" width="108" height="36" fill="#facc15"/>
+      <rect x="74" y="28" width="22" height="18" fill="#facc15"/>
+      <rect x="116" y="22" width="24" height="24" fill="#facc15"/>
+      <rect x="160" y="28" width="22" height="18" fill="#facc15"/>
+      <rect x="121" y="51" width="14" height="14" fill="#ef4444"/>
+      <rect x="64" y="76" width="128" height="16" fill="#fde68a"/>
+      <rect x="48" y="92" width="160" height="114" fill="#f59e0b"/>
+      <rect x="64" y="92" width="128" height="14" fill="#fde68a"/>
+      <rect x="48" y="190" width="160" height="20" fill="#b45309"/>
+      <rect x="34" y="124" width="16" height="44" fill="#f59e0b"/>
+      <rect x="206" y="124" width="16" height="44" fill="#f59e0b"/>
+      <rect x="64" y="210" width="36" height="18" fill="#b45309"/>
+      <rect x="156" y="210" width="36" height="18" fill="#b45309"/>
+      <rect x="67" y="114" width="122" height="70" fill="#ffffff"/>
+      <rect x="69" y="162" width="20" height="14" fill="#fb7185"/>
+      <rect x="167" y="162" width="20" height="14" fill="#fb7185"/>
+      <rect x="90" y="130" width="28" height="30" fill="#18181b"/>
+      <rect x="94" y="134" width="10" height="10" fill="#ffffff"/>
+      <rect x="142" y="130" width="28" height="30" fill="#18181b"/>
+      <rect x="146" y="134" width="10" height="10" fill="#ffffff"/>
+      <rect x="114" y="167" width="28" height="10" fill="#18181b"/>
+    </g>
+    <rect width="256" height="256" rx="56" fill="none" stroke="#5c4724" stroke-width="5"/>
   </g>
 
   <!-- Title & Tagline -->
@@ -36,8 +68,8 @@
   <rect x="444" y="92" width="96" height="28" rx="14" fill="#4fb3a9" fill-opacity="0.16" stroke="#4fb3a9" stroke-opacity="0.55" stroke-width="1"/>
   <text x="492" y="110" text-anchor="middle" fill="#7fd6cd" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600">SELF-HOSTED</text>
 
-  <text x="188" y="162" fill="#d9d4cb" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19" font-weight="500">Central operacional para agentes de IA na sua infraestrutura</text>
-  <text x="188" y="190" fill="#9c958b" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15.5">Operational control plane for AI agents across your servers, nodes, proxies &amp; vaults</text>
+  <text x="188" y="160" fill="#d9d4cb" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16.5" font-weight="500">Central operacional para agentes de IA na sua infra</text>
+  <text x="188" y="186" fill="#9c958b" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13.5">Self-hosted control plane for AI agents, servers &amp; vaults</text>
 
   <!-- Feature Pills -->
   <g transform="translate(68, 232)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="500">
@@ -121,6 +153,6 @@
 
     <rect x="422" y="196" width="124" height="56" rx="10" fill="#23201b" stroke="#3e3932" stroke-width="1.2"/>
     <text x="484" y="220" text-anchor="middle" fill="#f2efe9" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="13" font-weight="600">Chrome &amp; Nuvem</text>
-    <text x="484" y="239" text-anchor="middle" fill="#9c958b" font-family="ui-monospace, monospace" font-size="10.5">v0.5.2 · R2 · Colab</text>
+    <text x="484" y="239" text-anchor="middle" fill="#9c958b" font-family="ui-monospace, monospace" font-size="10.5">v0.5.3 · R2 · Colab</text>
   </g>
 </svg>
