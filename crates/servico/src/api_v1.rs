@@ -813,6 +813,8 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("PUT", "/api/v1/config/voz"),
     ("POST", "/api/v1/voz/transcrever"),
     ("POST", "/api/v1/voz/falar"),
+    // N3B Busca geral (`busca_v1.rs`).
+    ("GET", "/api/v1/busca"),
 ];
 
 pub fn rotas() -> Router<Arc<Srv>> {
@@ -1135,6 +1137,7 @@ pub fn rotas() -> Router<Arc<Srv>> {
         .merge(crate::proxies_rotas::rotas())
         .merge(crate::config_sistema::rotas())
         .merge(crate::voz::rotas())
+        .merge(crate::busca_v1::rotas())
 }
 
 // ------------------------------------------------------------ formato
