@@ -1012,7 +1012,21 @@ pub const SQL_NUCLEO_S24_SEM_LIMITE: &str = include_str!(concat!(
     arquivo_migracao_s24_sem_limite_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_S24_SEM_LIMITE_NUCLEO;
+// Motivo `freio` em `agenda_itens.suspensa_por` (pausa com recuo +1 h, +6 h, +24 h).
+macro_rules! arquivo_migracao_agenda_freio_nucleo {
+    () => {
+        "120-agenda-itens-suspensa-freio.sql"
+    };
+}
+/// Versão (`user_version`) que aceita `'freio'` em `agenda_itens.suspensa_por`.
+pub const VERSAO_MIGRACAO_AGENDA_FREIO_NUCLEO: u32 = 120;
+pub const NOME_MIGRACAO_AGENDA_FREIO_NUCLEO: &str = arquivo_migracao_agenda_freio_nucleo!();
+pub const SQL_NUCLEO_AGENDA_FREIO: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_agenda_freio_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_AGENDA_FREIO_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -1076,6 +1090,7 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_INDICES_ORQ_ESTADO_NUCLEO,
     NOME_MIGRACAO_ADMIN_CHAT_NUCLEO,
     NOME_MIGRACAO_S24_SEM_LIMITE_NUCLEO,
+    NOME_MIGRACAO_AGENDA_FREIO_NUCLEO,
     NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS,
     NOME_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS,
 ];
@@ -1369,6 +1384,11 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_S24_SEM_LIMITE_NUCLEO,
         nome: NOME_MIGRACAO_S24_SEM_LIMITE_NUCLEO,
         sql: SQL_NUCLEO_S24_SEM_LIMITE,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_AGENDA_FREIO_NUCLEO,
+        nome: NOME_MIGRACAO_AGENDA_FREIO_NUCLEO,
+        sql: SQL_NUCLEO_AGENDA_FREIO,
     },
 ];
 
@@ -1784,6 +1804,13 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         tipo: "table",
         nome: "servidores_ssh_pedidos_s24",
         trecho: Some("315360000"),
+    },
+    // Motivo `freio` em `agenda_itens.suspensa_por` (120).
+    SentinelaMigracao {
+        versao: VERSAO_MIGRACAO_AGENDA_FREIO_NUCLEO,
+        tipo: "table",
+        nome: "agenda_itens",
+        trecho: Some("'freio'"),
     },
 ];
 

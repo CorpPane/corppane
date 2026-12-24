@@ -476,37 +476,66 @@ async fn ep12_05_upgrade_v14_para_v15_reconstrucao_c8_26_4_e_colunas_cotas() -> 
 
     // Simula banco pré-v1.5 com agenda_esperas_limite v1.4 (sem 'limitado_modelo' nem coluna modelo),
     // gatilho externo trg_auth_contas_rebaixamento_so_apps_agenda e agentes_cotas_estado v1.4.
+    // `agenda_itens` usa o DDL oficial da 050 (como num banco v1.4 real) para passar na guarda de
+    // forma da migração 120 que afrouxa o CHECK de `suspensa_por`.
     sqlx::raw_sql(
         "CREATE TABLE agenda_itens (
-            id TEXT PRIMARY KEY CHECK (length(id) BETWEEN 8 AND 64),
-            tipo TEXT NOT NULL,
-            pessoa TEXT NOT NULL REFERENCES auth_contas(pessoa) ON DELETE RESTRICT,
-            area_id TEXT REFERENCES areas(id) ON DELETE CASCADE,
-            slug TEXT NOT NULL,
-            nome TEXT NOT NULL,
-            descricao TEXT NOT NULL DEFAULT '',
-            rotina_so_id INTEGER REFERENCES rotinas_so(id) ON DELETE CASCADE,
-            agendado_id INTEGER REFERENCES agendados(id) ON DELETE CASCADE,
-            app_slug TEXT,
-            no_id TEXT REFERENCES nos_usuarios_so(no_id) ON DELETE SET NULL,
-            dono_motor TEXT NOT NULL DEFAULT 'novo',
-            ligada INTEGER NOT NULL DEFAULT 1,
-            suspensa_por TEXT NOT NULL DEFAULT '',
-            cron_expr TEXT NOT NULL DEFAULT '',
-            fuso TEXT NOT NULL DEFAULT 'UTC',
-            politica_misfire TEXT NOT NULL DEFAULT 'pular',
-            tolerancia_misfire_s INTEGER NOT NULL DEFAULT 300,
-            concorrencia TEXT NOT NULL DEFAULT 'pular_se_rodando',
-            teto_min INTEGER NOT NULL DEFAULT 30,
-            politica_aviso TEXT NOT NULL DEFAULT 'quando_precisar',
-            autoridade TEXT NOT NULL DEFAULT 'rotina',
-            arquivo_md_rel TEXT,
-            arquivo_md_sha256 TEXT,
-            proxima_em INTEGER,
-            falhas_seguidas INTEGER NOT NULL DEFAULT 0,
-            etag TEXT NOT NULL DEFAULT '',
-            criado_em INTEGER NOT NULL,
-            atualizado_em INTEGER NOT NULL
+            id                      TEXT PRIMARY KEY CHECK (length(id) BETWEEN 8 AND 64),
+            tipo                    TEXT NOT NULL CHECK (tipo IN (
+                                        'rotina_agente',
+                                        'agendado',
+                                        'script',
+                                        'app_timer',
+                                        'gatilho_webhook'
+                                    )),
+            pessoa                  TEXT NOT NULL REFERENCES auth_contas(pessoa) ON DELETE RESTRICT,
+            area_id                 TEXT REFERENCES areas(id) ON DELETE CASCADE,
+            slug                    TEXT NOT NULL
+                                    CHECK (length(slug) BETWEEN 1 AND 64 AND slug = lower(slug) AND instr(slug, '/') = 0 AND instr(slug, '..') = 0),
+            nome                    TEXT NOT NULL CHECK (length(nome) BETWEEN 1 AND 80),
+            descricao               TEXT NOT NULL DEFAULT '' CHECK (length(descricao) <= 500),
+            rotina_so_id            INTEGER REFERENCES rotinas_so(id) ON DELETE CASCADE,
+            agendado_id             INTEGER REFERENCES agendados(id) ON DELETE CASCADE,
+            app_slug                TEXT CHECK (app_slug IS NULL OR (length(app_slug) BETWEEN 1 AND 32 AND app_slug = lower(app_slug))),
+            no_id                   TEXT REFERENCES nos_usuarios_so(no_id) ON DELETE SET NULL,
+            dono_motor              TEXT NOT NULL DEFAULT 'novo'
+                                    CHECK (dono_motor IN ('novo', 'antigo', 'pausado')),
+            ligada                  INTEGER NOT NULL DEFAULT 1 CHECK (ligada IN (0, 1)),
+            suspensa_por            TEXT NOT NULL DEFAULT ''
+                                    CHECK (suspensa_por IN (
+                                        '', 'conta_suspensa', 'conta_so_apps', 'manual',
+                                        'erro_aprovacao', 'area_arquivada', 'sem_acesso_area'
+                                    )),
+            cron_expr               TEXT NOT NULL DEFAULT '',
+            fuso                    TEXT NOT NULL DEFAULT 'UTC' CHECK (length(fuso) BETWEEN 1 AND 64),
+            politica_misfire        TEXT NOT NULL DEFAULT 'pular'
+                                    CHECK (politica_misfire IN ('pular', 'executar_uma_vez', 'falhar_e_avisar')),
+            tolerancia_misfire_s    INTEGER NOT NULL DEFAULT 300 CHECK (tolerancia_misfire_s BETWEEN 30 AND 86400),
+            concorrencia            TEXT NOT NULL DEFAULT 'pular_se_rodando'
+                                    CHECK (concorrencia IN ('pular_se_rodando', 'enfileirar_um', 'cancelar_anterior')),
+            teto_min                INTEGER NOT NULL DEFAULT 30 CHECK (teto_min BETWEEN 1 AND 240),
+            politica_aviso          TEXT NOT NULL DEFAULT 'quando_precisar'
+                                    CHECK (politica_aviso IN ('quando_precisar', 'sempre', 'so_erro')),
+            autoridade              TEXT NOT NULL DEFAULT 'rotina'
+                                    CHECK (autoridade IN ('rotina', 'app')),
+            arquivo_md_rel          TEXT CHECK (
+                                        arquivo_md_rel IS NULL OR (
+                                            arquivo_md_rel != ''
+                                            AND substr(arquivo_md_rel, 1, 1) != '/'
+                                            AND instr(arquivo_md_rel, '..') = 0
+                                            AND instr(arquivo_md_rel, '\\') = 0
+                                        )
+                                    ),
+            arquivo_md_sha256       TEXT CHECK (arquivo_md_sha256 IS NULL OR length(arquivo_md_sha256) = 64),
+            proxima_em              INTEGER,
+            falhas_seguidas         INTEGER NOT NULL DEFAULT 0 CHECK (falhas_seguidas >= 0),
+            etag                    TEXT NOT NULL DEFAULT '',
+            criado_em               INTEGER NOT NULL,
+            atualizado_em           INTEGER NOT NULL,
+            UNIQUE (pessoa, tipo, slug),
+            CHECK (tipo != 'app_timer' OR (app_slug IS NOT NULL AND teto_min <= 60)),
+            CHECK (tipo != 'gatilho_webhook' OR autoridade = 'app'),
+            CHECK (arquivo_md_rel IS NULL OR tipo = 'rotina_agente')
         );
         CREATE TABLE agenda_leases (
             item_id TEXT PRIMARY KEY REFERENCES agenda_itens(id) ON DELETE CASCADE,

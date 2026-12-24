@@ -38,6 +38,17 @@ pub const MAX_ATRASO_MISFIRE_S: i64 = 86_400;
 pub const BACKOFF_ONESHOT_S: [u64; 3] = [30, 120, 600];
 pub const MAX_RETENTATIVAS_ONESHOT: u32 = 3;
 
+/// Recuo progressivo quando o freio de falhas seguidas pausa uma rotina (`suspensa_por = 'freio'`):
+/// +1 h após a 5ª falha, +6 h se a 1ª retentativa falhar, +24 h a partir da 2ª retentativa (diária).
+pub const RECUO_FREIO_ROTINA_S: [i64; 3] = [3_600, 6 * 3_600, 24 * 3_600];
+
+/// Atraso de recuo (em segundos) para a próxima tentativa automática de uma rotina pausada pelo
+/// freio (`falhas_seguidas >= max_falhas`): +1 h, +6 h, +24 h e depois uma vez por dia (24 h).
+pub fn atraso_recuo_freio_s(falhas_seguidas: u32, max_falhas: u32) -> i64 {
+    let excesso = falhas_seguidas.saturating_sub(max_falhas) as usize;
+    RECUO_FREIO_ROTINA_S[excesso.min(RECUO_FREIO_ROTINA_S.len() - 1)]
+}
+
 /// Limites de timeout rígido `teto_min` (`C6-08.4`).
 pub const TETO_MIN_PADRAO: u16 = 30;
 pub const TETO_MIN_MINIMO: u16 = 1;
@@ -49,6 +60,11 @@ pub const TETO_GATE_CMD_PADRAO_MIN: u16 = 5;
 pub const CODIGO_SAIDA_TIMEOUT: i32 = 124;
 pub const CODIGO_SAIDA_SEM_APROVACAO: i32 = 126;
 pub const CODIGO_VAZIA_PADRAO: i32 = 10;
+/// Código de saída reservado para scripts vigia que rodaram sem erro técnico e encontraram um
+/// problema para avisar o dono ("achei problema, avise"): grava a execução como `ok` com código
+/// `20`, emite aviso a cada achado (em Por ti / sino) e nunca soma em `falhas_seguidas` nem aciona
+/// o freio. Escolhido fora de `0`, `10`, `75–79`, `124`, `126`, POSIX (`128+`) e `<sysexits.h>` (`64–78`).
+pub const CODIGO_SAIDA_ALERTA_VIGIA: i32 = 20;
 
 /// R2 (freio da rotina). `codigo_saida` das execuções `cancelada` que o freio grava:
 /// - pulada porque a execução anterior ainda roda (não conta em nada);

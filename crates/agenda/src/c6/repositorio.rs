@@ -69,8 +69,9 @@ use crate::c6::execucao::{
     CODIGO_SAIDA_SEM_APROVACAO, CODIGO_SAIDA_TURNO_FALHOU, ChaveDisparo, DecisaoConcorrencia,
     EntradaScriptC6, ErroExecucaoC6, ErroSeloScriptC6, EstadoAprovacaoScript, EstadoExecucaoC6,
     ModoExecScript, OrigemDisparoC6, PoliticaConcorrencia, PoliticaMisfire,
-    atingiu_limiar_falhas_consecutivas, backoff_oneshot_s, decidir_concorrencia,
-    hash_exec_sha256_c6, lease_esta_ativo, selo_hmac_c6, validar_teto_min, verificar_selo_c6,
+    atingiu_limiar_falhas_consecutivas, atraso_recuo_freio_s, backoff_oneshot_s,
+    decidir_concorrencia, hash_exec_sha256_c6, lease_esta_ativo, selo_hmac_c6, validar_teto_min,
+    verificar_selo_c6,
 };
 use crate::c6::fontes_e_bastidores::{
     AutoridadeAgenda, CategoriaOrqAviso, CredencialPeerUds, DecisaoSincroniaMd, DonoMotor,
@@ -787,7 +788,7 @@ CREATE TABLE IF NOT EXISTS agenda_itens (
     suspensa_por            TEXT NOT NULL DEFAULT ''
                             CHECK (suspensa_por IN (
                                 '', 'conta_suspensa', 'conta_so_apps', 'manual',
-                                'erro_aprovacao', 'area_arquivada', 'sem_acesso_area'
+                                'erro_aprovacao', 'area_arquivada', 'freio', 'sem_acesso_area'
                             )),
     cron_expr               TEXT NOT NULL DEFAULT '',
     fuso                    TEXT NOT NULL DEFAULT 'UTC' CHECK (length(fuso) BETWEEN 1 AND 64),
@@ -2401,6 +2402,7 @@ fn parse_motivo_suspensao(s: &str) -> Result<MotivoSuspensaoItem, ErroRepositori
         "conta_suspensa" => Ok(MotivoSuspensaoItem::ContaSuspensa),
         "conta_so_apps" => Ok(MotivoSuspensaoItem::ContaSoApps),
         "manual" => Ok(MotivoSuspensaoItem::Manual),
+        "freio" => Ok(MotivoSuspensaoItem::Freio),
         "erro_aprovacao" => Ok(MotivoSuspensaoItem::ErroAprovacao),
         "area_arquivada" => Ok(MotivoSuspensaoItem::AreaArquivada),
         "sem_acesso_area" => Ok(MotivoSuspensaoItem::SemAcessoArea),
@@ -3324,14 +3326,21 @@ pub struct DesfechoExecucaoA6<'a> {
     pub disjuntor_max_falhas: Option<u32>,
 }
 
-/// R2: resultado de [`RepositorioC6::julgar_turno_da_execucao_a6`].
+/// R2: resultado de [`RepositorioC6::julgar_turno_da_execucao_a6`] e
+/// [`RepositorioC6::falhar_execucao_despachada_a6`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JulgamentoTurnoA6 {
     /// O turno com erro somou uma falha (a primeira vez para esta execução).
     pub contou: bool,
     pub falhas_seguidas: u32,
-    /// A falha somada desligou a rotina.
+    /// A falha somada acabou de colocar a rotina em pausa pelo freio (`suspensa_por = 'freio'`).
     pub desligou: bool,
+    /// A rotina está em pausa pelo freio após este julgamento (seja agora ou em retentativa).
+    pub em_pausa_freio: bool,
+    /// A rotina estava pausada pelo freio e voltou ao normal automaticamente.
+    pub saiu_do_freio: bool,
+    /// Próxima tentativa de recuo gravada quando `em_pausa_freio` é verdadeiro.
+    pub proxima_tentativa_em: Option<i64>,
 }
 
 /// Resultado da conclusão de execução com backoff, disjuntor e eventual disparo enfileirado.
@@ -3339,7 +3348,13 @@ pub struct JulgamentoTurnoA6 {
 pub struct ResultadoConclusaoA6 {
     pub falhas_seguidas: u32,
     pub atingiu_alarme_falhas: bool,
+    /// A execução acabou de abrir o disjuntor (transição para pausa pelo freio ou desligamento
+    /// one-shot). Em retentativas subsequentes já em `suspensa_por = 'freio'`, fica `false`.
     pub disjuntor_aberto: bool,
+    /// A rotina está em pausa pelo freio (`suspensa_por = 'freio'`) após esta conclusão.
+    pub em_pausa_freio: bool,
+    /// A rotina saiu automaticamente de `suspensa_por = 'freio'` após sucesso.
+    pub saiu_do_freio: bool,
     /// R2: a execução barrada pelo teto de 24 h desligou o item (e a rotina espelhada).
     pub desligou_pelo_teto: bool,
     pub backoff_aplicado_s: Option<u64>,
@@ -4754,8 +4769,9 @@ impl RepositorioC6 {
     }
 
     /// Lista itens estritamente elegíveis ao disparo pelo novo motor em `agora_s` (`C6-05.4`, `C6-07.1`):
-    /// `dono_motor = 'novo'`, `ligada = 1`, `suspensa_por = ''`, conta ativa + `completo`,
-    /// área não arquivada e vínculo ativo em `areas_membros` (ou administrador).
+    /// `dono_motor = 'novo'`, `ligada = 1`, `suspensa_por IN ('', 'freio')` (itens em pausa pelo
+    /// freio só vencem na janela de recuo +1 h / +6 h / +24 h gravada em `proxima_em`), conta
+    /// ativa + `completo`, área não arquivada e vínculo ativo em `areas_membros` (ou administrador).
     pub async fn listar_itens_elegiveis(
         &self,
         agora_s: i64,
@@ -4775,7 +4791,7 @@ impl RepositorioC6 {
                LEFT JOIN areas ar ON ar.id = i.area_id \
               WHERE i.dono_motor = 'novo' \
                 AND i.ligada = 1 \
-                AND i.suspensa_por = '' \
+                AND i.suspensa_por IN ('', 'freio') \
                 AND i.proxima_em IS NOT NULL \
                 AND i.proxima_em <= ?1 \
                 AND c.estado = 'ativa' \
@@ -4855,7 +4871,10 @@ impl RepositorioC6 {
               WHERE i.pessoa = ?1 \
                 AND i.dono_motor = 'novo' \
                 AND i.ligada = 1 \
-                AND i.suspensa_por = '' \
+                AND ( \
+                    i.suspensa_por = '' \
+                    OR (i.suspensa_por = 'freio' AND (i.proxima_em IS NULL OR i.proxima_em <= CAST(strftime('%s', 'now') AS INTEGER))) \
+                ) \
                 AND i.cron_expr IN (?2, ?3, ?4, ?5) \
                 AND c.estado = 'ativa' \
                 AND c.escopo_acesso = 'completo' \
@@ -5006,10 +5025,14 @@ impl RepositorioC6 {
                 atual.tipo == FonteAgenda::AppTimer,
             )?;
             let nova_pol_aviso = patch.politica_aviso.unwrap_or(atual.politica_aviso);
-            // Ao religar explicitamente item suspenso por `'manual'` (ex.: pós-disjuntor), limpa
-            // `suspensa_por`, zera `falhas_seguidas` e recalcula `proxima_em` se nulo ou vencido.
-            let religando_manual =
-                patch.ligada == Some(true) && atual.suspensa_por == MotivoSuspensaoItem::Manual;
+            // Ao religar explicitamente item suspenso por `'manual'` ou `'freio'`, limpa
+            // `suspensa_por`, zera `falhas_seguidas` e recalcula `proxima_em`.
+            let era_freio = atual.suspensa_por == MotivoSuspensaoItem::Freio;
+            let religando_manual = patch.ligada == Some(true)
+                && matches!(
+                    atual.suspensa_por,
+                    MotivoSuspensaoItem::Manual | MotivoSuspensaoItem::Freio
+                );
             let nova_suspensa = if religando_manual {
                 MotivoSuspensaoItem::Nenhum
             } else {
@@ -5021,13 +5044,13 @@ impl RepositorioC6 {
                 atual.falhas_seguidas
             };
             let mut nova_proxima = patch.proxima_em.unwrap_or(atual.proxima_em);
-            if religando_manual && nova_proxima.is_none_or(|p| p < patch.agora_s) {
+            if religando_manual && (era_freio || nova_proxima.is_none_or(|p| p < patch.agora_s)) {
                 nova_proxima = recalcular_proxima_em_restauracao(
                     &novo_cron,
                     &novo_fuso,
                     nova_misfire,
                     patch.agora_s,
-                    nova_proxima,
+                    if era_freio { None } else { nova_proxima },
                 );
             }
 
@@ -5118,6 +5141,10 @@ impl RepositorioC6 {
                     "Conflito de concorrência otimista ao atualizar item de agenda.",
                 )
             })?;
+
+            if religando_manual && era_freio {
+                fechar_avisos_freio_tx(&mut *conn, &atual.pessoa, &atual.id, patch.agora_s).await?;
+            }
 
             ItemAgendaRegistro::try_from(atualizado)
         })
@@ -6130,7 +6157,7 @@ impl RepositorioC6 {
             let itens_afetados = sqlx::query(
                 "UPDATE agenda_itens \
                     SET suspensa_por = 'conta_suspensa', atualizado_em = ?1 \
-                  WHERE pessoa = ?2 AND suspensa_por = ''",
+                  WHERE pessoa = ?2 AND suspensa_por IN ('', 'freio')",
             )
             .bind(agora_s)
             .bind(pessoa)
@@ -6532,7 +6559,7 @@ impl RepositorioC6 {
             let itens_afetados = sqlx::query(
                 "UPDATE agenda_itens \
                     SET suspensa_por = 'area_arquivada', atualizado_em = ?1 \
-                  WHERE area_id = ?2 AND suspensa_por = ''",
+                  WHERE area_id = ?2 AND suspensa_por IN ('', 'freio')",
             )
             .bind(agora_s)
             .bind(area_id)
@@ -6786,7 +6813,7 @@ impl RepositorioC6 {
             let itens_afetados = sqlx::query(
                 "UPDATE agenda_itens \
                     SET suspensa_por = 'sem_acesso_area', atualizado_em = ?1 \
-                  WHERE area_id = ?2 AND pessoa = ?3 AND suspensa_por = ''",
+                  WHERE area_id = ?2 AND pessoa = ?3 AND suspensa_por IN ('', 'freio')",
             )
             .bind(agora_s)
             .bind(area_id)
@@ -7063,24 +7090,29 @@ impl RepositorioC6 {
             .await
             .map_err(mapear_erro_sqlx)?;
 
-            // Se o item estava suspenso por `'manual'` (ex.: bloqueio `126` prévio ou revogação),
-            // restaura-o para elegível recalculando `proxima_em` se nulo ou vencido.
-            if item.suspensa_por == MotivoSuspensaoItem::Manual {
-                let nova_proxima = if item.proxima_em.is_none_or(|p| p < agora_s) {
+            // Se o item estava suspenso por `'manual'` ou `'freio'`, restaura-o para elegível
+            // zerando falhas e recalculando `proxima_em`.
+            if matches!(
+                item.suspensa_por,
+                MotivoSuspensaoItem::Manual | MotivoSuspensaoItem::Freio
+            ) {
+                let era_freio = item.suspensa_por == MotivoSuspensaoItem::Freio;
+                let nova_proxima = if era_freio || item.proxima_em.is_none_or(|p| p < agora_s) {
                     recalcular_proxima_em_restauracao(
                         &item.cron_expr,
                         &item.fuso,
                         item.politica_misfire,
                         agora_s,
-                        item.proxima_em,
+                        if era_freio { None } else { item.proxima_em },
                     )
                 } else {
                     item.proxima_em
                 };
                 sqlx::query(
                     "UPDATE agenda_itens \
-                        SET ligada = 1, suspensa_por = '', proxima_em = ?1, atualizado_em = ?2 \
-                      WHERE id = ?3 AND suspensa_por = 'manual'",
+                        SET ligada = 1, suspensa_por = '', falhas_seguidas = 0, \
+                            proxima_em = ?1, atualizado_em = ?2 \
+                      WHERE id = ?3 AND suspensa_por IN ('manual', 'freio')",
                 )
                 .bind(nova_proxima)
                 .bind(agora_s)
@@ -7088,6 +7120,9 @@ impl RepositorioC6 {
                 .execute(&mut *conn)
                 .await
                 .map_err(mapear_erro_sqlx)?;
+                if era_freio {
+                    fechar_avisos_freio_tx(&mut *conn, &item.pessoa, &item.id, agora_s).await?;
+                }
             }
 
             ScriptAgendaRegistro::try_from(row)
@@ -7851,7 +7886,9 @@ impl RepositorioC6 {
             if ligar
                 && !matches!(
                     atual.suspensa_por,
-                    MotivoSuspensaoItem::Nenhum | MotivoSuspensaoItem::Manual
+                    MotivoSuspensaoItem::Nenhum
+                        | MotivoSuspensaoItem::Manual
+                        | MotivoSuspensaoItem::Freio
                 )
             {
                 return Err(ErroRepositorioC6::conflito(
@@ -7862,20 +7899,24 @@ impl RepositorioC6 {
                     ),
                 ));
             }
+            let era_freio = atual.suspensa_por == MotivoSuspensaoItem::Freio;
             let (nova_suspensa, novas_falhas, nova_proxima) = if ligar {
-                let prox = if atual.proxima_em.is_none_or(|p| p < agora_s) {
+                let prox = if era_freio || atual.proxima_em.is_none_or(|p| p < agora_s) {
                     recalcular_proxima_em_restauracao(
                         &atual.cron_expr,
                         &atual.fuso,
                         atual.politica_misfire,
                         agora_s,
-                        atual.proxima_em,
+                        if era_freio { None } else { atual.proxima_em },
                     )
                 } else {
                     atual.proxima_em
                 };
                 (MotivoSuspensaoItem::Nenhum, 0, prox)
-            } else if atual.suspensa_por == MotivoSuspensaoItem::Nenhum {
+            } else if matches!(
+                atual.suspensa_por,
+                MotivoSuspensaoItem::Nenhum | MotivoSuspensaoItem::Freio
+            ) {
                 (
                     MotivoSuspensaoItem::Manual,
                     atual.falhas_seguidas,
@@ -7936,6 +7977,9 @@ impl RepositorioC6 {
                 gravar_marco_religada_tx(&mut *conn, &atual.id, resumo_religada, agora_s * 1000)
                     .await
                     .map_err(mapear_erro_sqlx)?;
+            }
+            if era_freio {
+                fechar_avisos_freio_tx(&mut *conn, &atual.pessoa, &atual.id, agora_s).await?;
             }
             // R2: a rotina legada espelhada (o que a tela antiga mostra) segue o item.
             if let Some(rso) = atual.rotina_so_id {
@@ -8337,22 +8381,27 @@ async fn gravar_selo_script_tx(
     .await
     .map_err(mapear_erro_sqlx)?;
 
-    if item.suspensa_por == MotivoSuspensaoItem::Manual {
-        let nova_proxima = if item.proxima_em.is_none_or(|p| p < agora_s) {
+    if matches!(
+        item.suspensa_por,
+        MotivoSuspensaoItem::Manual | MotivoSuspensaoItem::Freio
+    ) {
+        let era_freio = item.suspensa_por == MotivoSuspensaoItem::Freio;
+        let nova_proxima = if era_freio || item.proxima_em.is_none_or(|p| p < agora_s) {
             recalcular_proxima_em_restauracao(
                 &item.cron_expr,
                 &item.fuso,
                 item.politica_misfire,
                 agora_s,
-                item.proxima_em,
+                if era_freio { None } else { item.proxima_em },
             )
         } else {
             item.proxima_em
         };
         sqlx::query(
             "UPDATE agenda_itens \
-                SET ligada = 1, suspensa_por = '', proxima_em = ?1, atualizado_em = ?2 \
-              WHERE id = ?3 AND suspensa_por = 'manual'",
+                SET ligada = 1, suspensa_por = '', falhas_seguidas = 0, \
+                    proxima_em = ?1, atualizado_em = ?2 \
+              WHERE id = ?3 AND suspensa_por IN ('manual', 'freio')",
         )
         .bind(nova_proxima)
         .bind(agora_s)
@@ -8360,6 +8409,9 @@ async fn gravar_selo_script_tx(
         .execute(&mut *conn)
         .await
         .map_err(mapear_erro_sqlx)?;
+        if era_freio {
+            fechar_avisos_freio_tx(&mut *conn, &item.pessoa, &item.id, agora_s).await?;
+        }
     }
     Ok(row)
 }
@@ -8975,7 +9027,8 @@ impl RepositorioC6 {
             .await
             .map_err(mapear_erro_sqlx)?;
 
-            // Calcula `falhas_seguidas`, backoff one-shot (`30 s -> 120 s -> 600 s`) e disjuntor (`C6-08.3`).
+            // Calcula `falhas_seguidas`, backoff one-shot (`30 s -> 120 s -> 600 s`), pausa pelo
+            // freio com recuo (`+1 h -> +6 h -> +24 h`) e teto de 24 h (`C6-08.3`, R2).
             // C6-26.1: em executor de dúvida (`evento:duvida.respondida.*`), saída 75
             // (`CODIGO_SAIDA_NAO_AGIU`) é recusa segura sem efeito colateral (ex.: rascunho mudou
             // ou sumiu no destino), não falha técnica — mantém `falhou/75` no histórico para o
@@ -8983,14 +9036,22 @@ impl RepositorioC6 {
             let recusa_limpa_duvida = item.cron_expr.starts_with("evento:duvida.respondida.")
                 && req.estado == EstadoExecucaoC6::Falhou
                 && req.codigo_saida == Some(crate::c6::execucao::CODIGO_SAIDA_PULADA_ANTERIOR);
+            // Tarefa 3: falha de infraestrutura da casa antes do turno em `rotina_agente`
+            // (marcada com `CODIGO_SAIDA_ITEM_ERRO` no despacho direto) não soma em
+            // `falhas_seguidas` nem pausa/desliga a rotina.
+            let problema_casa = item.tipo == FonteAgenda::RotinaAgente
+                && req.estado == EstadoExecucaoC6::Falhou
+                && req.codigo_saida == Some(CODIGO_SAIDA_ITEM_ERRO);
             let eh_falha = !recusa_limpa_duvida
+                && !problema_casa
                 && matches!(
                     req.estado,
                     EstadoExecucaoC6::Falhou | EstadoExecucaoC6::Timeout
                 );
             // R2: o despacho `ok` de rotina de agente não prova que a rotina deu certo: quem
             // zera (ou soma) as falhas é o fim do turno do agente
-            // (`julgar_turno_da_execucao_a6`).
+            // (`julgar_turno_da_execucao_a6`). Já `vazia` (gate sem novidade) ou script `ok`
+            // (inclusive alerta vigia `20`) provam que a rotina rodou bem.
             let zera_falhas = req.estado == EstadoExecucaoC6::Vazia
                 || (req.estado == EstadoExecucaoC6::Ok && item.tipo != FonteAgenda::RotinaAgente);
             let novas_falhas = if zera_falhas {
@@ -9001,42 +9062,29 @@ impl RepositorioC6 {
                 item.falhas_seguidas
             };
 
-            let backoff_aplicado_s = if eh_falha && req.eh_oneshot_transitorio {
-                backoff_oneshot_s(novas_falhas)
-            } else {
-                None
-            };
-
-            let proxima_em_atualizada = match backoff_aplicado_s {
-                Some(atraso) => Some(
-                    req.fim_em
-                        .saturating_add(i64::try_from(atraso).unwrap_or(600)),
-                ),
-                None => match (req.proxima_em_normal, item.proxima_em) {
-                    (Some(novo), Some(atual)) => Some(novo.max(atual)),
-                    (Some(novo), None) => Some(novo),
-                    (None, atual) => atual,
-                },
-            };
-
             let atingiu_alarme_falhas = eh_falha
                 && req
                     .periodicidade_min
                     .is_some_and(|p| atingiu_limiar_falhas_consecutivas(novas_falhas, p));
 
             // Suspensão estrutural (área arquivada, conta suspensa, sem acesso) que chegou no
-            // meio da execução fica como está: o freio não a troca por `manual`, que a tela
-            // religaria.
+            // meio da execução fica como está: o freio não a troca por `freio` nem `manual`.
+            let era_freio = item.suspensa_por == MotivoSuspensaoItem::Freio;
             let sem_suspensao = item.suspensa_por == MotivoSuspensaoItem::Nenhum;
-            let disjuntor_aberto = eh_falha
-                && sem_suspensao
+            let pode_frear = sem_suspensao || era_freio;
+            let atingiu_disjuntor = eh_falha
+                && pode_frear
                 && req
                     .disjuntor_max_falhas
                     .is_some_and(|max| max > 0 && novas_falhas >= max);
+            let desligar_oneshot = atingiu_disjuntor && req.eh_oneshot_transitorio;
+            let pausar_freio = atingiu_disjuntor && !req.eh_oneshot_transitorio;
+            let saiu_do_freio = zera_falhas && era_freio;
 
             // R2: a execução barrada pelo teto de 24 h desliga o item na mesma transação que a
             // grava e solta o lease; ninguém dispara entre a barrada e o desligamento.
-            let barrada_pelo_teto = sem_suspensao
+            // Conservador: teto de 24 h continua desligando (`manual`), não volta sozinho.
+            let barrada_pelo_teto = pode_frear
                 && req.estado == EstadoExecucaoC6::Cancelada
                 && req.codigo_saida == Some(CODIGO_SAIDA_FREIO_TETO);
             // Religada pela tela depois que esta execução começou (a contagem do teto veio
@@ -9058,10 +9106,75 @@ impl RepositorioC6 {
                 false
             };
             let freio_teto = barrada_pelo_teto && !religada_no_meio;
-            let desligar = disjuntor_aberto || freio_teto;
-            let nova_ligada = if desligar { 0 } else { i64::from(item.ligada) };
-            let nova_suspensa = if desligar {
+
+            let backoff_aplicado_s = if eh_falha && req.eh_oneshot_transitorio {
+                backoff_oneshot_s(novas_falhas)
+            } else if pausar_freio {
+                let max = req.disjuntor_max_falhas.unwrap_or(5);
+                let atraso = atraso_recuo_freio_s(novas_falhas, max);
+                u64::try_from(atraso).ok()
+            } else {
+                None
+            };
+
+            let desligar_definitivo = desligar_oneshot || freio_teto;
+
+            let proxima_em_atualizada = if pausar_freio {
+                let max = req.disjuntor_max_falhas.unwrap_or(5);
+                Some(
+                    req.fim_em
+                        .saturating_add(atraso_recuo_freio_s(novas_falhas, max)),
+                )
+            } else if saiu_do_freio {
+                req.proxima_em_normal.or_else(|| {
+                    recalcular_proxima_em_restauracao(
+                        &item.cron_expr,
+                        &item.fuso,
+                        item.politica_misfire,
+                        req.fim_em,
+                        None,
+                    )
+                })
+            } else if era_freio && !desligar_definitivo {
+                if req.proxima_em_normal.is_some() {
+                    let max = req.disjuntor_max_falhas.unwrap_or(5);
+                    Some(
+                        req.fim_em
+                            .saturating_add(atraso_recuo_freio_s(novas_falhas, max)),
+                    )
+                } else {
+                    item.proxima_em
+                }
+            } else {
+                match backoff_aplicado_s {
+                    Some(atraso) => Some(
+                        req.fim_em
+                            .saturating_add(i64::try_from(atraso).unwrap_or(600)),
+                    ),
+                    None => match (req.proxima_em_normal, item.proxima_em) {
+                        (Some(novo), Some(atual)) => Some(novo.max(atual)),
+                        (Some(novo), None) => Some(novo),
+                        (None, atual) => atual,
+                    },
+                }
+            };
+
+            let disjuntor_aberto = desligar_oneshot || (pausar_freio && !era_freio);
+            let em_pausa_freio =
+                !desligar_definitivo && !saiu_do_freio && (pausar_freio || era_freio);
+            let nova_ligada = if desligar_definitivo {
+                0
+            } else if pausar_freio || saiu_do_freio {
+                1
+            } else {
+                i64::from(item.ligada)
+            };
+            let nova_suspensa = if desligar_definitivo {
                 "manual"
+            } else if pausar_freio {
+                "freio"
+            } else if saiu_do_freio {
+                ""
             } else {
                 item.suspensa_por.as_str_sql()
             };
@@ -9085,8 +9198,17 @@ impl RepositorioC6 {
             .await
             .map_err(mapear_erro_sqlx)?;
 
-            // R2: o freio desliga também a rotina legada espelhada, que é o que a tela mostra.
-            if desligar && let Some(rso) = item.rotina_so_id {
+            // Fecha avisos antigos de falha ao entrar em pausa pelo freio (troca pelo aviso único
+            // de pausa) e fecha o aviso de pausa/falha quando a rotina volta ao normal sozinha.
+            if pausar_freio && !era_freio {
+                fechar_avisos_falha_tx(conn, &item.pessoa, &item.id, req.fim_em).await?;
+            } else if saiu_do_freio {
+                fechar_avisos_freio_tx(conn, &item.pessoa, &item.id, req.fim_em).await?;
+            }
+
+            // R2: só o desligamento definitivo (teto de 24 h / one-shot) desliga a rotina legada
+            // espelhada; pausa pelo freio continua em recuo automático.
+            if desligar_definitivo && let Some(rso) = item.rotina_so_id {
                 desligar_rotina_so_tx(conn, rso, req.fim_em).await?;
             }
 
@@ -9107,6 +9229,8 @@ impl RepositorioC6 {
                         "duracao_ms": duracao_ms,
                         "falhas_seguidas": novas_falhas,
                         "disjuntor_aberto": disjuntor_aberto,
+                        "em_pausa_freio": em_pausa_freio,
+                        "saiu_do_freio": saiu_do_freio,
                     }),
                     criado_em: req.fim_em,
                 },
@@ -9117,6 +9241,8 @@ impl RepositorioC6 {
                 falhas_seguidas: novas_falhas,
                 atingiu_alarme_falhas,
                 disjuntor_aberto,
+                em_pausa_freio,
+                saiu_do_freio,
                 desligou_pelo_teto: freio_teto,
                 backoff_aplicado_s,
                 proxima_em_atualizada,
@@ -9128,10 +9254,11 @@ impl RepositorioC6 {
     }
 
     /// R2: julga a execução de rotina de agente pelo fim do turno que o despacho abriu.
-    /// - Turno ok: zera `falhas_seguidas`.
+    /// - Turno ok: zera `falhas_seguidas`; se estava pausada pelo freio (`suspensa_por = 'freio'`),
+    ///   limpa a pausa, volta ao cron normal e fecha o aviso de freio automaticamente.
     /// - Turno com erro: soma 1 falha, uma vez por execução (a linha `ok` ganha o código
-    ///   [`CODIGO_SAIDA_TURNO_FALHOU`]); na `max_falhas`-ésima seguida desliga o item e a
-    ///   rotina legada espelhada, como o disjuntor de `concluir_execucao_a6`.
+    ///   [`CODIGO_SAIDA_TURNO_FALHOU`]); a partir de `max_falhas` seguidas põe/mantém o item em
+    ///   pausa pelo freio (`suspensa_por = 'freio'`) com recuo +1 h, +6 h, +24 h.
     pub async fn julgar_turno_da_execucao_a6(
         &self,
         item_id: &str,
@@ -9143,6 +9270,7 @@ impl RepositorioC6 {
         validar_timestamp(agora_s, "agora_s")?;
         tx_imediata!(&self.nucleo, |conn| {
             let item = carregar_item_tx(conn, item_id).await?;
+            let era_freio = item.suspensa_por == MotivoSuspensaoItem::Freio;
             // Só a execução mais nova do item, e ainda sem julgamento de falha, se julga pelo
             // turno: o fim tardio (ou repetido) de uma execução antiga não zera as falhas das
             // mais novas nem vira falha depois.
@@ -9163,22 +9291,49 @@ impl RepositorioC6 {
                     contou: false,
                     falhas_seguidas: item.falhas_seguidas,
                     desligou: false,
+                    em_pausa_freio: era_freio,
+                    saiu_do_freio: false,
+                    proxima_tentativa_em: None,
                 });
             }
             if !turno_falhou {
-                sqlx::query(
-                    "UPDATE agenda_itens SET falhas_seguidas = 0, atualizado_em = ?1 \
-                      WHERE id = ?2 AND falhas_seguidas > 0",
-                )
-                .bind(agora_s)
-                .bind(item_id)
-                .execute(&mut *conn)
-                .await
-                .map_err(mapear_erro_sqlx)?;
+                let nova_proxima = if era_freio {
+                    recalcular_proxima_em_restauracao(
+                        &item.cron_expr,
+                        &item.fuso,
+                        item.politica_misfire,
+                        agora_s,
+                        None,
+                    )
+                } else {
+                    item.proxima_em
+                };
+                if era_freio || item.falhas_seguidas > 0 {
+                    sqlx::query(
+                        "UPDATE agenda_itens \
+                            SET falhas_seguidas = 0, \
+                                suspensa_por = CASE WHEN suspensa_por = 'freio' THEN '' ELSE suspensa_por END, \
+                                proxima_em = ?1, \
+                                atualizado_em = ?2 \
+                          WHERE id = ?3",
+                    )
+                    .bind(nova_proxima)
+                    .bind(agora_s)
+                    .bind(item_id)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(mapear_erro_sqlx)?;
+                }
+                if era_freio {
+                    fechar_avisos_freio_tx(conn, &item.pessoa, &item.id, agora_s).await?;
+                }
                 return Ok(JulgamentoTurnoA6 {
                     contou: false,
                     falhas_seguidas: 0,
                     desligou: false,
+                    em_pausa_freio: false,
+                    saiu_do_freio: era_freio,
+                    proxima_tentativa_em: None,
                 });
             }
             let marcou = sqlx::query(
@@ -9198,48 +9353,60 @@ impl RepositorioC6 {
                     contou: false,
                     falhas_seguidas: item.falhas_seguidas,
                     desligou: false,
+                    em_pausa_freio: era_freio,
+                    saiu_do_freio: false,
+                    proxima_tentativa_em: None,
                 });
             }
             let novas = item.falhas_seguidas.saturating_add(1);
             // Suspensão estrutural fica como está (ver `concluir_execucao_a6`).
-            let desligou = item.ligada
-                && item.suspensa_por == MotivoSuspensaoItem::Nenhum
-                && max_falhas > 0
-                && novas >= max_falhas;
+            let pode_frear = item.ligada
+                && matches!(
+                    item.suspensa_por,
+                    MotivoSuspensaoItem::Nenhum | MotivoSuspensaoItem::Freio
+                );
+            let em_pausa_freio = pode_frear && max_falhas > 0 && novas >= max_falhas;
+            let pausou_agora = em_pausa_freio && !era_freio;
+            let proxima_tentativa_em = em_pausa_freio
+                .then(|| agora_s.saturating_add(atraso_recuo_freio_s(novas, max_falhas)));
+            let proxima_gravar = proxima_tentativa_em.or(item.proxima_em);
             sqlx::query(
                 "UPDATE agenda_itens \
                     SET falhas_seguidas = ?1, \
-                        ligada = CASE WHEN ?2 = 1 THEN 0 ELSE ligada END, \
-                        suspensa_por = CASE WHEN ?2 = 1 THEN 'manual' ELSE suspensa_por END, \
-                        atualizado_em = ?3 \
-                  WHERE id = ?4",
+                        suspensa_por = CASE WHEN ?2 = 1 THEN 'freio' ELSE suspensa_por END, \
+                        proxima_em = ?3, \
+                        atualizado_em = ?4 \
+                  WHERE id = ?5",
             )
             .bind(i64::from(novas))
-            .bind(i64::from(desligou))
+            .bind(i64::from(em_pausa_freio))
+            .bind(proxima_gravar)
             .bind(agora_s)
             .bind(item_id)
             .execute(&mut *conn)
             .await
             .map_err(mapear_erro_sqlx)?;
-            if desligou && let Some(rso) = item.rotina_so_id {
-                desligar_rotina_so_tx(conn, rso, agora_s).await?;
+            if pausou_agora {
+                fechar_avisos_falha_tx(conn, &item.pessoa, &item.id, agora_s).await?;
             }
             Ok(JulgamentoTurnoA6 {
                 contou: true,
                 falhas_seguidas: novas,
-                desligou,
+                desligou: pausou_agora,
+                em_pausa_freio,
+                saiu_do_freio: false,
+                proxima_tentativa_em,
             })
         })
     }
 
-    /// R2: o item da Caixa despachado por `rotina_agente` terminou em `erro` antes de
-    /// abrir turno (ex.: sem conta disponível ou prazo de 15 min vencido).
+    /// R2: o item da Caixa despachado por `rotina_agente` terminou em `erro` real (não de infra da
+    /// casa) antes de abrir turno.
     /// - Converte a execução em `agenda_execucoes_hist` de `ok` (`codigo_saida = 0`) para `falhou`
     ///   com `codigo_saida = CODIGO_SAIDA_ITEM_ERRO` e o resumo redigido do erro;
     /// - Soma 1 em `agenda_itens.falhas_seguidas` (idempotente: uma única vez por execução);
-    /// - Na `max_falhas`-ésima falha seguida desliga `agenda_itens` (`ligada = 0`,
-    ///   `suspensa_por = 'manual'`) e a rotina legada espelhada (`rotinas_so`), enfileirando
-    ///   `agenda.execucao` no outbox.
+    /// - A partir da `max_falhas`-ésima falha seguida põe/mantém o item em pausa pelo freio
+    ///   (`suspensa_por = 'freio'`, recuo `+1 h -> +6 h -> +24 h`), enfileirando `agenda.execucao`.
     pub async fn falhar_execucao_despachada_a6(
         &self,
         item_id: &str,
@@ -9249,6 +9416,120 @@ impl RepositorioC6 {
         agora_s: i64,
         redator: &RedatorSegredos,
     ) -> Result<JulgamentoTurnoA6, ErroRepositorioC6> {
+        validar_timestamp(agora_s, "agora_s")?;
+        let red = redator.redigir(resumo_bruto);
+        let (resumo_trunc, _) = truncar_utf8_bytes(&red.texto, MAX_RESUMO_EXECUCAO_BYTES);
+        tx_imediata!(&self.nucleo, |conn| {
+            let item = carregar_item_tx(conn, item_id).await?;
+            let era_freio = item.suspensa_por == MotivoSuspensaoItem::Freio;
+            let marcou = sqlx::query(
+                "UPDATE agenda_execucoes_hist \
+                    SET estado = 'falhou', \
+                        codigo_saida = ?1, \
+                        resumo_redigido = ?2, \
+                        fim_em = MAX(COALESCE(fim_em, inicio_em), ?3) \
+                  WHERE id = ?4 AND item_id = ?5 AND estado = 'ok' AND codigo_saida = 0",
+            )
+            .bind(CODIGO_SAIDA_ITEM_ERRO)
+            .bind(resumo_trunc)
+            .bind(agora_s)
+            .bind(execucao_id)
+            .bind(item_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(mapear_erro_sqlx)?
+            .rows_affected()
+                > 0;
+            if !marcou {
+                return Ok(JulgamentoTurnoA6 {
+                    contou: false,
+                    falhas_seguidas: item.falhas_seguidas,
+                    desligou: false,
+                    em_pausa_freio: era_freio,
+                    saiu_do_freio: false,
+                    proxima_tentativa_em: None,
+                });
+            }
+            let novas = item.falhas_seguidas.saturating_add(1);
+            let pode_frear = item.ligada
+                && matches!(
+                    item.suspensa_por,
+                    MotivoSuspensaoItem::Nenhum | MotivoSuspensaoItem::Freio
+                );
+            let em_pausa_freio = pode_frear && max_falhas > 0 && novas >= max_falhas;
+            let pausou_agora = em_pausa_freio && !era_freio;
+            let proxima_tentativa_em = em_pausa_freio
+                .then(|| agora_s.saturating_add(atraso_recuo_freio_s(novas, max_falhas)));
+            let proxima_gravar = proxima_tentativa_em.or(item.proxima_em);
+            sqlx::query(
+                "UPDATE agenda_itens \
+                    SET falhas_seguidas = ?1, \
+                        suspensa_por = CASE WHEN ?2 = 1 THEN 'freio' ELSE suspensa_por END, \
+                        proxima_em = ?3, \
+                        atualizado_em = ?4 \
+                  WHERE id = ?5",
+            )
+            .bind(i64::from(novas))
+            .bind(i64::from(em_pausa_freio))
+            .bind(proxima_gravar)
+            .bind(agora_s)
+            .bind(item_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(mapear_erro_sqlx)?;
+            if pausou_agora {
+                fechar_avisos_falha_tx(conn, &item.pessoa, &item.id, agora_s).await?;
+            }
+            let _ = enfileirar_outbox_tx(
+                conn,
+                &NovoEventoOutbox {
+                    sessao_id: "",
+                    no_id: item.no_id.as_deref().unwrap_or(""),
+                    area_id: item.area_id.as_deref().unwrap_or(""),
+                    pessoa: &item.pessoa,
+                    nome: "agenda.execucao",
+                    payload: &json!({
+                        "item_id": item.id,
+                        "execucao_id": execucao_id,
+                        "tipo": item.tipo.as_str(),
+                        "estado": EstadoExecucaoC6::Falhou.as_str(),
+                        "codigo_saida": Some(CODIGO_SAIDA_ITEM_ERRO),
+                        "duracao_ms": 0,
+                        "falhas_seguidas": novas,
+                        "disjuntor_aberto": pausou_agora,
+                        "em_pausa_freio": em_pausa_freio,
+                    }),
+                    criado_em: agora_s,
+                },
+            )
+            .await?;
+            Ok(JulgamentoTurnoA6 {
+                contou: true,
+                falhas_seguidas: novas,
+                desligou: pausou_agora,
+                em_pausa_freio,
+                saiu_do_freio: false,
+                proxima_tentativa_em,
+            })
+        })
+    }
+
+    /// Tarefa 3: o item da Caixa despachado por `rotina_agente` falhou antes do turno por
+    /// problema de infraestrutura da casa (sem conta elegível, permissão do perfil, provedor sem
+    /// rotina, agente recusou abrir, nó desconectado, etc.).
+    /// - Marca a execução em `agenda_execucoes_hist` como `falhou` (`codigo_saida = 79`) com o
+    ///   resumo de problema da casa (idempotente: uma única vez por execução);
+    /// - **Não** soma em `falhas_seguidas` e **não** pausa nem desliga o item (`agenda_itens`
+    ///   permanece ligado para tentar novamente na próxima janela normal).
+    /// Devolve `Ok(true)` se a execução foi convertida nesta chamada.
+    pub async fn registrar_erro_infra_execucao_despachada_a6(
+        &self,
+        item_id: &str,
+        execucao_id: &str,
+        resumo_bruto: &str,
+        agora_s: i64,
+        redator: &RedatorSegredos,
+    ) -> Result<bool, ErroRepositorioC6> {
         validar_timestamp(agora_s, "agora_s")?;
         let red = redator.redigir(resumo_bruto);
         let (resumo_trunc, _) = truncar_utf8_bytes(&red.texto, MAX_RESUMO_EXECUCAO_BYTES);
@@ -9273,34 +9554,7 @@ impl RepositorioC6 {
             .rows_affected()
                 > 0;
             if !marcou {
-                return Ok(JulgamentoTurnoA6 {
-                    contou: false,
-                    falhas_seguidas: item.falhas_seguidas,
-                    desligou: false,
-                });
-            }
-            let novas = item.falhas_seguidas.saturating_add(1);
-            let desligou = item.ligada
-                && item.suspensa_por == MotivoSuspensaoItem::Nenhum
-                && max_falhas > 0
-                && novas >= max_falhas;
-            sqlx::query(
-                "UPDATE agenda_itens \
-                    SET falhas_seguidas = ?1, \
-                        ligada = CASE WHEN ?2 = 1 THEN 0 ELSE ligada END, \
-                        suspensa_por = CASE WHEN ?2 = 1 THEN 'manual' ELSE suspensa_por END, \
-                        atualizado_em = ?3 \
-                  WHERE id = ?4",
-            )
-            .bind(i64::from(novas))
-            .bind(i64::from(desligou))
-            .bind(agora_s)
-            .bind(item_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(mapear_erro_sqlx)?;
-            if desligou && let Some(rso) = item.rotina_so_id {
-                desligar_rotina_so_tx(conn, rso, agora_s).await?;
+                return Ok(false);
             }
             let _ = enfileirar_outbox_tx(
                 conn,
@@ -9317,18 +9571,15 @@ impl RepositorioC6 {
                         "estado": EstadoExecucaoC6::Falhou.as_str(),
                         "codigo_saida": Some(CODIGO_SAIDA_ITEM_ERRO),
                         "duracao_ms": 0,
-                        "falhas_seguidas": novas,
-                        "disjuntor_aberto": desligou,
+                        "falhas_seguidas": item.falhas_seguidas,
+                        "disjuntor_aberto": false,
+                        "problema_casa": true,
                     }),
                     criado_em: agora_s,
                 },
             )
             .await?;
-            Ok(JulgamentoTurnoA6 {
-                contou: true,
-                falhas_seguidas: novas,
-                desligou,
-            })
+            Ok(true)
         })
     }
 
@@ -9947,6 +10198,101 @@ impl RepositorioC6 {
         })
     }
 
+    /// Emite 1 aviso único enquanto já não existir um aviso aberto (`lido_em IS NULL`) com a
+    /// mesma tupla `(destinatario, origem_tipo, origem_id, chave_dedupe)`, sem limite de janela de
+    /// 6 h: se já houver aviso aberto, apenas soma `ocorrencias` e atualiza `detalhe`/`atualizado_em`
+    /// sem criar nova linha nem reenviar push. Usado pelo aviso único de pausa pelo freio e pelo
+    /// aviso consolidado por causa de infraestrutura.
+    pub async fn emitir_ou_atualizar_aviso_aberto(
+        &self,
+        req: &NovoAvisoC6,
+        redator: &RedatorSegredos,
+    ) -> Result<ResultadoEmissaoAvisoC6, ErroRepositorioC6> {
+        let preparado = preparar_emissao_aviso(req, redator)?;
+        tx_imediata!(&self.nucleo, |conn| {
+            if !req.chave_dedupe.is_empty() {
+                let existente: Option<AvisoCentralRow> = sqlx::query_as(
+                    "SELECT id, ref_push, destinatario, area_id, origem_tipo, origem_id, \
+                            categoria_push, gravidade, chave_dedupe, titulo, detalhe, \
+                            rota_destino, sinais_texto_json, ocorrencias, lido_em, \
+                            ultimo_push_em, criado_em, atualizado_em \
+                       FROM avisos_central \
+                      WHERE destinatario = ?1 \
+                        AND origem_tipo = ?2 \
+                        AND origem_id = ?3 \
+                        AND chave_dedupe = ?4 \
+                        AND lido_em IS NULL \
+                      ORDER BY atualizado_em DESC \
+                      LIMIT 1",
+                )
+                .bind(&req.destinatario)
+                .bind(&req.origem_tipo)
+                .bind(&req.origem_id)
+                .bind(&req.chave_dedupe)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(mapear_erro_sqlx)?;
+
+                if let Some(prev) = existente {
+                    let atualizado_row: AvisoCentralRow = sqlx::query_as(
+                        "UPDATE avisos_central \
+                            SET ocorrencias = ocorrencias + 1, \
+                                detalhe = ?1, \
+                                sinais_texto_json = ?2, \
+                                atualizado_em = MAX(atualizado_em, ?3) \
+                          WHERE id = ?4 \
+                         RETURNING id, ref_push, destinatario, area_id, origem_tipo, origem_id, \
+                            categoria_push, gravidade, chave_dedupe, titulo, detalhe, \
+                            rota_destino, sinais_texto_json, ocorrencias, lido_em, \
+                            ultimo_push_em, criado_em, atualizado_em",
+                    )
+                    .bind(&preparado.detalhe)
+                    .bind(&preparado.sinais_json)
+                    .bind(req.agora_s)
+                    .bind(&prev.id)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(mapear_erro_sqlx)?;
+
+                    let aviso = AvisoCentralRegistro::try_from(atualizado_row)?;
+                    let contadores =
+                        carregar_contadores_avisos_tx(conn, &req.destinatario).await?;
+                    let _ = enfileirar_outbox_tx(
+                        conn,
+                        &NovoEventoOutbox {
+                            sessao_id: "",
+                            no_id: "",
+                            area_id: aviso.area_id.as_deref().unwrap_or(""),
+                            pessoa: &aviso.destinatario,
+                            nome: "aviso.atualizado",
+                            payload: &json!({
+                                "aviso_id": aviso.id,
+                                "ref_push": aviso.ref_push,
+                                "origem_tipo": aviso.origem_tipo,
+                                "gravidade": aviso.gravidade.as_str(),
+                                "titulo": aviso.titulo,
+                                "ocorrencias": aviso.ocorrencias,
+                                "area_id": aviso.area_id,
+                            }),
+                            criado_em: req.agora_s,
+                        },
+                    )
+                    .await?;
+
+                    return Ok(ResultadoEmissaoAvisoC6::Aceito {
+                        aviso: Box::new(aviso),
+                        deduplicado: true,
+                        contadores,
+                        push_neutro: None,
+                        push_em_cooldown: true,
+                        push_suprimido_silencio: false,
+                    });
+                }
+            }
+            emitir_aviso_preparado_tx(conn, req, &preparado).await
+        })
+    }
+
     /// Consulta detalhe de um aviso por `ref_push` (`GET /api/v1/avisos/{ref}`, `C6-16.2`):
     /// recusa conta inativa (`403`) e devolve o mesmo `404 aviso.nao_encontrado` sem oráculo para
     /// `ref` inexistente, alheio ou fora da allowlist `so_apps` (`app`/`sistema`/`seguranca`).
@@ -10396,7 +10742,12 @@ async fn validar_elegibilidade_item_tx(
         )
         .com_regra("C6-07.3"));
     }
-    if !item.ligada || item.suspensa_por != MotivoSuspensaoItem::Nenhum {
+    if !item.ligada
+        || !matches!(
+            item.suspensa_por,
+            MotivoSuspensaoItem::Nenhum | MotivoSuspensaoItem::Freio
+        )
+    {
         return Err(ErroRepositorioC6::conflito(
             "agenda.item_suspenso_ou_desligado",
             "Item desligado ou suspenso não é elegível para disparo.",
@@ -10954,6 +11305,122 @@ async fn decrementar_contadores_aviso_tx(
     .await
     .map_err(mapear_erro_sqlx)?;
     Ok(ContadoresAvisos::from(row))
+}
+
+/// Fecha (marca `lido_em` e atualiza `avisos_contadores` + `leitura.atualizada`) avisos abertos
+/// de uma rotina/script cujo `chave_dedupe` começa com algum dos prefixos informados.
+async fn fechar_avisos_por_prefixo_tx(
+    conn: &mut SqliteConnection,
+    destinatario: &str,
+    origem_id: &str,
+    prefixos: &[&str],
+    agora_s: i64,
+) -> Result<u64, ErroRepositorioC6> {
+    if prefixos.is_empty() {
+        return Ok(0);
+    }
+    let abertos: Vec<AvisoCentralRow> = sqlx::query_as(
+        "SELECT id, ref_push, destinatario, area_id, origem_tipo, origem_id, \
+                categoria_push, gravidade, chave_dedupe, titulo, detalhe, \
+                rota_destino, sinais_texto_json, ocorrencias, lido_em, \
+                ultimo_push_em, criado_em, atualizado_em \
+           FROM avisos_central \
+          WHERE destinatario = ?1 \
+            AND origem_id = ?2 \
+            AND lido_em IS NULL",
+    )
+    .bind(destinatario)
+    .bind(origem_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(mapear_erro_sqlx)?;
+
+    let mut total_dec = 0i64;
+    let mut rotinas_dec = 0i64;
+    let mut criticos_dec = 0i64;
+
+    for av in abertos {
+        if !prefixos.iter().any(|p| av.chave_dedupe.starts_with(p)) {
+            continue;
+        }
+        let afetadas = sqlx::query(
+            "UPDATE avisos_central \
+                SET lido_em = ?1, atualizado_em = MAX(atualizado_em, ?1) \
+              WHERE id = ?2 AND destinatario = ?3 AND lido_em IS NULL",
+        )
+        .bind(agora_s)
+        .bind(&av.id)
+        .bind(destinatario)
+        .execute(&mut *conn)
+        .await
+        .map_err(mapear_erro_sqlx)?
+        .rows_affected();
+        if afetadas == 1 {
+            total_dec += 1;
+            if matches!(av.origem_tipo.as_str(), "rotina" | "script") {
+                rotinas_dec += 1;
+            }
+            if av.gravidade == "critico" {
+                criticos_dec += 1;
+            }
+        }
+    }
+
+    if total_dec > 0 {
+        let contadores = decrementar_contadores_aviso_tx(
+            conn,
+            destinatario,
+            total_dec,
+            rotinas_dec,
+            criticos_dec,
+            agora_s,
+        )
+        .await?;
+        let _ = enfileirar_outbox_tx(
+            conn,
+            &NovoEventoOutbox {
+                sessao_id: "",
+                no_id: "",
+                area_id: "",
+                pessoa: destinatario,
+                nome: "leitura.atualizada",
+                payload: &json!({
+                    "recurso_tipo": "aviso",
+                    "marcados_qtd": total_dec,
+                    "nao_lidos_total": contadores.nao_lidos_total,
+                }),
+                criado_em: agora_s,
+            },
+        )
+        .await?;
+    }
+
+    Ok(u64::try_from(total_dec).unwrap_or(0))
+}
+
+async fn fechar_avisos_falha_tx(
+    conn: &mut SqliteConnection,
+    destinatario: &str,
+    item_id: &str,
+    agora_s: i64,
+) -> Result<u64, ErroRepositorioC6> {
+    fechar_avisos_por_prefixo_tx(conn, destinatario, item_id, &["agenda.falha:"], agora_s).await
+}
+
+async fn fechar_avisos_freio_tx(
+    conn: &mut SqliteConnection,
+    destinatario: &str,
+    item_id: &str,
+    agora_s: i64,
+) -> Result<u64, ErroRepositorioC6> {
+    fechar_avisos_por_prefixo_tx(
+        conn,
+        destinatario,
+        item_id,
+        &["agenda.freio:pausa:", "agenda.falha:"],
+        agora_s,
+    )
+    .await
 }
 
 async fn push_suprimido_por_preferencia_tx(
