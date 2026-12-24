@@ -3667,19 +3667,19 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/pwa/lazy/apple-touch-icon.png",
-        "43b16583caab090a6b808219442fbfb34f276300c4aa79de94f8b6c71ea361b0",
+        "6c32c936baa038498cd544c777af7128ecda28bc0faabd0a0558abff6e1521a8",
     ),
     (
         "ativos/pwa/lazy/icone-192.png",
-        "f3040af492f21cc82842682010f48b860e2e6493417772a7f76d061618e4f1b2",
+        "f9a91a79e973da5b9123dfd341a824589a80147fcf9ca6a552cc0d3de96a0503",
     ),
     (
         "ativos/pwa/lazy/icone-512.png",
-        "07d2136a24a792ca655918e0f87b664568d751d23fedfdd4b7a58f443a91682a",
+        "be2ef8abdcb4702210fdcf4f2d8c6c05928530d339899f10ee8014ec1da3cc11",
     ),
     (
         "ativos/pwa/lazy/icone-maskable-512.png",
-        "a9f9c858cbb7da7579970365d3cf461df23750eda5beedecc3e9b75689590f9b",
+        "46decfd802ec2e778518f7d575e9c6b2b72806257362216590a6d243d9ae3ff9",
     ),
     (
         "index.html",
