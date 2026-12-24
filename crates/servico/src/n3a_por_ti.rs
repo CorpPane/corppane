@@ -1682,7 +1682,7 @@ async fn anexar_acoes_subidas_nas_duvidas(
         };
         let pode_executar = *escreve && !aparelho_leitura;
         let mut itens: Vec<Value> = Vec::new();
-        let mut vistos: HashSet<(String, i64)> = HashSet::new();
+        let mut vistos: std::collections::HashSet<(String, i64)> = std::collections::HashSet::new();
 
         let montar_lote = |lid: i64, texto: &str| -> Option<Value> {
             let (prod_lote, mandado_em) = lotes_info.get(&lid)?;
