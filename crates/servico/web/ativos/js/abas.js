@@ -677,7 +677,7 @@ export class GerenciadorAbas {
         chave: `arq:${area}:${cam}`,
         titulo: cam.split('/').pop() || cam,
       }, { focar: true, persistir: false, push: false });
-    } else if (rotaInicial && rotaInicial.vista && rotaInicial.vista !== 'caixa') {
+    } else if (rotaInicial && rotaInicial.vista && (rotaInicial.vista !== 'caixa' || rotaInicial.explicita)) {
       const v = rotaInicial.vista;
       const tipo = ['apps', 'conexoes', 'config'].includes(v) ? 'app' : v === 'navegador' ? 'navegador' : v === 'terminal' ? 'terminal' : v === 'arquivos' ? 'arquivo' : 'orq';
       const semVista = this.aoMontarDinamico && (
