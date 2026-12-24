@@ -22,6 +22,45 @@ export function ecoRespostaDuvida(d) {
   return r && !r.ok ? h('p.perm-nota', { role: 'status', 'data-enviando': '1' }, `Resposta enviada: ${r.resp}`) : null;
 }
 
+/** Extrai ações 1-clique registradas em dúvidas `modo === 'fiscal-acao'`. */
+export function acoesFiscaisDaDuvida(d) {
+  if (!d || d.modo !== 'fiscal-acao') return [];
+  let bruto = d.acoes;
+  if (!Array.isArray(bruto)) {
+    let dados = d.dados;
+    if (typeof dados === 'string' && dados.trim()) {
+      try { dados = JSON.parse(dados); } catch { dados = null; }
+    }
+    bruto = dados && Array.isArray(dados.acoes) ? dados.acoes : [];
+  }
+  return bruto.filter((a) => a && typeof a.acao === 'string' && Array.isArray(a.entregas) && a.entregas.length);
+}
+
+/** Executa ação 1-clique do Fiscal de Subidas (`POST /api/orq/subidas/fiscal/executar`). */
+export async function executarAcaoFiscalDuvida(d, acaoFiscal) {
+  const corpo = {
+    acao: acaoFiscal.acao,
+    entregas: acaoFiscal.entregas,
+    duvida_id: Number(d.id),
+  };
+  if (typeof acaoFiscal.pararConversa === 'boolean') corpo.parar_conversa = acaoFiscal.pararConversa;
+  else if (typeof acaoFiscal.parar_conversa === 'boolean') corpo.parar_conversa = acaoFiscal.parar_conversa;
+  return chamar('/api/orq/subidas/fiscal/executar', {
+    metodo: 'POST',
+    corpo,
+    chave: novaChave(),
+  });
+}
+
+function conflitoDuvidaJaEncerrada(e) {
+  if (!e || e.status !== 409) return false;
+  const msg = String(e.message || '');
+  if (/botão próprio|em andamento|não corresponde|não está aberta para execução|só entregas|migration|conversa dona|não pode entrar/i.test(msg)) {
+    return /não está aberta para execução|já foi encerrada/i.test(msg);
+  }
+  return true;
+}
+
 /**
  * : responde a dúvida com eco na hora (aqui e em Por ti, que carrega este módulo no clique).
  * Enquanto a API não volta, o cartão mostra "Resposta enviada" sem botões; com o ok ele some, e com
@@ -33,19 +72,30 @@ export async function responderDuvidaNaTela(d, resp, refazer) {
   if (!resp || (r && !r.ok)) return;
   respostaDuvida.set(id, { resp, ok: false, em: Date.now() });
   refazer();
+  const acoesFiscais = acoesFiscaisDaDuvida(d);
+  const acaoFiscal = acoesFiscais.find((a) => a.rotulo === resp) || null;
   try {
-    await api.orqResponderDuvida(d.id, { resposta: resp });
-    respostaDuvida.set(id, { resp, ok: true, em: Date.now() });
-    d.respondida = true;
-    d.estado = 'respondida';
-    avisar('Dúvida respondida.');
-    emitir('orq-estado');
-    emitir('contador');
-  } catch (e) {
-    if (e && e.status === 409) {
+    if (acaoFiscal) {
+      const res = await executarAcaoFiscalDuvida(d, acaoFiscal);
+      respostaDuvida.set(id, { resp, ok: true, em: Date.now() });
+      d.respondida = true;
+      d.estado = 'entregue';
+      avisar((res && res.resumo) || 'Ação executada.');
+    } else {
+      const corpo = d.modo === 'fiscal-acao' ? { resposta: resp, jeito: 'pedido' } : { resposta: resp };
+      await api.orqResponderDuvida(d.id, corpo);
       respostaDuvida.set(id, { resp, ok: true, em: Date.now() });
       d.respondida = true;
       d.estado = 'respondida';
+      avisar('Dúvida respondida.');
+    }
+    emitir('orq-estado');
+    emitir('contador');
+  } catch (e) {
+    if (conflitoDuvidaJaEncerrada(e)) {
+      respostaDuvida.set(id, { resp, ok: true, em: Date.now() });
+      d.respondida = true;
+      d.estado = d.modo === 'fiscal-acao' ? 'entregue' : 'respondida';
       avisar('Dúvida já respondida.');
       emitir('orq-estado');
       emitir('contador');

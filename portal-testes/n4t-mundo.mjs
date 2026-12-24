@@ -1570,7 +1570,13 @@ export class MundoN4 {
     if (c === '/api/v1/conexoes/chaves' && metodo === 'GET') return ok({ chaves: this.chaves });
     if (c === '/api/v1/conexoes/chaves/pedidos') return ok({ pedidos: this.pedidosChave });
     // listar_cofres_visiveis: cofre pessoal só aparece para o dono.
-    if (c === '/api/v1/conexoes/cofres' && metodo === 'GET') return ok({ cofres: this.cofres.filter((x) => x.escopo !== 'pessoal' || x.dono_pessoa === this.eu.pessoa) });
+    if (c === '/api/v1/conexoes/cofres' && metodo === 'GET') {
+      const vis = this.cofres.filter((x) => x.escopo !== 'pessoal' || x.dono_pessoa === this.eu.pessoa);
+      const mapaPref = this.cofresPreferidos || {};
+      const pid = mapaPref[this.eu.pessoa] || null;
+      const prefValido = pid && vis.some((x) => x.id === pid) ? pid : null;
+      return ok({ cofres: vis, cofre_preferido_id: prefValido });
+    }
     if ((m = /^\/api\/v1\/conexoes\/chaves\/pedidos\/([^/]+)\/guardar$/.exec(c))) {
       // CorpoGuardar (deny_unknown_fields): valor, cofre_id (alias cofre_destino_id), desafio_id.
       if (Object.keys(b).some((k) => !['valor', 'cofre_id', 'cofre_destino_id', 'desafio_id'].includes(k))) return erro(400, 'requisicao.invalida', 'Campo desconhecido.');
@@ -1616,11 +1622,61 @@ export class MundoN4 {
       this.chavesTrocadas = (this.chavesTrocadas || 0) + 1;
       return ok({ chave: { ...ch } });
     }
-    // c5_cofres.rs testar_cofre + criar_cofre (`CorpoCriarCofre`, deny_unknown_fields).
+    // c5_cofres.rs testar_cofre + editar_cofre + trocar_credencial + preferido + criar_cofre.
     if ((m = /^\/api\/v1\/conexoes\/cofres\/([^/]+)\/testar$/.exec(c)) && metodo === 'POST') {
       const cofre = this.cofres.find((x) => x.id === decodeURIComponent(m[1]));
       if (!cofre) return erro(404, 'cofre.inexistente', 'Cofre não encontrado.');
       return ok({ ok: true, cofre_id: cofre.id, provedor: cofre.provedor, resultado: 'ok', estado: cofre.estado, detalhe: 'Cofre testado.' });
+    }
+    if ((m = /^\/api\/v1\/conexoes\/cofres\/([^/]+)\/preferido$/.exec(c)) && metodo === 'PUT') {
+      if (Object.keys(b).some((k) => k !== 'preferido')) return erro(400, 'requisicao.invalida', 'Campo desconhecido.');
+      const id = decodeURIComponent(m[1]);
+      const cofre = this.cofres.find((x) => x.id === id && (x.escopo !== 'pessoal' || x.dono_pessoa === this.eu.pessoa));
+      if (!cofre) return erro(404, 'cofre.nao_encontrado', 'Cofre não encontrado.');
+      this.cofresPreferidos = this.cofresPreferidos || {};
+      const pref = b.preferido !== false;
+      if (pref) this.cofresPreferidos[this.eu.pessoa] = cofre.id;
+      else if (this.cofresPreferidos[this.eu.pessoa] === cofre.id) delete this.cofresPreferidos[this.eu.pessoa];
+      return ok({ cofre_preferido_id: this.cofresPreferidos[this.eu.pessoa] || null });
+    }
+    if ((m = /^\/api\/v1\/conexoes\/cofres\/([^/]+)\/credencial$/.exec(c)) && metodo === 'PUT') {
+      if (Object.keys(b).some((k) => !['credencial', 'etag_base', 'desafio_id'].includes(k)) || typeof b.etag_base !== 'string' || !String(b.credencial || '').trim()) {
+        return erro(400, 'pedido.invalido', 'Corpo inválido.');
+      }
+      const id = decodeURIComponent(m[1]);
+      const cofre = this.cofres.find((x) => x.id === id && (x.escopo !== 'pessoal' || x.dono_pessoa === this.eu.pessoa));
+      if (!cofre) return erro(404, 'cofre.nao_encontrado', 'Cofre não encontrado.');
+      if (cofre.provedor === 'local_hkdf') return erro(400, 'cofre.credencial_inesperada', 'Cofre local não tem credencial.');
+      if (cofre.etag !== b.etag_base) return erro(409, 'cofre.conflito_versao', 'Cofre alterado.');
+      const e = this.exigirDesafio(b, { acao: 'conexoes.cofres.credencial', alvo: { cofre_id: cofre.id }, tipo: cofre.escopo === 'pessoal' ? 'titular' : 'nivel3' }); if (e) return e;
+      cofre.etag = `${cofre.etag}+`;
+      cofre.estado = 'ativo';
+      cofre.ultimo_erro_sanitizado = undefined;
+      cofre.atualizado_em = t;
+      return ok({ cofre: { ...cofre } });
+    }
+    if ((m = /^\/api\/v1\/conexoes\/cofres\/([^/]+)$/.exec(c)) && metodo === 'PATCH') {
+      const conhecidas = ['nome', 'cofres_visiveis', 'credencial', 'etag_base', 'desafio_id'];
+      if (Object.keys(b).some((k) => !conhecidas.includes(k)) || typeof b.etag_base !== 'string') return erro(400, 'pedido.invalido', 'Corpo inválido.');
+      const id = decodeURIComponent(m[1]);
+      const cofre = this.cofres.find((x) => x.id === id && (x.escopo !== 'pessoal' || x.dono_pessoa === this.eu.pessoa));
+      if (!cofre) return erro(404, 'cofre.nao_encontrado', 'Cofre não encontrado.');
+      if (b.nome === undefined && b.cofres_visiveis === undefined && b.credencial === undefined) return erro(400, 'pedido.invalido', 'Nada para editar.');
+      if (b.credencial !== undefined && cofre.provedor === 'local_hkdf') return erro(400, 'cofre.credencial_inesperada', 'Cofre local não tem credencial.');
+      if (cofre.etag !== b.etag_base) return erro(409, 'cofre.conflito_versao', 'Cofre alterado.');
+      const nome = b.nome != null ? String(b.nome).trim() : null;
+      const cofres_visiveis = b.cofres_visiveis != null ? b.cofres_visiveis : null;
+      const e = this.exigirDesafio(b, {
+        acao: 'conexoes.cofres.editar',
+        alvo: { cofre_id: cofre.id, nome, cofres_visiveis, trocar_credencial: b.credencial != null },
+        tipo: cofre.escopo === 'pessoal' ? 'titular' : 'nivel3',
+      }); if (e) return e;
+      if (nome) cofre.nome = nome;
+      if (cofres_visiveis) cofre.cofres_visiveis = cofres_visiveis;
+      if (b.credencial != null) { cofre.estado = 'nao_testado'; cofre.ultimo_erro_sanitizado = undefined; }
+      cofre.etag = `${cofre.etag}+`;
+      cofre.atualizado_em = t;
+      return ok({ cofre: { ...cofre } });
     }
     if (c === '/api/v1/conexoes/cofres' && metodo === 'POST') {
       const conhecidas = ['nome', 'provedor', 'escopo', 'prioridade', 'credencial', 'lista_acesso', 'cofres_visiveis', 'desafio_id'];

@@ -10,9 +10,9 @@ use nucleo_agenda::agendados::{FutAgenda, PessoaAgenda};
 use nucleo_fundacao::esquema::{ConjuntoBancos, abrir_conjunto_bancos};
 use nucleo_subir::fiscal_git::{RunnerGit, RunnerGitInerte, SaidaGit, resolver_pasta_repo};
 use nucleo_subir::fiscal_subidas::{
-    AcaoFiscalEntrada, EntradaCobrarFiscal, EntradaExecutarAcao, EntradaProporAcao, HostFiscalNulo,
-    HostFiscalSubidas, MAX_CACHE_RESUMO_RAM, SLUG_FISCAL_SUBIDAS, ServicoFiscalSubidas,
-    TipoAcaoFiscal,
+    AcaoFiscalEntrada, EntradaCobrarFiscal, EntradaExecutarAcao, EntradaExecutarHigieneFiscal,
+    EntradaProporAcao, HostFiscalNulo, HostFiscalSubidas, MAX_CACHE_RESUMO_RAM,
+    SLUG_FISCAL_SUBIDAS, ServicoFiscalSubidas, TipoAcaoFiscal,
 };
 use nucleo_subir::release::{
     AcaoMudarEntrega, EntradaAprovarLote, EntradaDeclararEntrega, EntradaSubidaChat,
@@ -1151,5 +1151,185 @@ async fn declaracao_voltou_da_marca_nao_apaga_a_marca_de_outro_pedido() -> Res {
         marca(bancos.nucleo.pool.clone()).await?,
         Some(t_b + 120_000)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fiscal_subidas_executa_higiene_sem_deploy_e_bloqueia_lote_e_terceiros() -> Res {
+    let (_tmp, bancos) = abrir_bancos_temp().await?;
+    let t0 = 1_800_000_000_000_i64;
+    let svc_sub = Arc::new(ServicoSubida::novo(
+        bancos.nucleo.pool.clone(),
+        bancos.eventos.pool.clone(),
+        Arc::new(HostReleaseNulo),
+    ));
+    let svc_fisc = ServicoFiscalSubidas::novo(Arc::clone(&svc_sub), Arc::new(HostFiscalNulo));
+
+    let email = "alice@teste.local";
+    let (conv_dev, ent_1) = setup_usuario_e_entrega(
+        &bancos,
+        &svc_sub,
+        email,
+        "bot",
+        "feat/a1",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        t0,
+    )
+    .await?;
+    let (_, ent_2) = setup_usuario_e_entrega(
+        &bancos,
+        &svc_sub,
+        email,
+        "bot",
+        "feat/a2",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        t0 + 1,
+    )
+    .await?;
+
+    let func_fisc: i64 = sqlx::query_scalar(
+        "INSERT INTO funcionarios (slug, nome, papel, ativo, criado_em, atualizado_em) \
+         VALUES (?, 'Fiscal', 'coordenador', 1, ?, ?) RETURNING id",
+    )
+    .bind(SLUG_FISCAL_SUBIDAS)
+    .bind(t0)
+    .bind(t0)
+    .fetch_one(&bancos.nucleo.pool)
+    .await?;
+    let conv_fisc: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, situacao, estado, \
+         funcionario_id, ultima_atividade, criado_em, atualizado_em) \
+         VALUES (?, 'claude', 'sess-fiscal', 'Fiscal', 'area', 'trabalhando', 'ativa', ?, ?, ?, ?) \
+         RETURNING id",
+    )
+    .bind(email)
+    .bind(func_fisc)
+    .bind(t0)
+    .bind(t0)
+    .bind(t0)
+    .fetch_one(&bancos.nucleo.pool)
+    .await?;
+
+    let alice_chat = pessoa(email, "chat", false);
+
+    // 1. Conversa que não é @fiscal-subidas: 403
+    assert_eq!(
+        svc_fisc
+            .executar_higiene_fiscal(
+                &alice_chat,
+                conv_dev,
+                &EntradaExecutarHigieneFiscal {
+                    tipo: TipoAcaoFiscal::Retirar,
+                    entregas: vec![ent_1],
+                    parar_conversa: None,
+                    motivo: None,
+                },
+                t0 + 10,
+            )
+            .await
+            .err()
+            .map(|e| e.status),
+        Some(403)
+    );
+
+    // 2. @fiscal-subidas tentando disparar deploy (voltar_e_subir_lote): SEMPRE 403
+    assert_eq!(
+        svc_fisc
+            .executar_higiene_fiscal(
+                &alice_chat,
+                conv_fisc,
+                &EntradaExecutarHigieneFiscal {
+                    tipo: TipoAcaoFiscal::VoltarESubirLote,
+                    entregas: vec![ent_1],
+                    parar_conversa: None,
+                    motivo: None,
+                },
+                t0 + 20,
+            )
+            .await
+            .err()
+            .map(|e| e.status),
+        Some(403)
+    );
+
+    // 3. Anti-IDOR: outro usuário tentando usar a conversa do fiscal: 403
+    let bob_chat = pessoa("bob@teste.local", "chat", false);
+    assert_eq!(
+        svc_fisc
+            .executar_higiene_fiscal(
+                &bob_chat,
+                conv_fisc,
+                &EntradaExecutarHigieneFiscal {
+                    tipo: TipoAcaoFiscal::Retirar,
+                    entregas: vec![ent_1],
+                    parar_conversa: None,
+                    motivo: None,
+                },
+                t0 + 25,
+            )
+            .await
+            .err()
+            .map(|e| e.status),
+        Some(403)
+    );
+
+    // 4. Cria uma dúvida fiscal-acao aberta para ent_1 e confirma que executar(retirar)
+    //    pelo @fiscal-subidas retira ent_1 e fecha a dúvida obsoleta automaticamente.
+    let prop = svc_fisc
+        .propor_acao(
+            &alice_chat,
+            conv_fisc,
+            &EntradaProporAcao {
+                pergunta: "Retirar entrega antiga?".to_owned(),
+                titulo: Some("Higiene".to_owned()),
+                contexto: None,
+                acoes: vec![AcaoFiscalEntrada {
+                    acao: TipoAcaoFiscal::Retirar,
+                    entregas: vec![ent_1],
+                    parar_conversa: None,
+                }],
+            },
+            t0 + 30,
+        )
+        .await?;
+
+    let res_ret = svc_fisc
+        .executar_higiene_fiscal(
+            &alice_chat,
+            conv_fisc,
+            &EntradaExecutarHigieneFiscal {
+                tipo: TipoAcaoFiscal::Retirar,
+                entregas: vec![ent_1],
+                parar_conversa: None,
+                motivo: Some("Substituída por entrega mais nova".to_owned()),
+            },
+            t0 + 40,
+        )
+        .await?;
+    assert!(res_ret.ok);
+    assert!(res_ret.duvida_fechada, "dúvida fiscal-acao obsoleta deve fechar");
+    assert_eq!(svc_sub.uma_entrega(email, ent_1).await?.estado, "retirada");
+    let duv_est: String = sqlx::query_scalar("SELECT estado FROM duvidas WHERE id = ?")
+        .bind(prop.duvida_id)
+        .fetch_one(&bancos.nucleo.pool)
+        .await?;
+    assert_eq!(duv_est, "entregue");
+
+    // 5. @fiscal-subidas também pode marcar no_ar autonomamente (sem tela_com_login).
+    let res_noar = svc_fisc
+        .executar_higiene_fiscal(
+            &alice_chat,
+            conv_fisc,
+            &EntradaExecutarHigieneFiscal {
+                tipo: TipoAcaoFiscal::NoAr,
+                entregas: vec![ent_2],
+                parar_conversa: None,
+                motivo: Some("SHA provado na main via provar_git".to_owned()),
+            },
+            t0 + 50,
+        )
+        .await?;
+    assert!(res_noar.ok);
+    assert_eq!(svc_sub.uma_entrega(email, ent_2).await?.estado, "no_ar");
     Ok(())
 }

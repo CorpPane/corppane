@@ -36,6 +36,7 @@ import {
   coletarPermissoesDaDuvida,
   permissaoPendente,
 } from './n3a-duvida-permissoes.js';
+import { acoesFiscaisDaDuvida, executarAcaoFiscalDuvida } from './n3a-duvida-conversa.js';
 
 const okConcluidos = new Set();
 
@@ -892,8 +893,10 @@ export function ligar(v) {
       if (!bts.length) return li;
       const slotDesf = h('div.n3a-desfazer-slot', { hidden: true });
       opsWrap.after(slotDesf);
-      for (const bOrig of bts) {
+      const acoesFiscais = acoesFiscaisDaDuvida(d);
+      bts.forEach((bOrig, idx) => {
         const opTexto = bOrig.textContent || '';
+        const acaoFiscal = acoesFiscais.find((a) => a.rotulo === opTexto) || acoesFiscais[idx] || null;
         const bNovo = botao(opTexto, { classe: 'pequeno', 'data-opcao-orq': opTexto }, () => {
           if (ativo) return;
           for (const b of opsWrap.querySelectorAll('button')) b.disabled = true;
@@ -907,18 +910,32 @@ export function ligar(v) {
               if (ativo) st.desfazeres.delete(ativo.cancelar);
               ativo = null;
               try {
-                await chamar(`/api/orq/duvidas/${enc(d.id)}/responder`, { metodo: 'POST', corpo: { resposta: opTexto }, chave: `orq-duv-${d.id}-${Date.now()}` });
-                d.respondida = true;
-                d.estado = 'respondida';
-                rascunhosDuvida.delete(String(d.id));
-                avisar('Dúvida respondida.');
+                if (acaoFiscal) {
+                  const res = await executarAcaoFiscalDuvida(d, acaoFiscal);
+                  d.respondida = true;
+                  d.estado = 'entregue';
+                  rascunhosDuvida.delete(String(d.id));
+                  avisar((res && res.resumo) || 'Ação executada.');
+                } else {
+                  const corpo = d.modo === 'fiscal-acao' ? { resposta: opTexto, jeito: 'pedido' } : { resposta: opTexto };
+                  await chamar(`/api/orq/duvidas/${enc(d.id)}/responder`, { metodo: 'POST', corpo, chave: `orq-duv-${d.id}-${Date.now()}` });
+                  d.respondida = true;
+                  d.estado = 'respondida';
+                  rascunhosDuvida.delete(String(d.id));
+                  avisar('Dúvida respondida.');
+                }
                 emitir('orq-estado');
                 emitir('contador');
                 v.render();
               } catch (e) {
-                if (e && e.status === 409) {
+                const jaEncerrada = e && e.status === 409 && (
+                  acaoFiscal
+                    ? /não está aberta para execução|já foi encerrada/i.test(String(e.message || ''))
+                    : !/botão próprio/i.test(String(e.message || ''))
+                );
+                if (jaEncerrada) {
                   d.respondida = true;
-                  d.estado = 'respondida';
+                  d.estado = acaoFiscal ? 'entregue' : 'respondida';
                   rascunhosDuvida.delete(String(d.id));
                   avisar('Dúvida já respondida.');
                   emitir('orq-estado');
@@ -942,7 +959,7 @@ export function ligar(v) {
           st.desfazeres.add(ativo.cancelar);
         });
         bOrig.replaceWith(bNovo);
-      }
+      });
       return li;
     };
   }

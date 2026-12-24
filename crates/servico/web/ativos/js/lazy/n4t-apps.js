@@ -942,78 +942,174 @@ function arquivoBase64(f) {
 }
 
 // =====================================================================
-// Biblioteca · Apps isolados e Plugins (revisão obrigatória por IA)
+// Biblioteca · Apps isolados, Plugins, Skills e Templates (corppane.com + fallback embutido)
 // =====================================================================
+const ROTULOS_TIPO_BIB = {
+  app: 'App isolado',
+  plugin: 'Plugin de núcleo',
+  skill: 'Skill',
+  template: 'Template',
+};
+
+const ROTULOS_SELO_BIB = {
+  oficial: 'Oficial',
+  verificado: 'Verificado',
+  comunidade: 'Comunidade',
+};
+
+function urlSeguraHttps(u) {
+  const s = txt(u).trim();
+  return /^https:\/\/[^\s"'<>]+$/i.test(s) ? s : '';
+}
+
 export function promptRevisaoBiblioteca(item) {
-  const tipo = txt(item.tipo) === 'plugin' ? 'Plugin de núcleo' : 'App isolado';
+  const tipoCod = txt(item.tipo, 'app');
+  const tipo = ROTULOS_TIPO_BIB[tipoCod] || 'App isolado';
   const perms = lista(item.permissoes).join(', ') || 'nenhuma declarada';
+  const autorLogin = txt(item.autor && item.autor.login ? item.autor.login : item.autor_login);
+  const selo = txt(item.selo);
   return [
     `Revisar e instalar da Biblioteca (${tipo}): ${txt(item.nome, item.id)}`,
+    autorLogin ? `Autor: @${autorLogin}${selo ? ` · Selo: ${selo}` : ''}` : '',
     `Repositório: ${txt(item.repositorio)}`,
-    `Destino sugerido: ${txt(item.pasta_sugerida || item.id)}`,
+    `Destino sugerido: ${txt(item.pasta_sugerida || item.slug || item.id)}`,
     `Permissões declaradas: ${perms}`,
     '',
     'Antes de instalar ou executar qualquer coisa:',
     '1. Clone ou inspecione o código-fonte do repositório em leitura.',
     '2. Audite permissões, chamadas de rede externas, hooks no painel/MCP e acesso a segredos/cofre.',
     '3. Resuma os achados e riscos para eu aprovar antes de gravar ou ativar no CorpPane.',
-  ].join('\n');
+  ].filter((l, i, arr) => l !== '' || (i > 0 && arr[i - 1] !== '')).join('\n');
 }
 
 export class PainelBiblioteca {
   constructor({ aoMudar, aoNovoPedido }) {
     carregarCssN4();
     this.aoNovoPedido = aoNovoPedido || (() => {});
-    this.rec = new Recurso(async (s) => (await ler('/api/v1/biblioteca', s)).dados, { aoMudar });
+    this.aoMudar = aoMudar || (() => {});
+    this.filtroTipo = 'todos';
+    this.busca = '';
+    this.forcarAtualizar = false;
+    this.rec = new Recurso(async (s) => {
+      const qs = this.forcarAtualizar ? '?atualizar=true' : '';
+      this.forcarAtualizar = false;
+      return (await ler(`/api/v1/biblioteca${qs}`, s)).dados;
+    }, { aoMudar });
   }
 
   zerar() { this.rec.zerar(); }
 
   render() {
     this.rec.carregar();
+    const dadosAtual = obj(this.rec.dados);
+    const urlCom = urlSeguraHttps(dadosAtual.url_comunidade);
+    const urlIdeias = urlSeguraHttps(dadosAtual.url_ideias);
     return [
-      cabSecao('Biblioteca de Apps e Plugins', 'Apps rodam isolados; Plugins alteram o CorpPane diretamente. Toda instalação passa por revisão de código por IA.',
-        botao('Revisar repositório customizado', { classe: 'pequeno', icone: 'novo', 'data-acao': 'biblioteca-custom' }, () => this.abrirCustom())),
+      cabSecao(
+        'Biblioteca da Comunidade',
+        'Apps isolados, Plugins, Skills e Templates compartilhados em corppane.com. Toda instalação passa por revisão de código por IA.',
+        h('div.acoes',
+          urlCom ? h('a.botao.pequeno', { href: urlCom, target: '_blank', rel: 'noopener noreferrer', 'data-acao': 'abrir-comunidade' }, 'Publicar / votar ↗') : null,
+          urlIdeias ? h('a.botao.pequeno', { href: urlIdeias, target: '_blank', rel: 'noopener noreferrer', 'data-acao': 'abrir-ideias' }, 'Ideias ↗') : null,
+          botao('Atualizar', { classe: 'pequeno', 'data-acao': 'atualizar-biblioteca' }, () => { this.forcarAtualizar = true; this.rec.carregar(true); }),
+          botao('Revisar repositório customizado', { classe: 'pequeno', icone: 'novo', 'data-acao': 'biblioteca-custom' }, () => this.abrirCustom()),
+        ),
+      ),
       this.rec.render((d) => {
         const apps = lista(d.apps);
         const plugins = lista(d.plugins);
-        if (!apps.length && !plugins.length) {
-          return vazioN4('Biblioteca vazia', 'Nenhum app ou plugin listado neste catálogo.');
+        const skills = lista(d.skills);
+        const templates = lista(d.templates);
+        const todos = lista(d.itens).length ? lista(d.itens) : [...apps, ...plugins, ...skills, ...templates];
+        const fonte = txt(d.fonte, 'embutida');
+        const urlComDados = urlSeguraHttps(d.url_comunidade);
+
+        if (!todos.length) {
+          return vazioN4('Biblioteca vazia', 'Nenhum app, plugin, skill ou template listado neste catálogo.');
         }
-        return [
-          h('h2.n4t-sub', `Apps isolados (${apps.length})`),
-          h('p.apoio', 'Executam em processo ou contêiner isolado, sem acesso direto ao núcleo ou tokens do servidor.'),
-          apps.length ? h('div.n4t-grade', apps.map((it) => this.cartao(it))) : h('p.apoio', 'Nenhum app no catálogo.'),
-          h('h2.n4t-sub', `Plugins do CorpPane (${plugins.length})`),
-          h('p.apoio', 'Integram diretamente ao CorpPane e exigem auditoria das permissões pela IA antes de aplicar.'),
-          plugins.length ? h('div.n4t-grade', plugins.map((it) => this.cartao(it))) : h('p.apoio', 'Nenhum plugin no catálogo.'),
-        ];
+
+        const barraFiltros = h('div.n4t-barra',
+          segmentos('Filtrar biblioteca', [
+            ['todos', `Todos (${todos.length})`],
+            ['app', `Apps (${apps.length})`],
+            ['plugin', `Plugins (${plugins.length})`],
+            ['skill', `Skills (${skills.length})`],
+            ['template', `Templates (${templates.length})`],
+          ], this.filtroTipo, (v) => { this.filtroTipo = v; this.aoMudar(); }, 'filtro-biblioteca'),
+          h('input.campo', {
+            type: 'search',
+            value: this.busca,
+            placeholder: 'Buscar por nome, tag ou @autor…',
+            'aria-label': 'Buscar na Biblioteca',
+            oninput: (e) => { this.busca = e.target.value.trim().toLowerCase(); this.aoMudar(); },
+          }),
+          h('span.selo', { 'data-biblioteca-fonte': fonte }, fonte.startsWith('corppane.com') ? `Ao vivo · ${fonte}` : 'Catálogo embutido (offline)'),
+        );
+
+        const filtrar = (arr) => arr.filter((it) => {
+          if (!this.busca) return true;
+          const autor = txt(it.autor && it.autor.login ? it.autor.login : it.autor_login);
+          const tags = lista(it.tags).join(' ');
+          return [it.nome, it.resumo, it.descricao, autor, tags].map((v) => txt(v).toLowerCase()).some((v) => v.includes(this.busca));
+        });
+
+        const secoes = [
+          ['app', 'Apps isolados', 'Executam em processo ou contêiner isolado, sem acesso direto ao núcleo ou tokens do servidor.', apps],
+          ['plugin', 'Plugins do CorpPane', 'Integram diretamente ao CorpPane e exigem auditoria das permissões pela IA antes de aplicar.', plugins],
+          ['skill', 'Skills da Comunidade', 'Roteiros e procedimentos reutilizáveis pelos agentes, auditados antes de gravar na área.', skills],
+          ['template', 'Templates de Equipe', 'Configurações compartilhadas de cargos, fluxos e rotinas sem segredos embutidos.', templates],
+        ].filter(([cod, , , arr]) => (this.filtroTipo === 'todos' ? arr.length > 0 : this.filtroTipo === cod));
+
+        const blocos = [];
+        for (const [, titulo, sub, arr] of secoes) {
+          const vis = filtrar(arr);
+          if (this.busca && !vis.length) continue;
+          blocos.push(
+            h('h2.n4t-sub', `${titulo} (${vis.length})`),
+            h('p.apoio', sub),
+            vis.length ? h('div.n4t-grade', vis.map((it) => this.cartao(it, urlComDados))) : h('p.apoio', 'Nenhum item neste filtro.'),
+          );
+        }
+        if (!blocos.length) blocos.push(vazioN4('Nada com esse filtro', 'Troque a busca ou a categoria.'));
+        return [barraFiltros, ...blocos];
       }),
     ];
   }
 
-  cartao(it) {
-    const id = txt(it.id);
+  cartao(it, urlCom) {
+    const id = txt(it.id || it.slug);
+    const slug = txt(it.slug || it.id);
     const nome = txt(it.nome, id);
-    const ehPlugin = txt(it.tipo) === 'plugin';
+    const tipoCod = txt(it.tipo, 'app');
+    const rotTipo = ROTULOS_TIPO_BIB[tipoCod] || 'App isolado';
+    const seloCod = txt(it.selo);
+    const autorLogin = txt(it.autor && it.autor.login ? it.autor.login : it.autor_login);
+    const votos = typeof it.votos_total === 'number' ? it.votos_total : null;
     const perms = lista(it.permissoes).map((p) => txt(p)).filter(Boolean);
-    return h('article.cartao.orq-card.n4t-bib-item', { 'data-biblioteca-id': id, 'data-biblioteca-tipo': ehPlugin ? 'plugin' : 'app' },
+    const tags = lista(it.tags).map((tg) => txt(tg)).filter(Boolean);
+    const linkItem = urlCom && slug ? `${urlCom.replace(/\/+$/, '')}#${enc(slug)}` : urlCom;
+    return h('article.cartao.orq-card.n4t-bib-item', { 'data-biblioteca-id': id, 'data-biblioteca-tipo': tipoCod },
       h('div.orq-card-cab',
         h('span.n4t-app-ic', { 'aria-hidden': 'true' }, nome.trim().slice(0, 1).toUpperCase() || 'B'),
         h('strong', seguro(nome)),
-        h('span.selo', ehPlugin ? 'Plugin' : 'App isolado'),
+        h('span.selo', rotTipo),
+        seloCod && ROTULOS_SELO_BIB[seloCod] ? h('span.selo', { class: seloCod === 'verificado' || seloCod === 'oficial' ? 'ok' : '' }, ROTULOS_SELO_BIB[seloCod]) : null,
+        votos !== null ? h('span.selo.mono', { title: 'Votos na comunidade' }, `▲ ${votos}`) : null,
         it.instalado ? h('span.selo.ok', 'Instalado') : null,
       ),
-      it.descricao ? h('p.orq-card-texto', seguro(it.descricao)) : null,
+      it.resumo || it.descricao ? h('p.orq-card-texto', seguro(it.resumo || it.descricao)) : null,
       h('dl.n4t-meta',
+        autorLogin ? h('div', h('dt', 'Autor'), h('dd.mono', seguro(`@${autorLogin}`))) : null,
         it.repositorio ? h('div', h('dt', 'Repositório'), h('dd.mono.n4t-quebra', seguro(it.repositorio))) : null,
         it.versao ? h('div', h('dt', 'Versão'), h('dd.mono', seguro(it.versao))) : null,
         perms.length ? h('div', h('dt', 'Permissões'), h('dd', perms.join(', '))) : null,
+        tags.length ? h('div', h('dt', 'Tags'), h('dd', tags.map((t) => `#${t}`).join(' '))) : null,
       ),
       h('div.acoes',
         botao(it.instalado ? 'Reinstalar com revisão de IA' : 'Instalar com revisão de IA',
           { classe: 'primario pequeno', 'data-acao': 'instalar-biblioteca' },
           () => this.aoNovoPedido(promptRevisaoBiblioteca(it))),
+        linkItem ? h('a.botao.pequeno', { href: linkItem, target: '_blank', rel: 'noopener noreferrer', 'data-acao': 'votar-comunidade' }, 'Votar / comentar ↗') : null,
       ),
     );
   }
@@ -1030,7 +1126,12 @@ export class PainelBiblioteca {
       rotuloOk: 'Abrir revisão no chat',
       corpo: [
         h('p.apoio', 'A IA vai auditar o repositório em leitura e pedir sua confirmação antes de instalar.'),
-        h('label.rotulo', 'Tipo', segmentos('Tipo na Biblioteca', [['app', 'App isolado'], ['plugin', 'Plugin do CorpPane']], tipo, (v) => { tipo = v; }, 'tipo-bib-custom')),
+        h('label.rotulo', 'Tipo', segmentos('Tipo na Biblioteca', [
+          ['app', 'App isolado'],
+          ['plugin', 'Plugin'],
+          ['skill', 'Skill'],
+          ['template', 'Template'],
+        ], tipo, (v) => { tipo = v; }, 'tipo-bib-custom')),
         h('label.rotulo', 'URL do repositório Git', repoInp),
       ],
       enviar: async () => {

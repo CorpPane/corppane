@@ -285,6 +285,8 @@ dialog.n4t-dlg .acoes { flex-wrap: wrap; }
 .n4t-aviso-cofre { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 10px 12px; border-radius: var(--raio-2); border: 1px solid var(--ok-linha); background: var(--ok-suave); color: var(--ok-texto); }
 .n4t-aviso-cofre[data-aviso-cofre="erro"] { border-color: var(--erro-linha); background: var(--erro-suave); color: var(--erro-texto); }
 .n4t-tabela tr[data-recem-criado="1"] td { background: var(--ok-suave); }
+.n4t-cofre-nome { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.n4t-cofre-acoes { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .n4t-pat-status { margin: 0; }
 .n4t-pat-status[data-pat-status="extraido"], .n4t-pat-status[data-pat-status="ok"] { color: var(--ok-texto); font-weight: 600; }
 .n4t-pat-status[data-pat-status="erro"] { color: var(--erro-texto); font-weight: 600; }

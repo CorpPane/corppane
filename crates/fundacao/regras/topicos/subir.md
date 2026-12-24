@@ -54,6 +54,9 @@ Com a "Revisão automática" ligada na aba Subir (por padrão, só com migration
 
 ## Fiscal de subidas (`orq_fiscal_subidas`)
 
-O `@fiscal-subidas` vigia a fila de entregas. Ele não aprova, não sobe, não retira e não edita dado. `diagnosticar` (com `produto` opcional) mostra entregas abertas, subidas paradas, aprovadas sem despachar, revisão presa, falhas sem ação e o que pede ação. `cobrar` e `propor_acao` estão no catálogo mas ainda não ligados nesta versão. Cobrança é aviso do app, **nunca ordem da pessoa**. Destravar entrega, retirar a que já está na main e aprovar lote passam sempre por `orq_perguntar`.
+O `@fiscal-subidas` vigia a fila de entregas. `diagnosticar` (com `produto` opcional) mostra entregas abertas, subidas paradas, aprovadas sem despachar, revisão presa, falhas sem ação e o que pede ação; `provar_git` inspeciona os repositórios em modo leitura; `cobrar` avisa conversas paradas respeitando cooldown (cobrança é aviso do app, **nunca ordem da pessoa**).
 
-Não mude estado de entrega por fora: aprovar é clique dela; entrega presa em "subindo" se resolve na tela ou por quem sobe, com `orq_subida`.
+- **Higiene de fila sem deploy (`executar`):** somente a conversa do `@fiscal-subidas` pode chamar `orq_fiscal_subidas({ acao: "executar", tipo: "retirar" | "no_ar" | "voltar", entregas: [...], motivo: "..." })` (ou `orq.fiscal.executar(...)`) para retirar entrega substituída/cancelada, marcar `no_ar` entrega provada em produção/main pelo `provar_git` ou voltar entrega travada em `subindo` para a fila — **sem incomodar a pessoa com dúvidas de limpeza**.
+- **Deploy (`propor_acao`):** aprovar e disparar subida (`voltar_e_subir_lote`) **nunca** é autônomo; quando precisar de ordem de deploy ou decisão de conflito real, use `propor_acao` (botão 1-clique na tela) ou `orq_perguntar`.
+
+Fora do `@fiscal-subidas`, não mude estado de entrega por fora: aprovar é clique da pessoa; entrega em "subindo" se fecha por quem sobe, com `orq_subida`.

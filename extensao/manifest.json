@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "CorpPane Chrome",
   "short_name": "CorpPane",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA31Q+mSfIEAGmHgx/kW3U5iKYhEg+RVB7t34maMTo0Rd12Ps4mJiBf2ZIV+ywWSdcjEp8OxB+jdsd03uDaQus0FZZ6HL3vSU338mZSsHipo8OK114GE1irPwRGjucYaRRb14e4QLZhuw74+2YGOugm8P5Db1fdR9NjsKW3I66BLdCpXJjI7HG8shHQ0nd0AKfvmnOhaUoiYPrZ3qrFMjtDiv2+avYcNRNaODQRUHXCEUjSiLLU3ppwpW2WHOTpRuCa7NRAnPU4FYZLl/nDVDT0eprWGUlniENOMyXPz2RURbSURJcnKvP3v49fI9tFlgvqWHv9z6WomrrIV3EeFTHjQIDAQAB",
   "description": "Conecta abas do Chrome ao CorpPane com painel lateral, grupo roxo isolado, controle humano imediato e integração Meta Muse AI.",
   "minimum_chrome_version": "116",

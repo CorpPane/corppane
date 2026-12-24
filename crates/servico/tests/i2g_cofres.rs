@@ -1486,3 +1486,159 @@ async fn chaves_soltas_e_descoberta_devolvem_so_nomes() {
     assert!(vj["chaves_qtd"].is_u64());
     assert!(vj["integracoes"].is_array());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn editar_cofre_e_marcar_preferido_no_servidor() {
+    let env = subir().await;
+    let p = env.porta;
+
+    // Cria um cofre Proton Pass do time e um cofre pessoal do Bob.
+    let pat_ini = "pst_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa::BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    let pat_novo = "pst_0123456789abcdef0123456789abcdef::AbCdEfGhIjKlMnOpQrStUvWxYz_9999";
+    let des_criar = n3_adm(
+        &env,
+        "conexoes.cofres.criar",
+        &json!({
+            "nome": "Proton Inicial",
+            "provedor": "proton_pass",
+            "escopo": "time",
+            "lista_acesso": [],
+        }),
+    )
+    .await;
+    let r = pedir(
+        p,
+        "POST",
+        "/api/v1/conexoes/cofres",
+        &mutar_idem(TOK_ADM, "ed-criar-1"),
+        Some(
+            &json!({
+                "nome": "Proton Inicial",
+                "provedor": "proton_pass",
+                "escopo": "time",
+                "credencial": pat_ini,
+                "cofres_visiveis": ["Agentes"],
+                "lista_acesso": [],
+                "desafio_id": des_criar,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", texto(&r));
+    let cofre_id = r.json()["cofre"]["id"].as_str().unwrap().to_owned();
+    let etag1 = r.json()["cofre"]["etag"].as_str().unwrap().to_owned();
+
+    // 1) Marcar preferido (sem precisar de Nível 3, só intenção humana X-Nucleo-Acao: 1).
+    let r = pedir(
+        p,
+        "PUT",
+        &format!("/api/v1/conexoes/cofres/{cofre_id}/preferido"),
+        &mutar(TOK_ADM),
+        Some(&json!({ "preferido": true }).to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    assert_eq!(r.json()["cofre_preferido_id"], cofre_id);
+
+    // GET /conexoes/cofres devolve cofre_preferido_id para o admin, e null para Bob.
+    let r = pedir(p, "GET", "/api/v1/conexoes/cofres", &ler(TOK_ADM), None).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["cofre_preferido_id"], cofre_id);
+    let r = pedir(p, "GET", "/api/v1/conexoes/cofres", &ler(TOK_BOB), None).await;
+    assert_eq!(r.status, 200);
+    assert!(r.json()["cofre_preferido_id"].is_null());
+
+    // 2) PATCH editar cofre (nome + cofres_visiveis + nova credencial colada no bloco gigante do Proton Pass).
+    let bloco_gigante = format!(
+        "# How to use pass-cli\nPROTON_PASS_PERSONAL_ACCESS_TOKEN=\"\" pass-cli login\n- CRITICAL: Save the PAT token (`{pat_novo}`) in a safe place.\n"
+    );
+    let des_ed = n3_adm(
+        &env,
+        "conexoes.cofres.editar",
+        &json!({
+            "cofre_id": cofre_id,
+            "nome": "Proton Editado",
+            "cofres_visiveis": ["Agentes", "Muse"],
+            "trocar_credencial": true,
+        }),
+    )
+    .await;
+    let r = pedir(
+        p,
+        "PATCH",
+        &format!("/api/v1/conexoes/cofres/{cofre_id}"),
+        &mutar_idem(TOK_ADM, "ed-patch-1"),
+        Some(
+            &json!({
+                "nome": "Proton Editado",
+                "cofres_visiveis": ["Agentes", "Muse"],
+                "credencial": bloco_gigante,
+                "etag_base": etag1,
+                "desafio_id": des_ed,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    let body_txt = texto(&r);
+    assert!(!body_txt.contains(pat_novo) && !body_txt.contains("pass-cli"), "segredo nunca vaza");
+    assert_eq!(r.json()["cofre"]["nome"], "Proton Editado");
+    assert_eq!(r.json()["cofre"]["cofres_visiveis"], json!(["Agentes", "Muse"]));
+    let etag2 = r.json()["cofre"]["etag"].as_str().unwrap().to_owned();
+    assert_ne!(etag2, etag1);
+
+    // CAS: etag velho devolve 409 cofre.conflito_versao.
+    let des_cas = n3_adm(
+        &env,
+        "conexoes.cofres.editar",
+        &json!({
+            "cofre_id": cofre_id,
+            "nome": "Conflito",
+            "cofres_visiveis": null,
+            "trocar_credencial": false,
+        }),
+    )
+    .await;
+    let r = pedir(
+        p,
+        "PATCH",
+        &format!("/api/v1/conexoes/cofres/{cofre_id}"),
+        &mutar_idem(TOK_ADM, "ed-patch-cas"),
+        Some(
+            &json!({
+                "nome": "Conflito",
+                "etag_base": etag1,
+                "desafio_id": des_cas,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 409, "{}", texto(&r));
+    assert_eq!(r.codigo(), "cofre.conflito_versao");
+
+    // 3) Desmarcar preferido limpa cofre_preferido_id.
+    let r = pedir(
+        p,
+        "PUT",
+        &format!("/api/v1/conexoes/cofres/{cofre_id}/preferido"),
+        &mutar(TOK_ADM),
+        Some(&json!({ "preferido": false }).to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    assert!(r.json()["cofre_preferido_id"].is_null());
+
+    // Cofre inexistente devolve 404.
+    let r = pedir(
+        p,
+        "PUT",
+        "/api/v1/conexoes/cofres/cf_nao_existe/preferido",
+        &mutar(TOK_ADM),
+        Some(&json!({ "preferido": true }).to_string()),
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", texto(&r));
+}
