@@ -1104,6 +1104,8 @@ pub struct ServicoConectores {
     runtime: Arc<Mutex<EstadoRuntime>>,
     /// Transporte de `orq.http` (`com_transporte_http`); sem ele, 501.
     http_cofre: Option<TransporteHttpCofre>,
+    /// Resolvedor opcional de cofres externos (ex.: fake em testes; `None` usa `ExecutorProtonPassCli::padrao`).
+    resolvedor_externo: Option<Arc<dyn nucleo_arquivos_eventos::c5::cofre_externo::ResolvedorCofreExterno>>,
 }
 
 impl ServicoConectores {
@@ -1134,6 +1136,24 @@ impl ServicoConectores {
                 ultima_varredura: 0,
             })),
             http_cofre: None,
+            resolvedor_externo: None,
+        }
+    }
+
+    /// Injeta um resolvedor de cofre externo customizado (útil em testes sem CLI real).
+    pub fn com_resolvedor_externo(
+        mut self,
+        resolvedor: Arc<dyn nucleo_arquivos_eventos::c5::cofre_externo::ResolvedorCofreExterno>,
+    ) -> Self {
+        self.resolvedor_externo = Some(resolvedor);
+        self
+    }
+
+    pub(crate) fn repo_c5(&self) -> RepositorioC5 {
+        let base = RepositorioC5::novo(self.pool_nucleo.clone(), self.pool_eventos.clone());
+        match &self.resolvedor_externo {
+            Some(r) => base.com_resolvedor_externo(Arc::clone(r)),
+            None => base,
         }
     }
 
@@ -1301,7 +1321,7 @@ impl ServicoConectores {
         if ligadas.is_empty() {
             return Ok(segredos);
         }
-        let repo = RepositorioC5::novo(self.pool_nucleo.clone(), self.pool_eventos.clone());
+        let repo = self.repo_c5();
         let agora_s = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))

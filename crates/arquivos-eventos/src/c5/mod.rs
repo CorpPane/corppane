@@ -19,6 +19,7 @@
 //!   (`nucleo.db` + `eventos.db`, zero `redb`, `BEGIN IMMEDIATE`, cotas e CAS reais).
 
 pub mod arquivos_e_previas;
+pub mod cofre_externo;
 pub mod habilidades;
 pub mod ideias;
 pub mod instrucoes;

@@ -150,6 +150,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/conexoes/cofres"),
     ("DELETE", "/api/v1/conexoes/cofres/{id}"),
     ("POST", "/api/v1/conexoes/cofres/{id}/testar"),
+    ("GET", "/api/v1/conexoes/cofres/{id}/itens"),
     ("PUT", "/api/v1/conexoes/cofres/{id}/acessos"),
     ("PUT", "/api/v1/conexoes/cofres/{id}/credencial"),
     ("GET", "/api/v1/conexoes/chaves"),
@@ -180,6 +181,7 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
         )
         .route("/api/v1/conexoes/cofres/{id}", delete(remover_cofre))
         .route("/api/v1/conexoes/cofres/{id}/testar", post(testar_cofre))
+        .route("/api/v1/conexoes/cofres/{id}/itens", get(listar_itens_cofre))
         .route(
             "/api/v1/conexoes/cofres/{id}/acessos",
             put(atualizar_acessos_cofre),
@@ -988,8 +990,73 @@ async fn testar_cofre(
         ));
     }
     match cofre.provedor {
-        ProvedorCofre::ProtonPass
-        | ProvedorCofre::OnePassword
+        ProvedorCofre::ProtonPass => {
+            let c = &q.nucleo.cofre;
+            let testado_em = agora_s();
+            if !c.pronto() {
+                let gravado = q
+                    .nucleo
+                    .c5
+                    .marcar_teste_cofre_com_detalhe(
+                        &q.ctx,
+                        &q.ator.pessoa,
+                        &cofre.id,
+                        false,
+                        Some("Chave mestra HKDF indisponível."),
+                        testado_em,
+                    )
+                    .await;
+                if let Err(e) = &gravado {
+                    util::registrar(&format!(
+                        "aviso: c5_cofres: marcar_teste_cofre falhou em cofre proton_pass: \
+                         cofre_id={} status={} codigo={}",
+                        cofre.id, e.status, e.codigo
+                    ));
+                }
+                return Err(ErroApi::novo(
+                    503,
+                    "cofre.chave_mestra_indisponivel",
+                    "Chave mestra HKDF indisponível para abrir credencial do cofre.",
+                    true,
+                ));
+            }
+            let resultado = q
+                .nucleo
+                .c5
+                .testar_cofre_proton(c, &cofre.id)
+                .await
+                .map_err(erro_c5)?;
+            q.nucleo
+                .c5
+                .marcar_teste_cofre_com_detalhe(
+                    &q.ctx,
+                    &q.ator.pessoa,
+                    &cofre.id,
+                    resultado.ok,
+                    (!resultado.ok).then_some(resultado.detalhe.as_str()),
+                    testado_em,
+                )
+                .await
+                .map_err(erro_c5)?;
+            let estado = if resultado.ok { "ativo" } else { "erro" };
+            Ok(sem_cache(resposta(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "cofre_id": cofre.id,
+                    "provedor": cofre.provedor.as_str(),
+                    "resultado": if resultado.ok { "ok" } else { "erro" },
+                    "estado": estado,
+                    "cli": "pass-cli",
+                    "cli_encontrado": resultado.cli_encontrado,
+                    "cli_versao": resultado.cli_versao,
+                    "cofres_remotos": resultado.cofres,
+                    "detalhe": resultado.detalhe,
+                    "testado_em": testado_em,
+                }),
+            )))
+        }
+        ProvedorCofre::OnePassword
         | ProvedorCofre::LastPass
         | ProvedorCofre::Bitwarden => {
             let c = &q.nucleo.cofre;
@@ -1108,6 +1175,43 @@ async fn testar_cofre(
             ))
         }
     }
+}
+
+/// `GET /conexoes/cofres/{id}/itens`: lista apenas METADADOS (títulos, URLs e nomes de campos,
+/// zero segredos) dos itens visíveis em um cofre Proton Pass para escolha de referências `pass://`.
+async fn listar_itens_cofre(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    AxPath(id): AxPath<String>,
+    cab: HeaderMap,
+) -> Result<Response, ErroApi> {
+    ident.ator()?;
+    let (q, _) = quem(&srv, &ident, &cred, &cab, None).await?;
+    conferir(&q.ctx, TipoOperacaoC5::Leitura, false)?;
+    let cofre = cofre_visivel(&q, &id).await?;
+    if cofre.provedor != ProvedorCofre::ProtonPass {
+        return Err(erro_nao_ligado().com_detalhes(json!({
+            "motivo": "cofre.listagem_nao_suportada",
+            "provedor": cofre.provedor.as_str(),
+        })));
+    }
+    let itens = q
+        .nucleo
+        .c5
+        .listar_itens_cofre_proton(&q.nucleo.cofre, &cofre.id)
+        .await
+        .map_err(erro_c5)?;
+    Ok(sem_cache(resposta(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "cofre_id": cofre.id,
+            "provedor": cofre.provedor.as_str(),
+            "itens": itens,
+            "total": itens.len(),
+        }),
+    )))
 }
 
 #[derive(Deserialize)]

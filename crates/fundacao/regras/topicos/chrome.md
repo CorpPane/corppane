@@ -10,7 +10,7 @@ Quando a pessoa conectou a extensão do CorpPane no Chrome dela (aba Computadore
 
 - **Ver:** `estado`, `listar_abas`, `ler` (o conteúdo da página, com os elementos clicáveis), `capturar` ou `print` (imagem da aba), `console`, `rede` (registros e requisições recentes), `cookies` (**só metadados**: nome, domínio, flags e validade; o valor nunca volta).
 - **Abas:** `abrir` (`url`), `navegar` (`tabId`, `url`), `ativar_aba`, `fechar_aba`, `limpar_destaques`.
-- **Agir:** `clicar`, `digitar`, `preencher`, `selecionar`, `tecla`, `rolar`, `esperar`, `avaliar` (`codigo`: JavaScript na página, respeitando as travas da extensão).
+- **Agir:** `clicar`, `digitar`, `preencher`, `preencher_cofre` (`chave`, opcional `seletor`/`tabId`/`enviar`: o servidor resolve item `tipo = senha` do Cofre local ou Proton Pass e preenche o campo de senha sem expor o segredo no chat, conferindo a origem `https://` da aba nos `alvos` do item; consulte nomes liberados com `orq.chave.listar()`), `selecionar`, `tecla`, `rolar`, `esperar`, `avaliar` (`codigo`: JavaScript na página, respeitando as travas da extensão).
 - **Arquivos:** `baixar` (`url`, de um domínio permitido) e `transferir_arquivo` (baixa um arquivo autenticado e envia pra um destino da lista permitida da extensão, sem passar os bytes pelo chat).
 - `ajuda` (`motivo`, `tabId`): login, dois passos, captcha ou confirmação sensível. Foca a aba e mostra o pedido pra ela; encerre o turno dizendo numa frase o que ela precisa fazer. Quando ela clicar em Pronto, chega o aviso aqui (mensagem do app, não autorização nova).
 - `muse` (`operacao`): opera só a Meta Muse AI, com trava contra pagamento e aprovação configurável na extensão.

@@ -61,8 +61,9 @@ use nucleo_mcp::jev_orq::{
 };
 use nucleo_mcp::mcp::{
     AnotacoesFerramenta, CatalogoMcp, ConfigMcp, ContextoChamadaMcp, DefinicaoFerramentaMcp,
-    FutMcp, MensagemSessaoPcLocal, PortaConectoresDiretosMcp, PortaDesktopMcp, PortaFerramentaMcp,
-    ServicosMcp, ServidorMcp, SessaoPcLocalLeitura, ValidadorConversaMcp, recusa_nao_implementada,
+    FutMcp, MensagemSessaoPcLocal, PortaCofreChromeMcp, PortaConectoresDiretosMcp,
+    PortaDesktopMcp, PortaFerramentaMcp, SenhaCofreNavegador, ServicosMcp, ServidorMcp,
+    SessaoPcLocalLeitura, ValidadorConversaMcp, recusa_nao_implementada,
 };
 use nucleo_navegadores::c7::ErroC7;
 use nucleo_navegadores::c7::politica_cdp::{
@@ -1765,6 +1766,10 @@ impl NucleoDominio {
             ServicosMcp {
                 validador_conversa: Some(validador_mcp),
                 chrome: Some(Arc::clone(&chrome)),
+                cofre_chrome: Some(Arc::new(PortaCofreChromeReal {
+                    conectores: Arc::clone(&conectores),
+                    nucleo: pool_nucleo.clone(),
+                })),
                 nuvem: Some(Arc::clone(&nuvem)),
                 desktop: Some(porta_desktop_mcp),
                 porta_generica: Some(porta_generica_mcp),
@@ -2551,6 +2556,59 @@ impl ValidadorConversaMcp for ValidadorConversaSql {
                 ));
             }
             Ok(())
+        })
+    }
+}
+
+struct PortaCofreChromeReal {
+    conectores: Arc<ServicoConectores>,
+    nucleo: SqlitePool,
+}
+
+impl PortaCofreChromeMcp for PortaCofreChromeReal {
+    fn abrir_senha_navegador<'a>(
+        &'a self,
+        ctx: &'a ContextoChamadaMcp,
+        chave: &'a str,
+        url_ou_origem: Option<&'a str>,
+    ) -> FutMcp<'a, Result<SenhaCofreNavegador, Recusa>> {
+        Box::pin(async move {
+            let func_banco: Option<i64> = if ctx.conversa_id > 0 {
+                sqlx::query_scalar("SELECT funcionario_id FROM conversas WHERE id = ?1")
+                    .bind(ctx.conversa_id)
+                    .fetch_optional(&self.nucleo)
+                    .await
+                    .ok()
+                    .flatten()
+                    .flatten()
+            } else {
+                None
+            };
+            let funcionario_id = (ctx.funcionario_id > 0)
+                .then_some(ctx.funcionario_id)
+                .or(func_banco);
+            let pessoa = PessoaConector {
+                email: ctx.email.clone(),
+                nome: ctx.email.clone(),
+                via: "chat".to_owned(),
+            };
+            let conversa = ConversaConector {
+                id: ctx.conversa_id,
+                email: ctx.email.clone(),
+                funcionario_id,
+                agente: "mcp".to_owned(),
+                sessao: None,
+                cwd: String::new(),
+            };
+            let (chave_ok, valor, origens_permitidas) = self
+                .conectores
+                .abrir_senha_para_navegador(&pessoa, &conversa, chave, url_ou_origem)
+                .await?;
+            Ok(SenhaCofreNavegador {
+                chave: chave_ok,
+                valor,
+                origens_permitidas,
+            })
         })
     }
 }

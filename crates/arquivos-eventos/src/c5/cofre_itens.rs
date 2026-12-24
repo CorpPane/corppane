@@ -275,6 +275,7 @@ type LinhaItem = (
     String,
     String,
     String,
+    String,
 );
 
 fn alvos_de(json_txt: &str) -> Vec<String> {
@@ -620,7 +621,7 @@ impl RepositorioC5 {
             .map(|f| f.to_string());
         sqlx::query_as::<_, LinhaItem>(
             "SELECT k.id, k.nome, k.escopo, k.dono_ou_app_id, k.tipo_valor, k.valor_enc, \
-                    k.tipo, k.uso, k.alvos_json \
+                    k.tipo, k.uso, k.alvos_json, k.cofre_id \
                FROM chaves_cofre k \
               WHERE k.nome = ?1 \
                 AND (k.expira_em IS NULL OR k.expira_em > ?4) \
@@ -657,7 +658,7 @@ impl RepositorioC5 {
         let nome_ok = validar_nome_chave(nome)?;
         sqlx::query_as::<_, LinhaItem>(
             "SELECT k.id, k.nome, k.escopo, k.dono_ou_app_id, k.tipo_valor, k.valor_enc, \
-                    k.tipo, k.uso, k.alvos_json \
+                    k.tipo, k.uso, k.alvos_json, k.cofre_id \
                FROM chaves_cofre k \
               WHERE k.nome = ?1 \
                 AND (k.expira_em IS NULL OR k.expira_em > ?2) \
@@ -681,6 +682,270 @@ impl RepositorioC5 {
             uso: UsoItemCofre::parsear(&l.7)?,
             alvos: alvos_de(&l.8),
         })
+    }
+
+    /// Abre a credencial cifrada de um cofre externo em `Zeroizing<String>` junto dos
+    /// `cofres_visiveis` configurados.
+    async fn ler_credencial_cofre_externo(
+        &self,
+        cofre_hkdf: &Cofre,
+        cofre_id: &str,
+    ) -> Result<(ProvedorCofre, Zeroizing<String>, Vec<String>), ErroC5> {
+        type LinhaCofreCredencial = (String, String, Option<String>, Option<String>, String);
+        let linha: Option<LinhaCofreCredencial> = sqlx::query_as(
+            "SELECT provedor, escopo, dono_pessoa, credencial_enc, cofres_visiveis_json \
+               FROM cofres_externos WHERE id = ?1",
+        )
+            .bind(cofre_id)
+            .fetch_optional(&self.pool_nucleo)
+            .await
+            .map_err(|e| mapear_erro_sqlx("ler cofre externo", e))?;
+        let Some((prov_str, esc_str, dono_pessoa, cred_enc, vis_json)) = linha else {
+            return Err(ErroC5::nao_encontrado(
+                "cofre.nao_encontrado",
+                "Cofre externo associado à chave não encontrado.",
+            ));
+        };
+        let provedor = ProvedorCofre::parsear(&prov_str)?;
+        let escopo_cofre = EscopoCofreC5::parsear(&esc_str)?;
+        let Some(enc) = cred_enc.filter(|s| !s.trim().is_empty()) else {
+            return Err(ErroC5::gateway_ruim(
+                "chave.cofre_externo_indisponivel",
+                "Cofre externo sem credencial cadastrada.",
+            ));
+        };
+        let escopo_hkdf = escopo_hkdf_cofre(escopo_cofre, dono_pessoa.as_deref(), cofre_id);
+        let Some(aberta) = cofre_hkdf.abrir_no_escopo(&escopo_hkdf, &enc) else {
+            return Err(ErroC5::interno(
+                "chave.decifragem_falhou",
+                "Não foi possível decifrar a credencial do cofre externo.",
+            ));
+        };
+        let visiveis: Vec<String> = serde_json::from_str(&vis_json).unwrap_or_default();
+        Ok((provedor, Zeroizing::new(aberta), visiveis))
+    }
+
+    /// Testa autenticação e listagem de cofres de um cofre externo Proton Pass via `pass-cli`.
+    pub async fn testar_cofre_proton(
+        &self,
+        cofre_hkdf: &Cofre,
+        cofre_id: &str,
+    ) -> Result<ResultadoTesteProton, ErroC5> {
+        let (provedor, cred, visiveis) = self
+            .ler_credencial_cofre_externo(cofre_hkdf, cofre_id)
+            .await?;
+        if provedor != ProvedorCofre::ProtonPass {
+            return Err(ErroC5::nao_implementado(
+                "cofre.externo_nao_ligado",
+                "Teste real de conectividade ligado apenas para Proton Pass no momento.",
+            ));
+        }
+        self.resolvedor_externo
+            .testar_proton(cred.as_str(), &visiveis)
+            .await
+    }
+
+    /// Lista apenas METADADOS (títulos, URLs e nomes de campos) dos itens acessíveis no Proton Pass.
+    pub async fn listar_itens_cofre_proton(
+        &self,
+        cofre_hkdf: &Cofre,
+        cofre_id: &str,
+    ) -> Result<Vec<ItemProtonResumo>, ErroC5> {
+        let (provedor, cred, visiveis) = self
+            .ler_credencial_cofre_externo(cofre_hkdf, cofre_id)
+            .await?;
+        if provedor != ProvedorCofre::ProtonPass {
+            return Err(ErroC5::nao_implementado(
+                "cofre.externo_nao_ligado",
+                "Listagem de itens ligada apenas para cofres Proton Pass.",
+            ));
+        }
+        self.resolvedor_externo
+            .listar_itens_proton(cred.as_str(), &visiveis)
+            .await
+    }
+
+    /// Abre o segredo de uma linha de `chaves_cofre`: se `secreto_local`, decifra via HKDF;
+    /// se `referencia_externa` de cofre `proton_pass`, resolve sob demanda via `pass-cli` (F14).
+    async fn abrir_valor_da_linha(
+        &self,
+        cofre_hkdf: &Cofre,
+        cofre_id: &str,
+        escopo: EscopoChaveC5,
+        dono: &str,
+        tipo_valor: TipoValorChave,
+        valor_enc: &str,
+    ) -> Result<Zeroizing<String>, ErroC5> {
+        match tipo_valor {
+            TipoValorChave::SecretoLocal => cofre_hkdf
+                .abrir_no_escopo(&escopo_hkdf_chave(escopo, dono), valor_enc)
+                .map(Zeroizing::new)
+                .ok_or_else(|| {
+                    ErroC5::interno(
+                        "chave.decifragem_falhou",
+                        "Não foi possível decifrar o segredo no escopo autorizado.",
+                    )
+                }),
+            TipoValorChave::ReferenciaExterna => {
+                let referencia_crua = if valor_enc.starts_with("v2:") || valor_enc.starts_with("v1:")
+                {
+                    let Some(aberta) =
+                        cofre_hkdf.abrir_no_escopo(&escopo_hkdf_chave(escopo, dono), valor_enc)
+                    else {
+                        return Err(ErroC5::interno(
+                            "chave.decifragem_falhou",
+                            "Não foi possível decifrar a referência externa no escopo autorizado.",
+                        ));
+                    };
+                    Zeroizing::new(aberta)
+                } else {
+                    Zeroizing::new(valor_enc.to_owned())
+                };
+                let (provedor, cred, visiveis) = self
+                    .ler_credencial_cofre_externo(cofre_hkdf, cofre_id)
+                    .await?;
+                if provedor != ProvedorCofre::ProtonPass {
+                    return Err(ErroC5::novo(
+                        501,
+                        "chave.referencia_externa",
+                        "Item de cofre externo ainda não abre por aqui para este provedor.",
+                        false,
+                    ));
+                }
+                let ref_proton = ReferenciaProtonPass::parsear(referencia_crua.as_str())?;
+                self.resolvedor_externo
+                    .resolver_referencia_proton(cred.as_str(), &visiveis, &ref_proton)
+                    .await
+            }
+        }
+    }
+
+    /// Lista metadados (nunca valores) de todos os itens liberados para este agente nesta área.
+    pub async fn listar_itens_para_agente(
+        &self,
+        usuario: &UsuarioItemCofre,
+        agora_s: i64,
+    ) -> Result<Vec<ItemParaAgente>, ErroC5> {
+        let pessoa = validar_identificador_simples(&usuario.pessoa, "pessoa", 128)?;
+        let area = validar_area(&usuario.area_id)?;
+        let func = usuario
+            .funcionario_id
+            .filter(|f| *f > 0)
+            .map(|f| f.to_string());
+        let linhas: Vec<LinhaItem> = sqlx::query_as(
+            "SELECT k.id, k.nome, k.escopo, k.dono_ou_app_id, k.tipo_valor, k.valor_enc, \
+                    k.tipo, k.uso, k.alvos_json, k.cofre_id \
+               FROM chaves_cofre k \
+              WHERE (k.expira_em IS NULL OR k.expira_em > ?3) \
+                AND (k.area_id IS NULL OR k.area_id = ?2) \
+                AND ( (k.escopo = 'pessoal' AND k.dono_ou_app_id = ?1) \
+                   OR EXISTS (SELECT 1 FROM cofre_concessoes c \
+                               WHERE c.chave_id = k.id AND c.revogada_em IS NULL \
+                                 AND (c.expira_em IS NULL OR c.expira_em > ?3) \
+                                 AND (c.area_id IS NULL OR c.area_id = ?2) \
+                                 AND ((c.a_quem_tipo = 'pessoa' AND c.a_quem_id = ?1) \
+                                   OR (c.a_quem_tipo = 'funcionario' AND c.a_quem_id = ?4))) ) \
+              ORDER BY k.nome ASC, k.id ASC \
+              LIMIT 200",
+        )
+        .bind(&pessoa)
+        .bind(&area)
+        .bind(agora_s)
+        .bind(func)
+        .fetch_all(&self.pool_nucleo)
+        .await
+        .map_err(|e| mapear_erro_sqlx("listar_itens_para_agente", e))?;
+        let mut itens = Vec::with_capacity(linhas.len());
+        let mut vistos = std::collections::BTreeSet::new();
+        for l in &linhas {
+            if vistos.insert(l.1.clone()) {
+                itens.push(Self::item_da_linha(l)?);
+            }
+        }
+        Ok(itens)
+    }
+
+    /// Abre um item `tipo = senha` exclusivamente para preenchimento intermediado na extensão
+    /// Chrome (`preencher_cofre`). Exige `alvos` não vazio; se `url_ou_origem` vier informada,
+    /// confere a origem antes de abrir. Suporta cofre local HKDF e Proton Pass (`referencia_externa`).
+    /// O valor nunca volta ao agente nem entra em auditoria ou banco de comandos.
+    pub async fn abrir_senha_para_navegador(
+        &self,
+        cofre_hkdf: &Cofre,
+        usuario: &UsuarioItemCofre,
+        nome: &str,
+        url_ou_origem: Option<&str>,
+        agora_s: i64,
+    ) -> Result<ValorItemCofre, ErroC5> {
+        let origem_hint = url_ou_origem.map(str::trim).filter(|s| !s.is_empty());
+        let origem_aud = origem_hint
+            .and_then(origem_de_url_cofre)
+            .unwrap_or_else(|| "extensao".to_owned());
+        let resultado = async {
+            let Some(l) = self.linha_item_para_agente(usuario, nome, agora_s).await? else {
+                return Err(ErroC5::nao_encontrado(
+                    "chave.nao_encontrada",
+                    "Não há item com este nome liberado para este agente nesta área.",
+                ));
+            };
+            let item = Self::item_da_linha(&l)?;
+            if item.tipo != TipoItemCofre::Senha {
+                return Err(ErroC5::proibido(
+                    "chave.tipo_nao_senha",
+                    "Preenchimento no navegador aceita apenas itens do cofre com tipo \"senha\". Ajuste em Conexões › Chaves › Modo de uso.",
+                ));
+            }
+            if item.alvos.is_empty() {
+                return Err(ErroC5::proibido(
+                    "chave.alvo_nao_permitido",
+                    "Esta senha não tem origens (https://…) liberadas nos alvos do item. Cadastre a origem do site em Conexões › Chaves › Modo de uso.",
+                ));
+            }
+            if let Some(raw_url) = origem_hint {
+                let origem = origem_de_url_cofre(raw_url).ok_or_else(|| {
+                    ErroC5::proibido(
+                        "chave.url_invalida",
+                        "A origem informada para preenchimento de senha deve ser https://.",
+                    )
+                })?;
+                if !item.alvos.contains(&origem) {
+                    return Err(ErroC5::proibido(
+                        "chave.alvo_nao_permitido",
+                        format!(
+                            "Esta senha não está liberada para a origem {origem}. Origens permitidas no item: {}.",
+                            item.alvos.join(", ")
+                        ),
+                    ));
+                }
+            }
+            let escopo = EscopoChaveC5::parsear(&l.2)?;
+            let tipo_valor = TipoValorChave::parsear(&l.4)?;
+            let valor = self
+                .abrir_valor_da_linha(cofre_hkdf, &l.9, escopo, &l.3, tipo_valor, &l.5)
+                .await?;
+            Ok(ValorItemCofre { item, valor })
+        }
+        .await;
+        let (res_txt, motivo, alvo) = match &resultado {
+            Ok(v) => ("resolvida", String::new(), v.item.chave_id.clone()),
+            Err(e) => ("negada", e.codigo.clone(), nome.trim().to_owned()),
+        };
+        self.auditar_item(EntradaAuditoriaC5 {
+            categoria: "chave".to_owned(),
+            pessoa: usuario.pessoa.trim().to_owned(),
+            area_id: usuario.area_id.clone(),
+            acao: "usar_navegador".to_owned(),
+            alvo,
+            motivo,
+            resultado: res_txt.to_owned(),
+            detalhes: json!({
+                "como": format!("navegador:{origem_aud}"),
+                "funcionario_id": usuario.funcionario_id,
+            }),
+            criado_em: agora_s,
+        })
+        .await;
+        resultado
     }
 
     /// O que o agente sabe do item (nome, tipo, uso, alvos), sem abrir o valor.
@@ -770,25 +1035,11 @@ impl RepositorioC5 {
                 }
             }
             let escopo = EscopoChaveC5::parsear(&l.2)?;
-            if TipoValorChave::parsear(&l.4)? != TipoValorChave::SecretoLocal {
-                return Err(ErroC5::novo(
-                    501,
-                    "chave.referencia_externa",
-                    "Item de cofre externo ainda não abre por aqui.",
-                    false,
-                ));
-            }
-            let Some(aberto) = cofre_hkdf.abrir_no_escopo(&escopo_hkdf_chave(escopo, &l.3), &l.5)
-            else {
-                return Err(ErroC5::interno(
-                    "chave.decifragem_falhou",
-                    "Não foi possível decifrar o segredo no escopo autorizado.",
-                ));
-            };
-            Ok(ValorItemCofre {
-                item,
-                valor: Zeroizing::new(aberto),
-            })
+            let tipo_valor = TipoValorChave::parsear(&l.4)?;
+            let valor = self
+                .abrir_valor_da_linha(cofre_hkdf, &l.9, escopo, &l.3, tipo_valor, &l.5)
+                .await?;
+            Ok(ValorItemCofre { item, valor })
         }
         .await;
         let (res_txt, motivo, alvo) = match &resultado {
@@ -871,25 +1122,11 @@ impl RepositorioC5 {
                     "Informe só o nome do executável.",
                 ));
             }
-            if TipoValorChave::parsear(&l.4)? != TipoValorChave::SecretoLocal {
-                return Err(ErroC5::novo(
-                    501,
-                    "chave.referencia_externa",
-                    "Item de cofre externo ainda não abre por aqui.",
-                    false,
-                ));
-            }
-            let Some(aberto) = cofre_hkdf.abrir_no_escopo(&escopo_hkdf_chave(escopo, &l.3), &l.5)
-            else {
-                return Err(ErroC5::interno(
-                    "chave.decifragem_falhou",
-                    "Não foi possível decifrar o segredo no escopo autorizado.",
-                ));
-            };
-            Ok(ValorItemCofre {
-                item,
-                valor: Zeroizing::new(aberto),
-            })
+            let tipo_valor = TipoValorChave::parsear(&l.4)?;
+            let valor = self
+                .abrir_valor_da_linha(cofre_hkdf, &l.9, escopo, &l.3, tipo_valor, &l.5)
+                .await?;
+            Ok(ValorItemCofre { item, valor })
         }
         .await;
         let (res_txt, motivo, alvo) = match &resultado {
@@ -966,8 +1203,8 @@ impl RepositorioC5 {
         slug: &str,
         agora_s: i64,
     ) -> Result<Zeroizing<String>, ErroC5> {
-        let linha: Option<(String, String, String, String, String, String)> = sqlx::query_as(
-            "SELECT escopo, dono_ou_app_id, tipo_valor, valor_enc, tipo, alvos_json \
+        let linha: Option<(String, String, String, String, String, String, String)> = sqlx::query_as(
+            "SELECT escopo, dono_ou_app_id, tipo_valor, valor_enc, tipo, alvos_json, cofre_id \
                FROM chaves_cofre WHERE id = ?1 AND (expira_em IS NULL OR expira_em > ?2)",
         )
         .bind(id)
@@ -975,7 +1212,7 @@ impl RepositorioC5 {
         .fetch_optional(&self.pool_nucleo)
         .await
         .map_err(|e| mapear_erro_sqlx("abrir_item_para_conector", e))?;
-        let Some((escopo, dono, tipo_valor, valor_enc, tipo, alvos_json)) = linha else {
+        let Some((escopo, dono, tipo_valor, valor_enc, tipo, alvos_json, cofre_id)) = linha else {
             return Err(ErroC5::nao_encontrado(
                 "chave.nao_encontrada",
                 "A chave ligada ao conector não existe mais ou venceu.",
@@ -993,24 +1230,10 @@ impl RepositorioC5 {
                 "Esta chave não está liberada para este conector (falta conector:<slug> nos alvos).",
             ));
         }
-        if TipoValorChave::parsear(&tipo_valor)? != TipoValorChave::SecretoLocal {
-            return Err(ErroC5::novo(
-                501,
-                "chave.referencia_externa",
-                "Item de cofre externo ainda não abre por aqui.",
-                false,
-            ));
-        }
+        let tipo_valor = TipoValorChave::parsear(&tipo_valor)?;
         let escopo = EscopoChaveC5::parsear(&escopo)?;
-        cofre_hkdf
-            .abrir_no_escopo(&escopo_hkdf_chave(escopo, &dono), &valor_enc)
-            .map(Zeroizing::new)
-            .ok_or_else(|| {
-                ErroC5::interno(
-                    "chave.decifragem_falhou",
-                    "Não foi possível decifrar o segredo no escopo autorizado.",
-                )
-            })
+        self.abrir_valor_da_linha(cofre_hkdf, &cofre_id, escopo, &dono, tipo_valor, &valor_enc)
+            .await
     }
 }
 
