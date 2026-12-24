@@ -1849,6 +1849,11 @@ async fn s24_sem_limite_10min_e_autorizar_responde_duvida_vinculada_automaticame
 
 #[tokio::test]
 async fn cf_access_service_token_wire_cofre_api_sem_vazamento() {
+    use nucleo_equipe::c3::autenticacao_2fa::PedidoConfirmarDesafio;
+    use nucleo_equipe::c3::middleware_e_ip::{EstadoContaAuth, MetodoConfirmacao};
+    use nucleo_equipe::c3::{
+        EscopoAcesso, EstadoConta, PapelContaS4, TipoAtor as TipoAtorC3, TipoDesafioConfirmacao,
+    };
     use nucleo_fundacao::cofre::EscopoCofre;
 
     let amb = subir().await;
@@ -1905,6 +1910,7 @@ async fn cf_access_service_token_wire_cofre_api_sem_vazamento() {
     }
 
     let auth = bearer(TOKEN_ANA);
+    let texto = |r: &Resp| String::from_utf8_lossy(&r.corpo).into_owned();
     fn hdr<'a>(auth: &'a str, k: &'a str) -> [(&'static str, &'a str); 4] {
         [
             ("Authorization", auth),
@@ -1913,14 +1919,143 @@ async fn cf_access_service_token_wire_cofre_api_sem_vazamento() {
             ("Idempotency-Key", k),
         ]
     }
+    fn hdr_n3<'a>(auth: &'a str, k: &'a str, d: &'a str) -> [(&'static str, &'a str); 5] {
+        [
+            ("Authorization", auth),
+            ("Origin", ORIGEM_OK),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", k),
+            ("X-Nucleo-Desafio-N3", d),
+        ]
+    }
+    let n3_ana = |acao_codigo: &'static str, alvo: Value| {
+        let srv = Arc::clone(&amb.srv);
+        let auth_s = auth.clone();
+        async move {
+            let rd = req(
+                p,
+                "POST",
+                "/api/v1/auth/nivel3/desafios",
+                &[
+                    ("Authorization", auth_s.as_str()),
+                    ("Origin", ORIGEM_OK),
+                    ("X-Nucleo-Acao", "1"),
+                ],
+                &json!({ "acao_codigo": acao_codigo, "alvo": alvo }).to_string(),
+            )
+            .await;
+            assert_eq!(rd.status, 200, "criar desafio n3: {}", String::from_utf8_lossy(&rd.corpo));
+            let did = rd.json()["desafio_id"].as_str().unwrap().to_owned();
+            let (acao_bd, resumo): (String, String) = sqlx::query_as(
+                "SELECT acao_codigo, resumo_canonico_json FROM auth_desafios WHERE id = ?1",
+            )
+            .bind(&did)
+            .fetch_one(srv.banco.pool_nucleo())
+            .await
+            .unwrap();
+            let conta = EstadoContaAuth {
+                pessoa: "ana@exemplo.com".to_owned(),
+                tipo_ator: TipoAtorC3::Pessoa,
+                papel: PapelContaS4::Administrador,
+                escopo_acesso: EscopoAcesso::Completo,
+                estado: EstadoConta::Ativa,
+                versao_seguranca: 1,
+                epoca_seguranca_global: 0,
+                epoca_aparelhos: 0,
+                totp_ativo: false,
+                tem_passkey: true,
+            };
+            let nucleo = srv.nucleo().expect("nucleo ativo");
+            let agora = servico::util::agora_unix();
+            let dom = nucleo
+                .c3
+                .confirmar_e_consumir_desafio_confirmacao(
+                    &did,
+                    &PedidoConfirmarDesafio {
+                        tipo_exigido: TipoDesafioConfirmacao::AdminNivel3,
+                        conta: &conta,
+                        eh_cookie_web: true,
+                        escopo_aparelho: None,
+                        acao_codigo_esperado: &acao_bd,
+                        resumo_canonico_esperado: &resumo,
+                        metodo: MetodoConfirmacao::Passkey { uv: true, up: true },
+                        em_primeiro_plano: true,
+                        agora_s: agora,
+                    },
+                )
+                .await
+                .expect("confirmar desafio n3");
+            servico::i2_comum::guardar_confirmacao(nucleo, &dom, agora)
+                .expect("guardar confirmacao n3");
+            did
+        }
+    };
 
-    // 1) POST /api/v1/servidores com cloudflared_access + Service Token válido → 201, sem vazar segredo
+    // 0) A1: POST /api/v1/servidores (mesmo desenvolvimento) e testar-chave com cf_access_token_cofre_id
+    //    EXIGEM Nível 3 — sem desafio devolvem 403 auth.nivel3_obrigatorio antes de consultar o Cofre.
+    let k0a = chave_nova();
+    let r0a = req(
+        p,
+        "POST",
+        "/api/v1/servidores",
+        &hdr(&auth, &k0a),
+        &json!({
+            "nome": "Tunnel Sem N3",
+            "slug": "tunnel-sem-n3",
+            "ambiente": "desenvolvimento",
+            "transporte": "cloudflared_access",
+            "host": "ssh-atacante.exemplo.com",
+            "hostname_access": "ssh-atacante.exemplo.com",
+            "cf_access_token_cofre_id": "chv_cf_ok_01",
+            "usuario_remoto": "operador",
+            "origem_chave": "gerada_cofre",
+            "cofre_destino_id": "cofre_cf_time"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(r0a.status, 403, "POST com cf_access sem N3: {}", texto(&r0a));
+    assert_eq!(r0a.codigo(), "auth.nivel3_obrigatorio");
+    assert!(!texto(&r0a).contains(canario_sec));
+
+    for cf_id in ["chv_cf_ok_01", "chv_cf_nao_existe_oraculo"] {
+        let k0b = chave_nova();
+        let r0b = req(
+            p,
+            "POST",
+            "/api/v1/servidores/testar-chave",
+            &hdr(&auth, &k0b),
+            &json!({
+                "transporte": "cloudflared_access",
+                "host": "ssh-atacante.exemplo.com",
+                "hostname_access": "ssh-atacante.exemplo.com",
+                "cf_access_token_cofre_id": cf_id
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(
+            r0b.status,
+            403,
+            "testar-chave com cf_access ({cf_id}) sem N3: {}",
+            texto(&r0b)
+        );
+        assert_eq!(r0b.codigo(), "auth.nivel3_obrigatorio");
+        assert!(!texto(&r0b).contains(canario_sec));
+    }
+
+    // 1) POST /api/v1/servidores com cloudflared_access + Service Token válido + N3 → 201, sem vazar segredo
+    let d1 = n3_ana(
+        "servidor.cadastrar",
+        json!({"alvo": "ssh-privado.exemplo.com", "operacao": "servidor.cadastrar"}),
+    )
+    .await;
     let k1 = chave_nova();
     let r1 = req(
         p,
         "POST",
         "/api/v1/servidores",
-        &hdr(&auth, &k1),
+        &hdr_n3(&auth, &k1, &d1),
         &json!({
             "nome": "Tunnel Privado",
             "slug": "tunnel-privado",
@@ -1936,8 +2071,7 @@ async fn cf_access_service_token_wire_cofre_api_sem_vazamento() {
         .to_string(),
     )
     .await;
-    let texto = |r: &Resp| String::from_utf8_lossy(&r.corpo).into_owned();
-    assert_eq!(r1.status, 201, "POST com Service Token: {}", texto(&r1));
+    assert_eq!(r1.status, 201, "POST com Service Token + N3: {}", texto(&r1));
     let t1 = texto(&r1);
     assert!(!t1.contains(canario_id), "resposta vazou client_id");
     assert!(!t1.contains(canario_sec), "resposta vazou client_secret");
@@ -1973,7 +2107,7 @@ async fn cf_access_service_token_wire_cofre_api_sem_vazamento() {
     assert_eq!(linha_sql.0.as_deref(), Some("chv_cf_ok_01"));
     assert!(!linha_sql.1.contains(canario_sec));
 
-    // 4) Retrocompatibilidade: cloudflared_access SEM Service Token continua funcionando
+    // 4) Retrocompatibilidade: cloudflared_access SEM Service Token em desenvolvimento não exige N3
     let k2 = chave_nova();
     let r2 = req(
         p,
@@ -1997,13 +2131,18 @@ async fn cf_access_service_token_wire_cofre_api_sem_vazamento() {
     assert_eq!(r2.status, 201, "POST sem Service Token: {}", texto(&r2));
     assert!(r2.json()["servidor"]["cf_access_token_cofre_id"].is_null());
 
-    // 5) Transporte `direto` com cf_access_token_cofre_id → 400 servidor.cf_access_token_so_cloudflared
+    // 5) Transporte `direto` com cf_access_token_cofre_id + N3 → 400 servidor.cf_access_token_so_cloudflared
+    let d3 = n3_ana(
+        "servidor.cadastrar",
+        json!({"alvo": "93.184.216.34", "operacao": "servidor.cadastrar"}),
+    )
+    .await;
     let k3 = chave_nova();
     let r3 = req(
         p,
         "POST",
         "/api/v1/servidores",
-        &hdr(&auth, &k3),
+        &hdr_n3(&auth, &k3, &d3),
         &json!({
             "nome": "Direto Invalido",
             "slug": "direto-invalido",
@@ -2018,16 +2157,21 @@ async fn cf_access_service_token_wire_cofre_api_sem_vazamento() {
         .to_string(),
     )
     .await;
-    assert_eq!(r3.status, 400);
+    assert_eq!(r3.status, 400, "POST direto com token + N3: {}", texto(&r3));
     assert_eq!(r3.codigo(), "servidor.cf_access_token_so_cloudflared");
 
-    // 6) Segredo malformado no cofre → 422 servidor.cf_access_token_invalido sem vazar canário
+    // 6) Segredo malformado no cofre + N3 → 422 servidor.cf_access_token_invalido sem vazar canário
+    let d4 = n3_ana(
+        "servidor.cadastrar",
+        json!({"alvo": "ssh-ruim.exemplo.com", "operacao": "servidor.cadastrar"}),
+    )
+    .await;
     let k4 = chave_nova();
     let r4 = req(
         p,
         "POST",
         "/api/v1/servidores",
-        &hdr(&auth, &k4),
+        &hdr_n3(&auth, &k4, &d4),
         &json!({
             "nome": "Token Ruim",
             "slug": "token-ruim",
@@ -2043,38 +2187,46 @@ async fn cf_access_service_token_wire_cofre_api_sem_vazamento() {
         .to_string(),
     )
     .await;
-    assert_eq!(r4.status, 422);
+    assert_eq!(r4.status, 422, "POST token invalido + N3: {}", texto(&r4));
     assert_eq!(r4.codigo(), "servidor.cf_access_token_invalido");
     assert!(!texto(&r4).contains("canarioInvalido99999"));
 
-    // 7) PATCH em cf_access_token_cofre_id (inclusive null) exige Nível 3 → 403 sem desafio
-    let k5 = chave_nova();
-    let r5 = req(
-        p,
-        "PATCH",
-        &format!("/api/v1/servidores/{srv_id}"),
-        &hdr(&auth, &k5),
-        &json!({
-            "etag": etag1,
-            "cf_access_token_cofre_id": null
-        })
-        .to_string(),
+    // 7) PATCH em cf_access_token_cofre_id (null ou id inexistente) exige Nível 3 ANTES de consultar Cofre → 403
+    for val in [Value::Null, json!("chv_cf_nao_existe_oraculo")] {
+        let k5 = chave_nova();
+        let r5 = req(
+            p,
+            "PATCH",
+            &format!("/api/v1/servidores/{srv_id}"),
+            &hdr(&auth, &k5),
+            &json!({
+                "etag": etag1,
+                "cf_access_token_cofre_id": val
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(
+            r5.status,
+            403,
+            "PATCH cf_access_token_cofre_id sem N3: {}",
+            texto(&r5)
+        );
+        assert_eq!(r5.codigo(), "auth.nivel3_obrigatorio");
+    }
+
+    // 8) POST /api/v1/servidores/testar-chave + N3 valida transporte e token do cofre sem ecoar canário
+    let d6 = n3_ana(
+        "servidor.testar_chave",
+        json!({"alvo": "93.184.216.34", "operacao": "servidor.testar_chave"}),
     )
     .await;
-    assert_eq!(
-        r5.status,
-        403,
-        "PATCH cf_access_token_cofre_id sem N3: {}",
-        texto(&r5)
-    );
-
-    // 8) POST /api/v1/servidores/testar-chave valida transporte e token do cofre sem ecoar canário
     let k6 = chave_nova();
     let r6 = req(
         p,
         "POST",
         "/api/v1/servidores/testar-chave",
-        &hdr(&auth, &k6),
+        &hdr_n3(&auth, &k6, &d6),
         &json!({
             "transporte": "direto",
             "host": "93.184.216.34",
@@ -2083,15 +2235,20 @@ async fn cf_access_service_token_wire_cofre_api_sem_vazamento() {
         .to_string(),
     )
     .await;
-    assert_eq!(r6.status, 400);
+    assert_eq!(r6.status, 400, "testar-chave direto + N3: {}", texto(&r6));
     assert_eq!(r6.codigo(), "servidor.cf_access_token_so_cloudflared");
 
+    let d7 = n3_ana(
+        "servidor.testar_chave",
+        json!({"alvo": "ssh-ruim.exemplo.com", "operacao": "servidor.testar_chave"}),
+    )
+    .await;
     let k7 = chave_nova();
     let r7 = req(
         p,
         "POST",
         "/api/v1/servidores/testar-chave",
-        &hdr(&auth, &k7),
+        &hdr_n3(&auth, &k7, &d7),
         &json!({
             "transporte": "cloudflared_access",
             "host": "ssh-ruim.exemplo.com",
@@ -2101,7 +2258,7 @@ async fn cf_access_service_token_wire_cofre_api_sem_vazamento() {
         .to_string(),
     )
     .await;
-    assert_eq!(r7.status, 422);
+    assert_eq!(r7.status, 422, "testar-chave token invalido + N3: {}", texto(&r7));
     assert_eq!(r7.codigo(), "servidor.cf_access_token_invalido");
     assert!(!texto(&r7).contains("canarioInvalido99999"));
 }

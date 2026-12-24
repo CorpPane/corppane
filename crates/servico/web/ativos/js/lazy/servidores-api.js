@@ -92,7 +92,7 @@ export function validarTipoBind(valor, permiteTcp = false) {
 }
 
 export function exigeNivel3Cadastro(d = {}) {
-  return d.origem_chave === 'importada_cofre' || !!d.permitir_destino_privado || !!d.permitir_loopback || ambienteCritico(d.ambiente);
+  return d.origem_chave === 'importada_cofre' || !!d.permitir_destino_privado || !!d.permitir_loopback || ambienteCritico(d.ambiente) || !!d.cf_access_token_cofre_id;
 }
 
 export function exigeNivel3Edicao(patch = {}) {

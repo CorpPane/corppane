@@ -301,12 +301,12 @@ test('UI modalConectar e modalEditar: cf_access_token_cofre_id opcional em cloud
           },
         };
       },
-      async testarChave(corpo) {
-        chamadas.push({ rota: 'testarChave', corpo });
+      async testarChave(corpo, opts) {
+        chamadas.push({ rota: 'testarChave', corpo, opts });
         return { dados: { algoritmo: 'ssh-ed25519', tipo_chave: 'ed25519', impressao_digital_sha256: 'SHA256:1234567890123456789012345678901234567890123', rtt_ms: 12 } };
       },
-      async criar(corpo) {
-        chamadas.push({ rota: 'criar', corpo });
+      async criar(corpo, opts) {
+        chamadas.push({ rota: 'criar', corpo, opts });
         return { dados: { servidor: { id: 'srv_novo_1' } } };
       },
       async atualizar(id, patch, opts) {
@@ -343,12 +343,14 @@ test('UI modalConectar e modalEditar: cf_access_token_cofre_id opcional em cloud
     const tCall = chamadas.find((c) => c.rota === 'testarChave');
     ok(tCall, 'testarChave chamado');
     eq(tCall.corpo.cf_access_token_cofre_id, 'chv_cf_1');
+    eq(tCall.opts.nivel3, true, 'testarChave com cf_access_token_cofre_id exige Nível 3');
     const btSalvar = [...document.querySelectorAll('button')].find((b) => b.textContent.includes('Salvar pendente'));
     btSalvar.dispatch('click');
     await esp();
     const cCall = chamadas.find((c) => c.rota === 'criar');
     ok(cCall, 'criar chamado');
     eq(cCall.corpo.cf_access_token_cofre_id, 'chv_cf_1');
+    eq(cCall.opts.nivel3, true, 'criar com cf_access_token_cofre_id exige Nível 3 mesmo em desenvolvimento');
     dlg1.close();
 
     // 2) modalEditar em cloudflared_access: limpar Service Token envia null e marca Nível 3
@@ -374,4 +376,37 @@ test('UI modalConectar e modalEditar: cf_access_token_cofre_id opcional em cloud
     estado.eu = prevEu;
     soltar();
   }
+});
+
+test('cf_access_token_cofre_id em cadastro (dev) e testar-chave exige Nível 3 no simulado', async () => {
+  ok(A.exigeNivel3Cadastro({ ambiente: 'desenvolvimento', origem_chave: 'gerada_cofre', cf_access_token_cofre_id: 'chv_cf_1' }));
+  ok(!A.exigeNivel3Cadastro({ ambiente: 'desenvolvimento', origem_chave: 'gerada_cofre' }));
+
+  const { sim, api, pedidos } = montar();
+  const corpoCriar = {
+    nome: 'tunel-dev', ambiente: 'desenvolvimento', transporte: 'cloudflared_access',
+    host: 'ssh.exemplo.com', hostname_access: 'ssh.exemplo.com', cf_access_token_cofre_id: 'chv_cf_1',
+    porta: 22, usuario_remoto: 'op', origem_chave: 'gerada_cofre',
+  };
+  const corpoTestar = {
+    transporte: 'cloudflared_access', host: 'ssh.exemplo.com',
+    hostname_access: 'ssh.exemplo.com', cf_access_token_cofre_id: 'chv_cf_1', porta: 22,
+  };
+
+  // Sem desafio no fetch direto: simulado recusa com 403 auth.nivel3_obrigatorio
+  for (const [rota, corpo] of [['/api/v1/servidores', corpoCriar], ['/api/v1/servidores/testar-chave', corpoTestar]]) {
+    const r = await sim.fetch(rota, {
+      method: 'POST',
+      headers: { 'X-Nucleo-Acao': '1', 'Idempotency-Key': `sem-n3-${rota}` },
+      body: JSON.stringify(corpo),
+    });
+    eq(r.status, 403, `${rota} sem N3`);
+    eq((await r.json()).erro.codigo, 'auth.nivel3_obrigatorio');
+  }
+
+  // Com nivel3: true: pede desafio de primeira e conclui sem 403
+  await api.testarChave(corpoTestar, { nivel3: true });
+  await api.criar(corpoCriar, { nivel3: A.exigeNivel3Cadastro(corpoCriar) });
+  deq(pedidos.map((p) => p.acao), ['servidor.testar_chave', 'servidor.cadastrar']);
+  deq(sim.atendidas.map((x) => x.rota), ['testar_chave', 'criar']);
 });

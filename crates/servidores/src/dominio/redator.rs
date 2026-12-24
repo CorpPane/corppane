@@ -629,7 +629,7 @@ fn redigir_bearer_e_chaves_valor(entrada: &str) -> (String, bool) {
         } else {
             while j < b.len()
                 && !b[j].is_ascii_whitespace()
-                && !matches!(b[j], b'&' | b';' | b',' | b')' | b']' | b'}' | b'"' | b'\'')
+                && !matches!(b[j], b'&' | b';' | b',' | b')' | b']' | b'"' | b'\'')
             {
                 j += 1;
             }

@@ -3855,6 +3855,16 @@ async fn teste_cf_access_service_token_dominio_parser_validacao_e_sem_vazamento(
     assert!(masc);
     assert!(!red.contains(canario_sec), "redator vazou secret: {red}");
 
+    // 7. Redator não corta valor sem aspas em `}` (evita vazar cauda de segredo)
+    for linha in ["DB_PASSWORD=ab}cd1234", "DB_PASSWORD=}ab1234"] {
+        let (r_chave, m_chave) = redigir_segredos(linha, &[]);
+        assert!(m_chave, "deveria mascarar {linha}");
+        assert!(
+            !r_chave.contains("cd1234") && !r_chave.contains("ab1234") && !r_chave.contains('}'),
+            "redator vazou cauda após `}}`: {r_chave}"
+        );
+    }
+
     Ok(())
 }
 

@@ -314,7 +314,7 @@ function modalConectar(apiSrv, store, deps) {
         permitir_loopback: p.permitir_loopback,
       };
       const { dados } = await apiSrv.testarChave(corpoTeste, {
-        nivel3: !!(p.permitir_destino_privado || p.permitir_loopback),
+        nivel3: !!(p.permitir_destino_privado || p.permitir_loopback || p.cf_access_token_cofre_id),
         chave: await chaveTeste(corpoTeste),
       });
       chaveTeste.renovar(); // leitura: o próximo teste busca de novo, não a resposta guardada

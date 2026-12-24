@@ -1941,7 +1941,8 @@ async fn criar(
         let n3 = c.origem_chave == OrigemChave::ImportadaCofre
             || c.permitir_destino_privado
             || c.permitir_loopback
-            || c.ambiente.eh_critico();
+            || c.ambiente.eh_critico()
+            || c.cf_access_token_cofre_id.is_some();
         if n3 {
             exigir_nivel3(
                 &srv,
@@ -2189,17 +2190,6 @@ async fn editar(
             }
             patch.chave_publica_openssh = Some(derivada);
         }
-        if let Some(Some(ref cf_id)) = patch.cf_access_token_cofre_id {
-            let transporte_efetivo = patch.transporte.unwrap_or(s0.transporte);
-            if transporte_efetivo != ModoTransporte::CloudflaredAccess {
-                return Err(erro_codigo(
-                    400,
-                    "servidor.cf_access_token_so_cloudflared",
-                    mensagem_de("servidor.cf_access_token_so_cloudflared"),
-                ));
-            }
-            cf_access_token_existente(&srv, cf_id).await?;
-        }
         // R1 `A9`: ambiente e usuário remoto também mudam o risco (crítico ↔ comum, outra conta).
         let n3 = patch.host.is_some()
             || patch.ambiente.is_some()
@@ -2227,6 +2217,17 @@ async fn editar(
                          "corpo_sha256": corpo_sha256_n3(&corpo)}),
             )
             .await?;
+        }
+        if let Some(Some(ref cf_id)) = patch.cf_access_token_cofre_id {
+            let transporte_efetivo = patch.transporte.unwrap_or(s0.transporte);
+            if transporte_efetivo != ModoTransporte::CloudflaredAccess {
+                return Err(erro_codigo(
+                    400,
+                    "servidor.cf_access_token_so_cloudflared",
+                    mensagem_de("servidor.cf_access_token_so_cloudflared"),
+                ));
+            }
+            cf_access_token_existente(&srv, cf_id).await?;
         }
         let (s, teardown) = est
             .repo
@@ -2360,7 +2361,10 @@ async fn testar_chave(
     // R4: chave obrigatória; prova e sonda SSH rodam uma vez por chave.
     let idem = Idem::obrigatoria(&cab, "/api/v1/servidores/testar-chave".to_owned(), &corpo)?;
     idem.rodar(Arc::clone(&srv), ch.pessoa.clone(), "POST", || async move {
-        if c.permitir_destino_privado || c.permitir_loopback {
+        if c.permitir_destino_privado
+            || c.permitir_loopback
+            || c.cf_access_token_cofre_id.is_some()
+        {
             exigir_nivel3(
                 &srv,
                 &ch,

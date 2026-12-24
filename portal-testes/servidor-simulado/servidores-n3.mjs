@@ -47,13 +47,13 @@ const ROTAS = [
     acao: 'servidor.cadastrar',
     alvo: ({ corpo }) => ({ alvo: corpo.host, operacao: 'servidor.cadastrar' }),
     exige: ({ corpo }) => corpo.origem_chave === 'importada_cofre' || !!corpo.permitir_destino_privado
-      || !!corpo.permitir_loopback || CRITICOS.has(corpo.ambiente),
+      || !!corpo.permitir_loopback || CRITICOS.has(corpo.ambiente) || !!corpo.cf_access_token_cofre_id,
   },
   {
     nome: 'testar_chave', metodo: 'POST', re: /^\/api\/v1\/servidores\/testar-chave$/,
     acao: 'servidor.testar_chave',
     alvo: ({ corpo }) => ({ alvo: corpo.host, operacao: 'servidor.testar_chave' }),
-    exige: ({ corpo }) => !!corpo.permitir_destino_privado || !!corpo.permitir_loopback,
+    exige: ({ corpo }) => !!corpo.permitir_destino_privado || !!corpo.permitir_loopback || !!corpo.cf_access_token_cofre_id,
   },
   {
     nome: 'importar_config', metodo: 'POST', re: /^\/api\/v1\/servidores\/importar-config-local$/,
