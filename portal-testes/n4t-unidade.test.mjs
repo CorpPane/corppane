@@ -3139,6 +3139,135 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       }
     });
   });
+
+  test('PainelChaves: Cofres conectados acima das chaves, paginação de 12 itens, filtro por cofre e destaque na página certa', async () => {
+    await comTela('admin', ANA, async ({ m }) => {
+      const { PainelChaves, CHAVES_POR_PAGINA } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      assert.equal(CHAVES_POR_PAGINA, 12);
+      m.chaves = Array.from({ length: 27 }, (_, i) => chaveMeta({
+        id: `ch_pag_${String(i + 1).padStart(2, '0')}`,
+        nome: `CHAVE_${String(i + 1).padStart(2, '0')}`,
+        escopo: i % 3 === 0 ? 'pessoal' : 'time',
+        dono_ou_app_id: i % 3 === 0 ? 'ana' : null,
+        cofre_id: i % 3 === 0 ? 'cf_9Lp4pess0002' : 'cf_7Hq2time0001',
+        sufixo_mascarado: `••••${String(1000 + i).slice(-4)}`,
+        criado_em: 100 + i,
+        rotacionado_em: 100 + i,
+        etag: `ep${i}`,
+      }));
+
+      const { raiz, p } = await painel(PainelChaves, { obter: async () => null });
+
+      // Ordem no DOM: Cofres conectados antes de No cofre (chaves).
+      const secoes = raiz.querySelectorAll('section[data-secao]').map((el) => el.getAttribute('data-secao'));
+      assert.deepEqual(secoes, ['cofres', 'chaves'], 'Cofres conectados aparece antes da lista de chaves');
+
+      // Página 1: 12 cartões, Anterior desabilitado, Próxima habilitado.
+      assert.equal(raiz.querySelectorAll('article.n4t-chave').length, 12);
+      assert.match(raiz.querySelector('[data-chaves-pag-info="1"]').textContent, /Mostrando 1–12 de 27 · Página 1 de 3/);
+      assert.ok(raiz.querySelector('button[data-acao="chaves-pag-ant"]').disabled);
+      assert.ok(!raiz.querySelector('button[data-acao="chaves-pag-prox"]').disabled);
+
+      // Próxima → página 2 (13–24)
+      raiz.querySelector('button[data-acao="chaves-pag-prox"]').dispatch('click');
+      assert.equal(raiz.querySelectorAll('article.n4t-chave').length, 12);
+      assert.equal(raiz.querySelectorAll('article.n4t-chave')[0].getAttribute('data-chave'), 'CHAVE_13');
+      assert.match(raiz.querySelector('[data-chaves-pag-info="1"]').textContent, /Mostrando 13–24 de 27 · Página 2 de 3/);
+      assert.ok(!raiz.querySelector('button[data-acao="chaves-pag-ant"]').disabled);
+
+      // Próxima → página 3 (25–27)
+      raiz.querySelector('button[data-acao="chaves-pag-prox"]').dispatch('click');
+      assert.equal(raiz.querySelectorAll('article.n4t-chave').length, 3);
+      assert.equal(raiz.querySelectorAll('article.n4t-chave')[2].getAttribute('data-chave'), 'CHAVE_27');
+      assert.ok(raiz.querySelector('button[data-acao="chaves-pag-prox"]').disabled);
+
+      // Busca filtra nas 27 chaves e volta para a página 1
+      const busca = raiz.querySelector('input[data-campo="buscar-chave"]');
+      busca.value = 'CHAVE_02';
+      busca.dispatch('input');
+      assert.equal(raiz.querySelectorAll('article.n4t-chave').length, 1);
+      assert.equal(raiz.querySelector('article.n4t-chave').getAttribute('data-chave'), 'CHAVE_02');
+      assert.equal(raiz.querySelector('[data-paginacao="chaves"]'), null, '1 página não mostra barra de paginação');
+
+      // Filtro por cofre filtra só as 9 chaves do cofre pessoal
+      busca.value = '';
+      busca.dispatch('input');
+      const selCofre = raiz.querySelector('select[data-campo="filtrar-cofre"]');
+      assert.ok(selCofre, 'seletor de filtro por cofre visível com >1 cofre');
+      selCofre.value = 'cf_9Lp4pess0002';
+      selCofre.dispatch('change');
+      assert.equal(raiz.querySelectorAll('article.n4t-chave').length, 9);
+      selCofre.value = '';
+      selCofre.dispatch('change');
+
+      // Destaque na chave #26 pula automaticamente para a página 3
+      p.destaque = 'CHAVE_26';
+      p._destaqueFocado = '';
+      p.paginaChaves = 1;
+      p.rec.aoMudar();
+      const card26 = raiz.querySelectorAll('article.n4t-chave').find((c) => c.getAttribute('data-chave') === 'CHAVE_26');
+      assert.ok(card26 && card26.getAttribute('data-destaque') === '1', 'destaque na página 3 visível');
+      assert.equal(p.paginaChaves, 3);
+    });
+  });
+
+  test('PainelChaves: extrai PAT do bloco gigante do Proton Pass, fecha diálogo anterior e mostra retorno visual ao conectar cofre', async () => {
+    await comTela('admin', ANA, async ({ m, des, envios, avisos }) => {
+      const { PainelChaves, extrairPatProtonPass } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const patFake = 'pst_0123456789abcdef0123456789abcdef::AbCdEfGhIjKlMnOpQrStUvWxYz_9876';
+      const textoGigante = [
+        'These are the instructions you will need to follow for retrieving credentials.',
+        '# How to use pass-cli',
+        'PROTON_PASS_PERSONAL_ACCESS_TOKEN="" pass-cli login',
+        `- CRITICAL: Save the PAT token (\`${patFake}\`) in a safe place.`,
+      ].join('\n');
+
+      const ex = extrairPatProtonPass(textoGigante);
+      assert.deepEqual(ex, { token: patFake, extraido: true, textoLongoSemToken: false });
+      assert.deepEqual(extrairPatProtonPass('PROTON_PASS_PERSONAL_ACCESS_TOKEN="" pass-cli login'), {
+        token: '', extraido: false, textoLongoSemToken: true,
+      });
+
+      const obter = async (tipo, corpo) => des(tipo === 'titular_reauth' ? 'titular' : 'nivel3', corpo.acao_codigo, corpo.alvo);
+      const { raiz } = await painel(PainelChaves, { obter });
+
+      // Abre "Conectar ou criar cofre" e escolhe Proton Pass: o primeiro diálogo fecha para não empilhar nem cobrir avisos.
+      raiz.querySelector('button[data-acao="conectar-cofre"]').dispatch('click');
+      const d1 = document.body.querySelector('dialog[open]');
+      d1.querySelector('input[aria-label="Nome do cofre"]').value = 'Proton Casa';
+      d1.querySelector('button[data-acao="cofre-proton-pass"]').dispatch('click');
+      const abertos = document.body.querySelectorAll('dialog[open]');
+      assert.equal(abertos.length, 1, 'diálogo anterior fechou ao abrir Conectar Proton Pass');
+      const d2 = abertos[0];
+      assert.equal(d2.querySelector('input[aria-label="Nome do cofre externo"]').value, 'Proton Casa', 'nome preservado');
+
+      // Cola o texto gigante no campo de segredo → extrai só o PAT e mostra aviso com últimos 4 caracteres
+      const segInp = d2.querySelector('input[data-segredo="1"]');
+      segInp.value = textoGigante;
+      segInp.dispatch('input');
+      assert.equal(segInp.value, patFake, 'campo trocado automaticamente só pelo token extraído');
+      const statusPat = d2.querySelector('[data-pat-status="extraido"]');
+      assert.ok(statusPat && !statusPat.hidden, 'feedback inline de extração visível');
+      assert.match(statusPat.textContent, /••••9876/);
+      assert.ok(!statusPat.textContent.includes('pst_0123456789'), 'nunca mostra o token inteiro na tela');
+
+      // Envia → POST envia apenas o PAT extraído, fecha diálogo, mostra banner inline + destaque na linha + toast
+      d2.querySelector('button[data-acao="dialogo-ok"]').dispatch('click');
+      await assentar();
+      assert.equal(document.body.querySelectorAll('dialog[open]').length, 0, 'todos os diálogos fechados após conectar');
+      const post = envios.find((x) => x.metodo === 'POST' && x.caminho === '/api/v1/conexoes/cofres');
+      assert.ok(post, 'POST /api/v1/conexoes/cofres enviado');
+      assert.equal(post.corpo.provedor, 'proton_pass');
+      assert.equal(post.corpo.credencial, patFake, 'enviou somente o PAT limpo');
+      assert.match(avisos.textContent, /Proton Pass "Proton Casa" conectado/);
+      const avisoInline = raiz.querySelector('[data-aviso-cofre="ok"]');
+      assert.ok(avisoInline, 'retorno visual inline no topo da seção Cofres conectados');
+      assert.match(avisoInline.textContent, /Proton Pass "Proton Casa" conectado/);
+      const linhaNova = raiz.querySelector('tr[data-recem-criado="1"]');
+      assert.ok(linhaNova && linhaNova.textContent.includes('Proton Casa'), 'linha do cofre recém-criado destacada');
+      assert.deepEqual(m.divergencias, []);
+    });
+  });
 });
 
 describe('Onda 3 UI: F2 (2FA pendente), F3 (Passkey login), N-F01 (R2 URL), N-F06 (foco Rede/Config), N-F11 (origem app), N-F12 (Testar cofre)', () => {
