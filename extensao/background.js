@@ -39,6 +39,11 @@ const CHAVE_OVERLAYS_SESSAO = 'orq_overlays_por_aba';
 // deixando 10 s de folga para o download rodar após a aprovação).
 export const TIMEOUT_APROVACAO_PADRAO_MS = 25_000;
 export const TIMEOUT_APROVACAO_TRANSFER_MS = 85_000;
+export const TIMEOUT_EXECUCAO_PADRAO_MS = 45_000;
+export const TIMEOUT_EXECUCAO_LONGA_MS = 110_000;
+export const LIMIAR_COMANDO_TRAVADO_MS = 125_000;
+const ACOES_EXECUCAO_LONGA = new Set(['transferir_arquivo', 'muse']);
+const MARGEM_TIMEOUT_EXECUCAO_MS = 2_000;
 const LIMIAR_PRAZO_EXPIRADO_MS = 2_000;
 const MARGEM_PRAZO_SERVIDOR_MS = 3_000;
 const PRAZO_MINIMO_APROVACAO_MS = 1_000;
@@ -100,8 +105,11 @@ export function criarControladorExtensao({
   autoPoll = true,
   timeoutAprovacaoMs = TIMEOUT_APROVACAO_PADRAO_MS,
   timeoutTransferirMs = TIMEOUT_APROVACAO_TRANSFER_MS,
+  timeoutExecucaoMs = TIMEOUT_EXECUCAO_PADRAO_MS,
+  timeoutExecucaoLongaMs = TIMEOUT_EXECUCAO_LONGA_MS,
   timeoutFetchPollMs = null,
   limiarPollTravadoMs = null,
+  limiarComandoTravadoMs = null,
 } = {}) {
   const armazenamento = criarArmazenamento(chromeApi?.storage);
   const protocolo = criarClienteProtocolo(fetchImpl);
@@ -111,6 +119,8 @@ export function criarControladorExtensao({
   let pollGeracaoAtiva = 0;
   let pollUltimoInicioEm = 0;
   let executandoComando = false;
+  let comandoIniciadoEm = 0;
+  let comandoExecucaoSeq = 0;
   const pollAbortsPorGeracao = new Map(); // geracao -> AbortController
   let timerBackoff = null;
   let resolverBackoff = null;
@@ -707,21 +717,48 @@ export function criarControladorExtensao({
     };
   }
 
+  function calcularTimeoutExecucaoComando(cmd) {
+    const padrao = ACOES_EXECUCAO_LONGA.has(cmd?.acao) ? timeoutExecucaoLongaMs : timeoutExecucaoMs;
+    const tetoBase = typeof padrao === 'number' && Number.isFinite(padrao) && padrao > 0 ? Math.round(padrao) : TIMEOUT_EXECUCAO_PADRAO_MS;
+    if (typeof cmd?.prazo_restante_ms === 'number' && Number.isFinite(cmd.prazo_restante_ms) && cmd.prazo_restante_ms > 0) {
+      return Math.min(tetoBase, Math.max(5_000, Math.round(cmd.prazo_restante_ms + MARGEM_TIMEOUT_EXECUCAO_MS)));
+    }
+    return tetoBase;
+  }
+
   async function processarComandoRecebido(cmd, cfg) {
+    const minhaExec = ++comandoExecucaoSeq;
     executandoComando = true;
+    comandoIniciadoEm = Date.now();
     await armazenamento.salvarEstadoSessao({
       atividade: {
         comando_id: cmd.id,
         acao: cmd.acao,
         contexto: cmd.contexto || '',
-        iniciado_em: Date.now(),
+        iniciado_em: comandoIniciadoEm,
       },
     });
     notificarPainel();
 
+    const limiteExecMs = calcularTimeoutExecucaoComando(cmd);
+    let timerExec = null;
     let resultado;
     try {
-      resultado = await executor.executarComando(cmd);
+      const promExec = Promise.resolve().then(() => executor.executarComando(cmd));
+      promExec.catch(() => {});
+      resultado = await Promise.race([
+        promExec,
+        new Promise((_, reject) => {
+          timerExec = setTimeout(() => {
+            reject(
+              new Error(
+                `Tempo esgotado na extensão ao executar "${cmd.acao}" (${Math.max(1, Math.round(limiteExecMs / 1000))} s).`,
+              ),
+            );
+          }, limiteExecMs);
+          if (timerExec && typeof timerExec.unref === 'function') timerExec.unref();
+        }),
+      ]);
     } catch (err) {
       resultado = {
         ok: false,
@@ -729,8 +766,12 @@ export function criarControladorExtensao({
         erro: String(err?.message || err || 'Erro inesperado ao executar comando.'),
       };
     } finally {
-      executandoComando = false;
-      await armazenamento.salvarEstadoSessao({ atividade: null }).catch(() => {});
+      if (timerExec) clearTimeout(timerExec);
+      if (comandoExecucaoSeq === minhaExec) {
+        executandoComando = false;
+        comandoIniciadoEm = 0;
+        await armazenamento.salvarEstadoSessao({ atividade: null }).catch(() => {});
+      }
     }
 
     await armazenamento.registrarHistorico({
@@ -962,9 +1003,22 @@ export function criarControladorExtensao({
         ? limiarPollTravadoMs
         : Math.max(25_000, esperaMs + 25_000);
 
+    const limiarCmdTravado =
+      typeof limiarComandoTravadoMs === 'number' && Number.isFinite(limiarComandoTravadoMs) && limiarComandoTravadoMs > 0
+        ? limiarComandoTravadoMs
+        : LIMIAR_COMANDO_TRAVADO_MS;
+
     if (pollGeracaoAtiva !== 0) {
       const idadeMs = pollUltimoInicioEm > 0 ? Date.now() - pollUltimoInicioEm : 0;
-      if (forcar || (!executandoComando && idadeMs > limiarTravado)) {
+      const idadeCmdMs = executandoComando && comandoIniciadoEm > 0 ? Date.now() - comandoIniciadoEm : 0;
+      const comandoTravado = executandoComando && idadeCmdMs > limiarCmdTravado;
+      if (forcar || comandoTravado || (!executandoComando && idadeMs > limiarTravado)) {
+        if (comandoTravado) {
+          comandoExecucaoSeq++;
+          executandoComando = false;
+          comandoIniciadoEm = 0;
+          await armazenamento.salvarEstadoSessao({ atividade: null }).catch(() => {});
+        }
         interromperPoll();
         backoffMs = 1_000;
       } else {
