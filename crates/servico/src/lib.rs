@@ -899,6 +899,18 @@ fn coletar_pessoas_iniciais(srv: &Srv) -> Vec<String> {
 /// para de aceitar, fecha as conexões de nó de forma limpa e sai; tudo o
 /// que foi confirmado já está em disco).
 pub async fn executar(cfg: config::Config) -> Result<(), String> {
+    executar_herdando(cfg, soquete_herdado::Herdados::default()).await
+}
+
+/// Quanto a API drena as requisições em voo, depois do `SIGTERM`, antes de o resto do
+/// servidor começar a desligar (enquanto isso, conexão nova espera na fila do soquete).
+const DRENO_API: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// [`executar`] com os soquetes de escuta herdados do systemd ([`soquete_herdado`]).
+pub async fn executar_herdando(
+    cfg: config::Config,
+    mut herdados: soquete_herdado::Herdados,
+) -> Result<(), String> {
     util::configurar_alocador_sistema();
     // I1 (`docs/multi-instalacao.md`): antes de abrir banco ou porta, a pasta de dados fica só
     // deste processo até ele sair (a trava cai com o processo, inclusive num `kill -9`).
@@ -914,29 +926,13 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
         fases.marcar(&format!("cache dos bancos ({} MiB)", lidos >> 20));
     }
     let srv = Srv::novo_medindo(cfg, &mut fases)?;
-    let herdados = ouvinte::adotar_soquetes_systemd();
-    let (h_api, h_proxy, h_nos) = (
-        herdados.api.is_some(),
-        herdados.proxy.is_some(),
-        herdados.nos.is_some(),
-    );
-    if h_api || h_proxy || h_nos {
-        util::registrar(&format!(
-            "systemd socket activation: adotados api={h_api} proxy={h_proxy} nos={h_nos}"
-        ));
+    for aviso in std::mem::take(&mut herdados.avisos) {
+        util::registrar(&format!("aviso: {aviso}"));
     }
-    let ouvinte_nos = match herdados.nos {
-        Some(l) => l,
-        None => tokio::net::TcpListener::bind(srv.cfg.endereco_nos)
-            .await
-            .map_err(|e| format!("canal dos nós: {e}"))?,
-    };
-    let ouvinte_api = match herdados.api {
-        Some(l) => l,
-        None => tokio::net::TcpListener::bind(srv.cfg.endereco_api)
-            .await
-            .map_err(|e| format!("interface de consumo: {e}"))?,
-    };
+    let ouvinte_nos =
+        soquete_herdado::abrir(&mut herdados, srv.cfg.endereco_nos, "canal dos nós").await?;
+    let ouvinte_api =
+        soquete_herdado::abrir(&mut herdados, srv.cfg.endereco_api, "interface de consumo").await?;
     let (end_nos, end_api) = (
         ouvinte_nos.local_addr().map_err(|e| e.to_string())?,
         ouvinte_api.local_addr().map_err(|e| e.to_string())?,
@@ -955,21 +951,20 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
     for aviso in srv.cfg.cadernos.ip_cliente.avisos() {
         util::registrar(&format!("aviso: {aviso}"));
     }
-    let ouvinte_api = match (&srv.cfg.cadernos.ip_cliente.soquete_proxy, herdados.proxy) {
-        (Some(caminho), Some(uds)) => {
-            util::registrar(&format!(
-                "proxy da borda: soquete herdado do systemd ({})",
-                caminho.display()
-            ));
-            ouvinte_api.com_proxy_uds(uds, srv.cfg.cadernos.ip_cliente.uids_proxy.clone())
-        }
-        (Some(caminho), None) => {
-            let uds = ouvinte::soquete_proxy(caminho)?;
+    let ouvinte_api = match &srv.cfg.cadernos.ip_cliente.soquete_proxy {
+        Some(caminho) => {
+            let uds = soquete_herdado::abrir_proxy(&mut herdados, caminho)?;
             util::registrar(&format!("proxy da borda: soquete em {}", caminho.display()));
             ouvinte_api.com_proxy_uds(uds, srv.cfg.cadernos.ip_cliente.uids_proxy.clone())
         }
-        (None, _) => ouvinte_api,
+        None => ouvinte_api,
     };
+    for sobra in herdados.descartar_sobras() {
+        util::registrar(&format!(
+            "aviso: soquete herdado do systemd em {sobra} não é endereco_nos, endereco_api nem \
+             soquete_proxy da configuração; fechado"
+        ));
+    }
     fases.marcar("portas, TLS e soquete da borda");
     let enderecos = serde_json::json!({"nos": end_nos.to_string(), "api": end_api.to_string(), "servidor": srv.servidor,
         "instancia": srv.cfg.instalacao.instancia});
@@ -1108,8 +1103,10 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
         fases.texto(),
         inicio_subida.elapsed().as_millis()
     ));
-    let mut parar_api = parar_rx.clone();
-    let http = tokio::spawn(async move {
+    // A API para por um sinal só dela: no `SIGTERM` ela para de aceitar e drena primeiro, com
+    // o resto do servidor ainda de pé (o que está em voo não esbarra em `desligando`).
+    let (parar_api_tx, mut parar_api) = watch::channel(false);
+    let mut http = tokio::spawn(async move {
         let servir = axum::serve(
             ouvinte_api,
             app.into_make_service_with_connect_info::<seguranca::Par>(),
@@ -1176,6 +1173,25 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
     esperar_sinal().await;
     limpeza.abort();
     modo_volta.abort();
+    // Sinaliza desligamento às execuções em voo do A6 imediatamente (antes do dreno da API)
+    // para que qualquer script atingido por SIGTERM na religada seja gravado como `cancelada`
+    // e não some falha (saída 143) no freio das rotinas.
+    srv.executor_a6.sinalizar_desligamento();
+    // Religada sem 5xx: primeiro a API para de aceitar (com o soquete herdado do systemd, a
+    // conexão nova espera na fila para o processo novo) e termina o que está em voo; só
+    // então o resto desliga. Fluxo longo (SSE) segura no máximo `DRENO_API`.
+    let _ = parar_api_tx.send(true);
+    let inicio_dreno = Instant::now();
+    let drenou = tokio::time::timeout(DRENO_API, &mut http).await.is_ok();
+    util::registrar(&format!(
+        "sinal de término: API parou de aceitar; dreno {} em {} ms",
+        if drenou {
+            "completo"
+        } else {
+            "no prazo (fluxos longos cortados)"
+        },
+        inicio_dreno.elapsed().as_millis()
+    ));
     util::registrar("sinal de término: parando de aceitar comandos");
     srv.desligando.store(true, Ordering::SeqCst);
     if let Some(nucleo) = srv.nucleo() {
@@ -1229,7 +1245,9 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
     if let Some(t) = vigia_navegador {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), t).await;
     }
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), http).await;
+    if !drenou {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), http).await;
+    }
     util::registrar("encerrado");
     Ok(())
 }
@@ -1246,5 +1264,338 @@ async fn esperar_sinal() {
     tokio::select! {
         _ = term.recv() => {}
         _ = int.recv() => {}
+    }
+}
+
+/// Ativação por soquete do systemd (`LISTEN_PID`/`LISTEN_FDS`, do fd 3 em diante): a religada
+/// sem porta fechada.
+///
+/// Com a unidade `corppane-servico@.socket`, quem segura o soquete do proxy da borda
+/// (`[cadernos.ip_cliente] soquete_proxy`, por onde entra o portal), a porta da API e, se a
+/// unidade listar, a do canal dos nós é o systemd, não o processo. Na religada o processo velho para de aceitar
+/// e drena o que está em voo; conexão nova que chega nesse meio-tempo, e durante a subida do
+/// processo novo, espera na fila do soquete (que nunca fecha) em vez de levar "conexão recusada"
+/// (o 502 da borda). O processo novo herda o mesmo soquete e atende a fila.
+///
+/// Sem `LISTEN_FDS` (desenvolvimento, testes, instalação sem a unidade `.socket`), nada muda:
+/// `bind` normal. O soquete herdado só serve se o endereço (ou o caminho, no soquete Unix) dele
+/// for o da configuração; o que não casar é fechado com aviso e o endereço é aberto pelo `bind`
+/// de sempre. O soquete Unix herdado nunca é apagado nem recriado pelo servidor: o arquivo é do
+/// systemd.
+pub mod soquete_herdado {
+    use std::net::{SocketAddr, TcpListener};
+    use std::os::fd::{FromRawFd, RawFd};
+    use std::os::unix::net::UnixListener;
+    use std::path::{Path, PathBuf};
+
+    /// Primeiro fd passado pelo systemd (`SD_LISTEN_FDS_START`).
+    const PRIMEIRO_FD: RawFd = 3;
+    /// Teto de sanidade: a unidade passa um ou dois.
+    const MAXIMO: usize = 16;
+
+    /// Soquetes de escuta herdados, ainda sem dono.
+    #[derive(Default)]
+    pub struct Herdados {
+        livres: Vec<(SocketAddr, TcpListener)>,
+        livres_unix: Vec<(PathBuf, UnixListener)>,
+        /// Avisos da leitura, registrados quando o log do servidor já existe.
+        pub avisos: Vec<String>,
+    }
+
+    /// Quantos fds valem para este processo, pelas regras do `sd_listen_fds(3)`: só com
+    /// `LISTEN_PID` igual ao pid deste processo (variável herdada por engano de um pai é
+    /// ignorada) e `LISTEN_FDS` um número de 1 a [`MAXIMO`].
+    pub fn quantos(listen_pid: Option<&str>, listen_fds: Option<&str>, meu_pid: u32) -> usize {
+        let Some(pid) = listen_pid.and_then(|p| p.trim().parse::<u32>().ok()) else {
+            return 0;
+        };
+        if pid != meu_pid {
+            return 0;
+        }
+        match listen_fds.and_then(|n| n.trim().parse::<usize>().ok()) {
+            Some(n) if (1..=MAXIMO).contains(&n) => n,
+            _ => 0,
+        }
+    }
+
+    impl Herdados {
+        /// Lê `LISTEN_*`, toma os fds e tira as variáveis do ambiente (os filhos do servidor,
+        /// motor e scripts, não as herdam). Tem de rodar com o processo ainda numa thread só:
+        /// no `main`, antes do runtime.
+        pub fn do_ambiente() -> Herdados {
+            let pid = std::env::var("LISTEN_PID").ok();
+            let fds = std::env::var("LISTEN_FDS").ok();
+            if pid.is_none() && fds.is_none() {
+                return Herdados::default();
+            }
+            for v in ["LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"] {
+                // SAFETY: chamado do `main` antes de qualquer outra thread existir (o runtime
+                // tokio nasce depois), então ninguém lê o ambiente ao mesmo tempo.
+                unsafe { std::env::remove_var(v) };
+            }
+            let n = quantos(pid.as_deref(), fds.as_deref(), std::process::id());
+            let mut h = Herdados::default();
+            if n == 0 {
+                h.avisos.push(format!(
+                    "ativação por soquete ignorada (LISTEN_PID={} LISTEN_FDS={}, pid {})",
+                    pid.as_deref().unwrap_or("-"),
+                    fds.as_deref().unwrap_or("-"),
+                    std::process::id()
+                ));
+                return h;
+            }
+            for i in 0..n {
+                let fd = PRIMEIRO_FD + i as RawFd;
+                // FD_CLOEXEC: o soquete não vaza para os filhos.
+                // SAFETY: fcntl num fd numérico; num fd inválido só devolve EBADF.
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+                if flags < 0 {
+                    h.avisos.push(format!(
+                        "ativação por soquete: fd {fd} não existe; ignorado"
+                    ));
+                    continue;
+                }
+                // SAFETY: idem; o fd existe (F_GETFD acima deu certo).
+                unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+                match dominio_em_escuta(fd) {
+                    Some(libc::AF_INET | libc::AF_INET6) => {}
+                    Some(libc::AF_UNIX) => {
+                        // SAFETY: como abaixo, para um soquete Unix em escuta.
+                        let l = unsafe { UnixListener::from_raw_fd(fd) };
+                        match l
+                            .local_addr()
+                            .ok()
+                            .and_then(|a| a.as_pathname().map(Path::to_path_buf))
+                        {
+                            Some(p) => h.livres_unix.push((p, l)),
+                            None => h.avisos.push(format!(
+                                "ativação por soquete: fd {fd} é soquete Unix sem caminho; ignorado"
+                            )),
+                        }
+                        continue;
+                    }
+                    _ => {
+                        h.avisos.push(format!(
+                            "ativação por soquete: fd {fd} não é soquete de fluxo em escuta; \
+                             ignorado"
+                        ));
+                        continue;
+                    }
+                }
+                // SAFETY: o systemd passou este fd para este processo (LISTEN_PID confere),
+                // ele é um soquete TCP em escuta (conferido acima) e ninguém mais neste
+                // processo o usa: o `TcpListener` passa a ser o único dono.
+                let l = unsafe { TcpListener::from_raw_fd(fd) };
+                match l.local_addr() {
+                    Ok(end) => h.livres.push((end, l)),
+                    Err(e) => h
+                        .avisos
+                        .push(format!("ativação por soquete: fd {fd} sem endereço ({e})")),
+                }
+            }
+            h
+        }
+
+        /// Para testes: soquetes já abertos, como se viessem do systemd.
+        pub fn de(lista: Vec<TcpListener>, unix: Vec<UnixListener>) -> Herdados {
+            let livres = lista
+                .into_iter()
+                .filter_map(|l| l.local_addr().ok().map(|a| (a, l)))
+                .collect();
+            let livres_unix = unix
+                .into_iter()
+                .filter_map(|l| {
+                    let p = l.local_addr().ok()?.as_pathname()?.to_path_buf();
+                    Some((p, l))
+                })
+                .collect();
+            Herdados {
+                livres,
+                livres_unix,
+                avisos: Vec::new(),
+            }
+        }
+
+        /// O soquete Unix herdado neste caminho (comparado como escrito e, se der, resolvido).
+        pub fn tomar_unix(&mut self, caminho: &Path) -> Option<UnixListener> {
+            let real = |p: &Path| {
+                let pasta = p.parent().and_then(|d| std::fs::canonicalize(d).ok());
+                pasta.zip(p.file_name()).map(|(d, n)| d.join(n))
+            };
+            let alvo = real(caminho);
+            let i = self
+                .livres_unix
+                .iter()
+                .position(|(p, _)| p == caminho || (alvo.is_some() && real(p) == alvo))?;
+            Some(self.livres_unix.swap_remove(i).1)
+        }
+
+        /// O soquete herdado com exatamente este endereço, se houver.
+        pub fn tomar(&mut self, endereco: SocketAddr) -> Option<TcpListener> {
+            let i = self.livres.iter().position(|(a, _)| *a == endereco)?;
+            Some(self.livres.swap_remove(i).1)
+        }
+
+        /// Fecha os que sobraram e diz quais eram (unidade com porta fora da configuração).
+        pub fn descartar_sobras(&mut self) -> Vec<String> {
+            let tcp = self.livres.drain(..).map(|(a, _)| a.to_string());
+            let unix = self
+                .livres_unix
+                .drain(..)
+                .map(|(p, _)| p.display().to_string());
+            tcp.chain(unix).collect()
+        }
+    }
+
+    /// O domínio (`AF_*`) do fd, se ele for soquete de fluxo em escuta.
+    fn dominio_em_escuta(fd: RawFd) -> Option<libc::c_int> {
+        let mut v: libc::c_int = 0;
+        let mut t = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: getsockopt com ponteiros para variáveis locais do tamanho certo.
+        let r = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ACCEPTCONN,
+                (&mut v as *mut libc::c_int).cast(),
+                &mut t,
+            )
+        };
+        if r != 0 || v == 0 {
+            return None;
+        }
+        let mut tipo: libc::c_int = 0;
+        let mut t = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: idem.
+        let r = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&mut tipo as *mut libc::c_int).cast(),
+                &mut t,
+            )
+        };
+        if r != 0 || tipo != libc::SOCK_STREAM {
+            return None;
+        }
+        let mut dom: libc::c_int = 0;
+        let mut t = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: idem.
+        let r = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_DOMAIN,
+                (&mut dom as *mut libc::c_int).cast(),
+                &mut t,
+            )
+        };
+        (r == 0).then_some(dom)
+    }
+
+    /// O soquete do proxy da borda em `caminho`: o herdado do systemd, se houver, senão o
+    /// [`crate::ouvinte::soquete_proxy`] de sempre (que apaga o velho e cria outro).
+    pub fn abrir_proxy(
+        herdados: &mut Herdados,
+        caminho: &Path,
+    ) -> Result<tokio::net::UnixListener, String> {
+        if let Some(l) = herdados.tomar_unix(caminho) {
+            l.set_nonblocking(true)
+                .map_err(|e| format!("soquete do proxy herdado: {e}"))?;
+            let l = tokio::net::UnixListener::from_std(l)
+                .map_err(|e| format!("soquete do proxy herdado: {e}"))?;
+            crate::util::registrar(&format!(
+                "proxy da borda: soquete herdado do systemd em {} (religada sem porta fechada)",
+                caminho.display()
+            ));
+            return Ok(l);
+        }
+        crate::ouvinte::soquete_proxy(caminho)
+    }
+
+    /// O ouvinte de `endereco`: o herdado do systemd, se houver, senão `bind`.
+    pub async fn abrir(
+        herdados: &mut Herdados,
+        endereco: SocketAddr,
+        rotulo: &str,
+    ) -> Result<tokio::net::TcpListener, String> {
+        if let Some(l) = herdados.tomar(endereco) {
+            l.set_nonblocking(true)
+                .map_err(|e| format!("{rotulo}: soquete herdado: {e}"))?;
+            let l = tokio::net::TcpListener::from_std(l)
+                .map_err(|e| format!("{rotulo}: soquete herdado: {e}"))?;
+            crate::util::registrar(&format!(
+                "{rotulo}: soquete herdado do systemd em {endereco} (religada sem porta fechada)"
+            ));
+            return Ok(l);
+        }
+        tokio::net::TcpListener::bind(endereco)
+            .await
+            .map_err(|e| format!("{rotulo}: {e}"))
+    }
+
+    #[cfg(test)]
+    mod testes {
+        #![allow(clippy::unwrap_used)]
+        use super::*;
+
+        #[test]
+        fn quantos_segue_sd_listen_fds() {
+            assert_eq!(quantos(Some("42"), Some("2"), 42), 2);
+            assert_eq!(quantos(Some(" 42 "), Some("1"), 42), 1);
+            // Herdado de um pai: outro pid.
+            assert_eq!(quantos(Some("41"), Some("2"), 42), 0);
+            assert_eq!(quantos(None, Some("2"), 42), 0);
+            assert_eq!(quantos(Some("42"), None, 42), 0);
+            assert_eq!(quantos(Some("42"), Some("0"), 42), 0);
+            assert_eq!(quantos(Some("42"), Some("x"), 42), 0);
+            assert_eq!(quantos(Some("42"), Some("999"), 42), 0);
+        }
+
+        #[tokio::test]
+        async fn herdado_casa_pelo_endereco_e_o_resto_faz_bind() {
+            let a = TcpListener::bind("127.0.0.1:0").unwrap();
+            let b = TcpListener::bind("127.0.0.1:0").unwrap();
+            let (ea, eb) = (a.local_addr().unwrap(), b.local_addr().unwrap());
+            let mut h = Herdados::de(vec![a, b], Vec::new());
+            let l = abrir(&mut h, ea, "api").await.unwrap();
+            assert_eq!(l.local_addr().unwrap(), ea);
+            // Endereço livre que não veio do systemd: bind normal.
+            let livre = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let l2 = abrir(&mut h, livre, "nos").await.unwrap();
+            assert_eq!(l2.local_addr().unwrap(), livre);
+            assert_eq!(h.descartar_sobras(), vec![eb.to_string()]);
+            // O soquete herdado atende de verdade.
+            let c = tokio::spawn(async move { tokio::net::TcpStream::connect(ea).await });
+            let (_s, _) = l.accept().await.unwrap();
+            assert!(c.await.unwrap().is_ok());
+        }
+
+        #[tokio::test]
+        async fn proxy_herdado_nao_e_recriado() {
+            let dir = std::env::temp_dir().join(format!("orq-herdado-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let caminho = dir.join("borda.sock");
+            let u = UnixListener::bind(&caminho).unwrap();
+            let ino = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&caminho).unwrap());
+            let mut h = Herdados::de(Vec::new(), vec![u]);
+            // Mesmo caminho escrito de outro jeito (com `.`): casa pelo caminho resolvido.
+            let l = abrir_proxy(&mut h, &dir.join(".").join("borda.sock")).unwrap();
+            let ino2 = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&caminho).unwrap());
+            assert_eq!(ino, ino2, "o arquivo do soquete herdado foi recriado");
+            assert!(h.descartar_sobras().is_empty());
+            let c = tokio::spawn({
+                let p = caminho.clone();
+                async move { tokio::net::UnixStream::connect(p).await }
+            });
+            let (_s, _) = l.accept().await.unwrap();
+            assert!(c.await.unwrap().is_ok());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
