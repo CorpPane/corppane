@@ -497,17 +497,29 @@ export class PainelAtualizacoes {
       const trocas = lista(d.ultimas_trocas);
       const quarentena = lista(d.quarentena);
       const semConfig = d.verificacao_configurada === false;
+      const cmdFonte = 'bash scripts/atualizar-da-fonte.sh';
+      const cmdFonteSeco = 'bash scripts/atualizar-da-fonte.sh --seco';
       const cmdChaves = 'node scripts/gerar-chaves-minisign-e-feed.mjs gerar-chaves --saida ./chaves-release';
       const cmdFeed = 'node scripts/gerar-chaves-minisign-e-feed.mjs gerar-feed --chave ./chaves-release/primaria.key --versao 0.2.0 --sha <sha256> --url <url_artefato> --saida ./feed';
       return [
-        cabSecao('Atualizações', 'Toda versão nova é conferida pela assinatura antes de entrar.',
+        cabSecao('Atualizações', 'Atualize do código-fonte (Linux x86_64/ARM64) ou por feed assinado.',
           admin ? botao('Procurar agora', { classe: 'pequeno', icone: 'recarregar', 'data-acao': 'procurar-atualizacao' }, () => this.verificar()) : null),
         semConfig
-          ? h('p.alerta', { role: 'note' }, 'Feed e chaves Minisign não configurados neste servidor ([cadernos.c8_instalacao] em servico.toml).')
+          ? h('p.alerta', { role: 'note' }, 'Esta instalação roda compilada do código-fonte (sem feed assinado configurado em [cadernos.c8_instalacao]). Use o atualizador pelo código-fonte abaixo ou configure um feed Minisign.')
+          : null,
+        semConfig
+          ? h('section.cartao.cfg-bloco', { 'aria-label': 'Atualizar compilando do código-fonte', 'data-bloco': 'orientacao-fonte' },
+            h('h2', 'Atualizar do código-fonte (Linux x86_64 e ARM64)'),
+            h('p.apoio', 'Compila a versão nova sem tirar o CorpPane do ar, faz backup dos binários e bancos SQLite, troca de forma atômica, confere /saude e volta sozinho para a versão anterior se algo falhar.'),
+            preSeguro(cmdFonte, 'Comando para atualizar do código-fonte'),
+            h('p.apoio', 'Para simular antes sem alterar nada, rode:'),
+            preSeguro(cmdFonteSeco, 'Comando para simular a atualização'),
+            h('div.acoes',
+              botao('Copiar comando de atualização', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-cmd-fonte' }, () => copiarTexto(cmdFonte, avisar))))
           : null,
         semConfig
           ? h('section.cartao.cfg-bloco', { 'aria-label': 'Como configurar atualizações assinadas', 'data-bloco': 'orientacao-minisign' },
-            h('h2', 'Como ativar verificações assinadas'),
+            h('h2', 'Opcional: ativar verificações por feed assinado (Minisign)'),
             h('p.apoio', '1. Gere as duas chaves Minisign (primária e rotação) fora do servidor e guarde os arquivos .key em cofre offline/CI:'),
             preSeguro(cmdChaves, 'Comando para gerar chaves Minisign'),
             h('p.apoio', '2. Assine o manifesto com a chave primária para gerar release-manifest.json e .minisig:'),
