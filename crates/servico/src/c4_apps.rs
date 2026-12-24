@@ -156,8 +156,8 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -221,6 +221,86 @@ use crate::{Srv, comandos, util};
 
 const MAX_ICONE_APP_BYTES: usize = 256 * 1024;
 const BIBLIOTECA_JSON_EMBUTIDA: &str = include_str!("../../../catalogo/biblioteca.json");
+const URL_BIBLIOTECA_PADRAO: &str = "https://corppane.com/api/biblioteca";
+const TTL_CACHE_BIBLIOTECA_S: u64 = 300;
+const MAX_BIBLIOTECA_REMOTA_BYTES: usize = 512 * 1024;
+const TIMEOUT_BIBLIOTECA_REMOTA_MS: u64 = 4_000;
+
+static CACHE_BIBLIOTECA_REMOTA: OnceLock<tokio::sync::RwLock<Option<(Instant, Value)>>> =
+    OnceLock::new();
+
+#[derive(Deserialize, Default)]
+struct QueryBiblioteca {
+    #[serde(default)]
+    atualizar: Option<bool>,
+}
+
+fn cache_biblioteca() -> &'static tokio::sync::RwLock<Option<(Instant, Value)>> {
+    CACHE_BIBLIOTECA_REMOTA.get_or_init(|| tokio::sync::RwLock::new(None))
+}
+
+fn url_biblioteca_remota() -> Option<String> {
+    match std::env::var("ORQ_BIBLIOTECA_URL") {
+        Ok(v) => {
+            let t = v.trim();
+            if t.is_empty()
+                || t.eq_ignore_ascii_case("offline")
+                || t.eq_ignore_ascii_case("embutida")
+            {
+                None
+            } else {
+                Some(t.to_owned())
+            }
+        }
+        Err(_) => Some(URL_BIBLIOTECA_PADRAO.to_owned()),
+    }
+}
+
+async fn carregar_catalogo_biblioteca(forcar_atualizar: bool) -> (Value, &'static str) {
+    let cache = cache_biblioteca();
+    let ttl = Duration::from_secs(TTL_CACHE_BIBLIOTECA_S);
+    if !forcar_atualizar {
+        let guarda = cache.read().await;
+        if let Some((quando, valor)) = guarda.as_ref()
+            && quando.elapsed() < ttl
+        {
+            return (valor.clone(), "corppane.com (cache)");
+        }
+    }
+
+    if let Some(url) = url_biblioteca_remota() {
+        let opc = nucleo_fundacao::ssrf::OpcoesBuscaHttp {
+            max_redirects: 2,
+            max_bytes: MAX_BIBLIOTECA_REMOTA_BYTES,
+            timeout_ms: TIMEOUT_BIBLIOTECA_REMOTA_MS,
+            accept: "application/json".to_owned(),
+            user_agent: "CorpPane-Biblioteca/1.0".to_owned(),
+        };
+        if let Ok(resp) = nucleo_fundacao::ssrf::buscar_http_seguro(&url, &opc).await
+            && resp.status == 200
+            && let Ok(val) = serde_json::from_slice::<Value>(&resp.corpo)
+            && val
+                .get("itens")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+        {
+            let mut guarda = cache.write().await;
+            *guarda = Some((Instant::now(), val.clone()));
+            return (val, "corppane.com");
+        }
+    }
+
+    {
+        let guarda = cache.read().await;
+        if let Some((_, valor)) = guarda.as_ref() {
+            return (valor.clone(), "corppane.com (cache)");
+        }
+    }
+
+    let embutido = serde_json::from_str::<Value>(BIBLIOTECA_JSON_EMBUTIDA)
+        .unwrap_or_else(|_| json!({ "versao_catalogo": 1, "itens": [] }));
+    (embutido, "embutida")
+}
 
 /// Rotas `/api/v1` desta fatia (método, caminho), na mesma ordem do bloco I-2d de `api_v1::ROTAS`.
 pub const ROTAS: &[(&str, &str)] = &[
@@ -1117,13 +1197,14 @@ async fn obter_icone_app(
 async fn listar_biblioteca(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
+    Query(q): Query<QueryBiblioteca>,
 ) -> Result<Response, ErroApi> {
     let (ator, nucleo) = exigir_humano(&srv, &ident)?;
     if eh_so_apps(nucleo, &ator.pessoa).await? {
         return Err(somente_apps());
     }
-    let catalogo: Value = serde_json::from_str(BIBLIOTECA_JSON_EMBUTIDA)
-        .map_err(|_| ErroApi::interno("biblioteca.json inválido"))?;
+    let forcar = q.atualizar.unwrap_or(false);
+    let (catalogo, fonte) = carregar_catalogo_biblioteca(forcar).await;
     let versao_catalogo = catalogo
         .get("versao_catalogo")
         .and_then(Value::as_i64)
@@ -1150,25 +1231,35 @@ async fn listar_biblioteca(
     let mut itens = Vec::new();
     let mut apps = Vec::new();
     let mut plugins = Vec::new();
+    let mut skills = Vec::new();
+    let mut templates = Vec::new();
     if let Some(arr) = catalogo.get("itens").and_then(Value::as_array) {
         for item in arr {
             let Some(mut obj) = item.as_object().cloned() else {
                 continue;
             };
             let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
-            let slug = obj
+            let slug_item = obj.get("slug").and_then(Value::as_str).unwrap_or(id);
+            let slug_pasta = obj
                 .get("pasta_sugerida")
                 .and_then(Value::as_str)
                 .and_then(|s| s.rsplit('/').next())
-                .unwrap_or(id);
-            let instalado = slugs_instalados.contains(id) || slugs_instalados.contains(slug);
+                .unwrap_or(slug_item);
+            let instalado = slugs_instalados.contains(id)
+                || slugs_instalados.contains(slug_item)
+                || slugs_instalados.contains(slug_pasta);
             obj.insert("instalado".to_owned(), Value::Bool(instalado));
-            let eh_plugin = obj.get("tipo").and_then(Value::as_str) == Some("plugin");
+            let tipo = obj
+                .get("tipo")
+                .and_then(Value::as_str)
+                .unwrap_or("app")
+                .to_owned();
             let v = Value::Object(obj);
-            if eh_plugin {
-                plugins.push(v.clone());
-            } else {
-                apps.push(v.clone());
+            match tipo.as_str() {
+                "plugin" => plugins.push(v.clone()),
+                "skill" => skills.push(v.clone()),
+                "template" => templates.push(v.clone()),
+                _ => apps.push(v.clone()),
             }
             itens.push(v);
         }
@@ -1178,11 +1269,16 @@ async fn listar_biblioteca(
         json!({
             "ok": true,
             "versao_catalogo": versao_catalogo,
+            "fonte": fonte,
+            "url_comunidade": "https://corppane.com/biblioteca",
+            "url_ideias": "https://corppane.com/ideias",
             "nota": nota,
             "apps": apps,
             "plugins": plugins,
+            "skills": skills,
+            "templates": templates,
             "itens": itens,
-            "total": apps.len() + plugins.len(),
+            "total": itens.len(),
         }),
     ))
 }
@@ -6424,5 +6520,14 @@ mod testes {
         assert_eq!(ult, Some(agora + 5));
         assert!(!erro.contains("/srv/"));
         assert!(erro.contains("[redigido]"));
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn biblioteca_embutida_valida_e_url_padrao() {
+        let v: Value = serde_json::from_str(BIBLIOTECA_JSON_EMBUTIDA).unwrap();
+        let itens = v.get("itens").and_then(Value::as_array).unwrap();
+        assert!(!itens.is_empty());
+        assert_eq!(URL_BIBLIOTECA_PADRAO, "https://corppane.com/api/biblioteca");
     }
 }
