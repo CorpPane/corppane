@@ -6,10 +6,11 @@ Guia curto para o primeiro uso real. Tudo roda como o usuário dono do nó, nunc
 
 ## 1. O que a máquina precisa
 
-- **Linux com systemd**, sessão de usuário do systemd (`systemctl --user` funcionando) e **cgroup v2** unificado (`/sys/fs/cgroup/cgroup.controllers` existe).
-- **Node.js 22** e npm, só para o adaptador do Claude.
+- **Linux `x86_64` ou `aarch64` (ARM64)** com **systemd**, sessão de usuário do systemd (`systemctl --user` funcionando) e **cgroup v2** unificado (`/sys/fs/cgroup/cgroup.controllers` existe).
+- **Node.js 22+** e npm, para os adaptadores ACP em npm e scripts.
 - **Rede de saída** para o servidor pareado (TLS) e, para o agente, para o fornecedor. O motor não escuta porta nenhuma (M-3).
-- Para compilar: o Rust fixado em `rust-toolchain.toml`.
+- Para compilar: o Rust fixado em `rust-toolchain.toml` (**1.99.1**). Em máquinas com < 6 GiB de RAM, crie swap e use `CARGO_BUILD_JOBS=2`.
+- Para conferir tudo de uma vez antes de começar: `bash scripts/diagnostico-instalacao.sh`. Para atualizações futuras do código-fonte: [`docs/atualizacao-da-fonte.md`](atualizacao-da-fonte.md).
 
 ## 2. Compilar e instalar o executável
 
@@ -21,17 +22,17 @@ O executável fica em `target/release/motor`. O passo 6 copia esse arquivo para 
 
 ## 3. Instalar o adaptador do Claude
 
-O adaptador não vem com o motor (M-63): ele é instalado na máquina, pelo npm, num prefixo do próprio usuário. Use a versão exata que a tabela de agentes conhece (0.112.x) e não deixe os scripts de instalação rodarem:
+O adaptador não vem com o motor (M-63): ele é instalado na máquina, pelo npm, num prefixo do próprio usuário. Use a versão exata que a tabela `dados/agentes.toml` conhece (ex.: `0.119.2`, com suporte a Opus/Sonnet 5.6) e não deixe os scripts de instalação rodarem:
 
 ```
-mkdir -p ~/.npm-global/adaptadores/claude-agent-acp-0.112.0 ~/.npm-global/bin
-cd ~/.npm-global/adaptadores/claude-agent-acp-0.112.0
+mkdir -p ~/.npm-global/adaptadores/claude-agent-acp-0.119.2 ~/.npm-global/bin
+cd ~/.npm-global/adaptadores/claude-agent-acp-0.119.2
 printf 'ignore-scripts=true\nsave-exact=true\nfund=false\n' > .npmrc
 npm init -y >/dev/null
-npm install --ignore-scripts --save-exact @agentclientprotocol/claude-agent-acp@0.112.0
+npm install --ignore-scripts --save-exact @agentclientprotocol/claude-agent-acp@0.119.2
 ln -sf "$PWD/node_modules/.bin/claude-agent-acp" ~/.npm-global/bin/claude-agent-acp
 npm ls --all >/dev/null && npm audit signatures      # árvore inteira coerente e assinada
-install -D -m 0600 package-lock.json ~/.config/motor-adaptadores/claude-agent-acp-0.112.0.package-lock.json
+install -D -m 0600 package-lock.json ~/.config/motor-adaptadores/claude-agent-acp-0.119.2.package-lock.json
 ```
 
 Guarde o arquivo de travamento fora de qualquer repositório. Para reinstalar a mesma árvore, conferindo o sha512 de cada pacote, rode `npm ci --ignore-scripts` com ele. O motor acha o executável pelo `PATH`, então ponha `~/.npm-global/bin` no `PATH` do serviço (passo 6) ou use um caminho absoluto numa tabela local (`~/.config/motor/agentes.toml`).
@@ -74,6 +75,8 @@ Esse tipo fica desligado até a política local liberar. Acrescente em `~/.confi
 
 ```
 permitir_login_no_agente = true
+# Adicione também a linha abaixo para liberar o botão "Conectar" por assinatura direto no portal web:
+permitir_login_conduzido = true
 ```
 
 Crie o perfil sem chave e entre pelo fluxo do próprio agente, no seu terminal:

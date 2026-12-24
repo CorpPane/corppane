@@ -85,12 +85,13 @@ use nucleo_redesenho::atualizacao_p11::manifesto::{
     validar_feed_url_sintaxe_estrita, validar_janela_temporal,
     verificar_manifesto_assinado_offline,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use crate::api::ErroApi;
 use crate::autenticacao::Ator;
+use crate::config_sistema::{gravar_empresa_config_tx, ler_empresa_config};
 use crate::i2_comum::{com_idempotencia, exigir_acao, exigir_chave_idempotencia, json_corpo};
 use crate::seguranca::{Credencial, Identidade};
 use crate::{Srv, travar, util};
@@ -141,7 +142,11 @@ const MAX_MINISIG_BYTES: usize = 4 * 1024;
 /// Teto de verificações por hora por instalação (C8:278, `6/h`).
 const VERIFICACOES_POR_HORA: usize = 6;
 const PRAZO_FEED_MS: u64 = 15_000;
+const PRAZO_GIT_S: u64 = 30;
 const MAX_REDIRECIONAMENTOS_FEED: usize = 3;
+const CHAVE_HIST_FONTE: &str = "atualizacao_fonte_historico_v1_json";
+const TTL_TRAVA_APLICACAO_S: i64 = 600;
+const URL_FEED_FONTE_PADRAO: &str = "https://fonte.local/corppane";
 
 /// As 6 receitas do catálogo fechado (C8-17), na ordem do caderno.
 const RECEITAS: [&str; 6] = [
@@ -183,9 +188,64 @@ impl fmt::Debug for TransporteFeedInjetado {
     }
 }
 
-/// Configuração da fatia (`[cadernos.c8_instalacao]`). Feed e chaves vazios por padrão: enquanto o
-/// Leo não define quem assina as releases e de onde vem o feed, `verificar` responde
-/// `503 atualizacao.nao_configurada` sem ir à rede.
+/// Resultado de uma verificação direta por Git (modo código-fonte, sem dependência de GitHub pago).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RespostaFonte {
+    pub sha_local: String,
+    pub sha_remoto: String,
+    pub url_remoto: Option<String>,
+    pub notas: String,
+    pub commits_a_frente: usize,
+}
+
+/// Futuro devolvido por [`VerificadorFonteGit::verificar`].
+pub type FutFonte<'a> = Pin<Box<dyn Future<Output = Result<RespostaFonte, Recusa>> + Send + 'a>>;
+
+/// Verificador de atualizações por Git (qualquer servidor Git: próprio, Codeberg, Forgejo, GitLab ou GitHub).
+pub trait VerificadorFonteGit: Send + Sync {
+    fn verificar<'a>(
+        &'a self,
+        repo_dir: &'a Path,
+        remoto: &'a str,
+        branch: &'a str,
+    ) -> FutFonte<'a>;
+}
+
+/// Verificador injetado em [`ConfigC8Instalacao::verificador_fonte`] (testes).
+#[derive(Clone)]
+pub struct VerificadorFonteInjetado(pub Arc<dyn VerificadorFonteGit>);
+
+impl fmt::Debug for VerificadorFonteInjetado {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("VerificadorFonteInjetado(..)")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModoVerificacao {
+    FeedAssinado,
+    CodigoFonte,
+    NaoConfigurada,
+}
+
+impl ModoVerificacao {
+    fn como_str(self) -> &'static str {
+        match self {
+            Self::FeedAssinado => "feed",
+            Self::CodigoFonte => "fonte",
+            Self::NaoConfigurada => "nao_configurada",
+        }
+    }
+}
+
+/// Configuração da fatia (`[cadernos.c8_instalacao]`).
+///
+/// Suporta dois modos sem depender de serviço pago do GitHub:
+/// - **Feed assinado (Minisign):** `feed_url` (ex.: Cloudflare R2 ou servidor próprio HTTPS) +
+///   `chave_primaria` + `chave_rotacao`;
+/// - **Código-fonte (Git local, x86_64 e ARM64):** `repo_dir` (ou env `CORPPANE_REPO_DIR`) +
+///   `repo_remoto` (qualquer servidor Git) + `repo_branch`, acionando `gatilho_atualizacao`
+///   (`corppane-atualizar.path`) ou `script_atualizacao` (`scripts/atualizar-da-fonte.sh`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConfigC8Instalacao {
@@ -204,9 +264,24 @@ pub struct ConfigC8Instalacao {
     /// Intervalo mínimo, em segundos, entre uma busca do feed que falhou e a próxima tentativa
     /// (`429` com `Retry-After`). Falha de rede não gasta a cota de 6/h.
     pub intervalo_apos_falha_s: i64,
+    /// Caminho do clone Git local para verificação/atualização compilada do código-fonte.
+    pub repo_dir: String,
+    /// Nome do remoto Git ou URL de qualquer servidor Git (padrão: `origin`).
+    pub repo_remoto: String,
+    /// Branch Git acompanhada (padrão: `main`).
+    pub repo_branch: String,
+    /// Caminho opcional do script atualizador (senão usa `CORPPANE_ATUALIZAR_SCRIPT`,
+    /// `/opt/corppane/scripts/atualizar.sh` ou `<repo_dir>/scripts/atualizar-da-fonte.sh`).
+    pub script_atualizacao: String,
+    /// Caminho opcional de arquivo-gatilho vigiado por `corppane-atualizar.path` (systemd fora
+    /// do cgroup do `servico`, sem precisar de `sudo` no usuário do servidor).
+    pub gatilho_atualizacao: String,
     /// Transporte do feed injetado (testes); `None` = guarda R12 com TLS pinado.
     #[serde(skip)]
     pub transporte_feed: Option<TransporteFeedInjetado>,
+    /// Verificador Git injetado (testes).
+    #[serde(skip)]
+    pub verificador_fonte: Option<VerificadorFonteInjetado>,
     /// Skills que a própria instalação mantém (não são da pessoa) e por isso ficam fora da
     /// sincronia de skills pessoais entre o servidor e o PC. Padrão: nenhuma.
     pub skills_gerenciadas: Vec<String>,
@@ -221,14 +296,37 @@ impl Default for ConfigC8Instalacao {
             chave_primaria: String::new(),
             chave_rotacao: String::new(),
             intervalo_apos_falha_s: 30,
+            repo_dir: String::new(),
+            repo_remoto: "origin".to_owned(),
+            repo_branch: "main".to_owned(),
+            script_atualizacao: String::new(),
+            gatilho_atualizacao: String::new(),
             transporte_feed: None,
+            verificador_fonte: None,
             skills_gerenciadas: Vec::new(),
         }
     }
 }
 
+fn validar_caminho_config(nome: &str, v: &str) -> Result<(), String> {
+    let t = v.trim();
+    if t.is_empty() {
+        return Ok(());
+    }
+    if t.len() > 512 || t.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(format!("{nome}: caminho inválido"));
+    }
+    if Path::new(t)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("{nome}: não pode conter '..'"));
+    }
+    Ok(())
+}
+
 impl ConfigC8Instalacao {
-    /// Conferência na subida: modo e canal no catálogo; feed e chaves, se preenchidos, na forma.
+    /// Conferência na subida: modo e canal no catálogo; feed, chaves e campos de fonte na forma.
     pub fn conferir(&self) -> Result<(), String> {
         if !matches!(self.modo.as_str(), "sozinho" | "base" | "no") {
             return Err("modo: use sozinho, base ou no".to_owned());
@@ -266,6 +364,30 @@ impl ConfigC8Instalacao {
         if !self.chave_primaria.trim().is_empty() && !self.chave_rotacao.trim().is_empty() {
             chaves_pinadas(self).map_err(|e| format!("chaves: {}", e.mensagem))?;
         }
+        validar_caminho_config("repo_dir", &self.repo_dir)?;
+        validar_caminho_config("script_atualizacao", &self.script_atualizacao)?;
+        validar_caminho_config("gatilho_atualizacao", &self.gatilho_atualizacao)?;
+        let rem = self.repo_remoto.trim();
+        if rem.is_empty()
+            || rem.len() > 256
+            || rem.starts_with('-')
+            || rem
+                .bytes()
+                .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'\'' | b'"' | b';' | b'|' | b'&'))
+        {
+            return Err("repo_remoto: remoto ou URL Git inválido".to_owned());
+        }
+        let br = self.repo_branch.trim();
+        if br.is_empty()
+            || br.len() > 128
+            || br.starts_with('-')
+            || br.contains("..")
+            || !br
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+        {
+            return Err("repo_branch: nome de branch inválido".to_owned());
+        }
         Ok(())
     }
 
@@ -286,6 +408,34 @@ impl ConfigC8Instalacao {
             f.push("chave_rotacao");
         }
         f
+    }
+
+    fn repo_dir_efetivo(&self) -> Option<PathBuf> {
+        let raw = if !self.repo_dir.trim().is_empty() {
+            self.repo_dir.trim().to_owned()
+        } else {
+            std::env::var("CORPPANE_REPO_DIR").ok()?
+        };
+        let t = raw.trim();
+        if t.is_empty() || validar_caminho_config("repo_dir", t).is_err() {
+            return None;
+        }
+        let p = PathBuf::from(t);
+        if self.verificador_fonte.is_some() || p.join(".git").exists() {
+            Some(p)
+        } else {
+            None
+        }
+    }
+
+    fn modo_verificacao(&self) -> ModoVerificacao {
+        if self.faltando().is_empty() {
+            ModoVerificacao::FeedAssinado
+        } else if self.repo_dir_efetivo().is_some() || self.verificador_fonte.is_some() {
+            ModoVerificacao::CodigoFonte
+        } else {
+            ModoVerificacao::NaoConfigurada
+        }
     }
 }
 
@@ -718,7 +868,11 @@ async fn atualizacoes_impl(srv: &Srv, ident: &Identidade) -> Result<Response, Er
         )) => {
             let seq_atual = *seq_atual;
             let disponivel = match (versao_disponivel, *seq_disponivel) {
-                (Some(v), Some(s)) if s > seq_atual && s > VERSAO_SEQ_BINARIO => {
+                (Some(v), Some(s))
+                    if s > seq_atual
+                        && s > VERSAO_SEQ_BINARIO
+                        && !versao_disponivel_ja_no_ar(v) =>
+                {
                     let sinais = serde_json::to_value(detectar_sinais_m73(notas))
                         .unwrap_or_else(|_| json!([]));
                     json!({
@@ -839,7 +993,7 @@ async fn atualizacoes_impl(srv: &Srv, ident: &Identidade) -> Result<Response, Er
     .fetch_all(pool)
     .await
     .map_err(|e| erro_sqlx("ler atualizacao_historico", e))?;
-    let trocas: Vec<Value> = trocas
+    let mut trocas: Vec<Value> = trocas
         .into_iter()
         .map(|(id, modo, origem, alvo, estado, iniciada, concluida)| {
             json!({
@@ -853,6 +1007,41 @@ async fn atualizacoes_impl(srv: &Srv, ident: &Identidade) -> Result<Response, Er
             })
         })
         .collect();
+    for item in ler_historico_fonte(srv).await {
+        trocas.push(json!({
+            "id": item.id,
+            "modo": item.modo,
+            "versao_origem": item.versao_origem,
+            "versao_alvo": item.versao_alvo,
+            "estado": item.estado,
+            "iniciada_em": item.iniciada_em,
+            "concluida_em": item.concluida_em,
+        }));
+    }
+    trocas.sort_by(|a, b| {
+        let ta = a["iniciada_em"].as_i64().unwrap_or(0);
+        let tb = b["iniciada_em"].as_i64().unwrap_or(0);
+        tb.cmp(&ta)
+    });
+    trocas.truncate(10);
+
+    let modo_verif = cfg.modo_verificacao();
+    let aplicador_pronto = localizar_gatilho_atualizacao(cfg).is_some()
+        || localizar_script_atualizacao(cfg).is_some();
+    let fonte_info = if modo_verif == ModoVerificacao::CodigoFonte {
+        json!({
+            "repo_dir": cfg
+                .repo_dir_efetivo()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            "remoto": cfg.repo_remoto.trim(),
+            "branch": cfg.repo_branch.trim(),
+            "gatilho_ativo": localizar_gatilho_atualizacao(cfg).is_some(),
+            "script_ativo": localizar_script_atualizacao(cfg).is_some(),
+        })
+    } else {
+        Value::Null
+    };
 
     let mut corpo = json!({
         "ok": true,
@@ -860,7 +1049,10 @@ async fn atualizacoes_impl(srv: &Srv, ident: &Identidade) -> Result<Response, Er
         "versao_binario": VERSAO_BINARIO,
         "build_sha": BUILD_SHA,
         "versao_seq_binario": VERSAO_SEQ_BINARIO,
-        "verificacao_configurada": cfg.faltando().is_empty(),
+        "verificacao_configurada": modo_verif != ModoVerificacao::NaoConfigurada,
+        "modo_atualizacao": modo_verif.como_str(),
+        "aplicador_pronto": aplicador_pronto,
+        "fonte_configurada": fonte_info,
         "disponivel": disponivel,
         "quarentena": quarentena,
         "componentes_drenando": componentes,
@@ -927,29 +1119,44 @@ async fn verificar_impl(
     let _: CorpoVerificar = json_corpo(corpo)?;
     let chave = exigir_chave_idempotencia(cab)?;
     let cfg = &srv.cfg.cadernos.c8_instalacao;
-    // Sem feed e chaves, nada vai à rede (e nada se grava).
-    let faltando = cfg.faltando();
-    if !faltando.is_empty() {
-        return Err(ErroApi::novo(
-            503,
-            "atualizacao.nao_configurada",
-            "A verificação de atualizações ainda não foi configurada nesta instalação.",
-            false,
-        )
-        .com_detalhes(json!({ "faltando": faltando })));
-    }
-    let chaves = chaves_pinadas(cfg).map_err(erro_p11)?;
     let resumo = util::sha256_hex(corpo);
-    com_idempotencia(
-        srv,
-        &ator.pessoa,
-        "POST",
-        ROTA_VERIFICAR,
-        &chave,
-        &resumo,
-        || verificar_efeito(srv, &ator, chaves),
-    )
-    .await
+    match cfg.modo_verificacao() {
+        ModoVerificacao::NaoConfigurada => {
+            let faltando = cfg.faltando();
+            Err(ErroApi::novo(
+                503,
+                "atualizacao.nao_configurada",
+                "A verificação de atualizações ainda não foi configurada nesta instalação.",
+                false,
+            )
+            .com_detalhes(json!({ "faltando": faltando })))
+        }
+        ModoVerificacao::FeedAssinado => {
+            let chaves = chaves_pinadas(cfg).map_err(erro_p11)?;
+            com_idempotencia(
+                srv,
+                &ator.pessoa,
+                "POST",
+                ROTA_VERIFICAR,
+                &chave,
+                &resumo,
+                || verificar_efeito(srv, &ator, chaves),
+            )
+            .await
+        }
+        ModoVerificacao::CodigoFonte => {
+            com_idempotencia(
+                srv,
+                &ator.pessoa,
+                "POST",
+                ROTA_VERIFICAR,
+                &chave,
+                &resumo,
+                || verificar_fonte_efeito(srv, &ator),
+            )
+            .await
+        }
+    }
 }
 
 /// Cota de verificações por instalação (chave: a pasta de dados): as buscas que terminaram na
@@ -1453,7 +1660,323 @@ async fn verificar_efeito(
     }
 }
 
+// ------------------------------------------------------------ Modo código-fonte (Git local, sem GitHub pago)
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RegistroTrocaFonte {
+    id: String,
+    modo: String,
+    versao_origem: String,
+    versao_alvo: String,
+    estado: String,
+    iniciada_em: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    concluida_em: Option<i64>,
+}
+
+fn shas_batem(a: &str, b: &str) -> bool {
+    let la = a.trim().to_ascii_lowercase();
+    let lb = b.trim().to_ascii_lowercase();
+    if la.len() < 7 || lb.len() < 7 {
+        return false;
+    }
+    la.starts_with(&lb) || lb.starts_with(&la)
+}
+
+fn versao_disponivel_ja_no_ar(versao_disp: &str) -> bool {
+    let Some((_, sufixo)) = versao_disp.split_once('+') else {
+        return false;
+    };
+    BUILD_SHA != "dev" && shas_batem(BUILD_SHA, sufixo)
+}
+
+fn url_feed_compat_de_remoto(url_opt: Option<&str>) -> String {
+    if let Some(u) = url_opt.map(str::trim)
+        && u.starts_with("https://")
+        && !u.contains('@')
+        && u.len() <= 512
+        && !u.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    {
+        return u.to_owned();
+    }
+    URL_FEED_FONTE_PADRAO.to_owned()
+}
+
+fn limpar_sha_curto(raw: &str) -> Option<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(s.chars().take(12).collect())
+    } else {
+        None
+    }
+}
+
+async fn rodar_git(repo_dir: &Path, args: &[&str]) -> Result<String, Recusa> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(repo_dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(PRAZO_GIT_S), cmd.output())
+        .await
+        .map_err(|_| Recusa::nova(502, "atualizacao.fonte_indisponivel: tempo esgotado no git"))?
+        .map_err(|e| Recusa::nova(502, format!("atualizacao.fonte_indisponivel: {e}")))?;
+    if !out.status.success() {
+        return Err(Recusa::nova(
+            502,
+            "atualizacao.fonte_indisponivel: git retornou erro",
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+struct VerificadorFonteReal;
+
+impl VerificadorFonteGit for VerificadorFonteReal {
+    fn verificar<'a>(
+        &'a self,
+        repo_dir: &'a Path,
+        remoto: &'a str,
+        branch: &'a str,
+    ) -> FutFonte<'a> {
+        Box::pin(async move {
+            rodar_git(repo_dir, &["fetch", "--quiet", "--", remoto, branch]).await?;
+            let local_raw = rodar_git(repo_dir, &["rev-parse", "--short", "HEAD"]).await?;
+            let rem_raw = rodar_git(repo_dir, &["rev-parse", "--short", "FETCH_HEAD"]).await?;
+            let sha_local = limpar_sha_curto(&local_raw)
+                .ok_or_else(|| Recusa::nova(502, "atualizacao.fonte_indisponivel: HEAD inválido"))?;
+            let sha_remoto = limpar_sha_curto(&rem_raw).ok_or_else(|| {
+                Recusa::nova(502, "atualizacao.fonte_indisponivel: FETCH_HEAD inválido")
+            })?;
+            let count_raw = rodar_git(repo_dir, &["rev-list", "--count", "HEAD..FETCH_HEAD"])
+                .await
+                .unwrap_or_default();
+            let commits_a_frente = count_raw.trim().parse::<usize>().unwrap_or(0);
+            let notas = rodar_git(
+                repo_dir,
+                &["log", "--format=%h %s", "-n", "20", "HEAD..FETCH_HEAD"],
+            )
+            .await
+            .unwrap_or_default();
+            let url_remoto = if remoto.starts_with("https://") {
+                Some(remoto.to_owned())
+            } else {
+                rodar_git(repo_dir, &["remote", "get-url", remoto])
+                    .await
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+            };
+            Ok(RespostaFonte {
+                sha_local,
+                sha_remoto,
+                url_remoto,
+                notas,
+                commits_a_frente,
+            })
+        })
+    }
+}
+
+static VERIFICADOR_FONTE_PADRAO: LazyLock<Arc<dyn VerificadorFonteGit>> =
+    LazyLock::new(|| Arc::new(VerificadorFonteReal));
+
+async fn ler_historico_fonte(srv: &Srv) -> Vec<RegistroTrocaFonte> {
+    let Ok(Some(bruto)) = ler_empresa_config(srv, CHAVE_HIST_FONTE).await else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<RegistroTrocaFonte>>(&bruto).unwrap_or_default()
+}
+
+async fn gravar_historico_fonte(srv: &Srv, novo: RegistroTrocaFonte) {
+    let pool = srv.banco.pool_nucleo();
+    let Ok(mut tx) = pool.begin().await else {
+        return;
+    };
+    let mut lista = ler_historico_fonte(srv).await;
+    lista.insert(0, novo);
+    lista.truncate(10);
+    if let Ok(json_str) = serde_json::to_string(&lista)
+        && gravar_empresa_config_tx(&mut tx, CHAVE_HIST_FONTE, &json_str)
+            .await
+            .is_ok()
+    {
+        let _ = tx.commit().await;
+    }
+}
+
+async fn verificar_fonte_efeito(srv: &Srv, ator: &Ator) -> Result<Response, ErroApi> {
+    let agora = util::agora_unix();
+    let cfg = srv.cfg.cadernos.c8_instalacao.clone();
+    let pasta = srv.cfg.pasta_dados.as_path();
+    reservar_vaga(pasta, agora, cfg.intervalo_apos_falha_s)?;
+    let repo = RepositorioAtualizacaoP11::novo(
+        srv.banco.pool_nucleo().clone(),
+        srv.banco.pool_eventos().clone(),
+    );
+
+    let repo_dir = cfg
+        .repo_dir_efetivo()
+        .unwrap_or_else(|| PathBuf::from("."));
+    let verificador: Arc<dyn VerificadorFonteGit> = match &cfg.verificador_fonte {
+        Some(v) => Arc::clone(&v.0),
+        None => Arc::clone(&VERIFICADOR_FONTE_PADRAO),
+    };
+    let resp = match verificador
+        .verificar(&repo_dir, cfg.repo_remoto.trim(), cfg.repo_branch.trim())
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            devolver_vaga(pasta, agora);
+            auditar(&repo, ator, "", "erro", "atualizacao.fonte_indisponivel", agora).await;
+            return Err(ErroApi::novo(
+                502,
+                "atualizacao.fonte_indisponivel",
+                "Não foi possível consultar o repositório Git configurado agora.",
+                true,
+            ));
+        }
+    };
+
+    let sha_rem = limpar_sha_curto(&resp.sha_remoto).ok_or_else(|| {
+        devolver_vaga(pasta, agora);
+        ErroApi::novo(
+            502,
+            "atualizacao.fonte_indisponivel",
+            "O repositório Git devolveu um hash de commit inválido.",
+            true,
+        )
+    })?;
+    let ha_novidade = if BUILD_SHA != "dev" {
+        !shas_batem(BUILD_SHA, &sha_rem)
+    } else {
+        resp.commits_a_frente > 0 || !shas_batem(&resp.sha_local, &sha_rem)
+    };
+
+    let canal = cfg.canal_atualizacao();
+    let feed_compat = url_feed_compat_de_remoto(resp.url_remoto.as_deref());
+    let pool = srv.banco.pool_nucleo();
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| erro_sqlx("abrir tx verificar fonte", e))?;
+    sqlx::query(
+        "INSERT INTO atualizacao_estado (
+            id, canal, feed_url, versao_atual, versao_seq_atual, maior_versao_seq_vista,
+            rollback_disponivel, estado_ciclo, atualizado_em, etag
+         ) VALUES (1, ?1, ?2, ?3, ?4, ?4, 0, 'estavel', ?5, ?6)
+         ON CONFLICT(id) DO NOTHING",
+    )
+    .bind(canal.como_str())
+    .bind(&feed_compat)
+    .bind(VERSAO_BINARIO)
+    .bind(VERSAO_SEQ_BINARIO)
+    .bind(agora)
+    .bind(format!("v{VERSAO_SEQ_BINARIO}-{agora}"))
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| erro_sqlx("inicializar atualizacao_estado fonte", e))?;
+
+    let (seq_atual, maior_seq): (i64, i64) = sqlx::query_as(
+        "SELECT versao_seq_atual, maior_versao_seq_vista FROM atualizacao_estado WHERE id = 1",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| erro_sqlx("ler seq atualizacao_estado fonte", e))?;
+
+    if !ha_novidade {
+        sqlx::query(
+            "UPDATE atualizacao_estado \
+                SET versao_disponivel = NULL, versao_seq_disponivel = NULL, \
+                    changelog_disponivel_sanitizado = '', ultima_verificacao_em = ?1, \
+                    atualizado_em = ?1 \
+              WHERE id = 1",
+        )
+        .bind(agora)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| erro_sqlx("limpar disponivel fonte", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| erro_sqlx("commit verificar fonte", e))?;
+        auditar(&repo, ator, &sha_rem, "ok", "sem_novidade_fonte", agora).await;
+        return Ok(ok_json(json!({
+            "ok": true,
+            "modo": "fonte",
+            "ha_atualizacao": false,
+            "disponivel": Value::Null,
+            "verificado_em": agora,
+        })));
+    }
+
+    let alvo_versao = format!("{VERSAO_BINARIO}+{sha_rem}");
+    let alvo_seq = seq_atual.max(VERSAO_SEQ_BINARIO).max(maior_seq) + 1;
+    let notas_cru = if resp.notas.trim().is_empty() {
+        format!("Commit {sha_rem} pronto em {}/{}", cfg.repo_remoto.trim(), cfg.repo_branch.trim())
+    } else {
+        resp.notas
+    };
+    let notas = nucleo_redesenho::atualizacao_p11::manifesto::sanitizar_notas_resumo(&notas_cru);
+
+    sqlx::query(
+        "UPDATE atualizacao_estado \
+            SET feed_url = ?1, versao_disponivel = ?2, versao_seq_disponivel = ?3, \
+                changelog_disponivel_sanitizado = ?4, ultima_verificacao_em = ?5, \
+                atualizado_em = ?5 \
+          WHERE id = 1",
+    )
+    .bind(&feed_compat)
+    .bind(&alvo_versao)
+    .bind(alvo_seq)
+    .bind(&notas)
+    .bind(agora)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| erro_sqlx("gravar disponivel fonte", e))?;
+    tx.commit()
+        .await
+        .map_err(|e| erro_sqlx("commit disponivel fonte", e))?;
+
+    auditar(&repo, ator, &alvo_versao, "ok", "ha_atualizacao_fonte", agora).await;
+    Ok(ok_json(json!({
+        "ok": true,
+        "modo": "fonte",
+        "ha_atualizacao": true,
+        "disponivel": {
+            "versao": alvo_versao,
+            "versao_seq": alvo_seq,
+            "canal": canal.como_str(),
+            "notas": notas,
+            "commits_a_frente": resp.commits_a_frente,
+        },
+        "verificado_em": agora,
+    })))
+}
+
 // ------------------------------------------------------------ POST /config/atualizacoes/aplicar
+
+static APLICACOES_EM_CURSO: LazyLock<Mutex<HashMap<PathBuf, i64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn tentar_travar_aplicacao(pasta: &Path, agora: i64) -> bool {
+    let mut mapa = travar(&APLICACOES_EM_CURSO);
+    if let Some(&ts) = mapa.get(pasta)
+        && agora.saturating_sub(ts) < TTL_TRAVA_APLICACAO_S
+    {
+        return false;
+    }
+    mapa.insert(pasta.to_path_buf(), agora);
+    true
+}
+
+fn liberar_trava_aplicacao(pasta: &Path) {
+    let mut mapa = travar(&APLICACOES_EM_CURSO);
+    mapa.remove(pasta);
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1474,7 +1997,28 @@ async fn aplicar(
     }
 }
 
-fn localizar_script_atualizacao() -> Option<PathBuf> {
+fn localizar_gatilho_atualizacao(cfg: &ConfigC8Instalacao) -> Option<PathBuf> {
+    let raw = if !cfg.gatilho_atualizacao.trim().is_empty() {
+        cfg.gatilho_atualizacao.trim().to_owned()
+    } else {
+        std::env::var("CORPPANE_ATUALIZAR_GATILHO").ok()?
+    };
+    let t = raw.trim();
+    if t.is_empty() || validar_caminho_config("gatilho_atualizacao", t).is_err() {
+        return None;
+    }
+    let p = PathBuf::from(t);
+    let pai = p.parent()?;
+    if pai.is_dir() { Some(p) } else { None }
+}
+
+fn localizar_script_atualizacao(cfg: &ConfigC8Instalacao) -> Option<PathBuf> {
+    if !cfg.script_atualizacao.trim().is_empty() {
+        let p = PathBuf::from(cfg.script_atualizacao.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     if let Ok(custom) = std::env::var("CORPPANE_ATUALIZAR_SCRIPT") {
         let p = PathBuf::from(custom.trim());
         if p.is_file() {
@@ -1484,6 +2028,12 @@ fn localizar_script_atualizacao() -> Option<PathBuf> {
     let padrao = PathBuf::from("/opt/corppane/scripts/atualizar.sh");
     if padrao.is_file() {
         return Some(padrao);
+    }
+    if let Some(repo) = cfg.repo_dir_efetivo() {
+        let da_fonte = repo.join("scripts").join("atualizar-da-fonte.sh");
+        if da_fonte.is_file() {
+            return Some(da_fonte);
+        }
     }
     None
 }
@@ -1512,6 +2062,7 @@ async fn aplicar_impl(
     let pessoa_ator = ator.pessoa.clone();
     com_idempotencia(srv, &pessoa_ator, "POST", ROTA_APLICAR, &chave, &resumo, || async move {
         let pool = srv.banco.pool_nucleo();
+        let cfg = &srv.cfg.cadernos.c8_instalacao;
         let linha = ler_estado(pool).await?;
         let (versao_atual, seq_atual, disponivel, seq_disp) = match linha {
             Some((_, v_at, s_at, _, _, _, v_disp, s_disp, _, _, _, _, _)) => {
@@ -1532,7 +2083,10 @@ async fn aplicar_impl(
                 false,
             ));
         };
-        if alvo_seq <= seq_atual || alvo_seq <= VERSAO_SEQ_BINARIO {
+        if alvo_seq <= seq_atual
+            || alvo_seq <= VERSAO_SEQ_BINARIO
+            || versao_disponivel_ja_no_ar(&alvo_versao)
+        {
             return Err(ErroApi::novo(
                 409,
                 "atualizacao.sem_novidade",
@@ -1558,19 +2112,124 @@ async fn aplicar_impl(
         );
         auditar(&repo, &ator, &alvo_versao, "ok", "aplicar_solicitado", agora).await;
 
-        if let Some(script) = localizar_script_atualizacao() {
-            let spawn = tokio::process::Command::new(&script)
-                .arg("--versao")
-                .arg(&alvo_versao)
+        let versao_origem_exib = if BUILD_SHA != "dev" {
+            format!("{versao_atual}+{BUILD_SHA}")
+        } else {
+            versao_atual.clone()
+        };
+
+        if let Some(gatilho) = localizar_gatilho_atualizacao(cfg) {
+            if !tentar_travar_aplicacao(&srv.cfg.pasta_dados, agora) {
+                return Err(ErroApi::novo(
+                    409,
+                    "atualizacao.em_curso",
+                    "Já existe uma atualização em andamento neste servidor.",
+                    true,
+                ));
+            }
+            let payload = json!({
+                "versao_alvo": alvo_versao,
+                "versao_origem": versao_origem_exib,
+                "repo_dir": cfg.repo_dir_efetivo().map(|p| p.display().to_string()).unwrap_or_default(),
+                "remoto": cfg.repo_remoto.trim(),
+                "branch": cfg.repo_branch.trim(),
+                "solicitado_por": ator.pessoa,
+                "solicitado_em": agora,
+            });
+            let tmp = gatilho.with_extension("tmp");
+            let gravar = std::fs::write(&tmp, payload.to_string().as_bytes())
+                .and_then(|()| std::fs::rename(&tmp, &gatilho));
+            if let Err(e) = gravar {
+                let _ = std::fs::remove_file(&tmp);
+                liberar_trava_aplicacao(&srv.cfg.pasta_dados);
+                return Err(ErroApi::interno(&format!(
+                    "c8 gravar gatilho de atualização: {e}"
+                )));
+            }
+            gravar_historico_fonte(
+                srv,
+                RegistroTrocaFonte {
+                    id: format!("fonte-{agora}"),
+                    modo: "atualizar".to_owned(),
+                    versao_origem: versao_origem_exib,
+                    versao_alvo: alvo_versao.clone(),
+                    estado: "iniciada".to_owned(),
+                    iniciada_em: agora,
+                    concluida_em: None,
+                },
+            )
+            .await;
+            return Ok((
+                StatusCode::ACCEPTED,
+                axum::Json(json!({
+                    "ok": true,
+                    "iniciada": true,
+                    "modo": "gatilho_systemd",
+                    "versao_atual": versao_atual,
+                    "versao_alvo": alvo_versao,
+                    "detalhe": "Atualização disparada em segundo plano pelo serviço dedicado do sistema (com backup e rollback automático).",
+                })),
+            )
+                .into_response());
+        }
+
+        if let Some(script) = localizar_script_atualizacao(cfg) {
+            if !tentar_travar_aplicacao(&srv.cfg.pasta_dados, agora) {
+                return Err(ErroApi::novo(
+                    409,
+                    "atualizacao.em_curso",
+                    "Já existe uma atualização em andamento neste servidor.",
+                    true,
+                ));
+            }
+            let eh_da_fonte = script
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "atualizar-da-fonte.sh");
+            let mut cmd = if eh_da_fonte {
+                let mut c = tokio::process::Command::new("bash");
+                c.arg(&script);
+                if let Some(rdir) = cfg.repo_dir_efetivo() {
+                    c.arg("--repo").arg(rdir);
+                }
+                c.arg("--remoto")
+                    .arg(cfg.repo_remoto.trim())
+                    .arg("--branch")
+                    .arg(cfg.repo_branch.trim())
+                    .arg("--dados")
+                    .arg(&srv.cfg.pasta_dados)
+                    .arg("--versao")
+                    .arg(&alvo_versao);
+                c
+            } else {
+                let mut c = tokio::process::Command::new(&script);
+                c.arg("--versao").arg(&alvo_versao);
+                c
+            };
+            let spawn = cmd
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn();
             if let Err(e) = spawn {
+                liberar_trava_aplicacao(&srv.cfg.pasta_dados);
                 return Err(ErroApi::interno(&format!(
                     "c8 iniciar script de atualização: {e}"
                 )));
             }
+            gravar_historico_fonte(
+                srv,
+                RegistroTrocaFonte {
+                    id: format!("fonte-{agora}"),
+                    modo: "atualizar".to_owned(),
+                    versao_origem: versao_origem_exib,
+                    versao_alvo: alvo_versao.clone(),
+                    estado: "iniciada".to_owned(),
+                    iniciada_em: agora,
+                    concluida_em: None,
+                },
+            )
+            .await;
             return Ok((
                 StatusCode::ACCEPTED,
                 axum::Json(json!({
@@ -1591,8 +2250,8 @@ async fn aplicar_impl(
             "modo": "manual",
             "versao_atual": versao_atual,
             "versao_alvo": alvo_versao,
-            "instrucao": "Execute git pull && cargo build --release e reinicie o serviço corppane-servico, ou defina CORPPANE_ATUALIZAR_SCRIPT.",
-            "detalhe": "Pedido de atualização validado e auditado; script automático não configurado neste servidor.",
+            "instrucao": "Execute bash scripts/atualizar-da-fonte.sh ou configure gatilho_atualizacao / script_atualizacao em [cadernos.c8_instalacao].",
+            "detalhe": "Pedido de atualização validado e auditado; atualizador automático não configurado neste servidor.",
         })))
     })
     .await
