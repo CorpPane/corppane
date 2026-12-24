@@ -5,7 +5,8 @@
 
 import { h, botao, limpar, icone } from '../dom.js';
 import { avisar } from '../dialogos.js';
-import { estado, emitir, logado, podeEscrever, ehSoApps, vistaVisivel } from '../estado.js';
+import { estado, emitir, ouvir, logado, podeEscrever, ehSoApps, vistaVisivel } from '../estado.js';
+import { api, resultadoDe } from '../api.js';
 import { VistaCaixa } from '../caixa.js';
 import { revelarEm, contarOcultos } from '../revelar.js';
 import { txt } from '../util.js';
@@ -80,9 +81,41 @@ export function envolverCaixa() {
   }
 }
 
+// Sonda respondida vale 10 min (os modelos de um agente não mudam a cada minuto); a que falhou, 1 min.
+const SONDA_VALE_MS = 6e5;
+const SONDA_FALHOU_MS = 6e4;
+
+/**
+ * Modelo e esforço das Opções vêm da sonda do agente, que custa uma ida à máquina. Cada `nos-lista`
+ * passa por aqui: com a mesma máquina e o mesmo agente (`v.sonda`, trocado por caixa.js quando um deles
+ * ou a conexão muda) só sonda de novo depois do prazo, e com a aba escondida espera ela voltar.
+ */
+export function sondarOpcoes(v) {
+  const s = v.sonda;
+  if (!s || !s.no || !s.ag || !v.opcoesAbertas || !logado() || document.hidden || Date.now() < (s.ate || 0)) return;
+  s.ate = Infinity; // em voo
+  api.sondar(s.no, s.ag).then(({ dados }) => {
+    s.ate = Date.now() + SONDA_VALE_MS;
+    if (v.sonda === s) preencherOpcoes(v, resultadoDe(dados).anuncio);
+  }, () => { s.ate = Date.now() + SONDA_FALHOU_MS; });
+}
+
+/** Põe nos seletores o que o agente anunciou; a escolha já feita fica, se ainda existe. */
+function preencherOpcoes(v, anuncio) {
+  const opcoes = anuncio && Array.isArray(anuncio.opcoes) ? anuncio.opcoes : [];
+  for (const [sel, cat] of [[v.selModelo, 'model'], [v.selEsforco, 'thought_level']]) {
+    const o = opcoes.find((x) => x && x.categoria === cat && Array.isArray(x.valores));
+    const valores = o ? o.valores : [];
+    const antes = sel.value;
+    limpar(sel, h('option', { value: '' }, 'Padrão do agente'), valores.map((x) => h('option', { value: x.valor }, txt(x.nome) || x.valor)));
+    sel.value = valores.some((x) => x.valor === antes) ? antes : '';
+  }
+}
+
 export function ligar(v) {
   envolverCaixa();
   if (v.n3a) return;
+  ouvir('tela-visivel', () => sondarOpcoes(v));
   garantirCss();
   ligarSimbolos(estado.sessoes);
   v.n3a = { preparar, enviado };

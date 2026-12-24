@@ -47,6 +47,7 @@ export class VistaCaixa {
     this.equipesExpandidas = new Set();
     this.estadoNo = null;
     this.noCarregado = null;
+    this.sonda = null; // { no, ag } das Opções; n3a-caixa.js guarda nela até quando vale
     this.intencao = new Intencao();
     this.assinatura = '';
     this.opcoesAbertas = false;
@@ -73,6 +74,7 @@ export class VistaCaixa {
       this.atualizarPonteApps();
       this.noCarregado = null;
       this.estadoNo = null;
+      this.sonda = null;
       this.cartoes.clear();
       this.equipesExpandidas.clear();
       this.erroComp('');
@@ -104,6 +106,7 @@ export class VistaCaixa {
     this.equipesExpandidas.clear();
     this.estadoNo = null;
     this.noCarregado = null;
+    this.sonda = null;
     this.intencao = new Intencao();
     this.assinatura = '';
     this.opcoesAbertas = false;
@@ -419,25 +422,14 @@ export class VistaCaixa {
         : h('option', { value: '' }, 'Sem perfil'),
     );
     if (perfis.some((p) => p.nome === ant)) this.selPerfil.value = ant;
-    this.preencherOpcoes(null);
+    // `nos-lista` chega a cada sinal das máquinas: só zera se mudou a máquina, o agente ou a conexão
     const n = this.nosAutorizados().find((x) => x.no === this.selNo.value);
-    if (this.opcoesAbertas && n && n.estado_conexao === 'conectado' && ag && logado()) {
-      const ger = estado.geracaoArea;
-      api.sondar(n.no, ag).then(({ dados }) => {
-        if (aindaValido(ger) && this.selAgente.value === ag && this.selNo.value === n.no) {
-          this.preencherOpcoes(resultadoDe(dados).anuncio);
-        }
-      }, () => {});
+    const no = n && n.estado_conexao === 'conectado' ? n.no : '';
+    if (!this.sonda || this.sonda.no !== no || this.sonda.ag !== ag) {
+      this.sonda = { no, ag };
+      for (const sel of [this.selModelo, this.selEsforco]) limpar(sel, h('option', { value: '' }, 'Padrão do agente'));
     }
-  }
-
-  preencherOpcoes(anuncio) {
-    const opcoes = anuncio && Array.isArray(anuncio.opcoes) ? anuncio.opcoes : [];
-    const op = (cat) => opcoes.find((o) => o && o.categoria === cat && Array.isArray(o.valores));
-    const om = op('model');
-    const oe = op('thought_level');
-    limpar(this.selModelo, h('option', { value: '' }, 'Padrão do agente'), om ? om.valores.map((v) => h('option', { value: v.valor }, txt(v.nome) || v.valor)) : []);
-    limpar(this.selEsforco, h('option', { value: '' }, 'Padrão do agente'), oe ? oe.valores.map((v) => h('option', { value: v.valor }, txt(v.nome) || v.valor)) : []);
+    if (this.opcoesAbertas) this.n3aFaz((m) => m.sondarOpcoes(this));
   }
 
   erroComp(msg) {

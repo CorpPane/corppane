@@ -206,7 +206,10 @@ export function montarPainelServidores(el, deps = {}) {
     desenhar();
     try {
       if (ehNo) {
-        await (deps.apiNos || api).sondar(id);
+        // A rota sonda um agente: vai o primeiro instalado. Sem nenhum, o estado pedido ao nó já diz se ele responde.
+        const e = item.ultimo_estado || estado.nos.find((x) => x.no === id)?.ultimo_estado;
+        const ag = (e?.agentes || []).find((a) => a && a.instalado);
+        await (ag ? (deps.apiNos || api).sondar(id, ag.agente, true) : (deps.apiNos || api).noEstado(id));
       } else {
         const { dados } = await apiSrv.sondar(id, { forcar: true });
         item.cache_hit = !!dados.cache_hit;

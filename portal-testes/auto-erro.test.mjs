@@ -457,6 +457,7 @@ describe('auto-erro · despacho automático de agente para erros do CorpPane', (
 
       // Ao abrir Opções explicitamente, dispara sondar 1 vez
       vc.btOpcoes.dispatch('click');
+      await vc.n3aP; // a sonda mora no módulo sob demanda da Caixa (n3a-caixa.js)
       await new Promise((r) => setTimeout(r, 20));
       assert.equal(sondas.length, 1, 'ao abrir Opções, dispara sondar sob demanda');
       assert.match(sondas[0].url, /\/api\/v1\/nos\/no-0G0bCwSIUt2PVpQk\/sondar$/);
