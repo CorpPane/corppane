@@ -411,13 +411,17 @@ export class VistaPorTi {
     const barraAbas = h('div.sub-abas', { role: 'tablist', 'aria-label': 'Sub-vistas de Por ti' },
       SUBVISTAS_PORTI.map(([id, rot]) => {
         const cont = h('span.sub-cont', '0');
-        const b = h('button.sub-aba', {
-          type: 'button',
+        const b = h('a.sub-aba', {
+          href: id === 'tudo' ? '/por-ti' : `/por-ti/${id}`,
           role: 'tab',
           'aria-selected': id === this.subvista ? 'true' : 'false',
           'data-subvista': id,
         }, rot, ' ', cont);
-        b.addEventListener('click', () => this.definirSubvista(id));
+        b.addEventListener('click', (e) => {
+          if (e && (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey)) return;
+          if (e) e.preventDefault();
+          this.definirSubvista(id);
+        });
         this.abas.set(id, { bt: b, cont });
         return b;
       }),

@@ -374,13 +374,17 @@ export class VistaConfig {
 
     const nav = h('nav.cfg-nav', { role: 'tablist', 'aria-label': 'Seções de Configurações' },
       SECOES_CONFIG.map(([id, rot]) => {
-        const b = h('button.cfg-aba', {
-          type: 'button',
+        const b = h('a.cfg-aba', {
+          href: `/config/${id}`,
           role: 'tab',
           'aria-selected': id === this.secao ? 'true' : 'false',
           'data-config': id,
         }, rot);
-        b.addEventListener('click', () => this.definirSecao(id, true));
+        b.addEventListener('click', (e) => {
+          if (e && (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey)) return;
+          if (e) e.preventDefault();
+          this.definirSecao(id, true);
+        });
         this.abas.set(id, b);
         return b;
       }),
