@@ -2843,6 +2843,12 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
     assert.match(pApp, /Audite permissões/i);
     const pPlug = promptRevisaoBiblioteca({ id: 'tema', nome: 'Tema', tipo: 'plugin', repositorio: 'https://github.com/CorpPane/plugin-tema', permissoes: ['tema'] });
     assert.match(pPlug, /Plugin de núcleo/);
+    const pSkill = promptRevisaoBiblioteca({ id: 'sk-backup', nome: 'Backup PG', tipo: 'skill', selo: 'verificado', autor: { login: 'devcom' }, repositorio: 'https://github.com/devcom/skill-backup', permissoes: ['leitura:infra'] });
+    assert.match(pSkill, /Skill/);
+    assert.match(pSkill, /@devcom/);
+    assert.match(pSkill, /verificado/);
+    const pTpl = promptRevisaoBiblioteca({ id: 'tpl-saas', nome: 'Time SaaS', tipo: 'template', repositorio: 'https://github.com/devcom/tpl-saas', permissoes: [] });
+    assert.match(pTpl, /Template/);
 
     const conexoesFonte = readFileSync(js('lazy/n4t-conexoes.js'), 'utf8');
     for (const trecho of ['lastpass', 'bitwarden', 'buscar-chave', 'adicionar-chave', 'testar-cofre']) {
