@@ -959,7 +959,7 @@ test('todas as 25 ações ACOES_CHROME, tabGroups roxo, overlay em print, cookie
   // 1. estado
   const rEstado = await rodar('estado');
   assert.equal(rEstado.ok, true);
-  assert.equal(rEstado.dados.versao, '0.5.1');
+  assert.equal(rEstado.dados.versao, '0.5.3');
   assert.equal(rEstado.dados.muse_aprovacao, 'perguntar');
   assert.deepEqual(rEstado.dados.allowlist_transfer, []);
 
@@ -1085,7 +1085,7 @@ test('todas as 25 ações ACOES_CHROME, tabGroups roxo, overlay em print, cookie
   const rMuseAbrir = await rodar('muse', { operacao: 'abrir' });
   assert.equal(rMuseAbrir.ok, true);
   assert.equal(rMuseAbrir.dados.url, 'https://muse.ai/');
-  assert.equal(ACOES_CHROME.length, 25);
+  assert.equal(ACOES_CHROME.length, 26);
 });
 
 test('Achado 7 (regressão): cookies e baixar respeitam dominios_bloqueados e isolamento do modo grupo', async (t) => {
@@ -2406,6 +2406,78 @@ test('Resiliência de conexão MV3: timeout local do fetch, watchdog de poll tra
     await new Promise((r) => setTimeout(r, 10));
   }
   assert.equal(chamadasPoll, 2, 'nova geração deve efetivamente reconectar ao servidor');
+
+  // 2b. Comando travado sofre timeout duro na extensão, responde erro e retoma o long-poll
+  const chromeApiCmdTo = criarMockChrome();
+  const ctrlCmdTo = criarControladorExtensao({
+    chromeApi: chromeApiCmdTo,
+    fetchImpl: fetch,
+    autoPoll: false,
+    timeoutExecucaoMs: 35,
+    timeoutExecucaoLongaMs: 35,
+  });
+  await ctrlCmdTo.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'CmdTimeout' });
+  ctrlCmdTo.executor.executarComando = () => new Promise(() => {});
+  srv.estado.filaPoll.push({ id: 99101, acao: 'muse', parametros: {}, contexto: 'Muse travado' });
+  const rCmdTo = await ctrlCmdTo.passoPoll(200);
+  assert.equal(rCmdTo.continuar, true, 'passoPoll deve continuar após timeout duro do comando');
+  const respCmdTo = srv.estado.respostasComandos.get(99101);
+  assert.ok(respCmdTo, 'servidor deve receber resposta de erro do comando que estourou timeout');
+  assert.equal(respCmdTo.ok, false);
+  assert.match(respCmdTo.erro || '', /Tempo esgotado na extensão/);
+  assert.equal((await ctrlCmdTo.armazenamento.lerEstadoSessao()).atividade, null);
+
+  // 2c. Watchdog garantirPollVivo destrava comando preso acima de limiarComandoTravadoMs
+  let pollsCmdPreso = 0;
+  const fetchCmdPreso = (url, init = {}) => {
+    if (String(url).endsWith('/poll')) {
+      pollsCmdPreso++;
+      if (pollsCmdPreso === 1) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              comandos: [{ id: 99102, acao: 'muse', parametros: {}, contexto: 'Comando preso no watchdog' }],
+              substituido: false,
+              versao_disponivel: '0.5.3',
+              atualizar: false,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ comandos: [], substituido: true, versao_disponivel: '0.5.3', atualizar: false }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    }
+    return fetch(url, init);
+  };
+  const chromeApiCmdWd = criarMockChrome();
+  const ctrlCmdWd = criarControladorExtensao({
+    chromeApi: chromeApiCmdWd,
+    fetchImpl: fetchCmdPreso,
+    autoPoll: false,
+    timeoutExecucaoMs: 5_000,
+    timeoutExecucaoLongaMs: 5_000,
+    limiarComandoTravadoMs: 35,
+  });
+  t.after(() => ctrlCmdWd.interromperPoll());
+  await ctrlCmdWd.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'CmdWatchdog' });
+  ctrlCmdWd.executor.executarComando = () => new Promise(() => {});
+  const promCmdPreso = ctrlCmdWd.iniciarLoopPoll(200);
+  const gerCmdPreso = ctrlCmdWd.geracaoPoll();
+  await new Promise((r) => setTimeout(r, 70));
+  const destravouCmd = await ctrlCmdWd.garantirPollVivo(200);
+  assert.equal(destravouCmd, true, 'garantirPollVivo deve destravar quando comando excede limiarComandoTravadoMs');
+  assert.notEqual(ctrlCmdWd.geracaoPoll(), gerCmdPreso);
+  for (let i = 0; i < 40 && pollsCmdPreso < 2; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(pollsCmdPreso, 2, 'nova geração deve reconectar após destravar comando preso');
+  ctrlCmdWd.interromperPoll();
+  void promCmdPreso;
 
   // 3. HTTP 503 (banco ocupado) e 401 HTML de proxy/gateway NÃO revogam nem apagam o token
   const chromeApiProxy = criarMockChrome();

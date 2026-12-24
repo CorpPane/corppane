@@ -33,12 +33,12 @@ function caminharExtensao(dir, saida = []) {
   return saida;
 }
 
-test('manifest.json MV3 v0.5.1: estrutura, permissões, content scripts muse.ai, ícones PNG e CSP estrita', () => {
+test('manifest.json MV3 v0.5.3: estrutura, permissões, content scripts muse.ai, ícones PNG e CSP estrita', () => {
   const bruto = readFileSync(join(DIR_EXTENSAO, 'manifest.json'), 'utf8');
   const m = JSON.parse(bruto);
 
   assert.equal(m.manifest_version, 3);
-  assert.equal(m.version, '0.5.1');
+  assert.equal(m.version, '0.5.3');
   assert.equal(m.side_panel?.default_path, 'sidepanel.html');
   assert.equal(m.background?.service_worker, 'background.js');
   assert.equal(m.background?.type, 'module');
@@ -150,13 +150,13 @@ test('varredura estática P10/P14 + C7-29.4: 0 sinks DOM, 0 eval, 0 .style, 0 UR
   }
 });
 
-test('compatibilidade 1:1 com as 25 ações ACOES_CHROME de crates/navegadores/src/chrome.rs', () => {
+test('compatibilidade 1:1 com as 26 ações ACOES_CHROME de crates/navegadores/src/chrome.rs', () => {
   const chromeRs = readFileSync(join(RAIZ_REPO, 'crates', 'navegadores', 'src', 'chrome.rs'), 'utf8');
   const m = /pub const ACOES_CHROME:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/.exec(chromeRs);
   assert.ok(m, 'Constante ACOES_CHROME não encontrada em chrome.rs');
   const acoesRust = [...m[1].matchAll(/"([a-z_]+)"/g)].map((x) => x[1]);
 
-  assert.equal(acoesRust.length, 25);
+  assert.equal(acoesRust.length, 26);
   assert.deepEqual([...ACOES_CHROME], acoesRust);
 });
 
