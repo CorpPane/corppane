@@ -228,6 +228,8 @@ const TIMEOUT_BIBLIOTECA_REMOTA_MS: u64 = 4_000;
 
 static CACHE_BIBLIOTECA_REMOTA: OnceLock<tokio::sync::RwLock<Option<(Instant, Value)>>> =
     OnceLock::new();
+static CONECTOR_TLS_BIBLIOTECA: OnceLock<crate::nucleo::estado::ConectorTlsPinado> =
+    OnceLock::new();
 
 #[derive(Deserialize, Default)]
 struct QueryBiblioteca {
@@ -237,6 +239,10 @@ struct QueryBiblioteca {
 
 fn cache_biblioteca() -> &'static tokio::sync::RwLock<Option<(Instant, Value)>> {
     CACHE_BIBLIOTECA_REMOTA.get_or_init(|| tokio::sync::RwLock::new(None))
+}
+
+fn conector_tls_biblioteca() -> &'static crate::nucleo::estado::ConectorTlsPinado {
+    CONECTOR_TLS_BIBLIOTECA.get_or_init(crate::nucleo::estado::ConectorTlsPinado::sistema)
 }
 
 fn url_biblioteca_remota() -> Option<String> {
@@ -276,7 +282,13 @@ async fn carregar_catalogo_biblioteca(forcar_atualizar: bool) -> (Value, &'stati
             accept: "application/json".to_owned(),
             user_agent: "CorpPane-Biblioteca/1.0".to_owned(),
         };
-        if let Ok(resp) = nucleo_fundacao::ssrf::buscar_http_seguro(&url, &opc).await
+        if let Ok(resp) = nucleo_fundacao::ssrf::buscar_http_seguro_com(
+            &url,
+            &opc,
+            &nucleo_fundacao::ssrf::ResolvedorSistema,
+            conector_tls_biblioteca(),
+        )
+        .await
             && resp.status == 200
             && let Ok(val) = serde_json::from_slice::<Value>(&resp.corpo)
             && val
