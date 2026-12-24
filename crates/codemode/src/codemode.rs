@@ -245,6 +245,7 @@ globalThis.orq = Object.freeze({{
     provarGit: (p) => __pedir('fiscal', 'provar_git', typeof p === 'string' ? {{ produto: p }} : (p ?? {{}})),
     provar_git: (p) => __pedir('fiscal', 'provar_git', typeof p === 'string' ? {{ produto: p }} : (p ?? {{}})),
     cobrar: (args) => __pedir('fiscal', 'cobrar', args ?? {{}}),
+    executar: (args) => __pedir('fiscal', 'executar', args ?? {{}}),
     proporAcao: (args) => __pedir('fiscal', 'propor_acao', args ?? {{}}),
     propor_acao: (args) => __pedir('fiscal', 'propor_acao', args ?? {{}}),
   }}),
@@ -1224,7 +1225,7 @@ impl ChamadorHost for PonteCodeMode {
                 }
             }
             "fiscal" => {
-                if matches!(metodo, "cobrar" | "propor_acao") {
+                if matches!(metodo, "cobrar" | "propor_acao" | "executar") {
                     self.exigir_sem_contaminacao(&format!("orq.fiscal.{metodo}"))?;
                 }
             }
@@ -1909,7 +1910,7 @@ impl PonteCodeMode {
         mut args: Map<String, Value>,
     ) -> Result<Value, Recusa> {
         let desp = self.exigir_despachante("Módulo de fiscalização de subidas indisponível.")?;
-        if matches!(metodo, "cobrar" | "propor_acao") {
+        if matches!(metodo, "cobrar" | "propor_acao" | "executar") {
             self.exigir_sem_contaminacao(&format!("orq.fiscal.{metodo}"))?;
         }
         args.insert("acao".to_owned(), Value::String(metodo.to_owned()));

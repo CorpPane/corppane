@@ -566,6 +566,19 @@ pub struct EntradaExecutarAcao {
     pub duvida_id: Option<i64>,
 }
 
+/// Entrada da higiene autônoma de fila executada pela conversa do `@fiscal-subidas`.
+/// Aceita somente `retirar`, `no_ar` e `voltar` (jamais `voltar_e_subir_lote` / deploy).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EntradaExecutarHigieneFiscal {
+    #[serde(alias = "operacao")]
+    pub tipo: TipoAcaoFiscal,
+    pub entregas: Vec<i64>,
+    #[serde(default)]
+    pub parar_conversa: Option<bool>,
+    #[serde(default)]
+    pub motivo: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultadoExecutarAcao {
     pub ok: bool,
@@ -3451,6 +3464,290 @@ impl ServicoFiscalSubidas {
             disparado,
             conversas_paradas,
             duvida_id: d.duvida_id,
+            duvida_fechada,
+            resumo,
+        })
+    }
+
+    /// Executa higiene de fila sem deploy diretamente pela conversa do `@fiscal-subidas`.
+    ///
+    /// Fronteira de segurança:
+    /// - Restrito à conversa do funcionário `@fiscal-subidas` do mesmo dono (`403` fora dela);
+    /// - Permite exclusivamente `retirar`, `no_ar` e `voltar` — recusa `voltar_e_subir_lote`
+    ///   (`403`) porque aprovar/disparar deploy continua exigindo aprovação da pessoa;
+    /// - Em entregas em `subindo`, para/confirma parada a conversa executora em modo fail-closed
+    ///   (`503`) antes de mutar qualquer linha;
+    /// - Fecha automaticamente dúvidas `fiscal-acao` abertas cujas entregas tenham sido todas
+    ///   encerradas por esta higiene.
+    pub async fn executar_higiene_fiscal(
+        &self,
+        p: &PessoaAgenda,
+        conversa_id: i64,
+        d: &EntradaExecutarHigieneFiscal,
+        agora_ms: i64,
+    ) -> Result<ResultadoExecutarAcao, Recusa> {
+        let db = self.subida.db();
+        let conv = self
+            .carregar_conv_por_id(conversa_id)
+            .await?
+            .ok_or_else(|| Recusa::nao_encontrado("Conversa não encontrada."))?;
+        if conv.email != p.email {
+            return Err(Recusa::proibido("Essa conversa pertence a outra pessoa."));
+        }
+        let func_fiscal_id: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM funcionarios WHERE slug = ? LIMIT 1")
+                .bind(SLUG_FISCAL_SUBIDAS)
+                .fetch_optional(db)
+                .await
+                .map_err(|e| {
+                    Recusa::erro_interno(format!("erro ao consultar @fiscal-subidas: {e}"))
+                })?;
+        if func_fiscal_id.is_none() || conv.funcionario_id != func_fiscal_id {
+            return Err(Recusa::proibido(
+                "A ação \"executar\" só pode ser chamada pela conversa do funcionário @fiscal-subidas.",
+            ));
+        }
+
+        if d.tipo == TipoAcaoFiscal::VoltarESubirLote {
+            return Err(Recusa::proibido(
+                "A ação \"voltar_e_subir_lote\" dispara deploy e exige aprovação da pessoa via \"propor_acao\" (nunca autônoma).",
+            ));
+        }
+        if d.entregas.is_empty() || d.entregas.len() > MAX_ENTREGAS_ACAO {
+            return Err(Recusa::entrada_invalida(format!(
+                "Informe entre 1 e {MAX_ENTREGAS_ACAO} entregas."
+            )));
+        }
+        let mut vistos = HashSet::new();
+        for &id in &d.entregas {
+            if id <= 0 {
+                return Err(Recusa::entrada_invalida("ID de entrega inválido."));
+            }
+            if !vistos.insert(id) {
+                return Err(Recusa::entrada_invalida("A mesma entrega veio duas vezes."));
+            }
+        }
+
+        let mut ordenadas = Vec::with_capacity(d.entregas.len());
+        for &id in &d.entregas {
+            ordenadas.push(self.subida.uma_entrega(&p.email, id).await?);
+        }
+
+        match d.tipo {
+            TipoAcaoFiscal::Voltar => {
+                if let Some(inv) = ordenadas.iter().find(|e| e.estado != "subindo") {
+                    return Err(Recusa::conflito(format!(
+                        "Entrega #{} está \"{}\" (só entregas em subindo podem voltar pra fila).",
+                        inv.id, inv.estado
+                    )));
+                }
+            }
+            TipoAcaoFiscal::Retirar | TipoAcaoFiscal::NoAr => {
+                if let Some(inv) = ordenadas
+                    .iter()
+                    .find(|e| !ENTREGA_ABERTA.contains(&e.estado.as_str()))
+                {
+                    return Err(Recusa::conflito(format!(
+                        "Entrega #{} já está encerrada ({}).",
+                        inv.id, inv.estado
+                    )));
+                }
+            }
+            TipoAcaoFiscal::VoltarESubirLote => unreachable!(),
+        }
+
+        let subindo_originais: Vec<&EntregaLinha> =
+            ordenadas.iter().filter(|e| e.estado == "subindo").collect();
+        let deve_parar = !subindo_originais.is_empty()
+            && (d.parar_conversa == Some(true)
+                || (d.parar_conversa != Some(false)
+                    && matches!(d.tipo, TipoAcaoFiscal::Voltar | TipoAcaoFiscal::Retirar)));
+
+        let conversas_paradas = if deve_parar {
+            self.parar_conversas_das_subindo(
+                p,
+                &subindo_originais,
+                &format!(
+                    "Higiene autônoma ({}) pelo @fiscal-subidas (#{conversa_id}).",
+                    d.tipo.as_str()
+                ),
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+
+        match d.tipo {
+            TipoAcaoFiscal::Voltar => {
+                for e in &ordenadas {
+                    self.subida
+                        .mudar_entrega_higiene_fiscal(p, e.id, AcaoMudarEntrega::Voltar, agora_ms)
+                        .await?;
+                }
+            }
+            TipoAcaoFiscal::Retirar => {
+                for e in &ordenadas {
+                    if e.estado == "subindo" {
+                        self.subida
+                            .mudar_entrega_higiene_fiscal(
+                                p,
+                                e.id,
+                                AcaoMudarEntrega::Voltar,
+                                agora_ms,
+                            )
+                            .await?;
+                    } else if e.estado == "aprovada" {
+                        self.subida
+                            .mudar_entrega_higiene_fiscal(
+                                p,
+                                e.id,
+                                AcaoMudarEntrega::Desfazer,
+                                agora_ms,
+                            )
+                            .await?;
+                    }
+                    self.subida
+                        .mudar_entrega_higiene_fiscal(
+                            p,
+                            e.id,
+                            AcaoMudarEntrega::Dispensar,
+                            agora_ms,
+                        )
+                        .await?;
+                }
+            }
+            TipoAcaoFiscal::NoAr => {
+                for e in &ordenadas {
+                    self.subida
+                        .mudar_entrega_higiene_fiscal(p, e.id, AcaoMudarEntrega::NoAr, agora_ms)
+                        .await?;
+                }
+            }
+            TipoAcaoFiscal::VoltarESubirLote => unreachable!(),
+        }
+
+        limpar_estados_watchdog_subidas(db, &d.entregas).await?;
+        self.invalidar_resumo(&p.email);
+
+        let ids_fmt = d
+            .entregas
+            .iter()
+            .map(|id| format!("#{id}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let resumo = match d.tipo {
+            TipoAcaoFiscal::Voltar => {
+                let cp = if conversas_paradas.is_empty() {
+                    String::new()
+                } else {
+                    let s = conversas_paradas
+                        .iter()
+                        .map(|c| format!("#{c}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(" Conversa(s) parada(s): {s}.")
+                };
+                format!("Entregas {ids_fmt} voltaram pra fila.{cp}")
+            }
+            TipoAcaoFiscal::Retirar => format!("Entregas {ids_fmt} retiradas da fila."),
+            TipoAcaoFiscal::NoAr => format!("Entregas {ids_fmt} marcadas como no ar."),
+            TipoAcaoFiscal::VoltarESubirLote => unreachable!(),
+        };
+
+        // Fecha dúvidas `fiscal-acao` abertas cujas entregas tocadas já foram todas encerradas.
+        let mut duvida_fechada = false;
+        if matches!(d.tipo, TipoAcaoFiscal::Retirar | TipoAcaoFiscal::NoAr) {
+            let abertas = sqlx::query(
+                "SELECT id, dados FROM duvidas \
+                 WHERE email = ? AND estado = 'aberta' AND modo = 'fiscal-acao' AND origem = ?",
+            )
+            .bind(&p.email)
+            .bind(SLUG_ROTINA_FISCAL_SUBIDAS)
+            .fetch_all(db)
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("erro ao varrer dúvidas fiscais: {e}")))?;
+
+            let tocadas: HashSet<i64> = d.entregas.iter().copied().collect();
+            for row in abertas {
+                let did: i64 = row.try_get("id").unwrap_or(0);
+                let dados_json: String = row.try_get("dados").unwrap_or_default();
+                let Some(acoes) = parse_acoes_duvida("fiscal-acao", &dados_json) else {
+                    continue;
+                };
+                let mut ids_duv = HashSet::new();
+                for ac in &acoes {
+                    for &eid in &ac.entregas {
+                        ids_duv.insert(eid);
+                    }
+                }
+                if ids_duv.is_empty() || !ids_duv.iter().any(|id| tocadas.contains(id)) {
+                    continue;
+                }
+                let mut todas_encerradas = true;
+                for &eid in &ids_duv {
+                    if let Ok(ent) = self.subida.uma_entrega(&p.email, eid).await
+                        && ENTREGA_ABERTA.contains(&ent.estado.as_str())
+                    {
+                        todas_encerradas = false;
+                        break;
+                    }
+                }
+                if todas_encerradas {
+                    let resp_txt = format!(
+                        "Higiene executada pelo @fiscal-subidas: {} ({ids_fmt})",
+                        d.tipo.as_str()
+                    );
+                    let upd = sqlx::query(
+                        "UPDATE duvidas SET estado = 'entregue', resposta = ?, resposta_via = ?, \
+                         resultado = ?, respondida_em = COALESCE(respondida_em, ?), entregue_em = ?, \
+                         mandando_em = NULL \
+                         WHERE id = ? AND email = ? AND estado = 'aberta'",
+                    )
+                    .bind(&resp_txt)
+                    .bind(p.via_efetiva())
+                    .bind(&resumo)
+                    .bind(agora_ms)
+                    .bind(agora_ms)
+                    .bind(did)
+                    .bind(&p.email)
+                    .execute(db)
+                    .await
+                    .map_err(|e| {
+                        Recusa::erro_interno(format!("erro ao fechar dúvida fiscal obsoleta: {e}"))
+                    })?;
+                    if upd.rows_affected() == 1 {
+                        duvida_fechada = true;
+                    }
+                }
+            }
+        }
+
+        let ids_csv: Vec<String> = d.entregas.iter().map(i64::to_string).collect();
+        let motivo_limpo = d
+            .motivo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" · {}", corta_utf8(s, 240)))
+            .unwrap_or_default();
+        self.anotar(
+            &p.email,
+            p.via_efetiva(),
+            "fiscal-higiene",
+            &format!("{}:{}", d.tipo.as_str(), ids_csv.join(",")),
+            &format!("{resumo} · conversa #{conversa_id}{motivo_limpo}"),
+            agora_ms,
+        )
+        .await?;
+
+        Ok(ResultadoExecutarAcao {
+            ok: true,
+            acao: d.tipo,
+            entregas: d.entregas.clone(),
+            lote: None,
+            disparado: false,
+            conversas_paradas,
+            duvida_id: None,
             duvida_fechada,
             resumo,
         })

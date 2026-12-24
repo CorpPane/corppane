@@ -734,7 +734,7 @@ export function construirMenuBotaoRail(alvo, ctx = {}) {
   // Botão de vista (Caixa, Por ti, Subir, Equipe, Agenda, Conversas, Drive & Wiki, Arquivos, etc.)
   const vista = alvo.vista;
   const nome = txt(alvo.rotulo, vista || 'Vista');
-  const rota = ctx.rotaDaVista ? ctx.rotaDaVista(vista) : '';
+  const rota = alvo.rota || (ctx.rotaDaVista ? ctx.rotaDaVista(vista) : '');
   const link = rota ? urlRota(rota) : '';
   const itens = [
     {
@@ -862,8 +862,9 @@ export function resolverEAbrirMenuCasca(alvo, pt, { abas, vistasLista, rotulosVi
     const vista = vistaEl.getAttribute('data-vista') || mobVista
       || (idBt === 'bt-lat-conversas' ? 'conversas' : idBt === 'bt-lat-arquivos' ? 'arquivos' : idBt === 'bt-nos-topo' ? 'conexoes' : idBt === 'bt-sino' ? 'porti' : '');
     if (vista && vistasLista.includes(vista)) {
-      const rotulo = rotulosVistas[vista] || vista;
-      abrirMenuAlvoCasca({ kind: 'botao', alvo: { tipo: 'vista', vista, rotulo }, rotulo: `Opções de ${rotulo}` }, ctx, pt, vistaEl);
+      const rotulo = idBt === 'bt-sino' ? 'Avisos' : (rotulosVistas[vista] || vista);
+      const rota = idBt === 'bt-sino' ? '/por-ti/avisos' : (vistaEl.getAttribute('href') || '');
+      abrirMenuAlvoCasca({ kind: 'botao', alvo: { tipo: 'vista', vista, rotulo, rota }, rotulo: `Opções de ${rotulo}` }, ctx, pt, vistaEl);
     }
   }
 }

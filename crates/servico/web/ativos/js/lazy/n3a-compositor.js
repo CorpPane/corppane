@@ -234,9 +234,11 @@ export function cofresGravaveis(lista, admin) {
 
 async function carregarCofres(sel, mapa, btCriar = null, selecionarId = '') {
   let lista = [];
+  let preferidoId = '';
   try {
     const { dados } = await chamar('/api/v1/conexoes/cofres');
     lista = cofresGravaveis(dados.cofres, souAdmin());
+    preferidoId = txt(dados && dados.cofre_preferido_id);
   } catch {
     lista = [];
   }
@@ -249,9 +251,13 @@ async function carregarCofres(sel, mapa, btCriar = null, selecionarId = '') {
     if (btCriar) btCriar.hidden = true;
     for (const c of lista) {
       mapa.set(c.id, { id: c.id, escopo: c.escopo });
-      sel.append(h('option', { value: c.id }, `${txt(c.nome, c.id)}${c.escopo === 'pessoal' ? ' (só você)' : ''}`));
+      const sufPref = preferidoId && c.id === preferidoId ? ' · Preferido' : '';
+      sel.append(h('option', { value: c.id }, `${txt(c.nome, c.id)}${c.escopo === 'pessoal' ? ' (só você)' : ''}${sufPref}`));
     }
-    if (selecionarId && mapa.has(selecionarId)) sel.value = selecionarId;
+    const alvo = selecionarId && mapa.has(selecionarId)
+      ? selecionarId
+      : (preferidoId && mapa.has(preferidoId) ? preferidoId : '');
+    if (alvo) sel.value = alvo;
   }
 }
 

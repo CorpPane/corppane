@@ -1439,11 +1439,19 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
         def_tool(
             prefixo,
             "fiscal_subidas",
-            "Fiscaliza entregas abertas: diagnosticar raio-X, provar_git (git read-only), cobrar paradas ou propor_acao estruturada.",
+            "Fiscaliza entregas abertas: diagnosticar raio-X, provar_git (git read-only), cobrar paradas, executar higiene de fila sem deploy (retirar/no_ar/voltar, só @fiscal-subidas) ou propor_acao estruturada para deploy.",
             json!({
                 "type": "object",
                 "properties": {
-                    "acao": { "type": "string", "enum": ["diagnosticar", "provar_git", "cobrar", "propor_acao"] },
+                    "acao": { "type": "string", "enum": ["diagnosticar", "provar_git", "cobrar", "executar", "propor_acao"] },
+                    "tipo": { "type": "string", "enum": ["voltar", "retirar", "no_ar"] },
+                    "entregas": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 8,
+                        "items": { "type": "integer" }
+                    },
+                    "parar_conversa": { "type": "boolean" },
                     "produto": { "type": "string", "maxLength": 60 },
                     "entrega": { "type": "integer" },
                     "lote": { "type": "integer" },
@@ -4058,7 +4066,7 @@ impl ServidorMcp {
                 validar_acao_enum(
                     args_obj,
                     "fiscal_subidas",
-                    &["diagnosticar", "provar_git", "cobrar", "propor_acao"],
+                    &["diagnosticar", "provar_git", "cobrar", "executar", "propor_acao"],
                 )?;
             }
             "memoria" => {

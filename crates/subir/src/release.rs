@@ -2673,6 +2673,40 @@ impl ServicoSubida {
                 "Alteração manual de entrega só é permitida pela tela autenticada da pessoa.",
             ));
         }
+        self.mudar_entrega_validado(p, id, acao, agora_ms).await
+    }
+
+    /// Transições de higiene de fila (sem deploy) chamadas exclusivamente por
+    /// [`crate::fiscal_subidas::ServicoFiscalSubidas::executar_higiene_fiscal`],
+    /// após validação estrita da conversa do `@fiscal-subidas`.
+    pub(crate) async fn mudar_entrega_higiene_fiscal(
+        &self,
+        p: &PessoaAgenda,
+        id: i64,
+        acao: AcaoMudarEntrega,
+        agora_ms: i64,
+    ) -> Result<(), Recusa> {
+        if !matches!(
+            acao,
+            AcaoMudarEntrega::Desfazer
+                | AcaoMudarEntrega::Voltar
+                | AcaoMudarEntrega::NoAr
+                | AcaoMudarEntrega::Dispensar
+        ) {
+            return Err(Recusa::proibido(
+                "Transição fora do escopo de higiene do @fiscal-subidas.",
+            ));
+        }
+        self.mudar_entrega_validado(p, id, acao, agora_ms).await
+    }
+
+    async fn mudar_entrega_validado(
+        &self,
+        p: &PessoaAgenda,
+        id: i64,
+        acao: AcaoMudarEntrega,
+        agora_ms: i64,
+    ) -> Result<(), Recusa> {
         let _guarda = GuardaEntrega::adquirir(&self.em_operacao_entrega, id)?;
         let e = self.uma_entrega(&p.email, id).await?;
 

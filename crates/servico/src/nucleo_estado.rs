@@ -111,8 +111,9 @@ use nucleo_subir::fiscal_git::{
     inspecionar_git_repo, resolver_pasta_repo, resumir_relatorio_git,
 };
 use nucleo_subir::fiscal_subidas::{
-    EntradaCobrarFiscal, EntradaProporAcao, ErroRuntimeConversa, EstadoConversaRuntime,
-    HostFiscalSubidas, PedidoCobrancaFiscal, ServicoFiscalSubidas, UltimoTurnoRuntime,
+    EntradaCobrarFiscal, EntradaExecutarHigieneFiscal, EntradaProporAcao, ErroRuntimeConversa,
+    EstadoConversaRuntime, HostFiscalSubidas, PedidoCobrancaFiscal, ServicoFiscalSubidas,
+    UltimoTurnoRuntime,
 };
 use nucleo_subir::release::{
     EntradaDeclararEntrega, EntradaSubidaChat, FutSubir, HostReleaseNulo, ServicoSubida,
@@ -3868,6 +3869,21 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                             }
                             Ok(serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned()))
                         }
+                        "executar" => {
+                            if ctx.externo.is_some() || ctx.conversa_id <= 0 {
+                                return Err(Recusa::proibido(
+                                    "A ação \"executar\" exige a conversa do funcionário @fiscal-subidas.",
+                                ));
+                            }
+                            let ent: EntradaExecutarHigieneFiscal = serde_json::from_value(args)
+                                .map_err(|e| Recusa::entrada_invalida(format!("Entrada inválida: {e}")))?;
+                            let res = self
+                                .fiscal
+                                .executar_higiene_fiscal(&pessoa, ctx.conversa_id, &ent, t)
+                                .await?;
+                            self.situacao.emitir_da_conversa(ctx.conversa_id).await;
+                            Ok(serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned()))
+                        }
                         "propor_acao" => {
                             if ctx.externo.is_some() || ctx.conversa_id <= 0 {
                                 return Err(Recusa::proibido(
@@ -3884,7 +3900,7 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                             Ok(serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned()))
                         }
                         outra => Err(Recusa::entrada_invalida(format!(
-                            "Ação desconhecida em fiscal_subidas: \"{outra}\" (use diagnosticar, provar_git, cobrar ou propor_acao)."
+                            "Ação desconhecida em fiscal_subidas: \"{outra}\" (use diagnosticar, provar_git, cobrar, executar ou propor_acao)."
                         ))),
                     }
                 }
