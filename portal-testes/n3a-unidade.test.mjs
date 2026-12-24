@@ -1256,3 +1256,77 @@ describe('Anexo do histórico abre o visualizador (delegação, conversa.js inta
     assert.doesNotMatch(conversa, /visualizador|anexo-hist|midia_id/);
   });
 });
+
+describe('Fiscal de Subidas · botões fiscal-acao chamam /api/orq/subidas/fiscal/executar', () => {
+  test('acoesFiscaisDaDuvida e responderDuvidaNaTela disparam /subidas/fiscal/executar e respeitam 409 de pré-condição', async () => {
+    const des = instalarDomFalso();
+    const fetchOrig = globalThis.fetch;
+    const chamadas = [];
+    let statusResp = 200;
+    let corpoResp = { ok: true, resumo: 'Entregas #2055 retiradas da fila.' };
+    globalThis.fetch = async (url, init = {}) => {
+      chamadas.push({ url: String(url), method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
+      return {
+        ok: statusResp >= 200 && statusResp < 300,
+        status: statusResp,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        json: async () => corpoResp,
+        text: async () => JSON.stringify(corpoResp),
+      };
+    };
+    try {
+      const M = await import('../crates/servico/web/ativos/js/lazy/n3a-duvida-conversa.js');
+      const duv = {
+        id: 102729,
+        modo: 'fiscal-acao',
+        estado: 'aberta',
+        opcoes: ['Retirar #2055'],
+        dados: JSON.stringify({
+          acoes: [{ rotulo: 'Retirar #2055', acao: 'retirar', entregas: [2055], pararConversa: true }],
+        }),
+      };
+      const acoes = M.acoesFiscaisDaDuvida(duv);
+      assert.equal(acoes.length, 1);
+      assert.equal(acoes[0].acao, 'retirar');
+      assert.deepEqual(acoes[0].entregas, [2055]);
+
+      // 1) Clique na opção -> POST /api/orq/subidas/fiscal/executar
+      await M.responderDuvidaNaTela(duv, 'Retirar #2055', () => {});
+      assert.equal(chamadas.length, 1);
+      assert.equal(chamadas[0].url, '/api/orq/subidas/fiscal/executar');
+      assert.deepEqual(chamadas[0].body, { acao: 'retirar', entregas: [2055], duvida_id: 102729, parar_conversa: true });
+      assert.equal(duv.respondida, true);
+      assert.equal(duv.estado, 'entregue');
+
+      // 2) Pré-condição 409 ("outra subida em andamento") NÃO marca a dúvida como respondida
+      chamadas.length = 0;
+      statusResp = 409;
+      corpoResp = { erro: { codigo: 'conflito', mensagem: 'Já tem outra subida de app-mcp em andamento (#2055).' } };
+      const duv2 = {
+        id: 102730,
+        modo: 'fiscal-acao',
+        estado: 'aberta',
+        opcoes: ['Subir #2134 pela release'],
+        dados: JSON.stringify({
+          acoes: [{ rotulo: 'Subir #2134 pela release', acao: 'voltar_e_subir_lote', entregas: [2134] }],
+        }),
+      };
+      await M.responderDuvidaNaTela(duv2, 'Subir #2134 pela release', () => {});
+      assert.equal(chamadas[0].url, '/api/orq/subidas/fiscal/executar');
+      assert.notEqual(duv2.respondida, true, '409 de pré-condição não pode fingir que a dúvida foi respondida');
+      assert.equal(duv2.estado, 'aberta');
+
+      // 3) Texto livre em dúvida fiscal-acao envia jeito: 'pedido'
+      chamadas.length = 0;
+      statusResp = 200;
+      corpoResp = { ok: true };
+      await M.responderDuvidaNaTela(duv2, 'Espera até amanhã', () => {});
+      assert.equal(chamadas[0].url, '/api/orq/duvidas/102730/responder');
+      assert.deepEqual(chamadas[0].body, { resposta: 'Espera até amanhã', jeito: 'pedido' });
+      assert.equal(duv2.respondida, true);
+    } finally {
+      globalThis.fetch = fetchOrig;
+      des();
+    }
+  });
+});

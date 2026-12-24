@@ -4505,7 +4505,7 @@ impl ServicoRegras {
         }
         if duv.modo == "fiscal-acao" && d.jeito.as_deref() != Some("pedido") {
             return Err(Recusa::conflito(
-                "Esta ação do Fiscal de Subidas exige o botão próprio na tela (/api/fiscal-subidas/acao).",
+                "Esta ação do Fiscal de Subidas exige o botão próprio na tela (/api/orq/subidas/fiscal/executar).",
             ));
         }
 
