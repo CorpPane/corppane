@@ -486,10 +486,10 @@ describe('Onda 3 · Melhorias em /config/agentes (n4t-config-agentes.js)', () =>
       const inpApelido = dlg.querySelector('input[aria-label="Apelido"]');
       assert.match(inpApelido.getAttribute('placeholder'), /Opcional/i);
 
-      // Trocar manualmente para chave_api e enviar sem apelido
+      // Trocar manualmente para chave_api e enviar sem apelido nem checkbox de cobrança
       clicar(segTipoDlg.querySelector('[data-valor="chave_api"]'));
+      assert.equal(dlg.querySelector('input[aria-label="Estou ciente da cobrança por uso"]'), null, 'sem checkbox de cobrança por uso');
       dlg.querySelector('input[type="password"]').value = 'sk-openai-teste-1234';
-      dlg.querySelector('input[aria-label="Estou ciente da cobrança por uso"]').checked = true;
       clicar(dlg.querySelector('[data-acao="dialogo-ok"]'));
       await assentar(25);
       assert.equal(dlg.querySelector('[role="alert"]').textContent, '');

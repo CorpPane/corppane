@@ -141,7 +141,6 @@ img.n4t-app-ic { object-fit: cover; border: 0; background: transparent; }
 
 /* ---------- Faixas ---------- */
 .n4t-faixa-segura { margin: 0; padding: 10px 12px; border-left: 3px solid var(--vez-led); background: var(--vez-suave); border-radius: var(--raio-1); color: var(--texto); }
-.n4t-cobranca { padding: 8px 10px; border: 1px solid var(--vez-linha); background: var(--vez-suave); border-radius: var(--raio-2); }
 
 /* W-138: faixa global da alteração de rede aberta (fica no topo da casca, em todas as telas). */
 .n4t-faixa-rede { position: sticky; top: 0; z-index: 30; display: grid; gap: 6px; padding: 10px 14px; background: var(--vez); color: var(--vez-sobre); border-bottom: 1px solid var(--vez-linha); }

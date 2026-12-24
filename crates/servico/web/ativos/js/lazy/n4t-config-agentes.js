@@ -428,13 +428,11 @@ export class PainelAgentes {
 
   trocarChave(c) {
     const seg = campoSegredo('Chave nova');
-    const ciente = h('input', { type: 'checkbox', 'aria-label': 'Estou ciente da cobrança por uso' });
     dialogoForm({
       titulo: `Trocar a chave de ${txt(c.apelido)}`,
       rotuloOk: 'Guardar no cofre',
-      corpo: [seg.el, avisoCobranca(ciente)],
+      corpo: [seg.el],
       enviar: async () => {
-        if (!ciente.checked) throw 'Confirme que está ciente da cobrança por uso.';
         const valor = seg.lerEZerar();
         if (!valor || /[\r\n]/.test(valor)) throw 'A chave é uma linha única.';
         const ver = this.versaoAviso('cobranca');
@@ -522,11 +520,17 @@ export class PainelAgentes {
     ], 'deepseek');
     const blocoVarianteDeepseek = h('label.rotulo', { hidden: true, 'data-bloco': 'variante-deepseek' }, 'Provedor da chave', selVarianteDeepseek);
     const seg = campoSegredo('Chave de API');
+    const sincronizarVariantePelaChave = (v) => {
+      const limpa = String(v || '').trim();
+      if (!/^lyber_/i.test(limpa)) return;
+      if (provedor === 'deepseek') selVarianteDeepseek.value = 'lyber';
+      else if (provedor === 'opencode') selVariante.value = 'lyber';
+    };
+    seg.input.addEventListener('input', () => sincronizarVariantePelaChave(seg.input.value));
     const dicaChave = h('p.apoio', { hidden: true, 'data-bloco': 'dica-chave' });
-    const ciente = h('input', { type: 'checkbox', 'aria-label': 'Estou ciente da cobrança por uso' });
     const cientePiloto = h('input', { type: 'checkbox', 'aria-label': 'Estou ciente das regras do piloto Google AI Ultra' });
     const risco = h('input', { type: 'checkbox', 'aria-label': 'Li o aviso de risco da conta do time' });
-    const blocoChave = h('div.form-grade', { hidden: true, 'data-bloco': 'chave' }, blocoVariante, blocoVarianteDeepseek, seg.el, dicaChave, avisoCobranca(ciente));
+    const blocoChave = h('div.form-grade', { hidden: true, 'data-bloco': 'chave' }, blocoVariante, blocoVarianteDeepseek, seg.el, dicaChave);
     const blocoPiloto = h('label.n4t-check', { hidden: true, 'data-bloco': 'piloto-google-ultra' },
       cientePiloto,
       ' Piloto Google AI Ultra (até 09/01/2027): só @gmail.com pessoal com Ultra ativo, reautenticação a cada 7 dias, cota mensal única e Unpaid Terms (não usar em código sigiloso). Para Paid Terms com créditos mensais Ultra, use Chave de API · Gemini.');
@@ -563,6 +567,7 @@ export class PainelAgentes {
     dialogoForm({
       titulo: 'Adicionar conta',
       rotuloOk: 'Conectar',
+      rotuloEnviando: 'Conectando…',
       corpo: [
         h('label.rotulo', 'Agente', selProv),
         h('label.rotulo', 'Forma', segTipo),
@@ -573,7 +578,6 @@ export class PainelAgentes {
       ],
       enviar: async () => {
         if (!selNo.value) throw 'Nenhuma máquina tua disponível para o login.';
-        if (tipo === 'chave_api' && !ciente.checked) throw 'Confirme que está ciente da cobrança por uso.';
         if (tipo === 'login_assinatura' && provedor === 'opencode' && !cientePiloto.checked) throw 'Confirme ciência das regras do piloto Google AI Ultra.';
         if (escopo === 'time' && !risco.checked) throw 'Aceite o aviso de risco da conta do time.';
         const corpo = { provedor, tipo, escopo_conta: escopo, no_id: selNo.value };
@@ -587,6 +591,7 @@ export class PainelAgentes {
         if (tipo === 'chave_api') {
           const valor = seg.lerEZerar();
           if (!valor || /[\r\n]/.test(valor)) throw 'A chave é uma linha única.';
+          sincronizarVariantePelaChave(valor);
           if (provedor === 'opencode') corpo.variante = selVariante.value;
           if (provedor === 'deepseek') corpo.variante = selVarianteDeepseek.value;
           // Sem cofre escolhido, `cofre_id` fica fora (o esquema pede string; o Rust lê ausente e null igual).
@@ -1031,10 +1036,6 @@ const emDialogo = (p) => p.catch((e) => { throw textoErroAg(e); });
 
 /** Promise do `montarConsumo` do N3-B (null se o módulo não existe ou não exporta). */
 let consumoN3b;
-
-function avisoCobranca(ciente) {
-  return h('label.n4t-check.n4t-cobranca', ciente, ' Chave de API cobra por uso, direto na tua conta do fornecedor. Ela nunca vira conta padrão nem vale para todos.');
-}
 
 /** Nós onde a pessoa pode conduzir login: os dela na lista de máquinas, mais os já citados nos perfis. */
 function nosDaPessoa(c, d) {

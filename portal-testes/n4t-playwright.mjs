@@ -754,15 +754,13 @@ async function principal() {
     v.ok(!!ultimo(obs, /logins\/lg_\d+\/codigo$/, 'POST'), 'código enviado');
   });
 
-  await rel.passo('TW-38.4', 'Config › Agentes: chave de API exige aviso de cobrança; pedidos do time → Assumir (N3); contingência', async (v) => {
+  await rel.passo('TW-38.4', 'Config › Agentes: chave de API conecta direto sem checkbox de cobrança; pedidos do time → Assumir (N3); contingência', async (v) => {
     await page.locator('[data-acao="adicionar-conta"]').click();
     const dlg = page.locator('dialog[open]').last();
     await dlg.locator('[data-seg="tipo-conta"] [data-valor="chave_api"]').click();
     await dlg.locator('input[aria-label="Apelido"]').fill('API');
     await dlg.locator('input[type="password"]').fill('sk-n4t-chave-0000');
-    await dlg.locator('[data-acao="dialogo-ok"]').click();
-    v.ok(/cobrança/i.test(await dlg.locator('[role="alert"]').innerText()), 'recusa sem ciência da cobrança');
-    await dlg.locator('input[aria-label="Estou ciente da cobrança por uso"]').check();
+    v.ok(await dlg.locator('input[aria-label="Estou ciente da cobrança por uso"]').count() === 0, 'sem checkbox de cobrança por uso');
     await dlg.locator('[data-acao="dialogo-ok"]').click();
     await confirmarDesafio(page);
     await esperar(400);
