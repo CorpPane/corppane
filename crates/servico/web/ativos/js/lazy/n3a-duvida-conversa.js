@@ -15,6 +15,11 @@ import { ligarAudioNoCampo } from './n3a-ditado.js';
 import { ouvirTexto } from './n3a-narrador.js';
 import { garantirCss } from './n3a-compositor.js';
 import { sincronizarPermissoesNaDuvida } from './n3a-duvida-permissoes.js';
+import {
+  resolverPlanoOpcaoDuvida,
+  executarPlanoOpcaoDuvida,
+  sincronizarAcoesNaDuvida,
+} from './n3a-duvida-acoes.js';
 
 /** : o "Resposta enviada: …" do cartão enquanto a resposta dada aqui vai ao servidor. */
 export function ecoRespostaDuvida(d) {
@@ -74,6 +79,7 @@ export async function responderDuvidaNaTela(d, resp, refazer) {
   refazer();
   const acoesFiscais = acoesFiscaisDaDuvida(d);
   const acaoFiscal = acoesFiscais.find((a) => a.rotulo === resp) || null;
+  const planoSubida = !acaoFiscal ? resolverPlanoOpcaoDuvida(d, resp) : null;
   try {
     if (acaoFiscal) {
       const res = await executarAcaoFiscalDuvida(d, acaoFiscal);
@@ -81,6 +87,17 @@ export async function responderDuvidaNaTela(d, resp, refazer) {
       d.respondida = true;
       d.estado = 'entregue';
       avisar((res && res.resumo) || 'Ação executada.');
+    } else if (planoSubida) {
+      const res = await executarPlanoOpcaoDuvida(d, planoSubida, resp, { preferirV1: false });
+      if (res.ok && res.duvidaRespondida) {
+        respostaDuvida.set(id, { resp, ok: true, em: Date.now() });
+        d.respondida = true;
+        d.estado = 'respondida';
+        avisar(`${res.sucessos.length} ação(ões) executada(s) e dúvida respondida.`);
+      } else {
+        respostaDuvida.delete(id);
+        avisar(res.falhas[0] || 'Alguma ação falhou; confira os detalhes.', 'erro');
+      }
     } else {
       const corpo = d.modo === 'fiscal-acao' ? { resposta: resp, jeito: 'pedido' } : { resposta: resp };
       await api.orqResponderDuvida(d.id, corpo);
@@ -227,7 +244,16 @@ function cartaoDuvidaConversa(d, aoMudar) {
     pergunta,
     eco,
     escreve && ops.length
-      ? h('div.perm-opcoes', ops.map((op) => botao(op, { classe: 'pequeno' }, () => enviar(op))))
+      ? h('div.perm-opcoes', ops.map((op) => {
+        const plano = resolverPlanoOpcaoDuvida(d, op);
+        const bt = botao(op, {
+          classe: plano ? 'primario pequeno' : 'pequeno',
+          'data-executa-acao': plano ? '1' : undefined,
+          title: plano ? `Executa agora (${plano.itens.length} item(ns)) e responde a dúvida` : undefined,
+        }, () => enviar(op));
+        if (plano) bt.append(' ', h('span.n3a-op-exec-tag', '· executa agora'));
+        return bt;
+      }))
       : null,
     escreve ? elAudio : null,
     escreve
@@ -240,6 +266,11 @@ function cartaoDuvidaConversa(d, aoMudar) {
       sessaoId: txt(d.sessao || ''),
       preferirV1: false,
       lerTextoLivre: () => campo.value,
+      aoDuvidaRespondida: aoMudar,
+      aoMudar,
+    });
+    sincronizarAcoesNaDuvida(cartao, d, {
+      preferirV1: false,
       aoDuvidaRespondida: aoMudar,
       aoMudar,
     });

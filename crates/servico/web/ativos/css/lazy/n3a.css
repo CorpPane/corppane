@@ -688,6 +688,24 @@ button.ma-cab-badge.vez {
   width: 100%;
   max-width: 420px;
 }
+.n3a-duv-subidas-cab {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.n3a-duv-subida[data-duvida-subida-estado="subindo"] {
+  border-color: var(--marca-linha);
+}
+.n3a-duv-subida[data-duvida-subida-cautela="1"] {
+  border-color: var(--vez-linha);
+}
+.n3a-op-exec-tag {
+  font-size: var(--t-micro, 11px);
+  opacity: .9;
+  font-weight: 600;
+}
 @media (max-width: 480px) {
   .n3a-duv-perms { padding: 8px 10px; }
   .n3a-duv-perm { padding: 8px 10px; }
