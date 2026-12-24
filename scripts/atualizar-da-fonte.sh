@@ -1,20 +1,26 @@
 #!/usr/bin/env bash
 # Atualizador seguro do CorpPane compilado do código-fonte (Linux x86_64 e aarch64/ARM64).
+# Funciona com qualquer servidor Git (Forgejo/Gitea próprio, Codeberg, GitLab, espelho SSH ou GitHub),
+# sem depender de GitHub Actions pago nem de hospedagem externa de binários.
 #
 # Fluxo:
-#   1. Atualiza o repositório Git (se não usar --sem-pull) e verifica se há commits novos.
-#   2. Compila `servico` (e `motor`, salvo --sem-motor) em modo release SEM tirar o serviço do ar.
-#   3. Faz backup com timestamp dos binários atuais e dos bancos SQLite (`.backup` quando `sqlite3` existe).
-#   4. Troca os binários de forma atômica, reinicia o(s) serviço(s) systemd e confere `/saude`.
-#   5. Se o `/saude` não responder HTTP 200 dentro do prazo, restaura binários + bancos e sobe a versão anterior.
+#   1. Se receber --pedido <json> (gatilho systemd), lê os parâmetros e remove o arquivo-gatilho.
+#   2. Atualiza o repositório Git (`git fetch -- <remoto> <branch>`) e verifica se há commits novos.
+#   3. Compila `servico` (e `motor`, salvo --sem-motor) em modo release SEM tirar o serviço do ar.
+#   4. Faz backup com timestamp dos binários atuais e dos bancos SQLite (`.backup` quando `sqlite3` existe).
+#   5. Troca os binários de forma atômica, reinicia o(s) serviço(s) systemd e confere `/saude`.
+#   6. Se o `/saude` não responder HTTP 200 dentro do prazo, restaura binários + bancos e sobe a versão anterior.
 #
 # Uso:
 #   bash scripts/atualizar-da-fonte.sh [opções]
 #
 # Opções:
 #   --repo <dir>           Pasta do clone Git (padrão: raiz deste script)
+#   --remoto <nome|url>    Remoto Git ou URL de qualquer servidor Git (padrão: origin)
 #   --branch <nome>        Branch a acompanhar (padrão: main)
-#   --bin-dir <dir>        Pasta onde ficam os binários instalados (padrão: /usr/local/bin)
+#   --versao <texto>       Versão alvo informada pelo botão da tela (opcional; só auditoria/log)
+#   --pedido <arquivo>     Arquivo JSON de gatilho gerado pelo botão da tela (`corppane-atualizar.path`)
+#   --bin-dir <dir>        Pasta dos binários instalados (padrão: /usr/local/bin se root, senão ~/.local/bin)
 #   --dados <dir>          Pasta de dados do servidor com `bancos/*.db` (padrão: /var/lib/corppane/prod)
 #   --servico <unidade>    Unidade systemd do servidor (padrão: corppane-servico@prod)
 #   --servico-motor <un>   Unidade systemd opcional do motor (ex.: motor.service; vazio = não reinicia)
@@ -30,8 +36,15 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+REMOTO="origin"
 BRANCH="main"
-BIN_DIR="/usr/local/bin"
+VERSAO_ALVO=""
+PEDIDO_ARQ=""
+if [ "$(id -u)" -eq 0 ]; then
+  BIN_DIR="/usr/local/bin"
+else
+  BIN_DIR="$HOME/.local/bin"
+fi
 DADOS_DIR="/var/lib/corppane/prod"
 SERVICO_UNIT="corppane-servico@prod"
 MOTOR_UNIT=""
@@ -46,7 +59,10 @@ SECO=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --repo) REPO="${2:?--repo exige valor}"; shift 2 ;;
+    --remoto) REMOTO="${2:?--remoto exige valor}"; shift 2 ;;
     --branch) BRANCH="${2:?--branch exige valor}"; shift 2 ;;
+    --versao) VERSAO_ALVO="${2:?--versao exige valor}"; shift 2 ;;
+    --pedido) PEDIDO_ARQ="${2:?--pedido exige valor}"; shift 2 ;;
     --bin-dir) BIN_DIR="${2:?--bin-dir exige valor}"; shift 2 ;;
     --dados) DADOS_DIR="${2:?--dados exige valor}"; shift 2 ;;
     --servico) SERVICO_UNIT="${2:?--servico exige valor}"; shift 2 ;;
@@ -59,7 +75,7 @@ while [ "$#" -gt 0 ]; do
     --forcar) FORCAR=1; shift ;;
     --seco|--dry-run) SECO=1; shift ;;
     -h|--help)
-      sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
@@ -70,6 +86,41 @@ while [ "$#" -gt 0 ]; do
 done
 
 log() { printf '[atualizar-da-fonte] %s\n' "$1"; }
+
+ler_json_campo() {
+  local arq="$1" campo="$2"
+  if command -v jq >/dev/null 2>&1; then
+    jq -r --arg k "$campo" '.[$k] // empty' "$arq" 2>/dev/null || true
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); v=d.get(sys.argv[2]); print("" if v is None else v)' "$arq" "$campo" 2>/dev/null || true
+  fi
+}
+
+if [ -n "$PEDIDO_ARQ" ]; then
+  if [ ! -f "$PEDIDO_ARQ" ]; then
+    log "Arquivo de gatilho ausente ($PEDIDO_ARQ); nada a fazer."
+    exit 0
+  fi
+  P_REPO="$(ler_json_campo "$PEDIDO_ARQ" repo_dir)"
+  P_REM="$(ler_json_campo "$PEDIDO_ARQ" remoto)"
+  P_BR="$(ler_json_campo "$PEDIDO_ARQ" branch)"
+  P_VER="$(ler_json_campo "$PEDIDO_ARQ" versao_alvo)"
+  [ -n "$P_REPO" ] && REPO="$P_REPO"
+  [ -n "$P_REM" ] && REMOTO="$P_REM"
+  [ -n "$P_BR" ] && BRANCH="$P_BR"
+  [ -n "$P_VER" ] && VERSAO_ALVO="$P_VER"
+  if [ "$SECO" -eq 0 ]; then
+    rm -f "$PEDIDO_ARQ"
+  fi
+fi
+
+# Validação defensiva contra injeção de flags/comandos no Git.
+case "$REMOTO" in
+  -*|"") echo "Erro: --remoto inválido." >&2; exit 2 ;;
+esac
+case "$BRANCH" in
+  -*|""|*..*) echo "Erro: --branch inválido." >&2; exit 2 ;;
+esac
 
 if [ ! -d "$REPO/.git" ] && [ ! -f "$REPO/.git" ]; then
   echo "Erro: $REPO não é um repositório Git." >&2
@@ -93,24 +144,24 @@ if [ -z "${CARGO_BUILD_JOBS:-}" ] && [ -r /proc/meminfo ]; then
 fi
 
 HEAD_ANTES="$(git -C "$REPO" rev-parse --short HEAD)"
-log "Arquitetura: $ARQ · Repo: $REPO ($HEAD_ANTES) · Branch: $BRANCH"
+log "Arquitetura: $ARQ · Repo: $REPO ($HEAD_ANTES) · Remoto: $REMOTO · Branch: $BRANCH${VERSAO_ALVO:+ · Alvo: $VERSAO_ALVO}"
 
 if [ "$SEM_PULL" -eq 0 ]; then
   if [ "$SECO" -eq 1 ]; then
-    log "[seco] git -C \"$REPO\" fetch origin \"$BRANCH\" && merge --ff-only"
+    log "[seco] git -C \"$REPO\" fetch --quiet -- \"$REMOTO\" \"$BRANCH\" && merge --ff-only FETCH_HEAD"
   else
     if [ -n "$(git -C "$REPO" status --porcelain)" ]; then
       echo "Erro: árvore Git em $REPO tem alterações locais não commitadas. Limpe ou use --sem-pull." >&2
       exit 1
     fi
-    git -C "$REPO" fetch --quiet origin "$BRANCH"
-    ALVO_SHA="$(git -C "$REPO" rev-parse --short "origin/$BRANCH")"
+    GIT_TERMINAL_PROMPT=0 git -C "$REPO" fetch --quiet -- "$REMOTO" "$BRANCH"
+    ALVO_SHA="$(git -C "$REPO" rev-parse --short FETCH_HEAD)"
     if [ "$HEAD_ANTES" = "$ALVO_SHA" ] && [ "$FORCAR" -eq 0 ]; then
       log "Já está na versão mais recente ($HEAD_ANTES). Use --forcar para recompilar mesmo assim."
       exit 0
     fi
     git -C "$REPO" checkout --quiet "$BRANCH"
-    git -C "$REPO" merge --ff-only --quiet "origin/$BRANCH"
+    git -C "$REPO" merge --ff-only --quiet FETCH_HEAD
   fi
 fi
 

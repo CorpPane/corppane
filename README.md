@@ -162,21 +162,31 @@ scripts/pilha-local.sh
 ---
 
 <a id="atualizacao"></a>
-## Atualização segura (Linux x86_64 e ARM64)
+## Atualização 1-clique sem depender de GitHub pago (Linux x86_64 e ARM64)
 
-Instalações compiladas do código-fonte usam o atualizador oficial [`scripts/atualizar-da-fonte.sh`](scripts/atualizar-da-fonte.sh) — guia detalhado em [`docs/atualizacao-da-fonte.md`](docs/atualizacao-da-fonte.md):
+O botão **Configurações › Atualizações** funciona **1-clique direto na tela**, sem GitHub Actions pago nem hospedagem paga de binários — usando qualquer servidor Git (Forgejo/Gitea próprio, Codeberg, GitLab, espelho SSH ou GitHub via Git padrão). Guia completo em [`docs/atualizacao-da-fonte.md`](docs/atualizacao-da-fonte.md).
+
+```toml
+# servico.toml — libera "Procurar agora" + "Atualizar para …" na tela
+[cadernos.c8_instalacao]
+repo_dir = "/opt/corppane/src"
+repo_remoto = "origin"
+repo_branch = "main"
+gatilho_atualizacao = "/var/lib/corppane/prod/atualizar-pedido.json"
+```
 
 ```bash
-# Simular antes sem tocar em nada
-bash scripts/atualizar-da-fonte.sh --seco
+# Ativar gatilho systemd isolado (sem sudo no usuário do serviço)
+sudo install -m 0644 deploy/systemd/corppane-atualizar.{path,service} /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now corppane-atualizar.path
 
-# Compilar com o CorpPane no ar, fazer backup dos binários e bancos SQLite,
-# trocar de forma atômica, conferir /saude e voltar sozinho se algo falhar
+# Ou atualizar direto pelo terminal (compila online, backup SQLite, /saude e rollback automático)
+bash scripts/atualizar-da-fonte.sh --seco
 sudo bash scripts/atualizar-da-fonte.sh
 ```
 
-> [!IMPORTANT]
-> O botão **Procurar agora** em **Configurações › Atualizações** só é usado quando você configura um feed próprio de pacotes binários assinados com Minisign (`[cadernos.c8_instalacao]` em `servico.toml`). Em instalações compiladas do código-fonte (inclusive ARM64), use sempre `scripts/atualizar-da-fonte.sh`.
+> [!TIP]
+> Se preferir distribuir binários pré-compilados assinados (modo `feed` Minisign), basta hospedar `release-manifest.json` + `.minisig` em qualquer HTTPS estático gratuito — como **Cloudflare R2** (US$ 0 de egress) ou servidor próprio — igualmente sem depender do GitHub.
 
 ---
 

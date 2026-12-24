@@ -1,25 +1,56 @@
-# Atualização segura compilada do código-fonte (Linux x86_64 e ARM64)
+# Atualização 1-clique sem depender de GitHub pago (Linux x86_64 e ARM64)
 
-O CorpPane suporta dois modelos de atualização:
+O botão **Configurações › Atualizações** do CorpPane funciona **100% sem GitHub Actions pago e sem GitHub Releases**, em dois modos oficiais:
 
-1. **Pelo código-fonte (`scripts/atualizar-da-fonte.sh`) — padrão atual para self-hosted (`x86_64` e `aarch64`/ARM64):** compila direto na máquina sem depender de pacotes binários publicados.
-2. **Por feed assinado Minisign (`Configurações › Atualizações`):** opcional para quem mantém um servidor próprio de releases binários assinados (`scripts/gerar-chaves-minisign-e-feed.mjs` + `[cadernos.c8_instalacao]` em `servico.toml`).
-
-> Se a sua instalação roda compilada do código-fonte sem `[cadernos.c8_instalacao]` preenchido, o botão **Procurar agora** na tela responde `atualizacao.nao_configurada` de propósito (falha fechada sem baixar binário não assinado). Use o script abaixo.
+1. **Modo `fonte` (Git local + compilação nativa — US$ 0/mês, `x86_64` e `aarch64`/ARM64):** funciona com **qualquer servidor Git** (Forgejo/Gitea próprio, Codeberg, GitLab, espelho bare via SSH na sua VPS ou GitHub via Git padrão). O botão **Procurar agora** faz `git fetch` do remoto configurado, lista os novos commits em **O que muda** e o botão **Atualizar para …** compila sem derrubar o serviço, faz backup, troca atomicamente, valida `/saude` e reverte sozinho se falhar.
+2. **Modo `feed` (binários pré-compilados + assinatura Minisign Ed25519):** também **não depende do GitHub** — pode apontar `feed_url` para qualquer HTTPS estático gratuito, como **Cloudflare R2** (US$ 0 de egress) ou seu próprio servidor (`scripts/gerar-chaves-minisign-e-feed.mjs`).
 
 ---
 
-## Uso rápido
+## Como ativar o botão "Atualizar" em 2 passos (modo `fonte`)
 
-### 1. Simular antes sem tocar em nada
+### Passo 1 — Configurar `[cadernos.c8_instalacao]` em `servico.toml`
+
+```toml
+[cadernos.c8_instalacao]
+repo_dir = "/opt/corppane/src"
+# Qualquer remoto Git ou URL (ex.: "origin", "codeberg", "https://git.exemplo.com/corppane/corppane.git")
+repo_remoto = "origin"
+repo_branch = "main"
+# Gatilho vigiado pelo systemd fora do cgroup do servidor (zero sudo no usuário do CorpPane)
+gatilho_atualizacao = "/var/lib/corppane/prod/atualizar-pedido.json"
+```
+
+### Passo 2 — Ativar a unidade vigia do systemd (1 vez só)
+
+```bash
+sudo install -m 0644 deploy/systemd/corppane-atualizar.path /etc/systemd/system/
+sudo install -m 0644 deploy/systemd/corppane-atualizar.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now corppane-atualizar.path
+```
+
+Por que usar `corppane-atualizar.path`?
+- O `servico` roda sem privilégio (`corppane-prod`) e **não precisa de `sudo`**.
+- Quando você clica em **Atualizar para …** na tela, o `servico` grava atomicamente `atualizar-pedido.json`.
+- O `systemd` dispara `corppane-atualizar.service` **no próprio cgroup isolado**, garantindo que o `systemctl restart corppane-servico@prod` nunca mate o processo atualizador no meio da troca.
+
+*(Em instalações de usuário único sem `corppane-atualizar.path`, basta omitir `gatilho_atualizacao`: o servidor aciona diretamente `<repo_dir>/scripts/atualizar-da-fonte.sh`.)*
+
+---
+
+## Uso manual direto no terminal
+
+### Simular antes sem alterar nada
 ```bash
 bash scripts/atualizar-da-fonte.sh --seco
 ```
 
-### 2. Aplicar atualização com backup e rollback automático
+### Atualizar com backup e rollback automático
 ```bash
 sudo bash scripts/atualizar-da-fonte.sh \
-  --repo /caminho/do/corppane \
+  --repo /opt/corppane/src \
+  --remoto origin \
   --branch main \
   --bin-dir /usr/local/bin \
   --dados /var/lib/corppane/prod \
@@ -27,31 +58,13 @@ sudo bash scripts/atualizar-da-fonte.sh \
   --saude-url http://127.0.0.1:4190/saude
 ```
 
-Para reiniciar também a unidade do `motor` após confirmar que o servidor subiu saudável:
-```bash
-sudo bash scripts/atualizar-da-fonte.sh \
-  --servico-motor motor.service \
-  --motor-user
-```
-
 ---
 
-## O que o script garante
+## Garantias de segurança do atualizador
 
-1. **Zero indisponibilidade durante a compilação:** `cargo build --release --locked` roda enquanto o `servico` atual continua atendendo normalmente. Em máquinas com menos de 6 GiB de RAM, ajusta automaticamente `CARGO_BUILD_JOBS=2`.
-2. **Sanidade antes da troca:** valida os executáveis recém-compilados (`--help`) antes de parar qualquer serviço.
-3. **Backup consistente de binários e bancos SQLite:** grava um retrato com timestamp em `<dados>/backups-atualizacao/<timestamp>-<sha>/` usando `sqlite3 .backup` quando `sqlite3` está disponível (ou cópia completa de `*.db*` como fallback).
-4. **Troca atômica + verificação de `/saude`:** instala para `.novo` e faz `mv -f`, reinicia a unidade `systemd` e aguarda até `120 s` (configurável por `--timeout-saude`) por HTTP 200 em `/saude` — tempo folgado para migrações de banco.
-5. **Rollback completo (binário + banco):** se `/saude` não responder 200 no prazo, o script para o serviço, devolve **os binários anteriores e o retrato pré-migração dos bancos SQLite** (evitando que a versão antiga tente abrir esquema já migrado pela versão nova) e sobe o serviço anterior de volta.
-
----
-
-## Dica: religada sem erros 5xx (`systemd` socket activation)
-
-Para eliminar os 2–9 segundos de erro 5xx durante o `systemctl restart`, ative a unidade de socket em `deploy/systemd/`:
-
-- `deploy/systemd/corppane-servico@.socket` — mantém a porta TCP aberta no `systemd` enquanto o `servico` reinicia;
-- `deploy/systemd/corppane-servico@.service.d/40-soquete.conf` — entrega o descritor herdado ao processo novo;
-- `deploy/systemd/corppane-servico@.service.d/45-killmode-mixed.conf` — evita encerrar scripts filhos de rotina durante a troca de versão.
-
-Com o socket ativo, requisições que chegam no instante da troca aguardam na fila do kernel e são atendidas normalmente assim que o novo binário termina de subir.
+1. **Zero indisponibilidade durante a compilação:** `cargo build --release --locked` roda com o `servico` atual no ar. Em VPS com < 6 GiB de RAM, ajusta `CARGO_BUILD_JOBS=2` automaticamente.
+2. **Validação pré-troca:** testa `--help` nos binários compilados antes de parar qualquer serviço.
+3. **Backup consistente de binários e bancos SQLite:** snapshot com timestamp em `<dados>/backups-atualizacao/<timestamp>-<sha>/` via `sqlite3 .backup` (ou cópia completa de `*.db*` como fallback).
+4. **Troca atômica + `/saude` (até 120 s):** `install` para `.novo` + `mv -f`, reinício e espera por HTTP 200 (tempo folgado para migrações).
+5. **Rollback completo (binário + banco):** se `/saude` falhar, devolve os binários **e** o retrato pré-migração dos bancos SQLite (evitando abrir esquema migrado no binário antigo) e sobe a versão anterior.
+6. **Religada sem erros 5xx:** combinando com `deploy/systemd/corppane-servico@.socket` + `40-soquete.conf` + `45-killmode-mixed.conf`, as conexões ficam na fila do kernel durante a troca e passam com 0 erros 5xx.

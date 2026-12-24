@@ -497,34 +497,41 @@ export class PainelAtualizacoes {
       const trocas = lista(d.ultimas_trocas);
       const quarentena = lista(d.quarentena);
       const semConfig = d.verificacao_configurada === false;
+      const modoAtu = txt(d.modo_atualizacao, semConfig ? 'nao_configurada' : 'feed');
+      const fonteCfg = obj(d.fonte_configurada);
+      const aplicadorPronto = d.aplicador_pronto === true;
+      const modoRotulo = modoAtu === 'fonte'
+        ? `Código-fonte (Git · ${seguro(fonteCfg.remoto, 'origin')}/${seguro(fonteCfg.branch, 'main')}${aplicadorPronto ? ' · 1-clique ativo' : ' · manual'})`
+        : (modoAtu === 'feed' ? 'Feed assinado (Minisign)' : 'Não configurado');
       const cmdFonte = 'bash scripts/atualizar-da-fonte.sh';
-      const cmdFonteSeco = 'bash scripts/atualizar-da-fonte.sh --seco';
+      const tomlFonte = '[cadernos.c8_instalacao]\nrepo_dir = "/opt/corppane/src"\nrepo_remoto = "origin"\nrepo_branch = "main"\ngatilho_atualizacao = "/var/lib/corppane/prod/atualizar-pedido.json"';
       const cmdChaves = 'node scripts/gerar-chaves-minisign-e-feed.mjs gerar-chaves --saida ./chaves-release';
       const cmdFeed = 'node scripts/gerar-chaves-minisign-e-feed.mjs gerar-feed --chave ./chaves-release/primaria.key --versao 0.2.0 --sha <sha256> --url <url_artefato> --saida ./feed';
       return [
-        cabSecao('Atualizações', 'Atualize do código-fonte (Linux x86_64/ARM64) ou por feed assinado.',
+        cabSecao('Atualizações', 'Atualize direto pelo código-fonte (qualquer servidor Git, x86_64/ARM64) ou por feed assinado.',
           admin ? botao('Procurar agora', { classe: 'pequeno', icone: 'recarregar', 'data-acao': 'procurar-atualizacao' }, () => this.verificar()) : null),
         semConfig
-          ? h('p.alerta', { role: 'note' }, 'Esta instalação roda compilada do código-fonte (sem feed assinado configurado em [cadernos.c8_instalacao]). Use o atualizador pelo código-fonte abaixo ou configure um feed Minisign.')
+          ? h('p.alerta', { role: 'note' }, 'Configure o modo código-fonte (qualquer servidor Git, sem depender de GitHub pago) ou um feed Minisign em [cadernos.c8_instalacao] no servico.toml.')
           : null,
         semConfig
-          ? h('section.cartao.cfg-bloco', { 'aria-label': 'Atualizar compilando do código-fonte', 'data-bloco': 'orientacao-fonte' },
-            h('h2', 'Atualizar do código-fonte (Linux x86_64 e ARM64)'),
-            h('p.apoio', 'Compila a versão nova sem tirar o CorpPane do ar, faz backup dos binários e bancos SQLite, troca de forma atômica, confere /saude e volta sozinho para a versão anterior se algo falhar.'),
+          ? h('section.cartao.cfg-bloco', { 'aria-label': 'Ativar atualização 1-clique do código-fonte', 'data-bloco': 'orientacao-fonte' },
+            h('h2', 'Atualizar pelo botão da tela (código-fonte · x86_64 e ARM64)'),
+            h('p.apoio', 'Funciona com qualquer servidor Git (Forgejo/Gitea próprio, Codeberg, GitLab, espelho SSH ou GitHub), sem CI nem hospedagem paga. Compila online, faz backup dos binários e bancos SQLite, confere /saude e reverte sozinho se falhar.'),
+            h('p.apoio', '1. Adicione em servico.toml e ative deploy/systemd/corppane-atualizar.path:'),
+            preSeguro(tomlFonte, 'Configuração do atualizador do código-fonte'),
+            h('p.apoio', '2. Ou rode direto no servidor quando quiser:'),
             preSeguro(cmdFonte, 'Comando para atualizar do código-fonte'),
-            h('p.apoio', 'Para simular antes sem alterar nada, rode:'),
-            preSeguro(cmdFonteSeco, 'Comando para simular a atualização'),
             h('div.acoes',
-              botao('Copiar comando de atualização', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-cmd-fonte' }, () => copiarTexto(cmdFonte, avisar))))
+              botao('Copiar bloco servico.toml', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-cmd-fonte' }, () => copiarTexto(tomlFonte, avisar))))
           : null,
         semConfig
           ? h('section.cartao.cfg-bloco', { 'aria-label': 'Como configurar atualizações assinadas', 'data-bloco': 'orientacao-minisign' },
-            h('h2', 'Opcional: ativar verificações por feed assinado (Minisign)'),
+            h('h2', 'Opcional: feed binário assinado (Minisign em R2 ou HTTPS próprio)'),
             h('p.apoio', '1. Gere as duas chaves Minisign (primária e rotação) fora do servidor e guarde os arquivos .key em cofre offline/CI:'),
             preSeguro(cmdChaves, 'Comando para gerar chaves Minisign'),
             h('p.apoio', '2. Assine o manifesto com a chave primária para gerar release-manifest.json e .minisig:'),
             preSeguro(cmdFeed, 'Comando para gerar feed assinado'),
-            h('p.apoio', '3. Cole o bloco [cadernos.c8_instalacao] (feed_url, chave_primaria e chave_rotacao) em servico.toml e reinicie o serviço.'),
+            h('p.apoio', '3. Publique os arquivos em qualquer HTTPS (ex.: Cloudflare R2, sem custo de saída), cole [cadernos.c8_instalacao] em servico.toml e reinicie.'),
             h('div.acoes',
               botao('Copiar comando de chaves', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-cmd-minisign' }, () => copiarTexto(cmdChaves, avisar))))
           : null,
@@ -532,6 +539,7 @@ export class PainelAtualizacoes {
           h('dl.n4t-meta',
             h('div', h('dt', 'Instalada'), h('dd.mono', seguro(instaladaExibicao, '—'))),
             h('div', h('dt', 'Disponível'), h('dd.mono', novo ? seguro(disp) : 'nenhuma mais nova')),
+            h('div', h('dt', 'Modo'), h('dd', modoRotulo)),
             h('div', h('dt', 'Canal'), h('dd', canalRotulo)),
             est.ultima_verificacao_em ? h('div', h('dt', 'Última verificação'), h('dd', quando(est.ultima_verificacao_em))) : null),
           mudancas.length ? h('div', h('h3', 'O que muda'), h('ul.n4t-mudancas', mudancas.slice(0, 60).map((m) => h('li', seguro(m))))) : null,

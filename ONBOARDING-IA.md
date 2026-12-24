@@ -209,23 +209,29 @@ Guia completo: [`docs/servidores-nos-e-proxies.md`](docs/servidores-nos-e-proxie
 
 ---
 
-## Passo 9 — Atualização segura da instalação
+## Passo 9 — Atualização 1-clique pela tela (sem GitHub pago)
 
 Guia completo: [`docs/atualizacao-da-fonte.md`](docs/atualizacao-da-fonte.md).
 
-Em instalações compiladas do código-fonte (Linux `x86_64` e `ARM64`), **não dependa do botão de feed assinado na tela**; use o atualizador oficial:
+O botão **Configurações › Atualizações** funciona **1-clique direto na tela** em Linux `x86_64` e `ARM64`, sem depender de GitHub Actions/Releases pago — basta apontar `repo_dir` para o clone local (de qualquer servidor Git: Forgejo/Gitea próprio, Codeberg, GitLab, espelho SSH ou GitHub):
 
-```bash
-# 1. Conferir o plano sem modificar nada
-bash scripts/atualizar-da-fonte.sh --seco
+1. Adicione em `servico.toml`:
+   ```toml
+   [cadernos.c8_instalacao]
+   repo_dir = "/opt/corppane/src"
+   repo_remoto = "origin"
+   repo_branch = "main"
+   gatilho_atualizacao = "/var/lib/corppane/prod/atualizar-pedido.json"
+   ```
+2. Ative o gatilho `systemd` (roda fora do cgroup do `servico`, sem precisar de `sudo` no usuário do servidor):
+   ```bash
+   sudo install -m 0644 deploy/systemd/corppane-atualizar.path /etc/systemd/system/
+   sudo install -m 0644 deploy/systemd/corppane-atualizar.service /etc/systemd/system/
+   sudo systemctl daemon-reload && sudo systemctl enable --now corppane-atualizar.path
+   ```
+3. Na tela **Configurações › Atualizações**, clique em **Procurar agora** (lista os commits novos) e depois em **Atualizar para …** — ou rode manualmente com `bash scripts/atualizar-da-fonte.sh` (`--seco` para simular).
 
-# 2. Compilar online, fazer backup (binários + SQLite), trocar e validar /saude
-#    (com rollback automático se a versão nova não responder 200)
-sudo bash scripts/atualizar-da-fonte.sh \
-  --dados /var/lib/corppane/prod \
-  --servico corppane-servico@prod \
-  --saude-url http://127.0.0.1:4190/saude
-```
+*(Opcional: quem preferir distribuir binários pré-compilados assinados pode publicar `release-manifest.json` + `.minisig` em qualquer HTTPS gratuito como **Cloudflare R2** — também sem depender do GitHub.)*
 
 ---
 
