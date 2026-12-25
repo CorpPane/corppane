@@ -1247,9 +1247,14 @@ pub fn parsear_args(args: &[String]) -> Result<OpcoesOperar, String> {
                     return Err(format!("{flag} exige um valor.\n{USO_OPERAR}"));
                 };
                 match n {
-                    "valor" | "senha" | "chave-privada" | "passphrase" => {
+                    "valor"
+                    | "senha"
+                    | "chave-privada"
+                    | "passphrase"
+                    | "cf-access-client-secret"
+                    | "cf-access-token" => {
                         return Err(format!(
-                            "--{n} não existe: segredo vem só pela entrada padrão (--senha-stdin / --chave-privada-stdin), --senha-cofre ou --senha-env-arquivo.\n{USO_OPERAR}"
+                            "--{n} não existe: segredo vem só pela entrada padrão (--senha-stdin / --chave-privada-stdin / cofre gravar), --senha-cofre ou --cf-access-token-cofre-id.\n{USO_OPERAR}"
                         ));
                     }
                     "config" => op.config = Some(PathBuf::from(valor)),

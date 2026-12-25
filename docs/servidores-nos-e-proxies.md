@@ -51,7 +51,7 @@ Implementação: `crates/servidores/` (`russh`, `#![forbid(unsafe_code)]`) e `cr
 |---|---|---|
 | **Direto** | `direto` | Resolve DNS uma única vez pela guarda anti-SSRF (`ssrf_ssh.rs`) e conecta no `SocketAddr` aprovado. |
 | **ProxyJump / Bastion** | `proxy_jump` | Até **2 saltos** já cadastrados e com host key pinada. Cada salto autentica com a própria chave e abre `direct-tcpip` para o próximo destino; a chave do servidor final **nunca passa pelo bastion** (criptografia fim a fim dentro do canal). |
-| **Cloudflare Access** | `cloudflared_access` | Usa o binário `cloudflared` pinado (padrão `/usr/local/bin/cloudflared`, dono `root`), `argv` fixo de 4 argumentos sem shell, ambiente limpo e processo encerrado ao fechar o canal. |
+| **Cloudflare Access** | `cloudflared_access` | Usa o binário `cloudflared` pinado (padrão `/usr/local/bin/cloudflared`, dono `root`), `argv` fixo de 4 argumentos sem shell, ambiente limpo e processo encerrado ao fechar o canal. Aceita Service Token opcional do Cofre (`cf_access_token_cofre_id`, segredo local `time`/`restrito` em JSON `{"client_id","client_secret"}`), injetado somente via variáveis de ambiente (`TUNNEL_SERVICE_TOKEN_ID` / `TUNNEL_SERVICE_TOKEN_SECRET`, nunca em `argv`/logs). |
 | **Nó ponte** | `no_ponte` | Reservado para túneis via nó pareado; responde `501 servidor.transporte_indisponivel_no_contrato` até o fechamento do `EP13-02`. |
 
 `ForwardAgent`, port forwarding reverso (`-R`), X11 e `ProxyCommand` arbitrário são desabilitados por desenho.

@@ -845,13 +845,14 @@ async fn esquema_migracao_clone_sintetico_v45_para_split() -> Res {
     // (`trg_borda_config_sem_apagar`, `trg_borda_mudancas_{sem_apagar,imutavel,estado}`) = 398
     // (contado em `sqlite3` sobre 046..101). A v102 (reservas de modelo da equipe) não cria
     // gatilho: só 3 tabelas e 2 índices (`idx_equipe_aplicacoes_dono`,
-    // `idx_funcionarios_reserva_aplicacao`), contado em `sqlite3` sobre 046..102.
+    // `idx_funcionarios_reserva_aplicacao`), contado em `sqlite3` sobre 046..102. + 2 da v120
+    // (`trg_srv_cf_access_transporte_ins`, `trg_srv_cf_access_transporte_upd`) = 400.
     let triggers_nucleo: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'trg_%'",
     )
     .fetch_one(&conj.nucleo.pool)
     .await?;
-    assert_eq!(triggers_nucleo, 398);
+    assert_eq!(triggers_nucleo, 400);
 
     // Eventos e registro estão em eventos.db
     let ev_nome: String = sqlx::query_scalar("SELECT nome FROM eventos WHERE id = 1")

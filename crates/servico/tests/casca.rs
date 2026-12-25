@@ -3607,7 +3607,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/servidores-api.js",
-        "c2fc337029fe0ce58ca6d8c5c686ad351489a5d2483eff8d582f18b01c045c5f",
+        "cf160d83655e87f3aa29ce3d99672225dfc47252dfae1dd525453ef6654b2140",
     ),
     (
         "ativos/js/lazy/servidores-arvore.js",
@@ -3615,7 +3615,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/servidores-modais.js",
-        "bf57e7ded352df0cee14176a5e94e96963ab4b2a8d19f5e9a22d6df8eacf6be7",
+        "7e6a133232a25d0eda74af84cf3e6b2618c465466bbfda64b95958ed2d807695",
     ),
     (
         "ativos/js/lazy/servidores-painel.js",

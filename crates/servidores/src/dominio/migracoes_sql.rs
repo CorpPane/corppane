@@ -907,6 +907,84 @@ pub async fn aplicar_migracao_055(pool: &SqlitePool) -> Result<(), Recusa> {
     Ok(())
 }
 
+/// Migração `120-servidores-cf-access-token.sql` (`nucleo.db`): suporte opcional a Service Token
+/// Cloudflare Access no cofre para servidores `cloudflared_access`.
+pub const SQL_MIGRACAO_120: &str = r#"
+ALTER TABLE servidores_ssh
+    ADD COLUMN cf_access_token_cofre_id TEXT REFERENCES chaves_cofre(id) ON DELETE RESTRICT
+    CHECK (
+        cf_access_token_cofre_id IS NULL
+        OR (
+            length(cf_access_token_cofre_id) BETWEEN 1 AND 128
+            AND instr(cf_access_token_cofre_id, ' ') = 0
+            AND instr(cf_access_token_cofre_id, char(9)) = 0
+            AND instr(cf_access_token_cofre_id, char(10)) = 0
+            AND instr(cf_access_token_cofre_id, char(13)) = 0
+            AND cf_access_token_cofre_id NOT GLOB '*[' || char(1) || '-' || char(31) || char(127) || ']*'
+        )
+    );
+
+CREATE INDEX IF NOT EXISTS idx_servidores_ssh_cf_access
+    ON servidores_ssh(cf_access_token_cofre_id)
+    WHERE cf_access_token_cofre_id IS NOT NULL;
+
+CREATE TRIGGER IF NOT EXISTS trg_srv_cf_access_transporte_ins
+BEFORE INSERT ON servidores_ssh
+WHEN NEW.cf_access_token_cofre_id IS NOT NULL
+ AND NEW.transporte != 'cloudflared_access'
+BEGIN
+    SELECT RAISE(ABORT, 'servidor.cf_access_token_so_cloudflared');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_srv_cf_access_transporte_upd
+BEFORE UPDATE OF transporte, cf_access_token_cofre_id ON servidores_ssh
+WHEN NEW.cf_access_token_cofre_id IS NOT NULL
+ AND NEW.transporte != 'cloudflared_access'
+BEGIN
+    SELECT RAISE(ABORT, 'servidor.cf_access_token_so_cloudflared');
+END;
+"#;
+
+/// Aplica `SQL_MIGRACAO_120` de forma idempotente (confere antes se a coluna já existe).
+pub async fn aplicar_migracao_120(pool: &SqlitePool) -> Result<(), Recusa> {
+    let ja_tem: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('servidores_ssh') WHERE name = 'cf_access_token_cofre_id'",
+    )
+    .fetch_one(pool)
+    .await
+    .map_err(|e| Recusa::erro_interno(format!("erro ao checar coluna cf_access_token_cofre_id: {e}")))?;
+    if ja_tem == 0 {
+        sqlx::raw_sql(SQL_MIGRACAO_120)
+            .execute(pool)
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("falha ao aplicar migração 120: {e}")))?;
+    } else {
+        sqlx::raw_sql(
+            "CREATE INDEX IF NOT EXISTS idx_servidores_ssh_cf_access \
+                 ON servidores_ssh(cf_access_token_cofre_id) \
+                 WHERE cf_access_token_cofre_id IS NOT NULL; \
+             CREATE TRIGGER IF NOT EXISTS trg_srv_cf_access_transporte_ins \
+             BEFORE INSERT ON servidores_ssh \
+             WHEN NEW.cf_access_token_cofre_id IS NOT NULL \
+              AND NEW.transporte != 'cloudflared_access' \
+             BEGIN \
+                 SELECT RAISE(ABORT, 'servidor.cf_access_token_so_cloudflared'); \
+             END; \
+             CREATE TRIGGER IF NOT EXISTS trg_srv_cf_access_transporte_upd \
+             BEFORE UPDATE OF transporte, cf_access_token_cofre_id ON servidores_ssh \
+             WHEN NEW.cf_access_token_cofre_id IS NOT NULL \
+              AND NEW.transporte != 'cloudflared_access' \
+             BEGIN \
+                 SELECT RAISE(ABORT, 'servidor.cf_access_token_so_cloudflared'); \
+             END;",
+        )
+        .execute(pool)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("falha ao garantir objetos da migração 120: {e}")))?;
+    }
+    Ok(())
+}
+
 /// Aplica `SQL_MIGRACAO_008` de forma idempotente em `eventos.db`.
 pub async fn aplicar_migracao_008(pool: &SqlitePool) -> Result<(), Recusa> {
     sqlx::raw_sql(SQL_MIGRACAO_008)
