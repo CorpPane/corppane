@@ -3055,7 +3055,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3a.css",
-        "37b95807a5350435824a694908c85c47254fb5eda1d8bcbe22e5c155507c3805",
+        "ec640a66b57bf8740ee17e981a91a171dc3dc609a92a295cc8c0cb7d34e7445d",
     ),
     (
         "ativos/css/lazy/n3b-agenda.css",
@@ -3347,7 +3347,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-conversa.js",
-        "d9c7461ce2bbce62b4764ea7b00d85cc7fc919c45ceb8085a4e18b08f1b7f1f5",
+        "a0e352a1368f65124b782059b79dbbdb8f3adb23f0308ce22f0550d64de21568",
     ),
     (
         "ativos/js/lazy/n3a-coordenacao.js",
@@ -3408,6 +3408,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     (
         "ativos/js/lazy/n3a-sw.js",
         "bb2b3d268266cf0ae3dda58709b06f620984b608e215524f5e23c7f3a9978524",
+    ),
+    (
+        "ativos/js/lazy/n3a-tabela-chat.js",
+        "1053f6fbde738e1f1918ae8c08ce955ce28b03ef064b3fce7ce6090b657fbe35",
     ),
     (
         "ativos/js/lazy/n3a-texto-chat.js",

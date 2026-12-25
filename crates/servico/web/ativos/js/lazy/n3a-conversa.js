@@ -17,6 +17,7 @@ import { Paleta, Anexos, ligarSoltar, protegerSegredos, dialogoAgendar, dialogoS
 import { mascararSegredosNaConversa, mascararSegredosNaFila } from './n3a-mascara-segredo.js';
 import { marcarLeitura, numCursor } from './n3a-leituras.js';
 import { realcarBlocosNaConversa } from './realce-codigo.js';
+import { tabelasNaProsa, copiaDoFragmento } from './n3a-tabela-chat.js';
 import { ligarSimbolos } from './simbolos-agentes.js';
 import { ligarTopoConversa, atualizarTopoConversa } from './n3a-topo-conversa.js';
 import { resolverIdentidadeConversa, copiarTextoSeguro } from './n3a-identidade-conversa.js';
@@ -2024,27 +2025,31 @@ function copiarCaminhoCompleto(code) {
   copiarTextoComFeedback(code, full, `Caminho copiado: ${curto}`);
 }
 
-/** Reconstrói texto copiado substituindo caminhos encurtados pelo caminho completo. */
-export function textoCopiadoComCaminhosCompletos(raiz, sel) {
+const SEL_CAMINHO_CURTO = '.n3a-cam-curto[data-caminho-completo], .n3a-arq-chip[data-caminho-completo]';
+
+/**
+ * Cópia de um trecho da conversa que tem caminho encurtado ou tabela (#105381): `{ texto, html }`
+ * com o caminho inteiro, as quebras de linha dos blocos e as células separadas por tabulação
+ * (antes o `textContent` grudava o trecho numa linha só e a tabela não colava). `null` deixa a
+ * cópia nativa do navegador.
+ */
+export function copiaDaSelecao(raiz, sel) {
   if (!raiz || !sel || sel.isCollapsed || !sel.rangeCount) return null;
   const range = sel.getRangeAt(0);
   const comum = range.commonAncestorContainer;
   const elComum = comum && comum.nodeType === 1 ? comum : comum && comum.parentElement;
   if (!elComum || !raiz.contains(elComum)) return null;
-  const unico = typeof elComum.closest === 'function'
-    ? elComum.closest('.n3a-cam-curto[data-caminho-completo], .n3a-arq-chip[data-caminho-completo]')
-    : null;
-  if (unico) return unico.getAttribute('data-caminho-completo');
+  const unico = typeof elComum.closest === 'function' ? elComum.closest(SEL_CAMINHO_CURTO) : null;
+  if (unico) return { texto: unico.getAttribute('data-caminho-completo'), html: null };
   const frag = range.cloneContents();
-  if (frag.querySelectorAll) {
-    for (const ac of [...frag.querySelectorAll('.n3a-arq-acoes')]) ac.remove();
-  }
-  const nos = frag.querySelectorAll
-    ? [...frag.querySelectorAll('.n3a-cam-curto[data-caminho-completo], .n3a-arq-chip[data-caminho-completo]')]
-    : [];
-  if (!nos.length) return null;
-  for (const n of nos) n.textContent = n.getAttribute('data-caminho-completo') || n.textContent;
-  return frag.textContent;
+  if (!frag.querySelector || !frag.querySelector(`${SEL_CAMINHO_CURTO}, table, tr, td, th`)) return null;
+  return copiaDoFragmento(frag);
+}
+
+/** Texto copiado com os caminhos encurtados por inteiro (só o text/plain de `copiaDaSelecao`). */
+export function textoCopiadoComCaminhosCompletos(raiz, sel) {
+  const copia = copiaDaSelecao(raiz, sel);
+  return copia ? copia.texto : null;
 }
 
 function acionarCodeCaminho(code, pastaConversa) {
@@ -2068,6 +2073,8 @@ function ligarCaminhosCurtos(c) {
   const rodar = () => {
     agendado = false;
     if (!c.destruida) {
+      // antes dos outros: as células recebem os mesmos nós que eles encurtam e transformam
+      tabelasNaProsa(c.lt);
       processarLinksArquivosNaProsa(c.lt, { pastaConversa: pasta() });
       encurtarCaminhosNaProsa(c.lt, { pastaConversa: pasta() });
       realcarBlocosNaConversa(c.lt);
@@ -2099,9 +2106,10 @@ function ligarCaminhosCurtos(c) {
   });
   c.lt.addEventListener('copy', (e) => {
     if (!e.clipboardData || typeof window === 'undefined' || typeof window.getSelection !== 'function') return;
-    const completo = textoCopiadoComCaminhosCompletos(c.lt, window.getSelection());
-    if (completo !== null) {
-      e.clipboardData.setData('text/plain', completo);
+    const copia = copiaDaSelecao(c.lt, window.getSelection());
+    if (copia) {
+      e.clipboardData.setData('text/plain', copia.texto);
+      if (copia.html) e.clipboardData.setData('text/html', copia.html);
       e.preventDefault();
     }
   });
