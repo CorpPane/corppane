@@ -30,7 +30,9 @@ before(async () => {
   porti = await import(js('lazy/n3a-porti.js'));
 });
 
-after(() => {
+after(async () => {
+  E.limparEstado();
+  await new Promise((r) => setTimeout(r, 130)); // as listas agendam desenho (50 e 100 ms), e ele precisa do DOM
   globalThis.fetch = fetchOrig;
   desinstalar();
 });
@@ -287,6 +289,42 @@ function servidorDeAvisos(lista, { sobra = 0 } = {}) {
   };
   return srv;
 }
+
+// Cada chat que o lote conclui manda o seu sessao.situacao, até 500 seguidos (lazy/n3a-lembrete.js).
+describe('Rajada de sessao.situacao', () => {
+  beforeEach(() => logar());
+  const concluida = (sessao, extra = {}) => ({ sessao, conversa_id: 1, situacao: 'concluida', resumo: '', espera: '', esperando_ok: false, motivo_espera: '', ...extra });
+
+  test('cem eventos seguidos não custam cem desenhos da lista, e o último já mostra todos', async () => {
+    lemb.ligarCasca();
+    await new Promise((r) => setTimeout(r, 130)); // sobra de outro teste
+    E.estado.sessoesSituacao = 'ok';
+    for (let i = 0; i < 100; i++) E.estado.sessoes.set(`s-${i}`, { sessao: `s-${i}`, titulo: `Chat ${i}`, estado: 'fechada', orq: { esperando_ok: true, motivo_espera: 'subir' } });
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const v = new vistas.VistaConversas(raiz, { aoAbrir() {}, aoNova() {}, aoRecarregar() {} });
+    v.filtro = 'concluidas';
+    v.render();
+    const naTela = () => raiz.querySelectorAll('.cartao-sessao').length;
+    assert.equal(naTela(), 0);
+    const desenhar = v.render;
+    let desenhos = 0;
+    v.render = () => { desenhos++; desenhar.call(v); };
+    for (let i = 0; i < 100; i++) lemb.tratarEventoSituacao(concluida(`s-${i}`));
+    assert.equal(desenhos, 1, 'um na hora');
+    await new Promise((r) => setTimeout(r, 130));
+    assert.ok(desenhos <= 3, `${desenhos} desenhos: na hora, o que a própria lista agenda (vistas.js) e o do fim`);
+    assert.equal(naTela(), 100);
+  });
+
+  test('concluída que a lista não carregou não vira cartão só com o código; a que espera ok continua entrando', () => {
+    lemb.tratarEventoSituacao(concluida('s-antiga'));
+    assert.equal(E.estado.sessoes.has('s-antiga'), false);
+    lemb.tratarEventoSituacao(concluida('s-espera', { situacao: 'esperando', esperando_ok: true, motivo_espera: 'subir' }));
+    lemb.tratarEventoSituacao(concluida('s-duvida', { esperando_ok: true, motivo_espera: 'duvida' }));
+    assert.deepEqual([...E.estado.sessoes.keys()], ['s-espera', 's-duvida']);
+  });
+});
 
 describe('Marcar todos como lidos (n3a-porti.js)', () => {
   let v = null;

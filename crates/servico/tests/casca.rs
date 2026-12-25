@@ -3415,7 +3415,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-lembrete.js",
-        "3bf2aabb7cb4018580a65886cdfbb6682e6caab98d82376b3ca394f35f13459c",
+        "bc47ef317b706bc8e479b0602b1bf5f8394a149764716267cdd0f567b7d3ee51",
     ),
     (
         "ativos/js/lazy/n3a-markdown-chat.js",
