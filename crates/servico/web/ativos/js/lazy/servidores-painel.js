@@ -530,11 +530,16 @@ export function montarPainelServidores(el, deps = {}) {
       }, ROTULO_AMBIENTE[item.ambiente] || txt(item.ambiente))
       : null;
 
+    const badgeAcessoLivre = !ehNo && item.acesso_livre_agentes
+      ? h('span.selo.ok', { title: 'VPS gerida pelos agentes: operação SSH sem aprovação por comando' }, 'Acesso livre')
+      : null;
+
     const cab = h('div.srv-card-cab',
       h(`span.led.${classeLed(est)}`, { title: ROTULO_ESTADO_SRV[est] || est }),
       h('strong', revelarSpan('', item.nome || id, 'Servidor')),
       h('span.selo', transpRotulo),
       badgeAmb,
+      badgeAcessoLivre,
       h('span.selo', ROTULO_ESTADO_SRV[est] || est),
       h('span.srv-rtt', rtt),
       h('span.apoio', rotuloSonda(item, ehNo)),
@@ -559,7 +564,9 @@ export function montarPainelServidores(el, deps = {}) {
       ? h('p.srv-desc', revelarSpan('', txt(item.descricao).trim()))
       : null;
 
-    const tagsArr = !ehNo && Array.isArray(item.tags) ? item.tags.filter((t) => txt(t).trim()).slice(0, 6) : [];
+    const tagsArr = !ehNo && Array.isArray(item.tags)
+      ? item.tags.filter((t) => { const s = txt(t).trim(); return s && s !== 'acesso-livre-agentes'; }).slice(0, 6)
+      : [];
     const blocoTags = tagsArr.length > 0
       ? h('div.srv-tags', ...tagsArr.map((t) => h('span.srv-tag', revelarSpan('', txt(t).trim()))))
       : null;

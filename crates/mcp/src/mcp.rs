@@ -1520,11 +1520,11 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
         def_tool(
             prefixo,
             "rotinas",
-            "Consulta ou propõe alterações em rotinas recorrentes do SO (sujeitas à aprovação humana).",
+            "Consulta, pausa, retoma ou propõe alterações em rotinas recorrentes do SO (pausar/retomar executam na hora quando pedidos pela pessoa; criar/alterar vão para aprovação humana).",
             json!({
                 "type": "object",
                 "properties": {
-                    "acao": { "type": "string", "enum": ["listar", "propor", "historico"] },
+                    "acao": { "type": "string", "enum": ["listar", "propor", "historico", "pausar", "retomar"] },
                     "slug": { "type": "string", "maxLength": 80 },
                     "nota": { "type": "string", "maxLength": 500 },
                     "campos": { "type": "object" }
@@ -4111,7 +4111,7 @@ impl ServidorMcp {
                 }
             }
             "rotinas" => {
-                validar_acao_enum(args_obj, "rotinas", &["listar", "propor", "historico"])?;
+                validar_acao_enum(args_obj, "rotinas", &["listar", "propor", "historico", "pausar", "retomar"])?;
             }
             "fiscal_subidas" => {
                 validar_acao_enum(

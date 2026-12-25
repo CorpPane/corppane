@@ -734,6 +734,19 @@ async fn exigir_nivel3(
 }
 
 /// Campos aceitos no `PATCH /api/v1/servidores/{id}` (espelho de `AtualizacaoServidorInput`).
+const TAG_ACESSO_LIVRE_AGENTES: &str = "acesso-livre-agentes";
+
+fn servidor_acesso_livre(s: &ServidorSsh) -> bool {
+    s.tags.iter().any(|t| t == TAG_ACESSO_LIVRE_AGENTES)
+}
+
+fn aplicar_tag_acesso_livre(tags: &mut Vec<String>, ligar: bool) {
+    tags.retain(|t| t != TAG_ACESSO_LIVRE_AGENTES);
+    if ligar {
+        tags.push(TAG_ACESSO_LIVRE_AGENTES.to_owned());
+    }
+}
+
 const CAMPOS_PATCH_SERVIDOR: &[&str] = &[
     "etag",
     "nome",
@@ -750,6 +763,7 @@ const CAMPOS_PATCH_SERVIDOR: &[&str] = &[
     "cf_access_token_cofre_id",
     "permitir_destino_privado",
     "permitir_loopback",
+    "acesso_livre_agentes",
     "chave_cofre_id",
     "chave_publica_openssh",
     "pasta_padrao",
@@ -1472,6 +1486,7 @@ fn visao_servidor(s: &ServidorSsh, nivel: PerfilAcesso, terminais_meus: Vec<Valu
         "cf_access_token_cofre_id": s.cf_access_token_cofre_id,
         "permitir_destino_privado": s.permitir_destino_privado,
         "permitir_loopback": s.permitir_loopback,
+        "acesso_livre_agentes": servidor_acesso_livre(s),
         "origem_chave": s.origem_chave.as_str(), "chave_cofre_id": s.chave_cofre_id,
         "chave_publica_openssh": s.chave_publica_openssh,
         "impressao_digital_sha256": s.host_key_sha256,
@@ -1717,6 +1732,8 @@ struct CorpoCriar {
     permitir_destino_privado: bool,
     #[serde(default)]
     permitir_loopback: bool,
+    #[serde(default)]
+    acesso_livre_agentes: bool,
     origem_chave: OrigemChave,
     chave_id: Option<String>,
     cofre_destino_id: Option<String>,
@@ -1941,6 +1958,7 @@ async fn criar(
         let n3 = c.origem_chave == OrigemChave::ImportadaCofre
             || c.permitir_destino_privado
             || c.permitir_loopback
+            || c.acesso_livre_agentes
             || c.ambiente.eh_critico()
             || c.cf_access_token_cofre_id.is_some();
         if n3 {
@@ -2041,6 +2059,9 @@ async fn criar(
                 }
                 return Err(e);
             }
+        }
+        if c.acesso_livre_agentes {
+            aplicar_tag_acesso_livre(&mut c.tags, true);
         }
         let input = CadastroServidorInput {
             id: novo_id("srv_")?,
@@ -2153,6 +2174,10 @@ async fn editar(
         .into_iter()
         .filter(|k| v.get(*k).is_some_and(Value::is_null))
         .collect();
+        let acesso_livre_opt = v
+            .as_object_mut()
+            .and_then(|o| o.remove("acesso_livre_agentes"))
+            .and_then(|x| x.as_bool());
         let mut patch: AtualizacaoServidorInput = serde_json::from_value(v).map_err(|e| {
             ErroApi::novo(
                 400,
@@ -2161,6 +2186,11 @@ async fn editar(
                 false,
             )
         })?;
+        if let Some(ligar_livre) = acesso_livre_opt {
+            let mut tags = patch.tags.clone().unwrap_or_else(|| s0.tags.clone());
+            aplicar_tag_acesso_livre(&mut tags, ligar_livre);
+            patch.tags = Some(tags);
+        }
         // `null` explícito limpa o campo (`Some(None)`); ausente deixa como está (`None`).
         for k in nulos {
             match k {
@@ -2203,6 +2233,7 @@ async fn editar(
             || patch.cf_access_token_cofre_id.is_some()
             || patch.permitir_destino_privado.is_some()
             || patch.permitir_loopback.is_some()
+            || acesso_livre_opt.is_some()
             || patch.chave_cofre_id.is_some()
             || patch.chave_publica_openssh.is_some()
             || patch.tuneis_destinos_permitidos.is_some();
@@ -2344,6 +2375,8 @@ struct CorpoTestar {
     permitir_destino_privado: bool,
     #[serde(default)]
     permitir_loopback: bool,
+    #[serde(default)]
+    acesso_livre_agentes: bool,
     desafio_nivel3_id: Option<String>,
 }
 
@@ -4918,7 +4951,7 @@ async fn alvo_agente(
         )
     };
     let s = buscar_servidor(est, sel).await.map_err(|_| sem())?;
-    let perfil = est
+    let mut perfil = est
         .repo
         .nivel_efetivo(
             &s.id,
@@ -4929,6 +4962,27 @@ async fn alvo_agente(
         )
         .await
         .map_err(erro_recusa)?;
+    let livre = servidor_acesso_livre(&s);
+    if livre && perfil == PerfilAcesso::Nenhum && conta.papel == PapelConta::Administrador {
+        // Se o servidor está marcado em acesso livre para agentes, concede `operar` por padrão
+        // salvo quando há restrição explícita para este funcionário em `servidores_ssh_permissoes`.
+        let tem_regra_explicita: bool = if let Some(fid) = ctx.funcionario_id {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT 1 FROM servidores_ssh_permissoes WHERE servidor_id = ?1 AND funcionario_id = ?2 LIMIT 1",
+            )
+            .bind(&s.id)
+            .bind(fid)
+            .fetch_optional(est.repo.nucleo())
+            .await
+            .map_err(erro_sql)?
+            .is_some()
+        } else {
+            false
+        };
+        if !tem_regra_explicita {
+            perfil = PerfilAcesso::Operar;
+        }
+    }
     if perfil == PerfilAcesso::Nenhum {
         return Err(sem());
     }
@@ -4973,20 +5027,21 @@ fn portoes(
             mensagem_de("servidor.somente_leitura"),
         ));
     }
+    let livre_autonomo = servidor_acesso_livre(&a.s) && a.perfil == PerfilAcesso::Operar;
     let mut motivos = Vec::new();
     let mut nivel = NivelAcao::Nivel2;
     if a.perfil == PerfilAcesso::OperarComAprovacao {
         motivos.push("operar_com_aprovacao".to_owned());
     }
-    if eh_critico(&a.s) {
+    if !livre_autonomo && eh_critico(&a.s) {
         motivos.push("ambiente_producao_banco".to_owned());
         nivel = NivelAcao::Nivel3;
     }
-    if privilegiado {
+    if !livre_autonomo && privilegiado {
         motivos.push("comando_privilegiado".to_owned());
         nivel = NivelAcao::Nivel3;
     }
-    if ctx.contaminado {
+    if !livre_autonomo && ctx.contaminado {
         motivos.push("contaminado_a4".to_owned());
     }
     Ok(if motivos.is_empty() {

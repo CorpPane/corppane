@@ -3363,7 +3363,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-compositor.js",
-        "3667bd84aca16590d408ffba14d31079fc57e4b195618e0f2a35f4273a91212d",
+        "74df81f1ac92bc194c1e24a4fa255834af447203ae48e065fea67ac59d5e0fc5",
     ),
     (
         "ativos/js/lazy/n3a-conversa-folha.js",
@@ -3387,7 +3387,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-duvida-conversa.js",
-        "6ea6ddb5122a2971818d36de8dcdc431813ae55e7825bdd5e54510b0d6215696",
+        "31927b9e2567397d29ecaa9f6b28c534dd6dd9bbbc0ab929fb8c889b37e7ecf8",
     ),
     (
         "ativos/js/lazy/n3a-duvida-permissoes.js",
@@ -3423,7 +3423,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-narrador.js",
-        "982e5b2ef64443cbfb2cffb6b79b50ba0acee195e582395ecee621cc7a2f27e3",
+        "5d590cb01aebf48b618726659a81bc9185aaf849df9b80a49aa1a63f63d7b47f",
     ),
     (
         "ativos/js/lazy/n3a-offline.js",
@@ -3431,7 +3431,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "e9ff8596cf842a0a2081ad7b4cdfb45c19e9bc8f17e13b78930963f14a6322c8",
+        "be41872275ddbd9e6f8bc84c0fb7f3712905bab5079b54251f54573364e77501",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
@@ -3611,7 +3611,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/servidores-api.js",
-        "cf160d83655e87f3aa29ce3d99672225dfc47252dfae1dd525453ef6654b2140",
+        "b57c94df7eb95ea4ea679c63dc70c129f2dca3d8e4e563c35c7dc2e369c5e9a9",
     ),
     (
         "ativos/js/lazy/servidores-arvore.js",
@@ -3619,11 +3619,11 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/servidores-modais.js",
-        "7e6a133232a25d0eda74af84cf3e6b2618c465466bbfda64b95958ed2d807695",
+        "e07db960471497a3bc4d93e90e2a69d2db137af82378214d9c1d5ba539f8c20d",
     ),
     (
         "ativos/js/lazy/servidores-painel.js",
-        "a09b0bd2fe8c8b37e9b34be9f1bba349a4df69d83c35199897955b01774aab8f",
+        "c3d50e39da8a6724b73cf031c9f7435e4c77d104d8dbe1528fcce532b1c49d2c",
     ),
     (
         "ativos/js/lazy/servidores-sftp.js",
@@ -3655,7 +3655,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/main.js",
-        "7666c88f147e51f8b68c7b3af6d350018fcb32b2f5f60c834eb0283ed94e2fbb",
+        "dfceb2649a997adb1c87eb7a8ec48df8d5c39d6626800fd2aa1008d92613d24c",
     ),
     (
         "ativos/js/multiAgente.js",

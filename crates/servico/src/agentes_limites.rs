@@ -3208,10 +3208,14 @@ async fn montar_contexto_continuidade_failover(
     provedor_destino: &str,
     modelo_destino: Option<&str>,
 ) -> String {
+    // Inclui tanto `mensagem.pedaco` (respostas do agente) quanto `turno.inicio` (mensagens reais
+    // enviadas pela pessoa / colega / rotina em `dados.pedido.texto`), filtrando antes do LIMIT
+    // para que centenas de eventos `ferramenta`/`uso` não apaguem o último pedido da pessoa.
     let linhas: Vec<String> = sqlx::query_scalar(
         "SELECT envelope_json FROM eventos_consumo \
           WHERE sessao_id = ?1 AND evento_id IS NOT NULL \
-          ORDER BY evento_id DESC LIMIT 120",
+            AND (envelope_json LIKE '%\"mensagem.pedaco\"%' OR envelope_json LIKE '%\"turno.inicio\"%') \
+          ORDER BY evento_id DESC LIMIT 400",
     )
     .bind(sessao_id)
     .fetch_all(srv.banco.pool_eventos())
@@ -3221,12 +3225,65 @@ async fn montar_contexto_continuidade_failover(
     let mut blocos: Vec<String> = Vec::new();
     let mut chave_atual: Option<(String, Value)> = None;
     let mut partes_atual: Vec<String> = Vec::new();
+    let mut ultimo_pedido_pessoa: Option<String> = None;
+
+    let fechar_pendente = |chave_atual: &mut Option<(String, Value)>,
+                           partes_atual: &mut Vec<String>,
+                           blocos: &mut Vec<String>| {
+        if let Some((de_ant, _)) = chave_atual.take()
+            && !partes_atual.is_empty()
+        {
+            partes_atual.reverse();
+            let rotulo = if de_ant == "pessoa" {
+                "Pedido da pessoa"
+            } else {
+                "Resposta anterior"
+            };
+            blocos.push(format!("[{rotulo}]: {}", partes_atual.concat()));
+            partes_atual.clear();
+        }
+    };
 
     for raw in linhas {
         let Ok(e) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        if e["no"].as_str() != Some(no_id) || e["nome"].as_str() != Some("mensagem.pedaco") {
+        if e["no"].as_str() != Some(no_id) {
+            continue;
+        }
+        let nome = e["nome"].as_str().unwrap_or_default();
+        if nome == "turno.inicio" {
+            fechar_pendente(&mut chave_atual, &mut partes_atual, &mut blocos);
+            let d = &e["dados"];
+            let texto = d["pedido"]["texto"]
+                .as_str()
+                .or_else(|| d["texto"].as_str())
+                .unwrap_or_default()
+                .trim();
+            if texto.is_empty() {
+                continue;
+            }
+            let origem = d["origem"]
+                .as_str()
+                .or_else(|| d["pedido"]["origem"].as_str())
+                .unwrap_or("pessoa");
+            // Não duplica o próprio texto de uma troca anterior encadeada.
+            if texto.starts_with("[Troca automática no limite (") {
+                continue;
+            }
+            if ultimo_pedido_pessoa.is_none() && origem == "pessoa" {
+                ultimo_pedido_pessoa = Some(texto.to_owned());
+            }
+            let rotulo = match origem {
+                "pessoa" => "Pedido da pessoa",
+                "colega" => "Mensagem de colega",
+                "rotina" => "Disparo de rotina",
+                _ => "Pedido",
+            };
+            blocos.push(format!("[{rotulo}]: {texto}"));
+            continue;
+        }
+        if nome != "mensagem.pedaco" {
             continue;
         }
         let d = &e["dados"];
@@ -3243,15 +3300,8 @@ async fn montar_contexto_continuidade_failover(
             Some(c) if *c == chave => {
                 partes_atual.push(texto.to_owned());
             }
-            Some((de_ant, _)) => {
-                partes_atual.reverse();
-                let rotulo = if de_ant == "pessoa" {
-                    "Pedido"
-                } else {
-                    "Resposta anterior"
-                };
-                blocos.push(format!("[{rotulo}]: {}", partes_atual.concat()));
-                partes_atual.clear();
+            Some(_) => {
+                fechar_pendente(&mut chave_atual, &mut partes_atual, &mut blocos);
                 partes_atual.push(texto.to_owned());
                 chave_atual = Some(chave);
             }
@@ -3261,17 +3311,7 @@ async fn montar_contexto_continuidade_failover(
             }
         }
     }
-    if let Some((de_ant, _)) = chave_atual
-        && !partes_atual.is_empty()
-    {
-        partes_atual.reverse();
-        let rotulo = if de_ant == "pessoa" {
-            "Pedido"
-        } else {
-            "Resposta anterior"
-        };
-        blocos.push(format!("[{rotulo}]: {}", partes_atual.concat()));
-    }
+    fechar_pendente(&mut chave_atual, &mut partes_atual, &mut blocos);
     blocos.reverse();
 
     let mut selecionados: Vec<String> = Vec::new();
@@ -3298,10 +3338,20 @@ async fn montar_contexto_continuidade_failover(
          automática não é uma nova aprovação humana para deploy, gasto ou envio externo."
     );
     let rodape = "Continue exatamente de onde o trabalho anterior parou, sem refazer o que já foi concluído.";
-    if resumo.is_empty() {
-        format!("{cab}\n\n{rodape}")
-    } else {
-        format!("{cab}\n\nContexto recente da conversa anterior:\n{resumo}\n\n{rodape}")
+    let destaque_pedido = ultimo_pedido_pessoa
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let p_corte = nucleo_arquivos_eventos::texto::cortar_chars(p, 2_500, true);
+            format!("Última mensagem enviada pela pessoa antes do limite:\n{p_corte}")
+        });
+    match (resumo.is_empty(), destaque_pedido) {
+        (true, None) => format!("{cab}\n\n{rodape}"),
+        (true, Some(ped)) => format!("{cab}\n\n{ped}\n\n{rodape}"),
+        (false, None) => format!("{cab}\n\nContexto recente da conversa anterior:\n{resumo}\n\n{rodape}"),
+        (false, Some(ped)) => {
+            format!("{cab}\n\nContexto recente da conversa anterior:\n{resumo}\n\n{ped}\n\n{rodape}")
+        }
     }
 }
 

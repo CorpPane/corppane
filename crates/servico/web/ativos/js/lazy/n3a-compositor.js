@@ -53,12 +53,12 @@ const MODELOS_USO = Object.freeze({
   senha: { tipo: 'senha', uso: 'intermediado', rotulo: 'Senha de site (só navegador, nunca vai a comando)' },
 });
 
-async function aplicarModeloChave({ id, escopo, modo, obterDesafio }) {
-  if (!id || modo === 'intermediado') return true;
-  const spec = MODELOS_USO[modo];
-  if (!spec) return true;
+async function aplicarModeloChave({ id, escopo, modo, alvos = [], obterDesafio }) {
+  const alvosLimpos = Array.isArray(alvos) ? alvos.map((x) => String(x || '').trim()).filter(Boolean) : [];
+  if (!id || (modo === 'intermediado' && !alvosLimpos.length)) return true;
+  const spec = MODELOS_USO[modo] || MODELOS_USO.intermediado;
   const areaId = estado.areaAtiva || null;
-  const alvo = { chave_id: id, tipo: spec.tipo, uso: spec.uso, alvos: [], area_id: areaId };
+  const alvo = { chave_id: id, tipo: spec.tipo, uso: spec.uso, alvos: alvosLimpos, area_id: areaId };
   const desafio = await obterDesafio(escopo === 'pessoal' ? 'titular_reauth' : 'admin_nivel3', {
     acao_codigo: 'conexoes.chaves.modelo',
     alvo,
@@ -66,7 +66,7 @@ async function aplicarModeloChave({ id, escopo, modo, obterDesafio }) {
   if (!desafio) return false;
   await chamar(`/api/v1/conexoes/chaves/${enc(id)}/modelo`, {
     metodo: 'PUT',
-    corpo: { tipo: spec.tipo, uso: spec.uso, alvos: [], area_id: areaId, desafio_id: desafio },
+    corpo: { tipo: spec.tipo, uso: spec.uso, alvos: alvosLimpos, area_id: areaId, desafio_id: desafio },
     chave: novaChave(),
   });
   return true;
@@ -325,6 +325,15 @@ export function dialogoSegredo({ campo, aoInserir, obter, abaInicial = 'novo' } 
     carregarCofres(selCofre, cofres, btCriarCofre);
     const selUso = h('select.campo', { 'aria-label': 'Como o agente usa', 'data-campo': 'uso' },
       Object.entries(MODELOS_USO).map(([k, v]) => h('option', { value: k }, v.rotulo)));
+    const campoAlvos = h('input.campo.mono', {
+      type: 'text',
+      placeholder: 'api.servico.com (URL completa, separadas por vírgula, opcional)',
+      maxlength: '1000',
+      'aria-label': 'Alvos / URLs permitidos (opcional)',
+      'data-campo': 'alvos',
+      autocomplete: 'off',
+      spellcheck: 'false',
+    });
     const avisoProc = h('p.n3a-seg-aviso-proc', { hidden: true },
       'Com orq-chave, o processo filho recebe a variável no ambiente; um agente com shell consegue ler o valor. Bloqueado quando a conversa leu dado externo.');
     selUso.addEventListener('change', () => { avisoProc.hidden = selUso.value !== 'processo'; });
@@ -335,6 +344,7 @@ export function dialogoSegredo({ campo, aoInserir, obter, abaInicial = 'novo' } 
       h('label.n3a-campo', h('span', 'Valor secreto'), h('div.n3a-seg-valor-linha', campoValor, btVerValor)),
       h('label.n3a-campo', h('span', 'Cofre'), h('div.n3a-seg-cofre-linha', selCofre, btCriarCofre)),
       h('label.n3a-campo', h('span', 'Como o agente usa'), selUso),
+      h('label.n3a-campo', h('span', 'Alvos permitidos (URLs, opcional)'), campoAlvos),
       avisoProc);
 
     // --- Aba 2: Citar chave existente ---
@@ -425,10 +435,11 @@ export function dialogoSegredo({ campo, aoInserir, obter, abaInicial = 'novo' } 
         });
         const idCriada = resp && resp.dados && resp.dados.chave && resp.dados.chave.id;
         const modoUso = selUso.value || 'intermediado';
+        const alvos = campoAlvos.value.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
         let avisoExtra = false;
-        if (modoUso !== 'intermediado' && idCriada) {
+        if ((modoUso !== 'intermediado' || alvos.length > 0) && idCriada) {
           try {
-            const okMod = await aplicarModeloChave({ id: idCriada, escopo: cofre.escopo, modo: modoUso, obterDesafio });
+            const okMod = await aplicarModeloChave({ id: idCriada, escopo: cofre.escopo, modo: modoUso, alvos, obterDesafio });
             if (!okMod) avisoExtra = true;
           } catch {
             avisoExtra = true;

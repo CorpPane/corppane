@@ -4478,6 +4478,106 @@ impl ServicoRotinasSo {
         Ok((ligar, prox))
     }
 
+    /// Pausa ou retoma uma rotina existente diretamente pelo chat do agente quando o usuário
+    /// pede (sem exigir clique manual na tela). Recusa ligar proposta de criação ainda não
+    /// aprovada, respeita a área da conversa e espelha `agenda_itens` na mesma transação.
+    pub async fn alternar_pelo_chat(
+        &self,
+        p: &PessoaAgenda,
+        slug_raw: &str,
+        area_opt: Option<&str>,
+        ligar: bool,
+        agora_ms: i64,
+    ) -> Result<Value, Recusa> {
+        let slug = slug_raw.trim();
+        if slug.is_empty() {
+            return Err(Recusa::entrada_invalida(
+                "Informe o `slug` da rotina para pausar ou retomar.",
+            ));
+        }
+        let id: Option<(i64, String)> = sqlx::query_as(
+            "SELECT id, area_trabalho FROM rotinas_so WHERE email = ?1 AND slug = ?2 LIMIT 1",
+        )
+        .bind(&p.email)
+        .bind(slug)
+        .fetch_optional(&self.pool_nucleo)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let Some((id, area_rotina)) = id else {
+            return Err(Recusa::nao_encontrado(format!(
+                "Rotina `{slug}` não encontrada."
+            )));
+        };
+        if let Some(area) = area_opt.map(str::trim).filter(|a| !a.is_empty())
+            && !area_rotina.trim().is_empty()
+            && area_rotina.trim() != area
+        {
+            return Err(Recusa::proibido(format!(
+                "A rotina `{slug}` pertence à área `{area_rotina}`, fora desta conversa (`{area}`)."
+            )));
+        }
+        let atual = self.uma_rotina(&p.email, id).await?;
+        if ligar && Self::eh_proposta_criar_pendente(&atual) {
+            return Err(Recusa::conflito(
+                "Esta rotina é uma proposta pendente de aprovação. Aprove primeiro em Por ti.",
+            ));
+        }
+        let prox = if ligar {
+            proxima(&atual.cron, &atual.fuso, agora_ms)
+        } else {
+            None
+        };
+        let novo_alarme = if ligar { false } else { atual.alarme_ativo };
+        let novo_pend = if ligar {
+            atual.gatilho_pendente.as_str()
+        } else {
+            ""
+        };
+        let mut tx = self
+            .pool_nucleo
+            .begin()
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        sqlx::query(
+            "UPDATE rotinas_so \
+             SET ligada = ?, proxima_em = ?, alarme_ativo = ?, gatilho_pendente = ?, atualizado_em = ? \
+             WHERE id = ? AND email = ?",
+        )
+        .bind(i64::from(ligar))
+        .bind(prox)
+        .bind(i64::from(novo_alarme))
+        .bind(novo_pend)
+        .bind(agora_ms)
+        .bind(atual.id)
+        .bind(&p.email)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        espelhar_ligada_no_a6(&mut tx, atual.id, ligar, prox, agora_ms, "chat_agente")
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        self.anotar(
+            &p.email,
+            "chat_agente",
+            if ligar { "rotina-ligar" } else { "rotina-pausar" },
+            &atual.id.to_string(),
+            &atual.slug,
+            agora_ms,
+        )
+        .await;
+        Ok(json!({
+            "ok": true,
+            "id": atual.id,
+            "slug": atual.slug,
+            "nome": atual.nome,
+            "ligada": ligar,
+            "proxima_em": prox,
+        }))
+    }
+
     pub async fn aprovar_proposta(
         &self,
         p: &PessoaAgenda,

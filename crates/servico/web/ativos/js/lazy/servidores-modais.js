@@ -171,6 +171,7 @@ function modalConectar(apiSrv, store, deps) {
   const chkPrivado = h('input', { type: 'checkbox' });
   const chkLoopback = h('input', { type: 'checkbox' });
   const chkRo = h('input', { type: 'checkbox' });
+  const chkAcessoLivre = h('input', { type: 'checkbox' });
   const avisoAmb = h('div.faixa.erro', { hidden: true, role: 'status' },
     'Ambiente de PRODUÇÃO / BANCO: exige confirmação Nível 3 e ativa proteções reforçadas S-24.');
   const avisoRo = h('div.srv-aviso-ro', { hidden: true },
@@ -270,6 +271,7 @@ function modalConectar(apiSrv, store, deps) {
       usuario_restrito_ro: !!chkRo.checked,
       permitir_destino_privado: !!chkPrivado.checked,
       permitir_loopback: !!chkLoopback.checked,
+      acesso_livre_agentes: !!chkAcessoLivre.checked,
       origem_chave: selOrigem.value,
     };
     const pasta = txt(inPasta.value).trim();
@@ -427,6 +429,7 @@ function modalConectar(apiSrv, store, deps) {
       h('label.srv-cab', chkPrivado, h('span', 'Permitir destino em rede privada RFC 1918/ULA/CGNAT (Nível 3; metadados de nuvem seguem bloqueados)')),
       h('label.srv-cab', chkLoopback, h('span', 'Permitir destino em loopback (Nível 3)')),
       h('label.srv-cab', chkRo, h('span', 'Usuário remoto dedicado somente leitura sem privilégios')),
+      h('label.srv-cab', chkAcessoLivre, h('span', 'Acesso livre para agentes (VPS gerida pelos agentes, sem aprovação por comando; Nível 3)')),
       avisoRo,
       h('strong', '2. Credencial SSH no cofre'),
       campo('Origem da chave', selOrigem),
@@ -882,6 +885,7 @@ function modalEditar(srv, apiSrv, store) {
   const chkRo = h('input', { type: 'checkbox', checked: !!srv.usuario_restrito_ro });
   const chkPriv = h('input', { type: 'checkbox', checked: !!srv.permitir_destino_privado });
   const chkLoop = h('input', { type: 'checkbox', checked: !!srv.permitir_loopback });
+  const chkAcessoLivre = h('input', { type: 'checkbox', checked: !!srv.acesso_livre_agentes });
   const avisoReset = h('div.faixa.vez', { hidden: true },
     'Alterar host, porta ou hostname Access exige Nível 3, limpa o pin atual e retorna o servidor para aguardando_host_key.');
   const msg = h('p.erro-msg', { hidden: true, role: 'alert' });
@@ -902,6 +906,7 @@ function modalEditar(srv, apiSrv, store) {
     if (!!chkRo.checked !== !!srv.usuario_restrito_ro) p.usuario_restrito_ro = !!chkRo.checked;
     if (!!chkPriv.checked !== !!srv.permitir_destino_privado) p.permitir_destino_privado = !!chkPriv.checked;
     if (!!chkLoop.checked !== !!srv.permitir_loopback) p.permitir_loopback = !!chkLoop.checked;
+    if (!!chkAcessoLivre.checked !== !!srv.acesso_livre_agentes) p.acesso_livre_agentes = !!chkAcessoLivre.checked;
     return p;
   }
 
@@ -941,6 +946,7 @@ function modalEditar(srv, apiSrv, store) {
       h('label.srv-cab', chkRo, h('span', 'Usuário remoto dedicado somente leitura sem privilégios')),
       h('label.srv-cab', chkPriv, h('span', 'Permitir destino privado RFC 1918/ULA/CGNAT (Nível 3)')),
       h('label.srv-cab', chkLoop, h('span', 'Permitir loopback (Nível 3)')),
+      h('label.srv-cab', chkAcessoLivre, h('span', 'Acesso livre para agentes (VPS gerida pelos agentes, sem aprovação por comando; Nível 3)')),
       avisoReset, msg,
     ],
     rodape: [botao('Cancelar', {}, () => dlg.close()), btSalvar],

@@ -117,6 +117,35 @@ function falarViaNavegador(texto, { idioma = 'pt-BR', velocidade = 1, aoFim, g =
   return { modo: 'navegador', provedor, fallback, indisponivel: true };
 }
 
+/** Divide texto longo em blocos naturais por frase para reduzir a latência do 1º áudio na API. */
+export function fatiarTextoTts(texto, maxChars = 340) {
+  const limpo = String(texto || '').replace(/\s+/g, ' ').trim();
+  if (!limpo) return [];
+  if (limpo.length <= maxChars) return [limpo];
+  const partes = limpo.split(/(?<=[.!?…:;])\s+/);
+  const blocos = [];
+  let atual = '';
+  for (const p of partes) {
+    if (!p) continue;
+    if (!atual) {
+      atual = p;
+    } else if (atual.length + 1 + p.length <= maxChars) {
+      atual = `${atual} ${p}`;
+    } else {
+      blocos.push(atual);
+      atual = p;
+    }
+    while (atual.length > maxChars) {
+      let corte = atual.lastIndexOf(' ', maxChars);
+      if (corte < Math.floor(maxChars * 0.5)) corte = maxChars;
+      blocos.push(atual.slice(0, corte).trim());
+      atual = atual.slice(corte).trim();
+    }
+  }
+  if (atual) blocos.push(atual);
+  return blocos;
+}
+
 export async function tocarViaApiOuNavegador(texto, { velocidade = 1, voz = '', aoFim, aoErro, g = globalThis } = {}) {
   pararAudioApi();
   const ctl = typeof AbortController === 'function' ? new AbortController() : null;
@@ -141,16 +170,24 @@ export async function tocarViaApiOuNavegador(texto, { velocidade = 1, voz = '', 
     return tentarFallbackNavegador('Requisição de voz indisponível.');
   }
 
+  const buscarBloco = (bloco) => chamarFetch('/api/v1/voz/falar', {
+    method: 'POST',
+    headers: cabecalhosAuth({ 'Content-Type': 'application/json', 'X-Nucleo-Acao': '1' }),
+    body: JSON.stringify({ texto: bloco, ...(voz ? { voz } : {}), velocidade }),
+    credentials: 'same-origin',
+    cache: 'no-store',
+    signal: ctl ? ctl.signal : undefined,
+  });
+
+  // Se já sabemos que o servidor está em modo API e o texto é longo, fatiamos em frases
+  // e pré-buscamos a próxima frase enquanto a atual toca (menos latência no Mãos Livres).
+  const blocos = vozTtsModo === 'api' && String(texto || '').trim().length > 360
+    ? fatiarTextoTts(texto, 340)
+    : [String(texto || '')];
+
   let res;
   try {
-    res = await chamarFetch('/api/v1/voz/falar', {
-      method: 'POST',
-      headers: cabecalhosAuth({ 'Content-Type': 'application/json', 'X-Nucleo-Acao': '1' }),
-      body: JSON.stringify({ texto, ...(voz ? { voz } : {}), velocidade }),
-      credentials: 'same-origin',
-      cache: 'no-store',
-      signal: ctl ? ctl.signal : undefined,
-    });
+    res = await buscarBloco(blocos[0]);
   } catch (e) {
     if (e && e.name === 'AbortError') return { modo: 'cancelado', provedor: '', fallback: false };
     if (audioAtivo !== reg) return { modo: 'cancelado', provedor: '', fallback: false };
@@ -177,30 +214,47 @@ export async function tocarViaApiOuNavegador(texto, { velocidade = 1, voz = '', 
   }
 
   if (ct.startsWith('audio/')) {
+    vozTtsModo = 'api';
     try {
-      const buf = await res.arrayBuffer();
-      if (audioAtivo !== reg) return { modo: 'cancelado', provedor: '', fallback: false };
       const AC = g.AudioContext || g.webkitAudioContext;
       if (!AC) {
         return tentarFallbackNavegador('Reprodução de áudio indisponível neste navegador.');
       }
       const ctx = new AC();
       reg.ctx = ctx;
-      const decodificado = await ctx.decodeAudioData(buf);
-      if (audioAtivo !== reg) return { modo: 'cancelado', provedor: '', fallback: false };
-      const src = ctx.createBufferSource();
-      src.buffer = decodificado;
-      src.playbackRate.value = Number(velocidade) || 1;
-      src.connect(ctx.destination);
-      reg.src = src;
-      src.onended = () => {
-        if (audioAtivo === reg) {
-          audioAtivo = null;
-          try { ctx.close(); } catch { /* ignora */ }
-          if (aoFim) aoFim();
-        }
+      const tocarFila = async (resAtual, indice) => {
+        if (audioAtivo !== reg) return;
+        const proxProm = indice + 1 < blocos.length ? buscarBloco(blocos[indice + 1]).catch(() => null) : null;
+        const buf = await resAtual.arrayBuffer();
+        if (audioAtivo !== reg) return;
+        const decodificado = await ctx.decodeAudioData(buf);
+        if (audioAtivo !== reg) return;
+        const src = ctx.createBufferSource();
+        src.buffer = decodificado;
+        src.playbackRate.value = Number(velocidade) || 1;
+        src.connect(ctx.destination);
+        reg.src = src;
+        src.onended = async () => {
+          if (audioAtivo !== reg) return;
+          if (proxProm) {
+            const proxRes = await proxProm;
+            if (audioAtivo !== reg) return;
+            if (proxRes && proxRes.ok && lerCabecalho(proxRes, 'content-type').toLowerCase().startsWith('audio/')) {
+              try {
+                await tocarFila(proxRes, indice + 1);
+                return;
+              } catch { /* encerra limpo */ }
+            }
+          }
+          if (audioAtivo === reg) {
+            audioAtivo = null;
+            try { ctx.close(); } catch { /* ignora */ }
+            if (aoFim) aoFim();
+          }
+        };
+        src.start(0);
       };
-      src.start(0);
+      await tocarFila(res, 0);
       return { modo: 'api', provedor: provedorHeader || 'api', fallback: usouFallbackApi };
     } catch {
       if (audioAtivo !== reg) return { modo: 'cancelado', provedor: '', fallback: false };
@@ -299,14 +353,17 @@ export function narradorSuportado(g = globalThis) {
 }
 
 /**
- * Escolhe a melhor voz `pt-BR`, dando preferência estrita a `voice.localService === true`
- * (evita dependência de rede e falhas silenciosas em nuvem).
+ * Escolhe a melhor voz `pt-BR`: prioriza vozes neurais naturais (Google/Microsoft Natural/Luciana)
+ * em vez da voz robótica SAPI local; só cai para SAPI local se nenhuma neural existir.
  */
 export function escolherVozPtBr(vozes) {
   const lista = Array.isArray(vozes) ? vozes.filter((v) => v && typeof v.lang === 'string') : [];
   const ehPtBr = (v) => /^pt[-_]br$/i.test(v.lang.trim());
   const ehPt = (v) => /^pt([-_]|$)/i.test(v.lang.trim());
-  return lista.find((v) => ehPtBr(v) && v.localService === true)
+  const ehNatural = (v) => /natural|neural|google|francisca|antonio|thalita|luciana|joana/i.test(String(v.name || ''));
+  return lista.find((v) => ehPtBr(v) && ehNatural(v))
+    || lista.find((v) => ehPt(v) && ehNatural(v))
+    || lista.find((v) => ehPtBr(v) && v.localService === true)
     || lista.find((v) => ehPt(v) && v.localService === true)
     || lista.find((v) => ehPtBr(v))
     || lista.find((v) => ehPt(v))

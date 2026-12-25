@@ -525,7 +525,7 @@ async function trocarArea(novaAreaId) {
   limparModulosOnda3(false);
   abas?.limparTudoParaTroca();
   iniciarTrocaArea(novaAreaId);
-
+  // reabre fluxo SSE na nova area
   iniciarFluxoGlobal();
   carregarPrefsConversas(novaAreaId);
   abas?.restaurarParaArea(novaAreaId, null);

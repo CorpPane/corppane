@@ -5034,6 +5034,36 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                             };
                             self.rotinas_so.chamar_pelo_chat(&pessoa, &ent, t).await
                         }
+                        "pausar" | "retomar" => {
+                            if ctx.externo.is_some() {
+                                return Err(Recusa::proibido(
+                                    "Pausar ou retomar rotina pelo chat exige conversa interna autenticada.",
+                                ));
+                            }
+                            let ac =
+                                chamador_da_conversa(&self.nucleo, ctx.conversa_id, email_norm)
+                                    .await?;
+                            let ChamadorArea::Conversa { area_id, .. } = &ac else {
+                                return Err(Recusa::proibido(
+                                    "Operações de rotina pelo agente ficam na área da conversa.",
+                                ));
+                            };
+                            let area = area_id.trim();
+                            if area.is_empty() {
+                                return Err(Recusa::proibido(
+                                    "Conversa sem área ativa para rotinas.",
+                                ));
+                            }
+                            let slug = args
+                                .get("slug")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let res = self
+                                .rotinas_so
+                                .alternar_pelo_chat(&pessoa, slug, Some(area), acao == "retomar", t)
+                                .await?;
+                            Ok(serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned()))
+                        }
                         outra => Err(ferramenta_nao_ligada(&format!("rotinas/{outra}"))),
                     }
                 }

@@ -13,7 +13,7 @@ import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
 import { ligarAudioNoCampo } from './n3a-ditado.js';
 import { ouvirTexto } from './n3a-narrador.js';
-import { garantirCss } from './n3a-compositor.js';
+import { garantirCss, dialogoSegredo } from './n3a-compositor.js';
 import { sincronizarPermissoesNaDuvida } from './n3a-duvida-permissoes.js';
 import {
   resolverPlanoOpcaoDuvida,
@@ -233,6 +233,13 @@ function cartaoDuvidaConversa(d, aoMudar) {
         btRecolher.setAttribute('title', agora ? 'Expandir dúvida para responder' : 'Recolher dúvida para ler a conversa');
       })
     : null;
+  const btCofre = escreve
+    ? botao('Chave', {
+      classe: 'fantasma pequeno',
+      'data-acao': 'duvida-salvar-chave',
+      title: 'Guardar token/credencial no cofre e citar nesta dúvida sem expor o valor',
+    }, () => dialogoSegredo({ campo }))
+    : null;
   cartao = h(`article.cartao.permissao.duvida${recolhida ? '.recolhida' : ''}`, {
     'data-duvida': String(id),
     'data-recolhida': recolhida ? '1' : '0',
@@ -257,7 +264,7 @@ function cartaoDuvidaConversa(d, aoMudar) {
       : null,
     escreve ? elAudio : null,
     escreve
-      ? h('div.acoes.duv-acoes', campo, audioCtl.btMic, audioCtl.inputArquivo, botao('Responder', { classe: 'primario pequeno' }, () => enviar()))
+      ? h('div.acoes.duv-acoes', campo, audioCtl.btMic, audioCtl.inputArquivo, btCofre, botao('Responder', { classe: 'primario pequeno' }, () => enviar()))
       : eco ? null : h('div.perm-nota', { 'data-somente-leitura': '1' }, 'Somente leitura nesta área: quem responde é quem opera a área.'),
   );
   if (!eco) {
