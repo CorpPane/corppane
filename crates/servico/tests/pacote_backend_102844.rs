@@ -331,6 +331,7 @@ async fn item2_concluir_lote_modos_protecoes_auditoria_e_avisos() {
         (501, "Legada rodando", 1, t_velho, "sess-leg-501"),
         (502, "Legada com duvida", 0, t_velho, "sess-leg-502"),
         (503, "Legada com entrega", 0, t_velho, "sess-leg-503"),
+        (504, "Legada agendada", 0, t_velho, "sess-leg-504"),
         (20_001, "Zumbi limpa", 0, t_velho, "sess-nv-20001"),
         (20_002, "Zumbi agendada", 0, t_velho, "sess-nv-20002"),
         (20_003, "Recente limpa", 0, t - 60_000, "sess-nv-20003"),
@@ -384,16 +385,19 @@ async fn item2_concluir_lote_modos_protecoes_auditoria_e_avisos() {
     .await
     .unwrap();
 
-    sqlx::query(
-        "INSERT INTO agendados (email, conversa_id, texto, quando, estado, criado_em, atualizado_em) \
-         VALUES (?1, 20002, 'Lembrete', ?2, 'agendado', ?3, ?3)",
-    )
-    .bind(&email)
-    .bind(t + 3_600_000)
-    .bind(t)
-    .execute(pool)
-    .await
-    .unwrap();
+    for cid_ag in [504i64, 20_002] {
+        sqlx::query(
+            "INSERT INTO agendados (email, conversa_id, texto, quando, estado, criado_em, atualizado_em) \
+             VALUES (?1, ?2, 'Lembrete', ?3, 'agendado', ?4, ?4)",
+        )
+        .bind(&email)
+        .bind(cid_ag)
+        .bind(t + 3_600_000)
+        .bind(t)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
 
     let troca_legada_id: i64 = sqlx::query_scalar(
         "INSERT INTO trocas \
@@ -517,7 +521,7 @@ async fn item2_concluir_lote_modos_protecoes_auditoria_e_avisos() {
     assert_eq!(exec_ids.json()["ids"], json!([20_003]));
     assert_eq!(exec_ids.json()["concluidas"], json!(1));
 
-    for protegida in [501i64, 502, 503, 20_002] {
+    for protegida in [501i64, 502, 503, 504, 20_002] {
         let sit: String = sqlx::query_scalar("SELECT situacao FROM conversas WHERE id = ?1")
             .bind(protegida)
             .fetch_one(pool)

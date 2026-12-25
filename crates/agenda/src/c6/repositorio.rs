@@ -10583,8 +10583,6 @@ impl RepositorioC6 {
             };
 
             let mut total_dec = 0i64;
-            let mut rotinas_dec = 0i64;
-            let mut criticos_dec = 0i64;
             let mut ultima_ref = String::new();
 
             for av in &alvos {
@@ -10601,26 +10599,15 @@ impl RepositorioC6 {
                 .rows_affected();
                 if afetadas == 1 {
                     total_dec += 1;
-                    if matches!(av.origem_tipo.as_str(), "rotina" | "script") {
-                        rotinas_dec += 1;
-                    }
-                    if av.gravidade == "critico" {
-                        criticos_dec += 1;
-                    }
                     ultima_ref = av.ref_push.clone();
                 }
             }
 
-            let contadores = if total_dec > 0 {
-                decrementar_contadores_aviso_tx(
-                    conn,
-                    destinatario,
-                    total_dec,
-                    rotinas_dec,
-                    criticos_dec,
-                    agora_s,
-                )
-                .await?
+            // Recalcula `avisos_contadores` a partir da contagem real de `avisos_central`
+            // quando há leitura em lote ou `ids: None` (mesmo com `total_dec == 0`),
+            // reconciliando qualquer drift histórico para que "Marcar todos como lidos" zere.
+            let contadores = if ids.is_none() || total_dec > 0 {
+                reconciliar_contadores_avisos_tx(conn, destinatario, agora_s).await?
             } else {
                 carregar_contadores_avisos_tx(conn, destinatario).await?
             };
@@ -11503,6 +11490,45 @@ async fn decrementar_contadores_aviso_tx(
     Ok(ContadoresAvisos::from(row))
 }
 
+async fn reconciliar_contadores_avisos_tx(
+    conn: &mut SqliteConnection,
+    pessoa: &str,
+    agora_s: i64,
+) -> Result<ContadoresAvisos, ErroRepositorioC6> {
+    let (total, rotinas, criticos): (i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), \
+                COALESCE(SUM(CASE WHEN origem_tipo IN ('rotina', 'script') THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(CASE WHEN gravidade = 'critico' THEN 1 ELSE 0 END), 0) \
+           FROM avisos_central \
+          WHERE destinatario = ?1 AND lido_em IS NULL",
+    )
+    .bind(pessoa)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(mapear_erro_sqlx)?;
+
+    let row: ContadoresAvisosRow = sqlx::query_as(
+        "INSERT INTO avisos_contadores ( \
+            pessoa, nao_lidos_total, nao_lidos_rotinas, nao_lidos_criticos, atualizado_em \
+         ) VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT(pessoa) DO UPDATE SET \
+            nao_lidos_total = excluded.nao_lidos_total, \
+            nao_lidos_rotinas = excluded.nao_lidos_rotinas, \
+            nao_lidos_criticos = excluded.nao_lidos_criticos, \
+            atualizado_em = excluded.atualizado_em \
+         RETURNING nao_lidos_total, nao_lidos_rotinas, nao_lidos_criticos, atualizado_em",
+    )
+    .bind(pessoa)
+    .bind(total.max(0))
+    .bind(rotinas.max(0))
+    .bind(criticos.max(0))
+    .bind(agora_s)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(mapear_erro_sqlx)?;
+    Ok(ContadoresAvisos::from(row))
+}
+
 /// Fecha (marca `lido_em` e atualiza `avisos_contadores` + `leitura.atualizada`) avisos abertos
 /// de uma rotina/script cujo `chave_dedupe` começa com algum dos prefixos informados.
 async fn fechar_avisos_por_prefixo_tx(
@@ -11915,10 +11941,10 @@ async fn podar_avisos_lidos_antigos_tx(
                  AND id NOT IN ( \
                      SELECT id FROM avisos_central \
                       WHERE destinatario = ?1 \
-                      ORDER BY atualizado_em DESC, id DESC \
+                      ORDER BY atualizado_em DESC, criado_em DESC, id DESC \
                       LIMIT ?2 \
                  ) \
-               ORDER BY atualizado_em ASC, id ASC \
+               ORDER BY atualizado_em ASC, criado_em ASC, id ASC \
                LIMIT ?3 \
           )",
     )

@@ -1718,6 +1718,11 @@ async fn post_concluir_lote(
                          WHERE e.conversa_id = c.id \
                            AND e.estado IN ('pronta', 'aprovada', 'subindo') \
                     ) \
+                    AND NOT EXISTS ( \
+                        SELECT 1 FROM agendados a \
+                         WHERE a.email = c.email AND a.conversa_id = c.id \
+                           AND a.estado IN ('agendado', 'armado', 'mandando') \
+                    ) \
                   ORDER BY c.id ASC \
                   LIMIT ?2",
             )
