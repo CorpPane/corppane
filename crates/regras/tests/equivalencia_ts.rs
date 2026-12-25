@@ -726,7 +726,7 @@ async fn conclusao_atualizar_sino_idempotente_visto_e_reabertura() {
         let g = avisos.lock().expect("lock");
         assert_eq!(g.len(), 1);
         assert!(!g[0].grave);
-        assert_eq!(g[0].caminho, "/#duvidas");
+        assert_eq!(g[0].caminho, "/por-ti/entregaveis");
     }
 
     let est1 = svc
@@ -893,6 +893,23 @@ async fn conclusao_turno_fim_fallback_filtros_ruido_e_pendencia() {
         .expect("ok")
     );
     assert_eq!(avisos.lock().expect("lock").len(), 1);
+    let est_fb = svc
+        .estado(&eu, &OpcoesEstado::default(), BASE_T + 3_000)
+        .await
+        .expect("estado fallback");
+    let c_fb = est_fb
+        .conversas
+        .iter()
+        .find(|x| x.id == cid)
+        .expect("conv fallback");
+    assert!(c_fb.conferir);
+    assert_eq!(
+        c_fb.resumo,
+        "Relatorio mensal consolidado e salvo na pasta de entregas."
+    );
+    let mudar_visto: nucleo_regras::regras::EntradaMudarConversa =
+        serde_json::from_str(r#"{"visto":true}"#).expect("EntradaMudarConversa visto parcial");
+    assert!(mudar_visto.visto && !mudar_visto.concluir);
 
     // B) Ruido bloqueado: conversa de rotina nao notifica
     let cid_rot = inserir_conversa_sql(

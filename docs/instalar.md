@@ -108,13 +108,14 @@ Ou, com o convite que a tela mostra junto com o código (um texto só, que come�
 
 O convite fixa a chave do servidor: se o servidor do outro lado tiver outra chave, o motor recusa e não guarda nada. Se o servidor usa uma autoridade própria no canal dos nós, o convite leva também essa raiz, e o motor passa a confiar só nela para esse servidor, sem precisar instalá-la no sistema. A conferência da impressão na tela continua igual.
 
-## 6. Serviço de usuário do systemd
+## 6. Pasta padrão, política e serviço de usuário do systemd
 
 ```
-scripts/instalar-servico.sh            # copia o executável, a unidade e este guia; habilita e sobe o serviço
+scripts/instalar-servico.sh                         # cria ~/corppane/areas/trabalho, gera politica.toml (0600) e sobe o serviço
+scripts/instalar-servico.sh --pasta ~/meu-projeto   # usa uma pasta que você já tem em vez da pasta padrão
 ```
 
-O script copia `dist/systemd/motor.service` para `~/.config/systemd/user/`, roda `systemctl --user daemon-reload` e `systemctl --user enable --now motor.service`. A unidade tem `Delegate=yes` (o systemd entrega ao motor uma subárvore do cgroup v2, regra P-11) e `KillMode=process`, para que um `systemctl --user restart motor.service` religue apenas o daemon enquanto os processos `motor anfitriao` e os turnos em andamento seguem vivos e são adotados automaticamente na volta (ver `docs/anfitriao.md`).
+O script prepara a pasta de trabalho escolhida, cria `~/.config/motor/politica.toml` com permissão `0600` se ainda não existir (preservando uma política já existente), copia `dist/systemd/motor.service` para `~/.config/systemd/user/`, roda `systemctl --user daemon-reload` e `systemctl --user enable --now motor.service`. Ao conectar pela primeira vez após o pareamento, o servidor vincula automaticamente a área correspondente em `nos_areas`. A unidade tem `Delegate=yes` (o systemd entrega ao motor uma subárvore do cgroup v2, regra P-11) e `KillMode=process`, para que um `systemctl --user restart motor.service` religue apenas o daemon enquanto os processos `motor anfitriao` e os turnos em andamento seguem vivos e são adotados automaticamente na volta (ver `docs/anfitriao.md`).
 
 **Nenhuma chave vai na unidade.** Não ponha chave em `Environment=` nem em `EnvironmentFile=`. A chave fica no armazenamento de credenciais do motor, e o motor a entrega só ao processo do agente de cada sessão. Para o `PATH` com o adaptador, use `systemctl --user edit motor.service` e acrescente só isto:
 

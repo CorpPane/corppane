@@ -518,7 +518,25 @@ for (const [w, h, tema, tirarPrint] of MATRIZ) {
       conferir(!urlAposF5.startsWith('/vps/arquivo') && reabriu === 0,
         `${rot}: #8b F5 após fechar arquivo NÃO reabriu (${urlAposF5}, arq=${reabriu})`);
     } else {
-      // Mobile 360-430px: aguarda montagem do módulo lazy do topo e valida preservação debac3d2 + truncamento Acesso total
+      // Mobile 360-430px: aguarda montagem do módulo lazy do topo e valida preservação debac3d2 + truncamento Acesso total.
+      // Desde 23/12/2026 o topo do celular tem 2 linhas (lazy/n3a-celular.js): o selo grande mora na gaveta "Detalhes".
+      // Com ela fechada, o botão da gaveta mostra o escudo; aberta, o selo aparece inteiro e truncado como antes.
+      const btDetalhes = page.locator('#conversa [data-acao="detalhes-conversa"]');
+      await page.locator('#conversa [data-acao="detalhes-conversa"].n3a-cel-alerta .n3a-acesso-ico').waitFor({ timeout: 10000 });
+      const gavetaFechada = await page.evaluate(() => {
+        const bt = document.querySelector('#conversa [data-acao="detalhes-conversa"]');
+        const mob = document.querySelector('#conversa .n3a-topo-acesso-mob');
+        const r = bt.getBoundingClientRect();
+        return {
+          rotulo: /Acesso total/.test(bt.getAttribute('aria-label') || ''),
+          alvo: r.width >= 39.5 && r.height >= 39.5,
+          cabe: r.right <= window.innerWidth + 1,
+          seloNaGaveta: !mob || getComputedStyle(mob).display === 'none',
+        };
+      });
+      conferir(gavetaFechada.rotulo && gavetaFechada.alvo && gavetaFechada.cabe && gavetaFechada.seloNaGaveta,
+        `${rot}: #7 mobile com a gaveta fechada mostra o escudo de Acesso total no topo (${JSON.stringify(gavetaFechada)})`);
+      await btDetalhes.tap();
       await page.locator('#conversa .n3a-topo-acesso-mob [data-acesso-total="1"]').waitFor({ timeout: 10000 });
       const mobCheck = await page.evaluate(() => {
         const bar = document.querySelector('#conversa .n3a-topo-bar');
@@ -534,6 +552,7 @@ for (const [w, h, tema, tirarPrint] of MATRIZ) {
         `${rot}: #3/#7 mobile preserva cabeçalho compacto e trunca Acesso total (${JSON.stringify(mobCheck)})`);
       await auditarTela(page, `${rot} [Mobile s-eq-front Acesso total]`, movel, ['#conversa .n3a-topo-acesso-mob [data-acesso-total="1"]']);
       if (tirarPrint) await page.screenshot({ path: join(SAIDA, `06-mobile-acesso-${rot}.png`), fullPage: false });
+      await btDetalhes.tap();
     }
 
     conferir(csp.length === 0, `${rot}: 0 violações de CSP (${JSON.stringify(csp)})`);

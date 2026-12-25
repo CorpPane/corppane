@@ -1801,9 +1801,10 @@ export function realcarBlocosNaConversa(raiz) {
     const pre = bloco.querySelector('pre');
     const code = pre && pre.querySelector('code');
     if (!pre || !code) continue;
-    // Se a prosa ainda está em streaming e este é o último bloco dela, aguarda fechar
+    // Se a prosa ainda está em streaming e este é o último bloco dela, aguarda fechar (dentro de um
+    // item de lista o bloco não é o último filho: a cerca ainda aberta vem marcada, #105544)
     const prosaAtiva = typeof bloco.closest === 'function' ? bloco.closest('.prosa.ativa') : null;
-    if (prosaAtiva && bloco === prosaAtiva.lastElementChild) continue;
+    if (prosaAtiva && (bloco === prosaAtiva.lastElementChild || bloco.getAttribute('data-cerca-aberta') === '1')) continue;
     const texto = code.textContent || '';
     const cab = bloco.querySelector('.codigo-cab');
     const primCab = cab ? (cab.firstElementChild || (cab.children && cab.children[0])) : null;

@@ -1448,7 +1448,7 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
                     "entregas": {
                         "type": "array",
                         "minItems": 1,
-                        "maxItems": 8,
+                        "maxItems": 32,
                         "items": { "type": "integer" }
                     },
                     "parar_conversa": { "type": "boolean" },
@@ -1468,11 +1468,11 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "acao": { "type": "string", "enum": ["voltar", "voltar_e_subir_lote", "retirar", "no_ar"] },
+                                "acao": { "type": "string", "enum": ["voltar", "voltar_e_subir_lote", "aprovar", "retirar", "no_ar"] },
                                 "entregas": {
                                     "type": "array",
                                     "minItems": 1,
-                                    "maxItems": 8,
+                                    "maxItems": 32,
                                     "items": { "type": "integer" }
                                 },
                                 "parar_conversa": { "type": "boolean" }
@@ -4066,7 +4066,13 @@ impl ServidorMcp {
                 validar_acao_enum(
                     args_obj,
                     "fiscal_subidas",
-                    &["diagnosticar", "provar_git", "cobrar", "executar", "propor_acao"],
+                    &[
+                        "diagnosticar",
+                        "provar_git",
+                        "cobrar",
+                        "executar",
+                        "propor_acao",
+                    ],
                 )?;
             }
             "memoria" => {

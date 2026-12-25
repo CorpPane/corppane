@@ -13,6 +13,7 @@ import { Paleta, Anexos, ligarSoltar, protegerSegredos, dialogoAgendar, dialogoS
 import { ligarCaixaOrq } from './caixa-orq.js';
 import { ligarSimbolos } from './simbolos-agentes.js';
 import { ligarCaixaQuadro } from './caixa-quadro.js';
+import { listaNoLugar } from './lugar-na-tela.js';
 
 const iconeSeguro = (nome, reserva = 'audio') => (icone(nome).childNodes.length > 0 ? nome : reserva);
 
@@ -82,6 +83,7 @@ export function envolverCaixa() {
 
 export function ligar(v) {
   envolverCaixa();
+  listaNoLugar(v.lista); // #105383: também quando o renderLista desta Caixa já veio preso ao de antes do lembrete
   if (v.n3a) return;
   garantirCss();
   ligarSimbolos(estado.sessoes);

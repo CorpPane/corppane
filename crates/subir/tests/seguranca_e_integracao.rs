@@ -11,8 +11,8 @@ use nucleo_fundacao::esquema::{ConjuntoBancos, abrir_conjunto_bancos};
 use nucleo_subir::fiscal_git::{RunnerGit, RunnerGitInerte, SaidaGit, resolver_pasta_repo};
 use nucleo_subir::fiscal_subidas::{
     AcaoFiscalEntrada, EntradaCobrarFiscal, EntradaExecutarAcao, EntradaExecutarHigieneFiscal,
-    EntradaProporAcao, HostFiscalNulo, HostFiscalSubidas, MAX_CACHE_RESUMO_RAM,
-    SLUG_FISCAL_SUBIDAS, ServicoFiscalSubidas, TipoAcaoFiscal,
+    EntradaProporAcao, HostFiscalNulo, HostFiscalSubidas, MAX_CACHE_RESUMO_RAM, MAX_ENTREGAS_ACAO,
+    SLUG_CHEFE, SLUG_FISCAL_SUBIDAS, ServicoFiscalSubidas, TipoAcaoFiscal,
 };
 use nucleo_subir::release::{
     AcaoMudarEntrega, EntradaAprovarLote, EntradaDeclararEntrega, EntradaSubidaChat,
@@ -1232,25 +1232,29 @@ async fn fiscal_subidas_executa_higiene_sem_deploy_e_bloqueia_lote_e_terceiros()
         Some(403)
     );
 
-    // 2. @fiscal-subidas tentando disparar deploy (voltar_e_subir_lote): SEMPRE 403
-    assert_eq!(
-        svc_fisc
-            .executar_higiene_fiscal(
-                &alice_chat,
-                conv_fisc,
-                &EntradaExecutarHigieneFiscal {
-                    tipo: TipoAcaoFiscal::VoltarESubirLote,
-                    entregas: vec![ent_1],
-                    parar_conversa: None,
-                    motivo: None,
-                },
-                t0 + 20,
-            )
-            .await
-            .err()
-            .map(|e| e.status),
-        Some(403)
-    );
+    // 2. @fiscal-subidas tentando disparar deploy (voltar_e_subir_lote ou aprovar): SEMPRE 403
+    for tipo_proibido in [TipoAcaoFiscal::VoltarESubirLote, TipoAcaoFiscal::Aprovar] {
+        assert_eq!(
+            svc_fisc
+                .executar_higiene_fiscal(
+                    &alice_chat,
+                    conv_fisc,
+                    &EntradaExecutarHigieneFiscal {
+                        tipo: tipo_proibido,
+                        entregas: vec![ent_1],
+                        parar_conversa: None,
+                        motivo: None,
+                    },
+                    t0 + 20,
+                )
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(403),
+            "higiene autônoma jamais pode executar {:?}",
+            tipo_proibido
+        );
+    }
 
     // 3. Anti-IDOR: outro usuário tentando usar a conversa do fiscal: 403
     let bob_chat = pessoa("bob@teste.local", "chat", false);
@@ -1307,7 +1311,10 @@ async fn fiscal_subidas_executa_higiene_sem_deploy_e_bloqueia_lote_e_terceiros()
         )
         .await?;
     assert!(res_ret.ok);
-    assert!(res_ret.duvida_fechada, "dúvida fiscal-acao obsoleta deve fechar");
+    assert!(
+        res_ret.duvida_fechada,
+        "dúvida fiscal-acao obsoleta deve fechar"
+    );
     assert_eq!(svc_sub.uma_entrega(email, ent_1).await?.estado, "retirada");
     let duv_est: String = sqlx::query_scalar("SELECT estado FROM duvidas WHERE id = ?")
         .bind(prop.duvida_id)
@@ -1331,5 +1338,301 @@ async fn fiscal_subidas_executa_higiene_sem_deploy_e_bloqueia_lote_e_terceiros()
         .await?;
     assert!(res_noar.ok);
     assert_eq!(svc_sub.uma_entrega(email, ent_2).await?.estado, "no_ar");
+
+    // 6. @fiscal-subidas pode voltar entrega presa em 'aprovada' via higiene autônoma (sem deploy).
+    let (_, ent_3) = setup_usuario_e_entrega(
+        &bancos,
+        &svc_sub,
+        email,
+        "bot",
+        "feat/a3-aprovada",
+        "cccccccccccccccccccccccccccccccccccccccc",
+        t0 + 55,
+    )
+    .await?;
+    let alice_tela = pessoa(email, "tela", false);
+    let _lote_3 = svc_sub
+        .aprovar_lote(
+            &alice_tela,
+            &EntradaAprovarLote {
+                entregas: vec![ent_3],
+                auto: false,
+            },
+            t0 + 60,
+        )
+        .await?;
+    assert_eq!(svc_sub.uma_entrega(email, ent_3).await?.estado, "aprovada");
+    let res_voltar = svc_fisc
+        .executar_higiene_fiscal(
+            &alice_chat,
+            conv_fisc,
+            &EntradaExecutarHigieneFiscal {
+                tipo: TipoAcaoFiscal::Voltar,
+                entregas: vec![ent_3],
+                parar_conversa: None,
+                motivo: Some("Lote preso em aprovada".to_owned()),
+            },
+            t0 + 70,
+        )
+        .await?;
+    assert!(res_voltar.ok);
+    let ent_3_depois = svc_sub.uma_entrega(email, ent_3).await?;
+    assert_eq!(ent_3_depois.estado, "pronta");
+    assert_eq!(ent_3_depois.lote, None);
+    assert_eq!(ent_3_depois.aprovada_em, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn propor_acao_aceita_chefe_limites_32_e_mantem_tela_com_login() -> Res {
+    assert_eq!(MAX_ENTREGAS_ACAO, 32);
+    let (_tmp, bancos) = abrir_bancos_temp().await?;
+    let t0 = 1_800_000_000_000_i64;
+    let svc_sub = Arc::new(ServicoSubida::novo(
+        bancos.nucleo.pool.clone(),
+        bancos.eventos.pool.clone(),
+        Arc::new(HostReleaseNulo),
+    ));
+    let svc_fisc = ServicoFiscalSubidas::novo(
+        Arc::clone(&svc_sub),
+        Arc::new(HostFiscalNulo) as Arc<dyn HostFiscalSubidas>,
+    );
+
+    let func_chefe: i64 = sqlx::query_scalar(
+        "INSERT INTO funcionarios (slug, nome, papel, ativo, criado_em, atualizado_em) \
+         VALUES (?, 'Chefe', 'coordenador', 1, ?, ?) RETURNING id",
+    )
+    .bind(SLUG_CHEFE)
+    .bind(t0)
+    .bind(t0)
+    .fetch_one(&bancos.nucleo.pool)
+    .await?;
+    let func_outro: i64 = sqlx::query_scalar(
+        "INSERT INTO funcionarios (slug, nome, papel, ativo, criado_em, atualizado_em) \
+         VALUES ('dev-comum', 'Dev', 'executor', 1, ?, ?) RETURNING id",
+    )
+    .bind(t0)
+    .bind(t0)
+    .fetch_one(&bancos.nucleo.pool)
+    .await?;
+
+    let conv_chefe: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, situacao, estado, \
+         funcionario_id, criado_em, atualizado_em) \
+         VALUES ('leo@teste.local', 'claude', 'ses-chefe', 'Chefe', 'area', 'trabalhando', 'ativa', ?, ?, ?) \
+         RETURNING id",
+    )
+    .bind(func_chefe)
+    .bind(t0)
+    .bind(t0)
+    .fetch_one(&bancos.nucleo.pool)
+    .await?;
+    let conv_outro: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, situacao, estado, \
+         funcionario_id, criado_em, atualizado_em) \
+         VALUES ('leo@teste.local', 'claude', 'ses-outro', 'Outro', 'area', 'trabalhando', 'ativa', ?, ?, ?) \
+         RETURNING id",
+    )
+    .bind(func_outro)
+    .bind(t0)
+    .bind(t0)
+    .fetch_one(&bancos.nucleo.pool)
+    .await?;
+
+    // Cria 16 entregas abertas em 'pronta' (ultrapassa o antigo teto 8 e cabe no novo teto 32).
+    let mut ids_16 = Vec::with_capacity(16);
+    for i in 0..16i64 {
+        let eid: i64 = sqlx::query_scalar(
+            "INSERT INTO entregas (email, conversa_id, produto, repo, branch, sha, muda, alvo, \
+             testes, migracao, estado, estado_de, sobe, criado_em, atualizado_em) \
+             VALUES ('leo@teste.local', ?, 'corppane', 'projetos/orquestrador-nucleo', ?, ?, \
+             'ajuste', 'vps', '', '', 'pronta', 'agente', 'release', ?, ?) RETURNING id",
+        )
+        .bind(conv_outro)
+        .bind(format!("fix/saneamento-{i}"))
+        .bind(format!("{i:012x}"))
+        .bind(t0 + i)
+        .bind(t0 + i)
+        .fetch_one(&bancos.nucleo.pool)
+        .await?;
+        ids_16.push(eid);
+    }
+
+    let chat = pessoa("leo@teste.local", "chat", false);
+    let ponte = pessoa("leo@teste.local", "tela", true);
+    let tela = pessoa("leo@teste.local", "tela", false);
+
+    // 1. Funcionário comum continua bloqueado com 403.
+    assert_eq!(
+        svc_fisc
+            .propor_acao(
+                &chat,
+                conv_outro,
+                &EntradaProporAcao {
+                    pergunta: "Retirar entregas obsoletas?".to_owned(),
+                    titulo: None,
+                    contexto: None,
+                    acoes: vec![AcaoFiscalEntrada {
+                        acao: TipoAcaoFiscal::Retirar,
+                        entregas: vec![ids_16[0]],
+                        parar_conversa: None,
+                    }],
+                },
+                t0 + 100,
+            )
+            .await
+            .err()
+            .map(|e| e.status),
+        Some(403)
+    );
+
+    // 2. Acima de MAX_ENTREGAS_ACAO (33) falha com 400; VoltarESubirLote acima de MAX_NO_LOTE (9) falha com 400.
+    let ids_33: Vec<i64> = (1..=33).collect();
+    assert_eq!(
+        svc_fisc
+            .propor_acao(
+                &chat,
+                conv_chefe,
+                &EntradaProporAcao {
+                    pergunta: "Retirar 33 entregas?".to_owned(),
+                    titulo: None,
+                    contexto: None,
+                    acoes: vec![AcaoFiscalEntrada {
+                        acao: TipoAcaoFiscal::Retirar,
+                        entregas: ids_33,
+                        parar_conversa: None,
+                    }],
+                },
+                t0 + 110,
+            )
+            .await
+            .err()
+            .map(|e| e.status),
+        Some(400)
+    );
+    assert_eq!(
+        svc_fisc
+            .propor_acao(
+                &chat,
+                conv_chefe,
+                &EntradaProporAcao {
+                    pergunta: "Subir 9 entregas em um único lote?".to_owned(),
+                    titulo: None,
+                    contexto: None,
+                    acoes: vec![AcaoFiscalEntrada {
+                        acao: TipoAcaoFiscal::VoltarESubirLote,
+                        entregas: ids_16[..9].to_vec(),
+                        parar_conversa: None,
+                    }],
+                },
+                t0 + 120,
+            )
+            .await
+            .err()
+            .map(|e| e.status),
+        Some(400)
+    );
+
+    // 3. @chefe consegue propor Retirar de 16 entregas em 1 clique.
+    let prop = svc_fisc
+        .propor_acao(
+            &chat,
+            conv_chefe,
+            &EntradaProporAcao {
+                pergunta: "Retirar as 16 entregas substituídas da fila?".to_owned(),
+                titulo: Some("Saneamento corppane".to_owned()),
+                contexto: None,
+                acoes: vec![AcaoFiscalEntrada {
+                    acao: TipoAcaoFiscal::Retirar,
+                    entregas: ids_16.clone(),
+                    parar_conversa: None,
+                }],
+            },
+            t0 + 200,
+        )
+        .await?;
+    assert!(!prop.duplicada);
+    assert_eq!(prop.opcoes[0], "Retirar 16 entregas");
+
+    // 4. Agente (chat) e ponte continuam barrados com 403 em executar_acao_fiscal (incluindo Aprovar).
+    for ator in [&chat, &ponte] {
+        assert_eq!(
+            svc_fisc
+                .executar_acao_fiscal(
+                    ator,
+                    &EntradaExecutarAcao {
+                        acao: TipoAcaoFiscal::Retirar,
+                        entregas: ids_16.clone(),
+                        parar_conversa: None,
+                        duvida_id: Some(prop.duvida_id),
+                    },
+                    t0 + 250,
+                )
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(403)
+        );
+        assert_eq!(
+            svc_fisc
+                .executar_acao_fiscal(
+                    ator,
+                    &EntradaExecutarAcao {
+                        acao: TipoAcaoFiscal::Aprovar,
+                        entregas: vec![ids_16[0]],
+                        parar_conversa: None,
+                        duvida_id: None,
+                    },
+                    t0 + 260,
+                )
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(403)
+        );
+    }
+
+    // 5. Titular em tela_com_login executa as 16 retiradas num único clique e fecha a dúvida.
+    let exec = svc_fisc
+        .executar_acao_fiscal(
+            &tela,
+            &EntradaExecutarAcao {
+                acao: TipoAcaoFiscal::Retirar,
+                entregas: ids_16.clone(),
+                parar_conversa: None,
+                duvida_id: Some(prop.duvida_id),
+            },
+            t0 + 300,
+        )
+        .await?;
+    assert!(exec.ok);
+    assert!(exec.duvida_fechada);
+    assert_eq!(exec.entregas.len(), 16);
+    for &eid in &ids_16 {
+        assert_eq!(
+            svc_sub.uma_entrega("leo@teste.local", eid).await?.estado,
+            "retirada"
+        );
+    }
+
+    // 6. @chefe NÃO pode chamar executar_higiene_fiscal (continua exclusivo do @fiscal-subidas: 403).
+    assert_eq!(
+        svc_fisc
+            .executar_higiene_fiscal(
+                &chat,
+                conv_chefe,
+                &EntradaExecutarHigieneFiscal {
+                    tipo: TipoAcaoFiscal::Retirar,
+                    entregas: vec![ids_16[0]],
+                    parar_conversa: None,
+                    motivo: None,
+                },
+                t0 + 350,
+            )
+            .await
+            .err()
+            .map(|e| e.status),
+        Some(403)
+    );
     Ok(())
 }

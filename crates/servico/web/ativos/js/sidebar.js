@@ -103,6 +103,7 @@ export class Sidebar {
     this.btMobNova = $('bt-mob-nova');
 
     this.gavetaAberta = false;
+    this.ultimoPainelLatModo = 'fechado';
     this.estadoRail = validarLista(lerPref('nucleo.rail'), ESTADOS_RAIL, 'aberta');
     this.preparar();
   }
@@ -180,6 +181,7 @@ export class Sidebar {
     ouvir('sessao', () => this.renderVivo());
     ouvir('sessoes-lista', () => { this.atualizarBadges(); this.renderVivo(); });
     ouvir('apps-lista', () => this.renderApps());
+    ouvir('apps-subvista', () => this.marcarAtiva(estado.vista, this.ultimoPainelLatModo));
     ouvir('estado-limpo', () => this.zerar());
   }
 
@@ -437,12 +439,18 @@ export class Sidebar {
   }
 
   marcarAtiva(vista, painelLatModo = 'fechado') {
+    this.ultimoPainelLatModo = painelLatModo;
     if (!this.rail) return;
+    const sub = estado.subvista && estado.subvista[vista];
     for (const bt of this.rail.querySelectorAll('.rail-item[data-vista]')) {
       const v = bt.getAttribute('data-vista');
-      const ativa = v === vista || (v === 'arquivos' && painelLatModo === 'arquivos');
+      const s = bt.getAttribute('data-subvista');
+      const casaVista = s
+        ? (v === vista && sub === s)
+        : (v === vista && !(v === 'apps' && sub === 'publicados'));
+      const ativa = casaVista || (v === 'arquivos' && painelLatModo === 'arquivos');
       bt.classList.toggle('ativa', ativa);
-      bt.setAttribute('aria-current', v === vista ? 'page' : 'false');
+      bt.setAttribute('aria-current', casaVista ? 'page' : 'false');
     }
     const mob = [
       ['mob-nav-caixa', vista === 'caixa'],
