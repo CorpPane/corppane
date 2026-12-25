@@ -602,6 +602,7 @@ const VERSAO_MIGRACAO_050: u32 = 50;
 const VERSAO_MIGRACAO_114: u32 = 114;
 const VERSAO_MIGRACAO_116: u32 = 116;
 const VERSAO_MIGRACAO_119: u32 = 119;
+const VERSAO_MIGRACAO_121: u32 = crate::esquema::VERSAO_MIGRACAO_AGENDA_FREIO_NUCLEO;
 const MARCADOR_SECAO_6_1_C: &str = "-- @SECAO_6_1_C_POS_ORFAS";
 
 const DDL_COFRES_EXTERNOS_NOVA_114: &str = "CREATE TABLE cofres_externos_nova (
@@ -2492,6 +2493,113 @@ async fn aplicar_migracao_116(
     }
 }
 
+const CHECK_SUSPENSA_ANTES_120: &str = "'erro_aprovacao', 'area_arquivada', 'sem_acesso_area'";
+const CHECK_SUSPENSA_DEPOIS_120: &str =
+    "'erro_aprovacao', 'area_arquivada', 'freio', 'sem_acesso_area'";
+
+/// Migração 120: aceita `suspensa_por = 'freio'` no `CHECK` de `agenda_itens`, seguindo o mesmo
+/// procedimento `writable_schema` idempotente das migrações 116 e 119.
+async fn aplicar_migracao_120(
+    conn: &mut SqliteConnection,
+    mig: &MigracaoSql<'_>,
+) -> Result<(), Recusa> {
+    let falha = |passo: &str, e: &dyn std::fmt::Display| {
+        Recusa::erro_interno(format!("migração {} {passo} falhou: {e}", mig.nome))
+    };
+    let mut tx = sqlx::Connection::begin_with(&mut *conn, "BEGIN IMMEDIATE")
+        .await
+        .map_err(|e| falha("iniciar transação", &e))?;
+
+    let aplicacao: Result<(), Recusa> = async {
+        let conn: &mut SqliteConnection = &mut tx;
+        let ddl: Option<String> = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'agenda_itens'",
+        )
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| falha("inspecionar agenda_itens", &e))?;
+
+        let precisa = match ddl {
+            Some(d) if d.contains(CHECK_SUSPENSA_DEPOIS_120) || d.contains("'freio'") => false,
+            Some(d) if d.contains(CHECK_SUSPENSA_ANTES_120) => true,
+            Some(_) => {
+                return Err(Recusa::erro_interno(format!(
+                    "migração {}: agenda_itens sem o CHECK de suspensa_por esperado da 050",
+                    mig.nome
+                )));
+            }
+            None => {
+                return Err(Recusa::erro_interno(format!(
+                    "migração {}: tabela agenda_itens ausente",
+                    mig.nome
+                )));
+            }
+        };
+
+        if precisa {
+            let versao_esquema: i64 = sqlx::query_scalar("PRAGMA schema_version")
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|e| falha("ler schema_version", &e))?;
+            sqlx::Executor::execute(&mut *conn, sqlx::raw_sql("PRAGMA writable_schema = ON"))
+                .await
+                .map_err(|e| falha("ligar writable_schema", &e))?;
+            let r = sqlx::query(
+                "UPDATE sqlite_master SET sql = replace(sql, ?1, ?2) \
+                 WHERE type = 'table' AND name = 'agenda_itens'",
+            )
+            .bind(CHECK_SUSPENSA_ANTES_120)
+            .bind(CHECK_SUSPENSA_DEPOIS_120)
+            .execute(&mut *conn)
+            .await
+            .map_err(|e| falha("trocar CHECK de agenda_itens", &e))?;
+            if r.rows_affected() != 1 {
+                return Err(Recusa::erro_interno(format!(
+                    "migração {}: agenda_itens mudou {} linhas do esquema (esperava 1)",
+                    mig.nome,
+                    r.rows_affected()
+                )));
+            }
+            sqlx::Executor::execute(
+                &mut *conn,
+                sqlx::raw_sql(&format!("PRAGMA schema_version = {}", versao_esquema + 1)),
+            )
+            .await
+            .map_err(|e| falha("subir schema_version", &e))?;
+            sqlx::Executor::execute(&mut *conn, sqlx::raw_sql("PRAGMA writable_schema = OFF"))
+                .await
+                .map_err(|e| falha("desligar writable_schema", &e))?;
+            let ic: String = sqlx::query("PRAGMA integrity_check")
+                .fetch_one(&mut *conn)
+                .await
+                .and_then(|r| r.try_get(0))
+                .map_err(|e| falha("integrity_check", &e))?;
+            if ic != "ok" {
+                return Err(Recusa::erro_interno(format!(
+                    "migração {} falhou em integrity_check: {ic}",
+                    mig.nome
+                )));
+            }
+        }
+        sqlx::Executor::execute(
+            &mut *conn,
+            sqlx::raw_sql(&format!("PRAGMA user_version = {}", mig.versao)),
+        )
+        .await
+        .map_err(|e| falha("gravar user_version", &e))?;
+        Ok(())
+    }
+    .await;
+
+    match aplicacao {
+        Ok(()) => tx.commit().await.map_err(|e| falha("COMMIT", &e)),
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e)
+        }
+    }
+}
+
 const CHECK_S24_TTL_ANTES_119: &str = "vence_em > criado_em AND vence_em <= criado_em + 600";
 const CHECK_S24_TTL_DEPOIS_119: &str =
     "vence_em > criado_em AND vence_em <= criado_em + 315360000";
@@ -2832,6 +2940,10 @@ async fn aplicar_migracoes_lista(
         }
         if mig.versao == VERSAO_MIGRACAO_119 {
             aplicar_migracao_119(&mut *conn, mig).await?;
+            continue;
+        }
+        if mig.versao == VERSAO_MIGRACAO_121 {
+            aplicar_migracao_120(&mut *conn, mig).await?;
             continue;
         }
         // Forma pós-migração já completa (guarda de forma): grava a versão e só a parte de dados
@@ -3732,6 +3844,22 @@ mod testes {
         assert!(!CHECK_S24_TTL_DEPOIS_119.contains(CHECK_S24_TTL_ANTES_119));
     }
 
+    #[test]
+    fn sql_da_120_diz_o_mesmo_que_o_executor() {
+        let sql = crate::esquema::SQL_NUCLEO_AGENDA_FREIO;
+        let literal = |texto: &str| format!("'{}'", texto.replace('\'', "''"));
+        assert!(
+            sql.contains(&literal(CHECK_SUSPENSA_ANTES_120)),
+            "falta o CHECK antigo no SQL da 120"
+        );
+        assert!(
+            sql.contains(&literal(CHECK_SUSPENSA_DEPOIS_120)),
+            "falta o CHECK novo no SQL da 120"
+        );
+        assert!(sql.contains("'agenda_itens'"));
+        assert!(!CHECK_SUSPENSA_DEPOIS_120.contains(CHECK_SUSPENSA_ANTES_120));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn vacuum_recusa_symlink_quebrado_e_nao_cria_alvo() -> Res {
@@ -4215,6 +4343,78 @@ mod testes {
             "050: cancelamento deve atingir a janela PRAGMA foreign_keys = OFF (observado {cancelamentos_050})"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn migracao_120_upgrade_idempotente_e_aceita_freio() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::esquema::{MIGRACOES_NUCLEO, VERSAO_ESQUEMA_NUCLEO, ler_versao_esquema};
+
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("nucleo-120.db");
+        let db_str = db.to_str().ok_or("caminho inválido")?;
+
+        // 1. Banco existente antes da 121 (versão 120): recusa `'freio'`.
+        let ate_119: Vec<MigracaoSql<'static>> = MIGRACOES_NUCLEO
+            .iter()
+            .copied()
+            .filter(|m| m.versao < VERSAO_MIGRACAO_121)
+            .collect();
+        let b119 = abrir_banco_com_migracoes(db_str, 2, &ate_119).await?;
+        assert_eq!(ler_versao_esquema(&b119.pool).await?, VERSAO_MIGRACAO_121 - 1);
+        sqlx::query(
+            "INSERT INTO auth_contas (pessoa, email, nome, papel, escopo_acesso, estado, origem_auth, senha_hash, criado_em, atualizado_em) \
+             VALUES ('ana', 'ana@empresa.invalid', 'Ana', 'usuario', 'completo', 'ativa', 'local', \
+                     '$argon2id$v=19$m=19456,t=2,p=1$MTIzNDU2Nzg5MDEyMzQ1Ng$MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI', \
+                     1700000000, 1700000000)",
+        )
+        .execute(&b119.pool)
+        .await?;
+        assert!(
+            sqlx::query(
+                "INSERT INTO agenda_itens (id, tipo, pessoa, slug, nome, suspensa_por, criado_em, atualizado_em) \
+                 VALUES ('item_freio_01', 'script', 'ana', 'scr-freio', 'Script freio', 'freio', 1700000000, 1700000000)",
+            )
+            .execute(&b119.pool)
+            .await
+            .is_err(),
+            "antes da 120, suspensa_por = 'freio' deve ser recusado pelo CHECK"
+        );
+        b119.pool.close().await;
+
+        // 2. Sobe até a 120: aceita `'freio'` e segue recusando motivo inválido.
+        let b120 = abrir_banco_com_migracoes(db_str, 2, MIGRACOES_NUCLEO).await?;
+        assert_eq!(ler_versao_esquema(&b120.pool).await?, VERSAO_ESQUEMA_NUCLEO);
+        sqlx::query(
+            "INSERT INTO agenda_itens (id, tipo, pessoa, slug, nome, suspensa_por, criado_em, atualizado_em) \
+             VALUES ('item_freio_01', 'script', 'ana', 'scr-freio', 'Script freio', 'freio', 1700000000, 1700000000)",
+        )
+        .execute(&b120.pool)
+        .await?;
+        assert!(
+            sqlx::query(
+                "INSERT INTO agenda_itens (id, tipo, pessoa, slug, nome, suspensa_por, criado_em, atualizado_em) \
+                 VALUES ('item_inval_01', 'script', 'ana', 'scr-inval', 'Script inval', 'invalido', 1700000000, 1700000000)",
+            )
+            .execute(&b120.pool)
+            .await
+            .is_err(),
+            "motivo fora do CHECK deve continuar recusado"
+        );
+
+        // 3. Rebaixar `user_version` para 119 e reabrir deve ser idempotente (adota e preserva dados).
+        sqlx::query("PRAGMA user_version = 119")
+            .execute(&b120.pool)
+            .await?;
+        b120.pool.close().await;
+        let b120_re = abrir_banco_com_migracoes(db_str, 2, MIGRACOES_NUCLEO).await?;
+        assert_eq!(ler_versao_esquema(&b120_re.pool).await?, VERSAO_ESQUEMA_NUCLEO);
+        let susp: String =
+            sqlx::query_scalar("SELECT suspensa_por FROM agenda_itens WHERE id = 'item_freio_01'")
+                .fetch_one(&b120_re.pool)
+                .await?;
+        assert_eq!(susp, "freio");
+        b120_re.pool.close().await;
         Ok(())
     }
 }

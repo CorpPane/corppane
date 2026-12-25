@@ -6875,7 +6875,7 @@ async fn espelhar_ligada_no_a6(
         sqlx::query(
             "UPDATE agenda_itens \
                 SET ligada = 0, \
-                    suspensa_por = CASE WHEN suspensa_por = '' THEN 'manual' ELSE suspensa_por END, \
+                    suspensa_por = CASE WHEN suspensa_por IN ('', 'freio') THEN 'manual' ELSE suspensa_por END, \
                     atualizado_em = ?1 \
               WHERE rotina_so_id = ?2",
         )
@@ -6887,7 +6887,9 @@ async fn espelhar_ligada_no_a6(
     }
     let religados: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM agenda_itens \
-          WHERE rotina_so_id = ?1 AND ligada = 0 AND suspensa_por IN ('', 'manual')",
+          WHERE rotina_so_id = ?1 \
+            AND (ligada = 0 OR suspensa_por = 'freio') \
+            AND suspensa_por IN ('', 'manual', 'freio')",
     )
     .bind(rotina_so_id)
     .fetch_all(&mut *conn)
@@ -6896,7 +6898,9 @@ async fn espelhar_ligada_no_a6(
         "UPDATE agenda_itens \
             SET ligada = 1, suspensa_por = '', falhas_seguidas = 0, proxima_em = ?1, \
                 atualizado_em = ?2 \
-          WHERE rotina_so_id = ?3 AND ligada = 0 AND suspensa_por IN ('', 'manual')",
+          WHERE rotina_so_id = ?3 \
+            AND (ligada = 0 OR suspensa_por = 'freio') \
+            AND suspensa_por IN ('', 'manual', 'freio')",
     )
     .bind(prox_ms.map(|ms| ms.div_euclid(1000)))
     .bind(agora_s)

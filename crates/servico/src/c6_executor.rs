@@ -49,13 +49,14 @@ use nucleo_agenda::c6::avisos::{
     decidir_aviso_rotina, unificar_sinal_aviso_turno,
 };
 use nucleo_agenda::c6::execucao::{
-    CODIGO_SAIDA_TIMEOUT, ChaveDisparo, DecisaoGateCmd, DecisaoMisfire, DesfechoGate,
-    EntradaMisfire, EstadoExecucaoC6, ModoExecScript, OrigemDisparoC6, PoliticaConcorrencia,
-    avaliar_gate_cmd, avaliar_misfire, validar_chave_env_nao_secreto, validar_cwd_rel,
-    validar_env_nao_secreto, validar_especificacao_script,
+    CODIGO_SAIDA_TIMEOUT, ChaveDisparo, DecisaoGateCmd, DecisaoMisfire,
+    DesfechoGate, EntradaMisfire, EstadoExecucaoC6, ModoExecScript, OrigemDisparoC6,
+    PoliticaConcorrencia, atraso_recuo_freio_s, avaliar_gate_cmd, avaliar_misfire,
+    validar_chave_env_nao_secreto, validar_cwd_rel, validar_env_nao_secreto,
+    validar_especificacao_script,
 };
 use nucleo_agenda::c6::fontes_e_bastidores::{
-    FonteAgenda, MAX_ARQUIVO_MD_BYTES, QuandoAgenda, parsear_rotina_md,
+    FonteAgenda, MAX_ARQUIVO_MD_BYTES, MotivoSuspensaoItem, QuandoAgenda, parsear_rotina_md,
 };
 use nucleo_agenda::c6::redacao::{
     BufferSaidaLimitado, RedatorSegredos, SaidaCapturadaRedigida, truncar_utf8_bytes,
@@ -675,6 +676,7 @@ pub async fn executar_passo_a6(
                         disparo,
                         &chave_disparo,
                         vaga,
+                        agora_s,
                         origem_enfileirada != OrigemDisparoC6::Manual,
                         modo_sincrono,
                     )
@@ -720,24 +722,51 @@ pub async fn executar_passo_a6(
         let Some(prox_vencido) = item.proxima_em else {
             continue;
         };
-        let slots = coletar_slots_vencidos(&item, prox_vencido, agora_s);
+        let em_pausa_freio = item.suspensa_por == MotivoSuspensaoItem::Freio;
         let proxima_futura = proxima_execucao_futura(&item, agora_s);
 
-        let decisao = match avaliar_misfire(&EntradaMisfire {
-            politica: item.politica_misfire,
-            agora_s,
-            slots_vencidos_s: &slots,
-            tolerancia_misfire_s: Some(item.tolerancia_misfire_s),
-            max_atraso_s: None,
-        }) {
-            Ok(d) => d,
-            Err(_) => {
-                resumo.erros += 1;
-                continue;
+        let (decisao, slot_recente) = if em_pausa_freio {
+            if prox_vencido > agora_s {
+                (DecisaoMisfire::AindaNaoVencido, prox_vencido)
+            } else {
+                match ChaveDisparo::retomada(
+                    &format!("freio-{prox_vencido}"),
+                    item.falhas_seguidas.max(1),
+                ) {
+                    Ok(chave_disparo) => (
+                        DecisaoMisfire::DispararNormal {
+                            slot_s: prox_vencido,
+                            chave_disparo,
+                            origem_disparo: OrigemDisparoC6::Cron,
+                            juntados: 1,
+                        },
+                        prox_vencido,
+                    ),
+                    Err(_) => {
+                        resumo.erros += 1;
+                        continue;
+                    }
+                }
             }
+        } else {
+            let slots = coletar_slots_vencidos(&item, prox_vencido, agora_s);
+            let d = match avaliar_misfire(&EntradaMisfire {
+                politica: item.politica_misfire,
+                agora_s,
+                slots_vencidos_s: &slots,
+                tolerancia_misfire_s: Some(item.tolerancia_misfire_s),
+                max_atraso_s: None,
+            }) {
+                Ok(d) => d,
+                Err(_) => {
+                    resumo.erros += 1;
+                    continue;
+                }
+            };
+            let recente = slots.last().copied().unwrap_or(prox_vencido);
+            (d, recente)
         };
 
-        let slot_recente = slots.last().copied().unwrap_or(prox_vencido);
         match decisao {
             DecisaoMisfire::AindaNaoVencido => {}
             DecisaoMisfire::PuladaAtraso { juntados, .. } => {
@@ -852,26 +881,46 @@ pub async fn executar_passo_a6(
                             disparo,
                             &chave_disparo,
                             vaga,
+                            agora_s,
                             true,
                             modo_sincrono,
                         )
                         .await;
                     }
-                    Ok(ResultadoDisparoA6::JaDisparadoNoSlot)
-                    | Ok(ResultadoDisparoA6::PuladoJaRodando) => {
+                    Ok(ResultadoDisparoA6::JaDisparadoNoSlot) => {
                         drop(vaga);
+                        let prox_avancar = if em_pausa_freio {
+                            Some(agora_s.saturating_add(atraso_recuo_freio_s(
+                                item.falhas_seguidas,
+                                FREIO_ROTINA_MAX_FALHAS,
+                            )))
+                        } else {
+                            proxima_futura
+                        };
                         let _ = nucleo
                             .c6
-                            .avancar_proxima_em(&item.id, proxima_futura, agora_s)
+                            .avancar_proxima_em(&item.id, prox_avancar, agora_s)
                             .await;
+                        resumo.pulados += 1;
+                    }
+                    Ok(ResultadoDisparoA6::PuladoJaRodando) => {
+                        drop(vaga);
+                        if !em_pausa_freio {
+                            let _ = nucleo
+                                .c6
+                                .avancar_proxima_em(&item.id, proxima_futura, agora_s)
+                                .await;
+                        }
                         resumo.pulados += 1;
                     }
                     Ok(ResultadoDisparoA6::EnfileiradoUm { .. }) => {
                         drop(vaga);
-                        let _ = nucleo
-                            .c6
-                            .avancar_proxima_em(&item.id, proxima_futura, agora_s)
-                            .await;
+                        if !em_pausa_freio {
+                            let _ = nucleo
+                                .c6
+                                .avancar_proxima_em(&item.id, proxima_futura, agora_s)
+                                .await;
+                        }
                         resumo.enfileirados += 1;
                     }
                     Ok(ResultadoDisparoA6::CancelarAnteriorRequerido { .. }) => {
@@ -963,6 +1012,7 @@ pub async fn disparar_manual_a6(
                 disparo,
                 &chave_disparo,
                 vaga,
+                agora_s,
                 false,
                 false,
             )
@@ -1110,6 +1160,7 @@ async fn despachar_execucao_adquirida(
     disparo: DisparoAdquiridoA6,
     chave_disparo: &ChaveDisparo,
     vaga: OwnedSemaphorePermit,
+    agora_disparo_s: i64,
     atualizar_proxima: bool,
     modo_sincrono: bool,
 ) {
@@ -1135,7 +1186,9 @@ async fn despachar_execucao_adquirida(
             vaga,
             cancelar_tx,
             cancelar_rx,
+            agora_disparo_s,
             atualizar_proxima,
+            true,
         )
         .await;
     } else {
@@ -1151,7 +1204,9 @@ async fn despachar_execucao_adquirida(
                 vaga,
                 cancelar_tx,
                 cancelar_rx,
+                agora_disparo_s,
                 atualizar_proxima,
+                false,
             )
             .await;
         });
@@ -1170,7 +1225,9 @@ async fn executar_disparo_adquirido(
     vaga_exec: OwnedSemaphorePermit,
     cancelar_tx: watch::Sender<Option<MotivoCancelamento>>,
     cancelar_rx: watch::Receiver<Option<MotivoCancelamento>>,
+    agora_disparo_s: i64,
     atualizar_proxima: bool,
+    modo_sincrono: bool,
 ) {
     // Ordem de Drop garantida pelos parâmetros: `vaga_exec` é dropado ANTES de `guard_desregistro`,
     // logo a vaga do semáforo é devolvida e o lease já foi liberado em `concluir_execucao_a6`
@@ -1222,7 +1279,11 @@ async fn executar_disparo_adquirido(
         return;
     }
 
-    let fim_s = agora_ms() / 1000;
+    let fim_s = if modo_sincrono {
+        agora_disparo_s.saturating_add(i64::try_from(inicio.elapsed().as_secs()).unwrap_or(0))
+    } else {
+        (agora_ms() / 1000).max(agora_disparo_s)
+    };
     let duracao_ms = i64::try_from(inicio.elapsed().as_millis()).unwrap_or(i64::MAX);
 
     if let Some(ref saida) = resultado.saida_capturada {
@@ -1239,11 +1300,19 @@ async fn executar_disparo_adquirido(
             .await;
     }
 
-    let eh_falha = matches!(
-        resultado.estado,
-        EstadoExecucaoC6::Falhou | EstadoExecucaoC6::Timeout
-    );
+    let eh_alerta_vigia = resultado.estado == EstadoExecucaoC6::Ok
+        && resultado.codigo_saida == Some(CODIGO_SAIDA_ALERTA_VIGIA);
+    let causa_infra = (item.tipo == FonteAgenda::RotinaAgente
+        && resultado.estado == EstadoExecucaoC6::Falhou)
+        .then(|| classificar_erro_infra_rotina(&resultado.resumo_bruto))
+        .flatten();
+    let eh_falha = causa_infra.is_none()
+        && matches!(
+            resultado.estado,
+            EstadoExecucaoC6::Falhou | EstadoExecucaoC6::Timeout
+        );
     let deve_avisar = eh_falha
+        || eh_alerta_vigia
         || (resultado.estado == EstadoExecucaoC6::Ok
             && item.politica_aviso == PoliticaAviso::Sempre);
 
@@ -1263,29 +1332,37 @@ async fn executar_disparo_adquirido(
         estado: resultado.estado,
         codigo_saida: resultado.codigo_saida,
         resumo_bruto: &resultado.resumo_bruto,
-        aviso_emitido: deve_avisar,
+        aviso_emitido: deve_avisar || causa_infra.is_some(),
         fim_em: fim_s,
         duracao_ms,
         proxima_em_normal,
         periodicidade_min,
         eh_oneshot_transitorio: false,
-        // R2: rotina (de agente ou script) desliga na 5ª falha seguida; o resto segue só com
-        // alarme.
+        // R2: rotina (de agente ou script) entra em pausa pelo freio com recuo automático na
+        // 5ª falha seguida real; o resto segue só com alarme.
         disjuntor_max_falhas: eh_rotina_com_freio(item.tipo).then_some(FREIO_ROTINA_MAX_FALHAS),
     };
 
     match nucleo.c6.concluir_execucao_a6(&desfecho, &redator).await {
         Ok(concl) => {
-            if eh_rotina_com_freio(item.tipo) {
+            if let Some(causa) = causa_infra {
+                avisar_problema_casa_rotina(
+                    &nucleo,
+                    &item,
+                    causa,
+                    &resultado.resumo_bruto,
+                    fim_s,
+                    &redator,
+                )
+                .await;
+            } else if eh_rotina_com_freio(item.tipo) {
                 if concl.disjuntor_aberto {
-                    avisar_rotina_desligada(
+                    avisar_rotina_pausada_freio(
                         &nucleo,
                         &item,
-                        &disparo.execucao_id,
-                        "falhas",
                         format!(
-                            "{FREIO_ROTINA_MAX_FALHAS} falhas seguidas. Veja a última execução \
-                             e religue quando estiver certo."
+                            "{FREIO_ROTINA_MAX_FALHAS} falhas seguidas. Em pausa com recuo \
+                             automático (+1 h, +6 h, +24 h); volta sozinha na primeira rodada boa."
                         ),
                         fim_s,
                         &redator,
@@ -1307,8 +1384,21 @@ async fn executar_disparo_adquirido(
                     .await;
                 }
             }
-            // A falha que abriu o disjuntor já sai como "foi desligada" (um aviso só).
-            if deve_avisar && !concl.disjuntor_aberto {
+            if eh_alerta_vigia {
+                avisar_alerta_vigia(
+                    &nucleo,
+                    &item,
+                    &disparo.execucao_id,
+                    &resultado.resumo_bruto,
+                    fim_s,
+                    &redator,
+                )
+                .await;
+            } else if deve_avisar
+                && !concl.em_pausa_freio
+                && !concl.disjuntor_aberto
+                && causa_infra.is_none()
+            {
                 let (gravidade, chave_dedupe, titulo) = if eh_falha {
                     let grav = if concl.atingiu_alarme_falhas {
                         GravidadeAviso::Critico
@@ -1453,6 +1543,16 @@ async fn executar_item_script_com_contexto(
             estado: EstadoExecucaoC6::Ok,
             codigo_saida: Some(0),
             resumo_bruto: resumir_saida(&exec.saida),
+            saida_capturada: Some(exec.saida),
+            fencing_perdido: false,
+        },
+        DesfechoProcesso::Saiu(CODIGO_SAIDA_ALERTA_VIGIA) => ResultadoExecucaoInterna {
+            estado: EstadoExecucaoC6::Ok,
+            codigo_saida: Some(CODIGO_SAIDA_ALERTA_VIGIA),
+            resumo_bruto: resumir_saida_ou(
+                &exec.saida,
+                "Vigia encontrou um problema e pediu aviso.",
+            ),
             saida_capturada: Some(exec.saida),
             fencing_perdido: false,
         },
@@ -1665,8 +1765,7 @@ async fn executar_item_rotina_agente(
         Ok(EstadoAnteriorRotina::DesligouDisjuntor) => {
             return resultado_cancelado(
                 CODIGO_SAIDA_ITEM_ERRO,
-                "Cancelada: rotina desligada pelo disjuntor após falha na entrega anterior."
-                    .to_owned(),
+                "Cancelada: rotina pausada pelo freio após falha na entrega anterior.".to_owned(),
             );
         }
         Ok(EstadoAnteriorRotina::Livre) => {}
@@ -1849,13 +1948,20 @@ async fn executar_item_rotina_agente(
             saida_capturada: saida_log,
             fencing_perdido: false,
         },
-        Err(err) => ResultadoExecucaoInterna {
-            estado: EstadoExecucaoC6::Falhou,
-            codigo_saida: None,
-            resumo_bruto: err,
-            saida_capturada: saida_log,
-            fencing_perdido: false,
-        },
+        Err(err) => {
+            let eh_infra = classificar_erro_infra_rotina(&err).is_some();
+            ResultadoExecucaoInterna {
+                estado: EstadoExecucaoC6::Falhou,
+                codigo_saida: eh_infra.then_some(CODIGO_SAIDA_ITEM_ERRO),
+                resumo_bruto: if eh_infra {
+                    format!("Problema da casa antes do turno: {err}")
+                } else {
+                    err
+                },
+                saida_capturada: saida_log,
+                fencing_perdido: false,
+            }
+        }
     }
 }
 
@@ -3202,26 +3308,169 @@ fn resumo_despacho_rotina(referencia: &str) -> String {
 // R2 · Freio da rotina de agente
 // =============================================================================
 //
-// Freio da rotina: pula a execução se a anterior ainda roda; desliga a rotina (aviso
-// `atencao` no sino) depois de 5 falhas seguidas ou de 100 execuções do agente em 24 h. O que
-// roda só o `checar` (`gate_cmd`) e sai sem novidade termina `vazia` e não conta: só a execução
-// que despachou o agente (`ok` com `resumo_despacho_rotina`) entra no teto.
+// Freio da rotina: pula a execução se a anterior ainda roda; na 5ª falha seguida real põe a
+// rotina em pausa pelo freio (`suspensa_por = 'freio'`) com recuo automático (+1 h, +6 h, +24 h,
+// depois 1x/dia) e 1 aviso único que fecha sozinho na primeira rodada boa. Já o teto de 100
+// execuções do agente em 24 h continua conservador (desliga em `manual`). O que roda só o `checar`
+// (`gate_cmd`) e sai sem novidade termina `vazia` e não conta: só a execução que despachou o
+// agente (`ok` com `resumo_despacho_rotina`) entra no teto.
 
-/// Tipos que o freio de falhas desliga: rotina de agente e script (rotina sem agente).
+/// Tipos que o freio de falhas protege: rotina de agente e script (rotina sem agente).
 fn eh_rotina_com_freio(tipo: FonteAgenda) -> bool {
     matches!(tipo, FonteAgenda::RotinaAgente | FonteAgenda::Script)
 }
 
-/// Falhas seguidas que desligam a rotina, de agente ou script (disjuntor de
-/// `concluir_execucao_a6`).
+/// Falhas seguidas reais que colocam a rotina (agente ou script) em pausa pelo freio
+/// (`suspensa_por = 'freio'`, recuo automático `+1 h -> +6 h -> +24 h`).
 pub const FREIO_ROTINA_MAX_FALHAS: u32 = 5;
-/// Execuções do agente numa janela de 24 h que desligam a rotina.
+/// Execuções do agente numa janela de 24 h que desligam a rotina (conservador, não volta sozinho).
 pub const FREIO_ROTINA_TETO_24H: i64 = 100;
 const JANELA_TETO_ROTINA_S: i64 = 24 * 3600;
 pub use nucleo_agenda::c6::execucao::{
-    CODIGO_SAIDA_FREIO_TETO, CODIGO_SAIDA_ITEM_ERRO, CODIGO_SAIDA_PULADA_ANTERIOR,
-    CODIGO_SAIDA_RELIGADA,
+    CODIGO_SAIDA_ALERTA_VIGIA, CODIGO_SAIDA_FREIO_TETO, CODIGO_SAIDA_ITEM_ERRO,
+    CODIGO_SAIDA_PULADA_ANTERIOR, CODIGO_SAIDA_RELIGADA,
 };
+
+/// Tarefa 3: causas de infraestrutura da casa antes do turno de `rotina_agente`.
+///
+/// Cada causa levantada dos erros reais `codigo_saida = 79` do banco `nucleo` (mais os motivos
+/// conhecidos da camada de entrega) não soma em `falhas_seguidas`, mantém a rotina ligada para a
+/// próxima janela normal e emite **1 aviso consolidado por causa** (não 1 por rotina).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CausaInfraRotina {
+    /// Nenhuma conta elegível / cota esgotada / modelo em limite / sem perfil pronto.
+    SemContaElegivel,
+    /// `Permissões inseguras na pasta do perfil: bits_grupo_ou_outros.`
+    PermissaoPerfil,
+    /// Provedor configurado não suporta execução automática em rotinas nesta versão.
+    ProvedorSemRotina,
+    /// O agente recusou abrir a sessão (`Invalid params`, erro `-32602`, etc.).
+    AgenteRecusouAbrir,
+    /// Nó desconectado ou nenhum servidor ligado/disponível na área.
+    NoIndisponivel,
+    /// Entrega do pedido ao nó passou do prazo interno de entrega (retentativa da casa).
+    PrazoEntregaNo,
+    /// Teto global de sessões acordadas ao mesmo tempo atingido.
+    TetoSessoesAcordadas,
+    /// A sessão da conversa estava fechada ou em erro no momento do despacho.
+    SessaoConversaFechada,
+    /// Conflito interno de chave de idempotência na entrega do pedido.
+    ConflitoIdempotenciaEntrega,
+}
+
+impl CausaInfraRotina {
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::SemContaElegivel => "sem_conta_elegivel",
+            Self::PermissaoPerfil => "permissao_perfil",
+            Self::ProvedorSemRotina => "provedor_sem_rotina",
+            Self::AgenteRecusouAbrir => "agente_recusou_abrir",
+            Self::NoIndisponivel => "no_indisponivel",
+            Self::PrazoEntregaNo => "prazo_entrega_no",
+            Self::TetoSessoesAcordadas => "teto_sessoes_acordadas",
+            Self::SessaoConversaFechada => "sessao_conversa_fechada",
+            Self::ConflitoIdempotenciaEntrega => "conflito_idempotencia",
+        }
+    }
+
+    pub fn titulo(self) -> &'static str {
+        match self {
+            Self::SemContaElegivel => "Rotinas sem conta elegível disponível",
+            Self::PermissaoPerfil => "Permissões inseguras na pasta de perfil dos agentes",
+            Self::ProvedorSemRotina => "Provedor configurado não suporta rotinas automáticas",
+            Self::AgenteRecusouAbrir => "Agente recusou abrir sessão de rotina",
+            Self::NoIndisponivel => "Nó ou servidor indisponível para rotinas",
+            Self::PrazoEntregaNo => "Entrega de rotinas ao nó excedeu o prazo",
+            Self::TetoSessoesAcordadas => "Teto de sessões acordadas atingido nas rotinas",
+            Self::SessaoConversaFechada => "Sessão de conversa de rotina fechada ou em erro",
+            Self::ConflitoIdempotenciaEntrega => {
+                "Conflito interno de idempotência na entrega de rotinas"
+            }
+        }
+    }
+
+    pub fn rota_destino(self) -> &'static str {
+        match self {
+            Self::NoIndisponivel => "/conexoes",
+            _ => "/agenda",
+        }
+    }
+}
+
+/// Classifica um erro ocorrido antes da abertura do turno da rotina de agente como problema de
+/// infraestrutura da casa (`Some(causa)`) ou falha real da rotina (`None`).
+///
+/// Falhas reais (como `O servidor não entregou este pedido em 15 min` ou erro do próprio fluxo)
+/// devolvem `None` e seguem contando normalmente no freio.
+pub fn classificar_erro_infra_rotina(motivo: &str) -> Option<CausaInfraRotina> {
+    let m = motivo.trim().to_lowercase();
+    if m.is_empty() {
+        return None;
+    }
+    if m.contains("permissões inseguras na pasta do perfil")
+        || m.contains("permissoes inseguras na pasta do perfil")
+        || m.contains("bits_grupo_ou_outros")
+    {
+        return Some(CausaInfraRotina::PermissaoPerfil);
+    }
+    if m.contains("nenhuma conta elegível")
+        || m.contains("nenhuma conta elegivel")
+        || m.contains("sem conta elegível")
+        || m.contains("sem conta elegivel")
+        || m.contains("sem conta disponível")
+        || m.contains("sem conta disponivel")
+        || m.contains("cota esgotada")
+        || m.contains("modelo em limite")
+        || m.contains("sem perfil pronto")
+    {
+        return Some(CausaInfraRotina::SemContaElegivel);
+    }
+    if m.contains("não suporta execução automática em rotinas")
+        || m.contains("nao suporta execucao automatica em rotinas")
+        || m.contains("não roda rotina")
+        || m.contains("nao roda rotina")
+    {
+        return Some(CausaInfraRotina::ProvedorSemRotina);
+    }
+    if m.contains("o agente não abriu a sessão")
+        || m.contains("o agente nao abriu a sessao")
+        || m.contains("invalid params")
+        || m.contains("erro -32602")
+        || m.contains("recusou abrir")
+    {
+        return Some(CausaInfraRotina::AgenteRecusouAbrir);
+    }
+    if m.contains("o nó não está conectado")
+        || m.contains("o no nao esta conectado")
+        || m.contains("nó desconectado")
+        || m.contains("no desconectado")
+        || m.contains("nenhum servidor ligado à área")
+        || m.contains("nenhum servidor ligado a area")
+        || m.contains("nenhum servidor está ligado a esta área")
+        || m.contains("nenhum servidor esta ligado a esta area")
+        || m.contains("servidor desconectado")
+        || m.contains("servidor offline")
+    {
+        return Some(CausaInfraRotina::NoIndisponivel);
+    }
+    if m.contains("a entrega do pedido passou do prazo") {
+        return Some(CausaInfraRotina::PrazoEntregaNo);
+    }
+    if m.contains("teto de sessões acordadas") || m.contains("teto de sessoes acordadas") {
+        return Some(CausaInfraRotina::TetoSessoesAcordadas);
+    }
+    if m.contains("a sessão da conversa está fechada ou em erro")
+        || m.contains("a sessao da conversa esta fechada ou em erro")
+    {
+        return Some(CausaInfraRotina::SessaoConversaFechada);
+    }
+    if m.contains("chave de idempotência já foi usada")
+        || m.contains("chave de idempotencia ja foi usada")
+    {
+        return Some(CausaInfraRotina::ConflitoIdempotenciaEntrega);
+    }
+    None
+}
 
 /// Início (s) da execução em curso: as janelas do freio contam a partir dele, no mesmo
 /// relógio que grava `inicio_em`.
@@ -3372,8 +3621,30 @@ pub async fn registrar_falha_item_rotina(
     } else {
         motivo_limpo
     };
-    let resumo_falha = format!("Entrega do item falhou (item:{item_fila_id}): {motivo_ef}");
     let redator = RedatorSegredos::novo();
+
+    // Tarefa 3: erro de infraestrutura da casa antes do turno não soma em `falhas_seguidas`,
+    // mantém a rotina ligada para tentar na próxima janela e emite 1 aviso por causa.
+    if let Some(causa) = classificar_erro_infra_rotina(motivo_ef) {
+        let resumo_infra = format!("Problema da casa antes do turno (item:{item_fila_id}): {motivo_ef}");
+        let marcou = nucleo
+            .c6
+            .registrar_erro_infra_execucao_despachada_a6(
+                &item.id,
+                &execucao_id,
+                &resumo_infra,
+                agora_s,
+                &redator,
+            )
+            .await
+            .map_err(|e| format!("registrar erro de infra da rotina: {}", e.mensagem))?;
+        if marcou {
+            avisar_problema_casa_rotina(nucleo, &item, causa, motivo_ef, agora_s, &redator).await;
+        }
+        return Ok(false);
+    }
+
+    let resumo_falha = format!("Entrega do item falhou (item:{item_fila_id}): {motivo_ef}");
     let j = nucleo
         .c6
         .falhar_execucao_despachada_a6(
@@ -3387,15 +3658,14 @@ pub async fn registrar_falha_item_rotina(
         .await
         .map_err(|e| format!("falhar execução despachada da rotina: {}", e.mensagem))?;
     if j.desligou {
-        let detalhe_curto: String = motivo_ef.chars().take(180).collect();
-        avisar_rotina_desligada(
+        let detalhe_curto: String = motivo_ef.chars().take(160).collect();
+        avisar_rotina_pausada_freio(
             nucleo,
             &item,
-            &execucao_id,
-            "falhas",
             format!(
                 "{FREIO_ROTINA_MAX_FALHAS} falhas seguidas na entrega da rotina ({detalhe_curto}). \
-                 Confira as contas/configuração e religue quando estiver certo."
+                 Em pausa com recuo automático (+1 h, +6 h, +24 h); volta sozinha na primeira \
+                 rodada boa."
             ),
             agora_s,
             &redator,
@@ -3542,6 +3812,139 @@ async fn avisar_rotina_desligada(
     }
 }
 
+/// Tarefa 2: emite **1 aviso único** no sino (`atencao`, "Precisa de ti") enquanto a rotina ou o
+/// script estiver em pausa pelo freio (`suspensa_por = 'freio'`). Retentativas que continuam
+/// falhando não abrem aviso novo; na primeira rodada boa o aviso fecha automaticamente.
+async fn avisar_rotina_pausada_freio(
+    nucleo: &NucleoDominio,
+    item: &ItemAgendaRegistro,
+    detalhe: String,
+    agora_s: i64,
+    redator: &RedatorSegredos,
+) {
+    let (origem_tipo, rota, titulo) = if item.tipo == FonteAgenda::Script {
+        (
+            "script",
+            format!("/agenda/scripts/{}", item.id),
+            format!("Script '{}' pausado pelo freio", item.nome),
+        )
+    } else {
+        (
+            "rotina",
+            format!("/agenda/rotinas/{}", item.id),
+            format!("Rotina '{}' pausada pelo freio", item.nome),
+        )
+    };
+    let req = NovoAvisoC6 {
+        destinatario: item.pessoa.clone(),
+        area_id: item.area_id.clone(),
+        origem_tipo: origem_tipo.to_owned(),
+        origem_id: item.id.clone(),
+        categoria_push: "aviso".to_owned(),
+        gravidade: GravidadeAviso::Atencao,
+        chave_dedupe: format!("agenda.freio:pausa:{}", item.id)
+            .chars()
+            .take(128)
+            .collect(),
+        titulo: titulo.chars().take(140).collect(),
+        detalhe: detalhe.chars().take(300).collect(),
+        rota_destino: Some(rota),
+        silencioso: false,
+        origem_taxa: None,
+        agora_s,
+    };
+    if let Err(e) = nucleo.c6.emitir_ou_atualizar_aviso_aberto(&req, redator).await {
+        crate::util::registrar(&format!(
+            "c6_executor: aviso de pausa pelo freio de {} não saiu ({})",
+            item.id, e.mensagem
+        ));
+    }
+}
+
+/// Tarefa 3: emite **1 aviso consolidado por causa** de infraestrutura da casa (não 1 por rotina)
+/// sem somar em `falhas_seguidas` nem pausar a rotina.
+async fn avisar_problema_casa_rotina(
+    nucleo: &NucleoDominio,
+    item: &ItemAgendaRegistro,
+    causa: CausaInfraRotina,
+    motivo: &str,
+    agora_s: i64,
+    redator: &RedatorSegredos,
+) {
+    let motivo_curto: String = motivo.trim().chars().take(180).collect();
+    let detalhe = format!(
+        "Última rotina afetada: '{}' ({motivo_curto}). As rotinas seguem ligadas e tentam \
+         novamente na próxima janela.",
+        item.nome
+    );
+    let slug = causa.slug();
+    let req = NovoAvisoC6 {
+        destinatario: item.pessoa.clone(),
+        area_id: None,
+        origem_tipo: "sistema".to_owned(),
+        origem_id: format!("infra:{slug}"),
+        categoria_push: "aviso".to_owned(),
+        gravidade: GravidadeAviso::Atencao,
+        chave_dedupe: format!("agenda.infra:{slug}"),
+        titulo: causa.titulo().chars().take(140).collect(),
+        detalhe: detalhe.chars().take(300).collect(),
+        rota_destino: Some(causa.rota_destino().to_owned()),
+        silencioso: false,
+        origem_taxa: None,
+        agora_s,
+    };
+    if let Err(e) = nucleo.c6.emitir_ou_atualizar_aviso_aberto(&req, redator).await {
+        crate::util::registrar(&format!(
+            "c6_executor: aviso de infra '{}' não saiu ({})",
+            slug, e.mensagem
+        ));
+    }
+}
+
+/// Tarefa 3: emite 1 aviso por achado quando um script vigia termina com
+/// [`CODIGO_SAIDA_ALERTA_VIGIA`] (`20`), sem somar em `falhas_seguidas` nem acionar o freio.
+async fn avisar_alerta_vigia(
+    nucleo: &NucleoDominio,
+    item: &ItemAgendaRegistro,
+    execucao_id: &str,
+    resumo_bruto: &str,
+    agora_s: i64,
+    redator: &RedatorSegredos,
+) {
+    let detalhe = if resumo_bruto.trim().is_empty() {
+        "Vigia encontrou um problema e pediu aviso.".to_owned()
+    } else {
+        resumo_bruto.trim().to_owned()
+    };
+    let req = NovoAvisoC6 {
+        destinatario: item.pessoa.clone(),
+        area_id: item.area_id.clone(),
+        origem_tipo: "script".to_owned(),
+        origem_id: item.id.clone(),
+        categoria_push: "aviso".to_owned(),
+        gravidade: GravidadeAviso::Atencao,
+        chave_dedupe: format!("agenda.alerta:{}:{execucao_id}", item.id)
+            .chars()
+            .take(128)
+            .collect(),
+        titulo: format!("Alerta de {} '{}'", rotulo_tipo(item.tipo).to_lowercase(), item.nome)
+            .chars()
+            .take(140)
+            .collect(),
+        detalhe: detalhe.chars().take(300).collect(),
+        rota_destino: Some(format!("/agenda/scripts/{}", item.id)),
+        silencioso: false,
+        origem_taxa: None,
+        agora_s,
+    };
+    if let Err(e) = nucleo.c6.emitir_aviso(&req, redator).await {
+        crate::util::registrar(&format!(
+            "c6_executor: aviso de alerta vigia de {} não saiu ({})",
+            item.id, e.mensagem
+        ));
+    }
+}
+
 /// Até quanto tempo depois do despacho o fim de turno ainda procura a execução da rotina
 /// (o item da fila pode esperar vaga de conta, `AGT-20`).
 const JANELA_FIM_TURNO_ROTINA_S: i64 = 48 * 3600;
@@ -3667,13 +4070,21 @@ async fn execucao_do_turno_rotina(
 pub fn turno_conta_como_falha(motivo: &str) -> bool {
     match motivo {
         "fim" | "cancelado" | "limite_de_tokens" | "limite_de_passos" => false,
-        outro => !(outro.contains("limite") || outro.contains("conta")),
+        outro => {
+            let m = outro.to_lowercase();
+            !(m.contains("limite")
+                || m.contains("conta")
+                || m.contains("no_desconectado")
+                || m.contains("offline"))
+        }
     }
 }
 
 /// R2: julga a execução de rotina de agente pelo fim do turno dela: `fim` zera as falhas
-/// seguidas; erro do agente ([`turno_conta_como_falha`]) soma uma, e a 5ª seguida desliga a
-/// rotina com aviso no sino. Turno que não é de rotina, ou interrupção que não conta: nada.
+/// seguidas (e tira a rotina da pausa pelo freio automaticamente); erro do agente
+/// ([`turno_conta_como_falha`]) soma uma, e a 5ª seguida põe a rotina em pausa pelo freio
+/// (`suspensa_por = 'freio'`) com recuo automático e aviso único no sino. Turno que não é de
+/// rotina, ou interrupção que não conta: nada.
 pub async fn julgar_turno_rotina(
     nucleo: &NucleoDominio,
     email: &str,
@@ -3706,14 +4117,13 @@ pub async fn julgar_turno_rotina(
         .await
         .map_err(|e| format!("julgar turno da rotina: {}", e.mensagem))?;
     if j.desligou {
-        avisar_rotina_desligada(
+        avisar_rotina_pausada_freio(
             nucleo,
             &item,
-            &execucao_id,
-            "falhas",
             format!(
                 "{FREIO_ROTINA_MAX_FALHAS} falhas seguidas (o turno do agente terminou com \
-                 '{}'). Veja a conversa e religue quando estiver certo.",
+                 '{}'). Em pausa com recuo automático (+1 h, +6 h, +24 h); volta sozinha na \
+                 primeira rodada boa.",
                 motivo.chars().take(40).collect::<String>()
             ),
             agora_s,
@@ -3987,6 +4397,8 @@ async fn executar_script_de_evento_adquirido(
             )
             .await;
     }
+    let eh_alerta_vigia = resultado.estado == EstadoExecucaoC6::Ok
+        && resultado.codigo_saida == Some(CODIGO_SAIDA_ALERTA_VIGIA);
     let desfecho = DesfechoExecucaoA6 {
         item_id: &item.id,
         execucao_id: &disparo.execucao_id,
@@ -3994,27 +4406,36 @@ async fn executar_script_de_evento_adquirido(
         estado: resultado.estado,
         codigo_saida: resultado.codigo_saida,
         resumo_bruto: &resultado.resumo_bruto,
-        aviso_emitido: false,
+        aviso_emitido: eh_alerta_vigia,
         fim_em: fim_s,
         duracao_ms,
         proxima_em_normal: None,
         periodicidade_min: None,
         eh_oneshot_transitorio: false,
-        // R2: o script disparado por evento também desliga na 5ª falha seguida.
+        // R2: o script disparado por evento também entra em pausa pelo freio na 5ª falha seguida.
         disjuntor_max_falhas: eh_rotina_com_freio(item.tipo).then_some(FREIO_ROTINA_MAX_FALHAS),
     };
     let conclusao_gravada = match nucleo.c6.concluir_execucao_a6(&desfecho, &redator).await {
         Ok(concl) => {
             if concl.disjuntor_aberto {
-                avisar_rotina_desligada(
+                avisar_rotina_pausada_freio(
+                    nucleo,
+                    item,
+                    format!(
+                        "{FREIO_ROTINA_MAX_FALHAS} falhas seguidas. Em pausa com recuo \
+                         automático (+1 h, +6 h, +24 h); volta sozinha na primeira rodada boa."
+                    ),
+                    fim_s,
+                    &redator,
+                )
+                .await;
+            }
+            if eh_alerta_vigia {
+                avisar_alerta_vigia(
                     nucleo,
                     item,
                     &disparo.execucao_id,
-                    "falhas",
-                    format!(
-                        "{FREIO_ROTINA_MAX_FALHAS} falhas seguidas. Veja a última execução \
-                         e religue quando estiver certo."
-                    ),
+                    &resultado.resumo_bruto,
                     fim_s,
                     &redator,
                 )
@@ -4156,5 +4577,107 @@ mod testes_corrida_desligamento {
             );
         estado.sinalizar_desligamento();
         assert_eq!(*rx.borrow(), Some(MotivoCancelamento::Desligamento));
+    }
+}
+
+#[cfg(test)]
+mod testes_classificacao_infra_e_alerta {
+    use super::*;
+
+    #[test]
+    fn classifica_todas_causas_reais_79_como_infra() {
+        let casos = [
+            (
+                "Este provedor não suporta execução automática em rotinas nesta versão.",
+                CausaInfraRotina::ProvedorSemRotina,
+            ),
+            (
+                "Desistiu após 4 tentativas automáticas: O agente não abriu a sessão: erro -32602 do agente: Invalid params",
+                CausaInfraRotina::AgenteRecusouAbrir,
+            ),
+            (
+                "Permissões inseguras na pasta do perfil: bits_grupo_ou_outros.",
+                CausaInfraRotina::PermissaoPerfil,
+            ),
+            (
+                "Desistiu após 4 tentativas automáticas: A entrega do pedido passou do prazo; tentando novamente.",
+                CausaInfraRotina::PrazoEntregaNo,
+            ),
+            (
+                "Desistiu após 4 tentativas automáticas: Nenhuma conta elegível disponível agora para o agente/modelo escolhido (cota esgotada, modelo em limite ou sem perfil pronto nos servidores conectados).",
+                CausaInfraRotina::SemContaElegivel,
+            ),
+            (
+                "Sem conta disponível para o agente 'claude'. Configure em Conexões.",
+                CausaInfraRotina::SemContaElegivel,
+            ),
+            (
+                "A sessão da conversa está fechada ou em erro.",
+                CausaInfraRotina::SessaoConversaFechada,
+            ),
+            (
+                "Desistiu após 4 tentativas automáticas: nenhum servidor ligado à área pode abrir agora e nada escolhe por você.",
+                CausaInfraRotina::NoIndisponivel,
+            ),
+            (
+                "Teto de sessões acordadas (com o agente de pé) ao mesmo tempo.",
+                CausaInfraRotina::TetoSessoesAcordadas,
+            ),
+            (
+                "Esta chave de idempotência já foi usada com outro conteúdo.",
+                CausaInfraRotina::ConflitoIdempotenciaEntrega,
+            ),
+            (
+                "Desistiu após 4 tentativas automáticas: O nó não está conectado agora.",
+                CausaInfraRotina::NoIndisponivel,
+            ),
+            (
+                "Desistiu após 4 tentativas automáticas: Nenhum servidor está ligado a esta área para escolha automática.",
+                CausaInfraRotina::NoIndisponivel,
+            ),
+        ];
+        for (motivo, esperado) in casos {
+            assert_eq!(
+                classificar_erro_infra_rotina(motivo),
+                Some(esperado),
+                "esperava {esperado:?} para: {motivo}"
+            );
+        }
+    }
+
+    #[test]
+    fn falhas_reais_nao_sao_classificadas_como_infra() {
+        let reais = [
+            "",
+            "   ",
+            "O servidor não entregou este pedido em 15 min. Use \"Rotear de novo\".",
+            "Script saiu com código 1.",
+            "entrega do item falhou",
+            "Erro ao validar resposta da API externa",
+        ];
+        for motivo in reais {
+            assert_eq!(
+                classificar_erro_infra_rotina(motivo),
+                None,
+                "não devia classificar como infra: {motivo}"
+            );
+        }
+    }
+
+    #[test]
+    fn codigo_alerta_vigia_fora_dos_reservados() {
+        assert_eq!(CODIGO_SAIDA_ALERTA_VIGIA, 20);
+        for reservado in [0, 10, 75, 76, 77, 78, 79, 124, 126] {
+            assert_ne!(CODIGO_SAIDA_ALERTA_VIGIA, reservado);
+        }
+    }
+
+    #[test]
+    fn atraso_recuo_freio_segue_1h_6h_24h_diario() {
+        assert_eq!(atraso_recuo_freio_s(5, 5), 3_600);
+        assert_eq!(atraso_recuo_freio_s(6, 5), 6 * 3_600);
+        assert_eq!(atraso_recuo_freio_s(7, 5), 24 * 3_600);
+        assert_eq!(atraso_recuo_freio_s(8, 5), 24 * 3_600);
+        assert_eq!(atraso_recuo_freio_s(20, 5), 24 * 3_600);
     }
 }

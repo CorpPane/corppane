@@ -5495,20 +5495,22 @@ async fn r4_achado_2_e_7_restauracao_manual_sem_acesso_area_so_apps_e_sem_tempes
         )
         .await?;
     assert!(concl.disjuntor_aberto);
-    let susp_manual = amb
+    assert!(concl.em_pausa_freio);
+    let susp_freio = amb
         .repo
         .obter_item(&item1.id)
         .await?
         .ok_or("item1 ausente")?;
-    assert_eq!(susp_manual.suspensa_por, MotivoSuspensaoItem::Manual);
-    assert!(!susp_manual.ligada);
-    assert_eq!(susp_manual.falhas_seguidas, 1);
+    assert_eq!(susp_freio.suspensa_por, MotivoSuspensaoItem::Freio);
+    assert!(susp_freio.ligada);
+    assert_eq!(susp_freio.falhas_seguidas, 1);
+    assert_eq!(susp_freio.proxima_em, Some(T0 + 10 + 3600));
 
     let religado = amb
         .repo
         .atualizar_item_com_etag(
             &item1.id,
-            &susp_manual.etag,
+            &susp_freio.etag,
             &PatchItemAgendaC6 {
                 ligada: Some(true),
                 agora_s: T0 + 20,
@@ -5519,7 +5521,7 @@ async fn r4_achado_2_e_7_restauracao_manual_sem_acesso_area_so_apps_e_sem_tempes
     assert!(religado.ligada);
     assert_eq!(religado.suspensa_por, MotivoSuspensaoItem::Nenhum);
     assert_eq!(religado.falhas_seguidas, 0);
-    assert!(religado.proxima_em.is_some_and(|p| p > T0 + 20));
+    assert!(religado.proxima_em.is_some_and(|p| p > T0 + 20 && p < T0 + 10 + 3600));
 
     // #7: `reativar_conta_agenda` e `desarquivar_area_agenda` calculam `proxima_em` individuais
     //     por cron/fuso (2 crons diferentes -> 2 `proxima_em` distintos, pontual futuro preservado).
