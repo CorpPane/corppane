@@ -5,6 +5,7 @@
 import { h, botao, limpar } from '../dom.js';
 import {
   estado, souDonoOuAutorizado, atualizarSessao, emitir, lerPastaSalva, salvarPastaNo, logado, aindaValido, podeEscrever, rotuloNo,
+  resolverPastasParaArea, pastaInvalidaParaArea, rotuloPerfilCredencial,
 } from '../estado.js';
 import { api, Intencao, ErroApi, mensagemAmigavel, resultadoDe, noEstadoDe } from '../api.js';
 import { abrirDialogo, avisar } from '../dialogos.js';
@@ -71,9 +72,9 @@ export function abrirNovaSessao(noPreferido) {
     const n = noAtual();
     estadoNo = n && n.ultimo_estado && typeof n.ultimo_estado === 'object' ? n.ultimo_estado : null;
     ajudaNo.textContent = n && n.estado_conexao !== 'conectado' ? 'Esta máquina não está conectada agora; a abertura vai falhar até ela voltar.' : '';
-    if (n && !campoPasta.value) {
+    if (n && (!campoPasta.value || pastaInvalidaParaArea(campoPasta.value, areaDoDialogo))) {
       const salva = lerPastaSalva(n.no, areaDoDialogo);
-      if (salva) campoPasta.value = salva;
+      campoPasta.value = salva && !pastaInvalidaParaArea(salva, areaDoDialogo) ? salva : '';
     }
     preencherNo();
     if (n && n.estado_conexao === 'conectado') {
@@ -98,13 +99,17 @@ export function abrirNovaSessao(noPreferido) {
     const agAnterior = selAgente.value;
     limpar(selAgente, agentes.map((a) => h('option', { value: a.agente }, `${txt(a.agente)}${a.versao ? ` ${txt(a.versao)}` : ''}`)));
     if (agentes.some((a) => a.agente === agAnterior)) selAgente.value = agAnterior;
-    const pastas = Array.isArray(pol.pastas_permitidas) ? pol.pastas_permitidas.filter((p) => typeof p === 'string') : [];
+    else if (agentes.length) selAgente.value = agentes[0].agente;
+    const pastas = resolverPastasParaArea(pol.pastas_permitidas, areaDoDialogo);
     limpar(listaPastas, pastas.map((p) => h('option', { value: p })));
     limpar(sugestoes, pastas.map((p) => botao(p, { classe: 'pequeno', 'data-pasta': p }, () => {
       campoPasta.value = p;
       campoPasta.focus();
     })));
-    if (!campoPasta.value && pastas.length) campoPasta.placeholder = pastas[0];
+    if ((!campoPasta.value || pastaInvalidaParaArea(campoPasta.value, areaDoDialogo)) && pastas.length) {
+      campoPasta.value = pastas[0];
+    }
+    if (pastas.length) campoPasta.placeholder = pastas[0];
     const permitidas = Array.isArray(pol.modos_permitidos) ? pol.modos_permitidos : null;
     const classes = CLASSES_OFERECIDAS.filter((c) => c === 'pergunta_sempre' || !permitidas || permitidas.includes(c));
     const modoAnterior = selModo.value || 'pergunta_sempre';
@@ -117,8 +122,9 @@ export function abrirNovaSessao(noPreferido) {
     const e = estadoNo || {};
     const perfis = (Array.isArray(e.perfis) ? e.perfis : []).filter((p) => p && (!p.agente || p.agente === selAgente.value));
     const anterior = selPerfil.value;
-    limpar(selPerfil, perfis.map((p) => h('option', { value: p.nome }, `${txt(p.nome)} · ${txt(p.tipo)} · ${txt(p.estado)}`)));
+    limpar(selPerfil, perfis.map((p) => h('option', { value: p.nome }, rotuloPerfilCredencial(p, true))));
     if (perfis.some((p) => p.nome === anterior)) selPerfil.value = anterior;
+    else if (perfis.length) selPerfil.value = perfis[0].nome;
     const ag = selAgente.value;
     const n = noAtual();
     const ch = n && ag ? `${n.no}\0${ag}` : '';
@@ -184,11 +190,11 @@ export function abrirNovaSessao(noPreferido) {
       intencao = new Intencao();
       assinatura = ass;
     }
-    salvarPastaNo(c.no, c.pasta, areaDoDialogo);
     btAbrir.disabled = true;
     try {
       const r = await intencao.executar('/api/v1/sessoes', { metodo: 'POST', corpo: c });
       if (!r) return;
+      salvarPastaNo(c.no, c.pasta, areaDoDialogo);
       if (!aindaValido(gerDoDialogo, areaDoDialogo)) {
         dlg.close();
         if (logado()) avisar('A conversa foi aberta na área em que você clicou; ela aparece lá.');
