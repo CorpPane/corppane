@@ -1391,6 +1391,32 @@ describe('Ajustes do @rev-codigo (#2862)', () => {
     raiz.remove();
   });
 
+  test('Subir: entrega via dona (ou com migration) aprova em /api/orq/subidas/entregas/:id/aprovar', async () => {
+    const ent = { id: 802, estado: 'pronta', produto: 'painel', branch: 'fix/dona', sha: '9a8b7c6d5e4f3210', sobe: 'dona', conversa_id: 10 };
+    globalThis.fetch = fetchFalso({
+      'GET /api/orq/estado': () => ({ entregas: [ent] }),
+      'POST /api/orq/subidas/entregas/802/aprovar': { ok: true, id: 802, estado: 'aprovada' },
+    });
+    E.estado.orqEstado = { entregas: [ent] };
+    const { VistaSubir } = await import(js('lazy/orq-subir.js'));
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const vs = new VistaSubir(raiz);
+    vs.definirSubvista('esperando');
+    await assentar();
+    raiz.querySelector('article[data-entrega="802"]').querySelector('[data-acao="aprovar-entrega"]').dispatch('click');
+    await assentar();
+    const dlg = ultimoDialogo();
+    assert.match(dlg.textContent, /conversa dona/);
+    dlg.querySelector('[data-confirmar]').dispatch('click');
+    await assentar(16);
+    assert.equal(globalThis.fetch.pedidos.filter((x) => x.caminho === '/api/orq/subidas/lotes/aprovar').length, 0);
+    const p = globalThis.fetch.pedidos.find((x) => x.caminho === '/api/orq/subidas/entregas/802/aprovar');
+    assert.ok(p, 'deve chamar POST /api/orq/subidas/entregas/802/aprovar');
+    assert.deepEqual(p.corpo, { sha_esperado: ent.sha, commit_confirmado: ent.sha });
+    raiz.remove();
+  });
+
   test('Subir: releitura que falha aborta a aprovação (não compara com o estado antigo)', async () => {
     const ent = { id: 801, estado: 'pronta', produto: 'bot', branch: 'b', sha: '3f9a1c2d7e55aa' };
     globalThis.fetch = fetchFalso({

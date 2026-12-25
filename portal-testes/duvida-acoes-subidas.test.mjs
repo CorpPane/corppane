@@ -161,15 +161,17 @@ describe('Ações executáveis inline nas dúvidas (subidas e lotes)', () => {
     }
   });
 
-  test('executarItemAcaoSubida suporta retirar_entrega e voltar_lote', async () => {
+  test('executarItemAcaoSubida suporta retirar_entrega, voltar_lote e subir_entrega via dona', async () => {
     limparEstado();
     const rotas = [];
     const chamarMock = async (caminho) => { rotas.push(caminho); return { dados: { ok: true } }; };
     const r1 = await executarItemAcaoSubida({ tipo: 'entrega', id: 2278, produto: 'mcp', acoes: ['retirar_entrega'] }, 'retirar_entrega', { chamarImpl: chamarMock });
     const r2 = await executarItemAcaoSubida({ tipo: 'lote', id: 796, produto: 'hp', acoes: ['voltar_lote'] }, 'voltar_lote', { chamarImpl: chamarMock });
+    const r3 = await executarItemAcaoSubida({ tipo: 'entrega', id: 2047, produto: 'painel', sha: '68f211c59b', sobe: 'dona', acoes: ['subir_entrega'] }, 'subir_entrega', { chamarImpl: chamarMock });
     assert.equal(r1.estado, 'retirada');
     assert.equal(r2.estado, 'pronta');
-    assert.deepEqual(rotas, ['/api/orq/subidas/entregas/2278/retirar', '/api/orq/subidas/lotes/796/voltar']);
+    assert.equal(r3.estado, 'subindo');
+    assert.deepEqual(rotas, ['/api/orq/subidas/entregas/2278/retirar', '/api/orq/subidas/lotes/796/voltar', '/api/orq/subidas/entregas/2047/aprovar']);
     limparEstado();
   });
 

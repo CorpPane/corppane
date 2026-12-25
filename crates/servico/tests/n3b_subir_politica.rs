@@ -1298,3 +1298,107 @@ async fn avisos_sse_subida_automatica_publicam_na_area_real_da_conversa() {
         "nenhum aviso de subida da área 'ops' pode vazar para area_casa 'trabalho': {avisos:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aprovar_entrega_via_dona_pela_tela_e_despacho_para_conversa_dona() {
+    let amb = subir().await;
+    let adm_email = email_de(&amb, "adm");
+    let _no = ligar_no_falso(&amb.srv, "no-dona-1", "adm", |nome, _| match nome {
+        "sessao.enviar" => Some(json!({ "ok": true, "resultado": { "enviado": true } })),
+        _ => Some(json!({ "ok": true, "resultado": {} })),
+    })
+    .await;
+    registrar_sessao_em_no(&amb.srv, "s-dona-tela", "no-dona-1", "adm", "trabalho", "ativa");
+
+    let t0 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let conv_id = criar_conversa_com_sessao(&amb, &adm_email, "s-dona-tela", t0).await;
+    let sha = "a".repeat(40);
+    let eid = inserir_entrega(
+        &amb,
+        EntregaTeste {
+            email: &adm_email,
+            conversa_id: conv_id,
+            produto: "painel-do-afiliado",
+            branch: "fix/dona-tela",
+            sha: &sha,
+            migracao: "001_teste.sql",
+            sobe: "dona",
+            t: t0,
+        },
+    )
+    .await;
+    // Simula auto_sha já tentado antes: subida automática não pega, mas a tela precisa conseguir aprovar.
+    sqlx::query("UPDATE entregas SET auto_sha = ?1 WHERE id = ?2")
+        .bind(&sha)
+        .bind(eid)
+        .execute(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+
+    // Commit diferente -> 409
+    let r_err = pedir(
+        amb.porta,
+        "POST",
+        &format!("/api/orq/subidas/entregas/{eid}/aprovar"),
+        &mutacao(TOK_ADM),
+        Some(r#"{"commit_confirmado":"bbbbbbbbbb"}"#),
+    )
+    .await;
+    assert_eq!(r_err.status, 409, "SHA divergente deve retornar 409");
+
+    // Commit correto -> 200 e estado aprovada (sem lote)
+    let corpo_ok = format!(r#"{{"sha_esperado":"{sha}","commit_confirmado":"{sha}"}}"#);
+    let r_ok = pedir(
+        amb.porta,
+        "POST",
+        &format!("/api/orq/subidas/entregas/{eid}/aprovar"),
+        &mutacao(TOK_ADM),
+        Some(&corpo_ok),
+    )
+    .await;
+    assert_eq!(
+        r_ok.status,
+        200,
+        "aprovação via dona deve retornar 200: {}",
+        String::from_utf8_lossy(&r_ok.corpo)
+    );
+    assert_eq!(r_ok.json()["estado"], "aprovada");
+
+    let (estado, aprovada_via, lote): (String, String, Option<i64>) = sqlx::query_as(
+        "SELECT estado, aprovada_via, lote FROM entregas WHERE id = ?1",
+    )
+    .bind(eid)
+    .fetch_one(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+    assert_eq!(estado, "aprovada");
+    assert_eq!(aprovada_via, "tela");
+    assert_eq!(lote, None);
+
+    // Mesmo com subida automática desligada, aprovação manual pela tela precisa despachar na hora
+    let r_pol = pedir(
+        amb.porta,
+        "PUT",
+        POLITICA,
+        &mutacao(TOK_ADM),
+        Some(r#"{"modo_automatico":"desligada","sem_janela":false,"agente_release":true}"#),
+    )
+    .await;
+    assert_eq!(r_pol.status, 200);
+    sqlx::query("UPDATE pessoas SET entrega_servidor = 1 WHERE email = ?1")
+        .bind(&adm_email)
+        .execute(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+    let rel = executar_passo_unico(&amb.nucleo, t0 + 10_000).await;
+    assert_eq!(rel.subidas_mandadas, 1);
+    let estado_dep: String = sqlx::query_scalar("SELECT estado FROM entregas WHERE id = ?1")
+        .bind(eid)
+        .fetch_one(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+    assert_eq!(estado_dep, "subindo");
+}

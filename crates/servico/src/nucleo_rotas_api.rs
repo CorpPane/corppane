@@ -53,7 +53,7 @@ use nucleo_regras::regras::{
     validar_anexos_ids_item, validar_no_id_item,
 };
 use nucleo_subir::fiscal_subidas::{EntradaExecutarAcao, EntradaProporAcao};
-use nucleo_subir::release::{AcaoMudarEntrega, EntradaAprovarLote};
+use nucleo_subir::release::{AcaoMudarEntrega, EntradaAprovarLote, mesmo_sha};
 use nucleo_wiki::wiki::{
     EntradaBuscarWiki, EntradaCriarProjeto, EntradaFonteTexto, slug_projeto_valido,
 };
@@ -98,6 +98,10 @@ pub fn rotas() -> Router<EstadoOrq> {
         .route("/duvidas/{id}/descartar", post(post_descartar_duvida))
         // Subir / entregas / lotes / fiscal
         .route("/subidas/entregas", get(get_subidas_entregas))
+        .route(
+            "/subidas/entregas/{id}/aprovar",
+            post(post_aprovar_entrega),
+        )
         .route(
             "/subidas/entregas/{id}/retirar",
             post(post_subida_entrega_retirar),
@@ -1671,6 +1675,73 @@ async fn get_subidas_entregas(
         }));
     }
     ok_json(json!({ "ok": true, "entregas": entregas }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct EntradaAprovarEntrega {
+    #[serde(default)]
+    sha_esperado: Option<String>,
+    #[serde(default)]
+    commit_confirmado: Option<String>,
+}
+
+async fn post_aprovar_entrega(
+    State(st): State<EstadoOrq>,
+    ConnectInfo(par): ConnectInfo<Par>,
+    Path(id): Path<i64>,
+    metodo: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    corpo: Bytes,
+) -> ResOrq {
+    let ch = autenticar_humano_resolvido(&st, &headers, uri.query(), &metodo, &par).await?;
+    ch.exigir_tela_com_login("Aprovar entrega de subida")?;
+    autorizar_objeto(&st, &ch, ObjetoOrq::Entrega, id, true).await?;
+    let ent: EntradaAprovarEntrega = if corpo.is_empty() {
+        EntradaAprovarEntrega::default()
+    } else {
+        parsear_json(&corpo)?
+    };
+    let sha_confirmado = ent
+        .commit_confirmado
+        .as_deref()
+        .or(ent.sha_esperado.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(esperado) = sha_confirmado {
+        let sha_atual: Option<String> = sqlx::query_scalar(
+            "SELECT sha FROM entregas WHERE id = ?1 AND email = ?2",
+        )
+        .bind(id)
+        .bind(&ch.email)
+        .fetch_optional(st.nucleo.pool_nucleo())
+        .await
+        .map_err(|err| {
+            recusa_para_erro(nucleo_fundacao::Recusa::erro_interno(format!(
+                "erro ao ler commit da entrega: {err}"
+            )))
+        })?;
+        if let Some(atual) = sha_atual
+            && !mesmo_sha(&atual, esperado)
+        {
+            return Err(recusa_para_erro(nucleo_fundacao::Recusa::conflito(
+                "O commit da entrega mudou. Confira e aprove de novo.",
+            )));
+        }
+    }
+    st.nucleo
+        .subida
+        .aprovar_entrega(&ch.como_pessoa_agenda(), id, false, agora_ms())
+        .await
+        .map_err(recusa_para_erro)?;
+    let area_ativa = area_do_evento(&st, &ch).await;
+    st.nucleo.emitir_aviso_orq(
+        "entrega.aprovada",
+        &area_ativa,
+        Some(ch.email.clone()),
+        json!({ "entrega_id": id, "auto": false }),
+    );
+    ok_json(json!({ "ok": true, "id": id, "estado": "aprovada" }))
 }
 
 async fn post_subida_entrega_retirar(

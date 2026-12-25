@@ -118,6 +118,18 @@ export async function executarItemAcaoSubida(item, acao, { chamarImpl = chamar }
 
   if (acao === 'subir_entrega' || (acao === 'subir' && item.tipo === 'entrega' && Array.isArray(item.acoes) && item.acoes.includes('subir_entrega'))) {
     const sha = txt(item.sha).trim();
+    const viaDona = txt(item.sobe) === 'dona' || Boolean(txt(item.migracao));
+    if (viaDona) {
+      const corpo = sha ? { sha_esperado: sha, commit_confirmado: sha } : {};
+      await chamarImpl(`/api/orq/subidas/entregas/${enc(id)}/aprovar`, {
+        metodo: 'POST',
+        corpo,
+        chave: novaChave(),
+      });
+      const resumo = `#${id} (${txt(item.produto, 'entrega')}) aprovada para subir pela conversa dona`;
+      estadoLocalAcao.set(k, { estado: 'subindo', loteId: null, acoes: [], resumo, erro: '' });
+      return { ok: true, id, tipo: item.tipo, loteId: 0, estado: 'subindo', resumo };
+    }
     const corpo = { entregas: [id] };
     if (sha) {
       corpo.sha_esperado = { [id]: sha };
