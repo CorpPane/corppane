@@ -1123,6 +1123,8 @@ impl NucleoDominio {
         // : remove grok/grok-4.7 de revisao_cross em bancos legados já no boot (idempotente).
         nucleo_equipe::benchmarks::garantir_migracao_revisao_sem_grok(&pool_nucleo, agora_ms())
             .await?;
+        // Atualiza benchmarks existentes para Claude Opus 5.6 / Sonnet 5.6 e AA v5.1 no boot (idempotente).
+        nucleo_equipe::benchmarks::garantir_migracao_claude_56(&pool_nucleo, agora_ms()).await?;
 
         let areas_srv = Arc::new(crate::areas::ServicoAreas::novo(
             pool_nucleo.clone(),

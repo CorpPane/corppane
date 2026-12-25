@@ -1272,8 +1272,8 @@ async fn migracao_revisao_cross_sem_grok_idempotente_e_preserva_outras() -> Res 
         pares_so,
         vec![
             ("antigravity", "gemini-4-neon"),
-            ("claude", "fable"),
             ("claude", "opus"),
+            ("claude", "fable"),
         ]
     );
 

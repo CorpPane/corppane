@@ -1950,6 +1950,14 @@ impl ServicoEquipe {
             None => func.esforco.clone(),
         };
 
+        if entrada.modo_modelo == "fixo" {
+            let prob = problema_na_escolha(opcoes_conta, &harness, &modelo, &esforco);
+            if !prob.is_empty() {
+                let _ = tx.rollback().await;
+                return Err(Recusa::entrada_invalida(prob));
+            }
+        }
+
         // M4: o modelo posto por aqui substitui a lista explícita (fixo sem lista = manual;
         // benchmark sem lista = o benchmark da hora).
         sqlx::query("DELETE FROM funcionarios_reserva WHERE funcionario_id = ?")
@@ -1958,10 +1966,6 @@ impl ServicoEquipe {
             .await
             .map_err(|e| Recusa::erro_interno(e.to_string()))?;
         if entrada.modo_modelo == "fixo" {
-            let prob = problema_na_escolha(opcoes_conta, &harness, &modelo, &esforco);
-            if !prob.is_empty() {
-                return Err(Recusa::entrada_invalida(prob));
-            }
             sqlx::query(
                 "UPDATE funcionarios SET modo_modelo = 'fixo', harness = ?, modelo = ?, esforco = ?, \
                  atualizado_em = ? WHERE id = ?",
@@ -7472,7 +7476,7 @@ mod tests {
         let (detalhe, texto) = textos_da_troca(&ev, "fable");
         assert_eq!(
             detalhe,
-            "Claude Fable 5.2 acabou o limite de uso; seguiu no Claude Opus 5.5, na mesma conversa"
+            "Claude Fable 5.2 acabou o limite de uso; seguiu no Claude Opus 5.6, na mesma conversa"
         );
         assert!(texto.starts_with(&format!("[Mensagem automática do {NOME_DO_PRODUTO}] ")));
         assert!(texto.contains("continue de onde parou"));
