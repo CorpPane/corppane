@@ -4326,6 +4326,24 @@ impl ServicoRotinasSo {
         if nova_ligada != r.ligada {
             self.espelhar_no_a6(r.id, agora_ms).await?;
         }
+        if novo_cron != r.cron || novo_fuso != r.fuso || novo_teto != r.teto_min {
+            let agora_s = agora_ms.div_euclid(1000);
+            let prox_s = nova_prox.map(|ms| ms.div_euclid(1000));
+            sqlx::query(
+                "UPDATE agenda_itens \
+                    SET cron_expr = ?1, fuso = ?2, teto_min = ?3, proxima_em = ?4, atualizado_em = ?5 \
+                  WHERE rotina_so_id = ?6",
+            )
+            .bind(&novo_cron)
+            .bind(&novo_fuso)
+            .bind(novo_teto)
+            .bind(prox_s)
+            .bind(agora_s)
+            .bind(r.id)
+            .execute(&self.pool_nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        }
 
         let salva = self.uma_rotina(&p.email, r.id).await?;
         let pendencias = if pela_tela {
