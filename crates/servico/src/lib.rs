@@ -147,6 +147,7 @@ pub mod script_texto;
 pub mod seguranca;
 pub mod servidores_rotas;
 pub mod sessao_web;
+pub(crate) mod sessoes_lote;
 pub mod shell_rapido_rotas;
 pub mod subir_v1;
 pub mod terminal;

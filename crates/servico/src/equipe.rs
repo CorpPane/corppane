@@ -27,8 +27,8 @@ use sqlx::Row;
 use nucleo_equipe::empresa::esperas::EsperaResposta;
 
 use crate::api::ErroApi;
-use crate::banco::{NOS, SESSOES};
-use crate::canal::No;
+use crate::banco::SESSOES;
+use crate::sessoes_lote::FonteSessoes;
 use crate::{Publico, Srv, util};
 
 pub const MAX_PROFUNDIDADE: u8 = 3;
@@ -1042,8 +1042,8 @@ fn consolidar_delegados(
 }
 
 /// S-22: verifica se `pessoa` é dona ou autorizada no nó (com cache local na árvore).
-fn pode_usar_no_pessoa(
-    srv: &Srv,
+fn pode_usar_no_pessoa<F: FonteSessoes + ?Sized>(
+    fonte: &F,
     pessoa: &str,
     no: &str,
     cache: &mut HashMap<String, bool>,
@@ -1051,18 +1051,13 @@ fn pode_usar_no_pessoa(
     if let Some(&ok) = cache.get(no) {
         return ok;
     }
-    let ok = srv
-        .banco
-        .ler::<No>(NOS, no)
-        .ok()
-        .flatten()
-        .is_some_and(|n| n.dono == pessoa || n.autorizados.iter().any(|p| p == pessoa));
+    let ok = fonte.pode_usar_no(pessoa, no);
     cache.insert(no.to_owned(), ok);
     ok
 }
 
-fn sessao_visivel_para(
-    srv: &Srv,
+fn sessao_visivel_para<F: FonteSessoes + ?Sized>(
+    fonte: &F,
     pessoa: &str,
     s: &Value,
     nos_cache: &mut HashMap<String, bool>,
@@ -1070,24 +1065,26 @@ fn sessao_visivel_para(
     s["dono_sessao"].as_str() == Some(pessoa)
         && s["no"]
             .as_str()
-            .is_some_and(|n| pode_usar_no_pessoa(srv, pessoa, n, nos_cache))
+            .is_some_and(|n| pode_usar_no_pessoa(fonte, pessoa, n, nos_cache))
 }
 
-/// Projeta `EquipeSessao` de uma única sessão em O(árvore) usando o índice `equipe_filhas`
-/// e leituras pontuais em `SESSOES`/`PERMISSOES` (sem varrer tabelas inteiras).
+/// As sessões da árvore de `sessao_id` que `pessoa` vê (ela, os ancestrais e os descendentes),
+/// ou `None` quando não há equipe a projetar: sessão que a pessoa não vê, ou sem mãe nem filhas.
 /// Aplica isolamento estrito `S-22`/`S-23` (dono + `pode_usar_no`) em todos os nós da árvore.
-pub fn projetar_sessao_do_banco(srv: &Srv, pessoa: &str, sessao_id: &str) -> EquipeSessao {
-    let Ok(Some(raiz)) = srv.banco.ler::<Value>(SESSOES, sessao_id) else {
-        return EquipeSessao::vazia();
-    };
+fn coletar_arvore<F: FonteSessoes + ?Sized>(
+    fonte: &F,
+    pessoa: &str,
+    sessao_id: &str,
+) -> Option<HashMap<String, Value>> {
+    let raiz = fonte.sessao(sessao_id)?;
     let mut nos_cache: HashMap<String, bool> = HashMap::new();
-    if !sessao_visivel_para(srv, pessoa, &raiz, &mut nos_cache) {
-        return EquipeSessao::vazia();
+    if !sessao_visivel_para(fonte, pessoa, &raiz, &mut nos_cache) {
+        return None;
     }
     let tem_mae = raiz.get("sessao_mae").and_then(Value::as_str).is_some();
-    let filhas_diretas = srv.banco.filhas_de(sessao_id).unwrap_or_default();
+    let filhas_diretas = fonte.filhas_de(sessao_id);
     if !tem_mae && filhas_diretas.is_empty() {
-        return EquipeSessao::vazia();
+        return None;
     }
 
     let mut coletadas: HashMap<String, Value> = HashMap::new();
@@ -1105,10 +1102,10 @@ pub fn projetar_sessao_do_banco(srv: &Srv, pessoa: &str, sessao_id: &str) -> Equ
         if coletadas.contains_key(&mid) {
             break;
         }
-        let Ok(Some(m)) = srv.banco.ler::<Value>(SESSOES, &mid) else {
+        let Some(m) = fonte.sessao(&mid) else {
             break;
         };
-        if !sessao_visivel_para(srv, pessoa, &m, &mut nos_cache) {
+        if !sessao_visivel_para(fonte, pessoa, &m, &mut nos_cache) {
             break;
         }
         cur_mae = m
@@ -1129,21 +1126,44 @@ pub fn projetar_sessao_do_banco(srv: &Srv, pessoa: &str, sessao_id: &str) -> Equ
         if prof > MAX_PROFUNDIDADE || !visitados_desc.insert(fid.clone()) {
             continue;
         }
-        let Ok(Some(f)) = srv.banco.ler::<Value>(SESSOES, &fid) else {
+        let Some(f) = fonte.sessao(&fid) else {
             continue;
         };
-        if !sessao_visivel_para(srv, pessoa, &f, &mut nos_cache) {
+        if !sessao_visivel_para(fonte, pessoa, &f, &mut nos_cache) {
             continue;
         }
         let estrutural = eh_tipo_estrutural(delegacao_tipo(&f));
         coletadas.insert(fid.clone(), f);
         if estrutural && prof < MAX_PROFUNDIDADE {
-            for neta in srv.banco.filhas_de(&fid).unwrap_or_default() {
+            for neta in fonte.filhas_de(&fid) {
                 fila.push_back((neta, prof + 1));
             }
         }
     }
+    Some(coletadas)
+}
 
+/// A equipe de `sessao_id` a partir das sessões coletadas da árvore dela (já enriquecidas).
+fn montar_equipe(
+    sessao_id: &str,
+    coletadas: HashMap<String, Value>,
+    pendentes: &HashMap<String, usize>,
+) -> EquipeSessao {
+    let lista: Vec<Value> = coletadas.into_values().collect();
+    let mut mapa = projetar_todas(&lista, pendentes);
+    mapa.remove(sessao_id).unwrap_or_else(EquipeSessao::vazia)
+}
+
+/// Projeta `EquipeSessao` de uma única sessão em O(árvore) usando o índice `equipe_filhas`
+/// e leituras pontuais em `SESSOES`/`PERMISSOES` (sem varrer tabelas inteiras).
+/// Aplica isolamento estrito `S-22`/`S-23` (dono + `pode_usar_no`) em todos os nós da árvore.
+///
+/// Para muitas sessões de uma vez (a lista), [`projetar_sessoes_em_lote`] dá o mesmo resultado
+/// sem uma ida ao banco por sessão.
+pub fn projetar_sessao_do_banco(srv: &Srv, pessoa: &str, sessao_id: &str) -> EquipeSessao {
+    let Some(mut coletadas) = coletar_arvore(srv, pessoa, sessao_id) else {
+        return EquipeSessao::vazia();
+    };
     let mut pendentes: HashMap<String, usize> = HashMap::new();
     for sid in coletadas.keys() {
         let n = srv.banco.pendentes_da_sessao(sid).unwrap_or(0);
@@ -1152,34 +1172,103 @@ pub fn projetar_sessao_do_banco(srv: &Srv, pessoa: &str, sessao_id: &str) -> Equ
         }
     }
     enriquecer_sessoes_com_progresso(srv, pessoa, &mut coletadas);
-    let lista: Vec<Value> = coletadas.into_values().collect();
-    let mut mapa = projetar_todas(&lista, &pendentes);
-    let mut eq = mapa.remove(sessao_id).unwrap_or_else(EquipeSessao::vazia);
+    let mut eq = montar_equipe(sessao_id, coletadas, &pendentes);
     anotar_esperas(srv, sessao_id, &mut eq);
     eq
 }
 
-///  P4: quem espera resposta de quem, na raiz e em cada delegado (uma consulta só).
-fn anotar_esperas(srv: &Srv, sessao_id: &str, eq: &mut EquipeSessao) {
+/// A equipe de várias sessões de uma vez, para a lista (`GET /api/v1/sessoes`): a projeção de
+/// [`projetar_sessao_do_banco`] sem atravessar a ponte síncrona do banco. As sessões, as filhas
+/// e o acesso ao nó vêm de `fonte` (o retrato em lote); as permissões pendentes e o progresso de
+/// todas as árvores saem de uma leitura só, direto no `SqlitePool`. Sessão sem equipe fica fora
+/// do mapa.
+pub(crate) async fn projetar_sessoes_em_lote<F: FonteSessoes + Sync + ?Sized>(
+    srv: &Srv,
+    fonte: &F,
+    pessoa: &str,
+    sessoes: &[String],
+) -> HashMap<String, EquipeSessao> {
+    let mut arvores: Vec<(String, HashMap<String, Value>)> = Vec::new();
+    let mut pares_no: Vec<(String, String)> = Vec::new();
+    let mut vistos: HashSet<String> = HashSet::new();
+    for sid in sessoes {
+        let Some(coletadas) = coletar_arvore(fonte, pessoa, sid) else {
+            continue;
+        };
+        for (id, s) in &coletadas {
+            if vistos.insert(id.clone()) {
+                pares_no.push((id.clone(), s["no"].as_str().unwrap_or_default().to_owned()));
+            }
+        }
+        arvores.push((sid.clone(), coletadas));
+    }
+    let mut saida: HashMap<String, EquipeSessao> = HashMap::with_capacity(arvores.len());
+    if arvores.is_empty() {
+        return saida;
+    }
+
+    let membros: Vec<String> = pares_no.iter().map(|(id, _)| id.clone()).collect();
+    let pendentes =
+        crate::sessoes_lote::pendentes_das_sessoes(srv.banco.pool_nucleo(), &membros).await;
+    let extras = carregar_progresso(
+        srv.banco.pool_eventos().clone(),
+        info_nucleo_da_pessoa(srv, pessoa),
+        pares_no,
+    )
+    .await;
+    for (sid, mut coletadas) in arvores {
+        aplicar_progresso(&mut coletadas, &extras);
+        let mut eq = montar_equipe(&sid, coletadas, &pendentes);
+        // As esperas ficam por árvore, com o teto por consulta de `esperas_por_sessao`.
+        let ids = ids_das_esperas(&sid, &eq);
+        match nucleo_equipe::empresa::esperas::esperas_por_sessao(srv.banco.pool_nucleo(), &ids)
+            .await
+        {
+            Ok(esperas) => aplicar_esperas(&sid, &mut eq, esperas),
+            Err(e) => {
+                crate::util::registrar(&format!("equipe: esperas ilegíveis ({})", e.mensagem));
+            }
+        }
+        saida.insert(sid, eq);
+    }
+    saida
+}
+
+/// As sessões cujas esperas entram na equipe de `sessao_id`: cada delegado e a própria raiz.
+fn ids_das_esperas(sessao_id: &str, eq: &EquipeSessao) -> Vec<String> {
     let mut ids: Vec<String> = eq
         .delegados
         .iter()
         .filter_map(|d| d.sessao.clone())
         .collect();
     ids.push(sessao_id.to_owned());
-    let mut esperas = match srv.banco.esperas_das_sessoes(&ids) {
-        Ok(m) => m,
-        Err(e) => {
-            crate::util::registrar(&format!("equipe: esperas ilegíveis ({e})"));
-            return;
-        }
-    };
+    ids
+}
+
+fn aplicar_esperas(
+    sessao_id: &str,
+    eq: &mut EquipeSessao,
+    mut esperas: HashMap<String, Vec<EsperaResposta>>,
+) {
     for d in &mut eq.delegados {
         if let Some(l) = d.sessao.as_deref().and_then(|s| esperas.get(s)) {
             d.esperando_resposta = l.clone();
         }
     }
     eq.esperando_resposta = esperas.remove(sessao_id).unwrap_or_default();
+}
+
+///  P4: quem espera resposta de quem, na raiz e em cada delegado (uma consulta só).
+fn anotar_esperas(srv: &Srv, sessao_id: &str, eq: &mut EquipeSessao) {
+    let ids = ids_das_esperas(sessao_id, eq);
+    let esperas = match srv.banco.esperas_das_sessoes(&ids) {
+        Ok(m) => m,
+        Err(e) => {
+            crate::util::registrar(&format!("equipe: esperas ilegíveis ({e})"));
+            return;
+        }
+    };
+    aplicar_esperas(sessao_id, eq, esperas);
 }
 
 /// P1: enriquece o retrato em memória das sessões coletadas com o último evento `plano`,
@@ -1198,159 +1287,180 @@ fn enriquecer_sessoes_com_progresso(
         .map(|(sid, s)| (sid.clone(), s["no"].as_str().unwrap_or_default().to_owned()))
         .collect();
     let pool_ev = srv.banco.pool_eventos().clone();
-    let nucleo_info: Option<(sqlx::SqlitePool, String)> = srv.nucleo().and_then(|n| {
+    let nucleo_info = info_nucleo_da_pessoa(srv, pessoa);
+    let extras: ExtrasPorSessao = srv
+        .banco
+        .executar_async(move || async move {
+            Ok(carregar_progresso(pool_ev, nucleo_info, pares_no).await)
+        })
+        .unwrap_or_default();
+    aplicar_progresso(coletadas, &extras);
+}
+
+/// O que [`carregar_progresso`] acha de cada sessão: `(plano, última ferramenta, orq, cobranças)`.
+type ExtrasPorSessao = HashMap<String, (Option<Value>, Option<Value>, Option<Value>, Option<u32>)>;
+
+/// O banco do domínio e o e-mail de `pessoa` nele, para o estado da conversa e as cobranças.
+fn info_nucleo_da_pessoa(srv: &Srv, pessoa: &str) -> Option<(sqlx::SqlitePool, String)> {
+    srv.nucleo().and_then(|n| {
         n.areas_srv
             .resolver_identidade_sync(pessoa)
             .ok()
             .map(|ident| (n.pool_nucleo().clone(), ident.email))
-    });
+    })
+}
 
-    type ExtrasPorSessao =
-        HashMap<String, (Option<Value>, Option<Value>, Option<Value>, Option<u32>)>;
-    let extras: ExtrasPorSessao = srv
-        .banco
-        .executar_async(move || async move {
-            let mut out: ExtrasPorSessao = HashMap::with_capacity(pares_no.len());
-            for (sid, no_sess) in &pares_no {
-                let mut plano_opt: Option<Value> = None;
-                let mut fer_opt: Option<Value> = None;
+/// As leituras de [`enriquecer_sessoes_com_progresso`] para os pares `(sessão, nó)` dados, direto
+/// nos `SqlitePool` (quem está fora de tarefa assíncrona passa por `Banco::executar_async`).
+async fn carregar_progresso(
+    pool_ev: sqlx::SqlitePool,
+    nucleo_info: Option<(sqlx::SqlitePool, String)>,
+    pares_no: Vec<(String, String)>,
+) -> ExtrasPorSessao {
+    let mut out: ExtrasPorSessao = HashMap::with_capacity(pares_no.len());
+    for (sid, no_sess) in &pares_no {
+        let mut plano_opt: Option<Value> = None;
+        let mut fer_opt: Option<Value> = None;
 
-                if let Ok(Some(raw)) = sqlx::query_scalar::<_, String>(
-                    "SELECT envelope_json FROM eventos_consumo \
-                     WHERE sessao_id = ?1 AND nome = 'plano' AND evento_id IS NOT NULL \
-                     ORDER BY evento_id DESC LIMIT 1",
-                )
-                .bind(sid)
-                .fetch_optional(&pool_ev)
-                .await
-                    && let Ok(env) = serde_json::from_str::<Value>(&raw)
-                    && (no_sess.is_empty() || env["no"].as_str() == Some(no_sess.as_str()))
-                {
-                    plano_opt = Some(env["dados"].clone());
+        if let Ok(Some(raw)) = sqlx::query_scalar::<_, String>(
+            "SELECT envelope_json FROM eventos_consumo \
+             WHERE sessao_id = ?1 AND nome = 'plano' AND evento_id IS NOT NULL \
+             ORDER BY evento_id DESC LIMIT 1",
+        )
+        .bind(sid)
+        .fetch_optional(&pool_ev)
+        .await
+            && let Ok(env) = serde_json::from_str::<Value>(&raw)
+            && (no_sess.is_empty() || env["no"].as_str() == Some(no_sess.as_str()))
+        {
+            plano_opt = Some(env["dados"].clone());
+        }
+
+        if let Ok(Some(raw)) = sqlx::query_scalar::<_, String>(
+            "SELECT envelope_json FROM eventos_consumo \
+             WHERE sessao_id = ?1 AND nome = 'ferramenta' AND evento_id IS NOT NULL \
+             ORDER BY evento_id DESC LIMIT 1",
+        )
+        .bind(sid)
+        .fetch_optional(&pool_ev)
+        .await
+            && let Ok(env) = serde_json::from_str::<Value>(&raw)
+            && (no_sess.is_empty() || env["no"].as_str() == Some(no_sess.as_str()))
+        {
+            fer_opt = Some(env["dados"].clone());
+        }
+
+        if plano_opt.is_some() || fer_opt.is_some() {
+            out.insert(sid.clone(), (plano_opt, fer_opt, None, None));
+        }
+    }
+
+    if let Some((pool_n, email)) = nucleo_info {
+        let sids: Vec<&str> = pares_no.iter().map(|(s, _)| s.as_str()).collect();
+        let slugs = crate::nucleo::situacao::carregar_slugs_funcionarios(&pool_n).await;
+        if let Ok(rows) = sqlx::query(
+            "SELECT c.id, c.sessao, c.situacao, c.estado, c.resumo, c.espera, c.pede_subir, \
+                    EXISTS (SELECT 1 FROM duvidas d WHERE d.email = c.email AND d.conversa_id = c.id AND d.estado = 'aberta') AS tem_duvida_aberta, \
+                    EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = c.id AND e.estado = 'pronta') AS tem_entrega_pronta \
+             FROM conversas c \
+             WHERE c.email = ?1 AND c.sessao IN (SELECT value FROM json_each(?2))",
+        )
+        .bind(&email)
+        .bind(json!(sids).to_string())
+        .fetch_all(&pool_n)
+        .await
+        {
+            for r in rows {
+                let cid: i64 = r.try_get("id").unwrap_or(0);
+                let sid: String = r
+                    .try_get::<Option<String>, _>("sessao")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                if sid.is_empty() {
+                    continue;
                 }
+                let mut situacao: String = r.try_get("situacao").unwrap_or_default();
+                let estado_c: String = r.try_get("estado").unwrap_or_default();
+                let resumo: String = r.try_get("resumo").unwrap_or_default();
+                let espera: String = r.try_get("espera").unwrap_or_default();
+                let pede_subir: String = r.try_get("pede_subir").unwrap_or_default();
+                let tem_duv = r.try_get::<i64, _>("tem_duvida_aberta").unwrap_or(0) > 0;
+                let tem_ent = r.try_get::<i64, _>("tem_entrega_pronta").unwrap_or(0) > 0;
+                let (esperando_ok, motivo_espera) =
+                    crate::nucleo::situacao::classificar_esperando_ok(
+                        &estado_c,
+                        &situacao,
+                        &espera,
+                        &pede_subir,
+                        tem_duv,
+                        tem_ent,
+                        &slugs,
+                    );
 
-                if let Ok(Some(raw)) = sqlx::query_scalar::<_, String>(
-                    "SELECT envelope_json FROM eventos_consumo \
-                     WHERE sessao_id = ?1 AND nome = 'ferramenta' AND evento_id IS NOT NULL \
-                     ORDER BY evento_id DESC LIMIT 1",
-                )
-                .bind(sid)
-                .fetch_optional(&pool_ev)
-                .await
-                    && let Ok(env) = serde_json::from_str::<Value>(&raw)
-                    && (no_sess.is_empty() || env["no"].as_str() == Some(no_sess.as_str()))
-                {
-                    fer_opt = Some(env["dados"].clone());
-                }
-
-                if plano_opt.is_some() || fer_opt.is_some() {
-                    out.insert(sid.clone(), (plano_opt, fer_opt, None, None));
-                }
-            }
-
-            if let Some((pool_n, email)) = nucleo_info {
-                let sids: Vec<&str> = pares_no.iter().map(|(s, _)| s.as_str()).collect();
-                let slugs = crate::nucleo::situacao::carregar_slugs_funcionarios(&pool_n).await;
-                if let Ok(rows) = sqlx::query(
-                    "SELECT c.id, c.sessao, c.situacao, c.estado, c.resumo, c.espera, c.pede_subir, \
-                            EXISTS (SELECT 1 FROM duvidas d WHERE d.email = c.email AND d.conversa_id = c.id AND d.estado = 'aberta') AS tem_duvida_aberta, \
-                            EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = c.id AND e.estado = 'pronta') AS tem_entrega_pronta \
-                     FROM conversas c \
-                     WHERE c.email = ?1 AND c.sessao IN (SELECT value FROM json_each(?2))",
-                )
-                .bind(&email)
-                .bind(json!(sids).to_string())
-                .fetch_all(&pool_n)
-                .await
-                {
-                    for r in rows {
-                        let cid: i64 = r.try_get("id").unwrap_or(0);
-                        let sid: String = r
-                            .try_get::<Option<String>, _>("sessao")
-                            .ok()
-                            .flatten()
-                            .unwrap_or_default();
-                        if sid.is_empty() {
-                            continue;
+                // A contagem vigente: só o retorno entregue à principal, a mensagem da
+                // pessoa e o avanço do plano zeram (turno novo não).
+                let plano_agora = ponto_do_plano(out.get(&sid).and_then(|e| e.0.as_ref()));
+                let cob_opt: Option<u32> =
+                    match cobrancas_vigentes(&pool_n, &email, cid).await.ok().flatten() {
+                        Some(est) if plano_avancou_desde_cobranca(&est, &plano_agora) => {
+                            if situacao == "travada" {
+                                situacao = "trabalhando".to_owned();
+                            }
+                            None
                         }
-                        let mut situacao: String = r.try_get("situacao").unwrap_or_default();
-                        let estado_c: String = r.try_get("estado").unwrap_or_default();
-                        let resumo: String = r.try_get("resumo").unwrap_or_default();
-                        let espera: String = r.try_get("espera").unwrap_or_default();
-                        let pede_subir: String = r.try_get("pede_subir").unwrap_or_default();
-                        let tem_duv = r.try_get::<i64, _>("tem_duvida_aberta").unwrap_or(0) > 0;
-                        let tem_ent = r.try_get::<i64, _>("tem_entrega_pronta").unwrap_or(0) > 0;
-                        let (esperando_ok, motivo_espera) =
-                            crate::nucleo::situacao::classificar_esperando_ok(
-                                &estado_c,
-                                &situacao,
-                                &espera,
-                                &pede_subir,
-                                tem_duv,
-                                tem_ent,
-                                &slugs,
-                            );
+                        Some(est) => {
+                            if est.travada || est.cobrancas >= LIMITE_COBRANCAS_TRAVADA {
+                                situacao = "travada".to_owned();
+                            }
+                            (est.cobrancas > 0).then_some(est.cobrancas)
+                        }
+                        None => None,
+                    };
 
-                        // A contagem vigente: só o retorno entregue à principal, a mensagem da
-                        // pessoa e o avanço do plano zeram (turno novo não).
-                        let plano_agora = ponto_do_plano(out.get(&sid).and_then(|e| e.0.as_ref()));
-                        let cob_opt: Option<u32> =
-                            match cobrancas_vigentes(&pool_n, &email, cid).await.ok().flatten() {
-                                Some(est) if plano_avancou_desde_cobranca(&est, &plano_agora) => {
-                                    if situacao == "travada" {
-                                        situacao = "trabalhando".to_owned();
-                                    }
-                                    None
-                                }
-                                Some(est) => {
-                                    if est.travada || est.cobrancas >= LIMITE_COBRANCAS_TRAVADA {
-                                        situacao = "travada".to_owned();
-                                    }
-                                    (est.cobrancas > 0).then_some(est.cobrancas)
-                                }
-                                None => None,
-                            };
+                let orq_val = json!({
+                    "situacao": situacao,
+                    "resumo": resumo,
+                    "espera": espera,
+                    "esperando_ok": esperando_ok,
+                    "motivo_espera": motivo_espera,
+                });
+                let ent = out.entry(sid).or_insert((None, None, None, None));
+                ent.2 = Some(orq_val);
+                ent.3 = cob_opt;
+            }
+        }
+    }
 
-                        let orq_val = json!({
-                            "situacao": situacao,
-                            "resumo": resumo,
-                            "espera": espera,
-                            "esperando_ok": esperando_ok,
-                            "motivo_espera": motivo_espera,
-                        });
-                        let ent = out.entry(sid).or_insert((None, None, None, None));
-                        ent.2 = Some(orq_val);
-                        ent.3 = cob_opt;
-                    }
-                }
-            }
+    out
+}
 
-            Ok(out)
-        })
-        .unwrap_or_default();
-
-    for (sid, (plano_opt, fer_opt, orq_opt, cob_opt)) in extras {
-        if let Some(s) = coletadas.get_mut(&sid) {
-            if let Some(p) = plano_opt
-                && s.get("plano").is_none_or(Value::is_null)
-            {
-                s["plano"] = p;
-            }
-            if let Some(f) = fer_opt
-                && s.get("ultima_ferramenta").is_none_or(Value::is_null)
-            {
-                s["ultima_ferramenta"] = f;
-            }
-            if let Some(o) = orq_opt
-                && s.get("orq").is_none_or(Value::is_null)
-            {
-                s["orq"] = o;
-            }
-            if let Some(c) = cob_opt
-                && s.get("cobrancas").is_none_or(Value::is_null)
-            {
-                s["cobrancas"] = json!(c);
-            }
+/// Grava em cada sessão coletada o que [`carregar_progresso`] achou dela, sem pisar no que a
+/// sessão já traz.
+fn aplicar_progresso(coletadas: &mut HashMap<String, Value>, extras: &ExtrasPorSessao) {
+    for (sid, s) in coletadas.iter_mut() {
+        let Some((plano_opt, fer_opt, orq_opt, cob_opt)) = extras.get(sid) else {
+            continue;
+        };
+        if let Some(p) = plano_opt
+            && s.get("plano").is_none_or(Value::is_null)
+        {
+            s["plano"] = p.clone();
+        }
+        if let Some(f) = fer_opt
+            && s.get("ultima_ferramenta").is_none_or(Value::is_null)
+        {
+            s["ultima_ferramenta"] = f.clone();
+        }
+        if let Some(o) = orq_opt
+            && s.get("orq").is_none_or(Value::is_null)
+        {
+            s["orq"] = o.clone();
+        }
+        if let Some(c) = cob_opt
+            && s.get("cobrancas").is_none_or(Value::is_null)
+        {
+            s["cobrancas"] = json!(c);
         }
     }
 }

@@ -1337,12 +1337,7 @@ fn chave_ordem(s: &Value, lembrado_em_ms: Option<i64>) -> (i128, String) {
     )
 }
 
-async fn sessoes(
-    State(srv): State<Arc<Srv>>,
-    c: HeaderMap,
-    uri: Uri,
-    ident: Extension<Identidade>,
-) -> Response {
+async fn sessoes(State(srv): State<Arc<Srv>>, uri: Uri, ident: Extension<Identidade>) -> Response {
     let q = api::consulta(&uri);
     let limite = match api::param(&q, "limite").map(str::parse::<usize>) {
         None => LIMITE_PADRAO,
@@ -1363,18 +1358,16 @@ async fn sessoes(
             None => return ErroApi::invalido("cursor inválido.").into_response(),
         },
     };
-    // `estado` (v1.1) é o `estados` do Caderno 1 (lista separada por vírgula).
-    let mut pares: Vec<String> = q
+    // Os filtros do Caderno 1 (`/v1/sessoes`); `estado` (v1.1) é o `estados` de lá (lista
+    // separada por vírgula).
+    let mut q_c1: Vec<(String, String)> = q
         .iter()
         .filter(|(k, _)| matches!(k.as_str(), "no" | "agente" | "pasta" | "area"))
-        .map(|(k, v)| format!("{k}={}", codificar(v)))
+        .cloned()
         .collect();
     if let Some(e) = api::param(&q, "estado").or_else(|| api::param(&q, "estados")) {
-        pares.push(format!("estados={}", codificar(e)));
+        q_c1.push(("estados".to_owned(), e.to_owned()));
     }
-    let uri_c1: Uri = format!("/v1/sessoes?{}", pares.join("&"))
-        .parse()
-        .unwrap_or_default();
     let ator = match ident.0.ator() {
         Ok(a) => a,
         Err(e) => return e.into_response(),
@@ -1383,23 +1376,33 @@ async fn sessoes(
         Some(n) => crate::gasto::TabelaPrecos::carregar_do_banco(n.pool_nucleo()).await,
         None => crate::gasto::TabelaPrecos::curada(),
     };
-    let r = match api::listar_sessoes(State(srv.clone()), c, uri_c1, ident).await {
-        Ok(r) if r.status() == StatusCode::OK => r,
-        r => return adaptar(r, igual).await,
+    let filtro = match api::FiltroSessoes::da_consulta(&srv, &ator, &q_c1).await {
+        Ok(f) => f,
+        Err(e) => return e.into_response(),
     };
-    let (_, v) = json_de(r).await;
+    // #105059: as sessões do dono saem de uma leitura só, e é dela que a situação da conversa,
+    // a equipe e o gasto de cada item são projetados. Antes a lista relia cada sessão três vezes
+    // e ainda ia ao banco pelo nó, pelas filhas, pelas permissões e pela base semanal de cada
+    // item: umas dez idas por item, todas pela ponte síncrona.
+    let lote = match crate::sessoes_lote::LoteSessoes::carregar(&srv, &ator.pessoa).await {
+        Ok(l) => l,
+        Err(e) => return ErroApi::interno(&e).into_response(),
+    };
     // Sessões fechadas automaticamente por troca cross-motor (`substituida_por`) continuam acessíveis
     // por ID direto (`GET /api/v1/sessoes/{s}`), mas não poluem a Caixa nem a barra lateral nem comem página.
-    let lista_bruta: Vec<Value> = v["sessoes"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
+    let lista_bruta: Vec<Value> = lote
+        .sessoes()
+        .filter(|s| filtro.aceita(&srv, &ator, s))
         .filter(|s| {
             !(s["estado"].as_str() == Some("fechada")
                 && s["substituida_por"]
                     .as_str()
                     .is_some_and(|x| !x.trim().is_empty()))
+        })
+        .cloned()
+        .map(|mut s| {
+            api::normalizar_modo_sessao(&mut s);
+            s
         })
         .collect();
     let todos_ids: Vec<String> = lista_bruta
@@ -1416,7 +1419,7 @@ async fn sessoes(
         let mut lista = lista_bruta;
         // Atividade mais recente (ou lembrete disparado mais recente) primeiro; ordem total (o
         // `sessao` desempata) e estável para o cursor.
-        lista.sort_by_key(|s| std::cmp::Reverse(chave_ordem(s, lembrado_de(s))));
+        lista.sort_by_cached_key(|s| std::cmp::Reverse(chave_ordem(s, lembrado_de(s))));
         if let Some(c) = &cursor {
             lista.retain(|s| chave_ordem(s, lembrado_de(s)) < *c);
         }
@@ -1438,15 +1441,31 @@ async fn sessoes(
         .iter()
         .filter_map(|s| s["sessao"].as_str().map(str::to_owned))
         .collect();
-    let orq = crate::nucleo::situacao::orq_das_sessoes(&srv, &ator.pessoa, &ids).await;
+    let orq = crate::nucleo::situacao::orq_das_sessoes(&srv, &lote, &ator.pessoa, &ids).await;
+    // Permissões, equipes e base semanal da página inteira, sem ida ao banco por item.
+    let pendentes = crate::sessoes_lote::pendentes_das_sessoes(srv.banco.pool_nucleo(), &ids).await;
+    let equipes = crate::equipe::projetar_sessoes_em_lote(&srv, &lote, &ator.pessoa, &ids).await;
+    let semanal = crate::gasto_semanal::base_guardada_async(
+        srv.banco.pool_nucleo(),
+        srv.cfg.gasto.semanal_20x_usd,
+    )
+    .await;
+    let sem_equipe = crate::equipe::EquipeSessao::vazia();
     let mut itens: Vec<Value> = lista
         .iter()
         .map(|s| {
             let sid = s["sessao"].as_str().unwrap_or_default();
-            let n = srv.banco.pendentes_da_sessao(sid).unwrap_or(0);
-            let eq = crate::equipe::projetar_sessao_do_banco(&srv, &ator.pessoa, sid);
-            let gs = crate::gasto::projetar_sessao_lista(&srv, &ator.pessoa, sid, &tabela_precos);
-            let mut item = item_de_sessao(s, n, &eq, &gs);
+            let n = pendentes.get(sid).copied().unwrap_or(0);
+            let eq = equipes.get(sid).unwrap_or(&sem_equipe);
+            let gs = crate::gasto::projetar_sessao_lista_de(
+                &srv,
+                &lote,
+                &ator.pessoa,
+                sid,
+                &tabela_precos,
+                || semanal.clone(),
+            );
+            let mut item = item_de_sessao(s, n, eq, &gs);
             crate::nucleo::situacao::DaConversa::aplicar(orq.get(sid), &mut item);
             item
         })
@@ -1463,18 +1482,6 @@ async fn sessoes(
         axum::Json(json!({"ok": true, "sessoes": itens, "proximo_cursor": proximo})),
     )
         .into_response()
-}
-
-fn codificar(s: &str) -> String {
-    s.bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"-_.~,".contains(&b) {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect()
 }
 
 async fn abrir(
@@ -1577,9 +1584,13 @@ async fn sessao(
     sess["permissoes_pendentes"] = json!(lista);
     // : situação e funcionário da conversa do Orquestrador ligada a esta sessão
     // (`null` sem conversa).
-    let orq =
-        crate::nucleo::situacao::orq_das_sessoes(&srv, &ator.pessoa, std::slice::from_ref(&s))
-            .await;
+    let orq = crate::nucleo::situacao::orq_das_sessoes(
+        &srv,
+        &*srv,
+        &ator.pessoa,
+        std::slice::from_ref(&s),
+    )
+    .await;
     crate::nucleo::situacao::DaConversa::aplicar(orq.get(&s), sess);
     sessoes_lembretes::enriquecer_lembretes_sessoes(
         &srv,
