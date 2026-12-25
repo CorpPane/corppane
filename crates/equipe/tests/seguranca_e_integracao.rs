@@ -888,7 +888,7 @@ fn benchmarks_ordenacao_anti_nan_e_tetos_parser_artificial_analysis() -> Res {
     );
 
     // 2. Parser Artificial Analysis corta `nome` em <= 160 chars
-    let nome_gigante = format!("  Claude Opus 5.5 (max) {}  ", "Z".repeat(2_000));
+    let nome_gigante = format!("  Claude Opus 5.6 (max) {}  ", "Z".repeat(2_000));
     let payload_nome = json!({
         "data": [{
             "name": nome_gigante,
@@ -1197,9 +1197,9 @@ async fn sincronizar_benchmarks_kaggle_atualiza_especialidades_e_preserva_travas
                     "taskResults": [{ "benchmarkTaskName": "Arena", "result": { "numericResult": { "value": 1680.0 } } }]
                 },
                 {
-                    "modelVersionSlug": "claude-opus-5-5-default",
-                    "modelVersionName": "Claude Opus 5.5",
-                    "modelVersionConfigName": "Claude Opus 5.5 Max Reasoning",
+                    "modelVersionSlug": "claude-opus-5-6-default",
+                    "modelVersionName": "Claude Opus 5.6",
+                    "modelVersionConfigName": "Claude Opus 5.6 Max Reasoning",
                     "taskResults": [{ "benchmarkTaskName": "Arena", "result": { "numericResult": { "value": 1560.0 } } }]
                 }
             ]
@@ -1835,9 +1835,9 @@ async fn troca_automatica_benchmarks_promove_soltas_preserva_fixados_e_reconcili
                     "taskResults": [{ "benchmarkTaskName": "Arena", "result": { "numericResult": { "value": 1680.0 } } }]
                 },
                 {
-                    "modelVersionSlug": "claude-opus-5-5-default",
-                    "modelVersionName": "Claude Opus 5.5",
-                    "modelVersionConfigName": "Claude Opus 5.5 Max Reasoning",
+                    "modelVersionSlug": "claude-opus-5-6-default",
+                    "modelVersionName": "Claude Opus 5.6",
+                    "modelVersionConfigName": "Claude Opus 5.6 Max Reasoning",
                     "taskResults": [{ "benchmarkTaskName": "Arena", "result": { "numericResult": { "value": 1560.0 } } }]
                 }
             ]
@@ -2010,6 +2010,156 @@ async fn troca_automatica_benchmarks_promove_soltas_preserva_fixados_e_reconcili
     // 6. ultimo_sync_benchmarks_kaggle_ms retorna timestamp da última sincronização
     let ultimo = svc.ultimo_sync_benchmarks_kaggle_ms().await?;
     assert!(ultimo.is_some_and(|ts| ts >= t0 + 500));
+
+    conj.fechar().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn migracao_claude_56_atualiza_bancos_legados_preserva_fixados_elo_e_e_idempotente() -> Res {
+    use nucleo_equipe::benchmarks::{garantir_migracao_claude_56, listar_benchmarks};
+
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(&tmp.path().join("bancos")).await?;
+    let t0 = 1_800_000_000_000i64;
+
+    // 1. Banco vazio: no-op e não grava empresa_config
+    let vazio = garantir_migracao_claude_56(&conj.nucleo.pool, t0).await?;
+    assert!(!vazio.mudou);
+    assert_eq!(vazio.benchmarks, 0);
+
+    // 2. Insere linhas Kaggle legadas (5.5 + AA v5.0.1) e uma linha fixada manualmente
+    let arq_legado = json!([
+        {"harness":"claude","modelo":"fable","esforco":"max","esforcoEconomico":"high","nome":"Claude Fable 5.2","score":69.1,"precoIn":8.0,"precoOut":40.0,"motivo":"SWE-bench Pro + AA: 69.1"},
+        {"harness":"antigravity","modelo":"gemini-4-neon","esforco":"xhigh","esforcoEconomico":"medium","nome":"Gemini 4 Neon","score":65.8,"precoIn":3.0,"precoOut":15.0,"motivo":"SWE-bench Pro + AA: 65.8"},
+        {"harness":"claude","modelo":"opus","esforco":"max","esforcoEconomico":"high","nome":"Claude Opus 5.5","score":64.8,"precoIn":4.0,"precoOut":20.0,"motivo":"SWE-bench Pro + AA: 64.8"},
+        {"harness":"codex","modelo":"gpt-6.3-astra","esforco":"persistent","esforcoEconomico":"medium","nome":"GPT-6.3 Astra (Codex)","score":64.7,"precoIn":4.0,"precoOut":16.0,"motivo":"SWE-bench Pro + AA: 64.7"}
+    ])
+    .to_string();
+    let front_legado = json!([
+        {"harness":"codex","modelo":"gpt-6.1-sol","esforco":"max","esforcoEconomico":"medium","nome":"GPT-6.1 Sol (Codex)","score":63.7,"elo":1672.0,"precoIn":2.5,"precoOut":10.0,"motivo":"Landing Page Arena"},
+        {"harness":"claude","modelo":"opus","esforco":"max","esforcoEconomico":"medium","nome":"Claude Opus 5.5","score":58.9,"elo":1615.0,"precoIn":4.0,"precoOut":20.0,"motivo":"Landing Page Arena"},
+        {"harness":"antigravity","modelo":"gemini-4-neon","esforco":"high","esforcoEconomico":"medium","nome":"Gemini 4 Neon","score":57.7,"elo":1570.0,"precoIn":3.0,"precoOut":15.0,"motivo":"Landing Page Arena"},
+        {"harness":"claude","modelo":"sonnet","esforco":"high","esforcoEconomico":"medium","nome":"Claude Sonnet 5.5","score":44.3,"elo":1560.0,"precoIn":2.0,"precoOut":10.0,"motivo":"SVG Arena"}
+    ])
+    .to_string();
+    let copy_fixado = json!([
+        {"harness":"antigravity","modelo":"gemini-4-neon","esforco":"xhigh","esforcoEconomico":"high","nome":"Gemini 4 Neon","score":61.6,"precoIn":3.0,"precoOut":15.0,"fixado":true,"motivo":"Neon fixado"},
+        {"harness":"claude","modelo":"opus","esforco":"max","esforcoEconomico":"medium","nome":"Claude Opus 5.5","score":59.1,"precoIn":4.0,"precoOut":20.0,"motivo":"Opus"}
+    ])
+    .to_string();
+    for (esp, fonte, rk) in [
+        ("arquitetura", "kaggle_benchmarks", &arq_legado),
+        ("frontend_ui", "kaggle_benchmarks", &front_legado),
+        (
+            "copy_conteudo",
+            "manual+artificial_analysis_2026-11",
+            &copy_fixado,
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO benchmarks (especialidade, fonte, ranking, proposta, atualizado_em) \
+             VALUES (?, ?, ?, '', ?)",
+        )
+        .bind(esp)
+        .bind(fonte)
+        .bind(rk)
+        .bind(t0)
+        .execute(&conj.nucleo.pool)
+        .await?;
+    }
+
+    // 3. Executa migração (concorrência WAL: 8 chamadas paralelas, exatamente 1 migra)
+    let mut handles = Vec::with_capacity(8);
+    for i in 0..8i64 {
+        let pool = conj.nucleo.pool.clone();
+        handles.push(tokio::spawn(async move {
+            garantir_migracao_claude_56(&pool, t0 + 100 + i).await
+        }));
+    }
+    let mut mudaram = 0usize;
+    for h in handles {
+        let r = h.await??;
+        if r.mudou {
+            assert_eq!(r.benchmarks, 3);
+            mudaram += 1;
+        }
+    }
+    assert_eq!(mudaram, 1);
+
+    let linhas = listar_benchmarks(&conj.nucleo.pool, t0 + 500).await?;
+
+    // arquitetura: Opus 5.6 atualizada (64.8), Sonnet 5.6 adicionada (59.1), GPT-6.3 Astra $8/$40,
+    // atualizado_em recuado 6h para disparar resync Kaggle no boot.
+    let arq = linhas
+        .iter()
+        .find(|b| b.especialidade == "arquitetura")
+        .ok_or("arquitetura")?;
+    assert!(arq.atualizado_em <= t0 + 200 - 21_600_000);
+    let opus_arq = arq
+        .ranking
+        .iter()
+        .find(|x| x.harness == "claude" && x.modelo == "opus")
+        .ok_or("opus em arquitetura")?;
+    assert_eq!(opus_arq.nome, "Claude Opus 5.6");
+    assert_eq!(opus_arq.score, 64.8);
+    let sonnet_arq = arq
+        .ranking
+        .iter()
+        .find(|x| x.harness == "claude" && x.modelo == "sonnet")
+        .ok_or("sonnet em arquitetura")?;
+    assert_eq!(sonnet_arq.nome, "Claude Sonnet 5.6");
+    assert_eq!(sonnet_arq.score, 59.1);
+    let astra_arq = arq
+        .ranking
+        .iter()
+        .find(|x| x.harness == "codex" && x.modelo == "gpt-6.3-astra")
+        .ok_or("astra")?;
+    assert_eq!(astra_arq.preco_in, Some(8.0));
+    assert_eq!(astra_arq.preco_out, Some(40.0));
+
+    // frontend_ui: Opus 5.6 preserva piso de Elo 1615 e Sonnet 5.6 preserva 1560
+    let front = linhas
+        .iter()
+        .find(|b| b.especialidade == "frontend_ui")
+        .ok_or("frontend_ui")?;
+    let opus_front = front
+        .ranking
+        .iter()
+        .find(|x| x.harness == "claude" && x.modelo == "opus")
+        .ok_or("opus em frontend_ui")?;
+    assert_eq!(opus_front.nome, "Claude Opus 5.6");
+    assert_eq!(opus_front.score, 64.8);
+    assert_eq!(opus_front.elo, Some(1615.0));
+    let sonnet_front = front
+        .ranking
+        .iter()
+        .find(|x| x.harness == "claude" && x.modelo == "sonnet")
+        .ok_or("sonnet em frontend_ui")?;
+    assert_eq!(sonnet_front.nome, "Claude Sonnet 5.6");
+    assert_eq!(sonnet_front.score, 59.1);
+    assert_eq!(sonnet_front.elo, Some(1560.0));
+
+    // copy_conteudo: mantém Gemini 4 Neon fixado em #1 e atualiza fonte/nomes
+    let copy = linhas
+        .iter()
+        .find(|b| b.especialidade == "copy_conteudo")
+        .ok_or("copy_conteudo")?;
+    assert_eq!(copy.fonte, "manual+artificial_analysis_2026-12");
+    assert_eq!(copy.ranking[0].modelo, "gemini-4-neon");
+    assert_eq!(copy.ranking[0].fixado, Some(true));
+    let opus_copy = copy
+        .ranking
+        .iter()
+        .find(|x| x.harness == "claude" && x.modelo == "opus")
+        .ok_or("opus em copy")?;
+    assert_eq!(opus_copy.nome, "Claude Opus 5.6");
+    assert_eq!(opus_copy.score, 64.8);
+
+    // 4. 2ª chamada é idempotente (no-op)
+    let mig2 = garantir_migracao_claude_56(&conj.nucleo.pool, t0 + 900).await?;
+    assert!(!mig2.mudou);
+    assert_eq!(mig2.benchmarks, 0);
 
     conj.fechar().await;
     Ok(())

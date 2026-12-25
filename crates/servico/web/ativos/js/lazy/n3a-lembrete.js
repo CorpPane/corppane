@@ -24,6 +24,7 @@ import { inserirAntes } from './n3a-compositor.js';
 import { atualizarTopoConversa } from './n3a-topo-conversa.js';
 import { atualizarBadgeEquipeEsperando, folhaFilhaAberta } from './n3a-conversa-folha.js';
 import { marcarLeitura } from './n3a-leituras.js';
+import { listaNoLugar, ligarLugarNaTela } from './lugar-na-tela.js';
 
 export const PRESSAO_LONGA_MS = 500;
 export const PRESSAO_MOVIMENTO_MAX_PX = 10;
@@ -929,6 +930,7 @@ function envolverVistaConversas() {
 
   VistaConversas.prototype.render = function renderEnriquecido() {
     instanciasConversas.add(this);
+    listaNoLugar(this.lista); // #105383: cartão que fica não sai da página (o foco nele fica)
     renderOrig.call(this);
     const todas = ordenarSessoesComLembrete([...estado.sessoes.values()]);
     const ehAtiva = (s) => ['rodando', 'livre', 'esperando_permissao', 'dormindo'].includes(s.estado) || sessaoEsperandoOk(s);
@@ -1005,6 +1007,7 @@ function envolverVistaCaixa() {
 
   VistaCaixa.prototype.renderLista = function renderListaEnriquecida() {
     instanciasCaixa.add(this);
+    listaNoLugar(this.lista); // #105383: idem na Caixa (e a rolagem não pula um cartão)
     renderListaOrig.call(this);
     const todas = ordenarSessoesComLembrete([...estado.sessoes.values()]);
     const ehAberto = (s) => ['rodando', 'livre', 'esperando_permissao', 'dormindo'].includes(s.estado) || sessaoEsperandoOk(s);
@@ -1043,6 +1046,19 @@ function envolverVistaCaixa() {
   };
 }
 
+/** Entregáveis concluídos sem subida pendentes de conferência (n3aPorTi ou fallback orqEstado). */
+export function contarEntregaveisPendentes(orq = estado.orqEstado) {
+  if (estado.n3aPorTi && Number.isFinite(estado.n3aPorTi.entregaveis)) {
+    return Math.max(0, estado.n3aPorTi.entregaveis);
+  }
+  const convs = orq && Array.isArray(orq.conversas) ? orq.conversas : [];
+  let n = 0;
+  for (const c of convs) {
+    if (c && c.conferir === true && (c.subida === null || c.subida === undefined)) n++;
+  }
+  return n;
+}
+
 function envolverSidebar() {
   if (Sidebar.prototype.__n3aLembreteEnvolvido) return;
   Sidebar.prototype.__n3aLembreteEnvolvido = true;
@@ -1058,13 +1074,14 @@ function envolverSidebar() {
     }
     const extraDuv = estado.n3aPorTi && Number.isFinite(estado.n3aPorTi.duvidas) ? estado.n3aPorTi.duvidas : 0;
     const extraEnv = estado.n3aPorTi && Number.isFinite(estado.n3aPorTi.envios) ? estado.n3aPorTi.envios : 0;
+    const extraEnt = contarEntregaveisPendentes();
     let sessoesOkSemPerm = 0;
     for (const s of estado.sessoes.values()) {
       if (s && orqEsperandoOk(s.orq) && pendentesDaSessao(s.sessao).length === 0) {
         sessoesOkSemPerm++;
       }
     }
-    const nPorti = contarPendentes() + extraDuv + extraEnv + sessoesOkSemPerm;
+    const nPorti = contarPendentes() + extraDuv + extraEnv + extraEnt + sessoesOkSemPerm;
     if (typeof document !== 'undefined') {
       const cPorti = document.getElementById('contador-porti');
       if (cPorti) {
@@ -1243,6 +1260,7 @@ export function ligarCasca() {
   envolverSidebar();
   envolverConversaESse();
   ligarGestoMobile();
+  ligarLugarNaTela();
 
   const limparNaoLidaServidor = (sid) => {
     if (!sid) return;

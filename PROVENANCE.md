@@ -153,12 +153,14 @@ Pacote raiz do espaço de trabalho: `motor` (`src/`, `tests/`). Demais membros:
 Todos escritos para este projeto, sem dependência externa além do Node.js e das ferramentas de sistema que cada um declara no cabeçalho:
 
 - `scripts/ajudante-prova-conteiner.sh`
+- `scripts/atualizar-da-fonte.sh`
 - `scripts/avisos-de-terceiros.mjs`
 - `scripts/chrome-online-gate.mjs`
 - `scripts/conferir-delegacao.sh`
 - `scripts/conferir-paleta-origem.mjs`
 - `scripts/conferir-publicacao.excecoes.json`
 - `scripts/conferir-publicacao.mjs`
+- `scripts/diagnostico-instalacao.sh`
 - `scripts/esquema-api-v1.mjs`
 - `scripts/fumaca-pilha.sh`
 - `scripts/gate-p10.mjs`

@@ -192,6 +192,7 @@ pub fn iniciar(srv: Arc<Srv>, mut parar: watch::Receiver<bool>) -> JoinHandle<()
                     tentar_em = apos_dreno(r, &mut marca, &mut falhas);
                     ultimo_dreno = Instant::now();
                     uma_volta(&srv, &nucleo, crate::nucleo::agora_ms()).await;
+                    util::devolver_memoria_sistema();
                     proxima_volta = Instant::now() + INTERVALO;
                 }
                 // Nova tentativa curta depois de falha; desligado (`if`) quando não há série.

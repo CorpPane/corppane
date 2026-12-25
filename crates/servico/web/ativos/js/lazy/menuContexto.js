@@ -734,21 +734,21 @@ export function construirMenuBotaoRail(alvo, ctx = {}) {
   // Botão de vista (Caixa, Por ti, Subir, Equipe, Agenda, Conversas, Drive & Wiki, Arquivos, etc.)
   const vista = alvo.vista;
   const nome = txt(alvo.rotulo, vista || 'Vista');
-  const rota = ctx.rotaDaVista ? ctx.rotaDaVista(vista) : '';
+  const rota = alvo.rota || (ctx.rotaDaVista ? ctx.rotaDaVista(vista) : '');
   const link = rota ? urlRota(rota) : '';
   const itens = [
     {
       id: 'abrir-vista',
       rotulo: `Abrir ${nome}`,
       icone: 'camadas',
-      acao: () => ctx.navegar && ctx.navegar(vista, { dividir: false }),
+      acao: () => ctx.navegar && ctx.navegar(vista, { dividir: false, subvista: alvo.subvista || null }),
     },
     largo ? {
       id: 'abrir-vista-lado',
       rotulo: 'Abrir ao lado',
       icone: 'dividir',
       atalho: 'Alt+Clique',
-      acao: () => ctx.navegar && ctx.navegar(vista, { dividir: true }),
+      acao: () => ctx.navegar && ctx.navegar(vista, { dividir: true, subvista: alvo.subvista || null }),
     } : null,
     link ? {
       id: 'abrir-vista-janela',
@@ -862,8 +862,14 @@ export function resolverEAbrirMenuCasca(alvo, pt, { abas, vistasLista, rotulosVi
     const vista = vistaEl.getAttribute('data-vista') || mobVista
       || (idBt === 'bt-lat-conversas' ? 'conversas' : idBt === 'bt-lat-arquivos' ? 'arquivos' : idBt === 'bt-nos-topo' ? 'conexoes' : idBt === 'bt-sino' ? 'porti' : '');
     if (vista && vistasLista.includes(vista)) {
-      const rotulo = rotulosVistas[vista] || vista;
-      abrirMenuAlvoCasca({ kind: 'botao', alvo: { tipo: 'vista', vista, rotulo }, rotulo: `Opções de ${rotulo}` }, ctx, pt, vistaEl);
+      const subvista = vistaEl.getAttribute('data-subvista') || null;
+      const rotulo = idBt === 'bt-sino'
+        ? 'Avisos'
+        : idBt === 'aba-publicados'
+          ? 'Páginas publicadas'
+          : (rotulosVistas[vista] || vista);
+      const rota = idBt === 'bt-sino' ? '/por-ti/avisos' : (vistaEl.getAttribute('href') || '');
+      abrirMenuAlvoCasca({ kind: 'botao', alvo: { tipo: 'vista', vista, subvista, rotulo, rota }, rotulo: `Opções de ${rotulo}` }, ctx, pt, vistaEl);
     }
   }
 }

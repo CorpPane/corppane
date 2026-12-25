@@ -100,6 +100,9 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+            // Ativação por soquete do systemd (religada sem porta fechada): lida aqui, com o
+            // processo ainda numa thread só, porque tira `LISTEN_*` do ambiente.
+            let herdados = servico::soquete_herdado::Herdados::do_ambiente();
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(4)
                 .enable_all()
@@ -111,7 +114,7 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match rt.block_on(servico::executar(cfg)) {
+            match rt.block_on(servico::executar_herdando(cfg, herdados)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("servico: {e}");

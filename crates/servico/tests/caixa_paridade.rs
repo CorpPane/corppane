@@ -3880,3 +3880,94 @@ Investigue a causa raiz, corrija com testes e prepare a entrega para revisão.",
         String::from_utf8_lossy(&r_humano.corpo)
     );
 }
+
+#[tokio::test]
+async fn estado_orq_suporta_etag_304_e_gzip() {
+    use std::io::Read as _;
+    let pilha = subir_com(None, None, None).await;
+    let porta = pilha.porta;
+    let req_raw = move |extras: String| async move {
+        let s = format!(
+            "GET /api/orq/estado?area=trabalho HTTP/1.1\r\nHost: 127.0.0.1:{porta}\r\nConnection: close\r\nAuthorization: Bearer {TOK_ANA}\r\nOrigin: {ORIGEM_OK}\r\n{extras}\r\n"
+        );
+        let mut c = TcpStream::connect(("127.0.0.1", porta)).await.unwrap();
+        c.write_all(s.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(15), c.read_to_end(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let i = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(buf.len());
+        let head = String::from_utf8_lossy(&buf[..i]).into_owned();
+        let mut linhas = head.lines();
+        let status: u16 = linhas
+            .next()
+            .and_then(|l| l.split(' ').nth(1))
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(0);
+        let mut hdrs = HashMap::new();
+        for l in linhas {
+            if let Some((k, v)) = l.split_once(':') {
+                hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        let body = if hdrs
+            .get("transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        {
+            desfazer_chunked(&buf[i + 4..])
+        } else {
+            buf[i + 4..].to_vec()
+        };
+        (status, hdrs, body)
+    };
+
+    // 1) Sem Accept-Encoding: retorna 200 JSON com ETag e Vary: Accept-Encoding.
+    let (st1, h1, b1) = req_raw(String::new()).await;
+    assert_eq!(st1, 200);
+    let etag = h1.get("etag").cloned().expect("etag presente");
+    assert!(etag.starts_with("W/\""), "etag inesperado: {etag}");
+    assert_eq!(h1.get("vary").map(String::as_str), Some("Accept-Encoding"));
+    assert!(h1.get("content-encoding").is_none());
+    let j1: Value = serde_json::from_slice(&b1).unwrap();
+    assert_eq!(j1["area"], "trabalho");
+
+    // 2) Com If-None-Match igual: retorna 304 Not Modified sem corpo.
+    let (st2, h2, b2) = req_raw(format!("If-None-Match: {etag}\r\n")).await;
+    assert_eq!(st2, 304);
+    assert!(b2.is_empty(), "304 não deve trazer corpo");
+    assert_eq!(h2.get("etag").map(String::as_str), Some(etag.as_str()));
+
+    // 3) Com Accept-Encoding: gzip (quando payload >= 1024 bytes): retorna gzip decodificável
+    // com mesmo ETag e conteúdo semanticamente idêntico ao JSON sem compressão, e menor em bytes.
+    let (st3, h3, b3) = req_raw("Accept-Encoding: gzip, deflate\r\n".to_owned()).await;
+    assert_eq!(st3, 200);
+    assert_eq!(h3.get("etag").map(String::as_str), Some(etag.as_str()));
+    if b1.len() >= 1024 {
+        assert_eq!(h3.get("content-encoding").map(String::as_str), Some("gzip"));
+        assert!(b3.len() < b1.len(), "gzip deve ser menor que o JSON cru");
+        let mut dec = flate2::read::GzDecoder::new(b3.as_slice());
+        let mut raw = Vec::new();
+        dec.read_to_end(&mut raw).unwrap();
+        let mut j3: Value = serde_json::from_slice(&raw).unwrap();
+        let mut j1_sem_agora = j1.clone();
+        if let Some(o) = j1_sem_agora.as_object_mut() {
+            o.remove("agora");
+            if let Some(eu) = o.get_mut("eu").and_then(Value::as_object_mut) {
+                eu.remove("criado_em");
+                eu.remove("visto_em");
+            }
+        }
+        if let Some(o) = j3.as_object_mut() {
+            o.remove("agora");
+            if let Some(eu) = o.get_mut("eu").and_then(Value::as_object_mut) {
+                eu.remove("criado_em");
+                eu.remove("visto_em");
+            }
+        }
+        assert_eq!(j3, j1_sem_agora);
+    }
+}

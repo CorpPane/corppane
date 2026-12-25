@@ -130,6 +130,10 @@
       "dono": "borda"
     },
     {
+      "op": "GET /api/v1/busca",
+      "dono": "busca_v1"
+    },
+    {
       "op": "DELETE /api/v1/config/rede/banda/limites",
       "dono": "c11_rede"
     },
@@ -443,6 +447,10 @@
     },
     {
       "op": "DELETE /api/v1/conexoes/cofres/{id}",
+      "dono": "c5_cofres"
+    },
+    {
+      "op": "GET /api/v1/conexoes/cofres/{id}/itens",
       "dono": "c5_cofres"
     },
     {

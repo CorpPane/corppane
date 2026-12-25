@@ -681,8 +681,12 @@ fn tem_intencao_acesso_servidor(texto_norm: &str) -> bool {
         "servidores_ssh_permissoes",
         "orq.servidor",
         "conexoes/servidores",
+        "acesso ssh",
+        "acesso ao servidor",
+        "dar acesso",
         "permiss",
         "liberar",
+        "libere",
         "liberado",
         "liberei",
         "conceder",
@@ -1113,6 +1117,7 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
                     slug: String,
                     slug_norm: String,
                     nome: String,
+                    nome_norm: String,
                     ambiente: String,
                     etag: String,
                 }
@@ -1130,11 +1135,14 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
                     if slug_norm.len() < 2 {
                         return None;
                     }
+                    let nome: String = r.try_get("nome").unwrap_or_default();
+                    let nome_norm = normalizar_ascii(&nome).trim().to_owned();
                     Some(SrvLinha {
                         id,
                         slug,
                         slug_norm,
-                        nome: r.try_get("nome").unwrap_or_default(),
+                        nome,
+                        nome_norm,
                         ambiente: r.try_get("ambiente").unwrap_or_default(),
                         etag: r.try_get("etag").unwrap_or_default(),
                     })
@@ -1188,7 +1196,11 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
                         }
                         let citados: Vec<&SrvLinha> = srvs
                             .iter()
-                            .filter(|s| contem_palavra(texto_norm, &s.slug_norm))
+                            .filter(|s| {
+                                contem_palavra(texto_norm, &s.slug_norm)
+                                    || (s.nome_norm.len() >= 4
+                                        && contem_palavra(texto_norm, &s.nome_norm))
+                            })
                             .collect();
                         if citados.is_empty() {
                             continue;
@@ -1252,6 +1264,7 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
                     slug: String,
                     slug_norm: String,
                     nome: String,
+                    nome_norm: String,
                 }
                 let cons: Vec<ConLinha> = sqlx::query(
                     "SELECT id, slug, nome FROM conectores ORDER BY nome ASC LIMIT 200",
@@ -1267,11 +1280,14 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
                     if slug_norm.len() < 2 {
                         return None;
                     }
+                    let nome: String = r.try_get("nome").unwrap_or_default();
+                    let nome_norm = normalizar_ascii(&nome).trim().to_owned();
                     Some(ConLinha {
                         id,
                         slug,
                         slug_norm,
-                        nome: r.try_get("nome").unwrap_or_default(),
+                        nome,
+                        nome_norm,
                     })
                 })
                 .collect();
@@ -1301,7 +1317,11 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
                         }
                         let citados: Vec<&ConLinha> = cons
                             .iter()
-                            .filter(|c| contem_palavra(texto_norm, &c.slug_norm))
+                            .filter(|c| {
+                                contem_palavra(texto_norm, &c.slug_norm)
+                                    || (c.nome_norm.len() >= 4
+                                        && contem_palavra(texto_norm, &c.nome_norm))
+                            })
                             .collect();
                         if citados.is_empty() {
                             continue;
@@ -1365,6 +1385,427 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
             }
         }
     }
+
+    anexar_acoes_subidas_nas_duvidas(pool, email, aparelho_leitura, &meta_duvidas, duvidas).await;
+}
+
+fn texto_tem_contexto_subida(texto_norm: &str) -> bool {
+    const PISTAS: &[&str] = &[
+        "aba subir",
+        "mandar subir",
+        "mandar de novo",
+        "subir de novo",
+        "voltar lote",
+        "subida",
+        "subidas",
+        "lote #",
+        "lotes #",
+        "entrega #",
+        "entregas #",
+        "release",
+        "retirar #",
+        "marcar no ar",
+    ];
+    PISTAS.iter().any(|p| texto_norm.contains(p))
+}
+
+fn eh_digito_ascii(b: u8) -> bool {
+    b.is_ascii_digit()
+}
+
+/// Extrai IDs de lotes (`lote #796`, `lotes #796 e #807`) e IDs gerais `#NNNN` (entregas/lotes)
+/// citados em uma dúvida de subida, ignorando o próprio `duvida_id`, `conversa_id` e menções
+/// explícitas a `duvida #...` / `conversa #...` / `chat #...`.
+fn extrair_refs_subidas_duvida(texto_norm: &str, did: i64, cid: i64) -> (Vec<i64>, Vec<i64>) {
+    if !texto_tem_contexto_subida(texto_norm) {
+        return (Vec::new(), Vec::new());
+    }
+    let bytes = texto_norm.as_bytes();
+    let mut lotes: Vec<i64> = Vec::new();
+    let mut gerais: Vec<i64> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let ini = i + 1;
+            let mut fim = ini;
+            while fim < bytes.len() && eh_digito_ascii(bytes[fim]) {
+                fim += 1;
+            }
+            let len = fim - ini;
+            if (2..=7).contains(&len)
+                && let Ok(num) = texto_norm[ini..fim].parse::<i64>()
+                && num > 0
+                && num != did
+                && num != cid
+            {
+                let antes_ini = i.saturating_sub(28);
+                let antes = texto_norm[antes_ini..i].trim_end();
+                let eh_meta = [
+                    "duvida",
+                    "duvidas",
+                    "conversa",
+                    "chat",
+                    "sessao",
+                    "substitui a",
+                    "substitui",
+                ]
+                .iter()
+                .any(|kw| antes.ends_with(kw));
+                if !eh_meta {
+                    let eh_lote = antes.ends_with("lote")
+                        || antes.ends_with("lotes")
+                        || antes.contains("lotes #")
+                        || antes.contains("lote #");
+                    if eh_lote {
+                        if !lotes.contains(&num) {
+                            lotes.push(num);
+                        }
+                    } else if !gerais.contains(&num) {
+                        gerais.push(num);
+                    }
+                }
+            }
+            i = fim;
+        } else {
+            i += 1;
+        }
+    }
+    (lotes, gerais)
+}
+
+/// Avalia se a dúvida traz aviso explícito de cautela ou "não mexa" na mesma sentença de `#<id>`.
+fn avaliar_cautela_ref(texto_norm: &str, id: i64) -> (bool, bool, Option<&'static str>) {
+    let agulha = format!("#{id}");
+    let mut nao_mexer = false;
+    let mut cautela = false;
+    for sent in texto_norm.split(['.', '!', '?', '\n']) {
+        let mut pos = 0usize;
+        let mut achou = false;
+        while let Some(idx) = sent[pos..].find(&agulha) {
+            let abs = pos + idx;
+            let dep = abs + agulha.len();
+            let prox_dig = sent.as_bytes().get(dep).copied().is_some_and(eh_digito_ascii);
+            if !prox_dig {
+                achou = true;
+                break;
+            }
+            pos = dep;
+        }
+        if !achou {
+            continue;
+        }
+        if [
+            "nao mexa",
+            "nao mexe",
+            "nao toque",
+            "nao tocar",
+            "deixe intacto",
+            "deixa intacto",
+        ]
+        .iter()
+        .any(|p| sent.contains(p))
+        {
+            nao_mexer = true;
+            cautela = true;
+        }
+        if [
+            "nao mande",
+            "nao suba",
+            "antes de conferir",
+            "nao enviar",
+            "nao aprove",
+            "nao reenvie",
+        ]
+        .iter()
+        .any(|p| sent.contains(p))
+        {
+            cautela = true;
+        }
+    }
+    let motivo = if nao_mexer {
+        Some("A dúvida orienta a não mexer neste item")
+    } else if cautela {
+        Some("Cautela citada na dúvida — confira antes de enviar")
+    } else {
+        None
+    };
+    (nao_mexer, cautela, motivo)
+}
+
+async fn anexar_acoes_subidas_nas_duvidas(
+    pool: &sqlx::SqlitePool,
+    email: &str,
+    aparelho_leitura: bool,
+    meta_duvidas: &[(i64, bool, i64, Vec<String>, String, String)],
+    duvidas: &mut [Value],
+) {
+    let mut refs_por_duvida: HashMap<i64, (bool, String, Vec<i64>, Vec<i64>)> = HashMap::new();
+    let mut todos_lotes: Vec<i64> = Vec::new();
+    let mut todos_ids: Vec<i64> = Vec::new();
+
+    for (did, escreve, cid, _, texto_norm, _) in meta_duvidas {
+        let (lotes, gerais) = extrair_refs_subidas_duvida(texto_norm, *did, *cid);
+        if lotes.is_empty() && gerais.is_empty() {
+            continue;
+        }
+        for id in &lotes {
+            if !todos_lotes.contains(id) {
+                todos_lotes.push(*id);
+            }
+        }
+        for id in &gerais {
+            if !todos_ids.contains(id) {
+                todos_ids.push(*id);
+            }
+            // IDs curtos citados sem a palavra "lote" (ex.: "Não mexa no #867") também podem ser lote.
+            if !todos_lotes.contains(id) {
+                todos_lotes.push(*id);
+            }
+        }
+        refs_por_duvida.insert(*did, (*escreve, texto_norm.clone(), lotes, gerais));
+    }
+
+    if refs_por_duvida.is_empty() {
+        return;
+    }
+
+    #[derive(Clone)]
+    struct EntLinha {
+        id: i64,
+        produto: String,
+        repo: String,
+        branch: String,
+        sha: String,
+        muda: String,
+        estado: String,
+        migracao: String,
+        lote: Option<i64>,
+        sobe: String,
+    }
+
+    let mut ent_por_id: HashMap<i64, EntLinha> = HashMap::new();
+    let mut ents_por_lote: HashMap<i64, Vec<EntLinha>> = HashMap::new();
+    let mut lotes_info: HashMap<i64, (String, Option<i64>)> = HashMap::new();
+
+    if !todos_ids.is_empty() || !todos_lotes.is_empty() {
+        let mut conds: Vec<String> = Vec::new();
+        let mut idx = 2usize;
+        let ids_ph = if !todos_ids.is_empty() {
+            let ph = (0..todos_ids.len())
+                .map(|k| format!("?{}", idx + k))
+                .collect::<Vec<_>>()
+                .join(", ");
+            idx += todos_ids.len();
+            conds.push(format!("id IN ({ph})"));
+            Some(ph)
+        } else {
+            None
+        };
+        let _ = ids_ph;
+        if !todos_lotes.is_empty() {
+            let ph = (0..todos_lotes.len())
+                .map(|k| format!("?{}", idx + k))
+                .collect::<Vec<_>>()
+                .join(", ");
+            conds.push(format!("lote IN ({ph})"));
+        }
+        let sql = format!(
+            "SELECT id, produto, repo, branch, sha, muda, estado, migracao, lote, sobe \
+               FROM entregas \
+              WHERE email = ?1 AND ({}) \
+              ORDER BY id ASC",
+            conds.join(" OR ")
+        );
+        let mut q = sqlx::query(&sql).bind(email);
+        for id in &todos_ids {
+            q = q.bind(*id);
+        }
+        for lid in &todos_lotes {
+            q = q.bind(*lid);
+        }
+        if let Ok(rows) = q.fetch_all(pool).await {
+            for r in rows {
+                let ent = EntLinha {
+                    id: r.try_get("id").unwrap_or(0),
+                    produto: r.try_get("produto").unwrap_or_default(),
+                    repo: r.try_get("repo").unwrap_or_default(),
+                    branch: r.try_get("branch").unwrap_or_default(),
+                    sha: r.try_get("sha").unwrap_or_default(),
+                    muda: r.try_get("muda").unwrap_or_default(),
+                    estado: r.try_get("estado").unwrap_or_default(),
+                    migracao: r.try_get("migracao").unwrap_or_default(),
+                    lote: r.try_get("lote").ok().flatten(),
+                    sobe: r.try_get("sobe").unwrap_or_default(),
+                };
+                if ent.id > 0 {
+                    if let Some(lid) = ent.lote {
+                        ents_por_lote.entry(lid).or_default().push(ent.clone());
+                    }
+                    ent_por_id.insert(ent.id, ent);
+                }
+            }
+        }
+    }
+
+    if !todos_lotes.is_empty() {
+        let ph = (0..todos_lotes.len())
+            .map(|k| format!("?{}", k + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT id, produto, mandado_em FROM lotes WHERE email = ?1 AND id IN ({ph})"
+        );
+        let mut q = sqlx::query(&sql).bind(email);
+        for lid in &todos_lotes {
+            q = q.bind(*lid);
+        }
+        if let Ok(rows) = q.fetch_all(pool).await {
+            for r in rows {
+                let lid: i64 = r.try_get("id").unwrap_or(0);
+                let prod: String = r.try_get("produto").unwrap_or_default();
+                let mandado_em: Option<i64> = r.try_get("mandado_em").ok().flatten();
+                if lid > 0 {
+                    lotes_info.insert(lid, (prod, mandado_em));
+                }
+            }
+        }
+    }
+
+    let entrega_aberta = |e: &EntLinha| matches!(e.estado.as_str(), "pronta" | "aprovada" | "subindo" | "falhou");
+
+    for d in duvidas.iter_mut() {
+        let Some(did) = id_duvida_de_valor(d) else {
+            continue;
+        };
+        let Some((escreve, texto_norm, lotes_citados, gerais_citados)) = refs_por_duvida.get(&did) else {
+            continue;
+        };
+        let pode_executar = *escreve && !aparelho_leitura;
+        let mut itens: Vec<Value> = Vec::new();
+        let mut vistos: std::collections::HashSet<(String, i64)> = std::collections::HashSet::new();
+
+        let montar_lote = |lid: i64, texto: &str| -> Option<Value> {
+            let (prod_lote, mandado_em) = lotes_info.get(&lid)?;
+            let ents = ents_por_lote.get(&lid).cloned().unwrap_or_default();
+            let (nao_mexer, cautela, motivo_cautela) = avaliar_cautela_ref(texto, lid);
+            let tem_aprovada = ents.iter().any(|e| e.estado == "aprovada");
+            let tem_subindo = ents.iter().any(|e| e.estado == "subindo");
+            let estado = if tem_aprovada {
+                "aprovada"
+            } else if tem_subindo {
+                "subindo"
+            } else if !ents.is_empty() && ents.iter().all(|e| e.estado == "no_ar") {
+                "no_ar"
+            } else if mandado_em.is_none() && ents.is_empty() {
+                "expirado"
+            } else {
+                ents.first().map(|e| e.estado.as_str()).unwrap_or("fechado")
+            };
+            let mut acoes: Vec<&str> = Vec::new();
+            if !nao_mexer {
+                if tem_aprovada {
+                    acoes.push("mandar_lote");
+                    acoes.push("voltar_lote");
+                } else if tem_subindo {
+                    acoes.push("voltar_lote");
+                }
+            }
+            Some(json!({
+                "tipo": "lote",
+                "id": lid,
+                "produto": prod_lote,
+                "estado": estado,
+                "entregas": ents.iter().map(|e| json!({
+                    "id": e.id,
+                    "branch": e.branch,
+                    "sha": e.sha,
+                    "estado": e.estado,
+                })).collect::<Vec<_>>(),
+                "acoes": acoes,
+                "cautela": cautela,
+                "nao_mexer": nao_mexer,
+                "motivo_cautela": motivo_cautela,
+                "pode_executar": pode_executar,
+            }))
+        };
+
+        for &lid in lotes_citados {
+            if vistos.insert(("lote".to_owned(), lid))
+                && let Some(v) = montar_lote(lid, texto_norm)
+            {
+                itens.push(v);
+            }
+        }
+
+        for &id in gerais_citados {
+            let ent = ent_por_id.get(&id);
+            let lote_ativo = lotes_info.contains_key(&id)
+                && ents_por_lote
+                    .get(&id)
+                    .is_some_and(|es| es.iter().any(|e| matches!(e.estado.as_str(), "aprovada" | "subindo")));
+            let prefere_lote = lote_ativo && !ent.is_some_and(entrega_aberta);
+            if prefere_lote {
+                if vistos.insert(("lote".to_owned(), id))
+                    && let Some(v) = montar_lote(id, texto_norm)
+                {
+                    itens.push(v);
+                }
+                continue;
+            }
+            if let Some(e) = ent {
+                if !vistos.insert(("entrega".to_owned(), e.id)) {
+                    continue;
+                }
+                let (nao_mexer, cautela, motivo_cautela) = avaliar_cautela_ref(texto_norm, e.id);
+                let mut acoes: Vec<&str> = Vec::new();
+                if !nao_mexer {
+                    match e.estado.as_str() {
+                        "pronta" | "falhou" => {
+                            if e.sobe != "manual" {
+                                acoes.push("subir_entrega");
+                            }
+                            acoes.push("retirar_entrega");
+                        }
+                        "aprovada" => {
+                            if e.lote.is_some() {
+                                acoes.push("mandar_lote");
+                                acoes.push("voltar_lote");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                itens.push(json!({
+                    "tipo": "entrega",
+                    "id": e.id,
+                    "produto": e.produto,
+                    "repo": e.repo,
+                    "branch": e.branch,
+                    "sha": e.sha,
+                    "muda": e.muda,
+                    "estado": e.estado,
+                    "migracao": e.migracao,
+                    "lote": e.lote,
+                    "acoes": acoes,
+                    "cautela": cautela,
+                    "nao_mexer": nao_mexer,
+                    "motivo_cautela": motivo_cautela,
+                    "pode_executar": pode_executar,
+                }));
+            } else if lotes_info.contains_key(&id)
+                && vistos.insert(("lote".to_owned(), id))
+                && let Some(v) = montar_lote(id, texto_norm)
+            {
+                itens.push(v);
+            }
+        }
+
+        if !itens.is_empty()
+            && let Some(obj) = d.as_object_mut()
+        {
+            obj.insert("acoes_subidas".to_owned(), Value::Array(itens));
+        }
+    }
 }
 
 /// Enriquece `val["duvidas"]` de `GET /api/orq/estado` com `permissoes_vinculadas`.
@@ -1402,6 +1843,59 @@ pub(crate) async fn enriquecer_estado_orq_duvidas(
         arr,
     )
     .await;
+}
+
+/// Procura a dúvida aberta mais recente desta pessoa que cita explicitamente `pedido_id`
+/// (ex.: `sp24_...` ou `ac_...`) no título, pergunta, contexto ou opções. Só fecha automaticamente
+/// dúvidas cujo texto pede explicitamente esse pedido (evita fechar dúvidas de múltipla escolha
+/// não relacionadas da mesma conversa). Quando `somente_se_unico` é `true` (usado na negação
+/// implícita), ignora dúvidas que também mencionam outro pedido distinto (ex.: "aprove sp24_novo
+/// e recuse sp24_antigo").
+pub(crate) async fn buscar_duvida_aberta_mencionando_pedido(
+    srv: &Srv,
+    ator: &Ator,
+    pedido_id: &str,
+    somente_se_unico: bool,
+) -> Option<i64> {
+    let alvo = pedido_id.trim();
+    if alvo.len() < 8 {
+        return None;
+    }
+    let nucleo = srv.nucleo()?;
+    let ident_res = nucleo.areas_srv.resolver_identidade_sync(&ator.pessoa).ok()?;
+    let rows = sqlx::query(
+        "SELECT id, COALESCE(titulo, '') AS titulo, COALESCE(pergunta, '') AS pergunta, \
+                COALESCE(contexto, '') AS contexto, COALESCE(opcoes, '') AS opcoes \
+           FROM duvidas \
+          WHERE email = ?1 AND estado = 'aberta' \
+          ORDER BY id DESC LIMIT 100",
+    )
+    .bind(&ident_res.email)
+    .fetch_all(nucleo.pool_nucleo())
+    .await
+    .ok()?;
+    for r in rows {
+        let id: i64 = r.try_get("id").ok()?;
+        let mut sp24 = Vec::new();
+        let mut ac = Vec::new();
+        for campo in ["titulo", "pergunta", "contexto", "opcoes"] {
+            let txt: String = r.try_get(campo).unwrap_or_default();
+            if txt.is_empty() {
+                continue;
+            }
+            extrair_ids_prefixo(&txt, "sp24_", 10, &mut sp24);
+            extrair_ids_prefixo(&txt, "ac_", 6, &mut ac);
+        }
+        let citou_alvo = sp24.iter().any(|x| x == alvo) || ac.iter().any(|x| x == alvo);
+        if citou_alvo {
+            let citou_outro = sp24.iter().any(|x| x != alvo) || ac.iter().any(|x| x != alvo);
+            if somente_se_unico && citou_outro {
+                continue;
+            }
+            return Some(id);
+        }
+    }
+    None
 }
 
 /// Responde uma dúvida aberta como consequência direta de uma aprovação/negação `S-24` feita
@@ -2313,5 +2807,32 @@ mod testes {
         assert_eq!(lista_de_textos(r#"["a",1,"b"]"#), vec!["a", "b"]);
         assert_eq!(previa_envio("[1,2]"), "{}");
         assert!(previa_envio(r#"{"para":"x"}"#).contains("\"para\""));
+    }
+
+    #[test]
+    fn extrai_lotes_entregas_e_cautelas_de_duvidas_de_subida() {
+        let txt1 = normalizar_ascii(
+            "Seis subidas falharam porque a conversa de release não abriu: #2056 (historico-precos), \
+             #2083 (conta), #2276 (cupons), #2278 (nerdofertas-mcp), #2280 (qualeletrica) e #2285 (encurtaki). \
+             Isso substitui a #102880: os lotes #796 e #807 expiraram. \
+             Sugiro mandar subir de novo na aba Subir, um de cada vez: #2278, #2280, #2285; depois #2056 e #2083. \
+             No #2276 o código já está na main, mas não confirmei o deploy: não mande de novo antes de conferir.",
+        );
+        let (lotes1, gerais1) = extrair_refs_subidas_duvida(&txt1, 102900, 104939);
+        assert_eq!(lotes1, vec![796, 807]);
+        assert_eq!(gerais1, vec![2056, 2083, 2276, 2278, 2280, 2285]);
+        assert_eq!(avaliar_cautela_ref(&txt1, 2278), (false, false, None));
+        let (nm2276, caut2276, mot2276) = avaliar_cautela_ref(&txt1, 2276);
+        assert!(!nm2276 && caut2276 && mot2276.is_some());
+
+        let txt2 = normalizar_ascii(
+            "Subida automática parada: os lotes #796 (historico-precos, entrega #2056) e #807 \
+             (conta-do-afiliado, #2083) estão aprovados. Não mexa no #867 (CorpPane), que ainda está andando.",
+        );
+        let (lotes2, gerais2) = extrair_refs_subidas_duvida(&txt2, 102880, 104939);
+        assert!(lotes2.contains(&796));
+        assert!(gerais2.contains(&867));
+        let (nm867, caut867, _) = avaliar_cautela_ref(&txt2, 867);
+        assert!(nm867 && caut867);
     }
 }

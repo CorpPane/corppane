@@ -234,9 +234,11 @@ export function cofresGravaveis(lista, admin) {
 
 async function carregarCofres(sel, mapa, btCriar = null, selecionarId = '') {
   let lista = [];
+  let preferidoId = '';
   try {
     const { dados } = await chamar('/api/v1/conexoes/cofres');
     lista = cofresGravaveis(dados.cofres, souAdmin());
+    preferidoId = txt(dados && dados.cofre_preferido_id);
   } catch {
     lista = [];
   }
@@ -249,9 +251,13 @@ async function carregarCofres(sel, mapa, btCriar = null, selecionarId = '') {
     if (btCriar) btCriar.hidden = true;
     for (const c of lista) {
       mapa.set(c.id, { id: c.id, escopo: c.escopo });
-      sel.append(h('option', { value: c.id }, `${txt(c.nome, c.id)}${c.escopo === 'pessoal' ? ' (só você)' : ''}`));
+      const sufPref = preferidoId && c.id === preferidoId ? ' · Preferido' : '';
+      sel.append(h('option', { value: c.id }, `${txt(c.nome, c.id)}${c.escopo === 'pessoal' ? ' (só você)' : ''}${sufPref}`));
     }
-    if (selecionarId && mapa.has(selecionarId)) sel.value = selecionarId;
+    const alvo = selecionarId && mapa.has(selecionarId)
+      ? selecionarId
+      : (preferidoId && mapa.has(preferidoId) ? preferidoId : '');
+    if (alvo) sel.value = alvo;
   }
 }
 
@@ -555,7 +561,11 @@ export class Paleta {
     ouvir('ideias-paleta-mudou', limparCache);
     ouvir('area-trocada', () => { this.prompts = null; this.citaveis = null; });
     ouvir('estado-limpo', () => { this.prompts = null; this.skills = null; this.citaveis = null; });
-    ouvir('n4t-evento', (ev) => { if (ev && (ev.nome === 'ideia.alterada' || ev.nome === 'ideia.brainstorming')) this.prompts = null; });
+    ouvir('n4t-evento', (ev) => {
+      if (!ev || typeof ev.nome !== 'string') return;
+      if (ev.nome === 'ideia.alterada' || ev.nome === 'ideia.brainstorming') this.prompts = null;
+      if (ev.nome.startsWith('publicado.')) this.citaveis = null;
+    });
   }
 
   /** Token sob o cursor: "/xx" no começo da linha ou depois de espaço; "@xx" depois de espaço. */
@@ -664,9 +674,10 @@ export class Paleta {
     const p = prefixo.toLowerCase();
     const areaAtual = estado.areaAtiva || '';
     if (this.citaveis === null || this.citaveisArea !== areaAtual) {
-      const [arqs, equipeApi] = await Promise.all([
+      const [arqs, equipeApi, pubs] = await Promise.all([
         listaOpcional(`/api/v1/arquivos/citaveis?area=${enc(areaAtual)}`, 'arquivos'),
         listaOpcional('/api/v1/equipe/agentes', 'agentes'),
+        listaOpcional('/api/v1/publicados', 'publicados'),
       ]);
       let equipe = equipeApi;
       if (!equipe.length) {
@@ -675,7 +686,7 @@ export class Paleta {
           .filter((f) => f && f.ativo !== false && (f.slug || f.identificador))
           .map((f) => ({ id: txt(f.slug || f.identificador).replace(/^@/, ''), nome: txt(f.nome || f.cargo) }));
       }
-      this.citaveis = { arqs, equipe };
+      this.citaveis = { arqs, equipe, pubs };
       this.citaveisArea = areaAtual;
     }
     const arqs = this.citaveis.arqs.filter((a) => a && typeof a.caminho === 'string' && a.caminho.toLowerCase().includes(p))
@@ -684,7 +695,32 @@ export class Paleta {
     const ags = this.citaveis.equipe.map((a) => a && { id: txt(a.id || a.slug).replace(/^@/, ''), nome: txt(a.nome) })
       .filter((a) => a && a.id && (a.id.toLowerCase().startsWith(p) || a.nome.toLowerCase().startsWith(p)))
       .map((a) => ({ nome: a.id, rotulo: `@${a.id}`, descricao: a.nome !== a.id ? a.nome : '', inserir: `@${a.id} ` }));
+    const pubs = (this.citaveis.pubs || [])
+      .filter((x) => x && typeof x.slug === 'string' && x.slug && (
+        !p
+        || x.slug.toLowerCase().includes(p)
+        || txt(x.titulo).toLowerCase().includes(p)
+        || txt(x.dominio_proprio).toLowerCase().includes(p)
+        || txt(x.origem_rel).toLowerCase().includes(p)
+      ))
+      .map((x) => {
+        const slug = txt(x.slug).trim();
+        const tit = txt(x.titulo, slug).trim();
+        const dom = txt(x.dominio_proprio).trim();
+        const pasta = x.origem_rel ? `${txt(x.area_id) ? `${txt(x.area_id)}/` : ''}${txt(x.origem_rel)}` : '';
+        const partes = [`Página publicada: "${tit}"`, `slug=${slug}`];
+        if (pasta) partes.push(`pasta=@${pasta}`);
+        if (dom) partes.push(`dominio=${dom}`);
+        partes.push(`link=/publicados/${enc(slug)}/abrir`);
+        return {
+          nome: `pub:${slug}`,
+          rotulo: tit !== slug ? `${tit} (${slug})` : slug,
+          descricao: dom || pasta || `/publicados/${enc(slug)}/abrir`,
+          inserir: `[${partes.join(' · ')}] `,
+        };
+      });
     return [
+      { id: 'publicados', rotulo: 'Páginas publicadas', itens: pubs.slice(0, MAX_ITENS_PALETA) },
       { id: 'arquivos', rotulo: 'Arquivos da pasta', itens: arqs.slice(0, MAX_ITENS_PALETA) },
       { id: 'colegas', rotulo: 'Agentes e colegas', itens: ags.slice(0, MAX_ITENS_PALETA) },
     ];

@@ -31,17 +31,18 @@ use crate::fiscal_regua::{
 };
 use crate::release::{
     AcaoMudarEntrega, COLS_ENTREGA, ENTREGA_ABERTA, EntradaAprovarLote, EntregaLinha, FutSubir,
-    ServicoSubida, ViaSubida, eh_inicio_da_subida, mapear_entrega, mesmo_sha, validar_produto,
-    via_de_entrega,
+    MAX_NO_LOTE, ServicoSubida, ViaSubida, eh_inicio_da_subida, mapear_entrega, mesmo_sha,
+    validar_produto, via_de_entrega,
 };
 
 pub const SLUG_FISCAL_SUBIDAS: &str = "fiscal-subidas";
+pub const SLUG_CHEFE: &str = "chefe";
 pub const AREA_FISCAL_SUBIDAS: &str = "so-infra/fiscal-subidas";
 pub const SLUG_ROTINA_FISCAL_SUBIDAS: &str = "so-fiscal-subidas";
 
 pub const COOLDOWN_COBRANCA_MS: i64 = 30 * 60_000;
 pub const RESUMO_TTL_MS: i64 = 10_000;
-pub const MAX_ENTREGAS_ACAO: usize = 8;
+pub const MAX_ENTREGAS_ACAO: usize = 32;
 pub const MAX_ACOES_PROPOSTA: usize = 6;
 pub const PREFIXO_WATCHDOG_SUBIDA: &str = "watchdog_subida:";
 pub const MAX_TENTATIVAS_WATCHDOG: i64 = 2;
@@ -63,6 +64,7 @@ pub const MAX_COOLDOWN_RAM: usize = 2_048;
 pub enum TipoAcaoFiscal {
     Voltar,
     VoltarESubirLote,
+    Aprovar,
     Retirar,
     NoAr,
 }
@@ -72,6 +74,7 @@ impl TipoAcaoFiscal {
         match self {
             Self::Voltar => "voltar",
             Self::VoltarESubirLote => "voltar_e_subir_lote",
+            Self::Aprovar => "aprovar",
             Self::Retirar => "retirar",
             Self::NoAr => "no_ar",
         }
@@ -81,10 +84,11 @@ impl TipoAcaoFiscal {
         match s {
             "voltar" => Ok(Self::Voltar),
             "voltar_e_subir_lote" => Ok(Self::VoltarESubirLote),
+            "aprovar" => Ok(Self::Aprovar),
             "retirar" => Ok(Self::Retirar),
             "no_ar" => Ok(Self::NoAr),
             _ => Err(Recusa::entrada_invalida(
-                "Tipo de ação fiscal inválido (use voltar, voltar_e_subir_lote, retirar ou no_ar).",
+                "Tipo de ação fiscal inválido (use voltar, voltar_e_subir_lote, aprovar, retirar ou no_ar).",
             )),
         }
     }
@@ -566,6 +570,19 @@ pub struct EntradaExecutarAcao {
     pub duvida_id: Option<i64>,
 }
 
+/// Entrada da higiene autônoma de fila executada pela conversa do `@fiscal-subidas`.
+/// Aceita somente `retirar`, `no_ar` e `voltar` (jamais `voltar_e_subir_lote` ou `aprovar` / deploy).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EntradaExecutarHigieneFiscal {
+    #[serde(alias = "operacao")]
+    pub tipo: TipoAcaoFiscal,
+    pub entregas: Vec<i64>,
+    #[serde(default)]
+    pub parar_conversa: Option<bool>,
+    #[serde(default)]
+    pub motivo: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultadoExecutarAcao {
     pub ok: bool,
@@ -767,6 +784,13 @@ pub fn rotulo_canonico_acao(acao: TipoAcaoFiscal, entregas: &[i64], subindo_ids:
                 format!("Subir #{primeira} pela release")
             } else {
                 format!("Subir lote ({})", entregas.len())
+            }
+        }
+        TipoAcaoFiscal::Aprovar => {
+            if entregas.len() == 1 {
+                format!("Aprovar #{primeira} para subir")
+            } else {
+                format!("Aprovar {ids_curtos} para subir")
             }
         }
         TipoAcaoFiscal::Retirar => {
@@ -1672,7 +1696,7 @@ impl ServicoFiscalSubidas {
                         let mut candidatas = Vec::new();
                         let mut vistos = HashSet::new();
                         for &id in &do_mesmo_lote {
-                            if vistos.insert(id) && candidatas.len() < MAX_ENTREGAS_ACAO {
+                            if vistos.insert(id) && candidatas.len() < MAX_NO_LOTE {
                                 candidatas.push(id);
                             }
                         }
@@ -1680,7 +1704,7 @@ impl ServicoFiscalSubidas {
                             prontas_release_por_prod.get(&format!("{}::{}", e.email, e.produto))
                         {
                             for &id in prontas_prod {
-                                if vistos.insert(id) && candidatas.len() < MAX_ENTREGAS_ACAO {
+                                if vistos.insert(id) && candidatas.len() < MAX_NO_LOTE {
                                     candidatas.push(id);
                                 }
                             }
@@ -1924,12 +1948,7 @@ impl ServicoFiscalSubidas {
             let oportunidade = eh_oportunidade_de_lote(&base);
             let mut acoes_prontas = Vec::new();
             if oportunidade && !g.tem_ocupado && g.release_ids.len() >= 2 {
-                let lote_ids: Vec<i64> = g
-                    .release_ids
-                    .iter()
-                    .copied()
-                    .take(MAX_ENTREGAS_ACAO)
-                    .collect();
+                let lote_ids: Vec<i64> = g.release_ids.iter().copied().take(MAX_NO_LOTE).collect();
                 acoes_prontas.push(AcaoFiscalPronta {
                     rotulo: format!("Subir lote ({})", lote_ids.len()),
                     acao: TipoAcaoFiscal::VoltarESubirLote,
@@ -2707,8 +2726,20 @@ impl ServicoFiscalSubidas {
         })
     }
 
+    async fn subida_release_pessoa(&self, email: &str) -> Result<bool, Recusa> {
+        let row: Option<i64> =
+            sqlx::query_scalar("SELECT subida_release FROM pessoas WHERE email = ? LIMIT 1")
+                .bind(email)
+                .fetch_optional(self.subida.db())
+                .await
+                .map_err(|e| {
+                    Recusa::erro_interno(format!("erro ao consultar preferência de subida: {e}"))
+                })?;
+        Ok(row.map(|v| v != 0).unwrap_or(true))
+    }
+
     /// Cria dúvida estruturada `modo: 'fiscal-acao'` com rótulos canônicos gerados no servidor.
-    /// Restrito à conversa do funcionário `@fiscal-subidas`.
+    /// Restrito à conversa dos funcionários `@fiscal-subidas` ou `@chefe`.
     pub async fn propor_acao(
         &self,
         p: &PessoaAgenda,
@@ -2724,17 +2755,28 @@ impl ServicoFiscalSubidas {
         if conv.email != p.email {
             return Err(Recusa::proibido("Essa conversa pertence a outra pessoa."));
         }
-        let func_fiscal_id: Option<i64> =
-            sqlx::query_scalar("SELECT id FROM funcionarios WHERE slug = ? LIMIT 1")
-                .bind(SLUG_FISCAL_SUBIDAS)
-                .fetch_optional(db)
-                .await
-                .map_err(|e| {
-                    Recusa::erro_interno(format!("erro ao consultar @fiscal-subidas: {e}"))
-                })?;
-        if func_fiscal_id.is_none() || conv.funcionario_id != func_fiscal_id {
+        let autorizada = match conv.funcionario_id {
+            Some(fid) => {
+                let slug: Option<String> =
+                    sqlx::query_scalar("SELECT slug FROM funcionarios WHERE id = ? LIMIT 1")
+                        .bind(fid)
+                        .fetch_optional(db)
+                        .await
+                        .map_err(|e| {
+                            Recusa::erro_interno(format!(
+                                "erro ao consultar funcionário da conversa: {e}"
+                            ))
+                        })?;
+                matches!(
+                    slug.as_deref(),
+                    Some(SLUG_FISCAL_SUBIDAS) | Some(SLUG_CHEFE)
+                )
+            }
+            None => false,
+        };
+        if !autorizada {
             return Err(Recusa::proibido(
-                "A ação \"propor_acao\" só pode ser chamada pela conversa do funcionário @fiscal-subidas.",
+                "A ação \"propor_acao\" só pode ser chamada pela conversa do funcionário @fiscal-subidas ou @chefe.",
             ));
         }
 
@@ -2782,6 +2824,7 @@ impl ServicoFiscalSubidas {
             ent_por_id.insert(id, e);
         }
 
+        let mut subida_release_cache: Option<bool> = None;
         let mut acoes_canonicas = Vec::with_capacity(d.acoes.len());
         for ac in &d.acoes {
             let mut grupo = Vec::with_capacity(ac.entregas.len());
@@ -2799,13 +2842,21 @@ impl ServicoFiscalSubidas {
             }
 
             if ac.acao == TipoAcaoFiscal::Voltar {
-                if let Some(ns) = grupo.iter().find(|e| e.estado != "subindo") {
+                if let Some(ns) = grupo
+                    .iter()
+                    .find(|e| !matches!(e.estado.as_str(), "subindo" | "aprovada"))
+                {
                     return Err(Recusa::conflito(format!(
-                        "Ação \"voltar\": entrega #{} está \"{}\", não \"subindo\".",
+                        "Ação \"voltar\": entrega #{} está \"{}\", não \"subindo\" nem \"aprovada\".",
                         ns.id, ns.estado
                     )));
                 }
             } else if ac.acao == TipoAcaoFiscal::VoltarESubirLote {
+                if ac.entregas.len() > MAX_NO_LOTE {
+                    return Err(Recusa::entrada_invalida(format!(
+                        "Ação \"voltar_e_subir_lote\" aceita de 1 a {MAX_NO_LOTE} entregas por lote."
+                    )));
+                }
                 let prod = &grupo[0].produto;
                 if grupo.iter().any(|e| &e.produto != prod) {
                     return Err(Recusa::entrada_invalida(
@@ -2824,23 +2875,73 @@ impl ServicoFiscalSubidas {
                         dn.id
                     )));
                 }
-                if let Some(inv) = grupo
-                    .iter()
-                    .find(|e| !matches!(e.estado.as_str(), "subindo" | "pronta" | "falhou"))
-                {
+                if let Some(inv) = grupo.iter().find(|e| {
+                    !matches!(
+                        e.estado.as_str(),
+                        "subindo" | "aprovada" | "pronta" | "falhou"
+                    )
+                }) {
                     return Err(Recusa::conflito(format!(
                         "Entrega #{} está \"{}\" e não pode entrar em voltar_e_subir_lote.",
                         inv.id, inv.estado
                     )));
                 }
+            } else if ac.acao == TipoAcaoFiscal::Aprovar {
+                if let Some(inv) = grupo
+                    .iter()
+                    .find(|e| !matches!(e.estado.as_str(), "pronta" | "falhou"))
+                {
+                    return Err(Recusa::conflito(format!(
+                        "Ação \"aprovar\": entrega #{} está \"{}\", não \"pronta\" nem \"falhou\".",
+                        inv.id, inv.estado
+                    )));
+                }
+                let mut prods = HashSet::new();
+                for e in &grupo {
+                    if !prods.insert(e.produto.as_str()) {
+                        return Err(Recusa::entrada_invalida(format!(
+                            "Ação \"aprovar\": produto \"{}\" repetido (use no máximo uma entrega por produto; para juntar entregas release do mesmo produto em lote, use \"voltar_e_subir_lote\").",
+                            e.produto
+                        )));
+                    }
+                }
+                let subida_release = match subida_release_cache {
+                    Some(v) => v,
+                    None => {
+                        let v = self.subida_release_pessoa(&p.email).await?;
+                        subida_release_cache = Some(v);
+                        v
+                    }
+                };
+                for e in &grupo {
+                    if via_de_entrega(subida_release, &e.sobe, &e.migracao) == ViaSubida::Dona {
+                        let tem_sessao = self
+                            .carregar_conv_por_id(e.conversa_id)
+                            .await?
+                            .filter(|c| c.email == p.email)
+                            .and_then(|c| c.sessao)
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if !tem_sessao {
+                            return Err(Recusa::conflito(format!(
+                                "Ação \"aprovar\": a conversa da entrega #{} não está mais ao alcance.",
+                                e.id
+                            )));
+                        }
+                    }
+                }
             }
 
+            let ocupando_ids: Vec<i64> = grupo
+                .iter()
+                .filter(|e| matches!(e.estado.as_str(), "subindo" | "aprovada"))
+                .map(|e| e.id)
+                .collect();
             let subindo_ids: Vec<i64> = grupo
                 .iter()
                 .filter(|e| e.estado == "subindo")
                 .map(|e| e.id)
                 .collect();
-            let rotulo = rotulo_canonico_acao(ac.acao, &ac.entregas, &subindo_ids);
+            let rotulo = rotulo_canonico_acao(ac.acao, &ac.entregas, &ocupando_ids);
             let parar_conversa = match ac.parar_conversa {
                 Some(v) => Some(v),
                 None if ac.acao == TipoAcaoFiscal::VoltarESubirLote && !subindo_ids.is_empty() => {
@@ -3222,16 +3323,25 @@ impl ServicoFiscalSubidas {
         }
 
         // Valida pré-condições antes de qualquer mutação
+        let mut subida_release_exec = true;
         match d.acao {
             TipoAcaoFiscal::Voltar => {
-                if let Some(inv) = ordenadas.iter().find(|e| e.estado != "subindo") {
+                if let Some(inv) = ordenadas
+                    .iter()
+                    .find(|e| !matches!(e.estado.as_str(), "subindo" | "aprovada"))
+                {
                     return Err(Recusa::conflito(format!(
-                        "Entrega #{} está \"{}\" (só entregas em subindo podem voltar pra fila).",
+                        "Entrega #{} está \"{}\" (só entregas em subindo ou aprovada podem voltar pra fila).",
                         inv.id, inv.estado
                     )));
                 }
             }
             TipoAcaoFiscal::VoltarESubirLote => {
+                if ordenadas.len() > MAX_NO_LOTE {
+                    return Err(Recusa::entrada_invalida(format!(
+                        "Subida combinada aceita de 1 a {MAX_NO_LOTE} entregas por lote."
+                    )));
+                }
                 let produto = &ordenadas[0].produto;
                 if ordenadas.iter().any(|e| &e.produto != produto) {
                     return Err(Recusa::entrada_invalida(
@@ -3250,10 +3360,12 @@ impl ServicoFiscalSubidas {
                         dn.id, dn.branch
                     )));
                 }
-                if let Some(inv) = ordenadas
-                    .iter()
-                    .find(|e| !matches!(e.estado.as_str(), "subindo" | "pronta" | "falhou"))
-                {
+                if let Some(inv) = ordenadas.iter().find(|e| {
+                    !matches!(
+                        e.estado.as_str(),
+                        "subindo" | "aprovada" | "pronta" | "falhou"
+                    )
+                }) {
                     return Err(Recusa::conflito(format!(
                         "Entrega #{} está \"{}\" e não pode entrar no lote.",
                         inv.id, inv.estado
@@ -3274,6 +3386,62 @@ impl ServicoFiscalSubidas {
                         return Err(Recusa::conflito(format!(
                             "Já tem outra subida de {produto} em andamento (#{oid}, {obr})."
                         )));
+                    }
+                }
+            }
+            TipoAcaoFiscal::Aprovar => {
+                if let Some(inv) = ordenadas
+                    .iter()
+                    .find(|e| !matches!(e.estado.as_str(), "pronta" | "falhou"))
+                {
+                    return Err(Recusa::conflito(format!(
+                        "Entrega #{} está \"{}\" (só entregas em pronta ou falhou podem ser aprovadas).",
+                        inv.id, inv.estado
+                    )));
+                }
+                let mut prods = HashSet::new();
+                for e in &ordenadas {
+                    if !prods.insert(e.produto.as_str()) {
+                        return Err(Recusa::entrada_invalida(format!(
+                            "Ação \"aprovar\": produto \"{}\" repetido (use no máximo uma entrega por produto; para juntar entregas release do mesmo produto em lote, use \"voltar_e_subir_lote\").",
+                            e.produto
+                        )));
+                    }
+                }
+                subida_release_exec = self.subida_release_pessoa(&p.email).await?;
+                for e in &ordenadas {
+                    let ocup = sqlx::query(
+                        "SELECT id, branch FROM entregas \
+                         WHERE produto = ? AND estado IN ('aprovada', 'subindo') LIMIT 1",
+                    )
+                    .bind(&e.produto)
+                    .fetch_optional(db)
+                    .await
+                    .map_err(|err| {
+                        Recusa::erro_interno(format!("erro ao checar ocupante: {err}"))
+                    })?;
+                    if let Some(r) = ocup {
+                        let oid: i64 = r.try_get("id").unwrap_or(0);
+                        let obr: String = r.try_get("branch").unwrap_or_default();
+                        return Err(Recusa::conflito(format!(
+                            "Já tem uma subida de {} em andamento (#{oid}, {obr}).",
+                            e.produto
+                        )));
+                    }
+                    if via_de_entrega(subida_release_exec, &e.sobe, &e.migracao) == ViaSubida::Dona
+                    {
+                        let tem_sessao = self
+                            .carregar_conv_por_id(e.conversa_id)
+                            .await?
+                            .filter(|c| c.email == p.email)
+                            .and_then(|c| c.sessao)
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if !tem_sessao {
+                            return Err(Recusa::conflito(format!(
+                                "A conversa da entrega #{} não está mais ao alcance. Dispense a entrega.",
+                                e.id
+                            )));
+                        }
                     }
                 }
             }
@@ -3309,21 +3477,31 @@ impl ServicoFiscalSubidas {
         };
 
         let mut lote_id = None;
+        let mut lotes_criados = Vec::new();
         let mut disparado = false;
 
         match d.acao {
             TipoAcaoFiscal::Voltar => {
                 for e in &ordenadas {
-                    self.subida
-                        .mudar_entrega(p, e.id, AcaoMudarEntrega::Voltar, agora_ms)
-                        .await?;
+                    let acao_m = if e.estado == "aprovada" {
+                        AcaoMudarEntrega::Desfazer
+                    } else {
+                        AcaoMudarEntrega::Voltar
+                    };
+                    self.subida.mudar_entrega(p, e.id, acao_m, agora_ms).await?;
                 }
             }
             TipoAcaoFiscal::VoltarESubirLote => {
-                for e in &subindo_originais {
-                    self.subida
-                        .mudar_entrega(p, e.id, AcaoMudarEntrega::Voltar, agora_ms)
-                        .await?;
+                for e in &ordenadas {
+                    if e.estado == "subindo" {
+                        self.subida
+                            .mudar_entrega(p, e.id, AcaoMudarEntrega::Voltar, agora_ms)
+                            .await?;
+                    } else if e.estado == "aprovada" {
+                        self.subida
+                            .mudar_entrega(p, e.id, AcaoMudarEntrega::Desfazer, agora_ms)
+                            .await?;
+                    }
                 }
                 let lid = self
                     .subida
@@ -3338,6 +3516,35 @@ impl ServicoFiscalSubidas {
                     .await?;
                 lote_id = Some(lid);
                 disparado = self.host.disparar_lote(p, lid).await?;
+            }
+            TipoAcaoFiscal::Aprovar => {
+                for e in &ordenadas {
+                    if via_de_entrega(subida_release_exec, &e.sobe, &e.migracao)
+                        == ViaSubida::Release
+                    {
+                        let lid = self
+                            .subida
+                            .aprovar_lote(
+                                p,
+                                &EntradaAprovarLote {
+                                    entregas: vec![e.id],
+                                    auto: false,
+                                },
+                                agora_ms,
+                            )
+                            .await?;
+                        let disp = self.host.disparar_lote(p, lid).await?;
+                        lotes_criados.push(lid);
+                        disparado = disparado || disp;
+                    } else {
+                        self.subida
+                            .aprovar_entrega(p, e.id, false, agora_ms)
+                            .await?;
+                    }
+                }
+                if lotes_criados.len() == 1 {
+                    lote_id = Some(lotes_criados[0]);
+                }
             }
             TipoAcaoFiscal::Retirar => {
                 for e in &ordenadas {
@@ -3396,6 +3603,31 @@ impl ServicoFiscalSubidas {
                     " (aguardando disparo)"
                 }
             ),
+            TipoAcaoFiscal::Aprovar => {
+                if ordenadas.len() == 1 {
+                    if let Some(lid) = lote_id {
+                        format!(
+                            "Entrega {ids_fmt} aprovada no lote #{lid}{}.",
+                            if disparado {
+                                " e disparada na release"
+                            } else {
+                                " (aguardando disparo)"
+                            }
+                        )
+                    } else {
+                        format!("Entrega {ids_fmt} aprovada pela conversa dona (aguardando envio).")
+                    }
+                } else if lotes_criados.is_empty() {
+                    format!("Entregas {ids_fmt} aprovadas pela conversa dona.")
+                } else {
+                    let ls = lotes_criados
+                        .iter()
+                        .map(|l| format!("#{l}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("Entregas {ids_fmt} aprovadas (lotes: {ls}).")
+                }
+            }
             TipoAcaoFiscal::Retirar => format!("Entregas {ids_fmt} retiradas da fila."),
             TipoAcaoFiscal::NoAr => format!("Entregas {ids_fmt} marcadas como no ar."),
         };
@@ -3451,6 +3683,302 @@ impl ServicoFiscalSubidas {
             disparado,
             conversas_paradas,
             duvida_id: d.duvida_id,
+            duvida_fechada,
+            resumo,
+        })
+    }
+
+    /// Executa higiene de fila sem deploy diretamente pela conversa do `@fiscal-subidas`.
+    ///
+    /// Fronteira de segurança:
+    /// - Restrito à conversa do funcionário `@fiscal-subidas` do mesmo dono (`403` fora dela);
+    /// - Permite exclusivamente `retirar`, `no_ar` e `voltar` — recusa `voltar_e_subir_lote` e
+    ///   `aprovar` (`403`) porque aprovar/disparar deploy continua exigindo aprovação da pessoa;
+    /// - Em entregas em `subindo`, para/confirma parada a conversa executora em modo fail-closed
+    ///   (`503`) antes de mutar qualquer linha;
+    /// - Fecha automaticamente dúvidas `fiscal-acao` abertas cujas entregas tenham sido todas
+    ///   encerradas por esta higiene.
+    pub async fn executar_higiene_fiscal(
+        &self,
+        p: &PessoaAgenda,
+        conversa_id: i64,
+        d: &EntradaExecutarHigieneFiscal,
+        agora_ms: i64,
+    ) -> Result<ResultadoExecutarAcao, Recusa> {
+        let db = self.subida.db();
+        let conv = self
+            .carregar_conv_por_id(conversa_id)
+            .await?
+            .ok_or_else(|| Recusa::nao_encontrado("Conversa não encontrada."))?;
+        if conv.email != p.email {
+            return Err(Recusa::proibido("Essa conversa pertence a outra pessoa."));
+        }
+        let func_fiscal_id: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM funcionarios WHERE slug = ? LIMIT 1")
+                .bind(SLUG_FISCAL_SUBIDAS)
+                .fetch_optional(db)
+                .await
+                .map_err(|e| {
+                    Recusa::erro_interno(format!("erro ao consultar @fiscal-subidas: {e}"))
+                })?;
+        if func_fiscal_id.is_none() || conv.funcionario_id != func_fiscal_id {
+            return Err(Recusa::proibido(
+                "A ação \"executar\" só pode ser chamada pela conversa do funcionário @fiscal-subidas.",
+            ));
+        }
+
+        if matches!(
+            d.tipo,
+            TipoAcaoFiscal::VoltarESubirLote | TipoAcaoFiscal::Aprovar
+        ) {
+            return Err(Recusa::proibido(format!(
+                "A ação \"{}\" dispara deploy e exige aprovação da pessoa via \"propor_acao\" (nunca autônoma).",
+                d.tipo.as_str()
+            )));
+        }
+        if d.entregas.is_empty() || d.entregas.len() > MAX_ENTREGAS_ACAO {
+            return Err(Recusa::entrada_invalida(format!(
+                "Informe entre 1 e {MAX_ENTREGAS_ACAO} entregas."
+            )));
+        }
+        let mut vistos = HashSet::new();
+        for &id in &d.entregas {
+            if id <= 0 {
+                return Err(Recusa::entrada_invalida("ID de entrega inválido."));
+            }
+            if !vistos.insert(id) {
+                return Err(Recusa::entrada_invalida("A mesma entrega veio duas vezes."));
+            }
+        }
+
+        let mut ordenadas = Vec::with_capacity(d.entregas.len());
+        for &id in &d.entregas {
+            ordenadas.push(self.subida.uma_entrega(&p.email, id).await?);
+        }
+
+        match d.tipo {
+            TipoAcaoFiscal::Voltar => {
+                if let Some(inv) = ordenadas
+                    .iter()
+                    .find(|e| !matches!(e.estado.as_str(), "subindo" | "aprovada"))
+                {
+                    return Err(Recusa::conflito(format!(
+                        "Entrega #{} está \"{}\" (só entregas em subindo ou aprovada podem voltar pra fila).",
+                        inv.id, inv.estado
+                    )));
+                }
+            }
+            TipoAcaoFiscal::Retirar | TipoAcaoFiscal::NoAr => {
+                if let Some(inv) = ordenadas
+                    .iter()
+                    .find(|e| !ENTREGA_ABERTA.contains(&e.estado.as_str()))
+                {
+                    return Err(Recusa::conflito(format!(
+                        "Entrega #{} já está encerrada ({}).",
+                        inv.id, inv.estado
+                    )));
+                }
+            }
+            TipoAcaoFiscal::VoltarESubirLote | TipoAcaoFiscal::Aprovar => unreachable!(),
+        }
+
+        let subindo_originais: Vec<&EntregaLinha> =
+            ordenadas.iter().filter(|e| e.estado == "subindo").collect();
+        let deve_parar = !subindo_originais.is_empty()
+            && (d.parar_conversa == Some(true)
+                || (d.parar_conversa != Some(false)
+                    && matches!(d.tipo, TipoAcaoFiscal::Voltar | TipoAcaoFiscal::Retirar)));
+
+        let conversas_paradas = if deve_parar {
+            self.parar_conversas_das_subindo(
+                p,
+                &subindo_originais,
+                &format!(
+                    "Higiene autônoma ({}) pelo @fiscal-subidas (#{conversa_id}).",
+                    d.tipo.as_str()
+                ),
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+
+        match d.tipo {
+            TipoAcaoFiscal::Voltar => {
+                for e in &ordenadas {
+                    let acao_m = if e.estado == "aprovada" {
+                        AcaoMudarEntrega::Desfazer
+                    } else {
+                        AcaoMudarEntrega::Voltar
+                    };
+                    self.subida
+                        .mudar_entrega_higiene_fiscal(p, e.id, acao_m, agora_ms)
+                        .await?;
+                }
+            }
+            TipoAcaoFiscal::Retirar => {
+                for e in &ordenadas {
+                    if e.estado == "subindo" {
+                        self.subida
+                            .mudar_entrega_higiene_fiscal(
+                                p,
+                                e.id,
+                                AcaoMudarEntrega::Voltar,
+                                agora_ms,
+                            )
+                            .await?;
+                    } else if e.estado == "aprovada" {
+                        self.subida
+                            .mudar_entrega_higiene_fiscal(
+                                p,
+                                e.id,
+                                AcaoMudarEntrega::Desfazer,
+                                agora_ms,
+                            )
+                            .await?;
+                    }
+                    self.subida
+                        .mudar_entrega_higiene_fiscal(
+                            p,
+                            e.id,
+                            AcaoMudarEntrega::Dispensar,
+                            agora_ms,
+                        )
+                        .await?;
+                }
+            }
+            TipoAcaoFiscal::NoAr => {
+                for e in &ordenadas {
+                    self.subida
+                        .mudar_entrega_higiene_fiscal(p, e.id, AcaoMudarEntrega::NoAr, agora_ms)
+                        .await?;
+                }
+            }
+            TipoAcaoFiscal::VoltarESubirLote | TipoAcaoFiscal::Aprovar => unreachable!(),
+        }
+
+        limpar_estados_watchdog_subidas(db, &d.entregas).await?;
+        self.invalidar_resumo(&p.email);
+
+        let ids_fmt = d
+            .entregas
+            .iter()
+            .map(|id| format!("#{id}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let resumo = match d.tipo {
+            TipoAcaoFiscal::Voltar => {
+                let cp = if conversas_paradas.is_empty() {
+                    String::new()
+                } else {
+                    let s = conversas_paradas
+                        .iter()
+                        .map(|c| format!("#{c}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(" Conversa(s) parada(s): {s}.")
+                };
+                format!("Entregas {ids_fmt} voltaram pra fila.{cp}")
+            }
+            TipoAcaoFiscal::Retirar => format!("Entregas {ids_fmt} retiradas da fila."),
+            TipoAcaoFiscal::NoAr => format!("Entregas {ids_fmt} marcadas como no ar."),
+            TipoAcaoFiscal::VoltarESubirLote | TipoAcaoFiscal::Aprovar => unreachable!(),
+        };
+
+        // Fecha dúvidas `fiscal-acao` abertas cujas entregas tocadas já foram todas encerradas.
+        let mut duvida_fechada = false;
+        if matches!(d.tipo, TipoAcaoFiscal::Retirar | TipoAcaoFiscal::NoAr) {
+            let abertas = sqlx::query(
+                "SELECT id, dados FROM duvidas \
+                 WHERE email = ? AND estado = 'aberta' AND modo = 'fiscal-acao' AND origem = ?",
+            )
+            .bind(&p.email)
+            .bind(SLUG_ROTINA_FISCAL_SUBIDAS)
+            .fetch_all(db)
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("erro ao varrer dúvidas fiscais: {e}")))?;
+
+            let tocadas: HashSet<i64> = d.entregas.iter().copied().collect();
+            for row in abertas {
+                let did: i64 = row.try_get("id").unwrap_or(0);
+                let dados_json: String = row.try_get("dados").unwrap_or_default();
+                let Some(acoes) = parse_acoes_duvida("fiscal-acao", &dados_json) else {
+                    continue;
+                };
+                let mut ids_duv = HashSet::new();
+                for ac in &acoes {
+                    for &eid in &ac.entregas {
+                        ids_duv.insert(eid);
+                    }
+                }
+                if ids_duv.is_empty() || !ids_duv.iter().any(|id| tocadas.contains(id)) {
+                    continue;
+                }
+                let mut todas_encerradas = true;
+                for &eid in &ids_duv {
+                    if let Ok(ent) = self.subida.uma_entrega(&p.email, eid).await
+                        && ENTREGA_ABERTA.contains(&ent.estado.as_str())
+                    {
+                        todas_encerradas = false;
+                        break;
+                    }
+                }
+                if todas_encerradas {
+                    let resp_txt = format!(
+                        "Higiene executada pelo @fiscal-subidas: {} ({ids_fmt})",
+                        d.tipo.as_str()
+                    );
+                    let upd = sqlx::query(
+                        "UPDATE duvidas SET estado = 'entregue', resposta = ?, resposta_via = ?, \
+                         resultado = ?, respondida_em = COALESCE(respondida_em, ?), entregue_em = ?, \
+                         mandando_em = NULL \
+                         WHERE id = ? AND email = ? AND estado = 'aberta'",
+                    )
+                    .bind(&resp_txt)
+                    .bind(p.via_efetiva())
+                    .bind(&resumo)
+                    .bind(agora_ms)
+                    .bind(agora_ms)
+                    .bind(did)
+                    .bind(&p.email)
+                    .execute(db)
+                    .await
+                    .map_err(|e| {
+                        Recusa::erro_interno(format!("erro ao fechar dúvida fiscal obsoleta: {e}"))
+                    })?;
+                    if upd.rows_affected() == 1 {
+                        duvida_fechada = true;
+                    }
+                }
+            }
+        }
+
+        let ids_csv: Vec<String> = d.entregas.iter().map(i64::to_string).collect();
+        let motivo_limpo = d
+            .motivo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" · {}", corta_utf8(s, 240)))
+            .unwrap_or_default();
+        self.anotar(
+            &p.email,
+            p.via_efetiva(),
+            "fiscal-higiene",
+            &format!("{}:{}", d.tipo.as_str(), ids_csv.join(",")),
+            &format!("{resumo} · conversa #{conversa_id}{motivo_limpo}"),
+            agora_ms,
+        )
+        .await?;
+
+        Ok(ResultadoExecutarAcao {
+            ok: true,
+            acao: d.tipo,
+            entregas: d.entregas.clone(),
+            lote: None,
+            disparado: false,
+            conversas_paradas,
+            duvida_id: None,
             duvida_fechada,
             resumo,
         })

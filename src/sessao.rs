@@ -913,6 +913,20 @@ enum ClassificacaoErroRpcAcp {
     },
 }
 
+/// Reconhece erro JSON-RPC de sessão externa ACP inexistente ou ilegível (ex.: Antigravity
+/// `-32603: Failed to read session <uuid>; retry, or load it with session/load` após troca de
+/// perfil com HOME isolado).
+fn erro_sessao_acp_perdida(e: &ErroTurnoRpc) -> bool {
+    if e.codigo == acp::ErroRpc::CONEXAO_ENCERRADA || e.codigo == acp::ErroRpc::LOGIN_EXIGIDO {
+        return false;
+    }
+    let m = e.mensagem.to_ascii_lowercase();
+    m.contains("failed to read session")
+        || m.contains("session not found")
+        || m.contains("unknown session")
+        || m.contains("no conversation found")
+}
+
 /// Classificação fechada de erro JSON-RPC em agentes `acp_v1` (ex.: OpenCode V2
 /// com piloto Google AI Ultra: reauth de 7 dias `invalid_grant`, `invalid_dpop_proof`
 /// e esgotamento da franquia mensal devolvido em HTTP 402).
@@ -6131,34 +6145,57 @@ impl Sessao {
             Err(e) => Err(e),
             Ok(()) => match credenciais_e_pontes(&self.m, &self.d).await {
                 Err(e) => Err(e),
-                Ok(()) => match subir_agente(&self.m, &self.d, false).await {
-                    Err(e) => Err(e),
-                    Ok((mut ag, sa, ultimo_ev)) => {
-                        match fixar_modo_modelo_e_esforco_na_partida(
-                            &mut ag,
-                            &sa,
-                            self.d.modo.classe,
-                            Some(&self.d.modo.id),
-                            self.d.modelo.as_deref(),
-                            self.d.esforco.as_deref(),
-                        )
-                        .await
+                Ok(()) => {
+                    let pedir_nova = self
+                        .d
+                        .sessao_acp
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty);
+                    let res_subir = match subir_agente(&self.m, &self.d, pedir_nova).await {
+                        Ok((ag, sa, ultimo_ev)) => Ok((ag, sa, ultimo_ev, pedir_nova)),
+                        Err(e)
+                            if !pedir_nova
+                                && e.codigo == contrato::AGENTE_FALHOU_AO_INICIAR.codigo =>
                         {
-                            Ok(_) => {
-                                aguardar_mcp_antigravity_se_preciso(&self.d).await;
-                                Ok((ag, ultimo_ev))
-                            }
-                            Err(e) => {
-                                ag.encerrar_definitivo(&self.m.pastas, &self.d.sessao).await;
-                                Err(e)
+                            subir_agente(&self.m, &self.d, true)
+                                .await
+                                .map(|(ag, sa, ultimo_ev)| (ag, sa, ultimo_ev, true))
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match res_subir {
+                        Err(e) => Err(e),
+                        Ok((mut ag, sa, ultimo_ev, renovada)) => {
+                            match fixar_modo_modelo_e_esforco_na_partida(
+                                &mut ag,
+                                &sa,
+                                self.d.modo.classe,
+                                Some(&self.d.modo.id),
+                                self.d.modelo.as_deref(),
+                                self.d.esforco.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    aguardar_mcp_antigravity_se_preciso(&self.d).await;
+                                    Ok((ag, ultimo_ev, renovada.then(|| sa.id.clone())))
+                                }
+                                Err(e) => {
+                                    ag.encerrar_definitivo(&self.m.pastas, &self.d.sessao).await;
+                                    Err(e)
+                                }
                             }
                         }
                     }
-                },
+                }
             },
         };
         match r {
-            Ok((ag, ultimo_ev)) => {
+            Ok((ag, ultimo_ev, novo_sessao_acp)) => {
+                if let Some(sid_novo) = novo_sessao_acp.filter(|s| !s.is_empty()) {
+                    self.d.sessao_acp = Some(sid_novo);
+                }
                 self.d.pid = Some(ag.pid);
                 let (hns, hpid) = ag.host_info();
                 self.d.host_ns = hns;
@@ -6268,7 +6305,7 @@ impl Sessao {
             self.d.modo = novo.clone();
             self.d.modo_antes_do_sempre = None;
             match self.subir_no_modo_da_sessao().await {
-                Ok((ag, ultimo_ev)) => {
+                Ok((ag, ultimo_ev, _renovada)) => {
                     self.d.pid = Some(ag.pid);
                     let (hns, hpid) = ag.host_info();
                     self.d.host_ns = hns;
@@ -6550,15 +6587,28 @@ impl Sessao {
 
         let perfil_anterior = self.d.perfil.clone();
         let tipo_anterior = self.d.tipo_perfil.clone();
+        let sessao_acp_anterior = self.d.sessao_acp.clone();
         let tipo_novo = tipo_nome(p.tipo).to_owned();
+        // Antigravity aceita `session/resume` de UUID de outro perfil silenciosamente e depois
+        // quebra no primeiro `session/prompt` com `-32603: Failed to read session <uuid>`.
+        // Quando troca para perfil diferente, zera `sessao_acp` para abrir sessão ACP limpa no
+        // perfil destino (e permite `nova_sessao_acp: true` explícito para qualquer agente).
+        let forcar_nova_acp = novo_nome != perfil_anterior
+            && (self.d.agente == "antigravity"
+                || d.get("nova_sessao_acp").and_then(Value::as_bool) == Some(true));
 
         self.d.perfil = novo_nome.to_owned();
         self.d.tipo_perfil = tipo_novo.clone();
+        if forcar_nova_acp {
+            self.d.sessao_acp = None;
+        }
+        let mut sessao_acp_renovada = forcar_nova_acp;
 
         if estava_vivo {
             self.derrubar_agente().await;
             match self.subir_no_modo_da_sessao().await {
-                Ok((ag, ultimo_ev)) => {
+                Ok((ag, ultimo_ev, renovada)) => {
+                    sessao_acp_renovada = sessao_acp_renovada || renovada;
                     self.d.pid = Some(ag.pid);
                     let (hns, hpid) = ag.host_info();
                     self.d.host_ns = hns;
@@ -6583,6 +6633,7 @@ impl Sessao {
                     // processo, e o estado novo vai para o disco e o servidor.
                     self.d.perfil = perfil_anterior.clone();
                     self.d.tipo_perfil = tipo_anterior;
+                    self.d.sessao_acp = sessao_acp_anterior;
                     self.d.pid = None;
                     self.d.host_ns = None;
                     self.d.pid_anfitriao = None;
@@ -6619,6 +6670,7 @@ impl Sessao {
             "perfil_novo": self.d.perfil,
             "tipo_novo": tipo_novo,
             "reiniciou_processo": estava_vivo,
+            "sessao_acp_renovada": sessao_acp_renovada,
         });
         let mut evs = vec![self.ev("sessao.perfil_trocado", res.clone())];
         // EP12-07 / C12-13.4 (1): troca bem-sucedida com agente vivo retira
@@ -6638,11 +6690,26 @@ impl Sessao {
         Ok(res)
     }
 
-    /// Sobe o agente reabrindo a sessão dele (sem perder o histórico) e põe de
-    /// novo o modo, o modelo e o esforço da sessão. Falhou no meio: a árvore
-    /// do processo que chegou a subir é encerrada.
-    async fn subir_no_modo_da_sessao(&self) -> Result<(AgenteVivo, u64), Erro> {
-        let (mut ag, sa, ultimo_ev) = subir_agente(&self.m, &self.d, false).await?;
+    /// Sobe o agente reabrindo a sessão dele (ou criando uma sessão ACP nova se `sessao_acp`
+    /// estiver vazio ou não existir no perfil destino, ex.: troca de perfil com HOME isolado)
+    /// e põe de novo o modo, o modelo e o esforço da sessão. Falhou no meio: a árvore do processo
+    /// que chegou a subir é encerrada.
+    async fn subir_no_modo_da_sessao(&mut self) -> Result<(AgenteVivo, u64, bool), Erro> {
+        let pedir_nova = self
+            .d
+            .sessao_acp
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty);
+        let (mut ag, sa, ultimo_ev, renovada) = match subir_agente(&self.m, &self.d, pedir_nova).await
+        {
+            Ok((ag, sa, ultimo_ev)) => (ag, sa, ultimo_ev, pedir_nova),
+            Err(e) if !pedir_nova && e.codigo == contrato::AGENTE_FALHOU_AO_INICIAR.codigo => {
+                let (ag, sa, ultimo_ev) = subir_agente(&self.m, &self.d, true).await?;
+                (ag, sa, ultimo_ev, true)
+            }
+            Err(e) => return Err(e),
+        };
         match fixar_modo_modelo_e_esforco_na_partida(
             &mut ag,
             &sa,
@@ -6654,8 +6721,11 @@ impl Sessao {
         .await
         {
             Ok(_) => {
+                if (renovada || self.d.sessao_acp.is_none()) && !sa.id.is_empty() {
+                    self.d.sessao_acp = Some(sa.id.clone());
+                }
                 aguardar_mcp_antigravity_se_preciso(&self.d).await;
-                Ok((ag, ultimo_ev))
+                Ok((ag, ultimo_ev, renovada))
             }
             Err(e) => {
                 ag.encerrar_definitivo(&self.m.pastas, &self.d.sessao).await;
@@ -9527,11 +9597,14 @@ impl Sessao {
         }
         let mut evs = Vec::new();
         let mut motivo_parada_acp: Option<&'static str> = None;
+        let mut sessao_acp_perdida = false;
         if !t2.cancelado {
             if let Err(e) = &r {
                 if let Some(classif) = classificar_erro_rpc_acp(e) {
                     motivo_parada_acp =
                         Some(self.emitir_classificacao_rpc_acp(&t2.id, classif, &mut evs));
+                } else if erro_sessao_acp_perdida(e) {
+                    sessao_acp_perdida = true;
                 }
                 let texto_aviso = self
                     .m
@@ -9593,7 +9666,16 @@ impl Sessao {
                 json!({"situacao": "cancelado", "turno": t2.id, "itens_na_fila": n}),
             ));
         }
-        if self.modo_incerto {
+        if sessao_acp_perdida {
+            // Sessão ACP externa não existe no perfil atual (ex.: Antigravity -32603 Failed to read
+            // session): zera `sessao_acp` e derruba o processo para que o próximo turno acorde numa
+            // sessão ACP limpa neste perfil em vez de repetir o erro indefinidamente.
+            self.d.sessao_acp = None;
+            self.derrubar_agente().await;
+            if let Some(ev_dorm) = self.mudar_estado("dormindo") {
+                let _ = self.gravar(vec![ev_dorm]);
+            }
+        } else if self.modo_incerto {
             // M-78: o agente ficou num modo que não é o da sessão.
             self.modo_incerto = false;
             self.agente_caiu(Some((
@@ -10460,6 +10542,18 @@ mod testes {
                 volta_em: Some("2026-12-22T17:00:00.000Z".into()),
             })
         );
+
+        // Antigravity -32603 após troca de perfil com HOME isolado: reconhece sessão ACP perdida.
+        assert!(erro_sessao_acp_perdida(&ErroTurnoRpc {
+            codigo: -32603,
+            mensagem: "Failed to read session b74d4682-0000-0000-0000-000000000001; retry, or load it with session/load".into(),
+            dados: None,
+        }));
+        assert!(!erro_sessao_acp_perdida(&ErroTurnoRpc {
+            codigo: -32603,
+            mensagem: "You've hit your limit · resets 5pm (UTC).".into(),
+            dados: None,
+        }));
     }
 
     #[test]

@@ -790,7 +790,7 @@ impl GuardaChaveCandidataEmVoo {
         }
         map.insert(
             chave.clone(),
-            (token, segredo, agora + Duration::from_secs(60)),
+            (token, segredo, agora + Duration::from_secs(90)),
         );
         drop(map);
         Ok(Self {
@@ -939,6 +939,27 @@ pub fn erro_com_detalhes(
 ) -> ErroApi {
     let msg = mensagem.into();
     ErroApi::novo(status, codigo, &msg, pode_repetir).com_detalhes(detalhes)
+}
+
+/// Sessão que está servindo uma rotina: o primeiro pedido dela veio com `origem = "rotina"`
+/// (inclusive continuação aberta pela troca no limite) ou o último item entregue na conversa
+/// ligada a ela é de rotina. A troca automática no limite usa isto para não levar a rotina a um
+/// agente sem `rotinas_suportadas` (conversas #104234/#104535/#104539/#104575, 21-22/12).
+pub async fn sessao_serve_rotina(pool: &SqlitePool, sessao_id: &str, sessao: &Value) -> bool {
+    if sessao["primeiro_pedido"]["origem"].as_str() == Some("rotina") {
+        return true;
+    }
+    let origem: Option<String> = sqlx::query_scalar(
+        "SELECT i.origem FROM itens i JOIN conversas c ON c.id = i.conversa_id \
+          WHERE c.sessao = ?1 AND i.estado IN ('entregando', 'entregue') \
+          ORDER BY i.id DESC LIMIT 1",
+    )
+    .bind(sessao_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    origem.as_deref() == Some("rotina")
 }
 
 /// Traduz `RAISE(ABORT, '...')` dos gatilhos SQLite da migração `050` para `ErroApi` (`C10-31`).
@@ -6342,6 +6363,8 @@ async fn processar_turno_fim(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
 async fn processar_no_estado(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
     // Fatia 3: grava telemetria (CPU, RAM, disco, rede) do sinal de vida de 30 s.
     crate::nos_metricas::registrar_de_no_estado(srv, no_id, &ev["dados"]).await;
+    // Onboarding automático: liga áreas padrão quando um nó novo anuncia `politica.pastas_permitidas`.
+    crate::distribuicao_rotas::vincular_areas_padrao_do_no(srv, no_id, &ev["dados"]).await;
     let Some(perfis_arr) = ev["dados"]["perfis"].as_array() else {
         return;
     };
@@ -6759,6 +6782,28 @@ pub async fn verificar_sessao_bloqueada_por_conta(
     Ok(())
 }
 
+/// Prazo do servidor para esperar `perfil.conferir` no nó (alinhado a `prazo_abrir_s`,
+/// pois a conferência sobe o agente ACP e executa `initialize` + `session/new`, como
+/// `sessao.abrir`). Em produção (`prazo_abrir_s = 60`) dá 60 s; nos testes (`prazo_abrir_s = 30`)
+/// dá 30 s.
+pub fn prazo_conferencia_no(srv: &Srv) -> Duration {
+    Duration::from_secs(
+        srv.cfg
+            .prazo_abrir_s
+            .max(srv.cfg.prazo_comando_s)
+            .clamp(5, 60),
+    )
+}
+
+/// `prazo_s` enviado no comando `perfil.conferir` ao nó: fica 5 s abaixo do prazo de espera
+/// do servidor para o motor encerrar e responder com `motivo` estruturado antes do timeout do canal.
+pub fn prazo_conferencia_no_comando_s(srv: &Srv) -> u64 {
+    prazo_conferencia_no(srv)
+        .as_secs()
+        .saturating_sub(5)
+        .clamp(1, 55)
+}
+
 /// Atualiza metadados de identidade mascarada, impressão e plano obtidos de `perfil.conferir` (`EP10-18`).
 pub async fn aplicar_resultado_conferencia_no_banco(
     srv: &Arc<Srv>,
@@ -7007,6 +7052,21 @@ pub async fn aplicar_resultado_conferencia_no_banco(
         .execute(pool)
         .await
         .map_err(|e| traduzir_erro_sql(&e))?;
+        // Se uma conta `chave_api` ficou retida em `ciclo = 'conectando'` (ex.: cliente caiu no
+        // meio da criação antes da efetivação), uma conferência bem-sucedida (`autenticado: true`)
+        // promove o ciclo para `vigente` antes de `recomputar_estado_conta`, evitando conta presa
+        // em `indisponivel (conectando)` mesmo com perfil `pronto`.
+        if auth == Some(true) && !verif_pend {
+            let _ = sqlx::query(
+                "UPDATE agentes_contas \
+                    SET ciclo = 'vigente', conectada_em = COALESCE(conectada_em, ?1), atualizada_em = ?1 \
+                  WHERE conta_id = ?2 AND tipo = 'chave_api' AND ciclo = 'conectando'",
+            )
+            .bind(agora)
+            .bind(conta_id)
+            .execute(pool)
+            .await;
+        }
     } else if opcoes_str.is_some() || imp_local_opt.is_some() {
         sqlx::query(
             "UPDATE agentes_contas_perfis \
@@ -7030,6 +7090,13 @@ pub async fn aplicar_resultado_conferencia_no_banco(
     }
 
     let _ = recomputar_estado_conta(srv, conta_id).await?;
+    if let Some(opcoes_val) = res.get("opcoes").filter(|v| v.is_object()) {
+        let ids = crate::modelos_descoberta::extrair_modelos_de_opcoes_json(opcoes_val);
+        if !ids.is_empty() {
+            let _ =
+                crate::modelos_descoberta::registrar_modelos_provedor(srv, provedor, &ids).await;
+        }
+    }
     Ok(ResultadoConferenciaBanco::Ok)
 }
 

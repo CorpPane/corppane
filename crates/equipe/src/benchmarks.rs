@@ -402,6 +402,13 @@ pub struct ResultadoMigracaoRevisaoSemGrok {
     pub benchmarks: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultadoMigracaoClaude56 {
+    pub mudou: bool,
+    pub benchmarks: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BenchmarkLinha {
@@ -445,142 +452,19 @@ fn er(
 pub fn benchmark_padrao(especialidade: &str) -> (&'static str, Vec<EntradaRanking>) {
     match especialidade {
         "frontend_ui" => (
-            "designarena+artificial_analysis_2026-11",
+            "artificial_analysis_2026-12",
             vec![
-                er(
-                    "claude",
-                    "fable",
-                    "max",
-                    "high",
-                    "Claude Fable 5.2",
-                    65.0,
-                    Some(1465.0),
-                    Some(8.0),
-                    Some(40.0),
-                    "#1 em UI/Design (DesignArena) e #1 no Artificial Analysis (65 em Max; 62 em High/Xhigh; 56.4 em Medium).",
-                ),
-                er(
-                    "antigravity",
-                    "gemini-4-neon",
-                    "xhigh",
-                    "high",
-                    "Gemini 4 Neon",
-                    61.6,
-                    Some(1447.0),
-                    Some(3.0),
-                    Some(15.0),
-                    "#2 geral no AA (61.6 em Xhigh; 59.8 em High; ~92 tok/s) e DesignArena HTML 1447 / Agentic 1386 (#3); ótimo fallback cross-family.",
-                ),
                 er(
                     "claude",
                     "opus",
                     "max",
                     "medium",
-                    "Claude Opus 5.5",
-                    59.1,
-                    Some(1442.0),
-                    Some(4.0),
-                    Some(20.0),
-                    "59.1 em Max (57 em Xhigh) por metade do preço do Fable ($4/$20 vs $8/$40).",
-                ),
-            ],
-        ),
-        "arquitetura" => (
-            "artificial_analysis_2026-11",
-            vec![
-                er(
-                    "claude",
-                    "fable",
-                    "max",
-                    "high",
-                    "Claude Fable 5.2",
-                    65.0,
-                    None,
-                    Some(8.0),
-                    Some(40.0),
-                    "#1 absoluto no Artificial Analysis (65 em Max; 62 em Xhigh/High); arquitetura e sistemas complexos.",
-                ),
-                er(
-                    "antigravity",
-                    "gemini-4-neon",
-                    "xhigh",
-                    "high",
-                    "Gemini 4 Neon",
-                    61.6,
-                    None,
-                    Some(3.0),
-                    Some(15.0),
-                    "#1 no Coding Agent Index (58.6) e #2 geral no AA (61.6 em Xhigh; 59.8 em High; ~92 tok/s); fallback cross-family.",
-                ),
-                er(
-                    "claude",
-                    "opus",
-                    "max",
-                    "high",
-                    "Claude Opus 5.5",
-                    59.1,
+                    "Claude Opus 5.6",
+                    64.8,
                     None,
                     Some(4.0),
                     Some(20.0),
-                    "#3 geral (59.1 em Max), campeão de custo-benefício entre os modelos Claude.",
-                ),
-            ],
-        ),
-        "backend_sql" => (
-            "artificial_analysis_2026-11",
-            vec![
-                er(
-                    "claude",
-                    "fable",
-                    "max",
-                    "high",
-                    "Claude Fable 5.2",
-                    65.0,
-                    None,
-                    Some(8.0),
-                    Some(40.0),
-                    "#1 absoluto no Artificial Analysis (65 em Max; 62 em Xhigh/High) pra engenharia e refatorações difíceis.",
-                ),
-                er(
-                    "antigravity",
-                    "gemini-4-neon",
-                    "xhigh",
-                    "high",
-                    "Gemini 4 Neon",
-                    61.6,
-                    None,
-                    Some(3.0),
-                    Some(15.0),
-                    "#1 no Coding Agent Index (58.6 no Antigravity) e 61.6 no AA (Xhigh; 59.8 em High) a $3/$15; alivia cota do Claude.",
-                ),
-                er(
-                    "claude",
-                    "opus",
-                    "max",
-                    "medium",
-                    "Claude Opus 5.5",
-                    59.1,
-                    None,
-                    Some(4.0),
-                    Some(20.0),
-                    "59.1 em Max por metade do custo do Fable ($4/$20); forte em engenharia e SQL.",
-                ),
-            ],
-        ),
-        "revisao_cross" => (
-            "artificial_analysis_cross_model_2026-11",
-            vec![
-                er(
-                    "antigravity",
-                    "gemini-4-neon",
-                    "xhigh",
-                    "high",
-                    "Gemini 4 Neon",
-                    61.6,
-                    None,
-                    Some(3.0),
-                    Some(15.0),
-                    "Revisor cross-model #1 contra código feito no Claude (61.6 em Xhigh; 59.8 em High; #1 no Coding Agent Index).",
+                    "#1 absoluto no Artificial Analysis v5.1 (64.8 em Max; 62.0 em Xhigh; 61.2 em High) por metade do preço do Fable ($4/$20 vs $8/$40).",
                 ),
                 er(
                     "claude",
@@ -588,40 +472,11 @@ pub fn benchmark_padrao(especialidade: &str) -> (&'static str, Vec<EntradaRankin
                     "max",
                     "high",
                     "Claude Fable 5.2",
-                    65.0,
+                    61.6,
                     None,
                     Some(8.0),
                     Some(40.0),
-                    "Revisor cross-model #1 absoluto (65 em Max) quando o autor usou Gemini ou Grok.",
-                ),
-                er(
-                    "claude",
-                    "opus",
-                    "max",
-                    "high",
-                    "Claude Opus 5.5",
-                    59.1,
-                    None,
-                    Some(4.0),
-                    Some(20.0),
-                    "Revisor cross-model eficiente (59.1 em Max) quando o autor usou Gemini ou Grok.",
-                ),
-            ],
-        ),
-        "copy_conteudo" => (
-            "artificial_analysis_2026-11",
-            vec![
-                er(
-                    "claude",
-                    "fable",
-                    "max",
-                    "high",
-                    "Claude Fable 5.2",
-                    65.0,
-                    None,
-                    Some(8.0),
-                    Some(40.0),
-                    "Máximo desempenho sem olhar custo (65 em Max) em escrita estratégica e copy complexa.",
+                    "#3 geral no Artificial Analysis v5.1 (61.6 em Max; 59.0 em Xhigh; 58.1 em High); referência consolidada em UI/Design.",
                 ),
                 er(
                     "antigravity",
@@ -629,35 +484,223 @@ pub fn benchmark_padrao(especialidade: &str) -> (&'static str, Vec<EntradaRankin
                     "xhigh",
                     "high",
                     "Gemini 4 Neon",
-                    61.6,
+                    59.1,
                     None,
                     Some(3.0),
                     Some(15.0),
-                    "Alto desempenho (61.6 em Xhigh; 59.8 em High) com ótimo equilíbrio de custo ($3/$15).",
-                ),
-                er(
-                    "claude",
-                    "opus",
-                    "max",
-                    "medium",
-                    "Claude Opus 5.5",
-                    59.1,
-                    None,
-                    Some(4.0),
-                    Some(20.0),
-                    "Excelente PT-BR e persuasão (59.1 em Max) pela metade do custo do Fable.",
+                    "59.1 no Artificial Analysis v5.1 (Xhigh; 56.8 em High; $3/$15); ótimo fallback cross-family em frontend.",
                 ),
                 er(
                     "claude",
                     "sonnet",
+                    "max",
                     "high",
-                    "medium",
-                    "Claude Sonnet 5.5",
-                    41.5,
+                    "Claude Sonnet 5.6",
+                    59.1,
                     None,
                     Some(2.0),
                     Some(10.0),
-                    "Ótimo PT-BR e aderência à marca com baixo consumo de cota.",
+                    "59.1 no Artificial Analysis v5.1 (Max; 57.4 em Xhigh; 54.2 em High) a $2/$10 — líder em custo-benefício entre modelos de fronteira.",
+                ),
+            ],
+        ),
+        "arquitetura" => (
+            "artificial_analysis_2026-12",
+            vec![
+                er(
+                    "claude",
+                    "opus",
+                    "max",
+                    "high",
+                    "Claude Opus 5.6",
+                    64.8,
+                    None,
+                    Some(4.0),
+                    Some(20.0),
+                    "#1 absoluto no Artificial Analysis v5.1 (64.8 em Max; 62.0 em Xhigh; Terminal-Bench 4.1 73.2%); arquitetura e sistemas complexos a $4/$20.",
+                ),
+                er(
+                    "claude",
+                    "fable",
+                    "max",
+                    "high",
+                    "Claude Fable 5.2",
+                    61.6,
+                    None,
+                    Some(8.0),
+                    Some(40.0),
+                    "61.6 no Artificial Analysis v5.1 (Max; HLE Diamond 80.2%; GDPval 1833); reserva de máxima profundidade.",
+                ),
+                er(
+                    "antigravity",
+                    "gemini-4-neon",
+                    "xhigh",
+                    "high",
+                    "Gemini 4 Neon",
+                    59.1,
+                    None,
+                    Some(3.0),
+                    Some(15.0),
+                    "59.1 no Artificial Analysis v5.1 (Xhigh; 56.8 em High; $3/$15); fallback cross-family.",
+                ),
+                er(
+                    "claude",
+                    "sonnet",
+                    "max",
+                    "high",
+                    "Claude Sonnet 5.6",
+                    59.1,
+                    None,
+                    Some(2.0),
+                    Some(10.0),
+                    "59.1 no Artificial Analysis v5.1 (Max; 57.4 em Xhigh; 54.2 em High) a $2/$10 — campeão de inteligência/cota.",
+                ),
+            ],
+        ),
+        "backend_sql" => (
+            "artificial_analysis_2026-12",
+            vec![
+                er(
+                    "claude",
+                    "opus",
+                    "max",
+                    "medium",
+                    "Claude Opus 5.6",
+                    64.8,
+                    None,
+                    Some(4.0),
+                    Some(20.0),
+                    "#1 absoluto no Artificial Analysis v5.1 (64.8 em Max; Terminal-Bench 4.1 73.2%; FrontierCode 53.2% em Xhigh/High) a $4/$20 pra engenharia e SQL.",
+                ),
+                er(
+                    "claude",
+                    "fable",
+                    "max",
+                    "high",
+                    "Claude Fable 5.2",
+                    61.6,
+                    None,
+                    Some(8.0),
+                    Some(40.0),
+                    "61.6 no Artificial Analysis v5.1 (Max; 59.0 em Xhigh) pra refatorações difíceis e raciocínio profundo.",
+                ),
+                er(
+                    "antigravity",
+                    "gemini-4-neon",
+                    "xhigh",
+                    "high",
+                    "Gemini 4 Neon",
+                    59.1,
+                    None,
+                    Some(3.0),
+                    Some(15.0),
+                    "59.1 no Artificial Analysis v5.1 (Xhigh; 56.8 em High) a $3/$15; fallback cross-family que alivia cota do Claude.",
+                ),
+                er(
+                    "claude",
+                    "sonnet",
+                    "max",
+                    "high",
+                    "Claude Sonnet 5.6",
+                    59.1,
+                    None,
+                    Some(2.0),
+                    Some(10.0),
+                    "59.1 no Artificial Analysis v5.1 (Max; 54.2 em High com FrontierCode 52.4%) a $2/$10 — campeão de custo-benefício.",
+                ),
+            ],
+        ),
+        "revisao_cross" => (
+            "artificial_analysis_cross_model_2026-12",
+            vec![
+                er(
+                    "antigravity",
+                    "gemini-4-neon",
+                    "xhigh",
+                    "high",
+                    "Gemini 4 Neon",
+                    59.1,
+                    None,
+                    Some(3.0),
+                    Some(15.0),
+                    "Revisor cross-model #1 contra código feito no Claude (59.1 no AA v5.1 em Xhigh; 56.8 em High).",
+                ),
+                er(
+                    "claude",
+                    "opus",
+                    "max",
+                    "high",
+                    "Claude Opus 5.6",
+                    64.8,
+                    None,
+                    Some(4.0),
+                    Some(20.0),
+                    "Revisor cross-model #1 absoluto (64.8 no AA v5.1 em Max; $4/$20) quando o autor usou Gemini ou Codex.",
+                ),
+                er(
+                    "claude",
+                    "fable",
+                    "max",
+                    "high",
+                    "Claude Fable 5.2",
+                    61.6,
+                    None,
+                    Some(8.0),
+                    Some(40.0),
+                    "Revisor cross-model de reserva (61.6 no AA v5.1 em Max) quando o autor usou Gemini ou Codex.",
+                ),
+            ],
+        ),
+        "copy_conteudo" => (
+            "artificial_analysis_2026-12",
+            vec![
+                er(
+                    "claude",
+                    "opus",
+                    "max",
+                    "medium",
+                    "Claude Opus 5.6",
+                    64.8,
+                    None,
+                    Some(4.0),
+                    Some(20.0),
+                    "#1 absoluto no Artificial Analysis v5.1 (64.8 em Max; GDPval 1766) em escrita estratégica e copy complexa a $4/$20.",
+                ),
+                er(
+                    "claude",
+                    "fable",
+                    "max",
+                    "high",
+                    "Claude Fable 5.2",
+                    61.6,
+                    None,
+                    Some(8.0),
+                    Some(40.0),
+                    "61.6 no Artificial Analysis v5.1 (Max; GDPval 1833) em copy longa e persuasão complexa.",
+                ),
+                er(
+                    "antigravity",
+                    "gemini-4-neon",
+                    "xhigh",
+                    "high",
+                    "Gemini 4 Neon",
+                    59.1,
+                    None,
+                    Some(3.0),
+                    Some(15.0),
+                    "Alto desempenho (59.1 no AA v5.1 em Xhigh; 56.8 em High) com ótimo equilíbrio de custo ($3/$15).",
+                ),
+                er(
+                    "claude",
+                    "sonnet",
+                    "max",
+                    "high",
+                    "Claude Sonnet 5.6",
+                    59.1,
+                    None,
+                    Some(2.0),
+                    Some(10.0),
+                    "59.1 no AA v5.1 (Max; GDPval 1801) a $2/$10 — excelente PT-BR e aderência à marca com baixo consumo de cota.",
                 ),
                 er(
                     "grok",
@@ -665,7 +708,7 @@ pub fn benchmark_padrao(especialidade: &str) -> (&'static str, Vec<EntradaRankin
                     "high",
                     "medium",
                     "Grok 4.7",
-                    35.2,
+                    34.0,
                     None,
                     Some(2.0),
                     Some(6.0),
@@ -674,19 +717,31 @@ pub fn benchmark_padrao(especialidade: &str) -> (&'static str, Vec<EntradaRankin
             ],
         ),
         "midia_video" => (
-            "artificial_analysis_2026-11",
+            "artificial_analysis_2026-12",
             vec![
+                er(
+                    "claude",
+                    "opus",
+                    "max",
+                    "medium",
+                    "Claude Opus 5.6",
+                    64.8,
+                    None,
+                    Some(4.0),
+                    Some(20.0),
+                    "#1 no Artificial Analysis v5.1 (64.8 em Max; $4/$20) pra direção de cena, Remotion/HyperFrames, VSL e motion graphics.",
+                ),
                 er(
                     "claude",
                     "fable",
                     "max",
                     "high",
                     "Claude Fable 5.2",
-                    65.0,
+                    61.6,
                     None,
                     Some(8.0),
                     Some(40.0),
-                    "#1 em direção de cena, Remotion/HyperFrames, VSL e motion graphics (65 em Max; 62 em High).",
+                    "61.6 no AA v5.1 (Max; 58.1 em High) pra direção de cena complexa e VSL.",
                 ),
                 er(
                     "antigravity",
@@ -694,40 +749,28 @@ pub fn benchmark_padrao(especialidade: &str) -> (&'static str, Vec<EntradaRankin
                     "xhigh",
                     "high",
                     "Gemini 4 Neon",
-                    61.6,
+                    59.1,
                     None,
                     Some(3.0),
                     Some(15.0),
-                    "Multimodal rápido (~92 tok/s; 61.6 em Xhigh; 59.8 em High) e fallback cross-family.",
-                ),
-                er(
-                    "claude",
-                    "opus",
-                    "max",
-                    "medium",
-                    "Claude Opus 5.5",
-                    59.1,
-                    None,
-                    Some(4.0),
-                    Some(20.0),
-                    "Ótimo custo-benefício (59.1 em Max por metade do preço do Fable) pra VSL, motion e edição.",
+                    "Multimodal rápido (59.1 no AA v5.1 em Xhigh; 56.8 em High) e fallback cross-family.",
                 ),
                 er(
                     "claude",
                     "sonnet",
+                    "max",
                     "high",
-                    "medium",
-                    "Claude Sonnet 5.5",
-                    41.5,
+                    "Claude Sonnet 5.6",
+                    59.1,
                     None,
                     Some(2.0),
                     Some(10.0),
-                    "Ágil e econômico (41.5 em High) pra cortes rápidos, banners, thumbs e tarefas rotineiras de mídia.",
+                    "Ágil e econômico (59.1 em Max; 54.2 em High; $2/$10) pra cortes rápidos, banners, thumbs e tarefas rotineiras de mídia.",
                 ),
             ],
         ),
         "pesquisa" => (
-            "artificial_analysis_2026-11",
+            "artificial_analysis_2026-12",
             vec![
                 er(
                     "grok",
@@ -735,7 +778,7 @@ pub fn benchmark_padrao(especialidade: &str) -> (&'static str, Vec<EntradaRankin
                     "high",
                     "medium",
                     "Grok 4.7",
-                    35.2,
+                    34.0,
                     Some(1420.0),
                     Some(2.0),
                     Some(6.0),
@@ -743,15 +786,27 @@ pub fn benchmark_padrao(especialidade: &str) -> (&'static str, Vec<EntradaRankin
                 ),
                 er(
                     "claude",
+                    "opus",
+                    "max",
+                    "high",
+                    "Claude Opus 5.6",
+                    64.8,
+                    None,
+                    Some(4.0),
+                    Some(20.0),
+                    "Máxima profundidade analítica e síntese técnica (64.8 no AA v5.1 em Max; $4/$20).",
+                ),
+                er(
+                    "claude",
                     "fable",
                     "max",
                     "high",
                     "Claude Fable 5.2",
-                    65.0,
+                    61.6,
                     None,
                     Some(8.0),
                     Some(40.0),
-                    "Máxima profundidade analítica e síntese técnica (65 em Max).",
+                    "Alta profundidade analítica (61.6 no AA v5.1 em Max; HLE Diamond 80.2%).",
                 ),
                 er(
                     "antigravity",
@@ -759,52 +814,52 @@ pub fn benchmark_padrao(especialidade: &str) -> (&'static str, Vec<EntradaRankin
                     "xhigh",
                     "high",
                     "Gemini 4 Neon",
-                    61.6,
+                    59.1,
                     None,
                     Some(3.0),
                     Some(15.0),
-                    "Síntese longa e pesquisa técnica com ótimo custo-benefício (61.6 em Xhigh; 59.8 em High; $3/$15).",
+                    "Síntese longa e pesquisa técnica com ótimo custo-benefício (59.1 no AA v5.1 em Xhigh; 56.8 em High; $3/$15).",
                 ),
             ],
         ),
         "triagem" => (
-            "artificial_analysis_2026-11",
+            "artificial_analysis_2026-12",
             vec![
+                er(
+                    "claude",
+                    "sonnet",
+                    "high",
+                    "low",
+                    "Claude Sonnet 5.6",
+                    54.2,
+                    None,
+                    Some(2.0),
+                    Some(10.0),
+                    "Alta precisão (54.2 em High; 49.1 em Medium; 45.9 em Low) em uso de ferramentas, navegador e triagem operacional a $2/$10.",
+                ),
                 er(
                     "antigravity",
                     "gemini-4-neon",
                     "medium",
                     "low",
                     "Gemini 4 Neon",
-                    54.9,
+                    50.5,
                     None,
                     Some(3.0),
                     Some(15.0),
-                    "Alta precisão (54.9 em Medium) em tarefas web simples, uso de ferramentas e triagem operacional.",
-                ),
-                er(
-                    "claude",
-                    "sonnet",
-                    "medium",
-                    "low",
-                    "Claude Sonnet 5.5",
-                    41.5,
-                    None,
-                    Some(2.0),
-                    Some(10.0),
-                    "Reserva robusta (41.5) em execução de tools, navegador e formulários via Claude.",
+                    "Reserva cross-family (50.5 em Medium no AA v5.1) em tarefas web simples e triagem operacional.",
                 ),
                 er(
                     "claude",
                     "haiku",
-                    "xhigh",
+                    "max",
                     "low",
                     "Claude Haiku 5.5",
-                    34.6,
+                    34.1,
                     None,
                     Some(0.1),
                     Some(0.5),
-                    "Campeão de inteligência/cota ($0.10/$0.50; 34.6 em Xhigh vs 29.9 em High).",
+                    "Campeão de inteligência/cota ($0.10/$0.50; 34.1 em Max vs 31.2 em Xhigh no AA v5.1).",
                 ),
             ],
         ),
@@ -874,19 +929,31 @@ pub fn benchmark_padrao(especialidade: &str) -> (&'static str, Vec<EntradaRankin
             ],
         ),
         _ => (
-            "artificial_analysis_2026-11",
+            "artificial_analysis_2026-12",
             vec![
+                er(
+                    "claude",
+                    "opus",
+                    "max",
+                    "medium",
+                    "Claude Opus 5.6",
+                    64.8,
+                    None,
+                    Some(4.0),
+                    Some(20.0),
+                    "#1 absoluto no Artificial Analysis v5.1 (64.8 em Max; AutomationBench-AA 91.8%; $4/$20) pra coordenação e tarefas complexas.",
+                ),
                 er(
                     "claude",
                     "fable",
                     "max",
                     "high",
                     "Claude Fable 5.2",
-                    65.0,
+                    61.6,
                     None,
                     Some(8.0),
                     Some(40.0),
-                    "#1 absoluto (65 em Max) pra coordenação entre setores e fatiamento de tarefas complexas.",
+                    "61.6 no AA v5.1 (Max) pra raciocínio prolongado e planejamento complexo.",
                 ),
                 er(
                     "antigravity",
@@ -894,35 +961,23 @@ pub fn benchmark_padrao(especialidade: &str) -> (&'static str, Vec<EntradaRankin
                     "xhigh",
                     "high",
                     "Gemini 4 Neon",
-                    61.6,
+                    59.1,
                     None,
                     Some(3.0),
                     Some(15.0),
-                    "#2 geral (61.6 em Xhigh; 59.8 em High; ~92 tok/s); fallback imediato cross-family.",
-                ),
-                er(
-                    "claude",
-                    "opus",
-                    "max",
-                    "medium",
-                    "Claude Opus 5.5",
-                    59.1,
-                    None,
-                    Some(4.0),
-                    Some(20.0),
-                    "59.1 em Max por metade do custo do Fable; líder entre os modelos Claude no perfil Inteligência/cota.",
+                    "59.1 no AA v5.1 (Xhigh; 56.8 em High; $3/$15); fallback imediato cross-family.",
                 ),
                 er(
                     "claude",
                     "sonnet",
+                    "max",
                     "high",
-                    "medium",
-                    "Claude Sonnet 5.5",
-                    41.5,
+                    "Claude Sonnet 5.6",
+                    59.1,
                     None,
                     Some(2.0),
                     Some(10.0),
-                    "Eficiente pro dia a dia no perfil inteligência/cota.",
+                    "59.1 em Max (54.2 em High) a $2/$10 — campeão do perfil inteligência/cota pro dia a dia.",
                 ),
             ],
         ),
@@ -945,28 +1000,28 @@ pub fn catalogo_modelos_curado() -> Vec<ItemCatalogoModelo> {
     vec![
         cm(
             "claude",
-            "fable",
-            "Claude Fable 5.2",
-            "max",
-            Some(65.0),
-            Some(8.0),
-            Some(40.0),
-        ),
-        cm(
-            "claude",
             "opus",
-            "Claude Opus 5.5",
+            "Claude Opus 5.6",
             "max",
-            Some(59.1),
+            Some(64.8),
             Some(4.0),
             Some(20.0),
         ),
         cm(
             "claude",
+            "fable",
+            "Claude Fable 5.2",
+            "max",
+            Some(61.6),
+            Some(8.0),
+            Some(40.0),
+        ),
+        cm(
+            "claude",
             "sonnet",
-            "Claude Sonnet 5.5",
-            "high",
-            Some(41.5),
+            "Claude Sonnet 5.6",
+            "max",
+            Some(59.1),
             Some(2.0),
             Some(10.0),
         ),
@@ -974,8 +1029,8 @@ pub fn catalogo_modelos_curado() -> Vec<ItemCatalogoModelo> {
             "claude",
             "haiku",
             "Claude Haiku 5.5",
-            "xhigh",
-            Some(34.6),
+            "max",
+            Some(34.1),
             Some(0.1),
             Some(0.5),
         ),
@@ -984,7 +1039,7 @@ pub fn catalogo_modelos_curado() -> Vec<ItemCatalogoModelo> {
             "gemini-4-neon",
             "Gemini 4 Neon",
             "xhigh",
-            Some(61.6),
+            Some(59.1),
             Some(3.0),
             Some(15.0),
         ),
@@ -993,7 +1048,7 @@ pub fn catalogo_modelos_curado() -> Vec<ItemCatalogoModelo> {
             "gemini-4-hydrogen",
             "Gemini 4 Hydrogen",
             "high",
-            Some(48.0),
+            Some(46.8),
             Some(1.5),
             Some(7.5),
         ),
@@ -1002,7 +1057,7 @@ pub fn catalogo_modelos_curado() -> Vec<ItemCatalogoModelo> {
             "grok-4.7",
             "Grok 4.7",
             "high",
-            Some(35.2),
+            Some(34.0),
             Some(2.0),
             Some(6.0),
         ),
@@ -1020,9 +1075,9 @@ pub fn catalogo_modelos_curado() -> Vec<ItemCatalogoModelo> {
             "gpt-6.3-astra",
             "GPT-6.3 Astra (Codex)",
             "persistent",
-            Some(63.5),
-            Some(4.0),
-            Some(16.0),
+            Some(61.5),
+            Some(8.0),
+            Some(40.0),
         ),
         cm(
             "codex",
@@ -1056,8 +1111,8 @@ pub fn catalogo_modelos_curado() -> Vec<ItemCatalogoModelo> {
             "gpt-6.2-sol",
             "GPT-6.2 Sol (Codex)",
             "xhigh",
-            Some(55.7),
-            Some(2.5),
+            Some(53.8),
+            Some(2.0),
             Some(10.0),
         ),
         cm(
@@ -2332,18 +2387,17 @@ fn mapear_nome_aa(nome: &str) -> Option<(&'static str, &'static str, &'static st
         }
         true
     };
-    let tem_versao = |a: &str, b: &str| -> bool { contem_seq(&[a, b]) };
-    if contem_seq(&["claude", "fable"]) && (tem_versao("5.", "2") || low.contains("52")) {
+    if contem_seq(&["claude", "fable"]) && (low.contains("5.2") || low.contains("5-2")) {
         return Some(("claude", "fable", "max"));
     }
-    if contem_seq(&["claude", "opus"]) && (tem_versao("5.", "5") || low.contains("55")) {
+    if contem_seq(&["claude", "opus"]) && (low.contains("5.6") || low.contains("5-6")) {
         return Some(("claude", "opus", "max"));
     }
-    if contem_seq(&["claude", "sonnet"]) && (tem_versao("5.", "5") || low.contains("55")) {
-        return Some(("claude", "sonnet", "high"));
+    if contem_seq(&["claude", "sonnet"]) && (low.contains("5.6") || low.contains("5-6")) {
+        return Some(("claude", "sonnet", "max"));
     }
-    if contem_seq(&["claude", "haiku"]) && (tem_versao("5.", "5") || low.contains("55")) {
-        return Some(("claude", "haiku", "xhigh"));
+    if contem_seq(&["claude", "haiku"]) && (low.contains("5.5") || low.contains("5-5")) {
+        return Some(("claude", "haiku", "max"));
     }
     if contem_seq(&["gemini", "4", "neon"]) {
         return Some(("antigravity", "gemini-4-neon", "xhigh"));
@@ -2839,21 +2893,21 @@ pub fn mapear_nome_kaggle(
     }
     if low.contains("claude")
         && low.contains("opus")
-        && (low.contains("5.5") || low.contains("5-5"))
+        && (low.contains("5.6") || low.contains("5-6"))
     {
         return Some(("claude", "opus", "max"));
     }
     if low.contains("claude")
         && low.contains("sonnet")
-        && (low.contains("5.5") || low.contains("5-5"))
+        && (low.contains("5.6") || low.contains("5-6"))
     {
-        return Some(("claude", "sonnet", "high"));
+        return Some(("claude", "sonnet", "max"));
     }
     if low.contains("claude")
         && low.contains("haiku")
         && (low.contains("5.5") || low.contains("5-5"))
     {
-        return Some(("claude", "haiku", "xhigh"));
+        return Some(("claude", "haiku", "max"));
     }
     if low.contains("gemini") && tem_token("4") && low.contains("neon") {
         return Some(("antigravity", "gemini-4-neon", "xhigh"));
@@ -3049,6 +3103,7 @@ pub async fn garantir_benchmarks(pool: &SqlitePool, agora_ms: i64) -> Result<(),
     }
     garantir_migracao_revisao_sem_grok(pool, agora_ms).await?;
     garantir_migracao_lyber_modelos(pool, agora_ms).await?;
+    garantir_migracao_claude_56(pool, agora_ms).await?;
     Ok(())
 }
 
@@ -3767,6 +3822,17 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
             .into_iter()
             .map(|mut item| {
                 let par = (item.harness.clone(), item.modelo.clone());
+                if let Some(cat) = cat_por_modelo.get(&par) {
+                    item.nome = cat.nome.clone();
+                    if !aa_por_modelo.contains_key(&par) {
+                        if cat.preco_in.is_some() {
+                            item.preco_in = cat.preco_in;
+                        }
+                        if cat.preco_out.is_some() {
+                            item.preco_out = cat.preco_out;
+                        }
+                    }
+                }
                 if let Some(aa) = aa_por_modelo.get(&par) {
                     if aa.preco_in.is_some() {
                         item.preco_in = aa.preco_in;
@@ -5023,6 +5089,353 @@ pub async fn garantir_migracao_lyber_modelos(
     res
 }
 
+const CHAVE_MIGRACAO_CLAUDE_56: &str = "migracao_claude_56_aa_v51_20261221";
+const INTERVALO_RESYNC_KAGGLE_MS: i64 = 21_600_000;
+
+/// Par `(aa_v501, aa_v51, preco_in, preco_out)` para modelos cuja nota base foi recalibrada
+/// no Artificial Analysis Intelligence Index v5.1 (dez/2026).
+fn recalibracao_aa_v51(
+    especialidade: &str,
+    eh_kaggle: bool,
+    harness: &str,
+    modelo: &str,
+) -> Option<(f64, f64, Option<f64>, Option<f64>)> {
+    match (harness, modelo) {
+        ("claude", "fable") => Some((65.0, 61.6, Some(8.0), Some(40.0))),
+        ("antigravity", "gemini-4-neon") => {
+            if especialidade == "triagem" && !eh_kaggle {
+                Some((54.9, 50.5, Some(3.0), Some(15.0)))
+            } else {
+                Some((61.6, 59.1, Some(3.0), Some(15.0)))
+            }
+        }
+        ("antigravity", "gemini-4-hydrogen") => Some((48.0, 46.8, Some(1.5), Some(7.5))),
+        ("claude", "haiku") => Some((34.6, 34.1, Some(0.1), Some(0.5))),
+        ("grok", "grok-4.7") => Some((35.2, 34.0, Some(2.0), Some(6.0))),
+        ("codex", "gpt-6.3-astra") => Some((63.5, 61.5, Some(8.0), Some(40.0))),
+        ("codex", "gpt-6.2-sol") => Some((55.7, 53.8, Some(2.0), Some(10.0))),
+        _ => None,
+    }
+}
+
+/// Migração única e idempotente que atualiza linhas já persistidas em `benchmarks` para
+/// Claude Opus 5.6 (AA v5.1 64.8) e Claude Sonnet 5.6 (AA v5.1 59.1 / 54.2 em triagem),
+/// recalibra âncoras v5.0.1 -> v5.1 dos demais modelos (preservando `fixado`, `elo` existente
+/// e `sem_censura`) e agenda resync imediato do Kaggle quando a linha é `kaggle*`.
+///
+/// Usa `BEGIN IMMEDIATE` + rechecagem dentro da transação exclusiva (sem `SQLITE_BUSY_SNAPSHOT`
+/// nem TOCTOU) e comparação estrutural (evitando `UPDATE` cosmético).
+pub async fn garantir_migracao_claude_56(
+    pool: &SqlitePool,
+    agora_ms: i64,
+) -> Result<ResultadoMigracaoClaude56, Recusa> {
+    let ja: Option<String> = sqlx::query_scalar("SELECT valor FROM empresa_config WHERE chave = ?")
+        .bind(CHAVE_MIGRACAO_CLAUDE_56)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    if ja.is_some() {
+        return Ok(ResultadoMigracaoClaude56 {
+            mudou: false,
+            benchmarks: 0,
+        });
+    }
+
+    let pool_conn = pool
+        .acquire()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let mut guarda = GuardaTxImediataBench::nova(pool_conn);
+    let res: Result<ResultadoMigracaoClaude56, Recusa> = {
+        let conn = guarda
+            .conn
+            .as_deref_mut()
+            .ok_or_else(|| Recusa::erro_interno("Conexão SQLite ausente.".to_owned()))?;
+        let mut tx = sqlx::Connection::begin_with(conn, "BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+        let ja_tx: Option<String> =
+            sqlx::query_scalar("SELECT valor FROM empresa_config WHERE chave = ?")
+                .bind(CHAVE_MIGRACAO_CLAUDE_56)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        if ja_tx.is_some() {
+            tx.rollback()
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            Ok(ResultadoMigracaoClaude56 {
+                mudou: false,
+                benchmarks: 0,
+            })
+        } else {
+            let rows = sqlx::query(
+                "SELECT especialidade, fonte, ranking, proposta, atualizado_em FROM benchmarks",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+            if rows.is_empty() {
+                tx.rollback()
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                Ok(ResultadoMigracaoClaude56 {
+                    mudou: false,
+                    benchmarks: 0,
+                })
+            } else {
+                let mut n_benchmarks = 0usize;
+
+                for row in rows {
+                    let esp: String = row
+                        .try_get("especialidade")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    if esp == "sem_censura" {
+                        continue;
+                    }
+                    let fonte_atual: String = row
+                        .try_get("fonte")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    let ranking_raw: String = row
+                        .try_get("ranking")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    let proposta_raw: String = row
+                        .try_get("proposta")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    let ranking: Vec<EntradaRanking> =
+                        serde_json::from_str(&ranking_raw).unwrap_or_default();
+                    if ranking.is_empty() {
+                        continue;
+                    }
+
+                    let (fonte_padrao, padrao) = benchmark_padrao(&esp);
+                    let eh_kaggle = fonte_atual.contains("kaggle");
+                    let tem_fixado = ranking.iter().any(|x| x.fixado == Some(true));
+                    let tem_55_ou_legado = fonte_atual.contains("2026-11")
+                        || eh_kaggle
+                        || ranking.iter().any(|x| {
+                            (x.harness == "claude"
+                                && matches!(x.modelo.as_str(), "opus" | "sonnet")
+                                && x.nome.contains("5.5"))
+                                || (x.harness == "claude"
+                                    && x.modelo == "fable"
+                                    && (x.score - 65.0).abs() < 1e-6)
+                                || (x.harness == "antigravity"
+                                    && x.modelo == "gemini-4-neon"
+                                    && ((x.score - 61.6).abs() < 1e-6
+                                        || (x.score - 54.9).abs() < 1e-6))
+                                || (x.harness == "codex"
+                                    && x.modelo == "gpt-6.3-astra"
+                                    && x.preco_in == Some(4.0))
+                        });
+
+                    if !tem_55_ou_legado {
+                        continue;
+                    }
+
+                    let mut novo = ranking.clone();
+                    let mut mudou_entradas = false;
+
+                    for item in &mut novo {
+                        if item.harness == "claude" && item.modelo == "opus" {
+                            if item.nome != "Claude Opus 5.6"
+                                || (item.score - 64.8).abs() > 1e-6
+                                || item.esforco != "max"
+                            {
+                                item.nome = "Claude Opus 5.6".to_owned();
+                                item.esforco = "max".to_owned();
+                                item.score = 64.8;
+                                item.preco_in = Some(4.0);
+                                item.preco_out = Some(20.0);
+                                item.motivo = if eh_kaggle {
+                                    "Artificial Analysis v5.1: 64.8 em Max (aguardando placares Kaggle 5.6)."
+                                        .to_owned()
+                                } else {
+                                    padrao
+                                        .iter()
+                                        .find(|p| p.harness == "claude" && p.modelo == "opus")
+                                        .map(|p| p.motivo.clone())
+                                        .unwrap_or_else(|| {
+                                            "Artificial Analysis v5.1: 64.8 em Max ($4/$20)."
+                                                .to_owned()
+                                        })
+                                };
+                                mudou_entradas = true;
+                            }
+                            continue;
+                        }
+                        if item.harness == "claude" && item.modelo == "sonnet" {
+                            let (alvo_esf, alvo_score) = if esp == "triagem" {
+                                ("high", 54.2)
+                            } else {
+                                ("max", 59.1)
+                            };
+                            if item.nome != "Claude Sonnet 5.6"
+                                || (item.score - alvo_score).abs() > 1e-6
+                                || item.esforco != alvo_esf
+                            {
+                                item.nome = "Claude Sonnet 5.6".to_owned();
+                                item.esforco = alvo_esf.to_owned();
+                                item.score = alvo_score;
+                                item.preco_in = Some(2.0);
+                                item.preco_out = Some(10.0);
+                                item.motivo = if eh_kaggle {
+                                    format!(
+                                        "Artificial Analysis v5.1: {alvo_score} em {} (aguardando placares Kaggle 5.6).",
+                                        if alvo_esf == "high" { "High" } else { "Max" }
+                                    )
+                                } else {
+                                    padrao
+                                        .iter()
+                                        .find(|p| p.harness == "claude" && p.modelo == "sonnet")
+                                        .map(|p| p.motivo.clone())
+                                        .unwrap_or_else(|| {
+                                            format!(
+                                                "Artificial Analysis v5.1: {alvo_score} ($2/$10)."
+                                            )
+                                        })
+                                };
+                                mudou_entradas = true;
+                            }
+                            continue;
+                        }
+                        if let Some((v501, v51, pi, po)) =
+                            recalibracao_aa_v51(&esp, eh_kaggle, &item.harness, &item.modelo)
+                        {
+                            let novo_score = if eh_kaggle {
+                                (((item.score + 0.5 * (v51 - v501)).clamp(1.0, 100.0)) * 10.0)
+                                    .round()
+                                    / 10.0
+                            } else {
+                                v51
+                            };
+                            if (item.score - novo_score).abs() > 1e-6 {
+                                item.score = novo_score;
+                                mudou_entradas = true;
+                            }
+                            if item.harness == "claude"
+                                && item.modelo == "haiku"
+                                && item.esforco == "xhigh"
+                            {
+                                item.esforco = "max".to_owned();
+                                mudou_entradas = true;
+                            }
+                            if pi.is_some() && item.preco_in != pi {
+                                item.preco_in = pi;
+                                mudou_entradas = true;
+                            }
+                            if po.is_some() && item.preco_out != po {
+                                item.preco_out = po;
+                                mudou_entradas = true;
+                            }
+                        } else if item.harness == "codex"
+                            && item.modelo == "gpt-6-astra"
+                            && (item.preco_in.is_none() || item.preco_out.is_none())
+                        {
+                            item.preco_in = Some(3.0);
+                            item.preco_out = Some(15.0);
+                            mudou_entradas = true;
+                        }
+                    }
+
+                    // Garante presença de Opus 5.6 e Sonnet 5.6 quando constam no padrão da especialidade
+                    for item_padrao in &padrao {
+                        if item_padrao.harness == "claude"
+                            && matches!(item_padrao.modelo.as_str(), "opus" | "sonnet")
+                            && !novo.iter().any(|x| {
+                                x.harness == item_padrao.harness && x.modelo == item_padrao.modelo
+                            })
+                        {
+                            let mut inserido = item_padrao.clone();
+                            if eh_kaggle {
+                                inserido.motivo = format!(
+                                    "Artificial Analysis v5.1: {} (aguardando placares Kaggle 5.6).",
+                                    inserido.score
+                                );
+                            }
+                            novo.push(inserido);
+                            mudou_entradas = true;
+                        }
+                    }
+
+                    if mudou_entradas && !tem_fixado {
+                        ordenar_preservando_fixados(&esp, &mut novo);
+                    }
+
+                    let nova_fonte = if fonte_atual.contains("2026-11") {
+                        if fonte_atual.starts_with("manual+") {
+                            format!("manual+{fonte_padrao}")
+                        } else {
+                            fonte_padrao.to_owned()
+                        }
+                    } else {
+                        fonte_atual.clone()
+                    };
+
+                    let mut nova_proposta = proposta_raw.clone();
+                    if !proposta_raw.is_empty()
+                        && let Ok(prop) = serde_json::from_str::<PropostaBenchmark>(&proposta_raw)
+                        && (prop.atual.nome.contains("5.5") || prop.sugerido.nome.contains("5.5"))
+                    {
+                        nova_proposta.clear();
+                    }
+
+                    let mudou_linha = novo != ranking
+                        || nova_fonte != fonte_atual
+                        || nova_proposta != proposta_raw;
+                    if mudou_linha {
+                        let novo_ranking_json = serde_json::to_string(&novo)
+                            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                        let novo_atualizado_em = if eh_kaggle {
+                            agora_ms.saturating_sub(INTERVALO_RESYNC_KAGGLE_MS).max(1)
+                        } else {
+                            agora_ms
+                        };
+                        sqlx::query(
+                            "UPDATE benchmarks SET fonte = ?, ranking = ?, proposta = ?, atualizado_em = ? \
+                             WHERE especialidade = ?",
+                        )
+                        .bind(&nova_fonte)
+                        .bind(&novo_ranking_json)
+                        .bind(&nova_proposta)
+                        .bind(novo_atualizado_em)
+                        .bind(&esp)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                        n_benchmarks += 1;
+                    }
+                }
+
+                sqlx::query(
+                    "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES (?, '1', ?) \
+                     ON CONFLICT(chave) DO NOTHING",
+                )
+                .bind(CHAVE_MIGRACAO_CLAUDE_56)
+                .bind(agora_ms)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+                tx.commit()
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                Ok(ResultadoMigracaoClaude56 {
+                    mudou: n_benchmarks > 0,
+                    benchmarks: n_benchmarks,
+                })
+            }
+        }
+    };
+    if res.is_ok() {
+        guarda.marcar_limpa_se_fora_tx();
+    }
+    drop(guarda);
+    res
+}
+
 #[cfg(test)]
 mod testes_reserva_m1 {
     use super::*;
@@ -5232,8 +5645,8 @@ mod testes_grupo_antigravity {
             pares,
             vec![
                 ("antigravity", "gemini-4-neon"),
-                ("claude", "fable"),
                 ("claude", "opus"),
+                ("claude", "fable"),
             ]
         );
 
@@ -5262,13 +5675,13 @@ mod testes_grupo_antigravity {
         );
         assert!(r_claude.is_empty());
 
-        // Contra autor Gemini: segue para Opus e Opus via Antigravity, sem grok/grok-4.7
+        // Contra autor Gemini: Opus 5.6 (#1) -> Opus via Antigravity -> Fable 5.2, sem grok/grok-4.7
         let r_gemini = reserva_do_funcionario(
             &rev,
             &empty_rankings,
             PerfilBenchmark::Desempenho,
             &empty_op,
-            Some(("claude", "fable")),
+            Some(("claude", "opus")),
             Some(("antigravity", "gemini-4-neon")),
             5,
         );
@@ -5278,7 +5691,7 @@ mod testes_grupo_antigravity {
             .collect();
         assert_eq!(
             &modelos[..2],
-            &[("claude", "opus"), ("antigravity", "claude-opus-5-5")]
+            &[("antigravity", "claude-opus-5-5"), ("claude", "fable")]
         );
         assert!(!modelos.contains(&("grok", "grok-4.7")));
     }
@@ -5299,7 +5712,7 @@ mod testes_grupo_antigravity {
         let rankings = HashMap::new();
         let lim: HashSet<String> = ["antigravity:gemini".to_string()].into();
 
-        // Modo benchmark: sem outra família livre e padrão bloqueado -> degrada para claude/fable com aviso
+        // Modo benchmark: sem outra família livre e padrão bloqueado -> degrada para claude/opus (#1 AA v5.1) com aviso
         let r_bench = resolver_modelo(
             &rev,
             &rankings,
@@ -5311,7 +5724,7 @@ mod testes_grupo_antigravity {
             },
         );
         assert_eq!(r_bench.harness, "claude");
-        assert_eq!(r_bench.modelo, "fable");
+        assert_eq!(r_bench.modelo, "opus");
         assert_eq!(r_bench.origem, "fallback");
         assert!(r_bench.motivo.contains("não cross-model"));
 
@@ -5329,7 +5742,7 @@ mod testes_grupo_antigravity {
             },
         );
         assert_eq!(r_fixo.harness, "claude");
-        assert_eq!(r_fixo.modelo, "fable");
+        assert_eq!(r_fixo.modelo, "opus");
         assert!(r_fixo.motivo.contains("não cross-model"));
 
         // Com mesma_familia_se_nada = false (usado em reserva_do_funcionario): mantém padrão
@@ -5512,6 +5925,115 @@ mod testes_grupo_antigravity {
                 "aa {nome}"
             );
         }
+    }
+
+    #[test]
+    fn claude_56_mapeado_em_aa_kaggle_e_antigravity_ignorando_55() {
+        // AA: Opus 5.6 e Sonnet 5.6 mapeiam corretamente (inclusive formato "(Max, Default Fallback)")
+        assert_eq!(
+            mapear_nome_aa("Claude Opus 5.6 (Max, Default Fallback)"),
+            Some(("claude", "opus", "max"))
+        );
+        assert_eq!(
+            mapear_nome_aa("Claude Sonnet 5.6 (Max, Default Fallback)"),
+            Some(("claude", "sonnet", "max"))
+        );
+        assert_eq!(
+            esforco_do_nome_aa("Claude Opus 5.6 (Max, Default Fallback)", "high"),
+            "max"
+        );
+        assert_eq!(
+            esforco_do_nome_aa("Claude Sonnet 5.6 (High)", "max"),
+            "high"
+        );
+        // Versão aposentada 5.5 (mesmo com dígitos 6 no sufixo, ex.: 2026) não deve sobrescrever 5.6
+        assert_eq!(mapear_nome_aa("Claude Opus 5.5 (Max)"), None);
+        assert_eq!(mapear_nome_aa("Claude Opus 5.5 (2026)"), None);
+        assert_eq!(mapear_nome_aa("Claude Sonnet 5.5 (High)"), None);
+        // Haiku 5.5 segue ativo
+        assert_eq!(
+            mapear_nome_aa("Claude Haiku 5.5 (Max)"),
+            Some(("claude", "haiku", "max"))
+        );
+
+        let payload_aa = serde_json::json!({
+            "data": [
+                {
+                    "name": "Claude Opus 5.6 (Max, Default Fallback)",
+                    "evaluations": { "artificial_analysis_intelligence_index": 64.8 },
+                    "pricing": { "price_1m_input_tokens": 4.0, "price_1m_output_tokens": 20.0 }
+                },
+                {
+                    "name": "Claude Opus 5.6 (High)",
+                    "evaluations": { "artificial_analysis_intelligence_index": 61.2 },
+                    "pricing": { "price_1m_input_tokens": 4.0, "price_1m_output_tokens": 20.0 }
+                },
+                {
+                    "name": "Claude Opus 5.5 (Max)",
+                    "evaluations": { "artificial_analysis_intelligence_index": 55.0 },
+                    "pricing": { "price_1m_input_tokens": 4.0, "price_1m_output_tokens": 20.0 }
+                },
+                {
+                    "name": "Claude Sonnet 5.6 (Max, Default Fallback)",
+                    "evaluations": { "artificial_analysis_intelligence_index": 59.1 },
+                    "pricing": { "price_1m_input_tokens": 2.0, "price_1m_output_tokens": 10.0 }
+                }
+            ]
+        });
+        let (lidos, map) = parsear_artificial_analysis(&payload_aa);
+        assert_eq!(lidos, 4);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map[0].modelo, "opus");
+        assert_eq!(map[0].esforco, "max");
+        assert_eq!(map[0].score, 64.8);
+        assert_eq!(map[1].modelo, "sonnet");
+        assert_eq!(map[1].esforco, "max");
+        assert_eq!(map[1].score, 59.1);
+
+        // Kaggle: aceita 5.6 / 5-6 e ignora 5.5 / 5-5
+        assert_eq!(
+            mapear_nome_kaggle("claude-opus-5-6", "Claude Opus 5.6", "Claude Opus 5.6 Max"),
+            Some(("claude", "opus", "max"))
+        );
+        assert_eq!(
+            mapear_nome_kaggle("claude-sonnet-5-6", "Claude Sonnet 5.6", ""),
+            Some(("claude", "sonnet", "max"))
+        );
+        assert_eq!(
+            mapear_nome_kaggle("claude-opus-5-5-default", "Claude Opus 5.5", ""),
+            None
+        );
+        assert_eq!(
+            mapear_nome_kaggle("claude-sonnet-5-5-default", "Claude Sonnet 5.5", ""),
+            None
+        );
+
+        // Antigravity: quando anunciar 5-6 nas opções da conta, escolhe 5-6 sobre 5-5 automaticamente
+        let o = |v: &str, n: &str| OpcaoDaConta {
+            valor: v.into(),
+            nome: n.into(),
+        };
+        let mut op = OpcoesAgentes::new();
+        op.insert(
+            "antigravity".into(),
+            OpcoesAgente {
+                modelos: vec![
+                    o("claude-opus-5-5", "Claude Opus 5.5"),
+                    o("claude-opus-5-6", "Claude Opus 5.6"),
+                    o("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+                    o("claude-sonnet-5-6", "Claude Sonnet 5.6"),
+                ],
+                esforcos: vec![o("high", "High"), o("max", "Max")],
+            },
+        );
+        assert_eq!(
+            claude_no_antigravity(&op, "opus").as_deref(),
+            Some("claude-opus-5-6")
+        );
+        assert_eq!(
+            claude_no_antigravity(&op, "sonnet").as_deref(),
+            Some("claude-sonnet-5-6")
+        );
     }
 }
 

@@ -1109,6 +1109,101 @@ describe('Consumo, Máquinas e Busca', () => {
     assert.match(gaveta.textContent, /Abrir no chat/);
     assert.match(gaveta.textContent, /cache escrito/i);
     assert.match(gaveta.textContent, /Rotina/);
+    const compGav = gaveta.querySelector('[data-grafico="composicao-tokens"]');
+    assert.ok(compGav && compGav.querySelector('svg'), 'gaveta exibe barra de composição de tokens');
+    raiz.remove();
+  });
+
+  test('Consumo gráficos SVG: evolução diária interativa, rosca, composição de cache, anéis de limites e top conversas/tarefas', async () => {
+    const C = await import(js('lazy/n3b-consumo.js'));
+    assert.equal(C.taxaCachePct({ tokens_entrada: 20, tokens_cache_gravada: 10, tokens_cache_lida: 70 }), 70);
+    assert.equal(C.taxaCachePct({ tokens_entrada: 0, tokens_cache_gravada: 0, tokens_cache_lida: 0 }), null);
+    assert.equal(C.rotuloDiaCurto('2026-12-23'), '23/12');
+
+    globalThis.fetch = fetchFalso({
+      'GET /api/v1/agentes/limites': {
+        atualizado_em: Date.now(),
+        contas: [{
+          provedor: 'claude',
+          conta_id: 'c1',
+          apelido: 'Principal',
+          escopo: 'pessoal',
+          estado_conta: 'ativa',
+          grupos: [{ grupo_cota: 'padrao', uso_5h_pct: 42, uso_semanal_pct: 64, livre: true, ritmo_pct: 120, volta_semanal_em: Date.now() + 86400000 }],
+          semanas_anteriores: [
+            { grupo_cota: 'padrao', semana_fim: Date.now() - 86400000, pico_uso_pct: 92, tokens_entrada: 400000, tokens_saida: 80000 },
+            { grupo_cota: 'padrao', semana_fim: Date.now() - 8 * 86400000, pico_uso_pct: 55, tokens_entrada: 200000, tokens_saida: 30000 },
+          ],
+        }],
+        resumo_por_grupo: [{ provedor: 'claude', grupo_cota: 'padrao', contas_total: 2, contas_livres: 1, menor_uso_pct: 42 }],
+        esperas_ativas_qtd: 1,
+      },
+      'GET /api/v1/config/agentes/consumo': {
+        de: '2026-12-17',
+        ate: '2026-12-23',
+        agrupar: 'modelo',
+        total: { turnos: 30, sessoes: 8, tokens_entrada: 100000, tokens_saida: 25000, tokens_cache_gravada: 50000, tokens_cache_lida: 325000, custo_estimado_micros: 12_400_000 },
+        custos: [],
+        linhas: [
+          { chave: 'claude-opus', turnos: 18, sessoes: 5, tokens_entrada: 60000, tokens_saida: 15000, tokens_cache_gravada: 30000, tokens_cache_lida: 200000, custo_estimado_micros: 8_400_000, participacao_pct: 68 },
+          { chave: 'gemini-neon', turnos: 12, sessoes: 3, tokens_entrada: 40000, tokens_saida: 10000, tokens_cache_gravada: 20000, tokens_cache_lida: 125000, custo_estimado_micros: 4_000_000, participacao_pct: 32 },
+        ],
+        por_dia: [
+          { dia: '2026-12-21', turnos: 8, sessoes: 2, tokens_entrada: 20000, tokens_saida: 5000, tokens_cache_gravada: 10000, tokens_cache_lida: 80000, custo_estimado_micros: 3_100_000 },
+          { dia: '2026-12-22', turnos: 10, sessoes: 3, tokens_entrada: 35000, tokens_saida: 9000, tokens_cache_gravada: 18000, tokens_cache_lida: 110000, custo_estimado_micros: 4_200_000 },
+          { dia: '2026-12-23', turnos: 12, sessoes: 3, tokens_entrada: 45000, tokens_saida: 11000, tokens_cache_gravada: 22000, tokens_cache_lida: 135000, custo_estimado_micros: 5_100_000 },
+        ],
+      },
+      'GET /api/orq/gasto': {
+        total: { tokens_total: 500000, tokens_entrada: 100000, tokens_cache_gravada: 50000, tokens_cache_lida: 325000, custo_usd: 12.4, origem_custo: 'estimado' },
+        por_modelo: [
+          { agente: 'claude', modelo: 'claude-opus-5-5', tokens_total: 305000, custo_usd: 8.4 },
+          { agente: 'antigravity', modelo: 'gemini-4-neon', tokens_total: 195000, custo_usd: 4.0 },
+        ],
+        por_pedido: [
+          { sessao: 's-1', titulo: 'Otimização VPS', agente: 'claude', modelo: 'claude-opus-5-5', gasto: { tokens_total: 305000, custo_micros: 8_400_000, custo_usd: 8.4 } },
+        ],
+        por_tarefa: [
+          { tarefa_id: 't-1', titulo: 'Latência /api/orq/estado', status: 'andamento', gasto: { tokens_total: 305000, custo_micros: 8_400_000, custo_usd: 8.4 } },
+        ],
+      },
+    });
+
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const v = new C.VistaConsumo(raiz);
+    v.render();
+    await assentar();
+    assert.ok(raiz.querySelectorAll('svg.n3b-cons-anel').length >= 3, 'Limites exibe medidores circulares SVG');
+    assert.ok(raiz.querySelector('svg.n3b-cons-svg-sem'), 'Limites exibe gráfico de semanas anteriores');
+    assert.match(raiz.textContent, /ritmo 120%/i);
+
+    v.definirSubvista('tokens');
+    await assentar();
+    const grafDia = raiz.querySelector('[data-grafico="evolucao-diaria"]');
+    assert.ok(grafDia && grafDia.querySelector('svg.n3b-cons-svg-dia'), 'Tokens exibe gráfico de evolução diária');
+    assert.equal(grafDia.querySelectorAll('g[data-dia-barra]').length, 3);
+    // Focar barra antiga atualiza o inspetor acima do gráfico
+    grafDia.querySelector('g[data-dia-barra="2026-12-21"]').dispatch('mouseenter');
+    assert.match(grafDia.querySelector('.n3b-cons-inspetor').textContent, /2026-12-21/);
+    // Trocar métrica do gráfico para Tokens renderiza barras empilhadas de cache
+    grafDia.querySelector('button[data-valor="tokens"]').dispatch('click');
+    assert.ok(raiz.querySelector('.n3b-g-barra-cl'), 'modo Tokens exibe barras empilhadas com cache lido');
+    const donutTok = raiz.querySelector('[data-grafico="distribuicao"]');
+    assert.ok(donutTok && donutTok.querySelector('svg.n3b-cons-donut-svg'), 'Tokens exibe gráfico de rosca');
+    const compTok = raiz.querySelector('[data-grafico="composicao-tokens"]');
+    assert.ok(compTok && compTok.querySelector('svg.n3b-cons-comp-svg'), 'Tokens exibe composição de cache');
+    assert.match(raiz.textContent, /Cache hit 68%/);
+
+    v.definirSubvista('conversas');
+    await assentar();
+    const topConv = raiz.querySelector('[data-grafico="top-conversas"]');
+    assert.ok(topConv && topConv.querySelector('button[data-rank-sessao="s-1"]'), 'Conversas exibe ranking clicável');
+    assert.ok(raiz.querySelector('[data-grafico="top-tarefas"]'), 'Conversas exibe tarefas que mais gastaram');
+    const donutConv = raiz.querySelector('[data-grafico="distribuicao"]');
+    assert.ok(donutConv && donutConv.querySelector('svg.n3b-cons-donut-svg'), 'Conversas exibe rosca por modelo');
+    raiz.querySelector('button[data-rank-sessao="s-1"]').dispatch('click');
+    assert.ok(raiz.querySelector('[data-gaveta-conversa="s-1"]'), 'clicar na barra do ranking abre a gaveta');
     raiz.remove();
   });
 
@@ -1127,6 +1222,54 @@ describe('Consumo, Máquinas e Busca', () => {
     const B = await import(js('lazy/n3b-busca.js'));
     const g = B.agrupar([{ tipo: 'wiki', titulo: 'x' }, { tipo: 'conversa', titulo: 'y' }, { tipo: 'nada' }]);
     assert.deepEqual(g.map(([t]) => t), ['conversa', 'wiki']);
+  });
+
+  test('Busca (#105634): /api/v1/busca existe no servidor/esquema e abrirBusca renderiza 6 fontes sem erro de API', async () => {
+    logar();
+    const apiV1Rs = readFileSync(new URL('../crates/servico/src/api_v1.rs', import.meta.url), 'utf8');
+    assert.match(apiV1Rs, /\("GET",\s*"\/api\/v1\/busca"\)/, 'GET /api/v1/busca precisa estar em api_v1::ROTAS');
+    const esquema = JSON.parse(readFileSync(new URL('../docs/api-v1.schema.json', import.meta.url), 'utf8'));
+    assert.ok(esquema.paths['/api/v1/busca']?.get, 'GET /api/v1/busca precisa estar no api-v1.schema.json');
+
+    const { aoErroApi } = await import(js('api.js'));
+    const errosApi = [];
+    aoErroApi((ev) => errosApi.push(ev));
+    const abertos = [];
+    const offAbrir = E.ouvir('abrir-sessao', (d) => abertos.push(d));
+    const f = fetchFalso({
+      'GET /api/v1/busca': {
+        resultados: [
+          { tipo: 'conversa', id: 'ses-orcamento-ativa', titulo: 'Revisão de orçamento', trecho: 'Planejamento D1', quando: Date.now() },
+          { tipo: 'tarefa', id: 'tar-1', titulo: 'Fechar orçamento', trecho: 'Consolidar custos' },
+          { tipo: 'drive', id: '7', titulo: 'orcamento-plano.md', trecho: 'relatorios/orcamento-plano.md', caminho: 'relatorios/orcamento-plano.md' },
+          { tipo: 'wiki', id: 'principal:wiki/orcamento.md', titulo: 'Guia orçamento', trecho: 'documentacao wiki', caminho: 'wiki/orcamento.md' },
+          { tipo: 'memoria', id: '12', titulo: 'Regra orçamento', trecho: 'decisao duradoura' },
+          { tipo: 'arquivo', id: 'docs/orcamento-q4.md', titulo: 'orcamento-q4.md', trecho: 'docs/orcamento-q4.md', caminho: 'docs/orcamento-q4.md' },
+        ],
+      },
+    });
+    globalThis.fetch = f;
+    try {
+      const B = await import(js('lazy/n3b-busca.js'));
+      const dlg = B.abrirBusca('orcamento');
+      await assentar(16);
+      assert.equal(errosApi.length, 0, `sem erro de API: ${JSON.stringify(errosApi)}`);
+      assert.equal(f.pedidos.length, 1);
+      assert.equal(f.pedidos[0].caminho, '/api/v1/busca');
+      assert.equal(f.pedidos[0].busca.get('q'), 'orcamento');
+      assert.equal(f.pedidos[0].busca.get('area'), 'trabalho');
+      const grupos = [...dlg.querySelectorAll('.n3b-busca-grupo')].map((s) => s.getAttribute('data-tipo'));
+      assert.deepEqual(grupos, ['conversa', 'tarefa', 'drive', 'wiki', 'memoria', 'arquivo']);
+      const btConv = dlg.querySelector('.n3b-busca-item[data-tipo="conversa"]');
+      assert.ok(btConv);
+      btConv.dispatch('click');
+      assert.equal(abertos.length, 1);
+      assert.equal(abertos[0].sessao, 'ses-orcamento-ativa');
+      dlg.remove();
+    } finally {
+      aoErroApi(null);
+      offAbrir();
+    }
   });
 
   test('urlDe: toda ida das telas N3-B cai numa URL que o rotaAtual conhece', async () => {
@@ -1293,6 +1436,32 @@ describe('Ajustes do @rev-codigo (#2862)', () => {
     await aprovar();
     const p = globalThis.fetch.pedidos.find((x) => x.caminho === '/api/orq/subidas/lotes/aprovar');
     assert.deepEqual(p.corpo, { entregas: [801], sha_esperado: { 801: ent.sha }, commit_confirmado: ent.sha });
+    raiz.remove();
+  });
+
+  test('Subir: entrega via dona (ou com migration) aprova em /api/orq/subidas/entregas/:id/aprovar', async () => {
+    const ent = { id: 802, estado: 'pronta', produto: 'painel', branch: 'fix/dona', sha: '9a8b7c6d5e4f3210', sobe: 'dona', conversa_id: 10 };
+    globalThis.fetch = fetchFalso({
+      'GET /api/orq/estado': () => ({ entregas: [ent] }),
+      'POST /api/orq/subidas/entregas/802/aprovar': { ok: true, id: 802, estado: 'aprovada' },
+    });
+    E.estado.orqEstado = { entregas: [ent] };
+    const { VistaSubir } = await import(js('lazy/orq-subir.js'));
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const vs = new VistaSubir(raiz);
+    vs.definirSubvista('esperando');
+    await assentar();
+    raiz.querySelector('article[data-entrega="802"]').querySelector('[data-acao="aprovar-entrega"]').dispatch('click');
+    await assentar();
+    const dlg = ultimoDialogo();
+    assert.match(dlg.textContent, /conversa dona/);
+    dlg.querySelector('[data-confirmar]').dispatch('click');
+    await assentar(16);
+    assert.equal(globalThis.fetch.pedidos.filter((x) => x.caminho === '/api/orq/subidas/lotes/aprovar').length, 0);
+    const p = globalThis.fetch.pedidos.find((x) => x.caminho === '/api/orq/subidas/entregas/802/aprovar');
+    assert.ok(p, 'deve chamar POST /api/orq/subidas/entregas/802/aprovar');
+    assert.deepEqual(p.corpo, { sha_esperado: ent.sha, commit_confirmado: ent.sha });
     raiz.remove();
   });
 

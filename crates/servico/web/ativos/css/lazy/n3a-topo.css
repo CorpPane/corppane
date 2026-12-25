@@ -173,11 +173,32 @@ button.n3a-acesso-selo:focus-visible {
   .n3a-topo-acesso-mob {
     display: none;
   }
+
+  .n3a-topo-esq > .n3a-ident-ag {
+    margin-right: 4px;
+    padding-right: 8px;
+    border-right: 1px solid var(--linha);
+  }
+
+  .n3a-topo-esq > .n3a-ident-ag:last-child {
+    margin-right: 0;
+    padding-right: 0;
+    border-right: 0;
+  }
+}
+
+/* Evita duplicar provedor/modelo e pasta: quando a barra resumida já exibe identidade, oculta .conv-meta e o símbolo irmão */
+.painel-conversa:has(:is(.n3a-topo-bar, .n3a-cab-ident-bar)[data-tem-ident="1"]:not([hidden])) .conv-sub > :is(.conv-meta, [data-sim-de]) {
+  display: none;
 }
 
 @container conversa (max-width: 620px) {
   .n3a-topo-bar {
     display: none;
+  }
+
+  .n3a-cab-ident-bar:not([hidden]) {
+    display: flex;
   }
 
   .n3a-topo-acesso-mob:not([hidden]) {
@@ -262,8 +283,10 @@ button.n3a-acesso-selo:focus-visible {
   align-items: center;
   flex: none;
 }
+/* No desktop (>= 621px), identidade e #ID vivem na barra única .n3a-topo-bar;
+   esta faixa só aparece no mobile (<= 620px) via @container conversa. */
 .n3a-cab-ident-bar {
-  display: flex;
+  display: none;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;

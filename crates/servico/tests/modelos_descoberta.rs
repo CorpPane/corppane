@@ -16,8 +16,11 @@ use servico::agentes_rotas_extra::listar_modelos_equipe;
 use servico::autenticacao::Ator;
 use servico::config::{Papel, TipoAtor};
 use servico::modelos_descoberta::{
-    CHAVE_MODELOS_CONHECIDOS, CHAVE_MODELOS_LYBER, extrair_modelos_de_agentes_estado,
-    registrar_modelos_provedor, sincronizar_modelos_lyber_com_fetcher,
+    AlvoVersaoAdaptador, CHAVE_MODELOS_CONHECIDOS, CHAVE_MODELOS_LYBER, CHAVE_VERSOES_ADAPTADORES,
+    extrair_modelos_de_agentes_estado, listar_versoes_disponiveis_cache,
+    registrar_modelos_novos_benchmarks, registrar_modelos_provedor,
+    sincronizar_modelos_das_contas_medidas, sincronizar_modelos_lyber_com_fetcher,
+    verificar_versoes_adaptadores_com_fetcher,
 };
 use servico::seguranca::{Credencial, Identidade};
 use servico::util;
@@ -412,4 +415,262 @@ async fn sync_lyber_com_cofre_popula_roteador_equipe_e_avisa_novo_modelo() {
     .expect("deve resolver conta lyber para modelo dinâmico");
     assert_eq!(conta_resolvida.conta_id, "ct_lyber_01");
     assert_eq!(conta_resolvida.tipo, "chave_api");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn radar_versoes_emite_aviso_dedup_e_respeita_baseline_e_cache() {
+    let amb = subir().await;
+    let pool = amb.srv.banco.pool_nucleo();
+
+    let alvos = vec![
+        AlvoVersaoAdaptador {
+            componente: "claude-agent-acp".to_owned(),
+            provedor: "claude".to_owned(),
+            rotulo: "Adaptador Claude (claude-agent-acp)".to_owned(),
+            fonte: "npm:@agentclientprotocol/claude-agent-acp".to_owned(),
+            url_consulta: "https://registry.npmjs.org/@agentclientprotocol/claude-agent-acp/latest"
+                .to_owned(),
+            versao_referencia: Some("0.119.2".to_owned()),
+            versao_maxima_exclusiva: Some("0.120.0".to_owned()),
+            sempre_requer_tabela: false,
+        },
+        AlvoVersaoAdaptador {
+            componente: "opencode".to_owned(),
+            provedor: "opencode".to_owned(),
+            rotulo: "OpenCode".to_owned(),
+            fonte: "github:anomalyco/opencode".to_owned(),
+            url_consulta: "https://api.github.com/repos/anomalyco/opencode/releases/latest"
+                .to_owned(),
+            versao_referencia: Some("2.5.1".to_owned()),
+            versao_maxima_exclusiva: Some("2.6.0".to_owned()),
+            sempre_requer_tabela: false,
+        },
+        AlvoVersaoAdaptador {
+            componente: "dsh".to_owned(),
+            provedor: "deepseek".to_owned(),
+            rotulo: "DeepSeek Harness (dsh)".to_owned(),
+            fonte: "npm:@deepseek-ai/dsh".to_owned(),
+            url_consulta: "https://registry.npmjs.org/@deepseek-ai/dsh/latest".to_owned(),
+            versao_referencia: None,
+            versao_maxima_exclusiva: None,
+            sempre_requer_tabela: false,
+        },
+    ];
+
+    let chamadas = Arc::new(AtomicUsize::new(0));
+    let c1 = Arc::clone(&chamadas);
+    let r1 = verificar_versoes_adaptadores_com_fetcher(&amb.srv, true, Some(alvos.clone()), move |u| {
+        let c = Arc::clone(&c1);
+        async move {
+            c.fetch_add(1, Ordering::SeqCst);
+            if u.contains("claude-agent-acp") {
+                Ok(json!({"version": "0.120.0"}))
+            } else if u.contains("opencode") {
+                Ok(json!({"tag_name": "v2.5.1", "draft": false, "prerelease": false}))
+            } else {
+                Ok(json!({"version": "0.3.0-rc.4"}))
+            }
+        }
+    })
+    .await
+    .expect("primeira checagem de versões");
+
+    assert_eq!(r1.consultados, 3);
+    assert_eq!(r1.com_sucesso, 3);
+    // Só `claude-agent-acp` é mais nova (`opencode` está em dia, `dsh` faz baseline silencioso).
+    assert_eq!(r1.novas_avisadas.len(), 1);
+    assert_eq!(r1.novas_avisadas[0].componente, "claude-agent-acp");
+    assert_eq!(r1.novas_avisadas[0].versao_disponivel, "0.120.0");
+    assert!(r1.novas_avisadas[0].requer_tabela);
+
+    let avisos_adm: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT chave_dedupe, titulo, rota_destino FROM avisos_central \
+          WHERE destinatario = 'adm' AND chave_dedupe LIKE 'versao_nova:%'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(avisos_adm.len(), 1);
+    assert_eq!(avisos_adm[0].0, "versao_nova:claude-agent-acp:0.120.0");
+    assert!(avisos_adm[0].1.contains("0.120.0"));
+    assert!(avisos_adm[0].1.contains("0.119.2"));
+    assert_eq!(avisos_adm[0].2, "/equipe/modelos");
+
+    // Cache no banco gravado corretamente e leitura sem rede (`listar_versoes_disponiveis_cache`) funciona.
+    let raw_cfg: String =
+        sqlx::query_scalar("SELECT valor FROM empresa_config WHERE chave = ?1")
+            .bind(CHAVE_VERSOES_ADAPTADORES)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(raw_cfg.contains("0.120.0"));
+
+    // Segunda chamada com `!forcar` dentro da janela de 6h não chama rede.
+    let c2 = Arc::clone(&chamadas);
+    let r2 = verificar_versoes_adaptadores_com_fetcher(&amb.srv, false, Some(alvos.clone()), move |_| {
+        let c = Arc::clone(&c2);
+        async move {
+            c.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"version": "9.9.9"}))
+        }
+    })
+    .await
+    .expect("cache");
+    assert_eq!(chamadas.load(Ordering::SeqCst), 3, "cache deve evitar rede");
+    assert!(r2.novas_avisadas.is_empty());
+    assert_eq!(r2.disponiveis.len(), 1);
+
+    // Chamada forçada com a MESMA versão 0.120.0 não reemite aviso duplicado.
+    let c3 = Arc::clone(&chamadas);
+    let r3 = verificar_versoes_adaptadores_com_fetcher(&amb.srv, true, Some(alvos), move |u| {
+        let c = Arc::clone(&c3);
+        async move {
+            c.fetch_add(1, Ordering::SeqCst);
+            if u.contains("claude-agent-acp") {
+                Ok(json!({"version": "0.120.0"}))
+            } else if u.contains("opencode") {
+                Ok(json!({"tag_name": "v2.5.1", "draft": false, "prerelease": false}))
+            } else {
+                Ok(json!({"version": "0.3.0-rc.4"}))
+            }
+        }
+    })
+    .await
+    .expect("forçada idempotente");
+    assert!(r3.novas_avisadas.is_empty(), "não deve reavisar mesma versão");
+
+    let qtd_avisos: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM avisos_central \
+          WHERE destinatario = 'adm' AND chave_dedupe LIKE 'versao_nova:%'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(qtd_avisos, 1);
+
+    // `listar_versoes_disponiveis_cache` devolve `claude-agent-acp` (0.120.0 > versão em dados/agentes.toml).
+    let disp_cache = listar_versoes_disponiveis_cache(&amb.srv).await;
+    assert!(
+        disp_cache
+            .iter()
+            .any(|v| v.componente == "claude-agent-acp" && v.versao_disponivel == "0.120.0"),
+        "cache vivo deveria conter claude-agent-acp 0.120.0: {disp_cache:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn radar_modelos_kaggle_e_contas_medidas_fazem_baseline_e_alertam_novos() {
+    let amb = subir().await;
+    let pool = amb.srv.banco.pool_nucleo();
+
+    // 1) Kaggle Benchmarks: 1ª rodada absorve legados sem avisar; 2ª com modelo novo gera 1 aviso.
+    let mut boards_1 = HashMap::new();
+    boards_1.insert(
+        "livebench".to_owned(),
+        json!({
+            "rows": [
+                {"modelVersionSlug": "claude-3.5-sonnet", "modelVersionName": "Claude 3.5 Sonnet", "modelVersionConfigName": ""},
+                {"modelVersionSlug": "claude-opus-5.5", "modelVersionName": "Claude Opus 5.5", "modelVersionConfigName": "max"}
+            ]
+        }),
+    );
+    let novos_bm_1 = registrar_modelos_novos_benchmarks(&amb.srv, &boards_1)
+        .await
+        .expect("baseline kaggle");
+    assert!(novos_bm_1.is_empty());
+
+    let mut boards_2 = HashMap::new();
+    boards_2.insert(
+        "livebench".to_owned(),
+        json!({
+            "rows": [
+                {"modelVersionSlug": "claude-3.5-sonnet", "modelVersionName": "Claude 3.5 Sonnet", "modelVersionConfigName": ""},
+                {"modelVersionSlug": "claude-opus-5.7", "modelVersionName": "Claude Opus 5.7", "modelVersionConfigName": "high"},
+                {"modelVersionSlug": "claude-opus-5.7", "modelVersionName": "Claude Opus 5.7", "modelVersionConfigName": "max"}
+            ]
+        }),
+    );
+    let novos_bm_2 = registrar_modelos_novos_benchmarks(&amb.srv, &boards_2)
+        .await
+        .expect("novo modelo kaggle");
+    assert_eq!(novos_bm_2, vec!["claude-opus-5.7".to_owned()]);
+
+    let tit_bm: String = sqlx::query_scalar(
+        "SELECT titulo FROM avisos_central \
+          WHERE destinatario = 'adm' AND chave_dedupe = 'modelo_novo:benchmarks_kaggle:claude-opus-5.7'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(tit_bm.contains("claude-opus-5.7"));
+
+    // 2) Contas ACP (`opcoes_json`): 1ª varredura grava baseline; 2ª com novo modelo alerta.
+    let agora = util::agora_unix();
+    sqlx::query(
+        "INSERT OR IGNORE INTO nos_usuarios_so \
+         (no_id, dono_pessoa, usuario_so_fixado, sistema_op, impressao_chave_no, pareado_em) \
+         VALUES ('no-radar-1', 'adm', 'adm', 'linux', 'fp-radar-1', ?1)",
+    )
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+    let hash64 = "1".repeat(64);
+    sqlx::query(
+        "INSERT INTO agentes_contas \
+         (conta_id, escopo_conta, dono_pessoa, provedor, tipo, variante, apelido, quem_usa, \
+          estado_tecnico, pausada, estado_conta, motivo_estado, ciclo, chave_cofre_id, \
+          cobranca_confirmada_por, cobranca_confirmada_em, cobranca_aviso_versao, \
+          risco_aceito_por, risco_aceito_em, risco_aviso_versao, \
+          criada_por, desafio_tipo, desafio_hash, etag, criada_em, conectada_em, atualizada_em) \
+         VALUES ('ct_cl_radar_01', 'time', NULL, 'claude', 'login_assinatura', '', 'Claude Radar', \
+                 'todos', 'ativa', 0, 'ativa', '', 'vigente', NULL, 'adm', ?2, 'cob-1', \
+                 'adm', ?2, 'risco-1', \
+                 'adm', 'admin_nivel3', ?1, 'etag-cl-r1', ?2, ?2, ?2)",
+    )
+    .bind(&hash64)
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO agentes_contas_perfis \
+         (conta_id, no_id, perfil_nome, origem, estado_local, motivo_local, conduzido_por, \
+          opcoes_json, opcoes_medidas_em, opcoes_versao_cli, conferido_em, criado_em, atualizado_em) \
+         VALUES ('ct_cl_radar_01', 'no-radar-1', 'p-radar-1', 'login_conduzido', 'pronto', '', 'adm', \
+                 ?1, ?2, '0.112.0', ?2, ?2, ?2)",
+    )
+    .bind(r#"{"modelos":[{"id":"claude-opus-5-5"}]}"#)
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let n1 = sincronizar_modelos_das_contas_medidas(&amb.srv)
+        .await
+        .expect("baseline acp");
+    assert_eq!(n1, 0);
+
+    sqlx::query(
+        "UPDATE agentes_contas_perfis SET opcoes_json = ?1 WHERE conta_id = 'ct_cl_radar_01'",
+    )
+    .bind(r#"{"modelos":[{"id":"claude-opus-5-5"},{"id":"claude-opus-5-6"}]}"#)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let n2 = sincronizar_modelos_das_contas_medidas(&amb.srv)
+        .await
+        .expect("novo modelo acp");
+    assert_eq!(n2, 1);
+
+    let avisos_acp: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM avisos_central \
+          WHERE destinatario = 'adm' AND chave_dedupe = 'modelo_novo:claude:claude-opus-5-6'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(avisos_acp, 1);
 }

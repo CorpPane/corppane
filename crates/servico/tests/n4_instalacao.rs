@@ -29,8 +29,9 @@ use nucleo_redesenho::atualizacao_p11::manifesto::{
 };
 use serde_json::Value;
 use servico::c8_instalacao::{
-    ArquivoFeed, FutFeed, ROTAS, TransporteFeedAtualizacao, TransporteFeedInjetado, VERSAO_BINARIO,
-    VERSAO_SEQ_BINARIO,
+    ArquivoFeed, ConfigC8Instalacao, FutFeed, FutFonte, ROTAS, RespostaFonte,
+    TransporteFeedAtualizacao, TransporteFeedInjetado, VERSAO_BINARIO, VERSAO_SEQ_BINARIO,
+    VerificadorFonteGit, VerificadorFonteInjetado,
 };
 
 const INSTALACAO: &str = "/api/v1/config/instalacao";
@@ -911,4 +912,149 @@ async fn aplicar_atualizacao_valida_papeis_estado_e_audita() {
     assert_eq!(v["ok"], true);
     assert_eq!(v["versao_alvo"], "99.0.0");
     assert_eq!(v["modo"], "manual");
+}
+
+struct FonteFalsa {
+    resp: Mutex<Result<RespostaFonte, String>>,
+    chamadas: AtomicUsize,
+}
+
+impl VerificadorFonteGit for FonteFalsa {
+    fn verificar<'a>(
+        &'a self,
+        _repo_dir: &'a std::path::Path,
+        _remoto: &'a str,
+        _branch: &'a str,
+    ) -> FutFonte<'a> {
+        self.chamadas.fetch_add(1, Ordering::SeqCst);
+        let res = self.resp.lock().unwrap().clone();
+        Box::pin(async move { res.map_err(|m| Recusa::nova(502, m)) })
+    }
+}
+
+#[tokio::test]
+async fn modo_fonte_verifica_git_aplica_por_gatilho_systemd_e_trava_duplicata() {
+    let dir_gatilho = std::env::temp_dir().join(format!(
+        "corppane-c8-gatilho-{}",
+        servico::util::agora_unix()
+    ));
+    std::fs::create_dir_all(&dir_gatilho).unwrap();
+    let arq_gatilho = dir_gatilho.join("atualizar-pedido.json");
+    let _ = std::fs::remove_file(&arq_gatilho);
+
+    let fonte = Arc::new(FonteFalsa {
+        resp: Mutex::new(Ok(RespostaFonte {
+            sha_local: "1111111".to_owned(),
+            sha_remoto: "abcdef12".to_owned(),
+            url_remoto: Some("https://git.exemplo.com/corppane/corppane.git".to_owned()),
+            notas: "abcdef12 fix(claude): login conduzido\n98765432 feat(radar): novas versoes"
+                .to_owned(),
+            commits_a_frente: 2,
+        })),
+        chamadas: AtomicUsize::new(0),
+    });
+
+    let repo_dir_str = dir_gatilho.display().to_string();
+    let gatilho_str = arq_gatilho.display().to_string();
+    let fonte_cl = Arc::clone(&fonte);
+    let a = subir_com(move |c| {
+        let c8 = &mut c.cadernos.c8_instalacao;
+        c8.repo_dir = repo_dir_str.clone();
+        c8.repo_remoto = "codeberg".to_owned();
+        c8.repo_branch = "main".to_owned();
+        c8.gatilho_atualizacao = gatilho_str.clone();
+        c8.verificador_fonte = Some(VerificadorFonteInjetado(fonte_cl));
+        c8.intervalo_apos_falha_s = 0;
+    })
+    .await;
+
+    // 1. GET /config/atualizacoes informa modo_atualizacao = "fonte" e aplicador_pronto = true.
+    let g1 = ler(&a, TOK_ADM, ATUALIZACOES).await;
+    assert_eq!(g1.status, 200);
+    let j1 = g1.json();
+    assert_eq!(j1["verificacao_configurada"], true);
+    assert_eq!(j1["modo_atualizacao"], "fonte");
+    assert_eq!(j1["aplicador_pronto"], true);
+    assert_eq!(j1["fonte_configurada"]["remoto"], "codeberg");
+
+    // 2. POST /verificar consulta Git (sem Minisign e sem GitHub pago) e devolve versão + notas.
+    let rv = verificar(&a, TOK_ADM, "fonte-v1", "{}").await;
+    assert_eq!(rv.status, 200, "{}", String::from_utf8_lossy(&rv.corpo));
+    let jv = rv.json();
+    let alvo_esperado = format!("{VERSAO_BINARIO}+abcdef12");
+    assert_eq!(jv["modo"], "fonte");
+    assert_eq!(jv["ha_atualizacao"], true);
+    assert_eq!(jv["disponivel"]["versao"], alvo_esperado);
+    assert!(
+        jv["disponivel"]["notas"]
+            .as_str()
+            .unwrap()
+            .contains("fix(claude)")
+    );
+    assert_eq!(fonte.chamadas.load(Ordering::SeqCst), 1);
+
+    // 3. POST /aplicar grava o arquivo-gatilho atomicamente (202 Accepted) e grava histórico.
+    let corpo_ap = format!(r#"{{"versao":"{alvo_esperado}"}}"#);
+    let ra = aplicar(&a, TOK_ADM, "fonte-ap1", &corpo_ap).await;
+    assert_eq!(ra.status, 202, "{}", String::from_utf8_lossy(&ra.corpo));
+    let ja = ra.json();
+    assert_eq!(ja["iniciada"], true);
+    assert_eq!(ja["modo"], "gatilho_systemd");
+    assert_eq!(ja["versao_alvo"], alvo_esperado);
+
+    let conteudo_gatilho = std::fs::read_to_string(&arq_gatilho).expect("arquivo gatilho criado");
+    let json_gatilho: Value = serde_json::from_str(&conteudo_gatilho).unwrap();
+    assert_eq!(json_gatilho["versao_alvo"], alvo_esperado);
+    assert_eq!(json_gatilho["remoto"], "codeberg");
+    assert_eq!(json_gatilho["branch"], "main");
+    assert_eq!(json_gatilho["solicitado_por"], "adm");
+
+    // Histórico leve já aparece em ultimas_trocas.
+    let g2 = ler(&a, TOK_ADM, ATUALIZACOES).await.json();
+    assert!(
+        g2["ultimas_trocas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["versao_alvo"] == alvo_esperado && t["estado"] == "iniciada")
+    );
+
+    // 4. Segunda chamada simultânea (com outra chave de idempotência) devolve 409 em_curso.
+    let ra2 = aplicar(&a, TOK_ADM, "fonte-ap2", &corpo_ap).await;
+    assert_erro(&ra2, 409, "atualizacao.em_curso");
+
+    // 5. Quando o remoto volta a empatar com o local, verificar limpa `disponivel`.
+    *fonte.resp.lock().unwrap() = Ok(RespostaFonte {
+        sha_local: "abcdef12".to_owned(),
+        sha_remoto: "abcdef12".to_owned(),
+        url_remoto: Some("https://git.exemplo.com/corppane/corppane.git".to_owned()),
+        notas: String::new(),
+        commits_a_frente: 0,
+    });
+    let rv2 = verificar(&a, TOK_ADM, "fonte-v2", "{}").await;
+    assert_eq!(rv2.status, 200, "{}", String::from_utf8_lossy(&rv2.corpo));
+    assert_eq!(rv2.json()["ha_atualizacao"], false);
+    assert!(ler(&a, TOK_ADM, ATUALIZACOES).await.json()["disponivel"].is_null());
+
+    let _ = std::fs::remove_file(&arq_gatilho);
+    let _ = std::fs::remove_dir(&dir_gatilho);
+}
+
+#[test]
+fn modo_fonte_config_recusa_injecao_no_remoto_branch_e_caminho() {
+    let mut c = ConfigC8Instalacao::default();
+    assert!(c.conferir().is_ok());
+
+    c.repo_remoto = "--upload-pack=sh".to_owned();
+    assert!(c.conferir().is_err());
+    c.repo_remoto = "origin".to_owned();
+
+    c.repo_branch = "-malicioso".to_owned();
+    assert!(c.conferir().is_err());
+    c.repo_branch = "main..outro".to_owned();
+    assert!(c.conferir().is_err());
+    c.repo_branch = "main".to_owned();
+
+    c.repo_dir = "/opt/../etc".to_owned();
+    assert!(c.conferir().is_err());
 }

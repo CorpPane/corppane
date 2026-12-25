@@ -4,7 +4,7 @@ Gerado por `node scripts/avisos-de-terceiros.mjs` a partir do `Cargo.lock` (alvo
 
 Inclui todas as dependências diretas e transitivas, exceto as de teste. "binário" = entra no executável `motor`; "só compilação" = macro ou script de compilação que roda na compilação e não é ligado ao executável.
 
-Total: 434 (382 no binário). Licença fora da lista do M-62: 28 aprovadas, 0 pendentes.
+Total: 436 (384 no binário). Licença fora da lista do M-62: 28 aprovadas, 0 pendentes.
 
 Nenhuma dependência traz arquivo `NOTICE`. Quando trouxer, o texto aparece na seção "Avisos (NOTICE)" abaixo.
 
@@ -213,6 +213,7 @@ Para distribuir o executável, as licenças MIT, BSD, ISC, Zlib e Apache-2.0 ped
 | kurbo | 0.13.1 | Apache-2.0 OR MIT | binário | ok |
 | landlock | 0.4.8 | MIT OR Apache-2.0 | binário | ok |
 | libc | 0.2.191 | MIT OR Apache-2.0 | binário | ok |
+| libmimalloc-sys | 0.1.49 | MIT | binário | ok |
 | libsqlite3-sys | 0.30.1 | MIT | binário | ok |
 | linebender_resource_handle | 0.1.1 | Apache-2.0 OR MIT | binário | ok |
 | linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | binário | ok |
@@ -221,6 +222,7 @@ Para distribuir o executável, as licenças MIT, BSD, ISC, Zlib e Apache-2.0 ped
 | log | 0.4.35 | MIT OR Apache-2.0 | binário | ok |
 | matchit | 0.8.4 | MIT AND BSD-3-Clause | binário | ok |
 | memchr | 2.8.3 | Unlicense OR MIT | binário | ok |
+| mimalloc | 0.1.52 | MIT | binário | ok |
 | mime | 0.3.18 | MIT OR Apache-2.0 | binário | ok |
 | minisign-verify | 0.3.0 | MIT | binário | ok |
 | miniz_oxide | 0.8.9 | MIT OR Zlib OR Apache-2.0 | binário | ok |

@@ -372,10 +372,13 @@ pub const ROTAS: &[(&str, &str)] = &[
     // I-2g (`c5_cofres.rs`): C5 cofres externos, chaves, pedidos de chave e descoberta de integrações.
     ("GET", "/api/v1/conexoes/cofres"),
     ("POST", "/api/v1/conexoes/cofres"),
+    ("PATCH", "/api/v1/conexoes/cofres/{id}"),
     ("DELETE", "/api/v1/conexoes/cofres/{id}"),
     ("POST", "/api/v1/conexoes/cofres/{id}/testar"),
+    ("GET", "/api/v1/conexoes/cofres/{id}/itens"),
     ("PUT", "/api/v1/conexoes/cofres/{id}/acessos"),
     ("PUT", "/api/v1/conexoes/cofres/{id}/credencial"),
+    ("PUT", "/api/v1/conexoes/cofres/{id}/preferido"),
     ("GET", "/api/v1/conexoes/chaves"),
     ("POST", "/api/v1/conexoes/chaves"),
     ("PUT", "/api/v1/conexoes/chaves/{id}"),
@@ -813,6 +816,8 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("PUT", "/api/v1/config/voz"),
     ("POST", "/api/v1/voz/transcrever"),
     ("POST", "/api/v1/voz/falar"),
+    // N3B Busca geral (`busca_v1.rs`).
+    ("GET", "/api/v1/busca"),
 ];
 
 pub fn rotas() -> Router<Arc<Srv>> {
@@ -1135,6 +1140,7 @@ pub fn rotas() -> Router<Arc<Srv>> {
         .merge(crate::proxies_rotas::rotas())
         .merge(crate::config_sistema::rotas())
         .merge(crate::voz::rotas())
+        .merge(crate::busca_v1::rotas())
 }
 
 // ------------------------------------------------------------ formato
@@ -2088,7 +2094,10 @@ async fn sincronizar_modelos_equipe(
             &resumo,
             || async {
                 let _ = crate::modelos_descoberta::sincronizar_modelos_lyber(&srv, true).await;
-                let r = crate::benchmarks_sync::buscar_e_sincronizar_benchmarks(nucleo, &p, agora)
+                let (r, radar, novos_bm) =
+                    crate::benchmarks_sync::buscar_e_sincronizar_benchmarks_com_radar(
+                        &srv, nucleo, &p, agora, true,
+                    )
                     .await?;
                 crate::nucleo::ok_json(json!({
                     "ok": true,
@@ -2100,6 +2109,8 @@ async fn sincronizar_modelos_equipe(
                     "propostas": r.propostas,
                     "aplicadas": r.aplicadas,
                     "mudancas": r.mudancas,
+                    "versoes_disponiveis": radar.disponiveis,
+                    "modelos_novos_benchmarks": novos_bm,
                 }))
             },
         )

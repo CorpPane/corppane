@@ -1,0 +1,21 @@
+# Serviço oneshot disparado por `corppane-atualizar.path` quando o administrador clica
+# em "Atualizar" no portal (Configurações > Atualizações).
+# Roda no próprio cgroup, compila com o servidor no ar, faz backup dos binários e bancos
+# SQLite, troca atomicamente, confere /saude e reverte automaticamente se falhar.
+
+[Unit]
+Description=Atualizador do CorpPane compilado do codigo-fonte
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash /opt/corppane/src/scripts/atualizar-da-fonte.sh \
+  --pedido /var/lib/corppane/prod/atualizar-pedido.json \
+  --bin-dir /usr/local/bin \
+  --dados /var/lib/corppane/prod \
+  --servico corppane-servico@prod \
+  --saude-url http://127.0.0.1:4190/saude
+TimeoutStartSec=1800
+Nice=10
+IOSchedulingClass=best-effort

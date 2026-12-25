@@ -2843,6 +2843,12 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
     assert.match(pApp, /Audite permissões/i);
     const pPlug = promptRevisaoBiblioteca({ id: 'tema', nome: 'Tema', tipo: 'plugin', repositorio: 'https://github.com/CorpPane/plugin-tema', permissoes: ['tema'] });
     assert.match(pPlug, /Plugin de núcleo/);
+    const pSkill = promptRevisaoBiblioteca({ id: 'sk-backup', nome: 'Backup PG', tipo: 'skill', selo: 'verificado', autor: { login: 'devcom' }, repositorio: 'https://github.com/devcom/skill-backup', permissoes: ['leitura:infra'] });
+    assert.match(pSkill, /Skill/);
+    assert.match(pSkill, /@devcom/);
+    assert.match(pSkill, /verificado/);
+    const pTpl = promptRevisaoBiblioteca({ id: 'tpl-saas', nome: 'Time SaaS', tipo: 'template', repositorio: 'https://github.com/devcom/tpl-saas', permissoes: [] });
+    assert.match(pTpl, /Template/);
 
     const conexoesFonte = readFileSync(js('lazy/n4t-conexoes.js'), 'utf8');
     for (const trecho of ['lastpass', 'bitwarden', 'buscar-chave', 'adicionar-chave', 'testar-cofre']) {
@@ -3137,6 +3143,211 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       } finally {
         globalThis.fetch = fetchAntes;
       }
+    });
+  });
+
+  test('PainelChaves: Cofres conectados acima das chaves, paginação de 12 itens, filtro por cofre e destaque na página certa', async () => {
+    await comTela('admin', ANA, async ({ m }) => {
+      const { PainelChaves, CHAVES_POR_PAGINA } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      assert.equal(CHAVES_POR_PAGINA, 12);
+      m.chaves = Array.from({ length: 27 }, (_, i) => chaveMeta({
+        id: `ch_pag_${String(i + 1).padStart(2, '0')}`,
+        nome: `CHAVE_${String(i + 1).padStart(2, '0')}`,
+        escopo: i % 3 === 0 ? 'pessoal' : 'time',
+        dono_ou_app_id: i % 3 === 0 ? 'ana' : null,
+        cofre_id: i % 3 === 0 ? 'cf_9Lp4pess0002' : 'cf_7Hq2time0001',
+        sufixo_mascarado: `••••${String(1000 + i).slice(-4)}`,
+        criado_em: 100 + i,
+        rotacionado_em: 100 + i,
+        etag: `ep${i}`,
+      }));
+
+      const { raiz, p } = await painel(PainelChaves, { obter: async () => null });
+
+      // Ordem no DOM: Cofres conectados antes de No cofre (chaves).
+      const secoes = raiz.querySelectorAll('section[data-secao]').map((el) => el.getAttribute('data-secao'));
+      assert.deepEqual(secoes, ['cofres', 'chaves'], 'Cofres conectados aparece antes da lista de chaves');
+
+      // Página 1: 12 cartões, Anterior desabilitado, Próxima habilitado.
+      assert.equal(raiz.querySelectorAll('article.n4t-chave').length, 12);
+      assert.match(raiz.querySelector('[data-chaves-pag-info="1"]').textContent, /Mostrando 1–12 de 27 · Página 1 de 3/);
+      assert.ok(raiz.querySelector('button[data-acao="chaves-pag-ant"]').disabled);
+      assert.ok(!raiz.querySelector('button[data-acao="chaves-pag-prox"]').disabled);
+
+      // Próxima → página 2 (13–24)
+      raiz.querySelector('button[data-acao="chaves-pag-prox"]').dispatch('click');
+      assert.equal(raiz.querySelectorAll('article.n4t-chave').length, 12);
+      assert.equal(raiz.querySelectorAll('article.n4t-chave')[0].getAttribute('data-chave'), 'CHAVE_13');
+      assert.match(raiz.querySelector('[data-chaves-pag-info="1"]').textContent, /Mostrando 13–24 de 27 · Página 2 de 3/);
+      assert.ok(!raiz.querySelector('button[data-acao="chaves-pag-ant"]').disabled);
+
+      // Próxima → página 3 (25–27)
+      raiz.querySelector('button[data-acao="chaves-pag-prox"]').dispatch('click');
+      assert.equal(raiz.querySelectorAll('article.n4t-chave').length, 3);
+      assert.equal(raiz.querySelectorAll('article.n4t-chave')[2].getAttribute('data-chave'), 'CHAVE_27');
+      assert.ok(raiz.querySelector('button[data-acao="chaves-pag-prox"]').disabled);
+
+      // Busca filtra nas 27 chaves e volta para a página 1
+      const busca = raiz.querySelector('input[data-campo="buscar-chave"]');
+      busca.value = 'CHAVE_02';
+      busca.dispatch('input');
+      assert.equal(raiz.querySelectorAll('article.n4t-chave').length, 1);
+      assert.equal(raiz.querySelector('article.n4t-chave').getAttribute('data-chave'), 'CHAVE_02');
+      assert.equal(raiz.querySelector('[data-paginacao="chaves"]'), null, '1 página não mostra barra de paginação');
+
+      // Filtro por cofre filtra só as 9 chaves do cofre pessoal
+      busca.value = '';
+      busca.dispatch('input');
+      const selCofre = raiz.querySelector('select[data-campo="filtrar-cofre"]');
+      assert.ok(selCofre, 'seletor de filtro por cofre visível com >1 cofre');
+      selCofre.value = 'cf_9Lp4pess0002';
+      selCofre.dispatch('change');
+      assert.equal(raiz.querySelectorAll('article.n4t-chave').length, 9);
+      selCofre.value = '';
+      selCofre.dispatch('change');
+
+      // Destaque na chave #26 pula automaticamente para a página 3
+      p.destaque = 'CHAVE_26';
+      p._destaqueFocado = '';
+      p.paginaChaves = 1;
+      p.rec.aoMudar();
+      const card26 = raiz.querySelectorAll('article.n4t-chave').find((c) => c.getAttribute('data-chave') === 'CHAVE_26');
+      assert.ok(card26 && card26.getAttribute('data-destaque') === '1', 'destaque na página 3 visível');
+      assert.equal(p.paginaChaves, 3);
+    });
+  });
+
+  test('PainelChaves: extrai PAT do bloco gigante do Proton Pass, fecha diálogo anterior e mostra retorno visual ao conectar cofre', async () => {
+    await comTela('admin', ANA, async ({ m, des, envios, avisos }) => {
+      const { PainelChaves, extrairPatProtonPass } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      const patFake = 'pst_0123456789abcdef0123456789abcdef::AbCdEfGhIjKlMnOpQrStUvWxYz_9876';
+      const textoGigante = [
+        'These are the instructions you will need to follow for retrieving credentials.',
+        '# How to use pass-cli',
+        'PROTON_PASS_PERSONAL_ACCESS_TOKEN="" pass-cli login',
+        `- CRITICAL: Save the PAT token (\`${patFake}\`) in a safe place.`,
+      ].join('\n');
+
+      const ex = extrairPatProtonPass(textoGigante);
+      assert.deepEqual(ex, { token: patFake, extraido: true, textoLongoSemToken: false });
+      assert.deepEqual(extrairPatProtonPass('PROTON_PASS_PERSONAL_ACCESS_TOKEN="" pass-cli login'), {
+        token: '', extraido: false, textoLongoSemToken: true,
+      });
+
+      const obter = async (tipo, corpo) => des(tipo === 'titular_reauth' ? 'titular' : 'nivel3', corpo.acao_codigo, corpo.alvo);
+      const { raiz } = await painel(PainelChaves, { obter });
+
+      // Abre "Conectar ou criar cofre" e escolhe Proton Pass: o primeiro diálogo fecha para não empilhar nem cobrir avisos.
+      raiz.querySelector('button[data-acao="conectar-cofre"]').dispatch('click');
+      const d1 = document.body.querySelector('dialog[open]');
+      d1.querySelector('input[aria-label="Nome do cofre"]').value = 'Proton Casa';
+      d1.querySelector('button[data-acao="cofre-proton-pass"]').dispatch('click');
+      const abertos = document.body.querySelectorAll('dialog[open]');
+      assert.equal(abertos.length, 1, 'diálogo anterior fechou ao abrir Conectar Proton Pass');
+      const d2 = abertos[0];
+      assert.equal(d2.querySelector('input[aria-label="Nome do cofre externo"]').value, 'Proton Casa', 'nome preservado');
+
+      // Cola o texto gigante no campo de segredo → extrai só o PAT e mostra aviso com últimos 4 caracteres
+      const segInp = d2.querySelector('input[data-segredo="1"]');
+      segInp.value = textoGigante;
+      segInp.dispatch('input');
+      assert.equal(segInp.value, patFake, 'campo trocado automaticamente só pelo token extraído');
+      const statusPat = d2.querySelector('[data-pat-status="extraido"]');
+      assert.ok(statusPat && !statusPat.hidden, 'feedback inline de extração visível');
+      assert.match(statusPat.textContent, /••••9876/);
+      assert.ok(!statusPat.textContent.includes('pst_0123456789'), 'nunca mostra o token inteiro na tela');
+
+      // Envia → POST envia apenas o PAT extraído, fecha diálogo, mostra banner inline + destaque na linha + toast
+      d2.querySelector('button[data-acao="dialogo-ok"]').dispatch('click');
+      await assentar();
+      assert.equal(document.body.querySelectorAll('dialog[open]').length, 0, 'todos os diálogos fechados após conectar');
+      const post = envios.find((x) => x.metodo === 'POST' && x.caminho === '/api/v1/conexoes/cofres');
+      assert.ok(post, 'POST /api/v1/conexoes/cofres enviado');
+      assert.equal(post.corpo.provedor, 'proton_pass');
+      assert.equal(post.corpo.credencial, patFake, 'enviou somente o PAT limpo');
+      assert.match(avisos.textContent, /Proton Pass "Proton Casa" conectado/);
+      const avisoInline = raiz.querySelector('[data-aviso-cofre="ok"]');
+      assert.ok(avisoInline, 'retorno visual inline no topo da seção Cofres conectados');
+      assert.match(avisoInline.textContent, /Proton Pass "Proton Casa" conectado/);
+      const linhaNova = raiz.querySelector('tr[data-recem-criado="1"]');
+      assert.ok(linhaNova && linhaNova.textContent.includes('Proton Casa'), 'linha do cofre recém-criado destacada');
+      assert.deepEqual(m.divergencias, []);
+    });
+  });
+
+  test('PainelChaves: editar cofre (trocar chave Proton Pass extraindo PAT, renomear/visíveis em PATCH único) e marcar cofre preferido', async () => {
+    await comTela('admin', ANA, async ({ m, des, envios, avisos }) => {
+      const { PainelChaves } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      m.cofres.push(cofreMeta({
+        id: 'cf_proton_01',
+        nome: 'Proton Pass Prod',
+        provedor: 'proton_pass',
+        escopo: 'time',
+        estado: 'erro',
+        cofres_visiveis: ['Agentes'],
+        etag: 'vp1',
+        criado_em: 50,
+      }));
+      const obter = async (tipo, corpo) => des(tipo === 'titular_reauth' ? 'titular' : 'nivel3', corpo.acao_codigo, corpo.alvo);
+      const { raiz } = await painel(PainelChaves, { obter });
+
+      // 1) Marcar Proton Pass como preferido com 1 clique → sobe para a 1ª linha com selo Preferido
+      const linhaProtonAntes = raiz.querySelectorAll('tr[data-cofre]').find((x) => x.getAttribute('data-cofre') === 'cf_proton_01');
+      linhaProtonAntes.querySelector('button[data-acao="preferir-cofre"]').dispatch('click');
+      await assentar();
+      const putPref = envios.find((x) => x.metodo === 'PUT' && x.caminho === '/api/v1/conexoes/cofres/cf_proton_01/preferido');
+      assert.ok(putPref && putPref.corpo.preferido === true, 'PUT /preferido enviado');
+      const linhasDepois = raiz.querySelectorAll('tr[data-cofre]');
+      assert.equal(linhasDepois[0].getAttribute('data-cofre'), 'cf_proton_01', 'cofre preferido sobe para o topo da tabela');
+      assert.ok(linhasDepois[0].querySelector('[data-cofre-preferido="1"]'), 'selo Preferido visível');
+
+      // Abrir "Adicionar chave" já vem pré-selecionado no cofre preferido (Proton Pass)
+      raiz.querySelector('button[data-acao="adicionar-chave"]').dispatch('click');
+      const dlgChave = document.body.querySelector('dialog[open]');
+      const selDestino = dlgChave.querySelector('select[aria-label="Cofre de destino"]');
+      assert.equal(selDestino.value, 'cf_proton_01', 'Adicionar chave pré-seleciona o cofre preferido');
+      dlgChave.close();
+
+      // 2) Editar cofre trocando SOMENTE a chave (colando bloco gigante do Proton Pass) → PUT /credencial com PAT limpo
+      const patNovo1 = 'pst_fedcba9876543210fedcba9876543210::ZyXwVuTsRqPoNmLkJiHgFeDcBa_4321';
+      const bloco1 = `# How to use pass-cli\nPROTON_PASS_PERSONAL_ACCESS_TOKEN="" pass-cli login\n- Save PAT (\`${patNovo1}\`)`;
+      linhasDepois[0].querySelector('button[data-acao="editar-cofre"]').dispatch('click');
+      const dEd1 = document.body.querySelector('dialog[open]');
+      const seg1 = dEd1.querySelector('input[data-segredo="1"]');
+      seg1.value = bloco1;
+      seg1.dispatch('input');
+      assert.equal(seg1.value, patNovo1, 'PAT extraído automaticamente ao editar cofre');
+      dEd1.querySelector('button[data-acao="dialogo-ok"]').dispatch('click');
+      await assentar();
+      const putCred = envios.find((x) => x.metodo === 'PUT' && x.caminho === '/api/v1/conexoes/cofres/cf_proton_01/credencial');
+      assert.ok(putCred, 'PUT /credencial chamado ao trocar apenas a chave');
+      assert.equal(putCred.corpo.credencial, patNovo1);
+      assert.equal(putCred.corpo.etag_base, 'vp1');
+      assert.match(avisos.textContent, /atualizado com nova chave/);
+
+      // 3) Editar nome + cofres visíveis + nova chave + desmarcar preferido → 1 PATCH + 1 PUT /preferido
+      const patNovo2 = 'pst_11223344556677881122334455667788::QqWwEeRrTtYyUuIiOoPpAaSsDd_7777';
+      const linhaAtual = raiz.querySelectorAll('tr[data-cofre]').find((x) => x.getAttribute('data-cofre') === 'cf_proton_01');
+      linhaAtual.querySelector('button[data-acao="editar-cofre"]').dispatch('click');
+      const dEd2 = document.body.querySelector('dialog[open]');
+      dEd2.querySelector('input[aria-label="Nome do cofre"]').value = 'Proton Principal';
+      dEd2.querySelector('input[data-campo="cofres-visiveis"]').value = 'Agentes, Muse';
+      const seg2 = dEd2.querySelector('input[data-segredo="1"]');
+      seg2.value = patNovo2;
+      seg2.dispatch('input');
+      dEd2.querySelector('input[data-campo="cofre-preferido"]').checked = false;
+      dEd2.querySelector('button[data-acao="dialogo-ok"]').dispatch('click');
+      await assentar();
+      const patch = envios.find((x) => x.metodo === 'PATCH' && x.caminho === '/api/v1/conexoes/cofres/cf_proton_01');
+      assert.ok(patch, 'PATCH /conexoes/cofres/{id} enviado');
+      assert.equal(patch.corpo.nome, 'Proton Principal');
+      assert.deepEqual(patch.corpo.cofres_visiveis, ['Agentes', 'Muse']);
+      assert.equal(patch.corpo.credencial, patNovo2);
+      const putPrefOff = envios.filter((x) => x.metodo === 'PUT' && x.caminho === '/api/v1/conexoes/cofres/cf_proton_01/preferido').at(-1);
+      assert.ok(putPrefOff && putPrefOff.corpo.preferido === false, 'preferido desmarcado pelo diálogo Editar');
+      assert.equal(raiz.querySelector('[data-cofre-preferido="1"]'), null, 'selo Preferido removido');
+      assert.ok(raiz.textContent.includes('Proton Principal'), 'nome atualizado na tabela');
+      assert.deepEqual(m.divergencias, []);
     });
   });
 });

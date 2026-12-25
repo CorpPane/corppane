@@ -13,7 +13,7 @@ import { estado, souAdmin, ehSoApps, nomeMaquina, lerPref, salvarPref, removerPr
 import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
 import {
-  carregarCssN4, seguro, quando, num, lista, obj, enc, ler, mudar, textoErro, vazioN4, Recurso, interruptor, segmentos,
+  carregarCssN4, seguro, quando, num, lista, obj, enc, ler, mudar, textoErro, vazioN4, Recurso, segmentos,
   tabela, seletor, dialogoForm, campoSegredo, confirmarDestrutivo, copiarTexto, cabSecao, seloEstado, barraUso, contagem, blocoErroN4,
 } from './n4t-comum.js';
 import { obterDesafio } from './n4t-desafio.js';
@@ -23,12 +23,6 @@ import { blocoGithub, blocoWrangler } from './login-cli.js';
 const ROTA = '/api/v1/config/agentes';
 const ESTADOS_CONTA = ['ativa', 'pausada', 'login_vencido', 'verificacao_pendente', 'indisponivel'];
 const REGRAS = [['so_propria', 'Só a própria'], ['sempre_time', 'Sempre a do time'], ['propria_senao_time', 'A própria; senão a do time']];
-const ESTRATEGIAS_FILA = [
-  ['renova_primeiro', 'Renova primeiro', 'Foca na conta cuja cota renova antes (semanal → 5 h → maior uso) para usar 100% antes de vencer.'],
-  ['menor_uso', 'Menor uso', 'Escolhe a conta menos gasta (menor uso entre 5 h e semanal).'],
-  ['equilibrado', 'Equilibrado', 'Escolhe a conta mais atrás do ritmo do ciclo (uso abaixo do tempo decorrido).'],
-  ['ordem_fila', 'Ordem da fila', 'Segue estritamente a ordem manual das contas listadas acima.'],
-];
 const ROT_GRUPO = {
   padrao: 'cota única',
   codex: 'Codex',
@@ -49,6 +43,53 @@ const DICA_CHAVE_API = {
   opencode: 'Chave da variante selecionada (Gemini começa com AIza…).',
   deepseek: 'Chave da variante selecionada (DeepSeek ou Lyber).',
 };
+const GUIA_INSTALAR_CLI = {
+  claude: {
+    binario: 'claude-agent-acp e claude',
+    comando: 'npm install -g @agentclientprotocol/claude-agent-acp@0.119.2',
+    nota: 'Além do adaptador acima, instale o CLI oficial claude no PATH do serviço motor.',
+  },
+  codex: {
+    binario: 'codex-acp e codex',
+    comando: 'npm install -g @zed-industries/codex-acp @openai/codex',
+  },
+  gemini: {
+    binario: 'gemini',
+    comando: 'npm install -g @google/gemini-cli',
+  },
+  opencode: {
+    binario: 'opencode',
+    comando: '',
+    nota: 'Instale o CLI oficial opencode (versão compatível com dados/agentes.toml) no PATH do serviço motor.',
+  },
+  grok: {
+    binario: 'grok',
+    comando: '',
+    nota: 'Instale o CLI oficial grok no PATH do serviço motor.',
+  },
+  deepseek: {
+    binario: 'dsh',
+    comando: 'npm install -g @deepseek-ai/dsh',
+  },
+  antigravity: {
+    binario: 'antigravity',
+    comando: '',
+    nota: 'Instale o CLI oficial antigravity no PATH do serviço motor.',
+  },
+};
+
+/** Estado conhecido da CLI de `provedor` na máquina `noId` a partir de `ultimo_estado.agentes`. */
+export function estadoCliNoNo(noId, provedor) {
+  const n = lista(estado.nos).find((x) => x && txt(x.no) === txt(noId));
+  const arr = n && n.ultimo_estado && Array.isArray(n.ultimo_estado.agentes) ? n.ultimo_estado.agentes : null;
+  if (!arr || !arr.length) return 'desconhecido';
+  const ag = arr.find((x) => x && (txt(x.agente) === provedor || txt(x.id) === provedor));
+  if (!ag) return 'desconhecido';
+  if (ag.corrompida === true || ag.estado === 'cli_corrompida') return 'corrompida';
+  if (ag.instalado === false || ag.estado === 'cli_ausente') return 'ausente';
+  if (ag.instalado === true) return 'instalada';
+  return 'desconhecido';
+}
 const ROT_VARIANTE = { gemini: 'Gemini API', google: 'Gemini API', opencode: 'OpenCode', lyber: 'Lyber', deepseek: 'DeepSeek' };
 const ESTADOS_LOGIN_FIM = ['concluido', 'falhou', 'cancelado', 'expirado'];
 const ROTULO_MOTIVO = {
@@ -185,7 +226,6 @@ export class PainelAgentes {
         this.blocoProvedoresDesligados(d),
         this.blocoResiduos(d),
         admin ? this.blocoRegras(d) : null,
-        this.blocoFila(d, contas),
         this.blocoConsumo(),
       ];
     });
@@ -428,13 +468,11 @@ export class PainelAgentes {
 
   trocarChave(c) {
     const seg = campoSegredo('Chave nova');
-    const ciente = h('input', { type: 'checkbox', 'aria-label': 'Estou ciente da cobrança por uso' });
     dialogoForm({
       titulo: `Trocar a chave de ${txt(c.apelido)}`,
       rotuloOk: 'Guardar no cofre',
-      corpo: [seg.el, avisoCobranca(ciente)],
+      corpo: [seg.el],
       enviar: async () => {
-        if (!ciente.checked) throw 'Confirme que está ciente da cobrança por uso.';
         const valor = seg.lerEZerar();
         if (!valor || /[\r\n]/.test(valor)) throw 'A chave é uma linha única.';
         const ver = this.versaoAviso('cobranca');
@@ -490,17 +528,63 @@ export class PainelAgentes {
     const ligados = agentes.filter((a) => a.ligado !== false);
     if (!ligados.length) { avisar('Nenhum agente ligado nesta instalação.', true); return; }
     const porProv = new Map(ligados.map((a) => [txt(a.provedor), a]));
-    let provedor = provedorInicial && porProv.has(provedorInicial) ? provedorInicial : txt(ligados[0].provedor);
+    const nos = nosDaPessoa(null, d);
+    const noInicial = nos[0] || '';
+    const primeiroInstalado = noInicial
+      ? ligados.find((a) => estadoCliNoNo(noInicial, txt(a.provedor)) === 'instalada')
+      : null;
+    let provedor = provedorInicial && porProv.has(provedorInicial)
+      ? provedorInicial
+      : txt((primeiroInstalado || ligados[0]).provedor);
     let tipo = 'login_assinatura';
     let tipoManual = false;
     let escopo = 'pessoal';
-    const nos = nosDaPessoa(null, d);
+    const rotuloOpcaoAgente = (p, noId) => {
+      const nome = nomeDoAgente(p);
+      const base = nome === p ? p : `${nome} (${p})`;
+      const st = noId ? estadoCliNoNo(noId, p) : 'desconhecido';
+      if (st === 'ausente') return `${base} · CLI não instalada nesta máquina`;
+      if (st === 'corrompida') return `${base} · CLI corrompida nesta máquina`;
+      return base;
+    };
     const selProv = seletor('Agente', ligados.map((a) => {
       const p = txt(a.provedor);
-      const nome = nomeDoAgente(p);
-      return [p, nome === p ? p : `${nome} (${p})`];
+      return [p, rotuloOpcaoAgente(p, noInicial)];
     }), provedor);
-    const selNo = seletor('Máquina', nos.map((n) => [n, nomeMaquina(n)]), nos[0] || '');
+    const selNo = seletor('Máquina', nos.map((n) => [n, nomeMaquina(n)]), noInicial);
+    const blocoCliAusente = h('div.alerta', { hidden: true, 'data-bloco': 'cli-ausente', role: 'note' });
+    const atualizarOpcoesAgentesNo = () => {
+      const noId = selNo.value;
+      for (const opt of selProv.querySelectorAll('option')) {
+        opt.textContent = rotuloOpcaoAgente(opt.value, noId);
+      }
+    };
+    const atualizarAvisoCli = () => {
+      const noId = selNo.value;
+      const st = noId ? estadoCliNoNo(noId, provedor) : 'desconhecido';
+      if (st !== 'ausente' && st !== 'corrompida') {
+        blocoCliAusente.hidden = true;
+        limpar(blocoCliAusente);
+        return;
+      }
+      const guia = GUIA_INSTALAR_CLI[provedor] || { binario: provedor, comando: '', nota: 'Instale a CLI oficial deste provedor no PATH do serviço motor.' };
+      const maq = nomeMaquina(noId);
+      const msg = st === 'corrompida'
+        ? `A CLI do ${nomeDoAgente(provedor)} (${guia.binario}) está marcada como corrompida em ${maq}. Reinstale a versão compatível e reinicie o serviço motor.`
+        : `A CLI do ${nomeDoAgente(provedor)} (${guia.binario}) não está instalada em ${maq}. Instale na máquina e reinicie o serviço motor antes de conectar.`;
+      const itens = [h('p', msg)];
+      if (guia.comando) {
+        itens.push(
+          h('pre.mono', { 'data-cmd-cli': provedor }, guia.comando),
+          h('div.acoes', botao('Copiar comando', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-cmd-cli' }, () => copiarTexto(guia.comando, avisar))),
+        );
+      }
+      if (guia.nota) {
+        itens.push(h('p.apoio', guia.nota));
+      }
+      limpar(blocoCliAusente, itens);
+      blocoCliAusente.hidden = false;
+    };
     const apelido = h('input.campo', {
       type: 'text',
       value: '',
@@ -522,11 +606,17 @@ export class PainelAgentes {
     ], 'deepseek');
     const blocoVarianteDeepseek = h('label.rotulo', { hidden: true, 'data-bloco': 'variante-deepseek' }, 'Provedor da chave', selVarianteDeepseek);
     const seg = campoSegredo('Chave de API');
+    const sincronizarVariantePelaChave = (v) => {
+      const limpa = String(v || '').trim();
+      if (!/^lyber_/i.test(limpa)) return;
+      if (provedor === 'deepseek') selVarianteDeepseek.value = 'lyber';
+      else if (provedor === 'opencode') selVariante.value = 'lyber';
+    };
+    seg.input.addEventListener('input', () => sincronizarVariantePelaChave(seg.input.value));
     const dicaChave = h('p.apoio', { hidden: true, 'data-bloco': 'dica-chave' });
-    const ciente = h('input', { type: 'checkbox', 'aria-label': 'Estou ciente da cobrança por uso' });
     const cientePiloto = h('input', { type: 'checkbox', 'aria-label': 'Estou ciente das regras do piloto Google AI Ultra' });
     const risco = h('input', { type: 'checkbox', 'aria-label': 'Li o aviso de risco da conta do time' });
-    const blocoChave = h('div.form-grade', { hidden: true, 'data-bloco': 'chave' }, blocoVariante, blocoVarianteDeepseek, seg.el, dicaChave, avisoCobranca(ciente));
+    const blocoChave = h('div.form-grade', { hidden: true, 'data-bloco': 'chave' }, blocoVariante, blocoVarianteDeepseek, seg.el, dicaChave);
     const blocoPiloto = h('label.n4t-check', { hidden: true, 'data-bloco': 'piloto-google-ultra' },
       cientePiloto,
       ' Piloto Google AI Ultra (até 09/01/2027): só @gmail.com pessoal com Ultra ativo, reautenticação a cada 7 dias, cota mensal única e Unpaid Terms (não usar em código sigiloso). Para Paid Terms com créditos mensais Ultra, use Chave de API · Gemini.');
@@ -556,6 +646,8 @@ export class PainelAgentes {
       dicaChave.textContent = dica;
       dicaChave.hidden = !(tipo === 'chave_api' && dica);
       blocoPiloto.hidden = !(tipo === 'login_assinatura' && provedor === 'opencode');
+      atualizarOpcoesAgentesNo();
+      atualizarAvisoCli();
     };
     selProv.addEventListener('change', () => { provedor = selProv.value; tipoManual = false; atualizarVisibilidade(); });
     selNo.addEventListener('change', () => { tipoManual = false; atualizarVisibilidade(); });
@@ -563,17 +655,25 @@ export class PainelAgentes {
     dialogoForm({
       titulo: 'Adicionar conta',
       rotuloOk: 'Conectar',
+      rotuloEnviando: 'Conectando…',
       corpo: [
         h('label.rotulo', 'Agente', selProv),
         h('label.rotulo', 'Forma', segTipo),
         admin ? h('label.rotulo', 'De quem', segmentos('Escopo da conta', [['pessoal', 'Minha'], ['time', 'Do time']], escopo, (v) => { escopo = v; blocoRisco.hidden = v !== 'time'; }, 'escopo-conta')) : null,
         h('label.rotulo', 'Apelido (opcional)', apelido),
         h('label.rotulo', 'Máquina onde o login acontece', selNo),
-        blocoPiloto, blocoChave, blocoRisco,
+        blocoCliAusente, blocoPiloto, blocoChave, blocoRisco,
       ],
       enviar: async () => {
         if (!selNo.value) throw 'Nenhuma máquina tua disponível para o login.';
-        if (tipo === 'chave_api' && !ciente.checked) throw 'Confirme que está ciente da cobrança por uso.';
+        const stCli = estadoCliNoNo(selNo.value, provedor);
+        if (stCli === 'ausente') {
+          const guia = GUIA_INSTALAR_CLI[provedor];
+          throw `A CLI do ${nomeDoAgente(provedor)} não está instalada em ${nomeMaquina(selNo.value)}.${guia && guia.comando ? ` Rode: ${guia.comando}` : ' Instale a CLI no PATH do motor e reinicie o nó.'}`;
+        }
+        if (stCli === 'corrompida') {
+          throw `A CLI do ${nomeDoAgente(provedor)} está marcada como corrompida em ${nomeMaquina(selNo.value)}. Reinstale a versão esperada e reinicie o serviço motor.`;
+        }
         if (tipo === 'login_assinatura' && provedor === 'opencode' && !cientePiloto.checked) throw 'Confirme ciência das regras do piloto Google AI Ultra.';
         if (escopo === 'time' && !risco.checked) throw 'Aceite o aviso de risco da conta do time.';
         const corpo = { provedor, tipo, escopo_conta: escopo, no_id: selNo.value };
@@ -587,6 +687,7 @@ export class PainelAgentes {
         if (tipo === 'chave_api') {
           const valor = seg.lerEZerar();
           if (!valor || /[\r\n]/.test(valor)) throw 'A chave é uma linha única.';
+          sincronizarVariantePelaChave(valor);
           if (provedor === 'opencode') corpo.variante = selVariante.value;
           if (provedor === 'deepseek') corpo.variante = selVarianteDeepseek.value;
           // Sem cofre escolhido, `cofre_id` fica fora (o esquema pede string; o Rust lê ausente e null igual).
@@ -856,76 +957,6 @@ export class PainelAgentes {
     });
   }
 
-  // ---------- Contingência (C10-24, C6-21) ----------
-  blocoFila(d, contas) {
-    const fila = obj(d.fila);
-    const porId = new Map(contas.map((c) => [txt(c.conta_id), c]));
-    const itens = lista(fila.itens).map((i) => ({ conta_id: txt(i.conta_id), entra: !!i.entra })).filter((i) => porId.has(i.conta_id));
-    for (const c of contas) if (!itens.some((i) => i.conta_id === txt(c.conta_id))) itens.push({ conta_id: txt(c.conta_id), entra: false });
-    const estAtual = ESTRATEGIAS_FILA.some(([k]) => k === txt(fila.estrategia)) ? txt(fila.estrategia) : 'renova_primeiro';
-    const conf = { troca_automatica: !!fila.troca_automatica, retornar_a_primaria: !!fila.retornar_a_primaria, esperar_no_limite: !!fila.esperar_no_limite, estrategia: estAtual };
-    const descEstrategia = (v) => (ESTRATEGIAS_FILA.find(([k]) => k === v) || ESTRATEGIAS_FILA[0])[2];
-    const apoioEstrategia = h('p.apoio', { 'data-fila-estrategia-desc': '' }, descEstrategia(conf.estrategia));
-    const cobrancas = new Set();
-    let avisoTroca = false;
-    const listaEl = h('ol.n4t-fila', { 'aria-label': 'Ordem de contingência' });
-    const desenharLista = () => limpar(listaEl, ...itens.map((it, i) => {
-      const c = porId.get(it.conta_id);
-      const marca = h('input', { type: 'checkbox', checked: it.entra ? true : undefined, 'aria-label': `Entra na contingência: ${txt(c.apelido)}`, 'data-entra': it.conta_id });
-      marca.addEventListener('change', async () => {
-        if (marca.checked && c.tipo === 'chave_api' && !cobrancas.has(it.conta_id)) {
-          const ok = await confirmarDestrutivo({ titulo: 'Usar chave de API na contingência?', texto: 'Chave de API cobra por uso. Quando as assinaturas baterem no limite, o gasto passa a ser na tua conta do fornecedor.', rotuloOk: 'Estou ciente da cobrança' });
-          if (!ok) { marca.checked = false; return; }
-          cobrancas.add(it.conta_id);
-        }
-        it.entra = marca.checked;
-      });
-      return h('li.n4t-fila-item', { 'data-fila': it.conta_id },
-        h('span.num', `${i + 1}.`), h('label.n4t-check', marca, ' ', seguro(c.apelido), ' ', h('span.apoio', `${txt(c.provedor)} · ${rotuloTipoConta(c)}`)),
-        h('span.acoes',
-          botao('Subir', { classe: 'pequeno', rotuloAria: `Subir ${txt(c.apelido)}`, disabled: i === 0 ? true : undefined, 'data-acao': 'fila-subir' }, () => { [itens[i - 1], itens[i]] = [itens[i], itens[i - 1]]; desenharLista(); }),
-          botao('Descer', { classe: 'pequeno', rotuloAria: `Descer ${txt(c.apelido)}`, disabled: i === itens.length - 1 ? true : undefined, 'data-acao': 'fila-descer' }, () => { [itens[i + 1], itens[i]] = [itens[i], itens[i + 1]]; desenharLista(); })),
-      );
-    }));
-    desenharLista();
-    const sw = (rotulo, chave, aoLigar) => h('div.n4t-linha', h('span', rotulo), interruptor(rotulo, conf[chave], async (v) => {
-      if (v && aoLigar && !(await aoLigar())) return false;
-      conf[chave] = v;
-      return true;
-    }, { id: chave }));
-    return h('section.cartao.cfg-bloco', { 'aria-label': 'Ordem de contingência no limite' },
-      h('h2', 'Ordem de contingência no limite'),
-      h('p.apoio', 'Quando a conta bate no limite, a conversa pode seguir na próxima conta marcada desta lista.'),
-      listaEl,
-      sw('Trocar automaticamente no limite', 'troca_automatica', async () => {
-        const ok = await confirmarDestrutivo({ titulo: 'Ligar a troca automática?', texto: 'As regras dos fornecedores podem restringir o uso de várias contas para passar do limite. A troca só acontece entre mensagens, nunca no meio de um turno.', rotuloOk: 'Li e quero ligar' });
-        avisoTroca = ok;
-        return ok;
-      }),
-      sw('Retornar à conta primária quando a cota voltar', 'retornar_a_primaria'),
-      sw('Esperar no limite em vez de trocar', 'esperar_no_limite'),
-      h('div.n4t-linha',
-        h('span', 'Estratégia de escolha'),
-        segmentos('Estratégia de escolha da fila', ESTRATEGIAS_FILA.map(([v, rot]) => [v, rot]), conf.estrategia, (v) => {
-          conf.estrategia = v;
-          apoioEstrategia.textContent = descEstrategia(v);
-        }, 'fila-estrategia')),
-      apoioEstrategia,
-      h('div.acoes', botao('Salvar ordem', { classe: 'primario pequeno', 'data-acao': 'salvar-fila' }, async () => {
-        try {
-          await mudar('PUT', `${ROTA}/fila`, {
-            ...conf,
-            aviso_troca_versao: conf.troca_automatica && (avisoTroca || fila.troca_automatica) ? this.versaoAviso('troca_automatica') : undefined,
-            itens: itens.map((i) => ({ conta_id: i.conta_id, entra: i.entra, cobranca_confirmada: i.entra && porId.get(i.conta_id).tipo === 'chave_api' ? true : undefined })),
-            etag_base: txt(fila.etag),
-          });
-          avisar('Ordem salva.');
-          this.recarregar();
-        } catch (e) { avisar(textoErroAg(e), true); }
-      })),
-    );
-  }
-
   // ---------- Consumo ----------
   // Ponto de montagem do Consumo do N3-B (aviso): `lazy/n3b-consumo.js` exporta
   // `montarConsumo(raiz, { aba })` e desenha tokens, conversas que mais gastaram e o time aqui.
@@ -992,6 +1023,9 @@ const MSG_PROVA_AG = {
 /** Mensagem clara para os erros da prova das contas de agente; o resto segue o `textoErro` comum. */
 export function textoErroAg(e) {
   const cod = e && e.codigo;
+  if (cod === 'conta.provedor_desligado' && e && e.detalhes && e.detalhes.motivo === 'cli_ausente') {
+    return 'A CLI deste provedor não está instalada nesta máquina. Instale a CLI/adaptador no PATH do motor, reinicie o nó e tente novamente.';
+  }
   if (cod && MSG_PROVA_AG[cod]) return `${MSG_PROVA_AG[cod]} (${cod})`;
   if (e && e.status === 503 && (!cod || cod === 'servidor.indisponivel') && !txt(e.mensagem)) {
     return `${MSG_PROVA_AG['servidor.indisponivel']} (${cod || 'servidor.indisponivel'})`;
@@ -1031,10 +1065,6 @@ const emDialogo = (p) => p.catch((e) => { throw textoErroAg(e); });
 
 /** Promise do `montarConsumo` do N3-B (null se o módulo não existe ou não exporta). */
 let consumoN3b;
-
-function avisoCobranca(ciente) {
-  return h('label.n4t-check.n4t-cobranca', ciente, ' Chave de API cobra por uso, direto na tua conta do fornecedor. Ela nunca vira conta padrão nem vale para todos.');
-}
 
 /** Nós onde a pessoa pode conduzir login: os dela na lista de máquinas, mais os já citados nos perfis. */
 function nosDaPessoa(c, d) {

@@ -1,16 +1,509 @@
-/* Consumo N3-B: limites por conta (5 h e semanal) e tokens por janela. */
+/* Consumo N3-B: limites com medidores circulares, evolução diária SVG, rosca de distribuição,
+   composição de cache e ranking de conversas/tarefas. Transições só em propriedades nomeadas. */
+
+.n3b-consumo {
+  --cons-c0: var(--marca);
+  --cons-c1: #0a7955;
+  --cons-c2: #b3780e;
+  --cons-c3: #2563eb;
+  --cons-c4: #7c3aed;
+  --cons-c5: #64748b;
+  --cons-in: var(--marca);
+  --cons-out: #2563eb;
+  --cons-cg: #b3780e;
+  --cons-cl: #0a7955;
+}
+:root[data-tema="escuro"] .n3b-consumo {
+  --cons-c0: #f6d419;
+  --cons-c1: #29c090;
+  --cons-c2: #f59e0b;
+  --cons-c3: #60a5fa;
+  --cons-c4: #a78bfa;
+  --cons-c5: #94a3b8;
+  --cons-in: #e9e6dd;
+  --cons-out: #60a5fa;
+  --cons-cg: #fcc447;
+  --cons-cl: #29c090;
+}
+
+/* ---------- KPIs no topo (Limites + Tokens + Conversas) ---------- */
+.n3b-cons-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 10px;
+}
+.n3b-cons-kpi-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  min-width: 0;
+}
+.n3b-cons-kpi-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.n3b-cons-kpi-info strong {
+  font-size: 1.35rem;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+.n3b-cons-kpi-rot {
+  font-size: var(--t-apoio);
+  color: var(--apagado);
+  font-weight: 600;
+}
+.n3b-cons-kpi {
+  flex-wrap: wrap;
+}
+.n3b-cons-sub {
+  font-size: 12px;
+  color: var(--apagado);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--campo);
+  border: 1px solid var(--linha);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Anéis circulares SVG (Limites) ---------- */
+.n3b-cons-anel {
+  width: 54px;
+  height: 54px;
+  flex: none;
+  display: block;
+}
+.n3b-cons-anel-trilha {
+  fill: none;
+  stroke: var(--realce);
+  stroke-width: 6;
+}
+.n3b-cons-anel-arco {
+  fill: none;
+  stroke: var(--marca);
+  stroke-width: 6;
+  stroke-linecap: round;
+}
+.n3b-cons-anel-arco.ok { stroke: var(--ok); }
+.n3b-cons-anel-arco.atencao { stroke: var(--vez-led); }
+.n3b-cons-anel-arco.critico { stroke: var(--erro); }
+.n3b-cons-anel-txt {
+  fill: var(--texto);
+  font-size: 12.5px;
+  font-weight: 700;
+  text-anchor: middle;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Limites por conta e resumo ---------- */
 .n3b-cons-conta { gap: 10px; }
-.n3b-cons-grupos { display: flex; flex-direction: column; border: 1px solid var(--linha); border-radius: var(--raio-2, 8px); background: var(--realce, transparent); }
-.n3b-cons-grupos .n3b-cons-grupo { padding: 8px 10px; border-top: 1px solid var(--linha); }
+.n3b-cons-grupos {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-2, 8px);
+  background: var(--realce, transparent);
+}
+.n3b-cons-grupos .n3b-cons-grupo {
+  padding: 8px 10px;
+  border-top: 1px solid var(--linha);
+}
 .n3b-cons-grupos .n3b-cons-grupo:first-child { border-top: none; }
-.n3b-cons-grupo { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--linha); }
-.n3b-cons-barra { display: grid; grid-template-columns: 110px minmax(0, 1fr) 44px auto; align-items: center; gap: 10px; font-size: var(--t-apoio); }
+.n3b-cons-grupo {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--linha);
+}
+.n3b-cons-grupo-res {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.n3b-cons-grupo-res-l {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.n3b-cons-grupo-res .n3b-cons-anel {
+  width: 44px;
+  height: 44px;
+}
+.n3b-cons-barra {
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr) 44px auto;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--t-apoio);
+}
 .n3b-cons-barra .num { text-align: right; font-variant-numeric: tabular-nums; }
 .n3b-cons-rot { color: var(--apagado); }
-.n3b-cons-resumo .n3b-cartao { gap: 2px; }
+.n3b-cons-resumo .n3b-cartao { gap: 6px; }
 .n3b-cons-orig { margin-left: 6px; }
-.n3b-cons-gaveta-fundo { position: fixed; inset: 0; background: color-mix(in srgb, var(--tinta, #000) 35%, transparent); display: flex; justify-content: flex-end; z-index: 60; }
-.n3b-cons-gaveta { width: min(460px, 100vw); height: 100%; overflow: auto; background: var(--papel, #fff); border-left: 1px solid var(--linha); padding: 18px; display: flex; flex-direction: column; gap: 14px; box-shadow: -8px 0 28px rgba(0, 0, 0, .14); }
-.n3b-cons-gaveta-nums { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; }
-@container coluna (max-width: 720px) { .n3b-cons-barra { grid-template-columns: 1fr 44px; } .n3b-cons-barra .n3b-prog { grid-column: 1 / -1; grid-row: 2; } }
-@media (max-width: 720px) { .n3b-cons-barra { grid-template-columns: 1fr 44px; } .n3b-cons-barra .n3b-prog { grid-column: 1 / -1; grid-row: 2; } }
+.n3b-cons-svg-sem {
+  display: block;
+  width: 100%;
+  max-width: 420px;
+  height: 84px;
+  margin: 8px 0;
+}
+.n3b-g-sem-normal { fill: var(--marca); }
+.n3b-g-sem-ok { fill: var(--ok); }
+.n3b-g-sem-atencao { fill: var(--vez-led); }
+.n3b-g-sem-critico { fill: var(--erro); }
+
+/* ---------- Grade de gráficos (Evolução diária + Distribuição + Rankings) ---------- */
+.n3b-cons-graficos {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+  gap: 12px;
+  align-items: stretch;
+}
+.n3b-cons-card-graf {
+  gap: 10px;
+  justify-content: space-between;
+}
+.n3b-cons-inspetor {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  min-height: 28px;
+  padding: 5px 10px;
+  border-radius: var(--raio-1);
+  background: var(--campo);
+  border: 1px solid var(--linha);
+  font-size: var(--t-apoio);
+}
+.n3b-cons-svg-dia {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 230px;
+  overflow: visible;
+}
+.n3b-g-eixo {
+  stroke: var(--linha-botao);
+  stroke-width: 1;
+}
+.n3b-g-grade {
+  stroke: var(--linha);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+}
+.n3b-g-media {
+  stroke: var(--vez-led);
+  stroke-width: 1.25;
+  stroke-dasharray: 4 3;
+}
+.n3b-g-ytxt {
+  fill: var(--apagado);
+  font-size: 10.5px;
+  text-anchor: end;
+  font-variant-numeric: tabular-nums;
+}
+.n3b-g-xtxt {
+  fill: var(--apagado);
+  font-size: 10.5px;
+  text-anchor: middle;
+  font-variant-numeric: tabular-nums;
+}
+.n3b-g-hit {
+  fill: transparent;
+  cursor: pointer;
+}
+.n3b-g-col {
+  cursor: pointer;
+  outline: none;
+}
+.n3b-g-barra {
+  opacity: 0.86;
+  transition: opacity 140ms ease-out;
+}
+.n3b-g-col:hover .n3b-g-barra,
+.n3b-g-col:focus-visible .n3b-g-barra,
+.n3b-g-col.ativo .n3b-g-barra {
+  opacity: 1;
+}
+.n3b-g-col.ativo .n3b-g-hit,
+.n3b-g-col:focus-visible .n3b-g-hit {
+  fill: color-mix(in srgb, var(--marca) 7%, transparent);
+}
+.n3b-g-barra-usd { fill: var(--cons-c0); }
+.n3b-g-barra-turnos { fill: var(--cons-c3); }
+.n3b-g-barra-base { fill: var(--cons-in); }
+.n3b-g-barra-cg { fill: var(--cons-cg); }
+.n3b-g-barra-cl { fill: var(--cons-cl); }
+.n3b-g-tendencia {
+  fill: none;
+  stroke: var(--cons-c2);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+.n3b-g-pico-pt {
+  fill: var(--cons-c2);
+  stroke: var(--painel);
+  stroke-width: 2;
+  pointer-events: none;
+}
+
+/* ---------- Rosca de distribuição (Donut SVG) ---------- */
+.n3b-cons-donut-wrap {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.n3b-cons-donut-svg {
+  width: 156px;
+  height: 156px;
+  flex: none;
+  display: block;
+}
+.n3b-donut-trilha {
+  fill: none;
+  stroke: var(--realce);
+  stroke-width: 20;
+}
+.n3b-donut-fatia {
+  fill: none;
+  stroke-width: 20;
+  cursor: pointer;
+  outline: none;
+  transition: stroke-width 140ms ease-out, opacity 140ms ease-out;
+}
+.n3b-donut-fatia:hover,
+.n3b-donut-fatia:focus-visible,
+.n3b-donut-fatia.ativo {
+  stroke-width: 24;
+}
+.n3b-donut-val {
+  fill: var(--texto);
+  font-size: 16px;
+  font-weight: 750;
+  text-anchor: middle;
+  font-variant-numeric: tabular-nums;
+}
+.n3b-donut-sub {
+  fill: var(--apagado);
+  font-size: 10.5px;
+  text-anchor: middle;
+}
+.n3b-donut-leg {
+  flex: 1 1 170px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.n3b-donut-leg-item {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 6px;
+  border-radius: var(--raio-1);
+  font-size: var(--t-apoio);
+  cursor: pointer;
+  transition: background-color 140ms ease-out;
+}
+.n3b-donut-leg-item:hover,
+.n3b-donut-leg-item:focus-visible,
+.n3b-donut-leg-item.ativo {
+  background: var(--realce);
+}
+.n3b-donut-leg-nome {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.n3b-donut-leg-num {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.n3b-donut-leg-pct {
+  color: var(--apagado);
+  font-variant-numeric: tabular-nums;
+  min-width: 40px;
+  text-align: right;
+}
+
+/* ---------- Paleta categórica + pontos de legenda ---------- */
+.n3b-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex: none;
+}
+.n3b-cor-0 { stroke: var(--cons-c0); fill: var(--cons-c0); background: var(--cons-c0); }
+.n3b-cor-1 { stroke: var(--cons-c1); fill: var(--cons-c1); background: var(--cons-c1); }
+.n3b-cor-2 { stroke: var(--cons-c2); fill: var(--cons-c2); background: var(--cons-c2); }
+.n3b-cor-3 { stroke: var(--cons-c3); fill: var(--cons-c3); background: var(--cons-c3); }
+.n3b-cor-4 { stroke: var(--cons-c4); fill: var(--cons-c4); background: var(--cons-c4); }
+.n3b-cor-5 { stroke: var(--cons-c5); fill: var(--cons-c5); background: var(--cons-c5); }
+.n3b-donut-fatia.n3b-cor-0,
+.n3b-donut-fatia.n3b-cor-1,
+.n3b-donut-fatia.n3b-cor-2,
+.n3b-donut-fatia.n3b-cor-3,
+.n3b-donut-fatia.n3b-cor-4,
+.n3b-donut-fatia.n3b-cor-5 {
+  fill: none;
+  background: none;
+}
+
+/* ---------- Composição de tokens (barra empilhada) ---------- */
+.n3b-cons-comp {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.n3b-cons-comp-cab {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.n3b-cons-comp-svg {
+  display: block;
+  width: 100%;
+  height: 12px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--realce);
+}
+.n3b-comp-in { fill: var(--cons-in); background: var(--cons-in); }
+.n3b-comp-out { fill: var(--cons-out); background: var(--cons-out); }
+.n3b-comp-cg { fill: var(--cons-cg); background: var(--cons-cg); }
+.n3b-comp-cl { fill: var(--cons-cl); background: var(--cons-cl); }
+.n3b-g-barra-base.n3b-dot { background: var(--cons-in); }
+.n3b-g-barra-cg.n3b-dot { background: var(--cons-cg); }
+.n3b-g-barra-cl.n3b-dot { background: var(--cons-cl); }
+.n3b-cons-comp-leg {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: var(--t-apoio);
+}
+.n3b-cons-leg-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ---------- Rankings horizontais (Top conversas / Top tarefas) ---------- */
+.n3b-rank-lista {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.n3b-rank-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--raio-1);
+  background: transparent;
+  color: var(--texto);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out;
+}
+button.n3b-rank-item:hover,
+button.n3b-rank-item:focus-visible {
+  background: var(--realce);
+  border-color: var(--linha-botao);
+}
+.n3b-rank-item.estatico {
+  cursor: default;
+  padding: 4px 0;
+}
+.n3b-rank-topo {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: var(--t-apoio);
+}
+.n3b-rank-tit {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 560;
+}
+.n3b-rank-val {
+  flex: none;
+  color: var(--texto-2);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.n3b-rank-svg {
+  display: block;
+  width: 100%;
+  height: 7px;
+}
+.n3b-rank-trilha { fill: var(--realce); }
+.n3b-rank-fill { stroke: none; background: none; }
+
+/* ---------- Gaveta de detalhe da conversa ---------- */
+.n3b-cons-gaveta-fundo {
+  position: fixed;
+  inset: 0;
+  background: color-mix(in srgb, var(--tinta, #000) 35%, transparent);
+  display: flex;
+  justify-content: flex-end;
+  z-index: 60;
+}
+.n3b-cons-gaveta {
+  width: min(480px, 100vw);
+  height: 100%;
+  overflow: auto;
+  background: var(--papel, var(--painel, #fff));
+  border-left: 1px solid var(--linha);
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  box-shadow: -8px 0 28px rgba(0, 0, 0, .14);
+}
+.n3b-cons-gaveta-nums {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 10px;
+}
+
+@container coluna (max-width: 920px) {
+  .n3b-cons-graficos { grid-template-columns: 1fr; }
+}
+@media (max-width: 920px) {
+  .n3b-cons-graficos { grid-template-columns: 1fr; }
+}
+@container coluna (max-width: 720px) {
+  .n3b-cons-barra { grid-template-columns: 1fr 44px; }
+  .n3b-cons-barra .n3b-prog { grid-column: 1 / -1; grid-row: 2; }
+}
+@media (max-width: 720px) {
+  .n3b-cons-barra { grid-template-columns: 1fr 44px; }
+  .n3b-cons-barra .n3b-prog { grid-column: 1 / -1; grid-row: 2; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .n3b-g-barra,
+  .n3b-donut-fatia,
+  .n3b-donut-leg-item,
+  .n3b-rank-item {
+    transition: none;
+  }
+}

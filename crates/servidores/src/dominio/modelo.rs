@@ -18,8 +18,8 @@ use super::ssrf_e_transporte::hostname_metadados_absoluto;
 
 /// Teto máximo de servidores SSH por instalação (`C13-02` / `055`).
 pub const MAX_SERVIDORES_INSTALACAO: i64 = 256;
-/// Janela máxima (em segundos) de validade de um pedido `S-24` (`C13-27`).
-pub const MAX_TTL_PEDIDO_S24_S: i64 = 600;
+/// Janela máxima (em segundos) de validade de um pedido `S-24` (10 anos = sem limite de 10 min).
+pub const MAX_TTL_PEDIDO_S24_S: i64 = 10 * 365 * 86_400;
 /// Teto máximo de pedidos `S-24` pendentes simultâneos por `(rotina_id, servidor_id)`.
 pub const MAX_PEDIDOS_S24_POR_ROTINA: i64 = 5;
 /// Limite de bytes inline em `sftp_escrever` antes de exigir staging `0700` (`R2-2`).

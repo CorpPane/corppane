@@ -33,7 +33,6 @@ use sqlx::{Row, SqlitePool};
 
 use crate::api::ErroApi;
 use crate::autenticacao::Ator;
-use crate::banco::{PERMISSOES, SESSOES};
 use crate::config::{
     AreaConfig, CORES_AREA, Papel, TipoAtor, caminho_raiz_proibido, componente_trancado,
     normalizar_caminho_area, validar_area_id, validar_caminho_area, validar_cor_area,
@@ -954,6 +953,41 @@ impl ServicoAreas {
             .unwrap_or_else(|| self.area_padrao.clone())
     }
 
+    /// Conta permissões ACP pendentes de `pessoa` agrupadas por área, via consulta SQL direta
+    /// sobre `servico_permissoes JOIN servico_sessoes` (sem carregar `dados_json` de todas as
+    /// sessões em memória).
+    pub async fn permissoes_acp_pendentes_por_area(
+        &self,
+        pool_nucleo: &SqlitePool,
+        pessoa: &str,
+    ) -> Result<HashMap<String, usize>, String> {
+        let rows = sqlx::query(
+            "SELECT s.area_id, COALESCE(json_extract(s.dados_json, '$.pasta'), '') AS pasta \
+               FROM servico_permissoes p \
+               JOIN servico_sessoes s ON s.sessao_id = p.sessao_id \
+              WHERE s.dono_sessao = ?1 \
+                AND json_extract(p.dados_json, '$.pendente') = 1",
+        )
+        .bind(pessoa)
+        .fetch_all(pool_nucleo)
+        .await
+        .map_err(|e| format!("contar permissoes pendentes por area: {e}"))?;
+        let mut por_area: HashMap<String, usize> = HashMap::new();
+        for r in rows {
+            let area_col: String = r.try_get("area_id").unwrap_or_default();
+            let area_trim = area_col.trim();
+            let area = if !area_trim.is_empty() {
+                area_trim.to_owned()
+            } else {
+                let pasta: String = r.try_get("pasta").unwrap_or_default();
+                self.area_da_pasta_sync(&pasta)
+                    .unwrap_or_else(|| self.area_padrao.clone())
+            };
+            *por_area.entry(area).or_insert(0) += 1;
+        }
+        Ok(por_area)
+    }
+
     /// C-B1: quem é a conta (só pelo cache de `pessoa_identidades`, sem SQL por pedido).
     /// Chave ambígua recusa (*fail closed*), sem `LIMIT 1`.
     pub fn resolver_identidade_sync(
@@ -1420,7 +1454,7 @@ impl ServicoAreas {
     /// Monta o retrato de áreas + pendências reais para `GET /api/v1/sessao-web/atual`.
     pub async fn estado_sessao_areas(
         &self,
-        srv: &Srv,
+        _srv: &Srv,
         ator: &Ator,
     ) -> Result<EstadoAreasSessao, ErroApi> {
         let ident = self
@@ -1456,28 +1490,12 @@ impl ServicoAreas {
             }
         }
 
-        // Contagem de permissões ACP pendentes por área (no SQLite da casca), com a área de
-        // cada sessão pela mesma regra das listas (rótulo, raiz pela pasta ou padrão).
-        let mut perm_por_area: HashMap<String, usize> = HashMap::new();
-        let sessoes_dono: HashMap<String, String> = srv
-            .banco
-            .listar::<Value>(SESSOES)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(_, s)| s["dono_sessao"].as_str() == Some(ator.pessoa.as_str()))
-            .map(|(sid, s)| {
-                let a = self.area_da_sessao_sync(&s);
-                (sid, a)
-            })
-            .collect();
-        for (_, p) in srv.banco.listar::<Value>(PERMISSOES).unwrap_or_default() {
-            if p["pendente"] == true
-                && let Some(sid) = p["sessao"].as_str()
-                && let Some(a) = sessoes_dono.get(sid)
-            {
-                *perm_por_area.entry(a.clone()).or_insert(0) += 1;
-            }
-        }
+        // Contagem de permissões ACP pendentes por área via consulta SQL direta (sem varrer
+        // nem desserializar `dados_json` completo de todas as sessões).
+        let perm_por_area = self
+            .permissoes_acp_pendentes_por_area(&self.pool_nucleo, &ator.pessoa)
+            .await
+            .unwrap_or_default();
 
         let mut areas = Vec::with_capacity(lista.len());
         let mut pendencias_outras_areas = 0usize;

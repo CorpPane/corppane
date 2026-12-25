@@ -39,6 +39,7 @@ const GUIA_AJUDA: &str = concat!(
     "\n",
     "orq.equipe(): Promise<{ startups: unknown[]; setores: unknown[]; funcionarios: unknown[] }>\n",
     "orq.http(args: { url: string; chave: string; metodo?: \"GET\"|\"POST\"|\"PUT\"|\"PATCH\"|\"DELETE\"; cabecalho?: string; prefixo?: string; corpo?: unknown; tipo?: string; cabecalhos?: Record<string, string> }): Promise<{ status: number; tipo: string; dados?: unknown; corpo?: string; aviso?: string }> // a chave do cofre vai no cabeçalho pelo servidor, só para origens liberadas no item; o valor nunca volta\n",
+    "orq.chave.listar(): Promise<{ chaves: Array<{ chave_id: string; nome: string; tipo: \"senha\"|\"env\"|\"api\"|\"oauth\"; uso: \"intermediado\"|\"processo\"; alvos: string[] }>; total: number }> // lista metadados das chaves liberadas para esta conversa (nunca valores)\n",
     "orq.chave.pedir(args: { nome: string; servico: string; pra: string; onde?: string }): Promise<{ pedido: string; nome: string; estado: string; expira_em: number; aviso: string }> // pede à pessoa que cadastre o item; ela vê o pedido na tela\n",
     "orq.conversas(opcoes?: { todas?: boolean; busca?: string }): Promise<unknown>\n",
     "orq.ler(conversa: number | { conversa: number }): Promise<{ conversa: number; titulo: string; agora: string; ultima_resposta: string }>\n",
@@ -62,7 +63,7 @@ const GUIA_AJUDA: &str = concat!(
     "orq.fiscal.diagnosticar(produto?: string) | orq.fiscal.provarGit(produto?: string) | orq.fiscal.cobrar(args: { entrega?: number; lote?: number; conversa?: number; motivo?: string; mensagem: string }) | orq.fiscal.proporAcao(args: { pergunta: string; titulo?: string; contexto?: string; acoes: Array<{ acao: \"voltar\"|\"voltar_e_subir_lote\"|\"retirar\"|\"no_ar\"; entregas: number[]; parar_conversa?: boolean }> })\n",
     "orq.agendar(args: Record<string, unknown>) | orq.agendados.listar() | orq.agendados.cancelar(id: number)\n",
     "orq.computador(acaoOuOpcoes: \"usar\"|\"estado\"|\"ajuda\"|\"desligar\"|\"listar_sites\" | object): Promise<string>\n",
-    "orq.chrome(acaoOuOpcoes) | orq.chrome.estado() | orq.chrome.listarAbas() | orq.chrome.abrir(urlOuArgs) | orq.chrome.navegar(urlOuArgs) | orq.chrome.ativarAba(tabId) | orq.chrome.fecharAba(tabId) | orq.chrome.ler(args?) | orq.chrome.print(args?) | orq.chrome.clicar(args) | orq.chrome.digitar(args) | orq.chrome.preencher(args) | orq.chrome.selecionar(args) | orq.chrome.tecla(teclaOuArgs) | orq.chrome.rolar(args) | orq.chrome.esperar(args) | orq.chrome.avaliar(exprOuArgs) | orq.chrome.limparDestaques(tabId?)\n",
+    "orq.chrome(acaoOuOpcoes) | orq.chrome.estado() | orq.chrome.listarAbas() | orq.chrome.abrir(urlOuArgs) | orq.chrome.navegar(urlOuArgs) | orq.chrome.ativarAba(tabId) | orq.chrome.fecharAba(tabId) | orq.chrome.ler(args?) | orq.chrome.print(args?) | orq.chrome.clicar(args) | orq.chrome.digitar(args) | orq.chrome.preencher(args) | orq.chrome.preencherCofre(args) | orq.chrome.selecionar(args) | orq.chrome.tecla(teclaOuArgs) | orq.chrome.rolar(args) | orq.chrome.esperar(args) | orq.chrome.avaliar(exprOuArgs) | orq.chrome.limparDestaques(tabId?)\n",
     "orq.desktop(acaoOuOpcoes) | orq.desktop.estado() | orq.desktop.rodar(args) | orq.desktop.tela(opOuArgs: \"estado\"|\"capturar\"|\"janelas\"|\"focar\"|\"abrir_app\"|\"mover\"|\"clicar\"|\"arrastar\"|\"rolar\"|\"digitar\"|\"tecla\"|\"area_transferencia\" | object) | orq.desktop.tarefa(id?) | orq.desktop.cancelar(id) | orq.desktop.arquivos(args?) | orq.desktop.sessoes(buscaOuOpcoes?) | orq.desktop.lerSessao(sessaoIdOuOpcoes)\n",
     "orq.atualizar(args: { resumo: string; situacao: \"trabalhando\"|\"esperando\"|\"concluida\"; area?: string; espera?: string; item?: number }): Promise<unknown>\n",
     "orq.perguntar(perguntaOuOpcoes: string | { pergunta: string; opcoes?: string[]; anexos?: Array<string | object>; item?: number }): Promise<unknown>\n",
@@ -127,6 +128,7 @@ globalThis.orq = Object.freeze({{
   equipe: () => __pedir('orq', 'equipe', {{}}),
   http: (args) => __pedir('cofre', 'http', args ?? {{}}),
   chave: Object.freeze({{
+    listar: () => __pedir('cofre', 'listar', {{}}),
     pedir: (args) => __pedir('cofre', 'pedir', args ?? {{}}),
   }}),
   conversas: (opcoes = {{}}) => __pedir('orq', 'conversas', opcoes ?? {{}}),
@@ -243,6 +245,7 @@ globalThis.orq = Object.freeze({{
     provarGit: (p) => __pedir('fiscal', 'provar_git', typeof p === 'string' ? {{ produto: p }} : (p ?? {{}})),
     provar_git: (p) => __pedir('fiscal', 'provar_git', typeof p === 'string' ? {{ produto: p }} : (p ?? {{}})),
     cobrar: (args) => __pedir('fiscal', 'cobrar', args ?? {{}}),
+    executar: (args) => __pedir('fiscal', 'executar', args ?? {{}}),
     proporAcao: (args) => __pedir('fiscal', 'propor_acao', args ?? {{}}),
     propor_acao: (args) => __pedir('fiscal', 'propor_acao', args ?? {{}}),
   }}),
@@ -261,6 +264,7 @@ globalThis.orq = Object.freeze({{
       clicar: (args) => __pedir('chrome', 'acao', typeof args === 'string' ? {{ acao: 'clicar', seletor: args }} : {{ ...(args ?? {{}}), acao: 'clicar' }}),
       digitar: (args) => __pedir('chrome', 'acao', typeof args === 'string' ? {{ acao: 'digitar', texto: args }} : {{ ...(args ?? {{}}), acao: 'digitar' }}),
       preencher: (args) => __pedir('chrome', 'acao', {{ ...(args ?? {{}}), acao: 'preencher' }}),
+      preencherCofre: (args) => __pedir('chrome', 'acao', typeof args === 'string' ? {{ acao: 'preencher_cofre', chave: args }} : {{ ...(args ?? {{}}), acao: 'preencher_cofre' }}),
       selecionar: (args) => __pedir('chrome', 'acao', {{ ...(args ?? {{}}), acao: 'selecionar' }}),
       tecla: (teclaOuArgs) => __pedir('chrome', 'acao', typeof teclaOuArgs === 'string' ? {{ acao: 'tecla', tecla: teclaOuArgs }} : {{ ...(teclaOuArgs ?? {{}}), acao: 'tecla' }}),
       rolar: (args = {{}}) => __pedir('chrome', 'acao', typeof args === 'number' ? {{ acao: 'rolar', dy: args }} : {{ ...(args ?? {{}}), acao: 'rolar' }}),
@@ -1221,7 +1225,7 @@ impl ChamadorHost for PonteCodeMode {
                 }
             }
             "fiscal" => {
-                if matches!(metodo, "cobrar" | "propor_acao") {
+                if matches!(metodo, "cobrar" | "propor_acao" | "executar") {
                     self.exigir_sem_contaminacao(&format!("orq.fiscal.{metodo}"))?;
                 }
             }
@@ -1417,6 +1421,11 @@ impl PonteCodeMode {
                     .unwrap_or_else(|| "http:desconhecido".to_owned());
                 self.registrar_fonte(fonte);
                 Ok(res)
+            }
+            "listar" => {
+                conectores
+                    .listar_chaves_para_agente(&self.pessoa, &self.conversa)
+                    .await
             }
             "pedir" => {
                 let pedido: PedidoChaveAgente = serde_json::from_value(Value::Object(args))
@@ -1899,7 +1908,7 @@ impl PonteCodeMode {
         mut args: Map<String, Value>,
     ) -> Result<Value, Recusa> {
         let desp = self.exigir_despachante("Módulo de fiscalização de subidas indisponível.")?;
-        if matches!(metodo, "cobrar" | "propor_acao") {
+        if matches!(metodo, "cobrar" | "propor_acao" | "executar") {
             self.exigir_sem_contaminacao(&format!("orq.fiscal.{metodo}"))?;
         }
         args.insert("acao".to_owned(), Value::String(metodo.to_owned()));

@@ -2,7 +2,7 @@
 // diretamente no cartão da Dúvida (Por ti e dentro da conversa) e nos cartões de Envios.
 // Preserva 100% das travas S-24 (só pessoa, conteudo_cru visível, resumo exato, origem_entrada=app,
 // visto_ate_evento_id e desafio Nível 3 quando nivel_acao >= 3). 0 B na Faixa 1.
-// CSP C-8 / Trusted Types: só h(), textContent e revelarEm; zero innerHTML ou estilo inline.
+// CSP C-8 / Trusted Types: só h(), textContent e revelarEm; zero HTML cru ou estilo inline.
 
 import { h, botao, limpar } from '../dom.js';
 import { api, chamar, novaChave, ErroApi, mensagemAmigavel, enc } from '../api.js';
@@ -13,13 +13,20 @@ import { rascunhosDuvida } from '../vistas.js';
 import { txt, tempoRelativo } from '../util.js';
 
 const estadoLocalPerm = new Map();
+const nivelLocalPerm = new Map();
 let escutasLigadas = false;
 
 function garantirEscutas() {
   if (escutasLigadas) return;
   escutasLigadas = true;
-  ouvir('estado-limpo', () => estadoLocalPerm.clear());
-  ouvir('area-trocada', () => estadoLocalPerm.clear());
+  ouvir('estado-limpo', () => {
+    estadoLocalPerm.clear();
+    nivelLocalPerm.clear();
+  });
+  ouvir('area-trocada', () => {
+    estadoLocalPerm.clear();
+    nivelLocalPerm.clear();
+  });
 }
 
 const souPessoa = () => !estado.eu || !estado.eu.tipo_ator || estado.eu.tipo_ator === 'pessoa';
@@ -68,7 +75,7 @@ export async function garantirCursorGlobal(chamarImpl = chamar, { atualizar = fa
     : (Number(estado.maiorEventoGlobal) > 0 ? `g1:${Number(estado.maiorEventoGlobal)}` : '');
   if (!atualizar && fallback) return fallback;
   try {
-    const { dados } = await chamarImpl('/api/v1/eu');
+    const { dados } = await chamarImpl('/api/v1/sessao-web/atual');
     if (dados && typeof dados.seq_atual === 'string' && /^g1:\d+$/.test(dados.seq_atual)) {
       estado.cursorGlobal = dados.seq_atual;
       return dados.seq_atual;
@@ -161,6 +168,15 @@ async function responderDuvidaAposEnvio(d, texto, { preferirV1 = false, chamarIm
     chave: novaChave(),
   });
   return true;
+}
+
+/** True se a permissão vinculada ainda espera decisão ou reautorização humana. */
+export function permissaoPendente(p) {
+  if (!p || typeof p !== 'object') return false;
+  const st = txt(p.estado);
+  if (st === 'executado' || st === 'negado' || st === 'erro' || st === 'aprovado') return false;
+  if (st === 'expirado') return Boolean(p.pode_reexecutar_expirado);
+  return st === 'pendente' || Boolean(p.pode_aprovar);
 }
 
 /**
@@ -563,20 +579,24 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
 
   const acionarAcp = async (op, responderDuvida) => {
     if (!souPessoa()) return mostrarErro('Só uma pessoa responde permissões (S-24).');
+    const opId = txt(op && (op.opcao || op.id)).trim();
+    const opRot = txt(op && (op.nome || op.rotulo || opId)).trim();
+    if (!opId) return mostrarErro('Opção de permissão inválida.');
     mostrarErro('');
     travar(true);
     try {
-      await api.responderPermissao(p.id, { opcao: op.id, resumo: txt(p.resumo) });
-      estadoLocalPerm.set(k, { estado: 'executado', resultado_resumo: `Opção: ${txt(op.rotulo || op.id)}` });
+      await api.responderPermissao(p.id, { opcao: opId, resumo: txt(p.resumo) });
+      estadoLocalPerm.set(k, { estado: 'executado', resultado_resumo: `Opção: ${opRot}` });
       if (responderDuvida && d) {
         const obs = txt(lerTextoLivre()).trim();
-        const base = `[permissão ${p.id}] Respondida na tela: ${txt(op.rotulo || op.id)}.`;
+        const base = `[permissão ${p.id}] Respondida na tela: ${opRot}.`;
         await responderDuvidaAposEnvio(d, obs ? `${base}\n\nObservação da pessoa: ${obs}` : base, { preferirV1, chamarImpl });
         d.respondida = true;
         d.estado = 'respondida';
         rascunhosDuvida.delete(String(d.id));
         avisar('Permissão respondida e dúvida concluída.');
         emitir('orq-estado');
+        emitir('n3a-porti');
         emitir('contador');
         aoDuvidaRespondida();
         return;
@@ -620,6 +640,7 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
         resultado_resumo: `Salvo: @${funcSlug} → ${rotNivel} (${nivelEscolhido}) em ${alvoRot}`,
         abrirResultado: false,
       });
+      nivelLocalPerm.delete(k);
       if (responderDuvida && d) {
         const obs = txt(lerTextoLivre()).trim();
         const tag = p.tipo === 'servidor_acesso' ? `servidor ${alvoRot}` : `conector ${alvoRot}`;
@@ -670,19 +691,24 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
     );
     if (podeAgir) {
       const listaNiveis = p.tipo === 'servidor_acesso' ? NIVEIS_SSH : NIVEIS_CONECTOR;
-      const inicial = txt(p.nivel_sugerido || (p.tipo === 'servidor_acesso' ? 'operar_com_aprovacao' : 'pede_aprovacao'));
+      const sugerido = txt(p.nivel_sugerido || (p.tipo === 'servidor_acesso' ? 'operar_com_aprovacao' : 'pede_aprovacao'));
+      const guardado = nivelLocalPerm.get(k);
+      const inicial = guardado && listaNiveis.some(([val]) => val === guardado) ? guardado : sugerido;
       selectNivel = h('select.campo.n3a-duv-perm-sel', {
         'aria-label': `Nível de permissão de @${txt(p.funcionario_slug)} em ${txt(p.destino)}`,
         'data-perm-nivel': p.id,
       }, listaNiveis.map(([val, rot]) => h('option', { value: val }, rot)));
       selectNivel.value = inicial;
-      if (p.tipo === 'servidor_acesso' && seloN3El) {
-        const atualizarSeloN3 = () => {
+      const atualizarSeloN3 = () => {
+        if (p.tipo === 'servidor_acesso' && seloN3El) {
           seloN3El.hidden = !acessoSshExigeNivel3(p, selectNivel.value);
-        };
+        }
+      };
+      atualizarSeloN3();
+      selectNivel.addEventListener('change', () => {
+        nivelLocalPerm.set(k, selectNivel.value);
         atualizarSeloN3();
-        selectNivel.addEventListener('change', atualizarSeloN3);
-      }
+      });
       blocoAcessoEl = h('div.n3a-duv-perm-ctrl', desc, selectNivel);
       const btSalvarResp = botao(
         'Salvar permissão e responder',
@@ -702,14 +728,16 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
   } else if (podeAgir) {
     if (p.tipo === 'servidor_s24') {
       const exp = Boolean(p.expirado);
+      const temMultiplasOpcoes = Array.isArray(d && d.opcoes) && d.opcoes.length >= 2;
+      const apenasColateral = p.mencionado_na_duvida === false && temMultiplasOpcoes;
       const btAmbos = botao(
         exp ? 'Reautorizar, executar e responder' : 'Aprovar e responder',
-        { classe: 'primario pequeno', 'data-acao': 'duvida-perm-aprovar-responder', 'data-perm-id': p.id },
+        { classe: apenasColateral ? 'pequeno' : 'primario pequeno', 'data-acao': 'duvida-perm-aprovar-responder', 'data-perm-id': p.id },
         () => acionarS24(true, true),
       );
       const btSo = botao(
         exp ? 'Só reautorizar' : 'Só aprovar',
-        { classe: 'pequeno', 'data-acao': 'duvida-perm-aprovar', 'data-perm-id': p.id },
+        { classe: apenasColateral ? 'primario pequeno' : 'pequeno', 'data-acao': 'duvida-perm-aprovar', 'data-perm-id': p.id },
         () => acionarS24(true, false),
       );
       const btNegar = botao(
@@ -717,8 +745,13 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
         { classe: 'fantasma pequeno', 'data-acao': 'duvida-perm-negar', 'data-perm-id': p.id },
         () => acionarS24(false, false),
       );
-      bts.push(btAmbos, btSo, btNegar);
-      acoes.push(btAmbos, btSo, btNegar);
+      if (apenasColateral) {
+        bts.push(btSo, btAmbos, btNegar);
+        acoes.push(btSo, btAmbos, btNegar);
+      } else {
+        bts.push(btAmbos, btSo, btNegar);
+        acoes.push(btAmbos, btSo, btNegar);
+      }
     } else if (p.tipo === 'admin_chat' || p.tipo === 'conector') {
       const btAmbos = botao(
         'Aprovar e responder',
@@ -738,7 +771,13 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
       bts.push(btAmbos, btSo, btNegar);
       acoes.push(btAmbos, btSo, btNegar);
     } else if (p.tipo === 'acp' && Array.isArray(p.opcoes) && p.opcoes.length) {
-      const opPermitir = p.opcoes.find((o) => o && (o.tipo === 'allow_once' || o.tipo === 'allow_always' || /permitir|aprovar/i.test(txt(o.rotulo || o.id))));
+      const opPermitir = p.opcoes.find((o) => o && (
+        o.tipo === 'permitir_uma_vez'
+        || o.tipo === 'permitir_sempre'
+        || o.tipo === 'allow_once'
+        || o.tipo === 'allow_always'
+        || /permitir|aprovar/i.test(txt(o.nome || o.rotulo || o.opcao || o.id))
+      ));
       if (opPermitir) {
         const btAmbos = botao(
           'Permitir e responder',
@@ -749,8 +788,9 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
         acoes.push(btAmbos);
       }
       for (const op of p.opcoes.slice(0, 4)) {
-        if (!op || !op.id) continue;
-        const b = botao(txt(op.rotulo || op.id), { classe: 'pequeno', 'data-acao': 'duvida-perm-acp-op', 'data-perm-id': p.id }, () => acionarAcp(op, false));
+        const opId = txt(op && (op.opcao || op.id)).trim();
+        if (!opId) continue;
+        const b = botao(txt(op.nome || op.rotulo || opId), { classe: 'pequeno', 'data-acao': 'duvida-perm-acp-op', 'data-perm-id': p.id }, () => acionarAcp(op, false));
         bts.push(b);
         acoes.push(b);
       }

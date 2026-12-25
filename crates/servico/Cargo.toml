@@ -79,6 +79,9 @@ rustix = { version = "1.1.6", features = ["fs", "process", "pty", "termios"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.8"
+# Tarefa 11 (memória de 3,2 GB): alocador global do processo (`src/alocador.rs`). Com a glibc,
+# as arenas por thread prendiam GB de memória já liberada (fragmentação) no caminho quente.
+mimalloc = { version = "0.1", default-features = false }
 
 # Base-3, item 1.2: o `build.rs` embute `web/` e calcula a `versao_ativos`.
 # Mesma `sha2` das dependências normais; nenhuma crate nova.

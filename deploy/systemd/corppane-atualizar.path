@@ -1,0 +1,24 @@
+# Unidade .path do systemd para acionar a atualização do CorpPane pelo botão da tela
+# fora do cgroup do `corppane-servico@prod` (zero sudo no usuário do servidor e zero
+# risco de o reinício interromper a troca).
+#
+# Instalação:
+#   sudo install -m 0644 deploy/systemd/corppane-atualizar.path /etc/systemd/system/
+#   sudo install -m 0644 deploy/systemd/corppane-atualizar.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now corppane-atualizar.path
+#
+# Em servico.toml:
+#   [cadernos.c8_instalacao]
+#   repo_dir = "/opt/corppane/src"
+#   gatilho_atualizacao = "/var/lib/corppane/prod/atualizar-pedido.json"
+
+[Unit]
+Description=Vigia gatilho de atualizacao do CorpPane pela tela
+
+[Path]
+PathExists=/var/lib/corppane/prod/atualizar-pedido.json
+Unit=corppane-atualizar.service
+
+[Install]
+WantedBy=multi-user.target

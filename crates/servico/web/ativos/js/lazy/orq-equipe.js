@@ -90,6 +90,7 @@ export function normalizarEquipe(d) {
     disputas: listaDe(r, 'disputas'),
     trocas: listaDe(r, 'trocas'),
     config: ler(r, 'config') || {},
+    versoesDisponiveis: listaDe(r, 'versoes_disponiveis', 'versoesDisponiveis'),
     propostas: num(ler(r, 'propostas_pendentes')),
     trocasEsperandoVaga: num(ler(r, 'trocas_esperando_vaga', 'trocas_na_fila_maquina')),
   };

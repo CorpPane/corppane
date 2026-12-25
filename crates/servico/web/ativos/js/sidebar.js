@@ -12,6 +12,7 @@ import { revelarEm, segmentar } from './revelar.js';
 import { txt, resumoPasta } from './util.js';
 
 const $ = (id) => document.getElementById(id);
+const linkMod = (e) => !!(e && (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey));
 
 const TONS_APP = ['t0', 't1', 't2', 't3', 't4', 't5'];
 const ICONES_SEM = new Set();
@@ -102,6 +103,7 @@ export class Sidebar {
     this.btMobNova = $('bt-mob-nova');
 
     this.gavetaAberta = false;
+    this.ultimoPainelLatModo = 'fechado';
     this.estadoRail = validarLista(lerPref('nucleo.rail'), ESTADOS_RAIL, 'aberta');
     this.preparar();
   }
@@ -131,7 +133,9 @@ export class Sidebar {
       $('bt-lanc-apps').addEventListener('click', () => this.aoLancarApps());
     }
     if (this.btMaisApps) {
-      this.btMaisApps.addEventListener('click', () => {
+      this.btMaisApps.addEventListener('click', (e) => {
+        if (linkMod(e)) return;
+        e.preventDefault();
         this.fecharGaveta();
         this.aoNavegar('apps');
       });
@@ -140,21 +144,28 @@ export class Sidebar {
       $('bt-tema-rapido').addEventListener('click', () => this.aoTema());
     }
     if ($('bt-sino')) {
-      $('bt-sino').addEventListener('click', () => {
+      $('bt-sino').addEventListener('click', (e) => {
+        if (linkMod(e)) return;
+        e.preventDefault();
         this.fecharGaveta();
         this.aoNavegar('porti', 'avisos');
       });
     }
 
     const mobMapa = [
-      ['mob-nav-caixa', () => this.aoNavegar('caixa')],
-      ['mob-nav-porti', () => this.aoNavegar('porti')],
-      ['mob-nav-conversas', () => this.aoNavegar('conversas')],
-      ['mob-nav-mesa', () => this.aoAlternarPainelLat('arquivos')],
+      ['mob-nav-caixa', () => this.aoNavegar('caixa'), true],
+      ['mob-nav-porti', () => this.aoNavegar('porti'), true],
+      ['mob-nav-conversas', () => this.aoNavegar('conversas'), true],
+      ['mob-nav-mesa', () => this.aoAlternarPainelLat('arquivos'), false],
     ];
-    for (const [id, fn] of mobMapa) {
+    for (const [id, fn, ehLink] of mobMapa) {
       const el = $(id);
-      if (el) el.addEventListener('click', () => { this.fecharGaveta(); fn(); });
+      if (el) el.addEventListener('click', (e) => {
+        if (ehLink && linkMod(e)) return;
+        if (ehLink) e.preventDefault();
+        this.fecharGaveta();
+        fn();
+      });
     }
 
     document.addEventListener('pointerdown', (e) => {
@@ -170,6 +181,7 @@ export class Sidebar {
     ouvir('sessao', () => this.renderVivo());
     ouvir('sessoes-lista', () => { this.atualizarBadges(); this.renderVivo(); });
     ouvir('apps-lista', () => this.renderApps());
+    ouvir('apps-subvista', () => this.marcarAtiva(estado.vista, this.ultimoPainelLatModo));
     ouvir('estado-limpo', () => this.zerar());
   }
 
@@ -360,8 +372,9 @@ export class Sidebar {
       const quemEl = h('span.rail-vivo-quem', textoComM73('', quem), esp ? h('span.rail-vivo-tag', 'aguardando') : null);
       const oqueEl = textoComM73('rail-vivo-oque', oque);
       const rot = `${textoLimpoM73(quem)}${esp ? ' (aguardando)' : ''} · ${textoLimpoM73(oque)}`;
-      const b = h('button.rail-item.rail-vivo-item', {
-        type: 'button',
+      const b = h('a.rail-item.rail-vivo-item', {
+        href: `/sessoes/${encodeURIComponent(txt(s.sessao))}`,
+        'data-sessao': txt(s.sessao),
         'data-vivo-sessao': txt(s.sessao),
         title: rot,
         'aria-label': rot,
@@ -369,7 +382,9 @@ export class Sidebar {
         h(`span.led.estado-${txt(s.estado, 'rodando')}.rail-vivo-led`, { 'aria-hidden': 'true' }),
         h('span.rail-vivo-info.rail-txt', quemEl, oqueEl),
       );
-      b.addEventListener('click', () => {
+      b.addEventListener('click', (e) => {
+        if (linkMod(e)) return;
+        e.preventDefault();
         this.fecharGaveta();
         emitir('abrir-sessao', { sessao: s.sessao, origem: b });
       });
@@ -377,8 +392,10 @@ export class Sidebar {
     });
     const resto = ativas.length - vis.length;
     if (resto > 0) {
-      const btMais = h('button.rail-item.rail-mais-apps', { type: 'button' }, `+${resto} em curso`);
-      btMais.addEventListener('click', () => {
+      const btMais = h('a.rail-item.rail-mais-apps', { href: '/conversas' }, `+${resto} em curso`);
+      btMais.addEventListener('click', (e) => {
+        if (linkMod(e)) return;
+        e.preventDefault();
         this.fecharGaveta();
         this.aoNavegar('conversas', 'ativas');
       });
@@ -401,11 +418,13 @@ export class Sidebar {
     const itens = fixados.map((app) => {
       const slug = txt(app.slug || app.id);
       const nome = txt(app.nome, slug);
-      const b = h('button.rail-item.rail-app-item', { type: 'button', 'data-app-slug': slug, title: nome },
+      const urlBruta = txt(app.url_isolada || app.url);
+      const hrefApp = /^(?:https?:\/\/|\/(?!\/))/.test(urlBruta) ? urlBruta : `/apps/${encodeURIComponent(slug)}/abrir`;
+      const b = h('a.rail-item.rail-app-item', { href: hrefApp, 'data-app-slug': slug, title: nome },
         iconeApp(slug, nome),
         textoComM73('rail-txt', nome),
       );
-      b.addEventListener('click', () => { this.fecharGaveta(); this.aoAbrirApp(app, true); });
+      b.addEventListener('click', (e) => { if (linkMod(e)) return; e.preventDefault(); this.fecharGaveta(); this.aoAbrirApp(app, true); });
       const ext = h('button.rail-app-ext', { type: 'button', title: 'Abrir em nova janela', 'aria-label': `Abrir ${nome} em nova janela` }, icone('externo'));
       ext.addEventListener('click', (ev) => { ev.stopPropagation(); this.fecharGaveta(); this.aoAbrirApp(app, false, { novaJanela: true }); });
       return h('div.rail-app-linha', b, ext);
@@ -420,12 +439,18 @@ export class Sidebar {
   }
 
   marcarAtiva(vista, painelLatModo = 'fechado') {
+    this.ultimoPainelLatModo = painelLatModo;
     if (!this.rail) return;
+    const sub = estado.subvista && estado.subvista[vista];
     for (const bt of this.rail.querySelectorAll('.rail-item[data-vista]')) {
       const v = bt.getAttribute('data-vista');
-      const ativa = v === vista || (v === 'arquivos' && painelLatModo === 'arquivos');
+      const s = bt.getAttribute('data-subvista');
+      const casaVista = s
+        ? (v === vista && sub === s)
+        : (v === vista && !(v === 'apps' && sub === 'publicados'));
+      const ativa = casaVista || (v === 'arquivos' && painelLatModo === 'arquivos');
       bt.classList.toggle('ativa', ativa);
-      bt.setAttribute('aria-current', v === vista ? 'page' : 'false');
+      bt.setAttribute('aria-current', casaVista ? 'page' : 'false');
     }
     const mob = [
       ['mob-nav-caixa', vista === 'caixa'],

@@ -9496,3 +9496,401 @@ async fn consumo_processa_dados_tokens_do_turno_fim_e_reconstroi_linhas_zeradas(
     assert!(modelos.contains(&"gemini-4-neon"), "linhas={modelos:?}");
     assert!(!modelos.contains(&""), "linha zerada sem modelo deve sumir");
 }
+
+// =========================================================================
+// #105752: criação/rotação de chave de API (DeepSeek/Lyber) com prazo alinhado a `prazo_abrir_s`,
+// classificação de `initialize_prazo_esgotado` -> `no.tempo_esgotado`, rollback atômico em erro ou
+// cancelamento HTTP e recuperação de `chave_api` presa em `ciclo = 'conectando'` via `/conferir`.
+// =========================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corppane_105752_chave_api_prazo_motivo_tempo_esgotado_e_opcoes() {
+    let amb = Ambiente::novo().await;
+    let modo = Arc::new(std::sync::atomic::AtomicU8::new(0)); // 0 = timeout motivo, 1 = ok, 2 = timeout na troca
+    let modo_c = modo.clone();
+    let prazo_visto = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let prazo_c = prazo_visto.clone();
+    let removidos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rem_c = removidos.clone();
+
+    amb.registrar_no(
+        "no-ana",
+        "ana@exemplo.com",
+        &[],
+        None,
+        move |nome, dados| match nome {
+            "perfil.criar" => json!({ "ok": true }),
+            "perfil.remover" => {
+                rem_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                json!({ "ok": true })
+            }
+            "perfil.conferir" => {
+                if let Some(p) = dados["prazo_s"].as_u64() {
+                    prazo_c.store(p, std::sync::atomic::Ordering::SeqCst);
+                }
+                match modo_c.load(std::sync::atomic::Ordering::SeqCst) {
+                    0 | 2 => json!({
+                        "autenticado": Value::Null,
+                        "motivo": "initialize_prazo_esgotado"
+                    }),
+                    _ => json!({
+                        "autenticado": true,
+                        "versao_agente": "0.0.1",
+                        "opcoes": {
+                            "modos": [{"id": "default", "nome": "Padrão"}],
+                            "opcoes": [{"id": "model", "valores": [{"valor": "lyber:deepseek-v4.1-flash-1214-abliterated"}]}]
+                        }
+                    }),
+                }
+            }
+            _ => json!({ "ok": true }),
+        },
+    )
+    .await;
+
+    let pool = amb.srv.banco.pool_nucleo();
+    // 1. Nó devolve `autenticado: null` com `motivo: initialize_prazo_esgotado`:
+    //    deve retornar 503 `no.tempo_esgotado`, chamar `perfil.remover` e não deixar conta nem chave no cofre.
+    let r_to = req(
+        amb.porta,
+        "POST",
+        "/api/v1/config/agentes/contas",
+        TOK_ANA,
+        Some(&json!({
+            "provedor": "deepseek",
+            "tipo": "chave_api",
+            "variante": "lyber",
+            "escopo_conta": "pessoal",
+            "apelido": "DeepSeek Lyber Lento",
+            "no_id": "no-ana",
+            "chave": { "valor": "lyb_chave_teste_105752_000001" },
+            "cobranca": { "ciente": true, "aviso_versao": "cob-1" }
+        })),
+    )
+    .await;
+    assert_eq!(r_to.status, 503, "{}", r_to.texto());
+    assert_eq!(r_to.codigo(), "no.tempo_esgotado");
+    assert_eq!(
+        prazo_visto.load(std::sync::atomic::Ordering::SeqCst),
+        25,
+        "servidor (prazo_abrir_s=30) deve enviar prazo_s=25 ao nó"
+    );
+    assert_eq!(removidos.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let sobrou_ct: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM agentes_contas WHERE provedor = 'deepseek'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let sobrou_chv: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM chaves_cofre WHERE servico = 'deepseek'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(sobrou_ct, 0, "conta conectando não deve sobrar após falha");
+    assert_eq!(sobrou_chv, 0, "chave do cofre não deve sobrar após falha");
+
+    // 2. Com a conferência concluindo `autenticado: true`: cria em `vigente`/`ativa` e grava `opcoes`/`versao_agente`.
+    modo.store(1, std::sync::atomic::Ordering::SeqCst);
+    let r_ok = req(
+        amb.porta,
+        "POST",
+        "/api/v1/config/agentes/contas",
+        TOK_ANA,
+        Some(&json!({
+            "provedor": "deepseek",
+            "tipo": "chave_api",
+            "variante": "lyber",
+            "escopo_conta": "pessoal",
+            "apelido": "DeepSeek Lyber OK",
+            "no_id": "no-ana",
+            "chave": { "valor": "lyb_chave_teste_105752_000002" },
+            "cobranca": { "ciente": true, "aviso_versao": "cob-1" }
+        })),
+    )
+    .await;
+    assert_eq!(r_ok.status, 201, "{}", r_ok.texto());
+    let conta = &r_ok.json()["conta"];
+    let conta_id = conta["conta_id"].as_str().unwrap().to_owned();
+    let etag = conta["etag"].as_str().unwrap().to_owned();
+    assert_eq!(conta["estado_conta"], "ativa");
+    let (versao_cli, opcoes_json): (String, String) = sqlx::query_as(
+        "SELECT opcoes_versao_cli, opcoes_json FROM agentes_contas_perfis WHERE conta_id = ?1",
+    )
+    .bind(&conta_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(versao_cli, "0.0.1");
+    assert!(
+        opcoes_json.contains("deepseek-v4.1-flash-1214-abliterated"),
+        "opcoes_json deve ser persistido na criação: {opcoes_json}"
+    );
+
+    // 3. Em `PUT /chave` com `motivo: initialize_prazo_esgotado`: 503 `no.tempo_esgotado` preservando chave anterior.
+    modo.store(2, std::sync::atomic::Ordering::SeqCst);
+    let d_troca = amb
+        .emitir_desafio(
+            "ana@exemplo.com",
+            "titular_reauth",
+            "agente_conta.chave",
+            &json!({ "conta_id": conta_id, "cobranca_aviso_versao": "cob-1" }),
+        )
+        .await;
+    let r_tr = req(
+        amb.porta,
+        "PUT",
+        &format!("/api/v1/config/agentes/contas/{conta_id}/chave"),
+        TOK_ANA,
+        Some(&json!({
+            "chave": { "valor": "lyb_chave_teste_105752_000003" },
+            "cobranca": { "ciente": true, "aviso_versao": "cob-1" },
+            "etag_base": etag,
+            "desafio_id": d_troca
+        })),
+    )
+    .await;
+    assert_eq!(r_tr.status, 503, "{}", r_tr.texto());
+    assert_eq!(r_tr.codigo(), "no.tempo_esgotado");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corppane_105752_conferir_manual_promove_chave_api_conectando_sem_promover_assinatura() {
+    let amb = Ambiente::novo().await;
+    amb.registrar_no(
+        "no-ana",
+        "ana@exemplo.com",
+        &[],
+        None,
+        |nome, _| match nome {
+            "perfil.conferir" => json!({
+                "autenticado": true,
+                "versao_agente": "0.0.1",
+                "opcoes": { "modos": [], "opcoes": [] }
+            }),
+            _ => json!({ "ok": true }),
+        },
+    )
+    .await;
+
+    let pool = amb.srv.banco.pool_nucleo();
+    let agora = util::agora_unix();
+    // Garante o cofre local pessoal real da Ana criando uma conta inicial pela API.
+    let r_seed = req(
+        amb.porta,
+        "POST",
+        "/api/v1/config/agentes/contas",
+        TOK_ANA,
+        Some(&json!({
+            "provedor": "deepseek",
+            "tipo": "chave_api",
+            "variante": "lyber",
+            "escopo_conta": "pessoal",
+            "apelido": "deepseek semente",
+            "no_id": "no-ana",
+            "chave": { "valor": "lyb_semente_0123456789abcdef00" },
+            "cobranca": { "ciente": true, "aviso_versao": "cob-1" }
+        })),
+    )
+    .await;
+    assert_eq!(r_seed.status, 201, "{}", r_seed.texto());
+    let cofre_id: String = sqlx::query_scalar(
+        "SELECT id FROM cofres_externos \
+          WHERE escopo = 'pessoal' AND dono_pessoa = 'ana@exemplo.com' AND provedor = 'local_hkdf' \
+          LIMIT 1",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    // Simula a conta `chave_api` retida em `ciclo = 'conectando'` (estado observado em produção).
+    sqlx::query(
+        "INSERT INTO chaves_cofre \
+         (id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, valor_enc, sufixo_mascarado, \
+          servico, finalidade, criado_por, criado_em, rotacionado_em, etag) \
+         VALUES ('chv_105752_presa', 'AGENTE_DEEPSEEK_105752', 'pessoal', 'ana@exemplo.com', ?1, \
+                 'secreto_local', 'enc_dummy', '••••0001', 'deepseek', 'conta_agente', \
+                 'ana@exemplo.com', ?2, ?2, 'et_chv_105752')",
+    )
+    .bind(&cofre_id)
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+    let hash_a = "a".repeat(64);
+    let hash_b = "b".repeat(64);
+    sqlx::query(
+        "INSERT INTO agentes_contas \
+         (conta_id, escopo_conta, dono_pessoa, provedor, tipo, variante, apelido, quem_usa, \
+          estado_tecnico, pausada, estado_conta, motivo_estado, ciclo, chave_cofre_id, \
+          cobranca_confirmada_por, cobranca_confirmada_em, cobranca_aviso_versao, \
+          criada_por, desafio_tipo, desafio_hash, etag, criada_em, atualizada_em) \
+         VALUES ('ct_105752_presa', 'pessoal', 'ana@exemplo.com', 'deepseek', 'chave_api', 'lyber', \
+                 'deepseek presa', 'dono', 'indisponivel', 0, 'indisponivel', 'conectando', \
+                 'conectando', 'chv_105752_presa', 'ana@exemplo.com', ?1, 'cob-1', \
+                 'ana@exemplo.com', 'titular_reauth', ?2, 'et_ct_105752', ?1, ?1)",
+    )
+    .bind(agora)
+    .bind(&hash_a)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agentes_contas_perfis \
+         (conta_id, no_id, perfil_nome, origem, estado_local, conduzido_por, criado_em, atualizado_em) \
+         VALUES ('ct_105752_presa', 'no-ana', 'c10-ct_105752_presa', 'chave_do_cofre', 'conectando', 'ana@exemplo.com', ?1, ?1)",
+    )
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Conta `login_assinatura` em `conectando` NÃO pode ser promovida por `/conferir`.
+    sqlx::query(
+        "INSERT INTO agentes_contas \
+         (conta_id, escopo_conta, dono_pessoa, provedor, tipo, variante, apelido, quem_usa, \
+          estado_tecnico, pausada, estado_conta, motivo_estado, ciclo, \
+          criada_por, desafio_tipo, desafio_hash, etag, criada_em, atualizada_em) \
+         VALUES ('ct_105752_login', 'pessoal', 'ana@exemplo.com', 'claude', 'login_assinatura', '', \
+                 'claude conectando', 'dono', 'indisponivel', 0, 'indisponivel', 'conectando', \
+                 'conectando', 'ana@exemplo.com', 'titular_reauth', ?2, 'et_ct_105752b', ?1, ?1)",
+    )
+    .bind(agora)
+    .bind(&hash_b)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agentes_contas_perfis \
+         (conta_id, no_id, perfil_nome, origem, estado_local, conduzido_por, criado_em, atualizado_em) \
+         VALUES ('ct_105752_login', 'no-ana', 'c10-ct_105752_login', 'login_conduzido', 'conectando', 'ana@exemplo.com', ?1, ?1)",
+    )
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let r_api = req(
+        amb.porta,
+        "POST",
+        "/api/v1/config/agentes/contas/ct_105752_presa/conferir",
+        TOK_ANA,
+        Some(&json!({ "no_id": "no-ana" })),
+    )
+    .await;
+    assert_eq!(r_api.status, 202, "{}", r_api.texto());
+    let (ciclo, est_tec, est_ct, mot, conectada): (String, String, String, String, Option<i64>) =
+        sqlx::query_as(
+            "SELECT ciclo, estado_tecnico, estado_conta, motivo_estado, conectada_em \
+               FROM agentes_contas WHERE conta_id = 'ct_105752_presa'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(ciclo, "vigente");
+    assert_eq!(est_tec, "ativa");
+    assert_eq!(est_ct, "ativa");
+    assert_eq!(mot, "");
+    assert!(conectada.is_some());
+
+    let r_lg = req(
+        amb.porta,
+        "POST",
+        "/api/v1/config/agentes/contas/ct_105752_login/conferir",
+        TOK_ANA,
+        Some(&json!({ "no_id": "no-ana" })),
+    )
+    .await;
+    assert_eq!(r_lg.status, 202, "{}", r_lg.texto());
+    let ciclo_lg: String =
+        sqlx::query_scalar("SELECT ciclo FROM agentes_contas WHERE conta_id = 'ct_105752_login'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        ciclo_lg, "conectando",
+        "login_assinatura em conectando não deve ser promovido por /conferir"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corppane_105752_cancelamento_http_limpa_conta_chave_api_conectando() {
+    let amb = Ambiente::novo().await;
+    let chegou_conf = Arc::new(tokio::sync::Notify::new());
+    let chegou_c = chegou_conf.clone();
+    let removidos = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rem_c = removidos.clone();
+
+    amb.registrar_no(
+        "no-ana",
+        "ana@exemplo.com",
+        &[],
+        None,
+        move |nome, _| match nome {
+            "perfil.criar" => json!({ "ok": true }),
+            "perfil.remover" => {
+                rem_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                json!({ "ok": true })
+            }
+            "perfil.conferir" => {
+                chegou_c.notify_one();
+                json!({ "__so_recebido": true })
+            }
+            _ => json!({ "ok": true }),
+        },
+    )
+    .await;
+
+    // Dispara POST /contas e cancela a tarefa HTTP assim que `perfil.conferir` chegar ao nó.
+    let porta = amb.porta;
+    let fut = tokio::spawn(async move {
+        let _ = req_raw_prazo(
+            porta,
+            "POST",
+            "/api/v1/config/agentes/contas",
+            Some(TOK_ANA),
+            Some(ORIGEM_OK),
+            None,
+            Some(&json!({
+                "provedor": "deepseek",
+                "tipo": "chave_api",
+                "variante": "lyber",
+                "escopo_conta": "pessoal",
+                "apelido": "DeepSeek Abortada",
+                "no_id": "no-ana",
+                "chave": { "valor": "lyb_chave_teste_abort_105752" },
+                "cobranca": { "ciente": true, "aviso_versao": "cob-1" }
+            })),
+            10,
+        )
+        .await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), chegou_conf.notified())
+        .await
+        .expect("perfil.conferir deveria ter chegado ao nó");
+    fut.abort();
+    let _ = fut.await;
+
+    let pool = amb.srv.banco.pool_nucleo();
+    let mut limpou = false;
+    for _ in 0..40 {
+        let cts: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM agentes_contas WHERE provedor = 'deepseek'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let chvs: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM chaves_cofre WHERE servico = 'deepseek'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        if cts == 0 && chvs == 0 && removidos.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
+            limpou = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        limpou,
+        "cancelar HTTP durante perfil.conferir deve limpar conta, chave e perfil no nó"
+    );
+}

@@ -308,6 +308,107 @@ export function areaAtual() {
   return estado.areas.find((a) => a.id === estado.areaAtiva) || estado.areas[0] || { id: estado.areaAtiva || 'trabalho', nome: 'Trabalho', cor: 'ambar', caminho: '', arquivada: false, pendencias: 0, somente_leitura: false };
 }
 
+function normCaminhoPasta(p) {
+  const s = String(p || '').trim();
+  if (!s) return '';
+  if (/^[A-Za-z]:[\\/]/.test(s)) return s;
+  const sem = s.replace(/\/+$/, '');
+  return sem || '/';
+}
+
+function contextoAreaPastas(areaId = estado.areaAtiva, areasLista = estado.areas) {
+  const lista = Array.isArray(areasLista) ? areasLista : [];
+  const id = typeof areaId === 'string' && areaId.trim() ? areaId.trim() : (estado.areaAtiva || 'trabalho');
+  const atual = lista.find((a) => a && a.id === id) || (id === estado.areaAtiva ? areaAtual() : null);
+  const areaCam = atual && typeof atual.caminho === 'string' ? normCaminhoPasta(atual.caminho) : '';
+  const outras = lista
+    .filter((a) => a && a.id !== id && typeof a.caminho === 'string' && a.caminho.trim())
+    .map((a) => normCaminhoPasta(a.caminho))
+    .filter(Boolean);
+  return { id, areaCam, outras };
+}
+
+function ehAncestralDaArea(pNorm, areaCam, areaId) {
+  if (!pNorm || /^[A-Za-z]:[\\/]/.test(pNorm)) return false;
+  if (areaCam) {
+    if (pNorm === areaCam) return false;
+    return areaCam.startsWith(pNorm === '/' ? '/' : `${pNorm}/`);
+  }
+  return Boolean(areaId && /^\/(?:srv|var|home|opt)\/.+\/areas$/i.test(pNorm));
+}
+
+function pertenceOutraArea(pNorm, outras) {
+  return outras.some((o) => pNorm === o || pNorm.startsWith(`${o}/`));
+}
+
+/**
+ * Verdadeiro quando a pasta salva/digitada cairia na regra PS-A1 (pasta-mãe de áreas
+ * como `/srv/corppane/areas`, ou pasta pertencente a outra área).
+ */
+export function pastaInvalidaParaArea(pasta, areaId = estado.areaAtiva, areasLista = estado.areas) {
+  const pNorm = normCaminhoPasta(pasta);
+  if (!pNorm) return false;
+  const { id, areaCam, outras } = contextoAreaPastas(areaId, areasLista);
+  return pertenceOutraArea(pNorm, outras) || ehAncestralDaArea(pNorm, areaCam, id);
+}
+
+/**
+ * Traduz `politica.pastas_permitidas` do nó para caminhos válidos dentro da área ativa.
+ * Ex.: quando o nó libera a raiz das áreas (`/srv/corppane/areas`), substitui pelo
+ * caminho real desta área (`/srv/corppane/areas/trabalho`) em vez de sugerir a raiz
+ * que o servidor recusa com `PS-A1`.
+ */
+export function resolverPastasParaArea(pastasPermitidas, areaId = estado.areaAtiva, areasLista = estado.areas) {
+  const { id, areaCam, outras } = contextoAreaPastas(areaId, areasLista);
+  const brutas = Array.isArray(pastasPermitidas) ? pastasPermitidas.filter((p) => typeof p === 'string' && p.trim()) : [];
+  const vistas = new Set();
+  const saida = [];
+  const add = (p) => {
+    const k = normCaminhoPasta(p);
+    if (!k || vistas.has(k)) return;
+    vistas.add(k);
+    saida.push(p);
+  };
+  for (const bruta of brutas) {
+    const pNorm = normCaminhoPasta(bruta);
+    if (!pNorm || pertenceOutraArea(pNorm, outras)) continue;
+    if (ehAncestralDaArea(pNorm, areaCam, id)) {
+      add(areaCam || `${pNorm}/${id}`);
+    } else {
+      add(bruta.trim());
+    }
+  }
+  if (!saida.length && areaCam) add(areaCam);
+  return saida;
+}
+
+const ROT_TIPO_PERFIL = {
+  login_no_agente: 'assinatura',
+  chave_api: 'chave de API',
+  sem_conta: 'grátis',
+};
+
+const ROT_ESTADO_PERFIL = {
+  pronto: 'pronto',
+  autenticado: 'pronto',
+  desconhecido: 'não conferido',
+  expirado: 'login vencido',
+  login_vencido: 'login vencido',
+};
+
+/** Rótulo legível de um perfil de credencial do nó (evita exibir `c10-ct_<hash>` cru). */
+export function rotuloPerfilCredencial(p, incluirEstado = false) {
+  if (!p || typeof p !== 'object') return '';
+  const nomeCru = String(p.nome || '').trim();
+  const alias = String(p.apelido || p.rotulo || p.email || '').trim();
+  const m = !alias && /^c10-ct_([a-f0-9]{6})/i.exec(nomeCru);
+  const nome = alias || (m ? `Conta ${m[1]}` : nomeCru);
+  const tipo = ROT_TIPO_PERFIL[String(p.tipo || '').trim()] || String(p.tipo || '').trim();
+  const estCru = String(p.estado || '').trim();
+  const est = incluirEstado ? (ROT_ESTADO_PERFIL[estCru] || estCru) : '';
+  return [nome, tipo, est].filter(Boolean).join(' · ');
+}
+
 /**
  * C-F6: escrever na área ativa. `somente_leitura` (papel da pessoa na área), área arquivada
  * ou acesso só a apps escondem os formulários de escrita. O servidor confere de novo (C-B2).
