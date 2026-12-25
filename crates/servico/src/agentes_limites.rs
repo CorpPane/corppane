@@ -1945,6 +1945,16 @@ async fn aplicar_failover_ou_espera(
     };
     let estrategia = EstrategiaFila::parse(&estrategia_str).unwrap_or_else(EstrategiaFila::padrao);
 
+    // Conversa de rotina só troca para agente que roda rotina (`rotinas_suportadas`); sem
+    // opção permitida, espera a cota voltar e avisa (nunca cai no Antigravity, #104535).
+    let serve_rotina = crate::agentes_contas::sessao_serve_rotina(
+        pool,
+        sessao_id,
+        sess_opt.as_ref().unwrap_or(&Value::Null),
+    )
+    .await;
+    let mut pulados_sem_rotina: Vec<String> = Vec::new();
+
     let modelo_ef = modelo_atual.or_else(|| {
         sess_opt
             .as_ref()
@@ -2030,6 +2040,12 @@ async fn aplicar_failover_ou_espera(
         let op_grupo = normalizar_grupo_cota(op_agente, None, op_modelo);
 
         if op_agente != conta_atual.provedor {
+            if serve_rotina && !CatalogoAgentes::global().rotinas_suportadas(op_agente) {
+                if !pulados_sem_rotina.iter().any(|p| p == op_agente) {
+                    pulados_sem_rotina.push(op_agente.to_owned());
+                }
+                continue;
+            }
             if troca_automatica == 1 {
                 let candidatas = listar_candidatas_cross_agente(
                     pool,
@@ -2232,9 +2248,22 @@ async fn aplicar_failover_ou_espera(
         }
     }
 
+    if serve_rotina {
+        avisar_rotina_esperando_cota(
+            srv,
+            &pessoa,
+            sessao_id,
+            &conta_atual.provedor,
+            &pulados_sem_rotina,
+            tipo_limite,
+        )
+        .await;
+    }
+
     // Passo 3 (`C6-21.1`): nenhuma opção livre -> grava espera durável em `agenda_esperas_limite`
-    // se `esperar_no_limite == 1` e o bloqueio tem volta temporal (nunca para `credito_aparte`).
-    if esperar_no_limite != 1 || tipo_limite == "credito_aparte" {
+    // se `esperar_no_limite == 1` (ou a conversa é de rotina: ela espera a cota em vez de ir a
+    // agente sem rotina) e o bloqueio tem volta temporal (nunca para `credito_aparte`).
+    if (esperar_no_limite != 1 && !serve_rotina) || tipo_limite == "credito_aparte" {
         return;
     }
 
@@ -2282,6 +2311,45 @@ async fn aplicar_failover_ou_espera(
         modelo_esp.as_deref(),
         melhor_volta,
         agora,
+    )
+    .await;
+}
+
+/// Aviso no sino: a rotina parou no limite e não trocou para agente sem rotina; espera a cota.
+async fn avisar_rotina_esperando_cota(
+    srv: &Arc<Srv>,
+    pessoa: &str,
+    sessao_id: &str,
+    provedor: &str,
+    pulados: &[String],
+    tipo_limite: &str,
+) {
+    let nao_trocou = if pulados.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Não trocou para {} porque esse agente não roda rotina.",
+            pulados.join(", ")
+        )
+    };
+    let espera = if tipo_limite == "credito_aparte" {
+        "Precisa de crédito ou de outra conta desse agente para seguir."
+    } else {
+        "Ela segue sozinha quando a cota voltar."
+    };
+    emitir_aviso_dedup(
+        srv,
+        pessoa,
+        "limite",
+        sessao_id,
+        &format!("rotina_espera_cota:{sessao_id}"),
+        "atencao",
+        "Rotina esperando a cota do agente",
+        &format!(
+            "A conversa de rotina bateu o limite em {provedor} e ficou esperando.{nao_trocou} {espera}"
+        ),
+        "/config/agentes",
+        3600,
     )
     .await;
 }
@@ -3201,6 +3269,18 @@ async fn executar_troca_outro_agente_failover(
         crate::nucleo::despachante::rebaixar_para_agente(classe_atual, provedor_antes, op_agente);
     let origem_bloqueada = sess_old["origem_bloqueada"].as_bool().unwrap_or(false)
         || sess_old["primeiro_pedido"]["origem"].as_str() == Some("aplicativo");
+    // Continuação de rotina segue como rotina: a abertura recusa (422
+    // `agente.recurso_nao_suportado`) agente sem `rotinas_suportadas`.
+    let serve_rotina =
+        crate::agentes_contas::sessao_serve_rotina(srv.banco.pool_nucleo(), sessao_id, &sess_old)
+            .await;
+    let origem_cont = if serve_rotina {
+        "rotina"
+    } else if origem_bloqueada {
+        "aplicativo"
+    } else {
+        "colega"
+    };
 
     let texto_cont = montar_contexto_continuidade_failover(
         srv,
@@ -3217,7 +3297,7 @@ async fn executar_troca_outro_agente_failover(
         "modo": { "classe": classe_dest.as_str() },
         "primeiro_pedido": {
             "texto": texto_cont,
-            "origem": if origem_bloqueada { "aplicativo" } else { "colega" },
+            "origem": origem_cont,
         },
     });
     if let Some(m) = op_modelo {

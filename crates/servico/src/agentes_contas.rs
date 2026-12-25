@@ -941,6 +941,27 @@ pub fn erro_com_detalhes(
     ErroApi::novo(status, codigo, &msg, pode_repetir).com_detalhes(detalhes)
 }
 
+/// Sessão que está servindo uma rotina: o primeiro pedido dela veio com `origem = "rotina"`
+/// (inclusive continuação aberta pela troca no limite) ou o último item entregue na conversa
+/// ligada a ela é de rotina. A troca automática no limite usa isto para não levar a rotina a um
+/// agente sem `rotinas_suportadas` (conversas #104234/#104535/#104539/#104575, 21-22/12).
+pub async fn sessao_serve_rotina(pool: &SqlitePool, sessao_id: &str, sessao: &Value) -> bool {
+    if sessao["primeiro_pedido"]["origem"].as_str() == Some("rotina") {
+        return true;
+    }
+    let origem: Option<String> = sqlx::query_scalar(
+        "SELECT i.origem FROM itens i JOIN conversas c ON c.id = i.conversa_id \
+          WHERE c.sessao = ?1 AND i.estado IN ('entregando', 'entregue') \
+          ORDER BY i.id DESC LIMIT 1",
+    )
+    .bind(sessao_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    origem.as_deref() == Some("rotina")
+}
+
 /// Traduz `RAISE(ABORT, '...')` dos gatilhos SQLite da migração `050` para `ErroApi` (`C10-31`).
 pub fn traduzir_erro_sql(err: &sqlx::Error) -> ErroApi {
     let msg = err.to_string();
