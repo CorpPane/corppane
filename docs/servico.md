@@ -16,8 +16,9 @@ servico executar --config servico.toml
 
 ```toml
 pasta_dados = "/caminho/dados-servico" # criada 0700; recusa pasta que outros leem
+# raiz_areas = "/srv/corppane/areas" # raiz das pastas de áreas (padrão: <pasta_dados>/nucleo-n2/areas)
 endereco_nos = "127.0.0.1:8443" # canal dos nós, sempre WebSocket sobre TLS 1.3
-endereco_api = "127.0.0.1:8080" # interface de consumo
+endereco_api = "127.0.0.1:4190" # interface de consumo (ou 127.0.0.1:8080; scripts/atualizar-da-fonte.sh lê esta porta)
 nome_publico = "localhost" # nome do certificado, vai no endereço do pareamento
 certificado = "/caminho/cert.pem" # canal dos nós
 chave_tls = "/caminho/chave.pem" # 0600, senão o servidor não sobe
@@ -82,6 +83,12 @@ lote_recifra = 50 # caracteres recusa a subida. Trocar: grava cofre-v2.key,
  # versao_ativa = 2, versoes_anteriores = [1]; a manutenção
  # re-cifra e registra c5_cofres.recifra_faltam; com zero,
  # tira a 1 das anteriores.
+
+# [cadernos.c8_instalacao] # opcional: habilita atualização 1-clique pela tela (x86_64/ARM64, qualquer Git)
+# repo_dir = "/opt/corppane/src"
+# repo_remoto = "origin"
+# repo_branch = "main"
+# gatilho_atualizacao = "/var/lib/corppane/prod/atualizar-pedido.json"
 
 [[token]]
 resumo = "sha256:<64 hex>" # só o resumo; CM-3.1: apenas tipo_ator = "servico" em produção

@@ -146,14 +146,20 @@ elif [ -f "$politica" ]; then
 fi
 
 systemctl --user daemon-reload
-systemctl --user enable --now motor.service
-systemctl --user --no-pager status motor.service || true
+pareamento="${XDG_DATA_HOME:-$HOME/.local/share}/motor/pareamento.json"
+if [ -f "$pareamento" ]; then
+    systemctl --user enable --now motor.service
+    systemctl --user --no-pager status motor.service || true
+else
+    systemctl --user enable motor.service
+    echo "Serviço habilitado (aguardando pareamento antes de iniciar para evitar reinícios em loop)."
+fi
 
 echo
 echo "Pasta de trabalho pronta ($origem_pasta): $pasta_real"
 echo "Ao parear e conectar este nó, o servidor vincula automaticamente a área correspondente."
-echo "Para parear:"
-echo "    $HOME/.local/bin/motor parear --convite -"
+echo "Para parear e iniciar o motor:"
+echo "    $HOME/.local/bin/motor parear --convite - && systemctl --user start motor.service"
 echo
 echo "Para o motor seguir de pé sem sessão aberta (normalmente pede administrador):"
 echo "    sudo loginctl enable-linger $(id -un)"

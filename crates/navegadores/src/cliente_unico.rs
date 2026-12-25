@@ -9,7 +9,7 @@
 //! 1. nasce **sem dono**; a primeira conexão que se registrar com um segredo de 32 bytes vira a
 //!    dona até o daemon reiniciar (o daemon guarda só o SHA-256 do segredo);
 //! 2. exige, como **primeira linha de toda conexão**, um aperto de mão `autenticar` (ou
-//!    `registrar`, enquanto não há dono) antes de qualquer um dos 18 comandos;
+//!    `registrar`, enquanto não há dono) antes de qualquer um dos 20 comandos;
 //! 3. recusa outro segredo com `navegador.cliente_ja_registrado` e registra a tentativa no stderr
 //!    com uid/pid do par (`SO_PEERCRED`), **nunca** o segredo.
 //!

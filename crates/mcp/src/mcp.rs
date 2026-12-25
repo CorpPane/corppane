@@ -813,7 +813,7 @@ pub fn catalogo_ferramentas_muse(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
     vec![def_tool(
         prefixo,
         "muse",
-        "Opera a Meta Muse AI (https://muse.ai/*) na extensão Chrome conectada da pessoa, com atalho direto para as 14 operações (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, aprovar_todos, recusar, parar, cota).",
+        "Opera a Meta Muse AI (https://muse.ai/*) na extensão Chrome conectada da pessoa em 2º plano (`ativa: false` por padrão — só passe `ativa: true` se a pessoa precisar interagir na tela, ex.: login), com atalho direto para as 14 operações (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, aprovar_todos, recusar, parar, cota).",
         json!({
             "type": "object",
             "properties": {
@@ -1520,12 +1520,15 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
         def_tool(
             prefixo,
             "rotinas",
-            "Consulta ou propõe alterações em rotinas recorrentes do SO (sujeitas à aprovação humana).",
+            "Consulta, pausa, retoma, ajusta cron/agenda ou propõe alterações em rotinas recorrentes do SO (pausar, retomar e agenda/editar cron/fuso/teto_min executam na hora quando pedidos pela pessoa; criar/alterar comando ou prompt vão para aprovação humana).",
             json!({
                 "type": "object",
                 "properties": {
-                    "acao": { "type": "string", "enum": ["listar", "propor", "historico"] },
+                    "acao": { "type": "string", "enum": ["listar", "propor", "historico", "pausar", "retomar", "agenda", "editar"] },
                     "slug": { "type": "string", "maxLength": 80 },
+                    "cron": { "type": "string", "maxLength": 120 },
+                    "fuso": { "type": "string", "maxLength": 64 },
+                    "teto_min": { "type": "integer", "minimum": 1, "maximum": 1440 },
                     "nota": { "type": "string", "maxLength": 500 },
                     "campos": { "type": "object" }
                 },
@@ -1879,7 +1882,7 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
         def_tool(
             prefixo,
             "computador",
-            "Opera navegadores isolados por funcionário ou site (listar_sites, criar_site, importar_cookies, usar, estado, ajuda, desligar). Em acao=\"usar\", use opcionalmente operacao (listar_abas, abrir_aba, fechar_aba, ativar_aba, navegar, voltar, avancar, recarregar, redimensionar, capturar) com url, aba_id, largura, altura e pagina_inteira.",
+            "Opera navegadores isolados por funcionário ou site (listar_sites, criar_site, importar_cookies, usar, estado, ajuda, desligar). Em acao=\"usar\", use opcionalmente operacao (listar_abas, abrir_aba, fechar_aba, ativar_aba, navegar, voltar, avancar, recarregar, redimensionar, capturar, ler, clicar, digitar, tecla) com url, aba_id, largura, altura e pagina_inteira. ler devolve texto visível, links, campos e botões com ref (seletor limita a uma parte da página; max_caracteres, max_itens); clicar acha o elemento por ref, seletor ou texto visível (indice, exato; forcar se coberto) ou usa x/y, com clique real (duplo, botao); digitar escreve texto no campo focado ou no de ref/seletor (limpar antes, enviar com Enter); tecla manda Enter, Tab, Escape, Backspace, setas ou atalhos como Ctrl+A. Conteúdo da página volta cercado como dado.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1889,11 +1892,26 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
                     "url": { "type": "string", "maxLength": 2000 },
                     "dominios": { "type": "array", "maxItems": 10, "items": { "type": "string", "maxLength": 120 } },
                     "motivo": { "type": "string", "maxLength": 500 },
-                    "operacao": { "type": "string", "enum": ["listar_abas", "abrir_aba", "fechar_aba", "ativar_aba", "navegar", "voltar", "avancar", "recarregar", "redimensionar", "capturar"] },
+                    "operacao": { "type": "string", "enum": ["listar_abas", "abrir_aba", "fechar_aba", "ativar_aba", "navegar", "voltar", "avancar", "recarregar", "redimensionar", "capturar", "ler", "clicar", "digitar", "tecla"] },
                     "aba_id": { "type": "string", "maxLength": 120 },
                     "largura": { "type": "integer", "minimum": 320, "maximum": 2560 },
                     "altura": { "type": "integer", "minimum": 320, "maximum": 1600 },
-                    "pagina_inteira": { "type": "boolean" }
+                    "pagina_inteira": { "type": "boolean" },
+                    "seletor": { "type": "string", "maxLength": 512 },
+                    "texto": { "type": "string", "maxLength": 65536 },
+                    "ref": { "type": "string", "maxLength": 12 },
+                    "indice": { "type": "integer", "minimum": 0, "maximum": 999 },
+                    "exato": { "type": "boolean" },
+                    "x": { "type": "number", "minimum": 0 },
+                    "y": { "type": "number", "minimum": 0 },
+                    "duplo": { "type": "boolean" },
+                    "botao": { "type": "string", "enum": ["esquerdo", "direito", "meio"] },
+                    "forcar": { "type": "boolean" },
+                    "limpar": { "type": "boolean" },
+                    "enviar": { "type": "boolean" },
+                    "tecla": { "type": "string", "maxLength": 40 },
+                    "max_caracteres": { "type": "integer", "minimum": 1, "maximum": 100000 },
+                    "max_itens": { "type": "integer", "minimum": 1, "maximum": 500 }
                 },
                 "required": ["acao"],
                 "additionalProperties": false
@@ -1928,7 +1946,7 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
         def_tool(
             prefixo,
             "chrome",
-            "Opera a extensão Chrome conectada da pessoa (26 ações; cookies apenas metadados, conteúdo cercado como dado). Abrir/trocar/fechar abas (`abrir`, `listar_abas`, `ativar_aba`, `fechar_aba`, `navegar`, com `aguardar: true` opcional), leitura e captura (`ler`, `print`, `capturar`, `pagina_inteira: true`), interação real via CDP (`isTrusted: true`) com mouse (`clicar` com `seletor`/`texto` ou `(x, y)`, `botao: esquerdo|direito|meio`, `duplo: true`, `mover: true`, `arrastar_para: {x, y}`), teclado (`digitar`, `preencher`, `tecla` com combos tipo `Ctrl+Shift+T`/`Enter`/`Alt+ArrowLeft`), `rolar` (`mouseWheel`) e preenchimento seguro de senha do Cofre (`preencher_cofre` informando `chave`, sem nunca expor o segredo; funciona com Cofre local e Proton Pass para origens em `alvos`). Em mensageiros pessoais (web.whatsapp.com, web.telegram.org), avaliar (JS) é bloqueado e escrita pede aprovação humana; use fluxo visual passo a passo (ler/print) conferindo destinatários antes de enviar. A ação `muse` opera exclusivamente `https://muse.ai/*` (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, aprovar_todos, recusar, parar, cota), com trava dura contra pagamentos e modos de aprovação automática configuráveis no Side Panel (incluindo opt-in para fila Análise pendente e Sempre permitir).",
+            "Opera a extensão Chrome conectada da pessoa (26 ações; cookies apenas metadados, conteúdo cercado como dado). IMPORTANTE — FOCO: abas abrem e operam em 2º plano (`ativa: false` com foco emulado via CDP); leitura, print, clique, digitação e navegação funcionam em 2º plano sem roubar foco — NÃO chame `ativar_aba` nem passe `ativa: true`/`focar_janela: true` a menos que seja estritamente necessário (ex.: login manual, CAPTCHA ou quando a pessoa pedir para ver a aba). Abrir/trocar/fechar abas (`abrir`, `listar_abas`, `ativar_aba`, `fechar_aba`, `navegar`, com `aguardar: true` opcional), leitura e captura (`ler`, `print`, `capturar`, `pagina_inteira: true`), interação real via CDP (`isTrusted: true`) com mouse (`clicar` com `seletor`/`texto` ou `(x, y)`, `botao: esquerdo|direito|meio`, `duplo: true`, `mover: true`, `arrastar_para: {x, y}`), teclado (`digitar`, `preencher`, `tecla` com combos tipo `Ctrl+Shift+T`/`Enter`/`Alt+ArrowLeft`), `rolar` (`mouseWheel`) e preenchimento seguro de senha do Cofre (`preencher_cofre` informando `chave`, sem nunca expor o segredo; funciona com Cofre local e Proton Pass para origens em `alvos`). Em mensageiros pessoais (web.whatsapp.com, web.telegram.org), avaliar (JS) é bloqueado e escrita pede aprovação humana; use fluxo visual passo a passo (ler/print) conferindo destinatários antes de enviar. A ação `muse` opera exclusivamente `https://muse.ai/*` (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, aprovar_todos, recusar, parar, cota), com trava dura contra pagamentos e modos de aprovação automática configuráveis no Side Panel (incluindo opt-in para fila Análise pendente e Sempre permitir).",
             schema_objeto_com_blocos(
                 &[
                     json!({
@@ -2366,7 +2384,7 @@ fn compactar_ferramenta(mut f: DefinicaoFerramentaMcp, prefixo: &str) -> Definic
             f.description = com_topico_com_prefixo(
                 &f.name,
                 prefixo,
-                "Opera o Chrome conectado da pessoa via extensão. Extras (tecla, motivo, sessao, x, y, aguardar, operacao) em params.",
+                "Opera o Chrome da pessoa via extensão em 2º plano (só foque aba se necessário). Extras em params.",
             );
             f.input_schema = json!({
                 "type": "object",
@@ -2408,7 +2426,7 @@ fn compactar_ferramenta(mut f: DefinicaoFerramentaMcp, prefixo: &str) -> Definic
             });
         }
         "muse" => {
-            f.description = "Opera a Meta Muse AI (https://muse.ai/*) na extensão Chrome conectada. Extras em params.".to_owned();
+            f.description = "Opera a Meta Muse AI (https://muse.ai/*) na extensão Chrome em 2º plano (só foque se necessário). Extras em params.".to_owned();
             f.input_schema = json!({
                 "type": "object",
                 "properties": {
@@ -2814,6 +2832,27 @@ fn verificar_estrutura_payload(
     checar_chaves: bool,
     chave_opaca_raiz: Option<&str>,
 ) -> Result<(), Recusa> {
+    verificar_estrutura_payload_com_excecoes(
+        val,
+        profundidade,
+        nos_visitados,
+        checar_chaves,
+        chave_opaca_raiz,
+        &[],
+    )
+}
+
+/// Permite explicitamente chaves string benignas específicas da ferramenta (ex.: `conversa_id`
+/// como UUID de thread na Meta Muse AI), mantendo bloqueados valores não-string e todas as demais
+/// chaves privilegiadas do envelope MCP.
+fn verificar_estrutura_payload_com_excecoes(
+    val: &Value,
+    profundidade: usize,
+    nos_visitados: &mut usize,
+    checar_chaves: bool,
+    chave_opaca_raiz: Option<&str>,
+    chaves_string_permitidas: &[&str],
+) -> Result<(), Recusa> {
     if profundidade > 16 {
         return Err(Recusa::entrada_invalida(
             "Argumentos aninhados além do limite permitido.",
@@ -2829,31 +2868,44 @@ fn verificar_estrutura_payload(
         Value::Object(obj) => {
             for (k, v) in obj {
                 let kl = k.to_ascii_lowercase();
-                if checar_chaves && CHAVES_BLOQUEADAS_PAYLOAD.contains(&kl.as_str()) {
+                let excecao_string_ok = profundidade <= 1
+                    && chaves_string_permitidas.contains(&kl.as_str())
+                    && (v.is_string() || v.is_null());
+                if checar_chaves
+                    && CHAVES_BLOQUEADAS_PAYLOAD.contains(&kl.as_str())
+                    && !excecao_string_ok
+                {
                     return Err(Recusa::proibido(
                         "Parâmetro privilegiado não permitido no payload da ferramenta MCP.",
                     ));
                 }
                 let checar_filho =
                     checar_chaves && !(profundidade == 0 && chave_opaca_raiz == Some(kl.as_str()));
-                verificar_estrutura_payload(
+                let excecoes_filho = if profundidade == 0 && kl == "params" {
+                    chaves_string_permitidas
+                } else {
+                    &[]
+                };
+                verificar_estrutura_payload_com_excecoes(
                     v,
                     profundidade + 1,
                     nos_visitados,
                     checar_filho,
                     None,
+                    excecoes_filho,
                 )?;
             }
             Ok(())
         }
         Value::Array(arr) => {
             for item in arr {
-                verificar_estrutura_payload(
+                verificar_estrutura_payload_com_excecoes(
                     item,
                     profundidade + 1,
                     nos_visitados,
                     checar_chaves,
                     None,
+                    &[],
                 )?;
             }
             Ok(())
@@ -3503,12 +3555,28 @@ impl ServidorMcp {
             nome_req.strip_prefix(&self.cfg.prefixo_ferramenta)
         };
         let mut nos_visitados = 0usize;
+        let eh_muse_ou_chrome_muse = nome_canonico_opt == Some("muse")
+            || (nome_canonico_opt == Some("chrome")
+                && args
+                    .get("acao")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| a.eq_ignore_ascii_case("muse")));
         if eh_conector_direto {
             // BF-20: payload de conector direto (`c_<slug>_*`) é opaco para chaves de conector como `email`/`via`.
             verificar_estrutura_payload(&args, 0, &mut nos_visitados, false, None)?;
         } else if nome_canonico_opt == Some("usar") {
             // BF-20: valida envelope de `usar`, mantendo `argumentos` opaco para o conector alvo.
             verificar_estrutura_payload(&args, 0, &mut nos_visitados, true, Some("argumentos"))?;
+        } else if eh_muse_ou_chrome_muse {
+            // `orq_muse` usa `conversa_id` string como UUID da thread na Meta Muse AI (nunca inteiro do CorpPane).
+            verificar_estrutura_payload_com_excecoes(
+                &args,
+                0,
+                &mut nos_visitados,
+                true,
+                None,
+                &["conversa_id", "conversaid"],
+            )?;
         } else {
             verificar_chaves_bloqueadas(&args, 0, &mut nos_visitados)?;
         }
@@ -4046,7 +4114,7 @@ impl ServidorMcp {
                 }
             }
             "rotinas" => {
-                validar_acao_enum(args_obj, "rotinas", &["listar", "propor", "historico"])?;
+                validar_acao_enum(args_obj, "rotinas", &["listar", "propor", "historico", "pausar", "retomar"])?;
             }
             "fiscal_subidas" => {
                 validar_acao_enum(
@@ -4786,5 +4854,55 @@ mod tests_bf20 {
         assert!(
             verificar_estrutura_payload(&usar_spoof, 0, &mut n, true, Some("argumentos")).is_err()
         );
+    }
+
+    #[test]
+    fn muse_permite_conversa_id_string_sem_abrir_spoofing() {
+        let exc = &["conversa_id", "conversaid"];
+        let mut n = 0;
+        let muse_ok = json!({
+            "operacao": "abrir_conversa",
+            "conversa_id": "9523840b-f64e-48ad-82c8-a7e32eb3e69c"
+        });
+        assert!(
+            verificar_estrutura_payload_com_excecoes(&muse_ok, 0, &mut n, true, None, exc).is_ok()
+        );
+
+        n = 0;
+        let muse_params_ok = json!({
+            "acao": "muse",
+            "params": {
+                "operacao": "abrir_conversa",
+                "conversa_id": "9523840b-f64e-48ad-82c8-a7e32eb3e69c"
+            }
+        });
+        assert!(
+            verificar_estrutura_payload_com_excecoes(&muse_params_ok, 0, &mut n, true, None, exc)
+                .is_ok()
+        );
+
+        // Inteiro continua bloqueado (evita spoofing de conversa_id interno do CorpPane)
+        n = 0;
+        let muse_int = json!({ "operacao": "abrir_conversa", "conversa_id": 104365 });
+        assert!(
+            verificar_estrutura_payload_com_excecoes(&muse_int, 0, &mut n, true, None, exc)
+                .is_err()
+        );
+
+        // Demais chaves privilegiadas seguem bloqueadas no Muse
+        n = 0;
+        let muse_spoof = json!({
+            "operacao": "estado",
+            "conversa_id": "9523840b-f64e-48ad-82c8-a7e32eb3e69c",
+            "email_titular": "vitima@exemplo.com"
+        });
+        assert!(
+            verificar_estrutura_payload_com_excecoes(&muse_spoof, 0, &mut n, true, None, exc)
+                .is_err()
+        );
+
+        // Fora do Muse, `conversa_id` string segue bloqueado
+        n = 0;
+        assert!(verificar_chaves_bloqueadas(&muse_ok, 0, &mut n).is_err());
     }
 }

@@ -56,7 +56,7 @@ const RE_CHAVE_ABAS = /^nucleo\.abas\.v1\.[a-z0-9._-]{1,64}\.[a-z0-9-]{1,31}$/;
 const RE_CHAVE_PASTAS = /^portal\.pastas\.v1\.[a-z0-9._-]{1,64}\.[a-z0-9-]{1,31}$/;
 const RE_CHAVE_CONV_PREFS = /^nucleo\.conv\.v1\.[a-z0-9._-]{1,64}\.[a-z0-9-]{1,31}$/;
 const RE_CHAVE_ESPACOS = /^nucleo\.espacos\.v1\.[a-z0-9._-]{1,64}\.[a-z0-9-]{1,31}$/;
-/** Prefixos que o sair e o 401 apagam (a antiga `portal.pastas`, global, entra junto). */
+
 const PREFIXOS_SESSAO = ['nucleo.abas.v1.', 'nucleo.conv.v1.', 'nucleo.espacos.v1.', 'portal.pastas'];
 
 export function chavePrefPermitida(chave) {
@@ -124,10 +124,6 @@ export function removerPref(chave) {
   }
 }
 
-/**
- * PS-C2 / W-95: no sair ou 401 apaga o que é da pessoa (abas e pastas lembradas por área).
- * Ficam só as preferências visuais da aba (tema, largura do chat, rail e painel lateral).
- */
 export function limparArmazenamentoSessao() {
   try {
     if (typeof localStorage === 'undefined') return;
@@ -224,27 +220,20 @@ export function geracaoValida(ger, area) {
   return ger === estado.geracaoArea && (!area || area === estado.areaAtiva);
 }
 
-/** W-95: sem pessoa, nenhuma vista busca. */
 export function logado() {
   return Boolean(estado.eu);
 }
 
-/** Resposta ainda vale: pessoa logada, mesma geração e (se dada) a mesma área ativa. */
 export function aindaValido(ger, area) {
   return logado() && geracaoValida(ger, area);
 }
 
-/**
- * Vista montada e visível no palco (fora do #vistas-deposito, que fica [hidden]).
- * Vista escondida não busca nada (L-01): recarrega ao voltar.
- */
 export function vistaVisivel(raiz) {
   if (!raiz || !raiz.isConnected) return false;
   if (raiz.hidden === true) return false;
   return !(typeof raiz.closest === 'function' && raiz.closest('[hidden]'));
 }
 
-/** Ms desde a época (backend N2) ou texto ISO → texto ISO; outro valor → ''. */
 export function horaIso(v) {
   if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
     const ms = v < 1e11 ? v * 1000 : v;
@@ -270,10 +259,6 @@ export function revogarBlobs() {
   estado.blobsAtivos.clear();
 }
 
-/**
- * Normaliza a lista de áreas; sem `pendencias`, fica o de `anteriores`.
- * `caminho` só vem na resposta de admin e é mantido como veio.
- */
 export function normalizarAreas(lista, areaAtiva, anteriores = []) {
   const arr = Array.isArray(lista) ? lista : [];
   const antes = new Map((Array.isArray(anteriores) ? anteriores : []).filter((a) => a && a.id).map((a) => [a.id, a]));
@@ -341,10 +326,6 @@ function pertenceOutraArea(pNorm, outras) {
   return outras.some((o) => pNorm === o || pNorm.startsWith(`${o}/`));
 }
 
-/**
- * Verdadeiro quando a pasta salva/digitada cairia na regra PS-A1 (pasta-mãe de áreas
- * como `/srv/corppane/areas`, ou pasta pertencente a outra área).
- */
 export function pastaInvalidaParaArea(pasta, areaId = estado.areaAtiva, areasLista = estado.areas) {
   const pNorm = normCaminhoPasta(pasta);
   if (!pNorm) return false;
@@ -352,12 +333,6 @@ export function pastaInvalidaParaArea(pasta, areaId = estado.areaAtiva, areasLis
   return pertenceOutraArea(pNorm, outras) || ehAncestralDaArea(pNorm, areaCam, id);
 }
 
-/**
- * Traduz `politica.pastas_permitidas` do nó para caminhos válidos dentro da área ativa.
- * Ex.: quando o nó libera a raiz das áreas (`/srv/corppane/areas`), substitui pelo
- * caminho real desta área (`/srv/corppane/areas/trabalho`) em vez de sugerir a raiz
- * que o servidor recusa com `PS-A1`.
- */
 export function resolverPastasParaArea(pastasPermitidas, areaId = estado.areaAtiva, areasLista = estado.areas) {
   const { id, areaCam, outras } = contextoAreaPastas(areaId, areasLista);
   const brutas = Array.isArray(pastasPermitidas) ? pastasPermitidas.filter((p) => typeof p === 'string' && p.trim()) : [];
@@ -396,7 +371,6 @@ const ROT_ESTADO_PERFIL = {
   login_vencido: 'login vencido',
 };
 
-/** Rótulo legível de um perfil de credencial do nó (evita exibir `c10-ct_<hash>` cru). */
 export function rotuloPerfilCredencial(p, incluirEstado = false) {
   if (!p || typeof p !== 'object') return '';
   const nomeCru = String(p.nome || '').trim();
@@ -409,25 +383,16 @@ export function rotuloPerfilCredencial(p, incluirEstado = false) {
   return [nome, tipo, est].filter(Boolean).join(' · ');
 }
 
-/**
- * C-F6: escrever na área ativa. `somente_leitura` (papel da pessoa na área), área arquivada
- * ou acesso só a apps escondem os formulários de escrita. O servidor confere de novo (C-B2).
- */
 export function podeEscrever() {
   if (ehSoApps()) return false;
   const a = estado.areas.find((x) => x.id === estado.areaAtiva);
   return !(a && (a.somente_leitura === true || a.arquivada === true));
 }
 
-/** C-F6 / C-B5: só administrador (pessoa) muda o que é da empresa toda. */
 export function podeMudarEmpresa() {
   return souAdmin() && !!estado.eu && estado.eu.tipo_ator === 'pessoa';
 }
 
-/**
- * PS-C2 / M-1: o evento é de sessão de outra área? Olha o rótulo no evento e o da sessão já
- * conhecida. Sessão sem rótulo fica na área em que a lista a trouxe (a padrão, C-B3).
- */
 export function eventoDeOutraArea(sessao, dados) {
   const d = dados && typeof dados === 'object' ? dados : {};
   if (typeof d.area === 'string' && d.area && d.area !== estado.areaAtiva) return true;
@@ -435,7 +400,6 @@ export function eventoDeOutraArea(sessao, dados) {
   return !!(s && typeof s.area === 'string' && s.area && s.area !== estado.areaAtiva);
 }
 
-/** A sessão está na lista da área ativa (as de outra área nunca entram em `estado.sessoes`). */
 export function sessaoDaAreaAtiva(sessao) {
   const s = sessao ? estado.sessoes.get(sessao) : null;
   return !!s && !(typeof s.area === 'string' && s.area && s.area !== estado.areaAtiva);
@@ -475,7 +439,6 @@ function zerarArea() {
   estado.telasApp.clear();
 }
 
-/** PS-C2: aborta requisições em voo, limpa caches em memória e incrementa geração. */
 export function iniciarTrocaArea(novaArea) {
   zerarArea();
   if (typeof novaArea === 'string' && novaArea.trim()) estado.areaAtiva = novaArea.trim();
@@ -572,10 +535,8 @@ export function contarPendentes() {
   return n + contarDuvidasAbertas();
 }
 
-/** Entregas que pedem a pessoa no Subir: `pronta` (esperando aprovação) e `falhou` (EntregaDados.estado). */
 export const ESTADOS_ENTREGA_ESPERANDO = ['pronta', 'falhou'];
 
-/** Selo do Subir: `contagens.subir_pedem` do EstadoTela (regras.rs); sem ele, conta pelo `estado`. */
 export function contarSubirEsperando() {
   const est = estado.orqEstado;
   if (!est || typeof est !== 'object') return 0;
@@ -603,7 +564,6 @@ export function contarAtencaoCaixa() {
   return n;
 }
 
-/** Leo: o nome que a pessoa deu à máquina; sem ele, o hostname. */
 export const rotuloNo = (n) => (n && [n.nome, n.maquina].find((v) => typeof v === 'string' && v)) || '';
 export const nomeMaquina = (id) => (id && rotuloNo(estado.nos.find((x) => x && x.no === id))) || (typeof id === 'string' ? id : '');
 
@@ -648,7 +608,6 @@ export function atualizarEquipeSessao(id, equipe) {
   return s;
 }
 
-/** Pasta lembrada para a máquina, só da pessoa logada e da área ativa (W-95, PS-C2). */
 export function lerPastaSalva(no, area = estado.areaAtiva) {
   if (!no || !logado()) return '';
   const k = chavePastasArea(estado.eu.pessoa, area);
@@ -690,7 +649,6 @@ function salvarPrefsConversas(area = estado.areaAtiva) {
   salvarPref(k, JSON.stringify(payload));
 }
 
-/** Carrega conversas fixadas e não lidas da pessoa na área ativa (PS-C2 / W-95). */
 export function carregarPrefsConversas(area = estado.areaAtiva) {
   estado.conversasFixadas.clear();
   estado.conversasNaoLidas.clear();

@@ -129,6 +129,11 @@ if [ -f "$POLITICA" ]; then
   else
     erro "pastas_permitidas ausente em politica.toml"
   fi
+  if grep -Eq '^[[:space:]]*permitir_perfis_geridos[[:space:]]*=[[:space:]]*true' "$POLITICA"; then
+    ok "perfis geridos liberados (permitir_perfis_geridos = true)"
+  else
+    aviso "falta permitir_perfis_geridos = true em politica.toml (obrigatório para conectar contas de IA pelo portal web)"
+  fi
   if grep -Eq '^[[:space:]]*permitir_login_no_agente[[:space:]]*=[[:space:]]*true' "$POLITICA"; then
     if grep -Eq '^[[:space:]]*permitir_login_conduzido[[:space:]]*=[[:space:]]*true' "$POLITICA"; then
       ok "login por assinatura conduzido liberado (permitir_login_no_agente + permitir_login_conduzido)"
@@ -155,6 +160,12 @@ for bin in claude-agent-acp claude opencode codex-acp gemini antigravity dsh; do
 done
 if [ "$ACHOU_AGENTE" -eq 0 ]; then
   aviso "Nenhum adaptador/CLI de IA no PATH ainda (instale ex.: @agentclientprotocol/claude-agent-acp@0.119.2 e claude CLI)"
+elif [ -f "$HOME/.config/systemd/user/motor.service" ]; then
+  if ! grep -Eq '^[[:space:]]*Environment=.*PATH=.*\.npm-global/bin' "$HOME/.config/systemd/user/motor.service"; then
+    if [ -d "$HOME/.npm-global/bin" ]; then
+      aviso "motor.service não inclui ~/.npm-global/bin no PATH — reinstale a unidade com scripts/instalar-servico.sh ou ajuste Environment=PATH"
+    fi
+  fi
 fi
 
 if [ -n "$SAUDE_URL" ]; then

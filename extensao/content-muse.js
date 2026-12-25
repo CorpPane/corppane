@@ -23,6 +23,7 @@
     'muse_auto_aprovar',
     'muse_expandir_pendentes',
     'muse_preferir_sempre_permitir',
+    'muse_termos_bloqueados',
     'muse_interface_ativa',
     'muse_mostrar_horarios',
     'muse_canais_no_final',
@@ -42,8 +43,10 @@
   const RE_BLOQUEIO_PAGAMENTO = new RegExp(`${RE_TERMOS_FINANCEIROS_DUROS.source}|\\bcompra\\b`, 'i');
   const RE_CABECALHO_DM_SOCIAL =
     /(?:mensagens\s+do\s+instagram|instagram\s+messages|enviar\s+(?:esta\s+|uma\s+)?mensagem\s+no\s+(?:instagram|whatsapp|telegram)|send\s+(?:this\s+|a\s+)?(?:dm|message)\s+(?:on|via|in)\s+(?:instagram|whatsapp|telegram))/i;
+  const RE_PII_SENSIVEL =
+    /(?:\b\d{3}\.\d{3}\.\d{3}-\d{2}\b|\bcpf\s*[:#-]?\s*\d{11}\b|-----BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY-----|\bsk_(?:live|test)_[a-z0-9]{16,}\b|\bsk-ant-[a-z0-9_-]{16,}\b|\bgh[pousr]_[a-zA-Z0-9]{20,}\b|\bAIza[0-9A-Za-z_-]{30,}\b)/i;
   const RE_ACAO_ESCRITA =
-    /\b(?:delete|remove|send|post|publish|submit|create|update|edit|write|save|deploy|merge|push|install|exec|execute|run|shell|bash|grant|invite|share|upload|modify|revoke|excluir|apagar|remover|enviar|publicar|postar|editar|alterar|criar|atualizar|gravar|salvar|convidar|compartilhar|conceder|revogar|executar|rodar)\b/i;
+    /\b(?:delete|remove|unsend|cancel|send|post|publish|submit|create|update|edit|write|save|deploy|merge|push|install|exec|execute|run|shell|bash|grant|invite|share|upload|modify|revoke|reply|comment|forward|archive|mute|block|follow|unfollow|like|react|excluir|apagar|remover|cancelar|desfazer|anular|recolher|enviar|envio|publicar|postar|editar|alterar|criar|atualizar|gravar|salvar|convidar|compartilhar|conceder|revogar|executar|rodar|carregar|anexar|responder|comentar|encaminhar|arquivar|silenciar|bloquear|seguir|curtir|reagir)\b/i;
   const RE_ACAO_LEITURA =
     /\b(?:read|list|get|view|search|inspect|check|query|find|fetch|show|ler|listar|ver|buscar|consultar|inspecionar|verificar|pesquisar|resumir)\b/i;
   const RE_SEMPRE_PERMITIR = /always\s+allow|sempre\s+permitir|permitir\s+sempre/i;
@@ -56,6 +59,7 @@
     autoAprovar: false,
     expandirPendentes: false,
     preferirSemprePermitir: false,
+    termosBloqueados: [],
     interfaceAtiva: true,
     mostrarHorarios: true,
     canaisNoFinal: true,
@@ -131,9 +135,27 @@
       .trim();
   }
 
+  function contemPiiSensivel(texto, termosBloqueados = []) {
+    if (!texto) return false;
+    if (RE_PII_SENSIVEL.test(texto)) return true;
+    if (Array.isArray(termosBloqueados) && termosBloqueados.length > 0) {
+      const lower = texto.toLowerCase();
+      const digitos = texto.replace(/\D+/g, '');
+      for (const termoCru of termosBloqueados) {
+        const termo = normalizarTextoClassificacao(termoCru).toLowerCase();
+        if (termo.length < 4) continue;
+        if (lower.includes(termo)) return true;
+        const termoDigitos = termo.replace(/\D+/g, '');
+        if (termoDigitos.length >= 8 && digitos.includes(termoDigitos)) return true;
+      }
+    }
+    return false;
+  }
+
   function classificarTexto(textoCru, opts = {}) {
     const texto = normalizarTextoClassificacao(textoCru);
     const cabecalho = normalizarTextoClassificacao(opts?.cabecalho || '');
+    if (contemPiiSensivel(texto, prefs.termosBloqueados)) return 'bloqueado_pii';
     if (RE_BLOQUEIO_PAGAMENTO.test(texto)) {
       const cabecalhoSocial = cabecalho || texto.slice(0, 140);
       const ehDmSocialSemFinanceiroDuro =
@@ -149,6 +171,7 @@
   }
 
   function podeAutoAprovar(classificacao) {
+    if (classificacao === 'bloqueado_pii') return false;
     if (prefs.modo === 'acesso_total' || prefs.politica === 'tudo') return true;
     if (classificacao === 'bloqueado_pagamento') return false;
     if (prefs.politica === 'somente_leitura') return classificacao === 'leitura';
@@ -243,6 +266,7 @@
         autoAprovar: acessoTotal || Boolean(st.muse_auto_aprovar),
         expandirPendentes: acessoTotal || Boolean(st.muse_expandir_pendentes),
         preferirSemprePermitir: Boolean(st.muse_preferir_sempre_permitir),
+        termosBloqueados: Array.isArray(st.muse_termos_bloqueados) ? st.muse_termos_bloqueados : [],
         interfaceAtiva: st.muse_interface_ativa !== false,
         mostrarHorarios: st.muse_mostrar_horarios !== false,
         canaisNoFinal: st.muse_canais_no_final !== false,

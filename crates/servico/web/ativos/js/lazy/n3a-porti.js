@@ -2425,6 +2425,19 @@ function cartaoDuvida(v, d) {
   }
   const elAudio = h('div.n3a-ditado', { hidden: true, role: 'status', 'aria-live': 'polite' });
   const audioCtl = souPessoa() && !antigaOuRespondida ? ligarAudioNoCampo({ campo, painel: elAudio, compacto: true, recuperar: false, aoInserir: () => rascunhosDuvida.set(rascunhoChave, campo.value) }) : null;
+  const btCofre = souPessoa() && !antigaOuRespondida
+    ? botao('Chave', {
+      classe: 'fantasma pequeno',
+      'data-acao': 'duvida-salvar-chave',
+      title: 'Guardar token/credencial no cofre e citar nesta dúvida sem expor o valor',
+    }, async () => {
+      const m = await import('./n3a-compositor.js');
+      await m.dialogoSegredo({
+        campo,
+        aoInserir: () => rascunhosDuvida.set(rascunhoChave, campo.value),
+      });
+    })
+    : null;
   const btDescartar = souPessoa()
     ? botao(antigaOuRespondida ? 'Apagar' : 'Descartar', {
       classe: 'fantasma pequeno',
@@ -2460,7 +2473,7 @@ function cartaoDuvida(v, d) {
     souPessoa()
       ? (antigaOuRespondida
         ? null
-        : h('div.acoes.duv-acoes', campo, audioCtl.btMic, audioCtl.inputArquivo, btResponder, btDescartar))
+        : h('div.acoes.duv-acoes', campo, audioCtl.btMic, audioCtl.inputArquivo, btCofre, btResponder, btDescartar))
       : h('div.perm-nota', 'Só uma pessoa responde dúvidas.'),
     erro,
     acoesRodape.length ? h('div.acoes', acoesRodape) : null,
@@ -2971,21 +2984,28 @@ function cartaoEnvio(v, e) {
     botao(ehServidorS24 ? 'Negar' : 'Cancelar', { classe: 'pequeno', 'data-acao': 'envio-cancelar' }, () => decidir('cancelar')));
   const previa = h('pre.n3a-envio-previa');
   revelarEm(previa, txt(e.previa || e.conteudo).slice(0, 20000));
-  const el = h('article.cartao.n3a-envio', { 'data-envio': txt(e.id), ...(ehServidorS24 ? { 'data-envio-canal': 'servidor_ssh' } : {}) },
+  const textoOuvirEnvio = ehServidorS24
+    ? `Operação SSH no servidor ${txt(e.destinatario || e.destino)}. ${txt(e.titulo || e.assunto || '')}`
+    : `${txt(e.titulo || e.assunto || 'Envio pendente')}. ${txt(e.previa || '').slice(0, 400)}`;
+  const el = h(ehServidorS24 ? 'article.cartao.permissao.duvida.n3a-duvida.n3a-envio' : 'article.cartao.n3a-envio', { 'data-envio': txt(e.id), ...(ehServidorS24 ? { 'data-envio-canal': 'servidor_ssh' } : {}) },
     h('div.perm-cab',
       criarAvatar(txt(e.agente || e.app, 'app'), 'esperando_permissao', 'm'),
       h('div.perm-id',
         h('div.perm-titulo', ehServidorS24
-          ? txt(e.titulo, 'Operação SSH pendente')
+          ? (e.agente ? `@${txt(e.agente)}` : txt(e.titulo, 'Operação SSH pendente'))
           : ehAdmin
             ? txt(e.titulo, 'Alteração administrativa')
             : `Envio por ${txt(e.canal, 'canal externo')}`),
         h('div.perm-sessao',
-          e.agente ? h('span.agente-nome', `@${txt(e.agente)}`) : null,
+          ehServidorS24 ? h('span.selo.vez', 'Operação SSH') : (e.agente ? h('span.agente-nome', `@${txt(e.agente)}`) : null),
           ehServidorS24 && Number(e.nivel_acao) >= 3 ? h('span.selo.erro', 'Nível 3') : null,
-          e.app ? h('span.selo', txt(e.app)) : null,
+          ehServidorS24 && e.destinatario ? h('span.selo', txt(e.destinatario)) : null,
+          !ehServidorS24 && e.app ? h('span.selo', txt(e.app)) : null,
           e.criado_em ? h('span.apoio', formatarHoraAviso(e.criado_em)) : null)),
-      sessaoId ? h('div.perm-cab-acoes', criarBotaoAbrirChat(sessaoId)) : null),
+      h('div.perm-cab-acoes',
+        sessaoId ? criarBotaoAbrirChat(sessaoId) : null,
+        ehServidorS24 ? botao('Ouvir', { classe: 'fantasma pequeno', icone: 'altoFalante', 'data-acao': 'ouvir-envio', title: 'Ouvir operação SSH em voz alta' }, () => ouvirTexto(textoOuvirEnvio)) : null)),
+    ehServidorS24 && e.titulo ? h('div.duv-pergunta', h('p', revelado('strong', txt(e.titulo)))) : null,
     h('p', ehServidorS24 ? 'Servidor: ' : 'Para: ', revelado('strong', txt(e.destinatario || e.destino, '—'))),
     e.assunto ? h('p', 'Assunto: ', revelado('span', txt(e.assunto))) : null,
     previa,

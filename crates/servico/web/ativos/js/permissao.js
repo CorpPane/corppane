@@ -16,8 +16,6 @@ import {
 const cartoes = new Map(); // pedido → Set<elemento>
 const intencoes = new Map(); // `${pedido}|${opcao}` → Intencao
 
-// Um único relógio para todos os prazos visíveis (W-15 item 6). Liga no
-// primeiro cartão criado (não ao importar o módulo).
 let relogio = null;
 function garantirRelogio() {
   if (relogio) return;
@@ -31,7 +29,6 @@ function garantirRelogio() {
   }, 1000);
 }
 
-// W-95: sair / 401 esquece os cartões, as intenções e o relógio dos prazos da pessoa anterior.
 ouvir('estado-limpo', () => {
   cartoes.clear();
   intencoes.clear();
@@ -51,13 +48,11 @@ ouvir('permissao', (reg) => {
   }
 });
 
-/** Opções válidas: só os quatro tipos do conjunto fechado (M-79). */
 export function opcoesValidas(opcoes) {
   if (!Array.isArray(opcoes)) return [];
   return opcoes.filter((o) => o && typeof o.opcao === 'string' && TIPOS_OPCAO.includes(o.tipo));
 }
 
-/** Conta caracteres ocultos em titulo, conteudo_cru e caminhos. */
 export function contarRevelados(p) {
   let n = segmentar(p.titulo).total + segmentar(p.conteudo_cru).total;
   for (const c of p.caminhos || []) n += segmentar(c && c.caminho).total;
@@ -105,7 +100,6 @@ function montar(el, reg) {
 
   const partes = [cab];
 
-  // 2. selo "Fora da pasta da sessão" + caminhos, antes dos botões
   const caminhos = Array.isArray(p.caminhos) ? p.caminhos : [];
   if (p.fora_da_pasta === true) {
     partes.push(h('div.perm-fora', { role: 'alert' },
@@ -117,12 +111,10 @@ function montar(el, reg) {
     partes.push(h('div', h('div.apoio', 'Caminhos envolvidos'), listaCaminhos(caminhos)));
   }
 
-  // 3. conteúdo cru literal
   const pre = h('pre');
   revelarEm(pre, txt(p.conteudo_cru));
   partes.push(h('section.cru', { 'aria-label': 'Conteúdo cru do agente' }, h('div.cru-cab', 'Conteúdo cru do agente'), pre));
 
-  // 4 e 5. notas: revelação, sinais_texto extras, mascaramento
   const notas = h('div.perm-notas');
   const n = contarRevelados(p);
   if (n > 0) notas.append(h('div.perm-nota.alerta', `${n} ${n === 1 ? 'caractere invisível revelado' : 'caracteres invisíveis revelados'} (marcados como U+XXXX).`));
@@ -136,9 +128,8 @@ function montar(el, reg) {
 
   if (reg.aviso) partes.push(h(`div.perm-aviso${reg.aviso.erro ? '.erro' : ''}`, { role: 'alert' }, reg.aviso.texto));
 
-  // 7. opções fechadas ou resultado
   if (aberto) {
-    // C-F6: com `somente_leitura` na área, a pessoa vê o pedido mas não decide.
+
     const leitura = !podeEscrever();
     const ops = h('div.perm-opcoes', { role: 'group', 'aria-label': 'Decisão' });
     for (const o of opcoesValidas(p.opcoes)) {
@@ -200,7 +191,6 @@ function listaCaminhos(caminhos) {
   return ul;
 }
 
-/** permissao.responder (S-24): { sessao, turno, pedido, resumo, opcao }, sem `quem`. */
 export async function responder(reg, opcao) {
   if (reg.situacao !== 'pendente' || !podeEscrever()) return;
   const chaveInt = `${reg.p.pedido}|${opcao.opcao}`;
@@ -269,7 +259,6 @@ function tratarSemEfeito(reg, motivo, opcao) {
   }
 }
 
-/** C-F2 / M-1: só o pendente de sessão da área ativa (o servidor filtra e a tela confere de novo). */
 export function pendenteDaArea(p) {
   if (!p || typeof p.pedido !== 'string' || typeof p.sessao !== 'string' || !p.sessao) return false;
   if (eventoDeOutraArea(p.sessao, p)) return false;
@@ -277,9 +266,8 @@ export function pendenteDaArea(p) {
   return true;
 }
 
-/** Recarrega a projeção de pendentes (S-43) e sincroniza todos os registros. */
 export async function recarregarPendentes() {
-  // W-95: sem pessoa logada (sair/401) não busca; geração e área conferidas na volta.
+
   if (!logado() || ehSoApps()) return;
   const area = estado.areaAtiva;
   const ger = estado.geracaoArea;

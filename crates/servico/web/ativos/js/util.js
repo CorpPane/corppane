@@ -1,7 +1,6 @@
 // Rótulos e formatação (pt-BR). Tudo puro, sem DOM.
 
 export const PRODUTO = 'CorpPane';
-
 export const ROTULO_ESTADO = {
   rodando: 'Rodando',
   livre: 'Livre',
@@ -55,16 +54,15 @@ export const ROTULO_SEM_EFEITO = {
   modo_aceita_edicoes_nao_permitido: 'A política local não permite o modo que aceita edições; "permitir sempre" não vale aqui.',
   teto_de_pedidos: 'O pedido foi negado pelo teto de pedidos do turno.',
 };
-// W-15: as três categorias de sem_efeito da revisão 4
+
 export const MOTIVOS_TERMINAIS = ['vencida', 'turno_cancelado', 'sessao_reiniciou', 'ja_respondida', 'teto_de_pedidos', 'nao_encontrado'];
 export const MOTIVOS_OPCAO_RECUSADA = ['permitir_sempre_proibido', 'modo_aceita_edicoes_nao_permitido', 'opcao_invalida'];
 export const MOTIVOS_DIVERGENCIA = ['resumo_diferente', 'sessao_diferente', 'turno_diferente'];
-// M-79: conjunto fechado de tipos de opção
+
 export const TIPOS_OPCAO = ['permitir_uma_vez', 'permitir_sempre', 'negar_uma_vez', 'negar_sempre'];
 
 export const ESTADOS_SESSAO = ['rodando', 'livre', 'esperando_permissao', 'dormindo', 'parada_no_limite', 'erro', 'fechada'];
 
-/** Texto seguro para exibição: nunca "null", "undefined" nem "[object Object]". */
 export function txt(v, padrao = '') {
   if (v === null || v === undefined) return padrao;
   if (typeof v === 'string') return v;
@@ -72,7 +70,6 @@ export function txt(v, padrao = '') {
   return padrao;
 }
 
-// Leo: modelo curto na tela (o símbolo diz o agente), id inteiro na dica.
 const NOMES_AG = { claude: 'Claude', codex: 'Codex', grok: 'Grok', opencode: 'opencode', antigravity: 'Antigravity', gemini: 'Gemini', deepseek: 'DeepSeek' };
 export const nomeAgente = (a) => { const s = txt(a).trim(); return NOMES_AG[s.toLowerCase()] || s || 'Agente'; };
 export function modeloCurto(a, mod) {
@@ -90,9 +87,6 @@ export function modeloCurto(a, mod) {
 }
 export const rotuloAgenteModelo = (a, m) => ({ texto: modeloCurto(a, m) || nomeAgente(a), dica: [txt(a).trim(), txt(m).trim()].filter(Boolean).join(' · ') });
 
-// TW-15 (rodada 005): formatadores Intl criados uma única vez no módulo.
-// Os toLocale*String('pt-BR', …) montavam um formatador novo a cada chamada
-// (centenas na abertura de uma sessão longa). A saída é idêntica.
 export const FMT_NUMERO = new Intl.NumberFormat('pt-BR');
 export const FMT_USD_2 = new Intl.NumberFormat('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 export const FMT_USD_4 = new Intl.NumberFormat('pt-BR', { minimumFractionDigits: 4, maximumFractionDigits: 4 });
@@ -135,7 +129,6 @@ export function dataHora(hora) {
   return FMT_DATA_HORA.format(t);
 }
 
-/** Prazo legível (W-15 item 6). */
 export function prazo(venceEm, agora = Date.now()) {
   const t = Date.parse(venceEm);
   if (!Number.isFinite(t)) return 'prazo desconhecido';
@@ -172,11 +165,10 @@ function casaDecimal(v) {
   return (v < 10 ? (Math.round(v * 10) / 10).toFixed(1) : String(Math.round(v))).replace('.', ',').replace(/,0$/, '');
 }
 
-/** Tokens do fim de turno: até 999 em número; depois "45 mil", "1,2 mil", "1,2 mi". */
 export function tokensResumo(n) {
   if (!Number.isFinite(n) || n < 0) return '';
   const r = Math.round(n);
-  // Uma chamada a FMT_NUMERO por divisor (TW-15 conta as formatações do lote montado).
+
   if (r < 1000) return FMT_NUMERO.format(r);
   const curto = (v) => (v < 10 ? Math.round(v * 10) / 10 : Math.round(v));
   const mil = curto(r / 1000);
@@ -184,7 +176,6 @@ export function tokensResumo(n) {
   return `${FMT_NUMERO.format(curto(r / 1e6))} mi`;
 }
 
-/** Preço do fim de turno: sempre 2 casas; abaixo de 1 centavo, "<US$ 0,01". */
 export function dolarTurno(usd, opcoes = {}) {
   const v = typeof usd === 'number' ? usd : Number(usd);
   if (!Number.isFinite(v) || v < 0) return '';
@@ -192,7 +183,6 @@ export function dolarTurno(usd, opcoes = {}) {
   return `${opcoes && opcoes.aproximado ? '~' : ''}US$ ${FMT_USD_2.format(v)}`;
 }
 
-/** `%` do semanal 20x: "<0,1%" abaixo de 0,1; vazio sem base (nunca "0%"). */
 export function pctSemana(p) {
   const v = typeof p === 'number' ? p : (p === null || p === undefined || p === '' ? NaN : Number(p));
   if (!Number.isFinite(v) || v <= 0) return '';
@@ -200,7 +190,6 @@ export function pctSemana(p) {
   return `${casaDecimal(v)}%`;
 }
 
-/** Formata valor em dólar (US$) no padrão pt-BR, com `~` quando estimado/parcial. */
 export function dolar(usd, opcoes = {}) {
   const v = typeof usd === 'number' ? usd : Number(usd);
   if (!Number.isFinite(v) || v < 0) return '';
@@ -218,10 +207,6 @@ export function custoAproximado(origem) {
   return origem === 'estimado' || origem === 'misto' || origem === 'parcial';
 }
 
-/**
- * Extrai os números efetivos de gasto (`total` quando há árvore de sessão, senão `proprio` ou o próprio objeto).
- * Devolve `null` quando não há tokens, custo nem turnos contabilizados.
- */
 export function gastoEfetivo(gasto) {
   if (!gasto || typeof gasto !== 'object') return null;
   const n = (gasto.total && typeof gasto.total === 'object')
@@ -237,7 +222,6 @@ export function gastoEfetivo(gasto) {
   return n;
 }
 
-/** `%` da semana de uma conta 20x: custo ÷ `semanal_20x.usd` que o servidor manda no `gasto`; vazio sem base. */
 export function pctSemanaDe(gasto, base = gasto && gasto.semanal_20x) {
   const n = gastoEfetivo(gasto);
   const b = base && Number(base.usd);
@@ -245,7 +229,6 @@ export function pctSemanaDe(gasto, base = gasto && gasto.semanal_20x) {
   return pctSemana((Number.isFinite(Number(n.custo_usd)) ? Number(n.custo_usd) : (Number(n.custo_micros) || 0) / 1e6) / b * 100);
 }
 
-/** Resumo compacto para chips e cabeçalhos: `42,5 mil tok · US$ 0,18` (ou `~US$` / `sem preço`). */
 export function textoGastoCurto(gasto, opcoes = {}) {
   const n = gastoEfetivo(gasto);
   if (!n) return opcoes && opcoes.mostrarZero ? '0 tok · US$ 0,00' : '';
@@ -269,7 +252,6 @@ export function textoGastoCurto(gasto, opcoes = {}) {
   return partes.join(' · ');
 }
 
-/** Descrição acessível (tooltip / aria-label) do gasto de uma sessão ou tarefa. */
 export function dicaGasto(gasto) {
   const n = gastoEfetivo(gasto);
   if (!n) return 'Nenhum token ou custo registrado ainda';
@@ -305,7 +287,6 @@ export function resumoPasta(pasta) {
   return partes.length ? partes.slice(-2).join('/') : p;
 }
 
-/** Impressão digital em grupos de 4 hex (S-13). Mantém o texto exato quando já agrupado. */
 export function grupos4(hex) {
   const s = txt(hex);
   if (/^[0-9a-fA-F]{32}$/.test(s)) return s.match(/.{4}/g).join(' ');

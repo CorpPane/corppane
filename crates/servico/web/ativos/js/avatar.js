@@ -1,7 +1,6 @@
 // Avatares vivos 16×16 em <canvas> (W-6) e indicador .ag-ativo (W-7).
 // Desenho autoral 16×16 em escala real (u = px / 16), loop único a ~12 fps (84 ms),
 // cache de quadro mestre por (chave | px), zero estilos inline (W-11, C-8).
-
 export const PALETAS = {
   ouro: { corpo: '#f59e0b', luz: '#fde68a', sombra: '#b45309', bochecha: '#fb7185', ceuClaro: ['#fef3c7', '#fde68a'], ceuEscuro: ['#2b2110', '#1c150a'] },
   magenta: { corpo: '#ec4899', luz: '#fbcfe8', sombra: '#9d174d', bochecha: '#fda4af', ceuClaro: ['#fce7f3', '#fbcfe8'], ceuEscuro: ['#2e1222', '#1c0b15'] },
@@ -20,7 +19,6 @@ export const CHAVES_PALETA = Object.keys(PALETAS);
 export const OLHOS = ['redondo', 'brilho', 'focado', 'feliz', 'pixel'];
 export const ACESSORIOS = ['nenhum', 'coroa', 'boina', 'viseira', 'oculos', 'cartola', 'bone', 'aviador', 'antena', 'headset', 'estrela', 'raio'];
 
-/** Presets genéricos por papel (W-6). Nenhum nome de projeto, equipe ou conta. */
 export const PRESETS = {
   coordenador: { paleta: 'roxo', olhos: 'brilho', acessorio: 'coroa' },
   frontend: { paleta: 'magenta', olhos: 'feliz', acessorio: 'boina' },
@@ -35,7 +33,6 @@ export const PRESETS = {
   release: { paleta: 'ouro', olhos: 'pixel', acessorio: 'raio' },
 };
 
-/** FNV-1a de 32 bits sobre os bytes UTF-8 do identificador. */
 export function fnv1a32(texto) {
   let h = 0x811c9dc5;
   const bytes = new TextEncoder().encode(String(texto));
@@ -46,7 +43,6 @@ export function fnv1a32(texto) {
   return h >>> 0;
 }
 
-/** Aparência determinística: preset por papel, senão hash FNV-1a. */
 export function aparencia(id) {
   const chave = String(id || '').toLowerCase();
   if (Object.prototype.hasOwnProperty.call(PRESETS, chave)) return { ...PRESETS[chave], semente: fnv1a32(chave) };
@@ -59,7 +55,6 @@ export function aparencia(id) {
   };
 }
 
-/** Estado da sessão → estado do avatar (W-6). */
 export function estadoAvatar(estadoSessao) {
   switch (estadoSessao) {
     case 'rodando': return 'trabalhando';
@@ -72,8 +67,6 @@ export function estadoAvatar(estadoSessao) {
     default: return 'pronto';
   }
 }
-
-// ---------- Desenho 16×16 em escala real (u = px / 16) ----------
 
 function temaEscuro() {
   return typeof document !== 'undefined' && document.documentElement.getAttribute('data-tema') === 'escuro';
@@ -99,11 +92,9 @@ export function desenhar(ctx, ap, estado, quadro, escuro, px) {
   ctx.save();
   ctx.clearRect(0, 0, lado, lado);
 
-  // 1) Céu em 2 faixas pixeladas
   p(0, 0, 16, 10, ceu[0]);
   p(0, 10, 16, 6, ceu[1]);
 
-  // Nuvens (claro) ou estrelinhas piscando (escuro)
   if (escuro) {
     const s1 = Math.sin(t * 2.1 + fase) > -0.2;
     const s2 = Math.cos(t * 1.7 + fase * 2) > 0;
@@ -117,16 +108,13 @@ export function desenhar(ctx, ap, estado, quadro, escuro, px) {
     ctx.fillRect(Math.round((((drift + 9) % 18) - 2) * u), Math.round(4 * u), Math.round(3 * u), Math.round(1 * u));
   }
 
-  // 2) Movimento vertical (pulinho pixel-art em degrau)
   let dy = 0;
   if (estado === 'trabalhando') dy = Math.sin(t * 9 + fase) > 0.25 ? -0.75 : 0;
   else if (estado === 'esperando') dy = Math.sin(t * 3 + fase) > 0.6 ? -0.35 : 0;
   else if (estado === 'pronto') dy = Math.sin(t * 1.8 + fase) > 0.7 ? -0.25 : 0;
 
-  // 3) Sombra no chão
   p(4, 14.3, 8, 1, escuro ? 'rgba(0,0,0,0.45)' : 'rgba(30,28,20,0.14)');
 
-  // 4) Corpo pixel-art arredondado (x=3..13, y=4.7..14.3)
   const y0 = 4.7 + dy;
   p(4, y0, 8, 1, pal.luz);                // topo iluminado
   p(3, y0 + 1, 10, 7.2, pal.corpo);       // corpo principal
@@ -134,16 +122,14 @@ export function desenhar(ctx, ap, estado, quadro, escuro, px) {
   p(3, y0 + 7.2, 10, 1.3, pal.sombra);    // base sombreada
   p(4, y0 + 8.5, 2.2, 1.2, pal.sombra);   // pezinho esq
   p(9.8, y0 + 8.5, 2.2, 1.2, pal.sombra); // pezinho dir
-  // Orelhinhas laterais na cor pal.corpo
+
   p(2.2, y0 + 3, 1, 2.8, pal.corpo);
   p(12.8, y0 + 3, 1, 2.8, pal.corpo);
 
-  // 5) Visor central claro e bochechas
   p(4.2, y0 + 2.4, 7.6, 4.4, escuro ? 'rgba(255,255,255,0.92)' : '#ffffff');
   p(4.3, y0 + 5.4, 1.3, 0.9, pal.bochecha);
   p(10.4, y0 + 5.4, 1.3, 0.9, pal.bochecha);
 
-  // 6) Olhos expressivos (piscar, olhar, trabalhar, dormir)
   const cicloPiscar = (t * 0.9 + fase) % 4.3;
   const piscando = estado !== 'dormindo' && cicloPiscar > 4.08;
   let lx = 0;
@@ -164,10 +150,10 @@ export function desenhar(ctx, ap, estado, quadro, escuro, px) {
   const ey = y0 + 3.4 + ly;
 
   if (estado === 'dormindo') {
-    // Olhinhos fechados (traços)
+
     p(5.4, y0 + 4.3, 2, 0.7, olhoCor);
     p(8.8, y0 + 4.3, 2, 0.7, olhoCor);
-    // "z" flutuando no canto superior direito
+
     const zf = (t * 1.1 + fase) % 2;
     const zy = 2.6 - zf * 1.1;
     const zCor = escuro ? '#e5e7eb' : pal.sombra;
@@ -178,7 +164,7 @@ export function desenhar(ctx, ap, estado, quadro, escuro, px) {
     p(ex1, ey + 0.8, 1.7, 0.6, olhoCor);
     p(ex2, ey + 0.8, 1.7, 0.6, olhoCor);
   } else if (ap.olhos === 'feliz') {
-    // Arco feliz ^ ^
+
     p(ex1 + 0.4, ey, 1, 0.6, olhoCor);
     p(ex1, ey + 0.6, 0.6, 0.8, olhoCor);
     p(ex1 + 1.2, ey + 0.6, 0.6, 0.8, olhoCor);
@@ -196,19 +182,17 @@ export function desenhar(ctx, ap, estado, quadro, escuro, px) {
     p(ex2, ey, 1.7, 1.9, olhoCor);
     p(ex2 + 0.2, ey + 0.2, 0.6, 0.6, '#ffffff');
   } else {
-    // redondo / pixel
+
     p(ex1, ey + 0.1, 1.5, 1.7, olhoCor);
     p(ex2, ey + 0.1, 1.5, 1.7, olhoCor);
   }
 
-  // Boquinha (sorriso sutil ou "o" em esperando)
   if (estado === 'esperando') {
     p(7.5, y0 + 5.5, 1.1, 1.0, olhoCor);
   } else if (estado !== 'dormindo') {
     p(7.1, y0 + 5.7, 1.8, 0.6, olhoCor);
   }
 
-  // 7) Acessório característico (acompanha y0)
   acessorio(p, ap.acessorio, y0, t, fase, estado);
   ctx.restore();
 }
@@ -286,17 +270,6 @@ function acessorio(p, tipo, y0, t, fase, estado) {
   }
 }
 
-// ---------- Loop compartilhado (~12 fps) ----------
-// W-6 / W-28 / TW-15: o loop repinta SÓ os avatares que estão na tela agora.
-// - `visiveis` é mantido por um IntersectionObserver compartilhado (sem ele,
-//   ex. em Node, todo avatar conta como visível);
-// - pausa com document.hidden, com `prefers-reduced-motion: reduce` e quando
-//   nenhum avatar está visível; ancestral [hidden] também não é repintado;
-// - o 1º quadro é pintado na criação (TW-3) e nunca fica em branco; ao entrar
-//   em vista, só um avatar de geração defasada (tema/preferência) é repintado
-//   na hora. Os demais esperam o próximo tique (sem rajada na rolagem);
-// - cada pintura copia o quadro mestre em escala real (px × px) em cache (drawImage).
-
 const vivos = new Set(); // todos os avatares criados (até ficarem desconectados)
 const visiveis = new Set(); // só os que estão na tela
 let timer = null;
@@ -323,12 +296,6 @@ function oculto(el) {
 function quadroAtual() {
   return movimentoReduzido() ? 0 : quadro;
 }
-
-// ---------- Cache de quadro mestre por tamanho em pixels (TW-15) ----------
-// Os retângulos de um quadro são desenhados uma vez num <canvas> mestre px×px
-// por (paleta, olhos, acessório, fase da semente, deslocamento da nuvem, estado, px).
-// Os avatares iguais copiam esse quadro 1:1 com drawImage (imageSmoothingEnabled = false),
-// preservando 100% a nitidez pixel-art arredondada em u = px / 16 com desenhosMestre === 1.
 
 const mestres = new Map();
 let mestresQuadro = -1;
@@ -380,7 +347,7 @@ function pintar(av, q) {
     ctx.drawImage(m, 0, 0, av.canvas.width, av.canvas.height);
     return;
   }
-  // sem drawImage (ambiente mínimo): desenha direto na escala real em pixels
+
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   desenhar(ctx, av.ap, av.estado, q, escuro, lado);
 }
@@ -397,10 +364,7 @@ function observador() {
         continue;
       }
       visiveis.add(av);
-      // TW-15: durante a rolagem não há rajada de pinturas síncronas. Já
-      // pintado nesta geração, o avatar mostra o último quadro e o próximo
-      // tique (84 ms) o atualiza. Geração defasada (tema ou preferência
-      // mudou): repinta já, copiando do quadro mestre.
+
       if (av.geracao !== geracao) pintar(av, av.estatico ? 0 : quadroAtual());
     }
     if (temAnimadoVisivel()) garantirLoop();
@@ -416,7 +380,6 @@ function temAnimadoVisivel() {
   return false;
 }
 
-/** Tira do loop avatares desconectados há mais de FAXINA_MS. */
 function faxina(agora) {
   if (agora - ultimaFaxina < FAXINA_MS) return;
   ultimaFaxina = agora;
@@ -429,11 +392,9 @@ function faxina(agora) {
   }
 }
 
-// ---------- Pausa durante a rolagem (TW-15, rodada 005) ----------
 let pausaAte = 0;
 const PAUSA_MAX_MS = 1000;
 
-/** Adia os tiques do loop de avatares por `ms` milissegundos (só estende, nunca encurta). */
 export function pausarAvataresPor(ms) {
   if (!Number.isFinite(ms) || ms <= 0) return;
   const ate = Date.now() + Math.min(ms, PAUSA_MAX_MS);
@@ -459,7 +420,7 @@ function tique() {
     pintados++;
   }
   faxina(Date.now());
-  // Nenhum avatar animado visível de verdade: o loop para (0% CPU ocioso).
+
   if (!visiveis.size || !pintados) pararLoop();
 }
 
@@ -472,10 +433,6 @@ function pararLoop() {
   timer = null;
 }
 
-/**
- * Troca de tema ou de preferência de movimento: repinta já os visíveis; os
- * fora da tela ficam marcados como defasados e são repintados ao entrar em vista.
- */
 export function repintarTodos() {
   geracao++;
   const q = quadroAtual();
@@ -484,7 +441,6 @@ export function repintarTodos() {
   else garantirLoop();
 }
 
-/** Diagnóstico do loop (testes e depuração): nenhum dado de pessoa. */
 export function estatisticasAvatares() {
   let animadosVisiveis = 0;
   for (const av of visiveis) if (!av.estatico && av.canvas.isConnected && !oculto(av.canvas)) animadosVisiveis++;
@@ -513,10 +469,6 @@ function registrar(av) {
   }
 }
 
-/**
- * Cria um avatar: <span class="av-casulo av-tam-m pal-… est-…"><canvas class="av av-m">…</span>.
- * O 1º quadro é pintado imediatamente (W-6). Com `{ animar: false }`, fica estático (0 repaint no loop).
- */
 export function criarAvatar(id, estadoSessao, tamanho = 'm', rotulo, opcoes = {}) {
   const tam = Object.prototype.hasOwnProperty.call(TAMANHOS, tamanho) ? tamanho : 'm';
   const css = TAMANHOS[tam];
@@ -534,7 +486,7 @@ export function criarAvatar(id, estadoSessao, tamanho = 'm', rotulo, opcoes = {}
     casulo.setAttribute('aria-label', rotulo);
   }
   casulo.append(canvas);
-  // alpha: false — o céu cobre os 16×16 inteiros; sem composição alpha (TW-15)
+
   const ctx = canvas.getContext ? canvas.getContext('2d', { alpha: false }) : null;
   if (ctx) ctx.imageSmoothingEnabled = false;
   const estatico = !!(opcoes && opcoes.animar === false);
@@ -547,17 +499,13 @@ export function criarAvatar(id, estadoSessao, tamanho = 'm', rotulo, opcoes = {}
   return casulo;
 }
 
-/**
- * Atualiza classes de estado/paleta no .av-casulo, o indicador .ag-ativo
- * (órbita 3×3 de 8 pontos em trabalhando) ou a bolinha .ag-presenca nos demais estados.
- */
 export function definirEstadoAvatar(casulo, estadoSessao, opcoes) {
   const av = casulo && casulo._av;
   if (!av) return;
   if (opcoes && typeof opcoes.animar === 'boolean') av.estatico = !opcoes.animar;
   if (opcoes && typeof opcoes.semSelo === 'boolean') av.semSelo = opcoes.semSelo;
   if (av.solto) {
-    // reaproveitado depois da faxina: volta para o loop
+
     av.criadoEm = Date.now();
     registrar(av);
   }
@@ -589,7 +537,6 @@ export function definirEstadoAvatar(casulo, estadoSessao, opcoes) {
   else if (av.estatico && !temAnimadoVisivel()) pararLoop();
 }
 
-/** Indicador de atividade: órbita 3×3 de 8 pontos em CSS puro (W-7). */
 export function indicadorAtivo(paleta = 'marca') {
   const s = document.createElement('span');
   s.className = `ag-ativo pal-${paleta}`;

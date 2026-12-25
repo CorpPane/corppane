@@ -627,6 +627,11 @@ impl RepositorioC5 {
                 AND (k.expira_em IS NULL OR k.expira_em > ?4) \
                 AND (k.area_id IS NULL OR k.area_id = ?3) \
                 AND ( (k.escopo = 'pessoal' AND k.dono_ou_app_id = ?2) \
+                   OR (k.escopo = 'time' \
+                       AND (k.criado_por = ?2 \
+                         OR EXISTS (SELECT 1 FROM auth_contas ac \
+                                     WHERE ac.pessoa = ?2 AND ac.papel = 'administrador' \
+                                       AND ac.estado = 'ativa'))) \
                    OR EXISTS (SELECT 1 FROM cofre_concessoes c \
                                WHERE c.chave_id = k.id AND c.revogada_em IS NULL \
                                  AND (c.expira_em IS NULL OR c.expira_em > ?4) \
@@ -839,6 +844,11 @@ impl RepositorioC5 {
               WHERE (k.expira_em IS NULL OR k.expira_em > ?3) \
                 AND (k.area_id IS NULL OR k.area_id = ?2) \
                 AND ( (k.escopo = 'pessoal' AND k.dono_ou_app_id = ?1) \
+                   OR (k.escopo = 'time' \
+                       AND (k.criado_por = ?1 \
+                         OR EXISTS (SELECT 1 FROM auth_contas ac \
+                                     WHERE ac.pessoa = ?1 AND ac.papel = 'administrador' \
+                                       AND ac.estado = 'ativa'))) \
                    OR EXISTS (SELECT 1 FROM cofre_concessoes c \
                                WHERE c.chave_id = k.id AND c.revogada_em IS NULL \
                                  AND (c.expira_em IS NULL OR c.expira_em > ?3) \

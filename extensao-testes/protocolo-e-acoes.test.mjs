@@ -959,7 +959,7 @@ test('todas as 25 ações ACOES_CHROME, tabGroups roxo, overlay em print, cookie
   // 1. estado
   const rEstado = await rodar('estado');
   assert.equal(rEstado.ok, true);
-  assert.equal(rEstado.dados.versao, '0.5.3');
+  assert.equal(rEstado.dados.versao, '0.5.4');
   assert.equal(rEstado.dados.muse_aprovacao, 'perguntar');
   assert.deepEqual(rEstado.dados.allowlist_transfer, []);
 

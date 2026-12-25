@@ -20,28 +20,31 @@
 
 mod i2_comum;
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use i2_comum::{Ambiente, TOK_ADM, TOK_BOB, acao, bearer, origem, pedir, subir_com};
 use nucleo_agenda::agendados::PessoaAgenda;
 use nucleo_agenda::c6::avisos::PoliticaAviso;
 use nucleo_agenda::c6::execucao::{
-    CODIGO_SAIDA_ITEM_ERRO, CODIGO_SAIDA_RELIGADA, CODIGO_SAIDA_TURNO_FALHOU, PoliticaConcorrencia,
-    PoliticaMisfire,
+    CODIGO_SAIDA_ALERTA_VIGIA, CODIGO_SAIDA_ITEM_ERRO, CODIGO_SAIDA_RELIGADA,
+    CODIGO_SAIDA_TURNO_FALHOU, ModoExecScript, PoliticaConcorrencia, PoliticaMisfire,
 };
 use nucleo_agenda::c6::fontes_e_bastidores::{
     AutoridadeAgenda, DonoMotor, FonteAgenda, QuandoAgenda,
 };
-use nucleo_agenda::c6::repositorio::{DisparoAdquiridoA6, ItemAgendaRegistro, NovoItemAgendaC6};
+use nucleo_agenda::c6::redacao::RedatorSegredos;
+use nucleo_agenda::c6::repositorio::{
+    DisparoAdquiridoA6, FiltroAvisosPorTi, ItemAgendaRegistro, NovoItemAgendaC6, NovoScriptC6,
+};
 use nucleo_agenda::rotinas_so::{EntradaCriarRotina, EntradaImportarLote, ItemCatalogoRotina};
 use serde_json::json;
 use servico::banco::{NOS, SESSOES};
 use servico::c6_executor::{
     CODIGO_SAIDA_FREIO_TETO, CODIGO_SAIDA_PULADA_ANTERIOR, DespachanteAgenteA6,
     DespachanteAgenteNucleo, EstadoExecutorA6, FutDespachoAgente, OpcoesExecutorA6,
-    ResultadoDespachoAgente, executar_passo_a6,
+    ResultadoDespachoAgente, executar_passo_a6, registrar_falha_item_rotina,
 };
 use servico::nucleo::NucleoDominio;
 
@@ -448,28 +451,38 @@ async fn quinta_falha_seguida_desliga_e_sucesso_no_meio_zera() {
     assert_eq!(estado_item(&amb, &item.id).await, (1, String::new(), 4));
     assert!(avisos_do_freio(&amb, &item.id).await.is_empty());
 
-    // 5ª falha seguida: desliga o item e a rotina da tela, chama o dono no sino.
+    // 5ª falha seguida: põe o item em pausa pelo freio (`suspensa_por = 'freio'`) com recuo +1 h
+    // e 1 aviso único no sino.
     assert_eq!(rodar(&amb, &item.id, desp.clone()).await, 1);
     assert_eq!(
         estado_item(&amb, &item.id).await,
-        (0, "manual".to_owned(), 5)
+        (1, "freio".to_owned(), 5)
     );
-    assert_eq!(ligada_na_tela(&amb, rso).await, 0);
+    assert_eq!(ligada_na_tela(&amb, rso).await, 1);
+    let prox_freio = amb
+        .nucleo
+        .c6
+        .obter_item(&item.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .proxima_em
+        .expect("proxima_em do recuo +1 h");
     let av = avisos_do_freio(&amb, &item.id).await;
     assert_eq!(av.len(), 1, "{av:?}");
     assert_eq!(av[0].0, "atencao");
-    assert_eq!(av[0].1, "Rotina 'Rotina r2-falhas' foi desligada");
+    assert_eq!(av[0].1, "Rotina 'Rotina r2-falhas' pausada pelo freio");
     assert_eq!(av[0].2, format!("/agenda/rotinas/{}", item.id));
 
-    // Desligada não dispara mais.
-    assert_eq!(rodar(&amb, &item.id, desp.clone()).await, 0);
+    // Em pausa pelo freio não dispara antes da janela de recuo (+1 h).
+    assert_eq!(rodar_em(&amb, prox_freio - 1, desp.clone()).await, 0);
     assert_eq!(desp.chamadas(), 10);
 
     // Mais uma execução na janela (100): sem religar, a próxima seria a 101ª e barrada.
     semear(&amb, &item.id, "ok", 1, agora_s() - 100).await;
 
-    // Religar pela tela zera as falhas e recomeça o teto: roda de novo, mesmo sendo a 101ª
-    // execução do agente na janela de 24 h.
+    // Religar pela tela limpa o freio, zera as falhas e recomeça o teto: roda de novo, mesmo
+    // sendo a 101ª execução do agente na janela de 24 h.
     let (ligada, _) = amb
         .nucleo
         .rotinas_so
@@ -743,7 +756,7 @@ async fn turno_do_agente_com_erro_conta_como_falha_e_interrupcao_nao() {
     assert_eq!(estado_item(&amb, &item.id).await, (1, String::new(), 0));
     assert_eq!(codigo_da_ultima(&amb, &item.id).await, Some(0));
 
-    // Cinco turnos com erro seguidos: o 5º desliga, com o motivo no aviso.
+    // Cinco turnos com erro seguidos: o 5º põe em pausa pelo freio, com o motivo no aviso.
     for _ in 0..4 {
         roda_e_fecha(&amb, &item.id, &desp, &mut conversa, "erro").await;
     }
@@ -752,9 +765,18 @@ async fn turno_do_agente_com_erro_conta_como_falha_e_interrupcao_nao() {
     roda_e_fecha(&amb, &item.id, &desp, &mut conversa, "recusa").await;
     assert_eq!(
         estado_item(&amb, &item.id).await,
-        (0, "manual".to_owned(), 5)
+        (1, "freio".to_owned(), 5)
     );
-    assert_eq!(ligada_na_tela(&amb, rso).await, 0);
+    assert_eq!(ligada_na_tela(&amb, rso).await, 1);
+    let prox_freio = amb
+        .nucleo
+        .c6
+        .obter_item(&item.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .proxima_em
+        .expect("proxima_em do recuo +1 h");
     let av: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT gravidade, titulo, detalhe FROM avisos_central \
           WHERE origem_id = ?1 AND chave_dedupe LIKE 'agenda.freio:%' AND lido_em IS NULL",
@@ -765,9 +787,9 @@ async fn turno_do_agente_com_erro_conta_como_falha_e_interrupcao_nao() {
     .unwrap();
     assert_eq!(av.len(), 1, "{av:?}");
     assert_eq!(av[0].0, "atencao");
-    assert_eq!(av[0].1, "Rotina 'Rotina r2-turno' foi desligada");
+    assert_eq!(av[0].1, "Rotina 'Rotina r2-turno' pausada pelo freio");
     assert!(av[0].2.contains("'recusa'"), "{}", av[0].2);
-    assert_eq!(rodar(&amb, &item.id, desp.clone()).await, 0);
+    assert_eq!(rodar_em(&amb, prox_freio - 1, desp.clone()).await, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1009,8 +1031,14 @@ async fn c6_ligar_nao_religa_suspensao_estrutural() {
 }
 
 /// Nó falso conectado ao canal de `amb.srv` que imita o motor real ao exigir `/perfil` em
-/// `sessao.abrir` (`src/sessao.rs:2596`).
-async fn ligar_no_motor_exige_perfil(amb: &Ambiente, no_id: &str, dono: &str) {
+/// `sessao.abrir` (`src/sessao.rs:2596`) enquanto `conta_pronta` for `false`, e entrega o
+/// pedido com sucesso quando `conta_pronta` vira `true`.
+async fn ligar_no_motor_exige_perfil(
+    amb: &Ambiente,
+    no_id: &str,
+    dono: &str,
+    conta_pronta: Arc<AtomicBool>,
+) {
     let reg = json!({
         "no": no_id,
         "chave_publica": "kpub-r2-6016",
@@ -1048,22 +1076,38 @@ async fn ligar_no_motor_exige_perfil(amb: &Ambiente, no_id: &str, dono: &str) {
             };
             let id = v["id"].as_str().unwrap_or_default().to_owned();
             let nome = v["nome"].as_str().unwrap_or_default();
-            let mut resp = if nome == "sessao.abrir"
-                && v["dados"]["perfil"]
-                    .as_str()
-                    .is_none_or(|s| s.trim().is_empty())
-            {
-                json!({
-                    "v": 1,
-                    "tipo": "resposta",
-                    "ok": false,
-                    "erro": {
-                        "codigo": "contrato.campo_invalido",
-                        "mensagem": "Campo ausente ou inválido: /perfil.",
-                        "pode_repetir": false,
-                        "detalhes": { "campo": "/perfil" }
-                    }
-                })
+            let mut resp = if nome == "sessao.abrir" {
+                if !conta_pronta.load(Ordering::SeqCst)
+                    && v["dados"]["perfil"]
+                        .as_str()
+                        .is_none_or(|s| s.trim().is_empty())
+                {
+                    json!({
+                        "v": 1,
+                        "tipo": "resposta",
+                        "ok": false,
+                        "erro": {
+                            "codigo": "contrato.campo_invalido",
+                            "mensagem": "Campo ausente ou inválido: /perfil.",
+                            "pode_repetir": false,
+                            "detalhes": { "campo": "/perfil" }
+                        }
+                    })
+                } else {
+                    json!({
+                        "v": 1,
+                        "tipo": "resposta",
+                        "ok": true,
+                        "resultado": {
+                            "sessao": "s-conta-voltou",
+                            "agente": "claude",
+                            "primeiro_pedido": {
+                                "situacao": "entregue_agora",
+                                "item": "p-conta-voltou"
+                            }
+                        }
+                    })
+                }
             } else {
                 json!({
                     "v": 1,
@@ -1081,12 +1125,13 @@ async fn ligar_no_motor_exige_perfil(amb: &Ambiente, no_id: &str, dono: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn r2_6016_cinco_disparos_sem_conta_erro_claro_desliga_sem_conversas_orfas() {
+async fn r2_6016_seis_disparos_sem_conta_nao_contam_no_freio_e_setimo_com_conta_roda() {
     let amb = subir_a6().await;
     let pool = amb.nucleo.pool_nucleo();
-    ligar_no_motor_exige_perfil(&amb, "no-r2-sem-conta", "adm").await;
+    let conta_pronta = Arc::new(AtomicBool::new(false));
+    ligar_no_motor_exige_perfil(&amb, "no-r2-sem-conta", "adm", conta_pronta.clone()).await;
 
-    // Liga entrega pelo servidor para `adm` (sem nenhuma conta Claude registrada no núcleo).
+    // Liga entrega pelo servidor para `adm` (sem nenhuma conta Claude pronta no início).
     let r_cfg = pedir(
         amb.porta,
         "POST",
@@ -1100,15 +1145,15 @@ async fn r2_6016_cinco_disparos_sem_conta_erro_claro_desliga_sem_conversas_orfas
     let (item, rso) = criar_rotina(&amb, "r2-sem-conta-6016").await;
     let desp: Arc<dyn DespachanteAgenteA6> = Arc::new(DespachanteAgenteNucleo);
 
-    for passo in 1..=5_i64 {
+    // 6x sem conta elegível: erro claro sem /perfil, zero conversas presas em `nascendo`,
+    // `falhas_seguidas = 0`, rotina segue ligada e gera 1 aviso consolidado de causa.
+    for passo in 1..=6_i64 {
         assert_eq!(
             rodar(&amb, &item.id, desp.clone()).await,
             1,
-            "disparo #{passo} deve rodar antes do disjuntor abrir"
+            "disparo #{passo} deve seguir rodando sem ser bloqueado pelo freio"
         );
         let (item_fila, email_item) = ultimo_item_da_fila(&amb, "r2-sem-conta-6016").await;
-        // Roteia o item pendente direto em conversa nova `nascendo` (como `drenar_caixa_pendentes`
-        // faz quando o roteador decide conversa nova) e roda a entrega real da Caixa.
         let t_ms = servico::nucleo::agora_ms();
         let pasta = amb.raiz_trabalho.to_string_lossy().into_owned();
         let conv_id: i64 = sqlx::query_scalar(
@@ -1161,11 +1206,10 @@ async fn r2_6016_cinco_disparos_sem_conta_erro_claro_desliga_sem_conversas_orfas
         assert_eq!(est_exec, "falhou", "execução #{passo} deve virar falhou");
         assert_eq!(cod_exec, Some(i64::from(CODIGO_SAIDA_ITEM_ERRO)));
         assert!(
-            resumo_exec.contains("Sem conta disponível para o agente 'claude'"),
-            "resumo da execução deve registrar o erro claro: {resumo_exec:?}"
+            resumo_exec.contains("Problema da casa antes do turno"),
+            "resumo deve identificar problema da casa: {resumo_exec:?}"
         );
 
-        // A conversa natimorta `nascendo` foi arquivada — zero conversas presas em `nascendo`.
         let vivas: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM conversas WHERE estado IN ('ativa', 'nascendo')",
         )
@@ -1174,55 +1218,69 @@ async fn r2_6016_cinco_disparos_sem_conta_erro_claro_desliga_sem_conversas_orfas
         .unwrap();
         assert_eq!(vivas, 0, "não pode sobrar conversa presa em nascendo");
 
-        let (lig, susp, falhas) = estado_item(&amb, &item.id).await;
-        assert_eq!(falhas, passo);
-        if passo < 5 {
-            assert_eq!((lig, susp.as_str()), (1, ""));
-        } else {
-            assert_eq!((lig, susp.as_str()), (0, "manual"));
-        }
-    }
-
-    assert_eq!(ligada_na_tela(&amb, rso).await, 0);
-    let avisos = avisos_do_freio(&amb, &item.id).await;
-    assert_eq!(avisos.len(), 1, "desligamento deve emitir 1 aviso no sino");
-    assert_eq!(avisos[0].0, "atencao");
-
-    let convs_apos_desligar: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversas")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    let itens_apos_desligar: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM itens WHERE origem = 'rotina' AND texto LIKE '%r2-sem-conta-6016%'",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert_eq!(itens_apos_desligar, 5);
-
-    // Mais 5 disparos após desligar: nada novo é despachado, nenhum item nem conversa nova nasce.
-    for extra in 1..=5 {
         assert_eq!(
-            rodar(&amb, &item.id, desp.clone()).await,
-            0,
-            "disparo extra #{extra} não pode rodar após o disjuntor desligar a rotina"
+            estado_item(&amb, &item.id).await,
+            (1, String::new(), 0),
+            "falha sem conta não pode somar em falhas_seguidas nem pausar a rotina"
         );
     }
-    let convs_final: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM conversas")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    let itens_final: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM itens WHERE origem = 'rotina' AND texto LIKE '%r2-sem-conta-6016%'",
+
+    assert_eq!(ligada_na_tela(&amb, rso).await, 1);
+    assert!(
+        avisos_do_freio(&amb, &item.id).await.is_empty(),
+        "não pode abrir aviso de freio por falta de conta"
+    );
+    let avisos_infra: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT origem_tipo, chave_dedupe, ocorrencias FROM avisos_central \
+          WHERE chave_dedupe = 'agenda.infra:sem_conta_elegivel' AND lido_em IS NULL",
     )
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await
     .unwrap();
     assert_eq!(
-        convs_final, convs_apos_desligar,
-        "sem conversas novas a mais depois do disjuntor"
+        avisos_infra,
+        vec![("sistema".to_owned(), "agenda.infra:sem_conta_elegivel".to_owned(), 6)],
+        "6 falhas sem conta devem consolidar em 1 único aviso de causa"
     );
-    assert_eq!(itens_final, 5, "sem itens novos a mais depois do disjuntor");
+
+    // 7ª rodada com a conta de volta: dispara e entrega normalmente sem ação manual.
+    conta_pronta.store(true, Ordering::SeqCst);
+    assert_eq!(rodar(&amb, &item.id, desp.clone()).await, 1);
+    let (item7, email7) = ultimo_item_da_fila(&amb, "r2-sem-conta-6016").await;
+    let t_ms7 = servico::nucleo::agora_ms();
+    let pasta = amb.raiz_trabalho.to_string_lossy().into_owned();
+    let conv7: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, titulo, area, area_trabalho, cwd, estado, \
+         orquestrada, item_origem, criado_em, atualizado_em) \
+         VALUES (?1, 'claude', 'Rotina conta voltou', 'trabalho', 'trabalho', ?2, \
+                 'nascendo', 1, ?3, ?4, ?4) RETURNING id",
+    )
+    .bind(&email7)
+    .bind(&pasta)
+    .bind(item7)
+    .bind(t_ms7)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE itens SET estado = 'decidido', destino = 'nova', conversa_id = ?1, \
+         decidido_em = ?2 WHERE id = ?3",
+    )
+    .bind(conv7)
+    .bind(t_ms7)
+    .bind(item7)
+    .execute(pool)
+    .await
+    .unwrap();
+    let rel7 = servico::nucleo::passo::drenar_caixa_passo(&amb.nucleo, t_ms7).await;
+    assert_eq!(rel7.caixa_entregues, 1, "7ª rodada com conta deve entregar: {rel7:?}");
+    let est7: String = sqlx::query_scalar("SELECT estado FROM itens WHERE id = ?1")
+        .bind(item7)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(est7, "entregue");
+    assert_eq!(estado_item(&amb, &item.id).await, (1, String::new(), 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1293,11 +1351,20 @@ async fn r2_6016_item_expirado_15min_conta_no_disjuntor_e_desliga_rotina() {
 
     assert_eq!(
         estado_item(&amb, &item.id).await,
-        (0, "manual".to_owned(), 5)
+        (1, "freio".to_owned(), 5)
     );
-    assert_eq!(ligada_na_tela(&amb, rso).await, 0);
+    assert_eq!(ligada_na_tela(&amb, rso).await, 1);
     assert_eq!(avisos_do_freio(&amb, &item.id).await.len(), 1);
-    assert_eq!(rodar(&amb, &item.id, desp.clone()).await, 0);
+    let prox_freio = amb
+        .nucleo
+        .c6
+        .obter_item(&item.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .proxima_em
+        .expect("proxima_em do recuo +1 h");
+    assert_eq!(rodar_em(&amb, prox_freio - 1, desp.clone()).await, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1549,9 +1616,9 @@ async fn r2_exit_75_executor_duvida_nao_abre_freio_e_script_religa_por_rota() {
             .expect("concluir err");
         assert_eq!(conc.disjuntor_aberto, i == 5);
     }
-    assert_eq!(estado_item(&amb, &item.id).await, (0, "manual".to_owned(), 5));
+    assert_eq!(estado_item(&amb, &item.id).await, (1, "freio".to_owned(), 5));
 
-    // 3. POST /api/v1/agenda/scripts/{id}/ligar religa o script e zera falhas_seguidas;
+    // 3. POST /api/v1/agenda/scripts/{id}/ligar limpa o freio e zera falhas_seguidas;
     //    usuário não-admin recebe 403.
     let atual = amb.nucleo.c6.obter_item(&item.id).await.unwrap().unwrap();
     let r_bob = pedir(
@@ -1591,4 +1658,497 @@ async fn r2_exit_75_executor_duvida_nao_abre_freio_e_script_religa_por_rota() {
     assert_eq!(r_pausa.status, 200, "pausar script: {corpo_p}");
     assert_eq!(corpo_p["ligada"], false);
     assert_eq!(estado_item(&amb, &item.id).await, (0, "manual".to_owned(), 0));
+}
+
+/// Roda um passo do agendador no relógio simulado `agora_s` SEM sobrescrever `proxima_em`.
+async fn rodar_em(amb: &Ambiente, agora_s: i64, desp: Arc<dyn DespachanteAgenteA6>) -> usize {
+    let opcoes = OpcoesExecutorA6::de_srv(&amb.srv);
+    executar_passo_a6(
+        Some(Arc::clone(&amb.srv)),
+        Arc::clone(&amb.nucleo),
+        Arc::new(EstadoExecutorA6::novo(4)),
+        &opcoes,
+        desp,
+        agora_s,
+        true,
+    )
+    .await
+    .disparados
+}
+
+/// Cria e aprova (Nível 3) um script `cron */5` em `agenda_itens` pronto para execução.
+async fn criar_script_cron_aprovado(
+    amb: &Ambiente,
+    slug: &str,
+    comando_shell: &str,
+    proxima_em: i64,
+) -> ItemAgendaRegistro {
+    use nucleo_equipe::c3::autenticacao_2fa::PedidoConfirmarDesafio;
+    use nucleo_equipe::c3::middleware_e_ip::{EstadoContaAuth, MetodoConfirmacao};
+    use nucleo_equipe::c3::repositorio::NovoDesafioConfirmacaoDb;
+    use nucleo_equipe::c3::{
+        EscopoAcesso, EstadoConta, PapelContaS4, TipoAtor as TipoAtorC3, TipoDesafioConfirmacao,
+    };
+
+    let t = proxima_em - 600;
+    let item = amb
+        .nucleo
+        .c6
+        .criar_ou_atualizar_item(&NovoItemAgendaC6 {
+            id: None,
+            tipo: FonteAgenda::Script,
+            pessoa: "adm".to_owned(),
+            area_id: Some("trabalho".to_owned()),
+            slug: slug.to_owned(),
+            nome: format!("Script {slug}"),
+            descricao: format!("Script de teste {slug}"),
+            rotina_so_id: None,
+            agendado_id: None,
+            app_slug: None,
+            no_id: None,
+            dono_motor: DonoMotor::Novo,
+            ligada: true,
+            quando: QuandoAgenda::Cron {
+                expressao: "*/5 * * * *".to_owned(),
+            },
+            fuso: "UTC".to_owned(),
+            politica_misfire: PoliticaMisfire::Pular,
+            tolerancia_misfire_s: 3600,
+            concorrencia: PoliticaConcorrencia::PularSeRodando,
+            teto_min: Some(5),
+            politica_aviso: PoliticaAviso::QuandoPrecisar,
+            autoridade: AutoridadeAgenda::Rotina,
+            de_agente: false,
+            arquivo_md_rel: None,
+            arquivo_md_sha256: None,
+            proxima_em: Some(proxima_em),
+            agora_s: t,
+        })
+        .await
+        .expect("criar script cron");
+
+    let red = RedatorSegredos::novo();
+    let prop = amb
+        .nucleo
+        .c6
+        .salvar_proposta_script(
+            &NovoScriptC6 {
+                item_id: item.id.clone(),
+                modo_exec: ModoExecScript::Shell,
+                executavel: String::new(),
+                args: Vec::new(),
+                comando_shell: comando_shell.to_owned(),
+                cwd_rel: String::new(),
+                env_nao_secreto: BTreeMap::new(),
+                chaves_refs: Vec::new(),
+                codigo_vazia: None,
+            },
+            t,
+        )
+        .await
+        .expect("salvar proposta script cron");
+
+    let des_id = servico::util::sha256_hex(format!("n3-{slug}-{proxima_em}").as_bytes());
+    let alvo = json!({
+        "item_id": item.id,
+        "hash_exec_sha256": prop.hash_exec_sha256,
+    });
+    let resumo = servico::agentes_contas::json_canonico(&json!({
+        "acao": "agenda.script.aprovar",
+        "alvo": alvo,
+    }));
+    amb.nucleo
+        .c3
+        .criar_desafio_confirmacao(&NovoDesafioConfirmacaoDb {
+            id_opaco: &des_id,
+            tipo: TipoDesafioConfirmacao::AdminNivel3,
+            pessoa_titular: "adm",
+            acao_codigo: "agenda.script.aprovar",
+            resumo_canonico_json: &resumo,
+            ttl_s: 120,
+            agora_s: t,
+        })
+        .await
+        .expect("criar desafio n3");
+    let conta = EstadoContaAuth {
+        pessoa: "adm".to_owned(),
+        tipo_ator: TipoAtorC3::Pessoa,
+        papel: PapelContaS4::Administrador,
+        escopo_acesso: EscopoAcesso::Completo,
+        estado: EstadoConta::Ativa,
+        versao_seguranca: 1,
+        epoca_seguranca_global: 0,
+        epoca_aparelhos: 0,
+        totp_ativo: false,
+        tem_passkey: true,
+    };
+    let d = amb
+        .nucleo
+        .c3
+        .confirmar_e_consumir_desafio_confirmacao(
+            &des_id,
+            &PedidoConfirmarDesafio {
+                tipo_exigido: TipoDesafioConfirmacao::AdminNivel3,
+                conta: &conta,
+                eh_cookie_web: true,
+                escopo_aparelho: None,
+                acao_codigo_esperado: "agenda.script.aprovar",
+                resumo_canonico_esperado: &resumo,
+                metodo: MetodoConfirmacao::Passkey { uv: true, up: true },
+                em_primeiro_plano: true,
+                agora_s: t,
+            },
+        )
+        .await
+        .expect("confirmar desafio n3");
+    amb.nucleo
+        .c6
+        .aprovar_script_nivel3_com_prova(
+            &item.id,
+            "adm",
+            &des_id,
+            &d.acao_hash_sha256,
+            &prop.hash_exec_sha256,
+            &amb.nucleo.chave_aprovacao,
+            t,
+            &red,
+        )
+        .await
+        .expect("aprovar script cron n3");
+
+    sqlx::query("UPDATE agenda_itens SET proxima_em = ?1 WHERE id = ?2")
+        .bind(proxima_em)
+        .bind(&item.id)
+        .execute(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+
+    amb.nucleo.c6.obter_item(&item.id).await.unwrap().unwrap()
+}
+
+/// Tarefa 2: 5ª falha pausa com `suspensa_por = 'freio'` e recuo automático (+1 h → +6 h → +24 h
+/// → diário +24 h), emite exatamente 1 aviso único em Por ti/sino durante toda a pausa, e volta
+/// automaticamente na primeira rodada boa zerando `falhas_seguidas` e fechando o aviso.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t2_freio_pausa_recuo_1h_6h_24h_aviso_unico_e_volta_automatica() {
+    let amb = subir_a6().await;
+    let pool = amb.nucleo.pool_nucleo();
+    let base = (agora_s() / 300) * 300;
+    let scr = criar_script_cron_aprovado(
+        &amb,
+        "t2-recuo-freio",
+        "test -f ./voltar_ok || { echo quebrou; exit 1; }; echo recuperou",
+        base,
+    )
+    .await;
+    let desp = Roteiro::com(&[]);
+
+    // 5 falhas seguidas no cron normal (*/5): a 5ª abre pausa pelo freio (+1 h).
+    for i in 0..5_i64 {
+        let t_i = base + i * 300;
+        assert_eq!(rodar_em(&amb, t_i, desp.clone()).await, 1, "falha #{}", i + 1);
+    }
+    let t5 = base + 4 * 300;
+    assert_eq!(estado_item(&amb, &scr.id).await, (1, "freio".to_owned(), 5));
+    let p5 = amb
+        .nucleo
+        .c6
+        .obter_item(&scr.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .proxima_em
+        .expect("proxima_em +1 h");
+    assert!(
+        p5 >= t5 + 3_600 && p5 <= t5 + 3_605,
+        "5ª falha deve agendar +1 h (esperado ~{}, veio {p5})",
+        t5 + 3_600
+    );
+
+    // Exatamente 1 aviso não lido em Por ti / sino (avisos antigos de falha foram fechados).
+    let por_ti = amb
+        .nucleo
+        .c6
+        .listar_avisos_por_ti("adm", false, FiltroAvisosPorTi::PrecisaDeTi, None, 50)
+        .await
+        .unwrap();
+    assert_eq!(por_ti.itens.len(), 1, "deve haver exatamente 1 aviso em Precisa de ti: {:?}", por_ti.itens);
+    assert_eq!(por_ti.contadores.nao_lidos_total, 1);
+    assert_eq!(por_ti.itens[0].chave_dedupe, format!("agenda.freio:pausa:{}", scr.id));
+
+    // 1 s antes de +1 h: não dispara.
+    assert_eq!(rodar_em(&amb, p5 - 1, desp.clone()).await, 0);
+
+    // Em +1 h (falha #6): dispara, falha, recua para +6 h, sem aviso novo.
+    assert_eq!(rodar_em(&amb, p5, desp.clone()).await, 1);
+    assert_eq!(estado_item(&amb, &scr.id).await, (1, "freio".to_owned(), 6));
+    let p6 = amb
+        .nucleo
+        .c6
+        .obter_item(&scr.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .proxima_em
+        .expect("proxima_em +6 h");
+    assert!(
+        p6 >= p5 + 6 * 3_600 && p6 <= p5 + 6 * 3_600 + 5,
+        "6ª falha deve agendar +6 h (esperado ~{}, veio {p6})",
+        p5 + 6 * 3_600
+    );
+    let total_avisos_freio_6: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM avisos_central WHERE origem_id = ?1 AND chave_dedupe LIKE 'agenda.freio:%'",
+    )
+    .bind(&scr.id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(total_avisos_freio_6, 1, "retentativa +1 h não pode gerar segundo aviso");
+    assert_eq!(
+        amb.nucleo
+            .c6
+            .listar_avisos_por_ti("adm", false, FiltroAvisosPorTi::PrecisaDeTi, None, 50)
+            .await
+            .unwrap()
+            .itens
+            .len(),
+        1
+    );
+
+    // 1 s antes de +6 h: não dispara.
+    assert_eq!(rodar_em(&amb, p6 - 1, desp.clone()).await, 0);
+
+    // Em +6 h (falha #7): dispara, falha, recua para +24 h, sem aviso novo.
+    assert_eq!(rodar_em(&amb, p6, desp.clone()).await, 1);
+    assert_eq!(estado_item(&amb, &scr.id).await, (1, "freio".to_owned(), 7));
+    let p7 = amb
+        .nucleo
+        .c6
+        .obter_item(&scr.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .proxima_em
+        .expect("proxima_em +24 h");
+    assert!(
+        p7 >= p6 + 24 * 3_600 && p7 <= p6 + 24 * 3_600 + 5,
+        "7ª falha deve agendar +24 h (esperado ~{}, veio {p7})",
+        p6 + 24 * 3_600
+    );
+
+    // 1 s antes de +24 h: não dispara.
+    assert_eq!(rodar_em(&amb, p7 - 1, desp.clone()).await, 0);
+
+    // Em +24 h (falha #8): mantém recuo diário (+24 h) e ainda exatamente 1 aviso.
+    assert_eq!(rodar_em(&amb, p7, desp.clone()).await, 1);
+    assert_eq!(estado_item(&amb, &scr.id).await, (1, "freio".to_owned(), 8));
+    let p8 = amb
+        .nucleo
+        .c6
+        .obter_item(&scr.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .proxima_em
+        .expect("proxima_em diário +24 h");
+    assert!(
+        p8 >= p7 + 24 * 3_600 && p8 <= p7 + 24 * 3_600 + 5,
+        "8ª falha deve manter +24 h diário (esperado ~{}, veio {p8})",
+        p7 + 24 * 3_600
+    );
+    let total_avisos_freio_8: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM avisos_central WHERE origem_id = ?1 AND chave_dedupe LIKE 'agenda.freio:%'",
+    )
+    .bind(&scr.id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(total_avisos_freio_8, 1);
+
+    // Causa resolvida: na retentativa seguinte (`p8`), a primeira rodada boa volta sozinha,
+    // zera `falhas_seguidas`, limpa `suspensa_por`, restaura o cron normal e fecha o aviso.
+    std::fs::write(amb.raiz_trabalho.join("voltar_ok"), b"ok").unwrap();
+    assert_eq!(rodar_em(&amb, p8, desp.clone()).await, 1);
+    let (est_rec, cod_rec, res_rec) = ultima_execucao(&amb, &scr.id).await;
+    assert_eq!(est_rec, "ok");
+    assert_eq!(cod_rec, Some(0));
+    assert_eq!(res_rec, "recuperou");
+    assert_eq!(estado_item(&amb, &scr.id).await, (1, String::new(), 0));
+    let p_volta = amb
+        .nucleo
+        .c6
+        .obter_item(&scr.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .proxima_em
+        .expect("proxima_em normal restaurado");
+    assert!(
+        p_volta > p8 && p_volta <= p8 + 305,
+        "após voltar ao normal, próxima execução deve retornar ao cron */5 (veio {p_volta}, p8={p8})"
+    );
+    assert!(avisos_do_freio(&amb, &scr.id).await.is_empty());
+    let por_ti_final = amb
+        .nucleo
+        .c6
+        .listar_avisos_por_ti("adm", false, FiltroAvisosPorTi::PrecisaDeTi, None, 50)
+        .await
+        .unwrap();
+    assert!(
+        por_ti_final.itens.is_empty(),
+        "aviso do freio deve fechar/sumir de Precisa de ti ao voltar: {:?}",
+        por_ti_final.itens
+    );
+    assert_eq!(por_ti_final.contadores.nao_lidos_total, 0);
+}
+
+/// Tarefa 3: 6× `Permissões inseguras na pasta do perfil` (inclusive em rotinas diferentes) →
+/// `falhas_seguidas = 0`, rotinas continuam ligadas e sai apenas 1 aviso consolidado por causa.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t3_seis_erros_permissao_perfil_nao_contam_e_emitem_um_aviso_de_causa() {
+    let amb = subir_a6().await;
+    let pool = amb.nucleo.pool_nucleo();
+    let (item_a, rso_a) = criar_rotina(&amb, "t3-perm-a").await;
+    let desp: Arc<dyn DespachanteAgenteA6> = Arc::new(DespachanteAgenteNucleo);
+
+    for i in 1..=6_i64 {
+        assert_eq!(rodar(&amb, &item_a.id, desp.clone()).await, 1);
+        let (fila_a, _) = ultimo_item_da_fila(&amb, "t3-perm-a").await;
+        let desligou = registrar_falha_item_rotina(
+            &amb.nucleo,
+            fila_a,
+            "Permissões inseguras na pasta do perfil: bits_grupo_ou_outros.",
+            agora_s() + i,
+        )
+        .await
+        .expect("registrar infra perm a");
+        assert!(!desligou);
+        assert_eq!(estado_item(&amb, &item_a.id).await, (1, String::new(), 0));
+    }
+
+    // Empurra a próxima janela de `item_a` para o futuro para disparar somente `item_b` abaixo.
+    sqlx::query("UPDATE agenda_itens SET proxima_em = ?1 WHERE id = ?2")
+        .bind(agora_s() + 86_400)
+        .bind(&item_a.id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (item_b, rso_b) = criar_rotina(&amb, "t3-perm-b").await;
+
+    // Mais 2 falhas da mesma causa em outra rotina devem consolidar no MESMO aviso de causa.
+    for i in 1..=2_i64 {
+        assert_eq!(rodar(&amb, &item_b.id, desp.clone()).await, 1);
+        let (fila_b, _) = ultimo_item_da_fila(&amb, "t3-perm-b").await;
+        let desligou = registrar_falha_item_rotina(
+            &amb.nucleo,
+            fila_b,
+            "Permissões inseguras na pasta do perfil: bits_grupo_ou_outros.",
+            agora_s() + 10 + i,
+        )
+        .await
+        .expect("registrar infra perm b");
+        assert!(!desligou);
+        assert_eq!(estado_item(&amb, &item_b.id).await, (1, String::new(), 0));
+    }
+
+    assert_eq!(ligada_na_tela(&amb, rso_a).await, 1);
+    assert_eq!(ligada_na_tela(&amb, rso_b).await, 1);
+    assert!(avisos_do_freio(&amb, &item_a.id).await.is_empty());
+    assert!(avisos_do_freio(&amb, &item_b.id).await.is_empty());
+
+    let avisos_causa: Vec<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT origem_tipo, origem_id, chave_dedupe, ocorrencias FROM avisos_central \
+          WHERE lido_em IS NULL",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        avisos_causa,
+        vec![(
+            "sistema".to_owned(),
+            "infra:permissao_perfil".to_owned(),
+            "agenda.infra:permissao_perfil".to_owned(),
+            8,
+        )],
+        "6+2 falhas de permissão de perfil devem gerar exatamente 1 aviso consolidado de causa"
+    );
+}
+
+/// Tarefa 3: 6× código de alerta do vigia (`CODIGO_SAIDA_ALERTA_VIGIA = 20`) → emite 1 aviso a
+/// cada achado (6 avisos), mantém `falhas_seguidas = 0` e a rotina ligada.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t3_seis_alertas_vigia_emitem_seis_avisos_sem_contar_falha() {
+    let amb = subir_a6().await;
+    let pool = amb.nucleo.pool_nucleo();
+    let base = (agora_s() / 300) * 300;
+    let scr = criar_script_cron_aprovado(
+        &amb,
+        "t3-vigia-alerta",
+        &format!("echo \"achado do vigia\"; exit {CODIGO_SAIDA_ALERTA_VIGIA}"),
+        base,
+    )
+    .await;
+    let desp = Roteiro::com(&[]);
+
+    for i in 0..6_i64 {
+        let t_i = base + i * 300;
+        assert_eq!(rodar_em(&amb, t_i, desp.clone()).await, 1, "alerta #{}", i + 1);
+        let (est, cod, res) = ultima_execucao(&amb, &scr.id).await;
+        assert_eq!(est, "ok");
+        assert_eq!(cod, Some(i64::from(CODIGO_SAIDA_ALERTA_VIGIA)));
+        assert_eq!(res, "achado do vigia");
+        assert_eq!(estado_item(&amb, &scr.id).await, (1, String::new(), 0));
+    }
+
+    assert!(avisos_do_freio(&amb, &scr.id).await.is_empty());
+    let alertas: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT gravidade, chave_dedupe, detalhe FROM avisos_central \
+          WHERE origem_id = ?1 AND chave_dedupe LIKE 'agenda.alerta:%' AND lido_em IS NULL \
+          ORDER BY criado_em, id",
+    )
+    .bind(&scr.id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(alertas.len(), 6, "6 achados do vigia devem gerar 6 avisos: {alertas:?}");
+    for (grav, _, det) in &alertas {
+        assert_eq!(grav, "atencao");
+        assert!(det.contains("achado do vigia"), "{det}");
+    }
+}
+
+/// Tarefa 3: falha real (saída `1` 5×) continua contando normalmente até acionar a pausa pelo freio.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t3_cinco_saidas_1_acionam_pausa_pelo_freio() {
+    let amb = subir_a6().await;
+    let base = (agora_s() / 300) * 300;
+    let scr = criar_script_cron_aprovado(
+        &amb,
+        "t3-saida-1-freio",
+        "echo erro real; exit 1",
+        base,
+    )
+    .await;
+    let desp = Roteiro::com(&[]);
+
+    for i in 0..4_i64 {
+        assert_eq!(rodar_em(&amb, base + i * 300, desp.clone()).await, 1);
+        assert_eq!(estado_item(&amb, &scr.id).await, (1, String::new(), i + 1));
+    }
+    let t5 = base + 4 * 300;
+    assert_eq!(rodar_em(&amb, t5, desp.clone()).await, 1);
+    assert_eq!(estado_item(&amb, &scr.id).await, (1, "freio".to_owned(), 5));
+    let p5 = amb
+        .nucleo
+        .c6
+        .obter_item(&scr.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .proxima_em
+        .expect("proxima_em +1 h");
+    assert!(p5 >= t5 + 3_600 && p5 <= t5 + 3_605);
+    assert_eq!(avisos_do_freio(&amb, &scr.id).await.len(), 1);
+    assert_eq!(rodar_em(&amb, p5 - 1, desp.clone()).await, 0);
 }

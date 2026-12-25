@@ -4,7 +4,7 @@
 //!
 //! Subcomandos suportados:
 //! - `proxy`: inicia o proxy HTTP/1.1 + `CONNECT` anti-SSRF `R12` (Camada 1, padrão `127.0.1.7:3128`);
-//! - `daemon`: inicia o daemon UDS `0660` com os 18 comandos fechados de `ComandoUdsNavegador`;
+//! - `daemon`: inicia o daemon UDS `0660` com os 20 comandos fechados de `ComandoUdsNavegador`;
 //!   com `--cliente-unico`, só o primeiro cliente registrado com segredo é atendido
 //!   (`nucleo_navegadores::cliente_unico`).
 

@@ -43,8 +43,8 @@ use nucleo_agenda::c6::execucao::{
     EstadoExecucaoC6, ModoExecScript, PoliticaConcorrencia, PoliticaMisfire,
 };
 use nucleo_agenda::c6::fontes_e_bastidores::{
-    AutoridadeAgenda, DonoMotor, FonteAgenda, QuandoAgenda, evento_casa_padrao, gerar_rotina_md,
-    parsear_rotina_md,
+    AutoridadeAgenda, DonoMotor, FonteAgenda, MotivoSuspensaoItem, QuandoAgenda,
+    evento_casa_padrao, gerar_rotina_md, parsear_rotina_md,
 };
 use nucleo_agenda::c6::redacao::RedatorSegredos;
 use nucleo_agenda::c6::repositorio::{
@@ -2818,11 +2818,22 @@ async fn r2_script_desliga_na_quinta_falha_seguida() {
         r2_rodar(&amb, &scr.id, t, &mut slot, despachante.clone()).await,
         1
     );
+    let t_quinta = t - 300 * 40 + 300 * slot;
     let item = amb.nucleo.c6.obter_item(&scr.id).await.unwrap().unwrap();
-    assert!(!item.ligada, "5ª falha seguida desliga o script");
+    assert!(
+        item.ligada && item.suspensa_por == MotivoSuspensaoItem::Freio,
+        "5ª falha seguida põe o script em pausa pelo freio: {item:?}"
+    );
+    assert_eq!(item.falhas_seguidas, 5);
+    assert!(
+        item.proxima_em
+            .is_some_and(|p| p >= t_quinta + 3600 && p <= t_quinta + 3605),
+        "próxima retentativa deve ser em +1 h: {:?}",
+        item.proxima_em
+    );
     let avisos: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT gravidade, titulo, rota_destino FROM avisos_central \
-          WHERE origem_id = ?1 AND chave_dedupe LIKE 'agenda.freio:%'",
+          WHERE origem_id = ?1 AND chave_dedupe LIKE 'agenda.freio:%' AND lido_em IS NULL",
     )
     .bind(&scr.id)
     .fetch_all(amb.nucleo.pool_nucleo())
@@ -2832,14 +2843,22 @@ async fn r2_script_desliga_na_quinta_falha_seguida() {
         avisos,
         vec![(
             "atencao".to_owned(),
-            "Script 'Item r2-script-falha' foi desligado".to_owned(),
+            "Script 'Item r2-script-falha' pausado pelo freio".to_owned(),
             format!("/agenda/scripts/{}", scr.id),
         )]
     );
-    assert_eq!(
-        r2_rodar(&amb, &scr.id, t, &mut slot, despachante.clone()).await,
-        0
-    );
+    // Antes do recuo de +1 h não dispara.
+    let antes_recuo = executar_passo_a6(
+        Some(Arc::clone(&amb.srv)),
+        Arc::clone(&amb.nucleo),
+        Arc::new(EstadoExecutorA6::novo(4)),
+        &OpcoesExecutorA6::de_srv(&amb.srv),
+        despachante.clone(),
+        t_quinta + 3599,
+        true,
+    )
+    .await;
+    assert_eq!(antes_recuo.disparados, 0);
 }
 
 /// Onda 3B: `NUCLEO_EMAIL` só é injetado quando a conta dona em `auth_contas` está

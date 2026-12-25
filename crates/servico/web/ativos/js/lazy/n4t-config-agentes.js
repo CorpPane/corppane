@@ -10,7 +10,7 @@
 
 import { h, botao, limpar } from '../dom.js';
 import { estado, souAdmin, ehSoApps, nomeMaquina, lerPref, salvarPref, removerPref } from '../estado.js';
-import { avisar } from '../dialogos.js';
+import { avisar, abrirDialogo } from '../dialogos.js';
 import { txt } from '../util.js';
 import {
   carregarCssN4, seguro, quando, num, lista, obj, enc, ler, mudar, textoErro, vazioN4, Recurso, segmentos,
@@ -23,6 +23,29 @@ import { blocoGithub, blocoWrangler } from './login-cli.js';
 const ROTA = '/api/v1/config/agentes';
 const ESTADOS_CONTA = ['ativa', 'pausada', 'login_vencido', 'verificacao_pendente', 'indisponivel'];
 const REGRAS = [['so_propria', 'Só a própria'], ['sempre_time', 'Sempre a do time'], ['propria_senao_time', 'A própria; senão a do time']];
+const MODOS_REDEFINICAO = [
+  ['desligado', 'Desligado', 'Não alerta nem aciona redefinição gratuita automaticamente (você ainda pode usar pelo cartão da conta).'],
+  ['alerta', 'Só avisar', 'Quando não houver outra conta livre do provedor, avisa no sino com atalho para conferir ou aplicar a redefinição gratuita.'],
+  ['chrome_automatico', 'Chrome automático', 'Quando todas as contas do provedor baterem no limite, tenta acionar a redefinição gratuita via extensão Chrome conectada (para se houver login, CAPTCHA ou outra conta logada).'],
+];
+
+export function rotuloRedefinicao(redef) {
+  const r = obj(redef);
+  if (!r.suportada) return '';
+  if (r.disponivel) {
+    const qtd = Number(r.quantidade) || 1;
+    const base = qtd > 1 ? `${num(qtd)} redefinições gratuitas disponíveis` : 'Redefinição gratuita disponível';
+    return r.expira_em ? `${base} · vence ${quando(r.expira_em)}` : base;
+  }
+  const est = txt(r.ultimo_estado);
+  if (est === 'aplicada' && r.ultima_aplicacao_em) return `Última redefinição aplicada em ${quando(r.ultima_aplicacao_em)}.`;
+  if (est === 'conta_divergente') return 'Redefinição pausada: Chrome logado em outra conta.';
+  if (est === 'precisa_login') return 'Redefinição pausada: entre na conta pelo Chrome.';
+  if (est === 'bloqueio_antirobo') return 'Redefinição pausada: verificação anti-robô na página oficial.';
+  if (est === 'chrome_offline') return 'Extensão Chrome desconectada na última tentativa.';
+  if (est === 'indisponivel' && r.ultima_verificacao_em) return `Sem redefinição gratuita disponível (conferido em ${quando(r.ultima_verificacao_em)}).`;
+  return '';
+}
 const ROT_GRUPO = {
   padrao: 'cota única',
   codex: 'Codex',
@@ -225,6 +248,7 @@ export class PainelAgentes {
         this.blocoProvedoresSemProva(d),
         this.blocoProvedoresDesligados(d),
         this.blocoResiduos(d),
+        contas.length ? this.blocoRedefinicao(d, contas) : null,
         admin ? this.blocoRegras(d) : null,
         this.blocoConsumo(),
       ];
@@ -283,6 +307,10 @@ export class PainelAgentes {
     const ehTime = c.escopo_conta === 'time';
     const grupos = lista(obj(lim).grupos);
     const restritos = lista(obj(lim).modelos_restritos);
+    const redef = obj(obj(lim).redefinicao);
+    const txtRedef = rotuloRedefinicao(redef);
+    const algumaLimitada = grupos.some((g) => g && g.livre === false);
+    const podeRedefinir = c.tipo === 'login_assinatura' && redef.suportada === true && (ehTime ? souAdminPessoa() : pode.manter !== false);
     const est = ESTADOS_CONTA.includes(c.estado_conta) ? c.estado_conta : txt(c.estado_conta, 'ativa');
     const perfis = lista(c.perfis);
     const perfilComFalha = perfis.some((p) => p.estado_local && p.estado_local !== 'pronto');
@@ -299,6 +327,7 @@ export class PainelAgentes {
           comSimbolo(txt(c.provedor), h('span.selo', txt(c.provedor))),
           h('span.selo', rotuloTipoConta(c)),
           c.padrao ? h('span.selo.marca', 'padrão') : null,
+          redef.suportada && redef.disponivel ? h('span.selo.marca', { 'data-redefinicao-selo': 'disponivel' }, Number(redef.quantidade) > 1 ? `${num(redef.quantidade)} redefinições grátis` : 'redefinição grátis') : null,
           seloEstado(c.pausada ? 'pausada' : est),
           grupos.length ? null : conferir),
       ),
@@ -317,11 +346,13 @@ export class PainelAgentes {
       ),
       grupos.length ? h('div.n4t-grupos', grupos.map((g, i) => this.faixaGrupo(g, i === 0 ? conferir : null))) : null,
       restritos.length ? h('p.apoio', 'Modelos restritos: ', restritos.map((m) => `${txt(m.modelo)} (${txt(m.motivo).replace(/_/g, ' ')})`).join(', ')) : null,
+      txtRedef ? h('p.apoio', { 'data-redefinicao-estado': txt(redef.ultimo_estado, 'desconhecido') }, txtRedef) : null,
       h('div.acoes',
         est === 'verificacao_pendente' && pode.manter !== false ? botao('Já verifiquei', { classe: 'primario pequeno', 'data-acao': 'verificacao-concluida' }, () => this.acaoSimples(id, 'verificacao-concluida', 'Conferindo a conta.')) : null,
         pode.reautenticar && (precisaReautenticar || perfis.length > 0)
           ? botao('Reautenticar', { classe: precisaReautenticar ? 'primario pequeno' : 'pequeno', 'data-acao': 'reautenticar' }, () => this.fluxoNo(c, 'reautenticar', d))
           : null,
+        podeRedefinir ? botao(redef.disponivel ? 'Usar redefinição grátis' : 'Redefinir limite', { classe: (redef.disponivel || algumaLimitada) ? 'primario pequeno' : 'pequeno', 'data-acao': 'redefinicao-limite' }, () => this.abrirRedefinicao(c, redef)) : null,
         pode.pausar ? botao(c.pausada ? 'Ativar' : 'Pausar', { classe: 'pequeno', 'data-acao': c.pausada ? 'ativar-conta' : 'pausar-conta' }, () => this.patch(c, { pausada: !c.pausada })) : null,
         pode.tornar_padrao && c.tipo !== 'chave_api' ? botao(c.padrao ? 'Deixar de ser padrão' : 'Tornar padrão', { classe: 'pequeno', 'data-acao': 'tornar-padrao' }, () => this.patch(c, { padrao: !c.padrao })) : null,
         c.tipo === 'chave_api' && pode.manter ? botao('Trocar chave', { classe: 'pequeno', icone: 'cadeado', 'data-acao': 'trocar-chave-conta' }, () => this.trocarChave(c, d)) : null,
@@ -440,6 +471,77 @@ export class PainelAgentes {
       avisar(msg);
       this.recarregar();
     } catch (e) { avisar(textoErroAg(e), true); }
+  }
+
+  abrirRedefinicao(c, redef) {
+    const id = txt(c.conta_id);
+    const nome = txt(c.apelido, id);
+    const r = obj(redef);
+    const urlOficial = r.url_uso ? urlLoginSegura(r.url_uso) : null;
+    const retorno = h('div.alerta', { role: 'status', hidden: true, 'data-redef-retorno': '' });
+    const resumoAtual = h('p.apoio', { 'data-redef-resumo': '' }, rotuloRedefinicao(r) || 'Ainda não conferida no Chrome.');
+    const detalheAtual = txt(r.ultimo_detalhe) ? h('p.apoio', seguro(r.ultimo_detalhe)) : null;
+    const qtdInp = h('input.campo.num', { type: 'number', min: '0', max: '20', value: String(Math.max(0, Number(r.quantidade) || 1)), 'aria-label': 'Quantidade de redefinições disponíveis' });
+    const expInp = h('input.campo', { type: 'datetime-local', 'aria-label': 'Data e hora de vencimento (opcional)' });
+    const botoes = [];
+    const travar = (v) => { for (const b of botoes) b.disabled = v; };
+    const executar = async (corpo, labelBusy) => {
+      travar(true);
+      retorno.hidden = false;
+      retorno.textContent = labelBusy;
+      try {
+        const res = await mudar('POST', `${ROTA}/contas/${enc(id)}/redefinicao-limite`, corpo);
+        const dd = obj(res && res.dados);
+        const msg = txt(dd.detalhe) || (dd.aplicada ? 'Redefinição aplicada e cota liberada.' : 'Estado atualizado.');
+        retorno.textContent = msg;
+        if (dd.redefinicao) resumoAtual.textContent = rotuloRedefinicao(dd.redefinicao) || msg;
+        avisar(msg, dd.ok === false);
+        this.recarregar();
+      } catch (e) {
+        const msg = textoErroAg(e);
+        retorno.textContent = msg;
+        avisar(msg, true);
+      } finally {
+        travar(false);
+      }
+    };
+    const btVerificar = r.suporta_chrome ? botao('Conferir no Chrome', { classe: 'pequeno', 'data-acao': 'redef-verificar' }, () => executar({ acao: 'verificar' }, 'Conferindo no Chrome…')) : null;
+    const btAplicar = r.suporta_chrome ? botao('Aplicar via Chrome', { classe: 'primario pequeno', 'data-acao': 'redef-aplicar' }, () => executar({ acao: 'aplicar' }, 'Aplicando redefinição gratuita via Chrome…')) : null;
+    const btConfirmar = botao('Já redefini (liberar cota)', { classe: r.suporta_chrome ? 'pequeno' : 'primario pequeno', 'data-acao': 'redef-confirmar-manual' }, () => executar({ acao: 'confirmar_manual' }, 'Liberando cota da conta…'));
+    const btRegistrar = botao('Salvar registro', { classe: 'pequeno', 'data-acao': 'redef-registrar' }, () => {
+      const q = Number.parseInt(qtdInp.value, 10);
+      if (Number.isNaN(q) || q < 0 || q > 20) { retorno.hidden = false; retorno.textContent = 'Informe uma quantidade entre 0 e 20.'; return; }
+      const corpo = { acao: 'registrar_disponivel', quantidade: q };
+      if (expInp.value) {
+        const ts = Math.floor(new Date(expInp.value).getTime() / 1000);
+        if (Number.isFinite(ts) && ts > 0) corpo.expira_em = ts;
+      }
+      executar(corpo, 'Salvando registro…');
+    });
+    for (const b of [btVerificar, btAplicar, btConfirmar, btRegistrar]) if (b) botoes.push(b);
+    const dlg = abrirDialogo({
+      titulo: `Redefinição de limite · ${nome}`,
+      classe: 'n4t-dlg',
+      corpo: [
+        h('div.form-grade',
+          r.nota ? h('p.apoio', seguro(r.nota)) : null,
+          resumoAtual,
+          detalheAtual,
+          urlOficial ? h('p', h('a.botao.fantasma.pequeno', { href: urlOficial, target: '_blank', rel: 'noopener noreferrer', referrerpolicy: 'no-referrer', 'data-acao': 'redef-abrir-url' }, 'Abrir página oficial de uso')) : null,
+          h('div.acoes', btVerificar, btAplicar, btConfirmar),
+          retorno,
+          h('details', { 'data-bloco': 'redef-registrar' },
+            h('summary', 'Registrar redefinição disponível ou vencimento'),
+            h('div.form-grade',
+              h('label.rotulo', 'Quantidade disponível (0 = nenhuma)', qtdInp),
+              h('label.rotulo', 'Vence em (opcional, avisa 24 h antes)', expInp),
+              h('div.acoes', btRegistrar),
+            )),
+        ),
+      ],
+      rodape: [botao('Fechar', { 'data-acao': 'dialogo-fechar' }, () => dlg.close())],
+    });
+    return dlg;
   }
 
   /** Prova pela conta: Nível 3 no time, titular na pessoal. */
@@ -955,6 +1057,71 @@ export class PainelAgentes {
         this.recarregar();
       },
     });
+  }
+
+  // ---------- Redefinição gratuita de limite (banked reset, #105307) ----------
+  blocoRedefinicao(d, contas) {
+    const fila = obj(d.fila);
+    const porId = new Map(contas.map((c) => [txt(c.conta_id), c]));
+    const itens = lista(fila.itens).map((i) => ({ conta_id: txt(i.conta_id), entra: !!i.entra })).filter((i) => porId.has(i.conta_id));
+    for (const c of contas) if (!itens.some((i) => i.conta_id === txt(c.conta_id))) itens.push({ conta_id: txt(c.conta_id), entra: false });
+    const redefAtual = MODOS_REDEFINICAO.some(([k]) => k === txt(fila.redefinicao_modo)) ? txt(fila.redefinicao_modo) : 'alerta';
+    const conf = {
+      troca_automatica: !!fila.troca_automatica,
+      retornar_a_primaria: !!fila.retornar_a_primaria,
+      esperar_no_limite: !!fila.esperar_no_limite,
+      estrategia: txt(fila.estrategia) || 'renova_primeiro',
+      redefinicao_modo: redefAtual,
+      redefinicao_chrome_sessao: txt(fila.redefinicao_chrome_sessao).trim(),
+    };
+    const descRedefinicao = (v) => (MODOS_REDEFINICAO.find(([k]) => k === v) || MODOS_REDEFINICAO[1])[2];
+    const apoioRedefinicao = h('p.apoio', { 'data-fila-redefinicao-desc': '' }, descRedefinicao(conf.redefinicao_modo));
+    const inpSessaoChrome = h('input.campo', {
+      type: 'text',
+      value: conf.redefinicao_chrome_sessao,
+      maxlength: '64',
+      autocomplete: 'off',
+      placeholder: 'Padrão (primeira extensão Chrome conectada)',
+      'aria-label': 'Sessão do Chrome para redefinição automática (opcional)',
+      'data-campo': 'redefinicao-chrome-sessao',
+    });
+    inpSessaoChrome.addEventListener('input', () => { conf.redefinicao_chrome_sessao = inpSessaoChrome.value.trim(); });
+    const blocoSessaoChrome = h('label.rotulo', { hidden: conf.redefinicao_modo !== 'chrome_automatico', 'data-bloco': 'redefinicao-chrome-sessao' },
+      'Sessão do Chrome (opcional)',
+      inpSessaoChrome);
+    return h('section.cartao.cfg-bloco', { 'aria-label': 'Redefinição gratuita de limite' },
+      h('h2', 'Redefinição de limite (reset gratuito)'),
+      h('div.n4t-linha',
+        h('span', 'Quando as contas baterem no limite'),
+        segmentos('Modo de redefinição gratuita de limite', MODOS_REDEFINICAO.map(([v, rot]) => [v, rot]), conf.redefinicao_modo, async (v) => {
+          if (v === 'chrome_automatico' && conf.redefinicao_modo !== 'chrome_automatico') {
+            const ok = await confirmarDestrutivo({
+              titulo: 'Ligar redefinição automática via Chrome?',
+              texto: 'Quando não houver outra conta livre do provedor, o CorpPane abrirá a página oficial em 2º plano pelo seu Chrome conectado para acionar o reset gratuito. Para imediatamente se encontrar login, CAPTCHA ou outra conta logada.',
+              rotuloOk: 'Ligar modo automático',
+            });
+            if (!ok) return false;
+          }
+          conf.redefinicao_modo = v;
+          apoioRedefinicao.textContent = descRedefinicao(v);
+          blocoSessaoChrome.hidden = v !== 'chrome_automatico';
+          return true;
+        }, 'fila-redefinicao')),
+      apoioRedefinicao,
+      blocoSessaoChrome,
+      h('div.acoes', botao('Salvar preferência', { classe: 'primario pequeno', 'data-acao': 'salvar-fila' }, async () => {
+        try {
+          await mudar('PUT', `${ROTA}/fila`, {
+            ...conf,
+            aviso_troca_versao: conf.troca_automatica && fila.troca_automatica ? this.versaoAviso('troca_automatica') : undefined,
+            itens: itens.map((i) => ({ conta_id: i.conta_id, entra: i.entra, cobranca_confirmada: i.entra && porId.get(i.conta_id).tipo === 'chave_api' ? true : undefined })),
+            etag_base: txt(fila.etag),
+          });
+          avisar('Preferência salva.');
+          this.recarregar();
+        } catch (e) { avisar(textoErroAg(e), true); }
+      })),
+    );
   }
 
   // ---------- Consumo ----------

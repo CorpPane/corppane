@@ -257,6 +257,12 @@ pub struct PedidoChatComputador {
     pub params: Value,
 }
 
+/// Ações do `usar` que mexem na página (clique, digitação, tecla): não se repetem depois de
+/// religar o navegador, porque a religada abre a URL inicial numa aba nova.
+fn acao_interage_com_pagina(acao: &str) -> bool {
+    matches!(acao, "clicar" | "digitar" | "tecla")
+}
+
 fn default_modo_chrome() -> ModoNavegador {
     ModoNavegador::Chrome
 }
@@ -1089,10 +1095,24 @@ impl ServicoComputadores {
                 .execute(&self.nucleo)
                 .await
                 .map_err(|e| Recusa::nova(500, format!("Falha ao registrar ajuda do site: {e}")))?;
+                // A pessoa entra pela tela do Navegador interno, no perfil deste site (o mesmo
+                // perfil do daemon que o agente usa). O rótulo é o que a tela mostra no seletor.
+                let rotulo = match site.nome.trim() {
+                    "" => site.slug.clone(),
+                    nome => nome.to_owned(),
+                };
                 return Ok(ResultadoExecutor {
                     ok: true,
                     detalhe: motivo,
-                    dados: json!({ "site_id": site.id, "slug": site.slug, "ajuda": true }),
+                    dados: json!({
+                        "site_id": site.id,
+                        "slug": site.slug,
+                        "ajuda": true,
+                        "como_a_pessoa_entra": format!(
+                            "No portal: aba nova (+) › Navegador interno › perfil \"Site {rotulo}\" › \
+                             Ligar e depois Assumir. Ela resolve na tela e avisa nesta conversa."
+                        ),
+                    }),
                 });
             }
 
@@ -1116,9 +1136,15 @@ impl ServicoComputadores {
                 .await
             {
                 Ok(r) => r,
-                Err(e) if req.modo == ModoNavegador::Chrome && e.status == 404 => {
+                Err(e)
+                    if req.modo == ModoNavegador::Chrome
+                        && e.status == 404
+                        && !acao_interage_com_pagina(&acao) =>
+                {
                     // Se o daemon reiniciou e perdeu o perfil em memória, religa de forma
                     // idempotente antes de repetir a ação (sem duplicar aba no caminho normal).
+                    // Clique, digitação e tecla não se repetem sozinhos: a religada abre a URL
+                    // inicial e a ação cairia numa página que o agente não leu.
                     self.ligar_site(email, site.id, ModoNavegador::Chrome, agora_ms)
                         .await?;
                     self.executor

@@ -1,19 +1,14 @@
 // Cliente HTTP de /api/v1/* e /api/orq/* (C-11..C-25, S-44, W-13, W-14, PS-C2).
 // O token Bearer opcional vive só nesta variável de módulo: nunca vai para
 // localStorage, sessionStorage, URL nem console (W-13, TW-16).
-
 let tokenEmMemoria = null;
 let aoNaoAutenticado = () => {};
 let aoErrApi = null;
 let aoVersao;
 export let versaoAtivos = '';
-// Cache em memória de ETag somente para GET /api/orq/estado (limpo ao deslogar ou em 401).
-const cacheEtagEstado = new Map();
-const MAX_CACHE_ETAG_ESTADO = 16;
 
 export function definirToken(t) {
   tokenEmMemoria = t ? String(t) : null;
-  if (!tokenEmMemoria) cacheEtagEstado.clear();
 }
 export function temToken() {
   return tokenEmMemoria !== null;
@@ -27,8 +22,6 @@ export function aoErroApi(fn) {
 export const aoVersaoAtivos = (fn) => ((aoVersao = fn) ? versaoAtivos && aoVersao(versaoAtivos) : (versaoAtivos = ''));
 export const ehErroImportModulo = (e) => /dynamically imported module|Importing a module script failed/i.test(e?.message || e);
 
-// : leitura (GET/HEAD) com falha passageira repete com recuo 1..30 s (jitter 20%), um recuo
-// só para todas; `aoReconectando` liga o aviso. Mutação não repete; 503 S-44 do servidor é erro.
 export const RECUO_MS = Object.freeze([1000, 2000, 4000, 8000, 16000, 30000]);
 const rec = {};
 let falhas = 0;
@@ -38,7 +31,7 @@ let aoRec = () => {};
 export function aoReconectando(fn) {
   aoRec = fn || (() => {});
 }
-/** Testes: troca recuo, jitter e prazo total (padrão 10 min). */
+
 export function definirReconexao({ recuoMs = RECUO_MS, jitter = 0.2, prazoMs = 6e5 } = {}) {
   Object.assign(rec, { recuoMs, jitter, prazoMs });
   falhas = proximaEm = 0;
@@ -62,7 +55,6 @@ export function cabecalhosAuth(extra = {}) {
   return c;
 }
 
-/** Chave de idempotência: 32 caracteres hex (dentro de [A-Za-z0-9._:-], 16..128). */
 export function novaChave() {
   const b = new Uint8Array(16);
   crypto.getRandomValues(b);
@@ -70,7 +62,6 @@ export function novaChave() {
 }
 export const RE_CHAVE = /^[A-Za-z0-9._:-]{16,128}$/;
 
-/** Erro de API no formato único S-44. */
 export class ErroApi extends Error {
   constructor(status, erro, rede = false) {
     super((erro && erro.mensagem) || 'Falha de comunicação com o servidor.');
@@ -85,7 +76,6 @@ export class ErroApi extends Error {
   }
 }
 
-/** Mensagem amigável por status (W-27), preferindo `erro.mensagem` do servidor. */
 export function mensagemAmigavel(e) {
   if (!(e instanceof ErroApi)) return 'Algo deu errado.';
   if (e.rede) return 'Sem conexão com o servidor. Confira a rede e tente de novo.';
@@ -107,10 +97,6 @@ export function ehIndisponivel(e) {
   return e instanceof ErroApi && (e.status === 404 || e.status === 501);
 }
 
-/**
- * Chamada JSON. `opcoes`: { metodo, corpo, chave (Idempotency-Key), sinal }.
- * Devolve { status, dados }. Lança ErroApi em erro HTTP/rede. GET/HEAD repete falha passageira.
- */
 export async function chamar(caminho, opcoes = {}) {
   if (!/^(GET|HEAD)$/i.test(opcoes.metodo || 'GET')) return chamarEscrita(caminho, opcoes);
   const inicio = Date.now();
@@ -141,7 +127,6 @@ export async function chamar(caminho, opcoes = {}) {
   }
 }
 
-// : escrita com chave que bateu no teto por minuto com espera de até 5 s repete uma vez, com a mesma chave
 async function chamarEscrita(caminho, opcoes) {
   try {
     return await chamarUmaVez(caminho, opcoes);
@@ -155,13 +140,10 @@ async function chamarEscrita(caminho, opcoes) {
 async function chamarUmaVez(caminho, opcoes) {
   const { metodo = 'GET', corpo, chave, sinal } = opcoes;
   const metodoNorm = String(metodo || 'GET').toUpperCase();
-  const cab = cabecalhosAuth({ Accept: 'application/json' });
+  const cab = cabecalhosAuth({ Accept: 'application/json', ...opcoes.cab });
   if (metodoNorm !== 'GET' && metodoNorm !== 'HEAD') cab['X-Nucleo-Acao'] = '1';
   if (corpo !== undefined) cab['Content-Type'] = 'application/json';
   if (chave) cab['Idempotency-Key'] = chave;
-  const usaEtagEstado = metodoNorm === 'GET' && typeof caminho === 'string' && caminho.startsWith('/api/orq/estado');
-  const emCache = usaEtagEstado ? cacheEtagEstado.get(caminho) : null;
-  if (emCache && emCache.etag) cab['If-None-Match'] = emCache.etag;
   let resp;
   try {
     resp = await fetch(caminho, {
@@ -178,9 +160,7 @@ async function chamarUmaVez(caminho, opcoes) {
   }
   const va = resp.headers.get('x-versao-ativos');
   if (va && (versaoAtivos = va)) aoVersao?.(va);
-  if (resp.status === 304 && emCache) {
-    return { status: 200, dados: emCache.dados };
-  }
+  if (resp.status === 304) return { status: 304 };
   let dados = null;
   const tipo = resp.headers.get('content-type') || '';
   if (tipo.includes('application/json')) {
@@ -191,7 +171,6 @@ async function chamarUmaVez(caminho, opcoes) {
     }
   }
   if (resp.status === 401) {
-    cacheEtagEstado.clear();
     const e = new ErroApi(401, dados && dados.erro);
     if (!/\/sessao-web\/(entrar|atual|dois-passos\/verificar)$/.test(caminho)) aoNaoAutenticado(e);
     throw e;
@@ -203,17 +182,7 @@ async function chamarUmaVez(caminho, opcoes) {
     if (aoErrApi) { try { aoErrApi({ caminho, metodo: metodoNorm, status: resp.status, erro: e }); } catch {} }
     throw e;
   }
-  if (usaEtagEstado && dados && typeof dados === 'object') {
-    const et = resp.headers.get('etag');
-    if (et) {
-      if (cacheEtagEstado.size >= MAX_CACHE_ETAG_ESTADO && !cacheEtagEstado.has(caminho)) {
-        const primeiro = cacheEtagEstado.keys().next().value;
-        if (primeiro !== undefined) cacheEtagEstado.delete(primeiro);
-      }
-      cacheEtagEstado.set(caminho, { etag: et, dados });
-    }
-  }
-  return { status: resp.status, dados: dados || {} };
+  return { status: resp.status, dados: dados || {}, etag: resp.headers.get('etag') };
 }
 
 export class Intencao {
@@ -268,10 +237,17 @@ function qs(obj) {
   return s ? `?${s}` : '';
 }
 
+let orqD;
+async function lerOrq(url, sinal, inteiro) {
+  if (orqD) return orqD.lerEstado(url, sinal, inteiro);
+  const [r, m] = await Promise.all([chamar(url, { sinal }), import('./lazy/orq-delta.js').catch(() => null)]);
+  return (orqD = m) ? m.guardarPrimeira(url, r) : r;
+}
+
 const arqUrl = (area, rota, q) => `/api/v1/areas/${enc(area)}/arquivos/${rota}${q ? qs(q) : ''}`;
 
 export const api = {
-  // Sessão web & Áreas (/api/v1/*)
+
   atual: (sinal) => chamar('/api/v1/sessao-web/atual', { sinal }),
   entrar: (pessoa, senha) => chamar('/api/v1/sessao-web/entrar', { metodo: 'POST', corpo: { pessoa, senha } }),
   sair: () => chamar('/api/v1/sessao-web/sair', { metodo: 'POST', corpo: {} }),
@@ -282,10 +258,9 @@ export const api = {
   arquivarArea: (id) => chamar(`/api/v1/areas/${enc(id)}/arquivar`, { metodo: 'POST', corpo: {}, chave: novaChave() }),
   desarquivarArea: (id) => chamar(`/api/v1/areas/${enc(id)}/desarquivar`, { metodo: 'POST', corpo: {}, chave: novaChave() }),
 
-  // Nós, sessões & permissões (/api/v1/*)
   nos: (sinal) => chamar('/api/v1/nos', { sinal }),
   noEstado: (no, sinal) => chamar(`/api/v1/nos/${enc(no)}/estado`, { sinal }),
-  sondar: (no, agente) => chamar(`/api/v1/nos/${enc(no)}/sondar`, { metodo: 'POST', corpo: { agente }, chave: novaChave() }),
+  sondar: (no, agente, forcar) => chamar(`/api/v1/nos/${enc(no)}/sondar${forcar ? '?forcar=1' : ''}`, { metodo: 'POST', corpo: { agente }, chave: novaChave() }),
   autorizados: (no, autorizados) => chamar(`/api/v1/nos/${enc(no)}/autorizados`, { metodo: 'PUT', corpo: { autorizados }, chave: novaChave() }),
   revogar: (no) => chamar(`/api/v1/nos/${enc(no)}/revogar`, { metodo: 'POST', corpo: {}, chave: novaChave() }),
   gerarPareamento: (sinal) => chamar('/api/v1/nos/pareamento', { metodo: 'POST', corpo: {}, chave: novaChave(), sinal }),
@@ -300,7 +275,6 @@ export const api = {
   soltarFila: (s) => chamar(`/api/v1/sessoes/${enc(s)}/fila/soltar`, { metodo: 'POST', corpo: {}, chave: novaChave() }),
   permissoes: (area, sinal) => chamar(`/api/v1/permissoes${qs({ area })}`, { sinal }),
 
-  // Arquivos VPS & Apps
   arquivosArvore: (a, caminho = '', o = {}, s) => {
     const ehOpc = o && typeof o === 'object' && !('aborted' in o);
     const q = { caminho, profundidade: (ehOpc && o.profundidade) || 1 };
@@ -331,8 +305,7 @@ export const api = {
   apps: (area, sinal) => chamar(`/api/v1/apps${qs({ area })}`, { sinal }),
   appsFixados: (fixados) => chamar('/api/v1/apps/fixados', { metodo: 'PUT', corpo: { fixados }, chave: novaChave() }),
 
-  // Orquestração (/api/orq/*)
-  orqEstado: (area, aba = '', busca = '', sinal) => chamar(`/api/orq/estado${qs({ area, aba, busca })}`, { sinal }),
+  orqEstado: (area, aba, busca, sinal, inteiro) => lerOrq(`/api/orq/estado${qs({ area, aba, busca })}`, sinal, inteiro),
   orqDefinirArea: (area, sinal) => chamar('/api/orq/area', { metodo: 'POST', corpo: { area }, sinal }),
   orqCriarItem: (corpo) => chamar('/api/orq/itens', { metodo: 'POST', corpo, chave: novaChave() }),
   orqResponderDuvida: (id, corpo) => chamar(`/api/orq/duvidas/${enc(id)}/responder`, { metodo: 'POST', corpo, chave: novaChave() }),

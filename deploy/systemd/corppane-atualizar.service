@@ -10,12 +10,13 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+# `--saude-url` pode ser omitido (lê `endereco_api` do servico.toml) ou ajustado para a porta real.
+# Se o motor rodar na mesma máquina, acrescente `--servico-motor corppane-motor@prod` (ou `--motor-user`).
 ExecStart=/usr/bin/env bash /opt/corppane/src/scripts/atualizar-da-fonte.sh \
   --pedido /var/lib/corppane/prod/atualizar-pedido.json \
   --bin-dir /usr/local/bin \
   --dados /var/lib/corppane/prod \
-  --servico corppane-servico@prod \
-  --saude-url http://127.0.0.1:4190/saude
+  --servico corppane-servico@prod
 TimeoutStartSec=1800
 Nice=10
 IOSchedulingClass=best-effort

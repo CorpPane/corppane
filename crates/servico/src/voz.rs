@@ -501,7 +501,7 @@ fn catalogo_provedores_stt() -> Value {
 fn catalogo_provedores_tts() -> Value {
     json!([
         { "id": "navegador", "nome": "Voz do navegador", "precisa_chave": false, "modelo_padrao": "", "voz_padrao": "" },
-        { "id": "elevenlabs", "nome": "ElevenLabs", "precisa_chave": true, "modelo_padrao": "eleven_multilingual_v2", "voz_padrao": "EXAVITQu4vr4xnSDxMaL" },
+        { "id": "elevenlabs", "nome": "ElevenLabs (Flash PT-BR)", "precisa_chave": true, "modelo_padrao": "eleven_flash_v2_5", "voz_padrao": "EXAVITQu4vr4xnSDxMaL" },
         { "id": "openai", "nome": "OpenAI (TTS)", "precisa_chave": true, "modelo_padrao": "gpt-4o-mini-tts", "voz_padrao": "alloy" },
         { "id": "gemini", "nome": "Google Gemini (TTS)", "precisa_chave": true, "modelo_padrao": "gemini-2.5-flash-preview-tts", "voz_padrao": "Kore" },
     ])
@@ -2396,7 +2396,7 @@ async fn falar_via_provedor(
                 voz
             };
             let mod_id = if modelo.trim().is_empty() {
-                "eleven_multilingual_v2"
+                "eleven_flash_v2_5"
             } else {
                 modelo.trim()
             };

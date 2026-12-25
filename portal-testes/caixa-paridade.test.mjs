@@ -261,7 +261,6 @@ describe('Paridade Caixa · controles compartilhados e paleta @', () => {
       globalThis.fetch = async (url) => {
         const u = String(url);
         const mk = (obj) => ({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => obj });
-        if (u.startsWith('/api/v1/arquivos/citaveis')) return mk({ arquivos: [{ caminho: 'README.md' }] });
         if (u === '/api/v1/equipe/agentes') return mk({ agentes: [] });
         if (u === '/api/orq/equipe') return mk({ funcionarios: [{ id: 2, slug: 'front-ui', nome: 'Especialista Frontend', ativo: true }, { id: 3, slug: 'off', nome: 'Inativo', ativo: false }] });
         return mk({});

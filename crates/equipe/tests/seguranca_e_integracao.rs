@@ -2,8 +2,9 @@
 //! `empresa.ts:2667`), validação estrita (`usuario_seguro`, slugs, D29 `metodo` vs `decisao`),
 //! anti-traversal/symlink/DoS em arquivos de instruções, teto UTF-8 de instruções e atomicidade.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
@@ -11,14 +12,16 @@ use std::os::unix::fs::symlink;
 
 use nucleo_arquivos_eventos::escopo::{Escopo, ModoColisao};
 use nucleo_equipe::benchmarks::{
-    EntradaBenchmarkManual, EntradaRanking, EscalaKaggle, MAX_LINHAS_KAGGLE,
-    MAX_MODELOS_ARTIFICIAL_ANALYSIS, MAX_NOME_MODELO_AA_CHARS, MAX_NOME_MODELO_KAGGLE_CHARS,
-    OpcoesAgentes, PerfilBenchmark, ler_opcoes_agentes, ordenar_ranking_por_perfil,
-    parsear_artificial_analysis, parsear_kaggle_leaderboard, slugs_kaggle_unicos,
+    ContaDaPessoa, EntradaBenchmarkManual, EntradaRanking, EscalaKaggle, ItemReserva,
+    MAX_LINHAS_KAGGLE, MAX_MODELOS_ARTIFICIAL_ANALYSIS, MAX_NOME_MODELO_AA_CHARS,
+    MAX_NOME_MODELO_KAGGLE_CHARS, OpcoesAgentes, PerfilBenchmark, ler_opcoes_agentes,
+    ordenar_ranking_por_perfil, parsear_artificial_analysis, parsear_kaggle_leaderboard,
+    slugs_kaggle_unicos,
 };
 use nucleo_equipe::empresa::{
-    EntradaConfigEmpresa, EntradaFuncionario, EntradaPessoa, EntradaStartup, MAX_INSTRUCOES_CHARS,
-    PessoaEquipe, ServicoEquipe, carregar_instrucoes_arquivo,
+    EntradaAparencia, EntradaConfigEmpresa, EntradaFuncionario, EntradaModeloFuncionario,
+    EntradaPessoa, EntradaSetor, EntradaStartup, MAX_INSTRUCOES_CHARS, PessoaEquipe, ServicoEquipe,
+    carregar_instrucoes_arquivo,
 };
 use nucleo_equipe::memorias::{AvisoSinoMemoria, EntradaSalvarMemoria, FiltroBuscaMemoria};
 use nucleo_equipe::trocas::{
@@ -2161,6 +2164,586 @@ async fn migracao_claude_56_atualiza_bancos_legados_preserva_fixados_elo_e_e_ide
     assert!(!mig2.mudou);
     assert_eq!(mig2.benchmarks, 0);
 
+    conj.fechar().await;
+    Ok(())
+}
+
+/// Regressão #105750: `PATCH /api/v1/equipe/funcionarios/cyberseek` (`salvar_funcionario_na_versao`)
+/// e as demais escritas transacionais de `nucleo-equipe` (`salvar_setor`, `definir_modelo_funcionario`,
+/// `definir_reserva`, `ServicoMemorias::abrir/salvar`) devem abrir `BEGIN IMMEDIATE` sobre o pool WAL
+/// para evitar `SQLITE_BUSY_SNAPSHOT` (517) -> HTTP 500 sob rajada concorrente de escritas em `nucleo.db`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn salvar_funcionario_setor_modelo_reserva_concorrente_wal_sem_busy_snapshot() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(&tmp.path().join("bancos")).await?;
+    let svc = Arc::new(ServicoEquipe::novo(
+        conj.nucleo.pool.clone(),
+        conj.eventos.pool.clone(),
+        conj.busca.pool.clone(),
+        None,
+        None,
+        None,
+        tmp.path().to_path_buf(),
+    ));
+    let p = pessoa("tela");
+    let op = OpcoesAgentes::default();
+    let t0 = 1_800_500_000_000i64;
+
+    let startup = svc
+        .salvar_startup(
+            &p,
+            &EntradaStartup {
+                slug: "infra-wal".into(),
+                nome: "Infra WAL".into(),
+                ..EntradaStartup::default()
+            },
+            t0,
+        )
+        .await?;
+    let setor = svc
+        .salvar_setor(
+            &p,
+            &EntradaSetor {
+                startup_id: Some(Some(startup.id)),
+                slug: Some("seguranca".into()),
+                nome: Some("Segurança".into()),
+                ..EntradaSetor::default()
+            },
+            t0 + 1,
+        )
+        .await?;
+    let cyberseek = svc
+        .salvar_funcionario(
+            &p,
+            &EntradaFuncionario {
+                slug: Some("cyberseek".into()),
+                nome: Some("Cyberseek".into()),
+                cargo: Some("Segurança ofensiva".into()),
+                setor_id: Some(Some(setor.id)),
+                papel: Some("executor".into()),
+                especialidade: Some("sem_censura".into()),
+                modo_modelo: Some("fixo".into()),
+                harness: Some("deepseek".into()),
+                modelo: Some("lyber:cyberseek-1214".into()),
+                esforco: Some("high".into()),
+                aparencia: Some(Some(EntradaAparencia {
+                    cor: Some(Some("menta".into())),
+                    olhos: Some(Some("feliz".into())),
+                    acessorio: Some(Some("viseira".into())),
+                    ..EntradaAparencia::default()
+                })),
+                ..EntradaFuncionario::default()
+            },
+            &op,
+            t0 + 2,
+        )
+        .await?;
+    let auxiliar = svc
+        .salvar_funcionario(
+            &p,
+            &EntradaFuncionario {
+                slug: Some("aux-wal".into()),
+                nome: Some("Auxiliar WAL".into()),
+                setor_id: Some(Some(setor.id)),
+                ..EntradaFuncionario::default()
+            },
+            &op,
+            t0 + 3,
+        )
+        .await?;
+    let mem_salva = svc
+        .memorias()
+        .salvar(
+            &p.email,
+            &p.via,
+            &EntradaSalvarMemoria {
+                escopo: "global".into(),
+                escopo_id: String::new(),
+                tipo: "fato".into(),
+                titulo: "Wal concorrente".into(),
+                conteudo: "Usar BEGIN IMMEDIATE em transacoes de escrita".into(),
+                confianca: Some("aprendida".into()),
+                quote_humano: String::new(),
+            },
+            None,
+            t0 + 4,
+        )
+        .await?;
+
+    let parar = Arc::new(AtomicBool::new(false));
+    let mut escritores_fundo = Vec::new();
+    for worker in 0..2usize {
+        let pool = conj.nucleo.pool.clone();
+        let parar_w = Arc::clone(&parar);
+        escritores_fundo.push(tokio::spawn(async move {
+            let mut n = 0i64;
+            while !parar_w.load(Ordering::Relaxed) {
+                n += 1;
+                let chave = format!("wal_stress_{worker}");
+                sqlx::query(
+                    "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES (?, ?, ?) \
+                     ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor, atualizado_em = excluded.atualizado_em",
+                )
+                .bind(&chave)
+                .bind(n.to_string())
+                .bind(t0 + 100 + n)
+                .execute(&pool)
+                .await
+                .map_err(|e| format!("escritor fundo {worker} falhou na iter {n}: {e}"))?;
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, String>(n)
+        }));
+    }
+
+    let svc_func = Arc::clone(&svc);
+    let p_func = p.clone();
+    let op_func = op.clone();
+    let t_func = tokio::spawn(async move {
+        let mut versao = cyberseek.atualizado_em;
+        for i in 1..=30i64 {
+            let atualizado = svc_func
+                .salvar_funcionario_na_versao(
+                    &p_func,
+                    &EntradaFuncionario {
+                        id: Some(cyberseek.id),
+                        cargo: Some(format!("Segurança ofensiva rev {i}")),
+                        esforco: Some(if i % 2 == 0 { "high" } else { "medium" }.into()),
+                        ..EntradaFuncionario::default()
+                    },
+                    &op_func,
+                    t0 + 1_000 + i,
+                    Some(versao),
+                )
+                .await
+                .map_err(|e| format!("salvar_funcionario_na_versao falhou em i={i}: {e:?}"))?;
+            if atualizado.atualizado_em <= versao {
+                return Err(format!(
+                    "atualizado_em não avançou em i={i}: {} <= {versao}",
+                    atualizado.atualizado_em
+                ));
+            }
+            versao = atualizado.atualizado_em;
+        }
+        Ok::<_, String>(versao)
+    });
+
+    let svc_setor = Arc::clone(&svc);
+    let p_setor = p.clone();
+    let t_setor = tokio::spawn(async move {
+        for i in 1..=20i64 {
+            svc_setor
+                .salvar_setor(
+                    &p_setor,
+                    &EntradaSetor {
+                        id: Some(setor.id),
+                        descricao: Some(format!("Setor atualizado {i}")),
+                        ..EntradaSetor::default()
+                    },
+                    t0 + 2_000 + i,
+                )
+                .await
+                .map_err(|e| format!("salvar_setor falhou em i={i}: {e:?}"))?;
+        }
+        Ok::<_, String>(())
+    });
+
+    let svc_mod = Arc::clone(&svc);
+    let p_mod = p.clone();
+    let op_mod = op.clone();
+    let t_mod = tokio::spawn(async move {
+        let mut provedores = HashSet::new();
+        provedores.insert("claude".to_owned());
+        let conta = ContaDaPessoa {
+            opcoes: op_mod.clone(),
+            provedores,
+        };
+        for i in 1..=20i64 {
+            if i % 2 == 0 {
+                svc_mod
+                    .definir_modelo_funcionario(
+                        &p_mod,
+                        auxiliar.id,
+                        &EntradaModeloFuncionario {
+                            modo_modelo: "fixo".into(),
+                            harness: Some("claude".into()),
+                            modelo: Some("opus".into()),
+                            esforco: Some("high".into()),
+                        },
+                        &op_mod,
+                        t0 + 3_000 + i,
+                    )
+                    .await
+                    .map_err(|e| format!("definir_modelo_funcionario falhou em i={i}: {e:?}"))?;
+            } else {
+                svc_mod
+                    .definir_reserva(
+                        &p_mod,
+                        auxiliar.id,
+                        &[ItemReserva {
+                            agente: "claude".into(),
+                            modelo: "opus".into(),
+                            esforco: Some("high".into()),
+                        }],
+                        None,
+                        &conta,
+                        t0 + 3_000 + i,
+                    )
+                    .await
+                    .map_err(|e| format!("definir_reserva falhou em i={i}: {e:?}"))?;
+            }
+        }
+        Ok::<_, String>(())
+    });
+
+    let svc_mem = Arc::clone(&svc);
+    let t_mem = tokio::spawn(async move {
+        for i in 1..=20i64 {
+            svc_mem
+                .memorias()
+                .abrir(mem_salva.id)
+                .await
+                .map_err(|e| format!("memorias.abrir falhou em i={i}: {e:?}"))?;
+        }
+        Ok::<_, String>(())
+    });
+
+    let (r_func, r_setor, r_mod, r_mem) = tokio::join!(t_func, t_setor, t_mod, t_mem);
+    parar.store(true, Ordering::Relaxed);
+    for h in escritores_fundo {
+        let escritas = h.await??;
+        assert!(escritas > 0, "escritor de fundo precisa ter gravado no WAL");
+    }
+
+    let versao_final = r_func??;
+    r_setor??;
+    r_mod??;
+    r_mem??;
+
+    let cyberseek_pos = svc.ler_funcionario(cyberseek.id).await?;
+    assert_eq!(cyberseek_pos.cargo, "Segurança ofensiva rev 30");
+    assert_eq!(cyberseek_pos.atualizado_em, versao_final);
+
+    let mem_pos = svc.memorias().abrir(mem_salva.id).await?;
+    assert_eq!(mem_pos.usos, 21);
+
+    conj.fechar().await;
+    Ok(())
+}
+
+/// Slugs duplicados em startup, setor (mesma startup) e funcionário devem retornar `409 Conflict`
+/// tanto no `INSERT` quanto no `UPDATE`, nunca `500 Internal Server Error`.
+#[tokio::test]
+async fn slug_duplicado_retorna_409_conflito_em_startup_setor_e_funcionario() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(&tmp.path().join("bancos")).await?;
+    let svc = ServicoEquipe::novo(
+        conj.nucleo.pool.clone(),
+        conj.eventos.pool.clone(),
+        conj.busca.pool.clone(),
+        None,
+        None,
+        None,
+        tmp.path().to_path_buf(),
+    );
+    let p = pessoa("tela");
+    let op = OpcoesAgentes::default();
+    let t0 = 1_800_600_000_000i64;
+
+    // 1. Startups: INSERT e UPDATE duplicados -> 409
+    let st_a = svc
+        .salvar_startup(
+            &p,
+            &EntradaStartup {
+                slug: "alpha".into(),
+                nome: "Alpha".into(),
+                ..EntradaStartup::default()
+            },
+            t0,
+        )
+        .await?;
+    let st_b = svc
+        .salvar_startup(
+            &p,
+            &EntradaStartup {
+                slug: "beta".into(),
+                nome: "Beta".into(),
+                ..EntradaStartup::default()
+            },
+            t0 + 1,
+        )
+        .await?;
+    let err_st_ins = svc
+        .salvar_startup(
+            &p,
+            &EntradaStartup {
+                slug: "alpha".into(),
+                nome: "Alpha Dup".into(),
+                ..EntradaStartup::default()
+            },
+            t0 + 2,
+        )
+        .await
+        .err()
+        .ok_or("INSERT de startup duplicada deveria falhar")?;
+    assert_eq!(err_st_ins.status, 409);
+
+    let err_st_upd = svc
+        .salvar_startup(
+            &p,
+            &EntradaStartup {
+                id: Some(st_b.id),
+                slug: "alpha".into(),
+                nome: "Beta Renomeada".into(),
+                ..EntradaStartup::default()
+            },
+            t0 + 3,
+        )
+        .await
+        .err()
+        .ok_or("UPDATE de startup para slug existente deveria falhar")?;
+    assert_eq!(err_st_upd.status, 409);
+
+    // 2. Setores na mesma startup: INSERT e UPDATE duplicados -> 409
+    let _set_a = svc
+        .salvar_setor(
+            &p,
+            &EntradaSetor {
+                startup_id: Some(Some(st_a.id)),
+                slug: Some("engenharia".into()),
+                nome: Some("Engenharia".into()),
+                ..EntradaSetor::default()
+            },
+            t0 + 4,
+        )
+        .await?;
+    let set_b = svc
+        .salvar_setor(
+            &p,
+            &EntradaSetor {
+                startup_id: Some(Some(st_a.id)),
+                slug: Some("produto".into()),
+                nome: Some("Produto".into()),
+                ..EntradaSetor::default()
+            },
+            t0 + 5,
+        )
+        .await?;
+    let err_set_ins = svc
+        .salvar_setor(
+            &p,
+            &EntradaSetor {
+                startup_id: Some(Some(st_a.id)),
+                slug: Some("engenharia".into()),
+                nome: Some("Engenharia Dup".into()),
+                ..EntradaSetor::default()
+            },
+            t0 + 6,
+        )
+        .await
+        .err()
+        .ok_or("INSERT de setor duplicado deveria falhar")?;
+    assert_eq!(err_set_ins.status, 409);
+
+    let err_set_upd = svc
+        .salvar_setor(
+            &p,
+            &EntradaSetor {
+                id: Some(set_b.id),
+                slug: Some("engenharia".into()),
+                ..EntradaSetor::default()
+            },
+            t0 + 7,
+        )
+        .await
+        .err()
+        .ok_or("UPDATE de setor para slug existente deveria falhar")?;
+    assert_eq!(err_set_upd.status, 409);
+
+    // 3. Funcionários: INSERT e UPDATE duplicados -> 409
+    let _f_a = svc
+        .salvar_funcionario(
+            &p,
+            &EntradaFuncionario {
+                slug: Some("cyberseek".into()),
+                nome: Some("Cyberseek".into()),
+                ..EntradaFuncionario::default()
+            },
+            &op,
+            t0 + 8,
+        )
+        .await?;
+    let f_b = svc
+        .salvar_funcionario(
+            &p,
+            &EntradaFuncionario {
+                slug: Some("outro-dev".into()),
+                nome: Some("Outro Dev".into()),
+                ..EntradaFuncionario::default()
+            },
+            &op,
+            t0 + 9,
+        )
+        .await?;
+    let err_f_ins = svc
+        .salvar_funcionario(
+            &p,
+            &EntradaFuncionario {
+                slug: Some("cyberseek".into()),
+                nome: Some("Cyberseek Dup".into()),
+                ..EntradaFuncionario::default()
+            },
+            &op,
+            t0 + 10,
+        )
+        .await
+        .err()
+        .ok_or("INSERT de funcionário duplicado deveria falhar")?;
+    assert_eq!(err_f_ins.status, 409);
+
+    let err_f_upd = svc
+        .salvar_funcionario_na_versao(
+            &p,
+            &EntradaFuncionario {
+                id: Some(f_b.id),
+                slug: Some("cyberseek".into()),
+                ..EntradaFuncionario::default()
+            },
+            &op,
+            t0 + 11,
+            Some(f_b.atualizado_em),
+        )
+        .await
+        .err()
+        .ok_or("UPDATE de funcionário para slug existente deveria falhar")?;
+    assert_eq!(err_f_upd.status, 409);
+
+    // Funcionário B permanece intacto após rollback da violação de unicidade
+    let f_b_pos = svc.ler_funcionario(f_b.id).await?;
+    assert_eq!(f_b_pos.slug, "outro-dev");
+
+    conj.fechar().await;
+    Ok(())
+}
+
+/// Erro de domínio no meio de `tx_imediata!` reverte todas as escritas parciais (atomicidade)
+/// e devolve a conexão limpa ao pool sem vazar transação aberta.
+#[tokio::test]
+async fn tx_imediata_rollback_limpo_nao_vaza_transacao_no_pool() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(&tmp.path().join("bancos")).await?;
+    let svc = ServicoEquipe::novo(
+        conj.nucleo.pool.clone(),
+        conj.eventos.pool.clone(),
+        conj.busca.pool.clone(),
+        None,
+        None,
+        None,
+        tmp.path().to_path_buf(),
+    );
+    let p = pessoa("tela");
+    let op = ler_opcoes_agentes(Some(
+        r#"{"agentes":{"claude":{"modelos":[{"valor":"opus","nome":"Opus"}],"esforcos":[{"valor":"high","nome":"High"}]}}}"#,
+    ));
+    let mut provedores = HashSet::new();
+    provedores.insert("claude".to_owned());
+    let conta = ContaDaPessoa {
+        opcoes: op.clone(),
+        provedores,
+    };
+    let t0 = 1_800_700_000_000i64;
+
+    let f = svc
+        .salvar_funcionario(
+            &p,
+            &EntradaFuncionario {
+                slug: Some("rollback-dev".into()),
+                nome: Some("Rollback Dev".into()),
+                ..EntradaFuncionario::default()
+            },
+            &op,
+            t0,
+        )
+        .await?;
+    svc.definir_reserva(
+        &p,
+        f.id,
+        &[ItemReserva {
+            agente: "claude".into(),
+            modelo: "opus".into(),
+            esforco: Some("high".into()),
+        }],
+        None,
+        &conta,
+        t0 + 1,
+    )
+    .await?;
+
+    // Recusa 400 dentro de `tx_imediata!` em `definir_modelo_funcionario` deve reverter
+    // limpa a transação e preservar `funcionarios_reserva` intacta.
+    let err = svc
+        .definir_modelo_funcionario(
+            &p,
+            f.id,
+            &EntradaModeloFuncionario {
+                modo_modelo: "fixo".into(),
+                harness: Some("claude".into()),
+                modelo: Some("modelo-inexistente".into()),
+                esforco: Some("high".into()),
+            },
+            &op,
+            t0 + 2,
+        )
+        .await
+        .err()
+        .ok_or("modelo fora das opções da conta deveria falhar com 400")?;
+    assert_eq!(err.status, 400);
+
+    let reserva_pos = svc.ler_reserva(f.id).await?;
+    assert_eq!(
+        reserva_pos.lista.len(),
+        1,
+        "rollback deve preservar funcionarios_reserva após recusa 400"
+    );
+    assert_eq!(reserva_pos.lista[0].modelo, "opus");
+
+    // Versão divergente (409) e entrada inválida (400) repetidas não podem vazar transação no pool
+    let mut versao = svc.ler_funcionario(f.id).await?.atualizado_em;
+    for i in 1..=20i64 {
+        let err_v = svc
+            .salvar_funcionario_na_versao(
+                &p,
+                &EntradaFuncionario {
+                    id: Some(f.id),
+                    nome: Some("Não deve gravar".into()),
+                    ..EntradaFuncionario::default()
+                },
+                &op,
+                t0 + 10 + i,
+                Some(versao - 1),
+            )
+            .await
+            .err()
+            .ok_or("versao_base divergente deveria retornar 409")?;
+        assert_eq!(err_v.status, 409);
+
+        let ok_f = svc
+            .salvar_funcionario_na_versao(
+                &p,
+                &EntradaFuncionario {
+                    id: Some(f.id),
+                    cargo: Some(format!("Rev {i}")),
+                    ..EntradaFuncionario::default()
+                },
+                &op,
+                t0 + 100 + i,
+                Some(versao),
+            )
+            .await?;
+        versao = ok_f.atualizado_em;
+    }
+
+    assert_eq!(svc.ler_funcionario(f.id).await?.cargo, "Rev 20");
     conj.fechar().await;
     Ok(())
 }

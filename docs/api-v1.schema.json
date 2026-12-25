@@ -12755,6 +12755,215 @@
         }
       }
     },
+    "/api/v1/config/agentes/contas/{conta_id}/redefinicao-limite": {
+      "post": {
+        "summary": "Verifica, aplica via Chrome, confirma manualmente ou registra redefinição gratuita de limite (banked reset) da conta",
+        "parameters": [
+          {
+            "name": "conta_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Identificador da conta"
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "acao": {
+                    "type": "string",
+                    "enum": [
+                      "verificar",
+                      "aplicar",
+                      "confirmar_manual",
+                      "registrar_disponivel"
+                    ]
+                  },
+                  "sessao_chrome": {
+                    "type": "string",
+                    "maxLength": 64
+                  },
+                  "quantidade": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 20
+                  },
+                  "expira_em": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "forcar_conta_sem_email": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "acao"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Resultado da verificação, aplicação ou registro da redefinição de limite",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "acao": {
+                      "type": "string"
+                    },
+                    "conta_id": {
+                      "type": "string"
+                    },
+                    "provedor": {
+                      "type": "string"
+                    },
+                    "aplicada": {
+                      "type": "boolean"
+                    },
+                    "estado": {
+                      "type": "string"
+                    },
+                    "detalhe": {
+                      "type": "string"
+                    },
+                    "url_uso": {
+                      "type": "string"
+                    },
+                    "redefinicao": {
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "acao",
+                    "conta_id",
+                    "provedor",
+                    "aplicada",
+                    "estado",
+                    "detalhe",
+                    "redefinicao"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Pedido inválido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Não autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Conta não encontrada",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflito de idempotência",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Corpo acima do limite permitido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Conta não elegível ou provedor sem suporte a redefinição gratuita",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Taxa excedida",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Serviço indisponível",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/config/agentes/contas/{conta_id}/verificacao": {
       "post": {
         "summary": "C10-29/C10-30.19/EP12-04: consulta síncrona sob demanda da URL de verificação (Cache-Control: no-store, zero persistência)",
@@ -14281,6 +14490,18 @@
                       "ordem_fila",
                       "equilibrado"
                     ]
+                  },
+                  "redefinicao_modo": {
+                    "type": "string",
+                    "enum": [
+                      "desligado",
+                      "alerta",
+                      "chrome_automatico"
+                    ]
+                  },
+                  "redefinicao_chrome_sessao": {
+                    "type": "string",
+                    "maxLength": 64
                   },
                   "aviso_troca_versao": {
                     "type": "string"

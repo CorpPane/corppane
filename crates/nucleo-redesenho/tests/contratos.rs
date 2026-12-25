@@ -861,6 +861,146 @@ impl PortaExecutorNavegador for MockExecutorNav {
     }
 }
 
+/// Executor que responde 404 (perfil perdido) a toda ação e conta as religadas.
+#[derive(Default)]
+struct MockExecutorNavPerfilPerdido {
+    inicios: Mutex<usize>,
+    acoes: Mutex<Vec<String>>,
+}
+
+impl PortaExecutorNavegador for MockExecutorNavPerfilPerdido {
+    fn iniciar<'a>(
+        &'a self,
+        _alvo: AlvoNavegador,
+        _modo: ModoNavegador,
+        _url_inicial: Option<String>,
+    ) -> FutComp<'a, Result<ResultadoExecutor, Recusa>> {
+        Box::pin(async move {
+            if let Ok(mut g) = self.inicios.lock() {
+                *g += 1;
+            }
+            Ok(ResultadoExecutor {
+                ok: true,
+                detalhe: "ligado".to_string(),
+                dados: json!({}),
+            })
+        })
+    }
+
+    fn parar<'a>(
+        &'a self,
+        _alvo: AlvoNavegador,
+        _modo: ModoNavegador,
+    ) -> FutComp<'a, Result<(), Recusa>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn executar_acao<'a>(
+        &'a self,
+        _alvo: AlvoNavegador,
+        _modo: ModoNavegador,
+        acao: String,
+        _params: Value,
+    ) -> FutComp<'a, Result<ResultadoExecutor, Recusa>> {
+        Box::pin(async move {
+            if let Ok(mut g) = self.acoes.lock() {
+                g.push(acao);
+            }
+            Err(Recusa::nova(404, "Perfil de navegador não encontrado."))
+        })
+    }
+
+    fn ler_clip<'a>(&'a self, _alvo: AlvoNavegador) -> FutComp<'a, Result<String, Recusa>> {
+        Box::pin(async { Ok(String::new()) })
+    }
+
+    fn aplicar_cookies<'a>(
+        &'a self,
+        _alvo: AlvoNavegador,
+        cookies: Vec<CookieSanitizado>,
+        _storage: Vec<StorageOrigemSanitizado>,
+    ) -> FutComp<'a, Result<usize, Recusa>> {
+        Box::pin(async move { Ok(cookies.len()) })
+    }
+}
+
+/// Clique, digitação e tecla não se repetem depois de religar o site (a religada abre a URL
+/// inicial numa aba nova, e a ação cairia numa página que o agente não leu); leitura e navegação
+/// seguem religando e repetindo uma vez.
+#[tokio::test]
+async fn computadores_chat_nao_repete_clique_depois_de_religar_site()
+-> Result<(), Box<dyn std::error::Error>> {
+    let amb = criar_ambiente().await?;
+    let exec = Arc::new(MockExecutorNavPerfilPerdido::default());
+    let svc = ServicoComputadores::novo(
+        amb.nucleo(),
+        amb.eventos(),
+        exec.clone(),
+        ConfigComputadores::nova(Some(2), Some(10)),
+    );
+    let tela = SessaoChamadorComp::tela_com_login("leo@x.com");
+    let agora = 1_760_000_000_000i64;
+    let site = svc
+        .criar_site(
+            &tela,
+            PedidoCriarSite {
+                nome: "Kiwify".to_string(),
+                url_inicial: "https://exemplo.invalid/".to_string(),
+                dominios: vec![],
+                descricao: String::new(),
+                importar_cookies: false,
+                cookies: vec![],
+                storage: vec![],
+            },
+            agora,
+        )
+        .await?;
+    svc.ligar_site("leo@x.com", site.id, ModoNavegador::Chrome, agora + 10)
+        .await?;
+    let inicios = |e: &MockExecutorNavPerfilPerdido| e.inicios.lock().map(|g| *g).unwrap_or(0);
+    assert_eq!(inicios(&exec), 1);
+
+    let conv: i64 = sqlx::query(
+        "INSERT INTO conversas (email, agente, titulo, estado, orquestrada, funcionario_id, criado_em, atualizado_em) \
+         VALUES ('leo@x.com', 'claude', 'Pesquisa', 'ativa', 1, NULL, ?1, ?1) RETURNING id",
+    )
+    .bind(agora)
+    .fetch_one(&amb.nucleo())
+    .await?
+    .try_get("id")?;
+    let pedido = |acao: &str| PedidoChatComputador {
+        conversa_id: conv,
+        acao: acao.to_string(),
+        modo: ModoNavegador::Chrome,
+        site_slug: Some(site.slug.clone()),
+        motivo_ajuda: None,
+        params: json!({}),
+    };
+
+    for acao in ["clicar", "digitar", "tecla", "CLICAR"] {
+        let err = svc
+            .executar_pelo_chat("leo@x.com", pedido(acao), agora + 20)
+            .await
+            .err();
+        assert_eq!(err.map(|e| e.status), Some(404), "{acao}");
+        assert_eq!(inicios(&exec), 1, "{acao} não pode religar o site");
+    }
+    let tentadas = exec.acoes.lock().map(|g| g.clone()).unwrap_or_default();
+    assert_eq!(tentadas, vec!["clicar", "digitar", "tecla", "clicar"]);
+
+    for (n, acao) in ["ler", "listar_abas"].into_iter().enumerate() {
+        let err = svc
+            .executar_pelo_chat("leo@x.com", pedido(acao), agora + 30)
+            .await
+            .err();
+        assert_eq!(err.map(|e| e.status), Some(404), "{acao}");
+        assert_eq!(inicios(&exec), 2 + n, "{acao} religa e repete uma vez");
+    }
+    let tentadas = exec.acoes.lock().map(|g| g.clone()).unwrap_or_default();
+    assert_eq!(&tentadas[4..], ["ler", "ler", "listar_abas", "listar_abas"]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn computadores_cota_compartilhada_extensao_chrome_apagar_e_chat()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -1006,19 +1146,26 @@ async fn computadores_cota_compartilhada_extensao_chrome_apagar_e_chat()
     assert_eq!(err_sem_func.as_ref().map(|e| e.status), Some(400));
 
     // Ajuda no site aparece no resumo separado.
-    svc.executar_pelo_chat(
-        "leo@x.com",
-        PedidoChatComputador {
-            conversa_id: conv_geral,
-            acao: "ajuda".to_string(),
-            modo: ModoNavegador::Chrome,
-            site_slug: Some(site1.slug.clone()),
-            motivo_ajuda: Some("Resolver 2FA".to_string()),
-            params: json!({}),
-        },
-        agora + 330,
-    )
-    .await?;
+    let r_ajuda = svc
+        .executar_pelo_chat(
+            "leo@x.com",
+            PedidoChatComputador {
+                conversa_id: conv_geral,
+                acao: "ajuda".to_string(),
+                modo: ModoNavegador::Chrome,
+                site_slug: Some(site1.slug.clone()),
+                motivo_ajuda: Some("Resolver 2FA".to_string()),
+                params: json!({}),
+            },
+            agora + 330,
+        )
+        .await?;
+    // O agente recebe o caminho da pessoa: a tela do Navegador interno no perfil do site.
+    let como = r_ajuda.dados["como_a_pessoa_entra"].as_str().unwrap_or("");
+    assert!(
+        como.contains("Navegador interno") && como.contains(&format!("\"Site {}\"", site1.nome)),
+        "{como}"
+    );
 
     let res = svc.resumo("leo@x.com").await?;
     assert_eq!(res.ligados, 1);

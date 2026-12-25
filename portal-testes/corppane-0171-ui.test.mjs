@@ -676,10 +676,16 @@ describe('7. P2 leve (#1) · Narrador Web Speech (fatiamento, voz pt-BR local, z
 
       const voz = narrMod.escolherVozPtBr([
         { lang: 'en-US', localService: true, name: 'EN' },
+        { lang: 'pt-BR', localService: true, name: 'Microsoft Maria Desktop' },
         { lang: 'pt-BR', localService: false, name: 'Google PT-BR Cloud' },
         { lang: 'pt-BR', localService: true, name: 'Luciana Local' },
       ]);
-      assert.equal(voz.name, 'Luciana Local');
+      assert.equal(voz.name, 'Google PT-BR Cloud');
+      const vozFallback = narrMod.escolherVozPtBr([
+        { lang: 'pt-BR', localService: false, name: 'Desconhecida Remota' },
+        { lang: 'pt-BR', localService: true, name: 'Voz Local' },
+      ]);
+      assert.equal(vozFallback.name, 'Voz Local');
     } finally {
       des();
     }

@@ -70,8 +70,11 @@ const RE_BLOQUEIO_PAGAMENTO = new RegExp(
 const RE_CABECALHO_DM_SOCIAL =
   /(?:mensagens\s+do\s+instagram|instagram\s+messages|enviar\s+(?:esta\s+|uma\s+)?mensagem\s+no\s+(?:instagram|whatsapp|telegram)|send\s+(?:this\s+|a\s+)?(?:dm|message)\s+(?:on|via|in)\s+(?:instagram|whatsapp|telegram))/i;
 
+const RE_PII_SENSIVEL =
+  /(?:\b\d{3}\.\d{3}\.\d{3}-\d{2}\b|\bcpf\s*[:#-]?\s*\d{11}\b|-----BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY-----|\bsk_(?:live|test)_[a-z0-9]{16,}\b|\bsk-ant-[a-z0-9_-]{16,}\b|\bgh[pousr]_[a-zA-Z0-9]{20,}\b|\bAIza[0-9A-Za-z_-]{30,}\b)/i;
+
 const RE_ACAO_ESCRITA =
-  /\b(?:delete|remove|send|post|publish|submit|create|update|edit|write|save|deploy|merge|push|install|exec|execute|run|shell|bash|grant|invite|share|upload|modify|revoke|excluir|apagar|remover|enviar|publicar|postar|editar|alterar|criar|atualizar|gravar|salvar|convidar|compartilhar|conceder|revogar|executar|rodar)\b/i;
+  /\b(?:delete|remove|unsend|cancel|send|post|publish|submit|create|update|edit|write|save|deploy|merge|push|install|exec|execute|run|shell|bash|grant|invite|share|upload|modify|revoke|reply|comment|forward|archive|mute|block|follow|unfollow|like|react|excluir|apagar|remover|cancelar|desfazer|anular|recolher|enviar|envio|publicar|postar|editar|alterar|criar|atualizar|gravar|salvar|convidar|compartilhar|conceder|revogar|executar|rodar|carregar|anexar|responder|comentar|encaminhar|arquivar|silenciar|bloquear|seguir|curtir|reagir)\b/i;
 
 const RE_ACAO_LEITURA =
   /\b(?:read|list|get|view|search|inspect|check|query|find|fetch|show|ler|listar|ver|buscar|consultar|inspecionar|verificar|pesquisar|resumir)\b/i;
@@ -108,15 +111,38 @@ export function normalizarPoliticaAprovacaoMuse(cru) {
   return POLITICAS_APROVACAO_MUSE.includes(cru) ? cru : 'perguntar';
 }
 
+/** Verifica se o texto contém PII sensível (CPF, chave/token) ou termo explicitamente bloqueado. */
+export function contemPiiSensivelMuse(textoCru, termosBloqueados = []) {
+  const texto = normalizarTextoClassificacaoMuse(textoCru);
+  if (!texto) return false;
+  if (RE_PII_SENSIVEL.test(texto)) return true;
+  if (Array.isArray(termosBloqueados) && termosBloqueados.length > 0) {
+    const lower = texto.toLowerCase();
+    const digitos = texto.replace(/\D+/g, '');
+    for (const termoCru of termosBloqueados) {
+      const termo = normalizarTextoClassificacaoMuse(termoCru).toLowerCase();
+      if (termo.length < 4) continue;
+      if (lower.includes(termo)) return true;
+      const termoDigitos = termo.replace(/\D+/g, '');
+      if (termoDigitos.length >= 8 && digitos.includes(termoDigitos)) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Classifica o texto de um cartão de aprovação da Meta Muse AI (fail-closed `'escrita'` por padrão):
- * - `bloqueado_pagamento`: compra/pagamento/assinatura/upgrade/PIX/cobrança/exclusão de conta (sempre bloqueado);
- * - `escrita`: ações de mutação, envio, publicação, execução ou sem verbo de leitura explícito;
- * - `leitura`: exclusivamente allowlist de verbos de leitura sem termos de escrita ou pagamento.
+ * - `bloqueado_pii`: CPF, chave privada/token de API ou termo sensível bloqueado (barrado inclusive em acesso total);
+ * - `bloqueado_pagamento`: compra/pagamento/assinatura/upgrade/PIX/cobrança/exclusão de conta;
+ * - `escrita`: ações de mutação, envio, cancelamento de envio (unsend), upload, publicação, execução ou sem verbo de leitura explícito;
+ * - `leitura`: exclusivamente allowlist de verbos de leitura sem termos de escrita, pagamento ou PII.
  */
 export function classificarCartaoAprovacaoMuse(textoCru, opts = {}) {
   const texto = normalizarTextoClassificacaoMuse(textoCru);
   const cabecalho = normalizarTextoClassificacaoMuse(opts?.cabecalho || '');
+  if (contemPiiSensivelMuse(texto, opts?.termosBloqueados)) {
+    return 'bloqueado_pii';
+  }
   if (RE_BLOQUEIO_PAGAMENTO.test(texto)) {
     const cabecalhoSocial = cabecalho || texto.slice(0, 140);
     const ehDmSocialSemFinanceiroDuro =
@@ -136,6 +162,14 @@ export function classificarCartaoAprovacaoMuse(textoCru, opts = {}) {
 /** Decide se um cartão classificado pode prosseguir direto, pede aprovação humana ou é bloqueado. */
 export function decidirAprovacaoMuse(classificacao, politicaCru) {
   const politica = normalizarPoliticaAprovacaoMuse(politicaCru);
+  if (classificacao === 'bloqueado_pii') {
+    return {
+      permitido: false,
+      requerHumano: false,
+      motivo:
+        'Cartão contém dado sensível/PII ou segredo (CPF, token/chave privada ou termo bloqueado) e é barrado mesmo em acesso total. Use a ação ajuda para revisão humana.',
+    };
+  }
   if (politica === 'tudo') {
     return {
       permitido: true,
@@ -1625,13 +1659,64 @@ export function fnMuseListarConversas() {
 }
 
 /** Abre uma conversa da barra lateral por UUID (`data-muse-thread-id`) ou título (`world: 'ISOLATED'`). */
-export function fnMuseAbrirConversa(conversaId, tituloAlvo) {
+export async function fnMuseAbrirConversa(conversaId, tituloAlvo) {
   window.dispatchEvent(new CustomEvent('corppane-muse:carimbar'));
+  const norm = (s) =>
+    String(s || '')
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f\u200B-\u200D\uFEFF]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
   const idBusca = String(conversaId || '').trim().toLowerCase();
-  const titBusca = String(tituloAlvo || '').trim().toLowerCase();
+  const titBusca = norm(tituloAlvo);
   if (!idBusca && !titBusca) {
     return { ok: false, erro: 'Informe conversa_id ou titulo para abrir uma conversa na Muse AI.' };
   }
+
+  const lerAtiva = () => {
+    const rowsAtuais = Array.from(document.querySelectorAll('[data-testid="hatch-thread-row"]'));
+    const ativaRow = rowsAtuais.find((r) => {
+      const cls = String(r.className || '');
+      return (
+        /(?:^|\s)bg-fill-secondary-elevated(?:\/|\s|$)/.test(cls) ||
+        r.getAttribute('aria-current') === 'page' ||
+        r.getAttribute('aria-selected') === 'true' ||
+        r.getAttribute('data-active') === 'true' ||
+        Boolean(r.querySelector('[aria-current="page"], [aria-selected="true"]'))
+      );
+    });
+    if (!ativaRow) return { id: '', titulo: '' };
+    const span = ativaRow.querySelector('span[title]');
+    return {
+      id: String(ativaRow.dataset.museThreadId || '').trim(),
+      titulo: String(span?.getAttribute('title') || span?.textContent || ativaRow.textContent || '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    };
+  };
+
+  const dispararCliqueSeguro = (el) => {
+    if (!el) return;
+    const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+    const opts = {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+      buttons: 1,
+      ...(rect ? { clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 } : {}),
+    };
+    if (typeof PointerEvent === 'function') {
+      el.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerType: 'mouse' }));
+    }
+    el.dispatchEvent(new MouseEvent('mousedown', opts));
+    if (typeof PointerEvent === 'function') {
+      el.dispatchEvent(new PointerEvent('pointerup', { ...opts, pointerType: 'mouse' }));
+    }
+    el.dispatchEvent(new MouseEvent('mouseup', opts));
+    if (typeof el.click === 'function') el.click();
+    else el.dispatchEvent(new MouseEvent('click', opts));
+  };
 
   const rows = Array.from(document.querySelectorAll('[data-testid="hatch-thread-row"]'));
   let alvo = null;
@@ -1642,17 +1727,17 @@ export function fnMuseAbrirConversa(conversaId, tituloAlvo) {
     const tit = String(spanTit?.getAttribute('title') || spanTit?.textContent || row.textContent || '')
       .replace(/\s+/g, ' ')
       .trim();
-    const titLower = tit.toLowerCase();
+    const titNorm = norm(tit);
 
     if (idBusca && id && id === idBusca) {
       alvo = { row, id: row.dataset.museThreadId || '', titulo: tit };
       break;
     }
-    if (titBusca && titLower === titBusca) {
+    if (titBusca && titNorm === titBusca) {
       alvo = { row, id: row.dataset.museThreadId || '', titulo: tit };
       break;
     }
-    if (!parcial && titBusca && titLower.includes(titBusca)) {
+    if (!parcial && titBusca && titNorm.includes(titBusca)) {
       parcial = { row, id: row.dataset.museThreadId || '', titulo: tit };
     }
   }
@@ -1664,14 +1749,37 @@ export function fnMuseAbrirConversa(conversaId, tituloAlvo) {
   if (typeof escolhido.row.scrollIntoView === 'function') {
     escolhido.row.scrollIntoView({ block: 'center', behavior: 'instant' });
   }
-  const clicavel = escolhido.row.querySelector('a, button') || escolhido.row;
-  if (typeof clicavel.click === 'function') clicavel.click();
-  else clicavel.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  const urlAntes = String(location.href || '');
+  // Nunca clicar em botões auxiliares internos da linha (menu "...", atribuir pasta etc.):
+  // priorizar link real <a href>, depois o span[title] da conversa, ou a própria linha.
+  const linkReal = escolhido.row.querySelector('a[href]');
+  const spanTitulo = escolhido.row.querySelector('span[title]');
+  const clicavel = linkReal || spanTitulo || escolhido.row;
+  dispararCliqueSeguro(clicavel);
+
+  const checarTroca = () => {
+    const ativa = lerAtiva();
+    const mesmoId = Boolean(escolhido.id && ativa.id && ativa.id.toLowerCase() === escolhido.id.toLowerCase());
+    const mesmoTit = Boolean(escolhido.titulo && ativa.titulo && norm(ativa.titulo) === norm(escolhido.titulo));
+    const urlMudou = String(location.href || '') !== urlAntes;
+    return { ativa, trocou: mesmoId || mesmoTit || urlMudou };
+  };
+
+  let estadoTroca = checarTroca();
+  for (let i = 0; i < 6 && !estadoTroca.trocou; i += 1) {
+    if (i === 3 && clicavel !== escolhido.row) {
+      dispararCliqueSeguro(escolhido.row);
+    }
+    await new Promise((r) => setTimeout(r, 55));
+    estadoTroca = checarTroca();
+  }
 
   return {
     ok: true,
     id: escolhido.id,
     titulo: escolhido.titulo.slice(0, 200),
+    trocou: estadoTroca.trocou,
+    conversa_ativa_titulo: estadoTroca.ativa.titulo.slice(0, 200),
   };
 }
 
@@ -1679,9 +1787,14 @@ export function fnMuseAbrirConversa(conversaId, tituloAlvo) {
 export function fnMuseNovaConversa() {
   const btn =
     document.querySelector('[data-testid="hatch-chat-compose"]') ||
-    document.querySelector('button[aria-label*="New chat" i], button[aria-label*="Nova conversa" i]');
+    document.querySelector(
+      'button[aria-label*="New chat" i], button[aria-label*="Nova conversa" i], button[aria-label*="Conversa paralela" i], button[aria-label*="Parallel" i], button[aria-label*="Side chat" i]',
+    );
   if (!btn) {
     return { ok: false, erro: 'Botão de nova conversa não encontrado na Meta Muse AI.' };
+  }
+  if (typeof btn.scrollIntoView === 'function') {
+    btn.scrollIntoView({ block: 'center', behavior: 'instant' });
   }
   if (typeof btn.click === 'function') btn.click();
   else btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
@@ -2102,14 +2215,26 @@ export async function fnMuseClicarAprovacao(indiceAlvo, modoAcao, textoEsperado,
       .replace(/\s+/g, ' ')
       .trim();
     if (norm.length < 3) return false;
+    const rePii =
+      /(?:\b\d{3}\.\d{3}\.\d{3}-\d{2}\b|\bcpf\s*[:#-]?\s*\d{11}\b|-----BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY-----|\bsk_(?:live|test)_[a-z0-9]{16,}\b|\bsk-ant-[a-z0-9_-]{16,}\b|\bgh[pousr]_[a-zA-Z0-9]{20,}\b|\bAIza[0-9A-Za-z_-]{30,}\b)/i;
     const reBloq =
       /(?:\b(?:checkout|payment|payments|pay|paying|paid|purchase|purchases|purchasing|buy|buying|billing|invoice|invoices|wire|subscription|subscriptions|subscribe|subscribing|assinar|assinando|assinatura|upgrade|upgrading|renew|renewal|renewing|renovar|renovacao|trial|plan|plano|stripe|paypal|boleto|ted|pix|wallet|carteira|charge|charging|charged|cobrar|cobranca|cobrando|refund|reembolso|reembolsar|credit\s+card|debit\s+card|cartao(?:\s+de\s+(?:credito|debito))?|pagar|pagando|pagamento|compra|comprar|comprando|fatura|transferir|transferindo|transferencia|(?:delete|deactivate|terminate|remove|cancel|close)\s+(?:my\s+|the\s+|this\s+|your\s+)?(?:account|workspace|org|organization)|(?:excluir|apagar|desativar|cancelar|remover|encerrar)\s+(?:a\s+|esta\s+|minha\s+|sua\s+)?(?:conta|workspace|organizacao))\b|(?:r\$|\$|€|£)\s*\d|\b\d+(?:[.,]\d+)?\s*(?:usd|brl|reais)\b|\busd\b)/i;
     const reEsc =
-      /\b(?:delete|remove|send|post|publish|submit|create|update|edit|write|save|deploy|merge|push|install|exec|execute|run|shell|bash|grant|invite|share|upload|modify|revoke|excluir|apagar|remover|enviar|publicar|postar|editar|alterar|criar|atualizar|gravar|salvar|convidar|compartilhar|conceder|revogar|executar|rodar)\b/i;
+      /\b(?:delete|remove|unsend|cancel|send|post|publish|submit|create|update|edit|write|save|deploy|merge|push|install|exec|execute|run|shell|bash|grant|invite|share|upload|modify|revoke|reply|comment|forward|archive|mute|block|follow|unfollow|like|react|excluir|apagar|remover|cancelar|desfazer|anular|recolher|enviar|envio|publicar|postar|editar|alterar|criar|atualizar|gravar|salvar|convidar|compartilhar|conceder|revogar|executar|rodar|carregar|anexar|responder|comentar|encaminhar|arquivar|silenciar|bloquear|seguir|curtir|reagir)\b/i;
     const reLei =
       /\b(?:read|list|get|view|search|inspect|check|query|find|fetch|show|ler|listar|ver|buscar|consultar|inspecionar|verificar|pesquisar|resumir)\b/i;
-    if (reBloq.test(norm) || reEsc.test(norm)) return false;
+    if (rePii.test(norm) || reBloq.test(norm) || reEsc.test(norm)) return false;
     return reLei.test(norm);
+  };
+  const confirmarDesmontagem = async (btnClicado) => {
+    for (let i = 0; i < 6; i += 1) {
+      await new Promise((r) => setTimeout(r, 70));
+      if (!card.isConnected || !visivel(card)) return true;
+      if (btnClicado && (!btnClicado.isConnected || btnClicado.disabled)) return true;
+      const txtPos = String(card.textContent || '').replace(/\s+/g, ' ').trim();
+      if (txtPos !== textoAtual) return true;
+    }
+    return false;
   };
   const cartoes = Array.from(
     document.querySelectorAll(
@@ -2155,10 +2280,12 @@ export async function fnMuseClicarAprovacao(indiceAlvo, modoAcao, textoEsperado,
         );
         if (itemSempre && visivel(itemSempre)) {
           itemSempre.click();
+          const desmontou = await confirmarDesmontagem(itemSempre);
           return {
             ok: true,
             acao_cartao: 'aprovado_sempre',
             rotulo: String(itemSempre.textContent || 'Sempre permitir').trim().slice(0, 80),
+            desmontou,
           };
         }
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
@@ -2170,10 +2297,12 @@ export async function fnMuseClicarAprovacao(indiceAlvo, modoAcao, textoEsperado,
       return { ok: false, erro: 'Botão primário de aprovação indisponível neste cartão.' };
     }
     primario.click();
+    const desmontou = await confirmarDesmontagem(primario);
     return {
       ok: true,
       acao_cartao: 'aprovado',
       rotulo: String(primario.textContent || 'Permitir').trim().slice(0, 80),
+      desmontou,
     };
   }
 
@@ -2190,10 +2319,12 @@ export async function fnMuseClicarAprovacao(indiceAlvo, modoAcao, textoEsperado,
     return { ok: false, erro: 'Botão de recusa não encontrado neste cartão da Meta Muse AI.' };
   }
   btnRecusar.click();
+  const desmontou = await confirmarDesmontagem(btnRecusar);
   return {
     ok: true,
     acao_cartao: 'recusado',
     rotulo: String(btnRecusar.textContent || 'Recusar').trim().slice(0, 80),
+    desmontou,
   };
 }
 

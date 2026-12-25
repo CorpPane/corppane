@@ -55,6 +55,7 @@ use nucleo_navegadores::c7::politica_cdp::{
 use nucleo_navegadores::cdp_pipe::{EventoAbaCdp, InfoAbaCdp};
 use nucleo_navegadores::cliente_unico::EventoClienteUnico;
 use nucleo_navegadores::daemon::ClienteDaemonNavegador;
+use nucleo_redesenho::computadores::SiteNavegador;
 #[cfg(unix)]
 use rustix::fs::{
     CWD, FileType, Mode, OFlags, ResolveFlags, fchmod, fstat, openat, renameat, unlinkat,
@@ -71,6 +72,9 @@ use crate::arquivos::{
 };
 use crate::autenticacao::Ator;
 use crate::comandos;
+use crate::nucleo::NucleoDominio;
+use crate::nucleo::estado::perfil_daemon_do_site;
+use crate::nucleo::recusa_para_erro;
 use crate::seguranca::{Credencial, Identidade};
 use crate::{Srv, travar, util};
 
@@ -456,9 +460,113 @@ struct CtxNav {
     papel_area: String,
     cliente: Option<Arc<ClienteDaemonNavegador>>,
     estado: Arc<EstadoNavegador>,
+    nucleo: Arc<NucleoDominio>,
+}
+
+/// Perfil pedido pela tela, já com o id dele no daemon.
+struct PerfilAlvo {
+    logico: String,
+    rotulo: String,
+    tipo: TipoPerfil,
+    daemon_id: String,
+    /// Endereço inicial do navegador de site cadastrado (aba nova sem `url` abre nele).
+    url_inicial: Option<String>,
+}
+
+/// Slug de `navegadores_site` que cabe no perfil lógico `site:<slug>` (`parsear_perfil_logico`).
+fn slug_de_site_valido(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 32
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn rotulo_site(site: &SiteNavegador) -> String {
+    let nome = site.nome.trim();
+    if nome.is_empty() {
+        format!("Site {}", site.slug)
+    } else {
+        format!("Site {nome}")
+    }
 }
 
 impl CtxNav {
+    /// E-mail da pessoa no formato de `navegadores_site`: o mesmo das rotas
+    /// `/api/orq/computadores/*` e do `orq_computador` (`resolver_identidade_sync`, C-B1).
+    fn email_pessoa(&self) -> Option<String> {
+        self.nucleo
+            .areas_srv
+            .resolver_identidade_sync(&self.ator.pessoa)
+            .ok()
+            .map(|i| i.email)
+            .filter(|e| !e.trim().is_empty())
+    }
+
+    /// Navegadores de site cadastrados pela própria pessoa (dono por e-mail, `S-23`).
+    async fn sites_da_pessoa(&self) -> Vec<SiteNavegador> {
+        let Some(email) = self.email_pessoa() else {
+            return Vec::new();
+        };
+        match self.nucleo.computadores.listar_sites(&email).await {
+            Ok(sites) => sites
+                .into_iter()
+                .filter(|s| slug_de_site_valido(&s.slug))
+                .collect(),
+            Err(r) => {
+                util::registrar(&format!(
+                    "navegador: listar navegadores de site falhou ({})",
+                    r.status
+                ));
+                Vec::new()
+            }
+        }
+    }
+
+    /// Resolve o perfil do pedido. `site:<slug>` de um navegador de site cadastrado pela pessoa
+    /// usa o perfil do daemon desse site ([`perfil_daemon_do_site`], o mesmo do
+    /// `orq_computador`): o login que a pessoa faz nesta tela fica para o agente. Sem cadastro
+    /// com esse slug, o perfil é o da área, como antes.
+    async fn resolver_perfil(
+        &self,
+        perfil_raw: Option<&str>,
+        tipo_raw: Option<&str>,
+    ) -> Result<PerfilAlvo, ErroApi> {
+        let (logico, rotulo, tipo) = parsear_perfil_logico(perfil_raw, tipo_raw)?;
+        if let Some(slug) = logico.strip_prefix("site:")
+            && let Some(email) = self.email_pessoa()
+        {
+            match self
+                .nucleo
+                .computadores
+                .obter_site_por_slug(&email, slug)
+                .await
+            {
+                Ok(site) => {
+                    let url_inicial =
+                        Some(site.url_inicial.trim().to_owned()).filter(|u| !u.is_empty());
+                    return Ok(PerfilAlvo {
+                        daemon_id: perfil_daemon_do_site(&email, site.id, &site.slug),
+                        rotulo: rotulo_site(&site),
+                        tipo: TipoPerfil::PersistenteSite,
+                        url_inicial,
+                        logico,
+                    });
+                }
+                Err(r) if r.status == 404 => {}
+                Err(r) => return Err(recusa_para_erro(r)),
+            }
+        }
+        let daemon_id = daemon_perfil_id_para(&self.pessoa_norm, &self.area.id, &logico);
+        Ok(PerfilAlvo {
+            logico,
+            rotulo,
+            tipo,
+            daemon_id,
+            url_inicial: None,
+        })
+    }
+
     #[allow(clippy::result_large_err)]
     fn exigir_cliente(&self) -> Result<&Arc<ClienteDaemonNavegador>, ErroApi> {
         self.cliente.as_ref().ok_or_else(|| {
@@ -568,6 +676,7 @@ async fn autorizar_navegador(
         papel_area,
         cliente: nucleo.cliente_daemon_navegador.clone(),
         estado: estado_srv(srv),
+        nucleo: Arc::clone(nucleo),
     })
 }
 
@@ -1329,6 +1438,21 @@ async fn estado(
             "abas_qtd": reg.abas_qtd,
         }));
     }
+    // Navegadores de site cadastrados pela pessoa (os do `orq_computador`), ainda não abertos
+    // nesta área: escolher um abre a tela no perfil do site, onde ficam os logins dele.
+    for site in ctx.sites_da_pessoa().await {
+        let id = format!("site:{}", site.slug);
+        if perfis_ativos.contains_key(&id) {
+            continue;
+        }
+        perfis.push(json!({
+            "id": id,
+            "tipo": TipoPerfil::PersistenteSite.as_str(),
+            "rotulo": rotulo_site(&site),
+            "ligado": false,
+            "abas_qtd": 0,
+        }));
+    }
 
     Ok((
         StatusCode::OK,
@@ -1356,8 +1480,9 @@ async fn listar_abas(
     Query(q): Query<QueryAbas>,
 ) -> Result<Response, ErroApi> {
     let ctx = autorizar_navegador(&srv, &ident, &area_id, None).await?;
-    let (perfil_logico, _, _) = parsear_perfil_logico(q.perfil.as_deref(), None)?;
-    let daemon_perfil_id = daemon_perfil_id_para(&ctx.pessoa_norm, &ctx.area.id, &perfil_logico);
+    let alvo = ctx.resolver_perfil(q.perfil.as_deref(), None).await?;
+    let perfil_logico = alvo.logico;
+    let daemon_perfil_id = alvo.daemon_id;
 
     let ligado = travar(&ctx.estado.perfis)
         .get(&daemon_perfil_id)
@@ -1461,10 +1586,23 @@ async fn abrir_aba(
     }
 
     let req: CorpoAbrirAba = parsear_json_corpo(&corpo)?;
-    let (perfil_logico, rotulo, tipo_perfil) =
-        parsear_perfil_logico(req.perfil.as_deref(), req.tipo_perfil.as_deref())?;
+    let alvo = ctx
+        .resolver_perfil(req.perfil.as_deref(), req.tipo_perfil.as_deref())
+        .await?;
+    let tipo_perfil = alvo.tipo;
+    let rotulo = alvo.rotulo;
+    let perfil_logico = alvo.logico;
 
-    let url_validada = match req.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    // Sem `url`, a aba de um navegador de site abre no endereço inicial dele (a tela de login,
+    // em geral). Passa pela mesma guarda `R12` que o endereço digitado.
+    let url_pedida = req
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(alvo.url_inicial);
+    let url_validada = match url_pedida.as_deref() {
         Some(u) => {
             let destino = validar_url_navegador_r12(
                 u,
@@ -1480,7 +1618,7 @@ async fn abrir_aba(
         None => None,
     };
 
-    let daemon_perfil_id = daemon_perfil_id_para(&ctx.pessoa_norm, &ctx.area.id, &perfil_logico);
+    let daemon_perfil_id = alvo.daemon_id;
     let cliente = ctx.exigir_cliente()?;
 
     // Verifica tetos locais antes de abrir perfil novo.
@@ -2371,8 +2509,10 @@ async fn encerrar(
 ) -> Result<Response, ErroApi> {
     let ctx = autorizar_navegador(&srv, &ident, &area_id, Some(&cab)).await?;
     let req: CorpoEncerrar = parsear_json_corpo(&corpo)?;
-    let (perfil_logico, _, _) = parsear_perfil_logico(req.perfil.as_deref(), None)?;
-    let daemon_perfil_id = daemon_perfil_id_para(&ctx.pessoa_norm, &ctx.area.id, &perfil_logico);
+    let daemon_perfil_id = ctx
+        .resolver_perfil(req.perfil.as_deref(), None)
+        .await?
+        .daemon_id;
 
     let cliente = ctx.exigir_cliente()?;
     match cliente.encerrar_perfil(&daemon_perfil_id).await {

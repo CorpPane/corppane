@@ -7,7 +7,7 @@ import { carregarCssN4, ler } from './n4t-comum.js';
 
 const INTERVALO_MS = 60_000;
 
-let estadoCota = null; // { sem_cota_total: boolean, proxima_volta_em: number | null }
+let estadoCota = null; // { sem_cota_total: boolean, proxima_volta_em: number | null, redefinicao_elegiveis_qtd: number, redefinicao_modo: string }
 let el = null;
 let timer = null;
 let ligada = false;
@@ -35,6 +35,8 @@ async function consultar() {
       estadoCota = {
         sem_cota_total: dados.sem_cota_total,
         proxima_volta_em: typeof dados.proxima_volta_em === 'number' ? dados.proxima_volta_em : null,
+        redefinicao_elegiveis_qtd: typeof dados.redefinicao_elegiveis_qtd === 'number' ? dados.redefinicao_elegiveis_qtd : 0,
+        redefinicao_modo: typeof dados.redefinicao_modo === 'string' ? dados.redefinicao_modo : 'alerta',
       };
       desenhar();
     }
@@ -69,9 +71,12 @@ export function ligarFaixaCota() {
           estadoCota = {
             sem_cota_total: !!ev.dados.sem_cota_total,
             proxima_volta_em: typeof ev.dados.proxima_volta_em === 'number' ? ev.dados.proxima_volta_em : null,
+            redefinicao_elegiveis_qtd: estadoCota ? estadoCota.redefinicao_elegiveis_qtd : 0,
+            redefinicao_modo: estadoCota ? estadoCota.redefinicao_modo : 'alerta',
           };
           desenhar();
-        } else if (ev.nome === 'limite.atualizado') {
+          if (ev.dados.sem_cota_total) consultar();
+        } else if (ev.nome === 'limite.atualizado' || ev.nome === 'agente_conta.redefinicao') {
           consultar();
         }
       }),
@@ -106,14 +111,18 @@ function desenhar() {
     return;
   }
   const voltaTexto = formatarVolta(estadoCota.proxima_volta_em);
-  const sig = `1|${voltaTexto}`;
+  const redefQtd = Number(estadoCota.redefinicao_elegiveis_qtd) || 0;
+  const redefTexto = redefQtd > 0
+    ? (redefQtd === 1 ? ' 1 conta aceita redefinição gratuita de limite.' : ` ${redefQtd} contas aceitam redefinição gratuita de limite.`)
+    : '';
+  const sig = `1|${voltaTexto}|${redefQtd}`;
   if (sig === desenhado) { alvo.hidden = false; return; }
   desenhado = sig;
 
   limpar(alvo,
     h('div.n4t-faixa-cota-linha',
       h('strong', 'Sem cota de IA disponível em nenhuma conta.'),
-      h('span', `Nenhuma conta habilitada está livre agora.${voltaTexto}`),
+      h('span', `Nenhuma conta habilitada está livre agora.${voltaTexto}${redefTexto}`),
       botao('Ver contas e limites', { classe: 'pequeno' }, () => emitir('navegar', { vista: 'config', subvista: 'agentes' })),
     ),
   );

@@ -748,8 +748,10 @@ pub(crate) async fn montar_conta_json(
 }
 
 pub(crate) async fn montar_fila_json(pool: &SqlitePool, pessoa: &str) -> Result<Value, ErroApi> {
-    let cfg: Option<(i64, i64, i64, String, String)> = sqlx::query_as(
-        "SELECT troca_automatica, retornar_a_primaria, esperar_no_limite, estrategia, etag \
+    type FilaCfgRow = (i64, i64, i64, String, String, String, String);
+    let cfg: Option<FilaCfgRow> = sqlx::query_as(
+        "SELECT troca_automatica, retornar_a_primaria, esperar_no_limite, estrategia, etag, \
+                redefinicao_modo, redefinicao_chrome_sessao \
            FROM agentes_fila_config WHERE pessoa = ?1",
     )
     .bind(pessoa)
@@ -757,15 +759,21 @@ pub(crate) async fn montar_fila_json(pool: &SqlitePool, pessoa: &str) -> Result<
     .await
     .map_err(|e| ErroApi::interno(&e.to_string()))?;
 
-    let (troca, retornar, esperar, estrategia, etag) = cfg.unwrap_or_else(|| {
-        (
-            0,
-            0,
-            0,
-            crate::agentes_limites::ESTRATEGIA_FILA_PADRAO.to_owned(),
-            "fila-inicial".to_owned(),
-        )
-    });
+    let (troca, retornar, esperar, estrategia, etag, redef_modo, redef_sessao) = cfg
+        .unwrap_or_else(|| {
+            (
+                0,
+                0,
+                0,
+                crate::agentes_limites::ESTRATEGIA_FILA_PADRAO.to_owned(),
+                "fila-inicial".to_owned(),
+                crate::agentes_redefinicao::REDEFINICAO_MODO_PADRAO.to_owned(),
+                String::new(),
+            )
+        });
+    let redef_modo_norm = crate::agentes_redefinicao::ModoRedefinicao::parse(&redef_modo)
+        .unwrap_or_else(crate::agentes_redefinicao::ModoRedefinicao::padrao)
+        .as_str();
     let itens_rows = sqlx::query(
         "SELECT conta_id, posicao, entra, cobranca_confirmada_em \
            FROM agentes_fila_itens WHERE pessoa = ?1 ORDER BY posicao ASC",
@@ -802,6 +810,8 @@ pub(crate) async fn montar_fila_json(pool: &SqlitePool, pessoa: &str) -> Result<
         "retornar_a_primaria": retornar == 1,
         "esperar_no_limite": esperar == 1,
         "estrategia": estrategia,
+        "redefinicao_modo": redef_modo_norm,
+        "redefinicao_chrome_sessao": redef_sessao,
         "itens": itens,
         "etag": etag,
     }))

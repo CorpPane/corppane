@@ -1,7 +1,6 @@
 // Painel lateral retrátil (Ctrl+\) alternando Conversas (vivo na Onda 1) e
 // Arquivos da VPS (molde canônico /api/v1/areas/{area}/arquivos/arvore?caminho= pronto para Onda 2).
 // Largura em degraus fechados data-lat-w="240|280|320|360|420" (zero element.style, PS-C4).
-
 import { h, botao, limpar, icone } from './dom.js';
 import {
   estado, ouvir, emitir, validarLista, LARGURAS_LAT, MODOS_LAT,
@@ -72,7 +71,7 @@ export class PainelLateral {
         if (this.modo === 'conversas') this.render();
       }
     });
-    // W-95: sair / 401 apaga a árvore, o filtro e a lista desenhada (o modo e a largura ficam: são da aba).
+
     ouvir('estado-limpo', () => {
       this.buscaConv = '';
       this.arvoreEstado = 'ocioso';
@@ -114,7 +113,7 @@ export class PainelLateral {
       arr = true;
       this.div.classList.add('arrastando');
       if (typeof this.div.setPointerCapture === 'function' && e.pointerId !== undefined) {
-        try { this.div.setPointerCapture(e.pointerId); } catch { /* ignora */ }
+        try { this.div.setPointerCapture(e.pointerId); } catch {  }
       }
     });
     this.div.addEventListener('pointermove', (e) => {
@@ -211,7 +210,7 @@ export class PainelLateral {
 
   async carregarArvore(caminho = '') {
     if (!logado()) return; // W-95
-    // Arquivos da VPS: com `arquivos_vps: false`, mostra o aviso limpo sem pedir.
+
     if (estado.eu && estado.eu.capacidades && estado.eu.capacidades.arquivos_vps === false) {
       this.arvoreEstado = 'indisponivel';
       this.render();
@@ -352,7 +351,7 @@ export class PainelLateral {
       );
       return;
     }
-    // Aviso limpo quando capacidades.arquivos_vps === false ou 501
+
     const btIaDesl = podeEscrever()
       ? botao('Pedir pra IA', { classe: 'primario pequeno', icone: 'conversas', 'data-acao': 'pedir-ia', 'data-pedir-ia': 'painel-arquivos-desligado' }, () => {
         import('./lazy/pedir-ia.js').then((m) => m.pedirPraIa(m.pedidoLigarRecurso({ titulo: 'Arquivos da área', detalhe: 'Desligados neste servidor.', secaoConfig: 'servico.toml, domínio do núcleo' })));

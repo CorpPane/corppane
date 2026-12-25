@@ -410,6 +410,8 @@ async function carregarOrqEstado() {
   try {
     const { dados } = await api.orqEstado(area, '', '', sinalAreaAtual());
     if (!aindaValido(ger, area)) return;
+
+    if (dados === estado.orqEstado && dados.duvidas === estado.orqDuvidas && estado.orqDisponivel) return;
     estado.orqEstado = dados;
     estado.orqDisponivel = true;
     estado.orqDuvidas = Array.isArray(dados.duvidas) ? dados.duvidas : [];
@@ -523,7 +525,7 @@ async function trocarArea(novaAreaId) {
   limparModulosOnda3(false);
   abas?.limparTudoParaTroca();
   iniciarTrocaArea(novaAreaId);
-  // M-1 / B-01: reabre o fluxo na área ativa.
+  // reabre fluxo SSE na nova area
   iniciarFluxoGlobal();
   carregarPrefsConversas(novaAreaId);
   abas?.restaurarParaArea(novaAreaId, null);

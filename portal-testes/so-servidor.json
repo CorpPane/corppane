@@ -38,6 +38,10 @@
       "dono": "agentes_limites"
     },
     {
+      "op": "POST /api/v1/config/agentes/contas/{conta_id}/redefinicao-limite",
+      "dono": "agentes_redefinicao"
+    },
+    {
       "op": "GET /api/v1/config/agentes/contas",
       "dono": "agentes_rotas"
     },
@@ -470,6 +474,10 @@
       "dono": "c5_cofres"
     },
     {
+      "op": "PATCH /api/v1/conexoes/cofres/{id}",
+      "dono": "c5_cofres"
+    },
+    {
       "op": "POST /api/v1/conexoes/cofres",
       "dono": "c5_cofres"
     },
@@ -491,6 +499,10 @@
     },
     {
       "op": "PUT /api/v1/conexoes/cofres/{id}/credencial",
+      "dono": "c5_cofres"
+    },
+    {
+      "op": "PUT /api/v1/conexoes/cofres/{id}/preferido",
       "dono": "c5_cofres"
     },
     {

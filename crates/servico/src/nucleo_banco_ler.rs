@@ -11,7 +11,7 @@ use nucleo_fundacao::Recusa;
 use nucleo_mcp::mcp::{ContextoChamadaMcp, FutMcp, PortaFerramentaMcp};
 use serde_json::{Map, Value, json};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteRow};
-use sqlx::{Column, Connection, Row, SqlitePool, TypeInfo};
+use sqlx::{Column, Connection, Row, SqlitePool, TypeInfo, ValueRef};
 
 const MAX_LINHAS: usize = 200;
 const PADRAO_LINHAS: usize = 50;
@@ -302,27 +302,34 @@ fn valor_celula(row: &SqliteRow, idx: usize, sensivel: bool) -> Value {
     if sensivel {
         return json!("[REDIGIDO]");
     }
-    let tipo = row.column(idx).type_info().name().to_ascii_uppercase();
+    // Em SQLite (`sqlx`), `row.column(idx).type_info()` olha o tipo declarado da coluna
+    // (`sqlite3_column_decltype`), que vem `"NULL"` em colunas calculadas, literais (`SELECT 1`),
+    // agregados (`COUNT(*)`) e pragmas virtuais (`pragma_table_list`). O tipo real da célula vem
+    // do valor em execução (`try_get_raw`).
+    let raw = match row.try_get_raw(idx) {
+        Ok(r) => r,
+        Err(_) => return Value::Null,
+    };
+    if raw.is_null() {
+        return Value::Null;
+    }
+    let tipo = raw.type_info().name().to_ascii_uppercase();
     match tipo.as_str() {
-        "NULL" => Value::Null,
-        "INTEGER" => {
-            if let Ok(opt) = row.try_get::<Option<i64>, _>(idx) {
-                return opt.map_or(Value::Null, |n| json!(n));
-            }
-            Value::Null
-        }
-        "REAL" => {
-            if let Ok(opt) = row.try_get::<Option<f64>, _>(idx) {
-                return opt.map_or(Value::Null, |n| json!(n));
-            }
-            Value::Null
-        }
-        "BLOB" => {
-            if let Ok(opt) = row.try_get::<Option<Vec<u8>>, _>(idx) {
-                return opt.map_or(Value::Null, |b| json!(format!("[blob {} bytes]", b.len())));
-            }
-            Value::Null
-        }
+        "INTEGER" => row
+            .try_get::<Option<i64>, _>(idx)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, |n| json!(n)),
+        "REAL" => row
+            .try_get::<Option<f64>, _>(idx)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, |n| json!(n)),
+        "BLOB" => row
+            .try_get::<Option<Vec<u8>>, _>(idx)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, |b| json!(format!("[blob {} bytes]", b.len()))),
         _ => {
             if let Ok(Some(s)) = row.try_get::<Option<String>, _>(idx) {
                 return json!(cortar_chars(&s, MAX_TEXTO_CELULA_CHARS, true));
@@ -456,6 +463,45 @@ mod testes {
         assert!(validar_sql_somente_leitura("SELECT * FROM cofre_itens").is_err());
         assert!(validar_sql_somente_leitura("SELECT 1; SELECT 2").is_err());
         assert!(validar_sql_somente_leitura("SELECT 1 -- comentario").is_err());
+    }
+
+    #[tokio::test]
+    async fn retorna_valores_em_colunas_calculadas_e_pragma_table_list() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE exemplo (id INTEGER PRIMARY KEY, nome TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO exemplo (id, nome) VALUES (1, 'ok')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let bruto = executar_leitura_segura(
+            &pool,
+            "nucleo",
+            "SELECT 1 AS um, 'texto' AS s, 2.5 AS r, NULL AS vazio, (SELECT COUNT(*) FROM exemplo) AS total",
+            10,
+        )
+        .await
+        .unwrap();
+        let v: Value = serde_json::from_str(&bruto).unwrap();
+        assert_eq!(v["linhas"][0]["um"], json!(1));
+        assert_eq!(v["linhas"][0]["s"], json!("texto"));
+        assert_eq!(v["linhas"][0]["r"], json!(2.5));
+        assert_eq!(v["linhas"][0]["vazio"], Value::Null);
+        assert_eq!(v["linhas"][0]["total"], json!(1));
+
+        let tabs = executar_leitura_segura(
+            &pool,
+            "nucleo",
+            "SELECT name FROM pragma_table_list WHERE name = 'exemplo'",
+            10,
+        )
+        .await
+        .unwrap();
+        let vt: Value = serde_json::from_str(&tabs).unwrap();
+        assert_eq!(vt["linhas"][0]["name"], json!("exemplo"));
     }
 
     #[tokio::test]

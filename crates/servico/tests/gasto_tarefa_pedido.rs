@@ -145,7 +145,7 @@ async fn subir_ambiente() -> Res<AmbienteGasto> {
     let pasta_rest = pasta_n2.join("areas").join("restrita");
     std::fs::create_dir_all(&pasta_rest)?;
 
-    let cfg_srv = Config {
+    let mut cfg_srv = Config {
         pasta_dados: pasta_srv.clone(),
         endereco_nos: "127.0.0.1:0".parse::<SocketAddr>()?,
         nome_publico: "localhost".to_owned(),
@@ -201,6 +201,9 @@ async fn subir_ambiente() -> Res<AmbienteGasto> {
         permitir_token_pessoa_teste: true,
         cadernos: Default::default(),
     };
+    // Hermético (igual a `i2_comum`): desliga o coletor de rede para não ler `/proc` do host
+    // nem gravar `rede_marcos_interface` em `nucleo.db` no meio do teste de cache por `data_version`.
+    cfg_srv.cadernos.c11_rede.coletor = false;
 
     let srv = Srv::novo(cfg_srv)?;
 
@@ -805,9 +808,13 @@ async fn t03_orq_estado_coalescing_enriquecimento_subarvore_e_read_after_write()
     let pool_ev = amb.nucleo.pool_eventos();
     let agora = servico::nucleo::agora_ms();
 
-    // 1) Coalescing determinístico (`coalescer_estado_orq`): 20 chamadas simultâneas na mesma chave
-    //    executam o cálculo exatamente 1 vez; cancelamento do líder não derruba seguidores;
-    //    chaves diferentes isolam; chamada posterior lê fresco (sem cache obsoleto).
+    // 1) Coalescing determinístico + cache validado por `PRAGMA data_version`
+    //    (`resolver_estado_orq_incremental`, usado por `GET /api/orq/estado`):
+    //    20 chamadas simultâneas na mesma chave executam o cálculo exatamente 1 vez;
+    //    cancelamento do líder não derruba seguidores; chaves diferentes isolam;
+    //    chamada sem escrita reaproveita o snapshot; escrita no SQLite invalida imediatamente.
+    use servico::nucleo::estado::{PedidoEstadoOrqIncremental, SaidaEstadoOrq};
+
     let execucoes = Arc::new(AtomicUsize::new(0));
     let barreira_inicio = Arc::new(Barrier::new(2));
     let barreira_liberar = Arc::new(Barrier::new(2));
@@ -833,12 +840,16 @@ async fn t03_orq_estado_coalescing_enriquecimento_subarvore_e_read_after_write()
         let bi = Arc::clone(&barreira_inicio);
         let bl = Arc::clone(&barreira_liberar);
         tokio::spawn(async move {
-            n.coalescer_estado_orq(c, move || async move {
-                ex.fetch_add(1, Ordering::SeqCst);
-                bi.wait().await;
-                bl.wait().await;
-                Ok(axum::body::Bytes::from_static(br#"{"ok":true,"rodada":1}"#))
-            })
+            n.resolver_estado_orq_incremental(
+                c,
+                PedidoEstadoOrqIncremental::default(),
+                move |_, _| async move {
+                    ex.fetch_add(1, Ordering::SeqCst);
+                    bi.wait().await;
+                    bl.wait().await;
+                    Ok(json!({"ok": true, "rodada": 1}))
+                },
+            )
             .await
         })
     };
@@ -850,22 +861,42 @@ async fn t03_orq_estado_coalescing_enriquecimento_subarvore_e_read_after_write()
         let c = chave_a.clone();
         let ex = Arc::clone(&execucoes);
         seguidores.push(tokio::spawn(async move {
-            n.coalescer_estado_orq(c, move || async move {
-                ex.fetch_add(1, Ordering::SeqCst);
-                Ok(axum::body::Bytes::from_static(br#"{"nao":"deveria"}"#))
-            })
+            n.resolver_estado_orq_incremental(
+                c,
+                PedidoEstadoOrqIncremental::default(),
+                move |_, _| async move {
+                    ex.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!({"nao": "deveria"}))
+                },
+            )
             .await
         }));
     }
     // Chave diferente (Bob) não se mistura com Ana e completa imediatamente.
     let res_bob = amb
         .nucleo
-        .coalescer_estado_orq(chave_b, || async {
-            Ok(axum::body::Bytes::from_static(br#"{"dono":"bob"}"#))
-        })
+        .resolver_estado_orq_incremental(
+            chave_b,
+            PedidoEstadoOrqIncremental::default(),
+            |_, _| async { Ok(json!({"dono": "bob"})) },
+        )
         .await
         .map_err(|e| e.mensagem)?;
-    assert_eq!(res_bob.as_ref(), br#"{"dono":"bob"}"#);
+    match res_bob {
+        SaidaEstadoOrq::Corpo {
+            bytes,
+            versao,
+            eh_delta,
+            ..
+        } => {
+            assert!(!eh_delta);
+            assert!(versao.starts_with("e1:"));
+            let v: Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(v["dono"], "bob");
+            assert_eq!(v["versao"], versao);
+        }
+        SaidaEstadoOrq::NaoModificado { .. } => return Err("bob não podia retornar 304".into()),
+    }
 
     // Dá chance aos 19 seguidores se inscreverem no watch e então aborta o líder!
     tokio::task::yield_now().await;
@@ -875,7 +906,23 @@ async fn t03_orq_estado_coalescing_enriquecimento_subarvore_e_read_after_write()
 
     for h in seguidores {
         let r = h.await?.map_err(|e| e.mensagem)?;
-        assert_eq!(r.as_ref(), br#"{"ok":true,"rodada":1}"#);
+        match r {
+            SaidaEstadoOrq::Corpo {
+                bytes,
+                versao,
+                eh_delta,
+                ..
+            } => {
+                assert!(!eh_delta);
+                assert!(versao.starts_with("e1:"));
+                let v: Value = serde_json::from_slice(&bytes)?;
+                assert_eq!(v["ok"], true);
+                assert_eq!(v["rodada"], 1);
+            }
+            SaidaEstadoOrq::NaoModificado { .. } => {
+                return Err("seguidor não podia retornar 304".into());
+            }
+        }
     }
     assert_eq!(
         execucoes.load(Ordering::SeqCst),
@@ -883,15 +930,61 @@ async fn t03_orq_estado_coalescing_enriquecimento_subarvore_e_read_after_write()
         "20 chamadas simultâneas da mesma chave devem executar o cálculo apenas 1 vez"
     );
 
-    // Chamada subsequente após o término executa novamente (sem cache stale).
-    let r2 = amb
+    // Chamada subsequente sem nenhuma escrita no banco reaproveita o snapshot (hit de camada 1).
+    let r_hit = amb
         .nucleo
-        .coalescer_estado_orq(chave_a, || async {
-            Ok(axum::body::Bytes::from_static(br#"{"ok":true,"rodada":2}"#))
-        })
+        .resolver_estado_orq_incremental(
+            chave_a.clone(),
+            PedidoEstadoOrqIncremental::default(),
+            |_, _| async { Ok(json!({"nao": "deveria_recalcular"})) },
+        )
         .await
         .map_err(|e| e.mensagem)?;
-    assert_eq!(r2.as_ref(), br#"{"ok":true,"rodada":2}"#);
+    match r_hit {
+        SaidaEstadoOrq::Corpo {
+            bytes, do_cache, ..
+        } => {
+            assert!(do_cache, "sem escrita no SQLite deve responder do cache");
+            let v: Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(v["rodada"], 1);
+        }
+        SaidaEstadoOrq::NaoModificado { .. } => return Err("hit sem If-None-Match não é 304".into()),
+    }
+    assert_eq!(execucoes.load(Ordering::SeqCst), 1);
+
+    // Qualquer escrita no SQLite invalida imediatamente via `PRAGMA data_version` (sem cache stale).
+    sqlx::query(
+        "INSERT OR REPLACE INTO empresa_config (chave, valor, atualizado_em) \
+         VALUES ('t03_invalida_cache', '1', ?1)",
+    )
+    .bind(agora)
+    .execute(pool)
+    .await?;
+    let ex2 = Arc::clone(&execucoes);
+    let r2 = amb
+        .nucleo
+        .resolver_estado_orq_incremental(
+            chave_a,
+            PedidoEstadoOrqIncremental::default(),
+            move |_, _| async move {
+                ex2.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({"ok": true, "rodada": 2}))
+            },
+        )
+        .await
+        .map_err(|e| e.mensagem)?;
+    match r2 {
+        SaidaEstadoOrq::Corpo {
+            bytes, do_cache, ..
+        } => {
+            assert!(!do_cache, "escrita no SQLite deve invalidar cache imediatamente");
+            let v: Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(v["ok"], true);
+            assert_eq!(v["rodada"], 2);
+        }
+        SaidaEstadoOrq::NaoModificado { .. } => return Err("r2 não podia retornar 304".into()),
+    }
+    assert_eq!(execucoes.load(Ordering::SeqCst), 2);
 
     // 2) Enriquecimento enxuto em `GET /api/orq/estado` com sub-conversa (`mae_id`),
     //    `sessoes_antes`, sessão filha (`servico_sessoes_filhas`) e ruído de itens/registro.
@@ -1021,12 +1114,53 @@ async fn t03_orq_estado_coalescing_enriquecimento_subarvore_e_read_after_write()
     .await?;
     assert_eq!(r_apos.status, 200);
     let j_apos = r_apos.json();
-    assert!(
-        j_apos["itens"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|x| x["id"] == 902)),
-        "item 902 inserido após a primeira leitura deve aparecer imediatamente"
-    );
+    let item902 = j_apos["itens"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["id"] == 902))
+        .ok_or("item 902 inserido após a primeira leitura deve aparecer imediatamente")?;
+    assert_eq!(item902["gasto"]["tokens_total"], 12_000);
+    assert_eq!(item902["gasto"]["custo_micros"], 1_000_000);
+
+    // 4) Delta HTTP incremental (`?versao=<v1>&modo=delta`) traz o item 902 com gasto preenchido,
+    //    e `If-None-Match` da versão mais recente responde `304 Not Modified`.
+    let v1 = j["versao"]
+        .as_str()
+        .ok_or("campo `versao` ausente na 1ª resposta de /api/orq/estado")?;
+    let v2 = j_apos["versao"]
+        .as_str()
+        .ok_or("campo `versao` ausente na 2ª resposta de /api/orq/estado")?;
+    assert_ne!(v1, v2);
+    let r_delta = http_req(
+        amb.porta,
+        "GET",
+        &format!("/api/orq/estado?area=trabalho&versao={v1}&modo=delta"),
+        &[("Authorization", &auth_ana)],
+        None,
+    )
+    .await?;
+    assert_eq!(r_delta.status, 200);
+    let j_delta = r_delta.json();
+    assert_eq!(j_delta["delta"], true);
+    assert_eq!(j_delta["base_versao"], v1);
+    assert_eq!(j_delta["versao"], v2);
+    let item902_delta = j_delta["colecoes"]["itens"]["alterados"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["id"] == 902))
+        .ok_or("item 902 deve chegar no delta incremental HTTP")?;
+    assert_eq!(item902_delta["gasto"]["tokens_total"], 12_000);
+    assert_eq!(item902_delta["gasto"]["custo_micros"], 1_000_000);
+
+    let inm_v2 = format!("W/\"{v2}\"");
+    let r_304 = http_req(
+        amb.porta,
+        "GET",
+        "/api/orq/estado?area=trabalho",
+        &[("Authorization", &auth_ana), ("If-None-Match", &inm_v2)],
+        None,
+    )
+    .await?;
+    assert_eq!(r_304.status, 304);
+    assert!(r_304.corpo.is_empty());
 
     Ok(())
 }

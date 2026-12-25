@@ -907,7 +907,10 @@ export function criarExecutorAcoes({
     }
   }
 
+  const focoEmuladoAplicado = new Set();
+
   async function desanexarDebugger(tabId) {
+    focoEmuladoAplicado.delete(tabId);
     if (!debuggerAnexado.has(tabId) || !chromeApi?.debugger?.detach) return;
     try {
       await chromeApi.debugger.detach({ tabId });
@@ -925,10 +928,12 @@ export function criarExecutorAcoes({
   }
 
   async function aplicarFocoEmuladoSegundoPlano(tabId, cfg) {
+    if (focoEmuladoAplicado.has(tabId) && debuggerAnexado.has(tabId)) return true;
     const ok = await anexarDebugger(tabId, cfg);
     if (!ok || !chromeApi?.debugger?.sendCommand) return false;
     try {
       await chromeApi.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+      focoEmuladoAplicado.add(tabId);
       return true;
     } catch {
       return false;
@@ -2123,7 +2128,24 @@ export function criarExecutorAcoes({
         case 'ativar_aba': {
           let aba = await resolverAbaAlvo(params, cfg, true);
           aba = await exigirAprovacaoERevalidar('ativar_aba', aba, { verificarMensageiro: false });
-          await chromeApi.tabs.update(aba.id, { active: true });
+          if (params.apenas_se_necessario === true && !aba.active) {
+            const emulado = await aplicarFocoEmuladoSegundoPlano(aba.id, cfg);
+            if (emulado) {
+              return {
+                ok: true,
+                dados: {
+                  tab_id: aba.id,
+                  titulo: String(aba.title || ''),
+                  url: String(aba.url || ''),
+                  foco_emulado: true,
+                  ativada_no_chrome: false,
+                },
+              };
+            }
+          }
+          if (!aba.active) {
+            await chromeApi.tabs.update(aba.id, { active: true });
+          }
           if (params.focar_janela === true && aba.windowId !== undefined && chromeApi.windows?.update) {
             await chromeApi.windows.update(aba.windowId, { focused: true });
           }
@@ -2209,6 +2231,7 @@ export function criarExecutorAcoes({
                 : null;
           const usarReal = params.real !== false && cfg.usar_debugger && Boolean(chromeApi?.debugger?.sendCommand);
           if (usarReal && (await anexarDebugger(aba.id, cfg))) {
+            if (!aba.active) await aplicarFocoEmuladoSegundoPlano(aba.id, cfg);
             const alvo = await executarNaPagina(aba.id, fnLocalizarAlvo, [seletor, textoAlvo, xParam, yParam]);
             const caixa =
               alvo?.ok && alvo.caixa
@@ -2270,6 +2293,7 @@ export function criarExecutorAcoes({
           const enviar = Boolean(params.enviar);
           const usarReal = params.real !== false && cfg.usar_debugger && Boolean(chromeApi?.debugger?.sendCommand);
           if (usarReal && (await anexarDebugger(aba.id, cfg))) {
+            if (!aba.active) await aplicarFocoEmuladoSegundoPlano(aba.id, cfg);
             const foco = await executarNaPagina(aba.id, fnFocarCampoParaDigitacao, [seletor]);
             if (foco?.ok) {
               if (foco.caixa && typeof foco.caixa.x === 'number' && typeof foco.caixa.y === 'number') {
@@ -2383,6 +2407,7 @@ export function criarExecutorAcoes({
           const enviar = Boolean(params.enviar);
           const usarReal = params.real !== false && cfg.usar_debugger && Boolean(chromeApi?.debugger?.sendCommand);
           if (usarReal && (await anexarDebugger(aba.id, cfg))) {
+            if (!aba.active) await aplicarFocoEmuladoSegundoPlano(aba.id, cfg);
             const foco = await executarNaPagina(aba.id, fnFocarCampoSenhaCofre, [seletor]);
             if (foco?.ok) {
               if (foco.caixa && typeof foco.caixa.x === 'number' && typeof foco.caixa.y === 'number') {
@@ -2458,6 +2483,7 @@ export function criarExecutorAcoes({
           const tecla = String(params.tecla ?? params.key ?? 'Enter');
           const usarReal = params.real !== false && cfg.usar_debugger && Boolean(chromeApi?.debugger?.sendCommand);
           if (usarReal && (await anexarDebugger(aba.id, cfg))) {
+            if (!aba.active) await aplicarFocoEmuladoSegundoPlano(aba.id, cfg);
             const info = normalizarTeclaCdp(tecla, params.modificadores || {});
             await despacharTeclaCdp(aba.id, info);
             return { ok: true, dados: { tab_id: aba.id, tecla, via: 'cdp', confiavel: true, modifiers: info.modifiers } };
@@ -3019,6 +3045,7 @@ export function criarExecutorAcoes({
               ? est.aprovacoes_pendentes.map((c) => {
                   const classificacao = classificarCartaoAprovacaoMuse(c.texto || c.texto_acao, {
                     cabecalho: c.cabecalho_acao || c.titulo,
+                    termosBloqueados: cfg.muse_termos_bloqueados,
                   });
                   return {
                     ...c,
@@ -3031,6 +3058,7 @@ export function criarExecutorAcoes({
               ? est.pendentes_recolhidos.map((p) => {
                   const classificacao = classificarCartaoAprovacaoMuse(p.texto_acao || p.titulo, {
                     cabecalho: p.titulo,
+                    termosBloqueados: cfg.muse_termos_bloqueados,
                   });
                   return {
                     ...p,
@@ -3168,6 +3196,7 @@ export function criarExecutorAcoes({
             }
             const classificacao = classificarCartaoAprovacaoMuse(cartao.texto || cartao.texto_acao, {
               cabecalho: cartao.cabecalho_acao || cartao.titulo,
+              termosBloqueados: cfg.muse_termos_bloqueados,
             });
             const decisao = decidirAprovacaoMuse(classificacao, politicaMuse);
             if (!decisao.permitido) {
@@ -3243,8 +3272,10 @@ export function criarExecutorAcoes({
             const aprovados = [];
             const bloqueados = [];
             const aguardandoHumano = [];
+            const expiradosOuImutaveis = [];
             const erros = [];
             let cursor = 0;
+            let cursorPendente = 0;
             let iteracoes = 0;
 
             while (aprovados.length < limite && iteracoes < limite + 20) {
@@ -3252,10 +3283,15 @@ export function criarExecutorAcoes({
               let cartao = await executarNaPagina(aba.id, fnMuseInspecionarCartaoAprovacao, [cursor]);
               if (!cartao?.encontrado) {
                 if (expandirPendente) {
-                  const exp = await executarNaPagina(aba.id, fnMuseExpandirPendentePainel, [0]);
+                  const exp = await executarNaPagina(aba.id, fnMuseExpandirPendentePainel, [cursorPendente]);
                   if (exp?.ok) {
                     await aguardarMs(260);
-                    cursor = 0;
+                    const checaNovo = await executarNaPagina(aba.id, fnMuseInspecionarCartaoAprovacao, [cursor]);
+                    if (checaNovo?.encontrado) {
+                      cursorPendente = 0;
+                      continue;
+                    }
+                    cursorPendente += 1;
                     continue;
                   }
                 }
@@ -3268,6 +3304,7 @@ export function criarExecutorAcoes({
               }
               const classificacao = classificarCartaoAprovacaoMuse(cartao.texto || cartao.texto_acao, {
                 cabecalho: cartao.cabecalho_acao || cartao.titulo,
+                termosBloqueados: cfg.muse_termos_bloqueados,
               });
               const decisao = decidirAprovacaoMuse(classificacao, politicaMuse);
               if (!decisao.permitido) {
@@ -3299,6 +3336,16 @@ export function criarExecutorAcoes({
                 cartao.texto,
                 tentarSempre && classificacao === 'leitura',
               ]);
+              if (res?.ok && res.desmontou === false) {
+                expiradosOuImutaveis.push({
+                  indice: cartao.indice,
+                  titulo: cartao.titulo,
+                  classificacao,
+                  motivo: 'Cartão permaneceu montado após o clique (provavelmente expirado ou já encerrado).',
+                });
+                cursor += 1;
+                continue;
+              }
               if (res?.ok) {
                 await armazenamento.registrarAprovacaoMuse?.({
                   titulo: cartao.titulo,
@@ -3333,6 +3380,7 @@ export function criarExecutorAcoes({
                 aprovados,
                 bloqueados,
                 aguardando_humano: aguardandoHumano,
+                expirados_ou_imutaveis: expiradosOuImutaveis,
                 erros,
               },
             };

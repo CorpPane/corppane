@@ -6,7 +6,7 @@
 import { validarUrlBase, sanitizarUrlParaTelemetria } from './dominios.js';
 import { verificarProvaServidor } from './convite.js';
 
-export const VERSAO_EXTENSAO = '0.5.3';
+export const VERSAO_EXTENSAO = '0.5.4';
 export const PREFIXO_TOKEN_CHROME = 'orqchrome:';
 export const MAX_PRINT_BYTES = 4 * 1024 * 1024;
 export const MAX_PEDIDO_CAIXA_CHARS = 8_000;

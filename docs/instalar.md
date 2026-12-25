@@ -51,6 +51,7 @@ agentes_permitidos = ["claude"]
 modos_permitidos = ["pergunta_sempre", "aceita_edicoes"]
 teto_sessoes_acordadas = 0
 abrir_sem_limites_impostos = true
+permitir_perfis_geridos = true
 FIM
 chmod 600 ~/.config/motor/politica.toml
 ```
@@ -74,6 +75,7 @@ Chave de API é o tipo padrão e o recomendado. Os termos públicos do fornecedo
 Esse tipo fica desligado até a política local liberar. Acrescente em `~/.config/motor/politica.toml`:
 
 ```
+permitir_perfis_geridos = true
 permitir_login_no_agente = true
 # Adicione também a linha abaixo para liberar o botão "Conectar" por assinatura direto no portal web:
 permitir_login_conduzido = true

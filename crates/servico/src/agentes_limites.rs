@@ -840,6 +840,19 @@ async fn reconciliar_leitura_uso(
             .or_else(|| fallback.filter(|v| *v > agora))
             .unwrap_or(agora + VOLTA_PADRAO_S)
     };
+    // Trava que já venceu (`volta_efetiva_em <= agora`) não volta a valer por leitura que não prova
+    // limite. Antes, a 1ª leitura `< 100%` depois do vencimento empurrava a trava para a virada da
+    // janela lida (ou `agora + VOLTA_PADRAO_S`). Com a trava de novo em vigor, a leitura da outra
+    // janela deixava de valer (`H6(3)`) e a conta nunca mais saía do limite: em 20/12/2026 as duas
+    // contas Claude estavam presas desde a véspera, uma com 2% de uso. Trava em vigor fica como
+    // está; linha sem trava gravada segue com o fallback futuro, porque a escolha de conta trata
+    // `NULL` como presa.
+    let manter_trava = |volta_janela: Option<i64>| -> Option<i64> {
+        match atual.volta_efetiva_em {
+            Some(vencida) if vencida <= agora => Some(vencida),
+            outra => Some(volta_futura(outra, volta_janela)),
+        }
+    };
     let volta_ev_futura = volta_em_opt.filter(|v| *v > agora);
     let pct_confiavel_para_limpar = ts_janela_opt.is_some_and(|t| t > erro_em);
 
@@ -912,9 +925,16 @@ async fn reconciliar_leitura_uso(
             } else if m5_pos && ms_pos && u5 < 100.0 && us < 100.0 {
                 (estado_livre_ou_aviso(u5, us), None, "", "leitura_uso")
             } else {
+                // Só a leitura que chega em 100% (aqui, a de `5h`) arma a trava até a virada da
+                // janela; abaixo disso a trava fica como está, para a outra janela poder confirmar.
+                let volta = if pct >= 100.0 {
+                    Some(volta_futura(atual.volta_efetiva_em, v5))
+                } else {
+                    manter_trava(v5)
+                };
                 (
                     "limitado_5h",
-                    Some(volta_futura(atual.volta_efetiva_em, v5)),
+                    volta,
                     "limitado_janela_desconhecida",
                     &atual.fonte_ultima_marca,
                 )
@@ -922,9 +942,15 @@ async fn reconciliar_leitura_uso(
         } else if atual.estado_grupo == "limitado_semanal" {
             if !eh_semanal {
                 // Leitura `5h < 100%` NUNCA limpa `limitado_semanal` (`EP12-05`, `TC12-17`, `TC6-25`)!
+                // Também não rearma a trava vencida: só a de `5h` em 100% trava de novo.
+                let volta = if pct >= 100.0 {
+                    Some(volta_futura(atual.volta_efetiva_em, vs))
+                } else {
+                    manter_trava(vs)
+                };
                 (
                     "limitado_semanal",
-                    Some(volta_futura(atual.volta_efetiva_em, vs)),
+                    volta,
                     &atual.ultimo_erro_codigo,
                     &atual.fonte_ultima_marca,
                 )
@@ -949,7 +975,7 @@ async fn reconciliar_leitura_uso(
             } else {
                 (
                     "limitado_semanal",
-                    Some(volta_futura(atual.volta_efetiva_em, vs)),
+                    manter_trava(vs),
                     &atual.ultimo_erro_codigo,
                     &atual.fonte_ultima_marca,
                 )
@@ -964,10 +990,11 @@ async fn reconciliar_leitura_uso(
                         "leitura_uso",
                     )
                 } else {
-                    // Leitura `semanal < 100%` NUNCA limpa `limitado_5h` (`EP12-05`)!
+                    // Leitura `semanal < 100%` NUNCA limpa `limitado_5h` (`EP12-05`)! Também não
+                    // rearma a trava vencida (conta sem sessão de 5 h ativa só manda a semanal).
                     (
                         "limitado_5h",
-                        Some(volta_futura(atual.volta_efetiva_em, v5)),
+                        manter_trava(v5),
                         &atual.ultimo_erro_codigo,
                         &atual.fonte_ultima_marca,
                     )
@@ -993,7 +1020,7 @@ async fn reconciliar_leitura_uso(
             } else {
                 (
                     "limitado_5h",
-                    Some(volta_futura(atual.volta_efetiva_em, v5)),
+                    manter_trava(v5),
                     &atual.ultimo_erro_codigo,
                     &atual.fonte_ultima_marca,
                 )
@@ -1912,8 +1939,10 @@ async fn aplicar_failover_ou_espera(
         .agentes
         .marcar_e_listar_tentadas_parada(sessao_id, &chave_inicial);
 
-    let cfg_opt: Option<(i64, i64, i64, String)> = sqlx::query_as(
-        "SELECT troca_automatica, retornar_a_primaria, esperar_no_limite, estrategia \
+    type FilaFailoverRow = (i64, i64, i64, String, String, String);
+    let cfg_opt: Option<FilaFailoverRow> = sqlx::query_as(
+        "SELECT troca_automatica, retornar_a_primaria, esperar_no_limite, estrategia, \
+                redefinicao_modo, redefinicao_chrome_sessao \
            FROM agentes_fila_config WHERE pessoa = ?1",
     )
     .bind(&pessoa)
@@ -1921,7 +1950,14 @@ async fn aplicar_failover_ou_espera(
     .await
     .ok()
     .flatten();
-    let (troca_automatica, _retornar_primaria, esperar_no_limite, estrategia_str) = match cfg_opt {
+    let (
+        troca_automatica,
+        _retornar_primaria,
+        esperar_no_limite,
+        estrategia_str,
+        redef_modo_str,
+        redef_sessao,
+    ) = match cfg_opt {
         Some(cfg) => cfg,
         None => {
             let troca_emp: Option<String> = sqlx::query_scalar(
@@ -1940,10 +1976,14 @@ async fn aplicar_failover_ou_espera(
                 0,
                 0,
                 ESTRATEGIA_FILA_PADRAO.to_owned(),
+                crate::agentes_redefinicao::REDEFINICAO_MODO_PADRAO.to_owned(),
+                String::new(),
             )
         }
     };
     let estrategia = EstrategiaFila::parse(&estrategia_str).unwrap_or_else(EstrategiaFila::padrao);
+    let redef_modo = crate::agentes_redefinicao::ModoRedefinicao::parse(&redef_modo_str)
+        .unwrap_or_else(crate::agentes_redefinicao::ModoRedefinicao::padrao);
 
     // Conversa de rotina só troca para agente que roda rotina (`rotinas_suportadas`); sem
     // opção permitida, espera a cota voltar e avisa (nunca cai no Antigravity, #104535).
@@ -2000,6 +2040,34 @@ async fn aplicar_failover_ou_espera(
                 &chave_tentativa_failover(&cand.conta_id, modelo_ef),
             );
         }
+    }
+
+    // Passo 1.5: quando nenhuma outra conta livre do mesmo provedor assumiu,
+    // avalia redefinição gratuita de limite ("Reset for free" / banked reset) conforme política.
+    if tipo_limite != "credito_aparte"
+        && crate::agentes_redefinicao::tentar_redefinicao_no_limite(
+            srv,
+            &pessoa,
+            &conta_atual.conta_id,
+            &conta_atual.provedor,
+            redef_modo,
+            &redef_sessao,
+        )
+        .await
+    {
+        let ev_dados = json!({
+            "sessao_id": sessao_id,
+            "provedor": conta_atual.provedor,
+            "de_conta_id": conta_atual.conta_id,
+            "para_conta_id": conta_atual.conta_id,
+            "conta_id": conta_atual.conta_id,
+            "grupo_cota": grupo_atual,
+            "estado_grupo": "livre",
+            "motivo": "redefinicao_limite",
+        });
+        srv.avisar_persistido("limite.troca_aplicada", ev_dados, &pessoa, no_id);
+        retomar_turno_pos_failover(srv, no_id, sessao_id, None).await;
+        return;
     }
 
     // Passo 2 (`C6-20.3(2)`): atualiza a lista `reserva` pela equipe antes de decidir (garante
@@ -3140,10 +3208,14 @@ async fn montar_contexto_continuidade_failover(
     provedor_destino: &str,
     modelo_destino: Option<&str>,
 ) -> String {
+    // Inclui tanto `mensagem.pedaco` (respostas do agente) quanto `turno.inicio` (mensagens reais
+    // enviadas pela pessoa / colega / rotina em `dados.pedido.texto`), filtrando antes do LIMIT
+    // para que centenas de eventos `ferramenta`/`uso` não apaguem o último pedido da pessoa.
     let linhas: Vec<String> = sqlx::query_scalar(
         "SELECT envelope_json FROM eventos_consumo \
           WHERE sessao_id = ?1 AND evento_id IS NOT NULL \
-          ORDER BY evento_id DESC LIMIT 120",
+            AND (envelope_json LIKE '%\"mensagem.pedaco\"%' OR envelope_json LIKE '%\"turno.inicio\"%') \
+          ORDER BY evento_id DESC LIMIT 400",
     )
     .bind(sessao_id)
     .fetch_all(srv.banco.pool_eventos())
@@ -3153,12 +3225,65 @@ async fn montar_contexto_continuidade_failover(
     let mut blocos: Vec<String> = Vec::new();
     let mut chave_atual: Option<(String, Value)> = None;
     let mut partes_atual: Vec<String> = Vec::new();
+    let mut ultimo_pedido_pessoa: Option<String> = None;
+
+    let fechar_pendente = |chave_atual: &mut Option<(String, Value)>,
+                           partes_atual: &mut Vec<String>,
+                           blocos: &mut Vec<String>| {
+        if let Some((de_ant, _)) = chave_atual.take()
+            && !partes_atual.is_empty()
+        {
+            partes_atual.reverse();
+            let rotulo = if de_ant == "pessoa" {
+                "Pedido da pessoa"
+            } else {
+                "Resposta anterior"
+            };
+            blocos.push(format!("[{rotulo}]: {}", partes_atual.concat()));
+            partes_atual.clear();
+        }
+    };
 
     for raw in linhas {
         let Ok(e) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
-        if e["no"].as_str() != Some(no_id) || e["nome"].as_str() != Some("mensagem.pedaco") {
+        if e["no"].as_str() != Some(no_id) {
+            continue;
+        }
+        let nome = e["nome"].as_str().unwrap_or_default();
+        if nome == "turno.inicio" {
+            fechar_pendente(&mut chave_atual, &mut partes_atual, &mut blocos);
+            let d = &e["dados"];
+            let texto = d["pedido"]["texto"]
+                .as_str()
+                .or_else(|| d["texto"].as_str())
+                .unwrap_or_default()
+                .trim();
+            if texto.is_empty() {
+                continue;
+            }
+            let origem = d["origem"]
+                .as_str()
+                .or_else(|| d["pedido"]["origem"].as_str())
+                .unwrap_or("pessoa");
+            // Não duplica o próprio texto de uma troca anterior encadeada.
+            if texto.starts_with("[Troca automática no limite (") {
+                continue;
+            }
+            if ultimo_pedido_pessoa.is_none() && origem == "pessoa" {
+                ultimo_pedido_pessoa = Some(texto.to_owned());
+            }
+            let rotulo = match origem {
+                "pessoa" => "Pedido da pessoa",
+                "colega" => "Mensagem de colega",
+                "rotina" => "Disparo de rotina",
+                _ => "Pedido",
+            };
+            blocos.push(format!("[{rotulo}]: {texto}"));
+            continue;
+        }
+        if nome != "mensagem.pedaco" {
             continue;
         }
         let d = &e["dados"];
@@ -3175,15 +3300,8 @@ async fn montar_contexto_continuidade_failover(
             Some(c) if *c == chave => {
                 partes_atual.push(texto.to_owned());
             }
-            Some((de_ant, _)) => {
-                partes_atual.reverse();
-                let rotulo = if de_ant == "pessoa" {
-                    "Pedido"
-                } else {
-                    "Resposta anterior"
-                };
-                blocos.push(format!("[{rotulo}]: {}", partes_atual.concat()));
-                partes_atual.clear();
+            Some(_) => {
+                fechar_pendente(&mut chave_atual, &mut partes_atual, &mut blocos);
                 partes_atual.push(texto.to_owned());
                 chave_atual = Some(chave);
             }
@@ -3193,17 +3311,7 @@ async fn montar_contexto_continuidade_failover(
             }
         }
     }
-    if let Some((de_ant, _)) = chave_atual
-        && !partes_atual.is_empty()
-    {
-        partes_atual.reverse();
-        let rotulo = if de_ant == "pessoa" {
-            "Pedido"
-        } else {
-            "Resposta anterior"
-        };
-        blocos.push(format!("[{rotulo}]: {}", partes_atual.concat()));
-    }
+    fechar_pendente(&mut chave_atual, &mut partes_atual, &mut blocos);
     blocos.reverse();
 
     let mut selecionados: Vec<String> = Vec::new();
@@ -3230,10 +3338,20 @@ async fn montar_contexto_continuidade_failover(
          automática não é uma nova aprovação humana para deploy, gasto ou envio externo."
     );
     let rodape = "Continue exatamente de onde o trabalho anterior parou, sem refazer o que já foi concluído.";
-    if resumo.is_empty() {
-        format!("{cab}\n\n{rodape}")
-    } else {
-        format!("{cab}\n\nContexto recente da conversa anterior:\n{resumo}\n\n{rodape}")
+    let destaque_pedido = ultimo_pedido_pessoa
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let p_corte = nucleo_arquivos_eventos::texto::cortar_chars(p, 2_500, true);
+            format!("Última mensagem enviada pela pessoa antes do limite:\n{p_corte}")
+        });
+    match (resumo.is_empty(), destaque_pedido) {
+        (true, None) => format!("{cab}\n\n{rodape}"),
+        (true, Some(ped)) => format!("{cab}\n\n{ped}\n\n{rodape}"),
+        (false, None) => format!("{cab}\n\nContexto recente da conversa anterior:\n{resumo}\n\n{rodape}"),
+        (false, Some(ped)) => {
+            format!("{cab}\n\nContexto recente da conversa anterior:\n{resumo}\n\n{ped}\n\n{rodape}")
+        }
     }
 }
 
@@ -4771,6 +4889,8 @@ pub(crate) async fn obter_limites_agentes(
     let mut contas_reais_total = 0usize;
     let mut contas_reais_livres = 0usize;
     let mut proxima_volta_reais_em: Option<i64> = None;
+    let mapa_redef = crate::agentes_redefinicao::carregar_mapa_redefinicoes(pool).await;
+    let mut redefinicao_elegiveis_qtd = 0usize;
 
     let corte_credito = agora.saturating_sub(TTL_CREDITO_APARTE_S);
 
@@ -4929,12 +5049,12 @@ pub(crate) async fn obter_limites_agentes(
             continue;
         }
 
+        let alguma_livre_conta = grupos_json
+            .iter()
+            .any(|g| g["livre"].as_bool() == Some(true));
         if tipo_conta != "sem_conta" {
             contas_reais_total += 1;
-            let alguma_livre = grupos_json
-                .iter()
-                .any(|g| g["livre"].as_bool() == Some(true));
-            if alguma_livre {
+            if alguma_livre_conta {
                 contas_reais_livres += 1;
             } else {
                 for g in &grupos_json {
@@ -5027,6 +5147,19 @@ pub(crate) async fn obter_limites_agentes(
             })
             .collect();
 
+        let redef_json = crate::agentes_redefinicao::json_redefinicao_conta(
+            &provedor,
+            &tipo_conta,
+            mapa_redef.get(&conta_id),
+            agora,
+        );
+        if estado_conta == "ativa"
+            && redef_json["suportada"].as_bool() == Some(true)
+            && (redef_json["disponivel"].as_bool() == Some(true) || !alguma_livre_conta)
+        {
+            redefinicao_elegiveis_qtd += 1;
+        }
+
         let mut conta_obj = json!({
             "provedor": provedor,
             "conta_id": conta_id,
@@ -5035,6 +5168,7 @@ pub(crate) async fn obter_limites_agentes(
             "estado_conta": estado_conta,
             "grupos": grupos_json,
             "semanas_anteriores": semanas_json,
+            "redefinicao": redef_json,
         });
         if !restr_json.is_empty() {
             conta_obj["modelos_restritos"] = json!(restr_json);
@@ -5083,6 +5217,18 @@ pub(crate) async fn obter_limites_agentes(
         .map_err(|e| ErroApi::interno(&e.to_string()))?
     };
 
+    let redef_modo_pessoa = sqlx::query_scalar::<_, String>(
+        "SELECT redefinicao_modo FROM agentes_fila_config WHERE pessoa = ?1",
+    )
+    .bind(&ator.pessoa)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .and_then(|s| crate::agentes_redefinicao::ModoRedefinicao::parse(&s))
+    .unwrap_or_else(crate::agentes_redefinicao::ModoRedefinicao::padrao)
+    .as_str();
+
     let mut resp = json!({
         "ok": true,
         "atualizado_em": agora,
@@ -5091,6 +5237,8 @@ pub(crate) async fn obter_limites_agentes(
         "esperas_ativas_qtd": esperas_ativas_qtd,
         "sem_cota_total": contas_reais_total > 0 && contas_reais_livres == 0,
         "proxima_volta_em": proxima_volta_reais_em,
+        "redefinicao_modo": redef_modo_pessoa,
+        "redefinicao_elegiveis_qtd": redefinicao_elegiveis_qtd,
     });
 
     if incluir_esperas {

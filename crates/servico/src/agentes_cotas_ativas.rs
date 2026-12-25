@@ -340,6 +340,7 @@ pub async fn rodada(srv: &Arc<Srv>, cfg: &ConfigCotasAtivas) -> RelatorioMedicao
         }
     }
     crate::agentes_limites::verificar_avisos_sobra_24h(srv).await;
+    crate::agentes_redefinicao::verificar_avisos_redefinicao_expirando(srv).await;
     rel
 }
 

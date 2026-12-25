@@ -77,6 +77,10 @@ const ESCOPO_COFRE_PROXIES: &str = "proxies";
 const URL_SONDA_PADRAO: &str = "https://api.ipify.org?format=json";
 const USER_AGENT_PROXY: &str = "CorpPane-Proxy/1.0";
 const TIMEOUT_CONECTAR_PROXY_MS: u64 = 10_000;
+/// Quantos IPs já validados do destino uma abertura de túnel tenta, no máximo.
+const MAX_IPS_DESTINO_POR_TUNEL: usize = 3;
+/// Com menos prazo restante do que isto, não vale abrir outra conexão ao proxy para tentar outro IP.
+const PRAZO_MIN_OUTRO_IP_MS: u64 = 500;
 const TIMEOUT_SONDA_MANUAL_MS: u64 = 12_000;
 const TIMEOUT_SONDA_AUTO_MS: u64 = 4_000;
 const TIMEOUT_REQ_PADRAO_MS: u64 = 15_000;
@@ -908,6 +912,15 @@ struct SpecProxyDial {
     auth: Option<(String, Segredo)>,
 }
 
+/// Por que uma tentativa de túnel até um IP do destino não saiu.
+enum FalhaTunel {
+    /// O proxy não atendeu, não autenticou ou respondeu torto: outro IP do destino não muda nada.
+    Proxy(String),
+    /// O proxy atendeu e não chegou a este IP (recusou, caiu ou deixou o prazo passar no CONNECT):
+    /// outro IP do mesmo destino pode servir.
+    Destino(String),
+}
+
 fn cabecalho_proxy_auth(auth: Option<&(String, Segredo)>) -> Option<String> {
     let (user, pass) = auth?;
     if user.is_empty() && pass.is_empty() {
@@ -944,6 +957,9 @@ async fn conectar_socket_proxy(
     }
 }
 
+/// Saudação, autenticação e pedido CONNECT do SOCKS5, as duas fases sob um prazo só. A fase em que
+/// a falha acontece diz de quem ela é: até a autenticação, do proxy; do pedido CONNECT em diante,
+/// do endereço pedido.
 async fn handshake_socks5(
     stream: &mut FluxoBox,
     spec: &SpecProxyDial,
@@ -951,7 +967,9 @@ async fn handshake_socks5(
     dest_ip_opcional: Option<IpAddr>,
     dest_porta: u16,
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<(), FalhaTunel> {
+    const PRAZO_ESTOURADO: &str = "Timeout durante handshake SOCKS5 com o proxy.";
+    let inicio = Instant::now();
     tokio::time::timeout(timeout, async {
         let tem_auth = spec
             .auth
@@ -1009,7 +1027,13 @@ async fn handshake_socks5(
             }
             m => return Err(format!("Proxy SOCKS5 pediu método não suportado ({m:#x}).")),
         }
+        Ok(())
+    })
+    .await
+    .map_err(|_| FalhaTunel::Proxy(PRAZO_ESTOURADO.to_owned()))?
+    .map_err(FalhaTunel::Proxy)?;
 
+    tokio::time::timeout(timeout.saturating_sub(inicio.elapsed()), async {
         // CONNECT request
         let mut req = Vec::with_capacity(262);
         req.extend_from_slice(&[0x05, 0x01, 0x00]);
@@ -1104,7 +1128,8 @@ async fn handshake_socks5(
         Ok(())
     })
     .await
-    .map_err(|_| "Timeout durante handshake SOCKS5 com o proxy.".to_owned())?
+    .map_err(|_| FalhaTunel::Destino(PRAZO_ESTOURADO.to_owned()))?
+    .map_err(FalhaTunel::Destino)
 }
 
 async fn ler_ate_fim_cabecalhos(stream: &mut FluxoBox) -> Result<(Vec<u8>, Vec<u8>), String> {
@@ -1130,13 +1155,15 @@ async fn ler_ate_fim_cabecalhos(stream: &mut FluxoBox) -> Result<(Vec<u8>, Vec<u
     }
 }
 
+/// Pede o túnel a um proxy HTTP/HTTPS (`CONNECT ip:porta`). Status fora de 2xx é o proxy recusando
+/// o endereço pedido, salvo 401, 407 e 429, em que a recusa é a quem pede.
 async fn http_proxy_connect(
     stream: &mut FluxoBox,
     spec: &SpecProxyDial,
     dest_host: &str,
     dest_porta: u16,
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<(), FalhaTunel> {
     tokio::time::timeout(timeout, async {
         let autoridade = if dest_host.contains(':') && !dest_host.starts_with('[') {
             format!("[{dest_host}]:{dest_porta}")
@@ -1152,11 +1179,12 @@ async fn http_proxy_connect(
             req.push_str("\r\n");
         }
         req.push_str("\r\n");
-        stream
-            .write_all(req.as_bytes())
+        stream.write_all(req.as_bytes()).await.map_err(|e| {
+            FalhaTunel::Proxy(format!("Falha ao enviar CONNECT ao proxy HTTP: {e}"))
+        })?;
+        let (cab, _sobra) = ler_ate_fim_cabecalhos(stream)
             .await
-            .map_err(|e| format!("Falha ao enviar CONNECT ao proxy HTTP: {e}"))?;
-        let (cab, _sobra) = ler_ate_fim_cabecalhos(stream).await?;
+            .map_err(FalhaTunel::Proxy)?;
         let texto = String::from_utf8_lossy(&cab);
         let primeira = texto.split("\r\n").next().unwrap_or("");
         let mut partes = primeira.split_whitespace();
@@ -1164,14 +1192,23 @@ async fn http_proxy_connect(
         let status: u16 = partes
             .next()
             .and_then(|s| s.parse().ok())
-            .ok_or_else(|| "Proxy HTTP devolveu linha de status inválida no CONNECT.".to_owned())?;
+            .ok_or_else(|| {
+                FalhaTunel::Proxy(
+                    "Proxy HTTP devolveu linha de status inválida no CONNECT.".to_owned(),
+                )
+            })?;
         if !(200..300).contains(&status) {
-            return Err(format!("Proxy HTTP recusou túnel CONNECT (HTTP {status})."));
+            let msg = format!("Proxy HTTP recusou túnel CONNECT (HTTP {status}).");
+            return Err(if matches!(status, 401 | 407 | 429) {
+                FalhaTunel::Proxy(msg)
+            } else {
+                FalhaTunel::Destino(msg)
+            });
         }
         Ok(())
     })
     .await
-    .map_err(|_| "Timeout no CONNECT via proxy HTTP.".to_owned())?
+    .map_err(|_| FalhaTunel::Destino("Timeout no CONNECT via proxy HTTP.".to_owned()))?
 }
 
 fn formatar_ip_host(ip: IpAddr) -> String {
@@ -1190,18 +1227,47 @@ fn formatar_ip_hp(ip: IpAddr, porta: u16, esquema: EsquemaHttp) -> String {
     }
 }
 
-async fn conectar_tunel_via_proxy(
+/// Ordem em que os IPs já validados do destino são tentados, até `MAX_IPS_DESTINO_POR_TUNEL`: o
+/// primeiro que o resolvedor entregou; depois o primeiro da outra família (proxy sem saída IPv6,
+/// ou sem IPv4, falha na família inteira); e, das duas famílias em diante, os IPv4 antes dos IPv6,
+/// porque saída IPv4 quase todo proxy tem.
+fn ordem_ips_destino(dest_ips: &[IpAddr]) -> Vec<IpAddr> {
+    let mut ordem: Vec<IpAddr> = Vec::with_capacity(MAX_IPS_DESTINO_POR_TUNEL);
+    let Some(primeiro) = dest_ips.first().copied() else {
+        return ordem;
+    };
+    let outra_familia = dest_ips
+        .iter()
+        .copied()
+        .find(|ip| ip.is_ipv4() != primeiro.is_ipv4());
+    let so_v4 = dest_ips.iter().copied().filter(IpAddr::is_ipv4);
+    let so_v6 = dest_ips.iter().copied().filter(IpAddr::is_ipv6);
+    let candidatos = std::iter::once(primeiro)
+        .chain(outra_familia)
+        .chain(so_v4)
+        .chain(so_v6);
+    for ip in candidatos {
+        if ordem.len() >= MAX_IPS_DESTINO_POR_TUNEL {
+            break;
+        }
+        if !ordem.contains(&ip) {
+            ordem.push(ip);
+        }
+    }
+    ordem
+}
+
+/// Uma conexão nova ao proxy e o pedido de túnel até um IP do destino.
+async fn tentar_tunel_ate_ip(
     spec: &SpecProxyDial,
     dest_host: &str,
-    dest_ips: &[IpAddr],
+    ip: IpAddr,
     dest_porta: u16,
     timeout: Duration,
-) -> Result<FluxoBox, String> {
-    let ip = dest_ips
-        .first()
-        .copied()
-        .ok_or_else(|| "Sem IP resolvido para destino do proxy.".to_owned())?;
-    let mut stream = conectar_socket_proxy(spec, timeout).await?;
+) -> Result<FluxoBox, FalhaTunel> {
+    let mut stream = conectar_socket_proxy(spec, timeout)
+        .await
+        .map_err(FalhaTunel::Proxy)?;
     match spec.protocolo {
         ProtocoloProxy::Socks5h | ProtocoloProxy::Socks5 => {
             handshake_socks5(&mut stream, spec, dest_host, Some(ip), dest_porta, timeout).await?;
@@ -1212,6 +1278,57 @@ async fn conectar_tunel_via_proxy(
         }
     }
     Ok(stream)
+}
+
+/// Abre o túnel até o destino pelo proxy, sempre por IP já validado (o proxy nunca resolve nome).
+///
+/// Quando o proxy responde que não chegou ao primeiro IP, tenta os outros que o resolvedor deu,
+/// na ordem de `ordem_ips_destino`: é o caso do destino com IPv6 pedido a um proxy sem saída IPv6.
+/// Falha do próprio proxy (conexão, TLS, senha) encerra na hora, sem repetir. A primeira tentativa
+/// tem o prazo inteiro, como sempre teve; as seguintes gastam só o que sobrou dele, para o pior
+/// caso de uma abertura de túnel não crescer.
+///
+/// HTTP em claro por proxy HTTP/HTTPS não passa por aqui (vai em URI absoluta com o primeiro IP):
+/// lá a falha do proxy em alcançar o IP chega como resposta HTTP, igual à de um destino com erro,
+/// e por isso não há segunda tentativa.
+async fn conectar_tunel_via_proxy(
+    spec: &SpecProxyDial,
+    dest_host: &str,
+    dest_ips: &[IpAddr],
+    dest_porta: u16,
+    timeout: Duration,
+) -> Result<FluxoBox, String> {
+    let inicio = Instant::now();
+    let mut ultima_recusa: Option<String> = None;
+    let mut recusados = 0usize;
+    for ip in ordem_ips_destino(dest_ips) {
+        let prazo = if recusados == 0 {
+            timeout
+        } else {
+            timeout.saturating_sub(inicio.elapsed())
+        };
+        if recusados > 0 && prazo < Duration::from_millis(PRAZO_MIN_OUTRO_IP_MS) {
+            break;
+        }
+        match tentar_tunel_ate_ip(spec, dest_host, ip, dest_porta, prazo).await {
+            Ok(stream) => return Ok(stream),
+            Err(FalhaTunel::Destino(e)) => {
+                ultima_recusa = Some(e);
+                recusados += 1;
+            }
+            // Se um IP já foi recusado, o erro dele explica mais do que a queda do proxy numa
+            // tentativa extra de prazo curto.
+            Err(FalhaTunel::Proxy(e)) if ultima_recusa.is_none() => return Err(e),
+            Err(FalhaTunel::Proxy(_)) => break,
+        }
+    }
+    match ultima_recusa {
+        None => Err("Sem IP resolvido para destino do proxy.".to_owned()),
+        Some(e) if recusados > 1 => Err(format!(
+            "{e} Foram tentados {recusados} endereços do destino."
+        )),
+        Some(e) => Err(e),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -5351,6 +5468,393 @@ mod testes {
             "bruto={bruto}"
         );
         assert!(bruto.contains("Host: localhost:8080\r\n"), "bruto={bruto}");
+    }
+
+    fn ip_teste(texto: &str) -> IpAddr {
+        texto.parse::<IpAddr>().unwrap()
+    }
+
+    /// Proxy SOCKS5 de teste sem saída IPv6: a pedido com ATYP=0x04 responde `rep_v6`; a pedido
+    /// IPv4 responde `rep_v4` (0x00 liga de verdade no destino). Anota o ATYP de cada CONNECT.
+    async fn subir_socks5_sem_saida_ipv6(
+        rep_v6: u8,
+        rep_v4: u8,
+    ) -> (u16, Arc<Mutex<Vec<u8>>>, JoinHandle<()>) {
+        let atyps = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let atyps_c = Arc::clone(&atyps);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let porta = listener.local_addr().unwrap().port();
+        let h = tokio::spawn(async move {
+            loop {
+                let Ok((mut cli, _)) = listener.accept().await else {
+                    break;
+                };
+                let atyps_t = Arc::clone(&atyps_c);
+                tokio::spawn(async move {
+                    let mut saudacao = [0u8; 3];
+                    if cli.read_exact(&mut saudacao).await.is_err() {
+                        return;
+                    }
+                    let _ = cli.write_all(&[0x05, 0x00]).await;
+                    let mut req = [0u8; 4];
+                    if cli.read_exact(&mut req).await.is_err() {
+                        return;
+                    }
+                    travar(&atyps_t).push(req[3]);
+                    match req[3] {
+                        0x04 => {
+                            let mut resto = [0u8; 18];
+                            let _ = cli.read_exact(&mut resto).await;
+                            let _ = cli
+                                .write_all(&[0x05, rep_v6, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                                .await;
+                        }
+                        0x01 => {
+                            let mut resto = [0u8; 6];
+                            if cli.read_exact(&mut resto).await.is_err() {
+                                return;
+                            }
+                            if rep_v4 != 0x00 {
+                                let _ = cli
+                                    .write_all(&[0x05, rep_v4, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                                    .await;
+                                return;
+                            }
+                            let ip = Ipv4Addr::new(resto[0], resto[1], resto[2], resto[3]);
+                            let porta_dest = u16::from_be_bytes([resto[4], resto[5]]);
+                            let Ok(mut dest) = TcpStream::connect((ip, porta_dest)).await else {
+                                let _ = cli
+                                    .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                                    .await;
+                                return;
+                            };
+                            let _ = cli
+                                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                                .await;
+                            let _ = copy_bidirectional(&mut cli, &mut dest).await;
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+        (porta, atyps, h)
+    }
+
+    fn spec_socks5_local(porta: u16) -> SpecProxyDial {
+        SpecProxyDial {
+            protocolo: ProtocoloProxy::Socks5h,
+            host: "127.0.0.1".to_owned(),
+            porta,
+            auth: None,
+        }
+    }
+
+    #[test]
+    fn ordem_ips_destino_troca_de_familia_prefere_ipv4_e_respeita_o_teto() {
+        let (v6a, v6b, v6c) = (
+            ip_teste("2001:db8::1"),
+            ip_teste("2001:db8::2"),
+            ip_teste("2001:db8::3"),
+        );
+        let (v4a, v4b, v4c, v4d) = (
+            ip_teste("198.51.100.1"),
+            ip_teste("198.51.100.2"),
+            ip_teste("198.51.100.3"),
+            ip_teste("198.51.100.4"),
+        );
+        // AAAA antes do A, como o resolvedor entrega numa máquina com IPv6: a segunda tentativa
+        // já é na outra família, e a terceira fica no IPv4 em vez de voltar ao outro IPv6.
+        assert_eq!(
+            ordem_ips_destino(&[v6a, v6b, v4a, v4b]),
+            vec![v6a, v4a, v4b]
+        );
+        // A antes do AAAA: troca de família na segunda e volta ao IPv4 na terceira.
+        assert_eq!(
+            ordem_ips_destino(&[v4a, v4b, v6a, v6b]),
+            vec![v4a, v6a, v4b]
+        );
+        // Uma família só: a ordem do resolvedor, até o teto.
+        assert_eq!(
+            ordem_ips_destino(&[v4a, v4b, v4c, v4d]),
+            vec![v4a, v4b, v4c]
+        );
+        assert_eq!(ordem_ips_destino(&[v6a, v6b, v6c]), vec![v6a, v6b, v6c]);
+        // IP repetido não gasta tentativa.
+        assert_eq!(ordem_ips_destino(&[v4a, v4a, v4b]), vec![v4a, v4b]);
+        assert_eq!(ordem_ips_destino(&[v6a]), vec![v6a]);
+        assert!(ordem_ips_destino(&[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn tunel_socks5_passa_ao_ipv4_quando_o_proxy_nao_alcanca_o_ipv6() {
+        let (t_port, _t_task) = subir_target_http_mock().await;
+        let (s_port, atyps, _s_task) = subir_socks5_sem_saida_ipv6(0x04, 0x00).await;
+        let ips = [
+            ip_teste("2001:db8::1"),
+            ip_teste("2001:db8::2"),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ];
+        let mut tunel = conectar_tunel_via_proxy(
+            &spec_socks5_local(s_port),
+            "exemplo.invalid",
+            &ips,
+            t_port,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        // Recusado o IPv6, o pedido seguinte já foi ao IPv4, sem gastar tentativa no outro IPv6.
+        assert_eq!(travar(&atyps).as_slice(), &[0x04, 0x01]);
+
+        // E o túnel devolvido é o que chega ao destino.
+        tunel
+            .write_all(b"GET /ip HTTP/1.1\r\nHost: exemplo.invalid\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut bruto = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), tunel.read_to_end(&mut bruto))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp = String::from_utf8_lossy(&bruto);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+        assert!(resp.contains(r#"{"ip":"198.51.100.10"}"#), "resp={resp}");
+    }
+
+    #[tokio::test]
+    async fn requisicao_por_socks5_sem_ipv6_chega_ao_destino_que_resolve_nas_duas_familias() {
+        let (t_port, _t_task) = subir_target_http_mock().await;
+        let (s_port, atyps, _s_task) = subir_socks5_sem_saida_ipv6(0x04, 0x00).await;
+        // `localhost` resolve em `::1` e `127.0.0.1` (a ordem é da máquina); o destino só escuta
+        // em IPv4 e o proxy só sai por IPv4.
+        let url = format!("http://localhost:{t_port}/ip");
+        let r = requisitar_via_proxy(
+            &spec_socks5_local(s_port),
+            PedidoProxy {
+                url_inicial: &url,
+                metodo: "GET",
+                cabecalhos: &[],
+                corpo: None,
+                max_bytes: 4096,
+                timeout: Duration::from_secs(3),
+                permitir_loopback_teste: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(extrair_ip_saida(&r.corpo).as_deref(), Some("198.51.100.10"));
+        assert_eq!(travar(&atyps).last().copied(), Some(0x01));
+    }
+
+    #[tokio::test]
+    async fn tunel_socks5_devolve_a_ultima_recusa_e_quantos_enderecos_tentou() {
+        let (s_port, atyps, _s_task) = subir_socks5_sem_saida_ipv6(0x04, 0x05).await;
+        let spec = spec_socks5_local(s_port);
+        let ips = [ip_teste("2001:db8::1"), ip_teste("198.51.100.42")];
+        let err =
+            conectar_tunel_via_proxy(&spec, "exemplo.invalid", &ips, 443, Duration::from_secs(2))
+                .await
+                .err()
+                .unwrap();
+        assert_eq!(travar(&atyps).as_slice(), &[0x04, 0x01]);
+        assert_eq!(
+            err,
+            "SOCKS5 CONNECT falhou (conexão recusada pelo destino, rep=5). \
+             Foram tentados 2 endereços do destino."
+        );
+
+        // Com um IP só, a mensagem é a de sempre.
+        let err_um = conectar_tunel_via_proxy(
+            &spec,
+            "exemplo.invalid",
+            &ips[..1],
+            443,
+            Duration::from_secs(2),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(
+            err_um,
+            "SOCKS5 CONNECT falhou (destino inacessível pelo proxy, rep=4)."
+        );
+
+        // Destino com muitos IPs, todos recusados: para no teto de tentativas.
+        travar(&atyps).clear();
+        let muitos = [
+            ip_teste("2001:db8::1"),
+            ip_teste("2001:db8::2"),
+            ip_teste("2001:db8::3"),
+            ip_teste("2001:db8::4"),
+        ];
+        let err_teto = conectar_tunel_via_proxy(
+            &spec,
+            "exemplo.invalid",
+            &muitos,
+            443,
+            Duration::from_secs(2),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(travar(&atyps).len(), MAX_IPS_DESTINO_POR_TUNEL);
+        assert!(
+            err_teto.ends_with("Foram tentados 3 endereços do destino."),
+            "err={err_teto}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tunel_http_connect_tenta_outro_ip_no_502_e_nao_repete_no_407() {
+        // Proxy HTTP de teste: anota a linha de cada CONNECT; a alvo IPv6 (entre colchetes)
+        // responde o primeiro status, aos demais o segundo.
+        async fn subir(
+            status_v6: u16,
+            status_v4: u16,
+        ) -> (u16, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+            let linhas = Arc::new(Mutex::new(Vec::<String>::new()));
+            let linhas_c = Arc::clone(&linhas);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let porta = listener.local_addr().unwrap().port();
+            let h = tokio::spawn(async move {
+                loop {
+                    let Ok((mut cli, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let linhas_t = Arc::clone(&linhas_c);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 512];
+                        let n = cli.read(&mut buf).await.unwrap_or(0);
+                        let linha = String::from_utf8_lossy(&buf[..n])
+                            .split("\r\n")
+                            .next()
+                            .unwrap_or("")
+                            .to_owned();
+                        let status = if linha.starts_with("CONNECT [") {
+                            status_v6
+                        } else {
+                            status_v4
+                        };
+                        travar(&linhas_t).push(linha);
+                        let _ = cli
+                            .write_all(format!("HTTP/1.1 {status} Teste\r\n\r\n").as_bytes())
+                            .await;
+                    });
+                }
+            });
+            (porta, linhas, h)
+        }
+        let spec_http = |porta: u16| SpecProxyDial {
+            protocolo: ProtocoloProxy::Http,
+            host: "127.0.0.1".to_owned(),
+            porta,
+            auth: None,
+        };
+        let ips = [ip_teste("2001:db8::1"), ip_teste("198.51.100.42")];
+
+        // 502 no IPv6: o proxy não chegou naquele endereço, o IPv4 serve.
+        let (p_502, linhas_502, _t_502) = subir(502, 200).await;
+        let _ = conectar_tunel_via_proxy(
+            &spec_http(p_502),
+            "exemplo.invalid",
+            &ips,
+            443,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            travar(&linhas_502).as_slice(),
+            &[
+                "CONNECT [2001:db8::1]:443 HTTP/1.1".to_owned(),
+                "CONNECT 198.51.100.42:443 HTTP/1.1".to_owned(),
+            ]
+        );
+
+        // 407 é o proxy recusando quem pede: outro IP não muda nada, uma conexão só.
+        let (p_407, linhas_407, _t_407) = subir(407, 407).await;
+        let err = conectar_tunel_via_proxy(
+            &spec_http(p_407),
+            "exemplo.invalid",
+            &ips,
+            443,
+            Duration::from_secs(2),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err, "Proxy HTTP recusou túnel CONNECT (HTTP 407).");
+        assert_eq!(travar(&linhas_407).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tunel_nao_troca_de_ip_quando_a_falha_e_do_proxy_ou_o_prazo_acabou() {
+        // Proxy SOCKS5 de teste: conta as conexões; com `aceita` falso recusa a autenticação,
+        // com `aceita` verdadeiro aceita a saudação e nunca responde ao CONNECT.
+        async fn subir(aceita: bool) -> (u16, Arc<Mutex<usize>>, JoinHandle<()>) {
+            let conexoes = Arc::new(Mutex::new(0usize));
+            let conexoes_c = Arc::clone(&conexoes);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let porta = listener.local_addr().unwrap().port();
+            let h = tokio::spawn(async move {
+                loop {
+                    let Ok((mut cli, _)) = listener.accept().await else {
+                        break;
+                    };
+                    *travar(&conexoes_c) += 1;
+                    tokio::spawn(async move {
+                        let mut saudacao = [0u8; 3];
+                        if cli.read_exact(&mut saudacao).await.is_err() {
+                            return;
+                        }
+                        if !aceita {
+                            let _ = cli.write_all(&[0x05, 0xFF]).await;
+                            return;
+                        }
+                        let _ = cli.write_all(&[0x05, 0x00]).await;
+                        let mut pedido = [0u8; 64];
+                        let _ = cli.read(&mut pedido).await;
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    });
+                }
+            });
+            (porta, conexoes, h)
+        }
+        let ips = [ip_teste("2001:db8::1"), ip_teste("198.51.100.42")];
+
+        let (p_auth, conexoes_auth, _t_auth) = subir(false).await;
+        let err_auth = conectar_tunel_via_proxy(
+            &spec_socks5_local(p_auth),
+            "exemplo.invalid",
+            &ips,
+            443,
+            Duration::from_secs(2),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(
+            err_auth,
+            "Proxy SOCKS5 não aceitou nenhum método de autenticação."
+        );
+        assert_eq!(*travar(&conexoes_auth), 1);
+
+        // O CONNECT que estoura o prazo gastou o prazo inteiro: não sobra tempo para outro IP.
+        let (p_mudo, conexoes_mudo, _t_mudo) = subir(true).await;
+        let err_prazo = conectar_tunel_via_proxy(
+            &spec_socks5_local(p_mudo),
+            "exemplo.invalid",
+            &ips,
+            443,
+            Duration::from_millis(800),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err_prazo, "Timeout durante handshake SOCKS5 com o proxy.");
+        assert_eq!(*travar(&conexoes_mudo), 1);
     }
 
     #[tokio::test]

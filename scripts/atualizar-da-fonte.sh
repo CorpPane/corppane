@@ -49,7 +49,8 @@ DADOS_DIR="/var/lib/corppane/prod"
 SERVICO_UNIT="corppane-servico@prod"
 MOTOR_UNIT=""
 MOTOR_USER=0
-SAUDE_URL="http://127.0.0.1:4190/saude"
+SAUDE_URL=""
+SAUDE_URL_EXPLICITA=0
 TIMEOUT_SAUDE=120
 SEM_PULL=0
 SEM_MOTOR=0
@@ -68,7 +69,7 @@ while [ "$#" -gt 0 ]; do
     --servico) SERVICO_UNIT="${2:?--servico exige valor}"; shift 2 ;;
     --servico-motor) MOTOR_UNIT="${2:?--servico-motor exige valor}"; shift 2 ;;
     --motor-user) MOTOR_USER=1; shift ;;
-    --saude-url) SAUDE_URL="${2:?--saude-url exige valor}"; shift 2 ;;
+    --saude-url) SAUDE_URL="${2:?--saude-url exige valor}"; SAUDE_URL_EXPLICITA=1; shift 2 ;;
     --timeout-saude) TIMEOUT_SAUDE="${2:?--timeout-saude exige valor}"; shift 2 ;;
     --sem-pull) SEM_PULL=1; shift ;;
     --sem-motor) SEM_MOTOR=1; shift ;;
@@ -134,6 +135,28 @@ for cmd in git cargo curl; do
   fi
 done
 
+# Auto-detecta a URL de /saude a partir de `endereco_api` em servico.toml quando `--saude-url`
+# não foi passado explicitamente (evita timeout/rollback quando o servidor usa porta 8080 ou outra).
+if [ "$SAUDE_URL_EXPLICITA" -eq 0 ]; then
+  ENDERECO_API=""
+  for cfg_cand in "/etc/corppane/servico.toml" "$DADOS_DIR/servico.toml" "$HOME/.config/corppane/servico.toml"; do
+    if [ -r "$cfg_cand" ]; then
+      ENDERECO_API="$(sed -nE 's/^[[:space:]]*endereco_api[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$cfg_cand" | head -n 1 || true)"
+      [ -n "$ENDERECO_API" ] && break
+    fi
+  done
+  if [ -n "$ENDERECO_API" ]; then
+    SAUDE_URL="http://${ENDERECO_API}/saude"
+  else
+    SAUDE_URL="http://127.0.0.1:4190/saude"
+  fi
+fi
+
+# Permite rodar o atualizador como root mesmo quando o clone pertence a usuário não-root.
+git_repo() {
+  git -c "safe.directory=$REPO" -C "$REPO" "$@"
+}
+
 ARQ="$(uname -m)"
 if [ -z "${CARGO_BUILD_JOBS:-}" ] && [ -r /proc/meminfo ]; then
   MEM_MB="$(awk '/^MemTotal:/ { printf "%d", $2/1024 }' /proc/meminfo)"
@@ -143,29 +166,29 @@ if [ -z "${CARGO_BUILD_JOBS:-}" ] && [ -r /proc/meminfo ]; then
   fi
 fi
 
-HEAD_ANTES="$(git -C "$REPO" rev-parse --short HEAD)"
-log "Arquitetura: $ARQ · Repo: $REPO ($HEAD_ANTES) · Remoto: $REMOTO · Branch: $BRANCH${VERSAO_ALVO:+ · Alvo: $VERSAO_ALVO}"
+HEAD_ANTES="$(git_repo rev-parse --short HEAD)"
+log "Arquitetura: $ARQ · Repo: $REPO ($HEAD_ANTES) · Remoto: $REMOTO · Branch: $BRANCH${VERSAO_ALVO:+ · Alvo: $VERSAO_ALVO} · Saúde: $SAUDE_URL"
 
 if [ "$SEM_PULL" -eq 0 ]; then
   if [ "$SECO" -eq 1 ]; then
-    log "[seco] git -C \"$REPO\" fetch --quiet -- \"$REMOTO\" \"$BRANCH\" && merge --ff-only FETCH_HEAD"
+    log "[seco] git -c safe.directory=\"$REPO\" -C \"$REPO\" fetch --quiet -- \"$REMOTO\" \"$BRANCH\" && merge --ff-only FETCH_HEAD"
   else
-    if [ -n "$(git -C "$REPO" status --porcelain)" ]; then
+    if [ -n "$(git_repo status --porcelain)" ]; then
       echo "Erro: árvore Git em $REPO tem alterações locais não commitadas. Limpe ou use --sem-pull." >&2
       exit 1
     fi
-    GIT_TERMINAL_PROMPT=0 git -C "$REPO" fetch --quiet -- "$REMOTO" "$BRANCH"
-    ALVO_SHA="$(git -C "$REPO" rev-parse --short FETCH_HEAD)"
+    GIT_TERMINAL_PROMPT=0 git_repo fetch --quiet -- "$REMOTO" "$BRANCH"
+    ALVO_SHA="$(git_repo rev-parse --short FETCH_HEAD)"
     if [ "$HEAD_ANTES" = "$ALVO_SHA" ] && [ "$FORCAR" -eq 0 ]; then
       log "Já está na versão mais recente ($HEAD_ANTES). Use --forcar para recompilar mesmo assim."
       exit 0
     fi
-    git -C "$REPO" checkout --quiet "$BRANCH"
-    git -C "$REPO" merge --ff-only --quiet FETCH_HEAD
+    git_repo checkout --quiet "$BRANCH"
+    git_repo merge --ff-only --quiet FETCH_HEAD
   fi
 fi
 
-HEAD_NOVO="$(git -C "$REPO" rev-parse --short HEAD)"
+HEAD_NOVO="$(git_repo rev-parse --short HEAD)"
 BINS_ARGS=(--bin servico)
 if [ "$SEM_MOTOR" -eq 0 ]; then
   BINS_ARGS+=(--bin motor)

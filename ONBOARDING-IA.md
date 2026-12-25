@@ -9,7 +9,7 @@
 1. **Nunca peça segredos, tokens, senhas ou chaves de API no chat.** Tudo entra por terminal local, Cofre, arquivo `0600` ou `stdin`.
 2. **Linux `x86_64` e `aarch64` (ARM64) são ambos suportados** compilando direto do código-fonte (ex.: Oracle Cloud ARM, Hetzner CAX/CPX, Hostinger, DigitalOcean, Raspberry Pi 5 / Graviton). Em VPS com menos de 6 GB de RAM, configure swap e use `CARGO_BUILD_JOBS=2`.
 3. **Atualização 1-clique pela tela funciona em x86_64 e ARM64 direto do código-fonte** (qualquer servidor Git, sem GitHub pago) assim que `[cadernos.c8_instalacao]` (`repo_dir` + `gatilho_atualizacao`) e `deploy/systemd/corppane-atualizar.path` estiverem ativos (Passo 9). Sem essa configuração em `servico.toml`, o botão *Procurar agora* fica desabilitado e a atualização pode ser feita manualmente por [`scripts/atualizar-da-fonte.sh`](scripts/atualizar-da-fonte.sh).
-4. **Antes de conectar contas por assinatura na tela (`login_assinatura`),** confira que `~/.config/motor/politica.toml` tem **ambas** as flags (`permitir_login_no_agente = true` **e** `permitir_login_conduzido = true`) e que a versão do adaptador/CLI instalada bate com `dados/agentes.toml`.
+4. **Antes de conectar contas pela tela (`chave_api` ou `login_assinatura`),** confira que `~/.config/motor/politica.toml` tem `permitir_perfis_geridos = true` (obrigatório para qualquer conta gerida pelo portal) e, para login por assinatura, também `permitir_login_no_agente = true` + `permitir_login_conduzido = true`, além da versão do adaptador/CLI compatível com `dados/agentes.toml`.
 5. Toda instalação de App isolado ou Plugin externo da Biblioteca (`catalogo/biblioteca.json`) exige auditoria em leitura do código antes de instalar.
 
 ---
@@ -37,22 +37,22 @@ Pergunte à pessoa antes de compilar ou subir qualquer serviço:
    - **A. Local na própria máquina** (`localhost`, Linux / WSL2 / Docker).
    - **B. VPS Linux dedicada** (`x86_64` ou `ARM64`, Ubuntu/Debian com `systemd`).
    - **C. VPS leve 24/7 + PC desktop como núcleo pesado (recomendado):** servidor principal + rotinas 24/7 numa VPS econômica e um ou mais PCs Windows/Linux conectados como nós pareados para builds, testes e carga pesada (`[distribuicao] ligada = true`).
-2. **Como você quer acessar o portal web externamente?**
+3. **Como você quer acessar o portal web externamente?**
    - **A. Só local** (`http://127.0.0.1:PORTA` ou rede privada/Tailscale).
    - **B. Cloudflare Tunnel (`cloudflared`) + Cloudflare Access (Zero Trust)** — recomendado para VPS sem expor portas públicas.
    - **C. Proxy reverso próprio (Nginx/Caddy) com TLS.**
-3. **Qual agente de IA você quer conectar primeiro e com qual tipo de credencial?**
+4. **Qual agente de IA você quer conectar primeiro e com qual tipo de credencial?**
    - **Agentes suportados:** `claude` (Opus/Sonnet 5.6), `opencode`, `codex`, `gemini`, `grok`, `antigravity`, `deepseek`.
-   - **Credencial:** **Chave de API** (padrão recomendado; zero fluxo interativo) ou **Login de assinatura conduzido** (pelo portal web, exige `permitir_login_no_agente = true` + `permitir_login_conduzido = true` na `politica.toml`).
-4. **Quer conectar servidores SSH remotos ou pools de proxies já agora?**
+   - **Credencial:** **Chave de API** (padrão recomendado; zero fluxo interativo) ou **Login de assinatura conduzido** (pelo portal web, exige `permitir_perfis_geridos = true` + `permitir_login_no_agente = true` + `permitir_login_conduzido = true` na `politica.toml`).
+5. **Quer conectar servidores SSH remotos ou pools de proxies já agora?**
    - Servidores SSH (direto, `ProxyJump` Bastion até 2 saltos, `cloudflared_access`).
    - Pools de proxies (`socks5h`, `socks5`, `http`, `https`, Cloudflare WARP local).
    - Ou deixar para adicionar depois pelo portal / chat.
-5. **Quais cofres quer ativar?**
+6. **Quais cofres quer ativar?**
    - **Cofre Local HKDF** (`local_hkdf`, já vem pronto).
    - **Proton Pass** (`proton_pass` via `pass-cli` oficial + Personal Access Token — suporta autofill de senha no Chrome sem expor o segredo ao agente).
    - **1Password / LastPass / Bitwarden**.
-6. **Quer ativar MCP Externo (`/mcp`) ou Extensão Chrome (`v0.5.2`)?**
+7. **Quer ativar MCP Externo (`/mcp`) ou Extensão Chrome (`v0.5.4`)?**
    - MCP Externo para Claude Desktop, Codex, Cursor, Windsurf ou OpenCode.
    - Extensão Chrome (`extensao/`) para Side Panel, citação HTML, **Muse AI** e `preencher_cofre`.
 
@@ -89,18 +89,26 @@ scripts/pilha-local.sh
 
 ### Cenário A — Instalação 100% local
 1. Crie a pasta de dados e o `servico.toml` mínimo ([`docs/servico.md`](docs/servico.md)).
-2. Crie `~/.config/motor/politica.toml` com permissão `0600` ([`docs/instalar.md`](docs/instalar.md)) listando suas `pastas_permitidas` reais.
-3. Suba `servico` e pareie o `motor` local em `127.0.0.1`.
+2. **Crie a primeira conta de administrador com o `servico` parado** (a senha entra por `stdin`, nunca por argumento):
+   ```bash
+   servico conta definir --config servico.toml --pessoa admin --nome "Seu Nome" --papel administrador --senha-stdin
+   ```
+3. Crie `~/.config/motor/politica.toml` com permissão `0600` ([`docs/instalar.md`](docs/instalar.md)) listando suas `pastas_permitidas` reais e `permitir_perfis_geridos = true`.
+4. Suba `servico` e pareie o `motor` local em `127.0.0.1`.
 
 ### Cenário B — VPS Linux (`x86_64` ou `ARM64`)
 1. Provisione usuário dedicado no Linux (nunca rode agentes como `root`).
 2. Instale `servico` e `motor` em `/usr/local/bin` (ou `~/.local/bin`) e configure `servico.toml` ([`docs/servico.md`](docs/servico.md)).
-3. **Recomendado (zero erros 5xx ao atualizar/reiniciar):** habilite o socket `systemd` (`deploy/systemd/corppane-servico@.socket` + `40-soquete.conf` + `45-killmode-mixed.conf`), para que o systemd segure as conexões durante reinícios sem derrubar requisições nem rotinas.
-4. Instale e ative o serviço de usuário do `motor` com a pasta escolhida no Passo 1:
-   - **Pasta padrão do CorpPane (`~/corppane/areas/trabalho`):** `scripts/instalar-servico.sh` (cria a pasta e gera `~/.config/motor/politica.toml` automaticamente com permissão `0600`).
+3. **Crie a primeira conta de administrador com o `servico` parado** (decisão B-2; a senha entra por `stdin`):
+   ```bash
+   servico conta definir --config /etc/corppane/servico.toml --pessoa admin --nome "Seu Nome" --papel administrador --senha-stdin
+   ```
+4. **Recomendado (zero erros 5xx ao atualizar/reiniciar):** habilite o socket `systemd` (`deploy/systemd/corppane-servico@.socket` + `40-soquete.conf` + `45-killmode-mixed.conf`), para que o systemd segure as conexões durante reinícios sem derrubar requisições nem rotinas.
+5. Prepare a pasta de trabalho e a unidade do `motor` com a pasta escolhida no Passo 1:
+   - **Pasta padrão do CorpPane (`~/corppane/areas/trabalho`):** `scripts/instalar-servico.sh` (cria a pasta, grava `~/.config/motor/politica.toml` `0600` com `permitir_perfis_geridos = true` e habilita `motor.service` já com `~/.npm-global/bin` no `PATH`).
    - **Pasta que já existe:** `scripts/instalar-servico.sh --pasta /caminho/da/sua/pasta`.
    - Para manter o motor ativo após fechar a sessão SSH: `sudo loginctl enable-linger <usuario>`.
-5. No portal, crie o primeiro convite em **Conexões › Nós** e pareie na VPS com `motor parear --convite -`. Ao conectar pela primeira vez, o servidor vincula automaticamente o nó à área correspondente em `nos_areas`.
+6. Entre no portal com a conta de administrador criada no item 3, gere o primeiro convite em **Conexões › Nós** e pareie na VPS com `motor parear --convite - && systemctl --user start motor.service`. Ao conectar pela primeira vez, o servidor vincula automaticamente o nó à área correspondente em `nos_areas`.
 
 ### Cenário C — VPS leve 24/7 + PC desktop como núcleo pesado (ou mais VPS Linux)
 1. **Para cada VPS/workstation Linux extra:** rode `scripts/instalar-servico.sh` (ou `--pasta <pasta-existente>`) e pareie com um convite novo (`corppane-convite:...`). O convite fixa `raiz_tls` no `pareamento.json` sem mexer em `SSL_CERT_FILE` global, e a pasta padrão é vinculada automaticamente à área ao conectar.
@@ -130,12 +138,14 @@ agentes_permitidos = ["claude"]
 modos_permitidos = ["pergunta_sempre", "aceita_edicoes"]
 teto_sessoes_acordadas = 0
 abrir_sem_limites_impostos = true
+# Obrigatório para criar e gerenciar contas de IA (chave de API ou assinatura) pelo portal web:
+permitir_perfis_geridos = true
 
 # Adicione as 2 linhas abaixo SOMENTE se quiser conectar conta por assinatura pela tela web:
 permitir_login_no_agente = true
 permitir_login_conduzido = true
 ```
-*(Sem `permitir_login_conduzido = true`, o botão **Conectar** por assinatura na tela é recusado pela política local. Para `chave_api`, essas duas linhas não são necessárias.)*
+*(Sem `permitir_perfis_geridos = true`, o portal recusa criar qualquer conta neste nó com `politica.perfis_geridos_nao_liberado`. Para assinatura pela tela web, são necessárias também `permitir_login_no_agente = true` e `permitir_login_conduzido = true`.)*
 
 ### 4B. Instalar o adaptador e CLI do agente escolhido
 Confira sempre a faixa aceita em [`dados/agentes.toml`](dados/agentes.toml) — o motor recusa versões fora da faixa por segurança (fail-closed):
@@ -254,7 +264,8 @@ O botão **Configurações › Atualizações** funciona **1-clique direto na te
 
 | Sintoma | Causa | Como resolver |
 |---|---|---|
-| `A política local não libera login conduzido` | Falta `permitir_login_conduzido = true` em `politica.toml` | Adicione `permitir_login_no_agente = true` e `permitir_login_conduzido = true` em `~/.config/motor/politica.toml` (`chmod 600`) e reinicie o `motor` |
+| `politica.perfis_geridos_nao_liberado` | Falta `permitir_perfis_geridos = true` em `politica.toml` | Adicione `permitir_perfis_geridos = true` em `~/.config/motor/politica.toml` (`chmod 600`) e reinicie o `motor` |
+| `A política local não libera login conduzido` | Falta `permitir_login_conduzido = true` em `politica.toml` | Adicione `permitir_perfis_geridos = true`, `permitir_login_no_agente = true` e `permitir_login_conduzido = true` em `~/.config/motor/politica.toml` (`chmod 600`) e reinicie o `motor` |
 | `A entrada da tabela não declara login_imprime_credencial = false` | Versão antiga do CorpPane antes da correção do Claude | Atualize com `scripts/atualizar-da-fonte.sh` (já traz `login_imprime_credencial = false` + `login_padroes` reais do `claude auth login`) |
 | `Permissões inseguras na pasta do perfil: bits_grupo_ou_outros` | Pasta de perfil com permissão de grupo/outros (`755`/`775`) | Corrija para `chmod 700` na raiz da pasta de perfis e garanta `umask 077` no serviço |
 | `A pasta da sessão fica na pasta de áreas, mas fora da pasta desta área (PS-A1)` | A sessão tentou abrir na pasta-mãe (`/srv/corppane/areas`) em vez da subpasta da área (`/srv/corppane/areas/trabalho`) | Use a subpasta da área (ex.: `/srv/corppane/areas/trabalho`); o portal já resolve isso automaticamente a partir de `pastas_permitidas` |

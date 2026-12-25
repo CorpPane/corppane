@@ -15,7 +15,8 @@
 //!   `Page.setInterceptFileChooserDialog(true)`, negação padrão de permissões via
 //!   `Browser.setPermission`, perfil persistente `0700` e efêmero via
 //!   `Target.createBrowserContext`);
-//! - `copiar_selecao` exclusivamente em mundo isolado (`Page.createIsolatedWorld` + script fixo);
+//! - `copiar_selecao`, `ler_pagina` e `localizar_elemento` exclusivamente em mundo isolado
+//!   (`Page.createIsolatedWorld` + script fixo, opções só como argumento tipado);
 //! - Screencast adaptativo (`calcular_cadencia_screencast`: `12 → 2 → 0 FPS`, `<= 512 KiB`, `1`
 //!   quadro em voo por assinante, `Page.stopScreencast` imediato ao cair o último assinante);
 //! - Tetos normativos: `<= 8` abas/perfil (`429`), `<= 2` perfis/processos (`429`), idle `15 min`
@@ -39,17 +40,18 @@ use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::c7::politica_cdp::{
-    AuditoriaUrlSegura, ConfigPerfilNavegador, ContextoValidacaoR12, DPR_MAX, DPR_MIN,
-    DecisaoCadencia, EstadoCadenciaScreencast, EventoEntradaCdp, FormatoScreencast,
+    AlvoElementoPagina, AuditoriaUrlSegura, ConfigPerfilNavegador, ContextoValidacaoR12, DPR_MAX,
+    DPR_MIN, DecisaoCadencia, EstadoCadenciaScreencast, EventoEntradaCdp, FormatoScreencast,
     IP_PROXY_SAIDA_PADRAO, MAX_ABAS_PADRAO, MAX_LIGADOS_PADRAO, ModoControle, MotivoCadencia,
-    MotorNavegador, PORTA_PROXY_SAIDA_PADRAO, ParametrosScreencast, PoliticaPerfilValidada,
-    PoliticaSsrfNavegador, SuperficieSessao, TIMEOUT_BROWSER_CLOSE_S, TipoEventoMouse,
-    TipoEventoTecla, TipoEventoToque, TipoPerfil, VIEWPORT_ALTURA_MAX, VIEWPORT_ALTURA_MIN,
-    VIEWPORT_LARGURA_MAX, VIEWPORT_LARGURA_MIN, auditoria_url_sem_vazamento,
-    calcular_cadencia_screencast, construir_flags_chrome, validar_config_perfil,
-    validar_flags_chrome, validar_importacao_cookies_perfil, validar_lote_entrada,
-    validar_parametros_screencast, validar_tamanho_copiar, validar_tamanho_quadro,
-    validar_tamanho_upload, validar_url_navegador_r12, verificar_abertura_aba,
+    MotorNavegador, OpcoesLerPagina, PORTA_PROXY_SAIDA_PADRAO, ParametrosScreencast,
+    PoliticaPerfilValidada, PoliticaSsrfNavegador, SuperficieSessao, TIMEOUT_BROWSER_CLOSE_S,
+    TipoEventoMouse, TipoEventoTecla, TipoEventoToque, TipoPerfil, VIEWPORT_ALTURA_MAX,
+    VIEWPORT_ALTURA_MIN, VIEWPORT_LARGURA_MAX, VIEWPORT_LARGURA_MIN, auditoria_url_sem_vazamento,
+    calcular_cadencia_screencast, codigo_virtual_tecla, construir_flags_chrome,
+    validar_config_perfil, validar_flags_chrome, validar_importacao_cookies_perfil,
+    validar_lote_entrada, validar_parametros_screencast, validar_tamanho_copiar,
+    validar_tamanho_leitura, validar_tamanho_quadro, validar_tamanho_upload,
+    validar_url_navegador_r12, verificar_abertura_aba,
 };
 use crate::c7::{
     ERRO_ENTRADA_INVALIDA, ERRO_PERFIL_INVALIDO, ERRO_SCREENCAST_INVALIDO,
@@ -78,6 +80,201 @@ pub const NOME_MUNDO_ISOLADO_COPIAR: &str = "nucleo_leitura_selecao";
 /// Jamais concatenar texto da página ou da pessoa em expressões enviadas a `Runtime.evaluate`.
 pub const SCRIPT_COPIAR_SELECAO_FIXO: &str =
     "(() => { const s = window.getSelection(); return s ? String(s.toString()) : ''; })()";
+
+/// Código do erro de `localizar_elemento`/`ler_pagina` quando nada casa com o alvo pedido. Sai com
+/// status 422, não 404: no caminho do chat, 404 quer dizer perfil perdido e faz religar o site
+/// (aba nova na URL inicial) e repetir a ação.
+pub const ERRO_ELEMENTO_NAO_ENCONTRADO: &str = "navegador.elemento_nao_encontrado";
+
+/// Nome fixo do mundo isolado de `ler_pagina` e `localizar_elemento` (`C7-08.4`).
+pub const NOME_MUNDO_ISOLADO_LEITURA: &str = "nucleo_leitura_pagina";
+
+/// Função **fixa** de `ler_pagina` (`C7-08.4`, `PS-N1`), chamada por `Runtime.callFunctionOn` no
+/// mundo isolado com as opções tipadas como argumento (nunca concatenadas no código). Devolve
+/// texto visível (linhas preservadas), links, campos e botões visíveis, cada um com `ref` `eN`
+/// gravada em `data-orq-ref`, para `localizar_elemento` achar o mesmo nó depois. Não lê cookies,
+/// armazenamento nem valor de campo de senha, cartão ou código de uso único.
+pub const SCRIPT_LER_PAGINA_FIXO: &str = r#"function (opcoes) {
+  const o = opcoes && typeof opcoes === 'object' ? opcoes : {};
+  const maxCar = Math.max(1, Math.min(100000, Math.floor(Number(o.max_caracteres)) || 20000));
+  const maxItens = Math.max(1, Math.min(500, Math.floor(Number(o.max_itens)) || 150));
+  const linhas = (t, n) => {
+    const s = String(t == null ? '' : t)
+      .split('\n')
+      .map((l) => l.replace(/\s+/g, ' ').trim())
+      .filter(Boolean)
+      .join('\n');
+    return n && s.length > n ? s.slice(0, n) : s;
+  };
+  const visivel = (el) => {
+    if (!el.getClientRects().length) return false;
+    const st = getComputedStyle(el);
+    return st.visibility !== 'hidden' && st.display !== 'none';
+  };
+  let raiz = document.body || document.documentElement;
+  if (typeof o.seletor === 'string' && o.seletor) {
+    let el = null;
+    try {
+      el = document.querySelector(o.seletor);
+    } catch (_) {
+      return { erro: 'seletor_invalido' };
+    }
+    if (!el) return { erro: 'seletor_sem_resultado' };
+    raiz = el;
+  }
+  const refValida = (r) => /^e[0-9]{1,6}$/.test(String(r || ''));
+  let prox = 1;
+  for (const el of document.querySelectorAll('[data-orq-ref]')) {
+    const r = el.getAttribute('data-orq-ref');
+    if (refValida(r) && Number(r.slice(1)) >= prox) prox = Number(r.slice(1)) + 1;
+  }
+  const ref = (el) => {
+    let r = el.getAttribute('data-orq-ref');
+    if (!refValida(r)) {
+      r = 'e' + prox++;
+      el.setAttribute('data-orq-ref', r);
+    }
+    return r;
+  };
+  const coletar = (sel, montar) => {
+    const todos = Array.from(raiz.querySelectorAll(sel)).filter(visivel);
+    return { total: todos.length, itens: todos.slice(0, maxItens).map(montar) };
+  };
+  const sensivel = (el) => {
+    const tipo = String(el.getAttribute('type') || '').toLowerCase();
+    const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+    return tipo === 'password' || /cc-|password|one-time-code/.test(ac);
+  };
+  const rotuloCampo = (el) => {
+    const doLabel = el.labels && el.labels.length
+      ? Array.from(el.labels).map((l) => l.innerText).join(' ')
+      : '';
+    return linhas(doLabel || el.getAttribute('aria-label') || el.getAttribute('placeholder')
+      || el.getAttribute('title') || '', 200);
+  };
+  const texto = linhas(raiz.innerText !== undefined ? raiz.innerText : raiz.textContent);
+  const links = coletar('a[href]', (a) => ({
+    ref: ref(a),
+    texto: linhas(a.innerText || a.getAttribute('aria-label') || a.getAttribute('title') || '', 300),
+    url: String(a.href).slice(0, 2048),
+  }));
+  const campos = coletar(
+    'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]):not([type="image"]), textarea, select, [contenteditable="true"], [contenteditable=""]',
+    (el) => {
+      const tag = el.tagName.toLowerCase();
+      const tipo = tag === 'input' ? String(el.getAttribute('type') || 'text').toLowerCase() : tag;
+      const item = { ref: ref(el), tipo, nome: el.getAttribute('name') || null, rotulo: rotuloCampo(el) };
+      if (el.disabled) item.desativado = true;
+      if (tipo === 'checkbox' || tipo === 'radio') item.marcado = !!el.checked;
+      else if (sensivel(el)) item.valor_oculto = true;
+      else if (tag === 'select') {
+        const op = el.selectedOptions && el.selectedOptions[0];
+        item.valor = linhas(op ? op.text : '', 200);
+      } else if (tag === 'input' || tag === 'textarea') item.valor = String(el.value || '').slice(0, 500);
+      else item.valor = linhas(el.innerText, 500);
+      return item;
+    },
+  );
+  const botoes = coletar(
+    'button, [role="button"], input[type="submit"], input[type="button"], input[type="reset"], summary',
+    (el) => {
+      const item = {
+        ref: ref(el),
+        texto: linhas(el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '', 200),
+      };
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') item.desativado = true;
+      return item;
+    },
+  );
+  return {
+    url: location.href,
+    titulo: document.title,
+    texto: texto.slice(0, maxCar),
+    truncado: texto.length > maxCar,
+    links: links.itens,
+    campos: campos.itens,
+    botoes: botoes.itens,
+    total: { links: links.total, campos: campos.total, botoes: botoes.total },
+  };
+}"#;
+
+/// Função **fixa** de `localizar_elemento` (`C7-08.4`, `PS-N1`): acha o alvo (ref `eN`, seletor CSS
+/// e/ou texto visível, o mais interno que casa), rola até ele e devolve o centro em pixels CSS da
+/// janela, para o clique sair como entrada real (`Input.dispatchMouseEvent`). Diz se outro
+/// elemento cobre esse ponto. O alvo chega como argumento, nunca concatenado no código.
+pub const SCRIPT_LOCALIZAR_ELEMENTO_FIXO: &str = r#"function (alvo) {
+  const a = alvo && typeof alvo === 'object' ? alvo : {};
+  const norm = (t) => String(t == null ? '' : t).replace(/\s+/g, ' ').trim();
+  const visivel = (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const st = getComputedStyle(el);
+    return st.visibility !== 'hidden' && st.display !== 'none';
+  };
+  const rotulo = (el) => {
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+      return norm(el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.value
+        || el.getAttribute('title') || '');
+    }
+    return norm(el.innerText || el.getAttribute('aria-label') || el.getAttribute('title')
+      || el.getAttribute('alt') || '');
+  };
+  let candidatos;
+  try {
+    if (typeof a.referencia === 'string' && a.referencia) {
+      candidatos = Array.from(document.querySelectorAll('[data-orq-ref]'))
+        .filter((el) => el.getAttribute('data-orq-ref') === a.referencia);
+    } else if (typeof a.seletor === 'string' && a.seletor) {
+      candidatos = Array.from(document.querySelectorAll(a.seletor));
+    } else {
+      candidatos = Array.from(document.querySelectorAll('body *'));
+    }
+  } catch (_) {
+    return { erro: 'seletor_invalido' };
+  }
+  if (typeof a.texto === 'string' && a.texto) {
+    const procurado = norm(a.texto).toLowerCase();
+    candidatos = candidatos.filter((el) => {
+      const t = rotulo(el).toLowerCase();
+      return a.exato ? t === procurado : t.includes(procurado);
+    });
+    const ancestrais = new Set();
+    for (const c of candidatos) {
+      let p = c.parentElement;
+      while (p && !ancestrais.has(p)) {
+        ancestrais.add(p);
+        p = p.parentElement;
+      }
+    }
+    candidatos = candidatos.filter((c) => !ancestrais.has(c));
+  }
+  candidatos = candidatos.filter(visivel);
+  const indice = Math.max(0, Math.floor(Number(a.indice)) || 0);
+  if (indice >= candidatos.length) return { erro: 'nao_encontrado', total: candidatos.length };
+  const el = candidatos[indice];
+  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  const r = el.getBoundingClientRect();
+  const x = r.left + r.width / 2;
+  const y = r.top + r.height / 2;
+  if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) {
+    return { erro: 'fora_da_tela', total: candidatos.length };
+  }
+  const topo = document.elementFromPoint(x, y);
+  const livre = !!topo && (topo === el || el.contains(topo) || topo.contains(el));
+  return {
+    x: Math.round(x * 100) / 100,
+    y: Math.round(y * 100) / 100,
+    largura: Math.round(r.width),
+    altura: Math.round(r.height),
+    tag: el.tagName.toLowerCase(),
+    texto: rotulo(el).slice(0, 200),
+    ref: el.getAttribute('data-orq-ref'),
+    total: candidatos.length,
+    encoberto: !livre,
+    encoberto_por: livre || !topo ? null : topo.tagName.toLowerCase() + (topo.id ? '#' + topo.id : ''),
+  };
+}"#;
 
 /// Permissões web sensíveis negadas por padrão via `Browser.setPermission` (`PS-N4`, nomes W3C
 /// `PermissionDescriptor` aceitos pelo Chromium CDP `1.3`).
@@ -2159,6 +2356,162 @@ impl GerenciadorCdpPipe {
         Ok(texto)
     }
 
+    /// Lê a página da aba (`C7-08.4`): texto visível, links, campos e botões, com `ref` por item.
+    /// Roda [`SCRIPT_LER_PAGINA_FIXO`] **só em mundo isolado**, com as opções como argumento de
+    /// `Runtime.callFunctionOn`; o conteúdo lido nunca vai para log nem auditoria (`PS-N4`).
+    pub async fn ler_pagina(
+        &self,
+        perfil_id: &str,
+        aba_id: &str,
+        opcoes: &OpcoesLerPagina,
+    ) -> Result<Value, ErroC7> {
+        let opcoes = opcoes.normalizar()?;
+        let arg = serde_json::to_value(&opcoes).map_err(|e| {
+            ErroC7::entrada_invalida(
+                ERRO_ENTRADA_INVALIDA,
+                format!("Opções de leitura inválidas: {e}"),
+            )
+        })?;
+        let valor = self
+            .chamar_funcao_fixa_isolada(perfil_id, aba_id, SCRIPT_LER_PAGINA_FIXO, arg)
+            .await?;
+        erro_do_script_de_pagina(&valor)?;
+        let bytes = serde_json::to_vec(&valor)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+        validar_tamanho_leitura(bytes)?;
+        self.tocar_atividade(perfil_id).await;
+        Ok(valor)
+    }
+
+    /// Acha um elemento por `ref`, seletor CSS e/ou texto visível (`C7-08.4`), rola até ele e
+    /// devolve o centro na janela (pixels CSS), a etiqueta e se outro elemento o cobre. O clique
+    /// em si segue por [`Self::enviar_entrada`], como entrada real.
+    pub async fn localizar_elemento(
+        &self,
+        perfil_id: &str,
+        aba_id: &str,
+        alvo: &AlvoElementoPagina,
+    ) -> Result<Value, ErroC7> {
+        let alvo = alvo.normalizar()?;
+        let arg = serde_json::to_value(&alvo).map_err(|e| {
+            ErroC7::entrada_invalida(
+                ERRO_ENTRADA_INVALIDA,
+                format!("Alvo de elemento inválido: {e}"),
+            )
+        })?;
+        let valor = self
+            .chamar_funcao_fixa_isolada(perfil_id, aba_id, SCRIPT_LOCALIZAR_ELEMENTO_FIXO, arg)
+            .await?;
+        erro_do_script_de_pagina(&valor)?;
+        let coord_ok = |campo: &str| {
+            valor
+                .get(campo)
+                .and_then(Value::as_f64)
+                .is_some_and(|v| v.is_finite() && v >= 0.0)
+        };
+        if !coord_ok("x") || !coord_ok("y") {
+            return Err(ErroC7::nova(
+                502,
+                ERRO_CDP_PROTOCOLO,
+                "localizar_elemento não devolveu coordenadas válidas.",
+                false,
+                Some("C7-08.4"),
+            ));
+        }
+        self.tocar_atividade(perfil_id).await;
+        Ok(valor)
+    }
+
+    /// Chama uma função **constante** no mundo isolado [`NOME_MUNDO_ISOLADO_LEITURA`] do frame
+    /// principal, com um único argumento JSON (`returnByValue`). Nada do agente nem da página entra
+    /// no texto da função (`PS-N1`).
+    async fn chamar_funcao_fixa_isolada(
+        &self,
+        perfil_id: &str,
+        aba_id: &str,
+        funcao_fixa: &'static str,
+        argumento: Value,
+    ) -> Result<Value, ErroC7> {
+        let (conexao, session_id, _) = self.obter_sessao_aba(perfil_id, aba_id).await?;
+
+        let frame_tree = conexao
+            .enviar_comando(
+                Some(&session_id),
+                "Page.getFrameTree",
+                json!({}),
+                self.config.timeout_comando,
+            )
+            .await?;
+        let frame_id = frame_tree
+            .pointer("/frameTree/frame/id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ErroC7::nova(
+                    502,
+                    ERRO_CDP_PROTOCOLO,
+                    "Page.getFrameTree não devolveu frameId principal.",
+                    false,
+                    Some("C7-08.4"),
+                )
+            })?
+            .to_owned();
+
+        let mundo = conexao
+            .enviar_comando(
+                Some(&session_id),
+                "Page.createIsolatedWorld",
+                json!({
+                    "frameId": frame_id,
+                    "worldName": NOME_MUNDO_ISOLADO_LEITURA,
+                    "grantUniveralAccess": false,
+                }),
+                self.config.timeout_comando,
+            )
+            .await?;
+        let context_id = mundo
+            .get("executionContextId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                ErroC7::nova(
+                    502,
+                    ERRO_CDP_PROTOCOLO,
+                    "Page.createIsolatedWorld não devolveu executionContextId.",
+                    false,
+                    Some("C7-08.4"),
+                )
+            })?;
+
+        let resp = conexao
+            .enviar_comando(
+                Some(&session_id),
+                "Runtime.callFunctionOn",
+                json!({
+                    "functionDeclaration": funcao_fixa,
+                    "executionContextId": context_id,
+                    "arguments": [{ "value": argumento }],
+                    "returnByValue": true,
+                    "awaitPromise": false,
+                }),
+                self.config.timeout_comando,
+            )
+            .await?;
+        if resp.get("exceptionDetails").is_some() {
+            return Err(ErroC7::nova(
+                502,
+                ERRO_CDP_PROTOCOLO,
+                "O script fixo de leitura falhou na página (exceção no mundo isolado).",
+                false,
+                Some("C7-08.4"),
+            ));
+        }
+        Ok(resp
+            .pointer("/result/value")
+            .cloned()
+            .unwrap_or(Value::Null))
+    }
+
     /// Fornece arquivos a um pedido interceptado por `Page.fileChooserOpened`, validando tamanho
     /// (`<= 50 MiB`) e confinamento na pasta de uploads permitida (`PS-N4`).
     pub async fn fornecer_upload(
@@ -3328,8 +3681,13 @@ async fn despachar_evento_entrada_cdp(
             text,
             modificadores,
         } => {
+            // `keyDown` sem texto (Backspace, setas, Ctrl+A) vai como `rawKeyDown`, como o
+            // Puppeteer e o Playwright: só o `keyDown` com texto gera o `char`.
             let tipo_cdp = match tipo {
-                TipoEventoTecla::Down => "keyDown",
+                TipoEventoTecla::Down if text.as_deref().is_some_and(|t| !t.is_empty()) => {
+                    "keyDown"
+                }
+                TipoEventoTecla::Down => "rawKeyDown",
                 TipoEventoTecla::Up => "keyUp",
                 TipoEventoTecla::Char => "char",
             };
@@ -3342,6 +3700,15 @@ async fn despachar_evento_entrada_cdp(
                 && let Some(m) = params.as_object_mut()
             {
                 m.insert("code".to_owned(), Value::String(c.clone()));
+            }
+            // Sem o código virtual o Chrome dispara o evento DOM, mas não a ação padrão
+            // (apagar, enviar formulário, mover foco). `char` não leva código.
+            if *tipo != TipoEventoTecla::Char
+                && let Some(vk) = codigo_virtual_tecla(key)
+                && let Some(m) = params.as_object_mut()
+            {
+                m.insert("windowsVirtualKeyCode".to_owned(), json!(vk));
+                m.insert("nativeVirtualKeyCode".to_owned(), json!(vk));
             }
             if let Some(t) = text
                 && let Some(m) = params.as_object_mut()
@@ -3648,4 +4015,53 @@ fn erro_aba_ausente(aba_id: &str) -> ErroC7 {
         false,
         Some("PS-N1"),
     )
+}
+
+/// Traduz o `{ erro: ... }` dos scripts fixos de página (`C7-08.4`) em erro tipado.
+fn erro_do_script_de_pagina(valor: &Value) -> Result<(), ErroC7> {
+    if !valor.is_object() {
+        return Err(ErroC7::nova(
+            502,
+            ERRO_CDP_PROTOCOLO,
+            "O script fixo de leitura não devolveu um objeto.",
+            false,
+            Some("C7-08.4"),
+        ));
+    }
+    let Some(erro) = valor.get("erro").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let total = valor.get("total").and_then(Value::as_u64);
+    Err(match erro {
+        "seletor_invalido" => {
+            ErroC7::entrada_invalida(ERRO_ENTRADA_INVALIDA, "Seletor CSS inválido.")
+                .com_regra("C7-08.4")
+        }
+        "seletor_sem_resultado" => ErroC7::nova(
+            422,
+            ERRO_ELEMENTO_NAO_ENCONTRADO,
+            "Nenhum elemento da página casa com o seletor.",
+            false,
+            Some("C7-08.4"),
+        ),
+        "fora_da_tela" => ErroC7::nova(
+            409,
+            ERRO_ELEMENTO_NAO_ENCONTRADO,
+            "O elemento existe, mas segue fora da área visível depois de rolar até ele.",
+            false,
+            Some("C7-08.4"),
+        ),
+        _ => ErroC7::nova(
+            422,
+            ERRO_ELEMENTO_NAO_ENCONTRADO,
+            match total {
+                Some(0) | None => "Nenhum elemento visível casa com o alvo pedido.".to_owned(),
+                Some(n) => {
+                    format!("O alvo pedido tem só {n} ocorrência(s) visível(is); confira o indice.")
+                }
+            },
+            false,
+            Some("C7-08.4"),
+        ),
+    })
 }

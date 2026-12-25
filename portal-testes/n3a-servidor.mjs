@@ -2,7 +2,7 @@
 // rotas que a tela N3-A consome e o simulado ainda não tem (ver ROTAS-FALTANDO-N3A.md):
 // uploads retomáveis, ditado, Por ti (dúvidas/avisos/envios), conta da conversa, pergunta
 // estruturada, fila promover, processos de 2º plano, cofre de chaves, agendados, espaços, push,
-// prompts/skills/citáveis e o service worker versionado (/ativos/<hex>/js/lazy/n3a-sw.js, com
+// prompts/skills e o service worker versionado (/ativos/<hex>/js/lazy/n3a-sw.js, com
 // Service-Worker-Allowed: /). O resto segue para o simulado original.
 // Só para teste local (127.0.0.1); nada aqui fala com serviço de fora.
 
@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes, createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { criarServidor } from './servidor-simulado/servidor.mjs';
+import { criarEstadoIncremental } from './servidor-simulado/orq-estado.mjs';
 import { conferirCorpo, cabecalhosObrigatorios } from './n3a-contrato.mjs';
 
 const AQUI = dirname(fileURLToPath(import.meta.url));
@@ -791,7 +792,8 @@ export function criarServidorN3a(opcoes = {}) {
       : [];
     return json(res, 200, { ok: true, itens: base, prompts: [...base, ...ideias] });
   });
-  rota('GET', '/api/v1/arquivos/citaveis', async (req, res) => json(res, 200, { arquivos: [{ caminho: 'README.md' }, { caminho: 'docs/arquitetura.md' }] }));
+  // Arquivos do "@": arquivos/arvore e arquivos/buscar do simulado original (#105534; o servidor não tem
+  // /api/v1/arquivos/citaveis, e fingir a rota aqui escondeu o 404 que virava auto-correção).
   // ---------- ficha do funcionário: esforço como o backend P0-R1 (crates/equipe/src/empresa.rs,
   // validar_esforco_opcional_equipe): ausente ou "" = sem esforço; fora isso só o valor exato da lista,
   // sem aparar nem dobrar maiúscula; o resto é 400. O corpo vai para o `registro` (/_n3a/registro).
@@ -821,10 +823,11 @@ export function criarServidorN3a(opcoes = {}) {
     }
     return original(req, res);
   });
+  const estadoIncremental = criarEstadoIncremental();
   rota('GET', '/api/orq/estado', async (req, res) => {
     if (estado.caixaOrq) {
       const u = new URL(req.url, 'http://x');
-      return json(res, 200, {
+      const valor = {
         agora: Date.now(),
         area: u.searchParams.get('area') || 'trabalho',
         aba_carregada: u.searchParams.get('aba') || null,
@@ -839,7 +842,8 @@ export function criarServidorN3a(opcoes = {}) {
         entregas: [],
         conversas: [],
         colisoes_calculadas: false,
-      });
+      };
+      return sim.mundo.orqEstadoAntigo ? json(res, 200, valor) : estadoIncremental.responder(req, res, json, 'n3a', valor);
     }
     return original(req, res);
   });

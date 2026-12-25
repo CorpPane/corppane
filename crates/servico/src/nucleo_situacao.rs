@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{Row, SqlitePool};
 
+use crate::sessoes_lote::FonteSessoes;
 use crate::{Srv, travar, util};
 
 /// Nome do evento no fluxo.
@@ -796,8 +797,12 @@ impl DaConversa {
 /// `orq` e `funcionario` de cada sessão da lista (já filtrada por dono e área pela rota), numa
 /// consulta só (join `conversas.sessao` → `funcionario_id`), mais `modo_herdado_de` da projeção
 /// da sessão. Sessão sem conversa mantém `orq = null` e `funcionario = null`.
-pub(crate) async fn orq_das_sessoes(
+///
+/// A sessão gravada vem de `fonte`: o banco (o detalhe de uma sessão) ou o retrato em lote da
+/// lista, que não vai ao banco por item (#105059).
+pub(crate) async fn orq_das_sessoes<F: FonteSessoes + Sync + ?Sized>(
     srv: &Srv,
+    fonte: &F,
     pessoa: &str,
     sessoes: &[String],
 ) -> HashMap<String, DaConversa> {
@@ -808,7 +813,7 @@ pub(crate) async fn orq_das_sessoes(
     let mut modo_herdado_por_sessao: HashMap<String, Value> = HashMap::new();
     let mut origem_sessao_por_id: HashMap<String, String> = HashMap::new();
     for sid in sessoes {
-        if let Ok(Some(s)) = srv.banco.ler::<Value>(crate::banco::SESSOES, sid) {
+        if let Some(s) = fonte.sessao(sid) {
             if let Some(mhd) = s.get("modo_herdado_de").filter(|v| v.is_object()) {
                 modo_herdado_por_sessao.insert(sid.clone(), mhd.clone());
             }
