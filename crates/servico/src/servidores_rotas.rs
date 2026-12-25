@@ -2375,8 +2375,6 @@ struct CorpoTestar {
     permitir_destino_privado: bool,
     #[serde(default)]
     permitir_loopback: bool,
-    #[serde(default)]
-    acesso_livre_agentes: bool,
     desafio_nivel3_id: Option<String>,
 }
 
