@@ -2258,7 +2258,7 @@ async fn abrir_sessao_com_impl(
             .is_none_or(|s| s.trim().is_empty())
     {
         dados["instrucoes"] = json!(
-            "Você tem acesso às ferramentas MCP do servidor \"orquestrador\" (como orq_regras, orq_conversas, orq_mandar, orq_ler, orq_perguntar, orq_conectores, orq_chrome, orq_desktop, orq_proxies e orq_entregar). Sempre que precisar consultar regras, coordenar outros agentes, operar o Chrome da extensão (orq_chrome, não em orq_conectores) ou o PC (orq_desktop), verificar conectores/proxies ou registrar entregas, use as ferramentas orq_* diretamente em vez de responder que estão ausentes."
+            "Você tem acesso às ferramentas MCP do servidor \"orquestrador\" (como orq_regras, orq_conversas, orq_mandar, orq_ler, orq_perguntar, orq_conectores, orq_chrome, orq_desktop, orq_proxies e orq_entregar). Sempre que precisar consultar regras, coordenar outros agentes, operar o Chrome da extensão (orq_chrome, não em orq_conectores) ou o PC (orq_desktop), verificar conectores/proxies ou registrar entregas, use as ferramentas orq_* diretamente em vez de responder que estão ausentes. Ao usar orq_chrome/orq_muse, opere em 2º plano (`ativa: false`) e só foque a aba do usuário (`ativar_aba`/`ativa: true`/`focar_janela: true`) quando for estritamente necessário."
         );
     }
     // : a classe pedida (da pessoa, da área, herdada ou da troca de agente) cai para a

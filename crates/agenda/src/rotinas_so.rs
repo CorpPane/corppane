@@ -4578,6 +4578,144 @@ impl ServicoRotinasSo {
         }))
     }
 
+    /// Ajusta agendamento seguro (`cron`, `fuso`, `teto_min`) de uma rotina existente direto pelo
+    /// chat quando a pessoa pede (sem alterar comando, script ou prompt — esses seguem exigindo
+    /// aprovação humana). Espelha `agenda_itens` na mesma transação.
+    pub async fn editar_agenda_pelo_chat(
+        &self,
+        p: &PessoaAgenda,
+        slug_raw: &str,
+        area_opt: Option<&str>,
+        cron_opt: Option<&str>,
+        fuso_opt: Option<&str>,
+        teto_min_opt: Option<i64>,
+        agora_ms: i64,
+    ) -> Result<Value, Recusa> {
+        let slug = slug_raw.trim();
+        if slug.is_empty() {
+            return Err(Recusa::entrada_invalida(
+                "Informe o `slug` da rotina para atualizar a agenda.",
+            ));
+        }
+        let cron_limpo = cron_opt.map(str::trim).filter(|s| !s.is_empty());
+        let fuso_limpo = fuso_opt.map(str::trim).filter(|s| !s.is_empty());
+        if cron_limpo.is_none() && fuso_limpo.is_none() && teto_min_opt.is_none() {
+            return Err(Recusa::entrada_invalida(
+                "Informe ao menos um campo de agenda (`cron`, `fuso` ou `teto_min`).",
+            ));
+        }
+        let id: Option<(i64, String)> = sqlx::query_as(
+            "SELECT id, area_trabalho FROM rotinas_so WHERE email = ?1 AND slug = ?2 LIMIT 1",
+        )
+        .bind(&p.email)
+        .bind(slug)
+        .fetch_optional(&self.pool_nucleo)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let Some((id, area_rotina)) = id else {
+            return Err(Recusa::nao_encontrado(format!(
+                "Rotina `{slug}` não encontrada."
+            )));
+        };
+        if let Some(area) = area_opt.map(str::trim).filter(|a| !a.is_empty())
+            && !area_rotina.trim().is_empty()
+            && area_rotina.trim() != area
+        {
+            return Err(Recusa::proibido(format!(
+                "A rotina `{slug}` pertence à área `{area_rotina}`, fora desta conversa (`{area}`)."
+            )));
+        }
+        let atual = self.uma_rotina(&p.email, id).await?;
+        if Self::eh_proposta_criar_pendente(&atual) {
+            return Err(Recusa::conflito(
+                "Esta rotina é uma proposta pendente de aprovação. Aprove primeiro em Por ti.",
+            ));
+        }
+        let novo_cron = cron_limpo.unwrap_or(&atual.cron).to_owned();
+        let novo_fuso = fuso_limpo.unwrap_or(&atual.fuso).to_owned();
+        if novo_fuso.len() > 64 {
+            return Err(Recusa::entrada_invalida("Fuso horário inválido."));
+        }
+        let novo_teto = match teto_min_opt {
+            Some(t) if (1..=1440).contains(&t) => t,
+            Some(_) => {
+                return Err(Recusa::entrada_invalida(
+                    "teto_min deve ficar entre 1 e 1440 minutos.",
+                ));
+            }
+            None => atual.teto_min,
+        };
+        if proxima(&novo_cron, &novo_fuso, agora_ms).is_none() {
+            return Err(Recusa::entrada_invalida(format!(
+                "Expressão cron ou fuso inválido: `{novo_cron}` ({novo_fuso})."
+            )));
+        }
+        let prox = if atual.ligada {
+            proxima(&novo_cron, &novo_fuso, agora_ms)
+        } else {
+            None
+        };
+        let agora_s = agora_ms.div_euclid(1000);
+        let prox_s = prox.map(|ms| ms.div_euclid(1000));
+        let mut tx = self
+            .pool_nucleo
+            .begin()
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        sqlx::query(
+            "UPDATE rotinas_so \
+             SET cron = ?, fuso = ?, teto_min = ?, proxima_em = ?, atualizado_em = ? \
+             WHERE id = ? AND email = ?",
+        )
+        .bind(&novo_cron)
+        .bind(&novo_fuso)
+        .bind(novo_teto)
+        .bind(prox)
+        .bind(agora_ms)
+        .bind(atual.id)
+        .bind(&p.email)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        sqlx::query(
+            "UPDATE agenda_itens \
+                SET cron_expr = ?1, fuso = ?2, teto_min = ?3, proxima_em = ?4, atualizado_em = ?5 \
+              WHERE rotina_so_id = ?6",
+        )
+        .bind(&novo_cron)
+        .bind(&novo_fuso)
+        .bind(novo_teto)
+        .bind(prox_s)
+        .bind(agora_s)
+        .bind(atual.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        self.anotar(
+            &p.email,
+            "chat_agente",
+            "rotina-agenda",
+            &atual.id.to_string(),
+            &format!("{} cron={} fuso={} teto={}", atual.slug, novo_cron, novo_fuso, novo_teto),
+            agora_ms,
+        )
+        .await;
+        Ok(json!({
+            "ok": true,
+            "id": atual.id,
+            "slug": atual.slug,
+            "nome": atual.nome,
+            "cron": novo_cron,
+            "fuso": novo_fuso,
+            "teto_min": novo_teto,
+            "ligada": atual.ligada,
+            "proxima_em": prox,
+        }))
+    }
+
     pub async fn aprovar_proposta(
         &self,
         p: &PessoaAgenda,

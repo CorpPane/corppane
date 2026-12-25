@@ -5034,10 +5034,10 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                             };
                             self.rotinas_so.chamar_pelo_chat(&pessoa, &ent, t).await
                         }
-                        "pausar" | "retomar" => {
+                        "pausar" | "retomar" | "agenda" | "editar" => {
                             if ctx.externo.is_some() {
                                 return Err(Recusa::proibido(
-                                    "Pausar ou retomar rotina pelo chat exige conversa interna autenticada.",
+                                    "Alterar ou pausar rotina pelo chat exige conversa interna autenticada.",
                                 ));
                             }
                             let ac =
@@ -5054,14 +5054,57 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                                     "Conversa sem área ativa para rotinas.",
                                 ));
                             }
+                            let campos = args.get("campos").and_then(Value::as_object);
                             let slug = args
                                 .get("slug")
                                 .and_then(Value::as_str)
+                                .or_else(|| {
+                                    campos
+                                        .and_then(|c| c.get("slug"))
+                                        .and_then(Value::as_str)
+                                })
                                 .unwrap_or_default();
-                            let res = self
-                                .rotinas_so
-                                .alternar_pelo_chat(&pessoa, slug, Some(area), acao == "retomar", t)
-                                .await?;
+                            let res = if acao == "pausar" || acao == "retomar" {
+                                self.rotinas_so
+                                    .alternar_pelo_chat(&pessoa, slug, Some(area), acao == "retomar", t)
+                                    .await?
+                            } else {
+                                let cron = args
+                                    .get("cron")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| {
+                                        campos
+                                            .and_then(|c| c.get("cron"))
+                                            .and_then(Value::as_str)
+                                    });
+                                let fuso = args
+                                    .get("fuso")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| {
+                                        campos
+                                            .and_then(|c| c.get("fuso"))
+                                            .and_then(Value::as_str)
+                                    });
+                                let teto_min = args
+                                    .get("teto_min")
+                                    .and_then(Value::as_i64)
+                                    .or_else(|| {
+                                        campos
+                                            .and_then(|c| c.get("teto_min"))
+                                            .and_then(Value::as_i64)
+                                    });
+                                self.rotinas_so
+                                    .editar_agenda_pelo_chat(
+                                        &pessoa,
+                                        slug,
+                                        Some(area),
+                                        cron,
+                                        fuso,
+                                        teto_min,
+                                        t,
+                                    )
+                                    .await?
+                            };
                             Ok(serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned()))
                         }
                         outra => Err(ferramenta_nao_ligada(&format!("rotinas/{outra}"))),

@@ -79,34 +79,162 @@ function textoOpcaoNegativa(norm) {
   return /\b(deixa|deixar|antes|investigar|nao\b|cancelar|manter|depois|aguardar|esperar|pausar|segurar)\b/.test(norm);
 }
 
+function textoOpcaoNegativaRotina(norm) {
+  return /\b(deixa|deixar|mudei\s+de\s+ideia|nao\b|cancelar|manter|antes|investigar|aguardar|esperar|segurar)\b/.test(norm);
+}
+
+const RE_CRON_5 = /(?:^|[\s(`"':])((?:\*(?:\/[0-9]{1,2})?|[0-9]{1,2}(?:[-,/][0-9]{1,2})*)(?:\s+(?:\*(?:\/[0-9]{1,2})?|[0-9]{1,2}(?:[-,/][0-9]{1,2})*)){4})(?=$|[\s)`"',.;])/;
+
+function extrairCronDe(texto) {
+  const m = RE_CRON_5.exec(txt(texto));
+  return m ? m[1].trim().replace(/\s+/g, ' ') : '';
+}
+
+function extrairRefRotinaDe(pergunta, opTexto) {
+  const junto = `${txt(opTexto)}\n${txt(pergunta)}`;
+  const mSlugSo = /\b(so-[a-z0-9][a-z0-9_-]{2,60})\b/i.exec(junto);
+  const mSlugParen = /\(([a-z0-9][a-z0-9_-]{3,60})\)/i.exec(txt(pergunta));
+  const slug = (mSlugSo && mSlugSo[1])
+    || (mSlugParen && /^[a-z0-9]+-[a-z0-9-]+$/i.test(mSlugParen[1]) ? mSlugParen[1] : '');
+  const mNomeAspas = /(?:cartao|cartão|rotina)\s+["""']([^"""'\n]{3,80})["""']/i.exec(txt(pergunta));
+  const mNomeCaminho = /Rotinas\s*[›>]\s*([^\n(`]{3,60})/i.exec(txt(pergunta));
+  const nome = ((mNomeAspas && mNomeAspas[1]) || (mNomeCaminho && mNomeCaminho[1]) || '').trim();
+  return { slug: slug.toLowerCase(), nome };
+}
+
+function resolverPlanoRotinaDuvida(d, opTexto) {
+  const normOp = normalizarAscii(opTexto).trim();
+  if (!normOp || textoOpcaoNegativaRotina(normOp)) return null;
+  const pergunta = txt(d && (d.pergunta || d.texto || d.titulo));
+  const normPerg = normalizarAscii(pergunta);
+  const mencionaRotina = /\b(rotina|rotinas|agendados|cron|so-[a-z0-9-]+)\b/.test(`${normPerg} ${normOp}`);
+  if (!mencionaRotina) return null;
+
+  const { slug, nome } = extrairRefRotinaDe(pergunta, opTexto);
+  if (!slug && !nome) return null;
+
+  const cronOp = extrairCronDe(opTexto);
+  const cronPerg = extrairCronDe(pergunta);
+  const cron = cronOp || (/\b(atualiz|troqu|mud|apli|subi|alter|cron|executar|fazer)\b/.test(normOp) ? cronPerg : '');
+  if (cron) {
+    const mTeto = /\bteto_min\s*[:=]\s*([0-9]{1,4})\b/i.exec(pergunta);
+    const teto_min = mTeto ? Number(mTeto[1]) : undefined;
+    const fuso = /\bUTC\b/.test(`${opTexto} ${pergunta}`) ? 'UTC' : undefined;
+    return {
+      acao: 'rotina_editar',
+      itens: [{ tipo: 'rotina', id: 0, slug, nome, cron, fuso, teto_min }],
+    };
+  }
+
+  if (/\b(pausei|pausar|desliguei|desligar)\b/.test(normOp)) {
+    return {
+      acao: 'rotina_pausar',
+      itens: [{ tipo: 'rotina', id: 0, slug, nome, ligada: false }],
+    };
+  }
+
+  if (/\b(liguei|ligar|retomei|retomar|reativei|reativar)\b/.test(normOp)) {
+    return {
+      acao: 'rotina_ligar',
+      itens: [{ tipo: 'rotina', id: 0, slug, nome, ligada: true }],
+    };
+  }
+
+  return null;
+}
+
 /**
- * Decide se clicar na opção `opTexto` de uma dúvida deve executar ações de subida reais
- * (ex.: "Vou mandar de novo na aba Subir", "Cliquei em Mandar subir nos dois", "Voltar lote").
+ * Decide se clicar na opção `opTexto` de uma dúvida deve executar ações reais no servidor
+ * (subidas, lotes, ou alteração/pausa de rotina citada na dúvida).
  * Itens marcados com `cautela` ou `nao_mexer` nunca entram em execução automática de opção.
  */
 export function resolverPlanoOpcaoDuvida(d, opTexto) {
   if (!souPessoa() || !podeEscrever()) return null;
   const itens = coletarAcoesSubidasDaDuvida(d);
-  if (!itens.length) return null;
-  const norm = normalizarAscii(opTexto).trim();
-  if (!norm || textoOpcaoNegativa(norm)) return null;
+  if (itens.length) {
+    const norm = normalizarAscii(opTexto).trim();
+    if (norm && !textoOpcaoNegativa(norm)) {
+      if (/\b(voltar\s+lote|devolver\s+lote|voltar\s+pra\s+fila|voltar\s+para\s+a?\s*fila)\b/.test(norm)) {
+        const alvos = itens.filter((it) => itemTemAcao(it, 'voltar_lote'));
+        if (alvos.length) return { acao: 'voltar_lote', itens: alvos };
+      }
 
-  if (/\b(voltar\s+lote|devolver\s+lote|voltar\s+pra\s+fila|voltar\s+para\s+a?\s*fila)\b/.test(norm)) {
-    const alvos = itens.filter((it) => itemTemAcao(it, 'voltar_lote'));
-    return alvos.length ? { acao: 'voltar_lote', itens: alvos } : null;
+      if (/\b(retirar|dispensar)\b/.test(norm)) {
+        const alvos = itens.filter((it) => itemTemAcao(it, 'retirar_entrega'));
+        if (alvos.length) return { acao: 'retirar_entrega', itens: alvos };
+      }
+
+      if (/\b(mandar\s+subir|mandar\s+de\s+novo|subir\s+de\s+novo|subir\s+agora|reenviar|aprovar|pode\s+subir|mande\s+subir)\b/.test(norm)) {
+        const alvos = itens.filter((it) => itemTemAcao(it, ['subir_entrega', 'mandar_lote']));
+        if (alvos.length) return { acao: 'subir', itens: alvos };
+      }
+    }
   }
+  return resolverPlanoRotinaDuvida(d, opTexto);
+}
 
-  if (/\b(retirar|dispensar)\b/.test(norm)) {
-    const alvos = itens.filter((it) => itemTemAcao(it, 'retirar_entrega'));
-    return alvos.length ? { acao: 'retirar_entrega', itens: alvos } : null;
+async function localizarRotinaNoServidor(item, chamarImpl) {
+  let lista = Array.isArray(estado.orqEstado?.rotinas_so) ? estado.orqEstado.rotinas_so : [];
+  const procurar = (arr) => {
+    if (!Array.isArray(arr) || !arr.length) return null;
+    if (item.slug) {
+      const porSlug = arr.find((r) => r && txt(r.slug).trim().toLowerCase() === item.slug);
+      if (porSlug) return porSlug;
+    }
+    if (item.nome) {
+      const alvo = normalizarAscii(item.nome).trim();
+      const exato = arr.find((r) => r && normalizarAscii(r.nome).trim() === alvo);
+      if (exato) return exato;
+      const parcial = arr.find((r) => r && normalizarAscii(r.nome).includes(alvo));
+      if (parcial) return parcial;
+    }
+    return null;
+  };
+  let achou = procurar(lista);
+  if (!achou) {
+    const { dados } = await chamarImpl('/api/orq/rotinas-so', { metodo: 'GET' });
+    lista = Array.isArray(dados?.rotinas) ? dados.rotinas : (Array.isArray(dados) ? dados : []);
+    achou = procurar(lista);
   }
-
-  if (/\b(mandar\s+subir|mandar\s+de\s+novo|subir\s+de\s+novo|subir\s+agora|reenviar|aprovar|pode\s+subir|mande\s+subir)\b/.test(norm)) {
-    const alvos = itens.filter((it) => itemTemAcao(it, ['subir_entrega', 'mandar_lote']));
-    return alvos.length ? { acao: 'subir', itens: alvos } : null;
+  if (!achou || !Number(achou.id)) {
+    throw new Error(`Rotina ${item.slug || item.nome || '(desconhecida)'} não encontrada.`);
   }
+  return achou;
+}
 
-  return null;
+async function executarItemAcaoRotina(item, acao, { chamarImpl = chamar } = {}) {
+  const rot = await localizarRotinaNoServidor(item, chamarImpl);
+  const rotulo = rot.nome ? `${rot.nome} (${rot.slug})` : rot.slug;
+  if (acao === 'rotina_editar') {
+    const corpo = { cron: item.cron };
+    if (item.fuso) corpo.fuso = item.fuso;
+    if (Number.isInteger(item.teto_min) && item.teto_min >= 1 && item.teto_min <= 1440) {
+      corpo.teto_min = item.teto_min;
+    }
+    await chamarImpl(`/api/orq/rotinas-so/${enc(rot.id)}`, {
+      metodo: 'PATCH',
+      corpo,
+      chave: novaChave(),
+    });
+    return {
+      ok: true,
+      id: rot.id,
+      tipo: 'rotina',
+      resumo: `Rotina ${rotulo} atualizada para cron ${item.cron}${item.fuso ? ` (${item.fuso})` : ''}`,
+    };
+  }
+  const ligar = acao === 'rotina_ligar';
+  await chamarImpl(`/api/orq/rotinas-so/${enc(rot.id)}/alternar`, {
+    metodo: 'POST',
+    corpo: { ligada: ligar },
+    chave: novaChave(),
+  });
+  return {
+    ok: true,
+    id: rot.id,
+    tipo: 'rotina',
+    resumo: `Rotina ${rotulo} ${ligar ? 'ligada' : 'pausada'}`,
+  };
 }
 
 /** Executa uma única ação de subida (entrega ou lote) usando as rotas reais do Orquestrador. */
@@ -233,16 +361,23 @@ export async function executarPlanoOpcaoDuvida(d, plano, opTexto, {
   const falhas = [];
   for (const it of plano.itens) {
     try {
-      const r = await executarItemAcaoSubida(it, plano.acao, { chamarImpl });
+      const r = it.tipo === 'rotina'
+        ? await executarItemAcaoRotina(it, plano.acao, { chamarImpl })
+        : await executarItemAcaoSubida(it, plano.acao, { chamarImpl });
       sucessos.push(r.resumo);
     } catch (e) {
-      const msg = `${it.tipo === 'lote' ? `Lote #${it.id}` : `#${it.id}`}: ${mensagemAmigavel(e)}`;
-      estadoLocalAcao.set(chaveItem(it), {
-        estado: it.estado,
-        acoes: Array.isArray(it.acoes) ? it.acoes : [],
-        resumo: '',
-        erro: mensagemAmigavel(e),
-      });
+      const rotuloItem = it.tipo === 'rotina'
+        ? `Rotina ${it.slug || it.nome || ''}`.trim()
+        : (it.tipo === 'lote' ? `Lote #${it.id}` : `#${it.id}`);
+      const msg = `${rotuloItem}: ${mensagemAmigavel(e)}`;
+      if (it.tipo !== 'rotina') {
+        estadoLocalAcao.set(chaveItem(it), {
+          estado: it.estado,
+          acoes: Array.isArray(it.acoes) ? it.acoes : [],
+          resumo: '',
+          erro: mensagemAmigavel(e),
+        });
+      }
       falhas.push(msg);
     }
   }

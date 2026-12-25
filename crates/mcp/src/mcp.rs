@@ -813,7 +813,7 @@ pub fn catalogo_ferramentas_muse(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
     vec![def_tool(
         prefixo,
         "muse",
-        "Opera a Meta Muse AI (https://muse.ai/*) na extensão Chrome conectada da pessoa, com atalho direto para as 14 operações (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, aprovar_todos, recusar, parar, cota).",
+        "Opera a Meta Muse AI (https://muse.ai/*) na extensão Chrome conectada da pessoa em 2º plano (`ativa: false` por padrão — só passe `ativa: true` se a pessoa precisar interagir na tela, ex.: login), com atalho direto para as 14 operações (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, aprovar_todos, recusar, parar, cota).",
         json!({
             "type": "object",
             "properties": {
@@ -1520,12 +1520,15 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
         def_tool(
             prefixo,
             "rotinas",
-            "Consulta, pausa, retoma ou propõe alterações em rotinas recorrentes do SO (pausar/retomar executam na hora quando pedidos pela pessoa; criar/alterar vão para aprovação humana).",
+            "Consulta, pausa, retoma, ajusta cron/agenda ou propõe alterações em rotinas recorrentes do SO (pausar, retomar e agenda/editar cron/fuso/teto_min executam na hora quando pedidos pela pessoa; criar/alterar comando ou prompt vão para aprovação humana).",
             json!({
                 "type": "object",
                 "properties": {
-                    "acao": { "type": "string", "enum": ["listar", "propor", "historico", "pausar", "retomar"] },
+                    "acao": { "type": "string", "enum": ["listar", "propor", "historico", "pausar", "retomar", "agenda", "editar"] },
                     "slug": { "type": "string", "maxLength": 80 },
+                    "cron": { "type": "string", "maxLength": 120 },
+                    "fuso": { "type": "string", "maxLength": 64 },
+                    "teto_min": { "type": "integer", "minimum": 1, "maximum": 1440 },
                     "nota": { "type": "string", "maxLength": 500 },
                     "campos": { "type": "object" }
                 },
@@ -1943,7 +1946,7 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
         def_tool(
             prefixo,
             "chrome",
-            "Opera a extensão Chrome conectada da pessoa (26 ações; cookies apenas metadados, conteúdo cercado como dado). Abrir/trocar/fechar abas (`abrir`, `listar_abas`, `ativar_aba`, `fechar_aba`, `navegar`, com `aguardar: true` opcional), leitura e captura (`ler`, `print`, `capturar`, `pagina_inteira: true`), interação real via CDP (`isTrusted: true`) com mouse (`clicar` com `seletor`/`texto` ou `(x, y)`, `botao: esquerdo|direito|meio`, `duplo: true`, `mover: true`, `arrastar_para: {x, y}`), teclado (`digitar`, `preencher`, `tecla` com combos tipo `Ctrl+Shift+T`/`Enter`/`Alt+ArrowLeft`), `rolar` (`mouseWheel`) e preenchimento seguro de senha do Cofre (`preencher_cofre` informando `chave`, sem nunca expor o segredo; funciona com Cofre local e Proton Pass para origens em `alvos`). Em mensageiros pessoais (web.whatsapp.com, web.telegram.org), avaliar (JS) é bloqueado e escrita pede aprovação humana; use fluxo visual passo a passo (ler/print) conferindo destinatários antes de enviar. A ação `muse` opera exclusivamente `https://muse.ai/*` (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, aprovar_todos, recusar, parar, cota), com trava dura contra pagamentos e modos de aprovação automática configuráveis no Side Panel (incluindo opt-in para fila Análise pendente e Sempre permitir).",
+            "Opera a extensão Chrome conectada da pessoa (26 ações; cookies apenas metadados, conteúdo cercado como dado). IMPORTANTE — FOCO: abas abrem e operam em 2º plano (`ativa: false` com foco emulado via CDP); leitura, print, clique, digitação e navegação funcionam em 2º plano sem roubar foco — NÃO chame `ativar_aba` nem passe `ativa: true`/`focar_janela: true` a menos que seja estritamente necessário (ex.: login manual, CAPTCHA ou quando a pessoa pedir para ver a aba). Abrir/trocar/fechar abas (`abrir`, `listar_abas`, `ativar_aba`, `fechar_aba`, `navegar`, com `aguardar: true` opcional), leitura e captura (`ler`, `print`, `capturar`, `pagina_inteira: true`), interação real via CDP (`isTrusted: true`) com mouse (`clicar` com `seletor`/`texto` ou `(x, y)`, `botao: esquerdo|direito|meio`, `duplo: true`, `mover: true`, `arrastar_para: {x, y}`), teclado (`digitar`, `preencher`, `tecla` com combos tipo `Ctrl+Shift+T`/`Enter`/`Alt+ArrowLeft`), `rolar` (`mouseWheel`) e preenchimento seguro de senha do Cofre (`preencher_cofre` informando `chave`, sem nunca expor o segredo; funciona com Cofre local e Proton Pass para origens em `alvos`). Em mensageiros pessoais (web.whatsapp.com, web.telegram.org), avaliar (JS) é bloqueado e escrita pede aprovação humana; use fluxo visual passo a passo (ler/print) conferindo destinatários antes de enviar. A ação `muse` opera exclusivamente `https://muse.ai/*` (estado, abrir, listar_conversas, abrir_conversa, nova_conversa, enviar, ler_mensagens, esperar, expandir_pendente, aprovar, aprovar_todos, recusar, parar, cota), com trava dura contra pagamentos e modos de aprovação automática configuráveis no Side Panel (incluindo opt-in para fila Análise pendente e Sempre permitir).",
             schema_objeto_com_blocos(
                 &[
                     json!({
@@ -2381,7 +2384,7 @@ fn compactar_ferramenta(mut f: DefinicaoFerramentaMcp, prefixo: &str) -> Definic
             f.description = com_topico_com_prefixo(
                 &f.name,
                 prefixo,
-                "Opera o Chrome conectado da pessoa via extensão. Extras (tecla, motivo, sessao, x, y, aguardar, operacao) em params.",
+                "Opera o Chrome da pessoa via extensão em 2º plano (só foque aba se necessário). Extras em params.",
             );
             f.input_schema = json!({
                 "type": "object",
@@ -2423,7 +2426,7 @@ fn compactar_ferramenta(mut f: DefinicaoFerramentaMcp, prefixo: &str) -> Definic
             });
         }
         "muse" => {
-            f.description = "Opera a Meta Muse AI (https://muse.ai/*) na extensão Chrome conectada. Extras em params.".to_owned();
+            f.description = "Opera a Meta Muse AI (https://muse.ai/*) na extensão Chrome em 2º plano (só foque se necessário). Extras em params.".to_owned();
             f.input_schema = json!({
                 "type": "object",
                 "properties": {
