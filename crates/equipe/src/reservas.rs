@@ -25,6 +25,7 @@ use crate::benchmarks::{
     normalizar_id_modelo, problema_na_escolha, reserva_do_funcionario,
 };
 use crate::empresa::{Funcionario, PessoaEquipe, ServicoEquipe, linha_funcionario};
+use crate::tx::tx_imediata;
 
 /// A prévia da aplicação em massa vale 10 minutos.
 pub const VALIDADE_PREVIA_MS: i64 = 10 * 60 * 1_000;
@@ -668,23 +669,17 @@ impl ServicoEquipe {
         acao: &str,
         agora_ms: i64,
     ) -> Result<EstadoReserva, Recusa> {
-        let mut tx = self.pool_nucleo().begin().await.map_err(erro_db)?;
-        let (func, antes) = ler_estado(&mut tx, id)
-            .await?
-            .ok_or_else(|| Recusa::nao_encontrado("Funcionário não encontrado."))?;
-        conferir_versao(&antes, versao_base, &func.slug)?;
-        gravar_lista(
-            &mut tx,
-            id,
-            itens,
-            origem,
-            versao_nova(antes.versao, agora_ms),
-        )
-        .await?;
-        let (_, depois) = ler_estado(&mut tx, id)
-            .await?
-            .ok_or_else(|| Recusa::nao_encontrado("Funcionário não encontrado."))?;
-        tx.commit().await.map_err(erro_db)?;
+        let (func, depois) = tx_imediata!(self.pool_nucleo(), |tx| {
+            let (func, antes) = ler_estado(tx, id)
+                .await?
+                .ok_or_else(|| Recusa::nao_encontrado("Funcionário não encontrado."))?;
+            conferir_versao(&antes, versao_base, &func.slug)?;
+            gravar_lista(tx, id, itens, origem, versao_nova(antes.versao, agora_ms)).await?;
+            let (_, depois) = ler_estado(tx, id)
+                .await?
+                .ok_or_else(|| Recusa::nao_encontrado("Funcionário não encontrado."))?;
+            Ok((func, depois))
+        })?;
         let resumo = itens
             .iter()
             .map(|i| format!("{}:{}", i.agente, i.modelo))
@@ -787,32 +782,36 @@ impl ServicoEquipe {
             });
         }
         drop(c);
-        let mut tx = self.pool_nucleo().begin().await.map_err(erro_db)?;
-        sqlx::query(
-            "DELETE FROM equipe_aplicacoes WHERE dono = ? AND estado = 'previa' AND expira_em <= ?",
-        )
-        .bind(&p.email)
-        .bind(agora_ms)
-        .execute(&mut *tx)
-        .await
-        .map_err(erro_db)?;
         let expira_em = agora_ms + VALIDADE_PREVIA_MS;
-        let id = sqlx::query(
-            "INSERT INTO equipe_aplicacoes (dono, dono_nome, perfil, filtro_json, itens_json, \
-             estado, criada_em, expira_em) VALUES (?, ?, ?, ?, ?, 'previa', ?, ?)",
-        )
-        .bind(&p.email)
-        .bind(cortar_nome(&p.nome))
-        .bind(perfil.as_str())
-        .bind(json_de(&filtro)?)
-        .bind(json_de(&itens)?)
-        .bind(agora_ms)
-        .bind(expira_em)
-        .execute(&mut *tx)
-        .await
-        .map_err(erro_db)?
-        .last_insert_rowid();
-        tx.commit().await.map_err(erro_db)?;
+        let filtro_json = json_de(&filtro)?;
+        let itens_json = json_de(&itens)?;
+        let dono_nome = cortar_nome(&p.nome);
+        let id = tx_imediata!(self.pool_nucleo(), |tx| {
+            sqlx::query(
+                "DELETE FROM equipe_aplicacoes WHERE dono = ? AND estado = 'previa' AND expira_em <= ?",
+            )
+            .bind(&p.email)
+            .bind(agora_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(erro_db)?;
+            let id = sqlx::query(
+                "INSERT INTO equipe_aplicacoes (dono, dono_nome, perfil, filtro_json, itens_json, \
+                 estado, criada_em, expira_em) VALUES (?, ?, ?, ?, ?, 'previa', ?, ?)",
+            )
+            .bind(&p.email)
+            .bind(&dono_nome)
+            .bind(perfil.as_str())
+            .bind(&filtro_json)
+            .bind(&itens_json)
+            .bind(agora_ms)
+            .bind(expira_em)
+            .execute(&mut *tx)
+            .await
+            .map_err(erro_db)?
+            .last_insert_rowid();
+            Ok(id)
+        })?;
         Ok(Aplicacao {
             id,
             dono: p.email.clone(),
@@ -838,63 +837,64 @@ impl ServicoEquipe {
         previa_id: i64,
         agora_ms: i64,
     ) -> Result<Aplicacao, Recusa> {
-        let mut tx = self.pool_nucleo().begin().await.map_err(erro_db)?;
-        // Tomar a prévia é a primeira escrita: segura a trava de escrita e impede aplicar duas vezes.
-        let tomada = sqlx::query(
-            "UPDATE equipe_aplicacoes SET estado = 'aplicada', aplicada_em = ?3 \
-              WHERE id = ?1 AND dono = ?2 AND estado = 'previa' AND expira_em > ?3",
-        )
-        .bind(previa_id)
-        .bind(&p.email)
-        .bind(agora_ms)
-        .execute(&mut *tx)
-        .await
-        .map_err(erro_db)?
-        .rows_affected();
-        if tomada == 0 {
-            return Err(
-                recusa_da_aplicacao(&mut tx, previa_id, Some(p.email.as_str()), agora_ms).await,
-            );
-        }
-        let row = sqlx::query("SELECT * FROM equipe_aplicacoes WHERE id = ? AND dono = ?")
+        let (mut ap, aplicados) = tx_imediata!(self.pool_nucleo(), |tx| {
+            // Tomar a prévia é a primeira escrita: segura a trava de escrita e impede aplicar duas vezes.
+            let tomada = sqlx::query(
+                "UPDATE equipe_aplicacoes SET estado = 'aplicada', aplicada_em = ?3 \
+                  WHERE id = ?1 AND dono = ?2 AND estado = 'previa' AND expira_em > ?3",
+            )
             .bind(previa_id)
             .bind(&p.email)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(erro_db)?;
-        let mut ap = linha_aplicacao(&row)?;
-        let mut aplicados = 0usize;
-        for item in ap.itens.iter_mut().filter(|i| !i.pulado && i.muda) {
-            let Some((_, agora_est)) = ler_estado(&mut tx, item.funcionario_id).await? else {
-                return Err(Recusa::conflito(format!(
-                    "@{} saiu da equipe depois da prévia: gere outra.",
-                    item.slug
-                )));
-            };
-            if agora_est.versao != item.antes.versao {
-                return Err(conflito(
-                    motivo::FUNCIONARIO_MEXIDO,
-                    format!("@{} mudou depois da prévia: gere outra.", item.slug),
-                ));
-            }
-            let v = versao_nova(agora_est.versao, agora_ms);
-            let origem = Origem {
-                origem: "benchmark",
-                perfil: item.perfil.as_str(),
-                aplicacao_id: Some(previa_id),
-            };
-            gravar_lista(&mut tx, item.funcionario_id, &item.depois, &origem, v).await?;
-            item.versao_depois = Some(v);
-            aplicados += 1;
-        }
-        sqlx::query("UPDATE equipe_aplicacoes SET itens_json = ? WHERE id = ? AND dono = ?")
-            .bind(json_de(&ap.itens)?)
-            .bind(previa_id)
-            .bind(&p.email)
+            .bind(agora_ms)
             .execute(&mut *tx)
             .await
-            .map_err(erro_db)?;
-        tx.commit().await.map_err(erro_db)?;
+            .map_err(erro_db)?
+            .rows_affected();
+            if tomada == 0 {
+                return Err(
+                    recusa_da_aplicacao(tx, previa_id, Some(p.email.as_str()), agora_ms).await,
+                );
+            }
+            let row = sqlx::query("SELECT * FROM equipe_aplicacoes WHERE id = ? AND dono = ?")
+                .bind(previa_id)
+                .bind(&p.email)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(erro_db)?;
+            let mut ap = linha_aplicacao(&row)?;
+            let mut aplicados = 0usize;
+            for item in ap.itens.iter_mut().filter(|i| !i.pulado && i.muda) {
+                let Some((_, agora_est)) = ler_estado(tx, item.funcionario_id).await? else {
+                    return Err(Recusa::conflito(format!(
+                        "@{} saiu da equipe depois da prévia: gere outra.",
+                        item.slug
+                    )));
+                };
+                if agora_est.versao != item.antes.versao {
+                    return Err(conflito(
+                        motivo::FUNCIONARIO_MEXIDO,
+                        format!("@{} mudou depois da prévia: gere outra.", item.slug),
+                    ));
+                }
+                let v = versao_nova(agora_est.versao, agora_ms);
+                let origem = Origem {
+                    origem: "benchmark",
+                    perfil: item.perfil.as_str(),
+                    aplicacao_id: Some(previa_id),
+                };
+                gravar_lista(tx, item.funcionario_id, &item.depois, &origem, v).await?;
+                item.versao_depois = Some(v);
+                aplicados += 1;
+            }
+            sqlx::query("UPDATE equipe_aplicacoes SET itens_json = ? WHERE id = ? AND dono = ?")
+                .bind(json_de(&ap.itens)?)
+                .bind(previa_id)
+                .bind(&p.email)
+                .execute(&mut *tx)
+                .await
+                .map_err(erro_db)?;
+            Ok((ap, aplicados))
+        })?;
         ap.estado = "aplicada".to_owned();
         ap.aplicada_em = Some(agora_ms);
         self.anotar(
@@ -918,56 +918,57 @@ impl ServicoEquipe {
         id: i64,
         agora_ms: i64,
     ) -> Result<Aplicacao, Recusa> {
-        let mut tx = self.pool_nucleo().begin().await.map_err(erro_db)?;
-        let tomada = sqlx::query(
-            "UPDATE equipe_aplicacoes SET estado = 'desfeita', desfeita_em = ?3, desfeita_por = ?2, \
-             desfeita_por_nome = ?4 WHERE id = ?1 AND estado = 'aplicada'",
-        )
-        .bind(id)
-        .bind(&p.email)
-        .bind(agora_ms)
-        .bind(cortar_nome(&p.nome))
-        .execute(&mut *tx)
-        .await
-        .map_err(erro_db)?
-        .rows_affected();
-        if tomada == 0 {
-            return Err(recusa_da_aplicacao(&mut tx, id, None, agora_ms).await);
-        }
-        let row = sqlx::query("SELECT * FROM equipe_aplicacoes WHERE id = ?")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(erro_db)?;
-        let ap = linha_aplicacao(&row)?;
-        let mut voltaram = 0usize;
-        for item in &ap.itens {
-            let Some(v_depois) = item.versao_depois else {
-                continue;
-            };
-            // Funcionário apagado depois: não há o que devolver.
-            let Some((_, agora_est)) = ler_estado(&mut tx, item.funcionario_id).await? else {
-                continue;
-            };
-            if agora_est.versao != v_depois {
-                return Err(conflito(
-                    motivo::FUNCIONARIO_MEXIDO,
-                    format!(
-                        "@{} mudou depois da aplicação: desfaça à mão ou recalcule.",
-                        item.slug
-                    ),
-                ));
-            }
-            restaurar(
-                &mut tx,
-                item.funcionario_id,
-                &item.antes,
-                versao_nova(agora_est.versao, agora_ms),
+        let (ap, voltaram) = tx_imediata!(self.pool_nucleo(), |tx| {
+            let tomada = sqlx::query(
+                "UPDATE equipe_aplicacoes SET estado = 'desfeita', desfeita_em = ?3, desfeita_por = ?2, \
+                 desfeita_por_nome = ?4 WHERE id = ?1 AND estado = 'aplicada'",
             )
-            .await?;
-            voltaram += 1;
-        }
-        tx.commit().await.map_err(erro_db)?;
+            .bind(id)
+            .bind(&p.email)
+            .bind(agora_ms)
+            .bind(cortar_nome(&p.nome))
+            .execute(&mut *tx)
+            .await
+            .map_err(erro_db)?
+            .rows_affected();
+            if tomada == 0 {
+                return Err(recusa_da_aplicacao(tx, id, None, agora_ms).await);
+            }
+            let row = sqlx::query("SELECT * FROM equipe_aplicacoes WHERE id = ?")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(erro_db)?;
+            let ap = linha_aplicacao(&row)?;
+            let mut voltaram = 0usize;
+            for item in &ap.itens {
+                let Some(v_depois) = item.versao_depois else {
+                    continue;
+                };
+                // Funcionário apagado depois: não há o que devolver.
+                let Some((_, agora_est)) = ler_estado(tx, item.funcionario_id).await? else {
+                    continue;
+                };
+                if agora_est.versao != v_depois {
+                    return Err(conflito(
+                        motivo::FUNCIONARIO_MEXIDO,
+                        format!(
+                            "@{} mudou depois da aplicação: desfaça à mão ou recalcule.",
+                            item.slug
+                        ),
+                    ));
+                }
+                restaurar(
+                    tx,
+                    item.funcionario_id,
+                    &item.antes,
+                    versao_nova(agora_est.versao, agora_ms),
+                )
+                .await?;
+                voltaram += 1;
+            }
+            Ok((ap, voltaram))
+        })?;
         self.anotar(
             &p.email,
             &p.via,
