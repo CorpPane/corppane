@@ -5,10 +5,11 @@
 #   1. usa o Node da instalação (`<pasta>/node/bin/node`) ou, sem ele, o `node` do PATH. O pacote
 #      pede Node 24.22.3+ (0.3.x), e o Node do sistema pode ser mais velho;
 #   2. liga a rota do Lyber quando abre um perfil: se `LYBER_API_KEY` e `DSH_HOME` estiverem no
-#      ambiente do perfil e `sync-lyber.mjs` estiver instalado ao lado, sincroniza de forma
-#      fail-open (TTL 15 min, timeout 3 s) os modelos ativos da Lyber para o cache gravável do
-#      perfil (`$DSH_HOME/cache/lyber.patch.yml`), mantendo `<pasta>/lyber.patch.yml` somente-leitura
-#      como base e fallback imediato se offline ou sem chave;
+#      ambiente do perfil e `sync-lyber.mjs` estiver instalado ao lado, usa imediatamente o cache
+#      gravável do perfil (`$DSH_HOME/cache/lyber.patch.yml`, se não for symlink e casar com o
+#      SHA-256 da base) ou cai na base somente-leitura (`<pasta>/lyber.patch.yml`), atualizando
+#      os modelos via `sync-lyber.mjs --resolver` em segundo plano (sem bloquear a partida do ACP
+#      nem somar um segundo processo Node síncrono sob carga no cgroup do motor);
 #   3. não lê nem muda nada do ambiente: pasta do perfil (DSH_HOME), modo de permissão e telemetria
 #      já vêm fixados pela tabela do motor.
 # Instalação (root, uma vez por versão): docs/agentes.md, seção "DeepSeek Harness".
@@ -33,9 +34,48 @@ if [ "${1-}" = "--profile" ] && [ -n "${2-}" ]; then
   shift 2
   PATCH="$AQUI/lyber.patch.yml"
   if [ -n "${LYBER_API_KEY-}" ] && [ -n "${DSH_HOME-}" ] && [ -f "$AQUI/sync-lyber.mjs" ]; then
-    RESOLVIDO=$("$NODE" "$AQUI/sync-lyber.mjs" --resolver --base "$AQUI/lyber.patch.yml" --dsh-home "$DSH_HOME" || true)
-    if [ -n "$RESOLVIDO" ] && [ -f "$RESOLVIDO" ] && [ ! -L "$RESOLVIDO" ]; then
-      PATCH="$RESOLVIDO"
+    RESOLVIDO="$DSH_HOME/cache/lyber.patch.yml"
+    PRECISA_SYNC=0
+    if [ ! -L "$DSH_HOME" ] && [ ! -L "$DSH_HOME/cache" ] && [ ! -L "$RESOLVIDO" ]; then
+      BASE_LINE=""
+      if command -v sha256sum >/dev/null 2>&1; then
+        BASE_LINE=$(sha256sum "$AQUI/lyber.patch.yml" 2>/dev/null || true)
+      elif command -v shasum >/dev/null 2>&1; then
+        BASE_LINE=$(shasum -a 256 "$AQUI/lyber.patch.yml" 2>/dev/null || true)
+      fi
+      BASE_HASH=${BASE_LINE%% *}
+      CACHE_OK=0
+      if [ -n "$BASE_HASH" ] && [ -f "$RESOLVIDO" ] && [ -r "$RESOLVIDO" ] && [ ! -L "$RESOLVIDO" ]; then
+        CAB=""
+        L2=""
+        { IFS= read -r CAB && IFS= read -r L2; } < "$RESOLVIDO" 2>/dev/null || true
+        PREFIXO="# corppane-dsh-lyber-sync base_sha256=${BASE_HASH} synced_at="
+        case "$CAB" in
+          "$PREFIXO"*)
+            SYNCED_MS=${CAB#"$PREFIXO"}
+            SYNCED_MS=${SYNCED_MS%%[!0-9]*}
+            case "$SYNCED_MS" in
+              [1-9]*)
+                if [ "${#SYNCED_MS}" -le 16 ] && [ "$L2" = "- id: llm-pi-ai" ]; then
+                  PATCH="$RESOLVIDO"
+                  CACHE_OK=1
+                  AGORA_S=$(date +%s 2>/dev/null || echo 0)
+                  SYNCED_S=$((SYNCED_MS / 1000))
+                  if [ "$AGORA_S" -le 0 ] || [ $((AGORA_S - SYNCED_S)) -ge 900 ]; then
+                    PRECISA_SYNC=1
+                  fi
+                fi
+                ;;
+            esac
+            ;;
+        esac
+      fi
+      if [ "$CACHE_OK" -eq 0 ]; then
+        PRECISA_SYNC=1
+      fi
+    fi
+    if [ "$PRECISA_SYNC" -eq 1 ]; then
+      "$NODE" "$AQUI/sync-lyber.mjs" --resolver --base "$AQUI/lyber.patch.yml" --dsh-home "$DSH_HOME" </dev/null >/dev/null 2>&1 &
     fi
   fi
   exec "$NODE" "$PACOTE" --profile "$perfil" --patch "$PATCH" "$@"

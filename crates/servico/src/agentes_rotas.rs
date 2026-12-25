@@ -28,8 +28,9 @@ use crate::agentes_contas::{
     exigir_prova_agentes, expirar_logins_vencidos, garantir_cofre_local,
     garantir_linhas_cota_da_conta, garantir_no_em_nos_usuarios_so, listar_admins_ativos,
     marcar_provedor_desligado_no_no, nome_perfil_para_conta, novo_etag, novo_id_c10,
-    recomputar_estado_conta, tentar_concluir_remocao_conta, traduzir_erro_sql,
-    validar_campos_permitidos, validar_url_verificacao_servidor,
+    prazo_conferencia_no, prazo_conferencia_no_comando_s, recomputar_estado_conta,
+    tentar_concluir_remocao_conta, traduzir_erro_sql, validar_campos_permitidos,
+    validar_url_verificacao_servidor,
 };
 use crate::agentes_url::{
     SegredoVolatil, apelido_valido, extrair_host_seguro, mascarar_chave_api, validar_codigo_colado,
@@ -1117,6 +1118,125 @@ pub async fn listar_contas(
     ))
 }
 
+fn motivo_conferencia_eh_prazo(res: &Value) -> bool {
+    matches!(
+        res["motivo"].as_str(),
+        Some("initialize_prazo_esgotado" | "sessao_prazo_esgotado" | "prazo_estado")
+    )
+}
+
+async fn limpar_criacao_chave_api_pendente(
+    srv: &Arc<Srv>,
+    conta_id: &str,
+    chave_id: &str,
+    no_id: &str,
+    perfil_nome: &str,
+    remover_no: bool,
+) {
+    if remover_no && srv.conectado(no_id) {
+        let _ = encaminhar_no(
+            srv,
+            no_id,
+            "perfil.remover",
+            json!({ "perfil": perfil_nome }),
+            Duration::from_secs(10),
+        )
+        .await;
+    }
+    let pool = srv.banco.pool_nucleo();
+    if let Ok(mut tx) = pool.begin_with("BEGIN IMMEDIATE").await {
+        let _ = sqlx::query(
+            "DELETE FROM agentes_contas_perfis \
+              WHERE conta_id = ?1 \
+                AND EXISTS (SELECT 1 FROM agentes_contas WHERE conta_id = ?1 AND ciclo = 'conectando')",
+        )
+        .bind(conta_id)
+        .execute(&mut *tx)
+        .await;
+        let _ =
+            sqlx::query("DELETE FROM agentes_contas WHERE conta_id = ?1 AND ciclo = 'conectando'")
+                .bind(conta_id)
+                .execute(&mut *tx)
+                .await;
+        let _ = sqlx::query(
+            "DELETE FROM chaves_cofre \
+              WHERE id = ?1 \
+                AND NOT EXISTS (SELECT 1 FROM agentes_contas WHERE chave_cofre_id = ?1)",
+        )
+        .bind(chave_id)
+        .execute(&mut *tx)
+        .await;
+        let _ = tx.commit().await;
+    }
+}
+
+/// Guarda RAII para garantir que o cancelamento do pedido HTTP durante `perfil.criar` /
+/// `perfil.conferir` não deixe conta `chave_api` órfã em `ciclo = 'conectando'` nem chave no cofre.
+struct GuardaCriacaoChaveApi {
+    srv: Arc<Srv>,
+    conta_id: String,
+    chave_id: String,
+    no_id: String,
+    perfil_nome: String,
+    remover_no: bool,
+    armada: bool,
+}
+
+impl GuardaCriacaoChaveApi {
+    fn nova(
+        srv: Arc<Srv>,
+        conta_id: String,
+        chave_id: String,
+        no_id: String,
+        perfil_nome: String,
+    ) -> Self {
+        Self {
+            srv,
+            conta_id,
+            chave_id,
+            no_id,
+            perfil_nome,
+            remover_no: false,
+            armada: true,
+        }
+    }
+
+    fn marcar_perfil_no_no(&mut self) {
+        self.remover_no = true;
+    }
+
+    fn desarmar(&mut self) {
+        self.armada = false;
+    }
+}
+
+impl Drop for GuardaCriacaoChaveApi {
+    fn drop(&mut self) {
+        if !self.armada {
+            return;
+        }
+        let srv = self.srv.clone();
+        let conta_id = std::mem::take(&mut self.conta_id);
+        let chave_id = std::mem::take(&mut self.chave_id);
+        let no_id = std::mem::take(&mut self.no_id);
+        let perfil_nome = std::mem::take(&mut self.perfil_nome);
+        let remover_no = self.remover_no;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                limpar_criacao_chave_api_pendente(
+                    &srv,
+                    &conta_id,
+                    &chave_id,
+                    &no_id,
+                    &perfil_nome,
+                    remover_no,
+                )
+                .await;
+            });
+        }
+    }
+}
+
 // =========================================================================
 // 2. POST /api/v1/config/agentes/contas
 // =========================================================================
@@ -1659,21 +1779,27 @@ pub async fn criar_conta(
             return Err(traduzir_erro_sql(&e));
         }
 
+        let mut guarda_criacao = GuardaCriacaoChaveApi::nova(
+            srv.clone(),
+            conta_id.clone(),
+            chave_id.clone(),
+            no_id.to_owned(),
+            perfil_nome.clone(),
+        );
+
         // A7 (revisão R1): exige nó conectado e propaga erros reais do nó na criação e conferência
         // da chave de API (nunca efetiva sem conferir em nó desconectado).
         if !srv.conectado(no_id) {
-            let _ = sqlx::query("DELETE FROM agentes_contas_perfis WHERE conta_id = ?1")
-                .bind(&conta_id)
-                .execute(pool)
-                .await;
-            let _ = sqlx::query("DELETE FROM agentes_contas WHERE conta_id = ?1")
-                .bind(&conta_id)
-                .execute(pool)
-                .await;
-            let _ = sqlx::query("DELETE FROM chaves_cofre WHERE id = ?1")
-                .bind(&chave_id)
-                .execute(pool)
-                .await;
+            guarda_criacao.desarmar();
+            limpar_criacao_chave_api_pendente(
+                &srv,
+                &conta_id,
+                &chave_id,
+                no_id,
+                &perfil_nome,
+                false,
+            )
+            .await;
             return Err(comandos::desconectado());
         }
 
@@ -1701,20 +1827,19 @@ pub async fn criar_conta(
             Err(e) => Some(e),
         };
         if let Some(err) = erro_no_criar {
-            let _ = sqlx::query("DELETE FROM agentes_contas_perfis WHERE conta_id = ?1")
-                .bind(&conta_id)
-                .execute(pool)
-                .await;
-            let _ = sqlx::query("DELETE FROM agentes_contas WHERE conta_id = ?1")
-                .bind(&conta_id)
-                .execute(pool)
-                .await;
-            let _ = sqlx::query("DELETE FROM chaves_cofre WHERE id = ?1")
-                .bind(&chave_id)
-                .execute(pool)
-                .await;
+            guarda_criacao.desarmar();
+            limpar_criacao_chave_api_pendente(
+                &srv,
+                &conta_id,
+                &chave_id,
+                no_id,
+                &perfil_nome,
+                false,
+            )
+            .await;
             return Err(err);
         }
+        guarda_criacao.marcar_perfil_no_no();
 
         let trava_p = srv.agentes.trava_perfil(no_id, &perfil_nome);
         let _guarda_perfil = trava_p.lock().await;
@@ -1723,16 +1848,18 @@ pub async fn criar_conta(
             &srv,
             no_id,
             "perfil.conferir",
-            json!({ "perfil": perfil_nome }),
-            Duration::from_secs(srv.cfg.prazo_comando_s.min(25)),
+            json!({ "perfil": perfil_nome, "prazo_s": prazo_conferencia_no_comando_s(&srv) }),
+            prazo_conferencia_no(&srv),
         )
         .await;
         drop(_guarda_conf);
         drop(_guarda_perfil);
+        let mut res_conf_ok: Option<Value> = None;
         let erro_conf: Option<ErroApi> = match r_conf {
             Ok(comandos::Resultado::Resposta(ref v)) if v["ok"] == true => {
                 // M4-R2: isolamento reprovado desliga o provedor no nó; `autenticado` deve ser `true`
-                // (`false` -> 422 `conta.chave_recusada`, `null`/ausente -> 503 `no.conferencia_indeterminada`).
+                // (`false` -> 422 `conta.chave_recusada`, `null`/ausente -> 503 `no.conferencia_indeterminada`,
+                // ou 503 `no.tempo_esgotado` quando o motivo indicar estouro de prazo na partida do agente).
                 if avaliar_isolamento_conferencia(&v["resultado"]) == ResultadoIsolamento::Reprovado
                 {
                     marcar_provedor_desligado_no_no(
@@ -1751,13 +1878,24 @@ pub async fn criar_conta(
                     ))
                 } else {
                     match v["resultado"]["autenticado"].as_bool() {
-                        Some(true) => None,
+                        Some(true) => {
+                            res_conf_ok = Some(v["resultado"].clone());
+                            None
+                        }
                         Some(false) => Some(ErroApi::novo(
                             422,
                             "conta.chave_recusada",
                             "A conferência da chave de API falhou; nada foi salvo no cofre.",
                             false,
                         )),
+                        None if motivo_conferencia_eh_prazo(&v["resultado"]) => {
+                            Some(ErroApi::novo(
+                                503,
+                                "no.tempo_esgotado",
+                                "Tempo esgotado conferindo a chave de API no nó; o agente demorou além do prazo para iniciar.",
+                                true,
+                            ))
+                        }
                         None => Some(ErroApi::novo(
                             503,
                             "no.conferencia_indeterminada",
@@ -1777,26 +1915,16 @@ pub async fn criar_conta(
             Err(e) => Some(e),
         };
         if let Some(err) = erro_conf {
-            let _ = encaminhar_no(
+            guarda_criacao.desarmar();
+            limpar_criacao_chave_api_pendente(
                 &srv,
+                &conta_id,
+                &chave_id,
                 no_id,
-                "perfil.remover",
-                json!({ "perfil": perfil_nome }),
-                Duration::from_secs(10),
+                &perfil_nome,
+                true,
             )
             .await;
-            let _ = sqlx::query("DELETE FROM agentes_contas_perfis WHERE conta_id = ?1")
-                .bind(&conta_id)
-                .execute(pool)
-                .await;
-            let _ = sqlx::query("DELETE FROM agentes_contas WHERE conta_id = ?1")
-                .bind(&conta_id)
-                .execute(pool)
-                .await;
-            let _ = sqlx::query("DELETE FROM chaves_cofre WHERE id = ?1")
-                .bind(&chave_id)
-                .execute(pool)
-                .await;
             return Err(err);
         }
 
@@ -1812,15 +1940,34 @@ pub async fn criar_conta(
         .execute(pool)
         .await
         .map_err(|e| traduzir_erro_sql(&e))?;
+        guarda_criacao.desarmar();
 
+        let opcoes_str = res_conf_ok
+            .as_ref()
+            .and_then(|r| r.get("opcoes"))
+            .filter(|v| v.is_object())
+            .map(|v| v.to_string())
+            .filter(|s| s.len() <= 65_536);
+        let versao_cli = res_conf_ok
+            .as_ref()
+            .and_then(|r| r["versao_agente"].as_str())
+            .unwrap_or("")
+            .chars()
+            .take(64)
+            .collect::<String>();
         sqlx::query(
             "UPDATE agentes_contas_perfis \
-                SET estado_local = 'pronto', conferido_em = ?1, atualizado_em = ?1 \
+                SET estado_local = 'pronto', conferido_em = ?1, atualizado_em = ?1, \
+                    opcoes_json = COALESCE(?4, opcoes_json), \
+                    opcoes_medidas_em = CASE WHEN ?4 IS NOT NULL THEN ?1 ELSE opcoes_medidas_em END, \
+                    opcoes_versao_cli = CASE WHEN ?5 != '' THEN ?5 ELSE opcoes_versao_cli END \
               WHERE conta_id = ?2 AND no_id = ?3",
         )
         .bind(agora)
         .bind(&conta_id)
         .bind(no_id)
+        .bind(opcoes_str.as_deref())
+        .bind(&versao_cli)
         .execute(pool)
         .await
         .map_err(|e| traduzir_erro_sql(&e))?;
@@ -3311,8 +3458,8 @@ pub async fn trocar_chave(
             &srv,
             &nid,
             "perfil.conferir",
-            json!({ "perfil": pnome }),
-            Duration::from_secs(20),
+            json!({ "perfil": pnome, "prazo_s": prazo_conferencia_no_comando_s(&srv) }),
+            prazo_conferencia_no(&srv),
         )
         .await?;
         drop(_guarda_conf);
@@ -3346,6 +3493,14 @@ pub async fn trocar_chave(
                             "conta.chave_recusada",
                             "A nova chave de API foi recusada na conferência; a chave anterior foi mantida.",
                             false,
+                        ));
+                    }
+                    None if motivo_conferencia_eh_prazo(&v["resultado"]) => {
+                        return Err(ErroApi::novo(
+                            503,
+                            "no.tempo_esgotado",
+                            "Tempo esgotado conferindo a nova chave de API no nó; o agente demorou além do prazo para iniciar e a chave anterior foi mantida.",
+                            true,
                         ));
                     }
                     None => {
@@ -6324,8 +6479,12 @@ pub async fn conferir_conta(
         &srv,
         &no_alvo,
         "perfil.conferir",
-        json!({ "perfil": perfil_nome, "ler_opcoes": true }),
-        Duration::from_secs(25),
+        json!({
+            "perfil": perfil_nome,
+            "ler_opcoes": true,
+            "prazo_s": prazo_conferencia_no_comando_s(&srv),
+        }),
+        prazo_conferencia_no(&srv),
     )
     .await?;
     drop(_guarda);
@@ -6994,7 +7153,10 @@ pub async fn verificacao_concluida(
     let trava_p = srv.agentes.trava_perfil(&no_alvo, &perfil_nome);
     let _guarda_perfil = trava_p.lock().await;
     let _guarda = GuardaConferenciaEmVoo::entrar(srv.agentes.clone(), &no_alvo, &perfil_nome);
-    let mut cmd = json!({ "perfil": perfil_nome });
+    let mut cmd = json!({
+        "perfil": perfil_nome,
+        "prazo_s": prazo_conferencia_no_comando_s(&srv),
+    });
     if exige_sonda {
         cmd["confirmar_desbloqueio"] = json!(true);
     }
@@ -7003,7 +7165,7 @@ pub async fn verificacao_concluida(
         &no_alvo,
         "perfil.conferir",
         cmd,
-        Duration::from_secs(25),
+        prazo_conferencia_no(&srv),
     )
     .await?;
     drop(_guarda);
