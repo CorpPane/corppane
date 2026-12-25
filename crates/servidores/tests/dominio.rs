@@ -152,6 +152,7 @@ fn input_servidor_padrao(id: &str, slug: &str, ambiente: Ambiente) -> CadastroSe
         bastion_id: None,
         no_ponte_id: None,
         hostname_access: None,
+        cf_access_token_cofre_id: None,
         permitir_destino_privado: false,
         permitir_loopback: false,
         origem_chave: OrigemChave::GeradaCofre,
@@ -231,7 +232,7 @@ async fn teste_migracoes_055_e_008_idempotentes_sobre_conjunto_bancos_real() -> 
     .fetch_one(&bancos.nucleo.pool)
     .await?
     .try_get("qtd")?;
-    assert_eq!(qtd_trg, 35);
+    assert_eq!(qtd_trg, 37);
 
     Ok(())
 }
@@ -3769,6 +3770,233 @@ async fn sec5986_achado2_resolvedor_injetavel_bloqueia_symlink_falha_e_timeout()
     )
     .await?;
     assert_eq!(ok_cwd, "cat app.log");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn teste_cf_access_service_token_dominio_parser_validacao_e_sem_vazamento() -> Res {
+    use nucleo_servidores::dominio::redator::redigir_segredos;
+    use nucleo_servidores::dominio::ssrf_e_transporte::{
+        montar_argv_cloudflared, montar_env_cloudflared, parsear_cf_access_service_token,
+    };
+
+    let canario_id = "0123456789abcdef0123456789abcdef.access";
+    let canario_sec = "canarioSecretCfAccess99887766554433221100aabbccdd";
+
+    // 1. JSON estrito aceito
+    let json_valido = format!(
+        r#"{{"client_id":"{canario_id}","client_secret":"{canario_sec}"}}"#
+    );
+    let tok = parsear_cf_access_service_token(json_valido.as_bytes())?;
+    assert_eq!(tok.client_id.as_str(), canario_id);
+    assert_eq!(tok.client_secret.as_str(), canario_sec);
+
+    // 2. Debug jamais vaza id ou secret
+    let dbg = format!("{tok:?}");
+    assert!(!dbg.contains(canario_id), "Debug vazou client_id: {dbg}");
+    assert!(!dbg.contains(canario_sec), "Debug vazou client_secret: {dbg}");
+    assert!(dbg.contains("[REDIGIDO]"));
+
+    // 3. Formatos de duas linhas (cabeçalho HTTP e env) aceitos
+    let header_fmt = format!(
+        "# token acesso\nCF-Access-Client-Id: {canario_id}\nCF-Access-Client-Secret: {canario_sec}\n"
+    );
+    let tok_hdr = parsear_cf_access_service_token(header_fmt.as_bytes())?;
+    assert_eq!(tok_hdr.client_id.as_str(), canario_id);
+    assert_eq!(tok_hdr.client_secret.as_str(), canario_sec);
+
+    let env_fmt = format!(
+        "TUNNEL_SERVICE_TOKEN_ID=\"{canario_id}\"\nTUNNEL_SERVICE_TOKEN_SECRET=\"{canario_sec}\""
+    );
+    let tok_env = parsear_cf_access_service_token(env_fmt.as_bytes())?;
+    assert_eq!(tok_env.client_id.as_str(), canario_id);
+    assert_eq!(tok_env.client_secret.as_str(), canario_sec);
+
+    // 4. argv fixo de 4 itens (nunca leva segredo) e env controlado
+    let argv = montar_argv_cloudflared("ssh.exemplo.com")?;
+    assert_eq!(argv, vec!["access", "ssh", "--hostname", "ssh.exemplo.com"]);
+    let env_sem = montar_env_cloudflared(None);
+    assert!(!env_sem.iter().any(|(k, _)| k.starts_with("TUNNEL_SERVICE_TOKEN")));
+    let env_com = montar_env_cloudflared(Some(&tok));
+    assert!(env_com
+        .iter()
+        .any(|(k, v)| *k == "TUNNEL_SERVICE_TOKEN_ID" && v.as_str() == canario_id));
+    assert!(env_com
+        .iter()
+        .any(|(k, v)| *k == "TUNNEL_SERVICE_TOKEN_SECRET" && v.as_str() == canario_sec));
+
+    // 5. Entradas inválidas recusadas com 422 estático, SEM ecoar canário no erro
+    let invalidos = [
+        "".to_owned(),
+        format!(r#"{{"client_id":"{canario_id}"}}"#),
+        format!(r#"{{"client_id":"{canario_id}","client_secret":"curto"}}"#),
+        format!(r#"{{"client_id":"--flag","client_secret":"{canario_sec}"}}"#),
+        format!(r#"{{"client_id":"{canario_id}","client_secret":"{canario_sec}","extra":1}}"#),
+        format!(r#"{{"client_id":"{canario_id}","client_secret":"com espaco {canario_sec}"}}"#),
+        format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{canario_sec}\n-----END OPENSSH PRIVATE KEY-----"),
+        format!("not-json-{canario_sec}"),
+        "x".repeat(5000),
+    ];
+    for ruim in &invalidos {
+        let err = parsear_cf_access_service_token(ruim.as_bytes())
+            .err()
+            .ok_or("deveria recusar payload inválido")?;
+        assert_eq!((err.status, err.mensagem.as_str()), (422, "servidor.cf_access_token_invalido"));
+        assert!(!err.mensagem.contains(canario_sec));
+        assert!(!err.mensagem.contains(canario_id));
+    }
+
+    // 6. Redator mascara cabeçalho, JSON e env de Cloudflare Access
+    let bruto = format!(
+        "TUNNEL_SERVICE_TOKEN_SECRET={canario_sec}\nCF-Access-Client-Secret: {canario_sec}\n{{\"client_secret\": \"{canario_sec}\"}}"
+    );
+    let (red, masc) = redigir_segredos(&bruto, &[]);
+    assert!(masc);
+    assert!(!red.contains(canario_sec), "redator vazou secret: {red}");
+
+    // 7. Redator não corta valor sem aspas em `}` (evita vazar cauda de segredo)
+    for linha in ["DB_PASSWORD=ab}cd1234", "DB_PASSWORD=}ab1234"] {
+        let (r_chave, m_chave) = redigir_segredos(linha, &[]);
+        assert!(m_chave, "deveria mascarar {linha}");
+        assert!(
+            !r_chave.contains("cd1234") && !r_chave.contains("ab1234") && !r_chave.contains('}'),
+            "redator vazou cauda após `}}`: {r_chave}"
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn teste_cf_access_token_persistencia_triggers_teardown_e_retrocompat() -> Res {
+    let amb = criar_ambiente_ssh().await?;
+    semeia_chave_cofre_ssh(&amb.bancos.nucleo.pool, "ck_cf_01", "cf-access-tok-1").await?;
+    semeia_chave_cofre_ssh(&amb.bancos.nucleo.pool, "ck_cf_02", "cf-access-tok-2").await?;
+
+    // 1. Retrocompatibilidade: cloudflared_access SEM Service Token funciona
+    let mut sem_tok = input_servidor_padrao("srv_cfsem01", "cf-sem-tok", Ambiente::Desenvolvimento);
+    sem_tok.transporte = ModoTransporte::CloudflaredAccess;
+    sem_tok.host = "sem-tok.exemplo.com".to_owned();
+    sem_tok.hostname_access = Some("sem-tok.exemplo.com".to_owned());
+    sem_tok.cf_access_token_cofre_id = None;
+    let s_sem = amb
+        .repo
+        .criar_servidor(&sem_tok, "usr_admin", 1_700_000_001, false)
+        .await?;
+    assert_eq!(s_sem.cf_access_token_cofre_id, None);
+
+    // 2. cloudflared_access COM Service Token persiste e lê corretamente
+    let mut com_tok = input_servidor_padrao("srv_cfcom01", "cf-com-tok", Ambiente::Desenvolvimento);
+    com_tok.transporte = ModoTransporte::CloudflaredAccess;
+    com_tok.host = "com-tok.exemplo.com".to_owned();
+    com_tok.hostname_access = Some("com-tok.exemplo.com".to_owned());
+    com_tok.cf_access_token_cofre_id = Some("ck_cf_01".to_owned());
+    let s_com = amb
+        .repo
+        .criar_servidor(&com_tok, "usr_admin", 1_700_000_002, false)
+        .await?;
+    assert_eq!(s_com.cf_access_token_cofre_id.as_deref(), Some("ck_cf_01"));
+
+    // 3. Mesmo id para chave SSH e Service Token é recusado (422)
+    let mut dup = com_tok.clone();
+    dup.id = "srv_cfdup01".to_owned();
+    dup.slug = "cf-dup-tok".to_owned();
+    dup.cf_access_token_cofre_id = Some(dup.chave_cofre_id.clone());
+    let err_dup = amb
+        .repo
+        .criar_servidor(&dup, "usr_admin", 1_700_000_003, false)
+        .await
+        .err()
+        .ok_or("esperava recusa de chave duplicada")?;
+    assert_eq!((err_dup.status, err_dup.mensagem.as_str()), (422, "servidor.cf_access_token_invalido"));
+
+    // 4. Transporte direto com cf_access_token_cofre_id é recusado no domínio
+    let mut direto = input_servidor_padrao("srv_cfdir01", "cf-dir-tok", Ambiente::Desenvolvimento);
+    direto.cf_access_token_cofre_id = Some("ck_cf_01".to_owned());
+    let err_dir = amb
+        .repo
+        .criar_servidor(&direto, "usr_admin", 1_700_000_004, false)
+        .await
+        .err()
+        .ok_or("esperava recusa em transporte direto")?;
+    assert_eq!(
+        (err_dir.status, err_dir.mensagem.as_str()),
+        (400, "servidor.cf_access_token_so_cloudflared")
+    );
+
+    // 5. Gatilho SQLite bloqueia bypass direto no banco
+    let err_sql = sqlx::query(
+        "UPDATE servidores_ssh SET transporte = 'direto', hostname_access = NULL WHERE id = 'srv_cfcom01'",
+    )
+    .execute(&amb.bancos.nucleo.pool)
+    .await
+    .err()
+    .ok_or("gatilho deveria barrar transporte != cloudflared_access com token")?;
+    assert!(err_sql.to_string().contains("servidor.cf_access_token_so_cloudflared"));
+
+    // 6. ON DELETE RESTRICT protege chave do cofre enquanto referenciada
+    let err_fk = sqlx::query("DELETE FROM chaves_cofre WHERE id = 'ck_cf_01'")
+        .execute(&amb.bancos.nucleo.pool)
+        .await
+        .err()
+        .ok_or("FK ON DELETE RESTRICT deveria proteger ck_cf_01")?;
+    assert!(err_fk.to_string().contains("FOREIGN KEY"));
+
+    // 7. Confirmar host key e depois trocar cf_access_token_cofre_id via PATCH:
+    //    aciona teardown mas NÃO limpa pin de host key!
+    let fp = "SHA256:1234567890123456789012345678901234567890123";
+    let online = amb
+        .repo
+        .confirmar_chave(
+            "srv_cfcom01",
+            fp,
+            fp,
+            "ssh-ed25519",
+            PUBKEY_TESTE,
+            "usr_admin",
+            false,
+            false,
+            1_700_000_005,
+        )
+        .await?;
+    assert_eq!(online.estado_conexao, EstadoServidor::Online);
+
+    let (trocado, td) = amb
+        .repo
+        .atualizar_servidor(
+            "srv_cfcom01",
+            &AtualizacaoServidorInput {
+                etag: online.etag.clone(),
+                cf_access_token_cofre_id: Some(Some("ck_cf_02".to_owned())),
+                ..AtualizacaoServidorInput::default()
+            },
+            1_700_000_010,
+            false,
+        )
+        .await?;
+    assert_eq!(trocado.cf_access_token_cofre_id.as_deref(), Some("ck_cf_02"));
+    assert_eq!(trocado.estado_conexao, EstadoServidor::Online);
+    assert_eq!(trocado.host_key_sha256.as_deref(), Some(fp));
+    assert!(td.is_some(), "trocar Service Token deve disparar teardown");
+
+    // 8. Limpar (Some(None)) remove a referência e libera ck_cf_02
+    let (limpo, td2) = amb
+        .repo
+        .atualizar_servidor(
+            "srv_cfcom01",
+            &AtualizacaoServidorInput {
+                etag: trocado.etag.clone(),
+                cf_access_token_cofre_id: Some(None),
+                ..AtualizacaoServidorInput::default()
+            },
+            1_700_000_015,
+            false,
+        )
+        .await?;
+    assert_eq!(limpo.cf_access_token_cofre_id, None);
+    assert_eq!(limpo.estado_conexao, EstadoServidor::Online);
+    assert!(td2.is_some(), "limpar Service Token deve disparar teardown");
 
     Ok(())
 }

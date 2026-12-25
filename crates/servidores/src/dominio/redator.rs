@@ -577,6 +577,7 @@ fn redigir_bearer_e_chaves_valor(entrada: &str) -> (String, bool) {
     }
 
     // Pares chave=valor sensíveis, incluindo nomes compostos com `_` ou `-` (DB_PASSWORD=, OPENAI_API_KEY=, GITHUB_TOKEN=, etc.)
+    // e cabeçalhos/campos JSON de Cloudflare Access (`CF-Access-Client-Secret:`, `"client_secret":`).
     const CHAVES: &[&str] = &[
         "pgpassword=",
         "passphrase=",
@@ -589,6 +590,8 @@ fn redigir_bearer_e_chaves_valor(entrada: &str) -> (String, bool) {
         "apikey=",
         "secret=",
         "token=",
+        "cf-access-client-secret:",
+        "\"client_secret\":",
     ];
     let mut out = String::with_capacity(texto.len());
     let mut pos = 0usize;
@@ -603,8 +606,16 @@ fn redigir_bearer_e_chaves_valor(entrada: &str) -> (String, bool) {
         // Permite `_` ou `-` antes da chave (DB_PASSWORD=, OPENAI_API_KEY=, X-API-KEY=)
         let antes_ok = abs == 0 || !texto.as_bytes()[abs - 1].is_ascii_alphanumeric();
         out.push_str(&texto[pos..abs + klen]);
-        let inicio_val = abs + klen;
+        let mut inicio_val = abs + klen;
         let b = texto.as_bytes();
+        // Cabeçalhos HTTP / JSON (`CF-Access-Client-Secret: <val>`, `"client_secret": "<val>"`):
+        // preserva espaços opcionais após `:` antes do valor.
+        if b.get(abs + klen - 1) == Some(&b':') {
+            while inicio_val < b.len() && matches!(b[inicio_val], b' ' | b'\t') {
+                out.push(char::from(b[inicio_val]));
+                inicio_val += 1;
+            }
+        }
         let mut j = inicio_val;
         if j < b.len() && matches!(b[j], b'"' | b'\'') {
             let aspa = b[j];

@@ -1012,7 +1012,22 @@ pub const SQL_NUCLEO_S24_SEM_LIMITE: &str = include_str!(concat!(
     arquivo_migracao_s24_sem_limite_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_S24_SEM_LIMITE_NUCLEO;
+// Suporte opcional a Cloudflare Access Service Token no cofre em `servidores_ssh` (`cloudflared_access`).
+macro_rules! arquivo_migracao_servidores_cf_access_nucleo {
+    () => {
+        "120-servidores-cf-access-token.sql"
+    };
+}
+/// Versão (`user_version`) que adiciona `cf_access_token_cofre_id` em `servidores_ssh`.
+pub const VERSAO_MIGRACAO_SERVIDORES_CF_ACCESS_NUCLEO: u32 = 120;
+pub const NOME_MIGRACAO_SERVIDORES_CF_ACCESS_NUCLEO: &str =
+    arquivo_migracao_servidores_cf_access_nucleo!();
+pub const SQL_NUCLEO_SERVIDORES_CF_ACCESS: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_servidores_cf_access_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_SERVIDORES_CF_ACCESS_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -1076,6 +1091,7 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_INDICES_ORQ_ESTADO_NUCLEO,
     NOME_MIGRACAO_ADMIN_CHAT_NUCLEO,
     NOME_MIGRACAO_S24_SEM_LIMITE_NUCLEO,
+    NOME_MIGRACAO_SERVIDORES_CF_ACCESS_NUCLEO,
     NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS,
     NOME_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS,
 ];
@@ -1369,6 +1385,11 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_S24_SEM_LIMITE_NUCLEO,
         nome: NOME_MIGRACAO_S24_SEM_LIMITE_NUCLEO,
         sql: SQL_NUCLEO_S24_SEM_LIMITE,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_SERVIDORES_CF_ACCESS_NUCLEO,
+        nome: NOME_MIGRACAO_SERVIDORES_CF_ACCESS_NUCLEO,
+        sql: SQL_NUCLEO_SERVIDORES_CF_ACCESS,
     },
 ];
 
@@ -1784,6 +1805,13 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         tipo: "table",
         nome: "servidores_ssh_pedidos_s24",
         trecho: Some("315360000"),
+    },
+    // Suporte opcional a Service Token Cloudflare Access no cofre em `servidores_ssh` (120).
+    SentinelaMigracao {
+        versao: VERSAO_MIGRACAO_SERVIDORES_CF_ACCESS_NUCLEO,
+        tipo: "table",
+        nome: "servidores_ssh",
+        trecho: Some("cf_access_token_cofre_id"),
     },
 ];
 

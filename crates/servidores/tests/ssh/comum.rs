@@ -111,6 +111,8 @@ pub fn destino(id: &str, host: &str, porta: u16, pin: Option<HostKeyPinada>) -> 
         host: host.to_owned(),
         porta,
         hostname_access: None,
+        cf_access_token_cofre_id: None,
+        cf_access_token_rotacionado_em: 0,
         usuario_remoto: "orq".to_owned(),
         chave_cofre_id: CHAVE.to_owned(),
         chave_rotacionado_em: 0,

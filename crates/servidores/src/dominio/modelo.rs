@@ -622,6 +622,8 @@ pub struct CadastroServidorInput {
     pub no_ponte_id: Option<String>,
     pub hostname_access: Option<String>,
     #[serde(default)]
+    pub cf_access_token_cofre_id: Option<String>,
+    #[serde(default)]
     pub permitir_destino_privado: bool,
     #[serde(default)]
     pub permitir_loopback: bool,
@@ -676,6 +678,7 @@ pub struct AtualizacaoServidorInput {
     pub bastion_id: Option<Option<String>>,
     pub no_ponte_id: Option<Option<String>>,
     pub hostname_access: Option<Option<String>>,
+    pub cf_access_token_cofre_id: Option<Option<String>>,
     pub permitir_destino_privado: Option<bool>,
     pub permitir_loopback: Option<bool>,
     pub chave_cofre_id: Option<String>,
@@ -706,6 +709,7 @@ pub struct ServidorSsh {
     pub bastion_id: Option<String>,
     pub no_ponte_id: Option<String>,
     pub hostname_access: Option<String>,
+    pub cf_access_token_cofre_id: Option<String>,
     pub permitir_destino_privado: bool,
     pub permitir_loopback: bool,
     pub origem_chave: OrigemChave,
@@ -1274,6 +1278,16 @@ pub fn validar_chave_publica_openssh(chave_publica: &str) -> Result<(), Recusa> 
     Ok(())
 }
 
+/// Valida `cf_access_token_cofre_id` (referência opaca a um item de `chaves_cofre`).
+pub fn validar_cf_access_token_cofre_id(id: &str) -> Result<(), Recusa> {
+    if id.is_empty() || id.len() > 128 || contem_controle_ou_espaco(id) {
+        return Err(Recusa::entrada_invalida(
+            "cf_access_token_cofre_id inválido: 1..=128 bytes sem espaços ou controles",
+        ));
+    }
+    Ok(())
+}
+
 /// Valida coerência de transporte (`direto` / `cloudflared_access` / `proxy_jump` / `no_ponte`),
 /// compartilhada entre `POST /servidores` e `PATCH /servidores/{id}` (`C13-07`, Achado #7).
 pub fn validar_coerencia_transporte(
@@ -1282,8 +1296,14 @@ pub fn validar_coerencia_transporte(
     bastion_id: Option<&str>,
     no_ponte_id: Option<&str>,
     hostname_access: Option<&str>,
+    cf_access_token_cofre_id: Option<&str>,
     permitir_no_ponte: bool,
 ) -> Result<(), Recusa> {
+    if transporte != ModoTransporte::CloudflaredAccess && cf_access_token_cofre_id.is_some() {
+        return Err(Recusa::entrada_invalida(
+            "servidor.cf_access_token_so_cloudflared",
+        ));
+    }
     match transporte {
         ModoTransporte::Direto => {
             if bastion_id.is_some() || no_ponte_id.is_some() || hostname_access.is_some() {
@@ -1304,6 +1324,9 @@ pub fn validar_coerencia_transporte(
                 ));
             };
             validar_hostname_access(hostname)?;
+            if let Some(cf_id) = cf_access_token_cofre_id {
+                validar_cf_access_token_cofre_id(cf_id)?;
+            }
         }
         ModoTransporte::ProxyJump => {
             if no_ponte_id.is_some() || hostname_access.is_some() {
@@ -1380,8 +1403,16 @@ pub fn validar_cadastro_servidor(
         input.bastion_id.as_deref(),
         input.no_ponte_id.as_deref(),
         input.hostname_access.as_deref(),
+        input.cf_access_token_cofre_id.as_deref(),
         permitir_no_ponte,
     )?;
+    if input
+        .cf_access_token_cofre_id
+        .as_deref()
+        .is_some_and(|cf_id| cf_id == input.chave_cofre_id)
+    {
+        return Err(Recusa::nova(422, "servidor.cf_access_token_invalido"));
+    }
 
     for p in &input.pastas_permitidas {
         validar_pasta_absoluta(p)?;

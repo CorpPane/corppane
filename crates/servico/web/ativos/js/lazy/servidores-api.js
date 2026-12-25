@@ -58,8 +58,8 @@ export const CABECALHO_DESAFIO_N3 = 'X-Nucleo-Desafio-N3';
 export const CAMPOS_PATCH_N3 = Object.freeze([
   // Mesma lista do `atualizar` em servidores_rotas.rs (S2-WIRE).
   'host', 'ambiente', 'usuario_remoto', 'usuario_restrito_ro', 'porta', 'transporte', 'bastion_id',
-  'no_ponte_id', 'hostname_access', 'permitir_destino_privado', 'permitir_loopback', 'chave_cofre_id',
-  'chave_publica_openssh', 'tuneis_destinos_permitidos',
+  'no_ponte_id', 'hostname_access', 'cf_access_token_cofre_id', 'permitir_destino_privado',
+  'permitir_loopback', 'chave_cofre_id', 'chave_publica_openssh', 'tuneis_destinos_permitidos',
 ]);
 export const CAMPOS_RESET_HOST_KEY = Object.freeze([
   'host', 'porta', 'transporte', 'bastion_id', 'no_ponte_id', 'hostname_access',
@@ -92,7 +92,7 @@ export function validarTipoBind(valor, permiteTcp = false) {
 }
 
 export function exigeNivel3Cadastro(d = {}) {
-  return d.origem_chave === 'importada_cofre' || !!d.permitir_destino_privado || !!d.permitir_loopback || ambienteCritico(d.ambiente);
+  return d.origem_chave === 'importada_cofre' || !!d.permitir_destino_privado || !!d.permitir_loopback || ambienteCritico(d.ambiente) || !!d.cf_access_token_cofre_id;
 }
 
 export function exigeNivel3Edicao(patch = {}) {

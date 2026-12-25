@@ -2,6 +2,7 @@
 //! chave de pool e negociação SSH com mitigação Terrapin (`C13-07`, `C13-09`, `C13-11`, `TC13-02`, `TC13-08`).
 
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
@@ -13,6 +14,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use nucleo_fundacao::recusa::Recusa;
 use nucleo_fundacao::ssrf::{host_interno, ip_privado_ou_reservado};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use super::modelo::{
     EstadoServidor, ModoTransporte, validar_host_sintaxe, validar_hostname_access,
@@ -22,6 +24,14 @@ use super::modelo::{
 pub const MAX_SALTOS_PROXY_JUMP: usize = 2;
 /// Tamanho mínimo permitido (em bits) para chaves RSA quando `rsa-sha2-*` estiver habilitado (`TC13-02(e)`).
 pub const MIN_BITS_CHAVE_RSA: u32 = 2048;
+/// Teto do payload de Cloudflare Access Service Token lido do Cofre (`4 KiB`).
+pub const MAX_CF_ACCESS_TOKEN_BYTES: usize = 4 * 1024;
+/// Faixa de tamanho de `CF-Access-Client-Id`.
+pub const MIN_CF_ACCESS_CLIENT_ID_BYTES: usize = 4;
+pub const MAX_CF_ACCESS_CLIENT_ID_BYTES: usize = 256;
+/// Faixa de tamanho de `CF-Access-Client-Secret`.
+pub const MIN_CF_ACCESS_CLIENT_SECRET_BYTES: usize = 8;
+pub const MAX_CF_ACCESS_CLIENT_SECRET_BYTES: usize = 512;
 
 /// Endereços IP bloqueados INCONDICIONALMENTE mesmo quando `permitir_destino_privado == true` (`C13-09.2` / Achado #4).
 pub fn ip_bloqueio_absoluto(ip: IpAddr) -> bool {
@@ -302,6 +312,9 @@ pub fn validar_cadeia_proxy_jump(
 }
 
 /// Monta o `argv` fixo de `cloudflared_access` sem shell (`C13-07.2`).
+/// Credenciais de Cloudflare Access Service Token **nunca** entram em `argv` (ficam expostas
+/// em `/proc/<pid>/cmdline` e `ps`); entram somente por variáveis de ambiente via
+/// [`montar_env_cloudflared`].
 pub fn montar_argv_cloudflared(hostname_access: &str) -> Result<Vec<String>, Recusa> {
     validar_hostname_access(hostname_access)?;
     Ok(vec![
@@ -310,6 +323,176 @@ pub fn montar_argv_cloudflared(hostname_access: &str) -> Result<Vec<String>, Rec
         "--hostname".to_owned(),
         hostname_access.to_owned(),
     ])
+}
+
+/// Par Cloudflare Access Service Token (`CF-Access-Client-Id` + `CF-Access-Client-Secret`),
+/// mantido em memória zerada (`Zeroizing`) apenas durante o disparo do processo `cloudflared`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CloudflaredServiceToken {
+    pub client_id: Zeroizing<String>,
+    pub client_secret: Zeroizing<String>,
+}
+
+impl fmt::Debug for CloudflaredServiceToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CloudflaredServiceToken")
+            .field("client_id", &"[REDIGIDO]")
+            .field("client_secret", &"[REDIGIDO]")
+            .finish()
+    }
+}
+
+fn apenas_ascii_imprimivel_sem_espaco(s: &str) -> bool {
+    s.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// Valida `CF-Access-Client-Id` sem jamais ecoar o valor no erro.
+pub fn validar_cf_access_client_id(id: &str) -> Result<(), Recusa> {
+    if !(MIN_CF_ACCESS_CLIENT_ID_BYTES..=MAX_CF_ACCESS_CLIENT_ID_BYTES).contains(&id.len())
+        || id.starts_with('-')
+        || !apenas_ascii_imprimivel_sem_espaco(id)
+    {
+        return Err(Recusa::nova(422, "servidor.cf_access_token_invalido"));
+    }
+    Ok(())
+}
+
+/// Valida `CF-Access-Client-Secret` sem jamais ecoar o valor no erro.
+pub fn validar_cf_access_client_secret(secret: &str) -> Result<(), Recusa> {
+    if !(MIN_CF_ACCESS_CLIENT_SECRET_BYTES..=MAX_CF_ACCESS_CLIENT_SECRET_BYTES)
+        .contains(&secret.len())
+        || !apenas_ascii_imprimivel_sem_espaco(secret)
+    {
+        return Err(Recusa::nova(422, "servidor.cf_access_token_invalido"));
+    }
+    Ok(())
+}
+
+fn deserializar_zeroizing<'de, D>(d: D) -> Result<Zeroizing<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(d).map(Zeroizing::new)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CfAccessTokenJson {
+    #[serde(deserialize_with = "deserializar_zeroizing")]
+    client_id: Zeroizing<String>,
+    #[serde(deserialize_with = "deserializar_zeroizing")]
+    client_secret: Zeroizing<String>,
+}
+
+fn remover_aspas_par(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+/// Interpreta o segredo decifrado do Cofre contendo o Service Token Cloudflare Access.
+///
+/// Formatos aceitos:
+/// 1. JSON estrito `{"client_id": "...", "client_secret": "..."}`;
+/// 2. Duas linhas `chave=valor` ou `chave: valor` com `CF-Access-Client-Id` /
+///    `CF_ACCESS_CLIENT_ID` / `TUNNEL_SERVICE_TOKEN_ID` / `client_id` e
+///    `CF-Access-Client-Secret` / `CF_ACCESS_CLIENT_SECRET` / `TUNNEL_SERVICE_TOKEN_SECRET` /
+///    `client_secret`.
+///
+/// Nunca inclui conteúdo do material nem detalhes do parser na `Recusa` (evita vazamento em logs).
+pub fn parsear_cf_access_service_token(
+    material: &[u8],
+) -> Result<CloudflaredServiceToken, Recusa> {
+    let invalido = || Recusa::nova(422, "servidor.cf_access_token_invalido");
+    if material.is_empty() || material.len() > MAX_CF_ACCESS_TOKEN_BYTES {
+        return Err(invalido());
+    }
+    let bruto = std::str::from_utf8(material).map_err(|_| invalido())?;
+    let limpo = Zeroizing::new(bruto.trim().to_owned());
+    if limpo.is_empty() || limpo.to_ascii_uppercase().contains("PRIVATE KEY") {
+        return Err(invalido());
+    }
+
+    let (client_id, client_secret) = if limpo.starts_with('{') {
+        let parsed: CfAccessTokenJson = serde_json::from_str(&limpo).map_err(|_| invalido())?;
+        (
+            Zeroizing::new(parsed.client_id.trim().to_owned()),
+            Zeroizing::new(parsed.client_secret.trim().to_owned()),
+        )
+    } else {
+        let mut id: Option<Zeroizing<String>> = None;
+        let mut secret: Option<Zeroizing<String>> = None;
+        for linha in limpo.lines() {
+            let l = linha.trim();
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            let sep = l
+                .find('=')
+                .into_iter()
+                .chain(l.find(':'))
+                .min()
+                .ok_or_else(invalido)?;
+            let chave = l[..sep].trim().to_ascii_lowercase();
+            let valor = remover_aspas_par(&l[sep + 1..]);
+            match chave.as_str() {
+                "client_id"
+                | "cf-access-client-id"
+                | "cf_access_client_id"
+                | "tunnel_service_token_id" => {
+                    if id.is_some() {
+                        return Err(invalido());
+                    }
+                    id = Some(Zeroizing::new(valor.to_owned()));
+                }
+                "client_secret"
+                | "cf-access-client-secret"
+                | "cf_access_client_secret"
+                | "tunnel_service_token_secret" => {
+                    if secret.is_some() {
+                        return Err(invalido());
+                    }
+                    secret = Some(Zeroizing::new(valor.to_owned()));
+                }
+                _ => return Err(invalido()),
+            }
+        }
+        let (Some(cid), Some(csec)) = (id, secret) else {
+            return Err(invalido());
+        };
+        (cid, csec)
+    };
+
+    validar_cf_access_client_id(&client_id)?;
+    validar_cf_access_client_secret(&client_secret)?;
+    Ok(CloudflaredServiceToken {
+        client_id,
+        client_secret,
+    })
+}
+
+/// Monta o ambiente mínimo do processo `cloudflared` (após `env_clear()`).
+/// Quando há Service Token, injeta somente `TUNNEL_SERVICE_TOKEN_ID` e
+/// `TUNNEL_SERVICE_TOKEN_SECRET` (lidos nativamente por `cloudflared access ssh`, sem expor
+/// segredos em `argv`/`/proc/<pid>/cmdline`).
+pub fn montar_env_cloudflared(
+    token: Option<&CloudflaredServiceToken>,
+) -> Vec<(&'static str, Zeroizing<String>)> {
+    let mut env = vec![
+        ("PATH", Zeroizing::new("/usr/local/bin:/usr/bin:/bin".to_owned())),
+        ("HOME", Zeroizing::new("/nonexistent".to_owned())),
+        ("NO_COLOR", Zeroizing::new("1".to_owned())),
+    ];
+    if let Some(t) = token {
+        env.push(("TUNNEL_SERVICE_TOKEN_ID", t.client_id.clone()));
+        env.push(("TUNNEL_SERVICE_TOKEN_SECRET", t.client_secret.clone()));
+    }
+    env
 }
 
 /// Verifica integridade de permissões, propriedade `root` (`uid == 0`) e ausência de symlinks
