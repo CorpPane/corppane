@@ -1046,6 +1046,19 @@ function envolverVistaCaixa() {
   };
 }
 
+/** Entregáveis concluídos sem subida pendentes de conferência (n3aPorTi ou fallback orqEstado). */
+export function contarEntregaveisPendentes(orq = estado.orqEstado) {
+  if (estado.n3aPorTi && Number.isFinite(estado.n3aPorTi.entregaveis)) {
+    return Math.max(0, estado.n3aPorTi.entregaveis);
+  }
+  const convs = orq && Array.isArray(orq.conversas) ? orq.conversas : [];
+  let n = 0;
+  for (const c of convs) {
+    if (c && c.conferir === true && (c.subida === null || c.subida === undefined)) n++;
+  }
+  return n;
+}
+
 function envolverSidebar() {
   if (Sidebar.prototype.__n3aLembreteEnvolvido) return;
   Sidebar.prototype.__n3aLembreteEnvolvido = true;
@@ -1061,13 +1074,14 @@ function envolverSidebar() {
     }
     const extraDuv = estado.n3aPorTi && Number.isFinite(estado.n3aPorTi.duvidas) ? estado.n3aPorTi.duvidas : 0;
     const extraEnv = estado.n3aPorTi && Number.isFinite(estado.n3aPorTi.envios) ? estado.n3aPorTi.envios : 0;
+    const extraEnt = contarEntregaveisPendentes();
     let sessoesOkSemPerm = 0;
     for (const s of estado.sessoes.values()) {
       if (s && orqEsperandoOk(s.orq) && pendentesDaSessao(s.sessao).length === 0) {
         sessoesOkSemPerm++;
       }
     }
-    const nPorti = contarPendentes() + extraDuv + extraEnv + sessoesOkSemPerm;
+    const nPorti = contarPendentes() + extraDuv + extraEnv + extraEnt + sessoesOkSemPerm;
     if (typeof document !== 'undefined') {
       const cPorti = document.getElementById('contador-porti');
       if (cPorti) {

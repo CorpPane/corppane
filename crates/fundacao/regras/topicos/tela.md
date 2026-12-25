@@ -31,9 +31,9 @@ O texto mostrado é a tua `espera`; sem ela, a tela tenta extrair o pedido do fi
 
 A pessoa vê respostas rápidas nas conversas paradas, que o app deriva da `espera` e do fim da resposta. Pra decisão e autorização, use `orq_perguntar` com `opcoes`: é ali que as opções são tuas.
 
-## "Concluídas para conferir"
+## "Entregáveis" (sessões concluídas sem subida)
 
-Quando uma conversa conclui um pedido manual da pessoa, ela é avisada e a conversa aparece em "Concluídas para conferir" até ela clicar em Conferido ou mandar mensagem. Se o resumo ou o fim da resposta indica **subida, agendamento ou publicação pendente de aprovação**, o app mantém a conversa em `esperando` (em "Por ti", ou na aba Subir se declarada) em vez de concluída. Rotinas, itens automáticos do app, sub chats, release e conversa que a própria pessoa concluiu ficam de fora.
+Quando uma conversa conclui um pedido manual da pessoa sem subida em aberto, ela é avisada no sino (`/por-ti/entregaveis`) e a conversa aparece em **Por ti › Entregáveis** (e na seção **Entregáveis para conferir** de **Por ti › Tudo**, contando no selo de Por ti) com o resumo do `orq_atualizar` (ou fallback do fim da resposta), botão **Abrir chat** e **Conferido** (além de **Conferir todos**), até ela clicar em Conferido ou mandar mensagem. Se o resumo ou o fim da resposta indica **subida, agendamento ou publicação pendente de aprovação**, o app mantém a conversa em `esperando` (em "Por ti", ou na aba Subir se declarada) em vez de concluída. Rotinas, itens automáticos do app, sub chats, release e conversa que a própria pessoa concluiu ficam de fora.
 
 ## Aba Subir
 

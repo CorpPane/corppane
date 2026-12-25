@@ -910,8 +910,8 @@ pub async fn auto_concluir_filha_sem_pendencias(
     Ok(r.rows_affected() > 0)
 }
 
-/// Avalia se a conclusão desta conversa deve avisar a pessoa no sino não-grave (`/#duvidas`) e
-/// colocá-la em "Concluídas para conferir". Idempotente por gatilho e sensível a rebaixamento
+/// Avalia se a conclusão desta conversa deve avisar a pessoa no sino não-grave (`/por-ti/entregaveis`) e
+/// colocá-la em "Por ti › Entregáveis". Idempotente por gatilho e sensível a rebaixamento
 /// posterior `esperando-aprovacao`.
 pub async fn notificar_conclusao_se_elegivel(
     nucleo: &SqlitePool,
@@ -1066,7 +1066,8 @@ pub async fn notificar_conclusao_se_elegivel(
     .into_iter()
     .find(|s| !s.is_empty())
     .unwrap_or_else(|| "Resposta pronta para conferir.".to_owned());
-    let detalhe = corta(&detalhe_bruto, 280);
+    let detalhe_reg = corta(&detalhe_bruto, 600);
+    let detalhe_sino = corta(&detalhe_bruto, 280);
 
     let chave_sufixo = match ult_espera_pair {
         Some((esp_id, _)) => format!("{}-{esp_id}", ctx.ts_gatilho),
@@ -1079,7 +1080,7 @@ pub async fn notificar_conclusao_se_elegivel(
         &op.via,
         ACAO_AVISO_CONCLUIDA,
         &alvo_str,
-        &detalhe,
+        &detalhe_reg,
         t,
     )
     .await?;
@@ -1087,9 +1088,9 @@ pub async fn notificar_conclusao_se_elegivel(
     sino.avisar(AvisoSino {
         email: conv.email.clone(),
         texto: format!("Concluído: {}", corta(&titulo_conv, 96)),
-        detalhe,
+        detalhe: detalhe_sino,
         grave: false,
-        caminho: "/#duvidas".to_owned(),
+        caminho: "/por-ti/entregaveis".to_owned(),
         chave: format!("concluida-{}-{chave_sufixo}", conv.id),
     })
     .await;
