@@ -562,6 +562,16 @@ async fn get_estado(
         aba: aba.clone(),
         busca: busca.clone(),
     };
+    let pedido_inc = crate::nucleo::estado::PedidoEstadoOrqIncremental {
+        versao_base: q.get("versao").cloned(),
+        modo_delta: q
+            .get("modo")
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("delta")),
+        if_none_match: headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned),
+    };
 
     let srv = std::sync::Arc::clone(&st.srv);
     let nucleo = std::sync::Arc::clone(&st.nucleo);
@@ -571,104 +581,105 @@ async fn get_estado(
     let pessoa_casca = ch.pessoa_casca;
     let email = ch.email;
 
-    let resp_orq = st
+    let saida = st
         .nucleo
-        .coalescer_estado_orq(chave, move || async move {
-            let agora = agora_ms();
-            let (roteador_ligado, roteador_motivo) = nucleo.estado_roteador_info(agora);
-            let op = OpcoesEstado {
-                area_pedida: Some(area_id.clone()),
-                aba,
-                busca,
-                envios_subida: HashMap::new(),
-                area_autorizada: true,
-                roteador_ligado,
-                roteador_motivo,
-            };
-            let regras = nucleo.regras_vivas().await.map_err(recusa_para_erro)?;
-            let est = regras
-                .estado(&pessoa_agenda, &op, agora)
-                .await
-                .map_err(recusa_para_erro)?;
-            let mut val = serde_json::to_value(&est)
-                .map_err(|e| ErroApi::interno(&format!("serializar estado orq: {e}")))?;
-            crate::gasto::enriquecer_estado_orq_json(
-                &srv,
-                nucleo.pool_nucleo(),
-                &pessoa_casca,
-                &email,
-                &area_id,
-                &mut val,
-            )
-            .await;
-            crate::n3a_por_ti::enriquecer_estado_orq_duvidas(
-                &nucleo,
-                &ator_orq,
-                &email,
-                eh_admin_orq,
-                &mut val,
-            )
-            .await;
-            let raw = serde_json::to_vec(&val)
-                .map_err(|e| ErroApi::interno(&format!("codificar estado orq: {e}")))?;
-            // Calcula ETag fraco ignorando relógio de parede (`agora` e timestamps sintéticos
-            // de pessoa sem linha ainda), para que dois polls sem mudança real devolvam 304.
-            if let Some(obj) = val.as_object_mut() {
-                obj.remove("agora");
-                if let Some(eu) = obj.get_mut("eu").and_then(Value::as_object_mut) {
-                    if eu.get("criado_em").and_then(Value::as_i64) == Some(agora) {
-                        eu.remove("criado_em");
-                    }
-                    if eu.get("visto_em").and_then(Value::as_i64) == Some(agora) {
-                        eu.remove("visto_em");
-                    }
-                }
-            }
-            let canon = serde_json::to_vec(&val).unwrap_or_else(|_| raw.clone());
-            let etag = format!("W/\"{}\"", &crate::util::sha256_hex(&canon)[..16]);
-            Ok(crate::nucleo::estado::RespostaEstadoOrq {
-                bytes: Bytes::from(raw),
-                etag,
-            })
-        })
+        .resolver_estado_orq_incremental(
+            chave,
+            pedido_inc,
+            move |agora, (roteador_ligado, roteador_motivo)| async move {
+                let op = OpcoesEstado {
+                    area_pedida: Some(area_id.clone()),
+                    aba,
+                    busca,
+                    envios_subida: HashMap::new(),
+                    area_autorizada: true,
+                    roteador_ligado,
+                    roteador_motivo,
+                };
+                let regras = nucleo.regras_vivas().await.map_err(recusa_para_erro)?;
+                let est = regras
+                    .estado(&pessoa_agenda, &op, agora)
+                    .await
+                    .map_err(recusa_para_erro)?;
+                let mut val = serde_json::to_value(&est)
+                    .map_err(|e| ErroApi::interno(&format!("serializar estado orq: {e}")))?;
+                nucleo
+                    .enriquecer_gasto_estado_orq_cacheado(
+                        &srv,
+                        &pessoa_casca,
+                        &email,
+                        &area_id,
+                        &mut val,
+                    )
+                    .await;
+                crate::n3a_por_ti::enriquecer_estado_orq_duvidas(
+                    &nucleo,
+                    &ator_orq,
+                    &email,
+                    eh_admin_orq,
+                    &mut val,
+                )
+                .await;
+                Ok(val)
+            },
+        )
         .await
         .map_err(ErroApi::from)?;
 
-    let bytes = resp_orq.bytes;
-    let etag = resp_orq.etag;
-    let if_none_match = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let bate_etag = if_none_match
-        .split(',')
-        .map(str::trim)
-        .any(|t| t == "*" || t == etag || t.strip_prefix("W/") == etag.strip_prefix("W/"));
-    let etag_hdr = HeaderValue::from_str(&etag)
-        .unwrap_or_else(|_| HeaderValue::from_static("W/\"0\""));
-    if bate_etag {
-        return Ok((
-            StatusCode::NOT_MODIFIED,
-            [
-                (header::ETAG, etag_hdr),
-                (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-                (header::VARY, HeaderValue::from_static("Accept-Encoding")),
-            ],
-        )
-            .into_response());
-    }
+    let hdr_versao_nome = axum::http::header::HeaderName::from_static("x-orq-estado-versao");
+    let hdr_modo_nome = axum::http::header::HeaderName::from_static("x-orq-estado-modo");
+    let hdr_cache_nome = axum::http::header::HeaderName::from_static("x-orq-estado-cache");
+
+    let (bytes, versao, etag, eh_delta, do_cache) = match saida {
+        crate::nucleo::estado::SaidaEstadoOrq::NaoModificado { versao, etag } => {
+            let etag_hdr = HeaderValue::from_str(&etag)
+                .unwrap_or_else(|_| HeaderValue::from_static("W/\"0\""));
+            let ver_hdr = HeaderValue::from_str(&versao)
+                .unwrap_or_else(|_| HeaderValue::from_static("e1:0"));
+            return Ok((
+                StatusCode::NOT_MODIFIED,
+                [
+                    (header::ETAG, etag_hdr),
+                    (hdr_versao_nome, ver_hdr),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+                    (header::VARY, HeaderValue::from_static("Accept-Encoding")),
+                ],
+            )
+                .into_response());
+        }
+        crate::nucleo::estado::SaidaEstadoOrq::Corpo {
+            bytes,
+            versao,
+            etag,
+            eh_delta,
+            do_cache,
+            ..
+        } => (bytes, versao, etag, eh_delta, do_cache),
+    };
+
+    let etag_hdr =
+        HeaderValue::from_str(&etag).unwrap_or_else(|_| HeaderValue::from_static("W/\"0\""));
+    let ver_hdr =
+        HeaderValue::from_str(&versao).unwrap_or_else(|_| HeaderValue::from_static("e1:0"));
+    let modo_hdr = HeaderValue::from_static(if eh_delta { "delta" } else { "completo" });
+    let cache_hdr = HeaderValue::from_static(if do_cache { "hit" } else { "miss" });
 
     let aceita_gzip = headers
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| {
-            v.split(',')
-                .any(|p| p.split(';').next().is_some_and(|c| c.trim().eq_ignore_ascii_case("gzip")))
+            v.split(',').any(|p| {
+                p.split(';')
+                    .next()
+                    .is_some_and(|c| c.trim().eq_ignore_ascii_case("gzip"))
+            })
         });
     if aceita_gzip && bytes.len() >= 1024 {
         use std::io::Write as _;
-        let mut enc =
-            flate2::write::GzEncoder::new(Vec::with_capacity(bytes.len() / 4), flate2::Compression::fast());
+        let mut enc = flate2::write::GzEncoder::new(
+            Vec::with_capacity(bytes.len() / 4),
+            flate2::Compression::fast(),
+        );
         if enc.write_all(&bytes).is_ok()
             && let Ok(comprimido) = enc.finish()
             && comprimido.len() < bytes.len()
@@ -682,6 +693,9 @@ async fn get_estado(
                     ),
                     (header::CONTENT_ENCODING, HeaderValue::from_static("gzip")),
                     (header::ETAG, etag_hdr),
+                    (hdr_versao_nome, ver_hdr),
+                    (hdr_modo_nome, modo_hdr),
+                    (hdr_cache_nome, cache_hdr),
                     (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
                     (header::VARY, HeaderValue::from_static("Accept-Encoding")),
                 ],
@@ -699,6 +713,9 @@ async fn get_estado(
                 HeaderValue::from_static("application/json"),
             ),
             (header::ETAG, etag_hdr),
+            (hdr_versao_nome, ver_hdr),
+            (hdr_modo_nome, modo_hdr),
+            (hdr_cache_nome, cache_hdr),
             (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
             (header::VARY, HeaderValue::from_static("Accept-Encoding")),
         ],

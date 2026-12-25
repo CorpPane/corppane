@@ -6,17 +6,20 @@
 //! ajusta o formato da resposta ao contrato v1.1. A lista `ROTAS` é a mesma
 //! de `docs/api-v1.schema.json`, conferida em teste (C-26).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, State};
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use serde_json::{Value, json};
 
 use crate::api::{self, ErroApi, OpFluxo, R};
+use crate::autenticacao::Ator;
 use crate::seguranca::{Credencial, Identidade};
 use crate::{Srv, util};
 
@@ -1229,6 +1232,286 @@ async fn estado_no(
     adaptar(api::estado_no(srv, c, uri, ident, no).await, igual).await
 }
 
+/// TTL padrão do cache de `POST /api/v1/nos/{no}/sondar` (Tarefa 13).
+/// Janela curta (40 s, dentro de 30–45 s) que absorve polls repetidos do portal (< 20 ms)
+/// sem esconder nó caído por mais de 60 s (desconexão/reconexão/falha de heartbeat invalidam
+/// imediatamente).
+const TTL_CACHE_SONDA_PADRAO: Duration = Duration::from_secs(40);
+/// Se o último `sinal_de_vida` persistido do nó estiver atrasado mais que 60 s, o cache é
+/// invalidado e a sonda vai ao vivo para refletir eventual queda silenciosa.
+const MAX_ATRASO_SINAL_VIDA_SONDA_S: i64 = 60;
+const MAX_ENTRADAS_CACHE_SONDA: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ChaveCacheSonda {
+    servidor: String,
+    no: String,
+    agente: String,
+}
+
+#[derive(Clone)]
+struct EntradaCacheSonda {
+    geracao: u64,
+    fechada: tokio::sync::watch::Receiver<bool>,
+    motor: Option<String>,
+    epoca: Option<String>,
+    corpo: Value,
+    guardado_em: Instant,
+}
+
+fn cache_sonda() -> &'static Mutex<HashMap<ChaveCacheSonda, EntradaCacheSonda>> {
+    static CACHE: OnceLock<Mutex<HashMap<ChaveCacheSonda, EntradaCacheSonda>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidar_cache_sonda_no(srv: &Srv, no: &str) {
+    let mut mapa = cache_sonda().lock().unwrap_or_else(|e| e.into_inner());
+    mapa.retain(|k, _| !(k.servidor == srv.servidor && k.no == no));
+}
+
+fn invalidar_cache_sonda_item(srv: &Srv, no: &str, agente: &str) {
+    let mut mapa = cache_sonda().lock().unwrap_or_else(|e| e.into_inner());
+    mapa.remove(&ChaveCacheSonda {
+        servidor: srv.servidor.clone(),
+        no: no.to_owned(),
+        agente: agente.to_owned(),
+    });
+}
+
+fn pedido_forca_sonda(uri: &Uri, corpo: &Value) -> bool {
+    if let Some(q) = uri.query() {
+        for par in q.split('&') {
+            let (k, v) = par.split_once('=').unwrap_or((par, ""));
+            if k == "forcar"
+                && (v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("sim"))
+            {
+                return true;
+            }
+        }
+    }
+    corpo.get("forcar").is_some_and(|v| {
+        v.as_bool() == Some(true)
+            || v.as_i64() == Some(1)
+            || v.as_str()
+                .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+    })
+}
+
+fn sinal_de_vida_atrasado(no_reg: &crate::canal::No) -> bool {
+    let Some(raw) = no_reg.sinal_de_vida.as_deref() else {
+        return false;
+    };
+    let Ok(ts) = time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+    else {
+        return false;
+    };
+    let atraso = (time::OffsetDateTime::now_utc() - ts).whole_seconds();
+    atraso > MAX_ATRASO_SINAL_VIDA_SONDA_S
+}
+
+async fn exigir_nao_so_apps_v1(srv: &Srv, ator: &Ator) -> Result<(), ErroApi> {
+    if ator.tem_escopo("so_apps") {
+        return Err(ErroApi::novo(
+            403,
+            "acesso.somente_apps",
+            "Conta só de apps não tem acesso a pareamento e gestão de nós.",
+            false,
+        ));
+    }
+    let pessoa_norm = ator.pessoa.trim().to_ascii_lowercase();
+    let conta: Option<(String, String)> = sqlx::query_as(
+        "SELECT escopo_acesso, estado FROM auth_contas \
+          WHERE lower(pessoa) = ?1 OR lower(email) = ?1 LIMIT 1",
+    )
+    .bind(&pessoa_norm)
+    .fetch_optional(srv.banco.pool_nucleo())
+    .await
+    .map_err(|e| ErroApi::interno(&format!("ler auth_contas: {e}")))?;
+    match conta {
+        Some((escopo, _)) if escopo == "so_apps" => Err(ErroApi::novo(
+            403,
+            "acesso.somente_apps",
+            "Conta só de apps não tem acesso a pareamento e gestão de nós.",
+            false,
+        )),
+        Some((escopo, estado))
+            if escopo == "completo"
+                && (estado == "ativa"
+                    || (estado == "convite_pendente"
+                        && srv.cfg.token_pessoa_teste_permitido())) =>
+        {
+            Ok(())
+        }
+        Some((_, estado)) if estado != "ativa" => Err(ErroApi::proibido("Conta sem acesso ativo.")),
+        Some(_) => Err(ErroApi::proibido("Esta rota exige acesso completo.")),
+        None if !ator.humano() || srv.cfg.token_pessoa_teste_permitido() => Ok(()),
+        None => Err(ErroApi::proibido("Conta sem acesso ativo.")),
+    }
+}
+
+fn resposta_sonda_com_cabecalhos(
+    corpo: Value,
+    estado_cache: &'static str,
+    idade_ms: u128,
+    ttl: Duration,
+) -> Response {
+    let mut resp = (StatusCode::OK, axum::Json(corpo)).into_response();
+    let hdrs = resp.headers_mut();
+    hdrs.insert(
+        HeaderName::from_static("x-sonda-cache"),
+        HeaderValue::from_static(estado_cache),
+    );
+    if let Ok(v) = HeaderValue::from_str(&idade_ms.to_string()) {
+        hdrs.insert(HeaderName::from_static("x-sonda-cache-idade-ms"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&ttl.as_secs().to_string()) {
+        hdrs.insert(HeaderName::from_static("x-sonda-cache-ttl-s"), v);
+    }
+    resp
+}
+
+async fn sondar_com_ttl(
+    srv: State<Arc<Srv>>,
+    c: HeaderMap,
+    uri: Uri,
+    ident: Extension<Identidade>,
+    no: Path<String>,
+    b: Bytes,
+    ttl: Duration,
+) -> Response {
+    let ator = match ident.ator() {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(e) = exigir_nao_so_apps_v1(&srv, &ator).await {
+        return e.into_response();
+    }
+    let d = match api::corpo(&b) {
+        Ok(d) => d,
+        Err(e) => return e.into_response(),
+    };
+    let no_reg = match api::no_utilizavel(&srv, &ator, &no) {
+        Ok(n) => n,
+        Err(e) => {
+            if e.status == 404 || e.codigo == "no.revogado" {
+                invalidar_cache_sonda_no(&srv, &no);
+            }
+            return e.into_response();
+        }
+    };
+    let Some(agente) = d["agente"]
+        .as_str()
+        .filter(|s| util::id_valido(s))
+        .map(str::to_owned)
+    else {
+        return ErroApi::invalido("Falta agente.").into_response();
+    };
+
+    let forcar = pedido_forca_sonda(&uri, &d);
+    let chave = ChaveCacheSonda {
+        servidor: srv.servidor.clone(),
+        no: no.0.clone(),
+        agente: agente.clone(),
+    };
+
+    let con_antes = srv.conexao(&no);
+    let conexao_saudavel = con_antes.as_ref().is_some_and(|con| {
+        !*con.fechada.borrow()
+            && con.compativel
+            && !no_reg.versao_incompativel
+            && !sinal_de_vida_atrasado(&no_reg)
+    });
+
+    if !conexao_saudavel {
+        invalidar_cache_sonda_no(&srv, &no);
+    } else if !forcar
+        && let Some(con) = con_antes.as_ref()
+    {
+        let agora = Instant::now();
+        let hit = {
+            let mut mapa = cache_sonda().lock().unwrap_or_else(|e| e.into_inner());
+            match mapa.get(&chave) {
+                Some(ent)
+                    if agora.saturating_duration_since(ent.guardado_em) < ttl
+                        && ent.geracao == con.geracao
+                        && !*ent.fechada.borrow()
+                        && ent.motor == no_reg.motor
+                        && ent.epoca == no_reg.epoca =>
+                {
+                    let idade = agora.saturating_duration_since(ent.guardado_em).as_millis();
+                    Some((ent.corpo.clone(), idade))
+                }
+                Some(_) => {
+                    mapa.remove(&chave);
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some((corpo, idade_ms)) = hit {
+            return resposta_sonda_com_cabecalhos(corpo, "hit", idade_ms, ttl);
+        }
+    }
+
+    let resp = adaptar(
+        api::sondar(srv.clone(), c, uri, ident, Path(no.clone()), b).await,
+        igual,
+    )
+    .await;
+
+    if resp.status() == StatusCode::OK {
+        let (_, val) = json_de(resp).await;
+        if val["ok"] == true
+            && let Some(con_agora) = srv.conexao(&no)
+            && !*con_agora.fechada.borrow()
+            && con_agora.compativel
+            && con_antes
+                .as_ref()
+                .is_none_or(|ant| ant.geracao == con_agora.geracao)
+        {
+            let agora = Instant::now();
+            let mut mapa = cache_sonda().lock().unwrap_or_else(|e| e.into_inner());
+            if mapa.len() >= MAX_ENTRADAS_CACHE_SONDA && !mapa.contains_key(&chave) {
+                mapa.retain(|_, v| {
+                    agora.saturating_duration_since(v.guardado_em) < ttl && !*v.fechada.borrow()
+                });
+                if mapa.len() >= MAX_ENTRADAS_CACHE_SONDA
+                    && let Some(mais_antiga) = mapa
+                        .iter()
+                        .min_by_key(|(_, v)| v.guardado_em)
+                        .map(|(k, _)| k.clone())
+                {
+                    mapa.remove(&mais_antiga);
+                }
+            }
+            mapa.insert(
+                chave,
+                EntradaCacheSonda {
+                    geracao: con_agora.geracao,
+                    fechada: con_agora.fechada.clone(),
+                    motor: no_reg.motor,
+                    epoca: no_reg.epoca,
+                    corpo: val.clone(),
+                    guardado_em: agora,
+                },
+            );
+        }
+        return resposta_sonda_com_cabecalhos(
+            val,
+            if forcar { "bypass" } else { "miss" },
+            0,
+            ttl,
+        );
+    }
+
+    if resp.status() == StatusCode::SERVICE_UNAVAILABLE {
+        invalidar_cache_sonda_no(&srv, &no);
+    } else {
+        invalidar_cache_sonda_item(&srv, &no, &agente);
+    }
+    resp
+}
+
 async fn sondar(
     srv: State<Arc<Srv>>,
     c: HeaderMap,
@@ -1237,7 +1520,7 @@ async fn sondar(
     no: Path<String>,
     b: Bytes,
 ) -> Response {
-    adaptar(api::sondar(srv, c, uri, ident, no, b).await, igual).await
+    sondar_com_ttl(srv, c, uri, ident, no, b, TTL_CACHE_SONDA_PADRAO).await
 }
 
 async fn pareamento(
@@ -2132,5 +2415,461 @@ async fn sincronizar_modelos_equipe(
     match res {
         Ok(r) => r,
         Err(e) => e.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod testes_cache_sonda {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::{mpsc, watch};
+
+    use crate::banco::{self, NOS};
+    use crate::canal::No;
+    use crate::config::{Papel, TipoAtor};
+    use crate::{Conexao, Saida, travar};
+
+    fn srv_teste() -> (tempfile::TempDir, Arc<Srv>) {
+        let dir = tempfile::tempdir().unwrap();
+        let pasta_srv = dir.path().join("srv");
+        std::fs::create_dir_all(&pasta_srv).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&pasta_srv, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let cfg = crate::config::Config {
+            pasta_dados: pasta_srv.clone(),
+            endereco_nos: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            nome_publico: "localhost".to_owned(),
+            endereco_publico: None,
+            certificado: pasta_srv.join("dummy.crt"),
+            chave_tls: pasta_srv.join("dummy.key"),
+            endereco_api: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            validade_conexao_s: 600,
+            validade_codigo_s: 600,
+            prazo_comando_s: 5,
+            prazo_abrir_s: 10,
+            token: Vec::new(),
+            origens_permitidas: Vec::new(),
+            limites: crate::config::Limites::default(),
+            proxy_confiavel: None,
+            tls_consumo: None,
+            servidor_ferramentas: Vec::new(),
+            introspeccao_resumo: None,
+            validade_credencial_s: 600,
+            retencao: crate::retencao::Retencao::default(),
+            pasta_ativos: None,
+            raiz_areas: None,
+            raizes_proibidas_extras: Vec::new(),
+            area_padrao: None,
+            area: Vec::new(),
+            navegador: Default::default(),
+            terminal: Default::default(),
+            apps: Default::default(),
+            origens_apps_permitidas: Vec::new(),
+            instalacao: Default::default(),
+            gasto: Default::default(),
+            distribuicao: Default::default(),
+            permitir_token_pessoa_teste: true,
+            cadernos: Default::default(),
+        };
+        let srv = Srv::novo(cfg).expect("Srv::novo");
+        (dir, srv)
+    }
+
+    fn gravar_no(srv: &Srv, no: &str, dono: &str, sinal_de_vida: Option<String>) {
+        let reg = No {
+            no: no.to_owned(),
+            chave_publica: "chave-pub-teste".to_owned(),
+            impressao_digital: "fp-teste".to_owned(),
+            dono: dono.to_owned(),
+            autorizados: Vec::new(),
+            estado: "ativo".to_owned(),
+            maquina: "pc-teste".to_owned(),
+            nome: Some("PC Teste".to_owned()),
+            usuario: dono.to_owned(),
+            motor: Some("0.6.0-teste".to_owned()),
+            ultimo_seq: 0,
+            epoca: Some("ep-1".to_owned()),
+            versao_incompativel: false,
+            ultimo_no_estado: None,
+            sinal_de_vida,
+            criado_em: util::agora(),
+        };
+        let no_k = no.to_owned();
+        srv.banco
+            .transacao(move |tx| banco::gravar(tx, NOS, &no_k, &reg))
+            .expect("gravar no");
+    }
+
+    fn conectar_no(
+        srv: &Arc<Srv>,
+        no: &str,
+        geracao: u64,
+        atraso_ms: u64,
+        envios_claude: Arc<AtomicUsize>,
+        envios_codex: Arc<AtomicUsize>,
+    ) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+        let (tx_saida, mut rx_saida) = mpsc::unbounded_channel::<Saida>();
+        let (tx_fechada, rx_fechada) = watch::channel(false);
+        let con = Arc::new(Conexao {
+            no: no.to_owned(),
+            geracao,
+            saida: tx_saida,
+            pendentes: std::sync::Mutex::new(HashMap::new()),
+            fechada: rx_fechada,
+            compativel: true,
+        });
+        travar(&srv.conexoes).insert(no.to_owned(), con.clone());
+        let con_bg = con.clone();
+        let handle = tokio::spawn(async move {
+            while let Some(Saida::Texto(txt)) = rx_saida.recv().await {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["nome"] == "agente.sondar" {
+                    let ag = v["dados"]["agente"].as_str().unwrap_or_default().to_owned();
+                    let n = if ag == "claude" {
+                        envios_claude.fetch_add(1, Ordering::SeqCst) + 1
+                    } else {
+                        envios_codex.fetch_add(1, Ordering::SeqCst) + 1
+                    };
+                    let id = v["id"].as_str().unwrap().to_owned();
+                    let con_r = con_bg.clone();
+                    tokio::spawn(async move {
+                        if atraso_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(atraso_ms)).await;
+                        }
+                        if let Some(p) = travar(&con_r.pendentes).remove(&id) {
+                            let _ = p.resposta.send(json!({
+                                "v": 1,
+                                "tipo": "resposta",
+                                "id": id,
+                                "ok": true,
+                                "resultado": {"agente": ag, "instalado": true, "rodada": n, "geracao": geracao}
+                            }));
+                        }
+                    });
+                }
+            }
+        });
+        (tx_fechada, handle)
+    }
+
+    fn ident_pessoa(pessoa: &str) -> Identidade {
+        Identidade(Ok(Ator {
+            pessoa: pessoa.to_owned(),
+            nome: pessoa.to_owned(),
+            papel: Papel::Usuario,
+            tipo_ator: TipoAtor::Pessoa,
+            escopos: Vec::new(),
+        }))
+    }
+
+    async fn chamar_sondar(
+        srv: &Arc<Srv>,
+        pessoa: &str,
+        no: &str,
+        uri_str: &str,
+        corpo: Value,
+        ttl: Duration,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let resp = sondar_com_ttl(
+            State(srv.clone()),
+            HeaderMap::new(),
+            uri_str.parse::<Uri>().unwrap(),
+            Extension(ident_pessoa(pessoa)),
+            Path(no.to_owned()),
+            Bytes::from(corpo.to_string()),
+            ttl,
+        )
+        .await;
+        let hdrs = resp.headers().clone();
+        let (st, val) = json_de(resp).await;
+        (st, hdrs, val)
+    }
+
+    #[tokio::test]
+    async fn sondar_cache_responde_em_sequencia_sem_resondar_e_respeita_forcar() {
+        let (_dir, srv) = srv_teste();
+        let no = "no-CacheSeqTest0001";
+        gravar_no(&srv, no, "ana", Some(util::agora()));
+        let envios_claude = Arc::new(AtomicUsize::new(0));
+        let envios_codex = Arc::new(AtomicUsize::new(0));
+        let (_tx_f, bg) = conectar_no(
+            &srv,
+            no,
+            1,
+            40,
+            envios_claude.clone(),
+            envios_codex.clone(),
+        );
+
+        // 1ª chamada: vai ao nó (miss)
+        let (st1, h1, v1) = chamar_sondar(
+            &srv,
+            "ana",
+            no,
+            &format!("/api/v1/nos/{no}/sondar"),
+            json!({"agente": "claude"}),
+            TTL_CACHE_SONDA_PADRAO,
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK, "{v1}");
+        assert_eq!(v1["resultado"]["rodada"], 1);
+        assert_eq!(
+            h1.get("x-sonda-cache").and_then(|v| v.to_str().ok()),
+            Some("miss")
+        );
+        assert_eq!(envios_claude.load(Ordering::SeqCst), 1);
+
+        // 2ª chamada em sequência: responde do cache (< 20 ms) sem re-sondar o nó
+        let t0 = Instant::now();
+        let (st2, h2, v2) = chamar_sondar(
+            &srv,
+            "ana",
+            no,
+            &format!("/api/v1/nos/{no}/sondar"),
+            json!({"agente": "claude"}),
+            TTL_CACHE_SONDA_PADRAO,
+        )
+        .await;
+        let dt = t0.elapsed();
+        assert_eq!(st2, StatusCode::OK, "{v2}");
+        assert_eq!(v2, v1);
+        assert_eq!(
+            h2.get("x-sonda-cache").and_then(|v| v.to_str().ok()),
+            Some("hit")
+        );
+        assert_eq!(
+            envios_claude.load(Ordering::SeqCst),
+            1,
+            "segunda chamada dentro do TTL não deve re-sondar o nó"
+        );
+        assert!(
+            dt < Duration::from_millis(20),
+            "hit de cache deve responder em < 20 ms, levou {:?}",
+            dt
+        );
+        eprintln!(
+            "[METRICA TAREFA 13] sondar cache hit: {:.3} ms (miss c/ atraso simulado 40 ms, envios ao nó = {})",
+            dt.as_secs_f64() * 1000.0,
+            envios_claude.load(Ordering::SeqCst)
+        );
+
+        // Agente diferente isola a chave do cache
+        let (st_cx, h_cx, v_cx) = chamar_sondar(
+            &srv,
+            "ana",
+            no,
+            &format!("/api/v1/nos/{no}/sondar"),
+            json!({"agente": "codex"}),
+            TTL_CACHE_SONDA_PADRAO,
+        )
+        .await;
+        assert_eq!(st_cx, StatusCode::OK);
+        assert_eq!(v_cx["resultado"]["agente"], "codex");
+        assert_eq!(
+            h_cx.get("x-sonda-cache").and_then(|v| v.to_str().ok()),
+            Some("miss")
+        );
+        assert_eq!(envios_codex.load(Ordering::SeqCst), 1);
+
+        // Pessoa não autorizada (S-22) continua recebendo 403 e não derruba o cache da dona
+        let (st_403, _, _) = chamar_sondar(
+            &srv,
+            "bia",
+            no,
+            &format!("/api/v1/nos/{no}/sondar"),
+            json!({"agente": "claude"}),
+            TTL_CACHE_SONDA_PADRAO,
+        )
+        .await;
+        assert_eq!(st_403, StatusCode::FORBIDDEN);
+        let (st_hit2, h_hit2, _) = chamar_sondar(
+            &srv,
+            "ana",
+            no,
+            &format!("/api/v1/nos/{no}/sondar"),
+            json!({"agente": "claude"}),
+            TTL_CACHE_SONDA_PADRAO,
+        )
+        .await;
+        assert_eq!(st_hit2, StatusCode::OK);
+        assert_eq!(
+            h_hit2.get("x-sonda-cache").and_then(|v| v.to_str().ok()),
+            Some("hit")
+        );
+        assert_eq!(envios_claude.load(Ordering::SeqCst), 1);
+
+        // ?forcar=1 ignora cache, re-sonda o nó e atualiza o cache
+        let (st3, h3, v3) = chamar_sondar(
+            &srv,
+            "ana",
+            no,
+            &format!("/api/v1/nos/{no}/sondar?forcar=1"),
+            json!({"agente": "claude"}),
+            TTL_CACHE_SONDA_PADRAO,
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(v3["resultado"]["rodada"], 2);
+        assert_eq!(
+            h3.get("x-sonda-cache").and_then(|v| v.to_str().ok()),
+            Some("bypass")
+        );
+        assert_eq!(envios_claude.load(Ordering::SeqCst), 2);
+
+        // Próxima chamada normal lê a rodada 2 recém-atualizada do cache
+        let (st4, h4, v4) = chamar_sondar(
+            &srv,
+            "ana",
+            no,
+            &format!("/api/v1/nos/{no}/sondar"),
+            json!({"agente": "claude"}),
+            TTL_CACHE_SONDA_PADRAO,
+        )
+        .await;
+        assert_eq!(st4, StatusCode::OK);
+        assert_eq!(v4["resultado"]["rodada"], 2);
+        assert_eq!(
+            h4.get("x-sonda-cache").and_then(|v| v.to_str().ok()),
+            Some("hit")
+        );
+        assert_eq!(envios_claude.load(Ordering::SeqCst), 2);
+
+        bg.abort();
+    }
+
+    #[tokio::test]
+    async fn sondar_cache_invalida_em_queda_reconexao_heartbeat_e_ttl() {
+        let (_dir, srv) = srv_teste();
+        let no = "no-CacheQuedaTest02";
+        gravar_no(&srv, no, "ana", Some(util::agora()));
+        let envios_claude = Arc::new(AtomicUsize::new(0));
+        let envios_codex = Arc::new(AtomicUsize::new(0));
+        let (tx_f1, bg1) = conectar_no(
+            &srv,
+            no,
+            1,
+            5,
+            envios_claude.clone(),
+            envios_codex.clone(),
+        );
+
+        // Aquece cache na geração 1
+        let (st1, _, v1) = chamar_sondar(
+            &srv,
+            "ana",
+            no,
+            &format!("/api/v1/nos/{no}/sondar"),
+            json!({"agente": "claude"}),
+            TTL_CACHE_SONDA_PADRAO,
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(v1["resultado"]["rodada"], 1);
+        assert_eq!(envios_claude.load(Ordering::SeqCst), 1);
+
+        // 1) Simula queda/desconexão do nó: `fechada = true` e remoção de `srv.conexoes`
+        let _ = tx_f1.send(true);
+        travar(&srv.conexoes).remove(no);
+        bg1.abort();
+
+        let (st_queda, _, v_queda) = chamar_sondar(
+            &srv,
+            "ana",
+            no,
+            &format!("/api/v1/nos/{no}/sondar"),
+            json!({"agente": "claude"}),
+            TTL_CACHE_SONDA_PADRAO,
+        )
+        .await;
+        assert_eq!(
+            st_queda,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "queda do nó deve invalidar cache imediatamente e devolver 503: {v_queda}"
+        );
+
+        // 2) Simula reconexão com nova geração (geração 2) -> re-sonda ao vivo
+        let (_tx_f2, bg2) = conectar_no(
+            &srv,
+            no,
+            2,
+            5,
+            envios_claude.clone(),
+            envios_codex.clone(),
+        );
+        let (st_rec, h_rec, v_rec) = chamar_sondar(
+            &srv,
+            "ana",
+            no,
+            &format!("/api/v1/nos/{no}/sondar"),
+            json!({"agente": "claude"}),
+            TTL_CACHE_SONDA_PADRAO,
+        )
+        .await;
+        assert_eq!(st_rec, StatusCode::OK);
+        assert_eq!(v_rec["resultado"]["rodada"], 2);
+        assert_eq!(v_rec["resultado"]["geracao"], 2);
+        assert_eq!(
+            h_rec.get("x-sonda-cache").and_then(|v| v.to_str().ok()),
+            Some("miss")
+        );
+        assert_eq!(envios_claude.load(Ordering::SeqCst), 2);
+
+        // 3) Simula falha de heartbeat (`sinal_de_vida` > 60 s atrás) -> invalida cache
+        let velho = util::hora_de(time::OffsetDateTime::now_utc() - time::Duration::seconds(90));
+        gravar_no(&srv, no, "ana", Some(velho));
+        let (st_hb, h_hb, v_hb) = chamar_sondar(
+            &srv,
+            "ana",
+            no,
+            &format!("/api/v1/nos/{no}/sondar"),
+            json!({"agente": "claude"}),
+            TTL_CACHE_SONDA_PADRAO,
+        )
+        .await;
+        assert_eq!(st_hb, StatusCode::OK);
+        assert_eq!(v_hb["resultado"]["rodada"], 3);
+        assert_eq!(
+            h_hb.get("x-sonda-cache").and_then(|v| v.to_str().ok()),
+            Some("miss")
+        );
+        assert_eq!(envios_claude.load(Ordering::SeqCst), 3);
+
+        // 4) Expiração do TTL (garante <= 60 s mesmo sem evento de desconexão)
+        assert!(TTL_CACHE_SONDA_PADRAO <= Duration::from_secs(60));
+        gravar_no(&srv, no, "ana", Some(util::agora()));
+        let ttl_curto = Duration::from_millis(50);
+        let (st_t1, _, _) = chamar_sondar(
+            &srv,
+            "ana",
+            no,
+            &format!("/api/v1/nos/{no}/sondar"),
+            json!({"agente": "claude"}),
+            ttl_curto,
+        )
+        .await;
+        assert_eq!(st_t1, StatusCode::OK);
+        let antes = envios_claude.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        let (st_t2, h_t2, _) = chamar_sondar(
+            &srv,
+            "ana",
+            no,
+            &format!("/api/v1/nos/{no}/sondar"),
+            json!({"agente": "claude"}),
+            ttl_curto,
+        )
+        .await;
+        assert_eq!(st_t2, StatusCode::OK);
+        assert_eq!(
+            h_t2.get("x-sonda-cache").and_then(|v| v.to_str().ok()),
+            Some("miss")
+        );
+        assert_eq!(envios_claude.load(Ordering::SeqCst), antes + 1);
+
+        bg2.abort();
     }
 }
