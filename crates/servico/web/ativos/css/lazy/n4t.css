@@ -195,13 +195,10 @@ img.n4t-app-ic { object-fit: cover; border: 0; background: transparent; }
 .n4t-medidor { width: min(280px, 100%); height: 24px; display: block; color: var(--marca); background: var(--realce); border-radius: var(--raio-1); }
 .n4t-passo { display: inline-flex; align-items: center; gap: 6px; }
 .n4t-valor { min-width: 2ch; text-align: center; font-weight: 700; }
-.n4t-guia, .n4t-passos, .n4t-etapas, .n4t-mudancas, .n4t-fila { display: grid; gap: 6px; margin: 0; padding-left: 22px; }
+.n4t-guia, .n4t-passos, .n4t-etapas, .n4t-mudancas { display: grid; gap: 6px; margin: 0; padding-left: 22px; }
 .n4t-guia li[data-feito="sim"] { color: var(--ok-texto); }
 .n4t-passos li[data-atual="sim"] { font-weight: 700; color: var(--marca-texto); }
 .n4t-etapas li { display: grid; gap: 4px; }
-.n4t-fila { padding-left: 0; list-style: none; }
-.n4t-fila-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 6px 8px; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--painel); }
-.n4t-fila-item .n4t-check { flex: 1 1 200px; min-width: 0; }
 .n4t-modos { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 8px; }
 .n4t-modo { display: grid; gap: 4px; text-align: left; padding: 12px; min-height: 64px; border: 1px solid var(--linha-botao); border-radius: var(--raio-2); background: var(--painel); color: var(--texto); font: inherit; cursor: pointer; }
 .n4t-modo[aria-checked="true"] { border-color: var(--foco); background: var(--marca-suave); }

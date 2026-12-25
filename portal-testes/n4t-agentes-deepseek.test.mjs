@@ -39,6 +39,7 @@ async function montar(contas) {
         agentes: AGENTES,
         provedores_sem_prova_no_no: [],
         avisos_vigentes: { cobranca: 'v1', risco_time: 'r1' },
+        fila: { troca_automatica: false, retornar_a_primaria: true, esperar_no_limite: false, estrategia: 'renova_primeiro', itens: contas.map((c, i) => ({ conta_id: c.conta_id, posicao: i + 1, entra: true })), etag: 'f1' },
       });
     }
     if (u.includes('/api/v1/agentes/limites')) return mk({ contas: [] });
@@ -198,6 +199,8 @@ describe('/config/agentes · DeepSeek Harness', () => {
       assert.ok(dlg, 'diálogo aberto');
       assert.equal(dlg.querySelector('select[aria-label="Agente"]').value, 'deepseek');
       assert.equal(dlg.querySelector('[data-bloco="variante-deepseek"]').hidden, false);
+      assert.equal(t.raiz.querySelector('section[aria-label="Ordem de contingência no limite"]'), null, 'não renderiza o bloco Ordem de contingência no limite');
+      assert.equal(t.raiz.querySelector('[data-acao="salvar-fila"]'), null, 'não renderiza botão Salvar ordem');
     } finally {
       t.fim();
     }

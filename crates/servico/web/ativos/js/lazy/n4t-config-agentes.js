@@ -13,7 +13,7 @@ import { estado, souAdmin, ehSoApps, nomeMaquina, lerPref, salvarPref, removerPr
 import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
 import {
-  carregarCssN4, seguro, quando, num, lista, obj, enc, ler, mudar, textoErro, vazioN4, Recurso, interruptor, segmentos,
+  carregarCssN4, seguro, quando, num, lista, obj, enc, ler, mudar, textoErro, vazioN4, Recurso, segmentos,
   tabela, seletor, dialogoForm, campoSegredo, confirmarDestrutivo, copiarTexto, cabSecao, seloEstado, barraUso, contagem, blocoErroN4,
 } from './n4t-comum.js';
 import { obterDesafio } from './n4t-desafio.js';
@@ -23,12 +23,6 @@ import { blocoGithub, blocoWrangler } from './login-cli.js';
 const ROTA = '/api/v1/config/agentes';
 const ESTADOS_CONTA = ['ativa', 'pausada', 'login_vencido', 'verificacao_pendente', 'indisponivel'];
 const REGRAS = [['so_propria', 'Só a própria'], ['sempre_time', 'Sempre a do time'], ['propria_senao_time', 'A própria; senão a do time']];
-const ESTRATEGIAS_FILA = [
-  ['renova_primeiro', 'Renova primeiro', 'Foca na conta cuja cota renova antes (semanal → 5 h → maior uso) para usar 100% antes de vencer.'],
-  ['menor_uso', 'Menor uso', 'Escolhe a conta menos gasta (menor uso entre 5 h e semanal).'],
-  ['equilibrado', 'Equilibrado', 'Escolhe a conta mais atrás do ritmo do ciclo (uso abaixo do tempo decorrido).'],
-  ['ordem_fila', 'Ordem da fila', 'Segue estritamente a ordem manual das contas listadas acima.'],
-];
 const ROT_GRUPO = {
   padrao: 'cota única',
   codex: 'Codex',
@@ -185,7 +179,6 @@ export class PainelAgentes {
         this.blocoProvedoresDesligados(d),
         this.blocoResiduos(d),
         admin ? this.blocoRegras(d) : null,
-        this.blocoFila(d, contas),
         this.blocoConsumo(),
       ];
     });
@@ -859,76 +852,6 @@ export class PainelAgentes {
         this.recarregar();
       },
     });
-  }
-
-  // ---------- Contingência (C10-24, C6-21) ----------
-  blocoFila(d, contas) {
-    const fila = obj(d.fila);
-    const porId = new Map(contas.map((c) => [txt(c.conta_id), c]));
-    const itens = lista(fila.itens).map((i) => ({ conta_id: txt(i.conta_id), entra: !!i.entra })).filter((i) => porId.has(i.conta_id));
-    for (const c of contas) if (!itens.some((i) => i.conta_id === txt(c.conta_id))) itens.push({ conta_id: txt(c.conta_id), entra: false });
-    const estAtual = ESTRATEGIAS_FILA.some(([k]) => k === txt(fila.estrategia)) ? txt(fila.estrategia) : 'renova_primeiro';
-    const conf = { troca_automatica: !!fila.troca_automatica, retornar_a_primaria: !!fila.retornar_a_primaria, esperar_no_limite: !!fila.esperar_no_limite, estrategia: estAtual };
-    const descEstrategia = (v) => (ESTRATEGIAS_FILA.find(([k]) => k === v) || ESTRATEGIAS_FILA[0])[2];
-    const apoioEstrategia = h('p.apoio', { 'data-fila-estrategia-desc': '' }, descEstrategia(conf.estrategia));
-    const cobrancas = new Set();
-    let avisoTroca = false;
-    const listaEl = h('ol.n4t-fila', { 'aria-label': 'Ordem de contingência' });
-    const desenharLista = () => limpar(listaEl, ...itens.map((it, i) => {
-      const c = porId.get(it.conta_id);
-      const marca = h('input', { type: 'checkbox', checked: it.entra ? true : undefined, 'aria-label': `Entra na contingência: ${txt(c.apelido)}`, 'data-entra': it.conta_id });
-      marca.addEventListener('change', async () => {
-        if (marca.checked && c.tipo === 'chave_api' && !cobrancas.has(it.conta_id)) {
-          const ok = await confirmarDestrutivo({ titulo: 'Usar chave de API na contingência?', texto: 'Chave de API cobra por uso. Quando as assinaturas baterem no limite, o gasto passa a ser na tua conta do fornecedor.', rotuloOk: 'Estou ciente da cobrança' });
-          if (!ok) { marca.checked = false; return; }
-          cobrancas.add(it.conta_id);
-        }
-        it.entra = marca.checked;
-      });
-      return h('li.n4t-fila-item', { 'data-fila': it.conta_id },
-        h('span.num', `${i + 1}.`), h('label.n4t-check', marca, ' ', seguro(c.apelido), ' ', h('span.apoio', `${txt(c.provedor)} · ${rotuloTipoConta(c)}`)),
-        h('span.acoes',
-          botao('Subir', { classe: 'pequeno', rotuloAria: `Subir ${txt(c.apelido)}`, disabled: i === 0 ? true : undefined, 'data-acao': 'fila-subir' }, () => { [itens[i - 1], itens[i]] = [itens[i], itens[i - 1]]; desenharLista(); }),
-          botao('Descer', { classe: 'pequeno', rotuloAria: `Descer ${txt(c.apelido)}`, disabled: i === itens.length - 1 ? true : undefined, 'data-acao': 'fila-descer' }, () => { [itens[i + 1], itens[i]] = [itens[i], itens[i + 1]]; desenharLista(); })),
-      );
-    }));
-    desenharLista();
-    const sw = (rotulo, chave, aoLigar) => h('div.n4t-linha', h('span', rotulo), interruptor(rotulo, conf[chave], async (v) => {
-      if (v && aoLigar && !(await aoLigar())) return false;
-      conf[chave] = v;
-      return true;
-    }, { id: chave }));
-    return h('section.cartao.cfg-bloco', { 'aria-label': 'Ordem de contingência no limite' },
-      h('h2', 'Ordem de contingência no limite'),
-      h('p.apoio', 'Quando a conta bate no limite, a conversa pode seguir na próxima conta marcada desta lista.'),
-      listaEl,
-      sw('Trocar automaticamente no limite', 'troca_automatica', async () => {
-        const ok = await confirmarDestrutivo({ titulo: 'Ligar a troca automática?', texto: 'As regras dos fornecedores podem restringir o uso de várias contas para passar do limite. A troca só acontece entre mensagens, nunca no meio de um turno.', rotuloOk: 'Li e quero ligar' });
-        avisoTroca = ok;
-        return ok;
-      }),
-      sw('Retornar à conta primária quando a cota voltar', 'retornar_a_primaria'),
-      sw('Esperar no limite em vez de trocar', 'esperar_no_limite'),
-      h('div.n4t-linha',
-        h('span', 'Estratégia de escolha'),
-        segmentos('Estratégia de escolha da fila', ESTRATEGIAS_FILA.map(([v, rot]) => [v, rot]), conf.estrategia, (v) => {
-          conf.estrategia = v;
-          apoioEstrategia.textContent = descEstrategia(v);
-        }, 'fila-estrategia')),
-      apoioEstrategia,
-      h('div.acoes', botao('Salvar ordem', { classe: 'primario pequeno', 'data-acao': 'salvar-fila' }, async () => {
-        try {
-          await mudar('PUT', `${ROTA}/fila`, {
-            ...conf,
-            aviso_troca_versao: conf.troca_automatica && (avisoTroca || fila.troca_automatica) ? this.versaoAviso('troca_automatica') : undefined,
-            itens: itens.map((i) => ({ conta_id: i.conta_id, entra: i.entra, cobranca_confirmada: i.entra && porId.get(i.conta_id).tipo === 'chave_api' ? true : undefined })),
-            etag_base: txt(fila.etag),
-          });
-          avisar('Ordem salva.');
-          this.recarregar();
-        } catch (e) { avisar(textoErroAg(e), true); }
-      })),
-    );
   }
 
   // ---------- Consumo ----------
