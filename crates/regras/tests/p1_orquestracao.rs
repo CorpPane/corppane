@@ -13,7 +13,8 @@
 use std::collections::HashSet;
 
 use nucleo_regras::conclusao::{
-    ConversaConclusao, auto_concluir_filha_sem_pendencias, rebaixar_pendencia_no_turno_fim,
+    ConversaConclusao, JANELA_AUTO_CONCLUIR_FALAR_MS, auto_concluir_conversas_falar_ociosas,
+    auto_concluir_filha_sem_pendencias, rebaixar_pendencia_no_turno_fim,
 };
 use nucleo_regras::fluxo::{
     ContextoEsperaPorTi, ConversaDados, DelegadoSessao, EstadoDelegado, LIMITE_COBRANCAS_TRAVADA,
@@ -55,6 +56,8 @@ async fn criar_banco_conclusao() -> SqlitePool {
             mae_id INTEGER, \
             resumo_em INTEGER, \
             sem_resumo_em INTEGER, \
+            ultima_atividade INTEGER, \
+            criado_em INTEGER NOT NULL DEFAULT 0, \
             atualizado_em INTEGER NOT NULL DEFAULT 0 \
         )",
     )
@@ -730,4 +733,156 @@ async fn filha_esperando_ok_no_turno_fim_e_espera_por_ti_sem_ruido() {
     let mut f_ok = base_filha();
     f_ok.situacao = "concluida".to_owned();
     assert!(!espera_por_ti(&f_ok, &mk_ctx(false, false)));
+}
+
+#[tokio::test]
+async fn auto_concluir_orq_falar_devolvida_no_turno_e_apos_24h_solta_escopo() {
+    let pool = criar_banco_conclusao().await;
+    let t = 1_760_000_000_000i64;
+
+    // #20: aberta via orq_falar (sem mae_id, sem mensagem humana), troca devolvida -> conclui no turno e solta escopo.
+    // #21: aberta via orq_falar com troca devolvida, MAS com mensagem humana (pessoa_em) -> NÃO conclui.
+    // #22: aberta via orq_falar com troca devolvida, parada há >24h -> conclui em auto_concluir_conversas_falar_ociosas.
+    // #23: aberta via orq_falar com troca devolvida, mas atividade há <24h -> NÃO conclui na varredura periódica.
+    // #24: aberta via orq_falar >24h com dúvida aberta -> NÃO conclui na varredura periódica.
+    for (id, pessoa_em, ult_ativ) in [
+        (20i64, None, t - 60_000),
+        (21, Some(t - 120_000), t - 60_000),
+        (22, None, t - JANELA_AUTO_CONCLUIR_FALAR_MS - 60_000),
+        (23, None, t - JANELA_AUTO_CONCLUIR_FALAR_MS + 60_000),
+        (24, None, t - JANELA_AUTO_CONCLUIR_FALAR_MS - 60_000),
+    ] {
+        sqlx::query(
+            "INSERT INTO conversas \
+             (id, email, situacao, estado, orquestrada, mae_id, pessoa_em, escopo, \
+              ultima_atividade, criado_em, atualizado_em) \
+             VALUES (?, 'ana@ex.com', 'trabalhando', 'ativa', 1, NULL, ?, \
+                     '{\"arquivos\":[\"crates/x.rs\"]}', ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(pessoa_em)
+        .bind(ult_ativ)
+        .bind(ult_ativ)
+        .bind(ult_ativ)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO trocas (email, tipo, origem_conversa_id, destino_conversa_id, estado, \
+             criado_em, atualizado_em) VALUES ('ana@ex.com', 'repasse', 1, ?, 'devolvida', ?, ?)",
+        )
+        .bind(id)
+        .bind(ult_ativ)
+        .bind(ult_ativ)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO duvidas (email, conversa_id, estado) VALUES ('ana@ex.com', 24, 'aberta')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let texto_ok = "Repasse finalizado e resposta devolvida ao colega.";
+    assert!(
+        auto_concluir_filha_sem_pendencias(&pool, &conv_filha(20, None), texto_ok, t)
+            .await
+            .unwrap()
+    );
+    let (sit_20, esc_20): (String, String) =
+        sqlx::query_as("SELECT situacao, escopo FROM conversas WHERE id = 20")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(sit_20, "concluida");
+    assert_eq!(esc_20, "");
+
+    let mut c21 = conv_filha(21, None);
+    c21.pessoa_em = Some(t - 120_000);
+    assert!(
+        !auto_concluir_filha_sem_pendencias(&pool, &c21, texto_ok, t)
+            .await
+            .unwrap()
+    );
+
+    // Varredura periódica >24h: conclui somente #22 (não #21 com pessoa, não #23 recente, não #24 com dúvida).
+    let ociosas = auto_concluir_conversas_falar_ociosas(&pool, t)
+        .await
+        .unwrap();
+    assert_eq!(ociosas, vec![22]);
+    let (sit_22, esc_22): (String, String) =
+        sqlx::query_as("SELECT situacao, escopo FROM conversas WHERE id = 22")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(sit_22, "concluida");
+    assert_eq!(esc_22, "");
+}
+
+#[tokio::test]
+async fn filha_com_mensagem_entregue_pendente_nao_auto_conclui() {
+    let pool = criar_banco_conclusao().await;
+    let t = 1_780_000_000_000_i64;
+    for (id, mae_id) in [(30, None), (31, Some(30)), (32, Some(30))] {
+        sqlx::query(
+            "INSERT INTO conversas (id, email, mae_id, situacao, situacao_de, estado, escopo, \
+             ultima_atividade, criado_em, atualizado_em) \
+             VALUES (?, 'ana@ex.com', ?, 'trabalhando', 'app', 'ativa', 'arquivos:x.rs', ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(mae_id)
+        .bind(t - 60_000)
+        .bind(t - 60_000)
+        .bind(t - 60_000)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    // #31 tem `orq_mandar` (`tipo = 'mensagem'`) ainda `entregue` -> não pode auto-concluir.
+    sqlx::query(
+        "INSERT INTO trocas (email, tipo, estado, origem_conversa_id, destino_conversa_id, criado_em) \
+         VALUES ('ana@ex.com', 'mensagem', 'entregue', 30, 31, ?)",
+    )
+    .bind(t - 30_000)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // #32 tem `subchat` `entregue` -> pode auto-concluir (retorno sai em `entregar_retorno_apos_auto_conclusao`).
+    sqlx::query(
+        "INSERT INTO trocas (email, tipo, estado, origem_conversa_id, destino_conversa_id, criado_em) \
+         VALUES ('ana@ex.com', 'subchat', 'entregue', 30, 32, ?)",
+    )
+    .bind(t - 30_000)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let texto_ok = "Resposta final do turno.";
+    assert!(
+        !auto_concluir_filha_sem_pendencias(&pool, &conv_filha(31, Some(30)), texto_ok, t)
+            .await
+            .unwrap(),
+        "filha com mensagem `entregue` não deve auto-concluir"
+    );
+    assert!(
+        auto_concluir_filha_sem_pendencias(&pool, &conv_filha(32, Some(30)), texto_ok, t)
+            .await
+            .unwrap(),
+        "filha com subchat `entregue` continua auto-concluindo"
+    );
+
+    // Após a mensagem ser respondida, #31 já pode auto-concluir.
+    sqlx::query(
+        "UPDATE trocas SET estado = 'respondida' WHERE destino_conversa_id = 31 AND tipo = 'mensagem'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        auto_concluir_filha_sem_pendencias(&pool, &conv_filha(31, Some(30)), texto_ok, t)
+            .await
+            .unwrap()
+    );
 }

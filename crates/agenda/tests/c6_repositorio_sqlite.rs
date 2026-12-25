@@ -6533,3 +6533,88 @@ async fn c6_25_importar_script_por_evento_duvida_respondida_e_rejeitar_invalido(
     assert_eq!(elegiveis[0].tipo, FonteAgenda::Script);
     Ok(())
 }
+
+#[tokio::test]
+async fn marcar_avisos_lidos_por_origem_exata_e_prefixo_atualiza_contadores() -> Res {
+    let amb = abrir_standalone().await?;
+    inserir_conta(
+        amb.repo.pool_nucleo(),
+        "ana",
+        "usuario",
+        "completo",
+        None,
+        None,
+    )
+    .await?;
+    let redator = RedatorSegredos::novo();
+
+    for (orig, grav) in [
+        ("duvida-1", GravidadeAviso::Atencao),
+        ("duvida-10", GravidadeAviso::Atencao),
+        ("concluida-77-1000", GravidadeAviso::Info),
+        ("concluida-77-2000", GravidadeAviso::Critico),
+        ("concluida-770-1000", GravidadeAviso::Info),
+        ("espera-troca-55", GravidadeAviso::Atencao),
+    ] {
+        let req = NovoAvisoC6 {
+            destinatario: "ana".to_owned(),
+            area_id: None,
+            origem_tipo: "sistema".to_owned(),
+            origem_id: orig.to_owned(),
+            categoria_push: "aviso".to_owned(),
+            gravidade: grav,
+            chave_dedupe: orig.to_owned(),
+            titulo: format!("Aviso {orig}"),
+            detalhe: String::new(),
+            rota_destino: Some("/#duvidas".to_owned()),
+            silencioso: false,
+            origem_taxa: None,
+            agora_s: T0,
+        };
+        amb.repo.emitir_aviso(&req, &redator).await?;
+    }
+
+    let c0 = amb.repo.obter_contadores_avisos("ana").await?;
+    assert_eq!(c0.nao_lidos_total, 6);
+    assert_eq!(c0.nao_lidos_criticos, 1);
+
+    // Origem exata "duvida-1" não encosta em "duvida-10"; prefixo "concluida-77-" não encosta em "concluida-770-".
+    let res1 = amb
+        .repo
+        .marcar_avisos_lidos_por_origem(
+            "ana",
+            &["duvida-1".to_owned(), "espera-troca-55".to_owned()],
+            &["concluida-77-".to_owned()],
+            T0 + 60,
+        )
+        .await?;
+    assert_eq!(res1.marcados_qtd, 4);
+    assert_eq!(res1.contadores.nao_lidos_total, 2);
+    assert_eq!(res1.contadores.nao_lidos_criticos, 0);
+
+    // Reexecução idempotente: 0 marcados, contadores inalterados.
+    let res2 = amb
+        .repo
+        .marcar_avisos_lidos_por_origem(
+            "ana",
+            &["duvida-1".to_owned()],
+            &["concluida-77-".to_owned()],
+            T0 + 120,
+        )
+        .await?;
+    assert_eq!(res2.marcados_qtd, 0);
+    assert_eq!(res2.contadores.nao_lidos_total, 2);
+
+    // Restam exatamente duvida-10 e concluida-770-1000 sem leitura.
+    let restantes: Vec<String> = sqlx::query_scalar(
+        "SELECT origem_id FROM avisos_central \
+          WHERE destinatario = 'ana' AND lido_em IS NULL ORDER BY origem_id ASC",
+    )
+    .fetch_all(amb.repo.pool_nucleo())
+    .await?;
+    assert_eq!(
+        restantes,
+        vec!["concluida-770-1000".to_owned(), "duvida-10".to_owned()]
+    );
+    Ok(())
+}

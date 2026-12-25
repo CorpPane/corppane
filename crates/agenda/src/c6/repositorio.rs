@@ -10660,6 +10660,202 @@ impl RepositorioC6 {
         })
     }
 
+    /// Marca como lidos os avisos não lidos de `destinatario` cujo `origem_id` bata exatamente
+    /// com `origens_exatas` ou comece por algum prefixo em `prefixos_origem`.
+    ///
+    /// Atualiza atomicamente `avisos_contadores` e grava `leitura.atualizada` em `eventos_outbox`
+    /// somente quando ao menos um aviso foi efetivamente marcado como lido.
+    pub async fn marcar_avisos_lidos_por_origem(
+        &self,
+        destinatario: &str,
+        origens_exatas: &[String],
+        prefixos_origem: &[String],
+        agora_s: i64,
+    ) -> Result<ResultadoLeituraAviso, ErroRepositorioC6> {
+        validar_timestamp(agora_s, "agora_s")?;
+        let dest = destinatario.trim();
+        let exatas: Vec<&str> = {
+            let mut v = Vec::new();
+            let mut vistos = std::collections::HashSet::new();
+            for s in origens_exatas {
+                let limpo = s.trim();
+                if !limpo.is_empty() && vistos.insert(limpo) {
+                    v.push(limpo);
+                }
+            }
+            v
+        };
+        let prefixos: Vec<String> = {
+            let mut v = Vec::new();
+            let mut vistos = std::collections::HashSet::new();
+            for s in prefixos_origem {
+                let limpo = s.trim();
+                if !limpo.is_empty() && vistos.insert(limpo) {
+                    v.push(escapar_like_prefixo(limpo));
+                }
+            }
+            v
+        };
+        if dest.is_empty() || (exatas.is_empty() && prefixos.is_empty()) {
+            let mut conn = self.nucleo.acquire().await.map_err(mapear_erro_sqlx)?;
+            let contadores = if dest.is_empty() {
+                ContadoresAvisos::default()
+            } else {
+                carregar_contadores_avisos_tx(&mut conn, dest).await?
+            };
+            return Ok(ResultadoLeituraAviso {
+                marcados_qtd: 0,
+                contadores,
+                push_badge_silencioso: EnvelopePushNeutro {
+                    ref_opaca: gerar_ref_push()?,
+                    cat: "leitura".to_owned(),
+                    n: contadores.nao_lidos_total,
+                },
+            });
+        }
+
+        tx_imediata!(&self.nucleo, |conn| {
+            let mut vistos_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut alvos: Vec<AvisoCentralRow> = Vec::new();
+
+            for orig in &exatas {
+                let rows: Vec<AvisoCentralRow> = sqlx::query_as(
+                    "SELECT id, ref_push, destinatario, area_id, origem_tipo, origem_id, \
+                            categoria_push, gravidade, chave_dedupe, titulo, detalhe, \
+                            rota_destino, sinais_texto_json, ocorrencias, lido_em, \
+                            ultimo_push_em, criado_em, atualizado_em \
+                       FROM avisos_central \
+                      WHERE destinatario = ?1 AND origem_id = ?2 AND lido_em IS NULL",
+                )
+                .bind(dest)
+                .bind(*orig)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(mapear_erro_sqlx)?;
+                for row in rows {
+                    if vistos_ids.insert(row.id.clone()) {
+                        alvos.push(row);
+                    }
+                }
+            }
+
+            for padrao in &prefixos {
+                let rows: Vec<AvisoCentralRow> = sqlx::query_as(
+                    "SELECT id, ref_push, destinatario, area_id, origem_tipo, origem_id, \
+                            categoria_push, gravidade, chave_dedupe, titulo, detalhe, \
+                            rota_destino, sinais_texto_json, ocorrencias, lido_em, \
+                            ultimo_push_em, criado_em, atualizado_em \
+                       FROM avisos_central \
+                      WHERE destinatario = ?1 \
+                        AND origem_id LIKE ?2 ESCAPE '\\' \
+                        AND lido_em IS NULL",
+                )
+                .bind(dest)
+                .bind(padrao)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(mapear_erro_sqlx)?;
+                for row in rows {
+                    if vistos_ids.insert(row.id.clone()) {
+                        alvos.push(row);
+                    }
+                }
+            }
+
+            if alvos.is_empty() {
+                let contadores = carregar_contadores_avisos_tx(conn, dest).await?;
+                return Ok(ResultadoLeituraAviso {
+                    marcados_qtd: 0,
+                    contadores,
+                    push_badge_silencioso: EnvelopePushNeutro {
+                        ref_opaca: gerar_ref_push()?,
+                        cat: "leitura".to_owned(),
+                        n: contadores.nao_lidos_total,
+                    },
+                });
+            }
+
+            let mut total_dec = 0i64;
+            let mut rotinas_dec = 0i64;
+            let mut criticos_dec = 0i64;
+            let mut ultima_ref = String::new();
+
+            for av in &alvos {
+                let afetadas = sqlx::query(
+                    "UPDATE avisos_central SET lido_em = ?1, atualizado_em = ?1 \
+                      WHERE id = ?2 AND destinatario = ?3 AND lido_em IS NULL",
+                )
+                .bind(agora_s)
+                .bind(&av.id)
+                .bind(dest)
+                .execute(&mut *conn)
+                .await
+                .map_err(mapear_erro_sqlx)?
+                .rows_affected();
+                if afetadas == 1 {
+                    total_dec += 1;
+                    if matches!(av.origem_tipo.as_str(), "rotina" | "script") {
+                        rotinas_dec += 1;
+                    }
+                    if av.gravidade == "critico" {
+                        criticos_dec += 1;
+                    }
+                    ultima_ref = av.ref_push.clone();
+                }
+            }
+
+            let contadores = if total_dec > 0 {
+                decrementar_contadores_aviso_tx(
+                    conn,
+                    dest,
+                    total_dec,
+                    rotinas_dec,
+                    criticos_dec,
+                    agora_s,
+                )
+                .await?
+            } else {
+                carregar_contadores_avisos_tx(conn, dest).await?
+            };
+
+            let ref_badge = if ultima_ref.is_empty() {
+                gerar_ref_push()?
+            } else {
+                ultima_ref
+            };
+            if total_dec > 0 {
+                let _ = enfileirar_outbox_tx(
+                    conn,
+                    &NovoEventoOutbox {
+                        sessao_id: "",
+                        no_id: "",
+                        area_id: "",
+                        pessoa: dest,
+                        nome: "leitura.atualizada",
+                        payload: &json!({
+                            "recurso_tipo": "aviso",
+                            "marcados_qtd": total_dec,
+                            "nao_lidos_total": contadores.nao_lidos_total,
+                        }),
+                        criado_em: agora_s,
+                    },
+                )
+                .await?;
+            }
+
+            Ok(ResultadoLeituraAviso {
+                marcados_qtd: u64::try_from(total_dec).unwrap_or(0),
+                contadores,
+                push_badge_silencioso: EnvelopePushNeutro {
+                    ref_opaca: ref_badge,
+                    cat: "leitura".to_owned(),
+                    n: contadores.nao_lidos_total,
+                },
+            })
+        })
+    }
+
     /// Lê diretamente os contadores mantidos na escrita (`avisos_contadores`).
     pub async fn obter_contadores_avisos(
         &self,
@@ -11421,6 +11617,18 @@ async fn fechar_avisos_freio_tx(
         agora_s,
     )
     .await
+}
+
+fn escapar_like_prefixo(prefixo: &str) -> String {
+    let mut out = String::with_capacity(prefixo.len() + 4);
+    for ch in prefixo.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
 }
 
 async fn push_suprimido_por_preferencia_tx(
