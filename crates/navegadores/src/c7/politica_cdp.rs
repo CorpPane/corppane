@@ -6,10 +6,11 @@
 //!   instâncias simultâneas e abas, sanitização de URLs de restauração (`<= 15`, `<= 24 h`) e
 //!   recusa de importação de cookies em perfil efêmero;
 //! - **C7-07:** construtor determinístico das 11 flags obrigatórias do Chrome (`--remote-debugging-pipe`),
-//!   validador contra flags proibidas (`=valor`/case) e enum fechada dos 18 comandos UDS com rejeição
+//!   validador contra flags proibidas (`=valor`/case) e enum fechada dos 20 comandos UDS com rejeição
 //!   explícita de CDP cru;
 //! - **C7-08:** validação de screencast, cadência adaptativa (`12 → 2 → 0 FPS`), lote de entrada
-//!   interativa, guarda `modo_controle == observar` e auditoria de URL sem vazamento;
+//!   interativa, guarda `modo_controle == observar`, auditoria de URL sem vazamento e opções
+//!   tipadas de `ler_pagina`/`localizar_elemento` (`C7-08.4`, mundo isolado e script fixo);
 //! - **C7-10.2:** guarda anti-SSRF `R12` de navegador com faixas IPv4/IPv6 (incluindo IPv4 embutido
 //!   em `::ffff:0:0/96`, NAT64 `64:ff9b::/96` e 6to4 `2002::/16`), IPs próprios do host, nomes
 //!   internos e exceção estrita de desenvolvimento local (`ExcecaoDevLocal`).
@@ -131,6 +132,19 @@ pub const MAX_PONTOS_TOQUE: usize = 10;
 pub const MAX_COLAR_BYTES: usize = 64 * 1024;
 pub const MAX_COPIAR_BYTES: usize = 256 * 1024;
 pub const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
+
+// ── Leitura da página e localização de elemento (`C7-08.4`) ─────────────────────────────────
+
+/// Teto da resposta serializada de `ler_pagina` (texto, links, campos e botões).
+pub const MAX_LER_PAGINA_BYTES: usize = 256 * 1024;
+/// Teto de seletor CSS e de texto de busca aceitos em `ler_pagina`/`localizar_elemento`.
+pub const MAX_SELETOR_ELEMENTO_BYTES: usize = 512;
+pub const MAX_TEXTO_ELEMENTO_BYTES: usize = 512;
+pub const LER_PAGINA_CARACTERES_PADRAO: u32 = 20_000;
+pub const LER_PAGINA_CARACTERES_MAX: u32 = 100_000;
+pub const LER_PAGINA_ITENS_PADRAO: u32 = 150;
+pub const LER_PAGINA_ITENS_MAX: u32 = 500;
+pub const LOCALIZAR_INDICE_MAX: u32 = 999;
 
 // ── Constantes normativas C7-10.2 ───────────────────────────────────────────────────────────
 
@@ -906,7 +920,9 @@ pub fn validar_flags_chrome<S: AsRef<str>>(args: &[S]) -> Result<(), ErroC7> {
     Ok(())
 }
 
-/// Lista fechada dos 18 comandos tipados aceitos sobre o UDS do daemon `nucleo-navegador` (`C7-07.3`).
+/// Lista fechada dos 20 comandos tipados aceitos sobre o UDS do daemon `nucleo-navegador` (`C7-07.3`).
+/// `ler_pagina` e `localizar_elemento` (`C7-08.4`) rodam script **fixo** em mundo isolado; o cliente
+/// manda só opções tipadas, nunca código nem método CDP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComandoUdsNavegador {
@@ -928,10 +944,12 @@ pub enum ComandoUdsNavegador {
     CopiarSelecao,
     FornecerUpload,
     AplicarCookiesInterno,
+    LerPagina,
+    LocalizarElemento,
 }
 
 impl ComandoUdsNavegador {
-    pub const TODOS: [Self; 18] = [
+    pub const TODOS: [Self; 20] = [
         Self::AbrirPerfil,
         Self::EncerrarPerfil,
         Self::ListarAbas,
@@ -950,6 +968,8 @@ impl ComandoUdsNavegador {
         Self::CopiarSelecao,
         Self::FornecerUpload,
         Self::AplicarCookiesInterno,
+        Self::LerPagina,
+        Self::LocalizarElemento,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -972,6 +992,8 @@ impl ComandoUdsNavegador {
             Self::CopiarSelecao => "copiar_selecao",
             Self::FornecerUpload => "fornecer_upload",
             Self::AplicarCookiesInterno => "aplicar_cookies_interno",
+            Self::LerPagina => "ler_pagina",
+            Self::LocalizarElemento => "localizar_elemento",
         }
     }
 }
@@ -1012,7 +1034,7 @@ pub fn rejeitar_cdp_cru(metodo: &str) -> Result<(), ErroC7> {
     Ok(())
 }
 
-/// Valida um nome de comando recebido no UDS contra a lista fechada dos 18 comandos (`C7-07.3`),
+/// Valida um nome de comando recebido no UDS contra a lista fechada dos 20 comandos (`C7-07.3`),
 /// recusando com `403 navegador.cdp_cru_proibido` qualquer método CDP cru (`Network.getAllCookies`,
 /// `Storage.*`, `Target.*`, `Browser.setDownloadBehavior`, `Runtime.evaluate`, etc.).
 pub fn validar_comando_uds(nome: &str) -> Result<ComandoUdsNavegador, ErroC7> {
@@ -1038,6 +1060,8 @@ pub fn validar_comando_uds(nome: &str) -> Result<ComandoUdsNavegador, ErroC7> {
         "copiar_selecao" => Ok(ComandoUdsNavegador::CopiarSelecao),
         "fornecer_upload" => Ok(ComandoUdsNavegador::FornecerUpload),
         "aplicar_cookies_interno" => Ok(ComandoUdsNavegador::AplicarCookiesInterno),
+        "ler_pagina" => Ok(ComandoUdsNavegador::LerPagina),
+        "localizar_elemento" => Ok(ComandoUdsNavegador::LocalizarElemento),
         _ => Err(ErroC7::entrada_invalida(
             ERRO_COMANDO_UDS_INVALIDO,
             format!("Comando UDS desconhecido ou fora da lista fechada: \"{trimmed}\"."),
@@ -1524,6 +1548,202 @@ pub fn validar_lote_entrada(
         }
     }
 
+    Ok(())
+}
+
+/// Código virtual (`windowsVirtualKeyCode`) das teclas nomeadas e dos caracteres ASCII simples.
+/// Sem ele o Chrome entrega o evento DOM mas não executa a ação padrão de edição (apagar com
+/// `Backspace`, enviar formulário com `Enter`, mover foco com `Tab`), como fazem Puppeteer e
+/// Playwright ao mandar a mesma tecla.
+pub fn codigo_virtual_tecla(key: &str) -> Option<u32> {
+    let nomeada = match key {
+        "Backspace" => 8,
+        "Tab" => 9,
+        "Enter" => 13,
+        "Shift" => 16,
+        "Control" => 17,
+        "Alt" => 18,
+        "Escape" => 27,
+        " " | "Space" => 32,
+        "PageUp" => 33,
+        "PageDown" => 34,
+        "End" => 35,
+        "Home" => 36,
+        "ArrowLeft" => 37,
+        "ArrowUp" => 38,
+        "ArrowRight" => 39,
+        "ArrowDown" => 40,
+        "Insert" => 45,
+        "Delete" => 46,
+        "Meta" => 91,
+        _ => 0,
+    };
+    if nomeada != 0 {
+        return Some(nomeada);
+    }
+    if let Some(n) = key.strip_prefix('F')
+        && let Ok(num) = n.parse::<u32>()
+        && (1..=12).contains(&num)
+    {
+        return Some(111 + num);
+    }
+    let mut chars = key.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_alphabetic() => Some(u32::from(c.to_ascii_uppercase())),
+        (Some(c), None) if c.is_ascii_digit() => Some(u32::from(c)),
+        _ => None,
+    }
+}
+
+// ── C7-08.4 · Leitura da página e localização de elemento (script fixo em mundo isolado) ────
+
+/// Opções tipadas de `ler_pagina` (`C7-08.4`). O script de leitura é fixo e roda em mundo
+/// isolado; o cliente manda só a raiz opcional (seletor CSS) e os tetos, nunca código.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpcoesLerPagina {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seletor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_caracteres: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_itens: Option<u32>,
+}
+
+impl OpcoesLerPagina {
+    /// Seletor não vazio `<= 512 B` e sem caractere de controle; tetos recortados para
+    /// `1..=100_000` caracteres de texto e `1..=500` itens por lista.
+    pub fn normalizar(&self) -> Result<Self, ErroC7> {
+        let seletor = normalizar_texto_alvo(
+            self.seletor.as_deref(),
+            MAX_SELETOR_ELEMENTO_BYTES,
+            "seletor",
+        )?;
+        Ok(Self {
+            seletor,
+            max_caracteres: Some(
+                self.max_caracteres
+                    .unwrap_or(LER_PAGINA_CARACTERES_PADRAO)
+                    .clamp(1, LER_PAGINA_CARACTERES_MAX),
+            ),
+            max_itens: Some(
+                self.max_itens
+                    .unwrap_or(LER_PAGINA_ITENS_PADRAO)
+                    .clamp(1, LER_PAGINA_ITENS_MAX),
+            ),
+        })
+    }
+}
+
+/// Alvo tipado de `localizar_elemento` (`C7-08.4`): seletor CSS, texto visível e/ou a referência
+/// `eN` que `ler_pagina` atribuiu, com `indice` entre as ocorrências visíveis (0 = primeira).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AlvoElementoPagina {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seletor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub texto: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub referencia: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indice: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exato: Option<bool>,
+}
+
+impl AlvoElementoPagina {
+    pub fn normalizar(&self) -> Result<Self, ErroC7> {
+        let seletor = normalizar_texto_alvo(
+            self.seletor.as_deref(),
+            MAX_SELETOR_ELEMENTO_BYTES,
+            "seletor",
+        )?;
+        let texto =
+            normalizar_texto_alvo(self.texto.as_deref(), MAX_TEXTO_ELEMENTO_BYTES, "texto")?;
+        let referencia = match self
+            .referencia
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => None,
+            Some(r) if referencia_elemento_valida(r) => Some(r.to_owned()),
+            Some(_) => {
+                return Err(ErroC7::entrada_invalida(
+                    ERRO_ENTRADA_INVALIDA,
+                    "Referência de elemento inválida: use o \"ref\" que ler devolveu (ex.: e12).",
+                )
+                .com_regra("C7-08.4"));
+            }
+        };
+        if seletor.is_none() && texto.is_none() && referencia.is_none() {
+            return Err(ErroC7::entrada_invalida(
+                ERRO_ENTRADA_INVALIDA,
+                "Informe o elemento por seletor, texto ou ref.",
+            )
+            .com_regra("C7-08.4"));
+        }
+        let indice = self.indice.unwrap_or(0);
+        if indice > LOCALIZAR_INDICE_MAX {
+            return Err(ErroC7::entrada_invalida(
+                ERRO_ENTRADA_INVALIDA,
+                format!("indice deve ficar entre 0 e {LOCALIZAR_INDICE_MAX}."),
+            )
+            .com_regra("C7-08.4"));
+        }
+        Ok(Self {
+            seletor,
+            texto,
+            referencia,
+            indice: Some(indice),
+            exato: Some(self.exato.unwrap_or(false)),
+        })
+    }
+}
+
+/// Referência `eN` (1 a 6 dígitos) atribuída por `ler_pagina` a link, campo ou botão.
+pub fn referencia_elemento_valida(r: &str) -> bool {
+    r.strip_prefix('e')
+        .is_some_and(|n| !n.is_empty() && n.len() <= 6 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn normalizar_texto_alvo(
+    valor: Option<&str>,
+    teto: usize,
+    campo: &str,
+) -> Result<Option<String>, ErroC7> {
+    let Some(t) = valor.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if t.len() > teto {
+        return Err(ErroC7::payload_grande(
+            ERRO_PAYLOAD_EXCEDIDO,
+            format!("Campo \"{campo}\" excede o limite de {teto} bytes."),
+        )
+        .com_regra("C7-08.4"));
+    }
+    if t.chars().any(char::is_control) {
+        return Err(ErroC7::entrada_invalida(
+            ERRO_ENTRADA_INVALIDA,
+            format!("Campo \"{campo}\" não pode ter caractere de controle."),
+        )
+        .com_regra("C7-08.4"));
+    }
+    Ok(Some(t.to_owned()))
+}
+
+/// Valida o teto da leitura serializada devolvida por `ler_pagina` (`<= 256 KiB`).
+pub fn validar_tamanho_leitura(bytes: usize) -> Result<(), ErroC7> {
+    if bytes > MAX_LER_PAGINA_BYTES {
+        return Err(ErroC7::payload_grande(
+            ERRO_PAYLOAD_EXCEDIDO,
+            format!(
+                "Leitura da página excede o limite de {MAX_LER_PAGINA_BYTES} bytes; use seletor ou max_caracteres menores."
+            ),
+        )
+        .com_regra("C7-08.4"));
+    }
     Ok(())
 }
 

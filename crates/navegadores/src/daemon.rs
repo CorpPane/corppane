@@ -2,7 +2,7 @@
 
 //! Daemon UDS `0660` e cliente tipado `ClienteDaemonNavegador` (`PS-N1`, `C7-07.3`).
 //!
-//! Expõe exclusivamente a lista fechada dos 18 comandos de [`ComandoUdsNavegador`] sobre um
+//! Expõe exclusivamente a lista fechada dos 20 comandos de [`ComandoUdsNavegador`] sobre um
 //! Unix Domain Socket criado de forma segura com modo `0660` (bind em nome temporário privado +
 //! `chmod 0660` + `rename` atômico, sem janela de permissão aberta e sem `unsafe`).
 //!
@@ -24,9 +24,9 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::c7::politica_cdp::{
-    ComandoUdsNavegador, ConfigPerfilNavegador, ContextoValidacaoR12, EventoEntradaCdp,
-    ModoControle, ParametrosScreencast, SuperficieSessao, TipoPerfil, validar_comando_uds,
-    validar_url_navegador_r12,
+    AlvoElementoPagina, ComandoUdsNavegador, ConfigPerfilNavegador, ContextoValidacaoR12,
+    EventoEntradaCdp, ModoControle, OpcoesLerPagina, ParametrosScreencast, SuperficieSessao,
+    TipoPerfil, validar_comando_uds, validar_url_navegador_r12,
 };
 use crate::c7::{ERRO_ENTRADA_INVALIDA, ErroC7};
 use crate::cdp_pipe::{EventoAbaCdp, GerenciadorCdpPipe, InfoAbaCdp, ResumoPerfilCdp};
@@ -508,7 +508,7 @@ async fn tratar_conexao_uds(
             }
         };
 
-        // 1. Validação fechada dos 18 comandos + rejeição imediata de qualquer método CDP cru (403).
+        // 1. Validação fechada dos 20 comandos + rejeição imediata de qualquer método CDP cru (403).
         let comando = match validar_comando_uds(&req.comando) {
             Ok(c) => c,
             Err(erro) => {
@@ -595,7 +595,7 @@ async fn tratar_conexao_uds(
             continue;
         }
 
-        // 3. Despacho unário dos demais 17 comandos fechados.
+        // 3. Despacho unário dos demais 19 comandos fechados.
         let resposta = despachar_comando_uds(&gerenciador, req.id, comando, req.parametros).await;
         if escrever_linha_json(&mut escrita, &resposta).await.is_err() {
             break;
@@ -616,6 +616,22 @@ fn campo_str<'a>(params: &'a Value, campo: &str) -> Result<&'a str, ErroC7> {
             )
             .com_regra("C7-07.3")
         })
+}
+
+/// Lê `params[campo]` como estrutura tipada (`deny_unknown_fields`); ausente ou `null` vira o padrão.
+fn opcional_tipado<T: serde::de::DeserializeOwned + Default>(
+    params: &Value,
+    campo: &str,
+) -> Result<T, ErroC7> {
+    match params.get(campo) {
+        None | Some(Value::Null) => Ok(T::default()),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+            ErroC7::entrada_invalida(
+                ERRO_ENTRADA_INVALIDA,
+                format!("Campo \"{campo}\" inválido: {e}"),
+            )
+        }),
+    }
 }
 
 async fn iniciar_screencast_de_params(
@@ -938,6 +954,38 @@ async fn despachar_comando_uds(
                     .copiar_selecao(perfil_id, aba_id)
                     .await
                     .map(|texto| json!({ "texto": texto })),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        }
+        ComandoUdsNavegador::LerPagina => {
+            match (
+                campo_str(&params, "perfil_id"),
+                campo_str(&params, "aba_id"),
+            ) {
+                (Ok(perfil_id), Ok(aba_id)) => {
+                    match opcional_tipado::<OpcoesLerPagina>(&params, "opcoes") {
+                        Ok(opcoes) => gerenciador.ler_pagina(perfil_id, aba_id, &opcoes).await,
+                        Err(e) => Err(e),
+                    }
+                }
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        }
+        ComandoUdsNavegador::LocalizarElemento => {
+            match (
+                campo_str(&params, "perfil_id"),
+                campo_str(&params, "aba_id"),
+            ) {
+                (Ok(perfil_id), Ok(aba_id)) => {
+                    match opcional_tipado::<AlvoElementoPagina>(&params, "alvo") {
+                        Ok(alvo) => {
+                            gerenciador
+                                .localizar_elemento(perfil_id, aba_id, &alvo)
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
                 (Err(e), _) | (_, Err(e)) => Err(e),
             }
         }
@@ -1656,6 +1704,34 @@ impl ClienteDaemonNavegador {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned())
+    }
+
+    /// `ler_pagina` (`C7-08.4`): texto visível, links, campos e botões da aba, com `ref` por item.
+    pub async fn ler_pagina(
+        &self,
+        perfil_id: &str,
+        aba_id: &str,
+        opcoes: &OpcoesLerPagina,
+    ) -> Result<Value, ErroC7> {
+        self.chamar_tipado(
+            ComandoUdsNavegador::LerPagina,
+            json!({ "perfil_id": perfil_id, "aba_id": aba_id, "opcoes": opcoes }),
+        )
+        .await
+    }
+
+    /// `localizar_elemento` (`C7-08.4`): centro do elemento na janela, depois de rolar até ele.
+    pub async fn localizar_elemento(
+        &self,
+        perfil_id: &str,
+        aba_id: &str,
+        alvo: &AlvoElementoPagina,
+    ) -> Result<Value, ErroC7> {
+        self.chamar_tipado(
+            ComandoUdsNavegador::LocalizarElemento,
+            json!({ "perfil_id": perfil_id, "aba_id": aba_id, "alvo": alvo }),
+        )
+        .await
     }
 
     pub async fn fornecer_upload(

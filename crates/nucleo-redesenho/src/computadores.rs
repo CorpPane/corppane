@@ -257,6 +257,12 @@ pub struct PedidoChatComputador {
     pub params: Value,
 }
 
+/// Ações do `usar` que mexem na página (clique, digitação, tecla): não se repetem depois de
+/// religar o navegador, porque a religada abre a URL inicial numa aba nova.
+fn acao_interage_com_pagina(acao: &str) -> bool {
+    matches!(acao, "clicar" | "digitar" | "tecla")
+}
+
 fn default_modo_chrome() -> ModoNavegador {
     ModoNavegador::Chrome
 }
@@ -1116,9 +1122,15 @@ impl ServicoComputadores {
                 .await
             {
                 Ok(r) => r,
-                Err(e) if req.modo == ModoNavegador::Chrome && e.status == 404 => {
+                Err(e)
+                    if req.modo == ModoNavegador::Chrome
+                        && e.status == 404
+                        && !acao_interage_com_pagina(&acao) =>
+                {
                     // Se o daemon reiniciou e perdeu o perfil em memória, religa de forma
                     // idempotente antes de repetir a ação (sem duplicar aba no caminho normal).
+                    // Clique, digitação e tecla não se repetem sozinhos: a religada abre a URL
+                    // inicial e a ação cairia numa página que o agente não leu.
                     self.ligar_site(email, site.id, ModoNavegador::Chrome, agora_ms)
                         .await?;
                     self.executor

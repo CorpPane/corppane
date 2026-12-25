@@ -22,19 +22,25 @@ use nucleo_navegadores::c7::obscura_warp::{
     vars_env_remover_obscura,
 };
 use nucleo_navegadores::c7::politica_cdp::{
-    ComandoUdsNavegador, ConfigPerfilNavegador, ContextoValidacaoR12, DisponibilidadeCloak,
-    EstadoCadenciaScreencast, EventoEntradaCdp, ExcecaoDevLocal, FormatoScreencast,
-    IP_PROXY_SAIDA_PADRAO, MAX_COLAR_BYTES, MAX_COPIAR_BYTES, MAX_QUADRO_BYTES, MAX_UPLOAD_BYTES,
-    ModoControle, MotivoCadencia, MotivoRecuoMotor, MotorNavegador, PORTA_PROXY_SAIDA_PADRAO,
-    ParametrosScreencast, PoliticaSsrfNavegador, PontoToque, SuperficieSessao, TipoEventoMouse,
-    TipoEventoTecla, TipoEventoToque, TipoPerfil, UrlRestauracaoEntrada,
-    auditoria_url_sem_vazamento, calcular_cadencia_screencast, construir_flags_chrome,
-    exigir_modo_assumido, ip_bloqueado_r12, resolver_motor_navegador, sanitizar_urls_restauracao,
-    validar_comando_uds, validar_config_perfil, validar_excecao_dev_local, validar_flags_chrome,
-    validar_formato_screencast, validar_importacao_cookies_perfil, validar_ips_resolvidos_r12,
-    validar_lote_entrada, validar_max_abas, validar_max_ligados, validar_ocioso_min,
-    validar_parametros_screencast, validar_tamanho_copiar, validar_tamanho_quadro,
-    validar_tamanho_upload, validar_url_navegador_r12, verificar_abertura_aba,
+    AlvoElementoPagina, ComandoUdsNavegador, ConfigPerfilNavegador, ContextoValidacaoR12,
+    DisponibilidadeCloak, EstadoCadenciaScreencast, EventoEntradaCdp, ExcecaoDevLocal,
+    FormatoScreencast, IP_PROXY_SAIDA_PADRAO, MAX_COLAR_BYTES, MAX_COPIAR_BYTES, MAX_QUADRO_BYTES,
+    MAX_UPLOAD_BYTES, ModoControle, MotivoCadencia, MotivoRecuoMotor, MotorNavegador,
+    PORTA_PROXY_SAIDA_PADRAO, ParametrosScreencast, PoliticaSsrfNavegador, PontoToque,
+    SuperficieSessao, TipoEventoMouse, TipoEventoTecla, TipoEventoToque, TipoPerfil,
+    UrlRestauracaoEntrada, auditoria_url_sem_vazamento, calcular_cadencia_screencast,
+    construir_flags_chrome, exigir_modo_assumido, ip_bloqueado_r12, resolver_motor_navegador,
+    sanitizar_urls_restauracao, validar_comando_uds, validar_config_perfil,
+    validar_excecao_dev_local, validar_flags_chrome, validar_formato_screencast,
+    validar_importacao_cookies_perfil, validar_ips_resolvidos_r12, validar_lote_entrada,
+    validar_max_abas, validar_max_ligados, validar_ocioso_min, validar_parametros_screencast,
+    validar_tamanho_copiar, validar_tamanho_quadro, validar_tamanho_upload,
+    validar_url_navegador_r12, verificar_abertura_aba,
+};
+use nucleo_navegadores::c7::politica_cdp::{
+    LER_PAGINA_CARACTERES_MAX, LER_PAGINA_CARACTERES_PADRAO, LER_PAGINA_ITENS_MAX,
+    LER_PAGINA_ITENS_PADRAO, MAX_LER_PAGINA_BYTES, OpcoesLerPagina, codigo_virtual_tecla,
+    referencia_elemento_valida, validar_tamanho_leitura,
 };
 use nucleo_navegadores::c7::{
     ERRO_CDP_CRU_PROIBIDO, ERRO_COMANDO_UDS_INVALIDO, ERRO_EFEMERO_SEM_COOKIES,
@@ -314,7 +320,15 @@ fn c7_07_flags_chrome_deterministicas_e_proibidas() {
 
 #[test]
 fn c7_07_comandos_uds_fechados_e_rejeicao_cdp_cru() {
-    assert_eq!(ComandoUdsNavegador::TODOS.len(), 18);
+    assert_eq!(ComandoUdsNavegador::TODOS.len(), 20);
+    assert_eq!(
+        validar_comando_uds("ler_pagina").unwrap(),
+        ComandoUdsNavegador::LerPagina
+    );
+    assert_eq!(
+        validar_comando_uds("localizar_elemento").unwrap(),
+        ComandoUdsNavegador::LocalizarElemento
+    );
     for cmd in ComandoUdsNavegador::TODOS {
         assert_eq!(validar_comando_uds(cmd.as_str()).unwrap(), cmd);
         let json = serde_json::to_string(&cmd).unwrap();
@@ -344,6 +358,189 @@ fn c7_07_comandos_uds_fechados_e_rejeicao_cdp_cru() {
     let desc = validar_comando_uds("comando_inventado").unwrap_err();
     assert_eq!(desc.status, 400);
     assert_eq!(desc.codigo, ERRO_COMANDO_UDS_INVALIDO);
+}
+
+// ============================================================================================
+// C7-08.4 · Leitura da página e alvo de elemento: só opções tipadas, nunca código
+// ============================================================================================
+
+#[test]
+fn c7_08_4_teclas_com_codigo_virtual() {
+    // Sem `windowsVirtualKeyCode` o Chrome não apaga, não tabula nem envia o formulário.
+    for (key, codigo) in [
+        ("Backspace", 8),
+        ("Tab", 9),
+        ("Enter", 13),
+        ("Escape", 27),
+        (" ", 32),
+        ("Space", 32),
+        ("End", 35),
+        ("Home", 36),
+        ("ArrowLeft", 37),
+        ("ArrowDown", 40),
+        ("Delete", 46),
+        ("F1", 112),
+        ("F12", 123),
+        ("a", 65),
+        ("A", 65),
+        ("z", 90),
+        ("0", 48),
+        ("7", 55),
+    ] {
+        assert_eq!(codigo_virtual_tecla(key), Some(codigo), "tecla {key:?}");
+    }
+    for sem_codigo in ["", "F0", "F13", "ç", "é", "ab", "Dead", "Unidentified", "!"] {
+        assert_eq!(
+            codigo_virtual_tecla(sem_codigo),
+            None,
+            "tecla {sem_codigo:?}"
+        );
+    }
+}
+
+#[test]
+fn c7_08_4_ler_pagina_opcoes_tipadas_e_tetos() {
+    let padrao = OpcoesLerPagina::default().normalizar().unwrap();
+    assert_eq!(padrao.seletor, None);
+    assert_eq!(padrao.max_caracteres, Some(LER_PAGINA_CARACTERES_PADRAO));
+    assert_eq!(padrao.max_itens, Some(LER_PAGINA_ITENS_PADRAO));
+
+    let recortada = OpcoesLerPagina {
+        seletor: Some("  main .produtos  ".to_owned()),
+        max_caracteres: Some(u32::MAX),
+        max_itens: Some(0),
+    }
+    .normalizar()
+    .unwrap();
+    assert_eq!(recortada.seletor.as_deref(), Some("main .produtos"));
+    assert_eq!(recortada.max_caracteres, Some(LER_PAGINA_CARACTERES_MAX));
+    assert_eq!(recortada.max_itens, Some(1));
+    let muitos = OpcoesLerPagina {
+        max_itens: Some(10_000),
+        ..Default::default()
+    }
+    .normalizar()
+    .unwrap();
+    assert_eq!(muitos.max_itens, Some(LER_PAGINA_ITENS_MAX));
+    let vazio = OpcoesLerPagina {
+        seletor: Some("   ".to_owned()),
+        ..Default::default()
+    }
+    .normalizar()
+    .unwrap();
+    assert_eq!(vazio.seletor, None);
+
+    let longo = OpcoesLerPagina {
+        seletor: Some("a".repeat(513)),
+        ..Default::default()
+    }
+    .normalizar()
+    .unwrap_err();
+    assert_eq!(longo.status, 413);
+    assert_eq!(longo.codigo, ERRO_PAYLOAD_EXCEDIDO);
+    assert_eq!(longo.regra.as_deref(), Some("C7-08.4"));
+    let controle = OpcoesLerPagina {
+        seletor: Some("main\u{0}div".to_owned()),
+        ..Default::default()
+    }
+    .normalizar()
+    .unwrap_err();
+    assert_eq!(controle.status, 400);
+
+    // Campo fora da lista (ex.: um script) é recusado ao desserializar: nada de código do cliente.
+    assert!(
+        serde_json::from_value::<OpcoesLerPagina>(serde_json::json!({ "script": "1" })).is_err()
+    );
+    assert!(
+        serde_json::from_value::<OpcoesLerPagina>(
+            serde_json::json!({ "seletor": "main", "expression": "document.cookie" })
+        )
+        .is_err()
+    );
+
+    assert!(validar_tamanho_leitura(MAX_LER_PAGINA_BYTES).is_ok());
+    let grande = validar_tamanho_leitura(MAX_LER_PAGINA_BYTES + 1).unwrap_err();
+    assert_eq!(grande.status, 413);
+    assert_eq!(MAX_LER_PAGINA_BYTES, 256 * 1024);
+}
+
+#[test]
+fn c7_08_4_alvo_de_elemento_por_ref_seletor_ou_texto() {
+    let nada = AlvoElementoPagina::default().normalizar().unwrap_err();
+    assert_eq!(nada.status, 400);
+    let so_indice = AlvoElementoPagina {
+        indice: Some(2),
+        exato: Some(true),
+        ..Default::default()
+    }
+    .normalizar()
+    .unwrap_err();
+    assert_eq!(so_indice.status, 400);
+
+    let por_ref = AlvoElementoPagina {
+        referencia: Some(" e12 ".to_owned()),
+        ..Default::default()
+    }
+    .normalizar()
+    .unwrap();
+    assert_eq!(por_ref.referencia.as_deref(), Some("e12"));
+    assert_eq!(por_ref.indice, Some(0));
+    assert_eq!(por_ref.exato, Some(false));
+
+    let por_texto = AlvoElementoPagina {
+        texto: Some("  Entrar  ".to_owned()),
+        indice: Some(999),
+        exato: Some(true),
+        ..Default::default()
+    }
+    .normalizar()
+    .unwrap();
+    assert_eq!(por_texto.texto.as_deref(), Some("Entrar"));
+    assert_eq!(por_texto.indice, Some(999));
+    assert_eq!(por_texto.exato, Some(true));
+
+    for ruim in ["12", "e", "e1234567", "E1", "e1;", "e1 OR 1", "e-1", "ref1"] {
+        let err = AlvoElementoPagina {
+            referencia: Some(ruim.to_owned()),
+            ..Default::default()
+        }
+        .normalizar()
+        .unwrap_err();
+        assert_eq!(err.status, 400, "ref {ruim:?}");
+        assert_eq!(err.regra.as_deref(), Some("C7-08.4"));
+    }
+    assert!(referencia_elemento_valida("e1"));
+    assert!(referencia_elemento_valida("e999999"));
+    assert!(!referencia_elemento_valida("e1000000"));
+
+    let indice = AlvoElementoPagina {
+        texto: Some("Entrar".to_owned()),
+        indice: Some(1_000),
+        ..Default::default()
+    }
+    .normalizar()
+    .unwrap_err();
+    assert_eq!(indice.status, 400);
+    let texto_longo = AlvoElementoPagina {
+        texto: Some("x".repeat(513)),
+        ..Default::default()
+    }
+    .normalizar()
+    .unwrap_err();
+    assert_eq!(texto_longo.status, 413);
+    let texto_controle = AlvoElementoPagina {
+        texto: Some("Entrar\nagora".to_owned()),
+        ..Default::default()
+    }
+    .normalizar()
+    .unwrap_err();
+    assert_eq!(texto_controle.status, 400);
+    assert!(
+        serde_json::from_value::<AlvoElementoPagina>(
+            serde_json::json!({ "texto": "Entrar", "funcao": "() => 1" })
+        )
+        .is_err()
+    );
 }
 
 // ============================================================================================
