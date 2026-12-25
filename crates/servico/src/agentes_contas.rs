@@ -6342,6 +6342,8 @@ async fn processar_turno_fim(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
 async fn processar_no_estado(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
     // Fatia 3: grava telemetria (CPU, RAM, disco, rede) do sinal de vida de 30 s.
     crate::nos_metricas::registrar_de_no_estado(srv, no_id, &ev["dados"]).await;
+    // Onboarding automático: liga áreas padrão quando um nó novo anuncia `politica.pastas_permitidas`.
+    crate::distribuicao_rotas::vincular_areas_padrao_do_no(srv, no_id, &ev["dados"]).await;
     let Some(perfis_arr) = ev["dados"]["perfis"].as_array() else {
         return;
     };

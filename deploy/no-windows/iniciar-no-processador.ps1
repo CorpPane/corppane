@@ -6,22 +6,26 @@ Compila, configura a politica local, pareia e sobe o no processador Linux (`moto
 .\deploy\no-windows\iniciar-no-processador.ps1 -UrlServidor "wss://servidor.exemplo:8443" -CodigoPareamento "ABCD-1234"
 
 .EXAMPLE
-.\deploy\no-windows\iniciar-no-processador.ps1 -CodigoPareamento "corppane-convite:..."
+.\deploy\no-windows\iniciar-no-processador.ps1 -CodigoPareamento "corppane-convite:..." -PastasPermitidas @("C:\meus-projetos")
 #>
 [CmdletBinding()]
 param(
   [string]$UrlServidor = "",
   [string]$CodigoPareamento = "",
   [string]$NomeNo = "pc-principal-win",
-  [string[]]$PastasPermitidas = @("E:\Nerd-ofertas-SO", "C:\wt"),
+  [string[]]$PastasPermitidas = @(),
+  [string]$NomeAreaPadrao = "trabalho",
+  [string]$PastaPadrao = "",
+  [switch]$CriarPastas,
   [int]$MaxSessoesAcordadas = 24,
   [int]$MemoriaNoMb = 32768,
   [int]$MemoriaSessaoMb = 4096,
-  [string[]]$AgentesPermitidos = @("claude", "opencode", "codex", "gemini"),
+  [string[]]$AgentesPermitidos = @("claude", "opencode", "codex", "gemini", "antigravity", "deepseek"),
   [string[]]$ModosPermitidos = @("pergunta_sempre", "aceita_edicoes", "planejamento", "automatico", "sem_permissao"),
   [string]$NomeContainer = "corppane-no-pc",
   [string]$NomeImagem = "corppane-motor-pc:local",
   [string]$NomeVolume = "corppane-motor-pc-estado",
+  [switch]$SemLoginNoAgente,
   [switch]$PermitirLoginNoAgente,
   [switch]$SoloBuild
 )
@@ -66,9 +70,21 @@ if ($MemoriaSessaoMb -lt 256 -or $MemoriaSessaoMb -gt $MemoriaNoMb) {
   throw "MemoriaSessaoMb deve ficar entre 256 e MemoriaNoMb ($MemoriaNoMb)."
 }
 
+if ($NomeAreaPadrao -notmatch "^[a-z0-9][a-z0-9-]{0,30}$") {
+  throw "NomeAreaPadrao invalido: use 1..31 letras minusculas, digitos e hifen."
+}
+
 $PastasLista = Expandir-Lista -Itens $PastasPermitidas
+$UsandoPastaPadrao = $false
 if ($PastasLista.Count -eq 0) {
-  throw "Informe ao menos uma pasta em -PastasPermitidas."
+  $UsandoPastaPadrao = $true
+  $BaseUsuario = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { $env:USERPROFILE } else { $HOME }
+  $PastaAuto = if (-not [string]::IsNullOrWhiteSpace($PastaPadrao)) { $PastaPadrao } else { Join-Path (Join-Path (Join-Path $BaseUsuario "corppane") "areas") $NomeAreaPadrao }
+  if (-not (Test-Path -LiteralPath $PastaAuto -PathType Container)) {
+    Write-Host "Criando pasta padrao do CorpPane em '$PastaAuto'..." -ForegroundColor Cyan
+    New-Item -ItemType Directory -Path $PastaAuto -Force | Out-Null
+  }
+  $PastasLista = @($PastaAuto)
 }
 $AgentesLista = Expandir-Lista -Itens $AgentesPermitidos
 if ($AgentesLista.Count -eq 0) {
@@ -129,11 +145,16 @@ $DestinosUsados = New-Object System.Collections.Generic.HashSet[string] ([System
 
 foreach ($pasta in $PastasLista) {
   if (-not (Test-Path -LiteralPath $pasta -PathType Container)) {
-    throw "Pasta permitida nao existe no Windows: $pasta"
+    if ($CriarPastas.IsPresent) {
+      Write-Host "Criando pasta solicitada '$pasta'..." -ForegroundColor Cyan
+      New-Item -ItemType Directory -Path $pasta -Force | Out-Null
+    } else {
+      throw "Pasta permitida nao existe no Windows: $pasta (use -CriarPastas para criar automaticamente ou omita -PastasPermitidas para usar a pasta padrao do CorpPane)."
+    }
   }
   $hostReal = (Resolve-Path -LiteralPath $pasta).Path
   $folha = Split-Path -Path $hostReal -Leaf
-  if ([string]::IsNullOrWhiteSpace($folha)) { $folha = "workspace" }
+  if ([string]::IsNullOrWhiteSpace($folha)) { $folha = $NomeAreaPadrao }
   $folhaLimpa = ($folha -replace "[^a-zA-Z0-9._-]", "_")
   $destino = "/workspaces/$folhaLimpa"
   $indice = 2
@@ -157,7 +178,8 @@ if ($LASTEXITCODE -ne 0) {
   throw "Falha ao criar/abrir volume '$NomeVolume'."
 }
 
-$PermitirLoginToml = if ($PermitirLoginNoAgente.IsPresent) { "true" } else { "false" }
+$LoginAtivo = if ($SemLoginNoAgente.IsPresent) { $false } else { $true }
+$PermitirLoginToml = if ($LoginAtivo) { "true" } else { "false" }
 $LinhasPolitica = @(
   "# Gerado por deploy/no-windows/iniciar-no-processador.ps1"
   ("pastas_permitidas = " + (Formatar-ListaToml -Itens $PastasContainer))
@@ -247,11 +269,11 @@ foreach ($m in $Montagens) {
   Write-Host ("  - " + $m.Host + "  ->  " + $m.Container)
 }
 Write-Host ""
-Write-Host "Proximos passos para dividir sessoes entre VPS e PC:" -ForegroundColor Yellow
+Write-Host "Proximos passos:" -ForegroundColor Yellow
 Write-Host "  1. Conferir estado do no: docker exec $NomeContainer motor estado"
-Write-Host "  2. Ligar este no a area no portal (nos_areas) usando a raiz no container, ex.: $($PastasContainer[0])"
-Write-Host "  3. No servidor (servico.toml), habilitar a distribuicao multi-no:"
-Write-Host "       [distribuicao]"
-Write-Host "       ligada = true"
-Write-Host "       max_nos_por_abertura = 3"
-Write-Host "     e reiniciar o servico na VPS."
+if ($UsandoPastaPadrao) {
+  Write-Host "  2. Pasta padrao pronta em $($Montagens[0].Host) -> $($PastasContainer[0]) (vinculada automaticamente a area '$NomeAreaPadrao' quando o no conectar)."
+} else {
+  Write-Host "  2. Ao conectar, o servidor vincula automaticamente a pasta correspondente (ou ajuste em Conexoes > Maquinas > Areas, ex.: $($PastasContainer[0]))."
+}
+Write-Host "  3. Para dividir sessoes entre VPS e PC, garanta [distribuicao] ligada = true em servico.toml."

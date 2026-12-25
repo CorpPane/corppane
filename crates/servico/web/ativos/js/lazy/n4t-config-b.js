@@ -30,6 +30,8 @@ const C = '/api/v1/config';
 // W-70.1 Empresa
 // ---------------------------------------------------------------------------
 export const PRIMEIROS_PASSOS = [
+  ['areas', 'Escolher ou criar a pasta de trabalho (Áreas)'],
+  ['maquinas', 'Conectar a primeira máquina (nó de execução)', 'vista:conexoes'],
   ['empresa', 'Dar nome à empresa e escolher o fuso'],
   ['pessoas', 'Convidar o time'],
   ['agentes', 'Conectar uma conta de agente'],

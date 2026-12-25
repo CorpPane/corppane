@@ -5,7 +5,7 @@
 
 import { h, botao, limpar } from '../dom.js';
 import {
-  estado, ouvir, souAdmin, CORES_AREA, normalizarAreas, sinalAreaAtual, geracaoValida, logado, vistaVisivel,
+  estado, ouvir, emitir, souAdmin, CORES_AREA, normalizarAreas, sinalAreaAtual, geracaoValida, logado, vistaVisivel,
   lerPref, salvarPref, removerPref, validarLista,
 } from '../estado.js';
 import { api, ErroApi, ehIndisponivel, mensagemAmigavel } from '../api.js';
@@ -459,6 +459,7 @@ export class VistaConfig {
     CARREGAR_MODULO[mod]().then((m) => {
       const aoIrSecao = (alvo) => {
         if (alvo.startsWith('pasta:')) { if (this.aoAbrirPasta) this.aoAbrirPasta(alvo.slice(6)); return; }
+        if (alvo.startsWith('vista:')) { emitir('navegar', { vista: alvo.slice(6) }); return; }
         this.definirSecao(alvo, true);
       };
       this.paineis.set(id, new m[classe]({ aoMudar, aoIrSecao, soMeu: id === 'meu-uso-rede' }));
@@ -662,25 +663,58 @@ export class VistaConfig {
 
     if (podeGerir) {
       let corNova = 'azul';
+      let origemPasta = 'vazia';
+      const raizExemplo = (() => {
+        const comCaminho = lista.find((a) => a && typeof a.caminho === 'string' && a.caminho.includes('/'));
+        if (!comCaminho) return '/srv/corppane/areas';
+        const idx = comCaminho.caminho.replace(/\/+$/, '').lastIndexOf('/');
+        return idx > 0 ? comCaminho.caminho.slice(0, idx) : '/srv/corppane/areas';
+      })();
       const inpId = h('input.campo', { type: 'text', placeholder: 'ex.: cliente-x (minúsculas e hífen)', 'aria-label': 'Slug da nova área', autocomplete: 'off', spellcheck: 'false' });
       const inpNome = h('input.campo', { type: 'text', placeholder: 'Nome exibido', 'aria-label': 'Nome da nova área', autocomplete: 'off' });
-      const inpPasta = h('input.campo', { type: 'text', placeholder: '/srv/areas/cliente-x', 'aria-label': 'Pasta da nova área', autocomplete: 'off', spellcheck: 'false' });
+      const inpPasta = h('input.campo.mono', { type: 'text', placeholder: `${raizExemplo}/cliente-x`, 'aria-label': 'Pasta existente da nova área', 'data-campo': 'pasta-existente-area', autocomplete: 'off', spellcheck: 'false' });
+      const textoPrevPadrao = () => {
+        const slug = String(inpId.value || '').trim().toLowerCase() || '<slug>';
+        return `Pasta criada automaticamente pelo CorpPane: ${raizExemplo}/${slug} (e nos nós conectados, ~/corppane/areas/${slug} no Linux ou %USERPROFILE%\\corppane\\areas\\${slug} no Windows).`;
+      };
+      const prevPadrao = h('p.apoio', { 'data-previa-pasta-padrao': '1' }, textoPrevPadrao());
+      const campoPastaExistente = h('label.rotulo', { hidden: true, 'data-bloco-pasta-existente': '1' }, 'Caminho da pasta existente no servidor', inpPasta);
+      const btModoPadrao = h('button.botao.primario', { type: 'button', role: 'radio', 'aria-checked': 'true', 'data-origem-pasta': 'vazia' }, 'Criar pasta padrão do CorpPane');
+      const btModoExistente = h('button.botao', { type: 'button', role: 'radio', 'aria-checked': 'false', 'data-origem-pasta': 'pasta_existente' }, 'Usar uma pasta que já tenho');
+      const atualizarModoPasta = (modo) => {
+        origemPasta = modo === 'pasta_existente' ? 'pasta_existente' : 'vazia';
+        const ehExistente = origemPasta === 'pasta_existente';
+        btModoPadrao.setAttribute('aria-checked', ehExistente ? 'false' : 'true');
+        btModoExistente.setAttribute('aria-checked', ehExistente ? 'true' : 'false');
+        btModoPadrao.classList.toggle('primario', !ehExistente);
+        btModoExistente.classList.toggle('primario', ehExistente);
+        prevPadrao.hidden = ehExistente;
+        campoPastaExistente.hidden = !ehExistente;
+        if (ehExistente) inpPasta.focus();
+      };
+      btModoPadrao.addEventListener('click', () => atualizarModoPasta('vazia'));
+      btModoExistente.addEventListener('click', () => atualizarModoPasta('pasta_existente'));
+      inpId.addEventListener('input', () => { prevPadrao.textContent = textoPrevPadrao(); });
+      const seletorModoPasta = h('div.tema-grupo', { role: 'radiogroup', 'aria-label': 'Como definir a pasta da área', 'data-campo': 'origem-pasta-area' }, btModoPadrao, btModoExistente);
       const erro = h('div.alerta', { role: 'alert', hidden: true });
       const btCriar = botao('Criar área', { classe: 'primario', tipo: 'submit', 'data-acao': 'criar-area' });
       const form = h('form.cartao.cfg-bloco.form-grade', { 'aria-label': 'Nova área de trabalho' },
         h('h2', 'Nova área'),
+        h('p.apoio', 'Escolha se o CorpPane cria uma pasta padrão nova para esta área ou se você prefere apontar para uma pasta que já existe. Ao instalar e parear novos nós, a pasta padrão é preparada e vinculada automaticamente.'),
         h('label.rotulo', 'Identificador (slug)', inpId),
         h('label.rotulo', 'Nome', inpNome),
         h('label.rotulo', 'Cor', this.seletorCor(corNova, (c) => { corNova = c; })),
-        h('label.rotulo', 'Pasta na VPS (opcional)', inpPasta),
+        h('div.rotulo', 'Pasta da área', seletorModoPasta),
+        prevPadrao,
+        campoPastaExistente,
         erro,
         h('div.acoes', btCriar),
       );
       form.addEventListener('submit', async (e) => {
         e.preventDefault();
         erro.hidden = true;
-        const id = inpId.value.trim().toLowerCase();
-        const nome = inpNome.value.trim();
+        const id = String(inpId.value || '').trim().toLowerCase();
+        const nome = String(inpNome.value || '').trim();
         if (!RE_SLUG_AREA.test(id)) {
           erro.hidden = false;
           erro.textContent = 'Identificador inválido: use de 1 a 31 letras minúsculas, números e hífen.';
@@ -691,17 +725,24 @@ export class VistaConfig {
           erro.textContent = 'Informe o nome da área.';
           return;
         }
+        const caminhoExistente = String(inpPasta.value || '').trim();
+        if (origemPasta === 'pasta_existente' && !caminhoExistente) {
+          erro.hidden = false;
+          erro.textContent = 'Informe o caminho da pasta existente ou escolha "Criar pasta padrão do CorpPane".';
+          return;
+        }
         btCriar.disabled = true;
         try {
-          const corpo = { id, nome, cor: corNova };
-          if (inpPasta.value.trim()) {
-            corpo.origem = 'pasta_existente';
-            corpo.caminho = inpPasta.value.trim();
+          const corpo = { id, nome, cor: corNova, origem: origemPasta };
+          if (origemPasta === 'pasta_existente') {
+            corpo.caminho = caminhoExistente;
           }
           await api.criarArea(corpo);
           inpId.value = '';
           inpNome.value = '';
           inpPasta.value = '';
+          atualizarModoPasta('vazia');
+          prevPadrao.textContent = textoPrevPadrao();
           avisar(`Área "${nome}" criada.`);
           await this.carregarAreasAdmin();
           this.aoRecarregarAreas();

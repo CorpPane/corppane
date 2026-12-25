@@ -17,7 +17,7 @@ Já as sessões completas de agentes (`claude`, `opencode`, `codex`, `gemini`) r
 ## Pré-requisitos no Windows
 
 1. **Docker Desktop** instalado com backend **WSL2** ativo e em execução (`docker info` funcionando).
-2. **Workspaces locais** existentes (ex.: `E:\MeuWorkspace` e `C:\wt`).
+2. **Pasta de trabalho:** por padrão, o script cria automaticamente `%USERPROFILE%\corppane\areas\trabalho` (montada em `/workspaces/trabalho` e vinculada automaticamente à área `trabalho` ao conectar). Se preferir usar uma pasta que você já tem, passe `-PastasPermitidas @("C:\meus-projetos")`.
 3. **Código ou convite de pareamento** gerado na tela do portal (nós do motor).
 
 ## Passo 1 — Subir e parear o nó processador no PC
@@ -44,7 +44,9 @@ Ou usando a string de convite (`corppane-convite:...`):
 | `-UrlServidor` | `""` | Endereço `wss://` (ou `https://`, convertido para `wss://`) do servidor de nós |
 | `-CodigoPareamento` | `""` | Código de pareamento ou `corppane-convite:...` (omitir para apenas atualizar política/subir container já pareado) |
 | `-NomeNo` | `"pc-principal-win"` | Hostname/nome lógico do nó registrado no servidor |
-| `-PastasPermitidas` | `@("E:\MeuWorkspace", "C:\wt")` | Pastas Windows montadas em `/workspaces/<nome>` e liberadas na `politica.toml` |
+| `-PastasPermitidas` | *(cria `%USERPROFILE%\corppane\areas\trabalho`)* | Pastas Windows existentes montadas em `/workspaces/<nome>` e liberadas na `politica.toml` |
+| `-NomeAreaPadrao` | `"trabalho"` | Slug da pasta padrão criada automaticamente quando `-PastasPermitidas` é omitido |
+| `-CriarPastas` | desligado | Cria pastas informadas em `-PastasPermitidas` caso ainda não existam |
 | `-MaxSessoesAcordadas` | `24` | Teto gravado na `politica.toml` (`0` = sem teto fixo) |
 | `-MemoriaNoMb` | `32768` | Limite de memória do container (`--memory`) e `teto_memoria_no_mb` |
 | `-MemoriaSessaoMb` | `4096` | `teto_memoria_sessao_mb` na política |

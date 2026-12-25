@@ -26,11 +26,14 @@ O script confere arquitetura (`x86_64`/`aarch64`), `systemd`, `cgroup v2`, RAM/s
 
 ---
 
-## Passo 1 — Entrevista rápida de topologia (faça estas 6 perguntas juntas)
+## Passo 1 — Entrevista rápida de topologia (faça estas 7 perguntas juntas)
 
 Pergunte à pessoa antes de compilar ou subir qualquer serviço:
 
-1. **Onde o servidor principal (`servico`) vai rodar e quantos nós você quer conectar?**
+1. **Qual pasta de trabalho você quer usar no CorpPane (e nos nós)?**
+   - **A. Criar a pasta padrão do CorpPane (recomendado):** cria automaticamente `~/corppane/areas/trabalho` no Linux (ou `%USERPROFILE%\corppane\areas\trabalho` no Windows, ou `/srv/corppane/areas/trabalho` na VPS), grava `politica.toml` pronta e vincula automaticamente a área `trabalho` quando o nó conectar.
+   - **B. Usar uma pasta que você já tem:** informe o caminho existente (ex.: `~/meus-projetos` ou `C:\projetos`); o instalador (`--pasta` no Linux ou `-PastasPermitidas` no Windows) configura essa pasta em `politica.toml` e o portal (`Configurações › Áreas › Usar uma pasta que já tenho`) registra a área sem mover seus arquivos.
+2. **Onde o servidor principal (`servico`) vai rodar e quantos nós você quer conectar?**
    - **A. Local na própria máquina** (`localhost`, Linux / WSL2 / Docker).
    - **B. VPS Linux dedicada** (`x86_64` ou `ARM64`, Ubuntu/Debian com `systemd`).
    - **C. VPS leve 24/7 + PC desktop como núcleo pesado (recomendado):** servidor principal + rotinas 24/7 numa VPS econômica e um ou mais PCs Windows/Linux conectados como nós pareados para builds, testes e carga pesada (`[distribuicao] ligada = true`).
@@ -93,17 +96,20 @@ scripts/pilha-local.sh
 1. Provisione usuário dedicado no Linux (nunca rode agentes como `root`).
 2. Instale `servico` e `motor` em `/usr/local/bin` (ou `~/.local/bin`) e configure `servico.toml` ([`docs/servico.md`](docs/servico.md)).
 3. **Recomendado (zero erros 5xx ao atualizar/reiniciar):** habilite o socket `systemd` (`deploy/systemd/corppane-servico@.socket` + `40-soquete.conf` + `45-killmode-mixed.conf`), para que o systemd segure as conexões durante reinícios sem derrubar requisições nem rotinas.
-4. Instale e ative o serviço de usuário do `motor` (`scripts/instalar-servico.sh` e `sudo loginctl enable-linger <usuario>`).
-5. No portal, crie o primeiro convite em **Conexões › Nós** e pareie na VPS com `motor parear --convite -`.
+4. Instale e ative o serviço de usuário do `motor` com a pasta escolhida no Passo 1:
+   - **Pasta padrão do CorpPane (`~/corppane/areas/trabalho`):** `scripts/instalar-servico.sh` (cria a pasta e gera `~/.config/motor/politica.toml` automaticamente com permissão `0600`).
+   - **Pasta que já existe:** `scripts/instalar-servico.sh --pasta /caminho/da/sua/pasta`.
+   - Para manter o motor ativo após fechar a sessão SSH: `sudo loginctl enable-linger <usuario>`.
+5. No portal, crie o primeiro convite em **Conexões › Nós** e pareie na VPS com `motor parear --convite -`. Ao conectar pela primeira vez, o servidor vincula automaticamente o nó à área correspondente em `nos_areas`.
 
 ### Cenário C — VPS leve 24/7 + PC desktop como núcleo pesado (ou mais VPS Linux)
-1. **Para cada VPS/workstation Linux extra:** repita a instalação do `motor` (`docs/instalar.md`) usando sempre um convite novo (`corppane-convite:...`). O convite fixa `raiz_tls` no `pareamento.json` sem mexer em `SSL_CERT_FILE` global.
+1. **Para cada VPS/workstation Linux extra:** rode `scripts/instalar-servico.sh` (ou `--pasta <pasta-existente>`) e pareie com um convite novo (`corppane-convite:...`). O convite fixa `raiz_tls` no `pareamento.json` sem mexer em `SSL_CERT_FILE` global, e a pasta padrão é vinculada automaticamente à área ao conectar.
 2. **Para PC Windows como núcleo pesado (`docs/no-windows-processador.md`):**
-   - Suba o nó Linux no Docker Desktop + WSL2 com `deploy/no-windows/iniciar-no-processador.ps1` (ex.: `-NomeNo "pc-principal"`), declarando explicitamente as `pastas_permitidas`.
+   - Suba o nó Linux no Docker Desktop + WSL2 com `deploy/no-windows/iniciar-no-processador.ps1` (ex.: `-NomeNo "pc-principal"`). Sem `-PastasPermitidas`, o script cria automaticamente `%USERPROFILE%\corppane\areas\trabalho` (montada em `/workspaces/trabalho`, vinculada sozinha à área `trabalho`); para usar uma pasta existente, passe `-PastasPermitidas @("C:\sua-pasta")`.
    - Se o servidor estiver atrás de **Cloudflare Access**, configure Service Token (`CF-Access-Client-Id` / `CF-Access-Client-Secret`) + `x-orq-desktop-token`.
    - **Atenção a contas OAuth em múltiplos nós:** para provedores com refresh token rotativo (ex.: assinatura do Claude), conecte **independentemente em cada nó** (ou use `chave_api`). Nunca copie `.credentials.json` de um nó para outro.
 3. **Ativar distribuição de carga (`docs/distribuicao-entre-nos.md`):**
-   - Vincule os nós às áreas em **Conexões › Nós** (ou `PUT /api/v1/nos/{no}/areas/{area}`).
+   - Confira em **Conexões › Nós › Áreas** o vínculo automático criado (ou ajuste/adicione outras áreas).
    - Adicione em `servico.toml` e reinicie o `servico`:
      ```toml
      [distribuicao]
