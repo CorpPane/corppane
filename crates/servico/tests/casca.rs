@@ -3034,6 +3034,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
         "7560f7b6c176ebdf60f4f795c49c87d982e4bec3180b5764dc33982f88904c92",
     ),
     (
+        "ativos/css/lazy/n3a-celular.css",
+        "6e157d29a0af3f29959316cd43741f24ef280dde62c18ee03ac4c7ce8b0b4689",
+    ),
+    (
         "ativos/css/lazy/n3a-conversa-folha.css",
         "a0b3a6b89a171557bbfef948a1fbe576e7d66d413111578762f89d2cd1d0e350",
     ),
@@ -3342,6 +3346,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
         "d1fefe83860df7b30a67bf5e9c8930844b9846dbd3f00bf8490f16e2f890d84c",
     ),
     (
+        "ativos/js/lazy/n3a-celular.js",
+        "f89fa03372f9f8b8e4656a5a64da9efa4ae7295e9e08469b4855a037bd365a54",
+    ),
+    (
         "ativos/js/lazy/n3a-compositor.js",
         "034bfe74ea0838c01f63b23a19a0d4b46060fcfd60d6e9b3c337b0e66a26c969",
     ),
@@ -3431,7 +3439,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-topo-conversa.js",
-        "765539a8f8bac570172f3094fbd2025b5c0c6548f14a24026e4429be2a680a31",
+        "f940299b410e83cce2d925279c80c5b89d3dc07681e4759ca7a60f057b9602ba",
     ),
     (
         "ativos/js/lazy/n3b-agenda.js",

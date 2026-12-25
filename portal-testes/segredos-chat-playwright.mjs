@@ -184,7 +184,9 @@ try {
       conferir(await page.locator('.n3a-alerta-segredo:not([hidden])').count() === 0, 'compositor: alerta some ao limpar o segredo');
 
       // Botão cadeado abre diálogo "Segredo no cofre" e aba "Usar chave do cofre" cita <STRIPE_PROD>.
-      await page.locator('button[data-acao="inserir-segredo"]:visible').first().click();
+      // O cadeado é o do compositor da conversa (o mesmo do `ta`): o "Novo pedido" também tem um, e o
+      // primeiro visível na página dependia de qual módulo lazy terminava antes.
+      await page.locator('.compositor button[data-acao="inserir-segredo"]:visible').first().click();
       const dlg = page.locator('dialog[open].n3a-dlg-segredo');
       await dlg.waitFor({ timeout: 5000 });
       conferir(await dlg.locator('input[type="password"]').count() === 1, '/segredo: campo de valor nasce mascarado (type=password)');

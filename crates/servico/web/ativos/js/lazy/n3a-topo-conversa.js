@@ -12,6 +12,7 @@ import { atualizarDuvidaConversa } from './n3a-duvida-conversa.js';
 import {
   resolverIdentidadeConversa, criarBotaoCopiarId, criarSeloAgenteIdent, preencherSlot,
 } from './n3a-identidade-conversa.js';
+import { ligarCelular, atualizarCelular } from './n3a-celular.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -296,6 +297,8 @@ export function ligarTopoConversa(c) {
   if (antesDe && antesDe.parentNode && typeof antesDe.before === 'function') antesDe.before(duvida);
   c.n3aTopo = { bar, mobAcesso, identBar, idSlot, identSlot, duvida, assin: '', identAssin: '' };
   ligarVista(c, header);
+  // celular (<= 620 px): topo em 2 linhas com a gaveta "Detalhes", caixa baixa e âncora da rolagem
+  ligarCelular(c, header);
   const sairOrq = ouvir('orq-estado', () => {
     if (c.destruida) { sairOrq(); return; }
     atualizarDuvidaConversa(duvida, conversaIdDe(c));
@@ -371,6 +374,9 @@ export function atualizarTopoConversa(c) {
       definirEstadoAvatar(c.avatar, info.estado || 'livre', { animar: (info.estado || 'livre') !== 'fechada' });
     }
   }
+
+  // celular: o escudo do acesso total fica no botão da gaveta (o selo grande vai para dentro dela)
+  atualizarCelular(c, { acessoTotal: acessoClasse === 'sem_permissao', criarIcone: criarIconeAcessoTotal });
 
   const assin = JSON.stringify([
     ident, origem, pasta, nLigadas, nEsperando, c.modoEquipe, nArqs, acessoClasse, herdado, rebaixado,
