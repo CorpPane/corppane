@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes, createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { criarServidor } from './servidor-simulado/servidor.mjs';
+import { criarEstadoIncremental } from './servidor-simulado/orq-estado.mjs';
 import { conferirCorpo, cabecalhosObrigatorios } from './n3a-contrato.mjs';
 
 const AQUI = dirname(fileURLToPath(import.meta.url));
@@ -821,10 +822,11 @@ export function criarServidorN3a(opcoes = {}) {
     }
     return original(req, res);
   });
+  const estadoIncremental = criarEstadoIncremental();
   rota('GET', '/api/orq/estado', async (req, res) => {
     if (estado.caixaOrq) {
       const u = new URL(req.url, 'http://x');
-      return json(res, 200, {
+      const valor = {
         agora: Date.now(),
         area: u.searchParams.get('area') || 'trabalho',
         aba_carregada: u.searchParams.get('aba') || null,
@@ -839,7 +841,8 @@ export function criarServidorN3a(opcoes = {}) {
         entregas: [],
         conversas: [],
         colisoes_calculadas: false,
-      });
+      };
+      return sim.mundo.orqEstadoAntigo ? json(res, 200, valor) : estadoIncremental.responder(req, res, json, 'n3a', valor);
     }
     return original(req, res);
   });

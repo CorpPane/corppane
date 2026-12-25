@@ -327,7 +327,7 @@ export class VistaNos {
     if (!agente) return;
     bt.disabled = true;
     try {
-      const dados = resultadoDe((await api.sondar(no.no, agente)).dados);
+      const dados = resultadoDe((await api.sondar(no.no, agente, true)).dados); // clique: resposta de agora, não a guardada
       const tipos = Array.isArray(dados.tipos_credencial) ? dados.tipos_credencial.join(', ') : '';
       const modos = Array.isArray(dados.modos_conhecidos) ? dados.modos_conhecidos.map((m) => txt(m.id)).join(', ') : '';
       this.resultados.set(no.no, h('div.nota', { role: 'status' },

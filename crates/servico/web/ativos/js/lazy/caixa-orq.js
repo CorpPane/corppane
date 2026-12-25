@@ -12,7 +12,7 @@ import {
   consultarDisponibilidadeMuse, criarAgenteMuse, deveSugerirAgenteMuse, renderBannerSugestaoMuse,
   sugestaoMuseDispensada, temAgenteMuse, textoMencionaMuse,
 } from './muse-sugestao.js';
-import { chamar, Intencao, ErroApi, mensagemAmigavel, resultadoDe, enc } from '../api.js';
+import { api, chamar, Intencao, ErroApi, mensagemAmigavel, resultadoDe, enc } from '../api.js';
 import { avisar } from '../dialogos.js';
 import { txt, ROTULO_CONEXAO, bytesUtf8, LIMITE_TEXTO } from '../util.js';
 import { normalizarBusca } from '../vistas.js';
@@ -1193,8 +1193,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     const ger = estado.geracaoArea;
     const area = estado.areaAtiva;
     try {
-      const qs = area ? `?aba=caixa&area=${enc(area)}` : '?aba=caixa';
-      const { dados } = await chamar(`/api/orq/estado${qs}`, { sinal: sinalAreaAtual() });
+      const { dados } = await api.orqEstado(area, 'caixa', '', sinalAreaAtual());
       if (!aindaValido(ger, area)) return;
       st.orqEstado = dados;
       estado.orqEstado = dados;
@@ -1234,10 +1233,9 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     const sinal = sinalAreaAtual();
     const seguro = (url) => chamar(url, { sinal }).then((r) => r.dados, () => null);
     try {
-      const qs = area ? `?aba=caixa&area=${enc(area)}` : '?aba=caixa';
       const [eq, est, desk, cnts] = await Promise.all([
         seguro('/api/orq/equipe'),
-        seguro(`/api/orq/estado${qs}`),
+        api.orqEstado(area, 'caixa', '', sinal).then((r) => r.dados, () => null),
         seguro('/api/orq/desktop/resumo'),
         seguro('/api/v1/config/agentes/contas'),
       ]);

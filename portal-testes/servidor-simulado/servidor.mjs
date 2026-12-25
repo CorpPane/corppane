@@ -15,6 +15,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { Mundo, anuncioPadrao } from './mundo.mjs';
 import { criarLojaIdeias } from './ideias-catalogo.mjs';
+import { criarEstadoIncremental } from './orq-estado.mjs';
 
 /** O mesmo arquivo que `CAMINHO_SERVICE_WORKER` em crates/servico/src/web.rs. */
 const CAMINHO_SERVICE_WORKER = 'js/lazy/n3a-sw.js';
@@ -929,6 +930,7 @@ export function criarServidor(opcoes = {}) {
   });
 
   // Rotas /api/orq/* simuladas (N2 Lote 2 + Onda 1 Backend)
+  const estadoIncremental = criarEstadoIncremental();
   rota('GET', '/api/orq/estado', async (req, res, eu) => {
     const u = new URL(req.url, 'http://x');
     const area = u.searchParams.get('area') || areaAtivaDe(eu);
@@ -939,7 +941,7 @@ export function criarServidor(opcoes = {}) {
     const duvidas = (d.duvidas || []).filter((x) => x.estado === undefined || x.estado === 'aberta');
     const conversas = Array.isArray(d.conversas) ? d.conversas : [];
     const conferir = conversas.filter((c) => c && c.conferir === true).length;
-    json(res, 200, {
+    const valor = {
       agora: Date.now(),
       area,
       aba_carregada: u.searchParams.get('aba') || null,
@@ -960,7 +962,10 @@ export function criarServidor(opcoes = {}) {
       entregas,
       conversas,
       colisoes_calculadas: false,
-    });
+    };
+    // `mundo.orqEstadoAntigo`: servidor de antes da #2257, que devolve sempre o estado inteiro, sem `versao`
+    if (mundo.orqEstadoAntigo) return json(res, 200, valor);
+    estadoIncremental.responder(req, res, json, eu.pessoa, valor, { 'X-Versao-Ativos': versao });
   });
   rota('POST', '/api/orq/conversas/conferir-todas', (req, res, eu, _, corpo) => {
     const ids = Array.isArray(corpo && corpo.ids) ? corpo.ids.map(Number).filter((n) => Number.isInteger(n) && n > 0) : [];

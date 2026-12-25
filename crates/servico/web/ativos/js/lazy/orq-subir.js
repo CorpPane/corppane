@@ -235,10 +235,11 @@ export class VistaSubir {
     const ger = estado.geracaoArea;
     try {
       // Antes do 2º clique valer, relê a entrega: se o agente redeclarou com outro commit, aborta.
-      // Releitura que falha também aborta: nunca compara com o estado antigo.
+      // Releitura que falha também aborta: nunca compara com o estado antigo. Vem inteira do servidor,
+      // não remontada do que a tela já tinha.
       let novo;
       try {
-        ({ dados: novo } = await api.orqEstado(area, 'subir', '', sinalAreaAtual()));
+        ({ dados: novo } = await api.orqEstado(area, 'subir', '', sinalAreaAtual(), true));
       } catch (e) {
         if (e && e.name === 'AbortError') return;
         if (aindaValido(ger, area)) avisar(`Não deu pra conferir o commit agora (${mensagemAmigavel(e)}). Nada foi aprovado; tente de novo.`, true);

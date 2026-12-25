@@ -7,13 +7,9 @@ let aoNaoAutenticado = () => {};
 let aoErrApi = null;
 let aoVersao;
 export let versaoAtivos = '';
-// Cache em memória de ETag somente para GET /api/orq/estado (limpo ao deslogar ou em 401).
-const cacheEtagEstado = new Map();
-const MAX_CACHE_ETAG_ESTADO = 16;
 
 export function definirToken(t) {
   tokenEmMemoria = t ? String(t) : null;
-  if (!tokenEmMemoria) cacheEtagEstado.clear();
 }
 export function temToken() {
   return tokenEmMemoria !== null;
@@ -155,13 +151,10 @@ async function chamarEscrita(caminho, opcoes) {
 async function chamarUmaVez(caminho, opcoes) {
   const { metodo = 'GET', corpo, chave, sinal } = opcoes;
   const metodoNorm = String(metodo || 'GET').toUpperCase();
-  const cab = cabecalhosAuth({ Accept: 'application/json' });
+  const cab = cabecalhosAuth({ Accept: 'application/json', ...opcoes.cab });
   if (metodoNorm !== 'GET' && metodoNorm !== 'HEAD') cab['X-Nucleo-Acao'] = '1';
   if (corpo !== undefined) cab['Content-Type'] = 'application/json';
   if (chave) cab['Idempotency-Key'] = chave;
-  const usaEtagEstado = metodoNorm === 'GET' && typeof caminho === 'string' && caminho.startsWith('/api/orq/estado');
-  const emCache = usaEtagEstado ? cacheEtagEstado.get(caminho) : null;
-  if (emCache && emCache.etag) cab['If-None-Match'] = emCache.etag;
   let resp;
   try {
     resp = await fetch(caminho, {
@@ -178,9 +171,7 @@ async function chamarUmaVez(caminho, opcoes) {
   }
   const va = resp.headers.get('x-versao-ativos');
   if (va && (versaoAtivos = va)) aoVersao?.(va);
-  if (resp.status === 304 && emCache) {
-    return { status: 200, dados: emCache.dados };
-  }
+  if (resp.status === 304) return { status: 304 };
   let dados = null;
   const tipo = resp.headers.get('content-type') || '';
   if (tipo.includes('application/json')) {
@@ -191,7 +182,6 @@ async function chamarUmaVez(caminho, opcoes) {
     }
   }
   if (resp.status === 401) {
-    cacheEtagEstado.clear();
     const e = new ErroApi(401, dados && dados.erro);
     if (!/\/sessao-web\/(entrar|atual|dois-passos\/verificar)$/.test(caminho)) aoNaoAutenticado(e);
     throw e;
@@ -203,17 +193,7 @@ async function chamarUmaVez(caminho, opcoes) {
     if (aoErrApi) { try { aoErrApi({ caminho, metodo: metodoNorm, status: resp.status, erro: e }); } catch {} }
     throw e;
   }
-  if (usaEtagEstado && dados && typeof dados === 'object') {
-    const et = resp.headers.get('etag');
-    if (et) {
-      if (cacheEtagEstado.size >= MAX_CACHE_ETAG_ESTADO && !cacheEtagEstado.has(caminho)) {
-        const primeiro = cacheEtagEstado.keys().next().value;
-        if (primeiro !== undefined) cacheEtagEstado.delete(primeiro);
-      }
-      cacheEtagEstado.set(caminho, { etag: et, dados });
-    }
-  }
-  return { status: resp.status, dados: dados || {} };
+  return { status: resp.status, dados: dados || {}, etag: resp.headers.get('etag') };
 }
 
 export class Intencao {
@@ -268,6 +248,15 @@ function qs(obj) {
   return s ? `?${s}` : '';
 }
 
+// Estado incremental (lazy/orq-delta.js). A 1ª leitura sai junto com o módulo, sem esperar por ele;
+// se ele não carregar, cada leitura traz o estado inteiro.
+let orqD;
+async function lerOrq(url, sinal, inteiro) {
+  if (orqD) return orqD.lerEstado(url, sinal, inteiro);
+  const [r, m] = await Promise.all([chamar(url, { sinal }), import('./lazy/orq-delta.js').catch(() => null)]);
+  return (orqD = m) ? m.guardarPrimeira(url, r) : r;
+}
+
 const arqUrl = (area, rota, q) => `/api/v1/areas/${enc(area)}/arquivos/${rota}${q ? qs(q) : ''}`;
 
 export const api = {
@@ -285,7 +274,7 @@ export const api = {
   // Nós, sessões & permissões (/api/v1/*)
   nos: (sinal) => chamar('/api/v1/nos', { sinal }),
   noEstado: (no, sinal) => chamar(`/api/v1/nos/${enc(no)}/estado`, { sinal }),
-  sondar: (no, agente) => chamar(`/api/v1/nos/${enc(no)}/sondar`, { metodo: 'POST', corpo: { agente }, chave: novaChave() }),
+  sondar: (no, agente, forcar) => chamar(`/api/v1/nos/${enc(no)}/sondar${forcar ? '?forcar=1' : ''}`, { metodo: 'POST', corpo: { agente }, chave: novaChave() }),
   autorizados: (no, autorizados) => chamar(`/api/v1/nos/${enc(no)}/autorizados`, { metodo: 'PUT', corpo: { autorizados }, chave: novaChave() }),
   revogar: (no) => chamar(`/api/v1/nos/${enc(no)}/revogar`, { metodo: 'POST', corpo: {}, chave: novaChave() }),
   gerarPareamento: (sinal) => chamar('/api/v1/nos/pareamento', { metodo: 'POST', corpo: {}, chave: novaChave(), sinal }),
@@ -332,7 +321,7 @@ export const api = {
   appsFixados: (fixados) => chamar('/api/v1/apps/fixados', { metodo: 'PUT', corpo: { fixados }, chave: novaChave() }),
 
   // Orquestração (/api/orq/*)
-  orqEstado: (area, aba = '', busca = '', sinal) => chamar(`/api/orq/estado${qs({ area, aba, busca })}`, { sinal }),
+  orqEstado: (area, aba, busca, sinal, inteiro) => lerOrq(`/api/orq/estado${qs({ area, aba, busca })}`, sinal, inteiro),
   orqDefinirArea: (area, sinal) => chamar('/api/orq/area', { metodo: 'POST', corpo: { area }, sinal }),
   orqCriarItem: (corpo) => chamar('/api/orq/itens', { metodo: 'POST', corpo, chave: novaChave() }),
   orqResponderDuvida: (id, corpo) => chamar(`/api/orq/duvidas/${enc(id)}/responder`, { metodo: 'POST', corpo, chave: novaChave() }),
