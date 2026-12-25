@@ -744,8 +744,9 @@ describe('contrato.schema.json (v1 rev 4) · alinhamento de literais', () => {
     const fontes = readFileSync(join(RAIZ, 'portal-testes', 'servidor-simulado', 'mundo.mjs'), 'utf8') + readFileSync(join(RAIZ, 'portal-testes', 'servidor-simulado', 'servidor.mjs'), 'utf8');
     const publicados = new Set([...fontes.matchAll(/publicar\((?:s|sl|null), '([^']+)'/g)].map((m) => m[1]));
     // eventos da camada HTTP do Caderno 2 (C-21: conexão de nó e pareamento) e o
-    // desconhecido proposital dos testes (S-36) ficam fora do contrato de fio
-    const extrasHttp = new Set(['no.conexao', 'pareamento.aguardando_confirmacao', 'pareamento.confirmado', 'pareamento.recusado', 'evento.do.futuro', 'arquivo.alterado']);
+    // desconhecido proposital dos testes (S-36) ficam fora do contrato de fio; sessao.situacao
+    // está no api-v1.schema.json (x-eventos do /fluxo)
+    const extrasHttp = new Set(['no.conexao', 'pareamento.aguardando_confirmacao', 'pareamento.confirmado', 'pareamento.recusado', 'evento.do.futuro', 'arquivo.alterado', 'sessao.situacao']);
     for (const n of publicados) assert.ok(eventosContrato.includes(n) || extrasHttp.has(n), `evento fora do contrato: ${n}`);
   });
 

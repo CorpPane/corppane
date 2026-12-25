@@ -1,0 +1,23 @@
+/* "Limpar chats antigos": botão nos cabeçalhos (n3a-porti.js) e prévia em grupos no diálogo (orq-conversas.js). */
+@media (max-width: 480px) {
+  /* em Conversas ele empurraria "Nova conversa" para outra linha: no celular a ação fica só em Por ti */
+  #vista-conversas [data-acao="limpar-chats"] { display: none; }
+  /* em Por ti o rótulo quebra em duas linhas quando o "Atualizar" ganha o número: o cabeçalho não muda de altura */
+  #vista-porti [data-acao="limpar-chats"] { flex: 99 1 100px; max-width: max-content; white-space: normal; line-height: 1.2; }
+}
+/* só o miolo rola: o título e o "Concluir" ficam à vista com a lista aberta ou na tela baixa */
+dialog.limpeza-dlg[open], .limpeza-dlg > .dlg { display: flex; flex-direction: column; min-height: 0; }
+.limpeza { display: grid; gap: 10px; min-width: 0; overflow-y: auto; }
+.limpeza p { margin: 0; }
+.limpeza-grupo { display: grid; gap: 4px; min-width: 0; padding: 8px 12px; border: 1px solid var(--linha); border-radius: var(--raio-1); background: var(--campo); }
+.limpeza-grupo:has(.limpeza-op input:checked) { border-color: var(--marca-linha); }
+.limpeza-op { display: flex; align-items: center; gap: 10px; min-height: 40px; min-width: 0; cursor: pointer; }
+.limpeza-op input { flex: none; width: 18px; height: 18px; min-height: 0; margin: 0; accent-color: var(--marca); }
+.limpeza-tit { flex: 1 1 auto; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.limpeza-qtd { flex: none; font-weight: 600; font-variant-numeric: tabular-nums; }
+.limpeza-lista > summary { display: flex; align-items: center; min-height: 40px; color: var(--texto-2); font-size: var(--t-apoio); cursor: pointer; }
+.limpeza-lista ul { display: grid; gap: 6px; margin: 0; padding: 0; max-height: 200px; overflow-y: auto; list-style: none; }
+.limpeza-lista li { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; min-width: 0; font-size: var(--t-apoio); }
+.limpeza-chat { min-width: 0; overflow-wrap: anywhere; }
+.limpeza-lista .num { flex: none; }
+.limpeza-lista ul + .apoio { margin-top: 6px; }

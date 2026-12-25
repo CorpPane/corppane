@@ -3058,6 +3058,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
         "a7831d8acefb1cc547eec5ec6959e00aa75fa257429ecd6c3156b3b6ea7015a3",
     ),
     (
+        "ativos/css/lazy/n3a-porti.css",
+        "0a2b35dd46d09d1360f0e56d1d4689d733413da71171fc5042b5f142c1fc328e",
+    ),
+    (
         "ativos/css/lazy/n3a-topo.css",
         "c0767d74a4dad5b7f1cad14c5c64d8fa08b1907645688bcf6b26edeb8740ed8c",
     ),
@@ -3431,7 +3435,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "be41872275ddbd9e6f8bc84c0fb7f3712905bab5079b54251f54573364e77501",
+        "7a2264cc2a43c0a859bc71a8b26ed077572df35c3a87aa1510b7fb9559df911f",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
@@ -3580,6 +3584,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     (
         "ativos/js/lazy/orq-conhecimento.js",
         "f7a077d7104369658112984d11f919107d01e4f275d8aabb4a25b8df46eaa65e",
+    ),
+    (
+        "ativos/js/lazy/orq-conversas.js",
+        "8d3a1cce9ba22176b4fbc7dad8c1961253044b7f04e87ce060c90fabdcc775ed",
     ),
     (
         "ativos/js/lazy/orq-delta.js",
