@@ -5572,18 +5572,10 @@ impl ExecutorCdpVps {
                 email,
                 site_id,
                 slug,
-            } => {
-                let h = sha256_hex(&email.trim().to_ascii_lowercase());
-                let slug_limpo: String = slug
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                    .take(32)
-                    .collect();
-                (
-                    format!("site_{}_{}_{}", &h[..12], site_id, slug_limpo),
-                    TipoPerfil::PersistenteSite,
-                )
-            }
+            } => (
+                perfil_daemon_do_site(email, *site_id, slug),
+                TipoPerfil::PersistenteSite,
+            ),
         }
     }
 
@@ -5612,6 +5604,20 @@ impl ExecutorCdpVps {
             "Nenhuma aba aberta neste perfil de navegador.",
         ))
     }
+}
+
+/// Perfil do daemon de um navegador de site (`navegadores_site`): o mesmo para o `orq_computador`
+/// ([`ExecutorCdpVps`]) e para a tela do Navegador interno com o perfil `site:<slug>`
+/// (`navegador.rs`). É ele que guarda os logins do site: a pessoa entra pela tela e o agente
+/// segue no mesmo perfil.
+pub fn perfil_daemon_do_site(email: &str, site_id: i64, slug: &str) -> String {
+    let h = sha256_hex(&email.trim().to_ascii_lowercase());
+    let slug_limpo: String = slug
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(32)
+        .collect();
+    format!("site_{}_{}_{}", &h[..12], site_id, slug_limpo)
 }
 
 impl PortaExecutorNavegador for ExecutorCdpVps {
