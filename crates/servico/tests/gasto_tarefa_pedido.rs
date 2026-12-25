@@ -145,7 +145,7 @@ async fn subir_ambiente() -> Res<AmbienteGasto> {
     let pasta_rest = pasta_n2.join("areas").join("restrita");
     std::fs::create_dir_all(&pasta_rest)?;
 
-    let cfg_srv = Config {
+    let mut cfg_srv = Config {
         pasta_dados: pasta_srv.clone(),
         endereco_nos: "127.0.0.1:0".parse::<SocketAddr>()?,
         nome_publico: "localhost".to_owned(),
@@ -201,6 +201,9 @@ async fn subir_ambiente() -> Res<AmbienteGasto> {
         permitir_token_pessoa_teste: true,
         cadernos: Default::default(),
     };
+    // Hermético (igual a `i2_comum`): desliga o coletor de rede para não ler `/proc` do host
+    // nem gravar `rede_marcos_interface` em `nucleo.db` no meio do teste de cache por `data_version`.
+    cfg_srv.cadernos.c11_rede.coletor = false;
 
     let srv = Srv::novo(cfg_srv)?;
 
