@@ -42,6 +42,7 @@ pub mod agentes_cotas_ativas;
 pub(crate) mod agentes_importar_cli;
 pub mod agentes_limites;
 pub mod agentes_ping;
+pub mod agentes_redefinicao;
 pub mod agentes_repasse;
 pub mod agentes_rotas;
 pub mod agentes_rotas_extra;

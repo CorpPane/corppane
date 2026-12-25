@@ -136,6 +136,10 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/config/agentes/contas/{conta_id}/conferir"),
     (
         "POST",
+        "/api/v1/config/agentes/contas/{conta_id}/redefinicao-limite",
+    ),
+    (
+        "POST",
         "/api/v1/config/agentes/contas/{conta_id}/verificacao",
     ),
     (
@@ -1018,6 +1022,10 @@ pub fn rotas() -> Router<Arc<Srv>> {
         .route(
             "/api/v1/config/agentes/contas/{conta_id}/conferir",
             post(crate::agentes_rotas::conferir_conta),
+        )
+        .route(
+            "/api/v1/config/agentes/contas/{conta_id}/redefinicao-limite",
+            post(crate::agentes_redefinicao::acionar_redefinicao_limite),
         )
         .route(
             "/api/v1/config/agentes/contas/{conta_id}/verificacao",

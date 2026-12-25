@@ -38,6 +38,10 @@
       "dono": "agentes_limites"
     },
     {
+      "op": "POST /api/v1/config/agentes/contas/{conta_id}/redefinicao-limite",
+      "dono": "agentes_redefinicao"
+    },
+    {
       "op": "GET /api/v1/config/agentes/contas",
       "dono": "agentes_rotas"
     },

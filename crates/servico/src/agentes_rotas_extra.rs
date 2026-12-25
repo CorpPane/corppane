@@ -2625,6 +2625,8 @@ pub async fn definir_fila(
             "retornar_a_primaria",
             "esperar_no_limite",
             "estrategia",
+            "redefinicao_modo",
+            "redefinicao_chrome_sessao",
             "aviso_troca_versao",
             "aviso_troca",
             "itens",
@@ -2661,6 +2663,31 @@ pub async fn definir_fila(
             let est = crate::agentes_limites::EstrategiaFila::parse(s)
                 .ok_or_else(|| erro_campo_invalido("/estrategia"))?;
             Some(est)
+        }
+    };
+    let redef_modo_req: Option<crate::agentes_redefinicao::ModoRedefinicao> =
+        match d.get("redefinicao_modo") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| erro_campo_invalido("/redefinicao_modo"))?;
+                let m = crate::agentes_redefinicao::ModoRedefinicao::parse(s)
+                    .ok_or_else(|| erro_campo_invalido("/redefinicao_modo"))?;
+                Some(m)
+            }
+        };
+    let redef_sessao_req: Option<String> = match d.get("redefinicao_chrome_sessao") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .map(str::trim)
+                .ok_or_else(|| erro_campo_invalido("/redefinicao_chrome_sessao"))?;
+            if s.len() > 64 || s.bytes().any(|b| b < 0x20 || b == 0x7F) {
+                return Err(erro_campo_invalido("/redefinicao_chrome_sessao"));
+            }
+            Some(s.to_owned())
         }
     };
     let Some(itens_arr) = d.get("itens").and_then(Value::as_array) else {
@@ -2733,8 +2760,10 @@ pub async fn definir_fila(
         .await
         .map_err(|e| ErroApi::interno(&e.to_string()))?;
 
-    let cfg_atual: Option<(String, Option<i64>, String, String)> = sqlx::query_as(
-        "SELECT aviso_troca_versao, aviso_troca_aceito_em, estrategia, etag \
+    type FilaAtualRow = (String, Option<i64>, String, String, String, String);
+    let cfg_atual: Option<FilaAtualRow> = sqlx::query_as(
+        "SELECT aviso_troca_versao, aviso_troca_aceito_em, estrategia, etag, \
+                redefinicao_modo, redefinicao_chrome_sessao \
            FROM agentes_fila_config WHERE pessoa = ?1",
     )
     .bind(&ctx.pessoa)
@@ -2742,7 +2771,7 @@ pub async fn definir_fila(
     .await
     .map_err(|e| ErroApi::interno(&e.to_string()))?;
 
-    let etag_esperado: Option<String> = if let Some((_, _, _, ref etag_atual)) = cfg_atual {
+    let etag_esperado: Option<String> = if let Some((_, _, _, ref etag_atual, _, _)) = cfg_atual {
         let Some(ref et_cli) = etag_req else {
             let _ = tx.rollback().await;
             return Err(ErroApi::novo(
@@ -2768,14 +2797,24 @@ pub async fn definir_fila(
 
     let estrategia_ef: String = estrategia_req
         .map(|e| e.as_str().to_owned())
-        .or_else(|| cfg_atual.as_ref().map(|(_, _, est, _)| est.clone()))
+        .or_else(|| cfg_atual.as_ref().map(|(_, _, est, _, _, _)| est.clone()))
         .unwrap_or_else(|| crate::agentes_limites::ESTRATEGIA_FILA_PADRAO.to_owned());
+
+    let redef_modo_ef: String = redef_modo_req
+        .map(|m| m.as_str().to_owned())
+        .or_else(|| cfg_atual.as_ref().map(|(_, _, _, _, rm, _)| rm.clone()))
+        .filter(|s| crate::agentes_redefinicao::ModoRedefinicao::parse(s).is_some())
+        .unwrap_or_else(|| crate::agentes_redefinicao::REDEFINICAO_MODO_PADRAO.to_owned());
+
+    let redef_sessao_ef: String = redef_sessao_req
+        .or_else(|| cfg_atual.as_ref().map(|(_, _, _, _, _, rs)| rs.clone()))
+        .unwrap_or_default();
 
     // A9 (revisão R1) / C10-24.2: campo normativo primário `aviso_troca_versao` (compat transitória com `aviso_troca`).
     let (aviso_ver, aviso_em) = if troca_auto {
         let ja_aceito = cfg_atual
             .as_ref()
-            .is_some_and(|(v, em, _, _)| v == AVISO_TROCA_AUTO_VERSAO && em.is_some());
+            .is_some_and(|(v, em, _, _, _, _)| v == AVISO_TROCA_AUTO_VERSAO && em.is_some());
         if let Some(ver_plana) = d.get("aviso_troca_versao").and_then(Value::as_str) {
             if ver_plana != AVISO_TROCA_AUTO_VERSAO {
                 let _ = tx.rollback().await;
@@ -2803,7 +2842,7 @@ pub async fn definir_fila(
         } else if ja_aceito {
             (
                 AVISO_TROCA_AUTO_VERSAO.to_owned(),
-                cfg_atual.as_ref().and_then(|(_, em, _, _)| *em),
+                cfg_atual.as_ref().and_then(|(_, em, _, _, _, _)| *em),
             )
         } else {
             let _ = tx.rollback().await;
@@ -2814,7 +2853,7 @@ pub async fn definir_fila(
                 false,
             ));
         }
-    } else if let Some((v, em, _, _)) = cfg_atual {
+    } else if let Some((v, em, _, _, _, _)) = cfg_atual {
         (v, em)
     } else {
         (String::new(), None)
@@ -2865,14 +2904,17 @@ pub async fn definir_fila(
         let upd = sqlx::query(
             "UPDATE agentes_fila_config \
                 SET troca_automatica = ?1, retornar_a_primaria = ?2, esperar_no_limite = ?3, \
-                    estrategia = ?4, aviso_troca_versao = ?5, aviso_troca_aceito_em = ?6, \
-                    etag = ?7, atualizado_em = ?8 \
-              WHERE pessoa = ?9 AND etag = ?10",
+                    estrategia = ?4, redefinicao_modo = ?5, redefinicao_chrome_sessao = ?6, \
+                    aviso_troca_versao = ?7, aviso_troca_aceito_em = ?8, \
+                    etag = ?9, atualizado_em = ?10 \
+              WHERE pessoa = ?11 AND etag = ?12",
         )
         .bind(if troca_auto { 1i64 } else { 0i64 })
         .bind(if retornar { 1i64 } else { 0i64 })
         .bind(if esperar { 1i64 } else { 0i64 })
         .bind(&estrategia_ef)
+        .bind(&redef_modo_ef)
+        .bind(&redef_sessao_ef)
         .bind(&aviso_ver)
         .bind(aviso_em)
         .bind(&novo_et)
@@ -2895,14 +2937,17 @@ pub async fn definir_fila(
         let ins = sqlx::query(
             "INSERT INTO agentes_fila_config \
              (pessoa, troca_automatica, retornar_a_primaria, esperar_no_limite, estrategia, \
+              redefinicao_modo, redefinicao_chrome_sessao, \
               aviso_troca_versao, aviso_troca_aceito_em, etag, atualizado_em) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )
         .bind(&ctx.pessoa)
         .bind(if troca_auto { 1i64 } else { 0i64 })
         .bind(if retornar { 1i64 } else { 0i64 })
         .bind(if esperar { 1i64 } else { 0i64 })
         .bind(&estrategia_ef)
+        .bind(&redef_modo_ef)
+        .bind(&redef_sessao_ef)
         .bind(&aviso_ver)
         .bind(aviso_em)
         .bind(&novo_et)
@@ -2961,7 +3006,7 @@ pub async fn definir_fila(
         "ok",
         "",
         &format!(
-            "troca_auto={troca_auto} estrategia={estrategia_ef} itens={}",
+            "troca_auto={troca_auto} estrategia={estrategia_ef} redef={redef_modo_ef} itens={}",
             itens_norm.len()
         ),
     )

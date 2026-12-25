@@ -1041,7 +1041,23 @@ pub const SQL_NUCLEO_AGENDA_FREIO: &str = include_str!(concat!(
     arquivo_migracao_agenda_freio_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_AGENDA_FREIO_NUCLEO;
+// Política e estado de redefinição de limite (banked limit reset) por pessoa e conta (#105307).
+macro_rules! arquivo_migracao_redefinicao_limite_nucleo {
+    () => {
+        "122-agentes-redefinicao-limite.sql"
+    };
+}
+/// Versão (`user_version`) das colunas de redefinição em `agentes_fila_config` e da tabela
+/// `agentes_redefinicoes_limite` em `nucleo.db`.
+pub const VERSAO_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO: u32 = 122;
+pub const NOME_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO: &str =
+    arquivo_migracao_redefinicao_limite_nucleo!();
+pub const SQL_NUCLEO_REDEFINICAO_LIMITE: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_redefinicao_limite_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -1107,6 +1123,7 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_S24_SEM_LIMITE_NUCLEO,
     NOME_MIGRACAO_SERVIDORES_CF_ACCESS_NUCLEO,
     NOME_MIGRACAO_AGENDA_FREIO_NUCLEO,
+    NOME_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO,
     NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS,
     NOME_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS,
 ];
@@ -1410,6 +1427,11 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_AGENDA_FREIO_NUCLEO,
         nome: NOME_MIGRACAO_AGENDA_FREIO_NUCLEO,
         sql: SQL_NUCLEO_AGENDA_FREIO,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO,
+        nome: NOME_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO,
+        sql: SQL_NUCLEO_REDEFINICAO_LIMITE,
     },
 ];
 
@@ -1840,6 +1862,12 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         nome: "agenda_itens",
         trecho: Some("'freio'"),
     },
+    // Política e estado de redefinição de limite (banked limit reset, 122).
+    sentinela(
+        VERSAO_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO,
+        "table",
+        "agentes_redefinicoes_limite",
+    ),
 ];
 
 /// Uma sentinela por migração de [`MIGRACOES_EVENTOS`], na mesma ordem.
@@ -2626,6 +2654,12 @@ pub const INVENTARIO_TABELAS: &[RegistroTabela] = &[
         destino: DestinoBanco::Nucleo,
         origem_ts: false,
         observacao: "restrições por modelo individual credito_aparte/limitado_modelo (C6 v1.5 §6.1.C, v50)",
+    },
+    RegistroTabela {
+        nome: "agentes_redefinicoes_limite",
+        destino: DestinoBanco::Nucleo,
+        origem_ts: false,
+        observacao: "estado e histórico de redefinição gratuita de limite (banked reset) por conta (v119)",
     },
     // eventos.db (2 migradas do TS + 7 novas)
     RegistroTabela {
