@@ -5036,7 +5036,7 @@ async fn failover_fable_limitado_modelo_sem_reserva_troca_e_retoma() {
             let definiu = log.iter().any(|c| {
                 c["nome"] == "sessao.definir"
                     && c["dados"]["sessao"] == "s-fable-1"
-                    && c["dados"]["modelo"] == "claude-sonnet-4-6"
+                    && c["dados"]["modelo"] == "sonnet"
             });
             let soltou = log
                 .iter()
@@ -5462,7 +5462,7 @@ async fn failover_fable_limitado_modelo_sem_conta_livre_no_modelo_faz_fallback_p
             let definiu = log.iter().any(|c| {
                 c["nome"] == "sessao.definir"
                     && c["dados"]["sessao"] == "s-fable-p2c"
-                    && c["dados"]["modelo"] == "claude-sonnet-4-6"
+                    && c["dados"]["modelo"] == "sonnet"
             });
             let soltou = log
                 .iter()
@@ -5482,7 +5482,7 @@ async fn failover_fable_limitado_modelo_sem_conta_livre_no_modelo_faz_fallback_p
     }
     assert!(
         achou_p2c,
-        "Passo 2c deve trocar para conta livre com modelo fallback claude-sonnet-4-6 e retomar turno: {:?}",
+        "Passo 2c deve trocar para conta livre com modelo fallback sonnet e retomar turno: {:?}",
         *comandos_no.lock().unwrap()
     );
 }

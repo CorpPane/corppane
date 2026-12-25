@@ -293,3 +293,162 @@ async fn texto_para_script_sem_conta_e_teto_de_custo() {
     assert_eq!(r.status, 422, "{}", String::from_utf8_lossy(&r.corpo));
     assert_eq!(r.codigo(), "texto.teto_custo");
 }
+
+struct MotorFailover {
+    falha_em: std::collections::HashSet<String>,
+    chamadas: Arc<Mutex<Vec<String>>>,
+}
+
+impl MotorRevisor for MotorFailover {
+    fn descrever(&self, agente: &str, conta: &str) -> Option<DescricaoConta> {
+        (agente == "claude").then(|| DescricaoConta {
+            rotulo: format!("Conta {conta}"),
+            provedor: "Anthropic".to_owned(),
+            modelo: "claude-opus-5-5".to_owned(),
+            local: false,
+        })
+    }
+
+    fn motivo_indisponivel(&self, _agente: &str, _conta: &str) -> Option<&'static str> {
+        Some("revisor_sem_modo_seguro")
+    }
+
+    fn revisar(&self, p: PedidoMotorRevisor) -> FuturoMotorRevisor {
+        self.chamadas.lock().unwrap().push(p.conta.clone());
+        let falhar = self.falha_em.contains(&p.conta);
+        let conta = p.conta;
+        Box::pin(async move {
+            if falhar {
+                Err(FalhaMotorRevisor::Indisponivel)
+            } else {
+                Ok(RespostaMotorRevisor {
+                    texto: format!("ok:{conta}"),
+                    tokens_entrada: 10,
+                    tokens_saida: 2,
+                })
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn texto_para_script_pula_conta_limitada_e_faz_failover_entre_contas() {
+    let amb = subir().await;
+    contas(&amb).await;
+    let agora = util::agora_unix();
+    let pool = amb.nucleo.pool_nucleo();
+
+    // Segunda conta Claude pessoal da ana (`ct_ana_texto` < `ct_ana_texto_2` na ordenação por id).
+    let conta2 = "ct_ana_texto_2";
+    let hash2 = util::sha256_hex(format!("teste.conta\0{conta2}").as_bytes());
+    sqlx::query(
+        "INSERT INTO agentes_contas \
+         (conta_id, escopo_conta, dono_pessoa, provedor, tipo, apelido, quem_usa, \
+          estado_tecnico, pausada, estado_conta, motivo_estado, ciclo, \
+          risco_aceito_por, risco_aceito_em, risco_aviso_versao, \
+          identificacao_mascarada, criada_por, desafio_tipo, desafio_hash, etag, \
+          criada_em, conectada_em, atualizada_em) \
+         VALUES (?1, 'pessoal', 'ana', 'claude', 'login_assinatura', 'Ana texto 2', 'dono', \
+                 'ativa', 0, 'ativa', '', 'vigente', NULL, NULL, '', 'b•••@exemplo.com', 'adm', \
+                 'admin_nivel3', ?2, 'etag-22345678', ?3, ?3, ?3)",
+    )
+    .bind(conta2)
+    .bind(&hash2)
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Marca a 1ª conta (`ct_ana_texto`) como limitada semanalmente no banco de cotas.
+    sqlx::query(
+        "INSERT INTO agentes_cotas_estado \
+         (escopo_conta, dono_pessoa, provedor, conta_id, grupo_cota, apelido_conta, \
+          estado_conta, estado_grupo, uso_5h_pct, uso_semanal_pct, volta_semanal_em, \
+          volta_efetiva_em, ultimo_erro_codigo, medido_em, atualizado_em, fonte_ultima_marca) \
+         VALUES ('pessoal', 'ana', 'claude', ?1, 'padrao', 'Ana texto', \
+                 'ativa', 'limitado_semanal', 100.0, 100.0, ?2, ?2, 'limitado_semanal', \
+                 ?3, ?3, 'leitura_uso')",
+    )
+    .bind(CONTA_QUE_SERVE)
+    .bind(agora + 3_600)
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let chamadas = Arc::new(Mutex::new(Vec::new()));
+    registrar_motor_revisor(
+        &amb.nucleo.pasta_dados,
+        Arc::new(MotorFailover {
+            falha_em: std::collections::HashSet::new(),
+            chamadas: chamadas.clone(),
+        }),
+    );
+
+    let l = servico::script_texto::emitir(&amb.nucleo.pasta_dados, "exec-f1", "item-f1", "ana")
+        .unwrap();
+    let corpo = json!({ "pedido": "ola" }).to_string();
+
+    // 1. Pula `ct_ana_texto` (limitada) sem chamá-la e usa `ct_ana_texto_2`.
+    let r1 = pedir(amb.porta, "POST", ROTA, &[bearer(l.token())], Some(&corpo)).await;
+    assert_eq!(r1.status, 200, "{}", String::from_utf8_lossy(&r1.corpo));
+    assert_eq!(r1.json()["texto"], format!("ok:{conta2}"));
+    assert_eq!(*chamadas.lock().unwrap(), vec![conta2.to_owned()]);
+
+    // 2. Quando todas as contas Claude estão limitadas, devolve 503 com `cota_limitada`.
+    sqlx::query(
+        "INSERT INTO agentes_cotas_estado \
+         (escopo_conta, dono_pessoa, provedor, conta_id, grupo_cota, apelido_conta, \
+          estado_conta, estado_grupo, uso_5h_pct, volta_5h_em, volta_efetiva_em, \
+          ultimo_erro_codigo, medido_em, atualizado_em, fonte_ultima_marca) \
+         VALUES ('pessoal', 'ana', 'claude', ?1, 'padrao', 'Ana texto 2', \
+                 'ativa', 'limitado_5h', 100.0, ?2, ?2, 'limitado_5h', \
+                 ?3, ?3, 'erro_turno')",
+    )
+    .bind(conta2)
+    .bind(agora + 1_800)
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let r2 = pedir(amb.porta, "POST", ROTA, &[bearer(l.token())], Some(&corpo)).await;
+    assert_eq!(r2.status, 503, "{}", String::from_utf8_lossy(&r2.corpo));
+    assert_eq!(r2.codigo(), "texto.sem_conta");
+    let contas_motivos = r2.json()["erro"]["detalhes"]["contas"].clone();
+    assert_eq!(
+        contas_motivos,
+        json!([
+            { "agente": "claude", "conta": "Ana texto", "motivo": "cota_limitada" },
+            { "agente": "claude", "conta": "Ana texto 2", "motivo": "cota_limitada" },
+            { "agente": "codex", "conta": "Time codex", "motivo": "revisor_sem_modo_seguro" },
+        ])
+    );
+
+    // 3. Ambas com limite expirado/livre, mas a 1ª falha em runtime (`Indisponivel`):
+    //    faz failover automático para a 2ª conta e responde 200.
+    sqlx::query("UPDATE agentes_cotas_estado SET volta_efetiva_em = ?1")
+        .bind(agora - 10)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let chamadas2 = Arc::new(Mutex::new(Vec::new()));
+    let mut falha_em = std::collections::HashSet::new();
+    falha_em.insert(CONTA_QUE_SERVE.to_owned());
+    registrar_motor_revisor(
+        &amb.nucleo.pasta_dados,
+        Arc::new(MotorFailover {
+            falha_em,
+            chamadas: chamadas2.clone(),
+        }),
+    );
+
+    let r3 = pedir(amb.porta, "POST", ROTA, &[bearer(l.token())], Some(&corpo)).await;
+    assert_eq!(r3.status, 200, "{}", String::from_utf8_lossy(&r3.corpo));
+    assert_eq!(r3.json()["texto"], format!("ok:{conta2}"));
+    assert_eq!(
+        *chamadas2.lock().unwrap(),
+        vec![CONTA_QUE_SERVE.to_owned(), conta2.to_owned()]
+    );
+}

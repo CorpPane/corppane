@@ -1716,6 +1716,134 @@ async fn no_ativo_e_provedor_ligado(pool: &SqlitePool, no_id: &str, provedor: &s
     }
 }
 
+/// Chave composta `(conta_id, modelo)` usada em `ja_tentadas` durante uma parada de failover:
+/// evita que falha específica de um modelo (ex.: `409 agente.opcao_indisponivel`) queime a mesma
+/// conta para os demais modelos da lista de reserva.
+fn chave_tentativa_failover(conta_id: &str, modelo: Option<&str>) -> String {
+    match modelo.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) => format!("{conta_id}::{}", m.to_ascii_lowercase()),
+        None => conta_id.to_owned(),
+    }
+}
+
+fn conta_ja_tentada_para_modelo(
+    ja_tentadas: &HashSet<String>,
+    conta_id: &str,
+    modelo: Option<&str>,
+) -> bool {
+    if ja_tentadas.contains(conta_id) {
+        return true;
+    }
+    modelo
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .is_some_and(|m| ja_tentadas.contains(&format!("{conta_id}::{}", m.to_ascii_lowercase())))
+}
+
+/// Normaliza valores de `esforco` incompatíveis entre motores antes do failover (ex.: Claude `"max"`
+/// → Antigravity `"xhigh"`, evitando `409 agente.opcao_indisponivel`).
+fn normalizar_esforco_para_agente(agente: &str, esforco: Option<&str>) -> Option<String> {
+    let raw = esforco?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let low = raw.to_ascii_lowercase();
+    let canon = match agente {
+        "antigravity" => match low.as_str() {
+            "max" | "persistent" => "xhigh",
+            "minimal" | "baixo" => "low",
+            "medio" | "médio" => "medium",
+            "alto" => "high",
+            _ => raw,
+        },
+        "claude" => match low.as_str() {
+            "xhigh" | "persistent" => "max",
+            "minimal" | "baixo" => "low",
+            "medio" | "médio" => "medium",
+            "alto" => "high",
+            _ => raw,
+        },
+        "codex" => match low.as_str() {
+            "max" => "xhigh",
+            "baixo" => "low",
+            "medio" | "médio" => "medium",
+            "alto" => "high",
+            _ => raw,
+        },
+        _ => raw,
+    };
+    Some(canon.to_owned())
+}
+
+fn rank_esforco(valor: &str) -> Option<u8> {
+    match valor.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" | "minimal" => Some(0),
+        "low" | "baixo" => Some(1),
+        "medium" | "medio" | "médio" => Some(2),
+        "high" | "alto" => Some(3),
+        "xhigh" => Some(4),
+        "max" => Some(5),
+        "persistent" => Some(6),
+        _ => None,
+    }
+}
+
+/// Escolhe o esforço mais próximo (preferindo rebaixamento <= desejado) dentre os `oferecidos`
+/// anunciados num `409 agente.opcao_indisponivel`.
+fn escolher_esforco_oferecido(desejado: &str, oferecidos: &[String]) -> Option<String> {
+    if oferecidos.is_empty() {
+        return None;
+    }
+    if let Some(exato) = oferecidos
+        .iter()
+        .find(|v| v.eq_ignore_ascii_case(desejado.trim()))
+    {
+        return Some(exato.clone());
+    }
+    let alvo = rank_esforco(desejado)?;
+    let mut abaixo: Option<(u8, &String)> = None;
+    let mut acima: Option<(u8, &String)> = None;
+    for cand in oferecidos {
+        let Some(r) = rank_esforco(cand) else {
+            continue;
+        };
+        if r <= alvo {
+            if abaixo.is_none_or(|(melhor, _)| r > melhor) {
+                abaixo = Some((r, cand));
+            }
+        } else if acima.is_none_or(|(melhor, _)| r < melhor) {
+            acima = Some((r, cand));
+        }
+    }
+    abaixo.or(acima).map(|(_, s)| s.clone())
+}
+
+/// Extrai `(recurso, oferecidos)` quando o motor devolve `agente.opcao_indisponivel`.
+fn extrair_opcao_indisponivel(v: &Value) -> Option<(String, Vec<String>)> {
+    let err = v.get("erro").unwrap_or(v);
+    if err["codigo"].as_str() != Some("agente.opcao_indisponivel") {
+        return None;
+    }
+    let det = &err["detalhes"];
+    let recurso = det["recurso"].as_str()?.trim().to_owned();
+    let oferecidos = det["oferecidos"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((recurso, oferecidos))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultadoCrossFailover {
+    Sucesso,
+    FalhaConta,
+    OpcaoModeloIndisponivel,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn aplicar_failover_ou_espera(
     srv: &Arc<Srv>,
@@ -1773,10 +1901,16 @@ async fn aplicar_failover_ou_espera(
         },
     };
 
-    // Marca a conta atual como já tentada nesta parada (nunca repete conta já tentada, `PLT-AGT-21`).
+    // Marca a conta atual como já tentada nesta parada (em `limitado_modelo` chaveia só por
+    // `(conta, modelo)` para liberar outros modelos da mesma conta; nos demais, a conta toda).
+    let chave_inicial = if tipo_limite == "limitado_modelo" {
+        chave_tentativa_failover(&conta_atual.conta_id, modelo_atual)
+    } else {
+        conta_atual.conta_id.clone()
+    };
     let mut ja_tentadas = srv
         .agentes
-        .marcar_e_listar_tentadas_parada(sessao_id, &conta_atual.conta_id);
+        .marcar_e_listar_tentadas_parada(sessao_id, &chave_inicial);
 
     let cfg_opt: Option<(i64, i64, i64, String)> = sqlx::query_as(
         "SELECT troca_automatica, retornar_a_primaria, esperar_no_limite, estrategia \
@@ -1851,9 +1985,10 @@ async fn aplicar_failover_ou_espera(
             {
                 return;
             }
-            ja_tentadas = srv
-                .agentes
-                .marcar_e_listar_tentadas_parada(sessao_id, &cand.conta_id);
+            ja_tentadas = srv.agentes.marcar_e_listar_tentadas_parada(
+                sessao_id,
+                &chave_tentativa_failover(&cand.conta_id, modelo_ef),
+            );
         }
     }
 
@@ -1909,7 +2044,7 @@ async fn aplicar_failover_ou_espera(
                 )
                 .await;
                 for cand in candidatas {
-                    if executar_troca_outro_agente_failover(
+                    match executar_troca_outro_agente_failover(
                         srv,
                         no_id,
                         sessao_id,
@@ -1925,11 +2060,15 @@ async fn aplicar_failover_ou_espera(
                     )
                     .await
                     {
-                        return;
+                        ResultadoCrossFailover::Sucesso => return,
+                        ResultadoCrossFailover::OpcaoModeloIndisponivel => break,
+                        ResultadoCrossFailover::FalhaConta => {
+                            ja_tentadas = srv.agentes.marcar_e_listar_tentadas_parada(
+                                sessao_id,
+                                &chave_tentativa_failover(&cand.conta_id, op_modelo),
+                            );
+                        }
                     }
-                    ja_tentadas = srv
-                        .agentes
-                        .marcar_e_listar_tentadas_parada(sessao_id, &cand.conta_id);
                 }
             }
             continue;
@@ -1999,9 +2138,10 @@ async fn aplicar_failover_ou_espera(
                 {
                     return;
                 }
-                ja_tentadas = srv
-                    .agentes
-                    .marcar_e_listar_tentadas_parada(sessao_id, &cand.conta_id);
+                ja_tentadas = srv.agentes.marcar_e_listar_tentadas_parada(
+                    sessao_id,
+                    &chave_tentativa_failover(&cand.conta_id, op_modelo),
+                );
             }
         }
     }
@@ -2010,11 +2150,16 @@ async fn aplicar_failover_ou_espera(
     // tenta trocar para outro modelo compatível na própria conta ou em outra conta da fila.
     if reserva.is_empty() && troca_automatica == 1 && tipo_limite == "limitado_modelo" {
         let fallbacks: &[&str] = match conta_atual.provedor.as_str() {
-            "claude" => &["claude-sonnet-4-6", "sonnet", "claude-opus-4-6"],
-            "antigravity" => &["gemini-3-pro", "claude-sonnet-4-6", "gemini-2.5-pro"],
-            "codex" => &["gpt-5.3-codex", "gpt-5.1-codex-mini"],
-            "gemini" => &["gemini-2.5-pro", "gemini-2.5-flash"],
-            "grok" => &["grok-4", "grok-3"],
+            "claude" => &["sonnet", "opus", "claude-sonnet-5-6", "claude-opus-5-6"],
+            "antigravity" => &[
+                "gemini-4-neon",
+                "claude-sonnet-5-5",
+                "claude-opus-5-5",
+                "gemini-4-hydrogen",
+            ],
+            "codex" => &["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.1-sol"],
+            "gemini" => &["gemini-4-neon", "gemini-4-hydrogen"],
+            "grok" => &["grok-4.7", "grok-4.7-build-fast"],
             _ => &[],
         };
         for &cand_mod in fallbacks {
@@ -2079,9 +2224,10 @@ async fn aplicar_failover_ou_espera(
                 {
                     return;
                 }
-                ja_tentadas = srv
-                    .agentes
-                    .marcar_e_listar_tentadas_parada(sessao_id, &cand.conta_id);
+                ja_tentadas = srv.agentes.marcar_e_listar_tentadas_parada(
+                    sessao_id,
+                    &chave_tentativa_failover(&cand.conta_id, Some(cand_mod)),
+                );
             }
         }
     }
@@ -2164,7 +2310,7 @@ async fn filtrar_candidatas_fila_rows(
         let Ok(cid) = r.try_get::<String, _>("conta_id") else {
             continue;
         };
-        if ja_tentadas.contains(&cid) || !visto.insert(cid.clone()) {
+        if conta_ja_tentada_para_modelo(ja_tentadas, &cid, modelo_alvo) || !visto.insert(cid.clone()) {
             continue;
         }
         let posicao: i64 = r.try_get("posicao").unwrap_or(posicao_padrao);
@@ -2549,10 +2695,16 @@ async fn executar_troca_perfil_failover(
     if !ok {
         return false;
     }
+    let sessao_acp_renovada = matches!(
+        resp,
+        Ok(crate::comandos::Resultado::Resposta(ref v))
+            if v["resultado"]["sessao_acp_renovada"] == true || v["sessao_acp_renovada"] == true
+    );
 
-    let _ = srv
-        .agentes
-        .marcar_e_listar_tentadas_parada(sessao_id, &cand.conta_id);
+    let _ = srv.agentes.marcar_e_listar_tentadas_parada(
+        sessao_id,
+        &chave_tentativa_failover(&cand.conta_id, modelo_opt),
+    );
     let _ = registrar_conta_da_conversa(
         srv,
         sessao_id,
@@ -2574,15 +2726,16 @@ async fn executar_troca_perfil_failover(
         Ok(())
     });
 
-    if modelo_opt.is_some() || esforco_opt.is_some() {
+    let mut esforco_ef = normalizar_esforco_para_agente(provedor, esforco_opt);
+    if modelo_opt.is_some() || esforco_ef.is_some() {
         let mut d_def = json!({ "sessao": sessao_id });
         if let Some(m) = modelo_opt {
             d_def["modelo"] = json!(m);
         }
-        if let Some(ef) = esforco_opt {
+        if let Some(ref ef) = esforco_ef {
             d_def["esforco"] = json!(ef);
         }
-        let r_def = encaminhar_no(
+        let mut r_def = encaminhar_no(
             srv,
             no_id,
             "sessao.definir",
@@ -2590,11 +2743,37 @@ async fn executar_troca_perfil_failover(
             Duration::from_secs(srv.cfg.prazo_comando_s.min(15)),
         )
         .await;
+        if let Ok(crate::comandos::Resultado::Resposta(ref v)) = r_def
+            && v["ok"] != true
+            && let Some((rec, ofer)) = extrair_opcao_indisponivel(v)
+            && rec == "esforco"
+        {
+            esforco_ef = esforco_ef
+                .as_deref()
+                .and_then(|des| escolher_esforco_oferecido(des, &ofer));
+            if modelo_opt.is_some() || esforco_ef.is_some() {
+                let mut d_retry = json!({ "sessao": sessao_id });
+                if let Some(m) = modelo_opt {
+                    d_retry["modelo"] = json!(m);
+                }
+                if let Some(ref ef) = esforco_ef {
+                    d_retry["esforco"] = json!(ef);
+                }
+                r_def = encaminhar_no(
+                    srv,
+                    no_id,
+                    "sessao.definir",
+                    d_retry,
+                    Duration::from_secs(srv.cfg.prazo_comando_s.min(15)),
+                )
+                .await;
+            }
+        }
         if matches!(r_def, Ok(crate::comandos::Resultado::Resposta(ref v)) if v["ok"] == true) {
             // B4 (revisão R1): atualiza `SESSOES[sessao]["modelo"]` imediatamente após `sessao.definir`.
             let sid_m = sessao_id.to_owned();
             let mod_m = modelo_opt.map(str::to_owned);
-            let esf_m = esforco_opt.map(str::to_owned);
+            let esf_m = esforco_ef.clone();
             let _ = srv.banco.transacao(move |tx| {
                 if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &sid_m)? {
                     if let Some(ref m) = mod_m {
@@ -2626,11 +2805,26 @@ async fn executar_troca_perfil_failover(
     // M2 (reservas de modelo): registro na conversa e aviso, depois de soltar a trava.
     crate::reserva_modelos::ao_aplicar_troca(srv, &ev_dados, no_id);
     srv.avisar_persistido("limite.troca_aplicada", ev_dados, pessoa, no_id);
-    retomar_turno_pos_failover(srv, no_id, sessao_id).await;
+    let texto_retomada = if sessao_acp_renovada {
+        Some(
+            montar_contexto_continuidade_failover(
+                srv, sessao_id, no_id, provedor, provedor, modelo_opt,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    retomar_turno_pos_failover(srv, no_id, sessao_id, texto_retomada.as_deref()).await;
     true
 }
 
-async fn retomar_turno_pos_failover(srv: &Arc<Srv>, no_id: &str, sessao_id: &str) {
+async fn retomar_turno_pos_failover(
+    srv: &Arc<Srv>,
+    no_id: &str,
+    sessao_id: &str,
+    texto_override: Option<&str>,
+) {
     let r_soltar = encaminhar_no(
         srv,
         no_id,
@@ -2654,6 +2848,8 @@ async fn retomar_turno_pos_failover(srv: &Arc<Srv>, no_id: &str, sessao_id: &str
     if drenou_fila {
         return;
     }
+    let texto = texto_override
+        .unwrap_or("Continue de onde parou após troca automática no limite.");
     let _ = encaminhar_no(
         srv,
         no_id,
@@ -2661,7 +2857,7 @@ async fn retomar_turno_pos_failover(srv: &Arc<Srv>, no_id: &str, sessao_id: &str
         json!({
             "sessao": sessao_id,
             "origem": "aplicativo",
-            "texto": "Continue de onde parou após troca automática no limite.",
+            "texto": texto,
         }),
         Duration::from_secs(srv.cfg.prazo_comando_s.min(20)),
     )
@@ -2681,17 +2877,18 @@ async fn executar_troca_modelo_mesma_conta(
     esforco_opt: Option<&str>,
     motivo: &str,
 ) -> bool {
-    if !srv.conectado(no_id) || (modelo_opt.is_none() && esforco_opt.is_none()) {
+    let mut esforco_ef = normalizar_esforco_para_agente(provedor, esforco_opt);
+    if !srv.conectado(no_id) || (modelo_opt.is_none() && esforco_ef.is_none()) {
         return false;
     }
     let mut d_def = json!({ "sessao": sessao_id });
     if let Some(m) = modelo_opt {
         d_def["modelo"] = json!(m);
     }
-    if let Some(ef) = esforco_opt {
+    if let Some(ref ef) = esforco_ef {
         d_def["esforco"] = json!(ef);
     }
-    let resp = encaminhar_no(
+    let mut resp = encaminhar_no(
         srv,
         no_id,
         "sessao.definir",
@@ -2699,6 +2896,32 @@ async fn executar_troca_modelo_mesma_conta(
         Duration::from_secs(srv.cfg.prazo_comando_s.min(15)),
     )
     .await;
+    if let Ok(crate::comandos::Resultado::Resposta(ref v)) = resp
+        && v["ok"] != true
+        && let Some((rec, ofer)) = extrair_opcao_indisponivel(v)
+        && rec == "esforco"
+    {
+        esforco_ef = esforco_ef
+            .as_deref()
+            .and_then(|des| escolher_esforco_oferecido(des, &ofer));
+        if modelo_opt.is_some() || esforco_ef.is_some() {
+            let mut d_retry = json!({ "sessao": sessao_id });
+            if let Some(m) = modelo_opt {
+                d_retry["modelo"] = json!(m);
+            }
+            if let Some(ref ef) = esforco_ef {
+                d_retry["esforco"] = json!(ef);
+            }
+            resp = encaminhar_no(
+                srv,
+                no_id,
+                "sessao.definir",
+                d_retry,
+                Duration::from_secs(srv.cfg.prazo_comando_s.min(15)),
+            )
+            .await;
+        }
+    }
     let ok = matches!(resp, Ok(crate::comandos::Resultado::Resposta(ref v)) if v["ok"] == true);
     if !ok {
         return false;
@@ -2707,7 +2930,7 @@ async fn executar_troca_modelo_mesma_conta(
     // B4 (revisão R1): atualiza `SESSOES[sessao]["modelo"]` imediatamente após `sessao.definir`.
     let sid_m = sessao_id.to_owned();
     let mod_m = modelo_opt.map(str::to_owned);
-    let esf_m = esforco_opt.map(str::to_owned);
+    let esf_m = esforco_ef.clone();
     let _ = srv.banco.transacao(move |tx| {
         if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &sid_m)? {
             if let Some(ref m) = mod_m {
@@ -2737,7 +2960,7 @@ async fn executar_troca_modelo_mesma_conta(
     // M2 (reservas de modelo): registro na conversa e aviso, depois de soltar a trava.
     crate::reserva_modelos::ao_aplicar_troca(srv, &ev_dados, no_id);
     srv.avisar_persistido("limite.troca_aplicada", ev_dados, pessoa, no_id);
-    retomar_turno_pos_failover(srv, no_id, sessao_id).await;
+    retomar_turno_pos_failover(srv, no_id, sessao_id, None).await;
     true
 }
 
@@ -2790,7 +3013,7 @@ async fn listar_candidatas_cross_agente(
 
     let mut saida = Vec::new();
     for (idx, (cid, tipo, perfil_nome)) in rows.into_iter().enumerate() {
-        if ja_tentadas.contains(&cid) {
+        if conta_ja_tentada_para_modelo(ja_tentadas, &cid, modelo_alvo) {
             continue;
         }
         if !conta_elegivel_e_livre_para_modelo(
@@ -2960,9 +3183,9 @@ async fn executar_troca_outro_agente_failover(
     op_modelo: Option<&str>,
     op_esforco: Option<&str>,
     agora: i64,
-) -> bool {
+) -> ResultadoCrossFailover {
     if !srv.conectado(no_id) || !provedor_valido(op_agente) {
-        return false;
+        return ResultadoCrossFailover::FalhaConta;
     }
 
     let sess_old = srv
@@ -3000,7 +3223,8 @@ async fn executar_troca_outro_agente_failover(
     if let Some(m) = op_modelo {
         d_abrir["modelo"] = json!(m);
     }
-    if let Some(ef) = op_esforco {
+    let esforco_norm = normalizar_esforco_para_agente(op_agente, op_esforco);
+    if let Some(ref ef) = esforco_norm {
         d_abrir["esforco"] = json!(ef);
     }
     if let Some(pasta) = sess_old["pasta"].as_str().filter(|s| !s.trim().is_empty()) {
@@ -3035,12 +3259,12 @@ async fn executar_troca_outro_agente_failover(
         headers.insert("idempotency-key", hv);
     }
 
-    let resp = match crate::api::abrir_sessao_failover_servidor(
+    let mut resp = match crate::api::abrir_sessao_failover_servidor(
         Arc::clone(srv),
         pessoa,
         headers,
         no_id.to_owned(),
-        d_abrir,
+        d_abrir.clone(),
         &cand.conta_id,
     )
     .await
@@ -3051,7 +3275,7 @@ async fn executar_troca_outro_agente_failover(
                 "failover cross-motor recusado ({sessao_id} -> {op_agente}): {}",
                 e.mensagem
             ));
-            return false;
+            return ResultadoCrossFailover::FalhaConta;
         }
     };
 
@@ -3062,17 +3286,88 @@ async fn executar_troca_outro_agente_failover(
             .ok()
             .and_then(|b| String::from_utf8(b.to_vec()).ok())
             .unwrap_or_default();
-        util::registrar(&format!(
-            "failover cross-motor respondeu {st} ({sessao_id} -> {op_agente}): {corpo}"
-        ));
-        return false;
+        if st == StatusCode::CONFLICT
+            && let Ok(v_err) = serde_json::from_str::<Value>(&corpo)
+            && let Some((rec, ofer)) = extrair_opcao_indisponivel(&v_err)
+        {
+            if rec == "modelo" {
+                util::registrar(&format!(
+                    "failover cross-motor: modelo indisponível em {op_agente} ({sessao_id}): {corpo}"
+                ));
+                return ResultadoCrossFailover::OpcaoModeloIndisponivel;
+            }
+            if rec == "esforco" {
+                let mut d_retry = d_abrir;
+                let esf_ajustado = esforco_norm
+                    .as_deref()
+                    .and_then(|des| escolher_esforco_oferecido(des, &ofer));
+                if let Some(ref ef) = esf_ajustado {
+                    d_retry["esforco"] = json!(ef);
+                } else if let Some(obj) = d_retry.as_object_mut() {
+                    obj.remove("esforco");
+                }
+                let chave_retry = format!(
+                    "failover-{}",
+                    util::sha256_hex(format!("{chave_bruta}-esf-retry").as_bytes())
+                );
+                let mut h_retry = HeaderMap::new();
+                if let Ok(hv) = HeaderValue::from_str(&chave_retry) {
+                    h_retry.insert("idempotency-key", hv);
+                }
+                util::registrar(&format!(
+                    "failover cross-motor: rebaixando esforco incompatível ({:?} -> {:?}) em {op_agente} ({sessao_id})",
+                    esforco_norm, esf_ajustado
+                ));
+                resp = match crate::api::abrir_sessao_failover_servidor(
+                    Arc::clone(srv),
+                    pessoa,
+                    h_retry,
+                    no_id.to_owned(),
+                    d_retry,
+                    &cand.conta_id,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        util::registrar(&format!(
+                            "failover cross-motor recusado após ajuste de esforço ({sessao_id} -> {op_agente}): {}",
+                            e.mensagem
+                        ));
+                        return ResultadoCrossFailover::FalhaConta;
+                    }
+                };
+                if resp.status() != StatusCode::OK {
+                    let st2 = resp.status();
+                    let corpo2 = axum::body::to_bytes(resp.into_body(), 32_768)
+                        .await
+                        .ok()
+                        .and_then(|b| String::from_utf8(b.to_vec()).ok())
+                        .unwrap_or_default();
+                    util::registrar(&format!(
+                        "failover cross-motor respondeu {st2} após ajuste de esforço ({sessao_id} -> {op_agente}): {corpo2}"
+                    ));
+                    return ResultadoCrossFailover::FalhaConta;
+                }
+            } else {
+                util::registrar(&format!(
+                    "failover cross-motor respondeu {st} ({sessao_id} -> {op_agente}): {corpo}"
+                ));
+                return ResultadoCrossFailover::FalhaConta;
+            }
+        } else {
+            util::registrar(&format!(
+                "failover cross-motor respondeu {st} ({sessao_id} -> {op_agente}): {corpo}"
+            ));
+            return ResultadoCrossFailover::FalhaConta;
+        }
     }
 
     let Ok(bytes) = axum::body::to_bytes(resp.into_body(), 131_072).await else {
-        return false;
+        return ResultadoCrossFailover::FalhaConta;
     };
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
-        return false;
+        return ResultadoCrossFailover::FalhaConta;
     };
     let nova_sessao = v["resultado"]["sessao"]
         .as_str()
@@ -3080,7 +3375,7 @@ async fn executar_troca_outro_agente_failover(
         .unwrap_or_default()
         .to_owned();
     if nova_sessao.is_empty() {
-        return false;
+        return ResultadoCrossFailover::FalhaConta;
     }
 
     let _ = registrar_conta_da_conversa(
@@ -3207,7 +3502,7 @@ async fn executar_troca_outro_agente_failover(
         ev_dados["titulo"] = json!(tit);
     }
     srv.avisar_persistido("limite.troca_aplicada", ev_dados, pessoa, no_id);
-    true
+    ResultadoCrossFailover::Sucesso
 }
 
 // =========================================================================
@@ -5322,5 +5617,82 @@ mod testes {
 
         let pessoal = destinatarios_aviso_conta(&pool, "pessoal", Some("ana")).await;
         assert_eq!(pessoal, vec!["ana".to_owned()]);
+    }
+
+    #[test]
+    fn ja_tentadas_chaveia_por_conta_e_modelo_sem_queimar_outra_opcao() {
+        let mut set = HashSet::new();
+        set.insert(chave_tentativa_failover("agy-1", Some("claude-opus-5-5")));
+        assert!(conta_ja_tentada_para_modelo(
+            &set,
+            "agy-1",
+            Some("claude-opus-5-5")
+        ));
+        assert!(
+            !conta_ja_tentada_para_modelo(&set, "agy-1", Some("gemini-4-neon")),
+            "falha em claude-opus-5-5 não pode bloquear gemini-4-neon na mesma conta"
+        );
+
+        // Chave sem modelo bloqueia a conta inteira (ex.: conta em limitado_5h)
+        set.insert(chave_tentativa_failover("claude-1", None));
+        assert!(conta_ja_tentada_para_modelo(
+            &set,
+            "claude-1",
+            Some("sonnet")
+        ));
+        assert!(conta_ja_tentada_para_modelo(&set, "claude-1", None));
+    }
+
+    #[test]
+    fn normalizacao_e_rebaixamento_de_esforco_evita_409_cross_motor() {
+        assert_eq!(
+            normalizar_esforco_para_agente("antigravity", Some("max")).as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            normalizar_esforco_para_agente("antigravity", Some("persistent")).as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            normalizar_esforco_para_agente("claude", Some("xhigh")).as_deref(),
+            Some("max")
+        );
+        assert_eq!(
+            normalizar_esforco_para_agente("claude", Some("persistent")).as_deref(),
+            Some("max")
+        );
+        assert_eq!(
+            normalizar_esforco_para_agente("antigravity", Some("high")).as_deref(),
+            Some("high")
+        );
+
+        let ofer = vec![
+            "low".to_owned(),
+            "medium".to_owned(),
+            "high".to_owned(),
+            "xhigh".to_owned(),
+        ];
+        assert_eq!(
+            escolher_esforco_oferecido("max", &ofer).as_deref(),
+            Some("xhigh")
+        );
+        assert_eq!(
+            escolher_esforco_oferecido("xhigh", &["low".to_owned(), "high".to_owned()]).as_deref(),
+            Some("high")
+        );
+
+        let err_409 = json!({
+            "erro": {
+                "codigo": "agente.opcao_indisponivel",
+                "detalhes": {
+                    "recurso": "esforco",
+                    "valor": "max",
+                    "oferecidos": ["low", "medium", "high", "xhigh"]
+                }
+            }
+        });
+        let (rec, lista) = extrair_opcao_indisponivel(&err_409).expect("parse 409");
+        assert_eq!(rec, "esforco");
+        assert_eq!(lista, ofer);
     }
 }

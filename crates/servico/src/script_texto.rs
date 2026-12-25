@@ -218,6 +218,72 @@ async fn contas_ao_alcance(
     .await
 }
 
+/// Confere se a conta está restrita por modelo ou em limite de cota vigente (`agentes_cotas_estado`),
+/// pela mesma régua de `agentes_contas::resolver_conta_automatica`.
+async fn motivo_limite_conta(
+    pool: &sqlx::SqlitePool,
+    conta_id: &str,
+    provedor: &str,
+    modelo: &str,
+    agora_s: i64,
+) -> Result<Option<&'static str>, sqlx::Error> {
+    let corte_credito = agora_s.saturating_sub(crate::agentes_limites::TTL_CREDITO_APARTE_S);
+    let restrito: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM agentes_modelos_restricoes \
+          WHERE conta_id = ?1 AND modelo = ?2 \
+            AND ((motivo = 'credito_aparte' AND medido_em > ?3) \
+              OR (motivo = 'limitado_modelo' AND volta_em > ?4)) LIMIT 1",
+    )
+    .bind(conta_id)
+    .bind(modelo)
+    .bind(corte_credito)
+    .bind(agora_s)
+    .fetch_optional(pool)
+    .await?;
+    if restrito.is_some() {
+        return Ok(Some("modelo_restrito"));
+    }
+
+    let catalogo = crate::agentes_catalogo::CatalogoAgentes::global();
+    let grupo_alvo = catalogo.resolver_grupo_cota(provedor, Some(modelo));
+    let limitada = if grupo_alvo == "desconhecido" {
+        let grupos_conhecidos = catalogo.grupos_cota(provedor);
+        let limitados: Vec<String> = sqlx::query_scalar(
+            "SELECT grupo_cota FROM agentes_cotas_estado \
+              WHERE conta_id = ?1 AND provedor = ?2 \
+                AND (estado_grupo = 'credito_aparte' \
+                  OR (estado_grupo IN ('limitado_5h', 'limitado_semanal') \
+                      AND (volta_efetiva_em IS NULL OR volta_efetiva_em > ?3)))",
+        )
+        .bind(conta_id)
+        .bind(provedor)
+        .bind(agora_s)
+        .fetch_all(pool)
+        .await?;
+        limitados.iter().any(|g| g == "desconhecido")
+            || (!grupos_conhecidos.is_empty()
+                && grupos_conhecidos
+                    .iter()
+                    .all(|g| limitados.iter().any(|l| l == g)))
+    } else {
+        let limitado: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM agentes_cotas_estado \
+              WHERE conta_id = ?1 AND provedor = ?2 AND grupo_cota = ?3 \
+                AND (estado_grupo = 'credito_aparte' \
+                  OR (estado_grupo IN ('limitado_5h', 'limitado_semanal') \
+                      AND (volta_efetiva_em IS NULL OR volta_efetiva_em > ?4))) LIMIT 1",
+        )
+        .bind(conta_id)
+        .bind(provedor)
+        .bind(&grupo_alvo)
+        .bind(agora_s)
+        .fetch_optional(pool)
+        .await?;
+        limitado.is_some()
+    };
+    Ok(limitada.then_some("cota_limitada"))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Corpo {
@@ -316,14 +382,26 @@ pub(crate) async fn pedir_texto(
     let contas = contas_ao_alcance(nucleo.pool_nucleo(), &vaga.pessoa)
         .await
         .map_err(|e| ErroApi::interno(&e.to_string()))?;
+    let agora_s = util::agora_unix();
     let mut motivos = Vec::new();
-    let mut escolhida = None;
+    let mut candidatas = Vec::new();
     for (agente, conta, apelido) in contas {
         motor.atualizar(&agente, &conta).await;
         match motor.descrever(&agente, &conta) {
             Some(d) => {
-                escolhida = Some((agente, conta, d));
-                break;
+                if let Some(motivo_cota) =
+                    motivo_limite_conta(nucleo.pool_nucleo(), &conta, &agente, &d.modelo, agora_s)
+                        .await
+                        .map_err(|e| ErroApi::interno(&e.to_string()))?
+                {
+                    motivos.push(json!({
+                        "agente": agente,
+                        "conta": apelido,
+                        "motivo": motivo_cota,
+                    }));
+                } else {
+                    candidatas.push((agente, conta, apelido, d));
+                }
             }
             None => motivos.push(json!({
                 "agente": agente,
@@ -332,63 +410,92 @@ pub(crate) async fn pedir_texto(
             })),
         }
     }
-    let Some((agente, conta, descricao)) = escolhida else {
+    if candidatas.is_empty() {
         return Err(sem_conta(motivos));
-    };
+    }
     let inicio = Instant::now();
-    let pedido = PedidoMotorRevisor {
-        agente: agente.clone(),
-        conta: conta.clone(),
-        modelo: descricao.modelo.clone(),
-        texto: c.pedido,
-        teto_tokens_entrada: TETO_TOKENS_ENTRADA,
-        teto_tokens_saida: TETO_TOKENS_SAIDA,
-    };
-    let r = tokio::time::timeout(Duration::from_secs(prazo), motor.revisar(pedido)).await;
-    let duracao_ms = u64::try_from(inicio.elapsed().as_millis()).unwrap_or(u64::MAX);
-    match r {
-        Err(_) => Err(ErroApi::novo(
-            504,
-            "texto.prazo",
-            &format!("O modelo não respondeu em {prazo} s."),
-            true,
-        )),
-        Ok(Err(FalhaMotorRevisor::TetoCusto)) => Err(ErroApi::novo(
-            422,
-            "texto.teto_custo",
-            &format!(
-                "A resposta passou do teto de tokens ({TETO_TOKENS_ENTRADA} de entrada, \
-                 {TETO_TOKENS_SAIDA} de saída)."
-            ),
-            false,
-        )),
-        Ok(Err(FalhaMotorRevisor::Indisponivel)) => Err(ErroApi::novo(
-            502,
-            "texto.falhou",
-            "A conta escolhida não respondeu; tente de novo.",
-            true,
-        )),
-        Ok(Ok(resp)) => {
-            util::registrar(&format!(
-                "texto para script da agenda: execução {}, item {}, {agente} / {conta}, \
-                 {} tokens de entrada, {} de saída, {duracao_ms} ms",
-                vaga.execucao_id, vaga.item_id, resp.tokens_entrada, resp.tokens_saida
+    let prazo_total = Duration::from_secs(prazo);
+    for (agente, conta, apelido, descricao) in candidatas {
+        let restante = prazo_total.saturating_sub(inicio.elapsed());
+        if restante.is_zero() {
+            return Err(ErroApi::novo(
+                504,
+                "texto.prazo",
+                &format!("O modelo não respondeu em {prazo} s."),
+                true,
             ));
-            Ok((
-                StatusCode::OK,
-                axum::Json(json!({
-                    "texto": resp.texto,
+        }
+        let pedido = PedidoMotorRevisor {
+            agente: agente.clone(),
+            conta: conta.clone(),
+            modelo: descricao.modelo.clone(),
+            texto: c.pedido.clone(),
+            teto_tokens_entrada: TETO_TOKENS_ENTRADA,
+            teto_tokens_saida: TETO_TOKENS_SAIDA,
+        };
+        let r = tokio::time::timeout(restante, motor.revisar(pedido)).await;
+        let duracao_ms = u64::try_from(inicio.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match r {
+            Err(_) => {
+                return Err(ErroApi::novo(
+                    504,
+                    "texto.prazo",
+                    &format!("O modelo não respondeu em {prazo} s."),
+                    true,
+                ));
+            }
+            Ok(Err(FalhaMotorRevisor::TetoCusto)) => {
+                return Err(ErroApi::novo(
+                    422,
+                    "texto.teto_custo",
+                    &format!(
+                        "A resposta passou do teto de tokens ({TETO_TOKENS_ENTRADA} de entrada, \
+                         {TETO_TOKENS_SAIDA} de saída)."
+                    ),
+                    false,
+                ));
+            }
+            Ok(Err(FalhaMotorRevisor::Indisponivel)) => {
+                util::registrar(&format!(
+                    "texto para script da agenda: falha em {agente} / {conta} (execução {}, \
+                     item {}); tentando próxima conta elegível",
+                    vaga.execucao_id, vaga.item_id
+                ));
+                motivos.push(json!({
                     "agente": agente,
-                    "conta": descricao.rotulo,
-                    "modelo": descricao.modelo,
-                    "tokens_entrada": resp.tokens_entrada,
-                    "tokens_saida": resp.tokens_saida,
-                    "duracao_ms": duracao_ms,
-                })),
-            )
-                .into_response())
+                    "conta": apelido,
+                    "motivo": "indisponivel",
+                }));
+            }
+            Ok(Ok(resp)) => {
+                util::registrar(&format!(
+                    "texto para script da agenda: execução {}, item {}, {agente} / {conta}, \
+                     {} tokens de entrada, {} de saída, {duracao_ms} ms",
+                    vaga.execucao_id, vaga.item_id, resp.tokens_entrada, resp.tokens_saida
+                ));
+                return Ok((
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "texto": resp.texto,
+                        "agente": agente,
+                        "conta": descricao.rotulo,
+                        "modelo": descricao.modelo,
+                        "tokens_entrada": resp.tokens_entrada,
+                        "tokens_saida": resp.tokens_saida,
+                        "duracao_ms": duracao_ms,
+                    })),
+                )
+                    .into_response());
+            }
         }
     }
+    Err(ErroApi::novo(
+        502,
+        "texto.falhou",
+        "Nenhuma conta elegível respondeu; tente de novo.",
+        true,
+    )
+    .com_detalhes(json!({ "contas": motivos })))
 }
 
 #[cfg(test)]
