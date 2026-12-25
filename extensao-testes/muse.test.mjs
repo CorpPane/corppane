@@ -982,3 +982,128 @@ test('Playwright (regressão anti-travamento): content-muse.js sem varredura glo
   assert.equal(cedeu.ativa, false);
   assert.equal(cedeu.temBarra, false);
 });
+
+test('v0.5.4: unsend/upload como escrita, trava dura bloqueado_pii mesmo em acesso total e anti-loop em cartão zumbi', async () => {
+  // Unsend e upload jamais são leitura (não podem auto-aprovar em somente_leitura)
+  assert.equal(
+    classificarCartaoAprovacaoMuse('Permitir que nerdico cancelar o envio desta mensagem do Instagram para todos?'),
+    'escrita',
+  );
+  assert.equal(
+    classificarCartaoAprovacaoMuse('Permitir que nerdico carregar este arquivo usando o Browser?'),
+    'escrita',
+  );
+  assert.equal(
+    classificarCartaoAprovacaoMuse('Allow agent to unsend message and archive thread?'),
+    'escrita',
+  );
+
+  // PII sensível (CPF, segredo de API, telefone/termo bloqueado) é barrado mesmo em política "tudo"
+  assert.equal(classificarCartaoAprovacaoMuse('Enviar DM com CPF 123.456.789-01 para cliente'), 'bloqueado_pii');
+  const chaveStripeSintetica = ['sk', 'live', '51AbCdEfGhIjKlMnOpQrStUvWx'].join('_');
+  assert.equal(classificarCartaoAprovacaoMuse(`Enviar chave ${chaveStripeSintetica}`), 'bloqueado_pii');
+  assert.equal(
+    classificarCartaoAprovacaoMuse('Chama no WhatsApp (18) 99999-0000 para fechar', {
+      termosBloqueados: ['5518999990000', '18999990000'],
+    }),
+    'bloqueado_pii',
+  );
+  assert.equal(decidirAprovacaoMuse('bloqueado_pii', 'tudo').permitido, false);
+  assert.equal(decidirAprovacaoMuse('bloqueado_pii', 'tudo_exceto_pagamento').permitido, false);
+  assert.equal(decidirAprovacaoMuse('bloqueado_pii', 'somente_leitura').permitido, false);
+
+  // aprovar_todos avança cursor quando o cartão permanece montado (desmontou: false) sem entrar em loop
+  let inspecoes = 0;
+  let cliques = 0;
+  const chromeApi = criarChromeMockMuse(
+    [{ id: 30, url: 'https://muse.ai/', title: 'Muse', active: true, groupId: -1 }],
+    {
+      fnMuseInstalarPonteMain: () => ({ instalada: true, carimbados: 1, cota: null }),
+      fnMuseInspecionarCartaoAprovacao: ({ args }) => {
+        inspecoes += 1;
+        const idx = args[0] ?? 0;
+        if (idx === 0) {
+          return {
+            encontrado: true,
+            total: 1,
+            indice: 0,
+            titulo: 'Cartão expirado',
+            texto: 'Enviar DM antiga para contato',
+            texto_acao: 'Enviar DM antiga para contato',
+            cabecalho_acao: 'Enviar DM antiga',
+            botao_primario: 'Enviar',
+            desabilitado: false,
+          };
+        }
+        return { encontrado: false, total: 1 };
+      },
+      fnMuseClicarAprovacao: () => {
+        cliques += 1;
+        return { ok: true, acao_cartao: 'aprovado', rotulo: 'Enviar', desmontou: false };
+      },
+      fnMuseExpandirPendentePainel: () => ({ ok: false }),
+    },
+  );
+  const ctrl = criarControladorExtensao({ chromeApi, autoPoll: false });
+  await ctrl.atualizarConfig({ modo: 'acesso_total', muse_aprovacao: 'tudo', perguntar_dominio_novo: false });
+  const res = await ctrl.executor.executarComando({
+    id: 901,
+    acao: 'muse',
+    parametros: { operacao: 'aprovar_todos', limite: 5, expandir_pendente: false },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.dados.total_aprovados, 0);
+  assert.equal(res.dados.expirados_ou_imutaveis.length, 1);
+  assert.equal(cliques, 1, 'deve clicar uma única vez no cartão zumbi e avançar cursor');
+  assert.ok(inspecoes <= 3, `não deve entrar em loop (inspecoes=${inspecoes})`);
+});
+
+test('Playwright v0.5.2: fnMuseAbrirConversa troca para conversa paralela sem clicar em botão de menu/pasta interno', async (t) => {
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent(`
+    <aside>
+      <div data-testid="hatch-thread-row" class="bg-fill-secondary-elevated">
+        <span title="Conversa principal">Conversa principal</span>
+      </div>
+      <div data-testid="hatch-thread-row" data-muse-thread-id="9523840b-f64e-48ad-82c8-a7e32eb3e69c">
+        <button type="button" class="cp-muse-btn-atribuir" aria-haspopup="menu">Pasta</button>
+        <span title="Melhorar páginas do Nerd Ofertas">Melhorar páginas do Nerd Ofertas</span>
+        <button type="button" aria-label="Mais opções">...</button>
+      </div>
+    </aside>
+  `);
+  await page.evaluate(() => {
+    window.__menuClicado = 0;
+    window.__trocas = 0;
+    const rows = Array.from(document.querySelectorAll('[data-testid="hatch-thread-row"]'));
+    for (const r of rows) {
+      r.addEventListener('click', () => {
+        window.__trocas += 1;
+        for (const o of rows) o.classList.remove('bg-fill-secondary-elevated');
+        r.classList.add('bg-fill-secondary-elevated');
+      });
+      for (const b of r.querySelectorAll('button')) {
+        b.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          window.__menuClicado += 1;
+        });
+      }
+    }
+  });
+
+  const res = await page.evaluate(
+    async ({ fnSrc }) => {
+      const fn = new Function(`return (${fnSrc})`)();
+      return await fn('9523840b-f64e-48ad-82c8-a7e32eb3e69c', '');
+    },
+    { fnSrc: fnMuseAbrirConversa.toString() },
+  );
+  const cont = await page.evaluate(() => ({ menu: window.__menuClicado, trocas: window.__trocas }));
+  assert.equal(res.ok, true);
+  assert.equal(res.trocou, true, 'deve confirmar troca para a conversa paralela');
+  assert.equal(res.conversa_ativa_titulo, 'Melhorar páginas do Nerd Ofertas');
+  assert.equal(cont.menu, 0, 'nunca pode clicar em botão interno de pasta ou menu da linha');
+  assert.equal(cont.trocas, 1, 'deve disparar abertura da conversa paralela');
+});

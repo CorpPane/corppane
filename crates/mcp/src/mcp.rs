@@ -2828,6 +2828,27 @@ fn verificar_estrutura_payload(
     checar_chaves: bool,
     chave_opaca_raiz: Option<&str>,
 ) -> Result<(), Recusa> {
+    verificar_estrutura_payload_com_excecoes(
+        val,
+        profundidade,
+        nos_visitados,
+        checar_chaves,
+        chave_opaca_raiz,
+        &[],
+    )
+}
+
+/// Permite explicitamente chaves string benignas específicas da ferramenta (ex.: `conversa_id`
+/// como UUID de thread na Meta Muse AI), mantendo bloqueados valores não-string e todas as demais
+/// chaves privilegiadas do envelope MCP.
+fn verificar_estrutura_payload_com_excecoes(
+    val: &Value,
+    profundidade: usize,
+    nos_visitados: &mut usize,
+    checar_chaves: bool,
+    chave_opaca_raiz: Option<&str>,
+    chaves_string_permitidas: &[&str],
+) -> Result<(), Recusa> {
     if profundidade > 16 {
         return Err(Recusa::entrada_invalida(
             "Argumentos aninhados além do limite permitido.",
@@ -2843,31 +2864,44 @@ fn verificar_estrutura_payload(
         Value::Object(obj) => {
             for (k, v) in obj {
                 let kl = k.to_ascii_lowercase();
-                if checar_chaves && CHAVES_BLOQUEADAS_PAYLOAD.contains(&kl.as_str()) {
+                let excecao_string_ok = profundidade <= 1
+                    && chaves_string_permitidas.contains(&kl.as_str())
+                    && (v.is_string() || v.is_null());
+                if checar_chaves
+                    && CHAVES_BLOQUEADAS_PAYLOAD.contains(&kl.as_str())
+                    && !excecao_string_ok
+                {
                     return Err(Recusa::proibido(
                         "Parâmetro privilegiado não permitido no payload da ferramenta MCP.",
                     ));
                 }
                 let checar_filho =
                     checar_chaves && !(profundidade == 0 && chave_opaca_raiz == Some(kl.as_str()));
-                verificar_estrutura_payload(
+                let excecoes_filho = if profundidade == 0 && kl == "params" {
+                    chaves_string_permitidas
+                } else {
+                    &[]
+                };
+                verificar_estrutura_payload_com_excecoes(
                     v,
                     profundidade + 1,
                     nos_visitados,
                     checar_filho,
                     None,
+                    excecoes_filho,
                 )?;
             }
             Ok(())
         }
         Value::Array(arr) => {
             for item in arr {
-                verificar_estrutura_payload(
+                verificar_estrutura_payload_com_excecoes(
                     item,
                     profundidade + 1,
                     nos_visitados,
                     checar_chaves,
                     None,
+                    &[],
                 )?;
             }
             Ok(())
@@ -3517,12 +3551,28 @@ impl ServidorMcp {
             nome_req.strip_prefix(&self.cfg.prefixo_ferramenta)
         };
         let mut nos_visitados = 0usize;
+        let eh_muse_ou_chrome_muse = nome_canonico_opt == Some("muse")
+            || (nome_canonico_opt == Some("chrome")
+                && args
+                    .get("acao")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| a.eq_ignore_ascii_case("muse")));
         if eh_conector_direto {
             // BF-20: payload de conector direto (`c_<slug>_*`) é opaco para chaves de conector como `email`/`via`.
             verificar_estrutura_payload(&args, 0, &mut nos_visitados, false, None)?;
         } else if nome_canonico_opt == Some("usar") {
             // BF-20: valida envelope de `usar`, mantendo `argumentos` opaco para o conector alvo.
             verificar_estrutura_payload(&args, 0, &mut nos_visitados, true, Some("argumentos"))?;
+        } else if eh_muse_ou_chrome_muse {
+            // `orq_muse` usa `conversa_id` string como UUID da thread na Meta Muse AI (nunca inteiro do CorpPane).
+            verificar_estrutura_payload_com_excecoes(
+                &args,
+                0,
+                &mut nos_visitados,
+                true,
+                None,
+                &["conversa_id", "conversaid"],
+            )?;
         } else {
             verificar_chaves_bloqueadas(&args, 0, &mut nos_visitados)?;
         }
@@ -4800,5 +4850,55 @@ mod tests_bf20 {
         assert!(
             verificar_estrutura_payload(&usar_spoof, 0, &mut n, true, Some("argumentos")).is_err()
         );
+    }
+
+    #[test]
+    fn muse_permite_conversa_id_string_sem_abrir_spoofing() {
+        let exc = &["conversa_id", "conversaid"];
+        let mut n = 0;
+        let muse_ok = json!({
+            "operacao": "abrir_conversa",
+            "conversa_id": "9523840b-f64e-48ad-82c8-a7e32eb3e69c"
+        });
+        assert!(
+            verificar_estrutura_payload_com_excecoes(&muse_ok, 0, &mut n, true, None, exc).is_ok()
+        );
+
+        n = 0;
+        let muse_params_ok = json!({
+            "acao": "muse",
+            "params": {
+                "operacao": "abrir_conversa",
+                "conversa_id": "9523840b-f64e-48ad-82c8-a7e32eb3e69c"
+            }
+        });
+        assert!(
+            verificar_estrutura_payload_com_excecoes(&muse_params_ok, 0, &mut n, true, None, exc)
+                .is_ok()
+        );
+
+        // Inteiro continua bloqueado (evita spoofing de conversa_id interno do CorpPane)
+        n = 0;
+        let muse_int = json!({ "operacao": "abrir_conversa", "conversa_id": 104365 });
+        assert!(
+            verificar_estrutura_payload_com_excecoes(&muse_int, 0, &mut n, true, None, exc)
+                .is_err()
+        );
+
+        // Demais chaves privilegiadas seguem bloqueadas no Muse
+        n = 0;
+        let muse_spoof = json!({
+            "operacao": "estado",
+            "conversa_id": "9523840b-f64e-48ad-82c8-a7e32eb3e69c",
+            "email_titular": "vitima@exemplo.com"
+        });
+        assert!(
+            verificar_estrutura_payload_com_excecoes(&muse_spoof, 0, &mut n, true, None, exc)
+                .is_err()
+        );
+
+        // Fora do Muse, `conversa_id` string segue bloqueado
+        n = 0;
+        assert!(verificar_chaves_bloqueadas(&muse_ok, 0, &mut n).is_err());
     }
 }
