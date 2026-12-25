@@ -3619,7 +3619,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/servidores-painel.js",
-        "06810923764f5dac8c1710b821b8d3f914616a9f25a40f626b736db65633f791",
+        "a09b0bd2fe8c8b37e9b34be9f1bba349a4df69d83c35199897955b01774aab8f",
     ),
     (
         "ativos/js/lazy/servidores-sftp.js",
