@@ -5093,9 +5093,11 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                                 .find(|a| a.id == area_id_alvo)
                                 .or_else(|| self.areas.first())
                                 .map(|a| PathBuf::from(&a.caminho))
-                                .unwrap_or_else(|| {
-                                    self.pasta_dados.join("areas").join(area_id_alvo)
-                                });
+                                .ok_or_else(|| {
+                                    Recusa::nao_encontrado(
+                                        "Nenhuma área configurada para conferir o Git.",
+                                    )
+                                })?;
                             let res = provar_git_fiscal(
                                 &self.nucleo,
                                 email_norm,

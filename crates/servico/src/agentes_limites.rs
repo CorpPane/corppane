@@ -2066,7 +2066,7 @@ async fn aplicar_failover_ou_espera(
             "motivo": "redefinicao_limite",
         });
         srv.avisar_persistido("limite.troca_aplicada", ev_dados, &pessoa, no_id);
-        retomar_turno_pos_failover(srv, no_id, sessao_id).await;
+        retomar_turno_pos_failover(srv, no_id, sessao_id, None).await;
         return;
     }
 
