@@ -1224,6 +1224,54 @@ describe('Consumo, Máquinas e Busca', () => {
     assert.deepEqual(g.map(([t]) => t), ['conversa', 'wiki']);
   });
 
+  test('Busca (#105634): /api/v1/busca existe no servidor/esquema e abrirBusca renderiza 6 fontes sem erro de API', async () => {
+    logar();
+    const apiV1Rs = readFileSync(new URL('../crates/servico/src/api_v1.rs', import.meta.url), 'utf8');
+    assert.match(apiV1Rs, /\("GET",\s*"\/api\/v1\/busca"\)/, 'GET /api/v1/busca precisa estar em api_v1::ROTAS');
+    const esquema = JSON.parse(readFileSync(new URL('../docs/api-v1.schema.json', import.meta.url), 'utf8'));
+    assert.ok(esquema.paths['/api/v1/busca']?.get, 'GET /api/v1/busca precisa estar no api-v1.schema.json');
+
+    const { aoErroApi } = await import(js('api.js'));
+    const errosApi = [];
+    aoErroApi((ev) => errosApi.push(ev));
+    const abertos = [];
+    const offAbrir = E.ouvir('abrir-sessao', (d) => abertos.push(d));
+    const f = fetchFalso({
+      'GET /api/v1/busca': {
+        resultados: [
+          { tipo: 'conversa', id: 'ses-orcamento-ativa', titulo: 'Revisão de orçamento', trecho: 'Planejamento D1', quando: Date.now() },
+          { tipo: 'tarefa', id: 'tar-1', titulo: 'Fechar orçamento', trecho: 'Consolidar custos' },
+          { tipo: 'drive', id: '7', titulo: 'orcamento-plano.md', trecho: 'relatorios/orcamento-plano.md', caminho: 'relatorios/orcamento-plano.md' },
+          { tipo: 'wiki', id: 'principal:wiki/orcamento.md', titulo: 'Guia orçamento', trecho: 'documentacao wiki', caminho: 'wiki/orcamento.md' },
+          { tipo: 'memoria', id: '12', titulo: 'Regra orçamento', trecho: 'decisao duradoura' },
+          { tipo: 'arquivo', id: 'docs/orcamento-q4.md', titulo: 'orcamento-q4.md', trecho: 'docs/orcamento-q4.md', caminho: 'docs/orcamento-q4.md' },
+        ],
+      },
+    });
+    globalThis.fetch = f;
+    try {
+      const B = await import(js('lazy/n3b-busca.js'));
+      const dlg = B.abrirBusca('orcamento');
+      await assentar(16);
+      assert.equal(errosApi.length, 0, `sem erro de API: ${JSON.stringify(errosApi)}`);
+      assert.equal(f.pedidos.length, 1);
+      assert.equal(f.pedidos[0].caminho, '/api/v1/busca');
+      assert.equal(f.pedidos[0].busca.get('q'), 'orcamento');
+      assert.equal(f.pedidos[0].busca.get('area'), 'trabalho');
+      const grupos = [...dlg.querySelectorAll('.n3b-busca-grupo')].map((s) => s.getAttribute('data-tipo'));
+      assert.deepEqual(grupos, ['conversa', 'tarefa', 'drive', 'wiki', 'memoria', 'arquivo']);
+      const btConv = dlg.querySelector('.n3b-busca-item[data-tipo="conversa"]');
+      assert.ok(btConv);
+      btConv.dispatch('click');
+      assert.equal(abertos.length, 1);
+      assert.equal(abertos[0].sessao, 'ses-orcamento-ativa');
+      dlg.remove();
+    } finally {
+      aoErroApi(null);
+      offAbrir();
+    }
+  });
+
   test('urlDe: toda ida das telas N3-B cai numa URL que o rotaAtual conhece', async () => {
     const B = await import(js('lazy/n3b-base.js'));
     assert.equal(B.urlDe('conhecimento', 'wiki'), '/arquivos/wiki');

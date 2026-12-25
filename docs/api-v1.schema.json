@@ -76892,6 +76892,167 @@
           }
         }
       }
+    },
+    "/api/v1/busca": {
+      "get": {
+        "summary": "N3B Busca geral: busca unificada em conversas, tarefas, Drive, Wiki, memórias e arquivos da área, respeitando isolamento por pessoa, nó e área",
+        "x-fatia": "N3B-BUSCA",
+        "x-arquivo": "crates/servico/src/busca_v1.rs",
+        "x-quem": "login (pessoa fora de so_apps)",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            },
+            "description": "Termo de busca (< 2 caracteres devolve resultados vazios; suporta #conversa e @agente)"
+          },
+          {
+            "name": "limite",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 40
+            },
+            "description": "Máximo total de resultados (1..=100, padrão 40)"
+          },
+          {
+            "name": "area",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identificador da área autorizada para restringir a busca"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "resultados"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "resultados": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "tipo",
+                          "id",
+                          "titulo"
+                        ],
+                        "properties": {
+                          "tipo": {
+                            "type": "string",
+                            "enum": [
+                              "conversa",
+                              "tarefa",
+                              "drive",
+                              "wiki",
+                              "memoria",
+                              "arquivo"
+                            ]
+                          },
+                          "id": {
+                            "type": "string"
+                          },
+                          "titulo": {
+                            "type": "string"
+                          },
+                          "trecho": {
+                            "type": "string"
+                          },
+                          "caminho": {
+                            "type": "string"
+                          },
+                          "quando": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "S-44: entrada.invalida",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido (serviço, so_apps ou área sem permissão)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "recurso.nao_encontrado (área inexistente para administrador)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "S-45: limite.taxa",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "S-44: servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }
