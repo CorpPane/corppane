@@ -1160,3 +1160,61 @@ async fn tc10_15_credencial_agente_por_pedido_e_falha_fechada() {
         "chave do cofre vazou em eventos"
     );
 }
+
+/// #105752: `perfil.conferir` de conta `chave_api` respeita `prazo_s` (sem cortar em 20 s fixos),
+/// devolve `motivo: "initialize_prazo_esgotado"` quando o agente estoura o prazo de `initialize`,
+/// e confirma `autenticado: true` + `opcoes` quando o agente lento termina dentro do prazo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corppane_105752_perfil_conferir_prazo_s_e_motivo_initialize_prazo_esgotado() {
+    let mut a = Ambiente::novo("n2d-105752-prazo").await;
+    a.roteiro("atraso_inicio_ms = 2000\n");
+    politica_n2d(&a, "permitir_perfis_geridos = true");
+    a.subir().await;
+
+    let r = a
+        .cmd(
+            "perfil.criar",
+            json!({"perfil": "c10-lento", "agente": "falso", "tipo": "chave_api"}),
+        )
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    a.srv
+        .estado()
+        .chaves_agente
+        .insert("c10-lento".into(), "sk-chave-teste-105752-valida".into());
+
+    // 1. Com `prazo_s: 1` (init <= 800 ms < 2000 ms): devolve `autenticado: null` e `motivo` tipado.
+    let r_timeout = a
+        .ler(
+            "perfil.conferir",
+            json!({"perfil": "c10-lento", "prazo_s": 1}),
+        )
+        .await;
+    assert_eq!(r_timeout["ok"], true, "{r_timeout}");
+    assert_eq!(
+        r_timeout["resultado"]["autenticado"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        r_timeout["resultado"]["motivo"], "initialize_prazo_esgotado",
+        "estouro de prazo no initialize deve devolver motivo específico: {r_timeout}"
+    );
+
+    // 2. Com `prazo_s: 10` (init <= 8000 ms > 2000 ms): agente lento conclui e confirma `autenticado: true`.
+    let r_ok = a
+        .ler(
+            "perfil.conferir",
+            json!({"perfil": "c10-lento", "prazo_s": 10}),
+        )
+        .await;
+    assert_eq!(r_ok["ok"], true, "{r_ok}");
+    assert_eq!(r_ok["resultado"]["autenticado"], true, "{r_ok}");
+    assert!(
+        r_ok["resultado"].get("motivo").is_none(),
+        "conferência bem-sucedida não deve trazer motivo de falha: {r_ok}"
+    );
+    assert!(
+        r_ok["resultado"]["opcoes"].is_object(),
+        "conferência bem-sucedida deve devolver opções do session/new: {r_ok}"
+    );
+}

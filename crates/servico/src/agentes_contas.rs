@@ -790,7 +790,7 @@ impl GuardaChaveCandidataEmVoo {
         }
         map.insert(
             chave.clone(),
-            (token, segredo, agora + Duration::from_secs(60)),
+            (token, segredo, agora + Duration::from_secs(90)),
         );
         drop(map);
         Ok(Self {
@@ -6759,6 +6759,28 @@ pub async fn verificar_sessao_bloqueada_por_conta(
     Ok(())
 }
 
+/// Prazo do servidor para esperar `perfil.conferir` no nó (alinhado a `prazo_abrir_s`,
+/// pois a conferência sobe o agente ACP e executa `initialize` + `session/new`, como
+/// `sessao.abrir`). Em produção (`prazo_abrir_s = 60`) dá 60 s; nos testes (`prazo_abrir_s = 30`)
+/// dá 30 s.
+pub fn prazo_conferencia_no(srv: &Srv) -> Duration {
+    Duration::from_secs(
+        srv.cfg
+            .prazo_abrir_s
+            .max(srv.cfg.prazo_comando_s)
+            .clamp(5, 60),
+    )
+}
+
+/// `prazo_s` enviado no comando `perfil.conferir` ao nó: fica 5 s abaixo do prazo de espera
+/// do servidor para o motor encerrar e responder com `motivo` estruturado antes do timeout do canal.
+pub fn prazo_conferencia_no_comando_s(srv: &Srv) -> u64 {
+    prazo_conferencia_no(srv)
+        .as_secs()
+        .saturating_sub(5)
+        .clamp(1, 55)
+}
+
 /// Atualiza metadados de identidade mascarada, impressão e plano obtidos de `perfil.conferir` (`EP10-18`).
 pub async fn aplicar_resultado_conferencia_no_banco(
     srv: &Arc<Srv>,
@@ -7007,6 +7029,21 @@ pub async fn aplicar_resultado_conferencia_no_banco(
         .execute(pool)
         .await
         .map_err(|e| traduzir_erro_sql(&e))?;
+        // Se uma conta `chave_api` ficou retida em `ciclo = 'conectando'` (ex.: cliente caiu no
+        // meio da criação antes da efetivação), uma conferência bem-sucedida (`autenticado: true`)
+        // promove o ciclo para `vigente` antes de `recomputar_estado_conta`, evitando conta presa
+        // em `indisponivel (conectando)` mesmo com perfil `pronto`.
+        if auth == Some(true) && !verif_pend {
+            let _ = sqlx::query(
+                "UPDATE agentes_contas \
+                    SET ciclo = 'vigente', conectada_em = COALESCE(conectada_em, ?1), atualizada_em = ?1 \
+                  WHERE conta_id = ?2 AND tipo = 'chave_api' AND ciclo = 'conectando'",
+            )
+            .bind(agora)
+            .bind(conta_id)
+            .execute(pool)
+            .await;
+        }
     } else if opcoes_str.is_some() || imp_local_opt.is_some() {
         sqlx::query(
             "UPDATE agentes_contas_perfis \
@@ -7033,8 +7070,8 @@ pub async fn aplicar_resultado_conferencia_no_banco(
     if let Some(opcoes_val) = res.get("opcoes").filter(|v| v.is_object()) {
         let ids = crate::modelos_descoberta::extrair_modelos_de_opcoes_json(opcoes_val);
         if !ids.is_empty() {
-            let _ = crate::modelos_descoberta::registrar_modelos_provedor(srv, provedor, &ids)
-                .await;
+            let _ =
+                crate::modelos_descoberta::registrar_modelos_provedor(srv, provedor, &ids).await;
         }
     }
     Ok(ResultadoConferenciaBanco::Ok)

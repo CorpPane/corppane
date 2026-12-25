@@ -1368,7 +1368,8 @@
         "prova_isolamento": { "type": "boolean" },
         "ler_opcoes": { "type": "boolean" },
         "ler_url_verificacao": { "type": "boolean" },
-        "confirmar_desbloqueio": { "type": "boolean" }
+        "confirmar_desbloqueio": { "type": "boolean" },
+        "prazo_s": { "type": "integer", "minimum": 1, "maximum": 120 }
       }
     },
     "res_perfil_conferir": {
@@ -1386,7 +1387,8 @@
         "rotulo": { "type": "string" },
         "impressao": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
         "opcoes": { "type": "array", "items": { "type": "object" } },
-        "versao_agente": { "type": "string" }
+        "versao_agente": { "type": "string" },
+        "motivo": { "type": "string" }
       }
     },
     "cmd_revisor_perguntar": {
