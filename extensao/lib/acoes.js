@@ -3019,6 +3019,7 @@ export function criarExecutorAcoes({
               ? est.aprovacoes_pendentes.map((c) => {
                   const classificacao = classificarCartaoAprovacaoMuse(c.texto || c.texto_acao, {
                     cabecalho: c.cabecalho_acao || c.titulo,
+                    termosBloqueados: cfg.muse_termos_bloqueados,
                   });
                   return {
                     ...c,
@@ -3031,6 +3032,7 @@ export function criarExecutorAcoes({
               ? est.pendentes_recolhidos.map((p) => {
                   const classificacao = classificarCartaoAprovacaoMuse(p.texto_acao || p.titulo, {
                     cabecalho: p.titulo,
+                    termosBloqueados: cfg.muse_termos_bloqueados,
                   });
                   return {
                     ...p,
@@ -3168,6 +3170,7 @@ export function criarExecutorAcoes({
             }
             const classificacao = classificarCartaoAprovacaoMuse(cartao.texto || cartao.texto_acao, {
               cabecalho: cartao.cabecalho_acao || cartao.titulo,
+              termosBloqueados: cfg.muse_termos_bloqueados,
             });
             const decisao = decidirAprovacaoMuse(classificacao, politicaMuse);
             if (!decisao.permitido) {
@@ -3243,8 +3246,10 @@ export function criarExecutorAcoes({
             const aprovados = [];
             const bloqueados = [];
             const aguardandoHumano = [];
+            const expiradosOuImutaveis = [];
             const erros = [];
             let cursor = 0;
+            let cursorPendente = 0;
             let iteracoes = 0;
 
             while (aprovados.length < limite && iteracoes < limite + 20) {
@@ -3252,10 +3257,15 @@ export function criarExecutorAcoes({
               let cartao = await executarNaPagina(aba.id, fnMuseInspecionarCartaoAprovacao, [cursor]);
               if (!cartao?.encontrado) {
                 if (expandirPendente) {
-                  const exp = await executarNaPagina(aba.id, fnMuseExpandirPendentePainel, [0]);
+                  const exp = await executarNaPagina(aba.id, fnMuseExpandirPendentePainel, [cursorPendente]);
                   if (exp?.ok) {
                     await aguardarMs(260);
-                    cursor = 0;
+                    const checaNovo = await executarNaPagina(aba.id, fnMuseInspecionarCartaoAprovacao, [cursor]);
+                    if (checaNovo?.encontrado) {
+                      cursorPendente = 0;
+                      continue;
+                    }
+                    cursorPendente += 1;
                     continue;
                   }
                 }
@@ -3268,6 +3278,7 @@ export function criarExecutorAcoes({
               }
               const classificacao = classificarCartaoAprovacaoMuse(cartao.texto || cartao.texto_acao, {
                 cabecalho: cartao.cabecalho_acao || cartao.titulo,
+                termosBloqueados: cfg.muse_termos_bloqueados,
               });
               const decisao = decidirAprovacaoMuse(classificacao, politicaMuse);
               if (!decisao.permitido) {
@@ -3299,6 +3310,16 @@ export function criarExecutorAcoes({
                 cartao.texto,
                 tentarSempre && classificacao === 'leitura',
               ]);
+              if (res?.ok && res.desmontou === false) {
+                expiradosOuImutaveis.push({
+                  indice: cartao.indice,
+                  titulo: cartao.titulo,
+                  classificacao,
+                  motivo: 'Cartão permaneceu montado após o clique (provavelmente expirado ou já encerrado).',
+                });
+                cursor += 1;
+                continue;
+              }
               if (res?.ok) {
                 await armazenamento.registrarAprovacaoMuse?.({
                   titulo: cartao.titulo,
@@ -3333,6 +3354,7 @@ export function criarExecutorAcoes({
                 aprovados,
                 bloqueados,
                 aguardando_humano: aguardandoHumano,
+                expirados_ou_imutaveis: expiradosOuImutaveis,
                 erros,
               },
             };
