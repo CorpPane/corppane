@@ -1089,7 +1089,7 @@ export class PainelAgentes {
     const blocoSessaoChrome = h('label.rotulo', { hidden: conf.redefinicao_modo !== 'chrome_automatico', 'data-bloco': 'redefinicao-chrome-sessao' },
       'Sessão do Chrome (opcional)',
       inpSessaoChrome);
-    return h('section.cartao.cfg-bloco', { 'aria-label': 'Redefinição gratuita de limite' },
+    return h('section.cartao.cfg-bloco', { 'aria-label': 'Redefinição gratuita de limite', 'data-bloco': 'redefinicao-limite' },
       h('h2', 'Redefinição de limite (reset gratuito)'),
       h('div.n4t-linha',
         h('span', 'Quando as contas baterem no limite'),
@@ -1109,7 +1109,7 @@ export class PainelAgentes {
         }, 'fila-redefinicao')),
       apoioRedefinicao,
       blocoSessaoChrome,
-      h('div.acoes', botao('Salvar preferência', { classe: 'primario pequeno', 'data-acao': 'salvar-fila' }, async () => {
+      h('div.acoes', botao('Salvar preferência', { classe: 'primario pequeno', 'data-acao': 'salvar-redefinicao' }, async () => {
         try {
           await mudar('PUT', `${ROTA}/fila`, {
             ...conf,

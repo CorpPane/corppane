@@ -1,5 +1,5 @@
 // Tela /config/agentes + faixa global · redefinição gratuita de limite (banked reset):
-// seletor de política na contingência (desligado | alerta | chrome_automatico),
+// bloco próprio de política (desligado | alerta | chrome_automatico), sem reintroduzir blocoFila,
 // selo/botão no cartão da conta, modal com ações via Chrome / confirmação manual / registro,
 // e menção na faixa global quando todas as contas esgotam.
 
@@ -126,7 +126,7 @@ describe('/config/agentes · Redefinição gratuita de limite', () => {
     assert.match(rotuloRedefinicao({ suportada: true, disponivel: false, ultimo_estado: 'precisa_login' }), /Chrome/i);
   });
 
-  test('blocoFila permite escolher chrome_automatico com confirmação e salva no PUT /fila', async () => {
+  test('blocoRedefinicao permite escolher chrome_automatico com confirmação e salva no PUT /fila sem reintroduzir salvar-fila', async () => {
     const t = await montar({
       contas: [
         { conta_id: 'ct-cl-1', apelido: 'Claude Pro', provedor: 'claude', tipo: 'login_assinatura', escopo_conta: 'pessoal', estado_conta: 'ativa', pode: { manter: true }, etag: 'e1' },
@@ -134,10 +134,15 @@ describe('/config/agentes · Redefinição gratuita de limite', () => {
       limites: [],
     });
     try {
-      const seg = t.raiz.querySelector('[data-seg="fila-redefinicao"]');
+      assert.equal(t.raiz.querySelector('section[aria-label="Ordem de contingência no limite"]'), null, 'não reintroduz blocoFila');
+      assert.equal(t.raiz.querySelector('[data-acao="salvar-fila"]'), null, 'não reintroduz botão Salvar ordem');
+
+      const bloco = t.raiz.querySelector('[data-bloco="redefinicao-limite"]');
+      assert.ok(bloco, 'bloco próprio de redefinição de limite visível');
+      const seg = bloco.querySelector('[data-seg="fila-redefinicao"]');
       assert.ok(seg, 'segmentos de modo de redefinição visíveis');
       assert.equal(seg.querySelector('[data-valor="alerta"]').getAttribute('aria-checked'), 'true', 'padrão é alerta');
-      assert.equal(t.raiz.querySelector('[data-bloco="redefinicao-chrome-sessao"]').hidden, true, 'sessão Chrome oculta em alerta');
+      assert.equal(bloco.querySelector('[data-bloco="redefinicao-chrome-sessao"]').hidden, true, 'sessão Chrome oculta em alerta');
 
       // Clicar em chrome_automatico abre confirmação.
       clicar(seg.querySelector('[data-valor="chrome_automatico"]'));
@@ -148,13 +153,13 @@ describe('/config/agentes · Redefinição gratuita de limite', () => {
       await assentar(20);
 
       assert.equal(seg.querySelector('[data-valor="chrome_automatico"]').getAttribute('aria-checked'), 'true');
-      const blocoSess = t.raiz.querySelector('[data-bloco="redefinicao-chrome-sessao"]');
+      const blocoSess = bloco.querySelector('[data-bloco="redefinicao-chrome-sessao"]');
       assert.equal(blocoSess.hidden, false, 'campo de sessão Chrome aparece em chrome_automatico');
-      const inpSess = t.raiz.querySelector('[data-campo="redefinicao-chrome-sessao"]');
+      const inpSess = bloco.querySelector('[data-campo="redefinicao-chrome-sessao"]');
       inpSess.value = 'chrome-casa';
       inpSess.dispatch('input');
 
-      clicar(t.raiz.querySelector('[data-acao="salvar-fila"]'));
+      clicar(bloco.querySelector('[data-acao="salvar-redefinicao"]'));
       await assentar(30);
       const putFila = t.chamadas.find((c) => c.metodo === 'PUT' && c.url.endsWith('/api/v1/config/agentes/fila'));
       assert.ok(putFila, 'PUT /fila disparado');
