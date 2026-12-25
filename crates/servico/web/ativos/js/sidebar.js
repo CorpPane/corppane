@@ -1,7 +1,6 @@
 // Menu lateral (.rail), seletor de Áreas, bloco dedicado de Orquestração,
 // bloco de Apps (até 6 fixados 20×20 + Mais apps), gaveta mobile e barra inferior fixa (56 px).
 // 100% compatível com CSP C-8 / Trusted Types (PS-C3, PS-C4) e revelação M-73.
-
 import { h, botao, limpar, icone } from './dom.js';
 import {
   estado, ouvir, emitir, normalizarCorArea, validarLista, ESTADOS_RAIL,

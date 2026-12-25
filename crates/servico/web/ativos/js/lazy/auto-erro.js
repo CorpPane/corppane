@@ -21,6 +21,17 @@ const CODIGOS_TRANSITORIOS = new Set([
   'servidor.desligando',
   'servico.iniciando',
 ]);
+// Recursos opcionais ainda não configurados na instalação (não são bug nem pedem agente).
+const CODIGOS_NAO_CONFIGURADOS = new Set([
+  'atualizacao.nao_configurada',
+  'voz.motor_nao_configurado',
+  'hospedagem.nao_configurada',
+  'versoes.sync_nao_configurado',
+  'backup.nao_configurado',
+  'proxy.desabilitado_no_pc',
+  'ajudante.nao_configurado',
+]);
+const RE_CODIGO_NAO_CONFIGURADO = /(?:^|\.)nao_configurad[ao]$/i;
 const CODIGOS_SUBSISTEMA = new Set([
   'terminal.desabilitado',
   'navegador.desabilitado',
@@ -143,6 +154,7 @@ export function erroEhAcionavel(info) {
     if (tipo === 'api' && d.status === 0) return false;
     if (d.caminho && PREFIXOS_IGNORADOS.some((p) => d.caminho.startsWith(p))) return false;
     if (d.status === 503 && CODIGOS_TRANSITORIOS.has(d.codigo)) return false;
+    if (d.codigo && (CODIGOS_NAO_CONFIGURADOS.has(d.codigo) || RE_CODIGO_NAO_CONFIGURADO.test(d.codigo))) return false;
     if (ehErroImportModulo(d.mensagem)) return false;
     if (d.status >= 500) return true;
     if (d.status === 404 && d.codigo === 'recurso.nao_encontrado') return true;

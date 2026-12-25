@@ -84,6 +84,10 @@ describe('auto-erro · despacho automático de agente para erros do CorpPane', (
       { tipo: 'api', caminho: '/sessao-web/entrar', status: 500, erro: new ErroApi(500, { codigo: 'interno', mensagem: 'login' }) },
       { tipo: 'api', caminho: '/api/v1/auth/passkey', status: 500, erro: new ErroApi(500, { codigo: 'interno', mensagem: 'auth' }) },
       { tipo: 'api', caminho: '/saude', status: 503, erro: new ErroApi(503, { codigo: 'indisp', mensagem: 'fora' }) },
+      { tipo: 'api', caminho: '/api/v1/config/atualizacoes/verificar', status: 503, erro: new ErroApi(503, { codigo: 'atualizacao.nao_configurada', mensagem: 'A verificação de atualizações ainda não foi configurada.' }) },
+      { tipo: 'api', caminho: '/api/v1/voz/transcrever', status: 503, erro: new ErroApi(503, { codigo: 'voz.motor_nao_configurado', mensagem: 'Voz não configurada.' }) },
+      { tipo: 'api', caminho: '/api/v1/config/backups', status: 503, erro: new ErroApi(503, { codigo: 'backup.nao_configurado', mensagem: 'Backup não configurado.' }) },
+      { tipo: 'tela', onde: 'Atualizações', status: 503, codigo: 'atualizacao.nao_configurada', mensagem: 'Não configurada.' },
     ];
     const stub = criarStub();
     for (const info of ignorar) {

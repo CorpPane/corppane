@@ -174,8 +174,6 @@ export function participantePrincipal(s) {
   };
 }
 
-// ---------- Primitivas DOM (sem estilo inline e sem HTML por texto) ----------
-
 const PAR_ACAO_FOCO = {
   'equipe-mais': ['equipe-menos', 'equipe-recolher', 'equipe-mais'],
   'equipe-menos': ['equipe-mais', 'equipe-recolher', 'equipe-menos'],
@@ -192,7 +190,6 @@ function focarSemRolar(el) {
   return !doc || doc.activeElement === el;
 }
 
-// Substitui filhos de `cont` preservando foco de teclado (WCAG 2.4.3).
 export function substituirPreservandoFoco(cont, conteudo, fallbackEl = null) {
   if (!cont) return;
   const doc = cont.ownerDocument || (typeof document !== 'undefined' ? document : null);

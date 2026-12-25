@@ -5232,13 +5232,13 @@ mod testes {
     fn resumo_conteudo_abertura_ignora_rotacao_automatica_de_perfil() {
         let base = json!({
             "agente": "claude",
-            "pasta": "/srv/ratoeira/areas/trabalho/produtos/historico-precos",
+            "pasta": "/srv/corppane/areas/trabalho/produtos/exemplo",
             "modo": {"classe": "sem_permissao"},
             "perfil": "c10-ct_conta_a",
         });
         let rotacionado = json!({
             "agente": "claude",
-            "pasta": "/srv/ratoeira/areas/trabalho/produtos/historico-precos",
+            "pasta": "/srv/corppane/areas/trabalho/produtos/exemplo",
             "modo": {"classe": "sem_permissao"},
             "perfil": "c10-ct_conta_b",
         });

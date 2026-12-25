@@ -16,6 +16,9 @@ Wants=network-online.target
 
 [Service]
 Type=exec
+# Inclui ~/.npm-global/bin e ~/.local/bin no PATH para o motor achar os adaptadores ACP e CLIs
+# instalados pelo usuário conforme docs/instalar.md e ONBOARDING-IA.md.
+Environment=PATH=%h/.npm-global/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 # %h é a pasta do usuário. O executável é o da compilação de lançamento
 # copiado para ~/.local/bin (docs/instalar.md).
 ExecStart=%h/.local/bin/motor executar

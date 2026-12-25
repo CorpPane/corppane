@@ -85,7 +85,7 @@ export class VistaCaixa {
     ouvir('estado-limpo', () => this.zerar());
   }
 
-  /** W-95: nada do que a pessoa anterior digitou, escolheu ou viu fica na Caixa. */
+  
   zerar() {
     clearTimeout(this.ag);
     this.ag = null;
@@ -124,7 +124,7 @@ export class VistaCaixa {
     this.agoraCont.textContent = '0';
   }
 
-  /** C-F6: com `somente_leitura` (ou área arquivada) o compositor sai e fica o aviso. */
+  
   aplicarPapel() {
     const pode = podeEscrever();
     this.elCompor.hidden = !pode;
@@ -305,7 +305,7 @@ export class VistaCaixa {
     if (this.campoTexto) this.campoTexto.focus();
   }
 
-  /** N3-A sob demanda; falha não fica guardada. */
+  
   n3aFaz(fn) {
     this.n3aP ||= import('./lazy/n3a-caixa.js').then((m) => (m.ligar(this), m), (e) => {
       this.n3aP = null;
@@ -426,7 +426,7 @@ export class VistaCaixa {
         : h('option', { value: '' }, 'Sem perfil'),
     );
     if (perfis.some((p) => p.nome === ant)) this.selPerfil.value = ant;
-    // `nos-lista` chega a cada sinal das máquinas: só zera se mudou a máquina, o agente ou a conexão
+
     const n = this.nosAutorizados().find((x) => x.no === this.selNo.value);
     const no = n && n.estado_conexao === 'conectado' ? n.no : '';
     if (!this.sonda || this.sonda.no !== no || this.sonda.ag !== ag) {

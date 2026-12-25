@@ -37,7 +37,7 @@
 ## Comece rápido
 
 > [!TIP]
-> **Jeito mais rápido de instalar (Onboarding guiado por IA):** copie e cole o prompt abaixo no Claude Code, Codex, Antigravity, Cursor ou OpenCode. A IA faz uma entrevista curta de topologia, valida pré-requisitos com `scripts/diagnostico-instalacao.sh` e configura tudo passo a passo com você.
+> **Jeito mais rápido de instalar (Onboarding guiado por IA):** copie e cole o prompt abaixo no Claude, Codex, Antigravity, Cursor ou OpenCode. A IA faz uma entrevista curta de topologia, valida pré-requisitos com `scripts/diagnostico-instalacao.sh` e configura tudo passo a passo com você.
 >
 > ```text
 > Quero instalar e configurar o CorpPane a partir de https://github.com/CorpPane/corppane.
@@ -267,7 +267,7 @@ Nomes de produtos e empresas de terceiros citados neste repositório pertencem a
 ### Quick Start
 
 - **Try online (zero install):** [demo.corppane.com](https://demo.corppane.com/)
-- **AI-guided setup (recommended):** paste this into Claude Code, Codex, Antigravity, Cursor, or OpenCode:
+- **AI-guided setup (recommended):** paste this into Claude, Codex, Antigravity, Cursor, or OpenCode:
   ```text
   I want to install and configure CorpPane from https://github.com/CorpPane/corppane.
   Read ONBOARDING-IA.md first and guide me step by step.

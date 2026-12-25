@@ -921,6 +921,41 @@ async fn montar_empresa_json(
     if !srv.banco.listar::<No>(NOS).unwrap_or_default().is_empty() {
         feitos.push("maquinas");
     }
+    let tem_aviso_pareado = sqlx::query_scalar::<_, i64>(
+        "SELECT 1 FROM push_inscricoes LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .is_some()
+        || sqlx::query_scalar::<_, i64>("SELECT 1 FROM aparelhos_tokens_avisos LIMIT 1")
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+    if tem_aviso_pareado {
+        feitos.push("avisos");
+    }
+    let c8 = &srv.cfg.cadernos.c8_instalacao;
+    let tem_instalacao_ok = !c8.repo_dir.trim().is_empty()
+        || !c8.feed_url.trim().is_empty()
+        || sqlx::query_scalar::<_, i64>("SELECT 1 FROM backup_config LIMIT 1")
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        || sqlx::query_scalar::<_, i64>("SELECT 1 FROM backup_execucoes LIMIT 1")
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+    if tem_instalacao_ok {
+        feitos.push("instalacao");
+    }
 
     Ok(json!({
         "ok": true,

@@ -57,6 +57,7 @@
 :root[data-paleta="ambar"] .vis-img-palco[data-fundo-img="xadrez"] { background-color: #1f1f1c; background-image: conic-gradient(#2c2c27 90deg, transparent 90deg 180deg, #2c2c27 180deg 270deg, transparent 270deg); }
 :root[data-paleta="ambar"] .browser-cartao { --browser-selo-bg: rgba(96, 165, 250, 0.18); --browser-selo-cor: #60a5fa; }
 :root[data-paleta="ambar"][data-tema] { --syn-kw: #d4a8ff; --syn-tag: #ff9188; --syn-attr: #f6c16b; --syn-str: #7ee0a8; --syn-num: #79d8f5; --syn-fn: #8ec5ff; --syn-type: #6de0d8; --syn-prop: #a5d2ff; --syn-var: #ff9ed0; --syn-com: #a5a7ad; --syn-meta: #e0b3ff; }
+:root[data-paleta="ambar"] .n3b-consumo { --cons-c0: #f6d419; --cons-c1: #29c090; --cons-c2: #f59e0b; --cons-c3: #60a5fa; --cons-c4: #a78bfa; --cons-c5: #94a3b8; --cons-in: #e9e6dd; --cons-out: #60a5fa; --cons-cg: #fcc447; --cons-cl: #29c090; }
 :root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-ouro { background: linear-gradient(#2b2110 0 62%, #1c150a 62% 100%); }
 :root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-magenta { background: linear-gradient(#2e1222 0 62%, #1c0b15 62% 100%); }
 :root[data-paleta="ambar"] :is(.func-ceu, .ficha-palco).pal-esmeralda { background: linear-gradient(#0d281e 0 62%, #071a13 62% 100%); }

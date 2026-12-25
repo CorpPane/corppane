@@ -215,9 +215,9 @@ opcoes_proibidas = ["extraArgs", "pathToClaudeCodeExecutable", "executable"]
 # do agente: na entrega 3, com `haiku` fixado, uma resposta veio do Opus.
 uso_modelo_meta = "_claude/model"
 # Consumo integrado no CorpPane: medição ativa de cota via
-# `perfil.conferir { ler_uso: true }`, pelo binário ativo em /opt/corppane/adaptadores/bin/claude
+# `perfil.conferir { ler_uso: true }`, pelo binário `claude` no PATH do motor
 # (provado em 2.1.337 e 2.1.357; 0 tokens; parsing do texto devolvido por `/usage --output-format json`).
-comando_uso = { executavel = "/opt/corppane/adaptadores/bin/claude", argumentos = ["-p", "/usage", "--output-format", "json"] }
+comando_uso = { executavel = "claude", argumentos = ["-p", "/usage", "--output-format", "json"] }
 
 [agente.config_imposta]
 # M-56 e regra P-6: onde o agente procura configuração gerenciada no Linux.

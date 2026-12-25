@@ -1,7 +1,6 @@
 // Gerenciador de Abas estilo Navegador + Tela Dividida H/V (data-split 20..80) + Apps isolados (PS-C5).
 // 100% CSP C-8 / Trusted Types (PS-C3, PS-C4), persistência por (pessoa, area) (PS-C2),
 // 1 aba cheia + folha em 3 grupos no mobile (< 1280px).
-
 import { h, botao, limpar, icone } from './dom.js';
 import {
   estado, ouvir, chaveAbasArea, lerPref, salvarPref,
@@ -55,7 +54,6 @@ const ICONE_TIPO = {
   nova: 'novo',
 };
 
-/** Divisão do palco em degraus de 5, limitada a 20..80 (fora disso encosta no limite, B-7). */
 export function validarSplit(v) {
   if (v === null || v === undefined || (typeof v === 'string' && !v.trim())) return '50';
   const n = Number(v);
@@ -66,11 +64,6 @@ export function validarSplit(v) {
 
 const RE_LOOPBACK = /^(127\.0\.0\.1|localhost|\[::1\])$/;
 
-/**
- * PS-C5 (fail-closed): `<iframe>` só para origem `https:` da lista do servidor, fora a do
- * portal; o resto (lista vazia, credencial na URL…) → `null` e aba própria (W-62). Folga:
- * `http:` em loopback com o portal em loopback (testes).
- */
 export function validarOrigemAppIsolado(urlBruta, origensPermitidas = estado.origensAppsPermitidas, origemPortal = typeof location !== 'undefined' ? location.origin : '') {
   if (typeof urlBruta !== 'string' || !urlBruta.trim()) return null;
   if (!Array.isArray(origensPermitidas) || !origensPermitidas.length) return null;
@@ -96,7 +89,6 @@ export function validarOrigemAppIsolado(urlBruta, origensPermitidas = estado.ori
   return u.href;
 }
 
-/** CM-20.5 + PS-C4: cria <iframe> de palco com sandbox e referrerpolicy gravados ANTES do src. */
 export function criarIframeAppIsolado(urlSegura, titulo) {
   const ifr = document.createElement('iframe');
   ifr.className = 'app-iframe';
@@ -189,7 +181,7 @@ export class GerenciadorAbas {
     return null;
   }
 
-  /** Abre ou foca uma aba; com `dividir = true` no desktop >= 1280px abre no 2º painel. */
+  
   abrir(def, { dividir = false, focar = true, persistir = true, push = persistir } = {}) {
     if (!def || !TIPOS_ABA.has(def.tipo)) return null;
     const chave = def.chave || `${def.tipo}:${def.vista || def.sessao || def.caminho || def.slug || this.uid++}`;
@@ -369,9 +361,9 @@ export class GerenciadorAbas {
   limparMidia(el) {
     if (!el) return;
     for (const m of el.querySelectorAll('video, audio')) {
-      try { m.pause(); } catch { /* */ }
+      try { m.pause(); } catch {  }
       m.removeAttribute('src');
-      try { m.load(); } catch { /* */ }
+      try { m.load(); } catch {  }
     }
     for (const ifr of el.querySelectorAll('iframe')) {
       ifr.removeAttribute('src');
@@ -404,7 +396,7 @@ export class GerenciadorAbas {
     }
   }
 
-  /** PS-C2: destrói todos os iframes e mídia antes de trocar de área ou sair. */
+  
   limparTudoParaTroca() {
     for (const { aba } of this.todasAbas()) this.descartarRecursosAba(aba);
     this.iframesApp.clear();
@@ -423,10 +415,7 @@ export class GerenciadorAbas {
     this.areaCarregada = null;
   }
 
-  /**
-   * W-95 (sair / 401): além de `limparTudoParaTroca`, devolve as vistas fixas ao
-   * #vistas-deposito e esvazia o #palco-abas, sem deixar barra de abas nem cartões da pessoa.
-   */
+  
   esvaziarPalco() {
     this.limparTudoParaTroca();
     if (!this.raiz) return;
@@ -572,7 +561,7 @@ export class GerenciadorAbas {
       if (a.slug) out.slug = a.slug;
       if (a.modoAbertura) out.modoAbertura = a.modoAbertura;
       if (a.urlIsolada) {
-        try { out.origemApp = new URL(a.urlIsolada).origin; } catch { /* ignora */ }
+        try { out.origemApp = new URL(a.urlIsolada).origin; } catch {  }
       }
       if (a.origemNav) out.origemNav = a.origemNav; // PS-C2: só origem, sem caminho/query
       if (a.perfilNav) out.perfilNav = a.perfilNav;
@@ -590,7 +579,7 @@ export class GerenciadorAbas {
     };
   }
 
-  /** Salva apenas metadados não sensíveis por (pessoa, area) — PS-C2. */
+  
   salvar() {
     if (!this.areaCarregada || this.areaCarregada !== estado.areaAtiva) return;
     const pessoa = estado.eu && estado.eu.pessoa;
@@ -647,7 +636,7 @@ export class GerenciadorAbas {
     return true;
   }
 
-  /** Restaura abas da área ativa garantindo Caixa como entrada padrão. */
+  
   restaurarParaArea(area = estado.areaAtiva, rotaInicial = null) {
     this.limparTudoParaTroca();
     this.areaCarregada = area;
@@ -1117,7 +1106,7 @@ export class GerenciadorAbas {
       arrastando = true;
       div.classList.add('arrastando');
       if (typeof div.setPointerCapture === 'function' && e.pointerId !== undefined) {
-        try { div.setPointerCapture(e.pointerId); } catch { /* ignora */ }
+        try { div.setPointerCapture(e.pointerId); } catch {  }
       }
     });
     div.addEventListener('pointermove', (e) => {
@@ -1162,7 +1151,7 @@ export class GerenciadorAbas {
       try {
         const obj = JSON.parse(raw);
         if (obj && typeof obj.caminho === 'string' && obj.caminho) return obj;
-      } catch { /* ignora */ }
+      } catch {  }
     }
     const txtDado = e.dataTransfer.getData('text/plain') || '';
     if (txtDado.startsWith('arq:') && txtDado.length > 4) {

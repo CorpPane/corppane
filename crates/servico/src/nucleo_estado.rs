@@ -5093,7 +5093,9 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                                 .find(|a| a.id == area_id_alvo)
                                 .or_else(|| self.areas.first())
                                 .map(|a| PathBuf::from(&a.caminho))
-                                .unwrap_or_else(|| PathBuf::from("/srv/ratoeira/areas/trabalho"));
+                                .unwrap_or_else(|| {
+                                    self.pasta_dados.join("areas").join(area_id_alvo)
+                                });
                             let res = provar_git_fiscal(
                                 &self.nucleo,
                                 email_norm,

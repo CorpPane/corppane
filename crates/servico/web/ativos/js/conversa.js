@@ -34,7 +34,6 @@ const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame 
 export const PAUSA_AVATARES_ROLAGEM_MS = 180;
 export const FLUXO_RESERVA_MS = 500;
 
-/** Linha do fim de turno: "Fim do turno · 45 mil tokens · US$ 0,82 · 0,4% da semana (20x)". */
 export function textoDivisor(motivo, tokens, custoTurno = null) {
   const rotulo = (typeof motivo === 'string' && Object.hasOwn(ROTULO_FIM, motivo) && ROTULO_FIM[motivo]) || 'Fim do turno';
   const partes = [rotulo];
@@ -475,7 +474,7 @@ export class Conversa {
     });
   }
 
-  /** N3-A sob demanda; falha não fica guardada. */
+  
   n3aFaz(fn) {
     this.n3aP ||= import('./lazy/n3a-conversa.js').then((m) => (m.ligar(this), m), (e) => {
       this.n3aP = null;
@@ -489,7 +488,7 @@ export class Conversa {
     return abrirDialogoGastoSessao({ info: this.info, uso: this.uso || {}, origem: this.btUso, turno: this.ultimoTurnoComGasto() });
   }
 
-  /** Último turno com gasto do servidor (para o cache % e o % da semana no diálogo). */
+  
   ultimoTurnoComGasto() {
     const mapa = this.info.gasto && this.info.gasto.por_turno;
     if (!mapa || typeof mapa !== 'object') return null;
@@ -595,7 +594,7 @@ export class Conversa {
     this.erroComp.replaceChildren();
   }
 
-  /** sessao.enviar (C-22) com validação prévia de 200.000 bytes e 16 MiB (S-45). */
+  
   async enviar() {
     if (!podeEscrever()) return; // C-F6
     const texto = this.texto.value;
@@ -679,7 +678,7 @@ export class Conversa {
     preencherSelect(this.selEsforco, oe ? oe.valores.map((v) => ({ valor: v.valor, nome: txt(v.nome) || v.valor })) : [], this.info.esforco || (oe && oe.atual), 'Esforço');
   }
 
-  /** sessao.definir (PATCH), revertendo com aviso se recusado. */
+  
   async definir(campo, sel) {
     if (!podeEscrever()) return; // C-F6
     const anterior = sel.getAttribute('data-atual') || '';
@@ -851,7 +850,7 @@ export class Conversa {
     }
   }
 
-  /** `{ renderizar: false }`: só atualiza o estado; quem chama desenha depois. */
+  
   aplicarDetalhe(det, opcoes = {}) {
     if (!det || typeof det !== 'object') return;
     const campos = ['titulo', 'agente', 'perfil', 'pasta', 'estado', 'modo', 'modelo', 'esforco', 'contexto', 'no', 'anuncio', 'config_imposta', 'interrompida', 'equipe', 'gasto', 'dono', 'substituida_por'];
@@ -937,7 +936,7 @@ export class Conversa {
     for (const d of this.desligar) d();
   }
 
-  /** Aplica um envelope S-41. Deduplicação idempotente por evento_id (W-21). */
+  
   aplicar(env, aoVivo) {
     if (!env || typeof env !== 'object') return;
     const id = Number(env.evento_id);
@@ -1161,7 +1160,7 @@ export class Conversa {
     }
   }
 
-  /** Coalescência por requestAnimationFrame (W-22, W-28). */
+  
   agendar() {
     if (this.agendado) return;
     this.agendado = true;
@@ -1407,7 +1406,6 @@ export class Conversa {
   }
 }
 
-/** Assinatura do estado visível da fila (W-24): só muda quando a fila muda. */
 export function assinaturaFila(f, itens) {
   return JSON.stringify([!!(f && f.parada), (itens || []).map((x) => (x ? [x.item, x.posicao, x.texto] : null))]);
 }
@@ -1438,7 +1436,6 @@ function preencherSelect(sel, opcoes, atual, rotulo) {
   sel.setAttribute('data-atual', atual || '');
 }
 
-/** Bloco de erro padrão (W-27): role=alert + mensagem + código + Tentar de novo. */
 export function blocoErro(e, repetir) {
   emitir('erro-tela', { onde: 'tela do CorpPane', erro: e });
   const pode = !(e instanceof ErroApi) || e.pode_repetir !== false;

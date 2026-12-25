@@ -111,14 +111,12 @@ async function servidorNovo() {
   medidas.inteiro = leituras[0].bytes;
   const antes = Number(await p.porTi());
 
-  // só as leituras da tela principal: a Caixa lê `?aba=caixa` por conta própria, na hora que quiser
-  const tela = (de) => leituras.slice(de).find((l) => !l.q.get('aba'));
   let n = leituras.length;
   area.duvidas.push(duvida(2));
   p.evento();
   const mudou = await ate(async () => Number(await p.porTi()) === antes + 1);
   await p.quieto();
-  const d = tela(n);
+  const d = leituras[n];
   conferir(mudou, `nova: dúvida nova chega à tela pela diferença (Por ti ${antes} → ${await p.porTi()})`);
   conferir(d && d.modo === 'delta' && d.q.get('modo') === 'delta' && d.inm === `W/"${d.q.get('versao')}"`, `nova: o pedido leva versao, modo=delta e If-None-Match (veio ${d && d.modo})`);
   medidas.delta = d && d.bytes;
@@ -131,11 +129,10 @@ async function servidorNovo() {
     for (const el of document.querySelectorAll('#contador-porti, #contador-caixa, #contador-subir, [id^="vista-"]')) window.__obs.observe(el, { childList: true, subtree: true, characterData: true });
   });
   p.evento();
-  await ate(() => tela(n));
+  await ate(() => leituras.length > n);
   await p.quieto();
-  const s = tela(n);
-  conferir(s && s.st === 304, `nova: evento sem mudança volta 304 (veio ${s && s.st})`);
-  medidas.sem_mudanca = s && s.bytes;
+  conferir(leituras[n] && leituras[n].st === 304, `nova: evento sem mudança volta 304 (veio ${leituras[n] && leituras[n].st})`);
+  medidas.sem_mudanca = leituras[n] && leituras[n].bytes;
   conferir(await page.evaluate(() => window.__mexidas) === 0, 'nova: sem mudança, a tela não é redesenhada');
 
   // some e muda: remoção e alteração também chegam
