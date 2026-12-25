@@ -113,8 +113,8 @@ use nucleo_subir::fiscal_subidas::{
     UltimoTurnoRuntime,
 };
 use nucleo_subir::release::{
-    EntradaDeclararEntrega, EntradaSubidaChat, FutSubir, HostReleaseNulo, ServicoSubida,
-    ViaSubida, validar_produto,
+    EntradaDeclararEntrega, EntradaSubidaChat, FutSubir, HostReleaseNulo, ServicoSubida, ViaSubida,
+    validar_produto,
 };
 use nucleo_subir::risco::{
     EntradaRevisarChat, HostRevisaoRisco, PedidoDespachoRevisao, RetornoDespachoRevisao,
@@ -813,6 +813,8 @@ pub struct NucleoDominio {
     adiamento_pendente: Mutex<HashMap<i64, AdiamentoPendente>>,
     pub(crate) lotes_abertura_pendente:
         Mutex<HashMap<i64, crate::nucleo::passo::AberturaLotePendente>>,
+    subidas_ultimo_erro_lote: Mutex<HashMap<i64, String>>,
+    subidas_ultimo_erro_entrega: Mutex<HashMap<i64, String>>,
     rodizio_roteador: AtomicU64,
     estado_orq_em_voo: Arc<Mutex<HashMap<ChaveEstadoOrq, VooEstadoOrq>>>,
     estado_orq_voo_seq: AtomicU64,
@@ -1884,6 +1886,8 @@ impl NucleoDominio {
             backoff_caixa: Mutex::new(HashMap::new()),
             adiamento_pendente: Mutex::new(HashMap::new()),
             lotes_abertura_pendente: Mutex::new(HashMap::new()),
+            subidas_ultimo_erro_lote: Mutex::new(HashMap::new()),
+            subidas_ultimo_erro_entrega: Mutex::new(HashMap::new()),
             rodizio_roteador: AtomicU64::new(0),
             estado_orq_em_voo: Arc::new(Mutex::new(HashMap::new())),
             estado_orq_voo_seq: AtomicU64::new(0),
@@ -1896,6 +1900,50 @@ impl NucleoDominio {
     /// Verdadeiro enquanto o loop cooperativo do roteador da Caixa estiver ativo.
     pub fn roteador_vivo(&self) -> bool {
         self.roteador_loop_vivo.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn anotar_erro_despacho_lote(&self, lote_id: i64, erro: &str) {
+        let txt = erro.trim();
+        if txt.is_empty() {
+            return;
+        }
+        let mut mapa = self
+            .subidas_ultimo_erro_lote
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if mapa.len() >= 256 && !mapa.contains_key(&lote_id) {
+            mapa.clear();
+        }
+        mapa.insert(lote_id, txt.chars().take(240).collect());
+    }
+
+    pub(crate) fn limpar_erro_despacho_lote(&self, lote_id: i64) -> Option<String> {
+        self.subidas_ultimo_erro_lote
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&lote_id)
+    }
+
+    pub(crate) fn anotar_erro_despacho_entrega(&self, entrega_id: i64, erro: &str) {
+        let txt = erro.trim();
+        if txt.is_empty() {
+            return;
+        }
+        let mut mapa = self
+            .subidas_ultimo_erro_entrega
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if mapa.len() >= 256 && !mapa.contains_key(&entrega_id) {
+            mapa.clear();
+        }
+        mapa.insert(entrega_id, txt.chars().take(240).collect());
+    }
+
+    pub(crate) fn limpar_erro_despacho_entrega(&self, entrega_id: i64) -> Option<String> {
+        self.subidas_ultimo_erro_entrega
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&entrega_id)
     }
 
     /// Atualiza o indicador do loop de roteamento (usado pelo guard RAII em `nucleo_passo`).
@@ -3780,13 +3828,12 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                                 executar_em: txt_opt("executar_em"),
                                 no_desktop_slug: txt_opt("no_desktop_slug"),
                                 conversa_id: (ctx.conversa_id > 0).then_some(ctx.conversa_id),
-                                autor_rotulo: Some(ctx.nome.clone()).filter(|s| !s.trim().is_empty()),
+                                autor_rotulo: Some(ctx.nome.clone())
+                                    .filter(|s| !s.trim().is_empty()),
                                 area_trabalho: Some(area.to_owned()),
                                 ..Default::default()
                             };
-                            self.rotinas_so
-                                .chamar_pelo_chat(&pessoa, &ent, t)
-                                .await
+                            self.rotinas_so.chamar_pelo_chat(&pessoa, &ent, t).await
                         }
                         outra => Err(ferramenta_nao_ligada(&format!("rotinas/{outra}"))),
                     }
@@ -3805,7 +3852,8 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                         }
                         Some(ext.area_id.clone())
                     } else if ctx.conversa_id > 0 {
-                        match chamador_da_conversa(&self.nucleo, ctx.conversa_id, email_norm).await?
+                        match chamador_da_conversa(&self.nucleo, ctx.conversa_id, email_norm)
+                            .await?
                         {
                             ChamadorArea::Conversa { area_id, .. }
                                 if !area_id.trim().is_empty() =>
@@ -3860,8 +3908,10 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                             Ok(serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned()))
                         }
                         "cobrar" => {
-                            let ent: EntradaCobrarFiscal = serde_json::from_value(args)
-                                .map_err(|e| Recusa::entrada_invalida(format!("Entrada inválida: {e}")))?;
+                            let ent: EntradaCobrarFiscal =
+                                serde_json::from_value(args).map_err(|e| {
+                                    Recusa::entrada_invalida(format!("Entrada inválida: {e}"))
+                                })?;
                             let res = self.fiscal.cobrar(&pessoa, &ent, t).await?;
                             if let Some(cid) = res.conversa_id {
                                 self.situacao.emitir_da_conversa(cid).await;
@@ -3889,8 +3939,10 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                                     "A ação \"propor_acao\" exige a conversa do funcionário @fiscal-subidas.",
                                 ));
                             }
-                            let ent: EntradaProporAcao = serde_json::from_value(args)
-                                .map_err(|e| Recusa::entrada_invalida(format!("Entrada inválida: {e}")))?;
+                            let ent: EntradaProporAcao =
+                                serde_json::from_value(args).map_err(|e| {
+                                    Recusa::entrada_invalida(format!("Entrada inválida: {e}"))
+                                })?;
                             let res = self
                                 .fiscal
                                 .propor_acao(&pessoa, ctx.conversa_id, &ent, t)
@@ -4931,7 +4983,8 @@ impl RunnerGit for RunnerGitProcesso {
             buf
         });
 
-        let prazo = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(500));
+        let prazo =
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(500));
         let mut timeout = false;
         let status = loop {
             match child.try_wait() {
