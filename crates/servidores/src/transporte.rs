@@ -31,7 +31,8 @@ use zeroize::Zeroizing;
 use crate::cripto::{self, ChaveObservada, HostKeyPinada};
 use crate::dominio::modelo::{EstadoServidor, ModoTransporte};
 use crate::dominio::ssrf_e_transporte::{
-    SaltoProxyJump, montar_argv_cloudflared, validar_binario_cloudflared_caminho_opcoes,
+    SaltoProxyJump, montar_argv_cloudflared, montar_env_cloudflared,
+    parsear_cf_access_service_token, validar_binario_cloudflared_caminho_opcoes,
     validar_cadeia_proxy_jump,
 };
 use crate::ssrf_ssh::{
@@ -103,6 +104,8 @@ pub struct DestinoSsh {
     pub host: String,
     pub porta: u16,
     pub hostname_access: Option<String>,
+    pub cf_access_token_cofre_id: Option<String>,
+    pub cf_access_token_rotacionado_em: i64,
     pub usuario_remoto: String,
     pub chave_cofre_id: String,
     pub chave_rotacionado_em: i64,
@@ -149,6 +152,14 @@ impl Rota {
             if s.transporte == ModoTransporte::NoPonte && !config.ponte_tcp_disponivel {
                 return Err(ErroSsh::de(
                     Recusa::nova(501, "servidor.transporte_indisponivel_no_contrato"),
+                    &s.servidor_id,
+                ));
+            }
+            if s.transporte != ModoTransporte::CloudflaredAccess
+                && s.cf_access_token_cofre_id.is_some()
+            {
+                return Err(ErroSsh::de(
+                    Recusa::entrada_invalida("servidor.cf_access_token_so_cloudflared"),
                     &s.servidor_id,
                 ));
             }
@@ -211,15 +222,30 @@ impl Rota {
                 String::new()
             }
         };
+        let saltos_cf: String = self
+            .saltos
+            .iter()
+            .map(|s| {
+                format!(
+                    "{}:{}",
+                    s.cf_access_token_cofre_id.as_deref().unwrap_or(""),
+                    s.cf_access_token_rotacionado_em
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         let d = &self.destino;
         Ok(format!(
-            "{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}",
             d.transporte.as_str(),
             d.host,
             d.porta,
             d.hostname_access.as_deref().unwrap_or(""),
+            d.cf_access_token_cofre_id.as_deref().unwrap_or(""),
+            d.cf_access_token_rotacionado_em,
             d.no_ponte_id.as_deref().unwrap_or(""),
-            cadeia
+            cadeia,
+            saltos_cf
         ))
     }
 }
@@ -693,17 +719,30 @@ impl Conector {
             .map_err(|r| ErroSsh::de(r, &s.servidor_id))?;
         let hostname = s.hostname_access.as_deref().unwrap_or(&s.host);
         let argv = montar_argv_cloudflared(hostname).map_err(|r| ErroSsh::de(r, &s.servidor_id))?;
+        let token = if let Some(ref cf_id) = s.cf_access_token_cofre_id {
+            let material = self
+                .cofre
+                .abrir(cf_id)
+                .map_err(|r| ErroSsh::de(r, &s.servidor_id))?;
+            let parsed = parsear_cf_access_service_token(&material)
+                .map_err(|r| ErroSsh::de(r, &s.servidor_id))?;
+            drop(material);
+            Some(parsed)
+        } else {
+            None
+        };
         let mut cmd = Command::new(&pin.caminho);
         cmd.args(&argv)
             .env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .env("HOME", "/nonexistent")
-            .env("NO_COLOR", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .process_group(0);
+        for (chave, valor) in montar_env_cloudflared(token.as_ref()) {
+            cmd.env(chave, valor.as_str());
+        }
+        drop(token);
         let mut filho = cmd.spawn().map_err(|_| {
             ErroSsh::de(
                 Recusa::nova(502, "servidor.cloudflared_falhou"),

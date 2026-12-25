@@ -622,3 +622,168 @@ async fn tc13_26_no_ponte_fail_closed_501() -> Res {
     assert_eq!(pool.saude("srv_ponte2601").await, None);
     Ok(())
 }
+
+fn escrever_cloudflared_com_access(
+    dir: &std::path::Path,
+    porta: u16,
+    id_esperado: &str,
+    secret_esperado: &str,
+) -> R<std::path::PathBuf> {
+    let registro = dir.join("argv");
+    let ambiente = dir.join("env");
+    let script = format!(
+        "#!/bin/bash\n\
+         printf '%s\\n' \"$@\" > '{}'\n\
+         env > '{}'\n\
+         if [ \"$TUNNEL_SERVICE_TOKEN_ID\" != '{id_esperado}' ] || [ \"$TUNNEL_SERVICE_TOKEN_SECRET\" != '{secret_esperado}' ]; then\n\
+           echo \"websocket: bad handshake (403) token_recebido=$TUNNEL_SERVICE_TOKEN_SECRET\" >&2\n\
+           exit 1\n\
+         fi\n\
+         exec 3<>/dev/tcp/127.0.0.1/{porta}\n\
+         cat <&3 &\n\
+         cat >&3\n",
+        registro.display(),
+        ambiente.display()
+    );
+    let caminho = dir.join("cloudflared");
+    std::fs::write(&caminho, script)?;
+    std::fs::set_permissions(&caminho, std::fs::Permissions::from_mode(0o700))?;
+    Ok(caminho)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tc13_07b_cloudflared_service_token_via_env_sem_argv_e_sem_vazamento() -> Res {
+    let base = Cenario::novo().await?;
+    let dir = dir_cloudflared()?;
+    let cf_id = "0123456789abcdef0123456789abcdef.access";
+    let cf_secret = "segredoUltraCfAccessTeste20261223aabbccddeeff00112233";
+    let binario = escrever_cloudflared_com_access(dir.path(), base.mock.porta, cf_id, cf_secret)?;
+
+    let mut config = config_teste();
+    config.cloudflared = CloudflaredPinado {
+        caminho: binario,
+        exigir_dono_root: false,
+    };
+
+    let tok_json = format!(r#"{{"client_id":"{cf_id}","client_secret":"{cf_secret}"}}"#);
+    base.cofre.guardar("chv_cf_ok", tok_json.as_bytes());
+    let tok_errado = format!(r#"{{"client_id":"{cf_id}","client_secret":"segredoErradoCanario999999999"}}"#);
+    base.cofre.guardar("chv_cf_errado", tok_errado.as_bytes());
+    base.cofre
+        .guardar("chv_cf_invalido", b"nao-eh-token-segredoVazamentoCanario7777");
+
+    let conector = Arc::new(Conector::novo(
+        config,
+        Arc::clone(&base.resolvedor) as Arc<dyn ResolvedorDns>,
+        Arc::clone(&base.cofre) as Arc<dyn nucleo_servidores::transporte::CofreChaves>,
+    ));
+
+    let mut d = base.destino("srv_cfst01");
+    d.transporte = ModoTransporte::CloudflaredAccess;
+    d.host = "acesso-privado.exemplo.com".to_owned();
+    d.hostname_access = Some("acesso-privado.exemplo.com".to_owned());
+
+    // 1. Sem Service Token: cloudflared retorna 403/bad handshake; erro sanitizado sem vazar stderr
+    let e_sem = falha(conector.conectar(&Rota::direta(d.clone())).await)?;
+    assert_eq!(e_sem.status(), 502);
+    assert!(!format!("{e_sem}").contains("bad handshake"));
+    assert!(!format!("{e_sem:?}").contains(cf_secret));
+
+    // 2. Com token malformado no cofre: 422 antes de disparar cloudflared, sem vazar canário
+    let _ = std::fs::remove_file(dir.path().join("argv"));
+    let mut d_inv = d.clone();
+    d_inv.cf_access_token_cofre_id = Some("chv_cf_invalido".to_owned());
+    let e_inv = falha(conector.conectar(&Rota::direta(d_inv)).await)?;
+    assert_eq!((e_inv.status(), e_inv.codigo()), (422, "servidor.cf_access_token_invalido"));
+    assert!(!format!("{e_inv}").contains("Canario7777"));
+    assert!(!format!("{e_inv:?}").contains("Canario7777"));
+    assert!(
+        !dir.path().join("argv").exists(),
+        "token inválido não deve disparar cloudflared"
+    );
+
+    // 3. Com token errado: cloudflared rejeita (simula 403) e erro NUNCA vaza secret nem stderr
+    let mut d_err = d.clone();
+    d_err.cf_access_token_cofre_id = Some("chv_cf_errado".to_owned());
+    let e_err = falha(conector.conectar(&Rota::direta(d_err)).await)?;
+    assert_eq!(e_err.status(), 502);
+    assert!(!format!("{e_err}").contains("Canario999999999"));
+    assert!(!format!("{e_err:?}").contains("Canario999999999"));
+
+    // 4. Com Service Token válido: conecta, executa comando, argv fixo (zero segredo), env isolado
+    let mut d_ok = d.clone();
+    d_ok.cf_access_token_cofre_id = Some("chv_cf_ok".to_owned());
+    d_ok.cf_access_token_rotacionado_em = 1_700_000_100;
+    let sessao = conector.conectar(&Rota::direta(d_ok.clone())).await?;
+    let mut canal = sessao.canal_sessao().await?;
+    canal.exec(true, "echo via-cf-service-token").await?;
+    let mut saida = Vec::new();
+    while let Some(m) = canal.wait().await {
+        match m {
+            russh::ChannelMsg::Data { data } => saida.extend_from_slice(&data),
+            russh::ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        String::from_utf8_lossy(&saida).trim(),
+        "via-cf-service-token"
+    );
+
+    let argv = std::fs::read_to_string(dir.path().join("argv"))?;
+    assert_eq!(
+        argv.lines().collect::<Vec<_>>(),
+        ["access", "ssh", "--hostname", "acesso-privado.exemplo.com"]
+    );
+    assert!(
+        !argv.contains(cf_id) && !argv.contains(cf_secret),
+        "argv jamais pode conter id/secret: {argv}"
+    );
+
+    let env = std::fs::read_to_string(dir.path().join("env"))?;
+    assert!(env.lines().any(|l| l == "HOME=/nonexistent"), "{env}");
+    assert!(
+        env.lines()
+            .any(|l| l == format!("TUNNEL_SERVICE_TOKEN_ID={cf_id}")),
+        "{env}"
+    );
+    assert!(
+        env.lines()
+            .any(|l| l == format!("TUNNEL_SERVICE_TOKEN_SECRET={cf_secret}")),
+        "{env}"
+    );
+    assert!(
+        !env.contains("CARGO") && !env.contains("SSH_AUTH_SOCK"),
+        "{env}"
+    );
+    sessao.encerrar(Duration::from_secs(2)).await;
+
+    // 5. Transporte direto com cf_access_token_cofre_id é barrado na validação da rota (400)
+    let mut d_dir = base.destino("srv_cfdir02");
+    d_dir.cf_access_token_cofre_id = Some("chv_cf_ok".to_owned());
+    let e_dir = falha(conector.conectar(&Rota::direta(d_dir)).await)?;
+    assert_eq!(
+        (e_dir.status(), e_dir.codigo()),
+        (400, "servidor.cf_access_token_so_cloudflared")
+    );
+
+    // 6. Rotação de cf_access_token_rotacionado_em muda a chave do pool (abre nova conexão)
+    let pool = nucleo_servidores::pool::Pool::novo(Arc::clone(&conector), LimitesPool::default());
+    let e1 = pool.emprestar(&Rota::direta(d_ok.clone())).await?;
+    let id1 = e1.conexao_id;
+    drop(e1);
+    let e2 = pool.emprestar(&Rota::direta(d_ok.clone())).await?;
+    assert_eq!(e2.conexao_id, id1, "mesma rotação reaproveita conexão");
+    drop(e2);
+    let mut d_rot = d_ok;
+    d_rot.cf_access_token_rotacionado_em = 1_700_000_200;
+    let e3 = pool.emprestar(&Rota::direta(d_rot)).await?;
+    assert_ne!(
+        e3.conexao_id, id1,
+        "rotação do Service Token deve abrir conexão nova"
+    );
+    drop(e3);
+    pool.encerrar_tudo().await;
+
+    Ok(())
+}
