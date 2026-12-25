@@ -840,6 +840,19 @@ async fn reconciliar_leitura_uso(
             .or_else(|| fallback.filter(|v| *v > agora))
             .unwrap_or(agora + VOLTA_PADRAO_S)
     };
+    // Trava que já venceu (`volta_efetiva_em <= agora`) não volta a valer por leitura que não prova
+    // limite. Antes, a 1ª leitura `< 100%` depois do vencimento empurrava a trava para a virada da
+    // janela lida (ou `agora + VOLTA_PADRAO_S`). Com a trava de novo em vigor, a leitura da outra
+    // janela deixava de valer (`H6(3)`) e a conta nunca mais saía do limite: em 20/12/2026 as duas
+    // contas Claude estavam presas desde a véspera, uma com 2% de uso. Trava em vigor fica como
+    // está; linha sem trava gravada segue com o fallback futuro, porque a escolha de conta trata
+    // `NULL` como presa.
+    let manter_trava = |volta_janela: Option<i64>| -> Option<i64> {
+        match atual.volta_efetiva_em {
+            Some(vencida) if vencida <= agora => Some(vencida),
+            outra => Some(volta_futura(outra, volta_janela)),
+        }
+    };
     let volta_ev_futura = volta_em_opt.filter(|v| *v > agora);
     let pct_confiavel_para_limpar = ts_janela_opt.is_some_and(|t| t > erro_em);
 
@@ -912,9 +925,16 @@ async fn reconciliar_leitura_uso(
             } else if m5_pos && ms_pos && u5 < 100.0 && us < 100.0 {
                 (estado_livre_ou_aviso(u5, us), None, "", "leitura_uso")
             } else {
+                // Só a leitura que chega em 100% (aqui, a de `5h`) arma a trava até a virada da
+                // janela; abaixo disso a trava fica como está, para a outra janela poder confirmar.
+                let volta = if pct >= 100.0 {
+                    Some(volta_futura(atual.volta_efetiva_em, v5))
+                } else {
+                    manter_trava(v5)
+                };
                 (
                     "limitado_5h",
-                    Some(volta_futura(atual.volta_efetiva_em, v5)),
+                    volta,
                     "limitado_janela_desconhecida",
                     &atual.fonte_ultima_marca,
                 )
@@ -922,9 +942,15 @@ async fn reconciliar_leitura_uso(
         } else if atual.estado_grupo == "limitado_semanal" {
             if !eh_semanal {
                 // Leitura `5h < 100%` NUNCA limpa `limitado_semanal` (`EP12-05`, `TC12-17`, `TC6-25`)!
+                // Também não rearma a trava vencida: só a de `5h` em 100% trava de novo.
+                let volta = if pct >= 100.0 {
+                    Some(volta_futura(atual.volta_efetiva_em, vs))
+                } else {
+                    manter_trava(vs)
+                };
                 (
                     "limitado_semanal",
-                    Some(volta_futura(atual.volta_efetiva_em, vs)),
+                    volta,
                     &atual.ultimo_erro_codigo,
                     &atual.fonte_ultima_marca,
                 )
@@ -949,7 +975,7 @@ async fn reconciliar_leitura_uso(
             } else {
                 (
                     "limitado_semanal",
-                    Some(volta_futura(atual.volta_efetiva_em, vs)),
+                    manter_trava(vs),
                     &atual.ultimo_erro_codigo,
                     &atual.fonte_ultima_marca,
                 )
@@ -964,10 +990,11 @@ async fn reconciliar_leitura_uso(
                         "leitura_uso",
                     )
                 } else {
-                    // Leitura `semanal < 100%` NUNCA limpa `limitado_5h` (`EP12-05`)!
+                    // Leitura `semanal < 100%` NUNCA limpa `limitado_5h` (`EP12-05`)! Também não
+                    // rearma a trava vencida (conta sem sessão de 5 h ativa só manda a semanal).
                     (
                         "limitado_5h",
-                        Some(volta_futura(atual.volta_efetiva_em, v5)),
+                        manter_trava(v5),
                         &atual.ultimo_erro_codigo,
                         &atual.fonte_ultima_marca,
                     )
@@ -993,7 +1020,7 @@ async fn reconciliar_leitura_uso(
             } else {
                 (
                     "limitado_5h",
-                    Some(volta_futura(atual.volta_efetiva_em, v5)),
+                    manter_trava(v5),
                     &atual.ultimo_erro_codigo,
                     &atual.fonte_ultima_marca,
                 )
