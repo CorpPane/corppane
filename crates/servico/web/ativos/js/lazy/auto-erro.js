@@ -1,7 +1,7 @@
 // Despacho automático de agente para corrigir erros acionáveis do CorpPane
-// (falhas HTTP de API, blocos de erro de tela e exceções JS não tratadas),
-// com deduplicação, cooldown, teto de rajada/sessão, disjuntor anti-loop,
-// redação de segredos e sanitização M-73.
+// (falhas HTTP de API, blocos de erro de tela e exceções JS não tratadas, menos as
+// lançadas por extensões do navegador), com deduplicação, cooldown, teto de rajada/sessão,
+// disjuntor anti-loop, redação de segredos e sanitização M-73.
 // Módulo lazy (0 bytes na Faixa 1, C-33). CSP C-8 / Trusted Types / W-95.
 
 import { chamar, aoErroApi, ErroApi, novaChave, versaoAtivos as versaoAtivosServidor, ehErroImportModulo } from '../api.js';
@@ -30,6 +30,14 @@ const CODIGOS_SUBSISTEMA = new Set([
 const CODIGOS_ENTRADA = new Set(['pedido.invalido', 'contrato.campo_invalido']);
 const RE_ENTRADA_BUG = /unknown field|JSON inv[áa]lido|missing field/i;
 const RE_JS_IGNORADO = /ResizeObserver loop|^Script error\.?$/i;
+// Scripts de extensão do navegador que rodam dentro da página (carteira cripto, bloqueador,
+// tradutor): `chrome-extension://` (Chrome, Edge, Brave, Opera), `moz-extension://` (Firefox),
+// `safari-web-extension://` e `webkit-masked-url://` (o Safari mascara a URL da extensão na pilha),
+// `ms-browser-extension://` (Edge antigo) e os internos `chrome://` e `resource://`.
+const RE_URL_EXTENSAO = /^(?:[a-z]+-)*extension:\/\/|^(?:webkit-masked-url|chrome|resource):\/\//i;
+const RE_URL = /[a-z][a-z0-9+.-]*:\/\/[^\s()]+/i;
+// Quadro do Firefox e do Safari: `função@url:linha:coluna`, `@url…` ou só `url…`.
+const RE_QUADRO_URL = /^(?:[^@]*@)?([a-z][a-z0-9+.-]*:\/\/[^\s()]+)/i;
 const CODIGO_ABA_DESATUALIZADA = 'auto_erro.cliente_desatualizado';
 
 const CANAL_NOME = 'corppane.auto-erro';
@@ -86,9 +94,41 @@ function dadosErro(info = {}) {
   const caminho = String(info.caminho || '').split('?')[0].split('#')[0];
   const metodo = String(info.metodo || '').toUpperCase();
   const stack = String(info.stack || (e && e.stack) || '');
+  const arquivo = String(info.arquivo || '');
   const rede = !!(e && e.rede === true);
   const abortado = !!(e && e.name === 'AbortError');
-  return { ehApi, status, codigo, mensagem, caminho, metodo, stack, rede, abortado };
+  return { ehApi, status, codigo, mensagem, caminho, metodo, stack, arquivo, rede, abortado };
+}
+
+/**
+ * URL do primeiro quadro da pilha que tem URL: o script onde o erro foi lançado. Pula a linha
+ * da mensagem (V8) e os quadros nativos (`Object.defineProperty (<anonymous>)`, `[native code]`).
+ */
+export function urlOrigemDaPilha(stack) {
+  const linhas = String(stack || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  const v8 = linhas.some((l) => /^at\s/.test(l));
+  for (const l of linhas) {
+    if (v8) {
+      if (!/^at\s/.test(l)) continue;
+      const m = RE_URL.exec(l);
+      if (m) return m[0];
+    } else {
+      const m = RE_QUADRO_URL.exec(l);
+      if (m) return m[1];
+    }
+  }
+  return '';
+}
+
+/**
+ * O erro JS veio de um script de extensão do navegador (ex.: duas carteiras cripto disputando
+ * `window.ethereum`): não é do CorpPane e não há o que corrigir aqui. Vale o arquivo do evento
+ * `error` e o primeiro quadro com URL da pilha; quando há os dois, os dois têm de ser de extensão.
+ * Erro lançado no nosso código continua acionável mesmo que uma extensão apareça mais abaixo na pilha.
+ */
+export function origemEhExtensao(arquivo, stack) {
+  const origens = [String(arquivo || '').trim(), urlOrigemDaPilha(stack)].filter(Boolean);
+  return origens.length > 0 && origens.every((u) => RE_URL_EXTENSAO.test(u));
 }
 
 /** Decide se o erro merece despacho automático para um agente corrigir. */
@@ -117,6 +157,7 @@ export function erroEhAcionavel(info) {
     if (!msg) return false;
     if (RE_JS_IGNORADO.test(msg)) return false;
     if (ehErroImportModulo(msg)) return false;
+    if (origemEhExtensao(d.arquivo, d.stack)) return false;
     return true;
   }
 
@@ -351,6 +392,7 @@ export function ligarAutoErro() {
       despacharErroAuto({
         tipo: 'js',
         mensagem,
+        arquivo: ev && typeof ev.filename === 'string' ? ev.filename : '',
         stack: err && err.stack ? String(err.stack) : '',
         erro: err || null,
       });

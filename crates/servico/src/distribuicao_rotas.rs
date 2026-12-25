@@ -40,7 +40,7 @@ use sqlx::Row;
 use crate::Srv;
 use crate::api::{ErroApi, ler_no};
 use crate::autenticacao::Ator;
-use crate::config::validar_area_id;
+use crate::config::{Papel, TipoAtor, validar_area_id};
 use crate::i2_comum::{exigir_acao, exigir_humano, exigir_nivel3, json_corpo};
 use crate::seguranca::{Credencial, Identidade};
 use crate::util;
@@ -601,6 +601,200 @@ async fn auditar(
     Ok(())
 }
 
+/// Último componente de um caminho absoluto Linux ou Windows (ignorando barras finais).
+fn ultimo_segmento_pasta(caminho: &str) -> Option<&str> {
+    let limpo = caminho.trim().trim_end_matches(['/', '\\']);
+    if limpo.is_empty() {
+        return None;
+    }
+    let seg = limpo.rsplit(['/', '\\']).next().unwrap_or(limpo);
+    if seg.is_empty() || seg.ends_with(':') {
+        None
+    } else {
+        Some(seg)
+    }
+}
+
+/// Extrai caminhos absolutos válidos de `retrato["politica"]["pastas_permitidas"]`.
+pub(crate) fn extrair_pastas_permitidas(retrato: &Value) -> Vec<String> {
+    let Some(arr) = retrato
+        .get("politica")
+        .and_then(|p| p.get("pastas_permitidas"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            let t = s.trim();
+            if raiz_no_valida(t) && !out.iter().any(|x| x == t) {
+                out.push(t.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// Escolhe vínculos automáticos `(area_id, raiz_no)` para um nó recém-pareado sem nenhum vínculo
+/// ainda em `nos_areas`:
+/// 1) Cada área ativa cujo `id` casa com o último segmento de uma pasta permitida
+///    (ex.: `/home/ana/corppane/areas/trabalho` ou `/workspaces/trabalho` → `trabalho`).
+/// 2) Se nenhuma casou pelo nome e há exatamente uma pasta permitida, vincula essa pasta à área
+///    `trabalho` (ou à única área ativa), cobrindo quem escolheu uma pasta existente com outro nome.
+pub(crate) fn escolher_vinculos_padrao(
+    pastas_permitidas: &[String],
+    areas_ids: &[String],
+) -> Vec<(String, String)> {
+    let validas: Vec<&String> = pastas_permitidas
+        .iter()
+        .filter(|p| raiz_no_valida(p))
+        .collect();
+    if validas.is_empty() || areas_ids.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for area in areas_ids {
+        if !validar_area_id(area) {
+            continue;
+        }
+        if let Some(pasta) = validas.iter().find(|p| {
+            ultimo_segmento_pasta(p)
+                .is_some_and(|seg| seg.eq_ignore_ascii_case(area))
+        }) {
+            out.push((area.clone(), (*pasta).clone()));
+        }
+    }
+    if out.is_empty() && validas.len() == 1 {
+        let alvo = areas_ids
+            .iter()
+            .find(|a| a.as_str() == "trabalho")
+            .or_else(|| (areas_ids.len() == 1).then(|| &areas_ids[0]));
+        if let Some(area) = alvo
+            && validar_area_id(area)
+        {
+            out.push((area.clone(), validas[0].clone()));
+        }
+    }
+    out
+}
+
+/// Vincula automaticamente um nó ativo recém-pareado às áreas correspondentes às suas
+/// `pastas_permitidas` quando o nó ainda não possui nenhuma entrada em `nos_areas`.
+///
+/// Sem efeito (0 consultas SQL) no sinal de vida reduzido de 30 s (que não traz `politica`),
+/// e sem sobrescrever nada quando o nó já tem vínculos manuais.
+pub(crate) async fn vincular_areas_padrao_do_no(srv: &Srv, no_id: &str, retrato: &Value) {
+    let pastas = extrair_pastas_permitidas(retrato);
+    if pastas.is_empty() || !util::id_valido(no_id) {
+        return;
+    }
+    let Some(nucleo) = srv.nucleo.get() else {
+        return;
+    };
+    let pool = srv.banco.pool_nucleo();
+    let ja_tem: Option<i64> = sqlx::query_scalar("SELECT 1 FROM nos_areas WHERE no_id = ?1 LIMIT 1")
+        .bind(no_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+    if ja_tem.is_some() {
+        return;
+    }
+    let Ok(no) = ler_no(srv, no_id) else {
+        return;
+    };
+    if no.estado != "ativo" {
+        return;
+    }
+    let conta: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT papel, escopo_acesso, estado FROM auth_contas WHERE pessoa = ?1 LIMIT 1",
+    )
+    .bind(&no.dono)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let papel = match conta {
+        Some((p, escopo, estado)) => {
+            if estado != "ativa" || escopo == "so_apps" {
+                return;
+            }
+            if p == "administrador" {
+                Papel::Administrador
+            } else {
+                Papel::Usuario
+            }
+        }
+        None => Papel::Administrador,
+    };
+    let ator = Ator {
+        pessoa: no.dono.clone(),
+        nome: no.dono.clone(),
+        papel,
+        tipo_ator: TipoAtor::Pessoa,
+        escopos: Vec::new(),
+    };
+    let Ok(areas_lista) = nucleo.areas_srv.listar_para_ator(&ator, false).await else {
+        return;
+    };
+    let areas_ids: Vec<String> = areas_lista
+        .into_iter()
+        .filter(|(_, p, _)| p.as_deref() != Some("somente_leitura"))
+        .map(|(a, _, _)| a.id)
+        .collect();
+    let vinculos = escolher_vinculos_padrao(&pastas, &areas_ids);
+    if vinculos.is_empty() {
+        return;
+    }
+    if crate::agentes_contas::garantir_no_em_nos_usuarios_so(srv, no_id)
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let agora = util::agora_unix();
+    let Ok(mut tx) = pool.begin().await else {
+        return;
+    };
+    let mut inseridos = 0usize;
+    for (area_id, raiz_no) in &vinculos {
+        let Ok(r) = sqlx::query(
+            "INSERT OR IGNORE INTO nos_areas \
+             (no_id, area_id, raiz_no, teto_sessoes, ligado_por, ligado_em, atualizado_em) \
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?5)",
+        )
+        .bind(no_id)
+        .bind(area_id)
+        .bind(raiz_no)
+        .bind(&no.dono)
+        .bind(agora)
+        .execute(&mut *tx)
+        .await
+        else {
+            continue;
+        };
+        if r.rows_affected() > 0 {
+            inseridos += 1;
+            let _ = auditar(
+                &mut tx,
+                &no.dono,
+                "dist:no_area",
+                "nos.area.ligado_auto",
+                &format!("{no_id}@{area_id}"),
+                &json!({ "no": no_id, "area": area_id, "raiz_no": raiz_no, "automatico": true }),
+            )
+            .await;
+        }
+    }
+    if inseridos > 0 && tx.commit().await.is_ok() {
+        util::registrar(&format!(
+            "nó {no_id}: {inseridos} área(s) padrão vinculada(s) automaticamente pela política do nó"
+        ));
+    }
+}
+
 #[cfg(test)]
 mod testes {
     #![allow(clippy::unwrap_used)]
@@ -667,5 +861,55 @@ mod testes {
         ))
         .unwrap_err();
         assert_eq!(e.status, 400);
+    }
+
+    #[test]
+    fn escolher_vinculos_padrao_casa_por_slug_e_fallback_pasta_unica() {
+        let areas = vec!["trabalho".to_owned(), "marketing".to_owned()];
+
+        // Pasta padrão Linux (~corppane/areas/trabalho) e Windows container (/workspaces/trabalho)
+        assert_eq!(
+            escolher_vinculos_padrao(
+                &["/home/ana/corppane/areas/trabalho".to_owned()],
+                &areas,
+            ),
+            vec![(
+                "trabalho".to_owned(),
+                "/home/ana/corppane/areas/trabalho".to_owned()
+            )]
+        );
+        assert_eq!(
+            escolher_vinculos_padrao(
+                &[
+                    "/workspaces/trabalho".to_owned(),
+                    "/workspaces/marketing".to_owned()
+                ],
+                &areas,
+            ),
+            vec![
+                ("trabalho".to_owned(), "/workspaces/trabalho".to_owned()),
+                ("marketing".to_owned(), "/workspaces/marketing".to_owned()),
+            ]
+        );
+
+        // Pasta existente única com outro nome (ex.: /home/ana/meu-repo) cai no fallback da área trabalho
+        assert_eq!(
+            escolher_vinculos_padrao(&["/home/ana/meu-repo".to_owned()], &areas),
+            vec![("trabalho".to_owned(), "/home/ana/meu-repo".to_owned())]
+        );
+
+        // Múltiplas pastas sem match de slug não adivinham área errada
+        assert!(
+            escolher_vinculos_padrao(
+                &["/home/ana/a".to_owned(), "/home/ana/b".to_owned()],
+                &areas,
+            )
+            .is_empty()
+        );
+
+        // Caminhos inválidos são ignorados
+        assert!(
+            escolher_vinculos_padrao(&["relativo/trabalho".to_owned()], &areas).is_empty()
+        );
     }
 }

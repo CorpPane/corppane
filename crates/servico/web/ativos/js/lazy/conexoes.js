@@ -78,13 +78,17 @@ export class VistaConexoes {
     const barra = h('div.sub-abas', { role: 'tablist', 'aria-label': 'Sub-vistas de Conexões' },
       SUBVISTAS_CONEXOES.map(([id, rot]) => {
         const cont = h('span.sub-cont.n4t-cont', { hidden: true, 'data-cont': id });
-        const b = h('button.sub-aba', {
-          type: 'button',
+        const b = h('a.sub-aba', {
+          href: rotaSubvistaConexoes(id),
           role: 'tab',
           'aria-selected': id === this.subvista ? 'true' : 'false',
           'data-subvista': id,
         }, rot, cont);
-        b.addEventListener('click', () => this.definirSubvista(id, true));
+        b.addEventListener('click', (e) => {
+          if (e && (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey)) return;
+          if (e) e.preventDefault();
+          this.definirSubvista(id, true);
+        });
         this.abas.set(id, b);
         this.conts.set(id, cont);
         return b;

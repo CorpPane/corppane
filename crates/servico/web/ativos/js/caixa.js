@@ -10,6 +10,7 @@ import {
 import {
   estado, ouvir, emitir, souDonoOuAutorizado, atualizarSessao, pendentesDaSessao, sessaoParada,
   sessaoFixada, sessaoNaoLida, lerPastaSalva, salvarPastaNo, logado, aindaValido, podeEscrever, nomeMaquina, rotuloNo,
+  resolverPastasParaArea, pastaInvalidaParaArea, rotuloPerfilCredencial,
 } from './estado.js';
 import { api, Intencao, ErroApi, mensagemAmigavel, resultadoDe, noEstadoDe } from './api.js';
 import { avisar } from './dialogos.js';
@@ -358,7 +359,8 @@ export class VistaCaixa {
     this.estadoNo = n && n.ultimo_estado && typeof n.ultimo_estado === 'object' ? n.ultimo_estado : null;
     if (n) {
       const salva = lerPastaSalva(n.no);
-      if (salva) this.campoPasta.value = salva;
+      if (salva && !pastaInvalidaParaArea(salva)) this.campoPasta.value = salva;
+      else if (pastaInvalidaParaArea(this.campoPasta.value)) this.campoPasta.value = '';
     }
     this.preencherNo();
     if (n && n.estado_conexao === 'conectado' && logado()) {
@@ -389,14 +391,16 @@ export class VistaCaixa {
     );
     if (agentes.some((a) => a.agente === agAnt)) this.selAgente.value = agAnt;
 
-    const pastas = Array.isArray(pol.pastas_permitidas) ? pol.pastas_permitidas.filter((p) => typeof p === 'string') : [];
+    const pastas = resolverPastasParaArea(pol.pastas_permitidas);
     limpar(this.listaPastas, pastas.map((p) => h('option', { value: p })));
     limpar(this.sugestoesPasta, pastas.map((p) => botao(resumoPasta(p) || p, { classe: 'pequeno', title: p, 'data-pasta': p }, () => {
       this.campoPasta.value = p;
       if (this.selNo.value) salvarPastaNo(this.selNo.value, p);
       this.campoPasta.focus();
     })));
-    if (!this.campoPasta.value && pastas.length) this.campoPasta.value = pastas[0];
+    if ((!this.campoPasta.value || pastaInvalidaParaArea(this.campoPasta.value)) && pastas.length) {
+      this.campoPasta.value = pastas[0];
+    }
 
     const modPerm = Array.isArray(pol.modos_permitidos) ? pol.modos_permitidos : null;
     const classes = CLASSES_OFERECIDAS.filter((c) => c === 'pergunta_sempre' || !modPerm || modPerm.includes(c));
@@ -415,7 +419,7 @@ export class VistaCaixa {
     const ant = this.selPerfil.value;
     limpar(this.selPerfil,
       perfis.length
-        ? perfis.map((p) => h('option', { value: p.nome }, `${txt(p.nome)} · ${txt(p.tipo)}`))
+        ? perfis.map((p) => h('option', { value: p.nome }, rotuloPerfilCredencial(p, false)))
         : h('option', { value: '' }, 'Sem perfil'),
     );
     if (perfis.some((p) => p.nome === ant)) this.selPerfil.value = ant;

@@ -1,0 +1,153 @@
+/* Conversa no celular (@container conversa <= 620px). Leo, iPhone, 23/12/2026
+   (tarefa nucleo-portal-celular-topo-e-caixa-apertam-conversa-20261223).
+   - Topo fixo em 2 linhas: título com estado e ações; abas. Modelo, #id, custo, acesso total,
+     contexto, cache, política gerenciada e plano abrem no botão "Detalhes"
+     (js/lazy/n3a-celular.js põe data-n3a-gaveta="aberta" na raiz da conversa).
+   - Caixa de texto: Parar e Enviar só com o ícone, até 25% da altura (com o teclado aberto,
+     data-n3a-teclado, ~25% da parte visível) e rolando por dentro; ferramentas e ajustes numa linha.
+   Tokens da paleta, sem estilo inline, textos >= 13px e alvos de toque >= 44px; vh antes de cada dvh
+   para navegador sem dvh. */
+
+/* Fora do celular o topo largo já mostra tudo: o botão da gaveta e a pílula de custo não aparecem. */
+.n3a-cel-mais,
+.n3a-cel-gasto {
+  display: none;
+}
+
+@container conversa (max-width: 620px) {
+  /* ---------- linha 1: voltar, avatar, título com estado e ações, sem quebrar ---------- */
+  .conv-topo > .conv-linha {
+    order: -2;
+    flex-wrap: nowrap;
+    height: auto;
+    min-height: 48px;
+    padding: 2px 6px;
+    gap: 4px;
+  }
+  .conv-topo > .conv-linha > .conv-id {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .conv-topo .conv-acoes {
+    margin-left: 0;
+    gap: 2px;
+  }
+  /* o custo vai para a gaveta (pílula na faixa de identidade) */
+  .conv-topo .conv-acoes > .uso-botao {
+    display: none;
+  }
+  /* linha 2: as abas logo abaixo do título; o resto do topo vem depois delas, na gaveta */
+  .conv-topo > .cvp-vistas {
+    order: -1;
+  }
+
+  .n3a-cel-mais:not([hidden]) {
+    display: inline-flex;
+    gap: 2px;
+  }
+  .n3a-cel-mais > .icone-svg {
+    transition: transform 140ms ease-out;
+  }
+  .n3a-cel-mais[aria-expanded="true"] > .icone-svg:last-child {
+    transform: rotate(180deg);
+  }
+  /* acesso total ligado: o escudo fica à vista no topo mesmo com a gaveta recolhida */
+  .n3a-cel-mais.n3a-cel-alerta {
+    width: auto;
+    padding: 0 8px;
+    border-color: var(--vez-linha);
+    background: var(--erro-suave);
+    color: var(--erro-texto);
+  }
+
+  .n3a-cel-gasto:not([hidden]) {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    min-height: var(--alt);
+    padding: 2px 10px;
+    border: 1px solid var(--linha-botao);
+    border-radius: 999px;
+    background: var(--campo);
+    color: var(--texto);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  /* ---------- gaveta recolhida: o que sai do topo ---------- */
+  .painel-conversa:not([data-n3a-gaveta="aberta"]) :is(.n3a-cab-ident-bar, .n3a-topo-acesso-mob, .plano-faixa, .conv-mae-slot) {
+    display: none;
+  }
+  /* política gerenciada (a faixa de reconexão e a de erro continuam à vista) */
+  .painel-conversa:not([data-n3a-gaveta="aberta"]) .conv-faixas > .faixa.marca {
+    display: none;
+  }
+  .painel-conversa:not([data-n3a-gaveta="aberta"]) .conv-faixas:not(:has(> :not([hidden]):not(.faixa.marca))) {
+    display: none;
+  }
+  /* contexto e cache (limite da conta e 2º plano continuam à vista) */
+  .painel-conversa:not([data-n3a-gaveta="aberta"]) .n3a-barra > :is(.n3a-ctx, .n3a-cache) {
+    display: none;
+  }
+  .painel-conversa:not([data-n3a-gaveta="aberta"]) .n3a-barra:not(:has(> :not(.n3a-ctx, .n3a-cache))) {
+    display: none;
+  }
+
+  /* ---------- caixa de texto ---------- */
+  /* Parar e Enviar/Pôr na fila só com o ícone (o nome fica no rótulo acessível) */
+  .comp-linha > .botao:is([data-acao="parar"], [data-acao="enviar"]) {
+    width: var(--alt);
+    min-width: var(--alt);
+    padding: 0;
+    gap: 0;
+    font-size: 0;
+  }
+  .comp-texto {
+    max-height: 25vh;
+    max-height: 25dvh;
+    overflow-y: auto;
+  }
+  /* teclado aberto: a janela não encolhe no iPhone; 13% dela é ~25% da parte que sobra visível */
+  .painel-conversa[data-n3a-teclado="aberto"] .comp-texto {
+    max-height: 13vh;
+    max-height: 13dvh;
+  }
+  /* ferramentas (falar, agendar, segredo, modo de envio) e ajustes (modo, modelo, esforço) numa linha */
+  .compositor {
+    grid-template-columns: auto minmax(0, 1fr);
+    column-gap: 6px;
+  }
+  .compositor > * {
+    grid-column: 1 / -1;
+  }
+  .compositor > .n3a-comp-ferr {
+    grid-column: 1;
+    flex-wrap: nowrap;
+  }
+  .compositor > .comp-ajustes {
+    grid-column: 2;
+    flex-wrap: nowrap;
+    min-width: 0;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+  }
+  .compositor > .comp-ajustes select.campo {
+    flex: none;
+  }
+  /* fila com muitos pedidos rola por dentro e não empurra a conversa */
+  .fila-lista {
+    max-height: 18vh;
+    max-height: 18dvh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .n3a-cel-mais > .icone-svg {
+    transition: none;
+  }
+}

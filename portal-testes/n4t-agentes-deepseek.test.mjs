@@ -39,6 +39,7 @@ async function montar(contas) {
         agentes: AGENTES,
         provedores_sem_prova_no_no: [],
         avisos_vigentes: { cobranca: 'v1', risco_time: 'r1' },
+        fila: { troca_automatica: false, retornar_a_primaria: true, esperar_no_limite: false, estrategia: 'renova_primeiro', itens: contas.map((c, i) => ({ conta_id: c.conta_id, posicao: i + 1, entra: true })), etag: 'f1' },
       });
     }
     if (u.includes('/api/v1/agentes/limites')) return mk({ contas: [] });
@@ -85,10 +86,12 @@ async function abrirRapido(raiz, provedor) {
 
 const postConta = (chamadas) => chamadas.filter((c) => c.metodo === 'POST' && c.url.endsWith('/api/v1/config/agentes/contas'));
 
-/** Digita a chave, marca a ciência da cobrança e confirma. */
+/** Digita a chave e confirma (sem caixa de ciência da cobrança por uso). */
 async function conectarComChave(dlg, chave) {
-  dlg.querySelector('input[type="password"]').value = chave;
-  dlg.querySelector('input[aria-label="Estou ciente da cobrança por uso"]').checked = true;
+  assert.equal(dlg.querySelector('input[aria-label="Estou ciente da cobrança por uso"]'), null, 'sem checkbox de cobrança por uso');
+  const inp = dlg.querySelector('input[type="password"]');
+  inp.value = chave;
+  inp.dispatch('input');
   clicar(dlg.querySelector('[data-acao="dialogo-ok"]'));
   await assentar(30);
 }
@@ -129,6 +132,20 @@ describe('/config/agentes · DeepSeek Harness', () => {
       assert.equal(posts[1].corpo.provedor, 'deepseek');
       assert.equal(posts[1].corpo.variante, 'lyber');
       assert.equal(posts[1].corpo.chave.valor, 'lyber-teste-0002');
+      assert.equal(posts[1].corpo.cobranca?.ciente, true);
+
+      // Colar chave com prefixo lyber_ seleciona automaticamente a variante lyber sem mexer no select.
+      t.p.aoMudar();
+      const dlg3 = await abrirRapido(t.raiz, 'deepseek');
+      const sel3 = dlg3.querySelector('[data-bloco="variante-deepseek"]').querySelector('select');
+      assert.equal(sel3.value, 'deepseek');
+      await conectarComChave(dlg3, 'lyber_prepaid_auto_0003');
+      assert.equal(sel3.value, 'lyber', 'select alternou automaticamente para lyber');
+      const posts3 = postConta(t.chamadas);
+      assert.equal(posts3.length, 3);
+      assert.equal(posts3[2].corpo.provedor, 'deepseek');
+      assert.equal(posts3[2].corpo.variante, 'lyber');
+      assert.equal(posts3[2].corpo.chave.valor, 'lyber_prepaid_auto_0003');
     } finally {
       t.fim();
     }
@@ -182,6 +199,8 @@ describe('/config/agentes · DeepSeek Harness', () => {
       assert.ok(dlg, 'diálogo aberto');
       assert.equal(dlg.querySelector('select[aria-label="Agente"]').value, 'deepseek');
       assert.equal(dlg.querySelector('[data-bloco="variante-deepseek"]').hidden, false);
+      assert.equal(t.raiz.querySelector('section[aria-label="Ordem de contingência no limite"]'), null, 'não renderiza o bloco Ordem de contingência no limite');
+      assert.equal(t.raiz.querySelector('[data-acao="salvar-fila"]'), null, 'não renderiza botão Salvar ordem');
     } finally {
       t.fim();
     }

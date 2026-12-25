@@ -214,6 +214,7 @@ export class VistaNos {
         this.elValidade,
         h('p', 'Na máquina que você quer conectar, com o motor já instalado e assinado, rode:'),
         h('div.comando-par', h('code', { 'data-comando': '' }, comando), botao('Copiar', { classe: 'pequeno' }, (e) => copiar(comando, e.currentTarget))),
+        h('p.apoio', { 'data-dica-pasta-padrao': '1' }, 'Pasta padrão do nó: ~/corppane/areas/trabalho (Linux, scripts/instalar-servico.sh) ou %USERPROFILE%\\corppane\\areas\\trabalho (Windows, iniciar-no-processador.ps1). Para usar uma pasta que você já tem, passe --pasta ou -PastasPermitidas. Ao conectar, a área correspondente é vinculada automaticamente.'),
         h('p.apoio', 'O código é de uso único. Quando a máquina se conectar, a impressão digital aparece aqui para você conferir.'),
       ));
       this.tique();

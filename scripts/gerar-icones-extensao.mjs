@@ -11,9 +11,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 const RAIZ = fileURLToPath(new URL('../', import.meta.url));
-const RECORTE = '104 104 304 304';
-const SVG = readFileSync(`${RAIZ}desenho/corppane/simbolo.svg`, 'utf8')
-  .replace(/viewBox="[^"]*"/, `viewBox="${RECORTE}"`);
+const SVG = readFileSync(`${RAIZ}desenho/corppane/simbolo.svg`, 'utf8');
 const SAIDA = `${RAIZ}extensao/ativos/icones/`;
 mkdirSync(SAIDA, { recursive: true });
 

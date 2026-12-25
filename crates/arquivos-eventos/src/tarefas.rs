@@ -16,7 +16,8 @@ use sqlx::{Row, SqlitePool};
 
 use crate::texto::{
     bytes_para_hex, cortar_chars, data_br, definir_permissao, dia_compacto_br, garantir_dir_seguro,
-    hex_aleatorio, ler_arquivo_limitado, sem_acento_minusculo, usuario_seguro,
+    hex_aleatorio, ler_arquivo_limitado, parsear_dia_iso_utc_ms, sem_acento_minusculo,
+    usuario_seguro,
 };
 
 pub const MAX_PENDENTES: usize = 20;
@@ -504,6 +505,10 @@ fn gravar_json_atomico<T: Serialize>(arq: &Path, valor: &T) -> Result<(), Recusa
     Ok(())
 }
 
+/// Impressão digital leve das 5 pastas de status (`(mtime, nlink)`), para detectar criação ou
+/// movimento de tarefas pela CLI na hora sem reler os `task.json` quando nada mudou.
+type MarcaPastasStatus = [Option<(std::time::SystemTime, u64)>; 5];
+
 /// Gerenciador de tarefas operando em `$DADOS/tarefas/` + `nucleo.db` + `eventos.db`.
 pub struct GerenciadorTarefas {
     dados: PathBuf,
@@ -511,6 +516,10 @@ pub struct GerenciadorTarefas {
     pool_nucleo: SqlitePool,
     pool_eventos: SqlitePool,
     onde_aqui: OndeTarefa,
+    /// Um executor de pedidos por vez neste processo (o claim por `rename` cobre os demais).
+    executor: tokio::sync::Mutex<()>,
+    /// Última impressão digital vista por `area_id` ao sincronizar `operacao/tarefas`.
+    ultimas_marcas: std::sync::Mutex<HashMap<String, MarcaPastasStatus>>,
 }
 
 impl GerenciadorTarefas {
@@ -528,6 +537,8 @@ impl GerenciadorTarefas {
             pool_nucleo,
             pool_eventos,
             onde_aqui,
+            executor: tokio::sync::Mutex::new(()),
+            ultimas_marcas: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -1380,5 +1391,1470 @@ impl GerenciadorTarefas {
             concluidas_total,
             pedidos: pedidos_tela,
         })
+    }
+}
+
+// ------------------------------------------------------------------ Retrato direto da área
+//
+// A fila mora em `<área>/operacao/tarefas/<status>/<id>/task.json` (CLI `scripts/tarefas.mjs`).
+// O servidor tem a pasta da área montada com escrita: em vez de depender de um empurrador
+// externo (o antigo `scripts/quadro-tarefas.mjs`, 1×/min), lê a fila direto e grava o retrato
+// pelo mesmo `importar_retrato` de sempre.
+
+/// Pasta da fila dentro da área.
+pub const PASTA_FILA_AREA: [&str; 2] = ["operacao", "tarefas"];
+/// Concluídas que entram no retrato (as mais recentes); o total vai em `concluidas_total`.
+pub const MAX_CONCLUIDAS_RETRATO: usize = 20;
+/// Abertas que cabem no retrato (o teto de `importar_retrato`).
+pub const MAX_ABERTAS_RETRATO: usize = 3000;
+/// Retrato mais novo que isto não é relido quando as pastas de status não mudaram.
+pub const IDADE_RETRATO_MS: i64 = 30_000;
+const MAX_HISTORICO_RETRATO: usize = 12;
+const MAX_TASK_JSON: usize = 1_000_000;
+const ORDEM_STATUS: [StatusTarefa; 5] = [
+    StatusTarefa::EmAndamento,
+    StatusTarefa::Retomar,
+    StatusTarefa::Prontas,
+    StatusTarefa::Bloqueadas,
+    StatusTarefa::Concluidas,
+];
+
+/// Converte ISO-8601 UTC (`2026-12-10T18:19:57.542Z`, como o `toISOString` grava) em ms.
+pub fn iso_para_ms(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let dia = parsear_dia_iso_utc_ms(s.get(0..10)?)?;
+    let resto = s.get(10..)?;
+    let resto = resto
+        .strip_prefix('T')
+        .or_else(|| resto.strip_prefix(' '))?;
+    let resto = resto
+        .strip_suffix('Z')
+        .or_else(|| resto.strip_suffix("+00:00"))?;
+    let (hms, frac) = match resto.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (resto, ""),
+    };
+    let mut partes = hms.split(':');
+    let h: i64 = partes.next()?.parse().ok()?;
+    let m: i64 = partes.next()?.parse().ok()?;
+    let sec: i64 = partes.next()?.parse().ok()?;
+    if partes.next().is_some()
+        || !(0..24).contains(&h)
+        || !(0..60).contains(&m)
+        || !(0..61).contains(&sec)
+    {
+        return None;
+    }
+    let mut ms = 0i64;
+    if !frac.is_empty() {
+        if !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let tres: String = frac.chars().chain("000".chars()).take(3).collect();
+        ms = tres.parse().ok()?;
+    }
+    Some(dia + ((h * 60 + m) * 60 + sec) * 1000 + ms)
+}
+
+fn texto_de(v: &serde_json::Value, max: usize) -> Option<String> {
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| cortar_chars(s, max, true))
+}
+
+/// `espera-leo: sim|não` no começo do texto (regra de `scripts/orca-ponte.mjs::esperaLeo`).
+fn marca_espera(texto: &str) -> Option<bool> {
+    let t = texto.trim_start().to_lowercase();
+    let resto = t.strip_prefix("espera-leo:")?.trim_start();
+    let (valor, depois) = if let Some(r) = resto.strip_prefix("sim") {
+        (true, r)
+    } else if let Some(r) = resto
+        .strip_prefix("não")
+        .or_else(|| resto.strip_prefix("nao"))
+    {
+        (false, r)
+    } else {
+        return None;
+    };
+    match depois.chars().next() {
+        Some(c) if c.is_alphanumeric() || c == '_' => None,
+        _ => Some(valor),
+    }
+}
+
+fn espera_leo(v: &serde_json::Value, status: StatusTarefa) -> bool {
+    if !matches!(
+        status,
+        StatusTarefa::Prontas | StatusTarefa::Bloqueadas | StatusTarefa::Retomar
+    ) {
+        return false;
+    }
+    let mut espera = false;
+    for h in v["historico"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        if matches!(h["evento"].as_str(), Some("iniciada" | "desbloqueada")) {
+            espera = false;
+        }
+        for campo in ["nota", "condicao", "proxima_acao"] {
+            if let Some(m) = h[campo].as_str().and_then(marca_espera) {
+                espera = m;
+            }
+        }
+    }
+    espera
+}
+
+/// Projeta um `task.json` da CLI no formato `Tarefa` do retrato. `None` = ilegível/divergente.
+pub fn tarefa_do_disco(v: &serde_json::Value, id: &str, status: StatusTarefa) -> Option<Tarefa> {
+    if v["id"].as_str() != Some(id) {
+        return None;
+    }
+    if let Some(st_json) = v["status"].as_str()
+        && st_json != status.as_str()
+    {
+        return None;
+    }
+    let titulo = texto_de(&v["titulo"], 200)?;
+    let ms = |campo: &str| v[campo].as_str().and_then(iso_para_ms);
+    let bloqueio = v["bloqueio"].as_object().map(|b| BloqueioTarefa {
+        motivo: b.get("motivo").and_then(|x| texto_de(x, 800)),
+        condicao: b.get("condicao").and_then(|x| texto_de(x, 500)),
+    });
+    let evidencia = v["evidencias"].as_array().and_then(|evs| {
+        evs.iter().rev().find_map(|e| {
+            texto_de(e, 800).or_else(|| {
+                ["evidencia", "texto", "nota", "prova"]
+                    .iter()
+                    .find_map(|k| texto_de(&e[*k], 800))
+            })
+        })
+    });
+    let historico_todo = v["historico"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let pular = historico_todo.len().saturating_sub(MAX_HISTORICO_RETRATO);
+    let historico = historico_todo
+        .iter()
+        .skip(pular)
+        .filter_map(|h| {
+            Some(EventoHistoricoTarefa {
+                quando: h["quando"].as_str().and_then(iso_para_ms),
+                evento: texto_de(&h["evento"], 40)?,
+                por: texto_de(&h["por"], 80),
+                nota: texto_de(&h["nota"], 500),
+            })
+        })
+        .collect();
+    let espera = espera_leo(v, status);
+    let pede = texto_de(&v["checkpoint"]["proxima_acao"], 800).or_else(|| {
+        espera.then(|| {
+            bloqueio
+                .as_ref()
+                .and_then(|b| b.motivo.clone().or_else(|| b.condicao.clone()))
+        })?
+    });
+    let testes = v["testes"]
+        .as_array()
+        .and_then(|a| i64::try_from(a.len()).ok())
+        .filter(|&n| n > 0);
+    Some(Tarefa {
+        id: id.to_owned(),
+        titulo,
+        status,
+        prioridade: v["prioridade"].as_i64().filter(|p| (1..=9).contains(p)),
+        espera,
+        pede,
+        objetivo: texto_de(&v["objetivo"], 1500),
+        escopo: texto_de(&v["escopo"], 1000),
+        autorizacao: texto_de(&v["autorizacao"], 400),
+        nota: texto_de(&v["checkpoint"]["nota"], 1500),
+        bloqueio,
+        owner: texto_de(&v["owner"], 120),
+        agente: texto_de(&v["agente"], 40),
+        criada: ms("created_at"),
+        atualizada: ms("updated_at"),
+        concluida: ms("completed_at"),
+        evidencia,
+        testes,
+        onde: if v["onde"].as_str() == Some("pc") {
+            OndeTarefa::Pc
+        } else {
+            OndeTarefa::Vps
+        },
+        historico,
+    })
+}
+
+/// Pasta real (não symlink) da fila da área, se a área tem fila de verdade: precisa das pastas
+/// de status que a CLI cria (`prontas`). Só `operacao/tarefas` vazio não liga nada.
+pub fn fila_da_area(caminho_area: &Path) -> Option<PathBuf> {
+    let raiz = PASTA_FILA_AREA
+        .iter()
+        .fold(caminho_area.to_path_buf(), |p, c| p.join(c));
+    let eh_dir_real = |p: &Path| {
+        fs::symlink_metadata(p)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false)
+    };
+    (eh_dir_real(&raiz) && eh_dir_real(&raiz.join(StatusTarefa::Prontas.as_str()))).then_some(raiz)
+}
+
+fn marca_pastas_status(raiz: &Path) -> MarcaPastasStatus {
+    std::array::from_fn(|i| {
+        let dir = raiz.join(ORDEM_STATUS[i].as_str());
+        let meta = fs::symlink_metadata(&dir).ok()?;
+        if !meta.file_type().is_dir() {
+            return None;
+        }
+        let mod_em = meta.modified().ok()?;
+        #[cfg(unix)]
+        let links = {
+            use std::os::unix::fs::MetadataExt;
+            meta.nlink()
+        };
+        #[cfg(not(unix))]
+        let links = 0u64;
+        Some((mod_em, links))
+    })
+}
+
+/// Git não versiona pasta vazia: ao mover tarefa de status, sobra pasta sem arquivos (`pendencias.mjs`).
+fn pasta_sem_arquivos(dir: &Path, prof: usize) -> bool {
+    if prof > 4 {
+        return false;
+    }
+    let Ok(entradas) = fs::read_dir(dir) else {
+        return false;
+    };
+    for ent in entradas {
+        let Ok(ent) = ent else { return false };
+        let Ok(ft) = ent.file_type() else {
+            return false;
+        };
+        if !ft.is_dir() || ft.is_symlink() || !pasta_sem_arquivos(&ent.path(), prof + 1) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Lê a fila da área e monta o retrato. `Ok(None)` = a área não tem fila (nada a gravar).
+pub fn coletar_retrato_area(
+    caminho_area: &Path,
+    agora_ms: i64,
+) -> Result<Option<RetratoTarefas>, Recusa> {
+    let Some(raiz) = fila_da_area(caminho_area) else {
+        return Ok(None);
+    };
+    let mut abertas_raw: Vec<(StatusTarefa, String, PathBuf)> = Vec::new();
+    let mut feitas_raw: Vec<(std::time::SystemTime, String)> = Vec::new();
+    let mut contagem_ids: HashMap<String, usize> = HashMap::new();
+    let mut ilegiveis = 0i64;
+    for status in ORDEM_STATUS {
+        let dir = raiz.join(status.as_str());
+        let real = fs::symlink_metadata(&dir)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false);
+        if !real {
+            continue;
+        }
+        let entradas = fs::read_dir(&dir)
+            .map_err(|e| Recusa::erro_interno(format!("falha ao ler {}: {e}", dir.display())))?;
+        for ent in entradas.flatten() {
+            let nome = ent.file_name();
+            let Some(id) = nome.to_str() else { continue };
+            if !id_tarefa_valido(id) || !ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let pasta = ent.path();
+            let arq = pasta.join("task.json");
+            let meta_arq = match fs::symlink_metadata(&arq) {
+                Ok(m) if m.file_type().is_file() => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && pasta_sem_arquivos(&pasta, 0) => {
+                    continue;
+                }
+                _ => {
+                    ilegiveis += 1;
+                    continue;
+                }
+            };
+            *contagem_ids.entry(id.to_owned()).or_insert(0) += 1;
+            if status == StatusTarefa::Concluidas {
+                // Concluídas são muitas: só a data do arquivo agora; lê as mais novas depois.
+                match meta_arq.modified() {
+                    Ok(quando) => feitas_raw.push((quando, id.to_owned())),
+                    Err(_) => ilegiveis += 1,
+                }
+            } else {
+                abertas_raw.push((status, id.to_owned(), arq));
+            }
+        }
+    }
+    let duplicados: HashSet<&str> = contagem_ids
+        .iter()
+        .filter(|(_, n)| **n > 1)
+        .map(|(id, n)| {
+            ilegiveis += i64::try_from(*n).unwrap_or(1);
+            id.as_str()
+        })
+        .collect();
+
+    let mut abertas: Vec<Tarefa> = Vec::new();
+    for (status, id, arq) in abertas_raw {
+        if duplicados.contains(id.as_str()) {
+            continue;
+        }
+        match ler_task_json(&arq).and_then(|v| tarefa_do_disco(&v, &id, status)) {
+            Some(t) => abertas.push(t),
+            None => ilegiveis += 1,
+        }
+    }
+    let pos = |s: StatusTarefa| ORDEM_STATUS.iter().position(|x| *x == s).unwrap_or(9);
+    abertas.sort_by(|a, b| {
+        pos(a.status)
+            .cmp(&pos(b.status))
+            .then(a.prioridade.unwrap_or(9).cmp(&b.prioridade.unwrap_or(9)))
+            .then(a.criada.unwrap_or(0).cmp(&b.criada.unwrap_or(0)))
+            .then(a.id.cmp(&b.id))
+    });
+    let mut erro = None;
+    if abertas.len() > MAX_ABERTAS_RETRATO {
+        erro = Some(format!(
+            "{} tarefas abertas; a tela mostra as {MAX_ABERTAS_RETRATO} primeiras.",
+            abertas.len()
+        ));
+        abertas.truncate(MAX_ABERTAS_RETRATO);
+    }
+
+    let mut feitas: Vec<(std::time::SystemTime, String)> = feitas_raw
+        .into_iter()
+        .filter(|(_, id)| !duplicados.contains(id.as_str()))
+        .collect();
+    let concluidas_total = i64::try_from(feitas.len()).unwrap_or(i64::MAX);
+    feitas.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut concluidas = Vec::new();
+    for (_, id) in feitas.iter().take(MAX_CONCLUIDAS_RETRATO) {
+        let arq = raiz
+            .join(StatusTarefa::Concluidas.as_str())
+            .join(id)
+            .join("task.json");
+        match ler_task_json(&arq).and_then(|v| tarefa_do_disco(&v, id, StatusTarefa::Concluidas)) {
+            Some(t) => concluidas.push(t),
+            None => ilegiveis += 1,
+        }
+    }
+    concluidas.sort_by(|a, b| b.atualizada.unwrap_or(0).cmp(&a.atualizada.unwrap_or(0)));
+    Ok(Some(RetratoTarefas {
+        tipo: "tarefas".to_owned(),
+        em: agora_ms,
+        area: Some(caminho_area.to_string_lossy().into_owned()),
+        erro,
+        tarefas: abertas,
+        concluidas,
+        concluidas_total,
+        ilegiveis,
+        recebido: agora_ms,
+        de: None,
+    }))
+}
+
+fn ler_task_json(arq: &Path) -> Option<serde_json::Value> {
+    let bytes = ler_arquivo_limitado(arq, "task.json", MAX_TASK_JSON).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Acha a tarefa na fila da área: `(status, task.json)`.
+fn achar_tarefa_disco(raiz: &Path, id: &str) -> Option<(StatusTarefa, serde_json::Value)> {
+    if !id_tarefa_valido(id) {
+        return None;
+    }
+    ORDEM_STATUS.iter().find_map(|st| {
+        ler_task_json(&raiz.join(st.as_str()).join(id).join("task.json")).map(|v| (*st, v))
+    })
+}
+
+// ------------------------------------------------------------------ Executor de pedidos
+//
+// `enfileirar_pedido` grava `<dados>/fila/<usuario>/tarefa-<pedido>.json`. O executor:
+//   1. pega o pedido com `rename` para `tarefa-<pedido>.rodando` (só um pega; o `cancelar` da
+//      tela passa a responder "o executor acabou de pegar");
+//   2. roda `scripts/tarefas.mjs` com lista fechada de ações (`criar`, `anotar`, `desbloquear`),
+//      argumentos validados de novo e `--op-id orq-<pedido>`;
+//   3. grava o recibo em `tarefa-<pedido>.recibo.json` antes de aplicar (`aplicar_recibo`), e só
+//      depois apaga os dois arquivos.
+// Queda entre 1 e 3 deixa o `.rodando`: a próxima volta confere no `task.json` se a mutação já
+// entrou (criada pelo mesmo `por`, ou nota igual do mesmo `por` após o pedido) antes de rodar de
+// novo. Queda depois de 3 reaplica o recibo, que é no-op quando o pedido já está `feito`.
+
+/// Ações que o executor roda. Qualquer outra vira recibo de erro, sem chamar a CLI.
+pub const ACOES_EXECUTOR: [&str; 3] = ["criar", "anotar", "desbloquear"];
+/// Tentativas de resultado incerto antes de desistir com erro.
+pub const MAX_TENTATIVAS_INCERTAS: i64 = 3;
+
+/// Um comando fechado para `node scripts/tarefas.mjs` (rodado na pasta da área).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComandoCliTarefa {
+    pub area: PathBuf,
+    pub tarefa: String,
+    pub args: Vec<String>,
+}
+
+/// Como a CLI terminou.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResultadoCli {
+    /// Recibo `ok: true` da tarefa pedida (com o status em que ela ficou, se veio).
+    Feito { status: Option<String> },
+    /// A CLI recusou (regra da fila): vira recibo de erro, não se repete.
+    Recusado(String),
+    /// Não dá pra saber se aplicou (prazo, sinal, saída sem recibo): repete com conferência.
+    Incerto(String),
+}
+
+/// Quem pediu, para criar o item da Caixa no "criar e mandar fazer" preservando a autoridade.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PessoaDoPedido {
+    pub email: String,
+    pub nome: String,
+    pub usuario: String,
+    pub via: String,
+    pub como_pessoa: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RelatorioExecutor {
+    /// Outro executor já estava rodando neste processo.
+    pub ocupado: bool,
+    /// A área não tem fila (`operacao/tarefas/prontas`): nada roda.
+    pub sem_fila: bool,
+    pub feitos: usize,
+    pub erros: usize,
+    pub adiados: usize,
+}
+
+/// Interpreta a saída de `node scripts/tarefas.mjs <mutação> ... --json`.
+pub fn interpretar_saida_cli(
+    codigo: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    tarefa: &str,
+) -> ResultadoCli {
+    let json_da_saida = || -> Option<serde_json::Value> {
+        serde_json::from_str::<serde_json::Value>(stdout.trim())
+            .ok()
+            .or_else(|| {
+                let ini = stdout
+                    .rfind("\n{")
+                    .map(|i| i + 1)
+                    .or_else(|| stdout.find('{'))?;
+                serde_json::from_str(stdout.get(ini..)?.trim()).ok()
+            })
+    };
+    match codigo {
+        Some(0) => match json_da_saida() {
+            Some(v)
+                if v["ok"] == serde_json::Value::Bool(true) && v["id"].as_str() == Some(tarefa) =>
+            {
+                ResultadoCli::Feito {
+                    status: v["status"].as_str().map(str::to_owned),
+                }
+            }
+            _ => ResultadoCli::Incerto("a CLI saiu sem recibo que confirme a tarefa".to_owned()),
+        },
+        Some(_) => {
+            if let Some(v) = json_da_saida()
+                && v["ok"] == serde_json::Value::Bool(false)
+                && let Some(e) = v["erro"].as_str()
+            {
+                return ResultadoCli::Recusado(cortar_chars(e, 600, true));
+            }
+            if let Some(i) = stderr.find("recusado:") {
+                let msg = stderr.get(i + "recusado:".len()..).unwrap_or("").trim();
+                return ResultadoCli::Recusado(cortar_chars(msg, 600, true));
+            }
+            let fim = stderr.trim();
+            ResultadoCli::Incerto(cortar_chars(
+                if fim.is_empty() {
+                    "a CLI falhou sem dizer por quê"
+                } else {
+                    fim
+                },
+                600,
+                true,
+            ))
+        }
+        None => ResultadoCli::Incerto("a CLI foi interrompida antes do recibo".to_owned()),
+    }
+}
+
+fn por_valido(por: &str) -> bool {
+    !por.is_empty()
+        && por.len() <= 80
+        && por.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'_' | b'.' | b'@' | b':' | b'-')
+        })
+}
+
+/// Monta os argumentos da CLI a partir do payload da fila, com a lista fechada de ações.
+pub fn argumentos_cli(payload: &serde_json::Value) -> Result<Vec<String>, String> {
+    let pedido = payload["pedido"].as_str().unwrap_or_default();
+    if !id_pedido_valido(pedido) {
+        return Err("pedido sem id válido".to_owned());
+    }
+    let acao = payload["acao"].as_str().unwrap_or_default();
+    if !ACOES_EXECUTOR.contains(&acao) {
+        return Err(format!(
+            "ação fora da lista fechada: {}",
+            cortar_chars(acao, 40, true)
+        ));
+    }
+    let tarefa = payload["tarefa"].as_str().unwrap_or_default();
+    if !id_tarefa_valido(tarefa) {
+        return Err("id de tarefa fora do formato".to_owned());
+    }
+    let por = payload["por"].as_str().unwrap_or_default();
+    if !por_valido(por) {
+        return Err("autor do pedido fora do formato".to_owned());
+    }
+    let campos = &payload["campos"];
+    let texto = |k: &str, max: usize, obrigatorio: bool| -> Result<Option<String>, String> {
+        match campos[k].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) if v.chars().count() <= max => Ok(Some(sem_opcao(v))),
+            Some(_) => Err(format!("campo {k} grande demais")),
+            None if obrigatorio => Err(format!("falta o campo {k}")),
+            None => Ok(None),
+        }
+    };
+    let prioridade = match &campos["prioridade"] {
+        serde_json::Value::Null => None,
+        v => Some(
+            v.as_i64()
+                .filter(|p| (1..=9).contains(p))
+                .ok_or_else(|| "prioridade fora de 1..9".to_owned())?,
+        ),
+    };
+    let mut a: Vec<String> = vec![acao.to_owned(), "--id".into(), tarefa.to_owned()];
+    let mut par = |k: &str, v: String| {
+        a.push(format!("--{k}"));
+        a.push(v);
+    };
+    match acao {
+        "criar" => {
+            par("titulo", texto("titulo", 200, true)?.unwrap_or_default());
+            par(
+                "objetivo",
+                texto("objetivo", 2000, true)?.unwrap_or_default(),
+            );
+            if let Some(v) = texto("proxima", 1000, false)? {
+                par("proxima", v);
+            }
+            if let Some(v) = texto("escopo", 1000, false)? {
+                par("escopo", v);
+            }
+            if let Some(v) = texto("autorizacao", 400, false)? {
+                par("autorizacao", v);
+            }
+            par("prioridade", prioridade.unwrap_or(5).to_string());
+            par("por", por.to_owned());
+        }
+        "anotar" => {
+            par("por", por.to_owned());
+            par("nota", texto("nota", 4000, true)?.unwrap_or_default());
+            if let Some(p) = prioridade {
+                par("prioridade", p.to_string());
+            }
+        }
+        _ => {
+            par("por", por.to_owned());
+            par("nota", texto("nota", 4000, true)?.unwrap_or_default());
+        }
+    }
+    par("op-id", format!("orq-{pedido}"));
+    a.push("--json".to_owned());
+    Ok(a)
+}
+
+/// Conferência depois de queda: a mutação deste pedido já está no `task.json`?
+/// Devolve o status em que a tarefa está, se já entrou.
+fn mutacao_ja_aplicada(raiz: &Path, payload: &serde_json::Value) -> Option<String> {
+    let tarefa = payload["tarefa"].as_str()?;
+    let por = payload["por"].as_str()?;
+    let em_min = payload["em"].as_i64().map(|t| t.saturating_sub(5_000));
+    let (status, v) = achar_tarefa_disco(raiz, tarefa)?;
+    let historico = v["historico"].as_array()?;
+    let aplicada = match payload["acao"].as_str()? {
+        "criar" => historico
+            .first()
+            .is_some_and(|h| h["evento"] == "criada" && h["por"].as_str() == Some(por)),
+        acao => {
+            let nota = sem_opcao(payload["campos"]["nota"].as_str()?.trim());
+            let evento = if acao == "desbloquear" {
+                "desbloqueada"
+            } else {
+                "nota"
+            };
+            let prio_ok = payload["campos"]["prioridade"]
+                .as_i64()
+                .is_none_or(|pr| v["prioridade"].as_i64() == Some(pr));
+            prio_ok
+                && historico.iter().any(|h| {
+                    let quando_ok = match (em_min, h["quando"].as_str().and_then(iso_para_ms)) {
+                        (Some(min), Some(q)) => q >= min,
+                        _ => true,
+                    };
+                    quando_ok
+                        && h["evento"].as_str() == Some(evento)
+                        && h["por"].as_str() == Some(por)
+                        && h["nota"].as_str() == Some(nota.as_str())
+                })
+        }
+    };
+    aplicada.then(|| status.as_str().to_owned())
+}
+
+fn ler_json_pequeno(arq: &Path) -> Option<serde_json::Value> {
+    let bytes = ler_arquivo_limitado(arq, "pedido da fila", 256 * 1024).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+impl GerenciadorTarefas {
+    /// Lê a fila da área e grava o retrato, se o gravado tem mais de `idade_max_ms` ou se alguma
+    /// pasta de status mudou desde a última varredura.
+    /// `Ok(true)` = gravou retrato novo; `Ok(false)` = já estava fresco ou a área não tem fila
+    /// (o retrato existente, se houver, fica como está).
+    pub fn sincronizar_area(
+        &self,
+        area: &AreaTarefa,
+        usuario: &str,
+        agora_ms: i64,
+        idade_max_ms: i64,
+    ) -> Result<bool, Recusa> {
+        area_id_seguro(&area.id)?;
+        let Some(raiz) = fila_da_area(Path::new(&area.caminho)) else {
+            return Ok(false);
+        };
+        let marca_agora = marca_pastas_status(&raiz);
+        if idade_max_ms > 0
+            && let Some((r, _)) = self.retrato(&area.id)
+            && r.recebido > 0
+            && r.recebido <= agora_ms
+            && agora_ms - r.recebido < idade_max_ms
+        {
+            let igual = self
+                .ultimas_marcas
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&area.id)
+                .is_some_and(|m| *m == marca_agora);
+            if igual {
+                return Ok(false);
+            }
+        }
+        let Some(ret) = coletar_retrato_area(Path::new(&area.caminho), agora_ms)? else {
+            return Ok(false);
+        };
+        self.importar_retrato(ret, Some(&area.id), usuario, agora_ms)?;
+        self.ultimas_marcas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(area.id.clone(), marca_agora);
+        Ok(true)
+    }
+
+    /// Arquivos da fila deste pedido em algum `<dados>/fila/<usuario>/`.
+    fn achar_na_fila(&self, pedido_id: &str) -> Option<(String, PathBuf)> {
+        let base = self.dados.join("fila");
+        for ent in fs::read_dir(&base).ok()?.flatten() {
+            let nome = ent.file_name();
+            let Some(u) = nome.to_str() else { continue };
+            if !usuario_seguro(u) || !ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let dir = ent.path();
+            let tem = ["json", "rodando", "recibo.json"]
+                .iter()
+                .any(|ext| dir.join(format!("tarefa-{pedido_id}.{ext}")).exists());
+            if tem {
+                return Some((u.to_owned(), dir));
+            }
+        }
+        None
+    }
+
+    /// Roda os pedidos pendentes da área, um de cada vez, na ordem em que foram feitos.
+    /// `rodar` executa a CLI; `criar_item` cria o item da Caixa do "criar e mandar fazer".
+    pub async fn executar_pedidos<R, FutR, F, FutF>(
+        &self,
+        area: &AreaTarefa,
+        agora_ms: i64,
+        rodar: R,
+        criar_item: F,
+    ) -> Result<RelatorioExecutor, Recusa>
+    where
+        R: Fn(ComandoCliTarefa) -> FutR,
+        FutR: std::future::Future<Output = ResultadoCli>,
+        F: Fn(PessoaDoPedido, String, String) -> FutF,
+        FutF: std::future::Future<Output = Result<i64, Recusa>>,
+    {
+        area_id_seguro(&area.id)?;
+        let mut rel = RelatorioExecutor::default();
+        let Ok(_vez) = self.executor.try_lock() else {
+            rel.ocupado = true;
+            return Ok(rel);
+        };
+        let Some(raiz) = fila_da_area(Path::new(&area.caminho)) else {
+            rel.sem_fila = true;
+            return Ok(rel);
+        };
+        let mut pendentes: Vec<PedidoTarefa> = self
+            .ler_pedidos(&area.id)
+            .into_iter()
+            .filter(|p| p.estado == "pendente")
+            .collect();
+        pendentes.sort_by_key(|p| p.criado_em);
+        for ped in pendentes {
+            let Some((usuario, dir)) = self.achar_na_fila(&ped.id) else {
+                continue;
+            };
+            let arq_json = dir.join(format!("tarefa-{}.json", ped.id));
+            let arq_rodando = dir.join(format!("tarefa-{}.rodando", ped.id));
+            let arq_recibo = dir.join(format!("tarefa-{}.recibo.json", ped.id));
+
+            let recibo = if let Some(rec) = ler_json_pequeno(&arq_recibo)
+                .and_then(|v| serde_json::from_value::<ReciboTarefa>(v).ok())
+                .filter(|r| r.pedido == ped.id)
+            {
+                // Queda depois do recibo gravado: só reaplica.
+                rec
+            } else {
+                let retomada = if arq_rodando.exists() {
+                    true
+                } else {
+                    match fs::rename(&arq_json, &arq_rodando) {
+                        Ok(()) => false,
+                        // Cancelado pela tela no meio do caminho.
+                        Err(_) => continue,
+                    }
+                };
+                let Some(mut payload) = ler_json_pequeno(&arq_rodando) else {
+                    rel.adiados += 1;
+                    continue;
+                };
+                match self
+                    .rodar_um(
+                        &raiz,
+                        &area.caminho,
+                        &ped,
+                        &mut payload,
+                        retomada,
+                        &arq_rodando,
+                        &rodar,
+                    )
+                    .await
+                {
+                    Some(r) => r,
+                    None => {
+                        rel.adiados += 1;
+                        continue;
+                    }
+                }
+            };
+            gravar_json_atomico(&arq_recibo, &recibo)?;
+            let ped_email = ped.email.clone();
+            let ped_nome = ped.nome.clone();
+            let ped_via = ped.via.clone().unwrap_or_else(|| "app".to_owned());
+            self.aplicar_recibo(&recibo, agora_ms, |_email, area_id, texto, como_pessoa| {
+                let pessoa = PessoaDoPedido {
+                    email: ped_email,
+                    nome: ped_nome,
+                    usuario,
+                    via: ped_via,
+                    como_pessoa,
+                };
+                criar_item(pessoa, area_id, texto)
+            })
+            .await?;
+            let _ = fs::remove_file(&arq_recibo);
+            let _ = fs::remove_file(&arq_rodando);
+            if recibo.ok {
+                rel.feitos += 1;
+            } else {
+                rel.erros += 1;
+            }
+        }
+        Ok(rel)
+    }
+
+    /// Roda (ou confere) um pedido já pego. `None` = incerto, tenta de novo na próxima volta.
+    #[allow(clippy::too_many_arguments)]
+    async fn rodar_um<R, FutR>(
+        &self,
+        raiz: &Path,
+        caminho_area: &str,
+        ped: &PedidoTarefa,
+        payload: &mut serde_json::Value,
+        retomada: bool,
+        arq_rodando: &Path,
+        rodar: &R,
+    ) -> Option<ReciboTarefa>
+    where
+        R: Fn(ComandoCliTarefa) -> FutR,
+        FutR: std::future::Future<Output = ResultadoCli>,
+    {
+        let recibo = |ok: bool, status: Option<String>, erro: Option<String>| ReciboTarefa {
+            tipo: "recibo-tarefa".to_owned(),
+            pedido: ped.id.clone(),
+            ok,
+            status,
+            erro,
+            aviso: None,
+        };
+        if payload["pedido"].as_str() != Some(ped.id.as_str())
+            || payload["tarefa"].as_str() != Some(ped.tarefa.as_str())
+        {
+            return Some(recibo(
+                false,
+                None,
+                Some("Pedido da fila não confere com o da tela.".to_owned()),
+            ));
+        }
+        if payload["area"].as_str() != Some(caminho_area) {
+            return Some(recibo(
+                false,
+                None,
+                Some("Pedido feito para outra pasta de área.".to_owned()),
+            ));
+        }
+        let args = match argumentos_cli(payload) {
+            Ok(a) => a,
+            Err(e) => {
+                return Some(recibo(
+                    false,
+                    None,
+                    Some(format!("Pedido recusado pelo executor: {e}.")),
+                ));
+            }
+        };
+        if retomada && let Some(status) = mutacao_ja_aplicada(raiz, payload) {
+            return Some(recibo(true, Some(status), None));
+        }
+        let tentativas = payload["tentativas"].as_i64().unwrap_or(0) + 1;
+        payload["tentativas"] = serde_json::Value::from(tentativas);
+        if gravar_json_atomico(arq_rodando, payload).is_err() {
+            return None;
+        }
+        let cmd = ComandoCliTarefa {
+            area: PathBuf::from(caminho_area),
+            tarefa: ped.tarefa.clone(),
+            args,
+        };
+        match rodar(cmd).await {
+            ResultadoCli::Feito { status } => Some(recibo(true, status, None)),
+            ResultadoCli::Recusado(e) => Some(recibo(false, None, Some(e))),
+            ResultadoCli::Incerto(e) => {
+                // Antes de desistir, confere se entrou mesmo assim.
+                if let Some(status) = mutacao_ja_aplicada(raiz, payload) {
+                    return Some(recibo(true, Some(status), None));
+                }
+                (tentativas >= MAX_TENTATIVAS_INCERTAS).then(|| {
+                    recibo(
+                        false,
+                        None,
+                        Some(format!(
+                            "Resultado incerto depois de {tentativas} tentativas ({e}); confira a tarefa antes de pedir de novo."
+                        )),
+                    )
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod testes_retrato_executor {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use nucleo_fundacao::esquema::abrir_conjunto_bancos;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    type Res = Result<(), Box<dyn std::error::Error>>;
+
+    const AGORA: i64 = 1_798_000_000_000; // 2026-12-23
+
+    fn pessoa() -> PessoaTarefa {
+        PessoaTarefa {
+            email: "ana@empresa.local".to_owned(),
+            nome: "Ana Souza".to_owned(),
+            usuario: Some("ana".to_owned()),
+            via: "tela".to_owned(),
+        }
+    }
+
+    fn criar_area(raiz: &Path) -> Result<AreaTarefa, Box<dyn std::error::Error>> {
+        let area = raiz.join("area");
+        for st in ORDEM_STATUS {
+            fs::create_dir_all(area.join("operacao/tarefas").join(st.as_str()))?;
+        }
+        Ok(AreaTarefa {
+            id: "trabalho".to_owned(),
+            caminho: area.to_string_lossy().into_owned(),
+        })
+    }
+
+    fn fila(area: &AreaTarefa) -> PathBuf {
+        Path::new(&area.caminho).join("operacao/tarefas")
+    }
+
+    /// O que `tarefas.mjs criar` grava (formato de `task.json`).
+    fn escrever_task(area: &AreaTarefa, status: &str, id: &str, extra: Value) -> Res {
+        let dir = fila(area).join(status).join(id);
+        fs::create_dir_all(&dir)?;
+        let mut t = json!({
+            "id": id, "titulo": format!("Tarefa {id}"), "objetivo": "o", "status": status,
+            "prioridade": 3, "created_at": "2026-12-23T10:00:00.000Z",
+            "updated_at": "2026-12-23T10:00:00.000Z", "completed_at": null, "owner": null,
+            "checkpoint": { "quando": null, "nota": null, "proxima_acao": "começar" },
+            "bloqueio": null, "tentativas": [],
+            "historico": [{ "quando": "2026-12-23T10:00:00.000Z", "evento": "criada", "por": "cli-teste", "nota": null }],
+            "evidencias": []
+        });
+        if let (Some(o), Some(e)) = (t.as_object_mut(), extra.as_object()) {
+            for (k, v) in e {
+                o.insert(k.clone(), v.clone());
+            }
+        }
+        fs::write(dir.join("task.json"), serde_json::to_vec_pretty(&t)?)?;
+        Ok(())
+    }
+
+    /// CLI falsa com o mesmo efeito da `scripts/tarefas.mjs` nas três ações do executor.
+    fn cli_falsa(cmd: &ComandoCliTarefa) -> ResultadoCli {
+        let arg = |k: &str| {
+            cmd.args
+                .iter()
+                .position(|a| a == k)
+                .and_then(|i| cmd.args.get(i + 1))
+                .cloned()
+        };
+        let raiz = Path::new(&cmd.area).join("operacao/tarefas");
+        let id = arg("--id").unwrap_or_default();
+        let por = arg("--por").unwrap_or_default();
+        let acao = cmd.args.first().cloned().unwrap_or_default();
+        if acao == "criar" {
+            let dir = raiz.join("prontas").join(&id);
+            if fs::create_dir(&dir).is_err() {
+                return ResultadoCli::Recusado(format!("tarefa \"{id}\" já existe"));
+            }
+            let t = json!({
+                "id": id, "titulo": arg("--titulo"), "objetivo": arg("--objetivo"), "status": "prontas",
+                "prioridade": arg("--prioridade").and_then(|p| p.parse::<i64>().ok()),
+                "created_at": "2026-12-23T12:00:00.000Z", "updated_at": "2026-12-23T12:00:00.000Z",
+                "checkpoint": { "quando": null, "nota": null, "proxima_acao": arg("--proxima") },
+                "historico": [{ "quando": "2026-12-23T12:00:00.000Z", "evento": "criada", "por": por, "nota": null }],
+                "tentativas": [], "evidencias": []
+            });
+            return match fs::write(dir.join("task.json"), t.to_string()) {
+                Ok(()) => ResultadoCli::Feito {
+                    status: Some("prontas".to_owned()),
+                },
+                Err(e) => ResultadoCli::Incerto(e.to_string()),
+            };
+        }
+        let Some((status, mut t)) = achar_tarefa_disco(&raiz, &id) else {
+            return ResultadoCli::Recusado(format!("tarefa \"{id}\" não encontrada"));
+        };
+        let evento = if acao == "desbloquear" {
+            "desbloqueada"
+        } else {
+            "nota"
+        };
+        if let Some(p) = arg("--prioridade").and_then(|s| s.parse::<i64>().ok()) {
+            t["prioridade"] = json!(p);
+        }
+        if let Some(h) = t["historico"].as_array_mut() {
+            h.push(json!({ "quando": "2026-12-23T12:00:01.000Z", "evento": evento, "por": por, "nota": arg("--nota") }));
+        }
+        let mut destino = status;
+        if acao == "desbloquear" {
+            destino = StatusTarefa::Prontas;
+            t["status"] = json!("prontas");
+            t["bloqueio"] = Value::Null;
+        }
+        let de = raiz.join(status.as_str()).join(&id);
+        let para = raiz.join(destino.as_str()).join(&id);
+        if de != para && fs::rename(&de, &para).is_err() {
+            return ResultadoCli::Incerto("mover falhou".to_owned());
+        }
+        match fs::write(para.join("task.json"), t.to_string()) {
+            Ok(()) => ResultadoCli::Feito {
+                status: Some(destino.as_str().to_owned()),
+            },
+            Err(e) => ResultadoCli::Incerto(e.to_string()),
+        }
+    }
+
+    async fn gerente(dir: &Path) -> Result<GerenciadorTarefas, Box<dyn std::error::Error>> {
+        fs::create_dir_all(dir.join("bancos"))?;
+        fs::create_dir_all(dir.join("dados"))?;
+        let bancos = abrir_conjunto_bancos(&dir.join("bancos")).await?;
+        Ok(GerenciadorTarefas::novo(
+            &dir.join("dados"),
+            bancos.nucleo.pool.clone(),
+            bancos.eventos.pool.clone(),
+            OndeTarefa::Vps,
+        )?)
+    }
+
+    #[tokio::test]
+    async fn tarefa_da_cli_aparece_na_lista_com_retrato_fresco() -> Res {
+        let tmp = tempfile::tempdir()?;
+        let ger = gerente(tmp.path()).await?;
+        let area = criar_area(tmp.path())?;
+
+        // Retrato velho, de antes da tarefa existir (como em produção hoje: nada o renova).
+        let velho = RetratoTarefas {
+            tipo: "tarefas".to_owned(),
+            em: AGORA - 3_600_000,
+            area: Some(area.caminho.clone()),
+            erro: None,
+            tarefas: Vec::new(),
+            concluidas: Vec::new(),
+            concluidas_total: 0,
+            ilegiveis: 0,
+            recebido: 0,
+            de: None,
+        };
+        ger.importar_retrato(velho, Some(&area.id), "ana", AGORA - 3_600_000)?;
+        let antes = ger.lista(&pessoa(), &area, AGORA).await?;
+        assert!(antes.velha && antes.tarefas.is_empty());
+
+        // A CLI cria a tarefa (mesmo formato de `tarefas.mjs criar`), mais uma bloqueada
+        // esperando o Leo sem `proxima_acao`, uma concluída, pasta vazia do git e uma duplicada.
+        escrever_task(
+            &area,
+            "prontas",
+            "tarefa-da-cli-20261223",
+            json!({ "testes": [{ "nome": "t1", "como": "c", "criterio": "ok" }] }),
+        )?;
+        escrever_task(
+            &area,
+            "bloqueadas",
+            "bloqueada-leo-20261223",
+            json!({
+                "checkpoint": { "quando": null, "nota": null, "proxima_acao": null },
+                "bloqueio": { "motivo": "espera-leo: sim — aprovar", "condicao": "ordem" },
+                "historico": [{
+                    "quando": "2026-12-23T10:00:00.000Z", "evento": "bloqueada", "por": "s1",
+                    "nota": "espera-leo: sim — aprovar", "condicao": "ordem"
+                }]
+            }),
+        )?;
+        escrever_task(
+            &area,
+            "concluidas",
+            "feita-20261222",
+            json!({ "completed_at": "2026-12-22T09:00:00Z" }),
+        )?;
+        // Pasta vazia deixada pelo git após mover tarefa: ignorada sem virar ilegível.
+        fs::create_dir_all(fila(&area).join("prontas/sobra-vazia-20261223/evidencias"))?;
+        // ID duplicado em dois status: nenhuma cópia escolhida.
+        escrever_task(&area, "prontas", "duplicada-20261223", json!({}))?;
+        escrever_task(&area, "retomar", "duplicada-20261223", json!({}))?;
+        // Arquivo corrompido: contabilizado em ilegiveis.
+        fs::create_dir_all(fila(&area).join("prontas/ilegivel-20261223"))?;
+        fs::write(
+            fila(&area).join("prontas/ilegivel-20261223/task.json"),
+            "{ nao e json",
+        )?;
+
+        // Volta do coletor (a `GET /tarefas` chama com idade de 30 s): grava retrato novo.
+        let t = AGORA + 60_000;
+        assert!(ger.sincronizar_area(&area, "ana", t, IDADE_RETRATO_MS)?);
+        let lista = ger.lista(&pessoa(), &area, t).await?;
+        assert!(!lista.velha, "retrato tem que estar fresco");
+        assert_eq!(lista.recebido, Some(t));
+        let nova = lista
+            .tarefas
+            .iter()
+            .find(|x| x.id == "tarefa-da-cli-20261223")
+            .ok_or("a tarefa da CLI não veio na lista")?;
+        assert_eq!(nova.status, StatusTarefa::Prontas);
+        assert_eq!(nova.prioridade, Some(3));
+        assert_eq!(nova.pede.as_deref(), Some("começar"));
+        assert_eq!(nova.testes, Some(1));
+        assert_eq!(nova.criada, iso_para_ms("2026-12-23T10:00:00.000Z"));
+        let bloq = lista
+            .tarefas
+            .iter()
+            .find(|x| x.id == "bloqueada-leo-20261223")
+            .ok_or("bloqueada ausente")?;
+        assert!(bloq.espera, "espera-leo: sim marca a espera");
+        assert_eq!(bloq.pede.as_deref(), Some("espera-leo: sim — aprovar"));
+        assert!(
+            !lista.tarefas.iter().any(|x| x.id == "duplicada-20261223"),
+            "ID duplicado não pode ser escolhido"
+        );
+        assert_eq!(lista.concluidas.len(), 1);
+        assert_eq!(lista.concluidas_total, 1);
+        assert!(lista.resumo.ligada);
+        assert_eq!(lista.resumo.abertas, 2);
+
+        // Dentro dos 30 s sem mudança nas pastas de status não relê; com nova tarefa relê na hora;
+        // depois de 30 s relê mesmo sem mudança de pasta.
+        assert!(!ger.sincronizar_area(&area, "ana", t + 10_000, IDADE_RETRATO_MS)?);
+        escrever_task(&area, "prontas", "instantanea-20261223", json!({}))?;
+        assert!(
+            ger.sincronizar_area(&area, "ana", t + 11_000, IDADE_RETRATO_MS)?,
+            "nova pasta em prontas deve invalidar o cache imediatamente"
+        );
+        assert_eq!(
+            ger.lista(&pessoa(), &area, t + 11_000)
+                .await?
+                .tarefas
+                .len(),
+            3
+        );
+        assert!(ger.sincronizar_area(&area, "ana", t + 45_000, IDADE_RETRATO_MS)?);
+
+        // Área sem fila de verdade (só `operacao/tarefas` vazio) não mexe no retrato que há.
+        let tmp2 = tempfile::tempdir()?;
+        fs::create_dir_all(tmp2.path().join("operacao/tarefas"))?;
+        let sem = AreaTarefa {
+            id: "trabalho".to_owned(),
+            caminho: tmp2.path().to_string_lossy().into_owned(),
+        };
+        assert!(!ger.sincronizar_area(&sem, "ana", t + 120_000, IDADE_RETRATO_MS)?);
+        assert_eq!(
+            ger.lista(&pessoa(), &area, t + 120_000)
+                .await?
+                .tarefas
+                .len(),
+            3
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fazer_pela_tela_roda_uma_vez() -> Res {
+        let tmp = tempfile::tempdir()?;
+        let ger = gerente(tmp.path()).await?;
+        let area = criar_area(tmp.path())?;
+        escrever_task(&area, "prontas", "alvo-20261223", json!({}))?;
+        ger.sincronizar_area(&area, "ana", AGORA, IDADE_RETRATO_MS)?;
+
+        let itens = Arc::new(AtomicUsize::new(0));
+        let i2 = Arc::clone(&itens);
+        let item = ger
+            .fazer(
+                &pessoa(),
+                &area,
+                "alvo-20261223",
+                Some("vai"),
+                None,
+                AGORA,
+                move |_t, _f| {
+                    let n = i2.fetch_add(1, Ordering::SeqCst);
+                    async move { Ok::<i64, Recusa>(500 + i64::try_from(n).unwrap_or(0)) }
+                },
+            )
+            .await?;
+        assert_eq!(item, 500);
+
+        let rodadas = Arc::new(AtomicUsize::new(0));
+        let r2 = Arc::clone(&rodadas);
+        let rodar = move |cmd: ComandoCliTarefa| {
+            r2.fetch_add(1, Ordering::SeqCst);
+            let res = cli_falsa(&cmd);
+            async move { res }
+        };
+        let i3 = Arc::clone(&itens);
+        let criar = move |_p: PessoaDoPedido, _a: String, _t: String| {
+            i3.fetch_add(1, Ordering::SeqCst);
+            async { Ok::<i64, Recusa>(999) }
+        };
+        let r1 = ger
+            .executar_pedidos(&area, AGORA + 1_000, &rodar, &criar)
+            .await?;
+        let r2b = ger
+            .executar_pedidos(&area, AGORA + 2_000, &rodar, &criar)
+            .await?;
+        assert_eq!((r1.feitos, r1.erros), (1, 0));
+        assert_eq!((r2b.feitos, r2b.erros), (0, 0));
+        assert_eq!(rodadas.load(Ordering::SeqCst), 1, "a CLI roda uma vez só");
+        assert_eq!(
+            itens.load(Ordering::SeqCst),
+            1,
+            "exatamente 1 item na Caixa"
+        );
+
+        ger.sincronizar_area(&area, "ana", AGORA + 3_000, 0)?;
+        let lista = ger.lista(&pessoa(), &area, AGORA + 3_000).await?;
+        let ped = lista.pedidos.first().ok_or("pedido sumiu")?;
+        assert_eq!(
+            (ped.acao.as_str(), ped.estado.as_str(), ped.item),
+            ("fazer", "feito", Some(500))
+        );
+        let (_, t) = achar_tarefa_disco(&fila(&area), "alvo-20261223").ok_or("tarefa sumiu")?;
+        let notas = t["historico"]
+            .as_array()
+            .map(|h| h.iter().filter(|x| x["evento"] == "nota").count())
+            .unwrap_or(0);
+        assert_eq!(notas, 1, "a nota do Fazer entra uma vez");
+        assert!(
+            fs::read_dir(tmp.path().join("dados/fila/ana"))?
+                .next()
+                .is_none(),
+            "fila limpa"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn criar_e_mandar_fazer_desbloquear_e_queda_no_meio() -> Res {
+        let tmp = tempfile::tempdir()?;
+        let ger = gerente(tmp.path()).await?;
+        let area = criar_area(tmp.path())?;
+        escrever_task(
+            &area,
+            "bloqueadas",
+            "parada-20261223",
+            json!({ "bloqueio": { "motivo": "m", "condicao": "c" } }),
+        )?;
+        ger.sincronizar_area(&area, "ana", AGORA, IDADE_RETRATO_MS)?;
+        let (ped_criar, id_nova) = ger
+            .criar(
+                &pessoa(),
+                &area,
+                EntradaCriarTarefa {
+                    titulo: "Nova pela tela".to_owned(),
+                    objetivo: "Testar o executor".to_owned(),
+                    proxima: None,
+                    escopo: None,
+                    autorizacao: None,
+                    prioridade: Some(2),
+                    id: None,
+                    fazer: true,
+                    texto: None,
+                },
+                AGORA,
+            )
+            .await?;
+        let ped_desb = ger
+            .desbloquear(
+                &pessoa(),
+                &area,
+                "parada-20261223",
+                "pode seguir",
+                AGORA + 1,
+            )
+            .await?;
+
+        // Queda depois da CLI e antes do recibo: o desbloqueio já entrou no disco.
+        let dir_fila = tmp.path().join("dados/fila/ana");
+        let payload: Value =
+            serde_json::from_slice(&fs::read(dir_fila.join(format!("tarefa-{ped_desb}.json")))?)?;
+        let args = argumentos_cli(&payload).map_err(|e| e.to_string())?;
+        let cmd = ComandoCliTarefa {
+            area: PathBuf::from(&area.caminho),
+            tarefa: "parada-20261223".to_owned(),
+            args,
+        };
+        assert!(matches!(cli_falsa(&cmd), ResultadoCli::Feito { .. }));
+        fs::rename(
+            dir_fila.join(format!("tarefa-{ped_desb}.json")),
+            dir_fila.join(format!("tarefa-{ped_desb}.rodando")),
+        )?;
+
+        let rodadas = Arc::new(AtomicUsize::new(0));
+        let r2 = Arc::clone(&rodadas);
+        let rodar = move |cmd: ComandoCliTarefa| {
+            r2.fetch_add(1, Ordering::SeqCst);
+            let res = cli_falsa(&cmd);
+            async move { res }
+        };
+        let itens = Arc::new(AtomicUsize::new(0));
+        let i2 = Arc::clone(&itens);
+        let criar = move |p: PessoaDoPedido, a: String, t: String| {
+            i2.fetch_add(1, Ordering::SeqCst);
+            let ok = p.usuario == "ana"
+                && p.como_pessoa
+                && a == "trabalho"
+                && t.contains("Nova pela tela");
+            async move {
+                if ok {
+                    Ok::<i64, Recusa>(77)
+                } else {
+                    Err(Recusa::conflito("pessoa ou autoridade errada"))
+                }
+            }
+        };
+        let rel = ger
+            .executar_pedidos(&area, AGORA + 5_000, &rodar, &criar)
+            .await?;
+        let rel2 = ger
+            .executar_pedidos(&area, AGORA + 6_000, &rodar, &criar)
+            .await?;
+        assert_eq!((rel.feitos, rel.erros, rel2.feitos), (2, 0, 0));
+        assert_eq!(
+            rodadas.load(Ordering::SeqCst),
+            1,
+            "só o criar rodou; o desbloqueio foi conferido"
+        );
+        assert_eq!(itens.load(Ordering::SeqCst), 1);
+
+        ger.sincronizar_area(&area, "ana", AGORA + 7_000, 0)?;
+        let lista = ger.lista(&pessoa(), &area, AGORA + 7_000).await?;
+        assert!(
+            lista
+                .tarefas
+                .iter()
+                .any(|t| t.id == id_nova && t.prioridade == Some(2))
+        );
+        assert!(
+            lista
+                .tarefas
+                .iter()
+                .any(|t| t.id == "parada-20261223" && t.status == StatusTarefa::Prontas)
+        );
+        let por_id = |id: &str| lista.pedidos.iter().find(|p| p.id == id).cloned();
+        let pc = por_id(&ped_criar).ok_or("criar ausente")?;
+        assert_eq!((pc.estado.as_str(), pc.item), ("feito", Some(77)));
+        assert_eq!(
+            por_id(&ped_desb).ok_or("desbloquear ausente")?.estado,
+            "feito"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pedido_fora_da_lista_vira_erro_sem_rodar_e_area_sem_fila_nao_roda() -> Res {
+        let tmp = tempfile::tempdir()?;
+        let ger = gerente(tmp.path()).await?;
+        let area = criar_area(tmp.path())?;
+        escrever_task(&area, "prontas", "alvo-20261223", json!({}))?;
+        ger.sincronizar_area(&area, "ana", AGORA, IDADE_RETRATO_MS)?;
+        let ped = ger
+            .anotar(
+                &pessoa(),
+                &area,
+                "alvo-20261223",
+                EntradaAnotarTarefa {
+                    nota: Some("oi".into()),
+                    prioridade: None,
+                },
+                AGORA,
+            )
+            .await?;
+        // Alguém troca a ação no arquivo da fila: o executor recusa sem chamar a CLI.
+        let arq = tmp.path().join(format!("dados/fila/ana/tarefa-{ped}.json"));
+        let mut v: Value = serde_json::from_slice(&fs::read(&arq)?)?;
+        v["acao"] = json!("concluir");
+        fs::write(&arq, v.to_string())?;
+        let rodadas = AtomicUsize::new(0);
+        let rodar = |_c: ComandoCliTarefa| {
+            rodadas.fetch_add(1, Ordering::SeqCst);
+            async { ResultadoCli::Feito { status: None } }
+        };
+        let criar = |_p: PessoaDoPedido, _a: String, _t: String| async { Ok::<i64, Recusa>(1) };
+
+        // Sem as pastas de status, nada roda.
+        let sem = AreaTarefa {
+            id: area.id.clone(),
+            caminho: tmp.path().join("outra").to_string_lossy().into_owned(),
+        };
+        assert!(
+            ger.executar_pedidos(&sem, AGORA, &rodar, &criar)
+                .await?
+                .sem_fila
+        );
+
+        let rel = ger
+            .executar_pedidos(&area, AGORA + 1, &rodar, &criar)
+            .await?;
+        assert_eq!((rel.feitos, rel.erros), (0, 1));
+        assert_eq!(rodadas.load(Ordering::SeqCst), 0);
+        let lista = ger.lista(&pessoa(), &area, AGORA + 2).await?;
+        let p = lista.pedidos.first().ok_or("pedido sumiu")?;
+        assert_eq!(p.estado, "erro");
+        assert!(p.erro.contains("lista fechada"), "{}", p.erro);
+        Ok(())
+    }
+
+    #[test]
+    fn saida_da_cli_e_argumentos() {
+        let ok = "{\n  \"ok\": true,\n  \"id\": \"abc-1\",\n  \"status\": \"retomar\"\n}\n";
+        assert_eq!(
+            interpretar_saida_cli(Some(0), ok, "", "abc-1"),
+            ResultadoCli::Feito {
+                status: Some("retomar".to_owned())
+            }
+        );
+        assert!(matches!(
+            interpretar_saida_cli(Some(0), ok, "", "outra"),
+            ResultadoCli::Incerto(_)
+        ));
+        assert!(matches!(
+            interpretar_saida_cli(Some(0), "", "", "abc-1"),
+            ResultadoCli::Incerto(_)
+        ));
+        assert_eq!(
+            interpretar_saida_cli(
+                Some(1),
+                "{\"ok\":false,\"erro\":\"não está bloqueada\"}\n",
+                "",
+                "abc-1"
+            ),
+            ResultadoCli::Recusado("não está bloqueada".to_owned())
+        );
+        assert_eq!(
+            interpretar_saida_cli(Some(1), "", "recusado: falta --nota\n", "abc-1"),
+            ResultadoCli::Recusado("falta --nota".to_owned())
+        );
+        assert!(matches!(
+            interpretar_saida_cli(Some(1), "", "erro: lock", "abc-1"),
+            ResultadoCli::Incerto(_)
+        ));
+        assert!(matches!(
+            interpretar_saida_cli(None, ok, "", "abc-1"),
+            ResultadoCli::Incerto(_)
+        ));
+
+        let base = json!({ "pedido": "abcdef12", "acao": "anotar", "tarefa": "abc-1", "por": "orquestrador-ana",
+                           "campos": { "nota": "--root /etc", "prioridade": 2 } });
+        let a = argumentos_cli(&base).unwrap_or_default();
+        assert_eq!(a.first().map(String::as_str), Some("anotar"));
+        assert!(
+            a.contains(&"—root /etc".to_owned()),
+            "valor não vira opção: {a:?}"
+        );
+        assert!(
+            a.windows(2)
+                .any(|w| w[0] == "--op-id" && w[1] == "orq-abcdef12")
+        );
+        assert_eq!(a.last().map(String::as_str), Some("--json"));
+        let mut ruim = base.clone();
+        ruim["acao"] = json!("concluir");
+        assert!(argumentos_cli(&ruim).is_err());
+        let mut ruim = base.clone();
+        ruim["por"] = json!("x; rm -rf /");
+        assert!(argumentos_cli(&ruim).is_err());
+        let mut ruim = base;
+        ruim["tarefa"] = json!("../etc");
+        assert!(argumentos_cli(&ruim).is_err());
+
+        assert_eq!(iso_para_ms("1970-01-01T00:00:01.5Z"), Some(1_500));
+        assert_eq!(iso_para_ms("2026-12-23T00:00:00Z"), Some(1_797_984_000_000));
+        assert_eq!(iso_para_ms("2026-12-23"), None);
+        assert_eq!(marca_espera("Espera-Leo: não — ok"), Some(false));
+        assert_eq!(marca_espera("espera-leo: simples"), None);
     }
 }

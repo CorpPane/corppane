@@ -18,7 +18,8 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, patch, post, put};
 use nucleo_agenda::agendados::{
-    EntradaCriarAgendado, EntradaMudarAgendado, OpcoesMandarAgendado, ResultadoMandarAgendado,
+    EntradaCriarAgendado, EntradaMudarAgendado, OpcoesMandarAgendado, PessoaAgenda,
+    ResultadoMandarAgendado,
 };
 use nucleo_agenda::gatilhos::{
     EntradaCriarChaveEvento, EntradaCriarFonteWebhook, EntradaCriarRegraGatilho,
@@ -31,7 +32,11 @@ use nucleo_agenda::rotinas_so::{
 use nucleo_arquivos_eventos::drive::{autorizar_objeto_pool, eh_texto};
 use nucleo_arquivos_eventos::escopo::{OndeEscopo, OrigemEscopo, declarar_escopo, soltar_escopo};
 use nucleo_arquivos_eventos::eventos::CATALOGO as CATALOGO_EVENTOS;
-use nucleo_arquivos_eventos::tarefas::{AreaTarefa, EntradaAnotarTarefa, EntradaCriarTarefa};
+use nucleo_arquivos_eventos::tarefas::{
+    AreaTarefa, ComandoCliTarefa, EntradaAnotarTarefa, EntradaCriarTarefa, IDADE_RETRATO_MS,
+    PessoaDoPedido, RelatorioExecutor, ResultadoCli, fila_da_area, interpretar_saida_cli,
+};
+use nucleo_arquivos_eventos::texto::usuario_seguro;
 use nucleo_codemode::codemode::EntradaCodigo;
 use nucleo_conectores::conectores::{
     ConversaConector, EntradaDefinirUso, EntradaSalvarConector, EntradaSegredoConector,
@@ -53,7 +58,7 @@ use nucleo_regras::regras::{
     validar_anexos_ids_item, validar_no_id_item,
 };
 use nucleo_subir::fiscal_subidas::{EntradaExecutarAcao, EntradaProporAcao};
-use nucleo_subir::release::{AcaoMudarEntrega, EntradaAprovarLote};
+use nucleo_subir::release::{AcaoMudarEntrega, EntradaAprovarLote, mesmo_sha};
 use nucleo_wiki::wiki::{
     EntradaBuscarWiki, EntradaCriarProjeto, EntradaFonteTexto, slug_projeto_valido,
 };
@@ -68,8 +73,8 @@ use crate::areas::AreaRegistro;
 use crate::config::{normalizar_caminho_area, normalizar_lexico};
 use crate::nucleo::estado::comparar_hex_constante;
 use crate::nucleo::{
-    ChamadorOrq, EstadoOrq, ResOrq, agora_ms, autenticar_humano_resolvido, criado_json, ok_json,
-    parsear_json, recusa_para_erro,
+    ChamadorOrq, EstadoOrq, ResOrq, agora_ms, autenticar_humano_ou_ponte,
+    autenticar_humano_resolvido, criado_json, ok_json, parsear_json, recusa_para_erro,
 };
 use crate::seguranca::Par;
 
@@ -98,6 +103,10 @@ pub fn rotas() -> Router<EstadoOrq> {
         .route("/duvidas/{id}/descartar", post(post_descartar_duvida))
         // Subir / entregas / lotes / fiscal
         .route("/subidas/entregas", get(get_subidas_entregas))
+        .route(
+            "/subidas/entregas/{id}/aprovar",
+            post(post_aprovar_entrega),
+        )
         .route(
             "/subidas/entregas/{id}/retirar",
             post(post_subida_entrega_retirar),
@@ -215,6 +224,7 @@ pub fn rotas() -> Router<EstadoOrq> {
         .route("/drive/arquivo/{id}/mover", post(post_drive_arquivo_mover))
         .route("/tarefas", get(get_tarefas))
         .route("/tarefas", post(post_tarefas))
+        .route("/tarefas/sincronizar", post(post_tarefas_sincronizar))
         .route("/tarefas/{id}", patch(patch_tarefa))
         .route("/tarefas/{id}/acao", post(post_tarefa_acao))
         .route("/tarefas/{id}/gasto", get(get_tarefa_gasto))
@@ -534,6 +544,14 @@ async fn get_estado(
     // R2 M-1: a casca sempre decide a área (sem `?area=`, a ativa), com 403 para quem não
     // tem nenhuma, e o domínio usa essa mesma área em vez de derivar pelo `usuario`.
     let area = resolver_area_orq(&st, &ch, q.get("area").map(String::as_str), false).await?;
+    ligar_sinc_tarefas(
+        &st,
+        &AreaTarefa {
+            id: area.id.clone(),
+            caminho: area.caminho.clone(),
+        },
+        &ch.usuario,
+    );
     let area_id = area.id;
     let aba = q.get("aba").cloned().unwrap_or_default();
     let busca = q.get("busca").cloned();
@@ -1688,6 +1706,73 @@ async fn get_subidas_entregas(
         }));
     }
     ok_json(json!({ "ok": true, "entregas": entregas }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct EntradaAprovarEntrega {
+    #[serde(default)]
+    sha_esperado: Option<String>,
+    #[serde(default)]
+    commit_confirmado: Option<String>,
+}
+
+async fn post_aprovar_entrega(
+    State(st): State<EstadoOrq>,
+    ConnectInfo(par): ConnectInfo<Par>,
+    Path(id): Path<i64>,
+    metodo: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    corpo: Bytes,
+) -> ResOrq {
+    let ch = autenticar_humano_resolvido(&st, &headers, uri.query(), &metodo, &par).await?;
+    ch.exigir_tela_com_login("Aprovar entrega de subida")?;
+    autorizar_objeto(&st, &ch, ObjetoOrq::Entrega, id, true).await?;
+    let ent: EntradaAprovarEntrega = if corpo.is_empty() {
+        EntradaAprovarEntrega::default()
+    } else {
+        parsear_json(&corpo)?
+    };
+    let sha_confirmado = ent
+        .commit_confirmado
+        .as_deref()
+        .or(ent.sha_esperado.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(esperado) = sha_confirmado {
+        let sha_atual: Option<String> = sqlx::query_scalar(
+            "SELECT sha FROM entregas WHERE id = ?1 AND email = ?2",
+        )
+        .bind(id)
+        .bind(&ch.email)
+        .fetch_optional(st.nucleo.pool_nucleo())
+        .await
+        .map_err(|err| {
+            recusa_para_erro(nucleo_fundacao::Recusa::erro_interno(format!(
+                "erro ao ler commit da entrega: {err}"
+            )))
+        })?;
+        if let Some(atual) = sha_atual
+            && !mesmo_sha(&atual, esperado)
+        {
+            return Err(recusa_para_erro(nucleo_fundacao::Recusa::conflito(
+                "O commit da entrega mudou. Confira e aprove de novo.",
+            )));
+        }
+    }
+    st.nucleo
+        .subida
+        .aprovar_entrega(&ch.como_pessoa_agenda(), id, false, agora_ms())
+        .await
+        .map_err(recusa_para_erro)?;
+    let area_ativa = area_do_evento(&st, &ch).await;
+    st.nucleo.emitir_aviso_orq(
+        "entrega.aprovada",
+        &area_ativa,
+        Some(ch.email.clone()),
+        json!({ "entrega_id": id, "auto": false }),
+    );
+    ok_json(json!({ "ok": true, "id": id, "estado": "aprovada" }))
 }
 
 async fn post_subida_entrega_retirar(
@@ -4579,6 +4664,333 @@ async fn resolver_area_tarefa(
     })
 }
 
+// ------------------------------------------------------------ Tarefas: retrato direto e executor
+//
+// A aba Tarefas lê o retrato gravado em `<dados>/tarefas/area-<id>.json`. Quem o grava agora é
+// o próprio servidor, que tem a pasta da área com escrita: lê `operacao/tarefas` direto
+// (`GerenciadorTarefas::sincronizar_area`) e roda os pedidos da tela (`Criar`, `Fazer`,
+// `Anotar`, `Desbloquear`) com `node scripts/tarefas.mjs` (lista fechada, sem shell, `--op-id`,
+// claim por `rename` e recibo gravado antes de aplicar: `GerenciadorTarefas::executar_pedidos`).
+//
+// Quando roda:
+// - `GET /tarefas` relê a fila na hora quando alguma pasta de status mudou ou o retrato passou
+//   de 30 s, antes de responder;
+// - criar/anotar/desbloquear/fazer disparam o executor na hora, em segundo plano;
+// - um laço por servidor (ligado na primeira visita a `/estado` ou `/tarefas`) varre a cada
+//   30 s todas as áreas ativas que possuem fila (`operacao/tarefas/prontas`);
+// - `POST /api/orq/tarefas/sincronizar` (`{"area":"<id>"}`, humano ou ponte com escrita na área)
+//   força uma volta imediata e religa o laço depois de um reinício.
+
+const INTERVALO_SINC_TAREFAS: std::time::Duration = std::time::Duration::from_secs(30);
+const PRAZO_CLI_TAREFAS: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Default)]
+struct SincTarefas {
+    /// área → (área, último usuário seguro que a abriu).
+    areas: HashMap<String, (AreaTarefa, String)>,
+    ligado: bool,
+}
+
+/// Um laço por `NucleoDominio` vivo (chave = endereço do `Arc`).
+static SINC_TAREFAS: std::sync::LazyLock<std::sync::Mutex<HashMap<usize, SincTarefas>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn chave_sinc_tarefas(st: &EstadoOrq) -> usize {
+    std::sync::Arc::as_ptr(&st.nucleo).addr()
+}
+
+fn sinc_tarefas() -> std::sync::MutexGuard<'static, HashMap<usize, SincTarefas>> {
+    SINC_TAREFAS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn usuario_retrato(u: &str) -> &str {
+    if usuario_seguro(u) { u } else { "servidor" }
+}
+
+/// Põe a área no laço de sincronia e liga o laço deste servidor, se ainda não estava.
+fn ligar_sinc_tarefas(st: &EstadoOrq, area: &AreaTarefa, usuario: &str) {
+    let chave = chave_sinc_tarefas(st);
+    let u = usuario_retrato(usuario).to_owned();
+    let ligar = {
+        let mut mapa = sinc_tarefas();
+        let e = mapa.entry(chave).or_default();
+        e.areas.insert(area.id.clone(), (area.clone(), u));
+        !std::mem::replace(&mut e.ligado, true)
+    };
+    if !ligar || cfg!(test) {
+        return;
+    }
+    let srv = std::sync::Arc::downgrade(&st.srv);
+    let nucleo = std::sync::Arc::downgrade(&st.nucleo);
+    tokio::spawn(async move {
+        let mut intervalo = tokio::time::interval(INTERVALO_SINC_TAREFAS);
+        intervalo.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        intervalo.tick().await;
+        loop {
+            intervalo.tick().await;
+            let (Some(srv), Some(nucleo)) = (srv.upgrade(), nucleo.upgrade()) else {
+                sinc_tarefas().remove(&chave);
+                return;
+            };
+            if srv.desligando.load(std::sync::atomic::Ordering::Relaxed) {
+                sinc_tarefas().remove(&chave);
+                return;
+            }
+            let st = EstadoOrq { srv, nucleo };
+            let usuarios_por_area: HashMap<String, String> = sinc_tarefas()
+                .get(&chave)
+                .map(|e| {
+                    e.areas
+                        .iter()
+                        .map(|(k, (_, u))| (k.clone(), u.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let areas_ativas: Vec<(AreaTarefa, String)> =
+                match st.nucleo.areas_srv.areas_definicoes().await {
+                    Ok(defs) => defs
+                        .into_iter()
+                        .filter(|d| fila_da_area(std::path::Path::new(&d.caminho)).is_some())
+                        .map(|d| {
+                            let u = usuarios_por_area
+                                .get(&d.id)
+                                .cloned()
+                                .unwrap_or_else(|| "servidor".to_owned());
+                            (
+                                AreaTarefa {
+                                    id: d.id,
+                                    caminho: d.caminho,
+                                },
+                                u,
+                            )
+                        })
+                        .collect(),
+                    Err(_) => sinc_tarefas()
+                        .get(&chave)
+                        .map(|e| e.areas.values().cloned().collect())
+                        .unwrap_or_default(),
+                };
+            for (area, usuario) in areas_ativas {
+                ciclo_tarefas(&st, &area, &usuario, IDADE_RETRATO_MS).await;
+            }
+        }
+    });
+}
+
+/// Relê a fila da área (fora do laço de I/O assíncrono) se mudou ou passou de `idade_ms`.
+async fn sincronizar_retrato_tarefas(
+    st: &EstadoOrq,
+    area: &AreaTarefa,
+    usuario: &str,
+    idade_ms: i64,
+) {
+    let nucleo = std::sync::Arc::clone(&st.nucleo);
+    let a = area.clone();
+    let u = usuario_retrato(usuario).to_owned();
+    let res = tokio::task::spawn_blocking(move || {
+        nucleo
+            .tarefas
+            .sincronizar_area(&a, &u, agora_ms(), idade_ms)
+    })
+    .await;
+    match res {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => crate::util::registrar(&format!(
+            "tarefas: retrato da área {} não sincronizou: {}",
+            area.id, e.mensagem
+        )),
+        Err(e) => crate::util::registrar(&format!(
+            "tarefas: leitura da fila da área {} caiu: {e}",
+            area.id
+        )),
+    }
+}
+
+/// Roda `node <área>/scripts/tarefas.mjs <args>` sem shell, na pasta da área, com prazo.
+async fn rodar_cli_tarefas(cmd: ComandoCliTarefa) -> ResultadoCli {
+    let script = cmd.area.join("scripts").join("tarefas.mjs");
+    let eh_arquivo = fs::symlink_metadata(&script)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false);
+    if !eh_arquivo {
+        return ResultadoCli::Recusado(
+            "A área não tem scripts/tarefas.mjs (a ponte da fila de tarefas).".to_owned(),
+        );
+    }
+    let mut c = tokio::process::Command::new("node");
+    c.arg(&script)
+        .args(&cmd.args)
+        .current_dir(&cmd.area)
+        .env_remove("TAREFAS_AGORA")
+        .env_remove("NODE_OPTIONS")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let saida = match tokio::time::timeout(PRAZO_CLI_TAREFAS, c.output()).await {
+        Err(_) => {
+            return ResultadoCli::Incerto(format!(
+                "a CLI passou de {} s",
+                PRAZO_CLI_TAREFAS.as_secs()
+            ));
+        }
+        Ok(Err(e)) => return ResultadoCli::Incerto(format!("a CLI não abriu: {e}")),
+        Ok(Ok(s)) => s,
+    };
+    interpretar_saida_cli(
+        saida.status.code(),
+        &String::from_utf8_lossy(&saida.stdout),
+        &String::from_utf8_lossy(&saida.stderr),
+        &cmd.tarefa,
+    )
+}
+
+/// Executa os pedidos pendentes da área. O item da Caixa do "criar e mandar fazer" nasce em
+/// nome de quem pediu, preservando a autoridade (`pessoa` somente quando veio da tela).
+pub(crate) async fn executar_pedidos_tarefas<R, Fut>(
+    st: &EstadoOrq,
+    area: &AreaTarefa,
+    rodar: R,
+) -> Result<RelatorioExecutor, nucleo_fundacao::recusa::Recusa>
+where
+    R: Fn(ComandoCliTarefa) -> Fut,
+    Fut: std::future::Future<Output = ResultadoCli>,
+{
+    let nucleo = std::sync::Arc::clone(&st.nucleo);
+    let criar = move |p: PessoaDoPedido, area_id: String, texto: String| {
+        let nucleo = std::sync::Arc::clone(&nucleo);
+        async move {
+            let regras = nucleo.regras_vivas().await?;
+            let autoridade = if p.como_pessoa { "pessoa" } else { "app" }.to_owned();
+            let pa = PessoaAgenda {
+                email: p.email,
+                nome: p.nome,
+                via: p.via,
+                usuario: p.usuario,
+                eh_ponte: !p.como_pessoa,
+            };
+            let res = regras
+                .criar_item(
+                    &pa,
+                    &EntradaCriarItem {
+                        texto,
+                        area: Some(area_id),
+                        origem: Some("tarefa".to_owned()),
+                        autoridade: Some(autoridade),
+                        ..EntradaCriarItem::default()
+                    },
+                    nucleo.roteador_vivo(),
+                    agora_ms(),
+                )
+                .await?;
+            Ok::<i64, nucleo_fundacao::recusa::Recusa>(res.id)
+        }
+    };
+    let rel = st
+        .nucleo
+        .tarefas
+        .executar_pedidos(area, agora_ms(), rodar, criar)
+        .await?;
+    if rel.feitos > 0 {
+        st.nucleo.cutucar_caixa();
+    }
+    Ok(rel)
+}
+
+/// Uma volta: relê a fila, roda os pedidos e, se algum rodou, relê de novo e avisa a tela.
+async fn ciclo_tarefas(
+    st: &EstadoOrq,
+    area: &AreaTarefa,
+    usuario: &str,
+    idade_ms: i64,
+) -> RelatorioExecutor {
+    sincronizar_retrato_tarefas(st, area, usuario, idade_ms).await;
+    let rel = match executar_pedidos_tarefas(st, area, rodar_cli_tarefas).await {
+        Ok(r) => r,
+        Err(e) => {
+            crate::util::registrar(&format!(
+                "tarefas: executor da área {} falhou: {}",
+                area.id, e.mensagem
+            ));
+            RelatorioExecutor::default()
+        }
+    };
+    if rel.feitos + rel.erros > 0 {
+        sincronizar_retrato_tarefas(st, area, usuario, 0).await;
+        st.nucleo.emitir_aviso_orq(
+            "tarefas.executadas",
+            &area.id,
+            None,
+            json!({ "feitos": rel.feitos, "erros": rel.erros }),
+        );
+    }
+    rel
+}
+
+/// Depois de um pedido novo: uma volta em segundo plano, sem segurar a resposta.
+fn disparar_ciclo_tarefas(st: &EstadoOrq, area: &AreaTarefa, usuario: &str) {
+    ligar_sinc_tarefas(st, area, usuario);
+    if cfg!(test) || fila_da_area(std::path::Path::new(&area.caminho)).is_none() {
+        return;
+    }
+    let srv = std::sync::Arc::downgrade(&st.srv);
+    let nucleo = std::sync::Arc::downgrade(&st.nucleo);
+    let area = area.clone();
+    let usuario = usuario_retrato(usuario).to_owned();
+    tokio::spawn(async move {
+        let (Some(srv), Some(nucleo)) = (srv.upgrade(), nucleo.upgrade()) else {
+            return;
+        };
+        if srv.desligando.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let st = EstadoOrq { srv, nucleo };
+        ciclo_tarefas(&st, &area, &usuario, IDADE_RETRATO_MS).await;
+    });
+}
+
+/// Antes de ler ou mexer na fila pela tela: retrato atualizado (instantâneo se pasta mudou,
+/// ou no máximo 30 s).
+async fn preparar_tarefas(st: &EstadoOrq, ch: &ChamadorOrq, area: &AreaTarefa) {
+    ligar_sinc_tarefas(st, area, &ch.usuario);
+    sincronizar_retrato_tarefas(st, area, &ch.usuario, IDADE_RETRATO_MS).await;
+}
+
+async fn post_tarefas_sincronizar(
+    State(st): State<EstadoOrq>,
+    ConnectInfo(par): ConnectInfo<Par>,
+    Query(q): Query<HashMap<String, String>>,
+    metodo: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    corpo: Bytes,
+) -> ResOrq {
+    let ch = autenticar_humano_ou_ponte(&st, &headers, uri.query(), &metodo, &par).await?;
+    let bruto: Value = if corpo.iter().all(u8::is_ascii_whitespace) {
+        json!({})
+    } else {
+        parsear_json(&corpo)?
+    };
+    let area_pedida = bruto
+        .get("area")
+        .and_then(Value::as_str)
+        .or_else(|| q.get("area").map(String::as_str));
+    let area = resolver_area_tarefa(&st, &ch, area_pedida, true).await?;
+    ligar_sinc_tarefas(&st, &area, &ch.usuario);
+    let rel = ciclo_tarefas(&st, &area, &ch.usuario, 0).await;
+    let resumo = st.nucleo.tarefas.resumo(&ch.como_pessoa_tarefa(), &area.id);
+    ok_json(json!({
+        "ok": true,
+        "area": area.id,
+        "retrato_em": resumo.em,
+        "abertas": resumo.abertas,
+        "pendentes": resumo.pendentes,
+        "executor": rel,
+    }))
+}
+
 async fn get_tarefas(
     State(st): State<EstadoOrq>,
     ConnectInfo(par): ConnectInfo<Par>,
@@ -4589,12 +5001,16 @@ async fn get_tarefas(
 ) -> ResOrq {
     let ch = autenticar_humano_resolvido(&st, &headers, uri.query(), &metodo, &par).await?;
     let area = resolver_area_tarefa(&st, &ch, q.get("area").map(String::as_str), false).await?;
+    preparar_tarefas(&st, &ch, &area).await;
     let lista = st
         .nucleo
         .tarefas
         .lista(&ch.como_pessoa_tarefa(), &area, agora_ms())
         .await
         .map_err(recusa_para_erro)?;
+    if lista.resumo.pendentes > 0 {
+        disparar_ciclo_tarefas(&st, &area, &ch.usuario);
+    }
     let enriquecida = crate::gasto::enriquecer_lista_tarefas_json(
         &st.srv,
         st.nucleo.pool_nucleo(),
@@ -4621,6 +5037,7 @@ async fn get_tarefa_gasto(
         return Err(ErroApi::invalido("Identificador de tarefa inválido."));
     }
     let area = resolver_area_tarefa(&st, &ch, q.get("area").map(String::as_str), false).await?;
+    preparar_tarefas(&st, &ch, &area).await;
     let lista = st
         .nucleo
         .tarefas
@@ -4661,6 +5078,7 @@ async fn get_gasto_area(
 ) -> ResOrq {
     let ch = autenticar_humano_resolvido(&st, &headers, uri.query(), &metodo, &par).await?;
     let area = resolver_area_tarefa(&st, &ch, q.get("area").map(String::as_str), false).await?;
+    preparar_tarefas(&st, &ch, &area).await;
     let lista = st
         .nucleo
         .tarefas
@@ -4707,6 +5125,7 @@ async fn post_tarefas(
         .and_then(Value::as_str)
         .or_else(|| q.get("area").map(String::as_str));
     let area = resolver_area_tarefa(&st, &ch, area_pedida, true).await?;
+    preparar_tarefas(&st, &ch, &area).await;
     let p = ch.como_pessoa_tarefa();
     let t = agora_ms();
     // Garante retrato inicial da área antes de criar a primeira tarefa pós-boot.
@@ -4724,6 +5143,7 @@ async fn post_tarefas(
         Some(ch.email.clone()),
         json!({ "id": id }),
     );
+    disparar_ciclo_tarefas(&st, &area, &ch.usuario);
     criado_json(json!({ "ok": true, "id": id, "caminho": caminho, "area": area.id }))
 }
 
@@ -4762,6 +5182,7 @@ async fn patch_tarefa(
         true,
     )
     .await?;
+    preparar_tarefas(&st, &ch, &area).await;
     let p = ch.como_pessoa_tarefa();
     let t = agora_ms();
     let _ = st.nucleo.tarefas.lista(&p, &area, t).await;
@@ -4780,6 +5201,7 @@ async fn patch_tarefa(
         )
         .await
         .map_err(recusa_para_erro)?;
+    disparar_ciclo_tarefas(&st, &area, &ch.usuario);
     ok_json(json!({ "ok": true, "pedido_id": pedido_id, "area": area.id }))
 }
 
@@ -4823,6 +5245,7 @@ async fn post_tarefa_acao(
         true,
     )
     .await?;
+    preparar_tarefas(&st, &ch, &area).await;
     let p = ch.como_pessoa_tarefa();
     let t = agora_ms();
     let _ = st.nucleo.tarefas.lista(&p, &area, t).await;
@@ -4843,6 +5266,7 @@ async fn post_tarefa_acao(
                 )
                 .await
                 .map_err(recusa_para_erro)?;
+            disparar_ciclo_tarefas(&st, &area, &ch.usuario);
             ok_json(json!({ "ok": true, "acao": "anotar", "pedido_id": pedido_id }))
         }
         "desbloquear" => {
@@ -4854,6 +5278,7 @@ async fn post_tarefa_acao(
                 .desbloquear(&p, &area, &id, &nota, t)
                 .await
                 .map_err(recusa_para_erro)?;
+            disparar_ciclo_tarefas(&st, &area, &ch.usuario);
             ok_json(json!({ "ok": true, "acao": "desbloquear", "pedido_id": pedido_id }))
         }
         "fazer" => {
@@ -4903,6 +5328,7 @@ async fn post_tarefa_acao(
                 .await
                 .map_err(recusa_para_erro)?;
             st.nucleo.cutucar_caixa();
+            disparar_ciclo_tarefas(&st, &area, &ch.usuario);
             ok_json(json!({ "ok": true, "acao": "fazer", "item_id": item_id }))
         }
         _ => Err(ErroApi::invalido(
@@ -6305,5 +6731,512 @@ at render (https://corppane.nerdofertas.com/ativos/{V_ATUAL}/js/lazy/conexoes.js
             extrair_versao_ativos_texto("sem versao /ativos/js/lazy/conexoes.js"),
             None
         );
+    }
+}
+
+/// Aba Tarefas de ponta a ponta pela API: retrato lido da pasta da área e pedido da tela
+/// executado uma vez só.
+#[cfg(test)]
+mod testes_tarefas_retrato_executor {
+    use std::net::SocketAddr;
+    use std::path::{Path as Caminho, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use nucleo_regras::regras::AreaDefinicao;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::watch;
+
+    use super::*;
+    use crate::config::{Config, Limites, Papel, TipoAtor, Token};
+    use crate::nucleo::estado::{ConfigNucleoDominio, NucleoDominio, sha256_hex};
+
+    type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+    const TOKEN_ANA: &str = "tok-tarefas-ana-0123456789abcdef";
+    const TOKEN_BOB: &str = "tok-tarefas-bob-0123456789abcdef";
+
+    struct Ambiente {
+        _dir: tempfile::TempDir,
+        porta: u16,
+        st: EstadoOrq,
+        area: AreaTarefa,
+        pasta_n2: PathBuf,
+        parar: watch::Sender<bool>,
+    }
+
+    impl Drop for Ambiente {
+        fn drop(&mut self) {
+            let _ = self.parar.send(true);
+        }
+    }
+
+    async fn subir() -> Res<Ambiente> {
+        let dir = tempfile::tempdir()?;
+        let pasta_srv = dir.path().join("srv");
+        let pasta_n2 = dir.path().join("n2");
+        fs::create_dir_all(&pasta_srv)?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&pasta_srv, fs::Permissions::from_mode(0o700))?;
+        }
+        let pasta_trab = pasta_n2.join("areas").join("trabalho");
+        for st in [
+            "prontas",
+            "em-andamento",
+            "bloqueadas",
+            "retomar",
+            "concluidas",
+        ] {
+            fs::create_dir_all(pasta_trab.join("operacao/tarefas").join(st))?;
+        }
+        let pasta_rest = pasta_n2.join("areas").join("restrita");
+        fs::create_dir_all(&pasta_rest)?;
+        let cfg_srv = Config {
+            pasta_dados: pasta_srv.clone(),
+            endereco_nos: "127.0.0.1:0".parse::<SocketAddr>()?,
+            nome_publico: "localhost".to_owned(),
+            endereco_publico: None,
+            certificado: pasta_srv.join("dummy.crt"),
+            chave_tls: pasta_srv.join("dummy.key"),
+            endereco_api: "127.0.0.1:0".parse::<SocketAddr>()?,
+            validade_conexao_s: 600,
+            validade_codigo_s: 600,
+            prazo_comando_s: 30,
+            prazo_abrir_s: 60,
+            token: vec![
+                Token {
+                    resumo: format!("sha256:{}", sha256_hex(TOKEN_ANA)),
+                    pessoa: "ana@exemplo.com".to_owned(),
+                    nome: "Ana".to_owned(),
+                    papel: Papel::Administrador,
+                    tipo_ator: TipoAtor::Pessoa,
+                    escopos: Vec::new(),
+                },
+                Token {
+                    resumo: format!("sha256:{}", sha256_hex(TOKEN_BOB)),
+                    pessoa: "bob@exemplo.com".to_owned(),
+                    nome: "Bob".to_owned(),
+                    papel: Papel::Usuario,
+                    tipo_ator: TipoAtor::Pessoa,
+                    escopos: Vec::new(),
+                },
+            ],
+            origens_permitidas: vec!["https://tela.exemplo".to_owned()],
+            limites: Limites::default(),
+            proxy_confiavel: None,
+            tls_consumo: None,
+            servidor_ferramentas: Vec::new(),
+            introspeccao_resumo: None,
+            validade_credencial_s: 600,
+            retencao: crate::retencao::Retencao::default(),
+            pasta_ativos: None,
+            raiz_areas: None,
+            raizes_proibidas_extras: Vec::new(),
+            area_padrao: None,
+            area: Vec::new(),
+            navegador: Default::default(),
+            terminal: Default::default(),
+            apps: Default::default(),
+            origens_apps_permitidas: Vec::new(),
+            instalacao: Default::default(),
+            gasto: crate::config::GastoConfig {
+                semanal_20x_usd: None,
+            },
+            distribuicao: Default::default(),
+            permitir_token_pessoa_teste: true,
+            cadernos: Default::default(),
+        };
+        let srv = crate::Srv::novo(cfg_srv)?;
+        let mut cfg_n2 = ConfigNucleoDominio::padrao(pasta_n2.clone());
+        let caminho = pasta_trab.to_string_lossy().into_owned();
+        cfg_n2.areas = vec![
+            AreaDefinicao {
+                id: "trabalho".to_owned(),
+                nome: "Trabalho".to_owned(),
+                caminho: caminho.clone(),
+                membros: Vec::new(),
+            },
+            AreaDefinicao {
+                id: "restrita".to_owned(),
+                nome: "Restrita".to_owned(),
+                caminho: pasta_rest.to_string_lossy().into_owned(),
+                membros: vec!["bob@exemplo.com".to_owned()],
+            },
+        ];
+        let nucleo =
+            NucleoDominio::abrir_com_bancos(cfg_n2, srv.banco.conjunto().clone(), &[], &[]).await?;
+        for (email, u) in [("ana@exemplo.com", "ana"), ("bob@exemplo.com", "bob")] {
+            nucleo
+                .areas_srv
+                .registrar_identidade(email, email, Some(u), agora_ms())
+                .await?;
+        }
+        let app = crate::montar_app(srv.clone(), Some(nucleo.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let porta = listener.local_addr()?.port();
+        let ouvinte = crate::ouvinte::Ouvinte::claro(listener)?;
+        let (parar, mut parar_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            let _ = axum::serve(ouvinte, app.into_make_service_with_connect_info::<Par>())
+                .with_graceful_shutdown(async move {
+                    let _ = parar_rx.changed().await;
+                })
+                .await;
+        });
+        Ok(Ambiente {
+            _dir: dir,
+            porta,
+            st: EstadoOrq { srv, nucleo },
+            area: AreaTarefa {
+                id: "trabalho".to_owned(),
+                caminho,
+            },
+            pasta_n2,
+            parar,
+        })
+    }
+
+    async fn pedir_com_token(
+        porta: u16,
+        metodo: &str,
+        caminho: &str,
+        token: Option<&str>,
+        corpo: Option<&str>,
+    ) -> Res<(u16, Value)> {
+        let dados = corpo.unwrap_or("");
+        let mut req = format!(
+            "{metodo} {caminho} HTTP/1.1\r\nHost: 127.0.0.1:{porta}\r\nConnection: close\r\n\
+             Content-Length: {}\r\n",
+            dados.len()
+        );
+        if let Some(tok) = token {
+            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
+        if !dados.is_empty() {
+            req.push_str("Content-Type: application/json\r\n");
+        }
+        req.push_str("\r\n");
+        req.push_str(dados);
+        let mut s = TcpStream::connect(("127.0.0.1", porta)).await?;
+        s.write_all(req.as_bytes()).await?;
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(15), s.read_to_end(&mut buf)).await??;
+        let i = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or("resposta sem cabeçalho")?;
+        let cabeca = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
+        let status: u16 = cabeca
+            .split(' ')
+            .nth(1)
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(0);
+        let mut resto = buf.get(i + 4..).unwrap_or_default().to_vec();
+        if cabeca.contains("transfer-encoding: chunked") {
+            let mut out = Vec::new();
+            let mut r: &[u8] = &resto;
+            while let Some(j) = r.windows(2).position(|w| w == b"\r\n") {
+                let n =
+                    usize::from_str_radix(String::from_utf8_lossy(&r[..j]).trim(), 16).unwrap_or(0);
+                r = &r[j + 2..];
+                if n == 0 || r.len() < n {
+                    break;
+                }
+                out.extend_from_slice(&r[..n]);
+                r = r[n..].strip_prefix(b"\r\n").unwrap_or(&r[n..]);
+            }
+            resto = out;
+        }
+        Ok((
+            status,
+            serde_json::from_slice(&resto).unwrap_or(Value::Null),
+        ))
+    }
+
+    async fn pedir(
+        porta: u16,
+        metodo: &str,
+        caminho: &str,
+        corpo: Option<&str>,
+    ) -> Res<(u16, Value)> {
+        pedir_com_token(porta, metodo, caminho, Some(TOKEN_ANA), corpo).await
+    }
+
+    /// `task.json` como `node scripts/tarefas.mjs criar` grava.
+    fn criar_pela_cli(area: &AreaTarefa, id: &str, titulo: &str) -> Res<()> {
+        let dir = Caminho::new(&area.caminho)
+            .join("operacao/tarefas/prontas")
+            .join(id);
+        fs::create_dir(&dir)?;
+        let agora = "2026-12-24T12:00:00.000Z";
+        fs::write(
+            dir.join("task.json"),
+            json!({
+                "id": id, "titulo": titulo, "objetivo": "Aparecer na aba", "status": "prontas",
+                "prioridade": 4, "onde": "vps", "created_at": agora, "updated_at": agora,
+                "completed_at": null, "owner": null, "agente": null,
+                "checkpoint": { "quando": null, "nota": null, "proxima_acao": null },
+                "bloqueio": null, "tentativas": [],
+                "historico": [{ "quando": agora, "evento": "criada", "por": "cli-teste", "nota": null }],
+                "evidencias": []
+            })
+            .to_string(),
+        )?;
+        Ok(())
+    }
+
+    fn task_json(area: &AreaTarefa, status: &str, id: &str) -> PathBuf {
+        Caminho::new(&area.caminho)
+            .join("operacao/tarefas")
+            .join(status)
+            .join(id)
+            .join("task.json")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tarefa_da_cli_aparece_no_get_tarefas_com_retrato_fresco() -> Res<()> {
+        let amb = subir().await?;
+        let (st0, j0) = pedir(amb.porta, "GET", "/api/orq/tarefas?area=trabalho", None).await?;
+        assert_eq!(st0, 200, "{j0}");
+        assert_eq!(j0["tarefas"].as_array().map(Vec::len), Some(0));
+
+        // A tarefa nasce pela CLI, fora do servidor: o GET /tarefas detecta a mudança da pasta
+        // prontas e devolve a tarefa com retrato fresco na hora, sem depender de push manual.
+        criar_pela_cli(&amb.area, "tarefa-da-cli-20261224", "Criada pela CLI")?;
+        let antes = agora_ms();
+        let (st1, j1) = pedir(amb.porta, "GET", "/api/orq/tarefas?area=trabalho", None).await?;
+        assert_eq!(st1, 200, "{j1}");
+        let achou = j1["tarefas"]
+            .as_array()
+            .and_then(|a| a.iter().find(|t| t["id"] == "tarefa-da-cli-20261224"))
+            .ok_or("a tarefa criada pela CLI não veio no GET /tarefas")?;
+        assert_eq!(achou["titulo"], "Criada pela CLI");
+        assert_eq!(achou["prioridade"], 4);
+        assert_eq!(j1["velha"], false, "retrato não pode estar velho");
+        let recebido = j1["recebido"].as_i64().ok_or("sem recebido")?;
+        assert!(
+            antes - recebido < 120_000,
+            "retrato tem que ter menos de 2 min"
+        );
+
+        // Rota autenticada POST /api/orq/tarefas/sincronizar força volta e barra não autorizados.
+        let (st_unauth, _) = pedir_com_token(
+            amb.porta,
+            "POST",
+            "/api/orq/tarefas/sincronizar",
+            None,
+            Some(r#"{"area":"trabalho"}"#),
+        )
+        .await?;
+        assert_eq!(st_unauth, 401);
+        let (st_forb, _) = pedir_com_token(
+            amb.porta,
+            "POST",
+            "/api/orq/tarefas/sincronizar",
+            Some(TOKEN_ANA),
+            Some(r#"{"area":"restrita"}"#),
+        )
+        .await?;
+        assert_eq!(st_forb, 403);
+        let (st_bob, j_bob) = pedir_com_token(
+            amb.porta,
+            "POST",
+            "/api/orq/tarefas/sincronizar",
+            Some(TOKEN_BOB),
+            Some(r#"{"area":"restrita"}"#),
+        )
+        .await?;
+        assert_eq!(st_bob, 200, "{j_bob}");
+        assert_eq!(j_bob["executor"]["sem_fila"], true, "{j_bob}");
+        let (st_sync, j_sync) = pedir(
+            amb.porta,
+            "POST",
+            "/api/orq/tarefas/sincronizar",
+            Some(r#"{"area":"trabalho"}"#),
+        )
+        .await?;
+        assert_eq!(st_sync, 200, "{j_sync}");
+        assert_eq!(j_sync["abertas"], 1);
+
+        // Retrato com mais de 30 s: a própria GET relê mesmo sem mudança de pasta (ex.: anotar in-place).
+        let arq = amb.pasta_n2.join("tarefas").join("area-trabalho.json");
+        let mut v: Value = serde_json::from_slice(&fs::read(&arq)?)?;
+        v["recebido"] = json!(agora_ms() - 3_600_000);
+        fs::write(&arq, v.to_string())?;
+        let arq_t = task_json(&amb.area, "prontas", "tarefa-da-cli-20261224");
+        let mut tv: Value = serde_json::from_slice(&fs::read(&arq_t)?)?;
+        tv["prioridade"] = json!(1);
+        fs::write(&arq_t, tv.to_string())?;
+        let (_, j3) = pedir(amb.porta, "GET", "/api/orq/tarefas?area=trabalho", None).await?;
+        let atual = j3["tarefas"]
+            .as_array()
+            .and_then(|a| a.iter().find(|t| t["id"] == "tarefa-da-cli-20261224"))
+            .ok_or("tarefa ausente após reler retrato velho")?;
+        assert_eq!(atual["prioridade"], 1, "{j3}");
+        assert_eq!(j3["velha"], false);
+        Ok(())
+    }
+
+    /// CLI falsa com o efeito de `tarefas.mjs` (`criar` e `anotar`).
+    fn cli_falsa(cmd: &ComandoCliTarefa) -> Res<Option<String>> {
+        let arg = |k: &str| {
+            cmd.args
+                .iter()
+                .position(|a| a == k)
+                .and_then(|i| cmd.args.get(i + 1))
+                .cloned()
+        };
+        match cmd.args.first().map(String::as_str) {
+            Some("criar") => {
+                let dir = cmd
+                    .area
+                    .join("operacao/tarefas/prontas")
+                    .join(&cmd.tarefa);
+                fs::create_dir(&dir)?;
+                let agora = "2026-12-24T12:00:01.000Z";
+                fs::write(
+                    dir.join("task.json"),
+                    json!({
+                        "id": cmd.tarefa,
+                        "titulo": arg("--titulo"),
+                        "objetivo": arg("--objetivo"),
+                        "status": "prontas",
+                        "prioridade": arg("--prioridade").and_then(|p| p.parse::<i64>().ok()),
+                        "created_at": agora,
+                        "updated_at": agora,
+                        "checkpoint": { "quando": null, "nota": null, "proxima_acao": arg("--proxima") },
+                        "historico": [{ "quando": agora, "evento": "criada", "por": arg("--por"), "nota": null }],
+                        "tentativas": [],
+                        "evidencias": []
+                    })
+                    .to_string(),
+                )?;
+                Ok(Some("prontas".to_owned()))
+            }
+            Some("anotar") => {
+                let arq = cmd
+                    .area
+                    .join("operacao/tarefas/prontas")
+                    .join(&cmd.tarefa)
+                    .join("task.json");
+                let mut t: Value = serde_json::from_slice(&fs::read(&arq)?)?;
+                if let Some(h) = t["historico"].as_array_mut() {
+                    h.push(json!({
+                        "quando": "2026-12-24T12:00:02.000Z",
+                        "evento": "nota",
+                        "por": arg("--por"),
+                        "nota": arg("--nota")
+                    }));
+                }
+                fs::write(&arq, t.to_string())?;
+                Ok(Some("prontas".to_owned()))
+            }
+            _ => Err("ação inesperada".into()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fazer_pela_tela_roda_uma_vez() -> Res<()> {
+        let amb = subir().await?;
+        criar_pela_cli(&amb.area, "alvo-20261224", "Alvo do Fazer")?;
+        let (st0, j0) = pedir(amb.porta, "GET", "/api/orq/tarefas?area=trabalho", None).await?;
+        assert_eq!(st0, 200, "{j0}");
+
+        let (st1, j1) = pedir(
+            amb.porta,
+            "POST",
+            "/api/orq/tarefas/alvo-20261224/acao",
+            Some(r#"{"area":"trabalho","acao":"fazer","texto":"pode tocar"}"#),
+        )
+        .await?;
+        assert_eq!(st1, 200, "{j1}");
+        let item_id = j1["item_id"].as_i64().ok_or("sem item_id")?;
+
+        let rodadas = Arc::new(AtomicUsize::new(0));
+        let r2 = Arc::clone(&rodadas);
+        let rodar = move |cmd: ComandoCliTarefa| {
+            r2.fetch_add(1, Ordering::SeqCst);
+            let saida = match cli_falsa(&cmd) {
+                Ok(status) => ResultadoCli::Feito { status },
+                Err(e) => ResultadoCli::Recusado(e.to_string()),
+            };
+            async move { saida }
+        };
+        let rel1 = executar_pedidos_tarefas(&amb.st, &amb.area, &rodar).await?;
+        let rel2 = executar_pedidos_tarefas(&amb.st, &amb.area, &rodar).await?;
+        assert_eq!(
+            (rel1.feitos, rel1.erros, rel2.feitos, rel2.erros),
+            (1, 0, 0, 0)
+        );
+        assert_eq!(rodadas.load(Ordering::SeqCst), 1, "a CLI roda uma vez só");
+
+        let itens: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM itens WHERE email = 'ana@exemplo.com'")
+                .fetch_one(amb.st.nucleo.pool_nucleo())
+                .await?;
+        assert_eq!(itens, 1, "exatamente 1 item na Caixa");
+
+        let (_, j2) = pedir(amb.porta, "GET", "/api/orq/tarefas?area=trabalho", None).await?;
+        let ped = j2["pedidos"]
+            .as_array()
+            .and_then(|a| a.iter().find(|p| p["acao"] == "fazer"))
+            .ok_or("pedido do Fazer sumiu")?;
+        assert_eq!(ped["estado"], "feito", "{j2}");
+        assert_eq!(ped["item"], item_id);
+
+        let t: Value =
+            serde_json::from_slice(&fs::read(task_json(&amb.area, "prontas", "alvo-20261224"))?)?;
+        let notas = t["historico"]
+            .as_array()
+            .map(|h| h.iter().filter(|x| x["evento"] == "nota").count())
+            .unwrap_or(0);
+        assert_eq!(notas, 1, "a nota do Fazer entra uma vez");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn criar_com_fazer_pela_tela_cria_um_item_com_autoridade_pessoa() -> Res<()> {
+        let amb = subir().await?;
+        let (st0, j0) = pedir(
+            amb.porta,
+            "POST",
+            "/api/orq/tarefas",
+            Some(r#"{"area":"trabalho","titulo":"Criar e fazer","objetivo":"Provar idempotencia","fazer":true}"#),
+        )
+        .await?;
+        assert_eq!(st0, 201, "{j0}");
+
+        let rodadas = Arc::new(AtomicUsize::new(0));
+        let r2 = Arc::clone(&rodadas);
+        let rodar = move |cmd: ComandoCliTarefa| {
+            r2.fetch_add(1, Ordering::SeqCst);
+            let saida = match cli_falsa(&cmd) {
+                Ok(status) => ResultadoCli::Feito { status },
+                Err(e) => ResultadoCli::Recusado(e.to_string()),
+            };
+            async move { saida }
+        };
+        let rel1 = executar_pedidos_tarefas(&amb.st, &amb.area, &rodar).await?;
+        let rel2 = executar_pedidos_tarefas(&amb.st, &amb.area, &rodar).await?;
+        assert_eq!(
+            (rel1.feitos, rel1.erros, rel2.feitos, rel2.erros),
+            (1, 0, 0, 0)
+        );
+        assert_eq!(rodadas.load(Ordering::SeqCst), 1);
+
+        let rows = sqlx::query(
+            "SELECT id, autoridade FROM itens WHERE email = 'ana@exemplo.com'",
+        )
+        .fetch_all(amb.st.nucleo.pool_nucleo())
+        .await?;
+        assert_eq!(rows.len(), 1, "exatamente 1 item na Caixa");
+        assert_eq!(
+            rows[0].try_get::<String, _>("autoridade").unwrap_or_default(),
+            "pessoa"
+        );
+        Ok(())
     }
 }

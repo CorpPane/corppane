@@ -28,6 +28,7 @@ import { repintarTodos } from './avatar.js';
 import { ROTULO_CONEXAO, txt, resumoPasta, PRODUTO } from './util.js';
 
 const $ = (id) => document.getElementById(id);
+const linkMod = (e) => !!(e && (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey));
 
 const VISTAS = [
   'caixa', 'ideias', 'porti', 'subir', 'equipe', 'agenda', 'conversas', 'conhecimento',
@@ -833,6 +834,19 @@ function abrirArquivoVps(itemOuCaminho, opc = {}) {
 }
 
 function citarArquivoNaConversa(cam) {
+  if (cam && typeof cam === 'object' && typeof cam.texto === 'string') {
+    const t = cam.texto.trim();
+    if (!t) return;
+    if (conversa && conversa.texto) {
+      const a = conversa.texto.value;
+      conversa.texto.value = `${a}${a && !/\s$/.test(a) ? ' ' : ''}${t} `;
+      conversa.focarCompositor();
+      avisar(`Citado na conversa: ${txt(cam.rotulo, t)}`);
+      return;
+    }
+    abrirPedidoNaCaixa(typeof cam.pedido === 'string' && cam.pedido.trim() ? cam.pedido : `${t} `);
+    return;
+  }
   if (!caminhoArquivoValido(cam)) return;
   if (conversa && conversa.texto) {
     const a = conversa.texto.value;
@@ -864,8 +878,11 @@ function rotaAtual() {
     if (caminhoArquivoValido(cam)) return { vista: 'arquivos', caminho: cam, linha };
     return { vista: 'arquivos' };
   }
-  if (p === '/' || p === '/caixa' || p === '/orq/caixa') return { vista: 'caixa' };
+  if (p === '/') return { vista: 'caixa' };
+  if (p === '/caixa' || p === '/orq/caixa') return { vista: 'caixa', explicita: true };
   if (p === '/por-ti' || p === '/orq/por-ti') return { vista: 'porti' };
+  const mp = /^\/(?:orq\/)?por-ti\/([a-z-]{2,20})$/.exec(p);
+  if (mp) return { vista: 'porti', subvista: mp[1] };
   if (p === '/subir' || p === '/orq/subir') return { vista: 'subir' };
   if (p === '/conversas' || p === '/orq/conversas') return { vista: 'conversas' };
   if (p === '/equipe' || p === '/orq/equipe') return { vista: 'equipe' };
@@ -898,8 +915,10 @@ function atualizarUrl(push) {
   if (ativa && ativa.tipo === 'arquivo' && ativa.caminho && !estado.sessaoAberta) {
     url = `/vps/arquivo?caminho=${enc(ativa.caminho)}`;
   } else {
+    if (estado.vista === 'porti' && estado.subvista.porti && estado.subvista.porti !== 'tudo') url = `/por-ti/${estado.subvista.porti}`;
     if (estado.vista === 'agenda' && estado.subvista.agenda === 'gatilhos') url = '/agenda/gatilhos';
     if (estado.vista === 'config' && SECOES_CONFIG_URL.includes(estado.subvista.config)) url = `/config/${estado.subvista.config}`;
+    if (estado.vista === 'apps' && estado.subvista.apps === 'publicados') url = '/apps/publicados';
     if ((estado.vista === 'apps' || estado.vista === 'conexoes' || estado.vista === 'ideias') && location.pathname.startsWith(`/${estado.vista}/`)) url = location.pathname;
     if (estado.sessaoAberta) url = `/sessoes/${encodeURIComponent(estado.sessaoAberta)}`;
   }
@@ -974,6 +993,7 @@ async function ativarVistaNaAba(aba, _painel = null, push = true) {
   }
   if (ehFoco) {
     estado.vista = v;
+    if (aba.subvista) estado.subvista[v] = aba.subvista;
     if (sidebar) sidebar.marcarAtiva(v, painelLat ? painelLat.modo : 'fechado');
   }
 
@@ -1215,7 +1235,7 @@ function ctxMenuContexto() {
     fecharPainel: (painelId) => abas && abas.fecharPainel(painelId),
     navegar: (v, op) => {
       if (conversa && !largo()) fecharSessao(false);
-      navegar(v, true, null, op);
+      navegar(v, true, op && op.subvista ? op.subvista : null, op);
     },
     abrirApp,
     irNovoPedido: () => irNovoPedido(),
@@ -1250,7 +1270,7 @@ function abrirMenuDaAba(aba, painel, evento, ancora) {
 const SEL_MENU_CASCA = '.aba-nav[data-aba-id], .abas-pop-ir[data-aba-id], .folha-aba-bt[data-aba-id], #conversa .conv-topo, [data-sessao], #bt-nova-aba, #bt-mob-nova, .rail-app-item[data-app-slug], .rail-item[data-vista], .mob-nav-bt[data-mob-vista], #bt-lat-conversas, #bt-lat-arquivos, #bt-nos-topo, #bt-sino';
 
 function tratarMenuContextoCasca(e, alvoExplicito = null) {
-  if (!logado()) return false;
+  if (!logado() || (!alvoExplicito && e && e.shiftKey)) return false;
   const bruto = alvoExplicito || e.target;
   const alvo = bruto && bruto.nodeType === 3 ? bruto.parentElement : bruto;
   if (!alvo || typeof alvo.closest !== 'function') return false;
@@ -1419,13 +1439,24 @@ function prepararCasca() {
     const bt = $(`aba-${v}`);
     if (!bt) continue;
     bt.addEventListener('click', (e) => {
+      if (linkMod(e)) return;
+      e.preventDefault();
       if (v === 'arquivos' && !e.altKey && largo()) {
         painelLat.alternar('arquivos');
         sidebar.marcarAtiva(estado.vista, painelLat.modo);
         return;
       }
       if (conversa && !largo()) fecharSessao(false);
-      navegar(v, true, null, { dividir: e.altKey });
+      navegar(v, true, v === 'apps' ? 'apps' : null, { dividir: e.altKey });
+    });
+  }
+  const btPub = $('aba-publicados');
+  if (btPub) {
+    btPub.addEventListener('click', (e) => {
+      if (linkMod(e)) return;
+      e.preventDefault();
+      if (conversa && !largo()) fecharSessao(false);
+      navegar('apps', true, 'publicados', { dividir: e.altKey });
     });
   }
 
@@ -1444,6 +1475,7 @@ function prepararCasca() {
     } else fecharPopMaquinas();
   });
   $('marca').addEventListener('click', (e) => {
+    if (linkMod(e)) return;
     e.preventDefault();
     if (conversa && !largo()) fecharSessao(false);
     navegar('caixa');
@@ -1455,8 +1487,10 @@ function prepararCasca() {
     $('bt-pessoa').setAttribute('aria-expanded', abrir ? 'true' : 'false');
     if (abrir) $('bt-conta-menu').focus();
   });
-  $('bt-conta-menu').addEventListener('click', () => {
+  $('bt-conta-menu').addEventListener('click', (e) => {
     fecharMenuPessoa();
+    if (linkMod(e)) return;
+    e.preventDefault();
     if (conversa && !largo()) fecharSessao(false);
     navegar('config', true, 'conta');
   });

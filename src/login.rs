@@ -12,8 +12,9 @@
 //! - executável e argumentos vêm só da tabela (`credenciais.login`), sem
 //!   shell;
 //! - ambiente limpo: só as variáveis de terminal, idioma e tela de
-//!   `PASSAR`, as fixadas pela tabela (`ambiente.fixar`) e a pasta do perfil
-//!   (`credenciais.pasta_config_variavel`). Nenhuma variável de credencial,
+//!   `PASSAR`, as fixadas pela tabela (`ambiente.fixar`), a pasta do perfil
+//!   (`credenciais.pasta_config_variavel`) e o cache comum de pacotes do nó
+//!   (`processo::cache_pacotes_para`, sem credencial). Nenhuma variável de credencial,
 //!   e nenhuma das que a tabela manda tirar;
 //! - `permitir_login_no_agente` da política local tem de estar ligado.
 //!
@@ -59,7 +60,10 @@ pub fn ambiente(
     pasta_sessao: Option<&Path>,
     de: impl Iterator<Item = (OsString, OsString)>,
 ) -> Vec<(OsString, OsString)> {
+    let de: std::collections::BTreeMap<OsString, OsString> = de.collect();
+    let cache_desligado = crate::processo::cache_pacotes_desligado(&de);
     let mut v: Vec<(OsString, OsString)> = de
+        .into_iter()
         .filter(|(k, _)| PASSAR.iter().any(|p| k == p))
         .filter(|(k, _)| {
             !e.ambiente
@@ -100,6 +104,14 @@ pub fn ambiente(
         };
         if let Some(b) = base {
             v.push((var.into(), b.join(sub).into_os_string()));
+        }
+    }
+    // Tarefa 10: o login vê o mesmo cache comum de pacotes que as sessões do perfil.
+    if !cache_desligado {
+        let ja: std::collections::BTreeMap<OsString, OsString> = v.iter().cloned().collect();
+        for (k, p) in crate::processo::cache_pacotes_para(e, &ja, pasta_config) {
+            v.retain(|(x, _)| x != k);
+            v.push((k.into(), p.into_os_string()));
         }
     }
     v
@@ -326,6 +338,52 @@ mod testes {
             cfg_txt.contains("\"useG1Credits\": false")
                 || cfg_txt.contains("\"useG1Credits\":false")
         );
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    /// Tarefa 10: o login vê o mesmo cache comum de pacotes do nó, sem levar
+    /// credencial; desligado pelo motor, nada muda.
+    #[test]
+    fn login_usa_cache_comum_de_pacotes() {
+        let t = Tabela::embutida();
+        let a = t.entrada("antigravity", "1.5.17").unwrap();
+        let raiz = std::env::temp_dir().join(format!("motor-login-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let perfil = raiz.join("motor/perfis/c10-ct_p/config");
+        crate::processo::preparar_pastas_do_perfil(a, &perfil).unwrap();
+        let de = || {
+            [
+                ("PATH", "/usr/bin"),
+                ("HOME", "/home/pessoa"),
+                ("NPM_TOKEN", "npm_falso"),
+            ]
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        };
+        let v = ambiente(a, &perfil, None, de().into_iter());
+        let pegar = |v: &[(OsString, OsString)], k: &str| {
+            v.iter()
+                .find(|(x, _)| x == k)
+                .map(|(_, val)| std::path::PathBuf::from(val))
+        };
+        assert_eq!(
+            pegar(&v, "npm_config_cache"),
+            Some(raiz.join("motor/cache-pacotes/npm"))
+        );
+        assert_eq!(
+            pegar(&v, "pnpm_config_store_dir"),
+            Some(raiz.join("motor/cache-pacotes/pnpm/store"))
+        );
+        assert_eq!(pegar(&v, "HOME"), Some(perfil.clone()));
+        assert!(pegar(&v, "NPM_TOKEN").is_none());
+        let off = ambiente(
+            a,
+            &perfil,
+            None,
+            de().into_iter()
+                .chain([(OsString::from("MOTOR_CACHE_PACOTES"), OsString::from("0"))]),
+        );
+        assert!(pegar(&off, "npm_config_cache").is_none());
+        assert!(pegar(&off, "MOTOR_CACHE_PACOTES").is_none());
         let _ = std::fs::remove_dir_all(&raiz);
     }
 }

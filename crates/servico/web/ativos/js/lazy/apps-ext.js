@@ -3,12 +3,12 @@
 // Abertura de app em aba isolada segue EM-T6/PS-C5 via callback aoAbrirApp do gerenciador de abas.
 
 import { h, limpar } from '../dom.js';
-import { estado, ouvir, vistaVisivel } from '../estado.js';
+import { estado, emitir, ouvir, vistaVisivel } from '../estado.js';
 import { PainelAppsInternos, PainelPublicados, PainelHabilidades, PainelBiblioteca } from './n4t-apps.js';
 
 export const SUBVISTAS_APPS = [
   ['apps', 'Apps'],
-  ['publicados', 'Publicados'],
+  ['publicados', 'Páginas publicadas'],
   ['habilidades', 'Habilidades'],
   ['biblioteca', 'Biblioteca'],
 ];
@@ -22,33 +22,38 @@ export const ROTA_SUBVISTA_APPS = {
 };
 
 export class VistaApps {
-  constructor(raiz, { aoAbrirApp, aoNovoPedido, aoAbrirPasta, aoRecarregarApps } = {}) {
+  constructor(raiz, { aoAbrirApp, aoNovoPedido, aoAbrirPasta, aoCitar, aoRecarregarApps } = {}) {
     this.raiz = raiz;
     this.subvista = 'apps';
+    this.titulo = h('h1', 'Apps');
     this.corpo = h('div.lista.n4t-corpo');
     this.abas = new Map();
     const redesenhar = () => { if (vistaVisivel(this.raiz)) this.render(); };
     this.internos = new PainelAppsInternos({ aoAbrirApp, aoNovoPedido, aoMudar: () => { if (aoRecarregarApps) aoRecarregarApps(); else redesenhar(); } });
-    this.publicados = new PainelPublicados({ aoMudar: redesenhar, aoAbrirPasta });
+    this.publicados = new PainelPublicados({ aoMudar: redesenhar, aoAbrirPasta, aoCitar, aoNovoPedido });
     this.habilidades = new PainelHabilidades({ aoMudar: redesenhar, aoNovoPedido });
     this.biblioteca = new PainelBiblioteca({ aoMudar: redesenhar, aoNovoPedido });
 
     const barra = h('div.sub-abas', { role: 'tablist', 'aria-label': 'Sub-vistas de Apps' },
       SUBVISTAS_APPS.map(([id, rot]) => {
-        const b = h('button.sub-aba', {
-          type: 'button',
+        const b = h('a.sub-aba', {
+          href: ROTA_SUBVISTA_APPS[id],
           role: 'tab',
           'aria-selected': id === this.subvista ? 'true' : 'false',
           'data-subvista': id,
         }, rot);
-        b.addEventListener('click', () => this.definirSubvista(id, true));
+        b.addEventListener('click', (e) => {
+          if (e && (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey)) return;
+          if (e) e.preventDefault();
+          this.definirSubvista(id, true);
+        });
         this.abas.set(id, b);
         return b;
       }),
     );
 
     limpar(raiz,
-      h('div.vista-cab', h('h1', 'Apps')),
+      h('div.vista-cab', this.titulo),
       barra,
       this.corpo,
     );
@@ -78,7 +83,9 @@ export class VistaApps {
     if (!SUBVISTAS_APPS.some((x) => x[0] === id)) id = 'apps';
     this.subvista = id;
     estado.subvista.apps = id;
+    this.titulo.textContent = id === 'publicados' ? 'Páginas publicadas' : 'Apps';
     for (const [k, bt] of this.abas) bt.setAttribute('aria-selected', k === id ? 'true' : 'false');
+    emitir('apps-subvista', id);
     if (typeof history !== 'undefined' && typeof location !== 'undefined' && estado.vista === 'apps' && !estado.sessaoAberta) {
       const alvo = ROTA_SUBVISTA_APPS[id];
       if (location.pathname !== alvo) {

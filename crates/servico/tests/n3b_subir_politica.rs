@@ -1298,3 +1298,346 @@ async fn avisos_sse_subida_automatica_publicam_na_area_real_da_conversa() {
         "nenhum aviso de subida da área 'ops' pode vazar para area_casa 'trabalho': {avisos:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aprovar_entrega_via_dona_pela_tela_e_despacho_para_conversa_dona() {
+    let amb = subir().await;
+    let adm_email = email_de(&amb, "adm");
+    let _no = ligar_no_falso(&amb.srv, "no-dona-1", "adm", |nome, _| match nome {
+        "sessao.enviar" => Some(json!({ "ok": true, "resultado": { "enviado": true } })),
+        _ => Some(json!({ "ok": true, "resultado": {} })),
+    })
+    .await;
+    registrar_sessao_em_no(&amb.srv, "s-dona-tela", "no-dona-1", "adm", "trabalho", "ativa");
+
+    let t0 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let conv_id = criar_conversa_com_sessao(&amb, &adm_email, "s-dona-tela", t0).await;
+    let sha = "a".repeat(40);
+    let eid = inserir_entrega(
+        &amb,
+        EntregaTeste {
+            email: &adm_email,
+            conversa_id: conv_id,
+            produto: "painel-do-afiliado",
+            branch: "fix/dona-tela",
+            sha: &sha,
+            migracao: "001_teste.sql",
+            sobe: "dona",
+            t: t0,
+        },
+    )
+    .await;
+    // Simula auto_sha já tentado antes: subida automática não pega, mas a tela precisa conseguir aprovar.
+    sqlx::query("UPDATE entregas SET auto_sha = ?1 WHERE id = ?2")
+        .bind(&sha)
+        .bind(eid)
+        .execute(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+
+    // Commit diferente -> 409
+    let r_err = pedir(
+        amb.porta,
+        "POST",
+        &format!("/api/orq/subidas/entregas/{eid}/aprovar"),
+        &mutacao(TOK_ADM),
+        Some(r#"{"commit_confirmado":"bbbbbbbbbb"}"#),
+    )
+    .await;
+    assert_eq!(r_err.status, 409, "SHA divergente deve retornar 409");
+
+    // Commit correto -> 200 e estado aprovada (sem lote)
+    let corpo_ok = format!(r#"{{"sha_esperado":"{sha}","commit_confirmado":"{sha}"}}"#);
+    let r_ok = pedir(
+        amb.porta,
+        "POST",
+        &format!("/api/orq/subidas/entregas/{eid}/aprovar"),
+        &mutacao(TOK_ADM),
+        Some(&corpo_ok),
+    )
+    .await;
+    assert_eq!(
+        r_ok.status,
+        200,
+        "aprovação via dona deve retornar 200: {}",
+        String::from_utf8_lossy(&r_ok.corpo)
+    );
+    assert_eq!(r_ok.json()["estado"], "aprovada");
+
+    let (estado, aprovada_via, lote): (String, String, Option<i64>) = sqlx::query_as(
+        "SELECT estado, aprovada_via, lote FROM entregas WHERE id = ?1",
+    )
+    .bind(eid)
+    .fetch_one(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+    assert_eq!(estado, "aprovada");
+    assert_eq!(aprovada_via, "tela");
+    assert_eq!(lote, None);
+
+    // Mesmo com subida automática desligada, aprovação manual pela tela precisa despachar na hora
+    let r_pol = pedir(
+        amb.porta,
+        "PUT",
+        POLITICA,
+        &mutacao(TOK_ADM),
+        Some(r#"{"modo_automatico":"desligada","sem_janela":false,"agente_release":true}"#),
+    )
+    .await;
+    assert_eq!(r_pol.status, 200);
+    sqlx::query("UPDATE pessoas SET entrega_servidor = 1 WHERE email = ?1")
+        .bind(&adm_email)
+        .execute(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+    let rel = executar_passo_unico(&amb.nucleo, t0 + 10_000).await;
+    assert_eq!(rel.subidas_mandadas, 1);
+    let estado_dep: String = sqlx::query_scalar("SELECT estado FROM entregas WHERE id = ?1")
+        .bind(eid)
+        .fetch_one(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+    assert_eq!(estado_dep, "subindo");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lote_aprovado_sem_despacho_expira_apos_janela_e_libera_produto() {
+    let amb = subir().await;
+    let adm_email = email_de(&amb, "adm");
+
+    let r = pedir(
+        amb.porta,
+        "PUT",
+        POLITICA,
+        &mutacao(TOK_ADM),
+        Some(r#"{"modo_automatico":"sem_migracao","sem_janela":true,"agente_release":true}"#),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let auto_em = r.json()["subida_auto_em"].as_i64().unwrap();
+    let t0 = auto_em + 1_000;
+    let t_mad = t0 + 3 * 60_000;
+
+    let conv_id = criar_conversa_com_sessao(&amb, &adm_email, "s-adm-exp-lote", t0).await;
+    let e1 = inserir_entrega(
+        &amb,
+        EntregaTeste {
+            email: &adm_email,
+            conversa_id: conv_id,
+            produto: "prod-exp-lote",
+            branch: "feat/lote-exp-1",
+            sha: &"a".repeat(40),
+            migracao: "",
+            sobe: "release",
+            t: t0,
+        },
+    )
+    .await;
+
+    // Sem nó conectado: aprova o lote e reverte para `aprovada` (sessao=NULL, mandado_em=NULL).
+    let rel1 = executar_passo_unico(&amb.nucleo, t_mad).await;
+    assert_eq!(rel1.subidas_auto_lotes_aprovados, 1);
+    assert_eq!(rel1.subidas_falhas, 0);
+    let st1 = estado_entrega_completo(&amb, e1).await;
+    assert_eq!(st1.0, "aprovada");
+    assert!(st1.3.is_some());
+
+    // Segunda entrega do mesmo produto nasce depois e fica segurada pelo produto ocupado.
+    let e2 = inserir_entrega(
+        &amb,
+        EntregaTeste {
+            email: &adm_email,
+            conversa_id: conv_id,
+            produto: "prod-exp-lote",
+            branch: "feat/lote-exp-2",
+            sha: &"b".repeat(40),
+            migracao: "",
+            sobe: "release",
+            t: t_mad + 60_000,
+        },
+    )
+    .await;
+
+    // Ainda dentro dos 15 min (`RECENTE_MS`): não expira prematuramente.
+    let rel_meio = executar_passo_unico(&amb.nucleo, t_mad + 10 * 60_000).await;
+    assert_eq!(rel_meio.subidas_falhas, 0);
+    assert_eq!(estado_entrega_completo(&amb, e1).await.0, "aprovada");
+
+    // Passou dos 15 min e o nó voltou: lote #1 expira em `falhou` (liberando `ocupados`) e a
+    // entrega #2 é aprovada e despachada no mesmo passo sem ficar presa em `ocupado`.
+    let _no = ligar_no_falso(&amb.srv, "no-adm-exp-lote", "adm", |nome, _| match nome {
+        "sessao.abrir" => Some(json!({
+            "ok": true,
+            "resultado": {
+                "sessao": "s-rel-exp-ok",
+                "agente": "claude",
+                "primeiro_pedido": { "enviado": true }
+            }
+        })),
+        _ => Some(json!({ "ok": true, "resultado": {} })),
+    })
+    .await;
+
+    let t_exp = t_mad + nucleo_regras::fluxo::RECENTE_MS + 1_000;
+    let rel_exp = executar_passo_unico(&amb.nucleo, t_exp).await;
+    assert_eq!(rel_exp.subidas_falhas, 1);
+    assert_eq!(rel_exp.subidas_auto_lotes_aprovados, 1);
+    assert_eq!(rel_exp.subidas_lotes_mandados, 1);
+
+    let st1_fim = estado_entrega_completo(&amb, e1).await;
+    assert_eq!(st1_fim.0, "falhou");
+    assert!(
+        st1_fim.4.contains("15 min") && st1_fim.4.contains("último motivo"),
+        "motivo deve explicar a expiração e preservar o último erro: {}",
+        st1_fim.4
+    );
+    assert_eq!(estado_entrega_completo(&amb, e2).await.0, "subindo");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entrega_dona_aprovada_sem_despacho_expira_apos_janela_e_libera_produto() {
+    let amb = subir().await;
+    let adm_email = email_de(&amb, "adm");
+
+    let r = pedir(
+        amb.porta,
+        "PUT",
+        POLITICA,
+        &mutacao(TOK_ADM),
+        Some(r#"{"modo_automatico":"sem_migracao","sem_janela":true,"agente_release":false}"#),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let auto_em = r.json()["subida_auto_em"].as_i64().unwrap();
+    let t0 = auto_em + 1_000;
+    let t_mad = t0 + 3 * 60_000;
+
+    let conv_id = criar_conversa_com_sessao(&amb, &adm_email, "s-adm-exp-dona", t0).await;
+    let e1 = inserir_entrega(
+        &amb,
+        EntregaTeste {
+            email: &adm_email,
+            conversa_id: conv_id,
+            produto: "prod-exp-dona",
+            branch: "feat/dona-exp-1",
+            sha: &"c".repeat(40),
+            migracao: "",
+            sobe: "dona",
+            t: t0,
+        },
+    )
+    .await;
+
+    // Simula entrega individual presa em `aprovada` (ex.: `subida_voltou` seguida de queda/timeout).
+    sqlx::query(
+        "UPDATE entregas SET estado = 'aprovada', estado_de = 'auto', aprovada_via = 'auto', \
+         aprovada_em = ?1, mandada_em = NULL, auto_sha = sha, atualizado_em = ?1 WHERE id = ?2",
+    )
+    .bind(t_mad)
+    .bind(e1)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+
+    let t_exp = t_mad + nucleo_regras::fluxo::RECENTE_MS + 1_000;
+    let rel = executar_passo_unico(&amb.nucleo, t_exp).await;
+    assert_eq!(rel.subidas_falhas, 1);
+
+    let st1 = estado_entrega_completo(&amb, e1).await;
+    assert_eq!(st1.0, "falhou");
+    assert!(
+        st1.4.contains("15 min"),
+        "motivo deve explicar a expiração da entrega individual: {}",
+        st1.4
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lote_release_409_agente_falhou_ao_iniciar_nao_vira_em_andamento_e_recupera() {
+    let amb = subir().await;
+    let adm_email = email_de(&amb, "adm");
+    let no = ligar_no_falso(&amb.srv, "no-adm-32602", "adm", |nome, _| match nome {
+        "sessao.abrir" => Some(json!({
+            "ok": false,
+            "erro": {
+                "codigo": "agente.falhou_ao_iniciar",
+                "mensagem": "O agente não abriu a sessão: erro -32602 do agente: Invalid params",
+                "pode_repetir": true
+            }
+        })),
+        _ => Some(json!({ "ok": true, "resultado": {} })),
+    })
+    .await;
+
+    let r = pedir(
+        amb.porta,
+        "PUT",
+        POLITICA,
+        &mutacao(TOK_ADM),
+        Some(r#"{"modo_automatico":"sem_migracao","sem_janela":true,"agente_release":true}"#),
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    let auto_em = r.json()["subida_auto_em"].as_i64().unwrap();
+    let t0 = auto_em + 1_000;
+    let t_mad = t0 + 3 * 60_000;
+
+    let conv_id = criar_conversa_com_sessao(&amb, &adm_email, "s-adm-32602-dona", t0).await;
+    let e1 = inserir_entrega(
+        &amb,
+        EntregaTeste {
+            email: &adm_email,
+            conversa_id: conv_id,
+            produto: "prod-32602",
+            branch: "feat/lote-32602",
+            sha: &"d".repeat(40),
+            migracao: "",
+            sobe: "release",
+            t: t0,
+        },
+    )
+    .await;
+
+    // 409 `agente.falhou_ao_iniciar` com `pode_repetir: true` não pode virar `EmAndamento`
+    // (que deixava o lote preso em `subindo` até estourar o prazo de abertura): deve reverter
+    // para `aprovada` como falha passageira, sem entrada órfã em `lotes_abertura_pendente`.
+    let rel1 = executar_passo_unico(&amb.nucleo, t_mad).await;
+    assert_eq!(rel1.subidas_auto_lotes_aprovados, 1);
+    assert_eq!(rel1.subidas_lotes_mandados, 0);
+    assert_eq!(rel1.subidas_falhas, 0);
+    let st1 = estado_entrega_completo(&amb, e1).await;
+    assert_eq!(
+        st1.0, "aprovada",
+        "409 agente.falhou_ao_iniciar deve voltar para aprovada, não ficar subindo como EmAndamento"
+    );
+    let lote_id = st1.3.expect("lote deve continuar vinculado em aprovada");
+    let (mandado_em, sessao): (Option<i64>, Option<String>) =
+        sqlx::query_as("SELECT mandado_em, sessao FROM lotes WHERE id = ?1")
+            .bind(lote_id)
+            .fetch_one(amb.nucleo.pool_nucleo())
+            .await
+            .unwrap();
+    assert!(
+        mandado_em.is_none() && sessao.is_none(),
+        "lote revertido por 409 agente.falhou_ao_iniciar não pode ficar marcado em abertura: mandado_em={mandado_em:?}, sessao={sessao:?}"
+    );
+
+    // Nó volta a abrir normalmente dentro da janela de 15 min: lote sobe limpo.
+    no.trocar_handler(|nome, _| match nome {
+        "sessao.abrir" => Some(json!({
+            "ok": true,
+            "resultado": {
+                "sessao": "s-rel-32602-ok",
+                "agente": "claude",
+                "primeiro_pedido": { "enviado": true }
+            }
+        })),
+        _ => Some(json!({ "ok": true, "resultado": {} })),
+    });
+    let rel2 = executar_passo_unico(&amb.nucleo, t_mad + 30_000).await;
+    assert_eq!(rel2.subidas_lotes_mandados, 1);
+    assert_eq!(estado_entrega_completo(&amb, e1).await.0, "subindo");
+}

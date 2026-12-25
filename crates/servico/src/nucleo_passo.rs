@@ -23,6 +23,7 @@ use nucleo_mcp::prompt::{
     AnexoPrompt, CandidataPrompt, EntradaMontarPedido, FuncionarioPrompt,
     SISTEMA as SISTEMA_ROTEADOR, corta_espacos, esquema_decisao, ler_decisao, montar_pedido,
 };
+use nucleo_regras::fluxo::RECENTE_MS;
 use nucleo_regras::regras::{
     DecisaoRoteadorPayload, EntradaDecisao, LinhaPessoa, OpcoesExecucaoItem, ResultadoEntregaItem,
     normalizar_classe_modo_item,
@@ -3355,6 +3356,7 @@ async fn drenar_subidas_automaticas(nucleo: &NucleoDominio, agora: i64, rel: &mu
     if let Some(ref s) = srv {
         Box::pin(reconciliar_lotes_em_abertura(s, nucleo, agora, rel)).await;
     }
+    Box::pin(expirar_aprovadas_fora_da_janela(nucleo, agora, rel)).await;
 
     let regras = match nucleo.regras_vivas().await {
         Ok(r) => r,
@@ -3523,6 +3525,7 @@ async fn drenar_subidas_automaticas(nucleo: &NucleoDominio, agora: i64, rel: &mu
             .await;
             match res {
                 Ok(ResultadoDespachoCaixa::Entregue { .. }) => {
+                    nucleo.limpar_erro_despacho_entrega(eid);
                     rel.subidas_mandadas += 1;
                     nucleo.emitir_aviso_orq(
                         "entrega.subindo",
@@ -3542,6 +3545,7 @@ async fn drenar_subidas_automaticas(nucleo: &NucleoDominio, agora: i64, rel: &mu
                 ) => {
                     // Falha permanente: encerra em `falhou` pelo domínio para liberar `ocupados`
                     // do produto, registrar motivo claro e impedir retry infinito no mesmo SHA.
+                    nucleo.limpar_erro_despacho_entrega(eid);
                     match nucleo
                         .subida
                         .falhar_despacho_subida(&pessoa, eid, &m, agora)
@@ -3575,6 +3579,7 @@ async fn drenar_subidas_automaticas(nucleo: &NucleoDominio, agora: i64, rel: &mu
                         ..
                     },
                 ) => {
+                    nucleo.anotar_erro_despacho_entrega(eid, &m);
                     let _ = nucleo.subida.subida_voltou(&pessoa, eid, agora).await;
                     rel.erros.push(format!(
                         "subida entrega {eid} não chegou à sessão {}: {m}",
@@ -3582,6 +3587,10 @@ async fn drenar_subidas_automaticas(nucleo: &NucleoDominio, agora: i64, rel: &mu
                     ));
                 }
                 Err(_) => {
+                    nucleo.anotar_erro_despacho_entrega(
+                        eid,
+                        "envio da ordem de subida passou do prazo",
+                    );
                     let _ = nucleo.subida.subida_voltou(&pessoa, eid, agora).await;
                     rel.erros.push(format!(
                         "subida entrega {eid} passou do prazo ao mandar à sessão {}",
@@ -3734,6 +3743,157 @@ async fn reconciliar_lotes_em_abertura(
     }
 }
 
+/// Encerra em `falhou` lotes e entregas individuais em `estado = 'aprovada'` que já saíram da
+/// janela `RECENTE_MS` (15 min) lida por `ServicoRegras::fila_do_servidor_com_janelas`.
+///
+/// Sem esta limpeza, uma falha passageira prolongada (ex.: conta em limite/cota esgotada) que
+/// reverte para `aprovada` por mais de 15 min deixa a entrega invisível para a fila do servidor,
+/// mas mantendo `ocupados` do produto travado indefinidamente.
+async fn expirar_aprovadas_fora_da_janela(
+    nucleo: &NucleoDominio,
+    agora: i64,
+    rel: &mut RelatorioPasso,
+) {
+    let pool = nucleo.pool_nucleo();
+    let limite = agora.saturating_sub(RECENTE_MS);
+
+    let lotes_orfaos: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT l.id, l.email \
+           FROM lotes l \
+          INNER JOIN pessoas p ON p.email = l.email AND p.entrega_servidor = 1 \
+          WHERE EXISTS (SELECT 1 FROM entregas e \
+                         WHERE e.lote = l.id AND e.email = l.email \
+                           AND e.estado = 'aprovada' \
+                           AND COALESCE(e.aprovada_em, e.atualizado_em) < ?1) \
+            AND NOT EXISTS (SELECT 1 FROM entregas e2 \
+                             WHERE e2.lote = l.id AND e2.email = l.email \
+                               AND e2.estado = 'subindo') \
+          ORDER BY l.id ASC LIMIT 16",
+    )
+    .bind(limite)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    for (lote_id, email) in lotes_orfaos {
+        let ainda_em_memoria = nucleo
+            .lotes_abertura_pendente
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&lote_id);
+        if ainda_em_memoria {
+            continue;
+        }
+        let Ok(ident) = nucleo.areas_srv.resolver_identidade_sync(&email) else {
+            continue;
+        };
+        let pessoa = PessoaAgenda {
+            email: email.clone(),
+            nome: String::new(),
+            via: "servidor".to_owned(),
+            usuario: ident
+                .usuario_dominio()
+                .map(str::to_owned)
+                .unwrap_or_default(),
+            eh_ponte: false,
+        };
+        let area_av = area_do_lote(pool, &email, lote_id, &nucleo.area_casa).await;
+        let ultimo_erro = nucleo.limpar_erro_despacho_lote(lote_id);
+        let motivo = match ultimo_erro {
+            Some(ref err) if !err.trim().is_empty() => format!(
+                "A subida aprovada não conseguiu ser despachada em 15 min e foi encerrada para liberar o produto (último motivo: {}).",
+                err.trim()
+            ),
+            _ => "A subida aprovada não conseguiu ser despachada em 15 min e foi encerrada para liberar o produto.".to_owned(),
+        };
+        match nucleo
+            .subida
+            .falhar_despacho_lote(&pessoa, lote_id, &motivo, agora)
+            .await
+        {
+            Ok(ids) if !ids.is_empty() => {
+                rel.subidas_falhas += ids.len();
+                nucleo.emitir_aviso_orq(
+                    "lote.falhou",
+                    &area_av,
+                    Some(email),
+                    json!({ "lote_id": lote_id, "entregas": ids, "erro": motivo }),
+                );
+                rel.erros.push(format!(
+                    "subida lote {lote_id} expirou em aprovada sem despacho"
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => rel.erros.push(format!(
+                "subida lote {lote_id} falhou ao expirar aprovada: {}",
+                e.mensagem
+            )),
+        }
+    }
+
+    let entregas_orfas: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT e.id, e.email \
+           FROM entregas e \
+          INNER JOIN pessoas p ON p.email = e.email AND p.entrega_servidor = 1 \
+          WHERE e.estado = 'aprovada' \
+            AND e.lote IS NULL \
+            AND COALESCE(e.aprovada_em, e.atualizado_em) < ?1 \
+          ORDER BY e.id ASC LIMIT 16",
+    )
+    .bind(limite)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    for (eid, email) in entregas_orfas {
+        let Ok(ident) = nucleo.areas_srv.resolver_identidade_sync(&email) else {
+            continue;
+        };
+        let pessoa = PessoaAgenda {
+            email: email.clone(),
+            nome: String::new(),
+            via: "servidor".to_owned(),
+            usuario: ident
+                .usuario_dominio()
+                .map(str::to_owned)
+                .unwrap_or_default(),
+            eh_ponte: false,
+        };
+        let area_av = area_da_entrega(pool, &email, eid, &nucleo.area_casa).await;
+        let ultimo_erro = nucleo.limpar_erro_despacho_entrega(eid);
+        let motivo = match ultimo_erro {
+            Some(ref err) if !err.trim().is_empty() => format!(
+                "A subida aprovada não conseguiu ser despachada em 15 min e foi encerrada para liberar o produto (último motivo: {}).",
+                err.trim()
+            ),
+            _ => "A subida aprovada não conseguiu ser despachada em 15 min e foi encerrada para liberar o produto.".to_owned(),
+        };
+        match nucleo
+            .subida
+            .falhar_despacho_subida(&pessoa, eid, &motivo, agora)
+            .await
+        {
+            Ok(true) => {
+                rel.subidas_falhas += 1;
+                nucleo.emitir_aviso_orq(
+                    "entrega.falhou",
+                    &area_av,
+                    Some(email),
+                    json!({ "entrega_id": eid, "erro": motivo }),
+                );
+                rel.erros.push(format!(
+                    "subida entrega {eid} expirou em aprovada sem despacho"
+                ));
+            }
+            Ok(false) => {}
+            Err(e) => rel.erros.push(format!(
+                "subida entrega {eid} falhou ao expirar aprovada: {}",
+                e.mensagem
+            )),
+        }
+    }
+}
+
 /// Despacha um lote já marcado `subindo` para `@release`: reutiliza `lotes.sessao` se já houver
 /// conversa aberta (ex.: reenvio após falha passageira do `primeiro_pedido`), ou abre sessão nova
 /// com prazo compatível com `prazo_abrir_s`, validação B13 de `primeiro_pedido` e tratamento de
@@ -3789,6 +3949,7 @@ async fn despachar_lote_release(
         .await;
         match res {
             Ok(ResultadoDespachoCaixa::Entregue { .. }) => {
+                nucleo.limpar_erro_despacho_lote(lote_id);
                 rel.subidas_lotes_mandados += 1;
                 nucleo.emitir_aviso_orq(
                     "lote.subindo",
@@ -3816,6 +3977,7 @@ async fn despachar_lote_release(
                     ..
                 },
             ) => {
+                nucleo.anotar_erro_despacho_lote(lote_id, &m);
                 let _ = nucleo
                     .subida
                     .reverter_lote_aprovada(pessoa, lote_id, agora, agora)
@@ -3825,6 +3987,10 @@ async fn despachar_lote_release(
                 ));
             }
             Err(_) => {
+                nucleo.anotar_erro_despacho_lote(
+                    lote_id,
+                    "reenvio da ordem de subida passou do prazo",
+                );
                 let _ = nucleo
                     .subida
                     .reverter_lote_aprovada(pessoa, lote_id, agora, agora)
@@ -3944,6 +4110,7 @@ async fn despachar_lote_release(
         match api::escolher_no_para_caixa(srv, &ator, None) {
             Ok(no) => Some(no),
             Err(e) if e.pode_repetir || e.status >= 500 || e.status == 429 => {
+                nucleo.anotar_erro_despacho_lote(lote_id, &e.mensagem);
                 let _ = nucleo
                     .subida
                     .reverter_lote_aprovada(pessoa, lote_id, agora, agora)
@@ -4091,10 +4258,11 @@ async fn executar_abertura_lote_http(
                     "O nó aceitou a abertura de @release e ainda está iniciando a sessão."
                         .to_owned(),
                 ),
-                409 if v["erro"]["pode_repetir"].as_bool() == Some(true)
-                    || v["erro"]["codigo"].as_str() == Some("sessao.abertura_em_andamento") =>
-                {
+                409 if v["erro"]["codigo"].as_str() == Some("sessao.abertura_em_andamento") => {
                     RespostaAberturaLote::EmAndamento(msg_erro_corpo(st, &v))
+                }
+                409 if v["erro"]["pode_repetir"].as_bool() == Some(true) => {
+                    RespostaAberturaLote::FalhaPassageira(msg_erro_corpo(st, &v))
                 }
                 429 | 500..=599 => RespostaAberturaLote::FalhaPassageira(msg_erro_corpo(st, &v)),
                 _ => RespostaAberturaLote::FalhaPermanente(normalizar_erro_abertura_caixa(
@@ -4196,6 +4364,7 @@ async fn falhar_lote_e_avisar(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&lote_id);
+    nucleo.limpar_erro_despacho_lote(lote_id);
     match nucleo
         .subida
         .falhar_despacho_lote(pessoa, lote_id, motivo, agora)
@@ -4271,6 +4440,7 @@ async fn aplicar_resultado_abertura_lote(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&lote_id);
+            nucleo.limpar_erro_despacho_lote(lote_id);
             rel.subidas_lotes_mandados += 1;
             nucleo.emitir_aviso_orq(
                 "lote.subindo",
@@ -4351,6 +4521,7 @@ async fn aplicar_resultado_abertura_lote(
             .await;
             match res_pp {
                 Ok(ResultadoDespachoCaixa::Entregue { .. }) => {
+                    nucleo.limpar_erro_despacho_lote(lote_id);
                     rel.subidas_lotes_mandados += 1;
                     nucleo.emitir_aviso_orq(
                         "lote.subindo",
@@ -4387,6 +4558,7 @@ async fn aplicar_resultado_abertura_lote(
                         ..
                     },
                 ) => {
+                    nucleo.anotar_erro_despacho_lote(lote_id, &m);
                     let _ = nucleo
                         .subida
                         .reverter_lote_aprovada(
@@ -4401,6 +4573,10 @@ async fn aplicar_resultado_abertura_lote(
                     ));
                 }
                 Err(_) => {
+                    nucleo.anotar_erro_despacho_lote(
+                        lote_id,
+                        "reenvio do primeiro pedido passou do prazo",
+                    );
                     let _ = nucleo
                         .subida
                         .reverter_lote_aprovada(
@@ -4463,6 +4639,7 @@ async fn aplicar_resultado_abertura_lote(
                 }
                 return;
             }
+            nucleo.anotar_erro_despacho_lote(lote_id, &motivo);
             let _ = nucleo
                 .subida
                 .reverter_lote_aprovada(&pendente.pessoa, lote_id, pendente.mandado_em, agora)

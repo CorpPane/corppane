@@ -11393,6 +11393,209 @@ impl RepositorioC5 {
         Ok(atualizado)
     }
 
+    /// Edita metadados (`nome`, `cofres_visiveis`) e/ou rotaciona a credencial cifrada em HKDF-v2
+    /// de um cofre (`PATCH /conexoes/cofres/{id}`), com validação `C5-04`, prova de titular ou
+    /// Nível 3, e CAS por `etag_base` (`409`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn atualizar_cofre(
+        &self,
+        ctx: &ContextoAutorizacaoC5,
+        pessoa_atual: &str,
+        reauth_titular_ok: bool,
+        cofre_hkdf: &Cofre,
+        cofre_id: &str,
+        novo_nome: Option<&str>,
+        novos_cofres_visiveis: Option<&[String]>,
+        nova_credencial: Option<&str>,
+        etag_base: &str,
+        agora_s: i64,
+    ) -> Result<CofreMetadados, ErroC5> {
+        validar_autorizacao_c5(ctx, TipoOperacaoC5::Mutacao, false, false)?;
+        let pessoa_ok = validar_identificador_simples(pessoa_atual, "pessoa_atual", 128)?;
+        if novo_nome.is_none() && novos_cofres_visiveis.is_none() && nova_credencial.is_none() {
+            return Err(ErroC5::invalido(
+                "cofre.edicao_vazia",
+                "Informe ao menos um campo para atualizar o cofre.",
+            ));
+        }
+        let nome_ok = match novo_nome {
+            Some(n) => {
+                let limpo = n.trim();
+                if limpo.is_empty() || limpo.chars().count() > 64 {
+                    return Err(ErroC5::invalido(
+                        "cofre.nome_invalido",
+                        "Nome do cofre deve ter entre 1 e 64 caracteres.",
+                    ));
+                }
+                Some(limpo.to_owned())
+            }
+            None => None,
+        };
+        if let Some(cred) = nova_credencial {
+            validar_valor_segredo(cred)?;
+        }
+        let visiveis_json_novo = match novos_cofres_visiveis {
+            Some(v) => Some(serde_json::to_string(v).map_err(|_| {
+                ErroC5::invalido("cofre.cofres_visiveis_invalido", "cofres_visiveis inválido.")
+            })?),
+            None => None,
+        };
+        let novo_etag = format!("\"cfr-{}\"", gerar_token_csprng_hex(16)?);
+        let eh_admin = ctx.papel_conta.eh_administrador();
+        let trocou_credencial = nova_credencial.is_some();
+
+        let atualizado = tx_imediata!(&self.pool_nucleo, "atualizar_cofre", async |conn| {
+            let linha: Option<LinhaCofreExterno> = sqlx::query_as(
+                "SELECT id, nome, provedor, escopo, dono_pessoa, prioridade, estado, \
+                        cofres_visiveis_json, ultimo_teste_em, ultimo_erro_sanitizado, \
+                        etag, criado_em, atualizado_em \
+                   FROM cofres_externos \
+                  WHERE id = ?1",
+            )
+            .bind(cofre_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| mapear_erro_sqlx("ler cofre editar", e))?;
+
+            let Some(row) = linha else {
+                return Err(ErroC5::nao_encontrado(
+                    "cofre.nao_encontrado",
+                    "Cofre não encontrado.",
+                ));
+            };
+            let escopo = EscopoCofreC5::parsear(&row.escopo)?;
+            let provedor = ProvedorCofre::parsear(&row.provedor)?;
+            if provedor == ProvedorCofre::LocalHkdf && nova_credencial.is_some() {
+                return Err(ErroC5::invalido(
+                    "cofre.provedor_local_sem_credencial",
+                    "Cofre local HKDF não possui credencial externa para rotação.",
+                ));
+            }
+            if provedor == ProvedorCofre::LocalHkdf
+                && novos_cofres_visiveis.is_some_and(|v| !v.is_empty())
+            {
+                return Err(ErroC5::invalido(
+                    "cofre.cofres_visiveis_local",
+                    "Cofre local HKDF não usa lista de cofres visíveis.",
+                ));
+            }
+            validar_autorizacao_mutacao_cofre_ou_chave(
+                ctx,
+                escopo == EscopoCofreC5::Pessoal,
+                row.dono_pessoa.as_deref(),
+                &pessoa_ok,
+                reauth_titular_ok,
+            )?;
+            if !igualdade_tempo_constante(etag_base.trim().as_bytes(), row.etag.trim().as_bytes()) {
+                return Err(ErroC5::conflito(
+                    "cofre.conflito_versao",
+                    "Cofre foi alterado concorrentemente.",
+                )
+                .com_detalhes(json!({ "etag_atual": row.etag })));
+            }
+
+            let nome_final = nome_ok.clone().unwrap_or_else(|| row.nome.clone());
+            let visiveis_json_final = visiveis_json_novo
+                .clone()
+                .unwrap_or_else(|| row.cofres_visiveis_json.clone());
+
+            let upd = if let Some(cred) = nova_credencial {
+                let escopo_cifra = escopo_hkdf_cofre(escopo, row.dono_pessoa.as_deref(), &row.id);
+                let cred_enc = cofre_hkdf
+                    .cifrar_no_escopo(&escopo_cifra, cred)
+                    .map_err(|_| {
+                        ErroC5::indisponivel(
+                            "cofre.chave_mestra_indisponivel",
+                            "Chave mestra HKDF indisponível para cifrar credencial.",
+                        )
+                    })?;
+                sqlx::query(
+                    "UPDATE cofres_externos \
+                        SET nome = ?1, cofres_visiveis_json = ?2, credencial_enc = ?3, \
+                            estado = 'nao_testado', ultimo_erro_sanitizado = NULL, \
+                            etag = ?4, atualizado_em = ?5 \
+                      WHERE id = ?6 AND etag = ?7",
+                )
+                .bind(&nome_final)
+                .bind(&visiveis_json_final)
+                .bind(&cred_enc)
+                .bind(&novo_etag)
+                .bind(agora_s)
+                .bind(cofre_id)
+                .bind(&row.etag)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| mapear_erro_sqlx("cas atualizar cofre com credencial", e))?
+            } else {
+                sqlx::query(
+                    "UPDATE cofres_externos \
+                        SET nome = ?1, cofres_visiveis_json = ?2, etag = ?3, atualizado_em = ?4 \
+                      WHERE id = ?5 AND etag = ?6",
+                )
+                .bind(&nome_final)
+                .bind(&visiveis_json_final)
+                .bind(&novo_etag)
+                .bind(agora_s)
+                .bind(cofre_id)
+                .bind(&row.etag)
+                .execute(&mut *conn)
+                .await
+                .map_err(|e| mapear_erro_sqlx("cas atualizar cofre", e))?
+            };
+            if upd.rows_affected() != 1 {
+                return Err(ErroC5::conflito(
+                    "cofre.conflito_versao",
+                    "Cofre foi alterado concorrentemente.",
+                ));
+            }
+
+            let lista_acesso = if eh_admin {
+                let pessoas: Vec<String> = sqlx::query_scalar(
+                    "SELECT pessoa FROM cofres_acessos WHERE cofre_id = ?1 ORDER BY pessoa ASC",
+                )
+                .bind(cofre_id)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(|e| mapear_erro_sqlx("listar acessos cofre", e))?;
+                Some(pessoas)
+            } else {
+                None
+            };
+
+            let mut meta = row.tentar_converter(lista_acesso)?;
+            meta.nome = nome_final;
+            if let Some(vis) = novos_cofres_visiveis {
+                meta.cofres_visiveis = vis.to_vec();
+            }
+            if trocou_credencial {
+                meta.estado = EstadoCofreC5::NaoTestado;
+                meta.ultimo_erro_sanitizado = None;
+            }
+            meta.etag = novo_etag;
+            meta.atualizado_em = agora_s;
+            Ok(meta)
+        })?;
+
+        let _ = self
+            .registrar_auditoria_c5(&EntradaAuditoriaC5 {
+                categoria: "cofre".to_owned(),
+                acao: "editar".to_owned(),
+                pessoa: pessoa_ok,
+                area_id: String::new(),
+                alvo: cofre_id.to_owned(),
+                motivo: String::new(),
+                resultado: "ok".to_owned(),
+                detalhes: json!({
+                    "escopo": atualizado.escopo.as_str(),
+                    "trocou_credencial": trocou_credencial,
+                }),
+                criado_em: agora_s,
+            })
+            .await?;
+
+        Ok(atualizado)
+    }
+
     /// Grava o resultado de `POST /conexoes/cofres/{id}/testar` (`C5:531`): `estado` (`ativo` ou
     /// `erro`), `ultimo_teste_em` e `ultimo_erro_sanitizado`. Autoriza como o handler (`C5-04`):
     /// cofre `pessoal` só o próprio titular; `restrito`/`time` só administrador. Testar não é

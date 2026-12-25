@@ -359,16 +359,96 @@ const MOTIVO_TITULO_PORTA = 'Serviço exposto: trocar o título pede confirmar a
  */
 export const tituloPedeConfirmacao = (p) => obj(p).modo === 'porta' && ['publico', 'senha'].includes(visibilidadeDe(p));
 
+export const FILTROS_PUB = [
+  ['todas', 'Todas'],
+  ['ativas', 'Ativas'],
+  ['publicas', 'Públicas'],
+  ['senha', 'Com senha'],
+  ['pendentes', 'Pendentes'],
+  ['desligadas', 'Desligadas'],
+];
+
+const RE_TEXTO_RUIM_PUB_G = new RegExp(RE_TEXTO_RUIM_PUB.source, 'gu');
+const limparTxtCitacao = (v) => txt(v).replace(RE_TEXTO_RUIM_PUB_G, '').replace(/\s+/g, ' ').trim();
+
+/** URL canônica de uma página publicada (domínio próprio quando houver, ou lançador do portal). */
+export function urlPublicado(p, origem) {
+  const x = obj(p);
+  const dom = limparTxtCitacao(x.dominio_proprio);
+  if (dom) return `https://${dom}/`;
+  const slug = txt(x.slug);
+  if (!slug) return '';
+  const base = typeof origem === 'string'
+    ? origem.replace(/\/+$/, '')
+    : (typeof location !== 'undefined' && location.origin && location.origin !== 'null' ? location.origin : '');
+  return `${base}/publicados/${enc(slug)}/abrir`;
+}
+
+/** Referência estruturada de página publicada para citar em qualquer conversa ou pedido à IA. */
+export function formatarCitacaoPublicado(p, origem) {
+  const x = obj(p);
+  const slug = limparTxtCitacao(x.slug);
+  const titulo = limparTxtCitacao(x.titulo || slug);
+  const partes = [`Página publicada: "${titulo || slug}"`];
+  if (slug) partes.push(`slug=${slug}`);
+  const origemRel = limparTxtCitacao(x.origem_rel);
+  const areaId = limparTxtCitacao(x.area_id);
+  if (origemRel) partes.push(`pasta=@${areaId ? `${areaId}/` : ''}${origemRel}`);
+  partes.push(`modo=${ROT_MODO[x.modo] || txt(x.modo, 'página')}`);
+  partes.push(`quem_ve=${rotuloVis(visibilidadeDe(x))}`);
+  const url = urlPublicado(x, origem);
+  if (url) partes.push(`link=${url}`);
+  return `[${partes.join(' · ')}]`;
+}
+
+/** Filtro + busca textual de páginas publicadas. */
+export function publicadoCombina(p, filtro, busca) {
+  const x = obj(p);
+  const est = txt(x.estado, 'ativo');
+  const vis = visibilidadeDe(x);
+  if (filtro === 'ativas' && est !== 'ativo') return false;
+  if (filtro === 'publicas' && !(vis === 'publico' && x.pendente_liberacao !== true)) return false;
+  if (filtro === 'senha' && vis !== 'senha') return false;
+  if (filtro === 'pendentes' && x.pendente_liberacao !== true) return false;
+  if (filtro === 'desligadas' && est !== 'desligado') return false;
+  if (!busca) return true;
+  const q = txt(busca).trim().toLowerCase();
+  if (!q) return true;
+  const pasta = x.origem_rel ? `${txt(x.area_id)}/${txt(x.origem_rel)}` : '';
+  return [x.titulo, x.slug, x.descricao, x.dominio_proprio, pasta, ROT_MODO[x.modo], rotuloVis(vis)]
+    .map((v) => txt(v).toLowerCase())
+    .some((v) => v.includes(q));
+}
+
 export class PainelPublicados {
-  constructor({ aoMudar, aoAbrirPasta, obter }) {
+  constructor({ aoMudar, aoAbrirPasta, aoCitar, aoNovoPedido, obter }) {
     carregarCssN4();
     this.obter = obter || obterDesafio;
     this.aoMudar = aoMudar || (() => {});
     this.aoAbrirPasta = aoAbrirPasta || null;
+    this.aoCitar = aoCitar || null;
+    this.aoNovoPedido = aoNovoPedido || null;
+    this.filtro = 'todas';
+    this.busca = '';
     this.rec = new Recurso((s) => ler('/api/v1/publicados', s).then((r) => r.dados), { aoMudar: () => this.aoMudar() });
+    this.campoBusca = h('input.campo', {
+      type: 'search',
+      placeholder: 'Buscar por título, slug, pasta ou domínio',
+      'aria-label': 'Buscar páginas publicadas',
+      'data-busca': 'publicados',
+    });
+    this.campoBusca.addEventListener('input', () => {
+      this.busca = this.campoBusca.value.trim().toLowerCase();
+      this.aoMudar();
+    });
   }
 
-  zerar() { this.rec.zerar(); }
+  zerar() {
+    this.filtro = 'todas';
+    this.busca = '';
+    this.campoBusca.value = '';
+    this.rec.zerar();
+  }
 
   render() {
     this.rec.carregar();
@@ -377,15 +457,29 @@ export class PainelPublicados {
       const pubs = lista(d.publicados);
       const ativos = pubs.filter((p) => txt(p.estado, 'ativo') === 'ativo').length;
       const abertos = pubs.filter((p) => visibilidadeDe(p) === 'publico' && p.pendente_liberacao !== true).length;
+      const pendentes = pubs.filter((p) => p && p.pendente_liberacao === true).length;
+      const acessos = pubs.reduce((s, p) => s + (Number(p && p.acessos_total) || 0), 0);
       // Criar exige escrita na área (autorizar_ativa): o botão fica para quem tem papel de mutar.
       const podeCriar = !!estado.eu && estado.eu.tipo_ator === 'pessoa';
+      const resumo = [
+        [ativos, 'ativos', 'ok'],
+        [abertos, 'abertos ao público', abertos ? 'vez' : ''],
+        ...(pendentes ? [[pendentes, 'esperando liberação', 'vez']] : []),
+        [num(acessos), 'acessos totais', ''],
+      ];
       const topo = h('div.n4t-secao',
-        cabSecao('Publicados', 'Pastas da área abertas num link próprio, em domínio separado do portal.',
+        cabSecao('Páginas publicadas', 'Gerencie links publicados das pastas da área, controle quem vê e cite qualquer página direto para a IA.',
           podeCriar ? botao('Publicar num link', { classe: 'primario', icone: 'link', 'data-acao': 'novo-publicado' }, () => this.novo()) : null),
-        resumoTopo([[ativos, 'ativos', 'ok'], [abertos, 'abertos ao público', abertos ? 'vez' : '']]),
+        resumoTopo(resumo),
+        pubs.length ? h('div.n4t-filtros',
+          this.campoBusca,
+          segmentos('Filtrar páginas publicadas', FILTROS_PUB, this.filtro, (v) => { this.filtro = v; this.aoMudar(); }, 'filtro-pub'),
+        ) : null,
       );
       if (!pubs.length) return [topo, vazioN4('Nada publicado ainda', 'Publique uma pasta da área e escolha quem vê.', podeCriar ? botao('Publicar num link', { classe: 'pequeno' }, () => this.novo()) : null)];
-      return [topo, h('div.n4t-grade', pubs.map((p) => this.cartao(p, admin)))];
+      const visiveis = pubs.filter((p) => publicadoCombina(p, this.filtro, this.busca));
+      if (!visiveis.length) return [topo, vazioN4('Nenhuma página com esse filtro', 'Troque o filtro ou limpe a busca.', botao('Mostrar todas', { classe: 'pequeno', 'data-acao': 'limpar-filtro-pub' }, () => { this.filtro = 'todas'; this.busca = ''; this.campoBusca.value = ''; this.aoMudar(); }))];
+      return [topo, h('div.n4t-grade', visiveis.map((p) => this.cartao(p, admin)))];
     });
   }
 
@@ -396,6 +490,7 @@ export class PainelPublicados {
     const pode = admin || (!!estado.eu && txt(p.criado_por) === txt(estado.eu.pessoa) && !!txt(p.criado_por));
     const dom = txt(p.dominio_proprio);
     const processo = p.modo === 'docker' || p.modo === 'porta';
+    const linkCopiavel = dom ? `https://${dom}/` : (abreLink(p) ? urlPublicado(p) : '');
     return h('article.cartao.orq-card.n4t-pub', { 'data-publicado': slug },
       h('div.orq-card-cab',
         h('strong', seguro(p.titulo || slug)),
@@ -428,7 +523,9 @@ export class PainelPublicados {
         abreLink(p)
           ? h('a.botao.pequeno', { href: `/publicados/${enc(slug)}/abrir`, target: '_blank', rel: 'noopener noreferrer', 'data-acao': 'abrir-publicado' }, 'Abrir link ↗')
           : botaoForaDeOnda('Abrir link', { acao: 'abrir-publicado', icone: 'externo', nome: 'publicado_abrir', motivo: ehPagina(p) ? MOTIVO_ABRIR_DESLIGADO : MOTIVO_PROGRAMA }),
-        dom ? botao('Copiar link', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-link' }, () => copiarTexto(`https://${dom}/`, avisar)) : null,
+        linkCopiavel ? botao('Copiar link', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-link' }, () => copiarTexto(linkCopiavel, avisar)) : null,
+        botao('Citar pra IA', { classe: 'primario pequeno', 'data-acao': 'citar-publicado' }, () => this.citarParaIA(p)),
+        botao('Pedir ajuste à IA', { classe: 'pequeno', 'data-acao': 'conversar-publicado' }, () => this.conversarSobre(p)),
         p.origem_rel ? botao('Ver pasta em Arquivos', { classe: 'pequeno', icone: 'pasta', 'data-acao': 'ver-pasta' }, () => (this.aoAbrirPasta ? this.aoAbrirPasta(p.origem_rel) : copiarTexto(p.origem_rel, avisar))) : null,
         // ligar (c4_apps.rs): de verdade na página (cópia e ao vivo). Republicar: só a cópia; o ao vivo
         // acompanha a pasta (422 republicar_so_foto). Programa e serviço dependem do ajudante (501).
@@ -448,6 +545,56 @@ export class PainelPublicados {
         pode && !processo ? botao('Apagar', { classe: 'perigo pequeno', icone: 'lixeira', 'data-acao': 'apagar-publicado' }, () => this.apagar(p)) : null,
       ),
     );
+  }
+
+  /** Insere a referência estruturada da página na conversa aberta (ou abre pedido na Caixa). */
+  citarParaIA(p) {
+    const citacao = formatarCitacaoPublicado(p);
+    const rotulo = txt(p.titulo || p.slug, 'página publicada');
+    if (this.aoCitar) {
+      this.aoCitar({ texto: citacao, rotulo, pedido: `Sobre ${citacao}: ` });
+      return;
+    }
+    if (this.aoNovoPedido) {
+      this.aoNovoPedido(`Sobre ${citacao}: `);
+      return;
+    }
+    copiarTexto(citacao, avisar);
+  }
+
+  /** Diálogo rápido para pedir ajustes, auditoria ou revisão da página publicada na Caixa. */
+  conversarSobre(p) {
+    const citacao = formatarCitacaoPublicado(p);
+    const nota = h('textarea.campo', {
+      rows: '3',
+      placeholder: 'Ex.: revise o texto principal, melhore o contraste no celular e confira os links.',
+      'aria-label': 'O que você quer pedir à IA sobre esta página',
+    });
+    const atalhos = [
+      ['Ajustar visual e copy', 'Revise o visual e a copy desta página e proponha melhorias diretas.'],
+      ['Revisar SEO e links', 'Confira título, meta tags, canonical e links quebrados desta página.'],
+      ['Diagnosticar problema', 'Verifique se há algum erro de carregamento, layout ou permissão nesta página.'],
+    ];
+    dialogoForm({
+      titulo: `Pedir à IA sobre ${txt(p.titulo || p.slug)}`,
+      rotuloOk: 'Enviar para a Caixa',
+      corpo: [
+        h('p.apoio', 'A citação abaixo leva o endereço, a pasta de origem e o modo da página para o agente agir sem precisar procurar.'),
+        preSeguro(citacao, 'Citação da página publicada'),
+        h('div.acoes',
+          ...atalhos.map(([rot, txtAtalho]) => botao(rot, { classe: 'pequeno', 'data-acao': 'atalho-ia-pub' }, () => { nota.value = txtAtalho; nota.focus(); })),
+          botao('Copiar citação', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-citacao-pub' }, () => copiarTexto(citacao, avisar)),
+        ),
+        h('label.rotulo', 'Instrução (opcional)', nota),
+      ],
+      enviar: async () => {
+        const extra = nota.value.trim();
+        const pedido = extra ? `Sobre ${citacao}\n\n${extra}` : `Sobre ${citacao}: `;
+        if (this.aoNovoPedido) this.aoNovoPedido(pedido);
+        else if (this.aoCitar) this.aoCitar({ texto: citacao, rotulo: txt(p.titulo || p.slug), pedido });
+        else copiarTexto(pedido, avisar);
+      },
+    });
   }
 
   /**
@@ -942,78 +1089,174 @@ function arquivoBase64(f) {
 }
 
 // =====================================================================
-// Biblioteca · Apps isolados e Plugins (revisão obrigatória por IA)
+// Biblioteca · Apps isolados, Plugins, Skills e Templates (corppane.com + fallback embutido)
 // =====================================================================
+const ROTULOS_TIPO_BIB = {
+  app: 'App isolado',
+  plugin: 'Plugin de núcleo',
+  skill: 'Skill',
+  template: 'Template',
+};
+
+const ROTULOS_SELO_BIB = {
+  oficial: 'Oficial',
+  verificado: 'Verificado',
+  comunidade: 'Comunidade',
+};
+
+function urlSeguraHttps(u) {
+  const s = txt(u).trim();
+  return /^https:\/\/[^\s"'<>]+$/i.test(s) ? s : '';
+}
+
 export function promptRevisaoBiblioteca(item) {
-  const tipo = txt(item.tipo) === 'plugin' ? 'Plugin de núcleo' : 'App isolado';
+  const tipoCod = txt(item.tipo, 'app');
+  const tipo = ROTULOS_TIPO_BIB[tipoCod] || 'App isolado';
   const perms = lista(item.permissoes).join(', ') || 'nenhuma declarada';
+  const autorLogin = txt(item.autor && item.autor.login ? item.autor.login : item.autor_login);
+  const selo = txt(item.selo);
   return [
     `Revisar e instalar da Biblioteca (${tipo}): ${txt(item.nome, item.id)}`,
+    autorLogin ? `Autor: @${autorLogin}${selo ? ` · Selo: ${selo}` : ''}` : '',
     `Repositório: ${txt(item.repositorio)}`,
-    `Destino sugerido: ${txt(item.pasta_sugerida || item.id)}`,
+    `Destino sugerido: ${txt(item.pasta_sugerida || item.slug || item.id)}`,
     `Permissões declaradas: ${perms}`,
     '',
     'Antes de instalar ou executar qualquer coisa:',
     '1. Clone ou inspecione o código-fonte do repositório em leitura.',
     '2. Audite permissões, chamadas de rede externas, hooks no painel/MCP e acesso a segredos/cofre.',
     '3. Resuma os achados e riscos para eu aprovar antes de gravar ou ativar no CorpPane.',
-  ].join('\n');
+  ].filter((l, i, arr) => l !== '' || (i > 0 && arr[i - 1] !== '')).join('\n');
 }
 
 export class PainelBiblioteca {
   constructor({ aoMudar, aoNovoPedido }) {
     carregarCssN4();
     this.aoNovoPedido = aoNovoPedido || (() => {});
-    this.rec = new Recurso(async (s) => (await ler('/api/v1/biblioteca', s)).dados, { aoMudar });
+    this.aoMudar = aoMudar || (() => {});
+    this.filtroTipo = 'todos';
+    this.busca = '';
+    this.forcarAtualizar = false;
+    this.rec = new Recurso(async (s) => {
+      const qs = this.forcarAtualizar ? '?atualizar=true' : '';
+      this.forcarAtualizar = false;
+      return (await ler(`/api/v1/biblioteca${qs}`, s)).dados;
+    }, { aoMudar });
   }
 
   zerar() { this.rec.zerar(); }
 
   render() {
     this.rec.carregar();
+    const dadosAtual = obj(this.rec.dados);
+    const urlCom = urlSeguraHttps(dadosAtual.url_comunidade);
+    const urlIdeias = urlSeguraHttps(dadosAtual.url_ideias);
     return [
-      cabSecao('Biblioteca de Apps e Plugins', 'Apps rodam isolados; Plugins alteram o CorpPane diretamente. Toda instalação passa por revisão de código por IA.',
-        botao('Revisar repositório customizado', { classe: 'pequeno', icone: 'novo', 'data-acao': 'biblioteca-custom' }, () => this.abrirCustom())),
+      cabSecao(
+        'Biblioteca da Comunidade',
+        'Apps isolados, Plugins, Skills e Templates compartilhados em corppane.com. Toda instalação passa por revisão de código por IA.',
+        h('div.acoes',
+          urlCom ? h('a.botao.pequeno', { href: urlCom, target: '_blank', rel: 'noopener noreferrer', 'data-acao': 'abrir-comunidade' }, 'Publicar / votar ↗') : null,
+          urlIdeias ? h('a.botao.pequeno', { href: urlIdeias, target: '_blank', rel: 'noopener noreferrer', 'data-acao': 'abrir-ideias' }, 'Ideias ↗') : null,
+          botao('Atualizar', { classe: 'pequeno', 'data-acao': 'atualizar-biblioteca' }, () => { this.forcarAtualizar = true; this.rec.carregar(true); }),
+          botao('Revisar repositório customizado', { classe: 'pequeno', icone: 'novo', 'data-acao': 'biblioteca-custom' }, () => this.abrirCustom()),
+        ),
+      ),
       this.rec.render((d) => {
         const apps = lista(d.apps);
         const plugins = lista(d.plugins);
-        if (!apps.length && !plugins.length) {
-          return vazioN4('Biblioteca vazia', 'Nenhum app ou plugin listado neste catálogo.');
+        const skills = lista(d.skills);
+        const templates = lista(d.templates);
+        const todos = lista(d.itens).length ? lista(d.itens) : [...apps, ...plugins, ...skills, ...templates];
+        const fonte = txt(d.fonte, 'embutida');
+        const urlComDados = urlSeguraHttps(d.url_comunidade);
+
+        if (!todos.length) {
+          return vazioN4('Biblioteca vazia', 'Nenhum app, plugin, skill ou template listado neste catálogo.');
         }
-        return [
-          h('h2.n4t-sub', `Apps isolados (${apps.length})`),
-          h('p.apoio', 'Executam em processo ou contêiner isolado, sem acesso direto ao núcleo ou tokens do servidor.'),
-          apps.length ? h('div.n4t-grade', apps.map((it) => this.cartao(it))) : h('p.apoio', 'Nenhum app no catálogo.'),
-          h('h2.n4t-sub', `Plugins do CorpPane (${plugins.length})`),
-          h('p.apoio', 'Integram diretamente ao CorpPane e exigem auditoria das permissões pela IA antes de aplicar.'),
-          plugins.length ? h('div.n4t-grade', plugins.map((it) => this.cartao(it))) : h('p.apoio', 'Nenhum plugin no catálogo.'),
-        ];
+
+        const barraFiltros = h('div.n4t-barra',
+          segmentos('Filtrar biblioteca', [
+            ['todos', `Todos (${todos.length})`],
+            ['app', `Apps (${apps.length})`],
+            ['plugin', `Plugins (${plugins.length})`],
+            ['skill', `Skills (${skills.length})`],
+            ['template', `Templates (${templates.length})`],
+          ], this.filtroTipo, (v) => { this.filtroTipo = v; this.aoMudar(); }, 'filtro-biblioteca'),
+          h('input.campo', {
+            type: 'search',
+            value: this.busca,
+            placeholder: 'Buscar por nome, tag ou @autor…',
+            'aria-label': 'Buscar na Biblioteca',
+            oninput: (e) => { this.busca = e.target.value.trim().toLowerCase(); this.aoMudar(); },
+          }),
+          h('span.selo', { 'data-biblioteca-fonte': fonte }, fonte.startsWith('corppane.com') ? `Ao vivo · ${fonte}` : 'Catálogo embutido (offline)'),
+        );
+
+        const filtrar = (arr) => arr.filter((it) => {
+          if (!this.busca) return true;
+          const autor = txt(it.autor && it.autor.login ? it.autor.login : it.autor_login);
+          const tags = lista(it.tags).join(' ');
+          return [it.nome, it.resumo, it.descricao, autor, tags].map((v) => txt(v).toLowerCase()).some((v) => v.includes(this.busca));
+        });
+
+        const secoes = [
+          ['app', 'Apps isolados', 'Executam em processo ou contêiner isolado, sem acesso direto ao núcleo ou tokens do servidor.', apps],
+          ['plugin', 'Plugins do CorpPane', 'Integram diretamente ao CorpPane e exigem auditoria das permissões pela IA antes de aplicar.', plugins],
+          ['skill', 'Skills da Comunidade', 'Roteiros e procedimentos reutilizáveis pelos agentes, auditados antes de gravar na área.', skills],
+          ['template', 'Templates de Equipe', 'Configurações compartilhadas de cargos, fluxos e rotinas sem segredos embutidos.', templates],
+        ].filter(([cod, , , arr]) => (this.filtroTipo === 'todos' ? arr.length > 0 : this.filtroTipo === cod));
+
+        const blocos = [];
+        for (const [, titulo, sub, arr] of secoes) {
+          const vis = filtrar(arr);
+          if (this.busca && !vis.length) continue;
+          blocos.push(
+            h('h2.n4t-sub', `${titulo} (${vis.length})`),
+            h('p.apoio', sub),
+            vis.length ? h('div.n4t-grade', vis.map((it) => this.cartao(it, urlComDados))) : h('p.apoio', 'Nenhum item neste filtro.'),
+          );
+        }
+        if (!blocos.length) blocos.push(vazioN4('Nada com esse filtro', 'Troque a busca ou a categoria.'));
+        return [barraFiltros, ...blocos];
       }),
     ];
   }
 
-  cartao(it) {
-    const id = txt(it.id);
+  cartao(it, urlCom) {
+    const id = txt(it.id || it.slug);
+    const slug = txt(it.slug || it.id);
     const nome = txt(it.nome, id);
-    const ehPlugin = txt(it.tipo) === 'plugin';
+    const tipoCod = txt(it.tipo, 'app');
+    const rotTipo = ROTULOS_TIPO_BIB[tipoCod] || 'App isolado';
+    const seloCod = txt(it.selo);
+    const autorLogin = txt(it.autor && it.autor.login ? it.autor.login : it.autor_login);
+    const votos = typeof it.votos_total === 'number' ? it.votos_total : null;
     const perms = lista(it.permissoes).map((p) => txt(p)).filter(Boolean);
-    return h('article.cartao.orq-card.n4t-bib-item', { 'data-biblioteca-id': id, 'data-biblioteca-tipo': ehPlugin ? 'plugin' : 'app' },
+    const tags = lista(it.tags).map((tg) => txt(tg)).filter(Boolean);
+    const linkItem = urlCom && slug ? `${urlCom.replace(/\/+$/, '')}#${enc(slug)}` : urlCom;
+    return h('article.cartao.orq-card.n4t-bib-item', { 'data-biblioteca-id': id, 'data-biblioteca-tipo': tipoCod },
       h('div.orq-card-cab',
         h('span.n4t-app-ic', { 'aria-hidden': 'true' }, nome.trim().slice(0, 1).toUpperCase() || 'B'),
         h('strong', seguro(nome)),
-        h('span.selo', ehPlugin ? 'Plugin' : 'App isolado'),
+        h('span.selo', rotTipo),
+        seloCod && ROTULOS_SELO_BIB[seloCod] ? h('span.selo', { class: seloCod === 'verificado' || seloCod === 'oficial' ? 'ok' : '' }, ROTULOS_SELO_BIB[seloCod]) : null,
+        votos !== null ? h('span.selo.mono', { title: 'Votos na comunidade' }, `▲ ${votos}`) : null,
         it.instalado ? h('span.selo.ok', 'Instalado') : null,
       ),
-      it.descricao ? h('p.orq-card-texto', seguro(it.descricao)) : null,
+      it.resumo || it.descricao ? h('p.orq-card-texto', seguro(it.resumo || it.descricao)) : null,
       h('dl.n4t-meta',
+        autorLogin ? h('div', h('dt', 'Autor'), h('dd.mono', seguro(`@${autorLogin}`))) : null,
         it.repositorio ? h('div', h('dt', 'Repositório'), h('dd.mono.n4t-quebra', seguro(it.repositorio))) : null,
         it.versao ? h('div', h('dt', 'Versão'), h('dd.mono', seguro(it.versao))) : null,
         perms.length ? h('div', h('dt', 'Permissões'), h('dd', perms.join(', '))) : null,
+        tags.length ? h('div', h('dt', 'Tags'), h('dd', tags.map((t) => `#${t}`).join(' '))) : null,
       ),
       h('div.acoes',
         botao(it.instalado ? 'Reinstalar com revisão de IA' : 'Instalar com revisão de IA',
           { classe: 'primario pequeno', 'data-acao': 'instalar-biblioteca' },
           () => this.aoNovoPedido(promptRevisaoBiblioteca(it))),
+        linkItem ? h('a.botao.pequeno', { href: linkItem, target: '_blank', rel: 'noopener noreferrer', 'data-acao': 'votar-comunidade' }, 'Votar / comentar ↗') : null,
       ),
     );
   }
@@ -1030,7 +1273,12 @@ export class PainelBiblioteca {
       rotuloOk: 'Abrir revisão no chat',
       corpo: [
         h('p.apoio', 'A IA vai auditar o repositório em leitura e pedir sua confirmação antes de instalar.'),
-        h('label.rotulo', 'Tipo', segmentos('Tipo na Biblioteca', [['app', 'App isolado'], ['plugin', 'Plugin do CorpPane']], tipo, (v) => { tipo = v; }, 'tipo-bib-custom')),
+        h('label.rotulo', 'Tipo', segmentos('Tipo na Biblioteca', [
+          ['app', 'App isolado'],
+          ['plugin', 'Plugin'],
+          ['skill', 'Skill'],
+          ['template', 'Template'],
+        ], tipo, (v) => { tipo = v; }, 'tipo-bib-custom')),
         h('label.rotulo', 'URL do repositório Git', repoInp),
       ],
       enviar: async () => {

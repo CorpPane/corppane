@@ -26,6 +26,7 @@ import { renderizarMarkdown } from './markdown-doc.js';
 import { ligarAudioNoCampo } from './n3a-ditado.js';
 import { ouvirTexto } from './n3a-narrador.js';
 import { garantirCssTopo } from './n3a-topo-conversa.js';
+import { listaNoLugar, desenharNoLugar, lugarNaTela, voltarAoLugar } from './lugar-na-tela.js';
 import {
   resolverIdentidadeConversa, resolverColaboradores, criarBotaoCopiarId,
   criarSeloAgenteIdent, criarFaixaColaboradores,
@@ -36,8 +37,121 @@ import {
   coletarPermissoesDaDuvida,
   permissaoPendente,
 } from './n3a-duvida-permissoes.js';
+import { acoesFiscaisDaDuvida, executarAcaoFiscalDuvida } from './n3a-duvida-conversa.js';
+import {
+  resolverPlanoOpcaoDuvida,
+  executarPlanoOpcaoDuvida,
+  sincronizarAcoesNaDuvida,
+} from './n3a-duvida-acoes.js';
 
 const okConcluidos = new Set();
+const entregaveisConferidos = new Set();
+
+/**
+ * Reúne sessões concluídas sem subida marcadas pelo servidor com `conferir: true`
+ * (`estado.orqEstado.conversas`), ordenadas da mais recente para a mais antiga.
+ */
+export function coletarEntregaveis({
+  orqEstado = estado.orqEstado,
+  sessoes = [...estado.sessoes.values()],
+  conferidos = entregaveisConferidos,
+} = {}) {
+  const convs = orqEstado && Array.isArray(orqEstado.conversas) ? orqEstado.conversas : [];
+  const listaSessoes = Array.isArray(sessoes) ? sessoes.filter(Boolean) : [];
+  const itens = [];
+  for (const c of convs) {
+    if (!c || typeof c !== 'object' || c.conferir !== true) continue;
+    const cid = Number(c.id);
+    if (!Number.isFinite(cid) || cid <= 0) continue;
+    if (c.subida !== null && c.subida !== undefined) continue;
+    if (conferidos && conferidos.has(String(cid))) continue;
+    const sidRaw = typeof c.sessao === 'string' ? c.sessao.trim() : '';
+    const sesMatch = listaSessoes.find((s) => (
+      (sidRaw && String(s.sessao || '') === sidRaw)
+      || entregaLigaSessao({ conversa_id: cid, sessao: sidRaw }, s)
+    )) || null;
+    const sid = (sesMatch && txt(sesMatch.sessao).trim()) || sidRaw;
+    itens.push({
+      id: cid,
+      chave: `entregavel:${cid}`,
+      conversa: c,
+      sessaoObj: sesMatch,
+      sessao: sid,
+      titulo: txt(c.titulo || (sesMatch && sesMatch.titulo) || c.area || `Conversa #${cid}`),
+      resumo: txt(c.resumo).trim() || 'Resposta pronta para conferir no chat.',
+      area: txt(c.area).trim(),
+      agente: txt(c.agente || (sesMatch && sesMatch.agente)).trim(),
+      quando: c.conferir_em || (sesMatch && sesMatch.ultima_atividade) || null,
+    });
+  }
+  itens.sort((a, b) => (Number(b.quando) || 0) - (Number(a.quando) || 0) || b.id - a.id);
+  return itens;
+}
+
+async function marcarEntregavelConferido(v, it) {
+  if (!it || !Number.isFinite(it.id) || it.id <= 0) return;
+  const k = String(it.id);
+  const tinha = it.conversa && it.conversa.conferir === true;
+  entregaveisConferidos.add(k);
+  if (it.conversa) it.conversa.conferir = false;
+  v.render();
+  emitir('contador');
+  const finalizar = () => {
+    avisar('Entregável conferido.');
+    emitir('orq-estado');
+    emitir('contador');
+  };
+  try {
+    await chamar('/api/orq/conversas/conferir-todas', {
+      metodo: 'POST',
+      corpo: { ids: [it.id] },
+      chave: novaChave(),
+    });
+    finalizar();
+  } catch (e) {
+    if (e && (e.status === 404 || e.status === 409)) {
+      finalizar();
+      return;
+    }
+    entregaveisConferidos.delete(k);
+    if (it.conversa && tinha) it.conversa.conferir = true;
+    v.render();
+    emitir('contador');
+    avisar(mensagemAmigavel(e), 'erro');
+  }
+}
+
+async function marcarTodosEntregaveisConferidos(v, itens) {
+  const lote = (Array.isArray(itens) ? itens : []).filter((it) => it && Number.isFinite(it.id) && it.id > 0).slice(0, 200);
+  if (!lote.length) return;
+  const anteriores = [];
+  for (const it of lote) {
+    const k = String(it.id);
+    anteriores.push([it, k, Boolean(it.conversa && it.conversa.conferir)]);
+    entregaveisConferidos.add(k);
+    if (it.conversa) it.conversa.conferir = false;
+  }
+  v.render();
+  emitir('contador');
+  try {
+    await chamar('/api/orq/conversas/conferir-todas', {
+      metodo: 'POST',
+      corpo: { ids: lote.map((it) => it.id) },
+      chave: novaChave(),
+    });
+    avisar(lote.length === 1 ? 'Entregável conferido.' : `${lote.length} entregáveis conferidos.`);
+    emitir('orq-estado');
+    emitir('contador');
+  } catch (e) {
+    for (const [it, k, tinha] of anteriores) {
+      entregaveisConferidos.delete(k);
+      if (it.conversa && tinha) it.conversa.conferir = true;
+    }
+    v.render();
+    emitir('contador');
+    avisar(mensagemAmigavel(e), 'erro');
+  }
+}
 
 function duvidasVisiveis(st) {
   return (st && st.dados && Array.isArray(st.dados.duvidas) ? st.dados.duvidas : [])
@@ -284,12 +398,15 @@ export function resolverDestinoAviso(a) {
     if (p === '/' && hash) {
       const legado = destinoLegadoHash(hash, rota);
       if (legado) {
+        const orig = typeof a.origem_id === 'string' ? a.origem_id.trim() : '';
+        const concluida = orig.startsWith('concluida-') || txt(a.titulo).startsWith('Concluído:');
         if (sessaoAviso) {
-          const orig = typeof a.origem_id === 'string' ? a.origem_id.trim() : '';
-          const concluida = orig.startsWith('concluida-');
           return concluida
             ? { tipo: 'sessao', sessao: sessaoAviso, rotulo: 'Abrir chat', rota }
             : { tipo: 'sessao', sessao: sessaoAviso, rotulo: 'Abrir chat', rota, secundario: legado };
+        }
+        if (hash === 'duvidas' && concluida) {
+          return { tipo: 'vista', vista: 'porti', subvista: 'entregaveis', rotulo: 'Ver entregável', rota };
         }
         return legado;
       }
@@ -297,7 +414,7 @@ export function resolverDestinoAviso(a) {
     if (p === '/' || p === '/caixa' || p === '/orq/caixa') return { tipo: 'vista', vista: 'caixa', subvista: null, rotulo: 'Abrir', rota };
     if (p === '/por-ti' || p === '/orq/por-ti') return { tipo: 'vista', vista: 'porti', subvista: null, rotulo: 'Abrir', rota };
     const mPorti = /^\/por-ti\/([a-z-]{2,20})$/.exec(p);
-    if (mPorti) return { tipo: 'vista', vista: 'porti', subvista: mPorti[1], rotulo: 'Abrir', rota };
+    if (mPorti) return { tipo: 'vista', vista: 'porti', subvista: mPorti[1], rotulo: mPorti[1] === 'entregaveis' ? 'Ver entregável' : 'Abrir', rota };
     if (p === '/subir' || p === '/orq/subir') return { tipo: 'vista', vista: 'subir', subvista: null, rotulo: 'Abrir', rota };
     if (p === '/conversas' || p === '/orq/conversas') return { tipo: 'vista', vista: 'conversas', subvista: null, rotulo: 'Abrir', rota };
     if (p === '/equipe' || p === '/orq/equipe') return { tipo: 'vista', vista: 'equipe', subvista: null, rotulo: 'Abrir', rota };
@@ -764,9 +881,22 @@ export function ligar(v) {
   const st = novoEstado();
   v.n3a = st;
   v.enriquecerDuvida = renderizarTextoDuvida;
-  // sub-aba Envios ao lado das que já existem
+  // sub-abas Entregáveis e Envios ao lado das que já existem
   const primeira = v.abas.values().next().value;
   const barra = primeira && primeira.bt.parentNode;
+  if (barra && !v.abas.has('entregaveis')) {
+    const cont = h('span.sub-cont', '0');
+    const bt = h('button.sub-aba', { type: 'button', role: 'tab', 'aria-selected': 'false', 'data-subvista': 'entregaveis' }, 'Entregáveis', ' ', cont);
+    bt.addEventListener('click', () => {
+      v.subvista = 'entregaveis';
+      estado.subvista.porti = 'entregaveis';
+      for (const [k, obj] of v.abas) obj.bt.setAttribute('aria-selected', k === 'entregaveis' ? 'true' : 'false');
+      abrirVista(v);
+    });
+    const paradasAba = v.abas.get('paradas') || v.abas.get('respondidas');
+    inserirAntes(barra, bt, paradasAba && paradasAba.bt);
+    v.abas.set('entregaveis', { bt, cont });
+  }
   if (barra && !v.abas.has('envios')) {
     const cont = h('span.sub-cont', '0');
     const bt = h('button.sub-aba', { type: 'button', role: 'tab', 'aria-selected': 'false', 'data-subvista': 'envios' }, 'Envios', ' ', cont);
@@ -782,32 +912,35 @@ export function ligar(v) {
   }
   const definirOrig = v.definirSubvista.bind(v);
   v.definirSubvista = (id) => {
-    if (id === 'envios') {
-      v.subvista = 'envios';
-      estado.subvista.porti = 'envios';
-      for (const [k, obj] of v.abas) obj.bt.setAttribute('aria-selected', k === 'envios' ? 'true' : 'false');
+    if (id === 'envios' || id === 'entregaveis') {
+      v.subvista = id;
+      estado.subvista.porti = id;
+      for (const [k, obj] of v.abas) obj.bt.setAttribute('aria-selected', k === id ? 'true' : 'false');
       return abrirVista(v);
     }
     marcarAbertura(v);
     return definirOrig(id);
   };
   pararLista(v);
+  // #105383: a lista troca no lugar, e o corpo também (a base o esvazia e refaz a cada desenho)
+  listaNoLugar(v.lista);
   const renderOrig = v.render.bind(v);
   v.render = () => {
+    const lugar = lugarNaTela(v.raiz, v.corpo);
     const doc = typeof document !== 'undefined' ? document : null;
     const focoAntes = doc && doc.activeElement && v.corpo && typeof v.corpo.contains === 'function' && v.corpo.contains(doc.activeElement)
       ? doc.activeElement
       : null;
     const selIni = focoAntes && typeof focoAntes.selectionStart === 'number' ? focoAntes.selectionStart : null;
     const selFim = focoAntes && typeof focoAntes.selectionEnd === 'number' ? focoAntes.selectionEnd : null;
-    if (v.subvista === 'envios') {
-      // a base não conhece Envios: a contagem dela roda, mas o corpo é só nosso
+    if (v.subvista === 'envios' || v.subvista === 'entregaveis') {
+      // a base não conhece Envios nem Entregáveis: a contagem dela roda, mas o corpo é só nosso
       const sub = v.subvista;
       v.subvista = 'permissoes';
       renderOrig();
       v.subvista = sub;
       limpar(v.corpo);
-    } else renderOrig();
+    } else desenharNoLugar(v.corpo, renderOrig);
     depoisDoRender(v);
     if (focoAntes && focoAntes.isConnected && doc && doc.activeElement !== focoAntes && typeof focoAntes.focus === 'function') {
       focoAntes.focus({ preventScroll: true });
@@ -816,6 +949,7 @@ export function ligar(v) {
       }
     }
     guardarTela(v);
+    voltarAoLugar(lugar);
   };
   ouvir('n3a-porti', () => {
     if (v.raiz && v.raiz.isConnected === false) return;
@@ -840,6 +974,7 @@ export function ligar(v) {
   ouvir('estado-limpo', () => {
     cancelarDesfazeres();
     okConcluidos.clear();
+    entregaveisConferidos.clear();
     limparEnvios();
     estado.n3aPorTiAvisos = null;
     estado.n3aPorTi = null;
@@ -850,6 +985,7 @@ export function ligar(v) {
   ouvir('area-trocada', () => {
     cancelarDesfazeres();
     okConcluidos.clear();
+    entregaveisConferidos.clear();
     estado.n3aPorTiAvisos = null;
     estado.n3aPorTi = null;
     Object.assign(st, novoEstado());
@@ -892,33 +1028,68 @@ export function ligar(v) {
       if (!bts.length) return li;
       const slotDesf = h('div.n3a-desfazer-slot', { hidden: true });
       opsWrap.after(slotDesf);
-      for (const bOrig of bts) {
+      const acoesFiscais = acoesFiscaisDaDuvida(d);
+      bts.forEach((bOrig, idx) => {
         const opTexto = bOrig.textContent || '';
-        const bNovo = botao(opTexto, { classe: 'pequeno', 'data-opcao-orq': opTexto }, () => {
+        const acaoFiscal = acoesFiscais.find((a) => a.rotulo === opTexto) || acoesFiscais[idx] || null;
+        const planoSubida = !acaoFiscal ? resolverPlanoOpcaoDuvida(d, opTexto) : null;
+        const bNovo = botao(opTexto, {
+          classe: planoSubida ? 'primario pequeno' : 'pequeno',
+          'data-opcao-orq': opTexto,
+          'data-executa-acao': planoSubida ? '1' : undefined,
+          title: planoSubida ? `Executa agora (${planoSubida.itens.length} item(ns)) e responde a dúvida` : undefined,
+        }, () => {
           if (ativo) return;
           for (const b of opsWrap.querySelectorAll('button')) b.disabled = true;
           travarLivre(true);
           st.desfazeres ||= new Set();
           ativo = criarContagemDesfazer({
-            rotulo: opTexto,
+            rotulo: planoSubida ? `${opTexto} (executar agora)` : opTexto,
             duracaoMs: v.n3aDesfazerMs ?? DESFAZER_MS,
             cont: slotDesf,
             aoConfirmar: async () => {
               if (ativo) st.desfazeres.delete(ativo.cancelar);
               ativo = null;
               try {
-                await chamar(`/api/orq/duvidas/${enc(d.id)}/responder`, { metodo: 'POST', corpo: { resposta: opTexto }, chave: `orq-duv-${d.id}-${Date.now()}` });
-                d.respondida = true;
-                d.estado = 'respondida';
-                rascunhosDuvida.delete(String(d.id));
-                avisar('Dúvida respondida.');
+                if (acaoFiscal) {
+                  const res = await executarAcaoFiscalDuvida(d, acaoFiscal);
+                  d.respondida = true;
+                  d.estado = 'entregue';
+                  rascunhosDuvida.delete(String(d.id));
+                  avisar((res && res.resumo) || 'Ação executada.');
+                } else if (planoSubida) {
+                  const res = await executarPlanoOpcaoDuvida(d, planoSubida, opTexto, { preferirV1: false });
+                  if (!res.ok || !res.duvidaRespondida) {
+                    for (const b of opsWrap.querySelectorAll('button')) b.disabled = false;
+                    travarLivre(false);
+                    avisar(res.falhas[0] || 'Alguma ação falhou; confira os detalhes.', true);
+                    v.render();
+                    return;
+                  }
+                  d.respondida = true;
+                  d.estado = 'respondida';
+                  rascunhosDuvida.delete(String(d.id));
+                  avisar(`${res.sucessos.length} ação(ões) executada(s) e dúvida respondida.`);
+                } else {
+                  const corpo = d.modo === 'fiscal-acao' ? { resposta: opTexto, jeito: 'pedido' } : { resposta: opTexto };
+                  await chamar(`/api/orq/duvidas/${enc(d.id)}/responder`, { metodo: 'POST', corpo, chave: `orq-duv-${d.id}-${Date.now()}` });
+                  d.respondida = true;
+                  d.estado = 'respondida';
+                  rascunhosDuvida.delete(String(d.id));
+                  avisar('Dúvida respondida.');
+                }
                 emitir('orq-estado');
                 emitir('contador');
                 v.render();
               } catch (e) {
-                if (e && e.status === 409) {
+                const jaEncerrada = e && e.status === 409 && (
+                  acaoFiscal
+                    ? /não está aberta para execução|já foi encerrada/i.test(String(e.message || ''))
+                    : !/botão próprio/i.test(String(e.message || ''))
+                );
+                if (jaEncerrada) {
                   d.respondida = true;
-                  d.estado = 'respondida';
+                  d.estado = acaoFiscal ? 'entregue' : 'respondida';
                   rascunhosDuvida.delete(String(d.id));
                   avisar('Dúvida já respondida.');
                   emitir('orq-estado');
@@ -941,12 +1112,15 @@ export function ligar(v) {
           });
           st.desfazeres.add(ativo.cancelar);
         });
+        if (planoSubida) bNovo.append(' ', h('span.n3a-op-exec-tag', '· executa agora'));
         bOrig.replaceWith(bNovo);
-      }
+      });
       return li;
     };
   }
-  if (estado.subvista && estado.subvista.porti === 'envios') v.definirSubvista('envios');
+  if (estado.subvista && (estado.subvista.porti === 'envios' || estado.subvista.porti === 'entregaveis')) {
+    v.definirSubvista(estado.subvista.porti);
+  }
   else abrirVista(v);
 }
 
@@ -1053,6 +1227,10 @@ export function chavesNaTela(v) {
   }
   const envs = st ? st.dados.envios.filter(pendenteEnvio) : [];
   if (tudo || sub === 'envios') for (const e of envs) out.push(`ne:${e.id}`);
+  if (tudo || sub === 'entregaveis') {
+    const ents = coletarEntregaveis({ orqEstado: estado.orqEstado, sessoes: [...estado.sessoes.values()] });
+    for (const it of ents) out.push(`ent:${it.id}`);
+  }
   if (tudo) {
     const oks = coletarEsperandoOk({ orqEstado: estado.orqEstado, sessoes: [...estado.sessoes.values()], enviosPendentes: envs });
     for (const it of oks) if (!okConcluidos.has(it.chave)) out.push(`ok:${it.chave}`);
@@ -1128,6 +1306,11 @@ function depoisDoRender(v) {
   const sub = v.subvista;
   if (vis) setTimeout(() => marcarVistos(v), 0);
   if (sub === 'envios') return limpar(v.corpo, secaoEnvios(v));
+  if (sub === 'entregaveis') {
+    limpar(v.corpo, secaoEntregaveis(v, false));
+    enriquecerIdentidadeEColaboradoresPorTi(v);
+    return;
+  }
   if (sub === 'permissoes') {
     anexarSecao(v, secaoPermissoesNucleo(v));
     enriquecerIdentidadeEColaboradoresPorTi(v);
@@ -1153,6 +1336,8 @@ function depoisDoRender(v) {
     const partes = [];
     const secOk = secaoEsperandoOk(v);
     if (secOk) partes.push(secOk);
+    const secEnt = secaoEntregaveis(v, true);
+    if (secEnt) partes.push(secEnt);
     if (duvidasVisiveis(st).length) partes.push(secaoDuvidas(v, true));
     const envs = st.dados.envios.filter(pendenteEnvio);
     if (envs.length) partes.push(secaoEnvios(v, true));
@@ -1270,6 +1455,14 @@ export function enriquecerIdentidadeEColaboradoresPorTi(v) {
         },
         aoMudar: () => v.render(),
       });
+      sincronizarAcoesNaDuvida(art, d, {
+        preferirV1: false,
+        aoDuvidaRespondida: () => {
+          marcarDuvidaRespondidaLocal(d.id);
+          v.render();
+        },
+        aoMudar: () => v.render(),
+      });
     }
   }
   for (const art of v.corpo.querySelectorAll('article.permissao.duvida[data-duvida-n3a]')) {
@@ -1293,6 +1486,14 @@ export function enriquecerIdentidadeEColaboradoresPorTi(v) {
           const inp = art.querySelector('.duv-acoes input.campo');
           return inp ? inp.value : '';
         },
+        aoDuvidaRespondida: () => {
+          marcarDuvidaRespondidaLocal(d.id);
+          v.render();
+        },
+        aoMudar: () => v.render(),
+      });
+      sincronizarAcoesNaDuvida(art, d, {
+        preferirV1: true,
         aoDuvidaRespondida: () => {
           marcarDuvidaRespondidaLocal(d.id);
           v.render();
@@ -1348,14 +1549,20 @@ function anexarSecao(v, secao) {
   v.corpo.append(secao);
 }
 
-/** Mescla `permissoes_vinculadas` caso uma das fontes (`/api/orq/estado` ou `/api/v1/por-ti/duvidas`) tenha chegado antes. */
+/** Mescla `permissoes_vinculadas` e `acoes_subidas` caso uma das fontes (`/api/orq/estado` ou `/api/v1/por-ti/duvidas`) tenha chegado antes. */
 function mesclarPermissoesDuvida(d, fallback) {
   if (!d || typeof d !== 'object') return d;
-  const tem = Array.isArray(d.permissoes_vinculadas) && d.permissoes_vinculadas.length > 0;
-  if (tem || !fallback || !Array.isArray(fallback.permissoes_vinculadas) || !fallback.permissoes_vinculadas.length) {
-    return d;
+  if (!fallback || typeof fallback !== 'object') return d;
+  let out = d;
+  const temPerms = Array.isArray(d.permissoes_vinculadas) && d.permissoes_vinculadas.length > 0;
+  if (!temPerms && Array.isArray(fallback.permissoes_vinculadas) && fallback.permissoes_vinculadas.length > 0) {
+    out = { ...out, permissoes_vinculadas: fallback.permissoes_vinculadas };
   }
-  return { ...d, permissoes_vinculadas: fallback.permissoes_vinculadas };
+  const temAcoes = Array.isArray(d.acoes_subidas) && d.acoes_subidas.length > 0;
+  if (!temAcoes && Array.isArray(fallback.acoes_subidas) && fallback.acoes_subidas.length > 0) {
+    out = { ...out, acoes_subidas: fallback.acoes_subidas };
+  }
+  return out;
 }
 
 /**
@@ -1582,6 +1789,76 @@ function secaoEsperandoOk(v) {
   );
 }
 
+function secaoEntregaveis(v, compacta = false) {
+  const itens = coletarEntregaveis({
+    orqEstado: estado.orqEstado,
+    sessoes: [...estado.sessoes.values()],
+  });
+  if (!itens.length) {
+    if (compacta) return null;
+    return h('div.estado-vazio', { 'data-vazio': 'n3a-entregaveis' },
+      h('h2', 'Nenhum entregável para conferir'),
+      h('p', 'Resumos e respostas de sessões concluídas sem subida aparecem aqui até você marcar como conferido.'));
+  }
+  const cab = h('div.n3a-ent-topo',
+    h('h2', compacta ? 'Entregáveis para conferir' : 'Entregáveis'),
+    itens.length >= 2
+      ? botao(`Conferir todos (${itens.length})`, {
+        classe: 'fantasma pequeno',
+        'data-acao': 'ent-conferir-todos',
+      }, () => marcarTodosEntregaveisConferidos(v, itens))
+      : null);
+  return h('section.n3a-porti-sec.n3a-ent-sec', {
+    'aria-label': 'Entregáveis para conferir',
+    'data-secao-porti': 'entregaveis',
+  },
+  cab,
+  h('ul.lista', itens.map((it) => {
+    const ident = resolverIdentidadeConversa(it.sessaoObj || (it.sessao ? estado.sessoes.get(it.sessao) : null), {
+      sessaoId: it.sessao || '',
+      conversaId: it.id,
+      agente: it.agente || '',
+    });
+    const colabs = resolverColaboradores(it.sessaoObj || (it.sessao ? estado.sessoes.get(it.sessao) : null), {
+      sessaoId: ident.sessaoId || it.sessao || '',
+      conversaId: ident.conversaId || it.id,
+    });
+    const faixaColabs = criarFaixaColaboradores(colabs, {
+      aoAbrir: (sid, origem) => emitir('abrir-sessao', { sessao: sid, origem }),
+    });
+    const corpo = h('div.n3a-ent-corpo');
+    renderizarTextoDuvida(corpo, it.resumo);
+    const acoes = [];
+    if (it.sessao) {
+      acoes.push(botao('Abrir chat', {
+        classe: 'primario pequeno',
+        icone: 'conversas',
+        'data-acao': 'ent-abrir-chat',
+        'data-abrir-sessao': it.sessao,
+      }, (e) => emitir('abrir-sessao', { sessao: it.sessao, origem: e.currentTarget })));
+    }
+    acoes.push(botao('Conferido', {
+      classe: it.sessao ? 'pequeno' : 'primario pequeno',
+      'data-acao': 'ent-conferido',
+    }, () => marcarEntregavelConferido(v, it)));
+    const hora = formatarHoraAviso(it.quando);
+    return h('li.porti-item',
+      h('article.cartao.n3a-ent-card', { 'data-entregavel-conversa': String(it.id) },
+        h('div.n3a-ent-cab',
+          h('span.selo.ok', 'Entregável'),
+          criarSeloAgenteIdent(ident) || (it.agente ? h('span.agente-nome', `@${it.agente}`) : null),
+          criarBotaoCopiarId(ident, { compacto: true }),
+          it.area ? h('span.n3a-ent-area.apoio', it.area) : null,
+          hora ? h('span.apoio', hora) : null,
+        ),
+        faixaColabs ? h('div.n3a-porti-colabs', faixaColabs) : null,
+        revelado('strong.n3a-ent-tit', it.titulo),
+        corpo,
+        h('div.n3a-ent-acoes', acoes),
+      ));
+  })));
+}
+
 /** Não lidos da pessoa segundo o servidor (`contadores.nao_lidos_total`); null quando não veio contador. */
 export function totalNaoLidosServidor(st) {
   const c = st && st.avisosContadores;
@@ -1591,7 +1868,7 @@ export function totalNaoLidosServidor(st) {
   return Number.isFinite(n) ? Math.max(0, n) : null;
 }
 
-/** Contagens do núcleo (dúvidas, avisos não lidos, envios e "esperando teu ok"), sem mexer na tela. */
+/** Contagens do núcleo (dúvidas, avisos não lidos, envios, entregáveis e "esperando teu ok"), sem mexer na tela. */
 function contarNucleo(v) {
   const st = v.n3a;
   const nDuv = duvidasVisiveis(st).length;
@@ -1601,26 +1878,30 @@ function contarNucleo(v) {
     : totalServidor;
   const envPendentes = st.dados.envios.filter(pendenteEnvio);
   const nEnv = envPendentes.length;
+  const nEnt = coletarEntregaveis({
+    orqEstado: estado.orqEstado,
+    sessoes: [...estado.sessoes.values()],
+  }).length;
   const nOk = coletarEsperandoOk({
     orqEstado: estado.orqEstado,
     sessoes: [...estado.sessoes.values()],
     enviosPendentes: envPendentes,
   }).filter((it) => !okConcluidos.has(it.chave)).length;
   const nPerm = coletarPermissoesPorTi(v).total;
-  return { nDuv, nAv, nEnv, nOk, nPerm, totalServidor };
+  return { nDuv, nAv, nEnv, nEnt, nOk, nPerm, totalServidor };
 }
 
 /** Selo do menu e sino: seguem ao vivo mesmo com a lista do Por ti parada. */
-function publicarContagens(v, { nDuv, nAv, nEnv, nOk, totalServidor }) {
+function publicarContagens(v, { nDuv, nAv, nEnv, nEnt, nOk, totalServidor }) {
   const st = v.n3a;
   // Sino (n3a-lembrete.js, contarAvisosSinoUnificado): com o total do servidor vai só o número, que é da
   // pessoa; a lista carregada depende do filtro escolhido e das páginas já trazidas (dava 50 no sino com
   // 56 não lidos, ou 3 em "Precisa de ti"). Sem contador, a lista segue indo para a contagem com dedupe.
   estado.n3aPorTiAvisos = totalServidor === null ? st.dados.avisos : null;
-  const assinCont = `${nDuv}|${nAv}|${nEnv}|${nOk}`;
+  const assinCont = `${nDuv}|${nAv}|${nEnv}|${nEnt}|${nOk}`;
   if (assinCont !== st.assinContAnterior) {
     st.assinContAnterior = assinCont;
-    estado.n3aPorTi = { duvidas: nDuv, avisos: nAv, envios: nEnv, esperandoOk: nOk };
+    estado.n3aPorTi = { duvidas: nDuv, avisos: nAv, envios: nEnv, entregaveis: nEnt, esperandoOk: nOk };
     emitir('contador');
   }
 }
@@ -1630,14 +1911,15 @@ function contadores(v) {
   const somar = (id, x) => {
     const a = v.abas.get(id);
     if (!a) return;
-    if (id === 'envios') a.cont.textContent = String(x);
+    if (id === 'envios' || id === 'entregaveis') a.cont.textContent = String(x);
     else a.cont.textContent = String((Number(a.cont.textContent) || 0) + x);
   };
   somar('permissoes', n.nPerm);
   somar('duvidas', n.nDuv);
   somar('avisos', n.nAv);
   somar('envios', n.nEnv);
-  somar('tudo', n.nDuv + n.nEnv + n.nOk + contarPrecisaAcao(estado.orqEstado));
+  somar('entregaveis', n.nEnt);
+  somar('tudo', n.nDuv + n.nEnv + n.nEnt + n.nOk + contarPrecisaAcao(estado.orqEstado));
   publicarContagens(v, n);
 }
 
@@ -2067,15 +2349,29 @@ function cartaoDuvida(v, d) {
   const escolherOpcao = (id, rotulo) => {
     if (!souPessoa()) return mostrar(erro, 'Só uma pessoa responde dúvidas (S-24).');
     if (desfazerAtivo) return;
+    const planoSubida = resolverPlanoOpcaoDuvida(d, rotulo);
     travarOpcoes(true);
     v.n3a.desfazeres ||= new Set();
     desfazerAtivo = criarContagemDesfazer({
-      rotulo,
+      rotulo: planoSubida ? `${rotulo} (executar agora)` : rotulo,
       duracaoMs: v.n3aDesfazerMs ?? DESFAZER_MS,
       cont: slotDesfazer,
-      aoConfirmar: () => {
+      aoConfirmar: async () => {
         if (desfazerAtivo) v.n3a.desfazeres.delete(desfazerAtivo.cancelar);
         desfazerAtivo = null;
+        if (planoSubida) {
+          const res = await executarPlanoOpcaoDuvida(d, planoSubida, rotulo, { preferirV1: true });
+          if (res.ok && res.duvidaRespondida) {
+            rascunhosDuvida.delete(rascunhoChave);
+            avisar(`${res.sucessos.length} ação(ões) executada(s) e dúvida respondida.`);
+            v.render();
+          } else {
+            travarOpcoes(false);
+            mostrar(erro, res.falhas[0] || 'Alguma ação falhou; confira os detalhes.');
+            v.render();
+          }
+          return;
+        }
         responder({ opcoes: [id] }).finally(() => {
           if (!d.respondida) travarOpcoes(false);
         });
@@ -2092,8 +2388,15 @@ function cartaoDuvida(v, d) {
   opsEl = souPessoa() && ops.length ? h('div.perm-opcoes', ops.map((o) => {
     const id = typeof o === 'string' ? o : o.id;
     const rotulo = typeof o === 'string' ? o : txt(o.rotulo, o.id);
-    const b = botao('', { classe: 'pequeno', 'data-opcao': id }, () => escolherOpcao(id, rotulo));
+    const planoSubida = resolverPlanoOpcaoDuvida(d, rotulo);
+    const b = botao('', {
+      classe: planoSubida ? 'primario pequeno' : 'pequeno',
+      'data-opcao': id,
+      'data-executa-acao': planoSubida ? '1' : undefined,
+      title: planoSubida ? `Executa agora (${planoSubida.itens.length} item(ns)) e responde a dúvida` : undefined,
+    }, () => escolherOpcao(id, rotulo));
     revelarEm(b, rotulo);
+    if (planoSubida) b.append(' ', h('span.n3a-op-exec-tag', '· executa agora'));
     return b;
   })) : null;
   const enviarLivre = () => {

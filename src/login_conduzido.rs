@@ -714,6 +714,27 @@ async fn subir_agente_conferencia(
     })
 }
 
+/// Prazo total padrão de `conferir_por_sessao_acp` (`initialize` + `session/new`).
+/// Alinhado a `sessao.abrir` (`prazo_abrir_s = 60 s`) para comportar agentes Node/ACP pesados
+/// sob carga no nó (ex.: `dsh --profile acp` levando 10–25 s em `initialize`) sem estourar
+/// prematuramente em `20 s` e devolver `autenticado: null` (`no.conferencia_indeterminada`).
+pub const PRAZO_CONFERIR_ACP_PADRAO_S: u64 = 55;
+pub const PRAZO_CONFERIR_ACP_MIN_S: u64 = 1;
+pub const PRAZO_CONFERIR_ACP_MAX_S: u64 = 55;
+const PRAZO_CONFERIR_INICIALIZAR_MAX: Duration = Duration::from_secs(40);
+const PRAZO_CONFERIR_NOVA_SESSAO_MAX: Duration = Duration::from_secs(25);
+
+fn prazos_conferencia_acp(prazo_total: Duration) -> (Duration, Duration) {
+    let total = prazo_total.max(Duration::from_millis(200));
+    let init = total
+        .saturating_mul(4)
+        .checked_div(5)
+        .unwrap_or(total)
+        .min(PRAZO_CONFERIR_INICIALIZAR_MAX)
+        .max(Duration::from_millis(100));
+    (init, total)
+}
+
 /// Fonte (b) de `perfil.conferir`: sobe o agente ACP em pasta vazia temporária,
 /// executa `initialize` + `session/new` sem enviar pedido, e encerra.
 async fn conferir_por_sessao_acp(
@@ -722,6 +743,7 @@ async fn conferir_por_sessao_acp(
     pasta_config: &Path,
     chave: Option<&ChaveApiObtida>,
     tipo_espera_login_em_sessao: bool,
+    prazo_total: Duration,
 ) -> Result<ResultadoConferencia, Erro> {
     let PartidaConferencia {
         mut filho,
@@ -738,33 +760,46 @@ async fn conferir_por_sessao_acp(
         processo::limpar_pastas_da_sessao(&pasta_sessao);
         processo::limpar_pastas_da_sessao(&pasta_tmp);
     };
+    let (prazo_init, total_efetivo) = prazos_conferencia_acp(prazo_total);
+    let fim = tokio::time::Instant::now() + total_efetivo;
     if entrada.usa_adaptador_interno() {
         let (con, _rx) = motor_provedor_interno::transporte::ConexaoInterna::nova(stdin, stdout);
-        let anuncio = match tokio::time::timeout(
-            Duration::from_secs(20),
-            con.inicializar("motor", crate::VERSAO_MOTOR),
-        )
-        .await
-        {
-            Ok(Ok(a)) => a,
-            _ => {
-                drop(con);
-                limpar(pid);
-                let _ = filho.wait().await;
-                return Ok(ResultadoConferencia {
-                    autenticado: None,
-                    motivo: Some("initialize_falhou".into()),
-                    ..Default::default()
-                });
-            }
-        };
+        let anuncio =
+            match tokio::time::timeout(prazo_init, con.inicializar("motor", crate::VERSAO_MOTOR))
+                .await
+            {
+                Ok(Ok(a)) => a,
+                Ok(Err(_)) => {
+                    drop(con);
+                    limpar(pid);
+                    let _ = filho.wait().await;
+                    return Ok(ResultadoConferencia {
+                        autenticado: None,
+                        motivo: Some("initialize_falhou".into()),
+                        ..Default::default()
+                    });
+                }
+                Err(_) => {
+                    drop(con);
+                    limpar(pid);
+                    let _ = filho.wait().await;
+                    return Ok(ResultadoConferencia {
+                        autenticado: None,
+                        motivo: Some("initialize_prazo_esgotado".into()),
+                        ..Default::default()
+                    });
+                }
+            };
         let versao = versao_de_resultado(entrada, &anuncio.resultado, &anuncio.agente);
         let mut res = ResultadoConferencia {
             versao_agente: (!versao.is_empty()).then_some(versao),
             ..Default::default()
         };
+        let prazo_sessao = fim
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(PRAZO_CONFERIR_NOVA_SESSAO_MAX);
         match tokio::time::timeout(
-            Duration::from_secs(20),
+            prazo_sessao,
             con.nova_sessao(&pasta_tmp.display().to_string(), &[], &json!({}), None),
         )
         .await
@@ -792,8 +827,13 @@ async fn conferir_por_sessao_acp(
                 res.autenticado = Some(false);
                 res.falta_login = Some(true);
             }
-            _ => {
+            Ok(Err(_)) => {
                 res.autenticado = None;
+                res.motivo = Some("sessao_falhou".into());
+            }
+            Err(_) => {
+                res.autenticado = None;
+                res.motivo = Some("sessao_prazo_esgotado".into());
             }
         }
         drop(con);
@@ -802,31 +842,41 @@ async fn conferir_por_sessao_acp(
         return Ok(res);
     }
     let (con, _rx) = Conexao::nova(stdin, stdout);
-    let anuncio = match tokio::time::timeout(
-        Duration::from_secs(20),
-        con.inicializar("motor", crate::VERSAO_MOTOR),
-    )
-    .await
-    {
-        Ok(Ok(a)) => a,
-        _ => {
-            drop(con);
-            limpar(pid);
-            let _ = filho.wait().await;
-            return Ok(ResultadoConferencia {
-                autenticado: None,
-                motivo: Some("initialize_falhou".into()),
-                ..Default::default()
-            });
-        }
-    };
+    let anuncio =
+        match tokio::time::timeout(prazo_init, con.inicializar("motor", crate::VERSAO_MOTOR)).await
+        {
+            Ok(Ok(a)) => a,
+            Ok(Err(_)) => {
+                drop(con);
+                limpar(pid);
+                let _ = filho.wait().await;
+                return Ok(ResultadoConferencia {
+                    autenticado: None,
+                    motivo: Some("initialize_falhou".into()),
+                    ..Default::default()
+                });
+            }
+            Err(_) => {
+                drop(con);
+                limpar(pid);
+                let _ = filho.wait().await;
+                return Ok(ResultadoConferencia {
+                    autenticado: None,
+                    motivo: Some("initialize_prazo_esgotado".into()),
+                    ..Default::default()
+                });
+            }
+        };
     let versao = entrada.versao_de(&anuncio);
     let mut res = ResultadoConferencia {
         versao_agente: (!versao.is_empty()).then_some(versao),
         ..Default::default()
     };
+    let prazo_sessao = fim
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(PRAZO_CONFERIR_NOVA_SESSAO_MAX);
     match tokio::time::timeout(
-        Duration::from_secs(20),
+        prazo_sessao,
         con.nova_sessao(&pasta_tmp.display().to_string(), &[], &json!({}), None),
     )
     .await
@@ -854,8 +904,13 @@ async fn conferir_por_sessao_acp(
             res.autenticado = Some(false);
             res.falta_login = Some(true);
         }
-        _ => {
+        Ok(Err(_)) => {
             res.autenticado = None;
+            res.motivo = Some("sessao_falhou".into());
+        }
+        Err(_) => {
+            res.autenticado = None;
+            res.motivo = Some("sessao_prazo_esgotado".into());
         }
     }
     drop(con);
@@ -870,6 +925,19 @@ async fn conferir_por_sessao_acp(
 pub async fn executar_prova_isolamento(
     m: &Motor,
     entrada: &Entrada,
+) -> Result<(Option<bool>, &'static str), Erro> {
+    executar_prova_isolamento_com_prazo(
+        m,
+        entrada,
+        Duration::from_secs(PRAZO_CONFERIR_ACP_PADRAO_S),
+    )
+    .await
+}
+
+async fn executar_prova_isolamento_com_prazo(
+    m: &Motor,
+    entrada: &Entrada,
+    prazo_acp: Duration,
 ) -> Result<(Option<bool>, &'static str), Erro> {
     let raiz = m
         .pastas
@@ -898,6 +966,7 @@ pub async fn executar_prova_isolamento(
             &cfg,
             None,
             entrada.credenciais.sessao_exige_login,
+            prazo_acp,
         )
         .await
     };
@@ -1925,6 +1994,27 @@ pub async fn conferir_perfil_completo(
     ler_opcoes: bool,
     prova_isolamento: bool,
 ) -> Result<ResultadoConferencia, Erro> {
+    conferir_perfil_completo_com_prazo(
+        m,
+        nome_perfil,
+        perfil,
+        entrada,
+        ler_opcoes,
+        prova_isolamento,
+        Duration::from_secs(PRAZO_CONFERIR_ACP_PADRAO_S),
+    )
+    .await
+}
+
+async fn conferir_perfil_completo_com_prazo(
+    m: &Motor,
+    nome_perfil: &str,
+    perfil: &Perfil,
+    entrada: &Entrada,
+    ler_opcoes: bool,
+    prova_isolamento: bool,
+    prazo_acp: Duration,
+) -> Result<ResultadoConferencia, Erro> {
     let pasta_cfg = m.segredos.pasta_config_do_perfil(nome_perfil);
     let mut res = if perfil.tipo == TipoCredencial::LoginNoAgente
         && let Some(cmd_est) = &entrada.credenciais.estado
@@ -1956,7 +2046,7 @@ pub async fn conferir_perfil_completo(
         };
         let exige =
             perfil.tipo != TipoCredencial::LoginNoAgente || entrada.credenciais.sessao_exige_login;
-        conferir_por_sessao_acp(m, entrada, &pasta_cfg, chave.as_ref(), exige).await?
+        conferir_por_sessao_acp(m, entrada, &pasta_cfg, chave.as_ref(), exige, prazo_acp).await?
     };
 
     // C12-17.3: conferência de rotina (`confirmar_desbloqueio = false`) nunca envia geração
@@ -1988,7 +2078,7 @@ pub async fn conferir_perfil_completo(
             None
         };
         if let Ok(extra) =
-            conferir_por_sessao_acp(m, entrada, &pasta_cfg, chave.as_ref(), false).await
+            conferir_por_sessao_acp(m, entrada, &pasta_cfg, chave.as_ref(), false, prazo_acp).await
         {
             res.opcoes = extra.opcoes;
             if res.versao_agente.is_none() {
@@ -2043,7 +2133,7 @@ pub async fn conferir_perfil_completo(
     m.emitir(vec![EventoNovo::novo("conta.estado", None, None, ev_dados)]);
 
     if prova_isolamento && res.autenticado == Some(true) {
-        let (_, iso) = executar_prova_isolamento(m, entrada).await?;
+        let (_, iso) = executar_prova_isolamento_com_prazo(m, entrada, prazo_acp).await?;
         res.isolamento = Some(iso);
     }
 
@@ -2156,10 +2246,19 @@ pub async fn comando_conferir(m: Arc<Motor>, d: &Value) -> Resultado {
                 return Ok(json!({ "autenticado": Value::Null }));
             }
 
+            let prazo_acp = Duration::from_secs(
+                d.get("prazo_s")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(PRAZO_CONFERIR_ACP_PADRAO_S)
+                    .clamp(PRAZO_CONFERIR_ACP_MIN_S, PRAZO_CONFERIR_ACP_MAX_S),
+            );
             let mut res = if confirmar_desbloqueio {
                 executar_sonda_confirmar_desbloqueio(&m, nome, entrada).await?
             } else {
-                conferir_perfil_completo(&m, nome, &p, entrada, ler_opcoes, prova_iso).await?
+                conferir_perfil_completo_com_prazo(
+                    &m, nome, &p, entrada, ler_opcoes, prova_iso, prazo_acp,
+                )
+                .await?
             };
             if ler_url_verif
                 && res.url_verificacao_volatil.is_none()
@@ -2210,6 +2309,9 @@ pub async fn comando_conferir(m: Arc<Motor>, d: &Value) -> Resultado {
             if let Some(va) = res.versao_agente {
                 out["versao_agente"] = json!(va);
             }
+            if let Some(mot) = res.motivo {
+                out["motivo"] = json!(mot);
+            }
             Ok(out)
         }
         (None, Some(agente)) if prova_iso => {
@@ -2222,7 +2324,13 @@ pub async fn comando_conferir(m: Arc<Motor>, d: &Value) -> Resultado {
                     "Agente fora da tabela de agentes.",
                 ));
             };
-            let (auth, iso) = executar_prova_isolamento(&m, entrada).await?;
+            let prazo_acp = Duration::from_secs(
+                d.get("prazo_s")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(PRAZO_CONFERIR_ACP_PADRAO_S)
+                    .clamp(PRAZO_CONFERIR_ACP_MIN_S, PRAZO_CONFERIR_ACP_MAX_S),
+            );
+            let (auth, iso) = executar_prova_isolamento_com_prazo(&m, entrada, prazo_acp).await?;
             Ok(json!({
                 "autenticado": auth,
                 "isolamento": iso,
@@ -3668,5 +3776,25 @@ mod testes {
             Some("Leo.Claude@Exemplo.com")
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prazos_conferencia_acp_respeita_teto_e_sobra_para_sessao() {
+        let (init_padrao, total_padrao) =
+            prazos_conferencia_acp(Duration::from_secs(PRAZO_CONFERIR_ACP_PADRAO_S));
+        assert_eq!(total_padrao, Duration::from_secs(55));
+        assert_eq!(init_padrao, Duration::from_secs(40));
+        assert!(
+            total_padrao - init_padrao >= Duration::from_secs(15),
+            "precisa sobrar folga suficiente para session/new"
+        );
+
+        let (init_25, total_25) = prazos_conferencia_acp(Duration::from_secs(25));
+        assert_eq!(total_25, Duration::from_secs(25));
+        assert_eq!(init_25, Duration::from_secs(20));
+
+        let (init_curto, total_curto) = prazos_conferencia_acp(Duration::from_secs(1));
+        assert_eq!(total_curto, Duration::from_secs(1));
+        assert_eq!(init_curto, Duration::from_millis(800));
     }
 }

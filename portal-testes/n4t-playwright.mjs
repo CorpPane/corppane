@@ -594,8 +594,8 @@ async function principal() {
     v.ok(!mundo.chaves.some((x) => x.id === 'ch_4Kd8time0001'), 'mundo apagou pela prova de escopo time (Nível 3, alvo { chave_id })');
     await page.locator('[data-acao="testar-cofre"]').first().click();
     await esperar(300);
-    const pt = ultimo(obs, /\/api\/v1\/conexoes\/cofres\/[^/]+\/testar$/, 'POST');
-    v.ok(!!pt, 'POST /conexoes/cofres/{id}/testar executado');
+    const ptCofre = ultimo(obs, /\/api\/v1\/conexoes\/cofres\/[^/]+\/testar$/, 'POST');
+    v.ok(!!ptCofre, 'POST /conexoes/cofres/{id}/testar executado');
     await page.locator('[data-acao="conectar-cofre"]').click();
     const dc = page.locator('dialog[open]').last();
     await dc.locator('input[aria-label="Nome do cofre"]').fill('  Projetos  ');
@@ -754,15 +754,13 @@ async function principal() {
     v.ok(!!ultimo(obs, /logins\/lg_\d+\/codigo$/, 'POST'), 'código enviado');
   });
 
-  await rel.passo('TW-38.4', 'Config › Agentes: chave de API exige aviso de cobrança; pedidos do time → Assumir (N3); contingência', async (v) => {
+  await rel.passo('TW-38.4', 'Config › Agentes: chave de API conecta direto sem checkbox de cobrança; pedidos do time → Assumir (N3); sem bloco de contingência', async (v) => {
     await page.locator('[data-acao="adicionar-conta"]').click();
     const dlg = page.locator('dialog[open]').last();
     await dlg.locator('[data-seg="tipo-conta"] [data-valor="chave_api"]').click();
     await dlg.locator('input[aria-label="Apelido"]').fill('API');
     await dlg.locator('input[type="password"]').fill('sk-n4t-chave-0000');
-    await dlg.locator('[data-acao="dialogo-ok"]').click();
-    v.ok(/cobrança/i.test(await dlg.locator('[role="alert"]').innerText()), 'recusa sem ciência da cobrança');
-    await dlg.locator('input[aria-label="Estou ciente da cobrança por uso"]').check();
+    v.ok(await dlg.locator('input[aria-label="Estou ciente da cobrança por uso"]').count() === 0, 'sem checkbox de cobrança por uso');
     await dlg.locator('[data-acao="dialogo-ok"]').click();
     await confirmarDesafio(page);
     await esperar(400);
@@ -772,14 +770,8 @@ async function principal() {
     await confirmarDesafio(page);
     await esperar(400);
     v.ok(!!ultimo(obs, /logins\/lg_pedido1\/assumir$/, 'POST'), 'Assumir chamado com Nível 3');
-    await page.locator('[data-switch="esperar_no_limite"]').click();
-    await page.locator('[data-seg="fila-estrategia"] [data-valor="renova_primeiro"]').click();
-    v.ok(/semanal/i.test(await page.locator('[data-fila-estrategia-desc]').innerText()), 'descrição de renova_primeiro');
-    await page.locator('[data-fila="ct_time1"] [data-acao="fila-subir"]').click();
-    await page.locator('[data-acao="salvar-fila"]').click();
-    await esperar(400);
-    const f = ultimo(obs, /agentes\/fila$/, 'PUT');
-    v.ok(f && f.corpo.esperar_no_limite === true && f.corpo.estrategia === 'renova_primeiro' && f.corpo.itens[0].conta_id === 'ct_time1' && typeof f.corpo.itens[0].entra === 'boolean', 'fila com esperar_no_limite, estrategia renova_primeiro, ordem e entra');
+    v.ok(await page.locator('section[aria-label="Ordem de contingência no limite"]').count() === 0, 'bloco Ordem de contingência no limite removido');
+    v.ok(await page.locator('[data-acao="salvar-fila"]').count() === 0, 'botão Salvar ordem removido');
     // Consumo do N3-B montado no ponto da Config (aba Tokens, sem repetir os limites dos cartões).
     const cons = page.locator('section[data-consumo="n3b"]');
     await cons.waitFor();
@@ -788,18 +780,6 @@ async function principal() {
     await cons.locator('[role="radiogroup"][aria-label="Agrupar"] [data-valor="modelo"]').click();
     await cons.locator('tr[data-chave="claude-opus-5-5"]').waitFor();
     v.ok(await cons.locator('[data-grupo]').count() === 0, 'consumo N3-B na aba Tokens, sem repetir os limites');
-  });
-
-  await rel.passo('TW-38.fila', 'Config › Agentes: seletor de estratégia da fila (renova_primeiro) salva e persiste', async (v) => {
-    await ir(page, '/config/agentes', '[data-seg="fila-estrategia"]');
-    await page.locator('[data-seg="fila-estrategia"] [data-valor="renova_primeiro"]').click();
-    v.ok(/semanal/i.test(await page.locator('[data-fila-estrategia-desc]').innerText()), 'descrição de renova_primeiro');
-    await page.locator('[data-acao="salvar-fila"]').click();
-    await esperar(400);
-    const f = ultimo(obs, /agentes\/fila$/, 'PUT');
-    v.ok(f && f.corpo.estrategia === 'renova_primeiro', 'PUT /config/agentes/fila envia estrategia=renova_primeiro');
-    await ir(page, '/config/agentes', '[data-seg="fila-estrategia"]');
-    v.ok((await page.locator('[data-seg="fila-estrategia"] [data-valor="renova_primeiro"]').getAttribute('aria-checked')) === 'true', 'renova_primeiro persiste após recarregar');
   });
 
   await rel.passo('TW-38.5', 'Config › Pessoas, Avisos (QR em canvas), Roteador (pergunta_sempre + S-24) e Ditado', async (v) => {

@@ -352,7 +352,7 @@ width: 100%;min-height: 34px;padding: 0 9px;
 display: flex;align-items: center;gap: 8px;
 border: 1px solid transparent;border-radius: var(--raio-1);
 background: transparent;color: var(--texto-2);
-font-size: var(--t-corpo);font-weight: 550;text-align: left;
+font-size: var(--t-corpo);font-weight: 550;text-align: left;text-decoration: none;
 }
 .rail-item:hover{background: var(--realce);color: var(--texto);}
 .rail-item.ativa{
@@ -540,7 +540,7 @@ background: var(--painel);border-top: 1px solid var(--linha);
 .mob-nav-bt{
 position: relative;display: flex;flex-direction: column;align-items: center;justify-content: center;gap: 2px;
 min-height: 44px;min-width: 44px;border: 0;background: transparent;
-color: var(--texto-2);font-size: var(--t-apoio);font-weight: 600;padding: 4px 2px;
+color: var(--texto-2);font-size: var(--t-apoio);font-weight: 600;padding: 4px 2px;text-decoration: none;
 }
 .mob-nav-bt svg{width: 19px;height: 19px;}
 .mob-nav-bt.ativa{color: var(--texto);}
@@ -878,7 +878,7 @@ transition: background-color var(--dur) var(--desliza), opacity var(--dur) var(-
 .sub-aba {
 display: inline-flex; align-items: center; gap: 6px; min-height: var(--alt-p); padding: 0 11px;
 border-radius: 999px; border: 1px solid var(--linha-botao); background: var(--painel);
-color: var(--texto-2); font-size: var(--t-apoio); font-weight: 600; white-space: nowrap;
+color: var(--texto-2); font-size: var(--t-apoio); font-weight: 600; white-space: nowrap; text-decoration: none;
 transition: background-color var(--dur) var(--desliza), border-color var(--dur) var(--desliza), color var(--dur) var(--desliza);
 }
 .sub-aba:hover { background: var(--realce); color: var(--texto); }

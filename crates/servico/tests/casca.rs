@@ -2979,7 +2979,7 @@ async fn base2_ordem_202_ao_vivo_e_no_revogado() {
 const PORTAL_N1B: &[(&str, &str)] = &[
     (
         "ativos/app.css",
-        "9e0322d5f189d98a502031dd44299dc2d01478c542e64f6b78db91a7a7223e6a",
+        "054375b4ec794b99b093716183467b455823e936649e03bad1ad8182f389c32c",
     ),
     (
         "ativos/css/lazy/apps-palco.css",
@@ -3003,7 +3003,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/codigo.css",
-        "b5bf250a12f3d7d51ac062e81990ea5a9e5ea4c8651246eb4b3931ada415976f",
+        "5f8b935154051974600b42a30d9ee0df2d18317dd6839570850597d93844e5ce",
     ),
     (
         "ativos/css/lazy/colab.css",
@@ -3011,7 +3011,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/config.css",
-        "0651da09de0f370f04be79a14ef6dc2bcbaf888bea981fc6413fa5f9dff75447",
+        "407c3b644215a3a881731cdce0beeafaec9dbb558f495ee93c089cf4c68134ba",
     ),
     (
         "ativos/css/lazy/conversa-simples.css",
@@ -3034,12 +3034,20 @@ const PORTAL_N1B: &[(&str, &str)] = &[
         "7560f7b6c176ebdf60f4f795c49c87d982e4bec3180b5764dc33982f88904c92",
     ),
     (
+        "ativos/css/lazy/mesa-chefe.css",
+        "9aab5daac2400d4a868ae49d7488ccf8aaeaba5ef9fab8d37e515fc614adc0c7",
+    ),
+    (
+        "ativos/css/lazy/n3a-celular.css",
+        "6e157d29a0af3f29959316cd43741f24ef280dde62c18ee03ac4c7ce8b0b4689",
+    ),
+    (
         "ativos/css/lazy/n3a-conversa-folha.css",
         "a0b3a6b89a171557bbfef948a1fbe576e7d66d413111578762f89d2cd1d0e350",
     ),
     (
         "ativos/css/lazy/n3a-lembrete.css",
-        "b2bcbbeaef9af2ad244289ca7ee717df42954d231ed7120bf7f2725267d91d4f",
+        "99c2cecc4d778154e71ab814a0ce1e33d7c34e5c8304433b550543d9ba1fbe71",
     ),
     (
         "ativos/css/lazy/n3a-mascara-segredo.css",
@@ -3055,7 +3063,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3a.css",
-        "37b95807a5350435824a694908c85c47254fb5eda1d8bcbe22e5c155507c3805",
+        "a9381d6414b2c5b4ea5006e395d74998a52ae7fa673fc19689848dcc9a147101",
     ),
     (
         "ativos/css/lazy/n3b-agenda.css",
@@ -3079,7 +3087,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3b-equipe.css",
-        "b438a563f59075ce9409d3221b66a276398a4279c41e2c55fab21b47b46eb337",
+        "c54c35eaeaa4a0fae2079fcdb6c0a746d2c3e196f6c8ae4f442ae1f0d0de87e2",
     ),
     (
         "ativos/css/lazy/n3b-maquinas.css",
@@ -3099,7 +3107,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n4t.css",
-        "e49ba78748a089dd4c3ca1422707f3781ebbf09d3c570df995689b7a5978baea",
+        "b1c2f2b579c446b7961131bd384dff4d39bcf9a880516ac181903f05df933aae",
     ),
     (
         "ativos/css/lazy/navegador.css",
@@ -3191,11 +3199,11 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/abas.js",
-        "2d8b266fa778cbcef7f8fb044f89d665d9044560170d7e7fa5fce2d75af89a10",
+        "a92639f12c69adfa00f34c48bef4dc7a9e9624e2d94d41d70fa79c2a92769d71",
     ),
     (
         "ativos/js/api.js",
-        "b734d296966ab88f2a538fd1d7195619bd9d77abd21bf3a2d2d0cb37f9a45d43",
+        "864d228b5de908bb95c2feb93b1c19c6f1043e4b2d69037c18f6d8e29ca5d592",
     ),
     (
         "ativos/js/avatar.js",
@@ -3231,7 +3239,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/apps-ext.js",
-        "34b8d6fa85364be896f7db0ea9c1c6a894d2ec1fecfcfe9d75bdcfe648040aaa",
+        "0bbd3c11d65ec1f9c5fde85d34644b4d7c3b73289e7efd6a7cd0e12dbb6aa2ae",
     ),
     (
         "ativos/js/lazy/apps-palco.js",
@@ -3251,7 +3259,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/auto-erro.js",
-        "2d581ef55df77e93f22d14c3caa3024d32076eb56e47020b010f4339e64f4e2a",
+        "58ae4f14c354d232e84cdae8997d11e2686cd5994e205f9acb6871d5f955c8c6",
     ),
     (
         "ativos/js/lazy/browser-cartao.js",
@@ -3259,7 +3267,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/busca.js",
-        "5361fe75ba8c5f2ba9312cb9d50dc80ca95916032be4da395ad2427480032db0",
+        "4e0064485dfcfe2fa01d5b2a4ba722d0f524bfa7d78d2b8b4eb21a0dcd9ad8e1",
     ),
     (
         "ativos/js/lazy/caixa-orq.js",
@@ -3275,11 +3283,11 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/conexoes.js",
-        "0eb2bac6022587bd78815e4885724aba096bf2b96d2dd326d50fa9cd946e5dbd",
+        "60cbfd58fe44a7cef517c19e677cfb45752601280eb7de0623d28354d7d76830",
     ),
     (
         "ativos/js/lazy/config.js",
-        "d082b698a3bd80c2acea9dcdd4a0c6691a574c797f81c06ec4c67670f17d6435",
+        "e92ce72d55e2cdf66dec68d9448058a19abbad85cc89a2a902f201f6999adfda",
     ),
     (
         "ativos/js/lazy/conversa-simples.js",
@@ -3318,6 +3326,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
         "5568bd1970976688df52fe7a289d23042a5cef4e9a307697395e5466273d8d2a",
     ),
     (
+        "ativos/js/lazy/lugar-na-tela.js",
+        "8c73d1f9e6830e9c0b8d0ddf12497f6b51a4a6347cb7dfe1242aebacb3e8ad41",
+    ),
+    (
         "ativos/js/lazy/markdown-doc.js",
         "f80cc4d70676dd5d65290d3cc2de15f7daf203661cff6a3f0b095cd3a88fc025",
     ),
@@ -3327,7 +3339,15 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/menuContexto.js",
-        "5f0d619898c671df81cad55ee7c0bcc1acd3f3eae4ed54ec58b8012f3adeddcc",
+        "04d0c1912b664320038ca8a460de0ee7b3e759f78d49cc5ef4fb3be05d87fd53",
+    ),
+    (
+        "ativos/js/lazy/mesa-chefe-motor.js",
+        "bdea62d61820cf1da3c7bfc295ad55bf6a1be784179e274bb1b2200cc9a95a57",
+    ),
+    (
+        "ativos/js/lazy/mesa-chefe.js",
+        "ae129b68a3fba4a8f4ef0f7148b24628941a14354084196d1c1ba1752549968c",
     ),
     (
         "ativos/js/lazy/muse-sugestao.js",
@@ -3335,11 +3355,15 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-caixa.js",
-        "e87eec2e625e3479797ff61dcd6f7ab643185b26c61f14633f53a4b0e0214f2d",
+        "d1fefe83860df7b30a67bf5e9c8930844b9846dbd3f00bf8490f16e2f890d84c",
+    ),
+    (
+        "ativos/js/lazy/n3a-celular.js",
+        "f89fa03372f9f8b8e4656a5a64da9efa4ae7295e9e08469b4855a037bd365a54",
     ),
     (
         "ativos/js/lazy/n3a-compositor.js",
-        "3a33912fdecc51a90b6cd5e070a0397c78f0e63262f4d396777b7fd281dcb621",
+        "034bfe74ea0838c01f63b23a19a0d4b46060fcfd60d6e9b3c337b0e66a26c969",
     ),
     (
         "ativos/js/lazy/n3a-conversa-folha.js",
@@ -3347,7 +3371,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-conversa.js",
-        "d9c7461ce2bbce62b4764ea7b00d85cc7fc919c45ceb8085a4e18b08f1b7f1f5",
+        "4390cb941defaa22f5547557056b21191d6a210142bcf2e948d050f3fbb11459",
     ),
     (
         "ativos/js/lazy/n3a-coordenacao.js",
@@ -3358,8 +3382,12 @@ const PORTAL_N1B: &[(&str, &str)] = &[
         "4712884e25a99f780f3b2aaf23e3edef3e380d6b894bb54cf66bcab99e5a04ab",
     ),
     (
+        "ativos/js/lazy/n3a-duvida-acoes.js",
+        "dd98d2ea4d34b0d7867ce086fd50393914f6b740d785a154ceb302372bac1269",
+    ),
+    (
         "ativos/js/lazy/n3a-duvida-conversa.js",
-        "8dae11c546fed7d6c90256d02ae7cf86dde31752e48b0d442232e0fc3a691795",
+        "6ea6ddb5122a2971818d36de8dcdc431813ae55e7825bdd5e54510b0d6215696",
     ),
     (
         "ativos/js/lazy/n3a-duvida-permissoes.js",
@@ -3383,7 +3411,11 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-lembrete.js",
-        "d6e393a7f2371aa633395b9130910ceaced294501084505b9bb04d3db7767bd9",
+        "3bf2aabb7cb4018580a65886cdfbb6682e6caab98d82376b3ca394f35f13459c",
+    ),
+    (
+        "ativos/js/lazy/n3a-markdown-chat.js",
+        "980b823e96d82eb3cf05f8c1eea43405abb4eda5fffb26fb1e395350bd0b51f4",
     ),
     (
         "ativos/js/lazy/n3a-mascara-segredo.js",
@@ -3399,15 +3431,19 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "c0ddc4ffab047566c621911ea328bf9c943ad5db5ecb4f2f2854fa23b1afde77",
+        "e9ff8596cf842a0a2081ad7b4cdfb45c19e9bc8f17e13b78930963f14a6322c8",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
-        "59a8b024a1a94377fdc1322852ca3a20647b62ca17c9afcb9bcf5e3d468b81b1",
+        "e38c5b265a1d01afec21a9d8b1764b2dae6daf90af288b0ec50100791b607851",
     ),
     (
         "ativos/js/lazy/n3a-sw.js",
         "bb2b3d268266cf0ae3dda58709b06f620984b608e215524f5e23c7f3a9978524",
+    ),
+    (
+        "ativos/js/lazy/n3a-tabela-chat.js",
+        "635e25a7ee03777b423c399f5f33c6c802940dd103452b9132f049dc17344365",
     ),
     (
         "ativos/js/lazy/n3a-texto-chat.js",
@@ -3415,7 +3451,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-topo-conversa.js",
-        "765539a8f8bac570172f3094fbd2025b5c0c6548f14a24026e4429be2a680a31",
+        "f940299b410e83cce2d925279c80c5b89d3dc07681e4759ca7a60f057b9602ba",
     ),
     (
         "ativos/js/lazy/n3b-agenda.js",
@@ -3447,7 +3483,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3b-equipe-mais.js",
-        "83a24ff994f25a6b7b02ea74f29883772322a0bb45096adf3e1b92005ff40318",
+        "5ac1f16cb449a6b5647c0bec4fe42377ef49c6fd00ddced36ceeb9dbd1dd7007",
     ),
     (
         "ativos/js/lazy/n3b-maquinas.js",
@@ -3459,7 +3495,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-apps.js",
-        "13452f17fc3d8cba99ea1dc55bf9fc2a74f1126f0b9183395157c4f234b6d689",
+        "1123ae756553a6b977db7bad1011bddf9e83e6591caa401408db7cca529381db",
     ),
     (
         "ativos/js/lazy/n4t-borda.js",
@@ -3471,11 +3507,11 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-comum.js",
-        "9d4fddccd8a86c8324a061425b0c96f6833751e9252e9f123f7cb09529d65f81",
+        "4003178eec4fd5aef2e018d0d29d13ac74e02cb9c57acc2fee4b09f5e7664e46",
     ),
     (
         "ativos/js/lazy/n4t-conexoes.js",
-        "73438b6825a95d40b68464e43d58a57d6192febd16afc45b15f488d518b233d7",
+        "bf7143a6117cf2d9d8bf36b0b11e9e3cd3de702bf56221255fb3fe3ddac9a9ee",
     ),
     (
         "ativos/js/lazy/n4t-config-a.js",
@@ -3483,11 +3519,11 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-config-agentes.js",
-        "9eab6213c2e1d4639ae08092d45515eef9dfdd3ee536a5b1130e0d780a0d20a9",
+        "69a14e20fd50601a53e400815d71b65499f43667683f3b0d62e2cf4d2b364ef8",
     ),
     (
         "ativos/js/lazy/n4t-config-b.js",
-        "a90d142eea36aa005f53712763fda1805e6705bf521643be361412307fc56990",
+        "b427d7c2f75b9605629884108197fdf1ae91f64988c908eedf6b2f1a2f17520c",
     ),
     (
         "ativos/js/lazy/n4t-config-voz.js",
@@ -3527,7 +3563,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/nos.js",
-        "b909c9bea085bab8797ee9cdb7a6d2edf4829161c751d96f45058fb92f1fb659",
+        "f83a43148f18b7f03d49a21268b9faf2a91ebbb2abdce08e545ea7f95af3ff6a",
     ),
     (
         "ativos/js/lazy/novaSessao.js",
@@ -3547,11 +3583,11 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/orq-equipe.js",
-        "541104312ba86feae11ecfeedca592b96ea2e9e22e754dd92b9e3dd613098796",
+        "d585562e02b21a7da2cb545a2b8489204cfeb3d01981c0587dd17ca576449631",
     ),
     (
         "ativos/js/lazy/orq-subir.js",
-        "be785d7681ec5534068024c0a316ae864aac21855a63b5b54256a9cadf3c549e",
+        "390c4015ec3a98b6d195f720a6fe047fecf63762be5d746382248f458cbedeb4",
     ),
     (
         "ativos/js/lazy/pedir-ia.js",
@@ -3563,7 +3599,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/realce-codigo.js",
-        "454c35238b70298165530caf972eb6c3e4d04b1f08f566ca4da87dfd1f1c2938",
+        "215fb39ec360ca2311a12703438d74219ab32adfeb23b947f5347ac397a000ec",
     ),
     (
         "ativos/js/lazy/servidores-abas.js",
@@ -3583,7 +3619,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/servidores-painel.js",
-        "06810923764f5dac8c1710b821b8d3f914616a9f25a40f626b736db65633f791",
+        "a09b0bd2fe8c8b37e9b34be9f1bba349a4df69d83c35199897955b01774aab8f",
     ),
     (
         "ativos/js/lazy/servidores-sftp.js",
@@ -3607,7 +3643,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/vistas-lazy.js",
-        "8bfc86aa87393b58071ab42c655763763f7719cb959be8f9d9a1d2eb8b88ca83",
+        "390f830628d25972b2f8b0a81b6b9d92b0ef753743faa991c7083d4c73a740dd",
     ),
     (
         "ativos/js/lazy/visualizador.js",
@@ -3615,7 +3651,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/main.js",
-        "1d97c13a035189a9cf6db8ff4508384bfff3e96cb83a12ee1e34a866c537b8c2",
+        "6b2f44e55befdf0abb18210467ae0aa4b8af0b24121c7de43ab71bb5b6e3ed0f",
     ),
     (
         "ativos/js/multiAgente.js",
@@ -3635,7 +3671,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/sidebar.js",
-        "9d55cb3c5fca22c30e23d77bb3f068ac9cd0be0aa33428e27f7007fd063d1af3",
+        "c965232607f271660f2c0d35f161cf188301ef244ff5e4f745a212a421820c65",
     ),
     (
         "ativos/js/sse.js",
@@ -3651,27 +3687,27 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/vistas.js",
-        "2b5d791159aa9118858377723019834add2d9203b190615f802032c81f667693",
+        "12c6f8b6e36202cde1caa7e4198ee978e22ddbd3a2a627cc091cd72ee8b8a99d",
     ),
     (
         "ativos/pwa/lazy/apple-touch-icon.png",
-        "43b16583caab090a6b808219442fbfb34f276300c4aa79de94f8b6c71ea361b0",
+        "6c32c936baa038498cd544c777af7128ecda28bc0faabd0a0558abff6e1521a8",
     ),
     (
         "ativos/pwa/lazy/icone-192.png",
-        "f3040af492f21cc82842682010f48b860e2e6493417772a7f76d061618e4f1b2",
+        "f9a91a79e973da5b9123dfd341a824589a80147fcf9ca6a552cc0d3de96a0503",
     ),
     (
         "ativos/pwa/lazy/icone-512.png",
-        "07d2136a24a792ca655918e0f87b664568d751d23fedfdd4b7a58f443a91682a",
+        "be2ef8abdcb4702210fdcf4f2d8c6c05928530d339899f10ee8014ec1da3cc11",
     ),
     (
         "ativos/pwa/lazy/icone-maskable-512.png",
-        "a9f9c858cbb7da7579970365d3cf461df23750eda5beedecc3e9b75689590f9b",
+        "46decfd802ec2e778518f7d575e9c6b2b72806257362216590a6d243d9ae3ff9",
     ),
     (
         "index.html",
-        "dbc526504b4f715547e94c9b9dd1c706c9c8402b88eef6394c76853964255bdf",
+        "f4db66981ce80e13b968991bd2c18e4cfb85e7a9feead293b159104a6f440568",
     ),
     (
         "manifest.webmanifest",
