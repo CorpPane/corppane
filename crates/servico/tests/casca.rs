@@ -3211,7 +3211,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/caixa.js",
-        "9e61140dbd3d47920f9e5a36f5b614aa80987ea36ae117d1571e3228651ab235",
+        "7414f93c2f9a5c7012cdc6597eb24117e316ce0dd954f3efedd5510932bca812",
     ),
     (
         "ativos/js/conversa.js",
@@ -3227,7 +3227,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/estado.js",
-        "03cb75c1af10be8269dac5c0d9b43bbbfa355758a75f9bed4a2f96a0cd5d777a",
+        "648cbf0c1251283aa6c0641e4972664b0fe42a68f85b615f9ec189015e5743ac",
     ),
     (
         "ativos/js/ferramenta.js",
@@ -3519,11 +3519,11 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-config-agentes.js",
-        "69a14e20fd50601a53e400815d71b65499f43667683f3b0d62e2cf4d2b364ef8",
+        "d7c9dafb6bb52c1d0ccfa8e75fbae6e6fcc4387ee578df2810bf6dc3778c9c6f",
     ),
     (
         "ativos/js/lazy/n4t-config-b.js",
-        "b427d7c2f75b9605629884108197fdf1ae91f64988c908eedf6b2f1a2f17520c",
+        "2da5096a28205064fffce855e22c945bd11481842891c7b2148636a17c933d65",
     ),
     (
         "ativos/js/lazy/n4t-config-voz.js",
@@ -3567,7 +3567,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/novaSessao.js",
-        "312591ea3a559d9741de73fa03fe2372fa8221f6cf790be022c44ea7bde21c24",
+        "a806260d467f5f13386b289d445a77cf963f243b4522e98f0c526d888096cccf",
     ),
     (
         "ativos/js/lazy/nuvem-arquivos.js",
