@@ -511,7 +511,13 @@ export class PainelAtualizacoes {
       const cmdFeed = 'node scripts/gerar-chaves-minisign-e-feed.mjs gerar-feed --chave ./chaves-release/primaria.key --versao 0.2.0 --sha <sha256> --url <url_artefato> --saida ./feed';
       return [
         cabSecao('Atualizações', 'Atualize direto pelo código-fonte (qualquer servidor Git, x86_64/ARM64) ou por feed assinado.',
-          admin ? botao('Procurar agora', { classe: 'pequeno', icone: 'recarregar', 'data-acao': 'procurar-atualizacao' }, () => this.verificar()) : null),
+          admin ? botao('Procurar agora', {
+            classe: 'pequeno',
+            icone: 'recarregar',
+            'data-acao': 'procurar-atualizacao',
+            disabled: semConfig,
+            title: semConfig ? 'Configure [cadernos.c8_instalacao] em servico.toml para habilitar a verificação pela tela.' : undefined,
+          }, () => this.verificar()) : null),
         semConfig
           ? h('p.alerta', { role: 'note' }, 'Configure o modo código-fonte (qualquer servidor Git, sem depender de GitHub pago) ou um feed Minisign em [cadernos.c8_instalacao] no servico.toml.')
           : null,
@@ -577,6 +583,10 @@ export class PainelAtualizacoes {
   }
 
   async verificar() {
+    if (this.rec.dados && this.rec.dados.verificacao_configurada === false) {
+      avisar('Configure [cadernos.c8_instalacao] em servico.toml (veja as instruções abaixo) para habilitar a verificação pela tela.');
+      return;
+    }
     try {
       const { dados } = await mudar('POST', `${C}/atualizacoes/verificar`, {});
       const ha = !!(dados && dados.ha_atualizacao);

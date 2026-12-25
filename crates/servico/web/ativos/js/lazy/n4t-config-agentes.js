@@ -43,6 +43,53 @@ const DICA_CHAVE_API = {
   opencode: 'Chave da variante selecionada (Gemini começa com AIza…).',
   deepseek: 'Chave da variante selecionada (DeepSeek ou Lyber).',
 };
+const GUIA_INSTALAR_CLI = {
+  claude: {
+    binario: 'claude-agent-acp e claude',
+    comando: 'npm install -g @agentclientprotocol/claude-agent-acp@0.119.2',
+    nota: 'Além do adaptador acima, instale o CLI oficial claude no PATH do serviço motor.',
+  },
+  codex: {
+    binario: 'codex-acp e codex',
+    comando: 'npm install -g @zed-industries/codex-acp @openai/codex',
+  },
+  gemini: {
+    binario: 'gemini',
+    comando: 'npm install -g @google/gemini-cli',
+  },
+  opencode: {
+    binario: 'opencode',
+    comando: '',
+    nota: 'Instale o CLI oficial opencode (versão compatível com dados/agentes.toml) no PATH do serviço motor.',
+  },
+  grok: {
+    binario: 'grok',
+    comando: '',
+    nota: 'Instale o CLI oficial grok no PATH do serviço motor.',
+  },
+  deepseek: {
+    binario: 'dsh',
+    comando: 'npm install -g @deepseek-ai/dsh',
+  },
+  antigravity: {
+    binario: 'antigravity',
+    comando: '',
+    nota: 'Instale o CLI oficial antigravity no PATH do serviço motor.',
+  },
+};
+
+/** Estado conhecido da CLI de `provedor` na máquina `noId` a partir de `ultimo_estado.agentes`. */
+export function estadoCliNoNo(noId, provedor) {
+  const n = lista(estado.nos).find((x) => x && txt(x.no) === txt(noId));
+  const arr = n && n.ultimo_estado && Array.isArray(n.ultimo_estado.agentes) ? n.ultimo_estado.agentes : null;
+  if (!arr || !arr.length) return 'desconhecido';
+  const ag = arr.find((x) => x && (txt(x.agente) === provedor || txt(x.id) === provedor));
+  if (!ag) return 'desconhecido';
+  if (ag.corrompida === true || ag.estado === 'cli_corrompida') return 'corrompida';
+  if (ag.instalado === false || ag.estado === 'cli_ausente') return 'ausente';
+  if (ag.instalado === true) return 'instalada';
+  return 'desconhecido';
+}
 const ROT_VARIANTE = { gemini: 'Gemini API', google: 'Gemini API', opencode: 'OpenCode', lyber: 'Lyber', deepseek: 'DeepSeek' };
 const ESTADOS_LOGIN_FIM = ['concluido', 'falhou', 'cancelado', 'expirado'];
 const ROTULO_MOTIVO = {
@@ -481,17 +528,63 @@ export class PainelAgentes {
     const ligados = agentes.filter((a) => a.ligado !== false);
     if (!ligados.length) { avisar('Nenhum agente ligado nesta instalação.', true); return; }
     const porProv = new Map(ligados.map((a) => [txt(a.provedor), a]));
-    let provedor = provedorInicial && porProv.has(provedorInicial) ? provedorInicial : txt(ligados[0].provedor);
+    const nos = nosDaPessoa(null, d);
+    const noInicial = nos[0] || '';
+    const primeiroInstalado = noInicial
+      ? ligados.find((a) => estadoCliNoNo(noInicial, txt(a.provedor)) === 'instalada')
+      : null;
+    let provedor = provedorInicial && porProv.has(provedorInicial)
+      ? provedorInicial
+      : txt((primeiroInstalado || ligados[0]).provedor);
     let tipo = 'login_assinatura';
     let tipoManual = false;
     let escopo = 'pessoal';
-    const nos = nosDaPessoa(null, d);
+    const rotuloOpcaoAgente = (p, noId) => {
+      const nome = nomeDoAgente(p);
+      const base = nome === p ? p : `${nome} (${p})`;
+      const st = noId ? estadoCliNoNo(noId, p) : 'desconhecido';
+      if (st === 'ausente') return `${base} · CLI não instalada nesta máquina`;
+      if (st === 'corrompida') return `${base} · CLI corrompida nesta máquina`;
+      return base;
+    };
     const selProv = seletor('Agente', ligados.map((a) => {
       const p = txt(a.provedor);
-      const nome = nomeDoAgente(p);
-      return [p, nome === p ? p : `${nome} (${p})`];
+      return [p, rotuloOpcaoAgente(p, noInicial)];
     }), provedor);
-    const selNo = seletor('Máquina', nos.map((n) => [n, nomeMaquina(n)]), nos[0] || '');
+    const selNo = seletor('Máquina', nos.map((n) => [n, nomeMaquina(n)]), noInicial);
+    const blocoCliAusente = h('div.alerta', { hidden: true, 'data-bloco': 'cli-ausente', role: 'note' });
+    const atualizarOpcoesAgentesNo = () => {
+      const noId = selNo.value;
+      for (const opt of selProv.querySelectorAll('option')) {
+        opt.textContent = rotuloOpcaoAgente(opt.value, noId);
+      }
+    };
+    const atualizarAvisoCli = () => {
+      const noId = selNo.value;
+      const st = noId ? estadoCliNoNo(noId, provedor) : 'desconhecido';
+      if (st !== 'ausente' && st !== 'corrompida') {
+        blocoCliAusente.hidden = true;
+        limpar(blocoCliAusente);
+        return;
+      }
+      const guia = GUIA_INSTALAR_CLI[provedor] || { binario: provedor, comando: '', nota: 'Instale a CLI oficial deste provedor no PATH do serviço motor.' };
+      const maq = nomeMaquina(noId);
+      const msg = st === 'corrompida'
+        ? `A CLI do ${nomeDoAgente(provedor)} (${guia.binario}) está marcada como corrompida em ${maq}. Reinstale a versão compatível e reinicie o serviço motor.`
+        : `A CLI do ${nomeDoAgente(provedor)} (${guia.binario}) não está instalada em ${maq}. Instale na máquina e reinicie o serviço motor antes de conectar.`;
+      const itens = [h('p', msg)];
+      if (guia.comando) {
+        itens.push(
+          h('pre.mono', { 'data-cmd-cli': provedor }, guia.comando),
+          h('div.acoes', botao('Copiar comando', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-cmd-cli' }, () => copiarTexto(guia.comando, avisar))),
+        );
+      }
+      if (guia.nota) {
+        itens.push(h('p.apoio', guia.nota));
+      }
+      limpar(blocoCliAusente, itens);
+      blocoCliAusente.hidden = false;
+    };
     const apelido = h('input.campo', {
       type: 'text',
       value: '',
@@ -553,6 +646,8 @@ export class PainelAgentes {
       dicaChave.textContent = dica;
       dicaChave.hidden = !(tipo === 'chave_api' && dica);
       blocoPiloto.hidden = !(tipo === 'login_assinatura' && provedor === 'opencode');
+      atualizarOpcoesAgentesNo();
+      atualizarAvisoCli();
     };
     selProv.addEventListener('change', () => { provedor = selProv.value; tipoManual = false; atualizarVisibilidade(); });
     selNo.addEventListener('change', () => { tipoManual = false; atualizarVisibilidade(); });
@@ -567,10 +662,18 @@ export class PainelAgentes {
         admin ? h('label.rotulo', 'De quem', segmentos('Escopo da conta', [['pessoal', 'Minha'], ['time', 'Do time']], escopo, (v) => { escopo = v; blocoRisco.hidden = v !== 'time'; }, 'escopo-conta')) : null,
         h('label.rotulo', 'Apelido (opcional)', apelido),
         h('label.rotulo', 'Máquina onde o login acontece', selNo),
-        blocoPiloto, blocoChave, blocoRisco,
+        blocoCliAusente, blocoPiloto, blocoChave, blocoRisco,
       ],
       enviar: async () => {
         if (!selNo.value) throw 'Nenhuma máquina tua disponível para o login.';
+        const stCli = estadoCliNoNo(selNo.value, provedor);
+        if (stCli === 'ausente') {
+          const guia = GUIA_INSTALAR_CLI[provedor];
+          throw `A CLI do ${nomeDoAgente(provedor)} não está instalada em ${nomeMaquina(selNo.value)}.${guia && guia.comando ? ` Rode: ${guia.comando}` : ' Instale a CLI no PATH do motor e reinicie o nó.'}`;
+        }
+        if (stCli === 'corrompida') {
+          throw `A CLI do ${nomeDoAgente(provedor)} está marcada como corrompida em ${nomeMaquina(selNo.value)}. Reinstale a versão esperada e reinicie o serviço motor.`;
+        }
         if (tipo === 'login_assinatura' && provedor === 'opencode' && !cientePiloto.checked) throw 'Confirme ciência das regras do piloto Google AI Ultra.';
         if (escopo === 'time' && !risco.checked) throw 'Aceite o aviso de risco da conta do time.';
         const corpo = { provedor, tipo, escopo_conta: escopo, no_id: selNo.value };
@@ -920,6 +1023,9 @@ const MSG_PROVA_AG = {
 /** Mensagem clara para os erros da prova das contas de agente; o resto segue o `textoErro` comum. */
 export function textoErroAg(e) {
   const cod = e && e.codigo;
+  if (cod === 'conta.provedor_desligado' && e && e.detalhes && e.detalhes.motivo === 'cli_ausente') {
+    return 'A CLI deste provedor não está instalada nesta máquina. Instale a CLI/adaptador no PATH do motor, reinicie o nó e tente novamente.';
+  }
   if (cod && MSG_PROVA_AG[cod]) return `${MSG_PROVA_AG[cod]} (${cod})`;
   if (e && e.status === 503 && (!cod || cod === 'servidor.indisponivel') && !txt(e.mensagem)) {
     return `${MSG_PROVA_AG['servidor.indisponivel']} (${cod || 'servidor.indisponivel'})`;
