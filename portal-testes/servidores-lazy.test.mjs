@@ -465,3 +465,173 @@ test('telemetria canônica do backend (RAM, Disco /, Carga/vCPU, SO, uptime) e s
     soltar();
   }
 });
+
+test('Sondar Nó do Núcleo chama GET /api/v1/nos/:no/estado (nunca POST /sondar sem agente) e atualiza telemetria (#105748)', async () => {
+  const soltar = instalarDomFalso();
+  const [prevEu, prevNos, prevFetch] = [estado.eu, estado.nos, globalThis.fetch];
+  estado.eu = { tipo_ator: 'pessoa', papel: 'administrador', escopo_acesso: 'completo', pessoa: 'adm' };
+  const avisos = document.createElement('div');
+  avisos.setAttribute('id', 'avisos');
+  document.body.append(avisos);
+  const chamadasGlobal = [];
+  const chamadasSrv = [];
+  const agoraIso = new Date().toISOString();
+  globalThis.fetch = async (u, init = {}) => {
+    const url = String(u);
+    const metodo = (init.method || 'GET').toUpperCase();
+    chamadasGlobal.push({ metodo, url, body: init.body });
+    if (metodo === 'GET' && url === '/api/v1/nos/no-0G0bCwSIUt2PVpQk/estado') {
+      return rj({
+        ok: true,
+        resultado: {
+          motor: '1.5.2',
+          sessoes_abertas: 2,
+          carga: {
+            lido_em: agoraIso,
+            cpus: 8,
+            carga_1m: 1.25,
+            cpu_pct: 34.4,
+            mem_total_bytes: 16 * 1073741824,
+            mem_disponivel_bytes: 10 * 1073741824,
+            disco_total_bytes: 100 * 1073741824,
+            disco_livre_bytes: 60 * 1073741824,
+            disco_pct: 40,
+          },
+        },
+      });
+    }
+    if (url.endsWith('/sondar')) {
+      return rj({ ok: false, erro: { codigo: 'pedido.invalido', mensagem: 'Falta agente.' } }, 400);
+    }
+    return rj({ ok: false, erro: { codigo: 'nao_encontrado', mensagem: url } }, 404);
+  };
+  try {
+    const noAtivo = {
+      no: 'no-0G0bCwSIUt2PVpQk',
+      nome: 'VPS Principal',
+      dono: 'adm',
+      estado_conexao: 'conectado',
+      ultimo_sinal_em: null,
+      ultimo_estado: null,
+      telemetria: null,
+      pode_operar: true,
+    };
+    const noPct = {
+      no: 'no-pct-only',
+      nome: 'Nó Percentual',
+      dono: 'adm',
+      estado_conexao: 'conectado',
+      ultimo_sinal_em: agoraIso,
+      ultimo_estado: {
+        motor: '1.5.0',
+        carga: { lido_em: agoraIso, cpu_pct: 22, ram_pct: 55, disco_pct: 71 },
+      },
+      telemetria: null,
+      pode_operar: true,
+    };
+    const noOff = {
+      no: 'no-offline',
+      nome: 'PC Desligado',
+      dono: 'adm',
+      estado_conexao: 'desconectado',
+      ultimo_estado: null,
+      telemetria: null,
+      pode_operar: true,
+    };
+    const srvSsh = {
+      id: 'srv_ssh1', nome: 'SSH Prod', ambiente: 'homologacao', transporte: 'direto',
+      host: '198.51.100.55', porta: 22, usuario_remoto: 'op', estado_conexao: 'online',
+      permissao_efetiva: 'operar', telemetria: null,
+    };
+    estado.nos = [{ no: 'no-0G0bCwSIUt2PVpQk', ultimo_estado: null }];
+
+    const apiSrv = A.criarApiServidores({
+      fetchImpl: async (u, init = {}) => {
+        chamadasSrv.push({ metodo: (init.method || 'GET').toUpperCase(), url: String(u) });
+        if (String(u).includes('/painel')) {
+          return rj({
+            ok: true,
+            capacidades: { servidor_no_ponte: false, tunel_tcp_loopback: false },
+            nos: [noAtivo, noPct, noOff],
+            servidores_ssh: [srvSsh],
+            totais: { total: 4, online: 3, degradados: 0, offline: 1, chave_alterada: 0, terminais_ativos: 0, sessoes_ativas: 0 },
+          });
+        }
+        if (String(u).includes('/servidores/srv_ssh1/sondar')) {
+          return rj({
+            ok: true,
+            estado_conexao: 'online',
+            rtt_ms: 19,
+            verificado_em: agoraIso,
+            telemetria: { cpu_pct: 15, cpus: 2, ram_usada_mib: 512, ram_total_mib: 2048 },
+          });
+        }
+        return rj({ ok: true });
+      },
+    });
+    const store = A.criarStoreServidores(apiSrv);
+    const el = dv();
+    const painel = montarPainelServidores(el, { api: apiSrv, store });
+    await store.carregarPainel();
+
+    // 1. Nó percentual já exibe telemetria inicial sem precisar clicar em Sondar
+    const cardPct = el.querySelector('[data-servidor-id="no-pct-only"]');
+    ok(cardPct.textContent.includes('22%'), `CPU do nó percentual ausente: ${cardPct.textContent}`);
+    ok(cardPct.textContent.includes('55%'), `RAM % do nó ausente: ${cardPct.textContent}`);
+    ok(cardPct.textContent.includes('71%'), `Disco % do nó ausente: ${cardPct.textContent}`);
+    ok(cardPct.textContent.includes('1.5.0'), 'Versão do motor vinda de ultimo_estado.motor');
+
+    // 2. Nó desconectado desabilita Sondar e não diz "clique em Sondar"
+    const cardOff = el.querySelector('[data-servidor-id="no-offline"]');
+    const btOff = [...cardOff.querySelectorAll('button')].find((b) => b.textContent.includes('Sondar'));
+    eq(btOff.disabled, true, 'Sondar deve ficar desabilitado para nó desconectado');
+    ok(cardOff.textContent.includes('Nó desconectado.'), cardOff.textContent);
+    ok(!cardOff.textContent.includes('clique em Sondar'), cardOff.textContent);
+
+    // 3. Clicar em Sondar no Nó conectado usa GET /api/v1/nos/:no/estado (nunca POST /sondar)
+    const cardAtivo = el.querySelector('[data-servidor-id="no-0G0bCwSIUt2PVpQk"]');
+    const btNo = [...cardAtivo.querySelectorAll('button')].find((b) => b.textContent.includes('Sondar'));
+    eq(!!btNo.disabled, false);
+    btNo.dispatch('click');
+    await esp(20);
+
+    eq(chamadasGlobal.filter((c) => c.url.includes('/sondar')).length, 0, 'Nunca deve chamar POST /api/v1/nos/:no/sondar sem agente');
+    eq(chamadasGlobal.filter((c) => c.metodo === 'GET' && c.url === '/api/v1/nos/no-0G0bCwSIUt2PVpQk/estado').length, 1, 'Deve chamar GET /api/v1/nos/:no/estado');
+    const cardAtivoDepois = el.querySelector('[data-servidor-id="no-0G0bCwSIUt2PVpQk"]');
+    ok(cardAtivoDepois.textContent.includes('34%'), `CPU atualizada ausente: ${cardAtivoDepois.textContent}`);
+    ok(cardAtivoDepois.textContent.includes('6.0 / 16.0 GiB (38%)'), `RAM atualizada ausente: ${cardAtivoDepois.textContent}`);
+    ok(cardAtivoDepois.textContent.includes('40.0 / 100.0 GiB (40%)'), `Disco atualizado ausente: ${cardAtivoDepois.textContent}`);
+    ok(cardAtivoDepois.textContent.includes('8 vCPU'), 'vCPUs atualizadas');
+    ok(cardAtivoDepois.textContent.includes('1.5.2'), 'versão do motor atualizada');
+    ok(cardAtivoDepois.textContent.includes('sondado agora'), cardAtivoDepois.textContent);
+    eq(estado.nos[0].ultimo_estado.motor, '1.5.2', 'estado.nos sincronizado');
+    const avisoOk = avisos.querySelectorAll('div').at(-1);
+    ok(avisoOk.textContent.includes('Sondagem concluída.'), avisoOk.textContent);
+    eq(avisoOk.classList.contains('erro'), false);
+
+    // 4. Regressão: Sondar em servidor SSH segue chamando POST /api/v1/servidores/:id/sondar?forcar=1
+    const cardSsh = el.querySelector('[data-servidor-id="srv_ssh1"]');
+    const btSsh = [...cardSsh.querySelectorAll('button')].find((b) => b.textContent.includes('Sondar'));
+    btSsh.dispatch('click');
+    await esp(20);
+    ok(chamadasSrv.some((c) => c.metodo === 'POST' && c.url.includes('/servidores/srv_ssh1/sondar?forcar=1')));
+    ok(el.querySelector('[data-servidor-id="srv_ssh1"]').textContent.includes('15%'));
+
+    // 5. Falha em GET /nos/:no/estado mostra aviso de erro e libera o botão
+    globalThis.fetch = async () => rj({ ok: false, erro: { codigo: 'no_desconectado', mensagem: 'O nó não respondeu.' } }, 503);
+    const btNoErro = [...el.querySelector('[data-servidor-id="no-0G0bCwSIUt2PVpQk"]').querySelectorAll('button')].find((b) => b.textContent.includes('Sondar'));
+    btNoErro.dispatch('click');
+    await esp(20);
+    const avisoErro = avisos.querySelectorAll('div').at(-1);
+    eq(avisoErro.classList.contains('erro'), true, 'Erro de sondagem do nó deve exibir toast de erro');
+    const btNoDepois = [...el.querySelector('[data-servidor-id="no-0G0bCwSIUt2PVpQk"]').querySelectorAll('button')].find((b) => b.textContent.includes('Sondar'));
+    eq(!!btNoDepois.disabled, false, 'Botão Sondar volta a ficar habilitado após erro');
+
+    painel.destruir();
+  } finally {
+    estado.eu = prevEu;
+    estado.nos = prevNos;
+    globalThis.fetch = prevFetch;
+    soltar();
+  }
+});
