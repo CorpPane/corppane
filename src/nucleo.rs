@@ -410,8 +410,9 @@ impl Motor {
         }
     }
 
-    /// Fecha o lote de gravação aberto quando vence `PRAZO_LOTE` ou quando
-    /// alguém pede (entrega 8). O `fsync` roda fora dos fios do tokio.
+    /// Fecha o lote de gravação aberto (inclusive o lote em memória de
+    /// `gravar_volume`) quando vence o prazo (`PRAZO_LOTE`) ou quando
+    /// alguém pede (entrega 8; teto do lote em memória). O `fsync` roda fora dos fios do tokio.
     pub async fn fechar_lotes(self: Arc<Self>) {
         loop {
             // Com o disco cheio quem reabre é `vigiar_disco`; a reabertura
@@ -430,8 +431,7 @@ impl Motor {
                     continue;
                 }
                 Some(t0) => {
-                    let prazo =
-                        tokio::time::Instant::from_std(t0 + crate::armazenamento::PRAZO_LOTE);
+                    let prazo = tokio::time::Instant::from_std(t0 + self.arm.prazo_lote());
                     tokio::select! {
                         _ = tokio::time::sleep_until(prazo) => {}
                         _ = self.arm.fechar_ja.notified() => {}
