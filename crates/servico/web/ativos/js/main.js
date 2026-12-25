@@ -399,7 +399,7 @@ async function carregarAreas() {
   return null;
 }
 
-let orqVoo, orqP, orqAg, nosAg;
+let orqVoo, orqP, orqAg, nosAg, orqDesenhado;
 const agendar = (t, fn) => { clearTimeout(t); return setTimeout(fn, 250); };
 
 async function carregarOrqEstado() {
@@ -410,9 +410,9 @@ async function carregarOrqEstado() {
   try {
     const { dados } = await api.orqEstado(area, '', '', sinalAreaAtual());
     if (!aindaValido(ger, area)) return;
-    // nada mudou no servidor e a tela já mostra isto: não redesenha
-    if (dados === estado.orqEstado && dados.duvidas === estado.orqDuvidas && estado.orqDisponivel) return;
-    estado.orqEstado = dados;
+    // nada mudou no servidor e a tela já mostra isto: não redesenha (a Caixa pode ter trocado estado.orqEstado pelo dela)
+    if (dados === orqDesenhado && dados.duvidas === estado.orqDuvidas && estado.orqDisponivel) return void (estado.orqEstado = dados);
+    estado.orqEstado = orqDesenhado = dados;
     estado.orqDisponivel = true;
     estado.orqDuvidas = Array.isArray(dados.duvidas) ? dados.duvidas : [];
     estado.orqAvisos = Array.isArray(dados.avisos) ? dados.avisos : [];
