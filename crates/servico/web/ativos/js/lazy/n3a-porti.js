@@ -37,6 +37,11 @@ import {
   permissaoPendente,
 } from './n3a-duvida-permissoes.js';
 import { acoesFiscaisDaDuvida, executarAcaoFiscalDuvida } from './n3a-duvida-conversa.js';
+import {
+  resolverPlanoOpcaoDuvida,
+  executarPlanoOpcaoDuvida,
+  sincronizarAcoesNaDuvida,
+} from './n3a-duvida-acoes.js';
 
 const okConcluidos = new Set();
 
@@ -897,13 +902,19 @@ export function ligar(v) {
       bts.forEach((bOrig, idx) => {
         const opTexto = bOrig.textContent || '';
         const acaoFiscal = acoesFiscais.find((a) => a.rotulo === opTexto) || acoesFiscais[idx] || null;
-        const bNovo = botao(opTexto, { classe: 'pequeno', 'data-opcao-orq': opTexto }, () => {
+        const planoSubida = !acaoFiscal ? resolverPlanoOpcaoDuvida(d, opTexto) : null;
+        const bNovo = botao(opTexto, {
+          classe: planoSubida ? 'primario pequeno' : 'pequeno',
+          'data-opcao-orq': opTexto,
+          'data-executa-acao': planoSubida ? '1' : undefined,
+          title: planoSubida ? `Executa agora (${planoSubida.itens.length} item(ns)) e responde a dúvida` : undefined,
+        }, () => {
           if (ativo) return;
           for (const b of opsWrap.querySelectorAll('button')) b.disabled = true;
           travarLivre(true);
           st.desfazeres ||= new Set();
           ativo = criarContagemDesfazer({
-            rotulo: opTexto,
+            rotulo: planoSubida ? `${opTexto} (executar agora)` : opTexto,
             duracaoMs: v.n3aDesfazerMs ?? DESFAZER_MS,
             cont: slotDesf,
             aoConfirmar: async () => {
@@ -916,6 +927,19 @@ export function ligar(v) {
                   d.estado = 'entregue';
                   rascunhosDuvida.delete(String(d.id));
                   avisar((res && res.resumo) || 'Ação executada.');
+                } else if (planoSubida) {
+                  const res = await executarPlanoOpcaoDuvida(d, planoSubida, opTexto, { preferirV1: false });
+                  if (!res.ok || !res.duvidaRespondida) {
+                    for (const b of opsWrap.querySelectorAll('button')) b.disabled = false;
+                    travarLivre(false);
+                    avisar(res.falhas[0] || 'Alguma ação falhou; confira os detalhes.', true);
+                    v.render();
+                    return;
+                  }
+                  d.respondida = true;
+                  d.estado = 'respondida';
+                  rascunhosDuvida.delete(String(d.id));
+                  avisar(`${res.sucessos.length} ação(ões) executada(s) e dúvida respondida.`);
                 } else {
                   const corpo = d.modo === 'fiscal-acao' ? { resposta: opTexto, jeito: 'pedido' } : { resposta: opTexto };
                   await chamar(`/api/orq/duvidas/${enc(d.id)}/responder`, { metodo: 'POST', corpo, chave: `orq-duv-${d.id}-${Date.now()}` });
@@ -958,6 +982,7 @@ export function ligar(v) {
           });
           st.desfazeres.add(ativo.cancelar);
         });
+        if (planoSubida) bNovo.append(' ', h('span.n3a-op-exec-tag', '· executa agora'));
         bOrig.replaceWith(bNovo);
       });
       return li;
@@ -1287,6 +1312,14 @@ export function enriquecerIdentidadeEColaboradoresPorTi(v) {
         },
         aoMudar: () => v.render(),
       });
+      sincronizarAcoesNaDuvida(art, d, {
+        preferirV1: false,
+        aoDuvidaRespondida: () => {
+          marcarDuvidaRespondidaLocal(d.id);
+          v.render();
+        },
+        aoMudar: () => v.render(),
+      });
     }
   }
   for (const art of v.corpo.querySelectorAll('article.permissao.duvida[data-duvida-n3a]')) {
@@ -1310,6 +1343,14 @@ export function enriquecerIdentidadeEColaboradoresPorTi(v) {
           const inp = art.querySelector('.duv-acoes input.campo');
           return inp ? inp.value : '';
         },
+        aoDuvidaRespondida: () => {
+          marcarDuvidaRespondidaLocal(d.id);
+          v.render();
+        },
+        aoMudar: () => v.render(),
+      });
+      sincronizarAcoesNaDuvida(art, d, {
+        preferirV1: true,
         aoDuvidaRespondida: () => {
           marcarDuvidaRespondidaLocal(d.id);
           v.render();
@@ -1365,14 +1406,20 @@ function anexarSecao(v, secao) {
   v.corpo.append(secao);
 }
 
-/** Mescla `permissoes_vinculadas` caso uma das fontes (`/api/orq/estado` ou `/api/v1/por-ti/duvidas`) tenha chegado antes. */
+/** Mescla `permissoes_vinculadas` e `acoes_subidas` caso uma das fontes (`/api/orq/estado` ou `/api/v1/por-ti/duvidas`) tenha chegado antes. */
 function mesclarPermissoesDuvida(d, fallback) {
   if (!d || typeof d !== 'object') return d;
-  const tem = Array.isArray(d.permissoes_vinculadas) && d.permissoes_vinculadas.length > 0;
-  if (tem || !fallback || !Array.isArray(fallback.permissoes_vinculadas) || !fallback.permissoes_vinculadas.length) {
-    return d;
+  if (!fallback || typeof fallback !== 'object') return d;
+  let out = d;
+  const temPerms = Array.isArray(d.permissoes_vinculadas) && d.permissoes_vinculadas.length > 0;
+  if (!temPerms && Array.isArray(fallback.permissoes_vinculadas) && fallback.permissoes_vinculadas.length > 0) {
+    out = { ...out, permissoes_vinculadas: fallback.permissoes_vinculadas };
   }
-  return { ...d, permissoes_vinculadas: fallback.permissoes_vinculadas };
+  const temAcoes = Array.isArray(d.acoes_subidas) && d.acoes_subidas.length > 0;
+  if (!temAcoes && Array.isArray(fallback.acoes_subidas) && fallback.acoes_subidas.length > 0) {
+    out = { ...out, acoes_subidas: fallback.acoes_subidas };
+  }
+  return out;
 }
 
 /**
@@ -2084,15 +2131,29 @@ function cartaoDuvida(v, d) {
   const escolherOpcao = (id, rotulo) => {
     if (!souPessoa()) return mostrar(erro, 'Só uma pessoa responde dúvidas (S-24).');
     if (desfazerAtivo) return;
+    const planoSubida = resolverPlanoOpcaoDuvida(d, rotulo);
     travarOpcoes(true);
     v.n3a.desfazeres ||= new Set();
     desfazerAtivo = criarContagemDesfazer({
-      rotulo,
+      rotulo: planoSubida ? `${rotulo} (executar agora)` : rotulo,
       duracaoMs: v.n3aDesfazerMs ?? DESFAZER_MS,
       cont: slotDesfazer,
-      aoConfirmar: () => {
+      aoConfirmar: async () => {
         if (desfazerAtivo) v.n3a.desfazeres.delete(desfazerAtivo.cancelar);
         desfazerAtivo = null;
+        if (planoSubida) {
+          const res = await executarPlanoOpcaoDuvida(d, planoSubida, rotulo, { preferirV1: true });
+          if (res.ok && res.duvidaRespondida) {
+            rascunhosDuvida.delete(rascunhoChave);
+            avisar(`${res.sucessos.length} ação(ões) executada(s) e dúvida respondida.`);
+            v.render();
+          } else {
+            travarOpcoes(false);
+            mostrar(erro, res.falhas[0] || 'Alguma ação falhou; confira os detalhes.');
+            v.render();
+          }
+          return;
+        }
         responder({ opcoes: [id] }).finally(() => {
           if (!d.respondida) travarOpcoes(false);
         });
@@ -2109,8 +2170,15 @@ function cartaoDuvida(v, d) {
   opsEl = souPessoa() && ops.length ? h('div.perm-opcoes', ops.map((o) => {
     const id = typeof o === 'string' ? o : o.id;
     const rotulo = typeof o === 'string' ? o : txt(o.rotulo, o.id);
-    const b = botao('', { classe: 'pequeno', 'data-opcao': id }, () => escolherOpcao(id, rotulo));
+    const planoSubida = resolverPlanoOpcaoDuvida(d, rotulo);
+    const b = botao('', {
+      classe: planoSubida ? 'primario pequeno' : 'pequeno',
+      'data-opcao': id,
+      'data-executa-acao': planoSubida ? '1' : undefined,
+      title: planoSubida ? `Executa agora (${planoSubida.itens.length} item(ns)) e responde a dúvida` : undefined,
+    }, () => escolherOpcao(id, rotulo));
     revelarEm(b, rotulo);
+    if (planoSubida) b.append(' ', h('span.n3a-op-exec-tag', '· executa agora'));
     return b;
   })) : null;
   const enviarLivre = () => {

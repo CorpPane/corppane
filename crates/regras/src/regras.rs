@@ -6366,12 +6366,64 @@ impl ServicoRegras {
                     Recusa::erro_interno(format!("Falha ao carregar entregas da pessoa: {e}"))
                 })?;
 
+        let mut todas_e: Vec<EntregaDados> = Vec::with_capacity(todas_e_rows.len());
+        let mut convs_fora_janela: HashSet<i64> = HashSet::new();
+        for r in todas_e_rows {
+            let e = mapear_entrega(&r)?;
+            let eh_aberta = matches!(
+                e.estado.as_str(),
+                "pronta" | "aprovada" | "subindo" | "falhou"
+            );
+            if eh_aberta && e.conversa_id > 0 && !por_id.contains_key(&e.conversa_id) {
+                convs_fora_janela.insert(e.conversa_id);
+            }
+            todas_e.push(e);
+        }
+
+        // Entregas abertas cuja conversa dona caiu fora das 400 mais recentes seguem na área certa
+        // (não podem sumir da aba Subir enquanto travam a fila do produto).
+        let mut convs_abertas_na_area: HashSet<i64> = HashSet::new();
+        if !convs_fora_janela.is_empty() {
+            let mut ids: Vec<i64> = convs_fora_janela.into_iter().collect();
+            ids.sort_unstable();
+            let placeholders = (0..ids.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql_extra = format!(
+                "SELECT id, area_trabalho FROM conversas WHERE email = ?1 AND id IN ({placeholders})"
+            );
+            let mut q_extra = sqlx::query(&sql_extra).bind(&email);
+            for cid in &ids {
+                q_extra = q_extra.bind(*cid);
+            }
+            let extra_rows = q_extra.fetch_all(&self.nucleo).await.map_err(|e| {
+                Recusa::erro_interno(format!("Falha ao conferir área de entregas abertas: {e}"))
+            })?;
+            let mut vistas_extra: HashSet<i64> = HashSet::new();
+            for r in extra_rows {
+                let cid: i64 = col_req(&r, "id")?;
+                let area_t: String = col_req(&r, "area_trabalho")?;
+                vistas_extra.insert(cid);
+                if self.area_efetiva(&area_t) == area {
+                    convs_abertas_na_area.insert(cid);
+                }
+            }
+            // Conversa removida/órfã: exibe na área da casa para nunca ficar presa invisível.
+            if area == self.cfg.area_casa {
+                for cid in ids {
+                    if !vistas_extra.contains(&cid) {
+                        convs_abertas_na_area.insert(cid);
+                    }
+                }
+            }
+        }
+
         let mut entregas_de: HashMap<i64, (usize, i64)> = HashMap::new();
         let mut ja_declaradas: HashSet<i64> = HashSet::new();
         let mut abertas_e: Vec<EntregaDados> = Vec::new();
         let mut fechadas_e: Vec<EntregaDados> = Vec::new();
-        for r in todas_e_rows {
-            let e = mapear_entrega(&r)?;
+        for e in todas_e {
             ja_declaradas.insert(e.id);
             let entry = entregas_de.entry(e.conversa_id).or_insert((0, 0));
             let eh_aberta = matches!(
@@ -6383,7 +6435,10 @@ impl ServicoRegras {
                 if e.revisao_estado == "em_revisao" {
                     esperando_colega.insert(e.conversa_id);
                 }
-                if por_id.contains_key(&e.conversa_id) && abertas_e.len() < 100 {
+                let na_area = por_id.contains_key(&e.conversa_id)
+                    || convs_abertas_na_area.contains(&e.conversa_id)
+                    || (e.conversa_id == 0 && area == self.cfg.area_casa);
+                if na_area && abertas_e.len() < 100 {
                     abertas_e.push(e);
                 }
             } else {
