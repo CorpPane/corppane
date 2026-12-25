@@ -236,9 +236,11 @@ impl TabelaPrecos {
             }
         }
 
-        // 3) Casamento por família explícita (ex.: `claude-opus-5-5-20261101` -> `claude-opus-5-5`).
+        // 3) Casamento por família explícita (ex.: `claude-opus-5-6-20261221` -> `claude-opus-5-6`).
         for (prefixo, alias) in [
             ("claude-fable", "fable"),
+            ("claude-opus-5-6", "claude-opus-5-6"),
+            ("claude-sonnet-5-6", "claude-sonnet-5-6"),
             ("claude-opus-5", "opus"),
             ("claude-sonnet-5", "sonnet"),
             ("claude-haiku-5", "haiku"),
@@ -289,7 +291,9 @@ fn remover_sufixo_data(s: &str) -> &str {
 }
 
 fn fatores_cache(harness: &str, modelo: &str) -> (f64, f64) {
-    if harness == "claude"
+    if modelo.contains("claude") && (modelo.contains("5-6") || modelo.contains("5.6")) {
+        (0.05, 1.25)
+    } else if harness == "claude"
         || modelo.contains("claude")
         || matches!(modelo, "fable" | "opus" | "sonnet" | "haiku")
     {
@@ -2849,5 +2853,32 @@ mod tests {
             .expect("gemini-3.5-flash-lite");
         assert_eq!(lite.entrada_por_1m, 0.30);
         assert_eq!(lite.saida_por_1m, 2.50);
+    }
+
+    #[test]
+    fn resolve_precos_claude_56_com_cache_005() {
+        let tab = TabelaPrecos::curada();
+        for (modelo, exp_in, exp_out) in [
+            ("claude-opus-5-6", 4.0, 20.0),
+            ("claude-opus-5-6-20261221", 4.0, 20.0),
+            ("anthropic/claude-opus-5-6", 4.0, 20.0),
+            ("claude-sonnet-5-6", 2.0, 10.0),
+            ("claude-sonnet-5-6-20261221", 2.0, 10.0),
+        ] {
+            let p = tab.resolver("claude", modelo).expect(modelo);
+            assert_eq!(p.entrada_por_1m, exp_in, "{modelo}");
+            assert_eq!(p.saida_por_1m, exp_out, "{modelo}");
+            assert_eq!(p.mult_cache_lida, 0.05, "{modelo}");
+            assert_eq!(p.mult_cache_gravada, 1.25, "{modelo}");
+        }
+        // Histórico 5.5 preservado
+        let opus_55 = tab.resolver("claude", "claude-opus-5-5").expect("opus 5.5");
+        assert_eq!(opus_55.entrada_por_1m, 4.0);
+        assert_eq!(opus_55.saida_por_1m, 20.0);
+        let sonnet_55 = tab
+            .resolver("claude", "claude-sonnet-5-5")
+            .expect("sonnet 5.5");
+        assert_eq!(sonnet_55.entrada_por_1m, 2.0);
+        assert_eq!(sonnet_55.saida_por_1m, 10.0);
     }
 }

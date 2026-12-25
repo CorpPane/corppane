@@ -364,6 +364,15 @@ mark.cod-acha.atual {
 .codigo-bloco[data-realcado="1"] .codigo-cab {
   background: var(--campo);
   padding: 4px 6px 4px 12px;
+  /* no celular (e dentro de item de lista) os botões descem em vez de cobrir a linguagem (#105544) */
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.codigo-bloco[data-realcado="1"] .cod-bloco-acoes {
+  flex-shrink: 1;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-left: auto;
 }
 .codigo-bloco[data-realcado="1"] .cod-bloco-corpo {
   max-height: 540px;

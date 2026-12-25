@@ -836,6 +836,19 @@ function abrirArquivoVps(itemOuCaminho, opc = {}) {
 }
 
 function citarArquivoNaConversa(cam) {
+  if (cam && typeof cam === 'object' && typeof cam.texto === 'string') {
+    const t = cam.texto.trim();
+    if (!t) return;
+    if (conversa && conversa.texto) {
+      const a = conversa.texto.value;
+      conversa.texto.value = `${a}${a && !/\s$/.test(a) ? ' ' : ''}${t} `;
+      conversa.focarCompositor();
+      avisar(`Citado na conversa: ${txt(cam.rotulo, t)}`);
+      return;
+    }
+    abrirPedidoNaCaixa(typeof cam.pedido === 'string' && cam.pedido.trim() ? cam.pedido : `${t} `);
+    return;
+  }
   if (!caminhoArquivoValido(cam)) return;
   if (conversa && conversa.texto) {
     const a = conversa.texto.value;
@@ -907,6 +920,7 @@ function atualizarUrl(push) {
     if (estado.vista === 'porti' && estado.subvista.porti && estado.subvista.porti !== 'tudo') url = `/por-ti/${estado.subvista.porti}`;
     if (estado.vista === 'agenda' && estado.subvista.agenda === 'gatilhos') url = '/agenda/gatilhos';
     if (estado.vista === 'config' && SECOES_CONFIG_URL.includes(estado.subvista.config)) url = `/config/${estado.subvista.config}`;
+    if (estado.vista === 'apps' && estado.subvista.apps === 'publicados') url = '/apps/publicados';
     if ((estado.vista === 'apps' || estado.vista === 'conexoes' || estado.vista === 'ideias') && location.pathname.startsWith(`/${estado.vista}/`)) url = location.pathname;
     if (estado.sessaoAberta) url = `/sessoes/${encodeURIComponent(estado.sessaoAberta)}`;
   }
@@ -1223,7 +1237,7 @@ function ctxMenuContexto() {
     fecharPainel: (painelId) => abas && abas.fecharPainel(painelId),
     navegar: (v, op) => {
       if (conversa && !largo()) fecharSessao(false);
-      navegar(v, true, null, op);
+      navegar(v, true, op && op.subvista ? op.subvista : null, op);
     },
     abrirApp,
     irNovoPedido: () => irNovoPedido(),
@@ -1435,7 +1449,16 @@ function prepararCasca() {
         return;
       }
       if (conversa && !largo()) fecharSessao(false);
-      navegar(v, true, null, { dividir: e.altKey });
+      navegar(v, true, v === 'apps' ? 'apps' : null, { dividir: e.altKey });
+    });
+  }
+  const btPub = $('aba-publicados');
+  if (btPub) {
+    btPub.addEventListener('click', (e) => {
+      if (linkMod(e)) return;
+      e.preventDefault();
+      if (conversa && !largo()) fecharSessao(false);
+      navegar('apps', true, 'publicados', { dividir: e.altKey });
     });
   }
 

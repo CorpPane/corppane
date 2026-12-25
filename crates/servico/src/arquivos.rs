@@ -2347,6 +2347,252 @@ async fn buscar_interno(
         .into_response())
 }
 
+/// Resultado reduzido de arquivo regular não trancado para a busca global (`/api/v1/busca`).
+#[derive(Debug, Clone)]
+pub(crate) struct ArquivoBuscaGlobal {
+    pub nome: String,
+    pub caminho: String,
+    pub modificado_em: Option<String>,
+    pub mtime_ms: Option<i64>,
+}
+
+const TIMEOUT_BUSCA_GLOBAL: Duration = Duration::from_millis(800);
+
+/// Busca de arquivos regulares não trancados dentro de uma área para `GET /api/v1/busca`,
+/// reutilizando a mesma autorização, confinamento `openat2`, filtros sensíveis (`PS-A6`) e
+/// cotas de concorrência/taxa de `GET /api/v1/areas/{area}/arquivos/buscar`.
+/// Degrada para lista vazia se o chamador não tiver acesso a arquivos da VPS ou cota livre.
+pub(crate) async fn buscar_para_busca_global(
+    srv: &Srv,
+    ident: &Identidade,
+    area_id: &str,
+    termo_bruto: &str,
+    limite: usize,
+) -> Vec<ArquivoBuscaGlobal> {
+    let termo_trim = termo_bruto.trim();
+    if termo_trim.is_empty() || termo_trim.chars().count() > 120 || limite == 0 {
+        return Vec::new();
+    }
+    let Ok(ctx) = autorizar_arquivos(srv, ident, area_id, false, "").await else {
+        return Vec::new();
+    };
+    if conferir_taxa_operacao(
+        srv,
+        &ctx.ator.pessoa,
+        "arquivos_buscar",
+        TETO_REQ_MIN_BUSCA,
+        "Limite de 60 buscas/min de arquivos excedido.",
+    )
+    .is_err()
+    {
+        return Vec::new();
+    }
+    let Ok((vaga_p, vaga_g)) = pegar_vagas_operacao(
+        &srv.buscas_arquivos,
+        "buscar",
+        &ctx.ator.pessoa,
+        TETO_BUSCAS_PESSOA,
+        TETO_BUSCAS_GLOBAL,
+        "Limite de buscas simultâneas por pessoa atingido.",
+        "Limite global de buscas simultâneas atingido.",
+    ) else {
+        return Vec::new();
+    };
+
+    let termos: Vec<String> = nucleo_arquivos_eventos::texto::sem_acento_minusculo(termo_trim)
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if termos.is_empty() {
+        return Vec::new();
+    }
+
+    let raiz = ctx.raiz.clone();
+    let Ok(raiz_fd) = abrir_raiz_fd(&raiz) else {
+        return Vec::new();
+    };
+    let Ok(conf) = abrir_pasta_confinada(&raiz_fd, "", &ctx, srv) else {
+        return Vec::new();
+    };
+    drop(conf);
+
+    let termos_local = termos.clone();
+    let limite_coleta = limite.clamp(1, 100);
+    let trabalho = tokio::task::spawn_blocking(move || -> Vec<ArquivoBuscaGlobal> {
+        let (_vp, _vg) = (vaga_p, vaga_g);
+        let prazo = Instant::now() + TIMEOUT_BUSCA_GLOBAL;
+        let mut fila: Vec<String> = vec![String::new()];
+        let mut achados: Vec<ArquivoBuscaGlobal> = Vec::new();
+        let mut visitados: usize = 0;
+        let mut buf = Vec::<u8>::with_capacity(32 * 1024);
+
+        while let Some(pai_rel) = fila.pop() {
+            if Instant::now() >= prazo || visitados >= TETO_NOS_BUSCA {
+                break;
+            }
+            let alvo = if pai_rel.is_empty() {
+                "."
+            } else {
+                pai_rel.as_str()
+            };
+            let Ok(dir_fd) = openat2_confinado(
+                &raiz_fd,
+                alvo,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NONBLOCK,
+                Mode::empty(),
+                RESOLVE_CONFINADO,
+            ) else {
+                continue;
+            };
+            let mut iter = RawDir::new(&dir_fd, buf.spare_capacity_mut());
+            while let Some(res) = iter.next() {
+                if Instant::now() >= prazo || visitados >= TETO_NOS_BUSCA {
+                    break;
+                }
+                let Ok(ent) = res else { break };
+                let nome_cstr = ent.file_name();
+                let raw = nome_cstr.to_bytes();
+                if raw == b"." || raw == b".." {
+                    continue;
+                }
+                visitados += 1;
+                let (nome, nao_utf8) = match std::str::from_utf8(raw) {
+                    Ok(s) => (s.to_owned(), false),
+                    Err(_) => (escapar_nome_nao_utf8(raw), true),
+                };
+                let nome_norm = normalizar_comp_nfc_lower(&nome);
+                if PASTAS_PULAR_BUSCA.contains(&nome_norm.as_str()) {
+                    continue;
+                }
+                let rel = if pai_rel.is_empty() {
+                    nome.clone()
+                } else {
+                    format!("{pai_rel}/{nome}")
+                };
+                if classificar_sensivel(&rel) != NivelSensivel::Normal {
+                    continue;
+                }
+                let Ok(st) = statat(&dir_fd, nome_cstr, AtFlags::SYMLINK_NOFOLLOW) else {
+                    continue;
+                };
+                let ft = FileType::from_raw_mode(st.st_mode);
+                let pasta_ctx = CtxLeituraPasta {
+                    dir_fd: &dir_fd,
+                    pai_rel: &pai_rel,
+                    raiz_area: &raiz,
+                };
+                if let Some(item) =
+                    construir_item_de_stat(&rel, &nome, &st, nome_cstr, &pasta_ctx, nao_utf8)
+                {
+                    if ft != FileType::Directory
+                        && !item.trancado
+                        && item.tipo == "arquivo"
+                        && achados.len() < limite_coleta
+                    {
+                        let rel_norm = nucleo_arquivos_eventos::texto::sem_acento_minusculo(&rel);
+                        if termos_local.iter().all(|t| rel_norm.contains(t.as_str())) {
+                            achados.push(ArquivoBuscaGlobal {
+                                nome: item.nome,
+                                caminho: item.caminho,
+                                modificado_em: item.modificado_em,
+                                mtime_ms: None,
+                            });
+                        }
+                    }
+                    if ft == FileType::Directory
+                        && !item.trancado
+                        && !nao_utf8
+                        && validar_caminho_relativo(&rel, false).is_ok()
+                        && fila.len() < TETO_NOS_BUSCA
+                    {
+                        fila.push(rel);
+                    }
+                }
+            }
+        }
+        achados
+    });
+
+    let mut itens =
+        match tokio::time::timeout(TIMEOUT_BUSCA_GLOBAL + Duration::from_millis(150), trabalho)
+            .await
+        {
+            Ok(Ok(r)) => r,
+            _ => Vec::new(),
+        };
+
+    if let Some(nucleo) = srv.nucleo()
+        && let Ok(nuv) = nucleo
+            .nuvem_arquivos
+            .buscar_vinculos(
+                Some(nucleo_nuvem_arquivos::dominio::OrigemVinculo::Area),
+                &ctx.area.id,
+                termo_trim,
+                None,
+                100,
+            )
+            .await
+    {
+        let mut vistos: std::collections::HashSet<String> =
+            itens.iter().map(|it| it.caminho.clone()).collect();
+        for (v, _) in nuv {
+            if itens.len() >= limite_coleta {
+                break;
+            }
+            if v.estado_local != nucleo_nuvem_arquivos::dominio::EstadoLocalVinculo::SomenteNuvem {
+                continue;
+            }
+            if classificar_sensivel(&v.caminho_rel) != NivelSensivel::Normal
+                || v.caminho_rel.split('/').any(|seg| {
+                    let s = normalizar_comp_nfc_lower(seg);
+                    PASTAS_PULAR_BUSCA.contains(&s.as_str())
+                })
+            {
+                continue;
+            }
+            let rel_norm = nucleo_arquivos_eventos::texto::sem_acento_minusculo(&v.caminho_rel);
+            if !termos.iter().all(|t| rel_norm.contains(t.as_str())) {
+                continue;
+            }
+            if !vistos.insert(v.caminho_rel.clone()) {
+                continue;
+            }
+            let nome = v
+                .caminho_rel
+                .rsplit('/')
+                .next()
+                .unwrap_or(&v.caminho_rel)
+                .to_owned();
+            itens.push(ArquivoBuscaGlobal {
+                nome,
+                caminho: v.caminho_rel,
+                modificado_em: None,
+                mtime_ms: (v.mtime_ms > 0).then_some(v.mtime_ms),
+            });
+        }
+    }
+
+    // Nome que casa diretamente e caminhos mais rasos primeiro.
+    itens.sort_by(|a, b| {
+        let a_nome = nucleo_arquivos_eventos::texto::sem_acento_minusculo(&a.nome);
+        let b_nome = nucleo_arquivos_eventos::texto::sem_acento_minusculo(&b.nome);
+        let a_hit = termos.iter().all(|t| a_nome.contains(t.as_str()));
+        let b_hit = termos.iter().all(|t| b_nome.contains(t.as_str()));
+        b_hit
+            .cmp(&a_hit)
+            .then_with(|| {
+                a.caminho
+                    .matches('/')
+                    .count()
+                    .cmp(&b.caminho.matches('/').count())
+            })
+            .then_with(|| a.caminho.cmp(&b.caminho))
+    });
+    itens.truncate(limite_coleta);
+    itens
+}
+
 /// `GET /api/v1/areas/{area}/arquivos/texto`
 pub async fn texto(
     State(srv): State<Arc<Srv>>,

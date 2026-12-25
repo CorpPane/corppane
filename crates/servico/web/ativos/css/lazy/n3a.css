@@ -350,6 +350,45 @@
   border-top: 1px solid var(--linha);
   margin: 2px 0;
 }
+/* Tabela na resposta do chat (n3a-tabela-chat.js, #105381): caixa e barra iguais às do bloco de código */
+.md-tabela-chat { width: fit-content; max-width: 100%; min-width: 0; margin: 0 0 0.6em; border: 1px solid var(--linha); border-radius: var(--raio-1); background: var(--painel); overflow: hidden; }
+.md-tabela-cab { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 2px 4px 2px 12px; border-bottom: 1px solid var(--linha); font-size: var(--t-apoio); color: var(--apagado); }
+.md-tabela-chat .md-tabela-wrap { max-width: 100%; overflow-x: auto; }
+.md-tabela-chat .md-tabela { display: table; width: 100%; border-collapse: collapse; line-height: 1.5; }
+.md-tabela-chat .md-tabela :is(th, td) { padding: 6px 10px; border-bottom: 1px solid var(--linha); text-align: left; vertical-align: top; }
+.md-tabela-chat .md-tabela tbody tr:last-child td { border-bottom: 0; }
+.md-tabela-chat .md-tabela th { background: var(--campo); font-weight: 650; color: var(--texto); }
+.md-tabela-chat .md-tabela [data-alin="centro"] { text-align: center; }
+.md-tabela-chat .md-tabela [data-alin="dir"] { text-align: right; }
+/* Markdown completo na resposta do chat (n3a-markdown-chat.js, #105544): títulos, linha, citação e
+   alertas, listas aninhadas e de tarefa, riscado, imagem externa (só link) e prévia de imagem da área */
+.prosa :is(h1, h2, h3, h4, h5, h6) { margin: 0.9em 0 0.35em; font-family: var(--f-titulo); color: var(--texto); line-height: 1.3; letter-spacing: -0.01em; }
+.prosa > :is(h1, h2, h3, h4, h5, h6):first-child { margin-top: 0; }
+.prosa h1 { font-size: 1.32em; font-weight: 780; }
+.prosa h2 { font-size: 1.2em; font-weight: 750; }
+.prosa h3 { font-size: 1.08em; font-weight: 700; }
+.prosa :is(h4, h5, h6) { font-family: inherit; font-size: 1em; font-weight: 650; letter-spacing: 0; }
+.prosa h6 { color: var(--texto-2); }
+.prosa hr { height: 0; margin: 0.9em 0; border: 0; border-top: 1px solid var(--linha); }
+.prosa blockquote { margin: 0 0 0.6em; padding: 1px 0 1px 12px; border-left: 3px solid var(--linha-botao); color: var(--texto-2); }
+.prosa :is(blockquote, li) > :last-child { margin-bottom: 0; }
+.prosa li > :is(ul, ol) { margin: 0.15em 0 0.25em; }
+.prosa li > :is(p, .codigo-bloco, .md-tabela-chat, blockquote) { margin: 0.35em 0; }
+/* a caixa fica onde estaria o marcador (lista mista segue alinhada); só leitura, então sem os 44px de toque */
+.prosa li.md-tarefa { list-style: none; }
+.prosa li.md-tarefa > input[type="checkbox"] { width: 0.95em; height: 0.95em; min-width: 0; min-height: 0; margin: 0 0.45em 0 -1.4em; vertical-align: -0.1em; accent-color: var(--ok); }
+.prosa del { color: var(--apagado); }
+.prosa .md-alerta { padding: 6px 12px; border-radius: 0 var(--raio-1) var(--raio-1) 0; background: var(--campo); color: var(--texto); }
+.prosa .md-alerta-tit { margin: 0 0 0.2em; font-size: var(--t-apoio); font-weight: 650; }
+.prosa .md-alerta[data-alerta="dica"] { border-left-color: var(--ok); background: var(--ok-suave); }
+.prosa .md-alerta[data-alerta="importante"] { border-left-color: var(--marca-linha); background: var(--marca-suave); }
+.prosa .md-alerta[data-alerta="atencao"] { border-left-color: var(--vez); background: var(--vez-suave); }
+.prosa .md-alerta[data-alerta="cuidado"] { border-left-color: var(--erro); background: var(--erro-suave); }
+.prosa a.md-img-ext::before { content: "Imagem: "; color: var(--apagado); }
+.n3a-img-chat { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; max-width: 100%; margin: 0.3em 0; }
+.n3a-img-abrir { display: block; max-width: 100%; padding: 0; border: 1px solid var(--linha); border-radius: var(--raio-1); background: var(--campo); line-height: 0; overflow: hidden; cursor: zoom-in; }
+.n3a-img-abrir:focus-visible { outline: 2px solid var(--foco); outline-offset: 2px; }
+.n3a-img-arq { display: block; max-width: min(100%, 560px); max-height: 360px; width: auto; height: auto; object-fit: contain; }
 :is(.duv-pergunta, .duv-contexto) .md-img-bloqueada {
   display: inline-flex;
   flex-wrap: wrap;
@@ -687,6 +726,24 @@ button.ma-cab-badge.vez {
   min-height: 40px;
   width: 100%;
   max-width: 420px;
+}
+.n3a-duv-subidas-cab {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.n3a-duv-subida[data-duvida-subida-estado="subindo"] {
+  border-color: var(--marca-linha);
+}
+.n3a-duv-subida[data-duvida-subida-cautela="1"] {
+  border-color: var(--vez-linha);
+}
+.n3a-op-exec-tag {
+  font-size: var(--t-micro, 11px);
+  opacity: .9;
+  font-weight: 600;
 }
 @media (max-width: 480px) {
   .n3a-duv-perms { padding: 8px 10px; }

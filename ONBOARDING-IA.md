@@ -8,7 +8,7 @@
 
 1. **Nunca peça segredos, tokens, senhas ou chaves de API no chat.** Tudo entra por terminal local, Cofre, arquivo `0600` ou `stdin`.
 2. **Linux `x86_64` e `aarch64` (ARM64) são ambos suportados** compilando direto do código-fonte (ex.: Oracle Cloud ARM, Hetzner CAX/CPX, Hostinger, DigitalOcean, Raspberry Pi 5 / Graviton). Em VPS com menos de 6 GB de RAM, configure swap e use `CARGO_BUILD_JOBS=2`.
-3. **Nunca prometa auto-update 1-clique pela tela em instalação compilada do código-fonte.** O botão *Procurar agora* em **Configurações › Atualizações** só atua quando existe feed assinado com chaves Minisign em `[cadernos.c8_instalacao]`. Para instalações do código-fonte (x86_64 e ARM64), use sempre [`scripts/atualizar-da-fonte.sh`](scripts/atualizar-da-fonte.sh).
+3. **Atualização 1-clique pela tela funciona em x86_64 e ARM64 direto do código-fonte** (qualquer servidor Git, sem GitHub pago) assim que `[cadernos.c8_instalacao]` (`repo_dir` + `gatilho_atualizacao`) e `deploy/systemd/corppane-atualizar.path` estiverem ativos (Passo 9). Sem essa configuração em `servico.toml`, o botão *Procurar agora* fica desabilitado e a atualização pode ser feita manualmente por [`scripts/atualizar-da-fonte.sh`](scripts/atualizar-da-fonte.sh).
 4. **Antes de conectar contas por assinatura na tela (`login_assinatura`),** confira que `~/.config/motor/politica.toml` tem **ambas** as flags (`permitir_login_no_agente = true` **e** `permitir_login_conduzido = true`) e que a versão do adaptador/CLI instalada bate com `dados/agentes.toml`.
 5. Toda instalação de App isolado ou Plugin externo da Biblioteca (`catalogo/biblioteca.json`) exige auditoria em leitura do código antes de instalar.
 
@@ -26,11 +26,14 @@ O script confere arquitetura (`x86_64`/`aarch64`), `systemd`, `cgroup v2`, RAM/s
 
 ---
 
-## Passo 1 — Entrevista rápida de topologia (faça estas 6 perguntas juntas)
+## Passo 1 — Entrevista rápida de topologia (faça estas 7 perguntas juntas)
 
 Pergunte à pessoa antes de compilar ou subir qualquer serviço:
 
-1. **Onde o servidor principal (`servico`) vai rodar e quantos nós você quer conectar?**
+1. **Qual pasta de trabalho você quer usar no CorpPane (e nos nós)?**
+   - **A. Criar a pasta padrão do CorpPane (recomendado):** cria automaticamente `~/corppane/areas/trabalho` no Linux (ou `%USERPROFILE%\corppane\areas\trabalho` no Windows, ou `/srv/corppane/areas/trabalho` na VPS), grava `politica.toml` pronta e vincula automaticamente a área `trabalho` quando o nó conectar.
+   - **B. Usar uma pasta que você já tem:** informe o caminho existente (ex.: `~/meus-projetos` ou `C:\projetos`); o instalador (`--pasta` no Linux ou `-PastasPermitidas` no Windows) configura essa pasta em `politica.toml` e o portal (`Configurações › Áreas › Usar uma pasta que já tenho`) registra a área sem mover seus arquivos.
+2. **Onde o servidor principal (`servico`) vai rodar e quantos nós você quer conectar?**
    - **A. Local na própria máquina** (`localhost`, Linux / WSL2 / Docker).
    - **B. VPS Linux dedicada** (`x86_64` ou `ARM64`, Ubuntu/Debian com `systemd`).
    - **C. VPS leve 24/7 + PC desktop como núcleo pesado (recomendado):** servidor principal + rotinas 24/7 numa VPS econômica e um ou mais PCs Windows/Linux conectados como nós pareados para builds, testes e carga pesada (`[distribuicao] ligada = true`).
@@ -93,17 +96,20 @@ scripts/pilha-local.sh
 1. Provisione usuário dedicado no Linux (nunca rode agentes como `root`).
 2. Instale `servico` e `motor` em `/usr/local/bin` (ou `~/.local/bin`) e configure `servico.toml` ([`docs/servico.md`](docs/servico.md)).
 3. **Recomendado (zero erros 5xx ao atualizar/reiniciar):** habilite o socket `systemd` (`deploy/systemd/corppane-servico@.socket` + `40-soquete.conf` + `45-killmode-mixed.conf`), para que o systemd segure as conexões durante reinícios sem derrubar requisições nem rotinas.
-4. Instale e ative o serviço de usuário do `motor` (`scripts/instalar-servico.sh` e `sudo loginctl enable-linger <usuario>`).
-5. No portal, crie o primeiro convite em **Conexões › Nós** e pareie na VPS com `motor parear --convite -`.
+4. Instale e ative o serviço de usuário do `motor` com a pasta escolhida no Passo 1:
+   - **Pasta padrão do CorpPane (`~/corppane/areas/trabalho`):** `scripts/instalar-servico.sh` (cria a pasta e gera `~/.config/motor/politica.toml` automaticamente com permissão `0600`).
+   - **Pasta que já existe:** `scripts/instalar-servico.sh --pasta /caminho/da/sua/pasta`.
+   - Para manter o motor ativo após fechar a sessão SSH: `sudo loginctl enable-linger <usuario>`.
+5. No portal, crie o primeiro convite em **Conexões › Nós** e pareie na VPS com `motor parear --convite -`. Ao conectar pela primeira vez, o servidor vincula automaticamente o nó à área correspondente em `nos_areas`.
 
 ### Cenário C — VPS leve 24/7 + PC desktop como núcleo pesado (ou mais VPS Linux)
-1. **Para cada VPS/workstation Linux extra:** repita a instalação do `motor` (`docs/instalar.md`) usando sempre um convite novo (`corppane-convite:...`). O convite fixa `raiz_tls` no `pareamento.json` sem mexer em `SSL_CERT_FILE` global.
+1. **Para cada VPS/workstation Linux extra:** rode `scripts/instalar-servico.sh` (ou `--pasta <pasta-existente>`) e pareie com um convite novo (`corppane-convite:...`). O convite fixa `raiz_tls` no `pareamento.json` sem mexer em `SSL_CERT_FILE` global, e a pasta padrão é vinculada automaticamente à área ao conectar.
 2. **Para PC Windows como núcleo pesado (`docs/no-windows-processador.md`):**
-   - Suba o nó Linux no Docker Desktop + WSL2 com `deploy/no-windows/iniciar-no-processador.ps1` (ex.: `-NomeNo "pc-principal"`), declarando explicitamente as `pastas_permitidas`.
+   - Suba o nó Linux no Docker Desktop + WSL2 com `deploy/no-windows/iniciar-no-processador.ps1` (ex.: `-NomeNo "pc-principal"`). Sem `-PastasPermitidas`, o script cria automaticamente `%USERPROFILE%\corppane\areas\trabalho` (montada em `/workspaces/trabalho`, vinculada sozinha à área `trabalho`); para usar uma pasta existente, passe `-PastasPermitidas @("C:\sua-pasta")`.
    - Se o servidor estiver atrás de **Cloudflare Access**, configure Service Token (`CF-Access-Client-Id` / `CF-Access-Client-Secret`) + `x-orq-desktop-token`.
    - **Atenção a contas OAuth em múltiplos nós:** para provedores com refresh token rotativo (ex.: assinatura do Claude), conecte **independentemente em cada nó** (ou use `chave_api`). Nunca copie `.credentials.json` de um nó para outro.
 3. **Ativar distribuição de carga (`docs/distribuicao-entre-nos.md`):**
-   - Vincule os nós às áreas em **Conexões › Nós** (ou `PUT /api/v1/nos/{no}/areas/{area}`).
+   - Confira em **Conexões › Nós › Áreas** o vínculo automático criado (ou ajuste/adicione outras áreas).
    - Adicione em `servico.toml` e reinicie o `servico`:
      ```toml
      [distribuicao]
@@ -251,7 +257,9 @@ O botão **Configurações › Atualizações** funciona **1-clique direto na te
 | `A política local não libera login conduzido` | Falta `permitir_login_conduzido = true` em `politica.toml` | Adicione `permitir_login_no_agente = true` e `permitir_login_conduzido = true` em `~/.config/motor/politica.toml` (`chmod 600`) e reinicie o `motor` |
 | `A entrada da tabela não declara login_imprime_credencial = false` | Versão antiga do CorpPane antes da correção do Claude | Atualize com `scripts/atualizar-da-fonte.sh` (já traz `login_imprime_credencial = false` + `login_padroes` reais do `claude auth login`) |
 | `Permissões inseguras na pasta do perfil: bits_grupo_ou_outros` | Pasta de perfil com permissão de grupo/outros (`755`/`775`) | Corrija para `chmod 700` na raiz da pasta de perfis e garanta `umask 077` no serviço |
-| `atualizacao.nao_configurada` ao clicar *Procurar agora* | Instalação compilada do código-fonte sem feed Minisign | Comportamento esperado; atualize pelo script oficial `scripts/atualizar-da-fonte.sh` |
+| `A pasta da sessão fica na pasta de áreas, mas fora da pasta desta área (PS-A1)` | A sessão tentou abrir na pasta-mãe (`/srv/corppane/areas`) em vez da subpasta da área (`/srv/corppane/areas/trabalho`) | Use a subpasta da área (ex.: `/srv/corppane/areas/trabalho`); o portal já resolve isso automaticamente a partir de `pastas_permitidas` |
+| `CLI do provedor não está instalada neste nó (conta.provedor_desligado)` | O executável/adaptador daquele agente (ex.: `codex` + `codex-acp`) não está no `PATH` do `motor` | Instale a CLI/adaptador na máquina (o diálogo **Adicionar conta** mostra o comando) e reinicie o serviço `motor` |
+| `atualizacao.nao_configurada` / botão *Procurar agora* desabilitado | Falta `[cadernos.c8_instalacao]` (`repo_dir` + `gatilho_atualizacao`) em `servico.toml` | Siga o Passo 9 para habilitar 1-clique pela tela (qualquer Git, x86_64/ARM64) ou rode `bash scripts/atualizar-da-fonte.sh` |
 | `versão desconhecida` / fora da faixa no agente | Adaptador/CLI instalado difere de `dados/agentes.toml` | Instale a versão exata listada em `dados/agentes.toml` (ex.: `claude-agent-acp@0.119.2`) |
 | Compilação `cargo build` morta pelo kernel (`Killed` / OOM) | VPS com < 6 GB de RAM sem swap | Crie 4 GiB de swap e compile com `CARGO_BUILD_JOBS=2` |
 | Nó ou automação leva 302/403 atrás do Cloudflare Access | Sessão OAuth expirou ou redirecionou para login | Use **Service Token** (`CF-Access-Client-Id` + `CF-Access-Client-Secret`) em vez de OAuth |

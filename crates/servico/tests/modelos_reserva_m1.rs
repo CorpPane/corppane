@@ -554,7 +554,7 @@ async fn m2_troca_aplicada_vai_para_conversa_registro_e_sessao() {
         .await
         .expect("aviso mandado");
     assert!(texto.starts_with(&format!("[Mensagem automática do {NOME_DO_PRODUTO}] ")));
-    assert!(texto.contains("Claude Fable 5.2") && texto.contains("Claude Opus 5.5"));
+    assert!(texto.contains("Claude Fable 5.2") && texto.contains("Claude Opus 5.6"));
     assert!(!texto.contains("Orquestrador"));
 
     // A fila da sessão solta antes, e o aviso entra como aplicativo, nunca como pessoa.

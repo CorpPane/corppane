@@ -22,8 +22,9 @@ use crate::agentes_contas::{
     emitir_evento_provedor, encaminhar_no, erro_campo_invalido, erro_com_detalhes,
     estado_provedor_no_no, exigir_pessoa_completa, exigir_prova_agentes,
     garantir_linhas_cota_da_conta, garantir_no_em_nos_usuarios_so, marcar_provedor_desligado_no_no,
-    nome_perfil_para_conta, novo_etag, novo_id_c10, recomputar_estado_conta,
-    tentar_concluir_remocao_conta, traduzir_erro_sql, validar_campos_permitidos,
+    nome_perfil_para_conta, novo_etag, novo_id_c10, prazo_conferencia_no,
+    prazo_conferencia_no_comando_s, recomputar_estado_conta, tentar_concluir_remocao_conta,
+    traduzir_erro_sql, validar_campos_permitidos,
 };
 use crate::agentes_rotas::{
     checar_idempotencia, erro_429_retry, json_resp, ler_corpo_json, montar_conta_json,
@@ -648,8 +649,12 @@ pub(crate) async fn efetivar_importacao(
         srv,
         no_id,
         "perfil.conferir",
-        json!({ "perfil": perfil_nome, "prova_isolamento": true }),
-        Duration::from_secs(srv.cfg.prazo_comando_s.min(25)),
+        json!({
+            "perfil": perfil_nome,
+            "prova_isolamento": true,
+            "prazo_s": prazo_conferencia_no_comando_s(srv),
+        }),
+        prazo_conferencia_no(srv),
     )
     .await;
 
@@ -1310,8 +1315,12 @@ pub(crate) async fn efetivar_adocao(
         srv,
         no_id,
         "perfil.conferir",
-        json!({ "perfil": perfil, "prova_isolamento": true }),
-        Duration::from_secs(srv.cfg.prazo_comando_s.min(25)),
+        json!({
+            "perfil": perfil,
+            "prova_isolamento": true,
+            "prazo_s": prazo_conferencia_no_comando_s(srv),
+        }),
+        prazo_conferencia_no(srv),
     )
     .await;
 
@@ -1886,8 +1895,12 @@ pub(crate) async fn efetivar_prova_provedor(
         srv,
         no_id,
         "perfil.conferir",
-        json!({ "agente": provedor, "prova_isolamento": true }),
-        Duration::from_secs(srv.cfg.prazo_comando_s.min(25)),
+        json!({
+            "agente": provedor,
+            "prova_isolamento": true,
+            "prazo_s": prazo_conferencia_no_comando_s(srv),
+        }),
+        prazo_conferencia_no(srv),
     )
     .await?;
 

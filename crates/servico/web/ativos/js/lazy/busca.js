@@ -41,6 +41,7 @@ export function abrirDialogoBusca(dep) {
     ] : []),
     { rotulo: 'Recolher/expandir menu lateral', apoio: 'Ctrl+B', fn: () => sidebar && sidebar.alternarRail() },
     ...(!ehSoApps() ? [{ rotulo: 'Ir para Máquinas', apoio: 'Conexões › Máquinas', fn: () => navegar('conexoes', true, 'maquinas') }] : []),
+    { rotulo: 'Ir para Páginas publicadas', apoio: 'Páginas publicadas (/apps/publicados)', fn: () => navegar('apps', true, 'publicados') },
     { rotulo: 'Passkeys e 2FA', apoio: 'Configurações › Conta (Passkey, verificação em dois passos, senha)', fn: () => navegar('config', true, 'conta') },
     { rotulo: 'Alternar tema claro/escuro', apoio: `Agora: ${temaEfetivo()}`, fn: () => alternarTemaClaroEscuro() },
     ...(!ehSoApps() && estado.eu && estado.eu.tipo_ator === 'pessoa'

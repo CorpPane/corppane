@@ -939,14 +939,16 @@ export function criarServidor(opcoes = {}) {
     // EstadoTela (crates/regras/src/regras.rs): sem `ok`, sem lotes/avisos/funcionários soltos.
     const entregas = d.entregas || [];
     const duvidas = (d.duvidas || []).filter((x) => x.estado === undefined || x.estado === 'aberta');
+    const conversas = Array.isArray(d.conversas) ? d.conversas : [];
+    const conferir = conversas.filter((c) => c && c.conferir === true).length;
     const valor = {
       agora: Date.now(),
       area,
       aba_carregada: u.searchParams.get('aba') || null,
       contagens: {
-        por_ti: duvidas.length,
-        conferir: 0,
-        conversas_orq: 0,
+        por_ti: duvidas.length + conferir,
+        conferir,
+        conversas_orq: conversas.length,
         subir_pedem: entregas.filter((e) => e.estado === 'pronta' || e.estado === 'falhou').length,
         agendados_espera: 0,
         agendados_chama: false,
@@ -958,12 +960,27 @@ export function criarServidor(opcoes = {}) {
       itens: Array.isArray(d.itens) ? d.itens : [],
       duvidas,
       entregas,
-      conversas: [],
+      conversas,
       colisoes_calculadas: false,
     };
     // `mundo.orqEstadoAntigo`: servidor de antes da #2257, que devolve sempre o estado inteiro, sem `versao`
     if (mundo.orqEstadoAntigo) return json(res, 200, valor);
     estadoIncremental.responder(req, res, json, eu.pessoa, valor, { 'X-Versao-Ativos': versao });
+  });
+  rota('POST', '/api/orq/conversas/conferir-todas', (req, res, eu, _, corpo) => {
+    const ids = Array.isArray(corpo && corpo.ids) ? corpo.ids.map(Number).filter((n) => Number.isInteger(n) && n > 0) : [];
+    if (!ids.length || ids.length > 200) return invalido(res, 'Informe entre 1 e 200 IDs positivos de conversa.');
+    const set = new Set(ids);
+    let marcadas = 0;
+    const d = orqArea(areaAtivaDe(eu));
+    for (const c of Array.isArray(d.conversas) ? d.conversas : []) {
+      if (c && set.has(Number(c.id)) && c.conferir) {
+        c.conferir = false;
+        c.conferir_em = null;
+        marcadas++;
+      }
+    }
+    json(res, 200, { ok: true, marcadas });
   });
   rota('POST', '/api/orq/area', (req, res, eu, _, corpo) => {
     const a = String(corpo.area || 'trabalho');

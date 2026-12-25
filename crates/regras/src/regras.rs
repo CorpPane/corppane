@@ -655,9 +655,13 @@ pub enum ResultadoEntregaItem {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EntradaMudarConversa {
+    #[serde(default)]
     pub area: Option<String>,
+    #[serde(default)]
     pub fora: Option<bool>,
+    #[serde(default)]
     pub concluir: bool,
+    #[serde(default)]
     pub visto: bool,
 }
 
@@ -2783,6 +2787,20 @@ impl ServicoRegras {
             String::new()
         };
         let mut modelo = m_man.clone();
+        // Rotina não vai a agente sem `rotinas_suportadas`, nem pedido com modelo fixado: o
+        // fixado fora da lista é ignorado e o funcionário escolhe entre os permitidos.
+        let com_rotinas_item = (item.origem == "rotina")
+            .then_some(self.harness_com_rotinas.as_ref())
+            .flatten();
+        let mut forcado = !m_man.is_empty();
+        if let Some(com_rotinas) = com_rotinas_item
+            && !agente.is_empty()
+            && !com_rotinas.contains(&agente)
+        {
+            agente.clear();
+            modelo.clear();
+            forcado = false;
+        }
         let mut esforco = item.esforco_tarefa.clone();
         let mut conta = String::new();
         let opcoes_item = self.opcoes_item(item.id).await?;
@@ -2917,6 +2935,27 @@ impl ServicoRegras {
             }
         }
 
+        // Sem agente com rotina livre (ex.: Claude no limite ou sem conta e só o padrão do
+        // funcionário sobrou fora da lista): o item espera a cota/conta voltar e avisa, em vez
+        // de abrir num agente que não roda rotina (#104535, @hp-catalogo no Antigravity).
+        if let Some(com_rotinas) = com_rotinas_item {
+            let agente_ef = if agente.is_empty() {
+                "claude"
+            } else {
+                agente.as_str()
+            };
+            if !com_rotinas.iter().any(|c| c == agente_ef) {
+                let permitidos = com_rotinas.join(", ");
+                let motivo = format!(
+                    "Rotina esperando: o agente escolhido ({agente_ef}) não roda rotina e nenhum \
+                     agente que roda ({permitidos}) está livre ou com conta. Segue sozinha quando \
+                     a cota ou a conta voltar."
+                );
+                self.rotina_esperando_agente(&email, &item, &motivo).await?;
+                return Ok(ResultadoEntregaItem::Esperar);
+            }
+        }
+
         if !agente.is_empty() && !esforco.is_empty() {
             esforco = esforco_que_cabe(&opcoes_ag, &agente, &esforco);
         }
@@ -2980,8 +3019,39 @@ impl ServicoRegras {
             funcionario_id: func_id,
             area: area_ret,
             como_pessoa,
-            forcado: !m_man.is_empty(),
+            forcado,
         })
+    }
+
+    /// Devolve o item de rotina à fila (`decidido`) com o motivo e avisa no sino uma vez por
+    /// item: não há agente com rotina livre agora.
+    async fn rotina_esperando_agente(
+        &self,
+        email: &str,
+        item: &ItemDados,
+        motivo: &str,
+    ) -> Result<(), Recusa> {
+        sqlx::query(
+            "UPDATE itens SET estado = 'decidido', erro = ? \
+             WHERE id = ? AND email = ? AND estado = 'entregando'",
+        )
+        .bind(corta(motivo, 600))
+        .bind(item.id)
+        .bind(email)
+        .execute(&self.nucleo)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao devolver rotina: {e}")))?;
+        self.sino
+            .avisar(AvisoSino {
+                email: email.to_owned(),
+                texto: "Rotina esperando um agente que roda rotina".to_owned(),
+                detalhe: motivo.to_owned(),
+                grave: true,
+                caminho: "/config/agentes".to_owned(),
+                chave: format!("rotina-sem-agente-{}", item.id),
+            })
+            .await;
+        Ok(())
     }
 
     /// **R13:** Confirma entrega de um item (idempotente se já `entregue`, nunca ressuscita
@@ -6334,7 +6404,7 @@ impl ServicoRegras {
 
         // S03: Avisos de conclusão em eventos.db (janela 7 dias)
         let aviso_rows = sqlx::query(
-            "SELECT alvo, em FROM registro \
+            "SELECT alvo, em, detalhe FROM registro \
              WHERE email = ? AND acao = ? AND em >= ? \
              ORDER BY em DESC, id DESC LIMIT 300",
         )
@@ -6345,13 +6415,20 @@ impl ServicoRegras {
         .await
         .map_err(|e| Recusa::erro_interno(format!("Falha ao ler aviso-concluida: {e}")))?;
         let mut aviso_concluida_em: HashMap<i64, i64> = HashMap::new();
+        let mut aviso_concluida_detalhe: HashMap<i64, String> = HashMap::new();
         for r in aviso_rows {
             let alvo: String = col_req(&r, "alvo")?;
             let em: i64 = col_req(&r, "em")?;
+            let detalhe: String = col_req::<Option<String>>(&r, "detalhe")?.unwrap_or_default();
             if let Ok(cid) = alvo.parse::<i64>()
                 && cid > 0
             {
-                aviso_concluida_em.entry(cid).or_insert(em);
+                if let std::collections::hash_map::Entry::Vacant(e) = aviso_concluida_em.entry(cid) {
+                    e.insert(em);
+                    if !detalhe.trim().is_empty() {
+                        aviso_concluida_detalhe.insert(cid, detalhe);
+                    }
+                }
             }
         }
 
@@ -6366,12 +6443,64 @@ impl ServicoRegras {
                     Recusa::erro_interno(format!("Falha ao carregar entregas da pessoa: {e}"))
                 })?;
 
+        let mut todas_e: Vec<EntregaDados> = Vec::with_capacity(todas_e_rows.len());
+        let mut convs_fora_janela: HashSet<i64> = HashSet::new();
+        for r in todas_e_rows {
+            let e = mapear_entrega(&r)?;
+            let eh_aberta = matches!(
+                e.estado.as_str(),
+                "pronta" | "aprovada" | "subindo" | "falhou"
+            );
+            if eh_aberta && e.conversa_id > 0 && !por_id.contains_key(&e.conversa_id) {
+                convs_fora_janela.insert(e.conversa_id);
+            }
+            todas_e.push(e);
+        }
+
+        // Entregas abertas cuja conversa dona caiu fora das 400 mais recentes seguem na área certa
+        // (não podem sumir da aba Subir enquanto travam a fila do produto).
+        let mut convs_abertas_na_area: HashSet<i64> = HashSet::new();
+        if !convs_fora_janela.is_empty() {
+            let mut ids: Vec<i64> = convs_fora_janela.into_iter().collect();
+            ids.sort_unstable();
+            let placeholders = (0..ids.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql_extra = format!(
+                "SELECT id, area_trabalho FROM conversas WHERE email = ?1 AND id IN ({placeholders})"
+            );
+            let mut q_extra = sqlx::query(&sql_extra).bind(&email);
+            for cid in &ids {
+                q_extra = q_extra.bind(*cid);
+            }
+            let extra_rows = q_extra.fetch_all(&self.nucleo).await.map_err(|e| {
+                Recusa::erro_interno(format!("Falha ao conferir área de entregas abertas: {e}"))
+            })?;
+            let mut vistas_extra: HashSet<i64> = HashSet::new();
+            for r in extra_rows {
+                let cid: i64 = col_req(&r, "id")?;
+                let area_t: String = col_req(&r, "area_trabalho")?;
+                vistas_extra.insert(cid);
+                if self.area_efetiva(&area_t) == area {
+                    convs_abertas_na_area.insert(cid);
+                }
+            }
+            // Conversa removida/órfã: exibe na área da casa para nunca ficar presa invisível.
+            if area == self.cfg.area_casa {
+                for cid in ids {
+                    if !vistas_extra.contains(&cid) {
+                        convs_abertas_na_area.insert(cid);
+                    }
+                }
+            }
+        }
+
         let mut entregas_de: HashMap<i64, (usize, i64)> = HashMap::new();
         let mut ja_declaradas: HashSet<i64> = HashSet::new();
         let mut abertas_e: Vec<EntregaDados> = Vec::new();
         let mut fechadas_e: Vec<EntregaDados> = Vec::new();
-        for r in todas_e_rows {
-            let e = mapear_entrega(&r)?;
+        for e in todas_e {
             ja_declaradas.insert(e.id);
             let entry = entregas_de.entry(e.conversa_id).or_insert((0, 0));
             let eh_aberta = matches!(
@@ -6383,7 +6512,10 @@ impl ServicoRegras {
                 if e.revisao_estado == "em_revisao" {
                     esperando_colega.insert(e.conversa_id);
                 }
-                if por_id.contains_key(&e.conversa_id) && abertas_e.len() < 100 {
+                let na_area = por_id.contains_key(&e.conversa_id)
+                    || convs_abertas_na_area.contains(&e.conversa_id)
+                    || (e.conversa_id == 0 && area == self.cfg.area_casa);
+                if na_area && abertas_e.len() < 100 {
                     abertas_e.push(e);
                 }
             } else {
@@ -6835,7 +6967,14 @@ impl ServicoRegras {
                     sessao: c.sessao.clone(),
                     titulo: c.titulo.clone(),
                     area: c.area.clone(),
-                    resumo: c.resumo.clone(),
+                    resumo: if c.resumo.trim().is_empty() && conf_em.is_some() {
+                        aviso_concluida_detalhe
+                            .get(&c.id)
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        c.resumo.clone()
+                    },
                     situacao: if sub {
                         "concluida".to_owned()
                     } else {
@@ -7372,6 +7511,225 @@ mod testes_rotina_sem_harness_de_rotina {
         let (destino, conv, _) = destino_de(i5).await?;
         assert_eq!((destino.as_str(), conv), ("existente", c_anti));
 
+        bancos.fechar().await;
+        Ok(())
+    }
+
+    /// Sino de teste: guarda o que foi avisado.
+    #[derive(Default)]
+    struct SinoGravado(std::sync::Mutex<Vec<AvisoSino>>);
+
+    impl PortaSino for SinoGravado {
+        fn avisar<'a>(&'a self, aviso: AvisoSino) -> crate::conclusao::FutConclusao<'a, ()> {
+            Box::pin(async move {
+                if let Ok(mut g) = self.0.lock() {
+                    g.push(aviso);
+                }
+            })
+        }
+    }
+
+    /// Cenário do `@hp-catalogo` (#104535): funcionário cadastrado no antigravity, que não roda
+    /// rotina, com o antigravity no topo do ranking. Rotina criada pela agenda (`criar_item`
+    /// com `origem = "rotina"`, sem roteador) até a entrega.
+    async fn cenario_func_no_antigravity(
+        tmp: &std::path::Path,
+        cfg: ConfigRegras,
+    ) -> Result<
+        (
+            nucleo_fundacao::esquema::ConjuntoBancos,
+            ServicoRegras,
+            Arc<SinoGravado>,
+            PessoaAgenda,
+            i64,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        let bancos = abrir_conjunto_bancos(tmp).await?;
+        let t0 = 1_800_000_000_000i64;
+        let ana = PessoaAgenda {
+            email: "ana@exemplo.com".to_owned(),
+            nome: "Ana".to_owned(),
+            usuario: "ana".to_owned(),
+            via: "tela".to_owned(),
+            eh_ponte: false,
+        };
+        let sino = Arc::new(SinoGravado::default());
+        let svc = ServicoRegras::novo(
+            bancos.nucleo.pool.clone(),
+            bancos.eventos.pool.clone(),
+            cfg,
+            Some(sino.clone() as Arc<dyn PortaSino>),
+        )
+        .com_harness_rotinas(vec!["claude".to_owned(), "opencode".to_owned()]);
+        svc.tocar_pessoa(&ana, t0).await?;
+        let ranking = json!([
+            {"harness":"antigravity","modelo":"gemini-4-hydrogen","esforco":"high","nome":"Gemini 4 Hydrogen","score":70.0,"motivo":"Hydrogen"},
+            {"harness":"claude","modelo":"fable","esforco":"high","nome":"Claude Fable","score":65.0,"motivo":"Fable"}
+        ])
+        .to_string();
+        sqlx::query(
+            "INSERT INTO benchmarks (especialidade, fonte, ranking, proposta, atualizado_em) \
+             VALUES ('catalogo', 'artificial_analysis_v2', ?, '', ?)",
+        )
+        .bind(&ranking)
+        .bind(t0)
+        .execute(&bancos.nucleo.pool)
+        .await?;
+        let func_id: i64 = sqlx::query_scalar(
+            "INSERT INTO funcionarios (slug, nome, papel, especialidade, modo_modelo, harness, modelo, \
+             esforco, fallback_harness, fallback_modelo, criado_em, atualizado_em) \
+             VALUES ('hp-catalogo', 'Catálogo', 'executor', 'catalogo', 'benchmark', 'antigravity', \
+             'gemini-4-hydrogen', 'high', '', '', ?, ?) RETURNING id",
+        )
+        .bind(t0)
+        .bind(t0)
+        .fetch_one(&bancos.nucleo.pool)
+        .await?;
+        let criado = svc
+            .criar_item(
+                &ana,
+                &EntradaCriarItem {
+                    texto: "Rodar o catálogo das 24 h".to_owned(),
+                    funcionario_id: Some(func_id),
+                    origem: Some("rotina".to_owned()),
+                    autoridade: Some("app".to_owned()),
+                    ..Default::default()
+                },
+                false,
+                t0,
+            )
+            .await?;
+        let (estado, conv): (String, Option<i64>) =
+            sqlx::query_as("SELECT estado, conversa_id FROM itens WHERE id = ?")
+                .bind(criado.id)
+                .fetch_one(&bancos.nucleo.pool)
+                .await?;
+        assert_eq!(estado, "decidido", "sem roteador o item sai decidido");
+        assert!(conv.is_some(), "item decidido sem conversa");
+        Ok((bancos, svc, sino, ana, criado.id))
+    }
+
+    /// Funcionário em agente sem rotina: a rotina dele nasce no claude, nunca no antigravity.
+    #[tokio::test]
+    async fn rotina_de_funcionario_no_antigravity_nasce_em_agente_com_rotina()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let (bancos, svc, sino, ana, item) =
+            cenario_func_no_antigravity(tmp.path(), ConfigRegras::default()).await?;
+        let t = 1_800_000_000_000i64 + 60_000;
+        let (agente, conversa) = match svc.entregar(&ana, item, false, false, None, t).await? {
+            ResultadoEntregaItem::Nova {
+                agente, conversa, ..
+            } => (agente, conversa),
+            outro => return Err(format!("esperado Nova, veio {outro:?}").into()),
+        };
+        assert_eq!(agente, "claude");
+        let ag_conv: String = sqlx::query_scalar("SELECT agente FROM conversas WHERE id = ?")
+            .bind(conversa)
+            .fetch_one(&bancos.nucleo.pool)
+            .await?;
+        assert_eq!(ag_conv, "claude");
+        assert!(sino.0.lock().map(|g| g.is_empty()).unwrap_or(false));
+        bancos.fechar().await;
+        Ok(())
+    }
+
+    /// Claude no limite e antigravity livre: o item de rotina não cai no padrão do funcionário
+    /// (antigravity). Volta para `decidido` com o motivo, avisa no sino uma vez por item e
+    /// segue no claude quando a cota volta.
+    #[tokio::test]
+    async fn rotina_com_claude_no_limite_espera_e_avisa() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tmp = tempfile::tempdir()?;
+        let t = 1_800_000_000_000i64 + 60_000;
+        let volta = t + 3_600_000;
+        let cfg = ConfigRegras {
+            opcoes_conta_json: Some(json!({ "esgotadas": { "claude": volta } }).to_string()),
+            ..ConfigRegras::default()
+        };
+        let (bancos, svc, sino, ana, item) = cenario_func_no_antigravity(tmp.path(), cfg).await?;
+
+        for n in 0..2 {
+            let r = svc
+                .entregar(&ana, item, false, false, None, t + n * 1_000)
+                .await?;
+            assert!(
+                matches!(r, ResultadoEntregaItem::Esperar),
+                "rotina devia esperar, veio {r:?}"
+            );
+            let (estado, erro): (String, String) =
+                sqlx::query_as("SELECT estado, COALESCE(erro, '') FROM itens WHERE id = ?")
+                    .bind(item)
+                    .fetch_one(&bancos.nucleo.pool)
+                    .await?;
+            assert_eq!(estado, "decidido");
+            assert!(
+                erro.contains("antigravity") && erro.contains("não roda rotina"),
+                "motivo sem a causa: {erro}"
+            );
+        }
+        // Nenhuma conversa ficou no antigravity.
+        let no_anti: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM conversas WHERE agente = 'antigravity'")
+                .fetch_one(&bancos.nucleo.pool)
+                .await?;
+        assert_eq!(no_anti, 0);
+        {
+            let avisos = sino.0.lock().map_err(|_| "sino envenenado")?;
+            assert_eq!(
+                avisos.len(),
+                2,
+                "um aviso por tentativa (o sino deduplica pela chave)"
+            );
+            assert!(
+                avisos
+                    .iter()
+                    .all(|a| a.chave == format!("rotina-sem-agente-{item}"))
+            );
+            assert!(avisos[0].grave && avisos[0].email == ana.email);
+        }
+
+        // A cota do claude voltou: o mesmo item nasce no claude.
+        let svc_livre = ServicoRegras::novo(
+            bancos.nucleo.pool.clone(),
+            bancos.eventos.pool.clone(),
+            ConfigRegras::default(),
+            None,
+        )
+        .com_harness_rotinas(vec!["claude".to_owned(), "opencode".to_owned()]);
+        match svc_livre
+            .entregar(&ana, item, false, false, None, volta + 1)
+            .await?
+        {
+            ResultadoEntregaItem::Nova { agente, .. } => assert_eq!(agente, "claude"),
+            outro => return Err(format!("esperado Nova, veio {outro:?}").into()),
+        }
+        bancos.fechar().await;
+        Ok(())
+    }
+
+    /// Rotina com modelo fixado num agente sem rotina: o fixado é ignorado.
+    #[tokio::test]
+    async fn rotina_com_modelo_fixado_em_agente_sem_rotina_ignora_o_fixado()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let (bancos, svc, _sino, ana, item) =
+            cenario_func_no_antigravity(tmp.path(), ConfigRegras::default()).await?;
+        sqlx::query("UPDATE itens SET modelo_tarefa = 'antigravity/gemini-4-neon' WHERE id = ?")
+            .bind(item)
+            .execute(&bancos.nucleo.pool)
+            .await?;
+        let t = 1_800_000_000_000i64 + 60_000;
+        match svc.entregar(&ana, item, false, false, None, t).await? {
+            ResultadoEntregaItem::Nova {
+                agente, forcado, ..
+            } => {
+                assert_eq!(agente, "claude");
+                assert!(!forcado);
+            }
+            outro => return Err(format!("esperado Nova, veio {outro:?}").into()),
+        }
         bancos.fechar().await;
         Ok(())
     }

@@ -359,16 +359,96 @@ const MOTIVO_TITULO_PORTA = 'Serviço exposto: trocar o título pede confirmar a
  */
 export const tituloPedeConfirmacao = (p) => obj(p).modo === 'porta' && ['publico', 'senha'].includes(visibilidadeDe(p));
 
+export const FILTROS_PUB = [
+  ['todas', 'Todas'],
+  ['ativas', 'Ativas'],
+  ['publicas', 'Públicas'],
+  ['senha', 'Com senha'],
+  ['pendentes', 'Pendentes'],
+  ['desligadas', 'Desligadas'],
+];
+
+const RE_TEXTO_RUIM_PUB_G = new RegExp(RE_TEXTO_RUIM_PUB.source, 'gu');
+const limparTxtCitacao = (v) => txt(v).replace(RE_TEXTO_RUIM_PUB_G, '').replace(/\s+/g, ' ').trim();
+
+/** URL canônica de uma página publicada (domínio próprio quando houver, ou lançador do portal). */
+export function urlPublicado(p, origem) {
+  const x = obj(p);
+  const dom = limparTxtCitacao(x.dominio_proprio);
+  if (dom) return `https://${dom}/`;
+  const slug = txt(x.slug);
+  if (!slug) return '';
+  const base = typeof origem === 'string'
+    ? origem.replace(/\/+$/, '')
+    : (typeof location !== 'undefined' && location.origin && location.origin !== 'null' ? location.origin : '');
+  return `${base}/publicados/${enc(slug)}/abrir`;
+}
+
+/** Referência estruturada de página publicada para citar em qualquer conversa ou pedido à IA. */
+export function formatarCitacaoPublicado(p, origem) {
+  const x = obj(p);
+  const slug = limparTxtCitacao(x.slug);
+  const titulo = limparTxtCitacao(x.titulo || slug);
+  const partes = [`Página publicada: "${titulo || slug}"`];
+  if (slug) partes.push(`slug=${slug}`);
+  const origemRel = limparTxtCitacao(x.origem_rel);
+  const areaId = limparTxtCitacao(x.area_id);
+  if (origemRel) partes.push(`pasta=@${areaId ? `${areaId}/` : ''}${origemRel}`);
+  partes.push(`modo=${ROT_MODO[x.modo] || txt(x.modo, 'página')}`);
+  partes.push(`quem_ve=${rotuloVis(visibilidadeDe(x))}`);
+  const url = urlPublicado(x, origem);
+  if (url) partes.push(`link=${url}`);
+  return `[${partes.join(' · ')}]`;
+}
+
+/** Filtro + busca textual de páginas publicadas. */
+export function publicadoCombina(p, filtro, busca) {
+  const x = obj(p);
+  const est = txt(x.estado, 'ativo');
+  const vis = visibilidadeDe(x);
+  if (filtro === 'ativas' && est !== 'ativo') return false;
+  if (filtro === 'publicas' && !(vis === 'publico' && x.pendente_liberacao !== true)) return false;
+  if (filtro === 'senha' && vis !== 'senha') return false;
+  if (filtro === 'pendentes' && x.pendente_liberacao !== true) return false;
+  if (filtro === 'desligadas' && est !== 'desligado') return false;
+  if (!busca) return true;
+  const q = txt(busca).trim().toLowerCase();
+  if (!q) return true;
+  const pasta = x.origem_rel ? `${txt(x.area_id)}/${txt(x.origem_rel)}` : '';
+  return [x.titulo, x.slug, x.descricao, x.dominio_proprio, pasta, ROT_MODO[x.modo], rotuloVis(vis)]
+    .map((v) => txt(v).toLowerCase())
+    .some((v) => v.includes(q));
+}
+
 export class PainelPublicados {
-  constructor({ aoMudar, aoAbrirPasta, obter }) {
+  constructor({ aoMudar, aoAbrirPasta, aoCitar, aoNovoPedido, obter }) {
     carregarCssN4();
     this.obter = obter || obterDesafio;
     this.aoMudar = aoMudar || (() => {});
     this.aoAbrirPasta = aoAbrirPasta || null;
+    this.aoCitar = aoCitar || null;
+    this.aoNovoPedido = aoNovoPedido || null;
+    this.filtro = 'todas';
+    this.busca = '';
     this.rec = new Recurso((s) => ler('/api/v1/publicados', s).then((r) => r.dados), { aoMudar: () => this.aoMudar() });
+    this.campoBusca = h('input.campo', {
+      type: 'search',
+      placeholder: 'Buscar por título, slug, pasta ou domínio',
+      'aria-label': 'Buscar páginas publicadas',
+      'data-busca': 'publicados',
+    });
+    this.campoBusca.addEventListener('input', () => {
+      this.busca = this.campoBusca.value.trim().toLowerCase();
+      this.aoMudar();
+    });
   }
 
-  zerar() { this.rec.zerar(); }
+  zerar() {
+    this.filtro = 'todas';
+    this.busca = '';
+    this.campoBusca.value = '';
+    this.rec.zerar();
+  }
 
   render() {
     this.rec.carregar();
@@ -377,15 +457,29 @@ export class PainelPublicados {
       const pubs = lista(d.publicados);
       const ativos = pubs.filter((p) => txt(p.estado, 'ativo') === 'ativo').length;
       const abertos = pubs.filter((p) => visibilidadeDe(p) === 'publico' && p.pendente_liberacao !== true).length;
+      const pendentes = pubs.filter((p) => p && p.pendente_liberacao === true).length;
+      const acessos = pubs.reduce((s, p) => s + (Number(p && p.acessos_total) || 0), 0);
       // Criar exige escrita na área (autorizar_ativa): o botão fica para quem tem papel de mutar.
       const podeCriar = !!estado.eu && estado.eu.tipo_ator === 'pessoa';
+      const resumo = [
+        [ativos, 'ativos', 'ok'],
+        [abertos, 'abertos ao público', abertos ? 'vez' : ''],
+        ...(pendentes ? [[pendentes, 'esperando liberação', 'vez']] : []),
+        [num(acessos), 'acessos totais', ''],
+      ];
       const topo = h('div.n4t-secao',
-        cabSecao('Publicados', 'Pastas da área abertas num link próprio, em domínio separado do portal.',
+        cabSecao('Páginas publicadas', 'Gerencie links publicados das pastas da área, controle quem vê e cite qualquer página direto para a IA.',
           podeCriar ? botao('Publicar num link', { classe: 'primario', icone: 'link', 'data-acao': 'novo-publicado' }, () => this.novo()) : null),
-        resumoTopo([[ativos, 'ativos', 'ok'], [abertos, 'abertos ao público', abertos ? 'vez' : '']]),
+        resumoTopo(resumo),
+        pubs.length ? h('div.n4t-filtros',
+          this.campoBusca,
+          segmentos('Filtrar páginas publicadas', FILTROS_PUB, this.filtro, (v) => { this.filtro = v; this.aoMudar(); }, 'filtro-pub'),
+        ) : null,
       );
       if (!pubs.length) return [topo, vazioN4('Nada publicado ainda', 'Publique uma pasta da área e escolha quem vê.', podeCriar ? botao('Publicar num link', { classe: 'pequeno' }, () => this.novo()) : null)];
-      return [topo, h('div.n4t-grade', pubs.map((p) => this.cartao(p, admin)))];
+      const visiveis = pubs.filter((p) => publicadoCombina(p, this.filtro, this.busca));
+      if (!visiveis.length) return [topo, vazioN4('Nenhuma página com esse filtro', 'Troque o filtro ou limpe a busca.', botao('Mostrar todas', { classe: 'pequeno', 'data-acao': 'limpar-filtro-pub' }, () => { this.filtro = 'todas'; this.busca = ''; this.campoBusca.value = ''; this.aoMudar(); }))];
+      return [topo, h('div.n4t-grade', visiveis.map((p) => this.cartao(p, admin)))];
     });
   }
 
@@ -396,6 +490,7 @@ export class PainelPublicados {
     const pode = admin || (!!estado.eu && txt(p.criado_por) === txt(estado.eu.pessoa) && !!txt(p.criado_por));
     const dom = txt(p.dominio_proprio);
     const processo = p.modo === 'docker' || p.modo === 'porta';
+    const linkCopiavel = dom ? `https://${dom}/` : (abreLink(p) ? urlPublicado(p) : '');
     return h('article.cartao.orq-card.n4t-pub', { 'data-publicado': slug },
       h('div.orq-card-cab',
         h('strong', seguro(p.titulo || slug)),
@@ -428,7 +523,9 @@ export class PainelPublicados {
         abreLink(p)
           ? h('a.botao.pequeno', { href: `/publicados/${enc(slug)}/abrir`, target: '_blank', rel: 'noopener noreferrer', 'data-acao': 'abrir-publicado' }, 'Abrir link ↗')
           : botaoForaDeOnda('Abrir link', { acao: 'abrir-publicado', icone: 'externo', nome: 'publicado_abrir', motivo: ehPagina(p) ? MOTIVO_ABRIR_DESLIGADO : MOTIVO_PROGRAMA }),
-        dom ? botao('Copiar link', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-link' }, () => copiarTexto(`https://${dom}/`, avisar)) : null,
+        linkCopiavel ? botao('Copiar link', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-link' }, () => copiarTexto(linkCopiavel, avisar)) : null,
+        botao('Citar pra IA', { classe: 'primario pequeno', 'data-acao': 'citar-publicado' }, () => this.citarParaIA(p)),
+        botao('Pedir ajuste à IA', { classe: 'pequeno', 'data-acao': 'conversar-publicado' }, () => this.conversarSobre(p)),
         p.origem_rel ? botao('Ver pasta em Arquivos', { classe: 'pequeno', icone: 'pasta', 'data-acao': 'ver-pasta' }, () => (this.aoAbrirPasta ? this.aoAbrirPasta(p.origem_rel) : copiarTexto(p.origem_rel, avisar))) : null,
         // ligar (c4_apps.rs): de verdade na página (cópia e ao vivo). Republicar: só a cópia; o ao vivo
         // acompanha a pasta (422 republicar_so_foto). Programa e serviço dependem do ajudante (501).
@@ -448,6 +545,56 @@ export class PainelPublicados {
         pode && !processo ? botao('Apagar', { classe: 'perigo pequeno', icone: 'lixeira', 'data-acao': 'apagar-publicado' }, () => this.apagar(p)) : null,
       ),
     );
+  }
+
+  /** Insere a referência estruturada da página na conversa aberta (ou abre pedido na Caixa). */
+  citarParaIA(p) {
+    const citacao = formatarCitacaoPublicado(p);
+    const rotulo = txt(p.titulo || p.slug, 'página publicada');
+    if (this.aoCitar) {
+      this.aoCitar({ texto: citacao, rotulo, pedido: `Sobre ${citacao}: ` });
+      return;
+    }
+    if (this.aoNovoPedido) {
+      this.aoNovoPedido(`Sobre ${citacao}: `);
+      return;
+    }
+    copiarTexto(citacao, avisar);
+  }
+
+  /** Diálogo rápido para pedir ajustes, auditoria ou revisão da página publicada na Caixa. */
+  conversarSobre(p) {
+    const citacao = formatarCitacaoPublicado(p);
+    const nota = h('textarea.campo', {
+      rows: '3',
+      placeholder: 'Ex.: revise o texto principal, melhore o contraste no celular e confira os links.',
+      'aria-label': 'O que você quer pedir à IA sobre esta página',
+    });
+    const atalhos = [
+      ['Ajustar visual e copy', 'Revise o visual e a copy desta página e proponha melhorias diretas.'],
+      ['Revisar SEO e links', 'Confira título, meta tags, canonical e links quebrados desta página.'],
+      ['Diagnosticar problema', 'Verifique se há algum erro de carregamento, layout ou permissão nesta página.'],
+    ];
+    dialogoForm({
+      titulo: `Pedir à IA sobre ${txt(p.titulo || p.slug)}`,
+      rotuloOk: 'Enviar para a Caixa',
+      corpo: [
+        h('p.apoio', 'A citação abaixo leva o endereço, a pasta de origem e o modo da página para o agente agir sem precisar procurar.'),
+        preSeguro(citacao, 'Citação da página publicada'),
+        h('div.acoes',
+          ...atalhos.map(([rot, txtAtalho]) => botao(rot, { classe: 'pequeno', 'data-acao': 'atalho-ia-pub' }, () => { nota.value = txtAtalho; nota.focus(); })),
+          botao('Copiar citação', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-citacao-pub' }, () => copiarTexto(citacao, avisar)),
+        ),
+        h('label.rotulo', 'Instrução (opcional)', nota),
+      ],
+      enviar: async () => {
+        const extra = nota.value.trim();
+        const pedido = extra ? `Sobre ${citacao}\n\n${extra}` : `Sobre ${citacao}: `;
+        if (this.aoNovoPedido) this.aoNovoPedido(pedido);
+        else if (this.aoCitar) this.aoCitar({ texto: citacao, rotulo: txt(p.titulo || p.slug), pedido });
+        else copiarTexto(pedido, avisar);
+      },
+    });
   }
 
   /**

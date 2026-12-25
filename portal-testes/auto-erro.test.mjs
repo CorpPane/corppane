@@ -22,6 +22,8 @@ const {
   despacharErroAuto,
   zerarAutoErro,
   versaoAtivosDaAba,
+  urlOrigemDaPilha,
+  origemEhExtensao,
 } = await import(js('lazy/auto-erro.js'));
 const { estado, emitir, ouvir, limparEstado } = await import(js('estado.js'));
 
@@ -620,5 +622,117 @@ describe('auto-erro · despacho automático de agente para erros do CorpPane', (
       }
     }
     assert.deepEqual(faltando, [], `módulos referenciados inexistentes:\n${faltando.join('\n')}`);
+  });
+
+  // #105493: a carteira cripto Phantom (evmAsk.js) tenta redefinir `window.ethereum`, que outra
+  // carteira já fixou, e o erro dela caía no ouvinte global da página e abria pedido de correção.
+  const EXT_CARTEIRA = 'chrome-extension://bfnaelmomeimhlpmgjnjophhpkkoljpa/evmAsk.js';
+  const PILHA_CARTEIRA = [
+    'TypeError: Cannot redefine property: ethereum',
+    '    at Object.defineProperty (<anonymous>)',
+    `    at t.inject (${EXT_CARTEIRA}:76:5259)`,
+    `    at window.addEventListener.once (${EXT_CARTEIRA}:76:9179)`,
+  ].join('\n');
+  const NOSSO_JS = 'https://corppane.nerdofertas.com/ativos/89017a2e3d8a3a11/js/lazy/n3a-conversa.js';
+
+  test('15. Ignora erro JS lançado por extensão do navegador (carteira em window.ethereum) e mantém o erro do CorpPane (#105493)', async () => {
+    const carteira = {
+      tipo: 'js',
+      mensagem: 'Uncaught TypeError: Cannot redefine property: ethereum',
+      arquivo: EXT_CARTEIRA,
+      stack: PILHA_CARTEIRA,
+    };
+    assert.equal(urlOrigemDaPilha(PILHA_CARTEIRA), `${EXT_CARTEIRA}:76:5259`, 'pula a mensagem e o quadro nativo');
+    assert.equal(origemEhExtensao(EXT_CARTEIRA, PILHA_CARTEIRA), true);
+    assert.equal(erroEhAcionavel(carteira), false);
+    // Só a pilha (unhandledrejection não traz arquivo) ou só o arquivo (throw sem Error)
+    assert.equal(erroEhAcionavel({ ...carteira, arquivo: '' }), false);
+    assert.equal(erroEhAcionavel({ ...carteira, stack: '' }), false);
+    // Firefox, Safari (URL própria e mascarada) e Edge antigo
+    const outrosNavegadores = [
+      {
+        arquivo: 'moz-extension://0b5e3c1d-2f4a-4b6c-8d9e-1a2b3c4d5e6f/inpage.js',
+        stack: 'inject@moz-extension://0b5e3c1d-2f4a-4b6c-8d9e-1a2b3c4d5e6f/inpage.js:1:2045\n@moz-extension://0b5e3c1d-2f4a-4b6c-8d9e-1a2b3c4d5e6f/inpage.js:1:9000\n',
+      },
+      { arquivo: '', stack: 'defineProperty@[native code]\ninject@safari-web-extension://4A1B2C3D-0000-1111-2222-333344445555/evmAsk.js:76:5259' },
+      { arquivo: 'webkit-masked-url://hidden/', stack: 'inject@webkit-masked-url://hidden/:76:5259' },
+      { arquivo: 'ms-browser-extension://abc/inpage.js', stack: '' },
+    ];
+    for (const o of outrosNavegadores) {
+      assert.equal(erroEhAcionavel({ tipo: 'js', mensagem: 'TypeError: Cannot redefine property: ethereum', ...o }), false, JSON.stringify(o));
+    }
+
+    // Lançado no nosso código: extensão só mais abaixo na pilha, URL de extensão só na mensagem,
+    // arquivo e pilha discordando ou sem origem nenhuma continuam acionáveis.
+    const nossos = [
+      { arquivo: NOSSO_JS, stack: `TypeError: x is undefined\n    at abrir (${NOSSO_JS}:10:5)\n    at chrome-extension://abcdefghijklmnopabcdefghijklmnop/wrapper.js:1:1` },
+      { arquivo: '', stack: `Error: falhou ao ler chrome-extension://abc/x.js (modulo@2)\n    at ler (${NOSSO_JS}:3:7)` },
+      { arquivo: NOSSO_JS, stack: 'TypeError: x is undefined\n    at chrome-extension://abc/wrapper.js:1:1' },
+      { arquivo: '', stack: `abrir@${NOSSO_JS}:10:5\n@moz-extension://abc/inpage.js:1:1` },
+      { arquivo: '', stack: '' },
+    ];
+    for (const o of nossos) {
+      assert.equal(erroEhAcionavel({ tipo: 'js', mensagem: 'TypeError: x is undefined', ...o }), true, JSON.stringify(o));
+    }
+    assert.equal(urlOrigemDaPilha(`Error: falhou ao ler chrome-extension://abc/x.js\n    at ler (${NOSSO_JS}:3:7)`), `${NOSSO_JS}:3:7`);
+
+    const stub = criarStub();
+    const r = await despacharErroAuto(carteira, { ...stub, agora: 7_000_000 });
+    assert.equal(r.despachado, false);
+    assert.equal(r.motivo, 'nao_acionavel');
+    assert.equal(stub.enviados.length, 0);
+  });
+
+  test('16. O ouvinte global leva o arquivo do evento error: erro de extensão não abre pedido, o do CorpPane abre (#105493)', async () => {
+    const origWindow = globalThis.window;
+    const origFetch = globalThis.fetch;
+    const origBC = globalThis.BroadcastChannel;
+    const ouvintes = {};
+    const posts = [];
+    globalThis.window = {
+      addEventListener: (tipo, fn) => { ouvintes[tipo] = fn; },
+      removeEventListener: (tipo, fn) => { if (ouvintes[tipo] === fn) delete ouvintes[tipo]; },
+    };
+    globalThis.BroadcastChannel = class { postMessage() {} close() {} };
+    globalThis.fetch = async (url, opts) => {
+      posts.push({ url, opts });
+      return new Response(JSON.stringify({ ok: true, dados: { id: 4242 } }), {
+        status: 201,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+    estado.eu = { pessoa: 'leo', tipo_ator: 'pessoa', papel: 'administrador', escopo_acesso: 'completo' };
+    const { ligarAutoErro, desligarAutoErro } = await import(js('lazy/auto-erro.js'));
+    const esperar = () => new Promise((ok) => setTimeout(ok, 0));
+    try {
+      ligarAutoErro();
+      assert.equal(typeof ouvintes.error, 'function');
+      assert.equal(typeof ouvintes.unhandledrejection, 'function');
+
+      const errExt = new TypeError('Cannot redefine property: ethereum');
+      errExt.stack = PILHA_CARTEIRA;
+      ouvintes.error({ message: 'Uncaught TypeError: Cannot redefine property: ethereum', filename: EXT_CARTEIRA, lineno: 76, colno: 5259, error: errExt });
+      // Sem o objeto do erro (o navegador nem sempre entrega): o arquivo do evento basta.
+      ouvintes.error({ message: 'Uncaught TypeError: Cannot redefine property: solana', filename: EXT_CARTEIRA, lineno: 76, colno: 9179, error: null });
+      ouvintes.unhandledrejection({ reason: errExt });
+      for (let i = 0; i < 20; i += 1) await esperar();
+      assert.equal(posts.length, 0, 'erro de extensão não pode abrir pedido');
+
+      const errNosso = new TypeError("Cannot read properties of undefined (reading 'id')");
+      errNosso.stack = `TypeError: ${errNosso.message}\n    at abrir (${NOSSO_JS}:10:5)`;
+      ouvintes.error({ message: `Uncaught ${errNosso.message}`, filename: NOSSO_JS, lineno: 10, colno: 5, error: errNosso });
+      for (let i = 0; i < 20 && posts.length === 0; i += 1) await esperar();
+      assert.equal(posts.length, 1, 'erro do CorpPane continua abrindo pedido');
+      assert.equal(posts[0].url, '/api/orq/itens');
+      assert.match(String(posts[0].opts.body), /reading 'id'/);
+    } finally {
+      desligarAutoErro();
+      estado.eu = null;
+      if (origWindow === undefined) delete globalThis.window;
+      else globalThis.window = origWindow;
+      if (origBC === undefined) delete globalThis.BroadcastChannel;
+      else globalThis.BroadcastChannel = origBC;
+      globalThis.fetch = origFetch;
+    }
   });
 });

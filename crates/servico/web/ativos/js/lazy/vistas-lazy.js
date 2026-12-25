@@ -31,6 +31,7 @@ export async function instanciarVistaLazy(chave, raiz, dep) {
       aoAbrirApp: dep.aoAbrirApp,
       aoNovoPedido: dep.aoNovoPedido,
       aoAbrirPasta: dep.aoAbrirPasta,
+      aoCitar: dep.aoCitar,
       aoRecarregarApps: dep.aoRecarregarApps,
     });
   }

@@ -65,6 +65,7 @@ pub mod borda;
 pub mod borda_access;
 pub mod borda_cloudflare;
 pub mod borda_turnstile;
+pub mod busca_v1;
 pub mod c11_rede;
 pub mod c3_admin;
 pub mod c3_conta;

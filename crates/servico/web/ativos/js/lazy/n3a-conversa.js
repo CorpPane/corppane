@@ -17,6 +17,8 @@ import { Paleta, Anexos, ligarSoltar, protegerSegredos, dialogoAgendar, dialogoS
 import { mascararSegredosNaConversa, mascararSegredosNaFila } from './n3a-mascara-segredo.js';
 import { marcarLeitura, numCursor } from './n3a-leituras.js';
 import { realcarBlocosNaConversa } from './realce-codigo.js';
+import { tabelasNaProsa, copiaDoFragmento } from './n3a-tabela-chat.js';
+import { ligarMarkdownChat } from './n3a-markdown-chat.js';
 import { ligarSimbolos } from './simbolos-agentes.js';
 import { ligarTopoConversa, atualizarTopoConversa } from './n3a-topo-conversa.js';
 import { resolverIdentidadeConversa, copiarTextoSeguro } from './n3a-identidade-conversa.js';
@@ -349,6 +351,8 @@ export function ligar(c) {
   // barra técnica (W-81): contexto, cache, limite e processos em 2º plano
   c.n3aBarra = h('div.n3a-barra', { hidden: true, 'aria-label': 'Contexto, cache e processos' });
   c.faixas.after(c.n3aBarra);
+  // markdown completo na prosa (#105544) antes dos pós-processadores, que trabalham sobre ele
+  ligarMarkdownChat(c);
   ligarCaminhosCurtos(c);
   iniciarTextoChat();
   ligarCasca();
@@ -1613,7 +1617,9 @@ export function mapaRotulosCurtos(caminhos) {
   return res;
 }
 
-const RE_MD_LINK_ARQ = /\[([^\]\n]{1,500})\]\(([^()\s]{1,2048})\)/g;
+// `![alt](caminho)` (imagem) e `[](caminho)` (rótulo vazio) também: o agente entrega imagem assim (#105544)
+const RE_MD_LINK_ARQ = /(!?)\[([^\]\n]{0,500})\]\(([^()\s]{1,2048})\)/g;
+const RE_ARQ_IMAGEM = /\.(png|jpe?g|webp|gif|avif|bmp|ico|svg)$/i;
 const RE_ARQ_MD = /\.(md|markdown|mdx)$/i;
 
 function garantirCssLeitorMd() {
@@ -1852,6 +1858,29 @@ function criarChipArquivo(info, rotulo) {
   }, h('span.n3a-arq-nome-fora', rotuloVis), h('span.n3a-arq-selo', 'Fora da área'), btCopiarFora);
 }
 
+/**
+ * Prévia de imagem da área citada como `![alt](caminho)` (#105544): a imagem (clique abre no leitor)
+ * com o chip do arquivo embaixo. Só arquivo da área, pela mesma rota do leitor (CT-3: nada externo);
+ * se não carregar (404, sem permissão, área adivinhada pela pasta), fica só o chip.
+ */
+function criarImagemArquivo(info, alt) {
+  garantirCssLeitorMd();
+  const img = h('img.n3a-img-arq', {
+    src: api.urlArquivoConteudo(info.areaId, info.caminhoRel),
+    alt: alt || info.nome,
+    loading: 'lazy',
+    decoding: 'async',
+  });
+  const abrir = h('button.n3a-img-abrir', {
+    type: 'button',
+    title: `Abrir no leitor: ${info.caminhoCompleto}`,
+    'aria-label': `Abrir imagem no leitor: ${info.nome}`,
+    on: { click: () => comArquivoCitado(info, abrirArquivoCitado) },
+  }, img);
+  img.addEventListener('error', () => abrir.remove());
+  return h('span.n3a-img-chat', { 'data-caminho-completo': info.caminhoCompleto }, abrir, criarChipArquivo(info, alt || info.nome));
+}
+
 function pareceDestinoArquivo(dest) {
   if (!dest || typeof dest !== 'string') return false;
   if (/^file:\/\//i.test(dest)) return true;
@@ -1907,12 +1936,15 @@ export function processarLinksArquivosNaProsa(raiz, ctx = {}) {
       let ultimo = 0;
       let m;
       while ((m = RE_MD_LINK_ARQ.exec(txtNo))) {
-        const dest = m[2];
+        const dest = m[3];
         if (!pareceDestinoArquivo(dest)) continue;
         const info = resolverCaminhoEmArea(dest, ctx.areas ?? estado.areas, ctx.areaAtiva ?? estado.areaAtiva, ctx.pastaConversa || '');
         if (!info) continue;
-        if (m.index > ultimo) partes.push(document.createTextNode(txtNo.slice(ultimo, m.index)));
-        partes.push(criarChipArquivo(info, m[1]));
+        const imagem = !!m[1] && info.dentro && RE_ARQ_IMAGEM.test(info.caminhoRel);
+        // `!` de frase colado num link que não é imagem continua no texto
+        const antes = txtNo.slice(ultimo, m.index) + (m[1] && !imagem ? '!' : '');
+        if (antes) partes.push(document.createTextNode(antes));
+        partes.push(imagem ? criarImagemArquivo(info, m[2]) : criarChipArquivo(info, m[2] || info.nome));
         ultimo = m.index + m[0].length;
         alterados++;
       }
@@ -2024,27 +2056,31 @@ function copiarCaminhoCompleto(code) {
   copiarTextoComFeedback(code, full, `Caminho copiado: ${curto}`);
 }
 
-/** Reconstrói texto copiado substituindo caminhos encurtados pelo caminho completo. */
-export function textoCopiadoComCaminhosCompletos(raiz, sel) {
+const SEL_CAMINHO_CURTO = '.n3a-cam-curto[data-caminho-completo], .n3a-arq-chip[data-caminho-completo]';
+
+/**
+ * Cópia de um trecho da conversa que tem caminho encurtado ou tabela (#105381): `{ texto, html }`
+ * com o caminho inteiro, as quebras de linha dos blocos e as células separadas por tabulação
+ * (antes o `textContent` grudava o trecho numa linha só e a tabela não colava). `null` deixa a
+ * cópia nativa do navegador.
+ */
+export function copiaDaSelecao(raiz, sel) {
   if (!raiz || !sel || sel.isCollapsed || !sel.rangeCount) return null;
   const range = sel.getRangeAt(0);
   const comum = range.commonAncestorContainer;
   const elComum = comum && comum.nodeType === 1 ? comum : comum && comum.parentElement;
   if (!elComum || !raiz.contains(elComum)) return null;
-  const unico = typeof elComum.closest === 'function'
-    ? elComum.closest('.n3a-cam-curto[data-caminho-completo], .n3a-arq-chip[data-caminho-completo]')
-    : null;
-  if (unico) return unico.getAttribute('data-caminho-completo');
+  const unico = typeof elComum.closest === 'function' ? elComum.closest(SEL_CAMINHO_CURTO) : null;
+  if (unico) return { texto: unico.getAttribute('data-caminho-completo'), html: null };
   const frag = range.cloneContents();
-  if (frag.querySelectorAll) {
-    for (const ac of [...frag.querySelectorAll('.n3a-arq-acoes')]) ac.remove();
-  }
-  const nos = frag.querySelectorAll
-    ? [...frag.querySelectorAll('.n3a-cam-curto[data-caminho-completo], .n3a-arq-chip[data-caminho-completo]')]
-    : [];
-  if (!nos.length) return null;
-  for (const n of nos) n.textContent = n.getAttribute('data-caminho-completo') || n.textContent;
-  return frag.textContent;
+  if (!frag.querySelector || !frag.querySelector(`${SEL_CAMINHO_CURTO}, table, tr, td, th`)) return null;
+  return copiaDoFragmento(frag);
+}
+
+/** Texto copiado com os caminhos encurtados por inteiro (só o text/plain de `copiaDaSelecao`). */
+export function textoCopiadoComCaminhosCompletos(raiz, sel) {
+  const copia = copiaDaSelecao(raiz, sel);
+  return copia ? copia.texto : null;
 }
 
 function acionarCodeCaminho(code, pastaConversa) {
@@ -2068,6 +2104,8 @@ function ligarCaminhosCurtos(c) {
   const rodar = () => {
     agendado = false;
     if (!c.destruida) {
+      // antes dos outros: as células recebem os mesmos nós que eles encurtam e transformam
+      tabelasNaProsa(c.lt);
       processarLinksArquivosNaProsa(c.lt, { pastaConversa: pasta() });
       encurtarCaminhosNaProsa(c.lt, { pastaConversa: pasta() });
       realcarBlocosNaConversa(c.lt);
@@ -2099,9 +2137,10 @@ function ligarCaminhosCurtos(c) {
   });
   c.lt.addEventListener('copy', (e) => {
     if (!e.clipboardData || typeof window === 'undefined' || typeof window.getSelection !== 'function') return;
-    const completo = textoCopiadoComCaminhosCompletos(c.lt, window.getSelection());
-    if (completo !== null) {
-      e.clipboardData.setData('text/plain', completo);
+    const copia = copiaDaSelecao(c.lt, window.getSelection());
+    if (copia) {
+      e.clipboardData.setData('text/plain', copia.texto);
+      if (copia.html) e.clipboardData.setData('text/html', copia.html);
       e.preventDefault();
     }
   });

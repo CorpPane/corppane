@@ -327,6 +327,7 @@ export const api = {
   orqResponderDuvida: (id, corpo) => chamar(`/api/orq/duvidas/${enc(id)}/responder`, { metodo: 'POST', corpo, chave: novaChave() }),
   orqReabrirDuvida: (id) => chamar(`/api/orq/duvidas/${enc(id)}/reabrir`, { metodo: 'POST', corpo: {}, chave: novaChave() }),
   orqDescartarDuvida: (id) => chamar(`/api/orq/duvidas/${enc(id)}/descartar`, { metodo: 'POST', corpo: {}, chave: novaChave() }),
+  orqAprovarEntrega: (id, corpo = {}) => chamar(`/api/orq/subidas/entregas/${enc(id)}/aprovar`, { metodo: 'POST', corpo, chave: novaChave() }),
   orqAprovarLote: (corpo) => chamar('/api/orq/subidas/lotes/aprovar', { metodo: 'POST', corpo, chave: novaChave() }),
   orqMandarLote: (id) => chamar(`/api/orq/subidas/lotes/${enc(id)}/mandar`, { metodo: 'POST', corpo: {}, chave: novaChave() }),
   orqVoltarLote: (id) => chamar(`/api/orq/subidas/lotes/${enc(id)}/voltar`, { metodo: 'POST', corpo: {}, chave: novaChave() }),

@@ -221,23 +221,16 @@ describe('botão de sondar fura o cache do servidor', () => {
     assert.ok(vista.resultados.has(NO));
   });
 
-  test('Servidores: "Sondar" do nó leva um agente instalado (sem ele a rota recusa) e ?forcar=1', async () => {
+  test('Servidores: "Sondar" do nó só lê o estado do nó (GET /nos/:no/estado), sem sondar agente', async () => {
     const pedidosEstado = [];
     const el = document.createElement('div');
     document.body.append(el);
-    const itemNo = { ...no(), nome: 'Estação', ultimo_estado: { agentes: [{ agente: 'codex', instalado: false }, { agente: 'claude', instalado: true }] } };
+    const itemNo = { ...no(), nome: 'Estação', ultimo_estado: { agentes: [{ agente: 'claude', instalado: true }] } };
     const store = { estado: { situacao: 'ok', servidores_ssh: [], nos: [itemNo], totais: {} }, carregarPainel: async () => {}, aplicarEventoSse() {}, ouvir: () => () => {}, assinar: () => () => {} };
     montarPainelServidores(el, { store, apiNos: { sondar: api.sondar, noEstado: async (id) => { pedidosEstado.push(id); return { dados: {} }; } } }).atualizar();
-    const clicar = async () => {
-      el.querySelectorAll('button').find((b) => b.textContent.trim() === 'Sondar').dispatch('click');
-      await dormir(20);
-    };
-    await clicar();
-    assert.deepEqual(sondas, [{ url: `/api/v1/nos/${NO}/sondar?forcar=1`, corpo: { agente: 'claude' } }]);
-    itemNo.ultimo_estado = { agentes: [] };
-    estado.nos = [];
-    await clicar();
-    assert.deepEqual([sondas.length, pedidosEstado], [1, [NO]], 'nó sem agente: pergunta o estado ao próprio nó');
+    el.querySelectorAll('button').find((b) => b.textContent.trim() === 'Sondar').dispatch('click');
+    await dormir(20);
+    assert.deepEqual([sondas.length, pedidosEstado], [0, [NO]], 'pergunta o estado ao próprio nó e não gasta sonda de agente');
   });
 });
 

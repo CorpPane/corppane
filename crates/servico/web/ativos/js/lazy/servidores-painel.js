@@ -4,7 +4,7 @@
 import { h, botao, limpar, icone } from '../dom.js';
 import { criarAvatar } from '../avatar.js';
 import { estado, ehSoApps, souAdmin, souDonoOuAutorizado } from '../estado.js';
-import { api, ErroApi, mensagemAmigavel } from '../api.js';
+import { api, ErroApi, mensagemAmigavel, noEstadoDe } from '../api.js';
 import { abrirDialogo, confirmar, avisar } from '../dialogos.js';
 import { txt, tempoRelativo, prazo } from '../util.js';
 import {
@@ -102,6 +102,9 @@ function normalizarTelemetria(tel) {
     const uG = Math.max(0, Number(tel.ram_usada_gib) || 0);
     const pct = Math.min(100, Math.round((uG / tG) * 100));
     ram = { usado: uG, total: tG, texto: `${uG.toFixed(1)} / ${tG.toFixed(1)} GiB (${pct}%)` };
+  } else if (tel.ram_pct !== undefined && tel.ram_pct !== null && Number.isFinite(Number(tel.ram_pct))) {
+    const pct = Math.min(100, Math.max(0, Math.round(Number(tel.ram_pct))));
+    ram = { usado: pct, total: 100, texto: `${pct}%` };
   }
 
   let disco = null;
@@ -115,20 +118,56 @@ function normalizarTelemetria(tel) {
       : (uG / tG) * 100;
     const pct = Math.min(100, Math.max(0, Math.round(pctRaw)));
     disco = { usado: uG, total: tG, texto: `${uG.toFixed(1)} / ${tG.toFixed(1)} GiB (${pct}%)` };
+  } else if (tel.disco_pct !== undefined && tel.disco_pct !== null && Number.isFinite(Number(tel.disco_pct))) {
+    const pct = Math.min(100, Math.max(0, Math.round(Number(tel.disco_pct))));
+    disco = { usado: pct, total: 100, texto: `${pct}%` };
   }
 
   const temMetricas = cpuVal !== null || load1 !== null || ram !== null || disco !== null || so !== null || uptime !== null;
   return temMetricas ? { so, uptime, cpus, cpuVal, load1, loadTexto, ram, disco } : null;
 }
 
-function rotuloSonda(item) {
+function telemetriaDoNo(item) {
+  const cg = item && item.ultimo_estado && typeof item.ultimo_estado === 'object'
+    ? item.ultimo_estado.carga
+    : null;
+  if (!cg || typeof cg !== 'object') return null;
+  const tel = {};
+  if (cg.cpus !== null && cg.cpus !== undefined) tel.cpus = cg.cpus;
+  if (cg.cpu_pct !== null && cg.cpu_pct !== undefined) tel.cpu_pct = cg.cpu_pct;
+  if (cg.carga_1m !== null && cg.carga_1m !== undefined && Number.isFinite(Number(cg.carga_1m))) {
+    tel.loadavg = [Number(cg.carga_1m)];
+  }
+  if (Number(cg.mem_total_bytes) > 0 && cg.mem_disponivel_bytes !== null && cg.mem_disponivel_bytes !== undefined && Number.isFinite(Number(cg.mem_disponivel_bytes))) {
+    const totB = Number(cg.mem_total_bytes);
+    const dispB = Math.max(0, Number(cg.mem_disponivel_bytes));
+    tel.ram_total_mib = totB / 1048576;
+    tel.ram_usada_mib = Math.max(0, totB - dispB) / 1048576;
+  } else if (cg.ram_pct !== null && cg.ram_pct !== undefined && Number.isFinite(Number(cg.ram_pct))) {
+    tel.ram_pct = Number(cg.ram_pct);
+  }
+  if (Number(cg.disco_total_bytes) > 0 && cg.disco_livre_bytes !== null && cg.disco_livre_bytes !== undefined && Number.isFinite(Number(cg.disco_livre_bytes))) {
+    const totB = Number(cg.disco_total_bytes);
+    const livB = Math.max(0, Number(cg.disco_livre_bytes));
+    tel.disco_raiz_total_gib = totB / 1073741824;
+    tel.disco_raiz_usado_gib = Math.max(0, totB - livB) / 1073741824;
+    if (cg.disco_pct !== null && cg.disco_pct !== undefined) tel.disco_raiz_pct = cg.disco_pct;
+  } else if (cg.disco_pct !== null && cg.disco_pct !== undefined && Number.isFinite(Number(cg.disco_pct))) {
+    tel.disco_pct = Number(cg.disco_pct);
+  }
+  return tel;
+}
+
+function rotuloSonda(item, ehNo) {
   if (item.cache_hit) {
     const idade = Number.isFinite(Number(item.cache_idade_s))
       ? `há ${Math.round(Number(item.cache_idade_s))} s`
       : (item.verificado_em ? tempoRelativo(item.verificado_em) : 'recente');
     return `${idade} · em cache`;
   }
-  return item.verificado_em ? `sondado ${tempoRelativo(item.verificado_em)}` : 'sem sonda recente';
+  const em = item.verificado_em || (ehNo ? ((item.ultimo_estado && item.ultimo_estado.carga && item.ultimo_estado.carga.lido_em) || item.ultimo_sinal_em) : null);
+  const rel = em ? tempoRelativo(em) : '';
+  return rel ? `sondado ${rel}` : 'sem sonda recente';
 }
 
 /** Monta a sub-vista completa Conexões › Servidores (W-143, W-144, W-151). */
@@ -206,10 +245,19 @@ export function montarPainelServidores(el, deps = {}) {
     desenhar();
     try {
       if (ehNo) {
-        // A rota sonda um agente: vai o primeiro instalado. Sem nenhum, o estado pedido ao nó já diz se ele responde.
-        const e = item.ultimo_estado || estado.nos.find((x) => x.no === id)?.ultimo_estado;
-        const ag = (e?.agentes || []).find((a) => a && a.instalado);
-        await (ag ? (deps.apiNos || api).sondar(id, ag.agente, true) : (deps.apiNos || api).noEstado(id));
+        const { dados } = await (deps.apiNos || api).noEstado(id);
+        const estNo = noEstadoDe(dados);
+        if (estNo) {
+          item.ultimo_estado = estNo;
+          if (estNo.motor) item.versao_motor = estNo.motor;
+          const lidoEm = estNo.carga && typeof estNo.carga.lido_em === 'string' && estNo.carga.lido_em.trim()
+            ? estNo.carga.lido_em.trim()
+            : new Date().toISOString();
+          item.verificado_em = lidoEm;
+          item.ultimo_sinal_em = lidoEm;
+          const alvoEstado = Array.isArray(estado.nos) ? estado.nos.find((x) => x && x.no === id) : null;
+          if (alvoEstado) alvoEstado.ultimo_estado = estNo;
+        }
       } else {
         const { dados } = await apiSrv.sondar(id, { forcar: true });
         item.cache_hit = !!dados.cache_hit;
@@ -224,7 +272,7 @@ export function montarPainelServidores(el, deps = {}) {
       }
       avisar('Sondagem concluída.');
     } catch (e) {
-      avisar(mensagemAmigavel(e), true);
+      if (!(e instanceof ErroApi && e.status === 401)) avisar(mensagemAmigavel(e), true);
     } finally {
       sondando.delete(id);
       desenhar();
@@ -489,7 +537,7 @@ export function montarPainelServidores(el, deps = {}) {
       badgeAmb,
       h('span.selo', ROTULO_ESTADO_SRV[est] || est),
       h('span.srv-rtt', rtt),
-      h('span.apoio', rotuloSonda(item)),
+      h('span.apoio', rotuloSonda(item, ehNo)),
     );
 
     const seloRoot = !ehNo && item.usuario_remoto === 'root'
@@ -498,10 +546,11 @@ export function montarPainelServidores(el, deps = {}) {
       }, 'root')
       : null;
 
+    const versaoNo = item.versao_motor || (item.ultimo_estado && item.ultimo_estado.motor);
     const meta = h('div.srv-card-meta',
       !ehNo
         ? revelarSpan('mono', `${txt(item.usuario_remoto)}@${txt(item.host)}:${txt(item.porta, '22')}`)
-        : revelarSpan('mono', `nó ${txt(item.no || id)}${item.versao_motor ? ` · ${txt(item.versao_motor)}` : ''}`),
+        : revelarSpan('mono', `nó ${txt(item.no || id)}${versaoNo ? ` · ${txt(versaoNo)}` : ''}`),
       seloRoot,
       item.pasta_padrao && item.pasta_padrao !== '/' ? revelarSpan('mono', item.pasta_padrao) : null,
     );
@@ -517,9 +566,10 @@ export function montarPainelServidores(el, deps = {}) {
 
     const avisoRo = (desc || blocoTags) ? h('div.srv-info-extra', desc, blocoTags) : null;
 
-    // Telemetria real normalizada (suporta campos canônicos do backend e legado)
+    // Telemetria real normalizada (suporta campos canônicos do backend, legado e carga de Nó do Núcleo)
     let blocoTel;
-    const telN = !bloqueado ? normalizarTelemetria(item.telemetria) : null;
+    const telBruta = item.telemetria || (ehNo ? telemetriaDoNo(item) : null);
+    const telN = !bloqueado ? normalizarTelemetria(telBruta) : null;
     if (sondando.has(id)) {
       blocoTel = h('div.srv-tel-item',
         h('span.apoio', 'Sondando telemetria em tempo real…'),
@@ -557,7 +607,9 @@ export function montarPainelServidores(el, deps = {}) {
           ? 'Telemetria bloqueada até confirmar a impressão digital SHA-256.'
           : est === 'pausado'
             ? 'Servidor pausado.'
-            : 'Telemetria indisponível — clique em Sondar.';
+            : ehNo && !online
+              ? (est === 'revogado' ? 'Nó revogado.' : est === 'versao_incompativel' ? 'Versão do motor incompatível.' : 'Nó desconectado.')
+              : 'Telemetria indisponível — clique em Sondar.';
       blocoTel = h('p.apoio', motivoIndisp);
     }
 
@@ -583,7 +635,7 @@ export function montarPainelServidores(el, deps = {}) {
     const podeTerm = !ehNo && ehPessoa() && online && !bloqueado && (niv === 'operar' || niv === 'operar_com_aprovacao') && (!critico || admin);
     const podeArq = ehPessoa() && online && !bloqueado && (ehNo || niv !== 'nenhum');
     const podeConv = ehPessoa() && online && !bloqueado;
-    const podeSondar = !sondando.has(id) && !bloqueado && (ehNo || niv !== 'nenhum');
+    const podeSondar = !sondando.has(id) && !bloqueado && (ehNo ? online : niv !== 'nenhum');
 
     const acoes = h('div.srv-card-acoes',
       !ehNo ? botao('Terminal', {
@@ -606,6 +658,7 @@ export function montarPainelServidores(el, deps = {}) {
         classe: 'fantasma pequeno',
         icone: 'recarregar',
         disabled: !podeSondar,
+        title: ehNo && !online ? 'Indisponível enquanto o nó estiver desconectado.' : undefined,
       }, () => acionarSonda(item, ehNo)),
       // Ação #5: Rede EXCLUSIVAMENTE para Nó do Núcleo com tem_ajudante_rede === true
       ehNo && item.tem_ajudante_rede === true

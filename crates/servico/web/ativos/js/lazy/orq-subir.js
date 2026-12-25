@@ -224,9 +224,10 @@ export class VistaSubir {
     if (!podeEscrever() || !N3.podeDecidir('subir_aprovar')) return;
     const shaInteiro = txt(entrega.sha);
     const sha = shaInteiro.slice(0, 10);
+    const viaDonaInicial = txt(entrega.sobe) === 'dona' || Boolean(txt(entrega.migracao));
     const ok = await confirmar({
-      titulo: sha ? `Confirmar promoção ${sha}?` : 'Aprovar entrega para lote?',
-      texto: `Produto: ${txt(entrega.produto || entrega.repo)} · branch ${txt(entrega.branch)}${sha ? ` · commit ${sha}` : ''}. Este clique põe a entrega no lote; a subida segue o fluxo supervisionado.`,
+      titulo: sha ? `Confirmar promoção ${sha}?` : (viaDonaInicial ? 'Aprovar entrega?' : 'Aprovar entrega para lote?'),
+      texto: `Produto: ${txt(entrega.produto || entrega.repo)} · branch ${txt(entrega.branch)}${sha ? ` · commit ${sha}` : ''}. ${viaDonaInicial ? 'Este clique aprova e manda subir pela conversa dona (fora da release).' : 'Este clique põe a entrega no lote; a subida segue o fluxo supervisionado.'}`,
       rotuloOk: 'Aprovar',
     });
     if (!ok) return;
@@ -253,11 +254,18 @@ export class VistaSubir {
         this.render();
         return;
       }
-      // EntradaAprovarLote (subir/release.rs) lê `entregas`; `sha_esperado`/`commit_confirmado`
-      // pedem ao servidor recusar com 409 se o commit mudou (ROTAS-FALTANDO-N3B.md).
-      await api.orqAprovarLote({ entregas: [entrega.id], sha_esperado: { [entrega.id]: shaInteiro }, commit_confirmado: shaInteiro });
-      if (!aindaValido(ger, area)) return;
-      avisar('Entrega aprovada no lote.');
+      const viaDona = txt(atual.sobe) === 'dona' || Boolean(txt(atual.migracao));
+      if (viaDona) {
+        await api.orqAprovarEntrega(entrega.id, { sha_esperado: shaInteiro, commit_confirmado: shaInteiro });
+        if (!aindaValido(ger, area)) return;
+        avisar('Entrega aprovada. Enviando para a conversa dona subir.');
+      } else {
+        // EntradaAprovarLote (subir/release.rs) lê `entregas`; `sha_esperado`/`commit_confirmado`
+        // pedem ao servidor recusar com 409 se o commit mudou (ROTAS-FALTANDO-N3B.md).
+        await api.orqAprovarLote({ entregas: [entrega.id], sha_esperado: { [entrega.id]: shaInteiro }, commit_confirmado: shaInteiro });
+        if (!aindaValido(ger, area)) return;
+        avisar('Entrega aprovada no lote.');
+      }
       await this.recarregar();
     } catch (e) {
       if (aindaValido(ger, area)) avisar(mensagemAmigavel(e), true);

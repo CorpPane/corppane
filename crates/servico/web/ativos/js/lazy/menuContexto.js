@@ -741,14 +741,14 @@ export function construirMenuBotaoRail(alvo, ctx = {}) {
       id: 'abrir-vista',
       rotulo: `Abrir ${nome}`,
       icone: 'camadas',
-      acao: () => ctx.navegar && ctx.navegar(vista, { dividir: false }),
+      acao: () => ctx.navegar && ctx.navegar(vista, { dividir: false, subvista: alvo.subvista || null }),
     },
     largo ? {
       id: 'abrir-vista-lado',
       rotulo: 'Abrir ao lado',
       icone: 'dividir',
       atalho: 'Alt+Clique',
-      acao: () => ctx.navegar && ctx.navegar(vista, { dividir: true }),
+      acao: () => ctx.navegar && ctx.navegar(vista, { dividir: true, subvista: alvo.subvista || null }),
     } : null,
     link ? {
       id: 'abrir-vista-janela',
@@ -862,9 +862,14 @@ export function resolverEAbrirMenuCasca(alvo, pt, { abas, vistasLista, rotulosVi
     const vista = vistaEl.getAttribute('data-vista') || mobVista
       || (idBt === 'bt-lat-conversas' ? 'conversas' : idBt === 'bt-lat-arquivos' ? 'arquivos' : idBt === 'bt-nos-topo' ? 'conexoes' : idBt === 'bt-sino' ? 'porti' : '');
     if (vista && vistasLista.includes(vista)) {
-      const rotulo = idBt === 'bt-sino' ? 'Avisos' : (rotulosVistas[vista] || vista);
+      const subvista = vistaEl.getAttribute('data-subvista') || null;
+      const rotulo = idBt === 'bt-sino'
+        ? 'Avisos'
+        : idBt === 'aba-publicados'
+          ? 'Páginas publicadas'
+          : (rotulosVistas[vista] || vista);
       const rota = idBt === 'bt-sino' ? '/por-ti/avisos' : (vistaEl.getAttribute('href') || '');
-      abrirMenuAlvoCasca({ kind: 'botao', alvo: { tipo: 'vista', vista, rotulo, rota }, rotulo: `Opções de ${rotulo}` }, ctx, pt, vistaEl);
+      abrirMenuAlvoCasca({ kind: 'botao', alvo: { tipo: 'vista', vista, subvista, rotulo, rota }, rotulo: `Opções de ${rotulo}` }, ctx, pt, vistaEl);
     }
   }
 }

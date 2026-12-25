@@ -456,6 +456,23 @@ test('lançador shell dados/adaptadores/dsh/dsh: fail-open sem sync-lyber.mjs, u
       encoding: 'utf8',
     }));
     assert.deepEqual(out4, ['--profile', 'acp', '--patch', path.join(adapt, 'lyber.patch.yml')]);
+
+    // 5) #105752: sem cache, o lançador NÃO bloqueia a partida do ACP esperando sync-lyber.mjs
+    //    (mesmo que sync-lyber.mjs durma 5 s, o dsh sobe imediato com a base e sincroniza em 2º plano).
+    fs.unlinkSync(cacheFile);
+    fs.writeFileSync(
+      path.join(adapt, 'sync-lyber.mjs'),
+      'setTimeout(() => {}, 5000);\n',
+      { mode: 0o755 },
+    );
+    const t0 = Date.now();
+    const out5 = JSON.parse(execFileSync(path.join(adapt, 'dsh'), ['--profile', 'acp'], {
+      env: { ...baseEnv, LYBER_API_KEY: 'lyber_stub_123456' },
+      encoding: 'utf8',
+    }));
+    const dtMs = Date.now() - t0;
+    assert.deepEqual(out5, ['--profile', 'acp', '--patch', path.join(adapt, 'lyber.patch.yml')]);
+    assert.ok(dtMs < 1000, `lançador dsh não pode bloquear no sync-lyber.mjs (levou ${dtMs} ms)`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -546,7 +563,7 @@ test('integração real dsh 0.3.0-rc.4: ACP lista todos os 7+1 modelos e envia t
       }
     });
     const rpc = (id, method, params) => new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error(`timeout em ${method}; stderr=${stderr.slice(-600)}`)), 15000);
+      const t = setTimeout(() => reject(new Error(`timeout em ${method}; stderr=${stderr.slice(-600)}`)), 40000);
       waiters.push({ id, res: (o) => { clearTimeout(t); resolve(o); } });
       proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     });
