@@ -5,10 +5,10 @@
 // CSP C-8 / Trusted Types: só h() e textContent; nenhum estilo inline; nada de HTML cru.
 
 import { h, botao, limpar } from '../dom.js';
-import { chamar, cabecalhosAuth, novaChave, ErroApi, mensagemAmigavel, enc } from '../api.js';
+import { api, chamar, cabecalhosAuth, novaChave, ErroApi, mensagemAmigavel, enc } from '../api.js';
 import { abrirDialogo, avisar } from '../dialogos.js';
 import { revelarEm, contarOcultos } from '../revelar.js';
-import { estado, emitir, ouvir, souAdmin, logado, aindaValido } from '../estado.js';
+import { estado, emitir, ouvir, souAdmin, logado, aindaValido, ehSoApps } from '../estado.js';
 import { txt, bytes } from '../util.js';
 import { acharSegredos, garantirCssMascara } from './n3a-mascara-segredo.js';
 
@@ -18,6 +18,11 @@ export const MAX_ANEXOS = 10;
 export const MAX_ANEXO_BYTES = 100 * 1024 * 1024;
 export const FATIA_MAX = 8 * 1024 * 1024;
 export const MAX_ITENS_PALETA = 40;
+/** "@" (#105534): arquivos pela busca da área a partir de 2 letras, com a mesma espera da árvore (arvore-vps.js). */
+export const MIN_BUSCA_ARQUIVOS = 2;
+export const DEBOUNCE_ARQUIVOS_MS = 180;
+const LIMITE_ARQUIVOS = 200; // teto de `limite` em arquivos/buscar (1..200)
+const TETO_BUSCAS_GUARDADAS = 30;
 
 /** Folha de estilo do N3-A (uma vez por página). */
 /** Põe `no` antes de `ref` dentro de `pai`; sem `ref` (ou DOM sem before/insertBefore), no fim. */
@@ -581,6 +586,7 @@ export class Paleta {
   }
 
   fechar() {
+    this.ver++; // resposta ainda em voo (busca de arquivos com espera) não reabre a paleta fechada
     this.menu.hidden = true;
     this.menu.replaceChildren();
     this.texto.setAttribute('aria-expanded', 'false');
@@ -591,6 +597,7 @@ export class Paleta {
   /** W-95: limpa caches em memória (skills, prompts, arquivos citáveis e equipe) ao sair/401. */
   zerar() {
     this.ver++;
+    if (this.ctlArq) this.ctlArq.abort();
     this.skills = null;
     this.prompts = null;
     this.citaveis = null;
@@ -607,10 +614,19 @@ export class Paleta {
     if (!t) return this.fechar();
     this.token = t;
     const ver = ++this.ver;
-    const grupos = t.tipo === '/' ? await this.gruposBarra(t.prefixo) : await this.gruposArroba(t.prefixo);
-    if (ver !== this.ver) return;
+    const vivo = () => ver === this.ver;
+    // "@": os colegas aparecem na hora; a busca de arquivos (espera entre teclas + servidor) redesenha ao chegar
+    const grupos = t.tipo === '/'
+      ? await this.gruposBarra(t.prefixo)
+      : await this.gruposArroba(t.prefixo, vivo, (parcial) => { if (vivo()) this.mostrar(parcial, true); });
+    if (!vivo()) return;
+    this.mostrar(grupos);
+  }
+
+  /** Desenha os grupos. Vazio fecha; vazio provisório (arquivos ainda a caminho) deixa a lista como está. */
+  mostrar(grupos, provisorio = false) {
     const total = grupos.reduce((n, g) => n + g.itens.length, 0);
-    if (!total) return this.fechar();
+    if (!total) return provisorio ? undefined : this.fechar();
     let k = 0;
     const filhos = [];
     for (const g of grupos) {
@@ -670,32 +686,27 @@ export class Paleta {
     ];
   }
 
-  async gruposArroba(prefixo) {
+  /**
+   * `vivo()` diz se este pedido da paleta ainda é o da vez (a busca de arquivos não sai à toa);
+   * `parcial(grupos)`, se dado, recebe antes os colegas quando os arquivos ainda não estão à mão.
+   */
+  async gruposArroba(prefixo, vivo = () => true, parcial = null) {
     const p = prefixo.toLowerCase();
     const areaAtual = estado.areaAtiva || '';
     if (this.citaveis === null || this.citaveisArea !== areaAtual) {
-      const [arqs, equipeApi, pubs] = await Promise.all([
-        listaOpcional(`/api/v1/arquivos/citaveis?area=${enc(areaAtual)}`, 'arquivos'),
-        listaOpcional('/api/v1/equipe/agentes', 'agentes'),
-        listaOpcional('/api/v1/publicados', 'publicados'),
-      ]);
-      let equipe = equipeApi;
-      if (!equipe.length) {
-        const funcs = await listaOpcional('/api/orq/equipe', 'funcionarios');
-        equipe = funcs
-          .filter((f) => f && f.ativo !== false && (f.slug || f.identificador))
-          .map((f) => ({ id: txt(f.slug || f.identificador).replace(/^@/, ''), nome: txt(f.nome || f.cargo) }));
-      }
-      this.citaveis = { arqs, equipe, pubs };
+      this.citaveis = { equipe: null, pubs: null, raiz: null, buscas: new Map() };
       this.citaveisArea = areaAtual;
     }
-    const arqs = this.citaveis.arqs.filter((a) => a && typeof a.caminho === 'string' && a.caminho.toLowerCase().includes(p))
-      .map((a) => ({ nome: a.caminho, rotulo: `@${a.caminho}`, inserir: `@${a.caminho} ` }));
+    const c = this.citaveis;
+    if (!c.equipe) c.equipe = equipeCitavel();
+    if (!c.pubs) c.pubs = listaOpcional('/api/v1/publicados', 'publicados');
+    const busca = this.arquivosCitaveis(c, areaAtual, prefixo, vivo);
+    const [equipe, pubsLista] = await Promise.all([c.equipe, c.pubs]);
     // contrato (ROTAS §11): { agentes: [{ id, nome }] }; fallback em /api/orq/equipe; o id é o que se cita
-    const ags = this.citaveis.equipe.map((a) => a && { id: txt(a.id || a.slug).replace(/^@/, ''), nome: txt(a.nome) })
+    const ags = equipe.map((a) => a && { id: txt(a.id || a.slug).replace(/^@/, ''), nome: txt(a.nome) })
       .filter((a) => a && a.id && (a.id.toLowerCase().startsWith(p) || a.nome.toLowerCase().startsWith(p)))
       .map((a) => ({ nome: a.id, rotulo: `@${a.id}`, descricao: a.nome !== a.id ? a.nome : '', inserir: `@${a.id} ` }));
-    const pubs = (this.citaveis.pubs || [])
+    const pubs = (pubsLista || [])
       .filter((x) => x && typeof x.slug === 'string' && x.slug && (
         !p
         || x.slug.toLowerCase().includes(p)
@@ -719,11 +730,66 @@ export class Paleta {
           inserir: `[${partes.join(' · ')}] `,
         };
       });
-    return [
+    const montar = (achados) => [
       { id: 'publicados', rotulo: 'Páginas publicadas', itens: pubs.slice(0, MAX_ITENS_PALETA) },
-      { id: 'arquivos', rotulo: 'Arquivos da pasta', itens: arqs.slice(0, MAX_ITENS_PALETA) },
+      {
+        id: 'arquivos',
+        rotulo: 'Arquivos da pasta',
+        itens: achados.slice(0, MAX_ITENS_PALETA).map((a) => {
+          const cam = a.tipo === 'pasta' ? `${a.caminho}/` : a.caminho;
+          return { nome: a.caminho, rotulo: `@${cam}`, inserir: `@${cam} ` };
+        }),
+      },
       { id: 'colegas', rotulo: 'Agentes e colegas', itens: ags.slice(0, MAX_ITENS_PALETA) },
     ];
+    if (parcial && this.citaveis === c) {
+      // arquivo em cache responde antes do relógio; senão os colegas vão já e os arquivos chegam depois
+      const pronto = await Promise.race([busca, new Promise((ok) => setTimeout(ok, 0, null))]);
+      if (pronto === null) parcial(montar([]));
+    }
+    const achados = await busca;
+    if (this.citaveis !== c) return []; // trocou de área ou saiu no meio: nada da área anterior aparece
+    return montar(achados);
+  }
+
+  /**
+   * Arquivos do "@" pelas rotas da árvore da área (#105534: a tela pedia uma rota `arquivos/citaveis`
+   * que o servidor nunca teve, e o 404 virava auto-correção). Prefixo curto: itens da raiz
+   * (`arquivos/arvore`, uma vez por área). 2+ letras: `arquivos/buscar` na área inteira, depois da espera
+   * entre teclas; resultado completo de um termo contido no prefixo responde sem pedido novo.
+   */
+  async arquivosCitaveis(c, area, prefixo, vivo) {
+    if (!podeCitarArquivos(area)) return [];
+    const p = termoCitavel(prefixo);
+    if (p.length < MIN_BUSCA_ARQUIVOS) {
+      if (!c.raiz) {
+        c.raiz = api.arquivosArvore(area, '', { profundidade: 1, limite: LIMITE_ARQUIVOS })
+          .then(({ dados }) => (Array.isArray(dados.itens) ? dados.itens : []), () => {
+            c.raiz = null; // 429/403/queda: tenta de novo na próxima tecla
+            return [];
+          });
+      }
+      return filtrarCitaveis(await c.raiz, p);
+    }
+    for (const [termo, r] of c.buscas) {
+      if (!r.truncado && p.includes(termo)) return filtrarCitaveis(r.itens, p);
+    }
+    await new Promise((ok) => setTimeout(ok, DEBOUNCE_ARQUIVOS_MS));
+    if (!vivo() || this.citaveis !== c) return [];
+    if (this.ctlArq) this.ctlArq.abort();
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+    this.ctlArq = ctl;
+    try {
+      const { dados } = await api.arquivosBuscar(area, p, LIMITE_ARQUIVOS, ctl ? ctl.signal : undefined);
+      const r = { itens: Array.isArray(dados.itens) ? dados.itens : [], truncado: dados.truncado === true };
+      if (c.buscas.size >= TETO_BUSCAS_GUARDADAS) c.buscas.delete(c.buscas.keys().next().value);
+      c.buscas.set(p, r);
+      return filtrarCitaveis(r.itens, p);
+    } catch {
+      return []; // 429 (teto de buscas), 403 (conta sem arquivos) ou cancelada: o grupo some
+    } finally {
+      if (this.ctlArq === ctl) this.ctlArq = null;
+    }
   }
 
   /** Teclado (devolve true se consumiu a tecla). */
@@ -779,8 +845,44 @@ async function listaOpcional(url, campo) {
     const { dados } = await chamar(url);
     return Array.isArray(dados[campo]) ? dados[campo] : [];
   } catch {
-    return []; // rota ainda ausente (404/501) ou sem permissão: grupo some
+    // sem permissão ou fora do ar: o grupo some. 404 de rota inexistente ainda vira auto-correção
+    // (auto-erro.js): só chame rota declarada no servidor (contrato em paleta-arroba-arquivos.test.mjs).
+    return [];
   }
+}
+
+/** Colegas do "@": `/api/v1/equipe/agentes`; vazio, cai nos funcionários ativos de `/api/orq/equipe`. */
+async function equipeCitavel() {
+  const equipe = await listaOpcional('/api/v1/equipe/agentes', 'agentes');
+  if (equipe.length) return equipe;
+  const funcs = await listaOpcional('/api/orq/equipe', 'funcionarios');
+  return funcs
+    .filter((f) => f && f.ativo !== false && (f.slug || f.identificador))
+    .map((f) => ({ id: txt(f.slug || f.identificador).replace(/^@/, ''), nome: txt(f.nome || f.cargo) }));
+}
+
+/** Arquivos só com pessoa logada, Arquivos da VPS ligado e a área ativa conhecida e não arquivada (W-95, PS-A4). */
+function podeCitarArquivos(area) {
+  if (!area || !logado() || ehSoApps()) return false;
+  const cap = estado.eu && estado.eu.capacidades;
+  if (cap && cap.arquivos_vps === false) return false;
+  const areas = Array.isArray(estado.areas) ? estado.areas : [];
+  if (!areas.length) return true; // lista ainda não chegou: a área ativa padrão vale
+  const a = areas.find((x) => x && x.id === area);
+  return !!a && !a.arquivada;
+}
+
+/** Mesma comparação do servidor em arquivos/buscar (NFC + minúsculas). */
+const termoCitavel = (s) => String(s || '').normalize('NFC').toLowerCase();
+
+/** Itens com `p` no caminho, sem trancados (PS-A6): nome começando por `p` primeiro, depois os mais rasos. */
+function filtrarCitaveis(itens, p) {
+  const nome = (cam) => termoCitavel(cam.slice(cam.lastIndexOf('/') + 1));
+  return (Array.isArray(itens) ? itens : [])
+    .filter((a) => a && typeof a.caminho === 'string' && a.caminho && !a.trancado && termoCitavel(a.caminho).includes(p))
+    .map((a) => ({ a, peso: nome(a.caminho).startsWith(p) ? 0 : 1, fundo: a.caminho.split('/').length }))
+    .sort((x, y) => x.peso - y.peso || x.fundo - y.fundo || (x.a.caminho < y.a.caminho ? -1 : x.a.caminho > y.a.caminho ? 1 : 0))
+    .map((x) => x.a);
 }
 
 /** Troca [ini, fim) por `texto` e põe o cursor no fim do trecho (nunca envia). */
