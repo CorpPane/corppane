@@ -1095,7 +1095,7 @@ async fn s24_vinculado_na_duvida_envios_reemissao_e_resposta_automatica() {
 
     let amb = subir().await;
     let p = amb.porta;
-    let (pendente, vencido) = semear_s24(&amb.srv).await;
+    let (pendente, _vencido_padrao) = semear_s24(&amb.srv).await;
     let nucleo = amb.srv.banco.pool_nucleo();
     let agora = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1116,7 +1116,7 @@ async fn s24_vinculado_na_duvida_envios_reemissao_e_resposta_automatica() {
         .unwrap()
         .email;
 
-    // Semeia conversa e pedido vencido extra para testar negação após expirar e reemissão 1×.
+    // Semeia conversa e pedidos vencidos para testar negação após expirar e reemissão 1×.
     sqlx::query(
         "INSERT INTO conversas (id, email, agente, titulo, estado, sessao, area_trabalho, aberta, criado_em, atualizado_em) \
          VALUES (7701, ?1, 'dev-bot', 'Debug bot-pg-sp', 'ativa', 'ses-7701', 'trabalho', 1, ?2, ?2)",
@@ -1127,22 +1127,52 @@ async fn s24_vinculado_na_duvida_envios_reemissao_e_resposta_automatica() {
     .await
     .unwrap();
 
-    // Vincula os pedidos semeados à conversa 7701.
+    // Vincula o pedido pendente semeado à conversa 7701.
     sqlx::query(
         "UPDATE servidores_ssh_pedidos_s24 SET sessao_id = 'conversa:7701' \
-          WHERE pedido_id IN (?1, ?2)",
+          WHERE pedido_id = ?1",
     )
     .bind(&pendente)
-    .bind(&vencido)
     .execute(nucleo)
     .await
     .unwrap();
 
-    // Cria mais um vencido para testar negar expirado, e um vencido nível 3 para testar gate N3.
+    // Cria o vencido citável com `tunel_fechar` (executável sem SSH real, `ok=true`) para
+    // exercitar o caso legítimo no passo 6; além de vencidos extras para negar e gate N3.
     let repo = RepositorioServidoresSsh::novo(
         nucleo.clone(),
         amb.srv.banco.pool_eventos().clone(),
     );
+    let vencido = repo
+        .criar_pedido_s24(
+            &NovoPedidoS24Input {
+                pedido_id: "sp24_0123456789abcdef0000005".to_owned(),
+                servidor_id: "srv_0123456789abcdef0123456a".to_owned(),
+                dono_sessao: "ana@exemplo.com".to_owned(),
+                sessao_id: "conversa:7701".to_owned(),
+                turno_id: String::new(),
+                funcionario_id: None,
+                rotina_id: String::new(),
+                operacao: OperacaoS24::TunelFechar,
+                carga_canonica_json: "{\"tunel_id\":\"tnl_reem_ok_01\"}".to_owned(),
+                conteudo_cru: "tnl_reem_ok_01".to_owned(),
+                caminhos: Vec::new(),
+                conteudo_sha256: String::new(),
+                snapshot_local_rel: String::new(),
+                tamanho_payload_sftp_bytes: None,
+                motivos: vec!["contaminado_a4".to_owned()],
+                nivel_acao: NivelAcao::Nivel2,
+                contaminado_a4: true,
+                resumo_hmac: RESUMO_64.to_owned(),
+                sinais_texto_json: "[]".to_owned(),
+                mascarado: false,
+                ttl_s: 600,
+            },
+            agora - 700,
+        )
+        .await
+        .unwrap()
+        .pedido_id;
     let vencido_negar = repo
         .criar_pedido_s24(
             &NovoPedidoS24Input {
@@ -1698,9 +1728,9 @@ async fn s24_sem_limite_10min_e_autorizar_responde_duvida_vinculada_automaticame
                 turno_id: String::new(),
                 funcionario_id: None,
                 rotina_id: String::new(),
-                operacao: OperacaoS24::Executar,
-                carga_canonica_json: "{\"comando\":\"echo sem_limite\"}".to_owned(),
-                conteudo_cru: "echo sem_limite".to_owned(),
+                operacao: OperacaoS24::TunelFechar,
+                carga_canonica_json: "{\"tunel_id\":\"tnl_sem_limite_01\"}".to_owned(),
+                conteudo_cru: "tnl_sem_limite_01".to_owned(),
                 caminhos: Vec::new(),
                 conteudo_sha256: String::new(),
                 snapshot_local_rel: String::new(),
@@ -1732,9 +1762,9 @@ async fn s24_sem_limite_10min_e_autorizar_responde_duvida_vinculada_automaticame
                 turno_id: String::new(),
                 funcionario_id: None,
                 rotina_id: String::new(),
-                operacao: OperacaoS24::Executar,
-                carga_canonica_json: "{\"comando\":\"echo avulso\"}".to_owned(),
-                conteudo_cru: "echo avulso".to_owned(),
+                operacao: OperacaoS24::TunelFechar,
+                carga_canonica_json: "{\"tunel_id\":\"tnl_avulso_01\"}".to_owned(),
+                conteudo_cru: "tnl_avulso_01".to_owned(),
                 caminhos: Vec::new(),
                 conteudo_sha256: String::new(),
                 snapshot_local_rel: String::new(),
@@ -2261,4 +2291,793 @@ async fn cf_access_service_token_wire_cofre_api_sem_vazamento() {
     assert_eq!(r7.status, 422, "testar-chave token invalido + N3: {}", texto(&r7));
     assert_eq!(r7.codigo(), "servidor.cf_access_token_invalido");
     assert!(!texto(&r7).contains("canarioInvalido99999"));
+}
+
+/// Registra um nó falso conectado ao `Srv` e grava todas as chamadas `sessao.enviar` recebidas,
+/// permitindo provar que o relatório S-24 foi entregue à conversa sem se perder.
+async fn registrar_no_relato_s24(
+    srv: &Arc<Srv>,
+    no_id: &str,
+    dono: &str,
+) -> Arc<std::sync::Mutex<Vec<Value>>> {
+    use servico::banco::NOS;
+    use servico::{Conexao, Saida, travar, util};
+
+    let reg = json!({
+        "no": no_id,
+        "chave_publica": "kpub-teste-s24-relato",
+        "impressao_digital": util::sha256_hex(no_id.as_bytes()),
+        "dono": dono,
+        "autorizados": [],
+        "estado": "ativo",
+        "maquina": format!("maq-{no_id}"),
+        "usuario": "ana",
+        "criado_em": util::agora(),
+    });
+    srv.banco.gravar(NOS, no_id, &reg).unwrap();
+    servico::agentes_contas::garantir_no_em_nos_usuarios_so(srv, no_id)
+        .await
+        .unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_ftx, frx) = watch::channel(false);
+    let con = Arc::new(Conexao {
+        no: no_id.to_owned(),
+        geracao: 1,
+        saida: tx,
+        pendentes: Default::default(),
+        fechada: frx,
+        compativel: true,
+    });
+    travar(&srv.conexoes).insert(no_id.to_owned(), con.clone());
+
+    let log: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log_c = Arc::clone(&log);
+    let con_c = Arc::clone(&con);
+    tokio::spawn(async move {
+        let _keep = _ftx;
+        while let Some(msg) = rx.recv().await {
+            if let Saida::Texto(txt) = msg
+                && let Ok(v) = serde_json::from_str::<Value>(&txt)
+            {
+                log_c.lock().unwrap().push(v.clone());
+                let id = v["id"].as_str().unwrap_or_default().to_owned();
+                let envelope = json!({
+                    "v": 1,
+                    "tipo": "resposta",
+                    "id": id,
+                    "ok": true,
+                    "resultado": { "ok": true, "situacao": "enviado" },
+                });
+                if let Some(p) = travar(&con_c.pendentes).remove(&id) {
+                    let _ = p.resposta.send(envelope);
+                }
+            }
+        }
+    });
+    log
+}
+
+fn registrar_sessao_relato_s24(srv: &Srv, no_id: &str, sessao_id: &str, dono: &str) {
+    use servico::banco::SESSOES;
+    srv.banco
+        .gravar(
+            SESSOES,
+            sessao_id,
+            &json!({
+                "sessao": sessao_id,
+                "no": no_id,
+                "dono_sessao": dono,
+                "area": "trabalho",
+                "titulo": "Conversa S-24",
+                "pasta": "/tmp",
+                "agente": "claude",
+                "perfil": "padrao",
+                "estado": "ativa",
+                "criada_em": "2026-12-25T17:00:00Z",
+                "ultima_atividade": "2026-12-25T17:10:00Z",
+            }),
+        )
+        .unwrap();
+}
+
+/// Regressão de 25/12 (`corppane-s24-fecha-duvida-20261225`, casos `#102913`, `#102917` e `#102952`):
+/// 1) Pergunta com 2+ opções que não cita o pedido nunca fecha pelo relatório (nem na aprovação
+///    bem-sucedida, nem na falha, nem na negação);
+/// 2) Execução que falha (`servidor.tunel_uds_indisponivel`) nunca fecha pergunta nenhuma,
+///    nem quando a dúvida cita o pedido ou vem sem `duvida_id`;
+/// 3) Em todos esses casos (e em "Só aprovar"), o relatório vai à conversa via `sessao.enviar`
+///    e não se perde.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s24_casos_25_12_falha_e_duvida_multipla_nao_fecham_pergunta_e_entregam_na_conversa() {
+    use nucleo_servidores::dominio::modelo::{NivelAcao, OperacaoS24};
+    use nucleo_servidores::dominio::repositorio::{NovoPedidoS24Input, RepositorioServidoresSsh};
+
+    let amb = subir().await;
+    let p = amb.porta;
+    let _ = semear_s24(&amb.srv).await;
+    let nucleo = amb.srv.banco.pool_nucleo();
+    let agora = servico::util::agora_unix();
+    let ana_email = amb
+        .srv
+        .nucleo()
+        .unwrap()
+        .areas_srv
+        .resolver_identidade_sync("ana@exemplo.com")
+        .unwrap()
+        .email;
+
+    let log_no = registrar_no_relato_s24(&amb.srv, "no-s24-relato", "ana@exemplo.com").await;
+    for (cid, ses, titulo) in [
+        (104_762_i64, "ses-104762", "Super App Nerd Ofertas"),
+        (105_024_i64, "ses-105024", "Conexão OAuth Claude"),
+    ] {
+        sqlx::query(
+            "INSERT INTO conversas (id, email, agente, titulo, estado, sessao, area_trabalho, aberta, criado_em, atualizado_em) \
+             VALUES (?1, ?2, 'dev-infra', ?3, 'ativa', ?4, 'trabalho', 1, ?5, ?5)",
+        )
+        .bind(cid)
+        .bind(&ana_email)
+        .bind(titulo)
+        .bind(ses)
+        .bind(agora * 1000)
+        .execute(nucleo)
+        .await
+        .unwrap();
+        registrar_sessao_relato_s24(&amb.srv, "no-s24-relato", ses, "ana@exemplo.com");
+    }
+
+    amb.srv.avisar_persistido(
+        "permissao.pedida",
+        json!({"pedido": "sp24_12564a4b1dc4f8f008ed29a2"}),
+        "ana@exemplo.com",
+        "",
+    );
+    amb.srv.registrar_seq_entregue("ana@exemplo.com", 1);
+
+    let repo = RepositorioServidoresSsh::novo(
+        nucleo.clone(),
+        amb.srv.banco.pool_eventos().clone(),
+    );
+    let criar_pedido = |id: &str, cid: i64, op: OperacaoS24, carga: &str, cru: &str| {
+        let repo = &repo;
+        let id = id.to_owned();
+        let carga = carga.to_owned();
+        let cru = cru.to_owned();
+        async move {
+            repo.criar_pedido_s24(
+                &NovoPedidoS24Input {
+                    pedido_id: id,
+                    servidor_id: "srv_0123456789abcdef0123456a".to_owned(),
+                    dono_sessao: "ana@exemplo.com".to_owned(),
+                    sessao_id: format!("conversa:{cid}"),
+                    turno_id: String::new(),
+                    funcionario_id: None,
+                    rotina_id: String::new(),
+                    operacao: op,
+                    carga_canonica_json: carga,
+                    conteudo_cru: cru,
+                    caminhos: Vec::new(),
+                    conteudo_sha256: String::new(),
+                    snapshot_local_rel: String::new(),
+                    tamanho_payload_sftp_bytes: None,
+                    motivos: vec!["contaminado_a4".to_owned()],
+                    nivel_acao: NivelAcao::Nivel2,
+                    contaminado_a4: true,
+                    resumo_hmac: RESUMO_64.to_owned(),
+                    sinais_texto_json: "[]".to_owned(),
+                    mascarado: false,
+                    ttl_s: servico::servidores_rotas::TTL_PEDIDO_S24_S,
+                },
+                agora,
+            )
+            .await
+            .unwrap()
+            .pedido_id
+        }
+    };
+
+    let responder_ana = |pedido_id: &str, corpo: Value| {
+        let auth = bearer(TOKEN_ANA);
+        let rota = format!("/api/v1/permissoes/{pedido_id}/responder");
+        async move {
+            req(
+                p,
+                "POST",
+                &rota,
+                &[
+                    ("Authorization", auth.as_str()),
+                    ("Origin", ORIGEM_OK),
+                    ("X-Nucleo-Acao", "1"),
+                    ("Idempotency-Key", chave_nova().as_str()),
+                ],
+                &corpo.to_string(),
+            )
+            .await
+        }
+    };
+
+    let envios_para = |sessao: &str, agulha: &str| -> Vec<String> {
+        log_no
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| {
+                v["nome"] == "sessao.enviar"
+                    && v["dados"]["sessao"].as_str() == Some(sessao)
+                    && v["dados"]["texto"]
+                        .as_str()
+                        .is_some_and(|t| t.contains(agulha))
+            })
+            .filter_map(|v| v["dados"]["texto"].as_str().map(ToOwned::to_owned))
+            .collect()
+    };
+
+    let ler_duvida = |did: i64| async move {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT estado, COALESCE(resposta, '') FROM duvidas WHERE id = ?1",
+        )
+        .bind(did)
+        .fetch_one(nucleo)
+        .await
+        .unwrap()
+    };
+
+    // 1) Caso #102913 (Super App): dúvida com 3 opções sem citar o pedido + tunel_abrir falhando
+    //    com `servidor.tunel_uds_indisponivel` (sem `uid_so` em auth_contas).
+    let sp_102913 = criar_pedido(
+        "sp24_12564a4b1dc4f8f008ed29a2",
+        104_762,
+        OperacaoS24::TunelAbrir,
+        "{\"host_remoto\":\"127.0.0.1\",\"porta_remota\":5433,\"ttl_s\":900,\"descricao\":\"pixel\"}",
+        "127.0.0.1:5433 ttl=900",
+    )
+    .await;
+    let duv_102913: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, titulo, area_trabalho, criado_em) \
+         VALUES (?1, 104762, 'Posso avançar com o Super App (repo, Worker e aba Subir)?', \
+                 '[\"Autorizo criar repo + provisionar BFF\",\"Só criar repo primeiro\",\"Pausar Super App\"]', \
+                 'Super App', 'trabalho', ?2) RETURNING id",
+    )
+    .bind(&ana_email)
+    .bind(agora * 1000)
+    .fetch_one(nucleo)
+    .await
+    .unwrap();
+
+    let r1 = responder_ana(
+        &sp_102913,
+        json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1",
+            "duvida_id": duv_102913,
+            "responder_duvida": true
+        }),
+    )
+    .await;
+    assert_eq!(r1.status, 200, "{:?}", r1.json());
+    let j1 = r1.json();
+    assert_eq!(j1["situacao"], "aplicada");
+    assert_eq!(j1["resultado"]["ok"], false);
+    assert_eq!(j1["resultado"]["codigo"], "servidor.tunel_uds_indisponivel");
+    assert_eq!(j1["duvida_respondida"], false);
+    assert!(j1.get("duvida_id").is_none());
+    assert!(j1["duvida_erro"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(
+        ler_duvida(duv_102913).await,
+        ("aberta".to_owned(), String::new()),
+        "#102913 não pode fechar com falha do túnel"
+    );
+    let env1 = envios_para("ses-104762", &sp_102913);
+    assert_eq!(env1.len(), 1, "relato de falha deve ir à conversa");
+    assert!(env1[0].contains("servidor.tunel_uds_indisponivel"));
+
+    // 2) Caso #102917 (OAuth Claude): dúvida com 2 opções sem citar o pedido + tunel_abrir falhando.
+    let sp_102917 = criar_pedido(
+        "sp24_8c177a6558e5136f3a03e299",
+        105_024,
+        OperacaoS24::TunelAbrir,
+        "{\"host_remoto\":\"127.0.0.1\",\"porta_remota\":5432,\"ttl_s\":180,\"descricao\":\"pg\"}",
+        "127.0.0.1:5432 ttl=180",
+    )
+    .await;
+    let duv_102917: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, titulo, area_trabalho, criado_em) \
+         VALUES (?1, 105024, 'A conexão OAuth do Claude deve sobreviver ao logout?', \
+                 '[\"Manter sessão viva\",\"Deixar offline_access sobreviver\"]', \
+                 'OAuth Claude', 'trabalho', ?2) RETURNING id",
+    )
+    .bind(&ana_email)
+    .bind(agora * 1000)
+    .fetch_one(nucleo)
+    .await
+    .unwrap();
+
+    let r2 = responder_ana(
+        &sp_102917,
+        json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1",
+            "duvida_id": duv_102917,
+            "responder_duvida": true
+        }),
+    )
+    .await;
+    assert_eq!(r2.status, 200, "{:?}", r2.json());
+    assert_eq!(r2.json()["duvida_respondida"], false);
+    assert_eq!(
+        ler_duvida(duv_102917).await,
+        ("aberta".to_owned(), String::new()),
+        "#102917 não pode fechar com falha do túnel"
+    );
+    assert_eq!(envios_para("ses-105024", &sp_102917).len(), 1);
+
+    // 3) Regra 2 isolada: mesmo quando a dúvida TEM 1 opção e CITA explicitamente o pedido,
+    //    execução que falha NUNCA fecha a pergunta (tanto via cartão com duvida_id quanto via Envios sem duvida_id).
+    let sp_falha_cartao = criar_pedido(
+        "sp24_falhacartao0000000000001",
+        105_024,
+        OperacaoS24::TunelAbrir,
+        "{\"host_remoto\":\"127.0.0.1\",\"porta_remota\":5432,\"ttl_s\":180,\"descricao\":\"pg\"}",
+        "127.0.0.1:5432 ttl=180",
+    )
+    .await;
+    let duv_falha_cartao: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, titulo, area_trabalho, criado_em) \
+         VALUES (?1, 105024, ?2, '[\"Já aprovei\"]', 'Abrir túnel citado', 'trabalho', ?3) RETURNING id",
+    )
+    .bind(&ana_email)
+    .bind(format!("Aprove {sp_falha_cartao} para abrir o túnel."))
+    .bind(agora * 1000)
+    .fetch_one(nucleo)
+    .await
+    .unwrap();
+    let r3a = responder_ana(
+        &sp_falha_cartao,
+        json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1",
+            "duvida_id": duv_falha_cartao,
+            "responder_duvida": true
+        }),
+    )
+    .await;
+    assert_eq!(r3a.status, 200, "{:?}", r3a.json());
+    assert_eq!(r3a.json()["duvida_respondida"], false);
+    assert_eq!(
+        ler_duvida(duv_falha_cartao).await,
+        ("aberta".to_owned(), String::new()),
+        "falha nunca fecha dúvida mesmo quando citada + responder_duvida=true"
+    );
+    assert_eq!(envios_para("ses-105024", &sp_falha_cartao).len(), 1);
+
+    let sp_falha_envios = criar_pedido(
+        "sp24_falhaenvios0000000000002",
+        105_024,
+        OperacaoS24::TunelAbrir,
+        "{\"host_remoto\":\"127.0.0.1\",\"porta_remota\":5432,\"ttl_s\":180,\"descricao\":\"pg\"}",
+        "127.0.0.1:5432 ttl=180",
+    )
+    .await;
+    let duv_falha_envios: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, titulo, area_trabalho, criado_em) \
+         VALUES (?1, 105024, ?2, '[\"Já aprovei\"]', 'Abrir túnel citado 2', 'trabalho', ?3) RETURNING id",
+    )
+    .bind(&ana_email)
+    .bind(format!("Aprove {sp_falha_envios} em Envios."))
+    .bind(agora * 1000)
+    .fetch_one(nucleo)
+    .await
+    .unwrap();
+    let r3b = responder_ana(
+        &sp_falha_envios,
+        json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1"
+        }),
+    )
+    .await;
+    assert_eq!(r3b.status, 200, "{:?}", r3b.json());
+    assert!(r3b.json().get("duvida_respondida").is_none());
+    assert_eq!(
+        ler_duvida(duv_falha_envios).await,
+        ("aberta".to_owned(), String::new()),
+        "falha sem duvida_id nunca fecha dúvida citada"
+    );
+    assert_eq!(envios_para("ses-105024", &sp_falha_envios).len(), 1);
+
+    // 4) Regra 1 isolada (execução BEM-SUCEDIDA e negação): dúvida molde #102952 (3 opções,
+    //    cita o pedido ANTIGO sp24_8c177..., mas NÃO cita o pedido novo aprovado).
+    let duv_102952: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, titulo, area_trabalho, criado_em) \
+         VALUES (?1, 105024, ?2, \
+                 '[\"Não: manter sessão viva\",\"Sim (recomendado): valer até desconectar\",\"Sim: quero ver antes\"]', \
+                 'Reabertura #102917', 'trabalho', ?3) RETURNING id",
+    )
+    .bind(&ana_email)
+    .bind(format!(
+        "Reabertura da #102917 (fechou no pedido antigo {sp_102917}). Posso fazer a conexão valer até desconectar?"
+    ))
+    .bind(agora * 1000)
+    .fetch_one(nucleo)
+    .await
+    .unwrap();
+
+    // 4a) Aprovar pedido colateral com execução BEM-SUCEDIDA + responder_duvida=true -> NÃO fecha.
+    let sp_ok_colat = criar_pedido(
+        "sp24_okcolateral0000000000003",
+        105_024,
+        OperacaoS24::TunelFechar,
+        "{\"tunel_id\":\"tnl_colat_ok\"}",
+        "tnl_colat_ok",
+    )
+    .await;
+    let r4a = responder_ana(
+        &sp_ok_colat,
+        json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1",
+            "duvida_id": duv_102952,
+            "responder_duvida": true
+        }),
+    )
+    .await;
+    assert_eq!(r4a.status, 200, "{:?}", r4a.json());
+    let j4a = r4a.json();
+    assert_eq!(j4a["situacao"], "aplicada");
+    assert_eq!(j4a["duvida_respondida"], false);
+    assert!(j4a.get("duvida_id").is_none());
+    assert!(j4a["duvida_erro"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(
+        ler_duvida(duv_102952).await,
+        ("aberta".to_owned(), String::new()),
+        "pergunta de 3 opções que cita só pedido antigo não fecha por pedido colateral bem-sucedido"
+    );
+    let env4a = envios_para("ses-105024", &sp_ok_colat);
+    assert_eq!(env4a.len(), 1, "relato bem-sucedido colateral deve ir à conversa");
+    assert!(env4a[0].contains("aprovada e executada na tela"));
+
+    // 4b) Negar pedido colateral com responder_duvida=true na mesma dúvida -> também NÃO fecha.
+    let sp_neg_colat = criar_pedido(
+        "sp24_negcolateral000000000004",
+        105_024,
+        OperacaoS24::TunelFechar,
+        "{\"tunel_id\":\"tnl_colat_neg\"}",
+        "tnl_colat_neg",
+    )
+    .await;
+    let r4b = responder_ana(
+        &sp_neg_colat,
+        json!({
+            "opcao": "negar",
+            "resumo": RESUMO_64,
+            "duvida_id": duv_102952,
+            "responder_duvida": true
+        }),
+    )
+    .await;
+    assert_eq!(r4b.status, 200, "{:?}", r4b.json());
+    assert_eq!(r4b.json()["situacao"], "negada");
+    assert_eq!(r4b.json()["duvida_respondida"], false);
+    assert_eq!(
+        ler_duvida(duv_102952).await,
+        ("aberta".to_owned(), String::new()),
+        "negação colateral em dúvida de 3 opções não fecha a pergunta"
+    );
+    let env4b = envios_para("ses-105024", &sp_neg_colat);
+    assert_eq!(env4b.len(), 1);
+    assert!(env4b[0].contains("NEGADA"));
+
+    // 4c) "Só aprovar" (duvida_id preenchido, responder_duvida=false): mantém dúvida aberta e
+    //     entrega o relato na conversa sem perder.
+    let sp_so_aprovar = criar_pedido(
+        "sp24_soaprovar000000000000005",
+        105_024,
+        OperacaoS24::TunelFechar,
+        "{\"tunel_id\":\"tnl_so_aprovar\"}",
+        "tnl_so_aprovar",
+    )
+    .await;
+    let r4c = responder_ana(
+        &sp_so_aprovar,
+        json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1",
+            "duvida_id": duv_102952,
+            "responder_duvida": false
+        }),
+    )
+    .await;
+    assert_eq!(r4c.status, 200, "{:?}", r4c.json());
+    assert!(r4c.json().get("duvida_respondida").is_none());
+    assert_eq!(
+        ler_duvida(duv_102952).await,
+        ("aberta".to_owned(), String::new())
+    );
+    assert_eq!(
+        envios_para("ses-105024", &sp_so_aprovar).len(),
+        1,
+        "Só aprovar no cartão da dúvida deve entregar o relato na conversa"
+    );
+}
+
+/// Caso `#102952` (25/12): comando SSH que executou (`ok=true`), mas terminou com `codigo_saida=1`
+/// (`sudo: user 'postgres' not found`) ou por sinal NUNCA fecha pergunta nenhuma (nem citada, nem
+/// com `responder_duvida=true`); vai apenas para a conversa. Quando termina com `codigo_saida=0`
+/// e a pergunta cita o pedido, fecha normalmente.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s24_caso_102952_executar_codigo_saida_nao_zero_nunca_fecha_pergunta() {
+    use nucleo_servidores::dominio::modelo::{NivelAcao, OperacaoS24};
+    use nucleo_servidores::dominio::repositorio::{NovoPedidoS24Input, RepositorioServidoresSsh};
+    use servico::autenticacao::Ator;
+    use servico::servidores_rotas::{aplicar_desfecho_s24_para_teste, execucao_s24_bem_sucedida};
+
+    let amb = subir().await;
+    let _ = semear_s24(&amb.srv).await;
+    let nucleo = amb.srv.banco.pool_nucleo();
+    let agora = servico::util::agora_unix();
+    let ana_email = amb
+        .srv
+        .nucleo()
+        .unwrap()
+        .areas_srv
+        .resolver_identidade_sync("ana@exemplo.com")
+        .unwrap()
+        .email;
+
+    let log_no = registrar_no_relato_s24(&amb.srv, "no-s24-102952", "ana@exemplo.com").await;
+    sqlx::query(
+        "INSERT INTO conversas (id, email, agente, titulo, estado, sessao, area_trabalho, aberta, criado_em, atualizado_em) \
+         VALUES (105024, ?1, 'dev-bot', 'Bot PG SP', 'ativa', 'ses-105024-exec', 'trabalho', 1, ?2, ?2)",
+    )
+    .bind(&ana_email)
+    .bind(agora * 1000)
+    .execute(nucleo)
+    .await
+    .unwrap();
+    registrar_sessao_relato_s24(&amb.srv, "no-s24-102952", "ses-105024-exec", "ana@exemplo.com");
+
+    let repo = RepositorioServidoresSsh::novo(
+        nucleo.clone(),
+        amb.srv.banco.pool_eventos().clone(),
+    );
+    let pedido_exec = repo
+        .criar_pedido_s24(
+            &NovoPedidoS24Input {
+                pedido_id: "sp24_9de4521d134e416901018715".to_owned(),
+                servidor_id: "srv_0123456789abcdef0123456a".to_owned(),
+                dono_sessao: "ana@exemplo.com".to_owned(),
+                sessao_id: "conversa:105024".to_owned(),
+                turno_id: String::new(),
+                funcionario_id: None,
+                rotina_id: String::new(),
+                operacao: OperacaoS24::Executar,
+                carga_canonica_json: "{\"comando\":\"sudo -u postgres psql -c 'SELECT 1'\"}".to_owned(),
+                conteudo_cru: "sudo -u postgres psql -c 'SELECT 1'".to_owned(),
+                caminhos: Vec::new(),
+                conteudo_sha256: String::new(),
+                snapshot_local_rel: String::new(),
+                tamanho_payload_sftp_bytes: None,
+                motivos: vec!["comando_privilegiado".to_owned()],
+                nivel_acao: NivelAcao::Nivel3,
+                contaminado_a4: false,
+                resumo_hmac: RESUMO_64.to_owned(),
+                sinais_texto_json: "[]".to_owned(),
+                mascarado: false,
+                ttl_s: servico::servidores_rotas::TTL_PEDIDO_S24_S,
+            },
+            agora,
+        )
+        .await
+        .unwrap();
+
+    let ator = Ator {
+        pessoa: "ana@exemplo.com".to_owned(),
+        nome: "Ana".to_owned(),
+        papel: Papel::Administrador,
+        tipo_ator: TipoAtor::Pessoa,
+        escopos: Vec::new(),
+    };
+
+    let v_rc1 = json!({
+        "ok": true,
+        "codigo_saida": 1,
+        "sinal": null,
+        "duracao_ms": 769,
+        "truncado": false,
+        "bytes_totais": 32,
+        "saida_cercada": "<saida-servidor-remoto servidor=\"bot-pg-sp\" fonte=\"executar.stderr\">\nsudo: user 'postgres' not found\n</saida-servidor-remoto>",
+        "sinais_texto": []
+    });
+    assert!(!execucao_s24_bem_sucedida(OperacaoS24::Executar, true, &v_rc1));
+
+    let duv_102952: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, titulo, area_trabalho, criado_em) \
+         VALUES (?1, 105024, 'Posso fazer a conexão valer até desconectar?', \
+                 '[\"Não\",\"Sim (recomendado)\",\"Sim, ver antes\"]', \
+                 'Reabertura #102917', 'trabalho', ?2) RETURNING id",
+    )
+    .bind(&ana_email)
+    .bind(agora * 1000)
+    .fetch_one(nucleo)
+    .await
+    .unwrap();
+
+    let duv_citada: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, titulo, area_trabalho, criado_em) \
+         VALUES (?1, 105024, ?2, '[\"Aprovar comando\",\"Cancelar\"]', \
+                 'Rodar diagnóstico SQL', 'trabalho', ?3) RETURNING id",
+    )
+    .bind(&ana_email)
+    .bind(format!(
+        "Aprove {} para rodar o diagnóstico SQL no bot-pg-sp.",
+        pedido_exec.pedido_id
+    ))
+    .bind(agora * 1000)
+    .fetch_one(nucleo)
+    .await
+    .unwrap();
+
+    let ler_duvida = |did: i64| async move {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT estado, COALESCE(resposta, '') FROM duvidas WHERE id = ?1",
+        )
+        .bind(did)
+        .fetch_one(nucleo)
+        .await
+        .unwrap()
+    };
+
+    // 1) Código de saída 1 no molde #102952 com responder_duvida=true -> não fecha e entrega à conversa.
+    let (resp1, did1, err1) = aplicar_desfecho_s24_para_teste(
+        &amb.srv,
+        &ator,
+        &pedido_exec,
+        &pedido_exec.pedido_id,
+        "bot-pg-sp",
+        true,
+        true,
+        &v_rc1,
+        Some(duv_102952),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(resp1, Some(false));
+    assert_eq!(did1, None);
+    assert!(err1.is_some());
+    assert_eq!(
+        ler_duvida(duv_102952).await,
+        ("aberta".to_owned(), String::new())
+    );
+    {
+        let msgs = log_no.lock().unwrap();
+        let texto_env = msgs
+            .iter()
+            .find(|v| v["nome"] == "sessao.enviar" && v["dados"]["sessao"] == "ses-105024-exec")
+            .and_then(|v| v["dados"]["texto"].as_str())
+            .expect("relato com codigo_saida=1 deve ir para a conversa");
+        assert!(texto_env.contains("sp24_9de4521d134e416901018715"));
+        assert!(texto_env.contains("código de saída 1"));
+        assert!(texto_env.contains("sudo: user 'postgres' not found"));
+    }
+
+    // 2) Código de saída 1 em dúvida que CITA o pedido (com duvida_id e sem duvida_id) -> NUNCA fecha.
+    let (resp2a, _, _) = aplicar_desfecho_s24_para_teste(
+        &amb.srv,
+        &ator,
+        &pedido_exec,
+        &pedido_exec.pedido_id,
+        "bot-pg-sp",
+        true,
+        true,
+        &v_rc1,
+        Some(duv_citada),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(resp2a, Some(false));
+    assert_eq!(
+        ler_duvida(duv_citada).await,
+        ("aberta".to_owned(), String::new())
+    );
+
+    let (resp2b, did2b, _) = aplicar_desfecho_s24_para_teste(
+        &amb.srv,
+        &ator,
+        &pedido_exec,
+        &pedido_exec.pedido_id,
+        "bot-pg-sp",
+        true,
+        true,
+        &v_rc1,
+        None,
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(resp2b, None);
+    assert_eq!(did2b, None);
+    assert_eq!(
+        ler_duvida(duv_citada).await,
+        ("aberta".to_owned(), String::new())
+    );
+
+    // 3) Comando encerrado por sinal também não fecha a dúvida citada.
+    let v_sinal = json!({
+        "ok": true,
+        "codigo_saida": null,
+        "sinal": "KILL",
+        "duracao_ms": 150,
+        "saida_cercada": ""
+    });
+    assert!(!execucao_s24_bem_sucedida(OperacaoS24::Executar, true, &v_sinal));
+    let (resp3, _, _) = aplicar_desfecho_s24_para_teste(
+        &amb.srv,
+        &ator,
+        &pedido_exec,
+        &pedido_exec.pedido_id,
+        "bot-pg-sp",
+        true,
+        true,
+        &v_sinal,
+        Some(duv_citada),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(resp3, Some(false));
+    assert_eq!(
+        ler_duvida(duv_citada).await,
+        ("aberta".to_owned(), String::new())
+    );
+
+    // 4) Contraste legítimo: comando com codigo_saida=0 e dúvida que CITA o pedido fecha normalmente.
+    let v_rc0 = json!({
+        "ok": true,
+        "codigo_saida": 0,
+        "sinal": null,
+        "duracao_ms": 80,
+        "saida_cercada": "vivas_total=42"
+    });
+    assert!(execucao_s24_bem_sucedida(OperacaoS24::Executar, true, &v_rc0));
+    let (resp4, did4, err4) = aplicar_desfecho_s24_para_teste(
+        &amb.srv,
+        &ator,
+        &pedido_exec,
+        &pedido_exec.pedido_id,
+        "bot-pg-sp",
+        true,
+        true,
+        &v_rc0,
+        None,
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(resp4, Some(true));
+    assert_eq!(did4, Some(duv_citada));
+    assert_eq!(err4, None);
+    let (est4, txt4) = ler_duvida(duv_citada).await;
+    assert_eq!(est4, "respondida");
+    assert!(txt4.contains("vivas_total=42"), "resposta sem saída: {txt4}");
+    assert!(txt4.contains("código de saída 0"), "resposta sem rc=0: {txt4}");
+    // A dúvida #102952 (não relacionada) continua aberta.
+    assert_eq!(
+        ler_duvida(duv_102952).await,
+        ("aberta".to_owned(), String::new())
+    );
 }

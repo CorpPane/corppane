@@ -6785,6 +6785,344 @@ fn formatar_relato_s24(
     final_txt
 }
 
+/// Extrai IDs `sp24_*` citados num texto livre, sem duplicatas (mesmo critério de `n3a_por_ti`).
+fn extrair_ids_sp24(texto: &str, out: &mut Vec<String>) {
+    const PREFIXO: &[u8] = b"sp24_";
+    const MIN_LEN: usize = 10;
+    let bytes = texto.as_bytes();
+    if bytes.len() < MIN_LEN {
+        return;
+    }
+    let mut i = 0usize;
+    while i + PREFIXO.len() <= bytes.len() {
+        if &bytes[i..i + PREFIXO.len()] == PREFIXO {
+            let antes_ok = i == 0
+                || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            if antes_ok {
+                let mut j = i + PREFIXO.len();
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-')
+                {
+                    j += 1;
+                }
+                let len = j - i;
+                if (MIN_LEN..=64).contains(&len) {
+                    let cand = &texto[i..j];
+                    if !out.iter().any(|x| x == cand) {
+                        out.push(cand.to_owned());
+                    }
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Conta quantas opções válidas uma dúvida possui em `duvidas.opcoes` (JSON array).
+fn contar_opcoes_duvida(opcoes_raw: &str) -> usize {
+    serde_json::from_str::<Vec<Value>>(opcoes_raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|v| {
+            v.as_str().is_some_and(|s| !s.trim().is_empty())
+                || v.get("rotulo")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+        })
+        .count()
+}
+
+/// Verdadeiro quando `titulo`, `pergunta`, `contexto` ou `opcoes` citam explicitamente
+/// o pedido S-24 original ou o pedido reemitido executado.
+fn duvida_menciona_pedido_s24(
+    titulo: &str,
+    pergunta: &str,
+    contexto: &str,
+    opcoes_raw: &str,
+    pedido_original: &str,
+    pedido_executado: &str,
+) -> bool {
+    let orig = pedido_original.trim();
+    let exec = pedido_executado.trim();
+    if orig.is_empty() && exec.is_empty() {
+        return false;
+    }
+    let mut ids = Vec::new();
+    for txt in [titulo, pergunta, contexto] {
+        if !txt.is_empty() {
+            extrair_ids_sp24(txt, &mut ids);
+        }
+    }
+    if !opcoes_raw.is_empty() {
+        match serde_json::from_str::<Value>(opcoes_raw) {
+            Ok(Value::Array(arr)) => {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        extrair_ids_sp24(s, &mut ids);
+                    } else if let Some(s) = item.get("rotulo").and_then(Value::as_str) {
+                        extrair_ids_sp24(s, &mut ids);
+                    }
+                }
+            }
+            _ => extrair_ids_sp24(opcoes_raw, &mut ids),
+        }
+    }
+    ids.iter()
+        .any(|id| (!orig.is_empty() && id == orig) || (!exec.is_empty() && id == exec))
+}
+
+/// Verdadeiro somente quando a execução S-24 concluiu com sucesso de fato:
+/// `executar_carga` não falhou, o JSON não marca `ok: false` e, em `Executar`,
+/// o comando terminou sem sinal e com `codigo_saida == 0`.
+pub fn execucao_s24_bem_sucedida(operacao: OperacaoS24, ok_carga: bool, v: &Value) -> bool {
+    if !ok_carga || v.get("ok").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    if operacao == OperacaoS24::Executar {
+        let teve_sinal = v
+            .get("sinal")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if teve_sinal {
+            return false;
+        }
+        return v.get("codigo_saida").and_then(Value::as_i64) == Some(0);
+    }
+    true
+}
+
+/// Confere no servidor se a dúvida `duvida_id` pode ser fechada por um relatório S-24 deste
+/// pedido. Perguntas com 2 ou mais opções que não citam explicitamente o pedido nunca podem
+/// fechar pelo relatório da máquina (falha segura em erro de leitura do banco).
+async fn verificar_bloqueio_duvida_explicita_s24(
+    srv: &Srv,
+    ator: &Ator,
+    duvida_id: i64,
+    pedido_original: &str,
+    pedido_executado: &str,
+) -> Option<String> {
+    let nucleo = srv.nucleo()?;
+    let Ok(ident_res) = nucleo.areas_srv.resolver_identidade_sync(&ator.pessoa) else {
+        return Some(
+            "Não foi possível conferir a pergunta; o relatório foi enviado à conversa."
+                .to_owned(),
+        );
+    };
+    let row = match sqlx::query(
+        "SELECT COALESCE(titulo, '') AS titulo, COALESCE(pergunta, '') AS pergunta, \
+                COALESCE(contexto, '') AS contexto, COALESCE(opcoes, '') AS opcoes \
+           FROM duvidas \
+          WHERE id = ?1 AND email = ?2 LIMIT 1",
+    )
+    .bind(duvida_id)
+    .bind(&ident_res.email)
+    .fetch_optional(nucleo.pool_nucleo())
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            return Some(
+                "Não foi possível conferir a pergunta; o relatório foi enviado à conversa."
+                    .to_owned(),
+            );
+        }
+    };
+    let r = row?;
+    let titulo: String = r.try_get("titulo").unwrap_or_default();
+    let pergunta: String = r.try_get("pergunta").unwrap_or_default();
+    let contexto: String = r.try_get("contexto").unwrap_or_default();
+    let opcoes: String = r.try_get("opcoes").unwrap_or_default();
+    if contar_opcoes_duvida(&opcoes) >= 2
+        && !duvida_menciona_pedido_s24(
+            &titulo,
+            &pergunta,
+            &contexto,
+            &opcoes,
+            pedido_original,
+            pedido_executado,
+        )
+    {
+        return Some(
+            "Pergunta com múltiplas opções não cita este pedido; o relatório foi enviado à conversa e a pergunta segue aberta."
+                .to_owned(),
+        );
+    }
+    None
+}
+
+struct DesfechoDuvidaS24 {
+    duvida_respondida: Option<bool>,
+    duvida_id: Option<i64>,
+    duvida_erro: Option<String>,
+}
+
+/// Decide se o relatório S-24 pode fechar uma dúvida ou deve seguir apenas para a conversa.
+/// Regras aplicadas no servidor (valem para qualquer cliente/tela):
+/// 1) Pergunta com 2 ou mais opções que não cita o pedido nunca fecha pelo relatório;
+/// 2) Execução aprovada que falhou (incluindo comando com `codigo_saida != 0` ou sinal)
+///    nunca fecha pergunta nenhuma;
+/// 3) Sempre que a dúvida não fecha, o relatório vai para a conversa via `entregar_relato_s24_conversa`.
+#[allow(clippy::too_many_arguments)]
+async fn entregar_desfecho_s24_duvida_ou_conversa(
+    srv: &Arc<Srv>,
+    ch: &Chamador,
+    p: &PedidoS24Ssh,
+    pedido_original: &str,
+    servidor_rotulo: &str,
+    aprovar: bool,
+    ok_carga: bool,
+    v_redigido: &Value,
+    vai_negar_expirado: bool,
+    duvida_id_req: Option<i64>,
+    responder_duvida_req: bool,
+    texto_duvida: Option<&str>,
+) -> DesfechoDuvidaS24 {
+    let relato = formatar_relato_s24(
+        servidor_rotulo,
+        pedido_original,
+        &p.pedido_id,
+        p.operacao.as_str(),
+        aprovar,
+        ok_carga,
+        v_redigido,
+        texto_duvida,
+    );
+
+    if aprovar && !execucao_s24_bem_sucedida(p.operacao, ok_carga, v_redigido) {
+        entregar_relato_s24_conversa(srv, ch, p, &relato).await;
+        if responder_duvida_req && duvida_id_req.is_some() {
+            return DesfechoDuvidaS24 {
+                duvida_respondida: Some(false),
+                duvida_id: None,
+                duvida_erro: Some(
+                    "A execução falhou; o relatório foi enviado à conversa e a pergunta segue aberta."
+                        .to_owned(),
+                ),
+            };
+        }
+        return DesfechoDuvidaS24 {
+            duvida_respondida: None,
+            duvida_id: None,
+            duvida_erro: None,
+        };
+    }
+
+    let alvo_duvida = if responder_duvida_req && let Some(did) = duvida_id_req {
+        if let Some(motivo_bloqueio) = verificar_bloqueio_duvida_explicita_s24(
+            srv,
+            &ch.ator,
+            did,
+            pedido_original,
+            &p.pedido_id,
+        )
+        .await
+        {
+            entregar_relato_s24_conversa(srv, ch, p, &relato).await;
+            return DesfechoDuvidaS24 {
+                duvida_respondida: Some(false),
+                duvida_id: None,
+                duvida_erro: Some(motivo_bloqueio),
+            };
+        }
+        Some(did)
+    } else if duvida_id_req.is_none() && (aprovar || !vai_negar_expirado) {
+        crate::n3a_por_ti::buscar_duvida_aberta_mencionando_pedido(
+            srv,
+            &ch.ator,
+            pedido_original,
+            !aprovar,
+        )
+        .await
+    } else {
+        None
+    };
+
+    if let Some(did) = alvo_duvida {
+        match crate::n3a_por_ti::responder_duvida_de_permissao(
+            srv,
+            &ch.ator,
+            ch.escopo_aparelho.as_deref() == Some("leitura"),
+            did,
+            &relato,
+        )
+        .await
+        {
+            Ok(()) => DesfechoDuvidaS24 {
+                duvida_respondida: Some(true),
+                duvida_id: Some(did),
+                duvida_erro: None,
+            },
+            Err(e) => {
+                entregar_relato_s24_conversa(srv, ch, p, &relato).await;
+                if duvida_id_req.is_some() {
+                    DesfechoDuvidaS24 {
+                        duvida_respondida: Some(false),
+                        duvida_id: None,
+                        duvida_erro: Some(e.mensagem),
+                    }
+                } else {
+                    DesfechoDuvidaS24 {
+                        duvida_respondida: None,
+                        duvida_id: None,
+                        duvida_erro: None,
+                    }
+                }
+            }
+        }
+    } else {
+        entregar_relato_s24_conversa(srv, ch, p, &relato).await;
+        DesfechoDuvidaS24 {
+            duvida_respondida: None,
+            duvida_id: None,
+            duvida_erro: None,
+        }
+    }
+}
+
+/// Ponto de entrada auxiliar para os testes de integração (`servidores_wire.rs`) exercitarem
+/// a decisão de fechamento de dúvida para resultados de `executar` (ex.: `codigo_saida = 1`)
+/// sem servidor SSH real. Delega diretamente para a função de produção.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn aplicar_desfecho_s24_para_teste(
+    srv: &Arc<Srv>,
+    ator: &Ator,
+    p: &PedidoS24Ssh,
+    pedido_original: &str,
+    servidor_rotulo: &str,
+    aprovar: bool,
+    ok_carga: bool,
+    v_redigido: &Value,
+    duvida_id_req: Option<i64>,
+    responder_duvida_req: bool,
+    texto_duvida: Option<&str>,
+) -> (Option<bool>, Option<i64>, Option<String>) {
+    let ch = Chamador {
+        ator: ator.clone(),
+        cred: None,
+        pessoa: ator.pessoa.clone(),
+        escopo_aparelho: None,
+    };
+    let d = entregar_desfecho_s24_duvida_ou_conversa(
+        srv,
+        &ch,
+        p,
+        pedido_original,
+        servidor_rotulo,
+        aprovar,
+        ok_carga,
+        v_redigido,
+        false,
+        duvida_id_req,
+        responder_duvida_req,
+        texto_duvida,
+    )
+    .await;
+    (d.duvida_respondida, d.duvida_id, d.duvida_erro)
+}
+
 async fn entregar_relato_s24_conversa(
     srv: &Arc<Srv>,
     ch: &Chamador,
@@ -7163,55 +7501,24 @@ async fn responder_s24_interno(
                         .detalhe(&format!("negado_pelo_dono:{}", p.operacao.as_str())),
                 )
                 .await;
-                let relato = formatar_relato_s24(
-                    &servidor_rotulo,
+                let desfecho_duv = entregar_desfecho_s24_duvida_ou_conversa(
+                    srv,
+                    &ch,
+                    &p,
                     pedido,
-                    &p.pedido_id,
-                    p.operacao.as_str(),
+                    &servidor_rotulo,
                     false,
                     false,
                     &Value::Null,
+                    vai_negar_expirado,
+                    c.duvida_id,
+                    c.responder_duvida,
                     c.texto_duvida.as_deref(),
-                );
-                let alvo_duvida = if c.responder_duvida && c.duvida_id.is_some() {
-                    c.duvida_id
-                } else if c.duvida_id.is_none() && !vai_negar_expirado {
-                    crate::n3a_por_ti::buscar_duvida_aberta_mencionando_pedido(
-                        srv,
-                        &ch.ator,
-                        pedido,
-                        true,
-                    )
-                    .await
-                } else {
-                    None
-                };
-                if let Some(did) = alvo_duvida {
-                    match crate::n3a_por_ti::responder_duvida_de_permissao(
-                        srv,
-                        &ch.ator,
-                        ch.escopo_aparelho.as_deref() == Some("leitura"),
-                        did,
-                        &relato,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            duvida_respondida = Some(true);
-                            duvida_id_resp = Some(did);
-                        }
-                        Err(e) => {
-                            if c.duvida_id.is_some() {
-                                duvida_respondida = Some(false);
-                                duvida_erro = Some(e.mensagem);
-                            } else {
-                                entregar_relato_s24_conversa(srv, &ch, &p, &relato).await;
-                            }
-                        }
-                    }
-                } else if c.duvida_id.is_none() {
-                    entregar_relato_s24_conversa(srv, &ch, &p, &relato).await;
-                }
+                )
+                .await;
+                duvida_respondida = desfecho_duv.duvida_respondida;
+                duvida_id_resp = desfecho_duv.duvida_id;
+                duvida_erro = desfecho_duv.duvida_erro;
                 ("negada", Value::Null, None)
             }
             DesfechoRespostaS24::Aprovado(p) => {
@@ -7263,55 +7570,24 @@ async fn responder_s24_interno(
                     "",
                 );
                 crate::i2_manutencao::cutucar_dreno(srv);
-                let relato = formatar_relato_s24(
-                    &servidor_rotulo,
+                let desfecho_duv = entregar_desfecho_s24_duvida_ou_conversa(
+                    srv,
+                    &ch,
+                    &p,
                     pedido,
-                    &p.pedido_id,
-                    p.operacao.as_str(),
+                    &servidor_rotulo,
                     true,
                     ok,
                     &v_redigido,
+                    false,
+                    c.duvida_id,
+                    c.responder_duvida,
                     c.texto_duvida.as_deref(),
-                );
-                let alvo_duvida = if c.responder_duvida && c.duvida_id.is_some() {
-                    c.duvida_id
-                } else if c.duvida_id.is_none() {
-                    crate::n3a_por_ti::buscar_duvida_aberta_mencionando_pedido(
-                        srv,
-                        &ch.ator,
-                        pedido,
-                        false,
-                    )
-                    .await
-                } else {
-                    None
-                };
-                if let Some(did) = alvo_duvida {
-                    match crate::n3a_por_ti::responder_duvida_de_permissao(
-                        srv,
-                        &ch.ator,
-                        ch.escopo_aparelho.as_deref() == Some("leitura"),
-                        did,
-                        &relato,
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            duvida_respondida = Some(true);
-                            duvida_id_resp = Some(did);
-                        }
-                        Err(e) => {
-                            if c.duvida_id.is_some() {
-                                duvida_respondida = Some(false);
-                                duvida_erro = Some(e.mensagem);
-                            } else {
-                                entregar_relato_s24_conversa(srv, &ch, &p, &relato).await;
-                            }
-                        }
-                    }
-                } else if c.duvida_id.is_none() {
-                    entregar_relato_s24_conversa(srv, &ch, &p, &relato).await;
-                }
+                )
+                .await;
+                duvida_respondida = desfecho_duv.duvida_respondida;
+                duvida_id_resp = desfecho_duv.duvida_id;
+                duvida_erro = desfecho_duv.duvida_erro;
                 ("aplicada", v_redigido, None)
             }
         };
@@ -8791,5 +9067,103 @@ mod testes_auditoria_operacoes {
             );
         }
         assert_eq!(operacao_s24_para_auditoria(OperacaoS24::Executar), "exec");
+    }
+
+    #[test]
+    fn execucao_s24_bem_sucedida_rejeita_erro_codigo_nao_zero_e_sinal() {
+        // Caso #102913 / #102917: tunel_abrir falhou com servidor.tunel_uds_indisponivel.
+        assert!(!execucao_s24_bem_sucedida(
+            OperacaoS24::TunelAbrir,
+            false,
+            &json!({"ok": false, "codigo": "servidor.tunel_uds_indisponivel", "mensagem": "Sem usuário"}),
+        ));
+        // Caso #102952: executar retornou Ok(v) com ok=true, mas codigo_saida=1.
+        assert!(!execucao_s24_bem_sucedida(
+            OperacaoS24::Executar,
+            true,
+            &json!({"ok": true, "codigo_saida": 1, "sinal": null, "duracao_ms": 769}),
+        ));
+        // Comando encerrado por sinal ou sem codigo_saida=0 também não conta como sucesso.
+        assert!(!execucao_s24_bem_sucedida(
+            OperacaoS24::Executar,
+            true,
+            &json!({"ok": true, "codigo_saida": null, "sinal": "KILL"}),
+        ));
+        assert!(!execucao_s24_bem_sucedida(
+            OperacaoS24::Executar,
+            true,
+            &json!({"ok": true, "codigo_saida": null, "sinal": null}),
+        ));
+        // Caso legítimo: executar com codigo_saida=0 e sem sinal.
+        assert!(execucao_s24_bem_sucedida(
+            OperacaoS24::Executar,
+            true,
+            &json!({"ok": true, "codigo_saida": 0, "sinal": null, "duracao_ms": 42}),
+        ));
+        // Outras operações com ok_carga=true e sem ok=false contam como sucesso
+        // (inclusive TarefaParar cujo codigo_saida é o status do processo encerrado).
+        assert!(execucao_s24_bem_sucedida(
+            OperacaoS24::TunelFechar,
+            true,
+            &json!({"tunel_id": "tnl_1", "estado": "encerrado"}),
+        ));
+        assert!(execucao_s24_bem_sucedida(
+            OperacaoS24::TarefaParar,
+            true,
+            &json!({"tarefa_id": "stf_1", "estado": "parada", "codigo_saida": 143}),
+        ));
+        assert!(!execucao_s24_bem_sucedida(
+            OperacaoS24::SftpEscrever,
+            true,
+            &json!({"ok": false}),
+        ));
+    }
+
+    #[test]
+    fn contar_opcoes_e_mencao_sp24_distinguem_pedido_antigo_de_novo() {
+        assert_eq!(contar_opcoes_duvida(""), 0);
+        assert_eq!(contar_opcoes_duvida("[]"), 0);
+        assert_eq!(contar_opcoes_duvida("[\"Aprovar\"]"), 1);
+        assert_eq!(contar_opcoes_duvida("[\"Op A\",\"Op B\"]"), 2);
+        assert_eq!(
+            contar_opcoes_duvida("[{\"rotulo\":\"Sim\"},{\"rotulo\":\"Não\"}]"),
+            2
+        );
+
+        // Molde #102952: pergunta menciona o pedido antigo, NÃO o pedido novo aprovado.
+        assert!(!duvida_menciona_pedido_s24(
+            "Reabertura #102917",
+            "Reabertura da dúvida (falhou no antigo sp24_8c177a6558e5136f3a03e299).",
+            "",
+            "[\"Não\",\"Sim\",\"Sim ver antes\"]",
+            "sp24_9de4521d134e416901018715",
+            "sp24_9de4521d134e416901018715",
+        ));
+        // Citação exata no texto ou nas opções é reconhecida; prefixo parcial não.
+        assert!(duvida_menciona_pedido_s24(
+            "",
+            "Aprove sp24_9de4521d134e416901018715 para continuar.",
+            "",
+            "[\"Sim\",\"Não\"]",
+            "sp24_9de4521d134e416901018715",
+            "sp24_9de4521d134e416901018715",
+        ));
+        assert!(!duvida_menciona_pedido_s24(
+            "",
+            "Aprove sp24_9de4521d134e416901018715extra para continuar.",
+            "",
+            "[\"Sim\",\"Não\"]",
+            "sp24_9de4521d134e416901018715",
+            "sp24_9de4521d134e416901018715",
+        ));
+        // Reemissão: dúvida cita o pedido original e execução ocorre no filho reemitido.
+        assert!(duvida_menciona_pedido_s24(
+            "",
+            "Reautorize sp24_orig0000000000000001.",
+            "",
+            "[\"Sim\",\"Não\"]",
+            "sp24_orig0000000000000001",
+            "sp24_filho000000000000002",
+        ));
     }
 }
