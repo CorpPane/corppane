@@ -3003,7 +3003,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/codigo.css",
-        "b5bf250a12f3d7d51ac062e81990ea5a9e5ea4c8651246eb4b3931ada415976f",
+        "5f8b935154051974600b42a30d9ee0df2d18317dd6839570850597d93844e5ce",
     ),
     (
         "ativos/css/lazy/colab.css",
@@ -3055,7 +3055,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3a.css",
-        "be232c7cc8d1693c4e96f2e1c5280f4756886b3615080c18c5103c8fa492bba7",
+        "a9381d6414b2c5b4ea5006e395d74998a52ae7fa673fc19689848dcc9a147101",
     ),
     (
         "ativos/css/lazy/n3b-agenda.css",
@@ -3351,7 +3351,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-conversa.js",
-        "a0e352a1368f65124b782059b79dbbdb8f3adb23f0308ce22f0550d64de21568",
+        "4390cb941defaa22f5547557056b21191d6a210142bcf2e948d050f3fbb11459",
     ),
     (
         "ativos/js/lazy/n3a-coordenacao.js",
@@ -3394,6 +3394,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
         "8350dd36d903cab7b6c2cb173c7e91f1839bed566fe6bd036fab7479b2be62a2",
     ),
     (
+        "ativos/js/lazy/n3a-markdown-chat.js",
+        "980b823e96d82eb3cf05f8c1eea43405abb4eda5fffb26fb1e395350bd0b51f4",
+    ),
+    (
         "ativos/js/lazy/n3a-mascara-segredo.js",
         "6f111e1bf0a9d1dc7e9b1197e49e07f24e92b766073988635ce4bdf2dc1fd250",
     ),
@@ -3419,7 +3423,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-tabela-chat.js",
-        "1053f6fbde738e1f1918ae8c08ce955ce28b03ef064b3fce7ce6090b657fbe35",
+        "635e25a7ee03777b423c399f5f33c6c802940dd103452b9132f049dc17344365",
     ),
     (
         "ativos/js/lazy/n3a-texto-chat.js",
@@ -3575,7 +3579,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/realce-codigo.js",
-        "454c35238b70298165530caf972eb6c3e4d04b1f08f566ca4da87dfd1f1c2938",
+        "215fb39ec360ca2311a12703438d74219ab32adfeb23b947f5347ac397a000ec",
     ),
     (
         "ativos/js/lazy/servidores-abas.js",
