@@ -25,7 +25,9 @@ rustup component add rustfmt clippy
 
 Não há `npm install` na raiz: os scripts e os testes de tela usam só o Node.js. A exceção é `mobile/`, que tem `package.json` próprio (`npm ci --ignore-scripts` dentro dela, só para quem mexe na casca de celular).
 
-## 2. Memória
+## 2. Memória e onde compilar
+
+> **Regra obrigatória em ambientes com VPS compartilhada:** compilar e testar Rust sempre no PC desktop (`PRINCIPAL1`, via `orq_desktop` `rodar` com `categoria: "pesado"`), **nunca** na VPS. Veja a receita versionada na seção 7 (`scripts/pc-build.mjs` e `scripts/pc-cargo.sh`) e em `AGENTS.md`.
 
 Compilar e ligar o conjunto inteiro de uma vez passa de 8 GB. Em máquina menor:
 
@@ -80,3 +82,44 @@ node scripts/gate-p10.mjs && node scripts/validar-esquema-api-v1.mjs && node scr
 - `desktop/` já possui `Cargo.toml`, `Cargo.lock`, `src/main.rs`, `janela.rs` e `ipc_comandos.rs` (com os 34 comandos declarados; 5 ligados e 29 em `501`), mas ainda não gera instalador empacotado/assinado de release; as validações de isolamento e contrato rodam em Node 22 (`desktop-testes/`).
 - `mobile/` traz os arquivos próprios, pontes e manifestos; os projetos nativos completos são gerados pelo Capacitor fora do repositório (o uso diário em celular roda hoje pelo portal web/PWA).
 - Os testes de ponta a ponta com navegador dependem de ferramentas instaladas por fora (linha "opcional" da tabela).
+
+## 7. Build e testes Rust no PC desktop (`PRINCIPAL1`)
+
+Para evitar disputa de CPU e `steal` do hipervisor na VPS, todo build ou teste Rust (`cargo test`, `cargo check`, `cargo clippy`, `cargo fmt`, `cargo build --release`) deve rodar em contêiner Docker Linux no PC desktop (`PRINCIPAL1`), via `orq_desktop` (`acao: "rodar"`, `categoria: "pesado"`), usando a receita versionada em `scripts/pc-build.mjs` e `scripts/pc-cargo.sh`.
+
+### Imagens disponíveis no `PRINCIPAL1`
+
+| Imagem | Base / GLIBC | Ferramentas | Quando usar |
+|---|---|---|---|
+| `corppane-ci-local:1.99` **(padrão)** | Debian 12 (`GLIBC 2.36`) | `rustc 1.99.1`, `cargo 1.99.1`, `clippy 0.1.99`, `rustfmt 1.10.0`, `gcc 12`, `pkg-config`, `openssl`, `sqlite3`, `jq`, `ssh-keygen`, `git`, `tar` | Padrão para `test`, `check`, `clippy`, `fmt` e `release` (os binários do núcleo linkam apenas `libc`/`libm`/`libgcc_s`, compatíveis com Ubuntu 24.04 `GLIBC 2.39`) |
+| `corppane-builder:ubuntu24-rust199` (`--ubuntu24`) | Ubuntu 24.04.5 (`GLIBC 2.39`) | `rustc 1.99.1`, `cargo 1.99.1`, `build-essential`, `gcc 13`, `clang 18`, `pkg-config`, `libssl-dev`, `libsqlite3-dev`, `openssl`, `git`, `tar` (sem `clippy`/`rustfmt`/`sqlite3`/`jq`) | Quando precisar da ABI Ubuntu 24.04 idêntica à VPS ou de `clang 18` |
+
+### Invariantes da receita
+
+1. **Caminho curto `/r` dentro do contêiner:** evita estouro de `SUN_LEN` (108 bytes) nos testes de soquete Unix do `motor` e executa em ext4 nativo do WSL2 (sem penalidade de bind-mount NTFS).
+2. **Volume de target isolado por worktree:** `nck-tgt-<slug>:/t` (`CARGO_TARGET_DIR=/t`), preservando cache incremental entre rodadas com timestamps determinísticos no commit base.
+3. **Volume compartilhado de registry:** `corppane-cargo-registry` montado em `/usr/local/cargo/registry` (`corppane-ci-local:1.99`) ou `/opt/cargo/registry` (`corppane-builder:ubuntu24-rust199`).
+4. **Comandos compatíveis com `cmd.exe` sem aspas duplas:** `pc-build.mjs` valida cada argumento e gera linhas abaixo de 7.000 chars, sem aspas duplas, com `(if not exist DIR mkdir DIR)` entre parênteses e redirecionamento antes de `echo:` (`>>arq echo:...`).
+5. **Espera segura no `orq_desktop`:** envie tarefas `pesado` com `esperarSeg: 20` (evita estourar o timeout de RPC ~60 s do MCP) e, se retornar `estado: "rodando"`, aguarde com `orq_desktop(acao: "tarefa", tarefa: <id>, params: { esperarSeg: 25 })`.
+6. **Três transportes suportados (`--transporte auto|ponte|delta|git`):**
+   - `ponte`: gera tarball completo (`git ls-files` + alterações do worktree, preservando `oraculos/`, excluindo `.git/`, `target/` e `node_modules/`) em `--pasta-entradas` para envio via `orq_desktop` (`entradas`/`saidas`).
+   - `delta` (fallback automático quando a pasta da ponte não é gravável pelo usuário da sessão): faz checkout read-only do commit base de `origin/main` direto do `.git` local do PC (`/git:ro`) e aplica sobre `/r` apenas o `delta.tar.gz` das alterações locais da VPS, verificado por SHA-256.
+   - `git`: usa diretamente uma ref já presente em `origin` (`--ref origin/<branch>`), sem envio de delta — recomendado para branches grandes já enviados ao remoto.
+
+### Comandos prontos
+
+```bash
+# Gerar plano pronto para orq_desktop (execute cada item de plano.passos)
+node scripts/pc-build.mjs plano --slug <slug> --modo test --json -- -p nucleo-regras --lib
+node scripts/pc-build.mjs plano --slug <slug> --modo check --json -- --workspace
+node scripts/pc-build.mjs plano --slug <slug> --modo clippy --json -- -p servico --all-targets
+node scripts/pc-build.mjs plano --slug <slug> --modo release --json -- --bin servico --bin motor
+
+# Gerar tarball completo do worktree com SHA-256
+node scripts/pc-build.mjs empacotar --saida /tmp/nck-<slug>.tar.gz --json
+
+# Limpar pasta temporária e volume de target no PC ao encerrar o branch
+node scripts/pc-build.mjs limpar --slug <slug> --apagar-volume --json
+```
+
+Os artefatos ficam em `C:\wt\nck-out-<slug>\` (`build.log`, `resumo.json`, e em `release`: `bin/` + `SHA256SUMS`).
