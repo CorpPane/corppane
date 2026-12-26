@@ -8,11 +8,11 @@
 import { h, botao, limpar } from '../dom.js';
 import { chamar, novaChave, Intencao, ErroApi, mensagemAmigavel, enc } from '../api.js';
 import { rascunhosDuvida, duvidasDescartadas, descartarDuvidaOtimista } from '../vistas.js';
-import { abrirDialogo, avisar } from '../dialogos.js';
+import { abrirDialogo, avisar, confirmar } from '../dialogos.js';
 import { revelarEm } from '../revelar.js';
 import { estado, emitir, ouvir, vistaVisivel, pendente, sessaoParada, duvidaAberta, podeEscrever, respostaDuvida } from '../estado.js';
 import { criarAvatar } from '../avatar.js';
-import { txt, tempoRelativo, PRODUTO, bytesUtf8 } from '../util.js';
+import { txt, tempoRelativo, PRODUTO, bytesUtf8, FMT_NUMERO } from '../util.js';
 import { garantirCss, inserirAntes } from './n3a-compositor.js';
 import { marcarLeitura, podeLer, comSinal } from './n3a-leituras.js';
 import { secaoCoordenacao, contarPrecisaAcao, limparEnvios, itensComCoordenacao } from './n3a-coordenacao.js';
@@ -201,6 +201,7 @@ async function concluirEsperandoOk(v, it, urlConcluir) {
 export const RECARGA_MS = 10000;
 export const LIMITE_AVISOS = 50;
 export const MAX_LIMITE_AVISOS = 200; // teto do servidor por pedido (c6_avisos.rs MAX_ITENS_POR_TI)
+const HISTORICO_AVISOS = 200; // acima disso o servidor apaga os já lidos (repositorio.rs MAX_AVISOS_ATIVOS_POR_PESSOA)
 export const DETALHE_AVISO_MAX_CURTO = 140;
 export const FILTROS_AVISOS = Object.freeze([
   ['nao_lidos', 'Não lidos'],
@@ -249,26 +250,13 @@ export function gravidadeAviso(a) {
   return 'info';
 }
 
-/** True para avisos `atencao`/`critico`: "Marcar todos como lidos" nunca os fecha sozinho. */
+/** True para avisos `atencao`/`critico` (o filtro "Precisa de ti"). */
 export function avisoPrecisaAtencao(a) {
   const g = gravidadeAviso(a);
   return g === 'critico' || g === 'atencao';
 }
 
-/** IDs não lidos que podem ser marcados em lote (somente `info`, nunca `atencao`/`critico`). */
-export function idsMarcaveisEmLote(avisos) {
-  const vistos = new Set();
-  const out = [];
-  for (const a of Array.isArray(avisos) ? avisos : []) {
-    if (!a || a.lido || a.lido_em || avisoPrecisaAtencao(a)) continue;
-    if (typeof a.id !== 'string' && typeof a.id !== 'number') continue;
-    const id = String(a.id).trim();
-    if (!id || vistos.has(id)) continue;
-    vistos.add(id);
-    out.push(id);
-  }
-  return out;
-}
+const avisoNaoLido = (a) => !!a && !a.lido && !a.lido_em;
 
 /** True se o detalhe passa de 3 linhas prováveis no cartão (140 chars ou > 3 quebras). */
 export function detalheEhLongo(texto) {
@@ -866,8 +854,38 @@ function novoEstado() {
     avisosRecargaPendente: false,
     avisosFiltroLista: null, // filtro da lista que está na tela: a recarga só funde com a lista do mesmo filtro
     avisosExpandidos: new Set(),
+    avisosMarcando: false, // "Marcar todos como lidos" em voo
     carregando: null,
   };
+}
+
+function garantirCssPorTi() {
+  if (typeof document === 'undefined' || document.getElementById('css-lazy-n3a-porti')) return;
+  if (!/^(?:https?|tauri|app|corppane|capacitor):/.test(import.meta.url)) return;
+  const link = h('link', { id: 'css-lazy-n3a-porti', rel: 'stylesheet', href: new URL('../../css/lazy/n3a-porti.css', import.meta.url).href });
+  if (document.head) document.head.append(link);
+}
+
+/**
+ * "Limpar chats antigos" (#102844) no cabeçalho de Por ti e no de Conversas (no celular, só em Por ti: ver o CSS). A
+ * vista Conversas mora na Faixa 1, que não cresce: o botão dela entra daqui. O diálogo (orq-conversas.js) só é
+ * baixado no clique.
+ */
+function ligarLimpezaChats(v) {
+  const botoes = [];
+  for (const raiz of [v.raiz, document.getElementById('vista-conversas')]) {
+    const cab = raiz && raiz.querySelector('.vista-cab');
+    if (!cab) continue;
+    const bt = botao('Limpar chats antigos', { classe: 'fantasma pequeno', 'data-acao': 'limpar-chats' }, async () => {
+      const m = await import('./orq-conversas.js');
+      m.abrirLimpezaChats({ aoConcluir: () => v.atualizar() });
+    });
+    inserirAntes(cab, bt, cab.querySelector('.botao'));
+    botoes.push(bt);
+  }
+  const mostrar = () => { for (const b of botoes) b.hidden = !(souPessoa() && podeEscrever()); };
+  mostrar();
+  for (const e of ['areas-lista', 'area-trocada']) ouvir(e, mostrar);
 }
 
 export function ligar(v) {
@@ -876,6 +894,7 @@ export function ligar(v) {
   garantirCssTopo();
   ligarSimbolos(estado.sessoes);
   garantirCssLembrete();
+  garantirCssPorTi();
   ligarCasca();
   iniciarTextoChat();
   const st = novoEstado();
@@ -922,6 +941,7 @@ export function ligar(v) {
     return definirOrig(id);
   };
   pararLista(v);
+  ligarLimpezaChats(v);
   // #105383: a lista troca no lugar, e o corpo também (a base o esvazia e refaz a cada desenho)
   listaNoLugar(v.lista);
   const renderOrig = v.render.bind(v);
@@ -1925,6 +1945,24 @@ function contadores(v) {
 
 const pendenteEnvio = (e) => e && (!e.situacao || e.situacao === 'pendente');
 
+/**
+ * Contadores da resposta da lista. O servidor soma e subtrai o contador a cada mudança, e ele pode guardar sobra
+ * antiga (6 a mais em 25/12/2026): o sino ficava aceso com a lista vazia. Com "Não lidos" inteira em mãos (sem
+ * página seguinte), quem conta é a lista.
+ */
+export function contadoresDaLista(dados, filtro, lista) {
+  const c = dados && dados.contadores;
+  if (!c || typeof c !== 'object') return null;
+  if (filtro !== 'nao_lidos' || dados.proximo_cursor) return c;
+  const contar = (fn) => lista.filter((a) => avisoNaoLido(a) && fn(a)).length;
+  return {
+    ...c,
+    nao_lidos_total: contar(() => true),
+    nao_lidos_rotinas: contar((a) => a.origem_tipo === 'rotina' || a.origem_tipo === 'script'),
+    nao_lidos_criticos: contar((a) => a.gravidade === 'critico'),
+  };
+}
+
 function normalizarListaAvisos(dados) {
   const lista = Array.isArray(dados && dados.itens)
     ? dados.itens
@@ -1975,7 +2013,7 @@ export async function carregarAvisos(v, { mais = false, limite = LIMITE_AVISOS }
     }
     st.avisosCursor = typeof dados.proximo_cursor === 'string' && dados.proximo_cursor ? dados.proximo_cursor : null;
     if (!mais) st.avisosFiltroLista = filtroPedido;
-    if (dados.contadores && typeof dados.contadores === 'object') st.avisosContadores = dados.contadores;
+    st.avisosContadores = contadoresDaLista(dados, mais ? '' : filtroPedido, novos) || st.avisosContadores;
     st.situacao.avisos = 'ok';
     return true;
   } catch (e) {
@@ -2031,11 +2069,12 @@ export async function carregar(v, forcar = false, { daPessoa = false } = {}) {
       try {
         const { dados } = await chamar(urlAvisos({ filtro: st.filtroAvisos, limite }));
         if (ger !== estado.geracaoArea || st.avisosSeq !== seq) return;
-        const fundida = fundirRecargaAvisos(mesmoFiltro ? st.dados.avisos : [], normalizarListaAvisos(dados), dados.proximo_cursor, mesmoFiltro ? st.avisosCursor : null);
+        const recebidos = normalizarListaAvisos(dados);
+        const fundida = fundirRecargaAvisos(mesmoFiltro ? st.dados.avisos : [], recebidos, dados.proximo_cursor, mesmoFiltro ? st.avisosCursor : null);
         st.avisosFiltroLista = filtroPedido;
         st.dados.avisos = fundida.avisos;
         st.avisosCursor = fundida.cursor;
-        if (dados.contadores && typeof dados.contadores === 'object') st.avisosContadores = dados.contadores;
+        st.avisosContadores = contadoresDaLista(dados, filtroPedido, recebidos) || st.avisosContadores;
         st.situacao.avisos = 'ok';
       } catch (e) {
         if (ger !== estado.geracaoArea || st.avisosSeq !== seq) return;
@@ -2518,13 +2557,62 @@ function rotuloFiltroAviso(st, id, rotBase, todos) {
   return rotBase;
 }
 
+/** Só apps ou aparelho de leitura: a rota de lote recusa (403) e a marcação vai um a um, por /leituras. */
+function marcaUmAUm() {
+  const eu = estado.eu || {};
+  return eu.escopo_acesso === 'so_apps' || eu.escopo_aparelho === 'leitura';
+}
+
+/**
+ * O que "Marcar todos como lidos" vai marcar: tudo o que a pessoa não leu, pelo contador do servidor, ou só a lista
+ * carregada para quem marca um a um (e num servidor sem contador).
+ */
+export function resumoNaoLidos(st) {
+  const lista = st.dados.avisos.filter(avisoNaoLido);
+  const criticos = lista.filter((a) => gravidadeAviso(a) === 'critico').length;
+  const temAtencao = lista.some((a) => gravidadeAviso(a) === 'atencao');
+  const servidor = marcaUmAUm() ? null : totalNaoLidosServidor(st);
+  if (servidor === null || servidor <= lista.length) return { total: lista.length, criticos, atencao: temAtencao };
+  // parte ainda não carregada: os críticos o servidor conta; os de atenção podem existir
+  return { total: servidor, criticos: Math.max(criticos, Number(st.avisosContadores.nao_lidos_criticos) || 0), atencao: true };
+}
+
+/** Pergunta do "Marcar todos como lidos": quantos, o que entra junto e o que não volta atrás. */
+export function textoMarcarTodos({ total, criticos, atencao }, filtro = 'nao_lidos') {
+  const inclui = [
+    criticos ? `${FMT_NUMERO.format(criticos)} ${criticos === 1 ? 'crítico' : 'críticos'}` : '',
+    atencao ? 'os de atenção' : '',
+  ].filter(Boolean).join(' e ');
+  return {
+    titulo: total === 1 ? 'Marcar 1 aviso como lido?' : `Marcar ${FMT_NUMERO.format(total)} avisos como lidos?`,
+    texto: [
+      inclui && `Inclui ${inclui}.`,
+      filtro !== 'nao_lidos' && filtro !== 'todos' && 'Vale para todos os avisos, não só os deste filtro.',
+      total > HISTORICO_AVISOS ? `Não dá para desfazer, e só ${HISTORICO_AVISOS} ficam no histórico.` : 'Não dá para desfazer.',
+    ].filter(Boolean).join(' '),
+  };
+}
+
+/** Um clique e uma confirmação zeram os não lidos, crítico e atenção inclusive (#102844). */
+async function marcarTodosLidos(v) {
+  const st = v.n3a;
+  let visto;
+  do {
+    visto = resumoNaoLidos(st);
+    if (!visto.total || !(await confirmar({ ...textoMarcarTodos(visto, st.filtroAvisos), rotuloOk: 'Marcar como lidos' }))) return;
+    // chegou aviso com a pergunta aberta: pergunta de novo, para nenhum novo ser marcado sem a pessoa saber
+  } while (resumoNaoLidos(st).total > visto.total);
+  st.avisosMarcando = true;
+  v.render();
+  await marcarLidos(v, st.dados.avisos.filter(avisoNaoLido).map((a) => a.id), { todos: true });
+  st.avisosMarcando = false;
+  v.render();
+}
+
 function secaoAvisos(v) {
   const st = v.n3a;
   const todos = st.dados.avisos.filter(Boolean);
   const lista = filtrarAvisosLocal(todos, st.filtroAvisos);
-  const naoLidosVisiveis = lista.filter((a) => !a.lido && !a.lido_em);
-  const idsInfo = idsMarcaveisEmLote(naoLidosVisiveis);
-  const naoLidosAtencao = naoLidosVisiveis.filter((a) => avisoPrecisaAtencao(a));
   const filtro = h('div.n3a-filtro', { role: 'radiogroup', 'aria-label': 'Filtro de avisos' },
     FILTROS_AVISOS.map(([id, rot]) => {
       const b = botao(rotuloFiltroAviso(st, id, rot, todos), { classe: 'pequeno', role: 'radio', 'aria-checked': st.filtroAvisos === id ? 'true' : 'false', 'data-filtro': id }, () => {
@@ -2535,17 +2623,11 @@ function secaoAvisos(v) {
       });
       return b;
     }));
-  const acaoLote = !souPessoa()
-    ? null
-    : idsInfo.length
-      ? botao('Marcar todos como lidos', {
-        classe: 'fantasma pequeno',
-        'data-acao': 'avisos-lidos',
-        title: naoLidosAtencao.length ? 'Marca avisos informativos como lidos; atenção e críticos ficam abertos para confirmação individual' : undefined,
-      }, () => marcarLidos(v, idsInfo, { preservouAtencao: naoLidosAtencao.length }))
-      : naoLidosAtencao.length
-        ? h('span.apoio.n3a-avisos-nota', { 'data-nota-atencao': '1' }, 'Avisos de atenção e críticos são confirmados um a um.')
-        : null;
+  const acaoLote = souPessoa() && resumoNaoLidos(st).total
+    ? botao(st.avisosMarcando ? 'Marcando…' : 'Marcar todos como lidos', {
+      classe: 'fantasma pequeno', 'data-acao': 'avisos-lidos', disabled: st.avisosMarcando,
+    }, () => marcarTodosLidos(v))
+    : null;
   const topo = h('div.n3a-porti-topo', filtro, acaoLote, h('span.n3a-push-slot'));
   preencherPush(topo.querySelector('.n3a-push-slot'));
   const carga = st.situacao.avisos === 'ok' ? null : estadoCarga(v, 'avisos', '', '');
@@ -2691,8 +2773,9 @@ export function cartaoAviso(v, a) {
 /**
  * C6-16.3 / C6-18: conta completa marca em lote por POST /por-ti/avisos/marcar-lidos;
  * conta so_apps ou aparelho de leitura (403 ali) marca um a um por POST /leituras.
+ * `todos`: um pedido só zera os não lidos da pessoa; `ids` é o que está na tela e serve a quem marca um a um.
  */
-async function marcarLidos(v, ids, opcoes = {}) {
+async function marcarLidos(v, ids, { todos = false } = {}) {
   const vistos = new Set();
   const limpos = [];
   for (const x of Array.isArray(ids) ? ids : []) {
@@ -2702,18 +2785,22 @@ async function marcarLidos(v, ids, opcoes = {}) {
     vistos.add(s);
     limpos.push(s);
   }
-  if (!limpos.length) return;
-  const eu = estado.eu || {};
-  let porLeituras = eu.escopo_acesso === 'so_apps' || eu.escopo_aparelho === 'leitura';
+  if (!limpos.length && !todos) return;
+  let porLeituras = marcaUmAUm();
   let ultContadores = null;
+  let marcados = 0;
   try {
     if (!porLeituras) {
+      const lotes = todos ? [{ filtro: 'nao_lidos' }] : [];
+      if (!todos) for (let i = 0; i < limpos.length; i += 200) lotes.push({ ids: limpos.slice(i, i + 200) });
       try {
-        for (let i = 0; i < limpos.length; i += 200) {
-          const fatia = limpos.slice(i, i + 200);
-          const r = await new Intencao().executar('/api/v1/por-ti/avisos/marcar-lidos', { metodo: 'POST', corpo: { ids: fatia } });
+        for (const corpo of lotes) {
+          const r = await new Intencao().executar('/api/v1/por-ti/avisos/marcar-lidos', { metodo: 'POST', corpo });
           if (r && r.dados && r.dados.contadores && typeof r.dados.contadores === 'object') ultContadores = r.dados.contadores;
+          marcados += Number(r && r.dados && r.dados.marcados) || 0;
         }
+        // tudo marcado numa transação só: não sobrou nenhum, ainda que o contador do servidor guarde sobra
+        if (todos && ultContadores) ultContadores = { ...ultContadores, nao_lidos_total: 0, nao_lidos_rotinas: 0, nao_lidos_criticos: 0 };
       } catch (e) {
         if (!(e instanceof ErroApi && e.status === 403)) throw e;
         porLeituras = true;
@@ -2725,6 +2812,7 @@ async function marcarLidos(v, ids, opcoes = {}) {
         if (!podeLer()) return;
         const r = await comSinal((sinal) => new Intencao().executar('/api/v1/leituras', { metodo: 'POST', corpo: { recurso_tipo: 'aviso', recurso_id: id }, sinal }));
         if (r && r.dados && r.dados.contadores && typeof r.dados.contadores === 'object') ultContadores = r.dados.contadores;
+        marcados++;
       }
     }
     let marcadosLocais = 0;
@@ -2743,9 +2831,7 @@ async function marcarLidos(v, ids, opcoes = {}) {
         nao_lidos_total: Math.max(0, totalNaoLidosServidor(v.n3a) - marcadosLocais),
       };
     }
-    if (opcoes && opcoes.preservouAtencao > 0) {
-      avisar('Avisos informativos marcados como lidos. Avisos de atenção e críticos continuam abertos.');
-    }
+    if (todos) avisar(marcados === 1 ? '1 aviso marcado como lido.' : `${FMT_NUMERO.format(marcados)} avisos marcados como lidos.`);
     const filtroAtual = v.n3a.filtroAvisos;
     const restamVisiveis = filtrarAvisosLocal(v.n3a.dados.avisos, filtroAtual).length;
     if (!restamVisiveis && v.n3a.avisosCursor && (filtroAtual === 'nao_lidos' || filtroAtual === 'precisa_de_ti')) {

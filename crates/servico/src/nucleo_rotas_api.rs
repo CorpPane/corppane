@@ -8,7 +8,7 @@
 //! - Webhook público de rotinas: `POST /api/orq/webhooks/rotinas/{id}` (`256 KiB` no transporte;
 //!   `64 KiB` pré-cota + `ConstantTimeEq` dentro de `ServicoRotinasSo::webhook_publico`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 
 use axum::Router;
@@ -21,6 +21,8 @@ use nucleo_agenda::agendados::{
     EntradaCriarAgendado, EntradaMudarAgendado, OpcoesMandarAgendado, PessoaAgenda,
     ResultadoMandarAgendado,
 };
+use nucleo_agenda::c6::redacao::RedatorSegredos;
+use nucleo_agenda::c6::repositorio::EntradaAuditoriaC6;
 use nucleo_agenda::gatilhos::{
     EntradaCriarChaveEvento, EntradaCriarFonteWebhook, EntradaCriarRegraGatilho,
     EntradaEditarFonteWebhook, EntradaEditarRegraGatilho, EntradaSimularEvento,
@@ -96,6 +98,7 @@ pub fn rotas() -> Router<EstadoOrq> {
         .route("/itens/{id}/entregar", post(post_entregar_item))
         .route("/itens/{id}/entregue", post(post_marcar_entregue))
         .route("/conversas/conferir-todas", post(post_conferir_todas))
+        .route("/conversas/concluir-lote", post(post_concluir_lote))
         .route("/conversas/{id}/mudar", post(post_mudar_conversa))
         .route("/conversas/{id}/concluir", post(post_concluir_conversa))
         .route("/duvidas/{id}/responder", post(post_responder_duvida))
@@ -1458,6 +1461,48 @@ struct CorpoConferirTodas {
     ids: Vec<i64>,
 }
 
+/// Marca como lidos os avisos do sino central correspondentes a `origens_exatas` ou
+/// `prefixos_origem` e notifica o cliente via SSE `por_ti.aviso` quando houver alteração.
+async fn marcar_avisos_lidos_e_notificar(
+    st: &EstadoOrq,
+    pessoa_casca: &str,
+    origens_exatas: &[String],
+    prefixos_origem: &[String],
+) {
+    if origens_exatas.is_empty() && prefixos_origem.is_empty() {
+        return;
+    }
+    match st
+        .nucleo
+        .c6
+        .marcar_avisos_lidos_por_origem(
+            pessoa_casca,
+            origens_exatas,
+            prefixos_origem,
+            crate::util::agora_unix(),
+        )
+        .await
+    {
+        Ok(r) if r.marcados_qtd > 0 => {
+            crate::i2_manutencao::cutucar_dreno(&st.srv);
+            st.srv.avisar(
+                "por_ti.aviso",
+                json!({
+                    "tipo": "lidos",
+                    "marcados": r.marcados_qtd,
+                    "nao_lidos_total": r.contadores.nao_lidos_total,
+                }),
+                Publico::Pessoa(pessoa_casca.to_owned()),
+            );
+        }
+        Ok(_) => {}
+        Err(e) => crate::util::registrar(&format!(
+            "nucleo_rotas_api: falha ao marcar avisos resolvidos como lidos ({})",
+            e.codigo
+        )),
+    }
+}
+
 async fn post_conferir_todas(
     State(st): State<EstadoOrq>,
     ConnectInfo(par): ConnectInfo<Par>,
@@ -1484,7 +1529,418 @@ async fn post_conferir_todas(
         .marcar_conversas_vistas(&ch.como_pessoa_agenda(), &ent.ids, agora_ms())
         .await
         .map_err(recusa_para_erro)?;
+    let prefixos: Vec<String> = ent
+        .ids
+        .iter()
+        .filter(|&&cid| cid > 0)
+        .map(|cid| format!("concluida-{cid}-"))
+        .collect();
+    marcar_avisos_lidos_e_notificar(&st, &ch.pessoa_casca, &[], &prefixos).await;
     ok_json(json!({ "ok": true, "marcadas": marcadas }))
+}
+
+const MAX_IDS_CONCLUIR_LOTE: usize = 500;
+const LIMITE_CONCLUIR_LOTE_FILTRO: i64 = 2_000;
+const AMOSTRA_CONCLUIR_LOTE: usize = 50;
+const JANELA_ZUMBI_MS: i64 = 24 * 3_600_000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpoConcluirLote {
+    modo: String,
+    #[serde(default)]
+    ids: Option<Vec<i64>>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+async fn post_concluir_lote(
+    State(st): State<EstadoOrq>,
+    ConnectInfo(par): ConnectInfo<Par>,
+    metodo: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    corpo: Bytes,
+) -> ResOrq {
+    let ch = autenticar_humano_resolvido(&st, &headers, uri.query(), &metodo, &par).await?;
+    // C6-04: conta ativa e completa (recusa `so_apps` e conta inativa quando presente em auth_contas).
+    let conta_c6: Option<(String, String)> =
+        sqlx::query_as("SELECT escopo_acesso, estado FROM auth_contas WHERE pessoa = ?1 LIMIT 1")
+            .bind(&ch.pessoa_casca)
+            .fetch_optional(st.nucleo.pool_nucleo())
+            .await
+            .map_err(|e| {
+                ErroApi::interno(&format!("Falha ao consultar conta em concluir-lote: {e}"))
+            })?;
+    if let Some((escopo_acesso, estado_conta)) = conta_c6 {
+        if estado_conta != "ativa" {
+            return Err(ErroApi::novo(
+                403,
+                "conta.inativa",
+                "Conta inativa não pode concluir conversas em lote.",
+                false,
+            ));
+        }
+        if escopo_acesso == "so_apps" {
+            return Err(ErroApi::novo(
+                403,
+                "acesso.somente_apps",
+                "Conta com acesso só a apps não pode concluir conversas em lote.",
+                false,
+            ));
+        }
+    }
+    exigir_alguma_area(&st, &ch, true).await?;
+
+    let ent: CorpoConcluirLote = parsear_json(&corpo)?;
+    let modo_str = ent.modo.trim();
+    enum ModoConcluirLote {
+        Legadas,
+        ZumbisSemPendencia,
+        Ids,
+    }
+    let modo_enum = match modo_str {
+        "legadas" => ModoConcluirLote::Legadas,
+        "zumbis_sem_pendencia" => ModoConcluirLote::ZumbisSemPendencia,
+        "ids" => ModoConcluirLote::Ids,
+        _ => {
+            return Err(ErroApi::invalido(
+                "modo inválido: use \"legadas\", \"zumbis_sem_pendencia\" ou \"ids\".",
+            ));
+        }
+    };
+    let modo = modo_str;
+
+    let pool = st.nucleo.pool_nucleo();
+    let email = ch.email.trim().to_ascii_lowercase();
+    let agora = agora_ms();
+    let agora_s = crate::util::agora_unix();
+
+    // Conjunto de áreas ativas em que a pessoa tem permissão de escrita (C-B2).
+    let lista_areas = st
+        .nucleo
+        .areas_srv
+        .listar_para_ator(&ch.como_ator(), false)
+        .await?;
+    let areas_escrita: HashSet<String> = lista_areas
+        .into_iter()
+        .filter(|(a, papel, _)| {
+            !a.arquivada && papel.as_deref().is_some_and(|p| p != "somente_leitura")
+        })
+        .map(|(a, _, _)| a.id)
+        .collect();
+
+    let mut candidatas: Vec<(i64, String, String, String, Option<String>)> = Vec::new();
+    match modo_enum {
+        ModoConcluirLote::Ids => {
+            let lista = ent.ids.ok_or_else(|| {
+                ErroApi::invalido("modo \"ids\" exige lista não vazia em ids (1..=500).")
+            })?;
+            if lista.is_empty() || lista.len() > MAX_IDS_CONCLUIR_LOTE {
+                return Err(ErroApi::invalido(
+                    "Informe entre 1 e 500 IDs positivos em ids.",
+                ));
+            }
+            if lista.iter().any(|&cid| cid <= 0) {
+                return Err(ErroApi::invalido(
+                    "Todos os IDs em ids devem ser positivos.",
+                ));
+            }
+            let mut vistos = HashSet::with_capacity(lista.len());
+            let mut unicos = Vec::with_capacity(lista.len());
+            for cid in lista {
+                if vistos.insert(cid) {
+                    unicos.push(cid);
+                }
+            }
+            for &cid in &unicos {
+                autorizar_objeto(&st, &ch, ObjetoOrq::Conversa, cid, true).await?;
+            }
+            for cid in unicos {
+                let row: Option<(i64, String, String, String, Option<String>)> = sqlx::query_as(
+                    "SELECT c.id, c.titulo, c.situacao, \
+                            COALESCE(NULLIF(c.area_trabalho, ''), mae.area_trabalho, ''), \
+                            c.sessao \
+                       FROM conversas c \
+                       LEFT JOIN conversas mae ON mae.id = c.mae_id \
+                      WHERE c.id = ?1 AND c.email = ?2 \
+                        AND c.estado = 'ativa' \
+                        AND c.situacao != 'concluida' \
+                        AND c.rodando = 0 \
+                        AND NOT EXISTS ( \
+                            SELECT 1 FROM duvidas d \
+                             WHERE d.email = c.email AND d.conversa_id = c.id \
+                               AND d.estado IN ('aberta', 'respondida') \
+                        ) \
+                        AND NOT EXISTS ( \
+                            SELECT 1 FROM entregas e \
+                             WHERE e.conversa_id = c.id \
+                               AND e.estado IN ('pronta', 'aprovada', 'subindo') \
+                        ) \
+                      LIMIT 1",
+                )
+                .bind(cid)
+                .bind(&email)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| {
+                    ErroApi::interno(&format!("Falha ao consultar conversa {cid}: {e}"))
+                })?;
+                if let Some(r) = row {
+                    candidatas.push(r);
+                }
+            }
+        }
+        ModoConcluirLote::Legadas => {
+            let rows: Vec<(i64, String, String, String, Option<String>)> = sqlx::query_as(
+                "SELECT c.id, c.titulo, c.situacao, \
+                        COALESCE(NULLIF(c.area_trabalho, ''), mae.area_trabalho, ''), \
+                        c.sessao \
+                   FROM conversas c \
+                   LEFT JOIN conversas mae ON mae.id = c.mae_id \
+                  WHERE c.email = ?1 \
+                    AND c.estado = 'ativa' \
+                    AND c.situacao != 'concluida' \
+                    AND c.rodando = 0 \
+                    AND ( \
+                        c.id < 10000 \
+                        OR c.sessao IS NULL \
+                        OR trim(c.sessao) = '' \
+                        OR NOT EXISTS (SELECT 1 FROM servico_sessoes ss WHERE ss.sessao_id = c.sessao) \
+                    ) \
+                    AND NOT EXISTS ( \
+                        SELECT 1 FROM duvidas d \
+                         WHERE d.email = c.email AND d.conversa_id = c.id \
+                           AND d.estado IN ('aberta', 'respondida') \
+                    ) \
+                    AND NOT EXISTS ( \
+                        SELECT 1 FROM entregas e \
+                         WHERE e.conversa_id = c.id \
+                           AND e.estado IN ('pronta', 'aprovada', 'subindo') \
+                    ) \
+                    AND NOT EXISTS ( \
+                        SELECT 1 FROM agendados a \
+                         WHERE a.email = c.email AND a.conversa_id = c.id \
+                           AND a.estado IN ('agendado', 'armado', 'mandando') \
+                    ) \
+                  ORDER BY c.id ASC \
+                  LIMIT ?2",
+            )
+            .bind(&email)
+            .bind(LIMITE_CONCLUIR_LOTE_FILTRO)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| ErroApi::interno(&format!("Falha ao listar legadas: {e}")))?;
+            candidatas = rows;
+        }
+        ModoConcluirLote::ZumbisSemPendencia => {
+            let corte = agora.saturating_sub(JANELA_ZUMBI_MS);
+            let rows: Vec<(i64, String, String, String, Option<String>)> = sqlx::query_as(
+                "SELECT c.id, c.titulo, c.situacao, \
+                        COALESCE(NULLIF(c.area_trabalho, ''), mae.area_trabalho, ''), \
+                        c.sessao \
+                   FROM conversas c \
+                   LEFT JOIN conversas mae ON mae.id = c.mae_id \
+                  WHERE c.email = ?1 \
+                    AND c.estado = 'ativa' \
+                    AND c.situacao != 'concluida' \
+                    AND c.rodando = 0 \
+                    AND COALESCE(c.ultima_atividade, c.atualizado_em, c.criado_em) <= ?2 \
+                    AND NOT EXISTS ( \
+                        SELECT 1 FROM duvidas d \
+                         WHERE d.email = c.email AND d.conversa_id = c.id \
+                           AND d.estado IN ('aberta', 'respondida') \
+                    ) \
+                    AND NOT EXISTS ( \
+                        SELECT 1 FROM entregas e \
+                         WHERE e.conversa_id = c.id \
+                           AND e.estado IN ('pronta', 'aprovada', 'subindo') \
+                    ) \
+                    AND NOT EXISTS ( \
+                        SELECT 1 FROM agendados a \
+                         WHERE a.email = c.email AND a.conversa_id = c.id \
+                           AND a.estado IN ('agendado', 'armado', 'mandando') \
+                    ) \
+                  ORDER BY c.id ASC \
+                  LIMIT ?3",
+            )
+            .bind(&email)
+            .bind(corte)
+            .bind(LIMITE_CONCLUIR_LOTE_FILTRO)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| ErroApi::interno(&format!("Falha ao listar zumbis: {e}")))?;
+            candidatas = rows;
+        }
+    }
+
+    let elegiveis: Vec<(i64, String, String, Option<String>)> = candidatas
+        .into_iter()
+        .filter(|(_, _, _, area_raw, _)| {
+            let area_ef = if area_raw.trim().is_empty() {
+                st.nucleo.area_casa.as_str()
+            } else {
+                area_raw.trim()
+            };
+            areas_escrita.contains(area_ef)
+        })
+        .map(|(id, titulo, situacao, _, sessao)| (id, titulo, situacao, sessao))
+        .collect();
+
+    let total = elegiveis.len();
+    if ent.dry_run {
+        let ids_saida: Vec<i64> = elegiveis.iter().map(|(id, _, _, _)| *id).collect();
+        let amostra: Vec<Value> = elegiveis
+            .iter()
+            .take(AMOSTRA_CONCLUIR_LOTE)
+            .map(|(id, titulo, situacao, _)| {
+                json!({
+                    "id": id,
+                    "titulo": titulo,
+                    "situacao": situacao,
+                })
+            })
+            .collect();
+        return ok_json(json!({
+            "ok": true,
+            "dry_run": true,
+            "total": total,
+            "concluidas": 0,
+            "ids": ids_saida,
+            "amostra": amostra,
+        }));
+    }
+
+    let mut concluidas: Vec<(i64, String, Option<String>)> = Vec::with_capacity(elegiveis.len());
+    let mut trocas_ids: Vec<i64> = Vec::new();
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|e| ErroApi::interno(&format!("Falha ao iniciar transação concluir-lote: {e}")))?;
+
+    for (cid, titulo, _, sessao) in &elegiveis {
+        let res = sqlx::query(
+            "UPDATE conversas \
+                SET situacao = 'concluida', situacao_em = ?1, situacao_de = 'pessoa', \
+                    espera = '', escopo = '', pede_subir = '', \
+                    visto_em = COALESCE(visto_em, ?1), atualizado_em = ?1 \
+              WHERE id = ?2 AND email = ?3 \
+                AND estado = 'ativa' AND situacao != 'concluida' AND rodando = 0 \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM duvidas d \
+                     WHERE d.email = conversas.email AND d.conversa_id = conversas.id \
+                       AND d.estado IN ('aberta', 'respondida') \
+                ) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM entregas e \
+                     WHERE e.conversa_id = conversas.id \
+                       AND e.estado IN ('pronta', 'aprovada', 'subindo') \
+                )",
+        )
+        .bind(agora)
+        .bind(cid)
+        .bind(&email)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ErroApi::interno(&format!("Falha ao concluir conversa {cid}: {e}")))?;
+        if res.rows_affected() == 1 {
+            concluidas.push((*cid, titulo.clone(), sessao.clone()));
+            let tids: Vec<i64> = sqlx::query_scalar(
+                "SELECT id FROM trocas \
+                  WHERE email = ?1 \
+                    AND (origem_conversa_id = ?2 OR destino_conversa_id = ?2)",
+            )
+            .bind(&email)
+            .bind(cid)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| ErroApi::interno(&format!("Falha ao listar trocas de {cid}: {e}")))?;
+            trocas_ids.extend(tids);
+            sqlx::query(
+                "UPDATE trocas \
+                    SET estado = 'bloqueada', resposta = 'Encerrada em lote com a conversa.', \
+                        fim_em = ?1, atualizado_em = ?1 \
+                  WHERE email = ?2 AND estado = 'entregue' \
+                    AND (origem_conversa_id = ?3 OR destino_conversa_id = ?3)",
+            )
+            .bind(agora)
+            .bind(&email)
+            .bind(cid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| ErroApi::interno(&format!("Falha ao encerrar trocas de {cid}: {e}")))?;
+        }
+    }
+    tx.commit()
+        .await
+        .map_err(|e| ErroApi::interno(&format!("Falha ao commitar concluir-lote: {e}")))?;
+
+    let concluidas_ids: Vec<i64> = concluidas.iter().map(|(id, _, _)| *id).collect();
+    let prefixos_concluidas: Vec<String> = concluidas_ids
+        .iter()
+        .map(|cid| format!("concluida-{cid}-"))
+        .collect();
+    let origens_espera: Vec<String> = {
+        let mut vistos = HashSet::with_capacity(trocas_ids.len());
+        let mut out = Vec::new();
+        for tid in trocas_ids {
+            if vistos.insert(tid) {
+                out.push(format!("espera-troca-{tid}"));
+            }
+        }
+        out
+    };
+    marcar_avisos_lidos_e_notificar(&st, &ch.pessoa_casca, &origens_espera, &prefixos_concluidas)
+        .await;
+
+    for (cid, _, sessao) in &concluidas {
+        if sessao.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            st.nucleo.situacao.emitir_da_conversa(*cid).await;
+        }
+    }
+
+    let detalhe_auditoria = json!({
+        "modo": modo,
+        "total": total,
+        "concluidas": concluidas_ids.len(),
+        "ids_amostra": concluidas_ids.iter().take(20).copied().collect::<Vec<i64>>(),
+    });
+    let _ = st
+        .nucleo
+        .c6
+        .registrar_auditoria(
+            &EntradaAuditoriaC6 {
+                email: &email,
+                via: &ch.via,
+                acao: "conversas.concluir_lote",
+                alvo: modo,
+                detalhe_json: &detalhe_auditoria,
+                em_s: agora_s,
+            },
+            &RedatorSegredos::novo(),
+        )
+        .await;
+
+    let amostra: Vec<Value> = concluidas
+        .iter()
+        .take(AMOSTRA_CONCLUIR_LOTE)
+        .map(|(id, titulo, _)| {
+            json!({
+                "id": id,
+                "titulo": titulo,
+                "situacao": "concluida",
+            })
+        })
+        .collect();
+
+    ok_json(json!({
+        "ok": true,
+        "dry_run": false,
+        "total": total,
+        "concluidas": concluidas_ids.len(),
+        "ids": concluidas_ids,
+        "amostra": amostra,
+    }))
 }
 
 async fn post_mudar_conversa(
@@ -1506,6 +1962,10 @@ async fn post_mudar_conversa(
         .mudar_conversa(&ch.como_pessoa_agenda(), id, &ent, agora_ms())
         .await
         .map_err(recusa_para_erro)?;
+    if ent.concluir || ent.visto || ent.fora == Some(true) {
+        marcar_avisos_lidos_e_notificar(&st, &ch.pessoa_casca, &[], &[format!("concluida-{id}-")])
+            .await;
+    }
     ok_json(json!({ "ok": true }))
 }
 
@@ -1540,6 +2000,8 @@ async fn post_concluir_conversa(
         .execute(st.nucleo.pool_nucleo())
         .await
         .map_err(|e| ErroApi::interno(&format!("Falha ao limpar pede_subir: {e}")))?;
+    marcar_avisos_lidos_e_notificar(&st, &ch.pessoa_casca, &[], &[format!("concluida-{id}-")])
+        .await;
     st.nucleo.situacao.emitir_da_conversa(id).await;
     ok_json(json!({ "ok": true, "conversa_id": id, "situacao": "concluida" }))
 }
@@ -1567,6 +2029,7 @@ async fn post_responder_duvida(
         .responder_duvida(&ch.como_pessoa_agenda(), id, &ent, agora_ms())
         .await
         .map_err(recusa_para_erro)?;
+    marcar_avisos_lidos_e_notificar(&st, &ch.pessoa_casca, &[format!("duvida-{id}")], &[]).await;
     if res.executor {
         // C6-26.1: a resposta é para o executor da rotina; o despacho acorda na hora.
         crate::c6_despacho_duvidas::acordar(&st.srv);
@@ -1619,6 +2082,7 @@ async fn post_descartar_duvida(
         .descartar_duvida(&ch.como_pessoa_agenda(), id, agora_ms())
         .await
         .map_err(recusa_para_erro)?;
+    marcar_avisos_lidos_e_notificar(&st, &ch.pessoa_casca, &[format!("duvida-{id}")], &[]).await;
     ok_json(json!({ "ok": true }))
 }
 
@@ -3070,8 +3534,7 @@ async fn get_equipe(
         .map_err(recusa_para_erro)?;
     let mut estado_val = serde_json::to_value(estado)
         .map_err(|e| ErroApi::interno(&format!("serializar estado equipe: {e}")))?;
-    let versoes_disp =
-        crate::modelos_descoberta::listar_versoes_disponiveis_cache(&st.srv).await;
+    let versoes_disp = crate::modelos_descoberta::listar_versoes_disponiveis_cache(&st.srv).await;
     if let Some(obj) = estado_val.as_object_mut() {
         obj.insert(
             "versoesDisponiveis".to_owned(),
@@ -3511,15 +3974,14 @@ async fn post_equipe_benchmarks_sync(
     let ch = autenticar_humano_resolvido(&st, &headers, uri.query(), &metodo, &par).await?;
     ch.exigir_admin("Sincronizar benchmarks da equipe")?;
     let p = ch.como_pessoa_equipe();
-    let (res, radar, novos_bm) =
-        crate::benchmarks_sync::buscar_e_sincronizar_benchmarks_com_radar(
-            &st.srv,
-            &st.nucleo,
-            &p,
-            agora_ms(),
-            true,
-        )
-        .await?;
+    let (res, radar, novos_bm) = crate::benchmarks_sync::buscar_e_sincronizar_benchmarks_com_radar(
+        &st.srv,
+        &st.nucleo,
+        &p,
+        agora_ms(),
+        true,
+    )
+    .await?;
     ok_json(json!({
         "ok": true,
         "boardsConsultados": res.boards_consultados,

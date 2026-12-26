@@ -497,7 +497,22 @@ pub(crate) async fn ao_turno_fim(srv: &Arc<Srv>, no: &str, ev: &Value) {
             "recusa" => "O agente recusou o pedido neste turno.".to_owned(),
             outro => format!("O turno terminou sem concluir ({}).", motivo_curto(outro)),
         };
-        if gravar_situacao_app(pool, id, "parou", &espera, t).await {
+        let mudou = if motivo == "cancelado" {
+            sqlx::query(
+                "UPDATE conversas SET situacao = 'parou', situacao_em = ?1, situacao_de = 'app', \
+                 parou_em = ?1, espera = ?2, escopo = '', atualizado_em = ?1 \
+                 WHERE id = ?3 AND (situacao <> 'parou' OR escopo <> '')",
+            )
+            .bind(t)
+            .bind(&espera)
+            .bind(id)
+            .execute(pool)
+            .await
+            .is_ok_and(|r| r.rows_affected() > 0)
+        } else {
+            gravar_situacao_app(pool, id, "parou", &espera, t).await
+        };
+        if mudou {
             n.situacao.emitir_da_conversa(id).await;
         }
         return;
@@ -1153,46 +1168,151 @@ pub async fn emitir_sinos_de_espera(
     aceitos
 }
 
-///  ajuste 5: o sino de espera some quando a troca fecha (não está mais `entregue`):
-/// marca como lido o aviso ainda não lido de cada troca fechada.
+///  ajuste 5 + #102844: reconcilia avisos já resolvidos no sino central e conclui conversas
+/// `orq_falar` ociosas (>24 h) já devolvidas:
+/// - `espera-troca-<id>`: marca como lido quando a troca saiu de `entregue`, tem mais de 7 dias,
+///   ou quando a origem já concluiu/arquivou/parou/é legada sem sessão no núcleo (não retira pelo
+///   destino estar `parou`/`concluida`/`arquivada`, pois o sino avisa justamente isso);
+/// - `duvida-<id>`: marca como lido quando a dúvida saiu de `aberta` (inclui `duvida-fora`,
+///   respondidas e descartadas; não toca em `duvida-<id>-falha-<t>`);
+/// - `concluida-<id>-*`: marca como lido quando a conversa foi arquivada, concluída pela pessoa
+///   ou conferida (`visto_em >= aviso.criado_em * 1000`).
 pub async fn retirar_sinos_de_espera(n: &crate::nucleo::estado::NucleoDominio) {
     let pool = n.pool_nucleo();
-    let abertos: Vec<(String, String, String)> = match sqlx::query_as(
-        "SELECT id, destinatario, origem_id FROM avisos_central \
-         WHERE origem_tipo = 'sistema' AND origem_id LIKE 'espera-troca-%' AND lido_em IS NULL \
-         ORDER BY criado_em ASC LIMIT 200",
+    let agora_ms = crate::nucleo::estado::agora_ms();
+    let agora_s = util::agora_unix();
+    let corte_espera =
+        agora_ms.saturating_sub(nucleo_equipe::empresa::esperas::MAX_IDADE_ESPERA_MS);
+
+    // 1. Sinos `espera-troca-<id>` cujas trocas fecharam, envelheceram ou envolvem conversa morta/legada.
+    let esperas_obsoletas: Vec<(String, String)> = match sqlx::query_as(
+        "SELECT a.id, a.destinatario \
+           FROM avisos_central a \
+           LEFT JOIN trocas t \
+             ON substr(a.origem_id, 14) GLOB '[0-9]*' \
+            AND substr(a.origem_id, 14) NOT GLOB '*[^0-9]*' \
+            AND t.id = CAST(substr(a.origem_id, 14) AS INTEGER) \
+           LEFT JOIN conversas co ON co.id = t.origem_conversa_id AND co.email = t.email \
+           LEFT JOIN conversas cd ON cd.id = t.destino_conversa_id AND cd.email = t.email \
+          WHERE a.origem_tipo = 'sistema' \
+            AND a.origem_id LIKE 'espera-troca-%' \
+            AND a.lido_em IS NULL \
+            AND substr(a.origem_id, 14) GLOB '[0-9]*' \
+            AND substr(a.origem_id, 14) NOT GLOB '*[^0-9]*' \
+            AND ( \
+                t.id IS NULL \
+                OR t.estado != 'entregue' \
+                OR t.criado_em < ?1 \
+                OR co.id IS NULL \
+                OR co.estado != 'ativa' \
+                OR co.situacao IN ('concluida', 'parada', 'parou') \
+                OR cd.id IS NULL \
+                OR (co.id < 10000 AND NOT EXISTS (SELECT 1 FROM servico_sessoes ss WHERE ss.sessao_id = co.sessao)) \
+                OR (cd.id < 10000 AND cd.sessao IS NOT NULL AND trim(cd.sessao) != '' \
+                    AND NOT EXISTS (SELECT 1 FROM servico_sessoes ss WHERE ss.sessao_id = cd.sessao)) \
+            ) \
+          ORDER BY a.criado_em ASC \
+          LIMIT 200",
     )
+    .bind(corte_espera)
     .fetch_all(pool)
     .await
     {
         Ok(l) => l,
         Err(e) => {
             util::registrar(&format!("sinos de espera ilegíveis ({e})"));
-            return;
+            Vec::new()
         }
     };
-    for (aviso, destinatario, origem_id) in abertos {
-        let Some(troca) = origem_id
-            .strip_prefix("espera-troca-")
-            .and_then(|t| t.parse::<i64>().ok())
-        else {
-            continue;
-        };
-        let estado: Option<String> = sqlx::query_scalar("SELECT estado FROM trocas WHERE id = ?")
-            .bind(troca)
-            .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten();
-        if estado.as_deref() == Some("entregue") {
-            continue;
-        }
-        if let Err(e) =
-            n.c6.marcar_aviso_lido(&destinatario, &aviso, util::agora_unix())
-                .await
-        {
+    for (aviso, destinatario) in esperas_obsoletas {
+        if let Err(e) = n.c6.marcar_aviso_lido(&destinatario, &aviso, agora_s).await {
             util::registrar(&format!("sino de espera não retirado ({})", e.codigo));
         }
+    }
+
+    // 2. Sinos `duvida-<id>` cuja dúvida já não está aberta (inclui `duvida-fora`).
+    let duvidas_obsoletas: Vec<(String, String)> = match sqlx::query_as(
+        "SELECT a.id, a.destinatario \
+           FROM avisos_central a \
+           LEFT JOIN duvidas d \
+             ON d.id = CAST(substr(a.origem_id, 8) AS INTEGER) \
+          WHERE a.origem_tipo = 'sistema' \
+            AND a.origem_id LIKE 'duvida-%' \
+            AND a.lido_em IS NULL \
+            AND substr(a.origem_id, 8) GLOB '[0-9]*' \
+            AND substr(a.origem_id, 8) NOT GLOB '*[^0-9]*' \
+            AND (d.id IS NULL OR d.estado != 'aberta') \
+          ORDER BY a.criado_em ASC \
+          LIMIT 200",
+    )
+    .fetch_all(pool)
+    .await
+    {
+        Ok(l) => l,
+        Err(e) => {
+            util::registrar(&format!("sinos de dúvida ilegíveis ({e})"));
+            Vec::new()
+        }
+    };
+    for (aviso, destinatario) in duvidas_obsoletas {
+        if let Err(e) = n.c6.marcar_aviso_lido(&destinatario, &aviso, agora_s).await {
+            util::registrar(&format!("sino de dúvida não retirado ({})", e.codigo));
+        }
+    }
+
+    // 3. Sinos `concluida-<id>-*` cuja conversa já foi arquivada, concluída pela pessoa ou vista.
+    let concluidas_obsoletas: Vec<(String, String)> = match sqlx::query_as(
+        "SELECT a.id, a.destinatario \
+           FROM avisos_central a \
+           LEFT JOIN conversas c \
+             ON c.id = CAST( \
+                 substr( \
+                     substr(a.origem_id, 11), \
+                     1, \
+                     instr(substr(a.origem_id, 11), '-') - 1 \
+                 ) AS INTEGER \
+             ) \
+          WHERE a.origem_tipo = 'sistema' \
+            AND a.origem_id LIKE 'concluida-%-%' \
+            AND a.lido_em IS NULL \
+            AND instr(substr(a.origem_id, 11), '-') > 1 \
+            AND substr(substr(a.origem_id, 11), 1, instr(substr(a.origem_id, 11), '-') - 1) GLOB '[0-9]*' \
+            AND substr(substr(a.origem_id, 11), 1, instr(substr(a.origem_id, 11), '-') - 1) NOT GLOB '*[^0-9]*' \
+            AND ( \
+                c.id IS NULL \
+                OR c.estado = 'arquivada' \
+                OR (c.situacao = 'concluida' AND c.situacao_de = 'pessoa') \
+                OR (c.visto_em IS NOT NULL AND c.visto_em >= a.criado_em * 1000) \
+            ) \
+          ORDER BY a.criado_em ASC \
+          LIMIT 200",
+    )
+    .fetch_all(pool)
+    .await
+    {
+        Ok(l) => l,
+        Err(e) => {
+            util::registrar(&format!("sinos de conclusão ilegíveis ({e})"));
+            Vec::new()
+        }
+    };
+    for (aviso, destinatario) in concluidas_obsoletas {
+        if let Err(e) = n.c6.marcar_aviso_lido(&destinatario, &aviso, agora_s).await {
+            util::registrar(&format!("sino de conclusão não retirado ({})", e.codigo));
+        }
+    }
+
+    // 4. Auto-conclusão periódica de conversas `orq_falar` devolvidas e ociosas (>24 h).
+    match nucleo_regras::conclusao::auto_concluir_conversas_falar_ociosas(pool, agora_ms).await {
+        Ok(concluidas) => {
+            for cid in concluidas {
+                n.situacao.emitir_da_conversa(cid).await;
+            }
+        }
+        Err(e) => util::registrar(&format!(
+            "auto-conclusão periódica orq_falar falhou ({})",
+            e.mensagem
+        )),
     }
 }
 

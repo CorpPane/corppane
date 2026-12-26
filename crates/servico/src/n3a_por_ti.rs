@@ -486,8 +486,7 @@ fn extrair_ids_prefixo(texto: &str, prefixo: &str, min_len: usize, out: &mut Vec
     let mut i = 0usize;
     while i + pbytes.len() <= bytes.len() {
         if &bytes[i..i + pbytes.len()] == pbytes {
-            let antes_ok = i == 0
-                || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+            let antes_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
             if antes_ok {
                 let mut j = i + pbytes.len();
                 while j < bytes.len()
@@ -801,10 +800,11 @@ fn escolher_funcionario_alvo<'a>(
             if norm.is_empty() {
                 None
             } else {
-                por_slug
-                    .get(norm.as_str())
-                    .copied()
-                    .or_else(|| funcs.iter().find(|f| normalizar_ascii(&f.nome).trim() == norm))
+                por_slug.get(norm.as_str()).copied().or_else(|| {
+                    funcs
+                        .iter()
+                        .find(|f| normalizar_ascii(&f.nome).trim() == norm)
+                })
             }
         });
 
@@ -889,7 +889,8 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
     if duvidas.is_empty() {
         return;
     }
-    let mut refs_s24: Vec<crate::servidores_rotas::RefDuvidaS24> = Vec::with_capacity(duvidas.len());
+    let mut refs_s24: Vec<crate::servidores_rotas::RefDuvidaS24> =
+        Vec::with_capacity(duvidas.len());
     let mut meta_duvidas: Vec<(i64, bool, i64, Vec<String>, String, String)> =
         Vec::with_capacity(duvidas.len());
 
@@ -1226,8 +1227,8 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
                                 continue;
                             }
                             let critico = matches!(s.ambiente.as_str(), "producao" | "banco");
-                            let nivel_n3 = sugerido == "operar"
-                                || (critico && ordem_nivel_ssh(sugerido) >= 2);
+                            let nivel_n3 =
+                                sugerido == "operar" || (critico && ordem_nivel_ssh(sugerido) >= 2);
                             por_duvida.entry(*did).or_default().push(json!({
                                 "tipo": "servidor_acesso",
                                 "id": format!("srv_acesso:{}:{}", s.id, alvo_func.id),
@@ -1833,16 +1834,8 @@ pub(crate) async fn enriquecer_estado_orq_duvidas(
             (a.id, escreve)
         })
         .collect();
-    enriquecer_duvidas_com_permissoes(
-        nucleo,
-        &ator.pessoa,
-        email,
-        eh_admin,
-        false,
-        &areas,
-        arr,
-    )
-    .await;
+    enriquecer_duvidas_com_permissoes(nucleo, &ator.pessoa, email, eh_admin, false, &areas, arr)
+        .await;
 }
 
 /// Procura a dúvida aberta mais recente desta pessoa que cita explicitamente `pedido_id`
@@ -1862,7 +1855,10 @@ pub(crate) async fn buscar_duvida_aberta_mencionando_pedido(
         return None;
     }
     let nucleo = srv.nucleo()?;
-    let ident_res = nucleo.areas_srv.resolver_identidade_sync(&ator.pessoa).ok()?;
+    let ident_res = nucleo
+        .areas_srv
+        .resolver_identidade_sync(&ator.pessoa)
+        .ok()?;
     let rows = sqlx::query(
         "SELECT id, COALESCE(titulo, '') AS titulo, COALESCE(pergunta, '') AS pergunta, \
                 COALESCE(contexto, '') AS contexto, COALESCE(opcoes, '') AS opcoes \
@@ -2219,6 +2215,7 @@ async fn responder_duvida(
             } else {
                 q.nucleo.cutucar_caixa();
             }
+            marcar_aviso_duvida_lido(srv_r, q.nucleo, &q.ator.pessoa, d.id).await;
             srv_r.avisar(
                 "por_ti.duvida",
                 json!({ "tipo": "respondida", "id": d.id.to_string() }),
@@ -2240,6 +2237,34 @@ async fn responder_duvida(
         },
     )
     .await
+}
+
+/// Marca como lido o aviso `duvida-<id>` no sino central ao responder ou descartar a dúvida.
+async fn marcar_aviso_duvida_lido(srv: &Srv, nucleo: &NucleoDominio, pessoa: &str, duvida_id: i64) {
+    let orig = vec![format!("duvida-{duvida_id}")];
+    match nucleo
+        .c6
+        .marcar_avisos_lidos_por_origem(pessoa, &orig, &[], util::agora_unix())
+        .await
+    {
+        Ok(r) if r.marcados_qtd > 0 => {
+            crate::i2_manutencao::cutucar_dreno(srv);
+            srv.avisar(
+                "por_ti.aviso",
+                json!({
+                    "tipo": "lidos",
+                    "marcados": r.marcados_qtd,
+                    "nao_lidos_total": r.contadores.nao_lidos_total,
+                }),
+                Publico::Pessoa(pessoa.to_owned()),
+            );
+        }
+        Ok(_) => {}
+        Err(e) => util::registrar(&format!(
+            "n3a_por_ti: falha ao marcar aviso duvida-{duvida_id} como lido ({})",
+            e.codigo
+        )),
+    }
 }
 
 /// `POST /api/v1/por-ti/duvidas/{id}/descartar`: descarta uma dúvida aberta ou já respondida antiga.
@@ -2294,6 +2319,7 @@ async fn descartar_duvida(
                 .descartar_duvida(&p, d.id, agora_ms())
                 .await
                 .map_err(erro_duvida)?;
+            marcar_aviso_duvida_lido(srv_r, q.nucleo, &q.ator.pessoa, d.id).await;
             srv_r.avisar(
                 "por_ti.duvida",
                 json!({ "tipo": "descartada", "id": d.id.to_string() }),

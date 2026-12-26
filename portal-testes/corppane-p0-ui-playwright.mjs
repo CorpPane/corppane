@@ -3,7 +3,7 @@
 // Desktop 1440×900 e celular 360×800 / 430×932, claro e escuro (6 passadas).
 // - P0-1: cartão de Avisos / Sino: rota_destino abre o destino, hora em segundos sem NaN, gravidade à vista,
 //         aviso sem área (segurança, sistema, app) aparece porque a tela não manda `area`, filtros, paginação
-//         além dos 50 com "Carregar mais", "Marcar todos" sem tocar em atenção/crítico, detalhe em 3 linhas com
+//         além dos 50 com "Carregar mais", "Marcar todos" zera a lista e o sino, detalhe em 3 linhas com
 //         "Ver mais / Ver menos" só quando o texto de fato corta naquela largura.
 // - P0-2: faixa "O CorpPane foi atualizado" + "Recarregar" quando `versao_ativos` muda na reconexão do fluxo:
 //         à vista e clicável com a página rolada e com a conversa aberta (sem cobrir os controles dela), "Depois"
@@ -313,7 +313,7 @@ async function testarViewport(nome, largura, altura, tema) {
     });
     conferir(fechado.truncado && fechado.txt === 'Ver mais', `${nome}: "Ver menos" recolhe de volta`);
 
-    // 2) Paginação além dos 50, filtros e "Marcar todos" sem tocar em atenção/crítico
+    // 2) Paginação além dos 50, filtros e "Marcar todos"
     await page.locator('[data-acao="avisos-mais"]').click();
     await esperarCartoes(TOTAL_AVISOS);
     const pMais = pedidosAvisos.find((p) => p.cursor);
@@ -332,13 +332,15 @@ async function testarViewport(nome, largura, altura, tema) {
     await esperarCartoes(TOTAL_AVISOS);
 
     await page.locator('[data-acao="avisos-lidos"]').click();
-    await esperarCartoes(3);
-    const restantes = await page.evaluate(() => [...document.querySelectorAll('#vista-porti article.n3a-aviso')].map((a) => a.getAttribute('data-aviso')).sort());
-    conferir(restantes.join(',') === 'av-atencao-1,av-crit-1,av-seg-1', `${nome}: "Marcar todos como lidos" deixou atenção e críticos abertos (${restantes.join(',')})`);
-    conferir(sim.n3a.estado.avisos.filter((a) => !a.lido).length === 3, `${nome}: no servidor só os 3 de atenção/crítico seguem não lidos`);
-    const sinoLidos = await sinoChega(3);
-    conferir(sinoLidos.chegou, `${nome}: depois do "Marcar todos" o sino desce para os 3 que seguem abertos (${sinoLidos.valor})`);
-    conferir(await page.locator('[data-nota-atencao="1"]').count() === 1 && await page.locator('[data-acao="avisos-lidos"]').count() === 0, `${nome}: sem informativo sobrando, a tela diz que atenção e crítico se confirmam um a um`);
+    await page.locator('dialog[open] [data-confirmar]').click();
+    await page.locator('#vista-porti [data-vazio="n3a-avisos"]').waitFor({ state: 'visible', timeout: 8000 });
+    conferir(sim.n3a.estado.avisos.every((a) => a.lido), `${nome}: "Marcar todos como lidos" não deixa nenhum no servidor`);
+    const sinoLidos = await sinoChega(0);
+    conferir(sinoLidos.chegou, `${nome}: depois do "Marcar todos" o sino zera (${sinoLidos.valor})`);
+    // a parte 4 abre a conversa pelo aviso crítico: ele volta a não lido
+    await semearAvisos();
+    await page.locator('#vista-porti [data-acao="porti-atualizar"]').click();
+    await esperarCartoes(TOTAL_AVISOS);
 
     // 3) P0-2: versão nova no servidor + reconexão do fluxo -> faixa à vista
     await definirVersao('deadbeefcafebabe');

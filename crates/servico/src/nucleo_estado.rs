@@ -45,9 +45,9 @@ use nucleo_conectores::mcp_cliente::{ClienteMcp, OpcoesClienteMcp};
 use nucleo_equipe::bastao::{PedidoBastao, ResultadoBastao};
 use nucleo_equipe::benchmarks::OpcoesAgentes;
 use nucleo_equipe::c3::repositorio::RepositorioC3;
-use nucleo_equipe::empresa::ServicoEquipe;
+use nucleo_equipe::empresa::{PedidoDespachoRevisaoEquipe, ServicoEquipe};
 use nucleo_equipe::memorias::{EntradaSalvarMemoria, FiltroBuscaMemoria, ServicoMemorias};
-use nucleo_equipe::trocas::{DespachanteConversas, PedidoEnviarConversa};
+use nucleo_equipe::trocas::{DespachanteConversas, PedidoEnviarConversa, RemetenteConversa};
 use nucleo_fundacao::Recusa;
 use nucleo_fundacao::cofre::Cofre;
 use nucleo_fundacao::esquema::{ConjuntoBancos, abrir_conjunto_bancos};
@@ -61,9 +61,9 @@ use nucleo_mcp::jev_orq::{
 };
 use nucleo_mcp::mcp::{
     AnotacoesFerramenta, CatalogoMcp, ConfigMcp, ContextoChamadaMcp, DefinicaoFerramentaMcp,
-    FutMcp, MensagemSessaoPcLocal, PortaCofreChromeMcp, PortaConectoresDiretosMcp,
-    PortaDesktopMcp, PortaFerramentaMcp, SenhaCofreNavegador, ServicosMcp, ServidorMcp,
-    SessaoPcLocalLeitura, ValidadorConversaMcp, recusa_nao_implementada,
+    FutMcp, MensagemSessaoPcLocal, PortaCofreChromeMcp, PortaConectoresDiretosMcp, PortaDesktopMcp,
+    PortaFerramentaMcp, SenhaCofreNavegador, ServicosMcp, ServidorMcp, SessaoPcLocalLeitura,
+    ValidadorConversaMcp, recusa_nao_implementada,
 };
 use nucleo_navegadores::c7::ErroC7;
 use nucleo_navegadores::c7::politica_cdp::{
@@ -1996,7 +1996,7 @@ impl NucleoDominio {
             Some(Arc::clone(&eventos)),
             cfg.despachante_equipe.clone(),
             None,
-            raiz_area,
+            raiz_area.clone(),
         ));
         let cliente_mcp = Arc::new(ClienteMcp::novo(OpcoesClienteMcp::default()));
         // F3: o resultado do pedido aprovado volta à conversa pelo despachante da equipe, e o
@@ -2267,7 +2267,14 @@ impl NucleoDominio {
             pool_nucleo.clone(),
             pool_eventos.clone(),
             cfg.pasta_dados.clone(),
-            Arc::new(HostRiscoReal),
+            Arc::new(HostRiscoReal {
+                equipe: Arc::clone(&equipe),
+                desp: cfg.despachante_equipe.clone(),
+                nucleo: pool_nucleo.clone(),
+                c6: Arc::clone(&c6),
+                areas: Arc::clone(&areas_srv),
+                raiz_area: raiz_area.clone(),
+            }),
         ));
         let fiscal = Arc::new(ServicoFiscalSubidas::novo(
             Arc::clone(&subida),
@@ -5201,7 +5208,9 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                                 ));
                             }
                             let ent: EntradaExecutarHigieneFiscal = serde_json::from_value(args)
-                                .map_err(|e| Recusa::entrada_invalida(format!("Entrada inválida: {e}")))?;
+                                .map_err(|e| {
+                                    Recusa::entrada_invalida(format!("Entrada inválida: {e}"))
+                                })?;
                             let res = self
                                 .fiscal
                                 .executar_higiene_fiscal(&pessoa, ctx.conversa_id, &ent, t)
@@ -6031,18 +6040,121 @@ impl HostGatilhos for HostGatilhosReal {
     }
 }
 
-struct HostRiscoReal;
+struct HostRiscoReal {
+    equipe: Arc<ServicoEquipe>,
+    desp: Option<Arc<dyn DespachanteConversas>>,
+    nucleo: SqlitePool,
+    c6: Arc<RepositorioC6>,
+    areas: Arc<crate::areas::ServicoAreas>,
+    raiz_area: PathBuf,
+}
+
 impl HostRevisaoRisco for HostRiscoReal {
+    fn pasta_da_area(&self, _cwd: &str) -> String {
+        self.areas
+            .caminho_area_sync(self.areas.area_padrao())
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or_else(|| self.raiz_area.to_string_lossy().into_owned())
+    }
+
     fn despachar_revisao<'a>(
         &'a self,
-        _pedido: PedidoDespachoRevisao,
+        pedido: PedidoDespachoRevisao,
     ) -> FutAgenda<'a, RetornoDespachoRevisao> {
-        Box::pin(async {
-            Err(Recusa::nova(
-                503,
-                "Despachante de revisão de risco conectado sob demanda.",
-            ))
+        Box::pin(async move {
+            let res = self
+                .equipe
+                .despachar_revisao_entrega(
+                    PedidoDespachoRevisaoEquipe {
+                        email: pedido.email,
+                        revisor_id: pedido.revisor_id,
+                        titulo: pedido.titulo,
+                        texto: pedido.texto,
+                        entrega_id: pedido.entrega_id,
+                        rodada: pedido.rodada,
+                    },
+                    agora_ms(),
+                )
+                .await?;
+            Ok(RetornoDespachoRevisao {
+                conversa_id: res.conversa_id,
+                modelo: res.modelo,
+                enfileirada: res.enfileirada,
+            })
         })
+    }
+
+    fn enviar_devolucao_ajustes<'a>(
+        &'a self,
+        email: &'a str,
+        conversa_id: i64,
+        texto: String,
+    ) -> FutAgenda<'a, bool> {
+        Box::pin(async move {
+            let Some(desp) = self.desp.as_ref().filter(|d| d.disponivel()) else {
+                return Ok(false);
+            };
+            let row = sqlx::query(
+                "SELECT agente, sessao, cwd FROM conversas \
+                  WHERE id = ?1 AND email = ?2 AND estado = 'ativa' LIMIT 1",
+            )
+            .bind(conversa_id)
+            .bind(email)
+            .fetch_optional(&self.nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("erro ao ler conversa autora: {e}")))?;
+            let Some(row) = row else {
+                return Ok(false);
+            };
+            let agente: String = row.try_get("agente").unwrap_or_default();
+            let sessao: String = row
+                .try_get::<Option<String>, _>("sessao")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let cwd: String = row.try_get("cwd").unwrap_or_default();
+            if sessao.trim().is_empty() {
+                return Ok(false);
+            }
+            let res = desp
+                .enviar_conversa(PedidoEnviarConversa {
+                    email: email.to_owned(),
+                    conversa_id,
+                    agente,
+                    sessao,
+                    texto,
+                    cwd,
+                    de: Some(RemetenteConversa {
+                        tipo: Some("revisao".to_owned()),
+                        espera_resposta: Some(false),
+                        ..RemetenteConversa::default()
+                    }),
+                })
+                .await;
+            match res {
+                Ok(_) => Ok(true),
+                Err(e) => {
+                    crate::util::registrar(&format!(
+                        "revisao de risco: falha ao devolver ajustes à conversa #{conversa_id}: {}",
+                        e.mensagem
+                    ));
+                    Ok(false)
+                }
+            }
+        })
+    }
+
+    fn avisar_sino(&self, aviso: AvisoSinoAgenda) {
+        let c6 = Arc::clone(&self.c6);
+        let areas = Arc::clone(&self.areas);
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(async move { gravar_sino_agenda(&c6, &areas, aviso).await });
+            }
+            Err(_) => {
+                crate::util::registrar("sino revisao de risco: sem runtime, aviso não gravado")
+            }
+        }
     }
 }
 

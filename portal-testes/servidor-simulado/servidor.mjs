@@ -982,6 +982,33 @@ export function criarServidor(opcoes = {}) {
     }
     json(res, 200, { ok: true, marcadas });
   });
+  // Lote de "Limpar chats antigos" (nucleo_rotas_api.rs post_concluir_lote, #102844). Os chats moram em `mundo.chatsLote`:
+  // { id, titulo, situacao, horas, sessao, sem_sessao, rodando, duvida, entrega, agendado }. Sem a lista é um servidor
+  // de antes da rota: 404 "Rota desconhecida.", como o web::fallback. Quem tem `sessao` manda `sessao.situacao` ao fechar.
+  rota('POST', '/api/orq/conversas/concluir-lote', (req, res, eu, _, corpo) => {
+    if (!Array.isArray(mundo.chatsLote)) return erro(res, 404, 'recurso.nao_encontrado', 'Rota desconhecida.');
+    if (eu.escopo_acesso === 'so_apps') return erro(res, 403, 'acesso.somente_apps', 'Conta com acesso só a apps não pode concluir conversas em lote.');
+    if (Object.keys(corpo).some((k) => !['modo', 'ids', 'dry_run'].includes(k))) return malformado(res);
+    const livres = mundo.chatsLote.filter((c) => c.situacao !== 'concluida' && !c.rodando && !c.duvida && !c.entrega).sort((a, b) => a.id - b.id);
+    let alvo;
+    if (corpo.modo === 'legadas') alvo = livres.filter((c) => c.id < 10000 || c.sem_sessao);
+    else if (corpo.modo === 'zumbis_sem_pendencia') alvo = livres.filter((c) => c.horas >= 24 && !c.agendado);
+    else if (corpo.modo === 'ids') {
+      const { ids } = corpo;
+      if (!Array.isArray(ids) || !ids.length || ids.length > 500 || !ids.every((x) => Number.isInteger(x) && x > 0)) return invalido(res, 'Informe entre 1 e 500 IDs positivos em ids.');
+      alvo = [...new Set(ids)].map((x) => livres.find((c) => c.id === x)).filter(Boolean);
+    } else return invalido(res, 'modo inválido: use "legadas", "zumbis_sem_pendencia" ou "ids".');
+    const amostra = alvo.slice(0, 50).map(({ id, titulo, situacao }) => ({ id, titulo, situacao }));
+    const previa = corpo.dry_run === true;
+    if (!previa) for (const c of alvo) {
+      c.situacao = 'concluida';
+      const s = c.sessao && mundo.sessoes.get(c.sessao);
+      if (!s) continue;
+      s.orq = { ...s.orq, conversa_id: c.id, situacao: 'concluida', espera: '', esperando_ok: false, motivo_espera: '' };
+      mundo.publicar(null, 'sessao.situacao', { sessao: c.sessao, resumo: '', situacao_em: Date.now(), ...s.orq }, { visivelPara: (pessoa) => pessoa === s.dono });
+    }
+    json(res, 200, { ok: true, dry_run: previa, total: alvo.length, concluidas: previa ? 0 : alvo.length, ids: alvo.map((c) => c.id), amostra });
+  });
   rota('POST', '/api/orq/area', (req, res, eu, _, corpo) => {
     const a = String(corpo.area || 'trabalho');
     mundo.areaAtivaPorPessoa.set(eu.pessoa, a);

@@ -1,6 +1,6 @@
 // CorpPane P0-UI · Suíte unitária e de contrato:
 // - P0-1: Cartão de Avisos / Sino (rota_destino, criado_em em segundos sem NaN, gravidade,
-//         Marcar todos preservando atencao/critico, filtro/cursor/limite > 50, truncamento 3 linhas,
+//         Marcar todos com pergunta antes, filtro/cursor/limite > 50, truncamento 3 linhas,
 //         alinhamento do mock n3a-servidor.mjs ao contrato C6, lista por pessoa (sem `area`), página
 //         seguinte que não trava com recarga no meio e recarga que não encolhe a lista).
 // - P0-2: Aviso de versão nova em fluxo-aberto + item "Recarregar a página" no menu da conta em PWA/celular.
@@ -366,7 +366,7 @@ describe('P0-1 · Cartão de Avisos / Sino (n3a-porti.js)', () => {
     }
   });
 
-  test('Marcar todos como lidos NÃO marca atencao nem critico; individual ainda marca', async () => {
+  test('Marcar todos como lidos pergunta antes e marca todos, atencao e critico inclusive; individual segue por ids', async () => {
     const chamadas = [];
     const agoraS = Math.floor(Date.now() / 1000) - 300;
     let listaServidor = [
@@ -389,11 +389,12 @@ describe('P0-1 · Cartão de Avisos / Sino (n3a-porti.js)', () => {
         }), { status: 200, headers: { 'content-type': 'application/json' } });
       }
       if (u.pathname === '/api/v1/por-ti/avisos/marcar-lidos') {
-        for (const a of listaServidor) if (corpo.ids.includes(a.id)) { a.lido = true; a.lido_em = agoraS; }
+        const alvo = listaServidor.filter((a) => !a.lido && (corpo.ids ? corpo.ids.includes(a.id) : corpo.filtro === 'nao_lidos'));
+        for (const a of alvo) { a.lido = true; a.lido_em = agoraS; }
         const rest = listaServidor.filter((x) => !x.lido);
         return new Response(JSON.stringify({
           ok: true,
-          marcados: corpo.ids.length,
+          marcados: alvo.length,
           contadores: { nao_lidos_total: rest.length, nao_lidos_rotinas: 0, nao_lidos_criticos: rest.filter((x) => x.gravidade === 'critico').length, atualizado_em: agoraS },
         }), { status: 200, headers: { 'content-type': 'application/json' } });
       }
@@ -414,28 +415,36 @@ describe('P0-1 · Cartão de Avisos / Sino (n3a-porti.js)', () => {
       assert.equal('area' in getAv.busca, false, 'a lista de avisos é da pessoa, não da área ativa');
       assert.doesNotMatch(porti.urlAvisos({ filtro: 'todos', area: 'trabalho' }), /area=/);
 
-      // Clicar em "Marcar todos como lidos"
-      const btTodos = v.corpo.querySelector('[data-acao="avisos-lidos"]');
-      assert.ok(btTodos, 'botão Marcar todos visível quando há informativos não lidos');
-      btTodos.dispatch('click');
-      await assentar();
+      const marcacoes = () => chamadas.filter((c) => c.caminho === '/api/v1/por-ti/avisos/marcar-lidos').map((c) => c.corpo);
+      const pergunta = () => document.querySelector('dialog[open]');
 
-      const postLote = chamadas.find((c) => c.caminho === '/api/v1/por-ti/avisos/marcar-lidos');
-      assert.deepEqual(postLote.corpo.ids, ['i1', 'i2'], 'lote envia APENAS info, nunca atencao/critico');
-      assert.equal(listaServidor.find((x) => x.id === 'a1').lido, false);
-      assert.equal(listaServidor.find((x) => x.id === 'c1').lido, false);
-
-      // Sem informativos sobrando, o botão em lote some e a nota de atenção aparece
-      assert.equal(v.corpo.querySelector('[data-acao="avisos-lidos"]'), null);
-      assert.ok(v.corpo.querySelector('[data-nota-atencao="1"]'));
-      assert.equal(v.corpo.querySelectorAll('article.n3a-aviso').length, 2);
-
-      // Marcar individualmente o aviso crítico continua funcionando
+      // um a um, o crítico inclusive
       v.corpo.querySelector('article[data-aviso="c1"]').querySelector('[data-acao="aviso-lido"]').dispatch('click');
       await assentar();
-      const postInd = chamadas.filter((c) => c.caminho === '/api/v1/por-ti/avisos/marcar-lidos').at(-1);
-      assert.deepEqual(postInd.corpo.ids, ['c1']);
+      assert.deepEqual(marcacoes(), [{ ids: ['c1'] }]);
       assert.equal(listaServidor.find((x) => x.id === 'c1').lido, true);
+
+      // "Marcar todos como lidos" pergunta com a contagem; cancelar não manda nada
+      const btTodos = v.corpo.querySelector('[data-acao="avisos-lidos"]');
+      assert.ok(btTodos, 'botão Marcar todos visível quando há não lidos');
+      btTodos.dispatch('click');
+      await assentar();
+      assert.match(pergunta().textContent, /Marcar 3 avisos como lidos\?/);
+      assert.match(pergunta().textContent, /Inclui os de atenção\. Não dá para desfazer\./);
+      pergunta().close();
+      await assentar();
+      assert.equal(marcacoes().length, 1, 'cancelar não manda nada');
+
+      // confirmar zera tudo num pedido só
+      v.corpo.querySelector('[data-acao="avisos-lidos"]').dispatch('click');
+      await assentar();
+      pergunta().querySelector('[data-confirmar]').dispatch('click');
+      await assentar(12);
+      assert.deepEqual(marcacoes().at(-1), { filtro: 'nao_lidos' });
+      assert.equal(marcacoes().length, 2);
+      assert.equal(listaServidor.filter((x) => !x.lido).length, 0, 'atenção inclusive');
+      assert.equal(v.corpo.querySelectorAll('article.n3a-aviso').length, 0);
+      assert.equal(v.corpo.querySelector('[data-acao="avisos-lidos"]'), null, 'sem não lidos o botão some');
     } finally {
       v.raiz.remove();
     }

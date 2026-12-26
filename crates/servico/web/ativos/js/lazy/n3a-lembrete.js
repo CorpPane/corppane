@@ -642,6 +642,8 @@ export function tratarEventoSituacao(d, env = null) {
   if (!temCampo) return false;
 
   sincronizarConversasAbertas(sid, { orq: orqAtual }, { atualizarUi: true });
+  // concluída que a lista não carregou não entra nela por aqui: viria só com o código, sem título nem estado
+  if (!s && orqAtual.situacao === 'concluida' && !orqAtual.esperando_ok) return false;
   atualizarSessao(sid, { orq: orqAtual });
   emitir('n3a-situacao', { sessao: sid, orq: orqAtual });
   emitir('contador');
@@ -804,7 +806,30 @@ const instanciasConversas = new Set();
 const instanciasCaixa = new Set();
 const instanciasSidebar = new Set();
 
+const LISTAS_MS = 100;
+let listasAg = null;
+let listasDeNovo = false;
+
+/**
+ * Redesenha as listas que estão na tela. Cada desenho passa por todos os cartões: numa rajada de eventos ("Limpar
+ * chats antigos" conclui centenas, e cada um manda o seu) sai um desenho na hora e um a cada LISTAS_MS.
+ */
 function atualizarInstanciasListas() {
+  if (listasAg) {
+    listasDeNovo = true;
+    return;
+  }
+  desenharInstanciasListas();
+  listasAg = setTimeout(() => {
+    listasAg = null;
+    if (!listasDeNovo) return;
+    listasDeNovo = false;
+    atualizarInstanciasListas();
+  }, LISTAS_MS);
+}
+
+function desenharInstanciasListas() {
+  if (typeof document === 'undefined') return;
   for (const p of instanciasPainelLat) {
     if (p && p.modo === 'conversas') p.render();
   }
