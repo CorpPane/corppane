@@ -152,6 +152,23 @@ pub struct PessoaEquipe {
     pub via: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct PedidoDespachoRevisaoEquipe {
+    pub email: String,
+    pub revisor_id: i64,
+    pub titulo: String,
+    pub texto: String,
+    pub entrega_id: i64,
+    pub rodada: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetornoDespachoRevisaoEquipe {
+    pub conversa_id: i64,
+    pub modelo: String,
+    pub enfileirada: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntradaPessoa {
@@ -2966,6 +2983,148 @@ impl ServicoEquipe {
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
 
         Ok((linha_conversa_resumo(&row)?, "nova", "agora".to_owned()))
+    }
+
+    /// Despacha uma revisão cross-model de entrega (`HostRevisaoRisco::despachar_revisao`),
+    /// abrindo conversa nova no funcionário revisor com modelo distinto do autor ou
+    /// enfileirando em `trocas.fila_dados` (`FilaTrocaDados::Revisao`) quando no limite
+    /// de conversas simultâneas.
+    pub async fn despachar_revisao_entrega(
+        &self,
+        pedido: PedidoDespachoRevisaoEquipe,
+        agora_ms: i64,
+    ) -> Result<RetornoDespachoRevisaoEquipe, Recusa> {
+        let email = pedido.email.trim().to_ascii_lowercase();
+        let rev = sqlx::query("SELECT * FROM funcionarios WHERE id = ? AND ativo = 1")
+            .bind(pedido.revisor_id)
+            .fetch_optional(&self.pool_nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?
+            .map(|row| linha_funcionario(&row))
+            .transpose()?
+            .ok_or_else(|| Recusa::nao_encontrado("Revisor inativo ou ausente."))?;
+
+        let autor_row = sqlx::query(
+            "SELECT e.conversa_id, c.agente, c.modelo_atual, c.sessao, c.cwd \
+               FROM entregas e \
+               LEFT JOIN conversas c ON c.id = e.conversa_id AND c.email = e.email \
+              WHERE e.id = ?1 AND e.email = ?2 \
+              LIMIT 1",
+        )
+        .bind(pedido.entrega_id)
+        .bind(&email)
+        .fetch_optional(&self.pool_nucleo)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+        let orig_conv_id: Option<i64> = autor_row
+            .as_ref()
+            .and_then(|r| r.try_get::<Option<i64>, _>("conversa_id").ok().flatten());
+        let autor_agente: Option<String> = autor_row
+            .as_ref()
+            .and_then(|r| r.try_get::<Option<String>, _>("agente").ok().flatten())
+            .filter(|s| !s.trim().is_empty());
+        let autor_modelo: Option<String> = autor_row
+            .as_ref()
+            .and_then(|r| {
+                r.try_get::<Option<String>, _>("modelo_atual")
+                    .ok()
+                    .flatten()
+            })
+            .filter(|s| !s.trim().is_empty());
+        let autor_sessao: Option<String> = autor_row
+            .as_ref()
+            .and_then(|r| r.try_get::<Option<String>, _>("sessao").ok().flatten())
+            .filter(|s| !s.trim().is_empty());
+        let autor_cwd: Option<String> = autor_row
+            .as_ref()
+            .and_then(|r| r.try_get::<Option<String>, _>("cwd").ok().flatten())
+            .filter(|s| !s.trim().is_empty());
+
+        let troca_aberta_id: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM trocas \
+              WHERE email = ?1 AND entrega_id = ?2 AND tipo = 'revisao' AND estado = 'aberta' \
+              ORDER BY id DESC LIMIT 1",
+        )
+        .bind(&email)
+        .bind(pedido.entrega_id)
+        .fetch_optional(&self.pool_nucleo)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+        let de = RemetenteConversa {
+            agente: autor_agente.clone(),
+            sessao: autor_sessao,
+            titulo: Some(format!("Entrega #{}", pedido.entrega_id)),
+            conversa_id: orig_conv_id,
+            troca: troca_aberta_id,
+            tipo: Some("revisao".to_owned()),
+            espera_resposta: Some(true),
+            funcionario_slug: None,
+            assunto: Some(pedido.titulo.clone()),
+            retornos: Vec::new(),
+            estado: None,
+        };
+
+        match self
+            .despachar_conversa_func(
+                &email,
+                &rev,
+                &pedido.texto,
+                Some(&pedido.titulo),
+                autor_cwd.as_deref(),
+                true,
+                None,
+                false,
+                &[],
+                None,
+                orig_conv_id,
+                autor_agente
+                    .as_deref()
+                    .map(|h| (h, autor_modelo.as_deref().unwrap_or(""))),
+                Some(de.clone()),
+                agora_ms,
+            )
+            .await
+        {
+            Ok((conv, _, _)) => Ok(RetornoDespachoRevisaoEquipe {
+                conversa_id: conv.id,
+                modelo: conv.modelo_atual,
+                enfileirada: false,
+            }),
+            Err(err) if eh_erro_limite_filhas(&err.mensagem) => {
+                if let Some(tid) = troca_aberta_id {
+                    let fila = FilaTrocaDados::Revisao {
+                        pedido: pedido.texto,
+                        entrega_id: pedido.entrega_id,
+                        rodada: pedido.rodada,
+                        titulo: pedido.titulo,
+                        autor_harness: autor_agente,
+                        autor_modelo,
+                        de: Some(de),
+                    };
+                    let fila_json = serde_json::to_string(&fila)
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    sqlx::query(
+                        "UPDATE trocas SET resposta = ?1, fila_dados = ?2, atualizado_em = ?3 \
+                          WHERE id = ?4 AND estado = 'aberta'",
+                    )
+                    .bind(MSG_NA_FILA)
+                    .bind(&fila_json)
+                    .bind(agora_ms)
+                    .bind(tid)
+                    .execute(&self.pool_nucleo)
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                }
+                Ok(RetornoDespachoRevisaoEquipe {
+                    conversa_id: 0,
+                    modelo: String::new(),
+                    enfileirada: true,
+                })
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn falar_pelo_chat(

@@ -17,6 +17,7 @@ pub const ACAO_AVISO_CONCLUIDA: &str = "aviso-concluida";
 pub const ACAO_ESPERANDO_APROVACAO: &str = "esperando-aprovacao";
 pub const ACAO_TURNO_SEM_RESUMO: &str = "turno-sem-resumo";
 pub const CONFERIR_JANELA_MS: i64 = 7 * 86_400_000;
+pub const JANELA_AUTO_CONCLUIR_FALAR_MS: i64 = 24 * 3_600_000;
 
 const TROCA_ESPERA_JANELA_MS: i64 = 6 * 3_600_000;
 const ENTREGA_PRONTA_RECENTE_MS: i64 = 15 * 60_000;
@@ -809,14 +810,17 @@ pub async fn concluir_pedido_da_sessao(
     Ok(r.rows_affected() > 0)
 }
 
-/// P1 (orquestração principal→filhas): auto-conclui uma conversa filha ao fim do turno quando ela
-/// terminou sem dúvidas abertas, sem entregas pendentes, sem subfilhas abertas, sem agendados
-/// abertos e sem pedido/pendência de aprovação no texto final — liberando a principal sem tocar
-/// o sino da pessoa.
+/// P1 (orquestração principal→filhas) + auto-conclusão de conversas `orq_falar`:
+/// auto-conclui ao fim do turno (soltando `escopo` e sem tocar o sino da pessoa):
+/// - uma conversa filha (`mae_id.is_some()`), ou
+/// - uma conversa aberta via `orq_falar` (sem `mae_id`, sem mensagem humana) cuja troca já foi
+///   `devolvida` e que não possui outra troca de entrada em aberto.
 ///
-/// Filha é só a conversa aberta por outra (`mae_id`). Ter recebido uma troca um dia (consulta
-/// de um colega) não faz de uma conversa raiz da pessoa uma filha: ela nunca conclui sozinha
-/// por aqui, nem tem as trocas respondidas com o texto de um turno qualquer (achado 9).
+/// Só conclui quando terminou sem dúvidas abertas, sem entregas pendentes, sem subfilhas abertas,
+/// sem agendados abertos e sem pedido/pendência de aprovação no texto final.
+///
+/// Conversa raiz da pessoa que apenas recebeu uma troca de colega (ou que ainda tem troca de
+/// entrada em aberto) nunca conclui sozinha por aqui (achado 9).
 ///
 /// `travada` (4 cobranças da principal sem avanço) não segura a conclusão: a filha que termina
 /// o turno limpa devolve, e é o retorno entregue que libera a principal para falar com ela de
@@ -827,7 +831,8 @@ pub async fn auto_concluir_filha_sem_pendencias(
     texto_final: &str,
     t: i64,
 ) -> Result<bool, Recusa> {
-    if conv.mae_id.is_none() {
+    let eh_filha = conv.mae_id.is_some();
+    if !eh_filha && conv.pessoa_em.is_some() {
         return Ok(false);
     }
     if !conv.orquestrada || conv.estado != "ativa" {
@@ -859,6 +864,72 @@ pub async fn auto_concluir_filha_sem_pendencias(
     }
 
     let ctx = carregar_contexto_conversa(nucleo, conv, t, true).await?;
+    if !eh_filha {
+        // Sem `mae_id`: só auto-conclui se nasceu de `orq_falar` (sem gatilho humano) e todas
+        // as trocas de entrada já foram devolvidas (ao menos uma `devolvida`, nenhuma aberta).
+        if ctx.tem_gatilho_pessoa || ctx.base_pessoa > 0 {
+            return Ok(false);
+        }
+        let tem_falar_devolvida = sqlx::query(
+            "SELECT id FROM trocas \
+              WHERE email = ? AND destino_conversa_id = ? \
+                AND tipo IN ('consulta', 'repasse', 'aviso', 'revisao') \
+                AND estado = 'devolvida' \
+              LIMIT 1",
+        )
+        .bind(&conv.email)
+        .bind(conv.id)
+        .fetch_optional(nucleo)
+        .await
+        .map_err(|e| {
+            Recusa::erro_interno(format!("Falha ao verificar troca devolvida de falar: {e}"))
+        })?
+        .is_some();
+        if !tem_falar_devolvida {
+            return Ok(false);
+        }
+        let tem_troca_dest_aberta = sqlx::query(
+            "SELECT id FROM trocas \
+              WHERE email = ? AND destino_conversa_id = ? \
+                AND estado IN ('aberta', 'enfileirada', 'abrindo', 'entregue', 'respondida') \
+              LIMIT 1",
+        )
+        .bind(&conv.email)
+        .bind(conv.id)
+        .fetch_optional(nucleo)
+        .await
+        .map_err(|e| {
+            Recusa::erro_interno(format!("Falha ao verificar troca aberta de destino: {e}"))
+        })?
+        .is_some();
+        if tem_troca_dest_aberta {
+            return Ok(false);
+        }
+    } else {
+        // Filha com troca `tipo = 'mensagem'` ainda `entregue` após `reter_voltas_do_turno`
+        // (ex.: origem perdida após reinício) ainda deve resposta e cai no prazo P1 — não
+        // auto-conclui. (`entregar_retorno_apos_auto_conclusao` só cobre subchat/consulta/repasse.)
+        let tem_mensagem_pendente = sqlx::query(
+            "SELECT id FROM trocas \
+              WHERE email = ? AND destino_conversa_id = ? \
+                AND tipo = 'mensagem' AND estado = 'entregue' \
+                AND origem_conversa_id IS NOT NULL \
+              LIMIT 1",
+        )
+        .bind(&conv.email)
+        .bind(conv.id)
+        .fetch_optional(nucleo)
+        .await
+        .map_err(|e| {
+            Recusa::erro_interno(format!(
+                "Falha ao verificar mensagem pendente na filha: {e}"
+            ))
+        })?
+        .is_some();
+        if tem_mensagem_pendente {
+            return Ok(false);
+        }
+    }
     if ctx.duv_aberta
         || ctx.troca_orig_aberta
         || ctx.agendado_aberto
@@ -908,6 +979,102 @@ pub async fn auto_concluir_filha_sem_pendencias(
     .await
     .map_err(|e| Recusa::erro_interno(format!("Falha ao auto-concluir conversa filha: {e}")))?;
     Ok(r.rows_affected() > 0)
+}
+
+/// Auto-conclui em varredura periódica conversas abertas via `orq_falar` (sem `mae_id` e sem
+/// mensagem humana) cuja troca já foi `devolvida`, sem pendências (dúvida, entrega, agendado,
+/// subfilha ou troca em aberto) e paradas há mais de 24 h (`JANELA_AUTO_CONCLUIR_FALAR_MS`),
+/// soltando `escopo`.
+pub async fn auto_concluir_conversas_falar_ociosas(
+    nucleo: &SqlitePool,
+    agora_ms: i64,
+) -> Result<Vec<i64>, Recusa> {
+    let corte = agora_ms.saturating_sub(JANELA_AUTO_CONCLUIR_FALAR_MS);
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT c.id \
+           FROM conversas c \
+          WHERE c.estado = 'ativa' \
+            AND c.orquestrada != 0 \
+            AND c.mae_id IS NULL \
+            AND c.pessoa_em IS NULL \
+            AND c.rodando = 0 \
+            AND c.limite = '' \
+            AND c.pede_subir = '' \
+            AND c.situacao NOT IN ('concluida', 'parada', 'parou', 'esperando') \
+            AND COALESCE(c.ultima_atividade, c.atualizado_em, c.criado_em) <= ?1 \
+            AND EXISTS ( \
+                SELECT 1 FROM trocas t \
+                 WHERE t.email = c.email AND t.destino_conversa_id = c.id \
+                   AND t.tipo IN ('consulta', 'repasse', 'aviso', 'revisao') \
+                   AND t.estado = 'devolvida' \
+            ) \
+            AND NOT EXISTS ( \
+                SELECT 1 FROM trocas t \
+                 WHERE t.email = c.email AND t.destino_conversa_id = c.id \
+                   AND t.estado IN ('aberta', 'enfileirada', 'abrindo', 'entregue', 'respondida') \
+            ) \
+            AND NOT EXISTS ( \
+                SELECT 1 FROM trocas t \
+                 WHERE t.email = c.email AND t.origem_conversa_id = c.id \
+                   AND t.estado IN ('aberta', 'enfileirada', 'abrindo', 'entregue') \
+            ) \
+            AND NOT EXISTS ( \
+                SELECT 1 FROM itens i \
+                 WHERE i.email = c.email AND i.conversa_id = c.id \
+                   AND i.origem = 'manual' AND i.autoridade = 'pessoa' \
+            ) \
+            AND NOT EXISTS ( \
+                SELECT 1 FROM duvidas d \
+                 WHERE d.conversa_id = c.id AND d.estado IN ('aberta', 'respondida') \
+            ) \
+            AND NOT EXISTS ( \
+                SELECT 1 FROM entregas e \
+                 WHERE e.conversa_id = c.id AND e.estado IN ('pronta', 'aprovada', 'subindo', 'falhou') \
+            ) \
+            AND NOT EXISTS ( \
+                SELECT 1 FROM agendados a \
+                 WHERE a.email = c.email AND a.conversa_id = c.id \
+                   AND a.estado IN ('agendado', 'armado', 'mandando') \
+            ) \
+            AND NOT EXISTS ( \
+                SELECT 1 FROM conversas f \
+                 WHERE f.email = c.email AND f.mae_id = c.id AND f.estado = 'ativa' \
+                   AND f.situacao NOT IN ('concluida', 'parada', 'parou') \
+            ) \
+          ORDER BY c.id ASC \
+          LIMIT 200",
+    )
+    .bind(corte)
+    .fetch_all(nucleo)
+    .await
+    .map_err(|e| {
+        Recusa::erro_interno(format!(
+            "Falha ao listar conversas orq_falar ociosas para auto-conclusão: {e}"
+        ))
+    })?;
+
+    let mut concluidas = Vec::with_capacity(ids.len());
+    for cid in ids {
+        let r = sqlx::query(
+            "UPDATE conversas SET situacao = 'concluida', situacao_em = ?1, situacao_de = 'app', \
+             espera = '', escopo = '', atualizado_em = ?1 \
+             WHERE id = ?2 AND estado = 'ativa' AND rodando = 0 \
+               AND situacao NOT IN ('concluida', 'parada', 'parou', 'esperando')",
+        )
+        .bind(agora_ms)
+        .bind(cid)
+        .execute(nucleo)
+        .await
+        .map_err(|e| {
+            Recusa::erro_interno(format!(
+                "Falha ao auto-concluir conversa orq_falar {cid}: {e}"
+            ))
+        })?;
+        if r.rows_affected() == 1 {
+            concluidas.push(cid);
+        }
+    }
+    Ok(concluidas)
 }
 
 /// Avalia se a conclusão desta conversa deve avisar a pessoa no sino não-grave (`/por-ti/entregaveis`) e

@@ -1642,3 +1642,409 @@ fn r_res_2_erro_de_conta_sem_volta_segura_o_escopo_ate_esgotar() {
         true
     ));
 }
+
+#[tokio::test]
+async fn escopo_solto_em_parou_cancelado_e_concluida_mas_limite_transitorio_segura() -> Res {
+    use nucleo_equipe::bastao::{limite_de_conta, limite_de_erro};
+    use nucleo_equipe::trocas::escopo_solto_pela_conversa;
+
+    assert!(escopo_solto_pela_conversa(
+        "parou",
+        "",
+        Some(10),
+        None,
+        false
+    ));
+    assert!(escopo_solto_pela_conversa(
+        "parada",
+        "",
+        Some(10),
+        None,
+        false
+    ));
+    assert!(escopo_solto_pela_conversa(
+        "concluida",
+        "",
+        None,
+        None,
+        false
+    ));
+
+    // Erro transitório / conta com reserva em `limite` continua segurando até retomada esgotar.
+    let rate = limite_de_conta("429 rate limit");
+    assert!(!escopo_solto_pela_conversa(
+        "parou",
+        &rate,
+        Some(10),
+        None,
+        false
+    ));
+    let conta = limite_de_conta("payment is past due · claude.ai/settings/billing");
+    assert!(!escopo_solto_pela_conversa(
+        "parou",
+        &conta,
+        Some(10),
+        None,
+        false
+    ));
+    assert!(escopo_solto_pela_conversa(
+        "parou",
+        &conta,
+        Some(10),
+        None,
+        true
+    ));
+    let perm = limite_de_erro("prompt is too long");
+    assert!(escopo_solto_pela_conversa(
+        "parou",
+        &perm,
+        Some(10),
+        None,
+        false
+    ));
+
+    // Regressão real no banco: conversa com escopo declarado cujo turno foi cancelado (`parou`)
+    // não colide com outro repasse em `colisoes_de`.
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(tmp.path()).await?;
+    let pool = conj.nucleo.pool.clone();
+    let p = pessoa();
+    let dona = conversa(&pool, &p.email, Some("sess-cancelada"), "ativa", None, "").await?;
+    let esc = Escopo {
+        arquivos: vec!["crates/servico/src/nucleo_rotas_api.rs".to_owned()],
+        recursos: Vec::new(),
+    };
+    let esc_json = serde_json::json!({
+        "arquivos": esc.arquivos,
+        "recursos": [],
+        "em": T0,
+        "por": "repasse",
+    })
+    .to_string();
+    sqlx::query(
+        "UPDATE conversas SET area_trabalho = 'trabalho', escopo = ?1, \
+         ultima_atividade = ?2, atualizado_em = ?2, situacao = 'trabalhando' WHERE id = ?3",
+    )
+    .bind(&esc_json)
+    .bind(T0)
+    .bind(dona)
+    .execute(&pool)
+    .await?;
+
+    assert_eq!(
+        colisoes_de(&pool, &esc, "trabalho", &p.email, &[], T0 + 1_000)
+            .await?
+            .len(),
+        1
+    );
+
+    // Turno cancelado grava `situacao = 'parou'` sem `limite`: solta o escopo na hora.
+    sqlx::query(
+        "UPDATE conversas SET situacao = 'parou', parou_em = ?1, espera = 'Turno cancelado.', \
+         limite = '' WHERE id = ?2",
+    )
+    .bind(T0 + 500)
+    .bind(dona)
+    .execute(&pool)
+    .await?;
+    assert!(
+        colisoes_de(&pool, &esc, "trabalho", &p.email, &[], T0 + 1_000)
+            .await?
+            .is_empty(),
+        "conversa com turno cancelado (parou sem limite) não deve segurar escopo"
+    );
+
+    conj.fechar().await;
+    Ok(())
+}
+
+async fn inserir_conversa_espera(
+    pool: &SqlitePool,
+    id: i64,
+    email: &str,
+    sessao: &str,
+    situacao: &str,
+    mae_id: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO conversas \
+         (id, email, agente, sessao, titulo, area, area_trabalho, estado, orquestrada, \
+          rodando, cwd, situacao, situacao_em, situacao_de, mae_id, ultima_atividade, \
+          criado_em, atualizado_em) \
+         VALUES (?1, ?2, 'claude', ?3, 'Conv', 'eng', 'trabalho', 'ativa', 1, 0, \
+                 '/srv/trabalho', ?4, ?5, 'app', ?6, ?5, ?5, ?5)",
+    )
+    .bind(id)
+    .bind(email)
+    .bind(sessao)
+    .bind(situacao)
+    .bind(T0)
+    .bind(mae_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn esperas_starvation_100_com_sino_em_mais_uma_nova() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(tmp.path()).await?;
+    let pool = conj.nucleo.pool.clone();
+    let desp = Arc::new(DespachanteCaptura::novo());
+    let svc = ServicoEquipe::novo(
+        pool.clone(),
+        conj.eventos.pool.clone(),
+        conj.busca.pool.clone(),
+        None,
+        Some(desp.clone()),
+        None,
+        tmp.path().to_path_buf(),
+    );
+    let p = pessoa();
+    inserir_conversa_espera(&pool, 20_001, &p.email, "sess-mae-st", "trabalhando", None).await?;
+    inserir_conversa_espera(
+        &pool,
+        20_002,
+        &p.email,
+        "sess-filha-st",
+        "trabalhando",
+        Some(20_001),
+    )
+    .await?;
+
+    let vencido = T0 + 30 * 60_000;
+    let ja_com_sino =
+        r#"{"cobranca":{"vencidaEm":1,"lembrete":true,"estadoDestino":"ociosa","sinoEm":2}}"#;
+    for i in 0..100 {
+        sqlx::query(
+            "INSERT INTO trocas \
+             (email, tipo, origem_conversa_id, destino_funcionario_id, destino_conversa_id, \
+              assunto, mensagem, estado, fila_dados, criado_em, atualizado_em) \
+             VALUES (?1, 'subchat', 20001, 0, 20002, ?2, 'm', 'entregue', ?3, ?4, ?4)",
+        )
+        .bind(&p.email)
+        .bind(format!("velha-sino-{i}"))
+        .bind(ja_com_sino)
+        .bind(T0)
+        .execute(&pool)
+        .await?;
+    }
+    let nova_id: i64 = sqlx::query_scalar(
+        "INSERT INTO trocas \
+         (email, tipo, origem_conversa_id, destino_funcionario_id, destino_conversa_id, \
+          assunto, mensagem, estado, fila_dados, criado_em, atualizado_em) \
+         VALUES (?1, 'subchat', 20001, 0, 20002, 'Frente nova', 'm', 'entregue', '', ?2, ?2) \
+         RETURNING id",
+    )
+    .bind(&p.email)
+    .bind(T0)
+    .fetch_one(&pool)
+    .await?;
+
+    let c = svc.cobrar_esperas(vencido).await?;
+    assert_eq!(
+        (c.vencidas, c.lembretes, c.sem_resposta, c.sinos.len()),
+        (1, 1, 1, 0),
+        "100 trocas com sinoEm não podem travar a troca nova #{nova_id}: {c:?}"
+    );
+    {
+        let envios = desp.envios.lock().map_err(|e| e.to_string())?;
+        assert_eq!(envios.len(), 2);
+        assert!(
+            envios
+                .iter()
+                .all(|e| e.texto.contains(&format!("#{nova_id}")))
+        );
+    }
+
+    conj.fechar().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn esperas_filha_parou_avisa_mae_com_parado_sem_lembrete_e_emite_sino() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(tmp.path()).await?;
+    let pool = conj.nucleo.pool.clone();
+    let desp = Arc::new(DespachanteCaptura::novo());
+    let svc = ServicoEquipe::novo(
+        pool.clone(),
+        conj.eventos.pool.clone(),
+        conj.busca.pool.clone(),
+        None,
+        Some(desp.clone()),
+        None,
+        tmp.path().to_path_buf(),
+    );
+    let p = pessoa();
+    inserir_conversa_espera(&pool, 20_101, &p.email, "sess-mae-p", "trabalhando", None).await?;
+    inserir_conversa_espera(
+        &pool,
+        20_102,
+        &p.email,
+        "sess-filha-p",
+        "parou",
+        Some(20_101),
+    )
+    .await?;
+
+    let tid: i64 = sqlx::query_scalar(
+        "INSERT INTO trocas \
+         (email, tipo, origem_conversa_id, destino_funcionario_id, destino_conversa_id, \
+          assunto, mensagem, estado, fila_dados, criado_em, atualizado_em) \
+         VALUES (?1, 'subchat', 20101, 0, 20102, 'Tarefa da filha', 'm', 'entregue', '', ?2, ?2) \
+         RETURNING id",
+    )
+    .bind(&p.email)
+    .bind(T0)
+    .fetch_one(&pool)
+    .await?;
+
+    let c1 = svc.cobrar_esperas(T0 + 21 * 60_000).await?;
+    assert_eq!(
+        (c1.vencidas, c1.lembretes, c1.sem_resposta, c1.sinos.len()),
+        (1, 0, 1, 0),
+        "filha `parou` gera 1 SEM RESPOSTA e 0 lembrete: {c1:?}"
+    );
+    {
+        let envios = desp.envios.lock().map_err(|e| e.to_string())?;
+        assert_eq!(envios.len(), 1);
+        assert_eq!(envios[0].conversa_id, 20_101);
+        assert!(
+            envios[0]
+                .texto
+                .starts_with(&format!("[SEM RESPOSTA · troca #{tid}"))
+        );
+        assert_eq!(
+            envios[0].de.as_ref().and_then(|d| d.estado.as_deref()),
+            Some("parado")
+        );
+    }
+
+    let c2 = svc.cobrar_esperas(T0 + 42 * 60_000).await?;
+    assert_eq!(c2.sinos.len(), 1, "sino deve sair 20 min depois: {c2:?}");
+    assert_eq!(c2.sinos[0].troca, tid);
+    assert_eq!(c2.sinos[0].estado_destino, "parado");
+
+    conj.fechar().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn esperas_filha_concluida_sem_responder_manda_lembrete_e_sem_resposta() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(tmp.path()).await?;
+    let pool = conj.nucleo.pool.clone();
+    let desp = Arc::new(DespachanteCaptura::novo());
+    let svc = ServicoEquipe::novo(
+        pool.clone(),
+        conj.eventos.pool.clone(),
+        conj.busca.pool.clone(),
+        None,
+        Some(desp.clone()),
+        None,
+        tmp.path().to_path_buf(),
+    );
+    let p = pessoa();
+    inserir_conversa_espera(&pool, 20_201, &p.email, "sess-mae-c", "trabalhando", None).await?;
+    inserir_conversa_espera(
+        &pool,
+        20_202,
+        &p.email,
+        "sess-filha-c",
+        "concluida",
+        Some(20_201),
+    )
+    .await?;
+
+    let tid: i64 = sqlx::query_scalar(
+        "INSERT INTO trocas \
+         (email, tipo, origem_conversa_id, destino_funcionario_id, destino_conversa_id, \
+          assunto, mensagem, estado, fila_dados, criado_em, atualizado_em) \
+         VALUES (?1, 'subchat', 20201, 0, 20202, 'Concluiu calada', 'm', 'entregue', '', ?2, ?2) \
+         RETURNING id",
+    )
+    .bind(&p.email)
+    .bind(T0)
+    .fetch_one(&pool)
+    .await?;
+
+    let c = svc.cobrar_esperas(T0 + 21 * 60_000).await?;
+    assert_eq!(
+        (c.vencidas, c.lembretes, c.sem_resposta, c.sinos.len()),
+        (1, 1, 1, 0),
+        "filha `concluida` sem responder deve receber 1 lembrete e gerar 1 SEM RESPOSTA: {c:?}"
+    );
+    {
+        let envios = desp.envios.lock().map_err(|e| e.to_string())?;
+        assert_eq!(envios.len(), 2);
+        assert!(envios.iter().any(|e| {
+            e.conversa_id == 20_202 && e.texto.starts_with(&format!("[LEMBRETE · troca #{tid}"))
+        }));
+        assert!(envios.iter().any(|e| {
+            e.conversa_id == 20_201
+                && e.texto
+                    .starts_with(&format!("[SEM RESPOSTA · troca #{tid}"))
+        }));
+    }
+
+    conj.fechar().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn esperas_troca_mais_de_24h_nao_envia_nem_emite_sino() -> Res {
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(tmp.path()).await?;
+    let pool = conj.nucleo.pool.clone();
+    let desp = Arc::new(DespachanteCaptura::novo());
+    let svc = ServicoEquipe::novo(
+        pool.clone(),
+        conj.eventos.pool.clone(),
+        conj.busca.pool.clone(),
+        None,
+        Some(desp.clone()),
+        None,
+        tmp.path().to_path_buf(),
+    );
+    let p = pessoa();
+    inserir_conversa_espera(&pool, 20_301, &p.email, "sess-mae-v", "trabalhando", None).await?;
+    inserir_conversa_espera(
+        &pool,
+        20_302,
+        &p.email,
+        "sess-filha-v",
+        "parou",
+        Some(20_301),
+    )
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO trocas \
+         (email, tipo, origem_conversa_id, destino_funcionario_id, destino_conversa_id, \
+          assunto, mensagem, estado, fila_dados, criado_em, atualizado_em) \
+         VALUES (?1, 'subchat', 20301, 0, 20302, 'Antiga 25h', 'm', 'entregue', '', ?2, ?2)",
+    )
+    .bind(&p.email)
+    .bind(T0)
+    .execute(&pool)
+    .await?;
+
+    let agora_25h = T0 + 25 * 3_600_000;
+    let c1 = svc.cobrar_esperas(agora_25h).await?;
+    let c2 = svc.cobrar_esperas(agora_25h + 21 * 60_000).await?;
+    assert_eq!(
+        (c1.vencidas, c1.lembretes, c1.sem_resposta, c1.sinos.len()),
+        (0, 0, 0, 0),
+        "troca com >24 h não deve cobrar nem avisar: {c1:?}"
+    );
+    assert_eq!(
+        (c2.vencidas, c2.lembretes, c2.sem_resposta, c2.sinos.len()),
+        (0, 0, 0, 0),
+        "troca com >24 h não deve emitir sino: {c2:?}"
+    );
+    assert!(desp.envios.lock().map_err(|e| e.to_string())?.is_empty());
+
+    conj.fechar().await;
+    Ok(())
+}

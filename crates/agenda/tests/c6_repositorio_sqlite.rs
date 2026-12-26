@@ -6533,3 +6533,286 @@ async fn c6_25_importar_script_por_evento_duvida_respondida_e_rejeitar_invalido(
     assert_eq!(elegiveis[0].tipo, FonteAgenda::Script);
     Ok(())
 }
+
+#[tokio::test]
+async fn marcar_avisos_lidos_por_origem_exata_e_prefixo_atualiza_contadores() -> Res {
+    let amb = abrir_standalone().await?;
+    inserir_conta(
+        amb.repo.pool_nucleo(),
+        "ana",
+        "usuario",
+        "completo",
+        None,
+        None,
+    )
+    .await?;
+    let redator = RedatorSegredos::novo();
+
+    for (orig, grav) in [
+        ("duvida-1", GravidadeAviso::Atencao),
+        ("duvida-10", GravidadeAviso::Atencao),
+        ("concluida-77-1000", GravidadeAviso::Info),
+        ("concluida-77-2000", GravidadeAviso::Critico),
+        ("concluida-770-1000", GravidadeAviso::Info),
+        ("espera-troca-55", GravidadeAviso::Atencao),
+    ] {
+        let req = NovoAvisoC6 {
+            destinatario: "ana".to_owned(),
+            area_id: None,
+            origem_tipo: "sistema".to_owned(),
+            origem_id: orig.to_owned(),
+            categoria_push: "aviso".to_owned(),
+            gravidade: grav,
+            chave_dedupe: orig.to_owned(),
+            titulo: format!("Aviso {orig}"),
+            detalhe: String::new(),
+            rota_destino: Some("/#duvidas".to_owned()),
+            silencioso: false,
+            origem_taxa: None,
+            agora_s: T0,
+        };
+        amb.repo.emitir_aviso(&req, &redator).await?;
+    }
+
+    let c0 = amb.repo.obter_contadores_avisos("ana").await?;
+    assert_eq!(c0.nao_lidos_total, 6);
+    assert_eq!(c0.nao_lidos_criticos, 1);
+
+    // Origem exata "duvida-1" não encosta em "duvida-10"; prefixo "concluida-77-" não encosta em "concluida-770-".
+    let res1 = amb
+        .repo
+        .marcar_avisos_lidos_por_origem(
+            "ana",
+            &["duvida-1".to_owned(), "espera-troca-55".to_owned()],
+            &["concluida-77-".to_owned()],
+            T0 + 60,
+        )
+        .await?;
+    assert_eq!(res1.marcados_qtd, 4);
+    assert_eq!(res1.contadores.nao_lidos_total, 2);
+    assert_eq!(res1.contadores.nao_lidos_criticos, 0);
+
+    // Reexecução idempotente: 0 marcados, contadores inalterados.
+    let res2 = amb
+        .repo
+        .marcar_avisos_lidos_por_origem(
+            "ana",
+            &["duvida-1".to_owned()],
+            &["concluida-77-".to_owned()],
+            T0 + 120,
+        )
+        .await?;
+    assert_eq!(res2.marcados_qtd, 0);
+    assert_eq!(res2.contadores.nao_lidos_total, 2);
+
+    // Restam exatamente duvida-10 e concluida-770-1000 sem leitura.
+    let restantes: Vec<String> = sqlx::query_scalar(
+        "SELECT origem_id FROM avisos_central \
+          WHERE destinatario = 'ana' AND lido_em IS NULL ORDER BY origem_id ASC",
+    )
+    .fetch_all(amb.repo.pool_nucleo())
+    .await?;
+    assert_eq!(
+        restantes,
+        vec!["concluida-770-1000".to_owned(), "duvida-10".to_owned()]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn marcar_avisos_lidos_lote_reconcilia_drift_em_avisos_contadores() -> Res {
+    let amb = abrir_standalone().await?;
+    inserir_conta(
+        amb.repo.pool_nucleo(),
+        "ana",
+        "usuario",
+        "completo",
+        None,
+        None,
+    )
+    .await?;
+    let redator = RedatorSegredos::novo();
+
+    for (origem_tipo, origem_id, gravidade, chave, dt) in [
+        ("sistema", "s-1", GravidadeAviso::Info, "drift:1", 1),
+        ("sistema", "s-2", GravidadeAviso::Critico, "drift:2", 2),
+        ("rotina", "r-1", GravidadeAviso::Atencao, "drift:3", 3),
+    ] {
+        amb.repo
+            .emitir_aviso(
+                &NovoAvisoC6 {
+                    destinatario: "ana".to_owned(),
+                    area_id: None,
+                    origem_tipo: origem_tipo.to_owned(),
+                    origem_id: origem_id.to_owned(),
+                    categoria_push: "aviso".to_owned(),
+                    gravidade,
+                    chave_dedupe: chave.to_owned(),
+                    titulo: format!("Aviso {origem_id}"),
+                    detalhe: "Teste drift".to_owned(),
+                    rota_destino: Some("/por-ti".to_owned()),
+                    silencioso: false,
+                    origem_taxa: None,
+                    agora_s: T0 + dt,
+                },
+                &redator,
+            )
+            .await?;
+    }
+
+    // Simula drift histórico em `avisos_contadores` (5 no contador para só 3 linhas não lidas).
+    sqlx::query(
+        "UPDATE avisos_contadores \
+            SET nao_lidos_total = 5, nao_lidos_rotinas = 2, nao_lidos_criticos = 2 \
+          WHERE pessoa = 'ana'",
+    )
+    .execute(amb.repo.pool_nucleo())
+    .await?;
+
+    let res = amb
+        .repo
+        .marcar_avisos_lidos_lote("ana", None, T0 + 100)
+        .await?;
+    assert_eq!(res.marcados_qtd, 3);
+    assert_eq!(res.contadores.nao_lidos_total, 0);
+    assert_eq!(res.contadores.nao_lidos_rotinas, 0);
+    assert_eq!(res.contadores.nao_lidos_criticos, 0);
+    assert_eq!(res.push_badge_silencioso.n, 0);
+
+    // Simula drift mesmo com 0 linhas não lidas (`total_dec == 0`): `ids: None` ainda reconcilia p/ 0.
+    sqlx::query(
+        "UPDATE avisos_contadores \
+            SET nao_lidos_total = 6, nao_lidos_rotinas = 1, nao_lidos_criticos = 3 \
+          WHERE pessoa = 'ana'",
+    )
+    .execute(amb.repo.pool_nucleo())
+    .await?;
+
+    let res_zero = amb
+        .repo
+        .marcar_avisos_lidos_lote("ana", None, T0 + 200)
+        .await?;
+    assert_eq!(res_zero.marcados_qtd, 0);
+    assert_eq!(res_zero.contadores.nao_lidos_total, 0);
+    assert_eq!(res_zero.contadores.nao_lidos_rotinas, 0);
+    assert_eq!(res_zero.contadores.nao_lidos_criticos, 0);
+
+    let persistido = amb.repo.obter_contadores_avisos("ana").await?;
+    assert_eq!(persistido.nao_lidos_total, 0);
+    assert_eq!(persistido.nao_lidos_rotinas, 0);
+    assert_eq!(persistido.nao_lidos_criticos, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn podar_avisos_lidos_desempata_por_criado_em_quando_atualizado_em_empata() -> Res {
+    let amb = abrir_standalone().await?;
+    inserir_conta(
+        amb.repo.pool_nucleo(),
+        "ana",
+        "usuario",
+        "completo",
+        None,
+        None,
+    )
+    .await?;
+    let redator = RedatorSegredos::novo();
+
+    // Semeia 5 avisos antigos com `id` lexicograficamente ALTO (`zzzz-...`, que sobreviveria
+    // no antigo desempate `id DESC`) e 200 avisos mais novos com `id` lexicograficamente BAIXO
+    // (`0000-...`). Todos serão marcados como lidos no mesmo instante (`atualizado_em` empatado).
+    for i in 0..5i64 {
+        sqlx::query(
+            "INSERT INTO avisos_central ( \
+                id, ref_push, destinatario, area_id, origem_tipo, origem_id, categoria_push, \
+                gravidade, chave_dedupe, titulo, detalhe, rota_destino, sinais_texto_json, \
+                ocorrencias, lido_em, ultimo_push_em, criado_em, atualizado_em \
+             ) VALUES ( \
+                ?1, ?2, 'ana', NULL, 'sistema', ?3, 'aviso', 'info', ?4, 'Antigo', '', '/por-ti', \
+                '[]', 1, NULL, NULL, ?5, ?5 \
+             )",
+        )
+        .bind(format!("zzzz-antigo-{i:03}"))
+        .bind(format!("ref-old-poda-desempate-000000000000-{i:03}"))
+        .bind(format!("old-{i}"))
+        .bind(format!("poda:old:{i}"))
+        .bind(T0 - 5_000 + i)
+        .execute(amb.repo.pool_nucleo())
+        .await?;
+    }
+    for i in 0..200i64 {
+        sqlx::query(
+            "INSERT INTO avisos_central ( \
+                id, ref_push, destinatario, area_id, origem_tipo, origem_id, categoria_push, \
+                gravidade, chave_dedupe, titulo, detalhe, rota_destino, sinais_texto_json, \
+                ocorrencias, lido_em, ultimo_push_em, criado_em, atualizado_em \
+             ) VALUES ( \
+                ?1, ?2, 'ana', NULL, 'sistema', ?3, 'aviso', 'info', ?4, 'Novo', '', '/por-ti', \
+                '[]', 1, NULL, NULL, ?5, ?5 \
+             )",
+        )
+        .bind(format!("0000-novo-{i:03}"))
+        .bind(format!("ref-new-poda-desempate-000000000000-{i:03}"))
+        .bind(format!("new-{i}"))
+        .bind(format!("poda:new:{i}"))
+        .bind(T0 + 1 + i)
+        .execute(amb.repo.pool_nucleo())
+        .await?;
+    }
+
+    // Marca os 205 como lidos no mesmo segundo -> todos ficam com `atualizado_em = T0 + 1000`.
+    let res = amb
+        .repo
+        .marcar_avisos_lidos_lote("ana", None, T0 + 1_000)
+        .await?;
+    assert_eq!(res.marcados_qtd, 205);
+    assert_eq!(res.contadores.nao_lidos_total, 0);
+
+    // Emite 1 aviso novo para disparar `podar_avisos_lidos_antigos_tx` (teto = 200).
+    amb.repo
+        .emitir_aviso(
+            &NovoAvisoC6 {
+                destinatario: "ana".to_owned(),
+                area_id: None,
+                origem_tipo: "sistema".to_owned(),
+                origem_id: "gatilho-poda".to_owned(),
+                categoria_push: "aviso".to_owned(),
+                gravidade: GravidadeAviso::Info,
+                chave_dedupe: "poda:gatilho".to_owned(),
+                titulo: "Gatilho poda".to_owned(),
+                detalhe: "Novo".to_owned(),
+                rota_destino: Some("/por-ti".to_owned()),
+                silencioso: false,
+                origem_taxa: None,
+                agora_s: T0 + 1_100,
+            },
+            &redator,
+        )
+        .await?;
+
+    let total: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM avisos_central WHERE destinatario = 'ana'")
+            .fetch_one(amb.repo.pool_nucleo())
+            .await?;
+    assert_eq!(total, 200);
+
+    let antigos_restantes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM avisos_central \
+          WHERE destinatario = 'ana' AND id LIKE 'zzzz-antigo-%'",
+    )
+    .fetch_one(amb.repo.pool_nucleo())
+    .await?;
+    assert_eq!(
+        antigos_restantes, 0,
+        "todos os 5 avisos mais antigos por criado_em devem ser podados mesmo com id alto"
+    );
+
+    let novos_restantes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM avisos_central \
+          WHERE destinatario = 'ana' AND id LIKE '0000-novo-%'",
+    )
+    .fetch_one(amb.repo.pool_nucleo())
+    .await?;
+    assert_eq!(novos_restantes, 199);
+    Ok(())
+}

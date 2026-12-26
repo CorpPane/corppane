@@ -463,10 +463,10 @@ pub fn escopo_preso_por_conversa_morta(
     escopo_solto_pela_conversa(situacao, limite, parou_em, pessoa_em, true)
 }
 
-///  (legado, achado 5): como [`escopo_preso_por_conversa_morta`], mas o erro só de
+///  (legado, achado 5) + #102844: como [`escopo_preso_por_conversa_morta`], mas o erro só de
 /// conta (401, login vencido: outra conta da reserva pode seguir na mesma sessão) segura o
-/// escopo até a retomada do pedido esgotar. Crédito, contexto, sessão sumida e parada soltam
-/// na hora.
+/// escopo até a retomada do pedido esgotar. Crédito, contexto, sessão sumida, conversa concluída
+/// e parada/turno cancelado (`parada`, `parou` sem `limite` pendente) soltam na hora.
 pub fn escopo_solto_pela_conversa(
     situacao: &str,
     limite: &str,
@@ -474,7 +474,10 @@ pub fn escopo_solto_pela_conversa(
     pessoa_em: Option<i64>,
     retomada_esgotada: bool,
 ) -> bool {
-    if situacao == "parada" {
+    if matches!(situacao, "parada" | "concluida") {
+        return true;
+    }
+    if situacao == "parou" && limite.trim().is_empty() {
         return true;
     }
     if !limite_eh_definitivo(limite, parou_em, pessoa_em) {

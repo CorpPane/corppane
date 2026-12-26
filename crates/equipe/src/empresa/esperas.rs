@@ -305,6 +305,14 @@ pub const PRAZO_RESPOSTA_PADRAO_MIN: i64 = 20;
 const PRAZO_RESPOSTA_FAIXA_MIN: (i64, i64) = (5, 240);
 /// Trocas vencidas olhadas por varredura (as mais antigas primeiro).
 const LOTE_ESPERAS: i64 = 100;
+/// Idade máxima de uma troca considerada em `cobrar_esperas` (24 h): evita disparar acúmulo antigo
+/// em rajada ao mesmo tempo em que cobre esperas recentes cuja filha parou/concluiu sem responder.
+pub const MAX_IDADE_COBRANCA_MS: i64 = 24 * 60 * 60 * 1000;
+/// Idade máxima de uma troca para manter o sino `espera-troca-*` ativo antes da limpeza periódica (7 dias).
+pub const MAX_IDADE_ESPERA_MS: i64 = 7 * 86_400_000;
+/// Limite de ID abaixo do qual a conversa precisa ter sessão viva no núcleo (`servico_sessoes`)
+/// para não ser tratada como legada na cobrança de esperas.
+const LIMITE_CONVERSA_LEGADA_ID: i64 = 10_000;
 
 /// O prazo em minutos a partir do valor gravado (texto ou JSON); fora da faixa, o padrão
 /// ajustado à faixa.
@@ -566,13 +574,42 @@ impl ServicoEquipe {
             return Ok(res);
         }
         let prazo = self.prazo_resposta_ms().await?;
+        let corte_vencido = agora_ms.saturating_sub(prazo);
+        let corte_max_idade = agora_ms.saturating_sub(MAX_IDADE_COBRANCA_MS);
+        // Filtra na query (antes do LIMIT 100) para evitar starvation por trocas que já emitiram
+        // `sinoEm`, trocas velhas (>24 h) ou com origem já concluída/arquivada/parada/legada.
+        // Não filtra `cd.situacao`/`cd.estado`: quando o destino parou, arquivou ou concluiu sem
+        // responder, `estado_do_destino` ainda precisa avisar a origem com `[SEM RESPOSTA]` e sino.
         let rows = sqlx::query(
-            "SELECT * FROM trocas WHERE estado = 'entregue' \
-             AND tipo IN ('subchat', 'consulta', 'repasse', 'mensagem') \
-             AND origem_conversa_id IS NOT NULL AND destino_conversa_id IS NOT NULL \
-             AND criado_em <= ? ORDER BY id ASC LIMIT ?",
+            "SELECT t.* \
+               FROM trocas t \
+               JOIN conversas co ON co.id = t.origem_conversa_id AND co.email = t.email \
+               JOIN conversas cd ON cd.id = t.destino_conversa_id AND cd.email = t.email \
+              WHERE t.estado = 'entregue' \
+                AND t.tipo IN ('subchat', 'consulta', 'repasse', 'mensagem') \
+                AND t.origem_conversa_id IS NOT NULL \
+                AND t.destino_conversa_id IS NOT NULL \
+                AND t.criado_em <= ?1 \
+                AND t.criado_em >= ?2 \
+                AND instr(t.fila_dados, '\"sinoEm\"') = 0 \
+                AND co.estado = 'ativa' \
+                AND co.situacao NOT IN ('concluida', 'parada', 'parou') \
+                AND ( \
+                    co.id >= ?3 \
+                    OR EXISTS (SELECT 1 FROM servico_sessoes ss WHERE ss.sessao_id = co.sessao) \
+                ) \
+                AND ( \
+                    cd.id >= ?3 \
+                    OR cd.sessao IS NULL \
+                    OR trim(cd.sessao) = '' \
+                    OR EXISTS (SELECT 1 FROM servico_sessoes ss WHERE ss.sessao_id = cd.sessao) \
+                ) \
+              ORDER BY t.id ASC \
+              LIMIT ?4",
         )
-        .bind(agora_ms.saturating_sub(prazo))
+        .bind(corte_vencido)
+        .bind(corte_max_idade)
+        .bind(LIMITE_CONVERSA_LEGADA_ID)
         .bind(LOTE_ESPERAS)
         .fetch_all(&self.pool_nucleo)
         .await
@@ -626,6 +663,17 @@ impl ServicoEquipe {
         res: &mut CobrancaEsperas,
     ) -> Result<(), Recusa> {
         let email = tr.email.as_str();
+        let Some(vida_orig) = ler_vida(&self.pool_nucleo, email, origem).await? else {
+            return Ok(());
+        };
+        if vida_orig.estado != "ativa"
+            || matches!(
+                vida_orig.situacao.as_str(),
+                "concluida" | "parada" | "parou"
+            )
+        {
+            return Ok(());
+        }
         let Some(vida) = ler_vida(&self.pool_nucleo, email, destino).await? else {
             return Ok(());
         };
