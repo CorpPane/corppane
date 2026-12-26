@@ -32,11 +32,14 @@ pub const MAX_SEGMENTO_PROTON_CHARS: usize = 128;
 /// Teto de bytes do segredo resolvido (mesmo teto de `chaves_cofre`).
 pub const MAX_SEGREDO_EXTERNO_BYTES: usize = 8_192;
 /// Prazo máximo por subcomando `pass-cli` em resolução/teste.
-pub const PRAZO_COMANDO_PROTON_S: u64 = 12;
+/// Cofres grandes (~3.000 itens) levam ~15-20 s em `item list` e `item view` por título.
+pub const PRAZO_COMANDO_PROTON_S: u64 = 45;
 /// Máximo de cofres percorridos na listagem de metadados (`GET /cofres/{id}/itens`).
 pub const MAX_COFRES_LISTAGEM_PROTON: usize = 20;
 /// Máximo de itens devolvidos na listagem de metadados.
-pub const MAX_ITENS_LISTAGEM_PROTON: usize = 400;
+pub const MAX_ITENS_LISTAGEM_PROTON: usize = 5_000;
+/// Motivo padrão gravado em `PROTON_PASS_AGENT_REASON` (obrigatório em sessões `[Agent]` do `pass-cli`).
+const MOTIVO_AGENTE_PROTON_PADRAO: &str = "CorpPane: operacao autorizada no cofre Proton Pass";
 
 /// Futuro boxed padrão usado pelo resolvedor externo (sem crate extra).
 pub type FutCofreExterno<'a, T> = Pin<Box<dyn Future<Output = Result<T, ErroC5>> + Send + 'a>>;
@@ -212,13 +215,7 @@ pub fn sanitizar_erro_externo(bruto: &str, credencial: &str) -> String {
     }
     let sem_ctrl: String = limpo
         .chars()
-        .map(|c| {
-            if c.is_control() && c != ' ' {
-                ' '
-            } else {
-                c
-            }
-        })
+        .map(|c| if c.is_control() && c != ' ' { ' ' } else { c })
         .collect();
     let compacto = sem_ctrl.split_whitespace().collect::<Vec<_>>().join(" ");
     let cortado = cortar_chars(&compacto, 220, true);
@@ -336,6 +333,7 @@ impl ExecutorProtonPassCli {
         dir: &DirSessaoTemporaria,
         args: &[&str],
         credencial: Option<&str>,
+        motivo_agente: Option<&str>,
     ) -> Result<(bool, Zeroizing<String>, String), ErroC5> {
         let mut cmd = tokio::process::Command::new(bin);
         cmd.args(args)
@@ -364,13 +362,18 @@ impl ExecutorProtonPassCli {
                 cmd.env(var, v);
             }
         }
+        let motivo = motivo_agente
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or(MOTIVO_AGENTE_PROTON_PADRAO);
         cmd.env("HOME", dir.raiz())
             .env("XDG_CONFIG_HOME", dir.raiz().join("config"))
             .env("XDG_DATA_HOME", dir.raiz().join("data"))
             .env("PROTON_PASS_SESSION_DIR", dir.raiz().join("session"))
             .env("PROTON_PASS_KEY_PROVIDER", "fs")
             .env("PROTON_PASS_NO_UPDATE_CHECK", "1")
-            .env("PROTON_PASS_DISABLE_TELEMETRY", "1");
+            .env("PROTON_PASS_DISABLE_TELEMETRY", "1")
+            .env("PROTON_PASS_AGENT_REASON", motivo);
 
         if let Some(pat) = credencial {
             cmd.env("PROTON_PASS_PERSONAL_ACCESS_TOKEN", pat);
@@ -403,9 +406,10 @@ impl ExecutorProtonPassCli {
         bin: &Path,
         dir: &DirSessaoTemporaria,
         credencial: &str,
+        motivo_agente: &str,
     ) -> Result<(), ErroC5> {
         let (ok, _out, err) = self
-            .rodar_comando(bin, dir, &["login"], Some(credencial))
+            .rodar_comando(bin, dir, &["login"], Some(credencial), Some(motivo_agente))
             .await?;
         if !ok {
             return Err(ErroC5::gateway_ruim(
@@ -417,7 +421,15 @@ impl ExecutorProtonPassCli {
     }
 
     async fn encerrar_sessao_best_effort(&self, bin: &Path, dir: &DirSessaoTemporaria) {
-        let _ = self.rodar_comando(bin, dir, &["logout"], None).await;
+        let _ = self
+            .rodar_comando(
+                bin,
+                dir,
+                &["logout"],
+                None,
+                Some("CorpPane: encerrar sessao temporaria Proton Pass"),
+            )
+            .await;
     }
 }
 
@@ -647,7 +659,10 @@ impl ResolvedorCofreExterno for ExecutorProtonPassCli {
                 });
             };
             let dir = DirSessaoTemporaria::criar()?;
-            let (ver_ok, ver_out, _) = self.rodar_comando(&bin, &dir, &["--version"], None).await?;
+            let motivo = "CorpPane: testar conexao e listar cofres no Proton Pass";
+            let (ver_ok, ver_out, _) = self
+                .rodar_comando(&bin, &dir, &["--version"], None, Some(motivo))
+                .await?;
             let cli_versao = if ver_ok {
                 let v = ver_out.trim();
                 (!v.is_empty()).then(|| cortar_chars(v, 80, false))
@@ -655,7 +670,7 @@ impl ResolvedorCofreExterno for ExecutorProtonPassCli {
                 None
             };
 
-            if let Err(e) = self.autenticar_sessao(&bin, &dir, credencial).await {
+            if let Err(e) = self.autenticar_sessao(&bin, &dir, credencial, motivo).await {
                 return Ok(ResultadoTesteProton {
                     ok: false,
                     cli_encontrado: true,
@@ -666,7 +681,13 @@ impl ResolvedorCofreExterno for ExecutorProtonPassCli {
             }
 
             let (ok_list, out_list, err_list) = self
-                .rodar_comando(&bin, &dir, &["vault", "list", "--output", "json"], None)
+                .rodar_comando(
+                    &bin,
+                    &dir,
+                    &["vault", "list", "--output", "json"],
+                    None,
+                    Some(motivo),
+                )
                 .await?;
             self.encerrar_sessao_best_effort(&bin, &dir).await;
 
@@ -737,10 +758,18 @@ impl ResolvedorCofreExterno for ExecutorProtonPassCli {
                 ));
             };
             let dir = DirSessaoTemporaria::criar()?;
-            self.autenticar_sessao(&bin, &dir, credencial).await?;
+            let motivo = "CorpPane: listar metadados de itens do cofre Proton Pass";
+            self.autenticar_sessao(&bin, &dir, credencial, motivo)
+                .await?;
 
             let (ok_list, out_list, err_list) = self
-                .rodar_comando(&bin, &dir, &["vault", "list", "--output", "json"], None)
+                .rodar_comando(
+                    &bin,
+                    &dir,
+                    &["vault", "list", "--output", "json"],
+                    None,
+                    Some(motivo),
+                )
                 .await?;
             if !ok_list {
                 self.encerrar_sessao_best_effort(&bin, &dir).await;
@@ -777,6 +806,7 @@ impl ResolvedorCofreExterno for ExecutorProtonPassCli {
                             "json",
                         ],
                         None,
+                        Some(motivo),
                     )
                     .await?;
                 if !ok_it {
@@ -785,6 +815,12 @@ impl ResolvedorCofreExterno for ExecutorProtonPassCli {
                 if let Ok(mut parcial) =
                     parsear_itens_proton_json(&out_it, &cofre.nome, &cofre.share_id)
                 {
+                    parcial.sort_by(|a, b| {
+                        a.titulo
+                            .to_lowercase()
+                            .cmp(&b.titulo.to_lowercase())
+                            .then_with(|| a.item_id.cmp(&b.item_id))
+                    });
                     let restante = MAX_ITENS_LISTAGEM_PROTON.saturating_sub(itens.len());
                     parcial.truncate(restante);
                     itens.extend(parcial);
@@ -815,15 +851,67 @@ impl ResolvedorCofreExterno for ExecutorProtonPassCli {
                 ));
             };
             let dir = DirSessaoTemporaria::criar()?;
-            self.autenticar_sessao(&bin, &dir, credencial).await?;
+            let motivo = format!(
+                "CorpPane: resolver referencia autorizada {}",
+                referencia.sufixo_mascarado()
+            );
+            self.autenticar_sessao(&bin, &dir, credencial, &motivo)
+                .await?;
 
             let uri = referencia.canonica();
             let resultado = if referencia.campo.eq_ignore_ascii_case("totp") {
                 let uri_sem_campo = format!("pass://{}/{}", referencia.cofre, referencia.item);
                 let (ok1, out1, err1) = self
-                    .rodar_comando(&bin, &dir, &["totp", "generate", &uri_sem_campo], None)
+                    .rodar_comando(
+                        &bin,
+                        &dir,
+                        &["totp", "generate", &uri_sem_campo],
+                        None,
+                        Some(&motivo),
+                    )
                     .await?;
                 if ok1 && !out1.trim().is_empty() {
+                    Ok(out1)
+                } else {
+                    let (ok2, out2, err2) = self
+                        .rodar_comando(&bin, &dir, &["item", "view", &uri], None, Some(&motivo))
+                        .await?;
+                    if ok2 {
+                        Ok(out2)
+                    } else {
+                        let (ok3, out3, err3) = self
+                            .rodar_comando(
+                                &bin,
+                                &dir,
+                                &[
+                                    "item",
+                                    "view",
+                                    "--vault-name",
+                                    &referencia.cofre,
+                                    "--item-title",
+                                    &referencia.item,
+                                    "--field",
+                                    &referencia.campo,
+                                ],
+                                None,
+                                Some(&motivo),
+                            )
+                            .await?;
+                        if ok3 {
+                            Ok(out3)
+                        } else {
+                            Err(format!("{err1}; {err2}; {err3}"))
+                        }
+                    }
+                }
+            } else {
+                // `item view pass://…` aceita tanto nomes (`Personal/VisorFinance`) quanto
+                // IDs (`<share_id>/<item_id>`, ~6x mais rápido em cofres grandes) numa única
+                // chamada; cai para `--vault-name`/`--item-title` apenas se a URI direta falhar.
+                let (ok1, out1, err1) = self
+                    .rodar_comando(&bin, &dir, &["item", "view", &uri], None, Some(&motivo))
+                    .await?;
+                if ok1 {
                     Ok(out1)
                 } else {
                     let (ok2, out2, err2) = self
@@ -841,44 +929,8 @@ impl ResolvedorCofreExterno for ExecutorProtonPassCli {
                                 &referencia.campo,
                             ],
                             None,
+                            Some(&motivo),
                         )
-                        .await?;
-                    if ok2 {
-                        Ok(out2)
-                    } else {
-                        let (ok3, out3, err3) = self
-                            .rodar_comando(&bin, &dir, &["item", "view", &uri], None)
-                            .await?;
-                        if ok3 {
-                            Ok(out3)
-                        } else {
-                            Err(format!("{err1}; {err2}; {err3}"))
-                        }
-                    }
-                }
-            } else {
-                let (ok1, out1, err1) = self
-                    .rodar_comando(
-                        &bin,
-                        &dir,
-                        &[
-                            "item",
-                            "view",
-                            "--vault-name",
-                            &referencia.cofre,
-                            "--item-title",
-                            &referencia.item,
-                            "--field",
-                            &referencia.campo,
-                        ],
-                        None,
-                    )
-                    .await?;
-                if ok1 {
-                    Ok(out1)
-                } else {
-                    let (ok2, out2, err2) = self
-                        .rodar_comando(&bin, &dir, &["item", "view", &uri], None)
                         .await?;
                     if ok2 {
                         Ok(out2)
@@ -977,5 +1029,101 @@ mod testes {
         assert_eq!(itens[0].urls, vec!["https://www.instagram.com"]);
         assert!(itens[0].campos.contains(&"password".to_owned()));
         assert!(itens[0].campos.contains(&"codigo_backup".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn executor_proton_passa_agent_reason_e_resolve_uri_direta() {
+        const _: () = assert!(PRAZO_COMANDO_PROTON_S >= 45);
+        const _: () = assert!(MAX_ITENS_LISTAGEM_PROTON >= 5_000);
+
+        let dir_tmp = DirSessaoTemporaria::criar().expect("dir tmp");
+        #[cfg(unix)]
+        let fake_bin = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir_tmp.raiz().join("pass-cli-fake.sh");
+            std::fs::write(
+                &p,
+                r#"#!/bin/sh
+if [ -z "$PROTON_PASS_AGENT_REASON" ]; then
+  echo "Error: Agent sessions must set the PROTON_PASS_AGENT_REASON environment variable" >&2
+  exit 1
+fi
+case "$1" in
+  --version) echo "Proton Pass CLI 2.8.2" ;;
+  login|logout) exit 0 ;;
+  vault) echo '{"vaults":[{"share_id":"shr_1","name":"Personal"}]}' ;;
+  item)
+    if [ "$2" = "list" ]; then
+      echo '{"items":[{"id":"itm_2","share_id":"shr_1","title":"VisorFinance","item_type":"custom"},{"id":"itm_1","share_id":"shr_1","title":"Alpha","item_type":"login"}]}'
+    elif [ "$2" = "view" ] && [ "$3" = "pass://Personal/VisorFinance/Chave da API" ]; then
+      echo "tok_visor_ok_12345"
+    else
+      echo "unexpected args: $*" >&2
+      exit 1
+    fi
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+            )
+            .expect("escrever fake");
+            let mut perms = std::fs::metadata(&p).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).expect("chmod");
+            p
+        };
+        #[cfg(windows)]
+        let fake_bin = {
+            let p = dir_tmp.raiz().join("pass-cli-fake.cmd");
+            std::fs::write(
+                &p,
+                "@echo off\r\n\
+if \"%PROTON_PASS_AGENT_REASON%\"==\"\" (\r\n\
+  echo Error: Agent sessions must set the PROTON_PASS_AGENT_REASON environment variable 1>&2\r\n\
+  exit /b 1\r\n\
+)\r\n\
+if \"%~1\"==\"--version\" (\r\n\
+  echo Proton Pass CLI 2.8.2\r\n\
+  exit /b 0\r\n\
+)\r\n\
+if \"%~1\"==\"login\" exit /b 0\r\n\
+if \"%~1\"==\"logout\" exit /b 0\r\n\
+if \"%~1\"==\"vault\" (\r\n\
+  echo {\"vaults\":[{\"share_id\":\"shr_1\",\"name\":\"Personal\"}]}\r\n\
+  exit /b 0\r\n\
+)\r\n\
+if \"%~1\"==\"item\" if \"%~2\"==\"list\" (\r\n\
+  echo {\"items\":[{\"id\":\"itm_2\",\"share_id\":\"shr_1\",\"title\":\"VisorFinance\",\"item_type\":\"custom\"},{\"id\":\"itm_1\",\"share_id\":\"shr_1\",\"title\":\"Alpha\",\"item_type\":\"login\"}]}\r\n\
+  exit /b 0\r\n\
+)\r\n\
+if \"%~1\"==\"item\" if \"%~2\"==\"view\" if \"%~3\"==\"pass://Personal/VisorFinance/Chave da API\" (\r\n\
+  echo tok_visor_ok_12345\r\n\
+  exit /b 0\r\n\
+)\r\n\
+echo unexpected args: %* 1>&2\r\n\
+exit /b 1\r\n",
+            )
+            .expect("escrever fake cmd");
+            p
+        };
+
+        let exec = ExecutorProtonPassCli::com_binario(fake_bin);
+        let pat = "pst_test_token::secret_part";
+        let teste = exec.testar_proton(pat, &[]).await.expect("testar");
+        assert!(teste.ok, "{}", teste.detalhe);
+        assert_eq!(teste.cofres.len(), 1);
+
+        let itens = exec.listar_itens_proton(pat, &[]).await.expect("listar");
+        assert_eq!(itens.len(), 2);
+        assert_eq!(itens[0].titulo, "Alpha");
+        assert_eq!(itens[1].titulo, "VisorFinance");
+
+        let ref_p =
+            ReferenciaProtonPass::parsear("pass://Personal/VisorFinance/Chave da API").unwrap();
+        let valor = exec
+            .resolver_referencia_proton(pat, &[], &ref_p)
+            .await
+            .expect("resolver");
+        assert_eq!(valor.as_str(), "tok_visor_ok_12345");
     }
 }
