@@ -90,6 +90,7 @@ export function criarServidorN3a(opcoes = {}) {
     segurarLeituras: false,
     leiturasSeguras: [], // resolvedores dos pedidos segurados
     contas: new Map(), // sessao → { conta, etag }
+    sobraContador: 0, // o servidor soma e subtrai o contador de não lidos sem recontar: sobra antiga fica para sempre
     versaoAtivosOverride: null, // teste P0-2: simula servidor reiniciado com versao_ativos nova
     caixaOrq: null, // cenário opt-in para paridade da Caixa (POST /_n3a/caixa-orq)
   };
@@ -362,7 +363,7 @@ export function criarServidorN3a(opcoes = {}) {
   const contadoresAvisos = () => {
     const naoLidos = estado.avisos.filter((a) => !a.lido && a.lido_em === null);
     return {
-      nao_lidos_total: naoLidos.length,
+      nao_lidos_total: naoLidos.length + estado.sobraContador,
       nao_lidos_rotinas: naoLidos.filter((a) => a.origem_tipo === 'rotina' || a.origem_tipo === 'script').length,
       nao_lidos_criticos: naoLidos.filter((a) => a.gravidade === 'critico').length,
       atualizado_em: agoraS(),
