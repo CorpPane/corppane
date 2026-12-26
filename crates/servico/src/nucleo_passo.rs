@@ -44,6 +44,9 @@ use crate::nucleo::estado::{
 };
 use crate::{Srv, api, util};
 
+#[path = "eventos_do_registro.rs"]
+pub mod eventos_do_registro;
+
 const MAX_AGENDADOS_POR_PASSO: i64 = 50;
 const MAX_PESSOAS_ROTEAR_POR_PASSO: i64 = 50;
 const MAX_PENDENTES_POR_PESSOA_PASSO: usize = 4;
@@ -1142,7 +1145,30 @@ pub struct RelatorioPasso {
     pub subidas_lotes_mandados: usize,
     /// Entregas/lotes encerrados em `falhou` por recusa permanente ao despachar neste passo.
     pub subidas_falhas: usize,
+    /// Linhas úteis de `registro` lidas pelo leitor de eventos neste passo.
+    pub eventos_registro_lidos: usize,
+    /// Eventos de domínio emitidos pelo leitor de `registro` neste passo.
+    pub eventos_registro_emitidos: usize,
+    /// Agendados novos criados depois de a entrega já estar encerrada que acordaram neste passo.
+    pub agendados_tardios_disparados: usize,
     pub erros: Vec<String>,
+}
+
+/// Drena novas linhas da tabela `registro` (`eventos.db`) para o barramento de eventos e
+/// reconcilia agendados criados após a entrega já ter encerrado, antes de `drenar_agendados`.
+async fn drenar_eventos_do_registro(
+    nucleo: &NucleoDominio,
+    agora: i64,
+    rel: &mut RelatorioPasso,
+) {
+    match eventos_do_registro::passo(nucleo, agora).await {
+        Ok(r) => {
+            rel.eventos_registro_lidos = r.registros_lidos;
+            rel.eventos_registro_emitidos = r.eventos_emitidos;
+            rel.agendados_tardios_disparados = r.agendados_tardios_disparados;
+        }
+        Err(e) => rel.erros.push(format!("eventos do registro: {e}")),
+    }
 }
 
 /// Drena agendados vencidos (incluindo transição `armado -> agendado` quando já prontos).
@@ -1522,6 +1548,7 @@ async fn executar_passo_dominio_sem_caixa(
         .and_then(std::sync::Weak::upgrade);
     rel.rodando_soltos = nucleo.situacao.reconciliar_rodando(srv, agora).await;
 
+    drenar_eventos_do_registro(nucleo, agora, &mut rel).await;
     drenar_agendados(nucleo, agora, enviador, &mut rel).await;
     executar_servicos_periodicos_pos_caixa(nucleo, agora, &mut rel).await;
     rel
@@ -1545,6 +1572,7 @@ pub async fn executar_passo_com_entrega(
         .and_then(std::sync::Weak::upgrade);
     rel.rodando_soltos = nucleo.situacao.reconciliar_rodando(srv, agora).await;
 
+    drenar_eventos_do_registro(nucleo, agora, &mut rel).await;
     drenar_agendados(nucleo, agora, enviador, &mut rel).await;
 
     // Paridade da Caixa: roteia pendentes e entrega decididos logo após os
@@ -1826,6 +1854,11 @@ pub fn iniciar_loop_com_entrega(
     // 3. Tarefa periódica do restante do domínio N2 (agendados, rotinas, retornos, trocas…).
     let mut parar_dom = parar;
     let h_dominio = tokio::spawn(async move {
+        // Semente imediata do cursor no arranque (sem disparar nada anterior à subida e sem
+        // perder ações gravadas nos primeiros segundos antes do 1º passo).
+        if let Err(e) = eventos_do_registro::garantir_cursor_inicial(&nucleo, agora_ms()).await {
+            util::registrar(&format!("eventos do registro (cursor inicial): {e}"));
+        }
         // Condição estável não vai ao log a cada passo: só quando a contagem muda.
         let mut retidos_avisados: u64 = 0;
         let mut prox_passo = tokio::time::Instant::now() + passo_seguro;

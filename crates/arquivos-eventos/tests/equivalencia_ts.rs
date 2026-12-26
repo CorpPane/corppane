@@ -26,8 +26,8 @@ use nucleo_arquivos_eventos::escopo::{
     texto_da_colisao, texto_do_escopo,
 };
 use nucleo_arquivos_eventos::eventos::{
-    CATALOGO, MAX_DISPAROS_HORA, OrigemEvento, ServicoEventos, achatar, bate, filtro_bate,
-    ler_filtro, padrao_valido,
+    CATALOGO, CursorRegistroEventos, MAX_DISPAROS_HORA, OrigemEvento, ServicoEventos, achatar,
+    bate, entrega_no_filtro, filtro_bate, ler_filtro, padrao_valido, rotina_acorda_para_evento,
 };
 use nucleo_arquivos_eventos::tarefas::{
     AreaTarefa, EntradaAnotarTarefa, EntradaCriarTarefa, GerenciadorTarefas, OndeTarefa,
@@ -592,6 +592,198 @@ async fn eventos_split_db_rotinas_autolaco_cooldown_teto_ouvintes_e_limpeza() ->
     assert_eq!(res.em, agora + 12_500);
     let removidos = svc.limpar(agora + 8 * 86_400_000, true).await?;
     assert!(removidos >= 5);
+
+    bancos.fechar().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn eventos_traducao_retirada_substituta_e_emitir_do_registro_idempotente() -> Res {
+    // 1) Matching puro: entrega retirada acorda quem esperava `entrega.no_ar` daquela entrega
+    //    específica, mas não acorda quem filtrava só por produto.
+    assert_eq!(entrega_no_filtro(r#"{"entrega":"2069"}"#), Some(2069));
+    assert_eq!(entrega_no_filtro(r#"{"entrega":905}"#), Some(905));
+    assert_eq!(entrega_no_filtro(r#"{"entrega":"20*"}"#), None);
+    assert_eq!(entrega_no_filtro(r#"{"produto":"corppane"}"#), None);
+
+    let dados_ret = achatar(&json!({
+        "entrega": 2069,
+        "produto": "corppane",
+        "branch": "fix/cota",
+    }));
+    assert!(rotina_acorda_para_evento(
+        "entrega.no_ar",
+        r#"{"entrega":"2069"}"#,
+        "entrega.retirada",
+        &dados_ret,
+    ));
+    assert!(!rotina_acorda_para_evento(
+        "entrega.no_ar",
+        r#"{"entrega":"2070"}"#,
+        "entrega.retirada",
+        &dados_ret,
+    ));
+    assert!(!rotina_acorda_para_evento(
+        "entrega.no_ar",
+        r#"{"produto":"corppane"}"#,
+        "entrega.retirada",
+        &dados_ret,
+    ));
+
+    let dir = TempDir::new()?;
+    let bancos = abrir_conjunto_bancos(dir.path()).await?;
+    let mut svc = ServicoEventos::novo(bancos.nucleo.pool.clone(), bancos.eventos.pool.clone());
+    let ouvinte_chamadas = Arc::new(AtomicUsize::new(0));
+    let ouv_clone = Arc::clone(&ouvinte_chamadas);
+    svc.ouvir(Arc::new(move |_ev| {
+        let c = Arc::clone(&ouv_clone);
+        Box::pin(async move {
+            c.fetch_add(1, Ordering::SeqCst);
+            1
+        })
+    }));
+
+    let email = "ana@empresa.local";
+    let agora = 1_798_240_000_000i64;
+    let chave_cursor = "eventos_registro_cursor_teste";
+
+    // Entrega antiga retirada (#2069) + substituta já no ar (#2179) no mesmo produto/branch
+    sqlx::query(
+        "INSERT INTO entregas (id, email, conversa_id, produto, repo, branch, sha, muda, alvo, estado, criado_em, atualizado_em) \
+         VALUES (2069, ?, 10, 'corppane', 'projetos/orquestrador-nucleo', 'fix/cota', '573ee659aaaa', 'muda', 'srv', 'retirada', ?, ?)",
+    )
+    .bind(email)
+    .bind(agora)
+    .bind(agora)
+    .execute(&bancos.nucleo.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO entregas (id, email, conversa_id, produto, repo, branch, sha, muda, alvo, estado, criado_em, atualizado_em) \
+         VALUES (2179, ?, 20, 'corppane', 'projetos/orquestrador-nucleo', 'fix/cota', '830c43babbbb', 'muda', 'srv', 'no_ar', ?, ?)",
+    )
+    .bind(email)
+    .bind(agora + 10)
+    .bind(agora + 10)
+    .execute(&bancos.nucleo.pool)
+    .await?;
+
+    // Ação `subida-release` sem alvo (mudança de config em regras.rs) é ignorada
+    let sem_alvo = svc.traduzir_acao(email, "subida-release", "", "ligada").await?;
+    assert!(sem_alvo.is_empty());
+
+    // `entrega-dispensar` traduz para `entrega.retirada` enriquecido com `substituta`
+    let ret = svc
+        .traduzir_acao(email, "entrega-dispensar", "2069", "corppane · fix/cota")
+        .await?;
+    assert_eq!(ret.len(), 1);
+    assert_eq!(ret[0].nome, "entrega.retirada");
+    assert_eq!(ret[0].dados["substituta"], json!(2179));
+    assert_eq!(ret[0].dados["substituta_estado"], json!("no_ar"));
+
+    // Arma duas rotinas: rotina 101 espera entrega #2069 (acorda); rotina 102 filtra só por produto (fica armada)
+    sqlx::query(
+        "INSERT INTO agendados (id, email, conversa_id, texto, quando, repetir, estado, criado_em, \
+         atualizado_em, evento, evento_filtro, evento_espera_min) \
+         VALUES (101, ?, 10, 'Conferir 2069', ?, 0, 'armado', ?, ?, 'entrega.no_ar', '{\"entrega\":\"2069\"}', 0)",
+    )
+    .bind(email)
+    .bind(agora)
+    .bind(agora)
+    .bind(agora)
+    .execute(&bancos.nucleo.pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO agendados (id, email, conversa_id, texto, quando, repetir, estado, criado_em, \
+         atualizado_em, evento, evento_filtro, evento_espera_min) \
+         VALUES (102, ?, 30, 'Qualquer corppane', ?, 0, 'armado', ?, ?, 'entrega.no_ar', '{\"produto\":\"corppane\"}', 0)",
+    )
+    .bind(email)
+    .bind(agora)
+    .bind(agora)
+    .bind(agora)
+    .execute(&bancos.nucleo.pool)
+    .await?;
+
+    // Simula queda entre eventos.db e nucleo.db: evento já existe com `registro_id = 500` e `disparos = 0`,
+    // mas o cursor ainda está em 499 e a rotina 101 segue armada.
+    sqlx::query(
+        "INSERT INTO servico_meta (chave, valor_json, atualizado_em) VALUES (?1, ?2, ?3)",
+    )
+    .bind(chave_cursor)
+    .bind(serde_json::to_string(&CursorRegistroEventos {
+        ultimo_id: 499,
+        agendado_id_desde: 0,
+    })?)
+    .bind(agora / 1_000)
+    .execute(&bancos.nucleo.pool)
+    .await?;
+    let mut dados_pre = achatar(&ret[0].dados);
+    dados_pre.insert("registro_id".to_owned(), Value::from(500));
+    let ev_pre_id: i64 = sqlx::query_scalar(
+        "INSERT INTO eventos (email, nome, dados, origem, conversa_id, disparos, em) \
+         VALUES (?, 'entrega.retirada', ?, 'app', NULL, 0, ?) RETURNING id",
+    )
+    .bind(email)
+    .bind(Value::Object(dados_pre).to_string())
+    .bind(agora)
+    .fetch_one(&bancos.eventos.pool)
+    .await?;
+
+    // Retomada processa registro #500: reutiliza `ev_pre_id` (sem duplicar em `eventos`),
+    // acorda rotina 101 com `entrega.retirada` e avança cursor atomicamente para 500.
+    let emitidos = svc
+        .emitir_do_registro(chave_cursor, 500, 0, email, &ret, agora + 100)
+        .await?;
+    assert_eq!(emitidos.len(), 1);
+    assert_eq!(emitidos[0].id, ev_pre_id);
+    assert_eq!(ouvinte_chamadas.load(Ordering::SeqCst), 1);
+
+    let total_ev: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM eventos")
+        .fetch_one(&bancos.eventos.pool)
+        .await?;
+    assert_eq!(total_ev, 1, "retomada não pode duplicar linha em eventos");
+
+    let (est_101, dados_101): (String, String) =
+        sqlx::query_as("SELECT estado, evento_dados FROM agendados WHERE id = 101")
+            .fetch_one(&bancos.nucleo.pool)
+            .await?;
+    let est_102: String = sqlx::query_scalar("SELECT estado FROM agendados WHERE id = 102")
+        .fetch_one(&bancos.nucleo.pool)
+        .await?;
+    assert_eq!(est_101, "agendado");
+    assert!(dados_101.contains("entrega.retirada"));
+    assert!(dados_101.contains("\"substituta\":2179"));
+    assert_eq!(est_102, "armado", "rotina genérica por produto não acorda na retirada");
+
+    // Releitura do mesmo registro #500 (com cursor em 500) é no-op
+    let repetido = svc
+        .emitir_do_registro(chave_cursor, 500, 0, email, &ret, agora + 200)
+        .await?;
+    assert!(repetido.is_empty());
+    assert_eq!(ouvinte_chamadas.load(Ordering::SeqCst), 1);
+
+    // Mesmo retrocedendo cursor manualmente e rearmando rotina 101, dedup por `registro_id`
+    // com `disparos > 0` em `eventos.db` impede disparo duplicado.
+    sqlx::query("UPDATE agendados SET estado = 'armado', evento_dados = '' WHERE id = 101")
+        .execute(&bancos.nucleo.pool)
+        .await?;
+    sqlx::query("UPDATE servico_meta SET valor_json = ?1 WHERE chave = ?2")
+        .bind(serde_json::to_string(&CursorRegistroEventos {
+            ultimo_id: 499,
+            agendado_id_desde: 0,
+        })?)
+        .bind(chave_cursor)
+        .execute(&bancos.nucleo.pool)
+        .await?;
+    let repetido_pos_reset = svc
+        .emitir_do_registro(chave_cursor, 500, 0, email, &ret, agora + 300)
+        .await?;
+    assert!(repetido_pos_reset.is_empty());
+    let est_101_apos: String = sqlx::query_scalar("SELECT estado FROM agendados WHERE id = 101")
+        .fetch_one(&bancos.nucleo.pool)
+        .await?;
+    assert_eq!(est_101_apos, "armado");
+    assert_eq!(ouvinte_chamadas.load(Ordering::SeqCst), 1);
 
     bancos.fechar().await;
     Ok(())
