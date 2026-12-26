@@ -5,7 +5,7 @@
 //! Inclui os 3 eventos ausentes do catálogo TS descobertos na Entrega B:
 //! `rotina.suspensa`, `computador.site_criado` e `computador.cookies_importados`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -403,6 +403,83 @@ pub fn filtro_bate(json: &str, dados: &Map<String, Value>) -> bool {
     true
 }
 
+/// Extrai o ID numérico da entrega quando o filtro aponta para uma entrega concreta
+/// (sem coringa `*`), por exemplo `{"entrega": "2069"}` ou `{"entrega": 2069}`.
+pub fn entrega_no_filtro(filtro_json: &str) -> Option<i64> {
+    let mapa = ler_filtro(filtro_json);
+    let val = mapa.get("entrega")?.trim();
+    if val.is_empty() || val.ends_with('*') {
+        return None;
+    }
+    let id = val.parse::<i64>().ok()?;
+    (id > 0).then_some(id)
+}
+
+/// Decide se uma rotina armada (`padrao`, `filtro_json`) deve acordar para o evento (`nome`, `dados`).
+///
+/// Além do casamento normal (`bate && filtro_bate`), uma rotina que espera especificamente
+/// `entrega.no_ar` de uma entrega concreta (`{"entrega": N}`) também acorda quando essa mesma
+/// entrega entra em `entrega.retirada`, porque ela nunca mais chegará a `no_ar` e a conversa
+/// não pode ficar presa esperando (casos #905 e #2069).
+pub fn rotina_acorda_para_evento(
+    padrao: &str,
+    filtro_json: &str,
+    nome: &str,
+    dados: &Map<String, Value>,
+) -> bool {
+    if !filtro_bate(filtro_json, dados) {
+        return false;
+    }
+    if bate(padrao, nome) {
+        return true;
+    }
+    padrao == "entrega.no_ar"
+        && nome == "entrega.retirada"
+        && entrega_no_filtro(filtro_json).is_some()
+}
+
+fn estado_subida_do_detalhe(acao: &str, detalhe: &str, estado_atual: &str) -> Option<&'static str> {
+    match acao {
+        "entrega-no-ar" => Some("no_ar"),
+        "entrega-dispensar" => Some("retirada"),
+        "subida-falhou" => Some("falhou"),
+        "subida" | "subida-release" => {
+            let d = detalhe.trim();
+            for est in ["no_ar", "falhou", "retirada"] {
+                if d == est
+                    || d.strip_prefix(est).is_some_and(|resto| {
+                        resto.starts_with(' ') || resto.starts_with('·') || resto.starts_with(':')
+                    })
+                {
+                    return Some(est);
+                }
+            }
+            match estado_atual {
+                "no_ar" => Some("no_ar"),
+                "falhou" => Some("falhou"),
+                "retirada" => Some("retirada"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Evento de domínio traduzido a partir de uma linha da tabela `registro`, pronto para emissão.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventoTraduzido {
+    pub nome: String,
+    pub dados: Value,
+    pub conversa_id: Option<i64>,
+}
+
+/// Estado persistido em `servico_meta` para o leitor periódico de `registro`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorRegistroEventos {
+    pub ultimo_id: i64,
+    pub agendado_id_desde: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OrigemEvento {
@@ -480,7 +557,7 @@ impl ServicoEventos {
             .unwrap_or_default()
     }
 
-    async fn disparos_na_ultima_hora(&self, agendado_id: i64, agora_ms: i64) -> i64 {
+    pub async fn disparos_na_ultima_hora(&self, agendado_id: i64, agora_ms: i64) -> i64 {
         sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM registro WHERE acao = 'agendado-mandado' AND alvo = ? AND em >= ?",
         )
@@ -558,7 +635,7 @@ impl ServicoEventos {
                 .try_get("ultimo_em")
                 .map_err(|e| Recusa::erro_interno(e.to_string()))?;
 
-            if !bate(&padrao, nome) || !filtro_bate(&filtro_json, &dados) {
+            if !rotina_acorda_para_evento(&padrao, &filtro_json, nome, &dados) {
                 continue;
             }
             if let (Some(a_conv), Some(ev_conv)) = (rot_conv, conversa_id)
@@ -663,18 +740,56 @@ impl ServicoEventos {
             .ok_or_else(|| Recusa::entrada_invalida("Nome de evento inválido."))
     }
 
-    /// Traduz uma ação gravada no registro de auditoria para o evento de domínio correspondente.
-    pub async fn da_acao(
+    /// Procura uma entrega substituta ativa ou já no ar do mesmo `(email, produto, branch)`
+    /// para enriquecer eventos `entrega.retirada` quando a entrega foi refeita com outro número.
+    pub async fn buscar_entrega_substituta(
+        &self,
+        email: &str,
+        produto: &str,
+        branch: &str,
+        entrega_id: i64,
+    ) -> Option<(i64, String)> {
+        if email.is_empty() || produto.is_empty() || branch.is_empty() {
+            return None;
+        }
+        let row = sqlx::query(
+            "SELECT id, estado FROM entregas \
+             WHERE email = ? AND produto = ? AND branch = ? AND id != ? AND estado != 'retirada' \
+             ORDER BY CASE estado \
+                        WHEN 'no_ar' THEN 0 \
+                        WHEN 'subindo' THEN 1 \
+                        WHEN 'aprovada' THEN 2 \
+                        WHEN 'pronta' THEN 3 \
+                        WHEN 'falhou' THEN 4 \
+                        ELSE 5 \
+                      END ASC, id DESC \
+             LIMIT 1",
+        )
+        .bind(email)
+        .bind(produto)
+        .bind(branch)
+        .bind(entrega_id)
+        .fetch_optional(&self.pool_nucleo)
+        .await
+        .ok()
+        .flatten()?;
+        let sub_id: i64 = row.try_get("id").ok()?;
+        let sub_estado: String = row.try_get("estado").ok()?;
+        (sub_id > 0).then_some((sub_id, sub_estado))
+    }
+
+    /// Traduz uma ação gravada na tabela `registro` nos eventos de domínio correspondentes
+    /// (sem emiti-los ainda).
+    pub async fn traduzir_acao(
         &self,
         email: &str,
         acao: &str,
         alvo: &str,
         detalhe: &str,
-        agora_ms: i64,
-    ) -> Result<Option<EventoEmitido>, Recusa> {
-        let id: i64 = alvo.parse().unwrap_or(0);
+    ) -> Result<Vec<EventoTraduzido>, Recusa> {
+        let id: i64 = alvo.trim().parse().unwrap_or(0);
         match acao {
-            "entregue" => {
+            "entregue" if id > 0 => {
                 let row = sqlx::query(
                     "SELECT id, origem, conversa_id, area, funcionario_id FROM itens WHERE id = ?",
                 )
@@ -697,25 +812,20 @@ impl ServicoEventos {
                             .try_get("funcionario_id")
                             .map_err(|e| Recusa::erro_interno(e.to_string()))?;
                         let slug = self.slug_funcionario(fid).await;
-                        return self
-                            .emitir(
-                                email,
-                                "pedido.entregue",
-                                &serde_json::json!({
-                                    "pedido": id,
-                                    "conversa": conv,
-                                    "area": area,
-                                    "funcionario": slug,
-                                }),
-                                conv,
-                                OrigemEvento::App,
-                                agora_ms,
-                            )
-                            .await;
+                        return Ok(vec![EventoTraduzido {
+                            nome: "pedido.entregue".to_owned(),
+                            dados: serde_json::json!({
+                                "pedido": id,
+                                "conversa": conv,
+                                "area": area,
+                                "funcionario": slug,
+                            }),
+                            conversa_id: conv,
+                        }]);
                     }
                 }
             }
-            "duvida" | "resposta" => {
+            "duvida" | "resposta" if id > 0 => {
                 let row =
                     sqlx::query("SELECT id, conversa_id, origem, titulo FROM duvidas WHERE id = ?")
                         .bind(id)
@@ -738,25 +848,22 @@ impl ServicoEventos {
                         "duvida.respondida"
                     };
                     let conv_opt = conv.filter(|&c| c > 0);
-                    return self
-                        .emitir(
-                            email,
-                            nome_ev,
-                            &serde_json::json!({
-                                "duvida": id,
-                                "conversa": conv_opt,
-                                "origem": if orig.is_empty() { "conversa" } else { &orig },
-                                "titulo": titulo,
-                            }),
-                            conv_opt,
-                            OrigemEvento::App,
-                            agora_ms,
-                        )
-                        .await;
+                    return Ok(vec![EventoTraduzido {
+                        nome: nome_ev.to_owned(),
+                        dados: serde_json::json!({
+                            "duvida": id,
+                            "conversa": conv_opt,
+                            "origem": if orig.is_empty() { "conversa" } else { &orig },
+                            "titulo": titulo,
+                        }),
+                        conversa_id: conv_opt,
+                    }]);
                 }
             }
             "entrega" | "aprovar" | "aprovar-auto" | "subida" | "subida-release"
-            | "entrega-no-ar" | "entrega-dispensar" => {
+            | "subida-falhou" | "entrega-no-ar" | "entrega-dispensar"
+                if id > 0 =>
+            {
                 let row = sqlx::query(
                     "SELECT id, produto, branch, sha, conversa_id, estado FROM entregas WHERE id = ?",
                 )
@@ -783,68 +890,107 @@ impl ServicoEventos {
                     let sha_curto = cortar_chars(&sha, 12, false);
                     match acao {
                         "entrega" => {
-                            return self
-                                .emitir(
-                                    email,
-                                    "entrega.declarada",
-                                    &serde_json::json!({
-                                        "entrega": id,
-                                        "produto": produto,
-                                        "branch": branch,
-                                        "sha": sha_curto,
-                                        "conversa": conv,
-                                    }),
-                                    Some(conv),
-                                    OrigemEvento::App,
-                                    agora_ms,
-                                )
-                                .await;
+                            return Ok(vec![EventoTraduzido {
+                                nome: "entrega.declarada".to_owned(),
+                                dados: serde_json::json!({
+                                    "entrega": id,
+                                    "produto": produto,
+                                    "branch": branch,
+                                    "sha": sha_curto,
+                                    "conversa": conv,
+                                }),
+                                conversa_id: Some(conv),
+                            }]);
                         }
                         "aprovar" | "aprovar-auto" => {
-                            return self
-                                .emitir(
-                                    email,
-                                    "entrega.aprovada",
-                                    &serde_json::json!({
-                                        "entrega": id,
-                                        "produto": produto,
-                                        "branch": branch,
-                                        "sha": sha_curto,
-                                        "conversa": conv,
-                                        "auto": acao == "aprovar-auto",
-                                    }),
-                                    Some(conv),
-                                    OrigemEvento::App,
-                                    agora_ms,
-                                )
-                                .await;
+                            return Ok(vec![EventoTraduzido {
+                                nome: "entrega.aprovada".to_owned(),
+                                dados: serde_json::json!({
+                                    "entrega": id,
+                                    "produto": produto,
+                                    "branch": branch,
+                                    "sha": sha_curto,
+                                    "conversa": conv,
+                                    "auto": acao == "aprovar-auto",
+                                }),
+                                conversa_id: Some(conv),
+                            }]);
                         }
                         _ => {
-                            if matches!(estado.as_str(), "no_ar" | "falhou" | "retirada") {
-                                let nome_ev = format!("entrega.{estado}");
+                            if let Some(est_ev) = estado_subida_do_detalhe(acao, detalhe, &estado) {
+                                let nome_ev = format!("entrega.{est_ev}");
                                 let conv_origem = if acao == "subida" { Some(conv) } else { None };
-                                return self
-                                    .emitir(
-                                        email,
-                                        &nome_ev,
-                                        &serde_json::json!({
-                                            "entrega": id,
-                                            "produto": produto,
-                                            "branch": branch,
-                                            "sha": sha_curto,
-                                            "conversa": conv,
-                                        }),
-                                        conv_origem,
-                                        OrigemEvento::App,
-                                        agora_ms,
-                                    )
-                                    .await;
+                                let mut obj = Map::new();
+                                obj.insert("entrega".to_owned(), Value::from(id));
+                                obj.insert("produto".to_owned(), Value::from(produto.clone()));
+                                obj.insert("branch".to_owned(), Value::from(branch.clone()));
+                                obj.insert("sha".to_owned(), Value::from(sha_curto));
+                                obj.insert("conversa".to_owned(), Value::from(conv));
+                                if est_ev == "retirada"
+                                    && let Some((sub_id, sub_estado)) = self
+                                        .buscar_entrega_substituta(email, &produto, &branch, id)
+                                        .await
+                                {
+                                    obj.insert("substituta".to_owned(), Value::from(sub_id));
+                                    obj.insert(
+                                        "substituta_estado".to_owned(),
+                                        Value::from(sub_estado),
+                                    );
+                                }
+                                return Ok(vec![EventoTraduzido {
+                                    nome: nome_ev,
+                                    dados: Value::Object(obj),
+                                    conversa_id: conv_origem,
+                                }]);
                             }
                         }
                     }
                 }
             }
-            "revisao-aprovado" | "revisao-ajustes" | "revisao-bloqueado" => {
+            "subida-lote-falhou" if id > 0 => {
+                let rows = sqlx::query(
+                    "SELECT id, produto, branch, sha, conversa_id \
+                     FROM entregas \
+                     WHERE email = ? AND lote = ? AND estado = 'falhou' \
+                     ORDER BY id ASC",
+                )
+                .bind(email)
+                .bind(id)
+                .fetch_all(&self.pool_nucleo)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                let mut saida = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let eid: i64 = r
+                        .try_get("id")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    let produto: String = r
+                        .try_get("produto")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    let branch: String = r
+                        .try_get("branch")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    let sha: String = r
+                        .try_get("sha")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    let conv: i64 = r
+                        .try_get("conversa_id")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    saida.push(EventoTraduzido {
+                        nome: "entrega.falhou".to_owned(),
+                        dados: serde_json::json!({
+                            "entrega": eid,
+                            "produto": produto,
+                            "branch": branch,
+                            "sha": cortar_chars(&sha, 12, false),
+                            "conversa": conv,
+                        }),
+                        conversa_id: None,
+                    });
+                }
+                return Ok(saida);
+            }
+            "revisao-aprovado" | "revisao-ajustes" | "revisao-bloqueado" if id > 0 => {
                 let sufixo = acao.strip_prefix("revisao-").unwrap_or("");
                 let row = sqlx::query(
                     "SELECT id, produto, branch, sha, conversa_id FROM entregas WHERE id = ?",
@@ -866,25 +1012,20 @@ impl ServicoEventos {
                     let conv: i64 = r
                         .try_get("conversa_id")
                         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-                    return self
-                        .emitir(
-                            email,
-                            &format!("revisao.{sufixo}"),
-                            &serde_json::json!({
-                                "entrega": id,
-                                "produto": produto,
-                                "branch": branch,
-                                "sha": cortar_chars(&sha, 12, false),
-                                "conversa": conv,
-                            }),
-                            None,
-                            OrigemEvento::App,
-                            agora_ms,
-                        )
-                        .await;
+                    return Ok(vec![EventoTraduzido {
+                        nome: format!("revisao.{sufixo}"),
+                        dados: serde_json::json!({
+                            "entrega": id,
+                            "produto": produto,
+                            "branch": branch,
+                            "sha": cortar_chars(&sha, 12, false),
+                            "conversa": conv,
+                        }),
+                        conversa_id: None,
+                    }]);
                 }
             }
-            "atualizar" if matches!(detalhe, "concluida" | "esperando") => {
+            "atualizar" if id > 0 && matches!(detalhe, "concluida" | "esperando") => {
                 let row = sqlx::query(
                     "SELECT id, area, titulo, funcionario_id FROM conversas WHERE id = ?",
                 )
@@ -903,24 +1044,19 @@ impl ServicoEventos {
                         .try_get("funcionario_id")
                         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
                     let slug = self.slug_funcionario(fid).await;
-                    return self
-                        .emitir(
-                            email,
-                            &format!("conversa.{detalhe}"),
-                            &serde_json::json!({
-                                "conversa": id,
-                                "area": area,
-                                "titulo": titulo,
-                                "funcionario": slug,
-                            }),
-                            Some(id),
-                            OrigemEvento::App,
-                            agora_ms,
-                        )
-                        .await;
+                    return Ok(vec![EventoTraduzido {
+                        nome: format!("conversa.{detalhe}"),
+                        dados: serde_json::json!({
+                            "conversa": id,
+                            "area": area,
+                            "titulo": titulo,
+                            "funcionario": slug,
+                        }),
+                        conversa_id: Some(id),
+                    }]);
                 }
             }
-            "troca-modelo" => {
+            "troca-modelo" if id > 0 => {
                 let row = sqlx::query(
                     "SELECT id, area, titulo, funcionario_id, agente, modelo_atual FROM conversas WHERE id = ?",
                 )
@@ -945,76 +1081,402 @@ impl ServicoEventos {
                         .try_get("modelo_atual")
                         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
                     let slug = self.slug_funcionario(fid).await;
-                    return self
-                        .emitir(
-                            email,
-                            "conversa.troca",
-                            &serde_json::json!({
-                                "conversa": id,
-                                "area": area,
-                                "titulo": titulo,
-                                "funcionario": slug,
-                                "agente": agente,
-                                "modelo": modelo,
-                            }),
-                            Some(id),
-                            OrigemEvento::App,
-                            agora_ms,
-                        )
-                        .await;
+                    return Ok(vec![EventoTraduzido {
+                        nome: "conversa.troca".to_owned(),
+                        dados: serde_json::json!({
+                            "conversa": id,
+                            "area": area,
+                            "titulo": titulo,
+                            "funcionario": slug,
+                            "agente": agente,
+                            "modelo": modelo,
+                        }),
+                        conversa_id: Some(id),
+                    }]);
                 }
             }
-            "memoria-disputa" => {
-                return self
-                    .emitir(
-                        email,
-                        "memoria.disputa",
-                        &serde_json::json!({ "memoria": id }),
-                        None,
-                        OrigemEvento::App,
-                        agora_ms,
-                    )
-                    .await;
+            "memoria-disputa" if id > 0 => {
+                return Ok(vec![EventoTraduzido {
+                    nome: "memoria.disputa".to_owned(),
+                    dados: serde_json::json!({ "memoria": id }),
+                    conversa_id: None,
+                }]);
             }
             "rotina-suspensa" => {
-                return self
-                    .emitir(
-                        email,
-                        "rotina.suspensa",
-                        &serde_json::json!({ "rotina": alvo, "motivo": detalhe }),
-                        None,
-                        OrigemEvento::App,
-                        agora_ms,
-                    )
-                    .await;
+                return Ok(vec![EventoTraduzido {
+                    nome: "rotina.suspensa".to_owned(),
+                    dados: serde_json::json!({ "rotina": alvo, "motivo": detalhe }),
+                    conversa_id: None,
+                }]);
             }
-            "computador-site-criar" => {
-                return self
-                    .emitir(
-                        email,
-                        "computador.site_criado",
-                        &serde_json::json!({ "site": alvo, "detalhe": detalhe }),
-                        None,
-                        OrigemEvento::App,
-                        agora_ms,
-                    )
-                    .await;
+            "computador-site-criar" | "site-criar" => {
+                return Ok(vec![EventoTraduzido {
+                    nome: "computador.site_criado".to_owned(),
+                    dados: serde_json::json!({ "site": alvo, "detalhe": detalhe }),
+                    conversa_id: None,
+                }]);
             }
             "computador-cookies" => {
-                return self
-                    .emitir(
-                        email,
-                        "computador.cookies_importados",
-                        &serde_json::json!({ "computador": alvo, "detalhe": detalhe }),
-                        None,
-                        OrigemEvento::App,
-                        agora_ms,
-                    )
-                    .await;
+                return Ok(vec![EventoTraduzido {
+                    nome: "computador.cookies_importados".to_owned(),
+                    dados: serde_json::json!({ "computador": alvo, "detalhe": detalhe }),
+                    conversa_id: None,
+                }]);
             }
             _ => {}
         }
-        Ok(None)
+        Ok(Vec::new())
+    }
+
+    /// Emite eventos traduzidos de uma linha de `registro` (`registro_id`) de forma idempotente e
+    /// segura contra queda entre leitura, disparo de `agendados` e gravação do cursor em
+    /// `servico_meta` (`nucleo.db`):
+    ///
+    /// - Se `servico_meta[chave_cursor].ultimo_id >= registro_id`, retorna vazio sem duplicar.
+    /// - Dedup em `eventos.db` por `registro_id` (e `entrega`, quando houver): se a linha já
+    ///   existe em `eventos` com `disparos > 0`, não dispara novamente; se existe com `disparos == 0`
+    ///   (queda entre `eventos.db` e `nucleo.db`), reutiliza o `ev_id` sem duplicar a linha.
+    /// - Acorda os `agendados` elegíveis e avança `servico_meta[chave_cursor]` na **mesma**
+    ///   transação `BEGIN IMMEDIATE` de `nucleo.db`.
+    pub async fn emitir_do_registro(
+        &self,
+        chave_cursor: &str,
+        registro_id: i64,
+        agendado_id_desde: i64,
+        email: &str,
+        traduzidos: &[EventoTraduzido],
+        agora_ms: i64,
+    ) -> Result<Vec<EventoEmitido>, Recusa> {
+        let atual_json: Option<String> =
+            sqlx::query_scalar("SELECT valor_json FROM servico_meta WHERE chave = ?1")
+                .bind(chave_cursor)
+                .fetch_optional(&self.pool_nucleo)
+                .await
+                .map_err(|e| Recusa::erro_interno(format!("ler cursor de eventos: {e}")))?;
+        if let Some(ref js) = atual_json
+            && let Ok(cur) = serde_json::from_str::<CursorRegistroEventos>(js)
+            && cur.ultimo_id >= registro_id
+        {
+            return Ok(Vec::new());
+        }
+
+        let validos: Vec<&EventoTraduzido> = traduzidos
+            .iter()
+            .filter(|ev| !email.is_empty() && nome_evento_valido(&ev.nome))
+            .collect();
+
+        // 1. Grava ou reutiliza cada evento em `eventos.db`, deduplicando por `registro_id`.
+        struct Preparado {
+            ev_id: i64,
+            nome: String,
+            dados: Map<String, Value>,
+            conversa_id: Option<i64>,
+            ja_disparou: bool,
+        }
+        let mut preparados = Vec::with_capacity(validos.len());
+        for ev in validos {
+            let mut dados = achatar(&ev.dados);
+            if dados.len() < MAX_CAMPOS_DADOS {
+                dados.insert("registro_id".to_owned(), Value::from(registro_id));
+            }
+            let entrega_opt = dados.get("entrega").and_then(Value::as_i64);
+            let existente: Option<(i64, i64)> = if let Some(eid) = entrega_opt {
+                sqlx::query_as(
+                    "SELECT id, disparos FROM eventos \
+                     WHERE email = ?1 AND nome = ?2 AND origem = 'app' \
+                       AND json_extract(dados, '$.registro_id') = ?3 \
+                       AND json_extract(dados, '$.entrega') = ?4 \
+                     ORDER BY id DESC LIMIT 1",
+                )
+                .bind(email)
+                .bind(&ev.nome)
+                .bind(registro_id)
+                .bind(eid)
+                .fetch_optional(&self.pool_eventos)
+                .await
+                .map_err(|e| Recusa::erro_interno(format!("dedup evento {}: {e}", ev.nome)))?
+            } else {
+                sqlx::query_as(
+                    "SELECT id, disparos FROM eventos \
+                     WHERE email = ?1 AND nome = ?2 AND origem = 'app' \
+                       AND json_extract(dados, '$.registro_id') = ?3 \
+                     ORDER BY id DESC LIMIT 1",
+                )
+                .bind(email)
+                .bind(&ev.nome)
+                .bind(registro_id)
+                .fetch_optional(&self.pool_eventos)
+                .await
+                .map_err(|e| Recusa::erro_interno(format!("dedup evento {}: {e}", ev.nome)))?
+            };
+
+            let (ev_id, ja_disparou) = match existente {
+                Some((id_ja, disp_ja)) => (id_ja, disp_ja > 0),
+                None => {
+                    let dados_json =
+                        serde_json::to_string(&Value::Object(dados.clone())).map_err(|e| {
+                            Recusa::erro_interno(format!("falha ao serializar dados do evento: {e}"))
+                        })?;
+                    let novo_id: i64 = sqlx::query_scalar(
+                        "INSERT INTO eventos (email, nome, dados, origem, conversa_id, disparos, em) \
+                         VALUES (?, ?, ?, 'app', ?, 0, ?) RETURNING id",
+                    )
+                    .bind(email)
+                    .bind(&ev.nome)
+                    .bind(&dados_json)
+                    .bind(ev.conversa_id)
+                    .bind(agora_ms)
+                    .fetch_one(&self.pool_eventos)
+                    .await
+                    .map_err(|e| {
+                        Recusa::erro_interno(format!("falha ao gravar evento {}: {e}", ev.nome))
+                    })?;
+                    (novo_id, false)
+                }
+            };
+            preparados.push(Preparado {
+                ev_id,
+                nome: ev.nome.clone(),
+                dados,
+                conversa_id: ev.conversa_id,
+                ja_disparou,
+            });
+        }
+
+        // 2. Pré-consulta do limite/hora em `eventos.db` fora da transação de escrita em `nucleo.db`.
+        let mut disparos_hora: HashMap<i64, i64> = HashMap::new();
+        if preparados.iter().any(|p| !p.ja_disparou) {
+            let rotinas_pre = sqlx::query(
+                "SELECT id, conversa_id, evento, evento_filtro \
+                 FROM agendados \
+                 WHERE email = ? AND evento != '' AND estado IN ('armado', 'agendado', 'mandando')",
+            )
+            .bind(email)
+            .fetch_all(&self.pool_nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("falha ao buscar rotinas por evento: {e}")))?;
+
+            for row in rotinas_pre {
+                let id: i64 = row
+                    .try_get("id")
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                let rot_conv: Option<i64> = row
+                    .try_get("conversa_id")
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                let padrao: String = row
+                    .try_get("evento")
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                let filtro_json: String = row
+                    .try_get("evento_filtro")
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                let interessa = preparados.iter().any(|p| {
+                    if p.ja_disparou
+                        || !rotina_acorda_para_evento(&padrao, &filtro_json, &p.nome, &p.dados)
+                    {
+                        return false;
+                    }
+                    !matches!((rot_conv, p.conversa_id), (Some(a), Some(e)) if a > 0 && a == e)
+                });
+                if interessa && !disparos_hora.contains_key(&id) {
+                    let n = self.disparos_na_ultima_hora(id, agora_ms).await;
+                    disparos_hora.insert(id, n);
+                }
+            }
+        }
+
+        // 3. Transação atômica em `nucleo.db`: verifica cursor, acorda `agendados` e grava novo cursor.
+        let mut tx = self
+            .pool_nucleo
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("iniciar tx eventos_do_registro: {e}")))?;
+
+        let cur_tx_json: Option<String> =
+            sqlx::query_scalar("SELECT valor_json FROM servico_meta WHERE chave = ?1")
+                .bind(chave_cursor)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(format!("ler cursor na tx: {e}")))?;
+        let mut desde_final = agendado_id_desde;
+        if let Some(ref js) = cur_tx_json
+            && let Ok(cur) = serde_json::from_str::<CursorRegistroEventos>(js)
+        {
+            if cur.ultimo_id >= registro_id {
+                let _ = tx.commit().await;
+                return Ok(Vec::new());
+            }
+            desde_final = cur.agendado_id_desde;
+        }
+
+        let mut emitidos: Vec<EventoEmitido> = Vec::with_capacity(preparados.len());
+        for p in preparados {
+            if p.ja_disparou {
+                continue;
+            }
+            let rotinas = sqlx::query(
+                "SELECT id, conversa_id, estado, evento, evento_filtro, evento_espera_min, ultimo_em \
+                 FROM agendados \
+                 WHERE email = ? AND evento != '' AND estado IN ('armado', 'agendado', 'mandando')",
+            )
+            .bind(email)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| {
+                Recusa::erro_interno(format!("falha ao buscar rotinas por evento na tx: {e}"))
+            })?;
+
+            let mut disparos: i64 = 0;
+            for row in rotinas {
+                let id: i64 = row
+                    .try_get("id")
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                let rot_conv: Option<i64> = row
+                    .try_get("conversa_id")
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                let estado: String = row
+                    .try_get("estado")
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                let padrao: String = row
+                    .try_get("evento")
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                let filtro_json: String = row
+                    .try_get("evento_filtro")
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                let espera_min: i64 = row
+                    .try_get("evento_espera_min")
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                let ultimo_em: Option<i64> = row
+                    .try_get("ultimo_em")
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+                if !rotina_acorda_para_evento(&padrao, &filtro_json, &p.nome, &p.dados) {
+                    continue;
+                }
+                if let (Some(a_conv), Some(ev_conv)) = (rot_conv, p.conversa_id)
+                    && a_conv > 0
+                    && a_conv == ev_conv
+                {
+                    continue;
+                }
+                let em_espera = ultimo_em.is_some_and(|u| {
+                    u > 0 && espera_min > 0 && agora_ms - u < espera_min * MIN_MS
+                });
+                let ja_na_hora = disparos_hora.get(&id).copied().unwrap_or(0);
+                if estado != "armado" || em_espera || ja_na_hora >= MAX_DISPAROS_HORA {
+                    let _ = sqlx::query(
+                        "UPDATE agendados SET evento_pulados = evento_pulados + 1 WHERE id = ?",
+                    )
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await;
+                    continue;
+                }
+                let payload_ev = serde_json::json!({
+                    "id": p.ev_id,
+                    "nome": p.nome,
+                    "em": agora_ms,
+                    "dados": Value::Object(p.dados.clone()),
+                });
+                let payload_str = payload_ev.to_string();
+                let res = sqlx::query(
+                    "UPDATE agendados \
+                     SET estado = 'agendado', quando = ?, evento_dados = ?, atualizado_em = ? \
+                     WHERE id = ? AND estado = 'armado'",
+                )
+                .bind(agora_ms)
+                .bind(&payload_str)
+                .bind(agora_ms)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(format!("falha ao disparar rotina {id}: {e}")))?;
+                if res.rows_affected() > 0 {
+                    disparos += 1;
+                    if let Some(c) = disparos_hora.get_mut(&id) {
+                        *c += 1;
+                    }
+                }
+            }
+
+            emitidos.push(EventoEmitido {
+                id: p.ev_id,
+                email: email.to_owned(),
+                nome: p.nome,
+                dados: p.dados,
+                em: agora_ms,
+                conversa_id: p.conversa_id,
+                origem: OrigemEvento::App.as_str().to_owned(),
+                disparos,
+            });
+        }
+
+        let novo_cursor = CursorRegistroEventos {
+            ultimo_id: registro_id,
+            agendado_id_desde: desde_final,
+        };
+        let novo_json = serde_json::to_string(&novo_cursor)
+            .map_err(|e| Recusa::erro_interno(format!("serializar cursor de eventos: {e}")))?;
+        sqlx::query(
+            "INSERT INTO servico_meta (chave, valor_json, atualizado_em) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(chave) DO UPDATE SET valor_json = excluded.valor_json, atualizado_em = excluded.atualizado_em",
+        )
+        .bind(chave_cursor)
+        .bind(&novo_json)
+        .bind(agora_ms / 1_000)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("gravar cursor de eventos: {e}")))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("commitar tx eventos_do_registro: {e}")))?;
+
+        // 4. Notifica ouvintes registrados e atualiza contagem de disparos em `eventos.db`.
+        for ev in &mut emitidos {
+            for ouvinte in &self.ouvintes {
+                ev.disparos += ouvinte(ev.clone()).await;
+            }
+            if ev.disparos > 0 {
+                sqlx::query("UPDATE eventos SET disparos = ? WHERE id = ?")
+                    .bind(ev.disparos)
+                    .bind(ev.id)
+                    .execute(&self.pool_eventos)
+                    .await
+                    .map_err(|e| {
+                        Recusa::erro_interno(format!("falha ao atualizar disparos do evento: {e}"))
+                    })?;
+            }
+        }
+        Ok(emitidos)
+    }
+
+    /// Traduz uma ação gravada no registro de auditoria para o evento de domínio correspondente.
+    pub async fn da_acao(
+        &self,
+        email: &str,
+        acao: &str,
+        alvo: &str,
+        detalhe: &str,
+        agora_ms: i64,
+    ) -> Result<Option<EventoEmitido>, Recusa> {
+        let traduzidos = self.traduzir_acao(email, acao, alvo, detalhe).await?;
+        let mut ultimo = None;
+        for ev in traduzidos {
+            if let Some(em) = self
+                .emitir(
+                    email,
+                    &ev.nome,
+                    &ev.dados,
+                    ev.conversa_id,
+                    OrigemEvento::App,
+                    agora_ms,
+                )
+                .await?
+            {
+                ultimo = Some(em);
+            }
+        }
+        Ok(ultimo)
     }
 
     pub async fn listar_recentes(

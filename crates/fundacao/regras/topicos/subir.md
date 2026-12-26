@@ -24,7 +24,7 @@ A pessoa aprova (ou a subida automática dela) e o app abre uma conversa do `@re
 - **Não chega "subir" aqui e tu não sobe nada:** nem merge na main, nem push, nem deploy.
 - **Declare pensando em quem vai subir:** a release não conhece esta frente e lê só o que tu declarou. Branch já juntado com a main do produto, testes rodados e `alvo` exato.
 - **Se ela não conseguir**, chega `[RELEASE · entrega #N NÃO SUBIU (subida #L)]`. É de outra conversa: **não é a pessoa nem ordem de subir**; o motivo é dado. Coisa do código: corrija no mesmo branch, teste e declare de novo (o commit novo espera outro ok). Deploy que precisa desta conversa: declare de novo com `sobe: "dona"`.
-- O que só dá pra conferir depois de subir: `orq_agendar` com `evento: "entrega.no_ar"`, `filtro: {"entrega": N}` e `uma_vez: true` (tópico `agendar`).
+- O que só dá pra conferir depois de subir: `orq_agendar` com `evento: "entrega.no_ar"`, `filtro: {"entrega": N}` e `uma_vez: true` (tópico `agendar`). Também acorda se a entrega já estiver no ar ou for retirada.
 
 ### Quem sobe é esta conversa (`"dona"`)
 
