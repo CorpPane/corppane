@@ -5370,6 +5370,48 @@ impl ServicoRegras {
         Ok(())
     }
 
+    /// Encerra a fila de entrega de uma dúvida respondida cuja sessão alvo morreu em definitivo
+    /// (`fechada`, `erro` ou sumida), evitando reenvio infinito a cada 2 min no `nucleo_passo`.
+    pub async fn duvida_entrega_recusada(
+        &self,
+        p: &PessoaAgenda,
+        id: i64,
+        motivo: &str,
+        t: i64,
+    ) -> Result<(), Recusa> {
+        let email = p.email.trim().to_ascii_lowercase();
+        let duv = self.uma_duvida(&email, id).await?;
+        if duv.estado != "respondida" {
+            return Ok(());
+        }
+        let detalhe = corta(motivo.trim(), 240);
+        let cas = sqlx::query(
+            "UPDATE duvidas SET estado = 'descartada', motivo = 'sessao_encerrada', \
+             resultado = ?, mandando_em = NULL \
+             WHERE id = ? AND email = ? AND estado = 'respondida'",
+        )
+        .bind(&detalhe)
+        .bind(id)
+        .bind(&email)
+        .execute(&self.nucleo)
+        .await
+        .map_err(|e| {
+            Recusa::erro_interno(format!("Falha ao encerrar entrega recusada de dúvida: {e}"))
+        })?;
+        if cas.rows_affected() != 1 {
+            return Ok(());
+        }
+        self.anotar(
+            &email,
+            &p.via,
+            "duvida-nao-entregue",
+            &id.to_string(),
+            &format!("conversa {}: {detalhe}", duv.conversa_id),
+            t,
+        )
+        .await
+    }
+
     /// **R18:** Descarta dúvida (bloqueia `409` para `modo='executar'` já `respondida` quando
     /// recente em conversa ativa, CAS estrito).
     pub async fn descartar_duvida(&self, p: &PessoaAgenda, id: i64, t: i64) -> Result<(), Recusa> {

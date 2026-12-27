@@ -1225,7 +1225,7 @@ export class ControladorMesaChefe {
 
     const corpoEl = h('div.mc-item-corpo');
     revelarEm(corpoEl, atual.corpo || atual.titulo);
-    vincularArquivosNaDuvida(corpoEl, { areaAtiva: atual.area || estado.areaAtiva });
+    vincularArquivosNaDuvida(corpoEl, { areaAtiva: atual.area_trabalho || atual.area || estado.areaAtiva });
 
     const ctxEl = atual.contexto
       ? (() => {

@@ -4891,10 +4891,25 @@ async fn entregar_duvidas_respondidas(
                     )),
                 }
             }
-            ResultadoDespachoCaixa::SessaoAbertaSemPedido { erro: m, .. }
-            | ResultadoDespachoCaixa::SessaoSumida(m)
-            | ResultadoDespachoCaixa::Passageiro(m)
+            ResultadoDespachoCaixa::SessaoSumida(m)
             | ResultadoDespachoCaixa::Permanente(m) => {
+                if let Err(e) = regras
+                    .duvida_entrega_recusada(pessoa, duvida_id, &m, agora)
+                    .await
+                {
+                    rel.erros.push(format!(
+                        "caixa dúvida {duvida_id} recusada permanentemente na sessão {}, mas não encerrou: {}",
+                        pedido.sessao, e.mensagem
+                    ));
+                } else {
+                    rel.erros.push(format!(
+                        "caixa dúvida {duvida_id} encerrada sem entrega na sessão {}: {m}",
+                        pedido.sessao
+                    ));
+                }
+            }
+            ResultadoDespachoCaixa::SessaoAbertaSemPedido { erro: m, .. }
+            | ResultadoDespachoCaixa::Passageiro(m) => {
                 rel.erros.push(format!(
                     "caixa dúvida {duvida_id} não chegou à sessão {} (tenta de novo em 2 min): {m}",
                     pedido.sessao

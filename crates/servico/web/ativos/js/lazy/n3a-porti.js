@@ -2532,7 +2532,7 @@ function cartaoDuvida(v, d) {
   const textoPerg = titTxt && pergTxt && titTxt !== pergTxt
     ? `${titTxt}\n\n${pergTxt}`
     : (titTxt || pergTxt || 'Dúvida sem descrição');
-  const areaDuv = txt(d.area || d.area_trabalho).trim() || estado.areaAtiva;
+  const areaDuv = txt(d.area_trabalho || d.area).trim() || estado.areaAtiva;
   const pergEl = h('div.duv-pergunta');
   renderizarTextoDuvida(pergEl, textoPerg, { areaAtiva: areaDuv });
   let ctxEl = null;

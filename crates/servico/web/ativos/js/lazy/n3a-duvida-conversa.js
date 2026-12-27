@@ -193,7 +193,7 @@ function cartaoDuvidaConversa(d, aoMudar) {
   const textoPerg = txt(d.pergunta || d.texto || d.titulo, 'Dúvida sem descrição');
   const pergunta = h('div.duv-pergunta');
   revelarEm(pergunta, textoPerg);
-  vincularArquivosNaDuvida(pergunta, { areaAtiva: txt(d.area || d.area_trabalho).trim() || estado.areaAtiva });
+  vincularArquivosNaDuvida(pergunta, { areaAtiva: txt(d.area_trabalho || d.area).trim() || estado.areaAtiva });
   // : no clique o cartão vira "Resposta enviada" sem botões; some quando a API confirma.
   const eco = ecoRespostaDuvida(d);
   const chaveRec = String(id);

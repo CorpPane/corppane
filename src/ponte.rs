@@ -516,7 +516,7 @@ async fn atender(m: Arc<Motor>, chave: (String, String), s: <Local as PonteLocal
                     if let Some(sid) = &sessao_mcp {
                         cab.push(("Mcp-Session-Id".to_owned(), sid.clone()));
                     }
-                    match http::post(&c.url, &cab, linha.as_bytes()).await {
+                    match post_com_retentativa(&c.url, &cab, linha.as_bytes()).await {
                         Ok(resp) => {
                             if let Some(sid) = resp.cabecalho("mcp-session-id") {
                                 sessao_mcp = Some(sid.to_owned());
@@ -578,6 +578,43 @@ async fn atender(m: Arc<Motor>, chave: (String, String), s: <Local as PonteLocal
     }
 }
 
+fn erro_transporte_repetivel(e: &str) -> bool {
+    let l = e.to_ascii_lowercase();
+    l.contains("resposta sem cabeçalho")
+        || l.contains("tls:")
+        || l.contains("tls handshake")
+        || l.contains("connection refused")
+        || l.contains("connection reset")
+        || l.contains("broken pipe")
+        || l.contains("os error 111")
+        || l.contains("os error 104")
+        || l.contains("os error 32")
+        || l.contains("tempo esgotado ao conectar")
+}
+
+async fn post_com_retentativa(
+    url: &str,
+    cab: &[(String, String)],
+    corpo: &[u8],
+) -> Result<http::Resposta, String> {
+    const ATRASOS_MS: [u64; 2] = [350, 1_100];
+    let mut ultimo_erro = String::new();
+    for tentativa in 0..=ATRASOS_MS.len() {
+        match http::post(url, cab, corpo).await {
+            Ok(resp) => return Ok(resp),
+            Err(e) => {
+                let repetir = tentativa < ATRASOS_MS.len() && erro_transporte_repetivel(&e);
+                ultimo_erro = e;
+                if !repetir {
+                    return Err(ultimo_erro);
+                }
+                tokio::time::sleep(Duration::from_millis(ATRASOS_MS[tentativa])).await;
+            }
+        }
+    }
+    Err(ultimo_erro)
+}
+
 fn mensagens_da_resposta(r: &http::Resposta) -> Vec<Value> {
     let tipo = r
         .cabecalho("content-type")
@@ -612,6 +649,16 @@ pub fn rodar_cliente(pastas: &Pastas, sessao: &str, servidor: &str) -> std::io::
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn erro_transporte_repetivel_reconhece_quedas_de_conexao() {
+        assert!(erro_transporte_repetivel("resposta sem cabeçalho"));
+        assert!(erro_transporte_repetivel("TLS: tls handshake eof"));
+        assert!(erro_transporte_repetivel("Connection refused (os error 111)"));
+        assert!(erro_transporte_repetivel("tempo esgotado ao conectar"));
+        assert!(!erro_transporte_repetivel("endereço inválido"));
+        assert!(!erro_transporte_repetivel("resposta grande demais"));
+    }
 
     fn registrar_teste(sessao: &str, servidor: &str) -> watch::Sender<Option<Instant>> {
         let (tx, rx) = watch::channel(None);

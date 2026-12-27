@@ -1638,11 +1638,17 @@ impl Banco {
                     }
                 }
             };
-            if drenar
-                && !pausar_outbox_para_teste()
-                && let Err(e) = rt.block_on(drenar_outbox_async(&pool_n, &pool_e, &trava))
-            {
-                crate::util::registrar(&format!("erro ao drenar outbox para eventos.db: {e}"));
+            if drenar && !pausar_outbox_para_teste() {
+                let mut res_drenar = rt.block_on(drenar_outbox_async(&pool_n, &pool_e, &trava));
+                if let Err(ref e) = res_drenar
+                    && (e.contains("database is locked") || e.contains("(code: 5)"))
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    res_drenar = rt.block_on(drenar_outbox_async(&pool_n, &pool_e, &trava));
+                }
+                if let Err(e) = res_drenar {
+                    crate::util::registrar(&format!("erro ao drenar outbox para eventos.db: {e}"));
+                }
             }
             Ok(res)
         })

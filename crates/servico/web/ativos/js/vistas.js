@@ -271,8 +271,11 @@ export class VistaConversas {
     limpar(this.selAgente, h('option', { value: '' }, 'Quem: todos'), [...agentes].sort().map((a) => h('option', { value: a }, txt(a))));
     this.selAgente.value = agentes.has(agAtual) ? agAtual : '';
 
-    const todas = ordenarSessoes([...estado.sessoes.values()]);
-    for (const [id, , fn] of FILTROS_CONVERSAS) {
+    const ordenar = typeof this._ordenarSessoes === 'function' ? this._ordenarSessoes : ordenarSessoes;
+    const predMapa = this._predicadosConversas || null;
+    const todas = ordenar([...estado.sessoes.values()]);
+    for (const [id, , fnBase] of FILTROS_CONVERSAS) {
+      const fn = (predMapa && predMapa[id]) || fnBase;
       const obj = this.chips.get(id);
       if (obj) obj.cont.textContent = String(todas.filter(fn).length);
     }
@@ -290,15 +293,17 @@ export class VistaConversas {
         podeEscrever() ? botao('Nova conversa', { classe: 'primario', icone: 'novo' }, (e) => this.aoNova(e.currentTarget)) : null));
       return;
     }
-    const f = FILTROS_CONVERSAS.find((x) => x[0] === this.filtro)[2];
+    const fBase = FILTROS_CONVERSAS.find((x) => x[0] === this.filtro)[2];
+    const f = (predMapa && predMapa[this.filtro]) || fBase;
     const vis = todas.filter((s) => f(s) && (!this.no || s.no === this.no) && (!this.agente || txt(s.agente) === this.agente) && (!this.busca || textoBusca(s).includes(this.busca)));
     if (!vis.length) {
       limpar(this.corpo, h('div.vazio', h('h2', 'Nada encontrado'), h('p', 'Nenhuma conversa combina com esses filtros.')));
       return;
     }
-    const ids = new Set(vis.map((s) => s.sessao));
+    const fatia = this._fatiar ? this._fatiar(vis) : vis.slice(0, 24);
+    const ids = new Set(fatia.map((s) => s.sessao));
     for (const [id] of this.cartoes) if (!estado.sessoes.has(id)) this.cartoes.delete(id);
-    const itens = vis.map((s) => this.cartao(s).li);
+    const itens = fatia.map((s) => this.cartao(s).li);
     if (this.lista.parentNode !== this.corpo) limpar(this.corpo, this.lista);
     if (!mesmosFilhos(this.lista, itens)) this.lista.replaceChildren(...itens);
     for (const [id, c] of this.cartoes) if (!ids.has(id)) c.li.remove();

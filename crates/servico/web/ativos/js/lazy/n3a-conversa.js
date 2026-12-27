@@ -1748,7 +1748,13 @@ export function resolverCaminhoEmArea(bruto, areas = estado.areas, areaAtivaId =
     return { dentro: false, areaId: null, caminhoRel: '', linha, nome, caminhoCompleto };
   }
 
-  const alvoArea = areaAtivaId || (listaAreas[0] && listaAreas[0].id) || '';
+  const areaValida = (id) => Boolean(
+    id && !String(id).includes('/') && (!listaAreas.length || listaAreas.some((a) => a && a.id === id)),
+  );
+  const alvoArea = (areaValida(areaAtivaId) ? areaAtivaId : '')
+    || (areaValida(estado.areaAtiva) ? estado.areaAtiva : '')
+    || (listaAreas[0] && listaAreas[0].id)
+    || '';
   if (!alvoArea) return { dentro: false, areaId: null, caminhoRel: '', linha, nome, caminhoCompleto };
   return { dentro: true, areaId: alvoArea, caminhoRel: cam, linha, nome, caminhoCompleto };
 }

@@ -456,7 +456,7 @@ async function carregarSessoes() {
   estado.sessoesSituacao = estado.sessoes.size ? 'ok' : 'carregando';
   emitir('sessoes-lista');
   try {
-    const { dados } = await api.sessoes(area, sinalAreaAtual());
+    const { dados } = await api.sessoes(area, sinalAreaAtual(), { limite: 100 });
     if (!aindaValido(ger, area)) return;
     for (const s of Array.isArray(dados.sessoes) ? dados.sessoes : []) {
       if (s && typeof s.sessao === 'string') {
@@ -469,6 +469,7 @@ async function carregarSessoes() {
         estado.sessoes.set(s.sessao, mesclada);
       }
     }
+    estado.sessoesCursor = dados.proximo_cursor || null;
     estado.sessoesSituacao = 'ok';
     estado.sessoesErro = null;
   } catch (e) {

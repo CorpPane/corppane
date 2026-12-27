@@ -4,7 +4,7 @@
 // CSP C-8 / Trusted Types: só h(), textContent e revelarEm; zero estilo inline.
 
 import { h, botao, limpar, icone } from '../dom.js';
-import { chamar, novaChave, enc, ErroApi, mensagemAmigavel } from '../api.js';
+import { api, chamar, novaChave, enc, ErroApi, mensagemAmigavel } from '../api.js';
 import { abrirDialogo, avisar } from '../dialogos.js';
 import { revelarEm } from '../revelar.js';
 import {
@@ -28,6 +28,36 @@ import { listaNoLugar, ligarLugarNaTela } from './lugar-na-tela.js';
 
 export const PRESSAO_LONGA_MS = 500;
 export const PRESSAO_MOVIMENTO_MAX_PX = 10;
+export const POR_PAGINA_CONVERSAS = 24;
+
+let carregandoMaisSessoes = false;
+
+export async function carregarMaisSessoes() {
+  if (!logado() || !estado.sessoesCursor || carregandoMaisSessoes) return;
+  const area = estado.areaAtiva;
+  const ger = estado.geracaoArea;
+  const cursor = estado.sessoesCursor;
+  carregandoMaisSessoes = true;
+  emitir('sessoes-lista');
+  try {
+    const { dados } = await api.sessoes(area, null, { limite: 100, cursor });
+    if (estado.geracaoArea !== ger || estado.areaAtiva !== area) return;
+    for (const s of Array.isArray(dados.sessoes) ? dados.sessoes : []) {
+      if (s && typeof s.sessao === 'string') {
+        const atual = estado.sessoes.get(s.sessao);
+        estado.sessoes.set(s.sessao, atual ? { ...atual, ...s } : { ...s });
+      }
+    }
+    estado.sessoesCursor = typeof dados.proximo_cursor === 'string' && dados.proximo_cursor ? dados.proximo_cursor : null;
+  } catch (e) {
+    if (e && e.name !== 'AbortError') avisar(mensagemAmigavel(e), true);
+  } finally {
+    if (estado.geracaoArea === ger && estado.areaAtiva === area) {
+      carregandoMaisSessoes = false;
+      emitir('sessoes-lista');
+    }
+  }
+}
 
 const MOTIVO_ROTULO = {
   subir: 'Esperando ok · Subir',
@@ -953,37 +983,78 @@ function envolverVistaConversas() {
     return c;
   };
 
+  VistaConversas.prototype.irPagina = function irPagina(p) {
+    this.pagina = Math.max(1, Number(p) || 1);
+    this.render();
+    if (this.raiz && typeof this.raiz.scrollIntoView === 'function') {
+      try { this.raiz.scrollIntoView({ block: 'start' }); } catch {}
+    }
+  };
+
   VistaConversas.prototype.render = function renderEnriquecido() {
     instanciasConversas.add(this);
     listaNoLugar(this.lista); // #105383: cartão que fica não sai da página (o foco nele fica)
-    renderOrig.call(this);
-    const todas = ordenarSessoesComLembrete([...estado.sessoes.values()]);
-    const ehAtiva = (s) => ['rodando', 'livre', 'esperando_permissao', 'dormindo'].includes(s.estado) || sessaoEsperandoOk(s);
-    const ehConcluida = (s) => s.estado === 'fechada' && !sessaoEsperandoOk(s);
-    const cAt = this.chips.get('ativas');
-    if (cAt) cAt.cont.textContent = String(todas.filter(ehAtiva).length);
-    const cCo = this.chips.get('concluidas');
-    if (cCo) cCo.cont.textContent = String(todas.filter(ehConcluida).length);
-
-    const predMapa = {
-      ativas: ehAtiva,
+    const chaveFiltro = `${estado.areaAtiva || ''}\0${this.filtro || ''}\0${this.no || ''}\0${this.agente || ''}\0${this.busca || ''}`;
+    if (this._chaveFiltro !== chaveFiltro) {
+      this._chaveFiltro = chaveFiltro;
+      this.pagina = 1;
+    }
+    this._ordenarSessoes = ordenarSessoesComLembrete;
+    this._predicadosConversas = {
+      ativas: (s) => ['rodando', 'livre', 'esperando_permissao', 'dormindo'].includes(s.estado) || sessaoEsperandoOk(s),
       paradas: (s) => sessaoParada(s),
-      concluidas: ehConcluida,
+      concluidas: (s) => s.estado === 'fechada' && !sessaoEsperandoOk(s),
       todas: () => true,
     };
-    const pred = predMapa[this.filtro];
-    if (pred && estado.sessoesSituacao !== 'carregando' && estado.sessoesSituacao !== 'erro' && todas.length) {
-      const vis = todas.filter((s) => pred(s) && (!this.no || s.no === this.no) && (!this.agente || txt(s.agente) === this.agente) && (!this.busca || textoBusca(s).includes(this.busca)));
-      if (!vis.length) {
-        limpar(this.corpo, h('div.vazio', h('h2', 'Nada encontrado'), h('p', 'Nenhuma conversa combina com esses filtros.')));
-        return;
+    let infoPag = null;
+    this._fatiar = (vis) => {
+      const porPag = Math.max(1, Number(this.porPagina) || POR_PAGINA_CONVERSAS);
+      const total = vis.length;
+      const totalPaginas = Math.max(1, Math.ceil(total / porPag));
+      if (!Number.isFinite(this.pagina) || this.pagina < 1) this.pagina = 1;
+      if (this.pagina > totalPaginas) this.pagina = totalPaginas;
+      const ini = (this.pagina - 1) * porPag;
+      const fim = Math.min(ini + porPag, total);
+      infoPag = { total, totalPaginas, ini, fim };
+      return vis.slice(ini, fim);
+    };
+    renderOrig.call(this);
+
+    if (!this._pagEl) {
+      this._pagEl = h('nav.conv-paginacao', { 'aria-label': 'Paginação das conversas', 'data-paginacao': 'conversas', hidden: true });
+    }
+    const temMaisSrv = Boolean(estado.sessoesCursor);
+    const mostrarPag = Boolean(infoPag && (infoPag.totalPaginas > 1 || temMaisSrv));
+    this._pagEl.hidden = !mostrarPag;
+    if (mostrarPag) {
+      const btAnt = botao('Anterior', {
+        classe: 'pequeno fantasma',
+        'data-acao': 'conv-pag-anterior',
+        disabled: this.pagina <= 1 ? true : undefined,
+      }, () => this.irPagina(this.pagina - 1));
+      const btProx = botao('Próxima', {
+        classe: 'pequeno fantasma',
+        'data-acao': 'conv-pag-proxima',
+        disabled: this.pagina >= infoPag.totalPaginas ? true : undefined,
+      }, () => this.irPagina(this.pagina + 1));
+      const aoMais = typeof this.aoCarregarMais === 'function' ? this.aoCarregarMais : carregarMaisSessoes;
+      const btMais = temMaisSrv && this.pagina >= infoPag.totalPaginas
+        ? botao(carregandoMaisSessoes ? 'Carregando…' : 'Carregar mais antigas', {
+          classe: 'pequeno',
+          'data-acao': 'conv-carregar-mais',
+          disabled: carregandoMaisSessoes ? true : undefined,
+        }, () => aoMais())
+        : null;
+      limpar(this._pagEl,
+        h('span.apoio', `Mostrando ${infoPag.ini + 1}–${infoPag.fim} de ${infoPag.total}${temMaisSrv ? '+' : ''} · Página ${this.pagina} de ${infoPag.totalPaginas}`),
+        h('div.acoes', btAnt, btProx, btMais),
+      );
+      if (this.lista.parentNode === this.corpo && this._pagEl.parentNode !== this.corpo) {
+        this.corpo.append(this._pagEl);
       }
-      const ids = new Set(vis.map((s) => s.sessao));
-      const itens = vis.map((s) => this.cartao(s).li);
-      if (this.lista.parentNode !== this.corpo) limpar(this.corpo, this.lista);
-      if (!mesmosFilhos(this.lista, itens)) this.lista.replaceChildren(...itens);
-      for (const [id, c] of this.cartoes) if (!ids.has(id)) c.li.remove();
-      this.marcarAberta();
+    } else if (this._pagEl.parentNode) {
+      this._pagEl.replaceChildren();
+      this._pagEl.remove();
     }
   };
 }
@@ -1318,11 +1389,13 @@ export function ligarCasca() {
   ouvir('estado-limpo', () => {
     fecharDialogoLembrete();
     fusoEmpresaCache = '';
+    carregandoMaisSessoes = false;
     lembretesProcessados.clear();
     instanciasConversa.clear();
   });
   ouvir('area-trocada', () => {
     fecharDialogoLembrete();
+    carregandoMaisSessoes = false;
   });
   // Dispara 1º refresh dos badges e listas já montadas (ex.: se o lazy ligou 1,2 s depois do entrar)
   emitir('sessoes-lista');

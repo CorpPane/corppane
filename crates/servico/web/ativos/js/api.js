@@ -267,7 +267,7 @@ export const api = {
   pareamentos: (sinal) => chamar('/api/v1/nos/pareamentos', { sinal }),
   confirmarPareamento: (id, impressao_digital) => chamar(`/api/v1/nos/pareamentos/${enc(id)}/confirmar`, { metodo: 'POST', corpo: { impressao_digital }, chave: novaChave() }),
   recusarPareamento: (id) => chamar(`/api/v1/nos/pareamentos/${enc(id)}/recusar`, { metodo: 'POST', corpo: {}, chave: novaChave() }),
-  sessoes: (area, sinal) => chamar(`/api/v1/sessoes${qs({ limite: 200, area: area || '' })}`, { sinal }),
+  sessoes: (area, sinal, o = {}) => chamar(`/api/v1/sessoes${qs({ limite: (o && o.limite) || 100, area: area || '', cursor: (o && o.cursor) || '' })}`, { sinal }),
   sessao: (s, sinal) => chamar(`/api/v1/sessoes/${enc(s)}`, { sinal }),
   eventos: (s, desde, limite, sinal) => chamar(`/api/v1/sessoes/${enc(s)}/eventos?desde_evento=${desde}&limite=${limite}`, { sinal }),
   saidaDe: (s, chamada, sinal) => chamar(`/api/v1/sessoes/${enc(s)}/eventos?desde_evento=0&limite=1&saida_de=${enc(chamada)}`, { sinal }),
