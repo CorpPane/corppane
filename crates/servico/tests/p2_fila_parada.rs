@@ -15,7 +15,9 @@
 //! 4. lembrete a sessão antiga em `erro` fica guardado uma vez e nada abre;
 //! 5. pedido da Caixa: sessão em `erro` só recebe se a fila parou pela queda; o que fica
 //!    guardado não põe a conversa em `trabalhando`;
-//! 6. quem manda de outra conversa lê "guardada: fila parada", não "entregue".
+//! 6. quem manda de outra conversa lê "guardada: fila parada", não "entregue";
+//! 7. a resposta de dúvida só é descartada (`sessao_encerrada`) com a sessão `fechada`: a da
+//!    conversa que caiu reabre o agente, e a de fila parada de propósito fica guardada.
 //!
 //! Os testes rodam no runtime de vários fios, como o serviço no ar. `Banco::gravar` é síncrono:
 //! num runtime de fio único ele segura o fio do teste enquanto espera a trava de escrita, a
@@ -1215,6 +1217,147 @@ async fn p2_resposta_que_reabre_nao_sai_com_retomada_do_mesmo_item() {
     let rel = passo(&p, t1 + 3 * MIN).await;
     assert_eq!(rel.retomada_disparadas, 0);
     assert_eq!(no.enviados().len(), antes + 1);
+}
+
+/// `(estado, motivo, resultado)` da dúvida.
+async fn duvida_com_motivo(p: &Pilha, id: i64) -> (String, String, String) {
+    sqlx::query_as("SELECT estado, motivo, resultado FROM duvidas WHERE id = ?1")
+        .bind(id)
+        .fetch_one(p.pool())
+        .await
+        .unwrap()
+}
+
+/// O descarte da resposta sem destino (`duvida_entrega_recusada`, que acabou com o reenvio a
+/// cada 2 min) vale para a sessão que acabou de vez, e só para ela. Sessão `fechada`: a dúvida
+/// vai a `descartada` com o motivo `sessao_encerrada`, nada chega ao nó e nenhum passo tenta de
+/// novo. Sessão em `erro` não é fim: com a fila parada pela queda, a resposta reabre o agente e
+/// a dúvida vai a `entregue`; com a fila parada de propósito (aqui, a sessão gravada antes de
+/// existir o motivo da parada), fica `guardada` uma vez. Nas duas a resposta não se perde.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p2_resposta_so_e_descartada_com_a_sessao_fechada_nunca_com_a_que_caiu() {
+    // A cópia da sessão (estado, fila parada, motivo), o que o nó faz e o fim da dúvida.
+    let casos = [
+        ("erro", true, Some("queda"), Fila::Reabre, "entregue"),
+        ("erro", true, None, Fila::Parada, "guardada"),
+        ("fechada", false, None, Fila::Anda, "descartada"),
+    ];
+    for (estado_copia, parada, parada_por, fila_no, fim) in casos {
+        let caso = format!("cópia em {estado_copia}, parada_por {parada_por:?}");
+        let p = subir().await;
+        let no = ligar_no(&p).await;
+        let t0 = servico::nucleo::agora_ms();
+        let (conv, sessao, _) = conversa_pela_caixa(&p, "Conversa que vai perguntar", t0).await;
+        let duv = perguntar(&p, conv, "Pode seguir?", t0 + 1_000).await;
+        por_copia(&p, &sessao, estado_copia, parada, parada_por);
+        if parada_por == Some("queda") {
+            conversa_caiu(&p, conv, t0 - 5 * MIN).await;
+        }
+        no.fila(fila_no);
+        let antes = no.enviados().len();
+        responder(&p, duv, "Sim, pode seguir").await;
+        let t1 = servico::nucleo::agora_ms();
+
+        let rel = passo(&p, t1 + 1_000).await;
+        let (estado, motivo, resultado) = duvida_com_motivo(&p, duv).await;
+        assert_eq!(estado, fim, "{caso}: erros={:?}", rel.erros);
+        let recusas = trilha(&p, "duvida-nao-entregue", &duv.to_string()).await;
+        let enviados = no.enviados();
+        if fim == "descartada" {
+            assert_eq!(motivo, "sessao_encerrada", "{caso}");
+            assert_eq!(
+                resultado, "A sessão da conversa está fechada ou em erro.",
+                "{caso}"
+            );
+            assert_eq!(enviados.len(), antes, "{caso}: {enviados:?}");
+            assert_eq!(recusas.len(), 1, "{caso}: {recusas:?}");
+            assert!(
+                recusas[0].starts_with(&format!("conversa {conv}: ")),
+                "{caso}: {recusas:?}"
+            );
+            assert_eq!(
+                (rel.caixa_duvidas_entregues, rel.caixa_duvidas_guardadas),
+                (0, 0),
+                "{caso}"
+            );
+            assert!(
+                rel.erros
+                    .iter()
+                    .any(|e| e.contains("encerrada sem entrega")),
+                "{caso}: {:?}",
+                rel.erros
+            );
+        } else {
+            assert_eq!(motivo, "", "{caso}: a resposta foi descartada");
+            assert_eq!(recusas, Vec::<String>::new(), "{caso}");
+            assert_eq!(enviados.len(), antes + 1, "{caso}: {enviados:?}");
+            assert!(
+                enviados[antes].contains("Sim, pode seguir"),
+                "{caso}: {enviados:?}"
+            );
+            if fim == "entregue" {
+                assert_eq!(
+                    rel.caixa_duvidas_entregues, 1,
+                    "{caso}: erros={:?}",
+                    rel.erros
+                );
+                assert_eq!(
+                    conversa(&p, conv).await,
+                    ("trabalhando".to_owned(), 1),
+                    "{caso}"
+                );
+                assert_eq!(copia(&p, &sessao)["estado"], "livre", "{caso}");
+            } else {
+                assert_eq!(
+                    rel.caixa_duvidas_guardadas, 1,
+                    "{caso}: erros={:?}",
+                    rel.erros
+                );
+                assert!(
+                    resultado.starts_with(AVISO_FILA_PARADA),
+                    "{caso}: {resultado}"
+                );
+                assert_eq!(
+                    conversa(&p, conv).await,
+                    ("esperando".to_owned(), 0),
+                    "{caso}"
+                );
+                assert_eq!(copia(&p, &sessao)["estado"], "erro", "{caso}");
+            }
+        }
+
+        // Nenhum dos três fins se repete: passada a reserva de 2 min, os passos seguintes não
+        // mandam nada ao nó, não mudam a dúvida e não anotam outra recusa.
+        let depois = if fim == "entregue" {
+            vec![3 * MIN]
+        } else {
+            vec![3 * MIN, 6 * MIN]
+        };
+        for dt in depois {
+            let rel = passo(&p, t1 + dt).await;
+            assert!(
+                !rel.erros.iter().any(|e| e.contains("dúvida")),
+                "{caso} +{dt}: {:?}",
+                rel.erros
+            );
+            if fim != "descartada" {
+                assert_eq!(rel.retomada_disparadas, 0, "{caso} +{dt}");
+            }
+        }
+        assert_eq!(
+            no.enviados().len(),
+            enviados.len(),
+            "{caso}: algo foi mandado de novo"
+        );
+        assert_eq!(duvida_com_motivo(&p, duv).await.0, fim, "{caso}");
+        assert_eq!(
+            trilha(&p, "duvida-nao-entregue", &duv.to_string())
+                .await
+                .len(),
+            recusas.len(),
+            "{caso}"
+        );
+    }
 }
 
 /// Queda, retomada, nova queda: a retomada automática reabre a conversa que caiu (a fila parada
