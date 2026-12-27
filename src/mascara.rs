@@ -16,11 +16,24 @@ use std::sync::RwLock;
 use regex::{Captures, Regex};
 use serde_json::Value;
 
+use crate::armazenamento::agora_ms;
+
 pub const MARCA_CREDENCIAL: &str = "[mascarado:credencial]";
 pub const MARCA_FORMA: &str = "[mascarado:forma_de_segredo]";
 
 /// Tamanho mínimo de um valor exato a mascarar (evita mascarar palavras).
 const MINIMO_VALOR: usize = 8;
+
+/// Quanto uma credencial com validade segue mascarada depois de vencer: cobre relógio fora de hora
+/// e texto que chega atrasado.
+const FOLGA_VENCIDA_MS: u64 = 10 * 60 * 1000;
+
+/// Um valor exato a mascarar.
+struct Valor {
+    texto: String,
+    /// Hora em que sai da lista; `None` fica até o motor sair.
+    ate_ms: Option<u64>,
+}
 
 struct Forma {
     re: Regex,
@@ -31,7 +44,7 @@ struct Forma {
 }
 
 pub struct Mascara {
-    valores: RwLock<Vec<String>>,
+    valores: RwLock<Vec<Valor>>,
     formas: Vec<Forma>,
 }
 
@@ -111,15 +124,35 @@ impl Mascara {
 
     /// Passa a mascarar o valor exato de uma credencial que o motor entregou.
     pub fn registrar(&self, valor: &str) {
+        self.guardar(valor, None, agora_ms());
+    }
+
+    /// Como [`Mascara::registrar`], para credencial com validade: vencida, ela não abre mais nada e
+    /// sai da lista. Cada texto é procurado uma vez por valor guardado, e a credencial de
+    /// ferramentas troca a cada poucos minutos em cada sessão (M-80): sem sair, a lista crescia
+    /// com o tempo de vida do motor e encarecia todo evento.
+    pub fn registrar_ate(&self, valor: &str, expira_ms: u64) {
+        let ate_ms = expira_ms.saturating_add(FOLGA_VENCIDA_MS);
+        self.guardar(valor, Some(ate_ms), agora_ms());
+    }
+
+    fn guardar(&self, valor: &str, ate_ms: Option<u64>, agora: u64) {
         if valor.len() < MINIMO_VALOR {
             return;
         }
         let mut v = self.valores.write().expect("trava da máscara");
-        if !v.iter().any(|x| x == valor) {
-            v.push(valor.to_owned());
-            // Mais longos primeiro: um valor que contém outro é trocado inteiro.
-            v.sort_by_key(|b| std::cmp::Reverse(b.len()));
+        v.retain(|x| x.ate_ms.is_none_or(|t| t > agora));
+        if let Some(x) = v.iter_mut().find(|x| x.texto == valor) {
+            // Fica o prazo mais longo; sem prazo ganha.
+            x.ate_ms = x.ate_ms.zip(ate_ms).map(|(a, b)| a.max(b));
+            return;
         }
+        v.push(Valor {
+            texto: valor.to_owned(),
+            ate_ms,
+        });
+        // Mais longos primeiro: um valor que contém outro é trocado inteiro.
+        v.sort_by_key(|x| std::cmp::Reverse(x.texto.len()));
     }
 
     /// Mascara um texto. Devolve `None` se nada mudou.
@@ -129,8 +162,8 @@ impl Mascara {
             let valores = self.valores.read().expect("trava da máscara");
             for v in valores.iter() {
                 let base = atual.as_deref().unwrap_or(s);
-                if base.contains(v.as_str()) {
-                    atual = Some(base.replace(v.as_str(), MARCA_CREDENCIAL));
+                if base.contains(v.texto.as_str()) {
+                    atual = Some(base.replace(v.texto.as_str(), MARCA_CREDENCIAL));
                 }
             }
         }
@@ -339,6 +372,41 @@ mod testes {
         // Valor curto não é registrado.
         m.registrar("abc");
         assert_eq!(m.texto("abc"), None);
+    }
+
+    /// Credencial vencida sai da lista na próxima que entra; a sem prazo e a que ainda vale ficam.
+    #[test]
+    fn credencial_vencida_sai_da_lista() {
+        let m = Mascara::nova();
+        let mascara = |t: &str| m.texto(t).as_deref() == Some(MARCA_CREDENCIAL);
+        m.guardar("chave-do-perfil", None, 0);
+        m.guardar("credencial-velha", Some(1_000), 0);
+        m.guardar("credencial-atual", Some(5_000), 0);
+        assert!(mascara("credencial-velha"));
+        m.guardar("credencial-outra", Some(9_000), 1_000);
+        assert!(!mascara("credencial-velha"));
+        assert!(mascara("chave-do-perfil") && mascara("credencial-atual"));
+        // Registrada de novo: vale o prazo mais longo, e sem prazo fica de vez.
+        m.guardar("credencial-atual", Some(2_000), 1_500);
+        m.guardar("credencial-extra", Some(9_000), 4_000);
+        assert!(mascara("credencial-atual"));
+        m.guardar("credencial-atual", None, 4_000);
+        m.guardar("credencial-final", Some(99_000), 50_000);
+        assert!(mascara("credencial-atual") && !mascara("credencial-extra"));
+        // Um dia de trocas numa sessão: a lista não cresce com o tempo.
+        for i in 0..288u64 {
+            let agora = 100_000 + i * 300_000;
+            m.guardar(
+                &format!("mcf_credencial-{i}"),
+                Some(agora + 1_200_000),
+                agora,
+            );
+        }
+        assert!(m.valores.read().unwrap().len() <= 6);
+        // Recém-vencida segue mascarada pela folga.
+        m.registrar_ate("credencial-recem-vencida", agora_ms() - 1_000);
+        m.registrar("outra-chave-de-perfil");
+        assert!(mascara("credencial-recem-vencida"));
     }
 
     #[test]

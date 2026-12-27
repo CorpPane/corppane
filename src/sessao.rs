@@ -3208,7 +3208,6 @@ async fn credenciais_e_pontes(m: &Arc<Motor>, d: &DadosSessao) -> Result<(), Err
                 "Credencial de servidor de ferramentas mal formada.",
             ));
         };
-        m.mascara.registrar(valor);
         let expira_ms = r["expira_em"]
             .as_str()
             .and_then(|t| {
@@ -3216,6 +3215,7 @@ async fn credenciais_e_pontes(m: &Arc<Motor>, d: &DadosSessao) -> Result<(), Err
             })
             .map(|t| (t.unix_timestamp_nanos() / 1_000_000) as u64)
             .unwrap_or(agora_ms() + 600_000);
+        m.mascara.registrar_ate(valor, expira_ms);
         m.credenciais.lock().expect("cred").insert(
             (d.sessao.clone(), s.nome.clone()),
             CredFerramentas {

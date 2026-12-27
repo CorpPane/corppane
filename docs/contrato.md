@@ -705,7 +705,7 @@ Todos ficam na configuração local do motor (`src/padroes.rs`). O servidor não
 ## 10. Máscara de segredos e sinais de texto (M-38, M-73)
 
 - **Máscara (M-38):** antes de gravar ou mandar, o motor troca por `[mascarado:<tipo>]`:
- 1. os valores exatos das credenciais que ele mesmo entregou a algum processo: chave de API do perfil e credencial de servidor de ferramentas (`<tipo>` = `credencial`);
+ 1. os valores exatos das credenciais que ele mesmo entregou a algum processo: chave de API do perfil e credencial de servidor de ferramentas (`<tipo>` = `credencial`). A de servidor de ferramentas sai da lista 10 minutos depois de vencer: ninguém mais a aceita, e cada valor guardado custa uma busca em todo texto;
  2. o que tem forma de segredo: chaves de API com prefixo conhecido, `Bearer …`, tokens JWT, senha em URL (`usuario:senha@`), chaves privadas PEM (`<tipo>` = `forma_de_segredo`).
 
  O evento que teve máscara leva `mascarado: true`. O `resumo` (seção 6) é calculado antes da máscara.
