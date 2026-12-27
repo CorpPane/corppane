@@ -293,6 +293,7 @@ export class VistaAgenda {
     this.rascunhos = new Map();
     this.enviando = new Set();
     this.tmrEvento = null;
+    this.gruposEvento = new Set();
     this.corpo = h('div.lista');
     this.abas = new Map();
 
@@ -327,6 +328,12 @@ export class VistaAgenda {
 
     // SSE agenda.evento / agenda.execucao (main.js) → recarga com espera curta, sem perder o que se digita.
     ouvir('agenda-evento', () => this._aoEventoAgenda());
+    // O executor de tarefas terminou (orq.atualizado · tarefas.executadas): relê a fila desta área,
+    // e a mudança pedida sai de "esperando o executor" sem a pessoa apertar Atualizar.
+    ouvir('n4t-evento', (ev) => {
+      const d = ev && ev.nome === 'orq.atualizado' && ev.dados;
+      if (d && d.tipo === 'tarefas.executadas' && (!d.area || d.area === estado.areaAtiva)) this._aoEventoAgenda(['tarefas']);
+    });
     // PS-C2: troca de área zera tudo; só busca de novo se a Agenda estiver na tela.
     ouvir('area-trocada', () => {
       this._conferirGeracao();
@@ -372,6 +379,7 @@ export class VistaAgenda {
     this.enviando.clear();
     clearTimeout(this.tmrEvento);
     this.tmrEvento = null;
+    this.gruposEvento.clear();
   }
 
   _marca() {
@@ -388,13 +396,16 @@ export class VistaAgenda {
     return typeof r.getClientRects !== 'function' || r.getClientRects().length > 0;
   }
 
-  _aoEventoAgenda() {
+  /** Evento do servidor: os grupos ficam velhos e o que está na tela relê, com espera curta (junta rajadas). */
+  _aoEventoAgenda(grupos = Object.keys(SUBS_DO_GRUPO)) {
     if (!Object.keys(this.situacao).length) return;
+    for (const g of grupos) this.gruposEvento.add(g);
     clearTimeout(this.tmrEvento);
     this.tmrEvento = setTimeout(() => {
       this.tmrEvento = null;
-      for (const g of Object.keys(SUBS_DO_GRUPO)) this.velhos.add(g);
-      if (this._visivel()) this.carregarSubvista(this.subvista, true, { silencioso: true });
+      for (const g of this.gruposEvento) this.velhos.add(g);
+      this.gruposEvento.clear();
+      if (this._visivel() && this.velhos.has(GRUPO[this.subvista])) this.carregarSubvista(this.subvista, true, { silencioso: true });
     }, ESPERA_EVENTO_MS);
   }
 
@@ -731,10 +742,13 @@ export class VistaAgenda {
     // W-48: o formulário de título segue o primeiro form/input; a barra N3-B vem depois.
     garantirCss('agenda');
     const lista = this.estadoLista(this.situacao.tarefas, 'Fila de tarefas (/api/orq/tarefas)', () => {
+      // A lista já traz o bloco "Mudanças pedidas na fila"; sem tarefa nenhuma e no quadro ele vem na
+      // frente (a primeira tarefa da área, ainda esperando o executor, tem de aparecer).
+      const comMudancas = (no) => { const m = N3.blocoMudancas(this); return m ? h('div.lista', m, no) : no; };
       if (!itens.length && !concluidas.length) {
-        return estadoVazio('tar-vazio', 'Nenhuma tarefa aberta', 'Crie uma tarefa acima ou acompanhe o que os funcionários abrirem.');
+        return comMudancas(estadoVazio('tar-vazio', 'Nenhuma tarefa aberta', 'Crie uma tarefa acima ou acompanhe o que os funcionários abrirem.'));
       }
-      return N3.ui(this).modo === 'kanban' ? N3.kanban(this, itens, concluidas) : N3.listaTarefas(this, itens, concluidas);
+      return N3.ui(this).modo === 'kanban' ? comMudancas(N3.kanban(this, itens, concluidas)) : N3.listaTarefas(this, itens, concluidas);
     });
     const ok = this.situacao.tarefas === 'ok' || this.situacao.tarefas === 'atualizando';
     return h('div.lista', ok ? N3.precisaDeTi(this, itens) : null, barraGasto, form, ok ? N3.barraTarefas(this, [...itens, ...concluidas]) : null, lista);

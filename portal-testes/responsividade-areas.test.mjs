@@ -348,9 +348,6 @@ function criarServidorAuditoria() {
     if (m === 'GET' && c === '/api/v1/agenda') {
       return responderJson(res, 200, { ok: true, tarefas: orqTrabalho?.tarefas || [], agendados: orqTrabalho?.agendados || [], rotinas: orqTrabalho?.rotinas || [] });
     }
-    if (m === 'GET' && c === '/api/v1/agenda/fila-mudancas') {
-      return responderJson(res, 200, { ok: true, itens: [] });
-    }
     if (m === 'GET' && c === '/api/v1/conversas') {
       return responderJson(res, 200, { ok: true, sessoes: [...sim.mundo.sessoes.values()] });
     }
