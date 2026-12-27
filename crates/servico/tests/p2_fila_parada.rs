@@ -5,7 +5,10 @@
 //! `p2_fila_parada_e2e.rs`); o que se prova é o que o serviço faz com a resposta:
 //!
 //! 1. resposta de dúvida a fila parada fica `guardada` uma vez, não marca `rodando`, não é
-//!    reenviada, e passa a `entregue` quando a fila é solta;
+//!    reenviada, e passa a `entregue` quando a fila é solta; se a fila for solta por um
+//!    caminho que não avisa (a volta do limite), o passo fecha a dúvida, e só a dúvida, quando
+//!    a cópia da sessão que guarda a resposta diz que a fila anda e a dúvida já está guardada
+//!    há 2 min;
 //! 2. resposta que reabre a conversa marca `rodando` na hora, e a retomada automática não
 //!    manda de novo o pedido original no mesmo passo;
 //! 3. queda, retomada, nova queda: a retomada para na segunda;
@@ -25,7 +28,7 @@ use std::time::Duration;
 
 use nucleo_equipe::empresa::ENTREGUE_FILA_PARADA;
 use nucleo_equipe::trocas::{DespachanteConversas, PedidoAbrirConversa, PedidoEnviarConversa};
-use nucleo_regras::regras::AVISO_FILA_PARADA;
+use nucleo_regras::regras::{AVISO_FILA_PARADA, IDADE_MINIMA_GUARDADA_MS};
 use serde_json::{Value, json};
 use servico::api::EnviadorAgendadoSrv;
 use servico::banco::{NOS, SESSOES};
@@ -599,6 +602,16 @@ async fn conversa_parou(p: &Pilha, conv: i64, espera: &str) {
     .unwrap();
 }
 
+/// A conversa passa a outra sessão (a troca no limite): a fila da antiga fica para trás.
+async fn trocar_de_sessao(p: &Pilha, conv: i64, para: &str) {
+    sqlx::query("UPDATE conversas SET sessao = ?1 WHERE id = ?2")
+        .bind(para)
+        .bind(conv)
+        .execute(p.pool())
+        .await
+        .unwrap();
+}
+
 /// As retomadas automáticas gravadas para o item: `(estado, tentativas)`.
 async fn retomada_do_item(p: &Pilha, item: i64) -> Option<(String, i64)> {
     sqlx::query_as("SELECT estado, tentativas FROM retomadas WHERE item_id = ?1")
@@ -763,7 +776,10 @@ async fn p2_resposta_a_fila_parada_fica_guardada_uma_vez_e_segue_ao_soltar() {
         assert_eq!(entregue_em, None, "{caso}: guardada não é entregue");
         assert_eq!(
             resultado,
-            format!("{AVISO_FILA_PARADA} · item i-{}", antes + 1),
+            format!(
+                "{AVISO_FILA_PARADA} · item i-{} · sessão {sessao}",
+                antes + 1
+            ),
             "{caso}"
         );
         assert_eq!(
@@ -839,8 +855,14 @@ async fn p2_promover_so_passa_a_entregue_a_duvida_que_seguiu() {
     let t1 = servico::nucleo::agora_ms();
     let rel = passo(&p, t1 + 1_000).await;
     assert_eq!(rel.caixa_duvidas_guardadas, 3, "erros={:?}", rel.erros);
-    // O item da fila que guarda cada resposta fica no fim do `resultado` da dúvida.
-    let item_de = |resultado: String| resultado.rsplit(' ').next().unwrap_or_default().to_owned();
+    // O item da fila que guarda cada resposta fica no `resultado` da dúvida, antes da sessão.
+    let item_de = |resultado: String| {
+        resultado
+            .split(" · ")
+            .find_map(|parte| parte.strip_prefix("item "))
+            .unwrap_or_default()
+            .to_owned()
+    };
     let i2 = item_de(duvida(&p, d2).await.2);
     let i3 = item_de(duvida(&p, d3).await.2);
     assert!(
@@ -876,6 +898,270 @@ async fn p2_promover_so_passa_a_entregue_a_duvida_que_seguiu() {
         assert!(entregue_em.is_some(), "dúvida {d}");
     }
     assert_eq!(conversa(&p, conv).await, ("trabalhando".to_owned(), 1));
+}
+
+/// Uma conversa com a resposta de uma dúvida guardada na fila parada do nó:
+/// `(conversa, sessão, dúvida, hora do passo que a guardou)`. `copia_parada` diz o que a cópia
+/// da sessão neste servidor mostra nessa hora (`false` é a cópia atrasada: a pessoa acabou de
+/// parar e o `fila.mudou` ainda não chegou).
+async fn conversa_com_guardada(p: &Pilha, no: &No, copia_parada: bool) -> (i64, String, i64, i64) {
+    let t0 = servico::nucleo::agora_ms();
+    let (conv, sessao, _) = conversa_pela_caixa(p, "Conversa que vai perguntar", t0).await;
+    let duv = perguntar(p, conv, "Pode publicar?", t0 + 1_000).await;
+    por_copia(
+        p,
+        &sessao,
+        "livre",
+        copia_parada,
+        copia_parada.then_some("pessoa"),
+    );
+    no.fila(Fila::Parada);
+    responder(p, duv, "Sim, pode publicar").await;
+    let t_guardada = servico::nucleo::agora_ms() + 1_000;
+    let rel = passo(p, t_guardada).await;
+    assert_eq!(rel.caixa_duvidas_guardadas, 1, "erros={:?}", rel.erros);
+    assert_eq!(
+        rel.caixa_duvidas_reconciliadas, 0,
+        "o passo que guarda a resposta não a dá por entregue"
+    );
+    assert_eq!(duvida(p, duv).await.0, "guardada");
+    (conv, sessao, duv, t_guardada)
+}
+
+/// A fila que guardava a resposta foi solta por um caminho que não passa pelo `fila.soltar` da
+/// API (a volta do limite manda o comando direto ao nó): o serviço só fica sabendo pelo
+/// `fila.mudou`, na cópia da sessão. O passo fecha cada dúvida em `entregue` quando ela já está
+/// `guardada` há `IDADE_MINIMA_GUARDADA_MS`: a mais nova, ainda sem a idade, não segura a mais
+/// antiga da mesma fila. Só a dúvida muda: a conversa não vira `trabalhando` nem `rodando` (o
+/// turno dessa resposta pode já ter acabado), nada é mandado de novo ao nó e a retomada
+/// automática não dispara.
+#[tokio::test]
+async fn p2_guardada_com_a_fila_solta_por_outro_caminho_fecha_so_a_duvida() {
+    let p = subir().await;
+    let no = ligar_no(&p).await;
+    let (conv, sessao, duv, t_guardada) = conversa_com_guardada(&p, &no, true).await;
+    // Outra resposta guardada na mesma fila, meio minuto depois.
+    let duv2 = perguntar(&p, conv, "E avisar o time?", t_guardada + 20_000).await;
+    responder(&p, duv2, "Sim, avisa o time").await;
+    let t_guardada2 = t_guardada + 30_000;
+    let rel = passo(&p, t_guardada2).await;
+    assert_eq!(rel.caixa_duvidas_guardadas, 1, "erros={:?}", rel.erros);
+    assert_eq!(rel.caixa_duvidas_reconciliadas, 0);
+    let enviados = no.enviados().len();
+
+    // A volta do limite solta a fila no nó, e o `fila.mudou` chega à cópia.
+    no.fila(Fila::Anda);
+    por_copia(&p, &sessao, "livre", false, None);
+
+    // Antes da idade mínima, nada muda.
+    let rel = passo(&p, t_guardada + IDADE_MINIMA_GUARDADA_MS - 1).await;
+    assert_eq!(rel.caixa_duvidas_reconciliadas, 0, "erros={:?}", rel.erros);
+    assert_eq!(duvida(&p, duv).await.0, "guardada");
+    let conversa_antes = conversa(&p, conv).await;
+    assert_eq!(conversa_antes, ("esperando".to_owned(), 0));
+
+    // Na idade mínima, a dúvida fecha. A outra, guardada depois, ainda não.
+    let na_hora = t_guardada + IDADE_MINIMA_GUARDADA_MS;
+    let rel = passo(&p, na_hora).await;
+    assert_eq!(rel.caixa_duvidas_reconciliadas, 1, "erros={:?}", rel.erros);
+    assert_eq!(rel.caixa_duvidas_entregues, 0);
+    assert_eq!(rel.caixa_duvidas_guardadas, 0);
+    assert_eq!(rel.retomada_disparadas, 0);
+    assert_eq!(
+        duvida(&p, duv).await,
+        ("entregue".to_owned(), Some(na_hora), String::new())
+    );
+    assert_eq!(duvida(&p, duv2).await.0, "guardada");
+    let anotado = trilha(&p, "duvida-entregue", &duv.to_string()).await;
+    assert_eq!(anotado.len(), 1, "{anotado:?}");
+    assert!(anotado[0].contains("outro caminho"), "{anotado:?}");
+
+    // Só a dúvida muda: a conversa fica como estava, e nada foi mandado ao nó.
+    assert_eq!(
+        conversa(&p, conv).await,
+        conversa_antes,
+        "a reconciliação mexeu na conversa"
+    );
+    assert_eq!(
+        no.enviados().len(),
+        enviados,
+        "a resposta foi mandada de novo"
+    );
+    assert!(
+        no.comandos("fila.soltar").is_empty(),
+        "o passo não solta fila"
+    );
+
+    // A segunda fecha quando chega à idade dela.
+    let na_hora2 = t_guardada2 + IDADE_MINIMA_GUARDADA_MS;
+    let rel = passo(&p, na_hora2).await;
+    assert_eq!(rel.caixa_duvidas_reconciliadas, 1, "erros={:?}", rel.erros);
+    assert_eq!(
+        duvida(&p, duv2).await,
+        ("entregue".to_owned(), Some(na_hora2), String::new())
+    );
+
+    // Os passos seguintes não fecham de novo nem acordam a conversa.
+    let rel = passo(&p, na_hora2 + MIN).await;
+    assert_eq!(rel.caixa_duvidas_reconciliadas, 0, "erros={:?}", rel.erros);
+    assert_eq!(rel.retomada_disparadas, 0);
+    assert_eq!(duvida(&p, duv).await.1, Some(na_hora));
+    assert_eq!(conversa(&p, conv).await, conversa_antes);
+    assert_eq!(no.enviados().len(), enviados);
+    assert_eq!(
+        trilha(&p, "duvida-entregue", &duv.to_string()).await.len(),
+        1
+    );
+}
+
+/// O passo não fechou a dúvida: nada reconciliado, nenhum aviso sobre dúvida, e ela segue
+/// `guardada`, sem `entregue_em`.
+async fn segue_guardada(p: &Pilha, duv: i64, rel: &RelatorioPasso, caso: &str) {
+    assert_eq!(
+        rel.caixa_duvidas_reconciliadas, 0,
+        "{caso}: erros={:?}",
+        rel.erros
+    );
+    assert!(
+        !rel.erros.iter().any(|e| e.contains("dúvida")),
+        "{caso}: {:?}",
+        rel.erros
+    );
+    let (estado, entregue_em, _) = duvida(p, duv).await;
+    assert_eq!(estado, "guardada", "{caso}");
+    assert_eq!(entregue_em, None, "{caso}");
+}
+
+/// Só a fila solta prova a entrega. O item ter saído de uma fila que segue parada não prova
+/// nada, por mais tempo que passe: o `fila.tirar` também tira, e a dúvida diria `entregue` de
+/// uma resposta que a pessoa removeu. Quando a fila é solta, a dúvida fecha.
+#[tokio::test]
+async fn p2_guardada_nao_fecha_com_o_item_fora_de_uma_fila_que_segue_parada() {
+    let p = subir().await;
+    let no = ligar_no(&p).await;
+    let (_, sessao, duv, t_guardada) = conversa_com_guardada(&p, &no, true).await;
+
+    // A cópia não lista o item, e a fila segue parada.
+    assert_eq!(
+        copia(&p, &sessao)["fila"],
+        json!({"parada": true, "itens": [], "parada_por": "pessoa"})
+    );
+    for dt in [3 * MIN, 10 * MIN] {
+        let rel = passo(&p, t_guardada + dt).await;
+        segue_guardada(&p, duv, &rel, "item fora da fila parada").await;
+    }
+
+    // A fila é solta por fora: agora fecha.
+    por_copia(&p, &sessao, "livre", false, None);
+    let rel = passo(&p, t_guardada + 11 * MIN).await;
+    assert_eq!(rel.caixa_duvidas_reconciliadas, 1, "erros={:?}", rel.erros);
+    assert_eq!(
+        duvida(&p, duv).await,
+        (
+            "entregue".to_owned(),
+            Some(t_guardada + 11 * MIN),
+            String::new()
+        )
+    );
+}
+
+/// Fila de sessão fechada não anda, e cópia sem o estado da fila não diz se ela anda: nenhuma
+/// das duas prova que a resposta guardada seguiu.
+#[tokio::test]
+async fn p2_guardada_nao_fecha_com_sessao_fechada_nem_sem_o_estado_da_fila() {
+    let p = subir().await;
+    let no = ligar_no(&p).await;
+    let (_, sessao, duv, t_guardada) = conversa_com_guardada(&p, &no, true).await;
+
+    // Sessão fechada, com a fila sem a marca de parada.
+    for estado in ["fechada", "encerrada"] {
+        por_copia(&p, &sessao, estado, false, None);
+        let rel = passo(&p, t_guardada + 3 * MIN).await;
+        segue_guardada(&p, duv, &rel, estado).await;
+    }
+
+    // Cópia sem o estado da fila, como nasce (o `fila.mudou` nunca chegou).
+    let mut sem_fila = copia(&p, &sessao);
+    sem_fila["estado"] = json!("livre");
+    sem_fila["fila"] = Value::Null;
+    p.srv.banco.gravar(SESSOES, &sessao, &sem_fila).unwrap();
+    let rel = passo(&p, t_guardada + 4 * MIN).await;
+    segue_guardada(&p, duv, &rel, "cópia sem a fila").await;
+}
+
+/// Só a fila da sessão que guarda a resposta prova a entrega. A conversa passou a outra sessão
+/// (a troca no limite) e a resposta ficou na fila da antiga: a fila andando na sessão nova não
+/// fecha a dúvida. De volta à sessão que guarda a resposta, com a fila dela solta, fecha.
+#[tokio::test]
+async fn p2_guardada_nao_fecha_com_a_fila_solta_de_outra_sessao() {
+    let p = subir().await;
+    let no = ligar_no(&p).await;
+    let (conv, sessao, duv, t_guardada) = conversa_com_guardada(&p, &no, true).await;
+
+    let mut nova = copia(&p, &sessao);
+    nova["sessao"] = json!("s-p2-nova");
+    nova["fila"] = json!({"parada": false, "itens": []});
+    p.srv.banco.gravar(SESSOES, "s-p2-nova", &nova).unwrap();
+    trocar_de_sessao(&p, conv, "s-p2-nova").await;
+    for dt in [3 * MIN, 10 * MIN] {
+        let rel = passo(&p, t_guardada + dt).await;
+        segue_guardada(&p, duv, &rel, "fila solta de outra sessão").await;
+    }
+
+    trocar_de_sessao(&p, conv, &sessao).await;
+    por_copia(&p, &sessao, "livre", false, None);
+    let rel = passo(&p, t_guardada + 11 * MIN).await;
+    assert_eq!(rel.caixa_duvidas_reconciliadas, 1, "erros={:?}", rel.erros);
+    assert_eq!(
+        duvida(&p, duv).await,
+        (
+            "entregue".to_owned(),
+            Some(t_guardada + 11 * MIN),
+            String::new()
+        )
+    );
+}
+
+/// Cópia atrasada não engana. A pessoa acabou de parar a conversa: o nó já guarda o que chega
+/// e a cópia da sessão neste servidor ainda diz que a fila anda. A resposta que acabou de
+/// ficar presa não sai como entregue, nem no passo que a guarda nem antes da idade mínima; e
+/// quando a cópia alcança o nó, a dúvida segue `guardada` até alguém soltar a fila.
+#[tokio::test]
+async fn p2_copia_atrasada_nao_da_por_entregue_a_resposta_que_acabou_de_ficar_presa() {
+    let p = subir().await;
+    let no = ligar_no(&p).await;
+    // `conversa_com_guardada` já confere o passo que guarda: nada reconciliado nele.
+    let (conv, sessao, duv, t_guardada) = conversa_com_guardada(&p, &no, false).await;
+    let enviados = no.enviados().len();
+    assert_eq!(copia(&p, &sessao)["fila"]["parada"], false);
+
+    for dt in [15_000, MIN, IDADE_MINIMA_GUARDADA_MS - 1] {
+        let rel = passo(&p, t_guardada + dt).await;
+        assert_eq!(
+            rel.caixa_duvidas_reconciliadas, 0,
+            "+{dt}: erros={:?}",
+            rel.erros
+        );
+        assert_eq!(duvida(&p, duv).await.0, "guardada", "+{dt}");
+    }
+
+    // O `fila.mudou` do Parar chega: a cópia passa a dizer o que o nó já dizia.
+    por_copia(&p, &sessao, "livre", true, Some("pessoa"));
+    for dt in [3 * MIN, 10 * MIN] {
+        let rel = passo(&p, t_guardada + dt).await;
+        assert_eq!(
+            rel.caixa_duvidas_reconciliadas, 0,
+            "+{dt}: erros={:?}",
+            rel.erros
+        );
+        assert_eq!(rel.retomada_disparadas, 0, "+{dt}");
+    }
+    let (estado, entregue_em, resultado) = duvida(&p, duv).await;
+    assert_eq!(estado, "guardada");
+    assert_eq!(entregue_em, None);
+    assert!(resultado.starts_with(AVISO_FILA_PARADA), "{resultado}");
+    assert_eq!(conversa(&p, conv).await, ("esperando".to_owned(), 0));
+    assert_eq!(no.enviados().len(), enviados);
 }
 
 // ── 2 e 3. Resposta, retomada e nova queda ──────────────────────────────────

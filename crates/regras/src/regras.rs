@@ -283,6 +283,30 @@ pub const AVISO_FILA_PARADA: &str = "guardada: fila parada";
 /// Marca, dentro do aviso, do item da fila da sessão que guarda o envio.
 const MARCA_ITEM_DA_FILA: &str = " · item ";
 
+/// Marca, no `resultado` da dúvida `guardada`, da sessão cuja fila guarda a resposta. A
+/// conversa pode trocar de sessão (troca no limite) com a resposta ainda na fila da antiga:
+/// fila solta na sessão nova não prova que essa resposta seguiu.
+const MARCA_SESSAO_DA_FILA: &str = " · sessão ";
+
+/// Há quanto tempo, no mínimo, uma dúvida tem de estar `guardada` para a reconciliação do
+/// passo acreditar que a fila da sessão anda ([`ServicoRegras::duvida_guardada_seguiu_por_fora`]).
+/// A cópia da sessão no serviço chega atrasada: logo depois de um Parar ela ainda diz que a
+/// fila anda, e a resposta que acabou de ficar presa sairia como entregue.
+pub const IDADE_MINIMA_GUARDADA_MS: i64 = 2 * 60_000;
+
+/// Teto de dúvidas `guardada` que a reconciliação do passo olha por rodada.
+const MAX_GUARDADAS_POR_RODADA: i64 = 2_000;
+
+/// Dúvida `guardada` cuja resposta está na fila da sessão em que a conversa segue
+/// ([`ServicoRegras::duvidas_guardadas`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuvidaGuardada {
+    pub id: i64,
+    pub email: String,
+    pub conversa_id: i64,
+    pub sessao: String,
+}
+
 /// [`AVISO_FILA_PARADA`] com o item da fila que guarda o envio, quando o motor o disse.
 pub fn aviso_fila_parada(item: Option<&str>) -> String {
     match item.map(str::trim).filter(|i| !i.is_empty()) {
@@ -301,10 +325,25 @@ fn item_da_fila_guardado(aviso: &str) -> Option<&str> {
     if !aviso_eh_fila_parada(aviso) {
         return None;
     }
-    aviso
+    let sem_sessao = aviso
+        .split_once(MARCA_SESSAO_DA_FILA)
+        .map_or(aviso, |(antes, _)| antes);
+    sem_sessao
         .split_once(MARCA_ITEM_DA_FILA)
         .map(|(_, i)| i.trim())
         .filter(|i| !i.is_empty())
+}
+
+/// A sessão cuja fila guarda a resposta, gravada no `resultado` da dúvida `guardada`
+/// ([`ServicoRegras::duvida_guardada`]).
+fn sessao_da_fila_guardada(resultado: &str) -> Option<&str> {
+    if !aviso_eh_fila_parada(resultado) {
+        return None;
+    }
+    resultado
+        .split_once(MARCA_SESSAO_DA_FILA)
+        .map(|(_, s)| s.trim())
+        .filter(|s| !s.is_empty())
 }
 
 fn mapear_duvida(r: &sqlx::sqlite::SqliteRow) -> Result<DuvidaDados, Recusa> {
@@ -5137,14 +5176,18 @@ impl ServicoRegras {
     /// quando alguém soltar. A dúvida vai a `guardada`: sai da fila de entrega (não é mandada
     /// de novo a cada reserva) sem dizer `entregue`, e o motivo fica em `resultado`
     /// ([`AVISO_FILA_PARADA`], com o item da fila que guarda a resposta quando o motor o
-    /// disse). A conversa não vira `trabalhando` nem `rodando`: ninguém está trabalhando nela,
-    /// e essas marcas chamariam a retomada automática. Quem a fecha em `entregue` é
-    /// [`Self::duvidas_guardadas_seguiram`], quando a fila é solta.
+    /// disse, e a `sessao` dona dessa fila). A conversa não vira `trabalhando` nem `rodando`:
+    /// ninguém está trabalhando nela, e essas marcas chamariam a retomada automática. Quem a
+    /// fecha em `entregue` é [`Self::duvidas_guardadas_seguiram`], quando a fila é solta.
+    /// `mandando_em` deixa de ser reserva (dúvida `guardada` não entra na fila de entrega) e
+    /// passa a dizer desde quando a resposta está guardada: é a idade que
+    /// [`Self::duvida_guardada_seguiu_por_fora`] exige.
     pub async fn duvida_guardada(
         &self,
         p: &PessoaAgenda,
         id: i64,
         motivo: &str,
+        sessao: &str,
         t: i64,
     ) -> Result<(), Recusa> {
         let email = p.email.trim().to_ascii_lowercase();
@@ -5157,11 +5200,17 @@ impl ServicoRegras {
                 "Essa dúvida não tinha resposta esperando entrega.",
             ));
         }
+        let motivo = corta(motivo, 300);
+        let resultado = match sessao.trim() {
+            "" => motivo.clone(),
+            s => format!("{motivo}{MARCA_SESSAO_DA_FILA}{s}"),
+        };
         let cas = sqlx::query(
-            "UPDATE duvidas SET estado = 'guardada', mandando_em = NULL, resultado = ? \
+            "UPDATE duvidas SET estado = 'guardada', mandando_em = ?, resultado = ? \
              WHERE id = ? AND email = ? AND estado = 'respondida'",
         )
-        .bind(corta(motivo, 300))
+        .bind(t)
+        .bind(&resultado)
         .bind(id)
         .bind(&email)
         .execute(&self.nucleo)
@@ -5175,7 +5224,7 @@ impl ServicoRegras {
             &p.via,
             "duvida-guardada",
             &id.to_string(),
-            &format!("conversa {}: {}", duv.conversa_id, corta(motivo, 120)),
+            &format!("conversa {}: {}", duv.conversa_id, corta(&motivo, 120)),
             t,
         )
         .await
@@ -5186,7 +5235,9 @@ impl ServicoRegras {
     /// passam a `entregue`, com `entregue_em`, e a conversa volta a `trabalhando` e `rodando`,
     /// como na entrega que vai rodar ([`Self::duvida_entregue_vai_rodar`]). Com `item`, só a
     /// dúvida que guardou aquele item da fila: é o `fila.promover` que injeta o item no
-    /// turno em curso sem soltar a fila. Devolve os ids fechados.
+    /// turno em curso sem soltar a fila. A dúvida que diz ter sido guardada na fila de outra
+    /// sessão (a conversa trocou de sessão depois) não muda: essa resposta ficou lá. Devolve
+    /// os ids fechados.
     pub async fn duvidas_guardadas_seguiram(
         &self,
         sessao: &str,
@@ -5211,6 +5262,9 @@ impl ServicoRegras {
         let mut fechadas = Vec::new();
         for linha in &linhas {
             let duv = mapear_duvida(linha)?;
+            if sessao_da_fila_guardada(&duv.resultado).is_some_and(|s| s != sessao) {
+                continue;
+            }
             if item.is_some() && item_da_fila_guardado(&duv.resultado) != item {
                 continue;
             }
@@ -5219,6 +5273,87 @@ impl ServicoRegras {
             }
         }
         Ok(fechadas)
+    }
+
+    /// As dúvidas `guardada` cuja resposta está na fila da sessão em que a conversa segue,
+    /// para a reconciliação do passo ([`Self::duvida_guardada_seguiu_por_fora`]). A que foi
+    /// guardada na fila de outra sessão (a conversa trocou de sessão depois) e a que não diz
+    /// em que sessão ficou não entram: a cópia da sessão de agora não prova nada sobre elas.
+    /// Das mais novas para as mais antigas: as antigas são, quase todas, de fila que a pessoa
+    /// parou e não soltou.
+    pub async fn duvidas_guardadas(&self) -> Result<Vec<DuvidaGuardada>, Recusa> {
+        let linhas: Vec<(i64, String, i64, String, String)> = sqlx::query_as(
+            "SELECT d.id, d.email, d.conversa_id, c.sessao, d.resultado FROM duvidas d \
+               JOIN conversas c ON c.id = d.conversa_id AND c.email = d.email \
+              WHERE d.estado = 'guardada' AND COALESCE(c.sessao, '') != '' \
+              ORDER BY d.id DESC LIMIT ?",
+        )
+        .bind(MAX_GUARDADAS_POR_RODADA)
+        .fetch_all(&self.nucleo)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao listar dúvidas guardadas: {e}")))?;
+        Ok(linhas
+            .into_iter()
+            .filter(|(_, _, _, sessao, resultado)| {
+                sessao_da_fila_guardada(resultado) == Some(sessao.trim())
+            })
+            .map(|(id, email, conversa_id, sessao, _)| DuvidaGuardada {
+                id,
+                email,
+                conversa_id,
+                sessao: sessao.trim().to_owned(),
+            })
+            .collect())
+    }
+
+    /// A fila que guardava a resposta foi solta sem passar por
+    /// [`Self::duvidas_guardadas_seguiram`]: a volta do limite, a troca de conta e a reserva
+    /// de modelo mandam `fila.soltar` direto ao nó, e a soltura cuja resposta não chega a
+    /// tempo também não avisa. A resposta já seguiu para o agente; aqui a dúvida deixa de
+    /// dizer `guardada`. Quem chama leu a cópia da sessão agora e viu a fila solta. A outra
+    /// metade da prova fica no CAS: a dúvida está `guardada` há pelo menos
+    /// [`IDADE_MINIMA_GUARDADA_MS`], porque a cópia chega atrasada e, logo depois de um
+    /// Parar, ainda diz que a fila anda.
+    ///
+    /// Só a dúvida muda. A conversa não vira `trabalhando` nem `rodando`, ao contrário de
+    /// [`Self::duvidas_guardadas_seguiram`]: aqui a soltura já passou, o turno dessa resposta
+    /// pode ter acabado, e a marca ficaria presa numa conversa em que ninguém trabalha.
+    /// Quem marca o que roda é o `turno.inicio`. Devolve se fechou.
+    pub async fn duvida_guardada_seguiu_por_fora(
+        &self,
+        duv: &DuvidaGuardada,
+        via: &str,
+        t: i64,
+    ) -> Result<bool, Recusa> {
+        let cas = sqlx::query(
+            "UPDATE duvidas SET estado = 'entregue', entregue_em = ?1, mandando_em = NULL, \
+                    resultado = '' \
+              WHERE id = ?2 AND email = ?3 AND estado = 'guardada' \
+                AND mandando_em IS NOT NULL AND mandando_em <= ?4",
+        )
+        .bind(t)
+        .bind(duv.id)
+        .bind(&duv.email)
+        .bind(t - IDADE_MINIMA_GUARDADA_MS)
+        .execute(&self.nucleo)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao fechar dúvida guardada: {e}")))?;
+        if cas.rows_affected() != 1 {
+            return Ok(false);
+        }
+        self.anotar(
+            &duv.email,
+            via,
+            "duvida-entregue",
+            &duv.id.to_string(),
+            &format!(
+                "conversa {} · estava guardada; a fila foi solta por outro caminho",
+                duv.conversa_id
+            ),
+            t,
+        )
+        .await?;
+        Ok(true)
     }
 
     pub async fn duvida_voltou(&self, p: &PessoaAgenda, id: i64) -> Result<(), Recusa> {

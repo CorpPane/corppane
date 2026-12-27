@@ -1135,6 +1135,10 @@ pub struct RelatorioPasso {
     /// Respostas de dúvida que o nó só guardou (fila da sessão parada de propósito): a dúvida
     /// foi a `guardada`, sai da fila de entrega e espera a pessoa soltar a fila.
     pub caixa_duvidas_guardadas: usize,
+    /// Dúvidas `guardada` que o passo fechou em `entregue` porque a fila da sessão foi solta
+    /// por um caminho que não avisa (limite da conta, troca de conta, reserva de modelo, ou
+    /// soltura cuja resposta não chegou a tempo).
+    pub caixa_duvidas_reconciliadas: usize,
     /// Paridade da Caixa: itens da Caixa que entraram em `erro` neste passo.
     pub caixa_erros: usize,
     /// Paridade da Caixa: itens órfãos em `entregando` devolvidos para `decidido`.
@@ -1619,6 +1623,8 @@ async fn executar_servicos_periodicos_pos_caixa(
     agora: i64,
     rel: &mut RelatorioPasso,
 ) {
+    reconciliar_duvidas_guardadas(nucleo, agora, rel).await;
+
     match nucleo.rotinas_so.passo(agora).await {
         Ok(()) => rel.rotinas_ok = true,
         Err(e) => rel.erros.push(format!("rotinas_so: {}", e.mensagem)),
@@ -4753,6 +4759,71 @@ struct ItemDecididoPlanejado {
     opcoes: OpcoesExecucaoItem,
 }
 
+/// P-2 do motor: a dúvida `guardada` só passava a `entregue` no `fila.soltar` e no
+/// `fila.promover` da API (`api::duvidas_guardadas_seguem`). Fila solta por outro caminho (a
+/// volta do limite, a troca de conta e a reserva de modelo mandam `fila.soltar` direto ao
+/// nó), ou soltura cuja resposta não chega a tempo, deixava a dúvida `guardada` para sempre,
+/// com a resposta já entregue ao agente. O passo fecha essas, com três limites:
+///
+/// 1. Só a fila solta prova a entrega ([`fila_solta_na_copia`]), e só a da sessão que guarda
+///    a resposta (`ServicoRegras::duvidas_guardadas` deixa de fora a dúvida guardada na fila
+///    de outra sessão). Item que saiu de uma fila que segue parada não prova nada: o
+///    `fila.tirar` também tira, e a dúvida diria `entregue` de uma resposta que a pessoa
+///    removeu.
+/// 2. Cópia atrasada não engana. Logo depois de um Parar a cópia ainda diz que a fila anda:
+///    por isso ela é lida na hora de marcar, dúvida por dúvida, e o CAS exige a dúvida
+///    `guardada` há `IDADE_MINIMA_GUARDADA_MS`.
+/// 3. Só a dúvida muda (`ServicoRegras::duvida_guardada_seguiu_por_fora`): a conversa não
+///    vira `trabalhando` nem `rodando`.
+async fn reconciliar_duvidas_guardadas(
+    nucleo: &NucleoDominio,
+    agora: i64,
+    rel: &mut RelatorioPasso,
+) {
+    let Some(srv) = nucleo
+        .vinculo_servidores
+        .get()
+        .and_then(std::sync::Weak::upgrade)
+    else {
+        return;
+    };
+    let guardadas = match nucleo.regras.duvidas_guardadas().await {
+        Ok(g) => g,
+        Err(e) => {
+            rel.erros
+                .push(format!("caixa dúvidas guardadas: {}", e.mensagem));
+            return;
+        }
+    };
+    for duv in guardadas {
+        if !fila_solta_na_copia(&srv, &duv.sessao) {
+            continue;
+        }
+        match nucleo
+            .regras
+            .duvida_guardada_seguiu_por_fora(&duv, "servidor", agora)
+            .await
+        {
+            Ok(true) => rel.caixa_duvidas_reconciliadas += 1,
+            Ok(false) => {}
+            Err(e) => rel.erros.push(format!(
+                "caixa dúvida {} guardada, com a fila já solta, não fechou: {}",
+                duv.id, e.mensagem
+            )),
+        }
+    }
+}
+
+/// A cópia da sessão neste servidor diz, agora, que a fila anda? Sessão sem cópia, fechada
+/// ou sem o estado da fila não prova nada.
+fn fila_solta_na_copia(srv: &Srv, sessao: &str) -> bool {
+    let Ok(Some(sess)) = srv.banco.ler::<Value>(SESSOES, sessao) else {
+        return false;
+    };
+    !matches!(sess["estado"].as_str(), Some("fechada" | "encerrada"))
+        && sess["fila"]["parada"].as_bool() == Some(false)
+}
+
 /// : leva à sessão da conversa as respostas de dúvida que a pessoa deu na tela. Antes deste
 /// ramo só o motor antigo (`orquestrador-respostas.mjs`) e o Desktop entregavam; no servidor a
 /// dúvida ficava `respondida` para sempre e o agente nunca recebia a resposta.
@@ -4799,7 +4870,9 @@ async fn entregar_duvidas_respondidas(
                     .is_some_and(nucleo_regras::regras::aviso_eh_fila_parada);
                 let fechou = match aviso.as_deref() {
                     Some(m) if guardada => {
-                        regras.duvida_guardada(pessoa, duvida_id, m, agora).await
+                        regras
+                            .duvida_guardada(pessoa, duvida_id, m, &pedido.sessao, agora)
+                            .await
                     }
                     Some(_) => regras.duvida_entregue(pessoa, duvida_id, agora).await,
                     None => {

@@ -4098,6 +4098,7 @@ fn deixar_em_erro_com_anfitriao_vivo(
         None,
         json!({"estado": "erro"}),
     ));
+    evs.extend(ev_fila_na_partida(&d));
     if let Ok(dv) = serde_json::to_value(&d) {
         let _ = m.arm.escrever(|t| {
             t.sessao(&d.sessao, &dv)?;
@@ -4109,6 +4110,22 @@ fn deixar_em_erro_com_anfitriao_vivo(
     }
     let tx = iniciar_ator(m.clone(), d, None);
     let _ = tx.send(Msg::Andar);
+}
+
+/// P-2: a fila parou na partida do motor (queda com turno aberto, anfitrião vivo
+/// que este motor não adota), antes de a sessão ter ator. Quem lê a cópia da
+/// sessão no serviço (a entrega da Caixa, a vigia das filas, a tela) só fica
+/// sabendo disso e do motivo por `fila.mudou`: sem ele, a cópia segue com o
+/// motivo anterior, e uma fila que agora espera `fila.soltar` é lida como a
+/// que a próxima mensagem retoma. O evento vai na mesma gravação da sessão.
+fn ev_fila_na_partida(d: &DadosSessao) -> Option<EventoNovo> {
+    let dv = serde_json::to_value(d).ok()?;
+    Some(EventoNovo::novo(
+        "fila.mudou",
+        Some(&d.sessao),
+        None,
+        fila_para_contrato(&dv),
+    ))
 }
 
 /// Depois de reiniciar o motor (ADR-001, M-22, M-57, M-58):
@@ -4227,6 +4244,7 @@ pub async fn restaurar(m: &Arc<Motor>) {
                                     None,
                                     json!({"estado": "erro"}),
                                 ));
+                                evs.extend(ev_fila_na_partida(&d));
                                 if let Ok(dv) = serde_json::to_value(&d) {
                                     let _ = m.arm.escrever(|t| {
                                         t.sessao(&d.sessao, &dv)?;
@@ -4342,17 +4360,7 @@ pub async fn restaurar(m: &Arc<Motor>) {
                 None,
                 json!({"estado": "erro", "interrompida": true}),
             ));
-            // P-2: a fila parou aqui, e quem lê a cópia da sessão no serviço
-            // (a entrega da Caixa, a vigia das filas) precisa saber disso e do
-            // motivo sem perguntar ao motor: `fila.mudou` é o único que os leva.
-            if let Ok(dv) = serde_json::to_value(&d) {
-                evs.push(EventoNovo::novo(
-                    "fila.mudou",
-                    Some(&d.sessao),
-                    None,
-                    fila_para_contrato(&dv),
-                ));
-            }
+            evs.extend(ev_fila_na_partida(&d));
         } else if d.estado != "erro" && d.estado != "dormindo" && d.estado != "parada_no_limite" {
             d.estado = "dormindo".into();
             evs.push(EventoNovo::novo(

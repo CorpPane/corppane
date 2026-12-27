@@ -7,6 +7,11 @@
 //! - A resposta que vai rodar marca `rodando` na hora, sem prender a marca quando o turno já
 //!   começou e acabou.
 //! - O pedido da Caixa que só ficou guardado não põe a conversa em `trabalhando`.
+//! - A fila que guardava a resposta foi solta por um caminho que não avisa: a reconciliação
+//!   do passo fecha a dúvida em `entregue`, só depois da idade mínima em `guardada` e sem
+//!   mexer na conversa.
+//! - A dúvida diz em que sessão a resposta ficou guardada: se a conversa trocar de sessão, a
+//!   fila solta na sessão nova não fecha a dúvida que ficou na fila da antiga.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -15,8 +20,8 @@ use std::path::PathBuf;
 use nucleo_agenda::agendados::PessoaAgenda;
 use nucleo_fundacao::esquema::abrir_conjunto_bancos;
 use nucleo_regras::regras::{
-    AVISO_FILA_PARADA, AreaDefinicao, ConfigRegras, ServicoRegras, aviso_eh_fila_parada,
-    aviso_fila_parada,
+    AVISO_FILA_PARADA, AreaDefinicao, ConfigRegras, DuvidaGuardada, IDADE_MINIMA_GUARDADA_MS,
+    ServicoRegras, aviso_eh_fila_parada, aviso_fila_parada,
 };
 use sqlx::SqlitePool;
 
@@ -130,16 +135,34 @@ async fn trilha(a: &Amb, acao: &str, alvo: i64) -> Vec<String> {
         .expect("ler trilha")
 }
 
-/// A resposta reservada para entrega e que o motor só guardou.
+/// A resposta reservada para entrega e que o motor só guardou, na fila da sessão em que a
+/// conversa está (a da ordem de entrega, como no passo do serviço).
 async fn guardar(a: &Amb, duv: i64, item: &str, t: i64) {
-    a.svc
+    let ordem = a
+        .svc
         .entregar_duvida(&a.ana, duv, false, t)
         .await
         .expect("reserva da entrega");
     a.svc
-        .duvida_guardada(&a.ana, duv, &aviso_fila_parada(Some(item)), t)
+        .duvida_guardada(
+            &a.ana,
+            duv,
+            &aviso_fila_parada(Some(item)),
+            &ordem.sessao,
+            t,
+        )
         .await
         .expect("guardada");
+}
+
+/// A conversa passa a outra sessão (a troca no limite): a fila da antiga fica para trás.
+async fn trocar_de_sessao(a: &Amb, conv: i64, nova: &str) {
+    sqlx::query("UPDATE conversas SET sessao = ?1 WHERE id = ?2")
+        .bind(nova)
+        .bind(conv)
+        .execute(&a.nucleo)
+        .await
+        .expect("troca de sessão");
 }
 
 #[test]
@@ -157,8 +180,9 @@ fn p2_aviso_de_fila_parada_leva_o_item_e_se_reconhece() {
     assert!(!aviso_eh_fila_parada(""));
 }
 
-/// `respondida → guardada`: uma vez, sem `entregue_em`, sem reserva pendurada, sem mexer na
-/// conversa; não é mandada de novo e não se descarta (a resposta já está na fila da sessão).
+/// `respondida → guardada`: uma vez, sem `entregue_em`, com `mandando_em` dizendo desde quando,
+/// sem mexer na conversa; não é mandada de novo e não se descarta (a resposta já está na fila
+/// da sessão).
 #[tokio::test]
 async fn p2_resposta_guardada_sai_da_fila_de_entrega_sem_dizer_entregue() {
     let a = subir().await;
@@ -169,8 +193,15 @@ async fn p2_resposta_guardada_sai_da_fila_de_entrega_sem_dizer_entregue() {
     let (estado, entregue_em, mandando_em, resultado) = duvida(&a, duv).await;
     assert_eq!(estado, "guardada");
     assert_eq!(entregue_em, None, "guardada não é entregue");
-    assert_eq!(mandando_em, None, "a reserva tinha de ser solta");
-    assert_eq!(resultado, "guardada: fila parada · item i-7");
+    assert_eq!(
+        mandando_em,
+        Some(T + 2_000),
+        "desde quando a resposta está guardada"
+    );
+    assert_eq!(
+        resultado, "guardada: fila parada · item i-7 · sessão s-p2-a",
+        "o aviso, o item e a sessão dona da fila"
+    );
     assert_eq!(
         situacao(&a, conv).await,
         ("esperando".to_owned(), 0, None),
@@ -182,10 +213,21 @@ async fn p2_resposta_guardada_sai_da_fila_de_entrega_sem_dizer_entregue() {
 
     // Repetir não muda nada nem anota de novo.
     a.svc
-        .duvida_guardada(&a.ana, duv, &aviso_fila_parada(Some("i-9")), T + 3_000)
+        .duvida_guardada(
+            &a.ana,
+            duv,
+            &aviso_fila_parada(Some("i-9")),
+            "s-p2-outra",
+            T + 3_000,
+        )
         .await
         .expect("repetida");
-    assert_eq!(duvida(&a, duv).await.3, "guardada: fila parada · item i-7");
+    let (_, _, mandando_em, resultado) = duvida(&a, duv).await;
+    assert_eq!(
+        resultado,
+        "guardada: fila parada · item i-7 · sessão s-p2-a"
+    );
+    assert_eq!(mandando_em, Some(T + 2_000), "repetir não renova a idade");
     assert_eq!(trilha(&a, "duvida-guardada", duv).await.len(), 1);
 
     // Passada a reserva de 2 min, a entrega não a pega de novo.
@@ -223,7 +265,7 @@ async fn p2_resposta_guardada_sai_da_fila_de_entrega_sem_dizer_entregue() {
     .unwrap();
     let e = a
         .svc
-        .duvida_guardada(&a.ana, aberta, AVISO_FILA_PARADA, T + 4_000)
+        .duvida_guardada(&a.ana, aberta, AVISO_FILA_PARADA, "s-p2-a", T + 4_000)
         .await
         .expect_err("dúvida aberta não tem resposta para guardar");
     assert_eq!(e.status, 409, "{}", e.mensagem);
@@ -299,9 +341,13 @@ async fn p2_com_o_item_so_a_duvida_dele_segue() {
         .await
         .unwrap();
     a.svc
-        .duvida_guardada(&a.ana, sem_item, AVISO_FILA_PARADA, T + 2_000)
+        .duvida_guardada(&a.ana, sem_item, AVISO_FILA_PARADA, "s-p2-a", T + 2_000)
         .await
         .unwrap();
+    assert_eq!(
+        duvida(&a, sem_item).await.3,
+        "guardada: fila parada · sessão s-p2-a"
+    );
 
     let fechadas = a
         .svc
@@ -326,6 +372,187 @@ async fn p2_com_o_item_so_a_duvida_dele_segue() {
         .await
         .expect("volta do resto");
     assert_eq!(resto, vec![d1, sem_item]);
+}
+
+/// A fila que guardava a resposta foi solta por um caminho que não chama
+/// `duvidas_guardadas_seguiram` (a volta do limite, a troca de conta, a reserva de modelo, a
+/// soltura cuja resposta não chegou a tempo). A reconciliação do passo fecha a dúvida: só a
+/// que está `guardada` há `IDADE_MINIMA_GUARDADA_MS` (a cópia da sessão chega atrasada), e
+/// só a dúvida muda (a conversa não vira `trabalhando` nem `rodando`).
+#[tokio::test]
+async fn p2_guardada_com_a_fila_solta_por_fora_fecha_so_a_duvida_e_so_depois_da_idade() {
+    let a = subir().await;
+    let conv = conversa(&a, "s-p2-a").await;
+    let outra_conv = conversa(&a, "s-p2-b").await;
+    let sem_sessao = conversa(&a, "").await;
+    let d1 = respondida(&a, conv, "Um").await;
+    let d2 = respondida(&a, outra_conv, "Dois").await;
+    let d3 = respondida(&a, sem_sessao, "Três").await;
+    let esperando = respondida(&a, conv, "Quatro").await;
+    let t_guardada = T + 2_000;
+    guardar(&a, d1, "i-1", t_guardada).await;
+    guardar(&a, d2, "i-1", t_guardada + 30_000).await;
+    // Conversa sem sessão não tem cópia para provar nada: fica fora da lista.
+    sqlx::query("UPDATE duvidas SET estado = 'guardada', mandando_em = ?1 WHERE id = ?2")
+        .bind(t_guardada)
+        .bind(d3)
+        .execute(&a.nucleo)
+        .await
+        .unwrap();
+    // Fora da lista também: a guardada na fila de uma sessão que a conversa já deixou (a
+    // cópia da sessão nova não diz nada da fila antiga) e a que não diz em que sessão ficou.
+    let trocou = conversa(&a, "s-p2-velha").await;
+    let d4 = respondida(&a, trocou, "Cinco").await;
+    guardar(&a, d4, "i-4", t_guardada).await;
+    trocar_de_sessao(&a, trocou, "s-p2-nova").await;
+    let sem_marca = conversa(&a, "s-p2-c").await;
+    let d5 = respondida(&a, sem_marca, "Seis").await;
+    a.svc
+        .entregar_duvida(&a.ana, d5, false, t_guardada)
+        .await
+        .unwrap();
+    a.svc
+        .duvida_guardada(&a.ana, d5, AVISO_FILA_PARADA, " ", t_guardada)
+        .await
+        .unwrap();
+    assert_eq!(duvida(&a, d5).await.3, AVISO_FILA_PARADA);
+
+    // A lista traz só as `guardada` na fila da sessão em que a conversa segue, da mais nova
+    // para a mais antiga.
+    let guardadas = a.svc.duvidas_guardadas().await.expect("lista");
+    let g = |id: i64, conversa_id: i64, sessao: &str| DuvidaGuardada {
+        id,
+        email: ANA.to_owned(),
+        conversa_id,
+        sessao: sessao.to_owned(),
+    };
+    assert_eq!(
+        guardadas,
+        vec![g(d2, outra_conv, "s-p2-b"), g(d1, conv, "s-p2-a")]
+    );
+    let (g1, g2) = (g(d1, conv, "s-p2-a"), g(d2, outra_conv, "s-p2-b"));
+
+    // Guardada há menos que a idade mínima: não fecha, por mais que a cópia diga fila solta.
+    let cedo = t_guardada + IDADE_MINIMA_GUARDADA_MS - 1;
+    let fechou = a
+        .svc
+        .duvida_guardada_seguiu_por_fora(&g1, "servidor", cedo)
+        .await
+        .expect("cedo");
+    assert!(!fechou, "fechou uma dúvida guardada há menos de 2 min");
+    assert_eq!(duvida(&a, d1).await.0, "guardada");
+    assert!(trilha(&a, "duvida-entregue", d1).await.is_empty());
+
+    // Na idade mínima, fecha: `entregue`, com `entregue_em`, sem a marca e sem o aviso.
+    let na_hora = t_guardada + IDADE_MINIMA_GUARDADA_MS;
+    let fechou = a
+        .svc
+        .duvida_guardada_seguiu_por_fora(&g1, "servidor", na_hora)
+        .await
+        .expect("na hora");
+    assert!(fechou);
+    assert_eq!(
+        duvida(&a, d1).await,
+        ("entregue".to_owned(), Some(na_hora), None, String::new())
+    );
+    let anotado = trilha(&a, "duvida-entregue", d1).await;
+    assert_eq!(anotado.len(), 1, "{anotado:?}");
+    assert!(
+        anotado[0].contains("estava guardada") && anotado[0].contains("outro caminho"),
+        "{anotado:?}"
+    );
+    // Só a dúvida muda: a conversa segue como estava, sem `trabalhando` nem `rodando`.
+    assert_eq!(
+        situacao(&a, conv).await,
+        ("esperando".to_owned(), 0, None),
+        "a reconciliação mexeu na conversa"
+    );
+    // A outra, guardada 30 s depois, ainda não tem a idade nessa hora.
+    let fechou = a
+        .svc
+        .duvida_guardada_seguiu_por_fora(&g2, "servidor", na_hora)
+        .await
+        .expect("a outra");
+    assert!(!fechou);
+    assert_eq!(duvida(&a, d2).await.0, "guardada");
+
+    // Repetir não fecha de novo nem anota; quem não está `guardada` não fecha por aqui.
+    let de_novo = a
+        .svc
+        .duvida_guardada_seguiu_por_fora(&g1, "servidor", na_hora + 60_000)
+        .await
+        .expect("de novo");
+    assert!(!de_novo);
+    assert_eq!(duvida(&a, d1).await.1, Some(na_hora));
+    assert_eq!(trilha(&a, "duvida-entregue", d1).await.len(), 1);
+    let respondida_so = a
+        .svc
+        .duvida_guardada_seguiu_por_fora(&g(esperando, conv, "s-p2-a"), "servidor", na_hora)
+        .await
+        .expect("respondida");
+    assert!(!respondida_so);
+    assert_eq!(duvida(&a, esperando).await.0, "respondida");
+    // A lista não traz mais a que fechou.
+    assert_eq!(a.svc.duvidas_guardadas().await.expect("lista"), vec![g2]);
+    // As que ficaram fora da lista seguem como estavam.
+    for d in [d3, d4, d5] {
+        assert_eq!(duvida(&a, d).await.0, "guardada", "dúvida {d}");
+    }
+}
+
+/// A conversa trocou de sessão com a resposta guardada na fila da antiga. Soltar a fila da
+/// sessão nova fecha só o que foi guardado nela: a resposta que ficou na fila antiga não
+/// seguiu para ninguém. A dúvida que não diz em que sessão ficou segue com a fila da conversa.
+#[tokio::test]
+async fn p2_guardada_na_fila_de_outra_sessao_nao_segue_com_a_sessao_nova() {
+    let a = subir().await;
+    let conv = conversa(&a, "s-p2-velha").await;
+    let da_velha = respondida(&a, conv, "Um").await;
+    guardar(&a, da_velha, "i-1", T + 2_000).await;
+    trocar_de_sessao(&a, conv, "s-p2-nova").await;
+    let da_nova = respondida(&a, conv, "Dois").await;
+    guardar(&a, da_nova, "i-2", T + 3_000).await;
+    let sem_marca = respondida(&a, conv, "Três").await;
+    a.svc
+        .entregar_duvida(&a.ana, sem_marca, false, T + 3_000)
+        .await
+        .unwrap();
+    a.svc
+        .duvida_guardada(&a.ana, sem_marca, AVISO_FILA_PARADA, "", T + 3_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        duvida(&a, da_velha).await.3,
+        "guardada: fila parada · item i-1 · sessão s-p2-velha"
+    );
+    assert_eq!(
+        duvida(&a, da_nova).await.3,
+        "guardada: fila parada · item i-2 · sessão s-p2-nova"
+    );
+
+    // O item da fila antiga não casa na sessão nova, nem com a fila inteira solta.
+    let do_item = a
+        .svc
+        .duvidas_guardadas_seguiram("s-p2-nova", Some("i-1"), "servidor", T + 60_000)
+        .await
+        .expect("item da fila antiga");
+    assert!(do_item.is_empty(), "{do_item:?}");
+    let fechadas = a
+        .svc
+        .duvidas_guardadas_seguiram("s-p2-nova", None, "servidor", T + 61_000)
+        .await
+        .expect("fila da sessão nova solta");
+    assert_eq!(fechadas, vec![da_nova, sem_marca]);
+    assert_eq!(duvida(&a, da_velha).await.0, "guardada");
+    assert_eq!(duvida(&a, da_velha).await.1, None);
+    // A sessão antiga já não é a da conversa: soltar a fila dela não acha a dúvida.
+    let da_antiga = a
+        .svc
+        .duvidas_guardadas_seguiram("s-p2-velha", None, "servidor", T + 62_000)
+        .await
+        .expect("fila da sessão antiga");
+    assert!(da_antiga.is_empty(), "{da_antiga:?}");
+    assert_eq!(duvida(&a, da_velha).await.0, "guardada");
 }
 
 /// A resposta que vai rodar marca `rodando` na hora da entrega (a retomada automática não vê

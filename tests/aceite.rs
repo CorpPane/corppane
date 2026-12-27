@@ -3356,3 +3356,116 @@ async fn tp2_10_ordem_da_fila_cai_pelo_prazo_volta_a_fila_e_roda_uma_vez() {
     assert!(f.get("parada_por").is_none(), "{f}");
     assert!(f["itens"].as_array().unwrap().is_empty(), "{f}");
 }
+
+/// P-2: na partida, o motor acha um anfitrião vivo que não adota (ADR-001). A
+/// sessão volta em `erro`, a fila para à espera de `fila.soltar`, com o motivo
+/// `anfitriao_vivo`, e o `fila.mudou` leva isso a quem lê a cópia da sessão no
+/// serviço. Sem ele, a cópia de uma sessão que tinha caído seguiria dizendo
+/// `queda`, e a tela prometeria que a próxima mensagem retoma a fila. Vale para
+/// os dois caminhos: o anfitrião que não se deixa adotar e o adotado cujo
+/// agente a tabela deste motor não conhece mais.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tp2_11_anfitriao_vivo_nao_adotado_na_partida_avisa_a_fila_parada() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut a = Ambiente::novo("tp2-11").await;
+    a.config_local(CONFIG_P2_ANFITRIAO);
+    a.subir().await;
+    let s_ns = a.abrir(json!({})).await;
+    let s_tab = a.abrir(json!({})).await;
+    let desc_ns = a.descritor_anfitriao(&s_ns).expect("descritor de s_ns");
+    let desc_tab = a.descritor_anfitriao(&s_tab).expect("descritor de s_tab");
+    for s in [&s_ns, &s_tab] {
+        let f = fila_de(&a, s).await;
+        assert_eq!(f["parada"], false, "{f}");
+    }
+    let seq_antes = a.eventos().last().map(seq).unwrap_or(0);
+    a.parar_motor_gracioso().await;
+
+    // `s_ns`: o descritor aponta outro espaço de nomes, e a adoção é recusada
+    // com o anfitrião vivo (`IncompativelVivo`).
+    let mut adulterado = desc_ns.clone();
+    adulterado.host_ns = "00000000000000000000000000000000".into();
+    motor::caminhos::gravar_privado(
+        &a.pastas().descritor_anfitriao(&s_ns),
+        &serde_json::to_vec(&adulterado).expect("serializar o descritor"),
+    )
+    .expect("gravar o descritor adulterado");
+    // `s_tab`: o anfitrião é adotado, mas a tabela deste motor não tem mais a
+    // versão do agente dele (o falso anuncia 0.5.0).
+    let tabela = a.config.join("motor/agentes.toml");
+    let t = std::fs::read_to_string(&tabela).expect("agentes.toml");
+    assert!(t.contains("versao_maxima_exclusiva = \"1.0.0\""), "{t}");
+    std::fs::write(
+        &tabela,
+        t.replacen(
+            "versao_maxima_exclusiva = \"1.0.0\"",
+            "versao_maxima_exclusiva = \"0.5.0\"",
+            1,
+        ),
+    )
+    .expect("gravar agentes.toml");
+    std::fs::set_permissions(&tabela, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    a.subir().await;
+    for (s, desc, caso) in [
+        (&s_ns, &desc_ns, "adoção recusada"),
+        (&s_tab, &desc_tab, "agente fora da tabela"),
+    ] {
+        let erro = a
+            .evento(10 * S, "sessão em erro com o anfitrião vivo", |e| {
+                seq(e) > seq_antes
+                    && e["nome"] == "erro"
+                    && e["sessao"] == s.as_str()
+                    && e["dados"]["codigo"] == "agente.falhou_ao_iniciar"
+            })
+            .await;
+        let mudou = a
+            .evento(10 * S, "fila.mudou com o motivo da parada", |e| {
+                seq(e) > seq_antes && e["nome"] == "fila.mudou" && e["sessao"] == s.as_str()
+            })
+            .await;
+        assert_eq!(mudou["dados"]["parada"], true, "{caso}: {mudou}");
+        assert_eq!(
+            mudou["dados"]["parada_por"], "anfitriao_vivo",
+            "{caso}: {mudou}"
+        );
+        assert!(
+            seq(&mudou) > seq(&erro),
+            "{caso}: o aviso da fila saiu antes do erro"
+        );
+        let f = fila_de(&a, s).await;
+        assert_eq!(f["parada"], true, "{caso}: {f}");
+        assert_eq!(f["parada_por"], "anfitriao_vivo", "{caso}: {f}");
+        assert!(
+            motor::anfitriao::e_anfitriao_da_sessao(desc.pid_anfitriao, s),
+            "{caso}: o anfitrião vivo foi encerrado"
+        );
+
+        // Não é queda: a mensagem seguinte fica guardada, e nada abre por cima.
+        let r = enviar_de(&mut a, s, "depois da partida", "pessoa").await;
+        assert_eq!(r["situacao"], "na_fila", "{caso}: {r}");
+        assert_eq!(r["motivo_espera"], "parada", "{caso}: {r}");
+        let f = fila_de(&a, s).await;
+        assert_eq!(f["parada"], true, "{caso}: {f}");
+        assert_eq!(f["parada_por"], "anfitriao_vivo", "{caso}: {f}");
+        assert_eq!(f["itens"].as_array().unwrap().len(), 1, "{caso}: {f}");
+    }
+    tokio::time::sleep(2 * S).await;
+    for s in [&s_ns, &s_tab] {
+        assert!(
+            inicios_de(&a, s).is_empty(),
+            "a fila andou com o anfitrião vivo não adotado"
+        );
+    }
+    assert_eq!(
+        a.agente_recebeu("initialize").len(),
+        2,
+        "um agente abriu por cima do anfitrião vivo"
+    );
+
+    // Os dois anfitriões seguem vivos: o teste é que os encerra.
+    motor::anfitriao::encerrar_por_descritor(&a.pastas(), &desc_ns);
+    motor::anfitriao::encerrar_por_descritor(&a.pastas(), &desc_tab);
+    a.sequencia_sem_buraco();
+}
