@@ -810,7 +810,7 @@ pub fn preparar(
     Atual::preparar(exe, args, pasta, amb, privilegio_liberado)
 }
 
-/// Sobe o processo do agente num grupo próprio.
+/// Sobe o processo do agente num grupo próprio, cedendo CPU ao motor.
 pub fn subir(
     exe: &Path,
     args: &[String],
@@ -818,7 +818,10 @@ pub fn subir(
     amb: AmbienteAgente,
     privilegio_liberado: bool,
 ) -> std::io::Result<tokio::process::Child> {
-    preparar(exe, args, pasta, amb, privilegio_liberado)?.spawn()
+    let mut c = preparar(exe, args, pasta, amb, privilegio_liberado)?;
+    #[cfg(target_os = "linux")]
+    crate::sistema::processos::linux::ceder_cpu(c.as_std_mut());
+    c.spawn()
 }
 
 /// C10-25.4: sobe uma CLI de login conduzido ligada a um pseudoterminal próprio.
@@ -1045,6 +1048,33 @@ mod testes {
         assert!(processos_da_sessao(pid).iter().all(|p| {
             std::fs::read_to_string(format!("/proc/{p}/stat")).map_or(true, |s| s.contains(") Z"))
         }));
+    }
+
+    /// O agente e o que ele abre cedem CPU ao motor; o anfitrião (`preparar`) fica como o motor.
+    #[tokio::test]
+    async fn agente_cede_cpu_e_o_anfitriao_nao() {
+        let args = ["-c".to_owned(), "nice; sh -c nice".to_owned()];
+        let amb = || AmbienteAgente {
+            vars: std::env::vars_os().collect(),
+            segredo: None,
+        };
+        let (sh, raiz) = (Path::new("/bin/sh"), Path::new("/"));
+        let anfitriao = preparar(sh, &args, raiz, amb(), false).unwrap().spawn();
+        let agente = subir(sh, &args, raiz, amb(), false);
+        let mut nices = Vec::new();
+        for filho in [anfitriao, agente] {
+            let saida = filho.unwrap().wait_with_output().await.unwrap();
+            let texto = String::from_utf8(saida.stdout).unwrap();
+            let linhas: Vec<i32> = texto.lines().map(|l| l.parse().unwrap()).collect();
+            nices.push(linhas);
+        }
+        // `nice` é o campo 19 de `stat`: o 17º depois do nome, que vem entre parênteses.
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let depois_do_nome = stat.rsplit(')').next().unwrap();
+        let motor = depois_do_nome.split_whitespace().nth(16).unwrap();
+        let motor: i32 = motor.parse().unwrap();
+        let cede = motor.max(crate::padroes::NICE_AGENTE);
+        assert_eq!(nices, [vec![motor, motor], vec![cede, cede]]);
     }
 
     /// Tarefa 10: dois perfis do mesmo nó recebem o mesmo cache de `npm` e store de

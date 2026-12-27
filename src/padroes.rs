@@ -96,6 +96,12 @@ pub const OOM_ADJ_MOTOR_MAX: i32 = 0;
 pub const OOM_ADJ_AGENTE: i32 = 200;
 pub const OOM_ADJ_FILHO_COMANDO: i32 = 600;
 
+/// `nice` do agente e de tudo o que ele abre. O motor e o anfitrião ficam em 0: com as conversas
+/// enchendo a CPU da unidade, quem espera é o comando da conversa, não a resposta ao servidor.
+/// Com a cota de 4 núcleos cheia por 64 linhas a 100%, 5 deixa 0,29 núcleo ao motor e 10 deixa 0,55;
+/// em produção ele pediu até 0,34 (janelas de meio segundo, 27/12/2026).
+pub const NICE_AGENTE: i32 = 10;
+
 /// REC-23: retenção longa de histórico (10 anos = 3.650 dias).
 pub const RETENCAO_HISTORICO_DIAS: u32 = 3650;
 
