@@ -151,9 +151,10 @@ fn adaptador_dsh_traz_todos_modelos_lyber_e_thinking_budget_so_nos_compativeis()
     let lancador = std::fs::read_to_string(raiz.join("dsh"))?;
     let sync = std::fs::read_to_string(raiz.join("sync-lyber.mjs"))?;
 
-    // Todos os 5 modelos ativos + 2 legados preservados.
+    // Todos os 6 modelos ativos + 2 legados preservados.
     for id in [
         "deepseek-v4.1-flash-1214-abliterated",
+        "deepseek-v4.1-flash-1214-fast-abliterated",
         "cyberseek-1214",
         "kimi-k31-pro-abliterated",
         "ergo-abliterated",
@@ -167,7 +168,7 @@ fn adaptador_dsh_traz_todos_modelos_lyber_e_thinking_budget_so_nos_compativeis()
         );
     }
 
-    // `thinkingTokenBudgetField` não fica no provedor global (só nos 3 modelos que suportam).
+    // `thinkingTokenBudgetField` não fica no provedor global (só nos 4 modelos que suportam).
     let sem_comentarios: String = patch
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
@@ -185,8 +186,8 @@ fn adaptador_dsh_traz_todos_modelos_lyber_e_thinking_budget_so_nos_compativeis()
         sem_comentarios
             .matches("thinkingTokenBudgetField: thinking_token_budget")
             .count(),
-        3,
-        "thinkingTokenBudgetField deve aparecer apenas em deepseek 1214, cyberseek 1214 e legado 1017"
+        4,
+        "thinkingTokenBudgetField deve aparecer apenas nos dois deepseek 1214, em cyberseek 1214 e no legado 1017"
     );
 
     assert!(
@@ -198,6 +199,11 @@ fn adaptador_dsh_traz_todos_modelos_lyber_e_thinking_budget_so_nos_compativeis()
     assert!(lancador.contains("sync-lyber.mjs"));
     assert!(lancador.contains("--resolver"));
     assert!(lancador.contains("[ ! -L \"$RESOLVIDO\" ]"));
+    // #105983: o cache de compilação do Node só vale em modo portátil (gerado no staging, usado em
+    // /opt) e nunca por symlink; sem as duas variáveis juntas ele fica parado sem erro nenhum.
+    assert!(lancador.contains("[ ! -L \"$CACHE_V8\" ]"));
+    assert!(lancador.contains("NODE_COMPILE_CACHE_PORTABLE=1"));
+    assert!(lancador.contains("export NODE_COMPILE_CACHE NODE_COMPILE_CACHE_PORTABLE"));
     assert!(sync.contains("O_EXCL"));
     assert!(sync.contains("redirect: 'manual'"));
     assert!(sync.contains("process.exit(0)"));

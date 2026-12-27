@@ -15,10 +15,10 @@
 #   `maxTokensField: max_tokens` valem para todos os modelos do gateway compatível.
 # - Por modelo (`compat.thinkingTokenBudgetField: thinking_token_budget`): declarado apenas nos
 #   modelos que anunciam `thinking_token_budget_max` na Lyber (`deepseek-v4.1-flash-1214-abliterated`,
-#   `cyberseek-1214` e o legado `1017`), evitando enviar `thinking_token_budget` para modelos que não
-#   suportam esse parâmetro (`kimi-k31-pro-abliterated`, `ergo-abliterated`, `qwen4-35b-a3b-abliterated`,
-#   `hy4-abliterated`). O `dsh-llm-pi-ai` 0.3.0-rc.4 mescla `model.compat` campo a campo sobre
-#   `provider.compat`.
+#   `deepseek-v4.1-flash-1214-fast-abliterated`, `cyberseek-1214` e o legado `1017`), evitando enviar
+#   `thinking_token_budget` para modelos que não suportam esse parâmetro (`kimi-k31-pro-abliterated`,
+#   `ergo-abliterated`, `qwen4-35b-a3b-abliterated`, `hy4-abliterated`). O `dsh-llm-pi-ai` (medido na
+#   0.3.0-rc.4 e na 0.3.0-rc.5) mescla `model.compat` campo a campo sobre `provider.compat`.
 # Teto de saída 40000 e orçamento de raciocínio 24000 em `high`: valores da medição do OpenCode
 # (com raciocínio alto o modelo gasta ~20 mil tokens pensando; sem teto nem orçamento a resposta
 # saía vazia). Modelos aposentados (`1017` e `hy4-abliterated`) seguem mantidos por compatibilidade
@@ -124,6 +124,21 @@
             maxTokens: 40000
             reasoningEfforts:
               high: high
+            input:
+              - text
+              - image
+          - id: deepseek-v4.1-flash-1214-fast-abliterated
+            name: DeepSeek V4.1 Flash 1214 Fast
+            contextWindow: 1040000
+            maxTokens: 40000
+            compat:
+              thinkingTokenBudgetField: thinking_token_budget
+            reasoningEfforts:
+              off: null
+              low: low
+              high: high
+              xhigh: xhigh
+              max: max
             input:
               - text
               - image

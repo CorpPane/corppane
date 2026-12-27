@@ -430,8 +430,8 @@ async fn radar_versoes_emite_aviso_dedup_e_respeita_baseline_e_cache() {
             fonte: "npm:@agentclientprotocol/claude-agent-acp".to_owned(),
             url_consulta: "https://registry.npmjs.org/@agentclientprotocol/claude-agent-acp/latest"
                 .to_owned(),
-            versao_referencia: Some("0.119.2".to_owned()),
-            versao_maxima_exclusiva: Some("0.120.0".to_owned()),
+            versao_referencia: Some("0.120.1".to_owned()),
+            versao_maxima_exclusiva: Some("0.121.0".to_owned()),
             sempre_requer_tabela: false,
         },
         AlvoVersaoAdaptador {
@@ -464,7 +464,7 @@ async fn radar_versoes_emite_aviso_dedup_e_respeita_baseline_e_cache() {
         async move {
             c.fetch_add(1, Ordering::SeqCst);
             if u.contains("claude-agent-acp") {
-                Ok(json!({"version": "0.120.0"}))
+                Ok(json!({"version": "0.999.0"}))
             } else if u.contains("opencode") {
                 Ok(json!({"tag_name": "v2.5.1", "draft": false, "prerelease": false}))
             } else {
@@ -480,7 +480,7 @@ async fn radar_versoes_emite_aviso_dedup_e_respeita_baseline_e_cache() {
     // Só `claude-agent-acp` é mais nova (`opencode` está em dia, `dsh` faz baseline silencioso).
     assert_eq!(r1.novas_avisadas.len(), 1);
     assert_eq!(r1.novas_avisadas[0].componente, "claude-agent-acp");
-    assert_eq!(r1.novas_avisadas[0].versao_disponivel, "0.120.0");
+    assert_eq!(r1.novas_avisadas[0].versao_disponivel, "0.999.0");
     assert!(r1.novas_avisadas[0].requer_tabela);
 
     let avisos_adm: Vec<(String, String, String)> = sqlx::query_as(
@@ -491,9 +491,9 @@ async fn radar_versoes_emite_aviso_dedup_e_respeita_baseline_e_cache() {
     .await
     .unwrap();
     assert_eq!(avisos_adm.len(), 1);
-    assert_eq!(avisos_adm[0].0, "versao_nova:claude-agent-acp:0.120.0");
-    assert!(avisos_adm[0].1.contains("0.120.0"));
-    assert!(avisos_adm[0].1.contains("0.119.2"));
+    assert_eq!(avisos_adm[0].0, "versao_nova:claude-agent-acp:0.999.0");
+    assert!(avisos_adm[0].1.contains("0.999.0"));
+    assert!(avisos_adm[0].1.contains("0.120.1"));
     assert_eq!(avisos_adm[0].2, "/equipe/modelos");
 
     // Cache no banco gravado corretamente e leitura sem rede (`listar_versoes_disponiveis_cache`) funciona.
@@ -503,7 +503,7 @@ async fn radar_versoes_emite_aviso_dedup_e_respeita_baseline_e_cache() {
             .fetch_one(pool)
             .await
             .unwrap();
-    assert!(raw_cfg.contains("0.120.0"));
+    assert!(raw_cfg.contains("0.999.0"));
 
     // Segunda chamada com `!forcar` dentro da janela de 6h não chama rede.
     let c2 = Arc::clone(&chamadas);
@@ -520,14 +520,14 @@ async fn radar_versoes_emite_aviso_dedup_e_respeita_baseline_e_cache() {
     assert!(r2.novas_avisadas.is_empty());
     assert_eq!(r2.disponiveis.len(), 1);
 
-    // Chamada forçada com a MESMA versão 0.120.0 não reemite aviso duplicado.
+    // Chamada forçada com a MESMA versão 0.999.0 não reemite aviso duplicado.
     let c3 = Arc::clone(&chamadas);
     let r3 = verificar_versoes_adaptadores_com_fetcher(&amb.srv, true, Some(alvos), move |u| {
         let c = Arc::clone(&c3);
         async move {
             c.fetch_add(1, Ordering::SeqCst);
             if u.contains("claude-agent-acp") {
-                Ok(json!({"version": "0.120.0"}))
+                Ok(json!({"version": "0.999.0"}))
             } else if u.contains("opencode") {
                 Ok(json!({"tag_name": "v2.5.1", "draft": false, "prerelease": false}))
             } else {
@@ -548,13 +548,14 @@ async fn radar_versoes_emite_aviso_dedup_e_respeita_baseline_e_cache() {
     .unwrap();
     assert_eq!(qtd_avisos, 1);
 
-    // `listar_versoes_disponiveis_cache` devolve `claude-agent-acp` (0.120.0 > versão em dados/agentes.toml).
+    // `listar_versoes_disponiveis_cache` devolve `claude-agent-acp`: 0.999.0 fica acima de qualquer versão
+    // medida em dados/agentes.toml (a comparação aqui é com a tabela viva, não com `alvos`).
     let disp_cache = listar_versoes_disponiveis_cache(&amb.srv).await;
     assert!(
         disp_cache
             .iter()
-            .any(|v| v.componente == "claude-agent-acp" && v.versao_disponivel == "0.120.0"),
-        "cache vivo deveria conter claude-agent-acp 0.120.0: {disp_cache:?}"
+            .any(|v| v.componente == "claude-agent-acp" && v.versao_disponivel == "0.999.0"),
+        "cache vivo deveria conter claude-agent-acp 0.999.0: {disp_cache:?}"
     );
 }
 
