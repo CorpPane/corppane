@@ -227,14 +227,17 @@ export function mascarar(v) {
 }
 
 /**
- * Cofres onde a pessoa pode gravar (CofreMetadados): só os locais (cofre externo dá 501) e, para
- * quem não administra, só os pessoais (o resto é 403 `acesso.requer_nivel3_admin`). O escopo da
- * chave segue o do cofre. Sem cofre na lista, o botão de guardar avisa em vez de inventar um padrão.
+ * Cofres onde a pessoa pode gravar (CofreMetadados): cofres locais e Proton Pass (que cria o item
+ * direto no Proton Pass e guarda só a referência `pass://…` no CorpPane). Outros externos ainda
+ * ficam de fora (501). Para quem não administra, só os pessoais (`acesso.requer_nivel3_admin`).
  */
 export function cofresGravaveis(lista, admin) {
-  return (Array.isArray(lista) ? lista : []).filter((c) => c && typeof c.id === 'string' && c.id
-    && txt(c.provedor, 'local_hkdf') === 'local_hkdf' && ['pessoal', 'time', 'restrito'].includes(c.escopo)
-    && (admin || c.escopo === 'pessoal'));
+  return (Array.isArray(lista) ? lista : []).filter((c) => {
+    if (!c || typeof c.id !== 'string' || !c.id) return false;
+    const prov = txt(c.provedor, 'local_hkdf');
+    if (prov !== 'local_hkdf' && prov !== 'proton_pass') return false;
+    return ['pessoal', 'time', 'restrito'].includes(c.escopo) && (admin || c.escopo === 'pessoal');
+  });
 }
 
 async function carregarCofres(sel, mapa, btCriar = null, selecionarId = '') {
@@ -255,9 +258,13 @@ async function carregarCofres(sel, mapa, btCriar = null, selecionarId = '') {
   } else {
     if (btCriar) btCriar.hidden = true;
     for (const c of lista) {
-      mapa.set(c.id, { id: c.id, escopo: c.escopo });
+      const prov = txt(c.provedor, 'local_hkdf');
+      mapa.set(c.id, { id: c.id, escopo: c.escopo, provedor: prov });
+      const nomeBase = txt(c.nome, c.id);
+      const sufProv = prov === 'proton_pass' && !/proton/i.test(nomeBase) ? ' · Proton Pass' : '';
+      const sufEsc = c.escopo === 'pessoal' ? ' (só você)' : '';
       const sufPref = preferidoId && c.id === preferidoId ? ' · Preferido' : '';
-      sel.append(h('option', { value: c.id }, `${txt(c.nome, c.id)}${c.escopo === 'pessoal' ? ' (só você)' : ''}${sufPref}`));
+      sel.append(h('option', { value: c.id }, `${nomeBase}${sufProv}${sufEsc}${sufPref}`));
     }
     const alvo = selecionarId && mapa.has(selecionarId)
       ? selecionarId
@@ -339,9 +346,9 @@ export function dialogoSegredo({ campo, aoInserir, obter, abaInicial = 'novo' } 
     selUso.addEventListener('change', () => { avisoProc.hidden = selUso.value !== 'processo'; });
 
     const painelNovo = h('div.n3a-dlg-cofre-painel', { role: 'tabpanel', 'data-painel': 'novo' },
-      h('p.apoio', 'O valor vai direto e cifrado para o cofre; no texto do chat entra só a referência <NOME>, fora do histórico e da IA.'),
+      h('p.apoio', 'O valor vai direto e cifrado para o cofre (ou salvo como item no Proton Pass); no texto do chat entra só a referência <NOME>, fora do histórico e da IA.'),
       h('label.n3a-campo', h('span', 'Nome no cofre (A-Z, 0-9 e _)'), campoNome),
-      h('label.n3a-campo', h('span', 'Valor secreto'), h('div.n3a-seg-valor-linha', campoValor, btVerValor)),
+      h('label.n3a-campo', h('span', 'Valor secreto (ou pass://… no Proton Pass)'), h('div.n3a-seg-valor-linha', campoValor, btVerValor)),
       h('label.n3a-campo', h('span', 'Cofre'), h('div.n3a-seg-cofre-linha', selCofre, btCriarCofre)),
       h('label.n3a-campo', h('span', 'Como o agente usa'), selUso),
       h('label.n3a-campo', h('span', 'Alvos permitidos (URLs, opcional)'), campoAlvos),

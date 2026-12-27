@@ -19,7 +19,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 use zeroize::Zeroizing;
 
 use crate::c5::{ErroC5, contem_controle_ou_m73, gerar_token_csprng_hex};
@@ -185,6 +186,19 @@ pub trait ResolvedorCofreExterno: Send + Sync + fmt::Debug {
         cofres_visiveis: &'a [String],
         referencia: &'a ReferenciaProtonPass,
     ) -> FutCofreExterno<'a, Zeroizing<String>>;
+
+    /// Cria um novo item customizado (campo oculto) diretamente no Proton Pass, recebendo o
+    /// valor apenas em memória/stdin (nunca em argv ou disco) e devolvendo a referência canônica
+    /// `pass://<share_id|cofre>/<item_id|titulo>/<campo>` para persistência no CorpPane.
+    fn criar_item_proton<'a>(
+        &'a self,
+        credencial: &'a str,
+        cofres_visiveis: &'a [String],
+        titulo: &'a str,
+        campo: &'a str,
+        valor: &'a str,
+        nota: &'a str,
+    ) -> FutCofreExterno<'a, ReferenciaProtonPass>;
 }
 
 /// Confere se `cofre_ou_share` está autorizado pela lista `cofres_visiveis` (vazia = todos os
@@ -335,9 +349,26 @@ impl ExecutorProtonPassCli {
         credencial: Option<&str>,
         motivo_agente: Option<&str>,
     ) -> Result<(bool, Zeroizing<String>, String), ErroC5> {
+        self.rodar_comando_com_stdin(bin, dir, args, credencial, motivo_agente, None)
+            .await
+    }
+
+    async fn rodar_comando_com_stdin(
+        &self,
+        bin: &Path,
+        dir: &DirSessaoTemporaria,
+        args: &[&str],
+        credencial: Option<&str>,
+        motivo_agente: Option<&str>,
+        stdin_dados: Option<&[u8]>,
+    ) -> Result<(bool, Zeroizing<String>, String), ErroC5> {
         let mut cmd = tokio::process::Command::new(bin);
         cmd.args(args)
-            .stdin(Stdio::null())
+            .stdin(if stdin_dados.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -379,20 +410,47 @@ impl ExecutorProtonPassCli {
             cmd.env("PROTON_PASS_PERSONAL_ACCESS_TOKEN", pat);
         }
 
-        let saida = tokio::time::timeout(self.prazo, cmd.output())
-            .await
-            .map_err(|_| {
-                ErroC5::gateway_ruim(
-                    "chave.cofre_externo_timeout",
-                    "Tempo esgotado ao consultar o Proton Pass CLI.",
-                )
-            })?
-            .map_err(|e| {
+        let saida = if let Some(dados) = stdin_dados {
+            let mut filho = cmd.spawn().map_err(|e| {
                 ErroC5::gateway_ruim(
                     "chave.cofre_externo_indisponivel",
                     format!("Falha ao iniciar pass-cli: {}", e.kind()),
                 )
             })?;
+            if let Some(mut entrada) = filho.stdin.take() {
+                let _ = entrada.write_all(dados).await;
+                let _ = entrada.shutdown().await;
+            }
+            tokio::time::timeout(self.prazo, filho.wait_with_output())
+                .await
+                .map_err(|_| {
+                    ErroC5::gateway_ruim(
+                        "chave.cofre_externo_timeout",
+                        "Tempo esgotado ao comunicar com o Proton Pass CLI.",
+                    )
+                })?
+                .map_err(|e| {
+                    ErroC5::gateway_ruim(
+                        "chave.cofre_externo_indisponivel",
+                        format!("Falha ao aguardar pass-cli: {}", e.kind()),
+                    )
+                })?
+        } else {
+            tokio::time::timeout(self.prazo, cmd.output())
+                .await
+                .map_err(|_| {
+                    ErroC5::gateway_ruim(
+                        "chave.cofre_externo_timeout",
+                        "Tempo esgotado ao consultar o Proton Pass CLI.",
+                    )
+                })?
+                .map_err(|e| {
+                    ErroC5::gateway_ruim(
+                        "chave.cofre_externo_indisponivel",
+                        format!("Falha ao iniciar pass-cli: {}", e.kind()),
+                    )
+                })?
+        };
 
         let ok = saida.status.success();
         let stdout = Zeroizing::new(String::from_utf8_lossy(&saida.stdout).into_owned());
@@ -958,6 +1016,201 @@ impl ResolvedorCofreExterno for ExecutorProtonPassCli {
             Ok(Zeroizing::new(limpo.to_owned()))
         })
     }
+
+    fn criar_item_proton<'a>(
+        &'a self,
+        credencial: &'a str,
+        cofres_visiveis: &'a [String],
+        titulo: &'a str,
+        campo: &'a str,
+        valor: &'a str,
+        nota: &'a str,
+    ) -> FutCofreExterno<'a, ReferenciaProtonPass> {
+        Box::pin(async move {
+            if valor.is_empty() || valor.len() > MAX_SEGREDO_EXTERNO_BYTES {
+                return Err(ErroC5::invalido(
+                    "chave.valor_invalido",
+                    "Valor vazio ou acima do limite permitido para gravação no Proton Pass.",
+                ));
+            }
+            let Some(bin) = self.resolver_binario() else {
+                return Err(ErroC5::gateway_ruim(
+                    "chave.cofre_externo_indisponivel",
+                    "CLI \"pass-cli\" não encontrado neste servidor para gravar no Proton Pass.",
+                ));
+            };
+
+            let titulo_limpo: String = titulo
+                .trim()
+                .chars()
+                .map(|c| {
+                    if c.is_control() || c == '/' || c == '\\' {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let titulo_ok = {
+                let t = cortar_chars(titulo_limpo.trim(), 100, false);
+                if t.is_empty() || t.starts_with('-') {
+                    "Chave CorpPane".to_owned()
+                } else {
+                    t
+                }
+            };
+            let campo_limpo: String = campo
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+                .collect();
+            let campo_ok = {
+                let c = cortar_chars(campo_limpo.trim(), 64, false);
+                if c.is_empty() || c.starts_with('-') || c == "." || c == ".." {
+                    "secret".to_owned()
+                } else {
+                    c
+                }
+            };
+            let nota_limpa: String = nota
+                .trim()
+                .chars()
+                .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
+                .collect();
+            let nota_ok = cortar_chars(nota_limpa.trim(), 400, false);
+
+            let dir = DirSessaoTemporaria::criar()?;
+            let motivo = format!("CorpPane: criar credencial {titulo_ok} no Proton Pass");
+            self.autenticar_sessao(&bin, &dir, credencial, &motivo)
+                .await?;
+
+            let (ok_list, out_list, err_list) = self
+                .rodar_comando(
+                    &bin,
+                    &dir,
+                    &["vault", "list", "--output", "json"],
+                    None,
+                    Some(&motivo),
+                )
+                .await?;
+            if !ok_list {
+                self.encerrar_sessao_best_effort(&bin, &dir).await;
+                return Err(ErroC5::gateway_ruim(
+                    "chave.cofre_externo_indisponivel",
+                    format!("Falha ao listar cofres do Proton Pass: {err_list}"),
+                ));
+            }
+            let todos = parsear_cofres_proton_json(&out_list)?;
+            let visiveis: Vec<CofreProtonResumo> = todos
+                .into_iter()
+                .filter(|c| {
+                    cofre_visivel_permitido(cofres_visiveis, &c.nome)
+                        || cofre_visivel_permitido(cofres_visiveis, &c.share_id)
+                })
+                .collect();
+            let alvo_cofre = if cofres_visiveis.is_empty() {
+                visiveis
+                    .iter()
+                    .find(|c| c.nome.eq_ignore_ascii_case("Personal"))
+                    .or_else(|| visiveis.first())
+            } else {
+                visiveis.first()
+            };
+            let Some(cofre) = alvo_cofre else {
+                self.encerrar_sessao_best_effort(&bin, &dir).await;
+                return Err(ErroC5::gateway_ruim(
+                    "cofre.proton_sem_cofre_visivel",
+                    "Nenhum cofre visível disponível no Proton Pass para gravar esta credencial.",
+                ));
+            };
+
+            let payload = json!({
+                "title": titulo_ok,
+                "note": nota_ok,
+                "sections": [
+                    {
+                        "section_name": "CorpPane",
+                        "fields": [
+                            {
+                                "field_name": campo_ok,
+                                "field_type": "hidden",
+                                "value": valor,
+                            }
+                        ]
+                    }
+                ],
+                "extra_fields": []
+            });
+            let payload_bytes = Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| {
+                ErroC5::interno(
+                    "cofre.proton_serializacao_falhou",
+                    "Não foi possível preparar o item para envio ao Proton Pass.",
+                )
+            })?);
+
+            let (ok_criar, out_criar, err_criar) = self
+                .rodar_comando_com_stdin(
+                    &bin,
+                    &dir,
+                    &[
+                        "item",
+                        "create",
+                        "custom",
+                        "--share-id",
+                        &cofre.share_id,
+                        "--from-template",
+                        "-",
+                    ],
+                    None,
+                    Some(&motivo),
+                    Some(payload_bytes.as_slice()),
+                )
+                .await?;
+            self.encerrar_sessao_best_effort(&bin, &dir).await;
+
+            if !ok_criar {
+                let err_limpo = sanitizar_erro_externo(&err_criar, valor);
+                return Err(ErroC5::gateway_ruim(
+                    "chave.cofre_externo_escrita_falhou",
+                    format!("Falha ao gravar credencial no Proton Pass: {err_limpo}"),
+                ));
+            }
+
+            let item_id = out_criar
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("")
+                .to_owned();
+            if item_id.is_empty() || item_id.chars().any(char::is_whitespace) {
+                return Err(ErroC5::gateway_ruim(
+                    "cofre.proton_resposta_invalida",
+                    "Proton Pass não devolveu o identificador do item criado.",
+                ));
+            }
+
+            let seg_cofre = if !cofre.share_id.is_empty()
+                && !cofre.share_id.starts_with('-')
+                && !cofre.share_id.contains('/')
+                && cofre.share_id.chars().count() <= MAX_SEGMENTO_PROTON_CHARS
+            {
+                cofre.share_id.as_str()
+            } else {
+                cofre.nome.as_str()
+            };
+            let seg_item = if !item_id.starts_with('-')
+                && !item_id.contains('/')
+                && item_id.chars().count() <= MAX_SEGMENTO_PROTON_CHARS
+            {
+                item_id.as_str()
+            } else {
+                titulo_ok.as_str()
+            };
+
+            ReferenciaProtonPass::parsear(&format!("pass://{seg_cofre}/{seg_item}/{campo_ok}"))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1125,5 +1378,99 @@ exit /b 1\r\n",
             .await
             .expect("resolver");
         assert_eq!(valor.as_str(), "tok_visor_ok_12345");
+    }
+
+    #[tokio::test]
+    async fn executor_proton_cria_item_via_stdin_sem_expor_segredo_em_argv() {
+        let dir_tmp = DirSessaoTemporaria::criar().expect("dir tmp");
+        let captura = dir_tmp.raiz().join("stdin.json");
+        let captura_str = captura.to_string_lossy().into_owned();
+        #[cfg(unix)]
+        let fake_bin = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = dir_tmp.raiz().join("pass-cli-create.sh");
+            std::fs::write(
+                &p,
+                format!(
+                    r#"#!/bin/sh
+if [ -z "$PROTON_PASS_AGENT_REASON" ]; then exit 1; fi
+case "$1" in
+  login|logout) exit 0 ;;
+  vault) echo '{{"vaults":[{{"share_id":"shr_personal_1","name":"Personal"}}]}}' ;;
+  item)
+    if [ "$2" = "create" ] && [ "$3" = "custom" ] && [ "$4" = "--share-id" ] && [ "$5" = "shr_personal_1" ] && [ "$6" = "--from-template" ] && [ "$7" = "-" ]; then
+      cat > "{captura_str}"
+      echo "itm_criado_abc123"
+    else
+      echo "unexpected: $*" >&2
+      exit 1
+    fi
+    ;;
+  *) exit 1 ;;
+esac
+"#
+                ),
+            )
+            .expect("escrever fake");
+            let mut perms = std::fs::metadata(&p).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).expect("chmod");
+            p
+        };
+        #[cfg(windows)]
+        let fake_bin = {
+            let p = dir_tmp.raiz().join("pass-cli-create.cmd");
+            std::fs::write(
+                &p,
+                format!(
+                    "@echo off\r\n\
+if \"%PROTON_PASS_AGENT_REASON%\"==\"\" exit /b 1\r\n\
+if \"%~1\"==\"login\" exit /b 0\r\n\
+if \"%~1\"==\"logout\" exit /b 0\r\n\
+if \"%~1\"==\"vault\" (\r\n\
+  echo {{\"vaults\":[{{\"share_id\":\"shr_personal_1\",\"name\":\"Personal\"}}]}}\r\n\
+  exit /b 0\r\n\
+)\r\n\
+if \"%~1\"==\"item\" if \"%~2\"==\"create\" if \"%~3\"==\"custom\" if \"%~4\"==\"--share-id\" if \"%~5\"==\"shr_personal_1\" if \"%~6\"==\"--from-template\" if \"%~7\"==\"-\" (\r\n\
+  more > \"{captura_str}\"\r\n\
+  echo itm_criado_abc123\r\n\
+  exit /b 0\r\n\
+)\r\n\
+exit /b 1\r\n"
+                ),
+            )
+            .expect("escrever fake cmd");
+            p
+        };
+
+        let exec = ExecutorProtonPassCli::com_binario(fake_bin);
+        let ref_criada = exec
+            .criar_item_proton(
+                "pst_test_token::secret_part",
+                &[],
+                "STRIPE_TEST_KEY",
+                "secret",
+                "sk_test_segredo_nao_em_argv_999",
+                "Criada pelo CorpPane",
+            )
+            .await
+            .expect("criar item");
+        assert_eq!(ref_criada.cofre, "shr_personal_1");
+        assert_eq!(ref_criada.item, "itm_criado_abc123");
+        assert_eq!(ref_criada.campo, "secret");
+        assert_eq!(
+            ref_criada.canonica(),
+            "pass://shr_personal_1/itm_criado_abc123/secret"
+        );
+
+        let gravado = std::fs::read_to_string(&captura).expect("ler stdin capturado");
+        let parsed: Value = serde_json::from_str(&gravado).expect("json válido");
+        assert_eq!(parsed["title"], "STRIPE_TEST_KEY");
+        assert_eq!(parsed["sections"][0]["fields"][0]["field_name"], "secret");
+        assert_eq!(parsed["sections"][0]["fields"][0]["field_type"], "hidden");
+        assert_eq!(
+            parsed["sections"][0]["fields"][0]["value"],
+            "sk_test_segredo_nao_em_argv_999"
+        );
     }
 }

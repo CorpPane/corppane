@@ -308,7 +308,7 @@ export class VistaConversas {
   cartao(s) {
     let c = this.cartoes.get(s.sessao);
     if (!c) {
-      const av = criarAvatar((s.funcionario && s.funcionario.slug) || txt(s.agente) || s.sessao, s.estado, 'm', undefined, { animar: s.estado !== 'fechada' });
+      const av = criarAvatar((s.funcionario && s.funcionario.slug) || txt(s.agente) || s.sessao, s.estado, 'm', undefined, { animar: s.estado === 'rodando' });
       const tit = h('span.cs-titulo');
       const hora = h('time.cs-hora');
       const led = h('span.led', { 'aria-hidden': 'true' });
@@ -328,7 +328,7 @@ export class VistaConversas {
       this.cartoes.set(s.sessao, c);
     }
     const st = s.estado || 'livre';
-    const animar = st !== 'fechada' && this.filtro !== 'concluidas';
+    const animar = st === 'rodando' && this.filtro !== 'concluidas';
     c.tit.textContent = txt(s.titulo) || resumoPasta(s.pasta) || s.sessao;
     c.hora.textContent = tempoRelativo(s.ultima_atividade);
     if (s.ultima_atividade) c.hora.setAttribute('datetime', s.ultima_atividade);
@@ -530,7 +530,7 @@ export class VistaPorTi {
     const gastoTxt = textoGastoCurto(s.gasto);
     return h('li.porti-item', h('article.cartao.porti-parada', { 'data-sessao': s.sessao },
       h('div.perm-cab',
-        criarAvatar(ag, st, 'm'),
+        criarAvatar(ag, st, 'm', undefined, { animar: st === 'rodando' }),
         h('div.perm-id',
           h('div.perm-sessao',
             h('strong', txt(s.titulo) || resumoPasta(s.pasta) || s.sessao),

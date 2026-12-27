@@ -634,7 +634,7 @@ export class VistaCaixa {
         classe: st === 'esperando_permissao' ? 'vez' : '',
       },
         h('div.agora-topo',
-          h('span.agente-chip', criarAvatar(ag, st, 'p'), esp ? espEl : agEl),
+          h('span.agente-chip', criarAvatar(ag, st, 'p', undefined, { animar: st === 'rodando' }), esp ? espEl : agEl),
           h('span', { classe: `selo${st === 'esperando_permissao' ? ' vez' : st === 'rodando' ? ' ok' : ''}` }, rot),
         ),
         h('div.agora-titulo', txt(s.titulo) || resumoPasta(s.pasta) || s.sessao),
@@ -655,7 +655,7 @@ export class VistaCaixa {
     const pilha = criarPilhaAvatares(principal, eq.delegados, {
       max: 4,
       tamanho: 'p',
-      animar: st !== 'fechada',
+      animar: st === 'rodando',
       clicavel: true,
       aoAbrir: abrir,
       sessaoOverflow: s.sessao,
@@ -692,7 +692,7 @@ export class VistaCaixa {
   cartaoPedido(s) {
     let c = this.cartoes.get(s.sessao);
     if (!c) {
-      const av = criarAvatar(chaveAgente(s), s.estado, 'p', undefined, { animar: s.estado !== 'fechada' });
+      const av = criarAvatar(chaveAgente(s), s.estado, 'p', undefined, { animar: s.estado === 'rodando' });
       const espEl = h('span.esp-id', { hidden: true });
       const agNome = h('span.agente-nome');
       const tit = h('span.pedido-titulo');
@@ -718,7 +718,7 @@ export class VistaCaixa {
       this.cartoes.set(s.sessao, c);
     }
     const st = s.estado || 'livre';
-    const animar = st !== 'fechada';
+    const animar = st === 'rodando';
     c.tit.textContent = txt(s.titulo) || resumoPasta(s.pasta) || s.sessao;
     const esp = rotularEspecialista(c.espEl, s);
     rotularAgente(c.agNome, s);

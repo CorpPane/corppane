@@ -21,6 +21,7 @@ import {
   sincronizarAcoesNaDuvida,
 } from './n3a-duvida-acoes.js';
 import { sincronizarChavesNaDuvida } from './n3a-duvida-chaves.js';
+import { vincularArquivosNaDuvida } from './n3a-conversa.js';
 
 /** : o "Resposta enviada: …" do cartão enquanto a resposta dada aqui vai ao servidor. */
 export function ecoRespostaDuvida(d) {
@@ -192,6 +193,7 @@ function cartaoDuvidaConversa(d, aoMudar) {
   const textoPerg = txt(d.pergunta || d.texto || d.titulo, 'Dúvida sem descrição');
   const pergunta = h('div.duv-pergunta');
   revelarEm(pergunta, textoPerg);
+  vincularArquivosNaDuvida(pergunta, { areaAtiva: txt(d.area || d.area_trabalho).trim() || estado.areaAtiva });
   // : no clique o cartão vira "Resposta enviada" sem botões; some quando a API confirma.
   const eco = ecoRespostaDuvida(d);
   const chaveRec = String(id);

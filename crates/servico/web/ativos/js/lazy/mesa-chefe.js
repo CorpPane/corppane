@@ -17,6 +17,7 @@ import { escolherMime, transcrever } from './n3a-ditado.js';
 import {
   ESCOPOS_MESA, coletarFilaMesa, montarRoteiroFalado, montarResumoEncerramento, interpretarFalaChefe,
 } from './mesa-chefe-motor.js';
+import { vincularArquivosNaDuvida } from './n3a-conversa.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -159,6 +160,10 @@ export class ControladorMesaChefe {
 
     this.aberto = false;
     this.maosLivres = true;
+    this.modo3d = Boolean(opcoes.modo3d ?? true);
+    this.palco3d = null;
+    this.carregando3d = false;
+    this.micNivel = 0;
     this.velocidade = 1;
     this.fase = 'ocioso'; // ocioso | carregando | falando | escutando | aguardando | transcrevendo | confirmando | enviando | pausado | erro
     this.mensagemErro = '';
@@ -250,6 +255,11 @@ export class ControladorMesaChefe {
       this.elRaiz.remove();
       this.elRaiz = null;
     }
+    if (this.palco3d) {
+      try { this.palco3d.destruir(); } catch { /* ignora */ }
+      this.palco3d = null;
+    }
+    this.carregando3d = false;
     if (!silencioso && this.ultimoFoco && this.ultimoFoco.isConnected && typeof this.ultimoFoco.focus === 'function') {
       try { this.ultimoFoco.focus(); } catch { /* ignora */ }
     }
@@ -615,8 +625,10 @@ export class ControladorMesaChefe {
         grav.analisador.getByteTimeDomainData(bufTempo);
         grav.analisador.getByteFrequencyData(bufFreq);
         this.desenharMedidorMic(bufFreq);
+        const rms = calcularRmsTempo(bufTempo);
+        this.micNivel = Math.min(1, rms * 6);
+        if (this.palco3d) this.palco3d.atualizarAudio({ micNivel: this.micNivel });
         if (this.maosLivres) {
-          const rms = calcularRmsTempo(bufTempo);
           if (rms >= LIMIAR_RMS_FALA) {
             grav.falaAcumMs += passoMs;
             grav.ultimaFalaEm = agora;
@@ -778,6 +790,9 @@ export class ControladorMesaChefe {
         if (this.elProgConfirmar) this.elProgConfirmar.value = conf.restanteMs;
         if (this.elTempoConfirmar) {
           this.elTempoConfirmar.textContent = `${Math.ceil(conf.restanteMs / 1000)} s`;
+        }
+        if (this.palco3d && conf.totalMs > 0) {
+          this.palco3d.atualizarAudio({ confirmarProgresso: conf.restanteMs / conf.totalMs });
         }
       }, 100);
       conf.timer = setTimeout(() => {
@@ -1008,6 +1023,57 @@ export class ControladorMesaChefe {
     }
   }
 
+  alternarModo3d() {
+    this.modo3d = !this.modo3d;
+    if (!this.modo3d && this.palco3d) {
+      try { this.palco3d.destruir(); } catch { /* ignora */ }
+      this.palco3d = null;
+    }
+    this.render();
+  }
+
+  garantirPalco3d() {
+    if (!this.modo3d || !this.aberto) return null;
+    if (this.palco3d) {
+      const prog = this.confirmacao && this.confirmacao.totalMs > 0
+        ? this.confirmacao.restanteMs / this.confirmacao.totalMs
+        : 0;
+      this.palco3d.atualizarEstado({
+        itens: this.itens,
+        chaveAtual: this.chaveAtual,
+        fase: this.fase,
+        micNivel: this.fase === 'escutando' ? this.micNivel : 0,
+        confirmarProgresso: prog,
+      });
+      return this.palco3d.el;
+    }
+    if (!this.carregando3d) {
+      this.carregando3d = true;
+      import('./mesa-chefe-3d.js').then((m) => {
+        this.carregando3d = false;
+        if (!this.aberto || !this.modo3d || this.palco3d) return;
+        this.palco3d = m.criarPalcoMesa3D({
+          doc: this.doc,
+          g: this.g,
+          aoSelecionarItem: (chave) => this.selecionarItem(chave, { falar: true }),
+          aoClicarAtivo: () => {
+            if (this.fase === 'falando') this.pausar();
+            else this.iniciarBriefing();
+          },
+          aoClicarMic: () => {
+            if (this.fase === 'escutando') this.encerrarEscutaETranscrever();
+            else if (this.fase === 'falando') this.interromperEFalar();
+            else this.iniciarEscuta();
+          },
+        });
+        this.render();
+      }).catch(() => {
+        this.carregando3d = false;
+      });
+    }
+    return null;
+  }
+
   render() {
     if (!this.elRaiz) return;
     this.elRaiz.setAttribute('data-mc-fase', this.fase);
@@ -1016,6 +1082,13 @@ export class ControladorMesaChefe {
     this.elTempoConfirmar = null;
 
     const atual = this.itemAtual();
+
+    const bt3d = botao(this.modo3d ? 'Modo 3D: ligado' : 'Modo 3D', {
+      classe: 'pequeno mc-bt-3d',
+      'aria-pressed': this.modo3d ? 'true' : 'false',
+      'data-acao': 'mc-modo-3d',
+      title: 'Mostrar ou ocultar o escritório 3D interativo com a fila de agentes',
+    }, () => this.alternarModo3d());
 
     // Cabeçalho
     const btModo = botao(this.maosLivres ? 'Mãos livres' : 'Toque pra falar', {
@@ -1061,12 +1134,15 @@ export class ControladorMesaChefe {
           h('span.mc-status', { 'data-fase': this.fase, role: 'status', 'aria-live': 'polite' }, this.rotuloFase()),
         ),
       ),
-      h('div.mc-cab-acoes', btModo, btVel, btAtualizar, btFechar),
+      h('div.mc-cab-acoes', bt3d, btModo, btVel, btAtualizar, btFechar),
     );
 
     const alerta = this.mensagemErro
       ? h('div.alerta.mc-alerta', { role: 'alert' }, this.mensagemErro)
       : null;
+
+    // Escritório 3D interativo (reutiliza o mesmo <canvas> entre renders)
+    const palco3dEl = this.garantirPalco3d();
 
     // Palco do item atual
     const palcoItem = this.renderPalcoItem(atual);
@@ -1082,6 +1158,7 @@ export class ControladorMesaChefe {
     const corpo = h('div.mc-corpo',
       h('section.mc-principal', { 'aria-label': 'Agente atual e controle de voz' },
         alerta,
+        palco3dEl,
         palcoItem,
         dock,
       ),
@@ -1148,6 +1225,7 @@ export class ControladorMesaChefe {
 
     const corpoEl = h('div.mc-item-corpo');
     revelarEm(corpoEl, atual.corpo || atual.titulo);
+    vincularArquivosNaDuvida(corpoEl, { areaAtiva: atual.area || estado.areaAtiva });
 
     const ctxEl = atual.contexto
       ? (() => {

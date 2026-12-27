@@ -1236,7 +1236,7 @@ export class Conversa {
         break;
       case 'prosa':
         it.elProsa = h('div.prosa');
-        el = h('div.turno-agente', criarAvatar(this.sessao, it.ativo ? 'rodando' : 'livre', 'p'), h('div.turno-corpo', it.elProsa));
+        el = h('div.turno-agente', criarAvatar(this.sessao, it.ativo ? 'rodando' : 'livre', 'p', undefined, { animar: Boolean(it.ativo) }), h('div.turno-corpo', it.elProsa));
         break;
       case 'raciocinio':
         it.elTexto = h('div.raciocinio-texto');
@@ -1301,7 +1301,7 @@ export class Conversa {
       renderizar(it.elProsa, it.texto);
       it.elProsa.classList.toggle('ativa', !!it.ativo);
       const av = el.querySelector('.av-casulo');
-      if (av) definirEstadoAvatar(av, it.ativo ? 'rodando' : 'livre');
+      if (av) definirEstadoAvatar(av, it.ativo ? 'rodando' : 'livre', { animar: Boolean(it.ativo) });
     } else if (it.tipo === 'raciocinio') {
       it.elTexto.textContent = it.texto;
     } else if (it.tipo === 'n3a') {

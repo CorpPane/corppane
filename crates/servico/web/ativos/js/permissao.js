@@ -85,7 +85,7 @@ function montar(el, reg) {
   const agenteId = (sessao && txt(sessao.agente)) || p.sessao || p.pedido;
   const agenteNome = (sessao && txt(sessao.agente)) || 'Agente';
   const cab = h('div.perm-cab',
-    criarAvatar(agenteId, aberto ? 'esperando_permissao' : (sessao && sessao.estado) || 'livre', 'm'),
+    criarAvatar(agenteId, aberto ? 'esperando_permissao' : (sessao && sessao.estado) || 'livre', 'm', undefined, { animar: false }),
     h('div.perm-id',
       el._contexto === 'porti' ? h('div.perm-sessao',
         h('strong', txt(sessao && sessao.titulo) || resumoPasta(sessao && sessao.pasta) || txt(p.sessao)),

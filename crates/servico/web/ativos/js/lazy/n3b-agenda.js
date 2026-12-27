@@ -335,13 +335,21 @@ export function kanban(v, itens, concluidas) {
 
 // ---------- Mudanças pedidas na fila (v1, faltando) ----------
 
+let filaMudancasAusente = false;
+
 function blocoMudancas(v) {
   const u = ui(v);
+  if (filaMudancasAusente) return null;
   if (!u.mudSit) {
     u.mudSit = 'carregando';
     pegar(`/api/v1/agenda/fila-mudancas${estado.areaAtiva ? `?area=${enc(estado.areaAtiva)}` : ''}`)
       .then(({ dados }) => { u.mudancas = listaDe(dados, 'mudancas', 'itens'); u.mudSit = 'ok'; })
-      .catch((e) => { u.mudancas = []; u.mudSit = ehFaltando(e) ? 'faltando' : 'erro'; })
+      .catch((e) => {
+        u.mudancas = [];
+        const faltando = ehFaltando(e);
+        if (faltando) filaMudancasAusente = true;
+        u.mudSit = faltando ? 'faltando' : 'erro';
+      })
       .finally(() => { if (v._visivel() && v.subvista === 'tarefas') v.render(); });
     return null;
   }

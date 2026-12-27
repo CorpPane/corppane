@@ -2528,10 +2528,15 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       assert.ok(!document.documentElement.textContent.includes(SEG) && !document.documentElement.querySelectorAll('input').some((i) => String(i.value).includes(SEG)), 'o valor não fica no DOM');
       assert.ok(!JSON.stringify(globalThis.localStorage || {}).includes(SEG) && !JSON.stringify(globalThis.sessionStorage || {}).includes(SEG), 'nem no storage');
       assert.deepEqual(m.divergencias, []);
-      // membro só grava em cofre pessoal; cofre externo fica de fora
-      const lista = [cofreMeta({ id: 'p', escopo: 'pessoal' }), cofreMeta({ id: 't', escopo: 'time' }), cofreMeta({ id: 'x', escopo: 'time', provedor: 'proton_pass' })];
+      // membro só grava em cofre pessoal; Proton Pass (escrita direta) entra para admin e outros externos ficam de fora
+      const lista = [
+        cofreMeta({ id: 'p', escopo: 'pessoal' }),
+        cofreMeta({ id: 't', escopo: 'time' }),
+        cofreMeta({ id: 'pr', escopo: 'time', provedor: 'proton_pass' }),
+        cofreMeta({ id: 'x', escopo: 'time', provedor: 'onepassword' }),
+      ];
       assert.deepEqual(cofresGravaveis(lista, false).map((c) => c.id), ['p']);
-      assert.deepEqual(cofresGravaveis(lista, true).map((c) => c.id), ['p', 't']);
+      assert.deepEqual(cofresGravaveis(lista, true).map((c) => c.id), ['p', 't', 'pr']);
       const fonte = readFileSync(js('lazy/n3a-compositor.js'), 'utf8');
       assert.ok(!fonte.includes('corpo.cofre ='), 'não manda mais `cofre`');
     });

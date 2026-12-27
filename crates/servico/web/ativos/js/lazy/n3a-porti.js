@@ -16,7 +16,7 @@ import { txt, tempoRelativo, PRODUTO, bytesUtf8, FMT_NUMERO } from '../util.js';
 import { garantirCss, inserirAntes, dialogoSegredo, ligarAlertaSegredo } from './n3a-compositor.js';
 import { marcarLeitura, podeLer, comSinal } from './n3a-leituras.js';
 import { secaoCoordenacao, contarPrecisaAcao, limparEnvios, itensComCoordenacao } from './n3a-coordenacao.js';
-import { criarContagemDesfazer, DESFAZER_MS } from './n3a-conversa.js';
+import { criarContagemDesfazer, DESFAZER_MS, vincularArquivosNaDuvida } from './n3a-conversa.js';
 import { ligarSimbolos } from './simbolos-agentes.js';
 import {
   motivoEsperaSessao, rotuloEsperandoOk, entregaLigaSessao, orqEsperandoOk, garantirCssLembrete, ligarCasca,
@@ -801,16 +801,18 @@ function renderizarFallbackLongo(alvo, bruto) {
 }
 
 /**
- * Renderiza o corpo de uma dúvida com o parser Markdown seguro do portal (CSP + Trusted Types + M-73).
+ * Renderiza o corpo de uma dúvida com o parser Markdown seguro do portal (CSP + Trusted Types + M-73),
+ * convertendo arquivos e imagens citados em chips clicáveis / prévias abrindo no leitor integrado.
  */
-export function renderizarTextoDuvida(alvo, texto) {
+export function renderizarTextoDuvida(alvo, texto, ctx = {}) {
   if (!alvo) return alvo;
   const bruto = String(texto ?? '');
   if (bytesUtf8(bruto) > MAX_BYTES_DUV) return renderizarFallbackLongo(alvo, bruto);
   const preparado = prepararMarkdownDuvida(bruto);
   if (bytesUtf8(preparado) > MAX_BYTES_DUV) return renderizarFallbackLongo(alvo, bruto);
   const res = renderizarMarkdown(preparado, { maxBytes: MAX_BYTES_DUV, maxNos: 2000, maxProf: 16 });
-  // Links internos sem handler em Por ti viram referência textual/code (nunca <a> clicável morto)
+  // Converte links internos de arquivo resolvíveis em chips clicáveis (o resto vira texto/code sem <a> morto)
+  vincularArquivosNaDuvida(res.el, ctx);
   for (const a of [...res.el.querySelectorAll('a.md-link-interno')]) {
     const cam = a.getAttribute('data-caminho-rel');
     if (cam) {
@@ -2387,8 +2389,9 @@ function cartaoDuvida(v, d) {
   const chatRotina = (card) => (!sessaoId && duvidaDeRotina(d) && !antigaOuRespondida && souPessoa() && d.pode_responder !== false
     ? { v, d, card } : null);
   const temFoco = typeof document !== 'undefined' && document.activeElement && antigo && antigo.el && typeof antigo.el.contains === 'function' && antigo.el.contains(document.activeElement);
-  // anti-clobbering: o cartão (com o que já foi digitado e o foco) é reaproveitado entre recargas
-  if (antigo && (temFoco || antigo.assin === assinatura)) {
+  const temDesfazer = Boolean(antigo && antigo.el && antigo.el.getAttribute && antigo.el.getAttribute('data-desfazer-ativo') === '1');
+  // anti-clobbering: o cartão (com o que já foi digitado, foco ou contagem ativa) é reaproveitado entre recargas
+  if (antigo && (temFoco || temDesfazer || antigo.assin === assinatura)) {
     sincronizarBotaoAbrirChatNoCab(antigo.el, sessaoId, chatRotina(() => antigo.el));
     if (!temFoco && rascunhosDuvida.has(rascunhoChave) && antigo.campo.value !== rascunhosDuvida.get(rascunhoChave)) {
       antigo.campo.value = rascunhosDuvida.get(rascunhoChave);
@@ -2410,9 +2413,16 @@ function cartaoDuvida(v, d) {
       const r = await int.executar(`/api/v1/por-ti/duvidas/${enc(d.id)}/responder`, { metodo: 'POST', corpo });
       if (r) {
         d.respondida = true;
+        d.estado = 'respondida';
+        for (const x of (Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : [])) {
+          if (x && String(x.id) === rascunhoChave) { x.respondida = true; x.estado = 'respondida'; }
+        }
+        if (v.duvEls) v.duvEls.delete(rascunhoChave);
         rascunhosDuvida.delete(rascunhoChave);
         v.n3a.cartoes.delete(chave);
         avisar('Dúvida respondida.');
+        emitir('orq-estado');
+        emitir('contador');
         v.render();
       }
     } catch (e) {
@@ -2421,6 +2431,10 @@ function cartaoDuvida(v, d) {
       if (e && e.status === 409 && !resumoDivergente(e)) {
         d.respondida = true;
         d.estado = 'respondida';
+        for (const x of (Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : [])) {
+          if (x && String(x.id) === rascunhoChave) { x.respondida = true; x.estado = 'respondida'; }
+        }
+        if (v.duvEls) v.duvEls.delete(rascunhoChave);
         rascunhosDuvida.delete(rascunhoChave);
         v.n3a.cartoes.delete(chave);
         avisar('Dúvida já respondida.');
@@ -2429,7 +2443,11 @@ function cartaoDuvida(v, d) {
         v.render();
         return;
       }
-      if (!(e instanceof ErroApi && e.status === 401)) mostrar(erro, `${mensagemAmigavel(e)}${e && e.codigo ? ` (${e.codigo})` : ''}`);
+      if (!(e instanceof ErroApi && e.status === 401)) {
+        const msgErro = `${mensagemAmigavel(e)}${e && e.codigo ? ` (${e.codigo})` : ''}`;
+        mostrar(erro, msgErro);
+        avisar(msgErro, true);
+      }
     }
   };
   const ops = Array.isArray(d.opcoes) ? d.opcoes.filter((o) => o && (typeof o === 'string' || typeof o.id === 'string')).slice(0, 12) : [];
@@ -2447,6 +2465,7 @@ function cartaoDuvida(v, d) {
     if (desfazerAtivo) return;
     const planoSubida = resolverPlanoOpcaoDuvida(d, rotulo);
     travarOpcoes(true);
+    if (el && el.setAttribute) el.setAttribute('data-desfazer-ativo', '1');
     v.n3a.desfazeres ||= new Set();
     desfazerAtivo = criarContagemDesfazer({
       rotulo: planoSubida ? `${rotulo} (executar agora)` : rotulo,
@@ -2455,6 +2474,7 @@ function cartaoDuvida(v, d) {
       aoConfirmar: async () => {
         if (desfazerAtivo) v.n3a.desfazeres.delete(desfazerAtivo.cancelar);
         desfazerAtivo = null;
+        if (el && el.removeAttribute) el.removeAttribute('data-desfazer-ativo');
         if (planoSubida) {
           const res = await executarPlanoOpcaoDuvida(d, planoSubida, rotulo, { preferirV1: true });
           if (res.ok && res.duvidaRespondida) {
@@ -2475,6 +2495,7 @@ function cartaoDuvida(v, d) {
       aoDesfazer: () => {
         if (desfazerAtivo) v.n3a.desfazeres.delete(desfazerAtivo.cancelar);
         desfazerAtivo = null;
+        if (el && el.removeAttribute) el.removeAttribute('data-desfazer-ativo');
         travarOpcoes(false);
         avisar('Envio cancelado.');
       },
@@ -2511,13 +2532,14 @@ function cartaoDuvida(v, d) {
   const textoPerg = titTxt && pergTxt && titTxt !== pergTxt
     ? `${titTxt}\n\n${pergTxt}`
     : (titTxt || pergTxt || 'Dúvida sem descrição');
+  const areaDuv = txt(d.area || d.area_trabalho).trim() || estado.areaAtiva;
   const pergEl = h('div.duv-pergunta');
-  renderizarTextoDuvida(pergEl, textoPerg);
+  renderizarTextoDuvida(pergEl, textoPerg, { areaAtiva: areaDuv });
   let ctxEl = null;
   const ctxBruto = txt(d.contexto);
   if (ctxBruto.trim()) {
     ctxEl = h('div.duv-contexto.n3a-contexto');
-    renderizarTextoDuvida(ctxEl, ctxBruto.slice(0, 4000));
+    renderizarTextoDuvida(ctxEl, ctxBruto.slice(0, 4000), { areaAtiva: areaDuv });
   }
   const elAudio = h('div.n3a-ditado', { hidden: true, role: 'status', 'aria-live': 'polite' });
   const audioCtl = souPessoa() && !antigaOuRespondida ? ligarAudioNoCampo({ campo, painel: elAudio, compacto: true, recuperar: false, aoInserir: () => rascunhosDuvida.set(rascunhoChave, campo.value) }) : null;

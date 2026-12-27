@@ -14,7 +14,10 @@ import { txt } from '../util.js';
 const RE_NOME_CHAVE = /^[A-Z0-9_]{2,64}$/;
 const RE_NOME_CANDIDATO = /\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b/g;
 const RE_PALAVRA_CHAVE_NOME = /(?:^|_)(?:KEY|TOKEN|SECRET|SENHA|PASS|API|CRED|LEITURA|WEBHOOK|PAT|AUTH)(?:_|$)/;
-const RE_PEDIDO_CREDENCIAL_TEXTO = /\b(?:chave\s+de\s+(?:teste|api)|chave\s+secreta|token\s+(?:de\s+api|somente[\s-]leitura|novo)|sk_test_|sk_live_|pedido\s+de\s+chave|tela\s+de\s+chaves|conex[õo]es\s*[›>]\s*chaves|col[ae]\s+no\s+pedido|cadastr(?:e|ar)\s+(?:a\s+chave|o\s+token|a\s+credencial)|guard(?:e|ar)\s+(?:a\s+chave|o\s+token|a\s+credencial)|inform(?:e|ar)\s+(?:a\s+chave|o\s+token|a\s+credencial)|envi(?:e|ar)\s+(?:a\s+chave|o\s+token|a\s+credencial)|forne(?:ç|c)(?:a|er)\s+(?:a\s+chave|o\s+token|a\s+credencial)|\.secrets\/[a-z0-9._-]+\.env)\b/i;
+const RE_BLOCOS_CITADOS = /<<<[\s\S]*?>>>|«[^»]{0,4000}»/g;
+const RE_PEDIDO_CREDENCIAL_FORTE = /\b(?:sk_test_|sk_live_|pedido\s+de\s+chave|tela\s+de\s+chaves|conex[õo]es\s*[›>]\s*chaves|col[ae]\s+no\s+pedido|cadastr(?:e|ar)\s+(?:a\s+chave|o\s+token|a\s+credencial)|guard(?:e|ar)\s+(?:a\s+chave|o\s+token|a\s+credencial|no\s+cofre)|inform(?:e|ar)\s+(?:a\s+chave|o\s+token|a\s+credencial)|envi(?:e|ar)\s+(?:a\s+chave|o\s+token|a\s+credencial)|forne(?:ç|c)(?:a|er)\s+(?:a\s+chave|o\s+token|a\s+credencial)|copi[ae]\s+(?:a\s+chave\s+secreta|o\s+token)|\.secrets\/[a-z0-9._-]+\.env)\b/i;
+const RE_CREDENCIAL_COM_ACAO = /\b(?:chave\s+de\s+(?:teste|api)|chave\s+secreta|token\s+(?:de\s+api|somente[\s-]leitura|novo))\b/i;
+const RE_ACAO_GUARDAR_COFRE = /\b(?:col[ae]r?\b|cadastr|guard|cofre|pedido|conex[õo]es|tela\s+de\s+chaves|adicionar\s+chave|salvar\s+(?:a\s+)?chave)\b/i;
 const RE_URL_BRUTA = /\bhttps:\/\/[^\s),;'"<>`\]}]+/gi;
 const RE_DESTINO_URL = /(?:destino(?:\s+a\s+liberar)?|alvos?(?:\s+permitidos?)?)\s*:?\s*(https:\/\/[^\s),;'"<>`\]}]+)/gi;
 const RE_HOST_PAINEL = /^(?:dashboard|console|app|portal|account|accounts|myaccount|settings)\./i;
@@ -141,26 +144,35 @@ export function combinarPedidosComDuvida(d, pedidos = [], sessaoId = '') {
   return res;
 }
 
+function textoPrincipalSemCitacoes(d) {
+  const principal = [txt(d && d.titulo), txt(d && d.pergunta), txt(d && d.texto)]
+    .filter(Boolean)
+    .join('\n');
+  return principal.replace(RE_BLOCOS_CITADOS, ' ');
+}
+
 /**
- * Detecta quando o texto da dúvida pede para a pessoa cadastrar/colar uma chave ou credencial,
- * mesmo sem haver `chaves_pedidos` pendente.
+ * Detecta quando o texto principal da dúvida pede para a pessoa cadastrar/colar uma chave ou
+ * credencial no cofre, mesmo sem haver `chaves_pedidos` pendente. Ignora blocos citados
+ * (`<<<...>>>` / `«...»`, como rascunhos de suporte) e texto interno de `contexto`.
  */
 export function detectarCredencialNoTexto(d) {
-  const texto = textoCompletoDuvida(d);
-  if (!texto) return null;
+  const textoPrincipal = textoPrincipalSemCitacoes(d);
+  if (!textoPrincipal.trim()) return null;
   let nomeSugerido = '';
-  for (const m of texto.matchAll(RE_NOME_CANDIDATO)) {
+  for (const m of textoPrincipal.matchAll(RE_NOME_CANDIDATO)) {
     const cand = m[1];
     if (RE_NOME_CHAVE.test(cand) && RE_PALAVRA_CHAVE_NOME.test(cand)) {
       nomeSugerido = cand;
       break;
     }
   }
-  const citaCredencial = RE_PEDIDO_CREDENCIAL_TEXTO.test(texto);
-  const contextoSalvar = /\b(?:cole|colar|cadastr|guard|inform|envi|adicion|cri[ae]|cofre|chaves?)\b/i.test(texto);
-  if (!citaCredencial && !(nomeSugerido && contextoSalvar)) return null;
-  const linkOnde = extrairLinkOnde(texto);
-  const alvos = extrairAlvosSugeridos(texto, linkOnde ? [linkOnde] : []);
+  const pedidoForte = RE_PEDIDO_CREDENCIAL_FORTE.test(textoPrincipal);
+  const mencaoComAcao = RE_CREDENCIAL_COM_ACAO.test(textoPrincipal) && RE_ACAO_GUARDAR_COFRE.test(textoPrincipal);
+  const nomeComAcao = Boolean(nomeSugerido) && RE_ACAO_GUARDAR_COFRE.test(textoPrincipal);
+  if (!pedidoForte && !mencaoComAcao && !nomeComAcao) return null;
+  const linkOnde = extrairLinkOnde(textoPrincipal);
+  const alvos = extrairAlvosSugeridos(textoPrincipal, linkOnde ? [linkOnde] : []);
   return {
     nomeSugerido,
     alvos,
@@ -263,9 +275,6 @@ export async function guardarPedidoChaveNaDuvida(pedido, {
   const v = String(valor || '');
   if (!v.trim()) return { ok: false, erro: 'Informe o valor da credencial.' };
   if (!cofre || !cofre.id) return { ok: false, erro: 'Escolha um cofre de destino.' };
-  if (cofre.provedor === 'proton_pass' && !v.trim().startsWith('pass://')) {
-    return { ok: false, erro: 'Para Proton Pass, informe a referência no formato pass://<Cofre>/<Item>/<Campo>.' };
-  }
   const obterDesafio = obterDesafioImpl || (await import('./n4t-desafio.js')).obterDesafio;
   const tipoDesafio = pedido.app_slug ? 'admin_nivel3' : 'titular_reauth';
   const desafio = await obterDesafio(tipoDesafio, {
@@ -319,9 +328,6 @@ export async function criarChaveNaDuvida({
   const v = String(valor || '');
   if (!v.trim()) return { ok: false, erro: 'Informe o valor da credencial.' };
   if (!cofre || !cofre.id) return { ok: false, erro: 'Escolha um cofre de destino.' };
-  if (cofre.provedor === 'proton_pass' && !v.trim().startsWith('pass://')) {
-    return { ok: false, erro: 'Para Proton Pass, informe a referência no formato pass://<Cofre>/<Item>/<Campo>.' };
-  }
   const escopo = txt(cofre.escopo, 'pessoal');
   const dono_ou_app_id = escopo === 'pessoal'
     ? (txt(estado.eu && estado.eu.pessoa) || null)
@@ -427,12 +433,14 @@ function construirCartaoInline({
     })
     : null;
 
+  const placeholderValor = (c) => (c && c.provedor === 'proton_pass'
+    ? (nomeInicial ? `Cole o segredo de ${nomeInicial} (salva no Proton Pass) ou pass://…` : 'Cole o segredo (salva no Proton Pass) ou pass://<Cofre>/<Item>/<Campo>')
+    : (nomeInicial ? `Cole o valor secreto de ${nomeInicial}` : 'Cole aqui o token ou chave secreta'));
+
   const campoValor = h('input.campo.mono', {
     type: 'password',
     maxlength: '16384',
-    placeholder: cofreAtual()?.provedor === 'proton_pass'
-      ? 'pass://<Cofre>/<Item>/<Campo>'
-      : (nomeInicial ? `Cole o valor secreto de ${nomeInicial}` : 'Cole aqui o token ou chave secreta'),
+    placeholder: placeholderValor(cofreAtual()),
     'aria-label': nomeInicial ? `Valor secreto de ${nomeInicial}` : 'Valor secreto da credencial',
     'data-campo': 'duvida-chave-valor',
     autocomplete: 'new-password',
@@ -461,10 +469,7 @@ function construirCartaoInline({
     on: {
       change: (e) => {
         cofreSelId = e.target.value;
-        const c = cofreAtual();
-        campoValor.placeholder = c && c.provedor === 'proton_pass'
-          ? 'pass://<Cofre>/<Item>/<Campo>'
-          : (nomeInicial ? `Cole o valor secreto de ${nomeInicial}` : 'Cole aqui o token ou chave secreta');
+        campoValor.placeholder = placeholderValor(cofreAtual());
       },
     },
   }, cofres.length
