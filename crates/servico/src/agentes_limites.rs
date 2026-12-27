@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use axum::Extension;
@@ -1110,12 +1111,11 @@ async fn reconciliar_leitura_uso(
     );
     let liberou = matches!(novo_estado, "livre" | "aviso_80");
     if era_limitado && liberou {
-        let antecipadas =
+        let _ =
             antecipar_esperas_do_grupo(pool, &conta.provedor, &conta.conta_id, grupo_cota, agora)
                 .await;
-        if antecipadas > 0 {
-            srv.agentes.acordar_esperas.notify_one();
-        }
+        srv.agentes.limpar_recuperacao_paradas();
+        srv.agentes.acordar_esperas.notify_one();
     }
 
     // : histórico semanal por conta e grupo (pico de uso).
@@ -1881,11 +1881,36 @@ async fn aplicar_failover_ou_espera(
     tipo_limite: &str,
     modelo_atual: Option<&str>,
     volta_em_opt: Option<i64>,
-) {
+) -> bool {
     // A10 (revisão R1): serializa failover contra `PUT /sessoes/{s}/conta`, `sessao.enviar`, `sessao.fechar` e retomada.
     let trava = srv.agentes.trava_sessao(sessao_id);
     let _guarda_sessao = trava.lock().await;
+    aplicar_failover_ou_espera_travada(
+        srv,
+        no_id,
+        sessao_id,
+        conta_atual,
+        grupo_atual,
+        tipo_limite,
+        modelo_atual,
+        volta_em_opt,
+    )
+    .await
+}
 
+/// Executa failover/espera assumindo que o chamador já segura `srv.agentes.trava_sessao(sessao_id)`.
+/// Devolve `true` quando a sessão foi migrada/retomada de imediato (ou já havia sido movida).
+#[allow(clippy::too_many_arguments)]
+async fn aplicar_failover_ou_espera_travada(
+    srv: &Arc<Srv>,
+    no_id: &str,
+    sessao_id: &str,
+    conta_atual: &ContaLimiteInfo,
+    grupo_atual: &str,
+    tipo_limite: &str,
+    modelo_atual: Option<&str>,
+    volta_em_opt: Option<i64>,
+) -> bool {
     let pool = srv.banco.pool_nucleo();
     let agora = util::agora_unix();
 
@@ -1893,13 +1918,13 @@ async fn aplicar_failover_ou_espera(
     let sess_opt = srv.banco.ler::<Value>(SESSOES, sessao_id).ok().flatten();
     if let Some(ref s) = sess_opt {
         if matches!(s["estado"].as_str(), Some("fechada" | "encerrada")) {
-            return;
+            return false;
         }
         if let Some(no_s) = s["no"].as_str()
             && !no_s.is_empty()
             && no_s != no_id
         {
-            return;
+            return false;
         }
     }
     let vinculo_atual: Option<(String, String)> = sqlx::query_as(
@@ -1914,7 +1939,7 @@ async fn aplicar_failover_ou_espera(
         Some((p, cid_atual)) => {
             if cid_atual != conta_atual.conta_id {
                 // H7(1): outra troca (failover concorrente ou manual) já moveu a sessão para outra conta.
-                return;
+                return false;
             }
             p
         }
@@ -1924,9 +1949,14 @@ async fn aplicar_failover_ou_espera(
             .map(str::to_owned)
         {
             Some(p) => p,
-            None => return,
+            None => return false,
         },
     };
+
+    let conta_indisponivel = matches!(
+        tipo_limite,
+        "falta_login" | "verificacao_pendente" | "sem_licenca"
+    );
 
     // Marca a conta atual como já tentada nesta parada (em `limitado_modelo` chaveia só por
     // `(conta, modelo)` para liberar outros modelos da mesma conta; nos demais, a conta toda).
@@ -2033,7 +2063,7 @@ async fn aplicar_failover_ou_espera(
             )
             .await
             {
-                return;
+                return true;
             }
             ja_tentadas = srv.agentes.marcar_e_listar_tentadas_parada(
                 sessao_id,
@@ -2044,7 +2074,8 @@ async fn aplicar_failover_ou_espera(
 
     // Passo 1.5: quando nenhuma outra conta livre do mesmo provedor assumiu,
     // avalia redefinição gratuita de limite ("Reset for free" / banked reset) conforme política.
-    if tipo_limite != "credito_aparte"
+    if !conta_indisponivel
+        && tipo_limite != "credito_aparte"
         && crate::agentes_redefinicao::tentar_redefinicao_no_limite(
             srv,
             &pessoa,
@@ -2067,7 +2098,7 @@ async fn aplicar_failover_ou_espera(
         });
         srv.avisar_persistido("limite.troca_aplicada", ev_dados, &pessoa, no_id);
         retomar_turno_pos_failover(srv, no_id, sessao_id, None).await;
-        return;
+        return true;
     }
 
     // Passo 2 (`C6-20.3(2)`): atualiza a lista `reserva` pela equipe antes de decidir (garante
@@ -2144,7 +2175,7 @@ async fn aplicar_failover_ou_espera(
                     )
                     .await
                     {
-                        ResultadoCrossFailover::Sucesso => return,
+                        ResultadoCrossFailover::Sucesso => return true,
                         ResultadoCrossFailover::OpcaoModeloIndisponivel => break,
                         ResultadoCrossFailover::FalhaConta => {
                             ja_tentadas = srv.agentes.marcar_e_listar_tentadas_parada(
@@ -2161,7 +2192,8 @@ async fn aplicar_failover_ou_espera(
         // 2a. Tenta a própria `conta_atual` se o grupo ou modelo alternativo está livre e sem restrição.
         let muda_grupo_ou_modelo =
             op_grupo != grupo_atual || (op_modelo.is_some() && op_modelo != modelo_ef);
-        if muda_grupo_ou_modelo
+        if !conta_indisponivel
+            && muda_grupo_ou_modelo
             && conta_elegivel_e_livre_para_modelo(
                 pool,
                 &pessoa,
@@ -2187,7 +2219,7 @@ async fn aplicar_failover_ou_espera(
             )
             .await
         {
-            return;
+            return true;
         }
 
         // 2b. Percorre todas as contas elegíveis da fila (`entra = 1`) para a opção de reserva (`H7(3)`).
@@ -2220,7 +2252,7 @@ async fn aplicar_failover_ou_espera(
                 )
                 .await
                 {
-                    return;
+                    return true;
                 }
                 ja_tentadas = srv.agentes.marcar_e_listar_tentadas_parada(
                     sessao_id,
@@ -2251,17 +2283,18 @@ async fn aplicar_failover_ou_espera(
                 continue;
             }
             let cand_grupo = normalizar_grupo_cota(&conta_atual.provedor, None, Some(cand_mod));
-            if conta_elegivel_e_livre_para_modelo(
-                pool,
-                &pessoa,
-                no_id,
-                &conta_atual.provedor,
-                &conta_atual.conta_id,
-                &cand_grupo,
-                Some(cand_mod),
-                agora,
-            )
-            .await
+            if !conta_indisponivel
+                && conta_elegivel_e_livre_para_modelo(
+                    pool,
+                    &pessoa,
+                    no_id,
+                    &conta_atual.provedor,
+                    &conta_atual.conta_id,
+                    &cand_grupo,
+                    Some(cand_mod),
+                    agora,
+                )
+                .await
                 && executar_troca_modelo_mesma_conta(
                     srv,
                     no_id,
@@ -2276,7 +2309,7 @@ async fn aplicar_failover_ou_espera(
                 )
                 .await
             {
-                return;
+                return true;
             }
             let candidatas = listar_contas_fila_livres(
                 pool,
@@ -2306,12 +2339,77 @@ async fn aplicar_failover_ou_espera(
                 )
                 .await
                 {
-                    return;
+                    return true;
                 }
                 ja_tentadas = srv.agentes.marcar_e_listar_tentadas_parada(
                     sessao_id,
                     &chave_tentativa_failover(&cand.conta_id, Some(cand_mod)),
                 );
+            }
+        }
+    }
+
+    // Passo 2d: conversa manual sem lista `reserva` e sem conta livre no provedor atual ->
+    // tenta automaticamente outro provedor elegível com conta ativa/pronta/livre neste nó
+    // (respeitando `serve_rotina` / `rotinas_suportadas`).
+    if reserva.is_empty() && troca_automatica == 1 {
+        const PROVEDORES_FALLBACK: &[&str] = &[
+            "claude",
+            "antigravity",
+            "codex",
+            "deepseek",
+            "gemini",
+            "opencode",
+        ];
+        for &prov_cand in PROVEDORES_FALLBACK {
+            if prov_cand == conta_atual.provedor {
+                continue;
+            }
+            if serve_rotina && !CatalogoAgentes::global().rotinas_suportadas(prov_cand) {
+                if !pulados_sem_rotina.iter().any(|p| p == prov_cand) {
+                    pulados_sem_rotina.push(prov_cand.to_owned());
+                }
+                continue;
+            }
+            let op_grupo = normalizar_grupo_cota(prov_cand, None, None);
+            let candidatas = listar_candidatas_cross_agente(
+                pool,
+                &pessoa,
+                no_id,
+                prov_cand,
+                &op_grupo,
+                None,
+                &ja_tentadas,
+                estrategia,
+                agora,
+            )
+            .await;
+            for cand in candidatas {
+                match executar_troca_outro_agente_failover(
+                    srv,
+                    no_id,
+                    sessao_id,
+                    &pessoa,
+                    &conta_atual.provedor,
+                    &conta_atual.conta_id,
+                    &cand,
+                    prov_cand,
+                    &op_grupo,
+                    None,
+                    None,
+                    agora,
+                )
+                .await
+                {
+                    ResultadoCrossFailover::Sucesso => return true,
+                    ResultadoCrossFailover::OpcaoModeloIndisponivel => break,
+                    ResultadoCrossFailover::FalhaConta => {
+                        ja_tentadas = srv.agentes.marcar_e_listar_tentadas_parada(
+                            sessao_id,
+                            &chave_tentativa_failover(&cand.conta_id, None),
+                        );
+                    }
+                }
             }
         }
     }
@@ -2330,9 +2428,12 @@ async fn aplicar_failover_ou_espera(
 
     // Passo 3 (`C6-21.1`): nenhuma opção livre -> grava espera durável em `agenda_esperas_limite`
     // se `esperar_no_limite == 1` (ou a conversa é de rotina: ela espera a cota em vez de ir a
-    // agente sem rotina) e o bloqueio tem volta temporal (nunca para `credito_aparte`).
-    if (esperar_no_limite != 1 && !serve_rotina) || tipo_limite == "credito_aparte" {
-        return;
+    // agente sem rotina) e o bloqueio tem volta temporal (nunca para `credito_aparte` nem falha de login).
+    if (esperar_no_limite != 1 && !serve_rotina)
+        || tipo_limite == "credito_aparte"
+        || conta_indisponivel
+    {
+        return false;
     }
 
     let motivo_limite = match tipo_limite {
@@ -2381,6 +2482,168 @@ async fn aplicar_failover_ou_espera(
         agora,
     )
     .await;
+    false
+}
+
+async fn resolver_conta_por_id(pool: &SqlitePool, conta_id: &str) -> Option<ContaLimiteInfo> {
+    let row = sqlx::query(
+        "SELECT conta_id, provedor, escopo_conta, dono_pessoa, apelido, estado_conta, ciclo \
+           FROM agentes_contas WHERE conta_id = ?1",
+    )
+    .bind(conta_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()?;
+    Some(ContaLimiteInfo {
+        conta_id: row.try_get("conta_id").ok()?,
+        provedor: row.try_get("provedor").ok()?,
+        escopo_conta: row.try_get("escopo_conta").ok()?,
+        dono_pessoa: row.try_get("dono_pessoa").ok().flatten(),
+        apelido: row.try_get("apelido").ok()?,
+        estado_conta: row.try_get("estado_conta").ok()?,
+        ciclo: row.try_get("ciclo").ok()?,
+    })
+}
+
+fn tipo_limite_de_motivo_parada(motivo: &str) -> &'static str {
+    match motivo.trim() {
+        "falta_login" => "falta_login",
+        "verificacao_pendente" => "verificacao_pendente",
+        "sem_licenca" => "sem_licenca",
+        "credito_aparte" => "credito_aparte",
+        "limitado_modelo" | "limite_modelo" => "limitado_modelo",
+        _ => "limitado",
+    }
+}
+
+/// Aciona failover imediato quando uma sessão entra em `parada_no_limite` sem evento `limite`
+/// no mesmo lote (ex.: `falta_login`, `verificacao_pendente` ou motor antigo que emitiu
+/// `conta.estado` sem `sessao`).
+pub async fn ao_sessao_estado(
+    srv: &Arc<Srv>,
+    no_id: &str,
+    ev: &Value,
+    sessoes_com_limite: &HashSet<&str>,
+) {
+    if ev["dados"]["estado"].as_str() != Some("parada_no_limite") {
+        return;
+    }
+    let Some(sessao_id) = ev["sessao"].as_str().filter(|s| util::id_valido(s)) else {
+        return;
+    };
+    if sessoes_com_limite.contains(sessao_id) {
+        return;
+    }
+    let pool = srv.banco.pool_nucleo();
+    let Some(conta) = resolver_conta_do_evento_limite(pool, no_id, None, Some(sessao_id)).await
+    else {
+        return;
+    };
+    if conta.ciclo == "removendo" {
+        return;
+    }
+    let sess = srv.banco.ler::<Value>(SESSOES, sessao_id).ok().flatten();
+    let modelo = sess
+        .as_ref()
+        .and_then(|s| s["modelo"].as_str())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned);
+    let grupo = normalizar_grupo_cota(&conta.provedor, None, modelo.as_deref());
+    let motivo_raw = ev["dados"]["motivo"].as_str().unwrap_or("");
+    let tipo_lim = tipo_limite_de_motivo_parada(motivo_raw).to_owned();
+    let srv_f = srv.clone();
+    let no_f = no_id.to_owned();
+    let sid_f = sessao_id.to_owned();
+    tokio::spawn(async move {
+        let _ = aplicar_failover_ou_espera(
+            &srv_f,
+            &no_f,
+            &sid_f,
+            &conta,
+            &grupo,
+            &tipo_lim,
+            modelo.as_deref(),
+            None,
+        )
+        .await;
+    });
+}
+
+/// Quando `conta.estado` marca uma conta como indisponível (`falta_login`, `verificacao_pendente`),
+/// migra imediatamente `sessao_ev` (se houver) e quaisquer sessões dessa conta já em
+/// `parada_no_limite` neste nó para a próxima conta saudável da fila ou lista de reserva.
+pub async fn disparar_failover_conta_indisponivel(
+    srv: &Arc<Srv>,
+    no_id: &str,
+    conta_id: &str,
+    sessao_ev: Option<&str>,
+    motivo: &str,
+) {
+    if !srv.conectado(no_id) || srv.desligando.load(Ordering::SeqCst) {
+        return;
+    }
+    let pool = srv.banco.pool_nucleo();
+    let Some(conta) = resolver_conta_por_id(pool, conta_id).await else {
+        return;
+    };
+    if conta.ciclo == "removendo" {
+        return;
+    }
+
+    let mut alvos: Vec<String> = Vec::new();
+    if let Some(sid) = sessao_ev.filter(|s| util::id_valido(s)) {
+        alvos.push(sid.to_owned());
+    }
+    let paradas: Vec<String> = sqlx::query_scalar(
+        "SELECT ac.sessao_id \
+           FROM agentes_contas_conversas ac \
+           JOIN servico_sessoes ss ON ss.sessao_id = ac.sessao_id \
+          WHERE ac.conta_id = ?1 AND ac.no_id = ?2 \
+            AND ss.no_id = ?2 AND ss.estado = 'parada_no_limite' \
+          ORDER BY ss.atualizado_em DESC LIMIT 16",
+    )
+    .bind(conta_id)
+    .bind(no_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    for sid in paradas {
+        if util::id_valido(&sid) && !alvos.iter().any(|x| x == &sid) {
+            alvos.push(sid);
+        }
+    }
+    if alvos.is_empty() {
+        return;
+    }
+
+    let srv_f = srv.clone();
+    let no_f = no_id.to_owned();
+    let motivo_f = motivo.to_owned();
+    tokio::spawn(async move {
+        for sid in alvos {
+            let sess = srv_f.banco.ler::<Value>(SESSOES, &sid).ok().flatten();
+            let modelo = sess
+                .as_ref()
+                .and_then(|s| s["modelo"].as_str())
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned);
+            let grupo = normalizar_grupo_cota(&conta.provedor, None, modelo.as_deref());
+            let _ = aplicar_failover_ou_espera(
+                &srv_f,
+                &no_f,
+                &sid,
+                &conta,
+                &grupo,
+                &motivo_f,
+                modelo.as_deref(),
+                None,
+            )
+            .await;
+        }
+    });
 }
 
 /// Aviso no sino: a rotina parou no limite e não trocou para agente sem rotina; espera a cota.
@@ -2534,7 +2797,7 @@ async fn listar_contas_fila_livres(
              ON q.provedor = c.provedor AND q.conta_id = c.conta_id AND q.grupo_cota = ?4 \
             AND q.escopo_conta = c.escopo_conta AND q.dono_pessoa IS c.dono_pessoa \
           WHERE fi.pessoa = ?1 AND fi.entra = 1 AND c.provedor = ?2 \
-            AND c.estado_conta = 'ativa' AND c.ciclo = 'vigente' \
+            AND c.estado_conta = 'ativa' AND c.pausada = 0 AND c.ciclo = 'vigente' \
             AND NOT EXISTS ( \
                 SELECT 1 FROM agentes_provedores_nos pn \
                  WHERE pn.no_id = ?3 AND pn.provedor = c.provedor AND pn.estado = 'desligado' \
@@ -2569,7 +2832,7 @@ async fn listar_contas_fila_livres(
             AND q.escopo_conta = c.escopo_conta AND q.dono_pessoa IS c.dono_pessoa \
           WHERE v.pessoa = ?1 AND c.provedor = ?2 \
             AND c.tipo IN ('login_assinatura', 'token_longo') \
-            AND c.estado_conta = 'ativa' AND c.ciclo = 'vigente' \
+            AND c.estado_conta = 'ativa' AND c.pausada = 0 AND c.ciclo = 'vigente' \
             AND NOT EXISTS ( \
                 SELECT 1 FROM agentes_fila_itens fi2 \
                  WHERE fi2.pessoa = ?1 AND fi2.conta_id = c.conta_id \
@@ -2615,7 +2878,7 @@ async fn listar_contas_fila_livres(
         )
     });
 
-    let automaticas = filtrar_candidatas_fila_rows(
+    let mut automaticas = filtrar_candidatas_fila_rows(
         pool,
         rows_auto,
         provedor,
@@ -2626,6 +2889,16 @@ async fn listar_contas_fila_livres(
         1_000_000,
     )
     .await;
+    automaticas.sort_by(|a, b| {
+        comparar_por_estrategia(
+            estrategia,
+            &a.metricas,
+            &a.conta_id,
+            &b.metricas,
+            &b.conta_id,
+            agora,
+        )
+    });
     candidatas.extend(automaticas);
     candidatas
 }
@@ -2655,7 +2928,7 @@ async fn conta_elegivel_e_livre_para_modelo(
              ON q.provedor = c.provedor AND q.conta_id = c.conta_id AND q.grupo_cota = ?4 \
             AND q.escopo_conta = c.escopo_conta AND q.dono_pessoa IS c.dono_pessoa \
           WHERE v.pessoa = ?1 AND c.conta_id = ?2 AND c.provedor = ?5 \
-            AND c.estado_conta = 'ativa' AND c.ciclo = 'vigente' \
+            AND c.estado_conta = 'ativa' AND c.pausada = 0 AND c.ciclo = 'vigente' \
             AND NOT EXISTS ( \
                 SELECT 1 FROM agentes_provedores_nos pn \
                  WHERE pn.no_id = ?3 AND pn.provedor = c.provedor AND pn.estado = 'desligado' \
@@ -2834,7 +3107,9 @@ async fn executar_troca_perfil_failover(
     let sessao_acp_renovada = matches!(
         resp,
         Ok(crate::comandos::Resultado::Resposta(ref v))
-            if v["resultado"]["sessao_acp_renovada"] == true || v["sessao_acp_renovada"] == true
+            if v["resultado"]["sessao_acp_renovada"] == true
+                || v["sessao_acp_renovada"] == true
+                || v["resultado"]["reiniciou_processo"].as_bool() == Some(false)
     );
 
     let _ = srv.agentes.marcar_e_listar_tentadas_parada(
@@ -4575,6 +4850,414 @@ pub async fn tentar_retornar_a_primaria_antes_de_enviar(
     );
 }
 
+async fn ler_politica_fila_pessoa(
+    pool: &SqlitePool,
+    pessoa: &str,
+) -> (bool, bool, EstrategiaFila) {
+    let cfg_opt: Option<(i64, i64, String)> = sqlx::query_as(
+        "SELECT troca_automatica, esperar_no_limite, estrategia \
+           FROM agentes_fila_config WHERE pessoa = ?1",
+    )
+    .bind(pessoa)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    match cfg_opt {
+        Some((troca, esperar, est_s)) => (
+            troca == 1,
+            esperar == 1,
+            EstrategiaFila::parse(&est_s).unwrap_or_else(EstrategiaFila::padrao),
+        ),
+        None => {
+            let troca_emp: Option<String> = sqlx::query_scalar(
+                "SELECT valor FROM empresa_config WHERE chave = 'troca_no_limite' LIMIT 1",
+            )
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+            let troca_fallback = troca_emp
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            (troca_fallback, false, EstrategiaFila::padrao())
+        }
+    }
+}
+
+/// Troca preventiva antes de `sessao.enviar` / `fila.promover`: se a conta vinculada à sessão
+/// está com login vencido, verificação pendente, pausada, limitada ou modelo restrito, migra
+/// para a melhor conta saudável da fila antes de acordar o agente.
+/// **Pré-condição:** deve ser chamada com `srv.agentes.trava_sessao(sessao_id)` já adquirida.
+pub async fn assegurar_conta_saudavel_antes_de_enviar(
+    srv: &Arc<Srv>,
+    sessao_id: &str,
+    pessoa_chamador: &str,
+) -> bool {
+    let Ok(Some(sess)) = srv.banco.ler::<Value>(SESSOES, sessao_id) else {
+        return false;
+    };
+    if matches!(
+        sess["estado"].as_str(),
+        Some("rodando" | "esperando_permissao" | "fechada" | "encerrada")
+    ) {
+        return false;
+    }
+    let Some(no_id) = sess["no"].as_str().filter(|s| util::id_valido(s)) else {
+        return false;
+    };
+    let Some(provedor) = sess["agente"].as_str().filter(|s| provedor_valido(s)) else {
+        return false;
+    };
+    if !srv.conectado(no_id) {
+        return false;
+    }
+
+    let pool = srv.banco.pool_nucleo();
+    if !no_ativo_e_provedor_ligado(pool, no_id, provedor).await {
+        return false;
+    }
+    let conv: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT pessoa, conta_id FROM agentes_contas_conversas WHERE sessao_id = ?1",
+    )
+    .bind(sessao_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let Some((pessoa_conv, Some(conta_atual))) = conv else {
+        return false;
+    };
+    let pessoa = if !pessoa_conv.trim().is_empty() {
+        pessoa_conv
+    } else {
+        sess["dono_sessao"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(pessoa_chamador)
+            .to_owned()
+    };
+
+    let (troca_auto, _, estrategia) = ler_politica_fila_pessoa(pool, &pessoa).await;
+    if !troca_auto {
+        return false;
+    }
+
+    let agora = util::agora_unix();
+    let modelo_opt = sess["modelo"].as_str().filter(|s| !s.is_empty());
+    let grupo = normalizar_grupo_cota(provedor, None, modelo_opt);
+    if conta_elegivel_e_livre_para_modelo(
+        pool,
+        &pessoa,
+        no_id,
+        provedor,
+        &conta_atual,
+        &grupo,
+        modelo_opt,
+        agora,
+    )
+    .await
+    {
+        return false;
+    }
+
+    let mut ja_tentadas = HashSet::new();
+    ja_tentadas.insert(conta_atual.clone());
+    let candidatas = listar_contas_fila_livres(
+        pool,
+        &pessoa,
+        no_id,
+        provedor,
+        &grupo,
+        modelo_opt,
+        &ja_tentadas,
+        estrategia,
+        agora,
+    )
+    .await;
+
+    for cand in candidatas {
+        let perfil_ef = if cand.tipo == "chave_api" {
+            match assegurar_perfil_chave_api_no_no(srv, no_id, provedor, &cand.conta_id, &pessoa)
+                .await
+            {
+                Ok(p) => p,
+                Err(_) => continue,
+            }
+        } else if cand.tipo == "sem_conta" {
+            match assegurar_perfil_sem_conta_no_no(srv, no_id, provedor, &cand.conta_id, &pessoa)
+                .await
+            {
+                Ok(p) => p,
+                Err(_) => continue,
+            }
+        } else {
+            cand.perfil_nome.clone()
+        };
+        let _guarda_chave = if cand.tipo == "chave_api" {
+            Some(GuardaAberturaChaveEmVoo::entrar(
+                srv.agentes.clone(),
+                no_id,
+                &perfil_ef,
+                &cand.conta_id,
+                &pessoa,
+            ))
+        } else {
+            None
+        };
+        let resp = encaminhar_no(
+            srv,
+            no_id,
+            "sessao.trocar_perfil",
+            json!({ "sessao": sessao_id, "perfil": perfil_ef }),
+            Duration::from_secs(srv.cfg.prazo_comando_s.min(20)),
+        )
+        .await;
+        drop(_guarda_chave);
+        if !matches!(resp, Ok(crate::comandos::Resultado::Resposta(ref v)) if v["ok"] == true) {
+            continue;
+        }
+        let _ = registrar_conta_da_conversa(
+            srv,
+            sessao_id,
+            &pessoa,
+            no_id,
+            provedor,
+            &cand.conta_id,
+            "contingencia",
+        )
+        .await;
+        srv.agentes.limpar_tentadas_parada(sessao_id);
+        let sid_p = sessao_id.to_owned();
+        let perf_p = perfil_ef;
+        let _ = srv.banco.transacao(move |tx| {
+            if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &sid_p)? {
+                s["perfil"] = json!(perf_p);
+                banco::gravar(tx, SESSOES, &sid_p, &s)?;
+            }
+            Ok(())
+        });
+        srv.avisar_persistido(
+            "limite.troca_aplicada",
+            json!({
+                "sessao_id": sessao_id,
+                "provedor": provedor,
+                "de_conta_id": conta_atual,
+                "para_conta_id": cand.conta_id,
+                "conta_id": cand.conta_id,
+                "grupo_cota": grupo,
+                "estado_grupo": "livre",
+                "motivo": "conta_indisponivel_pre_envio",
+            }),
+            &pessoa,
+            no_id,
+        );
+        return true;
+    }
+    false
+}
+
+/// Ao clicar em "Retentar" (`POST /api/v1/sessoes/{s}/fila/soltar`) em sessão em `parada_no_limite`
+/// cuja conta segue indisponível/limitada, aplica o failover completo (outra conta ou reserva
+/// cross-provedor) e já retoma o turno.
+/// **Pré-condição:** deve ser chamada com `srv.agentes.trava_sessao(sessao_id)` já adquirida.
+pub async fn tentar_failover_antes_de_soltar_fila(
+    srv: &Arc<Srv>,
+    sessao_id: &str,
+    pessoa_chamador: &str,
+) -> bool {
+    let Ok(Some(sess)) = srv.banco.ler::<Value>(SESSOES, sessao_id) else {
+        return false;
+    };
+    if sess["estado"].as_str() != Some("parada_no_limite") {
+        return false;
+    }
+    let Some(no_id) = sess["no"].as_str().filter(|s| util::id_valido(s)) else {
+        return false;
+    };
+    if !srv.conectado(no_id) {
+        return false;
+    }
+    let pool = srv.banco.pool_nucleo();
+    let Some(conta) = resolver_conta_do_evento_limite(pool, no_id, None, Some(sessao_id)).await
+    else {
+        return false;
+    };
+    if conta.ciclo == "removendo" {
+        return false;
+    }
+    let pessoa = sess["dono_sessao"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(pessoa_chamador);
+    let agora = util::agora_unix();
+    let modelo_opt = sess["modelo"].as_str().filter(|s| !s.is_empty());
+    let grupo = normalizar_grupo_cota(&conta.provedor, None, modelo_opt);
+    let motivo_raw = sess["motivo"].as_str().unwrap_or("");
+    let tipo_lim = tipo_limite_de_motivo_parada(motivo_raw);
+    if tipo_lim != "credito_aparte"
+        && conta_elegivel_e_livre_para_modelo(
+            pool,
+            pessoa,
+            no_id,
+            &conta.provedor,
+            &conta.conta_id,
+            &grupo,
+            modelo_opt,
+            agora,
+        )
+        .await
+    {
+        return false;
+    }
+    aplicar_failover_ou_espera_travada(
+        srv,
+        no_id,
+        sessao_id,
+        &conta,
+        &grupo,
+        tipo_lim,
+        modelo_opt,
+        None,
+    )
+    .await
+}
+
+/// Teto de sessões em `parada_no_limite` recuperadas por ciclo do agendador (evita tempestade
+/// de spawns simultâneos quando muitas conversas ficaram presas juntas).
+const MAX_RECUPERAR_PARADA_POR_CICLO: usize = 4;
+
+/// Varre sessões presas em `parada_no_limite` sem espera ativa em `agenda_esperas_limite` e
+/// retoma ou faz failover automaticamente assim que houver conta/modelo/provedor saudável livre.
+/// Devolve `(recuperadas, tem_mais_prontas, tem_em_cooldown)`.
+pub async fn recuperar_sessoes_paradas_no_limite(srv: &Arc<Srv>) -> (usize, bool, bool) {
+    let pool = srv.banco.pool_nucleo();
+    let agora = util::agora_unix();
+
+    let candidatas: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT ss.sessao_id, ss.no_id, ss.dono_sessao \
+           FROM servico_sessoes ss \
+          WHERE ss.estado = 'parada_no_limite' \
+            AND NOT EXISTS ( \
+                SELECT 1 FROM agenda_esperas_limite e \
+                 WHERE e.sessao_id = ss.sessao_id \
+                   AND e.estado IN ('aguardando', 'retomando') \
+            ) \
+          ORDER BY ss.atualizado_em DESC LIMIT 64",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let mut recuperadas = 0usize;
+    let mut tem_mais_prontas = false;
+    let mut tem_em_cooldown = false;
+
+    for (sid, no_id, dono_sessao) in candidatas {
+        if srv.desligando.load(Ordering::SeqCst) {
+            break;
+        }
+        if !util::id_valido(&sid) || !util::id_valido(&no_id) || !srv.conectado(&no_id) {
+            continue;
+        }
+        if !srv.agentes.pode_tentar_recuperacao_parada(&sid) {
+            tem_em_cooldown = true;
+            continue;
+        }
+        if recuperadas >= MAX_RECUPERAR_PARADA_POR_CICLO {
+            tem_mais_prontas = true;
+            break;
+        }
+
+        let Ok(Some(sess)) = srv.banco.ler::<Value>(SESSOES, &sid) else {
+            continue;
+        };
+        if sess["estado"].as_str() != Some("parada_no_limite") {
+            continue;
+        }
+        let Some(conta) = resolver_conta_do_evento_limite(pool, &no_id, None, Some(&sid)).await
+        else {
+            continue;
+        };
+        if conta.ciclo == "removendo" {
+            continue;
+        }
+        let pessoa = if !dono_sessao.trim().is_empty() {
+            dono_sessao
+        } else {
+            sess["dono_sessao"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        if pessoa.is_empty() {
+            continue;
+        }
+
+        let (troca_auto, esperar_lim, _) = ler_politica_fila_pessoa(pool, &pessoa).await;
+        let serve_rotina =
+            crate::agentes_contas::sessao_serve_rotina(pool, &sid, &sess).await;
+        if !troca_auto && !esperar_lim && !serve_rotina {
+            continue;
+        }
+
+        let modelo_opt = sess["modelo"].as_str().filter(|s| !s.is_empty());
+        let grupo = normalizar_grupo_cota(&conta.provedor, None, modelo_opt);
+        let motivo_raw = sess["motivo"].as_str().unwrap_or("");
+        let tipo_lim = tipo_limite_de_motivo_parada(motivo_raw);
+
+        srv.agentes.registrar_tentativa_recuperacao_parada(&sid);
+
+        // Se a própria conta da sessão voltou a ficar saudável e livre (ex.: janela virou ou
+        // login foi refeito), retoma nela mesma sem precisar trocar de conta.
+        if tipo_lim != "credito_aparte"
+            && conta_elegivel_e_livre_para_modelo(
+                pool,
+                &pessoa,
+                &no_id,
+                &conta.provedor,
+                &conta.conta_id,
+                &grupo,
+                modelo_opt,
+                agora,
+            )
+            .await
+        {
+            let trava = srv.agentes.trava_sessao(&sid);
+            let _g = trava.lock().await;
+            let ainda_parada = srv
+                .banco
+                .ler::<Value>(SESSOES, &sid)
+                .ok()
+                .flatten()
+                .is_some_and(|s| s["estado"].as_str() == Some("parada_no_limite"));
+            if ainda_parada {
+                retomar_turno_pos_failover(srv, &no_id, &sid, None).await;
+                recuperadas += 1;
+            }
+            continue;
+        }
+
+        if aplicar_failover_ou_espera(
+            srv,
+            &no_id,
+            &sid,
+            &conta,
+            &grupo,
+            tipo_lim,
+            modelo_opt,
+            None,
+        )
+        .await
+        {
+            recuperadas += 1;
+        }
+    }
+
+    (recuperadas, tem_mais_prontas, tem_em_cooldown)
+}
+
 /// Cancela atomicamente qualquer espera ativa da sessão (`estado = 'cancelada_manual'`) quando
 /// a pessoa envia mensagem manual ou fecha a conversa (`C6-21.4`, `PLT-AGT-22`, `TC6-26`).
 pub async fn cancelar_esperas_da_sessao(srv: &Srv, sessao_id: &str) -> u64 {
@@ -4640,6 +5323,8 @@ pub fn iniciar_agendador_esperas(
                 break;
             }
             let _ = processar_esperas_limite_vencidas(&srv).await;
+            let (_, tem_mais_paradas, tem_paradas_cooldown) =
+                recuperar_sessoes_paradas_no_limite(&srv).await;
             let _ = crate::agentes_contas::expirar_logins_vencidos(&srv).await;
             // Contas compartilhadas: prazo vencido e sessões de quem perdeu o acesso (F6).
             let _ = crate::agentes_concessoes::varrer_concessoes(&srv).await;
@@ -4671,13 +5356,25 @@ pub fn iniciar_agendador_esperas(
             let espera_login = prox_login_ts
                 .map(|ts| ts.saturating_sub(agora).clamp(1, 60) as u64)
                 .unwrap_or(300);
+            let espera_paradas: u64 = if tem_mais_paradas {
+                10
+            } else if tem_paradas_cooldown {
+                60
+            } else {
+                300
+            };
             // Concessão revogada pelo banco (pessoa suspensa, conta em remoção) é achada em até 30 s.
             let espera_concessao = crate::agentes_concessoes::segundos_ate_a_proxima_varredura(
                 srv.banco.pool_nucleo(),
                 agora,
             )
             .await;
-            let espera = Duration::from_secs(espera_lim.min(espera_login).min(espera_concessao));
+            let espera = Duration::from_secs(
+                espera_lim
+                    .min(espera_login)
+                    .min(espera_paradas)
+                    .min(espera_concessao),
+            );
             let sinal = srv.agentes.acordar_esperas.clone();
             tokio::select! {
                 _ = tokio::time::sleep(espera) => {}

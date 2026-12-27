@@ -760,6 +760,8 @@ async fn contrato(srv: &Arc<Srv>, mut ws: Ws, exportado: [u8; 32], ola: &Value) 
     srv.banco
         .auditar(json!({"tipo": "conexao.aceita", "no": no, "versao_incompativel": incompativel}));
     util::registrar(&format!("nó {no} conectado"));
+    srv.agentes.limpar_recuperacao_paradas();
+    srv.agentes.acordar_esperas.notify_one();
     if ws.send(texto(&aceito)).await.is_ok() {
         {
             let mut mapa = travar(&srv.em_voo);
