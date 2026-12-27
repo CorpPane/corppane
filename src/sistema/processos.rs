@@ -139,6 +139,8 @@ pub mod linux {
         no_new_privs: bool,
         umask_077: bool,
         pty_slave_fd: Option<i32>,
+        /// `nice` mínimo do filho; 0 não mexe.
+        nice: i32,
     }
 
     /// Aplica `pre_exec` num `std::process::Command` (único ponto `unsafe` de
@@ -146,8 +148,9 @@ pub mod linux {
     fn aplicar_pre_exec(c: &mut std::process::Command, envp: Option<Envp>, opcoes: OpcoesPreExec) {
         use std::os::unix::process::CommandExt;
         // SAFETY: entre `fork` e `exec` só fazemos chamadas async-signal-safe
-        // (`setsid`, `ioctl(TIOCSCTTY)`, `dup2`, `close`, `umask`, `prctl` e
-        // atribuição de `environ`), sem alocar memória.
+        // (`setsid`, `ioctl(TIOCSCTTY)`, `dup2`, `close`, `umask`, `prctl`,
+        // `getpriority`, `setpriority` e atribuição de `environ`), sem alocar
+        // memória.
         unsafe {
             c.pre_exec(move || {
                 if opcoes.nova_sessao && libc::setsid() < 0 {
@@ -172,6 +175,10 @@ pub mod linux {
                 if opcoes.no_new_privs && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     return Err(io::Error::last_os_error());
                 }
+                // Só cede CPU, nunca ganha; se falhar, o processo sobe assim mesmo.
+                if opcoes.nice > 0 && libc::getpriority(libc::PRIO_PROCESS, 0) < opcoes.nice {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, opcoes.nice);
+                }
                 if let Some(ref e) = envp {
                     environ = e.ponteiros.as_ptr();
                 }
@@ -190,6 +197,22 @@ pub mod linux {
                 no_new_privs: false,
                 umask_077: true,
                 pty_slave_fd: None,
+                nice: 0,
+            },
+        );
+    }
+
+    /// O filho cede CPU ao motor e ao anfitrião (`NICE_AGENTE`); o que ele abrir herda.
+    pub(crate) fn ceder_cpu(c: &mut std::process::Command) {
+        aplicar_pre_exec(
+            c,
+            None,
+            OpcoesPreExec {
+                nova_sessao: false,
+                no_new_privs: false,
+                umask_077: false,
+                pty_slave_fd: None,
+                nice: crate::padroes::NICE_AGENTE,
             },
         );
     }
@@ -261,6 +284,7 @@ pub mod linux {
                 no_new_privs: !privilegio_liberado,
                 umask_077: true,
                 pty_slave_fd: Some(slave.as_raw_fd()),
+                nice: 0,
             },
         );
         let mut c = tokio::process::Command::from(std_cmd);
@@ -298,6 +322,7 @@ pub mod linux {
                     no_new_privs: !privilegio_liberado,
                     umask_077: true,
                     pty_slave_fd: None,
+                    nice: 0,
                 },
             );
             let mut c = tokio::process::Command::from(std_cmd);

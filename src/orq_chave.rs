@@ -276,6 +276,9 @@ async fn rodar(m: &Arc<Motor>, sessao: &str, p: Pedido) -> Resposta {
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     drop(valor);
+    // É comando da conversa, mas quem abre é o motor.
+    #[cfg(target_os = "linux")]
+    crate::sistema::processos::linux::ceder_cpu(cmd.as_std_mut());
     let mut filho = match cmd.spawn() {
         Ok(f) => f,
         Err(e) => return Resposta::recusa(format!("não deu para rodar {exe}: {e}")),

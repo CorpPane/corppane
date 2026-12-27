@@ -427,7 +427,6 @@ async fn renovar(m: Arc<Motor>, chave: (String, String)) {
                 let (Some(valor), Some(id)) = (v["credencial"].as_str(), v["id"].as_str()) else {
                     continue;
                 };
-                m.mascara.registrar(valor);
                 let expira_ms = v["expira_em"]
                     .as_str()
                     .and_then(|t| {
@@ -439,6 +438,7 @@ async fn renovar(m: Arc<Motor>, chave: (String, String)) {
                     })
                     .map(|t| (t.unix_timestamp_nanos() / 1_000_000) as u64)
                     .unwrap_or(agora_ms() + 600_000);
+                m.mascara.registrar_ate(valor, expira_ms);
                 {
                     let mut g = m.credenciais.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(atual) = g.get_mut(&chave) else {
