@@ -3799,12 +3799,13 @@ async fn t_ponte_sai_com_a_sessao_e_com_o_agente() {
     drop(a);
 
     let (mut a, _ferr, s, pid) = com_ponte_aberta("t-ponte-orfa").await;
-    let agente = a.descritor_anfitriao(&s).expect("descritor").pid_agente;
+    let d = a.descritor_anfitriao(&s).expect("descritor");
     a.parar_motor_gracioso().await;
-    // SAFETY: SIGKILL no agente deste teste, e só nele: a ponte tem de sair por
-    // conta própria.
+    // SAFETY: SIGKILL só em processos deste teste. O anfitrião vai primeiro: vivo,
+    // ele mata a árvore do agente, e a ponte tem de sair por conta própria.
     unsafe {
-        libc::kill(agente, libc::SIGKILL);
+        libc::kill(d.pid_anfitriao, libc::SIGKILL);
+        libc::kill(d.pid_agente, libc::SIGKILL);
     }
     a.esperar(15 * S, "a ponte sai com o agente", || !ponte_viva(pid))
         .await;
