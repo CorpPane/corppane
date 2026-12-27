@@ -83,6 +83,20 @@ describe('Credencial inline dentro do cartão da Dúvida', () => {
       pergunta: 'Posso fazer um conserto no CorpPane para ele não cair quando as conversas enchem a CPU?',
     };
     assert.equal(detectarCredencialNoTexto(comum), null);
+
+    const falsoPositivo1 = {
+      id: 103060,
+      conversa_id: 105140,
+      pergunta: 'O motor perdeu uma credencial temporária e registrou aviso de segredos nos registros.',
+    };
+    assert.equal(detectarCredencialNoTexto(falsoPositivo1), null);
+
+    const falsoPositivo2 = {
+      id: 103076,
+      conversa_id: 105200,
+      pergunta: 'Posso responder ao cliente do notas.dev explicando como funciona a API de emissão?',
+    };
+    assert.equal(detectarCredencialNoTexto(falsoPositivo2), null);
   });
 
   test('sincronizarChavesNaDuvida renderiza formulário mascarado para pedido vinculado e guarda + aplica alvos', async () => {

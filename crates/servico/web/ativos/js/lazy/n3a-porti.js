@@ -155,8 +155,17 @@ async function marcarTodosEntregaveisConferidos(v, itens) {
 }
 
 function duvidasVisiveis(st) {
+  const idsOrq = new Set(
+    (Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : [])
+      .filter((d) => d && duvidaAberta(d) && !duvidasDescartadas.has(String(d.id)))
+      .map((d) => String(d.id)),
+  );
   return (st && st.dados && Array.isArray(st.dados.duvidas) ? st.dados.duvidas : [])
-    .filter((d) => d && !d.respondida && !duvidasDescartadas.has(String(d.id)));
+    .filter((d) => {
+      if (!d || d.respondida) return false;
+      const id = String(d.id);
+      return !duvidasDescartadas.has(id) && !idsOrq.has(id);
+    });
 }
 
 function resolverUrlConcluirOk(it) {
@@ -1582,13 +1591,26 @@ export function marcarVistos(v) {
     for (const d of pe.duvidasN3a) itens.push(['duvida', d.id]);
     for (const e of pe.enviosSsh) itens.push(['entrega', e.id]);
   }
-  let n = 0;
+  const fila = [];
+  const vistosLote = new Set();
   for (const [tipo, id] of itens) {
     if (id === null || id === undefined) continue;
-    n++;
-    marcarLeitura(tipo, String(id), cursor, { soUmaVez: true }).catch(() => {});
+    const chave = `${tipo}:${id}`;
+    if (vistosLote.has(chave)) continue;
+    vistosLote.add(chave);
+    fila.push([tipo, String(id)]);
   }
-  return n;
+  if (!fila.length) return 0;
+  let pos = 0;
+  const correr = async () => {
+    while (pos < fila.length) {
+      const [tipo, id] = fila[pos++];
+      try { await marcarLeitura(tipo, id, cursor, { soUmaVez: true }); } catch { /* segue */ }
+    }
+  };
+  const paralelo = Math.min(3, fila.length);
+  for (let i = 0; i < paralelo; i++) correr();
+  return fila.length;
 }
 
 /** Seção do núcleo vai depois do que a base desenhou; o estado vazio da base sai se houver itens. */
@@ -2529,7 +2551,7 @@ function cartaoDuvida(v, d) {
   const rotina = chatRotina(() => el);
   const el = h('article.cartao.permissao.duvida.n3a-duvida', { 'data-duvida-n3a': txt(d.id) },
     h('div.perm-cab',
-      criarAvatar(txt(d.agente, 'agente'), 'esperando_permissao', 'm'),
+      criarAvatar(txt(d.agente, 'agente'), 'esperando_permissao', 'm', undefined, { animar: false }),
       h('div.perm-id',
         h('div.perm-titulo', d.agente ? `@${txt(d.agente)}` : 'Dúvida'),
         h('div.perm-sessao',
@@ -3110,7 +3132,7 @@ function cartaoEnvio(v, e) {
     : `${txt(e.titulo || e.assunto || 'Envio pendente')}. ${txt(e.previa || '').slice(0, 400)}`;
   const el = h(ehServidorS24 ? 'article.cartao.permissao.duvida.n3a-duvida.n3a-envio' : 'article.cartao.n3a-envio', { 'data-envio': txt(e.id), ...(ehServidorS24 ? { 'data-envio-canal': 'servidor_ssh' } : {}) },
     h('div.perm-cab',
-      criarAvatar(txt(e.agente || e.app, 'app'), 'esperando_permissao', 'm'),
+      criarAvatar(txt(e.agente || e.app, 'app'), 'esperando_permissao', 'm', undefined, { animar: false }),
       h('div.perm-id',
         h('div.perm-titulo', ehServidorS24
           ? (e.agente ? `@${txt(e.agente)}` : txt(e.titulo, 'Operação SSH pendente'))

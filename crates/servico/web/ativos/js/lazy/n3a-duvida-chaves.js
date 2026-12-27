@@ -14,7 +14,7 @@ import { txt } from '../util.js';
 const RE_NOME_CHAVE = /^[A-Z0-9_]{2,64}$/;
 const RE_NOME_CANDIDATO = /\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b/g;
 const RE_PALAVRA_CHAVE_NOME = /(?:^|_)(?:KEY|TOKEN|SECRET|SENHA|PASS|API|CRED|LEITURA|WEBHOOK|PAT|AUTH)(?:_|$)/;
-const RE_PEDIDO_CREDENCIAL_TEXTO = /\b(?:chave\s+de\s+(?:teste|api)|chave\s+secreta|token\s+(?:de\s+api|somente[\s-]leitura|novo)|credencial|sk_test_|sk_live_|pedido\s+de\s+chave|tela\s+de\s+chaves|conex[õo]es\s*[›>]\s*chaves|col[ae]\s+no\s+pedido|cadastr(?:e|ar)\s+a\s+chave)\b/i;
+const RE_PEDIDO_CREDENCIAL_TEXTO = /\b(?:chave\s+de\s+(?:teste|api)|chave\s+secreta|token\s+(?:de\s+api|somente[\s-]leitura|novo)|sk_test_|sk_live_|pedido\s+de\s+chave|tela\s+de\s+chaves|conex[õo]es\s*[›>]\s*chaves|col[ae]\s+no\s+pedido|cadastr(?:e|ar)\s+(?:a\s+chave|o\s+token|a\s+credencial)|guard(?:e|ar)\s+(?:a\s+chave|o\s+token|a\s+credencial)|inform(?:e|ar)\s+(?:a\s+chave|o\s+token|a\s+credencial)|envi(?:e|ar)\s+(?:a\s+chave|o\s+token|a\s+credencial)|forne(?:ç|c)(?:a|er)\s+(?:a\s+chave|o\s+token|a\s+credencial)|\.secrets\/[a-z0-9._-]+\.env)\b/i;
 const RE_URL_BRUTA = /\bhttps:\/\/[^\s),;'"<>`\]}]+/gi;
 const RE_DESTINO_URL = /(?:destino(?:\s+a\s+liberar)?|alvos?(?:\s+permitidos?)?)\s*:?\s*(https:\/\/[^\s),;'"<>`\]}]+)/gi;
 const RE_HOST_PAINEL = /^(?:dashboard|console|app|portal|account|accounts|myaccount|settings)\./i;
@@ -468,8 +468,11 @@ function construirCartaoInline({
       },
     },
   }, cofres.length
-    ? cofres.map((c) => h('option', { value: txt(c.id), selected: txt(c.id) === cofreSelId },
-      `${txt(c.nome, txt(c.id))}${c.provedor === 'proton_pass' ? ' · Proton Pass' : ''}`))
+    ? cofres.map((c) => {
+      const nome = txt(c.nome, txt(c.id));
+      const rotulo = c.provedor === 'proton_pass' && !/proton/i.test(nome) ? `${nome} · Proton Pass` : nome;
+      return h('option', { value: txt(c.id), selected: txt(c.id) === cofreSelId }, rotulo);
+    })
     : [h('option', { value: '' }, 'Nenhum cofre disponível')]);
 
   const alvosPadrao = pedido

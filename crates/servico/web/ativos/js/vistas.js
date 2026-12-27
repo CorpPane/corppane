@@ -502,7 +502,7 @@ export class VistaPorTi {
     });
     const btDesc = botao(antiga ? 'Apagar' : 'Descartar', { classe: 'fantasma pequeno', 'data-acao': 'duvida-descartar' }, () => descartarDuvidaOtimista(d, { aoMudar: () => { this.duvEls.delete(k); this.render(); } }));
     const li = h('li.porti-item', h('article.cartao.permissao.duvida', { 'data-duvida': k },
-      h('div.perm-cab', criarAvatar(txt(d.agente || d.funcionario, 'coordenador'), 'esperando_permissao', 'm'),
+      h('div.perm-cab', criarAvatar(txt(d.agente || d.funcionario, 'coordenador'), 'esperando_permissao', 'm', undefined, { animar: false }),
         h('div.perm-id', h('div.perm-titulo', `Dúvida #${id}`),
           h('div.perm-sessao', d.funcionario ? h('span.agente-nome', txt(d.funcionario)) : null, d.area || d.area_trabalho ? h('span.selo', txt(d.area || d.area_trabalho)) : null, d.criado_em ? h('span.apoio', tempoRelativo(horaIso(d.criado_em))) : null)),
         botao('Ouvir', { classe: 'fantasma pequeno', icone: 'altoFalante', 'data-acao': 'ouvir-duvida' }, () => import('./lazy/n3a-narrador.js').then((m) => m.ouvirTexto(perg)))),

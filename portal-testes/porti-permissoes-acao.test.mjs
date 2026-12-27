@@ -318,8 +318,8 @@ describe('Por ti › Permissões com dúvidas de permissão e S-24 (#105445)', (
 
       // Contador de Permissões = 2 orq (#102631, #102665) + 1 v1 exclusiva (#200001) + 1 sp24 avulso = 4.
       assert.equal(v.abas.get('permissoes').cont.textContent, '4');
-      // Contador de Tudo NÃO duplica as permissões: 4 duvOrq + 2 duvN3a + 2 envios = 8.
-      assert.equal(v.abas.get('tudo').cont.textContent, '8');
+      // Contador de Tudo NÃO duplica permissões nem dúvidas já em orqDuvidas: 4 duvOrq + 1 duvN3a exclusiva (#200001) + 2 envios = 7.
+      assert.equal(v.abas.get('tudo').cont.textContent, '7');
 
       // Estado vazio da base foi removido.
       assert.equal(raiz.querySelector('.vazio'), null);
