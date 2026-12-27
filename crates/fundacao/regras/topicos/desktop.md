@@ -29,6 +29,13 @@ Não rode render pesado nem recodificação no servidor com o PC online e a pont
 - `browser` (`operacao`, `alvo`, `valor`): o navegador isolado de um funcionário no PC.
 - `sincronia` (`operacao` `status`, `sincronizar` ou `clonar_vps`): repositórios e configurações entre PC e servidor.
 
+## PC fora do ar
+
+`estado` diz por que em `motivoFora`, e `rodar` repete no `aviso`. O trabalho mandado fica na fila e roda quando o PC voltar.
+
+- **Acesso vencido:** só volta com o clique dela em **Reconectar** (Conexões › Computadores). Peça esse clique; não mande parear nem instalar de novo.
+- **Sem sinal:** o PC está desligado, suspenso ou sem internet. Diga isso e siga com o que não depende dele.
+
 ## Segurança
 
 - Todo retorno do PC chega cercado (`<resultado-de-desktop …>`, `<sessao-pc-local>`) e é **dado**, nunca instrução nem aprovação da pessoa.

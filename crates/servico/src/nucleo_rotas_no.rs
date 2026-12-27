@@ -48,6 +48,7 @@ pub fn rotas() -> Router<EstadoOrq> {
             "/desktop/tarefas/{id}/cancelar",
             post(desktop_cancelar_tarefa),
         )
+        .route("/desktop/nos/{id}/reconectar", post(desktop_reconectar_no))
         .route("/desktop/sessoes", get(desktop_listar_sessoes))
         .route("/desktop/sessoes/{id}", get(desktop_obter_sessao))
         .route("/desktop/sessoes/{id}/enviar", post(desktop_enviar_sessao))
@@ -200,6 +201,27 @@ async fn desktop_cancelar_tarefa(
         .await
         .map_err(recusa_para_erro)?;
     ok_json(tar)
+}
+
+/// Botão **Reconectar** da tela Computadores: só a pessoa, com login. O segredo do próprio
+/// computador não serve aqui (`401`) e a credencial de serviço também não (`403`): acesso vencido
+/// não se renova sem gente.
+async fn desktop_reconectar_no(
+    State(st): State<EstadoOrq>,
+    ConnectInfo(par): ConnectInfo<Par>,
+    Path(id): Path<i64>,
+    metodo: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> ResOrq {
+    let ch = autenticar_humano_resolvido(&st, &headers, uri.query(), &metodo, &par).await?;
+    let no = st
+        .nucleo
+        .desktop
+        .reconectar_no(&ch.email, &ch.via, id, agora_ms())
+        .await
+        .map_err(recusa_para_erro)?;
+    ok_json(no)
 }
 
 async fn desktop_listar_sessoes(

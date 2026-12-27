@@ -1103,6 +1103,8 @@ pub struct RelatorioPasso {
     pub chrome_expirados: usize,
     pub nuvem_ok: bool,
     pub desktop_ok: bool,
+    /// Computadores fora do ar avisados no sino neste passo (um aviso por queda).
+    pub computadores_avisados: usize,
     pub retomada_disparadas: usize,
     /// Fatia R: retornos guardados de delegados (mãe com erro, nascendo ou envio falho)
     /// entregues neste passo à mãe viva ou à sucessora (passando o bastão se preciso).
@@ -1618,6 +1620,10 @@ async fn executar_servicos_periodicos_pos_caixa(
     match nucleo.desktop.passo(agora).await {
         Ok(()) => rel.desktop_ok = true,
         Err(e) => rel.erros.push(format!("desktop: {}", e.mensagem)),
+    }
+    match crate::nucleo::situacao::avisar_computadores_fora(nucleo, agora).await {
+        Ok(n) => rel.computadores_avisados = n,
+        Err(e) => rel.erros.push(format!("computadores fora: {}", e.mensagem)),
     }
 
     match nucleo.retomada.passo_agora(agora).await {

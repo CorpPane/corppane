@@ -19,6 +19,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 const EMAIL: &str = "ana@exemplo.com";
 const TOKEN_ANA: &str = "tok-humano-ana-0123456789abcdef";
+const TOKEN_BIA: &str = "tok-humano-bia-0123456789abcdef";
+const TOKEN_SERVICO: &str = "tok-servico-ponte-0123456789abcdef";
 const TOKEN_NO_1: &str = "tok-no-principal1-0123456789abcdef";
 const TOKEN_NO_2: &str = "tok-no-outro-0123456789abcdef01";
 
@@ -172,14 +174,32 @@ async fn subir() -> Ambiente {
         validade_codigo_s: 600,
         prazo_comando_s: 30,
         prazo_abrir_s: 60,
-        token: vec![Token {
-            resumo: format!("sha256:{}", sha256_hex(TOKEN_ANA)),
-            pessoa: EMAIL.to_owned(),
-            nome: "Ana".to_owned(),
-            papel: Papel::Administrador,
-            tipo_ator: TipoAtor::Pessoa,
-            escopos: Vec::new(),
-        }],
+        token: vec![
+            Token {
+                resumo: format!("sha256:{}", sha256_hex(TOKEN_ANA)),
+                pessoa: EMAIL.to_owned(),
+                nome: "Ana".to_owned(),
+                papel: Papel::Administrador,
+                tipo_ator: TipoAtor::Pessoa,
+                escopos: Vec::new(),
+            },
+            Token {
+                resumo: format!("sha256:{}", sha256_hex(TOKEN_BIA)),
+                pessoa: "bia@exemplo.com".to_owned(),
+                nome: "Bia".to_owned(),
+                papel: Papel::Usuario,
+                tipo_ator: TipoAtor::Pessoa,
+                escopos: Vec::new(),
+            },
+            Token {
+                resumo: format!("sha256:{}", sha256_hex(TOKEN_SERVICO)),
+                pessoa: EMAIL.to_owned(),
+                nome: "Ponte".to_owned(),
+                papel: Papel::Usuario,
+                tipo_ator: TipoAtor::Servico,
+                escopos: Vec::new(),
+            },
+        ],
         origens_permitidas: vec!["https://tela.exemplo".to_owned()],
         limites: Limites::default(),
         proxy_confiavel: None,
@@ -657,4 +677,272 @@ async fn tela_mcp_despacha_pc_tela_e_devolve_json() {
     assert_eq!(res["resultado"]["ok"], true);
     assert_eq!(res["resultado"]["formato"], "jpeg");
     assert_eq!(res["resultado"]["largura"], 640);
+}
+
+/// Prazo do acesso e último sinal de um computador, como estariam no banco.
+async fn por_no_banco(amb: &Ambiente, no_id: i64, prazo: i64, visto: i64) {
+    sqlx::query("UPDATE desktop_nos SET token_expira_em = ?1, ultimo_visto_em = ?2 WHERE id = ?3")
+        .bind(prazo)
+        .bind(visto)
+        .bind(no_id)
+        .execute(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+}
+
+async fn bater(amb: &Ambiente, token: &str) -> Resp {
+    http_req(
+        amb.porta,
+        "POST",
+        "/api/orq/no/heartbeat",
+        &[("x-orq-desktop-token", token)],
+        Some(b"{}"),
+    )
+    .await
+}
+
+async fn reconectar(amb: &Ambiente, no_id: i64, cab: (&str, &str)) -> Resp {
+    http_req(
+        amb.porta,
+        "POST",
+        &format!("/api/orq/desktop/nos/{no_id}/reconectar"),
+        &[cab],
+        Some(b"{}"),
+    )
+    .await
+}
+
+/// O computador que aparece na aba Computadores para a Ana.
+async fn no_na_aba(amb: &Ambiente, no_id: i64) -> Value {
+    let auth = format!("Bearer {TOKEN_ANA}");
+    let r = http_req(
+        amb.porta,
+        "GET",
+        "/api/orq/desktop/aba",
+        &[("Authorization", &auth)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{:?}", r.json());
+    r.json()["resumo_desktop"]["nos"]
+        .as_array()
+        .and_then(|nos| nos.iter().find(|n| n["id"] == no_id).cloned())
+        .expect("computador na aba")
+}
+
+/// (origem_id, lido, título, rota) dos avisos de computador fora no sino da Ana.
+async fn sinos_de_computador(amb: &Ambiente) -> Vec<(String, bool, String, String)> {
+    sqlx::query_as::<_, (String, Option<i64>, String, String)>(
+        "SELECT origem_id, lido_em, titulo, rota_destino FROM avisos_central \
+          WHERE destinatario = ?1 AND origem_id LIKE 'pc-%' ORDER BY criado_em, origem_id",
+    )
+    .bind(EMAIL)
+    .fetch_all(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|(id, lido, titulo, rota)| (id, lido.is_some(), titulo, rota))
+    .collect()
+}
+
+#[tokio::test]
+async fn acesso_vencido_recusa_o_pc_e_so_a_dona_na_tela_reconecta() {
+    let amb = subir().await;
+    let agora = servico::nucleo::agora_ms();
+    let hora = 3_600_000;
+    let dia = 24 * hora;
+    por_no_banco(&amb, amb.no1_id, agora - 5 * hora, agora - 5 * hora).await;
+
+    // Vencido: o PC é recusado, a tela mostra o prazo e a ferramenta diz o motivo.
+    let r = bater(&amb, TOKEN_NO_1).await;
+    assert_eq!(r.status, 401, "{:?}", r.json());
+    assert!(r.json().to_string().contains("venceu"), "{:?}", r.json());
+    assert_eq!(
+        no_na_aba(&amb, amb.no1_id).await["acesso_expira_em"],
+        agora - 5 * hora
+    );
+    let estado = chamar_mcp_desktop(&amb, json!({ "acao": "estado" }))
+        .await
+        .expect("estado ok");
+    let no1 = estado["nos"]
+        .as_array()
+        .and_then(|nos| nos.iter().find(|n| n["slug"] == "principal1"))
+        .expect("principal1 no estado");
+    assert_eq!(no1["online"], false);
+    let motivo = no1["motivoFora"].as_str().unwrap_or_default();
+    assert!(
+        motivo.contains("venceu há 5 h") && motivo.contains("Reconectar"),
+        "{motivo}"
+    );
+    let rodar = chamar_mcp_desktop(
+        &amb,
+        json!({ "acao": "rodar", "no": "principal1", "comando": "echo 1", "categoria": "leve" }),
+    )
+    .await
+    .expect("rodar entra na fila");
+    let aviso = rodar["aviso"].as_str().unwrap_or_default();
+    assert!(
+        aviso.contains("Reconectar") && aviso.contains("fila"),
+        "{aviso}"
+    );
+
+    // O segredo do próprio PC, a credencial de serviço e outra pessoa não reconectam.
+    let ana = format!("Bearer {TOKEN_ANA}");
+    let bia = format!("Bearer {TOKEN_BIA}");
+    let ponte = format!("Bearer {TOKEN_SERVICO}");
+    for (quem, cab, esperado) in [
+        ("o próprio PC", ("x-orq-desktop-token", TOKEN_NO_1), 401),
+        ("a ponte", ("Authorization", ponte.as_str()), 403),
+        ("outra pessoa", ("Authorization", bia.as_str()), 404),
+    ] {
+        let r = reconectar(&amb, amb.no1_id, cab).await;
+        assert_eq!(r.status, esperado, "{quem}: {:?}", r.json());
+    }
+    assert_eq!(bater(&amb, TOKEN_NO_1).await.status, 401);
+
+    // A dona clica: o mesmo segredo volta a valer por 30 dias.
+    let r = reconectar(&amb, amb.no1_id, ("Authorization", &ana)).await;
+    assert_eq!(r.status, 200, "{:?}", r.json());
+    assert!(r.json().get("token_hash").is_none());
+    let prazo = r.json()["acesso_expira_em"].as_i64().unwrap_or(0);
+    assert!((agora + 30 * dia..=agora + 31 * dia).contains(&prazo));
+    let volta = bater(&amb, TOKEN_NO_1).await;
+    assert_eq!(volta.status, 200, "{:?}", volta.json());
+    assert_eq!(
+        volta.json()["pendentes"].as_array().map(Vec::len),
+        Some(1),
+        "o trabalho que esperava na fila sai na primeira batida"
+    );
+}
+
+#[tokio::test]
+async fn acesso_renova_sozinho_na_batida_e_revogado_nao_reconecta() {
+    let amb = subir().await;
+    let agora = servico::nucleo::agora_ms();
+    let dia = 24 * 3_600_000;
+    por_no_banco(&amb, amb.no1_id, agora + 3 * dia, agora).await;
+
+    assert_eq!(bater(&amb, TOKEN_NO_1).await.status, 200);
+    let prazo = no_na_aba(&amb, amb.no1_id).await["acesso_expira_em"]
+        .as_i64()
+        .unwrap_or(0);
+    assert!((agora + 30 * dia..=agora + 31 * dia).contains(&prazo));
+
+    sqlx::query("UPDATE desktop_nos SET estado = 'revogado' WHERE id = ?1")
+        .bind(amb.no2_id)
+        .execute(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+    let ana = format!("Bearer {TOKEN_ANA}");
+    let r = reconectar(&amb, amb.no2_id, ("Authorization", &ana)).await;
+    assert_eq!(r.status, 409, "{:?}", r.json());
+    assert_eq!(bater(&amb, TOKEN_NO_2).await.status, 409);
+}
+
+#[tokio::test]
+async fn computador_fora_avisa_uma_vez_por_queda_e_sai_do_sino_quando_volta() {
+    use servico::nucleo::situacao::avisar_computadores_fora;
+
+    let amb = subir().await;
+    let agora = servico::nucleo::agora_ms();
+    let min = 60_000;
+    let dia = 24 * 60 * min;
+    por_no_banco(&amb, amb.no1_id, agora - min, agora - min).await;
+    por_no_banco(&amb, amb.no2_id, agora + 20 * dia, agora - 20 * min).await;
+
+    // Dona sem conta no sino: nada a avisar, e não é erro que se repete no log a cada passo.
+    assert_eq!(
+        avisar_computadores_fora(&amb.nucleo, agora).await.unwrap(),
+        0
+    );
+    let agora_s = agora / 1_000;
+    sqlx::query(
+        "INSERT INTO auth_contas \
+         (pessoa, email, nome, papel, escopo_acesso, origem_auth, estado, criado_em, atualizado_em) \
+         VALUES (?1, ?1, 'Ana', 'usuario', 'completo', 'oidc', 'ativa', ?2, ?2)",
+    )
+    .bind(EMAIL)
+    .bind(agora_s)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+
+    // Só o vencido avisa: o outro está desligado sem nada na fila.
+    assert_eq!(
+        avisar_computadores_fora(&amb.nucleo, agora).await.unwrap(),
+        1
+    );
+    let chave_acesso = format!("pc-acesso-{}-{}", amb.no1_id, agora - min);
+    let sinos = sinos_de_computador(&amb).await;
+    assert_eq!(
+        sinos,
+        vec![(
+            chave_acesso.clone(),
+            false,
+            "O acesso do computador \"Principal 1\" venceu".to_owned(),
+            "/conexoes/computadores".to_owned(),
+        )]
+    );
+
+    // A mesma queda não apita de novo: nem com o aviso aberto, nem depois de lido.
+    assert_eq!(
+        avisar_computadores_fora(&amb.nucleo, agora + min)
+            .await
+            .unwrap(),
+        0
+    );
+    sqlx::query("UPDATE avisos_central SET lido_em = ?1 WHERE origem_id = ?2")
+        .bind(agora_s)
+        .bind(&chave_acesso)
+        .execute(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+    assert_eq!(
+        avisar_computadores_fora(&amb.nucleo, agora + 2 * min)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(sinos_de_computador(&amb).await.len(), 1);
+
+    // Trabalho parado na fila do que está desligado: avisa, e o passo periódico é quem chama.
+    sqlx::query(
+        "INSERT INTO desktop_tarefas (no_id, email, titulo, pedido, estado, criado_em) \
+         VALUES (?1, ?2, 'Job', 'echo 1', 'pendente', ?3)",
+    )
+    .bind(amb.no2_id)
+    .bind(EMAIL)
+    .bind(agora - 16 * min)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+    let rel = servico::nucleo::passo::executar_passo_unico(&amb.nucleo, agora).await;
+    assert_eq!(rel.computadores_avisados, 1, "{:?}", rel.erros);
+    let chave_fora = format!("pc-fora-{}-{}", amb.no2_id, agora - 20 * min);
+    let aberto = |sinos: &[(String, bool, String, String)], chave: &str| {
+        sinos
+            .iter()
+            .find(|s| s.0 == chave)
+            .map(|s| (!s.1, s.2.clone()))
+    };
+    assert_eq!(
+        aberto(&sinos_de_computador(&amb).await, &chave_fora),
+        Some((
+            true,
+            "Computador \"Outro PC\" sem sinal há 20 min, com 1 trabalho na fila".to_owned()
+        ))
+    );
+
+    // O PC volta: o aviso sai do sino sozinho e nenhum outro nasce.
+    assert_eq!(bater(&amb, TOKEN_NO_2).await.status, 200);
+    assert_eq!(
+        avisar_computadores_fora(&amb.nucleo, servico::nucleo::agora_ms())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        aberto(&sinos_de_computador(&amb).await, &chave_fora).map(|s| s.0),
+        Some(false)
+    );
 }

@@ -23,6 +23,7 @@ use nucleo_arquivos_eventos::texto::{cortar_chars, sem_acento_minusculo};
 use nucleo_equipe::empresa::AparenciaFuncionario;
 use nucleo_fundacao::Recusa;
 use nucleo_mcp::pedido::espera_eh_colega;
+use nucleo_redesenho::desktop::ComputadorFora;
 use nucleo_redesenho::retomada::EventoMotorRetomada;
 use nucleo_regras::conclusao::{AvisoSino, FutConclusao, PortaSino};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,8 @@ pub const RESUMO_MAX: usize = 600;
 pub const JANELA_VARREDURA_MS: i64 = 5 * 60 * 1000;
 /// Teto de linhas por varredura (as mais antigas primeiro; o resto, na seguinte).
 const MAX_POR_VARREDURA: i64 = 500;
+/// Tela do portal com os computadores e o botão Reconectar.
+const ROTA_COMPUTADORES: &str = "/conexoes/computadores";
 
 /// Origem conhecida de uma sessão/conversa (contrato aditivo com a tela).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1313,6 +1316,108 @@ pub async fn retirar_sinos_de_espera(n: &crate::nucleo::estado::NucleoDominio) {
             "auto-conclusão periódica orq_falar falhou ({})",
             e.mensagem
         )),
+    }
+}
+
+/// Computador fora do ar (acesso vencido, ou sem sinal com trabalho na fila): um aviso por queda
+/// no sino central, com o caminho da tela que resolve. O aviso sai do sino sozinho quando o
+/// computador volta. Devolve quantos avisos novos saíram.
+pub async fn avisar_computadores_fora(
+    n: &crate::nucleo::estado::NucleoDominio,
+    agora_ms: i64,
+) -> Result<usize, Recusa> {
+    let fora = n.desktop.computadores_fora(agora_ms).await?;
+    let agora_s = util::agora_unix();
+    let mut novos = 0usize;
+    // Um dono com problema não segura o aviso dos outros nem a retirada, logo abaixo.
+    let mut falha: Option<Recusa> = None;
+    for c in fora.iter().filter(|c| c.avisar) {
+        match avisar_computador_fora(n, c, agora_s).await {
+            Ok(true) => novos += 1,
+            Ok(false) => {}
+            Err(e) => falha = Some(e),
+        }
+    }
+
+    // Quem voltou (ou esvaziou a fila) sai do sino. Pela conta e pelo intervalo de `origem_id`, a
+    // busca usa o índice `idx_avisos_dedupe` em vez de varrer o sino inteiro a cada passo.
+    let abertos: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT a.id, a.destinatario, a.origem_id \
+           FROM auth_contas c CROSS JOIN avisos_central a ON a.destinatario = c.pessoa \
+          WHERE a.origem_tipo = 'sistema' AND a.origem_id >= 'pc-' AND a.origem_id < 'pc.' \
+            AND a.chave_dedupe != '' AND a.lido_em IS NULL \
+            AND (a.origem_id LIKE 'pc-acesso-%' OR a.origem_id LIKE 'pc-fora-%') \
+          ORDER BY a.criado_em ASC \
+          LIMIT 200",
+    )
+    .fetch_all(n.pool_nucleo())
+    .await
+    .map_err(|e| Recusa::erro_interno(format!("Falha ao ler o sino: {e}")))?;
+    let vigentes: HashSet<&str> = fora.iter().map(|c| c.chave.as_str()).collect();
+    for (aviso, destinatario, chave) in &abertos {
+        if !vigentes.contains(chave.as_str())
+            && let Err(e) = n.c6.marcar_aviso_lido(destinatario, aviso, agora_s).await
+        {
+            falha = Some(Recusa::erro_interno(format!(
+                "Aviso não retirado do sino ({}).",
+                e.codigo
+            )));
+        }
+    }
+    match falha {
+        Some(e) => Err(e),
+        None => Ok(novos),
+    }
+}
+
+/// `true` quando o aviso desta queda saiu agora; `false` quando já tinha saído (lido ou não) ou
+/// quando o dono não tem conta ativa para receber.
+async fn avisar_computador_fora(
+    n: &crate::nucleo::estado::NucleoDominio,
+    c: &ComputadorFora,
+    agora_s: i64,
+) -> Result<bool, Recusa> {
+    let ident = n.areas_srv.resolver_identidade_sync(&c.email)?;
+    // O sino só junta repetição do que não foi lido, e por 6 h: sem esta conferência, a mesma
+    // queda voltaria a apitar a cada passo depois de lida.
+    let ja_avisado = sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS (SELECT 1 FROM avisos_central \
+          WHERE destinatario = ?1 AND origem_tipo = 'sistema' AND origem_id = ?2 \
+            AND chave_dedupe = ?2 AND chave_dedupe != '')",
+    )
+    .bind(&ident.pessoa_casca)
+    .bind(&c.chave)
+    .fetch_one(n.pool_nucleo())
+    .await
+    .map_err(|e| Recusa::erro_interno(format!("Falha ao ler o sino: {e}")))?;
+    if ja_avisado != 0 {
+        return Ok(false);
+    }
+    let req = NovoAvisoC6 {
+        destinatario: ident.pessoa_casca,
+        area_id: None,
+        origem_tipo: "sistema".to_owned(),
+        origem_id: c.chave.clone(),
+        categoria_push: "aviso".to_owned(),
+        gravidade: GravidadeAviso::Atencao,
+        chave_dedupe: c.chave.clone(),
+        titulo: c.titulo.chars().take(140).collect(),
+        detalhe: c.detalhe.chars().take(300).collect(),
+        rota_destino: Some(ROTA_COMPUTADORES.to_owned()),
+        silencioso: false,
+        origem_taxa: None,
+        agora_s,
+    };
+    match n.c6.emitir_aviso(&req, &RedatorSegredos::novo()).await {
+        Ok(_) => Ok(true),
+        // Situação estável: não vai ao log a cada passo.
+        Err(e) if matches!(e.codigo.as_str(), "conta.inativa" | "conta.nao_encontrada") => {
+            Ok(false)
+        }
+        Err(e) => Err(Recusa::erro_interno(format!(
+            "Aviso não gravado no sino ({}).",
+            e.codigo
+        ))),
     }
 }
 

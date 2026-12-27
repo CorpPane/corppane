@@ -2,6 +2,7 @@
 // - 0 bytes na Faixa 1, módulo lazy <= 60 KiB, 0 violações TW-16/PS-C4;
 // - rota /conexoes/computadores e sub-aba Computadores em Conexões;
 // - listagem de PCs Desktop (online/offline, SO, versão, hardware/Docker/Chrome/ponte);
+// - acesso vencido: selo próprio e botão Reconectar (POST /api/orq/desktop/nos/{id}/reconectar);
 // - estado vazio informativo quando não há PC conectado;
 // - tarefas recentes e botão Cancelar (POST /api/orq/desktop/tarefas/{id}/cancelar);
 // - guia de conexão PC Desktop + extensão do Chrome (baixar .zip, parear CHR-XXXX-XXXX e atalho Navegadores).
@@ -18,8 +19,10 @@ import { estado, emitir, limparEstado } from '../crates/servico/web/ativos/js/es
 import { SUBVISTAS_CONEXOES, rotaSubvistaConexoes, VistaConexoes } from '../crates/servico/web/ativos/js/lazy/conexoes.js';
 import {
   ONLINE_JANELA_MS,
+  RELER_APOS_RECONECTAR_MS,
   lerCapacidades,
   noEstaOnline,
+  acessoDoNo,
   PainelComputadores,
   montarPainelComputadores,
 } from '../crates/servico/web/ativos/js/lazy/n4t-computadores.js';
@@ -298,6 +301,115 @@ test('PainelComputadores: lista PCs online/offline, cancela tarefa e exibe guia 
     globalThis.setTimeout = origSetTimeout;
     if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc);
     else delete globalThis.navigator;
+    soltarDom();
+  }
+});
+
+test('acessoDoNo: sem prazo não inventa prazo; vencido só depois do prazo e nunca em PC revogado', () => {
+  const agora = 1_765_830_000_000;
+  for (const semPrazo of [undefined, null, 0, '', 'x']) {
+    eq(acessoDoNo({ estado: 'ativo', acesso_expira_em: semPrazo }, agora), null, `prazo ${String(semPrazo)}`);
+  }
+  deq(acessoDoNo({ estado: 'ativo', acesso_expira_em: agora + 1 }, agora), { prazo: agora + 1, vencido: false });
+  deq(acessoDoNo({ estado: 'ativo', acesso_expira_em: agora }, agora), { prazo: agora, vencido: true });
+  eq(acessoDoNo({ estado: 'revogado', acesso_expira_em: agora - 1 }, agora).vencido, false);
+});
+
+test('PainelComputadores: PC com acesso vencido ganha Reconectar, volta e a tela relê sozinha', async () => {
+  const soltarDom = instalarDomFalso();
+  const agora = 1_765_830_000_000;
+  const no = (extra) => ({
+    slug: `pc-${extra.id}`, so: 'windows', arquitetura: 'x64', versao: '0.7.0', estado: 'ativo', capacidades: '{}', ...extra,
+  });
+  const banco = {
+    agora,
+    resumo_desktop: {
+      nos: [
+        no({ id: 21, nome: 'PRINCIPAL1', ultimo_visto_em: agora - 5 * 3_600_000, acesso_expira_em: agora - 5 * 3_600_000 }),
+        no({ id: 22, nome: 'PC em dia', ultimo_visto_em: agora - 2_000, acesso_expira_em: agora + 30 * 86_400_000 }),
+        no({ id: 23, nome: 'PC sem prazo', ultimo_visto_em: agora - 2_000, acesso_expira_em: null }),
+        no({ id: 24, nome: 'PC antigo', estado: 'revogado', ultimo_visto_em: agora - 9_000_000, acesso_expira_em: agora - 9_000_000 }),
+      ],
+      tarefas_recentes: [],
+    },
+  };
+  const chamadas = [];
+  let recusar = true;
+  const releituras = [];
+  const origSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (Number(ms) === RELER_APOS_RECONECTAR_MS) { releituras.push(fn); return 0; }
+    const id = origSetTimeout(fn, ms, ...args);
+    if (Number(ms) >= 1000 && id && typeof id.unref === 'function') id.unref();
+    return id;
+  };
+  const soltarFetch = instalarFetchSimulado(async (url, opts) => {
+    chamadas.push(`${(opts.method || 'GET').toUpperCase()} ${url.replace(/^https?:\/\/[^/]+/, '')}`);
+    if (url.endsWith('/api/orq/desktop/aba')) return criarRespostaJson(structuredClone(banco));
+    if (url.endsWith('/api/orq/desktop/nos/21/reconectar') && opts.method === 'POST') {
+      if (recusar) return criarRespostaJson({ erro: { codigo: 'conflito', mensagem: 'Este computador foi revogado.' } }, 409);
+      banco.resumo_desktop.nos[0].acesso_expira_em = agora + 30 * 86_400_000;
+      return criarRespostaJson(banco.resumo_desktop.nos[0]);
+    }
+    return criarRespostaJson({}, 404);
+  });
+
+  try {
+    const avisos = document.createElement('div');
+    avisos.id = 'avisos';
+    document.body.append(avisos);
+    const raiz = document.createElement('div');
+    document.body.append(raiz);
+    const inst = montarPainelComputadores(raiz);
+    await esp(40);
+    const cartao = (id) => raiz.querySelector(`[data-computador="${id}"]`);
+    const botoes = () => raiz.querySelectorAll('[data-acao="comp-reconectar"]');
+
+    ok(cartao(21).querySelector('[data-estado-no="acesso-vencido"]'), 'vencido tem selo próprio, não "desconectado"');
+    ok(cartao(21).textContent.includes('Venceu em'), 'mostra quando venceu');
+    ok(cartao(22).textContent.includes('Vale até') && cartao(22).textContent.includes('renova sozinho'), 'em dia mostra o prazo');
+    ok(!/Vale até|Venceu em/.test(cartao(23).textContent), 'sem prazo não inventa prazo');
+    ok(cartao(24).querySelector('[data-estado-no="revogado"]'), 'revogado continua revogado');
+    eq(botoes().length, 1, 'só o vencido tem Reconectar');
+    eq(botoes()[0].getAttribute('data-computador-id'), '21');
+
+    // Servidor recusou: a pessoa lê o motivo e o botão continua ali.
+    clicar(botoes()[0]);
+    await esp(40);
+    ok(avisos.textContent.includes('revogado'), `motivo da recusa na tela: ${avisos.textContent}`);
+    eq(botoes().length, 1, 'botão continua depois da recusa');
+    eq(releituras.length, 0, 'sem releitura quando não reconectou');
+
+    // Deu certo: dois cliques seguidos mandam um pedido só.
+    recusar = false;
+    const antes = chamadas.length;
+    const bt = botoes()[0];
+    clicar(bt);
+    clicar(bt);
+    await esp(40);
+    const novas = chamadas.slice(antes);
+    eq(novas.filter((c) => c === 'POST /api/orq/desktop/nos/21/reconectar').length, 1, novas.join(' | '));
+    ok(novas.includes('GET /api/orq/desktop/aba'), 'relê a tela depois de reconectar');
+    ok(avisos.textContent.includes('PRINCIPAL1 tem acesso de novo'), 'confirma em palavras');
+    eq(botoes().length, 0, 'botão some com o acesso de volta');
+    ok(cartao(21).querySelector('[data-estado-no="desconectado"]'), 'ainda não deu sinal: desconectado, não vencido');
+
+    // Segundos depois a tela relê sozinha e mostra o PC online.
+    eq(releituras.length, 1, 'marca uma releitura');
+    banco.resumo_desktop.nos[0].ultimo_visto_em = agora - 1_000;
+    releituras[0]();
+    await esp(40);
+    ok(cartao(21).querySelector('[data-estado-no="ativo"]'), 'PC aparece online sem a pessoa atualizar');
+
+    // Tela fechada: a releitura marcada não faz pedido.
+    inst.destruir();
+    const total = chamadas.length;
+    releituras[0]();
+    await esp(20);
+    eq(chamadas.length, total, 'depois de sair da tela não há pedido novo');
+  } finally {
+    soltarFetch();
+    globalThis.setTimeout = origSetTimeout;
     soltarDom();
   }
 });
