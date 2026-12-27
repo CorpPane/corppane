@@ -16,6 +16,11 @@
 //! 5. pedido da Caixa: sessão em `erro` só recebe se a fila parou pela queda; o que fica
 //!    guardado não põe a conversa em `trabalhando`;
 //! 6. quem manda de outra conversa lê "guardada: fila parada", não "entregue".
+//!
+//! Os testes rodam no runtime de vários fios, como o serviço no ar. `Banco::gravar` é síncrono:
+//! num runtime de fio único ele segura o fio do teste enquanto espera a trava de escrita, a
+//! tarefa do servidor que está no meio de uma transação não termina, e a gravação do auxiliar
+//! estoura o prazo com `database is locked`.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -742,7 +747,7 @@ async fn chamar_orq(p: &Pilha, tok: &str, ferramenta: &str, argumentos: Value) -
 /// e a retomada automática não dispara. Solta a fila, a dúvida passa a `entregue`, com
 /// `entregue_em`, e a conversa a `trabalhando` e `rodando`. Vale para a fila que a pessoa parou
 /// e para a sessão em `erro` gravada antes de existir o motivo da parada.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p2_resposta_a_fila_parada_fica_guardada_uma_vez_e_segue_ao_soltar() {
     for (estado_copia, parada_por) in [("livre", Some("pessoa")), ("erro", None)] {
         let caso = format!("cópia em {estado_copia}, parada_por {parada_por:?}");
@@ -834,7 +839,7 @@ async fn p2_resposta_a_fila_parada_fica_guardada_uma_vez_e_segue_ao_soltar() {
 /// A volta da dúvida guardada no `fila.promover`: o que só leva o item à frente de uma fila
 /// que segue parada não muda nenhuma; o que injeta o item no turno em curso vale só para a
 /// dúvida daquele item; o que roda o item e destrava o resto vale para todas.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p2_promover_so_passa_a_entregue_a_duvida_que_seguiu() {
     let p = subir().await;
     let no = ligar_no(&p).await;
@@ -935,7 +940,7 @@ async fn conversa_com_guardada(p: &Pilha, no: &No, copia_parada: bool) -> (i64, 
 /// antiga da mesma fila. Só a dúvida muda: a conversa não vira `trabalhando` nem `rodando` (o
 /// turno dessa resposta pode já ter acabado), nada é mandado de novo ao nó e a retomada
 /// automática não dispara.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p2_guardada_com_a_fila_solta_por_outro_caminho_fecha_so_a_duvida() {
     let p = subir().await;
     let no = ligar_no(&p).await;
@@ -1035,7 +1040,7 @@ async fn segue_guardada(p: &Pilha, duv: i64, rel: &RelatorioPasso, caso: &str) {
 /// Só a fila solta prova a entrega. O item ter saído de uma fila que segue parada não prova
 /// nada, por mais tempo que passe: o `fila.tirar` também tira, e a dúvida diria `entregue` de
 /// uma resposta que a pessoa removeu. Quando a fila é solta, a dúvida fecha.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p2_guardada_nao_fecha_com_o_item_fora_de_uma_fila_que_segue_parada() {
     let p = subir().await;
     let no = ligar_no(&p).await;
@@ -1067,7 +1072,7 @@ async fn p2_guardada_nao_fecha_com_o_item_fora_de_uma_fila_que_segue_parada() {
 
 /// Fila de sessão fechada não anda, e cópia sem o estado da fila não diz se ela anda: nenhuma
 /// das duas prova que a resposta guardada seguiu.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p2_guardada_nao_fecha_com_sessao_fechada_nem_sem_o_estado_da_fila() {
     let p = subir().await;
     let no = ligar_no(&p).await;
@@ -1092,7 +1097,7 @@ async fn p2_guardada_nao_fecha_com_sessao_fechada_nem_sem_o_estado_da_fila() {
 /// Só a fila da sessão que guarda a resposta prova a entrega. A conversa passou a outra sessão
 /// (a troca no limite) e a resposta ficou na fila da antiga: a fila andando na sessão nova não
 /// fecha a dúvida. De volta à sessão que guarda a resposta, com a fila dela solta, fecha.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p2_guardada_nao_fecha_com_a_fila_solta_de_outra_sessao() {
     let p = subir().await;
     let no = ligar_no(&p).await;
@@ -1126,7 +1131,7 @@ async fn p2_guardada_nao_fecha_com_a_fila_solta_de_outra_sessao() {
 /// e a cópia da sessão neste servidor ainda diz que a fila anda. A resposta que acabou de
 /// ficar presa não sai como entregue, nem no passo que a guarda nem antes da idade mínima; e
 /// quando a cópia alcança o nó, a dúvida segue `guardada` até alguém soltar a fila.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p2_copia_atrasada_nao_da_por_entregue_a_resposta_que_acabou_de_ficar_presa() {
     let p = subir().await;
     let no = ligar_no(&p).await;
@@ -1170,7 +1175,7 @@ async fn p2_copia_atrasada_nao_da_por_entregue_a_resposta_que_acabou_de_ficar_pr
 /// pela queda. A resposta reabre o agente: a conversa fica `rodando` desde a entrega, e a
 /// retomada automática, que roda no mesmo passo e a veria "trabalhando e parada há mais de
 /// 2 min", não manda de novo o pedido original.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p2_resposta_que_reabre_nao_sai_com_retomada_do_mesmo_item() {
     let p = subir().await;
     let no = ligar_no(&p).await;
@@ -1215,7 +1220,7 @@ async fn p2_resposta_que_reabre_nao_sai_com_retomada_do_mesmo_item() {
 /// Queda, retomada, nova queda: a retomada automática reabre a conversa que caiu (a fila parada
 /// pela queda se desfaz com a mensagem dela) e para na segunda tentativa. A regra é a da
 /// retomada, que não mudou; o que mudou é que a mensagem dela agora reabre o agente.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p2_queda_retomada_nova_queda_para_na_segunda() {
     let p = subir().await;
     let no = ligar_no(&p).await;
@@ -1355,7 +1360,7 @@ async fn sinos_do_agendado(p: &Pilha, id: i64) -> Vec<(String, String)> {
 /// sem o motivo da parada, recebe o lembrete pelo enviador de verdade: o nó guarda, a
 /// ocorrência fecha uma vez e não é mandada de novo, nada abre, a conversa não vira
 /// `trabalhando`, a cópia da sessão continua em `erro` e o sino diz "guardado", não "entregue".
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p2_lembrete_a_sessao_antiga_em_erro_fica_guardado_e_nada_abre() {
     let p = subir().await;
     let no = ligar_no(&p).await;
@@ -1425,7 +1430,7 @@ async fn p2_lembrete_a_sessao_antiga_em_erro_fica_guardado_e_nada_abre() {
 
 /// O outro lado: a sessão em `erro` cuja fila parou pela queda recebe o lembrete, que antes era
 /// recusado, e é ele que reabre o agente.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p2_lembrete_a_sessao_que_caiu_entra_e_reabre() {
     let p = subir().await;
     let no = ligar_no(&p).await;
@@ -1462,7 +1467,7 @@ async fn p2_lembrete_a_sessao_que_caiu_entra_e_reabre() {
 /// pela queda, e aí é o pedido que reabre o agente; nas outras a recusa é a de sempre e nada
 /// chega ao nó. O pedido que o nó só guardou (sessão `livre` com a fila parada pelo botão
 /// Parar) leva o aviso e não põe a conversa em `trabalhando`.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p2_pedido_da_caixa_so_entra_em_erro_se_a_fila_parou_pela_queda() {
     let p = subir().await;
     let no = ligar_no(&p).await;
@@ -1554,7 +1559,7 @@ fn token_da_conversa(p: &Pilha, tok: &str, conversa_id: i64) {
 /// `orq_mandar` diz guardada. Com a fila andando, tudo como antes. (No `orq_mandar` quem põe a
 /// conversa de destino em `trabalhando` é o `turno.inicio` do motor, que o nó de mentira não
 /// manda: a situação da conversa é conferida no teste do `orq_falar`, logo abaixo.)
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p2_quem_manda_a_fila_parada_le_guardada() {
     const TOK_MCP: &str = "mcp-p2-ana-0123456789abcdef";
     let p = subir().await;
@@ -1626,7 +1631,7 @@ async fn p2_quem_manda_a_fila_parada_le_guardada() {
 /// conversa que existia, e é a equipe que a põe em `trabalhando`. Com a fila dela parada de
 /// propósito, quem falou lê "guardada: fila parada", nenhuma conversa nova abre e a conversa do
 /// funcionário continua `parou`. Com a fila andando, tudo como antes.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p2_quem_fala_ao_funcionario_de_fila_parada_le_guardada() {
     const TOK_MCP: &str = "mcp-p2-fio-0123456789abcdef";
     let p = subir().await;
