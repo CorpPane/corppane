@@ -3391,7 +3391,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-duvida-acoes.js",
-        "0fb36051e9001ed688eb5b497278a8956a180dd39a0cae658b847f660fdeea5c",
+        "21292d757517689f1f8e3d446c6a94a20184eabdc57c9e9dba5fcfe589f28c3f",
     ),
     (
         "ativos/js/lazy/n3a-duvida-chaves.js",
@@ -3399,7 +3399,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-duvida-conversa.js",
-        "2fd233d8a8a2ca729b87ad88dffe3ac4467afeb6a8c30cf75a4a7488d03bfaf4",
+        "87321087604a731ca6b41f6c92a93eef09db343e0e1819eb0e4991ebd751b4e8",
     ),
     (
         "ativos/js/lazy/n3a-duvida-permissoes.js",
@@ -3707,7 +3707,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/vistas.js",
-        "8830f34ef2c693b9d5e52f9462be6e40c1db061e6c06ac2e7353dc44eddf950a",
+        "2eb08ece13acf8910e15937070d4c78ba7799bbb3cdcedb72ce8028a6d5a7a70",
     ),
     (
         "ativos/pwa/lazy/apple-touch-icon.png",

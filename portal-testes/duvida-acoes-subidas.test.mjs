@@ -202,4 +202,80 @@ describe('Ações executáveis inline nas dúvidas (subidas e lotes)', () => {
       des();
     }
   });
+
+  test('#103065: extrai nome limpo sem aspas/ponto final, liga script C6 (/api/v1/agenda/scripts) e aceita estado já ligado', async () => {
+    limparEstado();
+    estado.eu = { pessoa: 'leo', papel: 'administrador', tipo_ator: 'pessoa' };
+    const duv103065 = {
+      id: 103065,
+      pergunta: 'Como ligar a primeira: Mais › Agendados › aba Rotinas › "Moderação de comentários".',
+      opcoes: ['Liguei a moderação; prepara as outras duas (recomendado)'],
+    };
+    const plano = resolverPlanoOpcaoDuvida(duv103065, 'Liguei a moderação; prepara as outras duas (recomendado)');
+    assert.ok(plano, 'deve detectar ação de rotina');
+    assert.equal(plano.acao, 'rotina_ligar');
+    assert.equal(plano.itens[0].nome, 'Moderação de comentários');
+
+    const chamadas = [];
+    let ligada = false;
+    const chamarMock = async (caminho, opts = {}) => {
+      chamadas.push({ caminho, metodo: opts.metodo || 'GET' });
+      if (caminho === '/api/v1/agenda/scripts') {
+        return { dados: { scripts: [{ id: 'migrs_1ac038c4', slug: 'so-moderacao-comentarios', nome: 'Moderação de comentários', ligada, etag: 'et-1' }] } };
+      }
+      if (caminho === '/api/v1/agenda/rotinas') return { dados: { rotinas: [] } };
+      if (caminho.includes('/ligar')) { ligada = true; return { dados: { ok: true } }; }
+      return { dados: { ok: true } };
+    };
+
+    const r1 = await executarPlanoOpcaoDuvida(duv103065, plano, 'Liguei a moderação; prepara as outras duas (recomendado)', { chamarImpl: chamarMock });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.duvidaRespondida, true);
+    assert.ok(chamadas.some((c) => c.caminho === '/api/v1/agenda/scripts/migrs_1ac038c4/ligar?etag_base=et-1' && c.metodo === 'POST'));
+
+    // Segunda vez com rotina já ligada: sucesso idempotente sem chamar /ligar de novo
+    chamadas.length = 0;
+    const r2 = await executarPlanoOpcaoDuvida({ ...duv103065 }, plano, 'Liguei a moderação; prepara as outras duas (recomendado)', { chamarImpl: chamarMock });
+    assert.equal(r2.ok, true);
+    assert.match(r2.sucessos[0], /já estava ligada/);
+    assert.ok(!chamadas.some((c) => c.caminho.includes('/ligar')));
+    limparEstado();
+  });
+
+  test('falha de rotina exibe mensagem real (não genérico Algo deu errado) e texto livre (executarAcao:false) não dispara interceptor', async () => {
+    const des = instalarDomFalso();
+    const fetchOrig = globalThis.fetch;
+    const chamadas = [];
+    globalThis.fetch = async (url, init = {}) => {
+      chamadas.push({ url: String(url), method: init.method || 'GET' });
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    };
+    try {
+      limparEstado();
+      estado.eu = { pessoa: 'leo', papel: 'administrador', tipo_ator: 'pessoa' };
+      const duv = {
+        id: 103065,
+        pergunta: 'Como ligar: Mais › Agendados › aba Rotinas › "Rotina Inexistente".',
+        opcoes: ['Liguei a rotina'],
+      };
+      const plano = resolverPlanoOpcaoDuvida(duv, 'Liguei a rotina');
+      const rErro = await executarPlanoOpcaoDuvida(duv, plano, 'Liguei a rotina', {
+        chamarImpl: async () => ({ dados: { scripts: [], rotinas: [] } }),
+      });
+      assert.equal(rErro.ok, false);
+      assert.match(rErro.falhas[0], /Rotina Inexistente não encontrada/);
+      assert.doesNotMatch(rErro.falhas[0], /Algo deu errado/);
+
+      // Texto livre igual ao rótulo da opção com executarAcao:false envia direto sem interceptar
+      await responderDuvidaNaTela(duv, 'Liguei a rotina', () => {}, { executarAcao: false });
+      assert.equal(duv.respondida, true);
+      assert.deepEqual(chamadas.map((c) => new URL(c.url, 'http://local').pathname), [
+        '/api/orq/duvidas/103065/responder',
+      ]);
+    } finally {
+      limparEstado();
+      globalThis.fetch = fetchOrig;
+      des();
+    }
+  });
 });

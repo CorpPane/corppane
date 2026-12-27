@@ -501,8 +501,8 @@ export class VistaPorTi {
     const btAudio = botao('', { classe: 'fantasma icone', icone: 'microfone', rotuloAria: 'Responder por voz ou áudio', 'data-acao': 'duvida-audio' }, () => audio());
     inArq.addEventListener('change', () => { const f = inArq.files?.[0]; inArq.value = ''; if (f) audio(f); });
     const btArq = botao('', { classe: 'fantasma icone', icone: 'anexar', hidden: true, 'data-acao': 'duvida-audio-arquivo' }, () => inArq.click());
-    const enviar = (t) => import('./lazy/n3a-duvida-conversa.js').then(async (m) => {
-      await (duvMod = m).responderDuvidaNaTela(d, String(t ?? campo.value).trim(), () => this.render());
+    const enviar = (t, acao = false) => import('./lazy/n3a-duvida-conversa.js').then(async (m) => {
+      await (duvMod = m).responderDuvidaNaTela(d, String(t ?? campo.value).trim(), () => this.render(), { executarAcao: acao });
       if (d.respondida) { rascunhosDuvida.delete(k); this.duvEls.delete(k); }
     });
     const btDesc = botao(antiga ? 'Apagar' : 'Descartar', { classe: 'fantasma pequeno', 'data-acao': 'duvida-descartar' }, () => descartarDuvidaOtimista(d, { aoMudar: () => { this.duvEls.delete(k); this.render(); } }));
@@ -512,7 +512,7 @@ export class VistaPorTi {
           h('div.perm-sessao', d.funcionario ? h('span.agente-nome', txt(d.funcionario)) : null, d.area || d.area_trabalho ? h('span.selo', txt(d.area || d.area_trabalho)) : null, d.criado_em ? h('span.apoio', tempoRelativo(horaIso(d.criado_em))) : null)),
         botao('Ouvir', { classe: 'fantasma pequeno', icone: 'altoFalante', 'data-acao': 'ouvir-duvida' }, () => import('./lazy/n3a-narrador.js').then((m) => m.ouvirTexto(perg)))),
       pEl, eco,
-      escreve && ops.length ? h('div.perm-opcoes', ops.map((op) => botao(op, { classe: 'pequeno' }, () => enviar(op)))) : null,
+      escreve && ops.length ? h('div.perm-opcoes', ops.map((op) => botao(op, { classe: 'pequeno' }, () => enviar(op, true)))) : null,
       escreve || eco || antiga ? null : h('div.perm-nota', { 'data-somente-leitura': '1' }, 'Somente leitura nesta área: quem responde é quem opera a área.'),
       escreve ? elAudio : null,
       escreve ? h('div.acoes.duv-acoes', campo, btAudio, btArq, inArq, botao('Responder', { classe: 'primario pequeno' }, () => enviar()), btDesc) : (!eco && podeEscrever() ? h('div.acoes', btDesc) : null),

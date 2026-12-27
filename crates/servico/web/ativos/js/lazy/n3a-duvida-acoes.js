@@ -4,7 +4,7 @@
 // Carregado sob demanda (0 B na Faixa 1). CSP C-8 / Trusted Types: só h(), textContent e revelarEm.
 
 import { h, botao, limpar } from '../dom.js';
-import { chamar, novaChave, mensagemAmigavel, enc } from '../api.js';
+import { chamar, novaChave, mensagemAmigavel, enc, ErroApi } from '../api.js';
 import { avisar } from '../dialogos.js';
 import { revelarEm } from '../revelar.js';
 import { estado, emitir, ouvir, podeEscrever } from '../estado.js';
@@ -90,15 +90,28 @@ function extrairCronDe(texto) {
   return m ? m[1].trim().replace(/\s+/g, ' ') : '';
 }
 
+function limparNomeRotina(s) {
+  let v = txt(s).trim();
+  for (let i = 0; i < 4; i++) {
+    const ant = v;
+    v = v
+      .replace(/^[\s"'“”‘’«»`([{-]+/, '')
+      .replace(/[\s"'“”‘’«»`)\]}.,;:!?-]+$/, '')
+      .trim();
+    if (v === ant) break;
+  }
+  return v;
+}
+
 function extrairRefRotinaDe(pergunta, opTexto) {
   const junto = `${txt(opTexto)}\n${txt(pergunta)}`;
   const mSlugSo = /\b(so-[a-z0-9][a-z0-9_-]{2,60})\b/i.exec(junto);
   const mSlugParen = /\(([a-z0-9][a-z0-9_-]{3,60})\)/i.exec(txt(pergunta));
   const slug = (mSlugSo && mSlugSo[1])
     || (mSlugParen && /^[a-z0-9]+-[a-z0-9-]+$/i.test(mSlugParen[1]) ? mSlugParen[1] : '');
-  const mNomeAspas = /(?:cartao|cartão|rotina)\s+["""']([^"""'\n]{3,80})["""']/i.exec(txt(pergunta));
+  const mNomeAspas = /(?:cartao|cartão|rotina|rotinas\s*[›>])\s*["“”'‘’«»`]([^"“”'‘’«»`\n]{3,80})["“”'‘’«»`]/i.exec(txt(pergunta));
   const mNomeCaminho = /Rotinas\s*[›>]\s*([^\n(`]{3,60})/i.exec(txt(pergunta));
-  const nome = ((mNomeAspas && mNomeAspas[1]) || (mNomeCaminho && mNomeCaminho[1]) || '').trim();
+  const nome = limparNomeRotina((mNomeAspas && mNomeAspas[1]) || (mNomeCaminho && mNomeCaminho[1]) || '');
   return { slug: slug.toLowerCase(), nome };
 }
 
@@ -173,28 +186,57 @@ export function resolverPlanoOpcaoDuvida(d, opTexto) {
   return resolverPlanoRotinaDuvida(d, opTexto);
 }
 
+function casarRotinaPorRef(arr, item) {
+  if (!Array.isArray(arr) || !arr.length) return null;
+  if (item.slug) {
+    const porSlug = arr.find((r) => r && txt(r.slug).trim().toLowerCase() === item.slug);
+    if (porSlug) return porSlug;
+  }
+  if (item.nome) {
+    const alvo = normalizarAscii(limparNomeRotina(item.nome)).trim();
+    if (!alvo) return null;
+    const exato = arr.find((r) => r && normalizarAscii(r.nome).trim() === alvo);
+    if (exato) return exato;
+    const parcial = arr.find((r) => r && normalizarAscii(r.nome).includes(alvo));
+    if (parcial) return parcial;
+  }
+  return null;
+}
+
+async function localizarRotinaC6NoServidor(item, chamarImpl) {
+  const [rScripts, rRotinas] = await Promise.allSettled([
+    chamarImpl('/api/v1/agenda/scripts', { metodo: 'GET' }),
+    chamarImpl('/api/v1/agenda/rotinas', { metodo: 'GET' }),
+  ]);
+  const lista = [];
+  const anexar = (res, seg) => {
+    if (res.status !== 'fulfilled' || !res.value) return;
+    const dados = res.value.dados;
+    const bruto = Array.isArray(dados?.[seg]) ? dados[seg] : (Array.isArray(dados) ? dados : []);
+    for (const r of bruto) {
+      if (!r || !txt(r.id).trim()) continue;
+      lista.push({
+        id: txt(r.id).trim(),
+        seg,
+        slug: txt(r.slug).trim(),
+        nome: txt(r.nome || r.slug || r.id).trim(),
+        ligada: r.ligada !== false,
+        etag: txt(r.etag).trim(),
+      });
+    }
+  };
+  anexar(rScripts, 'scripts');
+  anexar(rRotinas, 'rotinas');
+  return casarRotinaPorRef(lista, item);
+}
+
 async function localizarRotinaNoServidor(item, chamarImpl) {
   let lista = Array.isArray(estado.orqEstado?.rotinas_so) ? estado.orqEstado.rotinas_so : [];
-  const procurar = (arr) => {
-    if (!Array.isArray(arr) || !arr.length) return null;
-    if (item.slug) {
-      const porSlug = arr.find((r) => r && txt(r.slug).trim().toLowerCase() === item.slug);
-      if (porSlug) return porSlug;
-    }
-    if (item.nome) {
-      const alvo = normalizarAscii(item.nome).trim();
-      const exato = arr.find((r) => r && normalizarAscii(r.nome).trim() === alvo);
-      if (exato) return exato;
-      const parcial = arr.find((r) => r && normalizarAscii(r.nome).includes(alvo));
-      if (parcial) return parcial;
-    }
-    return null;
-  };
-  let achou = procurar(lista);
+  let achou = casarRotinaPorRef(lista, item);
   if (!achou) {
     const { dados } = await chamarImpl('/api/orq/rotinas-so', { metodo: 'GET' });
     lista = Array.isArray(dados?.rotinas) ? dados.rotinas : (Array.isArray(dados) ? dados : []);
-    achou = procurar(lista);
+    achou = casarRotinaPorRef(lista, item);
   }
   if (!achou || !Number(achou.id)) {
     throw new Error(`Rotina ${item.slug || item.nome || '(desconhecida)'} não encontrada.`);
@@ -203,9 +245,9 @@ async function localizarRotinaNoServidor(item, chamarImpl) {
 }
 
 async function executarItemAcaoRotina(item, acao, { chamarImpl = chamar } = {}) {
-  const rot = await localizarRotinaNoServidor(item, chamarImpl);
-  const rotulo = rot.nome ? `${rot.nome} (${rot.slug})` : rot.slug;
   if (acao === 'rotina_editar') {
+    const rot = await localizarRotinaNoServidor(item, chamarImpl);
+    const rotulo = rot.nome ? `${rot.nome} (${rot.slug})` : rot.slug;
     const corpo = { cron: item.cron };
     if (item.fuso) corpo.fuso = item.fuso;
     if (Number.isInteger(item.teto_min) && item.teto_min >= 1 && item.teto_min <= 1440) {
@@ -224,6 +266,41 @@ async function executarItemAcaoRotina(item, acao, { chamarImpl = chamar } = {}) 
     };
   }
   const ligar = acao === 'rotina_ligar';
+  const c6 = await localizarRotinaC6NoServidor(item, chamarImpl);
+  if (c6) {
+    const rotulo = c6.nome && c6.slug && c6.nome !== c6.slug ? `${c6.nome} (${c6.slug})` : (c6.nome || c6.slug || c6.id);
+    if (c6.ligada === ligar) {
+      return {
+        ok: true,
+        id: c6.id,
+        tipo: 'rotina',
+        resumo: `Rotina ${rotulo} já estava ${ligar ? 'ligada' : 'pausada'}`,
+      };
+    }
+    const qsEtag = c6.etag ? `?etag_base=${enc(c6.etag)}` : '';
+    await chamarImpl(`/api/v1/agenda/${c6.seg}/${enc(c6.id)}/${ligar ? 'ligar' : 'pausar'}${qsEtag}`, {
+      metodo: 'POST',
+      corpo: {},
+      chave: novaChave(),
+    });
+    return {
+      ok: true,
+      id: c6.id,
+      tipo: 'rotina',
+      resumo: `Rotina ${rotulo} ${ligar ? 'ligada' : 'pausada'}`,
+    };
+  }
+
+  const rot = await localizarRotinaNoServidor(item, chamarImpl);
+  const rotulo = rot.nome ? `${rot.nome} (${rot.slug})` : rot.slug;
+  if (typeof rot.ligada === 'boolean' && rot.ligada === ligar) {
+    return {
+      ok: true,
+      id: rot.id,
+      tipo: 'rotina',
+      resumo: `Rotina ${rotulo} já estava ${ligar ? 'ligada' : 'pausada'}`,
+    };
+  }
   await chamarImpl(`/api/orq/rotinas-so/${enc(rot.id)}/alternar`, {
     metodo: 'POST',
     corpo: { ligada: ligar },
@@ -345,6 +422,12 @@ async function responderDuvidaComRecibo(d, texto, { preferirV1 = false, chamarIm
   return true;
 }
 
+function textoErroExecucao(e) {
+  if (e instanceof ErroApi) return mensagemAmigavel(e);
+  const msg = txt(e && e.message).trim();
+  return msg || mensagemAmigavel(e);
+}
+
 /**
  * Executa em sequência (um por vez) os itens do plano vinculado a uma opção ou botão de lote
  * da dúvida e, se todos concluírem sem falha, responde a dúvida com o recibo exato.
@@ -369,13 +452,14 @@ export async function executarPlanoOpcaoDuvida(d, plano, opTexto, {
       const rotuloItem = it.tipo === 'rotina'
         ? `Rotina ${it.slug || it.nome || ''}`.trim()
         : (it.tipo === 'lote' ? `Lote #${it.id}` : `#${it.id}`);
-      const msg = `${rotuloItem}: ${mensagemAmigavel(e)}`;
+      const detalhe = textoErroExecucao(e);
+      const msg = `${rotuloItem}: ${detalhe}`;
       if (it.tipo !== 'rotina') {
         estadoLocalAcao.set(chaveItem(it), {
           estado: it.estado,
           acoes: Array.isArray(it.acoes) ? it.acoes : [],
           resumo: '',
-          erro: mensagemAmigavel(e),
+          erro: detalhe,
         });
       }
       falhas.push(msg);
