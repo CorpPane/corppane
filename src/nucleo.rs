@@ -315,6 +315,7 @@ impl Motor {
     ) -> Arc<Self> {
         let desparelhado = segredos.desparelhado().is_some();
         crate::login_cli::configurar(&pastas, &mascara);
+        crate::voz_no::configurar(&cfg);
         // Subida do nó: apaga resto de anexo (parcial, sessão fechada, vencido) antes de
         // aceitar qualquer comando, para não concorrer com transferência nenhuma.
         crate::anexos::varrer(&arm.sessoes().unwrap_or_default());
@@ -1507,6 +1508,10 @@ impl Motor {
             // Leo: login e conferência sob demanda de CLI do nó (`gh`, `wrangler`).
             "cli.login" => crate::login_cli::comando_login(self.clone(), d).await,
             "cli.conferir" => crate::login_cli::comando_conferir(self.clone()).await,
+            // Leo: processamento local de voz (STT/TTS) no próprio nó (GPU/CPU em loopback).
+            "voz.transcrever" => crate::voz_no::comando_transcrever(self.clone(), d).await,
+            "voz.falar" => crate::voz_no::comando_falar(self.clone(), d).await,
+            "voz.conferir" => crate::voz_no::comando_conferir(self.clone()).await,
             "perfil.importar" => self.perfil_importar(d),
             "revisor.perguntar" => crate::revisor::perguntar(self.clone(), d).await,
             _ => Err(Erro::novo(
@@ -1923,12 +1928,18 @@ impl Motor {
             "motor": crate::VERSAO_MOTOR, "contrato": contrato::VERSOES_CONTRATO,
             "revisao_contrato": contrato::REVISAO_CONTRATO,
             "sessoes_abertas": abertas, "sessoes_rodando": rodando, "sessoes_acordadas": acordadas, "memoria_bytes": mem,
-            "recursos": [contrato::RECURSO_ANEXO_GRAVAR, contrato::RECURSO_REPASSE],
+            "recursos": [
+                contrato::RECURSO_ANEXO_GRAVAR,
+                contrato::RECURSO_REPASSE,
+                contrato::RECURSO_VOZ_NO,
+            ],
         });
         // Revisão 9: a carga vai em todo retrato, inclusive no sinal de vida (só lê arquivos).
         v["carga"] = self.carga_para_no_estado(acordadas, mem);
         // Leo: login das CLIs dos agentes (só lê o último retrato do fio de checagem).
         v["logins_cli"] = crate::login_cli::retrato();
+        // Leo: processamento local de voz (STT/TTS) e GPU no nó (só lê o último retrato).
+        v["voz"] = crate::voz_no::retrato();
         if completo {
             let pol = self.politica();
             v["politica"] = pol.para_no_estado();

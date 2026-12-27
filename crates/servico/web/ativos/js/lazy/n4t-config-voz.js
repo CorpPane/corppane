@@ -14,6 +14,7 @@ const URL_CONVITE_ASSEMBLYAI = ['https:', '', 'assemblyai.cello.so', 'b73f5cpgio
 
 export const PROVS_STT_VOZ = [
   ['local', 'Modelo local no servidor'],
+  ['no_corppane', 'Nó do CorpPane (máquina / GPU local)'],
   ['assemblyai', 'AssemblyAI'],
   ['elevenlabs', 'ElevenLabs (Scribe)'],
   ['openai', 'OpenAI (Whisper / GPT-4o)'],
@@ -23,11 +24,14 @@ export const PROVS_STT_VOZ = [
 ];
 
 export const PROVS_TTS_VOZ = [
+  ['no_corppane', 'Nó do CorpPane (máquina / GPU local)'],
   ['elevenlabs', 'ElevenLabs'],
   ['openai', 'OpenAI (TTS)'],
   ['gemini', 'Google Gemini (TTS)'],
   ['navegador', 'Voz do navegador'],
 ];
+
+const CMD_DOCKER_SPEACHES = 'docker run -d --name corppane-voz --gpus all -p 127.0.0.1:8000:8000 ghcr.io/speaches-ai/speaches:latest-cuda';
 
 const VELS_VOZ = [['0.75', '0,75×'], ['1', '1×'], ['1.25', '1,25×'], ['1.5', '1,5×'], ['2', '2×']];
 const IDIOMAS_VOZ = [['pt-BR', 'Português (Brasil)'], ['en-US', 'Inglês (EUA)'], ['es-ES', 'Espanhol']];
@@ -77,6 +81,7 @@ function normalizarMetodoStt(raw, painel) {
     rotulo: txt(m.rotulo),
     provedor: txt(m.provedor, 'local'),
     modelo: txt(m.modelo),
+    no_id: txt(m.no_id),
     chave_configurada: Boolean(m.chave_configurada),
     chave_sufixo: txt(m.chave_sufixo),
     remover_chave: false,
@@ -93,6 +98,7 @@ function normalizarMetodoTts(raw, painel) {
     provedor: txt(m.provedor, 'navegador'),
     modelo: txt(m.modelo),
     voz: txt(m.voz),
+    no_id: txt(m.no_id),
     velocidade: String(Number(m.velocidade) || 1),
     chave_configurada: Boolean(m.chave_configurada),
     chave_sufixo: txt(m.chave_sufixo),
@@ -115,6 +121,7 @@ export function normalizarConfigVoz(d, painel = {}) {
       ativo: true,
       provedor: txt(sttSrv.provedor, 'local'),
       modelo: txt(sttSrv.modelo),
+      no_id: txt(sttSrv.no_id),
       chave_configurada: Boolean(sttSrv.chave_configurada),
       chave_sufixo: txt(sttSrv.chave_sufixo),
     }, painel)];
@@ -126,6 +133,7 @@ export function normalizarConfigVoz(d, painel = {}) {
       provedor: txt(ttsSrv.provedor, 'navegador'),
       modelo: txt(ttsSrv.modelo),
       voz: txt(ttsSrv.voz),
+      no_id: txt(ttsSrv.no_id),
       velocidade: Number(ttsSrv.velocidade) || 1,
       chave_configurada: Boolean(ttsSrv.chave_configurada),
       chave_sufixo: txt(ttsSrv.chave_sufixo),
@@ -147,6 +155,7 @@ export function normalizarConfigVoz(d, painel = {}) {
 export function montarCorpoSalvarVoz(cfg, { lerChaveStt, lerChaveTts, etag } = {}) {
   const sttMetodos = lista(obj(cfg.stt).metodos).map((m, idx) => {
     const k = typeof lerChaveStt === 'function' ? txt(lerChaveStt(m)) : '';
+    const noId = m.provedor === 'no_corppane' ? txt(m.no_id).trim() : '';
     return {
       id: txt(m.id || m._uid) || `stt-${idx + 1}`,
       prioridade: idx + 1,
@@ -154,6 +163,7 @@ export function montarCorpoSalvarVoz(cfg, { lerChaveStt, lerChaveTts, etag } = {
       ...(txt(m.rotulo).trim() ? { rotulo: txt(m.rotulo).trim() } : {}),
       provedor: txt(m.provedor, 'local'),
       modelo: txt(m.modelo).trim(),
+      ...(noId ? { no_id: noId } : {}),
       ...(k ? { nova_chave: k } : {}),
       ...(m.remover_chave ? { remover_chave: true } : {}),
     };
@@ -168,6 +178,7 @@ export function montarCorpoSalvarVoz(cfg, { lerChaveStt, lerChaveTts, etag } = {
 
   const ttsMetodos = lista(obj(cfg.tts).metodos).map((m, idx) => {
     const k = typeof lerChaveTts === 'function' ? txt(lerChaveTts(m)) : '';
+    const noId = m.provedor === 'no_corppane' ? txt(m.no_id).trim() : '';
     return {
       id: txt(m.id || m._uid) || `tts-${idx + 1}`,
       prioridade: idx + 1,
@@ -176,6 +187,7 @@ export function montarCorpoSalvarVoz(cfg, { lerChaveStt, lerChaveTts, etag } = {
       provedor: txt(m.provedor, 'navegador'),
       modelo: txt(m.modelo).trim(),
       voz: txt(m.voz).trim(),
+      ...(noId ? { no_id: noId } : {}),
       velocidade: Number(m.velocidade) || 1,
       ...(k ? { nova_chave: k } : {}),
       ...(m.remover_chave ? { remover_chave: true } : {}),
@@ -193,6 +205,7 @@ export function montarCorpoSalvarVoz(cfg, { lerChaveStt, lerChaveTts, etag } = {
       modo: sttModo,
       provedor: sttAtivo ? sttAtivo.provedor : 'local',
       modelo: sttAtivo ? sttAtivo.modelo : '',
+      ...(sttAtivo && sttAtivo.no_id ? { no_id: sttAtivo.no_id } : {}),
       ...(sttAtivo && sttAtivo.nova_chave ? { nova_chave: sttAtivo.nova_chave } : {}),
       ...(sttAtivo && sttAtivo.remover_chave ? { remover_chave: true } : {}),
       metodos: sttMetodos,
@@ -202,6 +215,7 @@ export function montarCorpoSalvarVoz(cfg, { lerChaveStt, lerChaveTts, etag } = {
       provedor: ttsAtivo ? ttsAtivo.provedor : 'navegador',
       modelo: ttsAtivo ? ttsAtivo.modelo : '',
       voz: ttsAtivo ? ttsAtivo.voz : '',
+      ...(ttsAtivo && ttsAtivo.no_id ? { no_id: ttsAtivo.no_id } : {}),
       velocidade: ttsAtivo ? ttsAtivo.velocidade : 1,
       ...(ttsAtivo && ttsAtivo.nova_chave ? { nova_chave: ttsAtivo.nova_chave } : {}),
       ...(ttsAtivo && ttsAtivo.remover_chave ? { remover_chave: true } : {}),
@@ -299,10 +313,169 @@ function garantirEstadoPainel(painel) {
   if (typeof painel.aoMudar !== 'function') painel.aoMudar = () => {};
 }
 
-function montarCardStt({ painel, m, i, total, sttSrv, provOpts, metasStt }) {
+function formatarHardwareNo(no) {
+  const partes = [];
+  if (Number(no.cpus) > 0) partes.push(`${Number(no.cpus)} CPUs`);
+  if (Number(no.ram_livre_gb) > 0) {
+    partes.push(`${String(no.ram_livre_gb).replace('.', ',')} GB RAM livre`);
+  } else if (Number(no.ram_total_gb) > 0) {
+    partes.push(`${String(no.ram_total_gb).replace('.', ',')} GB RAM`);
+  }
+  if (txt(no.sistema)) partes.push(txt(no.sistema));
+  return partes.join(' · ') || 'Máquina pareada';
+}
+
+function opcoesNosVoz(nosDisponiveis, atual) {
+  const base = [['auto', 'Automático (melhor nó conectado com voz pronta)']];
+  for (const n of lista(nosDisponiveis)) {
+    const noId = txt(n.no_id);
+    if (!noId) continue;
+    const nome = txt(n.nome, txt(n.maquina, noId));
+    const detalhes = [n.conectado ? 'Conectado' : 'Desconectado'];
+    if (txt(n.gpu)) detalhes.push('GPU');
+    else if (Number(n.cpus) > 0) detalhes.push(`${Number(n.cpus)} CPUs`);
+    if (n.voz_stt_pronto || n.voz_tts_pronto) detalhes.push('voz pronta');
+    base.push([noId, `${nome} (${detalhes.join(' · ')})`]);
+  }
+  const valorAtual = txt(atual) || 'auto';
+  return opcoesComAtual(base, valorAtual);
+}
+
+function resumoStatusNoSelecionado(noId, nosDisponiveis, tipo) {
+  const id = txt(noId);
+  const listaNos = lista(nosDisponiveis);
+  if (!id || id === 'auto') {
+    const prontos = listaNos.filter((n) => n.conectado && (tipo === 'tts' ? n.voz_tts_pronto : n.voz_stt_pronto));
+    if (prontos.length) {
+      const nomes = prontos.map((n) => txt(n.nome, txt(n.maquina, n.no_id))).join(', ');
+      return `Sem chave de API. Modo automático usa o melhor nó pronto agora (${nomes}) e cai para o fallback abaixo se ficar offline.`;
+    }
+    return 'Sem chave de API. Escolhe automaticamente um nó conectado com motor local de voz (Speaches / Whisper / Kokoro); se nenhum estiver ativo, cai para o fallback abaixo.';
+  }
+  const alvo = listaNos.find((n) => txt(n.no_id) === id);
+  if (!alvo) {
+    return `Sem chave de API. Nó ${id} não aparece conectado agora; o próximo fallback assume automaticamente.`;
+  }
+  const nome = txt(alvo.nome, txt(alvo.maquina, id));
+  const pronto = tipo === 'tts' ? Boolean(alvo.voz_tts_pronto) : Boolean(alvo.voz_stt_pronto);
+  const motor = tipo === 'tts' ? txt(alvo.motor_tts) : txt(alvo.motor_stt);
+  if (!alvo.conectado) {
+    return `Nó ${nome} está desconectado agora. Quando voltar online ele assume; enquanto isso, o próximo fallback responde.`;
+  }
+  if (!alvo.suporta_voz) {
+    return `Nó ${nome} está conectado, mas o motor instalado nele ainda não anuncia voz pelo túnel. Atualize o motor no nó; até lá o fallback abaixo assume.`;
+  }
+  if (pronto) {
+    return `Nó ${nome} conectado e pronto${motor ? ` (${motor})` : ''}${txt(alvo.gpu) ? ` · GPU ${txt(alvo.gpu)}` : ''}. Sem chave de API.`;
+  }
+  return `Nó ${nome} está conectado, mas sem motor local de voz detectado em 127.0.0.1:8000 ou 8880. Suba o Speaches/Kokoro nesse nó (guia acima); enquanto isso o fallback abaixo assume.`;
+}
+
+function promoverNoNaLista(painel, listaMetodos, tipo, no) {
+  const noId = txt(no.no_id);
+  const nome = txt(no.nome, txt(no.maquina, noId));
+  const idx = listaMetodos.findIndex((m) => m.provedor === 'no_corppane' && txt(m.no_id) === noId);
+  if (idx >= 0) {
+    const [existente] = listaMetodos.splice(idx, 1);
+    existente.ativo = true;
+    listaMetodos.unshift(existente);
+  } else if (tipo === 'stt') {
+    listaMetodos.unshift(normalizarMetodoStt({
+      ativo: true,
+      rotulo: `Nó ${nome}`,
+      provedor: 'no_corppane',
+      no_id: noId,
+      modelo: 'Systran/faster-whisper-large-v3',
+    }, painel));
+  } else {
+    listaMetodos.unshift(normalizarMetodoTts({
+      ativo: true,
+      rotulo: `Nó ${nome}`,
+      provedor: 'no_corppane',
+      no_id: noId,
+      modelo: 'speaches-ai/Kokoro-82M-v1.0-ONNX',
+      voz: 'pf_dora',
+      velocidade: 1,
+    }, painel));
+  }
+  painel.aoMudar();
+  avisar(tipo === 'stt'
+    ? `Nó ${nome} colocado como 1º Principal para ouvir áudios. Clique em Salvar.`
+    : `Nó ${nome} colocado como 1º Principal para narrar respostas. Clique em Salvar.`);
+}
+
+function montarSecaoNosVoz(painel, cfg, nosDisponiveis) {
+  const nos = lista(nosDisponiveis);
+  const cardsNos = nos.map((n) => {
+    const noId = txt(n.no_id);
+    const nome = txt(n.nome, txt(n.maquina, noId));
+    const sttOk = Boolean(n.conectado && n.voz_stt_pronto);
+    const ttsOk = Boolean(n.conectado && n.voz_tts_pronto);
+    const btStt = botao('Usar para ouvir', {
+      classe: 'pequeno',
+      'data-acao': 'no-usar-stt',
+      'data-no-id': noId,
+    }, () => promoverNoNaLista(painel, cfg.stt.metodos, 'stt', n));
+    const btTts = botao('Usar para narrar', {
+      classe: 'pequeno',
+      'data-acao': 'no-usar-tts',
+      'data-no-id': noId,
+    }, () => promoverNoNaLista(painel, cfg.tts.metodos, 'tts', n));
+
+    return h('article.n4t-voz-no-card', {
+      'data-voz-no-card': noId,
+      'data-conectado': n.conectado ? 'true' : 'false',
+    },
+      h('div.n4t-voz-no-cab',
+        h('div.n4t-voz-no-id',
+          h('strong', nome),
+          h('span.n4t-voz-pilula', { 'data-tom': n.conectado ? 'ok' : 'neutro' }, n.conectado ? 'Conectado' : 'Desconectado'),
+        ),
+        h('div.n4t-voz-no-acoes', btStt, btTts),
+      ),
+      h('p.apoio', formatarHardwareNo(n)),
+      txt(n.gpu)
+        ? h('p.n4t-voz-gpu', 'GPU detectada: ', h('strong', txt(n.gpu)))
+        : null,
+      h('div.n4t-voz-no-pilulas',
+        h('span.n4t-voz-pilula', { 'data-tom': sttOk ? 'ok' : 'aviso' },
+          sttOk ? `Ouvir (STT): Pronto${txt(n.motor_stt) ? ` (${txt(n.motor_stt)})` : ''}` : 'Ouvir (STT): Sem motor local'),
+        h('span.n4t-voz-pilula', { 'data-tom': ttsOk ? 'ok' : 'aviso' },
+          ttsOk ? `Narrar (TTS): Pronto${txt(n.motor_tts) ? ` (${txt(n.motor_tts)})` : ''}` : 'Narrar (TTS): Sem motor local'),
+      ),
+      n.conectado && !n.suporta_voz
+        ? h('p.apoio', 'Motor deste nó ainda não anuncia voz pelo túnel; atualize o motor nele para ativar o envio direto.')
+        : null,
+    );
+  });
+
+  const guia = h('details.n4t-voz-guia',
+    h('summary', 'Como ativar voz local (GPU ou CPU) em um nó do CorpPane'),
+    h('p.apoio', 'O nó processa transcrição (Faster-Whisper) e voz narrada (Kokoro / Piper) localmente em loopback (127.0.0.1), passando pelo túnel autenticado do CorpPane sem abrir porta externa.'),
+    h('p.apoio', '1. Na máquina do nó (ex.: notebook com GPU NVIDIA), suba um motor OpenAI-compatível na porta 8000 (STT + TTS juntos):'),
+    h('pre.n4t-voz-cmd', h('code', CMD_DOCKER_SPEACHES)),
+    h('p.apoio', 'Sem GPU, remova --gpus all e troque :latest-cuda por :latest-cpu. Também funciona com Kokoro-FastAPI em 127.0.0.1:8880 ou apontando CORPPANE_VOZ_URL no nó.'),
+    h('p.apoio', '2. Coloque o nó como 1º Principal acima e mantenha uma API (AssemblyAI / ElevenLabs) ou a voz do navegador logo abaixo como 2º Fallback para quando a máquina estiver desligada.'),
+  );
+
+  return h('section.cartao.cfg-bloco', {
+    'aria-label': 'Processamento nas máquinas e nós do CorpPane',
+    'data-voz-nos': '1',
+  },
+    h('h2', 'Processamento nas máquinas e nós do CorpPane'),
+    h('p.apoio', 'Você pode gerar voz narrada (TTS) e transcrever áudios (STT) usando a GPU/CPU dos seus nós conectados — sem custo por minuto e com fallback automático para API na nuvem ou voz do navegador quando o nó estiver offline.'),
+    nos.length
+      ? h('div.n4t-voz-nos-grid', cardsNos)
+      : h('p.apoio', 'Nenhum nó do CorpPane conectado nesta conta ainda. Pareie uma máquina em Configurações › Onde roda para processar voz localmente nela.'),
+    guia,
+  );
+}
+
+function montarCardStt({ painel, m, i, total, sttSrv, provOpts, metasStt, nosDisponiveis }) {
   const aoMudar = () => painel.aoMudar();
   const meta = metasStt.find((p) => txt(p.id) === m.provedor) || {};
-  const precisaChave = m.provedor !== 'local';
+  const ehNo = m.provedor === 'no_corppane';
+  const precisaChave = m.provedor !== 'local' && !ehNo;
   const seg = obterSegredo(painel._segSttMap, m._uid, `Chave de API (${rotuloPrioridadeVoz(i)})`, `stt_chave_${m._uid}`);
 
   const inpRotulo = h('input.campo', {
@@ -328,11 +501,23 @@ function montarCardStt({ painel, m, i, total, sttSrv, provOpts, metasStt }) {
     aoMudar();
   });
 
+  const selNo = ehNo
+    ? seletor(`Nó do CorpPane para transcrição (${i + 1})`, opcoesNosVoz(nosDisponiveis, m.no_id), txt(m.no_id) || 'auto', {
+      'data-stt-no': String(i),
+    })
+    : null;
+  if (selNo) {
+    selNo.addEventListener('change', () => {
+      m.no_id = selNo.value === 'auto' ? '' : selNo.value;
+      aoMudar();
+    });
+  }
+
   const inpModelo = h('input.campo.mono', {
     type: 'text',
     value: m.modelo,
     maxlength: '120',
-    placeholder: txt(meta.modelo_padrao, 'padrão do provedor'),
+    placeholder: txt(meta.modelo_padrao, ehNo ? 'Systran/faster-whisper-large-v3' : 'padrão do provedor'),
     autocomplete: 'off',
     'aria-label': `Modelo de transcrição (${i + 1})`,
     'data-stt-modelo': String(i),
@@ -352,9 +537,11 @@ function montarCardStt({ painel, m, i, total, sttSrv, provOpts, metasStt }) {
           }, () => { m.remover_chave = true; aoMudar(); }))
         : h('p.apoio', m.remover_chave ? 'A chave será removida ao salvar.' : 'Nenhuma chave configurada para este provedor.'),
       seg.el)
-    : h('p.apoio', sttSrv.modelo_local_disponivel
-      ? 'Modelo local disponível no servidor.'
-      : 'Motor local desligado no servidor; adicione ou selecione uma API abaixo para fallback.');
+    : ehNo
+      ? h('p.apoio', resumoStatusNoSelecionado(m.no_id, nosDisponiveis, 'stt'))
+      : h('p.apoio', sttSrv.modelo_local_disponivel
+        ? 'Modelo local disponível no servidor principal do CorpPane. Para rodar na GPU/CPU de outra máquina, escolha "Nó do CorpPane".'
+        : 'Motor local desligado no servidor principal; escolha "Nó do CorpPane" (sua máquina/GPU) ou adicione uma API abaixo para fallback.');
 
   const btSubir = botao('↑', {
     classe: 'pequeno fantasma',
@@ -399,17 +586,19 @@ function montarCardStt({ painel, m, i, total, sttSrv, provOpts, metasStt }) {
     h('div.n4t-voz-campos',
       h('label.rotulo', 'Rótulo (opcional)', inpRotulo),
       h('label.rotulo', 'Provedor', selProv),
-      precisaChave ? h('label.rotulo', 'Modelo (opcional)', inpModelo) : null,
+      ehNo ? h('label.rotulo', 'Máquina / nó', selNo) : null,
+      (precisaChave || ehNo) ? h('label.rotulo', 'Modelo (opcional)', inpModelo) : null,
     ),
     blocoConviteProvedor(m.provedor, meta),
     chaveBloco,
   );
 }
 
-function montarCardTts({ painel, m, i, total, sttMetodos, provOpts, metasTts }) {
+function montarCardTts({ painel, m, i, total, sttMetodos, provOpts, metasTts, nosDisponiveis }) {
   const aoMudar = () => painel.aoMudar();
   const meta = metasTts.find((p) => txt(p.id) === m.provedor) || {};
-  const precisaChave = m.provedor !== 'navegador';
+  const ehNo = m.provedor === 'no_corppane';
+  const precisaChave = m.provedor !== 'navegador' && !ehNo;
   const seg = obterSegredo(painel._segTtsMap, m._uid, `Chave de API (${rotuloPrioridadeVoz(i)})`, `tts_chave_${m._uid}`);
 
   const inpRotulo = h('input.campo', {
@@ -435,11 +624,23 @@ function montarCardTts({ painel, m, i, total, sttMetodos, provOpts, metasTts }) 
     aoMudar();
   });
 
+  const selNo = ehNo
+    ? seletor(`Nó do CorpPane para leitura (${i + 1})`, opcoesNosVoz(nosDisponiveis, m.no_id), txt(m.no_id) || 'auto', {
+      'data-tts-no': String(i),
+    })
+    : null;
+  if (selNo) {
+    selNo.addEventListener('change', () => {
+      m.no_id = selNo.value === 'auto' ? '' : selNo.value;
+      aoMudar();
+    });
+  }
+
   const inpModelo = h('input.campo.mono', {
     type: 'text',
     value: m.modelo,
     maxlength: '120',
-    placeholder: txt(meta.modelo_padrao, 'padrão'),
+    placeholder: txt(meta.modelo_padrao, ehNo ? 'speaches-ai/Kokoro-82M-v1.0-ONNX' : 'padrão'),
     autocomplete: 'off',
     'aria-label': `Modelo de voz (${i + 1})`,
     'data-tts-modelo': String(i),
@@ -452,7 +653,7 @@ function montarCardTts({ painel, m, i, total, sttMetodos, provOpts, metasTts }) 
     type: 'text',
     value: m.voz,
     maxlength: '120',
-    placeholder: txt(meta.voz_padrao, 'ID ou nome da voz'),
+    placeholder: txt(meta.voz_padrao, ehNo ? 'pf_dora' : 'ID ou nome da voz'),
     autocomplete: 'off',
     'aria-label': `Voz ou voice_id (${i + 1})`,
     'data-tts-voz': String(i),
@@ -466,9 +667,9 @@ function montarCardTts({ painel, m, i, total, sttMetodos, provOpts, metasTts }) 
   });
   selVel.addEventListener('change', () => { m.velocidade = selVel.value; });
 
-  const sttMesmoProv = sttMetodos.find((s) => s.provedor === m.provedor && s.provedor !== 'local');
+  const sttMesmoProv = sttMetodos.find((s) => s.provedor === m.provedor && s.provedor !== 'local' && s.provedor !== 'no_corppane');
   const sttTemChaveMesmoProv = sttMetodos.find((s) => {
-    if (s.provedor !== m.provedor || s.provedor === 'local') return false;
+    if (s.provedor !== m.provedor || s.provedor === 'local' || s.provedor === 'no_corppane') return false;
     const segStt = painel._segSttMap.get(s._uid);
     const digitada = segStt && segStt.input && segStt.input.value;
     return (s.chave_configurada && !s.remover_chave) || Boolean(digitada);
@@ -496,7 +697,9 @@ function montarCardTts({ painel, m, i, total, sttMetodos, provOpts, metasTts }) 
           ? (m.chave_herdada_stt ? 'A herança da chave STT será desligada ao salvar.' : 'A chave será removida ao salvar.')
           : avisoReusoStt),
       seg.el)
-    : h('p.apoio', 'Usa a síntese de voz local do próprio navegador, sem chave de API.');
+    : ehNo
+      ? h('p.apoio', resumoStatusNoSelecionado(m.no_id, nosDisponiveis, 'tts'))
+      : h('p.apoio', 'Usa a síntese de voz nativa do próprio navegador, sem chave de API e sem usar um nó.');
 
   const btSubir = botao('↑', {
     classe: 'pequeno fantasma',
@@ -541,7 +744,8 @@ function montarCardTts({ painel, m, i, total, sttMetodos, provOpts, metasTts }) 
     h('div.n4t-voz-campos',
       h('label.rotulo', 'Rótulo (opcional)', inpRotulo),
       h('label.rotulo', 'Provedor de voz', selProv),
-      precisaChave ? h('label.rotulo', 'Modelo', inpModelo) : null,
+      ehNo ? h('label.rotulo', 'Máquina / nó', selNo) : null,
+      (precisaChave || ehNo) ? h('label.rotulo', 'Modelo', inpModelo) : null,
       h('label.rotulo', 'Voz (voice_id ou nome)', inpVoz),
       h('label.rotulo', 'Velocidade', selVel),
     ),
@@ -573,14 +777,15 @@ export function montarPainelVozMulti(painel, d) {
   const cfg = painel.rascunho;
   const metasStt = lista(dados.provedores_stt);
   const metasTts = lista(dados.provedores_tts);
+  const nosDisponiveis = lista(dados.nos_disponiveis);
   const provSttOpts = metasStt.length ? metasStt.map((p) => [txt(p.id), txt(p.nome, p.id)]) : PROVS_STT_FALLBACK;
   const provTtsOpts = metasTts.length ? metasTts.map((p) => [txt(p.id), txt(p.nome, p.id)]) : PROVS_TTS_FALLBACK;
 
   const cardsStt = cfg.stt.metodos.map((m, i) => montarCardStt({
-    painel, m, i, total: cfg.stt.metodos.length, sttSrv, provOpts: provSttOpts, metasStt,
+    painel, m, i, total: cfg.stt.metodos.length, sttSrv, provOpts: provSttOpts, metasStt, nosDisponiveis,
   }));
   const cardsTts = cfg.tts.metodos.map((m, i) => montarCardTts({
-    painel, m, i, total: cfg.tts.metodos.length, sttMetodos: cfg.stt.metodos, provOpts: provTtsOpts, metasTts,
+    painel, m, i, total: cfg.tts.metodos.length, sttMetodos: cfg.stt.metodos, provOpts: provTtsOpts, metasTts, nosDisponiveis,
   }));
 
   const btAddStt = botao('+ Adicionar método de transcrição', {
@@ -691,10 +896,11 @@ export function montarPainelVozMulti(painel, d) {
   });
 
   return [
-    cabSecao('Voz', 'Entrada por áudio (microfone ou arquivo) e leitura em voz alta das respostas com fallback ordenado.'),
+    cabSecao('Voz', 'Entrada por áudio (ouvir microfone ou arquivo) e voz narrada (TTS) usando seus nós do CorpPane, APIs na nuvem ou o navegador, com fallback ordenado.'),
+    montarSecaoNosVoz(painel, cfg, nosDisponiveis),
     h('section.cartao.cfg-bloco', { 'aria-label': 'Transcrição (áudio para texto)' },
       h('h2', 'Transcrição (falar e enviar áudio)'),
-      h('p.apoio', 'Ordem de prioridade: tenta do 1º Principal em diante até um provedor responder.'),
+      h('p.apoio', 'Ordem de prioridade: tenta do 1º Principal em diante até um nó do CorpPane, API ou motor local responder.'),
       h('div.n4t-voz-lista', { 'data-voz-lista': 'stt' },
         cardsStt.length ? cardsStt : h('p.apoio', 'Nenhum método de transcrição na lista. Adicione um método abaixo.')),
       h('div.acoes', btAddStt)),

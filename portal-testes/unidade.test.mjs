@@ -2177,14 +2177,16 @@ describe('Rodada 004 · TW-13, TW-14 e TW-15 (cache de avatar, foco na lista, hi
       assert.ok(d1 - d0 >= 1 && d1 - d0 <= 1 + Math.max(0, extras), `um desenho por aparência e quadro (${d1 - d0})`);
       assert.ok(iguais.every((c, i) => cv(c).pinturas === p0[i] + 1), 'cada visível recebeu a cópia do quadro novo');
       const m2 = cv(iguais[0]).copias.at(-1).origem;
-      assert.notEqual(m2, mestre, 'quadro mudou: cache esvaziado e mestre novo');
+      assert.equal(m2, mestre, 'quadro mudou: mesmo canvas mestre reaproveitado em lugar (zero vazamento GPU)');
       assert.ok(iguais.every((c) => cv(c).copias.at(-1).origem === m2));
 
-      // troca de tema: cache esvaziado (mesmo quadro, outro mestre)
+      // troca de tema: mesmo canvas mestre redesenhado no tema escuro (desenhosMestre avança)
+      const dTema0 = estatisticasAvatares().desenhosMestre;
       document.documentElement.setAttribute('data-tema', 'escuro');
       repintarTodos();
       const m3 = cv(iguais[0]).copias.at(-1).origem;
-      assert.notEqual(m3, m2, 'tema escuro: mestre novo');
+      assert.equal(m3, m2, 'tema escuro: reaproveita canvas mestre sem alocar novo');
+      assert.ok(estatisticasAvatares().desenhosMestre > dTema0, 'tema escuro: redesenhou no mestre');
       document.documentElement.setAttribute('data-tema', 'claro');
       repintarTodos();
     } finally {

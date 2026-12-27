@@ -1166,6 +1166,11 @@ export function criarContagemDesfazer({ rotulo = 'resposta', duracaoMs = DESFAZE
     if (encerrar() && typeof aoConfirmar === 'function') aoConfirmar();
   };
 
+  const btEnviarAgora = botao('Enviar agora', {
+    classe: 'primario pequeno n3a-desfazer-enviar',
+    'data-acao': 'confirmar-resposta-agora',
+  }, () => confirmar());
+
   const btDesfazer = botao('Desfazer', {
     classe: 'pequeno n3a-desfazer-bt',
     'data-acao': 'desfazer-resposta',
@@ -1173,7 +1178,7 @@ export function criarContagemDesfazer({ rotulo = 'resposta', duracaoMs = DESFAZE
 
   if (cont) {
     cont.hidden = false;
-    limpar(cont, h('div.n3a-desfazer', { role: 'status', 'aria-live': 'polite', 'data-desfazer': 'ativo' }, txtEl, btDesfazer));
+    limpar(cont, h('div.n3a-desfazer', { role: 'status', 'aria-live': 'polite', 'data-desfazer': 'ativo' }, txtEl, btEnviarAgora, btDesfazer));
   }
 
   const agendarTique = () => {
@@ -1621,6 +1626,8 @@ export function mapaRotulosCurtos(caminhos) {
 const RE_MD_LINK_ARQ = /(!?)\[([^\]\n]{0,500})\]\(([^()\s]{1,2048})\)/g;
 const RE_ARQ_IMAGEM = /\.(png|jpe?g|webp|gif|avif|bmp|ico|svg)$/i;
 const RE_ARQ_MD = /\.(md|markdown|mdx)$/i;
+const RE_CAMINHO_SOLTO_DUV = /(^|[\s([{"'«:;,])((?:\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+|[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+)\.(?:md|markdown|mdx|txt|json|jsonl|toml|ya?ml|mjs|cjs|jsx?|tsx?|rs|py|sh|ps1|sql|css|html?|xml|csv|log|patch|diff|pdf|png|jpe?g|webp|gif|avif|svg|env|ini|conf)(?:(?::\d{1,7}(?:-\d{1,7})?)|(?:#L\d{1,7}(?:-L?\d{1,7})?))?)(?=$|[\s)\]}"'».,;:!?])/gi;
+const RE_DOMINIO_PRIMEIRO_SEG = /\.(?:com|net|org|io|dev|me|br|app|ai|gov|edu|co|uk|us|xyz|info|biz|tv|gg|pt|es|de|fr)$/i;
 
 function garantirCssLeitorMd() {
   if (typeof document === 'undefined' || !document.head) return;
@@ -1914,6 +1921,134 @@ function coletarNosTextoProsa(el, out) {
       coletarNosTextoProsa(filho, out);
     }
   }
+}
+
+/**
+ * Converte caminhos de arquivo e imagens citados em texto de dúvida (`operacao/.../aviso.md`,
+ * `conteudo/.../folha.jpg`, `<code>caminho</code>` ou links internos markdown) em chips clicáveis
+ * (e prévia de imagem inline quando for imagem), abrindo diretamente no leitor integrado do CorpPane.
+ * Ignora URLs/domínios, `..`, blocos `<pre>` e chips já convertidos.
+ */
+export function vincularArquivosNaDuvida(raiz, ctx = {}) {
+  if (!raiz || typeof raiz.querySelectorAll !== 'function') return 0;
+  const areasCtx = ctx.areas ?? estado.areas;
+  const areaAtivaCtx = ctx.areaAtiva ?? estado.areaAtiva;
+  const pastaCtx = ctx.pastaConversa || '';
+  let alterados = 0;
+
+  const caminhoValido = (cand) => {
+    if (!cand || typeof cand !== 'string') return false;
+    if (cand.includes('..') || /^[a-z][a-z0-9+.-]*:\/\//i.test(cand)) return false;
+    if (RE_NAO_ARQUIVO.test(cand)) return false;
+    if (!cand.startsWith('/')) {
+      const prim = cand.split('/')[0] || '';
+      if (RE_DOMINIO_PRIMEIRO_SEG.test(prim)) return false;
+    }
+    return true;
+  };
+
+  const criarNoArquivo = (info, rotulo) => (
+    info.dentro && RE_ARQ_IMAGEM.test(info.caminhoRel)
+      ? criarImagemArquivo(info, rotulo || info.nome)
+      : criarChipArquivo(info, rotulo || info.nome)
+  );
+
+  const proibidoEmDuvida = (el) => {
+    for (let p = el; p && p !== raiz; p = p.parentNode) {
+      if (p.nodeType !== 1) continue;
+      const tag = (p.tagName || '').toLowerCase();
+      if (tag === 'pre' || tag === 'a' || tag === 'button') return true;
+      if (p.classList && (
+        p.classList.contains('n3a-arq-chip')
+        || p.classList.contains('n3a-img-chat')
+        || p.classList.contains('bloco-fer')
+        || p.classList.contains('dif')
+        || p.classList.contains('cru')
+      )) return true;
+    }
+    return false;
+  };
+
+  // 1) Links markdown internos (`a.md-link-interno[data-caminho-rel]`)
+  for (const a of [...raiz.querySelectorAll('a.md-link-interno')]) {
+    const cam = a.getAttribute('data-caminho-rel');
+    if (!cam || !caminhoValido(cam)) continue;
+    const info = resolverCaminhoEmArea(cam, areasCtx, areaAtivaCtx, pastaCtx);
+    if (!info || !info.dentro) continue;
+    const rot = (a.textContent || '').trim();
+    a.replaceWith(criarNoArquivo(info, rot && rot !== cam ? rot : info.nome));
+    alterados++;
+  }
+
+  // 2) `<code>` inline contendo um caminho de arquivo (fora de `<pre>`)
+  for (const code of [...raiz.querySelectorAll('code')]) {
+    if (proibidoEmDuvida(code)) continue;
+    const bruto = (code.textContent || '').trim();
+    if (!bruto || /\s/.test(bruto) || !bruto.includes('/') || !caminhoValido(bruto)) continue;
+    RE_CAMINHO_SOLTO_DUV.lastIndex = 0;
+    const mCode = RE_CAMINHO_SOLTO_DUV.exec(bruto);
+    if (!mCode || mCode[2] !== bruto) continue;
+    const info = resolverCaminhoEmArea(bruto, areasCtx, areaAtivaCtx, pastaCtx);
+    if (!info || !info.dentro) continue;
+    code.replaceWith(criarNoArquivo(info, info.nome));
+    alterados++;
+  }
+
+  // 3) Caminhos soltos em nós de texto (ex.: `operacao/hp-cobasi-aviso-20261227/aviso.md` e `conteudo/.../folha.jpg`)
+  const nosTexto = [];
+  const coletar = (el) => {
+    if (!el || !el.childNodes) return;
+    for (const f of [...el.childNodes]) {
+      if (f.nodeType === 3) {
+        const s = f.data ?? f.nodeValue ?? f.textContent ?? '';
+        if (s.includes('/') && s.includes('.')) nosTexto.push(f);
+      } else if (f.nodeType === 1) {
+        const tag = (f.tagName || '').toLowerCase();
+        if (tag === 'code' || proibidoEmDuvida(f)) continue;
+        coletar(f);
+      }
+    }
+  };
+  coletar(raiz);
+
+  for (const no of nosTexto) {
+    const txtNo = no.data ?? no.nodeValue ?? no.textContent ?? '';
+    RE_CAMINHO_SOLTO_DUV.lastIndex = 0;
+    const partes = [];
+    let ultimo = 0;
+    let m;
+    while ((m = RE_CAMINHO_SOLTO_DUV.exec(txtNo))) {
+      const pref = m[1] || '';
+      const cand = m[2] || '';
+      const iniCand = m.index + pref.length;
+      // Evita cortar URLs (`://...`) ou endereços de e-mail (`user@dom/x.md`)
+      if (iniCand >= 3 && txtNo.slice(iniCand - 3, iniCand) === '://') continue;
+      if (iniCand >= 1 && txtNo[iniCand - 1] === '@') continue;
+      if (!caminhoValido(cand)) continue;
+      const info = resolverCaminhoEmArea(cand, areasCtx, areaAtivaCtx, pastaCtx);
+      if (!info || !info.dentro) continue;
+      const antes = txtNo.slice(ultimo, iniCand);
+      if (antes) partes.push(document.createTextNode(antes));
+      partes.push(criarNoArquivo(info, info.nome));
+      ultimo = iniCand + cand.length;
+      alterados++;
+    }
+    if (ultimo > 0) {
+      if (ultimo < txtNo.length) partes.push(document.createTextNode(txtNo.slice(ultimo)));
+      const pai = no.parentNode;
+      if (typeof no.replaceWith === 'function') {
+        no.replaceWith(...partes);
+      } else if (pai && typeof pai.replaceChildren === 'function') {
+        const novos = [];
+        for (const f of [...pai.childNodes]) {
+          if (f === no) novos.push(...partes);
+          else novos.push(f);
+        }
+        pai.replaceChildren(...novos);
+      }
+    }
+  }
+  return alterados;
 }
 
 /**

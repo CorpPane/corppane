@@ -50,6 +50,7 @@ pub mod sistema;
 pub mod tls;
 pub mod unix_socket;
 pub mod url_login;
+pub mod voz_no;
 
 /// Versão do motor.
 pub const VERSAO_MOTOR: &str = env!("CARGO_PKG_VERSION");

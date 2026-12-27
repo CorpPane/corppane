@@ -21,3 +21,8 @@ dialog.limpeza-dlg[open], .limpeza-dlg > .dlg { display: flex; flex-direction: c
 .limpeza-chat { min-width: 0; overflow-wrap: anywhere; }
 .limpeza-lista .num { flex: none; }
 .limpeza-lista ul + .apoio { margin-top: 6px; }
+/* Reduz custo de layout/paint em listas longas de Por ti sem alterar foco/rolagem */
+#vista-porti .porti-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 140px;
+}

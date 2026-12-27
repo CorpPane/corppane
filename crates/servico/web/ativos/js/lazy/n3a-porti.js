@@ -13,10 +13,10 @@ import { revelarEm } from '../revelar.js';
 import { estado, emitir, ouvir, vistaVisivel, pendente, sessaoParada, duvidaAberta, podeEscrever, respostaDuvida } from '../estado.js';
 import { criarAvatar } from '../avatar.js';
 import { txt, tempoRelativo, PRODUTO, bytesUtf8, FMT_NUMERO } from '../util.js';
-import { garantirCss, inserirAntes } from './n3a-compositor.js';
+import { garantirCss, inserirAntes, dialogoSegredo, ligarAlertaSegredo } from './n3a-compositor.js';
 import { marcarLeitura, podeLer, comSinal } from './n3a-leituras.js';
 import { secaoCoordenacao, contarPrecisaAcao, limparEnvios, itensComCoordenacao } from './n3a-coordenacao.js';
-import { criarContagemDesfazer, DESFAZER_MS } from './n3a-conversa.js';
+import { criarContagemDesfazer, DESFAZER_MS, vincularArquivosNaDuvida } from './n3a-conversa.js';
 import { ligarSimbolos } from './simbolos-agentes.js';
 import {
   motivoEsperaSessao, rotuloEsperandoOk, entregaLigaSessao, orqEsperandoOk, garantirCssLembrete, ligarCasca,
@@ -43,6 +43,7 @@ import {
   executarPlanoOpcaoDuvida,
   sincronizarAcoesNaDuvida,
 } from './n3a-duvida-acoes.js';
+import { sincronizarChavesNaDuvida } from './n3a-duvida-chaves.js';
 
 const okConcluidos = new Set();
 const entregaveisConferidos = new Set();
@@ -154,8 +155,17 @@ async function marcarTodosEntregaveisConferidos(v, itens) {
 }
 
 function duvidasVisiveis(st) {
+  const idsOrq = new Set(
+    (Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : [])
+      .filter((d) => d && duvidaAberta(d) && !duvidasDescartadas.has(String(d.id)))
+      .map((d) => String(d.id)),
+  );
   return (st && st.dados && Array.isArray(st.dados.duvidas) ? st.dados.duvidas : [])
-    .filter((d) => d && !d.respondida && !duvidasDescartadas.has(String(d.id)));
+    .filter((d) => {
+      if (!d || d.respondida) return false;
+      const id = String(d.id);
+      return !duvidasDescartadas.has(id) && !idsOrq.has(id);
+    });
 }
 
 function resolverUrlConcluirOk(it) {
@@ -791,16 +801,18 @@ function renderizarFallbackLongo(alvo, bruto) {
 }
 
 /**
- * Renderiza o corpo de uma dúvida com o parser Markdown seguro do portal (CSP + Trusted Types + M-73).
+ * Renderiza o corpo de uma dúvida com o parser Markdown seguro do portal (CSP + Trusted Types + M-73),
+ * convertendo arquivos e imagens citados em chips clicáveis / prévias abrindo no leitor integrado.
  */
-export function renderizarTextoDuvida(alvo, texto) {
+export function renderizarTextoDuvida(alvo, texto, ctx = {}) {
   if (!alvo) return alvo;
   const bruto = String(texto ?? '');
   if (bytesUtf8(bruto) > MAX_BYTES_DUV) return renderizarFallbackLongo(alvo, bruto);
   const preparado = prepararMarkdownDuvida(bruto);
   if (bytesUtf8(preparado) > MAX_BYTES_DUV) return renderizarFallbackLongo(alvo, bruto);
   const res = renderizarMarkdown(preparado, { maxBytes: MAX_BYTES_DUV, maxNos: 2000, maxProf: 16 });
-  // Links internos sem handler em Por ti viram referência textual/code (nunca <a> clicável morto)
+  // Converte links internos de arquivo resolvíveis em chips clicáveis (o resto vira texto/code sem <a> morto)
+  vincularArquivosNaDuvida(res.el, ctx);
   for (const a of [...res.el.querySelectorAll('a.md-link-interno')]) {
     const cam = a.getAttribute('data-caminho-rel');
     if (cam) {
@@ -1028,6 +1040,18 @@ export function ligar(v) {
       const acoesEl = art.querySelector('.duv-acoes');
       const campo = acoesEl && acoesEl.querySelector('input.campo');
       const btResp = acoesEl && acoesEl.querySelector('button.primario');
+      if (acoesEl && campo && btResp && souPessoa() && podeEscrever() && !acoesEl.querySelector('[data-acao="duvida-salvar-chave"]')) {
+        const btCofre = botao('Chave', {
+          classe: 'fantasma pequeno',
+          'data-acao': 'duvida-salvar-chave',
+          title: 'Guardar token/credencial no cofre e citar nesta dúvida sem expor o valor',
+        }, () => dialogoSegredo({
+          campo,
+          aoInserir: () => rascunhosDuvida.set(String(d.id), campo.value),
+        }));
+        inserirAntes(acoesEl, btCofre, btResp);
+        ligarAlertaSegredo(campo, art, { antesDe: acoesEl });
+      }
       const acoesBts = acoesEl ? [...acoesEl.querySelectorAll('button')] : [];
       let ativo = null;
       const travarLivre = (tr) => {
@@ -1483,6 +1507,17 @@ export function enriquecerIdentidadeEColaboradoresPorTi(v) {
         },
         aoMudar: () => v.render(),
       });
+      sincronizarChavesNaDuvida(art, d, {
+        sessaoId: sid,
+        aoChaveGuardada: (nome) => {
+          const inp = art.querySelector('.duv-acoes input.campo');
+          if (inp && !inp.value.trim()) {
+            inp.value = `Chave <${nome}> guardada no cofre.`;
+            rascunhosDuvida.set(String(d.id), inp.value);
+          }
+        },
+        aoMudar: () => v.render(),
+      });
     }
   }
   for (const art of v.corpo.querySelectorAll('article.permissao.duvida[data-duvida-n3a]')) {
@@ -1520,6 +1555,17 @@ export function enriquecerIdentidadeEColaboradoresPorTi(v) {
         },
         aoMudar: () => v.render(),
       });
+      sincronizarChavesNaDuvida(art, d, {
+        sessaoId: sid,
+        aoChaveGuardada: (nome) => {
+          const inp = art.querySelector('.duv-acoes input.campo');
+          if (inp && !inp.value.trim()) {
+            inp.value = `Chave <${nome}> guardada no cofre.`;
+            rascunhosDuvida.set(`n3a:${txt(d.id)}`, inp.value);
+          }
+        },
+        aoMudar: () => v.render(),
+      });
     }
   }
   for (const art of v.corpo.querySelectorAll('article.porti-parada[data-sessao]')) {
@@ -1547,13 +1593,26 @@ export function marcarVistos(v) {
     for (const d of pe.duvidasN3a) itens.push(['duvida', d.id]);
     for (const e of pe.enviosSsh) itens.push(['entrega', e.id]);
   }
-  let n = 0;
+  const fila = [];
+  const vistosLote = new Set();
   for (const [tipo, id] of itens) {
     if (id === null || id === undefined) continue;
-    n++;
-    marcarLeitura(tipo, String(id), cursor, { soUmaVez: true }).catch(() => {});
+    const chave = `${tipo}:${id}`;
+    if (vistosLote.has(chave)) continue;
+    vistosLote.add(chave);
+    fila.push([tipo, String(id)]);
   }
-  return n;
+  if (!fila.length) return 0;
+  let pos = 0;
+  const correr = async () => {
+    while (pos < fila.length) {
+      const [tipo, id] = fila[pos++];
+      try { await marcarLeitura(tipo, id, cursor, { soUmaVez: true }); } catch { /* segue */ }
+    }
+  };
+  const paralelo = Math.min(3, fila.length);
+  for (let i = 0; i < paralelo; i++) correr();
+  return fila.length;
 }
 
 /** Seção do núcleo vai depois do que a base desenhou; o estado vazio da base sai se houver itens. */
@@ -2330,8 +2389,9 @@ function cartaoDuvida(v, d) {
   const chatRotina = (card) => (!sessaoId && duvidaDeRotina(d) && !antigaOuRespondida && souPessoa() && d.pode_responder !== false
     ? { v, d, card } : null);
   const temFoco = typeof document !== 'undefined' && document.activeElement && antigo && antigo.el && typeof antigo.el.contains === 'function' && antigo.el.contains(document.activeElement);
-  // anti-clobbering: o cartão (com o que já foi digitado e o foco) é reaproveitado entre recargas
-  if (antigo && (temFoco || antigo.assin === assinatura)) {
+  const temDesfazer = Boolean(antigo && antigo.el && antigo.el.getAttribute && antigo.el.getAttribute('data-desfazer-ativo') === '1');
+  // anti-clobbering: o cartão (com o que já foi digitado, foco ou contagem ativa) é reaproveitado entre recargas
+  if (antigo && (temFoco || temDesfazer || antigo.assin === assinatura)) {
     sincronizarBotaoAbrirChatNoCab(antigo.el, sessaoId, chatRotina(() => antigo.el));
     if (!temFoco && rascunhosDuvida.has(rascunhoChave) && antigo.campo.value !== rascunhosDuvida.get(rascunhoChave)) {
       antigo.campo.value = rascunhosDuvida.get(rascunhoChave);
@@ -2353,9 +2413,16 @@ function cartaoDuvida(v, d) {
       const r = await int.executar(`/api/v1/por-ti/duvidas/${enc(d.id)}/responder`, { metodo: 'POST', corpo });
       if (r) {
         d.respondida = true;
+        d.estado = 'respondida';
+        for (const x of (Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : [])) {
+          if (x && String(x.id) === rascunhoChave) { x.respondida = true; x.estado = 'respondida'; }
+        }
+        if (v.duvEls) v.duvEls.delete(rascunhoChave);
         rascunhosDuvida.delete(rascunhoChave);
         v.n3a.cartoes.delete(chave);
         avisar('Dúvida respondida.');
+        emitir('orq-estado');
+        emitir('contador');
         v.render();
       }
     } catch (e) {
@@ -2364,6 +2431,10 @@ function cartaoDuvida(v, d) {
       if (e && e.status === 409 && !resumoDivergente(e)) {
         d.respondida = true;
         d.estado = 'respondida';
+        for (const x of (Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : [])) {
+          if (x && String(x.id) === rascunhoChave) { x.respondida = true; x.estado = 'respondida'; }
+        }
+        if (v.duvEls) v.duvEls.delete(rascunhoChave);
         rascunhosDuvida.delete(rascunhoChave);
         v.n3a.cartoes.delete(chave);
         avisar('Dúvida já respondida.');
@@ -2372,7 +2443,11 @@ function cartaoDuvida(v, d) {
         v.render();
         return;
       }
-      if (!(e instanceof ErroApi && e.status === 401)) mostrar(erro, `${mensagemAmigavel(e)}${e && e.codigo ? ` (${e.codigo})` : ''}`);
+      if (!(e instanceof ErroApi && e.status === 401)) {
+        const msgErro = `${mensagemAmigavel(e)}${e && e.codigo ? ` (${e.codigo})` : ''}`;
+        mostrar(erro, msgErro);
+        avisar(msgErro, true);
+      }
     }
   };
   const ops = Array.isArray(d.opcoes) ? d.opcoes.filter((o) => o && (typeof o === 'string' || typeof o.id === 'string')).slice(0, 12) : [];
@@ -2390,6 +2465,7 @@ function cartaoDuvida(v, d) {
     if (desfazerAtivo) return;
     const planoSubida = resolverPlanoOpcaoDuvida(d, rotulo);
     travarOpcoes(true);
+    if (el && el.setAttribute) el.setAttribute('data-desfazer-ativo', '1');
     v.n3a.desfazeres ||= new Set();
     desfazerAtivo = criarContagemDesfazer({
       rotulo: planoSubida ? `${rotulo} (executar agora)` : rotulo,
@@ -2398,6 +2474,7 @@ function cartaoDuvida(v, d) {
       aoConfirmar: async () => {
         if (desfazerAtivo) v.n3a.desfazeres.delete(desfazerAtivo.cancelar);
         desfazerAtivo = null;
+        if (el && el.removeAttribute) el.removeAttribute('data-desfazer-ativo');
         if (planoSubida) {
           const res = await executarPlanoOpcaoDuvida(d, planoSubida, rotulo, { preferirV1: true });
           if (res.ok && res.duvidaRespondida) {
@@ -2418,6 +2495,7 @@ function cartaoDuvida(v, d) {
       aoDesfazer: () => {
         if (desfazerAtivo) v.n3a.desfazeres.delete(desfazerAtivo.cancelar);
         desfazerAtivo = null;
+        if (el && el.removeAttribute) el.removeAttribute('data-desfazer-ativo');
         travarOpcoes(false);
         avisar('Envio cancelado.');
       },
@@ -2454,13 +2532,14 @@ function cartaoDuvida(v, d) {
   const textoPerg = titTxt && pergTxt && titTxt !== pergTxt
     ? `${titTxt}\n\n${pergTxt}`
     : (titTxt || pergTxt || 'Dúvida sem descrição');
+  const areaDuv = txt(d.area || d.area_trabalho).trim() || estado.areaAtiva;
   const pergEl = h('div.duv-pergunta');
-  renderizarTextoDuvida(pergEl, textoPerg);
+  renderizarTextoDuvida(pergEl, textoPerg, { areaAtiva: areaDuv });
   let ctxEl = null;
   const ctxBruto = txt(d.contexto);
   if (ctxBruto.trim()) {
     ctxEl = h('div.duv-contexto.n3a-contexto');
-    renderizarTextoDuvida(ctxEl, ctxBruto.slice(0, 4000));
+    renderizarTextoDuvida(ctxEl, ctxBruto.slice(0, 4000), { areaAtiva: areaDuv });
   }
   const elAudio = h('div.n3a-ditado', { hidden: true, role: 'status', 'aria-live': 'polite' });
   const audioCtl = souPessoa() && !antigaOuRespondida ? ligarAudioNoCampo({ campo, painel: elAudio, compacto: true, recuperar: false, aoInserir: () => rascunhosDuvida.set(rascunhoChave, campo.value) }) : null;
@@ -2494,7 +2573,7 @@ function cartaoDuvida(v, d) {
   const rotina = chatRotina(() => el);
   const el = h('article.cartao.permissao.duvida.n3a-duvida', { 'data-duvida-n3a': txt(d.id) },
     h('div.perm-cab',
-      criarAvatar(txt(d.agente, 'agente'), 'esperando_permissao', 'm'),
+      criarAvatar(txt(d.agente, 'agente'), 'esperando_permissao', 'm', undefined, { animar: false }),
       h('div.perm-id',
         h('div.perm-titulo', d.agente ? `@${txt(d.agente)}` : 'Dúvida'),
         h('div.perm-sessao',
@@ -3075,7 +3154,7 @@ function cartaoEnvio(v, e) {
     : `${txt(e.titulo || e.assunto || 'Envio pendente')}. ${txt(e.previa || '').slice(0, 400)}`;
   const el = h(ehServidorS24 ? 'article.cartao.permissao.duvida.n3a-duvida.n3a-envio' : 'article.cartao.n3a-envio', { 'data-envio': txt(e.id), ...(ehServidorS24 ? { 'data-envio-canal': 'servidor_ssh' } : {}) },
     h('div.perm-cab',
-      criarAvatar(txt(e.agente || e.app, 'app'), 'esperando_permissao', 'm'),
+      criarAvatar(txt(e.agente || e.app, 'app'), 'esperando_permissao', 'm', undefined, { animar: false }),
       h('div.perm-id',
         h('div.perm-titulo', ehServidorS24
           ? (e.agente ? `@${txt(e.agente)}` : txt(e.titulo, 'Operação SSH pendente'))

@@ -691,7 +691,7 @@ impl RepositorioC5 {
 
     /// Abre a credencial cifrada de um cofre externo em `Zeroizing<String>` junto dos
     /// `cofres_visiveis` configurados.
-    async fn ler_credencial_cofre_externo(
+    pub(super) async fn ler_credencial_cofre_externo(
         &self,
         cofre_hkdf: &Cofre,
         cofre_id: &str,

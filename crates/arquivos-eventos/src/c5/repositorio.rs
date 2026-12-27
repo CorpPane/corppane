@@ -11898,6 +11898,65 @@ impl RepositorioC5 {
         Ok(())
     }
 
+    /// Quando o cofre destino é `proton_pass`, aceita tanto referência `pass://…` quanto um
+    /// segredo cru: neste caso cria o item customizado diretamente no Proton Pass (via stdin,
+    /// fora de transação SQLite) e devolve a referência canônica `pass://…` para persistir no
+    /// CorpPane no lugar do segredo cru.
+    async fn preparar_valor_cofre_proton(
+        &self,
+        cofre_hkdf: &Cofre,
+        cofre_id: &str,
+        nome_chave: &str,
+        servico: &str,
+        finalidade: &str,
+        valor_cru: &str,
+    ) -> Result<Option<ReferenciaProtonPass>, ErroC5> {
+        let provedor_opt: Option<String> =
+            sqlx::query_scalar("SELECT provedor FROM cofres_externos WHERE id = ?1")
+                .bind(cofre_id)
+                .fetch_optional(&self.pool_nucleo)
+                .await
+                .map_err(|e| mapear_erro_sqlx("ler provedor cofre", e))?;
+        let Some(provedor_str) = provedor_opt else {
+            return Err(ErroC5::nao_encontrado(
+                "cofre.nao_encontrado",
+                "Cofre destino não encontrado.",
+            ));
+        };
+        if provedor_str != "proton_pass" {
+            return Ok(None);
+        }
+        let aparado = valor_cru.trim();
+        if aparado.starts_with("pass://") {
+            return Ok(Some(ReferenciaProtonPass::parsear(aparado)?));
+        }
+        let (_prov, cred, visiveis) = self
+            .ler_credencial_cofre_externo(cofre_hkdf, cofre_id)
+            .await?;
+        let titulo = if servico.trim().is_empty() {
+            nome_chave.to_owned()
+        } else {
+            format!("{nome_chave} ({})", servico.trim())
+        };
+        let nota = if finalidade.trim().is_empty() {
+            format!("Chave {nome_chave} criada pelo CorpPane.")
+        } else {
+            format!("Chave {nome_chave} (CorpPane): {}", finalidade.trim())
+        };
+        let ref_criada = self
+            .resolvedor_externo
+            .criar_item_proton(
+                cred.as_str(),
+                &visiveis,
+                &titulo,
+                "secret",
+                valor_cru,
+                &nota,
+            )
+            .await?;
+        Ok(Some(ref_criada))
+    }
+
     /// Grava uma nova chave cifrada via HKDF-v2 em `chaves_cofre` (`C5-41`).
     pub async fn salvar_chave_cofre(
         &self,
@@ -11944,9 +12003,42 @@ impl RepositorioC5 {
             reauth_titular_ok,
         )?;
 
+        // Pré-checa conflito de nome antes de criar item externo no Proton Pass (evita órfão).
+        let ja_existe: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM chaves_cofre \
+              WHERE nome = ?1 AND escopo = ?2 AND dono_ou_app_id = ?3",
+        )
+        .bind(&nome_ok)
+        .bind(pedido.escopo.as_str())
+        .bind(&dono_ou_app_id)
+        .fetch_optional(&self.pool_nucleo)
+        .await
+        .map_err(|e| mapear_erro_sqlx("checar duplicidade chaves_cofre", e))?;
+        if ja_existe.is_some() {
+            return Err(ErroC5::conflito(
+                "chave.ja_existe",
+                "Já existe uma chave com este nome neste escopo.",
+            ));
+        }
+
+        let ref_proton = self
+            .preparar_valor_cofre_proton(
+                cofre_hkdf,
+                &pedido.cofre_id,
+                &nome_ok,
+                &pedido.servico,
+                &pedido.finalidade,
+                &pedido.valor,
+            )
+            .await?;
+        let valor_para_cifrar = ref_proton
+            .as_ref()
+            .map(ReferenciaProtonPass::canonica);
+        let valor_efetivo = valor_para_cifrar.as_deref().unwrap_or(&pedido.valor);
+
         let escopo_cifra = escopo_hkdf_chave(pedido.escopo, &dono_ou_app_id);
         let valor_enc = cofre_hkdf
-            .cifrar_no_escopo(&escopo_cifra, &pedido.valor)
+            .cifrar_no_escopo(&escopo_cifra, valor_efetivo)
             .map_err(|_| {
                 ErroC5::indisponivel(
                     "cofre.chave_mestra_indisponivel",
@@ -11974,7 +12066,10 @@ impl RepositorioC5 {
             let (tipo_valor, sufixo_mascarado) = if provedor_str == "local_hkdf" {
                 (TipoValorChave::SecretoLocal, sufixo_padrao.clone())
             } else if provedor_str == "proton_pass" {
-                let ref_p = ReferenciaProtonPass::parsear(&pedido.valor)?;
+                let ref_p = match ref_proton.as_ref() {
+                    Some(r) => r.clone(),
+                    None => ReferenciaProtonPass::parsear(&pedido.valor)?,
+                };
                 (TipoValorChave::ReferenciaExterna, ref_p.sufixo_mascarado())
             } else {
                 (TipoValorChave::ReferenciaExterna, sufixo_padrao.clone())
@@ -12100,8 +12195,44 @@ impl RepositorioC5 {
         validar_valor_segredo(novo_valor)?;
         let eh_admin = ctx.papel_conta.eh_administrador();
         let novo_etag = format!("\"chv-{}\"", gerar_token_csprng_hex(16)?);
-        let sufixo = calcular_sufixo_mascarado(novo_valor);
         let agora_s = cas.agora_s;
+
+        // Pré-valida chave/autorização/CAS fora da transação de escrita para criar item no Proton
+        // Pass sem segurar lock SQLite.
+        let mut conn_pre = self
+            .pool_nucleo
+            .acquire()
+            .await
+            .map_err(|e| mapear_erro_sqlx("pre-ler chave rotacao", e))?;
+        let meta_pre = ler_chave_meta_na_conexao(&mut conn_pre, cas.chave_id).await?;
+        let eh_pessoal_pre = meta_pre.escopo == EscopoChaveC5::Pessoal;
+        validar_autorizacao_mutacao_cofre_ou_chave(
+            ctx,
+            eh_pessoal_pre,
+            eh_pessoal_pre.then_some(meta_pre.dono_ou_app_id.as_str()),
+            &pessoa_ok,
+            reauth_titular_ok,
+        )?;
+        conferir_troca_na_conexao(&mut conn_pre, &meta_pre, cas.etag_base, &pessoa_ok, eh_admin)
+            .await?;
+        drop(conn_pre);
+
+        let ref_proton = self
+            .preparar_valor_cofre_proton(
+                cofre_hkdf,
+                &meta_pre.cofre_id,
+                &meta_pre.nome,
+                &meta_pre.servico,
+                &meta_pre.finalidade,
+                novo_valor,
+            )
+            .await?;
+        let valor_canonico = ref_proton.as_ref().map(ReferenciaProtonPass::canonica);
+        let valor_efetivo = valor_canonico.as_deref().unwrap_or(novo_valor);
+        let sufixo = ref_proton
+            .as_ref()
+            .map(ReferenciaProtonPass::sufixo_mascarado)
+            .unwrap_or_else(|| calcular_sufixo_mascarado(novo_valor));
 
         let trocada = tx_imediata!(&self.pool_nucleo, "rotacionar_valor_chave", async |conn| {
             let mut meta = ler_chave_meta_na_conexao(conn, cas.chave_id).await?;
@@ -12117,7 +12248,7 @@ impl RepositorioC5 {
 
             let escopo_cifra = escopo_hkdf_chave(meta.escopo, &meta.dono_ou_app_id);
             let valor_enc = cofre_hkdf
-                .cifrar_no_escopo(&escopo_cifra, novo_valor)
+                .cifrar_no_escopo(&escopo_cifra, valor_efetivo)
                 .map_err(|_| {
                     ErroC5::indisponivel(
                         "cofre.chave_mestra_indisponivel",
@@ -12750,6 +12881,87 @@ impl RepositorioC5 {
         validar_valor_segredo(valor)?;
         let pessoa_ok = validar_identificador_simples(pessoa_atual, "pessoa_atual", 128)?;
 
+        // Pré-checagem leve fora da transação de escrita: se o destino for `proton_pass` com
+        // valor cru, cria o item no Proton Pass sem segurar lock SQLite.
+        let pre_ped: Option<LinhaPedidoChave> = sqlx::query_as(
+            "SELECT id, pessoa_alvo, sessao_id, agente, nome, servico, pra, onde, app_slug, \
+                    estado, criado_em, expira_em, resolvido_em \
+               FROM chaves_pedidos \
+              WHERE id = ?1",
+        )
+        .bind(pedido_id)
+        .fetch_optional(&self.pool_nucleo)
+        .await
+        .map_err(|e| mapear_erro_sqlx("pre-ler pedido chave", e))?;
+
+        let mut ref_proton_pedido: Option<ReferenciaProtonPass> = None;
+        if let Some(row_pre) = pre_ped {
+            let ped_pre = row_pre.tentar_converter()?;
+            if igualdade_tempo_constante(ped_pre.pessoa_alvo.as_bytes(), pessoa_ok.as_bytes())
+                && ped_pre.estado == EstadoPedidoChave::Pendente
+                && agora_s >= ped_pre.criado_em
+                && agora_s < ped_pre.expira_em
+            {
+                let eh_app = ped_pre.app_slug.is_some();
+                validar_autorizacao_mutacao_cofre_ou_chave(
+                    ctx,
+                    !eh_app,
+                    (!eh_app).then_some(ped_pre.pessoa_alvo.as_str()),
+                    &pessoa_ok,
+                    reauth_titular_ok,
+                )?;
+                let pre_cofre: Option<(String, String, Option<String>)> = sqlx::query_as(
+                    "SELECT provedor, escopo, dono_pessoa FROM cofres_externos WHERE id = ?1",
+                )
+                .bind(cofre_destino_id)
+                .fetch_optional(&self.pool_nucleo)
+                .await
+                .map_err(|e| mapear_erro_sqlx("pre-ler cofre pedido", e))?;
+                if let Some((prov_s, esc_s, dono_s)) = pre_cofre
+                    && prov_s == "proton_pass"
+                {
+                    let esc_c = EscopoCofreC5::parsear(&esc_s)?;
+                    let permitido_cofre = if ped_pre.app_slug.is_some() {
+                        true
+                    } else {
+                        match esc_c {
+                            EscopoCofreC5::Pessoal => {
+                                dono_s.as_deref() == Some(pessoa_ok.as_str())
+                            }
+                            EscopoCofreC5::Restrito | EscopoCofreC5::Time => {
+                                validar_autorizacao_c5(
+                                    ctx,
+                                    TipoOperacaoC5::Nivel3Administrativa,
+                                    false,
+                                    false,
+                                )
+                                .is_ok()
+                            }
+                        }
+                    };
+                    if permitido_cofre {
+                        ref_proton_pedido = self
+                            .preparar_valor_cofre_proton(
+                                cofre_hkdf,
+                                cofre_destino_id,
+                                &ped_pre.nome,
+                                &ped_pre.servico,
+                                &ped_pre.pra,
+                                valor,
+                            )
+                            .await?;
+                    }
+                }
+            }
+        }
+        let valor_canonico_ped = ref_proton_pedido
+            .as_ref()
+            .map(ReferenciaProtonPass::canonica);
+        let valor_efetivo_ped = valor_canonico_ped.as_deref().unwrap_or(valor);
+        let sufixo_proton_ped = ref_proton_pedido
+            .as_ref()
+            .map(ReferenciaProtonPass::sufixo_mascarado);
+
         let (pedido_res, chave_res) = tx_imediata_desfecho!(
             &self.pool_nucleo,
             "guardar_pedido_chave_cas",
@@ -12906,13 +13118,35 @@ impl RepositorioC5 {
                     }
                 };
 
-                let tipo_valor = if cofre_provedor == ProvedorCofre::LocalHkdf {
-                    TipoValorChave::SecretoLocal
-                } else {
-                    TipoValorChave::ReferenciaExterna
-                };
+                let (tipo_valor, valor_para_cifrar_tx, sufixo_mascarado) =
+                    if cofre_provedor == ProvedorCofre::LocalHkdf {
+                        (
+                            TipoValorChave::SecretoLocal,
+                            valor,
+                            calcular_sufixo_mascarado(valor),
+                        )
+                    } else if cofre_provedor == ProvedorCofre::ProtonPass {
+                        let ref_suf = match sufixo_proton_ped.as_deref() {
+                            Some(s) => s.to_owned(),
+                            None => match ReferenciaProtonPass::parsear(valor.trim()) {
+                                Ok(r) => r.sufixo_mascarado(),
+                                Err(e) => break '__tx_c5 DesfechoTx::Reverter(e),
+                            },
+                        };
+                        (
+                            TipoValorChave::ReferenciaExterna,
+                            valor_efetivo_ped,
+                            ref_suf,
+                        )
+                    } else {
+                        (
+                            TipoValorChave::ReferenciaExterna,
+                            valor,
+                            calcular_sufixo_mascarado(valor),
+                        )
+                    };
                 let escopo_cifra = escopo_hkdf_chave(escopo_chave, &dono_ou_app_id);
-                let valor_enc = match cofre_hkdf.cifrar_no_escopo(&escopo_cifra, valor) {
+                let valor_enc = match cofre_hkdf.cifrar_no_escopo(&escopo_cifra, valor_para_cifrar_tx) {
                     Ok(c) => c,
                     Err(_) => {
                         break '__tx_c5 DesfechoTx::Reverter(ErroC5::indisponivel(
@@ -12921,7 +13155,6 @@ impl RepositorioC5 {
                         ));
                     }
                 };
-                let sufixo_mascarado = calcular_sufixo_mascarado(valor);
                 let chave_etag = match gerar_token_csprng_hex(16) {
                     Ok(h) => format!("\"chv-{h}\""),
                     Err(e) => break '__tx_c5 DesfechoTx::Reverter(e),

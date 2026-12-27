@@ -107,6 +107,9 @@ pub const RECURSO_ANEXO_GRAVAR: &str = "sessao.anexo_gravar";
 /// Nome do recurso em `no.estado.recursos` de quem aceita perfil de repasse e fala `repasse.*`
 /// (revisão 11, `docs/contas-compartilhadas.md` §2.9).
 pub const RECURSO_REPASSE: &str = "repasse";
+/// Nome do recurso em `no.estado.recursos` de quem aceita processamento local de voz no nó
+/// (`voz.transcrever`, `voz.falar`, `voz.conferir`).
+pub const RECURSO_VOZ_NO: &str = "voz.no";
 
 /// Limites do repasse de conta compartilhada de chave de API (revisão 11, §2.9).
 /// Teto do corpo do pedido enviado ao fornecedor (`4 MiB`).
@@ -738,6 +741,19 @@ pub const COMANDOS: &[Comando] = &[
     },
     Comando {
         nome: "cli.conferir",
+        muda_estado: false,
+    },
+    // Leo: processamento de voz (STT/TTS) no próprio nó (motor local em loopback, GPU/CPU).
+    Comando {
+        nome: "voz.transcrever",
+        muda_estado: false,
+    },
+    Comando {
+        nome: "voz.falar",
+        muda_estado: false,
+    },
+    Comando {
+        nome: "voz.conferir",
         muda_estado: false,
     },
 ];

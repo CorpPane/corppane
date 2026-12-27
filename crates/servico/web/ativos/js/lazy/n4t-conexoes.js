@@ -1355,8 +1355,8 @@ export class PainelChaves {
     const cofreAtual = () => elegiveis.find((v) => txt(v.id) === cofreId) || elegiveis[0];
     const ehProtonAtual = () => txt(cofreAtual().provedor) === 'proton_pass';
 
-    const seg = campoSegredo('Valor / segredo');
-    const refInp = h('input.campo.mono', { type: 'text', autocomplete: 'off', maxlength: '512', placeholder: 'pass://Cofre/Item/password', 'aria-label': 'Referência Proton Pass', 'data-campo': 'referencia-proton' });
+    const seg = campoSegredo('Valor / segredo (no Proton Pass cria o item automaticamente)');
+    const refInp = h('input.campo.mono', { type: 'text', autocomplete: 'off', maxlength: '512', placeholder: 'Opcional: pass://Cofre/Item/password para vincular item já existente', 'aria-label': 'Referência Proton Pass (opcional)', 'data-campo': 'referencia-proton' });
     const caixaProtonLista = h('div.apoio', { hidden: true, 'data-lista-proton': '1' });
     const btBuscarProton = botao('Buscar itens no Proton Pass', { classe: 'pequeno fantasma', 'data-acao': 'buscar-itens-proton' }, async () => {
       caixaProtonLista.hidden = false;
@@ -1409,22 +1409,23 @@ export class PainelChaves {
     });
     const blocoSegredoLocal = h('div', seg.el);
     const blocoRefProton = h('div', { hidden: !ehProtonAtual() },
-      h('label.rotulo', 'Referência Proton Pass', refInp),
+      h('label.rotulo', 'Ou vincular referência Proton Pass existente (opcional)', refInp),
       h('div.acoes', btBuscarProton),
       caixaProtonLista,
     );
     const atualizarModoCofre = () => {
       const p = ehProtonAtual();
-      blocoSegredoLocal.hidden = p;
+      blocoSegredoLocal.hidden = false;
       blocoRefProton.hidden = !p;
       if (!p) caixaProtonLista.hidden = true;
     };
     atualizarModoCofre();
 
     const selCofre = seletor('Cofre de destino', elegiveis.map((v) => {
-      const prov = txt(v.provedor) === 'proton_pass' ? 'Proton Pass · ' : '';
+      const nomeC = txt(v.nome, txt(v.id));
+      const prov = txt(v.provedor) === 'proton_pass' && !/proton/i.test(nomeC) ? 'Proton Pass · ' : '';
       const pref = prefId && txt(v.id) === prefId ? ' · Preferido' : '';
-      return [txt(v.id), `${txt(v.nome, txt(v.id))} (${prov}${ESCOPO_COFRE[txt(v.escopo)] || txt(v.escopo)}${pref})`];
+      return [txt(v.id), `${nomeC} (${prov}${ESCOPO_COFRE[txt(v.escopo)] || txt(v.escopo)}${pref})`];
     }), cofreId, {
       'aria-label': 'Cofre de destino',
       on: {
@@ -1468,8 +1469,10 @@ export class PainelChaves {
         if (!nome) throw 'Informe o nome da chave.';
         const alvoCofre = cofreAtual();
         const ehProton = txt(alvoCofre.provedor) === 'proton_pass';
+        const refVal = ehProton ? refInp.value.trim() : '';
         if (ehProton) {
-          if (!refInp.value.trim().startsWith('pass://')) throw 'Informe a referência no formato pass://<Cofre>/<Item>/<Campo>.';
+          if (refVal && !refVal.startsWith('pass://')) throw 'Referência Proton Pass deve começar com pass://<Cofre>/<Item>/<Campo> (ou deixe em branco e preencha o segredo acima).';
+          if (!refVal && !seg.input.value.trim()) throw 'Informe o valor secreto para criar no Proton Pass ou preencha uma referência pass://…';
         } else if (!seg.input.value) {
           throw 'Informe o valor da chave.';
         }
@@ -1484,7 +1487,7 @@ export class PainelChaves {
           dono_ou_app_id: dono_ou_app_id || null,
         }, this.obter);
         if (!desafio) return false;
-        const valor = ehProton ? refInp.value.trim() : seg.lerEZerar();
+        const valor = refVal || seg.lerEZerar();
         const servico = servInp.value.trim();
         const finalidade = finInp.value.trim();
         const alvos = parsearAlvosTexto(alvosInp.value);

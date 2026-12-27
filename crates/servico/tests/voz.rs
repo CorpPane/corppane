@@ -1176,3 +1176,132 @@ async fn voz_transcrever_idempotencia_sem_texto_no_sqlite_e_rate_limit() {
     assert_eq!(r_429_tts.codigo(), "voz.muitos_pedidos");
     assert!(r_429_tts.h("retry-after").is_some());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voz_no_corppane_config_e_fallback_quando_no_indisponivel() {
+    let _ = injetar_transporte_teste(Arc::new(TransporteVozTeste));
+    let amb = subir().await;
+
+    // 1. GET /api/v1/config/voz traz no_corppane nos catálogos e lista `nos_disponiveis`
+    let r0 = req_json(amb.porta, TOK_ADM, "GET", "/api/v1/config/voz", None).await;
+    assert_eq!(r0.status, 200);
+    let j0 = r0.json();
+    assert!(j0["nos_disponiveis"].is_array());
+    assert!(
+        j0["provedores_stt"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "no_corppane" && p["usa_no"] == true)
+    );
+    assert!(
+        j0["provedores_tts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "no_corppane" && p["usa_no"] == true)
+    );
+
+    // 2. PUT salva no_corppane como 1º Principal (sem precisar de chave) e API como 2º Fallback
+    let put = json!({
+        "stt": {
+            "modo": "api",
+            "provedor": "no_corppane",
+            "no_id": "no-gpu-offline",
+            "metodos": [
+                {
+                    "id": "s-no",
+                    "rotulo": "Notebook GPU",
+                    "provedor": "no_corppane",
+                    "no_id": "no-gpu-offline",
+                    "modelo": "Systran/faster-whisper-large-v3",
+                    "ativo": true
+                },
+                {
+                    "id": "s-fb",
+                    "rotulo": "OpenAI reserva",
+                    "provedor": "openai",
+                    "modelo": "whisper-1",
+                    "ativo": true,
+                    "nova_chave": "sk-openai-chave-1234"
+                }
+            ]
+        },
+        "tts": {
+            "modo": "api",
+            "provedor": "no_corppane",
+            "no_id": "no-gpu-offline",
+            "velocidade": 1.0,
+            "metodos": [
+                {
+                    "id": "t-no",
+                    "rotulo": "Kokoro GPU",
+                    "provedor": "no_corppane",
+                    "no_id": "no-gpu-offline",
+                    "modelo": "speaches-ai/Kokoro-82M-v1.0-ONNX",
+                    "voz": "pf_dora",
+                    "velocidade": 1.0,
+                    "ativo": true
+                },
+                {
+                    "id": "t-fb",
+                    "rotulo": "OpenAI reserva",
+                    "provedor": "openai",
+                    "modelo": "gpt-4o-mini-tts",
+                    "voz": "alloy",
+                    "velocidade": 1.0,
+                    "ativo": true,
+                    "nova_chave": "sk-openai-chave-1234"
+                }
+            ]
+        },
+        "idioma": "pt-BR",
+        "etag_base": "vz1"
+    });
+    let r_put = req_json(amb.porta, TOK_ADM, "PUT", "/api/v1/config/voz", Some(&put)).await;
+    assert_eq!(
+        r_put.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&r_put.corpo)
+    );
+    let jp = r_put.json();
+    assert_eq!(jp["stt"]["provedor"], "no_corppane");
+    assert_eq!(jp["stt"]["no_id"], "no-gpu-offline");
+    assert_eq!(jp["stt"]["metodos"][0]["no_id"], "no-gpu-offline");
+    assert_eq!(jp["tts"]["provedor"], "no_corppane");
+    assert_eq!(jp["tts"]["no_id"], "no-gpu-offline");
+    assert_eq!(jp["tts"]["metodos"][0]["no_id"], "no-gpu-offline");
+
+    // 3. Com o nó offline, STT e TTS caem automaticamente para o 2º método (OpenAI)
+    let r_stt = postar_wav_bruto(amb.porta, TOK_ANA, "/api/v1/voz/transcrever", &[]).await;
+    assert_eq!(
+        r_stt.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&r_stt.corpo)
+    );
+    let js = r_stt.json();
+    assert_eq!(js["texto"], "olá openai");
+    assert_eq!(js["motor_usado"], "openai");
+    assert_eq!(js["fallback_usado"], true);
+    assert_eq!(js["tentativas"][0]["provedor"], "no_corppane");
+
+    let r_tts = req_json(
+        amb.porta,
+        TOK_ANA,
+        "POST",
+        "/api/v1/voz/falar",
+        Some(&json!({ "texto": "Teste fallback nó offline" })),
+    )
+    .await;
+    assert_eq!(
+        r_tts.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&r_tts.corpo)
+    );
+    assert_eq!(r_tts.h("x-voz-provedor"), Some("openai"));
+    assert_eq!(r_tts.h("x-voz-fallback"), Some("1"));
+    assert_eq!(r_tts.corpo, b"ID3-OPENAI-MP3");
+}

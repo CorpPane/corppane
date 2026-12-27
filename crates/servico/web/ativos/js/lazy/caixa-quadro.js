@@ -400,7 +400,7 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
       'aria-label': `${tit}${esp ? ` · ${esp}` : ''} · ${ROTULO_ESTADO[st] || st}`,
     },
       h('div.quadro-card-topo',
-        criarAvatar(slug, st, 'p', undefined, { animar: st !== 'fechada' }),
+        criarAvatar(slug, st, 'p', undefined, { animar: st === 'rodando' }),
         h('div.quadro-card-id',
           esp ? espEl : agEl,
           esp ? agEl : null,

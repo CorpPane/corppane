@@ -364,7 +364,7 @@ export function faixaUso(pct) {
  */
 export function avatarDe(slug, estadoSessao = 'livre', tamanho = 'p', ap = null, rotulo = '') {
   const id = txt(slug, 'agente').replace(/^@/, '');
-  const c = criarAvatar(id, estadoSessao, tamanho, rotulo || `@${id}`);
+  const c = criarAvatar(id, estadoSessao, tamanho, rotulo || `@${id}`, { animar: estadoSessao === 'rodando' });
   aplicarAparencia(c, ap, estadoSessao);
   return c;
 }

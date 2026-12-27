@@ -38,7 +38,10 @@
     "perfil.importar":      { "muda_estado": true,  "dados": "#/$defs/cmd_perfil_importar",      "resultado": "#/$defs/res_perfil_importar" },
     "revisor.perguntar":    { "muda_estado": false, "dados": "#/$defs/cmd_revisor_perguntar",    "resultado": "#/$defs/res_revisor_perguntar" },
     "cli.login":            { "muda_estado": false, "dados": "#/$defs/cmd_cli_login",            "resultado": "#/$defs/res_cli_login" },
-    "cli.conferir":         { "muda_estado": false, "dados": "#/$defs/vazio",                    "resultado": "#/$defs/res_cli_conferir" }
+    "cli.conferir":         { "muda_estado": false, "dados": "#/$defs/vazio",                    "resultado": "#/$defs/res_cli_conferir" },
+    "voz.transcrever":      { "muda_estado": false, "dados": "#/$defs/cmd_voz_transcrever",      "resultado": "#/$defs/res_voz_transcrever" },
+    "voz.falar":            { "muda_estado": false, "dados": "#/$defs/cmd_voz_falar",            "resultado": "#/$defs/res_voz_falar" },
+    "voz.conferir":         { "muda_estado": false, "dados": "#/$defs/vazio",                    "resultado": "#/$defs/res_voz_no" }
   },
 
   "x-pedidos-do-no": {
@@ -1046,8 +1049,9 @@
         "anfitriao_persistente": { "type": "boolean", "description": "Revisão 6: indica se o nó sobe agentes sob processo anfitrião persistente" },
         "rede": { "$ref": "#/$defs/rede_no" },
         "revisao_contrato": { "type": "integer", "minimum": 1, "description": "Revisão 11: revisão do contrato anunciada pelo nó dentro da versão 1" },
-        "recursos": { "type": "array", "items": { "type": "string" }, "description": "Revisão 8+: recursos opcionais que este nó aceita (ex.: sessao.anexo_gravar, repasse). Ausente = nenhum" },
+        "recursos": { "type": "array", "items": { "type": "string" }, "description": "Revisão 8+: recursos opcionais que este nó aceita (ex.: sessao.anexo_gravar, repasse, voz.no). Ausente = nenhum" },
         "carga": { "$ref": "#/$defs/carga_no" },
+        "voz": { "$ref": "#/$defs/res_voz_no" },
         "logins_cli": {
           "description": "Leo #5933: login das CLIs dos agentes, conferido no nó como o usuário do motor (também no sinal de vida). Nunca traz token nem saída de comando.",
           "type": "object",
@@ -1631,6 +1635,59 @@
       "required": ["id_repasse"],
       "properties": {
         "id_repasse": { "$ref": "#/$defs/id_repasse" }
+      }
+    },
+    "res_voz_no": {
+      "description": "Estado do processamento local de voz (STT/TTS) neste nó (apenas metadados seguros e GPU detectada, sem segredos).",
+      "type": "object",
+      "properties": {
+        "conferido_em": { "type": ["integer", "null"] },
+        "stt_pronto": { "type": "boolean" },
+        "tts_pronto": { "type": "boolean" },
+        "motor_stt": { "type": "string" },
+        "motor_tts": { "type": "string" },
+        "gpu": { "type": ["string", "null"] }
+      }
+    },
+    "cmd_voz_transcrever": {
+      "type": "object",
+      "required": ["audio_b64", "mime"],
+      "properties": {
+        "audio_b64": { "type": "string", "minLength": 1 },
+        "mime": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "idioma": { "type": "string", "maxLength": 16 },
+        "modelo": { "type": "string", "maxLength": 120 },
+        "pontuacao": { "type": "boolean" }
+      }
+    },
+    "res_voz_transcrever": {
+      "type": "object",
+      "required": ["texto"],
+      "properties": {
+        "texto": { "type": "string" },
+        "modelo": { "type": "string" },
+        "motor": { "type": "string" }
+      }
+    },
+    "cmd_voz_falar": {
+      "type": "object",
+      "required": ["texto"],
+      "properties": {
+        "texto": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "modelo": { "type": "string", "maxLength": 120 },
+        "voz": { "type": "string", "maxLength": 120 },
+        "velocidade": { "type": "number", "minimum": 0.5, "maximum": 2.0 },
+        "idioma": { "type": "string", "maxLength": 16 }
+      }
+    },
+    "res_voz_falar": {
+      "type": "object",
+      "required": ["audio_b64", "mime"],
+      "properties": {
+        "audio_b64": { "type": "string", "minLength": 1 },
+        "mime": { "type": "string", "minLength": 1 },
+        "modelo": { "type": "string" },
+        "motor": { "type": "string" }
       }
     }
   }

@@ -298,8 +298,6 @@ function quadroAtual() {
 }
 
 const mestres = new Map();
-let mestresQuadro = -1;
-let mestresEscuro = null;
 const MAX_MESTRES = 96;
 let desenhosMestre = 0;
 
@@ -307,30 +305,50 @@ function chaveMestre(ap, estado, px) {
   return `${ap.paleta}|${ap.olhos}|${ap.acessorio}|${ap.semente % 97}|${ap.semente % 16}|${estado}|${px}`;
 }
 
+function liberarCanvasGpu(cv) {
+  if (!cv) return;
+  try {
+    cv.width = 0;
+    cv.height = 0;
+  } catch { /* ignorado em ambientes sem setter */ }
+}
+
 function mestre(ap, estado, q, escuro, px) {
-  if (q !== mestresQuadro || escuro !== mestresEscuro) {
-    mestres.clear();
-    mestresQuadro = q;
-    mestresEscuro = escuro;
-  }
   const lado = Math.max(16, Math.round(px || 16));
   const chave = chaveMestre(ap, estado, lado);
-  let m = mestres.get(chave);
-  if (m !== undefined) return m;
-  m = null;
+  const existente = mestres.get(chave);
+  if (existente !== undefined) {
+    if (!existente) return null;
+    if (existente.q !== q || existente.escuro !== escuro) {
+      existente.ctx.imageSmoothingEnabled = false;
+      desenhar(existente.ctx, ap, estado, q, escuro, lado);
+      desenhosMestre++;
+      existente.q = q;
+      existente.escuro = escuro;
+    }
+    return existente.cv;
+  }
   const cv = document.createElement('canvas');
   cv.width = lado;
   cv.height = lado;
   const ctx = cv.getContext && cv.getContext('2d', { alpha: false });
+  let entrada = null;
   if (ctx && typeof ctx.drawImage === 'function') {
     ctx.imageSmoothingEnabled = false;
     desenhar(ctx, ap, estado, q, escuro, lado);
     desenhosMestre++;
-    m = cv;
+    entrada = { cv, ctx, q, escuro };
   }
-  if (mestres.size >= MAX_MESTRES) mestres.clear();
-  mestres.set(chave, m);
-  return m;
+  if (mestres.size >= MAX_MESTRES) {
+    const primeira = mestres.keys().next().value;
+    if (primeira !== undefined) {
+      const velha = mestres.get(primeira);
+      mestres.delete(primeira);
+      if (velha && velha.cv) liberarCanvasGpu(velha.cv);
+    }
+  }
+  mestres.set(chave, entrada);
+  return entrada ? entrada.cv : null;
 }
 
 function pintar(av, q) {
@@ -389,6 +407,7 @@ function faxina(agora) {
     visiveis.delete(av);
     av.solto = true;
     if (io) io.unobserve(av.canvas);
+    liberarCanvasGpu(av.canvas);
   }
 }
 
