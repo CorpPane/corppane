@@ -451,13 +451,18 @@
             <input id="chk-usar-debugger" type="checkbox">
             <span>Permitir modo em segundo plano e captura completa</span>
           </label>
+
+          <label class="check-linha">
+            <input id="chk-permitir-rede-privada" type="checkbox">
+            <span>Permitir rede local e localhost (LAN/VPN; bloqueia metadata de nuvem)</span>
+          </label>
         </div>
 
         <hr class="divisor">
 
         <div class="bloco-secao">
-          <h2 class="sec-titulo">Origens liberadas para transferência</h2>
-          <p class="apoio">Nasce vazia por segurança. Só arquivos de domínios listados aqui podem ser transferidos para abas.</p>
+          <h2 class="sec-titulo">Origens liberadas (transferência e rede local)</h2>
+          <p class="apoio">Nasce vazia por segurança. Aceita domínios públicos, <code>localhost:porta</code>, IPs de rede local (<code>192.168.x.x</code>, <code>10.x</code>, <code>127.0.0.1</code>) ou <code>*.local</code>.</p>
           <form id="form-allowlist" class="linha-adicionar" novalidate>
             <input
               id="inp-allowlist"
@@ -465,8 +470,8 @@
               type="text"
               autocomplete="off"
               spellcheck="false"
-              placeholder="arquivos.exemplo.com"
-              aria-label="Adicionar domínio à lista de transferência"
+              placeholder="arquivos.exemplo.com ou 192.168.1.10:8080"
+              aria-label="Adicionar origem liberada"
             >
             <button class="botao" type="submit">Adicionar</button>
           </form>

@@ -179,6 +179,69 @@ function ehIpv6PrivadoOuReservado(g) {
   return false;
 }
 
+function ehIpv4RedeLocalPermitida([a, b]) {
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 10) return true; // 10.0.0.0/8 RFC 1918
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC 1918
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC 1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 Tailscale/VPN/CGNAT
+  return false; // Nunca permite 0.0.0.0/8, 169.254.0.0/16 (cloud metadata) nem multicast/reservados
+}
+
+function ehIpv6RedeLocalPermitida(g) {
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 1) {
+    return true; // ::1/128 loopback
+  }
+  // IPv4-mapped ::ffff:0:0/96 (nunca permite ::ffff:169.254.x.x nem ::ffff:0.x.x.x)
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) {
+    return ehIpv4RedeLocalPermitida([(g[6] >> 8) & 0xff, g[6] & 0xff]);
+  }
+  // ULA fc00::/7 (rede local IPv6; nunca permite fe80:: link-local, :: nem multicast)
+  if ((g[0] & 0xfe00) === 0xfc00) return true;
+  return false;
+}
+
+/**
+ * Confere se um IP literal pertence à rede local/loopback/VPN que pode ser liberada por opt-in
+ * explícito da pessoa (`permitir_rede_privada`). Nunca libera cloud metadata (`169.254.0.0/16`),
+ * `0.0.0.0/8`, `::`, `fe80::` nem multicast.
+ */
+export function ehIpRedeLocalPermitida(ipCru) {
+  if (typeof ipCru !== 'string') return false;
+  const limpo = ipCru.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!limpo) return false;
+  const v4 = parsearIpv4Flexivel(limpo);
+  if (v4) return ehIpv4RedeLocalPermitida(v4);
+  const v6 = parsearIpv6(limpo);
+  if (v6) return ehIpv6RedeLocalPermitida(v6);
+  return false;
+}
+
+/**
+ * Confere se um host pertence à rede local/localhost liberável por opt-in (`permitir_rede_privada`).
+ * Nunca libera `metadata`, `*.internal`, `169.254.0.0/16`, `0.0.0.0/8`, `::` nem `fe80::`.
+ */
+export function ehHostRedeLocalPermitida(cru) {
+  if (typeof cru !== 'string') return false;
+  let host = cru.trim().toLowerCase();
+  if (!host) return false;
+  if (host.startsWith('[') && host.endsWith(']')) host = host.slice(1, -1);
+  host = host.replace(/\.+$/, '');
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.lan') ||
+    host.endsWith('.home.arpa')
+  ) {
+    return true;
+  }
+  if (parsearIpv4Flexivel(host) || host.includes(':')) {
+    return ehIpRedeLocalPermitida(host);
+  }
+  return false;
+}
+
 /**
  * Valida um endereço IP literal (IPv4 em qualquer sintaxe ou IPv6 incluindo IPv4-mapped).
  * Fail-closed: IPs malformados também retornam `true`.
@@ -349,7 +412,9 @@ export function validarUrlBase(cru) {
 
 /**
  * Normaliza uma entrada adicionada manualmente pela pessoa em `allowlist_transfer`.
- * Aceita domínio público válido (ex.: `cdn.exemplo.org`) ou `127.0.0.1:PORTA` explícito para teste local.
+ * Aceita domínio público válido (ex.: `cdn.exemplo.org`), `localhost[:porta]`,
+ * IP de rede local/loopback/VPN (`127.0.0.1[:porta]`, `192.168.x.x[:porta]`, `10.x`, `172.16-31.x`,
+ * `100.64-127.x`) ou host `*.local`/`*.lan[:porta]` (nunca `0.0.0.0` nem `169.254.x.x`).
  */
 export function normalizarEntradaAllowlist(cru) {
   if (typeof cru !== 'string') return null;
@@ -371,28 +436,57 @@ export function normalizarEntradaAllowlist(cru) {
     if (corte >= 0) s = s.slice(0, corte);
   }
 
-  // Permite 127.0.0.1:<porta> explícito para desenvolvimento local (nunca 0.0.0.0 nem 169.254.169.254)
-  const localMatch = /^127\.0\.0\.1:(\d{2,5})$/.exec(s);
-  if (localMatch) {
-    const porta = Number(localMatch[1]);
-    if (porta >= 1024 && porta <= 65535) return `127.0.0.1:${porta}`;
+  let hostParte = s;
+  let portaNum = null;
+  const portaMatch = /^([^:]+):(\d{1,5})$/.exec(s);
+  if (portaMatch) {
+    hostParte = portaMatch[1];
+    portaNum = Number(portaMatch[2]);
+    if (!Number.isInteger(portaNum) || portaNum < 1 || portaNum > 65535) return null;
+  } else if (s.includes(':')) {
     return null;
   }
 
-  return normalizarDominio(s);
+  const hostLimpo = hostParte.replace(/\.+$/, '');
+  if (hostLimpo === 'localhost') {
+    return portaNum ? `localhost:${portaNum}` : 'localhost';
+  }
+
+  const v4 = parsearIpv4(hostLimpo);
+  if (v4) {
+    if (!ehIpv4RedeLocalPermitida(v4)) return null;
+    const canon = v4.join('.');
+    return portaNum ? `${canon}:${portaNum}` : canon;
+  }
+
+  if (hostLimpo.endsWith('.local') || hostLimpo.endsWith('.lan')) {
+    const partes = hostLimpo.split('.');
+    if (partes.length >= 2 && partes.every(ehRotuloDnsValido)) {
+      return portaNum ? `${hostLimpo}:${portaNum}` : hostLimpo;
+    }
+    return null;
+  }
+
+  if (portaNum !== null) return null;
+  return normalizarDominio(hostLimpo);
 }
 
 /** Confere se uma URL `urlObj` está explicitamente autorizada em `allowlistTransfer`. */
 export function urlCasaAllowlistTransfer(urlObj, allowlistTransfer) {
   if (!Array.isArray(allowlistTransfer) || allowlistTransfer.length === 0) return false;
-  const host = urlObj.hostname.toLowerCase();
-  const hostComPorta = urlObj.port ? `${host}:${urlObj.port}` : host;
+  const host = urlObj.hostname.toLowerCase().replace(/\.+$/, '');
+  const portaEfetiva = urlObj.port || (urlObj.protocol === 'https:' ? '443' : urlObj.protocol === 'http:' ? '80' : '');
+  const hostComPorta = portaEfetiva ? `${host}:${portaEfetiva}` : host;
 
   for (const raw of allowlistTransfer) {
     const entrada = normalizarEntradaAllowlist(raw);
     if (!entrada) continue;
-    if (entrada.startsWith('127.0.0.1:')) {
+    if (entrada.includes(':')) {
       if (hostComPorta === entrada) return true;
+      continue;
+    }
+    if (entrada === 'localhost' || parsearIpv4(entrada)) {
+      if (host === entrada) return true;
       continue;
     }
     if (host === entrada || host.endsWith(`.${entrada}`)) return true;
@@ -403,9 +497,10 @@ export function urlCasaAllowlistTransfer(urlObj, allowlistTransfer) {
 /**
  * Valida URL para ações `abrir`, `navegar` e `baixar` (C7-22.1).
  * Exige `http:`/`https:`, sem credenciais, e bloqueia destinos privados/internos (R12)
- * salvo quando explicitamente autorizados em `allowlistTransfer`.
+ * salvo quando explicitamente autorizados em `allowlistTransfer` ou (para LAN/loopback,
+ * nunca metadata de nuvem) quando `permitirRedePrivada` estiver ligado pela pessoa.
  */
-export function validarUrlNavegacao(cru, allowlistTransfer = []) {
+export function validarUrlNavegacao(cru, allowlistTransfer = [], { permitirRedePrivada = false } = {}) {
   if (typeof cru !== 'string' || !cru.trim()) {
     return { ok: false, erro: 'URL ausente.' };
   }
@@ -426,7 +521,8 @@ export function validarUrlNavegacao(cru, allowlistTransfer = []) {
     return { ok: false, erro: 'URL com credenciais embutidas não é permitida.' };
   }
   const autorizadoAllowlist = urlCasaAllowlistTransfer(u, allowlistTransfer);
-  if (ehHostPrivadoOuInterno(u.hostname) && !autorizadoAllowlist) {
+  const permitidoRedeLocal = Boolean(permitirRedePrivada) && ehHostRedeLocalPermitida(u.hostname);
+  if (ehHostPrivadoOuInterno(u.hostname) && !autorizadoAllowlist && !permitidoRedeLocal) {
     return {
       ok: false,
       erro: 'Destino privado, loopback ou interno bloqueado pela política R12.',
@@ -525,13 +621,14 @@ export async function resolverDnsDoH(host, { fetchImpl = globalThis.fetch, timeo
 /**
  * Valida URL e resolve DNS de forma fail-closed contra SSRF (achado #8):
  * - rejeita host literal privado/interno ou qualquer IP resolvido privado/loopback/link-local/CGNAT;
- * - respeita exceção explícita em `allowlist_transfer`.
+ * - respeita exceção explícita em `allowlist_transfer` ou opt-in `permitirRedePrivada`
+ *   (apenas LAN/loopback/VPN; cloud metadata 169.254.0.0/16 e 0.0.0.0 seguem sempre bloqueados).
  */
 export async function validarDnsUrl(
   cru,
-  { allowlistTransfer = [], resolverDns = null, fetchImpl = globalThis.fetch } = {},
+  { allowlistTransfer = [], resolverDns = null, fetchImpl = globalThis.fetch, permitirRedePrivada = false } = {},
 ) {
-  const base = validarUrlNavegacao(cru, allowlistTransfer);
+  const base = validarUrlNavegacao(cru, allowlistTransfer, { permitirRedePrivada });
   if (!base.ok) return base;
 
   const u = new URL(base.url);
@@ -542,9 +639,18 @@ export async function validarDnsUrl(
   const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (parsearIpv4Flexivel(host) || parsearIpv6(host)) {
     if (ehIpPrivadoOuReservado(host)) {
+      if (permitirRedePrivada && ehIpRedeLocalPermitida(host)) {
+        return { ...base, ips: [host], autorizadoAllowlist: false };
+      }
       return { ok: false, erro: 'Destino privado, loopback ou interno bloqueado pela política R12.' };
     }
     return { ...base, ips: [host], autorizadoAllowlist: false };
+  }
+
+  // localhost / *.local / *.lan não resolvem em DoH público; se permitidos por opt-in, passam
+  // direto e seguem protegidos pelo monitor CDP contra 169.254.0.0/16 e 0.0.0.0.
+  if (permitirRedePrivada && ehHostRedeLocalPermitida(host)) {
+    return { ...base, ips: [], autorizadoAllowlist: false };
   }
 
   let res;
@@ -568,7 +674,7 @@ export async function validarDnsUrl(
   }
 
   for (const ip of ipsBrutos) {
-    if (ehIpPrivadoOuReservado(ip)) {
+    if (ehIpPrivadoOuReservado(ip) && !(permitirRedePrivada && ehIpRedeLocalPermitida(ip))) {
       return {
         ok: false,
         erro: `Destino privado, loopback ou interno bloqueado pela política R12 (DNS resolveu para ${ip}).`,
