@@ -1553,6 +1553,49 @@ async fn t16_ponte_e_credencial_de_ferramentas() {
     assert_eq!(chamada_direta(&a.aut.ca, &ferr.url(), &c2.valor).await, 401);
 }
 
+/// A conexão cai depois de o servidor de ferramentas receber o pedido. A `tools/call` não se
+/// repete, porque pode ter sido feita, e o agente fica sabendo; o que só consulta se repete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t16b_chamada_que_ja_saiu_nao_se_repete() {
+    let mut a = Ambiente::novo("t16b").await;
+    let ferr = FerramentasFalso::novo(&a.aut.localhost, a.srv.clone()).await;
+    a.roteiro(
+        "[[passo]]\nquando = \"use\"\nacoes = [ { tipo = \"chamar_mcp\", servidor = \"ferr\", ferramenta = \"eco\" } ]\n",
+    );
+    a.subir().await;
+    let s = a.abrir(json!({"servidores_ferramentas": [{"nome": "ferr", "url": ferr.url(), "ferramentas": ["eco"]}]})).await;
+    let mut vistos = Vec::new();
+    for calado in ["tools/call", "initialize"] {
+        ferr.calar.lock().unwrap().push(calado);
+        ferr.chamadas.lock().unwrap().clear();
+        let t = a.enviar(&s, "use a ferramenta").await["turno"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        a.fim_de_turno(&s, &t).await;
+        assert!(ferr.calar.lock().unwrap().is_empty(), "{calado} não caiu");
+        let chegaram = |metodo: &str| {
+            let chamadas = ferr.chamadas.lock().unwrap();
+            let do_metodo = chamadas.iter().filter(|c| c["pedido"]["method"] == metodo);
+            do_metodo.count()
+        };
+        let mcp = a
+            .registro_agente()
+            .into_iter()
+            .rfind(|r| r["tipo"] == "mcp");
+        let resposta = mcp.expect("chamada anotada")["dados"]["resultado"].to_string();
+        vistos.push((chegaram("initialize"), chegaram("tools/call"), resposta));
+    }
+    let [(1, 1, caiu), (2, 1, passou)] = &vistos[..] else {
+        panic!("pedidos a mais ou a menos: {vistos:?}");
+    };
+    assert!(
+        caiu.contains("-32002") && caiu.contains("pode ter sido feita"),
+        "{caiu}"
+    );
+    assert!(passou.contains("eco de eco"), "{passou}");
+}
+
 /// Teste 11 (M-38, M-43): a chave de API, ecoada pelo agente em todo lugar,
 /// não aparece em evento, histórico, registro do motor, armazenamento, nem
 /// linha de comando ou ambiente de processo que não seja o agente.

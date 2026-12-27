@@ -537,6 +537,7 @@ Implementação de referência: `src/resumo.rs`. Leitura dos bytes crus: `motor_
 - O processo `motor ponte-mcp` só copia mensagens MCP entre a entrada e saída padrão e o soquete. O motor recebe pelo soquete e repassa ao servidor de ferramentas por **Streamable HTTP** (MCP), sobre TLS estrito, com `Authorization: Bearer <credencial>`. Nunca põe a credencial no endereço.
 - O motor só repassa chamadas às `ferramentas` pedidas. Outras são recusadas na ponte com erro MCP, sem chegar ao servidor.
 - Com o adaptador do Claude, a configuração de servidores MCP vai ao CLI pela entrada padrão, porque o motor usa o CLI que vem com o adaptador e tira `CLAUDE_CODE_EXECUTABLE` do ambiente (M-51, tabela de agentes). Mesmo assim, ela não teria segredo.
+- **Queda no repasse:** o motor repete o pedido até duas vezes (depois de 350 ms e de 1,1 s) quando a conexão cai antes de ele sair, ou quando ele só consulta (tudo o que não é `tools/call`). `tools/call` que já tinha saído não se repete: volta como erro MCP `-32002`, dizendo que ela pode ter sido feita.
 
 ### 7.4 Renovação
 
