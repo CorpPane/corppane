@@ -94,15 +94,16 @@ function sincronizarDuvidaNasListas(id, { respondida, estadoAlvo }) {
  * Enquanto a API não volta, o cartão mostra "Resposta enviada" sem botões; com o ok ele some, e com
  * erro volta como estava. `refazer` redesenha o cartão. Fora da Faixa 1.
  */
-export async function responderDuvidaNaTela(d, resp, refazer) {
+export async function responderDuvidaNaTela(d, resp, refazer, opts = {}) {
   const id = String(d.id);
   const r = respostaDuvida.get(id);
   if (!resp || (r && !r.ok)) return;
   respostaDuvida.set(id, { resp, ok: false, em: Date.now() });
   refazer();
-  const acoesFiscais = acoesFiscaisDaDuvida(d);
+  const executarAcao = !opts || opts.executarAcao !== false;
+  const acoesFiscais = executarAcao ? acoesFiscaisDaDuvida(d) : [];
   const acaoFiscal = acoesFiscais.find((a) => a.rotulo === resp) || null;
-  const planoSubida = !acaoFiscal ? resolverPlanoOpcaoDuvida(d, resp) : null;
+  const planoSubida = executarAcao && !acaoFiscal ? resolverPlanoOpcaoDuvida(d, resp) : null;
   try {
     if (acaoFiscal) {
       const res = await executarAcaoFiscalDuvida(d, acaoFiscal);
@@ -236,7 +237,7 @@ function cartaoDuvidaConversa(d, aoMudar) {
   });
   const elAudio = h('div.n3a-ditado', { hidden: true, role: 'status', 'aria-live': 'polite' });
   const audioCtl = escreve ? ligarAudioNoCampo({ campo, painel: elAudio, compacto: true, recuperar: false }) : null;
-  const enviar = (valor) => responderDuvidaNaTela(d, String(valor ?? campo.value).trim(), aoMudar);
+  const enviar = (valor, acao = false) => responderDuvidaNaTela(d, String(valor ?? campo.value).trim(), aoMudar, { executarAcao: acao });
   campo.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.isComposing && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
       e.preventDefault();
@@ -289,7 +290,7 @@ function cartaoDuvidaConversa(d, aoMudar) {
           classe: plano ? 'primario pequeno' : 'pequeno',
           'data-executa-acao': plano ? '1' : undefined,
           title: plano ? `Executa agora (${plano.itens.length} item(ns)) e responde a dúvida` : undefined,
-        }, () => enviar(op));
+        }, () => enviar(op, true));
         if (plano) bt.append(' ', h('span.n3a-op-exec-tag', '· executa agora'));
         return bt;
       }))
