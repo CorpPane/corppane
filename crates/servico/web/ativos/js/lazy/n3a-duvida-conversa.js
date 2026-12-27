@@ -59,13 +59,34 @@ export async function executarAcaoFiscalDuvida(d, acaoFiscal) {
   });
 }
 
-function conflitoDuvidaJaEncerrada(e) {
+export function conflitoDuvidaJaEncerrada(e) {
   if (!e || e.status !== 409) return false;
-  const msg = String(e.message || '');
-  if (/botão próprio|em andamento|não corresponde|não está aberta para execução|só entregas|migration|conversa dona|não pode entrar/i.test(msg)) {
-    return /não está aberta para execução|já foi encerrada/i.test(msg);
+  const cod = typeof e.codigo === 'string' ? e.codigo : '';
+  if (cod === 'duvida.ja_respondida' || cod === 'duvida.ja_resolvida' || cod === 'duvida.encerrada') {
+    return true;
   }
-  return true;
+  if (cod.endsWith('.resumo_divergente')) return false;
+  const msg = String(e.message || '');
+  if (!msg) return true;
+  if (/botão próprio|em andamento|não corresponde|só entregas|migration|conversa dona|não pode entrar|não está mais ao alcance|usuário local|resposta pronta mudou|só executa as respostas prontas|mudou agora há pouco|não é mais a que a tela mostrou/i.test(msg)) {
+    return false;
+  }
+  return /j[aá] (?:foi )?(?:respondida|resolvida|encerrada)|n[aã]o est[aá] aberta para execu[çc][aã]o/i.test(msg);
+}
+
+function sincronizarDuvidaNasListas(id, { respondida, estadoAlvo }) {
+  const listas = [
+    Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : [],
+    estado.n3aPorTi && Array.isArray(estado.n3aPorTi.duvidas) ? estado.n3aPorTi.duvidas : [],
+  ];
+  for (const lista of listas) {
+    for (const x of lista) {
+      if (x && String(x.id) === id) {
+        if (respondida !== undefined) x.respondida = respondida;
+        if (estadoAlvo) x.estado = estadoAlvo;
+      }
+    }
+  }
 }
 
 /**
@@ -88,6 +109,7 @@ export async function responderDuvidaNaTela(d, resp, refazer) {
       respostaDuvida.set(id, { resp, ok: true, em: Date.now() });
       d.respondida = true;
       d.estado = 'entregue';
+      sincronizarDuvidaNasListas(id, { respondida: true, estadoAlvo: 'entregue' });
       avisar((res && res.resumo) || 'Ação executada.');
     } else if (planoSubida) {
       const res = await executarPlanoOpcaoDuvida(d, planoSubida, resp, { preferirV1: false });
@@ -95,6 +117,7 @@ export async function responderDuvidaNaTela(d, resp, refazer) {
         respostaDuvida.set(id, { resp, ok: true, em: Date.now() });
         d.respondida = true;
         d.estado = 'respondida';
+        sincronizarDuvidaNasListas(id, { respondida: true, estadoAlvo: 'respondida' });
         avisar(`${res.sucessos.length} ação(ões) executada(s) e dúvida respondida.`);
       } else {
         respostaDuvida.delete(id);
@@ -106,6 +129,7 @@ export async function responderDuvidaNaTela(d, resp, refazer) {
       respostaDuvida.set(id, { resp, ok: true, em: Date.now() });
       d.respondida = true;
       d.estado = 'respondida';
+      sincronizarDuvidaNasListas(id, { respondida: true, estadoAlvo: 'respondida' });
       avisar('Dúvida respondida.');
     }
     emitir('orq-estado');
@@ -113,8 +137,10 @@ export async function responderDuvidaNaTela(d, resp, refazer) {
   } catch (e) {
     if (conflitoDuvidaJaEncerrada(e)) {
       respostaDuvida.set(id, { resp, ok: true, em: Date.now() });
+      const estadoAlvo = d.modo === 'fiscal-acao' ? 'entregue' : 'respondida';
       d.respondida = true;
-      d.estado = d.modo === 'fiscal-acao' ? 'entregue' : 'respondida';
+      d.estado = estadoAlvo;
+      sincronizarDuvidaNasListas(id, { respondida: true, estadoAlvo });
       avisar('Dúvida já respondida.');
       emitir('orq-estado');
       emitir('contador');
@@ -142,13 +168,16 @@ export async function descartarDuvidaNaTela(d, { aoMudar, preferirV1 = false } =
       else throw e;
     }
     d.estado = 'descartada';
+    sincronizarDuvidaNasListas(idStr, { estadoAlvo: 'descartada' });
     avisar('Dúvida descartada.');
     emitir('orq-estado');
     emitir('contador');
   } catch (e) {
-    if (e && (e.status === 404 || e.status === 409)) {
-      d.estado = e.status === 409 ? 'respondida' : 'descartada';
+    if (e && (e.status === 404 || (e.status === 409 && conflitoDuvidaJaEncerrada(e)))) {
+      const estadoAlvo = e.status === 409 ? 'respondida' : 'descartada';
+      d.estado = estadoAlvo;
       if (e.status === 409) d.respondida = true;
+      sincronizarDuvidaNasListas(idStr, { respondida: e.status === 409 ? true : undefined, estadoAlvo });
       avisar(e.status === 409 ? 'Dúvida já respondida.' : 'Dúvida descartada.');
       emitir('orq-estado');
       emitir('contador');

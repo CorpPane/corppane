@@ -159,6 +159,11 @@ const HISTERESE_PODA_DEN: u64 = 4;
 /// Piso de tamanho em disco (256 MiB) a partir do qual o boot tenta compactar um arquivo
 /// `armazenamento.redb` muito maior que o conteúdo lógico guardado nele.
 const PISO_COMPACTACAO_BOOT_BYTES: u64 = 256 * 1024 * 1024;
+/// Teto de tamanho em disco (512 MiB) para compactação síncrona no boot: arquivos de vários GiB
+/// levam >10 min em `CompactionMode::Balanced` e deixam o nó desconectado durante o deploy
+/// (3.928 MiB -> 10m15s em 27/12/2026). Acima desse teto, só compacta no boot com
+/// `CORPPANE_COMPACTAR_BOOT=1`.
+const TETO_COMPACTACAO_BOOT_SINCRONA_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Eventos que não fecham o lote (os de volume). Todo o resto é evento de
 /// estado e fecha o lote na hora (M-72).
@@ -440,18 +445,31 @@ impl Armazenamento {
             let muito_vazio = tam_disco >= PISO_COMPACTACAO_BOOT_BYTES
                 && tam_disco > c.bytes_total.saturating_mul(2).max(128 * 1024 * 1024);
             if tam_disco > limite_folga || muito_vazio {
-                match db.compact(redb::CompactionMode::Balanced) {
-                    Ok(true) => {
-                        let novo_tam = std::fs::metadata(&arquivo).map(|m| m.len()).unwrap_or(tam_disco);
-                        eprintln!(
-                            "motor: armazenamento.redb compactado no boot: {} MiB -> {} MiB",
-                            tam_disco >> 20,
-                            novo_tam >> 20
-                        );
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        eprintln!("motor: compactação de armazenamento.redb ignorada ({e})");
+                let forcar_compactacao = std::env::var("CORPPANE_COMPACTAR_BOOT")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim(), "1" | "true" | "sim"));
+                if tam_disco > TETO_COMPACTACAO_BOOT_SINCRONA_BYTES && !forcar_compactacao {
+                    eprintln!(
+                        "motor: armazenamento.redb ({} MiB) acima do limite de compactação síncrona no boot ({} MiB); pulando para não atrasar a conexão (use CORPPANE_COMPACTAR_BOOT=1 em manutenção)",
+                        tam_disco >> 20,
+                        TETO_COMPACTACAO_BOOT_SINCRONA_BYTES >> 20
+                    );
+                } else {
+                    match db.compact(redb::CompactionMode::Balanced) {
+                        Ok(true) => {
+                            let novo_tam = std::fs::metadata(&arquivo)
+                                .map(|m| m.len())
+                                .unwrap_or(tam_disco);
+                            eprintln!(
+                                "motor: armazenamento.redb compactado no boot: {} MiB -> {} MiB",
+                                tam_disco >> 20,
+                                novo_tam >> 20
+                            );
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            eprintln!("motor: compactação de armazenamento.redb ignorada ({e})");
+                        }
                     }
                 }
             }

@@ -119,6 +119,13 @@ const ENV_RUNTIME_PROTEGIDAS: &[&str] = &["ORQ_RUNTIME"];
 /// script aprovado consegue forjar ou herdar essas variáveis fora de um disparo por evento.
 pub(crate) const PREFIXO_ENV_CONTEXTO_A6: &str = "NUCLEO_DUVIDA_";
 
+/// Prefixo das chaves de disparo de execuções de resposta de dúvida (`C6-26.1`).
+pub(crate) const PREFIXO_CHAVE_DISPARO_DUVIDA: &str = "evento:duvida:";
+
+/// Graça curta no desligamento para execuções em voo de resposta de dúvida (ex.: envio de rascunho
+/// de suporte/e-mail que dura 1–4 s) concluírem limpas sem cancelar no meio durante o deploy.
+pub(crate) const GRACA_DRENO_DUVIDAS_DESLIGAMENTO: Duration = Duration::from_secs(6);
+
 #[cfg(unix)]
 const RESOLVE_CONFINADO: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
@@ -313,13 +320,39 @@ impl EstadoExecutorA6 {
         !mapa.contains_key(item_id)
     }
 
-    /// Sinaliza `MotivoCancelamento::Desligamento` imediatamente para todas as execuções em voo
-    /// (sem bloquear). Chamado no instante do `SIGTERM` antes do dreno da API HTTP, eliminando a
-    /// corrida entre `filho.wait()` (`Saiu(143)` / `Sinal(15)`) e o encerramento do agendador A6.
+    /// Sinaliza `MotivoCancelamento::Desligamento` imediatamente para execuções de rotina em voo
+    /// (sem bloquear), preservando temporariamente disparos curtos de resposta de dúvida
+    /// (`evento:duvida:*`) para que concluam durante `aguardar_duvidas_em_voo` antes do corte final.
     pub fn sinalizar_desligamento(&self) {
         let mapa = self.em_voo.lock().unwrap_or_else(|e| e.into_inner());
         for e in mapa.values() {
-            let _ = e.cancelar_tx.send(Some(MotivoCancelamento::Desligamento));
+            if !e.chave_disparo.starts_with(PREFIXO_CHAVE_DISPARO_DUVIDA) {
+                let _ = e.cancelar_tx.send(Some(MotivoCancelamento::Desligamento));
+            }
+        }
+    }
+
+    /// Aguarda até `prazo` que execuções em voo disparadas por resposta de dúvida (`evento:duvida:*`)
+    /// concluam naturalmente sem enviar `SIGTERM` prematuro (evita `"Resultado incerto: Execução cancelada"`
+    /// durante deploy). O que não terminar no prazo ainda é encerrado por `encerrar_todas`.
+    pub async fn aguardar_duvidas_em_voo(&self, prazo: Duration) {
+        let esperas: Vec<watch::Receiver<bool>> = {
+            let mapa = self.em_voo.lock().unwrap_or_else(|e| e.into_inner());
+            mapa.values()
+                .filter(|e| e.chave_disparo.starts_with(PREFIXO_CHAVE_DISPARO_DUVIDA))
+                .map(|e| e.concluida_tx.subscribe())
+                .collect()
+        };
+        if esperas.is_empty() {
+            return;
+        }
+        let fim = Instant::now() + prazo;
+        for mut rx in esperas {
+            let restante = fim.saturating_duration_since(Instant::now());
+            if restante.is_zero() {
+                break;
+            }
+            let _ = tokio::time::timeout(restante, rx.wait_for(|&concluida| concluida)).await;
         }
     }
 
@@ -4577,6 +4610,66 @@ mod testes_corrida_desligamento {
             );
         estado.sinalizar_desligamento();
         assert_eq!(*rx.borrow(), Some(MotivoCancelamento::Desligamento));
+    }
+
+    #[tokio::test]
+    async fn sinalizar_desligamento_preserva_duvida_em_voo_e_aguarda_drenar() {
+        let estado = Arc::new(EstadoExecutorA6::novo(4));
+        let (tx_rotina, rx_rotina) = watch::channel(None);
+        let (fim_rotina_tx, _fim_rotina_rx) = watch::channel(false);
+        let (tx_duv, rx_duv) = watch::channel(None);
+        let (fim_duv_tx, _fim_duv_rx) = watch::channel(false);
+        {
+            let mut mapa = estado.em_voo.lock().unwrap_or_else(|e| e.into_inner());
+            mapa.insert(
+                "rotina-1".to_owned(),
+                ExecucaoEmVoo {
+                    execucao_id: "exec-rot".to_owned(),
+                    chave_disparo: "cron:2026-12-27".to_owned(),
+                    cancelar_tx: tx_rotina,
+                    concluida_tx: fim_rotina_tx,
+                },
+            );
+            mapa.insert(
+                "duvida-1".to_owned(),
+                ExecucaoEmVoo {
+                    execucao_id: "exec-duv".to_owned(),
+                    chave_disparo: "evento:duvida:103076:1798388209810".to_owned(),
+                    cancelar_tx: tx_duv,
+                    concluida_tx: fim_duv_tx,
+                },
+            );
+        }
+
+        estado.sinalizar_desligamento();
+        assert_eq!(
+            *rx_rotina.borrow(),
+            Some(MotivoCancelamento::Desligamento),
+            "rotina comum deve ser cancelada imediatamente no SIGTERM"
+        );
+        assert_eq!(
+            *rx_duv.borrow(),
+            None,
+            "execução de resposta de dúvida deve ganhar a graça curta sem cancelamento prematuro"
+        );
+
+        let est_cl = estado.clone();
+        let tarefa = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let e = est_cl
+                .em_voo
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove("duvida-1");
+            if let Some(exec) = e {
+                let _ = exec.concluida_tx.send(true);
+            }
+        });
+        estado
+            .aguardar_duvidas_em_voo(Duration::from_millis(500))
+            .await;
+        let _ = tarefa.await;
+        assert_eq!(*rx_duv.borrow(), None);
     }
 }
 

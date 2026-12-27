@@ -1197,6 +1197,11 @@ pub async fn executar_herdando(
     ));
     util::registrar("sinal de término: parando de aceitar comandos");
     srv.desligando.store(true, Ordering::SeqCst);
+    // Dá uma graça curta para execuções em voo disparadas por resposta de dúvida (ex.: envio de
+    // suporte/e-mail) concluírem limpas antes de sinalizar `parar_tx` / `encerrar_todas`.
+    srv.executor_a6
+        .aguardar_duvidas_em_voo(c6_executor::GRACA_DRENO_DUVIDAS_DESLIGAMENTO)
+        .await;
     if let Some(nucleo) = srv.nucleo() {
         nucleo.chrome.encerrar();
     }

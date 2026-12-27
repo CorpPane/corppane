@@ -16,8 +16,9 @@
 //! 5. pedido da Caixa: sessão em `erro` só recebe se a fila parou pela queda; o que fica
 //!    guardado não põe a conversa em `trabalhando`;
 //! 6. quem manda de outra conversa lê "guardada: fila parada", não "entregue";
-//! 7. a resposta de dúvida só é descartada (`sessao_encerrada`) com a sessão `fechada`: a da
-//!    conversa que caiu reabre o agente, e a de fila parada de propósito fica guardada.
+//! 7. resposta de dúvida em sessão em `erro` nunca é descartada (queda reabre o agente; parada de
+//!    propósito guarda); com a sessão `fechada`, resposta humana de conversa ativa é reencaminhada
+//!    para um pedido novo, e só vira `descartada` (`sessao_encerrada`) quando não há como reencaminhar.
 //!
 //! Os testes rodam no runtime de vários fios, como o serviço no ar. `Banco::gravar` é síncrono:
 //! num runtime de fio único ele segura o fio do teste enquanto espera a trava de escrita, a
@@ -1219,31 +1220,34 @@ async fn p2_resposta_que_reabre_nao_sai_com_retomada_do_mesmo_item() {
     assert_eq!(no.enviados().len(), antes + 1);
 }
 
-/// `(estado, motivo, resultado)` da dúvida.
-async fn duvida_com_motivo(p: &Pilha, id: i64) -> (String, String, String) {
-    sqlx::query_as("SELECT estado, motivo, resultado FROM duvidas WHERE id = ?1")
+/// `(estado, motivo, resultado, item_id)` da dúvida.
+async fn duvida_com_motivo(p: &Pilha, id: i64) -> (String, String, String, Option<i64>) {
+    sqlx::query_as("SELECT estado, motivo, resultado, item_id FROM duvidas WHERE id = ?1")
         .bind(id)
         .fetch_one(p.pool())
         .await
         .unwrap()
 }
 
-/// O descarte da resposta sem destino (`duvida_entrega_recusada`, que acabou com o reenvio a
-/// cada 2 min) vale para a sessão que acabou de vez, e só para ela. Sessão `fechada`: a dúvida
-/// vai a `descartada` com o motivo `sessao_encerrada`, nada chega ao nó e nenhum passo tenta de
-/// novo. Sessão em `erro` não é fim: com a fila parada pela queda, a resposta reabre o agente e
-/// a dúvida vai a `entregue`; com a fila parada de propósito (aqui, a sessão gravada antes de
-/// existir o motivo da parada), fica `guardada` uma vez. Nas duas a resposta não se perde.
+/// Com a junção do reencaminhamento de sessão fechada, a resposta de dúvida em sessão em `erro`
+/// continua nunca sendo descartada (queda reabre o agente e vai a `entregue`; fila parada de
+/// propósito fica `guardada`). Quando a sessão está `fechada`: se a conversa segue ativa e a
+/// resposta veio pela tela, um novo pedido de continuação é aberto e a dúvida vai a `entregue`
+/// apontando para ele; se a conversa já estava `concluida`, cai no descarte (`sessao_encerrada`),
+/// nada chega ao nó e nenhum passo tenta de novo.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p2_resposta_so_e_descartada_com_a_sessao_fechada_nunca_com_a_que_caiu() {
-    // A cópia da sessão (estado, fila parada, motivo), o que o nó faz e o fim da dúvida.
+    // (estado_copia, parada, parada_por, conversa_concluida, fila_no, fim_esperado)
     let casos = [
-        ("erro", true, Some("queda"), Fila::Reabre, "entregue"),
-        ("erro", true, None, Fila::Parada, "guardada"),
-        ("fechada", false, None, Fila::Anda, "descartada"),
+        ("erro", true, Some("queda"), false, Fila::Reabre, "entregue"),
+        ("erro", true, None, false, Fila::Parada, "guardada"),
+        ("fechada", false, None, false, Fila::Anda, "reencaminhada"),
+        ("fechada", false, None, true, Fila::Anda, "descartada"),
     ];
-    for (estado_copia, parada, parada_por, fila_no, fim) in casos {
-        let caso = format!("cópia em {estado_copia}, parada_por {parada_por:?}");
+    for (estado_copia, parada, parada_por, concluida, fila_no, fim) in casos {
+        let caso = format!(
+            "cópia em {estado_copia}, parada_por {parada_por:?}, concluida={concluida}"
+        );
         let p = subir().await;
         let no = ligar_no(&p).await;
         let t0 = servico::nucleo::agora_ms();
@@ -1256,12 +1260,25 @@ async fn p2_resposta_so_e_descartada_com_a_sessao_fechada_nunca_com_a_que_caiu()
         no.fila(fila_no);
         let antes = no.enviados().len();
         responder(&p, duv, "Sim, pode seguir").await;
+        if concluida {
+            sqlx::query("UPDATE conversas SET situacao = 'concluida' WHERE id = ?1")
+                .bind(conv)
+                .execute(p.pool())
+                .await
+                .unwrap();
+        }
         let t1 = servico::nucleo::agora_ms();
 
         let rel = passo(&p, t1 + 1_000).await;
-        let (estado, motivo, resultado) = duvida_com_motivo(&p, duv).await;
-        assert_eq!(estado, fim, "{caso}: erros={:?}", rel.erros);
+        let (estado, motivo, resultado, item_id) = duvida_com_motivo(&p, duv).await;
+        let estado_esperado = if fim == "reencaminhada" {
+            "entregue"
+        } else {
+            fim
+        };
+        assert_eq!(estado, estado_esperado, "{caso}: erros={:?}", rel.erros);
         let recusas = trilha(&p, "duvida-nao-entregue", &duv.to_string()).await;
+        let reenc = trilha(&p, "duvida-reencaminhada", &duv.to_string()).await;
         let enviados = no.enviados();
         if fim == "descartada" {
             assert_eq!(motivo, "sessao_encerrada", "{caso}");
@@ -1271,6 +1288,7 @@ async fn p2_resposta_so_e_descartada_com_a_sessao_fechada_nunca_com_a_que_caiu()
             );
             assert_eq!(enviados.len(), antes, "{caso}: {enviados:?}");
             assert_eq!(recusas.len(), 1, "{caso}: {recusas:?}");
+            assert!(reenc.is_empty(), "{caso}: {reenc:?}");
             assert!(
                 recusas[0].starts_with(&format!("conversa {conv}: ")),
                 "{caso}: {recusas:?}"
@@ -1287,9 +1305,39 @@ async fn p2_resposta_so_e_descartada_com_a_sessao_fechada_nunca_com_a_que_caiu()
                 "{caso}: {:?}",
                 rel.erros
             );
+        } else if fim == "reencaminhada" {
+            assert_eq!(motivo, "", "{caso}: a resposta foi descartada");
+            assert!(recusas.is_empty(), "{caso}: {recusas:?}");
+            assert_eq!(reenc.len(), 1, "{caso}: {reenc:?}");
+            assert_eq!(enviados.len(), antes, "{caso}: nada devia ir à sessão fechada");
+            let novo_item = item_id.expect("reencaminhada deve apontar para o novo pedido");
+            assert!(
+                resultado.contains(&format!("#{novo_item}")),
+                "{caso}: {resultado}"
+            );
+            let texto_item: String =
+                sqlx::query_scalar("SELECT texto FROM itens WHERE id = ?1")
+                    .bind(novo_item)
+                    .fetch_one(p.pool())
+                    .await
+                    .unwrap();
+            assert!(
+                texto_item.contains("fechou antes de receber"),
+                "{caso}: {texto_item}"
+            );
+            assert!(
+                texto_item.contains("Sim, pode seguir"),
+                "{caso}: {texto_item}"
+            );
+            assert_eq!(
+                (rel.caixa_duvidas_entregues, rel.caixa_duvidas_guardadas),
+                (1, 0),
+                "{caso}"
+            );
         } else {
             assert_eq!(motivo, "", "{caso}: a resposta foi descartada");
             assert_eq!(recusas, Vec::<String>::new(), "{caso}");
+            assert!(reenc.is_empty(), "{caso}: {reenc:?}");
             assert_eq!(enviados.len(), antes + 1, "{caso}: {enviados:?}");
             assert!(
                 enviados[antes].contains("Sim, pode seguir"),
@@ -1326,9 +1374,9 @@ async fn p2_resposta_so_e_descartada_com_a_sessao_fechada_nunca_com_a_que_caiu()
             }
         }
 
-        // Nenhum dos três fins se repete: passada a reserva de 2 min, os passos seguintes não
-        // mandam nada ao nó, não mudam a dúvida e não anotam outra recusa.
-        let depois = if fim == "entregue" {
+        // Nenhum dos fins se repete: passada a reserva de 2 min, os passos seguintes não
+        // mandam nada à sessão antiga, não mudam a dúvida e não anotam outra recusa.
+        let depois = if estado_esperado == "entregue" {
             vec![3 * MIN]
         } else {
             vec![3 * MIN, 6 * MIN]
@@ -1340,7 +1388,7 @@ async fn p2_resposta_so_e_descartada_com_a_sessao_fechada_nunca_com_a_que_caiu()
                 "{caso} +{dt}: {:?}",
                 rel.erros
             );
-            if fim != "descartada" {
+            if fim != "descartada" && fim != "reencaminhada" {
                 assert_eq!(rel.retomada_disparadas, 0, "{caso} +{dt}");
             }
         }
@@ -1349,12 +1397,19 @@ async fn p2_resposta_so_e_descartada_com_a_sessao_fechada_nunca_com_a_que_caiu()
             enviados.len(),
             "{caso}: algo foi mandado de novo"
         );
-        assert_eq!(duvida_com_motivo(&p, duv).await.0, fim, "{caso}");
+        assert_eq!(duvida_com_motivo(&p, duv).await.0, estado_esperado, "{caso}");
         assert_eq!(
             trilha(&p, "duvida-nao-entregue", &duv.to_string())
                 .await
                 .len(),
             recusas.len(),
+            "{caso}"
+        );
+        assert_eq!(
+            trilha(&p, "duvida-reencaminhada", &duv.to_string())
+                .await
+                .len(),
+            reenc.len(),
             "{caso}"
         );
     }

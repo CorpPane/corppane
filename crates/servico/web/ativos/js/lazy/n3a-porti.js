@@ -37,7 +37,7 @@ import {
   coletarPermissoesDaDuvida,
   permissaoPendente,
 } from './n3a-duvida-permissoes.js';
-import { acoesFiscaisDaDuvida, executarAcaoFiscalDuvida } from './n3a-duvida-conversa.js';
+import { acoesFiscaisDaDuvida, executarAcaoFiscalDuvida, conflitoDuvidaJaEncerrada } from './n3a-duvida-conversa.js';
 import {
   resolverPlanoOpcaoDuvida,
   executarPlanoOpcaoDuvida,
@@ -154,16 +154,35 @@ async function marcarTodosEntregaveisConferidos(v, itens) {
   }
 }
 
+function marcarDuvidaEncerradaLocal(v, d, estadoAlvo = 'respondida') {
+  const id = d && d.id !== undefined && d.id !== null ? String(d.id) : '';
+  if (!id) return;
+  const duvN3a = v && v.n3a && v.n3a.dados && Array.isArray(v.n3a.dados.duvidas) ? v.n3a.dados.duvidas : [];
+  const duvN3aEst = estado.n3aPorTi && Array.isArray(estado.n3aPorTi.duvidas) ? estado.n3aPorTi.duvidas : [];
+  for (const x of [d, ...(Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : []), ...duvN3a, ...duvN3aEst]) {
+    if (x && String(x.id) === id) {
+      x.respondida = true;
+      x.estado = estadoAlvo;
+    }
+  }
+  rascunhosDuvida.delete(id);
+  if (v && v.duvEls) v.duvEls.delete(id);
+  if (v && v.n3a && v.n3a.cartoes) v.n3a.cartoes.delete(`d:${id}`);
+}
+
 function duvidasVisiveis(st) {
+  const agora = Date.now();
   const idsOrq = new Set(
     (Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : [])
-      .filter((d) => d && duvidaAberta(d) && !duvidasDescartadas.has(String(d.id)))
+      .filter((d) => d && d.id !== undefined && d.id !== null)
       .map((d) => String(d.id)),
   );
   return (st && st.dados && Array.isArray(st.dados.duvidas) ? st.dados.duvidas : [])
     .filter((d) => {
-      if (!d || d.respondida) return false;
+      if (!d || d.respondida || (d.estado && d.estado !== 'aberta')) return false;
       const id = String(d.id);
+      const eco = respostaDuvida.get(id);
+      if (eco && eco.ok && agora - eco.em < 6e4) return false;
       return !duvidasDescartadas.has(id) && !idsOrq.has(id);
     });
 }
@@ -1097,9 +1116,7 @@ export function ligar(v) {
               try {
                 if (acaoFiscal) {
                   const res = await executarAcaoFiscalDuvida(d, acaoFiscal);
-                  d.respondida = true;
-                  d.estado = 'entregue';
-                  rascunhosDuvida.delete(String(d.id));
+                  marcarDuvidaEncerradaLocal(v, d, 'entregue');
                   avisar((res && res.resumo) || 'Ação executada.');
                 } else if (planoSubida) {
                   const res = await executarPlanoOpcaoDuvida(d, planoSubida, opTexto, { preferirV1: false });
@@ -1110,31 +1127,21 @@ export function ligar(v) {
                     v.render();
                     return;
                   }
-                  d.respondida = true;
-                  d.estado = 'respondida';
-                  rascunhosDuvida.delete(String(d.id));
+                  marcarDuvidaEncerradaLocal(v, d, 'respondida');
                   avisar(`${res.sucessos.length} ação(ões) executada(s) e dúvida respondida.`);
                 } else {
                   const corpo = d.modo === 'fiscal-acao' ? { resposta: opTexto, jeito: 'pedido' } : { resposta: opTexto };
                   await chamar(`/api/orq/duvidas/${enc(d.id)}/responder`, { metodo: 'POST', corpo, chave: `orq-duv-${d.id}-${Date.now()}` });
-                  d.respondida = true;
-                  d.estado = 'respondida';
-                  rascunhosDuvida.delete(String(d.id));
+                  marcarDuvidaEncerradaLocal(v, d, 'respondida');
                   avisar('Dúvida respondida.');
                 }
                 emitir('orq-estado');
                 emitir('contador');
                 v.render();
               } catch (e) {
-                const jaEncerrada = e && e.status === 409 && (
-                  acaoFiscal
-                    ? /não está aberta para execução|já foi encerrada/i.test(String(e.message || ''))
-                    : !/botão próprio/i.test(String(e.message || ''))
-                );
+                const jaEncerrada = e && e.status === 409 && conflitoDuvidaJaEncerrada(e);
                 if (jaEncerrada) {
-                  d.respondida = true;
-                  d.estado = acaoFiscal ? 'entregue' : 'respondida';
-                  rascunhosDuvida.delete(String(d.id));
+                  marcarDuvidaEncerradaLocal(v, d, acaoFiscal ? 'entregue' : 'respondida');
                   avisar('Dúvida já respondida.');
                   emitir('orq-estado');
                   emitir('contador');
@@ -2412,31 +2419,16 @@ function cartaoDuvida(v, d) {
     try {
       const r = await int.executar(`/api/v1/por-ti/duvidas/${enc(d.id)}/responder`, { metodo: 'POST', corpo });
       if (r) {
-        d.respondida = true;
-        d.estado = 'respondida';
-        for (const x of (Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : [])) {
-          if (x && String(x.id) === rascunhoChave) { x.respondida = true; x.estado = 'respondida'; }
-        }
-        if (v.duvEls) v.duvEls.delete(rascunhoChave);
-        rascunhosDuvida.delete(rascunhoChave);
-        v.n3a.cartoes.delete(chave);
+        marcarDuvidaEncerradaLocal(v, d, 'respondida');
         avisar('Dúvida respondida.');
         emitir('orq-estado');
         emitir('contador');
         v.render();
       }
     } catch (e) {
-      // resumo divergente: a dúvida mudou depois que o cartão foi desenhado (a lista não muda sozinha);
-      // não foi respondida, então fica, com o recado do servidor para atualizar e conferir
-      if (e && e.status === 409 && !resumoDivergente(e)) {
-        d.respondida = true;
-        d.estado = 'respondida';
-        for (const x of (Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : [])) {
-          if (x && String(x.id) === rascunhoChave) { x.respondida = true; x.estado = 'respondida'; }
-        }
-        if (v.duvEls) v.duvEls.delete(rascunhoChave);
-        rascunhosDuvida.delete(rascunhoChave);
-        v.n3a.cartoes.delete(chave);
+      // resumo divergente ou conflito de pré-condição: não foi respondida, fica com o recado do servidor
+      if (e && e.status === 409 && !resumoDivergente(e) && conflitoDuvidaJaEncerrada(e)) {
+        marcarDuvidaEncerradaLocal(v, d, 'respondida');
         avisar('Dúvida já respondida.');
         emitir('orq-estado');
         emitir('contador');
@@ -2451,6 +2443,7 @@ function cartaoDuvida(v, d) {
     }
   };
   const ops = Array.isArray(d.opcoes) ? d.opcoes.filter((o) => o && (typeof o === 'string' || typeof o.id === 'string')).slice(0, 12) : [];
+  const acoesFiscais = acoesFiscaisDaDuvida(d);
   const slotDesfazer = h('div.n3a-desfazer-slot', { hidden: true });
   let desfazerAtivo = null;
   let opsEl = null;
@@ -2460,10 +2453,11 @@ function cartaoDuvida(v, d) {
     campo.disabled = tr;
     btResponder.disabled = tr;
   };
-  const escolherOpcao = (id, rotulo) => {
+  const escolherOpcao = (id, rotulo, idx) => {
     if (!souPessoa()) return mostrar(erro, 'Só uma pessoa responde dúvidas (S-24).');
     if (desfazerAtivo) return;
-    const planoSubida = resolverPlanoOpcaoDuvida(d, rotulo);
+    const acaoFiscal = acoesFiscais.find((a) => a.rotulo === rotulo) || acoesFiscais[idx] || null;
+    const planoSubida = !acaoFiscal ? resolverPlanoOpcaoDuvida(d, rotulo) : null;
     travarOpcoes(true);
     if (el && el.setAttribute) el.setAttribute('data-desfazer-ativo', '1');
     v.n3a.desfazeres ||= new Set();
@@ -2475,10 +2469,36 @@ function cartaoDuvida(v, d) {
         if (desfazerAtivo) v.n3a.desfazeres.delete(desfazerAtivo.cancelar);
         desfazerAtivo = null;
         if (el && el.removeAttribute) el.removeAttribute('data-desfazer-ativo');
+        if (acaoFiscal) {
+          try {
+            const res = await executarAcaoFiscalDuvida(d, acaoFiscal);
+            marcarDuvidaEncerradaLocal(v, d, 'entregue');
+            avisar((res && res.resumo) || 'Ação executada.');
+            emitir('orq-estado');
+            emitir('contador');
+            v.render();
+          } catch (e) {
+            if (e && e.status === 409 && conflitoDuvidaJaEncerrada(e)) {
+              marcarDuvidaEncerradaLocal(v, d, 'entregue');
+              avisar('Dúvida já respondida.');
+              emitir('orq-estado');
+              emitir('contador');
+              v.render();
+              return;
+            }
+            travarOpcoes(false);
+            if (!(e instanceof ErroApi && e.status === 401)) {
+              const msgErro = mensagemAmigavel(e);
+              mostrar(erro, msgErro);
+              avisar(msgErro, true);
+            }
+          }
+          return;
+        }
         if (planoSubida) {
           const res = await executarPlanoOpcaoDuvida(d, planoSubida, rotulo, { preferirV1: true });
           if (res.ok && res.duvidaRespondida) {
-            rascunhosDuvida.delete(rascunhoChave);
+            marcarDuvidaEncerradaLocal(v, d, 'respondida');
             avisar(`${res.sucessos.length} ação(ões) executada(s) e dúvida respondida.`);
             v.render();
           } else {
@@ -2502,16 +2522,17 @@ function cartaoDuvida(v, d) {
     });
     v.n3a.desfazeres.add(desfazerAtivo.cancelar);
   };
-  opsEl = souPessoa() && ops.length ? h('div.perm-opcoes', ops.map((o) => {
+  opsEl = souPessoa() && ops.length ? h('div.perm-opcoes', ops.map((o, idx) => {
     const id = typeof o === 'string' ? o : o.id;
     const rotulo = typeof o === 'string' ? o : txt(o.rotulo, o.id);
-    const planoSubida = resolverPlanoOpcaoDuvida(d, rotulo);
+    const acaoFiscal = acoesFiscais.find((a) => a.rotulo === rotulo) || acoesFiscais[idx] || null;
+    const planoSubida = !acaoFiscal ? resolverPlanoOpcaoDuvida(d, rotulo) : null;
     const b = botao('', {
       classe: planoSubida ? 'primario pequeno' : 'pequeno',
       'data-opcao': id,
       'data-executa-acao': planoSubida ? '1' : undefined,
       title: planoSubida ? `Executa agora (${planoSubida.itens.length} item(ns)) e responde a dúvida` : undefined,
-    }, () => escolherOpcao(id, rotulo));
+    }, () => escolherOpcao(id, rotulo, idx));
     revelarEm(b, rotulo);
     if (planoSubida) b.append(' ', h('span.n3a-op-exec-tag', '· executa agora'));
     return b;

@@ -5370,8 +5370,130 @@ impl ServicoRegras {
         Ok(())
     }
 
+    /// Reencaminha uma dúvida de conversa respondida pela pessoa (`resposta_via == "tela"`) quando
+    /// a sessão original fechou antes de receber a resposta: cria um pedido de continuação
+    /// direcionado ao mesmo funcionário/área e fecha a dúvida como `entregue` apontando para o novo
+    /// pedido. Retorna `Ok(None)` quando a conversa não está ativa, já foi concluída ou o
+    /// reencaminhamento não se aplica (o chamador então encerra via `duvida_entrega_recusada`).
+    pub async fn duvida_reencaminhar_sessao_encerrada(
+        &self,
+        p: &PessoaAgenda,
+        id: i64,
+        motivo: &str,
+        t: i64,
+    ) -> Result<Option<i64>, Recusa> {
+        let email = p.email.trim().to_ascii_lowercase();
+        let duv = self.uma_duvida(&email, id).await?;
+        if duv.estado != "respondida" || duv.conversa_id <= 0 || duv.resposta_via != "tela" {
+            return Ok(None);
+        }
+        let Some(conv) = self.uma_conversa(&email, duv.conversa_id).await? else {
+            return Ok(None);
+        };
+        if conv.estado != "ativa" || conv.situacao == "concluida" {
+            return Ok(None);
+        }
+        let cas = sqlx::query(
+            "UPDATE duvidas SET estado = 'entregue', entregue_em = ?, mandando_em = NULL \
+             WHERE id = ? AND email = ? AND estado = 'respondida'",
+        )
+        .bind(t)
+        .bind(id)
+        .bind(&email)
+        .execute(&self.nucleo)
+        .await
+        .map_err(|e| {
+            Recusa::erro_interno(format!("Falha ao reservar reencaminhamento de dúvida: {e}"))
+        })?;
+        if cas.rows_affected() != 1 {
+            return Ok(None);
+        }
+
+        let tit = corta(conv.titulo.trim(), 120);
+        let perg = corta(duv.pergunta.trim(), 1_500);
+        let texto = format!(
+            "Resposta minha à dúvida #{id} (a conversa anterior #{} \"{tit}\" fechou antes de receber):\n\n{}\n\nA pergunta que a conversa me fez: «{perg}»\n\n{}\n[orquestrador · dúvida #{id}]",
+            duv.conversa_id,
+            duv.resposta,
+            leia_o_nucleo_embutido()
+        );
+        let area_raw = if !duv.area_trabalho.trim().is_empty() {
+            duv.area_trabalho.as_str()
+        } else {
+            conv.area_trabalho.as_str()
+        };
+        let area_duv = self.area_efetiva(area_raw).to_owned();
+
+        let res_criar = self
+            .criar_item(
+                p,
+                &EntradaCriarItem {
+                    texto,
+                    area: Some(area_duv),
+                    funcionario_id: conv.funcionario_id,
+                    startup_id: conv.startup_id,
+                    autoridade: Some("pessoa".to_owned()),
+                    ..Default::default()
+                },
+                true,
+                t,
+            )
+            .await;
+
+        match res_criar {
+            Ok(criado) => {
+                let res_txt = format!(
+                    "Sessão anterior encerrada; resposta reencaminhada no pedido #{}.",
+                    criado.id
+                );
+                sqlx::query(
+                    "UPDATE duvidas SET item_id = ?, resultado = ? WHERE id = ? AND email = ?",
+                )
+                .bind(criado.id)
+                .bind(&res_txt)
+                .bind(id)
+                .bind(&email)
+                .execute(&self.nucleo)
+                .await
+                .map_err(|e| {
+                    Recusa::erro_interno(format!(
+                        "Falha ao vincular item_id no reencaminhamento de dúvida: {e}"
+                    ))
+                })?;
+                self.anotar(
+                    &email,
+                    &p.via,
+                    "duvida-reencaminhada",
+                    &id.to_string(),
+                    &format!(
+                        "conversa {} -> pedido {}: {}",
+                        duv.conversa_id,
+                        criado.id,
+                        corta(motivo.trim(), 180)
+                    ),
+                    t,
+                )
+                .await?;
+                Ok(Some(criado.id))
+            }
+            Err(_) => {
+                let _ = sqlx::query(
+                    "UPDATE duvidas SET estado = 'respondida', entregue_em = NULL \
+                     WHERE id = ? AND email = ? AND estado = 'entregue' AND entregue_em = ?",
+                )
+                .bind(id)
+                .bind(&email)
+                .bind(t)
+                .execute(&self.nucleo)
+                .await;
+                Ok(None)
+            }
+        }
+    }
+
     /// Encerra a fila de entrega de uma dúvida respondida cuja sessão alvo morreu em definitivo
-    /// (`fechada`, `erro` ou sumida), evitando reenvio infinito a cada 2 min no `nucleo_passo`.
+    /// (`fechada`, `erro` ou sumida) ou venceu o prazo de 24 h, evitando reenvio infinito e
+    /// avisando a pessoa no sino central para que a resposta não suma em silêncio.
     pub async fn duvida_entrega_recusada(
         &self,
         p: &PessoaAgenda,
@@ -5409,7 +5531,64 @@ impl ServicoRegras {
             &format!("conversa {}: {detalhe}", duv.conversa_id),
             t,
         )
+        .await?;
+        let perg_curta = corta(
+            &duv.pergunta
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            120,
+        );
+        self.sino
+            .avisar(AvisoSino {
+                email,
+                texto: format!("Resposta à dúvida #{id} não chegou"),
+                detalhe: format!(
+                    "{detalhe} (conversa #{}: «{perg_curta}»)",
+                    duv.conversa_id
+                ),
+                grave: true,
+                caminho: "/#duvidas".to_owned(),
+                chave: format!("duvida-{id}-nao-entregue-{t}"),
+            })
+            .await;
+        Ok(())
+    }
+
+    /// Encerra dúvidas de conversa que ficaram presas em `respondida` além de `RECENTE_DUVIDA_MS`
+    /// (24 h) sem conseguir entrega, evitando ficarem órfãs para sempre e avisando a pessoa.
+    pub async fn encerrar_duvidas_respondidas_vencidas(
+        &self,
+        p: &PessoaAgenda,
+        t: i64,
+    ) -> Result<Vec<i64>, Recusa> {
+        let email = p.email.trim().to_ascii_lowercase();
+        let rows = sqlx::query(
+            "SELECT id FROM duvidas \
+             WHERE email = ? AND estado = 'respondida' AND conversa_id != 0 \
+               AND respondida_em IS NOT NULL AND respondida_em < ? \
+             ORDER BY id ASC LIMIT 20",
+        )
+        .bind(&email)
+        .bind(t - RECENTE_DUVIDA_MS)
+        .fetch_all(&self.nucleo)
         .await
+        .map_err(|e| {
+            Recusa::erro_interno(format!("Falha ao listar dúvidas respondidas vencidas: {e}"))
+        })?;
+        let mut encerradas = Vec::with_capacity(rows.len());
+        for r in rows {
+            let id: i64 = col_req(&r, "id")?;
+            self.duvida_entrega_recusada(
+                p,
+                id,
+                "Prazo de entrega (24 h) vencido sem sessão disponível.",
+                t,
+            )
+            .await?;
+            encerradas.push(id);
+        }
+        Ok(encerradas)
     }
 
     /// **R18:** Descarta dúvida (bloqueia `409` para `modo='executar'` já `respondida` quando

@@ -316,3 +316,180 @@ async fn duvida_entrega_recusada_encerra_respondida_em_sessao_morta() {
         .await
         .expect("idempotente");
 }
+
+#[tokio::test]
+async fn duvida_reencaminhar_sessao_encerrada_cria_item_de_continuacao() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bancos = abrir_conjunto_bancos(tmp.path())
+        .await
+        .expect("abrir conjunto bancos");
+    let nucleo = bancos.nucleo.pool.clone();
+    let svc = ServicoRegras::novo(
+        nucleo.clone(),
+        bancos.eventos.pool.clone(),
+        ConfigRegras {
+            area_casa: "trabalho".to_owned(),
+            areas: vec![AreaDefinicao {
+                id: "trabalho".to_owned(),
+                nome: "Trabalho".to_owned(),
+                caminho: "/tmp/trabalho".to_owned(),
+                membros: vec!["ana".to_owned()],
+            }],
+            pasta_agente: PathBuf::from("/tmp/orq-regras-duvida-reenc"),
+            opcoes_conta_json: None,
+        },
+        None,
+    );
+    let servidor = PessoaAgenda {
+        email: "ana@exemplo.com".to_owned(),
+        nome: "Ana".to_owned(),
+        usuario: "ana".to_owned(),
+        via: "servidor".to_owned(),
+        eh_ponte: false,
+    };
+    let pes = svc
+        .tocar_pessoa(&servidor, BASE_T)
+        .await
+        .expect("tocar_pessoa");
+    let cid: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, titulo, area_trabalho, estado, situacao, aberta, criado_em, atualizado_em) \
+         VALUES (?1, '@hp-lojas · Limpeza', 'trabalho', 'ativa', 'esperando', 1, ?2, ?2) RETURNING id",
+    )
+    .bind(&pes.email)
+    .bind(BASE_T)
+    .fetch_one(&nucleo)
+    .await
+    .expect("conversa");
+    let duv_id: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, estado, resposta, resposta_via, criado_em, respondida_em, mandando_em) \
+         VALUES (?1, ?2, 'Limpar as 6 junto?', '[]', 'respondida', 'Limpar as 6 junto com o grupo 3', 'tela', ?3, ?4, ?4) RETURNING id",
+    )
+    .bind(&pes.email)
+    .bind(cid)
+    .bind(BASE_T)
+    .bind(BASE_T + 1_000)
+    .fetch_one(&nucleo)
+    .await
+    .expect("duvida respondida");
+
+    let novo_item = svc
+        .duvida_reencaminhar_sessao_encerrada(
+            &servidor,
+            duv_id,
+            "A sessão da conversa está fechada ou em erro.",
+            BASE_T + 5_000,
+        )
+        .await
+        .expect("reencaminhar")
+        .expect("deve criar pedido de continuação");
+
+    let (estado, item_id, mandando_em, resultado): (String, Option<i64>, Option<i64>, String) =
+        sqlx::query_as(
+            "SELECT estado, item_id, mandando_em, resultado FROM duvidas WHERE id = ?1",
+        )
+        .bind(duv_id)
+        .fetch_one(&nucleo)
+        .await
+        .expect("ler duvida");
+    assert_eq!(estado, "entregue");
+    assert_eq!(item_id, Some(novo_item));
+    assert_eq!(mandando_em, None);
+    assert!(resultado.contains(&format!("#{novo_item}")));
+
+    let (texto_item, autoridade): (String, String) =
+        sqlx::query_as("SELECT texto, autoridade FROM itens WHERE id = ?1")
+            .bind(novo_item)
+            .fetch_one(&nucleo)
+            .await
+            .expect("ler item");
+    assert_eq!(autoridade, "pessoa");
+    assert!(texto_item.contains("Limpar as 6 junto com o grupo 3"));
+    assert!(texto_item.contains(&format!("[orquestrador · dúvida #{duv_id}]")));
+}
+
+#[tokio::test]
+async fn encerrar_duvidas_respondidas_vencidas_fecha_somente_acima_de_24h() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bancos = abrir_conjunto_bancos(tmp.path())
+        .await
+        .expect("abrir conjunto bancos");
+    let nucleo = bancos.nucleo.pool.clone();
+    let svc = ServicoRegras::novo(
+        nucleo.clone(),
+        bancos.eventos.pool.clone(),
+        ConfigRegras {
+            area_casa: "trabalho".to_owned(),
+            areas: vec![AreaDefinicao {
+                id: "trabalho".to_owned(),
+                nome: "Trabalho".to_owned(),
+                caminho: "/tmp/trabalho".to_owned(),
+                membros: vec!["ana".to_owned()],
+            }],
+            pasta_agente: PathBuf::from("/tmp/orq-regras-duvida-vencida"),
+            opcoes_conta_json: None,
+        },
+        None,
+    );
+    let servidor = PessoaAgenda {
+        email: "ana@exemplo.com".to_owned(),
+        nome: "Ana".to_owned(),
+        usuario: "ana".to_owned(),
+        via: "servidor".to_owned(),
+        eh_ponte: false,
+    };
+    let pes = svc
+        .tocar_pessoa(&servidor, BASE_T)
+        .await
+        .expect("tocar_pessoa");
+    let cid: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, titulo, area_trabalho, estado, situacao, aberta, criado_em, atualizado_em) \
+         VALUES (?1, 'Antiga', 'trabalho', 'ativa', 'trabalhando', 1, ?2, ?2) RETURNING id",
+    )
+    .bind(&pes.email)
+    .bind(BASE_T)
+    .fetch_one(&nucleo)
+    .await
+    .expect("conversa");
+    let agora = BASE_T + 30 * 3_600_000;
+    let duv_velha: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, estado, resposta, criado_em, respondida_em, mandando_em) \
+         VALUES (?1, ?2, 'Velha?', '[]', 'respondida', 'Sim', ?3, ?4, ?4) RETURNING id",
+    )
+    .bind(&pes.email)
+    .bind(cid)
+    .bind(BASE_T)
+    .bind(BASE_T + 1_000)
+    .fetch_one(&nucleo)
+    .await
+    .expect("duvida velha");
+    let duv_nova: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, estado, resposta, criado_em, respondida_em) \
+         VALUES (?1, ?2, 'Nova?', '[]', 'respondida', 'Sim', ?3, ?4) RETURNING id",
+    )
+    .bind(&pes.email)
+    .bind(cid)
+    .bind(agora - 60_000)
+    .bind(agora - 30_000)
+    .fetch_one(&nucleo)
+    .await
+    .expect("duvida nova");
+
+    let fechadas = svc
+        .encerrar_duvidas_respondidas_vencidas(&servidor, agora)
+        .await
+        .expect("encerrar vencidas");
+    assert_eq!(fechadas, vec![duv_velha]);
+
+    let st_velha: String = sqlx::query_scalar("SELECT estado FROM duvidas WHERE id = ?1")
+        .bind(duv_velha)
+        .fetch_one(&nucleo)
+        .await
+        .expect("estado velha");
+    let st_nova: String = sqlx::query_scalar("SELECT estado FROM duvidas WHERE id = ?1")
+        .bind(duv_nova)
+        .fetch_one(&nucleo)
+        .await
+        .expect("estado nova");
+    assert_eq!(st_velha, "descartada");
+    assert_eq!(st_nova, "respondida");
+}

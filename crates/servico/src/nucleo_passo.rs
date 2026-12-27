@@ -3092,6 +3092,16 @@ async fn drenar_caixa_decididos(nucleo: &NucleoDominio, agora: i64, rel: &mut Re
 
         // : as respostas de dúvida vão antes dos pedidos (são curtas e destravam a conversa).
         entregar_duvidas_respondidas(&regras, entregador, &pessoa, &fp.duvidas, agora, rel).await;
+        if let Ok(vencidas) = regras
+            .encerrar_duvidas_respondidas_vencidas(&pessoa, agora)
+            .await
+            && !vencidas.is_empty()
+        {
+            rel.erros.push(format!(
+                "caixa dúvidas vencidas (>24 h) encerradas com aviso: {:?}",
+                vencidas
+            ));
+        }
 
         let mut coletados_pessoa = 0usize;
         for item_id in fp.itens {
@@ -4893,6 +4903,28 @@ async fn entregar_duvidas_respondidas(
             }
             ResultadoDespachoCaixa::SessaoSumida(m)
             | ResultadoDespachoCaixa::Permanente(m) => {
+                if pedido.como_pessoa {
+                    match regras
+                        .duvida_reencaminhar_sessao_encerrada(pessoa, duvida_id, &m, agora)
+                        .await
+                    {
+                        Ok(Some(novo_item)) => {
+                            rel.caixa_duvidas_entregues += 1;
+                            rel.erros.push(format!(
+                                "caixa dúvida {duvida_id} reencaminhada ao pedido #{novo_item} (sessão {} encerrada: {m})",
+                                pedido.sessao
+                            ));
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            rel.erros.push(format!(
+                                "caixa dúvida {duvida_id} falha ao reencaminhar após sessão {}: {}",
+                                pedido.sessao, e.mensagem
+                            ));
+                        }
+                    }
+                }
                 if let Err(e) = regras
                     .duvida_entrega_recusada(pessoa, duvida_id, &m, agora)
                     .await
