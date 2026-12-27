@@ -850,22 +850,23 @@ async fn computador_fora_avisa_uma_vez_por_queda_e_sai_do_sino_quando_volta() {
     por_no_banco(&amb, amb.no1_id, agora - min, agora - min).await;
     por_no_banco(&amb, amb.no2_id, agora + 20 * dia, agora - 20 * min).await;
 
-    // Dona sem conta no sino: nada a avisar, e não é erro que se repete no log a cada passo.
+    // Dona com o convite ainda pendente: o sino não recebe, e isso não é erro que se repete no log
+    // a cada passo.
     assert_eq!(
         avisar_computadores_fora(&amb.nucleo, agora).await.unwrap(),
         0
     );
     let agora_s = agora / 1_000;
-    sqlx::query(
-        "INSERT INTO auth_contas \
-         (pessoa, email, nome, papel, escopo_acesso, origem_auth, estado, criado_em, atualizado_em) \
-         VALUES (?1, ?1, 'Ana', 'usuario', 'completo', 'oidc', 'ativa', ?2, ?2)",
+    let ativada = sqlx::query(
+        "UPDATE auth_contas SET estado = 'ativa', origem_auth = 'oidc', atualizado_em = ?2 \
+          WHERE pessoa = ?1 AND estado = 'convite_pendente'",
     )
     .bind(EMAIL)
     .bind(agora_s)
     .execute(amb.nucleo.pool_nucleo())
     .await
     .unwrap();
+    assert_eq!(ativada.rows_affected(), 1);
 
     // Só o vencido avisa: o outro está desligado sem nada na fila.
     assert_eq!(
