@@ -101,6 +101,9 @@ impl Mascara {
             f(r"\bAKID[A-Za-z0-9]{28,36}\b", MARCA_FORMA),
             f(r"\bAIza[0-9A-Za-z_\-]{35}", MARCA_FORMA),
             f(r"\bcfut_[A-Za-z0-9]{30,}", MARCA_FORMA),
+            // Credencial de ferramentas do próprio CorpPane: pela forma também, para a que sair da
+            // lista antes de vencer no servidor (relógio do nó adiantado).
+            f(r"\bmcf_[A-Za-z0-9_\-]{20,}", MARCA_FORMA),
             // Colaboração, pagamentos, e-mail, IA e bots.
             f(r"\bxox[abprso]-[A-Za-z0-9\-]{10,}", MARCA_FORMA),
             f(r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}", MARCA_FORMA),
@@ -423,7 +426,7 @@ mod testes {
                 .unwrap(),
             "chave [mascarado:forma_de_segredo]"
         );
-        // Formatos novos: npm, hf, Stripe, whsec, ASIA, LTAI, AKID, Telegram, SendGrid.
+        // Formatos novos: npm, hf, Stripe, whsec, ASIA, LTAI, AKID, Telegram, SendGrid, CorpPane.
         for caso in [
             format!("npm_{}", "a1B2".repeat(9)),
             format!("hf_{}", "c3D4".repeat(8)),
@@ -435,6 +438,7 @@ mod testes {
             format!("AKID{}", "1a2B".repeat(8)),
             format!("123456789:AAH{}", "x".repeat(32)),
             format!("SG.{}.{}", "a1".repeat(9), "b2".repeat(9)),
+            format!("mcf_{}", "a1_-".repeat(10)),
         ] {
             let saida = m.texto(&format!("antes {caso} depois")).expect(&caso);
             assert_eq!(saida, "antes [mascarado:forma_de_segredo] depois", "{caso}");
