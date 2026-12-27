@@ -88,4 +88,27 @@ describe('Paginação de VistaConversas (/conversas)', () => {
     raiz.remove();
     estMod.limparEstado();
   });
+
+  test('arquivos e imagens em dúvidas resolvem para área de trabalho mesmo quando d.area é slug de time (ex. nerd-ofertas/ads-meta)', async () => {
+    estMod.limparEstado();
+    estMod.estado.areas = [{ id: 'trabalho', nome: 'Trabalho', caminho: '/srv/ratoeira/areas/trabalho' }];
+    estMod.estado.areaAtiva = 'trabalho';
+    const porti = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-porti.js', import.meta.url));
+    const el = domMod.h('div');
+    porti.renderizarTextoDuvida(
+      el,
+      'As 4 artes: conteudo/anuncios/capacete-asx-20261227/folha.jpg\n\nTexto: operacao/hp-cobasi-aviso-20261227/aviso.md.',
+      { areaAtiva: 'nerd-ofertas/ads-meta' },
+    );
+    const chips = [...el.querySelectorAll('.n3a-arq-chip')];
+    assert.equal(chips.length, 2);
+    assert.equal(chips[0].getAttribute('data-area'), 'trabalho');
+    assert.equal(chips[0].getAttribute('data-caminho'), 'conteudo/anuncios/capacete-asx-20261227/folha.jpg');
+    assert.equal(chips[1].getAttribute('data-area'), 'trabalho');
+    assert.equal(chips[1].getAttribute('data-caminho'), 'operacao/hp-cobasi-aviso-20261227/aviso.md');
+    const img = el.querySelector('.n3a-img-arq');
+    assert.ok(img, 'prévia de imagem deve ser renderizada com URL da área trabalho');
+    assert.match(img.getAttribute('src'), /\/api\/v1\/areas\/trabalho\/arquivos\/conteudo/);
+    estMod.limparEstado();
+  });
 });
