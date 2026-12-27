@@ -134,12 +134,125 @@
   display: none;
 }
 
+.n4t-voz-nos-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.n4t-voz-no-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-2);
+  background: var(--campo);
+  min-width: 0;
+}
+
+.n4t-voz-no-card[data-conectado="false"] {
+  opacity: 0.72;
+}
+
+.n4t-voz-no-cab {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.n4t-voz-no-id {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.n4t-voz-no-acoes {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.n4t-voz-no-pilulas {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.n4t-voz-pilula {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--linha);
+  background: var(--painel);
+  color: var(--texto-2);
+  font-size: var(--t-apoio);
+  font-weight: 600;
+}
+
+.n4t-voz-pilula[data-tom="ok"] {
+  border-color: var(--ok-linha);
+  background: var(--ok-suave);
+  color: var(--ok-texto);
+}
+
+.n4t-voz-pilula[data-tom="aviso"] {
+  border-color: var(--vez-linha);
+  background: var(--vez-suave);
+  color: var(--vez-texto);
+}
+
+.n4t-voz-gpu {
+  margin: 0;
+  font-size: var(--t-apoio);
+  color: var(--marca-texto);
+  overflow-wrap: anywhere;
+}
+
+.n4t-voz-guia {
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-1);
+  background: var(--painel);
+  padding: 10px 12px;
+  display: grid;
+  gap: 8px;
+}
+
+.n4t-voz-guia > summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: var(--t-apoio);
+}
+
+.n4t-voz-cmd {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--raio-1);
+  border: 1px solid var(--linha);
+  background: var(--campo);
+  font-family: var(--mono);
+  font-size: var(--t-apoio);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 720px), (pointer: coarse) {
-  .n4t-voz-campos {
+  .n4t-voz-campos,
+  .n4t-voz-nos-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .n4t-voz-card-acoes .botao {
+  .n4t-voz-card-acoes .botao,
+  .n4t-voz-no-acoes .botao {
     min-height: 44px;
     min-width: 44px;
   }

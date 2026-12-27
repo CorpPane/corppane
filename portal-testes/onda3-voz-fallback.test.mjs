@@ -696,3 +696,109 @@ describe('6. N-F02, N-F03 e N-F04: config de voz, pausa AudioContext, auto_ler_r
     }
   });
 });
+
+describe('7. Nós do CorpPane (máquina / GPU local) para ouvir áudios (STT) e narrar (TTS)', () => {
+  test('exibe seção de nós conectados com GPU/CPU, aplica atalhos 1º Principal e envia no_id sem chave', () => {
+    const dados = {
+      etag: 'v30',
+      stt: {
+        metodos: [
+          { id: 's1', ativo: true, provedor: 'assemblyai', modelo: 'best', chave_configurada: true, chave_sufixo: '…5615' },
+        ],
+      },
+      tts: {
+        metodos: [
+          { id: 't1', ativo: true, provedor: 'elevenlabs', modelo: 'eleven_flash_v2_5', voz: 'Rachel', velocidade: 1, chave_configurada: true, chave_sufixo: '…9988' },
+          { id: 't2', ativo: true, provedor: 'navegador', velocidade: 1 },
+        ],
+      },
+      nos_disponiveis: [
+        {
+          no_id: 'no-nb4070',
+          nome: 'nb-4070',
+          maquina: 'nb-4070',
+          conectado: true,
+          sistema: 'linux',
+          cpus: 6,
+          ram_total_gb: 33.1,
+          ram_livre_gb: 31.3,
+          gpu: 'NVIDIA GeForce RTX 4070 Laptop GPU',
+          suporta_voz: true,
+          voz_stt_pronto: true,
+          voz_tts_pronto: true,
+          motor_stt: 'speaches',
+          motor_tts: 'speaches',
+        },
+        {
+          no_id: 'no-pcwin',
+          nome: 'pc-principal-win',
+          maquina: 'pc-principal-win',
+          conectado: false,
+          cpus: 32,
+          ram_total_gb: 16.8,
+          suporta_voz: false,
+          voz_stt_pronto: false,
+          voz_tts_pronto: false,
+        },
+      ],
+    };
+
+    const { painel, raiz } = montarPainelTeste(dados);
+
+    // Seção de nós visível com GPU e status de STT/TTS
+    const secNos = raiz.querySelector('[data-voz-nos="1"]');
+    assert.ok(secNos, 'seção de processamento nos nós do CorpPane presente');
+    assert.match(secNos.textContent, /nb-4070/);
+    assert.match(secNos.textContent, /RTX 4070/);
+    assert.match(secNos.textContent, /Ouvir \(STT\): Pronto \(speaches\)/);
+    assert.match(secNos.textContent, /Narrar \(TTS\): Pronto \(speaches\)/);
+    assert.match(secNos.textContent, /pc-principal-win/);
+
+    // Atalho "Usar para ouvir" coloca nb-4070 como 1º Principal mantendo AssemblyAI como 2º Fallback
+    const cardNb = raiz.querySelector('[data-voz-no-card="no-nb4070"]');
+    assert.ok(cardNb, 'card do nó nb-4070 presente');
+    const btSttNo = cardNb.querySelector('button[data-acao="no-usar-stt"]');
+    assert.ok(btSttNo);
+    btSttNo.dispatch('click');
+    assert.equal(painel.rascunho.stt.metodos.length, 2);
+    assert.equal(painel.rascunho.stt.metodos[0].provedor, 'no_corppane');
+    assert.equal(painel.rascunho.stt.metodos[0].no_id, 'no-nb4070');
+    assert.equal(painel.rascunho.stt.metodos[1].provedor, 'assemblyai');
+
+    // Card no_corppane mostra seletor de máquina/nó e NÃO exige campo de chave de API
+    const cardStt0 = raiz.querySelectorAll('[data-voz-tipo="stt"]')[0];
+    assert.ok(cardStt0.querySelector('select[data-stt-no="0"]'));
+    assert.equal(cardStt0.querySelector('input[type="password"]'), null);
+
+    // Atalho "Usar para narrar" coloca nb-4070 como 1º Principal mantendo ElevenLabs + Navegador como fallbacks
+    const cardNb2 = raiz.querySelector('[data-voz-no-card="no-nb4070"]');
+    const btTtsNo = cardNb2.querySelector('button[data-acao="no-usar-tts"]');
+    assert.ok(btTtsNo);
+    btTtsNo.dispatch('click');
+    assert.equal(painel.rascunho.tts.metodos.length, 3);
+    assert.equal(painel.rascunho.tts.metodos[0].provedor, 'no_corppane');
+    assert.equal(painel.rascunho.tts.metodos[0].no_id, 'no-nb4070');
+    assert.equal(painel.rascunho.tts.metodos[1].provedor, 'elevenlabs');
+    assert.equal(painel.rascunho.tts.metodos[2].provedor, 'navegador');
+
+    const cardTts0 = raiz.querySelectorAll('[data-voz-tipo="tts"]')[0];
+    assert.ok(cardTts0.querySelector('select[data-tts-no="0"]'));
+    assert.equal(cardTts0.querySelector('input[type="password"]'), null);
+
+    // Payload de PUT envia no_id, modo='api' (para passar pelo servidor até o nó) e zero nova_chave
+    const corpo = vozMod.montarCorpoSalvarVoz(painel.rascunho, { etag: 'v30' });
+    assert.equal(corpo.stt.modo, 'api');
+    assert.equal(corpo.stt.provedor, 'no_corppane');
+    assert.equal(corpo.stt.no_id, 'no-nb4070');
+    assert.equal(corpo.stt.metodos[0].no_id, 'no-nb4070');
+    assert.equal(corpo.stt.metodos[0].nova_chave, undefined);
+
+    assert.equal(corpo.tts.modo, 'api');
+    assert.equal(corpo.tts.provedor, 'no_corppane');
+    assert.equal(corpo.tts.no_id, 'no-nb4070');
+    assert.equal(corpo.tts.metodos[0].no_id, 'no-nb4070');
+    assert.equal(corpo.tts.metodos[0].nova_chave, undefined);
+
+    raiz.remove();
+  });
+});

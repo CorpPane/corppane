@@ -29,6 +29,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use motor_contrato::contrato as ct;
 use nucleo_arquivos_eventos::c5::{DecisaoTaxaLru, LimitadorTaxaLru};
 use nucleo_fundacao::EscopoCofre;
 use nucleo_fundacao::ssrf::{OpcoesPostHttp, ResolvedorSistema, requisitar_http_seguro_com};
@@ -37,13 +38,15 @@ use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::api::ErroApi;
+use crate::api::{ErroApi, pode_usar_no};
 use crate::autenticacao::Ator;
-use crate::banco::CONTAS;
+use crate::banco::{CONTAS, NOS};
 use crate::c5_ditado::{
     AudioRecebido, SEGUNDOS_VAGA_OCUPADA, com_retry_after, conferir_taxa, hash_pedido,
     ler_pedido_audio, vaga_de_leitura, validar_audio,
 };
+use crate::canal::No;
+use crate::comandos::{self, Resultado};
 use crate::config_sistema::{gravar_empresa_config_tx, ler_empresa_config, ler_empresa_config_tx};
 use crate::i2_comum::{
     agora_ms, exigir_acao, exigir_admin_pessoa, exigir_ator, exigir_humano, json_corpo,
@@ -66,14 +69,17 @@ const MAX_METODOS_VOZ: usize = 12;
 const TETO_CORPO_FALAR: usize = 32 * 1024;
 const TETO_TEXTO_FALAR: usize = 4000;
 const TETO_RESPOSTA_API_BYTES: usize = 16 * 1024 * 1024;
+const MAX_AUDIO_NO_BYTES: usize = 10 * 1024 * 1024;
 const TIMEOUT_REDE_MS: u64 = 45_000;
+const PRAZO_VOZ_NO: Duration = Duration::from_secs(45);
 
 const CABECALHO_VOZ_PROVEDOR: HeaderName = HeaderName::from_static("x-voz-provedor");
 const CABECALHO_VOZ_FALLBACK: HeaderName = HeaderName::from_static("x-voz-fallback");
 
 const STT_MODOS: [&str; 3] = ["local", "api", "auto"];
-const STT_PROVEDORES: [&str; 7] = [
+const STT_PROVEDORES: [&str; 8] = [
     "local",
+    "no_corppane",
     "assemblyai",
     "elevenlabs",
     "openai",
@@ -82,7 +88,7 @@ const STT_PROVEDORES: [&str; 7] = [
     "gemini",
 ];
 const TTS_MODOS: [&str; 3] = ["navegador", "api", "desligado"];
-const TTS_PROVEDORES: [&str; 4] = ["navegador", "elevenlabs", "openai", "gemini"];
+const TTS_PROVEDORES: [&str; 5] = ["navegador", "no_corppane", "elevenlabs", "openai", "gemini"];
 
 const HOSTS_VOZ_PERMITIDOS: [&str; 6] = [
     "api.assemblyai.com",
@@ -225,6 +231,8 @@ struct MetodoSttEstado {
     provedor: String,
     #[serde(default)]
     modelo: String,
+    #[serde(default)]
+    no_id: String,
     #[serde(default = "padrao_true")]
     ativo: bool,
     #[serde(default)]
@@ -243,6 +251,8 @@ struct MetodoTtsEstado {
     modelo: String,
     #[serde(default)]
     voz: String,
+    #[serde(default)]
+    no_id: String,
     #[serde(default = "vel_padrao")]
     velocidade: f64,
     #[serde(default = "padrao_true")]
@@ -264,6 +274,8 @@ struct VozEstado {
     #[serde(default)]
     stt_modelo: String,
     #[serde(default)]
+    stt_no_id: String,
+    #[serde(default)]
     stt_chave_enc: String,
     #[serde(default)]
     stt_chave_sufixo: String,
@@ -277,6 +289,8 @@ struct VozEstado {
     tts_modelo: String,
     #[serde(default)]
     tts_voz: String,
+    #[serde(default)]
+    tts_no_id: String,
     #[serde(default = "vel_padrao")]
     tts_velocidade: f64,
     #[serde(default)]
@@ -307,6 +321,7 @@ impl Default for VozEstado {
             stt_modo: stt_modo_padrao(),
             stt_provedor: stt_provedor_padrao(),
             stt_modelo: String::new(),
+            stt_no_id: String::new(),
             stt_chave_enc: String::new(),
             stt_chave_sufixo: String::new(),
             stt_metodos: Vec::new(),
@@ -314,6 +329,7 @@ impl Default for VozEstado {
             tts_provedor: tts_provedor_padrao(),
             tts_modelo: String::new(),
             tts_voz: String::new(),
+            tts_no_id: String::new(),
             tts_velocidade: vel_padrao(),
             tts_chave_enc: String::new(),
             tts_chave_sufixo: String::new(),
@@ -421,11 +437,14 @@ fn sufixo_chave(chave: &str) -> String {
 
 fn tem_stt_api_configurado(est: &VozEstado) -> bool {
     if !est.stt_metodos.is_empty() {
-        est.stt_metodos
-            .iter()
-            .any(|m| m.ativo && m.provedor != "local" && !m.chave_enc.is_empty())
+        est.stt_metodos.iter().any(|m| {
+            m.ativo
+                && (m.provedor == "no_corppane"
+                    || (m.provedor != "local" && !m.chave_enc.is_empty()))
+        })
     } else {
-        !est.stt_chave_enc.is_empty() && est.stt_provedor != "local"
+        est.stt_provedor == "no_corppane"
+            || (!est.stt_chave_enc.is_empty() && est.stt_provedor != "local")
     }
 }
 
@@ -489,6 +508,7 @@ pub async fn stt_api_preferido(srv: &Srv) -> bool {
 fn catalogo_provedores_stt() -> Value {
     json!([
         { "id": "local", "nome": "Modelo local no servidor", "precisa_chave": false, "modelo_padrao": "local" },
+        { "id": "no_corppane", "nome": "Nó do CorpPane (máquina / GPU local)", "precisa_chave": false, "usa_no": true, "modelo_padrao": "Systran/faster-whisper-large-v3" },
         { "id": "assemblyai", "nome": "AssemblyAI", "precisa_chave": true, "modelo_padrao": "best", "url_convite": "https://assemblyai.cello.so/b73f5cpgioa" },
         { "id": "elevenlabs", "nome": "ElevenLabs (Scribe)", "precisa_chave": true, "modelo_padrao": "scribe_v1" },
         { "id": "openai", "nome": "OpenAI (Whisper / GPT-4o)", "precisa_chave": true, "modelo_padrao": "whisper-1" },
@@ -501,6 +521,7 @@ fn catalogo_provedores_stt() -> Value {
 fn catalogo_provedores_tts() -> Value {
     json!([
         { "id": "navegador", "nome": "Voz do navegador", "precisa_chave": false, "modelo_padrao": "", "voz_padrao": "" },
+        { "id": "no_corppane", "nome": "Nó do CorpPane (máquina / GPU local)", "precisa_chave": false, "usa_no": true, "modelo_padrao": "speaches-ai/Kokoro-82M-v1.0-ONNX", "voz_padrao": "pf_dora" },
         { "id": "elevenlabs", "nome": "ElevenLabs (Flash PT-BR)", "precisa_chave": true, "modelo_padrao": "eleven_flash_v2_5", "voz_padrao": "EXAVITQu4vr4xnSDxMaL" },
         { "id": "openai", "nome": "OpenAI (TTS)", "precisa_chave": true, "modelo_padrao": "gpt-4o-mini-tts", "voz_padrao": "alloy" },
         { "id": "gemini", "nome": "Google Gemini (TTS)", "precisa_chave": true, "modelo_padrao": "gemini-2.5-flash-preview-tts", "voz_padrao": "Kore" },
@@ -508,7 +529,11 @@ fn catalogo_provedores_tts() -> Value {
 }
 
 fn chave_stt_para_provedor<'a>(est: &'a VozEstado, provedor: &str) -> Option<(&'a str, &'a str)> {
-    if provedor.is_empty() || provedor == "local" || provedor == "navegador" {
+    if provedor.is_empty()
+        || provedor == "local"
+        || provedor == "navegador"
+        || provedor == "no_corppane"
+    {
         return None;
     }
     if let Some(m) = est
@@ -524,7 +549,116 @@ fn chave_stt_para_provedor<'a>(est: &'a VozEstado, provedor: &str) -> Option<(&'
     None
 }
 
-fn config_voz_json(srv: &Srv, est: &VozEstado) -> Value {
+fn nome_exibicao_no(n: &No) -> String {
+    n.nome
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&n.maquina)
+        .to_owned()
+}
+
+fn bytes_para_gb_arredondado(bytes: u64) -> f64 {
+    ((bytes as f64 / 1_073_741_824.0) * 10.0).round() / 10.0
+}
+
+fn no_anuncia_voz(st: &Value) -> bool {
+    st.get("recursos")
+        .and_then(Value::as_array)
+        .is_some_and(|r| r.iter().any(|x| x == ct::RECURSO_VOZ_NO))
+}
+
+fn nos_disponiveis_para_voz(srv: &Srv, ator: &Ator) -> Vec<Value> {
+    let Ok(nos) = srv.banco.listar::<No>(NOS) else {
+        return Vec::new();
+    };
+    let mut itens: Vec<(u8, String, Value)> = Vec::new();
+    for (_, n) in nos {
+        if n.estado != "ativo" {
+            continue;
+        }
+        if !pode_usar_no(ator, &n) && !ator.admin() {
+            continue;
+        }
+        let conectado = srv
+            .conexao(&n.no)
+            .is_some_and(|c| c.compativel && !*c.fechada.borrow());
+        let st = n.ultimo_no_estado.as_ref().unwrap_or(&Value::Null);
+        let sistema = st
+            .pointer("/sistema/nome")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let cpus = st.pointer("/carga/cpus").and_then(Value::as_u64);
+        let ram_total_gb = st
+            .pointer("/carga/mem_total_bytes")
+            .and_then(Value::as_u64)
+            .map(bytes_para_gb_arredondado);
+        let ram_livre_gb = st
+            .pointer("/carga/mem_disponivel_bytes")
+            .and_then(Value::as_u64)
+            .map(bytes_para_gb_arredondado);
+        let gpu = st
+            .pointer("/voz/gpu")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let suporta_voz = no_anuncia_voz(st);
+        let voz_stt_pronto = st
+            .pointer("/voz/stt_pronto")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let voz_tts_pronto = st
+            .pointer("/voz/tts_pronto")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let motor_stt = st
+            .pointer("/voz/motor_stt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let motor_tts = st
+            .pointer("/voz/motor_tts")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let nome = nome_exibicao_no(&n);
+        let peso: u8 = if conectado && (voz_stt_pronto || voz_tts_pronto) {
+            0
+        } else if conectado && gpu.is_some() {
+            1
+        } else if conectado {
+            2
+        } else {
+            3
+        };
+        itens.push((
+            peso,
+            nome.to_ascii_lowercase(),
+            json!({
+                "no_id": n.no,
+                "nome": nome,
+                "maquina": n.maquina,
+                "conectado": conectado,
+                "sistema": sistema,
+                "cpus": cpus,
+                "ram_total_gb": ram_total_gb,
+                "ram_livre_gb": ram_livre_gb,
+                "gpu": gpu,
+                "suporta_voz": suporta_voz,
+                "voz_stt_pronto": voz_stt_pronto,
+                "voz_tts_pronto": voz_tts_pronto,
+                "motor_stt": motor_stt,
+                "motor_tts": motor_tts,
+            }),
+        ));
+    }
+    itens.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    itens.into_iter().map(|(_, _, v)| v).collect()
+}
+
+fn config_voz_json(srv: &Srv, ator: &Ator, est: &VozEstado) -> Value {
     let stt_herdado = if est.tts_chave_enc.is_empty() && !est.tts_ignorar_chave_stt {
         chave_stt_para_provedor(est, &est.tts_provedor)
     } else {
@@ -549,6 +683,7 @@ fn config_voz_json(srv: &Srv, est: &VozEstado) -> Value {
                 "rotulo": m.rotulo,
                 "provedor": m.provedor,
                 "modelo": m.modelo,
+                "no_id": m.no_id,
                 "ativo": m.ativo,
                 "chave_configurada": !m.chave_enc.is_empty(),
                 "chave_sufixo": m.chave_sufixo,
@@ -581,6 +716,7 @@ fn config_voz_json(srv: &Srv, est: &VozEstado) -> Value {
                 "provedor": m.provedor,
                 "modelo": m.modelo,
                 "voz": m.voz,
+                "no_id": m.no_id,
                 "velocidade": m.velocidade,
                 "ativo": m.ativo,
                 "chave_configurada": chave_configurada,
@@ -597,6 +733,7 @@ fn config_voz_json(srv: &Srv, est: &VozEstado) -> Value {
             "modo": est.stt_modo,
             "provedor": est.stt_provedor,
             "modelo": est.stt_modelo,
+            "no_id": est.stt_no_id,
             "chave_configurada": !est.stt_chave_enc.is_empty(),
             "chave_sufixo": est.stt_chave_sufixo,
             "modelo_local_disponivel": srv.cfg.cadernos.c5_ditado.ligado,
@@ -607,6 +744,7 @@ fn config_voz_json(srv: &Srv, est: &VozEstado) -> Value {
             "provedor": est.tts_provedor,
             "modelo": est.tts_modelo,
             "voz": est.tts_voz,
+            "no_id": est.tts_no_id,
             "velocidade": est.tts_velocidade,
             "chave_configurada": tts_chave_propria || herda_stt,
             "chave_propria_configurada": tts_chave_propria,
@@ -621,6 +759,7 @@ fn config_voz_json(srv: &Srv, est: &VozEstado) -> Value {
         "auto_ler_respostas": est.auto_ler_respostas,
         "provedores_stt": catalogo_provedores_stt(),
         "provedores_tts": catalogo_provedores_tts(),
+        "nos_disponiveis": nos_disponiveis_para_voz(srv, ator),
         "etag": format!("vz{}", est.versao),
     })
 }
@@ -636,7 +775,7 @@ async fn ler_config_interno(srv: &Srv, ident: &Identidade) -> R {
     let (ator, _) = exigir_ator(srv, ident)?;
     exigir_nao_so_apps(srv, &ator)?;
     let (est, _) = carregar_voz_estado(srv).await?;
-    Ok(privada(StatusCode::OK, config_voz_json(srv, &est)))
+    Ok(privada(StatusCode::OK, config_voz_json(srv, &ator, &est)))
 }
 
 #[derive(Deserialize)]
@@ -649,6 +788,8 @@ struct CorpoPutMetodoStt {
     provedor: String,
     #[serde(default)]
     modelo: String,
+    #[serde(default)]
+    no_id: String,
     #[serde(default = "padrao_true")]
     ativo: bool,
     // Aceito sob deny_unknown_fields para compatibilidade com n4t-config-voz.js.
@@ -673,6 +814,8 @@ struct CorpoPutMetodoTts {
     modelo: String,
     #[serde(default)]
     voz: String,
+    #[serde(default)]
+    no_id: String,
     #[serde(default = "vel_padrao")]
     velocidade: f64,
     #[serde(default = "padrao_true")]
@@ -696,6 +839,8 @@ struct CorpoPutStt {
     #[serde(default)]
     modelo: String,
     #[serde(default)]
+    no_id: String,
+    #[serde(default)]
     nova_chave: Option<String>,
     #[serde(default)]
     remover_chave: bool,
@@ -713,6 +858,8 @@ struct CorpoPutTts {
     modelo: String,
     #[serde(default)]
     voz: String,
+    #[serde(default)]
+    no_id: String,
     #[serde(default = "vel_padrao")]
     velocidade: f64,
     #[serde(default)]
@@ -789,7 +936,7 @@ async fn gravar_config(
 }
 
 async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, corpo: &Bytes) -> R {
-    let _ = exigir_admin_pessoa(srv, ident)?;
+    let (ator, _) = exigir_admin_pessoa(srv, ident)?;
     exigir_acao(cab)?;
     corpo_limitado(corpo, TETO_CORPO_CONFIG)?;
     let req: CorpoPutVoz = json_corpo(corpo)?;
@@ -829,8 +976,10 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
     }
 
     let stt_modelo_req = validar_texto_curto(&req.stt.modelo, 120, "stt.modelo")?;
+    let stt_no_id_req = validar_texto_curto(&req.stt.no_id, 64, "stt.no_id")?;
     let tts_modelo_req = validar_texto_curto(&req.tts.modelo, 120, "tts.modelo")?;
     let tts_voz_req = validar_texto_curto(&req.tts.voz, 120, "tts.voz")?;
+    let tts_no_id_req = validar_texto_curto(&req.tts.no_id, 64, "tts.no_id")?;
     let idioma = validar_texto_curto(&req.idioma, 16, "idioma")?;
     if idioma.is_empty() {
         return Err(campo_invalido("idioma obrigatório."));
@@ -859,7 +1008,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
     }
 
     let esc_stt = escopo_stt();
-    let (stt_metodos, stt_provedor, stt_modelo, stt_chave_enc, stt_chave_sufixo) =
+    let (stt_metodos, stt_provedor, stt_modelo, stt_no_id, stt_chave_enc, stt_chave_sufixo) =
         if let Some(ref lista) = req.stt.metodos {
             if lista.is_empty() {
                 let (enc, suf) = resolver_chave_put(
@@ -873,7 +1022,14 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
                     )),
                     "stt.nova_chave",
                 )?;
-                (Vec::new(), req.stt.provedor, stt_modelo_req, enc, suf)
+                (
+                    Vec::new(),
+                    req.stt.provedor,
+                    stt_modelo_req,
+                    stt_no_id_req,
+                    enc,
+                    suf,
+                )
             } else {
                 let prev_map: HashMap<&str, &MetodoSttEstado> = atual
                     .stt_metodos
@@ -898,6 +1054,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
                         return Err(campo_invalido("stt.metodos[].provedor inválido."));
                     }
                     let modelo = validar_texto_curto(&m.modelo, 120, "stt.metodos.modelo")?;
+                    let no_id = validar_texto_curto(&m.no_id, 64, "stt.metodos.no_id")?;
                     let existente = prev_map
                         .get(id.as_str())
                         .map(|p| (p.chave_enc.as_str(), p.chave_sufixo.as_str()));
@@ -914,12 +1071,13 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
                         rotulo,
                         provedor: provedor.to_owned(),
                         modelo,
+                        no_id,
                         ativo: m.ativo,
                         chave_enc,
                         chave_sufixo,
                     });
                 }
-                let (prim_prov, prim_mod, prim_enc, prim_suf) = novos
+                let (prim_prov, prim_mod, prim_no, prim_enc, prim_suf) = novos
                     .iter()
                     .find(|m| m.ativo)
                     .or_else(|| novos.first())
@@ -927,6 +1085,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
                         (
                             p.provedor.clone(),
                             p.modelo.clone(),
+                            p.no_id.clone(),
                             p.chave_enc.clone(),
                             p.chave_sufixo.clone(),
                         )
@@ -935,11 +1094,12 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
                         (
                             req.stt.provedor.clone(),
                             stt_modelo_req.clone(),
+                            stt_no_id_req.clone(),
                             String::new(),
                             String::new(),
                         )
                     });
-                (novos, prim_prov, prim_mod, prim_enc, prim_suf)
+                (novos, prim_prov, prim_mod, prim_no, prim_enc, prim_suf)
             }
         } else {
             let (enc, suf) = resolver_chave_put(
@@ -967,6 +1127,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
                     .unwrap_or_else(|| req.stt.provedor.clone()),
                 provedor: req.stt.provedor.clone(),
                 modelo: stt_modelo_req.clone(),
+                no_id: stt_no_id_req.clone(),
                 ativo: true,
                 chave_enc: enc.clone(),
                 chave_sufixo: suf.clone(),
@@ -976,7 +1137,14 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
             } else {
                 lista[0] = primeiro;
             }
-            (lista, req.stt.provedor, stt_modelo_req, enc, suf)
+            (
+                lista,
+                req.stt.provedor,
+                stt_modelo_req,
+                stt_no_id_req,
+                enc,
+                suf,
+            )
         };
 
     let esc_tts = escopo_tts();
@@ -985,6 +1153,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
         tts_provedor,
         tts_modelo,
         tts_voz,
+        tts_no_id,
         tts_velocidade,
         tts_chave_enc,
         tts_chave_sufixo,
@@ -1020,6 +1189,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
                 req.tts.provedor,
                 tts_modelo_req,
                 tts_voz_req,
+                tts_no_id_req,
                 req.tts.velocidade,
                 enc,
                 suf,
@@ -1050,6 +1220,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
                 }
                 let modelo = validar_texto_curto(&m.modelo, 120, "tts.metodos.modelo")?;
                 let voz = validar_texto_curto(&m.voz, 120, "tts.metodos.voz")?;
+                let no_id = validar_texto_curto(&m.no_id, 64, "tts.metodos.no_id")?;
                 if !m.velocidade.is_finite() || !(0.5..=2.0).contains(&m.velocidade) {
                     return Err(campo_invalido(
                         "tts.metodos[].velocidade deve ficar entre 0.5 e 2.0.",
@@ -1083,6 +1254,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
                     provedor: provedor.to_owned(),
                     modelo,
                     voz,
+                    no_id,
                     velocidade: m.velocidade,
                     ativo: m.ativo,
                     chave_enc,
@@ -1090,34 +1262,38 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
                     ignorar_chave_stt,
                 });
             }
-            let (prim_prov, prim_mod, prim_voz, prim_vel, prim_enc, prim_suf, prim_ign) = novos
-                .iter()
-                .find(|m| m.ativo)
-                .or_else(|| novos.first())
-                .map(|p| {
-                    (
-                        p.provedor.clone(),
-                        p.modelo.clone(),
-                        p.voz.clone(),
-                        p.velocidade,
-                        p.chave_enc.clone(),
-                        p.chave_sufixo.clone(),
-                        p.ignorar_chave_stt,
-                    )
-                })
-                .unwrap_or_else(|| {
-                    (
-                        req.tts.provedor.clone(),
-                        tts_modelo_req.clone(),
-                        tts_voz_req.clone(),
-                        req.tts.velocidade,
-                        String::new(),
-                        String::new(),
-                        false,
-                    )
-                });
+            let (prim_prov, prim_mod, prim_voz, prim_no, prim_vel, prim_enc, prim_suf, prim_ign) =
+                novos
+                    .iter()
+                    .find(|m| m.ativo)
+                    .or_else(|| novos.first())
+                    .map(|p| {
+                        (
+                            p.provedor.clone(),
+                            p.modelo.clone(),
+                            p.voz.clone(),
+                            p.no_id.clone(),
+                            p.velocidade,
+                            p.chave_enc.clone(),
+                            p.chave_sufixo.clone(),
+                            p.ignorar_chave_stt,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            req.tts.provedor.clone(),
+                            tts_modelo_req.clone(),
+                            tts_voz_req.clone(),
+                            tts_no_id_req.clone(),
+                            req.tts.velocidade,
+                            String::new(),
+                            String::new(),
+                            false,
+                        )
+                    });
             (
-                novos, prim_prov, prim_mod, prim_voz, prim_vel, prim_enc, prim_suf, prim_ign,
+                novos, prim_prov, prim_mod, prim_voz, prim_no, prim_vel, prim_enc, prim_suf,
+                prim_ign,
             )
         }
     } else {
@@ -1160,6 +1336,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
             provedor: req.tts.provedor.clone(),
             modelo: tts_modelo_req.clone(),
             voz: tts_voz_req.clone(),
+            no_id: tts_no_id_req.clone(),
             velocidade: req.tts.velocidade,
             ativo: true,
             chave_enc: enc.clone(),
@@ -1176,6 +1353,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
             req.tts.provedor,
             tts_modelo_req,
             tts_voz_req,
+            tts_no_id_req,
             req.tts.velocidade,
             enc,
             suf,
@@ -1187,6 +1365,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
         stt_modo: req.stt.modo,
         stt_provedor,
         stt_modelo,
+        stt_no_id,
         stt_chave_enc,
         stt_chave_sufixo,
         stt_metodos,
@@ -1194,6 +1373,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
         tts_provedor,
         tts_modelo,
         tts_voz,
+        tts_no_id,
         tts_velocidade,
         tts_chave_enc,
         tts_chave_sufixo,
@@ -1215,7 +1395,7 @@ async fn gravar_config_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, c
         .map_err(|e| ErroApi::interno(&format!("confirmar tx voz: {e}")))?;
     atualizar_flag_voz_srv(srv, &novo, true);
 
-    Ok(privada(StatusCode::OK, config_voz_json(srv, &novo)))
+    Ok(privada(StatusCode::OK, config_voz_json(srv, &ator, &novo)))
 }
 
 fn abrir_chave_cofre(srv: &Srv, escopo: &EscopoCofre, enc: &str) -> Result<String, ErroApi> {
@@ -1258,6 +1438,7 @@ struct CandidatoStt {
     id: String,
     provedor: String,
     modelo: String,
+    no_id: String,
     chave_enc: String,
 }
 
@@ -1270,6 +1451,9 @@ fn erro_permite_fallback(e: &ErroApi) -> bool {
         || e.codigo == "voz.tempo_esgotado"
         || e.codigo == "voz.local_falhou"
         || e.codigo == "voz.motor_nao_configurado"
+        || e.codigo == "voz.no_indisponivel"
+        || e.codigo == "voz.no_sem_suporte"
+        || e.codigo == "no.desconectado"
         || matches!(e.status, 429 | 500 | 502 | 503 | 504)
         || e.pode_repetir
 }
@@ -1297,6 +1481,7 @@ fn montar_cadeia_stt(est: &VozEstado, local_ligado: bool) -> Vec<CandidatoStt> {
                         id: m.id.clone(),
                         provedor: "local".to_owned(),
                         modelo: m.modelo.clone(),
+                        no_id: String::new(),
                         chave_enc: String::new(),
                     });
                 }
@@ -1305,6 +1490,7 @@ fn montar_cadeia_stt(est: &VozEstado, local_ligado: bool) -> Vec<CandidatoStt> {
                     id: m.id.clone(),
                     provedor: m.provedor.clone(),
                     modelo: m.modelo.clone(),
+                    no_id: m.no_id.clone(),
                     chave_enc: m.chave_enc.clone(),
                 });
             }
@@ -1314,18 +1500,20 @@ fn montar_cadeia_stt(est: &VozEstado, local_ligado: bool) -> Vec<CandidatoStt> {
                 id: "local".to_owned(),
                 provedor: "local".to_owned(),
                 modelo: "local".to_owned(),
+                no_id: String::new(),
                 chave_enc: String::new(),
             });
         }
     } else {
         if matches!(est.stt_modo.as_str(), "api" | "auto")
-            && est.stt_provedor != "local"
-            && !est.stt_chave_enc.is_empty()
+            && (est.stt_provedor == "no_corppane"
+                || (est.stt_provedor != "local" && !est.stt_chave_enc.is_empty()))
         {
             cadeia.push(CandidatoStt {
                 id: "padrao".to_owned(),
                 provedor: est.stt_provedor.clone(),
                 modelo: est.stt_modelo.clone(),
+                no_id: est.stt_no_id.clone(),
                 chave_enc: est.stt_chave_enc.clone(),
             });
         }
@@ -1334,12 +1522,284 @@ fn montar_cadeia_stt(est: &VozEstado, local_ligado: bool) -> Vec<CandidatoStt> {
                 id: "local".to_owned(),
                 provedor: "local".to_owned(),
                 modelo: "local".to_owned(),
+                no_id: String::new(),
                 chave_enc: String::new(),
             });
         }
     }
 
     cadeia
+}
+
+fn resolver_no_voz(
+    srv: &Srv,
+    ator: &Ator,
+    no_id_cfg: &str,
+    eh_tts: bool,
+) -> Result<(String, String), ErroApi> {
+    let desejado = no_id_cfg.trim();
+    if !desejado.is_empty() && desejado != "auto" {
+        let Some(n) = srv.banco.ler::<No>(NOS, desejado).ok().flatten() else {
+            return Err(ErroApi::novo(
+                503,
+                "voz.no_indisponivel",
+                "O nó do CorpPane selecionado para voz não foi encontrado.",
+                true,
+            ));
+        };
+        if n.estado != "ativo" {
+            return Err(ErroApi::novo(
+                503,
+                "voz.no_indisponivel",
+                "O nó do CorpPane selecionado para voz foi revogado.",
+                true,
+            ));
+        }
+        let nome = nome_exibicao_no(&n);
+        let conectado = srv
+            .conexao(&n.no)
+            .is_some_and(|c| c.compativel && !*c.fechada.borrow());
+        if !conectado {
+            return Err(ErroApi::novo(
+                503,
+                "voz.no_indisponivel",
+                &format!("O nó '{nome}' está desconectado agora."),
+                true,
+            ));
+        }
+        if let Some(st) = n.ultimo_no_estado.as_ref()
+            && st.get("recursos").is_some()
+            && !no_anuncia_voz(st)
+        {
+            return Err(ErroApi::novo(
+                503,
+                "voz.no_sem_suporte",
+                &format!(
+                    "O nó '{nome}' ainda não anuncia processamento local de voz (atualize o motor do nó)."
+                ),
+                true,
+            ));
+        }
+        return Ok((n.no, nome));
+    }
+
+    let Ok(nos) = srv.banco.listar::<No>(NOS) else {
+        return Err(ErroApi::novo(
+            503,
+            "voz.no_indisponivel",
+            "Não foi possível consultar os nós conectados.",
+            true,
+        ));
+    };
+    let mut candidatos: Vec<(u8, u8, u64, String, String)> = Vec::new();
+    for (_, n) in nos {
+        if n.estado != "ativo" {
+            continue;
+        }
+        if !pode_usar_no(ator, &n) && !ator.admin() {
+            continue;
+        }
+        let conectado = srv
+            .conexao(&n.no)
+            .is_some_and(|c| c.compativel && !*c.fechada.borrow());
+        if !conectado {
+            continue;
+        }
+        let st = n.ultimo_no_estado.as_ref().unwrap_or(&Value::Null);
+        if !no_anuncia_voz(st) {
+            continue;
+        }
+        let pronto = if eh_tts {
+            st.pointer("/voz/tts_pronto")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        } else {
+            st.pointer("/voz/stt_pronto")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        };
+        let tem_gpu = st
+            .pointer("/voz/gpu")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let cpu_ord = st
+            .pointer("/carga/cpu_pct")
+            .and_then(Value::as_f64)
+            .map(|v| (v.clamp(0.0, 100.0) * 100.0) as u64)
+            .unwrap_or(5_000);
+        let nome = nome_exibicao_no(&n);
+        candidatos.push((
+            if pronto { 0 } else { 1 },
+            if tem_gpu { 0 } else { 1 },
+            cpu_ord,
+            n.no,
+            nome,
+        ));
+    }
+    candidatos.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.4.cmp(&b.4))
+    });
+    if let Some((_, _, _, no_id, nome)) = candidatos.into_iter().next() {
+        Ok((no_id, nome))
+    } else {
+        Err(ErroApi::novo(
+            503,
+            "voz.no_indisponivel",
+            "Nenhum nó do CorpPane conectado com suporte a voz local agora.",
+            true,
+        ))
+    }
+}
+
+async fn transcrever_via_no(
+    srv: &Arc<Srv>,
+    ator: &Ator,
+    no_id_cfg: &str,
+    modelo: &str,
+    idioma: &str,
+    pontuacao: bool,
+    pedido: &AudioRecebido,
+) -> Result<(String, String), ErroApi> {
+    if pedido.audio.len() > MAX_AUDIO_NO_BYTES {
+        return Err(ErroApi::novo(
+            413,
+            "voz.no_indisponivel",
+            "Áudio acima de 10 MiB para transcrição no nó do CorpPane.",
+            true,
+        ));
+    }
+    let (no_id, nome_no) = resolver_no_voz(srv, ator, no_id_cfg, false)?;
+    let dados = json!({
+        "audio_b64": STANDARD.encode(&pedido.audio),
+        "mime": pedido.mime,
+        "idioma": idioma,
+        "modelo": modelo,
+        "pontuacao": pontuacao,
+    });
+    match comandos::encaminhar(srv, &no_id, "voz.transcrever", dados, None, PRAZO_VOZ_NO).await? {
+        Resultado::Resposta(v) if v["ok"] == true => {
+            let texto = v["resultado"]["texto"]
+                .as_str()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            Ok((texto, nome_no))
+        }
+        Resultado::Resposta(v) => {
+            let cod = v["erro"]["codigo"].as_str().unwrap_or("no.interno");
+            let msg = v["erro"]["mensagem"]
+                .as_str()
+                .unwrap_or("O nó não conseguiu transcrever o áudio.");
+            if cod == ct::COMANDO_DESCONHECIDO.codigo {
+                return Err(ErroApi::novo(
+                    503,
+                    "voz.no_sem_suporte",
+                    &format!(
+                        "O nó '{nome_no}' precisa de atualização do motor para transcrever voz."
+                    ),
+                    true,
+                ));
+            }
+            Err(ErroApi::novo(
+                502,
+                "voz.provedor_falhou",
+                &format!("Nó {nome_no}: {msg}"),
+                true,
+            ))
+        }
+        Resultado::EmAndamento { .. } => Err(ErroApi::novo(
+            504,
+            "voz.tempo_esgotado",
+            &format!("Tempo esgotado aguardando transcrição no nó '{nome_no}'."),
+            true,
+        )),
+    }
+}
+
+async fn falar_via_no(
+    srv: &Arc<Srv>,
+    ator: &Ator,
+    no_id_cfg: &str,
+    modelo: &str,
+    voz: &str,
+    velocidade: f64,
+    idioma: &str,
+    texto: &str,
+) -> Result<(&'static str, Vec<u8>, String), ErroApi> {
+    let (no_id, nome_no) = resolver_no_voz(srv, ator, no_id_cfg, true)?;
+    let dados = json!({
+        "texto": texto,
+        "modelo": modelo,
+        "voz": voz,
+        "velocidade": velocidade,
+        "idioma": idioma,
+    });
+    match comandos::encaminhar(srv, &no_id, "voz.falar", dados, None, PRAZO_VOZ_NO).await? {
+        Resultado::Resposta(v) if v["ok"] == true => {
+            let b64 = v["resultado"]["audio_b64"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ErroApi::novo(
+                        502,
+                        "voz.resposta_invalida",
+                        &format!("Nó {nome_no} não devolveu áudio."),
+                        true,
+                    )
+                })?;
+            let bytes = STANDARD.decode(b64.as_bytes()).map_err(|_| {
+                ErroApi::novo(
+                    502,
+                    "voz.resposta_invalida",
+                    &format!("Nó {nome_no} devolveu áudio inválido."),
+                    true,
+                )
+            })?;
+            let mime_raw = v["resultado"]["mime"]
+                .as_str()
+                .unwrap_or("audio/mpeg")
+                .to_ascii_lowercase();
+            let mime_saida = if mime_raw.contains("wav") {
+                "audio/wav"
+            } else if mime_raw.contains("ogg") {
+                "audio/ogg"
+            } else {
+                "audio/mpeg"
+            };
+            Ok((mime_saida, bytes, nome_no))
+        }
+        Resultado::Resposta(v) => {
+            let cod = v["erro"]["codigo"].as_str().unwrap_or("no.interno");
+            let msg = v["erro"]["mensagem"]
+                .as_str()
+                .unwrap_or("O nó não conseguiu gerar a voz narrada.");
+            if cod == ct::COMANDO_DESCONHECIDO.codigo {
+                return Err(ErroApi::novo(
+                    503,
+                    "voz.no_sem_suporte",
+                    &format!(
+                        "O nó '{nome_no}' precisa de atualização do motor para gerar voz narrada."
+                    ),
+                    true,
+                ));
+            }
+            Err(ErroApi::novo(
+                502,
+                "voz.provedor_falhou",
+                &format!("Nó {nome_no}: {msg}"),
+                true,
+            ))
+        }
+        Resultado::EmAndamento { .. } => Err(ErroApi::novo(
+            504,
+            "voz.tempo_esgotado",
+            &format!("Tempo esgotado aguardando narração no nó '{nome_no}'."),
+            true,
+        )),
+    }
 }
 
 async fn transcrever_via_local(
@@ -1430,9 +1890,9 @@ fn consultar_cache_transcricao_ram(pessoa: &str, pedido_id: &str, agora_s: i64) 
         .map(|e| e.resposta.clone())
 }
 
-/// Executa transcrição usando provedor de API configurado em Voz, ou motor local se disponível.
+/// Executa transcrição usando provedor de API configurado em Voz, nó do CorpPane ou motor local.
 pub async fn transcrever_http_interno(
-    srv: &Srv,
+    srv: &Arc<Srv>,
     ident: &Identidade,
     cab: &HeaderMap,
     qs: &HashMap<String, String>,
@@ -1444,7 +1904,7 @@ pub async fn transcrever_http_interno(
 /// Versão interna parametrizada pela rota para idempotência isolada entre `/voz/transcrever`
 /// e delegações de `/ditado/transcrever`.
 pub(crate) async fn transcrever_http_com_rota(
-    srv: &Srv,
+    srv: &Arc<Srv>,
     ident: &Identidade,
     cab: &HeaderMap,
     qs: &HashMap<String, String>,
@@ -1607,6 +2067,93 @@ pub(crate) async fn transcrever_http_com_rota(
                             "pedido_id": pedido_id,
                             "duracao_ms": dur_local,
                             "motor_usado": "local",
+                            "metodo_id": cand.id,
+                            "idioma": idioma,
+                        });
+                        crate::comandos::salvar_idempotencia_http(
+                            srv,
+                            &ator.pessoa,
+                            "POST",
+                            rota,
+                            chave,
+                            &hash,
+                            StatusCode::OK.as_u16(),
+                            &recibo.to_string(),
+                        );
+                    }
+                    return Ok(privada(StatusCode::OK, resp));
+                }
+                Err(err) => {
+                    if !erro_permite_fallback(&err) {
+                        return Err(err);
+                    }
+                    tentativas.push(TentativaVoz {
+                        id: cand.id,
+                        provedor: cand.provedor,
+                        erro: resumir_erro_tentativa(&err, &[]),
+                    });
+                    ultimo_erro = Some(err);
+                    continue;
+                }
+            }
+        }
+
+        if cand.provedor == "no_corppane" {
+            match transcrever_via_no(
+                srv,
+                &ator,
+                &cand.no_id,
+                &cand.modelo,
+                &idioma,
+                est.pontuacao,
+                &pedido,
+            )
+            .await
+            {
+                Ok((texto_no, nome_no)) => {
+                    let texto_limpo = texto_no.trim();
+                    if texto_limpo.is_empty() {
+                        let err = ErroApi::novo(
+                            422,
+                            "ditado.sem_fala",
+                            "Não foi detectada fala no áudio enviado.",
+                            false,
+                        );
+                        tentativas.push(TentativaVoz {
+                            id: cand.id,
+                            provedor: format!("no_corppane:{nome_no}"),
+                            erro: resumir_erro_tentativa(&err, &[]),
+                        });
+                        ultimo_erro = Some(err);
+                        continue;
+                    }
+                    let motor_usado = format!("no_corppane:{nome_no}");
+                    let pedido_id = novo_pedido_id_voz();
+                    let resp = json!({
+                        "ok": true,
+                        "pedido_id": pedido_id,
+                        "texto": texto_limpo,
+                        "duracao_ms": duracao_ms_padrao,
+                        "motor_usado": motor_usado,
+                        "metodo_id": cand.id,
+                        "idioma": idioma,
+                        "fallback_usado": !tentativas.is_empty(),
+                        "tentativas": tentativas,
+                    });
+                    if let Some(ref chave) = chave_idem {
+                        let agora_fim = agora_ms() / 1000;
+                        salvar_cache_transcricao_ram(
+                            &ator.pessoa,
+                            &pedido_id,
+                            resp.clone(),
+                            agora_fim,
+                        );
+                        let recibo = json!({
+                            "ok": true,
+                            "recibo": true,
+                            "pedido_id": pedido_id,
+                            "duracao_ms": duracao_ms_padrao,
+                            "motor_usado": motor_usado,
                             "metodo_id": cand.id,
                             "idioma": idioma,
                         });
@@ -2189,7 +2736,7 @@ fn resolver_chave_tts_para_metodo<'a>(
     None
 }
 
-async fn falar_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, corpo: &Bytes) -> R {
+async fn falar_interno(srv: &Arc<Srv>, ident: &Identidade, cab: &HeaderMap, corpo: &Bytes) -> R {
     let (ator, _) = exigir_humano(srv, ident)?;
     exigir_nao_so_apps(srv, &ator)?;
     exigir_acao(cab)?;
@@ -2273,6 +2820,42 @@ async fn falar_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, corpo: &B
                 ));
             }
 
+            if m.provedor == "no_corppane" {
+                match falar_via_no(
+                    srv,
+                    &ator,
+                    &m.no_id,
+                    &m.modelo,
+                    voz_m,
+                    vel_m,
+                    &est.idioma,
+                    &texto,
+                )
+                .await
+                {
+                    Ok((mime_saida, bytes_audio, nome_no)) => {
+                        return Ok(resposta_tts_binaria(
+                            mime_saida,
+                            bytes_audio,
+                            &format!("no_corppane:{nome_no}"),
+                            !tentativas.is_empty(),
+                        ));
+                    }
+                    Err(err) => {
+                        if !erro_permite_fallback(&err) {
+                            return Err(err);
+                        }
+                        tentativas.push(TentativaVoz {
+                            id: m.id.clone(),
+                            provedor: m.provedor.clone(),
+                            erro: resumir_erro_tentativa(&err, &[]),
+                        });
+                        ultimo_erro = Some(err);
+                        continue;
+                    }
+                }
+            }
+
             let Some((escopo, enc)) = resolver_chave_tts_para_metodo(
                 &est,
                 &m.provedor,
@@ -2345,6 +2928,26 @@ async fn falar_interno(srv: &Srv, ident: &Identidade, cab: &HeaderMap, corpo: &B
 
     if est.tts_provedor == "navegador" {
         return Ok(resposta_tts_navegador(&texto, &est.idioma, vel, &voz, &[]));
+    }
+
+    if est.tts_provedor == "no_corppane" {
+        let (mime_saida, bytes_audio, nome_no) = falar_via_no(
+            srv,
+            &ator,
+            &est.tts_no_id,
+            &est.tts_modelo,
+            &voz,
+            vel,
+            &est.idioma,
+            &texto,
+        )
+        .await?;
+        return Ok(resposta_tts_binaria(
+            mime_saida,
+            bytes_audio,
+            &format!("no_corppane:{nome_no}"),
+            false,
+        ));
     }
 
     let Some((escopo, enc)) = resolver_chave_tts_para_metodo(

@@ -3107,7 +3107,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n4t-config-voz.css",
-        "389cd905b4db28da33c730f28d0c5640cb0d9828ce5f540557701e4249fec4a0",
+        "ebcb3b0ba9d11af1099b80bd79febd0fa20f26017ea00401257122bb6f2efb52",
     ),
     (
         "ativos/css/lazy/n4t.css",
@@ -3539,7 +3539,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-config-voz.js",
-        "7a551e7739e38156281fa3d591419284bd8d2b86eb8f29b8eae1d63c67394fd1",
+        "b6a4cb00066ce6d2b3b84150ad04704d7df2c29bd7760a9320eb59580aacbf02",
     ),
     (
         "ativos/js/lazy/n4t-desafio.js",

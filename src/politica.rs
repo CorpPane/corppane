@@ -399,6 +399,10 @@ pub struct ArquivoConfig {
     pub prazo_comando_turno_s: Option<u64>,
     /// C12-09.4: teto de turnos espontâneos consecutivos sem novo pedido (1..=100).
     pub max_turnos_espontaneos_consecutivos: Option<u32>,
+    /// Processamento local de voz no nó (loopback OpenAI-compatível, ex.: Speaches/Kokoro).
+    pub voz_url: Option<String>,
+    pub voz_stt_url: Option<String>,
+    pub voz_tts_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -437,6 +441,9 @@ pub struct Config {
     pub teto_importacao_arquivos: u64,
     /// C12-07..C12-09: configuração calibrada da máquina de fim de turno real.
     pub turno_real: motor_provedor_interno::turno::ConfigTurnoReal,
+    /// URLs opcionais (apenas loopback) para STT e TTS locais neste nó.
+    pub voz_stt_url: Option<String>,
+    pub voz_tts_url: Option<String>,
     /// Aviso quando o arquivo existe mas não vale.
     pub aviso: Option<String>,
 }
@@ -546,6 +553,8 @@ impl Config {
                 .unwrap_or(padroes::TETO_IMPORTACAO_ARQUIVOS)
                 .min(padroes::TETO_IMPORTACAO_ARQUIVOS_MAX),
             turno_real,
+            voz_stt_url: a.voz_stt_url.or_else(|| a.voz_url.clone()),
+            voz_tts_url: a.voz_tts_url.or(a.voz_url),
             aviso,
         }
     }
