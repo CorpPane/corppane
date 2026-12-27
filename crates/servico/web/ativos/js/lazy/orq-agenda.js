@@ -743,7 +743,7 @@ export class VistaAgenda {
     garantirCss('agenda');
     const lista = this.estadoLista(this.situacao.tarefas, 'Fila de tarefas (/api/orq/tarefas)', () => {
       // A lista já traz o bloco "Mudanças pedidas na fila"; sem tarefa nenhuma e no quadro ele vem na
-      // frente (a primeira tarefa da área, ainda esperando o executor, tem de aparecer).
+      // frente (criar a primeira tarefa da área pode falhar, e a recusa tem de aparecer).
       const comMudancas = (no) => { const m = N3.blocoMudancas(this); return m ? h('div.lista', m, no) : no; };
       if (!itens.length && !concluidas.length) {
         return comMudancas(estadoVazio('tar-vazio', 'Nenhuma tarefa aberta', 'Crie uma tarefa acima ou acompanhe o que os funcionários abrirem.'));

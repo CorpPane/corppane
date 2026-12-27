@@ -231,6 +231,10 @@ pub fn rotas() -> Router<EstadoOrq> {
         .route("/tarefas/{id}", patch(patch_tarefa))
         .route("/tarefas/{id}/acao", post(post_tarefa_acao))
         .route("/tarefas/{id}/gasto", get(get_tarefa_gasto))
+        .route(
+            "/tarefas/pedidos/{id}/cancelar",
+            post(post_tarefa_pedido_cancelar),
+        )
         .route("/gasto", get(get_gasto_area))
         .route("/shell/metricas", get(get_shell_metricas))
         .route("/escopo/{conversa_id}", post(post_declarar_escopo))
@@ -5799,6 +5803,60 @@ async fn post_tarefa_acao(
     }
 }
 
+#[derive(Default, Deserialize)]
+struct CorpoCancelarPedidoTarefa {
+    #[serde(default)]
+    area: Option<String>,
+}
+
+/// `POST /api/orq/tarefas/pedidos/{id}/cancelar`: quem pediu a mudança (criar, anotar,
+/// desbloquear) tira da fila a que o executor não pegou em 10 min ou dispensa a que falhou.
+/// É o botão do bloco "Mudanças pedidas na fila" da Agenda, que lê os pedidos de
+/// `GET /api/orq/tarefas`. Só o dono do pedido cancela (`GerenciadorTarefas::cancelar`).
+async fn post_tarefa_pedido_cancelar(
+    State(st): State<EstadoOrq>,
+    ConnectInfo(par): ConnectInfo<Par>,
+    Path(id): Path<String>,
+    metodo: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    corpo: Bytes,
+) -> ResOrq {
+    let ch = autenticar_humano_resolvido(&st, &headers, uri.query(), &metodo, &par).await?;
+    // `?area=` só como reserva do campo `area` do corpo (a consulta já passou pela
+    // conferência de parâmetros proibidos em `autenticar_humano`).
+    let q: HashMap<String, String> = Query::try_from_uri(&uri)
+        .map(|Query(m)| m)
+        .unwrap_or_default();
+    let ent: CorpoCancelarPedidoTarefa = if corpo.iter().all(u8::is_ascii_whitespace) {
+        CorpoCancelarPedidoTarefa::default()
+    } else {
+        parsear_json(&corpo)?
+    };
+    let area = resolver_area_tarefa(
+        &st,
+        &ch,
+        ent.area
+            .as_deref()
+            .or_else(|| q.get("area").map(String::as_str)),
+        true,
+    )
+    .await?;
+    st.nucleo
+        .tarefas
+        .cancelar(&ch.como_pessoa_tarefa(), &area, &id, agora_ms())
+        .map_err(|r| {
+            if r.status == 404 {
+                // Pedido que já saiu da lista (dispensado em outra aba) ou que é de outra
+                // pessoa: código próprio, para a tela não confundir com rota que falta.
+                ErroApi::novo(404, "tarefa.pedido_nao_encontrado", &r.mensagem, false)
+            } else {
+                recusa_para_erro(r)
+            }
+        })?;
+    ok_json(json!({ "ok": true, "pedido_id": id, "area": area.id }))
+}
+
 #[derive(Deserialize)]
 struct CorpoEscopo {
     #[serde(default)]
@@ -7699,6 +7757,206 @@ mod testes_tarefas_retrato_executor {
             rows[0].try_get::<String, _>("autoridade").unwrap_or_default(),
             "pessoa"
         );
+        Ok(())
+    }
+
+    /// Registro curto dos pedidos da tela (`<dados>/tarefas/area-<id>-pedidos.json`).
+    fn mexer_pedido(amb: &Ambiente, id: &str, f: impl FnOnce(&mut Value)) -> Res<()> {
+        let arq = amb
+            .pasta_n2
+            .join("tarefas")
+            .join("area-trabalho-pedidos.json");
+        let mut v: Value = serde_json::from_slice(&fs::read(&arq)?)?;
+        let ped = v
+            .as_array_mut()
+            .and_then(|a| a.iter_mut().find(|p| p["id"] == id))
+            .ok_or("pedido fora do registro")?;
+        f(ped);
+        fs::write(&arq, v.to_string())?;
+        Ok(())
+    }
+
+    /// O pedido como `GET /api/orq/tarefas` mostra à tela (`None` = saiu da lista).
+    async fn pedido_na_tela(amb: &Ambiente, id: &str) -> Res<Option<Value>> {
+        let (st, j) = pedir(amb.porta, "GET", "/api/orq/tarefas?area=trabalho", None).await?;
+        if st != 200 {
+            return Err(format!("GET /tarefas devolveu {st}: {j}").into());
+        }
+        Ok(j["pedidos"]
+            .as_array()
+            .and_then(|a| a.iter().find(|p| p["id"] == id).cloned()))
+    }
+
+    async fn anotar_pela_tela(amb: &Ambiente, tarefa: &str, nota: &str) -> Res<String> {
+        let corpo = json!({ "area": "trabalho", "acao": "anotar", "nota": nota }).to_string();
+        let (st, j) = pedir(
+            amb.porta,
+            "POST",
+            &format!("/api/orq/tarefas/{tarefa}/acao"),
+            Some(&corpo),
+        )
+        .await?;
+        if st != 200 {
+            return Err(format!("anotar devolveu {st}: {j}").into());
+        }
+        Ok(j["pedido_id"].as_str().ok_or("sem pedido_id")?.to_owned())
+    }
+
+    /// #106026: o bloco "Mudanças pedidas na fila" da Agenda lê os pedidos de
+    /// `GET /api/orq/tarefas` e desfaz por `POST /api/orq/tarefas/pedidos/{id}/cancelar`
+    /// (antes a tela pedia `/api/v1/agenda/fila-mudancas`, rota que o servidor nunca teve).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelar_pedido_de_tarefa_pela_tela() -> Res<()> {
+        let amb = subir().await?;
+        criar_pela_cli(&amb.area, "alvo-20261227", "Alvo das mudanças")?;
+        let cancelar = |id: &str| format!("/api/orq/tarefas/pedidos/{id}/cancelar");
+        // O pedido à espera do executor: `<dados>/fila/<usuário>/tarefa-<id>.json`.
+        let na_fila = |id: &str| {
+            fs::read_dir(amb.pasta_n2.join("fila"))
+                .map(|d| {
+                    d.flatten()
+                        .any(|u| u.path().join(format!("tarefa-{id}.json")).is_file())
+                })
+                .unwrap_or(false)
+        };
+
+        // 1) Pedido novo: aparece pendente e ainda não pode ser cancelado (o executor pode pegar).
+        let ped1 = anotar_pela_tela(&amb, "alvo-20261227", "primeira nota").await?;
+        let visto = pedido_na_tela(&amb, &ped1)
+            .await?
+            .ok_or("pedido 1 ausente")?;
+        assert_eq!(visto["estado"], "pendente", "{visto}");
+        assert_eq!(visto["acao"], "anotar");
+        assert_eq!(visto["tarefa"], "alvo-20261227");
+        assert_eq!(visto["minha"], true);
+        assert_eq!(visto["pode_cancelar"], false, "{visto}");
+        assert!(na_fila(&ped1), "o pedido tem que estar na fila");
+        let (st_cedo, j_cedo) = pedir(
+            amb.porta,
+            "POST",
+            &cancelar(&ped1),
+            Some(r#"{"area":"trabalho"}"#),
+        )
+        .await?;
+        assert_eq!(st_cedo, 409, "{j_cedo}");
+        assert_eq!(j_cedo["erro"]["codigo"], "recurso.conflito");
+        assert!(na_fila(&ped1), "recusa não mexe na fila");
+
+        // 2) Sem credencial, e em área onde a pessoa não escreve: barrado antes de olhar o pedido.
+        let (st_anon, _) = pedir_com_token(
+            amb.porta,
+            "POST",
+            &cancelar(&ped1),
+            None,
+            Some(r#"{"area":"trabalho"}"#),
+        )
+        .await?;
+        assert_eq!(st_anon, 401);
+        let (st_area, _) = pedir(
+            amb.porta,
+            "POST",
+            &cancelar(&ped1),
+            Some(r#"{"area":"restrita"}"#),
+        )
+        .await?;
+        assert_eq!(st_area, 403);
+
+        // 3) Passados os 10 min, a lista libera o botão; pedido de outra pessoa continua fora
+        //    do alcance (404 com código próprio, que a tela não confunde com rota faltando).
+        mexer_pedido(&amb, &ped1, |p| {
+            p["criadoEm"] =
+                json!(agora_ms() - nucleo_arquivos_eventos::tarefas::PEDIDO_VELHO_MS - 60_000);
+        })?;
+        let velho = pedido_na_tela(&amb, &ped1).await?.ok_or("pedido 1 sumiu")?;
+        assert_eq!(velho["pode_cancelar"], true, "{velho}");
+        mexer_pedido(&amb, &ped1, |p| p["email"] = json!("outra@exemplo.com"))?;
+        let (st_alheio, j_alheio) = pedir(
+            amb.porta,
+            "POST",
+            &cancelar(&ped1),
+            Some(r#"{"area":"trabalho"}"#),
+        )
+        .await?;
+        assert_eq!(st_alheio, 404, "{j_alheio}");
+        assert_eq!(j_alheio["erro"]["codigo"], "tarefa.pedido_nao_encontrado");
+        assert!(na_fila(&ped1), "pedido alheio segue na fila");
+        mexer_pedido(&amb, &ped1, |p| p["email"] = json!("ana@exemplo.com"))?;
+
+        // 4) Cancelar de verdade: sai da fila, some da lista e o executor não roda nada.
+        let (st_ok, j_ok) = pedir(
+            amb.porta,
+            "POST",
+            &cancelar(&ped1),
+            Some(r#"{"area":"trabalho"}"#),
+        )
+        .await?;
+        assert_eq!(st_ok, 200, "{j_ok}");
+        assert_eq!(j_ok["ok"], true);
+        assert_eq!(j_ok["pedido_id"], ped1.as_str());
+        assert_eq!(j_ok["area"], "trabalho");
+        assert!(!na_fila(&ped1), "cancelado sai da fila");
+        assert!(pedido_na_tela(&amb, &ped1).await?.is_none());
+        let rodadas = Arc::new(AtomicUsize::new(0));
+        let r2 = Arc::clone(&rodadas);
+        let rodar_ok = move |cmd: ComandoCliTarefa| {
+            r2.fetch_add(1, Ordering::SeqCst);
+            let saida = match cli_falsa(&cmd) {
+                Ok(status) => ResultadoCli::Feito { status },
+                Err(e) => ResultadoCli::Recusado(e.to_string()),
+            };
+            async move { saida }
+        };
+        let rel = executar_pedidos_tarefas(&amb.st, &amb.area, &rodar_ok).await?;
+        assert_eq!((rel.feitos, rel.erros), (0, 0));
+        assert_eq!(
+            rodadas.load(Ordering::SeqCst),
+            0,
+            "pedido cancelado não roda"
+        );
+        let t: Value =
+            serde_json::from_slice(&fs::read(task_json(&amb.area, "prontas", "alvo-20261227"))?)?;
+        let notas = t["historico"]
+            .as_array()
+            .map(|h| h.iter().filter(|x| x["evento"] == "nota").count())
+            .unwrap_or(0);
+        assert_eq!(notas, 0, "a nota cancelada não entra na tarefa");
+
+        // 5) Pedido que falhou no executor: aparece com o motivo e pode ser dispensado na hora
+        //    (área pela consulta, corpo vazio).
+        let ped2 = anotar_pela_tela(&amb, "alvo-20261227", "segunda nota").await?;
+        let recusar = |_cmd: ComandoCliTarefa| async {
+            ResultadoCli::Recusado("a ponte recusou a nota".to_owned())
+        };
+        let rel_erro = executar_pedidos_tarefas(&amb.st, &amb.area, recusar).await?;
+        assert_eq!((rel_erro.feitos, rel_erro.erros), (0, 1));
+        let falhou = pedido_na_tela(&amb, &ped2)
+            .await?
+            .ok_or("pedido 2 ausente")?;
+        assert_eq!(falhou["estado"], "erro", "{falhou}");
+        assert_eq!(falhou["erro"], "a ponte recusou a nota");
+        assert_eq!(falhou["pode_cancelar"], true);
+        let (st_disp, j_disp) = pedir(
+            amb.porta,
+            "POST",
+            &format!("{}?area=trabalho", cancelar(&ped2)),
+            None,
+        )
+        .await?;
+        assert_eq!(st_disp, 200, "{j_disp}");
+        assert!(pedido_na_tela(&amb, &ped2).await?.is_none());
+
+        // 6) Clique repetido (lista velha em outra aba) e id fora do formato: 404 próprio.
+        for id in [ped2.as_str(), "0123456789abcdef", "x"] {
+            let (st, j) = pedir(
+                amb.porta,
+                "POST",
+                &cancelar(id),
+                Some(r#"{"area":"trabalho"}"#),
+            )
+            .await?;
+            assert_eq!(st, 404, "{id}: {j}");
+            assert_eq!(j["erro"]["codigo"], "tarefa.pedido_nao_encontrado", "{id}");
+        }
         Ok(())
     }
 }
