@@ -221,15 +221,27 @@ Resultado:
 | `origem` | `origem` | sim | entregue ao agente de forma distinguível e gravada no evento (M-20) |
 | `modo` | `pedido_modo` | não | troca de modo antes deste pedido |
 
-Resultado: `situacao` (obrig., `entregue_agora` \| `na_fila`), `item` (obrig., id do pedido), `posicao` (em `na_fila`, começa em 1), `turno` (em `entregue_agora`), `motivo_espera` (quando a fila não anda agora: `teto_sessoes`, `teto_memoria`, `eventos_retidos`, `disco_cheio` (revisão 3; no modo anfitrião, também enquanto uma gravação da sessão que falhou não foi regravada), `limite`, `parada`).
+Resultado: `situacao` (obrig., `entregue_agora` \| `na_fila`), `item` (obrig., id do pedido), `posicao` (em `na_fila`, começa em 1), `turno` (em `entregue_agora`), `motivo_espera` (quando a fila não anda agora: `teto_sessoes`, `teto_memoria`, `eventos_retidos`, `disco_cheio` (revisão 3; no modo anfitrião, também enquanto uma gravação da sessão que falhou não foi regravada), `limite`, `parada`). O `parada` só vem quando a fila está parada de propósito: com a fila parada por queda, o `sessao.enviar` a retoma (regra P-2, abaixo) e o resultado não traz `motivo_espera: "parada"`.
 
-**Retomada (regra, P-2).** Sessão interrompida por reinício do motor (M-58) ou pela morte do agente (M-57) fica em `erro`, com `interrompida: true` no reinício, evento `erro` (`sessao.interrompida_por_reinicio` ou `agente.morreu`) e a fila **parada**. Retomar é `fila.soltar` (com fila) ou `sessao.enviar` (pedido novo). Um `sessao.enviar` que chega com a fila parada vai pro fim da fila, e a fila continua parada: a ordem nunca quebra. Com a fila vazia, o `fila.soltar` deixa a fila andando e o próximo `sessao.enviar` é entregue na hora. Os dois sobem o agente de novo (`session/load` ou `session/resume`) e **não** refazem o turno interrompido. Sem turno aberto no reinício, a fila anda sozinha.
+**Retomada (regra, P-2).** Sessão interrompida por reinício do motor (M-58) ou pela morte do agente (M-57) fica em `erro`, com `interrompida: true` no reinício, evento `erro` (`sessao.interrompida_por_reinicio` ou `agente.morreu`) e a fila **parada por queda** (`fila.parada_por: "queda"`, avisada por `fila.mudou`). Retomar é `fila.soltar` ou o `sessao.enviar` seguinte, de qualquer origem. O pedido novo vai pro fim da fila, a fila volta a andar e o que já esperava roda antes dele: a ordem nunca quebra. O que já estava na fila na hora da queda não anda sozinho: espera esse `sessao.enviar` ou o `fila.soltar`. Os dois sobem o agente de novo (`session/load` ou `session/resume`) e **não** refazem o turno interrompido. Um pedido dá uma tentativa de abrir o agente, nunca um laço: se ele não abrir, a fila volta a ficar parada por queda, com o pedido nela, e a sessão fica em `erro` (ou em `dormindo`, na manutenção do perfil, na partida ocupada e na credencial indisponível). `sessao.enviar` recusado com erro não muda a fila. Sem turno aberto no reinício, a fila anda sozinha.
+
+**Motivo da fila parada (`fila.parada_por`, P-2).** A fila parada leva o motivo, gravado com a sessão:
+
+| `parada_por` | Quando | O `sessao.enviar` seguinte |
+|---|---|---|
+| `queda` | o agente caiu (M-57) ou não abriu, a troca de modo falhou antes de entregar o item, ou o motor voltou com um turno aberto (M-58) | retoma a fila |
+| `pessoa` | `sessao.parar` (M-23) | fica na fila, com `motivo_espera: "parada"` |
+| `laco` | teto de turnos espontâneos seguidos (C12-09.4) | fica na fila, com `motivo_espera: "parada"` |
+| `anfitriao_vivo` | anfitrião vivo que este motor não adotou (ADR-001, falha fechada) | fica na fila, com `motivo_espera: "parada"` |
+| ausente | sessão gravada antes deste campo | fica na fila, com `motivo_espera: "parada"` |
+
+Só a parada por `queda` se desfaz com uma mensagem. As outras esperam `fila.soltar` ou `fila.promover`. Com a fila já parada, um motivo mais fraco não troca o mais forte (`queda` < `anfitriao_vivo` < `laco` e ausente < `pessoa`): o agente que morre depois de um `sessao.parar` (M-74) não transforma a parada da pessoa em queda. A espera em `parada_no_limite` não é desfeita por esta regra. Quando a fila para por `queda`, o motor escreve uma linha no registro dele (fora do contrato, para quem opera): `motor: fila da sessão <sessao> parada por queda: <código do erro> (<onde>)`, sem a frase do erro. `fila.parada` não muda de sentido: `parada_por` só acompanha `parada: true`, e quem lê só `parada` continua certo. A lista de motivos é aberta (seção 11): quem recebe um valor que não conhece trata a fila como parada de propósito.
 
 **Origem (regra, P-10, M-20).** A origem vai ao agente de duas formas: no `_meta.origem` do `session/prompt` e, para quem não é `pessoa`, num bloco de texto inicial `[origem: <origem>. Não é palavra de uma pessoa.]`. Antes de pôr a marca, o motor neutraliza no texto do pedido qualquer coisa que pareça uma marca de origem (`[origem:` vira `(origem:`). Só `pessoa` vai sem marca no texto.
 
 #### `sessao.parar` (muda estado)
 
-Dados: `sessao` (obrig.). Resultado: `situacao` (obrig., `cancelado` \| `sem_turno`), `turno` (quando cancelou), `itens_na_fila` (obrig.). A fila fica **parada** (M-23).
+Dados: `sessao` (obrig.). Resultado: `situacao` (obrig., `cancelado` \| `sem_turno`), `turno` (quando cancelou), `itens_na_fila` (obrig.). A fila fica **parada** (M-23), com `parada_por: "pessoa"`: mensagem nova não a solta, só `fila.soltar` ou `fila.promover`.
 
 #### `sessao.definir` (muda estado)
 
@@ -272,7 +284,7 @@ Quando um pedido cita arquivos de `.orq-anexos/`, o motor põe antes deles um bl
 
 #### `sessao.listar`
 
-Dados, todos opcionais: `estados` (lista de estados), `agente`, `pasta`. Resultado: `sessoes`, uma lista de `{ sessao, estado, interrompida?, pasta, agente, perfil, modo, modelo?, contexto?: {usado, janela}, ultima_atividade, fila?: {itens, parada} }`. Obrigatórios: `sessao`, `estado`, `pasta`, `agente`, `perfil`, `modo`, `ultima_atividade`.
+Dados, todos opcionais: `estados` (lista de estados), `agente`, `pasta`. Resultado: `sessoes`, uma lista de `{ sessao, estado, interrompida?, pasta, agente, perfil, modo, modelo?, contexto?: {usado, janela}, ultima_atividade, fila?: {itens, parada, parada_por?} }` (`parada_por` só com a fila parada, regra P-2). Obrigatórios: `sessao`, `estado`, `pasta`, `agente`, `perfil`, `modo`, `ultima_atividade`.
 
 #### `sessao.historico`
 
@@ -289,10 +301,10 @@ Resultado: `eventos` (obrig., os eventos gravados, no mesmo formato da seção 5
 
 | Comando | Muda estado | Dados (todos obrig.) | Resultado |
 |---|---|---|---|
-| `fila.listar` | não | `sessao` | `fila`: `{ parada (obrig.), motivo_espera?, itens (obrig.): [{item, posicao, texto, anexos?, origem, criado_em}] }` |
+| `fila.listar` | não | `sessao` | `fila`: `{ parada (obrig.), parada_por?, motivo_espera?, itens (obrig.): [{item, posicao, texto, anexos?, origem, criado_em}] }`. `parada_por` (regra P-2, seção 4.3): `pessoa` \| `laco` \| `queda` \| `anfitriao_vivo`, só com `parada: true`; ausente na fila parada de sessão gravada antes do campo |
 | `fila.editar` | sim | `sessao`, `item`, `texto` | `{ item: item_fila }` |
 | `fila.tirar` | sim | `sessao`, `item` | `{ tirado: id }` |
-| `fila.soltar` | sim | `sessao` | `{ situacao: "andando", itens }`. Também é o comando que retoma a fila de sessão interrompida (M-58) |
+| `fila.soltar` | sim | `sessao` | `{ situacao: "andando", itens }`. Solta a fila parada por qualquer motivo (`parada_por`). Também é o comando que retoma a fila de sessão interrompida (M-58) |
 | `fila.promover` | sim | `sessao`, `item` | `{ situacao: "entregue_agora" \| "na_fila", item, turno?, posicao?, prioridade?, injetado?, fallback_de? }`. Promove um item da fila para execução imediata (injeta no turno ativo quando o agente suporta `entrar_ja`, inicia turno se ocioso/fila parada, ou move para 1º da fila com `furar_fila`) |
 
 Item já entregue ao agente não está mais na fila: `fila.item_nao_encontrado`.
@@ -460,7 +472,7 @@ Coluna "estado": evento de estado nunca é descartado (M-72). Todo campo de text
 | `conta.estado` | sim | **`perfil`**, **`autenticado`** (booleano ou `null`), `falta_login` (M-42), `plano` (descartado se contiver `@`, `EP10-18`), `rotulo` (`EP10-18`: só rótulo não identificador — os 8 primeiros caracteres de `impressao`, nunca e-mail), `impressao` (64 hex, impressão local HMAC-SHA-256, `EP10-18`), `verificacao_pendente`, `host_verificacao` (só nome do servidor), `motivo` (`EP10-06`) |
 | `perfil.login` | sim | **`login`**, **`perfil`**, **`estado`**: `aguardando_pessoa` \| `verificando` \| `conferindo` \| `terminou_ok` \| `terminou_erro`; `forma`, `pede_codigo`, `host`, `tentativas`, `motivo` (`EP10-02`; nunca leva endereço completo nem código) |
 | `troca` | sim | **`de`** `{perfil, modelo?}`, **`para`** `{perfil, modelo?}`, **`motivo`** (M-47) |
-| `fila.mudou` | sim | a `fila` inteira: **`parada`**, `motivo_espera`, **`itens`** |
+| `fila.mudou` | sim | a `fila` inteira: **`parada`**, `parada_por` (regra P-2, só com a fila parada), `motivo_espera`, **`itens`**. Sai também quando o motor volta e encontra um turno aberto (M-58), junto do `erro`, e quando o `sessao.enviar` que desfaz a parada por queda é entregue direto ao agente (`entregue_agora`, sem passar pela fila): a fila deixou de estar parada, e é por este evento que quem acompanha a sessão sabe |
 | `aviso` | sim | **`tipo`**: `compactacao` \| `teto_atingido` \| `nao_pode_acordar` \| `modo_revertido` \| `eventos_retidos` \| `politica_ausente` \| `limites_nao_impostos` \| `config_imposta` \| `agente` \| `outro`; **`de`**: `agente` \| `motor`; **`texto`**; `posicao` (M-25); `detalhes` |
 | `lacuna` | sim | **`seq_anterior`**, **`de_hora`**, **`ate_hora`**, **`pedacos`** (quantos não foram gravados), **`bytes`** (M-72); `motivo`: `disco_cheio` quando a perda foi por falta de espaço (revisão 3; sem `motivo`, é o degrau 2) |
 | `erro` | sim | **`codigo`**, **`mensagem`**, **`pode_repetir`**, `regra`, `detalhes` |
@@ -728,7 +740,7 @@ As suposições abaixo foram aceitas em `002-respostas-entrega-1.md` e **deixara
 | Pergunta | Regra |
 |---|---|
 | P-1 | `foldhash` (Zlib) e `unicode-ident` (Unicode-3.0) aprovadas em 25/11/2026 (`THIRD-PARTY-NOTICES.md`). Outra licença fora da lista continua pedindo aprovação |
-| P-2 | retomada de sessão interrompida: seção 4.3, "Retomada". Vale igual pra morte do agente (M-57) |
+| P-2 | retomada de sessão interrompida: seção 4.3, "Retomada". Vale igual pra morte do agente (M-57). Desde 26/12/2026 a fila parada leva o motivo (`fila.parada_por`): a parada por queda se desfaz com o `sessao.enviar` seguinte, e a parada de propósito segue esperando `fila.soltar` ou `fila.promover` |
 | P-3 | o modo `automatico` (o agente decide as permissões) fica na classe do que não pede permissão: só com liberação explícita na política (M-14), nunca padrão |
 | P-4 | Claude só com chave de API (`login_no_agente_permitido = false`). **Mudada pela P-26 (a), nona entrega (seção 19):** o Claude aceita também o login feito pela pessoa no próprio agente. **Mudança da especificação (M-40):** provedores de nuvem ficam fora desta versão. O tipo fica previsto na tabela de agentes (`provedores_previstos`), sem implementação e sem teste |
 | P-5 | `saida_de` em `sessao.historico` (seção 4.3), com teto de 8 MiB guardados e máscara do M-38 |

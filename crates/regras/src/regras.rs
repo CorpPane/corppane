@@ -273,6 +273,40 @@ fn mapear_item(r: &sqlx::sqlite::SqliteRow) -> Result<ItemDados, Recusa> {
     })
 }
 
+/// O que quem manda lê quando o motor aceitou o envio e só o guardou: a fila da sessão está
+/// parada de propósito (a pessoa parou, freio contra laço, anfitrião vivo não adotado, ou
+/// sessão anterior ao motivo da parada) e nada roda até alguém soltar a fila. É o começo do
+/// aviso do item da Caixa (`itens.erro`), do `resultado` da dúvida `guardada` e do que
+/// `orq_mandar`, `orq_falar` e o lembrete dizem (P-2 do motor).
+pub const AVISO_FILA_PARADA: &str = "guardada: fila parada";
+
+/// Marca, dentro do aviso, do item da fila da sessão que guarda o envio.
+const MARCA_ITEM_DA_FILA: &str = " · item ";
+
+/// [`AVISO_FILA_PARADA`] com o item da fila que guarda o envio, quando o motor o disse.
+pub fn aviso_fila_parada(item: Option<&str>) -> String {
+    match item.map(str::trim).filter(|i| !i.is_empty()) {
+        Some(i) => format!("{AVISO_FILA_PARADA}{MARCA_ITEM_DA_FILA}{i}"),
+        None => AVISO_FILA_PARADA.to_owned(),
+    }
+}
+
+/// O aviso diz que o envio só ficou guardado numa fila parada de propósito?
+pub fn aviso_eh_fila_parada(aviso: &str) -> bool {
+    aviso.trim_start().starts_with(AVISO_FILA_PARADA)
+}
+
+/// O item da fila da sessão gravado num aviso de [`aviso_fila_parada`].
+fn item_da_fila_guardado(aviso: &str) -> Option<&str> {
+    if !aviso_eh_fila_parada(aviso) {
+        return None;
+    }
+    aviso
+        .split_once(MARCA_ITEM_DA_FILA)
+        .map(|(_, i)| i.trim())
+        .filter(|i| !i.is_empty())
+}
+
 fn mapear_duvida(r: &sqlx::sqlite::SqliteRow) -> Result<DuvidaDados, Recusa> {
     Ok(DuvidaDados {
         id: col_req(r, "id")?,
@@ -3092,19 +3126,26 @@ impl ServicoRegras {
         }
 
         if let Some(cid) = item.conversa_id {
-            sqlx::query(
-                "UPDATE conversas SET situacao = 'trabalhando', situacao_em = ?, situacao_de = 'app', \
-                 espera = '', limite = '', ultima_atividade = ?, atualizado_em = ? \
-                 WHERE id = ? AND email = ?",
-            )
-            .bind(t)
-            .bind(t)
-            .bind(t)
-            .bind(cid)
-            .bind(&email)
-            .execute(&self.nucleo)
-            .await
-            .map_err(|e| Recusa::erro_interno(format!("Falha ao atualizar conversa entregue: {e}")))?;
+            // P-2: o pedido que o motor só guardou numa fila parada de propósito
+            // ([`AVISO_FILA_PARADA`] no aviso) não põe a conversa em `trabalhando`: ninguém
+            // está trabalhando nela até alguém soltar a fila.
+            if !aviso_eh_fila_parada(&aviso_limpo) {
+                sqlx::query(
+                    "UPDATE conversas SET situacao = 'trabalhando', situacao_em = ?, situacao_de = 'app', \
+                     espera = '', limite = '', ultima_atividade = ?, atualizado_em = ? \
+                     WHERE id = ? AND email = ?",
+                )
+                .bind(t)
+                .bind(t)
+                .bind(t)
+                .bind(cid)
+                .bind(&email)
+                .execute(&self.nucleo)
+                .await
+                .map_err(|e| {
+                    Recusa::erro_interno(format!("Falha ao atualizar conversa entregue: {e}"))
+                })?;
+            }
 
             // Fixa agendado originado por este item na conversa destino (paridade agenda.fixar)
             sqlx::query(
@@ -4974,6 +5015,31 @@ impl ServicoRegras {
     }
 
     pub async fn duvida_entregue(&self, p: &PessoaAgenda, id: i64, t: i64) -> Result<(), Recusa> {
+        self.fechar_duvida_entregue(p, id, false, t).await
+    }
+
+    /// [`Self::duvida_entregue`] para a resposta que o motor aceitou e vai rodar (entregue
+    /// agora, ou na fila sem motivo de espera: o agente está abrindo ou reabrindo). Além de
+    /// `trabalhando`, a conversa fica `rodando` desde já, e não só no `turno.inicio`: nesse
+    /// intervalo a retomada automática via "trabalhando e parada" e mandava de novo o pedido
+    /// original, que o agente refazia depois de cumprir a resposta. Se o turno não começar,
+    /// a reconciliação do `rodando` solta a marca e põe a conversa em `parou`.
+    pub async fn duvida_entregue_vai_rodar(
+        &self,
+        p: &PessoaAgenda,
+        id: i64,
+        t: i64,
+    ) -> Result<(), Recusa> {
+        self.fechar_duvida_entregue(p, id, true, t).await
+    }
+
+    async fn fechar_duvida_entregue(
+        &self,
+        p: &PessoaAgenda,
+        id: i64,
+        vai_rodar: bool,
+        t: i64,
+    ) -> Result<(), Recusa> {
         let email = p.email.trim().to_ascii_lowercase();
         let duv = self.uma_duvida(&email, id).await?;
         if duv.estado == "entregue" {
@@ -4984,18 +5050,35 @@ impl ServicoRegras {
                 "Essa dúvida não tinha resposta esperando entrega.",
             ));
         }
+        self.duvida_para_entregue(&duv, &p.via, vai_rodar, t)
+            .await
+            .map(|_| ())
+    }
+
+    /// Fecha em `entregue` a dúvida lida em `respondida` ou em `guardada` (CAS no estado lido)
+    /// e põe a conversa dela em `trabalhando`; com `vai_rodar`, também em `rodando`. Devolve
+    /// se fechou: `false` é outro processo que chegou antes.
+    async fn duvida_para_entregue(
+        &self,
+        duv: &DuvidaDados,
+        via: &str,
+        vai_rodar: bool,
+        t: i64,
+    ) -> Result<bool, Recusa> {
         let cas = sqlx::query(
-            "UPDATE duvidas SET estado = 'entregue', entregue_em = ?, mandando_em = NULL \
-             WHERE id = ? AND email = ? AND estado = 'respondida'",
+            "UPDATE duvidas SET estado = 'entregue', entregue_em = ?, mandando_em = NULL, \
+                    resultado = CASE WHEN estado = 'guardada' THEN '' ELSE resultado END \
+             WHERE id = ? AND email = ? AND estado = ?",
         )
         .bind(t)
-        .bind(id)
-        .bind(&email)
+        .bind(duv.id)
+        .bind(&duv.email)
+        .bind(&duv.estado)
         .execute(&self.nucleo)
         .await
         .map_err(|e| Recusa::erro_interno(format!("Falha ao concluir entrega de dúvida: {e}")))?;
         if cas.rows_affected() != 1 {
-            return Ok(());
+            return Ok(false);
         }
         sqlx::query(
             "UPDATE conversas SET situacao = 'trabalhando', situacao_em = ?, situacao_de = 'app', \
@@ -5005,20 +5088,137 @@ impl ServicoRegras {
         .bind(t)
         .bind(t)
         .bind(duv.conversa_id)
-        .bind(&email)
+        .bind(&duv.email)
         .execute(&self.nucleo)
         .await
         .map_err(|e| Recusa::erro_interno(format!("Falha ao retomar conversa da dúvida: {e}")))?;
+        if vai_rodar {
+            // CAS: quem já está em turno não perde o `rodando_desde` dele. E se o turno desta
+            // resposta já começou e acabou antes desta linha (`rodando_desde` de `t` em
+            // diante, gravado pelo `turno.inicio`), a marca não volta: ficaria presa até a
+            // reconciliação.
+            sqlx::query(
+                "UPDATE conversas SET rodando = 1, rodando_desde = ?1 \
+                 WHERE id = ?2 AND email = ?3 AND rodando = 0 \
+                   AND COALESCE(rodando_desde, 0) < ?1",
+            )
+            .bind(t)
+            .bind(duv.conversa_id)
+            .bind(&duv.email)
+            .execute(&self.nucleo)
+            .await
+            .map_err(|e| {
+                Recusa::erro_interno(format!("Falha ao marcar a conversa da dúvida: {e}"))
+            })?;
+        }
 
+        self.anotar(
+            &duv.email,
+            via,
+            "duvida-entregue",
+            &duv.id.to_string(),
+            &format!(
+                "conversa {}{}",
+                duv.conversa_id,
+                if duv.estado == "guardada" {
+                    " · estava guardada na fila parada"
+                } else {
+                    ""
+                }
+            ),
+            t,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// A resposta chegou ao motor e ficou guardada: a fila da sessão está parada de propósito
+    /// (a pessoa parou, freio contra laço, ou sessão anterior ao motivo da parada) e só roda
+    /// quando alguém soltar. A dúvida vai a `guardada`: sai da fila de entrega (não é mandada
+    /// de novo a cada reserva) sem dizer `entregue`, e o motivo fica em `resultado`
+    /// ([`AVISO_FILA_PARADA`], com o item da fila que guarda a resposta quando o motor o
+    /// disse). A conversa não vira `trabalhando` nem `rodando`: ninguém está trabalhando nela,
+    /// e essas marcas chamariam a retomada automática. Quem a fecha em `entregue` é
+    /// [`Self::duvidas_guardadas_seguiram`], quando a fila é solta.
+    pub async fn duvida_guardada(
+        &self,
+        p: &PessoaAgenda,
+        id: i64,
+        motivo: &str,
+        t: i64,
+    ) -> Result<(), Recusa> {
+        let email = p.email.trim().to_ascii_lowercase();
+        let duv = self.uma_duvida(&email, id).await?;
+        if duv.estado == "guardada" {
+            return Ok(());
+        }
+        if duv.estado != "respondida" {
+            return Err(Recusa::conflito(
+                "Essa dúvida não tinha resposta esperando entrega.",
+            ));
+        }
+        let cas = sqlx::query(
+            "UPDATE duvidas SET estado = 'guardada', mandando_em = NULL, resultado = ? \
+             WHERE id = ? AND email = ? AND estado = 'respondida'",
+        )
+        .bind(corta(motivo, 300))
+        .bind(id)
+        .bind(&email)
+        .execute(&self.nucleo)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao guardar entrega de dúvida: {e}")))?;
+        if cas.rows_affected() != 1 {
+            return Ok(());
+        }
         self.anotar(
             &email,
             &p.via,
-            "duvida-entregue",
+            "duvida-guardada",
             &id.to_string(),
-            &format!("conversa {}", duv.conversa_id),
+            &format!("conversa {}: {}", duv.conversa_id, corta(motivo, 120)),
             t,
         )
         .await
+    }
+
+    /// A fila parada de propósito foi solta: as respostas de dúvida guardadas nela seguem
+    /// para o agente, na ordem em que entraram. As dúvidas `guardada` das conversas da sessão
+    /// passam a `entregue`, com `entregue_em`, e a conversa volta a `trabalhando` e `rodando`,
+    /// como na entrega que vai rodar ([`Self::duvida_entregue_vai_rodar`]). Com `item`, só a
+    /// dúvida que guardou aquele item da fila: é o `fila.promover` que injeta o item no
+    /// turno em curso sem soltar a fila. Devolve os ids fechados.
+    pub async fn duvidas_guardadas_seguiram(
+        &self,
+        sessao: &str,
+        item: Option<&str>,
+        via: &str,
+        t: i64,
+    ) -> Result<Vec<i64>, Recusa> {
+        let sessao = sessao.trim();
+        if sessao.is_empty() {
+            return Ok(Vec::new());
+        }
+        let linhas = sqlx::query(
+            "SELECT d.* FROM duvidas d \
+               JOIN conversas c ON c.id = d.conversa_id AND c.email = d.email \
+              WHERE d.estado = 'guardada' AND c.sessao = ? \
+              ORDER BY d.id ASC",
+        )
+        .bind(sessao)
+        .fetch_all(&self.nucleo)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao buscar dúvidas guardadas: {e}")))?;
+        let mut fechadas = Vec::new();
+        for linha in &linhas {
+            let duv = mapear_duvida(linha)?;
+            if item.is_some() && item_da_fila_guardado(&duv.resultado) != item {
+                continue;
+            }
+            if self.duvida_para_entregue(&duv, via, true, t).await? {
+                fechadas.push(duv.id);
+            }
+        }
+        Ok(fechadas)
     }
 
     pub async fn duvida_voltou(&self, p: &PessoaAgenda, id: i64) -> Result<(), Recusa> {
@@ -5043,7 +5243,8 @@ impl ServicoRegras {
         }
         let email = p.email.trim().to_ascii_lowercase();
         let duv = self.uma_duvida(&email, id).await?;
-        if duv.estado == "entregue" {
+        // `guardada`: a resposta já está na fila (parada) da sessão; descartar não a tira de lá.
+        if duv.estado == "entregue" || duv.estado == "guardada" {
             return Err(Recusa::conflito("Essa dúvida já foi respondida."));
         }
         if duv.modo == "executar" && duv.estado == "respondida" {

@@ -94,6 +94,10 @@ pub enum EntregaConversa {
     /// O nó aceitou o `sessao.enviar` (ou confirmou um já aceito pela mesma chave): o
     /// agendado fecha (`mandado`, ou o próximo `quando` se repete).
     Aceita,
+    /// O nó aceitou e só guardou: a fila da sessão está parada de propósito (P-2 do motor) e
+    /// nada roda até a pessoa soltar. A ocorrência fecha como na aceita, para não entrar de
+    /// novo, mas a conversa não vira `trabalhando` e o relatório conta à parte.
+    Guardada(String),
     /// Passageira (conversa em turno, sessão desconhecida aqui, nó fora, nó ainda
     /// processando, limite, 5xx, prazo da entrega): volta para `agendado` e é tentada de novo
     /// a cada `INTERVALO_CONVERSA_RETIDA_MS`, sem fim; entra só na contagem do relatório.
@@ -1088,6 +1092,9 @@ pub struct RelatorioPasso {
     pub agendados_disparados: usize,
     /// G8 parte 2: agendados de conversa entregues (e fechados) neste passo.
     pub agendados_conversa_entregues: usize,
+    /// Agendados de conversa que o nó só guardou (fila da sessão parada de propósito): a
+    /// ocorrência fechou, e o texto espera na fila até a pessoa soltar.
+    pub agendados_conversa_guardados: usize,
     /// G8 parte 2: agendados de conversa encerrados (ou com a ocorrência pulada) neste passo
     /// por recusa permanente da entrega.
     pub agendados_conversa_encerrados: usize,
@@ -1125,6 +1132,9 @@ pub struct RelatorioPasso {
     pub caixa_entregues: usize,
     /// : respostas de dúvida de conversa levadas à sessão neste passo.
     pub caixa_duvidas_entregues: usize,
+    /// Respostas de dúvida que o nó só guardou (fila da sessão parada de propósito): a dúvida
+    /// foi a `guardada`, sai da fila de entrega e espera a pessoa soltar a fila.
+    pub caixa_duvidas_guardadas: usize,
     /// Paridade da Caixa: itens da Caixa que entraram em `erro` neste passo.
     pub caixa_erros: usize,
     /// Paridade da Caixa: itens órfãos em `entregando` devolvidos para `decidido`.
@@ -1435,6 +1445,25 @@ async fn drenar_agendados(
                             Ok(()) => rel.agendados_conversa_entregues += 1,
                             Err(e) => rel.erros.push(format!(
                                 "agendado {id} entregue na conversa, mas não fechou: {}",
+                                e.mensagem
+                            )),
+                        }
+                        continue;
+                    }
+                    EntregaConversa::Guardada(m) => {
+                        // P-2 do motor: o nó aceitou e só guardou (fila parada de propósito).
+                        // A ocorrência fecha uma vez, para não entrar de novo na fila parada a
+                        // cada volta, e a conversa não vira `trabalhando`. Falha aqui deixa a
+                        // linha em `mandando`, como no ramo de cima: a reentrega pela mesma
+                        // chave não duplica o item da fila.
+                        match nucleo
+                            .agendados
+                            .agendado_guardado(&pessoa, id, &m, agora)
+                            .await
+                        {
+                            Ok(()) => rel.agendados_conversa_guardados += 1,
+                            Err(e) => rel.erros.push(format!(
+                                "agendado {id} guardado na fila parada da conversa, mas não fechou: {}",
                                 e.mensagem
                             )),
                         }
@@ -1839,7 +1868,8 @@ pub fn iniciar_loop_com_entrega(
                     ));
                 }
                 let seguir = rel.caixa_entregues >= MAX_ENTREGAS_POR_PESSOA_PASSO
-                    || rel.caixa_duvidas_entregues >= MAX_DUVIDAS_POR_PESSOA_PASSO;
+                    || rel.caixa_duvidas_entregues + rel.caixa_duvidas_guardadas
+                        >= MAX_DUVIDAS_POR_PESSOA_PASSO;
                 if !seguir {
                     break;
                 }
@@ -3553,6 +3583,7 @@ async fn drenar_subidas_automaticas(nucleo: &NucleoDominio, agora: i64, rel: &mu
                     &corpo,
                     &chave,
                     ordem.como_pessoa,
+                    FilaParada::Recusa,
                 ),
             )
             .await;
@@ -3977,6 +4008,7 @@ async fn despachar_lote_release(
                 &corpo,
                 &chave,
                 ordem.como_pessoa,
+                FilaParada::Recusa,
             ),
         )
         .await;
@@ -4549,6 +4581,7 @@ async fn aplicar_resultado_abertura_lote(
                     &corpo,
                     &chave_pp,
                     pendente.como_pessoa,
+                    FilaParada::Recusa,
                 ),
             )
             .await;
@@ -4755,11 +4788,32 @@ async fn entregar_duvidas_respondidas(
             como_pessoa: ordem.como_pessoa,
         };
         match entregador.entregar_duvida(&pedido, agora).await {
-            ResultadoDespachoCaixa::Entregue { .. } => {
-                match regras.duvida_entregue(pessoa, duvida_id, agora).await {
+            // P-2 do motor. O `aviso` diz o que o nó fez da resposta: nenhum, ela roda (agora
+            // ou na ordem, com o agente abrindo ou reabrindo), e a conversa fica `rodando`
+            // desde já para a retomada automática não mandar de novo o pedido original; o de
+            // fila parada, ela só ficou guardada, a dúvida vai a `guardada` e não é mandada
+            // de novo; outro, ela espera por limite da conta, disco ou vaga, como sempre.
+            ResultadoDespachoCaixa::Entregue { aviso, .. } => {
+                let guardada = aviso
+                    .as_deref()
+                    .is_some_and(nucleo_regras::regras::aviso_eh_fila_parada);
+                let fechou = match aviso.as_deref() {
+                    Some(m) if guardada => {
+                        regras.duvida_guardada(pessoa, duvida_id, m, agora).await
+                    }
+                    Some(_) => regras.duvida_entregue(pessoa, duvida_id, agora).await,
+                    None => {
+                        regras
+                            .duvida_entregue_vai_rodar(pessoa, duvida_id, agora)
+                            .await
+                    }
+                };
+                match fechou {
+                    Ok(()) if guardada => rel.caixa_duvidas_guardadas += 1,
                     Ok(()) => rel.caixa_duvidas_entregues += 1,
                     Err(e) => rel.erros.push(format!(
-                        "caixa dúvida {duvida_id} entregue na sessão, mas não fechou: {}",
+                        "caixa dúvida {duvida_id} {} na sessão, mas não fechou: {}",
+                        if guardada { "guardada" } else { "entregue" },
                         e.mensagem
                     )),
                 }
@@ -5170,6 +5224,7 @@ impl EntregadorItemCaixa for EntregadorCaixaSrv {
                     &corpo,
                     &chave,
                     pedido.como_pessoa,
+                    FilaParada::Guarda,
                 ),
             )
             .await
@@ -5317,12 +5372,94 @@ async fn entregar_abrir_pelo_srv(
         corpo["modo"] = resolver_modo_abertura_caixa(Some(m), &[], None, *como_pessoa, origem_item);
     }
     let chave = format!("caixa-item-enviar-{item_id}");
-    mandar_na_sessao_existente(srv, n, email, sessao, &corpo, &chave, *como_pessoa).await
+    match mandar_na_sessao_existente(
+        srv,
+        n,
+        email,
+        sessao,
+        &corpo,
+        &chave,
+        *como_pessoa,
+        FilaParada::SoSeReabre,
+    )
+    .await
+    {
+        // Do aviso do aceite, o pedido só leva o de fila parada: é o que muda o que quem
+        // mandou precisa saber. A espera por limite ou vaga segue sem aviso, como sempre.
+        R::Entregue {
+            sessao,
+            agente,
+            cwd,
+            aviso,
+        } => R::Entregue {
+            sessao,
+            agente,
+            cwd,
+            aviso: aviso.filter(|a| nucleo_regras::regras::aviso_eh_fila_parada(a)),
+        },
+        outro => outro,
+    }
+}
+
+/// O que fazer com o envio quando a cópia da sessão diz que ela está em `erro` ou com a fila
+/// parada (P-2 do motor). Só a fila parada pela queda do agente (`fila.parada_por: queda`) se
+/// desfaz com o envio; nas outras o nó aceita e guarda, e nada roda até alguém soltar a fila.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilaParada {
+    /// Pedido da Caixa ou de rotina. Sessão em `erro` só recebe se a fila parou pela queda:
+    /// aí o pedido reabre o agente. Nas outras a recusa de sempre é o aviso de quem mandou,
+    /// e o pedido não fica guardado sem ninguém saber.
+    SoSeReabre,
+    /// Resposta de dúvida. Segue sempre: se a fila está parada de propósito fica guardada
+    /// uma vez, e a dúvida diz isso a quem respondeu.
+    Guarda,
+    /// Ordem de subida. Além da regra de [`Self::SoSeReabre`], não é enviada a fila parada
+    /// de propósito mesmo com a sessão de pé: guardada, a entrega ficaria em `subindo`
+    /// segurando o produto, e a ordem velha rodaria no dia em que alguém soltasse a fila.
+    Recusa,
+}
+
+const MSG_SESSAO_FECHADA_OU_ERRO: &str = "A sessão da conversa está fechada ou em erro.";
+const MSG_FILA_PARADA_SUBIDA: &str = "A fila da conversa está parada: a ordem de subida não foi enviada, \
+     para não rodar atrasada no dia em que a fila for solta. Solte a fila da conversa e mande subir de novo.";
+
+/// A recusa que a cópia da sessão neste servidor já decide, antes de falar com o nó.
+fn recusa_pela_copia(sess: &Value, regra: FilaParada) -> Option<&'static str> {
+    let queda = api::fila_parada_por_queda(sess);
+    match sess["estado"].as_str() {
+        Some("fechada") => return Some(MSG_SESSAO_FECHADA_OU_ERRO),
+        Some("erro") if regra != FilaParada::Guarda && !queda => {
+            return Some(MSG_SESSAO_FECHADA_OU_ERRO);
+        }
+        _ => {}
+    }
+    (regra == FilaParada::Recusa && sess["fila"]["parada"] == true && !queda)
+        .then_some(MSG_FILA_PARADA_SUBIDA)
+}
+
+/// O `aviso` de `Entregue` para um envio que o nó aceitou: nenhum quando o pedido roda
+/// (entregue agora, ou na fila atrás de um turno ou de um agente que está abrindo); o de
+/// fila parada ([`api::aviso_do_guardado`]) quando só ficou guardado; e "na fila: <motivo>"
+/// quando espera por outro motivo (limite da conta, disco, vaga).
+fn aviso_do_aceite(v: &Value) -> Option<String> {
+    if api::guardado_em_fila_parada(v) {
+        return Some(api::aviso_do_guardado(v));
+    }
+    let r = v.get("resultado").unwrap_or(v);
+    if r["situacao"] != "na_fila" {
+        return None;
+    }
+    r["motivo_espera"]
+        .as_str()
+        .filter(|m| !m.is_empty())
+        .map(|m| format!("na fila: {m}"))
 }
 
 /// Manda um texto numa sessão que já existe neste servidor, com a chave de idempotência dada.
-/// É o miolo do ramo `Abrir` dos pedidos e da entrega de resposta de dúvida: confere a
-/// sessão e a máquina, monta o ator (pessoa ou serviço) e classifica o erro do envio.
+/// É o miolo do ramo `Abrir` dos pedidos, da ordem de subida e da entrega de resposta de
+/// dúvida: confere a sessão e a máquina, monta o ator (pessoa ou serviço) e classifica o erro
+/// do envio. `regra` diz o que fazer com a sessão em `erro` ou de fila parada.
+#[allow(clippy::too_many_arguments)]
 async fn mandar_na_sessao_existente(
     srv: &Arc<Srv>,
     n: &NucleoDominio,
@@ -5331,6 +5468,7 @@ async fn mandar_na_sessao_existente(
     corpo: &Value,
     chave: &str,
     como_pessoa: bool,
+    regra: FilaParada,
 ) -> ResultadoDespachoCaixa {
     use ResultadoDespachoCaixa as R;
     if !util::id_valido(sessao) {
@@ -5347,8 +5485,8 @@ async fn mandar_na_sessao_existente(
         }
         Err(e) => return R::Passageiro(format!("Falha ao ler a sessão: {e}")),
     };
-    if matches!(sess["estado"].as_str(), Some("fechada" | "erro")) {
-        return R::Permanente("A sessão da conversa está fechada ou em erro.".to_owned());
+    if let Some(m) = recusa_pela_copia(&sess, regra) {
+        return R::Permanente(m.to_owned());
     }
     let no_sess = sess["no"].as_str().unwrap_or_default();
     if !srv.conectado(no_sess) {
@@ -5371,11 +5509,11 @@ async fn mandar_na_sessao_existente(
     };
     let headers = cabecalho_idempotencia(chave);
     match api::enviar_na_sessao(srv, &ator, sessao, corpo, &headers).await {
-        Ok(_) => R::Entregue {
+        Ok(v) => R::Entregue {
             sessao: sessao.to_owned(),
             agente: None,
             cwd: None,
-            aviso: None,
+            aviso: aviso_do_aceite(&v),
         },
         Err(resp) => {
             let (st, v) = ler_corpo_resposta(*resp).await;
@@ -5719,6 +5857,116 @@ async fn entregar_nova_pelo_srv(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod testes_fila_parada {
+    use super::*;
+
+    fn copia(estado: &str, fila: Value) -> Value {
+        json!({"estado": estado, "no": "no-1", "fila": fila})
+    }
+
+    /// P-2 do motor: o que a cópia da sessão já decide antes do envio, por tipo de pedido.
+    #[test]
+    fn p2_portao_da_sessao_em_erro_e_da_fila_parada() {
+        use FilaParada::{Guarda, Recusa, SoSeReabre};
+        let queda = json!({"parada": true, "parada_por": "queda", "itens": []});
+        let pessoa = json!({"parada": true, "parada_por": "pessoa", "itens": []});
+        let laco = json!({"parada": true, "parada_por": "laco", "itens": []});
+        let antiga = json!({"parada": true, "itens": []});
+        let solta = json!({"parada": false, "itens": []});
+
+        // Fechada: ninguém entra.
+        for regra in [SoSeReabre, Guarda, Recusa] {
+            assert_eq!(
+                recusa_pela_copia(&copia("fechada", queda.clone()), regra),
+                Some(MSG_SESSAO_FECHADA_OU_ERRO),
+                "{regra:?}"
+            );
+        }
+        // Em `erro` por queda: o envio é o que reabre o agente. Passa para todos.
+        for regra in [SoSeReabre, Guarda, Recusa] {
+            assert_eq!(
+                recusa_pela_copia(&copia("erro", queda.clone()), regra),
+                None,
+                "{regra:?}"
+            );
+        }
+        // Em `erro` de propósito, sessão antiga (sem o motivo) ou sem fila parada na cópia:
+        // pedido e ordem de subida recebem a recusa de sempre; a resposta de dúvida segue.
+        for fila in [&pessoa, &laco, &antiga, &solta, &Value::Null] {
+            for regra in [SoSeReabre, Recusa] {
+                assert_eq!(
+                    recusa_pela_copia(&copia("erro", fila.clone()), regra),
+                    Some(MSG_SESSAO_FECHADA_OU_ERRO),
+                    "{regra:?} {fila}"
+                );
+            }
+            assert_eq!(
+                recusa_pela_copia(&copia("erro", fila.clone()), Guarda),
+                None,
+                "{fila}"
+            );
+        }
+        // Sessão de pé com a fila parada de propósito: só a ordem de subida é recusada antes
+        // do envio; pedido e resposta seguem, e o nó guarda.
+        for fila in [&pessoa, &laco, &antiga] {
+            assert_eq!(
+                recusa_pela_copia(&copia("livre", fila.clone()), Recusa),
+                Some(MSG_FILA_PARADA_SUBIDA),
+                "{fila}"
+            );
+            for regra in [SoSeReabre, Guarda] {
+                assert_eq!(
+                    recusa_pela_copia(&copia("livre", fila.clone()), regra),
+                    None,
+                    "{regra:?} {fila}"
+                );
+            }
+        }
+        // Sessão de pé com a fila solta, ou parada pela queda: todos passam.
+        for fila in [&solta, &queda, &Value::Null] {
+            for regra in [SoSeReabre, Guarda, Recusa] {
+                assert_eq!(
+                    recusa_pela_copia(&copia("livre", fila.clone()), regra),
+                    None,
+                    "{regra:?} {fila}"
+                );
+            }
+        }
+    }
+
+    /// O aviso do aceite separa o que roda, o que ficou guardado e o que espera por outro
+    /// motivo: é por ele que a resposta de dúvida decide `rodando`, `guardada` ou nada.
+    #[test]
+    fn p2_aviso_do_aceite_separa_roda_guardada_e_espera() {
+        let resp = |r: Value| json!({"ok": true, "resultado": r});
+        assert_eq!(
+            aviso_do_aceite(&resp(
+                json!({"situacao": "entregue_agora", "item": "i", "turno": "t"})
+            )),
+            None
+        );
+        assert_eq!(
+            aviso_do_aceite(&resp(
+                json!({"situacao": "na_fila", "item": "i", "posicao": 1})
+            )),
+            None
+        );
+        let guardada = aviso_do_aceite(&resp(
+            json!({"situacao": "na_fila", "item": "i-7", "posicao": 3, "motivo_espera": "parada"}),
+        ))
+        .unwrap();
+        assert_eq!(guardada, "guardada: fila parada · item i-7");
+        assert!(nucleo_regras::regras::aviso_eh_fila_parada(&guardada));
+        let limite = aviso_do_aceite(&resp(
+            json!({"situacao": "na_fila", "item": "i", "posicao": 1, "motivo_espera": "limite"}),
+        ))
+        .unwrap();
+        assert_eq!(limite, "na fila: limite");
+        assert!(!nucleo_regras::regras::aviso_eh_fila_parada(&limite));
     }
 }
 

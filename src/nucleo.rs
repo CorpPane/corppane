@@ -1761,6 +1761,10 @@ impl Motor {
                 "perfil": s["perfil"], "modo": s["modo"], "ultima_atividade": s["ultima_atividade"],
                 "fila": {"itens": s["fila"].as_array().map_or(0, Vec::len), "parada": s["fila_parada"]},
             });
+            // P-2: o motivo só acompanha a fila parada (sessão antiga não o tem).
+            if s["fila_parada"] == true && !s["fila_parada_por"].is_null() {
+                item["fila"]["parada_por"] = s["fila_parada_por"].clone();
+            }
             if s["interrompida"] == true {
                 item["interrompida"] = json!(true);
             }

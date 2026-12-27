@@ -2039,6 +2039,18 @@ impl ServicoAgendados {
         agora_ms: i64,
         item_id: Option<i64>,
     ) -> Result<bool, Recusa> {
+        self.fechar_com(a, agora_ms, item_id, false).await
+    }
+
+    /// [`Self::fechar`]; com `guardado`, o sino do lembrete de uma vez diz que ele ficou
+    /// guardado na fila parada da conversa, e não que foi entregue.
+    async fn fechar_com(
+        &self,
+        a: &AgendadoLinha,
+        agora_ms: i64,
+        item_id: Option<i64>,
+        guardado: bool,
+    ) -> Result<bool, Recusa> {
         let res = if !a.evento.is_empty() {
             let prox_estado = if a.evento_sempre { "armado" } else { "mandado" };
             sqlx::query(
@@ -2087,18 +2099,37 @@ impl ServicoAgendados {
         // pra si mesmo (`origem = 'agente'`) é relógio de trabalho dele: a pessoa não pediu e
         // cada entrega tocaria o sino dela.
         if fechou && a.evento.is_empty() && a.repetir == 0 && !a.de_agente {
-            self.host.avisar_sino(AvisoSinoAgenda {
-                email: a.email.clone(),
-                texto: format!("Lembrete: {}", corta_utf8(&a.texto, 60)),
-                detalhe: format!(
-                    "Entregue em {}: {}",
-                    data_hora_brt(agora_ms),
-                    corta_utf8(&a.texto, 200)
-                ),
-                grave: false,
-                caminho: "/#agendados".to_owned(),
-                chave: format!("agendado-entregue-{}", a.id),
-            });
+            let aviso = if guardado {
+                // P-2 do motor: o lembrete não rodou. A pessoa contava com ele, então o
+                // sino diz onde ele está e o que o faz rodar.
+                AvisoSinoAgenda {
+                    email: a.email.clone(),
+                    texto: format!("Lembrete guardado: {}", corta_utf8(&a.texto, 60)),
+                    detalhe: format!(
+                        "A fila da conversa está parada: o lembrete ficou guardado nela em {} \
+                         e só roda quando a fila for solta. {}",
+                        data_hora_brt(agora_ms),
+                        corta_utf8(&a.texto, 170)
+                    ),
+                    grave: true,
+                    caminho: "/#agendados".to_owned(),
+                    chave: format!("agendado-guardado-{}", a.id),
+                }
+            } else {
+                AvisoSinoAgenda {
+                    email: a.email.clone(),
+                    texto: format!("Lembrete: {}", corta_utf8(&a.texto, 60)),
+                    detalhe: format!(
+                        "Entregue em {}: {}",
+                        data_hora_brt(agora_ms),
+                        corta_utf8(&a.texto, 200)
+                    ),
+                    grave: false,
+                    caminho: "/#agendados".to_owned(),
+                    chave: format!("agendado-entregue-{}", a.id),
+                }
+            };
+            self.host.avisar_sino(aviso);
         }
         Ok(fechou)
     }
@@ -2565,6 +2596,42 @@ impl ServicoAgendados {
             "agendado-mandado",
             &id.to_string(),
             &format!("conversa {:?}", a.conversa_id),
+            agora_ms,
+        )
+        .await;
+        Ok(())
+    }
+
+    /// G8 / P-2 do motor: a ocorrência chegou à sessão e só ficou guardada, porque a fila está
+    /// parada de propósito (a pessoa parou, freio contra laço, ou sessão anterior ao motivo
+    /// da parada). Fecha como [`Self::agendado_mandado`], para a mesma ocorrência não ser
+    /// mandada de novo, mas não põe a conversa em `trabalhando`: ninguém está trabalhando
+    /// nela até alguém soltar a fila. A trilha diz `agendado-guardado`, com o motivo, e o
+    /// sino do lembrete de uma vez diz "guardado", não "entregue".
+    pub async fn agendado_guardado(
+        &self,
+        p: &PessoaAgenda,
+        id: i64,
+        motivo: &str,
+        agora_ms: i64,
+    ) -> Result<(), Recusa> {
+        let a = self.um_agendado(&p.email, id).await?;
+        if a.estado != "mandando" {
+            return Err(Recusa::conflito("Esse agendado não estava sendo mandado."));
+        }
+        if !self.fechar_com(&a, agora_ms, None, true).await? {
+            return Err(Recusa::conflito("Esse agendado não estava sendo mandado."));
+        }
+        self.anotar(
+            &p.email,
+            p.via_efetiva(),
+            "agendado-guardado",
+            &id.to_string(),
+            &format!(
+                "conversa {:?} · {}",
+                a.conversa_id,
+                corta_utf8(motivo.trim(), 160)
+            ),
             agora_ms,
         )
         .await;

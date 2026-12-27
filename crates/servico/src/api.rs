@@ -3320,8 +3320,12 @@ impl crate::nucleo::passo::EnviadorConversa for EnviadorAgendadoSrv {
 /// - Bloqueada (`409`): conta bloqueada (`identidade_divergente`, `isolamento_reprovado`),
 ///   provedor desligado no nó ou área arquivada. A pessoa ou o administrador desfazem, então
 ///   é passageira até o teto do passo (`TETO_BLOQUEADA_MS`) e depois permanente.
-/// - Recusada, permanente: sessão fechada ou em erro, e os outros `4xx` (dono ou área `403`,
+/// - Recusada, permanente: sessão fechada, e os outros `4xx` (dono ou área `403`,
 ///   provedor sem rotinas `422`, pedido inválido `400`, texto grande `413`).
+/// - Guardada (P-2 do motor): o nó aceitou e a fila da sessão está parada de propósito (a
+///   pessoa parou, freio contra laço, ou sessão anterior ao motivo da parada). A ocorrência
+///   fecha uma vez e nada abre: quem solta é a pessoa. Sessão em `erro` não é mais recusada
+///   aqui: se a fila parou porque o agente caiu, este envio é a mensagem que o reabre.
 ///
 /// Quem fala é o dono do agendado: agendado da pessoa vai como pessoa (origem `pessoa`, S-8);
 /// lembrete deixado pelo agente vai como serviço com origem `rotina` (o texto já diz que não
@@ -3343,7 +3347,8 @@ async fn entregar_agendado(
         Ok(None) => return E::Retida("sessão desconhecida neste servidor".to_owned()),
         Err(e) => return E::Retida(format!("ler a sessão: {e}")),
     };
-    if matches!(sess["estado"].as_str(), Some("fechada" | "erro")) {
+    // O texto da recusa não muda: quem classifica a falha lê esta frase.
+    if sess["estado"].as_str() == Some("fechada") {
         return E::Recusada("a sessão da conversa está fechada ou em erro".to_owned());
     }
     if !sess["turno"].is_null() {
@@ -3375,6 +3380,7 @@ async fn entregar_agendado(
         c.insert("idempotency-key", v);
     }
     match enviar_na_sessao(srv, &a, &p.sessao, &corpo, &c).await {
+        Ok(v) if guardado_em_fila_parada(&v) => E::Guardada(aviso_do_guardado(&v)),
         Ok(_) => E::Aceita,
         Err(r) => match r.status().as_u16() {
             202 => E::Retida("o nó recebeu e ainda não respondeu".to_owned()),
@@ -3488,7 +3494,12 @@ pub(crate) async fn comando_fila(
         retomada_de_erro,
         executar(&srv, &a, nome, &c, &no, nome, dados).await,
     ) {
-        Ok(v) => Ok(resposta_ok(&v)),
+        Ok(v) => {
+            if matches!(acao.as_str(), "soltar" | "promover") {
+                duvidas_guardadas_seguem(&srv, &s, &acao, &v).await;
+            }
+            Ok(resposta_ok(&v))
+        }
         Err(r) => Ok(*r),
     }
 }
@@ -4902,6 +4913,28 @@ fn parsear_autorizados(d: &Value) -> Result<Vec<String>, ErroApi> {
     Ok(lista)
 }
 
+/// O aviso de um envio que o nó só guardou ([`guardado_em_fila_parada`]): o que quem manda lê
+/// ("guardada: fila parada"), com o item da fila da sessão que guarda o envio.
+pub(crate) fn aviso_do_guardado(v: &Value) -> String {
+    let r = v.get("resultado").unwrap_or(v);
+    nucleo_regras::regras::aviso_fila_parada(r["item"].as_str())
+}
+
+/// A resposta de um `sessao.enviar` aceito diz que o pedido ficou guardado numa fila parada
+/// (`na_fila` com `motivo_espera: parada`)? É a fila que a pessoa parou, a do freio contra
+/// laço ou a de uma sessão anterior ao motivo da parada: nada roda até `fila.soltar`. A fila
+/// parada pela queda do agente não chega aqui assim: o próprio envio a solta (P-2 do motor).
+pub(crate) fn guardado_em_fila_parada(v: &Value) -> bool {
+    let r = v.get("resultado").unwrap_or(v);
+    r["situacao"] == "na_fila" && r["motivo_espera"] == "parada"
+}
+
+/// A cópia da sessão neste servidor diz que a fila parou pela queda do agente
+/// (`fila.parada_por: queda`)? Só essa parada se desfaz com o `sessao.enviar` seguinte.
+pub(crate) fn fila_parada_por_queda(sess: &Value) -> bool {
+    sess["fila"]["parada"] == true && sess["fila"]["parada_por"] == "queda"
+}
+
 /// Limpa `estado = "erro"` para `"livre"` antes de retomar uma sessão via `sessao.enviar` ou
 /// `fila.soltar`, permitindo `credencial.emitir` durante a reabertura sem abrir brecha para
 /// `"fechada"` nem mexer no estado em replays idempotentes.
@@ -4966,10 +4999,14 @@ fn finalizar_retomada_erro(
 ) -> Result<Value, Box<Response>> {
     match resultado {
         Ok(v) => {
-            if v.get("repetida").and_then(Value::as_bool) == Some(true)
-                && let Some(ultimo_evento_antes) = retomada_de_erro
-            {
-                reverter_retomada_erro(srv, s, no, ultimo_evento_antes);
+            if let Some(ultimo_evento_antes) = retomada_de_erro {
+                if guardado_em_fila_parada(&v) {
+                    // P-2 do motor: o nó só guardou o envio numa fila parada de propósito.
+                    // O agente não reabre, e a sessão segue em `erro` no nó.
+                    reverter_guardado_no_banco(&srv.banco, s, no, ultimo_evento_antes);
+                } else if v.get("repetida").and_then(Value::as_bool) == Some(true) {
+                    reverter_retomada_erro(srv, s, no, ultimo_evento_antes);
+                }
             }
             Ok(v)
         }
@@ -5011,9 +5048,165 @@ fn reverter_retomada_erro_no_banco(
     });
 }
 
+/// [`reverter_retomada_erro_no_banco`] para o envio que o nó só guardou numa fila parada de
+/// propósito. O `fila.mudou` desse mesmo envio pode chegar antes da resposta e mudar o
+/// `ultimo_evento_id`; aí vale a fila ainda parada na cópia, sinal de que ninguém a soltou
+/// nesse meio tempo (quem solta reabre o agente, e a cópia tem de seguir `livre`).
+fn reverter_guardado_no_banco(
+    banco_dados: &banco::Banco,
+    s: &str,
+    no: &str,
+    ultimo_evento_antes: Option<Value>,
+) {
+    let s_tx = s.to_owned();
+    let no_tx = no.to_owned();
+    let _ = banco_dados.transacao(move |tx| {
+        let Some(mut cur) = banco::ler::<Value>(tx, SESSOES, &s_tx)? else {
+            return Ok(());
+        };
+        if cur["no"] == no_tx.as_str()
+            && cur["estado"].as_str() == Some("livre")
+            && (cur.get("ultimo_evento_id") == ultimo_evento_antes.as_ref()
+                || cur["fila"]["parada"] == true)
+        {
+            cur["estado"] = json!("erro");
+            banco::gravar(tx, SESSOES, &s_tx, &cur)?;
+        }
+        Ok(())
+    });
+}
+
+/// P-2 do motor: a fila parada de propósito guarda respostas de dúvida, e essas dúvidas ficam
+/// em `guardada`. Solta a fila (`fila.soltar`, ou o `fila.promover` que roda o item e destrava
+/// o resto), as respostas seguem para o agente na ordem e as dúvidas passam a `entregue`. O
+/// `fila.promover` nem sempre solta: o que só injeta o item no turno em curso (`injetado`)
+/// vale só para a dúvida daquele item, e o que só leva o item à frente de uma fila que segue
+/// parada (`na_fila` com `motivo_espera: parada`) não muda dúvida nenhuma. Falha aqui não
+/// desfaz o comando: fica no registro.
+async fn duvidas_guardadas_seguem(srv: &Arc<Srv>, sessao: &str, acao: &str, v: &Value) {
+    let Some(n) = srv.nucleo() else {
+        return;
+    };
+    let r = v.get("resultado").unwrap_or(v);
+    let so_o_item = if acao != "promover" {
+        None
+    } else if guardado_em_fila_parada(v) {
+        return;
+    } else if r["injetado"] == true {
+        match r["item"].as_str() {
+            Some(i) => Some(i),
+            None => return,
+        }
+    } else {
+        None
+    };
+    if let Err(e) = n
+        .regras
+        .duvidas_guardadas_seguiram(
+            sessao,
+            so_o_item,
+            "servidor",
+            crate::nucleo::estado::agora_ms(),
+        )
+        .await
+    {
+        util::registrar(&format!(
+            "fila {acao}: as dúvidas guardadas da sessão não passaram a entregue ({})",
+            e.mensagem
+        ));
+    }
+}
+
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    /// P-2 do motor: o envio que o nó só guardou devolve a cópia a `erro` mesmo quando o
+    /// `fila.mudou` dele chegou antes da resposta; se alguém soltou a fila no meio, não.
+    #[test]
+    fn p2_envio_guardado_devolve_a_copia_a_erro() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let b = banco::Banco::abrir(dir.path()).unwrap();
+        let gravar = |fila: Value, ultimo: i64| {
+            b.transacao(move |tx| {
+                banco::gravar(
+                    tx,
+                    SESSOES,
+                    "ses-p2",
+                    &json!({
+                        "id": "ses-p2",
+                        "no": "no-1",
+                        "estado": "livre",
+                        "ultimo_evento_id": ultimo,
+                        "fila": fila,
+                    }),
+                )
+            })
+            .unwrap();
+        };
+        let estado = || {
+            let lida: Value = b.ler(SESSOES, "ses-p2").unwrap().unwrap();
+            lida["estado"].clone()
+        };
+        // O `fila.mudou` do envio guardado chegou antes da resposta: o evento andou (7 -> 8)
+        // e a fila segue parada.
+        gravar(json!({"parada": true, "itens": [{"item": "i1"}]}), 8);
+        reverter_guardado_no_banco(&b, "ses-p2", "no-1", Some(json!(7)));
+        assert_eq!(estado(), json!("erro"));
+        // Sem evento no meio, volta pelo `ultimo_evento_id` igual, como a reversão antiga.
+        gravar(json!({"parada": false, "itens": []}), 7);
+        reverter_guardado_no_banco(&b, "ses-p2", "no-1", Some(json!(7)));
+        assert_eq!(estado(), json!("erro"));
+        // Alguém soltou a fila no meio (evento novo, fila solta): a cópia segue `livre`.
+        gravar(json!({"parada": false, "itens": []}), 9);
+        reverter_guardado_no_banco(&b, "ses-p2", "no-1", Some(json!(7)));
+        assert_eq!(estado(), json!("livre"));
+        // Outro nó: nada muda.
+        gravar(json!({"parada": true, "itens": []}), 7);
+        reverter_guardado_no_banco(&b, "ses-p2", "no-2", Some(json!(7)));
+        assert_eq!(estado(), json!("livre"));
+    }
+
+    #[test]
+    fn p2_resposta_do_no_diz_se_so_guardou() {
+        let guardada = json!({"ok": true, "resultado": {
+            "situacao": "na_fila", "item": "i-9", "posicao": 2, "motivo_espera": "parada"}});
+        assert!(guardado_em_fila_parada(&guardada));
+        assert_eq!(
+            aviso_do_guardado(&guardada),
+            "guardada: fila parada · item i-9"
+        );
+        // Na fila por outro motivo, ou atrás de um turno, não é guardada.
+        for r in [
+            json!({"situacao": "na_fila", "item": "i", "motivo_espera": "limite"}),
+            json!({"situacao": "na_fila", "item": "i", "posicao": 1}),
+            json!({"situacao": "entregue_agora", "item": "i", "turno": "t"}),
+        ] {
+            assert!(
+                !guardado_em_fila_parada(&json!({"ok": true, "resultado": r})),
+                "{r}"
+            );
+        }
+        // A cópia da sessão: só `parada_por: queda` é a fila que o envio seguinte solta.
+        assert!(fila_parada_por_queda(
+            &json!({"fila": {"parada": true, "parada_por": "queda"}})
+        ));
+        for f in [
+            json!({"parada": true}),
+            json!({"parada": true, "parada_por": "pessoa"}),
+            json!({"parada": true, "parada_por": "laco"}),
+            json!({"parada": true, "parada_por": "anfitriao_vivo"}),
+            json!({"parada": false, "parada_por": "queda"}),
+            Value::Null,
+        ] {
+            assert!(!fila_parada_por_queda(&json!({"fila": f})), "{f}");
+        }
+    }
 
     #[test]
     fn bf17_parsear_autorizados_recusa_nao_string_sem_descartar() {

@@ -380,6 +380,7 @@
       "required": ["parada", "itens"],
       "properties": {
         "parada": { "type": "boolean", "description": "M-23: fila parada só anda com fila.soltar" },
+        "parada_por": { "type": "string", "description": "P-2: por que a fila está parada; só acompanha parada = true. Lista aberta, hoje pessoa, laco, queda e anfitriao_vivo; valor desconhecido vale como parada de propósito. pessoa: sessao.parar (M-23). laco: teto de turnos espontâneos seguidos (C12-09.4). queda: o agente caiu ou não abriu, a troca de modo falhou antes de entregar o item, ou o motor voltou com um turno aberto (M-57, M-58). anfitriao_vivo: anfitrião vivo que este motor não adotou (ADR-001). Só a parada por queda se desfaz sozinha, com o sessao.enviar seguinte; as outras esperam fila.soltar ou fila.promover. Ausente com a fila parada: sessão gravada antes deste campo, parada de propósito, que também só anda com fila.soltar ou fila.promover" },
         "motivo_espera": { "type": "string", "description": "Por que a fila não anda agora (M-25, M-72): teto_sessoes, teto_memoria, eventos_retidos, disco_cheio, limite, parada" },
         "itens": { "type": "array", "items": { "$ref": "#/$defs/item_fila" } }
       }
@@ -690,7 +691,7 @@
               "ultima_atividade": { "$ref": "#/$defs/hora" },
               "hibernada_em": { "$ref": "#/$defs/hora", "description": "Revisão 6: instante em que a sessão hibernou por ociosidade" },
               "anfitriao_persistente": { "type": "boolean", "description": "Revisão 6: sessão sob processo anfitrião persistente vivo" },
-              "fila": { "type": "object", "properties": { "itens": { "type": "integer" }, "parada": { "type": "boolean" } } }
+              "fila": { "type": "object", "properties": { "itens": { "type": "integer" }, "parada": { "type": "boolean" }, "parada_por": { "type": "string", "description": "P-2: motivo da fila parada, como em #/$defs/fila (pessoa, laco, queda, anfitriao_vivo); só queda se desfaz sozinha, e ausente é sessão gravada antes do campo (parada de propósito)" } } }
             }
           }
         }

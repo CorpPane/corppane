@@ -136,6 +136,21 @@ impl FerramentasConversa {
             _ => "",
         };
         let numero = r.troca.map(|n| format!(" #{n}")).unwrap_or_default();
+        // P-2 do motor: a fila de lá está parada de propósito e a mensagem só ficou
+        // guardada. Dizer "entregue" faria quem mandou esperar por um trabalho que não começou.
+        if r.entregue == nucleo_equipe::empresa::ENTREGUE_FILA_PARADA {
+            let fim = if r.fechou_aberta {
+                " Valeu como a tua resposta final: o pedido de lá está fechado."
+            } else if ent.espera_resposta {
+                " A resposta de lá só vem depois que a fila for solta."
+            } else {
+                ""
+            };
+            return Ok(format!(
+                "Mensagem{numero} guardada: fila parada na conversa {}. Ela não está trabalhando: a mensagem só roda quando a pessoa soltar a fila de lá.{fim}",
+                r.conversa
+            ));
+        }
         let fim = if r.fechou_aberta {
             " Valeu como a tua resposta final: o pedido de lá está fechado."
         } else if ent.espera_resposta {
@@ -192,6 +207,16 @@ impl FerramentasConversa {
                 "Sub chat #{} (\"{}\"{para}, nível {}) está na fila de abertura e abre sozinho; {volta} Não repita a chamada.",
                 r.subchat, r.titulo, r.nivel
             ),
+            // P-2 do motor: a conversa reaproveitada está com a fila parada de propósito.
+            _ if r.entregue == nucleo_equipe::empresa::ENTREGUE_FILA_PARADA => format!(
+                "Sub chat #{} (\"{}\"{para}, conversa {}, nível {}) guardada: fila parada. A conversa que já existia não está trabalhando: o pedido só roda quando a pessoa soltar a fila de lá. Não repita a chamada.",
+                r.subchat,
+                r.titulo,
+                r.conversa
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".to_owned()),
+                r.nivel,
+            ),
             modo => format!(
                 "Sub chat #{} aberto: \"{}\" (conversa {}, {}{para}, {}, nível {}; entregue: {}). Ele já está trabalhando, e {volta}",
                 r.subchat,
@@ -239,6 +264,16 @@ impl FerramentasConversa {
             "enfileirada" | "abrindo" => format!(
                 "Troca #{} pra @{} entrou na fila e sai sozinha; a resposta volta automaticamente pra cá quando @{} concluir. Não repita a chamada.",
                 r.troca, r.para, r.para
+            ),
+            // P-2 do motor: a conversa que ele já tinha está com a fila parada de propósito.
+            _ if r.entregue == nucleo_equipe::empresa::ENTREGUE_FILA_PARADA => format!(
+                "Troca #{} pra @{} guardada: fila parada ({}, conversa #{}). A conversa de lá não está trabalhando: a troca só roda quando a pessoa soltar a fila, e a resposta volta pra cá depois disso. Não repita a chamada.",
+                r.troca,
+                r.para,
+                r.agente.as_deref().unwrap_or("agente"),
+                r.conversa
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".to_owned()),
             ),
             modo => format!(
                 "Troca #{} enviada pra @{} ({}, conversa #{}, {}, entregue: {}). Quando @{} fechar o turno, a resposta volta automaticamente pra cá.",

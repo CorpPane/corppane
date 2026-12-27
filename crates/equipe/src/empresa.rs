@@ -470,6 +470,12 @@ impl Funcionario {
 /// a tela leu.
 pub const MSG_VERSAO_DIVERGENTE: &str = "A ficha mudou no servidor depois que a tela leu.";
 
+/// Volta de [`DespachanteConversas::enviar_conversa`] quando o motor aceitou a mensagem e só a
+/// guardou: a fila da sessão está parada de propósito (a pessoa parou, freio contra laço, ou
+/// sessão anterior ao motivo da parada) e nada roda até alguém soltar a fila (P-2 do motor).
+/// Quem manda lê "guardada: fila parada", e a conversa de destino não vira `trabalhando`.
+pub const ENTREGUE_FILA_PARADA: &str = "parada";
+
 /// DTO de criação/edição parcial de funcionário (campos `None` em edição preservam valor no banco).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2821,17 +2827,21 @@ impl ServicoEquipe {
                         de,
                     })
                     .await?;
-                sqlx::query(
-                    "UPDATE conversas SET situacao = 'trabalhando', situacao_em = ?, situacao_de = 'app', \
-                     espera = '', limite = '', ultima_atividade = ?, atualizado_em = ? WHERE id = ?",
-                )
-                .bind(agora_ms)
-                .bind(agora_ms)
-                .bind(agora_ms)
-                .bind(conv.id)
-                .execute(&self.pool_nucleo)
-                .await
-                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                // P-2 do motor: `"parada"` é a mensagem que só ficou guardada numa fila parada
+                // de propósito. Ninguém está trabalhando na conversa até alguém soltar a fila.
+                if entregue != ENTREGUE_FILA_PARADA {
+                    sqlx::query(
+                        "UPDATE conversas SET situacao = 'trabalhando', situacao_em = ?, situacao_de = 'app', \
+                         espera = '', limite = '', ultima_atividade = ?, atualizado_em = ? WHERE id = ?",
+                    )
+                    .bind(agora_ms)
+                    .bind(agora_ms)
+                    .bind(agora_ms)
+                    .bind(conv.id)
+                    .execute(&self.pool_nucleo)
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                }
                 return Ok((conv, "existente", entregue));
             }
             conv_fio_cheia = conversa_do_fio(

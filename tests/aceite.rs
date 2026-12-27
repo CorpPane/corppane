@@ -2386,3 +2386,973 @@ async fn t_falha_sessao_abrir_nao_trava_idempotencia_ao_rotacionar_perfil() {
     assert_eq!(r4["ok"], false, "{r4}");
     assert_eq!(r4["erro"]["codigo"], "contrato.conflito_idempotencia", "{r4}");
 }
+
+// ------------------------------------------- P-2: fila parada depois da queda
+
+/// Roteiro dos testes do P-2: um passo que morre quando o teste manda, um
+/// lento e um que chama a ferramenta pela ponte.
+const ROTEIRO_P2: &str = r#"
+[[passo]]
+quando = "morra"
+acoes = [ { tipo = "esperar_arquivo", caminho = "pode-morrer" }, { tipo = "morrer" } ]
+
+[[passo]]
+quando = "lento"
+acoes = [ { tipo = "esperar", ms = 30000 } ]
+
+[[passo]]
+quando = "use"
+acoes = [ { tipo = "chamar_mcp", servidor = "ferr", ferramenta = "eco" } ]
+"#;
+
+/// `CONFIG_PADRAO` com o anfitrião persistente ligado (ADR-001).
+const CONFIG_P2_ANFITRIAO: &str = r#"
+prazo_permissao_s = 30
+prazo_parada_apos_cancelar_s = 1
+reconexao_inicial_s = 0.2
+reconexao_teto_s = 2
+sinal_de_vida_s = 3600
+anfitriao_persistente = true
+"#;
+
+/// `sessao.enviar` com a origem dada; devolve o `resultado`.
+async fn enviar_de(a: &mut Ambiente, sessao: &str, texto: &str, origem: &str) -> Value {
+    let r = a
+        .cmd(
+            "sessao.enviar",
+            json!({"sessao": sessao, "texto": texto, "origem": origem}),
+        )
+        .await;
+    assert_eq!(r["ok"], true, "sessao.enviar falhou: {r}");
+    r["resultado"].clone()
+}
+
+fn inicios_de(a: &Ambiente, sessao: &str) -> Vec<Value> {
+    a.eventos_de(sessao)
+        .into_iter()
+        .filter(|e| e["nome"] == "turno.inicio")
+        .collect()
+}
+
+async fn fila_de(a: &Ambiente, sessao: &str) -> Value {
+    a.ler("fila.listar", json!({"sessao": sessao})).await["resultado"]["fila"].clone()
+}
+
+/// Espera o agente da sessão cair (`agente.morreu`) e devolve o evento.
+async fn queda_do_agente(a: &Ambiente, sessao: &str) -> Value {
+    a.evento(20 * S, "queda do agente", |e| {
+        e["nome"] == "erro" && e["sessao"] == sessao && e["dados"]["codigo"] == "agente.morreu"
+    })
+    .await
+}
+
+/// Abre a sessão, começa um turno que morre quando o teste manda, põe um
+/// pedido na fila e derruba o agente. Devolve `(sessão, item que ficou na fila)`.
+async fn sessao_que_caiu_com_um_na_fila(a: &mut Ambiente, extra: Value) -> (String, String) {
+    let s = a.abrir(extra).await;
+    let t1 = a.enviar(&s, "morra no meio").await["turno"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let segundo = a.enviar(&s, "segundo, na fila").await;
+    assert_eq!(segundo["posicao"], 1, "{segundo}");
+    let item = segundo["item"].as_str().unwrap().to_owned();
+    std::fs::write(a.projeto.join("pode-morrer"), "").unwrap();
+    queda_do_agente(a, &s).await;
+    assert_eq!(
+        a.fim_de_turno(&s, &t1).await["dados"]["motivo"],
+        "cancelado"
+    );
+    (s, item)
+}
+
+/// P-2: o agente caiu com um pedido na fila. Sem mensagem nova, o pedido
+/// espera (como no teste 6). A mensagem seguinte, de qualquer origem, reabre
+/// o agente e a fila anda na ordem, sem refazer o turno interrompido.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tp2_01_queda_e_mensagem_reabre_e_a_fila_anda_na_ordem() {
+    let mut a = Ambiente::novo("tp2-01").await;
+    a.roteiro(ROTEIRO_P2);
+    a.subir().await;
+    let (s, item2) = sessao_que_caiu_com_um_na_fila(&mut a, json!({})).await;
+
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], true, "{f}");
+    assert_eq!(f["parada_por"], "queda", "{f}");
+    assert_eq!(f["itens"].as_array().unwrap().len(), 1, "{f}");
+    let l = a.ler("sessao.listar", json!({})).await;
+    let minha = l["resultado"]["sessoes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["sessao"] == s)
+        .unwrap()
+        .clone();
+    assert_eq!(minha["estado"], "erro", "{minha}");
+    assert_eq!(minha["fila"]["parada"], true, "{minha}");
+    assert_eq!(minha["fila"]["parada_por"], "queda", "{minha}");
+    // A queda deixa uma linha no registro do motor, com a sessão e o motivo.
+    let linha =
+        format!("motor: fila da sessão {s} parada por queda: agente.morreu (o agente caiu)");
+    assert!(
+        a.log().contains(&linha),
+        "sem a linha da queda: {}",
+        a.log()
+    );
+    // Sem mensagem nova, o que já estava na fila espera.
+    tokio::time::sleep(2 * S).await;
+    assert_eq!(
+        inicios_de(&a, &s).len(),
+        1,
+        "a fila andou sozinha depois da queda"
+    );
+
+    let terceiro = enviar_de(&mut a, &s, "terceiro, depois da queda", "colega").await;
+    assert_eq!(terceiro["situacao"], "na_fila", "{terceiro}");
+    assert_eq!(terceiro["posicao"], 2, "{terceiro}");
+    assert!(terceiro.get("motivo_espera").is_none(), "{terceiro}");
+    let item3 = terceiro["item"].as_str().unwrap().to_owned();
+    let ini2 = a
+        .evento(30 * S, "o que estava na fila roda primeiro", |e| {
+            e["nome"] == "turno.inicio" && e["dados"]["item"] == item2.as_str()
+        })
+        .await;
+    let ini3 = a
+        .evento(30 * S, "a mensagem nova roda depois", |e| {
+            e["nome"] == "turno.inicio" && e["dados"]["item"] == item3.as_str()
+        })
+        .await;
+    assert!(seq(&ini2) < seq(&ini3), "a fila andou fora de ordem");
+    let t3 = ini3["dados"]["turno"].as_str().unwrap().to_owned();
+    assert_eq!(a.fim_de_turno(&s, &t3).await["dados"]["motivo"], "fim");
+
+    // O turno interrompido não é refeito: três turnos, e o agente recebeu o
+    // pedido que caiu uma vez só.
+    let inicios = inicios_de(&a, &s);
+    assert_eq!(inicios.len(), 3, "{inicios:?}");
+    assert_eq!(
+        inicios
+            .iter()
+            .filter(|e| e["dados"]["pedido"]["texto"] == "morra no meio")
+            .count(),
+        1
+    );
+    assert_eq!(
+        a.agente_recebeu("session/prompt")
+            .iter()
+            .filter(|p| p.to_string().contains("morra no meio"))
+            .count(),
+        1,
+        "o turno interrompido foi refeito"
+    );
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], false, "{f}");
+    assert!(f.get("parada_por").is_none(), "{f}");
+    assert!(f["itens"].as_array().unwrap().is_empty(), "{f}");
+}
+
+/// P-2: a fila que a pessoa parou guarda o que chega, de qualquer origem, até
+/// `fila.soltar`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tp2_02_parar_e_mensagem_fica_guardada() {
+    let mut a = Ambiente::novo("tp2-02").await;
+    a.roteiro(ROTEIRO_P2);
+    a.subir().await;
+    let s = a.abrir(json!({})).await;
+    let t = a.enviar(&s, "lento 1").await["turno"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = a.cmd("sessao.parar", json!({"sessao": s})).await;
+    assert_eq!(r["resultado"]["situacao"], "cancelado", "{r}");
+    assert_eq!(a.fim_de_turno(&s, &t).await["dados"]["motivo"], "cancelado");
+
+    for origem in ["colega", "pessoa", "rotina", "aplicativo"] {
+        let r = enviar_de(&mut a, &s, &format!("depois do parar, de {origem}"), origem).await;
+        assert_eq!(r["situacao"], "na_fila", "{origem}: {r}");
+        assert_eq!(r["motivo_espera"], "parada", "{origem}: {r}");
+    }
+    tokio::time::sleep(2 * S).await;
+    assert_eq!(
+        inicios_de(&a, &s).len(),
+        1,
+        "a fila andou com a sessão parada pela pessoa"
+    );
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], true, "{f}");
+    assert_eq!(f["parada_por"], "pessoa", "{f}");
+    assert_eq!(f["itens"].as_array().unwrap().len(), 4, "{f}");
+
+    let r = a.cmd("fila.soltar", json!({"sessao": s})).await;
+    assert_eq!(r["resultado"]["situacao"], "andando", "{r}");
+    a.evento(15 * S, "o primeiro guardado roda", |e| {
+        e["nome"] == "turno.inicio"
+            && e["sessao"] == s
+            && e["dados"]["pedido"]["texto"] == "depois do parar, de colega"
+    })
+    .await;
+}
+
+/// P-2 (armadilha do M-74): a pessoa para, o agente não obedece e o motor o
+/// encerra. Isso chega como queda, e a queda não pode apagar a parada da
+/// pessoa: a mensagem seguinte fica guardada.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tp2_03_parar_morte_do_agente_e_mensagem_fica_guardada() {
+    let mut a = Ambiente::novo("tp2-03").await;
+    a.roteiro(
+        "ignorar_cancelamento = true\n[[passo]]\nquando = \"lento\"\nacoes = [ { tipo = \"esperar\", ms = 30000 } ]\n",
+    );
+    a.subir().await;
+    let s = a.abrir(json!({})).await;
+    let t = a.enviar(&s, "lento 1").await["turno"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let item2 = a.enviar(&s, "segundo, na fila").await["item"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = a.cmd("sessao.parar", json!({"sessao": s})).await;
+    assert_eq!(r["resultado"]["situacao"], "cancelado", "{r}");
+    assert_eq!(a.fim_de_turno(&s, &t).await["dados"]["motivo"], "cancelado");
+    // O agente ignorou o cancelamento: o motor encerra os processos (M-74).
+    a.evento(15 * S, "agente encerrado pelo motor", |e| {
+        e["nome"] == "sessao.estado" && e["sessao"] == s && e["dados"]["estado"] == "erro"
+    })
+    .await;
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], true, "{f}");
+    assert_eq!(f["parada_por"], "pessoa", "{f}");
+    assert!(
+        !a.log().contains("parada por queda"),
+        "a fila que a pessoa parou foi anotada como queda"
+    );
+
+    let r = enviar_de(&mut a, &s, "depois do parar e da morte", "colega").await;
+    assert_eq!(r["situacao"], "na_fila", "{r}");
+    assert_eq!(r["motivo_espera"], "parada", "{r}");
+    tokio::time::sleep(2 * S).await;
+    assert_eq!(
+        inicios_de(&a, &s).len(),
+        1,
+        "a queda apagou a parada da pessoa"
+    );
+    assert_eq!(
+        a.agente_recebeu("initialize").len(),
+        1,
+        "o agente reabriu com a fila parada pela pessoa"
+    );
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], true, "{f}");
+    assert_eq!(f["parada_por"], "pessoa", "{f}");
+    assert_eq!(f["itens"].as_array().unwrap().len(), 2, "{f}");
+
+    // O botão continua soltando.
+    let r = a.cmd("fila.soltar", json!({"sessao": s})).await;
+    assert_eq!(r["ok"], true, "{r}");
+    a.evento(30 * S, "o que estava na fila roda", |e| {
+        e["nome"] == "turno.inicio" && e["dados"]["item"] == item2.as_str()
+    })
+    .await;
+}
+
+/// P-2: sessão gravada antes de existir o motivo da parada (fila parada sem
+/// `fila_parada_por`) vale como parada de propósito, mesmo tendo sido queda:
+/// a mensagem fica guardada e nada abre. É o que segura as filas que já
+/// estavam paradas na subida.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tp2_04_sessao_antiga_sem_motivo_fica_guardada() {
+    let mut a = Ambiente::novo("tp2-04").await;
+    a.roteiro(ROTEIRO_P2);
+    a.subir().await;
+    let (s, item2) = sessao_que_caiu_com_um_na_fila(&mut a, json!({})).await;
+    assert_eq!(fila_de(&a, &s).await["parada_por"], "queda");
+
+    // Volta a sessão ao formato de antes: fila parada, sem o motivo.
+    a.matar_motor().await;
+    {
+        let arm = motor::armazenamento::Armazenamento::abrir(
+            &a.pastas(),
+            std::sync::Arc::new(motor::mascara::Mascara::nova()),
+            motor::politica::Config::carregar(&a.pastas().config.join("config.toml")),
+        )
+        .unwrap();
+        let mut reg = arm.sessao(&s).unwrap().unwrap();
+        assert_eq!(reg["fila_parada"], true, "{reg}");
+        assert_eq!(reg["fila_parada_por"], "queda", "{reg}");
+        reg.as_object_mut().unwrap().remove("fila_parada_por");
+        arm.escrever(|t| t.sessao(&s, &reg)).unwrap();
+    }
+    a.subir().await;
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], true, "{f}");
+    assert!(f.get("parada_por").is_none(), "{f}");
+    assert_eq!(f["itens"].as_array().unwrap().len(), 1, "{f}");
+
+    let aberturas = a.agente_recebeu("initialize").len();
+    for origem in ["colega", "pessoa", "rotina", "aplicativo"] {
+        let r = enviar_de(
+            &mut a,
+            &s,
+            &format!("para a sessão antiga, de {origem}"),
+            origem,
+        )
+        .await;
+        assert_eq!(r["situacao"], "na_fila", "{origem}: {r}");
+        assert_eq!(r["motivo_espera"], "parada", "{origem}: {r}");
+    }
+    tokio::time::sleep(2 * S).await;
+    assert_eq!(
+        inicios_de(&a, &s).len(),
+        1,
+        "a fila de uma sessão antiga andou sozinha"
+    );
+    assert_eq!(
+        a.agente_recebeu("initialize").len(),
+        aberturas,
+        "o agente de uma sessão antiga reabriu sozinho"
+    );
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], true, "{f}");
+    assert!(f.get("parada_por").is_none(), "{f}");
+    assert_eq!(f["itens"].as_array().unwrap().len(), 5, "{f}");
+
+    // `fila.soltar` segue valendo para ela.
+    let r = a.cmd("fila.soltar", json!({"sessao": s})).await;
+    assert_eq!(r["ok"], true, "{r}");
+    a.evento(30 * S, "o que estava na fila roda", |e| {
+        e["nome"] == "turno.inicio" && e["dados"]["item"] == item2.as_str()
+    })
+    .await;
+}
+
+/// Devolve a CPU ao processo quando sai de escopo, mesmo se o teste falhar.
+struct Continuar(i32);
+
+impl Drop for Continuar {
+    fn drop(&mut self) {
+        // SAFETY: SIGCONT num processo aberto por este teste.
+        unsafe {
+            libc::kill(self.0, libc::SIGCONT);
+        }
+    }
+}
+
+/// O anfitrião demora a confirmar o começo do turno (máquina carregada): o
+/// motor espera em vez de derrubar o agente, e o pedido roda uma vez só.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tp2_05_anfitriao_lento_para_comecar_nao_derruba_nem_duplica() {
+    let mut a = Ambiente::novo("tp2-05").await;
+    a.config_local(CONFIG_P2_ANFITRIAO);
+    a.subir().await;
+    let s = a.abrir(json!({})).await;
+    let desc = a
+        .descritor_anfitriao(&s)
+        .expect("descritor do anfitrião da sessão");
+    // O anfitrião fica 7 s sem CPU: mais que os 5 s que o motor esperava antes.
+    let pid = desc.pid_anfitriao;
+    let _volta = Continuar(pid);
+    // SAFETY: SIGSTOP no anfitrião aberto por este teste.
+    unsafe {
+        libc::kill(pid, libc::SIGSTOP);
+    }
+    let acorda = tokio::spawn(async move {
+        tokio::time::sleep(7 * S).await;
+        // SAFETY: SIGCONT no mesmo processo.
+        unsafe {
+            libc::kill(pid, libc::SIGCONT);
+        }
+    });
+    let r = a
+        .cmd(
+            "sessao.enviar",
+            json!({"sessao": s, "texto": "depois da espera", "origem": "pessoa"}),
+        )
+        .await;
+    acorda.await.unwrap();
+    assert_eq!(r["ok"], true, "o motor desistiu do anfitrião lento: {r}");
+    assert_eq!(r["resultado"]["situacao"], "entregue_agora", "{r}");
+    let t = r["resultado"]["turno"].as_str().unwrap().to_owned();
+    assert_eq!(a.fim_de_turno(&s, &t).await["dados"]["motivo"], "fim");
+    assert_eq!(
+        a.agente_recebeu("session/prompt").len(),
+        1,
+        "o pedido chegou ao agente mais de uma vez"
+    );
+    assert_eq!(
+        a.agente_recebeu("initialize").len(),
+        1,
+        "o agente foi derrubado e reaberto"
+    );
+    let erros: Vec<Value> = a
+        .eventos_de(&s)
+        .into_iter()
+        .filter(|e| e["nome"] == "erro")
+        .collect();
+    assert!(erros.is_empty(), "{erros:?}");
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], false, "{f}");
+    assert_eq!(inicios_de(&a, &s).len(), 1);
+}
+
+/// O agente não abre depois da queda: a credencial e a ponte que a tentativa
+/// ligou saem com ela (nenhum `credencial.emitir` novo depois da falha). Na
+/// mensagem seguinte o agente abre com credencial nova e a ferramenta responde.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tp2_06_agente_que_nao_abre_larga_a_ponte_e_volta_com_as_ferramentas() {
+    let mut a = Ambiente::novo("tp2-06").await;
+    let ferr = FerramentasFalso::novo(&a.aut.localhost, a.srv.clone()).await;
+    a.roteiro(ROTEIRO_P2);
+    a.subir().await;
+    let validade = a.srv.estado().validade_cred;
+    let s = a
+        .abrir(json!({"servidores_ferramentas": [{"nome": "ferr", "url": ferr.url(), "ferramentas": ["eco"]}]}))
+        .await;
+    let t1 = a.enviar(&s, "morra no meio").await["turno"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::write(a.projeto.join("pode-morrer"), "").unwrap();
+    let queda = queda_do_agente(&a, &s).await;
+    a.fim_de_turno(&s, &t1).await;
+    let todas_revogadas = |a: &Ambiente| {
+        a.srv
+            .estado()
+            .creds
+            .iter()
+            .all(|c| c.sessao != s || c.revogada)
+    };
+    a.esperar(5 * S, "revogação na queda", || todas_revogadas(&a))
+        .await;
+    let emitidas = |a: &Ambiente| {
+        a.srv
+            .estado()
+            .pedidos
+            .iter()
+            .filter(|p| p["nome"] == "credencial.emitir" && p["dados"]["sessao"] == s.as_str())
+            .count()
+    };
+
+    // O agente não abre: o roteiro inválido derruba o processo na partida.
+    a.roteiro("isto não é um roteiro = = =");
+    a.srv.estado().validade_cred = Duration::from_secs(4);
+    let antes = emitidas(&a);
+    let r = enviar_de(&mut a, &s, "use a ferramenta", "colega").await;
+    assert_eq!(r["situacao"], "na_fila", "{r}");
+    a.evento(60 * S, "o agente não abriu", |e| {
+        e["nome"] == "erro"
+            && e["sessao"] == s
+            && seq(e) > seq(&queda)
+            && e["dados"]["codigo"] == "agente.falhou_ao_iniciar"
+    })
+    .await;
+    // O serviço recusa credencial a sessão em erro: a ponte, se ficasse viva,
+    // pediria de novo a cada vencimento.
+    a.srv.estado().recusar_credencial_ferramentas = Some("sessão em erro".into());
+    a.esperar(5 * S, "revogação depois da falha", || todas_revogadas(&a))
+        .await;
+    let depois_da_falha = emitidas(&a);
+    assert_eq!(
+        depois_da_falha,
+        antes + 1,
+        "a tentativa de abrir pede uma credencial"
+    );
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    assert_eq!(
+        emitidas(&a),
+        depois_da_falha,
+        "a ponte seguiu pedindo credencial depois de o agente não abrir"
+    );
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], true, "{f}");
+    assert_eq!(f["parada_por"], "queda", "{f}");
+    assert_eq!(f["itens"].as_array().unwrap().len(), 1, "{f}");
+    let linha = format!(
+        "motor: fila da sessão {s} parada por queda: agente.falhou_ao_iniciar (o agente não abriu)"
+    );
+    assert!(
+        a.log().contains(&linha),
+        "sem a linha da queda: {}",
+        a.log()
+    );
+
+    // A mensagem seguinte dá outra tentativa: agora o agente abre.
+    a.srv.estado().recusar_credencial_ferramentas = None;
+    a.srv.estado().validade_cred = validade;
+    a.roteiro(ROTEIRO_P2);
+    let r = enviar_de(&mut a, &s, "e agora", "pessoa").await;
+    assert_eq!(r["situacao"], "na_fila", "{r}");
+    assert!(r.get("motivo_espera").is_none(), "{r}");
+    let item_agora = r["item"].as_str().unwrap().to_owned();
+    a.esperar(30 * S, "chamada no servidor de ferramentas", || {
+        ferr.chamadas
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c["pedido"]["method"] == "tools/call")
+    })
+    .await;
+    let ini = a
+        .evento(30 * S, "a mensagem nova roda depois", |e| {
+            e["nome"] == "turno.inicio" && e["dados"]["item"] == item_agora.as_str()
+        })
+        .await;
+    let t = ini["dados"]["turno"].as_str().unwrap().to_owned();
+    a.fim_de_turno(&s, &t).await;
+    let mcp: Vec<Value> = a
+        .registro_agente()
+        .into_iter()
+        .filter(|r| r["tipo"] == "mcp")
+        .collect();
+    assert!(
+        mcp.last()
+            .is_some_and(|m| m["dados"]["resultado"]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("eco de eco")),
+        "a ferramenta não respondeu depois de reabrir: {mcp:?}"
+    );
+    assert_eq!(
+        emitidas(&a),
+        depois_da_falha + 1,
+        "a reabertura pede credencial nova"
+    );
+}
+
+/// P-2: o motor reiniciou com um turno aberto (M-58). A fila para pela queda,
+/// e o `fila.mudou` leva isso a quem lê a cópia da sessão (a entrega da Caixa,
+/// a vigia das filas). Sem mensagem nova o que estava na fila espera, como no
+/// teste 6; a mensagem seguinte, de qualquer origem, reabre o agente e a fila
+/// anda na ordem, sem refazer o turno interrompido.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tp2_07_reinicio_com_turno_aberto_e_mensagem_reabre_na_ordem() {
+    let mut a = Ambiente::novo("tp2-07").await;
+    a.roteiro(ROTEIRO_P2);
+    a.subir().await;
+    let s = a.abrir(json!({})).await;
+    a.enviar(&s, "lento primeiro").await;
+    let item2 = a.enviar(&s, "segundo, na fila").await["item"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    a.matar_motor().await;
+    a.subir().await;
+    a.evento(5 * S, "erro interrompida", |e| {
+        e["nome"] == "erro"
+            && e["sessao"] == s
+            && e["dados"]["codigo"] == "sessao.interrompida_por_reinicio"
+    })
+    .await;
+    let mudou = a
+        .evento(5 * S, "fila.mudou com o motivo da parada", |e| {
+            e["nome"] == "fila.mudou" && e["sessao"] == s && e["dados"]["parada"] == true
+        })
+        .await;
+    assert_eq!(mudou["dados"]["parada_por"], "queda", "{mudou}");
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], true, "{f}");
+    assert_eq!(f["parada_por"], "queda", "{f}");
+    assert_eq!(f["itens"][0]["item"], item2.as_str(), "{f}");
+    let linha = format!(
+        "motor: fila da sessão {s} parada por queda: sessao.interrompida_por_reinicio \
+         (o motor voltou com um turno aberto)"
+    );
+    assert!(
+        a.log().contains(&linha),
+        "sem a linha da queda: {}",
+        a.log()
+    );
+    // Sem mensagem nova, o que já estava na fila espera.
+    tokio::time::sleep(2 * S).await;
+    assert!(
+        !inicios_de(&a, &s)
+            .iter()
+            .any(|e| e["dados"]["item"] == item2.as_str()),
+        "a fila andou sozinha depois do reinício"
+    );
+
+    let terceiro = enviar_de(&mut a, &s, "terceiro, depois do reinício", "rotina").await;
+    assert_eq!(terceiro["situacao"], "na_fila", "{terceiro}");
+    assert_eq!(terceiro["posicao"], 2, "{terceiro}");
+    assert!(terceiro.get("motivo_espera").is_none(), "{terceiro}");
+    let item3 = terceiro["item"].as_str().unwrap().to_owned();
+    let ini2 = a
+        .evento(30 * S, "o que estava na fila roda primeiro", |e| {
+            e["nome"] == "turno.inicio" && e["dados"]["item"] == item2.as_str()
+        })
+        .await;
+    let ini3 = a
+        .evento(30 * S, "a mensagem nova roda depois", |e| {
+            e["nome"] == "turno.inicio" && e["dados"]["item"] == item3.as_str()
+        })
+        .await;
+    assert!(seq(&ini2) < seq(&ini3), "a fila andou fora de ordem");
+    let t3 = ini3["dados"]["turno"].as_str().unwrap().to_owned();
+    assert_eq!(a.fim_de_turno(&s, &t3).await["dados"]["motivo"], "fim");
+
+    // O turno interrompido não é refeito.
+    assert_eq!(
+        a.agente_recebeu("session/prompt")
+            .iter()
+            .filter(|p| p.to_string().contains("lento primeiro"))
+            .count(),
+        1,
+        "o turno interrompido foi refeito"
+    );
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], false, "{f}");
+    assert!(f.get("parada_por").is_none(), "{f}");
+    assert!(f["itens"].as_array().unwrap().is_empty(), "{f}");
+}
+
+/// P-2, caso real (conversa de release, 26/12/2026): sessão recém-criada, com
+/// o anfitrião sem CPU, e o primeiro turno não começa dentro do prazo. O motor
+/// desiste, encerra o agente e o anfitrião, devolve o erro a quem mandou e a
+/// fila para pela queda. Quem mandou repete a ordem com a mesma chave: o erro
+/// é passageiro e não fica preso a ela, então a ordem entra, reabre o agente
+/// e roda uma vez só, mesmo chegando de novo. O turno que não começou não
+/// roda por conta própria: o motor não repete o início.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tp2_08_primeiro_turno_cai_pelo_prazo_e_a_ordem_repetida_roda_uma_vez() {
+    let mut a = Ambiente::novo("tp2-08").await;
+    a.config_local(CONFIG_P2_ANFITRIAO);
+    a.subir().await;
+    let s = a.abrir(json!({})).await;
+    let desc = a
+        .descritor_anfitriao(&s)
+        .expect("descritor do anfitrião da sessão");
+    // O anfitrião fica sem CPU até o motor desistir dele.
+    let pid = desc.pid_anfitriao;
+    let _volta = Continuar(pid);
+    // SAFETY: SIGSTOP no anfitrião aberto por este teste.
+    unsafe {
+        libc::kill(pid, libc::SIGSTOP);
+    }
+    let ordem = json!({"sessao": s, "texto": "subir esta entrega", "origem": "pessoa"});
+    let k0 = a.chave();
+    let r = a
+        .srv
+        .comando("sessao.enviar", Some(&k0), ordem.clone())
+        .await;
+    assert_eq!(r["ok"], false, "o motor não desistiu do anfitrião: {r}");
+    assert_eq!(r["erro"]["codigo"], "agente.morreu", "{r}");
+    assert_eq!(r["erro"]["pode_repetir"], true, "{r}");
+    assert!(
+        r["erro"]["mensagem"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Tempo esgotado aguardando o anfitrião"),
+        "{r}"
+    );
+    // O turno que não começou fecha como cancelado, e a fila para pela queda,
+    // vazia: o pedido voltou com erro a quem mandou.
+    let inicios = inicios_de(&a, &s);
+    assert_eq!(inicios.len(), 1, "{inicios:?}");
+    let t1 = inicios[0]["dados"]["turno"].as_str().unwrap().to_owned();
+    assert_eq!(
+        a.fim_de_turno(&s, &t1).await["dados"]["motivo"],
+        "cancelado"
+    );
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], true, "{f}");
+    assert_eq!(f["parada_por"], "queda", "{f}");
+    assert!(f["itens"].as_array().unwrap().is_empty(), "{f}");
+    let linha =
+        format!("motor: fila da sessão {s} parada por queda: agente.morreu (o agente caiu)");
+    assert!(
+        a.log().contains(&linha),
+        "sem a linha da queda: {}",
+        a.log()
+    );
+    assert!(
+        a.agente_recebeu("session/prompt").is_empty(),
+        "o pedido chegou ao agente com o anfitrião parado"
+    );
+    // Sem mensagem nova, nada roda.
+    tokio::time::sleep(2 * S).await;
+    assert_eq!(inicios_de(&a, &s).len(), 1, "o motor repetiu o início");
+    assert_eq!(a.agente_recebeu("initialize").len(), 1);
+
+    // A ordem chega de novo, com a mesma chave (é assim que quem mandou repete):
+    // o erro não ficou guardado nela, e a ordem entra, reabre o agente e roda.
+    let r = a
+        .srv
+        .comando("sessao.enviar", Some(&k0), ordem.clone())
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r.get("repetida").is_none(), "{r}");
+    assert_eq!(r["resultado"]["situacao"], "na_fila", "{r}");
+    assert!(r["resultado"].get("motivo_espera").is_none(), "{r}");
+    let item = r["resultado"]["item"].as_str().unwrap().to_owned();
+    let ini = a
+        .evento(30 * S, "a ordem repetida roda", |e| {
+            e["nome"] == "turno.inicio" && e["dados"]["item"] == item.as_str()
+        })
+        .await;
+    // E mais uma vez: agora é repetida, e não entra duas vezes.
+    let r = a.srv.comando("sessao.enviar", Some(&k0), ordem).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["repetida"], true, "{r}");
+    assert_eq!(r["resultado"]["item"], item.as_str(), "{r}");
+    let t2 = ini["dados"]["turno"].as_str().unwrap().to_owned();
+    assert_eq!(a.fim_de_turno(&s, &t2).await["dados"]["motivo"], "fim");
+    tokio::time::sleep(S).await;
+
+    // Uma vez só: o agente recebeu a ordem uma vez, e houve dois começos de
+    // turno (o que não começou de fato e o da ordem repetida).
+    assert_eq!(
+        a.agente_recebeu("session/prompt")
+            .iter()
+            .filter(|p| p.to_string().contains("subir esta entrega"))
+            .count(),
+        1,
+        "a ordem rodou mais de uma vez"
+    );
+    assert_eq!(inicios_de(&a, &s).len(), 2);
+    assert_eq!(
+        a.agente_recebeu("initialize").len(),
+        2,
+        "o agente não reabriu"
+    );
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], false, "{f}");
+    assert!(f.get("parada_por").is_none(), "{f}");
+    assert!(f["itens"].as_array().unwrap().is_empty(), "{f}");
+}
+
+/// P-2: a troca de modo que o agente recusa, antes de entregar o item, para a
+/// fila por queda com o agente de pé e o item de volta na fila. Cada mensagem
+/// dá uma tentativa, nunca um laço. E a fila que um pedido entregue direto
+/// solta (fila vazia, agente de pé) avisa por `fila.mudou`: é por ele que a
+/// cópia da sessão no serviço sabe que a fila deixou de estar parada.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tp2_09_troca_de_modo_recusada_para_por_queda_e_a_fila_solta_avisa() {
+    let mut a = Ambiente::novo("tp2-09").await;
+    a.roteiro(
+        "modo_inicial = \"ask\"\nrecusar_set_mode = true\n[[passo]]\nquando = \"espere\"\nacoes = [ { tipo = \"esperar_arquivo\", caminho = \"pode-seguir\" }, { tipo = \"texto\", pedacos = 1 } ]\n",
+    );
+    a.subir().await;
+    let s = a.abrir(json!({})).await;
+    let t1 = a.enviar(&s, "espere o arquivo").await["turno"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // O segundo pedido pede outro modo e espera na fila.
+    let r = a
+        .cmd(
+            "sessao.enviar",
+            json!({"sessao": s, "texto": "segundo, em outro modo", "origem": "pessoa", "modo": {"classe": "aceita_edicoes"}}),
+        )
+        .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["resultado"]["situacao"], "na_fila", "{r}");
+    let item2 = r["resultado"]["item"].as_str().unwrap().to_owned();
+    std::fs::write(a.projeto.join("pode-seguir"), "").unwrap();
+    assert_eq!(a.fim_de_turno(&s, &t1).await["dados"]["motivo"], "fim");
+
+    // O agente recusa a troca: a fila para por queda, com o item nela.
+    let parou = a
+        .evento(20 * S, "a fila para na troca de modo", |e| {
+            e["nome"] == "fila.mudou" && e["sessao"] == s.as_str() && e["dados"]["parada"] == true
+        })
+        .await;
+    assert_eq!(parou["dados"]["parada_por"], "queda", "{parou}");
+    assert_eq!(
+        parou["dados"]["itens"].as_array().unwrap().len(),
+        1,
+        "{parou}"
+    );
+    let erro = a
+        .evento(5 * S, "o erro da troca de modo", |e| {
+            e["nome"] == "erro" && e["sessao"] == s.as_str()
+        })
+        .await;
+    let codigo = erro["dados"]["codigo"].as_str().unwrap().to_owned();
+    let linha =
+        format!("motor: fila da sessão {s} parada por queda: {codigo} (a troca de modo falhou)");
+    assert!(
+        a.log().contains(&linha),
+        "sem a linha da queda: {}",
+        a.log()
+    );
+    tokio::time::sleep(S).await;
+    assert_eq!(a.agente_recebeu("session/set_mode").len(), 1);
+    assert_eq!(inicios_de(&a, &s).len(), 1, "o item rodou sem o modo");
+
+    // Uma mensagem, uma tentativa: o item da frente pede o modo de novo, o
+    // agente recusa de novo, e a fila volta a parar, agora com os dois.
+    let terceiro = enviar_de(&mut a, &s, "terceiro, sem modo", "colega").await;
+    assert_eq!(terceiro["situacao"], "na_fila", "{terceiro}");
+    assert_eq!(terceiro["posicao"], 2, "{terceiro}");
+    assert!(terceiro.get("motivo_espera").is_none(), "{terceiro}");
+    let item3 = terceiro["item"].as_str().unwrap().to_owned();
+    a.evento(20 * S, "a fila para de novo, com os dois", |e| {
+        e["nome"] == "fila.mudou"
+            && e["sessao"] == s.as_str()
+            && e["dados"]["parada"] == true
+            && e["dados"]["itens"].as_array().is_some_and(|i| i.len() == 2)
+    })
+    .await;
+    tokio::time::sleep(S).await;
+    assert_eq!(
+        a.agente_recebeu("session/set_mode").len(),
+        2,
+        "uma mensagem deu mais de uma tentativa"
+    );
+    assert_eq!(inicios_de(&a, &s).len(), 1);
+    assert_eq!(a.agente_recebeu("initialize").len(), 1, "o agente reabriu");
+
+    // Sem os dois itens, a fila fica vazia e ainda parada por queda.
+    for item in [&item2, &item3] {
+        let r = a
+            .cmd("fila.tirar", json!({"sessao": s, "item": item}))
+            .await;
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], true, "{f}");
+    assert_eq!(f["parada_por"], "queda", "{f}");
+    assert!(f["itens"].as_array().unwrap().is_empty(), "{f}");
+    let corte = a.eventos_de(&s).iter().map(seq).max().unwrap_or(0);
+
+    // O pedido seguinte solta a fila e vai direto ao agente, que está de pé.
+    let quarto = enviar_de(&mut a, &s, "quarto, direto", "colega").await;
+    assert_eq!(quarto["situacao"], "entregue_agora", "{quarto}");
+    let t4 = quarto["turno"].as_str().unwrap().to_owned();
+    let solta = a
+        .evento(10 * S, "o fila.mudou da fila solta", |e| {
+            e["nome"] == "fila.mudou"
+                && e["sessao"] == s.as_str()
+                && seq(e) > corte
+                && e["dados"]["parada"] == false
+        })
+        .await;
+    assert!(solta["dados"].get("parada_por").is_none(), "{solta}");
+    assert_eq!(a.fim_de_turno(&s, &t4).await["dados"]["motivo"], "fim");
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], false, "{f}");
+    assert!(f.get("parada_por").is_none(), "{f}");
+    assert_eq!(inicios_de(&a, &s).len(), 2);
+}
+
+/// P-2, segundo caso real (conversa dona de uma subida, 27/12/2026): a ordem
+/// estava na fila e, na vez dela, o anfitrião não confirmou o começo do turno
+/// dentro do prazo. O motor desiste, encerra o agente e o anfitrião, e a ordem
+/// volta para a frente da fila, parada pela queda. A mensagem seguinte reabre
+/// o agente e a fila anda na ordem: a ordem que voltou e depois a mensagem,
+/// cada uma uma vez só.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tp2_10_ordem_da_fila_cai_pelo_prazo_volta_a_fila_e_roda_uma_vez() {
+    let mut a = Ambiente::novo("tp2-10").await;
+    a.config_local(CONFIG_P2_ANFITRIAO);
+    a.subir().await;
+    let s = a.abrir(json!({})).await;
+    let desc = a
+        .descritor_anfitriao(&s)
+        .expect("descritor do anfitrião da sessão");
+    // A ordem entra na fila com a sessão parada de propósito e sai dela pelo
+    // `fila.soltar`, com o anfitrião sem CPU até o motor desistir dele.
+    let r = a.cmd("sessao.parar", json!({"sessao": s})).await;
+    assert_eq!(r["resultado"]["situacao"], "sem_turno", "{r}");
+    let ordem = a.enviar(&s, "subir a entrega da fila").await;
+    assert_eq!(ordem["situacao"], "na_fila", "{ordem}");
+    assert_eq!(ordem["motivo_espera"], "parada", "{ordem}");
+    let item1 = ordem["item"].as_str().unwrap().to_owned();
+    let pid = desc.pid_anfitriao;
+    let _volta = Continuar(pid);
+    // SAFETY: SIGSTOP no anfitrião aberto por este teste.
+    unsafe {
+        libc::kill(pid, libc::SIGSTOP);
+    }
+    let r = a.cmd("fila.soltar", json!({"sessao": s})).await;
+    assert_eq!(r["resultado"]["situacao"], "andando", "{r}");
+
+    // O começo do turno estoura o prazo: o turno fecha como cancelado e a
+    // ordem volta para a fila, parada pela queda.
+    let parou = a
+        .evento(40 * S, "a ordem volta para a fila parada", |e| {
+            e["nome"] == "fila.mudou"
+                && e["sessao"] == s.as_str()
+                && e["dados"]["parada"] == true
+                && e["dados"]["parada_por"] == "queda"
+                && e["dados"]["itens"].as_array().is_some_and(|i| i.len() == 1)
+        })
+        .await;
+    assert_eq!(
+        parou["dados"]["itens"][0]["item"],
+        item1.as_str(),
+        "{parou}"
+    );
+    let inicios = inicios_de(&a, &s);
+    assert_eq!(inicios.len(), 1, "{inicios:?}");
+    assert_eq!(inicios[0]["dados"]["item"], item1.as_str());
+    let t1 = inicios[0]["dados"]["turno"].as_str().unwrap().to_owned();
+    assert_eq!(
+        a.fim_de_turno(&s, &t1).await["dados"]["motivo"],
+        "cancelado"
+    );
+    let linha =
+        format!("motor: fila da sessão {s} parada por queda: agente.morreu (o agente caiu)");
+    assert!(
+        a.log().contains(&linha),
+        "sem a linha da queda: {}",
+        a.log()
+    );
+    assert!(
+        a.agente_recebeu("session/prompt").is_empty(),
+        "a ordem chegou ao agente com o anfitrião parado"
+    );
+    // Sem mensagem nova, a ordem espera: o motor não repete o início.
+    tokio::time::sleep(2 * S).await;
+    assert_eq!(inicios_de(&a, &s).len(), 1, "o motor repetiu o início");
+    assert_eq!(a.agente_recebeu("initialize").len(), 1);
+
+    // A mensagem seguinte, de um colega, reabre o agente e a fila anda na ordem.
+    let cobranca = enviar_de(&mut a, &s, "aviso do fiscal, depois da queda", "colega").await;
+    assert_eq!(cobranca["situacao"], "na_fila", "{cobranca}");
+    assert_eq!(cobranca["posicao"], 2, "{cobranca}");
+    assert!(cobranca.get("motivo_espera").is_none(), "{cobranca}");
+    let item2 = cobranca["item"].as_str().unwrap().to_owned();
+    let ini1 = a
+        .evento(30 * S, "a ordem que voltou roda primeiro", |e| {
+            e["nome"] == "turno.inicio"
+                && e["dados"]["item"] == item1.as_str()
+                && e["dados"]["turno"] != t1.as_str()
+        })
+        .await;
+    let ini2 = a
+        .evento(30 * S, "a mensagem nova roda depois", |e| {
+            e["nome"] == "turno.inicio" && e["dados"]["item"] == item2.as_str()
+        })
+        .await;
+    assert!(seq(&ini1) < seq(&ini2), "a fila andou fora de ordem");
+    let t3 = ini2["dados"]["turno"].as_str().unwrap().to_owned();
+    assert_eq!(a.fim_de_turno(&s, &t3).await["dados"]["motivo"], "fim");
+    tokio::time::sleep(S).await;
+
+    // Uma vez só cada uma, e na ordem em que estavam.
+    let pedidos: Vec<String> = a
+        .agente_recebeu("session/prompt")
+        .iter()
+        .map(Value::to_string)
+        .collect();
+    assert_eq!(pedidos.len(), 2, "{pedidos:?}");
+    assert!(
+        pedidos[0].contains("subir a entrega da fila"),
+        "{pedidos:?}"
+    );
+    assert!(
+        pedidos[1].contains("aviso do fiscal, depois da queda"),
+        "{pedidos:?}"
+    );
+    assert_eq!(inicios_de(&a, &s).len(), 3);
+    assert_eq!(
+        a.agente_recebeu("initialize").len(),
+        2,
+        "o agente não reabriu"
+    );
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], false, "{f}");
+    assert!(f.get("parada_por").is_none(), "{f}");
+    assert!(f["itens"].as_array().unwrap().is_empty(), "{f}");
+}

@@ -208,6 +208,13 @@ pub struct DadosSessao {
     pub sessao_acp: Option<String>,
     pub fila: Vec<ItemFila>,
     pub fila_parada: bool,
+    /// P-2: por que a fila está parada (um dos motivos de [`parada`]). Só a
+    /// parada por queda se desfaz sozinha, com o `sessao.enviar` seguinte; as
+    /// outras esperam `fila.soltar` ou `fila.promover`. Sessão gravada antes
+    /// deste campo não o tem: fila parada sem motivo vale como parada de
+    /// propósito e não se solta sozinha.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fila_parada_por: Option<String>,
     pub motivo_espera: Option<String>,
     pub turno: Option<String>,
     pub servidores_ferramentas: Vec<ServidorFerramentas>,
@@ -259,6 +266,69 @@ pub struct DadosSessao {
     pub hibernada_em: Option<String>,
 }
 
+/// P-2: motivos da fila parada (`DadosSessao::fila_parada_por`, e
+/// `fila.parada_por` no contrato).
+pub mod parada {
+    /// `sessao.parar` (M-23): a pessoa parou. Só ela solta.
+    pub const PESSOA: &str = "pessoa";
+    /// Teto de turnos espontâneos seguidos (C12-09.4): freio contra laço.
+    pub const LACO: &str = "laco";
+    /// O agente caiu, não abriu, ou o motor voltou com um turno aberto
+    /// (M-57, M-58): o `sessao.enviar` seguinte retoma a fila.
+    pub const QUEDA: &str = "queda";
+    /// Anfitrião vivo que este motor não adota (ADR-001, falha fechada).
+    pub const ANFITRIAO_VIVO: &str = "anfitriao_vivo";
+
+    /// Quem manda quando a fila já está parada: o motivo mais forte fica. Sem
+    /// motivo (sessão antiga) e motivo desconhecido valem como de propósito.
+    pub(super) fn forca(motivo: Option<&str>) -> u8 {
+        match motivo {
+            Some(QUEDA) => 1,
+            Some(ANFITRIAO_VIVO) => 2,
+            Some(PESSOA) => 4,
+            _ => 3,
+        }
+    }
+}
+
+impl DadosSessao {
+    /// Para a fila por `motivo`. Com a fila já parada, o motivo mais fraco não
+    /// troca o mais forte: o agente que morre depois de um Parar (M-74) não
+    /// transforma a parada da pessoa em queda.
+    pub fn parar_fila(&mut self, motivo: &str) {
+        if self.fila_parada
+            && parada::forca(Some(motivo)) < parada::forca(self.fila_parada_por.as_deref())
+        {
+            return;
+        }
+        self.fila_parada = true;
+        self.fila_parada_por = Some(motivo.to_owned());
+    }
+
+    /// Solta a fila (`fila.soltar`, `fila.promover`, ou a retomada da queda).
+    pub fn soltar_fila(&mut self) {
+        self.fila_parada = false;
+        self.fila_parada_por = None;
+    }
+
+    /// A fila está parada por queda, e só por ela (P-2).
+    pub fn fila_parada_por_queda(&self) -> bool {
+        self.fila_parada && self.fila_parada_por.as_deref() == Some(parada::QUEDA)
+    }
+}
+
+/// P-2: a queda que para a fila deixa uma linha no registro do motor, com a
+/// sessão, o código do erro e onde foi. A frase do erro fica de fora: pode
+/// trazer texto do agente. Sem linha se a fila já estava parada de propósito.
+fn anotar_queda(d: &DadosSessao, codigo: &str, onde: &str) {
+    if d.fila_parada_por_queda() {
+        eprintln!(
+            "motor: fila da sessão {} parada por queda: {codigo} ({onde})",
+            d.sessao
+        );
+    }
+}
+
 pub fn fila_para_contrato(s: &Value) -> Value {
     let itens: Vec<Value> = s["fila"]
         .as_array()
@@ -281,6 +351,10 @@ pub fn fila_para_contrato(s: &Value) -> Value {
         })
         .unwrap_or_default();
     let mut f = json!({"parada": s["fila_parada"], "itens": itens});
+    // P-2: o motivo só acompanha a fila parada (sessão antiga não o tem).
+    if s["fila_parada"] == true && !s["fila_parada_por"].is_null() {
+        f["parada_por"] = s["fila_parada_por"].clone();
+    }
     if !s["motivo_espera"].is_null() {
         f["motivo_espera"] = s["motivo_espera"].clone();
     }
@@ -1833,6 +1907,18 @@ fn campo(c: &str) -> Erro {
 }
 
 const ORIGENS: [&str; 4] = ["pessoa", "aplicativo", "colega", "rotina"];
+
+/// Quanto o motor espera o anfitrião confirmar que recebeu o `session/prompt`
+/// de um turno novo. O anfitrião responde assim que põe o pedido na entrada do
+/// agente; com a máquina carregada, isso passou de 5 s e o motor derrubava um
+/// agente são, parando a fila. Não há segunda tentativa: no prazo estourado o
+/// anfitrião pode ter recebido o pedido, e repetir rodaria o trabalho duas
+/// vezes. Fica abaixo dos 30 s que o serviço espera por um comando (S-31),
+/// para quem mandou não desistir antes de o motor decidir. Quem espera menos
+/// (as entregas do passo do serviço, 15 s) e desiste antes repete com a mesma
+/// chave: ou recebe a resposta guardada, ou, se o início falhou, encontra a
+/// chave livre (o erro é passageiro) e o pedido roda uma vez só.
+const PRAZO_INICIO_TURNO_ANFITRIAO: Duration = Duration::from_secs(20);
 
 /// Volta da marca de cota que acompanha a conta sem licença (`ClassificacaoTurno::SemLicenca`).
 /// O perfil fica em `erro`/`sem_licenca` no serviço até um turno ou uma conferência da conta dar
@@ -3509,6 +3595,7 @@ pub async fn abrir(m: Arc<Motor>, dados: Value, _chave: Option<String>) -> Resul
         sessao_acp: None,
         fila: Vec::new(),
         fila_parada: false,
+        fila_parada_por: None,
         motivo_espera: None,
         turno: None,
         servidores_ferramentas: servidores,
@@ -3997,7 +4084,8 @@ fn deixar_em_erro_com_anfitriao_vivo(
     mensagem: &str,
 ) {
     d.estado = "erro".into();
-    d.fila_parada = true;
+    // P-2: não é queda. O anfitrião antigo segue vivo, e a fila espera `fila.soltar`.
+    d.parar_fila(parada::ANFITRIAO_VIVO);
     evs.push(EventoNovo::novo(
         "erro",
         Some(&d.sessao),
@@ -4126,7 +4214,7 @@ pub async fn restaurar(m: &Arc<Motor>) {
                             ResultadoConstrucaoAdotado::Incompativel => {
                                 // Snapshot incompatível com a tabela de agentes: falha fechada sem matar processo rival.
                                 d.estado = "erro".into();
-                                d.fila_parada = true;
+                                d.parar_fila(parada::ANFITRIAO_VIVO);
                                 evs.push(EventoNovo::novo(
                                     "erro",
                                     Some(&d.sessao),
@@ -4234,7 +4322,14 @@ pub async fn restaurar(m: &Arc<Motor>) {
         if let Some(t) = d.turno.take() {
             d.estado = "erro".into();
             d.interrompida = true;
-            d.fila_parada = true;
+            // P-2: queda. O que já estava na fila espera; o `sessao.enviar`
+            // seguinte (ou `fila.soltar`) retoma, sem refazer o turno interrompido.
+            d.parar_fila(parada::QUEDA);
+            anotar_queda(
+                &d,
+                contrato::SESSAO_INTERROMPIDA.codigo,
+                "o motor voltou com um turno aberto",
+            );
             evs.push(EventoNovo::novo(
                 "erro",
                 Some(&d.sessao),
@@ -4247,6 +4342,17 @@ pub async fn restaurar(m: &Arc<Motor>) {
                 None,
                 json!({"estado": "erro", "interrompida": true}),
             ));
+            // P-2: a fila parou aqui, e quem lê a cópia da sessão no serviço
+            // (a entrega da Caixa, a vigia das filas) precisa saber disso e do
+            // motivo sem perguntar ao motor: `fila.mudou` é o único que os leva.
+            if let Ok(dv) = serde_json::to_value(&d) {
+                evs.push(EventoNovo::novo(
+                    "fila.mudou",
+                    Some(&d.sessao),
+                    None,
+                    fila_para_contrato(&dv),
+                ));
+            }
         } else if d.estado != "erro" && d.estado != "dormindo" && d.estado != "parada_no_limite" {
             d.estado = "dormindo".into();
             evs.push(EventoNovo::novo(
@@ -5404,7 +5510,7 @@ impl Sessao {
                 let aviso_retido_antes = self.aviso_retido;
                 let aviso_vaga_antes = self.aviso_vaga;
                 let estava_erro_ou_interrompida = self.d.estado == "erro" || self.d.interrompida;
-                self.d.fila_parada = false;
+                self.d.soltar_fila();
                 self.d.motivo_espera = None;
                 self.aviso_retido = false;
                 self.aviso_vaga = false;
@@ -5656,7 +5762,7 @@ impl Sessao {
             self.m.politica().conferir_modo(classe)?;
         }
         let texto_mascarado = self.m.mascara.texto(txt).unwrap_or_else(|| txt.to_owned());
-        let mut item = ItemFila {
+        let item = ItemFila {
             item: uuid::Uuid::new_v4().to_string(),
             texto: texto_mascarado,
             anexos,
@@ -5673,6 +5779,59 @@ impl Sessao {
                 .flatten()
                 .map(|r| r.conteudo)
         });
+        // P-2: a fila parada pela queda do agente se desfaz com o `sessao.enviar`
+        // seguinte, de qualquer origem. A marca sai antes de avaliar o pedido e
+        // volta se ele não entrar: pedido com erro não muda nada. Quem reabre o
+        // agente é o `tentar_andar` que o laço da sessão chama depois deste
+        // comando, e a fila anda na ordem, sem refazer o turno interrompido: uma
+        // mensagem dá uma tentativa de abrir, nunca um laço. A parada de
+        // propósito (pessoa, freio contra laço, anfitrião vivo não adotado,
+        // sessão gravada antes do motivo) e a espera no limite da conta não
+        // passam por aqui.
+        let solta = self.d.fila_parada_por_queda() && self.d.estado != "parada_no_limite";
+        let antes = (
+            self.d.motivo_espera.clone(),
+            self.aviso_retido,
+            self.aviso_vaga,
+        );
+        if solta {
+            self.d.soltar_fila();
+            self.d.motivo_espera = None;
+            self.aviso_retido = false;
+            self.aviso_vaga = false;
+        }
+        let r = self
+            .enviar_item(item, origem, prioridade, chave, conteudo)
+            .await;
+        if solta && !self.d.fila_parada {
+            match &r {
+                // O pedido não entrou: nada muda, a fila segue parada pela queda.
+                Err(_) => {
+                    self.d.parar_fila(parada::QUEDA);
+                    (self.d.motivo_espera, self.aviso_retido, self.aviso_vaga) = antes;
+                }
+                // Entregue direto (fila vazia, agente de pé): nenhum item passou
+                // pela fila, mas ela deixou de estar parada, e a cópia da sessão
+                // no serviço só fica sabendo por `fila.mudou`.
+                Ok(v) if v["situacao"] == "entregue_agora" => {
+                    let _ = self.gravar(vec![self.ev_fila()]);
+                }
+                Ok(_) => {}
+            }
+        }
+        r
+    }
+
+    /// Resto de [`Self::enviar`], com o pedido já conferido: entrega agora,
+    /// injeta no turno ativo ou põe na fila.
+    async fn enviar_item(
+        &mut self,
+        mut item: ItemFila,
+        origem: &str,
+        prioridade: contrato::PrioridadeEnvio,
+        chave: Option<String>,
+        conteudo: Option<String>,
+    ) -> Resultado {
         // EP12-07 / C12-13.4 (4): em `parada_no_limite`, apenas `sessao.enviar` de
         // `origem == "pessoa"` com `fila_parada == false` retira a sessão de
         // `parada_no_limite` -> `livre` antes de avaliar `pode_agora`. Mensagens de
@@ -5905,7 +6064,7 @@ impl Sessao {
             Some(TransporteAgente::Anfitriao { cliente, .. }) => {
                 let rx_inicio = cliente.enviar_prompt(&turno, &sessao_acp, &blocos, &meta, false);
                 let motivo_falha =
-                    match tokio::time::timeout(Duration::from_secs(5), rx_inicio).await {
+                    match tokio::time::timeout(PRAZO_INICIO_TURNO_ANFITRIAO, rx_inicio).await {
                         Ok(Ok(Ok(_))) => None,
                         Ok(Ok(Err(e))) => Some(format!(
                             "O anfitrião recusou iniciar o turno (código {}): {}.",
@@ -6129,7 +6288,8 @@ impl Sessao {
                     // A conexão caiu com o motor: a fila segue na volta.
                     return;
                 }
-                self.d.fila_parada = true;
+                self.d.parar_fila(parada::QUEDA);
+                anotar_queda(&self.d, &e.codigo, "a troca de modo falhou");
                 let evs = vec![
                     self.ev("erro", json!({"codigo": e.codigo, "mensagem": e.mensagem, "pode_repetir": e.pode_repetir})),
                     self.ev_fila(),
@@ -6264,7 +6424,8 @@ impl Sessao {
             // O motor está saindo: a retomada cai com ele, e a fila segue na volta.
             Err(_) if self.m.saindo() => false,
             Err(e) => {
-                self.d.fila_parada = true;
+                self.d.parar_fila(parada::QUEDA);
+                anotar_queda(&self.d, &e.codigo, "o agente não abriu");
                 let mut evs = evs_modo;
                 evs.push(self.ev(
                     "erro",
@@ -6280,6 +6441,12 @@ impl Sessao {
                 }
                 evs.push(self.ev_fila());
                 let _ = self.gravar(evs);
+                // O agente não subiu: a credencial e a ponte que a tentativa
+                // ligou saem com ela, como na queda (BF-03). Ficando, a ponte
+                // pede renovação sem parar, e a tentativa seguinte reusaria a
+                // credencial vencida: o agente abriria sem as ferramentas.
+                revogar_credenciais(&self.m, &self.d.sessao);
+                crate::ponte::parar(&self.m, &self.d.sessao);
                 false
             }
         }
@@ -7020,7 +7187,9 @@ impl Sessao {
     }
 
     fn parar(&mut self, r: oneshot::Sender<Resultado>) {
-        self.d.fila_parada = true;
+        // P-2: parada de propósito. Vale mais que a queda: se o agente não obedecer
+        // e o M-74 o encerrar, `agente_caiu` não a troca.
+        self.d.parar_fila(parada::PESSOA);
         let n = self.d.fila.len();
         let mut evs = vec![self.ev_fila()];
         // CONV-88 + EP12-07 / C12-08.3: parada explícita do usuário prevalece sobre
@@ -7436,7 +7605,7 @@ impl Sessao {
             let aviso_vaga_antes = self.aviso_vaga;
             let mut item_removido = self.d.fila.remove(pos);
             item_removido.prioridade = contrato::PrioridadeEnvio::EntrarJa;
-            self.d.fila_parada = false;
+            self.d.soltar_fila();
             self.d.motivo_espera = None;
             self.aviso_retido = false;
             self.aviso_vaga = false;
@@ -7482,7 +7651,7 @@ impl Sessao {
         let mut evs = Vec::new();
         let estava_parada = !self.em_turno_real() && self.d.fila_parada;
         if estava_parada {
-            self.d.fila_parada = false;
+            self.d.soltar_fila();
             self.d.motivo_espera = None;
             self.aviso_retido = false;
             self.aviso_vaga = false;
@@ -8110,7 +8279,8 @@ impl Sessao {
             }
             EfeitoEvento::TetoEspontaneosAtingido { teto } => {
                 // C12-09.4 / TC12-09: pausa a fila, envia aviso `teto_atingido` e cancela.
-                self.d.fila_parada = true;
+                // P-2: freio contra laço, não queda: mensagem nova não a solta.
+                self.d.parar_fila(parada::LACO);
                 if let Some(ag) = &self.ag {
                     ag.cancelar(self.d.sessao_acp.as_deref().unwrap_or_default());
                 }
@@ -9425,7 +9595,10 @@ impl Sessao {
         }
         self.d.turno = None;
         self.d.turno_prompt = None;
-        self.d.fila_parada = true;
+        // P-2: queda, salvo se a fila já estava parada de propósito (Parar que o
+        // agente não obedeceu, freio contra laço, sessão antiga): essa fica.
+        self.d.parar_fila(parada::QUEDA);
+        anotar_queda(&self.d, codigo.codigo, "o agente caiu");
         self.negadas.clear();
         self.troca_autorizada = false;
         self.troca_por_sempre = None;
@@ -11728,6 +11901,130 @@ mod testes {
             "sondar não deve ficar preso além do prazo curto ({:?})",
             ini.elapsed()
         );
+        drop(m);
+        let _ = std::fs::remove_dir_all(raiz);
+    }
+
+    /// P-2: o motivo da parada só troca por um mais forte, e a fila parada sem
+    /// motivo (sessão gravada antes do campo) vale como parada de propósito.
+    #[tokio::test]
+    async fn p2_motivo_da_parada_so_troca_por_um_mais_forte() {
+        let (raiz, m) = motor_de_teste("p2-motivo");
+        let mut s = sessao_de_teste(m.clone());
+        // Sessão antiga: parada sem motivo. A queda não a reclassifica.
+        s.d.fila_parada = true;
+        s.d.parar_fila(parada::QUEDA);
+        s.d.parar_fila(parada::ANFITRIAO_VIVO);
+        assert!(s.d.fila_parada);
+        assert_eq!(s.d.fila_parada_por, None);
+        assert!(!s.d.fila_parada_por_queda());
+        let v = serde_json::to_value(&s.d).unwrap();
+        assert!(v.get("fila_parada_por").is_none(), "{v}");
+        let f = fila_para_contrato(&v);
+        assert_eq!(f["parada"], true);
+        assert!(f.get("parada_por").is_none(), "{f}");
+        // A pessoa para: o motivo passa a ser dela, e nada mais fraco o troca
+        // (Parar que o agente não obedece vira queda pelo M-74).
+        s.d.parar_fila(parada::PESSOA);
+        s.d.parar_fila(parada::QUEDA);
+        s.d.parar_fila(parada::ANFITRIAO_VIVO);
+        s.d.parar_fila(parada::LACO);
+        assert_eq!(s.d.fila_parada_por.as_deref(), Some(parada::PESSOA));
+        assert!(!s.d.fila_parada_por_queda());
+        s.d.soltar_fila();
+        assert!(!s.d.fila_parada);
+        assert_eq!(s.d.fila_parada_por, None);
+        // Queda numa fila solta: é queda, e vai no contrato.
+        s.d.parar_fila(parada::QUEDA);
+        assert!(s.d.fila_parada_por_queda());
+        let v = serde_json::to_value(&s.d).unwrap();
+        assert_eq!(v["fila_parada_por"], "queda");
+        assert_eq!(fila_para_contrato(&v)["parada_por"], "queda");
+        // Do mais fraco ao mais forte, cada um troca o anterior; a volta não.
+        s.d.parar_fila(parada::ANFITRIAO_VIVO);
+        assert_eq!(s.d.fila_parada_por.as_deref(), Some(parada::ANFITRIAO_VIVO));
+        s.d.parar_fila(parada::QUEDA);
+        assert_eq!(s.d.fila_parada_por.as_deref(), Some(parada::ANFITRIAO_VIVO));
+        s.d.parar_fila(parada::LACO);
+        assert_eq!(s.d.fila_parada_por.as_deref(), Some(parada::LACO));
+        s.d.parar_fila(parada::ANFITRIAO_VIVO);
+        assert_eq!(s.d.fila_parada_por.as_deref(), Some(parada::LACO));
+        assert!(!s.d.fila_parada_por_queda());
+        // Fila solta não leva motivo ao contrato, mesmo com resto no registro.
+        let mut v = serde_json::to_value(&s.d).unwrap();
+        v["fila_parada"] = json!(false);
+        assert!(fila_para_contrato(&v).get("parada_por").is_none());
+        drop(s);
+        drop(m);
+        let _ = std::fs::remove_dir_all(raiz);
+    }
+
+    /// P-2: o `sessao.enviar` que não entra (fila cheia) não solta a fila
+    /// parada por queda; o que entra solta, e a parada de propósito fica.
+    #[tokio::test]
+    async fn p2_pedido_recusado_nao_solta_a_fila_parada_por_queda() {
+        let (raiz, m) = motor_de_teste("p2-recusado");
+        let mut s = sessao_de_teste(m.clone());
+        let mk_item = |i: usize| ItemFila {
+            item: format!("i-{i}"),
+            texto: format!("pedido {i}"),
+            anexos: json!([]),
+            origem: "colega".into(),
+            criado_em: hora_agora(),
+            modo: None,
+            prioridade: contrato::PrioridadeEnvio::Normal,
+        };
+        s.d.estado = "erro".into();
+        s.d.fila = (0..padroes::TETO_FILA_SESSAO).map(mk_item).collect();
+        s.d.parar_fila(parada::QUEDA);
+        s.d.motivo_espera = Some("parada".into());
+        let pedido = json!({"texto": "mais um", "origem": "colega"});
+        let e = s.enviar(pedido.clone(), None).await.unwrap_err();
+        assert_eq!(e.codigo, contrato::FILA_CHEIA.codigo);
+        assert!(s.d.fila_parada_por_queda(), "pedido recusado soltou a fila");
+        assert_eq!(s.d.motivo_espera.as_deref(), Some("parada"));
+        assert_eq!(s.d.fila.len(), padroes::TETO_FILA_SESSAO);
+
+        // Com vaga, o mesmo pedido entra e a fila fica solta.
+        s.d.fila.truncate(1);
+        let r = s.enviar(pedido.clone(), None).await.unwrap();
+        assert_eq!(r["situacao"], "na_fila", "{r}");
+        assert_eq!(r["posicao"], 2, "{r}");
+        assert!(r.get("motivo_espera").is_none(), "{r}");
+        assert!(!s.d.fila_parada);
+        assert_eq!(s.d.fila_parada_por, None);
+
+        // Parada de propósito (pessoa, freio contra laço, anfitrião vivo,
+        // sessão antiga sem motivo): o pedido entra e a fila continua parada.
+        for motivo in [
+            Some(parada::PESSOA),
+            Some(parada::LACO),
+            Some(parada::ANFITRIAO_VIVO),
+            None,
+        ] {
+            s.d.soltar_fila();
+            s.d.fila.truncate(1);
+            match motivo {
+                Some(mo) => s.d.parar_fila(mo),
+                None => s.d.fila_parada = true,
+            }
+            let r = s.enviar(pedido.clone(), None).await.unwrap();
+            assert_eq!(r["situacao"], "na_fila", "{motivo:?}: {r}");
+            assert_eq!(r["motivo_espera"], "parada", "{motivo:?}: {r}");
+            assert!(s.d.fila_parada, "{motivo:?}");
+            assert_eq!(s.d.fila_parada_por.as_deref(), motivo);
+        }
+
+        // Limite da conta: a queda marcada não fura a espera.
+        s.d.soltar_fila();
+        s.d.fila.truncate(1);
+        s.d.parar_fila(parada::QUEDA);
+        s.d.estado = "parada_no_limite".into();
+        let r = s.enviar(pedido, None).await.unwrap();
+        assert_eq!(r["situacao"], "na_fila", "{r}");
+        assert!(s.d.fila_parada_por_queda(), "o limite da conta foi furado");
+        assert_eq!(s.d.estado, "parada_no_limite");
+        drop(s);
         drop(m);
         let _ = std::fs::remove_dir_all(raiz);
     }

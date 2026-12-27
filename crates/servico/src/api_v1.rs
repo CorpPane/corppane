@@ -2240,6 +2240,10 @@ async fn fila(
         if let Some(m) = r.get("motivo_espera").filter(|m| !m.is_null()) {
             o["motivo_espera"] = m.clone();
         }
+        // P-2: o motivo da fila parada vai à tela, que só muda a frase na queda.
+        if let Some(m) = r.get("parada_por").filter(|m| !m.is_null()) {
+            o["parada_por"] = m.clone();
+        }
         o
     })
     .await

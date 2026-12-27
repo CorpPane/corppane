@@ -932,8 +932,15 @@ impl DespachanteConversas for DespachanteEquipeSrv {
     fn enviar_conversa<'a>(&'a self, pedido: PedidoEnviarConversa) -> FutEnviar<'a> {
         Box::pin(async move {
             let srv = self.srv()?;
-            enviar_conversa_do_pedido(&srv, &pedido).await?;
-            Ok("agora".to_owned())
+            // P-2 do motor: quem manda precisa saber quando a mensagem só ficou guardada
+            // numa fila parada de propósito. A volta `"parada"` é o que diz isso.
+            let guardada = enviar_conversa_do_pedido(&srv, &pedido).await?;
+            Ok(if guardada {
+                nucleo_equipe::empresa::ENTREGUE_FILA_PARADA
+            } else {
+                "agora"
+            }
+            .to_owned())
         })
     }
 }
@@ -1650,9 +1657,23 @@ async fn enviar_texto(
     texto: &str,
     chave: Option<&str>,
 ) -> Result<(), Recusa> {
+    enviar_texto_dizendo(srv, email, sessao, texto, chave)
+        .await
+        .map(|_| ())
+}
+
+/// [`enviar_texto`] dizendo se o nó só guardou a mensagem numa fila parada de propósito
+/// (`true`: nada roda até alguém soltar a fila; P-2 do motor).
+async fn enviar_texto_dizendo(
+    srv: &Arc<Srv>,
+    email: &str,
+    sessao: &str,
+    texto: &str,
+    chave: Option<&str>,
+) -> Result<bool, Recusa> {
     let a = ator_servico(srv, email)?;
     let texto = neutralizar_marca_reservada(texto);
-    enviar_com_origem(srv, &a, OrigemEntrega::Colega, sessao, &texto, chave).await
+    enviar_com_origem_dizendo(srv, &a, OrigemEntrega::Colega, sessao, &texto, chave).await
 }
 
 /// O único ponto que monta o `sessao.enviar` do despachante. A origem é a pedida e tem de
@@ -1666,6 +1687,21 @@ async fn enviar_com_origem(
     texto: &str,
     chave: Option<&str>,
 ) -> Result<(), Recusa> {
+    enviar_com_origem_dizendo(srv, a, origem, sessao, texto, chave)
+        .await
+        .map(|_| ())
+}
+
+/// [`enviar_com_origem`] dizendo se o nó só guardou a mensagem numa fila parada de propósito
+/// (`true`). A fila parada pela queda do agente não volta assim: o próprio envio a solta.
+async fn enviar_com_origem_dizendo(
+    srv: &Arc<Srv>,
+    a: &Ator,
+    origem: OrigemEntrega,
+    sessao: &str,
+    texto: &str,
+    chave: Option<&str>,
+) -> Result<bool, Recusa> {
     if (origem == OrigemEntrega::Pessoa) != a.humano() {
         return Err(Recusa::proibido(
             "Só a própria pessoa fala como pessoa; serviço fala como colega (M-20).",
@@ -1674,7 +1710,7 @@ async fn enviar_com_origem(
     sessao_da_pessoa(srv, a, sessao)?;
     let corpo = json!({"texto": texto, "origem": origem.como_str()});
     match api::enviar_na_sessao(srv, a, sessao, &corpo, &com_chave(chave)).await {
-        Ok(_) => Ok(()),
+        Ok(v) => Ok(api::guardado_em_fila_parada(&v)),
         Err(r) => {
             let (st, v) = corpo_json(*r).await;
             if st == 202 {
@@ -1753,10 +1789,12 @@ async fn envio_da_principal(
 /// palavras dela ([`OrigemEntrega::Pessoa`], achado 12); (2) senão é uma cobrança (achado 7):
 /// recusada se a filha já somou o teto sem devolver, avançar o plano nem ouvir a pessoa, e
 /// contada depois que o envio sai.
+///
+/// Devolve se o nó só guardou a mensagem numa fila parada de propósito (P-2 do motor).
 async fn enviar_conversa_do_pedido(
     srv: &Arc<Srv>,
     pedido: &PedidoEnviarConversa,
-) -> Result<(), Recusa> {
+) -> Result<bool, Recusa> {
     let principal = envio_da_principal(srv, pedido).await?;
     let mut plano_da_cobranca = None;
     if let Some(v) = &principal {
@@ -1779,10 +1817,10 @@ async fn enviar_conversa_do_pedido(
         &pedido.texto,
         pedido.de.as_ref(),
     );
-    com_prazo(
+    let guardada = com_prazo(
         prazo_comando(srv),
         "O envio à conversa",
-        enviar_texto(
+        enviar_texto_dizendo(
             srv,
             &pedido.email,
             &pedido.sessao,
@@ -1794,7 +1832,7 @@ async fn enviar_conversa_do_pedido(
     if let (Some(v), Some(plano)) = (&principal, plano_da_cobranca) {
         contar_cobranca(srv, &pedido.email, v, plano).await;
     }
-    Ok(())
+    Ok(guardada)
 }
 
 /// Antes de uma cobrança da principal: a filha que já recebeu
@@ -1955,7 +1993,7 @@ async fn repassar_fala_da_pessoa(
     pedido: &PedidoEnviarConversa,
     v: &EnvioDaPrincipal,
     fala: &FalaDaPessoa,
-) -> Result<(), Recusa> {
+) -> Result<bool, Recusa> {
     // As palavras são da pessoa dona das duas sessões, conferidas no registro do servidor:
     // só por isso esta entrega sai com a origem dela. Nenhum outro caminho monta este ator.
     let pessoa = Ator {
@@ -1969,10 +2007,10 @@ async fn repassar_fala_da_pessoa(
         &v.filha_sessao,
         &format!("{}:{}", v.mae_sessao, fala.evento_id),
     );
-    com_prazo(
+    let guardada = com_prazo(
         prazo_comando(srv),
         "O repasse das palavras da pessoa",
-        enviar_com_origem(
+        enviar_com_origem_dizendo(
             srv,
             &pessoa,
             OrigemEntrega::Pessoa,
@@ -1992,7 +2030,7 @@ async fn repassar_fala_da_pessoa(
         "evento_da_fala": fala.evento_id,
         "bytes": fala.texto.len(),
     }));
-    Ok(())
+    Ok(guardada)
 }
 
 /// Verifica se `sessao_filha` é descendente/filha de `sessao_mae` para o mesmo dono

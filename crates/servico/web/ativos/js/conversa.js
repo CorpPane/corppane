@@ -722,7 +722,7 @@ export class Conversa {
     this.elFila.classList.toggle('parada', !!f.parada);
     const cab = h('div.fila-cab', h('span.rot', f.parada ? `Fila parada · ${itens.length}` : `Na fila · ${itens.length}`));
     const escreve = podeEscrever();
-    if (f.parada) cab.append(h('span.apoio', 'Pausada depois de Parar: nada sai sem tua revisão.'));
+    if (f.parada) cab.append(h('span.apoio', f.parada_por === 'queda' ? 'O agente caiu. A próxima mensagem retoma a fila.' : 'Pausada depois de Parar: nada sai sem tua revisão.'));
     if (f.parada && escreve) cab.append(botao('Soltar fila', { classe: 'primario pequeno', 'data-acao': 'soltar' }, () => this.acaoFila('soltar')));
     const ed = this.edicao;
     const focado = !!(ed && typeof document !== 'undefined' && document.activeElement === ed.ta);
@@ -796,7 +796,7 @@ export class Conversa {
       }
       if (acao === 'editar' && it && this.edicao && this.edicao.item === it.item) this.edicao = null;
       const { dados } = await api.fila(this.sessao);
-      if (dados && Array.isArray(dados.itens)) this.fila = { parada: !!dados.parada, motivo_espera: dados.motivo_espera, itens: dados.itens };
+      if (dados && Array.isArray(dados.itens)) this.fila = { parada: !!dados.parada, parada_por: dados.parada_por, motivo_espera: dados.motivo_espera, itens: dados.itens };
       this.renderFila(true);
     } catch (e) {
       if (!(e instanceof ErroApi && e.status === 401)) avisar(`${mensagemAmigavel(e)} (${e.codigo || 'erro'})`, true);
@@ -1071,7 +1071,7 @@ export class Conversa {
         break;
       }
       case 'fila.mudou':
-        this.fila = { parada: !!d.parada, motivo_espera: d.motivo_espera, itens: Array.isArray(d.itens) ? d.itens : [] };
+        this.fila = { parada: !!d.parada, parada_por: d.parada_por, motivo_espera: d.motivo_espera, itens: Array.isArray(d.itens) ? d.itens : [] };
         if (aoVivo) {
           this.filaSuja = true;
           this.agendar();
@@ -1407,7 +1407,7 @@ export class Conversa {
 }
 
 export function assinaturaFila(f, itens) {
-  return JSON.stringify([!!(f && f.parada), (itens || []).map((x) => (x ? [x.item, x.posicao, x.texto] : null))]);
+  return JSON.stringify([!!(f && f.parada), (itens || []).map((x) => (x ? [x.item, x.posicao, x.texto] : null)), (f && f.parada_por) || 0]);
 }
 
 function pick(o, chaves) {
