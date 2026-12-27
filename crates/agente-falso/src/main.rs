@@ -390,8 +390,7 @@ impl PonteAberta {
             if self.saida.read_line(&mut l).unwrap_or(0) == 0 {
                 return json!({"erro": "ponte fechou"});
             }
-            let v: Value =
-                serde_json::from_str(&l).unwrap_or(json!({"erro": "resposta inválida"}));
+            let v: Value = serde_json::from_str(&l).unwrap_or(json!({"erro": "resposta inválida"}));
             if v["id"] == self.id {
                 return v;
             }

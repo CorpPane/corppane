@@ -3744,12 +3744,43 @@ async fn t_ponte_abre_sozinha_depois_de_credencial_recusada_na_volta() {
     // As tentativas que vêm com a conexão acabam todas recusadas.
     tokio::time::sleep(4 * S).await;
     a.srv.estado().recusar_credencial_ferramentas = None;
-    a.esperar(40 * S, "credencial nova sem ninguém mexer na sessão", || {
-        a.srv.estado().creds.len() > emitidas
-    })
+    a.esperar(
+        40 * S,
+        "credencial nova sem ninguém mexer na sessão",
+        || a.srv.estado().creds.len() > emitidas,
+    )
     .await;
     turno_com_ferramenta(&mut a, &s).await;
     conferir_ultima(&a, Some(pid), "depois da recusa");
+}
+
+/// Na volta do motor, o ponto local não abre: há outra coisa no lugar do soquete.
+/// A ponte abre sozinha quando o caminho fica livre. A credencial que veio antes
+/// da falha não pode fazer o motor dar aquele servidor por ligado.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_ponte_abre_sozinha_depois_de_o_ponto_local_falhar_na_volta() {
+    let (mut a, ferr, s, pid) = com_ponte_aberta("t-ponte-ponto").await;
+    let soquete = motor::ponte::caminho_soquete(&a.pastas(), &s, "ferr");
+    a.parar_motor_gracioso().await;
+    let emitidas = a.srv.estado().creds.len();
+    let _ = std::fs::remove_file(&soquete);
+    std::fs::write(&soquete, "").unwrap();
+    a.subir().await;
+    a.esperar(10 * S, "credencial nova na volta", || {
+        a.srv.estado().creds.len() > emitidas
+    })
+    .await;
+    // As tentativas que vêm com a conexão acabam todas sem o ponto local.
+    tokio::time::sleep(2 * S).await;
+    let inicios = chegaram(&ferr, "initialize");
+    assert_eq!(inicios, 1, "a ponte abriu com o caminho ocupado");
+    std::fs::remove_file(&soquete).unwrap();
+    a.esperar(40 * S, "ponte aberta sem ninguém mexer na sessão", || {
+        chegaram(&ferr, "initialize") > inicios
+    })
+    .await;
+    turno_com_ferramenta(&mut a, &s).await;
+    conferir_ultima(&a, Some(pid), "depois do ponto local ocupado");
 }
 
 /// A ponte não fica para trás: sai quando a sessão fecha depois do reinício, e

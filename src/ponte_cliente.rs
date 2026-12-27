@@ -150,9 +150,7 @@ pub fn rodar(
     let (tx, rx) = mpsc::channel();
     let tx_agente = tx.clone();
     std::thread::Builder::new().spawn(move || {
-        ler_linhas(entrada, true, |l| {
-            tx_agente.send(Evento::Agente(l)).is_ok()
-        });
+        ler_linhas(entrada, true, |l| tx_agente.send(Evento::Agente(l)).is_ok());
         let _ = tx_agente.send(Evento::FimAgente);
     })?;
     let mut c = Cliente::novo(saida, ligar, tx, prazos, Instant::now());
@@ -450,7 +448,10 @@ where
         }
         if let Some(e) = env
             && e.method.is_none()
-            && let Some(i) = self.em_voo.iter().position(|p| Some(&p.id) == e.id.as_ref())
+            && let Some(i) = self
+                .em_voo
+                .iter()
+                .position(|p| Some(&p.id) == e.id.as_ref())
         {
             let p = self.em_voo.remove(i);
             if p.metodo == "initialize" && e.error.is_none() {
@@ -549,7 +550,10 @@ mod testes {
 
         fn recebe(&mut self) -> Value {
             let mut l = String::new();
-            let n = self.leitura.read_line(&mut l).expect("nada chegou no prazo");
+            let n = self
+                .leitura
+                .read_line(&mut l)
+                .expect("nada chegou no prazo");
             assert!(n > 0, "a outra ponta fechou");
             serde_json::from_str(&l).unwrap_or_else(|e| panic!("linha inválida ({e}): {l}"))
         }
@@ -564,6 +568,13 @@ mod testes {
             let r = self.leitura.read_line(&mut l);
             assert!(r.is_err(), "chegou o que não devia: {l:?}");
             self.leitura.get_ref().set_read_timeout(Some(TETO)).unwrap();
+        }
+
+        /// A outra ponta fechou, e não mandou mais nada antes disso.
+        fn viu_o_fim(&mut self) {
+            let mut l = String::new();
+            let n = self.leitura.read_line(&mut l).expect("o fim não chegou");
+            assert_eq!(n, 0, "chegou o que não devia: {l:?}");
         }
 
         /// Responde o pedido recebido com um resultado que diz quem é.
@@ -618,6 +629,7 @@ mod testes {
         agente: Fio,
         ponte: JoinHandle<io::Result<()>>,
         pasta: PathBuf,
+        tentativas: Arc<AtomicU32>,
     }
 
     impl Drop for Banca {
@@ -650,15 +662,22 @@ mod testes {
         fn com_ligar(
             pasta: PathBuf,
             prazos: Prazos,
-            ligar: impl FnMut() -> io::Result<LigacaoCliente> + Send + 'static,
+            mut ligar: impl FnMut() -> io::Result<LigacaoCliente> + Send + 'static,
         ) -> Self {
             let (entrada, escrita) = UnixStream::pair().unwrap();
             let (leitura, saida) = UnixStream::pair().unwrap();
-            let ponte = std::thread::spawn(move || rodar(entrada, saida, ligar, prazos));
+            let tentativas = Arc::new(AtomicU32::new(0));
+            let n = tentativas.clone();
+            let contada = move || {
+                n.fetch_add(1, Ordering::SeqCst);
+                ligar()
+            };
+            let ponte = std::thread::spawn(move || rodar(entrada, saida, contada, prazos));
             Banca {
                 agente: Fio::novo(leitura, escrita),
                 ponte,
                 pasta,
+                tentativas,
             }
         }
 
@@ -677,12 +696,29 @@ mod testes {
             (b, motor, fio)
         }
 
-        /// O agente fecha a entrada e a ponte tem de sair no teto.
-        fn encerra(self) -> io::Result<()> {
-            let _ = self.agente.escrita.shutdown(std::net::Shutdown::Write);
+        fn fecha_a_entrada(&self) {
+            self.agente
+                .escrita
+                .shutdown(std::net::Shutdown::Write)
+                .unwrap();
+        }
+
+        /// O agente fecha a entrada; o motor vê o fim e fecha, como o de
+        /// verdade; a ponte sai.
+        fn encerra(self, mut fio: Fio) -> io::Result<()> {
+            self.fecha_a_entrada();
+            fio.viu_o_fim();
+            drop(fio);
             self.sai()
         }
 
+        /// O agente fecha a entrada com o motor fora: a ponte sai sozinha.
+        fn encerra_sem_motor(self) -> io::Result<()> {
+            self.fecha_a_entrada();
+            self.sai()
+        }
+
+        /// A ponte tem de sair no teto.
         fn sai(mut self) -> io::Result<()> {
             let fim = Instant::now() + TETO;
             while !self.ponte.is_finished() {
@@ -737,12 +773,8 @@ mod testes {
         let p = fio.recebe();
         assert_eq!(p, chamada(2));
         // A entrada fecha com a chamada em voo: a resposta ainda chega.
-        b.agente
-            .escrita
-            .shutdown(std::net::Shutdown::Write)
-            .unwrap();
-        let mut resto = String::new();
-        assert_eq!(fio.leitura.read_line(&mut resto).unwrap(), 0, "{resto}");
+        b.fecha_a_entrada();
+        fio.viu_o_fim();
         fio.responde(&p, "motor 1");
         drop(fio);
         assert_eq!(b.agente.recebe()["id"], 2);
@@ -761,10 +793,13 @@ mod testes {
         fio.responde(&p, "motor 2");
         // O agente só vê a resposta dele, nada do `initialize` refeito.
         let r = b.agente.recebe();
-        assert_eq!((&r["id"], &r["result"]["de"]), (&json!(2), &json!("motor 2")));
+        assert_eq!(
+            (&r["id"], &r["result"]["de"]),
+            (&json!(2), &json!("motor 2"))
+        );
         fio.calado();
         b.agente.calado();
-        assert!(b.encerra().is_ok());
+        assert!(b.encerra(fio).is_ok());
     }
 
     #[test]
@@ -779,7 +814,7 @@ mod testes {
         let (_motor, mut fio) = volta(&soquete, "motor 2");
         fio.calado();
         b.agente.calado();
-        assert!(b.encerra().is_ok());
+        assert!(b.encerra(fio).is_ok());
     }
 
     #[test]
@@ -798,7 +833,7 @@ mod testes {
             assert_eq!(b.agente.recebe()["id"], id);
         }
         fio.calado();
-        assert!(b.encerra().is_ok());
+        assert!(b.encerra(fio).is_ok());
     }
 
     #[test]
@@ -821,7 +856,7 @@ mod testes {
         b.agente.manda(chamada(3));
         let p = fio.recebe();
         assert_eq!(p, chamada(3));
-        assert!(b.encerra().is_ok());
+        assert!(b.encerra(fio).is_ok());
     }
 
     #[test]
@@ -835,8 +870,11 @@ mod testes {
         assert_eq!(p, lista(2));
         fio.responde(&p, "motor 2");
         let r = b.agente.recebe();
-        assert_eq!((&r["id"], &r["result"]["de"]), (&json!(2), &json!("motor 2")));
-        assert!(b.encerra().is_ok());
+        assert_eq!(
+            (&r["id"], &r["result"]["de"]),
+            (&json!(2), &json!("motor 2"))
+        );
+        assert!(b.encerra(fio).is_ok());
     }
 
     #[test]
@@ -853,7 +891,7 @@ mod testes {
         assert_eq!(p, inicio(), "o `initialize` do agente, e não um refeito");
         fio.responde(&p, "motor 2");
         assert_eq!(b.agente.recebe()["result"]["de"], "motor 2");
-        assert!(b.encerra().is_ok());
+        assert!(b.encerra(fio).is_ok());
     }
 
     #[test]
@@ -867,7 +905,7 @@ mod testes {
         assert_eq!(p, inicio());
         fio.responde(&p, "motor 1");
         assert_eq!(b.agente.recebe()["result"]["de"], "motor 1");
-        assert!(b.encerra().is_ok());
+        assert!(b.encerra(fio).is_ok());
     }
 
     #[test]
@@ -878,12 +916,13 @@ mod testes {
         let mut fio = motor.atende();
         let p = fio.recebe();
         assert_eq!(p["id"], ID_RELIGA);
+        // Nada sai antes de o motor aceitar o `initialize`.
         b.agente.manda(chamada(2));
+        fio.calado();
         fio.manda(json!({"jsonrpc": "2.0", "id": p["id"],
             "error": {"code": -32001, "message": "credencial indisponível"}}));
         // Larga a ligação recusada e volta por outra, sem contar nada ao agente.
-        let mut resto = String::new();
-        assert_eq!(fio.leitura.read_line(&mut resto).unwrap(), 0, "{resto}");
+        fio.viu_o_fim();
         let mut fio = motor.atende();
         let p = fio.recebe();
         assert_eq!(p["id"], ID_RELIGA);
@@ -893,7 +932,7 @@ mod testes {
         assert_eq!(p, chamada(2));
         fio.responde(&p, "motor 2");
         assert_eq!(b.agente.recebe()["result"]["de"], "motor 2");
-        assert!(b.encerra().is_ok());
+        assert!(b.encerra(fio).is_ok());
     }
 
     #[test]
@@ -911,7 +950,7 @@ mod testes {
         assert_eq!(p["id"], ID_RELIGA);
         fio.responde(&p, "motor 2");
         assert_eq!(fio.recebe(), iniciado());
-        assert!(b.encerra().is_ok());
+        assert!(b.encerra(fio).is_ok());
     }
 
     #[test]
@@ -926,7 +965,7 @@ mod testes {
         assert_eq!(p, chamada(2));
         fio.responde(&p, "motor 3");
         assert_eq!(b.agente.recebe()["result"]["de"], "motor 3");
-        assert!(b.encerra().is_ok());
+        assert!(b.encerra(fio).is_ok());
     }
 
     #[test]
@@ -942,7 +981,7 @@ mod testes {
         let r = b.agente.recebe();
         assert_eq!(r["id"], 2);
         assert_eq!(mensagem_de_erro(&r), CAIU_NO_MEIO);
-        assert!(b.encerra().is_ok());
+        assert!(b.encerra_sem_motor().is_ok());
     }
 
     #[test]
@@ -951,13 +990,15 @@ mod testes {
         let soquete = motor.cai(fio);
         sleep(Duration::from_millis(60));
         b.agente.manda(chamada(2));
-        b.agente.manda(json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
-            "params": {"requestId": 2, "reason": "o agente desistiu"}}));
+        b.agente.manda(
+            json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": {"requestId": 2, "reason": "o agente desistiu"}}),
+        );
         b.agente.manda(chamada(3));
         b.agente.calado();
         let (_motor, mut fio) = volta(&soquete, "motor 2");
         assert_eq!(fio.recebe(), chamada(3));
-        assert!(b.encerra().is_ok());
+        assert!(b.encerra(fio).is_ok());
     }
 
     #[test]
@@ -966,7 +1007,7 @@ mod testes {
         motor.cai(fio);
         sleep(Duration::from_millis(60));
         let t0 = Instant::now();
-        assert!(b.encerra().is_ok());
+        assert!(b.encerra_sem_motor().is_ok());
         assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
     }
 
@@ -982,8 +1023,13 @@ mod testes {
         let r = b.agente.recebe();
         assert_eq!(r["id"], 2);
         assert_eq!(mensagem_de_erro(&r), NAO_FEITA);
+        let tentativas = b.tentativas.clone();
         let e = b.sai().unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{e}");
+        // Em 1 s cabem as esperas de 10 e 20 ms e umas 24 de 40. Sem a pausa
+        // seriam milhares, e cada ponte do servidor comeria uma CPU.
+        let n = tentativas.load(Ordering::SeqCst);
+        assert!((3..=30).contains(&n), "{n} tentativas");
     }
 
     #[test]
@@ -997,10 +1043,10 @@ mod testes {
         let pasta = pasta_nova();
         let soquete = pasta.join("x.sock");
         let motor = MotorFalso::sobe(&soquete);
-        let tentativas = Arc::new(AtomicU32::new(0));
-        let (n, s) = (tentativas.clone(), soquete.clone());
+        let (mut vez, s) = (0, soquete.clone());
         let mut b = Banca::com_ligar(pasta, prazos(), move || {
-            if n.fetch_add(1, Ordering::SeqCst) == 1 {
+            vez += 1;
+            if vez == 2 {
                 return Err(recusa());
             }
             Atual::ligar_cliente(&s)
@@ -1009,9 +1055,9 @@ mod testes {
         motor.cai(fio);
         let motor = MotorFalso::sobe(&soquete);
         let mut fio = motor.atende();
-        assert!(tentativas.load(Ordering::SeqCst) >= 3);
+        assert!(b.tentativas.load(Ordering::SeqCst) >= 3);
         b.agente.manda(lista(2));
         assert_eq!(fio.recebe(), lista(2));
-        assert!(b.encerra().is_ok());
+        assert!(b.encerra(fio).is_ok());
     }
 }
