@@ -3067,7 +3067,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3a.css",
-        "a9381d6414b2c5b4ea5006e395d74998a52ae7fa673fc19689848dcc9a147101",
+        "c77f29ee516ddc40f152501f23178ba8a5faa16a358239348d2bc2d4d8ab6a04",
     ),
     (
         "ativos/css/lazy/n3b-agenda.css",
@@ -3390,8 +3390,12 @@ const PORTAL_N1B: &[(&str, &str)] = &[
         "0fb36051e9001ed688eb5b497278a8956a180dd39a0cae658b847f660fdeea5c",
     ),
     (
+        "ativos/js/lazy/n3a-duvida-chaves.js",
+        "cf9bccf8dc8a64eca7ee711977bf3b3420c2d926d4eb0e066dfaf2b705799186",
+    ),
+    (
         "ativos/js/lazy/n3a-duvida-conversa.js",
-        "31927b9e2567397d29ecaa9f6b28c534dd6dd9bbbc0ab929fb8c889b37e7ecf8",
+        "f40f994fd5e6151d0b82aa18bf476fd95d7c96ea878ea27b47dfbd31075bdecb",
     ),
     (
         "ativos/js/lazy/n3a-duvida-permissoes.js",
@@ -3435,7 +3439,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "7a2264cc2a43c0a859bc71a8b26ed077572df35c3a87aa1510b7fb9559df911f",
+        "4a5a110634e1606d52e4b2185e62eaa826c8d7828b00f9717c2e64c725f880b9",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",

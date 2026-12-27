@@ -13,7 +13,7 @@ import { revelarEm } from '../revelar.js';
 import { estado, emitir, ouvir, vistaVisivel, pendente, sessaoParada, duvidaAberta, podeEscrever, respostaDuvida } from '../estado.js';
 import { criarAvatar } from '../avatar.js';
 import { txt, tempoRelativo, PRODUTO, bytesUtf8, FMT_NUMERO } from '../util.js';
-import { garantirCss, inserirAntes } from './n3a-compositor.js';
+import { garantirCss, inserirAntes, dialogoSegredo, ligarAlertaSegredo } from './n3a-compositor.js';
 import { marcarLeitura, podeLer, comSinal } from './n3a-leituras.js';
 import { secaoCoordenacao, contarPrecisaAcao, limparEnvios, itensComCoordenacao } from './n3a-coordenacao.js';
 import { criarContagemDesfazer, DESFAZER_MS } from './n3a-conversa.js';
@@ -43,6 +43,7 @@ import {
   executarPlanoOpcaoDuvida,
   sincronizarAcoesNaDuvida,
 } from './n3a-duvida-acoes.js';
+import { sincronizarChavesNaDuvida } from './n3a-duvida-chaves.js';
 
 const okConcluidos = new Set();
 const entregaveisConferidos = new Set();
@@ -1028,6 +1029,18 @@ export function ligar(v) {
       const acoesEl = art.querySelector('.duv-acoes');
       const campo = acoesEl && acoesEl.querySelector('input.campo');
       const btResp = acoesEl && acoesEl.querySelector('button.primario');
+      if (acoesEl && campo && btResp && souPessoa() && podeEscrever() && !acoesEl.querySelector('[data-acao="duvida-salvar-chave"]')) {
+        const btCofre = botao('Chave', {
+          classe: 'fantasma pequeno',
+          'data-acao': 'duvida-salvar-chave',
+          title: 'Guardar token/credencial no cofre e citar nesta dúvida sem expor o valor',
+        }, () => dialogoSegredo({
+          campo,
+          aoInserir: () => rascunhosDuvida.set(String(d.id), campo.value),
+        }));
+        inserirAntes(acoesEl, btCofre, btResp);
+        ligarAlertaSegredo(campo, art, { antesDe: acoesEl });
+      }
       const acoesBts = acoesEl ? [...acoesEl.querySelectorAll('button')] : [];
       let ativo = null;
       const travarLivre = (tr) => {
@@ -1483,6 +1496,17 @@ export function enriquecerIdentidadeEColaboradoresPorTi(v) {
         },
         aoMudar: () => v.render(),
       });
+      sincronizarChavesNaDuvida(art, d, {
+        sessaoId: sid,
+        aoChaveGuardada: (nome) => {
+          const inp = art.querySelector('.duv-acoes input.campo');
+          if (inp && !inp.value.trim()) {
+            inp.value = `Chave <${nome}> guardada no cofre.`;
+            rascunhosDuvida.set(String(d.id), inp.value);
+          }
+        },
+        aoMudar: () => v.render(),
+      });
     }
   }
   for (const art of v.corpo.querySelectorAll('article.permissao.duvida[data-duvida-n3a]')) {
@@ -1517,6 +1541,17 @@ export function enriquecerIdentidadeEColaboradoresPorTi(v) {
         aoDuvidaRespondida: () => {
           marcarDuvidaRespondidaLocal(d.id);
           v.render();
+        },
+        aoMudar: () => v.render(),
+      });
+      sincronizarChavesNaDuvida(art, d, {
+        sessaoId: sid,
+        aoChaveGuardada: (nome) => {
+          const inp = art.querySelector('.duv-acoes input.campo');
+          if (inp && !inp.value.trim()) {
+            inp.value = `Chave <${nome}> guardada no cofre.`;
+            rascunhosDuvida.set(`n3a:${txt(d.id)}`, inp.value);
+          }
         },
         aoMudar: () => v.render(),
       });

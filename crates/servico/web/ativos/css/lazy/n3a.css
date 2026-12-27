@@ -745,9 +745,31 @@ button.ma-cab-badge.vez {
   opacity: .9;
   font-weight: 600;
 }
+/* ---------- Credencial inline dentro da Dúvida ---------- */
+.n3a-duv-chaves {
+  border-color: var(--marca-linha, var(--vez-linha));
+}
+.n3a-duv-chave-item[data-duvida-chave-estado="guardada"] {
+  border-color: var(--ok-linha);
+}
+.n3a-duv-chave-item[data-duvida-chave-estado="dispensada"] {
+  opacity: .75;
+}
+.n3a-duv-chave-grade {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.n3a-duv-chave-linha2 {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr);
+  gap: 8px;
+  min-width: 0;
+}
 @media (max-width: 480px) {
   .n3a-duv-perms { padding: 8px 10px; }
   .n3a-duv-perm { padding: 8px 10px; }
   .n3a-duv-perm-acoes .botao { flex: 1 1 auto; }
   .n3a-duv-perm-sel { max-width: none; }
+  .n3a-duv-chave-linha2 { grid-template-columns: 1fr; }
 }

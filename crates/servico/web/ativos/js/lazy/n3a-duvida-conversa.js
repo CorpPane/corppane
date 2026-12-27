@@ -13,13 +13,14 @@ import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
 import { ligarAudioNoCampo } from './n3a-ditado.js';
 import { ouvirTexto } from './n3a-narrador.js';
-import { garantirCss, dialogoSegredo } from './n3a-compositor.js';
+import { garantirCss, dialogoSegredo, ligarAlertaSegredo } from './n3a-compositor.js';
 import { sincronizarPermissoesNaDuvida } from './n3a-duvida-permissoes.js';
 import {
   resolverPlanoOpcaoDuvida,
   executarPlanoOpcaoDuvida,
   sincronizarAcoesNaDuvida,
 } from './n3a-duvida-acoes.js';
+import { sincronizarChavesNaDuvida } from './n3a-duvida-chaves.js';
 
 /** : o "Resposta enviada: …" do cartão enquanto a resposta dada aqui vai ao servidor. */
 export function ecoRespostaDuvida(d) {
@@ -281,6 +282,14 @@ function cartaoDuvidaConversa(d, aoMudar) {
       aoDuvidaRespondida: aoMudar,
       aoMudar,
     });
+    sincronizarChavesNaDuvida(cartao, d, {
+      sessaoId: txt(d.sessao || ''),
+      aoChaveGuardada: (nome) => {
+        if (!campo.value.trim()) campo.value = `Chave <${nome}> guardada no cofre.`;
+      },
+      aoMudar,
+    });
+    if (escreve) ligarAlertaSegredo(campo, cartao, { antesDe: cartao.querySelector('.duv-acoes') });
   }
   return cartao;
 }
