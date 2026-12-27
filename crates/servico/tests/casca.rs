@@ -3047,7 +3047,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3a-lembrete.css",
-        "99c2cecc4d778154e71ab814a0ce1e33d7c34e5c8304433b550543d9ba1fbe71",
+        "076047020903f47f09ebe268219e7878480939953d780d0450d2b2437d9c1b6b",
     ),
     (
         "ativos/css/lazy/n3a-mascara-segredo.css",
@@ -3207,7 +3207,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/api.js",
-        "1bf77b33e9035928c591ee3b792c22b23850b358dc1c56ccb2c052a33cead8dc",
+        "6d121efcc1f42510509f8edb98b13068068165cf5ecf1afd1de007ad35c29691",
     ),
     (
         "ativos/js/avatar.js",
@@ -3231,7 +3231,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/estado.js",
-        "ed0bfb702e6e8b50b0a4d68b5e66f9fe03acda7b7b7e4603ce0b4659c8a7f1e1",
+        "6ee8b35d4e8c2980ce368b711ca5a20efeeae23f74cc62a97aea66232c89b3a6",
     ),
     (
         "ativos/js/ferramenta.js",
@@ -3423,7 +3423,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-lembrete.js",
-        "bc47ef317b706bc8e479b0602b1bf5f8394a149764716267cdd0f567b7d3ee51",
+        "c718ba9414846e3a4018d3e19ebad3d5f396108dab66d4b1b6e2c77d3c90072b",
     ),
     (
         "ativos/js/lazy/n3a-markdown-chat.js",
@@ -3671,7 +3671,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/main.js",
-        "dfceb2649a997adb1c87eb7a8ec48df8d5c39d6626800fd2aa1008d92613d24c",
+        "8b1b9753f65f5da3031f8c732359c1d210ebd88eb329aff5a06e5a0a0206544d",
     ),
     (
         "ativos/js/multiAgente.js",
@@ -3707,7 +3707,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/vistas.js",
-        "274f9d8c2a4c0fd94f38e534fabc50ad0f94fb40776964a4dccb6b93039ca144",
+        "8830f34ef2c693b9d5e52f9462be6e40c1db061e6c06ac2e7353dc44eddf950a",
     ),
     (
         "ativos/pwa/lazy/apple-touch-icon.png",

@@ -236,3 +236,83 @@ async fn descartar_duvida_executar_respondida_bloqueia_recente_e_permite_antiga_
         .expect("estado concluida");
     assert_eq!(st_conc, "descartada");
 }
+
+#[tokio::test]
+async fn duvida_entrega_recusada_encerra_respondida_em_sessao_morta() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bancos = abrir_conjunto_bancos(tmp.path())
+        .await
+        .expect("abrir conjunto bancos");
+    let nucleo = bancos.nucleo.pool.clone();
+    let svc = ServicoRegras::novo(
+        nucleo.clone(),
+        bancos.eventos.pool.clone(),
+        ConfigRegras {
+            area_casa: "trabalho".to_owned(),
+            areas: vec![AreaDefinicao {
+                id: "trabalho".to_owned(),
+                nome: "Trabalho".to_owned(),
+                caminho: "/tmp/trabalho".to_owned(),
+                membros: vec!["ana".to_owned()],
+            }],
+            pasta_agente: PathBuf::from("/tmp/orq-regras-duvida-recusada"),
+            opcoes_conta_json: None,
+        },
+        None,
+    );
+    let ana = PessoaAgenda {
+        email: "ana@exemplo.com".to_owned(),
+        nome: "Ana".to_owned(),
+        usuario: "ana".to_owned(),
+        via: "tela".to_owned(),
+        eh_ponte: false,
+    };
+    let pes = svc.tocar_pessoa(&ana, BASE_T).await.expect("tocar_pessoa");
+    let cid: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, titulo, area_trabalho, estado, situacao, aberta, criado_em, atualizado_em) \
+         VALUES (?1, 'Morta', 'trabalho', 'ativa', 'em_andamento', 1, ?2, ?2) RETURNING id",
+    )
+    .bind(&pes.email)
+    .bind(BASE_T)
+    .fetch_one(&nucleo)
+    .await
+    .expect("conversa");
+    let duv_id: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, estado, resposta, criado_em, respondida_em, mandando_em) \
+         VALUES (?1, ?2, 'Confirma?', '[]', 'respondida', 'Sim', ?3, ?4, ?4) RETURNING id",
+    )
+    .bind(&pes.email)
+    .bind(cid)
+    .bind(BASE_T)
+    .bind(BASE_T + 1_000)
+    .fetch_one(&nucleo)
+    .await
+    .expect("duvida respondida");
+
+    svc.duvida_entrega_recusada(
+        &ana,
+        duv_id,
+        "A sessão da conversa está fechada ou em erro.",
+        BASE_T + 5_000,
+    )
+    .await
+    .expect("duvida_entrega_recusada");
+
+    let (estado, motivo, mandando_em, resultado): (String, String, Option<i64>, String) =
+        sqlx::query_as(
+            "SELECT estado, motivo, mandando_em, resultado FROM duvidas WHERE id = ?1",
+        )
+        .bind(duv_id)
+        .fetch_one(&nucleo)
+        .await
+        .expect("ler duvida");
+    assert_eq!(estado, "descartada");
+    assert_eq!(motivo, "sessao_encerrada");
+    assert_eq!(mandando_em, None);
+    assert!(resultado.contains("fechada ou em erro"));
+
+    // Idempotente quando já encerrada.
+    svc.duvida_entrega_recusada(&ana, duv_id, "segunda chamada", BASE_T + 6_000)
+        .await
+        .expect("idempotente");
+}

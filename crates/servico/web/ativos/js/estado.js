@@ -169,6 +169,7 @@ export const estado = {
   sessoes: new Map(), // sessao → item da projeção (C-19)
   sessoesSituacao: 'carregando', // 'carregando' | 'ok' | 'erro'
   sessoesErro: null,
+  sessoesCursor: null,
   permissoes: new Map(), // pedido → registro
   permissoesSituacao: 'carregando',
   permissoesErro: null,
@@ -426,6 +427,7 @@ function zerarArea() {
   estado.sessoes.clear();
   estado.sessoesSituacao = 'carregando';
   estado.sessoesErro = null;
+  estado.sessoesCursor = null;
   estado.permissoes.clear();
   estado.permissoesSituacao = 'carregando';
   estado.permissoesErro = null;
