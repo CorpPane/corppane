@@ -44,6 +44,8 @@ export const TAREFAS = {
     { id: 'limpar-wt', titulo: 'Limpar worktrees antigos', status: 'prontas', prioridade: 6 },
   ],
   concluidas: [{ id: 'n3a', titulo: 'Casca N3-A', status: 'concluidas', owner: 'dev', concluida: agora - 5 * H }],
+  // Mudanças pedidas pela tela, como GET /api/orq/tarefas devolve (PedidoTarefaTela): uma esperando o executor.
+  pedidos: [{ id: '5f2a9c0b1d3e4f60', acao: 'anotar', tarefa: 'limpar-wt', titulo: 'Limpar worktrees antigos', estado: 'pendente', erro: '', aviso: '', criado_em: agora - 600000, fim_em: null, item: null, resumo: 'mover pra concluídas', fazer: false, nome: 'Ana', minha: true, item_estado: null, pode_cancelar: true }],
   gasto_resumo: { tarefas_com_gasto: 2, sessoes: 4, total: { tokens_total: 182000, custo_micros: 820000, custo_usd: 0.82, origem_custo: 'estimado', turnos: 9 } },
 };
 
@@ -143,11 +145,12 @@ const BUSCA = { resultados: [
 ] };
 
 /**
- * Leituras N3-B que o servidor ainda não tem (ROTAS-FALTANDO-N3B.md §Subir e §Agenda), no formato proposto lá.
+ * Leituras N3-B de exemplo que o servidor simulado não responde (ROTAS-FALTANDO-N3B.md §Subir), no formato de lá.
  * Também usadas pelo tw-playwright, que liga só estas (o resto deste arquivo é cenário dos prints).
+ * Só entra aqui rota que existe em `api_v1::ROTAS`: fingir uma que o servidor não tem esconde o 404 da tela
+ * (#106026, a fila de mudanças da Agenda); o `agenda-mudancas-fila.test.mjs` confere.
  */
 export const LEITURAS_FALTANDO_N3B = {
-  '/api/v1/agenda/fila-mudancas': { mudancas: [{ id: 1, tarefa_id: 'limpar-wt', descricao: 'mover pra concluídas', criado_em: agora - 600000 }] },
   '/api/v1/subir/politica': {
     modo_automatico: 'desligada', subida_auto_em: null, sem_janela: false, revisao_cruzada: 'com_migracao',
     agente_release: true, agente_release_editavel: true, fiscal: true, fiscal_editavel: false, etag: 'p1',

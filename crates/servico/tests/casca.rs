@@ -3467,7 +3467,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3b-agenda.js",
-        "777c1cda01a03447bb97d45a2b055967ef9af0f63f0aeda7b47432c664a46e12",
+        "24bd12753599b16a3309fc923e40e07626c7ac7000d86fa08663fa46e434631b",
     ),
     (
         "ativos/js/lazy/n3b-arquivos.js",
@@ -3587,7 +3587,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/orq-agenda.js",
-        "8ce4b6ecb7f22bf340d46903bb48dc0e51c48d2b9c9afe85d8e2b3d6279eed34",
+        "4637e66d87d5040a951cb5de1cc2f380170d2610d981de5843b9962579c0ef03",
     ),
     (
         "ativos/js/lazy/orq-conhecimento.js",
