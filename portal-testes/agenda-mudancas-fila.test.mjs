@@ -1,7 +1,7 @@
 // #106026: "Mudanças pedidas na fila" da Agenda › Tarefas.
 // A tela pedia uma rota v1 só da fila de mudanças, que o servidor nunca teve: 404 "Rota desconhecida."
 // a cada visita, que a Auto-correção despachava como erro. As mudanças pedidas vêm em `pedidos` do
-// próprio GET /api/orq/tarefas: o bloco mostra o que ainda espera o executor, sem leitura à parte.
+// próprio GET /api/orq/tarefas, e desfazer é POST /api/orq/tarefas/pedidos/{id}/cancelar.
 // Rodar: node --test portal-testes/agenda-mudancas-fila.test.mjs
 // DOM falso (sem innerHTML nem element.style) e um fetch que responde 404 como o servidor de verdade.
 
@@ -131,48 +131,108 @@ describe('Agenda › Tarefas: mudanças pedidas na fila (#106026)', () => {
     }
   });
 
-  test('o bloco mostra o que espera o executor, só para ler', async () => {
-    const { f, raiz } = await abrirTarefas({ 'GET /api/orq/tarefas': { ...TAREFAS, pedidos: PEDIDOS } });
+  test('o bloco mostra o que espera o executor e o que ele recusou, com botão só onde o servidor deixa', async () => {
+    const { raiz } = await abrirTarefas({ 'GET /api/orq/tarefas': { ...TAREFAS, pedidos: PEDIDOS } });
     const bloco = raiz.querySelector('section.n3b-mudancas');
     assert.equal(bloco.getAttribute('aria-label'), 'Mudanças pedidas na fila');
-    assert.equal(bloco.querySelector('strong').textContent, 'Mudanças pedidas na fila (3)');
+    assert.equal(bloco.querySelector('strong').textContent, 'Mudanças pedidas na fila (4)');
     assert.deepEqual(
       bloco.querySelectorAll('li[data-mudanca-id]').map((li) => li.getAttribute('data-mudanca-id')),
-      ['aaaa000000000001', 'aaaa000000000002', 'aaaa000000000005'],
-      'o que já foi aplicado (feito) ou recusado (erro) não é mais fila',
+      ['aaaa000000000001', 'aaaa000000000002', 'aaaa000000000003', 'aaaa000000000005'],
+      'o que já foi aplicado (feito) não é mais fila',
     );
 
     const novo = linha(raiz, 'aaaa000000000001');
     assert.equal(novo.getAttribute('data-estado'), 'pendente');
     assert.match(novo.textContent, /t-pronta/);
     assert.match(novo.textContent, /anotar: esperando o executor/);
-    assert.equal(novo.querySelector('span.selo').getAttribute('data-estado'), 'pendente');
-    assert.match(linha(raiz, 'aaaa000000000002').textContent, /desbloquear: esperando o executor/);
-    assert.match(linha(raiz, 'aaaa000000000005').textContent, /pedido por Bia/);
-    assert.doesNotMatch(novo.textContent, /pedido por/, 'a minha não leva o nome');
+    assert.deepEqual(botoes(novo), [], 'recém-pedida: o executor ainda pode pegar');
 
-    // Só mostra: o servidor não tem rota para desfazer uma mudança pedida, então não há botão que a peça.
-    assert.deepEqual(botoes(bloco), []);
-    assert.deepEqual(f.pedidos.map((p) => `${p.metodo} ${p.caminho}`), ['GET /api/orq/tarefas']);
+    const presa = linha(raiz, 'aaaa000000000002');
+    assert.match(presa.textContent, /desbloquear: esperando o executor/);
+    assert.deepEqual(botoes(presa), ['Cancelar']);
+
+    const recusada = linha(raiz, 'aaaa000000000003');
+    assert.equal(recusada.getAttribute('data-estado'), 'erro');
+    assert.match(recusada.textContent, /criar falhou/);
+    assert.ok(recusada.textContent.includes(SEM_PONTE), 'o motivo da recusa aparece');
+    assert.equal(recusada.querySelector('span.selo').getAttribute('data-estado'), 'erro');
+    assert.deepEqual(botoes(recusada), ['Dispensar']);
+
+    const alheia = linha(raiz, 'aaaa000000000005');
+    assert.match(alheia.textContent, /pedido por Bia/);
+    assert.deepEqual(botoes(alheia), [], 'só quem pediu cancela');
     raiz.remove();
   });
 
-  test('sem tarefa nenhuma e no quadro, a mudança pedida continua à vista', async () => {
-    const primeira = pedido({ id: 'bbbb000000000001', acao: 'criar', tarefa: 'primeira-20261227', titulo: 'Primeira' });
-    const vazia = await abrirTarefas({ 'GET /api/orq/tarefas': { tarefas: [], concluidas: [], pedidos: [primeira] } });
+  test('Dispensar manda POST /api/orq/tarefas/pedidos/{id}/cancelar com a área e relê a lista', async () => {
+    let lista = PEDIDOS;
+    const { f, raiz } = await abrirTarefas({
+      'GET /api/orq/tarefas': () => ({ ...TAREFAS, pedidos: lista }),
+      'POST /api/orq/tarefas/pedidos/aaaa000000000003/cancelar': () => {
+        lista = lista.filter((p) => p.id !== 'aaaa000000000003');
+        return { pedido_id: 'aaaa000000000003', area: 'trabalho' };
+      },
+    });
+    linha(raiz, 'aaaa000000000003').querySelector('button').dispatch('click');
+    await assentar();
+    const p = f.pedidos.find((x) => x.metodo === 'POST');
+    assert.equal(p.caminho, '/api/orq/tarefas/pedidos/aaaa000000000003/cancelar');
+    assert.deepEqual(p.corpo, { area: 'trabalho' });
+    assert.ok(p.cab['Idempotency-Key'] || p.cab['idempotency-key'], 'Idempotency-Key');
+    assert.equal(f.conta('GET', '/api/orq/tarefas'), 2, 'relê a lista depois de dispensar');
+    assert.equal(linha(raiz, 'aaaa000000000003'), null, 'a recusada some');
+    assert.equal(raiz.querySelector('section.n3b-mudancas').querySelector('strong').textContent, 'Mudanças pedidas na fila (3)');
+    assert.deepEqual(f.pedidos.filter((x) => x.status === 404), []);
+    raiz.remove();
+  });
+
+  test('clique em lista velha (outra aba já tirou, ou o executor pegou): relê a fila e não despacha agente', async () => {
+    const { aoErroApi } = await import(js('api.js'));
+    const { erroEhAcionavel } = await import(js('lazy/auto-erro.js'));
+    const erros = [];
+    aoErroApi((ev) => erros.push(ev));
+    try {
+      let lista = PEDIDOS;
+      const { f, raiz } = await abrirTarefas({
+        'GET /api/orq/tarefas': () => ({ ...TAREFAS, pedidos: lista }),
+        // Já dispensada em outra aba: 404 com código próprio do pedido, não o de rota desconhecida.
+        'POST /api/orq/tarefas/pedidos/aaaa000000000003/cancelar': () => {
+          lista = lista.filter((p) => p.id !== 'aaaa000000000003');
+          return { __status: 404, erro: { codigo: 'tarefa.pedido_nao_encontrado', mensagem: 'Pedido não encontrado (só quem pediu cancela).', pode_repetir: false } };
+        },
+        // O executor pegou no meio do clique: 409, e o pedido deixa de poder ser cancelado.
+        'POST /api/orq/tarefas/pedidos/aaaa000000000002/cancelar': () => {
+          lista = lista.map((p) => (p.id === 'aaaa000000000002' ? { ...p, pode_cancelar: false } : p));
+          return { __status: 409, erro: { codigo: 'recurso.conflito', mensagem: 'O executor acabou de pegar esse pedido: espere o recibo.', pode_repetir: false } };
+        },
+      });
+      linha(raiz, 'aaaa000000000003').querySelector('button').dispatch('click');
+      await assentar();
+      assert.equal(linha(raiz, 'aaaa000000000003'), null, 'a linha que já não existe sai da tela');
+      linha(raiz, 'aaaa000000000002').querySelector('button').dispatch('click');
+      await assentar();
+      assert.deepEqual(botoes(linha(raiz, 'aaaa000000000002')), [], 'o botão some quando o executor pegou');
+      assert.equal(f.conta('GET', '/api/orq/tarefas'), 3, 'relê depois de cada tentativa');
+      assert.equal(erros.length, 2);
+      assert.deepEqual(erros.filter((ev) => erroEhAcionavel({ tipo: 'api', ...ev })), [], 'recusa de pedido não é bug da tela');
+      raiz.remove();
+    } finally {
+      aoErroApi(null);
+    }
+  });
+
+  test('sem tarefa nenhuma e no quadro, a mudança recusada continua à vista', async () => {
+    const recusada = pedido({ id: 'bbbb000000000001', acao: 'criar', tarefa: 'primeira-20261227', estado: 'erro', erro: SEM_PONTE, fim_em: AGORA - MIN, pode_cancelar: true });
+    const vazia = await abrirTarefas({ 'GET /api/orq/tarefas': { tarefas: [], concluidas: [], pedidos: [recusada] } });
     assert.ok(vazia.raiz.querySelector('div.vazio'), 'estado vazio da fila');
-    assert.ok(linha(vazia.raiz, 'bbbb000000000001'), 'a primeira tarefa da área ainda espera o executor: aparece mesmo sem tarefa');
-    assert.match(linha(vazia.raiz, 'bbbb000000000001').textContent, /criar: esperando o executor/);
+    assert.ok(linha(vazia.raiz, 'bbbb000000000001'), 'criar a primeira tarefa falhou: aparece mesmo sem tarefa');
     vazia.raiz.remove();
 
     const semNada = await abrirTarefas({ 'GET /api/orq/tarefas': { tarefas: [], concluidas: [], pedidos: [] } });
     assert.ok(semNada.raiz.querySelector('div.vazio'));
     assert.equal(semNada.raiz.querySelector('section.n3b-mudancas'), null, 'sem mudança pedida não há bloco');
     semNada.raiz.remove();
-
-    const soRecusada = await abrirTarefas({ 'GET /api/orq/tarefas': { ...TAREFAS, pedidos: [PEDIDOS[2], PEDIDOS[3]] } });
-    assert.equal(soRecusada.raiz.querySelector('section.n3b-mudancas'), null, 'só recusada e aplicada: nada na fila');
-    soRecusada.raiz.remove();
 
     const { v, raiz } = await abrirTarefas({ 'GET /api/orq/tarefas': { ...TAREFAS, pedidos: PEDIDOS } });
     v.n3b.modo = 'kanban';
@@ -182,6 +242,15 @@ describe('Agenda › Tarefas: mudanças pedidas na fila (#106026)', () => {
     v.n3b.modo = 'lista';
     v.render();
     assert.equal(raiz.querySelectorAll('section.n3b-mudancas').length, 1, 'na lista também uma vez');
+    raiz.remove();
+  });
+
+  test('somente leitura: vê a mudança pedida, sem botão', async () => {
+    logar('usuario', 'somente_leitura');
+    const { raiz } = await abrirTarefas({ 'GET /api/orq/tarefas': { ...TAREFAS, pedidos: PEDIDOS } });
+    const bloco = raiz.querySelector('section.n3b-mudancas');
+    assert.equal(bloco.querySelectorAll('li[data-mudanca-id]').length, 4);
+    assert.deepEqual(botoes(bloco), []);
     raiz.remove();
   });
 
@@ -277,15 +346,13 @@ describe('contrato tela × servidor da Agenda (#106026)', () => {
     assert.equal(existe(ROTA_QUE_NUNCA_EXISTIU), false);
   });
 
-  test('as mudanças pedidas saem da lista que o servidor já devolve (`pedidos` de GET /api/orq/tarefas)', () => {
+  test('o cancelar que a tela chama é rota do servidor (/api/orq/tarefas/pedidos/{id}/cancelar)', () => {
     const src = ler('crates/servico/web/ativos/js/lazy/n3b-agenda.js');
-    assert.match(src, /listaDe\(dadosTarefas, 'pedidos'\)/);
-    assert.match(ler('crates/servico/src/nucleo_rotas_api.rs'), /\.route\("\/tarefas", get\(get_tarefas\)/, 'a lista que traz `pedidos`');
+    assert.match(src, /mandar\('POST', `\/api\/orq\/tarefas\/pedidos\/\$\{enc\(m\.id\)\}\/cancelar`/);
+    const rs = ler('crates/servico/src/nucleo_rotas_api.rs');
+    assert.match(rs, /\.route\(\s*"\/tarefas\/pedidos\/\{id\}\/cancelar",\s*post\(post_tarefa_pedido_cancelar\),?\s*\)/);
+    assert.match(rs, /\.route\("\/tarefas", get\(get_tarefas\)\)/, 'a lista que traz `pedidos`');
     assert.match(ler('crates/arquivos-eventos/src/tarefas.rs'), /pub pedidos: Vec<PedidoTarefaTela>/);
-    // O bloco não manda nada: desfazer uma mudança pedida ainda não tem rota no servidor.
-    const bloco = src.slice(src.indexOf('export function blocoMudancas'), src.indexOf('// ---------- Diálogos: detalhe e nova tarefa'));
-    assert.ok(bloco.length > 200);
-    assert.doesNotMatch(bloco, /mandar\(|pegar\(|chamar\(/);
   });
 
   test('as leituras de exemplo dos simuladores só fingem rota que existe em api_v1::ROTAS', async () => {

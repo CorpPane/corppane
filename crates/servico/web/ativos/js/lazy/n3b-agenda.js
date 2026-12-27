@@ -98,8 +98,8 @@ export function passaFiltro(t, filtro) {
 }
 
 // ---------- Rotas ----------
-// Existe: POST /api/orq/tarefas/{id}/acao (anotar|desbloquear|fazer), PATCH /api/orq/agendados/{id}.
-// As mudanças pedidas vêm em `pedidos` de GET /api/orq/tarefas.
+// Existe: POST /api/orq/tarefas/{id}/acao (anotar|desbloquear|fazer), PATCH /api/orq/agendados/{id} e
+// POST /api/orq/tarefas/pedidos/{id}/cancelar (as mudanças pedidas vêm em `pedidos` de GET /api/orq/tarefas).
 // Faltando (ROTAS-FALTANDO-N3B.md): /api/v1/agenda/tarefas/{id}/acao (concluir, reabrir, aprovar,
 // negar, bloquear, dono, mover).
 
@@ -335,28 +335,42 @@ export function kanban(v, itens, concluidas) {
 }
 
 // ---------- Mudanças pedidas na fila ----------
-// O que a pessoa pediu pela tela (criar, anotar, desbloquear) e o executor ainda não aplicou. Vem em
-// `pedidos` do próprio GET /api/orq/tarefas, junto com a lista: não há leitura à parte (o #106026
-// era esta tela pedindo uma rota v1 só da fila, que o servidor nunca teve).
+// O que a pessoa pediu pela tela (criar, anotar, desbloquear) e o executor ainda não aplicou, ou
+// recusou. Vem em `pedidos` do próprio GET /api/orq/tarefas, junto com a lista: não há leitura à
+// parte (o #106026 era esta tela pedindo uma rota v1 só da fila, que o servidor nunca teve).
 
 const NOME_MUDANCA = { criar: 'criar', anotar: 'anotar', desbloquear: 'desbloquear', fazer: 'mandar fazer' };
 
-/** Pedidos que ainda esperam o executor. */
+/** Pedidos que ainda pedem atenção: esperando o executor ou recusados por ele. */
 export function mudancasNaFila(dadosTarefas) {
-  return listaDe(dadosTarefas, 'pedidos').filter((m) => m && m.estado === 'pendente');
+  return listaDe(dadosTarefas, 'pedidos').filter((m) => m && (m.estado === 'pendente' || m.estado === 'erro'));
 }
 
-/** Bloco "Mudanças pedidas na fila" (null sem nada esperando). Só mostra: o servidor não tem rota para desfazer. */
+/** Bloco "Mudanças pedidas na fila" (null sem nada pendente nem recusado). */
 export function blocoMudancas(v) {
   const itens = mudancasNaFila(v.dados.tarefas);
   if (!itens.length) return null;
   return h('section.cartao.n3b-cartao.n3b-mudancas', { 'aria-label': 'Mudanças pedidas na fila' },
     h('div.n3b-cartao-cab', h('strong', `Mudanças pedidas na fila (${itens.length})`)),
-    h('ul.orq-mini-lista', itens.map((m) => h('li', { 'data-mudanca-id': txt(m.id), 'data-estado': txt(m.estado) },
-      h('span.mono', txt(m.tarefa)),
-      seloEstado('pendente', `${NOME_MUDANCA[m.acao] || txt(m.acao, 'mudança')}: esperando o executor`),
-      m.minha === false && m.nome ? h('span.apoio', `pedido por ${txt(m.nome)}`) : null,
-      m.criado_em ? h('span.apoio', quando(m.criado_em)) : null))));
+    h('ul.orq-mini-lista', itens.map((m) => {
+      const falhou = m.estado === 'erro';
+      const nome = NOME_MUDANCA[m.acao] || txt(m.acao, 'mudança');
+      // O servidor só deixa quem pediu cancelar, e só a que falhou ou a que espera há 10 min.
+      const b = podeEscrever() && m.pode_cancelar === true ? botao(falhou ? 'Dispensar' : 'Cancelar', { classe: 'fantasma pequeno' }) : null;
+      // Deu certo ou não (o executor pegou antes, outra aba já tirou), a fila é relida: a tela mostra o que ficou.
+      if (b) b.addEventListener('click', acaoIdem(b, (k) => mandar('POST', `/api/orq/tarefas/pedidos/${enc(m.id)}/cancelar`, { area: estado.areaAtiva || undefined }, k)
+        .finally(() => v.carregarSubvista('tarefas', true, { silencioso: true })), {
+        ok: falhou ? 'Mudança dispensada.' : 'Mudança cancelada.',
+      }));
+      return h('li', { 'data-mudanca-id': txt(m.id), 'data-estado': txt(m.estado) },
+        h('span.mono', txt(m.tarefa)),
+        seloEstado(falhou ? 'erro' : 'pendente', falhou ? `${nome} falhou` : `${nome}: esperando o executor`),
+        falhou ? T(m.erro, 'sem motivo informado') : null,
+        m.aviso ? T(m.aviso) : null,
+        m.minha === false && m.nome ? h('span.apoio', `pedido por ${txt(m.nome)}`) : null,
+        m.criado_em ? h('span.apoio', quando(falhou ? m.fim_em || m.criado_em : m.criado_em)) : null,
+        b);
+    })));
 }
 
 // ---------- Diálogos: detalhe e nova tarefa ----------
