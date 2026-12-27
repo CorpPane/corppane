@@ -24,6 +24,22 @@ pub const PRAZO_PARADA_APOS_CANCELAR: Duration = Duration::from_secs(5);
 /// M-15: janela em que as chaves de idempotência são lembradas.
 pub const JANELA_IDEMPOTENCIA: Duration = Duration::from_secs(7 * 24 * 3600);
 
+/// ADR-001, ponte do lado do agente (`motor ponte-mcp`): quanto insistir em
+/// religar depois que o motor sai. As trocas de versão medidas em dezembro de
+/// 2026 deixaram o soquete fora por até 3 min 23 s.
+pub const PRAZO_RELIGAR_PONTE: Duration = Duration::from_secs(15 * 60);
+/// Primeira espera entre as tentativas de religar a ponte; dobra até o teto.
+pub const ESPERA_INICIAL_RELIGAR_PONTE: Duration = Duration::from_millis(250);
+pub const ESPERA_TETO_RELIGAR_PONTE: Duration = Duration::from_secs(3);
+/// Quanto uma `tools/call` espera a ponte voltar antes do erro. Fica abaixo do
+/// menor prazo de chamada conhecido entre os agentes (60 s): passado o prazo
+/// dele, o agente repetiria o pedido com o primeiro ainda guardado, e os dois
+/// sairiam na volta.
+pub const PRAZO_CHAMADA_SEM_PONTE: Duration = Duration::from_secs(40);
+/// Quanto esperar a resposta do `initialize` refeito: acima do prazo do motor
+/// com o servidor de ferramentas (10 s para ligar e 60 s para responder).
+pub const PRAZO_REFAZER_INICIO_PONTE: Duration = Duration::from_secs(75);
+
 /// M-72, degrau 1: com tanto evento sem confirmação, turno novo não começa.
 pub const DEGRAU1_EVENTOS: u64 = 50_000;
 /// M-72, degrau 1, em bytes.

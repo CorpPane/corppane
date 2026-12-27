@@ -39,6 +39,7 @@ pub mod orq_chave;
 pub mod padroes;
 pub mod politica;
 pub mod ponte;
+pub mod ponte_cliente;
 pub mod processo;
 pub mod repasse;
 pub mod resumo;
