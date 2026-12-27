@@ -3469,3 +3469,76 @@ async fn tp2_11_anfitriao_vivo_nao_adotado_na_partida_avisa_a_fila_parada() {
     motor::anfitriao::encerrar_por_descritor(&a.pastas(), &desc_tab);
     a.sequencia_sem_buraco();
 }
+
+/// P-2: o motor reiniciou com um turno aberto e a fila vazia, que é o caso de
+/// toda subida com o agente trabalhando. Sem item na fila o ator da sessão não
+/// tem o que avisar, e só o `fila.mudou` da partida leva a parada e o motivo a
+/// quem lê a cópia da sessão no serviço. Sem ele a cópia segue com a fila
+/// solta, e o pedido da Caixa a uma sessão em `erro` é recusado em vez de
+/// reabrir o agente. A mensagem seguinte reabre o agente e roda, sem refazer o
+/// turno interrompido.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tp2_12_reinicio_com_turno_aberto_e_fila_vazia_avisa_a_parada() {
+    let mut a = Ambiente::novo("tp2-12").await;
+    a.roteiro(ROTEIRO_P2);
+    a.subir().await;
+    let s = a.abrir(json!({})).await;
+    a.enviar(&s, "lento primeiro").await;
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], false, "{f}");
+    assert!(f["itens"].as_array().unwrap().is_empty(), "{f}");
+    a.matar_motor().await;
+    a.subir().await;
+    let erro = a
+        .evento(5 * S, "erro interrompida", |e| {
+            e["nome"] == "erro"
+                && e["sessao"] == s
+                && e["dados"]["codigo"] == "sessao.interrompida_por_reinicio"
+        })
+        .await;
+    let mudou = a
+        .evento(5 * S, "fila.mudou da partida, com a fila vazia", |e| {
+            e["nome"] == "fila.mudou" && e["sessao"] == s && e["dados"]["parada"] == true
+        })
+        .await;
+    assert_eq!(mudou["dados"]["parada_por"], "queda", "{mudou}");
+    assert!(
+        mudou["dados"]["itens"].as_array().unwrap().is_empty(),
+        "{mudou}"
+    );
+    assert!(
+        seq(&mudou) > seq(&erro),
+        "o aviso da fila saiu antes do erro"
+    );
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], true, "{f}");
+    assert_eq!(f["parada_por"], "queda", "{f}");
+    assert!(f["itens"].as_array().unwrap().is_empty(), "{f}");
+
+    let r = enviar_de(&mut a, &s, "depois do reinício", "rotina").await;
+    assert_eq!(r["situacao"], "na_fila", "{r}");
+    assert_eq!(r["posicao"], 1, "{r}");
+    assert!(r.get("motivo_espera").is_none(), "{r}");
+    let item = r["item"].as_str().unwrap().to_owned();
+    let ini = a
+        .evento(30 * S, "a mensagem nova reabre o agente e roda", |e| {
+            e["nome"] == "turno.inicio" && e["dados"]["item"] == item.as_str()
+        })
+        .await;
+    let t = ini["dados"]["turno"].as_str().unwrap().to_owned();
+    assert_eq!(a.fim_de_turno(&s, &t).await["dados"]["motivo"], "fim");
+
+    // O turno interrompido não é refeito.
+    assert_eq!(
+        a.agente_recebeu("session/prompt")
+            .iter()
+            .filter(|p| p.to_string().contains("lento primeiro"))
+            .count(),
+        1,
+        "o turno interrompido foi refeito"
+    );
+    let f = fila_de(&a, &s).await;
+    assert_eq!(f["parada"], false, "{f}");
+    assert!(f.get("parada_por").is_none(), "{f}");
+    assert!(f["itens"].as_array().unwrap().is_empty(), "{f}");
+}
