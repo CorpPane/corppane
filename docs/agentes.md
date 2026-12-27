@@ -279,17 +279,24 @@ escolha por ele nunca chegava a um agente.
   install -m 0755 <repo>/dados/adaptadores/dsh/sync-lyber.mjs "$D/sync-lyber.mjs"
   install -m 0644 <repo>/dados/adaptadores/dsh/lyber.patch.yml "$D/lyber.patch.yml"
   chown -R root:root "$D"
-  "$D/dsh" --version                                   # tem de dizer 0.3.0-rc.5
+  sudo -u corppane-no-prod env -i PATH=/usr/bin:/bin HOME=/nonexistent \
+    DSH_TELEMETRY_DISABLED=1 DSH_TELEMETRY_MODE=DISABLED "$D/dsh" --version   # tem de dizer 0.3.0-rc.5
   ln -sfn "$D/dsh" /opt/corppane/adaptadores/bin/dsh   # por último: é a troca
   ```
+
+  O `dsh` não roda como root em nenhuma linha destas receitas, nem para ler a versão: a conferência é com o usuário do
+  motor (`corppane-no-prod` na VPS), que é quem vai rodá-lo. Além de provar que ele lê e executa a árvore, isso evita que o
+  root grave na pasta instalada o cache de compilação dele (abaixo).
 
   Versão nova entra em pasta nova e a antiga fica: as conversas abertas seguem no processo que já subiu dela, e a volta é
   apontar o link para a pasta anterior. A limpeza automática de disco não mexe em `/opt/corppane/adaptadores`.
 
   **Cache de compilação do Node (opcional).** Com `$D/v8-cache` presente, o lançador liga `NODE_COMPILE_CACHE` em modo
   portátil. O Node guarda o cache numa subpasta por usuário (`v24.22.3-x64-<tag>-<uid>`): gerado como root ele não serve ao
-  motor, e foi assim que o cache instalado em 24/12/2026 ficou parado, sem erro nenhum. Gere com o usuário do motor e
-  depois passe a pasta para o root, só leitura:
+  motor, e foi assim que o cache instalado em 24/12/2026 ficou parado, sem erro nenhum (a pasta só tinha a subpasta `…-0`,
+  a do root). Gere com o usuário do motor e depois passe a pasta para o root, só leitura. Todo `dsh` abaixo vai por
+  `sudo -u`: com `v8-cache` presente, um `"$D/dsh"` rodado direto pelo root gravaria ali a subpasta dele, porque o modo só
+  leitura não segura o root:
 
   ```sh
   install -d -m 0755 -o corppane-no-prod "$D/v8-cache"

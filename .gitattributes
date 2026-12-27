@@ -24,6 +24,9 @@
 *.webmanifest  text eol=lf
 *.svg          text eol=lf
 *.txt          text eol=lf
+# Lançador sem extensão: nenhum padrão acima pega. No Git for Windows (core.autocrlf=true) ele saía
+# com CRLF, e `#!/bin/sh` seguido de CR não acha o interpretador: exit 127 no build da imagem do PC.
+dados/adaptadores/dsh/dsh text eol=lf
 
 # Binários.
 *.woff2     binary

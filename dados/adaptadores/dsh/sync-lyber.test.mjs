@@ -493,6 +493,9 @@ test('lançador shell dados/adaptadores/dsh/dsh: fail-open sem sync-lyber.mjs, u
 
     // 5) #105752: sem cache, o lançador NÃO bloqueia a partida do ACP esperando sync-lyber.mjs
     //    (mesmo que sync-lyber.mjs durma 5 s, o dsh sobe imediato com a base e sincroniza em 2º plano).
+    //    O teto é 4 s, não 1 s: quem bloqueia espera os 5 s do stub, então abaixo de 4 s já prova que
+    //    não bloqueou, e sobra folga para a máquina cheia (com 1 s o passo reprovou em 2,45 s na fila
+    //    estrangulada, sem defeito nenhum; fora da fila ele leva 0,1 s).
     fs.unlinkSync(cacheFile);
     fs.writeFileSync(
       path.join(adapt, 'sync-lyber.mjs'),
@@ -506,7 +509,7 @@ test('lançador shell dados/adaptadores/dsh/dsh: fail-open sem sync-lyber.mjs, u
     }));
     const dtMs = Date.now() - t0;
     assert.deepEqual(out5, ['--profile', 'acp', '--patch', path.join(adapt, 'lyber.patch.yml')]);
-    assert.ok(dtMs < 1000, `lançador dsh não pode bloquear no sync-lyber.mjs (levou ${dtMs} ms)`);
+    assert.ok(dtMs < 4000, `lançador dsh não pode bloquear no sync-lyber.mjs (levou ${dtMs} ms)`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
