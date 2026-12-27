@@ -9,9 +9,10 @@
 //!
 //! Binário só de teste: não entra no executável `motor`.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -181,6 +182,11 @@ enum Acao {
         ferramenta: String,
         #[serde(default)]
         argumentos: Option<toml::Value>,
+        /// Uma ponte por servidor, aberta na primeira chamada e usada em todos
+        /// os turnos, como faz o agente de verdade. Sem isto, cada chamada sobe
+        /// e encerra a sua.
+        #[serde(default)]
+        persistente: bool,
     },
     Uso {
         usado: u64,
@@ -362,10 +368,50 @@ struct Estado {
     pendentes: HashMap<String, Sender<Value>>,
 }
 
+/// Ponte que fica aberta entre os turnos (`persistente`).
+struct PonteAberta {
+    filho: Child,
+    entrada: ChildStdin,
+    saida: BufReader<ChildStdout>,
+    id: u64,
+}
+
+impl PonteAberta {
+    /// Manda um pedido e espera a resposta dele. O que chegar sem ser essa
+    /// resposta vai para `estranhas`: a ponte não pode inventar mensagem.
+    fn pedir(&mut self, metodo: &str, params: Value, estranhas: &mut Vec<Value>) -> Value {
+        self.id += 1;
+        let m = json!({"jsonrpc": "2.0", "id": self.id, "method": metodo, "params": params});
+        if !self.mandar(&m) {
+            return json!({"erro": "ponte fechou"});
+        }
+        loop {
+            let mut l = String::new();
+            if self.saida.read_line(&mut l).unwrap_or(0) == 0 {
+                return json!({"erro": "ponte fechou"});
+            }
+            let v: Value =
+                serde_json::from_str(&l).unwrap_or(json!({"erro": "resposta inválida"}));
+            if v["id"] == self.id {
+                return v;
+            }
+            estranhas.push(v);
+        }
+    }
+
+    fn mandar(&mut self, m: &Value) -> bool {
+        self.entrada
+            .write_all(format!("{m}\n").as_bytes())
+            .and_then(|()| self.entrada.flush())
+            .is_ok()
+    }
+}
+
 struct Agente {
     rot: Roteiro,
     saida: Arc<Saida>,
     est: Mutex<Estado>,
+    pontes: Mutex<HashMap<String, PonteAberta>>,
     cancelado: AtomicBool,
     cancelado_fundo: AtomicBool,
     log_privado: Option<std::path::PathBuf>,
@@ -762,12 +808,21 @@ impl Agente {
                 servidor,
                 ferramenta,
                 argumentos,
+                persistente,
             } => {
-                let r = self.chamar_mcp(servidor, ferramenta, argumentos.as_ref());
-                self.saida.reg.anotar(
-                    "mcp",
-                    json!({"servidor": servidor, "ferramenta": ferramenta, "resultado": r}),
-                );
+                let args = argumentos
+                    .as_ref()
+                    .map(|v| serde_json::to_value(v).unwrap_or(Value::Null))
+                    .unwrap_or(json!({}));
+                let mut d =
+                    json!({"servidor": servidor, "ferramenta": ferramenta, "argumentos": args});
+                if *persistente {
+                    self.chamar_mcp_persistente(&mut d);
+                } else {
+                    d["resultado"] = self.chamar_mcp(servidor, ferramenta, &args);
+                }
+                let r = d["resultado"].clone();
+                self.saida.reg.anotar("mcp", d);
                 self.atualizar(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("mcp: {r}")}}));
             }
             Acao::Uso {
@@ -851,10 +906,45 @@ impl Agente {
         Some(String::new())
     }
 
-    fn chamar_mcp(&self, servidor: &str, ferramenta: &str, args: Option<&toml::Value>) -> Value {
+    /// Chama a ferramenta pela ponte aberta do servidor (sobe na primeira vez,
+    /// com um início só). Anota em `d` o resultado, o pid da ponte e o que
+    /// chegou sem ser resposta.
+    fn chamar_mcp_persistente(&self, d: &mut Value) {
+        let servidor = d["servidor"].as_str().unwrap_or_default().to_owned();
+        let mut estranhas = Vec::new();
+        let mut pontes = self.pontes.lock().unwrap();
+        if let Entry::Vacant(vaga) = pontes.entry(servidor.clone()) {
+            let mut filho = match self.subir_ponte(&servidor) {
+                Ok(f) => f,
+                Err(e) => {
+                    d["resultado"] = e;
+                    return;
+                }
+            };
+            let entrada = filho.stdin.take().unwrap();
+            let saida = BufReader::new(filho.stdout.take().unwrap());
+            let mut p = PonteAberta {
+                filho,
+                entrada,
+                saida,
+                id: 0,
+            };
+            p.pedir("initialize", json!({"protocolVersion": "2026-07-28", "capabilities": {}, "clientInfo": {"name": "agente-falso", "version": "0"}}), &mut estranhas);
+            p.mandar(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+            vaga.insert(p);
+        }
+        let p = pontes.get_mut(&servidor).unwrap();
+        let params = json!({"name": d["ferramenta"], "arguments": d["argumentos"]});
+        d["resultado"] = p.pedir("tools/call", params, &mut estranhas);
+        d["ponte_pid"] = json!(p.filho.id());
+        d["estranhas"] = json!(estranhas);
+    }
+
+    /// Sobe o `motor ponte-mcp` do servidor dado, como veio em `mcpServers`.
+    fn subir_ponte(&self, servidor: &str) -> Result<Child, Value> {
         let mcp = self.est.lock().unwrap().mcp.clone();
         let Some(s) = mcp.iter().find(|s| s["name"] == servidor) else {
-            return json!({"erro": "servidor não recebido em mcpServers"});
+            return Err(json!({"erro": "servidor não recebido em mcpServers"}));
         };
         let cmd = s["command"].as_str().unwrap_or_default();
         let a: Vec<String> = s["args"]
@@ -865,20 +955,21 @@ impl Agente {
                     .collect()
             })
             .unwrap_or_default();
-        let mut filho = match Command::new(cmd)
+        Command::new(cmd)
             .args(&a)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-        {
+            .map_err(|e| json!({"erro": e.to_string()}))
+    }
+
+    fn chamar_mcp(&self, servidor: &str, ferramenta: &str, argumentos: &Value) -> Value {
+        let mut filho = match self.subir_ponte(servidor) {
             Ok(f) => f,
-            Err(e) => return json!({"erro": e.to_string()}),
+            Err(e) => return e,
         };
         let mut entrada = filho.stdin.take().unwrap();
         let mut saida = BufReader::new(filho.stdout.take().unwrap());
-        let argumentos = args
-            .map(|v| serde_json::to_value(v).unwrap_or(Value::Null))
-            .unwrap_or(json!({}));
         let msgs = [
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2026-07-28", "capabilities": {}, "clientInfo": {"name": "agente-falso", "version": "0"}}}),
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
@@ -1720,6 +1811,7 @@ fn main() {
             fila: VecDeque::new(),
             pendentes: HashMap::new(),
         }),
+        pontes: Mutex::new(HashMap::new()),
         cancelado: AtomicBool::new(false),
         cancelado_fundo: AtomicBool::new(false),
         log_privado,

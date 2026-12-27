@@ -39,6 +39,11 @@ pub const PRAZO_CHAMADA_SEM_PONTE: Duration = Duration::from_secs(40);
 /// Quanto esperar a resposta do `initialize` refeito: acima do prazo do motor
 /// com o servidor de ferramentas (10 s para ligar e 60 s para responder).
 pub const PRAZO_REFAZER_INICIO_PONTE: Duration = Duration::from_secs(75);
+/// Lado do motor: espera antes de pedir de novo a credencial que falhou com o nó
+/// conectado; dobra até o teto. O teto fica abaixo de `PRAZO_CHAMADA_SEM_PONTE`:
+/// a chamada guardada do lado do agente ainda pega uma tentativa.
+pub const ESPERA_INICIAL_RELIGAR_MCP: Duration = Duration::from_secs(5);
+pub const ESPERA_TETO_RELIGAR_MCP: Duration = Duration::from_secs(30);
 
 /// M-72, degrau 1: com tanto evento sem confirmação, turno novo não começa.
 pub const DEGRAU1_EVENTOS: u64 = 50_000;

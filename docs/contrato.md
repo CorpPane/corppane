@@ -546,8 +546,13 @@ Implementação de referência: `src/resumo.rs`. Leitura dos bytes crus: `motor_
 
 - O motor cria, por sessão, um soquete Unix em `$XDG_RUNTIME_DIR/motor/s/<sessao>/` (pasta `0700`, soquete `0600`). O motor confere o usuário de quem conecta (`SO_PEERCRED`): tem de ser o dono. Quando o motor consegue impor o grupo de processos da sessão (M-53), também confere que o processo que conecta é daquela sessão.
 - Para o agente, cada servidor de ferramentas vira um servidor MCP **stdio**: `{name: nome, command: <caminho do motor>, args: ["ponte-mcp", "--sessao", <sessao>, "--servidor", <nome>], env: []}`. Nada disso é segredo.
-- O processo `motor ponte-mcp` só copia mensagens MCP entre a entrada e saída padrão e o soquete. O motor recebe pelo soquete e repassa ao servidor de ferramentas por **Streamable HTTP** (MCP), sobre TLS estrito, com `Authorization: Bearer <credencial>`. Nunca põe a credencial no endereço.
+- O processo `motor ponte-mcp` passa as mensagens MCP entre a entrada e saída padrão e o soquete, sem mudar nenhuma, e religa sozinho quando o motor reinicia (abaixo). O motor recebe pelo soquete e repassa ao servidor de ferramentas por **Streamable HTTP** (MCP), sobre TLS estrito, com `Authorization: Bearer <credencial>`. Nunca põe a credencial no endereço.
 - O motor só repassa chamadas às `ferramentas` pedidas. Outras são recusadas na ponte com erro MCP, sem chegar ao servidor.
+- **Reinício do motor com o agente vivo** (ADR-001, `docs/anfitriao.md`): o `ponte-mcp` fica no ar e tenta religar por até **15 minutos**. O motor reabre o soquete quando recebe a credencial nova da sessão adotada; se ela for recusada com o nó conectado, pede de novo depois de 5, 10, 20 e, daí em diante, 30 segundos. Ao religar, o `ponte-mcp` refaz o `initialize` do agente, sem mostrar a ele essa resposta. O que estava em andamento:
+  - `tools/call` já enviada: volta como erro MCP `-32002`, dizendo que ela pode ter sido feita. O `ponte-mcp` nunca a repete.
+  - `tools/call` feita com o motor fora: espera até 40 segundos e segue quando o motor volta. Passado o prazo, volta como erro `-32002` dizendo que não foi feita, e não sai depois.
+  - Consultas (`tools/list` e semelhantes): saem de novo.
+  - Agente encerrado, ou os 15 minutos vencidos: o `ponte-mcp` sai.
 - Com o adaptador do Claude, a configuração de servidores MCP vai ao CLI pela entrada padrão, porque o motor usa o CLI que vem com o adaptador e tira `CLAUDE_CODE_EXECUTABLE` do ambiente (M-51, tabela de agentes). Mesmo assim, ela não teria segredo.
 
 ### 7.4 Renovação
