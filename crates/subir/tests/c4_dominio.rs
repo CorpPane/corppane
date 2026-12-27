@@ -2468,6 +2468,16 @@ fn cookie_de_sessao_por_caminho() -> Res {
         app,
         "__Secure-app_achados=abc_DEF-123; HttpOnly; Secure; SameSite=Lax; Path=/achados/"
     );
+    let app_emb = formatar_set_cookie_sessao_caminho(
+        &AlvoCookieSessao::AppEmbutido {
+            slug: "achados".to_owned(),
+        },
+        "abc_DEF-123",
+    )?;
+    assert_eq!(
+        app_emb,
+        "__Secure-app_achados=abc_DEF-123; HttpOnly; Secure; SameSite=None; Partitioned; Path=/achados/"
+    );
     let publ = formatar_set_cookie_sessao_caminho(
         &AlvoCookieSessao::Publicado {
             slug: "relatorio".to_owned(),
@@ -2483,14 +2493,14 @@ fn cookie_de_sessao_por_caminho() -> Res {
     assert_eq!(nome_cookie_sessao_caminho(true, "x"), "__Secure-pub_x");
     assert_eq!(nome_cookie_sessao_caminho(false, "x"), "__Secure-app_x");
     for alvo in [
-        AlvoCookieSessao::AppEmbutido {
-            slug: "achados".to_owned(),
-        },
         AlvoCookieSessao::PreviaIsolada {
             id: "pvabc".to_owned(),
             max_age_s: None,
         },
         AlvoCookieSessao::AppTopo {
+            slug: "Achados".to_owned(),
+        },
+        AlvoCookieSessao::AppEmbutido {
             slug: "Achados".to_owned(),
         },
         AlvoCookieSessao::AppTopo {

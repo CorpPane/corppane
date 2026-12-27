@@ -165,16 +165,21 @@ async fn host_caminho(nucleo: &NucleoDominio) -> Option<String> {
         .and_then(|hc| hc.host_hospedagem)
 }
 
-/// : no modo caminho, o app abre em `https://<host>/<slug>/` (origem `https://<host>`),
-/// com palco embutido indisponível (BF-26).
-fn endereco_no_caminho(v: &mut Value, host: &str) {
+/// : no modo caminho, o app abre em `https://<host>/<slug>/` (origem `https://<host>`).
+/// Apps hospedados liberam o palco embutido ("Abrir ao lado") com sessão CHIPS por caminho;
+/// apps manuais continuam abrindo em janela externa.
+fn endereco_no_caminho(v: &mut Value, host: &str, eh_hospedado: bool) {
     if let Some(slug) = v["slug"].as_str().map(str::to_owned) {
         let url = format!("https://{host}/{slug}/");
         v["url"] = json!(url);
         v["url_isolada"] = json!(url);
         v["origem_app"] = json!(format!("https://{host}"));
-        v["palco_liberado"] = json!(false);
-        v["modo_abertura"] = json!("janela_externa");
+        v["palco_liberado"] = json!(eh_hospedado);
+        v["modo_abertura"] = json!(if eh_hospedado {
+            "aba_isolada"
+        } else {
+            "janela_externa"
+        });
     }
 }
 
@@ -374,6 +379,7 @@ async fn listar_apps(
         .collect();
 
     let dominio_apps = dominio_apps_efetivo(&srv, nucleo).await;
+    let host_cam = host_caminho(nucleo).await;
     let mut apps = Vec::with_capacity(slugs.len());
     for slug in &slugs {
         if let Some(hosp) = nucleo.c4.obter_app(slug).await.map_err(erro_c4_para_api)? {
@@ -389,26 +395,28 @@ async fn listar_apps(
             {
                 continue;
             }
-            apps.push(formatar_app_hospedado(
+            let mut item = formatar_app_hospedado(
                 &hosp,
                 dominio_apps.as_deref(),
                 &srv.cfg.origens_apps_permitidas,
-            ));
+            );
+            if let Some(ref host) = host_cam {
+                endereco_no_caminho(&mut item, host, true);
+            }
+            apps.push(item);
         } else if let Some(man) = carregar_app_manual(nucleo, slug).await? {
-            apps.push(formatar_app_manual(
+            let mut item = formatar_app_manual(
                 &man,
                 dominio_apps.as_deref(),
                 &srv.cfg.origens_apps_permitidas,
-            ));
+            );
+            if let Some(ref host) = host_cam {
+                endereco_no_caminho(&mut item, host, false);
+            }
+            apps.push(item);
         }
     }
 
-    let host_cam = host_caminho(nucleo).await;
-    if let Some(ref host) = host_cam {
-        for v in &mut apps {
-            endereco_no_caminho(v, host);
-        }
-    }
     let origens_permitidas =
         origens_permitidas_resposta(&srv, dominio_apps.as_deref(), host_cam.as_deref(), &slugs);
 
@@ -568,16 +576,8 @@ async fn emitir_bilhete_dentro(
 
     let slug = app_slug.trim().to_ascii_lowercase();
     // : no modo caminho o destino é `https://<host>/<app>/` e a troca é em
-    // `/<app>/_nucleo/entrar`; app embutido (CHIPS) não existe nesse modo.
+    // `/<app>/_nucleo/entrar` (tanto topo quanto embutido no palco do portal).
     let caminho = host_caminho(nucleo).await;
-    if caminho.is_some() && req.modo_embutido {
-        return Err(ErroApi::novo(
-            400,
-            "hospedagem.embutido_indisponivel",
-            "App embutido não existe na hospedagem por caminho.",
-            false,
-        ));
-    }
     let dominio_apps = dominio_apps_efetivo(&srv, nucleo).await;
     let destino = match caminho.as_deref() {
         Some(h) => Some((
@@ -867,20 +867,32 @@ mod testes {
     }
 
     #[test]
-    fn bf26_modo_caminho_desabilita_palco_e_aceita_origem_host_hospedagem() {
-        let mut item = json!({
+    fn bf26_modo_caminho_libera_palco_em_app_hospedado_e_mantem_manual_fora() {
+        let mut hosp = json!({
             "slug": "achados",
-            "palco_liberado": true,
-            "modo_abertura": "aba_isolada",
+            "palco_liberado": false,
+            "modo_abertura": "janela_externa",
             "url": "https://achados.apps.exemplo",
             "url_isolada": "https://achados.apps.exemplo",
             "origem_app": "https://achados.apps.exemplo",
         });
-        endereco_no_caminho(&mut item, "app.exemplo.invalid");
-        assert_eq!(item["palco_liberado"], json!(false));
-        assert_eq!(item["modo_abertura"], json!("janela_externa"));
-        assert_eq!(item["origem_app"], json!("https://app.exemplo.invalid"));
-        assert_eq!(item["url"], json!("https://app.exemplo.invalid/achados/"));
+        endereco_no_caminho(&mut hosp, "app.exemplo.invalid", true);
+        assert_eq!(hosp["palco_liberado"], json!(true));
+        assert_eq!(hosp["modo_abertura"], json!("aba_isolada"));
+        assert_eq!(hosp["origem_app"], json!("https://app.exemplo.invalid"));
+        assert_eq!(hosp["url"], json!("https://app.exemplo.invalid/achados/"));
+
+        let mut manual = json!({
+            "slug": "externo",
+            "palco_liberado": false,
+            "modo_abertura": "janela_externa",
+            "url": "https://externo.apps.exemplo",
+            "url_isolada": "https://externo.apps.exemplo",
+            "origem_app": "https://externo.apps.exemplo",
+        });
+        endereco_no_caminho(&mut manual, "app.exemplo.invalid", false);
+        assert_eq!(manual["palco_liberado"], json!(false));
+        assert_eq!(manual["modo_abertura"], json!("janela_externa"));
 
         let perm = vec!["https://app.exemplo.invalid".to_owned()];
         assert_eq!(

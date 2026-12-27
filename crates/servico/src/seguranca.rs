@@ -1606,8 +1606,14 @@ pub async fn filtro(
         );
     }
     if cl == Classe::Web {
-        let plugins = crate::c4_ponte::origem_plugins_atual(&srv).await;
-        return cabecalhos_web(&srv, r, plugins.as_deref());
+        let mut origens_dinamicas = Vec::new();
+        if let Some(plugins) = crate::c4_ponte::origem_plugins_atual(&srv).await {
+            origens_dinamicas.push(plugins);
+        }
+        if let Some(caminho) = crate::c4_ponte::origem_caminho_atual(&srv).await {
+            origens_dinamicas.push(caminho);
+        }
+        return cabecalhos_web(&srv, r, &origens_dinamicas);
     }
     if r.status().as_u16() >= 400
         && r.status() != StatusCode::RANGE_NOT_SATISFIABLE
@@ -1728,17 +1734,17 @@ pub fn permissions_policy_do_portal(srv: &Srv) -> &'static str {
 }
 
 /// C-8 / PS-C4: cabeçalhos das páginas e dos ativos (CSP `frame-src` fechada, jamais `COEP`).
-/// `origem_plugins` (F1 da frente de plugins) entra no fim do `frame-src` quando há domínio de apps.
-fn cabecalhos_web(srv: &Srv, mut r: Response, origem_plugins: Option<&str>) -> Response {
+/// `origens_dinamicas` inclui vistas de plugin e o host da hospedagem por caminho no `frame-src`.
+fn cabecalhos_web(srv: &Srv, mut r: Response, origens_dinamicas: &[String]) -> Response {
     let h = r.headers_mut();
     if !h.contains_key(header::CACHE_CONTROL) {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
-    let csp_valor = if srv.cfg.origens_apps_permitidas.is_empty() && origem_plugins.is_none() {
+    let csp_valor = if srv.cfg.origens_apps_permitidas.is_empty() && origens_dinamicas.is_empty() {
         HeaderValue::from_static(crate::web::CSP_WEB)
     } else {
         let mut origens = srv.cfg.origens_apps_permitidas.clone();
-        origens.extend(origem_plugins.map(str::to_owned));
+        origens.extend(origens_dinamicas.iter().cloned());
         let csp = crate::web::csp_web_com_origens(&origens);
         HeaderValue::from_str(&csp)
             .unwrap_or_else(|_| HeaderValue::from_static(crate::web::CSP_WEB))

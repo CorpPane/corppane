@@ -346,6 +346,16 @@ function validarUrlMesmaOrigemApp(urlBruta) {
   return null;
 }
 
+function urlEmbutirDoApp(urlValidada, slug) {
+  const u = new URL(urlValidada);
+  const s = txt(slug);
+  const seg = u.pathname.replace(/^\/+|\/+$/g, '').split('/')[0] || '';
+  if (s && seg === s) {
+    return `${u.origin}/${enc(s)}/_nucleo/embutir`;
+  }
+  return `${u.origin}/_nucleo/embutir`;
+}
+
 /**
  * Monta um app na aba do palco Web (CM-20.5) com handshake /_nucleo/embutir (d1-d5)
  * e fallback sem laço para "Abrir em aba própria".
@@ -393,7 +403,7 @@ export function montarAppNoPalco(aba, box, opcoes = {}) {
   const origemApp = urlValidada
     ? new URL(urlValidada).origin
     : (typeof location !== 'undefined' && location.origin ? location.origin : '');
-  const urlIframe = urlValidada ? `${origemApp}/_nucleo/embutir` : urlMesmaOrigem;
+  const urlIframe = urlValidada ? urlEmbutirDoApp(urlValidada, info.slug) : urlMesmaOrigem;
   const elEstado = h('div.app-palco-estado', { role: 'status' }, h('span', urlValidada ? 'Conectando sessão isolada do app…' : 'Carregando app no palco…'));
   const iframe = criarIframePalco(urlIframe, info.nome);
   const ctl = typeof AbortController === 'function' ? new AbortController() : null;
@@ -478,7 +488,7 @@ export function montarCartaoApp34(box, { id, slug, nome, urlIsolada, sessaoId, t
   }
 
   const origemApp = new URL(urlSegura).origin;
-  const iframe = criarIframeCartaoApp34(`${origemApp}/_nucleo/embutir`, tit);
+  const iframe = criarIframeCartaoApp34(urlEmbutirDoApp(urlSegura, s), tit);
   const ctl = typeof AbortController === 'function' ? new AbortController() : null;
   const tMs = Number.isFinite(Number(timeoutMs)) ? Number(timeoutMs) : TIMEOUT_EMBUTIR_MS;
   const elEstado = h('div.app-palco-estado', { role: 'status' }, h('span', 'Carregando cartão…'));

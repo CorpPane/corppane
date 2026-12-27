@@ -201,10 +201,24 @@ pub(crate) async fn atender(srv: &Srv, ip: IpAddr, alvo: AlvoCaminho, req: Reque
             Ok(None) => fechada(nao_encontrado().into_response()),
             Err(e) => fechada(e.into_response()),
         },
-        // `/_nucleo/*` sob o prefixo é do núcleo: só a troca existe, e só para nome com dono.
+        // `/_nucleo/*` sob o prefixo é do núcleo: troca (`/entrar`) e handshake do palco
+        // (`/embutir`, só para app hospedado).
         RotaCaminho::Dentro { nome, resto }
             if resto == "/_nucleo" || resto.starts_with("/_nucleo/") =>
         {
+            if resto == "/_nucleo/embutir" {
+                match dono_do_nome(srv, nome).await {
+                    Ok(Some(Dono::App)) => {}
+                    Ok(_) => return fechada(nao_encontrado().into_response()),
+                    Err(e) => return fechada(e.into_response()),
+                }
+                return match crate::c4_ponte::embutir_por_caminho(srv, &alvo, nome, metodo, uri)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => fechada(e.into_response()),
+                };
+            }
             if resto != "/_nucleo/entrar" {
                 return fechada(nao_encontrado().into_response());
             }

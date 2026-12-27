@@ -4635,10 +4635,22 @@ impl RepositorioC4 {
                             let cartoes_prefixos: Vec<String> =
                                 serde_json::from_str(&app.cartoes_prefixos_json)
                                     .unwrap_or_default();
+                            let palco_efetivo = if app.palco_liberado != 0 {
+                                true
+                            } else {
+                                sqlx::query_scalar::<_, Option<String>>(
+                                    "SELECT host_hospedagem FROM hospedagem_config WHERE id = 1",
+                                )
+                                .fetch_optional(&mut *conn)
+                                .await
+                                .map_err(mapear_erro_sqlx)?
+                                .flatten()
+                                .is_some_and(|h| h.trim().eq_ignore_ascii_case(&host_db))
+                            };
                             validar_emissao_bilhete_embutido(
                                 TipoAlvoBilhete::App,
                                 entrada_clone.modo_embutido,
-                                app.palco_liberado != 0,
+                                palco_efetivo,
                                 &cartoes_prefixos,
                                 &caminho_db,
                             )?;
@@ -4934,11 +4946,12 @@ impl RepositorioC4 {
                 {
                     return Err(erro_401());
                 }
-                // : no caminho, o bilhete é do nome do prefixo, de app ou publicado, de topo.
+                // : no caminho, o bilhete é do nome do prefixo, de app (topo ou embutido) ou
+                // publicado (sempre topo).
                 if let Some(nome) = caminho.as_deref()
                     && (b.alvo_slug != nome
-                        || modo_emb_row
-                        || !matches!(b.tipo_alvo.as_str(), "app" | "publicado"))
+                        || !matches!(b.tipo_alvo.as_str(), "app" | "publicado")
+                        || (modo_emb_row && b.tipo_alvo != "app"))
                 {
                     return Err(erro_401());
                 }

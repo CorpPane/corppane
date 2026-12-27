@@ -3203,7 +3203,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/abas.js",
-        "f6336da6c10321dd7661d29a5cc83e693d53dbe5cb30dd96b2459d4b5ce3c392",
+        "527fadb5486a2d1a4ecd783e86cfc1e52dded7ee32eb786f7bdf975cfa5faf06",
     ),
     (
         "ativos/js/api.js",
@@ -3247,7 +3247,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/apps-palco.js",
-        "8d4859a8e7177ace092c236fb736d9096e4237d8ba320e6027651744b87f6bb7",
+        "34c63b203d930ca4850db0aca5e6b3be0d6b89873877e562d0f971c89022f01c",
     ),
     (
         "ativos/js/lazy/areas.js",
