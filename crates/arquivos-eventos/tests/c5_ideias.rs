@@ -111,7 +111,7 @@ async fn preparar_banco() -> Res<(TempDir, SqlitePool, SqlitePool, RepositorioC5
 }
 
 #[tokio::test]
-async fn catalogo_fabrica_carrega_40_ideias_com_contadores_e_filtros() -> Res {
+async fn catalogo_fabrica_carrega_50_ideias_com_contadores_e_filtros() -> Res {
     let (_dir, _n, _ev, repo) = preparar_banco().await?;
     let ctx = ctx_pessoa(PapelConta::Administrador, Some(PapelArea::Administrador));
 
@@ -130,11 +130,11 @@ async fn catalogo_fabrica_carrega_40_ideias_com_contadores_e_filtros() -> Res {
     assert_eq!(resp.versao_catalogo, VERSAO_CATALOGO_IDEIAS);
     assert_eq!(resp.area.as_deref(), Some("trabalho"));
     assert_eq!(resp.categorias.len(), 10);
-    assert_eq!(resp.contadores.empresa, 26);
+    assert_eq!(resp.contadores.empresa, 36);
     assert_eq!(resp.contadores.pessoal, 14);
     assert_eq!(resp.contadores.para_voce, 0);
     assert_eq!(resp.contadores.instaladas, 0);
-    assert_eq!(resp.itens.len(), 40);
+    assert_eq!(resp.itens.len(), 50);
     assert!(resp.itens.iter().all(|i| i.id.starts_with("fab_ideia_")));
     assert!(resp.itens.iter().all(|i| !i.editavel && !i.removivel));
     assert!(

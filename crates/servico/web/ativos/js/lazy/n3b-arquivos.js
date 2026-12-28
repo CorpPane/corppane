@@ -6,7 +6,7 @@
 
 import { abrirDialogo, confirmar } from '../dialogos.js';
 import { revelarEm, segmentar } from '../revelar.js';
-import { podeEscrever, podeMudarEmpresa } from '../estado.js';
+import { podeEscrever, podeMudarEmpresa, estado, emitir } from '../estado.js';
 import { bytes, rotuloAgenteModelo } from '../util.js';
 import {
   garantirCss, ler, listaDe, num, quando, dataHoraCurta, T, faixaOcultos, ehPessoa, pegar, mandar, enc, qs,
@@ -384,7 +384,13 @@ export function botaoEnviar(vc) {
 
 // ---------- Wiki (W-55) ----------
 
-export const PARTES_WIKI = [['paginas', 'Páginas'], ['grafo', 'Grafo'], ['revisao', 'Revisão'], ['fontes', 'Fontes']];
+export const PARTES_WIKI = [
+  ['paginas', 'Páginas'],
+  ['grafo', 'Grafo'],
+  ['revisao', 'Revisão'],
+  ['fontes', 'Fontes'],
+  ['rotinas', 'Rotinas'],
+];
 export const TIPOS_WIKI = [
   ['', 'Todas as categorias'],
   ['regra', 'Regra'],
@@ -1033,6 +1039,101 @@ export function renderFontes(vc, fontes) {
         h('td.num', String(num(ler(f, 'paginas', 'citada_em')))),
         h('td', f.lida_em ? quando(f.lida_em) : '—'),
         h('td', podeEscrever() ? botao('Ler de novo', { classe: 'fantasma pequeno' }, () => pedidoNaCaixa(`Ler de novo a fonte da Wiki "${txt(f.titulo || f.caminho)}" e propor na Revisão o que mudou.`)) : null)))))) : h('p.apoio', 'Nenhuma fonte vinculada.'));
+}
+
+const SLUGS_ROTINA_WIKI = new Set([
+  'wiki-compactar-paginas-inchadas',
+  'wiki-enxugar-log-e-indice',
+  'wiki-mesclar-duplicatas',
+  'wiki-cartoes-executivos',
+  'wiki-detector-caducidade',
+  'digest-conversas-para-wiki',
+  'auditor-doc-vs-codigo',
+  'faxina-drive-e-tarefas',
+  'triagem-pos-falha-rotinas',
+  'otimizador-continuo-seo-geo',
+]);
+
+export function ehIdeiaDeWiki(it) {
+  if (!it || typeof it !== 'object') return false;
+  const slug = txt(it.slug).toLowerCase();
+  if (SLUGS_ROTINA_WIKI.has(slug) || slug.startsWith('wiki-')) return true;
+  if (it.origem === 'brainstorming') {
+    const bloco = `${txt(it.titulo)} ${txt(it.descricao)}`.toLowerCase();
+    return /\b(wiki|conhecimento|base da empresa|compactar|enxugar)\b/.test(bloco);
+  }
+  return false;
+}
+
+export function renderRotinasWiki(vc, ideias = []) {
+  const paginas = Array.isArray(vc && vc.wikiPaginas) ? vc.wikiPaginas : [];
+  const revisoes = Array.isArray(vc && vc.wikiExtra && vc.wikiExtra.revisoes) ? vc.wikiExtra.revisoes : [];
+  const tamanhos = paginas.map((p) => num(ler(p, 'tamanho_bytes', 'tamanho', 'bytes'), 0));
+  const totalBytes = tamanhos.reduce((a, b) => a + b, 0);
+  const inchadas = tamanhos.filter((b) => b > 6144).length;
+
+  const abrirIdeia = (it) => {
+    estado.ideiaPendente = { acao: 'instalar', id: txt(it.id || it.slug) };
+    emitir('navegar', { vista: 'ideias', subvista: it.origem === 'brainstorming' ? 'para-voce' : 'empresa' });
+    emitir('ideias-acao-pendente', {});
+  };
+  const abrirBrainstormingWiki = () => {
+    estado.ideiaPendente = {
+      acao: 'brainstorming',
+      esfera: 'empresa',
+      foco: 'Rotinas opcionais para enxugar e resumir a Wiki dos agentes, criar cartões executivos, destilar conhecimento das conversas e aproveitar cota de modelos rápidos/Antigravity.',
+    };
+    emitir('navegar', { vista: 'ideias', subvista: 'para-voce' });
+    emitir('ideias-acao-pendente', {});
+  };
+
+  const resumo = [
+    `${paginas.length} ${paginas.length === 1 ? 'página' : 'páginas'}`,
+    totalBytes > 0 ? bytes(totalBytes) : null,
+    inchadas > 0 ? `${inchadas} acima de 6 KB` : null,
+    revisoes.length ? `${revisoes.length} ${revisoes.length === 1 ? 'revisão aberta' : 'revisões abertas'}` : null,
+  ].filter(Boolean).join(' · ');
+
+  const secRaioX = h('section.n3b-sec',
+    h('div.n3b-sec-cab',
+      h('h2', 'Manutenção e otimização da Wiki'),
+      podeEscrever()
+        ? botao('Brainstorming pra Wiki', { classe: 'primario pequeno', 'data-acao': 'wiki-brainstorming' }, abrirBrainstormingWiki)
+        : null,
+    ),
+    h('p.apoio', resumo ? `Estado atual: ${resumo}. Ligue só as rotinas que quiser — nenhuma roda sem sua confirmação e raw/sources/ nunca é alterado.` : 'Ligue só as rotinas opcionais que quiser para compactar a Wiki, manter cartões curtos e destilar conhecimento das conversas.'),
+  );
+
+  const lista = (Array.isArray(ideias) ? ideias : []).filter((it) => it && it.estado_efetivo !== 'dispensada' && ehIdeiaDeWiki(it));
+  const secLista = h('section.n3b-sec',
+    h('div.n3b-sec-cab',
+      h('h2', `Rotinas prontas de Wiki & Conhecimento (${lista.length})`),
+      botao('Ver todas em Ideias', { classe: 'fantasma pequeno', 'data-acao': 'wiki-ver-ideias' }, () => emitir('navegar', { vista: 'ideias', subvista: 'empresa' })),
+    ),
+    lista.length
+      ? h('div.lista', { 'data-wiki-rotinas': String(lista.length) }, lista.map((it) => {
+        const instalada = Boolean(it.instalada || it.estado_efetivo === 'instalada');
+        const freq = it.frequencia_sugerida && txt(it.frequencia_sugerida.rotulo);
+        return h('article.cartao.n3b-cartao', { 'data-wiki-rotina-slug': txt(it.slug) },
+          h('div.n3b-cartao-cab',
+            h('strong', T(it.titulo)),
+            h(`span.selo${instalada ? '.ok' : ''}`, instalada ? 'Instalada' : 'Disponível'),
+            freq ? h('span.selo', T(freq)) : null,
+          ),
+          it.descricao ? h('p.apoio', T(it.descricao)) : null,
+          h('div.acoes',
+            botao(instalada ? 'Reconfigurar na Agenda' : 'Configurar e ligar', {
+              classe: instalada ? 'pequeno' : 'primario pequeno',
+              'data-acao': 'wiki-configurar-rotina',
+              'data-rotina-id': txt(it.id),
+            }, () => abrirIdeia(it)),
+          ),
+        );
+      }))
+      : h('p.apoio', 'Nenhuma rotina de Wiki carregada agora. Abra a aba Ideias para ver o catálogo completo.'),
+  );
+
+  return h('div.n3b-corpo', secRaioX, secLista);
 }
 
 function adicionarFonte(vc) {

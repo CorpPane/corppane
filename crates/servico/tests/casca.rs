@@ -3027,7 +3027,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/ideias.css",
-        "41233dcf2e59721153013680dfd54cc441c32dd131ccf86a059711ec0cad49ee",
+        "0ab8da58098a2fa7d59e62135d72b6a6db989cd8d194166ae9fefa24266c630d",
     ),
     (
         "ativos/css/lazy/leitor-md.css",
@@ -3319,7 +3319,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/ideias.js",
-        "bf3acdf09ac3eefa3240c39fff51c01ede0df88200df39e0aa26c563e29fafa2",
+        "a8a8a27c3e34dea58ece9c4453815acf9081ebb256fbdc4fe8d501f8c0cfbe5d",
     ),
     (
         "ativos/js/lazy/login-cli.js",
@@ -3471,7 +3471,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3b-arquivos.js",
-        "549aec43868328ed0a2016033530d2158a8ceefb509e96a13ce6f69d3a46f8c8",
+        "9cf7618cfcda9df9b6f0603ca66e5401bf93f2c7a76df45678f11c47cbf2cf4a",
     ),
     (
         "ativos/js/lazy/n3b-base.js",
@@ -3591,7 +3591,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/orq-conhecimento.js",
-        "f7a077d7104369658112984d11f919107d01e4f275d8aabb4a25b8df46eaa65e",
+        "76e4cc291e00ead5beddf838c434dd88beb9aefd4ac2913c4056ebd6bbe093c1",
     ),
     (
         "ativos/js/lazy/orq-conversas.js",

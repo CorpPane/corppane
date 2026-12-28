@@ -911,7 +911,7 @@ describe('Arquivos N3-B (W-54..W-56)', () => {
     assert.ok(corpo.querySelector('button.n3b-wiki-link'), 'ligação quebrada vira botão marcado');
   });
 
-  test('Drive: tabela, cota, lixeira com contagem e drive-entrar; Wiki com 4 partes; Mídia em grade', async () => {
+  test('Drive: tabela, cota, lixeira com contagem e drive-entrar; Wiki com 5 partes; Mídia em grade', async () => {
     globalThis.fetch = fetchFalso({
       'GET /api/orq/drive': (u) => (u.searchParams.get('pasta') === 'rel'
         ? { pastas: [], arquivos: [{ id: 3, nome: 'dentro.txt', caminho: 'rel/dentro.txt', versao: 1, por: { nome: 'Ana', funcionario: '', via: 'tela' } }], lixeira: 2, uso: { bytes: 900, limite: 1000, arquivos: 2 } }
@@ -934,7 +934,7 @@ describe('Arquivos N3-B (W-54..W-56)', () => {
     assert.deepEqual(raiz.querySelector('nav.n3b-migalhas').querySelectorAll('li').map((l) => l.textContent), ['Drive', 'rel']);
     vk.definirSubvista('wiki');
     await assentar();
-    assert.deepEqual(raiz.querySelectorAll('.n3b-seg-op').map((b) => b.getAttribute('data-valor')), ['paginas', 'grafo', 'revisao', 'fontes']);
+    assert.deepEqual(raiz.querySelectorAll('.n3b-seg-op').map((b) => b.getAttribute('data-valor')), ['paginas', 'grafo', 'revisao', 'fontes', 'rotinas']);
     assert.match(raiz.textContent, /Margem por loja/);
     vk.abrirPasta('');
     vk.definirSubvista('midia');

@@ -99,6 +99,23 @@ const REPETICOES_AG = [
   ['10080', 'Toda semana'],
 ];
 
+const MODELOS_ROTINA_SUGERIDOS = [
+  ['', 'Padrão da conta / funcionário'],
+  ['antigravity/gemini-4-neon', 'Antigravity · Gemini 4 Neon (síntese e código)'],
+  ['antigravity/gemini-4-hydrogen', 'Antigravity · Gemini 4 Hydrogen (triagem e volume)'],
+  ['sonnet', 'Claude · Sonnet'],
+  ['opus', 'Claude · Opus'],
+  ['codex/gpt-6.3-astra', 'Codex · GPT-6.3 Astra'],
+];
+
+const ESFORCOS_ROTINA = [
+  ['', 'Padrão'],
+  ['low', 'Baixo (low)'],
+  ['medium', 'Médio (medium)'],
+  ['high', 'Alto (high)'],
+  ['xhigh', 'Extra alto (xhigh)'],
+];
+
 const RE_VAR = /\{\{\s*([a-z_][a-z0-9_]{0,39})\s*\}\}/g;
 const RE_VAR_LIVRE = /\{\{\s*([a-zA-Z_][a-zA-Z0-9_]{0,39})\s*\}\}/g;
 const RE_VAR_NOME = /^[a-z_][a-z0-9_]{0,39}$/;
@@ -550,6 +567,10 @@ export class VistaIdeias {
     });
 
     ouvir('ideias-recarregar', () => this.carregar(true));
+    ouvir('ideias-acao-pendente', () => {
+      if (this.situacao === 'ok') this.consumirAcaoPendente();
+      else if (logado() && !ehSoApps()) this.carregar(true);
+    });
     ouvir('agenda-evento', () => {
       if (this.situacao === 'ok' && vistaVisivel(this.raiz)) this.carregar(true, { silencioso: true });
     });
@@ -684,6 +705,30 @@ export class VistaIdeias {
     }
     this.renderPendente = false;
     this.renderConteudo();
+    if (this.situacao === 'ok') this.consumirAcaoPendente();
+  }
+
+  consumirAcaoPendente() {
+    const pend = estado.ideiaPendente;
+    if (!pend || typeof pend !== 'object') return;
+    estado.ideiaPendente = null;
+    if (pend.acao === 'brainstorming') {
+      this.abrirDialogoBrainstorming({
+        esfera: pend.esfera || 'empresa',
+        foco: txt(pend.foco),
+      });
+      return;
+    }
+    if (pend.acao === 'instalar' && pend.id) {
+      const alvo = this.itens.find((x) => x && (x.id === pend.id || x.slug === pend.id));
+      if (!alvo) return;
+      if (alvo.tipo === 'rotina' || alvo.tipo === 'agendamento') {
+        if (podeAgendarItem(alvo)) this.abrirConfirmacaoAgenda(alvo, { reconfigurar: Boolean(alvo.instalada) });
+        else this.abrirDetalhes(alvo);
+      } else {
+        this.abrirDetalhes(alvo);
+      }
+    }
   }
 
   itensDaAba(aba = this.subvista) {
@@ -1296,6 +1341,13 @@ export class VistaIdeias {
     });
     campoPrompt.value = txt(it.corpo_prompt || it.descricao);
 
+    const selModelo = h('select.campo', { 'aria-label': 'Modelo da rotina (opcional)', 'data-campo': 'modelo-rotina' },
+      MODELOS_ROTINA_SUGERIDOS.map(([v, rot]) => h('option', { value: v }, rot)));
+    const selEsforco = h('select.campo', { 'aria-label': 'Esforço da rotina (opcional)', 'data-campo': 'esforco-rotina' },
+      ESFORCOS_ROTINA.map(([v, rot]) => h('option', { value: v }, rot)));
+    const chkLigada = h('input', { type: 'checkbox', checked: true, 'data-campo': 'ligada-rotina' });
+    const linhaLigada = h('label.id-check', chkLigada, h('span', 'Começar ligada na Agenda (desmarque para instalar pausada e ligar quando quiser)'));
+
     const camposVars = vars.map((v) => {
       const inp = h('input.campo', {
         type: 'text',
@@ -1368,15 +1420,18 @@ export class VistaIdeias {
           );
           if (podePatchRotina) {
             try {
+              const corpoPatch = {
+                cron: inpCron.value.trim(),
+                fuso,
+                prompt: textoSeguroEnvio,
+                ligada: Boolean(chkLigada.checked),
+              };
+              if (selModelo.value) corpoPatch.modelo = selModelo.value;
+              if (selEsforco.value) corpoPatch.esforco = selEsforco.value;
               await chamar(`/api/orq/rotinas-so/${enc(vinculoRotina.id)}`, {
                 metodo: 'PATCH',
                 chave: novaChave(),
-                corpo: {
-                  cron: inpCron.value.trim(),
-                  fuso,
-                  prompt: textoSeguroEnvio,
-                  ligada: true,
-                },
+                corpo: corpoPatch,
               });
               destinoId = vinculoRotina.id;
               editouExistente = true;
@@ -1396,13 +1451,15 @@ export class VistaIdeias {
                 modo: 'agente',
                 cron: inpCron.value.trim(),
                 fuso,
-                ligada: true,
+                ligada: Boolean(chkLigada.checked),
                 cwd: '',
                 comando: '',
                 gate_cmd: '',
                 prompt: textoSeguroEnvio,
                 webhook: false,
               };
+              if (selModelo.value) corpoRot.modelo = selModelo.value;
+              if (selEsforco.value) corpoRot.esforco = selEsforco.value;
               if (areaAgenda) corpoRot.area_trabalho = areaAgenda;
               return chamar('/api/orq/rotinas-so', {
                 metodo: 'POST',
@@ -1495,8 +1552,8 @@ export class VistaIdeias {
         dlg.close();
         avisarComBotao(
           editouExistente
-            ? 'Horário da rotina atualizado na Agenda.'
-            : (ehRotina ? 'Rotina instalada na Agenda.' : 'Agendamento criado na Agenda.'),
+            ? 'Configuração da rotina atualizada na Agenda.'
+            : (ehRotina ? (chkLigada.checked ? 'Rotina ligada na Agenda.' : 'Rotina instalada pausada na Agenda.') : 'Agendamento criado na Agenda.'),
           'Ver na Agenda',
           () => emitir('navegar', { vista: 'agenda', subvista: destinoTipo === 'rotina_so' ? 'rotinas' : 'agendados' }),
         );
@@ -1507,6 +1564,12 @@ export class VistaIdeias {
         btConfirmar.disabled = false;
       }
     });
+
+    if (ehRotina) {
+      chkLigada.addEventListener('change', () => {
+        btConfirmar.textContent = chkLigada.checked ? 'Confirmar e ligar na Agenda' : 'Instalar pausada na Agenda';
+      });
+    }
 
     const dlg = abrirDialogo({
       titulo: ehRotina ? 'Confirmar rotina na Agenda' : 'Confirmar agendamento',
@@ -1525,6 +1588,13 @@ export class VistaIdeias {
               h('label.id-campo', h('span', `Data e hora (${fuso})`), inpQuando),
               h('label.id-campo', h('span', 'Repetição'), selRep),
             ),
+          ehRotina
+            ? h('div.id-form-2',
+              h('label.id-campo', h('span', 'Modelo (opcional)'), selModelo),
+              h('label.id-campo', h('span', 'Esforço (opcional)'), selEsforco),
+            )
+            : null,
+          ehRotina ? linhaLigada : null,
           ...camposVars,
           h('label.id-campo', h('span', 'Prompt editável'), campoPrompt),
           erro,
@@ -1694,7 +1764,7 @@ export class VistaIdeias {
 
   // ---------- Brainstorming personalizado ----------
 
-  abrirDialogoBrainstorming() {
+  abrirDialogoBrainstorming(opcoes = {}) {
     const podeEmp = podeEscreverEmpresa();
     const podePes = podeEscreverPessoal();
     const areaAcao = areaEditavelParaAcao();
@@ -1702,7 +1772,10 @@ export class VistaIdeias {
       avisar('Somente uma pessoa com permissão de escrita pode iniciar brainstorming.', true);
       return;
     }
-    let esfera = !podeEmp || this.subvista === 'pessoal' ? 'pessoal' : 'empresa';
+    const esferaReq = opcoes && typeof opcoes.esfera === 'string' ? opcoes.esfera : '';
+    let esfera = (esferaReq === 'empresa' || esferaReq === 'pessoal' || esferaReq === 'ambas') && (esferaReq === 'pessoal' || podeEmp)
+      ? esferaReq
+      : (!podeEmp || this.subvista === 'pessoal' ? 'pessoal' : 'empresa');
     const bts = new Map();
     const seg = h('div.id-seg', { role: 'radiogroup', 'aria-label': 'Escopo do brainstorming' },
       [['empresa', 'Para a empresa'], ['pessoal', 'Pessoal'], ['ambas', 'Ambos']].map(([id, rot]) => {
@@ -1728,9 +1801,12 @@ export class VistaIdeias {
     const campoFoco = h('textarea.campo', {
       rows: '3',
       maxlength: '400',
-      placeholder: 'Opcional: o que você quer destravar agora? Ex.: reduzir custos de IA, automatizar briefings, organizar semana.',
+      placeholder: 'Opcional: o que você quer destravar agora? Ex.: reduzir e resumir a Wiki, aproveitar cota do Antigravity, automatizar briefings.',
       'aria-label': 'Foco opcional do brainstorming',
     });
+    if (opcoes && typeof opcoes.foco === 'string' && opcoes.foco.trim()) {
+      campoFoco.value = opcoes.foco.trim().slice(0, 400);
+    }
     const erro = h('div.alerta', { role: 'alert', hidden: true });
 
     const textoFallback = () => {

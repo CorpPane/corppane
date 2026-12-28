@@ -53,7 +53,7 @@ function fetchFalso(mapa) {
 }
 
 const RESPOSTA_IDEIAS_BASE = {
-  versao_catalogo: '2026.12.10',
+  versao_catalogo: '2026.12.27',
   area: 'trabalho',
   categorias: [
     { id: 'briefing-gestao', esfera: 'empresa', nome: 'Briefing & Gestão', ordem: 1 },
@@ -1042,4 +1042,98 @@ describe('Ideias · Contrato HTTP no servidor simulado', () => {
       await fetch(`${base}/_sim/area-estado`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ area: 'clientes', somente_leitura: false }) });
     }
   });
+});
+
+test('Rotinas de Wiki & Conhecimento: catálogo fábrica, seletor de modelo/esforço/pausada e sub-aba Rotinas da Wiki', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { resolve } = await import('node:path');
+  const cat = JSON.parse(readFileSync(resolve('dados/catalogo-fabrica/ideias-prontas.json'), 'utf8'));
+  assert.equal(cat.ideias.length, 50);
+  const slugs = new Set(cat.ideias.map((x) => x.slug));
+  for (const s of [
+    'wiki-compactar-paginas-inchadas',
+    'wiki-enxugar-log-e-indice',
+    'wiki-mesclar-duplicatas',
+    'wiki-cartoes-executivos',
+    'wiki-detector-caducidade',
+    'digest-conversas-para-wiki',
+    'auditor-doc-vs-codigo',
+    'faxina-drive-e-tarefas',
+    'triagem-pos-falha-rotinas',
+    'otimizador-continuo-seo-geo',
+  ]) {
+    assert.ok(slugs.has(s), `catálogo de fábrica deve conter ${s}`);
+  }
+
+  logar('completo', 'administrador', 'dono');
+
+  // 1. Sub-aba Rotinas na Wiki (n3b-arquivos) filtra rotinas da Wiki e mostra Raio-X + botão de brainstorming
+  const N3 = await import(js('lazy/n3b-arquivos.js'));
+  assert.ok(N3.PARTES_WIKI.some(([id]) => id === 'rotinas'), 'PARTES_WIKI deve incluir rotinas');
+  assert.equal(N3.ehIdeiaDeWiki({ slug: 'wiki-compactar-paginas-inchadas' }), true);
+  assert.equal(N3.ehIdeiaDeWiki({ slug: 'digest-conversas-para-wiki' }), true);
+  assert.equal(N3.ehIdeiaDeWiki({ slug: 'plano-do-dia-caixa-e-agenda', origem: 'fabrica' }), false);
+
+  const vcFake = {
+    wikiPaginas: [
+      { id: 1, slug: 'log', titulo: 'Log', tamanho_bytes: 220000 },
+      { id: 2, slug: 'index', titulo: 'Index', tamanho_bytes: 48700 },
+      { id: 3, slug: 'curta', titulo: 'Curta', tamanho_bytes: 1200 },
+    ],
+    wikiExtra: { revisoes: [{ id: 9, estado: 'aberta' }] },
+  };
+  const elRotinas = N3.renderRotinasWiki(vcFake, [
+    {
+      id: 'fab_ideia_wiki-compactar-paginas-inchadas',
+      slug: 'wiki-compactar-paginas-inchadas',
+      titulo: 'Enxugo páginas inchadas da Wiki',
+      descricao: 'Move texto longo para archive.',
+      frequencia_sugerida: { rotulo: 'Todo domingo às 03:00' },
+      instalada: false,
+      estado_efetivo: 'disponivel',
+    },
+    {
+      id: 'fab_ideia_plano-do-dia-caixa-e-agenda',
+      slug: 'plano-do-dia-caixa-e-agenda',
+      titulo: 'Plano do dia',
+      descricao: 'Fora do filtro de Wiki.',
+      instalada: false,
+      estado_efetivo: 'disponivel',
+    },
+  ]);
+  assert.ok(elRotinas.textContent.includes('3 páginas'), 'Raio-X conta páginas');
+  assert.ok(elRotinas.textContent.includes('2 acima de 6 KB'), 'Raio-X conta páginas inchadas');
+  assert.ok(elRotinas.querySelector('[data-acao="wiki-brainstorming"]'), 'botão Brainstorming pra Wiki');
+  assert.equal(elRotinas.querySelectorAll('[data-wiki-rotina-slug]').length, 1, 'filtra só rotinas de Wiki/Conhecimento');
+
+  // 2. Diálogo de instalação de rotina envia modelo, esforco e ligada: false quando desmarcado
+  const postsRotina = [];
+  globalThis.fetch = fetchFalso({
+    'GET /api/v1/ideias': RESPOSTA_IDEIAS_BASE,
+    'POST /api/orq/rotinas-so': (_u, corpo) => { postsRotina.push(corpo); return { id: 777 }; },
+    'POST /api/v1/ideias/fab_plano/instalar': { item: { ...RESPOSTA_IDEIAS_BASE.itens[0], instalada: true, estado_efetivo: 'instalada' } },
+  });
+  const raiz = document.createElement('section');
+  document.body.append(raiz);
+  const v = new Ideias.VistaIdeias(raiz);
+  v.definirSubvista('empresa');
+  await assentar();
+  v.abrirConfirmacaoAgenda(v.itens[0]);
+  const dlg = [...document.querySelectorAll('dialog')].find((d) => d.open);
+  assert.ok(dlg, 'diálogo de rotina abriu');
+  const selMod = dlg.querySelector('[data-campo="modelo-rotina"]');
+  const selEsf = dlg.querySelector('[data-campo="esforco-rotina"]');
+  const chkLig = dlg.querySelector('[data-campo="ligada-rotina"]');
+  assert.ok(selMod && selEsf && chkLig, 'campos modelo, esforco e ligada presentes');
+  selMod.value = 'antigravity/gemini-4-neon';
+  selEsf.value = 'high';
+  chkLig.checked = false;
+  chkLig.dispatch('change', { currentTarget: chkLig });
+  clicar(dlg.querySelector('button[data-acao="confirmar-instalar-agenda"]'));
+  await assentar();
+  assert.equal(postsRotina.length, 1);
+  assert.equal(postsRotina[0].modelo, 'antigravity/gemini-4-neon');
+  assert.equal(postsRotina[0].esforco, 'high');
+  assert.equal(postsRotina[0].ligada, false);
+  raiz.remove();
 });
