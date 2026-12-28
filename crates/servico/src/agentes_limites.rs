@@ -1894,12 +1894,15 @@ async fn aplicar_failover_ou_espera(
         tipo_limite,
         modelo_atual,
         volta_em_opt,
+        false,
     )
     .await
 }
 
 /// Executa failover/espera assumindo que o chamador já segura `srv.agentes.trava_sessao(sessao_id)`.
 /// Devolve `true` quando a sessão foi migrada/retomada de imediato (ou já havia sido movida).
+/// `pedido_por_alguem`: o failover vem de um Soltar/Retentar que alguém pediu, não de evento,
+/// varredura ou fim de espera.
 #[allow(clippy::too_many_arguments)]
 async fn aplicar_failover_ou_espera_travada(
     srv: &Arc<Srv>,
@@ -1910,12 +1913,22 @@ async fn aplicar_failover_ou_espera_travada(
     tipo_limite: &str,
     modelo_atual: Option<&str>,
     volta_em_opt: Option<i64>,
+    pedido_por_alguem: bool,
 ) -> bool {
     let pool = srv.banco.pool_nucleo();
     let agora = util::agora_unix();
 
     // H7(1)(2): revalida sessão aberta e vínculo `conta_atual` APÓS adquirir `trava_sessao`.
     let sess_opt = srv.banco.ler::<Value>(SESSOES, sessao_id).ok().flatten();
+    // P-2: a troca para outro agente fecha esta sessão e abre outra já com pedido (um turno
+    // novo). Numa fila parada de propósito isso desfaria a parada sem ninguém pedir: fora do
+    // Soltar pedido por alguém, essas opções ficam de fora e a sessão espera quem solte.
+    // A troca de conta no mesmo agente segue valendo: ela não começa turno (`fila.soltar`
+    // com `automatico`).
+    let parada_de_proposito = sess_opt
+        .as_ref()
+        .is_some_and(|s| s["fila"]["parada"] == true && !crate::api::fila_parada_por_queda(s));
+    let sem_troca_de_agente = !pedido_por_alguem && parada_de_proposito;
     if let Some(ref s) = sess_opt {
         if matches!(s["estado"].as_str(), Some("fechada" | "encerrada")) {
             return false;
@@ -2139,6 +2152,9 @@ async fn aplicar_failover_ou_espera_travada(
         let op_grupo = normalizar_grupo_cota(op_agente, None, op_modelo);
 
         if op_agente != conta_atual.provedor {
+            if sem_troca_de_agente {
+                continue;
+            }
             if serve_rotina && !CatalogoAgentes::global().rotinas_suportadas(op_agente) {
                 if !pulados_sem_rotina.iter().any(|p| p == op_agente) {
                     pulados_sem_rotina.push(op_agente.to_owned());
@@ -2352,7 +2368,7 @@ async fn aplicar_failover_ou_espera_travada(
     // Passo 2d: conversa manual sem lista `reserva` e sem conta livre no provedor atual ->
     // tenta automaticamente outro provedor elegível com conta ativa/pronta/livre neste nó
     // (respeitando `serve_rotina` / `rotinas_suportadas`).
-    if reserva.is_empty() && troca_automatica == 1 {
+    if reserva.is_empty() && troca_automatica == 1 && !sem_troca_de_agente {
         const PROVEDORES_FALLBACK: &[&str] = &[
             "claude",
             "antigravity",
@@ -5139,6 +5155,7 @@ pub async fn tentar_failover_antes_de_soltar_fila(
         tipo_lim,
         modelo_opt,
         None,
+        true,
     )
     .await
 }

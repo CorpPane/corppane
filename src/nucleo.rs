@@ -1471,7 +1471,8 @@ impl Motor {
                 // P-2: só `automatico: true` (o serviço, por conta própria) preserva a
                 // parada de propósito; ausente ou outro valor é a pessoa soltando.
                 let automatico = d["automatico"].as_bool() == Some(true);
-                self.para_sessao(d, |r| Msg::FilaSoltar { automatico, r }).await
+                self.para_sessao(d, |r| Msg::FilaSoltar { automatico, r })
+                    .await
             }
             "fila.promover" => {
                 self.para_sessao(d, |r| Msg::FilaPromover {

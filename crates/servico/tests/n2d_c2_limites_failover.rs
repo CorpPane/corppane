@@ -6936,7 +6936,10 @@ async fn p2_soltura_automatica_respeita_parada_de_proposito_e_soltar_pedido_segu
     log_no.lock().unwrap().clear();
     let (rec_qtd, _, _) =
         servico::agentes_limites::recuperar_sessoes_paradas_no_limite(&amb.srv).await;
-    assert!(rec_qtd >= 1, "a varredura deve trocar a conta da sessão presa");
+    assert!(
+        rec_qtd >= 1,
+        "a varredura deve trocar a conta da sessão presa"
+    );
     let cid_presa: String = sqlx::query_scalar(
         "SELECT conta_id FROM agentes_contas_conversas WHERE sessao_id = 's-p2-presa'",
     )
@@ -6951,7 +6954,10 @@ async fn p2_soltura_automatica_respeita_parada_de_proposito_e_soltar_pedido_segu
         .iter()
         .filter(|c| c["nome"] == "fila.soltar" && c["dados"]["sessao"] == "s-p2-presa")
         .collect();
-    assert!(!soltar_1.is_empty(), "esperava fila.soltar depois da troca de conta: {cmds_1:?}");
+    assert!(
+        !soltar_1.is_empty(),
+        "esperava fila.soltar depois da troca de conta: {cmds_1:?}"
+    );
     assert!(
         soltar_1.iter().all(|c| c["dados"]["automatico"] == true),
         "a soltura que o serviço manda sozinho vai marcada como automática: {cmds_1:?}"
@@ -7061,5 +7067,214 @@ async fn p2_soltura_automatica_respeita_parada_de_proposito_e_soltar_pedido_segu
         .fetch_one(pool)
         .await
         .unwrap();
-    assert_eq!(estado_duv, "entregue", "a resposta guardada na fila segue quando a fila é solta");
+    assert_eq!(
+        estado_duv, "entregue",
+        "a resposta guardada na fila segue quando a fila é solta"
+    );
+}
+
+// A troca para outro agente fecha a sessão e abre outra já com pedido: não passa pelo
+// `fila.soltar`. Sozinho (varredura, evento do nó, fim de espera), o failover só toma esse
+// caminho quando a fila não está parada de propósito; o Soltar que alguém pede toma.
+#[tokio::test]
+async fn p2_soltura_automatica_nao_troca_de_agente_com_fila_parada_de_proposito() {
+    let amb = Ambiente::novo().await;
+    let pool = amb.srv.banco.pool_nucleo();
+    let agora = util::agora_unix();
+    let no = "no-p2-cross";
+
+    let seq = std::sync::atomic::AtomicU64::new(0);
+    let log_no = amb
+        .registrar_no(no, "ana@exemplo.com", &[], move |nome, dados| match nome {
+            "sessao.abrir" => {
+                let n = seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                json!({
+                    "ok": true,
+                    "resultado": {
+                        "sessao": format!("s-p2x-nova-{n}"),
+                        "estado": "livre",
+                        "agente": dados["agente"],
+                        "perfil": dados["perfil"]
+                    }
+                })
+            }
+            _ => json!({ "ok": true, "resultado": { "ok": true } }),
+        })
+        .await;
+
+    // A única conta Claude está sem login; a saída que resta é a conta do Antigravity.
+    amb.inserir_conta_pronta(
+        "ct_p2x_cl_a",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "claude",
+        "p2xclaude",
+        "dono",
+        no,
+        "p-p2x-cl-a",
+    )
+    .await;
+    amb.inserir_conta_pronta(
+        "ct_p2x_agy_1",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "antigravity",
+        "p2xagy",
+        "dono",
+        no,
+        "p-p2x-agy-1",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO agentes_fila_config \
+         (pessoa, troca_automatica, retornar_a_primaria, esperar_no_limite, estrategia, \
+          aviso_troca_versao, aviso_troca_aceito_em, etag, atualizado_em) \
+         VALUES ('ana@exemplo.com', 1, 0, 0, 'renova_primeiro', 'v1', ?1, 'etag-p2x-1234', ?1)",
+    )
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agentes_fila_itens (pessoa, conta_id, posicao, entra) \
+         VALUES ('ana@exemplo.com', 'ct_p2x_cl_a', 1, 1)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE agentes_contas_perfis SET estado_local = 'sem_login', motivo_local = 'sem_login' \
+          WHERE conta_id = 'ct_p2x_cl_a' AND no_id = ?1",
+    )
+    .bind(no)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE agentes_contas \
+            SET estado_tecnico = 'login_vencido', estado_conta = 'login_vencido' \
+          WHERE conta_id = 'ct_p2x_cl_a'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Quatro sessões no limite, iguais em tudo menos no motivo da fila parada. A de sessão
+    // gravada antes do motivo existir (sem `parada_por`) vale como parada de propósito.
+    let de_proposito = ["s-p2x-pessoa", "s-p2x-laco", "s-p2x-antiga"];
+    for (sessao, parada_por) in [
+        ("s-p2x-pessoa", Some("pessoa")),
+        ("s-p2x-laco", Some("laco")),
+        ("s-p2x-antiga", None),
+        ("s-p2x-queda", Some("queda")),
+    ] {
+        let mut fila = json!({ "parada": true, "itens": [] });
+        if let Some(motivo) = parada_por {
+            fila["parada_por"] = json!(motivo);
+        }
+        amb.srv
+            .banco
+            .gravar(
+                SESSOES,
+                sessao,
+                &json!({
+                    "sessao": sessao,
+                    "no": no,
+                    "dono_sessao": "ana@exemplo.com",
+                    "pasta": amb.pasta_trabalho,
+                    "estado": "parada_no_limite",
+                    "motivo": "falta_login",
+                    "agente": "claude",
+                    "modelo": "opus",
+                    "perfil": "p-p2x-cl-a",
+                    "fila": fila,
+                }),
+            )
+            .unwrap();
+        servico::agentes_contas::registrar_conta_da_conversa(
+            &amb.srv,
+            sessao,
+            "ana@exemplo.com",
+            no,
+            "claude",
+            "ct_p2x_cl_a",
+            "padrao",
+        )
+        .await
+        .unwrap();
+    }
+    let copia = |sessao: &str| -> Value {
+        amb.srv
+            .banco
+            .ler::<Value>(SESSOES, sessao)
+            .unwrap()
+            .expect("a sessão foi gravada acima")
+    };
+    let substituta = |sessao: &str| -> Option<String> {
+        amb.srv
+            .banco
+            .ler::<Value>(SESSOES, sessao)
+            .unwrap()
+            .and_then(|v| v["substituida_por"].as_str().map(str::to_owned))
+    };
+
+    // --- 1. A varredura passa pelas quatro. A parada por queda troca de agente (prova de que
+    //        a saída existia); as paradas de propósito ficam como estavam. ---
+    log_no.lock().unwrap().clear();
+    let _ = servico::agentes_limites::recuperar_sessoes_paradas_no_limite(&amb.srv).await;
+    assert!(
+        substituta("s-p2x-queda").is_some(),
+        "a parada por queda não segura a troca para outro agente"
+    );
+    let cmds_1 = log_no.lock().unwrap().clone();
+    for sessao in de_proposito {
+        assert_eq!(
+            substituta(sessao),
+            None,
+            "fila parada de propósito não troca de agente sozinha ({sessao}): {cmds_1:?}"
+        );
+        assert_eq!(
+            copia(sessao)["estado"],
+            "parada_no_limite",
+            "{sessao} segue esperando quem solte"
+        );
+        assert!(
+            !cmds_1.iter().any(|c| c["dados"]["sessao"] == sessao),
+            "nenhum comando vai ao nó por {sessao}: {cmds_1:?}"
+        );
+    }
+    let abertas = cmds_1
+        .iter()
+        .filter(|c| c["nome"] == "sessao.abrir")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        abertas.len(),
+        1,
+        "só a sessão parada por queda abre outra no outro agente: {cmds_1:?}"
+    );
+
+    // --- 2. O Soltar que alguém pede na fila que a pessoa parou segue podendo trocar de
+    //        agente: é pedido, não é o serviço agindo sozinho. ---
+    log_no.lock().unwrap().clear();
+    let r_solt = req(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-p2x-pessoa/fila/soltar",
+        TOK_ANA,
+        None,
+    )
+    .await;
+    assert_eq!(r_solt.status, 200, "{}", r_solt.texto());
+    assert_eq!(r_solt.json()["resultado"]["failover"], true);
+    let cmds_2 = log_no.lock().unwrap().clone();
+    assert!(
+        substituta("s-p2x-pessoa").is_some(),
+        "o Soltar pedido por alguém troca de agente: {cmds_2:?}"
+    );
+    assert!(
+        cmds_2.iter().any(|c| c["nome"] == "sessao.abrir"
+            && c["dados"]["agente"] == "antigravity"
+            && c["dados"]["perfil"] == "p-p2x-agy-1"),
+        "esperava sessao.abrir no antigravity: {cmds_2:?}"
+    );
 }

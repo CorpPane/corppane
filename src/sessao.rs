@@ -12099,7 +12099,10 @@ mod testes {
                 Some(mo) => assert_eq!(r["parada_por"], mo, "{r}"),
                 None => assert!(r.get("parada_por").is_none(), "{r}"),
             }
-            assert!(s.d.fila_parada, "{motivo:?}: o soltar automático desfez a parada");
+            assert!(
+                s.d.fila_parada,
+                "{motivo:?}: o soltar automático desfez a parada"
+            );
             assert_eq!(s.d.fila_parada_por.as_deref(), motivo);
             // O limite passou: a sessão sai dele, e a fila segue parada.
             assert_eq!(s.d.estado, "dormindo", "{motivo:?}");
@@ -12119,7 +12122,10 @@ mod testes {
         let r = soltar_de_teste(&mut s, true).await;
         assert_eq!(r["situacao"], "parada", "{r}");
         assert_eq!(r["parada_por"], "pessoa", "{r}");
-        assert!(s.d.interrompida, "o soltar automático retomou a sessão parada");
+        assert!(
+            s.d.interrompida,
+            "o soltar automático retomou a sessão parada"
+        );
         assert_eq!(s.d.estado, "erro");
         assert_eq!(s.d.fila_parada_por.as_deref(), Some(parada::PESSOA));
 

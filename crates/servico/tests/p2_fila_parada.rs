@@ -1245,9 +1245,8 @@ async fn p2_resposta_so_e_descartada_com_a_sessao_fechada_nunca_com_a_que_caiu()
         ("fechada", false, None, true, Fila::Anda, "descartada"),
     ];
     for (estado_copia, parada, parada_por, concluida, fila_no, fim) in casos {
-        let caso = format!(
-            "cópia em {estado_copia}, parada_por {parada_por:?}, concluida={concluida}"
-        );
+        let caso =
+            format!("cópia em {estado_copia}, parada_por {parada_por:?}, concluida={concluida}");
         let p = subir().await;
         let no = ligar_no(&p).await;
         let t0 = servico::nucleo::agora_ms();
@@ -1309,18 +1308,21 @@ async fn p2_resposta_so_e_descartada_com_a_sessao_fechada_nunca_com_a_que_caiu()
             assert_eq!(motivo, "", "{caso}: a resposta foi descartada");
             assert!(recusas.is_empty(), "{caso}: {recusas:?}");
             assert_eq!(reenc.len(), 1, "{caso}: {reenc:?}");
-            assert_eq!(enviados.len(), antes, "{caso}: nada devia ir à sessão fechada");
+            assert_eq!(
+                enviados.len(),
+                antes,
+                "{caso}: nada devia ir à sessão fechada"
+            );
             let novo_item = item_id.expect("reencaminhada deve apontar para o novo pedido");
             assert!(
                 resultado.contains(&format!("#{novo_item}")),
                 "{caso}: {resultado}"
             );
-            let texto_item: String =
-                sqlx::query_scalar("SELECT texto FROM itens WHERE id = ?1")
-                    .bind(novo_item)
-                    .fetch_one(p.pool())
-                    .await
-                    .unwrap();
+            let texto_item: String = sqlx::query_scalar("SELECT texto FROM itens WHERE id = ?1")
+                .bind(novo_item)
+                .fetch_one(p.pool())
+                .await
+                .unwrap();
             assert!(
                 texto_item.contains("fechou antes de receber"),
                 "{caso}: {texto_item}"
@@ -1397,7 +1399,11 @@ async fn p2_resposta_so_e_descartada_com_a_sessao_fechada_nunca_com_a_que_caiu()
             enviados.len(),
             "{caso}: algo foi mandado de novo"
         );
-        assert_eq!(duvida_com_motivo(&p, duv).await.0, estado_esperado, "{caso}");
+        assert_eq!(
+            duvida_com_motivo(&p, duv).await.0,
+            estado_esperado,
+            "{caso}"
+        );
         assert_eq!(
             trilha(&p, "duvida-nao-entregue", &duv.to_string())
                 .await
