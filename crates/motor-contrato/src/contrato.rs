@@ -157,6 +157,185 @@ pub const TETO_SEGREDO_AGENTE_BYTES: usize = 8192;
 /// Máximo de interfaces de rede relatadas em `no.estado.rede` (`EP11-06`, `C11-35.1`).
 pub const TETO_INTERFACES_REDE: usize = 16;
 
+/// Tetos e validação de imagens em `revisor.perguntar` (e `POST /api/v1/script/texto`).
+/// Os mesmos tetos valem dos dois lados: o serviço confere antes de mandar e o nó confere ao receber.
+/// Máximo de imagens por pedido.
+pub const REVISOR_MAX_IMAGENS: usize = 5;
+/// Teto de bytes crus por imagem (`3 MiB`: em base64 vira `4 MiB`, dentro do limite de `5 MiB`
+/// das APIs de visão e com folga no quadro de `16 MiB` do canal).
+pub const REVISOR_MAX_IMAGEM_BYTES: usize = 3 * 1024 * 1024;
+/// Teto da soma dos bytes crus das imagens de um pedido (`8 MiB`: ~`10,67 MiB` em base64,
+/// cabe no quadro de `16 MiB` do canal mesmo com o texto máximo).
+pub const REVISOR_MAX_IMAGENS_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+/// Teto da string base64 padrão de uma imagem (para recusar antes de decodificar).
+pub const REVISOR_MAX_IMAGEM_B64_BYTES: usize = REVISOR_MAX_IMAGEM_BYTES.div_ceil(3) * 4;
+/// Lista fechada dos tipos MIME de imagem aceitos em `revisor.perguntar`.
+pub const REVISOR_MIMES_IMAGEM: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+/// Uma imagem conferida para `revisor.perguntar`: nunca caminho de arquivo; sempre tipo
+/// confirmado pelos primeiros bytes + bytes em base64 padrão.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImagemRevisor {
+    pub mime: String,
+    pub dados_b64: String,
+}
+
+/// Erro de validação das imagens de `revisor.perguntar` / `POST /api/v1/script/texto`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErroImagemRevisor {
+    QuantidadeExcedida {
+        max: usize,
+    },
+    Base64Vazio {
+        indice: usize,
+    },
+    Base64Invalido {
+        indice: usize,
+    },
+    ImagemGrandeDemais {
+        indice: usize,
+        max_bytes: usize,
+    },
+    TotalGrandeDemais {
+        max_bytes: usize,
+    },
+    TipoNaoAceito {
+        indice: usize,
+    },
+    TipoDivergente {
+        indice: usize,
+        declarado: String,
+        detectado: &'static str,
+    },
+}
+
+impl std::fmt::Display for ErroImagemRevisor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::QuantidadeExcedida { max } => {
+                write!(f, "imagens aceita no máximo {max} itens por pedido.")
+            }
+            Self::Base64Vazio { indice } => {
+                write!(f, "imagem #{}: dados_b64 não pode ser vazio.", indice + 1)
+            }
+            Self::Base64Invalido { indice } => write!(
+                f,
+                "imagem #{}: dados_b64 deve ser base64 padrão válido (sem prefixo data:).",
+                indice + 1
+            ),
+            Self::ImagemGrandeDemais { indice, max_bytes } => write!(
+                f,
+                "imagem #{}: passa do teto de {max_bytes} bytes.",
+                indice + 1
+            ),
+            Self::TotalGrandeDemais { max_bytes } => {
+                write!(f, "soma das imagens passa do teto de {max_bytes} bytes.")
+            }
+            Self::TipoNaoAceito { indice } => write!(
+                f,
+                "imagem #{}: tipo não aceito pelos primeiros bytes (aceitos: PNG, JPEG, WebP ou GIF).",
+                indice + 1
+            ),
+            Self::TipoDivergente {
+                indice,
+                declarado,
+                detectado,
+            } => write!(
+                f,
+                "imagem #{}: mime declarado '{declarado}' não confere com os primeiros bytes ({detectado}).",
+                indice + 1
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ErroImagemRevisor {}
+
+/// Detecta o tipo MIME real pelos primeiros bytes (lista fechada: PNG, JPEG, WebP, GIF).
+pub fn detectar_mime_imagem(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        Some("image/png")
+    } else if bytes.len() >= 3 && &bytes[..3] == b"\xFF\xD8\xFF" {
+        Some("image/jpeg")
+    } else if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Confere lista de `(mime_opcional, dados_b64)` contra os tetos e primeiros bytes, devolvendo
+/// as imagens normalizadas com o MIME real detectado.
+pub fn validar_imagens_revisor<'a>(
+    itens: impl IntoIterator<Item = (Option<&'a str>, &'a str)>,
+) -> Result<Vec<ImagemRevisor>, ErroImagemRevisor> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    let mut saida = Vec::new();
+    let mut total_bytes: usize = 0;
+
+    for (indice, (mime_decl, dados_b64)) in itens.into_iter().enumerate() {
+        if indice >= REVISOR_MAX_IMAGENS {
+            return Err(ErroImagemRevisor::QuantidadeExcedida {
+                max: REVISOR_MAX_IMAGENS,
+            });
+        }
+        if dados_b64.is_empty() {
+            return Err(ErroImagemRevisor::Base64Vazio { indice });
+        }
+        if dados_b64.len() > REVISOR_MAX_IMAGEM_B64_BYTES {
+            return Err(ErroImagemRevisor::ImagemGrandeDemais {
+                indice,
+                max_bytes: REVISOR_MAX_IMAGEM_BYTES,
+            });
+        }
+        let bytes = STANDARD
+            .decode(dados_b64)
+            .map_err(|_| ErroImagemRevisor::Base64Invalido { indice })?;
+        if bytes.is_empty() {
+            return Err(ErroImagemRevisor::Base64Vazio { indice });
+        }
+        if bytes.len() > REVISOR_MAX_IMAGEM_BYTES {
+            return Err(ErroImagemRevisor::ImagemGrandeDemais {
+                indice,
+                max_bytes: REVISOR_MAX_IMAGEM_BYTES,
+            });
+        }
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > REVISOR_MAX_IMAGENS_TOTAL_BYTES {
+            return Err(ErroImagemRevisor::TotalGrandeDemais {
+                max_bytes: REVISOR_MAX_IMAGENS_TOTAL_BYTES,
+            });
+        }
+        let Some(detectado) = detectar_mime_imagem(&bytes) else {
+            return Err(ErroImagemRevisor::TipoNaoAceito { indice });
+        };
+        if let Some(decl) = mime_decl {
+            let norm = decl.trim().to_ascii_lowercase();
+            let seguro = !norm.is_empty()
+                && !norm.chars().any(|c| c.is_control() || c == ';')
+                && REVISOR_MIMES_IMAGEM.contains(&norm.as_str());
+            if !seguro || norm != detectado {
+                let limpo: String = decl.chars().filter(|c| !c.is_control()).take(64).collect();
+                return Err(ErroImagemRevisor::TipoDivergente {
+                    indice,
+                    declarado: limpo,
+                    detectado,
+                });
+            }
+        }
+        saida.push(ImagemRevisor {
+            mime: detectado.to_owned(),
+            dados_b64: dados_b64.to_owned(),
+        });
+    }
+    Ok(saida)
+}
+
 /// Tipo de perfil de credencial (`M-40`, `EP10-01`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1603,5 +1782,116 @@ mod testes {
         );
         assert_eq!(caminho_para_file_uri("/"), "file:///");
         assert_eq!(caminho_para_file_uri("/a/b/"), "file:///a/b/");
+    }
+
+    #[test]
+    fn revisor_imagens_valida_primeiros_bytes_mime_e_tetos() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let png = STANDARD.encode(b"\x89PNG\r\n\x1a\n0000");
+        let jpg = STANDARD.encode(b"\xFF\xD8\xFF\xE00000");
+        let gif = STANDARD.encode(b"GIF89a0000");
+        let webp = STANDARD.encode(b"RIFF\x00\x00\x00\x00WEBP0000");
+
+        // Auto-detecção e conferência de MIME declarado.
+        let ok = validar_imagens_revisor([
+            (None, png.as_str()),
+            (Some("IMAGE/JPEG"), jpg.as_str()),
+            (Some("image/gif"), gif.as_str()),
+            (Some("image/webp"), webp.as_str()),
+        ])
+        .unwrap();
+        assert_eq!(ok.len(), 4);
+        assert_eq!(ok[0].mime, "image/png");
+        assert_eq!(ok[1].mime, "image/jpeg");
+        assert_eq!(ok[2].mime, "image/gif");
+        assert_eq!(ok[3].mime, "image/webp");
+
+        // Recusa base64 vazio, inválido e prefixo data:.
+        assert_eq!(
+            validar_imagens_revisor([(None, "")]),
+            Err(ErroImagemRevisor::Base64Vazio { indice: 0 })
+        );
+        assert_eq!(
+            validar_imagens_revisor([(None, "!!!nao-b64!!!")]),
+            Err(ErroImagemRevisor::Base64Invalido { indice: 0 })
+        );
+        let data_url = format!("data:image/png;base64,{png}");
+        assert_eq!(
+            validar_imagens_revisor([(None, data_url.as_str())]),
+            Err(ErroImagemRevisor::Base64Invalido { indice: 0 })
+        );
+
+        // Recusa conteúdo não imagem (HTML, SVG, PDF, PNG truncado) mesmo declarando image/png.
+        for falso in [
+            b"<html><script>".as_slice(),
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+            b"%PDF-1.7",
+            b"\x89PNG\r\n",
+            b"RIFF\x00\x00\x00\x00WAVE0000",
+        ] {
+            let b64 = STANDARD.encode(falso);
+            assert_eq!(
+                validar_imagens_revisor([(Some("image/png"), b64.as_str())]),
+                Err(ErroImagemRevisor::TipoNaoAceito { indice: 0 })
+            );
+        }
+
+        // Recusa divergência entre MIME declarado e primeiros bytes.
+        assert_eq!(
+            validar_imagens_revisor([(Some("image/jpeg"), png.as_str())]),
+            Err(ErroImagemRevisor::TipoDivergente {
+                indice: 0,
+                declarado: "image/jpeg".to_owned(),
+                detectado: "image/png",
+            })
+        );
+        assert_eq!(
+            validar_imagens_revisor([(Some("image/png; charset=utf-8"), png.as_str())]),
+            Err(ErroImagemRevisor::TipoDivergente {
+                indice: 0,
+                declarado: "image/png; charset=utf-8".to_owned(),
+                detectado: "image/png",
+            })
+        );
+
+        // Recusa excesso de quantidade (> REVISOR_MAX_IMAGENS).
+        let seis: Vec<(Option<&str>, &str)> = (0..=REVISOR_MAX_IMAGENS)
+            .map(|_| (None, png.as_str()))
+            .collect();
+        assert_eq!(
+            validar_imagens_revisor(seis),
+            Err(ErroImagemRevisor::QuantidadeExcedida {
+                max: REVISOR_MAX_IMAGENS
+            })
+        );
+
+        // Recusa imagem acima do teto unitário.
+        let mut grande = vec![0u8; REVISOR_MAX_IMAGEM_BYTES + 1];
+        grande[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let grande_b64 = STANDARD.encode(&grande);
+        assert_eq!(
+            validar_imagens_revisor([(None, grande_b64.as_str())]),
+            Err(ErroImagemRevisor::ImagemGrandeDemais {
+                indice: 0,
+                max_bytes: REVISOR_MAX_IMAGEM_BYTES,
+            })
+        );
+
+        // Recusa soma acima do teto total (3 × 2,8 MiB = 8,4 MiB > 8 MiB).
+        let mut media = vec![0u8; 2_900_000];
+        media[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let media_b64 = STANDARD.encode(&media);
+        assert_eq!(
+            validar_imagens_revisor([
+                (None, media_b64.as_str()),
+                (None, media_b64.as_str()),
+                (None, media_b64.as_str()),
+            ]),
+            Err(ErroImagemRevisor::TotalGrandeDemais {
+                max_bytes: REVISOR_MAX_IMAGENS_TOTAL_BYTES,
+            })
+        );
     }
 }

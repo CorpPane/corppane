@@ -69,7 +69,8 @@ pub const JANELA_RECUSAS_REVISAO_PLUGIN_S: i64 = 7 * 86_400;
 // ------------------------------------------------------------ motor
 
 /// O que o núcleo manda ao motor: a conta revisora e o pedido fechado (texto fixo + pacote entre
-/// marcadores). Nada de ferramenta, arquivo ou conversa.
+/// marcadores, e opcionalmente imagens já conferidas em base64). Nada de ferramenta, arquivo ou
+/// conversa.
 #[derive(Debug, Clone)]
 pub struct PedidoMotorRevisor {
     pub agente: String,
@@ -78,16 +79,21 @@ pub struct PedidoMotorRevisor {
     /// passado explicitamente, nunca com o padrão da conta.
     pub modelo: String,
     pub texto: String,
+    /// Imagens validadas pelos primeiros bytes (vazio = pedido só texto, idêntico ao legado no fio).
+    pub imagens: Vec<motor_contrato::contrato::ImagemRevisor>,
     pub teto_tokens_entrada: u64,
     pub teto_tokens_saida: u64,
 }
 
-/// Resposta crua do motor: o texto (conferido pelo núcleo) e o custo.
+/// Resposta crua do motor: o texto (conferido pelo núcleo), o custo e quantas imagens chegaram ao
+/// modelo.
 #[derive(Debug, Clone)]
 pub struct RespostaMotorRevisor {
     pub texto: String,
     pub tokens_entrada: u64,
     pub tokens_saida: u64,
+    /// Quantas imagens efetivamente foram entregues ao modelo (`0` em pedido só texto).
+    pub imagens_entregues: usize,
 }
 
 /// Por que o motor não deu parecer.
@@ -95,6 +101,8 @@ pub struct RespostaMotorRevisor {
 pub enum FalhaMotorRevisor {
     /// Conta sem login, sem crédito ou motor fora: `sem_agente`.
     Indisponivel,
+    /// A conta, o agente ou o nó não aceita imagem neste modo seguro (só em pedido com imagem).
+    SemSuporteImagem,
     /// Passou do teto de tokens: `falhou` com `teto_custo`.
     TetoCusto,
 }
@@ -143,6 +151,11 @@ pub trait MotorRevisor: Send + Sync {
     /// `GET` do administrador). `None`: o genérico `indisponivel`.
     fn motivo_indisponivel(&self, _agente: &str, _conta: &str) -> Option<&'static str> {
         None
+    }
+    /// Se a conta aceita imagens no modo seguro (`revisor.perguntar` com `imagens`).
+    /// Padrão: `false` (falha fechada: quem não declara suporte nunca recebe imagem).
+    fn aceita_imagem(&self, _agente: &str, _conta: &str) -> bool {
+        false
     }
     /// Refaz a conferência da conta antes de `descrever` (o executor de produção guarda o
     /// resultado num cache curto, porque `descrever` é síncrono). Padrão: nada.
@@ -1033,6 +1046,7 @@ async fn rodar(
         conta: r.conta.clone(),
         modelo: r.modelo.clone().unwrap_or_default(),
         texto: texto.to_owned(),
+        imagens: Vec::new(),
         teto_tokens_entrada: TETO_TOKENS_ENTRADA_REVISAO_PLUGIN,
         teto_tokens_saida: TETO_TOKENS_SAIDA_REVISAO_PLUGIN,
     };
@@ -1066,7 +1080,9 @@ async fn rodar(
     let mut decisao: Option<(EstadoParecer, SaidaRevisor)> = None;
     for ((leitura, _), resp) in leituras.iter().zip(respostas) {
         let resp = match resp {
-            Err(FalhaMotorRevisor::Indisponivel) => return Fim::SemAgente,
+            Err(FalhaMotorRevisor::Indisponivel | FalhaMotorRevisor::SemSuporteImagem) => {
+                return Fim::SemAgente;
+            }
             Err(FalhaMotorRevisor::TetoCusto) => {
                 return Fim::Falhou {
                     motivo: "teto_custo",

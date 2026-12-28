@@ -1408,31 +1408,47 @@
       }
     },
     "cmd_revisor_perguntar": {
-      "description": "Plugins §1.13: uma pergunta sem ferramenta nenhuma à CLI do agente do perfil, numa pasta vazia, com o pedido pela entrada padrão. Só leitura (sem registro M-17); o texto nunca é gravado, emitido nem registrado. Agente sem marca [agente.revisor] ou versão fora de versoes_provadas: agente.recurso_nao_suportado com detalhes.motivo = revisor_sem_modo_seguro. Campo desconhecido é recusado com contrato.campo_invalido (exceção à regra de ignorar: nada pode pedir ferramenta, pasta ou sessão). Prazo, teto de saída e erro da CLI: agente.morreu com detalhes.motivo (prazo, saida_grande, erro_da_cli, saiu_com_erro, saida_invalida).",
+      "description": "Plugins §1.13: uma pergunta sem ferramenta nenhuma à CLI do agente do perfil, numa pasta vazia, com o pedido pela entrada padrão (opcionalmente com imagens validadas em base64, nunca caminho de arquivo). Só leitura (sem registro M-17); o texto e as imagens nunca são gravados, emitidos nem registrados. Agente sem marca [agente.revisor] ou versão fora de versoes_provadas: agente.recurso_nao_suportado com detalhes.motivo = revisor_sem_modo_seguro; pedido com imagens em CLI/versão sem suporte provado: agente.recurso_nao_suportado com detalhes.motivo = revisor_sem_imagem. Campo desconhecido é recusado com contrato.campo_invalido (exceção à regra de ignorar: nada pode pedir ferramenta, pasta ou sessão). Prazo, teto de saída e erro da CLI: agente.morreu com detalhes.motivo (prazo, saida_grande, erro_da_cli, saiu_com_erro, saida_invalida, ferramenta_inesperada).",
       "type": "object",
       "required": ["perfil", "modelo"],
       "additionalProperties": false,
       "oneOf": [
         { "required": ["texto"], "not": { "required": ["apenas_conferir"], "properties": { "apenas_conferir": { "const": true } } } },
-        { "required": ["apenas_conferir"], "properties": { "apenas_conferir": { "const": true } }, "not": { "required": ["texto"] } }
+        { "required": ["apenas_conferir"], "properties": { "apenas_conferir": { "const": true } }, "not": { "anyOf": [{ "required": ["texto"] }, { "required": ["imagens"] }] } }
       ],
       "properties": {
         "perfil": { "$ref": "#/$defs/id" },
         "modelo": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._:\\[\\]][A-Za-z0-9._:\\[\\]-]*$" },
         "texto": { "type": "string", "minLength": 1, "maxLength": 4194304 },
+        "imagens": {
+          "type": "array",
+          "maxItems": 5,
+          "description": "Imagens opcionais em base64 padrão (até 5 itens, 3 MiB crus cada, 8 MiB crus no total; mime conferido pelos primeiros bytes).",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mime", "dados_b64"],
+            "properties": {
+              "mime": { "enum": ["image/png", "image/jpeg", "image/webp", "image/gif"] },
+              "dados_b64": { "type": "string", "minLength": 1, "maxLength": 4194304 }
+            }
+          }
+        },
         "prazo_s": { "type": "integer", "minimum": 1, "maximum": 600 },
-        "apenas_conferir": { "type": "boolean", "description": "true: faz todas as conferências (perfil, marca, CLI, credencial, versão provada) sem perguntar nada e sem texto; responde { versao, pronto: true }." }
+        "apenas_conferir": { "type": "boolean", "description": "true: faz todas as conferências (perfil, marca, CLI, credencial, versão provada) sem perguntar nada e sem texto; responde { versao, pronto: true, aceita_imagem }." }
       }
     },
     "res_revisor_perguntar": {
-      "description": "Plugins §1.13: com apenas_conferir, só { versao, pronto: true }; senão texto cru da resposta (conferido pelo núcleo, nunca pelo motor), custo e a versão provada da CLI que respondeu.",
+      "description": "Plugins §1.13: com apenas_conferir, { versao, pronto: true, aceita_imagem? }; senão texto cru da resposta (conferido pelo núcleo, nunca pelo motor), custo, versão provada da CLI que respondeu e imagens_entregues.",
       "type": "object",
       "required": ["versao"],
       "properties": {
         "pronto": { "const": true },
+        "aceita_imagem": { "type": "boolean" },
         "texto": { "type": "string" },
         "tokens_entrada": { "type": "integer", "minimum": 0 },
         "tokens_saida": { "type": "integer", "minimum": 0 },
+        "imagens_entregues": { "type": "integer", "minimum": 0 },
         "versao": { "type": "string" }
       }
     },

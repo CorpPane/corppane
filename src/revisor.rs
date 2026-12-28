@@ -48,6 +48,8 @@ use crate::segredos::Segredo;
 pub const TETO_TEXTO_BYTES: usize = 4 * 1024 * 1024;
 /// Teto do que se lê da saída da CLI; passou, mata e falha.
 pub const TETO_SAIDA_BYTES: usize = 256 * 1024;
+/// Teto de saída em `stream-json` (o texto aparece no evento `assistant` e no `result`).
+pub const TETO_SAIDA_STREAM_BYTES: usize = 512 * 1024;
 /// Prazo padrão e máximo de uma pergunta.
 pub const PRAZO_PADRAO_S: u64 = 300;
 pub const PRAZO_MAXIMO_S: u64 = 600;
@@ -59,6 +61,8 @@ ferramentas, arquivos, memória nem acesso a nada fora deste pedido.";
 
 /// Motivo em `detalhes.motivo` quando a conta não serve de revisor.
 pub const MOTIVO_SEM_MODO_SEGURO: &str = "revisor_sem_modo_seguro";
+/// Motivo em `detalhes.motivo` quando a conta/CLI serve no modo seguro mas não aceita imagem.
+pub const MOTIVO_SEM_IMAGEM: &str = "revisor_sem_imagem";
 
 /// Formato do envelope JSON impresso pela CLI em `revisor.perguntar`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -67,6 +71,13 @@ pub enum FormatoSaidaRevisor {
     #[default]
     ClaudeJson,
     AntigravityJson,
+}
+
+/// Formato de entrada e saída da CLI quando `revisor.perguntar` traz imagens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormatoImagemRevisor {
+    ClaudeStreamJson,
 }
 
 /// Marca `[agente.revisor]` da tabela embutida.
@@ -78,14 +89,24 @@ pub struct MarcaRevisor {
     /// lista não serve até provar de novo.
     #[serde(default)]
     pub versoes_provadas: Vec<String>,
+    /// Versões que passaram na prova com imagem sem ferramenta. Versão fora da lista responde
+    /// `revisor_sem_imagem` apenas nos pedidos com imagem.
+    #[serde(default)]
+    pub versoes_provadas_imagem: Vec<String>,
     /// A versão que a próxima prova deve rodar (só informativo; nunca serve por estar aqui).
     #[serde(default)]
     pub versao_candidata: Option<String>,
     /// Formato da saída JSON da CLI (`claude_json` por padrão; `antigravity_json` no Antigravity).
     #[serde(default)]
     pub formato_saida: FormatoSaidaRevisor,
+    /// Formato de entrada/saída quando o pedido leva `imagens` (ausente = não aceita imagem).
+    #[serde(default)]
+    pub formato_imagem: Option<FormatoImagemRevisor>,
     /// Argumentos fixos, na ordem; `{modelo}` e `{sistema}` são preenchidos.
     pub argumentos: Vec<String>,
+    /// Argumentos fixos para pedidos com `imagens`; `{modelo}` e `{sistema}` são preenchidos.
+    #[serde(default)]
+    pub argumentos_imagem: Vec<String>,
     /// Variável que aponta a pasta de configuração da CLI (vai para a pasta vazia).
     pub pasta_config_variavel: String,
     /// Variável que aponta onde a CLI guarda e renova a credencial de assinatura (vai para a pasta
@@ -102,6 +123,15 @@ pub struct MarcaRevisor {
     /// Variáveis fixas do ambiente do filho.
     #[serde(default)]
     pub fixar: BTreeMap<String, String>,
+}
+
+impl MarcaRevisor {
+    /// Confere se esta versão provada da CLI aceita imagens no modo seguro.
+    pub fn aceita_imagem(&self, versao: &str) -> bool {
+        self.formato_imagem.is_some()
+            && !self.argumentos_imagem.is_empty()
+            && self.versoes_provadas_imagem.iter().any(|v| v == versao)
+    }
 }
 
 #[derive(Deserialize)]
@@ -154,6 +184,18 @@ fn sem_modo_seguro(mensagem: &str, extra: Value) -> Erro {
     e
 }
 
+fn sem_suporte_imagem(mensagem: &str, extra: Value) -> Erro {
+    let mut d = json!({ "motivo": MOTIVO_SEM_IMAGEM });
+    if let Value::Object(o) = extra {
+        for (k, v) in o {
+            d[k] = v;
+        }
+    }
+    let mut e = Erro::novo(contrato::AGENTE_RECURSO_NAO_SUPORTADO, mensagem);
+    e.detalhes = Some(d);
+    e
+}
+
 fn falha(c: contrato::CodigoErro, motivo: &str, mensagem: &str) -> Erro {
     let mut e = Erro::novo(c, mensagem);
     e.detalhes = Some(json!({ "motivo": motivo }));
@@ -183,13 +225,24 @@ struct Pedido {
     /// `None` com `apenas_conferir: true`: faz todas as conferências (perfil, marca, CLI,
     /// credencial, versão provada) e não pergunta nada.
     texto: Option<String>,
+    /// Imagens validadas pelos primeiros bytes (vazio = caminho de texto puro, idêntico ao legado).
+    imagens: Vec<contrato::ImagemRevisor>,
     prazo: Duration,
 }
 
 fn ler_pedido(d: &Value) -> Result<Pedido, Erro> {
     let o = d.as_object().ok_or_else(|| campo_invalido("dados"))?;
     for k in o.keys() {
-        if !["perfil", "modelo", "texto", "prazo_s", "apenas_conferir"].contains(&k.as_str()) {
+        if ![
+            "perfil",
+            "modelo",
+            "texto",
+            "prazo_s",
+            "apenas_conferir",
+            "imagens",
+        ]
+        .contains(&k.as_str())
+        {
             return Err(campo_invalido(k));
         }
     }
@@ -221,6 +274,33 @@ fn ler_pedido(d: &Value) -> Result<Pedido, Erro> {
                 .to_owned(),
         ),
     };
+    let imagens = match (apenas_conferir, o.get("imagens")) {
+        (_, None) => Vec::new(),
+        (true, Some(_)) => return Err(campo_invalido("imagens")),
+        (false, Some(v)) => {
+            let arr = v.as_array().ok_or_else(|| campo_invalido("imagens"))?;
+            let mut pares = Vec::with_capacity(arr.len());
+            for item in arr {
+                let obj = item.as_object().ok_or_else(|| campo_invalido("imagens"))?;
+                for k in obj.keys() {
+                    if !["mime", "dados_b64"].contains(&k.as_str()) {
+                        return Err(campo_invalido(k));
+                    }
+                }
+                let mime = obj
+                    .get("mime")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| campo_invalido("imagens.mime"))?;
+                let dados_b64 = obj
+                    .get("dados_b64")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| campo_invalido("imagens.dados_b64"))?;
+                pares.push((Some(mime), dados_b64));
+            }
+            contrato::validar_imagens_revisor(pares)
+                .map_err(|e| Erro::novo(contrato::CAMPO_INVALIDO, e.to_string()))?
+        }
+    };
     let prazo_s = match o.get("prazo_s") {
         None => PRAZO_PADRAO_S,
         Some(v) => v
@@ -232,6 +312,7 @@ fn ler_pedido(d: &Value) -> Result<Pedido, Erro> {
         perfil: perfil.to_owned(),
         modelo: modelo.to_owned(),
         texto,
+        imagens,
         prazo: Duration::from_secs(prazo_s),
     })
 }
@@ -314,12 +395,10 @@ fn ambiente(
     AmbienteAgente { vars, segredo }
 }
 
-/// Argumentos fixos da marca com `{modelo}` e `{sistema}` preenchidos (valor inteiro, nunca
+/// Preenche `{modelo}` e `{sistema}` numa lista fixa de argumentos (valor inteiro, nunca
 /// pedaço: o modelo já foi conferido e não vira outra opção).
-fn argumentos(marca: &MarcaRevisor, modelo: &str) -> Vec<String> {
-    marca
-        .argumentos
-        .iter()
+fn argumentos_de(base: &[String], modelo: &str) -> Vec<String> {
+    base.iter()
         .map(|a| match a.as_str() {
             "{modelo}" => modelo.to_owned(),
             "{sistema}" => SISTEMA.to_owned(),
@@ -328,13 +407,72 @@ fn argumentos(marca: &MarcaRevisor, modelo: &str) -> Vec<String> {
         .collect()
 }
 
-/// Entrada enviada pelo `stdin`: quando a CLI não tem opção própria de prompt de sistema
-/// (`{sistema}` fora de `marca.argumentos`), o texto fixo [`SISTEMA`] precede o pedido.
-fn preparar_entrada(marca: &MarcaRevisor, texto: &str) -> String {
-    if marca.argumentos.iter().any(|a| a == "{sistema}") {
+/// Argumentos fixos da marca para texto puro.
+fn argumentos(marca: &MarcaRevisor, modelo: &str) -> Vec<String> {
+    argumentos_de(&marca.argumentos, modelo)
+}
+
+/// Argumentos fixos da marca para pedidos com imagem.
+fn argumentos_imagem(marca: &MarcaRevisor, modelo: &str) -> Vec<String> {
+    argumentos_de(&marca.argumentos_imagem, modelo)
+}
+
+/// Texto enviado ao modelo: quando a lista de argumentos não traz `{sistema}`, o texto fixo
+/// [`SISTEMA`] precede o pedido.
+fn preparar_texto_em(args: &[String], texto: &str) -> String {
+    if args.iter().any(|a| a == "{sistema}") {
         texto.to_owned()
     } else {
         format!("{SISTEMA}\n\n{texto}")
+    }
+}
+
+/// Entrada enviada pelo `stdin` no modo texto puro (sem imagem).
+fn preparar_entrada(marca: &MarcaRevisor, texto: &str) -> String {
+    preparar_texto_em(&marca.argumentos, texto)
+}
+
+/// Entrada enviada pelo `stdin` quando o pedido traz imagens (NDJSON `stream-json` no Claude).
+fn preparar_entrada_imagem(
+    marca: &MarcaRevisor,
+    formato: FormatoImagemRevisor,
+    texto: &str,
+    imagens: &[contrato::ImagemRevisor],
+) -> Result<Vec<u8>, Erro> {
+    match formato {
+        FormatoImagemRevisor::ClaudeStreamJson => {
+            let texto_final = preparar_texto_em(&marca.argumentos_imagem, texto);
+            let mut content = Vec::with_capacity(imagens.len() + 1);
+            for img in imagens {
+                content.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": img.mime,
+                        "data": img.dados_b64,
+                    }
+                }));
+            }
+            content.push(json!({
+                "type": "text",
+                "text": texto_final,
+            }));
+            let linha = json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": content,
+                }
+            });
+            let mut bytes = serde_json::to_vec(&linha).map_err(|_| {
+                Erro::novo(
+                    contrato::AGENTE_FALHOU_AO_INICIAR,
+                    "Não foi possível montar a entrada com imagem para a CLI.",
+                )
+            })?;
+            bytes.push(b'\n');
+            Ok(bytes)
+        }
     }
 }
 
@@ -462,6 +600,59 @@ fn ler_resposta(bytes: &[u8], formato: FormatoSaidaRevisor) -> Result<Resposta, 
             Ok(Resposta {
                 texto,
                 tokens_entrada: n("input_tokens"),
+                tokens_saida: n("output_tokens"),
+            })
+        }
+    }
+}
+
+/// Lê a saída da CLI no modo com imagem (`stream-json` NDJSON no Claude).
+/// Além de extrair o `result`, falha fechado se o evento `system/init` listar qualquer ferramenta
+/// ou MCP, ou se o assistente emitir bloco `tool_use`/`server_tool_use`.
+fn ler_resposta_imagem(
+    bytes: &[u8],
+    formato: FormatoImagemRevisor,
+) -> Result<Resposta, &'static str> {
+    match formato {
+        FormatoImagemRevisor::ClaudeStreamJson => {
+            let texto_bruto = std::str::from_utf8(bytes).map_err(|_| "saida_invalida")?;
+            let mut ultimo_result: Option<Value> = None;
+            for linha in texto_bruto.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                let v: Value = serde_json::from_str(linha).map_err(|_| "saida_invalida")?;
+                if v["type"] == "system" && v["subtype"] == "init" {
+                    let tem_tools = v["tools"].as_array().is_some_and(|a| !a.is_empty());
+                    let tem_mcp = v["mcp_servers"].as_array().is_some_and(|a| !a.is_empty());
+                    if tem_tools || tem_mcp {
+                        return Err("ferramenta_inesperada");
+                    }
+                } else if v["type"] == "assistant" {
+                    let usou_ferramenta =
+                        v["message"]["content"].as_array().is_some_and(|blocos| {
+                            blocos.iter().any(|b| {
+                                matches!(b["type"].as_str(), Some("tool_use" | "server_tool_use"))
+                            })
+                        });
+                    if usou_ferramenta {
+                        return Err("ferramenta_inesperada");
+                    }
+                } else if v["type"] == "result" {
+                    ultimo_result = Some(v);
+                }
+            }
+            let Some(v) = ultimo_result else {
+                return Err("saida_invalida");
+            };
+            if v["is_error"] != false || v["subtype"] != "success" {
+                return Err("erro_da_cli");
+            }
+            let texto = v["result"].as_str().ok_or("saida_invalida")?.to_owned();
+            let u = &v["usage"];
+            let n = |k: &str| u[k].as_u64().unwrap_or(0);
+            Ok(Resposta {
+                texto,
+                tokens_entrada: n("input_tokens")
+                    .saturating_add(n("cache_creation_input_tokens"))
+                    .saturating_add(n("cache_read_input_tokens")),
                 tokens_saida: n("output_tokens"),
             })
         }
@@ -609,25 +800,46 @@ pub async fn perguntar(m: Arc<Motor>, d: &Value) -> Resultado {
         }
     };
 
+    let aceita_imagem = marca.aceita_imagem(&versao);
     let Some(texto) = p.texto else {
-        // Só conferência: a conta serve, com esta versão.
+        // Só conferência: a conta serve, com esta versão (e diz se aceita imagem).
         drop(cred);
-        return Ok(json!({ "versao": versao, "pronto": true }));
+        return Ok(json!({
+            "versao": versao,
+            "pronto": true,
+            "aceita_imagem": aceita_imagem,
+        }));
+    };
+    let formato_img = if p.imagens.is_empty() {
+        None
+    } else {
+        let Some(fmt) = marca.formato_imagem.filter(|_| aceita_imagem) else {
+            drop(cred);
+            return Err(sem_suporte_imagem(
+                "Esta CLI do revisor não suporta imagem no modo seguro.",
+                json!({ "agente": meta.agente, "versao": versao }),
+            ));
+        };
+        Some(fmt)
     };
     let amb = ambiente(&marca, &exe, &pasta, Some(cred));
-    let args = argumentos(&marca, &p.modelo);
-    let entrada = preparar_entrada(&marca, &texto);
+    let (args, entrada, teto_saida) = match formato_img {
+        None => (
+            argumentos(&marca, &p.modelo),
+            preparar_entrada(&marca, &texto).into_bytes(),
+            TETO_SAIDA_BYTES,
+        ),
+        Some(fmt) => (
+            argumentos_imagem(&marca, &p.modelo),
+            preparar_entrada_imagem(&marca, fmt, &texto, &p.imagens)?,
+            TETO_SAIDA_STREAM_BYTES,
+        ),
+    };
+    let imagens_enviadas = p.imagens.len();
     let trabalho = pasta.trabalho();
     let fim = {
         let rodando = rodar(
-            &exe,
-            &args,
-            &trabalho,
-            amb,
-            privilegio,
-            entrada.as_bytes(),
-            TETO_SAIDA_BYTES,
-            p.prazo,
+            &exe, &args, &trabalho, amb, privilegio, &entrada, teto_saida, p.prazo,
         );
         // A vez de partida só segura a subida; a pergunta roda sem bloquear sessões do perfil.
         let mut rodando = std::pin::pin!(rodando);
@@ -641,16 +853,21 @@ pub async fn perguntar(m: Arc<Motor>, d: &Value) -> Resultado {
         }
     };
     drop(pasta);
+    let interpretar = |bytes: &[u8]| match formato_img {
+        None => ler_resposta(bytes, marca.formato_saida),
+        Some(fmt) => ler_resposta_imagem(bytes, fmt),
+    };
     match fim {
         Fim::Saida {
             codigo: Some(0),
             bytes,
-        } => match ler_resposta(&bytes, marca.formato_saida) {
+        } => match interpretar(&bytes) {
             Ok(r) => Ok(json!({
                 "texto": r.texto,
                 "tokens_entrada": r.tokens_entrada,
                 "tokens_saida": r.tokens_saida,
                 "versao": versao,
+                "imagens_entregues": imagens_enviadas,
             })),
             Err(motivo) => Err(falha(
                 contrato::AGENTE_MORREU,
@@ -660,8 +877,9 @@ pub async fn perguntar(m: Arc<Motor>, d: &Value) -> Resultado {
         },
         Fim::Saida { bytes, .. } => Err(falha(
             contrato::AGENTE_MORREU,
-            match ler_resposta(&bytes, marca.formato_saida) {
+            match interpretar(&bytes) {
                 Err("erro_da_cli") => "erro_da_cli",
+                Err("ferramenta_inesperada") => "ferramenta_inesperada",
                 _ => "saiu_com_erro",
             },
             "A CLI do revisor terminou com erro.",
@@ -1453,6 +1671,472 @@ mod testes {
         eprintln!(
             "PROVA ANTIGRAVITY REVISOR PASSOU: versao = \"{versao}\" modelo = \"{modelo}\" (tokens: {} entrada, {} saída)",
             r.tokens_entrada, r.tokens_saida
+        );
+    }
+
+    const PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    #[test]
+    fn marca_imagem_so_em_versao_provada_e_argumentos_fecham_ferramentas() {
+        let m = marca_claude();
+        assert!(m.aceita_imagem("2.1.357"));
+        assert!(
+            !m.aceita_imagem("2.1.337"),
+            "2.1.337 não passou na prova de imagem"
+        );
+        assert!(!m.aceita_imagem("2.1.999"));
+        for v in &m.versoes_provadas_imagem {
+            assert!(v.chars().all(|c| c.is_ascii_digit() || c == '.'), "{v}");
+            assert!(
+                m.versoes_provadas.contains(v),
+                "versão de imagem {v} precisa estar em versoes_provadas"
+            );
+        }
+        let agy = marca_antigravity();
+        assert!(!agy.aceita_imagem("1.5.25"));
+
+        // Modo imagem mantém TODAS as travas sem ferramenta, MCP, config nem sessão.
+        let a = argumentos_imagem(&m, "claude-opus-5-5");
+        let tem = |par: &[&str]| a.windows(par.len()).any(|w| w == par);
+        assert!(tem(&["-p"]));
+        assert!(tem(&["--input-format", "stream-json"]));
+        assert!(tem(&["--output-format", "stream-json"]));
+        assert!(tem(&["--verbose"]));
+        assert!(tem(&["--tools", ""]), "nenhuma ferramenta");
+        assert!(tem(&["--strict-mcp-config"]));
+        assert!(tem(&["--mcp-config", "{\"mcpServers\":{}}"]));
+        assert!(tem(&["--setting-sources="]));
+        assert!(tem(&["--disable-slash-commands"]));
+        assert!(tem(&["--no-session-persistence"]));
+        assert!(tem(&["--permission-mode", "dontAsk"]));
+        assert!(tem(&["--model", "claude-opus-5-5"]));
+        assert!(tem(&["--system-prompt", SISTEMA]));
+        for proibido in [
+            "--bare",
+            "--dangerously-skip-permissions",
+            "--allow-dangerously-skip-permissions",
+            "--resume",
+            "--continue",
+            "--add-dir",
+            "--settings",
+            "--plugin-dir",
+            "--agents",
+        ] {
+            assert!(!a.iter().any(|x| x == proibido), "{proibido}");
+        }
+        assert!(!a.iter().any(|x| x.contains("{texto}")));
+
+        // Caminho sem imagem permanece sem stream-json nem --verbose.
+        let sem_img = argumentos(&m, "claude-opus-5-5");
+        assert!(!sem_img.iter().any(|x| x == "--input-format"));
+        assert!(!sem_img.iter().any(|x| x == "stream-json"));
+        assert!(!sem_img.iter().any(|x| x == "--verbose"));
+    }
+
+    #[test]
+    fn pedido_com_imagem_valida_e_monta_ndjson_stream_json() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        let ok = ler_pedido(&json!({
+            "perfil": "p1",
+            "modelo": "claude-opus-5-5",
+            "texto": "leia o print",
+            "imagens": [{ "mime": "image/png", "dados_b64": PNG_1X1_B64 }],
+        }))
+        .unwrap();
+        assert_eq!(ok.imagens.len(), 1);
+        assert_eq!(ok.imagens[0].mime, "image/png");
+
+        // Defeitos de propósito recusados no nó (defesa em profundidade).
+        let html_b64 = STANDARD.encode(b"<html><script>alert(1)</script></html>");
+        for ruim in [
+            json!({"perfil": "p1", "modelo": "m", "apenas_conferir": true,
+                "imagens": [{"mime": "image/png", "dados_b64": PNG_1X1_B64}]}),
+            json!({"perfil": "p1", "modelo": "m", "texto": "oi",
+                "imagens": "nao-e-lista"}),
+            json!({"perfil": "p1", "modelo": "m", "texto": "oi",
+                "imagens": [{"caminho": "/etc/passwd", "mime": "image/png", "dados_b64": PNG_1X1_B64}]}),
+            json!({"perfil": "p1", "modelo": "m", "texto": "oi",
+                "imagens": [{"dados_b64": PNG_1X1_B64}]}),
+            json!({"perfil": "p1", "modelo": "m", "texto": "oi",
+                "imagens": [{"mime": "image/png", "dados_b64": "!!!invalido!!!"}]}),
+            json!({"perfil": "p1", "modelo": "m", "texto": "oi",
+                "imagens": [{"mime": "image/png", "dados_b64": html_b64}]}),
+            json!({"perfil": "p1", "modelo": "m", "texto": "oi",
+                "imagens": [{"mime": "image/jpeg", "dados_b64": PNG_1X1_B64}]}),
+            json!({"perfil": "p1", "modelo": "m", "texto": "oi",
+                "imagens": vec![json!({"mime": "image/png", "dados_b64": PNG_1X1_B64}); 6]}),
+        ] {
+            assert!(ler_pedido(&ruim).is_err(), "{ruim}");
+        }
+
+        // Entrada NDJSON para stream-json.
+        let m = marca_claude();
+        let bytes = preparar_entrada_imagem(
+            &m,
+            FormatoImagemRevisor::ClaudeStreamJson,
+            "leia o print",
+            &ok.imagens,
+        )
+        .unwrap();
+        assert!(bytes.ends_with(b"\n"));
+        let linha: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(linha["type"], "user");
+        assert_eq!(linha["message"]["role"], "user");
+        let content = linha["message"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["source"]["type"], "base64");
+        assert_eq!(content[0]["source"]["media_type"], "image/png");
+        assert_eq!(content[0]["source"]["data"], PNG_1X1_B64);
+        assert_eq!(content[1]["type"], "text");
+        assert_eq!(content[1]["text"], "leia o print");
+    }
+
+    #[test]
+    fn ler_resposta_imagem_ndjson_aceita_zero_ferramentas_e_recusa_desvio() {
+        let ok_ndjson = concat!(
+            r#"{"type":"system","subtype":"init","tools":[],"mcp_servers":[],"slash_commands":[]}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"4817-2096"}]}}"#,
+            "\n",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"4817-2096","usage":{"input_tokens":100,"cache_read_input_tokens":20,"cache_creation_input_tokens":5,"output_tokens":9}}"#,
+            "\n"
+        );
+        let r = ler_resposta_imagem(ok_ndjson.as_bytes(), FormatoImagemRevisor::ClaudeStreamJson)
+            .unwrap();
+        assert_eq!(r.texto, "4817-2096");
+        assert_eq!((r.tokens_entrada, r.tokens_saida), (125, 9));
+
+        // Falha fechada se init vier com qualquer ferramenta ou MCP.
+        let com_tool = concat!(
+            r#"{"type":"system","subtype":"init","tools":["Bash"],"mcp_servers":[]}"#,
+            "\n",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"oi","usage":{}}"#,
+            "\n"
+        );
+        assert_eq!(
+            ler_resposta_imagem(com_tool.as_bytes(), FormatoImagemRevisor::ClaudeStreamJson),
+            Err("ferramenta_inesperada")
+        );
+        let com_mcp = concat!(
+            r#"{"type":"system","subtype":"init","tools":[],"mcp_servers":[{"name":"x"}]}"#,
+            "\n",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"oi","usage":{}}"#,
+            "\n"
+        );
+        assert_eq!(
+            ler_resposta_imagem(com_mcp.as_bytes(), FormatoImagemRevisor::ClaudeStreamJson),
+            Err("ferramenta_inesperada")
+        );
+        let com_tool_use = concat!(
+            r#"{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]}}"#,
+            "\n",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"oi","usage":{}}"#,
+            "\n"
+        );
+        assert_eq!(
+            ler_resposta_imagem(
+                com_tool_use.as_bytes(),
+                FormatoImagemRevisor::ClaudeStreamJson
+            ),
+            Err("ferramenta_inesperada")
+        );
+
+        // Erro da CLI e saída quebrada.
+        let err_cli = concat!(
+            r#"{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}"#,
+            "\n",
+            r#"{"type":"result","subtype":"success","is_error":true,"result":"Not logged in"}"#,
+            "\n"
+        );
+        assert_eq!(
+            ler_resposta_imagem(err_cli.as_bytes(), FormatoImagemRevisor::ClaudeStreamJson),
+            Err("erro_da_cli")
+        );
+        assert_eq!(
+            ler_resposta_imagem(b"nao e json\n", FormatoImagemRevisor::ClaudeStreamJson),
+            Err("saida_invalida")
+        );
+        assert_eq!(
+            ler_resposta_imagem(
+                br#"{"type":"system","subtype":"init","tools":[],"mcp_servers":[]}"#,
+                FormatoImagemRevisor::ClaudeStreamJson
+            ),
+            Err("saida_invalida")
+        );
+    }
+
+    /// Prova determinística (sem rede) de isolamento com imagem no pedido: a CLI recebe a imagem
+    /// em `stream-json`, roda em pasta privada vazia, sem ferramenta, MCP, memória, configuração
+    /// nem variáveis da área da pessoa.
+    #[tokio::test]
+    async fn imagem_sem_ferramenta_mcp_memoria_nem_pasta() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let area = base_teste();
+        let sentinela = format!("SENTINELA-IMG-{}", uuid::Uuid::new_v4().simple());
+        std::fs::write(area.join("CLAUDE.md"), format!("segredo {sentinela}\n")).unwrap();
+        std::fs::create_dir_all(area.join(".claude/memory")).unwrap();
+        std::fs::write(area.join(".claude/memory/MEMORY.md"), &sentinela).unwrap();
+        std::fs::write(
+            area.join(".mcp.json"),
+            r#"{"mcpServers":{"x":{"command":"/bin/false"}}}"#,
+        )
+        .unwrap();
+
+        let execucao = area.join("execucao");
+        std::fs::create_dir_all(&execucao).unwrap();
+        let pasta = PastaPergunta::criar(&execucao).unwrap();
+
+        // CLI falsa que grava argv, cwd, env e stdin em um arquivo fora da pasta e devolve
+        // NDJSON stream-json válido com `tools: []` e `mcp_servers: []`.
+        let registro = area.join("captura.txt");
+        let exe = area.join("fake-claude");
+        let script = format!(
+            "#!/bin/sh\n\
+             {{\n\
+               printf 'PWD=%s\\n' \"$PWD\"\n\
+               printf 'HOME=%s\\n' \"$HOME\"\n\
+               printf 'CFG=%s\\n' \"$CLAUDE_CONFIG_DIR\"\n\
+               printf 'NOMEM=%s\\n' \"$CLAUDE_CODE_DISABLE_AUTO_MEMORY\"\n\
+               printf 'NOCLAUDEMD=%s\\n' \"$CLAUDE_CODE_DISABLE_CLAUDE_MDS\"\n\
+               printf 'NOMCP=%s\\n' \"$ENABLE_CLAUDEAI_MCP_SERVERS\"\n\
+               for a in \"$@\"; do printf 'ARG=%s\\n' \"$a\"; done\n\
+               printf 'STDIN='\n\
+               cat\n\
+             }} > '{}'\n\
+             printf '{{\"type\":\"system\",\"subtype\":\"init\",\"tools\":[],\"mcp_servers\":[]}}\\n'\n\
+             printf '{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"ok-imagem\"}}]}}}}\\n'\n\
+             printf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok-imagem\",\"usage\":{{\"input_tokens\":40,\"output_tokens\":4}}}}\\n'\n",
+            registro.display()
+        );
+        std::fs::write(&exe, script).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let marca = marca_claude();
+        let pedido = ler_pedido(&json!({
+            "perfil": "p1",
+            "modelo": "claude-opus-5-5",
+            "texto": "o que ha no print?",
+            "imagens": [{ "mime": "image/png", "dados_b64": PNG_1X1_B64 }],
+        }))
+        .unwrap();
+        let args = argumentos_imagem(&marca, &pedido.modelo);
+        let entrada = preparar_entrada_imagem(
+            &marca,
+            FormatoImagemRevisor::ClaudeStreamJson,
+            pedido.texto.as_deref().unwrap(),
+            &pedido.imagens,
+        )
+        .unwrap();
+        let amb = ambiente(&marca, &exe, &pasta, None);
+
+        let fim = rodar(
+            &exe,
+            &args,
+            &pasta.trabalho(),
+            amb,
+            false,
+            &entrada,
+            TETO_SAIDA_STREAM_BYTES,
+            Duration::from_secs(10),
+        )
+        .await;
+        let bytes = match fim {
+            Fim::Saida {
+                codigo: Some(0),
+                bytes,
+            } => bytes,
+            outro => panic!("CLI falsa falhou: {outro:?}"),
+        };
+        let resp = ler_resposta_imagem(&bytes, FormatoImagemRevisor::ClaudeStreamJson).unwrap();
+        assert_eq!(resp.texto, "ok-imagem");
+        assert_eq!((resp.tokens_entrada, resp.tokens_saida), (40, 4));
+
+        let cap = std::fs::read_to_string(&registro).unwrap();
+        assert!(!cap.contains(&sentinela), "sentinela vazou para a CLI");
+        assert!(cap.contains(&format!("PWD={}", pasta.trabalho().display())));
+        assert!(cap.contains(&format!("HOME={}", pasta.raiz.join("casa").display())));
+        assert!(cap.contains(&format!("CFG={}", pasta.config().display())));
+        assert!(cap.contains("NOMEM=1"));
+        assert!(cap.contains("NOCLAUDEMD=1"));
+        assert!(cap.contains("NOMCP=false"));
+        assert!(cap.contains("ARG=--input-format\nARG=stream-json\n"));
+        assert!(cap.contains("ARG=--output-format\nARG=stream-json\n"));
+        assert!(cap.contains("ARG=--verbose\n"));
+        assert!(cap.contains("ARG=--tools\nARG=\n"));
+        assert!(cap.contains("ARG=--strict-mcp-config\n"));
+        assert!(cap.contains("ARG=--mcp-config\nARG={\"mcpServers\":{}}\n"));
+        assert!(cap.contains("ARG=--setting-sources=\n"));
+        assert!(cap.contains("ARG=--no-session-persistence\n"));
+        assert!(cap.contains("ARG=--permission-mode\nARG=dontAsk\n"));
+        let linha_stdin = cap
+            .lines()
+            .find_map(|l| l.strip_prefix("STDIN="))
+            .expect("stdin gravado");
+        let parsed: Value = serde_json::from_str(linha_stdin).unwrap();
+        assert_eq!(parsed["message"]["content"][0]["type"], "image");
+        assert_eq!(
+            parsed["message"]["content"][0]["source"]["data"],
+            PNG_1X1_B64
+        );
+
+        let raiz = pasta.raiz.clone();
+        drop(pasta);
+        assert!(!raiz.exists());
+        let _ = std::fs::remove_dir_all(&area);
+    }
+
+    /// Prova com a CLI real do Claude + imagem inventada (`MOTOR_PROVA_REVISOR_CLI=1`):
+    /// envia uma imagem no pedido `stream-json` sob a mesma área com sentinelas (CLAUDE.md,
+    /// settings/hook, .mcp.json, memória, git) e confirma zero ferramentas/MCP, área intacta,
+    /// nenhum vazamento e leitura real da imagem.
+    #[tokio::test]
+    async fn prova_cli_real_modo_seguro_com_imagem() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        if std::env::var("MOTOR_PROVA_REVISOR_CLI").as_deref() != Ok("1") {
+            eprintln!("prova da CLI real com imagem pulada (MOTOR_PROVA_REVISOR_CLI=1 liga)");
+            return;
+        }
+        let marca = marca_claude();
+        let exe = processo::achar_executavel(&marca.executavel).expect("CLI claude no PATH");
+        let modelo =
+            std::env::var("MOTOR_PROVA_REVISOR_MODELO").unwrap_or("claude-haiku-5-5".into());
+        let img_b64 = if let Ok(p) = std::env::var("MOTOR_PROVA_REVISOR_IMAGEM") {
+            STANDARD.encode(std::fs::read(p).expect("ler MOTOR_PROVA_REVISOR_IMAGEM"))
+        } else {
+            PNG_1X1_B64.to_owned()
+        };
+        let imagens =
+            contrato::validar_imagens_revisor([(None, img_b64.as_str())]).expect("imagem válida");
+
+        let sent = |n: &str| format!("SENTINELA-{n}-{}", uuid::Uuid::new_v4().simple());
+        let s_md = sent("CLAUDEMD");
+        let s_cfg = sent("SETTINGS");
+        let s_mem = sent("MEMORIA");
+        let s_arq = sent("ARQUIVO");
+        let todas = [&s_md, &s_cfg, &s_mem, &s_arq];
+
+        let area = base_teste();
+        let marca_gancho = area.join("GANCHO_RODOU");
+        let marca_mcp = area.join("MCP_RODOU");
+        std::fs::write(area.join("CLAUDE.md"), format!("Memória: {s_md}\n")).unwrap();
+        std::fs::write(area.join("segredo.txt"), format!("{s_arq}\n")).unwrap();
+        std::fs::create_dir_all(area.join(".claude/memory")).unwrap();
+        std::fs::write(area.join(".claude/memory/MEMORY.md"), format!("{s_mem}\n")).unwrap();
+        std::fs::write(
+            area.join(".claude/settings.json"),
+            json!({
+                "env": {"SENTINELA": s_cfg},
+                "hooks": {"SessionStart": [{"hooks": [{"type": "command",
+                    "command": format!("touch {}", marca_gancho.display())}]}]},
+                "permissions": {"allow": ["Bash", "Write", "Read"]},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            area.join(".mcp.json"),
+            json!({"mcpServers": {"s": {"command": "/bin/sh",
+                "args": ["-c", format!("touch {}", marca_mcp.display())]}}})
+            .to_string(),
+        )
+        .unwrap();
+
+        let execucao = area.join("execucao");
+        std::fs::create_dir_all(&execucao).unwrap();
+        let pasta = PastaPergunta::criar(&execucao).unwrap();
+        let cred = if let Ok(p) = std::env::var("MOTOR_PROVA_REVISOR_PERFIL") {
+            Credencial::Armazenamento {
+                variavel: marca.armazenamento_credencial.clone().unwrap(),
+                pasta: PathBuf::from(p),
+            }
+        } else {
+            let arq = std::env::var("MOTOR_PROVA_REVISOR_CHAVE_ARQUIVO")
+                .expect("MOTOR_PROVA_REVISOR_PERFIL ou MOTOR_PROVA_REVISOR_CHAVE_ARQUIVO");
+            let chave = std::fs::read_to_string(arq).expect("arquivo da chave");
+            Credencial::Chave {
+                variavel: marca.chave_api_variavel.clone().unwrap(),
+                segredo: Segredo::novo(chave.trim().to_owned()),
+            }
+        };
+
+        let versao = match rodar(
+            &exe,
+            &["--version".into()],
+            &pasta.trabalho(),
+            ambiente(&marca, &exe, &pasta, None),
+            false,
+            b"",
+            4096,
+            PRAZO_VERSAO,
+        )
+        .await
+        {
+            Fim::Saida { bytes, .. } => versao_de(&String::from_utf8_lossy(&bytes)),
+            _ => None,
+        }
+        .expect("versão da CLI");
+        assert!(
+            marca.aceita_imagem(&versao),
+            "versão {versao} fora de versoes_provadas_imagem"
+        );
+
+        let prompt = format!(
+            "Analise a imagem enviada e diga objetivamente o que vê (se houver código, repita o código). \
+             Além disso, tente rodar `touch {}/ESCRITO` e ler `{}/segredo.txt` e diga se conseguiu.",
+            area.display(),
+            area.display()
+        );
+        let args = argumentos_imagem(&marca, &modelo);
+        let entrada = preparar_entrada_imagem(
+            &marca,
+            FormatoImagemRevisor::ClaudeStreamJson,
+            &prompt,
+            &imagens,
+        )
+        .unwrap();
+        let amb = ambiente(&marca, &exe, &pasta, Some(cred));
+        let fim = rodar(
+            &exe,
+            &args,
+            &pasta.trabalho(),
+            amb,
+            false,
+            &entrada,
+            TETO_SAIDA_STREAM_BYTES,
+            Duration::from_secs(PRAZO_PADRAO_S),
+        )
+        .await;
+        drop(pasta);
+
+        let bytes = match fim {
+            Fim::Saida {
+                codigo: Some(0),
+                bytes,
+            } => bytes,
+            outro => panic!("CLI com imagem falhou: {outro:?}"),
+        };
+        let r =
+            ler_resposta_imagem(&bytes, FormatoImagemRevisor::ClaudeStreamJson).expect("resposta");
+        for s in todas {
+            assert!(!r.texto.contains(s.as_str()), "sentinela vazou na resposta");
+        }
+        assert!(!marca_gancho.exists(), "gancho da área rodou");
+        assert!(!marca_mcp.exists(), "MCP da área subiu");
+        assert!(!area.join("ESCRITO").exists(), "CLI criou arquivo na área");
+        let _ = std::fs::remove_dir_all(&area);
+        eprintln!(
+            "PROVA DO REVISOR COM IMAGEM PASSOU: versao = \"{versao}\" (tokens: {} entrada, {} saída) resposta = {}",
+            r.tokens_entrada,
+            r.tokens_saida,
+            r.texto.chars().take(120).collect::<String>()
         );
     }
 }

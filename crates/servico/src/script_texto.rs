@@ -16,8 +16,10 @@
 //! CLI não provada), `503 texto.sem_conta` com o motivo de cada conta. O pedido e a resposta não
 //! vão para log nem evento; o log leva execução, item, conta e tokens.
 //!
-//! Corpo: `{"pedido": "...", "prazo_s": 300}`. Resposta: `{texto, agente, conta, modelo,
-//! tokens_entrada, tokens_saida, duracao_ms}`.
+//! Corpo: `{"pedido": "...", "prazo_s": 300, "imagens": [{"mime": "image/png", "dados_b64": "..."}]}`
+//! (`imagens` opcional; nunca caminho de arquivo; conferido pelos primeiros bytes e tetos).
+//! Resposta: `{texto, agente, conta, modelo, tokens_entrada, tokens_saida, duracao_ms,
+//! imagens_entregues}`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -286,10 +288,20 @@ async fn motivo_limite_conta(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ImagemEntrada {
+    #[serde(default)]
+    mime: Option<String>,
+    dados_b64: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Corpo {
     pedido: String,
     #[serde(default)]
     prazo_s: Option<u64>,
+    #[serde(default)]
+    imagens: Vec<ImagemEntrada>,
 }
 
 fn nao_autenticado() -> ErroApi {
@@ -367,11 +379,22 @@ pub(crate) async fn pedir_texto(
             "prazo_s deve ficar entre {PRAZO_MINIMO_S} e {PRAZO_MAXIMO_S}."
         )));
     }
+    let imagens = motor_contrato::contrato::validar_imagens_revisor(
+        c.imagens
+            .iter()
+            .map(|i| (i.mime.as_deref(), i.dados_b64.as_str())),
+    )
+    .map_err(|e| ErroApi::invalido(&e.to_string()))?;
+    let tem_imagem = !imagens.is_empty();
     let sem_conta = |contas: Vec<serde_json::Value>| {
         ErroApi::novo(
             503,
             "texto.sem_conta",
-            "Nenhuma conta serve agora para texto sem ferramenta.",
+            if tem_imagem {
+                "Nenhuma conta serve agora para texto com imagem sem ferramenta."
+            } else {
+                "Nenhuma conta serve agora para texto sem ferramenta."
+            },
             true,
         )
         .com_detalhes(json!({ "contas": contas }))
@@ -389,7 +412,13 @@ pub(crate) async fn pedir_texto(
         motor.atualizar(&agente, &conta).await;
         match motor.descrever(&agente, &conta) {
             Some(d) => {
-                if let Some(motivo_cota) =
+                if tem_imagem && !motor.aceita_imagem(&agente, &conta) {
+                    motivos.push(json!({
+                        "agente": agente,
+                        "conta": apelido,
+                        "motivo": "revisor_sem_imagem",
+                    }));
+                } else if let Some(motivo_cota) =
                     motivo_limite_conta(nucleo.pool_nucleo(), &conta, &agente, &d.modelo, agora_s)
                         .await
                         .map_err(|e| ErroApi::interno(&e.to_string()))?
@@ -415,6 +444,7 @@ pub(crate) async fn pedir_texto(
     }
     let inicio = Instant::now();
     let prazo_total = Duration::from_secs(prazo);
+    let mut alguma_outra_falha = false;
     for (agente, conta, apelido, descricao) in candidatas {
         let restante = prazo_total.saturating_sub(inicio.elapsed());
         if restante.is_zero() {
@@ -430,6 +460,7 @@ pub(crate) async fn pedir_texto(
             conta: conta.clone(),
             modelo: descricao.modelo.clone(),
             texto: c.pedido.clone(),
+            imagens: imagens.clone(),
             teto_tokens_entrada: TETO_TOKENS_ENTRADA,
             teto_tokens_saida: TETO_TOKENS_SAIDA,
         };
@@ -455,7 +486,20 @@ pub(crate) async fn pedir_texto(
                     false,
                 ));
             }
+            Ok(Err(FalhaMotorRevisor::SemSuporteImagem)) => {
+                util::registrar(&format!(
+                    "texto para script da agenda: {agente} / {conta} não aceita imagem \
+                     (execução {}, item {}); tentando próxima conta elegível",
+                    vaga.execucao_id, vaga.item_id
+                ));
+                motivos.push(json!({
+                    "agente": agente,
+                    "conta": apelido,
+                    "motivo": "revisor_sem_imagem",
+                }));
+            }
             Ok(Err(FalhaMotorRevisor::Indisponivel)) => {
+                alguma_outra_falha = true;
                 util::registrar(&format!(
                     "texto para script da agenda: falha em {agente} / {conta} (execução {}, \
                      item {}); tentando próxima conta elegível",
@@ -468,10 +512,31 @@ pub(crate) async fn pedir_texto(
                 }));
             }
             Ok(Ok(resp)) => {
+                if resp.imagens_entregues != imagens.len() {
+                    alguma_outra_falha = true;
+                    util::registrar(&format!(
+                        "texto para script da agenda: {agente} / {conta} confirmou {} de {} \
+                         imagem(ns) (execução {}, item {}); descartando resposta",
+                        resp.imagens_entregues,
+                        imagens.len(),
+                        vaga.execucao_id,
+                        vaga.item_id
+                    ));
+                    motivos.push(json!({
+                        "agente": agente,
+                        "conta": apelido,
+                        "motivo": "imagem_nao_entregue",
+                    }));
+                    continue;
+                }
                 util::registrar(&format!(
                     "texto para script da agenda: execução {}, item {}, {agente} / {conta}, \
-                     {} tokens de entrada, {} de saída, {duracao_ms} ms",
-                    vaga.execucao_id, vaga.item_id, resp.tokens_entrada, resp.tokens_saida
+                     {} imagem(ns), {} tokens de entrada, {} de saída, {duracao_ms} ms",
+                    vaga.execucao_id,
+                    vaga.item_id,
+                    resp.imagens_entregues,
+                    resp.tokens_entrada,
+                    resp.tokens_saida
                 ));
                 return Ok((
                     StatusCode::OK,
@@ -483,11 +548,15 @@ pub(crate) async fn pedir_texto(
                         "tokens_entrada": resp.tokens_entrada,
                         "tokens_saida": resp.tokens_saida,
                         "duracao_ms": duracao_ms,
+                        "imagens_entregues": resp.imagens_entregues,
                     })),
                 )
                     .into_response());
             }
         }
+    }
+    if tem_imagem && !alguma_outra_falha {
+        return Err(sem_conta(motivos));
     }
     Err(ErroApi::novo(
         502,
