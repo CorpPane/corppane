@@ -3457,6 +3457,7 @@ pub(crate) async fn comando_fila(
     // Follow-up (MÉDIO / C10-07.9): `fila.soltar` retoma a fila no nó; bloqueia com 409
     // se o perfil estiver em `erro (identidade_divergente | isolamento_reprovado)` ou o provedor
     // estiver desligado no nó (`fila.editar` e `fila.tirar` seguem permitidos para limpeza).
+    let mut fez_failover = false;
     if matches!(acao.as_str(), "soltar" | "promover") {
         crate::agentes_contas::verificar_sessao_bloqueada_por_conta(
             &srv,
@@ -3469,16 +3470,19 @@ pub(crate) async fn comando_fila(
             && crate::agentes_limites::tentar_failover_antes_de_soltar_fila(&srv, &s, &a.pessoa)
                 .await
         {
+            // P-2: a troca de conta solta só o que se desfaz sozinho (`fila.soltar`
+            // automático). Quem pediu este `soltar` foi alguém: o comando de sempre segue
+            // abaixo, solta também a fila parada de propósito e fecha as dúvidas guardadas.
+            fez_failover = true;
             if a.humano() {
                 let _ = crate::agentes_limites::cancelar_esperas_da_sessao(&srv, &s).await;
             }
-            return Ok(resposta_ok(&json!({
-                "ok": true,
-                "resultado": { "retomou": true, "failover": true }
-            })));
-        }
-        let _ = crate::agentes_limites::assegurar_conta_saudavel_antes_de_enviar(&srv, &s, &a.pessoa)
+        } else {
+            let _ = crate::agentes_limites::assegurar_conta_saudavel_antes_de_enviar(
+                &srv, &s, &a.pessoa,
+            )
             .await;
+        }
     }
     let mut dados = json!({"sessao": s});
     for k in campos {
@@ -3517,12 +3521,22 @@ pub(crate) async fn comando_fila(
         retomada_de_erro,
         executar(&srv, &a, nome, &c, &no, nome, dados).await,
     ) {
-        Ok(v) => {
+        Ok(mut v) => {
             if matches!(acao.as_str(), "soltar" | "promover") {
                 duvidas_guardadas_seguem(&srv, &s, &acao, &v).await;
             }
+            if fez_failover {
+                v["resultado"]["retomou"] = json!(true);
+                v["resultado"]["failover"] = json!(true);
+            }
             Ok(resposta_ok(&v))
         }
+        // A troca de conta já retomou a conversa, e o `fila.soltar` de quem pediu não entrou
+        // (a troca para outro agente fecha esta sessão e abre outra): vale a retomada.
+        Err(_) if fez_failover => Ok(resposta_ok(&json!({
+            "ok": true,
+            "resultado": { "retomou": true, "failover": true }
+        }))),
         Err(r) => Ok(*r),
     }
 }

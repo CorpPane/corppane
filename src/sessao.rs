@@ -113,6 +113,9 @@ pub enum Msg {
         r: oneshot::Sender<Resultado>,
     },
     FilaSoltar {
+        /// P-2: `true` quando quem solta é o serviço por conta própria (troca de
+        /// conta, fim da espera do limite), e não a pessoa pela tela.
+        automatico: bool,
         r: oneshot::Sender<Resultado>,
     },
     FilaPromover {
@@ -5513,15 +5516,26 @@ impl Sessao {
                 let res = self.fila_tirar(&dados, chave);
                 let _ = r.send(res);
             }
-            Msg::FilaSoltar { r } => {
+            Msg::FilaSoltar { automatico, r } => {
                 let d_antes = self.d.clone();
                 let aviso_retido_antes = self.aviso_retido;
                 let aviso_vaga_antes = self.aviso_vaga;
                 let estava_erro_ou_interrompida = self.d.estado == "erro" || self.d.interrompida;
-                self.d.soltar_fila();
-                self.d.motivo_espera = None;
-                self.aviso_retido = false;
-                self.aviso_vaga = false;
+                // P-2: o `fila.soltar` que o serviço manda por conta própria
+                // (`automatico: true`: troca de conta, fim da espera do limite) só
+                // desfaz o que se desfaz sozinho, a parada por queda. A parada de
+                // propósito (pessoa, freio contra laço, anfitrião vivo não adotado,
+                // sessão gravada antes do motivo) fica até alguém soltar de fato:
+                // a sessão só sai de `parada_no_limite`, porque o limite passou, e
+                // nenhum agente é acordado.
+                let mantem_parada =
+                    automatico && self.d.fila_parada && !self.d.fila_parada_por_queda();
+                if !mantem_parada {
+                    self.d.soltar_fila();
+                    self.d.motivo_espera = None;
+                    self.aviso_retido = false;
+                    self.aviso_vaga = false;
+                }
                 let mut evs = Vec::new();
                 // EP12-07 / C12-13.4 (3): `fila.soltar` retira `parada_no_limite` -> `livre` (ou `dormindo` se sem agente vivo).
                 if self.d.estado == "parada_no_limite" {
@@ -5537,7 +5551,7 @@ impl Sessao {
                         None,
                         json!({"estado": destino, "motivo": "retomada_apos_limite"}),
                     ));
-                } else if estava_erro_ou_interrompida && self.d.fila.is_empty() {
+                } else if !mantem_parada && estava_erro_ou_interrompida && self.d.fila.is_empty() {
                     // BF-13/BF-27: fila.soltar em sessão erro/interrompida com fila vazia
                     // limpa `interrompida` e acorda o agente (ou entra em `dormindo` por vaga).
                     self.d.interrompida = false;
@@ -5549,7 +5563,8 @@ impl Sessao {
                 evs.push(self.ev_fila());
                 let res = match self.gravar_ou_desfazer(evs, |_| Ok(())) {
                     Ok(()) => {
-                        if estava_erro_ou_interrompida
+                        if !mantem_parada
+                            && estava_erro_ou_interrompida
                             && self.d.fila.is_empty()
                             && self.ag.is_none()
                         {
@@ -5571,7 +5586,15 @@ impl Sessao {
                                 let _ = self.gravar(evs_vaga);
                             }
                         }
-                        Ok(json!({"situacao": "andando", "itens": n}))
+                        if mantem_parada {
+                            let mut v = json!({"situacao": "parada", "itens": n});
+                            if let Some(motivo) = self.d.fila_parada_por.as_deref() {
+                                v["parada_por"] = json!(motivo);
+                            }
+                            Ok(v)
+                        } else {
+                            Ok(json!({"situacao": "andando", "itens": n}))
+                        }
                     }
                     Err(e) => {
                         self.d = d_antes;
@@ -11441,7 +11464,11 @@ mod testes {
         s.d.interrompida = true;
         s.d.fila_parada = true;
         let (stx, srx) = oneshot::channel();
-        let _ = s.tratar_msg(Msg::FilaSoltar { r: stx }).await;
+        let soltar = Msg::FilaSoltar {
+            automatico: false,
+            r: stx,
+        };
+        let _ = s.tratar_msg(soltar).await;
         let r_soltar = srx.await.unwrap().unwrap();
         assert_eq!(r_soltar["situacao"], "andando");
         assert!(!s.d.fila_parada);
@@ -12034,6 +12061,86 @@ mod testes {
         assert_eq!(r["situacao"], "na_fila", "{r}");
         assert!(s.d.fila_parada_por_queda(), "o limite da conta foi furado");
         assert_eq!(s.d.estado, "parada_no_limite");
+        drop(s);
+        drop(m);
+        let _ = std::fs::remove_dir_all(raiz);
+    }
+
+    async fn soltar_de_teste(s: &mut Sessao, automatico: bool) -> Value {
+        let (tx, rx) = oneshot::channel();
+        let _ = s.tratar_msg(Msg::FilaSoltar { automatico, r: tx }).await;
+        rx.await.unwrap().unwrap()
+    }
+
+    /// P-2: o `fila.soltar` que o serviço manda por conta própria (troca de
+    /// conta, fim da espera do limite) tira a sessão do limite, mas não desfaz
+    /// a parada de propósito nem acorda agente. O da pessoa solta tudo, e a
+    /// parada por queda sai com qualquer um dos dois.
+    #[tokio::test]
+    async fn p2_fila_soltar_automatico_nao_desfaz_parada_de_proposito() {
+        let (raiz, m) = motor_de_teste("p2-soltar-auto");
+        let mut s = sessao_de_teste(m.clone());
+        for motivo in [
+            Some(parada::PESSOA),
+            Some(parada::LACO),
+            Some(parada::ANFITRIAO_VIVO),
+            None,
+        ] {
+            s.d.soltar_fila();
+            match motivo {
+                Some(mo) => s.d.parar_fila(mo),
+                None => s.d.fila_parada = true,
+            }
+            s.d.estado = "parada_no_limite".into();
+            let r = soltar_de_teste(&mut s, true).await;
+            assert_eq!(r["situacao"], "parada", "{motivo:?}: {r}");
+            assert_eq!(r["itens"], 0, "{motivo:?}: {r}");
+            match motivo {
+                Some(mo) => assert_eq!(r["parada_por"], mo, "{r}"),
+                None => assert!(r.get("parada_por").is_none(), "{r}"),
+            }
+            assert!(s.d.fila_parada, "{motivo:?}: o soltar automático desfez a parada");
+            assert_eq!(s.d.fila_parada_por.as_deref(), motivo);
+            // O limite passou: a sessão sai dele, e a fila segue parada.
+            assert_eq!(s.d.estado, "dormindo", "{motivo:?}");
+
+            // A pessoa solta pela tela: aí a parada sai.
+            let r = soltar_de_teste(&mut s, false).await;
+            assert_eq!(r["situacao"], "andando", "{motivo:?}: {r}");
+            assert!(!s.d.fila_parada, "{motivo:?}");
+            assert_eq!(s.d.fila_parada_por, None);
+        }
+
+        // Sessão interrompida, parada pela pessoa, fila vazia: o soltar
+        // automático não limpa `interrompida` nem tira a sessão de `erro`.
+        s.d.parar_fila(parada::PESSOA);
+        s.d.estado = "erro".into();
+        s.d.interrompida = true;
+        let r = soltar_de_teste(&mut s, true).await;
+        assert_eq!(r["situacao"], "parada", "{r}");
+        assert_eq!(r["parada_por"], "pessoa", "{r}");
+        assert!(s.d.interrompida, "o soltar automático retomou a sessão parada");
+        assert_eq!(s.d.estado, "erro");
+        assert_eq!(s.d.fila_parada_por.as_deref(), Some(parada::PESSOA));
+
+        // A parada por queda sai com o soltar automático, como sempre saiu.
+        s.d.interrompida = false;
+        s.d.soltar_fila();
+        s.d.parar_fila(parada::QUEDA);
+        s.d.estado = "parada_no_limite".into();
+        let r = soltar_de_teste(&mut s, true).await;
+        assert_eq!(r["situacao"], "andando", "{r}");
+        assert!(r.get("parada_por").is_none(), "{r}");
+        assert!(!s.d.fila_parada);
+        assert_eq!(s.d.fila_parada_por, None);
+        assert_eq!(s.d.estado, "dormindo");
+
+        // Fila que não estava parada: o automático responde como o da pessoa.
+        s.d.estado = "parada_no_limite".into();
+        let r = soltar_de_teste(&mut s, true).await;
+        assert_eq!(r["situacao"], "andando", "{r}");
+        assert!(!s.d.fila_parada);
+        assert_eq!(s.d.estado, "dormindo");
         drop(s);
         drop(m);
         let _ = std::fs::remove_dir_all(raiz);

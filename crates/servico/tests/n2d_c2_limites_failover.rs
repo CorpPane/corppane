@@ -6804,3 +6804,262 @@ async fn falta_login_pre_envio_retentar_recuperacao_paradas_e_cross_sem_reserva(
         "esperava sessao.abrir no antigravity: {cmds_cross:?}"
     );
 }
+
+// =========================================================================
+// P-2 com o failover de 27/12/2026: o `fila.soltar` que o serviço manda por conta própria vai
+// marcado (`automatico`); a fila que o motor manteve parada de propósito não recebe
+// "continue"; e o Soltar que alguém pede, depois da troca de conta, chega ao nó como o
+// comando de sempre e fecha as dúvidas guardadas.
+// =========================================================================
+
+#[tokio::test]
+async fn p2_soltura_automatica_respeita_parada_de_proposito_e_soltar_pedido_segue() {
+    let amb = Ambiente::novo().await;
+    let pool = amb.srv.banco.pool_nucleo();
+    let agora = util::agora_unix();
+    let no = "no-p2-fo";
+
+    // O nó responde como o motor: a soltura automática encontra a fila parada pela pessoa e a
+    // mantém; a que alguém pediu solta.
+    let log_no = amb
+        .registrar_no(no, "ana@exemplo.com", &[], move |nome, dados| match nome {
+            "sessao.trocar_perfil" => json!({
+                "ok": true,
+                "resultado": {
+                    "perfil_novo": dados["perfil"],
+                    "reiniciou_processo": false,
+                    "sessao_acp_renovada": true
+                }
+            }),
+            "fila.soltar" if dados["automatico"] == true => json!({
+                "ok": true,
+                "resultado": { "situacao": "parada", "parada_por": "pessoa", "itens": 0 }
+            }),
+            "fila.soltar" => json!({
+                "ok": true,
+                "resultado": { "situacao": "andando", "itens": 0 }
+            }),
+            _ => json!({ "ok": true, "resultado": { "ok": true } }),
+        })
+        .await;
+
+    // Duas contas Claude: A na fila explícita e sem login, B livre.
+    amb.inserir_conta_pronta(
+        "ct_p2_cl_a",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "claude",
+        "p2contaa",
+        "dono",
+        no,
+        "p-p2-cl-a",
+    )
+    .await;
+    amb.inserir_conta_pronta(
+        "ct_p2_cl_b",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "claude",
+        "p2contab",
+        "dono",
+        no,
+        "p-p2-cl-b",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO agentes_fila_config \
+         (pessoa, troca_automatica, retornar_a_primaria, esperar_no_limite, estrategia, \
+          aviso_troca_versao, aviso_troca_aceito_em, etag, atualizado_em) \
+         VALUES ('ana@exemplo.com', 1, 0, 0, 'renova_primeiro', 'v1', ?1, 'etag-p2-1234', ?1)",
+    )
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agentes_fila_itens (pessoa, conta_id, posicao, entra) \
+         VALUES ('ana@exemplo.com', 'ct_p2_cl_a', 1, 1)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE agentes_contas_perfis SET estado_local = 'sem_login', motivo_local = 'sem_login' \
+          WHERE conta_id = 'ct_p2_cl_a' AND no_id = ?1",
+    )
+    .bind(no)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE agentes_contas \
+            SET estado_tecnico = 'login_vencido', estado_conta = 'login_vencido' \
+          WHERE conta_id = 'ct_p2_cl_a'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // --- 1. Varredura numa sessão no limite que a pessoa parou: a conta troca, a soltura vai
+    //        marcada como automática e, com a fila mantida parada, ninguém manda "continue". ---
+    amb.srv
+        .banco
+        .gravar(
+            SESSOES,
+            "s-p2-presa",
+            &json!({
+                "sessao": "s-p2-presa",
+                "no": no,
+                "dono_sessao": "ana@exemplo.com",
+                "pasta": amb.pasta_trabalho,
+                "estado": "parada_no_limite",
+                "motivo": "falta_login",
+                "agente": "claude",
+                "modelo": "opus",
+                "perfil": "p-p2-cl-a",
+                "fila": { "parada": true, "parada_por": "pessoa", "itens": [] },
+            }),
+        )
+        .unwrap();
+    servico::agentes_contas::registrar_conta_da_conversa(
+        &amb.srv,
+        "s-p2-presa",
+        "ana@exemplo.com",
+        no,
+        "claude",
+        "ct_p2_cl_a",
+        "padrao",
+    )
+    .await
+    .unwrap();
+
+    log_no.lock().unwrap().clear();
+    let (rec_qtd, _, _) =
+        servico::agentes_limites::recuperar_sessoes_paradas_no_limite(&amb.srv).await;
+    assert!(rec_qtd >= 1, "a varredura deve trocar a conta da sessão presa");
+    let cid_presa: String = sqlx::query_scalar(
+        "SELECT conta_id FROM agentes_contas_conversas WHERE sessao_id = 's-p2-presa'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(cid_presa, "ct_p2_cl_b", "a troca de conta pode acontecer");
+    // Dá tempo ao que o serviço mandaria depois da soltura.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let cmds_1 = log_no.lock().unwrap().clone();
+    let soltar_1: Vec<&Value> = cmds_1
+        .iter()
+        .filter(|c| c["nome"] == "fila.soltar" && c["dados"]["sessao"] == "s-p2-presa")
+        .collect();
+    assert!(!soltar_1.is_empty(), "esperava fila.soltar depois da troca de conta: {cmds_1:?}");
+    assert!(
+        soltar_1.iter().all(|c| c["dados"]["automatico"] == true),
+        "a soltura que o serviço manda sozinho vai marcada como automática: {cmds_1:?}"
+    );
+    assert!(
+        !cmds_1
+            .iter()
+            .any(|c| c["nome"] == "sessao.enviar" && c["dados"]["sessao"] == "s-p2-presa"),
+        "fila mantida parada pela pessoa não recebe mensagem de continuar: {cmds_1:?}"
+    );
+
+    // --- 2. Soltar pedido por alguém numa sessão no limite, com a conta sem login e uma
+    //        resposta de dúvida guardada: depois da troca de conta, o `fila.soltar` de sempre
+    //        chega ao nó e a dúvida passa a entregue. ---
+    amb.srv
+        .banco
+        .gravar(
+            SESSOES,
+            "s-p2-clique",
+            &json!({
+                "sessao": "s-p2-clique",
+                "no": no,
+                "dono_sessao": "ana@exemplo.com",
+                "pasta": amb.pasta_trabalho,
+                "estado": "parada_no_limite",
+                "motivo": "falta_login",
+                "agente": "claude",
+                "modelo": "opus",
+                "perfil": "p-p2-cl-a",
+                "fila": { "parada": true, "parada_por": "pessoa", "itens": [] },
+            }),
+        )
+        .unwrap();
+    servico::agentes_contas::registrar_conta_da_conversa(
+        &amb.srv,
+        "s-p2-clique",
+        "ana@exemplo.com",
+        no,
+        "claude",
+        "ct_p2_cl_a",
+        "padrao",
+    )
+    .await
+    .unwrap();
+    let agora_ms = agora * 1000;
+    let conv: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, titulo, area_trabalho, estado, agente, sessao, cwd, \
+         orquestrada, situacao, espera, criado_em, atualizado_em) \
+         VALUES ('ana@exemplo.com', 'Conversa P-2', 'trabalho', 'ativa', 'claude', \
+         's-p2-clique', '/tmp', 1, 'esperando', 'dúvida', ?1, ?1) RETURNING id",
+    )
+    .bind(agora_ms)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let duv: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, estado, resposta, resposta_via, \
+         respondida_em, criado_em, mandando_em, resultado) \
+         VALUES ('ana@exemplo.com', ?1, 'Pode seguir?', 'guardada', 'Sim', 'tela', ?2, ?2, ?2, \
+         'guardada: fila parada · sessão s-p2-clique') RETURNING id",
+    )
+    .bind(conv)
+    .bind(agora_ms)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+
+    log_no.lock().unwrap().clear();
+    let r_solt = req(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-p2-clique/fila/soltar",
+        TOK_ANA,
+        None,
+    )
+    .await;
+    assert_eq!(r_solt.status, 200, "{}", r_solt.texto());
+    assert_eq!(r_solt.json()["resultado"]["failover"], true);
+    let cid_clique: String = sqlx::query_scalar(
+        "SELECT conta_id FROM agentes_contas_conversas WHERE sessao_id = 's-p2-clique'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(cid_clique, "ct_p2_cl_b");
+    let cmds_2 = log_no.lock().unwrap().clone();
+    let soltar_2: Vec<&Value> = cmds_2
+        .iter()
+        .filter(|c| c["nome"] == "fila.soltar" && c["dados"]["sessao"] == "s-p2-clique")
+        .collect();
+    assert!(
+        soltar_2
+            .first()
+            .is_some_and(|c| c["dados"]["automatico"] == true),
+        "a primeira soltura é a da troca de conta, automática: {cmds_2:?}"
+    );
+    assert_eq!(
+        soltar_2
+            .iter()
+            .filter(|c| c["dados"].get("automatico").is_none())
+            .count(),
+        1,
+        "o Soltar que alguém pediu chega ao nó uma vez, como o comando de sempre: {cmds_2:?}"
+    );
+    let estado_duv: String = sqlx::query_scalar("SELECT estado FROM duvidas WHERE id = ?1")
+        .bind(duv)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(estado_duv, "entregue", "a resposta guardada na fila segue quando a fila é solta");
+}

@@ -278,11 +278,13 @@ pub async fn registrar_e_avisar_troca(
     // Como a retomada da espera (`agentes_limites`): `fila.soltar` primeiro; se a fila da
     // sessão tinha mensagens e seguiu com elas, o aviso fica só no registro.
     let prazo = Duration::from_secs(srv.cfg.prazo_comando_s.min(10));
+    // P-2: soltura automática (`automatico`): a parada de propósito fica, e com ela o aviso
+    // não entra na fila da conversa que a pessoa parou.
     let soltar = crate::agentes_contas::encaminhar_no(
         srv,
         no_id,
         "fila.soltar",
-        json!({"sessao": sessao}),
+        json!({"sessao": sessao, "automatico": true}),
         prazo,
     )
     .await;
@@ -293,6 +295,9 @@ pub async fn registrar_e_avisar_troca(
         return None;
     }
     let r = &v["resultado"];
+    if crate::agentes_limites::fila_seguiu_parada(r) {
+        return None;
+    }
     let seguiu = r["retomou"].as_bool() == Some(true)
         || ["liberados", "soltos", "itens", "quantidade"]
             .iter()

@@ -20,7 +20,7 @@
     "fila.listar":          { "muda_estado": false, "dados": "#/$defs/cmd_sessao_ref",           "resultado": "#/$defs/res_fila" },
     "fila.editar":          { "muda_estado": true,  "dados": "#/$defs/cmd_fila_editar",          "resultado": "#/$defs/res_fila_item" },
     "fila.tirar":           { "muda_estado": true,  "dados": "#/$defs/cmd_fila_item",            "resultado": "#/$defs/res_fila_tirar" },
-    "fila.soltar":          { "muda_estado": true,  "dados": "#/$defs/cmd_sessao_ref",           "resultado": "#/$defs/res_fila_soltar" },
+    "fila.soltar":          { "muda_estado": true,  "dados": "#/$defs/cmd_fila_soltar",          "resultado": "#/$defs/res_fila_soltar" },
     "fila.promover":        { "muda_estado": true,  "dados": "#/$defs/cmd_fila_item",            "resultado": "#/$defs/res_sessao_enviar" },
     "permissao.responder":  { "muda_estado": true,  "dados": "#/$defs/cmd_permissao_responder",  "resultado": "#/$defs/res_permissao_responder" },
     "pergunta.responder":   { "muda_estado": true,  "dados": "#/$defs/cmd_pergunta_responder",   "resultado": "#/$defs/res_pergunta_responder" },
@@ -734,9 +734,20 @@
       "type": "object", "required": ["tirado"],
       "properties": { "tirado": { "$ref": "#/$defs/id" } }
     },
+    "cmd_fila_soltar": {
+      "type": "object", "required": ["sessao"],
+      "properties": {
+        "sessao": { "$ref": "#/$defs/id" },
+        "automatico": { "type": "boolean", "description": "P-2: true quando quem solta é o serviço por conta própria (troca de conta, fim da espera do limite). Só a parada por queda se desfaz; a parada de propósito fica e o resultado vem com situacao parada" }
+      }
+    },
     "res_fila_soltar": {
       "type": "object", "required": ["situacao", "itens"],
-      "properties": { "situacao": { "const": "andando" }, "itens": { "type": "integer", "minimum": 0 } }
+      "properties": {
+        "situacao": { "enum": ["andando", "parada"], "description": "parada só responde a automatico: true, quando a fila estava parada de propósito e assim ficou" },
+        "itens": { "type": "integer", "minimum": 0 },
+        "parada_por": { "type": "string", "description": "P-2: só com situacao parada; o motivo que manteve a fila parada, quando a sessão o tem" }
+      }
     },
     "cmd_permissao_responder": {
       "type": "object",

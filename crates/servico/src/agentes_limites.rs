@@ -3230,17 +3230,27 @@ async fn executar_troca_perfil_failover(
     true
 }
 
+/// P-2: resposta do motor ao `fila.soltar` com `automatico: true` quando a fila estava parada
+/// de propósito (a pessoa parou, freio contra laço, anfitrião vivo não adotado, ou sessão
+/// anterior ao motivo): `situacao: "parada"`. A sessão saiu do limite, mas a fila segue como
+/// a pessoa deixou, e quem chamou não manda mais nada à conversa.
+pub(crate) fn fila_seguiu_parada(resultado: &Value) -> bool {
+    resultado["situacao"].as_str() == Some("parada")
+}
+
 async fn retomar_turno_pos_failover(
     srv: &Arc<Srv>,
     no_id: &str,
     sessao_id: &str,
     texto_override: Option<&str>,
 ) {
+    // P-2: quem solta aqui é o serviço, por conta própria (`automatico`). O motor não
+    // desfaz a parada de propósito: só a pessoa solta o que ela parou.
     let r_soltar = encaminhar_no(
         srv,
         no_id,
         "fila.soltar",
-        json!({ "sessao": sessao_id }),
+        json!({ "sessao": sessao_id, "automatico": true }),
         Duration::from_secs(srv.cfg.prazo_comando_s.min(10)),
     )
     .await;
@@ -3251,6 +3261,9 @@ async fn retomar_turno_pos_failover(
         return;
     }
     let res = &v["resultado"];
+    if fila_seguiu_parada(res) {
+        return;
+    }
     let drenou_fila = res["retomou"].as_bool() == Some(true)
         || res["liberados"].as_u64().unwrap_or(0) > 0
         || res["soltos"].as_u64().unwrap_or(0) > 0
@@ -4622,11 +4635,12 @@ async fn despachar_retomada_sessao_travada(
     // `parada_no_limite` no motor (`src/sessao.rs:4226`, `4451`). Se `fila.soltar` falhar,
     // NÃO cair em `sessao.enviar { origem: "aplicativo" }` (que não limpa `parada_no_limite`):
     // devolver `false` para retry com backoff.
+    // P-2: soltura automática (`automatico`): a parada de propósito fica.
     let r_soltar = encaminhar_no(
         srv,
         no_id,
         "fila.soltar",
-        json!({ "sessao": sessao_id }),
+        json!({ "sessao": sessao_id, "automatico": true }),
         Duration::from_secs(srv.cfg.prazo_comando_s.min(10)),
     )
     .await;
@@ -4637,6 +4651,11 @@ async fn despachar_retomada_sessao_travada(
         return false;
     }
     let res = &v["resultado"];
+    // A espera do limite acabou e a sessão saiu dele; a fila segue parada porque alguém a
+    // parou de propósito. Não há o que tentar de novo, nem "continue" a mandar.
+    if fila_seguiu_parada(res) {
+        return true;
+    }
     let drenou_fila = res["retomou"].as_bool() == Some(true)
         || res["liberados"].as_u64().unwrap_or(0) > 0
         || res["soltos"].as_u64().unwrap_or(0) > 0
