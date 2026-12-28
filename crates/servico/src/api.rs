@@ -3122,6 +3122,36 @@ pub(crate) async fn enviar_na_sessao(
     d: &Value,
     c: &HeaderMap,
 ) -> Result<Value, Box<Response>> {
+    enviar_na_sessao_com(srv, a, s, d, c, Envio::Comum).await
+}
+
+/// De quem é o envio de [`enviar_na_sessao_com`]. Privado deste módulo: a rota de mensagens e
+/// todo outro chamador passam por [`enviar_na_sessao`], que só conhece `Comum`. É por aqui, e
+/// não por campo do pedido, que o servidor sabe que o envio é o lembrete da própria conversa.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Envio {
+    /// Vale o que a credencial pode dizer (S-8) e nada mais.
+    Comum,
+    /// Só de [`entregar_agendado`]: lembrete que o agente da conversa deixou para ela mesma, de
+    /// uma ocorrência só (avulso ou evento único).
+    LembreteProprio,
+}
+
+/// Campo opcional do `sessao.enviar` (contrato, seção 4.3): marca o lembrete que a própria
+/// conversa deixou. Só o servidor o põe, em [`enviar_na_sessao_com`], e só com
+/// [`Envio::LembreteProprio`]. Não está na lista de campos que o envio copia do pedido: o que
+/// vier com este nome pela rota fica para trás.
+const CAMPO_LEMBRETE_PROPRIO: &str = "lembrete_proprio";
+
+/// [`enviar_na_sessao`], com a marca de quem envia.
+async fn enviar_na_sessao_com(
+    srv: &Arc<Srv>,
+    a: &Ator,
+    s: &str,
+    d: &Value,
+    c: &HeaderMap,
+    envio: Envio,
+) -> Result<Value, Box<Response>> {
     let caixa = |e: ErroApi| Box::new(e.into_response());
     texto_no_limite(srv, d).map_err(caixa)?;
     // C10-21.6 / TC10-36 / H7: serializa `sessao.enviar` sob `trava_sessao` contra
@@ -3156,9 +3186,26 @@ pub(crate) async fn enviar_na_sessao(
         None
     };
     let modo_enviado = mudou_modo.then(|| dados["modo"].clone());
+    // Dúvida #102989: o lembrete que a própria conversa deixou entra no agente que tem
+    // `lembrete_proprio_suportado`, mesmo sem `rotinas_suportadas`. A origem segue `rotina` (a
+    // lista de origens é fechada, contrato seção 11); o que muda é o campo
+    // `lembrete_proprio: true`, que o nó confere de novo contra a tabela dele. A decisão é
+    // tomada aqui, com a sessão lida sob a trava, e só parte de `Envio::LembreteProprio`
+    // (agendado de pessoa já virou `pessoa` em `origem`, acima). Agente sem a marca não leva o
+    // campo: o envio sai igual a antes, e quem não roda rotina é recusado logo abaixo.
+    let lembrete_proprio = envio == Envio::LembreteProprio
+        && dados["origem"].as_str() == Some("rotina")
+        && sess["agente"].as_str().is_some_and(|ag| {
+            crate::agentes_catalogo::CatalogoAgentes::global().lembrete_proprio_suportado(ag)
+        });
+    if lembrete_proprio {
+        dados[CAMPO_LEMBRETE_PROPRIO] = json!(true);
+    }
     // C12-04.3 / TC12-20: provedor com `rotinas_suportadas = false` recusa `origem == "rotina"`
-    // também em `sessao.enviar` (além de `sessao.abrir`).
+    // também em `sessao.enviar` (além de `sessao.abrir`). Só o lembrete próprio decidido acima
+    // passa; o campo vindo no pedido não conta.
     if dados["origem"].as_str() == Some("rotina")
+        && !lembrete_proprio
         && let Some(ag) = sess["agente"].as_str()
         && !crate::agentes_catalogo::CatalogoAgentes::global().rotinas_suportadas(ag)
     {
@@ -3332,8 +3379,14 @@ impl crate::nucleo::passo::EnviadorConversa for EnviadorAgendadoSrv {
 ///   aqui: se a fila parou porque o agente caiu, este envio é a mensagem que o reabre.
 ///
 /// Quem fala é o dono do agendado: agendado da pessoa vai como pessoa (origem `pessoa`, S-8);
-/// lembrete deixado pelo agente vai como serviço com origem `rotina` (o texto já diz que não
-/// autoriza nada). A chave `agendado-<id>-<quando>` faz da ocorrência uma entrega só.
+/// o que o agente deixou vai como serviço com origem `rotina` (o texto já diz que não autoriza
+/// nada). A chave `agendado-<id>-<quando>` faz da ocorrência uma entrega só.
+///
+/// Dúvida #102989: o lembrete que a própria conversa deixou (do agente, uma ocorrência só:
+/// avulso ou evento único) vai marcado como [`Envio::LembreteProprio`], e no agente com
+/// `lembrete_proprio_suportado` segue ao nó com `lembrete_proprio: true`, ainda com a origem
+/// `rotina`. O que repete (`repetir > 0`) e a rotina por evento contínua (`evento_sempre`) não
+/// são lembrete: vão sem o campo, recusados (`422`) no provedor sem rotinas.
 async fn entregar_agendado(
     srv: &Arc<Srv>,
     p: &crate::nucleo::passo::PedidoEntregaConversa,
@@ -3383,7 +3436,14 @@ async fn entregar_agendado(
     {
         c.insert("idempotency-key", v);
     }
-    match enviar_na_sessao(srv, &a, &p.sessao, &corpo, &c).await {
+    // Único lugar em que nasce a marca do lembrete próprio: do agente (nunca como pessoa) e de
+    // uma ocorrência só. Série e rotina contínua vão como `Comum`: rotina sem campo nenhum.
+    let envio = if p.de_agente && !p.como_pessoa && p.ocorrencia_unica {
+        Envio::LembreteProprio
+    } else {
+        Envio::Comum
+    };
+    match enviar_na_sessao_com(srv, &a, &p.sessao, &corpo, &c, envio).await {
         Ok(v) if guardado_em_fila_parada(&v) => E::Guardada(aviso_do_guardado(&v)),
         Ok(_) => E::Aceita,
         Err(r) => match r.status().as_u16() {

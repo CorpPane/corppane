@@ -5749,6 +5749,26 @@ impl Sessao {
         blocos
     }
 
+    /// Dúvida #102989: o lembrete que a própria conversa deixou (`orq_agendar`, uma ocorrência
+    /// só) entra em agente sem `rotinas_suportadas`, desde que ele tenha
+    /// `lembrete_proprio_suportado`. Quem o marca é o servidor, na entrega do agendado, com
+    /// `lembrete_proprio: true` no `sessao.enviar` de origem `rotina`. Só o booleano `true`
+    /// vale: texto, número, `false` ou campo ausente são como se não viesse. Só é lido aqui,
+    /// para a origem `rotina`: com outra origem e no `sessao.abrir` o campo não tem efeito.
+    ///
+    /// Com o agente de pé vale a entrada dele. Dormindo ou em erro, ainda não se sabe qual
+    /// entrada vai valer na retomada, então todas as do agente têm de ter a marca; sem entrada
+    /// para conferir, não vale (falha fechado).
+    fn lembrete_proprio_vale(&self, dados: &Value) -> bool {
+        if dados.get("lembrete_proprio") != Some(&Value::Bool(true)) {
+            return false;
+        }
+        match self.ag.as_ref() {
+            Some(a) => a.entrada.suporta_lembrete_proprio(),
+            None => self.m.tabela.lembrete_proprio_em_todas(&self.d.agente),
+        }
+    }
+
     async fn enviar(&mut self, dados: Value, chave: Option<String>) -> Resultado {
         if self.d.estado == "fechada" {
             return Err(Erro::novo(
@@ -5766,7 +5786,8 @@ impl Sessao {
             .filter(|o| ORIGENS.contains(o))
             .ok_or_else(|| campo("/origem"))?;
         // C12-04.3 / TC12-20: provedor com `rotinas_suportadas = false` recusa
-        // `origem == "rotina"` também em `sessao.enviar`.
+        // `origem == "rotina"` também em `sessao.enviar`. A única passagem é o lembrete que a
+        // própria conversa deixou (`lembrete_proprio_vale`); rotina sem a marca segue recusada.
         if origem == "rotina" {
             let suporta = self
                 .ag
@@ -5781,7 +5802,7 @@ impl Sessao {
                         .map(|e| e.suporta_rotinas())
                 })
                 .unwrap_or(true);
-            if !suporta {
+            if !suporta && !self.lembrete_proprio_vale(&dados) {
                 let mut e = erro_ag(
                     contrato::AGENTE_RECURSO_NAO_SUPORTADO,
                     "Este agente não aceita pedidos de rotina.",

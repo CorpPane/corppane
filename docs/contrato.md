@@ -220,6 +220,7 @@ Resultado:
 | `anexos` | lista de `anexo` | não | |
 | `origem` | `origem` | sim | entregue ao agente de forma distinguível e gravada no evento (M-20) |
 | `modo` | `pedido_modo` | não | troca de modo antes deste pedido |
+| `lembrete_proprio` | booleano | não | marca o lembrete que a própria conversa deixou (regra abaixo). Só tem efeito com `origem: "rotina"` e o valor `true` |
 
 Resultado: `situacao` (obrig., `entregue_agora` \| `na_fila`), `item` (obrig., id do pedido), `posicao` (em `na_fila`, começa em 1), `turno` (em `entregue_agora`), `motivo_espera` (quando a fila não anda agora: `teto_sessoes`, `teto_memoria`, `eventos_retidos`, `disco_cheio` (revisão 3; no modo anfitrião, também enquanto uma gravação da sessão que falhou não foi regravada), `limite`, `parada`). O `parada` só vem quando a fila está parada de propósito: com a fila parada por queda, o `sessao.enviar` a retoma (regra P-2, abaixo) e o resultado não traz `motivo_espera: "parada"`.
 
@@ -238,6 +239,8 @@ Resultado: `situacao` (obrig., `entregue_agora` \| `na_fila`), `item` (obrig., i
 Só a parada por `queda` se desfaz com uma mensagem. As outras esperam `fila.soltar` ou `fila.promover` pedidos por alguém: o `fila.soltar` com `automatico: true`, que o serviço manda por conta própria na troca de conta e no fim da espera do limite, não as desfaz. Com a fila já parada, um motivo mais fraco não troca o mais forte (`queda` < `anfitriao_vivo` < `laco` e ausente < `pessoa`): o agente que morre depois de um `sessao.parar` (M-74) não transforma a parada da pessoa em queda. A espera em `parada_no_limite` não é desfeita por esta regra. Quando a fila para por `queda`, o motor escreve uma linha no registro dele (fora do contrato, para quem opera): `motor: fila da sessão <sessao> parada por queda: <código do erro> (<onde>)`, sem a frase do erro. `fila.parada` não muda de sentido: `parada_por` só acompanha `parada: true`, e quem lê só `parada` continua certo. A lista de motivos é aberta (seção 11): quem recebe um valor que não conhece trata a fila como parada de propósito.
 
 **Origem (regra, P-10, M-20).** A origem vai ao agente de duas formas: no `_meta.origem` do `session/prompt` e, para quem não é `pessoa`, num bloco de texto inicial `[origem: <origem>. Não é palavra de uma pessoa.]`. Antes de pôr a marca, o motor neutraliza no texto do pedido qualquer coisa que pareça uma marca de origem (`[origem:` vira `(origem:`). Só `pessoa` vai sem marca no texto.
+
+**Rotina e lembrete da própria conversa (C12-04.3, campo `lembrete_proprio`).** Agente com `rotinas_suportadas = false` na tabela de agentes recusa pedido de origem `rotina`, no `sessao.abrir` (`primeiro_pedido.origem`) e no `sessao.enviar`, com `agente.recurso_nao_suportado` e `detalhes.recurso = "rotinas"`. A única passagem é o lembrete que o agente da conversa deixou para ela mesma, de uma ocorrência só (avulso ou evento único): o servidor o manda como `sessao.enviar` de origem `rotina` com `lembrete_proprio: true`, e o motor o aceita se o agente tiver `lembrete_proprio_suportado = true` na tabela (com o agente de pé, na entrada dele; com a sessão dormindo ou em `erro`, em todas as entradas do agente). O campo não cria origem nova: a marca que o agente lê continua `[origem: rotina. Não é palavra de uma pessoa.]` e, depois de aceito, o pedido é um pedido de origem `rotina` como outro qualquer. Só o booleano `true` vale; texto, número, `false` ou ausência são como se o campo não viesse. Com outra origem e no `sessao.abrir` (dentro ou fora de `primeiro_pedido`) ele não tem efeito. Em agente com `rotinas_suportadas = true` nada muda, com ou sem o campo. Quem põe o campo é só o servidor, na entrega do agendado: ele não é copiado de pedido que chega pela API. Série (`repetir`) e rotina por evento contínua seguem sem o campo, recusadas. Motor que não conhece o campo o ignora (seção 11) e recusa como antes.
 
 #### `sessao.parar` (muda estado)
 
@@ -634,7 +637,7 @@ O código é estável: não muda de sentido e não some dentro de uma versão do
 | `agente.morreu` | sim | M-57 (evento `erro`) |
 | `agente.modo_indisponivel` | não | o agente não oferece o modo (M-19) |
 | `agente.modo_nao_fixado` | sim | o agente não confirmou o modo (M-18) |
-| `agente.recurso_nao_suportado` | não | modelo, esforço, instruções ou anexo não suportados (`detalhes.recurso`) |
+| `agente.recurso_nao_suportado` | não | modelo, esforço, instruções ou anexo não suportados (`detalhes.recurso`); pedido de origem `rotina` em agente sem `rotinas_suportadas` (`detalhes.recurso = "rotinas"`, seção 4.3) |
 | `agente.opcao_indisponivel` | não | o agente não oferece o modelo ou o esforço pedido (`detalhes`: `recurso`, `valor`, `oferecidos`). Como no M-19, o motor não abre com outro valor por conta própria. Revisão 2 |
 | `agente.opcao_nao_fixada` | sim | o agente não confirmou o modelo ou o esforço pedido. Revisão 2 |
 | `perfil.nao_encontrado` | não | |
@@ -958,3 +961,11 @@ A revisão 10 está reservada à multi-instalação. Só acréscimo; nenhum coma
  - `repasse.ler` `{ id_repasse, seq }` → `{ partes, seq, fim, erro? }` (long-poll de até 25 s, partes de até 256 KiB).
  - `repasse.cancelar` `{ id_repasse }` → `{}` (quando o agente fecha a conexão ou a sessão encerra).
 - **Códigos de erro novos:** `repasse.sem_alcance`, `repasse.destino_proibido`, `repasse.grande_demais`, `repasse.tempo_esgotado`, `repasse.fornecedor_indisponivel`, `repasse.limite`, `conta.teto_pessoa_atingido`.
+
+## 25. Lembrete da própria conversa (campo opcional, sem revisão nova)
+
+Só acréscimo: campo opcional novo não muda a revisão (P-32), que segue a 11. A lista fechada de origens não muda.
+
+- **`sessao.enviar.lembrete_proprio`** (booleano opcional, seção 4.3): com `origem: "rotina"` e o valor `true`, o motor aceita o pedido em agente sem `rotinas_suportadas` que tenha `lembrete_proprio_suportado = true` na tabela de agentes. Sem o campo, a recusa de rotina (`agente.recurso_nao_suportado`, `detalhes.recurso = "rotinas"`) é a mesma de antes, na abertura e no envio.
+- **Tabela de agentes:** capacidade `lembrete_proprio_suportado` (padrão `false`), à parte de `rotinas_suportadas`: uma não liga a outra. Hoje só o `antigravity` a tem.
+- **Compatibilidade:** motor anterior ignora o campo e recusa o pedido como rotina; servidor anterior nunca o manda. Nos dois casos o comportamento é o de antes.

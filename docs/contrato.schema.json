@@ -588,7 +588,8 @@
         "texto": { "type": "string" },
         "anexos": { "type": "array", "items": { "$ref": "#/$defs/anexo" } },
         "origem": { "$ref": "#/$defs/origem" },
-        "modo": { "$ref": "#/$defs/pedido_modo" }
+        "modo": { "$ref": "#/$defs/pedido_modo" },
+        "lembrete_proprio": { "type": "boolean", "description": "Lembrete que a própria conversa deixou. Só tem efeito com origem rotina e o valor true: passa em agente sem rotinas_suportadas que tenha lembrete_proprio_suportado. Só o servidor o põe, na entrega do agendado" }
       }
     },
     "res_sessao_enviar": {

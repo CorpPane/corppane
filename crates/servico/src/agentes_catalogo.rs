@@ -98,6 +98,10 @@ pub struct CapacidadesAgente {
     pub transporte: String,
     #[serde(default = "rotinas_suportadas_padrao")]
     pub rotinas_suportadas: bool,
+    /// Dúvida #102989: o agente recebe o lembrete que a própria conversa deixou
+    /// (`orq_agendar`, uma ocorrência só), mesmo sem `rotinas_suportadas`. Padrão `false`.
+    #[serde(default)]
+    pub lembrete_proprio_suportado: bool,
     #[serde(default)]
     pub verificacao_exige_sonda_turno: bool,
     #[serde(default = "identidade_conhecida_padrao")]
@@ -119,6 +123,7 @@ impl Default for CapacidadesAgente {
         Self {
             transporte: transporte_padrao(),
             rotinas_suportadas: true,
+            lembrete_proprio_suportado: false,
             verificacao_exige_sonda_turno: false,
             identidade_conhecida: true,
         }
@@ -404,6 +409,16 @@ impl CatalogoAgentes {
             .is_some_and(|e| e.desligada.is_none() && e.capacidades.rotinas_suportadas)
     }
 
+    /// Dúvida #102989: o provedor recebe o lembrete que a própria conversa deixou (origem
+    /// `rotina` com `lembrete_proprio: true` no `sessao.enviar`), mesmo sem rotinas. Falha
+    /// fechado (`false`) para provedor ausente, desligado ou sem a marca. Não libera rotina:
+    /// [`Self::rotinas_suportadas`] segue valendo para tudo o que repete.
+    pub fn lembrete_proprio_suportado(&self, provedor: &str) -> bool {
+        self.entradas
+            .get(provedor)
+            .is_some_and(|e| e.desligada.is_none() && e.capacidades.lembrete_proprio_suportado)
+    }
+
     /// : provedores que rodam item de rotina (o roteador não escolhe os outros).
     pub fn provedores_com_rotinas(&self) -> Vec<String> {
         self.entradas
@@ -586,6 +601,36 @@ mod testes {
                 "{prov} aceita login_assinatura com prova de isolamento"
             );
         }
+    }
+
+    /// Dúvida #102989: a marca do lembrete da própria conversa vale só no `antigravity`, e não
+    /// liga rotina nele. Os outros provedores sem rotinas seguem sem ela; no `claude` o lembrete
+    /// continua saindo como rotina comum (sem o campo), então ele também não a tem.
+    #[test]
+    fn catalogo_libera_lembrete_proprio_so_no_antigravity_e_sem_ligar_rotina() {
+        let cat = CatalogoAgentes::global();
+        assert!(cat.lembrete_proprio_suportado("antigravity"));
+        assert!(
+            !cat.rotinas_suportadas("antigravity"),
+            "C12-04.3: rotina agendada segue fora do antigravity"
+        );
+        for prov in cat.todos_provedores().iter().copied() {
+            if prov != "antigravity" {
+                assert!(
+                    !cat.lembrete_proprio_suportado(prov),
+                    "{prov} não tem a marca do lembrete próprio"
+                );
+            }
+        }
+        for prov in ["claude", "opencode", "codex", "gemini", "grok", "deepseek"] {
+            assert!(cat.entrada(prov).is_some(), "{prov} na tabela");
+            assert!(!cat.lembrete_proprio_suportado(prov), "{prov}");
+        }
+        assert!(cat.rotinas_suportadas("claude"), "claude segue com rotinas");
+        assert!(
+            !cat.lembrete_proprio_suportado("nao-existe"),
+            "provedor ausente falha fechado"
+        );
     }
 
     #[test]
