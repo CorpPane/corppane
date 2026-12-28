@@ -154,6 +154,11 @@ pub struct Abertura<'a> {
     /// configurada da área (`Modo::Fixo`), esperando a vez nela em vez de redirecionar para um
     /// nó secundário cujo disco pode não ter os arquivos/segredos locais da VPS.
     pub fixar_casa: bool,
+    /// Quando `true` (conversa aberta por outra conversa: consulta, sub chat, repasse, bastão),
+    /// torna obrigatória a afinidade de referência (`Modo::Fixo` em `no_referencia`), esperando a
+    /// vez na máquina da conversa que abriu em vez de redistribuir para outro nó onde o material
+    /// local (ramos, worktrees, arquivos) não existe.
+    pub fixar_referencia: bool,
 }
 
 /// Por que não há nó.
@@ -657,7 +662,12 @@ pub async fn juntar(
         }
         None => (Modo::Automatico, None, false),
     };
-    let modo = if ab.fixar_casa
+    let modo = if ab.fixar_referencia
+        && modo == Modo::Automatico
+        && let Some(no_ref) = ab.no_referencia
+    {
+        Modo::Fixo(no_ref.to_owned())
+    } else if ab.fixar_casa
         && modo == Modo::Automatico
         && let Some(no_casa) = casa.as_ref()
     {
@@ -1083,6 +1093,7 @@ pub(crate) async fn abrir_pela_rota(
             tipo: "abertura",
             chave: &chave,
             fixar_casa: d["primeiro_pedido"]["origem"].as_str() == Some("rotina"),
+            fixar_referencia: false,
         },
     ) else {
         return Err(ErroApi::invalido("Falta no."));
