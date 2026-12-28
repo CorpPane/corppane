@@ -3123,6 +3123,72 @@ async fn conteudo_comum(
     resp
 }
 
+// ------------------------------------------------------------ prévia HTML
+
+/// `Connection-Allowlist` da prévia: nenhum endereço. A prévia estática é um documento autocontido.
+const CONNECTION_ALLOWLIST_PREVIA: &str = "()";
+
+/// Marca de codificação do UTF-8. Abre toda prévia, para o documento ser lido em UTF-8 também no
+/// cliente que repassa o corpo sem o `charset` do `Content-Type`.
+const BOM_UTF8: &[u8] = b"\xEF\xBB\xBF";
+
+/// Marcas de UTF-16 e UTF-32 (a de UTF-32 LE começa igual à de UTF-16 LE).
+const BOMS_NAO_UTF8: [&[u8]; 3] = [b"\xFF\xFE", b"\xFE\xFF", b"\x00\x00\xFE\xFF"];
+
+/// Elementos que apontam para outro documento ou recurso e o nome inerte com que saem na prévia
+/// estática (inclusive `<iframe srcdoc>`, mantido inerte na varredura). `link`, `embed` e `frame`
+/// são vazios no HTML e viram `basefont`, que também é: com um nome qualquer, o resto da página
+/// ficaria dentro deles.
+const ELEMENTOS_INERTES_PREVIA: [(&[u8], &[u8]); 8] = [
+    (b"link", b"basefont"),
+    (b"embed", b"basefont"),
+    (b"frame", b"basefont"),
+    (b"iframe", b"orq-iframe"),
+    (b"frameset", b"orq-frameset"),
+    (b"object", b"orq-object"),
+    (b"portal", b"orq-portal"),
+    (b"fencedframe", b"orq-fencedframe"),
+];
+
+/// Prepara o HTML da prévia estática: UTF-8 e sem os elementos de [`ELEMENTOS_INERTES_PREVIA`].
+///
+/// É uma varredura de bytes, sem interpretar o documento: troca o nome em qualquer `<nome` ou
+/// `</nome` que o HTML leria como etiqueta, mesmo dentro de comentário ou de atributo.
+#[allow(clippy::result_large_err)]
+fn preparar_html_previa(html: &[u8]) -> Result<Vec<u8>, ErroApi> {
+    if BOMS_NAO_UTF8.iter().any(|b| html.starts_with(b)) {
+        return Err(ErroApi::novo(
+            415,
+            "arquivo.codificacao",
+            "A prévia aceita HTML em UTF-8. Salve o arquivo em UTF-8 e abra de novo.",
+            false,
+        ));
+    }
+    let html = html.strip_prefix(BOM_UTF8).unwrap_or(html);
+    let mut out = Vec::with_capacity(BOM_UTF8.len() + html.len() + 256);
+    out.extend_from_slice(BOM_UTF8);
+    let mut copiado = 0usize;
+    for (i, _) in html.iter().enumerate().filter(|(_, b)| **b == b'<') {
+        let nome = i + 1 + usize::from(html.get(i + 1) == Some(&b'/'));
+        let resto = &html[nome..];
+        let troca = ELEMENTOS_INERTES_PREVIA.iter().find(|(de, _)| {
+            resto
+                .get(..de.len())
+                .is_some_and(|n| n.eq_ignore_ascii_case(de))
+                && resto.get(de.len()).is_none_or(|b| {
+                    matches!(b, b'\t' | b'\n' | b'\x0C' | b'\r' | b' ' | b'/' | b'>')
+                })
+        });
+        if let Some((de, para)) = troca {
+            out.extend_from_slice(&html[copiado..nome]);
+            out.extend_from_slice(para);
+            copiado = nome + de.len();
+        }
+    }
+    out.extend_from_slice(&html[copiado..]);
+    Ok(out)
+}
+
 /// `GET /api/v1/areas/{area}/arquivos/previa`
 pub async fn previa(
     State(srv): State<Arc<Srv>>,
@@ -3170,24 +3236,32 @@ async fn previa_interno(
             false,
         ));
     }
-    let bytes = tokio::task::spawn_blocking(move || pread_ate(&fd, MAX_PREVIA_BYTES + 1))
-        .await
-        .map_err(|e| ErroApi::interno(&format!("tarefa previa: {e}")))?
-        .map_err(|e| ErroApi::interno(&format!("ler previa: {e}")))?;
-    if bytes.len() > MAX_PREVIA_BYTES {
-        return Err(ErroApi::novo(
-            413,
-            "arquivo.grande_demais",
-            "Arquivo HTML ultrapassa o limite de 5 MiB para prévia.",
-            false,
-        ));
-    }
+    // Lê e prepara na mesma tarefa: a varredura de um arquivo de 5 MiB não ocupa o executor.
+    let bytes = tokio::task::spawn_blocking(move || {
+        let bytes = pread_ate(&fd, MAX_PREVIA_BYTES + 1)
+            .map_err(|e| ErroApi::interno(&format!("ler previa: {e}")))?;
+        if bytes.len() > MAX_PREVIA_BYTES {
+            return Err(ErroApi::novo(
+                413,
+                "arquivo.grande_demais",
+                "Arquivo HTML ultrapassa o limite de 5 MiB para prévia.",
+                false,
+            ));
+        }
+        preparar_html_previa(&bytes)
+    })
+    .await
+    .map_err(|e| ErroApi::interno(&format!("tarefa previa: {e}")))??;
     let n = bytes.len();
     let mut resp = Response::new(Body::from(bytes));
     let h = resp.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(
+        "connection-allowlist",
+        HeaderValue::from_static(CONNECTION_ALLOWLIST_PREVIA),
     );
     if let Ok(v) = HeaderValue::from_str(&n.to_string()) {
         h.insert(header::CONTENT_LENGTH, v);
@@ -6355,6 +6429,68 @@ pub fn bytes_nome_os(p: &Path) -> &[u8] {
 #[allow(clippy::unwrap_used)]
 mod testes {
     use super::*;
+
+    /// O documento preparado, sem a marca de UTF-8 que abre toda prévia.
+    fn preparado(html: &[u8]) -> Vec<u8> {
+        let v = preparar_html_previa(html).unwrap();
+        v.strip_prefix(BOM_UTF8).unwrap().to_vec()
+    }
+
+    #[test]
+    fn previa_troca_cada_elemento_em_qualquer_caixa_e_separador() {
+        for (de, para) in ELEMENTOS_INERTES_PREVIA {
+            let mut mista = de.to_vec();
+            mista[1..3].make_ascii_uppercase();
+            for nome in [de.to_vec(), de.to_ascii_uppercase(), mista] {
+                for abre in [&b"<"[..], b"</"] {
+                    // Depois do nome: cada separador do HTML e o fim do arquivo.
+                    for resto in ["\t", "\n", "\x0C", "\r", " a=1>b", "/>", ">b", ""] {
+                        let entrada = [&b"x<<"[..], &abre[1..], &nome, resto.as_bytes()].concat();
+                        let saida = [&b"x<<"[..], &abre[1..], para, resto.as_bytes()].concat();
+                        assert_eq!(
+                            String::from_utf8_lossy(&preparado(&entrada)),
+                            String::from_utf8_lossy(&saida)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn previa_nao_mexe_em_mais_nada() {
+        let pagina = "<!doctype html><html lang=\"pt-BR\"><head><meta charset=\"utf-8\">\
+            <title>Relatório</title><style>a>b{color:red}</style></head><body>\
+            <p>link iframe object</p><a href=\"#link\">ç €</a><img src=\"data:,\"></body></html>";
+        assert_eq!(preparado(pagina.as_bytes()), pagina.as_bytes());
+        let iguais = "|<|</|a<|a</|<linker>|<links >|<link-x>|<x-link>|<iframes>|<framework>|<objects/>\
+            |<embedded>|<portais>|< link>|<li nk>|&lt;link>|<lin\u{212A}>|<orq-iframe>|<basefont>";
+        for igual in iguais.split('|') {
+            assert_eq!(preparado(igual.as_bytes()), igual.as_bytes(), "{igual}");
+        }
+        // Bytes que não são UTF-8 passam como estão, e a troca ao lado deles continua valendo.
+        assert_eq!(preparado(b"\xE7\xFF<link>\xE7"), b"\xE7\xFF<basefont>\xE7");
+        // Preparar de novo o que já saiu não muda nada.
+        let uma = preparar_html_previa(b"<link><iframe></iframe><embed>").unwrap();
+        assert_eq!(preparar_html_previa(&uma).unwrap(), uma);
+    }
+
+    #[test]
+    fn previa_sai_sempre_em_utf8() {
+        // Uma marca só, com ou sem ela no arquivo.
+        for entrada in [&b"<p>a"[..], b"\xEF\xBB\xBF<p>a"] {
+            assert_eq!(preparar_html_previa(entrada).unwrap(), b"\xEF\xBB\xBF<p>a");
+        }
+        for marca in [
+            &b"\xFF\xFE"[..],    // UTF-16 LE
+            b"\xFE\xFF",         // UTF-16 BE
+            b"\xFF\xFE\x00\x00", // UTF-32 LE
+            b"\x00\x00\xFE\xFF", // UTF-32 BE
+        ] {
+            let e = preparar_html_previa(&[marca, b"<p>a"].concat()).unwrap_err();
+            assert_eq!((e.status, e.codigo.as_str()), (415, "arquivo.codificacao"));
+        }
+    }
 
     #[test]
     fn faixa_de_texto_corta_em_fim_de_linha_e_nunca_no_meio_de_caractere() {
