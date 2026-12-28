@@ -10,12 +10,13 @@ use nucleo_redesenho::computadores::{
     SessaoChamadorComp, max_ligados_clamped, ocioso_min_clamped,
 };
 use nucleo_redesenho::desktop::{
-    ArquivoSaidaPonte, CapacidadesDesktop, ConclusaoRotinaPc, EntradaArquivoJob,
-    EntradaDownloadReq, FutDesktop, HandleDownloadRegistrado, HeartbeatNo, MODELO_PC_BROWSER,
-    MODELO_PONTE_PROCESSAMENTO, NoDesktop, PedidoAtualizarTarefaNo, PedidoProcessamento,
-    PonteStatus, PortaArquivosPonte, PortaEntregaImediata, PortaRetornoConversa, PortaRotinaPc,
-    ReidratacaoDownload, RetornoConversaDesktop, ServicoDesktop, SessaoSyncItemEntrada,
-    SessaoSyncMsgEntrada, TAREFA_ORFA_GRACA_MS, TAREFA_RODANDO_MAX_MS, ler_spec_processamento,
+    ACESSO_NO_RENOVA_A_CADA_MS, ACESSO_NO_VALIDADE_MS, ArquivoSaidaPonte, CapacidadesDesktop,
+    ConclusaoRotinaPc, EntradaArquivoJob, EntradaDownloadReq, FutDesktop, HandleDownloadRegistrado,
+    HeartbeatNo, MODELO_PC_BROWSER, MODELO_PONTE_PROCESSAMENTO, NoDesktop, PedidoAtualizarTarefaNo,
+    PedidoProcessamento, PonteStatus, PortaArquivosPonte, PortaEntregaImediata,
+    PortaRetornoConversa, PortaRotinaPc, ReidratacaoDownload, RetornoConversaDesktop,
+    ServicoDesktop, SessaoSyncItemEntrada, SessaoSyncMsgEntrada, TAREFA_ORFA_GRACA_MS,
+    TAREFA_RODANDO_MAX_MS, ler_spec_processamento,
 };
 use nucleo_redesenho::equipe_conversa::{
     DelegacaoMeta, FutEquipe, MAX_DELEGADOS, PortaMotorSubchat, PortaVisibilidadeNo, PublicoEquipe,
@@ -106,6 +107,7 @@ async fn inserir_no(
         pub_pc: pub_pc.to_string(),
         auth_consentido_em: None,
         sync_config: "{}".to_string(),
+        acesso_expira_em: None,
     })
 }
 
@@ -2328,4 +2330,334 @@ fn pc_com_skill(base: &RetratoWorkspace, slug: &str) -> RetratoWorkspace {
         arquivos: 1,
     });
     r
+}
+
+const MIN_MS: i64 = 60_000;
+const HORA_MS: i64 = 60 * MIN_MS;
+const DIA_MS: i64 = 24 * HORA_MS;
+
+async fn bater(
+    desk: &ServicoDesktop,
+    no: &NoDesktop,
+    agora: i64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let hb = HeartbeatNo {
+        versao: None,
+        so: None,
+        arquitetura: None,
+        capacidades: None,
+        em_execucao: None,
+    };
+    desk.processar_heartbeat_e_reconciliar_orfas(no, hb, None, agora)
+        .await?;
+    Ok(())
+}
+
+/// Prazo do acesso gravado no banco (`None` = sem prazo).
+async fn ler_prazo(pool: &SqlitePool, no_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT token_expira_em FROM desktop_nos WHERE id = ?1")
+        .bind(no_id)
+        .fetch_one(pool)
+        .await
+}
+
+/// Grava o prazo no banco e no retrato que a autenticação entregaria à batida.
+async fn gravar_prazo(
+    pool: &SqlitePool,
+    no: &mut NoDesktop,
+    prazo: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE desktop_nos SET token_expira_em = ?1 WHERE id = ?2")
+        .bind(prazo)
+        .bind(no.id)
+        .execute(pool)
+        .await?;
+    no.acesso_expira_em = prazo;
+    Ok(())
+}
+
+async fn registros(amb: &AmbienteDb, acao: &str) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT detalhe FROM registro WHERE acao = ?1 ORDER BY em, id")
+        .bind(acao)
+        .fetch_all(&amb.eventos())
+        .await
+}
+
+#[tokio::test]
+async fn desktop_acesso_renova_pelo_uso_sem_ressuscitar_vencido_nem_revogado()
+-> Result<(), Box<dyn std::error::Error>> {
+    let amb = criar_ambiente().await?;
+    let pool = amb.nucleo();
+    let desk = ServicoDesktop::novo(pool.clone(), amb.eventos());
+    let agora = 1_765_830_000_000_i64;
+    let cheio = agora + ACESSO_NO_VALIDADE_MS;
+    let mut no = inserir_no(&pool, "leo@x.com", "pc", "PC", "ativo", "{}", agora, "").await?;
+
+    // Acesso sem prazo continua sem prazo.
+    bater(&desk, &no, agora).await?;
+    assert_eq!(ler_prazo(&pool, no.id).await?, None);
+
+    // Correu menos de um dia da validade: a batida (a cada 5 s) não regrava nada.
+    let quase_cheio = cheio - ACESSO_NO_RENOVA_A_CADA_MS + 1;
+    gravar_prazo(&pool, &mut no, Some(quase_cheio)).await?;
+    bater(&desk, &no, agora).await?;
+    assert_eq!(ler_prazo(&pool, no.id).await?, Some(quase_cheio));
+
+    // Correu um dia: volta à validade cheia. Outra batida com o mesmo retrato não renova de novo.
+    gravar_prazo(&pool, &mut no, Some(cheio - ACESSO_NO_RENOVA_A_CADA_MS)).await?;
+    bater(&desk, &no, agora).await?;
+    bater(&desk, &no, agora + 5_000).await?;
+    assert_eq!(ler_prazo(&pool, no.id).await?, Some(cheio));
+    assert_eq!(registros(&amb, "desktop-acesso-renovado").await?.len(), 1);
+
+    // Último segundo da validade ainda renova; vencido, a batida não ressuscita.
+    gravar_prazo(&pool, &mut no, Some(agora + 1_000)).await?;
+    bater(&desk, &no, agora).await?;
+    assert_eq!(ler_prazo(&pool, no.id).await?, Some(cheio));
+    for vencido in [agora, agora - DIA_MS] {
+        gravar_prazo(&pool, &mut no, Some(vencido)).await?;
+        bater(&desk, &no, agora).await?;
+        assert_eq!(ler_prazo(&pool, no.id).await?, Some(vencido));
+    }
+
+    // Enquanto o segredo anterior de uma troca ainda vale, quem bateu pode ser ele: espera.
+    let perto = agora + 2 * DIA_MS;
+    gravar_prazo(&pool, &mut no, Some(perto)).await?;
+    sqlx::query("UPDATE desktop_nos SET token_anterior_ate = ?1 WHERE id = ?2")
+        .bind(agora + MIN_MS)
+        .bind(no.id)
+        .execute(&pool)
+        .await?;
+    bater(&desk, &no, agora).await?;
+    assert_eq!(ler_prazo(&pool, no.id).await?, Some(perto));
+    bater(&desk, &no, agora + MIN_MS).await?;
+    assert_eq!(
+        ler_prazo(&pool, no.id).await?,
+        Some(agora + MIN_MS + ACESSO_NO_VALIDADE_MS)
+    );
+
+    // Revogado entre a autenticação e a batida: o retrato diz ativo, o banco manda.
+    gravar_prazo(&pool, &mut no, Some(perto)).await?;
+    sqlx::query("UPDATE desktop_nos SET estado = 'revogado' WHERE id = ?1")
+        .bind(no.id)
+        .execute(&pool)
+        .await?;
+    bater(&desk, &no, agora + 2 * MIN_MS).await?;
+    assert_eq!(ler_prazo(&pool, no.id).await?, Some(perto));
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_reconectar_devolve_o_acesso_so_ao_dono_e_nunca_ao_revogado()
+-> Result<(), Box<dyn std::error::Error>> {
+    let amb = criar_ambiente().await?;
+    let pool = amb.nucleo();
+    let desk = ServicoDesktop::novo(pool.clone(), amb.eventos());
+    let agora = 1_765_830_000_000_i64;
+    let cheio = agora + ACESSO_NO_VALIDADE_MS;
+    let visto = agora - 5 * HORA_MS;
+    let mut no = inserir_no(&pool, "leo@x.com", "pc", "PC", "ativo", "{}", visto, "").await?;
+    gravar_prazo(&pool, &mut no, Some(visto)).await?;
+
+    // De outra pessoa ou inexistente: 404, e o prazo não muda.
+    for (email, id) in [("bia@x.com", no.id), ("leo@x.com", no.id + 99)] {
+        let err = desk.reconectar_no(email, "tela", id, agora).await.err();
+        assert_eq!(err.map(|e| e.status), Some(404), "{email} / {id}");
+    }
+    assert_eq!(ler_prazo(&pool, no.id).await?, Some(visto));
+
+    // Vencido há 5 h: volta com a validade cheia, e o registro diz de onde veio.
+    let volta = desk
+        .reconectar_no("leo@x.com", "tela", no.id, agora)
+        .await?;
+    assert_eq!(volta.acesso_expira_em, Some(cheio));
+    assert_eq!(ler_prazo(&pool, no.id).await?, Some(cheio));
+    assert_eq!(
+        registros(&amb, "desktop-reconectado").await?,
+        vec!["pc: acesso vencido há 5 h".to_string()]
+    );
+
+    // Prazo maior, ajustado à mão, não encurta; acesso sem prazo segue sem prazo.
+    for prazo in [Some(cheio + 60 * DIA_MS), None] {
+        gravar_prazo(&pool, &mut no, prazo).await?;
+        let r = desk
+            .reconectar_no("leo@x.com", "tela", no.id, agora)
+            .await?;
+        assert_eq!(r.acesso_expira_em, prazo);
+    }
+
+    // Revogar é definitivo.
+    gravar_prazo(&pool, &mut no, Some(visto)).await?;
+    sqlx::query("UPDATE desktop_nos SET estado = 'revogado' WHERE id = ?1")
+        .bind(no.id)
+        .execute(&pool)
+        .await?;
+    let err = desk
+        .reconectar_no("leo@x.com", "tela", no.id, agora)
+        .await
+        .err();
+    assert_eq!(err.map(|e| e.status), Some(409));
+    assert_eq!(ler_prazo(&pool, no.id).await?, Some(visto));
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_diz_por_que_o_computador_esta_fora() -> Result<(), Box<dyn std::error::Error>> {
+    let amb = criar_ambiente().await?;
+    let pool = amb.nucleo();
+    let desk = ServicoDesktop::novo(pool.clone(), amb.eventos());
+    let agora = 1_765_830_000_000_i64;
+    let caps = caps_ponte(true);
+    let visto = agora - 5 * HORA_MS;
+    let mut no = inserir_no(&pool, "leo@x.com", "pc", "PC", "ativo", &caps, visto, "").await?;
+
+    let motivo = no.motivo_fora_em(agora).unwrap_or_default();
+    assert!(motivo.starts_with("sem sinal há 5 h"), "{motivo}");
+    no.ultimo_visto_em = Some(agora - 12 * MIN_MS);
+    let motivo = no.motivo_fora_em(agora).unwrap_or_default();
+    assert!(motivo.starts_with("sem sinal há 12 min"), "{motivo}");
+    no.ultimo_visto_em = None;
+    let motivo = no.motivo_fora_em(agora).unwrap_or_default();
+    assert!(motivo.contains("ainda não se conectou"), "{motivo}");
+    no.ultimo_visto_em = Some(agora - 1_000);
+    no.acesso_expira_em = Some(agora - 500);
+    assert_eq!(no.motivo_fora_em(agora), None, "online não tem motivo");
+
+    // Quem exige o PC ligado recebe o motivo, e não só "offline".
+    gravar_prazo(&pool, &mut no, Some(agora - 3 * DIA_MS)).await?;
+    let err = desk
+        .escolher_no_para_processamento("leo@x.com", None, Some("pc"), true, agora)
+        .await
+        .err();
+    let (status, texto) = err.map(|e| (e.status, e.mensagem)).unwrap_or_default();
+    assert_eq!(status, 409);
+    assert!(
+        texto.contains("offline no momento")
+            && texto.contains("venceu há 3 dias")
+            && texto.contains("Reconectar"),
+        "{texto}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_computadores_fora_so_entra_quem_precisa_de_gente()
+-> Result<(), Box<dyn std::error::Error>> {
+    let amb = criar_ambiente().await?;
+    let pool = amb.nucleo();
+    let desk = ServicoDesktop::novo(pool.clone(), amb.eventos());
+    let agora = 1_765_830_000_000_i64;
+
+    // (slug, estado, visto há, venceu há (negativo = ainda vale), trabalho na fila há)
+    let casos: [(&str, &str, i64, i64, Option<i64>); 11] = [
+        ("venceu", "ativo", MIN_MS, MIN_MS, None),
+        ("venceu-velho", "ativo", 9 * DIA_MS, 8 * DIA_MS, None),
+        (
+            "venceu-em-uso",
+            "ativo",
+            9 * DIA_MS,
+            8 * DIA_MS,
+            Some(20 * MIN_MS),
+        ),
+        (
+            "fora-com-fila",
+            "ativo",
+            20 * MIN_MS,
+            -DIA_MS,
+            Some(16 * MIN_MS),
+        ),
+        ("fora-sem-fila", "ativo", 20 * MIN_MS, -DIA_MS, None),
+        ("fila-nova", "ativo", 20 * MIN_MS, -DIA_MS, Some(2 * MIN_MS)),
+        (
+            "online-com-fila",
+            "ativo",
+            MIN_MS,
+            -DIA_MS,
+            Some(20 * MIN_MS),
+        ),
+        ("pausado", "pausado", DIA_MS, DIA_MS, Some(DIA_MS)),
+        ("revogado", "revogado", DIA_MS, DIA_MS, Some(DIA_MS)),
+        (
+            "abandonado",
+            "ativo",
+            60 * DIA_MS,
+            -DIA_MS,
+            Some(50 * DIA_MS),
+        ),
+        ("ha-dias", "ativo", 3 * DIA_MS, -DIA_MS, Some(2 * DIA_MS)),
+    ];
+    let mut ids = std::collections::HashMap::new();
+    for (slug, estado, visto_ha, venceu_ha, fila_ha) in casos {
+        let mut no = inserir_no(
+            &pool,
+            "leo@x.com",
+            slug,
+            slug,
+            estado,
+            "{}",
+            agora - visto_ha,
+            "",
+        )
+        .await?;
+        gravar_prazo(&pool, &mut no, Some(agora - venceu_ha)).await?;
+        if let Some(ha) = fila_ha {
+            sqlx::query(
+                "INSERT INTO desktop_tarefas (no_id, email, titulo, pedido, estado, criado_em) \
+                 VALUES (?1, 'leo@x.com', 'Job', 'echo 1', 'pendente', ?2)",
+            )
+            .bind(no.id)
+            .bind(agora - ha)
+            .execute(&pool)
+            .await?;
+        }
+        ids.insert(slug, no.id);
+    }
+
+    let fora = desk.computadores_fora(agora).await?;
+    let achar = |slug: &str| {
+        let id = ids.get(slug).copied().unwrap_or(-1);
+        fora.iter().find(|c| c.no_id == id)
+    };
+
+    let vencido = achar("venceu").ok_or("faltou o vencido")?;
+    assert!(vencido.avisar);
+    assert_eq!(
+        vencido.chave,
+        format!("pc-acesso-{}-{}", vencido.no_id, agora - MIN_MS)
+    );
+    assert_eq!(vencido.titulo, "O acesso do computador \"venceu\" venceu");
+    assert!(vencido.detalhe.contains("Reconectar") && !vencido.detalhe.contains("fila"));
+
+    // Vencido há mais de uma semana só avisa quando alguém ainda manda trabalho para ele.
+    assert_eq!(achar("venceu-velho").map(|c| c.avisar), Some(false));
+    let em_uso = achar("venceu-em-uso").ok_or("faltou o vencido em uso")?;
+    assert!(em_uso.avisar && em_uso.detalhe.ends_with("Na fila dele: 1 trabalho."));
+
+    let parado = achar("fora-com-fila").ok_or("faltou o desligado com fila")?;
+    assert!(parado.avisar);
+    assert_eq!(
+        parado.chave,
+        format!("pc-fora-{}-{}", parado.no_id, agora - 20 * MIN_MS)
+    );
+    assert_eq!(
+        parado.titulo,
+        "Computador \"fora-com-fila\" sem sinal há 20 min, com 1 trabalho na fila"
+    );
+    assert_eq!(achar("abandonado").map(|c| c.avisar), Some(false));
+    assert_eq!(achar("ha-dias").map(|c| c.avisar), Some(true));
+
+    for slug in [
+        "fora-sem-fila",
+        "fila-nova",
+        "online-com-fila",
+        "pausado",
+        "revogado",
+    ] {
+        assert_eq!(achar(slug), None, "{slug} não precisa de gente");
+    }
+    // Título e detalhe cabem no sino sem corte (140 e 300 caracteres).
+    for c in &fora {
+        assert!(c.titulo.chars().count() <= 140 && c.detalhe.chars().count() <= 300);
+    }
+    Ok(())
 }

@@ -83,6 +83,8 @@ Se o `no-conector.mjs` estiver rodando no host Windows, ele detecta automaticame
 
 Na sub-aba **Conexões › Computadores** do portal, o cartão do PC exibe o selo de disponibilidade do nó processador e as CLIs detectadas.
 
+O acesso do PC ao servidor vale 30 dias contados do último uso e se renova sozinho, uma vez por dia, enquanto o conector estiver ligado. Se o PC passar mais que isso sem se conectar, o cartão mostra **acesso venceu** e o botão **Reconectar** devolve o acesso sem mexer no PC (o segredo continua o mesmo). O sino avisa quando o acesso vence e quando o PC fica 15 min sem sinal com trabalho esperando na fila; o aviso sai sozinho quando ele volta.
+
 ## Credenciais de agentes e TLS no nó do PC
 
 - **TLS no pareamento (`raiz_tls`):** prefira parear usando a string de convite (`corppane-convite:...`), que grava a raiz TLS privada diretamente em `pareamento.json` (`raiz_tls`). Evite subir o container com `SSL_CERT_FILE` apontando só para uma CA privada: em Rust (`rustls-native-certs`), `SSL_CERT_FILE` substitui as raízes públicas do sistema e faz a ponte MCP (`ponte-mcp`) falhar ao falar com endpoints HTTPS públicos.
