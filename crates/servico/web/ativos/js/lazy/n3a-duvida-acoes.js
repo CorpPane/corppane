@@ -131,20 +131,6 @@ function resolverPlanoRotinaDuvida(d, opTexto) {
   const { slug, nome } = extrairRefRotinaDe(pergunta, opTexto);
   if (!slug && !nome) return null;
 
-  if (/\b(aprov(?:ar|ei|o|ada)|cliquei\s+em\s+aprovar|pode\s+aprovar)\b/.test(normOp)) {
-    return {
-      acao: 'rotina_aprovar',
-      itens: [{ tipo: 'rotina', id: 0, slug, nome, ligar: true }],
-    };
-  }
-
-  if (/\b(recus(?:ar|ei|o)|rejeit(?:ar|ei))\b/.test(normOp) && /\b(aprov|proposta|pendente)\b/.test(normPerg)) {
-    return {
-      acao: 'rotina_recusar',
-      itens: [{ tipo: 'rotina', id: 0, slug, nome }],
-    };
-  }
-
   const cronOp = extrairCronDe(opTexto);
   const cronPerg = extrairCronDe(pergunta);
   const cron = cronOp || (/\b(atualiz|troqu|mud|apli|subi|alter|cron|executar|fazer)\b/.test(normOp) ? cronPerg : '');
