@@ -612,6 +612,67 @@ fn texto(cab: &HeaderMap, nome: &str) -> Option<String> {
         .map(|v| v.to_str().unwrap_or_default().trim().to_owned())
 }
 
+/// Remove apenas a diretiva `frame-ancestors` de um `Content-Security-Policy` vindo do app
+/// quando o proxy está liberando o enquadramento exclusivo pelo portal (`permitir_frame_portal`).
+/// Todas as demais diretivas de XSS/script/connect do app são preservadas integralmente.
+fn remover_frame_ancestors_csp(valor: &str) -> Option<String> {
+    let mut politicas = Vec::new();
+    for pol in valor.split(',') {
+        let diretivas: Vec<&str> = pol
+            .split(';')
+            .map(str::trim)
+            .filter(|d| {
+                !d.is_empty()
+                    && !d
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .eq_ignore_ascii_case("frame-ancestors")
+            })
+            .collect();
+        if !diretivas.is_empty() {
+            politicas.push(diretivas.join("; "));
+        }
+    }
+    (!politicas.is_empty()).then(|| politicas.join(", "))
+}
+
+const ERRO_401_EMBUTIDO_JS: &str = r#"(function(){"use strict";var p=document.documentElement.getAttribute("data-portal");if(p&&window.parent!==window){window.parent.postMessage({tipo:"nucleo:sem_sessao"},p);}})();"#;
+
+fn pagina_401_embutida(portal: &str) -> Result<Response, ErroApi> {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    let origem_portal = format!("https://{portal}");
+    let hash = base64::engine::general_purpose::STANDARD
+        .encode(Sha256::digest(ERRO_401_EMBUTIDO_JS.as_bytes()));
+    let seguros = gerar_cabecalhos_seguros(&ClasseRotaCsp::PaginaErro401 {
+        hash_script_sha256: hash,
+        origem_portal: origem_portal.clone(),
+    })
+    .map_err(erro_c4)?;
+    let html = format!(
+        "<!DOCTYPE html><html lang=\"pt-BR\" data-portal=\"{origem_portal}\"><head><meta charset=\"utf-8\"><title>Sessão encerrada</title></head><body><p>Sessão encerrada.</p><script>{ERRO_401_EMBUTIDO_JS}</script></body></html>"
+    );
+    let mut r = (
+        StatusCode::UNAUTHORIZED,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        html,
+    )
+        .into_response();
+    for (k, v) in &seguros.cabecalhos {
+        if let (Ok(n), Ok(val)) = (
+            HeaderName::from_bytes(k.to_ascii_lowercase().as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            r.headers_mut().insert(n, val);
+        }
+    }
+    if seguros.remover_x_frame_options {
+        r.headers_mut().remove(header::X_FRAME_OPTIONS);
+    }
+    Ok(r)
+}
+
 /// Atende `https://<host>/<app>/…` de um app hospedado. `resto` é o caminho relativo ao app
 /// (começa com `/`), já normalizado por `c4_caminho`.
 pub(crate) async fn atender_app(
@@ -663,12 +724,24 @@ pub(crate) async fn atender_app(
 
     let metodo = partes.method.as_str().to_owned();
     let origem_propria = format!("https://{}", alvo.host);
+    let origin_req = texto(&partes.headers, "origin");
+    let mut sec_fetch_site_req = texto(&partes.headers, "sec-fetch-site");
+    if origin_req.as_deref() == Some(origem_propria.as_str())
+        && texto(&partes.headers, "sec-fetch-dest")
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("iframe"))
+        && sec_fetch_site_req
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("same-site") || v.eq_ignore_ascii_case("cross-site"))
+    {
+        sec_fetch_site_req = Some("same-origin".to_owned());
+    }
     verificar_mutacao_proxy(&ContextoMutacaoProxy {
         metodo: metodo.clone(),
         caminho: resto.to_owned(),
         origem_propria_host: origem_propria,
-        origin: texto(&partes.headers, "origin"),
-        sec_fetch_site: texto(&partes.headers, "sec-fetch-site"),
+        origin: origin_req,
+        sec_fetch_site: sec_fetch_site_req,
         tipo_host: TipoHostIsolado::App,
         rotas_publicas: rotas.clone(),
     })
@@ -704,18 +777,26 @@ pub(crate) async fn atender_app(
         let s = match sessao_do_app(srv, &nucleo, &partes.headers, &alvo.host, app).await {
             Ok(s) => s,
             Err(e) if e.status == 401 => {
-                // Navegação sem sessão vai ao lançador do portal, que troca por bilhete.
                 if !ws
                     && matches!(partes.method, Method::GET | Method::HEAD)
                     && let Some(portal) = alvo.portal.as_deref()
-                    && let Ok(v) =
-                        HeaderValue::from_str(&format!("https://{portal}/apps/{app}/abrir"))
                 {
-                    let mut r = StatusCode::SEE_OTHER.into_response();
-                    r.headers_mut().insert(header::LOCATION, v);
-                    r.headers_mut()
-                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                    return Ok(crate::c4_estatico::emoldurar_fechada(srv, r));
+                    if texto(&partes.headers, "sec-fetch-dest")
+                        .as_deref()
+                        .is_some_and(|v| v.eq_ignore_ascii_case("iframe"))
+                    {
+                        return pagina_401_embutida(portal);
+                    }
+                    // Navegação de topo sem sessão vai ao lançador do portal, que troca por bilhete.
+                    if let Ok(v) =
+                        HeaderValue::from_str(&format!("https://{portal}/apps/{app}/abrir"))
+                    {
+                        let mut r = StatusCode::SEE_OTHER.into_response();
+                        r.headers_mut().insert(header::LOCATION, v);
+                        r.headers_mut()
+                            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                        return Ok(crate::c4_estatico::emoldurar_fechada(srv, r));
+                    }
                 }
                 return Err(e);
             }
@@ -876,8 +957,26 @@ pub(crate) async fn atender_app(
         }
     }
     let em_rota_publica = publica.is_some();
+    let permitir_frame_portal = (!em_rota_publica)
+        .then(|| alvo.portal.as_deref().map(|p| format!("https://{p}")))
+        .flatten();
+    if permitir_frame_portal.is_some() {
+        let csps_app: Vec<String> = rp
+            .headers
+            .get_all(header::CONTENT_SECURITY_POLICY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .filter_map(remover_frame_ancestors_csp)
+            .collect();
+        rp.headers.remove(header::CONTENT_SECURITY_POLICY);
+        for c in csps_app {
+            if let Ok(val) = HeaderValue::from_str(&c) {
+                rp.headers.append(header::CONTENT_SECURITY_POLICY, val);
+            }
+        }
+    }
     let seguros = gerar_cabecalhos_seguros(&ClasseRotaCsp::RespostaNormal {
-        permitir_frame_portal: None,
+        permitir_frame_portal,
         em_rota_publica,
         corp_cross_origin: false,
         coop_popups: linha.coop_popups == 1,
@@ -907,6 +1006,21 @@ pub(crate) async fn atender_app(
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn remove_apenas_frame_ancestors_da_csp_do_app() {
+        assert_eq!(
+            remover_frame_ancestors_csp(
+                "default-src 'self'; script-src 'self'; frame-ancestors 'self'; base-uri 'self'"
+            ),
+            Some("default-src 'self'; script-src 'self'; base-uri 'self'".to_owned())
+        );
+        assert_eq!(
+            remover_frame_ancestors_csp("default-src 'self'"),
+            Some("default-src 'self'".to_owned())
+        );
+        assert_eq!(remover_frame_ancestors_csp("frame-ancestors 'none'"), None);
+    }
 
     #[test]
     fn uid_vem_do_passwd_e_so_de_conta_de_pessoa() {

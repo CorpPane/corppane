@@ -1229,8 +1229,12 @@ impl ServicoAgendados {
     }
 
     async fn contar_pendentes(&self, email: &str) -> Result<usize, Recusa> {
+        // Conta apenas os agendados criados pela própria pessoa (`origem = 'pessoa'`),
+        // para que lembretes/esperas criados por agentes (`origem = 'agente'`) não bloqueiem
+        // o limite pessoal `MAX_AGENDADOS_PESSOA`.
         let n: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM agendados WHERE email = ? AND estado IN ('agendado', 'mandando', 'armado')",
+            "SELECT COUNT(*) FROM agendados \
+             WHERE email = ? AND origem = 'pessoa' AND estado IN ('agendado', 'mandando', 'armado')",
         )
         .bind(email)
         .fetch_one(&self.pool_nucleo)
@@ -1407,7 +1411,7 @@ impl ServicoAgendados {
                 "Tua conta não tem usuário Linux próprio para rodar pedidos pela Caixa. Agende direto numa conversa.",
             ));
         }
-        if self.contar_pendentes(&p.email).await? >= MAX_AGENDADOS_PESSOA {
+        if origem == "pessoa" && self.contar_pendentes(&p.email).await? >= MAX_AGENDADOS_PESSOA {
             return Err(Recusa::conflito(format!(
                 "Tu já tens {MAX_AGENDADOS_PESSOA} agendados esperando a hora. Cancele algum antes de agendar outro."
             )));
@@ -3482,6 +3486,74 @@ mod tests {
             svc.um_agendado(email, id).await?.esforco_tarefa,
             "persistent"
         );
+
+        conj.fechar().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn limite_pessoa_ignora_agendados_de_agente_mas_trava_nos_60_da_pessoa()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let conj = abrir_conjunto_bancos(&tmp.path().join("dados")).await?;
+        let email = "ana@exemplo.invalid";
+        let agora = 1_770_000_000_000i64;
+        let host = Arc::new(HostEspiao::novo());
+        let svc = ServicoAgendados::novo(
+            conj.nucleo.pool.clone(),
+            conj.eventos.pool.clone(),
+            host.clone(),
+        );
+        let p = pessoa_tela(email);
+
+        // Insere 75 agendados pendentes com origem = 'agente' diretamente no banco.
+        for i in 0..75i64 {
+            sqlx::query(
+                "INSERT INTO agendados ( \
+                     email, conversa_id, texto, quando, repetir, dias_semana, \
+                     area_trabalho, estado, origem, criado_em, atualizado_em \
+                 ) VALUES (?, NULL, ?, ?, 0, '', 'trabalho', 'agendado', 'agente', ?, ?)",
+            )
+            .bind(email)
+            .bind(format!("Lembrete de agente #{i}"))
+            .bind(agora + 60_000 + i * 1_000)
+            .bind(agora)
+            .bind(agora)
+            .execute(&conj.nucleo.pool)
+            .await?;
+        }
+
+        // A pessoa ainda tem 0 agendados próprios e consegue agendar até MAX_AGENDADOS_PESSOA (60).
+        for i in 0..MAX_AGENDADOS_PESSOA {
+            svc.agendar_pela_tela(
+                &p,
+                &EntradaCriarAgendado {
+                    texto: format!("Agendado pessoal #{i}"),
+                    quando: Some(agora + 120_000 + (i as i64) * 1_000),
+                    ..Default::default()
+                },
+                "trabalho",
+                agora,
+            )
+            .await?;
+        }
+
+        // O 61º agendado da pessoa continua travado com conflito 409.
+        let err = svc
+            .agendar_pela_tela(
+                &p,
+                &EntradaCriarAgendado {
+                    texto: "Excedente pessoal".to_owned(),
+                    quando: Some(agora + 500_000),
+                    ..Default::default()
+                },
+                "trabalho",
+                agora,
+            )
+            .await
+            .err()
+            .ok_or("deveria recusar o 61º agendado da pessoa")?;
+        assert_eq!(err.status, 409);
 
         conj.fechar().await;
         Ok(())

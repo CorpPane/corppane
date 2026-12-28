@@ -120,6 +120,8 @@ pub struct EstadoAgentes {
     pub saude_perfil_recente: Mutex<HashMap<(String, String), HashMap<String, Instant>>>,
     /// C6-20.3 / PLT-AGT-21: contas já tentadas na mesma parada por limite de cada sessão.
     pub tentativas_failover_parada: Mutex<HashMap<String, (Instant, HashSet<String>)>>,
+    /// Backoff em memória da varredura de recuperação de sessões em `parada_no_limite`.
+    pub recuperacao_parada_tentativas: Mutex<HashMap<String, (Instant, u32)>>,
     /// C6-21 / C6-31: acorda o agendador de esperas por limite sem polling de 1 s.
     pub acordar_esperas: Arc<tokio::sync::Notify>,
     filas_eventos_nos: Mutex<HashMap<String, Arc<Mutex<FilaEventosNoEstado>>>>,
@@ -327,6 +329,7 @@ impl EstadoAgentes {
             cache_consumo: Mutex::new(HashMap::new()),
             saude_perfil_recente: Mutex::new(HashMap::new()),
             tentativas_failover_parada: Mutex::new(HashMap::new()),
+            recuperacao_parada_tentativas: Mutex::new(HashMap::new()),
             acordar_esperas: Arc::new(tokio::sync::Notify::new()),
             filas_eventos_nos: Mutex::new(HashMap::new()),
             workers_eventos_ativos: Arc::new(AtomicUsize::new(0)),
@@ -676,6 +679,38 @@ impl EstadoAgentes {
 
     pub fn limpar_tentadas_parada(&self, sessao_id: &str) {
         travar(&self.tentativas_failover_parada).remove(sessao_id);
+        travar(&self.recuperacao_parada_tentativas).remove(sessao_id);
+    }
+
+    pub fn limpar_recuperacao_paradas(&self) {
+        travar(&self.recuperacao_parada_tentativas).clear();
+    }
+
+    pub fn registrar_tentativa_recuperacao_parada(&self, sessao_id: &str) -> u32 {
+        let agora = Instant::now();
+        let mut map = travar(&self.recuperacao_parada_tentativas);
+        map.retain(|_, (ts, _)| agora.duration_since(*ts) < Duration::from_secs(7_200));
+        let entry = map.entry(sessao_id.to_owned()).or_insert((agora, 0));
+        entry.0 = agora;
+        entry.1 = entry.1.saturating_add(1);
+        entry.1
+    }
+
+    pub fn pode_tentar_recuperacao_parada(&self, sessao_id: &str) -> bool {
+        let map = travar(&self.recuperacao_parada_tentativas);
+        let Some((ts, n)) = map.get(sessao_id) else {
+            return true;
+        };
+        if *n >= 5 {
+            return ts.elapsed() >= Duration::from_secs(1_800);
+        }
+        let espera_s: u64 = match *n {
+            1 => 60,
+            2 => 180,
+            3 => 600,
+            _ => 1_200,
+        };
+        ts.elapsed() >= Duration::from_secs(espera_s)
     }
 }
 
@@ -4072,9 +4107,16 @@ pub fn sanitizar_evento_antes_de_gravar(ev: &mut Value) {
 }
 
 /// Processa eventos relevantes do nó (`conta.estado`, `perfil.login`, `turno.inicio`, `turno.fim`,
-/// `limite`, `no.estado`)
+/// `limite`, `sessao.estado`, `no.estado`)
 /// após a gravação do lote no `canal.rs` (sem segurar `srv.gravacao` nem transação de escrita).
 pub async fn processar_eventos_lote_no(srv: &Arc<Srv>, no: &str, aceitos: &[Value]) {
+    let sessoes_com_limite: HashSet<&str> = aceitos
+        .iter()
+        .filter(|ev| {
+            ev["nome"].as_str() == Some("limite") && ev["dados"]["tipo"].as_str() != Some("uso")
+        })
+        .filter_map(|ev| ev["sessao"].as_str())
+        .collect();
     for ev in aceitos {
         if matches!(ev["nome"].as_str(), Some("turno.inicio" | "turno.fim"))
             && turno_de_sessao_de_outro_no(srv, no, ev)
@@ -4085,6 +4127,9 @@ pub async fn processar_eventos_lote_no(srv: &Arc<Srv>, no: &str, aceitos: &[Valu
             Some("conta.estado") => processar_conta_estado(srv, no, ev).await,
             Some("perfil.login") => processar_perfil_login(srv, no, ev).await,
             Some("limite") => crate::agentes_limites::processar_evento_limite(srv, no, ev).await,
+            Some("sessao.estado") => {
+                crate::agentes_limites::ao_sessao_estado(srv, no, ev, &sessoes_com_limite).await;
+            }
             Some("turno.fim") => {
                 processar_turno_fim(srv, no, ev).await;
                 // : conclusão automática da conversa ligada à sessão.
@@ -4898,6 +4943,14 @@ async fn processar_conta_estado(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
             )
             .await;
         }
+        crate::agentes_limites::disparar_failover_conta_indisponivel(
+            srv,
+            no_id,
+            &conta_id,
+            sessao_ev,
+            "verificacao_pendente",
+        )
+        .await;
         return;
     }
 
@@ -4995,6 +5048,16 @@ async fn processar_conta_estado(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
                 "suspeita_renovacao_concorrente=1",
             )
             .await;
+            if let Some(sid) = sessao_ev.filter(|s| util::id_valido(s)) {
+                crate::agentes_limites::disparar_failover_conta_indisponivel(
+                    srv,
+                    no_id,
+                    &conta_id,
+                    Some(sid),
+                    "falta_login",
+                )
+                .await;
+            }
             return;
         }
 
@@ -5052,6 +5115,14 @@ async fn processar_conta_estado(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
             )
             .await;
         }
+        crate::agentes_limites::disparar_failover_conta_indisponivel(
+            srv,
+            no_id,
+            &conta_id,
+            sessao_ev,
+            "falta_login",
+        )
+        .await;
         return;
     }
 
@@ -5078,6 +5149,10 @@ async fn processar_conta_estado(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
                 srv.agentes.registrar_sessao_saudavel(no_id, perfil, sid);
             }
             let _ = recomputar_estado_conta(srv, &conta_id).await;
+            if estado_local_atual != "pronto" {
+                srv.agentes.limpar_recuperacao_paradas();
+                srv.agentes.acordar_esperas.notify_one();
+            }
             if saiu_de_verificacao.is_some() {
                 notificar_conta_estado_conversas(
                     srv, no_id, perfil, &provedor, &conta_id, false, None, sessao_ev,

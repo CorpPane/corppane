@@ -745,6 +745,18 @@ pub(crate) async fn origem_plugins_atual(srv: &Srv) -> Option<String> {
         .map(|a| crate::c4_plugins::origem_plugins(&a))
 }
 
+/// Origem da hospedagem por caminho (`https://<host_hospedagem>`) para o `frame-src` da casca
+/// quando o portal embute apps no palco ("Abrir ao lado").
+pub(crate) async fn origem_caminho_atual(srv: &Srv) -> Option<String> {
+    if srv.nucleo().is_none() {
+        return None;
+    }
+    dominios(srv)
+        .await
+        .caminho
+        .map(|h| format!("https://{h}"))
+}
+
 /// E1: host de um publicado (Domínio 2 ou domínio próprio liberado), para o servidor de
 /// conteúdo estático (`c4_estatico::servir`). `portal` é o domínio do portal, para o `303` ao
 /// lançador quando falta sessão (`C4-29.1`).
@@ -1103,6 +1115,20 @@ async fn entrar_post(
     // com o `modo_embutido` gravado no bilhete é conferida no CAS do repositório.
     let modo_embutido = matches!(ped.tipo, HostIsolado::App(_))
         && origin.as_deref() == Some(origem_propria.as_str());
+    let mut sec_fetch_site = texto(&cab, "sec-fetch-site");
+    // Em navegação de formulário dentro de iframe (`Sec-Fetch-Dest: iframe`), o Chromium percorre
+    // os frames ancestrais (portal) ao calcular `Sec-Fetch-Site`, enviando `same-site`/`cross-site`
+    // mesmo quando o `<form>` foi submetido pelo próprio `Origin == origem_propria`.
+    if modo_embutido
+        && texto(&cab, "sec-fetch-dest")
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("iframe"))
+        && sec_fetch_site
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("same-site") || v.eq_ignore_ascii_case("cross-site"))
+    {
+        sec_fetch_site = Some("same-origin".to_owned());
+    }
     let content_type = texto(&cab, "content-type");
     validar_requisicao_entrar(&RequisicaoEntrar {
         metodo: "POST".to_owned(),
@@ -1110,7 +1136,7 @@ async fn entrar_post(
         content_type: content_type.clone(),
         tamanho_corpo: corpo.len(),
         origin,
-        sec_fetch_site: texto(&cab, "sec-fetch-site"),
+        sec_fetch_site,
         modo_embutido,
         origem_portal,
         origem_propria_host: origem_propria,
@@ -1171,17 +1197,31 @@ pub(crate) async fn entrar_por_caminho(
             false,
         )
     })?;
+    let origem_propria = format!("https://{}", alvo.host);
+    let origin = texto(cab, "origin");
+    let modo_embutido = origin.as_deref() == Some(origem_propria.as_str());
+    let mut sec_fetch_site = texto(cab, "sec-fetch-site");
+    if modo_embutido
+        && texto(cab, "sec-fetch-dest")
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("iframe"))
+        && sec_fetch_site
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("same-site") || v.eq_ignore_ascii_case("cross-site"))
+    {
+        sec_fetch_site = Some("same-origin".to_owned());
+    }
     let content_type = texto(cab, "content-type");
     validar_requisicao_entrar(&RequisicaoEntrar {
         metodo: "POST".to_owned(),
         query: uri.query().map(str::to_owned),
         content_type: content_type.clone(),
         tamanho_corpo: corpo.len(),
-        origin: texto(cab, "origin"),
-        sec_fetch_site: texto(cab, "sec-fetch-site"),
-        modo_embutido: false,
+        origin,
+        sec_fetch_site,
+        modo_embutido,
         origem_portal: format!("https://{portal}"),
-        origem_propria_host: format!("https://{}", alvo.host),
+        origem_propria_host: origem_propria,
     })
     .map_err(erro_c4)?;
     let bilhete = extrair_bilhete_corpo_entrar(content_type.as_deref().unwrap_or_default(), corpo)
@@ -1194,7 +1234,7 @@ pub(crate) async fn entrar_por_caminho(
             &EntradaConsumirBilhete {
                 bilhete_claro: bilhete.expor().to_owned(),
                 host_requisicao: alvo.host.clone(),
-                modo_embutido_esperado: false,
+                modo_embutido_esperado: modo_embutido,
                 epoca_seguranca_global_atual: epoca,
                 ttl_sessao_s: None,
             },
@@ -1259,6 +1299,51 @@ async fn embutir(
     let html = format!(
         "<!DOCTYPE html><html lang=\"pt-BR\" data-portal=\"{}\"><head><meta charset=\"utf-8\"><title>Abrindo</title></head><body><form id=\"f\" method=\"post\" action=\"/_nucleo/entrar\" enctype=\"application/x-www-form-urlencoded\"><input type=\"hidden\" name=\"bilhete\" value=\"\"></form><script>{EMBUTIR_JS}</script></body></html>",
         esc(&portal)
+    );
+    Ok(aplicar(
+        resposta("text/html; charset=utf-8", html.into_bytes()),
+        &cab_emb,
+    ))
+}
+
+/// `GET /<nome>/_nucleo/embutir` na hospedagem por caminho: página mínima de handshake CHIPS
+/// (`C4-06.2`) com `frame-ancestors` travado exclusivamente no portal e `form` para
+/// `/<nome>/_nucleo/entrar`.
+pub(crate) async fn embutir_por_caminho(
+    srv: &Srv,
+    alvo: &AlvoCaminho,
+    nome: &str,
+    metodo: &Method,
+    uri: &Uri,
+) -> Result<Response, ErroApi> {
+    let permitido = if slug_app_ok(nome) {
+        let nucleo = nucleo_arc(srv)?;
+        matches!(
+            nucleo.c4.obter_app(nome).await.map_err(erro_c4)?,
+            Some(a) if a.estado == "no_ar"
+        )
+    } else {
+        false
+    };
+    validar_requisicao_embutir(metodo.as_str(), uri.query(), permitido).map_err(erro_borda)?;
+    let portal = alvo.portal.as_deref().ok_or_else(|| {
+        ErroApi::novo(
+            503,
+            "hospedagem.dominio_portal_ausente",
+            "Domínio do portal não configurado.",
+            false,
+        )
+    })?;
+    let origem_portal = format!("https://{portal}");
+    let cab_emb = gerar_cabecalhos_seguros(&ClasseRotaCsp::PaginaEmbutir {
+        hash_script_sha256: hash_csp(EMBUTIR_JS),
+        origem_portal: origem_portal.clone(),
+    })
+    .map_err(erro_c4)?;
+    let html = format!(
+        "<!DOCTYPE html><html lang=\"pt-BR\" data-portal=\"{}\"><head><meta charset=\"utf-8\"><title>Abrindo</title></head><body><form id=\"f\" method=\"post\" action=\"/{}/_nucleo/entrar\" enctype=\"application/x-www-form-urlencoded\"><input type=\"hidden\" name=\"bilhete\" value=\"\"></form><script>{EMBUTIR_JS}</script></body></html>",
+        esc(&origem_portal),
+        esc(nome)
     );
     Ok(aplicar(
         resposta("text/html; charset=utf-8", html.into_bytes()),

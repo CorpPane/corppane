@@ -6388,3 +6388,419 @@ async fn trava_vencida_nao_rearma_por_leitura_abaixo_de_100() {
     assert_eq!(eg_d5, "livre");
     assert_eq!(vef_d5, None);
 }
+
+// =========================================================================
+// Failover em `falta_login` / `verificacao_pendente`, troca preventiva antes
+// de enviar / Retentar (`fila.soltar`), varredura de `parada_no_limite` e
+// fallback cross-provedor sem lista `reserva` (incidente 27/12/2026).
+// =========================================================================
+
+#[tokio::test]
+async fn falta_login_pre_envio_retentar_recuperacao_paradas_e_cross_sem_reserva() {
+    let amb = Ambiente::novo().await;
+    let pool = amb.srv.banco.pool_nucleo();
+    let agora = util::agora_unix();
+    let no = "no-fl-2712";
+
+    let log_no = amb
+        .registrar_no(no, "ana@exemplo.com", &[], move |nome, dados| match nome {
+            "sessao.abrir" => json!({
+                "ok": true,
+                "resultado": {
+                    "sessao": "s-fl-cross-nova",
+                    "estado": "livre",
+                    "agente": dados["agente"],
+                    "perfil": dados["perfil"]
+                }
+            }),
+            "sessao.trocar_perfil" => json!({
+                "ok": true,
+                "resultado": {
+                    "perfil_novo": dados["perfil"],
+                    "reiniciou_processo": false,
+                    "sessao_acp_renovada": true
+                }
+            }),
+            _ => json!({ "ok": true, "resultado": { "ok": true } }),
+        })
+        .await;
+
+    // 2 contas Claude: A na fila explícita (`wahyahw`), B automática (`awjj`, fora de agentes_fila_itens).
+    amb.inserir_conta_pronta(
+        "ct_fl_cl_a",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "claude",
+        "wahyahw",
+        "dono",
+        no,
+        "p-fl-cl-a",
+    )
+    .await;
+    amb.inserir_conta_pronta(
+        "ct_fl_cl_b",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "claude",
+        "awjj",
+        "dono",
+        no,
+        "p-fl-cl-b",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO agentes_fila_config \
+         (pessoa, troca_automatica, retornar_a_primaria, esperar_no_limite, estrategia, \
+          aviso_troca_versao, aviso_troca_aceito_em, etag, atualizado_em) \
+         VALUES ('ana@exemplo.com', 1, 0, 0, 'renova_primeiro', 'v1', ?1, 'etag-fl-1234', ?1)",
+    )
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agentes_fila_itens (pessoa, conta_id, posicao, entra) \
+         VALUES ('ana@exemplo.com', 'ct_fl_cl_a', 1, 1)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // --- 1. Lote real do motor (`conta.estado falta_login` sem `sessao` + `sessao.estado parada_no_limite`)
+    //        deve migrar a sessão imediatamente de `ct_fl_cl_a` -> `ct_fl_cl_b` e retomar com contexto. ---
+    amb.srv
+        .banco
+        .gravar(
+            SESSOES,
+            "s-fl-1",
+            &json!({
+                "sessao": "s-fl-1",
+                "no": no,
+                "dono_sessao": "ana@exemplo.com",
+                "pasta": amb.pasta_trabalho,
+                "estado": "parada_no_limite",
+                "motivo": "falta_login",
+                "agente": "claude",
+                "modelo": "opus",
+                "perfil": "p-fl-cl-a",
+            }),
+        )
+        .unwrap();
+    servico::agentes_contas::registrar_conta_da_conversa(
+        &amb.srv,
+        "s-fl-1",
+        "ana@exemplo.com",
+        no,
+        "claude",
+        "ct_fl_cl_a",
+        "padrao",
+    )
+    .await
+    .unwrap();
+
+    log_no.lock().unwrap().clear();
+    processar_eventos_lote_no(
+        &amb.srv,
+        no,
+        &[
+            json!({
+                "nome": "conta.estado",
+                "dados": { "perfil": "p-fl-cl-a", "autenticado": false, "falta_login": true }
+            }),
+            json!({
+                "nome": "sessao.estado",
+                "sessao": "s-fl-1",
+                "dados": { "estado": "parada_no_limite", "motivo": "falta_login" }
+            }),
+        ],
+    )
+    .await;
+
+    let mut cid_1 = String::new();
+    for _ in 0..100 {
+        cid_1 = sqlx::query_scalar(
+            "SELECT conta_id FROM agentes_contas_conversas WHERE sessao_id = 's-fl-1'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if cid_1 == "ct_fl_cl_b" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        cid_1, "ct_fl_cl_b",
+        "falta_login deve migrar imediatamente para a conta livre da fila automática"
+    );
+    let est_a: String =
+        sqlx::query_scalar("SELECT estado_conta FROM agentes_contas WHERE conta_id = 'ct_fl_cl_a'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(est_a, "login_vencido");
+    let cmds_1 = log_no.lock().unwrap().clone();
+    assert!(
+        cmds_1.iter().any(|c| c["nome"] == "sessao.trocar_perfil"
+            && c["dados"]["sessao"] == "s-fl-1"
+            && c["dados"]["perfil"] == "p-fl-cl-b"),
+        "esperava sessao.trocar_perfil para p-fl-cl-b: {cmds_1:?}"
+    );
+    assert!(
+        cmds_1
+            .iter()
+            .any(|c| c["nome"] == "fila.soltar" && c["dados"]["sessao"] == "s-fl-1"),
+        "esperava fila.soltar apos failover por falta_login: {cmds_1:?}"
+    );
+
+    // --- 2. Troca preventiva antes de `sessao.enviar` em sessão `dormindo` presa na conta com `login_vencido`. ---
+    amb.srv
+        .banco
+        .gravar(
+            SESSOES,
+            "s-fl-dormindo",
+            &json!({
+                "sessao": "s-fl-dormindo",
+                "no": no,
+                "dono_sessao": "ana@exemplo.com",
+                "pasta": amb.pasta_trabalho,
+                "estado": "dormindo",
+                "agente": "claude",
+                "modelo": "opus",
+                "perfil": "p-fl-cl-a",
+            }),
+        )
+        .unwrap();
+    servico::agentes_contas::registrar_conta_da_conversa(
+        &amb.srv,
+        "s-fl-dormindo",
+        "ana@exemplo.com",
+        no,
+        "claude",
+        "ct_fl_cl_a",
+        "padrao",
+    )
+    .await
+    .unwrap();
+
+    log_no.lock().unwrap().clear();
+    let r_env = req(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-fl-dormindo/mensagens",
+        TOK_ANA,
+        Some(&json!({ "texto": "acorda na conta boa" })),
+    )
+    .await;
+    assert_eq!(r_env.status, 200, "{}", r_env.texto());
+    let cid_dorm: String = sqlx::query_scalar(
+        "SELECT conta_id FROM agentes_contas_conversas WHERE sessao_id = 's-fl-dormindo'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(cid_dorm, "ct_fl_cl_b");
+    let cmds_2 = log_no.lock().unwrap().clone();
+    let idx_troca = cmds_2
+        .iter()
+        .position(|c| c["nome"] == "sessao.trocar_perfil" && c["dados"]["perfil"] == "p-fl-cl-b")
+        .expect("deve trocar perfil antes de enviar");
+    let idx_env = cmds_2
+        .iter()
+        .position(|c| c["nome"] == "sessao.enviar" && c["dados"]["sessao"] == "s-fl-dormindo")
+        .expect("deve enviar a mensagem");
+    assert!(
+        idx_troca < idx_env,
+        "sessao.trocar_perfil deve ocorrer ANTES de sessao.enviar: {cmds_2:?}"
+    );
+
+    // --- 3. Botão Retentar (`POST /api/v1/sessoes/{s}/fila/soltar`) em sessão `parada_no_limite`
+    //        na conta `login_vencido` faz failover e retoma automaticamente. ---
+    amb.srv
+        .banco
+        .gravar(
+            SESSOES,
+            "s-fl-retentar",
+            &json!({
+                "sessao": "s-fl-retentar",
+                "no": no,
+                "dono_sessao": "ana@exemplo.com",
+                "pasta": amb.pasta_trabalho,
+                "estado": "parada_no_limite",
+                "motivo": "falta_login",
+                "agente": "claude",
+                "modelo": "opus",
+                "perfil": "p-fl-cl-a",
+            }),
+        )
+        .unwrap();
+    servico::agentes_contas::registrar_conta_da_conversa(
+        &amb.srv,
+        "s-fl-retentar",
+        "ana@exemplo.com",
+        no,
+        "claude",
+        "ct_fl_cl_a",
+        "padrao",
+    )
+    .await
+    .unwrap();
+
+    log_no.lock().unwrap().clear();
+    let r_solt = req(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-fl-retentar/fila/soltar",
+        TOK_ANA,
+        None,
+    )
+    .await;
+    assert_eq!(r_solt.status, 200, "{}", r_solt.texto());
+    assert_eq!(r_solt.json()["resultado"]["failover"], true);
+    let cid_ret: String = sqlx::query_scalar(
+        "SELECT conta_id FROM agentes_contas_conversas WHERE sessao_id = 's-fl-retentar'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(cid_ret, "ct_fl_cl_b");
+
+    // --- 4. Varredura `recuperar_sessoes_paradas_no_limite` destrava sessões já presas em `parada_no_limite`
+    //        sem nenhuma linha em `agenda_esperas_limite`. ---
+    amb.srv
+        .banco
+        .gravar(
+            SESSOES,
+            "s-fl-presa",
+            &json!({
+                "sessao": "s-fl-presa",
+                "no": no,
+                "dono_sessao": "ana@exemplo.com",
+                "pasta": amb.pasta_trabalho,
+                "estado": "parada_no_limite",
+                "motivo": "falta_login",
+                "agente": "claude",
+                "modelo": "opus",
+                "perfil": "p-fl-cl-a",
+            }),
+        )
+        .unwrap();
+    servico::agentes_contas::registrar_conta_da_conversa(
+        &amb.srv,
+        "s-fl-presa",
+        "ana@exemplo.com",
+        no,
+        "claude",
+        "ct_fl_cl_a",
+        "padrao",
+    )
+    .await
+    .unwrap();
+    let (rec_qtd, _, _) =
+        servico::agentes_limites::recuperar_sessoes_paradas_no_limite(&amb.srv).await;
+    assert!(
+        rec_qtd >= 1,
+        "varredura deve recuperar sessão presa em parada_no_limite"
+    );
+    let cid_presa: String = sqlx::query_scalar(
+        "SELECT conta_id FROM agentes_contas_conversas WHERE sessao_id = 's-fl-presa'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(cid_presa, "ct_fl_cl_b");
+
+    // --- 5. Sem conta livre no provedor atual e sem lista `reserva` (chat manual não-rotina),
+    //        faz fallback cross-provedor automático para outro provedor saudável (`antigravity`). ---
+    sqlx::query(
+        "UPDATE agentes_contas_perfis SET estado_local = 'sem_login', motivo_local = 'sem_login' \
+          WHERE conta_id = 'ct_fl_cl_b' AND no_id = ?1",
+    )
+    .bind(no)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE agentes_contas SET estado_tecnico = 'login_vencido', estado_conta = 'login_vencido' \
+          WHERE conta_id = 'ct_fl_cl_b'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    amb.inserir_conta_pronta(
+        "ct_fl_agy_1",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "antigravity",
+        "agy-livre",
+        "dono",
+        no,
+        "p-fl-agy-1",
+    )
+    .await;
+
+    amb.srv
+        .banco
+        .gravar(
+            SESSOES,
+            "s-fl-cross",
+            &json!({
+                "sessao": "s-fl-cross",
+                "no": no,
+                "dono_sessao": "ana@exemplo.com",
+                "pasta": amb.pasta_trabalho,
+                "estado": "parada_no_limite",
+                "motivo": "falta_login",
+                "agente": "claude",
+                "modelo": "opus",
+                "perfil": "p-fl-cl-a",
+            }),
+        )
+        .unwrap();
+    servico::agentes_contas::registrar_conta_da_conversa(
+        &amb.srv,
+        "s-fl-cross",
+        "ana@exemplo.com",
+        no,
+        "claude",
+        "ct_fl_cl_a",
+        "padrao",
+    )
+    .await
+    .unwrap();
+
+    log_no.lock().unwrap().clear();
+    processar_eventos_lote_no(
+        &amb.srv,
+        no,
+        &[json!({
+            "nome": "sessao.estado",
+            "sessao": "s-fl-cross",
+            "dados": { "estado": "parada_no_limite", "motivo": "falta_login" }
+        })],
+    )
+    .await;
+
+    let mut sub_cross = None;
+    for _ in 0..100 {
+        if let Ok(Some(s)) = amb.srv.banco.ler::<Value>(SESSOES, "s-fl-cross")
+            && let Some(nova) = s["substituida_por"].as_str()
+        {
+            sub_cross = Some(nova.to_owned());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        sub_cross.as_deref(),
+        Some("s-fl-cross-nova"),
+        "sem conta Claude livre e sem reserva, deve migrar cross-provedor para antigravity"
+    );
+    let cmds_cross = log_no.lock().unwrap().clone();
+    assert!(
+        cmds_cross.iter().any(|c| c["nome"] == "sessao.abrir"
+            && c["dados"]["agente"] == "antigravity"
+            && c["dados"]["perfil"] == "p-fl-agy-1"),
+        "esperava sessao.abrir no antigravity: {cmds_cross:?}"
+    );
+}

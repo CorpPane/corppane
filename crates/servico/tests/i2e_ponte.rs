@@ -2008,6 +2008,33 @@ async fn k_app_pelo_caminho_redireciona_e_troca() {
         "{}",
         texto(&r)
     );
+    // Etapa 2 + palco embutido por caminho: GET /achados/_nucleo/embutir + bilhete modo_embutido
+    // + POST /achados/_nucleo/entrar com Origin do próprio app e Sec-Fetch-Dest: iframe (same-site).
+    let r = pedir_host(
+        amb.porta,
+        "GET",
+        "/achados/_nucleo/embutir",
+        HOST_CAMINHO,
+        &[],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    assert!(
+        texto(&r).contains("action=\"/achados/_nucleo/entrar\""),
+        "{}",
+        texto(&r)
+    );
+    assert!(
+        r.h("content-security-policy")
+            .unwrap_or_default()
+            .contains(&format!("frame-ancestors {ORIGEM_PORTAL}")),
+        "{:?}",
+        r.h("content-security-policy")
+    );
+    assert!(r.h("x-frame-options").is_none());
+
     let r = pedir(
         amb.porta,
         "POST",
@@ -2016,8 +2043,37 @@ async fn k_app_pelo_caminho_redireciona_e_troca() {
         Some(r#"{"modo_embutido":true}"#),
     )
     .await;
-    assert_eq!(r.status, 400, "{}", texto(&r));
-    assert_eq!(r.codigo(), "hospedagem.embutido_indisponivel");
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    let b_emb = r.json()["bilhete"].as_str().unwrap().to_owned();
+    let t_emb = pedir_host(
+        amb.porta,
+        "POST",
+        "/achados/_nucleo/entrar",
+        HOST_CAMINHO,
+        &[
+            par("Origin", ORIGEM_CAMINHO),
+            par("Sec-Fetch-Dest", "iframe"),
+            par("Sec-Fetch-Site", "same-site"),
+        ],
+        Some(FORM),
+        &format!("bilhete={b_emb}"),
+    )
+    .await;
+    assert_eq!(t_emb.status, 303, "{}", texto(&t_emb));
+    assert_eq!(t_emb.h("location"), Some("/achados/"));
+    let set_emb = t_emb.h("set-cookie").unwrap_or_default().to_owned();
+    assert!(set_emb.starts_with("__Secure-app_achados="), "{set_emb}");
+    for parte in [
+        "; HttpOnly",
+        "; Secure",
+        "; SameSite=None",
+        "; Partitioned",
+        "; Path=/achados/",
+    ] {
+        assert!(set_emb.contains(parte), "{parte}: {set_emb}");
+    }
+    assert!(!set_emb.to_ascii_lowercase().contains("domain="), "{set_emb}");
+
     let r = pedir(
         amb.porta,
         "POST",
@@ -2083,6 +2139,18 @@ async fn k_app_pelo_caminho_redireciona_e_troca() {
         .expect("achados na lista");
     assert_eq!(a["url"], "https://app.exemplo.invalid/achados/", "{a}");
     assert_eq!(a["origem_app"], ORIGEM_CAMINHO, "{a}");
+    assert_eq!(a["palco_liberado"], true, "{a}");
+    assert_eq!(a["modo_abertura"], "aba_isolada", "{a}");
+    // A casca do portal inclui o host por caminho no `frame-src` para permitir o iframe do palco.
+    let casca = pedir(amb.porta, "GET", "/", &[], None).await;
+    assert!(
+        casca
+            .h("content-security-policy")
+            .unwrap_or_default()
+            .contains(&format!("frame-src 'self' {ORIGEM_CAMINHO}")),
+        "{:?}",
+        casca.h("content-security-policy")
+    );
 }
 
 /// Sessão `__Secure-app_achados` pelo caminho (bilhete de `ana` + troca); devolve `nome=valor`.
@@ -2310,9 +2378,11 @@ async fn k_proxy_do_app_pelo_caminho() {
         .unwrap_or_default();
     assert!(csp.iter().any(|c| c == "default-src 'self'"), "{csp:?}");
     assert!(
-        csp.iter().any(|c| c.contains("frame-ancestors 'none'")),
+        csp.iter()
+            .any(|c| c.contains(&format!("frame-ancestors {ORIGEM_PORTAL}"))),
         "{csp:?}"
     );
+    assert!(r.h("x-frame-options").is_none());
     assert_eq!(r.h("x-content-type-options"), Some("nosniff"));
     assert!(r.h("x-segredo").is_none());
 
@@ -2403,6 +2473,15 @@ async fn k_proxy_do_app_pelo_caminho() {
     .await;
     assert_eq!(r.status, 200, "{}", texto(&r));
     assert_eq!(r.h("cache-control"), Some("public, max-age=600"));
+    let csp_pub = r
+        .cab
+        .get("content-security-policy")
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        csp_pub.iter().any(|c| c.contains("frame-ancestors 'none'")),
+        "{csp_pub:?}"
+    );
     let pedido = vistos.lock().unwrap()[antes].clone();
     assert!(cab_pedido(&pedido, "cookie").is_empty(), "{pedido}");
     assert!(

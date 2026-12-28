@@ -13,6 +13,7 @@
 import {
   dominioRaiz,
   ehIpPrivadoOuReservado,
+  ehIpRedeLocalPermitida,
   filtrarCookiesPorDominios,
   filtrarStoragePorDominios,
   hostCasaComDominios,
@@ -1306,13 +1307,15 @@ export function criarExecutorAcoes({
   }
 
   async function validarDestinoNavegacaoOuErro(urlCru, cfg) {
-    const v = validarUrlNavegacao(urlCru, cfg.allowlist_transfer);
+    const permitirRedePrivada = Boolean(cfg.permitir_rede_privada);
+    const v = validarUrlNavegacao(urlCru, cfg.allowlist_transfer, { permitirRedePrivada });
     if (!v.ok) throw new Error(v.erro);
     if (cfg.dominios_bloqueados.length > 0 && hostCasaComDominios(v.host, cfg.dominios_bloqueados)) {
       throw new Error(`Domínio bloqueado pela pessoa: ${v.host}`);
     }
     const dnsRes = await validarDnsUrl(v.url, {
       allowlistTransfer: cfg.allowlist_transfer,
+      permitirRedePrivada,
       resolverDns,
       fetchImpl,
     });
@@ -1324,6 +1327,7 @@ export function criarExecutorAcoes({
     const monitor = {
       allowlistTransfer: cfg.allowlist_transfer || [],
       dominiosBloqueados: cfg.dominios_bloqueados || [],
+      permitirRedePrivada: Boolean(cfg.permitir_rede_privada),
       violacao: null,
     };
     monitoramentoNavegacao.set(tabId, monitor);
@@ -1331,6 +1335,13 @@ export function criarExecutorAcoes({
       await chromeApi.debugger.sendCommand({ tabId }, 'Network.enable', {}).catch(() => {});
     }
     return monitor;
+  }
+
+  function ipBloqueadoPorSsrfCdp(ip, urlStr, monitor) {
+    if (!ip || !ehIpPrivadoOuReservado(ip)) return false;
+    if (urlAutorizadaNaAllowlist(urlStr, monitor.allowlistTransfer)) return false;
+    if (monitor.permitirRedePrivada && ehIpRedeLocalPermitida(ip)) return false;
+    return true;
   }
 
   function urlAutorizadaNaAllowlist(urlStr, allowlistTransfer) {
@@ -1348,18 +1359,19 @@ export function criarExecutorAcoes({
   function verificarEventoSsrfCdp(tabId, method, params, monitor) {
     if (!monitor || monitor.violacao) return;
     let violacao = null;
+    const opcNav = { permitirRedePrivada: Boolean(monitor.permitirRedePrivada) };
 
     if (method === 'Network.requestWillBeSent') {
       const redir = params?.redirectResponse;
       if (redir) {
         const ipRedir = String(redir.remoteIPAddress || '').trim();
-        if (ipRedir && ehIpPrivadoOuReservado(ipRedir) && !urlAutorizadaNaAllowlist(redir.url || '', monitor.allowlistTransfer)) {
+        if (ipBloqueadoPorSsrfCdp(ipRedir, redir.url || '', monitor)) {
           violacao = `Destino privado, loopback ou interno bloqueado pela política R12 (CDP remoteIPAddress: ${ipRedir}).`;
         }
       }
       const reqUrl = String(params?.request?.url || '').trim();
       if (!violacao && reqUrl && !ehUrlInternaSemRede(reqUrl) && (redir || params?.type === 'Document')) {
-        const vReq = validarUrlNavegacao(reqUrl, monitor.allowlistTransfer);
+        const vReq = validarUrlNavegacao(reqUrl, monitor.allowlistTransfer, opcNav);
         if (!vReq.ok) {
           violacao = redir ? `Redirecionamento bloqueado pela política R12: ${vReq.erro}` : vReq.erro;
         } else if (monitor.dominiosBloqueados.length > 0 && hostCasaComDominios(vReq.host, monitor.dominiosBloqueados)) {
@@ -1370,10 +1382,10 @@ export function criarExecutorAcoes({
       const resp = params?.response || {};
       const respUrl = String(resp.url || '').trim();
       const ipResp = String(resp.remoteIPAddress || '').trim();
-      if (ipResp && ehIpPrivadoOuReservado(ipResp) && !urlAutorizadaNaAllowlist(respUrl, monitor.allowlistTransfer)) {
+      if (ipBloqueadoPorSsrfCdp(ipResp, respUrl, monitor)) {
         violacao = `Destino privado, loopback ou interno bloqueado pela política R12 (CDP remoteIPAddress: ${ipResp}).`;
       } else if (params?.type === 'Document' && respUrl && !ehUrlInternaSemRede(respUrl)) {
-        const vResp = validarUrlNavegacao(respUrl, monitor.allowlistTransfer);
+        const vResp = validarUrlNavegacao(respUrl, monitor.allowlistTransfer, opcNav);
         if (!vResp.ok) {
           violacao = vResp.erro;
         }
@@ -1517,7 +1529,8 @@ export function criarExecutorAcoes({
   async function baixarArquivoSeguroPassoUnico(urlInicial, cfgInicial, params, contexto, estadoAprov) {
     let cfgAtual = cfgInicial;
     const validarAlvoHop = async (urlCru, prefixoErro) => {
-      const vHop = validarUrlNavegacao(urlCru, cfgAtual.allowlist_transfer);
+      const permitirRedePrivada = Boolean(cfgAtual.permitir_rede_privada);
+      const vHop = validarUrlNavegacao(urlCru, cfgAtual.allowlist_transfer, { permitirRedePrivada });
       if (!vHop.ok) {
         throw new Error(`${prefixoErro}: ${vHop.erro}`);
       }
@@ -1533,6 +1546,7 @@ export function criarExecutorAcoes({
       }
       const dnsHop = await validarDnsUrl(vHop.url, {
         allowlistTransfer: cfgAtual.allowlist_transfer,
+        permitirRedePrivada,
         resolverDns,
         fetchImpl,
       });
@@ -1953,6 +1967,7 @@ export function criarExecutorAcoes({
               abas_total: abas.length,
               aba_ativa: ativa ? { id: ativa.id, titulo: ativa.title || '', url: ativa.url || '' } : null,
               allowlist_transfer: [...cfg.allowlist_transfer],
+              permitir_rede_privada: Boolean(cfg.permitir_rede_privada),
               mensageiros_protegidos: [...(cfg.mensageiros_protegidos || [])],
               muse_aprovacao: ehAcessoTotal(cfg) ? 'tudo' : normalizarPoliticaAprovacaoMuse(cfg.muse_aprovacao),
               muse_auto_aprovar: Boolean(ehAcessoTotal(cfg) || cfg.muse_auto_aprovar),

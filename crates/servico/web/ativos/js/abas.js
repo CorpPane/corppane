@@ -195,7 +195,7 @@ export class GerenciadorAbas {
       else this.render();
       return existe.aba;
     }
-    if (existe && dividir && (def.vista || def.caminho) && this.ehDesktopLargo()) {
+    if (existe && dividir && (def.vista || def.caminho || def.slug) && this.ehDesktopLargo()) {
       this.garantirSplit('h');
       const destino = this.paineis[1] || this.paineis[0];
       if (existe.painel.id !== destino.id && existe.painel.abas.length > 1) {

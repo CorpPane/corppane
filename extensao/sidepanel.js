@@ -900,6 +900,8 @@ function renderizar(estado) {
   if (chkDom) chkDom.checked = Boolean(cfg.perguntar_dominio_novo);
   const chkDbg = document.getElementById('chk-usar-debugger');
   if (chkDbg) chkDbg.checked = Boolean(cfg.usar_debugger);
+  const chkPriv = document.getElementById('chk-permitir-rede-privada');
+  if (chkPriv) chkPriv.checked = Boolean(cfg.permitir_rede_privada);
 
   renderizarListaDominios('lista-allowlist', cfg.allowlist_transfer, async (dom) => {
     const proxima = cfg.allowlist_transfer.filter((d) => d !== dom);
@@ -1297,12 +1299,20 @@ function vincularEventos() {
     await carregarEstado();
   });
 
+  document.getElementById('chk-permitir-rede-privada')?.addEventListener('change', async (ev) => {
+    await ponte.enviar({
+      tipo: 'ORQ_SALVAR_CONFIG',
+      parcial: { permitir_rede_privada: Boolean(ev.target.checked) },
+    });
+    await carregarEstado();
+  });
+
   document.getElementById('form-allowlist')?.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const inp = document.getElementById('inp-allowlist');
     const entrada = normalizarEntradaAllowlist(inp?.value || '');
     if (!entrada) {
-      mostrarAviso('Informe um domínio válido (ex.: arquivos.exemplo.com) ou 127.0.0.1:porta.', 'erro');
+      mostrarAviso('Informe um domínio válido, localhost[:porta], IP local (127.x/10.x/172.16-31.x/192.168.x) ou *.local.', 'erro');
       return;
     }
     mostrarAviso('');

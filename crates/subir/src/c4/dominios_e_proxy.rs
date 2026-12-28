@@ -1382,8 +1382,8 @@ pub fn nome_cookie_sessao_caminho(publicado: bool, slug: &str) -> String {
 }
 
 /// `Set-Cookie` da sessão na hospedagem por caminho: `__Secure-{app,pub}_<slug>`,
-/// `HttpOnly; Secure; SameSite=Lax; Path=/<slug>/`, sem `Domain` (fica só no host por caminho e
-/// só sob o prefixo do nome). App embutido (CHIPS) e prévia isolada não existem nesse modo.
+/// `HttpOnly; Secure; SameSite=Lax; Path=/<slug>/` (ou `SameSite=None; Partitioned; Path=/<slug>/`
+/// para app embutido no palco do portal), sem `Domain`. Prévia isolada não existe nesse modo.
 pub fn formatar_set_cookie_sessao_caminho(
     alvo: &AlvoCookieSessao,
     sid: &str,
@@ -1412,6 +1412,15 @@ pub fn formatar_set_cookie_sessao_caminho(
                 nome_cookie_sessao_caminho(false, slug)
             ))
         }
+        AlvoCookieSessao::AppEmbutido { slug } => {
+            if !validar_slug_com_max(slug, 32) {
+                return Err(slug_invalido());
+            }
+            Ok(format!(
+                "{}={sid}; HttpOnly; Secure; SameSite=None; Partitioned; Path=/{slug}/",
+                nome_cookie_sessao_caminho(false, slug)
+            ))
+        }
         AlvoCookieSessao::Publicado { slug, max_age_s } => {
             if !validar_slug_com_max(slug, 41) {
                 return Err(slug_invalido());
@@ -1433,13 +1442,11 @@ pub fn formatar_set_cookie_sessao_caminho(
                 )),
             }
         }
-        AlvoCookieSessao::AppEmbutido { .. } | AlvoCookieSessao::PreviaIsolada { .. } => {
-            Err(ErroC4::entrada_invalida(
-                ERRO_HOSPEDAGEM_BILHETE_INVALIDO,
-                "App embutido e prévia isolada não existem na hospedagem por caminho.",
-            )
-            .com_regra("C4-04.4"))
-        }
+        AlvoCookieSessao::PreviaIsolada { .. } => Err(ErroC4::entrada_invalida(
+            ERRO_HOSPEDAGEM_BILHETE_INVALIDO,
+            "Prévia isolada não existe na hospedagem por caminho.",
+        )
+        .com_regra("C4-04.4")),
     }
 }
 

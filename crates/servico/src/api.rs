@@ -3185,6 +3185,10 @@ pub(crate) async fn enviar_na_sessao(
     crate::agentes_concessoes::verificar_teto_pessoa_da_sessao(srv, s)
         .await
         .map_err(caixa)?;
+    // Troca preventiva antes de acordar/enviar: se a conta vinculada à sessão está sem login,
+    // pendente de verificação, pausada ou limitada e há outra conta saudável na fila, migra já
+    // sem desperdiçar turno na conta indisponível.
+    let _ = crate::agentes_limites::assegurar_conta_saudavel_antes_de_enviar(srv, s, &a.pessoa).await;
     // M11 (revisão R1) / C10-24.2 / C6-20.2: se `retornar_a_primaria = 1` e a conversa
     // estava em `contingencia`, tenta devolver à conta primária antes de enviar (sob `_trava_sessao`).
     crate::agentes_limites::tentar_retornar_a_primaria_antes_de_enviar(srv, s, &a.pessoa).await;
@@ -3443,6 +3447,11 @@ pub(crate) async fn comando_fila(
     let d = corpo(&b)?;
     // S-45: o tamanho do texto vem antes de qualquer consulta.
     texto_no_limite(&srv, &d)?;
+    let _trava_sessao = if matches!(acao.as_str(), "soltar" | "promover") {
+        Some(srv.agentes.trava_sessao(&s).lock_owned().await)
+    } else {
+        None
+    };
     let sess = sessao_autorizada(&srv, &a, &s, true).await?;
     let no = sess["no"].as_str().unwrap_or_default().to_owned();
     // Follow-up (MÉDIO / C10-07.9): `fila.soltar` retoma a fila no nó; bloqueia com 409
@@ -3456,6 +3465,20 @@ pub(crate) async fn comando_fila(
             sess["agente"].as_str(),
         )
         .await?;
+        if acao == "soltar"
+            && crate::agentes_limites::tentar_failover_antes_de_soltar_fila(&srv, &s, &a.pessoa)
+                .await
+        {
+            if a.humano() {
+                let _ = crate::agentes_limites::cancelar_esperas_da_sessao(&srv, &s).await;
+            }
+            return Ok(resposta_ok(&json!({
+                "ok": true,
+                "resultado": { "retomou": true, "failover": true }
+            })));
+        }
+        let _ = crate::agentes_limites::assegurar_conta_saudavel_antes_de_enviar(&srv, &s, &a.pessoa)
+            .await;
     }
     let mut dados = json!({"sessao": s});
     for k in campos {

@@ -12,7 +12,10 @@ import http from 'node:http';
 
 import {
   ehHostPrivadoOuInterno,
+  ehHostRedeLocalPermitida,
   ehIpPrivadoOuReservado,
+  ehIpRedeLocalPermitida,
+  normalizarEntradaAllowlist,
   resolverDnsDoH,
   validarDnsUrl,
   validarUrlNavegacao,
@@ -582,4 +585,115 @@ test('M05/S4 (regressão): baixar usa passo único GET (sem HEAD) e bloqueia div
     chromeApi._downloads[0].url,
     `data:text/plain;base64,${Buffer.from('conteudo-seguro').toString('base64')}`,
   );
+});
+
+test('Opt-in permitir_rede_privada e allowlist local liberam LAN/localhost mas mantêm metadata de nuvem bloqueada', async () => {
+  // 1. Padrão (permitir_rede_privada: false) segue bloqueando LAN e localhost.
+  assert.equal(validarUrlNavegacao('http://localhost:3000/').ok, false);
+  assert.equal(validarUrlNavegacao('http://192.168.1.10:8080/').ok, false);
+  assert.equal(validarUrlNavegacao('http://10.0.0.5/').ok, false);
+  assert.equal(validarUrlNavegacao('http://100.64.0.10:8080/').ok, false);
+
+  // 2. Allowlist explícita aceita localhost, IP LAN/Tailscale e *.local, mas recusa metadata e 0.0.0.0.
+  assert.equal(normalizarEntradaAllowlist('localhost:3000'), 'localhost:3000');
+  assert.equal(normalizarEntradaAllowlist('localhost'), 'localhost');
+  assert.equal(normalizarEntradaAllowlist('192.168.1.10:8080'), '192.168.1.10:8080');
+  assert.equal(normalizarEntradaAllowlist('192.168.1.10'), '192.168.1.10');
+  assert.equal(normalizarEntradaAllowlist('10.0.0.5'), '10.0.0.5');
+  assert.equal(normalizarEntradaAllowlist('100.64.0.10:8080'), '100.64.0.10:8080');
+  assert.equal(normalizarEntradaAllowlist('nas.local:5000'), 'nas.local:5000');
+  assert.equal(normalizarEntradaAllowlist('169.254.169.254'), null);
+  assert.equal(normalizarEntradaAllowlist('169.254.169.254:80'), null);
+  assert.equal(normalizarEntradaAllowlist('0.0.0.0:8080'), null);
+  assert.equal(normalizarEntradaAllowlist('metadata.google.internal'), null);
+
+  assert.equal(validarUrlNavegacao('http://localhost:3000/app', ['localhost:3000']).ok, true);
+  assert.equal(validarUrlNavegacao('http://localhost:4000/app', ['localhost:3000']).ok, false);
+  assert.equal(validarUrlNavegacao('http://192.168.1.10:8080/', ['192.168.1.10']).ok, true);
+
+  // 3. Opt-in permitirRedePrivada libera LAN/loopback/VPN/.local mas NUNCA metadata de nuvem, 0.0.0.0, fe80:: ou *.internal.
+  for (const okUrl of [
+    'http://localhost:3000/',
+    'http://127.0.0.1:8080/',
+    'http://[::1]:8080/',
+    'http://192.168.1.50:8000/',
+    'http://10.0.0.5/',
+    'http://172.16.0.10:3000/',
+    'http://100.64.1.2:8080/',
+    'http://servidor.local:8080/',
+  ]) {
+    assert.equal(
+      validarUrlNavegacao(okUrl, [], { permitirRedePrivada: true }).ok,
+      true,
+      `deveria permitir ${okUrl} com permitirRedePrivada=true`,
+    );
+    const dnsOk = await validarDnsUrl(okUrl, { permitirRedePrivada: true });
+    assert.equal(dnsOk.ok, true, `DNS deveria permitir ${okUrl} com permitirRedePrivada=true`);
+  }
+
+  for (const bloqueada of [
+    'http://169.254.169.254/latest/meta-data/',
+    'http://[::ffff:169.254.169.254]/',
+    'http://0.0.0.0:8080/',
+    'http://[::]:8080/',
+    'http://[fe80::1]/',
+    'http://metadata.google.internal/',
+    'http://metadata/',
+  ]) {
+    assert.equal(
+      validarUrlNavegacao(bloqueada, [], { permitirRedePrivada: true }).ok,
+      false,
+      `metadata/reservado ${bloqueada} precisa seguir bloqueado`,
+    );
+  }
+  assert.equal(ehHostRedeLocalPermitida('169.254.169.254'), false);
+  assert.equal(ehIpRedeLocalPermitida('169.254.169.254'), false);
+  assert.equal(ehIpRedeLocalPermitida('0.0.0.0'), false);
+  assert.equal(ehIpRedeLocalPermitida('192.168.1.10'), true);
+
+  // 4. Fluxo completo no controlador com CDP: permite 192.168.1.10, segue bloqueando 169.254.169.254.
+  let proximoIpCdp = '192.168.1.10';
+  const chromeApi = criarChromeSsrfMock({
+    abasIniciais: [{ id: 1, windowId: 1, active: true, title: 'Inicial', url: 'https://exemplo.org/', groupId: -1 }],
+    aoAtualizarAba: async (tabId, props) => {
+      if (props.url && props.url !== 'about:blank') {
+        chromeApi._dispararEventoDebugger(tabId, 'Network.responseReceived', {
+          type: 'Document',
+          response: { url: String(props.url), status: 200, remoteIPAddress: proximoIpCdp },
+        });
+      }
+    },
+  });
+  const ctrl = criarControladorExtensao({
+    chromeApi,
+    resolverDns: async () => ['192.168.1.10'],
+    autoPoll: false,
+  });
+  ctrl.registrarOuvintesChrome();
+  await ctrl.atualizarConfig({
+    url_base: 'https://orq.exemplo.org',
+    modo: 'todas',
+    perguntar_dominio_novo: false,
+    permitir_rede_privada: true,
+  });
+  const cfg = await ctrl.armazenamento.lerConfig();
+  assert.equal(cfg.permitir_rede_privada, true);
+
+  const rLan = await ctrl.executor.executarComando({
+    id: 90,
+    acao: 'navegar',
+    parametros: { tabId: 1, url: 'http://192.168.1.10:8080/painel' },
+    contexto: '',
+  });
+  assert.equal(rLan.ok, true, `navegar em LAN com opt-in falhou: ${rLan.erro}`);
+
+  proximoIpCdp = '169.254.169.254';
+  const rMeta = await ctrl.executor.executarComando({
+    id: 91,
+    acao: 'navegar',
+    parametros: { tabId: 1, url: 'https://rebinding.exemplo.org/' },
+    contexto: '',
+  });
+  assert.equal(rMeta.ok, false);
+  assert.match(rMeta.erro, /R12|169\.254\.169\.254/i);
 });

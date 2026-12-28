@@ -42,6 +42,7 @@ export const CHAVES_CONFIG_PAINEL = Object.freeze([
   'paleta',
   'tema',
   'usar_debugger',
+  'permitir_rede_privada',
 ]);
 
 export const CHAVE_MUSE_COTA_CACHE = 'muse_cota_cache';
@@ -75,6 +76,7 @@ export const CONFIG_PADRAO = Object.freeze({
   paleta: 'grade', // 'grade' | 'oldschool'
   tema: 'sistema', // 'sistema' | 'claro' | 'escuro'
   usar_debugger: true,
+  permitir_rede_privada: false,
   config_servidor_em: 0,
   config_servidor_assinatura: '',
 });
@@ -150,6 +152,7 @@ export function configParaPainel(cfg) {
     paleta: s.paleta,
     tema: s.tema,
     usar_debugger: s.usar_debugger,
+    permitir_rede_privada: s.permitir_rede_privada,
   };
 }
 
@@ -319,6 +322,7 @@ export function sanitizarConfig(cru = {}) {
     paleta,
     tema,
     usar_debugger: typeof cru.usar_debugger === 'boolean' ? cru.usar_debugger : true,
+    permitir_rede_privada: Boolean(cru.permitir_rede_privada),
     config_servidor_em:
       typeof cru.config_servidor_em === 'number' && Number.isFinite(cru.config_servidor_em) && cru.config_servidor_em > 0
         ? Math.round(cru.config_servidor_em)

@@ -6807,10 +6807,12 @@ impl Sessao {
         let tipo_novo = tipo_nome(p.tipo).to_owned();
         // Antigravity aceita `session/resume` de UUID de outro perfil silenciosamente e depois
         // quebra no primeiro `session/prompt` com `-32603: Failed to read session <uuid>`.
-        // Quando troca para perfil diferente, zera `sessao_acp` para abrir sessão ACP limpa no
-        // perfil destino (e permite `nova_sessao_acp: true` explícito para qualquer agente).
+        // Quando troca para perfil diferente estando hibernada (`!estava_vivo`), a sessão ACP
+        // anterior também pertence ao HOME isolado do perfil antigo: zera `sessao_acp` e sinaliza
+        // `sessao_acp_renovada: true` para o serviço injetar o contexto de continuidade na retomada.
         let forcar_nova_acp = novo_nome != perfil_anterior
             && (self.d.agente == "antigravity"
+                || !estava_vivo
                 || d.get("nova_sessao_acp").and_then(Value::as_bool) == Some(true));
 
         self.d.perfil = novo_nome.to_owned();
