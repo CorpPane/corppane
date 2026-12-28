@@ -909,19 +909,41 @@ fn limpo(o: &Option<String>) -> Option<String> {
 }
 
 impl EntradaConfig {
-    /// Confere e normaliza (vazio vira ausente; host, conta e zona em minúsculas). Os campos da
-    /// Cloudflare só valem nos tipos da Cloudflare: nos outros, são apagados.
+    /// Confere e normaliza (vazio vira ausente; host sem esquema/barra final, conta, zona e
+    /// nome do túnel em minúsculas; origem aceita `unix:///` e `http://localhost:<porta>`).
+    /// Os campos da Cloudflare só valem nos tipos da Cloudflare: nos outros, são apagados.
     pub fn normalizar(&self) -> Result<ConfigBordaSalva, String> {
         let tipo = TipoBorda::de_nome(self.tipo.trim())
             .ok_or_else(|| "Tipo de borda desconhecido.".to_owned())?;
         let minusc = |o: &Option<String>| limpo(o).map(|s| s.to_ascii_lowercase());
+        let host_norm = minusc(&self.host).map(|h| {
+            let sem_esq = h
+                .strip_prefix("https://")
+                .or_else(|| h.strip_prefix("http://"))
+                .unwrap_or(&h);
+            sem_esq
+                .split('/')
+                .next()
+                .unwrap_or(sem_esq)
+                .trim_end_matches('.')
+                .to_owned()
+        });
+        let origem_norm = limpo(&self.origem).map(|o| {
+            if let Some(rest) = o.strip_prefix("unix:///") {
+                format!("unix:/{rest}")
+            } else if let Some(porta) = o.strip_prefix("http://localhost:") {
+                format!("http://127.0.0.1:{porta}")
+            } else {
+                o
+            }
+        });
         let mut c = ConfigBordaSalva {
             tipo,
-            host: minusc(&self.host),
+            host: host_norm,
             conta: minusc(&self.conta),
             zona: minusc(&self.zona),
-            nome_tunel: limpo(&self.nome_tunel),
-            origem: limpo(&self.origem),
+            nome_tunel: minusc(&self.nome_tunel),
+            origem: origem_norm,
             app_access: limpo(&self.app_access),
             ..ConfigBordaSalva::default()
         };
@@ -970,6 +992,12 @@ pub async fn gravar_config(
     quem: &str,
     agora_s: i64,
 ) -> Result<Option<ConfigBordaSalva>, sqlx::Error> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO borda_config (id, tipo, versao, atualizado_em) \
+         VALUES (1, 'nenhuma', 0, 0)",
+    )
+    .execute(pool)
+    .await?;
     let r = sqlx::query(
         "UPDATE borda_config SET tipo = ?1, host = ?2, conta = ?3, zona = ?4, nome_tunel = ?5, \
          origem = ?6, app_access = ?7, versao = versao + 1, atualizado_em = ?8, \
@@ -1155,6 +1183,26 @@ fn nome_modo(m: ModoAccess) -> &'static str {
     }
 }
 
+async fn tem_token_cloudflare(pool: &SqlitePool) -> bool {
+    if std::env::var("CLOUDFLARE_API_TOKEN")
+        .or_else(|_| std::env::var("CF_API_TOKEN"))
+        .is_ok_and(|v| !v.trim().is_empty())
+    {
+        return true;
+    }
+    sqlx::query_scalar::<_, i64>(
+        "SELECT 1 FROM chaves_cofre \
+          WHERE upper(nome) IN ('CLOUDFLARE_API_TOKEN', 'CF_API_TOKEN', 'CLOUDFLARE_TOKEN') \
+            AND escopo IN ('time', 'restrito', 'pessoal') \
+          LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+    .is_some()
+}
+
 /// Os fatos deste servidor: configuração carregada e última auditoria de exposição.
 async fn fatos(srv: &Srv, nucleo: &crate::nucleo::NucleoDominio) -> Result<Fatos, ErroApi> {
     let ip = &srv.cfg.cadernos.ip_cliente;
@@ -1164,6 +1212,7 @@ async fn fatos(srv: &Srv, nucleo: &crate::nucleo::NucleoDominio) -> Result<Fatos
         .listar_ultima_exposicao()
         .await
         .map_err(crate::i2_comum::erro_c11)?;
+    let token_api = tem_token_cloudflare(nucleo.c11.pool_nucleo()).await;
     Ok(Fatos {
         soquete_proxy: ip.soquete_proxy.is_some(),
         uids_proxy: ip.uids_proxy.len(),
@@ -1173,8 +1222,20 @@ async fn fatos(srv: &Srv, nucleo: &crate::nucleo::NucleoDominio) -> Result<Fatos
         access_configurado: !access.equipe.is_empty() && !access.aud.is_empty(),
         exposicao_verificada: verificado_em.is_some(),
         escutas: itens.into_iter().map(|i| i.item_chave).collect(),
-        // A fonte do token (cofre, `076`) ainda não está ligada neste binário.
-        token_api: false,
+        token_api,
+    })
+}
+
+fn servidor_resumo(srv: &Srv) -> Value {
+    let ip = &srv.cfg.cadernos.ip_cliente;
+    let access = &srv.cfg.cadernos.borda.access;
+    json!({
+        "soquete_proxy": ip.soquete_proxy.as_ref().map(|p| p.display().to_string()),
+        "cabecalho": ip.cabecalho,
+        "uids_proxy": ip.uids_proxy,
+        "proxies_confiaveis": ip.proxies_confiaveis.len(),
+        "access_equipe_configurada": !access.equipe.is_empty(),
+        "access_aud_configurado": !access.aud.is_empty(),
     })
 }
 
@@ -1228,7 +1289,7 @@ async fn ler(
         let contagem = srv.borda_access.contagem();
         Ok::<Value, ErroApi>(juntar(
             json!({ "ok": true, "tipos": tipos_json(), "mudancas": mudancas,
-                    "access_contagem": contagem }),
+                    "access_contagem": contagem, "servidor": servidor_resumo(&srv) }),
             visao(&c, &f),
         ))
     }
@@ -1269,9 +1330,35 @@ async fn gravar(
             )
             .com_detalhes(json!({ "versao_atual": atual.versao })));
         };
+        let _ = nucleo
+            .c11
+            .registrar_auditoria(
+                &pessoa,
+                "rede.borda",
+                "borda_gravar",
+                gravada.tipo.nome(),
+                &format!(
+                    "v{} host={}",
+                    gravada.versao,
+                    gravada.host.as_deref().unwrap_or("-")
+                ),
+                agora_s(),
+            )
+            .await;
         let f = fatos(&srv, &nucleo).await?;
+        let mudancas = listar_mudancas(pool, 50)
+            .await
+            .map_err(|e| erro_sqlx("ler borda_mudancas", e))?;
+        let contagem = srv.borda_access.contagem();
         Ok::<Value, ErroApi>(juntar(
-            json!({ "ok": true, "aplicacao": aplicacao(&[Aplicador::SoRegistro]) }),
+            json!({
+                "ok": true,
+                "aplicacao": aplicacao(&[Aplicador::SoRegistro]),
+                "tipos": tipos_json(),
+                "mudancas": mudancas,
+                "access_contagem": contagem,
+                "servidor": servidor_resumo(&srv),
+            }),
             visao(&gravada, &f),
         ))
     }

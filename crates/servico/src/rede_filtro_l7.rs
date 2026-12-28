@@ -322,9 +322,26 @@ impl FiltroL7 {
                 total_minuto,
                 total_hora,
                 ..
-            } => util::registrar(&format!(
-                "escudo L7 (observar): bloquearia {cidr} por {duracao_s} s ({total_minuto}/min, {total_hora}/h)"
-            )),
+            } => {
+                let detalhe = format!(
+                    "bloquearia por {duracao_s} s ({total_minuto}/min, {total_hora}/h)"
+                );
+                util::registrar(&format!("escudo L7 (observar): {cidr} {detalhe}"));
+                if let Some(nucleo) = srv.nucleo.get() {
+                    let nucleo = Arc::clone(nucleo);
+                    tokio::spawn(async move {
+                        let _ = nucleo
+                            .c11
+                            .registrar_evento_escudo_observado(
+                                CamadaBloqueio::L7,
+                                &cidr,
+                                &detalhe,
+                                agora_s,
+                            )
+                            .await;
+                    });
+                }
+            }
             DecisaoEscudoL7::Bloquear {
                 cidr,
                 expira_em,

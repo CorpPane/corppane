@@ -146,6 +146,27 @@ export function pedidoRecursoIndisponivel({ acao = '', motivo = '' }) {
   return `${pref}, a ação "${nm}" está indisponível neste servidor.${porque} Ligue o serviço/configuração necessária ou implemente o suporte e suba sugestão para eu aprovar.`;
 }
 
+/** Pedido contextualizado para auditar/fechar uma porta exposta em Rede › Exposição. */
+export function pedidoFecharExposicao({ proto = '', endereco = '', porta = '', classificacao = '' } = {}) {
+  const area = contextoArea();
+  const pref = area ? `No CorpPane (${area})` : 'No CorpPane';
+  const alvo = [textoLimpoParaPedido(proto, 16), `${textoLimpoParaPedido(endereco, 64)}:${textoLimpoParaPedido(porta, 12)}`].filter(Boolean).join(' ');
+  const cls = textoLimpoParaPedido(classificacao, 40);
+  return `${pref}, a auditoria de Exposição apontou ${alvo || 'uma porta exposta'}${cls ? ` (${cls})` : ''} escutando fora de 127.0.0.1. Identifique qual processo/serviço usa essa porta, confira se o firewall já bloqueia acesso externo e proponha fechar a exposição (binding local, firewall ou regra restrita) sem derrubar meu acesso de manutenção.`;
+}
+
+/** Pedido contextualizado para corrigir um item de diagnóstico/plano em Rede › Borda. */
+export function pedidoCorrigirBorda({ codigo = '', texto = '', fazer = '', tipo = '', host = '' } = {}) {
+  const area = contextoArea();
+  const pref = area ? `No CorpPane (${area})` : 'No CorpPane';
+  const tp = textoLimpoParaPedido(tipo, 40);
+  const hs = textoLimpoParaPedido(host, 120);
+  const cod = textoLimpoParaPedido(codigo, 60);
+  const txtItem = textoLimpoParaPedido(texto, 220);
+  const acao = textoLimpoParaPedido(fazer, 220);
+  return `${pref}, em Rede › Borda (${tp || 'borda'}${hs ? ` · ${hs}` : ''}), o diagnóstico marcou${cod ? ` [${cod}]` : ''}: "${txtItem}".${acao ? ` Recomendação exibida: "${acao}".` : ''} Confira servico.toml, cloudflared/proxy e exposição real do servidor e prepare a correção segura para eu aprovar.`;
+}
+
 /**
  * Abre diretamente a conversa/sessão que fez a modificação e pré-preenche o compositor dela
  * (sem enviar sozinho — a pessoa revisa e clica em Enviar). Se a sessão estiver encerrada ou

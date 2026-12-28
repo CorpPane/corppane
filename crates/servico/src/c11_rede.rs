@@ -2728,6 +2728,7 @@ async fn politica_listar(
             let repo = &ctx.nucleo.c11;
             let cfg = repo.obter_config().await.map_err(erro_c11)?;
             let versoes = repo.listar_versoes_politica(50).await.map_err(erro_c11)?;
+            let auditoria = repo.listar_auditoria_rede(50).await.unwrap_or_default();
             let lista: Vec<Value> = versoes
                 .iter()
                 .map(|v| {
@@ -2741,10 +2742,26 @@ async fn politica_listar(
                     })
                 })
                 .collect();
+            let lista_aud: Vec<Value> = auditoria
+                .iter()
+                .map(|a| {
+                    json!({
+                        "id": a.id,
+                        "quem": a.email,
+                        "via": a.via,
+                        "acao": a.acao,
+                        "alvo": a.alvo,
+                        "detalhe": a.detalhe,
+                        "quando": a.em / 1000,
+                    })
+                })
+                .collect();
             Ok::<Response, ErroApi>(ok_json(json!({
                 "ok": true,
                 "versao_aplicada": cfg.politica_versao,
+                "gestao_firewall": cfg.gestao_firewall,
                 "versoes": lista,
+                "auditoria": lista_aud,
             })))
         }
         .await,

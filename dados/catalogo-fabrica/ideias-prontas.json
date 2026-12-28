@@ -1787,6 +1787,102 @@
         "site_ou_produto"
       ],
       "corpo_prompt": "Analise os relatórios mais recentes de SEO/busca orgânica e as páginas públicas de: {{site_ou_produto}} (se estiver vazio, escolha os principais sites/produtos ativos na área). Priorize até 5 melhorias de maior retorno combinando SEO orgânico e descoberta por IA (GEO): (1) páginas com impressões altas e CTR baixo (proponha antes/depois de title e meta description); (2) perguntas frequentes ou comparativos objetivos que ajudam motores de IA a citar o produto com precisão; (3) lacunas de termos buscados ainda sem página dedicada. Cite os números reais dos relatórios sem inventar métricas. Nunca publique nem altere páginas em produção sem aprovação explícita."
+    },
+    {
+      "slug": "ronda-exposicao-portas",
+      "esfera": "empresa",
+      "categoria": "seguranca-infra",
+      "tipo": "rotina",
+      "icone": "escudo",
+      "titulo": "Confiro todo dia as portas expostas fora de 127.0.0.1 e proponho fechar qualquer serviço vazando.",
+      "descricao": "Rodo a auditoria de Exposição, identifico os processos por trás de portas abertas e te aviso só quando há novidade ou risco real.",
+      "incluido": [
+        {
+          "tipo": "analise",
+          "titulo": "Analisar",
+          "descricao": "Leitura das portas em escuta fora do laço local, conferência de firewall/UFW e comparação com a lista esperada do servidor."
+        },
+        {
+          "tipo": "tarefa_recorrente",
+          "titulo": "Tarefa recorrente",
+          "descricao": "Ronda diária silenciosa quando tudo está normal e alerta imediato com plano de correção se aparecer porta nova."
+        }
+      ],
+      "como_funciona": "Evita que um container Docker ou serviço novo fique exposto em 0.0.0.0 sem você perceber. Nunca fecha a porta de emergência nem aplica regra de firewall sem sua aprovação.",
+      "frequencia_sugerida": {
+        "rotulo": "Todo dia às 08:00",
+        "cron": "0 8 * * *",
+        "intervalo_minutos": 1440
+      },
+      "requisitos": [
+        "arquivos"
+      ],
+      "variaveis": [],
+      "corpo_prompt": "Execute a ronda diária de exposição de rede e segurança do servidor: (1) confira as portas escutando fora de 127.0.0.1/::1 e identifique o processo/container de cada uma; (2) verifique se a porta de emergência SSH e a borda (túnel/proxy) estão coerentes e sem serviços internos vazando; (3) se nada mudou e tudo está esperado, encerre em 1 linha. Se houver porta nova ou exposição indevida, proponha a correção segura (bind em loopback, firewall ou regra restrita) sem alterar produção sem aprovação."
+    },
+    {
+      "slug": "revisao-borda-access-tls",
+      "esfera": "empresa",
+      "categoria": "seguranca-infra",
+      "tipo": "rotina",
+      "icone": "escudo",
+      "titulo": "Toda semana reviso Borda, Cloudflare Access, TLS e cópia de segurança R2 para detectar falhas silenciosas.",
+      "descricao": "Valido cabeçalho de IP real, validade do backup cifrado R2, saúde dos túneis e alertas de segurança pendentes.",
+      "incluido": [
+        {
+          "tipo": "analise",
+          "titulo": "Analisar",
+          "descricao": "Conferência de Borda (túnel/proxy/Access), último backup R2, certificados e itens pendentes do diagnóstico de rede."
+        },
+        {
+          "tipo": "tarefa_recorrente",
+          "titulo": "Tarefa recorrente",
+          "descricao": "Checklist semanal enxuto com ações concretas para aprovar quando algo sair do ideal."
+        }
+      ],
+      "como_funciona": "Mantém a camada de borda, autenticação Zero Trust e backups R2 conferidos semanalmente sem você precisar abrir cada painel.",
+      "frequencia_sugerida": {
+        "rotulo": "Toda terça às 09:00",
+        "cron": "0 9 * * 2",
+        "intervalo_minutos": 10080
+      },
+      "requisitos": [
+        "arquivos"
+      ],
+      "variaveis": [],
+      "corpo_prompt": "Faça a revisão semanal de Borda, Access, TLS e Backup do CorpPane: (1) verifique o diagnóstico de Rede › Borda (tipo, soquete proxy, cabeçalho de IP real, modo do Access); (2) confira se a última cópia de segurança R2 foi concluída sem erros e está dentro da janela esperada; (3) liste apenas desvios concretos com proposta de ajuste pronta para aprovação. Nunca aplique mudanças em DNS, firewall ou servico.toml sem ok explícito."
+    },
+    {
+      "slug": "triagem-escudo-l7-bloqueios",
+      "esfera": "empresa",
+      "categoria": "seguranca-infra",
+      "tipo": "rotina",
+      "icone": "escudo",
+      "titulo": "Resumo picos do Escudo Web L7 e bloqueios ativos para distinguir ataque real de falso positivo.",
+      "descricao": "Agrupo eventos observados e bloqueios automáticos das últimas 24 h, sugerindo proteger IPs legítimos ou apertar limiares quando houver abuso.",
+      "incluido": [
+        {
+          "tipo": "analise",
+          "titulo": "Analisar",
+          "descricao": "Leitura dos eventos do Escudo L7, bloqueios ativos (manual/auto) e origens que mais disparam limites."
+        },
+        {
+          "tipo": "tarefa_recorrente",
+          "titulo": "Tarefa recorrente",
+          "descricao": "Triagem diária com sugestão de proteção para origens legítimas ou ajuste de teto contra raspagem/abuso."
+        }
+      ],
+      "como_funciona": "Garante que o Escudo L7 proteja contra abuso sem barrar integrações ou webhooks seus.",
+      "frequencia_sugerida": {
+        "rotulo": "Todo dia às 19:00",
+        "cron": "0 19 * * *",
+        "intervalo_minutos": 1440
+      },
+      "requisitos": [
+        "arquivos"
+      ],
+      "variaveis": [],
+      "corpo_prompt": "Faça a triagem diária do Escudo Web L7 e dos bloqueios ativos do CorpPane: (1) revise bloqueios automáticos/manuais ativos e eventos observados nas últimas 24 h; (2) verifique se algum IP ou webhook legítimo foi afetado (sugerindo inclusão em Proteções); (3) se houve pico de abuso/raspagem, proponha ajuste objetivo de limiar ou bloqueio. Se não houve eventos relevantes, encerre em 1 linha. Não altere regras sem aprovação."
     }
   ]
 }

@@ -7,6 +7,7 @@ import { h, botao } from '../dom.js';
 import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
 import { seguro, quando, lista, obj, mudar, textoErro, tabela, cabSecao, seletor } from './n4t-comum.js';
+import { botaoPedirIa, pedidoCorrigirBorda } from './pedir-ia.js';
 
 export const ROTA_BORDA = '/api/v1/rede/borda';
 export const ROTA_BORDA_CONFIG = '/api/v1/config/rede/borda';
@@ -25,10 +26,21 @@ export const CAMPOS_ALVO = [
   ['zona', 'Zona (id)', '32 hexadecimais'],
 ];
 
+const CAMPOS_POR_TIPO = {
+  cloudflare_tunel: ['host', 'nome_tunel', 'origem', 'app_access', 'conta', 'zona'],
+  cloudflare_proxy: ['host', 'app_access', 'conta', 'zona'],
+};
+
 /** Corpo do PUT a partir do formulário: vazio vira null; fora da Cloudflare, sem alvo. */
 export function corpoBorda(tipo, valores, versaoBase, temApi) {
   const corpo = { tipo, versao_base: Number(versaoBase) || 0 };
-  if (temApi) for (const [k] of CAMPOS_ALVO) { const v = txt(valores[k]).trim(); corpo[k] = v || null; }
+  if (temApi) {
+    const visiveis = CAMPOS_POR_TIPO[tipo] || CAMPOS_ALVO.map(([k]) => k);
+    for (const [k] of CAMPOS_ALVO) {
+      const v = visiveis.includes(k) ? txt(valores[k]).trim() : '';
+      corpo[k] = v || null;
+    }
+  }
   return corpo;
 }
 
@@ -58,35 +70,82 @@ export function painelBorda(d, { recarregar }) {
   const tipoAtual = txt(c.tipo, 'nenhuma');
   const tipoObj = obj(tipos.find((x) => obj(x).tipo === tipoAtual));
   const acesso = obj(dados.access);
+  const accCont = obj(dados.access_contagem);
+  const srvInfo = obj(dados.servidor);
 
   const tipoSel = seletor('Tipo de borda', tipos.map((t) => [txt(t.tipo), txt(t.rotulo, t.tipo)]), tipoAtual, { 'data-campo': 'tipo' });
   const entradas = {};
+  const wrappers = {};
   const blocoAlvo = h('div.n4t-borda-alvo', CAMPOS_ALVO.map(([k, rotulo, exemplo]) => {
     entradas[k] = h('input.campo.mono', { type: 'text', autocomplete: 'off', spellcheck: 'false', value: txt(c[k]), placeholder: exemplo, 'aria-label': rotulo, 'data-campo': k });
-    return h('label.rotulo', rotulo, entradas[k]);
+    const w = h('label.rotulo', rotulo, entradas[k]);
+    wrappers[k] = w;
+    return w;
   }));
-  const mostrarAlvo = () => { blocoAlvo.hidden = !temApi(tipoSel.value); };
+  const mostrarAlvo = () => {
+    const t = tipoSel.value;
+    const comApi = temApi(t);
+    blocoAlvo.hidden = !comApi;
+    if (comApi) {
+      const visiveis = CAMPOS_POR_TIPO[t] || CAMPOS_ALVO.map(([k]) => k);
+      for (const [k] of CAMPOS_ALVO) wrappers[k].hidden = !visiveis.includes(k);
+    }
+  };
   tipoSel.addEventListener('change', mostrarAlvo);
   mostrarAlvo();
 
+  const erroBox = h('p.alerta', { role: 'alert', hidden: true, 'data-erro-borda': '1' });
+
   const gravar = botao('Gravar borda', { classe: 'primario', 'data-acao': 'gravar-borda' }, async () => {
+    erroBox.hidden = true;
+    const t = tipoSel.value;
     const valores = Object.fromEntries(Object.entries(entradas).map(([k, el]) => [k, el.value]));
-    try {
-      await mudar('PUT', ROTA_BORDA_CONFIG, corpoBorda(tipoSel.value, valores, c.versao, temApi(tipoSel.value)));
-      avisar('Borda gravada. Nada muda fora do servidor: siga o plano abaixo.');
-    } catch (e) {
-      avisar(textoErro(e), true);
+    const corpo = corpoBorda(t, valores, c.versao, temApi(t));
+    // Validação rápida no cliente (preserva o formulário em caso de erro sem perder o que foi digitado).
+    if (temApi(t)) {
+      for (const k of ['conta', 'zona']) {
+        if (corpo[k] && !/^[0-9a-fA-F]{32}$/.test(corpo[k])) {
+          erroBox.hidden = false;
+          erroBox.textContent = `${k === 'conta' ? 'Conta' : 'Zona'} da Cloudflare deve ter exatamente 32 caracteres hexadecimais (ou ficar vazia).`;
+          return;
+        }
+      }
     }
-    recarregar();
+    gravar.disabled = true;
+    try {
+      await mudar('PUT', ROTA_BORDA_CONFIG, corpo);
+      avisar('Borda gravada. Nada muda fora do servidor: siga o plano abaixo.');
+      recarregar();
+    } catch (e) {
+      const msg = textoErro(e);
+      erroBox.hidden = false;
+      erroBox.textContent = msg;
+      avisar(msg, true);
+    } finally {
+      gravar.disabled = false;
+    }
   });
 
   const acessoModo = txt(acesso.modo, 'desligado');
+  const aceitosAcc = Number(accCont.aceitos) || 0;
+  const recusadosAcc = Number(accCont.recusados) || 0;
+  const detalheAcesso = acesso.configurado
+    ? (aceitosAcc || recusadosAcc ? `JWT ok: ${aceitosAcc} · recusados: ${recusadosAcc}` : 'Equipe e AUD configurados')
+    : 'Não configurado em servico.toml';
+
   const resumo = h('div.n4t-rede-resumo', { 'aria-label': 'Resumo da borda' },
     itemResumo('Borda atual', h('strong', txt(tipoObj.rotulo, tipoAtual)), c.host ? txt(c.host) : 'Sem host público'),
     itemResumo('Diagnóstico', selo(diag.pior), `${itens.length} item(ns)`),
-    itemResumo('Portão Access', h('span.selo', acessoModo), acesso.configurado ? 'Equipe e AUD configurados' : 'Não configurado'),
-    itemResumo('Token Cloudflare', h(`span.selo${dados.token_api ? '.ok' : ''}`, dados.token_api ? 'conectado' : 'ausente'), dados.token_api ? 'Passos automáticos liberados' : 'Passo a passo manual'),
+    itemResumo('Portão Access', h(`span.selo${acesso.configurado && acessoModo !== 'desligado' ? '.ok' : ''}`, acessoModo), detalheAcesso),
+    itemResumo('Token Cloudflare', h(`span.selo${dados.token_api ? '.ok' : ''}`, dados.token_api ? 'conectado' : 'ausente'), dados.token_api ? 'CLOUDFLARE_API_TOKEN detectado' : 'Guarde CLOUDFLARE_API_TOKEN no Cofre'),
   );
+
+  const infoSrv = srvInfo.soquete_proxy || srvInfo.cabecalho
+    ? h('dl.n4t-meta',
+      srvInfo.soquete_proxy ? h('div', h('dt', 'Soquete proxy'), h('dd.mono', seguro(srvInfo.soquete_proxy))) : null,
+      srvInfo.cabecalho ? h('div', h('dt', 'Cabeçalho IP'), h('dd.mono', seguro(srvInfo.cabecalho))) : null,
+    )
+    : null;
 
   return [
     resumo,
@@ -94,15 +153,20 @@ export function painelBorda(d, { recarregar }) {
       cabSecao('Borda', `O que fica na frente do servidor. Gravado ${c.atualizado_em ? `em ${quando(c.atualizado_em)}` : 'nunca'}.`),
       h('label.rotulo', 'Tipo', tipoSel),
       blocoAlvo,
+      infoSrv,
       h('p.apoio', dados.token_api
-        ? 'Com o token da Cloudflare, os passos marcados “pela API” podem ser feitos pelo produto, com confirmação.'
-        : 'Sem token da Cloudflare: o plano é um passo a passo para seguir no painel.'),
+        ? 'Com o token da Cloudflare (CLOUDFLARE_API_TOKEN no Cofre), os passos marcados “pela API” podem ser executados após confirmação.'
+        : 'Sem token da Cloudflare no Cofre (CLOUDFLARE_API_TOKEN): o plano é um passo a passo para seguir no painel ou delegar à IA.'),
+      erroBox,
       h('div.acoes', gravar),
     ),
     h('section.cartao.cfg-bloco', { 'aria-label': 'Diagnóstico da borda', 'data-pior': txt(diag.pior) },
       cabSecao('Diagnóstico', `${itens.length} verificação(ões) do servidor e da exposição.`),
-      tabela('Itens do diagnóstico', ['Situação', 'O que se viu', 'O que fazer'], itens.map((i) => h('tr', { 'data-item': txt(i.codigo) },
-        h('td', selo(i.nivel)), h('td', seguro(i.texto)), h('td', seguro(i.fazer, '—'))))),
+      tabela('Itens do diagnóstico', ['Situação', 'O que se viu', 'O que fazer', ''], itens.map((i) => h('tr', { 'data-item': txt(i.codigo) },
+        h('td', selo(i.nivel)),
+        h('td', seguro(i.texto)),
+        h('td', seguro(i.fazer, '—')),
+        h('td', txt(i.nivel) !== 'ok' ? botaoPedirIa(() => pedidoCorrigirBorda({ codigo: i.codigo, texto: i.texto, fazer: i.fazer, tipo: tipoAtual, host: c.host }), { origem: 'borda-diag' }) : null)))),
     ),
     h('section.cartao.cfg-bloco', { 'aria-label': 'Plano da borda' },
       cabSecao('Plano', plano.length ? `${plano.length} passo(s) recomendados para esta borda.` : 'Tudo alinhado com o tipo escolhido.'),
