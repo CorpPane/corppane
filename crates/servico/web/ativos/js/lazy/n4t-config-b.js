@@ -31,6 +31,7 @@ const C = '/api/v1/config';
 // ---------------------------------------------------------------------------
 export const PRIMEIROS_PASSOS = [
   ['areas', 'Escolher ou criar a pasta de trabalho (Áreas)'],
+  ['config_projeto', 'Carregar CLAUDE.md, AGENTS.md e .mcp.json das pastas confiáveis (M-55)', 'trabalho'],
   ['maquinas', 'Conectar a primeira máquina (nó de execução)', 'vista:conexoes'],
   ['empresa', 'Dar nome à empresa e escolher o fuso'],
   ['pessoas', 'Convidar o time'],
@@ -47,18 +48,66 @@ export function feitosDoGuia(feitos, nos = estado.nos) {
   return githubPronto(nos) ? [...l, 'github'] : l;
 }
 
+export async function ativarConfigProjetoConfiavel() {
+  const { dados } = await ler(`${C}/roteador`);
+  const d = obj(dados);
+  const r = obj(d.roteador);
+  const rec = obj(d.recuperacao);
+  const corpo = {
+    roteador: {
+      modelo: txt(r.modelo),
+      incluir_fora_caixa: Boolean(r.incluir_fora_caixa),
+      segundo_plano: r.segundo_plano !== false,
+      carregar_config_do_projeto: true,
+      admin_chat_direto: Boolean(r.admin_chat_direto),
+    },
+    classe_modo: txt(d.classe_modo, 'pergunta_sempre'),
+    recuperacao: {
+      retomar_apos_min: Number(rec.retomar_apos_min) || 30,
+      lembrete_fechamento: rec.lembrete_fechamento !== false,
+      contingencia_cota: rec.contingencia_cota !== false,
+    },
+    limites_maquina: lista(d.limites_maquina).map((l) => ({
+      no: txt(l.no),
+      max_sessoes: Number(l.max_sessoes) || 1,
+    })),
+    etag_base: txt(d.etag),
+  };
+  await mudar('PUT', `${C}/roteador`, corpo);
+}
+
 export function abrirGuia(feitos, aoIrSecao) {
   const set = new Set(feitosDoGuia(feitos));
   dialogoForm({
     titulo: 'Primeiros passos',
     rotuloOk: 'Fechar',
-    corpo: [h('ol.n4t-guia', PRIMEIROS_PASSOS.map(([id, rot, secao]) => h('li', { 'data-passo': id, 'data-feito': set.has(id) ? 'sim' : 'nao' },
-      h('span', set.has(id) ? '✓ ' : '', rot), ' ',
-      botao('Ir', { classe: 'pequeno', 'data-acao': 'ir-passo', rotuloAria: `Ir para: ${rot}` }, () => {
-        const d = document.querySelector('dialog.n4t-dlg[open]');
-        if (d) d.close();
-        aoIrSecao(secao || id);
-      }))))],
+    corpo: [h('ol.n4t-guia', PRIMEIROS_PASSOS.map(([id, rot, secao]) => {
+      const feito = set.has(id);
+      const btAtivarProjeto = id === 'config_projeto' && !feito && souAdminPessoaCfg()
+        ? botao('Ativar agora', { classe: 'pequeno primario', 'data-acao': 'ativar-config-projeto' }, async (ev) => {
+          const bt = ev && ev.currentTarget;
+          if (bt) bt.disabled = true;
+          try {
+            await ativarConfigProjetoConfiavel();
+            avisar('CLAUDE.md, AGENTS.md e .mcp.json liberados nas áreas confiáveis.');
+            const d = document.querySelector('dialog.n4t-dlg[open]');
+            if (d) d.close();
+          } catch (e) {
+            if (bt) bt.disabled = false;
+            avisar(textoErro(e), true);
+          }
+        })
+        : null;
+      return h('li', { 'data-passo': id, 'data-feito': feito ? 'sim' : 'nao' },
+        h('span', feito ? '✓ ' : '', rot), ' ',
+        btAtivarProjeto,
+        btAtivarProjeto ? ' ' : null,
+        botao('Ir', { classe: 'pequeno', 'data-acao': 'ir-passo', rotuloAria: `Ir para: ${rot}` }, () => {
+          const d = document.querySelector('dialog.n4t-dlg[open]');
+          if (d) d.close();
+          aoIrSecao(secao || id);
+        }));
+    }))],
     enviar: async () => {},
   });
 }
@@ -302,13 +351,20 @@ export class PainelInstalacao {
         id: e.backup_id,
         em: e.concluido_em || e.iniciado_em,
         tamanho: e.tamanho_cifrado_bytes || 0,
-        estado: e.estado === 'concluido' ? 'verificada' : txt(e.estado, 'pendente'),
+        estado: (e.estado === 'ok' || e.estado === 'concluido') ? 'verificada' : txt(e.estado, 'pendente'),
+        erro: txt(e.erro_sanitizado),
       }));
+      const estUlt = txt(ultima.estado);
+      const retObj = obj(cfgBk.retencao);
       const copiaPadrao = {
         ultima_em: ultima.concluido_em || ultima.iniciado_em || null,
-        ok: ultima.estado ? ultima.estado === 'concluido' || ultima.estado === 'verificada' : undefined,
-        agenda: txt(bk.horario_cron, '04:00 UTC'),
-        retencao_dias: Number(obj(cfgBk.retencao).diario) || 14,
+        estado: estUlt,
+        ok: estUlt ? (estUlt === 'ok' || estUlt === 'concluido' || estUlt === 'verificada') : undefined,
+        em_andamento: Boolean(bk.em_andamento) || estUlt === 'rodando',
+        agenda: txt(bk.horario_cron) || '0 4 * * *',
+        agendado: bk.agendado === true,
+        chave_mestra_presente: bk.chave_mestra_presente !== false,
+        retencao_dias: Number(retObj.retencao_diarios || retObj.diario) || 14,
       };
       return {
         ...d,
@@ -332,13 +388,82 @@ export class PainelInstalacao {
       this.configurarBackup(d);
       return;
     }
-    const desafioId = await obterDesafio('admin_nivel3', { acao_codigo: 'backup.agora', alvo: {} });
-    if (!desafioId) return;
     try {
+      const desafioId = await obterDesafio('admin_nivel3', { acao_codigo: 'backup.agora', alvo: {} });
+      if (!desafioId) return;
       await mudar('POST', `${C}/backup/agora`, { desafio_id: desafioId });
       avisar('Cópia de segurança iniciada em segundo plano.');
       this.rec.carregar(true);
     } catch (e) { avisar(textoErro(e), true); }
+  }
+
+  trocarModo(modoAlvo, rotulo) {
+    dialogoForm({
+      titulo: `Trocar modo para ${rotulo}`,
+      rotuloOk: 'Confirmar troca (Nível 3)',
+      corpo: [
+        h('p.apoio', 'Esta ação atualiza o modo da instalação no banco (instalacao_estado e autenticação) e exige confirmação Nível 3.'),
+        h('p.apoio', 'Se mudar exposição de rede ou systemd, confira também [cadernos.c8_instalacao] modo em servico.toml.'),
+      ],
+      enviar: async () => {
+        const desafioId = await obterDesafio('admin_nivel3', { acao_codigo: 'instalacao.trocar_modo', alvo: { modo: modoAlvo } });
+        if (!desafioId) return false;
+        const { dados } = await mudar('PUT', `${C}/instalacao/modo`, { modo: modoAlvo, desafio_id: desafioId });
+        avisar(txt(dados && dados.aviso, `Modo alterado para ${rotulo}.`));
+        this.rec.carregar(true);
+        return true;
+      },
+    });
+  }
+
+  trocarEndereco(d) {
+    const doms = obj(d.dominios);
+    const portalAtual = txt(doms.portal) || txt(d.endereco).replace(/^https?:\/\//, '').replace(/\/+$/, '');
+    const inpPortal = h('input.campo.mono', { type: 'text', value: portalAtual, placeholder: 'corppane.exemplo.com', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Domínio do portal' });
+    const selModoHosp = seletor('Modo de hospedagem dos apps', [['caminho', 'Mesmo host por caminho (/app/)'], ['subdominio', 'Subdomínios separados (apps / publicados)']], doms.apps ? 'subdominio' : 'caminho');
+    const inpApps = h('input.campo.mono', { type: 'text', value: txt(doms.apps), placeholder: 'apps.exemplo.com', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Domínio base de apps' });
+    const inpPub = h('input.campo.mono', { type: 'text', value: txt(doms.publicados), placeholder: 'sites.exemplo.com (opcional)', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Domínio base de publicados' });
+    const inpHostCaminho = h('input.campo.mono', { type: 'text', value: portalAtual, placeholder: 'apps.exemplo.com ou mesmo host', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Host para hospedagem por caminho' });
+    let mesmoSite = true;
+    const blocoSub = h('div', h('label.rotulo', 'Domínio de apps', inpApps), h('label.rotulo', 'Domínio de publicados (opcional)', inpPub));
+    const blocoCam = h('div', h('label.rotulo', 'Host dos apps por caminho', inpHostCaminho));
+    const syncVis = () => {
+      const ehCam = selModoHosp.value === 'caminho';
+      blocoCam.hidden = !ehCam;
+      blocoSub.hidden = ehCam;
+    };
+    selModoHosp.addEventListener('change', syncVis);
+    syncVis();
+    dialogoForm({
+      titulo: 'Trocar endereço e hospedagem',
+      rotuloOk: 'Salvar endereço (Nível 3)',
+      corpo: [
+        h('p.apoio', 'Atualiza os domínios de hospedagem do portal e dos apps com validação PSL e recarrega o roteamento imediatamente.'),
+        h('label.rotulo', 'Domínio do portal', inpPortal),
+        h('label.rotulo', 'Modo de hospedagem', selModoHosp),
+        blocoCam,
+        blocoSub,
+        h('div.n4t-linha', h('span', 'Permitir mesmo domínio-raiz (eTLD+1) entre portal e apps'), interruptor('Permitir mesmo domínio-raiz', mesmoSite, (v) => { mesmoSite = v; }, { id: 'troca-end-mesmo-site' })),
+      ],
+      enviar: async () => {
+        const portal = inpPortal.value.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase();
+        if (!portal || !portal.includes('.')) throw 'Informe um domínio válido para o portal (ex.: corppane.exemplo.com).';
+        const desafioId = await obterDesafio('admin_nivel3', { acao_codigo: 'instalacao.trocar_endereco', alvo: { portal } });
+        if (!desafioId) return false;
+        const { dados } = await mudar('PUT', `${C}/instalacao/endereco`, {
+          portal,
+          modo_hospedagem: selModoHosp.value,
+          apps: selModoHosp.value === 'subdominio' ? inpApps.value.trim() : '',
+          publicados: selModoHosp.value === 'subdominio' ? inpPub.value.trim() : '',
+          host_caminho: selModoHosp.value === 'caminho' ? (inpHostCaminho.value.trim() || portal) : '',
+          mesmo_site_aceito: mesmoSite,
+          desafio_id: desafioId,
+        });
+        avisar(txt(dados && dados.aviso, 'Endereço atualizado.'));
+        this.rec.carregar(true);
+        return true;
+      },
+    });
   }
 
   configurarBackup(d) {
@@ -347,8 +472,10 @@ export class PainelInstalacao {
     const bucket = h('input.campo.mono', { type: 'text', value: txt(cfg.bucket), placeholder: 'corppane-backup', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Bucket R2' });
     const prefixo = h('input.campo.mono', { type: 'text', value: txt(cfg.prefixo, 'nucleo/'), autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Prefixo' });
     const access = h('input.campo.mono', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Access Key ID' });
-    const secret = campoSegredo('Secret Access Key', { required: true, autocomplete: 'new-password' });
-    const cron = h('input.campo.mono', { type: 'text', value: txt(obj(d.copia).agenda, '0 4 * * *'), autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Agenda cron UTC' });
+    const secret = campoSegredo('Secret Access Key', 'secret_access_key');
+    const agendaAtual = txt(obj(d.copia).agenda).trim();
+    const cronPadrao = agendaAtual && agendaAtual.split(/\s+/).length === 5 ? agendaAtual : '0 4 * * *';
+    const cron = h('input.campo.mono', { type: 'text', value: cronPadrao, placeholder: '0 4 * * *', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Agenda cron UTC (5 campos)' });
     dialogoForm({
       titulo: 'Configurar backup R2',
       rotuloOk: 'Testar e salvar',
@@ -358,17 +485,18 @@ export class PainelInstalacao {
         h('label.rotulo', 'Bucket', bucket),
         h('label.rotulo', 'Prefixo', prefixo),
         h('label.rotulo', 'Access Key ID', access),
-        h('label.rotulo', 'Secret Access Key', secret),
-        h('label.rotulo', 'Agenda cron (UTC)', cron),
+        secret.el,
+        h('label.rotulo', 'Agenda cron (UTC · 5 campos, ex.: 0 4 * * *)', cron),
       ],
       enviar: async () => {
         const ep = normalizarEndpointR2(endpoint.value);
         const bk = bucket.value.trim();
         const pf = prefixo.value.trim() || 'nucleo/';
         const ak = access.value.trim();
-        const sk = secret.value.trim();
+        const sk = secret.input.value.trim();
         const cr = cron.value.trim() || '0 4 * * *';
         if (!bk || !ak || !sk) throw 'Preencha endpoint, bucket e credenciais.';
+        if (cr.split(/\s+/).length !== 5) throw 'Agenda cron deve ter 5 campos UTC (ex.: 0 4 * * *).';
         const alvo = { endpoint_url: ep, bucket: bk, prefixo: pf, retencao: null, horario_cron: cr };
         const desafioId = await obterDesafio('admin_nivel3', { acao_codigo: 'backup.configurar', alvo });
         if (!desafioId) return false;
@@ -382,6 +510,7 @@ export class PainelInstalacao {
           horario_cron: cr,
           desafio_id: desafioId,
         });
+        secret.lerEZerar();
         avisar(dados && dados.chave_backup_mestra ? 'Backup R2 salvo e chave mestra gerada.' : 'Backup R2 configurado.');
         if (dados && dados.chave_backup_mestra) {
           dialogoForm({
@@ -407,15 +536,20 @@ export class PainelInstalacao {
     return this.rec.render((d) => {
       const modo = MODOS_INST.some((m) => m[0] === d.modo) ? d.modo : 'base';
       const copia = obj(d.copia);
+      const seloUltima = copia.em_andamento
+        ? h('span.selo.marca', 'rodando')
+        : (copia.ok === false ? h('span.selo.erro', 'falhou') : (copia.ultima_em ? h('span.selo.ok', 'verificada') : null));
       return [
-        cabSecao('Onde roda', 'Mudar o modo pede cópia verificada e 2FA. Nada se perde na troca.'),
+        cabSecao('Onde roda', 'Mudar o modo ou endereço pede confirmação Nível 3. Nada se perde na troca.'),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Modo' },
           h('h2', 'Modo'),
           h('div.n4t-modos', { role: 'radiogroup', 'aria-label': 'Modo da instalação' }, MODOS_INST.map(([id, rot, apoio]) => {
-            // Trocar de modo (`instalacao_transicao`) não tem consumidor no núcleo novo: fora de onda (ROTAS §1).
-            return h('button.n4t-modo', { type: 'button', role: 'radio', 'aria-checked': id === modo ? 'true' : 'false', 'data-modo': id, disabled: id !== modo, 'data-fora-de-onda': id !== modo ? 'instalacao_transicao' : undefined }, h('strong', rot), h('span.apoio', apoio));
+            const ativo = id === modo;
+            const bt = h('button.n4t-modo', { type: 'button', role: 'radio', 'aria-checked': ativo ? 'true' : 'false', 'data-modo': id }, h('strong', rot), h('span.apoio', apoio));
+            if (!ativo) bt.addEventListener('click', () => this.trocarModo(id, rot));
+            return bt;
           })),
-          h('p.n4t-fora-onda-motivo', 'Trocar de modo: ', MOTIVO_FORA_DE_ONDA)),
+          h('p.apoio', 'Clique em outro modo acima para trocar com confirmação Nível 3.')),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Endereço' },
           h('h2', 'Endereço e exposição'),
           h('dl.n4t-meta',
@@ -424,18 +558,21 @@ export class PainelInstalacao {
             h('div', h('dt', 'Escuta'), h('dd', d.escuta_loopback === false ? h('span.selo.erro', 'aberta para fora') : h('span.selo.ok', 'só local (127.0.0.1)')))),
           h('div.acoes',
             d.endereco ? botao('Copiar endereço', { classe: 'pequeno', icone: 'copiar' }, () => copiarTexto(d.endereco, avisar)) : null,
-            botaoForaDeOnda('Trocar endereço', { acao: 'trocar-endereco', nome: 'instalacao_endereco' }))),
+            botao('Trocar endereço', { classe: 'pequeno', 'data-acao': 'trocar-endereco' }, () => this.trocarEndereco(d)))),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Cópia de segurança' },
           cabSecao('Cópia de segurança', 'Cifrada em R2, todo dia de madrugada.',
             h('div.acoes',
               botao('Configurar R2', { classe: 'pequeno', 'data-acao': 'configurar-backup' }, () => this.configurarBackup(d)),
-              botao('Fazer agora', { classe: 'primario pequeno', 'data-acao': 'copia-agora' }, () => this.fazerCopiaAgora(d)))),
+              botao('Fazer agora', { classe: 'primario pequeno', 'data-acao': 'copia-agora', disabled: copia.em_andamento }, () => this.fazerCopiaAgora(d)))),
           h('dl.n4t-meta',
-            h('div', h('dt', 'Destino R2'), h('dd', d.backupConfigurado ? h('span.selo.ok', 'configurado') : h('span.selo', 'não configurado'))),
-            h('div', h('dt', 'Última'), h('dd', quando(copia.ultima_em), ' ', copia.ok === false ? h('span.selo.erro', 'falhou') : copia.ultima_em ? h('span.selo.ok', 'verificada') : null)),
-            h('div', h('dt', 'Agenda'), h('dd', `${txt(copia.agenda, '04:00 UTC')} · guarda ${num(copia.retencao_dias || 14)} dias`))),
-          d.copias.length ? tabela('Cópias', ['Quando', 'Tamanho', 'Estado', ''], d.copias.slice(0, 20).map((c) => h('tr', { 'data-copia': txt(c.id) },
+            h('div', h('dt', 'Destino R2'), h('dd', d.backupConfigurado ? h('span.selo.ok', 'configurado') : h('span.selo', 'não configurado'),
+              d.backupConfigurado && !copia.chave_mestra_presente ? [' ', h('span.selo.erro', 'chave mestra ausente')] : null)),
+            h('div', h('dt', 'Última'), h('dd', quando(copia.ultima_em), ' ', seloUltima)),
+            h('div', h('dt', 'Agenda'), h('dd', `${txt(copia.agenda, '0 4 * * *')} UTC · guarda ${num(copia.retencao_dias || 14)} dias`,
+              d.backupConfigurado && copia.agendado === false ? [' ', h('span.selo.vez', 'agendamento desligado em servico.toml')] : null))),
+          d.copias.length ? tabela('Cópias', ['Quando', 'Tamanho', 'Estado', 'Detalhe', ''], d.copias.slice(0, 20).map((c) => h('tr', { 'data-copia': txt(c.id) },
             h('td', quando(c.em)), h('td.num', bytesCurto(c.tamanho)), h('td', seloEstado(txt(c.estado))),
+            h('td', seguro(c.erro, '—')),
             // c3_admin.rs backup_restaurar_interno: 501 depois das travas (baixar, trocar os bancos e religar não rodam).
             h('td', c.estado === 'verificada' ? botaoForaDeOnda('Restaurar cópia', { acao: 'restaurar-copia', nome: 'instalacao_restaurar', motivo: MOTIVO_RESTAURAR }) : null)))) : null),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Portabilidade' },
@@ -461,6 +598,8 @@ export class PainelAtualizacoes {
     carregarCssN4();
     this.aoMudar = aoMudar;
     this.etapas = null;
+    this.verificando = false;
+    this.erroVerificacao = '';
     this.rec = new Recurso((s) => ler(`${C}/atualizacoes`, s).then((x) => x.dados), { aoMudar });
     ouvir('n4t-evento', (ev) => {
       if (!ev || ev.nome !== 'atualizacao.etapa') return;
@@ -505,19 +644,23 @@ export class PainelAtualizacoes {
       const modoRotulo = modoAtu === 'fonte'
         ? `Código-fonte (Git · ${seguro(fonteCfg.remoto, 'origin')}/${seguro(fonteCfg.branch, 'main')}${aplicadorPronto ? ' · 1-clique ativo' : ' · manual'})`
         : (modoAtu === 'feed' ? 'Feed assinado (Minisign)' : 'Não configurado');
+      const ultErroSrv = obj(d.ultimo_erro_verificacao);
+      const ultErroTxt = this.erroVerificacao
+        || (ultErroSrv.detalhe ? `Última tentativa (${quando(ultErroSrv.em)}): ${seguro(ultErroSrv.detalhe)}` : '');
       const cmdFonte = 'bash scripts/atualizar-da-fonte.sh';
-      const tomlFonte = '[cadernos.c8_instalacao]\nrepo_dir = "/opt/corppane/src"\nrepo_remoto = "origin"\nrepo_branch = "main"\ngatilho_atualizacao = "/var/lib/corppane/prod/atualizar-pedido.json"';
+      const tomlFonte = '[cadernos.c8_instalacao]\nmodo_atualizacao = "fonte"\nrepo_dir = "/opt/corppane/src"\nrepo_remoto = "origin"\nrepo_branch = "main"\ngatilho_atualizacao = "/var/lib/corppane/prod/atualizar-pedido.json"';
       const cmdChaves = 'node scripts/gerar-chaves-minisign-e-feed.mjs gerar-chaves --saida ./chaves-release';
       const cmdFeed = 'node scripts/gerar-chaves-minisign-e-feed.mjs gerar-feed --chave ./chaves-release/primaria.key --versao 0.2.0 --sha <sha256> --url <url_artefato> --saida ./feed';
       return [
         cabSecao('Atualizações', 'Atualize direto pelo código-fonte (qualquer servidor Git, x86_64/ARM64) ou por feed assinado.',
-          admin ? botao('Procurar agora', {
+          admin ? botao(this.verificando ? 'Verificando…' : 'Procurar agora', {
             classe: 'pequeno',
             icone: 'recarregar',
             'data-acao': 'procurar-atualizacao',
-            disabled: semConfig,
+            disabled: semConfig || this.verificando,
             title: semConfig ? 'Configure [cadernos.c8_instalacao] em servico.toml para habilitar a verificação pela tela.' : undefined,
           }, () => this.verificar()) : null),
+        ultErroTxt ? h('p.alerta', { role: 'alert', 'data-erro-atualizacao': '1' }, ultErroTxt) : null,
         semConfig
           ? h('p.alerta', { role: 'note' }, 'Configure o modo código-fonte (qualquer servidor Git, sem depender de GitHub pago) ou um feed Minisign em [cadernos.c8_instalacao] no servico.toml.')
           : null,
@@ -553,7 +696,14 @@ export class PainelAtualizacoes {
           mudancas.length ? h('div', h('h3', 'O que muda'), h('ul.n4t-mudancas', mudancas.slice(0, 60).map((m) => h('li', seguro(m))))) : null,
           admin ? h('div.acoes',
             novo && !emCurso ? botao(`Atualizar para ${txt(disp)}`, { classe: 'primario pequeno', 'data-acao': 'aplicar-atualizacao' }, () => this.aplicar(disp)) : null,
-            rollbackOk && !emCurso ? botaoForaDeOnda('Voltar para versão anterior', { acao: 'voltar-versao', nome: 'atualizacao_voltar' }) : null) : h('p.apoio', 'Só administrador aplica ou volta versão.')),
+            rollbackOk && !emCurso ? botaoForaDeOnda('Voltar para versão anterior', { acao: 'voltar-versao', nome: 'atualizacao_voltar' }) : null) : h('p.apoio', 'Só administrador aplica ou volta versão.'),
+          modoAtu === 'feed'
+            ? h('details',
+              h('summary', 'Trocar para atualização direta pelo Git (código-fonte)'),
+              h('p.apoio', 'Se o feed Minisign estiver com manifesto desatualizado ou se você compila direto do repositório Git, adicione em [cadernos.c8_instalacao] no servico.toml:'),
+              preSeguro(tomlFonte, 'Configuração do atualizador do código-fonte'),
+              h('div.acoes', botao('Copiar bloco servico.toml', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-cmd-fonte-feed' }, () => copiarTexto(tomlFonte, avisar))))
+            : null),
         emCurso ? h('section.cartao.cfg-bloco', { 'aria-label': 'Atualização em andamento' },
           h('h2', 'Atualizando'),
           h('ol.n4t-etapas', ETAPAS_ATUALIZACAO.map(([id, rot]) => {
@@ -587,13 +737,23 @@ export class PainelAtualizacoes {
       avisar('Configure [cadernos.c8_instalacao] em servico.toml (veja as instruções abaixo) para habilitar a verificação pela tela.');
       return;
     }
+    this.verificando = true;
+    this.erroVerificacao = '';
+    this.aoMudar();
     try {
       const { dados } = await mudar('POST', `${C}/atualizacoes/verificar`, {});
       const ha = !!(dados && dados.ha_atualizacao);
       const nova = txt(obj(dados && dados.disponivel).versao);
       avisar(ha && nova ? `Atualização ${nova} disponível.` : 'Nenhuma atualização mais nova encontrada.');
       this.rec.carregar(true);
-    } catch (e) { avisar(textoErro(e), true); }
+    } catch (e) {
+      const msg = textoErro(e);
+      this.erroVerificacao = msg;
+      avisar(msg, true);
+    } finally {
+      this.verificando = false;
+      this.aoMudar();
+    }
   }
 
   async aplicar(versao) {

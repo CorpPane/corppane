@@ -1120,6 +1120,15 @@ export function coletarModelosRoteador(r, orqEstado = estado.orqEstado, nos = es
   }
   const atual = txt(r && r.modelo).trim();
   if (atual) adicionar(atual, atual);
+  // Deduplica entradas nuas (ex.: "gemini-4-hydrogen") quando já existe variante com provedor
+  // ("antigravity/gemini-4-hydrogen"), preservando apenas se o valor salvo atual for o nu.
+  const chavesComBarra = [...mapa.keys()].filter((k) => k.includes('/'));
+  const sufixosComProvedor = new Set(chavesComBarra.map((k) => k.slice(k.indexOf('/') + 1).toLowerCase()));
+  for (const k of [...mapa.keys()]) {
+    if (!k.includes('/') && k !== atual && sufixosComProvedor.has(k.toLowerCase())) {
+      mapa.delete(k);
+    }
+  }
   return [...mapa.entries()];
 }
 

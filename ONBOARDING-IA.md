@@ -26,14 +26,17 @@ O script confere arquitetura (`x86_64`/`aarch64`), `systemd`, `cgroup v2`, RAM/s
 
 ---
 
-## Passo 1 — Entrevista rápida de topologia (faça estas 7 perguntas juntas)
+## Passo 1 — Entrevista rápida de topologia (faça estas 8 perguntas juntas)
 
 Pergunte à pessoa antes de compilar ou subir qualquer serviço:
 
 1. **Qual pasta de trabalho você quer usar no CorpPane (e nos nós)?**
    - **A. Criar a pasta padrão do CorpPane (recomendado):** cria automaticamente `~/corppane/areas/trabalho` no Linux (ou `%USERPROFILE%\corppane\areas\trabalho` no Windows, ou `/srv/corppane/areas/trabalho` na VPS), grava `politica.toml` pronta e vincula automaticamente a área `trabalho` quando o nó conectar.
    - **B. Usar uma pasta que você já tem:** informe o caminho existente (ex.: `~/meus-projetos` ou `C:\projetos`); o instalador (`--pasta` no Linux ou `-PastasPermitidas` no Windows) configura essa pasta em `politica.toml` e o portal (`Configurações › Áreas › Usar uma pasta que já tenho`) registra a área sem mover seus arquivos.
-2. **Onde o servidor principal (`servico`) vai rodar e quantos nós você quer conectar?**
+2. **As pastas de projeto são áreas confiáveis para carregar `CLAUDE.md`, `AGENTS.md` e `.mcp.json`?**
+   - Por segurança (M-55), começa **desligado** para não executar instruções nem subir MCPs de repositórios de terceiros.
+   - Se a pessoa confirmar que suas áreas são confiáveis, ligue `carregar_config_do_projeto = true` em **Configurações › Roteador e permissões** (ou no checklist **Primeiros passos** / ao criar a área).
+3. **Onde o servidor principal (`servico`) vai rodar e quantos nós você quer conectar?**
    - **A. Local na própria máquina** (`localhost`, Linux / WSL2 / Docker).
    - **B. VPS Linux dedicada** (`x86_64` ou `ARM64`, Ubuntu/Debian com `systemd`).
    - **C. VPS leve 24/7 + PC desktop como núcleo pesado (recomendado):** servidor principal + rotinas 24/7 numa VPS econômica e um ou mais PCs Windows/Linux conectados como nós pareados para builds, testes e carga pesada (`[distribuicao] ligada = true`).

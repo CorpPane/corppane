@@ -66,7 +66,7 @@ use axum::body::Bytes;
 use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use nucleo_fundacao::Recusa;
@@ -92,13 +92,18 @@ use sqlx::SqlitePool;
 use crate::api::ErroApi;
 use crate::autenticacao::Ator;
 use crate::config_sistema::{gravar_empresa_config_tx, ler_empresa_config};
-use crate::i2_comum::{com_idempotencia, exigir_acao, exigir_chave_idempotencia, json_corpo};
+use crate::c4_apps::{ModoHospedagemOperador, configurar_hospedagem_pelo_operador};
+use crate::i2_comum::{
+    com_idempotencia, exigir_acao, exigir_chave_idempotencia, exigir_nivel3, json_corpo,
+};
 use crate::seguranca::{Credencial, Identidade};
 use crate::{Srv, travar, util};
 
 /// Rotas `/api/v1` desta fatia (método, caminho), na ordem do bloco B3 de `api_v1::ROTAS`.
 pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/config/instalacao"),
+    ("PUT", "/api/v1/config/instalacao/modo"),
+    ("PUT", "/api/v1/config/instalacao/endereco"),
     ("GET", "/api/v1/config/atualizacoes"),
     ("POST", "/api/v1/config/atualizacoes/verificar"),
     ("POST", "/api/v1/config/atualizacoes/aplicar"),
@@ -106,6 +111,8 @@ pub const ROTAS: &[(&str, &str)] = &[
 
 const ROTA_VERIFICAR: &str = "/api/v1/config/atualizacoes/verificar";
 const ROTA_APLICAR: &str = "/api/v1/config/atualizacoes/aplicar";
+const ROTA_MODO: &str = "/api/v1/config/instalacao/modo";
+const ROTA_ENDERECO: &str = "/api/v1/config/instalacao/endereco";
 
 /// Versão deste binário (a "instalada" enquanto o instalador não grava `atualizacao_estado`).
 pub const VERSAO_BINARIO: &str = env!("CARGO_PKG_VERSION");
@@ -252,6 +259,9 @@ pub struct ConfigC8Instalacao {
     /// Modo mostrado enquanto `instalacao_estado` não tem linha (o instalador ainda não gravou):
     /// `sozinho`, `base` ou `no`.
     pub modo: String,
+    /// Modo preferido de verificação de atualizações: `auto` (padrão), `fonte` (prioriza Git
+    /// quando `repo_dir` existe mesmo se `feed_url` estiver preenchido) ou `feed`.
+    pub modo_atualizacao: String,
     /// Canal das atualizações (`estavel` ou `previa`). A troca pela tela (`PUT .../canal`, Nível 3)
     /// é de outra fatia.
     pub canal: String,
@@ -291,6 +301,7 @@ impl Default for ConfigC8Instalacao {
     fn default() -> Self {
         Self {
             modo: "base".to_owned(),
+            modo_atualizacao: "auto".to_owned(),
             canal: "estavel".to_owned(),
             feed_url: String::new(),
             chave_primaria: String::new(),
@@ -429,6 +440,18 @@ impl ConfigC8Instalacao {
     }
 
     fn modo_verificacao(&self) -> ModoVerificacao {
+        let pref = self.modo_atualizacao.trim().to_ascii_lowercase();
+        if pref == "fonte" && (self.repo_dir_efetivo().is_some() || self.verificador_fonte.is_some())
+        {
+            return ModoVerificacao::CodigoFonte;
+        }
+        if pref == "feed" {
+            return if self.faltando().is_empty() {
+                ModoVerificacao::FeedAssinado
+            } else {
+                ModoVerificacao::NaoConfigurada
+            };
+        }
         if self.faltando().is_empty() {
             ModoVerificacao::FeedAssinado
         } else if self.repo_dir_efetivo().is_some() || self.verificador_fonte.is_some() {
@@ -607,6 +630,8 @@ static TRANSPORTE_PADRAO: LazyLock<Arc<dyn TransporteFeedAtualizacao>> = LazyLoc
 pub(crate) fn rotas() -> Router<Arc<Srv>> {
     Router::new()
         .route("/api/v1/config/instalacao", get(instalacao))
+        .route("/api/v1/config/instalacao/modo", put(trocar_modo))
+        .route("/api/v1/config/instalacao/endereco", put(trocar_endereco))
         .route("/api/v1/config/atualizacoes", get(atualizacoes))
         .route("/api/v1/config/atualizacoes/verificar", post(verificar))
         .route("/api/v1/config/atualizacoes/aplicar", post(aplicar))
@@ -786,6 +811,253 @@ async fn instalacao_impl(srv: &Srv, ident: &Identidade) -> Result<Response, Erro
     let etag = etag_de(&corpo);
     corpo["etag"] = Value::String(etag);
     Ok(ok_json(corpo))
+}
+
+// ------------------------------------------------------------ PUT /config/instalacao/modo & endereco
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpoTrocarModo {
+    modo: String,
+    #[serde(default)]
+    desafio_id: Option<String>,
+}
+
+async fn trocar_modo(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    cab: HeaderMap,
+    corpo: Bytes,
+) -> Response {
+    resposta(trocar_modo_impl(&srv, &ident, &cred, &cab, &corpo).await)
+}
+
+async fn trocar_modo_impl(
+    srv: &Arc<Srv>,
+    ident: &Identidade,
+    cred: &Credencial,
+    cab: &HeaderMap,
+    corpo: &Bytes,
+) -> Result<Response, ErroApi> {
+    let ator = exigir_admin_completo(srv, ident).await?;
+    exigir_acao(cab)?;
+    let chave_idem = exigir_chave_idempotencia(cab)?;
+    let nucleo = srv
+        .nucleo()
+        .ok_or_else(|| ErroApi::novo(503, "sistema.indisponivel", "Núcleo indisponível.", true))?;
+    let c: CorpoTrocarModo = json_corpo(corpo)?;
+    let novo_modo = c.modo.trim().to_ascii_lowercase();
+    if !matches!(novo_modo.as_str(), "sozinho" | "base" | "no") {
+        return Err(ErroApi::novo(
+            400,
+            "instalacao.modo_invalido",
+            "Modo deve ser sozinho, base ou no.",
+            false,
+        ));
+    }
+    let alvo = json!({ "modo": novo_modo });
+    let _prova = exigir_nivel3(
+        srv,
+        nucleo,
+        &ator,
+        cred,
+        "instalacao.trocar_modo",
+        &alvo,
+        c.desafio_id.as_deref(),
+    )
+    .await?;
+    let hash_corpo = util::sha256_hex(corpo);
+    com_idempotencia(
+        srv,
+        &ator.pessoa,
+        "PUT",
+        ROTA_MODO,
+        &chave_idem,
+        &hash_corpo,
+        || async {
+            let agora = util::agora_unix();
+            let pool = srv.banco.pool_nucleo();
+            let mut tx = pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|e| erro_sqlx("iniciar tx modo", e))?;
+            let inst_id = util::novo_id("inst")
+                .map_err(|e| ErroApi::interno(&format!("gerar instalacao_id: {e}")))?;
+            sqlx::query(
+                "INSERT INTO instalacao_estado \
+                   (id, instalacao_id, modo, plataforma_so, arquitetura, webview2_versao, \
+                    criado_em, atualizado_em, etag) \
+                 VALUES (1, ?1, ?2, ?3, ?4, '', ?5, ?5, ?6) \
+                 ON CONFLICT(id) DO UPDATE SET modo = excluded.modo, atualizado_em = excluded.atualizado_em, etag = excluded.etag",
+            )
+            .bind(&inst_id)
+            .bind(&novo_modo)
+            .bind(std::env::consts::OS)
+            .bind(std::env::consts::ARCH)
+            .bind(agora)
+            .bind(format!("m{agora}"))
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| erro_sqlx("gravar instalacao_estado.modo", e))?;
+            let auth_modo = if novo_modo == "sozinho" {
+                "sozinho"
+            } else {
+                "base"
+            };
+            let _ = sqlx::query(
+                "UPDATE auth_instalacao_estado SET modo_instalacao = ?1, atualizado_em = ?2 WHERE id = 1",
+            )
+            .bind(auth_modo)
+            .bind(agora)
+            .execute(&mut *tx)
+            .await;
+            tx.commit()
+                .await
+                .map_err(|e| erro_sqlx("commit modo", e))?;
+            let repo = RepositorioAtualizacaoP11::novo(
+                srv.banco.pool_nucleo().clone(),
+                srv.banco.pool_eventos().clone(),
+            );
+            let _ = repo
+                .registrar_auditoria_ext(&RegistroAuditoriaExt {
+                    subsistema: "instalador".to_owned(),
+                    acao: "trocar_modo".to_owned(),
+                    ator: ator.pessoa.clone(),
+                    alvo: "instalacao".to_owned(),
+                    resultado: "ok".to_owned(),
+                    detalhe: novo_modo.clone(),
+                    em: agora,
+                })
+                .await;
+            Ok(ok_json(json!({
+                "ok": true,
+                "modo": novo_modo,
+                "aviso": "Modo gravado no banco. Se precisar alterar bind/TLS ou serviço systemd, ajuste [cadernos.c8_instalacao] modo em servico.toml e reinicie o serviço.",
+            })))
+        },
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpoTrocarEndereco {
+    portal: String,
+    #[serde(default)]
+    modo_hospedagem: String,
+    #[serde(default)]
+    apps: String,
+    #[serde(default)]
+    publicados: String,
+    #[serde(default)]
+    host_caminho: String,
+    #[serde(default)]
+    mesmo_site_aceito: bool,
+    #[serde(default)]
+    desafio_id: Option<String>,
+}
+
+async fn trocar_endereco(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    cab: HeaderMap,
+    corpo: Bytes,
+) -> Response {
+    resposta(trocar_endereco_impl(&srv, &ident, &cred, &cab, &corpo).await)
+}
+
+async fn trocar_endereco_impl(
+    srv: &Arc<Srv>,
+    ident: &Identidade,
+    cred: &Credencial,
+    cab: &HeaderMap,
+    corpo: &Bytes,
+) -> Result<Response, ErroApi> {
+    let ator = exigir_admin_completo(srv, ident).await?;
+    exigir_acao(cab)?;
+    let chave_idem = exigir_chave_idempotencia(cab)?;
+    let nucleo = srv
+        .nucleo()
+        .ok_or_else(|| ErroApi::novo(503, "sistema.indisponivel", "Núcleo indisponível.", true))?;
+    let c: CorpoTrocarEndereco = json_corpo(corpo)?;
+    let portal = c
+        .portal
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    if portal.is_empty() {
+        return Err(ErroApi::novo(
+            400,
+            "endereco.portal_obrigatorio",
+            "Informe o domínio do portal.",
+            false,
+        ));
+    }
+    let alvo = json!({ "portal": portal });
+    let _prova = exigir_nivel3(
+        srv,
+        nucleo,
+        &ator,
+        cred,
+        "instalacao.trocar_endereco",
+        &alvo,
+        c.desafio_id.as_deref(),
+    )
+    .await?;
+    let hash_corpo = util::sha256_hex(corpo);
+    let modo_hosp = c.modo_hospedagem.trim().to_ascii_lowercase();
+    let apps = c.apps.trim().to_ascii_lowercase();
+    let publicados = c.publicados.trim().to_ascii_lowercase();
+    let host_caminho = c.host_caminho.trim().to_ascii_lowercase();
+    let mesmo_site = c.mesmo_site_aceito;
+    com_idempotencia(
+        srv,
+        &ator.pessoa,
+        "PUT",
+        ROTA_ENDERECO,
+        &chave_idem,
+        &hash_corpo,
+        || async {
+            let modo = if modo_hosp == "caminho" || !host_caminho.is_empty() {
+                let h = if host_caminho.is_empty() {
+                    portal.as_str()
+                } else {
+                    host_caminho.as_str()
+                };
+                ModoHospedagemOperador::Caminho { host: h }
+            } else {
+                let a = if apps.is_empty() {
+                    portal.as_str()
+                } else {
+                    apps.as_str()
+                };
+                ModoHospedagemOperador::Subdominio {
+                    apps: a,
+                    publicados: publicados.as_str(),
+                }
+            };
+            let res = configurar_hospedagem_pelo_operador(
+                nucleo,
+                &ator.pessoa,
+                &portal,
+                modo,
+                mesmo_site,
+                &srv.cfg.cadernos.borda.hosts_webhook_normalizados(),
+                false,
+            )
+            .await?;
+            Ok(ok_json(json!({
+                "ok": true,
+                "hospedagem": res,
+                "aviso": "Domínios salvos e recarregados na hospedagem. Se mudou o host do portal, atualize também origens_permitidas em servico.toml e o túnel/DNS na borda.",
+            })))
+        },
+    )
+    .await
 }
 
 // ------------------------------------------------------------ GET /config/atualizacoes
@@ -1043,6 +1315,18 @@ async fn atualizacoes_impl(srv: &Srv, ident: &Identidade) -> Result<Response, Er
         Value::Null
     };
 
+    let ultimo_erro_verificacao = sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT resultado, detalhe, em FROM atualizacao_auditoria_ext \
+          WHERE subsistema = 'atualizacao' AND acao = 'verificar' AND resultado != 'ok' \
+          ORDER BY em DESC LIMIT 1",
+    )
+    .fetch_optional(srv.banco.pool_eventos())
+    .await
+    .ok()
+    .flatten()
+    .map(|(res, det, em)| json!({ "resultado": res, "detalhe": det, "em": em }))
+    .unwrap_or(Value::Null);
+
     let mut corpo = json!({
         "ok": true,
         "estado": estado,
@@ -1054,6 +1338,7 @@ async fn atualizacoes_impl(srv: &Srv, ident: &Identidade) -> Result<Response, Er
         "aplicador_pronto": aplicador_pronto,
         "fonte_configurada": fonte_info,
         "disponivel": disponivel,
+        "ultimo_erro_verificacao": ultimo_erro_verificacao,
         "quarentena": quarentena,
         "componentes_drenando": componentes,
         "nos_versoes": nos,

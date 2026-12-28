@@ -253,7 +253,7 @@ impl Rota {
 fn estado_operavel(s: &DestinoSsh, exigir_pin: bool) -> Result<(), ErroSsh> {
     let codigo = match s.estado {
         EstadoServidor::Pausado => Some("servidor.pausado"),
-        EstadoServidor::ChaveAlterada => Some("servidor.chave_alterada"),
+        EstadoServidor::ChaveAlterada if exigir_pin => Some("servidor.chave_alterada"),
         EstadoServidor::AguardandoHostKey if exigir_pin => Some("servidor.aguardando_host_key"),
         _ if exigir_pin && s.host_key.is_none() => Some("servidor.aguardando_host_key"),
         _ => None,

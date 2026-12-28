@@ -445,16 +445,16 @@ export class PainelNavegadores {
         h('p.nota.n4t-faixa-segura', { role: 'note' }, 'A tela nunca pede senha, código de dois fatores nem cookie pelo chat. Quando um agente trava num login, você assume a tela aqui.'),
         pedidos.length ? h('section.n4t-pedidos', { 'aria-label': 'Pedidos de ajuda no navegador' },
           h('h2', `Precisam de você (${pedidos.length})`), ...pedidos.map((p) => this.cartaoAjuda(p))) : null,
-        h('section', { 'aria-label': 'Navegadores dos funcionários' }, h('h2.n4t-sub', 'Dos funcionários'),
+        h('section.n4t-secao', { 'aria-label': 'Navegadores dos funcionários' }, h('h2.n4t-sub', 'Dos funcionários'),
           grupos.funcionario.length ? h('div.n4t-grade', grupos.funcionario.map((n) => this.cartaoPerfil(n, sessoes))) : h('p.apoio', 'Nenhum navegador de funcionário.')),
-        h('section', { 'aria-label': 'Navegadores por site' },
+        h('section.n4t-secao', { 'aria-label': 'Navegadores por site' },
           cabSecao('Por site', 'Uma sessão por domínio, emprestada a um agente por vez.',
             souPessoa() ? botaoForaDeOnda('Novo navegador por site', { icone: 'novo', acao: 'novo-por-site', nome: 'navegador_novo_site', motivo: MOTIVO_SITE }) : null),
           grupos.site.length ? h('div.n4t-grade', grupos.site.map((n) => this.cartaoPerfil(n, sessoes))) : h('p.apoio', 'Nenhum navegador por site.')),
-        grupos.pessoa.length ? h('section', { 'aria-label': 'Teus navegadores' }, h('h2.n4t-sub', 'Teus'),
+        grupos.pessoa.length ? h('section.n4t-secao', { 'aria-label': 'Teus navegadores' }, h('h2.n4t-sub', 'Teus'),
           h('div.n4t-grade', grupos.pessoa.map((n) => this.cartaoPerfil(n, sessoes)))) : null,
         this.blocoNuvem(nuvem, d.chavesNuvem),
-        h('section', { 'aria-label': 'Navegador local pela extensão' }, this.blocoExtensao(ext, Boolean(d.sugerirMuse))),
+        h('section.n4t-secao', { 'aria-label': 'Navegador local pela extensão' }, this.blocoExtensao(ext, Boolean(d.sugerirMuse))),
       ];
     });
   }
@@ -529,7 +529,7 @@ export class PainelNavegadores {
   blocoNuvem(nuvem, chaves) {
     const sessoes = lista(nuvem.sessoes);
     const vivas = sessoes.filter((s) => ['ativa', 'rodando'].includes(s.estado));
-    return h('section', { 'aria-label': 'Navegadores na nuvem' },
+    return h('section.n4t-secao', { 'aria-label': 'Navegadores na nuvem' },
       cabSecao('Na nuvem', 'Navegadores que rodam num provedor externo, pagos por uso.',
         souPessoa() ? botaoForaDeOnda('Nova sessão na nuvem', { icone: 'novo', acao: 'abrir-nuvem', nome: 'navegador_nuvem_abrir', motivo: MOTIVO_NUVEM_ABRIR }) : null),
       nuvem.erro ? h('p.alerta', { role: 'alert', 'data-estado': 'erro' }, 'Não deu para carregar as sessões na nuvem: ', textoErro(nuvem.erro))
@@ -588,7 +588,7 @@ export class PainelNavegadores {
         ] : [])),
       bannerMuse,
       ext.erro ? h('p.alerta', { role: 'alert', 'data-estado': 'erro' }, 'Não deu para carregar as extensões: ', textoErro(ext.erro))
-        : sessoes.length ? h('div.n4t-grade', sessoes.map((s) => this.cartaoExtensao(s)))
+        : sessoes.length ? h('div.n4t-ext-grade', sessoes.map((s) => this.cartaoExtensao(s)))
           : h('p.apoio', 'Nenhuma extensão pareada. Cookies e senhas do teu navegador ficam sempre na tua máquina.'),
     ];
   }
@@ -602,19 +602,21 @@ export class PainelNavegadores {
       : (Number.isFinite(visto) && visto > 0 && Math.max(0, Date.now() - visto) <= 90_000));
     const estadoVisual = pausada ? 'pausado' : (online ? 'ativo' : 'nao_conectado');
     const temMuse = sessaoDetectaMuse(s);
-    return h('article.cartao.orq-card', { 'data-sessao-extensao': id },
+    return h('article.cartao.orq-card.n4t-ext-card', { 'data-sessao-extensao': id },
       h('div.orq-card-cab',
         h('strong', seguro(s.nome, 'Chrome')),
-        h('span.selo', seguro(s.navegador, 'Chrome')),
-        temMuse ? h('span.selo', 'Muse AI') : null,
-        seloEstado(estadoVisual),
+        h('div.n4t-conta-selos',
+          h('span.selo', seguro(s.navegador, 'Chrome')),
+          temMuse ? h('span.selo', 'Muse AI') : null,
+          seloEstado(estadoVisual),
+        ),
       ),
       h('div.orq-card-meta', h('span', `${Number(s.abas_total) || 0} abas`), s.versao ? h('span', `versão ${txt(s.versao)}`) : null, h('span', 'Visto ', quando(s.ultimo_visto_em))),
       !pausada && !online ? h('p.apoio', 'Sem resposta recente. Abra o Chrome ou reconecte a extensão CorpPane.') : null,
-      s.aba_ativa_titulo || s.aba_ativa_url ? h('p.apoio', 'Aba ativa: ', seguro(s.aba_ativa_titulo, 'sem título'), s.aba_ativa_url ? [' ', h('span.mono', seguro(s.aba_ativa_url))] : null) : null,
-      s.ajuda_motivo ? h('p.nota', { role: 'note' }, 'Um agente pediu ajuda nesta extensão: ', h('strong', MOTIVO_AJUDA[s.ajuda_motivo] || seguro(s.ajuda_motivo)), '.') : null,
+      s.aba_ativa_titulo || s.aba_ativa_url ? h('p.apoio.n4t-quebra', 'Aba ativa: ', seguro(s.aba_ativa_titulo, 'sem título'), s.aba_ativa_url ? [' ', h('span.mono', seguro(s.aba_ativa_url))] : null) : null,
+      s.ajuda_motivo ? h('p.nota.n4t-quebra', { role: 'note' }, 'Um agente pediu ajuda nesta extensão: ', h('strong', MOTIVO_AJUDA[s.ajuda_motivo] || seguro(s.ajuda_motivo)), '.') : null,
       souPessoa() ? [
-        h('div.n4t-linha', h('span', 'O que os agentes comandam'),
+        h('div.n4t-ext-modo', h('span.rotulo', 'O que os agentes comandam'),
           segmentos('O que os agentes comandam', MODOS_EXTENSAO, txt(s.modo, 'todas'), (v) => this.alterarExtensao(s, { modo: v }), `modo-extensao-${id}`)),
         s.modo === 'acesso_total'
           ? h('p.apoio', 'Acesso total ativo: chats operam sem pedidos de liberação (domínios novos, mensageiros e Muse AI), mantendo domínios bloqueados.')

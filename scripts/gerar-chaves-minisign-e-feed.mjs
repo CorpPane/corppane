@@ -19,8 +19,8 @@ export const PRODUTO_OFICIAL = 'orquestrador-nucleo';
 export const FORMATO_VERSAO_ATUAL = 1;
 export const MAX_MANIFESTO_BYTES = 256 * 1024;
 export const MAX_PACOTE_DOWNLOAD_BYTES = 64 * 1024 * 1024;
-export const VERSAO_ESQUEMA_NUCLEO_PADRAO = 116;
-export const VERSAO_ESQUEMA_EVENTOS_PADRAO = 14;
+export const VERSAO_ESQUEMA_NUCLEO_PADRAO = 123;
+export const VERSAO_ESQUEMA_EVENTOS_PADRAO = 16;
 
 const ALVOS_FORMATOS = {
   'linux-x86_64-base': { formato: 'tar.zst', ext: 'tar.zst', tetoBinario: 30 * 1024 * 1024 },

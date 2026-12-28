@@ -668,8 +668,10 @@ pub const ROTAS: &[(&str, &str)] = &[
     // R5 (`borda.rs`): interface de borda (tipo, diagnóstico e plano).
     ("GET", "/api/v1/rede/borda"),
     ("PUT", "/api/v1/config/rede/borda"),
-    // B3 (`c8_instalacao.rs`): C8 instalação e atualizações, só leitura e verificação do feed.
+    // B3 (`c8_instalacao.rs`): C8 instalação e atualizações.
     ("GET", "/api/v1/config/instalacao"),
+    ("PUT", "/api/v1/config/instalacao/modo"),
+    ("PUT", "/api/v1/config/instalacao/endereco"),
     ("GET", "/api/v1/config/atualizacoes"),
     ("POST", "/api/v1/config/atualizacoes/verificar"),
     ("POST", "/api/v1/config/atualizacoes/aplicar"),

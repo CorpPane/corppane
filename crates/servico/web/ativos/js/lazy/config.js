@@ -696,6 +696,11 @@ export class VistaConfig {
       btModoExistente.addEventListener('click', () => atualizarModoPasta('pasta_existente'));
       inpId.addEventListener('input', () => { prevPadrao.textContent = textoPrevPadrao(); });
       const seletorModoPasta = h('div.tema-grupo', { role: 'radiogroup', 'aria-label': 'Como definir a pasta da área', 'data-campo': 'origem-pasta-area' }, btModoPadrao, btModoExistente);
+      const chkConfigProjeto = h('input', { type: 'checkbox', 'data-campo': 'config-projeto-area' });
+      const campoConfigProjeto = h('label.n4t-check',
+        chkConfigProjeto,
+        h('span', 'Pasta confiável: carregar CLAUDE.md, AGENTS.md e .mcp.json desta área (M-55, começa desligado por segurança)'),
+      );
       const erro = h('div.alerta', { role: 'alert', hidden: true });
       const btCriar = botao('Criar área', { classe: 'primario', tipo: 'submit', 'data-acao': 'criar-area' });
       const form = h('form.cartao.cfg-bloco.form-grade', { 'aria-label': 'Nova área de trabalho' },
@@ -707,6 +712,7 @@ export class VistaConfig {
         h('div.rotulo', 'Pasta da área', seletorModoPasta),
         prevPadrao,
         campoPastaExistente,
+        campoConfigProjeto,
         erro,
         h('div.acoes', btCriar),
       );
@@ -738,9 +744,18 @@ export class VistaConfig {
             corpo.caminho = caminhoExistente;
           }
           await api.criarArea(corpo);
+          if (chkConfigProjeto.checked) {
+            try {
+              const m = await import('./n4t-config-b.js');
+              if (typeof m.ativarConfigProjetoConfiavel === 'function') {
+                await m.ativarConfigProjetoConfiavel();
+              }
+            } catch { /* opcional: pode ligar depois em Configurações › Roteador */ }
+          }
           inpId.value = '';
           inpNome.value = '';
           inpPasta.value = '';
+          chkConfigProjeto.checked = false;
           atualizarModoPasta('vazia');
           prevPadrao.textContent = textoPrevPadrao();
           avisar(`Área "${nome}" criada.`);

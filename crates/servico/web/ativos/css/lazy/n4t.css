@@ -3,8 +3,9 @@
 
 /* ---------- Cabeçalhos, grades e linhas ---------- */
 .n4t-corpo, .n4t-secao, .n4t-aba-corpo { display: grid; gap: 14px; min-width: 0; }
-.n4t-cab { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; min-width: 0; }
-.n4t-cab-txt { display: grid; gap: 4px; min-width: 0; flex: 1 1 240px; max-width: 100%; }
+.n4t-cab { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; min-width: 0; max-width: 100%; }
+.n4t-cab > .acoes { max-width: 100%; min-width: 0; flex-wrap: wrap; }
+.n4t-cab-txt { display: grid; gap: 4px; min-width: 0; flex: 1 1 220px; max-width: 100%; }
 .n4t-cab-txt p { margin: 0; overflow-wrap: anywhere; max-width: 100%; }
 .n4t-cab-txt h2, .n4t-cab h2 { margin: 0; }
 .n4t-sub { font-size: var(--t-corpo); margin: 6px 0 8px; }
@@ -12,6 +13,14 @@
 .n4t-sub-cab { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; min-width: 0; }
 .n4t-grade { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 12px; min-width: 0; }
 .n4t-grade > * { min-width: 0; }
+.n4t-ext-grade { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 12px; min-width: 0; }
+.n4t-ext-grade > * { min-width: 0; }
+.n4t-ext-card .orq-card-cab > strong { flex: 1 1 140px; }
+.n4t-ext-card .n4t-conta-selos { max-width: 100%; }
+.n4t-ext-card .selo { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.n4t-ext-modo { display: grid; gap: 6px; min-width: 0; }
+.n4t-ext-modo .n4t-seg { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 108px), 1fr)); width: 100%; box-sizing: border-box; }
+.n4t-ext-modo .n4t-seg-op { padding: 0 8px; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .n4t-linha { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; min-width: 0; }
 .n4t-linha > span:first-child { min-width: 0; overflow-wrap: anywhere; }
 .n4t-filtros { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; min-width: 0; }
@@ -284,10 +293,13 @@ dialog.n4t-dlg .acoes { flex-wrap: wrap; }
 .n4t-fora-onda-motivo { font-size: var(--t-apoio); color: var(--texto-2); }
 
 /* ---------- Rede e borda (layout minimalista e responsivo) ---------- */
-.n4t-rede-resumo { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr)); gap: 8px; align-items: stretch; }
-.n4t-rede-resumo .n4t-resumo-item { min-width: 0; align-content: start; gap: 4px; }
-.n4t-rede-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 14px; min-width: 0; }
-.n4t-rede-grid > * { min-width: 0; }
+.n4t-rede-topo { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; min-width: 0; }
+.n4t-rede-resumo { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 148px), 1fr)); gap: 8px; align-items: stretch; }
+.n4t-rede-resumo .n4t-resumo-item { min-width: 0; align-content: start; justify-items: start; gap: 4px; }
+.n4t-rede-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 14px; min-width: 0; align-items: start; }
+.n4t-rede-grid > * { min-width: 0; align-content: start; }
+.n4t-rede-grid .no-detalhe { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
+.n4t-tabela-rolavel { max-height: 460px; overflow-y: auto; }
 .n4t-rede-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 10px 12px; min-width: 0; align-items: end; }
 .n4t-rede-barra-filtros { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; min-width: 0; }
 .n4t-rede-barra-filtros .campo { flex: 1 1 200px; min-width: 0; }

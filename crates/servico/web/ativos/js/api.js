@@ -64,8 +64,10 @@ export const RE_CHAVE = /^[A-Za-z0-9._:-]{16,128}$/;
 
 export class ErroApi extends Error {
   constructor(status, erro, rede = false) {
-    super((erro && erro.mensagem) || 'Falha de comunicação com o servidor.');
+    const msgServidor = erro && typeof erro.mensagem === 'string' && erro.mensagem.trim() ? erro.mensagem.trim() : '';
+    super(msgServidor || (status ? `Falha de comunicação com o servidor (HTTP ${status}).` : 'Falha de comunicação com o servidor.'));
     this.status = status;
+    this.mensagemServidor = msgServidor;
     this.codigo = (erro && erro.codigo) || (rede ? 'rede' : `http_${status}`);
     this.pode_repetir = erro && typeof erro.pode_repetir === 'boolean' ? erro.pode_repetir : rede || status >= 500 || status === 429;
     this.regra = erro && erro.regra;
@@ -79,7 +81,7 @@ export class ErroApi extends Error {
 export function mensagemAmigavel(e) {
   if (!(e instanceof ErroApi)) return 'Algo deu errado.';
   if (e.rede) return 'Sem conexão com o servidor. Confira a rede e tente de novo.';
-  const base = e.message;
+  const base = e.mensagemServidor || (e.doServidor ? e.message : '');
   switch (e.status) {
     case 401: return 'Acesso requerido. Entre de novo para continuar.';
     case 403: return base || 'Você não tem permissão para este recurso ou área.';
@@ -88,8 +90,10 @@ export function mensagemAmigavel(e) {
     case 413: return base || 'O conteúdo passa do limite aceito pelo servidor.';
     case 429: return (base || 'Muitas tentativas.') + (e.esperarS ? ` Aguarde ${e.esperarS} s.` : ' Aguarde um pouco.');
     case 501: return base || 'Recurso disponível após a integração da próxima onda no servidor.';
-    case 503: return e.codigo === 'no_desconectado' ? 'O nó está fora do ar agora. Seu texto foi mantido; tente de novo quando ele voltar.' : base;
-    default: return base;
+    case 502: return base || 'O servidor remoto ou túnel não respondeu (HTTP 502). Verifique se a máquina está ligada e acessível.';
+    case 503: return e.codigo === 'no_desconectado' ? 'O nó está fora do ar agora. Seu texto foi mantido; tente de novo quando ele voltar.' : (base || 'Serviço temporariamente indisponível (HTTP 503).');
+    case 504: return base || 'Tempo esgotado na resposta do servidor (HTTP 504). Tente novamente.';
+    default: return base || e.message;
   }
 }
 

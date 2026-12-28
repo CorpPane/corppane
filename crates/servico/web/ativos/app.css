@@ -1502,7 +1502,7 @@ font-family: var(--f-mono); font-size: var(--t-apoio); font-weight: 700; line-he
 .lista-autorizados li span { flex: 1; font-family: var(--f-mono); font-size: var(--t-apoio); }
 .cfg-bloco { padding: 16px; display: grid; gap: 12px; }
 
-.orq-card { padding: 14px 16px; display: grid; gap: 8px; }
+.orq-card { padding: 14px 16px; display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 8px; min-width: 0; }
 .orq-card-cab { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .orq-card-cab > strong, .orq-card-cab > h2 { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .orq-card-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: var(--t-apoio); color: var(--apagado); }

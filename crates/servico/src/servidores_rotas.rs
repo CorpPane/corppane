@@ -544,6 +544,37 @@ fn mensagem_de(codigo: &str) -> &'static str {
             "Transporte pelo nó ainda não disponível nesta instalação."
         }
         "servidor.dns_falhou" => "Falha ao resolver o endereço do servidor.",
+        "servidor.timeout_conexao" => {
+            "Tempo esgotado ao conectar no servidor (verifique se a VM está ligada e acessível)."
+        }
+        "servidor.conexao_falhou" => {
+            "Não foi possível conectar ao servidor SSH (VM desligada, porta fechada ou túnel indisponível)."
+        }
+        "servidor.handshake_falhou" => {
+            "Falha no aperto de mão SSH com o servidor remoto."
+        }
+        "servidor.auth_rejeitada" => {
+            "Autenticação SSH recusada pelo servidor (confira a chave pública em authorized_keys)."
+        }
+        "servidor.cloudflared_ausente" => {
+            "Binário cloudflared não encontrado no servidor (/usr/local/bin/cloudflared)."
+        }
+        "servidor.cloudflared_caminho_invalido" => {
+            "Caminho do binário cloudflared inválido."
+        }
+        "servidor.cloudflared_permissao_insegura" => {
+            "Permissões inseguras no binário cloudflared."
+        }
+        "servidor.cloudflared_falhou" => {
+            "Falha ao abrir túnel Cloudflare Access (verifique o túnel e o Service Token)."
+        }
+        "servidor.salto_invalido" => "Servidor de salto (bastion) inválido ou inoperável.",
+        "servidor.salto_recusou_canal" => {
+            "O servidor de salto recusou abrir o canal para o destino."
+        }
+        "servidor.chave_invalida" => {
+            "Impressão digital inválida. Use o formato SHA256:<43 caracteres>."
+        }
         "servidor.conteudo_alterado_apos_pedido" => "O conteúdo mudou depois do pedido.",
         _ => "Operação recusada.",
     }
@@ -2363,7 +2394,10 @@ async fn remover(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CorpoTestar {
-    transporte: ModoTransporte,
+    servidor_id: Option<String>,
+    #[serde(default)]
+    transporte: Option<ModoTransporte>,
+    #[serde(default)]
     host: String,
     porta: Option<u16>,
     usuario_remoto: Option<String>,
@@ -2392,20 +2426,6 @@ async fn testar_chave(
     // R4: chave obrigatória; prova e sonda SSH rodam uma vez por chave.
     let idem = Idem::obrigatoria(&cab, "/api/v1/servidores/testar-chave".to_owned(), &corpo)?;
     idem.rodar(Arc::clone(&srv), ch.pessoa.clone(), "POST", || async move {
-        if c.permitir_destino_privado
-            || c.permitir_loopback
-            || c.cf_access_token_cofre_id.is_some()
-        {
-            exigir_nivel3(
-                &srv,
-                &ch,
-                &cab,
-                c.desafio_nivel3_id.as_deref(),
-                "servidor.testar_chave",
-                &json!({"alvo": c.host, "operacao": "servidor.testar_chave"}),
-            )
-            .await?;
-        }
         if !est.cabe_na_janela(&format!("testar:{}", ch.pessoa), MAX_TESTAR_CHAVE_MIN) {
             return Err(erro_codigo(
                 429,
@@ -2413,47 +2433,82 @@ async fn testar_chave(
                 "Muitos testes de chave. Aguarde.",
             ));
         }
-        let cf_access_token_rotacionado_em = if let Some(ref cf_id) = c.cf_access_token_cofre_id {
-            if c.transporte != ModoTransporte::CloudflaredAccess {
+        let rota = if let Some(ref sid) = c.servidor_id {
+            let s0 = buscar_servidor(&est, sid).await?;
+            rota_de(&srv, &est, &s0).await?
+        } else {
+            let transporte = c.transporte.ok_or_else(|| {
+                erro_codigo(
+                    400,
+                    "pedido.invalido",
+                    "Informe transporte e host, ou servidor_id.",
+                )
+            })?;
+            if c.host.trim().is_empty() {
                 return Err(erro_codigo(
                     400,
-                    "servidor.cf_access_token_so_cloudflared",
-                    mensagem_de("servidor.cf_access_token_so_cloudflared"),
+                    "pedido.invalido",
+                    "Host obrigatório para testar chave.",
                 ));
             }
-            cf_access_token_existente(&srv, cf_id).await?;
-            est.cofre_ssh.preparar(&srv, cf_id).await?
-        } else {
-            0
+            if c.permitir_destino_privado
+                || c.permitir_loopback
+                || c.cf_access_token_cofre_id.is_some()
+            {
+                exigir_nivel3(
+                    &srv,
+                    &ch,
+                    &cab,
+                    c.desafio_nivel3_id.as_deref(),
+                    "servidor.testar_chave",
+                    &json!({"alvo": c.host, "operacao": "servidor.testar_chave"}),
+                )
+                .await?;
+            }
+            let cf_access_token_rotacionado_em =
+                if let Some(ref cf_id) = c.cf_access_token_cofre_id {
+                    if transporte != ModoTransporte::CloudflaredAccess {
+                        return Err(erro_codigo(
+                            400,
+                            "servidor.cf_access_token_so_cloudflared",
+                            mensagem_de("servidor.cf_access_token_so_cloudflared"),
+                        ));
+                    }
+                    cf_access_token_existente(&srv, cf_id).await?;
+                    est.cofre_ssh.preparar(&srv, cf_id).await?
+                } else {
+                    0
+                };
+            let destino = DestinoSsh {
+                servidor_id: novo_id("srv_teste_")?,
+                slug: "teste".to_owned(),
+                transporte,
+                host: c.host.clone(),
+                porta: c.porta.unwrap_or(22),
+                hostname_access: c.hostname_access,
+                cf_access_token_cofre_id: c.cf_access_token_cofre_id,
+                cf_access_token_rotacionado_em,
+                usuario_remoto: c.usuario_remoto.unwrap_or_else(|| "root".to_owned()),
+                chave_cofre_id: String::new(),
+                chave_rotacionado_em: 0,
+                politica: PoliticaDestino {
+                    permitir_destino_privado: c.permitir_destino_privado,
+                    permitir_loopback: c.permitir_loopback,
+                },
+                estado: EstadoServidor::AguardandoHostKey,
+                host_key: None,
+                bastion_id: c.bastion_id.clone(),
+                no_ponte_id: c.no_ponte_id,
+            };
+            let mut rota = Rota::direta(destino);
+            if let Some(bid) = c.bastion_id.as_deref() {
+                let b = buscar_servidor(&est, bid).await?;
+                let rb = rota_de(&srv, &est, &b).await?;
+                rota.saltos.push(rb.destino);
+                rota.saltos.extend(rb.saltos);
+            }
+            rota
         };
-        let destino = DestinoSsh {
-            servidor_id: novo_id("srv_teste_")?,
-            slug: "teste".to_owned(),
-            transporte: c.transporte,
-            host: c.host.clone(),
-            porta: c.porta.unwrap_or(22),
-            hostname_access: c.hostname_access,
-            cf_access_token_cofre_id: c.cf_access_token_cofre_id,
-            cf_access_token_rotacionado_em,
-            usuario_remoto: c.usuario_remoto.unwrap_or_else(|| "root".to_owned()),
-            chave_cofre_id: String::new(),
-            chave_rotacionado_em: 0,
-            politica: PoliticaDestino {
-                permitir_destino_privado: c.permitir_destino_privado,
-                permitir_loopback: c.permitir_loopback,
-            },
-            estado: EstadoServidor::AguardandoHostKey,
-            host_key: None,
-            bastion_id: c.bastion_id.clone(),
-            no_ponte_id: c.no_ponte_id,
-        };
-        let mut rota = Rota::direta(destino);
-        if let Some(bid) = c.bastion_id.as_deref() {
-            let b = buscar_servidor(&est, bid).await?;
-            let rb = rota_de(&srv, &est, &b).await?;
-            rota.saltos.push(rb.destino);
-            rota.saltos.extend(rb.saltos);
-        }
         let sonda = match est.pool.conector().sondar_host_key(&rota).await {
             Ok(s) => s,
             Err(e) => return Err(erro_ssh(&srv, &est, e).await),
@@ -2499,6 +2554,14 @@ async fn confirmar_chave(
     )?;
     idem.rodar(Arc::clone(&srv), ch.pessoa.clone(), "POST", || async move {
         let c: CorpoConfirmar = json_corpo(&corpo)?;
+        let fp_limpa = c.impressao_digital_sha256.trim();
+        if !fp_limpa.starts_with("SHA256:") || fp_limpa.len() < 40 || fp_limpa.len() > 80 {
+            return Err(erro_codigo(
+                400,
+                "servidor.chave_invalida",
+                mensagem_de("servidor.chave_invalida"),
+            ));
+        }
         if let Some(e) = c.etag.as_deref()
             && e != s0.etag
         {

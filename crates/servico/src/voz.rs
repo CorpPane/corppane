@@ -764,16 +764,38 @@ fn config_voz_json(srv: &Srv, ator: &Ator, est: &VozEstado) -> Value {
     })
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct QueryLerVoz {
+    #[serde(default)]
+    conferir_no: Option<String>,
+}
+
 async fn ler_config(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
+    Query(q): Query<QueryLerVoz>,
 ) -> Response {
-    responder(ler_config_interno(&srv, &ident).await)
+    responder(ler_config_interno(&srv, &ident, q.conferir_no.as_deref()).await)
 }
 
-async fn ler_config_interno(srv: &Srv, ident: &Identidade) -> R {
+async fn ler_config_interno(srv: &Arc<Srv>, ident: &Identidade, conferir_no: Option<&str>) -> R {
     let (ator, _) = exigir_ator(srv, ident)?;
     exigir_nao_so_apps(srv, &ator)?;
+    if let Some(no_id) = conferir_no.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(Some(mut no)) = srv.banco.ler::<No>(NOS, no_id)
+        && no.estado == "ativo"
+        && (pode_usar_no(&ator, &no) || ator.admin())
+        && let Ok(Resultado::Resposta(v)) =
+            comandos::encaminhar(srv, no_id, "voz.conferir", json!({}), None, PRAZO_VOZ_NO).await
+        && v["ok"] == true
+    {
+        let mut st = no.ultimo_no_estado.clone().unwrap_or_else(|| json!({}));
+        if let Some(obj) = st.as_object_mut() {
+            obj.insert("voz".to_owned(), v["resultado"].clone());
+            no.ultimo_no_estado = Some(st);
+            let _ = srv.banco.gravar(NOS, no_id, &no);
+        }
+    }
     let (est, _) = carregar_voz_estado(srv).await?;
     Ok(privada(StatusCode::OK, config_voz_json(srv, &ator, &est)))
 }

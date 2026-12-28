@@ -820,21 +820,58 @@ function modalChave(srv, alterada, apiSrv, store, deps = {}) {
     rodape.unshift(botao('Fechar e manter bloqueado', {}, () => dlg.close()));
   } else if (!deps.ehNo && srv.estado_conexao === 'aguardando_host_key' && podeGerirServidores()) {
     const inFp = h('input', { type: 'text', placeholder: 'SHA256:...', value: txt(srv.impressao_digital_sha256) });
+    const btSondar = botao('Obter impressão digital', { classe: 'pequeno', 'data-acao': 'sondar-fp-tofu' }, async () => {
+      msg.hidden = true;
+      btSondar.disabled = true;
+      try {
+        const res = await apiSrv.testarChave({ servidor_id: srv.id });
+        const fp = txt(res && res.impressao_digital_sha256).trim();
+        if (fp) {
+          inFp.value = fp;
+          avisar(`Impressão digital obtida (${txt(res.algoritmo, 'SSH')}). Confira e clique em Confirmar pin TOFU.`);
+        } else {
+          msg.hidden = false;
+          msg.textContent = 'O servidor respondeu sem impressão digital SHA-256.';
+        }
+      } catch (e) {
+        msg.hidden = false;
+        msg.textContent = mensagemAmigavel(e);
+      } finally {
+        btSondar.disabled = false;
+      }
+    });
+    const btConfirmar = botao('Confirmar pin TOFU', { classe: 'primario', 'data-acao': 'confirmar-pin-tofu' }, async () => {
+      msg.hidden = true;
+      const fp = txt(inFp.value).trim();
+      if (!/^SHA256:[A-Za-z0-9+/=_-]{32,64}$/.test(fp)) {
+        msg.hidden = false;
+        msg.textContent = 'Informe uma impressão digital válida (SHA256:...) ou clique em "Obter impressão digital".';
+        return;
+      }
+      btConfirmar.disabled = true;
+      try {
+        await apiSrv.confirmarChave(srv.id, { impressao_digital_sha256: fp });
+        avisar('Impressão digital confirmada.');
+        await store.carregarPainel();
+        dlg.close();
+      } catch (e) {
+        msg.hidden = false;
+        const obs = txt(e && e.detalhes && e.detalhes.impressao_digital_observada_sha256);
+        msg.textContent = obs
+          ? `${mensagemAmigavel(e)} Observada no servidor: ${obs}`
+          : mensagemAmigavel(e);
+      } finally {
+        btConfirmar.disabled = false;
+      }
+    });
     corpo.push(
       h('p.apoio', 'Servidor aguardando pin TOFU. Obtenha a impressão digital e confirme para liberar operações.'),
+      h('div.acoes', btSondar),
       campo('Impressão digital SHA-256', inFp),
     );
     rodape.push(
       botao('Fechar', {}, () => dlg.close()),
-      botao('Confirmar pin TOFU', { classe: 'primario' }, async () => {
-        msg.hidden = true;
-        try {
-          await apiSrv.confirmarChave(srv.id, { impressao_digital_sha256: txt(inFp.value).trim() });
-          avisar('Impressão digital confirmada.');
-          await store.carregarPainel();
-          dlg.close();
-        } catch (e) { msg.hidden = false; msg.textContent = mensagemAmigavel(e); }
-      }),
+      btConfirmar,
     );
   } else {
     if (!deps.ehNo) {

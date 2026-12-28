@@ -400,14 +400,23 @@ async fn montar_roteador_json(srv: &Srv, est: &RoteadorEstado) -> Result<Value, 
         inserir_modelo(&item.valor);
     }
 
-    if let Ok(linhas) = sqlx::query_scalar::<_, String>(
-        "SELECT DISTINCT modelo FROM funcionarios WHERE modelo != '' ORDER BY modelo ASC LIMIT 50",
+    if let Ok(linhas) = sqlx::query_as::<_, (String, String)>(
+        "SELECT DISTINCT harness, modelo FROM funcionarios WHERE modelo != '' ORDER BY harness ASC, modelo ASC LIMIT 50",
     )
     .fetch_all(srv.banco.pool_nucleo())
     .await
     {
-        for m in linhas {
-            inserir_modelo(&m);
+        for (h, m) in linhas {
+            let h_clean = h.trim().to_ascii_lowercase();
+            let m_clean = m.trim();
+            if m_clean.is_empty() {
+                continue;
+            }
+            if !m_clean.contains('/') && !h_clean.is_empty() && h_clean != "claude" {
+                inserir_modelo(&format!("{h_clean}/{m_clean}"));
+            } else {
+                inserir_modelo(m_clean);
+            }
         }
     }
 
@@ -778,6 +787,22 @@ fn validar_e_codificar_simbolo(s: &CorpoSimboloEmpresa) -> Result<String, ErroAp
     }
 }
 
+fn nome_empresa_padrao(nome_publico: &str) -> String {
+    let t = nome_publico.trim();
+    let low = t.to_ascii_lowercase();
+    if t.is_empty()
+        || low == "localhost"
+        || low.ends_with(".localhost")
+        || low == "127.0.0.1"
+        || low == "::1"
+        || low == "0.0.0.0"
+    {
+        "CorpPane".to_owned()
+    } else {
+        t.to_owned()
+    }
+}
+
 async fn carregar_empresa_estado(srv: &Srv) -> Result<(EmpresaEstado, bool), ErroApi> {
     let bruto = ler_empresa_config(srv, CHAVE_EMPRESA).await?;
     let mut est = match &bruto {
@@ -788,12 +813,7 @@ async fn carregar_empresa_estado(srv: &Srv) -> Result<(EmpresaEstado, bool), Err
         est.versao = 1;
     }
     if est.nome.trim().is_empty() {
-        let pub_nome = srv.cfg.nome_publico.trim();
-        est.nome = if pub_nome.is_empty() {
-            "CorpPane".to_owned()
-        } else {
-            pub_nome.to_owned()
-        };
+        est.nome = nome_empresa_padrao(&srv.cfg.nome_publico);
     }
     if est.fuso.trim().is_empty() {
         est.fuso = fuso_padrao();
@@ -826,12 +846,7 @@ async fn carregar_empresa_estado_tx(
         est.versao = 1;
     }
     if est.nome.trim().is_empty() {
-        let pub_nome = nome_publico.trim();
-        est.nome = if pub_nome.is_empty() {
-            "CorpPane".to_owned()
-        } else {
-            pub_nome.to_owned()
-        };
+        est.nome = nome_empresa_padrao(nome_publico);
     }
     if est.fuso.trim().is_empty() {
         est.fuso = fuso_padrao();
@@ -917,6 +932,9 @@ async fn montar_empresa_json(
     }
     if !projetos.is_empty() {
         feitos.push("areas");
+    }
+    if carregar_config_do_projeto_ativo(srv).await {
+        feitos.push("config_projeto");
     }
     if !srv.banco.listar::<No>(NOS).unwrap_or_default().is_empty() {
         feitos.push("maquinas");

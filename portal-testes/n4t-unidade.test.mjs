@@ -788,15 +788,16 @@ describe('#3853: as 6 rotas no caminho e corpo do api-v1.schema.json, desafio do
     for (const n of ['app_publicar', 'app_apagar', 'app_chave_gravar', 'app_chave_remover', 'rede_porta_abrir', 'rede_porta_remover', 'rede_banda_classes']) assert.equal(motivoDe(n), 'MOTIVO_AJUDANTE', n);
     assert.equal(motivoDe('instalacao_restaurar'), 'MOTIVO_RESTAURAR');
     assert.equal(motivoDe('chave_trocar_externa'), 'MOTIVO_COFRE_EXTERNO', 'só a chave de cofre externo (501) fica desligada');
-    // Sem rota (ou fora do): seguem com o motivo padrão.
-    assert.equal(motivoDe('instalacao_endereco'), 'MOTIVO_FORA_DE_ONDA', 'instalacao_endereco');
+    // instalacao_endereco e instalacao_modo agora têm rota real (PUT /api/v1/config/instalacao/{endereco,modo}) com Nível 3.
+    assert.ok(!fora.has('instalacao_endereco'), 'instalacao_endereco já ligado');
+    assert.ok(!ler('n4t-config-b.js').includes("'data-fora-de-onda': id !== modo ? 'instalacao_transicao'"), 'instalacao_transicao já ligado');
     //  N12: mover é real; só a chave de cofre externo (501) fica desligada.
     assert.equal(motivoDe('chave_mover_externa'), 'MOTIVO_COFRE_EXTERNO');
     //  N13: rotas que o Rust não tem.
     for (const n of ['conector_adicionar', 'conector_testar', 'conector_reconectar', 'integracao_adicionar', 'integracao_reconectar', 'integracao_editar', 'integracao_remover']) assert.equal(motivoDe(n), 'MOTIVO_SEM_ROTA', n);
     assert.equal(motivoDe('rede_fechar_exposicao'), 'MOTIVO_AJUDANTE', '#4550: POST /config/rede/portas {acao:"fechar"} dá 501 sem o ajudante');
     assert.ok(!fora.has('instalacao_copia_agora'), 'backup agora ligado em /api/v1/config/backup/agora');
-    for (const n of ['chave_revogar_agente', 'chave_mover_externa', 'instalacao_endereco', 'instalacao_restaurar',
+    for (const n of ['chave_revogar_agente', 'chave_mover_externa', 'instalacao_restaurar',
       'instalacao_exportar', 'instalacao_apagar', 'atualizacao_voltar',
       'rede_porta_abrir', 'rede_porta_remover', 'rede_fechar_exposicao', 'rede_banda_classes',
       'pessoa_perfil', 'app_publicar', 'app_apagar', 'app_chave_gravar', 'app_chave_remover']) {
@@ -815,8 +816,7 @@ describe('#3853: as 6 rotas no caminho e corpo do api-v1.schema.json, desafio do
     for (const velho of ["quem_ve: 'senha'", 'editar({ ligado', 'pasta: pasta.value.trim(), tipo', '/republicar`, {}', 'p.id || p.slug', '{ dominio: d }', '/dominio`, {}']) assert.ok(!apps.includes(velho), `Publicados ainda manda ${velho}`);
     // T1 (onda das ações): estas três saíram da onda e viraram ação de verdade.
     for (const n of ['pessoa_revogar', 'publicado_abrir_publico', 'rede_banda_limite_criar', 'rede_banda_limite_remover', 'pessoa_projetos']) assert.ok(!fora.has(n), `${n} já ligado`);
-    assert.ok(ler('n4t-config-b.js').includes("'data-fora-de-onda': id !== modo ? 'instalacao_transicao'"), 'instalacao_transicao fora de onda');
-    for (const acao of ['chave_trocar', 'chave_revogar_agente', 'chave_mover', 'conector_permitir', 'pessoa_revogar', 'aparelho_parear_admin', 'instalacao_', 'atualizacao_', 'rede_porta_', 'rede_banda_', 'rede_fechar_exposicao']) {
+    for (const acao of ['chave_trocar', 'chave_revogar_agente', 'chave_mover', 'conector_permitir', 'pessoa_revogar', 'aparelho_parear_admin', 'instalacao_restaurar', 'instalacao_exportar', 'instalacao_apagar', 'atualizacao_', 'rede_porta_', 'rede_banda_', 'rede_fechar_exposicao']) {
       assert.ok(!new RegExp(`obterDesafio\\([^)]*acao_codigo: '${acao}`).test(telas), `${acao} não pede desafio`);
     }
     const principal = readFileSync(js('main.js'), 'utf8');

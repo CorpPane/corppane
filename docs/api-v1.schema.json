@@ -53153,6 +53153,26 @@
         }
       }
     },
+    "/api/v1/config/instalacao/modo": {
+      "put": {
+        "summary": "B3 (c8_instalacao): troca modo de instalação (sozinho/base/no) com Nível 3 e Idempotency-Key",
+        "responses": {
+          "200": { "description": "ok" },
+          "400": { "description": "modo inválido" },
+          "403": { "description": "administrador + Nível 3 obrigatório" }
+        }
+      }
+    },
+    "/api/v1/config/instalacao/endereco": {
+      "put": {
+        "summary": "B3 (c8_instalacao): configura domínios de hospedagem (portal/apps/publicados) com Nível 3 e Idempotency-Key",
+        "responses": {
+          "200": { "description": "ok" },
+          "400": { "description": "domínio inválido" },
+          "403": { "description": "administrador + Nível 3 obrigatório" }
+        }
+      }
+    },
     "/api/v1/config/instalacao": {
       "get": {
         "summary": "B3 (c8_instalacao): instalação, domínios, troca de endereço e receitas (C8:353); só administrador",

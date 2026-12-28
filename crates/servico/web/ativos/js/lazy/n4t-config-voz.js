@@ -2,12 +2,14 @@
 // Carregado sob demanda (lazy, <= 60 KiB). CSP C-8 / Trusted Types: zero estilo inline, zero HTML bruto.
 
 import { h, botao, icone } from '../dom.js';
+import { estado, podeEscrever } from '../estado.js';
 import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
 import { urlSegura } from '../formatar.js';
 import {
-  carregarCssN4, lista, obj, mudar, textoErro, interruptor, seletor, campoSegredo, cabSecao,
+  carregarCssN4, lista, obj, enc, ler, mudar, textoErro, interruptor, seletor, campoSegredo, cabSecao,
 } from './n4t-comum.js';
+import { textoLimpoParaPedido } from './pedir-ia.js';
 
 const C = '/api/v1/config';
 const URL_CONVITE_ASSEMBLYAI = ['https:', '', 'assemblyai.cello.so', 'b73f5cpgioa'].join('/');
@@ -404,13 +406,85 @@ function promoverNoNaLista(painel, listaMetodos, tipo, no) {
     : `Nó ${nome} colocado como 1º Principal para narrar respostas. Clique em Salvar.`);
 }
 
+function montarPedidoAtivarVozNo(n) {
+  const nome = textoLimpoParaPedido(txt(n.nome, txt(n.maquina, txt(n.no_id))), 60);
+  const noId = textoLimpoParaPedido(txt(n.no_id), 60);
+  const gpu = textoLimpoParaPedido(txt(n.gpu), 80);
+  const usarGpu = Boolean(gpu || /4070|4080|4090|3090|rtx|cuda|gpu/i.test(`${nome} ${txt(n.maquina)}`));
+  const cmdSugerido = usarGpu
+    ? 'docker run -d --restart unless-stopped --name corppane-voz --gpus all -p 127.0.0.1:8000:8000 ghcr.io/speaches-ai/speaches:latest-cuda'
+    : 'docker run -d --restart unless-stopped --name corppane-voz -p 127.0.0.1:8000:8000 ghcr.io/speaches-ai/speaches:latest-cpu';
+  return [
+    `Ativar motor de voz local (STT + TTS) no nó ${nome} (${noId}):`,
+    `1. Verifique se Docker está disponível e se há GPU NVIDIA utilizável (nvidia-smi / docker --gpus all${gpu ? `; GPU detectada: ${gpu}` : ''}).`,
+    `2. Se já existir container corppane-voz parado, inicie-o; senão suba estritamente em loopback 127.0.0.1:8000: ${cmdSugerido} (caia para :latest-cpu sem --gpus all se o runtime NVIDIA não estiver pronto).`,
+    '3. Valide a resposta de http://127.0.0.1:8000/health e confirme se os modelos Faster-Whisper (STT) e Kokoro (TTS) respondem. Nunca exponha a porta fora de 127.0.0.1.',
+  ].join('\n');
+}
+
 function montarSecaoNosVoz(painel, cfg, nosDisponiveis) {
   const nos = lista(nosDisponiveis);
+  if (!painel._vozAtivando) painel._vozAtivando = new Set();
+  if (!painel._vozConferindo) painel._vozConferindo = new Set();
+  const podeAtivar = podeEscrever();
+
   const cardsNos = nos.map((n) => {
     const noId = txt(n.no_id);
     const nome = txt(n.nome, txt(n.maquina, noId));
     const sttOk = Boolean(n.conectado && n.voz_stt_pronto);
     const ttsOk = Boolean(n.conectado && n.voz_tts_pronto);
+    const ativando = painel._vozAtivando.has(noId);
+    const conferindo = painel._vozConferindo.has(noId);
+
+    const btAtivar = n.conectado && !(sttOk && ttsOk) && podeAtivar
+      ? botao(ativando ? 'Instalação enviada' : 'Instalar / subir voz (1 clique)', {
+        classe: 'pequeno primario',
+        'data-acao': 'no-ativar-voz',
+        'data-no-id': noId,
+        disabled: ativando,
+      }, async () => {
+        painel._vozAtivando.add(noId);
+        painel.aoMudar();
+        try {
+          const corpo = {
+            texto: montarPedidoAtivarVozNo(n),
+            area: estado.areaAtiva || 'trabalho',
+            no_id: noId,
+          };
+          const { dados } = await mudar('POST', '/api/orq/itens', corpo);
+          const pedId = txt(dados && dados.id);
+          avisar(`Pedido${pedId ? ` #${pedId}` : ''} enviado para instalar e subir voz local em ${nome}.`);
+        } catch (e) {
+          painel._vozAtivando.delete(noId);
+          avisar(textoErro(e), true);
+        }
+        painel.aoMudar();
+      })
+      : null;
+
+    const btConferir = n.conectado && n.suporta_voz
+      ? botao(conferindo ? 'Conferindo…' : 'Conferir', {
+        classe: 'pequeno fantasma',
+        icone: iconeSeguro('recarregar'),
+        'data-acao': 'no-conferir-voz',
+        'data-no-id': noId,
+        disabled: conferindo,
+      }, async () => {
+        painel._vozConferindo.add(noId);
+        painel.aoMudar();
+        try {
+          await ler(`${C}/voz?conferir_no=${enc(noId)}`);
+          avisar(`Estado de voz de ${nome} atualizado.`);
+          if (painel.rec && typeof painel.rec.carregar === 'function') painel.rec.carregar(true);
+        } catch (e) {
+          avisar(textoErro(e), true);
+        } finally {
+          painel._vozConferindo.delete(noId);
+          painel.aoMudar();
+        }
+      })
+      : null;
+
     const btStt = botao('Usar para ouvir', {
       classe: 'pequeno',
       'data-acao': 'no-usar-stt',
@@ -431,7 +505,7 @@ function montarSecaoNosVoz(painel, cfg, nosDisponiveis) {
           h('strong', nome),
           h('span.n4t-voz-pilula', { 'data-tom': n.conectado ? 'ok' : 'neutro' }, n.conectado ? 'Conectado' : 'Desconectado'),
         ),
-        h('div.n4t-voz-no-acoes', btStt, btTts),
+        h('div.n4t-voz-no-acoes', btAtivar, btConferir, btStt, btTts),
       ),
       h('p.apoio', formatarHardwareNo(n)),
       txt(n.gpu)
