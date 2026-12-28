@@ -16,7 +16,7 @@ path = "src/lib.rs"
 # usava deles mora copiado em `src/base/`, com a paridade provada no `nucleo-redesenho`.
 # Mesmas versões e features dos crates de onde as peças vieram.
 [dependencies]
-aes-gcm = "0.10.3"
+aes-gcm = "0.11.1"
 base64 = "0.22.1"
 ed25519-dalek = "3.0.0"
 getrandom = "0.3.3"
