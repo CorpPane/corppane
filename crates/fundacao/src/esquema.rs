@@ -4514,6 +4514,16 @@ fn tamanho_segredo_pareamento(b: &[u8], i: usize) -> usize {
     0
 }
 
+/// `true` se a guarda de `registro` (`trg_registro_bloqueia_segredo_chrome_*`, eventos 005)
+/// recusaria uma linha com este texto em `alvo` ou `detalhe`.
+///
+/// Quem guarda linha de auditoria fora de `eventos.db` para copiar depois confere antes: a linha
+/// recusada na cópia travaria o dreno de `servico_auditoria_outbox`.
+pub fn guarda_do_registro_recusa(texto: &str) -> bool {
+    let b = texto.as_bytes();
+    (0..b.len()).any(|i| tamanho_segredo_pareamento(b, i) != 0)
+}
+
 /// Troca por `[redigido]` todo código de pareamento que a guarda da trilha recusaria.
 fn redigir_codigos_pareamento(texto: &str) -> String {
     let b = texto.as_bytes();
