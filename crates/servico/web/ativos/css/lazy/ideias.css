@@ -726,6 +726,21 @@ dialog.id-detalhe .dlg-rodape {
   background: var(--realce);
 }
 
+.id-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--t-apoio);
+  color: var(--texto-2);
+  cursor: pointer;
+}
+.id-check input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--marca);
+  cursor: pointer;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .id-linha,
   .id-seg-op,

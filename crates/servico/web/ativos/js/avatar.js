@@ -20,7 +20,7 @@ export const OLHOS = ['redondo', 'brilho', 'focado', 'feliz', 'pixel'];
 export const ACESSORIOS = ['nenhum', 'coroa', 'boina', 'viseira', 'oculos', 'cartola', 'bone', 'aviador', 'antena', 'headset', 'estrela', 'raio'];
 
 export const PRESETS = {
-  coordenador: { paleta: 'roxo', olhos: 'brilho', acessorio: 'coroa' },
+  coordenador: { paleta: 'ouro', olhos: 'brilho', acessorio: 'coroa' },
   frontend: { paleta: 'magenta', olhos: 'feliz', acessorio: 'boina' },
   revisor: { paleta: 'ardosia', olhos: 'focado', acessorio: 'oculos' },
   pesquisa: { paleta: 'ciano', olhos: 'redondo', acessorio: 'antena' },
@@ -43,9 +43,14 @@ export function fnv1a32(texto) {
   return h >>> 0;
 }
 
+const ALIASES_PRESET = {
+  chefe: 'coordenador',
+};
+
 export function aparencia(id) {
-  const chave = String(id || '').toLowerCase();
-  if (Object.prototype.hasOwnProperty.call(PRESETS, chave)) return { ...PRESETS[chave], semente: fnv1a32(chave) };
+  const chave = String(id || '').trim().replace(/^@+/, '').toLowerCase();
+  const alvo = Object.prototype.hasOwnProperty.call(ALIASES_PRESET, chave) ? ALIASES_PRESET[chave] : chave;
+  if (Object.prototype.hasOwnProperty.call(PRESETS, alvo)) return { ...PRESETS[alvo], semente: fnv1a32(chave) };
   const h = fnv1a32(chave);
   return {
     paleta: CHAVES_PALETA[h % 12],

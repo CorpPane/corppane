@@ -186,6 +186,7 @@ fn manifesto_padrao(slug: &str, porta: u16, mcp_habilitado: bool) -> ManifestoAp
             None
         },
         dados_compartilhados_area: Some(true),
+        roteador: None,
         privado: vec![],
     }
 }

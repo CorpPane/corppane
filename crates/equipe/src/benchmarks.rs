@@ -1988,15 +1988,21 @@ pub async fn limitados_das_contas(
     }
 
     for (provedor, rows) in por_provedor {
-        let tem_chave_api_ativa = rows.iter().any(|c| {
+        let tem_chave_api_pronta = rows.iter().any(|c| {
             c.tipo == "chave_api"
                 && c.ciclo != "removendo"
                 && c.pausada == 0
                 && c.estado_conta == "ativa"
+                && (c.tem_perfil == 0 || c.tem_perfil_pronto != 0)
         });
         let auto_rows: Vec<&ContaAlcanceRow> =
             rows.iter().filter(|c| c.tipo != "chave_api").collect();
         if auto_rows.is_empty() {
+            // Provedor só com `chave_api` (ex.: DeepSeek/Lyber): quando nenhuma conta está ativa
+            // e com perfil pronto, marca como limitado para o roteador escolher reserva.
+            if !tem_chave_api_pronta {
+                saida.insert(provedor);
+            }
             continue;
         }
         let regra = regras
@@ -2023,7 +2029,7 @@ pub async fn limitados_das_contas(
             .collect();
 
         if contas_ok.is_empty() {
-            if !tem_chave_api_ativa {
+            if !tem_chave_api_pronta {
                 saida.insert(provedor);
             }
             continue;
@@ -2114,7 +2120,7 @@ pub async fn limitados_das_contas(
                         .is_none_or(|gs| !gs.contains("padrao") && !gs.contains("desconhecido"))
                 })
                 .collect();
-            if livres.is_empty() && !tem_chave_api_ativa {
+            if livres.is_empty() && !tem_chave_api_pronta {
                 saida.insert("opencode".to_owned());
             } else if !livres.is_empty() {
                 for (m_norm, contas_restritas) in &restritos_por_modelo {
@@ -2129,7 +2135,7 @@ pub async fn limitados_das_contas(
                 .copied()
                 .filter(|cid| !grupos_limitados.contains_key(*cid))
                 .collect();
-            if livres.is_empty() && !tem_chave_api_ativa {
+            if livres.is_empty() && !tem_chave_api_pronta {
                 saida.insert(provedor);
             } else if !livres.is_empty() {
                 for (m_norm, contas_restritas) in &restritos_por_modelo {
@@ -6626,5 +6632,65 @@ mod testes_limitados_das_contas {
         assert!(lim.contains("antigravity:claude"), "{lim:?}");
         assert!(!lim.contains("antigravity:gemini"), "{lim:?}");
         assert!(!lim.contains("antigravity"), "{lim:?}");
+    }
+
+    #[tokio::test]
+    async fn limitados_das_contas_provedor_so_chave_api_sem_conta_pronta() {
+        let (_tmp, pool) = abrir_pool_com_pessoa().await;
+        let agora_ms = 1_700_000_000_000i64;
+
+        sqlx::query(
+            "INSERT INTO cofres_externos \
+             (id, nome, provedor, escopo, dono_pessoa, prioridade, estado, \
+              criado_por, criado_em, atualizado_em, etag) \
+             VALUES ('cof_ana', 'Local', 'local_hkdf', 'pessoal', ?1, 100, 'ativo', \
+                     ?1, 1700000000, 1700000000, 'etag-cof')",
+        )
+        .bind(PESSOA)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO chaves_cofre \
+             (id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, valor_enc, \
+              sufixo_mascarado, criado_por, criado_em, rotacionado_em, etag) \
+             VALUES ('chv_ds_1', 'LYBER_API_KEY', 'pessoal', ?1, 'cof_ana', 'secreto_local', \
+                     'enc', '1234', ?1, 1700000000, 1700000000, 'etag-chv')",
+        )
+        .bind(PESSOA)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO agentes_contas \
+             (conta_id, escopo_conta, dono_pessoa, provedor, tipo, variante, apelido, quem_usa, \
+              estado_tecnico, pausada, estado_conta, ciclo, chave_cofre_id, \
+              cobranca_confirmada_por, cobranca_confirmada_em, cobranca_aviso_versao, \
+              criada_por, desafio_tipo, desafio_hash, etag, criada_em, conectada_em, atualizada_em) \
+             VALUES ('ct_teste_ds1', 'pessoal', ?1, 'deepseek', 'chave_api', 'lyber', 'ds1', 'dono', \
+                     'verificacao_pendente', 0, 'verificacao_pendente', 'vigente', 'chv_ds_1', \
+                     ?1, 1700000000, 'cob-1', \
+                     ?1, 'titular_reauth', ?2, 'etag-ds1', 1700000000, 1700000000, 1700000000)",
+        )
+        .bind(PESSOA)
+        .bind(HASH_A)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let lim_pendente = limitados_das_contas(&pool, EMAIL, agora_ms).await;
+        assert!(lim_pendente.contains("deepseek"), "{lim_pendente:?}");
+
+        sqlx::query(
+            "UPDATE agentes_contas SET estado_conta = 'ativa', estado_tecnico = 'ativa' \
+              WHERE conta_id = 'ct_teste_ds1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let lim_ativa = limitados_das_contas(&pool, EMAIL, agora_ms).await;
+        assert!(!lim_ativa.contains("deepseek"), "{lim_ativa:?}");
     }
 }

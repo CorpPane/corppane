@@ -30,7 +30,7 @@ use crate::c5::prompts::{validar_corpo_prompt, validar_slug_prompt, validar_vari
 use crate::c5::{ErroC5, TipoSinalTexto, contem_controle_ou_m73, tipos_sinais_texto};
 
 /// Versão publicada no envelope `GET /api/v1/ideias` (alinhada ao `CONTRATO.md`).
-pub const VERSAO_CATALOGO_IDEIAS: &str = "2026.12.10";
+pub const VERSAO_CATALOGO_IDEIAS: &str = "2026.12.27";
 
 /// Prefixo determinístico de ideia de fábrica (imutável, fora do banco).
 pub const PREFIXO_ID_IDEIA_FABRICA: &str = "fab_ideia_";
@@ -671,7 +671,7 @@ struct IdeiaFabricaBruta {
 static CATALOGO_FABRICA: LazyLock<Result<CatalogoFabricaIdeias, String>> =
     LazyLock::new(|| carregar_catalogo_fabrica_de_str(JSON_CATALOGO_FABRICA));
 
-/// Devolve o catálogo embarcado de fábrica (`D6`, 40 ideias PT-BR), validado uma vez na carga.
+/// Devolve o catálogo embarcado de fábrica (`D6`, 50 ideias PT-BR), validado uma vez na carga.
 pub fn catalogo_fabrica_ideias() -> Result<&'static CatalogoFabricaIdeias, ErroC5> {
     CATALOGO_FABRICA.as_ref().map_err(|msg| {
         ErroC5::interno(
@@ -1242,9 +1242,9 @@ mod testes {
     use super::*;
 
     #[test]
-    fn catalogo_fabrica_40_ideias_valido_e_coerente() -> Result<(), ErroC5> {
+    fn catalogo_fabrica_50_ideias_valido_e_coerente() -> Result<(), ErroC5> {
         let cat = catalogo_fabrica_ideias()?;
-        assert_eq!(cat.itens.len(), 40);
+        assert_eq!(cat.itens.len(), 50);
         let emp = cat
             .itens
             .iter()
@@ -1255,8 +1255,27 @@ mod testes {
             .iter()
             .filter(|i| i.esfera == EsferaIdeia::Pessoal)
             .count();
-        assert_eq!(emp, 26);
+        assert_eq!(emp, 36);
         assert_eq!(pes, 14);
+        for slug in [
+            "wiki-compactar-paginas-inchadas",
+            "wiki-enxugar-log-e-indice",
+            "wiki-mesclar-duplicatas",
+            "wiki-cartoes-executivos",
+            "wiki-detector-caducidade",
+            "digest-conversas-para-wiki",
+            "auditor-doc-vs-codigo",
+            "faxina-drive-e-tarefas",
+            "triagem-pos-falha-rotinas",
+            "otimizador-continuo-seo-geo",
+        ] {
+            let id = format!("{PREFIXO_ID_IDEIA_FABRICA}{slug}");
+            let it = buscar_ideia_fabrica(&id)?
+                .ok_or_else(|| ErroC5::nao_encontrado("ideia.ausente", slug))?;
+            assert_eq!(it.tipo, TipoIdeia::Rotina, "{slug}");
+            assert_eq!(it.esfera, EsferaIdeia::Empresa, "{slug}");
+            assert!(it.frequencia_sugerida.is_some(), "{slug}");
+        }
         for item in &cat.itens {
             assert!(item.id.starts_with(PREFIXO_ID_IDEIA_FABRICA));
             assert!((1..=4).contains(&item.incluido.len()));

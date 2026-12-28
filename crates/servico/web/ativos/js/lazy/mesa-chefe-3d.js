@@ -859,7 +859,11 @@ export class PalcoMesa3D {
   adicionarAcessorio3d(pols, tipo, x, cabY, z, rY, cam, W, H) {
     switch (tipo) {
       case 'coroa':
-        adicionarCaixa(pols, [x, cabY + 0.36, z], [0.46, 0.18, 0.46], rY, '#facc15', cam, W, H, { brilhoExtra: 0.15 });
+        adicionarCaixa(pols, [x, cabY + 0.35, z], [0.5, 0.16, 0.5], rY, '#facc15', cam, W, H, { brilhoExtra: 0.16 });
+        adicionarCaixa(pols, rotLocal(-0.17, cabY + 0.47, 0.14, rY, x, 0, z), [0.11, 0.1, 0.11], rY, '#facc15', cam, W, H, { brilhoExtra: 0.18 });
+        adicionarCaixa(pols, rotLocal(0, cabY + 0.5, 0.14, rY, x, 0, z), [0.12, 0.14, 0.12], rY, '#facc15', cam, W, H, { brilhoExtra: 0.2 });
+        adicionarCaixa(pols, rotLocal(0.17, cabY + 0.47, 0.14, rY, x, 0, z), [0.11, 0.1, 0.11], rY, '#facc15', cam, W, H, { brilhoExtra: 0.18 });
+        adicionarCaixa(pols, rotLocal(0, cabY + 0.36, 0.26, rY, x, 0, z), [0.09, 0.09, 0.04], rY, '#ef4444', cam, W, H, { brilhoExtra: 0.2 });
         break;
       case 'cartola':
         adicionarCaixa(pols, [x, cabY + 0.32, z], [0.76, 0.08, 0.76], rY, '#1e293b', cam, W, H);

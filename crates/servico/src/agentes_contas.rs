@@ -7132,7 +7132,7 @@ pub async fn aplicar_resultado_conferencia_no_banco(
         // promove o ciclo para `vigente` antes de `recomputar_estado_conta`, evitando conta presa
         // em `indisponivel (conectando)` mesmo com perfil `pronto`.
         if auth == Some(true) && !verif_pend {
-            let _ = sqlx::query(
+            let promoted = sqlx::query(
                 "UPDATE agentes_contas \
                     SET ciclo = 'vigente', conectada_em = COALESCE(conectada_em, ?1), atualizada_em = ?1 \
                   WHERE conta_id = ?2 AND tipo = 'chave_api' AND ciclo = 'conectando'",
@@ -7141,6 +7141,9 @@ pub async fn aplicar_resultado_conferencia_no_banco(
             .bind(conta_id)
             .execute(pool)
             .await;
+            if promoted.is_ok_and(|r| r.rows_affected() > 0) {
+                let _ = garantir_linhas_cota_da_conta(pool, conta_id).await;
+            }
         }
     } else if opcoes_str.is_some() || imp_local_opt.is_some() {
         sqlx::query(

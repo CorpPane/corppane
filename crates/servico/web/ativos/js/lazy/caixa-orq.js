@@ -889,13 +889,17 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     contItens.textContent = filtrando && visiveis.length !== ativos.length
       ? `${visiveis.length}/${ativos.length}`
       : String(visiveis.length);
-    const erros = visiveis.filter((it) => txt(it.estado) === 'erro');
+    const erros = visiveis.filter((it) => {
+      const est = txt(it.estado);
+      return est === 'erro' || (est === 'decidido' && Boolean(txt(it.erro)));
+    });
     btDescartarErros.hidden = !(podeEscrever() && erros.length >= 2);
     btDescartarErros.disabled = st.descartandoLote;
     definirRotuloBotao(btDescartarErros, st.descartandoLote ? 'Descartando…' : `Descartar com erro (${erros.length})`);
     limpar(listaItens, visiveis.map((it) => {
       const est = txt(it.estado, 'pendente');
-      const classeSelo = est === 'erro' ? 'erro' : est === 'entregando' || est === 'roteando' ? 'ok' : 'vez';
+      const temErro = Boolean(txt(it.erro));
+      const classeSelo = est === 'erro' || (est === 'decidido' && temErro) ? 'erro' : est === 'entregando' || est === 'roteando' ? 'ok' : 'vez';
       const meta = [
         txt(it.quem),
         txt(it.modelo_tarefa),
@@ -906,7 +910,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
       const emVoo = st.roteandoIds.has(String(it.id));
       const descartando = st.descartandoIds.has(String(it.id));
       const travado = emVoo || descartando || st.descartandoLote;
-      if (podeEscrever() && (est === 'erro' || est === 'pendente')) {
+      if (podeEscrever() && (est === 'erro' || est === 'pendente' || (est === 'decidido' && temErro))) {
         acoes.push(botao(emVoo ? 'Roteando…' : 'Rotear de novo', {
           classe: 'pequeno',
           disabled: travado,
@@ -914,7 +918,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
           'data-item': String(it.id),
         }, () => rotearDeNovo(it.id)));
       }
-      if (podeEscrever() && est === 'erro') {
+      if (podeEscrever() && (est === 'erro' || (est === 'decidido' && temErro))) {
         acoes.push(botao(descartando ? 'Descartando…' : 'Descartar', {
           classe: 'fantasma pequeno',
           disabled: travado,
@@ -1113,6 +1117,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     v.erroComp('');
     st.roteandoIds.add(chave);
     atualizarItensRoteados();
+    if (v.caixaQuadro) v.caixaQuadro.render();
     const ger = estado.geracaoArea;
     const area = estado.areaAtiva;
     try {
@@ -1125,10 +1130,15 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
         const msg = `Não deu para rotear de novo: ${mensagemAmigavel(e)}`;
         if (v.elCompor && !v.elCompor.hidden) v.erroComp(msg);
         else avisar(msg, true);
+        // Sincroniza a lista após 409/erro para tirar cartões obsoletos da tela.
+        await recarregarEstadoCaixa();
       }
     } finally {
       st.roteandoIds.delete(chave);
-      if (aindaValido(ger, area)) atualizarItensRoteados();
+      if (aindaValido(ger, area)) {
+        atualizarItensRoteados();
+        if (v.caixaQuadro) v.caixaQuadro.render();
+      }
     }
   }
 
@@ -1138,6 +1148,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     v.erroComp('');
     st.descartandoIds.add(chave);
     atualizarItensRoteados();
+    if (v.caixaQuadro) v.caixaQuadro.render();
     const ger = estado.geracaoArea;
     const area = estado.areaAtiva;
     try {
@@ -1150,17 +1161,23 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
         const msg = `Não deu para descartar a mensagem: ${mensagemAmigavel(e)}`;
         if (v.elCompor && !v.elCompor.hidden) v.erroComp(msg);
         else avisar(msg, true);
+        await recarregarEstadoCaixa();
       }
     } finally {
       st.descartandoIds.delete(chave);
-      if (aindaValido(ger, area)) atualizarItensRoteados();
+      if (aindaValido(ger, area)) {
+        atualizarItensRoteados();
+        if (v.caixaQuadro) v.caixaQuadro.render();
+      }
     }
   }
 
   async function descartarTodosComErro() {
     if (!podeEscrever() || st.descartandoLote) return;
     const brutos = st.orqEstado && Array.isArray(st.orqEstado.itens) ? st.orqEstado.itens : [];
-    const ids = brutos.filter((it) => it && txt(it.estado) === 'erro').map((it) => it.id);
+    const ids = brutos
+      .filter((it) => it && (txt(it.estado) === 'erro' || (txt(it.estado) === 'decidido' && Boolean(txt(it.erro)))))
+      .map((it) => it.id);
     if (!ids.length) return;
     v.erroComp('');
     st.descartandoLote = true;
@@ -1711,6 +1728,8 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     atualizarBotao,
     rotearDeNovo,
     descartarItem,
+    emVooRotear: (id) => st.roteandoIds.has(String(id)),
+    emVooDescartar: (id) => st.descartandoIds.has(String(id)) || st.descartandoLote,
     atualizarItensRoteados,
     temItensVisiveis: () => ultimoTotalItensVisiveis > 0,
     orqEstado: () => st.orqEstado,

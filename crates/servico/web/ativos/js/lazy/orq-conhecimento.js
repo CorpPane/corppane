@@ -344,7 +344,7 @@ export class VistaConhecimento {
 
     garantirCss('arquivos');
     const ex = this.wikiExtra;
-    const cont = { paginas: this.wikiPaginas.length, grafo: ex.grafo ? (ex.grafo.nos || []).length : null, revisao: ex.revisoes ? ex.revisoes.length : null, fontes: ex.fontes ? ex.fontes.length : null };
+    const cont = { paginas: this.wikiPaginas.length, grafo: ex.grafo ? (ex.grafo.nos || []).length : null, revisao: ex.revisoes ? ex.revisoes.length : null, fontes: ex.fontes ? ex.fontes.length : null, rotinas: ex.rotinas ? ex.rotinas.filter((it) => N3.ehIdeiaDeWiki(it)).length : null };
     const nav = segmentado('Partes da Wiki', N3.PARTES_WIKI.map(([id, rot]) => [id, rot, cont[id]]), this.wikiParte, (p) => { this.wikiParte = p; this.carregarWikiParte(p); this.render(); });
     if (this.wikiParte !== 'paginas') {
       const st = ex[`st_${this.wikiParte}`];
@@ -352,6 +352,7 @@ export class VistaConhecimento {
       if (!st || st === 'carregando') { this.carregarWikiParte(this.wikiParte); corpo = esqueleto(2); } else if (st === 'erro') corpo = h('div.nota', 'Não deu pra carregar esta parte da Wiki.');
       else if (this.wikiParte === 'grafo') corpo = N3.grafoSvg(this, ex.grafo || {});
       else if (this.wikiParte === 'revisao') corpo = N3.renderRevisao(this, ex.revisoes || [], ex.checagem || {});
+      else if (this.wikiParte === 'rotinas') corpo = N3.renderRotinasWiki(this, ex.rotinas || []);
       else corpo = N3.renderFontes(this, ex.fontes || []);
       return h('div.lista', nav, corpo);
     }
@@ -398,6 +399,10 @@ export class VistaConhecimento {
         const [r, c] = await Promise.all([pegar(`/api/orq/wiki/revisoes${qs(p)}`), pegar(`/api/orq/wiki/checagem${qs(p)}`).catch(() => ({ dados: {} }))]);
         ex.revisoes = (r.dados || {}).revisoes || [];
         ex.checagem = (c.dados || {}).checagem || {};
+      } else if (parte === 'rotinas') {
+        const qId = qs({ esfera: 'empresa', tipo: 'rotina', limite: 200, area: area || undefined });
+        const r = await pegar(`/api/v1/ideias${qId}`);
+        ex.rotinas = (r.dados && Array.isArray(r.dados.itens)) ? r.dados.itens : [];
       } else ex.fontes = ((await pegar(`/api/orq/wiki/fontes${qs(p)}`)).dados || {}).fontes || [];
       if (!aindaValido(ger, area)) return;
       ex[`st_${parte}`] = 'ok';

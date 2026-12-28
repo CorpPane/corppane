@@ -201,19 +201,23 @@ describe('Onda 3 · Funções puras (escritorio-vivo, cotas-mostrador, caixa-qua
       itens: [
         { id: 10, texto: 'Pedido novo na fila', estado: 'pendente', quem: '@front-ui', criado_em: tBase },
         { id: 11, texto: 'Pedido com falha', estado: 'erro', quem: '@backend', erro: 'Sem conta', criado_em: tBase + 500_000 },
+        { id: 12, texto: 'Pedido em retentativa', estado: 'decidido', quem: '@sem-censura', erro: 'Nenhuma conta elegível', criado_em: tBase + 600_000 },
       ],
     };
     const mapa = agruparQuadro(sessoes, orq, { quem: '', busca: '', pendentesFn: () => 0 });
     assert.equal(mapa.get('rodando').length, 1);
     assert.equal(mapa.get('parou').length, 2); // s-2 + item 11
-    assert.equal(mapa.get('fila').length, 1); // item 10
+    assert.equal(mapa.get('fila').length, 2); // item 10 + item 12
 
     const enviados = montarListaEnviados(orq, sessoes, []);
-    assert.equal(enviados[0].itemId, 11);
+    assert.equal(enviados[0].itemId, 12);
     assert.equal(enviados[0].podeRotear, true);
     assert.equal(enviados[0].podeDescartar, true);
-    assert.equal(enviados[1].itemId, 10);
-    assert.equal(enviados[1].podeDescartar, false);
+    assert.equal(enviados[1].itemId, 11);
+    assert.equal(enviados[1].podeRotear, true);
+    assert.equal(enviados[1].podeDescartar, true);
+    assert.equal(enviados[2].itemId, 10);
+    assert.equal(enviados[2].podeDescartar, false);
   });
 });
 

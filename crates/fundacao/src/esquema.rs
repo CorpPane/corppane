@@ -1057,7 +1057,22 @@ pub const SQL_NUCLEO_REDEFINICAO_LIMITE: &str = include_str!(concat!(
     arquivo_migracao_redefinicao_limite_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO;
+// Apps usando o roteador do CorpPane com chats visíveis ou ocultos (manifesto + admin + consentimento).
+macro_rules! arquivo_migracao_apps_roteador_nucleo {
+    () => {
+        "123-apps-roteador-chats.sql"
+    };
+}
+/// Versão (`user_version`) das colunas de origem/visibilidade em `itens`/`conversas` e das
+/// tabelas de governança do roteador para apps em `nucleo.db`.
+pub const VERSAO_MIGRACAO_APPS_ROTEADOR_NUCLEO: u32 = 123;
+pub const NOME_MIGRACAO_APPS_ROTEADOR_NUCLEO: &str = arquivo_migracao_apps_roteador_nucleo!();
+pub const SQL_NUCLEO_APPS_ROTEADOR: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_apps_roteador_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_APPS_ROTEADOR_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -1124,6 +1139,7 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_SERVIDORES_CF_ACCESS_NUCLEO,
     NOME_MIGRACAO_AGENDA_FREIO_NUCLEO,
     NOME_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO,
+    NOME_MIGRACAO_APPS_ROTEADOR_NUCLEO,
     NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS,
     NOME_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS,
 ];
@@ -1432,6 +1448,11 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO,
         nome: NOME_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO,
         sql: SQL_NUCLEO_REDEFINICAO_LIMITE,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_APPS_ROTEADOR_NUCLEO,
+        nome: NOME_MIGRACAO_APPS_ROTEADOR_NUCLEO,
+        sql: SQL_NUCLEO_APPS_ROTEADOR,
     },
 ];
 
@@ -1867,6 +1888,12 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         VERSAO_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO,
         "table",
         "agentes_redefinicoes_limite",
+    ),
+    // Apps usando o roteador do CorpPane com chats visíveis ou ocultos (123).
+    sentinela(
+        VERSAO_MIGRACAO_APPS_ROTEADOR_NUCLEO,
+        "table",
+        "apps_roteador_consentimentos",
     ),
 ];
 

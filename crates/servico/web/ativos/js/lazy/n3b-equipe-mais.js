@@ -12,6 +12,7 @@ import {
 } from './n3b-base.js';
 import { comSimbolo } from './simbolos-agentes.js';
 import { abrirFixarModelo } from './n3b-equipe-fixar.js';
+import { textoLimpoParaPedido } from './pedir-ia.js';
 
 export function renderSub(v, sv) {
   if (sv === 'modelos') return renderModelos(v);
@@ -93,6 +94,45 @@ const urlSeguraFonte = (u) => {
   return /^https:\/\/[a-z0-9.-]+\//i.test(s) ? s : '';
 };
 
+function alvoAtualizacaoAdaptadores(v) {
+  const funcs = (v && v.equipe && Array.isArray(v.equipe.funcionarios)) ? v.equipe.funcionarios : [];
+  const ativos = funcs.filter((f) => f && f.ativo !== false);
+  return ativos.find((f) => txt(f.slug) === 'dev-infra')
+    || ativos.find((f) => txt(f.slug) === 'chefe')
+    || null;
+}
+
+function montarPedidoAtualizarVersoes(itens) {
+  const lista = Array.isArray(itens) ? itens : [itens];
+  const linhas = lista.map((it) => {
+    const rot = textoLimpoParaPedido(ler(it, 'rotulo', 'componente'), 100);
+    const comp = textoLimpoParaPedido(ler(it, 'componente'), 60);
+    const fonte = textoLimpoParaPedido(ler(it, 'fonte'), 100);
+    const atual = textoLimpoParaPedido(ler(it, 'versao_atual', 'versaoAtual'), 40);
+    const disp = textoLimpoParaPedido(ler(it, 'versao_disponivel', 'versaoDisponivel'), 40);
+    const reqTab = ler(it, 'requer_tabela', 'requerTabela') === true;
+    const obs = reqTab
+      ? 'exige atualizar binário nos nós e liberar a faixa em dados/agentes.toml'
+      : 'já cabe na faixa atual de dados/agentes.toml; basta atualizar o binário nos nós';
+    return `- ${rot} (${comp}${fonte ? `, ${fonte}` : ''}): ${atual} -> ${disp} (${obs})`;
+  });
+  if (lista.length === 1) {
+    const reqTab = ler(lista[0], 'requer_tabela', 'requerTabela') === true;
+    return [
+      'Atualizar adaptador/CLI detectado em Equipe › Modelos e reservas:',
+      linhas[0],
+      reqTab
+        ? 'Audite changelog, segurança e compatibilidade; se for seguro, atualize dados/agentes.toml em branch com testes, prepare a atualização nos nós sem derrubar sessões em curso e reporte antes de subir/reiniciar.'
+        : 'Verifique changelog e compatibilidade; se for seguro, prepare a atualização do binário nos nós conectados sem derrubar sessões em curso e reporte antes de reiniciar qualquer serviço.',
+    ].join('\n');
+  }
+  return [
+    `Atualizar ${lista.length} adaptadores/CLIs detectados em Equipe › Modelos e reservas:`,
+    ...linhas,
+    'Audite changelog, segurança e compatibilidade de cada item (pule e reporte se houver regressão ou falha de segurança). Prepare em branch as liberações necessárias em dados/agentes.toml com testes e a atualização nos nós sem derrubar sessões em curso; reporte antes de subir/reiniciar.',
+  ].join('\n');
+}
+
 function renderModelos(v) {
   if (!v.equipe) return carregando(3, true);
   const cfg = v.equipe.config || {};
@@ -159,12 +199,56 @@ function renderModelos(v) {
   );
 
   const versoesNovas = listaDe(v.equipe, 'versoesDisponiveis', 'versoes_disponiveis');
+  const podeAtualizarVersoes = admin && podeEscrever();
+  if (!v._versoesPedidas) v._versoesPedidas = new Map();
+  const alvoVersao = podeAtualizarVersoes ? alvoAtualizacaoAdaptadores(v) : null;
+  const despacharAtualizacao = async (itens, k) => {
+    const corpo = {
+      texto: montarPedidoAtualizarVersoes(itens),
+      area: estado.areaAtiva || 'trabalho',
+    };
+    if (alvoVersao && alvoVersao.id !== undefined && alvoVersao.id !== null) {
+      corpo.funcionario_id = alvoVersao.id;
+    }
+    const { dados } = await mandar('POST', '/api/orq/itens', corpo, k);
+    const pedId = txt(ler(dados, 'id'));
+    for (const it of itens) {
+      const comp = txt(ler(it, 'componente', 'rotulo'));
+      if (comp) v._versoesPedidas.set(comp, pedId || '1');
+    }
+    const quem = alvoVersao && txt(alvoVersao.slug) ? ` para @${txt(alvoVersao.slug)}` : '';
+    const refPed = pedId ? ` #${pedId}` : '';
+    if (itens.length === 1) {
+      const rot = txt(ler(itens[0], 'rotulo', 'componente'));
+      const disp = txt(ler(itens[0], 'versao_disponivel', 'versaoDisponivel'));
+      avisar(`Pedido${refPed} enviado${quem} para atualizar ${rot} (${disp}).`);
+    } else {
+      avisar(`Pedido${refPed} enviado${quem} para atualizar ${itens.length} adaptadores/CLIs.`);
+    }
+    if (typeof v.render === 'function') v.render();
+  };
+
+  const pendentesVersoes = versoesNovas.filter((it) => !v._versoesPedidas.has(txt(ler(it, 'componente', 'rotulo'))));
+  const btAtualizarTodas = podeAtualizarVersoes && versoesNovas.length > 1
+    ? botao(pendentesVersoes.length ? 'Atualizar todas' : 'Atualização solicitada', {
+      classe: 'pequeno primario',
+      icone: 'recarregar',
+      'data-acao': 'atualizar-versoes-todas',
+      disabled: !pendentesVersoes.length,
+    })
+    : null;
+  if (btAtualizarTodas && pendentesVersoes.length) {
+    btAtualizarTodas.addEventListener('click', acaoIdem(btAtualizarTodas, (k) => despacharAtualizacao(pendentesVersoes, k)));
+  }
+
   const blocoVersoes = versoesNovas.length
     ? h('section.cartao.n3b-cartao.mod-versoes-novas', { 'aria-label': 'Novas versões disponíveis', 'data-versoes-novas': String(versoesNovas.length) },
         h('div.n3b-barra',
           h('strong', versoesNovas.length === 1 ? 'Nova versão disponível' : `${versoesNovas.length} novas versões disponíveis`),
+          btAtualizarTodas,
         ),
         h('ul.mod-versoes-lista', versoesNovas.map((it) => {
+          const comp = txt(ler(it, 'componente', 'rotulo'));
           const rot = txt(ler(it, 'rotulo', 'componente'));
           const prov = txt(ler(it, 'provedor'));
           const atual = txt(ler(it, 'versao_atual', 'versaoAtual'));
@@ -173,9 +257,27 @@ function renderModelos(v) {
           const nota = reqTab
             ? 'pode habilitar novos modelos · exige atualizar o binário no nó e liberar em dados/agentes.toml'
             : 'já cabe na faixa atual · basta atualizar o binário no nó';
+          const pedidoJa = v._versoesPedidas.get(comp);
+          const btAtualizar = podeAtualizarVersoes
+            ? botao(
+              pedidoJa ? (pedidoJa === '1' ? 'Solicitado' : `Pedido #${pedidoJa}`) : 'Atualizar',
+              {
+                classe: 'pequeno',
+                'data-acao': 'atualizar-versao-adaptador',
+                'data-componente': comp,
+                disabled: Boolean(pedidoJa),
+              },
+            )
+            : null;
+          if (btAtualizar && !pedidoJa) {
+            btAtualizar.addEventListener('click', acaoIdem(btAtualizar, (k) => despacharAtualizacao([it], k)));
+          }
           return h('li.mod-versao-item',
-            comSimbolo(prov, h('strong', T(rot))),
-            h('span', T(` ${disp} disponível (atual: ${atual}) — ${nota}.`)),
+            h('div.mod-versao-texto',
+              comSimbolo(prov, h('strong', T(rot))),
+              h('span', T(` ${disp} disponível (atual: ${atual}) — ${nota}.`)),
+            ),
+            btAtualizar,
           );
         })),
       )

@@ -88,10 +88,12 @@ export class PainelAppsInternos {
     this.aoAbrirApp = aoAbrirApp || (() => {});
     this.aoNovoPedido = aoNovoPedido || (() => {});
     this.aoMudar = aoMudar || (() => {});
+    this._consentirAberto = '';
   }
 
   render() {
     const apps = lista(estado.apps).filter((a) => a && a.origem !== 'comunidade');
+    this._verificarConsentirNaUrl(apps);
     const cont = { no_ar: 0, publicando: 0, parado: 0 };
     for (const a of apps) cont[estadoApp(a)]++;
     const topo = h('div.n4t-secao',
@@ -134,6 +136,7 @@ export class PainelAppsInternos {
         botao('Abrir', { classe: 'pequeno', 'data-acao': 'abrir-app', disabled: est === 'parado' ? true : undefined }, () => this.aoAbrirApp(a, false)),
         urlJanela ? botao('Nova janela', { classe: 'pequeno', icone: 'externo', 'data-acao': 'abrir-app-janela', disabled: est === 'parado' ? true : undefined }, () => globalThis.open && globalThis.open(urlJanela, '_blank', 'noopener,noreferrer')) : null,
         botao('Conversar com o app', { classe: 'pequeno', 'data-acao': 'conversar-app' }, () => this.conversar(a)),
+        botao('Roteador IA', { classe: 'pequeno', 'data-acao': 'roteador-app' }, () => this.roteador(a)),
         // c4_apps.rs `sem_ajudante`: publicar, chaves (gravar/remover) e apagar/preparar respondem 501 antes do
         // Nível 3 (o efeito é do ajudante): desligados com o motivo (Leo).
         admin ? botaoForaDeOnda(est === 'parado' ? 'Publicar' : 'Publicar de novo', { acao: 'publicar-app', nome: 'app_publicar', motivo: MOTIVO_AJUDANTE }) : null,
@@ -256,6 +259,35 @@ export class PainelAppsInternos {
       ],
       enviar: async () => { this.aoNovoPedido(`Sobre o app ${txt(a.nome, a.slug)}: `); },
     });
+  }
+
+  async roteador(a) {
+    try {
+      const mod = await import('./n4t-apps-roteador.js');
+      mod.abrirDialogoRoteadorApp(a, { aoMudar: () => this.aoMudar() });
+    } catch (e) {
+      avisar(textoErro(e), true);
+    }
+  }
+
+  _verificarConsentirNaUrl(apps) {
+    if (typeof window === 'undefined' || !window.location || !window.location.search) return;
+    let alvo = '';
+    try {
+      alvo = (new URLSearchParams(window.location.search).get('consentir') || '').trim().toLowerCase();
+    } catch {
+      return;
+    }
+    if (!alvo || this._consentirAberto === alvo) return;
+    const app = apps.find((x) => txt(x.slug || x.id).toLowerCase() === alvo);
+    if (!app) return;
+    this._consentirAberto = alvo;
+    try {
+      const u = new URL(window.location.href);
+      u.searchParams.delete('consentir');
+      window.history.replaceState(null, '', u.pathname + u.search + u.hash);
+    } catch {}
+    setTimeout(() => this.roteador(app), 0);
   }
 
 }

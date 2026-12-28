@@ -878,6 +878,7 @@ fn manifesto_achados() -> ManifestoApp {
         recursos: RecursosApp::default(),
         tarefas_periodicas: vec![],
         mcp: None,
+        roteador: None,
         dados_compartilhados_area: Some(true),
         privado: vec![],
     }

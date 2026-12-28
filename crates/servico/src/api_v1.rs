@@ -77,6 +77,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/sessoes/{sessao}/parar"),
     ("POST", "/api/v1/sessoes/{sessao}/fechar"),
     ("POST", "/api/v1/sessoes/{sessao}/concluir"),
+    ("PUT", "/api/v1/sessoes/{sessao}/visibilidade"),
     ("GET", "/api/v1/sessoes/{sessao}/fila"),
     ("PATCH", "/api/v1/sessoes/{sessao}/fila/{item}"),
     ("DELETE", "/api/v1/sessoes/{sessao}/fila/{item}"),
@@ -473,6 +474,12 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/por-ti/avisos/marcar-lidos"),
     ("POST", "/api/v1/leituras"),
     ("POST", "/api/v1/apps/{app}/avisos"),
+    // Apps usando o roteador do CorpPane com chats visíveis ou ocultos (`c4_roteador.rs`).
+    ("GET", "/api/v1/apps/{app}/roteador"),
+    ("PUT", "/api/v1/apps/{app}/roteador/aprovacao"),
+    ("PUT", "/api/v1/apps/{app}/roteador/consentimento"),
+    ("POST", "/api/v1/apps/{app}/rotear"),
+    ("POST", "/api/v1/apps/{app}/conversas"),
     // M-rotas (`equipe_v1.rs`): Equipe da N3B sobre o `ServicoEquipe`, com a lista de modelos do
     // funcionário (M4) e a aplicação em massa pelo benchmark (M5).
     ("GET", "/api/v1/equipe/agentes"),
@@ -931,6 +938,7 @@ pub fn rotas() -> Router<Arc<Srv>> {
         .route("/api/v1/sessoes/{s}/parar", post(parar))
         .route("/api/v1/sessoes/{s}/fechar", post(fechar))
         .route("/api/v1/sessoes/{s}/concluir", post(concluir_sessao))
+        .route("/api/v1/sessoes/{s}/visibilidade", put(visibilidade_sessao))
         .route("/api/v1/sessoes/{s}/fila", get(fila))
         .route("/api/v1/sessoes/{s}/fila/soltar", post(soltar))
         .route(
@@ -1099,6 +1107,7 @@ pub fn rotas() -> Router<Arc<Srv>> {
         .merge(crate::c3_conta::rotas())
         .merge(crate::c3_admin::rotas())
         .merge(crate::c4_apps::rotas())
+        .merge(crate::c4_roteador::rotas())
         .merge(crate::c4_plugins::rotas())
         .merge(crate::c4_ponte::rotas())
         .merge(crate::c5_conteudo::rotas())
@@ -1679,9 +1688,16 @@ async fn sessoes(State(srv): State<Arc<Srv>>, uri: Uri, ident: Extension<Identid
         Ok(l) => l,
         Err(e) => return ErroApi::interno(&e).into_response(),
     };
+    let incluir_ocultas = matches!(
+        api::param(&q, "incluir_ocultas"),
+        Some("1" | "true" | "sim")
+    );
+    let filtro_origem_app = api::param(&q, "origem_app")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty());
     // Sessões fechadas automaticamente por troca cross-motor (`substituida_por`) continuam acessíveis
     // por ID direto (`GET /api/v1/sessoes/{s}`), mas não poluem a Caixa nem a barra lateral nem comem página.
-    let lista_bruta: Vec<Value> = lote
+    let mut lista_bruta: Vec<Value> = lote
         .sessoes()
         .filter(|s| filtro.aceita(&srv, &ator, s))
         .filter(|s| {
@@ -1696,6 +1712,56 @@ async fn sessoes(State(srv): State<Arc<Srv>>, uri: Uri, ident: Extension<Identid
             s
         })
         .collect();
+    // Chats ocultos criados por apps (`conversas.oculta = 1`) saem da listagem padrão e da
+    // barra lateral, mas seguem abríveis por link direto e aparecem quando `incluir_ocultas=1`.
+    let mut ocultas_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut app_por_sessao: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if let Some(n) = srv.nucleo()
+        && let Ok(idt) = n.areas_srv.resolver_identidade_sync(&ator.pessoa)
+        && let Ok(linhas) = sqlx::query_as::<_, (String, String, i64)>(
+            "SELECT c.sessao, coa.origem_app, coa.oculta \
+               FROM conversas_origem_app coa \
+               JOIN conversas c ON c.id = coa.conversa_id \
+              WHERE coa.email = ?1 AND c.sessao IS NOT NULL AND c.sessao != '' \
+                AND (coa.oculta != 0 OR coa.origem_app != '')",
+        )
+        .bind(idt.email.trim().to_ascii_lowercase())
+        .fetch_all(n.pool_nucleo())
+        .await
+    {
+        for (sid, oapp, oc) in linhas {
+            if oc != 0 {
+                ocultas_set.insert(sid.clone());
+            }
+            if !oapp.is_empty() {
+                app_por_sessao.insert(sid, oapp);
+            }
+        }
+    }
+    if let Some(ref alvo_app) = filtro_origem_app {
+        lista_bruta.retain(|s| {
+            s["sessao"]
+                .as_str()
+                .and_then(|sid| app_por_sessao.get(sid))
+                .is_some_and(|a| a == alvo_app)
+        });
+    }
+    let ocultas_total = lista_bruta
+        .iter()
+        .filter(|s| {
+            s["sessao"]
+                .as_str()
+                .is_some_and(|sid| ocultas_set.contains(sid))
+        })
+        .count();
+    if !incluir_ocultas && !ocultas_set.is_empty() {
+        lista_bruta.retain(|s| {
+            !s["sessao"]
+                .as_str()
+                .is_some_and(|sid| ocultas_set.contains(sid))
+        });
+    }
     let todos_ids: Vec<String> = lista_bruta
         .iter()
         .filter_map(|s| s["sessao"].as_str().map(str::to_owned))
@@ -1770,7 +1836,12 @@ async fn sessoes(State(srv): State<Arc<Srv>>, uri: Uri, ident: Extension<Identid
     .await;
     (
         StatusCode::OK,
-        axum::Json(json!({"ok": true, "sessoes": itens, "proximo_cursor": proximo})),
+        axum::Json(json!({
+            "ok": true,
+            "sessoes": itens,
+            "proximo_cursor": proximo,
+            "ocultas_total": ocultas_total,
+        })),
     )
         .into_response()
 }
@@ -2215,6 +2286,102 @@ async fn concluir_sessao(
             "conversa_id": conv_id,
             "sessao": s,
             "situacao": "concluida",
+        }))
+    }
+    .await;
+    match res {
+        Ok(r) => r,
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn visibilidade_sessao(
+    State(srv): State<Arc<Srv>>,
+    headers: HeaderMap,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    Path(s): Path<String>,
+    b: Bytes,
+) -> Response {
+    let res: Result<Response, ErroApi> = async {
+        crate::i2_comum::exigir_acao(&headers)?;
+        let (ator, nucleo) = crate::i2_comum::exigir_humano(&srv, &ident)?;
+        if cred.escopo_aparelho.as_deref() == Some("leitura") {
+            return Err(ErroApi::novo(
+                403,
+                "auth.aparelho_somente_leitura",
+                "Aparelho com acesso de leitura não pode alterar visibilidade da sessão.",
+                false,
+            ));
+        }
+        let corpo = api::corpo(&b)?;
+        let Some(oculta) = corpo.get("oculta").and_then(Value::as_bool) else {
+            return Err(ErroApi::invalido("Informe oculta: true ou false."));
+        };
+        let idt = nucleo
+            .areas_srv
+            .resolver_identidade_sync(&ator.pessoa)
+            .map_err(crate::nucleo::recusa_para_erro)?;
+        let email = idt.email.trim().to_ascii_lowercase();
+        let conv_id = match api::sessao_autorizada(&srv, &ator, &s, true).await {
+            Ok(_) => sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM conversas WHERE email = ?1 AND sessao = ?2 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(&email)
+            .bind(&s)
+            .fetch_optional(nucleo.pool_nucleo())
+            .await
+            .map_err(|e| ErroApi::interno(&format!("Falha ao buscar conversa da sessão: {e}")))?
+            .ok_or_else(|| ErroApi::nao_encontrado("Conversa da sessão não encontrada."))?,
+            Err(e) if e.status == 404 => {
+                let (id, area_trab) = sqlx::query_as::<_, (i64, String)>(
+                    "SELECT c.id, COALESCE(NULLIF(c.area_trabalho, ''), mae.area_trabalho, '') \
+                     FROM conversas c LEFT JOIN conversas mae ON mae.id = c.mae_id \
+                     WHERE c.email = ?1 AND c.sessao = ?2 ORDER BY c.id DESC LIMIT 1",
+                )
+                .bind(&email)
+                .bind(&s)
+                .fetch_optional(nucleo.pool_nucleo())
+                .await
+                .map_err(|err| {
+                    ErroApi::interno(&format!("Falha ao buscar conversa da sessão: {err}"))
+                })?
+                .ok_or(e)?;
+                let area_ef = if area_trab.trim().is_empty() {
+                    nucleo.area_casa.as_str()
+                } else {
+                    area_trab.trim()
+                };
+                nucleo.areas_srv.autorizar_ativa(&ator, area_ef, true).await?;
+                id
+            }
+            Err(e) => return Err(e),
+        };
+        let agora = crate::i2_comum::agora_ms();
+        sqlx::query(
+            "INSERT INTO conversas_origem_app (conversa_id, email, origem_app, oculta, criado_em) \
+             VALUES (?1, ?2, '', ?3, ?4) \
+             ON CONFLICT(conversa_id) DO UPDATE SET oculta = excluded.oculta",
+        )
+        .bind(conv_id)
+        .bind(&email)
+        .bind(i64::from(oculta))
+        .bind(agora)
+        .execute(nucleo.pool_nucleo())
+        .await
+        .map_err(|e| ErroApi::interno(&format!("Falha ao atualizar visibilidade da sessão: {e}")))?;
+        let _ = sqlx::query("UPDATE conversas SET atualizado_em = ?1 WHERE id = ?2 AND email = ?3")
+            .bind(agora)
+            .bind(conv_id)
+            .bind(&email)
+            .execute(nucleo.pool_nucleo())
+            .await;
+        nucleo.situacao.emitir_da_conversa(conv_id).await;
+        crate::nucleo::ok_json(json!({
+            "ok": true,
+            "conversa_id": conv_id,
+            "sessao": s,
+            "oculta": oculta,
         }))
     }
     .await;

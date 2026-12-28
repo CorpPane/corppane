@@ -289,6 +289,21 @@ export async function tratarMensagemIframe(event) {
     return true;
   }
 
+  // Abrir chat criado pelo app no portal (só UUID/id seguro de sessão, nunca URL arbitrária)
+  if (tipo === 'nucleo:abrir_sessao') {
+    confirmarAutenticado(entry);
+    const sid = typeof d.sessao === 'string' ? d.sessao.trim() : '';
+    if (!/^[A-Za-z0-9._-]{6,128}$/.test(sid)) return true;
+    emitir('abrir-sessao-app', { sessao: sid, app: entry.slug });
+    if (typeof window !== 'undefined' && window.history && typeof window.history.pushState === 'function') {
+      try {
+        window.history.pushState(null, '', `/sessoes/${enc(sid)}`);
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      } catch {}
+    }
+    return true;
+  }
+
   // Altura dinâmica: EXCLUSIVA para cartão APP-34 (80..1200 px); ignorada no palco (CM-22.5)
   if (tipo === 'nucleo:altura') {
     if (entry.tipo !== 'cartao') return false;

@@ -257,7 +257,7 @@ impl Default for Limites {
             aberturas_por_minuto: 30,
             escritas_por_minuto: 120,
             entrada_interativa_por_minuto: 1_200,
-            fluxos_por_pessoa: 16,
+            fluxos_por_pessoa: 64,
             comandos_em_voo_por_no: 64,
             fila_fluxo: 1024,
             contas_pessoais_por_provedor: crate::agentes_catalogo::TETO_BANCO_CONTAS_PESSOAIS,

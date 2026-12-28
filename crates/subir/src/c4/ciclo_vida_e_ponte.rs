@@ -3084,6 +3084,9 @@ pub enum RotaPonteValidada {
     PonteRascunho,
     PonteTela,
     PonteTema,
+    PonteRotear,
+    PonteRotearStatus { item_id: i64 },
+    PonteConversas,
     AtivoEstatico { caminho: String },
 }
 
@@ -3216,6 +3219,51 @@ pub fn validar_requisicao_ponte(req: &RequisicaoPonteNucleo) -> Result<RotaPonte
                 .com_regra("C4-21.5"));
             }
             RotaPonteValidada::PonteTema
+        }
+        "/_nucleo/ponte/rotear" => {
+            if metodo != "POST" {
+                return Err(ErroC4::metodo_nao_permitido(
+                    ERRO_HOSPEDAGEM_METODO_NAO_PERMITIDO,
+                    "/_nucleo/ponte/rotear aceita apenas POST.",
+                )
+                .com_regra("C4-21.1"));
+            }
+            RotaPonteValidada::PonteRotear
+        }
+        "/_nucleo/ponte/conversas" => {
+            if metodo != "POST" {
+                return Err(ErroC4::metodo_nao_permitido(
+                    ERRO_HOSPEDAGEM_METODO_NAO_PERMITIDO,
+                    "/_nucleo/ponte/conversas aceita apenas POST.",
+                )
+                .com_regra("C4-21.1"));
+            }
+            RotaPonteValidada::PonteConversas
+        }
+        c if c.starts_with("/_nucleo/ponte/rotear/") => {
+            let resto = c.trim_start_matches("/_nucleo/ponte/rotear/");
+            let Ok(item_id) = resto.parse::<i64>() else {
+                return Err(ErroC4::nao_encontrado(
+                    ERRO_APP_PONTE_INDISPONIVEL,
+                    "Identificador de item inválido na ponte.",
+                )
+                .com_regra("C4-21.1"));
+            };
+            if item_id <= 0 {
+                return Err(ErroC4::nao_encontrado(
+                    ERRO_APP_PONTE_INDISPONIVEL,
+                    "Identificador de item inválido na ponte.",
+                )
+                .com_regra("C4-21.1"));
+            }
+            if metodo != "GET" && metodo != "HEAD" {
+                return Err(ErroC4::metodo_nao_permitido(
+                    ERRO_HOSPEDAGEM_METODO_NAO_PERMITIDO,
+                    "/_nucleo/ponte/rotear/{id} aceita apenas GET ou HEAD.",
+                )
+                .com_regra("C4-21.1"));
+            }
+            RotaPonteValidada::PonteRotearStatus { item_id }
         }
         _ => {
             return Err(ErroC4::nao_encontrado(

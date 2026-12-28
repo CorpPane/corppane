@@ -22,6 +22,7 @@
 //! `trg_apps_manuais_sem_colisao_*` e a validação de slug do C4), então o nome nunca é ambíguo.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use axum::extract::Request;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
@@ -165,7 +166,7 @@ fn redirecionar(status: StatusCode, destino: &str) -> Response {
 
 /// Atende um pedido ao host por caminho (o filtro de segurança já passou a porta de `Host`, o
 /// IP e o filtro L7). Toda resposta que não é conteúdo de publicado sai com a moldura fechada.
-pub(crate) async fn atender(srv: &Srv, ip: IpAddr, alvo: AlvoCaminho, req: Request) -> Response {
+pub(crate) async fn atender(srv: &Arc<Srv>, ip: IpAddr, alvo: AlvoCaminho, req: Request) -> Response {
     let (partes, corpo) = req.into_parts();
     let (metodo, uri, cab) = (&partes.method, &partes.uri, &partes.headers);
     let fechada = |r: Response| crate::c4_estatico::emoldurar_fechada(srv, r);
@@ -201,11 +202,50 @@ pub(crate) async fn atender(srv: &Srv, ip: IpAddr, alvo: AlvoCaminho, req: Reque
             Ok(None) => fechada(nao_encontrado().into_response()),
             Err(e) => fechada(e.into_response()),
         },
-        // `/_nucleo/*` sob o prefixo é do núcleo: troca (`/entrar`) e handshake do palco
-        // (`/embutir`, só para app hospedado).
+        // `/_nucleo/*` sob o prefixo é do núcleo: troca (`/entrar`), handshake do palco
+        // (`/embutir`, só para app hospedado), script da ponte (`/app.js`) e ponte autenticada
+        // (`/_nucleo/ponte/*`).
         RotaCaminho::Dentro { nome, resto }
             if resto == "/_nucleo" || resto.starts_with("/_nucleo/") =>
         {
+            if resto == "/_nucleo/app.js" {
+                match dono_do_nome(srv, nome).await {
+                    Ok(Some(Dono::App)) => {}
+                    Ok(_) => return fechada(nao_encontrado().into_response()),
+                    Err(e) => return fechada(e.into_response()),
+                }
+                return match crate::c4_ponte::app_js_por_caminho(&alvo, nome, metodo) {
+                    Ok(r) => r,
+                    Err(e) => fechada(e.into_response()),
+                };
+            }
+            if resto.starts_with("/_nucleo/ponte/") {
+                match dono_do_nome(srv, nome).await {
+                    Ok(Some(Dono::App)) => {}
+                    Ok(_) => return fechada(nao_encontrado().into_response()),
+                    Err(e) => return fechada(e.into_response()),
+                }
+                let lim = crate::c4_roteador::LIMITE_CORPO_ROTEADOR_APP_BYTES;
+                let Ok(bytes) = axum::body::to_bytes(corpo, lim).await else {
+                    return fechada(
+                        ErroApi::novo(
+                            413,
+                            "pedido.corpo_grande_demais",
+                            "Corpo grande demais.",
+                            false,
+                        )
+                        .into_response(),
+                    );
+                };
+                return match crate::c4_ponte::ponte_por_caminho(
+                    srv, &alvo, nome, resto, metodo, uri, cab, &bytes,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => fechada(e.into_response()),
+                };
+            }
             if resto == "/_nucleo/embutir" {
                 match dono_do_nome(srv, nome).await {
                     Ok(Some(Dono::App)) => {}

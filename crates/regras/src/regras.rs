@@ -270,6 +270,11 @@ fn mapear_item(r: &sqlx::sqlite::SqliteRow) -> Result<ItemDados, Recusa> {
         criado_em: col_req(r, "criado_em")?,
         decidido_em: col_req(r, "decidido_em")?,
         entregue_em: col_req(r, "entregue_em")?,
+        origem_app: r.try_get::<String, _>("origem_app").unwrap_or_default(),
+        chat_visivel: r
+            .try_get::<i64, _>("chat_visivel")
+            .map(|v| v != 0)
+            .unwrap_or(true),
     })
 }
 
@@ -653,6 +658,24 @@ pub struct EntradaCriarItem {
     pub auxiliado_por_ditado: Option<bool>,
     #[serde(default)]
     pub contexto_tela: Option<Value>,
+}
+
+/// Entrada confiável (criada só pela ponte/API autenticada de apps após governança) para
+/// enfileirar um pedido no roteador em nome de um app hospedado, com chat visível ou oculto.
+#[derive(Debug, Clone, Default)]
+pub struct EntradaCriarItemApp {
+    pub app_slug: String,
+    pub texto: String,
+    pub area: Option<String>,
+    pub conversa: Option<i64>,
+    pub funcionario_id: Option<i64>,
+    pub modelo_tarefa: Option<String>,
+    pub esforco_tarefa: Option<String>,
+    pub forcar_modelo: bool,
+    pub modo: Option<Value>,
+    pub chat_visivel: bool,
+    pub nova_conversa: bool,
+    pub titulo: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1440,9 +1463,13 @@ impl ServicoRegras {
         t: i64,
     ) -> Result<Vec<CandidataRoteamento>, Recusa> {
         let rows = sqlx::query(
-            "SELECT * FROM conversas \
-             WHERE email = ? AND estado IN ('ativa', 'nascendo') \
-             ORDER BY coalesce(ultima_atividade, criado_em) DESC LIMIT 600",
+            "SELECT c.* FROM conversas c \
+             WHERE c.email = ? AND c.estado IN ('ativa', 'nascendo') \
+               AND NOT EXISTS ( \
+                 SELECT 1 FROM conversas_origem_app coa \
+                  WHERE coa.conversa_id = c.id AND coa.oculta != 0 \
+               ) \
+             ORDER BY coalesce(c.ultima_atividade, c.criado_em) DESC LIMIT 600",
         )
         .bind(&pes.email)
         .fetch_all(&self.nucleo)
@@ -1518,7 +1545,13 @@ impl ServicoRegras {
     }
 
     pub async fn um_item(&self, email: &str, id: i64) -> Result<ItemDados, Recusa> {
-        let row = sqlx::query("SELECT * FROM itens WHERE id = ? AND email = ?")
+        let row = sqlx::query(
+            "SELECT i.*, COALESCE(ioa.origem_app, '') AS origem_app, \
+                    COALESCE(ioa.chat_visivel, 1) AS chat_visivel \
+               FROM itens i \
+               LEFT JOIN itens_origem_app ioa ON ioa.item_id = i.id \
+              WHERE i.id = ? AND i.email = ?",
+        )
             .bind(id)
             .bind(email)
             .fetch_optional(&self.nucleo)
@@ -1966,6 +1999,320 @@ impl ServicoRegras {
         })
     }
 
+    /// Cria um item originado por um app hospedado autorizado (`origem = "app_roteador"`).
+    /// Nunca aceita spoofing por `/api/orq/itens`: só deve ser chamado após validar manifesto,
+    /// aprovação administrativa e consentimento da pessoa (`c4_roteador`).
+    pub async fn criar_item_app(
+        &self,
+        p: &PessoaAgenda,
+        entrada: &EntradaCriarItemApp,
+        roteador_vivo: bool,
+        t: i64,
+    ) -> Result<ResultadoCriarItem, Recusa> {
+        let app_slug = entrada.app_slug.trim().to_ascii_lowercase();
+        if app_slug.is_empty() {
+            return Err(Recusa::entrada_invalida("Slug do app é obrigatório."));
+        }
+        let texto_limpo = entrada.texto.trim();
+        if texto_limpo.is_empty() {
+            return Err(Recusa::entrada_invalida(
+                "O texto do pedido não pode ser vazio.",
+            ));
+        }
+
+        let pes = self.tocar_pessoa(p, t).await?;
+        let direto = match entrada.conversa {
+            Some(cid) => {
+                let c = self.uma_conversa(&pes.email, cid).await?;
+                match c {
+                    Some(conv) if conv.estado != "arquivada" => {
+                        let meta: Option<(String, i64)> = sqlx::query_as(
+                            "SELECT origem_app, oculta FROM conversas_origem_app \
+                              WHERE conversa_id = ? AND email = ?",
+                        )
+                        .bind(conv.id)
+                        .bind(&pes.email)
+                        .fetch_optional(&self.nucleo)
+                        .await
+                        .map_err(|e| {
+                            Recusa::erro_interno(format!("Falha ao conferir origem da conversa: {e}"))
+                        })?;
+                        let (conv_app, conv_oculta) = meta.unwrap_or_default();
+                        if conv_app != app_slug {
+                            return Err(Recusa::proibido(
+                                "O app só pode enviar para conversas criadas por ele mesmo.",
+                            ));
+                        }
+                        if !entrada.chat_visivel && conv_oculta == 0 {
+                            return Err(Recusa::proibido(
+                                "Pedido oculto não pode reutilizar uma conversa visível.",
+                            ));
+                        }
+                        Some(conv)
+                    }
+                    _ => {
+                        return Err(Recusa::nao_encontrado(
+                            "Essa conversa não está mais na lista.",
+                        ));
+                    }
+                }
+            }
+            None => None,
+        };
+        if direto.is_none() && pes.usuario.as_deref().unwrap_or("").is_empty() {
+            return Err(Recusa::conflito(
+                "Sua conta não tem usuário local configurado para roteamento.",
+            ));
+        }
+
+        if let Some(ref a) = entrada.area
+            && !validar_area_id(a)
+        {
+            return Err(Recusa::entrada_invalida("Área do pedido inválida."));
+        }
+        let area_trabalho = if let Some(ref conv) = direto {
+            self.area_efetiva(&conv.area_trabalho).to_owned()
+        } else if let Some(ref a) = entrada.area {
+            a.clone()
+        } else {
+            self.area_efetiva(&pes.area_trabalho).to_owned()
+        };
+
+        let mod_ped = match &entrada.modelo_tarefa {
+            Some(v) => validar_modelo_tarefa(v).map_err(Recusa::entrada_invalida)?,
+            None => pes.modelo_tarefa.clone(),
+        };
+        let esf_ped = match &entrada.esforco_tarefa {
+            Some(v) => validar_esforco_tarefa(v).map_err(Recusa::entrada_invalida)?,
+            None => pes.esforco_tarefa.clone(),
+        };
+        let modo_norm = match entrada.modo.as_ref() {
+            Some(v) => validar_modo_item(v).map_err(Recusa::entrada_invalida)?,
+            None => Some(json!({ "classe": "pergunta_sempre" })),
+        };
+        let opcoes_exec = OpcoesExecucaoItem {
+            modo: modo_norm,
+            origem_entrada: Some("app".to_owned()),
+            ..OpcoesExecucaoItem::default()
+        };
+
+        let texto_final = if texto_limpo.chars().count() > MAX_TEXTO {
+            trecho_do_pedido(texto_limpo, 4_000)
+        } else {
+            texto_limpo.to_owned()
+        };
+
+        let mencao = if direto.is_none() && entrada.funcionario_id.is_none() {
+            extrair_mencao_inicial(&texto_final)
+        } else {
+            None
+        };
+        let func_row = if let Some(fid) = entrada.funcionario_id {
+            sqlx::query(
+                "SELECT id, slug, nome, startup_id, especialidade FROM funcionarios WHERE id = ? AND ativo = 1",
+            )
+            .bind(fid)
+            .fetch_optional(&self.nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("Falha ao buscar funcionário: {e}")))?
+        } else if let Some(ref slug) = mencao {
+            sqlx::query(
+                "SELECT id, slug, nome, startup_id, especialidade FROM funcionarios WHERE slug = ? AND ativo = 1",
+            )
+            .bind(slug)
+            .fetch_optional(&self.nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("Falha ao buscar funcionário: {e}")))?
+        } else {
+            None
+        };
+        let func_escolhido = match func_row {
+            Some(r) => Some((
+                col_req::<i64>(&r, "id")?,
+                col_req::<String>(&r, "slug")?,
+                col_req::<String>(&r, "nome")?,
+                col_req::<Option<i64>>(&r, "startup_id")?,
+                col_req::<String>(&r, "especialidade")?,
+            )),
+            None => None,
+        };
+
+        let func_id_ins = func_escolhido.as_ref().map(|f| f.0);
+        let st_id_ins = func_escolhido.as_ref().and_then(|f| f.3);
+        let esp_ins = func_escolhido
+            .as_ref()
+            .map(|f| f.4.clone())
+            .unwrap_or_default();
+
+        let mut tx =
+            self.nucleo.begin().await.map_err(|e| {
+                Recusa::erro_interno(format!("Falha ao abrir transação do item do app: {e}"))
+            })?;
+        let res_ins = sqlx::query(
+            "INSERT INTO itens \
+             (email, texto, area_trabalho, modelo, esforco, anexos, modelo_tarefa, esforco_tarefa, \
+              funcionario_id, startup_id, especialidade, origem, autoridade, criado_em) \
+             VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, 'app_roteador', 'app', ?)",
+        )
+        .bind(&pes.email)
+        .bind(&texto_final)
+        .bind(&area_trabalho)
+        .bind(&pes.modelo)
+        .bind(&pes.esforco)
+        .bind(&mod_ped)
+        .bind(&esf_ped)
+        .bind(func_id_ins)
+        .bind(st_id_ins)
+        .bind(&esp_ins)
+        .bind(t)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao criar item do app: {e}")))?;
+        let item_id = res_ins.last_insert_rowid();
+        sqlx::query(
+            "INSERT INTO itens_origem_app (item_id, origem_app, chat_visivel) VALUES (?1, ?2, ?3)",
+        )
+        .bind(item_id)
+        .bind(&app_slug)
+        .bind(i64::from(entrada.chat_visivel))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao gravar origem do item do app: {e}")))?;
+        let modo_json = opcoes_exec
+            .modo
+            .as_ref()
+            .and_then(|v| serde_json::to_string(v).ok())
+            .unwrap_or_default();
+        sqlx::query(
+            "INSERT INTO itens_opcoes \
+             (item_id, anexos_ids_json, no_id, pasta, conta_id, modo_json, origem_entrada, \
+              auxiliado_por_ditado, contexto_tela_json, criado_em) \
+             VALUES (?1, '[]', '', '', '', ?2, 'app', 0, '', ?3)",
+        )
+        .bind(item_id)
+        .bind(&modo_json)
+        .bind(t)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao gravar opções do item do app: {e}")))?;
+        tx.commit().await.map_err(|e| {
+            Recusa::erro_interno(format!("Falha ao commitar item do app: {e}"))
+        })?;
+
+        let item = self.um_item(&pes.email, item_id).await?;
+        let forcou = entrada.forcar_modelo
+            && direto.is_none()
+            && (!mod_ped.is_empty() || !esf_ped.is_empty());
+
+        if let Some(ref conv) = direto {
+            self.destinar(
+                &pes,
+                &item,
+                &DestinoItem {
+                    destino: "existente".to_owned(),
+                    conversa: Some(conv.id),
+                    area: conv.area.clone(),
+                    titulo: conv.titulo.clone(),
+                    motivo: format!("Enviado pelo app {app_slug} para esta conversa."),
+                    funcionario_id: None,
+                    startup_id: None,
+                    especialidade: None,
+                    colega_secundario: None,
+                },
+                &app_slug,
+                None,
+                t,
+            )
+            .await?;
+        } else if entrada.nova_conversa || forcou || !roteador_vivo {
+            let (area_nova, titulo_novo, fid_opt, sid_opt, esp_opt) =
+                if let Some((fid, ref slug, _, f_st, ref f_esp)) = func_escolhido {
+                    let st_slug = if let Some(sid) = f_st {
+                        sqlx::query("SELECT slug FROM startups WHERE id = ?")
+                            .bind(sid)
+                            .fetch_optional(&self.nucleo)
+                            .await
+                            .map_err(|e| Recusa::erro_interno(format!("Falha ao ler startup: {e}")))?
+                            .map(|r| col_req::<String>(&r, "slug"))
+                            .transpose()?
+                            .unwrap_or_else(|| "empresa".to_owned())
+                    } else {
+                        "empresa".to_owned()
+                    };
+                    let tit = entrada
+                        .titulo
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| corta(s, 120))
+                        .unwrap_or_else(|| {
+                            format!(
+                                "@{slug} · {}",
+                                corta(&remover_mencao_inicial(&texto_final), 50)
+                            )
+                        });
+                    (
+                        format!("{st_slug}/{slug}"),
+                        tit,
+                        Some(fid),
+                        f_st,
+                        Some(f_esp.clone()),
+                    )
+                } else {
+                    let tit = entrada
+                        .titulo
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| corta(s, 120))
+                        .unwrap_or_else(|| {
+                            corta(
+                                &texto_final.split_whitespace().collect::<Vec<_>>().join(" "),
+                                58,
+                            )
+                        });
+                    (format!("app/{app_slug}"), tit, None, None, None)
+                };
+            let motivo = if entrada.nova_conversa {
+                format!("Conversa nova solicitada pelo app {app_slug}.")
+            } else if forcou {
+                format!("Conversa nova do app {app_slug} com modelo definido.")
+            } else {
+                format!("Conversa nova do app {app_slug} (roteador parado).")
+            };
+            self.destinar(
+                &pes,
+                &item,
+                &DestinoItem {
+                    destino: "nova".to_owned(),
+                    conversa: None,
+                    area: area_nova,
+                    titulo: titulo_novo,
+                    motivo,
+                    funcionario_id: fid_opt,
+                    startup_id: sid_opt,
+                    especialidade: esp_opt,
+                    colega_secundario: None,
+                },
+                &app_slug,
+                None,
+                t,
+            )
+            .await?;
+        }
+
+        let det = format!(
+            "app={app_slug} visivel={} nova={}",
+            entrada.chat_visivel, entrada.nova_conversa
+        );
+        self.anotar(&pes.email, &p.via, "item_app", &item_id.to_string(), &det, t)
+            .await?;
+        Ok(ResultadoCriarItem {
+            id: item_id,
+            area: area_trabalho,
+        })
+    }
+
     /// **R11:** Grava destino do item (`existente -> nova` se arquivada/inexistente + backfill
     /// `area`/`funcionario_id`/`startup_id`).
     pub async fn destinar(
@@ -1986,6 +2333,26 @@ impl ServicoRegras {
         };
         if conv.as_ref().is_some_and(|c| c.estado == "arquivada") {
             conv = None;
+        }
+        // Segurança de visibilidade: pedido oculto de app nunca pode acoplar numa conversa
+        // visível da pessoa nem na conversa oculta de outro app.
+        if !item.chat_visivel
+            && let Some(ref c) = conv
+        {
+            let meta: Option<(String, i64)> = sqlx::query_as(
+                "SELECT origem_app, oculta FROM conversas_origem_app \
+                  WHERE conversa_id = ? AND email = ?",
+            )
+            .bind(c.id)
+            .bind(&pes.email)
+            .fetch_optional(&self.nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("Falha ao conferir visibilidade da conversa: {e}")))?;
+            let compat = meta
+                .is_some_and(|(oapp, oc)| oc != 0 && !item.origem_app.is_empty() && oapp == item.origem_app);
+            if !compat {
+                conv = None;
+            }
         }
         let func_id = d.funcionario_id.or(item.funcionario_id);
         let st_id = d.startup_id.or(item.startup_id);
@@ -2031,6 +2398,7 @@ impl ServicoRegras {
             } else {
                 corta(d.titulo.trim(), 120)
             };
+            let oculta_ins = i64::from(!item.chat_visivel);
             let ins = sqlx::query(
                 "INSERT INTO conversas \
                  (email, titulo, area, area_trabalho, estado, orquestrada, item_origem, \
@@ -2049,7 +2417,23 @@ impl ServicoRegras {
             .execute(&self.nucleo)
             .await
             .map_err(|e| Recusa::erro_interno(format!("Falha ao criar conversa nascendo: {e}")))?;
-            ("nova", ins.last_insert_rowid(), area_limpa)
+            let nova_cid = ins.last_insert_rowid();
+            if !item.origem_app.is_empty() || oculta_ins != 0 {
+                sqlx::query(
+                    "INSERT INTO conversas_origem_app (conversa_id, email, origem_app, oculta, criado_em) \
+                     VALUES (?1, ?2, ?3, ?4, ?5) \
+                     ON CONFLICT(conversa_id) DO UPDATE SET origem_app = excluded.origem_app, oculta = excluded.oculta",
+                )
+                .bind(nova_cid)
+                .bind(&pes.email)
+                .bind(&item.origem_app)
+                .bind(oculta_ins)
+                .bind(t)
+                .execute(&self.nucleo)
+                .await
+                .map_err(|e| Recusa::erro_interno(format!("Falha ao gravar origem da conversa do app: {e}")))?;
+            }
+            ("nova", nova_cid, area_limpa)
         };
 
         let esp_final = d
@@ -2195,14 +2579,37 @@ impl ServicoRegras {
         }
         let pes = self.tocar_pessoa(p, t).await?;
         let item = self.um_item(&pes.email, item_id).await?;
-        if item.estado != "erro" && item.estado != "pendente" {
-            return Err(Recusa::conflito(
-                "Só dá pra rotear de novo o que ainda não tem destino.",
-            ));
+        if !matches!(item.estado.as_str(), "erro" | "pendente" | "decidido") {
+            let msg = if item.estado == "entregando" {
+                "Esse pedido já está sendo entregue agora; aguarde alguns segundos para rotear de novo."
+            } else {
+                "Esse pedido já foi entregue ou cancelado e não dá pra rotear de novo."
+            };
+            return Err(Recusa::conflito(msg));
         }
         let mut tx = self.nucleo.begin().await.map_err(|e| {
             Recusa::erro_interno(format!("Falha ao abrir transação de reabertura: {e}"))
         })?;
+        // CAS atômico antes de arquivar a conversa anterior: se o servidor acabou de iniciar
+        // a entrega (`entregando`), não arquiva a conversa nem sobrescreve o item.
+        let cas = sqlx::query(
+            "UPDATE itens \
+             SET estado = 'pendente', erro = '', destino = NULL, conversa_id = NULL, \
+                 modelo = ?, esforco = ? \
+             WHERE id = ? AND email = ? AND estado IN ('erro', 'pendente', 'decidido')",
+        )
+        .bind(&pes.modelo)
+        .bind(&pes.esforco)
+        .bind(item_id)
+        .bind(&pes.email)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao reabrir roteamento: {e}")))?;
+        if cas.rows_affected() != 1 {
+            return Err(Recusa::conflito(
+                "Esse pedido mudou de estado agora; atualize a lista antes de rotear de novo.",
+            ));
+        }
         // Arquiva conversa anterior ainda sem sessão originada por este item (evita fantasma no JEV).
         if let Some(cid) = item.conversa_id {
             sqlx::query(
@@ -2219,27 +2626,15 @@ impl ServicoRegras {
                 Recusa::erro_interno(format!("Falha ao arquivar conversa anterior do item: {e}"))
             })?;
         }
-        sqlx::query(
-            "UPDATE itens \
-             SET estado = 'pendente', erro = '', destino = NULL, conversa_id = NULL, \
-                 modelo = ?, esforco = ? \
-             WHERE id = ? AND email = ?",
-        )
-        .bind(&pes.modelo)
-        .bind(&pes.esforco)
-        .bind(item_id)
-        .bind(&pes.email)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| Recusa::erro_interno(format!("Falha ao reabrir roteamento: {e}")))?;
         tx.commit().await.map_err(|e| {
             Recusa::erro_interno(format!("Falha ao commitar reabertura do item: {e}"))
         })?;
         Ok(())
     }
 
-    /// Descarta na Caixa um item em estado `erro`: passa para `cancelado` preservando o erro no
-    /// motivo, trava a retomada (`parada`) e arquiva conversa `nascendo` órfã criada por este item.
+    /// Descarta na Caixa um item em estado `erro` (ou `decidido` em retentativa com erro):
+    /// passa para `cancelado` preservando o erro no motivo, trava a retomada (`parada`) e
+    /// arquiva conversa `nascendo` órfã criada por este item.
     pub async fn descartar_item(
         &self,
         p: &PessoaAgenda,
@@ -2254,7 +2649,9 @@ impl ServicoRegras {
         if item.estado == "cancelado" {
             return Ok(());
         }
-        if item.estado != "erro" {
+        let descartavel = item.estado == "erro"
+            || (item.estado == "decidido" && !item.erro.trim().is_empty());
+        if !descartavel {
             return Err(Recusa::conflito(
                 "Só dá pra descartar mensagem que está com erro.",
             ));
@@ -2276,7 +2673,8 @@ impl ServicoRegras {
         })?;
         let cas = sqlx::query(
             "UPDATE itens SET estado = 'cancelado', erro = '', motivo = ? \
-             WHERE id = ? AND email = ? AND estado = 'erro'",
+             WHERE id = ? AND email = ? \
+               AND (estado = 'erro' OR (estado = 'decidido' AND TRIM(erro) != ''))",
         )
         .bind(&novo_motivo)
         .bind(item_id)
@@ -6603,11 +7001,15 @@ impl ServicoRegras {
         // BF-25: filtrar pessoa/área no SQL ANTES do LIMIT em conversas, itens, dúvidas e agendados.
         // Conversas da área (janela 400)
         let sql_convs = format!(
-            "SELECT * FROM conversas \
-              WHERE email IN ({}) \
-                AND (CASE WHEN area_trabalho = '' THEN ?{} ELSE area_trabalho END) = ?{} \
-                AND (email = ?{} OR (orquestrada != 0 AND estado != 'arquivada')) \
-              ORDER BY coalesce(ultima_atividade, criado_em) DESC LIMIT 400",
+            "SELECT c.* FROM conversas c \
+              WHERE c.email IN ({}) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM conversas_origem_app coa \
+                     WHERE coa.conversa_id = c.id AND coa.oculta != 0 \
+                ) \
+                AND (CASE WHEN c.area_trabalho = '' THEN ?{} ELSE c.area_trabalho END) = ?{} \
+                AND (c.email = ?{} OR (c.orquestrada != 0 AND c.estado != 'arquivada')) \
+              ORDER BY coalesce(c.ultima_atividade, c.criado_em) DESC LIMIT 400",
             in_emails(1),
             n_emails + 1,
             n_emails + 2,
@@ -6654,13 +7056,17 @@ impl ServicoRegras {
             }
         }
 
-        // Itens manuais (até 200)
+        // Itens manuais e de app com chat visível (até 200); chats ocultos de app ficam fora da Caixa
         let sql_itens = format!(
-            "SELECT * FROM itens \
-              WHERE origem != 'rotina' \
-                AND email IN ({}) \
-                AND (CASE WHEN area_trabalho = '' THEN ?{} ELSE area_trabalho END) = ?{} \
-              ORDER BY id DESC LIMIT 200",
+            "SELECT i.*, COALESCE(ioa.origem_app, '') AS origem_app, \
+                    COALESCE(ioa.chat_visivel, 1) AS chat_visivel \
+               FROM itens i \
+               LEFT JOIN itens_origem_app ioa ON ioa.item_id = i.id \
+              WHERE i.origem != 'rotina' \
+                AND COALESCE(ioa.chat_visivel, 1) != 0 \
+                AND i.email IN ({}) \
+                AND (CASE WHEN i.area_trabalho = '' THEN ?{} ELSE i.area_trabalho END) = ?{} \
+              ORDER BY i.id DESC LIMIT 200",
             in_emails(1),
             n_emails + 1,
             n_emails + 2,
@@ -8454,6 +8860,137 @@ mod testes_rotina_sem_harness_de_rotina {
         assert_eq!(res.itens.len(), 1);
         assert_eq!(res.duvidas.len(), 1);
         assert_eq!(res.contagens.agendados_espera, 1);
+        bancos.fechar().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn item_app_oculto_isolado_mas_duvida_aparece_no_por_ti()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let bancos = abrir_conjunto_bancos(dir.path()).await?;
+        let t0 = 1_700_000_000_000i64;
+        sqlx::query(
+            "INSERT INTO auth_contas (pessoa, email, nome, papel, escopo_acesso, estado, origem_auth, \
+                senha_hash, criado_em, atualizado_em) \
+             VALUES ('leo', 'leo@ex.com', 'Leo', 'administrador', 'completo', 'ativa', 'local', \
+                '$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g', ?1, ?1)",
+        )
+        .bind(t0 / 1000)
+        .execute(&bancos.nucleo.pool)
+        .await?;
+
+        let cfg = ConfigRegras {
+            area_casa: "trabalho".to_owned(),
+            areas: vec![AreaDefinicao {
+                id: "trabalho".to_owned(),
+                nome: "Trabalho".to_owned(),
+                caminho: "/srv/trabalho".to_owned(),
+                membros: vec!["leo".to_owned()],
+            }],
+            ..ConfigRegras::default()
+        };
+        let svc = ServicoRegras::novo(
+            bancos.nucleo.pool.clone(),
+            bancos.eventos.pool.clone(),
+            cfg,
+            None,
+        );
+        let leo = PessoaAgenda {
+            email: "leo@ex.com".to_owned(),
+            nome: "Leo".to_owned(),
+            usuario: "leo".to_owned(),
+            via: "app_hmac".to_owned(),
+            eh_ponte: true,
+        };
+        let pes = svc.tocar_pessoa(&leo, t0).await?;
+
+        // Conversa visível normal da pessoa (não pode receber item oculto de app).
+        sqlx::query(
+            "INSERT INTO conversas (id, email, agente, sessao, titulo, area, area_trabalho, cwd, \
+             estado, situacao, criado_em, atualizado_em, ultima_atividade) \
+             VALUES (1, 'leo@ex.com', 'claude', 'sess-vis-1', 'Chat Normal', 'geral', 'trabalho', '/srv/trabalho', \
+                     'ativa', 'livre', ?1, ?1, ?1)",
+        )
+        .bind(t0)
+        .execute(&bancos.nucleo.pool)
+        .await?;
+
+        // 1) Cria item oculto do app 'crm'
+        let ent = EntradaCriarItemApp {
+            app_slug: "crm".to_owned(),
+            texto: "Classificar leads da semana".to_owned(),
+            area: Some("trabalho".to_owned()),
+            conversa: None,
+            funcionario_id: None,
+            modelo_tarefa: None,
+            esforco_tarefa: None,
+            forcar_modelo: false,
+            modo: Some(serde_json::json!({ "classe": "aceita_edicoes" })),
+            chat_visivel: false,
+            nova_conversa: false,
+            titulo: Some("Triagem CRM".to_owned()),
+        };
+        let criado = svc.criar_item_app(&leo, &ent, true, t0 + 100).await?;
+        let item = svc.um_item("leo@ex.com", criado.id).await?;
+        assert_eq!(item.origem, "app_roteador");
+        assert_eq!(item.origem_app, "crm");
+        assert!(!item.chat_visivel);
+
+        // 2) Mesmo que o roteador sugira a conversa visível #1, destinar() recusa acoplar e cria conversa oculta isolada
+        let conv_id = svc
+            .destinar(
+                &pes,
+                &item,
+                &DestinoItem {
+                    destino: "existente".to_owned(),
+                    conversa: Some(1),
+                    area: "trabalho".to_owned(),
+                    titulo: "Triagem CRM".to_owned(),
+                    motivo: "teste".to_owned(),
+                    funcionario_id: None,
+                    startup_id: None,
+                    especialidade: None,
+                    colega_secundario: None,
+                },
+                "roteador",
+                Some(50),
+                t0 + 200,
+            )
+            .await?;
+        assert_ne!(conv_id, 1, "item oculto de app não pode acoplar em conversa visível da pessoa");
+
+        let (oculta, origem_app): (i64, String) =
+            sqlx::query_as("SELECT oculta, origem_app FROM conversas_origem_app WHERE conversa_id = ?1")
+                .bind(conv_id)
+                .fetch_one(&bancos.nucleo.pool)
+                .await?;
+        assert_eq!(oculta, 1);
+        assert_eq!(origem_app, "crm");
+
+        // 3) candidatas() exclui conversas ocultas (roteamento normal nunca cai nelas)
+        let cands = svc.candidatas(&pes, "trabalho", None, t0 + 300).await?;
+        assert!(cands.iter().all(|c| c.id != conv_id));
+        assert!(cands.iter().any(|c| c.id == 1));
+
+        // 4) Uma dúvida aberta na conversa oculta SEMPRE aparece em Por ti (res.duvidas),
+        // enquanto a conversa oculta e o item oculto ficam fora de res.conversas e res.itens.
+        sqlx::query(
+            "INSERT INTO duvidas (id, email, conversa_id, pergunta, estado, area_trabalho, origem, criado_em) \
+             VALUES (50, 'leo@ex.com', ?1, 'Aprovar desconto de 20%?', 'aberta', 'trabalho', 'app_roteador', ?2)",
+        )
+        .bind(conv_id)
+        .bind(t0 + 400)
+        .execute(&bancos.nucleo.pool)
+        .await?;
+
+        let est = svc
+            .estado(&leo, &OpcoesEstado::default(), t0 + 500)
+            .await?;
+        assert!(est.conversas.iter().all(|c| c.id != conv_id), "conversa oculta fora da lista padrão");
+        assert!(est.itens.iter().all(|i| i.id != criado.id), "item oculto fora da Caixa padrão");
+        assert!(est.duvidas.iter().any(|d| d.id == 50), "dúvida de chat oculto aparece em Por ti");
+
         bancos.fechar().await;
         Ok(())
     }

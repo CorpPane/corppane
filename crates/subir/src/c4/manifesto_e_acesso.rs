@@ -247,6 +247,151 @@ pub struct McpApp {
     pub instrucoes_rel: Option<String>,
 }
 
+pub const ROTEADOR_APP_MOTIVO_MAX_CHARS: usize = 200;
+pub const ROTEADOR_APP_RODANDO_MIN: u8 = 1;
+pub const ROTEADOR_APP_RODANDO_MAX: u8 = 12;
+pub const ROTEADOR_APP_RODANDO_PADRAO: u8 = 3;
+
+const fn padrao_rodando_roteador_app() -> u8 {
+    ROTEADOR_APP_RODANDO_PADRAO
+}
+
+/// Teto de permissão que um app declara precisar ao acionar o roteador do CorpPane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModoRoteadorApp {
+    #[default]
+    #[serde(alias = "pedir")]
+    PerguntaSempre,
+    #[serde(alias = "edicoes")]
+    AceitaEdicoes,
+    Automatico,
+    #[serde(alias = "total", alias = "bypass")]
+    SemPermissao,
+}
+
+impl ModoRoteadorApp {
+    pub const fn como_str(self) -> &'static str {
+        match self {
+            Self::PerguntaSempre => "pergunta_sempre",
+            Self::AceitaEdicoes => "aceita_edicoes",
+            Self::Automatico => "automatico",
+            Self::SemPermissao => "sem_permissao",
+        }
+    }
+
+    pub fn do_str(s: &str) -> Option<Self> {
+        match s.trim() {
+            "pergunta_sempre" | "pedir" | "manual" => Some(Self::PerguntaSempre),
+            "aceita_edicoes" | "edicoes" => Some(Self::AceitaEdicoes),
+            "automatico" | "auto" => Some(Self::Automatico),
+            "sem_permissao" | "total" | "bypass" => Some(Self::SemPermissao),
+            _ => None,
+        }
+    }
+
+    /// Nível numérico crescente de autonomia (para comparar tetos e impedir escalonamento).
+    pub const fn nivel(self) -> u8 {
+        match self {
+            Self::PerguntaSempre => 0,
+            Self::AceitaEdicoes => 1,
+            Self::Automatico => 2,
+            Self::SemPermissao => 3,
+        }
+    }
+
+    /// Menor autonomia entre dois modos (teto efetivo).
+    pub const fn minimo(self, outro: Self) -> Self {
+        if self.nivel() <= outro.nivel() {
+            self
+        } else {
+            outro
+        }
+    }
+}
+
+/// Visibilidade de chats que um app declara poder criar pelo roteador.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisibilidadeChatApp {
+    #[default]
+    Visivel,
+    Oculto,
+    Escolha,
+}
+
+impl VisibilidadeChatApp {
+    pub const fn como_str(self) -> &'static str {
+        match self {
+            Self::Visivel => "visivel",
+            Self::Oculto => "oculto",
+            Self::Escolha => "escolha",
+        }
+    }
+
+    pub fn do_str(s: &str) -> Option<Self> {
+        match s.trim() {
+            "visivel" => Some(Self::Visivel),
+            "oculto" => Some(Self::Oculto),
+            "escolha" => Some(Self::Escolha),
+            _ => None,
+        }
+    }
+
+    pub const fn permite_visivel(self) -> bool {
+        matches!(self, Self::Visivel | Self::Escolha)
+    }
+
+    pub const fn permite_oculto(self) -> bool {
+        matches!(self, Self::Oculto | Self::Escolha)
+    }
+
+    /// Indica se uma política aprovada (`self`) cobre o pedido do manifesto (`pedido`).
+    pub const fn cobre(self, pedido: Self) -> bool {
+        match self {
+            Self::Escolha => true,
+            Self::Visivel => matches!(pedido, Self::Visivel),
+            Self::Oculto => matches!(pedido, Self::Oculto),
+        }
+    }
+}
+
+/// Declaração no manifesto `nucleo-app.json` (campo `roteador` ou alias `conversas`) para
+/// habilitar o app a acionar o roteador do CorpPane (etapa 1 de 3: manifesto → admin → pessoa).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct RoteadorApp {
+    pub motivo: String,
+    #[serde(default)]
+    pub modo: ModoRoteadorApp,
+    #[serde(default)]
+    pub visibilidade: VisibilidadeChatApp,
+    #[serde(default = "padrao_rodando_roteador_app")]
+    pub rodando: u8,
+}
+
+pub fn validar_roteador_app(r: &RoteadorApp) -> Result<(), ErroC4> {
+    let m = r.motivo.trim();
+    let chars = m.chars().count();
+    if m.is_empty() || chars > ROTEADOR_APP_MOTIVO_MAX_CHARS || tem_controle_ou_m73(m) {
+        return Err(erro_manifesto(
+            "roteador.motivo",
+            format!(
+                "roteador.motivo obrigatório com 1 a {ROTEADOR_APP_MOTIVO_MAX_CHARS} caracteres válidos."
+            ),
+        ));
+    }
+    if !(ROTEADOR_APP_RODANDO_MIN..=ROTEADOR_APP_RODANDO_MAX).contains(&r.rodando) {
+        return Err(erro_manifesto(
+            "roteador.rodando",
+            format!(
+                "roteador.rodando deve estar entre {ROTEADOR_APP_RODANDO_MIN} e {ROTEADOR_APP_RODANDO_MAX}."
+            ),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub struct ManifestoApp {
@@ -291,6 +436,8 @@ pub struct ManifestoApp {
     pub tarefas_periodicas: Vec<TarefaPeriodicaApp>,
     #[serde(default)]
     pub mcp: Option<McpApp>,
+    #[serde(default, alias = "conversas")]
+    pub roteador: Option<RoteadorApp>,
     #[serde(default)]
     pub dados_compartilhados_area: Option<bool>,
     #[serde(default)]
@@ -1053,6 +1200,11 @@ pub fn validar_manifesto_app(m: &ManifestoApp) -> Result<(), ErroC4> {
         }
     }
 
+    // roteador (opcional; etapa 1 de 3: manifesto -> liberação do admin -> consentimento por pessoa)
+    if let Some(rot) = &m.roteador {
+        validar_roteador_app(rot)?;
+    }
+
     // privado (<= 20 pastas relativas limpas e únicas para isolamento por pessoa)
     if m.privado.len() > MAX_PASTAS_PRIVADAS_APP {
         return Err(erro_manifesto(
@@ -1672,4 +1824,94 @@ pub fn filtrar_cabecalhos_entrada_app(
     }
 
     filtrados
+}
+
+#[cfg(test)]
+mod testes_roteador_app {
+    use super::*;
+    use crate::c4::ciclo_vida_e_ponte::{
+        RequisicaoPonteNucleo, RotaPonteValidada, validar_requisicao_ponte,
+    };
+    use crate::c4::dominios_e_proxy::TipoHostIsolado;
+
+    #[test]
+    fn manifesto_aceita_roteador_e_alias_conversas_e_valida_limites() {
+        let base = |bloco: &str| {
+            format!(
+                r#"{{
+                    "versao_manifesto": 1,
+                    "nome": "crm",
+                    "titulo": "CRM",
+                    "visibilidade_areas": "area_origem",
+                    "acesso_padrao": "area",
+                    "papeis": ["operador"],
+                    "transporte": {{ "tipo": "tcp_loopback", "porta": 18400 }},
+                    "comandos": {{ "iniciar": ["./srv"] }},
+                    "saude": {{ "caminho": "/saude" }},
+                    {bloco}
+                }}"#
+            )
+        };
+
+        let m1 = parsear_e_validar_manifesto_app(
+            base(r#""roteador": { "motivo": "Triagem automática", "modo": "automatico", "visibilidade": "escolha", "rodando": 4 }"#)
+                .as_bytes(),
+        );
+        assert!(m1.is_ok(), "{m1:?}");
+        let r1 = m1.ok().and_then(|m| m.roteador);
+        assert_eq!(r1.as_ref().map(|r| r.modo), Some(ModoRoteadorApp::Automatico));
+        assert_eq!(r1.as_ref().map(|r| r.visibilidade), Some(VisibilidadeChatApp::Escolha));
+        assert_eq!(r1.as_ref().map(|r| r.rodando), Some(4));
+
+        // Alias legado `conversas`
+        let m2 = parsear_e_validar_manifesto_app(
+            base(r#""conversas": { "motivo": "Compatibilidade Ratoeira", "modo": "aceita_edicoes", "visibilidade": "oculto", "rodando": 2 }"#)
+                .as_bytes(),
+        );
+        assert!(m2.is_ok(), "{m2:?}");
+        let r2 = m2.ok().and_then(|m| m.roteador);
+        assert_eq!(r2.as_ref().map(|r| r.visibilidade), Some(VisibilidadeChatApp::Oculto));
+
+        // Motivo vazio ou rodando fora do teto são recusados
+        assert!(
+            parsear_e_validar_manifesto_app(
+                base(r#""roteador": { "motivo": "   ", "rodando": 2 }"#).as_bytes()
+            )
+            .is_err()
+        );
+        assert!(
+            parsear_e_validar_manifesto_app(
+                base(r#""roteador": { "motivo": "ok", "rodando": 99 }"#).as_bytes()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ponte_valida_rotas_rotear_status_e_conversas() {
+        let req = |metodo: &str, caminho: &str| RequisicaoPonteNucleo {
+            tipo_host: TipoHostIsolado::App,
+            metodo: metodo.to_owned(),
+            caminho: caminho.to_owned(),
+            origem_propria_host: "https://crm.apps.exemplo.invalid".to_owned(),
+            origin: Some("https://crm.apps.exemplo.invalid".to_owned()),
+            sec_fetch_site: Some("same-origin".to_owned()),
+            sessao_app_valida: true,
+        };
+        assert_eq!(
+            validar_requisicao_ponte(&req("POST", "/_nucleo/ponte/rotear")).ok(),
+            Some(RotaPonteValidada::PonteRotear)
+        );
+        assert_eq!(
+            validar_requisicao_ponte(&req("GET", "/_nucleo/ponte/rotear/42")).ok(),
+            Some(RotaPonteValidada::PonteRotearStatus { item_id: 42 })
+        );
+        assert_eq!(
+            validar_requisicao_ponte(&req("POST", "/_nucleo/ponte/conversas")).ok(),
+            Some(RotaPonteValidada::PonteConversas)
+        );
+        // GET em /rotear ou caminho com subsegmento inválido falha
+        assert!(validar_requisicao_ponte(&req("GET", "/_nucleo/ponte/rotear")).is_err());
+        assert!(validar_requisicao_ponte(&req("GET", "/_nucleo/ponte/rotear/42/extra")).is_err());
+    }
 }
