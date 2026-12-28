@@ -28,9 +28,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::future::join_all;
 use nucleo_equipe::benchmarks::{
-    EntradaRanking, ModeloLyberCatalogo, ResultadoSincronizacaoCompleta,
-    URL_BASE_KAGGLE_BENCHMARKS, URL_CATALOGO_LYBER, parsear_artificial_analysis,
-    parsear_catalogo_lyber, slugs_kaggle_unicos,
+    DadosModeloAA, ModeloLyberCatalogo, ResultadoSincronizacaoCompleta,
+    URL_BASE_KAGGLE_BENCHMARKS, URL_BASE_LMARENA_HF, URL_CATALOGO_LYBER, configs_lmarena_unicos,
+    parsear_artificial_analysis_detalhado, parsear_catalogo_lyber, slugs_kaggle_unicos,
 };
 use nucleo_equipe::empresa::PessoaEquipe;
 use nucleo_fundacao::ssrf::{
@@ -47,7 +47,9 @@ use crate::nucleo::{NucleoDominio, estado::ConectorTlsPinado, recusa_para_erro};
 use crate::{Srv, util};
 
 const TAMANHO_LOTE_KAGGLE: usize = 6;
-const TIMEOUT_BENCHMARK_MS: u64 = 12_000;
+const TAMANHO_LOTE_LMARENA: usize = 4;
+const TIMEOUT_BENCHMARK_MS: u64 = 18_000;
+const TENTATIVAS_BENCHMARK: usize = 2;
 const MAX_CORPO_BENCHMARK_BYTES: usize = 2 * 1024 * 1024;
 const USER_AGENT_BENCHMARK: &str = "CorpPane-Benchmarks/1.0";
 const RECUO_ERRO_MAX_S: u64 = 1_800;
@@ -146,8 +148,21 @@ pub fn formatar_resumo_sync(res: &ResultadoSincronizacaoCompleta) -> String {
             .collect();
         format!(" ({})", lista.join("; "))
     };
+    let extra_lm = if res.lmarena_boards_com_sucesso > 0 {
+        format!(
+            " · {}/{} LMArena",
+            res.lmarena_boards_com_sucesso, res.lmarena_boards_consultados
+        )
+    } else {
+        String::new()
+    };
+    let extra_int = if res.modelos_telemetria_interna > 0 {
+        format!(" · {} interno 30d", res.modelos_telemetria_interna)
+    } else {
+        String::new()
+    };
     format!(
-        "benchmarks auto-sync: {}/{} placares Kaggle · {} modelos · {} troca(s) automática(s) · {} proposta(s){muds}",
+        "benchmarks auto-sync: {}/{} placares Kaggle{extra_lm}{extra_int} · {} modelos · {} troca(s) automática(s) · {} proposta(s){muds}",
         res.boards_com_sucesso, res.boards_consultados, res.mapeados, res.aplicadas, res.propostas
     )
 }
@@ -164,17 +179,50 @@ async fn buscar_board_kaggle(
         accept: "application/json".to_owned(),
         user_agent: USER_AGENT_BENCHMARK.to_owned(),
     };
-    let resp = buscar_http_seguro_com(&url, &opc, &ResolvedorSistema, conector)
-        .await
-        .ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&resp.corpo).ok()?;
-    Some((slug.to_owned(), json))
+    for tentativa in 0..TENTATIVAS_BENCHMARK {
+        if let Ok(resp) = buscar_http_seguro_com(&url, &opc, &ResolvedorSistema, conector).await
+            && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&resp.corpo)
+        {
+            return Some((slug.to_owned(), json));
+        }
+        if tentativa + 1 < TENTATIVAS_BENCHMARK {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+    }
+    None
+}
+
+async fn buscar_board_lmarena(
+    conector: &ConectorTlsPinado,
+    config: &'static str,
+) -> Option<(String, serde_json::Value)> {
+    let url = format!(
+        "{URL_BASE_LMARENA_HF}?dataset=lmarena-ai%2Fleaderboard-dataset&config={config}&split=latest&where=%22category%22%3D%27overall%27&offset=0&length=100"
+    );
+    let opc = OpcoesBuscaHttp {
+        max_redirects: 3,
+        max_bytes: MAX_CORPO_BENCHMARK_BYTES,
+        timeout_ms: TIMEOUT_BENCHMARK_MS,
+        accept: "application/json".to_owned(),
+        user_agent: USER_AGENT_BENCHMARK.to_owned(),
+    };
+    for tentativa in 0..TENTATIVAS_BENCHMARK {
+        if let Ok(resp) = buscar_http_seguro_com(&url, &opc, &ResolvedorSistema, conector).await
+            && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&resp.corpo)
+        {
+            return Some((config.to_owned(), json));
+        }
+        if tentativa + 1 < TENTATIVAS_BENCHMARK {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+    }
+    None
 }
 
 async fn buscar_aa_opcional(
     conector: &ConectorTlsPinado,
     api_key: &str,
-) -> (usize, Vec<EntradaRanking>) {
+) -> (usize, Vec<DadosModeloAA>) {
     let chave = api_key.trim();
     if chave.is_empty() {
         return (0, Vec::new());
@@ -204,7 +252,7 @@ async fn buscar_aa_opcional(
     let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&resp.corpo) else {
         return (0, Vec::new());
     };
-    parsear_artificial_analysis(&payload)
+    parsear_artificial_analysis_detalhado(&payload)
 }
 
 async fn buscar_catalogo_lyber_opcional(
@@ -246,27 +294,46 @@ async fn sincronizar_benchmarks_interno(
         }
     }
 
+    let lm_configs = configs_lmarena_unicos();
+    let mut boards_lmarena: HashMap<String, serde_json::Value> = HashMap::new();
+    for lote in lm_configs.chunks(TAMANHO_LOTE_LMARENA) {
+        let futs = lote
+            .iter()
+            .map(|&cfg| buscar_board_lmarena(&conector, cfg));
+        for res in join_all(futs).await.into_iter().flatten() {
+            boards_lmarena.insert(res.0, res.1);
+        }
+    }
+
     let aa_key = std::env::var("ARTIFICIAL_ANALYSIS_API_KEY").unwrap_or_default();
     let ((total_aa_lidos, aa_mapeados), (total_lyber_lidos, lyber_modelos)) = tokio::join!(
         buscar_aa_opcional(&conector, &aa_key),
         buscar_catalogo_lyber_opcional(&conector),
     );
 
-    if boards_kaggle.is_empty() && aa_mapeados.is_empty() && lyber_modelos.is_empty() {
+    if boards_kaggle.is_empty()
+        && boards_lmarena.is_empty()
+        && aa_mapeados.is_empty()
+        && lyber_modelos.is_empty()
+    {
         return Err(ErroApi::novo(
             502,
             "benchmarks.indisponivel",
-            "Não foi possível consultar os placares do Kaggle Benchmarks nem o catálogo da Lyber agora.",
+            "Não foi possível consultar os placares (Kaggle / LMArena) nem o catálogo da Lyber agora.",
             true,
         ));
     }
 
-    let mut res = if !boards_kaggle.is_empty() || !aa_mapeados.is_empty() {
+    let mut res = if !boards_kaggle.is_empty()
+        || !boards_lmarena.is_empty()
+        || !aa_mapeados.is_empty()
+    {
         nucleo
             .equipe
-            .sincronizar_benchmarks_kaggle(
+            .sincronizar_benchmarks_completo(
                 p,
                 &boards_kaggle,
+                &boards_lmarena,
                 total_aa_lidos,
                 &aa_mapeados,
                 agora_ms,
@@ -278,8 +345,12 @@ async fn sincronizar_benchmarks_interno(
             boards_consultados: slugs.len(),
             boards_com_sucesso: 0,
             linhas_lidas_kaggle: 0,
+            lmarena_boards_consultados: lm_configs.len(),
+            lmarena_boards_com_sucesso: 0,
+            linhas_lidas_lmarena: 0,
             modelos_aa_lidos: total_aa_lidos,
             modelos_lyber_lidos: 0,
+            modelos_telemetria_interna: 0,
             mapeados: 0,
             propostas: 0,
             aplicadas: 0,
@@ -493,8 +564,12 @@ mod testes {
             boards_consultados: 17,
             boards_com_sucesso: 17,
             linhas_lidas_kaggle: 320,
+            lmarena_boards_consultados: 8,
+            lmarena_boards_com_sucesso: 8,
+            linhas_lidas_lmarena: 600,
             modelos_aa_lidos: 0,
             modelos_lyber_lidos: 0,
+            modelos_telemetria_interna: 4,
             mapeados: 12,
             propostas: 0,
             aplicadas: 1,

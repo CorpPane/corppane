@@ -36,17 +36,17 @@ use crate::bastao::{
     seguir_sucessora_ativa, texto_dos_retornos,
 };
 use crate::benchmarks::{
-    BenchmarkLinha, ContaDaPessoa, ESFORCOS_VALIDOS, ESPECIALIDADES, EntradaBenchmarkManual,
-    EntradaRanking, EntradaRankingEnriquecida, FonteBenchmarkInfo, FuncionarioModeloRef, HARNESSES,
-    ItemCatalogoConta, ItemReserva, MAX_RESERVA, ModeloLyberCatalogo, OpcoesAgentes,
-    OpcoesResolverModelo, PerfilBenchmark, ResolucaoModelo, ResultadoSincronizacaoBenchmarks,
-    ResultadoSincronizacaoCompleta, ResultadoSincronizacaoLyber, agentes_com_conta,
-    catalogo_da_conta, catalogo_modelos_curado, definir_benchmark_manual, esforco_que_cabe,
-    fontes_benchmarks_especialidade, garantir_benchmarks, harness_sem_conta, limitados_das_contas,
-    listar_benchmarks, mapa_benchmarks, nivel_esforco, normalizar_id_modelo,
+    BenchmarkLinha, ContaDaPessoa, DadosModeloAA, ESFORCOS_VALIDOS, ESPECIALIDADES,
+    EntradaBenchmarkManual, EntradaRanking, EntradaRankingEnriquecida, FonteBenchmarkInfo,
+    FuncionarioModeloRef, HARNESSES, ItemCatalogoConta, ItemReserva, MAX_RESERVA,
+    ModeloLyberCatalogo, OpcoesAgentes, OpcoesResolverModelo, PerfilBenchmark, ResolucaoModelo,
+    ResultadoSincronizacaoBenchmarks, ResultadoSincronizacaoCompleta, ResultadoSincronizacaoLyber,
+    agentes_com_conta, catalogo_da_conta, catalogo_modelos_curado, definir_benchmark_manual,
+    esforco_que_cabe, fontes_benchmarks_especialidade, garantir_benchmarks, harness_sem_conta,
+    limitados_das_contas, listar_benchmarks, mapa_benchmarks, nivel_esforco, normalizar_id_modelo,
     ordenar_ranking_por_perfil, problema_na_escolha, reconciliar_propostas_automaticas,
     reserva_do_funcionario, resolver_modelo, resolver_proposta_benchmark, rotulo_especialidade,
-    sincronizar_benchmarks_com_dados, sincronizar_benchmarks_kaggle_e_aa,
+    sincronizar_benchmarks_com_dados, sincronizar_benchmarks_completo,
     sincronizar_catalogo_lyber, ultimo_sync_benchmarks_kaggle_ms,
 };
 use crate::memorias::{
@@ -2078,21 +2078,67 @@ impl ServicoEquipe {
         aa_mapeados: &[EntradaRanking],
         agora_ms: i64,
     ) -> Result<ResultadoSincronizacaoCompleta, Recusa> {
-        let res = sincronizar_benchmarks_kaggle_e_aa(
+        let aa_det: Vec<DadosModeloAA> = aa_mapeados
+            .iter()
+            .cloned()
+            .map(|entrada| DadosModeloAA {
+                entrada,
+                coding_index: None,
+                math_index: None,
+                terminal_bench: None,
+                tokens_por_segundo: None,
+            })
+            .collect();
+        let lm_vazio = HashMap::new();
+        self.sincronizar_benchmarks_completo(
+            p,
+            boards_kaggle,
+            &lm_vazio,
+            total_aa_lidos,
+            &aa_det,
+            agora_ms,
+        )
+        .await
+    }
+
+    pub async fn sincronizar_benchmarks_completo(
+        &self,
+        p: &PessoaEquipe,
+        boards_kaggle: &HashMap<String, serde_json::Value>,
+        boards_lmarena: &HashMap<String, serde_json::Value>,
+        total_aa_lidos: usize,
+        aa_detalhado: &[DadosModeloAA],
+        agora_ms: i64,
+    ) -> Result<ResultadoSincronizacaoCompleta, Recusa> {
+        let res = sincronizar_benchmarks_completo(
             &self.pool_nucleo,
             boards_kaggle,
+            boards_lmarena,
             total_aa_lidos,
-            aa_mapeados,
+            aa_detalhado,
             agora_ms,
         )
         .await?;
+        let extra_lm = if res.lmarena_boards_com_sucesso > 0 {
+            format!(
+                " · {}/{} LMArena",
+                res.lmarena_boards_com_sucesso, res.lmarena_boards_consultados
+            )
+        } else {
+            String::new()
+        };
+        let extra_int = if res.modelos_telemetria_interna > 0 {
+            format!(" · {} interno 30d", res.modelos_telemetria_interna)
+        } else {
+            String::new()
+        };
         self.anotar(
             &p.email,
             &p.via,
             "benchmarks-sync-kaggle",
             "",
             &format!(
-                "{}/{} placares Kaggle · {} modelos · {} troca(s) · {} proposta(s)",
+                "{}/{} placares Kaggle{extra_lm}{extra_int} · {} modelos · {} troca(s) · {} proposta(s)",
                 res.boards_com_sucesso,
                 res.boards_consultados,
                 res.mapeados,

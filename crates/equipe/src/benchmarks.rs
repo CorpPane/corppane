@@ -50,6 +50,11 @@ pub const MAX_NOME_MODELO_AA_CHARS: usize = 160;
 pub const MAX_LINHAS_KAGGLE: usize = 2_000;
 pub const MAX_NOME_MODELO_KAGGLE_CHARS: usize = 160;
 pub const URL_BASE_KAGGLE_BENCHMARKS: &str = "https://www.kaggle.com/api/v1/benchmarks";
+pub const URL_BASE_LMARENA_HF: &str = "https://datasets-server.huggingface.co/filter";
+pub const MAX_LINHAS_LMARENA: usize = 500;
+pub const MIN_AMOSTRA_TELEMETRIA_INTERNA: usize = 5;
+pub const JANELA_TELEMETRIA_INTERNA_MS: i64 = 30 * 86_400 * 1_000;
+pub const PESO_MAX_TELEMETRIA_INTERNA: f64 = 0.20;
 pub const URL_CATALOGO_LYBER: &str = "https://api.lyber.ai/v1/catalog";
 pub const MAX_MODELOS_LYBER: usize = 500;
 
@@ -318,6 +323,34 @@ pub struct FonteBoardKaggle {
     pub escala: EscalaKaggle,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FonteBoardLmarena {
+    pub config: &'static str,
+    pub titulo: &'static str,
+    pub peso: f64,
+    pub escala: EscalaKaggle,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DadosModeloAA {
+    pub entrada: EntradaRanking,
+    pub coding_index: Option<f64>,
+    pub math_index: Option<f64>,
+    pub terminal_bench: Option<f64>,
+    pub tokens_por_segundo: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TelemetriaInternaModelo {
+    pub total: usize,
+    pub concluidas: usize,
+    pub falhas: usize,
+    pub trocas_limite: usize,
+    pub entregas_no_ar: usize,
+    pub entregas_falhas: usize,
+    pub nota: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FonteBenchmarkInfo {
@@ -345,9 +378,17 @@ pub struct ResultadoSincronizacaoCompleta {
     pub boards_consultados: usize,
     pub boards_com_sucesso: usize,
     pub linhas_lidas_kaggle: usize,
+    #[serde(default)]
+    pub lmarena_boards_consultados: usize,
+    #[serde(default)]
+    pub lmarena_boards_com_sucesso: usize,
+    #[serde(default)]
+    pub linhas_lidas_lmarena: usize,
     pub modelos_aa_lidos: usize,
     #[serde(default)]
     pub modelos_lyber_lidos: usize,
+    #[serde(default)]
+    pub modelos_telemetria_interna: usize,
     pub mapeados: usize,
     pub propostas: usize,
     #[serde(default)]
@@ -1042,6 +1083,24 @@ pub fn catalogo_modelos_curado() -> Vec<ItemCatalogoModelo> {
             "Gemini 4 Neon",
             "xhigh",
             Some(59.1),
+            Some(3.0),
+            Some(15.0),
+        ),
+        cm(
+            "antigravity",
+            "gemini-helium",
+            "Gemini Helium",
+            "xhigh",
+            Some(62.0),
+            Some(3.0),
+            Some(15.0),
+        ),
+        cm(
+            "antigravity",
+            "gemini-pro-orchestrator-neon",
+            "Orchestrator (Neon)",
+            "xhigh",
+            Some(60.5),
             Some(3.0),
             Some(15.0),
         ),
@@ -2407,6 +2466,12 @@ fn mapear_nome_aa(nome: &str) -> Option<(&'static str, &'static str, &'static st
     if contem_seq(&["claude", "haiku"]) && (low.contains("5.5") || low.contains("5-5")) {
         return Some(("claude", "haiku", "max"));
     }
+    if contem_seq(&["gemini", "helium"]) {
+        return Some(("antigravity", "gemini-helium", "xhigh"));
+    }
+    if contem_seq(&["orchestrator", "neon"]) {
+        return Some(("antigravity", "gemini-pro-orchestrator-neon", "xhigh"));
+    }
     if contem_seq(&["gemini", "4", "neon"]) {
         return Some(("antigravity", "gemini-4-neon", "xhigh"));
     }
@@ -2444,14 +2509,17 @@ fn mapear_nome_aa(nome: &str) -> Option<(&'static str, &'static str, &'static st
 }
 
 /// Parseia o payload JSON da API v2 do Artificial Analysis (`/api/v2/language/models/free`),
-/// deduplicando por `(harness, modelo)` mantendo a variante de maior score (ignorando modelos
-/// fora do mapa, como `gemini-4-carbon`).
-pub fn parsear_artificial_analysis(payload: &serde_json::Value) -> (usize, Vec<EntradaRanking>) {
+/// extraindo também sub-índices (`coding_index`, `math_index`, `terminal_bench`) e velocidade
+/// (`median_output_tokens_per_second`), deduplicando por `(harness, modelo)` pela variante
+/// de maior `intelligence_index`.
+pub fn parsear_artificial_analysis_detalhado(
+    payload: &serde_json::Value,
+) -> (usize, Vec<DadosModeloAA>) {
     let Some(modelos) = payload.get("data").and_then(|v| v.as_array()) else {
         return (0, Vec::new());
     };
     let limite = modelos.len().min(MAX_MODELOS_ARTIFICIAL_ANALYSIS);
-    let mut melhor_por_par: HashMap<String, EntradaRanking> = HashMap::new();
+    let mut melhor_por_par: HashMap<String, DadosModeloAA> = HashMap::new();
     for m in modelos.iter().take(limite) {
         let nome_bruto = m
             .get("name")
@@ -2462,8 +2530,21 @@ pub fn parsear_artificial_analysis(payload: &serde_json::Value) -> (usize, Vec<E
         let Some((harness, modelo, esf_padrao)) = mapear_nome_aa(&nome) else {
             continue;
         };
-        let score_raw = m
-            .get("evaluations")
+        let evals = m.get("evaluations");
+        let ler_eval = |chaves: &[&str]| -> Option<f64> {
+            let e = evals?;
+            for k in chaves {
+                if let Some(v) = e.get(*k).and_then(|x| x.as_f64())
+                    && v.is_finite()
+                    && v > 0.0
+                {
+                    let norm = if v <= 1.0 { v * 100.0 } else { v };
+                    return Some((norm * 10.0).round() / 10.0);
+                }
+            }
+            None
+        };
+        let score_raw = evals
             .and_then(|e| e.get("artificial_analysis_intelligence_index"))
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
@@ -2473,10 +2554,17 @@ pub fn parsear_artificial_analysis(payload: &serde_json::Value) -> (usize, Vec<E
         }
         let chave = format!("{harness}:{modelo}");
         if let Some(ant) = melhor_por_par.get(&chave)
-            && ant.score >= score
+            && ant.entrada.score >= score
         {
             continue;
         }
+        let coding_index = ler_eval(&["artificial_analysis_coding_index", "coding_index"]);
+        let math_index = ler_eval(&["artificial_analysis_math_index", "math_index"]);
+        let terminal_bench = ler_eval(&["terminalbench_hard", "terminal_bench", "terminalbench"]);
+        let tokens_por_segundo = m
+            .get("median_output_tokens_per_second")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0);
         let preco_in = m
             .get("pricing")
             .and_then(|p| p.get("price_1m_input_tokens"))
@@ -2490,23 +2578,70 @@ pub fn parsear_artificial_analysis(payload: &serde_json::Value) -> (usize, Vec<E
         let esforco = esforco_do_nome_aa(&nome, esf_padrao);
         melhor_por_par.insert(
             chave,
-            EntradaRanking {
-                harness: harness.to_owned(),
-                modelo: modelo.to_owned(),
-                esforco,
-                esforco_economico: None,
-                nome,
-                score,
-                elo: None,
-                preco_in,
-                preco_out,
-                motivo: format!("Artificial Analysis Intelligence Index {score}."),
-                fixado: None,
+            DadosModeloAA {
+                entrada: EntradaRanking {
+                    harness: harness.to_owned(),
+                    modelo: modelo.to_owned(),
+                    esforco,
+                    esforco_economico: None,
+                    nome,
+                    score,
+                    elo: None,
+                    preco_in,
+                    preco_out,
+                    motivo: format!("Artificial Analysis Intelligence Index {score}."),
+                    fixado: None,
+                },
+                coding_index,
+                math_index,
+                terminal_bench,
+                tokens_por_segundo,
             },
         );
     }
-    let mut mapeados: Vec<EntradaRanking> = melhor_por_par.into_values().collect();
-    mapeados.sort_by(|a, b| cmp_desc_f64(a.score, b.score).then_with(|| a.modelo.cmp(&b.modelo)));
+    let mut mapeados: Vec<DadosModeloAA> = melhor_por_par.into_values().collect();
+    mapeados.sort_by(|a, b| {
+        cmp_desc_f64(a.entrada.score, b.entrada.score)
+            .then_with(|| a.entrada.modelo.cmp(&b.entrada.modelo))
+    });
+    (limite, mapeados)
+}
+
+/// Combina os sub-índices do Artificial Analysis v2 de acordo com a especialidade.
+pub fn score_aa_para_especialidade(esp: &str, d: &DadosModeloAA) -> f64 {
+    let intel = d.entrada.score;
+    let score = match esp {
+        "arquitetura" | "backend_sql" | "frontend_ui" | "revisao_cross" => {
+            match (d.coding_index, d.terminal_bench) {
+                (Some(c), Some(t)) => 0.45 * c + 0.30 * t + 0.25 * intel,
+                (Some(c), None) => 0.65 * c + 0.35 * intel,
+                (None, Some(t)) => 0.50 * t + 0.50 * intel,
+                (None, None) => intel,
+            }
+        }
+        "triagem" => {
+            let base = match d.math_index {
+                Some(m) => 0.65 * intel + 0.35 * m,
+                None => intel,
+            };
+            // Pequeno bônus de latência (até +3 pts) para modelos rápidos na triagem.
+            let bonus_vel = d
+                .tokens_por_segundo
+                .map(|tps| ((tps / 80.0).ln_1p() * 2.0).clamp(0.0, 3.0))
+                .unwrap_or(0.0);
+            (base + bonus_vel).min(100.0)
+        }
+        _ => intel,
+    };
+    (score * 10.0).round() / 10.0
+}
+
+/// Parseia o payload JSON da API v2 do Artificial Analysis (`/api/v2/language/models/free`),
+/// deduplicando por `(harness, modelo)` mantendo a variante de maior score (ignorando modelos
+/// fora do mapa, como `gemini-4-carbon`).
+pub fn parsear_artificial_analysis(payload: &serde_json::Value) -> (usize, Vec<EntradaRanking>) {
+    let (limite, detalhado) = parsear_artificial_analysis_detalhado(payload);
+    let mapeados = detalhado.into_iter().map(|d| d.entrada).collect();
     (limite, mapeados)
 }
 
@@ -2561,14 +2696,14 @@ const KAGGLE_ARQUITETURA: &[FonteBoardKaggle] = &[
     FonteBoardKaggle {
         slug: "kaggle/yc-bench",
         titulo: "YC-Bench",
-        task: None,
+        task: Some("Mean Final Funds"),
         peso: 0.20,
         escala: EscalaKaggle::Razao,
     },
     FonteBoardKaggle {
         slug: "open-benchmarks/scicode",
         titulo: "SciCode",
-        task: None,
+        task: Some("SciCode Main Standard"),
         peso: 0.15,
         escala: EscalaKaggle::Razao,
     },
@@ -2613,7 +2748,7 @@ const KAGGLE_BACKEND_SQL: &[FonteBoardKaggle] = &[
     FonteBoardKaggle {
         slug: "open-benchmarks/scicode",
         titulo: "SciCode",
-        task: None,
+        task: Some("SciCode Main Standard"),
         peso: 0.10,
         escala: EscalaKaggle::Razao,
     },
@@ -2792,7 +2927,7 @@ const KAGGLE_GERAL: &[FonteBoardKaggle] = &[
     FonteBoardKaggle {
         slug: "kaggle/yc-bench",
         titulo: "YC-Bench",
-        task: None,
+        task: Some("Mean Final Funds"),
         peso: 0.20,
         escala: EscalaKaggle::Razao,
     },
@@ -2806,7 +2941,7 @@ const KAGGLE_GERAL: &[FonteBoardKaggle] = &[
     FonteBoardKaggle {
         slug: "kaggle/game-arena",
         titulo: "Game Arena",
-        task: None,
+        task: Some("Score"),
         peso: 0.20,
         escala: EscalaKaggle::Elo,
     },
@@ -2819,8 +2954,272 @@ const KAGGLE_GERAL: &[FonteBoardKaggle] = &[
     },
 ];
 
+// ── LMArena (https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset) ────────────────
+
+const LMARENA_FRONTEND_UI: &[FonteBoardLmarena] = &[
+    FonteBoardLmarena {
+        config: "webdev",
+        titulo: "LMArena WebDev",
+        peso: 0.65,
+        escala: EscalaKaggle::Elo,
+    },
+    FonteBoardLmarena {
+        config: "vision",
+        titulo: "LMArena Vision",
+        peso: 0.35,
+        escala: EscalaKaggle::Elo,
+    },
+];
+
+const LMARENA_ARQUITETURA: &[FonteBoardLmarena] = &[
+    FonteBoardLmarena {
+        config: "agent_capability",
+        titulo: "LMArena Agent Capability",
+        peso: 0.55,
+        escala: EscalaKaggle::Elo,
+    },
+    FonteBoardLmarena {
+        config: "agent_task_outcome",
+        titulo: "LMArena Agent Task Outcome",
+        peso: 0.45,
+        escala: EscalaKaggle::Elo,
+    },
+];
+
+const LMARENA_BACKEND_SQL: &[FonteBoardLmarena] = &[
+    FonteBoardLmarena {
+        config: "agent_capability",
+        titulo: "LMArena Agent Capability",
+        peso: 0.50,
+        escala: EscalaKaggle::Elo,
+    },
+    FonteBoardLmarena {
+        config: "agent_task_outcome",
+        titulo: "LMArena Agent Task Outcome",
+        peso: 0.50,
+        escala: EscalaKaggle::Elo,
+    },
+];
+
+const LMARENA_REVISAO_CROSS: &[FonteBoardLmarena] = &[
+    FonteBoardLmarena {
+        config: "text_factuality",
+        titulo: "LMArena Text Factuality",
+        peso: 0.55,
+        escala: EscalaKaggle::Elo,
+    },
+    FonteBoardLmarena {
+        config: "agent_task_outcome",
+        titulo: "LMArena Agent Task Outcome",
+        peso: 0.45,
+        escala: EscalaKaggle::Elo,
+    },
+];
+
+const LMARENA_COPY_CONTEUDO: &[FonteBoardLmarena] = &[
+    FonteBoardLmarena {
+        config: "text_style_control",
+        titulo: "LMArena Text Arena",
+        peso: 0.45,
+        escala: EscalaKaggle::Elo,
+    },
+    FonteBoardLmarena {
+        config: "document",
+        titulo: "LMArena Document",
+        peso: 0.35,
+        escala: EscalaKaggle::Elo,
+    },
+    FonteBoardLmarena {
+        config: "text_factuality",
+        titulo: "LMArena Text Factuality",
+        peso: 0.20,
+        escala: EscalaKaggle::Elo,
+    },
+];
+
+const LMARENA_MIDIA_VIDEO: &[FonteBoardLmarena] = &[FonteBoardLmarena {
+    config: "vision",
+    titulo: "LMArena Vision",
+    peso: 1.0,
+    escala: EscalaKaggle::Elo,
+}];
+
+const LMARENA_PESQUISA: &[FonteBoardLmarena] = &[
+    FonteBoardLmarena {
+        config: "search",
+        titulo: "LMArena Search",
+        peso: 0.55,
+        escala: EscalaKaggle::Elo,
+    },
+    FonteBoardLmarena {
+        config: "search_factuality",
+        titulo: "LMArena Search Factuality",
+        peso: 0.45,
+        escala: EscalaKaggle::Elo,
+    },
+];
+
+const LMARENA_TRIAGEM: &[FonteBoardLmarena] = &[
+    FonteBoardLmarena {
+        config: "agent_task_outcome",
+        titulo: "LMArena Agent Task Outcome",
+        peso: 0.60,
+        escala: EscalaKaggle::Elo,
+    },
+    FonteBoardLmarena {
+        config: "agent_capability",
+        titulo: "LMArena Agent Capability",
+        peso: 0.40,
+        escala: EscalaKaggle::Elo,
+    },
+];
+
+const LMARENA_GERAL: &[FonteBoardLmarena] = &[
+    FonteBoardLmarena {
+        config: "text_style_control",
+        titulo: "LMArena Text Arena",
+        peso: 0.50,
+        escala: EscalaKaggle::Elo,
+    },
+    FonteBoardLmarena {
+        config: "document",
+        titulo: "LMArena Document",
+        peso: 0.30,
+        escala: EscalaKaggle::Elo,
+    },
+    FonteBoardLmarena {
+        config: "agent_task_outcome",
+        titulo: "LMArena Agent Task Outcome",
+        peso: 0.20,
+        escala: EscalaKaggle::Elo,
+    },
+];
+
+pub fn boards_lmarena_especialidade(esp: &str) -> &'static [FonteBoardLmarena] {
+    match esp {
+        "frontend_ui" => LMARENA_FRONTEND_UI,
+        "arquitetura" => LMARENA_ARQUITETURA,
+        "backend_sql" => LMARENA_BACKEND_SQL,
+        "revisao_cross" => LMARENA_REVISAO_CROSS,
+        "copy_conteudo" => LMARENA_COPY_CONTEUDO,
+        "midia_video" => LMARENA_MIDIA_VIDEO,
+        "pesquisa" => LMARENA_PESQUISA,
+        "triagem" => LMARENA_TRIAGEM,
+        "geral" => LMARENA_GERAL,
+        _ => &[],
+    }
+}
+
+pub fn configs_lmarena_unicos() -> Vec<&'static str> {
+    let mut vistos = HashSet::new();
+    let mut out = Vec::new();
+    for &esp in ESPECIALIDADES {
+        for b in boards_lmarena_especialidade(esp) {
+            if vistos.insert(b.config) {
+                out.push(b.config);
+            }
+        }
+    }
+    out
+}
+
+/// Parseia a resposta JSON do Hugging Face Datasets Server para `lmarena-ai/leaderboard-dataset`,
+/// aceitando tanto `index_score` (agent_capability / agent_task_outcome) quanto `rating` (demais arenas).
+pub fn parsear_lmarena_leaderboard(
+    payload: &serde_json::Value,
+    escala: EscalaKaggle,
+) -> (usize, HashMap<(String, String), EntradaKaggle>) {
+    let Some(rows) = payload.get("rows").and_then(|v| v.as_array()) else {
+        return (0, HashMap::new());
+    };
+    let limite = rows.len().min(MAX_LINHAS_LMARENA);
+    let extrair_val = |linha: &serde_json::Value| -> Option<f64> {
+        linha
+            .get("index_score")
+            .or_else(|| linha.get("rating"))
+            .or_else(|| linha.get("score"))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v > 0.0)
+    };
+    let mut max_val = f64::NEG_INFINITY;
+    for item in rows.iter().take(limite) {
+        let linha = item.get("row").unwrap_or(item);
+        if let Some(v) = extrair_val(linha)
+            && v > max_val
+        {
+            max_val = v;
+        }
+    }
+    let mut melhor_por_par: HashMap<(String, String), EntradaKaggle> = HashMap::new();
+    for item in rows.iter().take(limite) {
+        let linha = item.get("row").unwrap_or(item);
+        let Some(valor_bruto) = extrair_val(linha) else {
+            continue;
+        };
+        let nome_bruto = linha
+            .get("model_name")
+            .or_else(|| linha.get("model"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if nome_bruto.trim().is_empty() {
+            continue;
+        }
+        let Some((harness, modelo, esf_padrao)) =
+            mapear_nome_kaggle("", nome_bruto, nome_bruto)
+        else {
+            continue;
+        };
+        let nome = cortar_chars(nome_bruto.trim(), MAX_NOME_MODELO_KAGGLE_CHARS, false);
+        let nota_normalizada = match escala {
+            EscalaKaggle::Percentual => {
+                let p = if valor_bruto <= 1.0 {
+                    valor_bruto * 100.0
+                } else {
+                    valor_bruto
+                };
+                p.clamp(0.0, 100.0)
+            }
+            EscalaKaggle::Razao => {
+                if max_val > 0.0 && valor_bruto >= 0.0 {
+                    ((valor_bruto / max_val) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                }
+            }
+            EscalaKaggle::Elo => {
+                if max_val.is_finite() {
+                    (200.0 / (1.0 + 10.0_f64.powf((max_val - valor_bruto) / 400.0)))
+                        .clamp(0.0, 100.0)
+                } else {
+                    50.0
+                }
+            }
+        };
+        let esforco = esforco_do_nome_aa(nome_bruto, esf_padrao);
+        let chave = (harness.to_owned(), modelo.to_owned());
+        if let Some(ant) = melhor_por_par.get(&chave)
+            && ant.valor_bruto >= valor_bruto
+        {
+            continue;
+        }
+        melhor_por_par.insert(
+            chave,
+            EntradaKaggle {
+                harness: harness.to_owned(),
+                modelo: modelo.to_owned(),
+                esforco,
+                nome,
+                nota_normalizada,
+                valor_bruto,
+                elo_bruto: (escala == EscalaKaggle::Elo).then_some(valor_bruto),
+            },
+        );
+    }
+    (limite, melhor_por_par)
+}
+
 pub fn fontes_benchmarks_especialidade(esp: &str) -> Vec<FonteBenchmarkInfo> {
-    boards_kaggle_especialidade(esp)
+    let mut out: Vec<FonteBenchmarkInfo> = boards_kaggle_especialidade(esp)
         .iter()
         .map(|b| FonteBenchmarkInfo {
             slug: b.slug.to_owned(),
@@ -2834,7 +3233,17 @@ pub fn fontes_benchmarks_especialidade(esp: &str) -> Vec<FonteBenchmarkInfo> {
             }
             .to_owned(),
         })
-        .collect()
+        .collect();
+    for lm in boards_lmarena_especialidade(esp) {
+        out.push(FonteBenchmarkInfo {
+            slug: format!("lmarena/{}", lm.config),
+            titulo: lm.titulo.to_owned(),
+            url: "https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset".to_owned(),
+            peso: lm.peso,
+            escala: "elo".to_owned(),
+        });
+    }
+    out
 }
 
 pub fn boards_kaggle_especialidade(esp: &str) -> &'static [FonteBoardKaggle] {
@@ -2916,6 +3325,12 @@ pub fn mapear_nome_kaggle(
         && (low.contains("5.5") || low.contains("5-5"))
     {
         return Some(("claude", "haiku", "max"));
+    }
+    if low.contains("gemini") && low.contains("helium") {
+        return Some(("antigravity", "gemini-helium", "xhigh"));
+    }
+    if low.contains("orchestrator") && low.contains("neon") {
+        return Some(("antigravity", "gemini-pro-orchestrator-neon", "xhigh"));
     }
     if low.contains("gemini") && tem_token("4") && low.contains("neon") {
         return Some(("antigravity", "gemini-4-neon", "xhigh"));
@@ -3628,11 +4043,164 @@ pub async fn sincronizar_benchmarks_com_dados(
     })
 }
 
+fn normalizar_modelo_telemetria(agente: &str, modelo_raw: &str) -> String {
+    let m = normalizar_id_modelo(Some(modelo_raw)).trim().to_ascii_lowercase();
+    if m.is_empty() {
+        return String::new();
+    }
+    if agente == "claude" {
+        if m.contains("fable") {
+            return "fable".to_owned();
+        }
+        if m.contains("opus") {
+            return "opus".to_owned();
+        }
+        if m.contains("sonnet") {
+            return "sonnet".to_owned();
+        }
+        if m.contains("haiku") {
+            return "haiku".to_owned();
+        }
+    }
+    m
+}
+
+/// Agrega a telemetria real dos últimos 30 dias do CorpPane (`conversas`, `conversas_troca_limite`
+/// e `entregas`) por `(especialidade, harness, modelo)`.
+/// Só entra no ranking quando há amostra mínima (`MIN_AMOSTRA_TELEMETRIA_INTERNA = 5`).
+/// Consultas em tabelas opcionais falham em silêncio para compatibilidade com bancos mínimos de teste.
+pub async fn calcular_telemetria_interna_30d(
+    pool: &SqlitePool,
+    agora_ms: i64,
+) -> HashMap<(String, String, String), TelemetriaInternaModelo> {
+    let corte = agora_ms.saturating_sub(JANELA_TELEMETRIA_INTERNA_MS);
+
+    // 1. Conversas nos últimos 30 dias agrupadas por especialidade do funcionário (ou 'geral') + agente + modelo.
+    let conv_rows: Vec<(String, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT COALESCE(NULLIF(f.especialidade, ''), 'geral'), \
+                c.agente, \
+                c.modelo_atual, \
+                COALESCE(c.situacao, ''), \
+                COALESCE(c.estado, ''), \
+                COALESCE(c.limite, '') \
+           FROM conversas c \
+           LEFT JOIN funcionarios f ON f.id = c.funcionario_id \
+          WHERE c.atualizado_em >= ?1 \
+            AND c.agente != '' \
+            AND c.modelo_atual != ''",
+    )
+    .bind(corte)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    // (total, concluidas, falhas, trocas_limite, entregas_no_ar, entregas_falhas)
+    let mut acum: HashMap<(String, String, String), (usize, usize, usize, usize, usize, usize)> =
+        HashMap::new();
+
+    for (esp, agente, modelo_raw, situacao, estado, limite) in conv_rows {
+        let modelo = normalizar_modelo_telemetria(&agente, &modelo_raw);
+        if modelo.is_empty() {
+            continue;
+        }
+        let ent = acum
+            .entry((esp, agente, modelo))
+            .or_insert((0, 0, 0, 0, 0, 0));
+        ent.0 += 1;
+        let tem_falha = matches!(situacao.as_str(), "parou" | "travada" | "erro")
+            || !limite.trim().is_empty();
+        if tem_falha {
+            ent.2 += 1;
+        } else if situacao == "concluida" || estado == "concluida" || estado == "arquivada" {
+            ent.1 += 1;
+        }
+    }
+
+    // 2. Trocas por limite nos últimos 30 dias (penaliza modelos/provedores que travam em cota).
+    let troca_rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT COALESCE(NULLIF(f.especialidade, ''), 'geral'), \
+                c.agente, \
+                COALESCE(NULLIF(t.de_modelo, ''), c.modelo_atual) \
+           FROM conversas_troca_limite t \
+           JOIN conversas c ON c.id = t.conversa_id \
+           LEFT JOIN funcionarios f ON f.id = c.funcionario_id \
+          WHERE t.em >= ?1",
+    )
+    .bind(corte)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    for (esp, agente, modelo_raw) in troca_rows {
+        let modelo = normalizar_modelo_telemetria(&agente, &modelo_raw);
+        if let Some(ent) = acum.get_mut(&(esp, agente, modelo)) {
+            ent.3 += 1;
+        }
+    }
+
+    // 3. Entregas associadas às conversas nos últimos 30 dias (sucesso no ar vs falha/rejeição).
+    let entrega_rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT COALESCE(NULLIF(f.especialidade, ''), 'geral'), \
+                c.agente, \
+                c.modelo_atual, \
+                COALESCE(e.estado, '') \
+           FROM entregas e \
+           JOIN conversas c ON c.id = e.conversa_id \
+           LEFT JOIN funcionarios f ON f.id = c.funcionario_id \
+          WHERE COALESCE(e.atualizado_em, e.criado_em, 0) >= ?1 \
+            AND c.agente != '' \
+            AND c.modelo_atual != ''",
+    )
+    .bind(corte)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    for (esp, agente, modelo_raw, est_ent) in entrega_rows {
+        let modelo = normalizar_modelo_telemetria(&agente, &modelo_raw);
+        if let Some(ent) = acum.get_mut(&(esp, agente, modelo)) {
+            if matches!(est_ent.as_str(), "no_ar" | "aprovada" | "pronta") {
+                ent.4 += 1;
+            } else if matches!(est_ent.as_str(), "falhou" | "rejeitada" | "recusada") {
+                ent.5 += 1;
+            }
+        }
+    }
+
+    let mut out = HashMap::new();
+    for (chave, (total, concluidas, falhas, trocas_limite, ent_ok, ent_fail)) in acum {
+        if total < MIN_AMOSTRA_TELEMETRIA_INTERNA {
+            continue;
+        }
+        let em_curso_ok = total.saturating_sub(concluidas.saturating_add(falhas));
+        let taxa_conv = ((concluidas as f64) + 0.65 * (em_curso_ok as f64)) / (total as f64);
+        let taxa_estabilidade = 1.0 - ((trocas_limite as f64) / (total as f64)).min(1.0);
+        let base_conv = (0.75 * taxa_conv + 0.25 * taxa_estabilidade) * 100.0;
+        let total_ent = ent_ok + ent_fail;
+        let nota_bruta = if total_ent > 0 {
+            let taxa_ent = (ent_ok as f64 / total_ent as f64) * 100.0;
+            0.75 * base_conv + 0.25 * taxa_ent
+        } else {
+            base_conv
+        };
+        let nota = (nota_bruta.clamp(0.0, 100.0) * 10.0).round() / 10.0;
+        out.insert(
+            chave,
+            TelemetriaInternaModelo {
+                total,
+                concluidas,
+                falhas,
+                trocas_limite,
+                entregas_no_ar: ent_ok,
+                entregas_falhas: ent_fail,
+                nota,
+            },
+        );
+    }
+    out
+}
+
 /// Sincroniza os rankings de cada especialidade combinando placares ao vivo do Kaggle
 /// Benchmarks (por especialidade) e Artificial Analysis (quando disponível).
-/// Quando `troca_automatica_benchmark` está ligada (padrão), reordena e promove automaticamente
-/// o novo líder nas especialidades sem modelo fixado à mão; quando desligada, grava
-/// `PropostaBenchmark` para aprovação manual. `sem_censura` permanece local (`lyber_abliterated`).
+/// Wrapper retrocompatível para [`sincronizar_benchmarks_completo`].
 pub async fn sincronizar_benchmarks_kaggle_e_aa(
     pool: &SqlitePool,
     boards_kaggle: &HashMap<String, serde_json::Value>,
@@ -3640,19 +4208,56 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
     aa_mapeados: &[EntradaRanking],
     agora_ms: i64,
 ) -> Result<ResultadoSincronizacaoCompleta, Recusa> {
+    let aa_det: Vec<DadosModeloAA> = aa_mapeados
+        .iter()
+        .cloned()
+        .map(|entrada| DadosModeloAA {
+            entrada,
+            coding_index: None,
+            math_index: None,
+            terminal_bench: None,
+            tokens_por_segundo: None,
+        })
+        .collect();
+    let lmarena_vazio = HashMap::new();
+    sincronizar_benchmarks_completo(
+        pool,
+        boards_kaggle,
+        &lmarena_vazio,
+        total_aa_lidos,
+        &aa_det,
+        agora_ms,
+    )
+    .await
+}
+
+/// Sincroniza os rankings combinando **4 sinais reais**:
+/// 1. Kaggle Benchmarks (placares por especialidade, com tasks explícitas);
+/// 2. LMArena (`lmarena-ai/leaderboard-dataset`, arenas especializadas em Elo);
+/// 3. Artificial Analysis v2 (com sub-índices `coding_index`, `math_index`, `terminal_bench` e velocidade);
+/// 4. Telemetria interna dos últimos 30 dias do próprio CorpPane (peso gradual de 8% a 20% quando `>= 5` conversas).
+pub async fn sincronizar_benchmarks_completo(
+    pool: &SqlitePool,
+    boards_kaggle: &HashMap<String, serde_json::Value>,
+    boards_lmarena: &HashMap<String, serde_json::Value>,
+    total_aa_lidos: usize,
+    aa_detalhado: &[DadosModeloAA],
+    agora_ms: i64,
+) -> Result<ResultadoSincronizacaoCompleta, Recusa> {
     garantir_benchmarks(pool, agora_ms).await?;
 
-    let aa_por_modelo: HashMap<(String, String), &EntradaRanking> = aa_mapeados
+    let aa_por_modelo: HashMap<(String, String), &DadosModeloAA> = aa_detalhado
         .iter()
-        .map(|m| ((m.harness.clone(), m.modelo.clone()), m))
+        .map(|m| ((m.entrada.harness.clone(), m.entrada.modelo.clone()), m))
         .collect();
     let catalogo = catalogo_modelos_curado();
     let cat_por_modelo: HashMap<(String, String), &ItemCatalogoModelo> = catalogo
         .iter()
         .map(|c| ((c.harness.clone(), c.modelo.clone()), c))
         .collect();
+    let telemetria_30d = calcular_telemetria_interna_30d(pool, agora_ms).await;
 
-    // Parseia cada board único recebido apenas uma vez
+    // Parseia cada board Kaggle único recebido apenas uma vez
     type BoardParseado = (usize, HashMap<(String, String), EntradaKaggle>);
     type MapaBoardsParseados = HashMap<(&'static str, Option<&'static str>), BoardParseado>;
     let mut parsed_boards: MapaBoardsParseados = HashMap::new();
@@ -3676,6 +4281,26 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
         }
     }
 
+    // Parseia cada config LMArena único recebido apenas uma vez
+    let mut parsed_lmarena: HashMap<&'static str, BoardParseado> = HashMap::new();
+    let mut linhas_lidas_lmarena = 0usize;
+    let mut lmarena_boards_com_sucesso = 0usize;
+    for &esp in ESPECIALIDADES {
+        for lm in boards_lmarena_especialidade(esp) {
+            if parsed_lmarena.contains_key(lm.config) {
+                continue;
+            }
+            if let Some(payload) = boards_lmarena.get(lm.config) {
+                let (n, mapa) = parsear_lmarena_leaderboard(payload, lm.escala);
+                linhas_lidas_lmarena += n;
+                lmarena_boards_com_sucesso += 1;
+                parsed_lmarena.insert(lm.config, (n, mapa));
+            }
+        }
+    }
+
+    let modelos_telemetria_interna = telemetria_30d.len();
+
     tx_imediata!(pool, |tx| {
         let troca_automatica = ler_troca_automatica_benchmark_tx(tx).await?;
         let rows = sqlx::query("SELECT especialidade, fonte, ranking FROM benchmarks")
@@ -3686,9 +4311,9 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
         let mut propostas = 0usize;
         let mut aplicadas = 0usize;
         let mut mudancas: Vec<MudancaBenchmarkAuto> = Vec::new();
-        let mut modelos_mapeados_globais: HashSet<(String, String)> = aa_mapeados
+        let mut modelos_mapeados_globais: HashSet<(String, String)> = aa_detalhado
             .iter()
-            .map(|m| (m.harness.clone(), m.modelo.clone()))
+            .map(|m| (m.entrada.harness.clone(), m.entrada.modelo.clone()))
             .collect();
 
         for r in rows {
@@ -3716,11 +4341,25 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
                 prev.into_iter().next()
             };
 
-            // Agrega notas do Kaggle para esta especialidade
+            // Agrega notas do Kaggle + LMArena para esta especialidade (peso relativo 0.65 Kaggle / 0.35 LMArena quando ambos presentes)
             let boards_esp = boards_kaggle_especialidade(&esp);
-            // (soma_nota_ponderada, soma_pesos, soma_elo_ponderada, soma_pesos_elo, n_boards, ultima_entrada, titulos)
-            type AcumKaggle = (f64, f64, f64, f64, usize, EntradaKaggle, Vec<&'static str>);
-            let mut acum: HashMap<(String, String), AcumKaggle> = HashMap::new();
+            let lm_esp = boards_lmarena_especialidade(&esp);
+            // (soma_nota_ponderada, soma_pesos, soma_elo_ponderada, soma_pesos_elo, n_boards, ultima_entrada, titulos, usou_kaggle, usou_lmarena)
+            type AcumExterno = (
+                f64,
+                f64,
+                f64,
+                f64,
+                usize,
+                EntradaKaggle,
+                Vec<&'static str>,
+                bool,
+                bool,
+            );
+            let mut acum: HashMap<(String, String), AcumExterno> = HashMap::new();
+            let mut esp_usou_kaggle = false;
+            let mut esp_usou_lmarena = false;
+            let mut esp_usou_interno = false;
 
             for b in boards_esp {
                 let Some((_, mapa)) = parsed_boards.get(&(b.slug, b.task)) else {
@@ -3730,31 +4369,66 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
                     if esp == "revisao_cross" && par.0 == "grok" && par.1 == "grok-4.7" {
                         continue;
                     }
+                    esp_usou_kaggle = true;
                     modelos_mapeados_globais.insert(par.clone());
-                    let entry = acum
-                        .entry(par.clone())
-                        .or_insert_with(|| (0.0, 0.0, 0.0, 0.0, 0, ent.clone(), Vec::new()));
-                    entry.0 += ent.nota_normalizada * b.peso;
-                    entry.1 += b.peso;
+                    let peso_ef = b.peso * 0.65;
+                    let entry = acum.entry(par.clone()).or_insert_with(|| {
+                        (0.0, 0.0, 0.0, 0.0, 0, ent.clone(), Vec::new(), false, false)
+                    });
+                    entry.0 += ent.nota_normalizada * peso_ef;
+                    entry.1 += peso_ef;
                     if let Some(elo) = ent.elo_bruto {
-                        entry.2 += elo * b.peso;
-                        entry.3 += b.peso;
+                        entry.2 += elo * peso_ef;
+                        entry.3 += peso_ef;
                     }
                     entry.4 += 1;
                     entry.5 = ent.clone();
                     if !entry.6.contains(&b.titulo) {
                         entry.6.push(b.titulo);
                     }
+                    entry.7 = true;
                 }
             }
 
-            if acum.is_empty() && aa_mapeados.is_empty() {
+            for lm in lm_esp {
+                let Some((_, mapa)) = parsed_lmarena.get(lm.config) else {
+                    continue;
+                };
+                for (par, ent) in mapa {
+                    if esp == "revisao_cross" && par.0 == "grok" && par.1 == "grok-4.7" {
+                        continue;
+                    }
+                    esp_usou_lmarena = true;
+                    modelos_mapeados_globais.insert(par.clone());
+                    let peso_ef = lm.peso * 0.35;
+                    let entry = acum.entry(par.clone()).or_insert_with(|| {
+                        (0.0, 0.0, 0.0, 0.0, 0, ent.clone(), Vec::new(), false, false)
+                    });
+                    entry.0 += ent.nota_normalizada * peso_ef;
+                    entry.1 += peso_ef;
+                    if let Some(elo) = ent.elo_bruto {
+                        entry.2 += elo * peso_ef;
+                        entry.3 += peso_ef;
+                    }
+                    entry.4 += 1;
+                    entry.5 = ent.clone();
+                    if !entry.6.contains(&lm.titulo) {
+                        entry.6.push(lm.titulo);
+                    }
+                    entry.8 = true;
+                }
+            }
+
+            let tem_tel_esp = ranking_antes.iter().any(|x| {
+                telemetria_30d.contains_key(&(esp.clone(), x.harness.clone(), x.modelo.clone()))
+            });
+            if acum.is_empty() && aa_detalhado.is_empty() && !tem_tel_esp {
                 continue;
             }
 
-            type ScoreKaggleAgregado = (f64, Option<f64>, usize, EntradaKaggle, String);
-            let mut sk_por_par: HashMap<(String, String), ScoreKaggleAgregado> = HashMap::new();
-            for (par, (sn, sp, se, spe, nb, ent, titulos)) in acum {
+            type ScoreExternoAgregado = (f64, Option<f64>, usize, EntradaKaggle, String);
+            let mut sk_por_par: HashMap<(String, String), ScoreExternoAgregado> = HashMap::new();
+            for (par, (sn, sp, se, spe, nb, ent, titulos, _, _)) in acum {
                 if sp > 0.0 {
                     let sk = sn / sp;
                     let elo = (spe > 0.0).then(|| (se / spe).round());
@@ -3766,7 +4440,7 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
             let score_aa_de =
                 |par: &(String, String), fallback_item: Option<&EntradaRanking>| -> Option<f64> {
                     if let Some(aa) = aa_por_modelo.get(par) {
-                        return Some(aa.score);
+                        return Some(score_aa_para_especialidade(&esp, aa));
                     }
                     if let Some(cat) = cat_por_modelo.get(par)
                         && let Some(s) = cat.score
@@ -3776,7 +4450,7 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
                     fallback_item.map(|x| x.score).filter(|&s| s > 0.0)
                 };
 
-            // Calibra a escala Kaggle (0..100) para a escala de eficiência da casa usando âncora AA/catálogo
+            // Calibra a escala Kaggle/LMArena (0..100) para a escala de eficiência da casa usando âncora AA/catálogo
             let mut soma_delta = 0.0;
             let mut n_delta = 0usize;
             for (par, (sk, _, _, _, _)) in &sk_por_par {
@@ -3791,12 +4465,26 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
                 0.0
             };
 
+            let aplicar_telemetria = |par: &(String, String), score_ext: f64| -> (f64, Option<&TelemetriaInternaModelo>) {
+                let chave = (esp.clone(), par.0.clone(), par.1.clone());
+                let Some(tel) = telemetria_30d.get(&chave) else {
+                    return (score_ext, None);
+                };
+                // Peso cresce linearmente de 8% (5 conversas) até 20% (>= 20 conversas).
+                let frac = ((tel.total.saturating_sub(MIN_AMOSTRA_TELEMETRIA_INTERNA)) as f64 / 15.0)
+                    .clamp(0.0, 1.0);
+                let peso = 0.08 + (PESO_MAX_TELEMETRIA_INTERNA - 0.08) * frac;
+                let nota_calibrada = (tel.nota * 0.70).clamp(15.0, 75.0);
+                let misto = ((1.0 - peso) * score_ext + peso * nota_calibrada).clamp(1.0, 100.0);
+                (((misto * 10.0).round() / 10.0), Some(tel))
+            };
+
             let compor_score = |par: &(String, String),
                                 fallback_item: Option<&EntradaRanking>|
-             -> Option<(f64, Option<f64>, usize)> {
+             -> Option<(f64, Option<f64>, usize, Option<&TelemetriaInternaModelo>)> {
                 let kag = sk_por_par.get(par);
                 let aa_s = score_aa_de(par, fallback_item);
-                match (kag, aa_s) {
+                let base = match (kag, aa_s) {
                     (Some((sk, elo, nb, _, _)), Some(s_aa)) => {
                         let alinhado = (sk + delta).clamp(1.0, 100.0);
                         let comp = ((0.5 * s_aa + 0.5 * alinhado) * 10.0).round() / 10.0;
@@ -3806,9 +4494,20 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
                         let alinhado = ((sk + delta).clamp(1.0, 100.0) * 10.0).round() / 10.0;
                         Some((alinhado, *elo, *nb))
                     }
-                    (None, Some(_)) => aa_por_modelo.get(par).map(|aa| (aa.score, aa.elo, 0)),
-                    (None, None) => None,
-                }
+                    (None, Some(s_aa)) if aa_por_modelo.contains_key(par) => {
+                        let elo = aa_por_modelo.get(par).and_then(|aa| aa.entrada.elo);
+                        Some((s_aa, elo, 0))
+                    }
+                    (None, Some(s_fb))
+                        if telemetria_30d
+                            .contains_key(&(esp.clone(), par.0.clone(), par.1.clone())) =>
+                    {
+                        Some((s_fb, fallback_item.and_then(|x| x.elo), 0))
+                    }
+                    _ => None,
+                }?;
+                let (score_final, tel_opt) = aplicar_telemetria(par, base.0);
+                Some((score_final, base.1, base.2, tel_opt))
             };
 
             let mut atualizado: Vec<EntradaRanking> = ranking_antes
@@ -3827,30 +4526,40 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
                         }
                     }
                     if let Some(aa) = aa_por_modelo.get(&par) {
-                        if aa.preco_in.is_some() {
-                            item.preco_in = aa.preco_in;
+                        if aa.entrada.preco_in.is_some() {
+                            item.preco_in = aa.entrada.preco_in;
                         }
-                        if aa.preco_out.is_some() {
-                            item.preco_out = aa.preco_out;
+                        if aa.entrada.preco_out.is_some() {
+                            item.preco_out = aa.entrada.preco_out;
                         }
                     }
-                    if let Some((novo_score, novo_elo, nb)) = compor_score(&par, Some(&item)) {
+                    if let Some((novo_score, novo_elo, nb, tel_opt)) =
+                        compor_score(&par, Some(&item))
+                    {
+                        if tel_opt.is_some() {
+                            esp_usou_interno = true;
+                        }
                         let mesmo_ou_maior = aa_por_modelo.get(&par).is_none_or(|aa| {
-                            nivel_esforco(Some(&aa.esforco)) >= nivel_esforco(Some(&item.esforco))
+                            nivel_esforco(Some(&aa.entrada.esforco))
+                                >= nivel_esforco(Some(&item.esforco))
                         });
-                        if nb > 0 || mesmo_ou_maior || novo_score > item.score {
+                        if nb > 0 || tel_opt.is_some() || mesmo_ou_maior || novo_score > item.score
+                        {
                             item.score = novo_score;
                         }
                         if let Some(e) = novo_elo {
                             item.elo = Some(e);
                         }
+                        let sufixo_tel = tel_opt
+                            .map(|t| format!(" + interno 30d ({}%, {} convs)", t.nota, t.total))
+                            .unwrap_or_default();
                         if nb > 0 {
                             let (sk_arred, lista_tit) = sk_por_par
                                 .get(&par)
                                 .map(|(sk, _, _, _, tit)| {
                                     ((sk * 10.0).round() / 10.0, tit.as_str())
                                 })
-                                .unwrap_or((novo_score, "Kaggle"));
+                                .unwrap_or((novo_score, "Benchmarks"));
                             let sufixo_aa = if aa_por_modelo.contains_key(&par) {
                                 " + AA ao vivo"
                             } else if cat_por_modelo.get(&par).and_then(|c| c.score).is_some() {
@@ -3864,14 +4573,17 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
                                 format!("{lista_tit} ({nb} placar(es), norm. {sk_arred})")
                             };
                             item.motivo =
-                                format!("{rotulo_boards}{sufixo_aa}: score {novo_score}.");
+                                format!("{rotulo_boards}{sufixo_aa}{sufixo_tel}: score {novo_score}.");
+                        } else if !sufixo_tel.is_empty() {
+                            let base_m = item.motivo.trim_end_matches('.');
+                            item.motivo = format!("{base_m}{sufixo_tel}: score {novo_score}.");
                         }
                     }
                     item
                 })
                 .collect();
 
-            // Inclui candidatos do catálogo que pontuaram bem no Kaggle nessa especialidade e ainda não estavam na lista
+            // Inclui candidatos do catálogo que pontuaram bem no Kaggle/LMArena nessa especialidade e ainda não estavam na lista
             for (par, (sk, elo, nb, ent, lista_tit)) in &sk_por_par {
                 if atualizado
                     .iter()
@@ -3882,15 +4594,21 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
                 let Some(cat) = cat_por_modelo.get(par) else {
                     continue;
                 };
-                let Some((comp, _, _)) = compor_score(par, None) else {
+                let Some((comp, _, _, tel_opt)) = compor_score(par, None) else {
                     continue;
                 };
+                if tel_opt.is_some() {
+                    esp_usou_interno = true;
+                }
                 let sk_arred = (sk * 10.0).round() / 10.0;
                 let rotulo_boards = if lista_tit.is_empty() {
                     format!("Kaggle ({nb} placar(es), norm. {sk_arred})")
                 } else {
                     format!("{lista_tit} ({nb} placar(es), norm. {sk_arred})")
                 };
+                let sufixo_tel = tel_opt
+                    .map(|t| format!(" + interno 30d ({}%, {} convs)", t.nota, t.total))
+                    .unwrap_or_default();
                 atualizado.push(EntradaRanking {
                     harness: cat.harness.clone(),
                     modelo: cat.modelo.clone(),
@@ -3905,33 +4623,59 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
                     elo: *elo,
                     preco_in: cat.preco_in,
                     preco_out: cat.preco_out,
-                    motivo: format!("{rotulo_boards} + catálogo: score {comp}."),
+                    motivo: format!("{rotulo_boards} + catálogo{sufixo_tel}: score {comp}."),
                     fixado: None,
                 });
             }
 
-            let usa_kaggle = !sk_por_par.is_empty();
-            let usa_aa = !aa_mapeados.is_empty();
-            let tag_fonte = match (usa_kaggle, usa_aa) {
-                (true, true) => "kaggle+artificial_analysis",
-                (true, false) => "kaggle_benchmarks",
-                (false, true) => "artificial_analysis_v2",
-                (false, false) => fonte_atual.as_str(),
+            let usa_kaggle = esp_usou_kaggle;
+            let usa_lmarena = esp_usou_lmarena;
+            let usa_aa = !aa_detalhado.is_empty();
+            let mut partes_fonte: Vec<&str> = Vec::new();
+            if usa_kaggle {
+                partes_fonte.push(if !usa_lmarena && !usa_aa && !esp_usou_interno {
+                    "kaggle_benchmarks"
+                } else {
+                    "kaggle"
+                });
+            }
+            if usa_lmarena {
+                partes_fonte.push("lmarena");
+            }
+            if usa_aa {
+                partes_fonte.push(if !usa_kaggle && !usa_lmarena && !esp_usou_interno {
+                    "artificial_analysis_v2"
+                } else {
+                    "artificial_analysis"
+                });
+            }
+            if esp_usou_interno {
+                partes_fonte.push("interno");
+            }
+            let tag_fonte_str = if partes_fonte.is_empty() {
+                fonte_atual.clone()
+            } else {
+                partes_fonte.join("+")
             };
-            let nova_fonte = if tem_fixado && !tag_fonte.starts_with("manual+") {
-                format!("manual+{tag_fonte}")
+            let nova_fonte = if tem_fixado && !tag_fonte_str.starts_with("manual+") {
+                format!("manual+{tag_fonte_str}")
             } else if !tem_fixado {
-                tag_fonte
+                tag_fonte_str
                     .strip_prefix("manual+")
-                    .unwrap_or(tag_fonte)
+                    .unwrap_or(&tag_fonte_str)
                     .to_owned()
             } else {
-                tag_fonte.to_owned()
+                tag_fonte_str.clone()
             };
-            let origem_texto = if usa_aa {
-                "nos placares Kaggle + AA"
-            } else {
-                "nos placares Kaggle"
+            let origem_texto = match (usa_kaggle, usa_lmarena, usa_aa) {
+                (true, true, true) => "nos placares Kaggle + LMArena + AA",
+                (true, true, false) => "nos placares Kaggle + LMArena",
+                (true, false, true) => "nos placares Kaggle + AA",
+                (true, false, false) => "nos placares Kaggle",
+                (false, true, true) => "nos placares LMArena + AA",
+                (false, true, false) => "nos placares LMArena",
+                (false, false, true) => "no Artificial Analysis",
+                (false, false, false) => "na telemetria interna 30d",
             };
 
             if troca_automatica {
@@ -3952,15 +4696,15 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
                 let novo_ranking_json = serde_json::to_string(&atualizado)
                     .map_err(|e| Recusa::erro_interno(e.to_string()))?;
                 sqlx::query(
-                "UPDATE benchmarks SET fonte = ?, ranking = ?, proposta = '', atualizado_em = ? WHERE especialidade = ?",
-            )
-            .bind(&nova_fonte)
-            .bind(&novo_ranking_json)
-            .bind(agora_ms)
-            .bind(&esp)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    "UPDATE benchmarks SET fonte = ?, ranking = ?, proposta = '', atualizado_em = ? WHERE especialidade = ?",
+                )
+                .bind(&nova_fonte)
+                .bind(&novo_ranking_json)
+                .bind(agora_ms)
+                .bind(&esp)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
                 continue;
             }
 
@@ -3979,7 +4723,7 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
                     especialidade: esp.clone(),
                     atual: lider_atual.clone(),
                     sugerido: m.clone(),
-                    fonte: tag_fonte.to_owned(),
+                    fonte: tag_fonte_str.clone(),
                     motivo: descrever_troca_benchmark(&esp, &m, &lider_atual, origem_texto),
                     em: agora_ms,
                 };
@@ -3991,24 +4735,28 @@ pub async fn sincronizar_benchmarks_kaggle_e_aa(
             let novo_ranking_json = serde_json::to_string(&atualizado)
                 .map_err(|e| Recusa::erro_interno(e.to_string()))?;
             sqlx::query(
-            "UPDATE benchmarks SET fonte = ?, ranking = ?, proposta = ?, atualizado_em = ? WHERE especialidade = ?",
-        )
-        .bind(&nova_fonte)
-        .bind(&novo_ranking_json)
-        .bind(&prop_json)
-        .bind(agora_ms)
-        .bind(&esp)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                "UPDATE benchmarks SET fonte = ?, ranking = ?, proposta = ?, atualizado_em = ? WHERE especialidade = ?",
+            )
+            .bind(&nova_fonte)
+            .bind(&novo_ranking_json)
+            .bind(&prop_json)
+            .bind(agora_ms)
+            .bind(&esp)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
         }
 
         Ok(ResultadoSincronizacaoCompleta {
             boards_consultados: slugs_kaggle_unicos().len(),
             boards_com_sucesso,
             linhas_lidas_kaggle,
+            lmarena_boards_consultados: configs_lmarena_unicos().len(),
+            lmarena_boards_com_sucesso,
+            linhas_lidas_lmarena,
             modelos_aa_lidos: total_aa_lidos,
             modelos_lyber_lidos: 0,
+            modelos_telemetria_interna,
             mapeados: modelos_mapeados_globais.len(),
             propostas,
             aplicadas,
@@ -5887,13 +6635,21 @@ mod testes_grupo_antigravity {
                 (soma - 1.0).abs() < 1e-6,
                 "soma dos pesos em {esp} deve ser 1.0 (foi {soma})"
             );
+            let lm_boards = boards_lmarena_especialidade(esp);
+            if !lm_boards.is_empty() {
+                let soma_lm: f64 = lm_boards.iter().map(|b| b.peso).sum();
+                assert!(
+                    (soma_lm - 1.0).abs() < 1e-6,
+                    "soma dos pesos LMArena em {esp} deve ser 1.0 (foi {soma_lm})"
+                );
+            }
             let fontes = fontes_benchmarks_especialidade(esp);
-            assert_eq!(fontes.len(), boards.len());
-            assert!(
-                fontes
-                    .iter()
-                    .all(|f| f.url.starts_with("https://www.kaggle.com/benchmarks/"))
-            );
+            assert_eq!(fontes.len(), boards.len() + lm_boards.len());
+            assert!(fontes.iter().all(|f| {
+                f.url.starts_with("https://www.kaggle.com/benchmarks/")
+                    || f.url
+                        .starts_with("https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset")
+            }));
         }
         for (nome, esp_mod, esf) in [
             ("GPT-6.3 Astra", "gpt-6.3-astra", "persistent"),
@@ -6692,5 +7448,163 @@ mod testes_limitados_das_contas {
         .unwrap();
         let lim_ativa = limitados_das_contas(&pool, EMAIL, agora_ms).await;
         assert!(!lim_ativa.contains("deepseek"), "{lim_ativa:?}");
+    }
+
+    #[test]
+    fn kaggle_tasks_explicitas_lmarena_aa_detalhado_e_novos_gemini() {
+        // 1. Tasks explícitas nos boards multi-task do Kaggle
+        let arq = boards_kaggle_especialidade("arquitetura");
+        assert!(arq
+            .iter()
+            .any(|b| b.slug == "kaggle/yc-bench" && b.task == Some("Mean Final Funds")));
+        assert!(arq
+            .iter()
+            .any(|b| b.slug == "open-benchmarks/scicode" && b.task == Some("SciCode Main Standard")));
+        let ger = boards_kaggle_especialidade("geral");
+        assert!(ger
+            .iter()
+            .any(|b| b.slug == "kaggle/game-arena" && b.task == Some("Score")));
+
+        // 2. Novos modelos Gemini mapeados
+        assert_eq!(
+            mapear_nome_kaggle("gemini-helium", "Gemini Helium", "xhigh"),
+            Some(("antigravity", "gemini-helium", "xhigh"))
+        );
+        assert_eq!(
+            mapear_nome_aa("Orchestrator (Neon)"),
+            Some(("antigravity", "gemini-pro-orchestrator-neon", "xhigh"))
+        );
+
+        // 3. Parser LMArena com index_score e rating
+        let lm_payload = serde_json::json!({
+            "rows": [
+                {"row": {"model_name": "Claude Fable 5.2 (Max)", "index_score": 1449.0}},
+                {"row": {"model_name": "Gemini 4 Neon", "index_score": 1420.0}},
+                {"row": {"model_name": "Modelo Desconhecido", "index_score": 1500.0}}
+            ]
+        });
+        let (n_lm, mapa_lm) = parsear_lmarena_leaderboard(&lm_payload, EscalaKaggle::Elo);
+        assert_eq!(n_lm, 3);
+        let fable = mapa_lm
+            .get(&("claude".to_owned(), "fable".to_owned()))
+            .expect("fable mapeado");
+        let neon = mapa_lm
+            .get(&("antigravity".to_owned(), "gemini-4-neon".to_owned()))
+            .expect("neon mapeado");
+        assert!(fable.nota_normalizada > neon.nota_normalizada);
+        assert_eq!(fable.elo_bruto, Some(1449.0));
+
+        // 4. Artificial Analysis v2 detalhado por especialidade
+        let aa_payload = serde_json::json!({
+            "data": [{
+                "name": "Gemini 4 Neon (Xhigh)",
+                "evaluations": {
+                    "artificial_analysis_intelligence_index": 60.0,
+                    "artificial_analysis_coding_index": 74.0,
+                    "artificial_analysis_math_index": 68.0,
+                    "terminalbench_hard": 70.0
+                },
+                "median_output_tokens_per_second": 120.0,
+                "pricing": {"price_1m_input_tokens": 3.0, "price_1m_output_tokens": 15.0}
+            }]
+        });
+        let (n_aa, det) = parsear_artificial_analysis_detalhado(&aa_payload);
+        assert_eq!(n_aa, 1);
+        assert_eq!(det.len(), 1);
+        assert!(score_aa_para_especialidade("backend_sql", &det[0]) > 65.0);
+        assert!(score_aa_para_especialidade("triagem", &det[0]) > 62.0);
+        assert_eq!(score_aa_para_especialidade("geral", &det[0]), 60.0);
+    }
+
+    #[tokio::test]
+    async fn sincronizar_benchmarks_completo_combina_lmarena_e_telemetria_interna_30d() {
+        let (_tmp, pool) = abrir_pool_com_pessoa().await;
+        let agora_ms = 1_798_460_000_000i64;
+        garantir_benchmarks(&pool, agora_ms).await.unwrap();
+
+        // Cria funcionário na especialidade arquitetura + 6 conversas concluídas (Gemini 4 Neon) e 6 falhas (Claude Fable)
+        sqlx::query(
+            "INSERT INTO funcionarios (id, slug, nome, especialidade, modo_modelo, harness, modelo, esforco, ativo, criado_em, atualizado_em) \
+             VALUES (901, 'arch-test', 'Arch Test', 'arquitetura', 'benchmark', 'claude', 'fable', 'max', 1, ?1, ?1)",
+        )
+        .bind(agora_ms)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        for i in 0..6 {
+            sqlx::query(
+                "INSERT INTO conversas (email, agente, sessao, titulo, area, situacao, estado, funcionario_id, modelo_atual, criado_em, atualizado_em) \
+                 VALUES (?1, 'antigravity', ?2, 'ok', 'trabalho', 'concluida', 'concluida', 901, 'gemini-4-neon', ?3, ?3)",
+            )
+            .bind(EMAIL)
+            .bind(format!("s-neon-{i}"))
+            .bind(agora_ms - 1_000)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            sqlx::query(
+                "INSERT INTO conversas (email, agente, sessao, titulo, area, situacao, estado, funcionario_id, modelo_atual, limite, criado_em, atualizado_em) \
+                 VALUES (?1, 'claude', ?2, 'fail', 'trabalho', 'parou', 'ativa', 901, 'claude-fable-5-2', 'limitado', ?3, ?3)",
+            )
+            .bind(EMAIL)
+            .bind(format!("s-fable-{i}"))
+            .bind(agora_ms - 1_000)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let tel = calcular_telemetria_interna_30d(&pool, agora_ms).await;
+        let t_neon = tel
+            .get(&(
+                "arquitetura".to_owned(),
+                "antigravity".to_owned(),
+                "gemini-4-neon".to_owned(),
+            ))
+            .expect("telemetria neon >= 5");
+        let t_fable = tel
+            .get(&(
+                "arquitetura".to_owned(),
+                "claude".to_owned(),
+                "fable".to_owned(),
+            ))
+            .expect("telemetria fable >= 5");
+        assert!(t_neon.nota > 90.0, "neon nota={}", t_neon.nota);
+        assert!(t_fable.nota < 40.0, "fable nota={}", t_fable.nota);
+
+        let mut lm = HashMap::new();
+        lm.insert(
+            "agent_capability".to_owned(),
+            serde_json::json!({
+                "rows": [
+                    {"row": {"model_name": "Gemini 4 Neon", "index_score": 1460.0}},
+                    {"row": {"model_name": "Claude Fable 5.2 (Max)", "index_score": 1455.0}}
+                ]
+            }),
+        );
+        let res = sincronizar_benchmarks_completo(
+            &pool,
+            &HashMap::new(),
+            &lm,
+            0,
+            &[],
+            agora_ms,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.lmarena_boards_com_sucesso, 1);
+        assert!(res.modelos_telemetria_interna >= 2);
+        let bms = listar_benchmarks(&pool, agora_ms).await.unwrap();
+        let arq = bms.iter().find(|b| b.especialidade == "arquitetura").unwrap();
+        assert!(arq.fonte.contains("lmarena"), "fonte={}", arq.fonte);
+        assert!(arq.fonte.contains("interno"), "fonte={}", arq.fonte);
+        let r_neon = arq
+            .ranking
+            .iter()
+            .find(|r| r.modelo == "gemini-4-neon")
+            .unwrap();
+        assert!(r_neon.motivo.contains("interno 30d"), "motivo={}", r_neon.motivo);
     }
 }

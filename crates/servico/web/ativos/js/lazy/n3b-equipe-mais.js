@@ -80,12 +80,22 @@ const fmtNota = (v) => {
 function rotuloFonte(f) {
   const s = txt(f);
   if (!s) return 'Medição calibrada';
-  if (s === 'kaggle+artificial_analysis') return 'Kaggle Benchmarks + Artificial Analysis';
-  if (s === 'kaggle_benchmarks') return 'Kaggle Benchmarks';
-  if (s === 'artificial_analysis_v2') return 'Artificial Analysis v2';
   if (s.startsWith('manual+')) return `Manual + ${rotuloFonte(s.slice(7))}`;
   if (s.includes('lyber_abliterated')) return 'Catálogo Lyber DSH';
   if (s.includes('designarena')) return 'DesignArena + Artificial Analysis';
+  if (s === 'kaggle_benchmarks') return 'Kaggle Benchmarks';
+  if (s === 'artificial_analysis_v2') return 'Artificial Analysis v2';
+  if (s.includes('+')) {
+    const mapa = {
+      kaggle: 'Kaggle Benchmarks',
+      kaggle_benchmarks: 'Kaggle Benchmarks',
+      lmarena: 'LMArena',
+      artificial_analysis: 'Artificial Analysis',
+      artificial_analysis_v2: 'Artificial Analysis v2',
+      interno: 'Score interno 30d',
+    };
+    return s.split('+').map((p) => mapa[p] || p.replace(/_/g, ' ')).join(' + ');
+  }
   return s.replace(/_/g, ' ');
 }
 
@@ -152,37 +162,50 @@ function renderModelos(v) {
   chkAuto.addEventListener('change', acaoIdem(null, (k) => salvarPref({ atualizacao_automatica: chkAuto.checked }, k), { ok: () => (chkAuto.checked ? 'Atualização automática pela medição ligada.' : 'Atualização automática desligada (mudanças viram proposta).') }));
   const chk = h('input', { type: 'checkbox', role: 'switch', checked: reserva, disabled: !admin, 'aria-describedby': 'n3b-reserva-ajuda', 'data-acao': 'reserva-limite' });
   chk.addEventListener('change', acaoIdem(null, (k) => salvarPref({ reserva_no_limite: chk.checked }, k), { ok: () => (chk.checked ? 'Reserva automática ligada.' : 'Reserva automática desligada.') }));
-  const btSync = admin ? botao('Sincronizar Kaggle + AA', { classe: 'pequeno', icone: 'recarregar', 'data-acao': 'sincronizar-benchmarks' }) : null;
+  const btSync = admin ? botao('Sincronizar benchmarks', { classe: 'pequeno', icone: 'recarregar', 'data-acao': 'sincronizar-benchmarks' }) : null;
   if (btSync) {
     btSync.addEventListener('click', acaoIdem(btSync, async (k) => {
       const { dados } = await mandar('POST', '/api/v1/equipe/modelos/sincronizar', {}, k);
       await v.carregarEquipe(true, true);
       const nBoards = num(ler(dados, 'boards_com_sucesso', 'boardsComSucesso'));
+      const nLm = num(ler(dados, 'lmarena_boards_com_sucesso', 'lmarenaBoardsComSucesso'));
+      const nInt = num(ler(dados, 'modelos_telemetria_interna', 'modelosTelemetriaInterna'));
       const nApl = num(ler(dados, 'aplicadas'));
       const nProp = num(ler(dados, 'propostas'));
       const nAa = num(ler(dados, 'modelos_aa_lidos', 'modelosAaLidos'));
       const nVers = listaDe(dados, 'versoes_disponiveis', 'versoesDisponiveis').length;
       const nNovosBm = listaDe(dados, 'modelos_novos_benchmarks', 'modelosNovosBenchmarks').length;
+      const extraLm = nLm > 0 ? ` · ${nLm} LMArena` : '';
+      const extraInt = nInt > 0 ? ` · ${nInt} score interno 30d` : '';
       const extraAa = nAa > 0 ? ` · ${nAa} modelos AA` : '';
       const extraVer = nVers > 0 ? ` · ${nVers} nova${nVers === 1 ? '' : 's'} vers${nVers === 1 ? 'ão' : 'ões'} disponível${nVers === 1 ? '' : 'is'}` : '';
       const extraBm = nNovosBm > 0 ? ` · ${nNovosBm} novo${nNovosBm === 1 ? '' : 's'} modelo${nNovosBm === 1 ? '' : 's'} nos benchmarks` : '';
       const resumoMud = nApl > 0
         ? `${nApl} troca${nApl === 1 ? '' : 's'} automática${nApl === 1 ? '' : 's'}${nProp > 0 ? ` · ${nProp} proposta${nProp === 1 ? '' : 's'}` : ''}`
         : (nProp > 0 ? `${nProp} proposta${nProp === 1 ? '' : 's'}` : (trocaAuto ? 'rankings já atualizados' : '0 propostas'));
-      avisar(`Benchmarks sincronizados (${nBoards} placares Kaggle · ${resumoMud}${extraAa}${extraVer}${extraBm}).`);
+      avisar(`Benchmarks sincronizados (${nBoards} placares Kaggle · ${resumoMud}${extraLm}${extraAa}${extraInt}${extraVer}${extraBm}).`);
     }));
   }
 
   const bms = v.equipe.benchmarks;
-  const slugsUnicos = new Set();
+  const slugsKaggle = new Set();
+  const slugsLmarena = new Set();
   let maisRecente = 0;
   for (const b of bms) {
-    for (const f of listaDe(b, 'fontes')) if (txt(ler(f, 'slug'))) slugsUnicos.add(txt(ler(f, 'slug')));
+    for (const f of listaDe(b, 'fontes')) {
+      const sl = txt(ler(f, 'slug'));
+      if (!sl) continue;
+      if (sl.startsWith('lmarena/')) slugsLmarena.add(sl);
+      else slugsKaggle.add(sl);
+    }
     const ts = num(ler(b, 'atualizado_em'), 0);
     if (ts > maisRecente) maisRecente = ts;
   }
-  const resumoFontes = slugsUnicos.size
-    ? `${slugsUnicos.size} placares Kaggle Benchmarks + Artificial Analysis${maisRecente ? ` · atualizado ${quando(maisRecente)}` : ''}`
+  const partesFontes = [];
+  if (slugsKaggle.size) partesFontes.push(`${slugsKaggle.size} Kaggle`);
+  if (slugsLmarena.size) partesFontes.push(`${slugsLmarena.size} LMArena`);
+  const resumoFontes = partesFontes.length
+    ? `${partesFontes.join(' + ')} + Artificial Analysis + score interno 30d${maisRecente ? ` · atualizado ${quando(maisRecente)}` : ''}`
     : (maisRecente ? `Atualizado ${quando(maisRecente)}` : '');
 
   const topo = h('section.cartao.n3b-cartao.mod-topo',
@@ -192,7 +215,7 @@ function renderModelos(v) {
       : 'Desempenho: destaca o #1 em pontuação/Elo medidos nos placares de cada especialidade.'),
     resumoFontes ? h('p.apoio.mod-meta-fontes', resumoFontes) : null,
     h('label.n3b-check', chkAuto, h('span', 'Atualizar modelos automaticamente pela medição')),
-    h('p.apoio', { id: 'n3b-auto-ajuda' }, 'O servidor sincroniza Kaggle + AA periodicamente e promove sozinho o novo 1º nas especialidades soltas. Especialidades com modelo fixado à mão seguem travadas até você soltar.'),
+    h('p.apoio', { id: 'n3b-auto-ajuda' }, 'O servidor sincroniza Kaggle + LMArena + AA + telemetria interna 30d periodicamente e promove sozinho o novo 1º nas especialidades soltas. Especialidades com modelo fixado à mão seguem travadas até você soltar.'),
     h('label.n3b-check', chk, h('span', 'Reserva automática no limite')),
     h('p.apoio', { id: 'n3b-reserva-ajuda' }, 'Quando a conta principal bate o limite, a conversa segue no próximo modelo da especialidade, com o histórico. Troca no mesmo motor mantém a sessão; troca de motor continua a conversa noutro agente e a tela avisa.'),
     admin ? null : h('p.apoio', 'Só quem administra muda o perfil e os fixados.'),

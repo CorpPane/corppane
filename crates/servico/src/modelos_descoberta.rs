@@ -56,7 +56,7 @@ const INTERVALO_CHECK_VERSOES_S: i64 = 6 * 3_600;
 const TIMEOUT_LYBER_MS: u64 = 8_000;
 const TIMEOUT_REGISTRO_MS: u64 = 8_000;
 const MAX_CORPO_LYBER_BYTES: usize = 512 * 1024;
-const MAX_CORPO_REGISTRO_BYTES: usize = 256 * 1024;
+const MAX_CORPO_REGISTRO_BYTES: usize = 512 * 1024;
 const MAX_MODELOS_POR_PROVEDOR: usize = 256;
 const MAX_MODELOS_HISTORICO_PROVEDOR: usize = 512;
 const MAX_LEN_MODELO_ID: usize = 160;
@@ -1062,12 +1062,36 @@ pub fn alvos_versoes_do_catalogo(
         });
     }
 
+    if incluir("antigravity")
+        && let Some(ag) = cat.entrada("antigravity")
+        && ag.desligada.is_none()
+    {
+        alvos.push(AlvoVersaoAdaptador {
+            componente: "antigravity-cli".to_owned(),
+            provedor: "antigravity".to_owned(),
+            rotulo: "CLI Antigravity".to_owned(),
+            fonte: "antigravity:cli".to_owned(),
+            url_consulta: "https://antigravity.google/api/releases.json".to_owned(),
+            versao_referencia: ag.versao_referencia_adaptador().map(str::to_owned),
+            versao_maxima_exclusiva: (!ag.versao_maxima_exclusiva.trim().is_empty())
+                .then(|| ag.versao_maxima_exclusiva.trim().to_owned()),
+            sempre_requer_tabela: false,
+        });
+    }
+
     alvos
 }
 
-/// Extrai uma versão semver limpa do JSON oficial retornado pelo npm ou GitHub Releases.
+/// Extrai uma versão semver limpa do JSON oficial retornado pelo npm, GitHub Releases
+/// ou `antigravity.google/api/releases.json`.
 pub fn extrair_versao_de_payload(fonte: &str, payload: &Value) -> Option<String> {
-    let bruto = if fonte.starts_with("github:") {
+    let bruto = if fonte == "antigravity:cli" {
+        payload
+            .get("latest")
+            .and_then(|l| l.get("cli"))
+            .and_then(|c| c.get("version"))
+            .and_then(Value::as_str)?
+    } else if fonte.starts_with("github:") {
         if payload
             .get("draft")
             .and_then(Value::as_bool)
@@ -1633,6 +1657,19 @@ mod testes_radar {
                 &json!({"tag_name": "v2.7.0-rc.1", "draft": false, "prerelease": true})
             ),
             None
+        );
+        assert_eq!(
+            extrair_versao_de_payload(
+                "antigravity:cli",
+                &json!({"latest": {"cli": {"version": "1.5.30"}}})
+            ),
+            Some("1.5.30".to_owned())
+        );
+        let alvos_agy = alvos_versoes_do_catalogo(Some(&HashSet::from(["antigravity".to_owned()])));
+        assert!(
+            alvos_agy.iter().any(|a| a.componente == "antigravity-cli"
+                && a.url_consulta == "https://antigravity.google/api/releases.json"),
+            "deve incluir CLI Antigravity no radar de versões"
         );
     }
 
