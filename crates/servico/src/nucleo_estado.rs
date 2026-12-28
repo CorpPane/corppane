@@ -24,7 +24,8 @@ use nucleo_agenda::c6::repositorio::{NovoAvisoC6, RepositorioC6};
 use nucleo_agenda::gatilhos::{FutGatilho, HostGatilhos, ServicoGatilhos};
 use nucleo_agenda::rotina_aprovacao::{OpcoesChaveAprovacao, abrir_chave_de_aprovacao};
 use nucleo_agenda::rotinas_so::{
-    HostRotinasSo, PedidoExecucaoPc, RetornoDespachoPc, ServicoRotinasSo,
+    Gatilho, HostRotinasSo, PedidoExecucaoPc, ResultadoDisparoMotorNovo, RetornoDespachoPc,
+    RotinaLinha, ServicoRotinasSo,
 };
 use nucleo_arquivos_eventos::c5::repositorio::RepositorioC5;
 use nucleo_arquivos_eventos::drive::{
@@ -2204,6 +2205,7 @@ impl NucleoDominio {
             desktop: Arc::clone(&desktop),
             c6: Arc::clone(&c6),
             areas: Arc::clone(&areas_srv),
+            vinculo_srv: Arc::clone(&vinculo_servidores),
             roteador_vivo: Arc::clone(&roteador_loop_vivo),
             cutucar_caixa: Arc::clone(&cutucar_caixa_tx),
             cutucar_entrega: Arc::clone(&cutucar_entrega_tx),
@@ -5653,6 +5655,7 @@ struct HostAgendaReal {
     /// conclusão.
     c6: Arc<RepositorioC6>,
     areas: Arc<crate::areas::ServicoAreas>,
+    vinculo_srv: crate::servidores_rotas::VinculoSrv,
     roteador_vivo: Arc<AtomicBool>,
     cutucar_caixa: Arc<tokio::sync::Notify>,
     cutucar_entrega: Arc<tokio::sync::Notify>,
@@ -5782,6 +5785,29 @@ impl HostRotinasSo for HostAgendaReal {
         pedido: PedidoItemAgenda,
     ) -> FutAgenda<'a, (i64, String)> {
         HostAgendados::criar_item(self, pessoa, pedido)
+    }
+
+    fn disparar_webhook_motor_novo<'a>(
+        &'a self,
+        item_id: &'a str,
+        _rotina: &'a RotinaLinha,
+        gatilho: &'a Gatilho,
+        agora_ms: i64,
+    ) -> FutAgenda<'a, ResultadoDisparoMotorNovo> {
+        let item_id = item_id.to_owned();
+        let gatilho = gatilho.clone();
+        Box::pin(async move {
+            let Some(srv) = self.vinculo_srv.get().and_then(std::sync::Weak::upgrade) else {
+                return Ok(ResultadoDisparoMotorNovo::Indisponivel);
+            };
+            let Some(nucleo) = srv.nucleo().cloned() else {
+                return Ok(ResultadoDisparoMotorNovo::Indisponivel);
+            };
+            Ok(crate::c6_executor::disparar_webhook_a6(
+                srv, nucleo, &item_id, &gatilho, agora_ms,
+            )
+            .await)
+        })
     }
 
     fn despachar_no_pc<'a>(

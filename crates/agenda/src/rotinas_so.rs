@@ -510,6 +510,22 @@ pub struct RetornoDespachoPc {
     pub motivo: Option<String>,
 }
 
+/// Desfecho do disparo de um aviso (webhook/gatilho) no motor novo (`agenda_itens`,
+/// `dono_motor = 'novo'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultadoDisparoMotorNovo {
+    /// A execução foi adquirida sob cerca A6 e despachada no motor novo.
+    Disparada,
+    /// O item está com execução em curso ou sem vaga; o aviso deve ser consolidado num pendente só.
+    Ocupada,
+    /// Item desligado (`ligada = 0`) ou `dono_motor = 'pausado'`.
+    Pausada,
+    /// Item suspenso (`suspensa_por != ''`) ou bloqueado sem aprovação (`126`).
+    Suspensa,
+    /// Motor novo desligado (`agendador_ligado = false`) ou indisponível no host.
+    Indisponivel,
+}
+
 /// Integração plugável com o host (Caixa, validação de modelo, pasta da área, ponte PC e sino).
 pub trait HostRotinasSo: Send + Sync {
     fn criar_item<'a>(
@@ -559,6 +575,18 @@ pub trait HostRotinasSo: Send + Sync {
         _chave: &'a str,
     ) -> FutAgenda<'a, bool> {
         Box::pin(async { Ok(false) })
+    }
+
+    /// Dispara no motor novo A6 (`agenda_itens.dono_motor = 'novo'`) uma rotina acionada por
+    /// webhook/gatilho, levando os dados do aviso.
+    fn disparar_webhook_motor_novo<'a>(
+        &'a self,
+        _item_id: &'a str,
+        _rotina: &'a RotinaLinha,
+        _gatilho: &'a Gatilho,
+        _agora_ms: i64,
+    ) -> FutAgenda<'a, ResultadoDisparoMotorNovo> {
+        Box::pin(async { Ok(ResultadoDisparoMotorNovo::Indisponivel) })
     }
 
     fn avisar_sino(&self, _aviso: AvisoSinoAgenda) {}
@@ -3299,12 +3327,369 @@ impl ServicoRotinasSo {
         Ok(true)
     }
 
+    async fn buscar_item_motor_novo(
+        &self,
+        rotina_id: i64,
+    ) -> Option<(String, String, bool, String)> {
+        let row = sqlx::query(
+            "SELECT id, dono_motor, ligada, suspensa_por \
+               FROM agenda_itens WHERE rotina_so_id = ? LIMIT 1",
+        )
+        .bind(rotina_id)
+        .fetch_optional(&self.pool_nucleo)
+        .await
+        .ok()
+        .flatten()?;
+        let id: String = row.try_get("id").ok()?;
+        let dono_motor: String = row.try_get("dono_motor").ok()?;
+        let ligada: i64 = row.try_get("ligada").unwrap_or(0);
+        let suspensa_por: String = row.try_get("suspensa_por").unwrap_or_default();
+        Some((id, dono_motor, ligada != 0, suspensa_por))
+    }
+
+    async fn juntar_gatilho_pendente(
+        &self,
+        rotina_id: i64,
+        g: &Gatilho,
+        agora_ms: i64,
+    ) -> Result<(), Recusa> {
+        let mut tx = self
+            .pool_nucleo
+            .begin()
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let pend_atual: String =
+            sqlx::query_scalar("SELECT gatilho_pendente FROM rotinas_so WHERE id = ?")
+                .bind(rotina_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?
+                .unwrap_or_default();
+        let antes = ler_gatilho(&pend_atual);
+        let novo = Gatilho {
+            nome: g.nome.clone(),
+            dados: g.dados.clone(),
+            em: g.em,
+            juntados: antes
+                .map(|a| a.juntados.saturating_add(1).saturating_add(g.juntados))
+                .unwrap_or(g.juntados),
+        };
+        let novo_json =
+            serde_json::to_string(&novo).map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        sqlx::query(
+            "UPDATE rotinas_so \
+                SET gatilho_pendente = ?, total_juntados = total_juntados + 1, atualizado_em = ? \
+              WHERE id = ?",
+        )
+        .bind(&novo_json)
+        .bind(agora_ms)
+        .bind(rotina_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn reverter_disparo_gatilho_cas(
+        &self,
+        rotina_id: i64,
+        ultimo_anterior: Option<i64>,
+        agora_ms: i64,
+    ) {
+        let _ = sqlx::query(
+            "UPDATE rotinas_so \
+                SET ultimo_gatilho_em = ?, \
+                    total_gatilhos = CASE WHEN total_gatilhos > 0 THEN total_gatilhos - 1 ELSE 0 END, \
+                    atualizado_em = ? \
+              WHERE id = ? AND ultimo_gatilho_em = ?",
+        )
+        .bind(ultimo_anterior)
+        .bind(agora_ms)
+        .bind(rotina_id)
+        .bind(agora_ms)
+        .execute(&self.pool_nucleo)
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn por_gatilho_motor_novo(
+        &self,
+        r: &RotinaLinha,
+        item_id: &str,
+        dono_motor: &str,
+        ai_ligada: bool,
+        ai_suspensa_por: &str,
+        g: &Gatilho,
+        agora_ms: i64,
+    ) -> Result<&'static str, Recusa> {
+        if dono_motor == "pausado" || !ai_ligada {
+            return Ok("pausada");
+        }
+        if !ai_suspensa_por.trim().is_empty() {
+            return Ok("suspensa");
+        }
+
+        // Lê estado fresco de espera/pendente para evitar TOCTOU com disparos recentes.
+        let estado_gat = sqlx::query(
+            "SELECT ultimo_gatilho_em, gatilho_pendente FROM rotinas_so WHERE id = ? LIMIT 1",
+        )
+        .bind(r.id)
+        .fetch_optional(&self.pool_nucleo)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let ultimo_gat: Option<i64> = estado_gat
+            .as_ref()
+            .and_then(|x| x.try_get("ultimo_gatilho_em").ok())
+            .unwrap_or(r.ultimo_gatilho_em);
+        let pend_atual: String = estado_gat
+            .as_ref()
+            .and_then(|x| x.try_get("gatilho_pendente").ok())
+            .unwrap_or_else(|| r.gatilho_pendente.clone());
+
+        let na_espera =
+            ultimo_gat.is_some_and(|u| agora_ms - u < r.gatilho_espera_min * MIN_MS);
+        let agora_s = (agora_ms / 1000).max(1);
+        let lease_ativo: bool = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM agenda_leases \
+              WHERE item_id = ? AND estado = 'ativo' AND lease_expira_em > ?",
+        )
+        .bind(item_id)
+        .bind(agora_s)
+        .fetch_one(&self.pool_nucleo)
+        .await
+        .unwrap_or(0)
+            > 0;
+
+        if !lease_ativo && !na_espera && pend_atual.is_empty() {
+            let cas = if let Some(ult) = ultimo_gat {
+                sqlx::query(
+                    "UPDATE rotinas_so \
+                     SET ultimo_gatilho_em = ?, total_gatilhos = total_gatilhos + 1, atualizado_em = ? \
+                     WHERE id = ? AND gatilho_pendente = '' AND ultimo_gatilho_em = ?",
+                )
+                .bind(agora_ms)
+                .bind(agora_ms)
+                .bind(r.id)
+                .bind(ult)
+                .execute(&self.pool_nucleo)
+                .await
+            } else {
+                sqlx::query(
+                    "UPDATE rotinas_so \
+                     SET ultimo_gatilho_em = ?, total_gatilhos = total_gatilhos + 1, atualizado_em = ? \
+                     WHERE id = ? AND gatilho_pendente = '' AND ultimo_gatilho_em IS NULL",
+                )
+                .bind(agora_ms)
+                .bind(agora_ms)
+                .bind(r.id)
+                .execute(&self.pool_nucleo)
+                .await
+            }
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+            if cas.rows_affected() > 0 {
+                match self
+                    .host
+                    .disparar_webhook_motor_novo(item_id, r, g, agora_ms)
+                    .await?
+                {
+                    ResultadoDisparoMotorNovo::Disparada => return Ok("disparada"),
+                    ResultadoDisparoMotorNovo::Ocupada => {
+                        self.reverter_disparo_gatilho_cas(r.id, ultimo_gat, agora_ms)
+                            .await;
+                        self.juntar_gatilho_pendente(r.id, g, agora_ms).await?;
+                        return Ok("juntada");
+                    }
+                    ResultadoDisparoMotorNovo::Pausada => {
+                        self.reverter_disparo_gatilho_cas(r.id, ultimo_gat, agora_ms)
+                            .await;
+                        return Ok("pausada");
+                    }
+                    ResultadoDisparoMotorNovo::Suspensa => {
+                        self.reverter_disparo_gatilho_cas(r.id, ultimo_gat, agora_ms)
+                            .await;
+                        return Ok("suspensa");
+                    }
+                    ResultadoDisparoMotorNovo::Indisponivel => {
+                        self.reverter_disparo_gatilho_cas(r.id, ultimo_gat, agora_ms)
+                            .await;
+                        return Ok("indisponivel");
+                    }
+                }
+            }
+        }
+
+        self.juntar_gatilho_pendente(r.id, g, agora_ms).await?;
+        Ok("juntada")
+    }
+
+    /// Drena até 20 gatilhos pendentes consolidados em `rotinas_so.gatilho_pendente` cujas
+    /// rotinas já pertencem ao motor novo (`agenda_itens.dono_motor = 'novo'`), respeitando
+    /// `ligada`, `suspensa_por`, lease livre e `gatilho_espera_min`.
+    pub async fn drenar_gatilhos_pendentes_motor_novo(
+        &self,
+        agora_ms: i64,
+    ) -> Result<usize, Recusa> {
+        let tem_agenda_c6: bool = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM sqlite_master \
+              WHERE type = 'table' AND name IN ('agenda_itens', 'agenda_leases')",
+        )
+        .fetch_one(&self.pool_nucleo)
+        .await
+        .unwrap_or(0)
+            == 2;
+        if !tem_agenda_c6 {
+            return Ok(0);
+        }
+
+        let agora_s = (agora_ms / 1000).max(1);
+        let linhas = sqlx::query(
+            "SELECT r.*, ai.id AS _ai_id \
+               FROM rotinas_so r \
+               JOIN agenda_itens ai ON ai.rotina_so_id = r.id \
+               LEFT JOIN agenda_leases l ON l.item_id = ai.id \
+              WHERE r.gatilho_pendente != '' \
+                AND ai.dono_motor = 'novo' \
+                AND ai.ligada = 1 \
+                AND ai.suspensa_por = '' \
+                AND (l.item_id IS NULL OR l.estado = 'livre' OR l.lease_expira_em <= ?) \
+              LIMIT 20",
+        )
+        .bind(agora_s)
+        .fetch_all(&self.pool_nucleo)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+        let mut disparadas = 0usize;
+        for row in &linhas {
+            let mut r = Self::mapear_rotina(row)?;
+            let item_id: String = row
+                .try_get("_ai_id")
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            if r.ultimo_gatilho_em
+                .is_some_and(|u| agora_ms - u < r.gatilho_espera_min * MIN_MS)
+            {
+                continue;
+            }
+            let Some(g) = ler_gatilho(&r.gatilho_pendente) else {
+                let _ = sqlx::query(
+                    "UPDATE rotinas_so SET gatilho_pendente = '', atualizado_em = ? \
+                      WHERE id = ? AND gatilho_pendente = ?",
+                )
+                .bind(agora_ms)
+                .bind(r.id)
+                .bind(&r.gatilho_pendente)
+                .execute(&self.pool_nucleo)
+                .await;
+                continue;
+            };
+            let ult_ant = r.ultimo_gatilho_em;
+            let pend_bruto = r.gatilho_pendente.clone();
+            let cas = sqlx::query(
+                "UPDATE rotinas_so \
+                    SET gatilho_pendente = '', ultimo_gatilho_em = ?, total_gatilhos = total_gatilhos + 1, atualizado_em = ? \
+                  WHERE id = ? AND gatilho_pendente = ?",
+            )
+            .bind(agora_ms)
+            .bind(agora_ms)
+            .bind(r.id)
+            .bind(&pend_bruto)
+            .execute(&self.pool_nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            if cas.rows_affected() == 0 {
+                continue;
+            }
+            r.gatilho_pendente.clear();
+            match self
+                .host
+                .disparar_webhook_motor_novo(&item_id, &r, &g, agora_ms)
+                .await
+            {
+                Ok(ResultadoDisparoMotorNovo::Disparada) => {
+                    disparadas += 1;
+                }
+                Ok(ResultadoDisparoMotorNovo::Ocupada | ResultadoDisparoMotorNovo::Indisponivel)
+                | Err(_) => {
+                    self.reverter_disparo_gatilho_cas(r.id, ult_ant, agora_ms)
+                        .await;
+                    // Restaura o pendente sem perder avisos que tenham chegado durante a tentativa.
+                    let mut tx = match self.pool_nucleo.begin().await {
+                        Ok(t) => t,
+                        Err(_) => continue,
+                    };
+                    let atual: String = sqlx::query_scalar(
+                        "SELECT gatilho_pendente FROM rotinas_so WHERE id = ?",
+                    )
+                    .bind(r.id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                    let combinado = if let Some(mais_novo) = ler_gatilho(&atual) {
+                        Gatilho {
+                            nome: mais_novo.nome,
+                            dados: mais_novo.dados,
+                            em: mais_novo.em,
+                            juntados: mais_novo
+                                .juntados
+                                .saturating_add(1)
+                                .saturating_add(g.juntados),
+                        }
+                    } else {
+                        g
+                    };
+                    if let Ok(json_comb) = serde_json::to_string(&combinado) {
+                        let _ = sqlx::query(
+                            "UPDATE rotinas_so SET gatilho_pendente = ?, atualizado_em = ? WHERE id = ?",
+                        )
+                        .bind(&json_comb)
+                        .bind(agora_ms)
+                        .bind(r.id)
+                        .execute(&mut *tx)
+                        .await;
+                    }
+                    let _ = tx.commit().await;
+                }
+                Ok(ResultadoDisparoMotorNovo::Pausada | ResultadoDisparoMotorNovo::Suspensa) => {
+                    self.reverter_disparo_gatilho_cas(r.id, ult_ant, agora_ms)
+                        .await;
+                }
+            }
+        }
+        Ok(disparadas)
+    }
+
     pub async fn por_gatilho(
         &self,
         r: &RotinaLinha,
         g: &Gatilho,
         agora_ms: i64,
     ) -> Result<&'static str, Recusa> {
+        // Quando a rotina já está vinculada ao motor novo (`agenda_itens` com `dono_motor != 'antigo'`),
+        // o dono exclusivo é o motor novo — ignora `rotinas_so.ligada` (evita tanto o descarte falso
+        // quando o cadastro antigo foi desligado quanto a execução duplicada quando os dois seguem ligados).
+        if let Some((item_id, dono_motor, ai_ligada, ai_suspensa_por)) =
+            self.buscar_item_motor_novo(r.id).await
+            && dono_motor != "antigo"
+        {
+            return self
+                .por_gatilho_motor_novo(
+                    r,
+                    &item_id,
+                    &dono_motor,
+                    ai_ligada,
+                    &ai_suspensa_por,
+                    g,
+                    agora_ms,
+                )
+                .await;
+        }
+
         if !r.ligada {
             return Ok("pausada");
         }
@@ -3345,39 +3730,15 @@ impl ServicoRotinasSo {
                 let res = self
                     .iniciar_disparo(&pes, r, "gatilho", Some(g), "servidor", agora_ms)
                     .await?;
-                return Ok(if res.via == "suspensa" {
-                    "suspensa"
-                } else {
-                    "disparada"
+                return Ok(match res.via.as_str() {
+                    "suspensa" => "suspensa",
+                    "recusada_area" => "recusada_area",
+                    _ => "disparada",
                 });
             }
         }
 
-        let pend_atual: String =
-            sqlx::query_scalar("SELECT gatilho_pendente FROM rotinas_so WHERE id = ?")
-                .bind(r.id)
-                .fetch_optional(&self.pool_nucleo)
-                .await
-                .map_err(|e| Recusa::erro_interno(e.to_string()))?
-                .unwrap_or_default();
-        let antes = ler_gatilho(&pend_atual);
-        let novo = Gatilho {
-            nome: g.nome.clone(),
-            dados: g.dados.clone(),
-            em: g.em,
-            juntados: antes.map(|a| a.juntados + 1).unwrap_or(0),
-        };
-        let novo_json =
-            serde_json::to_string(&novo).map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        sqlx::query(
-            "UPDATE rotinas_so SET gatilho_pendente = ?, total_juntados = total_juntados + 1, atualizado_em = ? WHERE id = ?",
-        )
-        .bind(&novo_json)
-        .bind(agora_ms)
-        .bind(r.id)
-        .execute(&self.pool_nucleo)
-        .await
-        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        self.juntar_gatilho_pendente(r.id, g, agora_ms).await?;
         Ok("juntada")
     }
 
@@ -3548,10 +3909,40 @@ impl ServicoRotinasSo {
             agora_ms,
         )
         .await;
-        RespostaWebhook {
-            status: 202,
-            corpo: json!({ "ok": true, "situacao": situacao }),
+        let (status, ok, erro) = match situacao {
+            "disparada" | "juntada" => (202u16, true, None),
+            "pausada" => (
+                409u16,
+                false,
+                Some("Rotina pausada ou desligada; aviso descartado."),
+            ),
+            "suspensa" => (409u16, false, Some("Rotina suspensa; aviso descartado.")),
+            "recusada_area" => (
+                403u16,
+                false,
+                Some("Área da rotina indisponível; aviso descartado."),
+            ),
+            "sem_pessoa" => (
+                409u16,
+                false,
+                Some("Dono da rotina não encontrado; aviso descartado."),
+            ),
+            "indisponivel" => (
+                503u16,
+                false,
+                Some("Motor de execução indisponível; aviso descartado."),
+            ),
+            _ => (
+                500u16,
+                false,
+                Some("Falha interna ao processar aviso da rotina."),
+            ),
+        };
+        let mut corpo = json!({ "ok": ok, "situacao": situacao });
+        if let Some(msg) = erro {
+            corpo["erro"] = Value::String(msg.to_owned());
         }
+        RespostaWebhook { status, corpo }
     }
 
     /// Ciclo periódico (reentrância protegida por RAII `GuardaPasso`):
@@ -3804,6 +4195,9 @@ impl ServicoRotinasSo {
                     .await;
             }
         }
+
+        // 4b. Drenar gatilhos pendentes consolidados para rotinas já migradas ao motor novo.
+        let _ = self.drenar_gatilhos_pendentes_motor_novo(agora_ms).await;
 
         Ok(())
     }
