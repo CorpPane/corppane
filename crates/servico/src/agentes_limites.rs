@@ -2366,17 +2366,13 @@ async fn aplicar_failover_ou_espera_travada(
     }
 
     // Passo 2d: conversa manual sem lista `reserva` e sem conta livre no provedor atual ->
-    // tenta automaticamente outro provedor elegível com conta ativa/pronta/livre neste nó
-    // (respeitando `serve_rotina` / `rotinas_suportadas`).
+    // tenta automaticamente outro provedor geral elegível com conta autenticada ativa/pronta/livre
+    // neste nó (respeitando `serve_rotina` / `rotinas_suportadas`).
+    // `opencode` (`sem_conta`) e `deepseek` (Lyber/sem-censura) nunca entram no fallback
+    // automático genérico para evitar vazar conversas privadas/financeiras para provedores
+    // não solicitados explicitamente na reserva.
     if reserva.is_empty() && troca_automatica == 1 && !sem_troca_de_agente {
-        const PROVEDORES_FALLBACK: &[&str] = &[
-            "claude",
-            "antigravity",
-            "codex",
-            "deepseek",
-            "gemini",
-            "opencode",
-        ];
+        const PROVEDORES_FALLBACK: &[&str] = &["claude", "antigravity", "codex", "gemini"];
         for &prov_cand in PROVEDORES_FALLBACK {
             if prov_cand == conta_atual.provedor {
                 continue;
@@ -3416,7 +3412,7 @@ async fn listar_candidatas_cross_agente(
     estrategia: EstrategiaFila,
     agora: i64,
 ) -> Vec<CandidataFila> {
-    let na_fila = listar_contas_fila_livres(
+    let na_fila: Vec<CandidataFila> = listar_contas_fila_livres(
         pool,
         pessoa,
         no_id,
@@ -3427,7 +3423,10 @@ async fn listar_candidatas_cross_agente(
         estrategia,
         agora,
     )
-    .await;
+    .await
+    .into_iter()
+    .filter(|c| c.tipo != "sem_conta")
+    .collect();
     if !na_fila.is_empty() {
         return na_fila;
     }
@@ -3441,6 +3440,7 @@ async fn listar_candidatas_cross_agente(
            LEFT JOIN agentes_contas_perfis f ON f.conta_id = c.conta_id AND f.no_id = ?3 \
           WHERE v.pessoa = ?1 AND c.provedor = ?2 \
             AND c.estado_conta = 'ativa' AND c.pausada = 0 AND c.ciclo = 'vigente' \
+            AND c.tipo != 'sem_conta' \
             AND (c.escopo_conta != 'pessoal' OR c.dono_pessoa = ?1) \
           ORDER BY c.prioridade ASC, c.criada_em ASC, c.conta_id ASC",
     )

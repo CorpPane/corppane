@@ -95,6 +95,55 @@ pub(crate) fn texto_pede_subir(bruto: &str) -> String {
         .unwrap_or_else(|| t.to_owned())
 }
 
+/// Detecta textos de `espera` que representam apenas um agendamento, janela futura ou
+/// monitoramento automático (sem ação pendente da pessoa), evitando falsos positivos em
+/// "Esperando teu ok · Aprovação".
+fn espera_sem_acao_humana(espera: &str) -> bool {
+    let t = espera.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let norm = sem_acento_minusculo(t);
+    if norm.contains("nada depende do")
+        || norm.contains("nada depende da")
+        || norm.contains("nao depende do")
+        || norm.contains("nao depende da")
+        || norm.contains("sem acao humana")
+    {
+        return true;
+    }
+    let pede_humano = [
+        "confirmar",
+        "entrar em",
+        "clicar",
+        "aprovar",
+        "aprovacao",
+        "responder",
+        "escolher",
+        "ativar",
+        "fornecer",
+        "teu ok",
+        "seu ok",
+        "duvida #",
+        "fazer login",
+        "entrar no",
+        "entrar na",
+    ]
+    .iter()
+    .any(|p| norm.contains(p));
+    if pede_humano {
+        return false;
+    }
+    norm.starts_with("agendado #")
+        || norm.starts_with("agendada #")
+        || norm.starts_with("lembrete #")
+        || norm.starts_with("aguardar janela")
+        || norm.starts_with("aguardando janela")
+        || norm.contains("(agendado #")
+        || norm.contains("(lembrete #")
+        || norm.contains("confiro as ")
+}
+
 pub(crate) fn classificar_esperando_ok(
     estado: &str,
     situacao: &str,
@@ -110,7 +159,9 @@ pub(crate) fn classificar_esperando_ok(
     let pede_subir_txt = texto_pede_subir(pede_subir);
     let tem_pede_subir =
         !pede_subir_txt.is_empty() && !espera_eh_colega(&pede_subir_txt, Some(slugs));
-    let esperando_humano = situacao == "esperando" && !espera_eh_colega(espera, Some(slugs));
+    let esperando_humano = situacao == "esperando"
+        && !espera_eh_colega(espera, Some(slugs))
+        && !espera_sem_acao_humana(espera);
     let esperando_ok =
         esperando_humano || tem_pede_subir || tem_entrega_pronta || tem_duvida_aberta;
     if !esperando_ok {
@@ -1426,6 +1477,56 @@ mod testes_motivo_espera {
         assert_eq!(
             classificar_esperando_ok("arquivada", "esperando", "", "", true, false, &slugs),
             (false, None)
+        );
+        // Agendamentos / monitoramento sem ação humana não poluem "Esperando teu ok · Aprovação".
+        assert_eq!(
+            classificar_esperando_ok(
+                "ativa",
+                "esperando",
+                "Agendado #102320, terça 29/12 10h30",
+                "",
+                false,
+                false,
+                &slugs
+            ),
+            (false, None)
+        );
+        assert_eq!(
+            classificar_esperando_ok(
+                "ativa",
+                "esperando",
+                "Leitura de 7 dias, agendada para 02/01 (lembrete #102175). Nada depende do Leo.",
+                "",
+                false,
+                false,
+                &slugs
+            ),
+            (false, None)
+        );
+        assert_eq!(
+            classificar_esperando_ok(
+                "ativa",
+                "esperando",
+                "O site refazer o catálogo inteiro. Confiro às 14:00Z.",
+                "",
+                false,
+                false,
+                &slugs
+            ),
+            (false, None)
+        );
+        // Mas quando pede ação humana real junto com lembrete, continua esperando ok.
+        assert_eq!(
+            classificar_esperando_ok(
+                "ativa",
+                "esperando",
+                "Confirmar host key da vps-us2 em Servidores. Lembrete #102406 p/ 29/12.",
+                "",
+                false,
+                false,
+                &slugs
+            ),
+            (true, Some("aprovacao"))
         );
     }
 }
