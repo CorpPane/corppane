@@ -40935,7 +40935,7 @@
     },
     "/api/v1/script/texto": {
       "post": {
-        "summary": "#6301 (script_texto): texto por modelo, sem ferramenta, para script da agenda. Autentica pelo token da execução (NUCLEO_TEXTO_TOKEN, Bearer), só de loopback e enquanto o script roda.",
+        "summary": "#6301 (script_texto): texto por modelo (com imagens opcionais em base64), sem ferramenta, para script da agenda. Autentica pelo token da execução (NUCLEO_TEXTO_TOKEN, Bearer), só de loopback e enquanto o script roda.",
         "requestBody": {
           "required": true,
           "content": {
@@ -40956,6 +40956,34 @@
                     "type": "integer",
                     "minimum": 10,
                     "maximum": 600
+                  },
+                  "imagens": {
+                    "type": "array",
+                    "maxItems": 5,
+                    "description": "Imagens opcionais em base64 padrão (até 5 itens, 3 MiB crus por imagem, 8 MiB crus no total; tipo conferido pelos primeiros bytes: PNG, JPEG, WebP ou GIF; nunca caminho de arquivo).",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "dados_b64"
+                      ],
+                      "properties": {
+                        "mime": {
+                          "type": "string",
+                          "enum": [
+                            "image/png",
+                            "image/jpeg",
+                            "image/webp",
+                            "image/gif"
+                          ]
+                        },
+                        "dados_b64": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 4194304
+                        }
+                      }
+                    }
                   }
                 }
               }
@@ -40976,7 +41004,8 @@
                     "modelo",
                     "tokens_entrada",
                     "tokens_saida",
-                    "duracao_ms"
+                    "duracao_ms",
+                    "imagens_entregues"
                   ],
                   "properties": {
                     "texto": {
@@ -41002,6 +41031,10 @@
                     "duracao_ms": {
                       "type": "integer",
                       "minimum": 0
+                    },
+                    "imagens_entregues": {
+                      "type": "integer",
+                      "minimum": 0
                     }
                   }
                 }
@@ -41009,7 +41042,7 @@
             }
           },
           "400": {
-            "description": "pedido.invalido (pedido vazio, acima de 512 KiB ou com NUL; prazo_s fora de 10..600)",
+            "description": "pedido.invalido (pedido vazio, acima de 512 KiB ou com NUL; prazo_s fora de 10..600; imagens fora dos tetos, base64 inválido ou primeiros bytes fora de PNG/JPEG/WebP/GIF)",
             "content": {
               "application/json": {
                 "schema": {
@@ -41020,6 +41053,16 @@
           },
           "401": {
             "description": "acesso.nao_autenticado (token da execução ausente, vencido, inválido ou fora de loopback)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "pedido.grande_demais (corpo acima de 12 MiB em loopback)",
             "content": {
               "application/json": {
                 "schema": {

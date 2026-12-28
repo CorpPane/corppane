@@ -9,6 +9,7 @@ license-file = "../../LICENSE"
 authors = ["Nerd Software House LTDA"]
 
 [dependencies]
+base64 = "0.23.1"
 ed25519-dalek = "3.0.0"
 getrandom = "0.4.3"
 serde = { version = "1.0.229", features = ["derive"] }

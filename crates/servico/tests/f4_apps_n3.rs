@@ -146,6 +146,7 @@ impl MotorRevisor for RevisorHonesto {
                 texto: saida,
                 tokens_entrada: 1000,
                 tokens_saida: 50,
+                imagens_entregues: 0,
             })
         })
     }

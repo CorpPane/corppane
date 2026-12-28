@@ -268,6 +268,27 @@ argumentos = [
   "--permission-mode", "dontAsk",
   "--max-turns", "2",
 ]
+# Imagens em `revisor.perguntar`: na CLI Claude, entrada e saída usam `stream-json` com
+# `--verbose` mantendo as mesmas travas (sem ferramenta, MCP, configuração nem persistência).
+# Pedido sem imagem continua usando `argumentos` e `formato_saida` (idêntico byte a byte).
+versoes_provadas_imagem = ["2.1.357"]
+formato_imagem = "claude_stream_json"
+argumentos_imagem = [
+  "-p",
+  "--input-format", "stream-json",
+  "--output-format", "stream-json",
+  "--verbose",
+  "--model", "{modelo}",
+  "--system-prompt", "{sistema}",
+  "--tools", "",
+  "--strict-mcp-config",
+  "--mcp-config", '{"mcpServers":{}}',
+  "--setting-sources=",
+  "--disable-slash-commands",
+  "--no-session-persistence",
+  "--permission-mode", "dontAsk",
+  "--max-turns", "2",
+]
 # A configuração da CLI vai para uma pasta vazia da pergunta.
 pasta_config_variavel = "CLAUDE_CONFIG_DIR"
 # A credencial de assinatura fica na pasta do perfil: a CLI lê, renova e trava ali, com a mesma

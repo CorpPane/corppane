@@ -207,6 +207,7 @@ impl MotorRevisor for MotorFalso {
                 texto,
                 tokens_entrada: 1200,
                 tokens_saida: 80,
+                imagens_entregues: 0,
             })
         })
     }

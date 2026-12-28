@@ -657,6 +657,9 @@ const LIMITE_CORPO_UPLOAD_NAVEGADOR_BYTES: usize = 68 * 1024 * 1024;
 pub const LIMITE_CORPO_FATIA_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
 /// I-2h (C5 §6): áudio de `POST /api/v1/ditado/transcrever` até 15 MiB (acima, `413`).
 pub const LIMITE_CORPO_DITADO_BYTES: usize = 15 * 1024 * 1024;
+/// `POST /api/v1/script/texto`: pedido (até 512 KiB) + até 5 imagens (8 MiB crus ≈ 10,67 MiB em
+/// base64) + envelope JSON. Só vale em TCP de loopback; as demais rotas ficam no teto padrão.
+pub const LIMITE_CORPO_SCRIPT_TEXTO_BYTES: usize = 12 * 1024 * 1024;
 
 /// I-2f: `PATCH /api/v1/uploads/{id}` (fatia de upload retomável).
 fn rota_fatia_upload(m: &Method, caminho: &str) -> bool {
@@ -674,6 +677,11 @@ fn rota_ditado(m: &Method, caminho: &str) -> bool {
             caminho,
             "/api/v1/ditado/transcrever" | "/api/v1/voz/transcrever"
         )
+}
+
+/// `POST /api/v1/script/texto`: texto com imagens opcionais em base64 (só loopback TCP).
+fn rota_script_texto(m: &Method, caminho: &str) -> bool {
+    *m == Method::POST && caminho == crate::script_texto::ROTA
 }
 
 /// Z1 (F7, C7:171): `POST .../navegadores/{id}/cookies/importar` (lista de cookies em JSON).
@@ -952,6 +960,12 @@ async fn antes(srv: &Arc<Srv>, conexao: Par, req: Request) -> Result<Request, Er
         LIMITE_CORPO_FATIA_UPLOAD_BYTES
     } else if rota_ditado(&partes.method, &caminho) {
         LIMITE_CORPO_DITADO_BYTES
+    } else if rota_script_texto(&partes.method, &caminho)
+        && conexao.1 == ViaPar::Tcp
+        && conexao.0.ip().is_loopback()
+        && ip_cliente.is_loopback()
+    {
+        LIMITE_CORPO_SCRIPT_TEXTO_BYTES
     } else if let Some(n) = limite_corpo_c7(srv, &partes.method, &caminho) {
         n
     } else if rota_com_anexos(&partes.method, &caminho) {

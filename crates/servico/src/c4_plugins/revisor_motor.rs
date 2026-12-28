@@ -68,6 +68,7 @@ enum Estado {
         no: String,
         perfil: String,
         d: DescricaoConta,
+        aceita_imagem: bool,
     },
     Nao {
         motivo: &'static str,
@@ -105,11 +106,36 @@ fn motivo_do_erro(e: &Value) -> &'static str {
             "revisor_sem_modo_seguro"
         };
     }
+    if d["motivo"] == "revisor_sem_imagem" {
+        return "revisor_sem_imagem";
+    }
     match e["codigo"].as_str() {
         // Nó antigo, sem o comando: não tem modo seguro.
         Some("contrato.comando_desconhecido") => "revisor_sem_modo_seguro",
         Some("agente.nao_instalado") => "revisor_sem_modo_seguro",
         _ => "indisponivel",
+    }
+}
+
+/// Monta o objeto `dados` enviado ao comando `revisor.perguntar`.
+/// Sem imagens, o JSON é idêntico byte a byte ao legado (nó velho segue funcionando).
+fn montar_dados_revisor(
+    perfil: &str,
+    modelo: &str,
+    texto: &str,
+    prazo_s: u64,
+    imagens: &[motor_contrato::contrato::ImagemRevisor],
+) -> Value {
+    if imagens.is_empty() {
+        json!({ "perfil": perfil, "modelo": modelo, "texto": texto, "prazo_s": prazo_s })
+    } else {
+        json!({
+            "perfil": perfil,
+            "modelo": modelo,
+            "texto": texto,
+            "prazo_s": prazo_s,
+            "imagens": imagens,
+        })
     }
 }
 
@@ -221,6 +247,9 @@ impl MotorRevisorNo {
         .await;
         match r {
             Ok(Resultado::Resposta(v)) if v["ok"] == true && v["resultado"]["pronto"] == true => {
+                // Nó antigo omite `aceita_imagem`: falha fechada para imagem, mas segue servindo
+                // pedidos só texto.
+                let aceita_imagem = v["resultado"]["aceita_imagem"].as_bool().unwrap_or(false);
                 Estado::Serve {
                     no,
                     perfil,
@@ -230,6 +259,7 @@ impl MotorRevisorNo {
                         modelo: modelo.to_owned(),
                         local: false,
                     },
+                    aceita_imagem,
                 }
             }
             Ok(Resultado::Resposta(v)) => nao(motivo_do_erro(&v["erro"]), &rotulo),
@@ -258,22 +288,33 @@ impl MotorRevisorNo {
         &self,
         p: PedidoMotorRevisor,
     ) -> Result<RespostaMotorRevisor, FalhaMotorRevisor> {
-        let Estado::Serve { no, perfil, d } = self.estado(&p.agente, &p.conta).await else {
+        let Estado::Serve {
+            no,
+            perfil,
+            d,
+            aceita_imagem,
+        } = self.estado(&p.agente, &p.conta).await
+        else {
             return Err(FalhaMotorRevisor::Indisponivel);
         };
         // O modelo que a pessoa viu e ficou no pedido (R4 M1); outro, não roda.
         if d.modelo != p.modelo {
             return Err(FalhaMotorRevisor::Indisponivel);
         }
+        let tem_imagem = !p.imagens.is_empty();
+        if tem_imagem && !aceita_imagem {
+            return Err(FalhaMotorRevisor::SemSuporteImagem);
+        }
         let Some(srv) = self.srv.upgrade() else {
             return Err(FalhaMotorRevisor::Indisponivel);
         };
         let prazo_s = (PRAZO_REVISAO_PLUGIN_S - FOLGA_PRAZO_S).clamp(1, 600) as u64;
+        let dados = montar_dados_revisor(&perfil, &p.modelo, &p.texto, prazo_s, &p.imagens);
         let r = encaminhar_no(
             &srv,
             &no,
             "revisor.perguntar",
-            json!({ "perfil": perfil, "modelo": p.modelo, "texto": p.texto, "prazo_s": prazo_s }),
+            dados,
             Duration::from_secs(prazo_s + FOLGA_PRAZO_S as u64),
         )
         .await;
@@ -281,6 +322,24 @@ impl MotorRevisorNo {
             Ok(Resultado::Resposta(v)) if v["ok"] == true => v,
             Ok(Resultado::Resposta(v)) => {
                 let motivo = motivo_do_erro(&v["erro"]);
+                let codigo = v["erro"]["codigo"].as_str().unwrap_or("");
+                // Nó antigo (`contrato.campo_invalido` no campo `imagens`) ou CLI sem suporte
+                // a imagem: tira suporte de imagem do cache sem derrubar pedidos só texto.
+                if tem_imagem
+                    && (motivo == "revisor_sem_imagem" || codigo == "contrato.campo_invalido")
+                {
+                    self.guardar(
+                        &p.agente,
+                        &p.conta,
+                        Estado::Serve {
+                            no,
+                            perfil,
+                            d,
+                            aceita_imagem: false,
+                        },
+                    );
+                    return Err(FalhaMotorRevisor::SemSuporteImagem);
+                }
                 if motivo == "indisponivel" {
                     self.esquecer(&p.agente, &p.conta);
                 } else {
@@ -304,6 +363,16 @@ impl MotorRevisorNo {
         let Some(texto) = res["texto"].as_str() else {
             return Err(FalhaMotorRevisor::Indisponivel);
         };
+        // Sem imagem: nó antigo omite `imagens_entregues` (trata como 0).
+        // Com imagem: o nó precisa confirmar todas; senão falha fechado (nunca finge que viu).
+        let imagens_entregues = res["imagens_entregues"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0);
+        if imagens_entregues != p.imagens.len() {
+            self.esquecer(&p.agente, &p.conta);
+            return Err(FalhaMotorRevisor::Indisponivel);
+        }
         let tokens_entrada = res["tokens_entrada"].as_u64().unwrap_or(0);
         let tokens_saida = res["tokens_saida"].as_u64().unwrap_or(0);
         if tokens_entrada > p.teto_tokens_entrada || tokens_saida > p.teto_tokens_saida {
@@ -313,6 +382,7 @@ impl MotorRevisorNo {
             texto: texto.to_owned(),
             tokens_entrada,
             tokens_saida,
+            imagens_entregues,
         })
     }
 
@@ -379,6 +449,16 @@ impl MotorRevisor for MotorRevisorNo {
         }
     }
 
+    fn aceita_imagem(&self, agente: &str, conta: &str) -> bool {
+        matches!(
+            self.guardado(agente, conta),
+            Some(Estado::Serve {
+                aceita_imagem: true,
+                ..
+            })
+        )
+    }
+
     fn atualizar(&self, agente: &str, conta: &str) -> FuturoAtualizarRevisor {
         let eu = self.eu.upgrade();
         let (agente, conta) = (agente.to_owned(), conta.to_owned());
@@ -430,6 +510,31 @@ mod testes {
         let e = json!({"codigo": "agente.morreu", "detalhes": {"motivo": "prazo"}});
         assert_eq!(motivo_do_erro(&e), "indisponivel");
         assert_eq!(motivo_do_erro(&Value::Null), "indisponivel");
+        let e = json!({"codigo": "agente.recurso_nao_suportado",
+            "detalhes": {"motivo": "revisor_sem_imagem", "versao": "2.1.337"}});
+        assert_eq!(motivo_do_erro(&e), "revisor_sem_imagem");
+    }
+
+    #[test]
+    fn dados_sem_imagem_identicos_byte_a_byte_ao_legado() {
+        let legado = json!({
+            "perfil": "pf-1",
+            "modelo": "claude-opus-5-5",
+            "texto": "ola",
+            "prazo_s": 285u64,
+        });
+        let sem_img = montar_dados_revisor("pf-1", "claude-opus-5-5", "ola", 285, &[]);
+        assert_eq!(sem_img.to_string(), legado.to_string());
+        assert!(sem_img.get("imagens").is_none());
+
+        let img = motor_contrato::contrato::ImagemRevisor {
+            mime: "image/png".to_owned(),
+            dados_b64: "iVBORw0KGgo=".to_owned(),
+        };
+        let com_img = montar_dados_revisor("pf-1", "claude-opus-5-5", "ola", 285, &[img]);
+        assert_eq!(com_img["imagens"].as_array().map(Vec::len), Some(1));
+        assert_eq!(com_img["imagens"][0]["mime"], "image/png");
+        assert_eq!(com_img["imagens"][0]["dados_b64"], "iVBORw0KGgo=");
     }
 
     #[test]
