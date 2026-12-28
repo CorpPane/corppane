@@ -603,16 +603,16 @@ mod testes {
         }
     }
 
-    /// Dúvida #102989: a marca do lembrete da própria conversa vale só no `antigravity`, e não
-    /// liga rotina nele. Os outros provedores sem rotinas seguem sem ela; no `claude` o lembrete
-    /// continua saindo como rotina comum (sem o campo), então ele também não a tem.
+    /// Dúvida #102989 + liberação 28/12/2026: a marca do lembrete da própria conversa vale só no
+    /// `antigravity`, que agora também tem `rotinas_suportadas = true`. Os outros provedores sem
+    /// rotinas (`codex`, `gemini`, `grok`, `deepseek`) seguem sem rotinas e sem a marca.
     #[test]
-    fn catalogo_libera_lembrete_proprio_so_no_antigravity_e_sem_ligar_rotina() {
+    fn catalogo_libera_lembrete_proprio_so_no_antigravity_e_mantem_outros_sem_rotina() {
         let cat = CatalogoAgentes::global();
         assert!(cat.lembrete_proprio_suportado("antigravity"));
         assert!(
-            !cat.rotinas_suportadas("antigravity"),
-            "C12-04.3: rotina agendada segue fora do antigravity"
+            cat.rotinas_suportadas("antigravity"),
+            "antigravity liberado para rotinas em 28/12/2026"
         );
         for prov in cat.todos_provedores().iter().copied() {
             if prov != "antigravity" {
@@ -625,6 +625,12 @@ mod testes {
         for prov in ["claude", "opencode", "codex", "gemini", "grok", "deepseek"] {
             assert!(cat.entrada(prov).is_some(), "{prov} na tabela");
             assert!(!cat.lembrete_proprio_suportado(prov), "{prov}");
+        }
+        for prov in ["codex", "gemini", "grok", "deepseek"] {
+            assert!(
+                !cat.rotinas_suportadas(prov),
+                "C12-04.3: rotina agendada segue fora de {prov}"
+            );
         }
         assert!(cat.rotinas_suportadas("claude"), "claude segue com rotinas");
         assert!(

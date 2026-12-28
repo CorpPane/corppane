@@ -61,7 +61,7 @@ async fn subir_a6(ligado: bool) -> Ambiente {
     let t = servico::i2_comum::agora_ms();
     sqlx::query(
         "INSERT OR REPLACE INTO pessoas (email, nome, usuario, criado_em, visto_em) \
-         VALUES ('adm@exemplo.invalid', 'Adm', 'adm', ?1, ?1)",
+         VALUES ('adm@exemplo.com', 'Adm', 'adm', ?1, ?1)",
     )
     .bind(t)
     .execute(amb.nucleo.pool_nucleo())
@@ -69,7 +69,7 @@ async fn subir_a6(ligado: bool) -> Ambiente {
     .expect("inserir pessoa adm");
     amb.nucleo
         .areas_srv
-        .registrar_identidade("adm", "adm@exemplo.invalid", Some("adm"), t)
+        .registrar_identidade("adm", "adm@exemplo.com", Some("adm"), t)
         .await
         .expect("registrar identidade adm");
     amb
@@ -77,7 +77,7 @@ async fn subir_a6(ligado: bool) -> Ambiente {
 
 fn pessoa_adm() -> PessoaAgenda {
     PessoaAgenda {
-        email: "adm@exemplo.invalid".to_owned(),
+        email: "adm@exemplo.com".to_owned(),
         nome: "Adm".to_owned(),
         via: "tela".to_owned(),
         usuario: "adm".to_owned(),
@@ -362,7 +362,7 @@ async fn webhook_rotina_migrada_com_cadastro_antigo_desligado_dispara_no_motor_n
 
     // Item despachado ao agente na Caixa contém os dados do webhook, a saída do gate e autoridade = 'app'.
     let row_item = sqlx::query(
-        "SELECT texto, origem, autoridade FROM itens WHERE email = 'adm@exemplo.invalid' ORDER BY id DESC LIMIT 1",
+        "SELECT texto, origem, autoridade FROM itens WHERE email = 'adm@exemplo.com' ORDER BY id DESC LIMIT 1",
     )
     .fetch_one(pool)
     .await

@@ -1081,9 +1081,9 @@ async fn comando_fila_soltar_em_troca_mesmo_agente_devolve_erro_real_do_no() {
 
     let pool = amb.nucleo.pool_nucleo();
     let agora = util::agora_unix();
-    amb.inserir_conta("ct_ma_a", "claude", "cl-a", "p-ma-a")
+    amb.inserir_conta("ct_ma_01", "claude", "cl-a", "p-ma-a")
         .await;
-    amb.inserir_conta("ct_ma_b", "claude", "cl-b", "p-ma-b")
+    amb.inserir_conta("ct_ma_02", "claude", "cl-b", "p-ma-b")
         .await;
     sqlx::query(
         "INSERT INTO agentes_fila_config \
@@ -1096,7 +1096,7 @@ async fn comando_fila_soltar_em_troca_mesmo_agente_devolve_erro_real_do_no() {
     .execute(pool)
     .await
     .unwrap();
-    for (pos, cid) in [(1i64, "ct_ma_a"), (2, "ct_ma_b")] {
+    for (pos, cid) in [(1i64, "ct_ma_01"), (2, "ct_ma_02")] {
         sqlx::query(
             "INSERT INTO agentes_fila_itens (pessoa, conta_id, posicao, entra) VALUES (?1, ?2, ?3, 1)",
         )
@@ -1109,7 +1109,7 @@ async fn comando_fila_soltar_em_troca_mesmo_agente_devolve_erro_real_do_no() {
     }
     sqlx::query(
         "UPDATE agentes_contas_perfis SET estado_local = 'sem_login', motivo_local = 'sem_login' \
-          WHERE conta_id = 'ct_ma_a' AND no_id = ?1",
+          WHERE conta_id = 'ct_ma_01' AND no_id = ?1",
     )
     .bind(NO_ANA)
     .execute(pool)
@@ -1117,7 +1117,7 @@ async fn comando_fila_soltar_em_troca_mesmo_agente_devolve_erro_real_do_no() {
     .unwrap();
     sqlx::query(
         "UPDATE agentes_contas SET estado_tecnico = 'login_vencido', estado_conta = 'login_vencido' \
-          WHERE conta_id = 'ct_ma_a'",
+          WHERE conta_id = 'ct_ma_01'",
     )
     .execute(pool)
     .await
@@ -1126,7 +1126,7 @@ async fn comando_fila_soltar_em_troca_mesmo_agente_devolve_erro_real_do_no() {
     let _conv = amb
         .semear_sessao_e_conversa(
             "s-mesmo-ag",
-            "ct_ma_a",
+            "ct_ma_01",
             true,
             Some("pessoa"),
             json!([{ "item": "i-m1", "posicao": 1, "origem": "pessoa", "texto": "Oi" }]),

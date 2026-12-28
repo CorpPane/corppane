@@ -21,7 +21,7 @@ use sqlx::Row;
 async fn rotina_sem_modelo_com_fila_parada_abre_conversa_nova_mesmo_com_roteador_vivo() {
     let amb = subir().await;
     let pool = amb.nucleo.pool_nucleo();
-    let email = "adm@exemplo.invalid";
+    let email = "adm@exemplo.com";
     let t0 = servico::i2_comum::agora_ms();
 
     // Liga a flag do roteador vivo exatamente como em produção.

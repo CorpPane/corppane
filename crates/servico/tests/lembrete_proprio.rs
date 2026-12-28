@@ -753,14 +753,33 @@ async fn no_antigravity_o_lembrete_do_agente_chega_e_a_rotina_segue_recusada() {
     let (estado, vezes, ..) = agendado(&p, id).await;
     assert_eq!((estado.as_str(), vezes), ("mandado", 1));
 
-    // Série do agente: é rotina. Recusada como antes, e só esta ocorrência é pulada.
+    // Série do agente no Antigravity (liberado para rotinas em 28/12/2026): entra como rotina,
+    // sem o campo `lembrete_proprio`. Já em provedor sem `rotinas_suportadas` (`codex`), segue
+    // recusada e só esta ocorrência é pulada.
     agora += MIN;
     por_sessao(&p, conv, &sessao, "antigravity", "livre", None).await;
     let antes = no.enviados().len();
     let quando = agora - 10_000;
     let id = agendar(&p, conv, "agente", Tipo::Serie, TEXTO, quando).await;
     let rel = passo(&p, &env, agora).await;
-    recusado_sem_chegar_ao_no(&no, antes, &rel, id, "pulado", "série do agente");
+    let d = um_envio_novo(&no, antes, &rel, "série do agente no antigravity");
+    assert_eq!(d["origem"], "rotina", "{d}");
+    assert_eq!(chaves(&d), conjunto(&["sessao", "texto", "origem"]), "{d}");
+    let ped = env.pedido(id);
+    assert!(ped.de_agente && !ped.ocorrencia_unica, "{ped:?}");
+    sqlx::query("UPDATE agendados SET estado = 'cancelado', cancelado_por = 'teste' WHERE id = ?1")
+        .bind(id)
+        .execute(p.pool())
+        .await
+        .unwrap();
+
+    agora += MIN;
+    por_sessao(&p, conv, &sessao, "codex", "livre", None).await;
+    let antes = no.enviados().len();
+    let quando = agora - 10_000;
+    let id = agendar(&p, conv, "agente", Tipo::Serie, TEXTO, quando).await;
+    let rel = passo(&p, &env, agora).await;
+    recusado_sem_chegar_ao_no(&no, antes, &rel, id, "pulado", "série do agente no codex");
     let ped = env.pedido(id);
     assert!(ped.de_agente && !ped.ocorrencia_unica, "{ped:?}");
     let (estado, vezes, cancelado_por, q, _) = agendado(&p, id).await;
@@ -775,9 +794,10 @@ async fn no_antigravity_o_lembrete_do_agente_chega_e_a_rotina_segue_recusada() {
         .await
         .unwrap();
 
-    // Rotina por evento contínua do agente: também é rotina. Recusada, volta a esperar.
+    // Rotina por evento contínua do agente: em `codex` (sem `rotinas_suportadas`) segue recusada
+    // e volta a esperar.
     agora += MIN;
-    por_sessao(&p, conv, &sessao, "antigravity", "livre", None).await;
+    por_sessao(&p, conv, &sessao, "codex", "livre", None).await;
     let antes = no.enviados().len();
     let id = agendar(
         &p,
@@ -789,7 +809,14 @@ async fn no_antigravity_o_lembrete_do_agente_chega_e_a_rotina_segue_recusada() {
     )
     .await;
     let rel = passo(&p, &env, agora).await;
-    recusado_sem_chegar_ao_no(&no, antes, &rel, id, "pulado", "evento contínuo do agente");
+    recusado_sem_chegar_ao_no(
+        &no,
+        antes,
+        &rel,
+        id,
+        "pulado",
+        "evento contínuo do agente no codex",
+    );
     let ped = env.pedido(id);
     assert!(ped.de_agente && !ped.ocorrencia_unica, "{ped:?}");
     let (estado, vezes, cancelado_por, _, evento_dados) = agendado(&p, id).await;
@@ -939,18 +966,19 @@ async fn enviar_http(p: &Pilha, rota: &str, tok: &str, sessao: &str, corpo: Valu
 }
 
 /// Pela rota de mensagens ninguém veste rotina de lembrete. O campo `lembrete_proprio` do
-/// pedido não é copiado para o comando, de credencial nenhuma; no Antigravity, a credencial
-/// de serviço que manda `origem: rotina` leva o `422` de sempre, com o campo ou sem ele; e
-/// não existe origem `lembrete`.
+/// pedido não é copiado para o comando, de credencial nenhuma; em agente sem `rotinas_suportadas`
+/// (`codex`), a credencial de serviço que manda `origem: rotina` leva `422`, com o campo ou sem
+/// ele; no Antigravity (que suporta rotinas), o campo do pedido também não é copiado; e não
+/// existe origem `lembrete`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pela_rota_http_o_campo_nao_vale_e_a_rotina_segue_recusada() {
     let p = subir().await;
     let no = ligar_no(&p).await;
     let t0 = servico::nucleo::agora_ms();
     let (conv, sessao) = conversa_pela_caixa(&p, "Conversa da rota", t0).await;
-    por_sessao(&p, conv, &sessao, "antigravity", "livre", None).await;
+    por_sessao(&p, conv, &sessao, "codex", "livre", None).await;
 
-    // Serviço, rotina, Antigravity: 422, com o campo em qualquer forma ou sem ele.
+    // Serviço, rotina, provedor sem `rotinas_suportadas` (`codex`): 422, com o campo ou sem ele.
     for rota in ["v1", "api"] {
         for campo in [None, Some(json!(true)), Some(json!("true")), Some(json!(1))] {
             let antes = no.enviados().len();
@@ -975,6 +1003,31 @@ async fn pela_rota_http_o_campo_nao_vale_e_a_rotina_segue_recusada() {
             );
             assert_eq!(no.enviados().len(), antes, "{caso}: chegou ao nó");
         }
+    }
+
+    // No Antigravity (com `rotinas_suportadas = true`), rotina entra e o campo `lembrete_proprio`
+    // do pedido HTTP nunca é copiado para o nó.
+    por_sessao(&p, conv, &sessao, "antigravity", "livre", None).await;
+    for rota in ["v1", "api"] {
+        let antes = no.enviados().len();
+        let r = enviar_http(
+            &p,
+            rota,
+            TOK_ROBO,
+            &sessao,
+            json!({"texto": "rotina no Antigravity", "origem": "rotina", CAMPO: true}),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{rota}: {}", r.json());
+        let enviados = no.enviados();
+        assert_eq!(enviados.len(), antes + 1, "{rota}");
+        assert_eq!(enviados[antes]["origem"], "rotina", "{rota}");
+        assert_eq!(
+            chaves(&enviados[antes]),
+            conjunto(&["sessao", "texto", "origem"]),
+            "{rota}: o campo do pedido HTTP não é copiado para o comando: {}",
+            enviados[antes]
+        );
     }
 
     // Não existe origem `lembrete`: a lista de origens é a de antes.
@@ -1100,10 +1153,11 @@ async fn no_antigravity_o_lembrete_chega_a_sessao_dormindo_e_em_erro() {
     assert_eq!(agendado(&p, id).await.0, "mandado");
     assert_eq!(copia(&p, &sessao)["estado"], "livre");
 
-    // E a série do agente segue recusada com a sessão dormindo.
+    // E a série do agente em provedor sem `rotinas_suportadas` (`codex`) segue recusada
+    // com a sessão dormindo.
     agora += MIN;
     no.fila(Fila::Anda);
-    por_sessao(&p, conv, &sessao, "antigravity", "dormindo", None).await;
+    por_sessao(&p, conv, &sessao, "codex", "dormindo", None).await;
     let antes = no.enviados().len();
     let id = agendar(&p, conv, "agente", Tipo::Serie, TEXTO, agora - 10_000).await;
     let rel = passo(&p, &env, agora).await;
