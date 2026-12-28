@@ -467,7 +467,7 @@ fn executar() -> ExitCode {
         .enable_all()
         .build()
         .expect("runtime");
-    rt.block_on(async move {
+    let codigo = rt.block_on(async move {
         let arm = match Armazenamento::abrir(&p, mascara.clone(), cfg.clone()) {
             Ok(a) => a,
             Err(e) => return falhar(e),
@@ -476,37 +476,44 @@ fn executar() -> ExitCode {
         let iso = Box::new(SemIsolamento::conferir());
         let m = Motor::novo(p, arm, mascara, cfg, tabela, segredos, chave_resumo, iso);
         sessao::restaurar(&m).await;
-        tokio::spawn(conexao::manter(m.clone()));
-        tokio::spawn(m.clone().vigiar_disco());
-        tokio::spawn(m.clone().fechar_lotes());
+        let t_con = tokio::spawn(conexao::manter(m.clone()));
+        let t_dis = tokio::spawn(m.clone().vigiar_disco());
+        let t_lot = tokio::spawn(m.clone().fechar_lotes());
         {
             use motor::sistema::diversos::{Atual, Diversos};
             Atual::esperar_termino().await;
         }
+        let t0_saida = std::time::Instant::now();
         // Antes de qualquer tarefa acabar: conexão que cai agora não é agente morto.
         m.sair();
-        // Ao sair, o lote aberto fica durável.
-        if let Err(e) = m.arm.fechar_lote() {
+        t_con.abort();
+        t_dis.abort();
+        t_lot.abort();
+        // Fecha o último lote (sem podar), lê as sessões e solta o `Database` do redb
+        // antes de limpar processos e pastas: mesmo que a saída seja cortada depois,
+        // o arquivo já está fechado limpo em disco.
+        let saida = m.arm.encerrar();
+        if let Some(e) = &saida.erro_lote {
             eprintln!("motor: falha ao fechar o último lote: {e}");
         }
-        // Ao sair, encerra só as sessões diretas (M-53) e limpa as pastas
-        // efêmeras delas (M-47). Sessões sob anfitrião persistente seguem vivas,
-        // com as pastas da sessão, e são adotadas na volta do motor (ADR-001);
-        // um anfitrião vivo que este motor não adotou também fica como está.
-        for s in m.arm.sessoes().unwrap_or_default() {
-            let Some(id) = s["sessao"].as_str() else {
-                continue;
-            };
-            if s["host_ns"].as_str().is_some_and(|h| !h.is_empty())
-                || motor::anfitriao::tem_anfitriao_vivo(&m.pastas, id)
-            {
-                continue;
-            }
-            if let Some(pid) = s["pid"].as_i64() {
-                motor::processo::matar_arvore(pid as i32);
-            }
-            motor::processo::limpar_pastas_da_sessao(&m.pastas.pastas_da_sessao(id));
+        if let Some(e) = &saida.erro_fechar {
+            eprintln!("motor: falha ao fechar o armazenamento: {e}");
         }
+        let t_limp = std::time::Instant::now();
+        let tratadas = Motor::encerrar_sessoes_diretas(&m.pastas, &saida.sessoes);
+        let limpar_ms = t_limp.elapsed().as_millis();
+        eprintln!(
+            "motor: saída limpa em {}ms (lote={}ms, sessoes={}ms, fechar_db={}ms, limpar={}ms; sessoes={}, tratadas={})",
+            t0_saida.elapsed().as_millis(),
+            saida.lote_ms,
+            saida.sessoes_ms,
+            saida.fechar_db_ms,
+            limpar_ms,
+            saida.sessoes.len(),
+            tratadas
+        );
         ExitCode::SUCCESS
-    })
+    });
+    rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    codigo
 }

@@ -269,6 +269,9 @@ fn tratar_recusa(msg: &Value, a: &Aperto, desafio: &[u8; 32], chave_srv: &[u8; 3
 pub async fn manter(m: Arc<Motor>) {
     let mut espera = m.cfg.reconexao_inicial;
     loop {
+        if m.saindo() {
+            return;
+        }
         if m.desparelhado.load(Ordering::SeqCst) {
             eprintln!("motor: nó desparelhado; não reconecta. Pareie de novo com `motor parear`.");
             return;
@@ -280,6 +283,9 @@ pub async fn manter(m: Arc<Motor>) {
         let inicio = Instant::now();
         let r = uma_conexao(&m, &par).await;
         m.ligar_saida(None);
+        if m.saindo() {
+            return;
+        }
         match r {
             Err(Falha::Desparelhar(c)) => {
                 eprintln!("motor: o servidor recusou a identidade do nó ({c}): nó desparelhado.");
