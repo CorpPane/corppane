@@ -1282,8 +1282,14 @@ async fn tc6_12_e_26_esperas_limite_reinicio_antecipacao_cancelamento_e_rotinas(
             "no-ana",
             "ana@exemplo.com",
             &["adm@exemplo.com"],
-            move |nome, _dados| match nome {
-                "sessao.abrir" => json!({"sessao": "s-c2-esp"}),
+            move |nome, dados| match nome {
+                "sessao.abrir" => {
+                    if dados["agente"] == "codex" {
+                        json!({"sessao": "s-c2-codex"})
+                    } else {
+                        json!({"sessao": "s-c2-esp"})
+                    }
+                }
                 "fila.soltar" => json!({"ok": true}),
                 "sessao.enviar" => {
                     if falhar_c.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1308,6 +1314,17 @@ async fn tc6_12_e_26_esperas_limite_reinicio_antecipacao_cancelamento_e_rotinas(
         "p-esp-1",
     )
     .await;
+    amb.inserir_conta_pronta(
+        "ct_ana_codex_rot",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "codex",
+        "Codex Rotina Recusada",
+        "dono",
+        "no-ana",
+        "p-codex-rot",
+    )
+    .await;
 
     let pool = amb.srv.banco.pool_nucleo();
     let agora = util::agora_unix();
@@ -1323,7 +1340,7 @@ async fn tc6_12_e_26_esperas_limite_reinicio_antecipacao_cancelamento_e_rotinas(
     .await
     .unwrap();
 
-    // 1. TC12-20: `antigravity` tem `rotinas_suportadas = false` ->
+    // 1. TC12-20: provedor com `rotinas_suportadas = false` (`codex`) ->
     //    (a) `sessao.abrir` com `primeiro_pedido.origem = "rotina"` -> 422 `agente.recurso_nao_suportado` (`detalhes.recurso = "rotinas"`).
     let r_rot1 = req(
         amb.porta,
@@ -1332,7 +1349,7 @@ async fn tc6_12_e_26_esperas_limite_reinicio_antecipacao_cancelamento_e_rotinas(
         TOK_SVC_ANA,
         Some(&json!({
             "no": "no-ana",
-            "agente": "antigravity",
+            "agente": "codex",
             "pasta": amb.pasta_trabalho,
             "modo": { "classe": "automatico" },
             "primeiro_pedido": { "texto": "rodar rotina", "origem": "rotina" }
@@ -1343,7 +1360,36 @@ async fn tc6_12_e_26_esperas_limite_reinicio_antecipacao_cancelamento_e_rotinas(
     assert_eq!(r_rot1.codigo(), "agente.recurso_nao_suportado");
     assert_eq!(r_rot1.json()["erro"]["detalhes"]["recurso"], "rotinas");
 
-    //    (b) `sessao.abrir` sem `primeiro_pedido` passa e depois `sessao.enviar { origem: "rotina" }` -> 422 `agente.recurso_nao_suportado`.
+    //    (b) `sessao.abrir` sem `primeiro_pedido` no `codex` passa e depois `sessao.enviar { origem: "rotina" }` -> 422 `agente.recurso_nao_suportado`.
+    let r_ab_cx = req(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes",
+        TOK_ANA,
+        Some(&json!({
+            "no": "no-ana",
+            "agente": "codex",
+            "conta_id": "ct_ana_codex_rot",
+            "pasta": amb.pasta_trabalho,
+            "modo": { "classe": "automatico" }
+        })),
+    )
+    .await;
+    assert_eq!(r_ab_cx.status, 200, "{}", r_ab_cx.texto());
+
+    let r_rot2 = req(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-c2-codex/mensagens",
+        TOK_SVC_ANA,
+        Some(&json!({ "texto": "rotina tardia", "origem": "rotina" })),
+    )
+    .await;
+    assert_eq!(r_rot2.status, 422, "{}", r_rot2.texto());
+    assert_eq!(r_rot2.codigo(), "agente.recurso_nao_suportado");
+    assert_eq!(r_rot2.json()["erro"]["detalhes"]["recurso"], "rotinas");
+
+    //    (c) `antigravity` agora tem `rotinas_suportadas = true` (liberado 28/12/2026) -> aceita rotina.
     let r_ab = req(
         amb.porta,
         "POST",
@@ -1361,17 +1407,15 @@ async fn tc6_12_e_26_esperas_limite_reinicio_antecipacao_cancelamento_e_rotinas(
     .await;
     assert_eq!(r_ab.status, 200, "{}", r_ab.texto());
 
-    let r_rot2 = req(
+    let r_rot_agy = req(
         amb.porta,
         "POST",
         "/api/v1/sessoes/s-c2-esp/mensagens",
         TOK_SVC_ANA,
-        Some(&json!({ "texto": "rotina tardia", "origem": "rotina" })),
+        Some(&json!({ "texto": "rotina no antigravity", "origem": "rotina" })),
     )
     .await;
-    assert_eq!(r_rot2.status, 422, "{}", r_rot2.texto());
-    assert_eq!(r_rot2.codigo(), "agente.recurso_nao_suportado");
-    assert_eq!(r_rot2.json()["erro"]["detalhes"]["recurso"], "rotinas");
+    assert_eq!(r_rot_agy.status, 200, "{}", r_rot_agy.texto());
 
     // 2. TC6-12 + TC6-26: evento `limitado_modelo` cria espera com `motivo_limite = 'limitado_modelo'`,
     //    `modelo = 'gemini-2.5-pro'` e `retomar_em = volta_em + 120`.
@@ -5852,13 +5896,10 @@ async fn cotas_ativas_preenche_medido_em_e_libera_limitado_janela_desconhecida()
     assert!(ms.is_some_and(|t| t > t_err), "medido_semanal_em={ms:?} <= {t_err}");
 }
 
-/// Rotina no limite do Claude não troca para o Antigravity (`rotinas_suportadas = false`):
-/// conversas #104234/#104535/#104539/#104575 (21-22/12) nasceram no Antigravity pela troca
-/// cross-motor, com `primeiro_pedido.origem = "colega"`, e a trava de 422 nunca via a rotina.
-/// Com a conversa servindo uma rotina, a troca pula o agente sem rotina, grava a espera mesmo
-/// com `esperar_no_limite = 0` e avisa no sino.
+/// Rotina no limite do Claude não troca para agente com `rotinas_suportadas = false` (ex.: `codex`):
+/// a troca pula o agente sem rotina, grava a espera mesmo com `esperar_no_limite = 0` e avisa no sino.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rotina_no_limite_do_claude_espera_e_nao_troca_para_antigravity() {
+async fn rotina_no_limite_do_claude_espera_e_nao_troca_para_agente_sem_rotina() {
     let amb = Ambiente::novo().await;
     let comandos_no = amb
         .registrar_no(
@@ -5867,8 +5908,8 @@ async fn rotina_no_limite_do_claude_espera_e_nao_troca_para_antigravity() {
             &["adm@exemplo.com"],
             move |nome, dados| match nome {
                 "sessao.abrir" => {
-                    if dados["agente"] == "antigravity" {
-                        json!({ "sessao": "s-rot-ag-1", "agente": "antigravity" })
+                    if dados["agente"] == "codex" {
+                        json!({ "sessao": "s-rot-cx-1", "agente": "codex" })
                     } else {
                         json!({ "sessao": "s-rot-cl-1", "agente": "claude" })
                     }
@@ -5894,14 +5935,14 @@ async fn rotina_no_limite_do_claude_espera_e_nao_troca_para_antigravity() {
     )
     .await;
     amb.inserir_conta_pronta(
-        "ct_rot_agy",
+        "ct_rot_cx",
         "pessoal",
         Some("ana@exemplo.com"),
-        "antigravity",
-        "AGY Rotina",
+        "codex",
+        "Codex Rotina",
         "dono",
         "no-rot",
-        "p-rot-agy",
+        "p-rot-cx",
     )
     .await;
 
@@ -5920,15 +5961,15 @@ async fn rotina_no_limite_do_claude_espera_e_nao_troca_para_antigravity() {
     sqlx::query(
         "INSERT INTO agentes_fila_itens (pessoa, conta_id, posicao, entra) VALUES \
          ('ana@exemplo.com', 'ct_rot_cl', 1, 0), \
-         ('ana@exemplo.com', 'ct_rot_agy', 2, 0)",
+         ('ana@exemplo.com', 'ct_rot_cx', 2, 0)",
     )
     .execute(pool)
     .await
     .unwrap();
 
-    // Só o antigravity livre na reserva (o caso real: Claude no limite).
+    // Só o codex (`rotinas_suportadas = false`) livre na reserva.
     let reserva_json = json!([
-        { "agente": "antigravity", "modelo": "gemini-4-neon", "esforco": "high" }
+        { "agente": "codex", "modelo": "gpt-6.3-astra", "esforco": "high" }
     ]);
     let r_ab = req(
         amb.porta,
@@ -6009,7 +6050,7 @@ async fn rotina_no_limite_do_claude_espera_e_nao_troca_para_antigravity() {
         if espera.is_some() && avisou.is_some() {
             let detalhe = avisou.unwrap_or_default();
             assert!(
-                detalhe.contains("antigravity") && detalhe.contains("não roda rotina"),
+                detalhe.contains("codex") && detalhe.contains("não roda rotina"),
                 "aviso sem a causa: {detalhe}"
             );
             esperou = true;
@@ -6026,8 +6067,8 @@ async fn rotina_no_limite_do_claude_espera_e_nao_troca_para_antigravity() {
     let log = comandos_no.lock().unwrap().clone();
     assert!(
         !log.iter()
-            .any(|c| c["nome"] == "sessao.abrir" && c["dados"]["agente"] == "antigravity"),
-        "rotina não pode abrir sessão no antigravity: {log:?}"
+            .any(|c| c["nome"] == "sessao.abrir" && c["dados"]["agente"] == "codex"),
+        "rotina não pode abrir sessão no codex: {log:?}"
     );
     assert!(
         !log.iter()
@@ -6042,6 +6083,166 @@ async fn rotina_no_limite_do_claude_espera_e_nao_troca_para_antigravity() {
             .unwrap();
     assert_eq!(agente, "claude");
     assert_eq!(sessao.as_deref(), Some("s-rot-cl-1"));
+}
+
+/// Com `antigravity` habilitado para rotinas (`rotinas_suportadas = true`, 28/12/2026),
+/// rotina no limite do Claude migra automaticamente para o Antigravity preservando `origem = "rotina"`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotina_no_limite_do_claude_troca_para_antigravity() {
+    let amb = Ambiente::novo().await;
+    let comandos_no = amb
+        .registrar_no(
+            "no-rot-agy",
+            "ana@exemplo.com",
+            &["adm@exemplo.com"],
+            move |nome, dados| match nome {
+                "sessao.abrir" => {
+                    if dados["agente"] == "antigravity" {
+                        json!({ "sessao": "s-rot-ag-ok", "agente": "antigravity" })
+                    } else {
+                        json!({ "sessao": "s-rot-cl-ok", "agente": "claude" })
+                    }
+                }
+                "sessao.definir" => json!({ "ok": true, "modelo": dados["modelo"] }),
+                "sessao.fechar" => json!({ "ok": true }),
+                "fila.soltar" => json!({ "ok": true, "resultado": { "liberados": 0 } }),
+                "sessao.enviar" => json!({ "ok": true, "situacao": "enviado" }),
+                _ => json!({ "ok": true }),
+            },
+        )
+        .await;
+
+    amb.inserir_conta_pronta(
+        "ct_rot_cl_ok",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "claude",
+        "Claude Rotina OK",
+        "dono",
+        "no-rot-agy",
+        "p-rot-cl-ok",
+    )
+    .await;
+    amb.inserir_conta_pronta(
+        "ct_rot_agy_ok",
+        "pessoal",
+        Some("ana@exemplo.com"),
+        "antigravity",
+        "AGY Rotina OK",
+        "dono",
+        "no-rot-agy",
+        "p-rot-agy-ok",
+    )
+    .await;
+
+    let pool = amb.srv.banco.pool_nucleo();
+    let agora = util::agora_unix();
+    sqlx::query(
+        "INSERT INTO agentes_fila_config \
+         (pessoa, troca_automatica, retornar_a_primaria, esperar_no_limite, aviso_troca_versao, aviso_troca_aceito_em, etag, atualizado_em) \
+         VALUES ('ana@exemplo.com', 1, 0, 0, 'troca-1', ?1, 'etag-rot-ok', ?1)",
+    )
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO agentes_fila_itens (pessoa, conta_id, posicao, entra) VALUES \
+         ('ana@exemplo.com', 'ct_rot_cl_ok', 1, 0), \
+         ('ana@exemplo.com', 'ct_rot_agy_ok', 2, 0)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let reserva_json = json!([
+        { "agente": "antigravity", "modelo": "gemini-4-neon", "esforco": "high" }
+    ]);
+    let r_ab = req(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes",
+        TOK_ANA,
+        Some(&json!({
+            "no": "no-rot-agy",
+            "agente": "claude",
+            "conta_id": "ct_rot_cl_ok",
+            "pasta": amb.pasta_trabalho,
+            "modo": { "classe": "sem_permissao" },
+            "modelo": "opus",
+            "reserva": reserva_json
+        })),
+    )
+    .await;
+    assert_eq!(r_ab.status, 200, "{}", r_ab.texto());
+
+    let agora_ms = agora.saturating_mul(1000);
+    let conv_id: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, estado, \
+         orquestrada, cwd, situacao, situacao_em, situacao_de, modelo_atual, ultima_atividade, \
+         criado_em, atualizado_em) \
+         VALUES ('ana@exemplo.com', 'claude', 's-rot-cl-ok', 'Ronda de segurança AGY', \
+         'so-infra/dev-infra', 'trabalho', 'ativa', 1, ?1, 'trabalhando', ?2, 'app', 'opus', ?2, ?2, ?2) RETURNING id",
+    )
+    .bind(&amb.pasta_trabalho)
+    .bind(agora_ms)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO itens (email, texto, area_trabalho, estado, conversa_id, origem, autoridade, \
+         criado_em, decidido_em, entregue_em) \
+         VALUES ('ana@exemplo.com', 'Rodar a ronda', 'trabalho', 'entregue', ?1, 'rotina', 'app', ?2, ?2, ?2)",
+    )
+    .bind(conv_id)
+    .bind(agora_ms)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    comandos_no.lock().unwrap().clear();
+    amb.emitir_evento(
+        "no-rot-agy",
+        json!({
+            "nome": "limite",
+            "sessao": "s-rot-cl-ok",
+            "dados": {
+                "perfil": "p-rot-cl-ok",
+                "tipo": "limitado_semanal",
+                "grupo_cota": "padrao",
+                "volta_em": agora + 86_400,
+                "fonte": "erro_turno"
+            }
+        }),
+    )
+    .await;
+
+    let mut migrou = false;
+    for _ in 0..120 {
+        let (ag, sess): (String, Option<String>) =
+            sqlx::query_as("SELECT agente, sessao FROM conversas WHERE id = ?1")
+                .bind(conv_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        if ag == "antigravity" && sess.as_deref() == Some("s-rot-ag-ok") {
+            migrou = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        migrou,
+        "rotina no limite do Claude devia migrar pro Antigravity: {:?}",
+        *comandos_no.lock().unwrap()
+    );
+
+    let log = comandos_no.lock().unwrap().clone();
+    let ab_agy = log
+        .iter()
+        .find(|c| c["nome"] == "sessao.abrir" && c["dados"]["agente"] == "antigravity")
+        .expect("deve abrir continuação no antigravity");
+    assert_eq!(ab_agy["dados"]["primeiro_pedido"]["origem"], "rotina");
 }
 
 // =========================================================================

@@ -4128,23 +4128,73 @@ async fn despachar_lote_release(
     let mut esforco = ordem.esforco.trim().to_owned();
     if agente.is_empty()
         && let Some(fid) = ordem.funcionario_id
-        && let Ok(Some(row)) =
-            sqlx::query("SELECT harness, modelo, esforco FROM funcionarios WHERE id = ?1 LIMIT 1")
-                .bind(fid)
+        && let Ok(Some(row)) = sqlx::query(
+            "SELECT papel, especialidade, modo_modelo, harness, modelo, esforco, conta, \
+                    fallback_harness, fallback_modelo \
+               FROM funcionarios WHERE id = ?1 LIMIT 1",
+        )
+        .bind(fid)
+        .fetch_optional(pool)
+        .await
+    {
+        use nucleo_equipe::benchmarks::{
+            EntradaRanking, FuncionarioModeloRef, OpcoesResolverModelo, PerfilBenchmark,
+            agentes_com_conta, harness_sem_conta, limitados_das_contas, resolver_modelo,
+        };
+        let func_ref = FuncionarioModeloRef {
+            papel: row.try_get("papel").unwrap_or_default(),
+            especialidade: row.try_get("especialidade").unwrap_or_default(),
+            modo_modelo: row.try_get("modo_modelo").unwrap_or_default(),
+            harness: row.try_get("harness").unwrap_or_default(),
+            modelo: row.try_get("modelo").unwrap_or_default(),
+            esforco: row.try_get("esforco").unwrap_or_default(),
+            conta: row.try_get("conta").unwrap_or_default(),
+            fallback_harness: row.try_get("fallback_harness").unwrap_or_default(),
+            fallback_modelo: row.try_get("fallback_modelo").unwrap_or_default(),
+        };
+        let mut rankings: HashMap<String, Vec<EntradaRanking>> = HashMap::new();
+        if let Ok(b_rows) = sqlx::query("SELECT especialidade, ranking FROM benchmarks")
+            .fetch_all(pool)
+            .await
+        {
+            for br in b_rows {
+                let esp: String = br.try_get("especialidade").unwrap_or_default();
+                let rk_str: String = br.try_get("ranking").unwrap_or_default();
+                let rk: Vec<EntradaRanking> = serde_json::from_str(&rk_str).unwrap_or_default();
+                rankings.insert(esp, rk);
+            }
+        }
+        let perfil_val: Option<String> =
+            sqlx::query_scalar("SELECT valor FROM empresa_config WHERE chave = 'perfil_benchmark'")
                 .fetch_optional(pool)
                 .await
-    {
-        let h: String = row.try_get("harness").unwrap_or_default();
-        let m: String = row.try_get("modelo").unwrap_or_default();
-        let e: String = row.try_get("esforco").unwrap_or_default();
-        if !h.trim().is_empty() {
-            agente = h.trim().to_owned();
+                .ok()
+                .flatten();
+        let perfil = if perfil_val.as_deref() == Some("custo_beneficio") {
+            PerfilBenchmark::CustoBeneficio
+        } else {
+            PerfilBenchmark::Desempenho
+        };
+        let com_conta = agentes_com_conta(pool).await;
+        let mut limitados = harness_sem_conta(&com_conta, &func_ref, &rankings);
+        limitados.extend(limitados_das_contas(pool, &pessoa.email, agora).await);
+        let res = resolver_modelo(
+            &func_ref,
+            &rankings,
+            &OpcoesResolverModelo {
+                perfil,
+                limitados: Some(&limitados),
+                ..Default::default()
+            },
+        );
+        if !res.harness.trim().is_empty() {
+            agente = res.harness.trim().to_owned();
         }
-        if modelo.is_empty() && !m.trim().is_empty() {
-            modelo = m.trim().to_owned();
+        if modelo.is_empty() && !res.modelo.trim().is_empty() {
+            modelo = res.modelo.trim().to_owned();
         }
-        if esforco.is_empty() && !e.trim().is_empty() {
-            esforco = e.trim().to_owned();
+        if esforco.is_empty() && !res.esforco.trim().is_empty() {
+            esforco = res.esforco.trim().to_owned();
         }
     }
     if agente.is_empty() {

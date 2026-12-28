@@ -1693,7 +1693,7 @@ mod testes {
         assert_eq!(a.capacidades.aprovacao, AprovacaoAgente::SomenteAutomatico);
         assert_eq!(a.capacidades.retomada, Some(RetomadaAgente::SessionResume));
         assert!(!a.capacidades.injecao_no_turno);
-        assert!(!a.capacidades.rotinas_suportadas);
+        assert!(a.capacidades.rotinas_suportadas);
         assert!(!a.capacidades.verificacao_exige_sonda_turno);
         assert!(!a.capacidades.uso_programatico_habilitado);
         assert_eq!(a.capacidades.identidade_conhecida, Some(false));

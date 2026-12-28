@@ -1095,8 +1095,15 @@ fn classificar_erro_rpc_acp_em(
         || texto.contains("credit balance is too low")
         || texto.contains("rate limit exceeded")
     {
+        let tipo = if texto.contains("weekly limit") || texto.contains("7-day limit") {
+            "limitado_semanal"
+        } else if texto.contains("5-hour limit") || texto.contains("5 hour limit") {
+            "limitado_5h"
+        } else {
+            "limitado"
+        };
         return Some(ClassificacaoErroRpcAcp::LimitePlano {
-            tipo: "limitado",
+            tipo,
             motivo_parada: "limite_grupo",
             volta_em: parsear_volta_reset_texto(&texto, agora),
         });
@@ -1220,6 +1227,20 @@ fn parsear_volta_reset_texto(texto: &str, agora: time::OffsetDateTime) -> Option
                     .map(|d| time::PrimitiveDateTime::new(d, t).assume_utc());
             }
             dt
+        }
+        // Ex.: "jan", "2", "2027", "9am" (virada de ano com ano explícito)
+        [mes_tok, dia_tok, ano_tok, hora_tok] => {
+            let mes = parsear_mes(mes_tok)?;
+            let dia: u8 = dia_tok.parse().ok()?;
+            let ano: i32 = ano_tok.parse().ok()?;
+            if !(2020..=2100).contains(&ano) {
+                return None;
+            }
+            let (h, m) = parsear_hora_ampm(hora_tok)?;
+            let t = time::Time::from_hms(h, m, 0).ok()?;
+            time::Date::from_calendar_date(ano, mes, dia)
+                .ok()
+                .map(|d| time::PrimitiveDateTime::new(d, t).assume_utc())
         }
         _ => None,
     };
@@ -10790,6 +10811,43 @@ mod testes {
             })
         );
 
+        // Limite semanal na virada de ano com ano explícito ("Jan 2, 2027, 9am (UTC)").
+        let base_28_dez = time::PrimitiveDateTime::new(
+            time::Date::from_calendar_date(2026, time::Month::December, 28).unwrap(),
+            time::Time::from_hms(11, 30, 0).unwrap(),
+        )
+        .assume_utc();
+        assert_eq!(
+            classificar_erro_rpc_acp_em(
+                &ErroTurnoRpc {
+                    codigo: -32603,
+                    mensagem: "You've hit your weekly limit · resets Jan 2, 2027, 9am (UTC)".into(),
+                    dados: None,
+                },
+                base_28_dez,
+            ),
+            Some(ClassificacaoErroRpcAcp::LimitePlano {
+                tipo: "limitado_semanal",
+                motivo_parada: "limite_grupo",
+                volta_em: Some("2027-01-02T09:00:00.000Z".into()),
+            })
+        );
+        assert_eq!(
+            classificar_erro_rpc_acp_em(
+                &ErroTurnoRpc {
+                    codigo: -32603,
+                    mensagem: "You've hit your 5-hour limit · resets 5pm (UTC)".into(),
+                    dados: None,
+                },
+                base_28_dez,
+            ),
+            Some(ClassificacaoErroRpcAcp::LimitePlano {
+                tipo: "limitado_5h",
+                motivo_parada: "limite_grupo",
+                volta_em: Some("2026-12-28T17:00:00.000Z".into()),
+            })
+        );
+
         // Antigravity -32603 após troca de perfil com HOME isolado: reconhece sessão ACP perdida.
         assert!(erro_sessao_acp_perdida(&ErroTurnoRpc {
             codigo: -32603,
@@ -10822,10 +10880,17 @@ mod testes {
             parsear_volta_reset_texto("resets Dec 26, 9am (UTC)", base),
             Some("2026-12-26T09:00:00.000Z".into())
         );
-        // Virada de ano (22 dez -> 2 jan do ano seguinte)
+        // Virada de ano (22 dez -> 2 jan do ano seguinte) sem e com ano explícito
         assert_eq!(
             parsear_volta_reset_texto("resets Jan 2, 3:30pm (UTC)", base),
             Some("2027-01-02T15:30:00.000Z".into())
+        );
+        assert_eq!(
+            parsear_volta_reset_texto(
+                "You've hit your weekly limit · resets Jan 2, 2027, 9am (UTC)",
+                base,
+            ),
+            Some("2027-01-02T09:00:00.000Z".into())
         );
         // Só horário no mesmo dia vs dia seguinte
         assert_eq!(
