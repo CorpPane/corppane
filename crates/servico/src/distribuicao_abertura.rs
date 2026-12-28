@@ -126,6 +126,8 @@ pub fn recusa_certa(codigo: &str) -> bool {
                 | "agente.versao_desconhecida"
                 | "agente.protocolo_incompativel"
                 | "agente.proibido"
+                | "agente.recurso_nao_suportado"
+                | "agente.modo_indisponivel"
         )
 }
 
@@ -1198,6 +1200,8 @@ mod testes {
             "politica.pasta_nao_permitida",
             "no.eventos_retidos",
             "sessao.abertura_em_andamento",
+            "agente.recurso_nao_suportado",
+            "agente.modo_indisponivel",
         ] {
             assert!(recusa_certa(c), "{c}");
         }

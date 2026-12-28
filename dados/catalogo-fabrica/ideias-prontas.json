@@ -1791,7 +1791,7 @@
     {
       "slug": "ronda-exposicao-portas",
       "esfera": "empresa",
-      "categoria": "seguranca-infra",
+      "categoria": "operacao-processos",
       "tipo": "rotina",
       "icone": "escudo",
       "titulo": "Confiro todo dia as portas expostas fora de 127.0.0.1 e proponho fechar qualquer serviço vazando.",
@@ -1823,7 +1823,7 @@
     {
       "slug": "revisao-borda-access-tls",
       "esfera": "empresa",
-      "categoria": "seguranca-infra",
+      "categoria": "operacao-processos",
       "tipo": "rotina",
       "icone": "escudo",
       "titulo": "Toda semana reviso Borda, Cloudflare Access, TLS e cópia de segurança R2 para detectar falhas silenciosas.",
@@ -1855,7 +1855,7 @@
     {
       "slug": "triagem-escudo-l7-bloqueios",
       "esfera": "empresa",
-      "categoria": "seguranca-infra",
+      "categoria": "operacao-processos",
       "tipo": "rotina",
       "icone": "escudo",
       "titulo": "Resumo picos do Escudo Web L7 e bloqueios ativos para distinguir ataque real de falso positivo.",

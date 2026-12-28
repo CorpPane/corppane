@@ -671,7 +671,7 @@ struct IdeiaFabricaBruta {
 static CATALOGO_FABRICA: LazyLock<Result<CatalogoFabricaIdeias, String>> =
     LazyLock::new(|| carregar_catalogo_fabrica_de_str(JSON_CATALOGO_FABRICA));
 
-/// Devolve o catálogo embarcado de fábrica (`D6`, 50 ideias PT-BR), validado uma vez na carga.
+/// Devolve o catálogo embarcado de fábrica (`D6`, 53 ideias PT-BR), validado uma vez na carga.
 pub fn catalogo_fabrica_ideias() -> Result<&'static CatalogoFabricaIdeias, ErroC5> {
     CATALOGO_FABRICA.as_ref().map_err(|msg| {
         ErroC5::interno(
@@ -1244,7 +1244,7 @@ mod testes {
     #[test]
     fn catalogo_fabrica_50_ideias_valido_e_coerente() -> Result<(), ErroC5> {
         let cat = catalogo_fabrica_ideias()?;
-        assert_eq!(cat.itens.len(), 50);
+        assert_eq!(cat.itens.len(), 53);
         let emp = cat
             .itens
             .iter()
@@ -1255,7 +1255,7 @@ mod testes {
             .iter()
             .filter(|i| i.esfera == EsferaIdeia::Pessoal)
             .count();
-        assert_eq!(emp, 36);
+        assert_eq!(emp, 39);
         assert_eq!(pes, 14);
         for slug in [
             "wiki-compactar-paginas-inchadas",
@@ -1268,6 +1268,9 @@ mod testes {
             "faxina-drive-e-tarefas",
             "triagem-pos-falha-rotinas",
             "otimizador-continuo-seo-geo",
+            "ronda-exposicao-portas",
+            "revisao-borda-access-tls",
+            "triagem-escudo-l7-bloqueios",
         ] {
             let id = format!("{PREFIXO_ID_IDEIA_FABRICA}{slug}");
             let it = buscar_ideia_fabrica(&id)?

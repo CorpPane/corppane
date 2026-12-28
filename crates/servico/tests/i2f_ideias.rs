@@ -45,7 +45,7 @@ async fn listar_ideias_auth_isolamento_e_catalogo_40_fabrica() {
     .await;
     assert_eq!(r.status, 403, "{:?}", r.json());
 
-    // 200 para bob: catálogo completo de fábrica (36 empresa + 14 pessoal = 50)
+    // 200 para bob: catálogo completo de fábrica (39 empresa + 14 pessoal = 53)
     let r = pedir(
         p,
         "GET",
@@ -60,11 +60,11 @@ async fn listar_ideias_auth_isolamento_e_catalogo_40_fabrica() {
     assert_eq!(v["versao_catalogo"], "2026.12.27");
     assert_eq!(v["area"], "trabalho");
     assert_eq!(v["categorias"].as_array().unwrap().len(), 10);
-    assert_eq!(v["contadores"]["empresa"], 36);
+    assert_eq!(v["contadores"]["empresa"], 39);
     assert_eq!(v["contadores"]["pessoal"], 14);
     assert_eq!(v["contadores"]["para_voce"], 0);
     assert_eq!(v["contadores"]["instaladas"], 0);
-    assert_eq!(v["itens"].as_array().unwrap().len(), 50);
+    assert_eq!(v["itens"].as_array().unwrap().len(), 53);
 
     // Filtro por esfera=pessoal e tipo=pedido
     let r = pedir(

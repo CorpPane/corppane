@@ -15,10 +15,10 @@ use nucleo_equipe::bastao::{
     migrar_vinculos_mae_em_tx, montar_mapa_delegacoes, texto_dos_retornos,
 };
 use nucleo_equipe::benchmarks::{
-    EntradaRanking, FuncionarioModeloRef, OpcoesResolverModelo, PerfilBenchmark, agentes_com_conta,
-    catalogo_modelos_curado, dividir_modelo, esforco_que_cabe, garantir_migracao_revisao_sem_grok,
-    harness_sem_conta, ler_limitados, ler_opcoes_agentes, limitados_das_contas,
-    normalizar_id_modelo, resolver_modelo,
+    EntradaRanking, FuncionarioModeloRef, OpcoesResolverModelo, PerfilBenchmark, ResolucaoModelo,
+    agentes_com_conta, catalogo_modelos_curado, dividir_modelo, esforco_que_cabe,
+    garantir_migracao_revisao_sem_grok, harness_sem_conta, ler_limitados, ler_opcoes_agentes,
+    limitados_das_contas, normalizar_id_modelo, resolver_modelo,
 };
 use nucleo_fundacao::Recusa;
 use nucleo_fundacao::esquema::guarda_do_registro_recusa;
@@ -1068,6 +1068,57 @@ pub fn bloquear_harness_sem_rotinas(
             limitados.insert(h.to_owned());
         }
     }
+}
+
+/// Em rotinas sem modelo fixado (`func.modo_modelo != "fixo"`), prefere `claude` enquanto ele
+/// estiver disponível e com cota livre, deixando harnesses extras que suportam rotina (ex.:
+/// `antigravity`) para failover quando `claude` estiver esgotado ou sem conta (#103216 / #103251).
+pub fn resolver_modelo_para_item(
+    func: &FuncionarioModeloRef,
+    rankings: &HashMap<String, Vec<EntradaRanking>>,
+    perfil: PerfilBenchmark,
+    limitados: &HashSet<String>,
+    eh_rotina: bool,
+    com_rotinas: Option<&[String]>,
+) -> ResolucaoModelo {
+    if eh_rotina
+        && func.modo_modelo != "fixo"
+        && let Some(permitidos) = com_rotinas
+        && permitidos.iter().any(|h| h == "claude")
+        && permitidos.iter().any(|h| h != "claude")
+    {
+        let mut lim_preferencia_claude = limitados.clone();
+        for h in permitidos {
+            if h != "claude" {
+                lim_preferencia_claude.insert(h.clone());
+            }
+        }
+        let tentativa = resolver_modelo(
+            func,
+            rankings,
+            &OpcoesResolverModelo {
+                perfil,
+                limitados: Some(&lim_preferencia_claude),
+                ..Default::default()
+            },
+        );
+        if tentativa.harness == "claude"
+            && !tentativa.motivo.starts_with("Sem alternativa livre")
+            && !limitados.contains("claude")
+            && !limitados.contains("claude:*")
+        {
+            return tentativa;
+        }
+    }
+    resolver_modelo(
+        func,
+        rankings,
+        &OpcoesResolverModelo {
+            perfil,
+            limitados: Some(limitados),
+            ..Default::default()
+        },
+    )
 }
 
 pub struct ServicoRegras {
@@ -3464,14 +3515,13 @@ impl ServicoRegras {
                 limitados.extend(harness_sem_conta(&com_conta, &func_ref, &rankings));
                 limitados.extend(limitados_das_contas(&self.nucleo, &email, t).await);
             }
-            let res = resolver_modelo(
+            let res = resolver_modelo_para_item(
                 &func_ref,
                 &rankings,
-                &OpcoesResolverModelo {
-                    perfil,
-                    limitados: Some(&limitados),
-                    ..Default::default()
-                },
+                perfil,
+                &limitados,
+                item.origem == "rotina",
+                self.harness_com_rotinas.as_deref(),
             );
             let usou_modelo_func =
                 modelo.is_empty() || (agente == res.harness && modelo == res.modelo);
@@ -9322,5 +9372,115 @@ mod testes_rotina_sem_harness_de_rotina {
 
         bancos.fechar().await;
         Ok(())
+    }
+
+    #[test]
+    fn rotina_prefere_claude_e_usa_antigravity_so_no_failover() {
+        let mut rankings = HashMap::new();
+        rankings.insert(
+            "geral".to_owned(),
+            vec![
+                EntradaRanking {
+                    harness: "antigravity".to_owned(),
+                    modelo: "gemini-4-neon".to_owned(),
+                    nome: "Gemini 4 Neon".to_owned(),
+                    esforco: "high".to_owned(),
+                    esforco_economico: None,
+                    score: 98.0,
+                    elo: None,
+                    preco_in: None,
+                    preco_out: None,
+                    motivo: "topo".to_owned(),
+                    fixado: None,
+                },
+                EntradaRanking {
+                    harness: "claude".to_owned(),
+                    modelo: "opus".to_owned(),
+                    nome: "Claude Opus".to_owned(),
+                    esforco: "high".to_owned(),
+                    esforco_economico: None,
+                    score: 95.0,
+                    elo: None,
+                    preco_in: None,
+                    preco_out: None,
+                    motivo: "segundo".to_owned(),
+                    fixado: None,
+                },
+            ],
+        );
+        let func = FuncionarioModeloRef {
+            papel: "especialista".to_owned(),
+            especialidade: "geral".to_owned(),
+            modo_modelo: "benchmark".to_owned(),
+            harness: "claude".to_owned(),
+            modelo: "opus".to_owned(),
+            esforco: "high".to_owned(),
+            conta: String::new(),
+            fallback_harness: String::new(),
+            fallback_modelo: String::new(),
+        };
+        let com_rotinas = vec!["claude".to_owned(), "antigravity".to_owned()];
+
+        // 1) Rotina com Claude livre escolhe Claude mesmo com Antigravity em 1º no ranking
+        let r1 = resolver_modelo_para_item(
+            &func,
+            &rankings,
+            PerfilBenchmark::Desempenho,
+            &HashSet::new(),
+            true,
+            Some(&com_rotinas),
+        );
+        assert_eq!(r1.harness, "claude");
+        assert_eq!(r1.modelo, "opus");
+
+        // 2) Rotina com Claude no limite (modelo ou harness) cai automaticamente para Antigravity
+        let lim_modelo: HashSet<String> = ["claude:opus".to_owned()].into_iter().collect();
+        let r2 = resolver_modelo_para_item(
+            &func,
+            &rankings,
+            PerfilBenchmark::Desempenho,
+            &lim_modelo,
+            true,
+            Some(&com_rotinas),
+        );
+        assert_eq!(r2.harness, "antigravity");
+        assert_eq!(r2.modelo, "gemini-4-neon");
+
+        let lim_harness: HashSet<String> = ["claude".to_owned()].into_iter().collect();
+        let r3 = resolver_modelo_para_item(
+            &func,
+            &rankings,
+            PerfilBenchmark::Desempenho,
+            &lim_harness,
+            true,
+            Some(&com_rotinas),
+        );
+        assert_eq!(r3.harness, "antigravity");
+
+        // 3) Conversa normal (não rotina) segue o ranking normalmente (Antigravity em 1º)
+        let r4 = resolver_modelo_para_item(
+            &func,
+            &rankings,
+            PerfilBenchmark::Desempenho,
+            &HashSet::new(),
+            false,
+            Some(&com_rotinas),
+        );
+        assert_eq!(r4.harness, "antigravity");
+
+        // 4) Funcionário com modelo fixo em Antigravity é respeitado na rotina
+        let mut func_fixo = func;
+        func_fixo.modo_modelo = "fixo".to_owned();
+        func_fixo.harness = "antigravity".to_owned();
+        func_fixo.modelo = "gemini-4-neon".to_owned();
+        let r5 = resolver_modelo_para_item(
+            &func_fixo,
+            &rankings,
+            PerfilBenchmark::Desempenho,
+            &HashSet::new(),
+            true,
+            Some(&com_rotinas),
+        );
+        assert_eq!(r5.harness, "antigravity");
     }
 }

@@ -1048,7 +1048,7 @@ test('Rotinas de Wiki & Conhecimento: catálogo fábrica, seletor de modelo/esfo
   const { readFileSync } = await import('node:fs');
   const { resolve } = await import('node:path');
   const cat = JSON.parse(readFileSync(resolve('dados/catalogo-fabrica/ideias-prontas.json'), 'utf8'));
-  assert.equal(cat.ideias.length, 50);
+  assert.equal(cat.ideias.length, 53);
   const slugs = new Set(cat.ideias.map((x) => x.slug));
   for (const s of [
     'wiki-compactar-paginas-inchadas',
@@ -1061,6 +1061,9 @@ test('Rotinas de Wiki & Conhecimento: catálogo fábrica, seletor de modelo/esfo
     'faxina-drive-e-tarefas',
     'triagem-pos-falha-rotinas',
     'otimizador-continuo-seo-geo',
+    'ronda-exposicao-portas',
+    'revisao-borda-access-tls',
+    'triagem-escudo-l7-bloqueios',
   ]) {
     assert.ok(slugs.has(s), `catálogo de fábrica deve conter ${s}`);
   }
