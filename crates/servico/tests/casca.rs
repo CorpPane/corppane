@@ -3275,11 +3275,11 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/caixa-orq.js",
-        "47ee4b8aa5374f24ab891a16d9336e37963eaedab9c5ee5adfb33765eae7631b",
+        "91b6c8530c3c010e22978adf062236b4fca936a52e53260aa0fca3d48a05345f",
     ),
     (
         "ativos/js/lazy/caixa-quadro.js",
-        "6e5fc48c2d91484b6b631d4354a5fab52b62e5a9c136c790f2171f1354daf297",
+        "2d82ac105a5705e9f070644b4af963cb32a5a6c501e725a615dd320b8f315e0f",
     ),
     (
         "ativos/js/lazy/colab-painel.js",

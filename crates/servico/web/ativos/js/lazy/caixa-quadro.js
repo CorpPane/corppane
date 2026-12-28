@@ -199,8 +199,8 @@ export function montarListaEnviados(orqEstado, sessoes, funcionarios = [], { que
       agente: txt((sMatch && sMatch.agente) || ''),
       horarioMs: ms,
       horarioTexto: formatarHorario(ms, iso),
-      podeRotear: est === 'erro' || est === 'pendente',
-      podeDescartar: est === 'erro',
+      podeRotear: est === 'erro' || est === 'pendente' || (est === 'decidido' && Boolean(txt(it.erro))),
+      podeDescartar: est === 'erro' || (est === 'decidido' && Boolean(txt(it.erro))),
     });
   }
 
@@ -427,12 +427,21 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
 
   function cartaoQuadroItem(it) {
     const est = txt(it.estado, 'pendente');
+    const temErro = Boolean(txt(it.erro));
+    const emVoo = Boolean(v.caixaOrq && typeof v.caixaOrq.emVooRotear === 'function' && v.caixaOrq.emVooRotear(it.id));
+    const descartando = Boolean(v.caixaOrq && typeof v.caixaOrq.emVooDescartar === 'function' && v.caixaOrq.emVooDescartar(it.id));
+    const travado = emVoo || descartando;
     const acoes = [];
     if (it.conversa_id) {
       acoes.push(botao('Abrir conversa', { classe: 'fantasma pequeno', 'data-acao': 'abrir-conversa' }, () => emitir('navegar', { vista: 'conversas' })));
     }
-    if (podeEscrever() && (est === 'erro' || est === 'pendente') && v.caixaOrq && typeof v.caixaOrq.rotearDeNovo === 'function') {
-      acoes.push(botao('Rotear de novo', { classe: 'pequeno', 'data-acao': 'rotear-de-novo', 'data-item': String(it.id) }, () => v.caixaOrq.rotearDeNovo(it.id)));
+    if (podeEscrever() && (est === 'erro' || est === 'pendente' || (est === 'decidido' && temErro)) && v.caixaOrq && typeof v.caixaOrq.rotearDeNovo === 'function') {
+      acoes.push(botao(emVoo ? 'Roteando…' : 'Rotear de novo', {
+        classe: 'pequeno',
+        disabled: travado,
+        'data-acao': 'rotear-de-novo',
+        'data-item': String(it.id),
+      }, () => v.caixaOrq.rotearDeNovo(it.id)));
     }
     return h('article.cartao.quadro-card.quadro-card-item', {
       'data-orq-item': String(it.id),
@@ -440,7 +449,7 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
     },
       h('div.quadro-card-topo',
         h('span.quadro-card-quem', txt(it.funcionario_nome || it.quem, 'Roteador')),
-        h('span', { classe: `selo${est === 'erro' ? ' erro' : ' vez'}` }, ROTULO_ITEM[est] || est),
+        h('span', { classe: `selo${est === 'erro' || (est === 'decidido' && temErro) ? ' erro' : ' vez'}` }, ROTULO_ITEM[est] || est),
       ),
       h('div.quadro-card-tit', txt(it.texto).slice(0, 180)),
       it.erro ? h('p.caixa-item-erro', txt(it.erro)) : null,
@@ -494,16 +503,21 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
             else emitir('navegar', { vista: 'conversas' });
           }));
         }
+        const emVoo = e.itemId != null && Boolean(v.caixaOrq && typeof v.caixaOrq.emVooRotear === 'function' && v.caixaOrq.emVooRotear(e.itemId));
+        const descartando = e.itemId != null && Boolean(v.caixaOrq && typeof v.caixaOrq.emVooDescartar === 'function' && v.caixaOrq.emVooDescartar(e.itemId));
+        const travado = emVoo || descartando;
         if (e.itemId != null && podeEscrever() && e.podeRotear && v.caixaOrq && typeof v.caixaOrq.rotearDeNovo === 'function') {
-          acoes.push(botao('Rotear de novo', {
+          acoes.push(botao(emVoo ? 'Roteando…' : 'Rotear de novo', {
             classe: 'pequeno',
+            disabled: travado,
             'data-acao': 'rotear-de-novo',
             'data-item': String(e.itemId),
           }, () => v.caixaOrq.rotearDeNovo(e.itemId)));
         }
         if (e.itemId != null && podeEscrever() && e.podeDescartar && v.caixaOrq && typeof v.caixaOrq.descartarItem === 'function') {
-          acoes.push(botao('Descartar', {
+          acoes.push(botao(descartando ? 'Descartando…' : 'Descartar', {
             classe: 'fantasma pequeno',
+            disabled: travado,
             'data-acao': 'descartar-item',
             'data-item': String(e.itemId),
           }, () => v.caixaOrq.descartarItem(e.itemId)));

@@ -911,6 +911,73 @@ describe('Paridade Caixa · integração VistaCaixa + caixa-orq', () => {
     }
   });
 
+  test('Rotear de novo: aparece em decidido com erro e recarrega a lista após 409 obsoleto', async () => {
+    const des = instalarDomFalso();
+    const fetchOrig = globalThis.fetch;
+    try {
+      limparEstado();
+      let itens = [
+        { id: 201, estado: 'decidido', texto: 'Em retentativa com erro', erro: 'Nenhuma conta elegível' },
+      ];
+      let chamadasEstado = 0;
+      estado.eu = { pessoa: 'leo', nome: 'Leo', papel: 'administrador', tipo_ator: 'pessoa' };
+      estado.areaAtiva = 'trabalho';
+      estado.areas = [{ id: 'trabalho', nome: 'Trabalho', somente_leitura: false, arquivada: false }];
+      estado.nos = [{
+        no: 'no-leo', maquina: 'vps-leo', dono: 'leo', estado_conexao: 'conectado', autorizados: [],
+        ultimo_estado: { agentes: [{ agente: 'deepseek', instalado: true }], perfis: [], politica: { valida: true, pastas_permitidas: ['/srv/trabalho'] } },
+      }];
+      globalThis.fetch = async (url, init = {}) => {
+        const u = String(url);
+        const mk = (obj, status = 200) => ({ ok: status >= 200 && status < 300, status, headers: new Headers({ 'content-type': 'application/json' }), json: async () => obj });
+        if (u === '/api/orq/equipe') return mk({ funcionarios: [{ id: 22, slug: 'sem-censura', nome: 'Sem Censura', ativo: true }] });
+        if (u.startsWith('/api/orq/estado')) {
+          chamadasEstado += 1;
+          return mk({
+            eu: { modelo: 'jev', esforco: 'low', permissao: 'auto' },
+            roteador: { ligado: true },
+            itens,
+          });
+        }
+        if (u === '/api/orq/desktop/resumo' || u === '/api/v1/config/empresa') return mk({});
+        if (u === '/api/v1/config/agentes/contas') return mk({ contas: [] });
+        if (u === '/api/orq/itens/201/destinar' && (init.method || 'GET').toUpperCase() === 'POST') {
+          itens = [{ id: 201, estado: 'entregue', texto: 'Em retentativa com erro', erro: '' }];
+          return mk({ erro: { mensagem: 'Esse pedido já foi entregue ou cancelado e não dá pra rotear de novo.' } }, 409);
+        }
+        return mk({});
+      };
+
+      envolverCaixa();
+      const raiz = document.createElement('div');
+      document.body.append(raiz);
+      const vc = new VistaCaixa(raiz, { aoRecarregar() {}, aoIrMaquinas() {}, aoParear() {}, aoVerConversas() {} });
+      vc.render();
+      await vc.n3aP;
+      await new Promise((r) => setTimeout(r, 25));
+
+      const lista = vc.caixaOrq.elementos.listaItens;
+      const item201 = lista.querySelector('[data-orq-item="201"]');
+      assert.ok(item201, 'item decidido com erro aparece na fila');
+      const btRotear = item201.querySelector('[data-acao="rotear-de-novo"]');
+      const btDescartar = item201.querySelector('[data-acao="descartar-item"]');
+      assert.ok(btRotear, 'decidido com erro oferece Rotear de novo');
+      assert.ok(btDescartar, 'decidido com erro oferece Descartar');
+
+      const antes = chamadasEstado;
+      clicar(btRotear);
+      await new Promise((r) => setTimeout(r, 35));
+      assert.ok(chamadasEstado > antes, '409 em Rotear de novo recarrega /api/orq/estado');
+      assert.equal(lista.querySelector('[data-orq-item="201"]'), null, 'cartão obsoleto sai da fila após recarga');
+
+      raiz.remove();
+    } finally {
+      globalThis.fetch = fetchOrig;
+      limparEstado();
+      des();
+    }
+  });
+
   test('Cards de tarefa em /caixa e itens roteados exibem nome + @slug do especialista e mantêm motor visível', async () => {
     const des = instalarDomFalso();
     const fetchOrig = globalThis.fetch;

@@ -533,7 +533,7 @@ describe('W-6 / W-7 · avatares 16×16 e indicador .ag-ativo (avatar.js)', () =>
       const c = criarAvatar('coordenador', 'livre', 'm');
       assert.ok(c.classList.contains('av-casulo'));
       assert.ok(c.classList.contains('av-tam-m'));
-      assert.ok(c.classList.contains('pal-roxo'));
+      assert.ok(c.classList.contains('pal-ouro'));
       assert.ok(c.classList.contains('est-pronto'));
       assert.equal(c.querySelector('.ag-ativo'), null);
       const p1 = c.querySelector('.ag-presenca');
@@ -552,7 +552,7 @@ describe('W-6 / W-7 · avatares 16×16 e indicador .ag-ativo (avatar.js)', () =>
       assert.ok(c.classList.contains('est-trabalhando'));
       assert.equal(c.querySelector('.ag-presenca'), null);
       const ind = c.querySelector('.ag-ativo');
-      assert.ok(ind && ind.classList.contains('pal-roxo') && ind.children.length === 8);
+      assert.ok(ind && ind.classList.contains('pal-ouro') && ind.children.length === 8);
 
       definirEstadoAvatar(c, 'livre');
       assert.ok(c.classList.contains('est-pronto'));

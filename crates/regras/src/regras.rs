@@ -2473,14 +2473,37 @@ impl ServicoRegras {
         }
         let pes = self.tocar_pessoa(p, t).await?;
         let item = self.um_item(&pes.email, item_id).await?;
-        if item.estado != "erro" && item.estado != "pendente" {
-            return Err(Recusa::conflito(
-                "Só dá pra rotear de novo o que ainda não tem destino.",
-            ));
+        if !matches!(item.estado.as_str(), "erro" | "pendente" | "decidido") {
+            let msg = if item.estado == "entregando" {
+                "Esse pedido já está sendo entregue agora; aguarde alguns segundos para rotear de novo."
+            } else {
+                "Esse pedido já foi entregue ou cancelado e não dá pra rotear de novo."
+            };
+            return Err(Recusa::conflito(msg));
         }
         let mut tx = self.nucleo.begin().await.map_err(|e| {
             Recusa::erro_interno(format!("Falha ao abrir transação de reabertura: {e}"))
         })?;
+        // CAS atômico antes de arquivar a conversa anterior: se o servidor acabou de iniciar
+        // a entrega (`entregando`), não arquiva a conversa nem sobrescreve o item.
+        let cas = sqlx::query(
+            "UPDATE itens \
+             SET estado = 'pendente', erro = '', destino = NULL, conversa_id = NULL, \
+                 modelo = ?, esforco = ? \
+             WHERE id = ? AND email = ? AND estado IN ('erro', 'pendente', 'decidido')",
+        )
+        .bind(&pes.modelo)
+        .bind(&pes.esforco)
+        .bind(item_id)
+        .bind(&pes.email)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao reabrir roteamento: {e}")))?;
+        if cas.rows_affected() != 1 {
+            return Err(Recusa::conflito(
+                "Esse pedido mudou de estado agora; atualize a lista antes de rotear de novo.",
+            ));
+        }
         // Arquiva conversa anterior ainda sem sessão originada por este item (evita fantasma no JEV).
         if let Some(cid) = item.conversa_id {
             sqlx::query(
@@ -2497,27 +2520,15 @@ impl ServicoRegras {
                 Recusa::erro_interno(format!("Falha ao arquivar conversa anterior do item: {e}"))
             })?;
         }
-        sqlx::query(
-            "UPDATE itens \
-             SET estado = 'pendente', erro = '', destino = NULL, conversa_id = NULL, \
-                 modelo = ?, esforco = ? \
-             WHERE id = ? AND email = ?",
-        )
-        .bind(&pes.modelo)
-        .bind(&pes.esforco)
-        .bind(item_id)
-        .bind(&pes.email)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| Recusa::erro_interno(format!("Falha ao reabrir roteamento: {e}")))?;
         tx.commit().await.map_err(|e| {
             Recusa::erro_interno(format!("Falha ao commitar reabertura do item: {e}"))
         })?;
         Ok(())
     }
 
-    /// Descarta na Caixa um item em estado `erro`: passa para `cancelado` preservando o erro no
-    /// motivo, trava a retomada (`parada`) e arquiva conversa `nascendo` órfã criada por este item.
+    /// Descarta na Caixa um item em estado `erro` (ou `decidido` em retentativa com erro):
+    /// passa para `cancelado` preservando o erro no motivo, trava a retomada (`parada`) e
+    /// arquiva conversa `nascendo` órfã criada por este item.
     pub async fn descartar_item(
         &self,
         p: &PessoaAgenda,
@@ -2532,7 +2543,9 @@ impl ServicoRegras {
         if item.estado == "cancelado" {
             return Ok(());
         }
-        if item.estado != "erro" {
+        let descartavel = item.estado == "erro"
+            || (item.estado == "decidido" && !item.erro.trim().is_empty());
+        if !descartavel {
             return Err(Recusa::conflito(
                 "Só dá pra descartar mensagem que está com erro.",
             ));
@@ -2554,7 +2567,8 @@ impl ServicoRegras {
         })?;
         let cas = sqlx::query(
             "UPDATE itens SET estado = 'cancelado', erro = '', motivo = ? \
-             WHERE id = ? AND email = ? AND estado = 'erro'",
+             WHERE id = ? AND email = ? \
+               AND (estado = 'erro' OR (estado = 'decidido' AND TRIM(erro) != ''))",
         )
         .bind(&novo_motivo)
         .bind(item_id)

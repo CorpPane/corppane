@@ -1416,3 +1416,134 @@ async fn descartar_item_erro_arquiva_conversa_nascendo_para_retomada_e_bloqueia_
         409
     );
 }
+
+#[tokio::test]
+async fn rotear_de_novo_e_descartar_aceitam_decidido_em_retentativa_e_rejeitam_entregando() {
+    let (_tmp, bancos, svc) = criar_servico().await;
+    let nucleo = &bancos.nucleo.pool;
+    let ana = pessoa_tela("ana@exemplo.com", "Ana");
+    svc.tocar_pessoa(&ana, BASE_T).await.expect("ana");
+
+    // 1. Item em `decidido` com erro transitório (backoff) + conversa `nascendo` órfã:
+    //    rotear_de_novo deve reabrir para `pendente` e arquivar a conversa órfã.
+    let c_nasc: i64 = sqlx::query(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, estado, \
+         orquestrada, situacao, ultima_atividade, criado_em, atualizado_em) \
+         VALUES (?, 'deepseek', NULL, 'Sem censura', 'empresa/sem-censura', 'trabalho', 'nascendo', \
+                 1, '', ?, ?, ?) RETURNING id",
+    )
+    .bind(&ana.email)
+    .bind(BASE_T)
+    .bind(BASE_T)
+    .bind(BASE_T)
+    .fetch_one(nucleo)
+    .await
+    .expect("c_nasc")
+    .try_get("id")
+    .expect("id");
+
+    let it_dec: i64 = sqlx::query(
+        "INSERT INTO itens (email, texto, area, area_trabalho, estado, destino, conversa_id, erro, \
+         origem, autoridade, criado_em, decidido_em) \
+         VALUES (?, 'Reenviar tarefa', 'empresa/sem-censura', 'trabalho', 'decidido', 'nova', ?, \
+                 'Nenhuma conta elegível', 'manual', 'pessoa', ?, ?) RETURNING id",
+    )
+    .bind(&ana.email)
+    .bind(c_nasc)
+    .bind(BASE_T)
+    .bind(BASE_T)
+    .fetch_one(nucleo)
+    .await
+    .expect("it_dec")
+    .try_get("id")
+    .expect("id");
+
+    sqlx::query("UPDATE conversas SET item_origem = ? WHERE id = ?")
+        .bind(it_dec)
+        .bind(c_nasc)
+        .execute(nucleo)
+        .await
+        .expect("vincular item_origem");
+
+    svc.rotear_de_novo(&ana, it_dec, BASE_T + 1_000)
+        .await
+        .expect("rotear_de_novo em decidido");
+
+    let (est, err_txt, dest, cid): (String, String, Option<String>, Option<i64>) =
+        sqlx::query_as("SELECT estado, erro, destino, conversa_id FROM itens WHERE id = ?")
+            .bind(it_dec)
+            .fetch_one(nucleo)
+            .await
+            .expect("item reaberto");
+    assert_eq!(est, "pendente");
+    assert_eq!(err_txt, "");
+    assert_eq!(dest, None);
+    assert_eq!(cid, None);
+
+    let est_conv: String = sqlx::query_scalar("SELECT estado FROM conversas WHERE id = ?")
+        .bind(c_nasc)
+        .fetch_one(nucleo)
+        .await
+        .expect("conv arquivada");
+    assert_eq!(est_conv, "arquivada");
+
+    // 2. Item em `entregando` ou `entregue` é recusado com 409 e mensagem clara.
+    sqlx::query("UPDATE itens SET estado = 'entregando' WHERE id = ?")
+        .bind(it_dec)
+        .execute(nucleo)
+        .await
+        .expect("entregando");
+    let err_entregando = svc
+        .rotear_de_novo(&ana, it_dec, BASE_T + 2_000)
+        .await
+        .expect_err("entregando 409");
+    assert_eq!(err_entregando.status, 409);
+    assert!(err_entregando.mensagem.contains("rotear de novo"));
+
+    sqlx::query("UPDATE itens SET estado = 'entregue' WHERE id = ?")
+        .bind(it_dec)
+        .execute(nucleo)
+        .await
+        .expect("entregue");
+    let err_entregue = svc
+        .rotear_de_novo(&ana, it_dec, BASE_T + 3_000)
+        .await
+        .expect_err("entregue 409");
+    assert_eq!(err_entregue.status, 409);
+    assert!(err_entregue.mensagem.contains("rotear de novo"));
+
+    // 3. `descartar_item` aceita `decidido` com erro (retentativa travada) e recusa `decidido` sem erro.
+    let it_dec_ok: i64 = sqlx::query(
+        "INSERT INTO itens (email, texto, area, area_trabalho, estado, erro, origem, autoridade, criado_em) \
+         VALUES (?, 'Sem erro', 'infra', 'trabalho', 'decidido', '', 'manual', 'pessoa', ?) RETURNING id",
+    )
+    .bind(&ana.email)
+    .bind(BASE_T)
+    .fetch_one(nucleo)
+    .await
+    .expect("it_dec_ok")
+    .try_get("id")
+    .expect("id");
+    assert_eq!(
+        svc.descartar_item(&ana, it_dec_ok, BASE_T + 4_000)
+            .await
+            .expect_err("decidido sem erro 409")
+            .status,
+        409
+    );
+
+    sqlx::query("UPDATE itens SET erro = 'Nenhuma conta elegível' WHERE id = ?")
+        .bind(it_dec_ok)
+        .execute(nucleo)
+        .await
+        .expect("colocar erro");
+    svc.descartar_item(&ana, it_dec_ok, BASE_T + 5_000)
+        .await
+        .expect("descartar decidido com erro");
+    let est_desc: String = sqlx::query_scalar("SELECT estado FROM itens WHERE id = ?")
+        .bind(it_dec_ok)
+        .fetch_one(nucleo)
+        .await
+        .expect("estado descartado");
+    assert_eq!(est_desc, "cancelado");
+}

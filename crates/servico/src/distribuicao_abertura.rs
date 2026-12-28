@@ -193,7 +193,12 @@ impl<'a> Distribuidor<'a> {
     /// Mensagem da recusa com contexto dos candidatos já juntados (quando disponível).
     pub fn mensagem_recusa_detalhada(&self, motivo_recusa: &str) -> String {
         match self.fatos.as_ref() {
-            Some((_, candidatos)) => mensagem_recusa_candidatos(motivo_recusa, candidatos),
+            Some((_, candidatos)) => mensagem_recusa_candidatos_com_alvo(
+                motivo_recusa,
+                candidatos,
+                self.ab.agente,
+                self.ab.modelo,
+            ),
             None => mensagem_recusa(motivo_recusa),
         }
     }
@@ -1123,12 +1128,31 @@ pub fn mensagem_recusa(motivo_recusa: &str) -> String {
 /// Refina a recusa `escolha_servidor` quando todos os servidores próprios conectados já têm
 /// área e pasta válidas, mas falharam só por falta de conta elegível ou agente instalado.
 pub fn mensagem_recusa_candidatos(motivo_recusa: &str, candidatos: &[Candidato]) -> String {
+    mensagem_recusa_candidatos_com_alvo(motivo_recusa, candidatos, "", None)
+}
+
+/// Variante de [`mensagem_recusa_candidatos`] que inclui o agente/modelo pedidos no aviso,
+/// facilitando diagnosticar qual provedor ou variante ficou sem conta pronta.
+pub fn mensagem_recusa_candidatos_com_alvo(
+    motivo_recusa: &str,
+    candidatos: &[Candidato],
+    agente: &str,
+    modelo: Option<&str>,
+) -> String {
     if motivo_recusa == motivo::ESCOLHA_SERVIDOR {
         let proprios: Vec<&Candidato> = candidatos
             .iter()
             .filter(|c| c.acesso && c.dono && c.conectado)
             .collect();
         if !proprios.is_empty() {
+            let ag = agente.trim();
+            let md = modelo.map(str::trim).filter(|s| !s.is_empty());
+            let alvo = match (ag.is_empty(), md) {
+                (false, Some(m)) => format!(" [{ag} · {m}]"),
+                (false, None) => format!(" [{ag}]"),
+                (true, Some(m)) => format!(" [{m}]"),
+                (true, None) => String::new(),
+            };
             let tem_elegivel_conta = proprios.iter().any(|c| {
                 c.area != VinculoArea::Nao && c.pasta && c.agente && !c.teto_area_cheio && c.conta
             });
@@ -1136,7 +1160,9 @@ pub fn mensagem_recusa_candidatos(motivo_recusa: &str, candidatos: &[Candidato])
                 c.area != VinculoArea::Nao && c.pasta && c.agente && !c.teto_area_cheio && !c.conta
             });
             if faltou_so_conta && !tem_elegivel_conta {
-                return "Nenhuma conta elegível disponível agora para o agente/modelo escolhido (cota esgotada, modelo em limite ou sem perfil pronto nos servidores conectados).".to_owned();
+                return format!(
+                    "Nenhuma conta elegível disponível agora para o agente/modelo escolhido{alvo} (cota esgotada, modelo em limite ou sem perfil pronto nos servidores conectados)."
+                );
             }
             let tem_elegivel_agente = proprios
                 .iter()
@@ -1145,8 +1171,9 @@ pub fn mensagem_recusa_candidatos(motivo_recusa: &str, candidatos: &[Candidato])
                 .iter()
                 .any(|c| c.area != VinculoArea::Nao && c.pasta && !c.agente);
             if faltou_agente && !tem_elegivel_agente {
-                return "O agente escolhido não está instalado ou liberado nos servidores conectados."
-                    .to_owned();
+                return format!(
+                    "O agente escolhido{alvo} não está instalado ou liberado nos servidores conectados."
+                );
             }
         }
     }
@@ -1595,6 +1622,18 @@ mod testes {
         let msg_conta =
             mensagem_recusa_candidatos(motivo::ESCOLHA_SERVIDOR, std::slice::from_ref(&base));
         assert!(msg_conta.contains("Nenhuma conta elegível"), "{msg_conta}");
+
+        let msg_alvo = mensagem_recusa_candidatos_com_alvo(
+            motivo::ESCOLHA_SERVIDOR,
+            std::slice::from_ref(&base),
+            "deepseek",
+            Some("lyber:kimi-k31-pro-abliterated"),
+        );
+        assert!(msg_alvo.contains("Nenhuma conta elegível"), "{msg_alvo}");
+        assert!(
+            msg_alvo.contains("[deepseek · lyber:kimi-k31-pro-abliterated]"),
+            "{msg_alvo}"
+        );
 
         let mut c1 = base.clone();
         c1.conta = true;
