@@ -3531,11 +3531,23 @@ pub(crate) async fn comando_fila(
                 .await
         {
             // P-2: a troca de conta solta só o que se desfaz sozinho (`fila.soltar`
-            // automático). Quem pediu este `soltar` foi alguém: o comando de sempre segue
-            // abaixo, solta também a fila parada de propósito e fecha as dúvidas guardadas.
+            // automático). Quem pediu este `soltar` foi alguém: na troca de conta no mesmo
+            // agente o comando de sempre segue abaixo; na troca para outro agente a sessão
+            // antiga já foi fechada e substituída (a nova abriu levando a fila pendente),
+            // então não mandamos `fila.soltar` à sessão morta.
             fez_failover = true;
             if a.humano() {
                 let _ = crate::agentes_limites::cancelar_esperas_da_sessao(&srv, &s).await;
+            }
+            if let Some(nova) = sessao_substituida_por(&srv, &s) {
+                return Ok(resposta_ok(&json!({
+                    "ok": true,
+                    "resultado": {
+                        "retomou": true,
+                        "failover": true,
+                        "substituida_por": nova,
+                    }
+                })));
             }
         } else {
             let _ = crate::agentes_limites::assegurar_conta_saudavel_antes_de_enviar(
@@ -3591,14 +3603,34 @@ pub(crate) async fn comando_fila(
             }
             Ok(resposta_ok(&v))
         }
-        // A troca de conta já retomou a conversa, e o `fila.soltar` de quem pediu não entrou
-        // (a troca para outro agente fecha esta sessão e abre outra): vale a retomada.
-        Err(_) if fez_failover => Ok(resposta_ok(&json!({
-            "ok": true,
-            "resultado": { "retomou": true, "failover": true }
-        }))),
+        // Só vale responder ok no erro do `fila.soltar` quando a sessão foi substituída por
+        // outra na troca para outro agente: na troca de conta na mesma sessão, erro real do nó
+        // volta ao chamador em vez de fingir sucesso.
+        Err(r) if fez_failover => {
+            if let Some(nova) = sessao_substituida_por(&srv, &s) {
+                Ok(resposta_ok(&json!({
+                    "ok": true,
+                    "resultado": {
+                        "retomou": true,
+                        "failover": true,
+                        "substituida_por": nova,
+                    }
+                })))
+            } else {
+                Ok(*r)
+            }
+        }
         Err(r) => Ok(*r),
     }
+}
+
+/// Sessão substituta gravada na cópia local quando a troca para outro agente fechou `sessao`.
+fn sessao_substituida_por(srv: &Srv, sessao: &str) -> Option<String> {
+    let s = srv.banco.ler::<Value>(SESSOES, sessao).ok().flatten()?;
+    s["substituida_por"]
+        .as_str()
+        .filter(|id| util::id_valido(id))
+        .map(str::to_owned)
 }
 
 // ------------------------------------------------------------ permissões

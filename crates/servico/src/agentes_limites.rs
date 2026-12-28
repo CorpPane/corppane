@@ -3504,6 +3504,360 @@ async fn ler_apelido_conta_failover(pool: &SqlitePool, conta_id: &str) -> String
         .unwrap_or_default()
 }
 
+/// Item pendente lido da cópia da fila de uma sessão antes da troca para outro agente.
+#[derive(Debug, Clone)]
+struct ItemFilaContinuidade {
+    item_id: Option<String>,
+    origem: String,
+    texto: String,
+    anexos: usize,
+    numero_msg: Option<String>,
+}
+
+/// Texto de abertura da nova sessão na troca para outro agente + recibo dos itens da fila
+/// levados inteiros e dos omitidos por limite de tamanho.
+#[derive(Debug, Clone, Default)]
+struct ContinuidadeComFila {
+    texto: String,
+    itens_levados: Vec<String>,
+    itens_omitidos: Vec<String>,
+    total_itens: usize,
+    total_omitidos: usize,
+}
+
+fn cortar_bytes_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut fim = max_bytes;
+    while fim > 0 && !s.is_char_boundary(fim) {
+        fim -= 1;
+    }
+    &s[..fim]
+}
+
+fn rotulo_origem_fila(origem: &str) -> String {
+    match origem.trim() {
+        "pessoa" => "pessoa".to_owned(),
+        "colega" => "colega (não é palavra de uma pessoa)".to_owned(),
+        "rotina" => "rotina (não é palavra de uma pessoa)".to_owned(),
+        "aplicativo" => "aplicativo (não é palavra de uma pessoa)".to_owned(),
+        "" => "desconhecida (não é palavra de uma pessoa)".to_owned(),
+        outra => format!("{outra} (não é palavra de uma pessoa)"),
+    }
+}
+
+/// Extrai a primeira referência numerada conhecida do texto de uma mensagem da fila
+/// (`dúvida #102833`, `mensagem #106351`, `repasse #106432`, `agendado #…`, `pedido #…`, ou `#N`).
+fn extrair_numero_mensagem(texto: &str) -> Option<String> {
+    let lower = texto.to_lowercase();
+    let padroes: &[(&str, &str)] = &[
+        ("dúvida #", "dúvida #"),
+        ("duvida #", "dúvida #"),
+        ("repasse #", "repasse #"),
+        ("mensagem #", "mensagem #"),
+        ("sub chat #", "sub chat #"),
+        ("agendado #", "agendado #"),
+        ("entrega #", "entrega #"),
+        ("orquestrador #", "pedido #"),
+    ];
+    for &(agulha, rotulo) in padroes {
+        if let Some(pos) = lower.find(agulha) {
+            let resto = &lower[pos + agulha.len()..];
+            let digitos: String = resto.chars().take_while(char::is_ascii_digit).collect();
+            if !digitos.is_empty() {
+                return Some(format!("{rotulo}{digitos}"));
+            }
+        }
+    }
+    let bytes = texto.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'#' {
+            let digitos: String = texto[idx + 1..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if digitos.len() >= 2 {
+                return Some(format!("#{digitos}"));
+            }
+        }
+    }
+    None
+}
+
+/// Lê os itens pendentes da cópia da fila de `sess_old` (nas duas formas do `fila.mudou`),
+/// preservando a ordem exata da fila (`posicao`, com desempate pela ordem do array).
+fn extrair_itens_fila_sessao(sess_old: &Value) -> Vec<ItemFilaContinuidade> {
+    let Some(arr) = sess_old["fila"]["itens"]
+        .as_array()
+        .or_else(|| sess_old["fila"]["fila"]["itens"].as_array())
+    else {
+        return Vec::new();
+    };
+    let mut ordenados: Vec<(u64, usize, &Value)> = arr
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let pos = v["posicao"].as_u64().unwrap_or(u64::MAX);
+            (pos, i, v)
+        })
+        .collect();
+    ordenados.sort_by_key(|(pos, i, _)| (*pos, *i));
+
+    let mut out = Vec::with_capacity(ordenados.len());
+    for (_, _, v) in ordenados {
+        let item_id = v["item"]
+            .as_str()
+            .or_else(|| v["id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let origem = v["origem"].as_str().unwrap_or_default().trim().to_owned();
+        let texto = v["texto"].as_str().unwrap_or_default().to_owned();
+        let anexos = v["anexos"].as_array().map_or(0, Vec::len);
+        if texto.is_empty() && anexos == 0 && item_id.is_none() {
+            continue;
+        }
+        let numero_msg = extrair_numero_mensagem(&texto);
+        out.push(ItemFilaContinuidade {
+            item_id,
+            origem,
+            texto,
+            anexos,
+            numero_msg,
+        });
+    }
+    out
+}
+
+/// Compõe o texto de continuidade respeitando rigorosamente `teto_bytes`: inclui os itens da fila
+/// na ordem, cada um rotulado com a origem, e cita explicitamente (com número/posição/id) qualquer
+/// item que não couber no limite de bytes.
+fn compor_continuidade_com_fila(
+    cab: &str,
+    resumo: &str,
+    destaque_pedido: Option<&str>,
+    rodape: &str,
+    itens: &[ItemFilaContinuidade],
+    teto_bytes: usize,
+) -> ContinuidadeComFila {
+    let juntar_base = |res: &str, ped: Option<&str>, meio: Option<&str>, fim: &str| -> String {
+        let mut partes: Vec<String> = Vec::with_capacity(5);
+        partes.push(cab.to_owned());
+        if !res.is_empty() {
+            partes.push(format!("Contexto recente da conversa anterior:\n{res}"));
+        }
+        if let Some(p) = ped.filter(|s| !s.is_empty()) {
+            partes.push(p.to_owned());
+        }
+        if let Some(m) = meio.filter(|s| !s.is_empty()) {
+            partes.push(m.to_owned());
+        }
+        partes.push(fim.to_owned());
+        partes.join("\n\n")
+    };
+
+    if itens.is_empty() {
+        let mut texto = juntar_base(resumo, destaque_pedido, None, rodape);
+        if texto.len() > teto_bytes {
+            texto = cortar_bytes_utf8(&texto, teto_bytes).to_owned();
+        }
+        return ContinuidadeComFila {
+            texto,
+            itens_levados: Vec::new(),
+            itens_omitidos: Vec::new(),
+            total_itens: 0,
+            total_omitidos: 0,
+        };
+    }
+
+    let total = itens.len();
+    let rodape_fila = format!(
+        "{rodape} Atenda na ordem as mensagens da fila acima, respeitando a origem de cada uma."
+    );
+    let cab_fila = format!(
+        "Mensagens que aguardavam na fila da sessão anterior ({total}, na ordem; respeite a origem de cada uma):"
+    );
+
+    // Garante orçamento útil para a fila caso `teto_bytes` seja apertado: preserva cabeçalho e
+    // rodapé e reduz primeiro o histórico antigo, nunca deixando a fila sem espaço.
+    let fixo_min = cab.len() + cab_fila.len() + rodape_fila.len() + 8;
+    let mut res_usado = resumo.to_owned();
+    let mut ped_usado = destaque_pedido.map(str::to_owned);
+    let reserva_min_fila = 512usize.min(teto_bytes.saturating_sub(fixo_min));
+    let mut overhead = juntar_base(
+        &res_usado,
+        ped_usado.as_deref(),
+        Some(&cab_fila),
+        &rodape_fila,
+    )
+    .len();
+    if overhead + reserva_min_fila > teto_bytes {
+        let alvo_ctx = teto_bytes.saturating_sub(fixo_min + reserva_min_fila);
+        if ped_usado.as_deref().map_or(0, str::len) > alvo_ctx / 2 {
+            ped_usado = ped_usado.map(|p| cortar_bytes_utf8(&p, alvo_ctx / 2).to_owned());
+        }
+        let sobra_res = alvo_ctx.saturating_sub(ped_usado.as_deref().map_or(0, str::len) + 64);
+        if res_usado.len() > sobra_res {
+            res_usado = cortar_bytes_utf8(&res_usado, sobra_res).to_owned();
+        }
+        overhead = juntar_base(
+            &res_usado,
+            ped_usado.as_deref(),
+            Some(&cab_fila),
+            &rodape_fila,
+        )
+        .len();
+    }
+
+    let orcamento_fila = teto_bytes.saturating_sub(overhead);
+    let cab_omitidos =
+        format!("Mensagens da fila que não couberam (limite de {teto_bytes} bytes):");
+    const RESERVA_CAUDA_OMITIDOS: usize = 160;
+
+    let mut blocos_preparados: Vec<(String, String)> = Vec::with_capacity(total);
+    for (idx, it) in itens.iter().enumerate() {
+        let pos = idx + 1;
+        let rotulo = rotulo_origem_fila(&it.origem);
+        let mut meta = format!("Fila {pos}/{total} · origem: {rotulo}");
+        if let Some(ref num) = it.numero_msg {
+            meta.push_str(&format!(" · {num}"));
+        }
+        if let Some(ref id) = it.item_id {
+            meta.push_str(&format!(" · item {id}"));
+        }
+        if it.anexos > 0 {
+            meta.push_str(&format!(" · {} anexo(s) não reenviado(s)", it.anexos));
+        }
+        let bloco = if it.texto.is_empty() {
+            format!("[{meta}]")
+        } else {
+            format!("[{meta}]\n{}", it.texto)
+        };
+        let linha_omit = format!(
+            "- Mensagem {pos}/{total} · origem: {rotulo}{}{} ({} bytes): não coube no limite de {teto_bytes} bytes.",
+            it.numero_msg
+                .as_deref()
+                .map_or_else(String::new, |n| format!(" · {n}")),
+            it.item_id
+                .as_deref()
+                .map_or_else(String::new, |id| format!(" · item {id}")),
+            it.texto.len(),
+        );
+        blocos_preparados.push((bloco, linha_omit));
+    }
+
+    let mut incluidos: Vec<String> = Vec::new();
+    let mut omitidos: Vec<(usize, String)> = Vec::new();
+    let mut itens_levados: Vec<String> = Vec::new();
+    let mut itens_omitidos: Vec<String> = Vec::new();
+    let mut bytes_incluidos = 0usize;
+    let mut bytes_omitidos_linhas = 0usize;
+
+    for (idx, (bloco, linha_omit)) in blocos_preparados.iter().enumerate() {
+        let it = &itens[idx];
+        let pos = idx + 1;
+        let extra_bloco = 2 + bloco.len();
+        // Se restam itens após este, reservamos espaço para avisar se eles não couberem.
+        let reserva_futuros = if idx + 1 < total {
+            let soma_fut: usize = blocos_preparados[idx + 1..]
+                .iter()
+                .map(|(_, l)| l.len() + 1)
+                .sum();
+            let bloco_aviso_fut =
+                cab_omitidos.len() + 3 + soma_fut.min(4_096) + RESERVA_CAUDA_OMITIDOS;
+            if omitidos.is_empty() {
+                bloco_aviso_fut
+            } else {
+                soma_fut.min(4_096) + RESERVA_CAUDA_OMITIDOS
+            }
+        } else {
+            0
+        };
+        let custo_omit_atual = if omitidos.is_empty() {
+            0
+        } else {
+            2 + cab_omitidos.len() + 1 + bytes_omitidos_linhas + RESERVA_CAUDA_OMITIDOS
+        };
+        if bytes_incluidos + extra_bloco + custo_omit_atual + reserva_futuros <= orcamento_fila {
+            incluidos.push(bloco.clone());
+            bytes_incluidos += extra_bloco;
+            if let Some(ref id) = it.item_id {
+                itens_levados.push(id.clone());
+            }
+        } else {
+            omitidos.push((pos, linha_omit.clone()));
+            bytes_omitidos_linhas += linha_omit.len() + 1;
+            if let Some(ref id) = it.item_id {
+                itens_omitidos.push(id.clone());
+            }
+        }
+    }
+
+    let mut secao_fila = cab_fila;
+    for b in &incluidos {
+        secao_fila.push_str("\n\n");
+        secao_fila.push_str(b);
+    }
+    if !omitidos.is_empty() {
+        let mut bloco_omit = format!("\n\n{cab_omitidos}");
+        let max_bloco_omit = teto_bytes.saturating_sub(
+            juntar_base(
+                &res_usado,
+                ped_usado.as_deref(),
+                Some(&secao_fila),
+                &rodape_fila,
+            )
+            .len(),
+        );
+        let mut mostradas = 0usize;
+        for (i, (_, linha)) in omitidos.iter().enumerate() {
+            let restam_depois = omitidos.len() - i - 1;
+            let reserva_cauda = if restam_depois > 0 {
+                RESERVA_CAUDA_OMITIDOS
+            } else {
+                0
+            };
+            if bloco_omit.len() + 1 + linha.len() + reserva_cauda <= max_bloco_omit {
+                bloco_omit.push('\n');
+                bloco_omit.push_str(linha);
+                mostradas += 1;
+            } else {
+                let faltam = omitidos.len() - mostradas;
+                let prim = omitidos[mostradas].0;
+                let ult = omitidos[omitidos.len() - 1].0;
+                let cauda = format!(
+                    "\n- ... e mais {faltam} mensagem(ns) da fila (posições {prim} a {ult}) não couberam no limite de {teto_bytes} bytes."
+                );
+                if bloco_omit.len() + cauda.len() <= max_bloco_omit {
+                    bloco_omit.push_str(&cauda);
+                }
+                break;
+            }
+        }
+        if bloco_omit.len() <= max_bloco_omit {
+            secao_fila.push_str(&bloco_omit);
+        }
+    }
+
+    let mut texto = juntar_base(
+        &res_usado,
+        ped_usado.as_deref(),
+        Some(&secao_fila),
+        &rodape_fila,
+    );
+    if texto.len() > teto_bytes {
+        texto = cortar_bytes_utf8(&texto, teto_bytes).to_owned();
+    }
+    ContinuidadeComFila {
+        texto,
+        itens_levados,
+        itens_omitidos,
+        total_itens: total,
+        total_omitidos: omitidos.len(),
+    }
+}
+
 async fn montar_contexto_continuidade_failover(
     srv: &Srv,
     sessao_id: &str,
@@ -3512,6 +3866,28 @@ async fn montar_contexto_continuidade_failover(
     provedor_destino: &str,
     modelo_destino: Option<&str>,
 ) -> String {
+    montar_contexto_continuidade_com_fila(
+        srv,
+        sessao_id,
+        no_id,
+        provedor_antes,
+        provedor_destino,
+        modelo_destino,
+        &Value::Null,
+    )
+    .await
+    .texto
+}
+
+async fn montar_contexto_continuidade_com_fila(
+    srv: &Srv,
+    sessao_id: &str,
+    no_id: &str,
+    provedor_antes: &str,
+    provedor_destino: &str,
+    modelo_destino: Option<&str>,
+    sess_old: &Value,
+) -> ContinuidadeComFila {
     // Inclui tanto `mensagem.pedaco` (respostas do agente) quanto `turno.inicio` (mensagens reais
     // enviadas pela pessoa / colega / rotina em `dados.pedido.texto`), filtrando antes do LIMIT
     // para que centenas de eventos `ferramenta`/`uso` não apaguem o último pedido da pessoa.
@@ -3649,14 +4025,15 @@ async fn montar_contexto_continuidade_failover(
             let p_corte = nucleo_arquivos_eventos::texto::cortar_chars(p, 2_500, true);
             format!("Última mensagem enviada pela pessoa antes do limite:\n{p_corte}")
         });
-    match (resumo.is_empty(), destaque_pedido) {
-        (true, None) => format!("{cab}\n\n{rodape}"),
-        (true, Some(ped)) => format!("{cab}\n\n{ped}\n\n{rodape}"),
-        (false, None) => format!("{cab}\n\nContexto recente da conversa anterior:\n{resumo}\n\n{rodape}"),
-        (false, Some(ped)) => {
-            format!("{cab}\n\nContexto recente da conversa anterior:\n{resumo}\n\n{ped}\n\n{rodape}")
-        }
-    }
+    let itens_fila = extrair_itens_fila_sessao(sess_old);
+    compor_continuidade_com_fila(
+        &cab,
+        &resumo,
+        destaque_pedido.as_deref(),
+        rodape,
+        &itens_fila,
+        srv.cfg.limites.texto_bytes,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3704,13 +4081,14 @@ async fn executar_troca_outro_agente_failover(
         "colega"
     };
 
-    let texto_cont = montar_contexto_continuidade_failover(
+    let cont_fila = montar_contexto_continuidade_com_fila(
         srv,
         sessao_id,
         no_id,
         provedor_antes,
         op_agente,
         op_modelo,
+        &sess_old,
     )
     .await;
 
@@ -3718,7 +4096,7 @@ async fn executar_troca_outro_agente_failover(
         "agente": op_agente,
         "modo": { "classe": classe_dest.as_str() },
         "primeiro_pedido": {
-            "texto": texto_cont,
+            "texto": cont_fila.texto,
             "origem": origem_cont,
         },
     });
@@ -3953,6 +4331,27 @@ async fn executar_troca_outro_agente_failover(
                 e.mensagem
             ));
         }
+        // Dúvidas guardadas na fila da sessão antiga: as que couberam no pedido de abertura da
+        // nova sessão passam a `entregue`; as que não couberam (ou não estavam na cópia) voltam
+        // a `respondida` para o passo entregar na sessão nova, nunca presas na antiga fechada.
+        let todos_levados = cont_fila.total_itens > 0 && cont_fila.total_omitidos == 0;
+        if let Err(e) = n
+            .regras
+            .duvidas_guardadas_na_troca_de_sessao(
+                sessao_id,
+                &nova_sessao,
+                &cont_fila.itens_levados,
+                todos_levados,
+                "servidor",
+                agora.saturating_mul(1000),
+            )
+            .await
+        {
+            util::registrar(&format!(
+                "conciliar dúvidas guardadas na troca cross-motor ({sessao_id} -> {nova_sessao}): {}",
+                e.mensagem
+            ));
+        }
     }
 
     crate::reserva_modelos::atualizar_reserva_da_sessao(
@@ -3967,10 +4366,22 @@ async fn executar_troca_outro_agente_failover(
 
     let sid_old = sessao_id.to_owned();
     let sid_new = nova_sessao.clone();
+    let fila_levada_reg = if cont_fila.total_itens > 0 {
+        Some(json!({
+            "itens": cont_fila.itens_levados,
+            "omitidos": cont_fila.itens_omitidos,
+            "todos": cont_fila.total_omitidos == 0,
+        }))
+    } else {
+        None
+    };
     let _ = srv.banco.transacao(move |tx| {
         if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &sid_old)? {
             s["substituida_por"] = json!(sid_new);
             s["estado"] = json!("fechada");
+            if let Some(ref fl) = fila_levada_reg {
+                s["fila_levada_na_troca"] = fl.clone();
+            }
             banco::gravar(tx, SESSOES, &sid_old, &s)?;
         }
         Ok(())
@@ -6655,5 +7066,92 @@ mod testes {
         let (rec, lista) = extrair_opcao_indisponivel(&err_409).expect("parse 409");
         assert_eq!(rec, "esforco");
         assert_eq!(lista, ofer);
+    }
+
+    #[test]
+    fn continuidade_com_fila_preserva_ordem_origens_e_avisa_o_que_nao_coube() {
+        assert_eq!(
+            extrair_numero_mensagem("Resposta à dúvida #102833: Pode subir").as_deref(),
+            Some("dúvida #102833")
+        );
+        assert_eq!(
+            extrair_numero_mensagem("[MENSAGEM #106351 de @dev-nota]").as_deref(),
+            Some("mensagem #106351")
+        );
+        assert_eq!(
+            extrair_numero_mensagem("[REPASSE #106432 de @dev-infra]").as_deref(),
+            Some("repasse #106432")
+        );
+
+        let sess = json!({
+            "fila": {
+                "itens": [
+                    { "item": "i-2", "posicao": 2, "origem": "colega", "texto": "[MENSAGEM #106351] Recado" },
+                    { "item": "i-1", "posicao": 1, "origem": "pessoa", "texto": "Resposta à dúvida #102833" },
+                    { "item": "i-4", "posicao": 4, "origem": "aplicativo", "texto": "Aviso interno" },
+                    { "item": "i-3", "posicao": 3, "origem": "rotina", "texto": "[orquestrador · agendado #77]" }
+                ]
+            }
+        });
+        let itens = extrair_itens_fila_sessao(&sess);
+        assert_eq!(
+            itens
+                .iter()
+                .filter_map(|i| i.item_id.as_deref())
+                .collect::<Vec<_>>(),
+            vec!["i-1", "i-2", "i-3", "i-4"]
+        );
+
+        let tudo = compor_continuidade_com_fila("CAB", "RES", None, "FIM", &itens, 200_000);
+        assert_eq!(tudo.total_itens, 4);
+        assert_eq!(tudo.itens_levados, vec!["i-1", "i-2", "i-3", "i-4"]);
+        assert!(tudo.itens_omitidos.is_empty());
+        let p1 = tudo
+            .texto
+            .find("Fila 1/4 · origem: pessoa")
+            .expect("item 1");
+        let p2 = tudo
+            .texto
+            .find("Fila 2/4 · origem: colega (não é palavra de uma pessoa)")
+            .expect("item 2");
+        let p3 = tudo
+            .texto
+            .find("Fila 3/4 · origem: rotina (não é palavra de uma pessoa)")
+            .expect("item 3");
+        let p4 = tudo
+            .texto
+            .find("Fila 4/4 · origem: aplicativo (não é palavra de uma pessoa)")
+            .expect("item 4");
+        assert!(p1 < p2 && p2 < p3 && p3 < p4);
+
+        // Quando um item grande estoura o teto, o texto cabe no teto e cita o número da mensagem.
+        let itens_estouro = vec![
+            ItemFilaContinuidade {
+                item_id: Some("i-curto".to_owned()),
+                origem: "pessoa".to_owned(),
+                texto: "Curta".to_owned(),
+                anexos: 0,
+                numero_msg: None,
+            },
+            ItemFilaContinuidade {
+                item_id: Some("i-grande".to_owned()),
+                origem: "colega".to_owned(),
+                texto: format!("[MENSAGEM #106351] {}", "x".repeat(2_000)),
+                anexos: 0,
+                numero_msg: Some("mensagem #106351".to_owned()),
+            },
+        ];
+        let corte = compor_continuidade_com_fila("CAB", "RES", None, "FIM", &itens_estouro, 900);
+        assert!(corte.texto.len() <= 900, "len={}", corte.texto.len());
+        assert_eq!(corte.itens_levados, vec!["i-curto"]);
+        assert_eq!(corte.itens_omitidos, vec!["i-grande"]);
+        assert!(corte.texto.contains("Curta"), "{}", corte.texto);
+        assert!(
+            corte.texto.contains("mensagem #106351")
+                && corte.texto.contains("i-grande")
+                && corte.texto.contains("não coube"),
+            "{}",
+            corte.texto
+        );
     }
 }
