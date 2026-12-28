@@ -8075,6 +8075,13 @@ pub(crate) async fn criar_servidor_operador(
         .unwrap_or(0);
     let impressao_digital_sha256 = srv_obj_str(obj, "impressao_digital_sha256");
     let host_key_algoritmo = srv_obj_str(obj, "host_key_algoritmo");
+    if let Some(ref fp) = impressao_digital_sha256 {
+        nucleo_servidores::dominio::modelo::validar_host_key_sha256(fp).map_err(erro_recusa)?;
+    }
+    if let Some(ref alg) = host_key_algoritmo {
+        nucleo_servidores::dominio::modelo::validar_algoritmo_host_key(alg, false)
+            .map_err(erro_recusa)?;
+    }
 
     if transporte == ModoTransporte::CloudflaredAccess && hostname_access.is_none() {
         return Err(erro_codigo(
@@ -8231,8 +8238,10 @@ pub(crate) async fn criar_servidor_operador(
         tags,
         visibilidade_pessoas,
         intervalo_sonda_s,
-        impressao_digital_sha256,
-        host_key_algoritmo,
+        // C13-12.2: o cadastro sempre nasce em `aguardando_chave` (sem pin inline no repositório);
+        // se a pessoa aprovou também a impressão digital, confirmamos no passo 2 abaixo com sonda real.
+        impressao_digital_sha256: None,
+        host_key_algoritmo: None,
     };
 
     let s = match est
@@ -8267,6 +8276,51 @@ pub(crate) async fn criar_servidor_operador(
     srv.banco
         .auditar(json!({"tipo": "servidor.cadastro", "servidor_id": s.id, "por": pessoa}));
     emitir_estado(srv, &s, None).await;
+
+    if let Some(ref fp) = impressao_digital_sha256 {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            confirmar_chave_operador(
+                srv,
+                pessoa,
+                &s.id,
+                fp,
+                host_key_algoritmo.as_deref(),
+                Some("confirmada no cadastro aprovado"),
+                false,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(conf)) => {
+                return Ok(json!({
+                    "ok": true,
+                    "servidor": conf["servidor"],
+                    "chave_publica_openssh": publica,
+                    "host_key_confirmada": true,
+                }));
+            }
+            Ok(Err(e)) => {
+                return Ok(json!({
+                    "ok": true,
+                    "servidor": visao_servidor(&s, PerfilAcesso::Operar, Vec::new()),
+                    "chave_publica_openssh": publica,
+                    "host_key_confirmada": false,
+                    "aviso_host_key": e.mensagem,
+                }));
+            }
+            Err(_) => {
+                return Ok(json!({
+                    "ok": true,
+                    "servidor": visao_servidor(&s, PerfilAcesso::Operar, Vec::new()),
+                    "chave_publica_openssh": publica,
+                    "host_key_confirmada": false,
+                    "aviso_host_key": "Servidor cadastrado, mas a verificação automática da host key excedeu 15 s; confirme a chave quando o servidor estiver acessível.",
+                }));
+            }
+        }
+    }
+
     Ok(json!({
         "ok": true,
         "servidor": visao_servidor(&s, PerfilAcesso::Operar, Vec::new()),
@@ -8772,9 +8826,18 @@ async fn preparar_mutacao_admin_chat_servidor(
                 carga["passphrase"] = json!(pp);
                 params["passphrase_fonte"] = json!("literal (redigida)");
             }
+            if let Some(fp) = srv_obj_str(obj, "impressao_digital_sha256") {
+                nucleo_servidores::dominio::modelo::validar_host_key_sha256(&fp)?;
+            }
+            if let Some(alg) = srv_obj_str(obj, "host_key_algoritmo") {
+                nucleo_servidores::dominio::modelo::validar_algoritmo_host_key(&alg, false)?;
+            }
             let titulo = format!("Cadastrar servidor SSH: {slug}");
+            let sufixo_hk = srv_obj_str(obj, "impressao_digital_sha256")
+                .map(|fp| format!(", host_key={fp}"))
+                .unwrap_or_default();
             let previa = format!(
-                "Criar servidor SSH \"{nome}\" ({slug}): {usuario}@{host}:{porta} via {transporte} (ambiente={ambiente}, chave={origem})."
+                "Criar servidor SSH \"{nome}\" ({slug}): {usuario}@{host}:{porta} via {transporte} (ambiente={ambiente}, chave={origem}{sufixo_hk})."
             );
             Ok((titulo, previa, params, carga))
         }

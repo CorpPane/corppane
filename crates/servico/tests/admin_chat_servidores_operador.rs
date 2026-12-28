@@ -438,6 +438,87 @@ async fn mcp_servidor_gerenciar_s24_direto_e_travas() {
             .unwrap();
     assert_eq!(n_depois, 1);
 
+    // 1b. Criar via S-24 informando impressao_digital_sha256 + host_key_algoritmo não falha com
+    //     `servidor.pin_inline_proibido`: mostra o pin na prévia, cadastra em 2 passos e mantém
+    //     o servidor criado em `aguardando_chave` se a sonda da host key não alcançar o host.
+    let fp_teste = "SHA256:pFyPPf4oCPFW1SilUFemC0jjJqjlCpz0UPfhad1OHZo";
+    let res_hk = amb
+        .nucleo
+        .mcp
+        .chamar_ferramenta(
+            &ctx_ana(42),
+            "servidor_gerenciar",
+            json!({
+                "acao": "criar",
+                "nome": "GCP Build1",
+                "slug": "gcp-build1-teste",
+                "ambiente": "producao",
+                "transporte": "direto",
+                "host": "127.0.0.1",
+                "porta": 1,
+                "permitir_destino_privado": true,
+                "permitir_loopback": true,
+                "usuario_remoto": "leo",
+                "origem_chave": "gerada_cofre",
+                "impressao_digital_sha256": fp_teste,
+                "host_key_algoritmo": "ssh-ed25519"
+            }),
+        )
+        .await
+        .expect("criar servidor com host key via S-24");
+    let v_hk: Value = serde_json::from_str(&res_hk).unwrap();
+    assert_eq!(v_hk["ok"], true, "{v_hk}");
+    let pedido_hk = v_hk["pedido_id"].as_str().unwrap().to_owned();
+    let r_env_hk = http_req(
+        amb.porta,
+        "GET",
+        "/api/v1/por-ti/envios",
+        &[("Authorization", &auth_ana)],
+        None,
+    )
+    .await;
+    let envio_hk = r_env_hk.json["envios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"].as_str() == Some(&pedido_hk))
+        .expect("envio_hk listado");
+    assert!(
+        envio_hk["previa"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(fp_teste),
+        "prévia deve exibir a host key aprovada: {envio_hk}"
+    );
+    let resumo_hk = envio_hk["resumo"].as_str().unwrap().to_owned();
+    let r_ok_hk = http_req(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/por-ti/envios/{pedido_hk}/responder"),
+        &[
+            ("Authorization", &auth_ana),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "idem-srv-s24-hk"),
+        ],
+        Some(&json!({
+            "decisao": "confirmar",
+            "resumo": resumo_hk,
+            "origem_entrada": "app"
+        })),
+    )
+    .await;
+    assert_eq!(r_ok_hk.status, 200, "{}", r_ok_hk.bruto);
+    assert_eq!(r_ok_hk.json["envio"]["resultado"]["ok"], true);
+    assert_eq!(r_ok_hk.json["envio"]["resultado"]["host_key_confirmada"], false);
+    assert!(r_ok_hk.json["envio"]["resultado"]["aviso_host_key"].is_string());
+    let n_hk: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM servidores_ssh WHERE slug = 'gcp-build1-teste'",
+    )
+    .fetch_one(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+    assert_eq!(n_hk, 1);
+
     // 2. Ativa opt-in admin_chat_direto = true.
     let r_get = http_req(
         amb.porta,
