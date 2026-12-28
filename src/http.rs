@@ -8,6 +8,7 @@ use rustls_pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
 use crate::tls;
 
@@ -28,11 +29,36 @@ impl Resposta {
     }
 }
 
+/// Por que o pedido ficou sem resposta.
+#[derive(Debug)]
+pub struct Falha {
+    pub motivo: String,
+    /// O pedido já tinha começado a sair: o servidor pode ter recebido e feito.
+    pub saiu: bool,
+}
+
 pub async fn post(
     url: &str,
     cabecalhos: &[(String, String)],
     corpo: &[u8],
-) -> Result<Resposta, String> {
+) -> Result<Resposta, Falha> {
+    let (mut s, cabeca) = ligar(url, cabecalhos, corpo.len())
+        .await
+        .map_err(|motivo| Falha {
+            motivo,
+            saiu: false,
+        })?;
+    trocar(&mut s, &cabeca, corpo)
+        .await
+        .map_err(|motivo| Falha { motivo, saiu: true })
+}
+
+/// Liga com o servidor e monta a cabeça do pedido. Daqui não sai nada dele.
+async fn ligar(
+    url: &str,
+    cabecalhos: &[(String, String)],
+    tamanho: usize,
+) -> Result<(TlsStream<TcpStream>, String), String> {
     let (host, porta, caminho) = tls::separar_endereco(url).ok_or("endereço inválido")?;
     if !url.starts_with("https://") {
         return Err("só https".into());
@@ -46,19 +72,27 @@ pub async fn post(
     .await
     .map_err(|_| "tempo esgotado ao conectar".to_owned())?
     .map_err(|e| e.to_string())?;
-    let mut s = TlsConnector::from(cfg)
+    let s = TlsConnector::from(cfg)
         .connect(nome, tcp)
         .await
         .map_err(|e| format!("TLS: {e}"))?;
     let mut pedido = format!(
-        "POST {caminho} HTTP/1.1\r\nHost: {host}:{porta}\r\nConnection: close\r\nContent-Length: {}\r\n",
-        corpo.len()
+        "POST {caminho} HTTP/1.1\r\nHost: {host}:{porta}\r\nConnection: close\r\nContent-Length: {tamanho}\r\n"
     );
     for (k, v) in cabecalhos {
         pedido.push_str(&format!("{k}: {v}\r\n"));
     }
     pedido.push_str("\r\n");
-    s.write_all(pedido.as_bytes())
+    Ok((s, pedido))
+}
+
+/// Manda o pedido e lê a resposta. Falha daqui não diz se o servidor o fez.
+async fn trocar(
+    s: &mut TlsStream<TcpStream>,
+    cabeca: &str,
+    corpo: &[u8],
+) -> Result<Resposta, String> {
+    s.write_all(cabeca.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
     s.write_all(corpo).await.map_err(|e| e.to_string())?;

@@ -557,6 +557,7 @@ Implementação de referência: `src/resumo.rs`. Leitura dos bytes crus: `motor_
   - Consultas (`tools/list` e semelhantes): saem de novo.
   - Agente encerrado, ou os 15 minutos vencidos: o `ponte-mcp` sai.
 - Com o adaptador do Claude, a configuração de servidores MCP vai ao CLI pela entrada padrão, porque o motor usa o CLI que vem com o adaptador e tira `CLAUDE_CODE_EXECUTABLE` do ambiente (M-51, tabela de agentes). Mesmo assim, ela não teria segredo.
+- **Queda no repasse:** o motor repete o pedido até duas vezes (depois de 350 ms e de 1,1 s) quando a conexão cai antes de ele sair, ou quando ele só consulta (tudo o que não é `tools/call`). `tools/call` que já tinha saído não se repete: volta como erro MCP `-32002`, dizendo que ela pode ter sido feita.
 
 ### 7.4 Renovação
 

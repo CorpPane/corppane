@@ -33,6 +33,9 @@ use crate::http;
 use crate::nucleo::Motor;
 use crate::ponte_cliente;
 
+/// Vai no erro da `tools/call` que caiu depois de sair.
+const PODE_TER_SIDO_FEITA: &str = ". A chamada pode ter sido feita: confira antes de repetir.";
+
 struct EntradaPronta {
     tx: watch::Sender<Option<Instant>>,
     // Mantém ao menos um receptor vivo para que `tx.send(None | Some(_))` sempre atualize
@@ -518,7 +521,8 @@ async fn atender(m: Arc<Motor>, chave: (String, String), s: <Local as PonteLocal
                     if let Some(sid) = &sessao_mcp {
                         cab.push(("Mcp-Session-Id".to_owned(), sid.clone()));
                     }
-                    match post_com_retentativa(&c.url, &cab, linha.as_bytes()).await {
+                    let consulta = msg["method"].as_str().is_some_and(|m| m != "tools/call");
+                    match post_com_retentativa(&c.url, &cab, linha.as_bytes(), consulta).await {
                         Ok(resp) => {
                             if let Some(sid) = resp.cabecalho("mcp-session-id") {
                                 sessao_mcp = Some(sid.to_owned());
@@ -540,23 +544,16 @@ async fn atender(m: Arc<Motor>, chave: (String, String), s: <Local as PonteLocal
                                 mensagens_da_resposta(&resp)
                             }
                         }
-                        Err(e) => {
-                            let e = m.mascara.texto(&e).unwrap_or(e);
-                            eprintln!(
-                                "motor: ponte-mcp [{}:{}] falha ao falar com o servidor de ferramentas: {e}",
-                                chave.0, chave.1
+                        Err(f) => {
+                            let motivo = m.mascara.texto(&f.motivo).unwrap_or(f.motivo);
+                            let mut e = format!(
+                                "falha ao falar com o servidor de ferramentas: {motivo}"
                             );
-                            id.iter()
-                                .map(|i| {
-                                    erro_mcp(
-                                        i,
-                                        -32002,
-                                        &format!(
-                                            "falha ao falar com o servidor de ferramentas: {e}"
-                                        ),
-                                    )
-                                })
-                                .collect()
+                            if f.saiu && !consulta {
+                                e.push_str(PODE_TER_SIDO_FEITA);
+                            }
+                            eprintln!("motor: ponte-mcp [{}:{}] {e}", chave.0, chave.1);
+                            id.iter().map(|i| erro_mcp(i, -32002, &e)).collect()
                         }
                     }
                 }
@@ -594,27 +591,27 @@ fn erro_transporte_repetivel(e: &str) -> bool {
         || l.contains("tempo esgotado ao conectar")
 }
 
+/// A queda passageira se repete, menos a da `tools/call` que já saiu: ela pode ter sido
+/// feita, e repetida faria duas vezes.
+fn pode_repetir(f: &http::Falha, consulta: bool) -> bool {
+    (consulta || !f.saiu) && erro_transporte_repetivel(&f.motivo)
+}
+
 async fn post_com_retentativa(
     url: &str,
     cab: &[(String, String)],
     corpo: &[u8],
-) -> Result<http::Resposta, String> {
-    const ATRASOS_MS: [u64; 2] = [350, 1_100];
-    let mut ultimo_erro = String::new();
-    for tentativa in 0..=ATRASOS_MS.len() {
+    consulta: bool,
+) -> Result<http::Resposta, http::Falha> {
+    for atraso_ms in [350, 1_100] {
         match http::post(url, cab, corpo).await {
-            Ok(resp) => return Ok(resp),
-            Err(e) => {
-                let repetir = tentativa < ATRASOS_MS.len() && erro_transporte_repetivel(&e);
-                ultimo_erro = e;
-                if !repetir {
-                    return Err(ultimo_erro);
-                }
-                tokio::time::sleep(Duration::from_millis(ATRASOS_MS[tentativa])).await;
+            Err(f) if pode_repetir(&f, consulta) => {
+                tokio::time::sleep(Duration::from_millis(atraso_ms)).await;
             }
+            r => return r,
         }
     }
-    Err(ultimo_erro)
+    http::post(url, cab, corpo).await
 }
 
 fn mensagens_da_resposta(r: &http::Resposta) -> Vec<Value> {
@@ -660,6 +657,8 @@ pub fn rodar_cliente(pastas: &Pastas, sessao: &str, servidor: &str) -> std::io::
 
 #[cfg(test)]
 mod testes {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
 
     #[test]
@@ -670,6 +669,46 @@ mod testes {
         assert!(erro_transporte_repetivel("tempo esgotado ao conectar"));
         assert!(!erro_transporte_repetivel("endereço inválido"));
         assert!(!erro_transporte_repetivel("resposta grande demais"));
+    }
+
+    #[test]
+    fn chamada_que_ja_saiu_nao_se_repete() {
+        let falha = |motivo: &str, saiu| http::Falha {
+            motivo: motivo.to_owned(),
+            saiu,
+        };
+        // O mesmo texto, antes e depois de sair.
+        let queda = "Connection reset by peer (os error 104)";
+        assert!(pode_repetir(&falha(queda, false), false));
+        assert!(!pode_repetir(&falha(queda, true), false));
+        assert!(!pode_repetir(&falha("resposta sem cabeçalho", true), false));
+        // O que só consulta se repete nos dois casos.
+        assert!(pode_repetir(&falha(queda, true), true));
+        assert!(pode_repetir(&falha("resposta sem cabeçalho", true), true));
+        // Erro que não passa sozinho não se repete nem em consulta.
+        assert!(!pode_repetir(&falha("endereço inválido", false), true));
+    }
+
+    /// Conexão que cai no aperto de mão: nada saiu, e até a `tools/call` se repete.
+    #[tokio::test]
+    async fn chamada_que_nao_saiu_se_repete() {
+        let ouvinte = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "https://localhost:{}/mcp",
+            ouvinte.local_addr().unwrap().port()
+        );
+        let conexoes = Arc::new(AtomicUsize::new(0));
+        let vistas = conexoes.clone();
+        let servidor = tokio::spawn(async move {
+            while ouvinte.accept().await.is_ok() {
+                vistas.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let r = post_com_retentativa(&url, &[], b"{}", false).await;
+        servidor.abort();
+        let f = r.err().expect("não havia quem respondesse");
+        assert!(!f.saiu && f.motivo.starts_with("TLS:"), "{f:?}");
+        assert_eq!(conexoes.load(Ordering::SeqCst), 3);
     }
 
     fn registrar_teste(sessao: &str, servidor: &str) -> watch::Sender<Option<Instant>> {

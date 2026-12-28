@@ -821,6 +821,8 @@ impl ServidorFalso {
 pub struct FerramentasFalso {
     pub porta: u16,
     pub chamadas: Arc<Mutex<Vec<Value>>>,
+    /// Métodos cujo próximo pedido é anotado e fica sem resposta: a conexão cai.
+    pub calar: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl FerramentasFalso {
@@ -831,7 +833,9 @@ impl FerramentasFalso {
         let f = FerramentasFalso {
             porta,
             chamadas: chamadas.clone(),
+            calar: Arc::default(),
         };
+        let calar = f.calar.clone();
         let tls = acceptor(cert);
         let url = f.url();
         tokio::spawn(async move {
@@ -840,6 +844,7 @@ impl FerramentasFalso {
                     break;
                 };
                 let (tls, srv, ch, url) = (tls.clone(), srv.clone(), chamadas.clone(), url.clone());
+                let calar = calar.clone();
                 tokio::spawn(async move {
                     let Ok(mut s) = tls.accept(tcp).await else {
                         return;
@@ -931,6 +936,13 @@ impl FerramentasFalso {
                         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nMcp-Session-Id: sessao-mcp-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{corpo}",
                         corpo.len()
                     );
+                    {
+                        let mut calar = calar.lock().unwrap();
+                        if let Some(i) = calar.iter().position(|m| pedido["method"] == *m) {
+                            calar.remove(i);
+                            return;
+                        }
+                    }
                     let _ = s.write_all(r.as_bytes()).await;
                     let _ = s.shutdown().await;
                 });
