@@ -1653,7 +1653,7 @@ const TETO_RETRATO_NO: usize = 256 * 1024;
 /// O retrato completo só chega pelo comando `no.estado` (o evento de 30 s é o reduzido):
 /// guarda-o no registro do nó, junto do último sinal de vida, sem mexer em `sinal_de_vida`
 /// (que é hora de evento) nem em `ultimo_seq`. Falha só registra: a resposta já saiu do nó.
-fn guardar_retrato_completo(srv: &Srv, no: &str, retrato: &Value) {
+pub(crate) fn guardar_retrato_completo(srv: &Srv, no: &str, retrato: &Value) {
     if !retrato.is_object() || retrato.to_string().len() > TETO_RETRATO_NO {
         return;
     }

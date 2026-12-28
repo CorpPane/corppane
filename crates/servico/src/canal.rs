@@ -772,6 +772,43 @@ async fn contrato(srv: &Arc<Srv>, mut ws: Ws, exportado: [u8; 32], ola: &Value) 
             }
         }
         srv.notificar_abertura(&no);
+        // Hidrata o retrato completo (`agentes`, `politica`, `perfis`, `voz`) assim que o nó
+        // conecta, sem depender de alguém abrir a tela de Máquinas antes da distribuição decidir.
+        if !incompativel {
+            let srv_est = Arc::clone(&srv);
+            let no_est = no.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if !srv_est
+                    .conexao(&no_est)
+                    .is_some_and(|c| c.geracao == geracao)
+                {
+                    return;
+                }
+                if let Ok(crate::comandos::Resultado::Resposta(v)) = crate::comandos::encaminhar(
+                    &srv_est,
+                    &no_est,
+                    "no.estado",
+                    json!({}),
+                    None,
+                    Duration::from_secs(10),
+                )
+                .await
+                    && v["ok"] == true
+                    && v["resultado"].is_object()
+                {
+                    crate::api::guardar_retrato_completo(&srv_est, &no_est, &v["resultado"]);
+                    crate::nos_metricas::registrar_de_no_estado(&srv_est, &no_est, &v["resultado"])
+                        .await;
+                    crate::distribuicao_rotas::vincular_areas_padrao_do_no(
+                        &srv_est,
+                        &no_est,
+                        &v["resultado"],
+                    )
+                    .await;
+                }
+            });
+        }
         laco(
             srv,
             &mut ws,

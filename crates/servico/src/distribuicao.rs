@@ -425,6 +425,9 @@ pub struct Pedido {
     pub incluir_autorizados: bool,
     /// Quantas sessões a pessoa ainda pode ter em nós que não são dela (3.6).
     pub vagas_em_nos_alheios: u32,
+    /// Quando o nó de `Casa` (nova conversa sem `no_referencia`) já está `Ocupado`,
+    /// redistribui proativamente para outro nó elegível que esteja `Livre`.
+    pub balancear_casa_ocupada: bool,
 }
 
 /// Por que um nó ficou de fora (ordem dos filtros).
@@ -704,7 +707,29 @@ pub fn decidir(p: &Pedido, candidatos: &[Candidato]) -> Decisao {
         .filter(|(c, a)| *a != Afinidade::Nenhuma && filtro_base(c).is_none())
         .collect();
     com_afinidade.sort_by(|(a, x), (b, y)| x.cmp(y).then_with(|| a.no.cmp(&b.no)));
-    let preferido = com_afinidade.first().map(|(c, _)| *c);
+    let preferido_par = com_afinidade.first().copied();
+    let preferido = preferido_par.map(|(c, _)| c);
+    let afinidade_preferido = preferido_par.map(|(_, a)| a);
+
+    // Balanceamento proativo: quando o nó de `Casa` (nova conversa sem `no_referencia`) já está
+    // `Ocupado` e há outro nó elegível `Livre`, redistribui antes de a casa saturar.
+    if p.balancear_casa_ocupada
+        && afinidade_preferido == Some(Afinidade::Casa)
+        && preferido.is_some_and(|c| c.conectado && matches!(c.carga, EstadoCarga::Ocupado { .. }))
+    {
+        let livres = ordem
+            .iter()
+            .copied()
+            .filter(|c| Some(c.no.as_str()) != preferido.map(|x| x.no.as_str()))
+            .filter(|c| filtro_alternativa(c, p).is_none())
+            .filter(|c| matches!(c.carga, EstadoCarga::Livre { .. }));
+        if let Some(alt) = melhor_alternativa(livres) {
+            return feito(Resultado::Escolhido {
+                no: alt.no.clone(),
+                motivo: motivo::REDISTRIBUIDO,
+            });
+        }
+    }
 
     // Fica nele enquanto não está saturado. Carga desconhecida aqui é o comportamento de
     // hoje (o trabalho já era dele), mas precisa de conexão.
@@ -1091,6 +1116,7 @@ mod tests {
             no_referencia: None,
             incluir_autorizados: false,
             vagas_em_nos_alheios: 4,
+            balancear_casa_ocupada: false,
         }
     }
 
@@ -1394,5 +1420,41 @@ mod tests {
         let pc_aud = d.candidatos.iter().find(|c| c.no == "no-pc").unwrap();
         assert_eq!(vps_aud.afinidade, Afinidade::UnicoProprio);
         assert_eq!(pc_aud.excluido_por, Some(Exclusao::Conta));
+    }
+
+    #[test]
+    fn balanceamento_proativo_casa_ocupada_redistribui_para_livre_sem_quebrar_referencia() {
+        let mut casa_ocup = no("vps", EstadoCarga::Ocupado { folga: 0.18 });
+        casa_ocup.casa = true;
+        let pc_livre = no("pc", livre(0.91));
+        let nb_livre = no("nb", livre(0.70));
+        let pc_ocup = no("pc", EstadoCarga::Ocupado { folga: 0.40 });
+
+        let p_bal = Pedido {
+            balancear_casa_ocupada: true,
+            ..auto()
+        };
+        // Casa ocupada + alternativas livres: redistribui proativamente para o livre com maior folga.
+        let d = decidir(&p_bal, &[casa_ocup.clone(), nb_livre, pc_livre.clone()]);
+        assert_eq!(d.resultado, escolhido("pc", motivo::REDISTRIBUIDO));
+
+        // Casa ocupada + só alternativa também ocupada: mantém na casa.
+        let d_sem_livre = decidir(&p_bal, &[casa_ocup.clone(), pc_ocup]);
+        assert_eq!(d_sem_livre.resultado, escolhido("vps", motivo::AFINIDADE));
+
+        // Casa livre: mantém na casa mesmo com outra máquina ainda mais livre.
+        let mut casa_livre = no("vps", livre(0.55));
+        casa_livre.casa = true;
+        let d_livre = decidir(&p_bal, &[casa_livre, pc_livre.clone()]);
+        assert_eq!(d_livre.resultado, escolhido("vps", motivo::AFINIDADE));
+
+        // Referência (subchat/mesma conversa) ocupada: permanece no nó de referência.
+        let p_ref = Pedido {
+            no_referencia: Some("vps".into()),
+            balancear_casa_ocupada: true,
+            ..auto()
+        };
+        let d_ref = decidir(&p_ref, &[casa_ocup, pc_livre]);
+        assert_eq!(d_ref.resultado, escolhido("vps", motivo::AFINIDADE));
     }
 }

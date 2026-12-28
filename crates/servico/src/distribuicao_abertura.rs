@@ -53,6 +53,9 @@ pub struct ConfigDistribuicao {
     pub graca_queda_min: u32,
     /// Sessões que a pessoa pode ter em nós de que não é dona (3.6).
     pub teto_redistribuicao_por_pessoa: u32,
+    /// Redistribuir proativamente novas conversas (sem `no_referencia`) quando o nó de `Casa`
+    /// já está `Ocupado` e há outro nó elegível `Livre`.
+    pub balancear_ocupado: bool,
     /// Limiares da carga (3.2).
     pub limiares: Limiares,
 }
@@ -64,6 +67,7 @@ impl Default for ConfigDistribuicao {
             max_nos_por_abertura: 3,
             graca_queda_min: 10,
             teto_redistribuicao_por_pessoa: 4,
+            balancear_ocupado: true,
             limiares: Limiares::default(),
         }
     }
@@ -730,6 +734,7 @@ pub async fn juntar(
         vagas_em_nos_alheios: cfg
             .teto_redistribuicao_por_pessoa
             .saturating_sub(em_alheios),
+        balancear_casa_ocupada: cfg.balancear_ocupado,
     };
     Ok((pedido, candidatos))
 }
@@ -1554,6 +1559,7 @@ mod testes {
             no_referencia: None,
             incluir_autorizados: false,
             vagas_em_nos_alheios: 4,
+            balancear_casa_ocupada: false,
         };
         let d_auto = distribuicao::decidir(&pedido_auto, &[vps_livre.clone(), pc_livre.clone()]);
         assert_eq!(
