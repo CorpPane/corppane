@@ -3091,7 +3091,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3b-equipe.css",
-        "c54c35eaeaa4a0fae2079fcdb6c0a746d2c3e196f6c8ae4f442ae1f0d0de87e2",
+        "f274ce2b2a3f9917d9cc2599917825f9d10632970aea92da265096e7ed4ae239",
     ),
     (
         "ativos/css/lazy/n3b-maquinas.css",
@@ -3495,7 +3495,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3b-equipe-mais.js",
-        "5ac1f16cb449a6b5647c0bec4fe42377ef49c6fd00ddced36ceeb9dbd1dd7007",
+        "3a15ec11bb55b210cea670e593b65aaa5d44d0dda68657be8aa9b3ba96a359bc",
     ),
     (
         "ativos/js/lazy/n3b-maquinas.js",

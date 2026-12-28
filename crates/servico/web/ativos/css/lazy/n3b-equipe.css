@@ -104,8 +104,9 @@
 .mod-fonte-item a:hover { text-decoration: underline; }
 .mod-fonte-simples { margin: 0; }
 .mod-versoes-novas { border-color: var(--marca-linha); background: var(--marca-suave); }
-.mod-versoes-lista { display: flex; flex-direction: column; gap: 6px; margin: 6px 0 0; padding: 0; list-style: none; }
-.mod-versao-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: var(--t-apoio); }
+.mod-versoes-lista { display: flex; flex-direction: column; gap: 8px; margin: 8px 0 0; padding: 0; list-style: none; }
+.mod-versao-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--t-apoio); }
+.mod-versao-texto { flex: 1 1 260px; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 
 /* trocas */
 .troca-par { display: inline-flex; align-items: center; gap: 2px; flex: none; }

@@ -1691,6 +1691,109 @@ describe('Ajustes do @rev-codigo (#2862)', () => {
     raizAdm.remove();
     avisos.remove();
   });
+
+  test('Equipe › Modelos: botões Atualizar e Atualizar todas em novas versões (só admin) enviam pedido ao @dev-infra via /api/orq/itens', async () => {
+    const eqVersoes = {
+      funcionarios: [
+        { id: 12, slug: 'dev-infra', nome: 'Engenheiro SO & Latência', ativo: true },
+        { id: 1, slug: 'chefe', nome: 'Chefe', ativo: true },
+      ],
+      setores: [],
+      startups: [],
+      benchmarks: [],
+      memorias: [],
+      disputas: [],
+      trocas: [],
+      config: { perfil_benchmark: 'desempenho' },
+      propostas_pendentes: 0,
+      versoesDisponiveis: [
+        {
+          componente: 'claude-agent-acp',
+          provedor: 'claude',
+          rotulo: 'Adaptador Claude (claude-agent-acp)',
+          fonte: 'npm:@agentclientprotocol/claude-agent-acp',
+          versao_atual: '0.119.2',
+          versao_disponivel: '0.120.1',
+          requer_tabela: true,
+        },
+        {
+          componente: 'dsh',
+          provedor: 'deepseek',
+          rotulo: 'DeepSeek Harness (dsh)',
+          fonte: 'npm:deepseek-harness',
+          versao_atual: '0.3.0-rc.4',
+          versao_disponivel: '0.4.0-rc.1',
+          requer_tabela: false,
+        },
+      ],
+    };
+    const { VistaEquipe } = await import(js('lazy/orq-equipe.js'));
+
+    // Não-admin vê o aviso mas não vê botões de atualizar
+    logar('usuario');
+    globalThis.fetch = fetchFalso({ 'GET /api/orq/equipe': eqVersoes });
+    const raizUser = document.createElement('section');
+    document.body.append(raizUser);
+    const vUser = new VistaEquipe(raizUser);
+    vUser.definirSubvista('modelos');
+    await assentar(16);
+    assert.ok(raizUser.querySelector('[data-versoes-novas="2"]'));
+    assert.equal(raizUser.querySelector('button[data-acao="atualizar-versao-adaptador"]'), null);
+    assert.equal(raizUser.querySelector('button[data-acao="atualizar-versoes-todas"]'), null);
+    raizUser.remove();
+
+    // Admin vê Atualizar por item + Atualizar todas e despacha para @dev-infra
+    logar('administrador');
+    const avisos = document.createElement('div');
+    avisos.id = 'avisos';
+    document.body.append(avisos);
+    globalThis.fetch = fetchFalso({
+      'GET /api/orq/equipe': eqVersoes,
+      'POST /api/orq/itens': { ok: true, id: 701 },
+    });
+    const raizAdm = document.createElement('section');
+    document.body.append(raizAdm);
+    const vAdm = new VistaEquipe(raizAdm);
+    vAdm.definirSubvista('modelos');
+    await assentar(16);
+
+    const acharBtComp = (comp) => [...raizAdm.querySelectorAll('button[data-acao="atualizar-versao-adaptador"]')]
+      .find((b) => b.getAttribute('data-componente') === comp);
+    const btUm = acharBtComp('claude-agent-acp');
+    const btTodas = raizAdm.querySelector('button[data-acao="atualizar-versoes-todas"]');
+    assert.ok(btUm, 'botão Atualizar por item visível para admin');
+    assert.ok(btTodas, 'botão Atualizar todas visível com 2+ versões');
+
+    btUm.dispatch('click');
+    await assentar(16);
+    const req1 = globalThis.fetch.pedidos.find((x) => x.metodo === 'POST' && x.caminho === '/api/orq/itens');
+    assert.ok(req1, 'enviou POST /api/orq/itens');
+    assert.equal(req1.cab['X-Nucleo-Acao'], '1');
+    assert.ok(req1.cab['Idempotency-Key'] || req1.cab['idempotency-key']);
+    assert.equal(req1.corpo.funcionario_id, 12);
+    assert.match(req1.corpo.texto, /claude-agent-acp/);
+    assert.match(req1.corpo.texto, /0\.119\.2 -> 0\.120\.1/);
+    assert.match(req1.corpo.texto, /dados\/agentes\.toml/);
+    assert.match(avisos.textContent, /Pedido #701 enviado para @dev-infra/);
+
+    // Após o clique, o item já pedido fica marcado como Pedido #701 (desabilitado)
+    const btUmDepois = acharBtComp('claude-agent-acp');
+    assert.equal(Boolean(btUmDepois.disabled), true);
+    assert.match(btUmDepois.textContent, /Pedido #701/);
+
+    // Clicar em Atualizar todas envia só o pendente restante (dsh)
+    const btTodasDepois = raizAdm.querySelector('button[data-acao="atualizar-versoes-todas"]');
+    btTodasDepois.dispatch('click');
+    await assentar(16);
+    const reqs = globalThis.fetch.pedidos.filter((x) => x.metodo === 'POST' && x.caminho === '/api/orq/itens');
+    assert.equal(reqs.length, 2);
+    assert.match(reqs[1].corpo.texto, /dsh/);
+    assert.doesNotMatch(reqs[1].corpo.texto, /claude-agent-acp/);
+    assert.equal(Boolean(raizAdm.querySelector('button[data-acao="atualizar-versoes-todas"]').disabled), true);
+
+    raizAdm.remove();
+    avisos.remove();
+  });
 });
 
 describe('CSP, P10 e orçamento (W-11, W-41)', () => {
