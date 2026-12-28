@@ -8,7 +8,8 @@
 //!   e `/api/v1/midias/{id >= 22 chars}`), recusando `..`, `%2e`, `@`, rotas fora da lista e
 //!   parâmetros proibidos (`CM-18`).
 //! - Cabeçalhos de segurança canônicos exatos (`CSP_CONTEUDO`, `CSP_PREVIA`, `Referrer-Policy: no-referrer`,
-//!   `Cross-Origin-Resource-Policy: same-origin`, `X-DNS-Prefetch-Control: off`, `nosniff`, `no-store`).
+//!   `Cross-Origin-Resource-Policy: same-origin`, `X-DNS-Prefetch-Control: off`, `nosniff`, `no-store`)
+//!   e, só na prévia, `Connection-Allowlist: ()`.
 //! - Repasse case-insensitive de `Range` (intervalo único) e `If-Range`, validação de ETag forte
 //!   (recusando `W/`) e tratamento imediato de `401 aparelho_revogado` e `404` sem oráculo.
 
@@ -31,6 +32,8 @@ pub const CORP_SAME_ORIGIN: &str = "same-origin";
 pub const X_DNS_PREFETCH_CONTROL_OFF: &str = "off";
 pub const X_CONTENT_TYPE_OPTIONS_NOSNIFF: &str = "nosniff";
 pub const CACHE_CONTROL_NO_STORE: &str = "no-store";
+/// `Connection-Allowlist` da prévia: nenhum endereço, como o servidor já responde.
+pub const CONNECTION_ALLOWLIST_PREVIA: &str = "()";
 
 const MAX_PAGINA_PDF: u32 = 2_000;
 const PARAMETROS_PROIBIDOS_EXTRA: &[&str] = &["motor_sessao", "token_confirmacao"];
@@ -627,8 +630,8 @@ fn corpo_indica_aparelho_revogado(corpo: &[u8]) -> bool {
 /// - Em `206 Partial Content`, proíbe `Content-Encoding` (`CM-34.4`) e preserva `Content-Range`/`Accept-Ranges`.
 /// - Em `404` de `/api/v1/midias/{id}`, remove metadados vazadores (sem oráculo, `CM-34.5`).
 /// - Impõe os cabeçalhos invariantes (`CSP_CONTEUDO`/`CSP_PREVIA`, `Referrer-Policy: no-referrer`,
-///   `Cross-Origin-Resource-Policy: same-origin`, `X-DNS-Prefetch-Control: off`, `nosniff`, `no-store`)
-///   e remove `Set-Cookie`.
+///   `Cross-Origin-Resource-Policy: same-origin`, `X-DNS-Prefetch-Control: off`, `nosniff`, `no-store`
+///   e, só na prévia, `Connection-Allowlist: ()`) e remove `Set-Cookie`.
 pub fn normalizar_resposta_midia(
     classe: &ClasseMidia,
     bruta: RespostaMidiaBruta,
@@ -705,6 +708,12 @@ pub fn normalizar_resposta_midia(
         "Cache-Control".to_string(),
         CACHE_CONTROL_NO_STORE.to_string(),
     );
+    if matches!(classe, ClasseMidia::Previa { .. }) {
+        saida.insert(
+            "Connection-Allowlist".to_string(),
+            CONNECTION_ALLOWLIST_PREVIA.to_string(),
+        );
+    }
 
     Ok(RespostaMidiaSegura {
         status: bruta.status,
@@ -715,4 +724,77 @@ pub fn normalizar_resposta_midia(
             bruta.corpo
         },
     })
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    const AREA: &str = "/api/v1/areas/trabalho/arquivos";
+
+    fn repassar(
+        rota: &str,
+        cabecalhos: &[(&str, &str)],
+    ) -> Result<RespostaMidiaSegura, ErroDesktop> {
+        let (classe, _) = validar_rota_midia(rota)?;
+        normalizar_resposta_midia(
+            &classe,
+            RespostaMidiaBruta {
+                status: 200,
+                cabecalhos: cabecalhos
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+                corpo: b"<p>ok</p>".to_vec(),
+            },
+        )
+    }
+
+    #[test]
+    fn previa_sai_com_connection_allowlist_vazia_e_a_csp_de_sempre() -> Result<(), ErroDesktop> {
+        let rota = format!("{AREA}/previa?caminho=pagina.html");
+        // O valor é do proxy: vale com o servidor que não manda o cabeçalho e com o que manda outro.
+        let casos: [&[(&str, &str)]; 3] = [
+            &[],
+            &[("connection-allowlist", "()")],
+            &[("Connection-Allowlist", "(response-origin)")],
+        ];
+        for cabecalhos in casos {
+            let r = repassar(&rota, cabecalhos)?;
+            let valores: Vec<&str> = r
+                .cabecalhos
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("connection-allowlist"))
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(valores, ["()"], "{cabecalhos:?}");
+            assert_eq!(
+                r.cabecalhos
+                    .get("Content-Security-Policy")
+                    .map(String::as_str),
+                Some(CSP_PREVIA)
+            );
+            assert_eq!(r.corpo, b"<p>ok</p>");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn as_outras_classes_nao_ganham_connection_allowlist() -> Result<(), ErroDesktop> {
+        for rota in [
+            format!("{AREA}/conteudo?caminho=pagina.html"),
+            format!("{AREA}/miniatura?caminho=foto.png&lado=256"),
+            format!("{AREA}/pdf/pagina/1?caminho=doc.pdf"),
+            "/api/v1/midias/AbCdEfGhIjKlMnOpQrStUvWx".to_string(),
+        ] {
+            let r = repassar(&rota, &[("Connection-Allowlist", "()")])?;
+            assert!(
+                !r.cabecalhos
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case("connection-allowlist")),
+                "{rota}"
+            );
+        }
+        Ok(())
+    }
 }
