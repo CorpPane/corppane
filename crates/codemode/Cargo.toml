@@ -17,7 +17,7 @@ nucleo-conectores = { path = "../conectores" }
 oxc_allocator = "0.110.0"
 oxc_codegen = { version = "0.110.0", default-features = false }
 oxc_parser = { version = "0.110.0", default-features = false }
-oxc_semantic = { version = "0.110.0", default-features = false }
+oxc_semantic = { version = "0.162.0", default-features = false }
 oxc_span = "0.110.0"
 oxc_transformer = { version = "0.110.0", default-features = false }
 rquickjs = "0.15.0"
