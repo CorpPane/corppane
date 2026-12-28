@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -490,29 +490,8 @@ impl Armazenamento {
                         TETO_COMPACTACAO_BOOT_SINCRONA_BYTES >> 20
                     );
                 } else {
-                    match db.compact(redb::CompactionMode::Balanced) {
-                        Ok(true) => {
-                            // `compact()` no redb omite a tabela de alocador; regrava um commit
-                            // rápido para que uma queda logo após o boot também abra sem reparo.
-                            if let Ok(mut tx_pos) = db.begin_write() {
-                                tx_pos.set_quick_repair(true);
-                                let _ = tx_pos.commit();
-                            }
-                            let novo_tam = std::fs::metadata(&arquivo)
-                                .map(|m| m.len())
-                                .unwrap_or(tam_disco);
-                            tam_disco_log = novo_tam;
-                            eprintln!(
-                                "motor: armazenamento.redb compactado no boot: {} MiB -> {} MiB",
-                                tam_disco >> 20,
-                                novo_tam >> 20
-                            );
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            eprintln!("motor: compactação de armazenamento.redb ignorada ({e})");
-                        }
-                    }
+                    let (_, novo_tam) = compactar_no_boot(&mut db, &arquivo, tam_disco);
+                    tam_disco_log = novo_tam;
                 }
             }
         }
@@ -1687,6 +1666,39 @@ impl Transacao<'_> {
     }
 }
 
+fn compactar_no_boot(db: &mut Database, arquivo: &Path, tam_disco: u64) -> (Option<bool>, u64) {
+    let mut tam_final = tam_disco;
+    let resultado = match db.compact(redb::CompactionMode::Balanced) {
+        Ok(true) => {
+            let novo_tam = std::fs::metadata(arquivo)
+                .map(|m| m.len())
+                .unwrap_or(tam_disco);
+            tam_final = novo_tam;
+            eprintln!(
+                "motor: armazenamento.redb compactado no boot: {} MiB -> {} MiB",
+                tam_disco >> 20,
+                novo_tam >> 20
+            );
+            Some(true)
+        }
+        Ok(false) => Some(false),
+        Err(e) => {
+            eprintln!("motor: compactação de armazenamento.redb ignorada ({e})");
+            None
+        }
+    };
+    // No redb 5.0.0, `compact()` sempre começa com `drain_pending_free_pages()`
+    // em um commit durável sem `quick_repair`, apagando `ALLOCATOR_STATE_TABLE`
+    // mesmo quando devolve `Ok(false)` ou falha após esse primeiro commit.
+    // Regravamos um commit rápido fora do `Ok(true)` para que um SIGKILL logo
+    // após o boot não force reparo completo.
+    if let Ok(mut tx_pos) = db.begin_write() {
+        tx_pos.set_quick_repair(true);
+        let _ = tx_pos.commit();
+    }
+    (resultado, tam_final)
+}
+
 #[cfg(test)]
 mod testes {
     use super::*;
@@ -2177,6 +2189,65 @@ mod testes {
             "encerrar() não deve podar eventos durante o SIGTERM"
         );
         drop(b);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn compactacao_boot_ok_false_preserva_reparo_rapido() {
+        let (raiz, p) = pastas("compact_ok_false");
+        std::fs::create_dir_all(&p.dados).unwrap();
+        let arquivo = p.armazenamento();
+        let mut db = Database::create(&arquivo).unwrap();
+        // Grava alguns dados e compacta até estabilizar para garantir que a próxima
+        // chamada a `db.compact(Balanced)` devolva `Ok(false)` (nenhuma página movida).
+        {
+            let mut tx = db.begin_write().unwrap();
+            {
+                let mut t = tx.open_table(META).unwrap();
+                for i in 0..32u32 {
+                    let k = format!("k-{i:02}");
+                    let v = format!("valor-{i:02}-{}", "x".repeat(2048));
+                    t.insert(k.as_str(), v.as_bytes()).unwrap();
+                }
+            }
+            tx.set_quick_repair(true);
+            tx.commit().unwrap();
+        }
+        while matches!(db.compact(redb::CompactionMode::Balanced), Ok(true)) {}
+        // Simula o estado de `Armazenamento::abrir` imediatamente antes da compactação
+        // no boot: o commit inicial já gravou com `set_quick_repair(true)`.
+        {
+            let mut tx = db.begin_write().unwrap();
+            tx.set_quick_repair(true);
+            tx.commit().unwrap();
+        }
+        let tam = std::fs::metadata(&arquivo).unwrap().len();
+        let (compactou, _) = compactar_no_boot(&mut db, &arquivo, tam);
+        assert_eq!(
+            compactou,
+            Some(false),
+            "o teste precisa exercitar o ramo Ok(false) do db.compact()"
+        );
+
+        // Snapshot do arquivo ainda aberto (sem close/drop): tem `recovery_required=true`,
+        // equivalente exato ao estado em disco após um SIGKILL logo depois do boot.
+        let copia = p.dados.join("snapshot-sigkill.redb");
+        std::fs::copy(&arquivo, &copia).unwrap();
+        drop(db);
+
+        let reparou = Arc::new(AtomicBool::new(false));
+        let reparou_cb = reparou.clone();
+        let db2 = Database::builder()
+            .set_repair_callback(move |_| {
+                reparou_cb.store(true, Ordering::SeqCst);
+            })
+            .open(&copia)
+            .unwrap();
+        drop(db2);
+        assert!(
+            !reparou.load(Ordering::SeqCst),
+            "SIGKILL após compact() == Ok(false) não pode exigir reparo completo"
+        );
         std::fs::remove_dir_all(raiz).unwrap();
     }
 }
