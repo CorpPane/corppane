@@ -3519,7 +3519,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-computadores.js",
-        "b2f2c5beda6f7f75385788870e47df3fc2afbf225e85550f0e984c2f40009bf8",
+        "a4f7c469b7425154a05c62b9f248f4790e40759e15994f4071858c227e9e54b0",
     ),
     (
         "ativos/js/lazy/n4t-comum.js",

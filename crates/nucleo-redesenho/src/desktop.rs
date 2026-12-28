@@ -21,6 +21,18 @@ use tokio::sync::Notify;
 pub const MODELO_PONTE_PROCESSAMENTO: &str = "__pc_processamento__";
 pub const MODELO_PC_BROWSER: &str = "__pc_browser__";
 pub const ONLINE_JANELA_MS: i64 = 45_000;
+/// Validade do acesso de um computador (`token_expira_em`), contada do último uso: cada batida
+/// autenticada empurra o prazo, então só vence quem fica este tempo sem se conectar.
+pub const ACESSO_NO_VALIDADE_MS: i64 = 30 * 24 * 3_600_000;
+/// Passo da renovação por uso: com batida a cada 5 s, o prazo só é regravado depois de correr
+/// este tanto da validade (uma escrita por dia).
+pub const ACESSO_NO_RENOVA_A_CADA_MS: i64 = 24 * 3_600_000;
+/// Computador sem dar sinal há este tempo, com trabalho parado na fila há este tempo, vira aviso.
+pub const COMPUTADOR_FORA_AVISO_MS: i64 = 15 * 60_000;
+/// Sem acesso e sem trabalho novo há mais que isto, é computador que ninguém usa mais: não avisa.
+pub const COMPUTADOR_ABANDONADO_MS: i64 = 7 * 24 * 3_600_000;
+const DETALHE_COMPUTADOR_FORA: &str =
+    "Está desligado, suspenso ou sem internet. A fila anda sozinha quando ele voltar.";
 pub const TAREFA_ORFA_GRACA_MS: i64 = 2 * 60_000;
 pub const TAREFA_RODANDO_MAX_MS: i64 = 45 * 60_000;
 pub const TAREFA_PESADA_MIN_TIMEOUT_SEG: i64 = 10;
@@ -333,6 +345,9 @@ pub struct NoDesktop {
     pub pub_pc: String,
     pub auth_consentido_em: Option<i64>,
     pub sync_config: String,
+    /// Prazo do acesso (`token_expira_em`); `None` = acesso sem prazo.
+    #[serde(default)]
+    pub acesso_expira_em: Option<i64>,
 }
 
 impl NoDesktop {
@@ -341,6 +356,29 @@ impl NoDesktop {
             && self
                 .ultimo_visto_em
                 .is_some_and(|v| agora_ms.saturating_sub(v) <= ONLINE_JANELA_MS)
+    }
+
+    /// Por que o computador está fora, em uma frase que serve para a pessoa e para o agente;
+    /// `None` com ele online. Separa o que se resolve na tela (acesso vencido) do que depende da
+    /// máquina (desligada, suspensa, sem internet).
+    pub fn motivo_fora_em(&self, agora_ms: i64) -> Option<String> {
+        if self.online_em(agora_ms) {
+            return None;
+        }
+        if let Some(venceu) = self.acesso_expira_em.filter(|exp| *exp <= agora_ms) {
+            return Some(format!(
+                "o acesso dele ao CorpPane venceu há {}, e ele só volta depois do clique em \
+                 Reconectar (Conexões › Computadores)",
+                tempo_corrido(agora_ms.saturating_sub(venceu))
+            ));
+        }
+        Some(match self.ultimo_visto_em {
+            Some(visto) => format!(
+                "sem sinal há {} (desligado, suspenso ou sem internet)",
+                tempo_corrido(agora_ms.saturating_sub(visto))
+            ),
+            None => "ainda não se conectou nenhuma vez".to_string(),
+        })
     }
 
     pub fn suporta_ponte_processamento(&self) -> Result<(), String> {
@@ -364,6 +402,22 @@ impl NoDesktop {
         }
         Ok(())
     }
+}
+
+/// Computador fora do ar que precisa de gente: acesso vencido, ou sem sinal com trabalho esperando
+/// na fila ([`ServicoDesktop::computadores_fora`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputadorFora {
+    pub no_id: i64,
+    pub email: String,
+    /// Identidade da queda (`pc-acesso-<nó>-<prazo>` ou `pc-fora-<nó>-<último sinal>`): a mesma
+    /// queda tem sempre a mesma chave, então avisa uma vez só.
+    pub chave: String,
+    pub titulo: String,
+    pub detalhe: String,
+    /// `false`: segue fora, mas não pede aviso novo (computador que ninguém usa mais, ver
+    /// [`COMPUTADOR_ABANDONADO_MS`]). O aviso que já tinha saído continua valendo.
+    pub avisar: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1022,7 +1076,7 @@ impl ServicoDesktop {
         let linhas = sqlx::query(
             "SELECT id, email, slug, nome, so, arquitetura, versao, capacidades, estado, \
                     total_execucoes, total_erros, ultimo_visto_em, criado_em, atualizado_em, \
-                    auth_sync, pub_pc, auth_consentido_em, sync_config \
+                    auth_sync, pub_pc, auth_consentido_em, sync_config, token_expira_em \
              FROM desktop_nos \
              WHERE email = ?1 AND estado != 'revogado' \
              ORDER BY COALESCE(ultimo_visto_em, 0) DESC, id DESC",
@@ -1035,6 +1089,208 @@ impl ServicoDesktop {
         let mut out = Vec::with_capacity(linhas.len());
         for row in linhas {
             out.push(mapear_no(&row)?);
+        }
+        Ok(out)
+    }
+
+    /// Acesso por uso: o computador que bate autenticado dentro do prazo empurra o próprio prazo.
+    /// O `UPDATE` repete as condições sobre o prazo lido, então o acesso vencido ou revogado não
+    /// volta por aqui (só por [`Self::reconectar_no`]) e duas batidas juntas renovam uma vez.
+    /// Enquanto o segredo anterior de uma troca ainda vale, quem bateu pode ser ele: espera.
+    /// Falha de escrita não derruba a batida; a seguinte, em segundos, tenta de novo.
+    async fn renovar_acesso_em_uso(&self, no: &NoDesktop, agora_ms: i64) {
+        let Some(prazo) = no.acesso_expira_em else {
+            return;
+        };
+        let novo = agora_ms.saturating_add(ACESSO_NO_VALIDADE_MS);
+        if prazo <= agora_ms || novo.saturating_sub(prazo) < ACESSO_NO_RENOVA_A_CADA_MS {
+            return;
+        }
+        let renovou = sqlx::query(
+            "UPDATE desktop_nos SET token_expira_em = ?1 \
+             WHERE id = ?2 AND token_expira_em = ?3 AND token_expira_em > ?4 \
+               AND estado != 'revogado' \
+               AND (token_anterior_ate IS NULL OR token_anterior_ate <= ?4)",
+        )
+        .bind(novo)
+        .bind(no.id)
+        .bind(prazo)
+        .bind(agora_ms)
+        .execute(&self.nucleo)
+        .await
+        .is_ok_and(|r| r.rows_affected() == 1);
+        if renovou {
+            self.anotar(
+                &no.email,
+                "desktop",
+                "desktop-acesso-renovado",
+                &no.id.to_string(),
+                &format!(
+                    "{}: acesso por mais {} dias, pelo uso",
+                    no.slug,
+                    ACESSO_NO_VALIDADE_MS / (24 * 3_600_000)
+                ),
+                agora_ms,
+            )
+            .await;
+        }
+    }
+
+    /// Botão **Reconectar** da tela: devolve o acesso do computador por mais uma validade, mesmo
+    /// vencido. O segredo é o mesmo que está no computador, que segue tentando a cada 5 s: ele
+    /// volta na batida seguinte, sem ninguém mexer nele. Computador revogado não volta (`409`) e
+    /// o de outra pessoa não existe para esta (`404`).
+    pub async fn reconectar_no(
+        &self,
+        email: &str,
+        via: &str,
+        no_id: i64,
+        agora_ms: i64,
+    ) -> Result<NoDesktop, Recusa> {
+        let antes = self.no_do_dono(email, no_id).await?;
+        // `MAX`: acesso com prazo maior (ajustado à mão) não encurta; sem prazo, segue sem prazo.
+        let mudou = sqlx::query(
+            "UPDATE desktop_nos \
+             SET token_expira_em = MAX(token_expira_em, ?1), atualizado_em = ?2 \
+             WHERE id = ?3 AND email = ?4 AND estado != 'revogado'",
+        )
+        .bind(agora_ms.saturating_add(ACESSO_NO_VALIDADE_MS))
+        .bind(agora_ms)
+        .bind(no_id)
+        .bind(email)
+        .execute(&self.nucleo)
+        .await
+        .map_err(|e| Recusa::nova(500, format!("Falha ao reconectar computador: {e}")))?
+        .rows_affected();
+        if mudou == 0 {
+            return Err(Recusa::nova(
+                409,
+                "Este computador foi revogado e não volta pelo Reconectar.",
+            ));
+        }
+        let situacao = match antes.acesso_expira_em {
+            Some(prazo) if prazo <= agora_ms => format!(
+                "acesso vencido há {}",
+                tempo_corrido(agora_ms.saturating_sub(prazo))
+            ),
+            Some(_) => "acesso ainda valia".to_string(),
+            None => "acesso sem prazo".to_string(),
+        };
+        self.anotar(
+            email,
+            via,
+            "desktop-reconectado",
+            &no_id.to_string(),
+            &format!("{}: {situacao}", antes.slug),
+            agora_ms,
+        )
+        .await;
+        self.no_do_dono(email, no_id).await
+    }
+
+    /// Um computador da própria pessoa, revogado ou não (`404` para o de outra: anti-IDOR).
+    async fn no_do_dono(&self, email: &str, no_id: i64) -> Result<NoDesktop, Recusa> {
+        let row = sqlx::query(
+            "SELECT id, email, slug, nome, so, arquitetura, versao, capacidades, estado, \
+                    total_execucoes, total_erros, ultimo_visto_em, criado_em, atualizado_em, \
+                    auth_sync, pub_pc, auth_consentido_em, sync_config, token_expira_em \
+             FROM desktop_nos \
+             WHERE id = ?1 AND email = ?2",
+        )
+        .bind(no_id)
+        .bind(email)
+        .fetch_optional(&self.nucleo)
+        .await
+        .map_err(|e| Recusa::nova(500, format!("Falha ao ler computador: {e}")))?
+        .ok_or_else(|| Recusa::nova(404, "Computador não encontrado."))?;
+        mapear_no(&row)
+    }
+
+    /// Computadores ativos fora do ar que precisam de gente: acesso vencido, ou sem sinal há
+    /// [`COMPUTADOR_FORA_AVISO_MS`] com trabalho esperando na fila há pelo menos isso. Computador
+    /// desligado sem nada na fila é o normal da vida e não entra; pausado ou revogado, também não.
+    pub async fn computadores_fora(&self, agora_ms: i64) -> Result<Vec<ComputadorFora>, Recusa> {
+        let corte = agora_ms.saturating_sub(COMPUTADOR_FORA_AVISO_MS);
+        let linhas = sqlx::query(
+            "SELECT n.id, n.email, n.slug, n.nome, n.ultimo_visto_em, n.token_expira_em, \
+                    (SELECT COUNT(*) FROM desktop_tarefas t \
+                      WHERE t.no_id = n.id AND t.estado = 'pendente') AS na_fila, \
+                    (SELECT MIN(t.criado_em) FROM desktop_tarefas t \
+                      WHERE t.no_id = n.id AND t.estado = 'pendente') AS fila_desde, \
+                    (SELECT MAX(t.criado_em) FROM desktop_tarefas t \
+                      WHERE t.no_id = n.id AND t.estado = 'pendente') AS fila_ate \
+             FROM desktop_nos n \
+             WHERE n.estado = 'ativo' \
+               AND (n.token_expira_em <= ?1 OR COALESCE(n.ultimo_visto_em, 0) <= ?2) \
+             ORDER BY n.id ASC \
+             LIMIT 200",
+        )
+        .bind(agora_ms)
+        .bind(corte)
+        .fetch_all(&self.nucleo)
+        .await
+        .map_err(|e| Recusa::nova(500, format!("Falha ao listar computadores fora: {e}")))?;
+
+        let mut out = Vec::new();
+        for row in linhas {
+            let no_id: i64 = row
+                .try_get("id")
+                .map_err(|e| Recusa::nova(500, format!("Erro lendo no.id: {e}")))?;
+            let email: String = row
+                .try_get("email")
+                .map_err(|e| Recusa::nova(500, format!("Erro lendo no.email: {e}")))?;
+            let nome: String = row.try_get("nome").unwrap_or_default();
+            let slug: String = row.try_get("slug").unwrap_or_default();
+            let rotulo = if nome.trim().is_empty() {
+                slug.as_str()
+            } else {
+                nome.as_str()
+            };
+            let rotulo = cortar_chars(rotulo, 60);
+            let visto: Option<i64> = row.try_get("ultimo_visto_em").ok().flatten();
+            let prazo: Option<i64> = row.try_get("token_expira_em").ok().flatten();
+            let na_fila: i64 = row.try_get("na_fila").unwrap_or(0);
+            let fila_desde: Option<i64> = row.try_get("fila_desde").ok().flatten();
+            let fila_ate: Option<i64> = row.try_get("fila_ate").ok().flatten();
+            let fila_recente = fila_ate
+                .is_some_and(|ate| agora_ms.saturating_sub(ate) <= COMPUTADOR_ABANDONADO_MS);
+            let trabalhos = match na_fila {
+                1 => "1 trabalho".to_string(),
+                n => format!("{n} trabalhos"),
+            };
+
+            if let Some(venceu) = prazo.filter(|p| *p <= agora_ms) {
+                let fila = if na_fila > 0 {
+                    format!(" Na fila dele: {trabalhos}.")
+                } else {
+                    String::new()
+                };
+                out.push(ComputadorFora {
+                    no_id,
+                    email,
+                    chave: format!("pc-acesso-{no_id}-{venceu}"),
+                    titulo: format!("O acesso do computador \"{rotulo}\" venceu"),
+                    detalhe: format!(
+                        "Sem ele, o computador não recebe trabalho. Clique em Reconectar, em \
+                         Conexões › Computadores: se estiver ligado, volta em segundos.{fila}"
+                    ),
+                    avisar: fila_recente
+                        || agora_ms.saturating_sub(venceu) <= COMPUTADOR_ABANDONADO_MS,
+                });
+            } else if fila_desde.is_some_and(|desde| desde <= corte) {
+                let sem_sinal = match visto.map(|v| tempo_corrido(agora_ms.saturating_sub(v))) {
+                    Some(ha) => format!("sem sinal há {ha}"),
+                    None => "ainda não se conectou".to_string(),
+                };
+                out.push(ComputadorFora {
+                    no_id,
+                    email,
+                    chave: format!("pc-fora-{no_id}-{}", visto.unwrap_or(0)),
+                    titulo: format!("Computador \"{rotulo}\" {sem_sinal}, com {trabalhos} na fila"),
+                    detalhe: DETALHE_COMPUTADOR_FORA.to_string(),
+                    avisar: fila_recente,
+                });
+            }
         }
         Ok(out)
     }
@@ -1093,11 +1349,11 @@ impl ServicoDesktop {
                 ),
             ));
         }
-        if exigir_online && !alvo.online_em(agora_ms) {
+        if exigir_online && let Some(motivo) = alvo.motivo_fora_em(agora_ms) {
             return Err(Recusa::nova(
                 409,
                 format!(
-                    "O computador \"{}\" (@{}) está offline no momento.",
+                    "O computador \"{}\" (@{}) está offline no momento: {motivo}.",
                     alvo.nome, alvo.slug
                 ),
             ));
@@ -1952,6 +2208,7 @@ impl ServicoDesktop {
         .execute(&self.nucleo)
         .await
         .map_err(|e| Recusa::nova(500, format!("Falha ao registrar heartbeat: {e}")))?;
+        self.renovar_acesso_em_uso(no, agora_ms).await;
 
         let rodando_rows = sqlx::query(
             "SELECT id, no_id, email, conversa_id, sessao_local_id, tarefa_so_id, \
@@ -3010,6 +3267,17 @@ impl ServicoDesktop {
     }
 }
 
+/// Tempo corrido em linguagem de gente: `12 min`, `5 h`, `3 dias`.
+fn tempo_corrido(ms: i64) -> String {
+    let min = ms.max(0) / 60_000;
+    match min {
+        0 => "menos de 1 min".to_string(),
+        1..=59 => format!("{min} min"),
+        60..=2_879 => format!("{} h", min / 60),
+        _ => format!("{} dias", min / 1_440),
+    }
+}
+
 fn cauda_chars(s: &str, max_chars: usize) -> String {
     let total = s.chars().count();
     if total <= max_chars {
@@ -3047,6 +3315,7 @@ fn mapear_no(row: &sqlx::sqlite::SqliteRow) -> Result<NoDesktop, Recusa> {
         pub_pc: row.try_get("pub_pc").unwrap_or_default(),
         auth_consentido_em: row.try_get("auth_consentido_em").ok().flatten(),
         sync_config: row.try_get("sync_config").unwrap_or_default(),
+        acesso_expira_em: row.try_get("token_expira_em").ok().flatten(),
     })
 }
 

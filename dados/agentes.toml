@@ -945,6 +945,7 @@ aprovacao = "somente_automatico"              # medido em 01/12/2026 (M12-02: wr
 retomada = "session_resume"                   # medido em 01/12/2026 (M12-08: ok, 0 replay, lembrou contexto)
 injecao_no_turno = false                      # medido em 01/12/2026 (M12-04: 2o prompt encerra RPC 1 cedo)
 rotinas_suportadas = true                     # liberado em 28/12/2026 (Leo): Antigravity roda rotinas e assume failover de rotina no limite do Claude
+lembrete_proprio_suportado = true             # dúvida #102989 (27/12/2026): lembrete próprio (orq_agendar, uma ocorrência) também marcado explicitamente
 verificacao_exige_sonda_turno = false         # M12-09 (fail-closed: --sandbox indisponível por AppArmor userns)
 uso_programatico_habilitado = false           # M12-06 (3.19-4.37s > 2s; parser pronto, leitura periódica desligada)
 identidade_conhecida = false                  # M12-11 (identidade não vem em campo estruturado RPC)

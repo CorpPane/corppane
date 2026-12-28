@@ -9,10 +9,25 @@
 //! abre.
 
 use std::future::Future;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 use tokio::io::{AsyncRead, AsyncWrite};
+
+/// A escrita de uma ligação do lado do agente e as duas formas de encerrá-la.
+pub trait EscritaCliente: Write + Send {
+    /// Fecha só a escrita: o motor responde o que já recebeu e fecha.
+    fn fechar_escrita(&self);
+    /// Fecha os dois lados: quem lê recebe o fim.
+    fn fechar(&self);
+}
+
+/// Uma ligação do lado do agente (`motor ponte-mcp`), com leitura e escrita
+/// bloqueantes e independentes.
+pub struct LigacaoCliente {
+    pub leitura: Box<dyn Read + Send>,
+    pub escrita: Box<dyn EscritaCliente>,
+}
 
 /// A interface por sistema.
 pub trait PonteLocal {
@@ -26,8 +41,8 @@ pub trait PonteLocal {
     fn aceitar(o: &Self::Ouvinte) -> impl Future<Output = io::Result<Self::Fluxo>> + Send;
     /// M-50: o processo do outro lado é do dono do nó?
     fn conferir_par(f: &Self::Fluxo) -> Result<(), String>;
-    /// Lado do agente (`motor ponte-mcp`): copia stdio ↔ ponto local.
-    fn rodar_cliente(p: &Path) -> io::Result<()>;
+    /// Lado do agente (`motor ponte-mcp`): uma ligação nova com o ponto local.
+    fn ligar_cliente(p: &Path) -> io::Result<LigacaoCliente>;
 }
 
 #[cfg(target_os = "linux")]
@@ -76,38 +91,22 @@ pub mod linux {
             }
         }
 
-        fn rodar_cliente(p: &Path) -> io::Result<()> {
-            use std::io::{Read, Write};
+        fn ligar_cliente(p: &Path) -> io::Result<super::LigacaoCliente> {
             let s = std::os::unix::net::UnixStream::connect(p)?;
-            let mut s2 = s.try_clone()?;
-            std::thread::spawn(move || {
-                let mut entrada = std::io::stdin();
-                let mut buf = [0u8; 65536];
-                loop {
-                    match entrada.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if s2.write_all(&buf[..n]).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                let _ = s2.shutdown(std::net::Shutdown::Write);
-            });
-            let mut s = s;
-            let mut saida = std::io::stdout();
-            let mut buf = [0u8; 65536];
-            loop {
-                match s.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        saida.write_all(&buf[..n])?;
-                        saida.flush()?;
-                    }
-                }
-            }
-            Ok(())
+            Ok(super::LigacaoCliente {
+                leitura: Box::new(s.try_clone()?),
+                escrita: Box::new(s),
+            })
+        }
+    }
+
+    impl super::EscritaCliente for std::os::unix::net::UnixStream {
+        fn fechar_escrita(&self) {
+            let _ = self.shutdown(std::net::Shutdown::Write);
+        }
+
+        fn fechar(&self) {
+            let _ = self.shutdown(std::net::Shutdown::Both);
         }
     }
 }
@@ -154,7 +153,7 @@ pub mod windows {
         fn conferir_par(_: &tokio::io::DuplexStream) -> Result<(), String> {
             Err(motivo())
         }
-        fn rodar_cliente(_: &Path) -> io::Result<()> {
+        fn ligar_cliente(_: &Path) -> io::Result<super::LigacaoCliente> {
             Err(erro())
         }
     }
@@ -183,7 +182,7 @@ mod testes {
         assert!(Windows::aceitar(&()).await.is_err());
         let (a, _b) = tokio::io::duplex(64);
         assert!(Windows::conferir_par(&a).unwrap_err().contains("M-50"));
-        assert!(Windows::rodar_cliente(&p).is_err());
+        assert!(Windows::ligar_cliente(&p).is_err());
         // No Linux, o mesmo ponto liga e a conexão do próprio dono passa.
         let o = super::Atual::ouvir(&p).unwrap();
         let _c = tokio::net::UnixStream::connect(&p).await.unwrap();

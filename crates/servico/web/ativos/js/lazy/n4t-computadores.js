@@ -1,5 +1,6 @@
 // Sub-vista Conexões › Computadores (lazy):
 // - PCs Desktop pareados (GET /api/orq/desktop/aba, com fallback para campos de ResumoDesktop)
+// - Prazo do acesso de cada PC + Reconectar quando vence (POST /api/orq/desktop/nos/{id}/reconectar)
 // - Tarefas recentes do Desktop + cancelar (POST /api/orq/desktop/tarefas/{id}/cancelar)
 // - Guia objetivo de conexão do PC Desktop + bloco dedicado da extensão do Chrome
 //   (GET /api/v1/conexoes/navegadores/extensao/pacote.zip, POST .../pareamentos e atalho para Navegadores).
@@ -16,6 +17,8 @@ import {
 
 /** Mesma janela de `ONLINE_JANELA_MS` em `crates/nucleo-redesenho/src/desktop.rs`. */
 export const ONLINE_JANELA_MS = 45_000;
+/** O PC tenta de novo a cada 5 s: depois de Reconectar, relê a tela quando ele já deve ter voltado. */
+export const RELER_APOS_RECONECTAR_MS = 8_000;
 const BASE_EXTENSAO = '/api/v1/conexoes/navegadores/extensao';
 const ESTADOS_CANCELAVEIS = new Set(['pendente', 'rodando']);
 
@@ -54,6 +57,14 @@ export function noEstaOnline(no, agoraMs) {
   return Math.max(0, ref - visto) <= ONLINE_JANELA_MS;
 }
 
+/** Prazo do acesso (ms) e se já venceu, como `NoDesktop::motivo_fora_em`; `null` = sem prazo. */
+export function acessoDoNo(no, agoraMs) {
+  const prazo = Number(no && no.acesso_expira_em);
+  if (!Number.isFinite(prazo) || prazo <= 0) return null;
+  const ref = Number.isFinite(Number(agoraMs)) ? Number(agoraMs) : Date.now();
+  return { prazo, vencido: no.estado !== 'revogado' && prazo <= ref };
+}
+
 function seloNoDesktop(no, agoraMs) {
   const est = txt(no && no.estado);
   if (est === 'revogado') {
@@ -62,6 +73,9 @@ function seloNoDesktop(no, agoraMs) {
   if (noEstaOnline(no, agoraMs)) {
     const rot = est === 'pausado' ? 'online · pausado' : 'online';
     return h('span.selo.ok', { 'data-estado-no': 'ativo' }, rot);
+  }
+  if (acessoDoNo(no, agoraMs)?.vencido) {
+    return h('span.selo.erro', { 'data-estado-no': 'acesso-vencido' }, 'acesso venceu');
   }
   return h('span.selo', { 'data-estado-no': 'desconectado' }, 'desconectado');
 }
@@ -172,6 +186,8 @@ export class PainelComputadores {
     this.geracao = 0;
     this.ctrlAcoes = new AbortController();
     this.cancelando = new Set();
+    this.reconectando = new Set();
+    this.releitura = null;
     this.rec = new Recurso(async (s) => {
       const r = await ler('/api/orq/desktop/aba', s);
       return obj(r && r.dados);
@@ -190,6 +206,9 @@ export class PainelComputadores {
       this.ctrlAcoes = null;
     }
     this.cancelando.clear();
+    this.reconectando.clear();
+    clearTimeout(this.releitura);
+    this.releitura = null;
     this.rec.zerar();
   }
 
@@ -306,6 +325,49 @@ export class PainelComputadores {
     }
   }
 
+  async reconectar(no) {
+    const id = Number(no && no.id);
+    if (!this.ativo || !Number.isFinite(id) || id <= 0 || this.reconectando.has(id)) return false;
+    const ger = this.geracao;
+    const nome = txt(no.nome) || txt(no.slug) || `Computador #${id}`;
+    this.reconectando.add(id);
+    this.aoMudar();
+    try {
+      await mudar('POST', `/api/orq/desktop/nos/${enc(id)}/reconectar`, {});
+      if (!this.estaVivo(ger)) return false;
+      avisar(`${nome} tem acesso de novo. Se estiver ligado, volta em segundos.`);
+      await this.rec.carregar(true);
+      if (!this.estaVivo(ger)) return true;
+      clearTimeout(this.releitura);
+      this.releitura = setTimeout(() => {
+        if (this.estaVivo(ger)) this.rec.carregar(true);
+      }, RELER_APOS_RECONECTAR_MS);
+      return true;
+    } catch (e) {
+      if (this.estaVivo(ger)) avisar(textoErro(e), true);
+      return false;
+    } finally {
+      this.reconectando.delete(id);
+      if (this.estaVivo(ger)) this.aoMudar();
+    }
+  }
+
+  blocoReconectar(no) {
+    const emCurso = this.reconectando.has(Number(no.id));
+    return [
+      h('p.n4t-comp-nota',
+        'O acesso deste computador venceu e ele parou de receber trabalho. Reconecte aqui: se estiver ligado, volta em segundos, sem mexer nele.'),
+      h('div.acoes',
+        botao(emCurso ? 'Reconectando…' : 'Reconectar', {
+          classe: 'primario pequeno',
+          icone: 'recarregar',
+          disabled: emCurso ? true : undefined,
+          'data-acao': 'comp-reconectar',
+          'data-computador-id': txt(no.id),
+        }, () => this.reconectar(no))),
+    ];
+  }
+
   cartaoNo(no, agoraMs) {
     const caps = lerCapacidades(no.capacidades);
     const procIa = lerProcessadorIa(caps);
@@ -314,6 +376,7 @@ export class PainelComputadores {
     const modelos = lista(caps.modelos);
     const clis = lista(caps.clis);
     const ferramentas = lista(caps.ferramentas);
+    const acesso = acessoDoNo(no, agoraMs);
 
     const metas = [
       linhaMeta('Último visto', no.ultimo_visto_em ? quando(no.ultimo_visto_em) : 'Nunca conectou'),
@@ -323,6 +386,11 @@ export class PainelComputadores {
       linhaMeta('Recursos', formatarRecursos(caps)),
       linhaMeta('Execuções', `${num(no.total_execucoes || 0)} (${num(no.total_erros || 0)} erros)`),
     ];
+    if (acesso) {
+      metas.splice(1, 0, linhaMeta('Acesso', acesso.vencido
+        ? `Venceu em ${quando(acesso.prazo)}`
+        : `Vale até ${quando(acesso.prazo)}; renova sozinho com o uso`));
+    }
 
     if (procIa) {
       metas.push(linhaMeta('Processador IA', seguro(formatarProcessadorIa(procIa))));
@@ -347,6 +415,7 @@ export class PainelComputadores {
       ),
       h('div.acoes', seloProc, seloNoDesktop(no, agoraMs)),
     ),
+    acesso?.vencido ? this.blocoReconectar(no) : null,
     h('dl.n4t-meta', ...metas));
   }
 

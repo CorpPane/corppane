@@ -3784,6 +3784,7 @@ impl NucleoDominio {
             pub_pc: row.try_get("pub_pc").unwrap_or_default(),
             auth_consentido_em: row.try_get("auth_consentido_em").ok().flatten(),
             sync_config: row.try_get("sync_config").unwrap_or_default(),
+            acesso_expira_em: token_expira,
         })
     }
 }
@@ -3995,6 +3996,7 @@ fn formatar_resposta_rodar(
     let no_info = nos.iter().find(|n| n.id == tar.no_id);
     let no_slug = no_info.map(|n| n.slug.as_str()).unwrap_or("");
     let no_online = no_info.is_some_and(|n| n.online_em(agora_ms));
+    let motivo_fora = no_info.and_then(|n| n.motivo_fora_em(agora_ms));
     let spec = nucleo_redesenho::desktop::ler_spec_processamento(&tar.contexto_json);
     let terminada = matches!(tar.estado.as_str(), "concluida" | "falhou" | "cancelada");
     if terminada {
@@ -4023,9 +4025,12 @@ fn formatar_resposta_rodar(
             "onlineAgora": no_online,
             "progresso": if tar.progresso.is_empty() { Value::Null } else { Value::String(tar.progresso.clone()) },
             "aviso": if no_online {
-                "Job enviado pro PC online (0 tokens de IA). Acompanhe com acao=\"tarefa\" ou aguarde o retorno automático."
+                "Job enviado pro PC online (0 tokens de IA). Acompanhe com acao=\"tarefa\" ou aguarde o retorno automático.".to_owned()
             } else {
-                "O PC está offline no momento; o job ficou na fila e rodará assim que o Orquestrador Desktop reconectar."
+                format!(
+                    "O PC está offline no momento: {}. O job ficou na fila e roda assim que ele voltar.",
+                    motivo_fora.as_deref().unwrap_or("sem sinal")
+                )
             }
         })
     }
@@ -4162,6 +4167,8 @@ impl PortaDesktopMcp for PortaDesktopMcpReal {
                                 "so": n.so,
                                 "arquitetura": n.arquitetura,
                                 "ultimoVistoEm": n.ultimo_visto_em,
+                                "motivoFora": n.motivo_fora_em(t),
+                                "acessoExpiraEm": n.acesso_expira_em,
                                 "ponteAtiva": caps.ponte.as_ref().is_some_and(|p| p.ativa),
                                 "chrome": caps.chrome,
                                 "docker": caps.docker,

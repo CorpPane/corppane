@@ -433,6 +433,7 @@ async fn seguranca_anti_idor_em_todos_os_modulos_e_default_deny_s22_s23()
         pub_pc: String::new(),
         auth_consentido_em: None,
         sync_config: "{}".to_string(),
+        acesso_expira_em: None,
     };
 
     let tar = desk
@@ -967,6 +968,7 @@ async fn regressao_bloco2_wire_sem_caminho_vps_titulo_cerca_sessoes_revogado_e_p
         pub_pc: String::new(),
         auth_consentido_em: None,
         sync_config: "{}".to_string(),
+        acesso_expira_em: None,
     };
 
     // 1. Ownership de conversa_origem_id: conversa de b@x.com -> 404 para a@x.com!

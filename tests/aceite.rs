@@ -3542,3 +3542,285 @@ async fn tp2_12_reinicio_com_turno_aberto_e_fila_vazia_avisa_a_parada() {
     assert!(f.get("parada_por").is_none(), "{f}");
     assert!(f["itens"].as_array().unwrap().is_empty(), "{f}");
 }
+
+// ------------------------------- ADR-001: a ponte atravessa o reinício do motor
+
+/// Roteiro da ponte que fica aberta entre os turnos, como no agente de verdade.
+/// `marca` separa as chamadas no servidor de ferramentas.
+const ROTEIRO_PONTE: &str = r#"
+[[passo]]
+quando = "demora"
+acoes = [ { tipo = "chamar_mcp", servidor = "ferr", ferramenta = "eco", persistente = true, argumentos = { marca = "demora", esperar_ms = 8000 } } ]
+
+[[passo]]
+quando = "daqui a pouco"
+acoes = [ { tipo = "esperar", ms = 2500 }, { tipo = "chamar_mcp", servidor = "ferr", ferramenta = "eco", persistente = true, argumentos = { marca = "fora" } } ]
+
+[[passo]]
+quando = "use"
+acoes = [ { tipo = "chamar_mcp", servidor = "ferr", ferramenta = "eco", persistente = true, argumentos = { marca = "use" } } ]
+"#;
+
+/// O que o agente anotou de cada chamada de ferramenta.
+fn chamadas_do_agente(a: &Ambiente) -> Vec<Value> {
+    a.registro_agente()
+        .into_iter()
+        .filter(|r| r["tipo"] == "mcp")
+        .map(|r| r["dados"].clone())
+        .collect()
+}
+
+/// Quantas mensagens daquele método chegaram ao servidor de ferramentas.
+fn chegaram(ferr: &FerramentasFalso, metodo: &str) -> usize {
+    ferr.chamadas
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c["pedido"]["method"] == metodo)
+        .count()
+}
+
+/// Quantas `tools/call` com aquela marca chegaram ao servidor de ferramentas.
+fn chegaram_com(ferr: &FerramentasFalso, marca: &str) -> usize {
+    ferr.chamadas
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| {
+            c["pedido"]["method"] == "tools/call"
+                && c["pedido"]["params"]["arguments"]["marca"] == marca
+        })
+        .count()
+}
+
+/// O processo dado ainda é uma ponte viva (processo encerrado e não recolhido
+/// tem a linha de comando vazia).
+fn ponte_viva(pid: u64) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| contem(&c, "ponte-mcp"))
+}
+
+/// A última chamada anotada pelo agente deu certo pela ponte dada, e nada chegou
+/// a ele sem ser resposta.
+fn conferir_ultima(a: &Ambiente, pid: Option<u64>, caso: &str) -> u64 {
+    let r = chamadas_do_agente(a).pop().expect("chamada anotada");
+    assert_eq!(
+        r["resultado"]["result"]["content"][0]["text"],
+        "eco de eco",
+        "{caso}: {r}\n{}",
+        a.log()
+    );
+    assert_eq!(r["estranhas"], json!([]), "{caso}: {r}");
+    let usada = r["ponte_pid"].as_u64().expect("pid da ponte");
+    if let Some(p) = pid {
+        assert_eq!(usada, p, "{caso}: a ponte foi trocada");
+    }
+    usada
+}
+
+/// Um turno que chama a ferramenta e termina.
+async fn turno_com_ferramenta(a: &mut Ambiente, s: &str) {
+    let antes = chamadas_do_agente(a).len();
+    let t = a.enviar(s, "use a ferramenta").await["turno"]
+        .as_str()
+        .expect("turno")
+        .to_owned();
+    a.fim_de_turno(s, &t).await;
+    assert_eq!(chamadas_do_agente(a).len(), antes + 1);
+}
+
+/// Sessão com anfitrião e a ponte do agente já aberta e usada uma vez. Devolve
+/// também o pid dela.
+async fn com_ponte_aberta(nome: &str) -> (Ambiente, FerramentasFalso, String, u64) {
+    let mut a = Ambiente::novo(nome).await;
+    a.config_local(CONFIG_P2_ANFITRIAO);
+    let ferr = FerramentasFalso::novo(&a.aut.localhost, a.srv.clone()).await;
+    a.roteiro(ROTEIRO_PONTE);
+    a.subir().await;
+    let s = a
+        .abrir(json!({"servidores_ferramentas": [{"nome": "ferr", "url": ferr.url(), "ferramentas": ["eco"]}]}))
+        .await;
+    turno_com_ferramenta(&mut a, &s).await;
+    let pid = conferir_ultima(&a, None, "antes do reinício");
+    assert!(ponte_viva(pid));
+    (a, ferr, s, pid)
+}
+
+/// O motor reinicia duas vezes com o agente parado entre turnos, e a ferramenta
+/// responde no turno seguinte pela mesma ponte. O início refeito a cada volta não
+/// chega ao agente, e nenhuma chamada sai duas vezes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_ponte_volta_com_o_motor_sem_o_agente_saber() {
+    let (mut a, ferr, s, pid) = com_ponte_aberta("t-ponte-volta").await;
+    for volta in 1..=2 {
+        a.parar_motor_gracioso().await;
+        assert!(ponte_viva(pid), "a ponte saiu com o motor, volta {volta}");
+        a.subir().await;
+        turno_com_ferramenta(&mut a, &s).await;
+        conferir_ultima(&a, Some(pid), &format!("volta {volta}"));
+    }
+    assert_eq!(chegaram_com(&ferr, "use"), 3);
+    assert_eq!(chegaram(&ferr, "initialize"), 3, "um início por ligação");
+}
+
+/// O motor cai com a chamada em andamento: ela volta na hora como erro que diz
+/// que pode ter sido feita, e a ponte não a repete quando o motor volta.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_ponte_nao_repete_a_chamada_que_estava_no_meio() {
+    let (mut a, ferr, s, pid) = com_ponte_aberta("t-ponte-meio").await;
+    let t = a.enviar(&s, "demora um tanto").await["turno"]
+        .as_str()
+        .expect("turno")
+        .to_owned();
+    a.esperar(10 * S, "chamada no servidor de ferramentas", || {
+        chegaram_com(&ferr, "demora") == 1
+    })
+    .await;
+    a.parar_motor_gracioso().await;
+    a.esperar(5 * S, "erro da chamada no meio", || {
+        chamadas_do_agente(&a).len() == 2
+    })
+    .await;
+    let r = chamadas_do_agente(&a).pop().unwrap();
+    assert_eq!(r["resultado"]["error"]["code"], -32002, "{r}");
+    assert!(
+        r["resultado"]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("pode ter sido feita"),
+        "{r}"
+    );
+    a.subir().await;
+    a.fim_de_turno(&s, &t).await;
+    turno_com_ferramenta(&mut a, &s).await;
+    conferir_ultima(&a, Some(pid), "depois da volta");
+    assert_eq!(chegaram_com(&ferr, "demora"), 1, "a chamada foi repetida");
+    assert_eq!(chegaram_com(&ferr, "use"), 2);
+}
+
+/// O agente chama a ferramenta com o motor fora, no meio do turno: a ponte segura
+/// a chamada, e ela sai uma vez quando o motor volta.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_ponte_segura_a_chamada_feita_com_o_motor_fora() {
+    let (mut a, ferr, s, pid) = com_ponte_aberta("t-ponte-fora").await;
+    let t = a.enviar(&s, "daqui a pouco").await["turno"]
+        .as_str()
+        .expect("turno")
+        .to_owned();
+    a.evento(10 * S, "turno.inicio", |e| {
+        e["nome"] == "turno.inicio" && e["turno"] == t.as_str()
+    })
+    .await;
+    a.parar_motor_gracioso().await;
+    tokio::time::sleep(4 * S).await;
+    assert_eq!(chegaram_com(&ferr, "fora"), 0);
+    assert_eq!(chamadas_do_agente(&a).len(), 1, "a chamada não esperou");
+    a.subir().await;
+    a.fim_de_turno(&s, &t).await;
+    conferir_ultima(&a, Some(pid), "chamada segurada");
+    assert_eq!(chegaram_com(&ferr, "fora"), 1);
+}
+
+/// O servidor recusa a credencial na volta do motor. A ponte abre sozinha quando
+/// ele aceita, sem conexão nova nem turno que faça o motor tentar.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_ponte_abre_sozinha_depois_de_credencial_recusada_na_volta() {
+    let (mut a, _ferr, s, pid) = com_ponte_aberta("t-ponte-recusa").await;
+    let pedidas = |a: &Ambiente| {
+        a.srv
+            .estado()
+            .pedidos
+            .iter()
+            .filter(|p| p["nome"] == "credencial.emitir" && p["dados"]["sessao"] == s.as_str())
+            .count()
+    };
+    a.parar_motor_gracioso().await;
+    let (antes, emitidas) = (pedidas(&a), a.srv.estado().creds.len());
+    a.srv.estado().recusar_credencial_ferramentas = Some("servidor ocupado".into());
+    a.subir().await;
+    a.esperar(10 * S, "credencial recusada na volta", || {
+        pedidas(&a) >= antes + 2
+    })
+    .await;
+    // As tentativas que vêm com a conexão acabam todas recusadas.
+    tokio::time::sleep(4 * S).await;
+    a.srv.estado().recusar_credencial_ferramentas = None;
+    a.esperar(
+        40 * S,
+        "credencial nova sem ninguém mexer na sessão",
+        || a.srv.estado().creds.len() > emitidas,
+    )
+    .await;
+    turno_com_ferramenta(&mut a, &s).await;
+    conferir_ultima(&a, Some(pid), "depois da recusa");
+}
+
+/// Na volta do motor, o ponto local não abre: há outra coisa no lugar do soquete.
+/// A ponte abre sozinha quando o caminho fica livre. A credencial que veio antes
+/// da falha não pode fazer o motor dar aquele servidor por ligado.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_ponte_abre_sozinha_depois_de_o_ponto_local_falhar_na_volta() {
+    let (mut a, ferr, s, pid) = com_ponte_aberta("t-ponte-ponto").await;
+    let soquete = motor::ponte::caminho_soquete(&a.pastas(), &s, "ferr");
+    a.parar_motor_gracioso().await;
+    let emitidas = a.srv.estado().creds.len();
+    let _ = std::fs::remove_file(&soquete);
+    std::fs::write(&soquete, "").unwrap();
+    a.subir().await;
+    a.esperar(10 * S, "credencial nova na volta", || {
+        a.srv.estado().creds.len() > emitidas
+    })
+    .await;
+    // As tentativas que vêm com a conexão acabam todas sem o ponto local.
+    tokio::time::sleep(2 * S).await;
+    let inicios = chegaram(&ferr, "initialize");
+    assert_eq!(inicios, 1, "a ponte abriu com o caminho ocupado");
+    std::fs::remove_file(&soquete).unwrap();
+    a.esperar(40 * S, "ponte aberta sem ninguém mexer na sessão", || {
+        chegaram(&ferr, "initialize") > inicios
+    })
+    .await;
+    turno_com_ferramenta(&mut a, &s).await;
+    conferir_ultima(&a, Some(pid), "depois do ponto local ocupado");
+}
+
+/// A ponte não fica para trás: sai quando a sessão fecha depois do reinício, e
+/// também quando o agente morre com o motor fora.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t_ponte_sai_com_a_sessao_e_com_o_agente() {
+    let (mut a, _ferr, s, pid) = com_ponte_aberta("t-ponte-sai").await;
+    a.parar_motor_gracioso().await;
+    a.subir().await;
+    turno_com_ferramenta(&mut a, &s).await;
+    conferir_ultima(&a, Some(pid), "antes de fechar");
+    let r = a.cmd("sessao.fechar", json!({"sessao": s})).await;
+    assert_eq!(r["ok"], true, "{r}");
+    a.esperar(15 * S, "a ponte sai com a sessão", || !ponte_viva(pid))
+        .await;
+    drop(a);
+
+    let (mut a, _ferr, s, pid) = com_ponte_aberta("t-ponte-orfa").await;
+    let d = a.descritor_anfitriao(&s).expect("descritor");
+    a.parar_motor_gracioso().await;
+    // SAFETY: SIGKILL só em processos deste teste. O anfitrião vai primeiro: vivo,
+    // ele mata a árvore do agente, e a ponte tem de sair por conta própria.
+    unsafe {
+        libc::kill(d.pid_anfitriao, libc::SIGKILL);
+        libc::kill(d.pid_agente, libc::SIGKILL);
+    }
+    a.esperar(15 * S, "a ponte sai com o agente", || !ponte_viva(pid))
+        .await;
+}
+
+/// As trocas de versão medidas em dezembro de 2026 deixaram o soquete fora por
+/// até 3 min 23 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "deixa o motor parado por 210 s"]
+async fn t_ponte_aguenta_o_motor_fora_por_210_s() {
+    let (mut a, _ferr, s, pid) = com_ponte_aberta("t-ponte-210").await;
+    a.parar_motor_gracioso().await;
+    tokio::time::sleep(210 * S).await;
+    assert!(ponte_viva(pid), "a ponte desistiu antes da volta do motor");
+    a.subir().await;
+    turno_com_ferramenta(&mut a, &s).await;
+    conferir_ultima(&a, Some(pid), "depois de 210 s");
+}

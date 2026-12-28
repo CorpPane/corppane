@@ -103,6 +103,11 @@ pub struct CapacidadesAgente {
     pub injecao_no_turno: bool,
     #[serde(default = "capacidades_rotinas_padrao")]
     pub rotinas_suportadas: bool,
+    /// O agente recebe o lembrete que a própria conversa deixou (`sessao.enviar` de origem
+    /// `rotina` com `lembrete_proprio: true`), mesmo sem `rotinas_suportadas`. Não libera
+    /// rotina. Padrão `false`.
+    #[serde(default)]
+    pub lembrete_proprio_suportado: bool,
     #[serde(default)]
     pub verificacao_exige_sonda_turno: bool,
     #[serde(default)]
@@ -119,6 +124,7 @@ impl Default for CapacidadesAgente {
             retomada: None,
             injecao_no_turno: false,
             rotinas_suportadas: true,
+            lembrete_proprio_suportado: false,
             verificacao_exige_sonda_turno: false,
             uso_programatico_habilitado: false,
             identidade_conhecida: None,
@@ -611,6 +617,15 @@ impl Tabela {
         Self::ler(TABELA_EMBUTIDA).expect("a tabela embutida é conferida pelos testes")
     }
 
+    /// O agente tem entrada na tabela e todas elas aceitam o lembrete da própria conversa
+    /// (`lembrete_proprio_suportado`). É a conferência da sessão sem agente de pé (dormindo ou
+    /// em erro), quando ainda não se sabe qual entrada (faixa de versões) vai valer ao acordar:
+    /// na dúvida, recusa.
+    pub fn lembrete_proprio_em_todas(&self, agente: &str) -> bool {
+        let mut entradas = self.agentes.iter().filter(|e| e.id == agente).peekable();
+        entradas.peek().is_some() && entradas.all(Entrada::suporta_lembrete_proprio)
+    }
+
     fn conferir(&self) -> Result<(), ErroTabela> {
         let errado = |m: String| Err(ErroTabela::Inconsistente(m));
         for e in &self.agentes {
@@ -1049,6 +1064,13 @@ impl Entrada {
     /// C12-04.3: indica se o provedor aceita pedidos com `origem == "rotina"`.
     pub fn suporta_rotinas(&self) -> bool {
         self.capacidades.rotinas_suportadas
+    }
+
+    /// Indica se o provedor aceita o lembrete que a própria conversa deixou (`sessao.enviar`
+    /// de origem `rotina` com `lembrete_proprio: true`). É marca à parte de
+    /// [`Self::suporta_rotinas`]: uma não liga a outra.
+    pub fn suporta_lembrete_proprio(&self) -> bool {
+        self.capacidades.lembrete_proprio_suportado
     }
 
     /// C12-05.2: indica se a sessão longa tem pasta de perfil configurada por variável ou flag.
@@ -1694,6 +1716,25 @@ mod testes {
         assert_eq!(a.capacidades.retomada, Some(RetomadaAgente::SessionResume));
         assert!(!a.capacidades.injecao_no_turno);
         assert!(a.capacidades.rotinas_suportadas);
+        assert!(a.capacidades.lembrete_proprio_suportado);
+        assert!(a.suporta_lembrete_proprio() && a.suporta_rotinas());
+        assert!(t.lembrete_proprio_em_todas("antigravity"));
+        for e in &t.agentes {
+            assert_eq!(
+                e.suporta_lembrete_proprio(),
+                e.id == "antigravity",
+                "{} {}: a marca do lembrete próprio vale em toda entrada do antigravity e só nelas",
+                e.id,
+                e.versao_minima
+            );
+            if e.id != "antigravity" {
+                assert!(!t.lembrete_proprio_em_todas(&e.id), "{}", e.id);
+            }
+        }
+        assert!(
+            !t.lembrete_proprio_em_todas("nao-existe"),
+            "agente fora da tabela falha fechado"
+        );
         assert!(!a.capacidades.verificacao_exige_sonda_turno);
         assert!(!a.capacidades.uso_programatico_habilitado);
         assert_eq!(a.capacidades.identidade_conhecida, Some(false));
@@ -1771,6 +1812,46 @@ mod testes {
             1,
         );
         assert!(Tabela::ler(&ruim_cfg).is_err());
+    }
+
+    /// Sessão sem agente de pé (dormindo ou em erro): o lembrete da própria conversa só vale
+    /// se toda faixa de versões do agente tiver a marca. Uma faixa sem ela basta para recusar,
+    /// e a marca de um agente não vale para outro.
+    #[test]
+    fn lembrete_proprio_em_todas_exige_a_marca_em_toda_faixa_do_agente() {
+        let mut t = Tabela::embutida();
+        let faixas = t.agentes.iter().filter(|e| e.id == "opencode").count();
+        assert!(faixas >= 2, "o teste precisa de um agente com duas faixas");
+        assert!(!t.lembrete_proprio_em_todas("opencode"));
+        // Só uma faixa com a marca: segue recusado.
+        t.agentes
+            .iter_mut()
+            .find(|e| e.id == "opencode")
+            .expect("opencode na tabela")
+            .capacidades
+            .lembrete_proprio_suportado = true;
+        assert!(
+            !t.lembrete_proprio_em_todas("opencode"),
+            "uma faixa sem a marca basta para recusar"
+        );
+        // Todas as faixas com a marca: vale.
+        for e in t.agentes.iter_mut().filter(|e| e.id == "opencode") {
+            e.capacidades.lembrete_proprio_suportado = true;
+        }
+        assert!(t.lembrete_proprio_em_todas("opencode"));
+        assert!(
+            !t.lembrete_proprio_em_todas("claude"),
+            "a marca de um agente não vale para outro"
+        );
+        // A marca não liga rotina, nem a rotina liga a marca.
+        for e in &t.agentes {
+            if e.id == "opencode" {
+                assert!(e.suporta_lembrete_proprio() && e.suporta_rotinas());
+            }
+            if e.id == "claude" {
+                assert!(!e.suporta_lembrete_proprio() && e.suporta_rotinas());
+            }
+        }
     }
 
     /// DeepSeek Harness (`dsh --profile acp`): ACP v1, só chave de API (DeepSeek e variante

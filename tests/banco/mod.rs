@@ -918,6 +918,10 @@ impl FerramentasFalso {
                             }
                         }
                     };
+                    // Ferramenta lenta: a chamada já está anotada, falta a resposta.
+                    if let Some(ms) = pedido["params"]["arguments"]["esperar_ms"].as_u64() {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    }
                     let corpo = if resp.is_null() {
                         String::new()
                     } else {

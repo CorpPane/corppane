@@ -1338,6 +1338,65 @@ pub fn aquecer_cache_bancos(pasta: &Path) -> u64 {
     total
 }
 
+/// Quantos eventos a poda da retenção (S-38) apaga por transação de escrita em `eventos.db`.
+pub const LOTE_PODA_EVENTOS: usize = 200;
+
+/// Folga depois de cada lote da poda, para as outras gravações de `eventos.db` entrarem.
+pub const FOLGA_ENTRE_LOTES_PODA: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// Um lote da poda: apaga as linhas `(seq_global, evento_id, tamanho_bytes)` de `eventos_consumo`
+/// numa transação curta e, depois dela, as entradas de `servico_eventos_dedup` dos eventos que
+/// saíram. Devolve `(apagados, bytes)` só do que foi de fato removido.
+async fn apagar_lote_de_eventos(
+    pool_eventos: &SqlitePool,
+    pool_nucleo: &SqlitePool,
+    lote: &[(i64, Option<i64>, i64)],
+) -> Res<(u64, u64)> {
+    if lote.is_empty() {
+        return Ok((0, 0));
+    }
+    let (mut n, mut bytes) = (0u64, 0u64);
+    let mut ids_apagados: Vec<i64> = Vec::with_capacity(lote.len());
+    // `BEGIN IMMEDIATE`: escrita desde o início, sem subir de leitura para escrita no meio.
+    let mut tx_e = pool_eventos
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(erro)?;
+    for (seq_global, evento_id, tamanho) in lote {
+        let r = sqlx::query("DELETE FROM eventos_consumo WHERE seq_global = ?1")
+            .bind(seq_global)
+            .execute(&mut *tx_e)
+            .await
+            .map_err(erro)?;
+        // Outra passada (a rota de administrador) pode ter apagado a linha depois da leitura.
+        if r.rows_affected() == 0 {
+            continue;
+        }
+        n += 1;
+        bytes = bytes.saturating_add((*tamanho).max(0) as u64);
+        if let Some(id) = evento_id {
+            ids_apagados.push(*id);
+        }
+    }
+    tx_e.commit().await.map_err(erro)?;
+
+    if !ids_apagados.is_empty() {
+        let mut tx_n = pool_nucleo
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(erro)?;
+        for id in ids_apagados {
+            sqlx::query("DELETE FROM servico_eventos_dedup WHERE evento_id = ?1")
+                .bind(id)
+                .execute(&mut *tx_n)
+                .await
+                .map_err(erro)?;
+        }
+        tx_n.commit().await.map_err(erro)?;
+    }
+    Ok((n, bytes))
+}
+
 impl Banco {
     pub fn abrir(pasta: &Path) -> Res<Banco> {
         Self::abrir_com_raiz(pasta, None)
@@ -2123,76 +2182,74 @@ impl Banco {
         })
     }
 
-    /// S-38: apaga, das sessões dadas, os eventos cujo nome `volume` aceita e que foram
-    /// gravados antes de `antes_de` (`None`: todos). Devolve `(apagados, bytes)`.
+    /// S-38: apaga, das sessões dadas, os eventos com `nome` na lista e gravados antes de
+    /// `antes_de` (`None`: todos). Devolve `(apagados, bytes)`.
+    ///
+    /// A escrita de `eventos.db` é uma só para o servidor inteiro, então a poda não a segura
+    /// enquanto procura o que apagar:
+    /// - os candidatos são lidos fora de transação de escrita (em WAL a leitura não trava quem
+    ///   grava), pelo índice `(sessao_id, nome, evento_id)`, que só visita as linhas apagáveis;
+    /// - com `antes_de`, se o evento mais antigo do banco já é mais novo que o corte, nem as
+    ///   sessões são lidas;
+    /// - a remoção vai em lotes de [`LOTE_PODA_EVENTOS`], cada um na sua transação
+    ///   `BEGIN IMMEDIATE`, com [`FOLGA_ENTRE_LOTES_PODA`] de folga depois de cada um. Sem a
+    ///   folga a poda retoma a trava antes de quem espera tentar de novo (o SQLite não tem fila
+    ///   justa) e as outras gravações estouram o `busy_timeout`.
+    ///
+    /// Sessão sem candidato não abre transação de escrita. Um erro no meio deixa gravados os
+    /// lotes anteriores; a próxima passada continua de onde parou.
     pub fn descartar_eventos(
         &self,
         sessoes: &[String],
-        volume: impl Fn(&str) -> bool + Send,
+        nomes: &[&str],
         antes_de: Option<i64>,
     ) -> Res<(u64, u64)> {
+        if sessoes.is_empty() || nomes.is_empty() {
+            return Ok((0, 0));
+        }
         let pool_e = self.conjunto.eventos.pool.clone();
         let pool_n = self.conjunto.nucleo.pool.clone();
         let lista = sessoes.to_vec();
+        let nomes: Vec<String> = nomes.iter().map(|n| (*n).to_owned()).collect();
         self.ponte.executar(move |rt| {
             rt.block_on(async move {
-                // `BEGIN IMMEDIATE` evita SQLITE_BUSY_SNAPSHOT (517) ao fazer SELECT -> DELETE em WAL.
-                let mut tx_e = pool_e
-                    .begin_with("BEGIN IMMEDIATE")
-                    .await
-                    .map_err(erro)?;
-                let (mut n, mut bytes) = (0u64, 0u64);
-                let mut ev_ids_apagados: Vec<i64> = Vec::new();
-                for s in &lista {
-                    let rows = sqlx::query(
-                        "SELECT seq_global, evento_id, nome, tamanho_bytes, criado_em \
-                         FROM eventos_consumo WHERE sessao_id = ?1",
-                    )
-                    .bind(s)
-                    .fetch_all(&mut *tx_e)
-                    .await
-                    .map_err(erro)?;
-                    for r in rows {
-                        let sg: i64 = r.try_get("seq_global").map_err(erro)?;
-                        let eid: Option<i64> = r.try_get("evento_id").map_err(erro)?;
-                        let nome: String = r.try_get("nome").map_err(erro)?;
-                        let tam: i64 = r.try_get("tamanho_bytes").map_err(erro)?;
-                        let criado: i64 = r.try_get("criado_em").map_err(erro)?;
-                        if !volume(&nome) {
-                            continue;
-                        }
-                        if let Some(lim) = antes_de
-                            && criado >= lim
-                        {
-                            continue;
-                        }
-                        sqlx::query("DELETE FROM eventos_consumo WHERE seq_global = ?1")
-                            .bind(sg)
-                            .execute(&mut *tx_e)
+                if let Some(lim) = antes_de {
+                    // O(log n) pelo índice `(criado_em, seq_global)`: nada antigo, nada a ler.
+                    let mais_antigo: Option<i64> =
+                        sqlx::query_scalar("SELECT MIN(criado_em) FROM eventos_consumo")
+                            .fetch_one(&pool_e)
                             .await
                             .map_err(erro)?;
-                        n += 1;
-                        bytes += tam.max(0) as u64;
-                        if let Some(id) = eid {
-                            ev_ids_apagados.push(id);
-                        }
+                    if mais_antigo.is_none_or(|m| m >= lim) {
+                        return Ok((0, 0));
                     }
                 }
-                tx_e.commit().await.map_err(erro)?;
-
-                if !ev_ids_apagados.is_empty() {
-                    let mut tx_n = pool_n
-                        .begin_with("BEGIN IMMEDIATE")
-                        .await
-                        .map_err(erro)?;
-                    for id in ev_ids_apagados {
-                        sqlx::query("DELETE FROM servico_eventos_dedup WHERE evento_id = ?1")
-                            .bind(id)
-                            .execute(&mut *tx_n)
-                            .await
-                            .map_err(erro)?;
+                let marcas = vec!["?"; nomes.len()].join(", ");
+                let mut sql = format!(
+                    "SELECT seq_global, evento_id, tamanho_bytes FROM eventos_consumo \
+                     WHERE sessao_id = ? AND nome IN ({marcas})"
+                );
+                if antes_de.is_some() {
+                    sql.push_str(" AND criado_em < ?");
+                }
+                sql.push_str(" ORDER BY seq_global");
+                let (mut n, mut bytes) = (0u64, 0u64);
+                for s in &lista {
+                    let mut consulta = sqlx::query_as::<_, (i64, Option<i64>, i64)>(&sql).bind(s);
+                    for nome in &nomes {
+                        consulta = consulta.bind(nome);
                     }
-                    tx_n.commit().await.map_err(erro)?;
+                    if let Some(lim) = antes_de {
+                        consulta = consulta.bind(lim);
+                    }
+                    let candidatos = consulta.fetch_all(&pool_e).await.map_err(erro)?;
+                    for lote in candidatos.chunks(LOTE_PODA_EVENTOS) {
+                        let (apagados, tamanho) =
+                            apagar_lote_de_eventos(&pool_e, &pool_n, lote).await?;
+                        n = n.saturating_add(apagados);
+                        bytes = bytes.saturating_add(tamanho);
+                        tokio::time::sleep(FOLGA_ENTRE_LOTES_PODA).await;
+                    }
                 }
                 Ok((n, bytes))
             })

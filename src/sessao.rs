@@ -1915,6 +1915,11 @@ struct Sessao {
     /// ADR-001: sessão adotada com servidores MCP precisa religar pontes quando
     /// o motor reconectar ao servidor.
     mcp_pendente_religar: bool,
+    /// Próxima tentativa de religar as pontes, quando a credencial falhou com o
+    /// nó já conectado (espera que dobra até `ESPERA_TETO_RELIGAR_MCP`). Sem
+    /// conexão não há o que agendar: a próxima chama `Msg::Andar`.
+    religar_mcp_em: Option<Instant>,
+    religar_mcp_espera: Duration,
 }
 
 fn erro_ag(c: CodigoErro, frase: impl Into<String>) -> Erro {
@@ -3336,12 +3341,18 @@ async fn credenciais_e_pontes(m: &Arc<Motor>, d: &DadosSessao) -> Result<(), Err
                 expira_ms,
             },
         );
-        crate::ponte::iniciar(m.clone(), &d.sessao, &s.nome).map_err(|e| {
-            erro_ag(
+        if let Err(e) = crate::ponte::iniciar(m.clone(), &d.sessao, &s.nome) {
+            // Sem a ponte, a credencial sai da memória: guardada, ela faria a
+            // próxima tentativa pular este servidor.
+            m.credenciais
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(d.sessao.clone(), s.nome.clone()));
+            return Err(erro_ag(
                 contrato::INTERNO,
                 format!("Não deu para ligar a ponte local: {e}"),
-            )
-        })?;
+            ));
+        }
     }
     // F12: `orq-chave` da sessão. Sem ele a sessão segue; só o comando falha.
     if let Err(e) = crate::orq_chave::iniciar(m.clone(), &d.sessao) {
@@ -4092,6 +4103,8 @@ fn iniciar_ator_com(
         regravar_em: None,
         regravar_espera: padroes::INTERVALO_DISCO_CHEIO,
         mcp_pendente_religar: inicial.mcp_pendente_religar,
+        religar_mcp_em: None,
+        religar_mcp_espera: padroes::ESPERA_INICIAL_RELIGAR_MCP,
     };
     tokio::spawn(s.rodar());
     tx
@@ -5261,6 +5274,9 @@ impl Sessao {
         if let Some(t) = self.regravar_em {
             p = Some(p.map_or(t, |x| x.min(t)));
         }
+        if let Some(t) = self.religar_mcp_em {
+            p = Some(p.map_or(t, |x| x.min(t)));
+        }
         if let Some(mq) = &self.maquina
             && let Some(t_std) = mq.proximo_prazo()
         {
@@ -5647,6 +5663,8 @@ impl Sessao {
                 self.aviso_vaga = false;
             }
             Msg::Andar => {
+                // Conexão nova ou fila mexida: tenta já, sem esperar o prazo.
+                self.religar_mcp_em = None;
                 self.religar_mcp_se_pendente().await;
             }
             Msg::DiscoCheio => {
@@ -5674,13 +5692,27 @@ impl Sessao {
         false
     }
 
+    /// ADR-001: reabre as pontes da sessão adotada. Se a credencial falhar com o
+    /// nó conectado, marca outra tentativa: sem ela, a ponte só abriria na
+    /// próxima reconexão ou no próximo turno, e o agente vivo ficaria até lá sem
+    /// as ferramentas.
     async fn religar_mcp_se_pendente(&mut self) {
-        if self.mcp_pendente_religar
-            && self.ag.is_some()
-            && self.m.conectado()
-            && credenciais_e_pontes(&self.m, &self.d).await.is_ok()
-        {
+        if !self.mcp_pendente_religar || self.ag.is_none() || !self.m.conectado() {
+            self.religar_mcp_em = None;
+            return;
+        }
+        // `tentar_andar` passa por aqui a cada evento: a espera vale para ele.
+        if self.religar_mcp_em.is_some_and(|t| t > Instant::now()) {
+            return;
+        }
+        if credenciais_e_pontes(&self.m, &self.d).await.is_ok() {
             self.mcp_pendente_religar = false;
+            self.religar_mcp_em = None;
+            self.religar_mcp_espera = padroes::ESPERA_INICIAL_RELIGAR_MCP;
+        } else {
+            self.religar_mcp_em = Some(Instant::now() + self.religar_mcp_espera);
+            self.religar_mcp_espera =
+                (self.religar_mcp_espera * 2).min(padroes::ESPERA_TETO_RELIGAR_MCP);
         }
     }
 
@@ -5738,6 +5770,26 @@ impl Sessao {
         blocos
     }
 
+    /// Dúvida #102989: o lembrete que a própria conversa deixou (`orq_agendar`, uma ocorrência
+    /// só) entra em agente sem `rotinas_suportadas`, desde que ele tenha
+    /// `lembrete_proprio_suportado`. Quem o marca é o servidor, na entrega do agendado, com
+    /// `lembrete_proprio: true` no `sessao.enviar` de origem `rotina`. Só o booleano `true`
+    /// vale: texto, número, `false` ou campo ausente são como se não viesse. Só é lido aqui,
+    /// para a origem `rotina`: com outra origem e no `sessao.abrir` o campo não tem efeito.
+    ///
+    /// Com o agente de pé vale a entrada dele. Dormindo ou em erro, ainda não se sabe qual
+    /// entrada vai valer na retomada, então todas as do agente têm de ter a marca; sem entrada
+    /// para conferir, não vale (falha fechado).
+    fn lembrete_proprio_vale(&self, dados: &Value) -> bool {
+        if dados.get("lembrete_proprio") != Some(&Value::Bool(true)) {
+            return false;
+        }
+        match self.ag.as_ref() {
+            Some(a) => a.entrada.suporta_lembrete_proprio(),
+            None => self.m.tabela.lembrete_proprio_em_todas(&self.d.agente),
+        }
+    }
+
     async fn enviar(&mut self, dados: Value, chave: Option<String>) -> Resultado {
         if self.d.estado == "fechada" {
             return Err(Erro::novo(
@@ -5755,7 +5807,8 @@ impl Sessao {
             .filter(|o| ORIGENS.contains(o))
             .ok_or_else(|| campo("/origem"))?;
         // C12-04.3 / TC12-20: provedor com `rotinas_suportadas = false` recusa
-        // `origem == "rotina"` também em `sessao.enviar`.
+        // `origem == "rotina"` também em `sessao.enviar`. A única passagem é o lembrete que a
+        // própria conversa deixou (`lembrete_proprio_vale`); rotina sem a marca segue recusada.
         if origem == "rotina" {
             let suporta = self
                 .ag
@@ -5770,7 +5823,7 @@ impl Sessao {
                         .map(|e| e.suporta_rotinas())
                 })
                 .unwrap_or(true);
-            if !suporta {
+            if !suporta && !self.lembrete_proprio_vale(&dados) {
                 let mut e = erro_ag(
                     contrato::AGENTE_RECURSO_NAO_SUPORTADO,
                     "Este agente não aceita pedidos de rotina.",
@@ -9495,6 +9548,9 @@ impl Sessao {
                 }
             }
         }
+        if self.religar_mcp_em.is_some_and(|t| t <= agora) {
+            self.religar_mcp_se_pendente().await;
+        }
         // M-27: pedido vencido é negado pelo motor.
         let vencidos: Vec<String> = self
             .perms
@@ -10465,6 +10521,8 @@ mod testes {
             regravar_em: None,
             regravar_espera: padroes::INTERVALO_DISCO_CHEIO,
             mcp_pendente_religar: false,
+            religar_mcp_em: None,
+            religar_mcp_espera: padroes::ESPERA_INICIAL_RELIGAR_MCP,
         }
     }
 
