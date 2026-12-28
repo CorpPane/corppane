@@ -903,6 +903,10 @@ pub struct TrocaDados {
     pub fila_dados: String,
 }
 
+fn bool_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ItemDados {
     pub id: i64,
@@ -930,6 +934,10 @@ pub struct ItemDados {
     pub criado_em: i64,
     pub decidido_em: Option<i64>,
     pub entregue_em: Option<i64>,
+    #[serde(default)]
+    pub origem_app: String,
+    #[serde(default = "bool_true")]
+    pub chat_visivel: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

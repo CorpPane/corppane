@@ -162,6 +162,9 @@ pub const ROTAS_FORA_V1: &[(&str, &str)] = &[
     ("GET", "/_nucleo/fontes/{arquivo}"),
     ("POST", "/_nucleo/ponte/rascunho"),
     ("POST", "/_nucleo/ponte/tela"),
+    ("POST", "/_nucleo/ponte/rotear"),
+    ("GET", "/_nucleo/ponte/rotear/{id}"),
+    ("POST", "/_nucleo/ponte/conversas"),
     ("GET", "/_nucleo/pub-senha"),
     ("POST", "/_nucleo/pub-senha"),
     ("PUT", "/_nucleo/previa/estado"),
@@ -185,6 +188,9 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
         .route("/_nucleo/fontes/{arquivo}", get(fonte))
         .route("/_nucleo/ponte/rascunho", post(ponte_rascunho))
         .route("/_nucleo/ponte/tela", post(ponte_tela))
+        .route("/_nucleo/ponte/rotear", post(ponte_rotear))
+        .route("/_nucleo/ponte/rotear/{id}", get(ponte_rotear_status))
+        .route("/_nucleo/ponte/conversas", post(ponte_conversas))
         .route("/_nucleo/pub-senha", get(pub_senha_pagina).post(pub_senha))
         .route("/_nucleo/previa/estado", put(previa_estado))
         .route("/apps/{app}/abrir", get(lancador_app))
@@ -1473,7 +1479,7 @@ async fn tema_css(
 
 /// Ajudante leve da ponte (`C4-21.1`): `postMessage` só com `targetOrigin` exato do portal,
 /// chamadas à ponte na mesma origem, sem `innerHTML`/`eval`. `__PORTAL__` vira literal JSON.
-const APP_JS: &str = r#"(function(){"use strict";var PORTAL=__PORTAL__;function enviar(m){if(window.parent!==window){window.parent.postMessage(m,PORTAL);}}function post(c,b){return fetch(c,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)});}function txt(v,n){return v==null?null:String(v).slice(0,n);}window.nucleo=Object.freeze({rascunho:function(t){return post("/_nucleo/ponte/rascunho",{texto:String(t)}).then(function(r){return r.json();}).then(function(j){if(j&&j.ok&&typeof j.id==="string"){enviar({tipo:"nucleo:rascunho",id:j.id});}return j;});},tela:function(t,d){var b={titulo:txt(t,120),detalhe:txt(d,140)};enviar({tipo:"nucleo:tela",titulo:b.titulo,detalhe:b.detalhe});return post("/_nucleo/ponte/tela",b);},altura:function(px){enviar({tipo:"nucleo:altura",px:Math.max(80,Math.min(1200,px|0))});},tema:function(){return fetch("/_nucleo/ponte/tema",{credentials:"same-origin"}).then(function(r){return r.json();});}});})();"#;
+const APP_JS: &str = r#"(function(){"use strict";var PORTAL=__PORTAL__;var BASE=__BASE__;function enviar(m){if(window.parent!==window){window.parent.postMessage(m,PORTAL);}}function post(c,b){return fetch(BASE+c,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)});}function txt(v,n){return v==null?null:String(v).slice(0,n);}window.nucleo=Object.freeze({rascunho:function(t){return post("/_nucleo/ponte/rascunho",{texto:String(t)}).then(function(r){return r.json();}).then(function(j){if(j&&j.ok&&typeof j.id==="string"){enviar({tipo:"nucleo:rascunho",id:j.id});}return j;});},rotear:function(opts){var b=typeof opts==="string"?{texto:opts}:Object.assign({},opts||{});return post("/_nucleo/ponte/rotear",b).then(function(r){return r.json();});},rotearStatus:function(id){return fetch(BASE+"/_nucleo/ponte/rotear/"+encodeURIComponent(String(id)),{credentials:"same-origin"}).then(function(r){return r.json();});},conversas:function(opts){return post("/_nucleo/ponte/conversas",Object.assign({},opts||{})).then(function(r){return r.json();});},abrirChat:function(sessaoId){if(typeof sessaoId==="string"&&sessaoId){enviar({tipo:"nucleo:abrir_sessao",sessao:sessaoId.slice(0,128)});return true;}return false;},tela:function(t,d){var b={titulo:txt(t,120),detalhe:txt(d,140)};enviar({tipo:"nucleo:tela",titulo:b.titulo,detalhe:b.detalhe});return post("/_nucleo/ponte/tela",b);},altura:function(px){enviar({tipo:"nucleo:altura",px:Math.max(80,Math.min(1200,px|0))});},tema:function(){return fetch(BASE+"/_nucleo/ponte/tema",{credentials:"same-origin"}).then(function(r){return r.json();});}});})();"#;
 
 async fn app_js(
     State(srv): State<Arc<Srv>>,
@@ -1484,10 +1490,45 @@ async fn app_js(
     let portal = origem_portal(&ped.dom)?;
     let literal =
         serde_json::to_string(&portal).map_err(|_| ErroApi::interno("origem do portal"))?;
+    let js = APP_JS
+        .replacen("__PORTAL__", &literal, 1)
+        .replacen("__BASE__", "\"\"", 1);
     cabecalhos_ativo(resposta(
         "text/javascript; charset=utf-8",
-        APP_JS.replacen("__PORTAL__", &literal, 1).into_bytes(),
+        js.into_bytes(),
     ))
+}
+
+/// Serve `/<slug>/_nucleo/app.js` no host por caminho com `BASE="/<slug>"`.
+pub(crate) fn app_js_por_caminho(
+    alvo: &AlvoCaminho,
+    slug: &str,
+    metodo: &Method,
+) -> Result<Response, ErroApi> {
+    if !matches!(*metodo, Method::GET | Method::HEAD) {
+        let mut r = ErroApi::novo(405, "pedido.metodo", "Só GET.", false).into_response();
+        r.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        return Ok(r);
+    }
+    let portal = alvo
+        .portal
+        .as_deref()
+        .map(|p| format!("https://{p}"))
+        .unwrap_or_default();
+    let literal =
+        serde_json::to_string(&portal).map_err(|_| ErroApi::interno("origem do portal"))?;
+    let base_lit = serde_json::to_string(&format!("/{slug}"))
+        .map_err(|_| ErroApi::interno("base por caminho"))?;
+    let js = APP_JS
+        .replacen("__PORTAL__", &literal, 1)
+        .replacen("__BASE__", &base_lit, 1);
+    let bytes = if *metodo == Method::HEAD {
+        Vec::new()
+    } else {
+        js.into_bytes()
+    };
+    cabecalhos_ativo(resposta("text/javascript; charset=utf-8", bytes))
 }
 
 async fn fonte(
@@ -1698,6 +1739,205 @@ async fn ponte_tema(
         )
             .into_response(),
     )
+}
+
+/// `POST /_nucleo/ponte/rotear`: aciona o roteador do CorpPane em nome da pessoa logada no app.
+async fn ponte_rotear(
+    State(srv): State<Arc<Srv>>,
+    uri: Uri,
+    cab: HeaderMap,
+    corpo: Bytes,
+) -> Result<Response, ErroApi> {
+    let ch = chamada_ponte(&srv, "POST", &uri, &cab).await?;
+    let entrada: crate::c4_roteador::EntradaRotearApp = json_corpo(&corpo)?;
+    match crate::c4_roteador::executar_rotear_app(
+        &srv,
+        &ch.nucleo,
+        &ch.slug,
+        &ch.pessoa,
+        "app_ponte",
+        &entrada,
+    )
+    .await
+    {
+        Ok((st, val)) => cabecalhos_ponte_app((st, axum::Json(val)).into_response()),
+        Err(e) => cabecalhos_ponte_app(e.into_response()),
+    }
+}
+
+/// `GET /_nucleo/ponte/rotear/{id}`: consulta status de um item roteado por este app.
+async fn ponte_rotear_status(
+    State(srv): State<Arc<Srv>>,
+    Path(item_id): Path<i64>,
+    uri: Uri,
+    cab: HeaderMap,
+) -> Result<Response, ErroApi> {
+    let ch = chamada_ponte(&srv, "GET", &uri, &cab).await?;
+    let idt = ch
+        .nucleo
+        .areas_srv
+        .resolver_identidade_sync(&ch.pessoa)
+        .map_err(crate::nucleo::recusa_para_erro)?;
+    let email = idt.email.trim().to_ascii_lowercase();
+    match crate::c4_roteador::consultar_item_do_app(
+        ch.nucleo.pool_nucleo(),
+        &email,
+        &ch.slug,
+        item_id,
+    )
+    .await
+    {
+        Ok(val) => cabecalhos_ponte_app((StatusCode::OK, axum::Json(val)).into_response()),
+        Err(e) => cabecalhos_ponte_app(e.into_response()),
+    }
+}
+
+/// `POST /_nucleo/ponte/conversas`: lista/lê/manda/espera/para/visibilidade dos chats deste app.
+async fn ponte_conversas(
+    State(srv): State<Arc<Srv>>,
+    uri: Uri,
+    cab: HeaderMap,
+    corpo: Bytes,
+) -> Result<Response, ErroApi> {
+    let ch = chamada_ponte(&srv, "POST", &uri, &cab).await?;
+    let entrada: crate::c4_roteador::EntradaConversasApp = json_corpo(&corpo)?;
+    match crate::c4_roteador::executar_conversas_app(
+        &srv,
+        &ch.nucleo,
+        &ch.slug,
+        &ch.pessoa,
+        "app_ponte",
+        &entrada,
+    )
+    .await
+    {
+        Ok((st, val)) => cabecalhos_ponte_app((st, axum::Json(val)).into_response()),
+        Err(e) => cabecalhos_ponte_app(e.into_response()),
+    }
+}
+
+/// Ponte `/<slug>/_nucleo/ponte/*` na hospedagem por caminho (`__Secure-app_<slug>` + mesma origem).
+pub(crate) async fn ponte_por_caminho(
+    srv: &Arc<Srv>,
+    alvo: &AlvoCaminho,
+    slug: &str,
+    resto: &str,
+    metodo: &Method,
+    uri: &Uri,
+    cab: &HeaderMap,
+    corpo: &Bytes,
+) -> Result<Response, ErroApi> {
+    validar_requisicao_ponte(&RequisicaoPonteNucleo {
+        tipo_host: TipoHostIsolado::App,
+        metodo: metodo.as_str().to_owned(),
+        caminho: resto.to_owned(),
+        origem_propria_host: format!("https://{}", alvo.host),
+        origin: texto(cab, "origin"),
+        sec_fetch_site: texto(cab, "sec-fetch-site"),
+        sessao_app_valida: true,
+    })
+    .map_err(erro_borda)?;
+    sem_parametros(uri)?;
+    if !slug_app_ok(slug) {
+        return Err(nao_encontrado());
+    }
+    let nucleo = nucleo_arc(srv)?;
+    let s = sessao_isolada(
+        srv,
+        &nucleo,
+        cab,
+        &alvo.host,
+        &format!("__Secure-app_{slug}"),
+        "app",
+        slug,
+    )
+    .await?;
+    let pessoa = s.pessoa.ok_or_else(sem_sessao)?;
+    let no_ar = nucleo
+        .c4
+        .obter_app(slug)
+        .await
+        .map_err(erro_c4)?
+        .is_some_and(|a| a.estado == "no_ar");
+    if !no_ar {
+        return Err(nao_encontrado());
+    }
+    nucleo
+        .c4
+        .resolver_acesso_app_efetivo(slug, &pessoa)
+        .await
+        .map_err(|e| {
+            if e.status >= 500 {
+                erro_c4(e)
+            } else {
+                sem_sessao()
+            }
+        })?;
+
+    match resto {
+        "/_nucleo/ponte/tema" => cabecalhos_ponte_app(
+            (
+                StatusCode::OK,
+                axum::Json(json!({ "ok": true, "tema": "sistema" })),
+            )
+                .into_response(),
+        ),
+        "/_nucleo/ponte/rotear" => {
+            let entrada: crate::c4_roteador::EntradaRotearApp = json_corpo(corpo)?;
+            match crate::c4_roteador::executar_rotear_app(
+                srv,
+                &nucleo,
+                slug,
+                &pessoa,
+                "app_ponte_caminho",
+                &entrada,
+            )
+            .await
+            {
+                Ok((st, val)) => cabecalhos_ponte_app((st, axum::Json(val)).into_response()),
+                Err(e) => cabecalhos_ponte_app(e.into_response()),
+            }
+        }
+        "/_nucleo/ponte/conversas" => {
+            let entrada: crate::c4_roteador::EntradaConversasApp = json_corpo(corpo)?;
+            match crate::c4_roteador::executar_conversas_app(
+                srv,
+                &nucleo,
+                slug,
+                &pessoa,
+                "app_ponte_caminho",
+                &entrada,
+            )
+            .await
+            {
+                Ok((st, val)) => cabecalhos_ponte_app((st, axum::Json(val)).into_response()),
+                Err(e) => cabecalhos_ponte_app(e.into_response()),
+            }
+        }
+        r if r.starts_with("/_nucleo/ponte/rotear/") => {
+            let item_id: i64 = r
+                .trim_start_matches("/_nucleo/ponte/rotear/")
+                .parse()
+                .map_err(|_| nao_encontrado())?;
+            let idt = nucleo
+                .areas_srv
+                .resolver_identidade_sync(&pessoa)
+                .map_err(crate::nucleo::recusa_para_erro)?;
+            let email = idt.email.trim().to_ascii_lowercase();
+            match crate::c4_roteador::consultar_item_do_app(
+                nucleo.pool_nucleo(),
+                &email,
+                slug,
+                item_id,
+            )
+            .await
+            {
+                Ok(val) => cabecalhos_ponte_app((StatusCode::OK, axum::Json(val)).into_response()),
+                Err(e) => cabecalhos_ponte_app(e.into_response()),
+            }
+        }
+        _ => Err(nao_encontrado()),
+    }
 }
 
 // ------------------------------------------------------------ POST /_nucleo/pub-senha

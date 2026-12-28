@@ -62,6 +62,8 @@ var raiz=document.documentElement;
 function mandar(m){if(embutido&&PORTAL){try{window.parent.postMessage(m,PORTAL);}catch(e){}}}
 function corta(v,n){return v==null?null:String(v).slice(0,n);}
 function doSistema(){try{return window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches?"escuro":"claro";}catch(e){return "claro";}}
+function baseApp(){var seg=(location.pathname||"").split("/")[1]||"";return /^[a-z0-9][a-z0-9-]{0,62}$/.test(seg)?"/"+seg:"";}
+function postPonte(c,b){return fetch(baseApp()+c,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)}).then(function(r){return r.json();});}
 var tema=doSistema();
 raiz.setAttribute("data-ratoeira-tema",tema);
 var aoTerminar=[],aoMudarTema=[];
@@ -75,15 +77,32 @@ if(t&&t!==tema){tema=t;raiz.setAttribute("data-ratoeira-tema",tema);chamar(aoMud
 var tela={titulo:null,detalhe:null};
 function tituloDaPagina(){var t=document.title.split(" · ");return t.length>1?t.slice(0,-1).join(" · "):document.title;}
 function avisarTela(){mandar({tipo:"nucleo:tela",titulo:corta(tela.titulo||tituloDaPagina(),120),detalhe:corta(tela.detalhe,140)});}
-function semChat(){return false;}
+function rotearChat(texto,opts,nova){var b=Object.assign({},opts||{},{texto:String(texto||""),nova_conversa:!!nova});return postPonte("/_nucleo/ponte/rotear",b);}
+function abrirChat(id){if(typeof id==="string"&&id){mandar({tipo:"nucleo:abrir_sessao",sessao:id.slice(0,128)});return true;}return false;}
 window.ratoeira={
 embutido:embutido,
 get tema(){return tema;},
 aoMudarTema:function(fn){if(typeof fn==="function")aoMudarTema.push(fn);},
 tela:function(t){t=t||{};if("titulo" in t)tela.titulo=t.titulo;if("detalhe" in t)tela.detalhe=t.detalhe;avisarTela();},
-chat:{disponivel:false,opcoes:[],opcoesAbrir:[],nova:semChat,escrever:semChat,abrir:semChat},
+chat:{
+disponivel:true,
+opcoes:[],
+opcoesAbrir:[],
+nova:function(texto,opts){return rotearChat(texto,opts,true);},
+escrever:function(texto,opts){return rotearChat(texto,opts,false);},
+abrir:abrirChat,
+status:function(id){return fetch(baseApp()+"/_nucleo/ponte/rotear/"+encodeURIComponent(String(id)),{credentials:"same-origin"}).then(function(r){return r.json();});}
+},
 aoTerminar:function(fn){if(typeof fn==="function")aoTerminar.push(fn);},
-conversas:{permitir:function(){return null;}}
+conversas:{
+permitir:function(){var seg=(location.pathname||"").split("/")[1]||"";if(PORTAL&&seg){window.open(PORTAL+"/apps?consentir="+encodeURIComponent(seg),"_blank","noopener");}return true;},
+listar:function(opts){return postPonte("/_nucleo/ponte/conversas",Object.assign({},opts||{},{acao:"listar"}));},
+ler:function(opts){return postPonte("/_nucleo/ponte/conversas",Object.assign({},opts||{},{acao:"ler"}));},
+mandar:function(opts){return postPonte("/_nucleo/ponte/conversas",Object.assign({},opts||{},{acao:"mandar"}));},
+esperar:function(opts){return postPonte("/_nucleo/ponte/conversas",Object.assign({},opts||{},{acao:"esperar"}));},
+parar:function(opts){return postPonte("/_nucleo/ponte/conversas",Object.assign({},opts||{},{acao:"parar"}));},
+visibilidade:function(opts){return postPonte("/_nucleo/ponte/conversas",Object.assign({},opts||{},{acao:"visibilidade"}));}
+}
 };
 avisarTela();
 var pS=history.pushState,rS=history.replaceState;
@@ -458,8 +477,9 @@ fn resposta_ratoeira(avisados: &[String], ignorados: &[String]) -> Response {
     r
 }
 
-/// `/_ratoeira/*` fora do host por caminho (portal e laço). Só `POST /_ratoeira/aviso`, e só
-/// [`pedido_do_laco`]; pelo endereço público, `404` (como na Ratoeira).
+/// `/_ratoeira/*` fora do host por caminho (portal e laço). Aceita `POST /_ratoeira/aviso`,
+/// `POST /_ratoeira/rotear` e `POST /_ratoeira/conversas`, sempre só em [`pedido_do_laco`];
+/// pelo endereço público, `404` (como na Ratoeira).
 pub(crate) async fn atender_laco(
     srv: &Arc<Srv>,
     par: &Par,
@@ -468,7 +488,12 @@ pub(crate) async fn atender_laco(
     let nao_achou = || {
         ErroApi::novo(404, "recurso.nao_encontrado", "Rota desconhecida.", false).into_response()
     };
-    if req.uri().path() != "/_ratoeira/aviso" || !pedido_do_laco(par, req.headers()) {
+    let caminho = req.uri().path().to_owned();
+    if !matches!(
+        caminho.as_str(),
+        "/_ratoeira/aviso" | "/_ratoeira/rotear" | "/_ratoeira/conversas"
+    ) || !pedido_do_laco(par, req.headers())
+    {
         return nao_achou();
     }
     if *req.method() != Method::POST {
@@ -478,7 +503,11 @@ pub(crate) async fn atender_laco(
         return r;
     }
     let (partes, corpo) = req.into_parts();
-    let limite = crate::c6_avisos::LIMITE_CORPO_AVISO_APP_BYTES;
+    let limite = if caminho == "/_ratoeira/aviso" {
+        crate::c6_avisos::LIMITE_CORPO_AVISO_APP_BYTES
+    } else {
+        crate::c4_roteador::LIMITE_CORPO_ROTEADOR_APP_BYTES
+    };
     let Ok(corpo) = axum::body::to_bytes(corpo, limite).await else {
         return ErroApi::novo(
             413,
@@ -489,10 +518,156 @@ pub(crate) async fn atender_laco(
         .into_response();
     };
     let ip = nucleo_equipe::c3::middleware_e_ip::normalizar_ip(par.0.ip());
-    match aviso_ratoeira(srv, ip, &partes.headers, &corpo).await {
+    let res = match caminho.as_str() {
+        "/_ratoeira/aviso" => aviso_ratoeira(srv, ip, &partes.headers, &corpo).await,
+        "/_ratoeira/rotear" => rotear_ratoeira(srv, ip, &partes.headers, &corpo).await,
+        "/_ratoeira/conversas" => conversas_ratoeira(srv, ip, &partes.headers, &corpo).await,
+        _ => return nao_achou(),
+    };
+    match res {
         Ok(r) => r,
         Err(e) => e.into_response(),
     }
+}
+
+async fn autenticar_laco_roteador(
+    srv: &Arc<Srv>,
+    ip: std::net::IpAddr,
+    cab: &HeaderMap,
+    corpo: &[u8],
+    prefixo_nonce: &str,
+) -> Result<(Arc<NucleoDominio>, String, String), ErroApi> {
+    let Some(nucleo) = srv.nucleo().cloned() else {
+        return Err(ErroApi::novo(
+            503,
+            "servidor.indisponivel",
+            "Domínio do núcleo indisponível.",
+            true,
+        ));
+    };
+    crate::c4_roteador::contar_tentativa_roteador_app(srv, ip)?;
+    let app = cab
+        .get("x-ratoeira-app")
+        .and_then(|v| v.to_str().ok())
+        .map(|a| a.trim().trim_start_matches('/').to_owned())
+        .unwrap_or_default();
+    let assinatura = cab
+        .get("x-ratoeira-assinatura")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if app.is_empty() || app.len() > 64 || assinatura.is_empty() {
+        return Err(falha_ratoeira());
+    }
+    let segredo = crate::c6_avisos::segredo_do_app(&nucleo, &app).await?;
+    let confere = match &segredo {
+        Some((claro, no_ar)) => {
+            assinatura_ratoeira_confere(claro.as_bytes(), corpo, assinatura) & *no_ar
+        }
+        None => {
+            let _ = assinatura_ratoeira_confere(&[0x5a; 32], corpo, assinatura);
+            false
+        }
+    };
+    if !confere {
+        return Err(falha_ratoeira());
+    }
+    use sha2::Digest as _;
+    let mut h = sha2::Sha256::new();
+    h.update(prefixo_nonce.as_bytes());
+    h.update(b"\n");
+    h.update(app.as_bytes());
+    h.update(b"\n");
+    h.update(corpo);
+    let nonce: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok((nucleo, app, nonce))
+}
+
+async fn rotear_ratoeira(
+    srv: &Arc<Srv>,
+    ip: std::net::IpAddr,
+    cab: &HeaderMap,
+    corpo: &[u8],
+) -> Result<Response, ErroApi> {
+    let (nucleo, app, nonce) =
+        autenticar_laco_roteador(srv, ip, cab, corpo, "ratoeira-rotear").await?;
+    let entrada: crate::c4_roteador::EntradaRotearApp = serde_json::from_slice(corpo)
+        .map_err(|_| ErroApi::invalido("Corpo JSON inválido ou com campos desconhecidos."))?;
+    let Some(em) = entrada.em else {
+        return Err(falha_ratoeira());
+    };
+    if crate::util::agora_unix().abs_diff(em) > 300 {
+        return Err(falha_ratoeira());
+    }
+    let pessoa = crate::c4_roteador::resolver_pessoa_alvo(
+        &nucleo,
+        entrada.pessoa.as_deref(),
+        entrada.email.as_deref(),
+    )
+    .await?;
+    crate::c4_roteador::registrar_nonce_roteador_app(
+        nucleo.pool_nucleo(),
+        &app,
+        &nonce,
+        crate::util::agora_unix(),
+    )
+    .await?;
+    let (st, val) = crate::c4_roteador::executar_rotear_app(
+        srv,
+        &nucleo,
+        &app,
+        &pessoa,
+        "ratoeira_laco",
+        &entrada,
+    )
+    .await?;
+    let mut r = (st, axum::Json(val)).into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(r)
+}
+
+async fn conversas_ratoeira(
+    srv: &Arc<Srv>,
+    ip: std::net::IpAddr,
+    cab: &HeaderMap,
+    corpo: &[u8],
+) -> Result<Response, ErroApi> {
+    let (nucleo, app, nonce) =
+        autenticar_laco_roteador(srv, ip, cab, corpo, "ratoeira-conversas").await?;
+    let entrada: crate::c4_roteador::EntradaConversasApp = serde_json::from_slice(corpo)
+        .map_err(|_| ErroApi::invalido("Corpo JSON inválido ou com campos desconhecidos."))?;
+    let Some(em) = entrada.em else {
+        return Err(falha_ratoeira());
+    };
+    if crate::util::agora_unix().abs_diff(em) > 300 {
+        return Err(falha_ratoeira());
+    }
+    let pessoa = crate::c4_roteador::resolver_pessoa_alvo(
+        &nucleo,
+        entrada.pessoa.as_deref(),
+        entrada.email.as_deref(),
+    )
+    .await?;
+    crate::c4_roteador::registrar_nonce_roteador_app(
+        nucleo.pool_nucleo(),
+        &app,
+        &nonce,
+        crate::util::agora_unix(),
+    )
+    .await?;
+    let (st, val) = crate::c4_roteador::executar_conversas_app(
+        srv,
+        &nucleo,
+        &app,
+        &pessoa,
+        "ratoeira_laco",
+        &entrada,
+    )
+    .await?;
+    let mut r = (st, axum::Json(val)).into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(r)
 }
 
 #[cfg(test)]
@@ -510,14 +685,16 @@ mod testes {
             "aoTerminar:",
             "aoMudarTema:",
             "tela:function",
-            "nova:semChat",
-            "escrever:semChat",
-            "abrir:semChat",
+            "disponivel:true",
+            "rotearChat(texto,opts,true)",
+            "rotearChat(texto,opts,false)",
+            "abrir:abrirChat",
             "permitir:function",
             "\"nucleo:tela\"",
             "\"nucleo:altura\"",
             "\"nucleo:terminou\"",
             "\"nucleo:tema\"",
+            "\"nucleo:abrir_sessao\"",
             "e.origin!==PORTAL",
             "data-ratoeira-tema",
         ] {

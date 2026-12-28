@@ -1784,7 +1784,9 @@ pub const CSP_PONTE: &str =
 fn limite_corpo_ponte(metodo: &Method, caminho: &str) -> Option<usize> {
     match (metodo.as_str(), caminho) {
         ("POST", "/_nucleo/entrar") | ("POST", "/_nucleo/pub-senha") => Some(4 * 1024),
-        ("POST", "/_nucleo/ponte/rascunho") => Some(64 * 1024),
+        ("POST", "/_nucleo/ponte/rascunho")
+        | ("POST", "/_nucleo/ponte/rotear")
+        | ("POST", "/_nucleo/ponte/conversas") => Some(64 * 1024),
         ("POST", "/_nucleo/ponte/tela") => Some(4 * 1024),
         ("PUT", "/_nucleo/previa/estado") => Some(1024 * 1024),
         _ if rota_do_host_isolado(caminho) => Some(4 * 1024),

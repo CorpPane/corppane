@@ -470,6 +470,7 @@ async function carregarSessoes() {
       }
     }
     estado.sessoesCursor = dados.proximo_cursor || null;
+    estado.sessoesOcultasTotal = Number(dados.ocultas_total) || 0;
     estado.sessoesSituacao = 'ok';
     estado.sessoesErro = null;
   } catch (e) {

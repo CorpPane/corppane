@@ -947,24 +947,93 @@ function envolverVistaConversas() {
   const renderOrig = VistaConversas.prototype.render;
   const cartaoOrig = VistaConversas.prototype.cartao;
 
+  async function alternarVisibilidadeSessao(vista, s, ocultar) {
+    const sid = s && s.sessao;
+    if (!sid) return;
+    try {
+      await chamar(`/api/v1/sessoes/${enc(sid)}/visibilidade`, {
+        metodo: 'PUT',
+        corpo: { oculta: Boolean(ocultar) },
+      });
+      if (ocultar) {
+        estado.sessoes.delete(sid);
+        estado.sessoesOcultasTotal = (Number(estado.sessoesOcultasTotal) || 0) + 1;
+        if (vista._ocultasApps) {
+          const clone = { ...s, orq: { ...(s.orq || {}), oculta: true } };
+          vista._ocultasApps.set(sid, clone);
+        }
+        avisar('Chat ocultado da barra lateral.');
+      } else {
+        const clone = { ...s, orq: { ...(s.orq || {}), oculta: false } };
+        estado.sessoes.set(sid, clone);
+        if (vista._ocultasApps) vista._ocultasApps.delete(sid);
+        estado.sessoesOcultasTotal = Math.max(0, (Number(estado.sessoesOcultasTotal) || 1) - 1);
+        avisar('Chat visível novamente na barra lateral.');
+      }
+      emitir('sessoes-lista');
+      vista.render();
+    } catch (e) {
+      avisar(mensagemAmigavel(e), true);
+    }
+  }
+
+  async function carregarOcultasApps(vista) {
+    if (vista._carregandoOcultas) return;
+    vista._carregandoOcultas = true;
+    vista.render();
+    try {
+      const qs = new URLSearchParams({ incluir_ocultas: '1', limite: '100' });
+      if (estado.areaAtiva) qs.set('area', estado.areaAtiva);
+      const { dados } = await chamar(`/api/v1/sessoes?${qs.toString()}`);
+      const mapa = new Map();
+      for (const s of Array.isArray(dados && dados.sessoes) ? dados.sessoes : []) {
+        if (s && s.sessao && s.orq && s.orq.oculta) mapa.set(s.sessao, s);
+      }
+      vista._ocultasApps = mapa;
+      estado.sessoesOcultasTotal = Number(dados && dados.ocultas_total) || mapa.size;
+    } catch (e) {
+      avisar(mensagemAmigavel(e), true);
+    } finally {
+      vista._carregandoOcultas = false;
+      vista.render();
+    }
+  }
+
   VistaConversas.prototype.cartao = function cartaoEnriquecido(s) {
     const c = cartaoOrig.call(this, s);
     const espOk = sessaoEsperandoOk(s);
     const lemb = lembreteDaSessao(s);
     const fuso = obterFusoEmpresa();
+    const origemApp = s && s.orq && typeof s.orq.origem_app === 'string' ? s.orq.origem_app : '';
+    const ehOculta = Boolean(s && s.orq && s.orq.oculta);
     if (!c.n3aSeloOk) {
       c.n3aSeloOk = h('span.selo.vez.n3a-selo-ok', { hidden: true }, 'Esperando ok');
       c.n3aSeloLemb = h('span.selo.n3a-selo-lemb', { hidden: true });
+      c.n3aSeloApp = h('span.selo.n3a-selo-app', { hidden: true });
+      c.n3aSeloOculta = h('span.selo.n3a-selo-oculto', { hidden: true }, 'Oculto');
       const meta = c.bt.querySelector('.cs-meta');
-      if (meta) meta.append(c.n3aSeloOk, c.n3aSeloLemb);
+      if (meta) meta.append(c.n3aSeloOk, c.n3aSeloLemb, c.n3aSeloApp, c.n3aSeloOculta);
       // Garante botão ⋯ fora de button.cartao-sessao (HTML válido + WCAG 2.5.1)
       if (!c.n3aLinha && typeof c.li.insertBefore === 'function') {
         c.n3aBtMais = criarBotaoOpcoesSessao(s.sessao, c.bt, c.tit.textContent);
+        c.n3aBtVis = botao('', { classe: 'pequeno fantasma', 'data-acao': 'alternar-visibilidade', hidden: true }, () => {
+          const cur = c._n3aSessaoAtual || s;
+          alternarVisibilidadeSessao(this, cur, !(cur && cur.orq && cur.orq.oculta));
+        });
         c.n3aLinha = h('div.n3a-card-linha');
         c.li.classList.add('n3a-com-mais');
         c.li.insertBefore(c.n3aLinha, c.bt);
-        c.n3aLinha.append(c.bt, c.n3aBtMais);
+        c.n3aLinha.append(c.bt, c.n3aBtVis, c.n3aBtMais);
       }
+    }
+    c._n3aSessaoAtual = s;
+    c.n3aSeloApp.hidden = !origemApp;
+    if (origemApp) c.n3aSeloApp.textContent = `App · ${origemApp}`;
+    c.n3aSeloOculta.hidden = !ehOculta;
+    if (c.n3aBtVis) {
+      const mostrarBt = Boolean(origemApp || ehOculta);
+      c.n3aBtVis.hidden = !mostrarBt;
+      if (mostrarBt) c.n3aBtVis.textContent = ehOculta ? 'Mostrar na barra' : 'Ocultar';
     }
     c.n3aSeloOk.hidden = !espOk;
     if (espOk) {
@@ -1019,6 +1088,55 @@ function envolverVistaConversas() {
       return vis.slice(ini, fim);
     };
     renderOrig.call(this);
+
+    if (!this._btOcultasApps) {
+      this._btOcultasApps = botao('Ocultos de apps', {
+        classe: 'pequeno fantasma',
+        'data-acao': 'toggle-ocultas-apps',
+        'aria-pressed': 'false',
+      }, () => {
+        this._mostrarOcultasApps = !this._mostrarOcultasApps;
+        if (this._mostrarOcultasApps) carregarOcultasApps(this);
+        else this.render();
+      });
+      const filtrosEl = this.raiz && this.raiz.querySelector('.filtros');
+      if (filtrosEl) filtrosEl.append(this._btOcultasApps);
+    }
+    const nOcultas = Math.max(
+      Number(estado.sessoesOcultasTotal) || 0,
+      this._ocultasApps ? this._ocultasApps.size : 0,
+    );
+    this._btOcultasApps.textContent = nOcultas > 0 ? `Ocultos de apps (${nOcultas})` : 'Ocultos de apps';
+    this._btOcultasApps.setAttribute('aria-pressed', this._mostrarOcultasApps ? 'true' : 'false');
+    this._btOcultasApps.classList.toggle('primario', Boolean(this._mostrarOcultasApps));
+
+    if (!this._secaoOcultasEl) {
+      this._secaoOcultasEl = h('section.conv-ocultas-apps', { 'data-secao': 'ocultos-apps', hidden: true });
+    }
+    if (this._mostrarOcultasApps) {
+      this._secaoOcultasEl.hidden = false;
+      const itensOc = this._ocultasApps ? [...this._ocultasApps.values()] : [];
+      const filtradosOc = itensOc.filter((s) => {
+        if (!this.busca) return true;
+        const app = (s.orq && s.orq.origem_app) || '';
+        return `${s.titulo || ''} ${app} ${s.sessao || ''}`.toLowerCase().includes(this.busca);
+      });
+      limpar(this._secaoOcultasEl,
+        h('h2.n3a-sub', `Chats ocultos de apps (${filtradosOc.length})`),
+        this._carregandoOcultas
+          ? h('p.apoio', 'Carregando chats ocultos…')
+          : filtradosOc.length
+            ? h('ul.lista.grade', filtradosOc.map((s) => this.cartao(s).li))
+            : h('p.apoio', 'Nenhum chat oculto de app nesta área.'),
+      );
+      if (this.corpo && this._secaoOcultasEl.parentNode !== this.corpo) {
+        this.corpo.append(this._secaoOcultasEl);
+      }
+    } else if (this._secaoOcultasEl.parentNode) {
+      this._secaoOcultasEl.hidden = true;
+      this._secaoOcultasEl.replaceChildren();
+      this._secaoOcultasEl.remove();
+    }
 
     if (!this._pagEl) {
       this._pagEl = h('nav.conv-paginacao', { 'aria-label': 'Paginação das conversas', 'data-paginacao': 'conversas', hidden: true });

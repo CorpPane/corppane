@@ -2469,42 +2469,72 @@ async fn rotear_um_pendente(
         funcs_prompt,
         startups_jev,
     } = diretorio;
-    // Carrega candidatas respeitando `eu.considerar_abertas` e a área do item,
+    // Carrega candidatas respeitando `eu.considerar_abertas`, visibilidade e a área do item,
     // ignorando conversas cuja sessão no motor já está `fechada` ou `erro`
     // (evita rotear novo pedido/rotina para sessão encerrada e falhar na entrega).
-    let sql_cand = if pes.considerar_abertas {
-        "SELECT c.id, c.titulo, c.area, c.funcionario_id, c.contexto_tokens, c.inicio, c.resumo, \
+    // Pedido oculto de app só considera conversas ocultas criadas pelo MESMO app;
+    // pedidos visíveis nunca entram em conversas ocultas de apps.
+    let cand_rows = if !item.chat_visivel && !item.origem_app.is_empty() {
+        let sql_ocultas = "SELECT c.id, c.titulo, c.area, c.funcionario_id, c.contexto_tokens, c.inicio, c.resumo, \
                         c.ultima_resposta, c.situacao, c.orquestrada, c.estado, c.ultima_atividade, c.criado_em \
                    FROM conversas c \
                    LEFT JOIN servico_sessoes ss ON ss.sessao_id = c.sessao \
                   WHERE c.email = ?1 AND c.estado != 'arquivada' \
+                    AND c.oculta = 1 AND c.origem_app = ?4 \
                     AND (c.sessao IS NULL OR c.sessao = '' OR COALESCE(ss.estado, '') NOT IN ('fechada', 'erro')) \
                     AND (c.area_trabalho = ?2 OR (c.area_trabalho = '' AND ?2 = ?3)) \
                   ORDER BY COALESCE(c.ultima_atividade, c.criado_em) DESC \
-                  LIMIT 40"
+                  LIMIT 40";
+        match sqlx::query(sql_ocultas)
+            .bind(&email)
+            .bind(&area_ef)
+            .bind(&nucleo.area_casa)
+            .bind(&item.origem_app)
+            .fetch_all(nucleo.pool_nucleo())
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                out.erros_log
+                    .push(format!("caixa item {item_id} candidatas ocultas: {e}"));
+                return out;
+            }
+        }
     } else {
-        "SELECT c.id, c.titulo, c.area, c.funcionario_id, c.contexto_tokens, c.inicio, c.resumo, \
+        let sql_cand = if pes.considerar_abertas {
+            "SELECT c.id, c.titulo, c.area, c.funcionario_id, c.contexto_tokens, c.inicio, c.resumo, \
                         c.ultima_resposta, c.situacao, c.orquestrada, c.estado, c.ultima_atividade, c.criado_em \
                    FROM conversas c \
                    LEFT JOIN servico_sessoes ss ON ss.sessao_id = c.sessao \
-                  WHERE c.email = ?1 AND c.estado != 'arquivada' AND c.orquestrada = 1 \
+                  WHERE c.email = ?1 AND c.estado != 'arquivada' AND c.oculta = 0 \
                     AND (c.sessao IS NULL OR c.sessao = '' OR COALESCE(ss.estado, '') NOT IN ('fechada', 'erro')) \
                     AND (c.area_trabalho = ?2 OR (c.area_trabalho = '' AND ?2 = ?3)) \
                   ORDER BY COALESCE(c.ultima_atividade, c.criado_em) DESC \
                   LIMIT 40"
-    };
-    let cand_rows = match sqlx::query(sql_cand)
-        .bind(&email)
-        .bind(&area_ef)
-        .bind(&nucleo.area_casa)
-        .fetch_all(nucleo.pool_nucleo())
-        .await
-    {
-        Ok(rows) => rows,
-        Err(e) => {
-            out.erros_log
-                .push(format!("caixa item {item_id} candidatas: {e}"));
-            return out;
+        } else {
+            "SELECT c.id, c.titulo, c.area, c.funcionario_id, c.contexto_tokens, c.inicio, c.resumo, \
+                        c.ultima_resposta, c.situacao, c.orquestrada, c.estado, c.ultima_atividade, c.criado_em \
+                   FROM conversas c \
+                   LEFT JOIN servico_sessoes ss ON ss.sessao_id = c.sessao \
+                  WHERE c.email = ?1 AND c.estado != 'arquivada' AND c.orquestrada = 1 AND c.oculta = 0 \
+                    AND (c.sessao IS NULL OR c.sessao = '' OR COALESCE(ss.estado, '') NOT IN ('fechada', 'erro')) \
+                    AND (c.area_trabalho = ?2 OR (c.area_trabalho = '' AND ?2 = ?3)) \
+                  ORDER BY COALESCE(c.ultima_atividade, c.criado_em) DESC \
+                  LIMIT 40"
+        };
+        match sqlx::query(sql_cand)
+            .bind(&email)
+            .bind(&area_ef)
+            .bind(&nucleo.area_casa)
+            .fetch_all(nucleo.pool_nucleo())
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                out.erros_log
+                    .push(format!("caixa item {item_id} candidatas: {e}"));
+                return out;
+            }
         }
     };
 
@@ -5259,8 +5289,20 @@ fn resolver_modo_abertura_caixa(
         })
         .or_else(|| modo_empresa.and_then(normalizar_classe_modo_item))
         .unwrap_or("pergunta_sempre");
-    // Trava de segurança: item sem autoridade humana (ex.: app/ponte fora de rotina) nunca eleva acima de `pergunta_sempre`.
-    let classe = if !como_pessoa && origem_item != "rotina" {
+    // Trava de segurança: item sem autoridade humana (ex.: app/ponte fora de rotina e fora de
+    // `app_roteador` governado) nunca eleva acima de `pergunta_sempre`. Para `app_roteador`,
+    // só vale o modo explicitamente gravado em `opcoes_modo` (já limitado pela governança de
+    // 3 etapas); se vier ausente, cai em `pergunta_sempre` sem herdar `bypass` da pessoa.
+    let classe = if origem_item == "app_roteador" {
+        opcoes_modo
+            .and_then(|v| {
+                v.as_str()
+                    .or_else(|| v.get("classe").and_then(Value::as_str))
+                    .or_else(|| v.get("id").and_then(Value::as_str))
+            })
+            .and_then(normalizar_classe_modo_item)
+            .unwrap_or("pergunta_sempre")
+    } else if !como_pessoa && origem_item != "rotina" {
         if classe_bruta == "planejamento" {
             "planejamento"
         } else {

@@ -874,7 +874,7 @@ pub(crate) async fn orq_das_sessoes<F: FonteSessoes + Sync + ?Sized>(
     let r = sqlx::query(
         "SELECT c.id AS c_id, c.sessao, c.situacao, c.estado AS c_estado, c.resumo, c.espera, \
                 c.pede_subir AS c_pede_subir, c.situacao_em, c.situacao_de, c.mae_id AS c_mae_id, \
-                c.item_origem AS c_item_origem, \
+                c.item_origem AS c_item_origem, c.origem_app AS c_origem_app, c.oculta AS c_oculta, \
                 m.titulo AS m_titulo, m.sessao AS m_sessao, mf.slug AS m_slug, \
                 it.id AS it_id, it.origem AS it_origem, it.autoridade AS it_autoridade, \
                 it.quem AS it_quem, it.texto AS it_texto, \
@@ -991,6 +991,8 @@ pub(crate) async fn orq_das_sessoes<F: FonteSessoes + Sync + ?Sized>(
         let it_autoridade = texto(r, "it_autoridade");
         let it_quem = texto(r, "it_quem");
         let it_texto = texto(r, "it_texto");
+        let c_origem_app = texto(r, "c_origem_app");
+        let c_oculta = r.try_get::<i64, _>("c_oculta").unwrap_or(0) != 0;
         let sess_orig = origem_sessao_por_id
             .get(&sid)
             .map(String::as_str)
@@ -1012,6 +1014,14 @@ pub(crate) async fn orq_das_sessoes<F: FonteSessoes + Sync + ?Sized>(
                 id: oid,
                 titulo: otit,
                 slug: oslug,
+            })
+        } else if !c_origem_app.trim().is_empty() {
+            let slug_app = c_origem_app.trim().to_owned();
+            Some(OrigemSessao {
+                tipo: "app".to_owned(),
+                id: slug_app.clone(),
+                titulo: slug_app,
+                slug: slug_func_opt,
             })
         } else if ag_rotina_id.is_some() || it_origem == "rotina" || sess_orig == "rotina" {
             let oid = ag_rotina_id
@@ -1093,6 +1103,8 @@ pub(crate) async fn orq_das_sessoes<F: FonteSessoes + Sync + ?Sized>(
                     "mae_id": mae_id,
                     "mae_titulo": mae_titulo,
                     "origem": origem,
+                    "origem_app": (!c_origem_app.trim().is_empty()).then(|| c_origem_app.trim().to_owned()),
+                    "oculta": c_oculta,
                 }),
                 funcionario,
                 modo_herdado_de,

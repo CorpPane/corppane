@@ -3247,7 +3247,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/apps-palco.js",
-        "34c63b203d930ca4850db0aca5e6b3be0d6b89873877e562d0f971c89022f01c",
+        "52d021559ff9c10c386ad1cc5178fecd93ecf242ff0d205fe41b50134b67b96d",
     ),
     (
         "ativos/js/lazy/areas.js",
@@ -3423,7 +3423,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-lembrete.js",
-        "c718ba9414846e3a4018d3e19ebad3d5f396108dab66d4b1b6e2c77d3c90072b",
+        "c992ea3416455ac26d884a9ad8c5c2f6c9f32f88e37a9e69b767c8bd0790a50f",
     ),
     (
         "ativos/js/lazy/n3a-markdown-chat.js",
@@ -3506,8 +3506,12 @@ const PORTAL_N1B: &[(&str, &str)] = &[
         "df80ab8a06aa4c1738688991653272573c5040e29138fa6210180fcf14d79a33",
     ),
     (
+        "ativos/js/lazy/n4t-apps-roteador.js",
+        "cbc32c51b6b0af5a46e9a017db0a14276c7cbd1d7df6df28885445f295d9d630",
+    ),
+    (
         "ativos/js/lazy/n4t-apps.js",
-        "1123ae756553a6b977db7bad1011bddf9e83e6591caa401408db7cca529381db",
+        "108254d6807bb73ce937c7db95f356846ed1cae4f7f540a9c53b7584ca9b28d3",
     ),
     (
         "ativos/js/lazy/n4t-borda.js",
@@ -3671,7 +3675,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/main.js",
-        "8b1b9753f65f5da3031f8c732359c1d210ebd88eb329aff5a06e5a0a0206544d",
+        "5d7a90e40252129985a47c5612e2cf9771e4d80e35427fd727502942185bdc77",
     ),
     (
         "ativos/js/multiAgente.js",

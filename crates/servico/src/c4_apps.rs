@@ -4596,6 +4596,13 @@ async fn efeito_publicar_pos_nivel3(
         )
         .await
         .map_err(erro_c4)?;
+    let _ = crate::c4_roteador::sincronizar_manifesto_roteador(
+        nucleo.pool_nucleo(),
+        slug,
+        manifesto.roteador.as_ref(),
+        agora,
+    )
+    .await;
 
     // 7. Planeja e sela `app_timer` no C6 vinculando `pasta_rel` (`cwd_rel`) e `env_publico`
     // (`env_nao_secreto`) dentro do `aprov_selo_hmac` (`C4-18.3`, `C6-09.3`).

@@ -126,6 +126,10 @@
       "dono": "api_v1"
     },
     {
+      "op": "PUT /api/v1/sessoes/{sessao}/visibilidade",
+      "dono": "api_v1"
+    },
+    {
       "op": "GET /api/v1/rede/borda",
       "dono": "borda"
     },
@@ -442,6 +446,26 @@
       "dono": "c4_plugins"
     },
     {
+      "op": "GET /api/v1/apps/{app}/roteador",
+      "dono": "c4_roteador"
+    },
+    {
+      "op": "POST /api/v1/apps/{app}/conversas",
+      "dono": "c4_roteador"
+    },
+    {
+      "op": "POST /api/v1/apps/{app}/rotear",
+      "dono": "c4_roteador"
+    },
+    {
+      "op": "PUT /api/v1/apps/{app}/roteador/aprovacao",
+      "dono": "c4_roteador"
+    },
+    {
+      "op": "PUT /api/v1/apps/{app}/roteador/consentimento",
+      "dono": "c4_roteador"
+    },
+    {
       "op": "DELETE /api/v1/conexoes/chaves/{id}",
       "dono": "c5_cofres"
     },
@@ -458,6 +482,10 @@
       "dono": "c5_cofres"
     },
     {
+      "op": "PATCH /api/v1/conexoes/cofres/{id}",
+      "dono": "c5_cofres"
+    },
+    {
       "op": "POST /api/v1/conexoes/chaves",
       "dono": "c5_cofres"
     },
@@ -471,10 +499,6 @@
     },
     {
       "op": "POST /api/v1/conexoes/chaves/pedidos/{id}/guardar",
-      "dono": "c5_cofres"
-    },
-    {
-      "op": "PATCH /api/v1/conexoes/cofres/{id}",
       "dono": "c5_cofres"
     },
     {
