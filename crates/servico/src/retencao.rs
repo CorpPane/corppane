@@ -16,6 +16,11 @@
 //!
 //! Roda a cada `intervalo_s` e pela rota de administrador
 //! `POST /v1/admin/limpeza`.
+//!
+//! A poda de eventos não segura a escrita de `eventos.db` enquanto procura o que apagar: os
+//! candidatos são lidos fora de transação de escrita e saem em lotes curtos, com folga entre
+//! eles ([`crate::banco::Banco::descartar_eventos`]). O registro de auditoria e o dreno do
+//! outbox gravam no mesmo arquivo e não podem esperar a passada inteira.
 
 use std::collections::HashSet;
 
@@ -59,9 +64,12 @@ impl Default for Retencao {
     }
 }
 
-/// Eventos de volume (S-38). Tudo o mais é tratado como estado e fica.
+/// Nomes dos eventos de volume (S-38). Tudo o mais é tratado como estado e fica.
+pub const NOMES_DE_VOLUME: [&str; 4] = ["mensagem.pedaco", "ferramenta", "plano", "uso"];
+
+/// Eventos de volume (S-38): os de [`NOMES_DE_VOLUME`].
 pub fn de_volume(nome: &str) -> bool {
-    matches!(nome, "mensagem.pedaco" | "ferramenta" | "plano" | "uso")
+    NOMES_DE_VOLUME.contains(&nome)
 }
 
 fn s(v: u64) -> i64 {
@@ -139,7 +147,7 @@ pub fn limpar(srv: &Srv) -> Result<Value, String> {
     elegiveis_idade.extend(dormindo_antigas.iter().cloned());
     let (por_idade, _) = srv.banco.descartar_eventos(
         &elegiveis_idade,
-        de_volume,
+        &NOMES_DE_VOLUME,
         Some(agora.saturating_sub(s(r.volume_s))),
     )?;
     // Teto: primeiro as fechadas (da mais antiga para a mais nova); se ainda passar do teto,
@@ -160,7 +168,7 @@ pub fn limpar(srv: &Srv) -> Result<Value, String> {
                 if tamanho <= r.teto_eventos_bytes {
                     break;
                 }
-                let (n, b) = srv.banco.descartar_eventos(&[f], de_volume, None)?;
+                let (n, b) = srv.banco.descartar_eventos(&[f], &NOMES_DE_VOLUME, None)?;
                 por_teto += n;
                 tamanho = tamanho.saturating_sub(b);
             }

@@ -21,6 +21,7 @@ use nucleo_equipe::benchmarks::{
     normalizar_id_modelo, resolver_modelo,
 };
 use nucleo_fundacao::Recusa;
+use nucleo_fundacao::esquema::guarda_do_registro_recusa;
 use nucleo_fundacao::topicos::{
     Topico, como_agir_embutido, leia_o_nucleo_embutido, linha_do_pedido_embutida,
 };
@@ -1055,6 +1056,20 @@ pub struct ServicoRegras {
     harness_com_rotinas: Option<Vec<String>>,
 }
 
+/// `true` quando a gravação só não aconteceu por espera: o SQLite desistiu da trava de escrita
+/// (`SQLITE_BUSY` ou `SQLITE_LOCKED`, com qualquer código estendido) ou o pool não entregou
+/// conexão a tempo. O comando nem chegou a ser avaliado.
+fn banco_ocupado(e: &sqlx::Error) -> bool {
+    match e {
+        sqlx::Error::PoolTimedOut => true,
+        sqlx::Error::Database(db) => db
+            .code()
+            .and_then(|c| c.parse::<i32>().ok())
+            .is_some_and(|c| matches!(c & 0xff, 5 | 6)),
+        _ => false,
+    }
+}
+
 impl ServicoRegras {
     pub fn novo(
         nucleo: SqlitePool,
@@ -1089,6 +1104,16 @@ impl ServicoRegras {
         }
     }
 
+    /// Grava a linha de auditoria da ação em `eventos.db::registro`.
+    ///
+    /// Quem chama já gravou a ação em `nucleo.db`. Se `eventos.db` estiver ocupado além do
+    /// `busy_timeout`, a linha vai para `nucleo.db::servico_auditoria_outbox`, a fila que o dreno
+    /// do `servico` copia para `registro`: a ação feita não volta como erro e a auditoria não se
+    /// perde.
+    ///
+    /// Só banco ocupado desvia para a fila. Outro erro do `INSERT` (a guarda de segredo de
+    /// `registro`, por exemplo) volta como antes, e a linha que essa guarda recusaria não entra
+    /// na fila nem com o banco ocupado: ela seria recusada de novo na cópia e travaria o dreno.
     async fn anotar(
         &self,
         email: &str,
@@ -1098,18 +1123,46 @@ impl ServicoRegras {
         detalhe: &str,
         t: i64,
     ) -> Result<(), Recusa> {
-        sqlx::query(
+        let detalhe = corta(detalhe, 300);
+        let direto = sqlx::query(
             "INSERT INTO registro (email, via, acao, alvo, detalhe, em) VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(email)
         .bind(via)
         .bind(acao)
         .bind(alvo)
-        .bind(corta(detalhe, 300))
+        .bind(&detalhe)
         .bind(t)
         .execute(&self.eventos)
+        .await;
+        let Err(e_direto) = direto else {
+            return Ok(());
+        };
+        let falha = |motivo: String| {
+            Recusa::erro_interno(format!("Falha ao registrar ação '{acao}': {motivo}"))
+        };
+        if !banco_ocupado(&e_direto)
+            || guarda_do_registro_recusa(alvo)
+            || guarda_do_registro_recusa(&detalhe)
+        {
+            return Err(falha(e_direto.to_string()));
+        }
+        // O `INSERT` que desistiu da trava não gravou nada: a linha da fila não duplica a do
+        // registro.
+        sqlx::query(
+            "INSERT INTO servico_auditoria_outbox (email, via, acao, alvo, detalhe, em) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(email)
+        .bind(via)
+        .bind(acao)
+        .bind(alvo)
+        .bind(&detalhe)
+        .bind(t)
+        .execute(&self.nucleo)
         .await
-        .map_err(|e| Recusa::erro_interno(format!("Falha ao registrar ação '{acao}': {e}")))?;
+        .map_err(|e_fila| falha(format!("{e_direto}; fila de auditoria: {e_fila}")))?;
+        eprintln!("regras: registro de '{acao}' foi para a fila de auditoria: {e_direto}");
         Ok(())
     }
 
