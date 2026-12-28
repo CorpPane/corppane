@@ -95,9 +95,14 @@ function limparNomeRotina(s) {
   for (let i = 0; i < 4; i++) {
     const ant = v;
     v = v
-      .replace(/^[\s"'“”‘’«»`([{-]+/, '')
-      .replace(/[\s"'“”‘’«»`)\]}.,;:!?-]+$/, '')
+      .replace(/^[\s"'“”‘’«»`[{-]+/, '')
+      .replace(/[\s"'“”‘’«»`\]}.,;:!?-]+$/, '')
       .trim();
+    if (v.startsWith('(') && v.endsWith(')')) {
+      v = v.slice(1, -1).trim();
+    } else if (v.endsWith(')') && !v.includes('(')) {
+      v = v.slice(0, -1).trim();
+    }
     if (v === ant) break;
   }
   return v;
@@ -109,8 +114,8 @@ function extrairRefRotinaDe(pergunta, opTexto) {
   const mSlugParen = /\(([a-z0-9][a-z0-9_-]{3,60})\)/i.exec(txt(pergunta));
   const slug = (mSlugSo && mSlugSo[1])
     || (mSlugParen && /^[a-z0-9]+-[a-z0-9-]+$/i.test(mSlugParen[1]) ? mSlugParen[1] : '');
-  const mNomeAspas = /(?:cartao|cartão|rotina|rotinas\s*[›>])\s*["“”'‘’«»`]([^"“”'‘’«»`\n]{3,80})["“”'‘’«»`]/i.exec(txt(pergunta));
-  const mNomeCaminho = /Rotinas\s*[›>]\s*([^\n(`]{3,60})/i.exec(txt(pergunta));
+  const mNomeAspas = /(?:cartao|cartão|rotina|rotinas\s*[›>])\s*:?\s*["“”'‘’«»`]([^"“”'‘’«»`\n]{3,120})["“”'‘’«»`]/i.exec(txt(pergunta));
+  const mNomeCaminho = /Rotinas\s*[›>]\s*([^\n(`]{3,80})/i.exec(txt(pergunta));
   const nome = limparNomeRotina((mNomeAspas && mNomeAspas[1]) || (mNomeCaminho && mNomeCaminho[1]) || '');
   return { slug: slug.toLowerCase(), nome };
 }
@@ -125,6 +130,20 @@ function resolverPlanoRotinaDuvida(d, opTexto) {
 
   const { slug, nome } = extrairRefRotinaDe(pergunta, opTexto);
   if (!slug && !nome) return null;
+
+  if (/\b(aprov(?:ar|ei|o|ada)|cliquei\s+em\s+aprovar|pode\s+aprovar)\b/.test(normOp)) {
+    return {
+      acao: 'rotina_aprovar',
+      itens: [{ tipo: 'rotina', id: 0, slug, nome, ligar: true }],
+    };
+  }
+
+  if (/\b(recus(?:ar|ei|o)|rejeit(?:ar|ei))\b/.test(normOp) && /\b(aprov|proposta|pendente)\b/.test(normPerg)) {
+    return {
+      acao: 'rotina_recusar',
+      itens: [{ tipo: 'rotina', id: 0, slug, nome }],
+    };
+  }
 
   const cronOp = extrairCronDe(opTexto);
   const cronPerg = extrairCronDe(pergunta);
@@ -230,8 +249,8 @@ async function localizarRotinaC6NoServidor(item, chamarImpl) {
   return casarRotinaPorRef(lista, item);
 }
 
-async function localizarRotinaNoServidor(item, chamarImpl) {
-  let lista = Array.isArray(estado.orqEstado?.rotinas_so) ? estado.orqEstado.rotinas_so : [];
+async function localizarRotinaNoServidor(item, chamarImpl, { fresco = false } = {}) {
+  let lista = !fresco && Array.isArray(estado.orqEstado?.rotinas_so) ? estado.orqEstado.rotinas_so : [];
   let achou = casarRotinaPorRef(lista, item);
   if (!achou) {
     const { dados } = await chamarImpl('/api/orq/rotinas-so', { metodo: 'GET' });
@@ -244,7 +263,62 @@ async function localizarRotinaNoServidor(item, chamarImpl) {
   return achou;
 }
 
+function hashCasRotina(rot) {
+  const c = {};
+  if (typeof rot.hash_revisao === 'string' && rot.hash_revisao) c.hash_revisao = rot.hash_revisao;
+  if (rot.atualizado_em != null && Number.isFinite(Number(rot.atualizado_em))) {
+    c.esperado_atualizado_em = Number(rot.atualizado_em);
+  }
+  return c;
+}
+
+function rotinaPendenteAprovacao(rot) {
+  if (!rot || typeof rot !== 'object') return false;
+  const sit = txt(rot.situacao || rot.estado).toLowerCase();
+  if (sit === 'pendente') return true;
+  if (rot.pendente === true || rot.aprovada === false) return true;
+  if (rot.proposta && typeof rot.proposta === 'object') return true;
+  return false;
+}
+
 async function executarItemAcaoRotina(item, acao, { chamarImpl = chamar } = {}) {
+  if (acao === 'rotina_aprovar' || acao === 'rotina_recusar') {
+    const rot = await localizarRotinaNoServidor(item, chamarImpl, { fresco: true });
+    const rotulo = rot.nome ? `${rot.nome} (${rot.slug})` : rot.slug;
+    const cas = hashCasRotina(rot);
+    if (acao === 'rotina_aprovar') {
+      if (!rotinaPendenteAprovacao(rot) && rot.ligada === true) {
+        return {
+          ok: true,
+          id: rot.id,
+          tipo: 'rotina',
+          resumo: `Rotina ${rotulo} já estava aprovada e ativa`,
+        };
+      }
+      await chamarImpl(`/api/orq/rotinas-so/${enc(rot.id)}/aprovar`, {
+        metodo: 'POST',
+        corpo: { ligar: true, ...cas },
+        chave: novaChave(),
+      });
+      return {
+        ok: true,
+        id: rot.id,
+        tipo: 'rotina',
+        resumo: `Rotina ${rotulo} aprovada e ligada`,
+      };
+    }
+    await chamarImpl(`/api/orq/rotinas-so/${enc(rot.id)}/recusar`, {
+      metodo: 'POST',
+      corpo: cas,
+      chave: novaChave(),
+    });
+    return {
+      ok: true,
+      id: rot.id,
+      tipo: 'rotina',
+      resumo: `Rotina ${rotulo} recusada`,
+    };
+  }
   if (acao === 'rotina_editar') {
     const rot = await localizarRotinaNoServidor(item, chamarImpl);
     const rotulo = rot.nome ? `${rot.nome} (${rot.slug})` : rot.slug;

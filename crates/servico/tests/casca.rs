@@ -3111,7 +3111,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n4t.css",
-        "b1c2f2b579c446b7961131bd384dff4d39bcf9a880516ac181903f05df933aae",
+        "2685c02241e21796a1d907530646fc70fb2d09aebf458b062a9df235ef1793ce",
     ),
     (
         "ativos/css/lazy/navegador.css",
@@ -3391,7 +3391,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-duvida-acoes.js",
-        "21292d757517689f1f8e3d446c6a94a20184eabdc57c9e9dba5fcfe589f28c3f",
+        "349cbb4f0fc9ddcbed6616ad1753ed9d9d04d95a39264453a7ec3101a13d0892",
     ),
     (
         "ativos/js/lazy/n3a-duvida-chaves.js",
@@ -3443,7 +3443,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "ad97a56da8f87ffd41ae141edd8d91051b36f91e3aa40a13f32e7febac010ebd",
+        "127232c72576c40b71171ad23d5d3bdefa7c93e3e375bdb713e94239731774f8",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
@@ -3535,7 +3535,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-config-agentes.js",
-        "fb322e569cff35eadc8a00eacc3820f4cc77652bb5b744d355e5a5e0e49352bb",
+        "f9df055eb715f51ebc5883d0a0495526efcc4a34d4b124601333acc8c03d91f1",
     ),
     (
         "ativos/js/lazy/n4t-config-b.js",

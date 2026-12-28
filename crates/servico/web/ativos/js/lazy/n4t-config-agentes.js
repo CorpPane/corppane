@@ -128,6 +128,34 @@ const rotuloMotivo = (v) => {
   const s = txt(v);
   return ROTULO_MOTIVO[s] || s.replace(/_/g, ' ').replace(/\bnao\b/gi, 'não');
 };
+const MOTIVO_LOGIN_HUMANO = {
+  conta_ja_conectada: 'Essa conta já está conectada aqui. Para renovar uma conta existente, clique em Reconectar no cartão dela; para conectar outra conta, troque de conta no site antes de autorizar.',
+  identidade_divergente: 'A conta autorizada no navegador é diferente da que você está reconectando. Troque para a conta correta no site e tente novamente.',
+  codigo_recusado: 'O código foi recusado ou já expirou. Abra o link novamente para gerar um código novo.',
+  expirado: 'O prazo deste login venceu. Clique em Tentar de novo para abrir um novo link.',
+  tempo_esgotado: 'O prazo deste login venceu. Clique em Tentar de novo para abrir um novo link.',
+  cancelado: 'Login cancelado.',
+  cli_ausente: 'A CLI deste agente não está instalada na máquina escolhida.',
+};
+function rotuloEstadoLogin(est) {
+  switch (txt(est)) {
+    case 'preparando':
+    case 'criado': return 'Preparando…';
+    case 'aguardando_pessoa': return 'Aguardando código';
+    case 'aguardando_administrador': return 'Aguardando admin';
+    case 'conferindo': return 'Verificando…';
+    case 'concluido': return 'Conectado';
+    case 'falhou': return 'Falhou';
+    case 'cancelado': return 'Cancelado';
+    case 'expirado': return 'Expirado';
+    default: return txt(est).replace(/_/g, ' ');
+  }
+}
+function motivoLoginLegivel(motivo) {
+  const m = txt(motivo).trim();
+  if (!m) return '';
+  return MOTIVO_LOGIN_HUMANO[m] || m.replace(/_/g, ' ');
+}
 
 function rotuloTipoConta(c) {
   if (c.tipo === 'sem_conta') return 'grátis';
@@ -840,44 +868,123 @@ export class PainelAgentes {
     const id = txt(l.login_id);
     const fim = ESTADOS_LOGIN_FIM.includes(l.estado);
     const url = l.conduz ? urlLoginSegura(l.endereco, l.host_endereco) : null;
-    const codigo = h('input.campo.mono', { type: 'text', autocomplete: 'off', spellcheck: 'false', maxlength: '2048', 'aria-label': 'Código de retorno' });
+    const contaAtual = lista(obj(this.rec.dados).contas).find((x) => txt(x.conta_id) === txt(l.conta_id));
+    const nomeProv = nomeDoAgente(txt(l.provedor)) || txt(l.provedor);
+    const ehReauth = txt(l.finalidade) === 'reautenticar' || Boolean(contaAtual && txt(contaAtual.apelido));
+    const tituloLogin = ehReauth && contaAtual && txt(contaAtual.apelido)
+      ? `Reconectar ${txt(contaAtual.apelido)} (${nomeProv})`
+      : `Conectar ${nomeProv}`;
+    const placeholderCod = l.provedor === 'opencode'
+      ? 'http://127.0.0.1:...'
+      : 'Cole aqui o código exibido após autorizar';
+    const codigo = h('input.campo.mono.n4t-login-input', {
+      type: 'text',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      maxlength: '2048',
+      placeholder: placeholderCod,
+      'aria-label': 'Código de retorno',
+    });
     const fechar = () => { if (reg.timer) clearInterval(reg.timer); this.logins.delete(id); this.aoMudar(); };
-    return h('section.cartao.n4t-login', { 'aria-label': 'Login em andamento', 'data-login': id, 'data-estado-login': txt(l.estado) },
-      h('div.orq-card-cab', comSimbolo(txt(l.provedor), h('strong', `Login de ${txt(l.provedor)}`)), h('span.apoio', { title: txt(l.no_id) }, seguro(nomeMaquina(l.no_id))), seloEstado(txt(l.estado))),
-      !fim && l.expira_em ? h('p.apoio', 'Vence em ', contagem(l.expira_em), '.') : null,
-      l.estado === 'aguardando_administrador' ? h('p.apoio', 'Esperando um administrador assumir este pedido.') : null,
-      url ? h('p', h('a.botao.primario.pequeno', { href: url, target: '_blank', rel: 'noopener noreferrer', referrerpolicy: 'no-referrer', 'data-acao': 'abrir-login' }, `Abrir ${txt(l.host_endereco)}`)) : null,
+    const enviarCodigo = async () => {
+      const v = codigo.value.trim();
+      codigo.value = '';
+      if (!v || /[\r\n]/.test(v)) { avisar('Cole o código numa linha só.', true); return; }
+      try { await mudar('POST', `${ROTA}/contas/logins/${enc(id)}/codigo`, { codigo: v }); this.atualizarLogin(id); } catch (e) { avisar(textoErroAg(e), true); }
+    };
+    codigo.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' && !ev.shiftKey) {
+        ev.preventDefault();
+        enviarCodigo();
+      }
+    });
+    const btCancelar = !fim ? botao('Cancelar', { classe: 'fantasma pequeno', 'data-acao': 'cancelar-login' }, async () => {
+      try { await mudar('POST', `${ROTA}/contas/logins/${enc(id)}/cancelar`, {}); this.atualizarLogin(id); } catch (e) { avisar(textoErroAg(e), true); }
+    }) : null;
+    const temInputCodigo = l.conduz && l.pede_codigo && l.estado === 'aguardando_pessoa';
+    const tentativaAtual = num((Number(l.tentativas_codigo) || 0) + 1);
+    const tentativasMax = num(l.tentativas_max || 3);
+    const motivoTxt = motivoLoginLegivel(l.motivo_fim);
+    const tomCard = l.estado === 'concluido' ? 'ok' : (l.estado === 'falhou' || l.estado === 'expirado' ? 'erro' : 'ativo');
+
+    return h('section.cartao.n4t-login', {
+      'aria-label': 'Login em andamento',
+      'data-login': id,
+      'data-estado-login': txt(l.estado),
+      'data-tom': tomCard,
+    },
+      h('div.n4t-login-cab',
+        h('div.n4t-login-tit',
+          comSimbolo(txt(l.provedor), h('strong', tituloLogin)),
+          h('span.selo.n4t-login-maq', { title: txt(l.no_id) }, seguro(nomeMaquina(l.no_id)))),
+        h('div.n4t-login-meta',
+          !fim && l.expira_em ? h('span.n4t-login-prazo', 'Vence em ', contagem(l.expira_em)) : null,
+          h(`span.selo.${tomCard === 'ok' ? 'ok' : tomCard === 'erro' ? 'erro' : 'vez'}`, { 'data-estado-item': txt(l.estado) }, rotuloEstadoLogin(l.estado)))),
+      l.estado === 'aguardando_administrador' ? h('p.apoio.n4t-login-nota', 'Esperando um administrador assumir este pedido.') : null,
       l.conduz && l.endereco && !url ? h('p.alerta', 'O endereço de login não passou na conferência e não será aberto.') : null,
-      l.conduz && l.codigo_dispositivo ? h('p', 'Código do aparelho: ', h('code.n4t-codigo', seguro(l.codigo_dispositivo)), ' ', botao('Copiar', { classe: 'pequeno', icone: 'copiar' }, () => copiarTexto(l.codigo_dispositivo, avisar))) : null,
-      l.conduz && l.pede_codigo && l.estado === 'aguardando_pessoa' ? h('div.form-grade',
-        h('label.rotulo', l.provedor === 'opencode'
-          ? `Cole a URL de retorno (http://127.0.0.1:...) que o navegador abriu (tentativa ${num((Number(l.tentativas_codigo) || 0) + 1)} de ${num(l.tentativas_max || 3)})`
-          : `Cole o código que o site mostrou (tentativa ${num((Number(l.tentativas_codigo) || 0) + 1)} de ${num(l.tentativas_max || 3)})`, codigo),
-        h('div.acoes', botao(l.provedor === 'opencode' ? 'Enviar retorno' : 'Enviar código', { classe: 'primario pequeno', 'data-acao': 'enviar-codigo' }, async () => {
-          const v = codigo.value.trim();
-          codigo.value = '';
-          if (!v || /[\r\n]/.test(v)) { avisar('Cole o código numa linha só.', true); return; }
-          try { await mudar('POST', `${ROTA}/contas/logins/${enc(id)}/codigo`, { codigo: v }); this.atualizarLogin(id); } catch (e) { avisar(textoErroAg(e), true); }
-        }))) : null,
-      l.conduz && l.comando_terminal ? h('div.form-grade',
-        h('p', 'Rode no terminal da máquina:'), h('code.n4t-codigo', seguro(l.comando_terminal)),
-        h('div.acoes',
-          botao('Copiar comando', { classe: 'pequeno', icone: 'copiar' }, () => copiarTexto(l.comando_terminal, avisar)),
-          l.estado === 'aguardando_pessoa' ? botao('Já entrei', { classe: 'primario pequeno', 'data-acao': 'ja-entrei' }, async () => {
-            try { await mudar('POST', `${ROTA}/contas/logins/${enc(id)}/conferir`, {}); this.atualizarLogin(id); } catch (e) { avisar(textoErroAg(e), true); }
-          }) : null)) : null,
-      l.motivo_fim ? h('p.apoio', 'Motivo: ', seguro(l.motivo_fim)) : null,
-      h('div.acoes',
-        !fim ? botao('Cancelar', { classe: 'pequeno', 'data-acao': 'cancelar-login' }, async () => {
-          try { await mudar('POST', `${ROTA}/contas/logins/${enc(id)}/cancelar`, {}); this.atualizarLogin(id); } catch (e) { avisar(textoErroAg(e), true); }
-        }) : null,
-        fim && l.estado !== 'concluido' ? botao('Tentar de novo', { classe: 'pequeno', 'data-acao': 'tentar-login' }, () => {
-          fechar();
-          const c = lista(obj(this.rec.dados).contas).find((x) => txt(x.conta_id) === txt(l.conta_id));
-          if (c) this.fluxoNo(c, 'reautenticar', this.rec.dados);
-        }) : null,
-        fim ? botao('Fechar', { classe: 'fantasma pequeno' }, fechar) : null,
-      ),
+      !fim && (url || temInputCodigo || (l.conduz && l.codigo_dispositivo))
+        ? h('div.n4t-login-passos',
+          url ? h('div.n4t-login-passo',
+            h('div.n4t-login-passo-cab',
+              h('span.n4t-login-num', '1'),
+              h('div.n4t-login-passo-txt',
+                h('strong', `Autorize no site (${txt(l.host_endereco)})`),
+                h('p.apoio', ehReauth && contaAtual && txt(contaAtual.identificacao_mascarada)
+                  ? `Entre com a conta ${txt(contaAtual.identificacao_mascarada)} e copie o código ao final.`
+                  : 'Entre na conta que deseja conectar e copie o código exibido ao final.'))),
+            h('div.n4t-login-passo-corpo',
+              h('a.botao.primario.pequeno', {
+                href: url,
+                target: '_blank',
+                rel: 'noopener noreferrer',
+                referrerpolicy: 'no-referrer',
+                'data-acao': 'abrir-login',
+              }, `Abrir ${txt(l.host_endereco)} ↗`))) : null,
+          l.conduz && l.codigo_dispositivo ? h('div.n4t-login-passo',
+            h('div.n4t-login-passo-cab',
+              h('span.n4t-login-num', url ? '2' : '1'),
+              h('div.n4t-login-passo-txt', h('strong', 'Informe o código do aparelho'))),
+            h('div.n4t-login-passo-corpo.n4t-login-inline',
+              h('code.n4t-codigo', seguro(l.codigo_dispositivo)),
+              botao('Copiar', { classe: 'pequeno', icone: 'copiar' }, () => copiarTexto(l.codigo_dispositivo, avisar)))) : null,
+          temInputCodigo ? h('div.n4t-login-passo',
+            h('div.n4t-login-passo-cab',
+              h('span.n4t-login-num', url ? '2' : '1'),
+              h('div.n4t-login-passo-txt',
+                h('strong', l.provedor === 'opencode' ? 'Cole a URL de retorno' : 'Cole o código mostrado pelo site'),
+                h('span.apoio', `Tentativa ${tentativaAtual} de ${tentativasMax}`))),
+            h('div.n4t-login-passo-corpo',
+              codigo,
+              h('div.acoes.n4t-login-acoes',
+                botao(l.provedor === 'opencode' ? 'Enviar retorno' : 'Enviar código', { classe: 'primario pequeno', 'data-acao': 'enviar-codigo' }, enviarCodigo),
+                btCancelar))) : null)
+        : null,
+      l.conduz && l.comando_terminal ? h('div.n4t-login-passo',
+        h('div.n4t-login-passo-cab',
+          h('span.n4t-login-num', '1'),
+          h('div.n4t-login-passo-txt', h('strong', 'Execute o comando no terminal da máquina'))),
+        h('div.n4t-login-passo-corpo',
+          h('code.n4t-codigo', seguro(l.comando_terminal)),
+          h('div.acoes.n4t-login-acoes',
+            botao('Copiar comando', { classe: 'pequeno', icone: 'copiar' }, () => copiarTexto(l.comando_terminal, avisar)),
+            l.estado === 'aguardando_pessoa' ? botao('Já entrei', { classe: 'primario pequeno', 'data-acao': 'ja-entrei' }, async () => {
+              try { await mudar('POST', `${ROTA}/contas/logins/${enc(id)}/conferir`, {}); this.atualizarLogin(id); } catch (e) { avisar(textoErroAg(e), true); }
+            }) : null,
+            btCancelar))) : null,
+      motivoTxt ? h('div.n4t-login-erro', { role: 'alert' },
+        h('strong', l.estado === 'falhou' ? 'Não foi possível concluir o login' : 'Situação'),
+        h('p', seguro(motivoTxt))) : null,
+      l.estado === 'concluido' ? h('p.n4t-login-ok', 'Conta autenticada e pronta para uso.') : null,
+      (!temInputCodigo && !(l.conduz && l.comando_terminal) && btCancelar) || fim
+        ? h('div.acoes.n4t-login-acoes',
+          !temInputCodigo && !(l.conduz && l.comando_terminal) ? btCancelar : null,
+          fim && l.estado !== 'concluido' ? botao('Tentar de novo', { classe: 'primario pequeno', 'data-acao': 'tentar-login' }, () => {
+            fechar();
+            const c = lista(obj(this.rec.dados).contas).find((x) => txt(x.conta_id) === txt(l.conta_id));
+            if (c) this.fluxoNo(c, 'reautenticar', this.rec.dados);
+          }) : null,
+          fim ? botao('Fechar', { classe: 'fantasma pequeno' }, fechar) : null)
+        : null,
     );
   }
 

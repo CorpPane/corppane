@@ -1391,7 +1391,8 @@ function depoisDoRender(v) {
     if (secEnt) partes.push(secEnt);
     if (duvidasVisiveis(st).length) partes.push(secaoDuvidas(v, true));
     const envs = st.dados.envios.filter(pendenteEnvio);
-    if (envs.length) partes.push(secaoEnvios(v, true));
+    const rotsPend = rotinasPendentesAprovacao();
+    if (envs.length || rotsPend.length) partes.push(secaoEnvios(v, true));
     if (partes.length) anexarSecao(v, h('div.n3a-porti-tudo', partes));
     enriquecerIdentidadeEColaboradoresPorTi(v);
     return;
@@ -1963,7 +1964,7 @@ function contarNucleo(v) {
     ? st.dados.avisos.filter((a) => a && !a.lido && !a.lido_em).length
     : totalServidor;
   const envPendentes = st.dados.envios.filter(pendenteEnvio);
-  const nEnv = envPendentes.length;
+  const nEnv = envPendentes.length + rotinasPendentesAprovacao().length;
   const nEnt = coletarEntregaveis({
     orqEstado: estado.orqEstado,
     sessoes: [...estado.sessoes.values()],
@@ -2010,6 +2011,106 @@ function contadores(v) {
 }
 
 const pendenteEnvio = (e) => e && (!e.situacao || e.situacao === 'pendente');
+const rotinasDecididasLocal = new Set();
+
+function rotinaPendenteAprovacao(r) {
+  if (!r || typeof r !== 'object' || !r.id) return false;
+  if (rotinasDecididasLocal.has(String(r.id))) return false;
+  const sit = txt(r.situacao || r.estado).toLowerCase();
+  if (sit === 'pendente') return true;
+  if (r.pendente === true || r.aprovada === false) return true;
+  if (r.proposta && typeof r.proposta === 'object') return true;
+  return false;
+}
+
+function rotinasPendentesAprovacao() {
+  const bruto = estado.orqEstado && Array.isArray(estado.orqEstado.rotinas_so)
+    ? estado.orqEstado.rotinas_so
+    : [];
+  return bruto.filter(rotinaPendenteAprovacao);
+}
+
+function cartaoRotinaPendente(v, r) {
+  const nome = txt(r.nome || r.slug || `Rotina #${r.id}`);
+  const cron = txt(r.cron || r.quando);
+  const dono = txt(r.funcionario_slug || r.agente).replace(/^@/, '');
+  const resumo = txt(r.ultimo_resumo || r.descricao || '');
+  const pend = Array.isArray(r.pendencias) ? r.pendencias.filter(Boolean) : [];
+  const erro = h('p.alerta', { role: 'alert', hidden: true });
+  let ocupado = false;
+
+  const cas = () => {
+    const c = {};
+    if (typeof r.hash_revisao === 'string' && r.hash_revisao) c.hash_revisao = r.hash_revisao;
+    if (r.atualizado_em != null && Number.isFinite(Number(r.atualizado_em))) {
+      c.esperado_atualizado_em = Number(r.atualizado_em);
+    }
+    return c;
+  };
+
+  const decidir = async (aprovar) => {
+    if (ocupado) return;
+    if (!souPessoa() || !podeEscrever()) {
+      erro.textContent = 'Só uma pessoa autorizada pode aprovar rotinas.';
+      erro.hidden = false;
+      return;
+    }
+    ocupado = true;
+    erro.hidden = true;
+    btAprovar.disabled = true;
+    if (btRecusar) btRecusar.disabled = true;
+    try {
+      const rota = aprovar
+        ? `/api/orq/rotinas-so/${enc(r.id)}/aprovar`
+        : `/api/orq/rotinas-so/${enc(r.id)}/recusar`;
+      const corpo = aprovar ? { ligar: true, ...cas() } : cas();
+      await chamar(rota, { metodo: 'POST', corpo, chave: novaChave() });
+      rotinasDecididasLocal.add(String(r.id));
+      r.situacao = aprovar ? 'ativa' : 'recusada';
+      r.ligada = aprovar;
+      r.pendente = false;
+      avisar(aprovar ? `Rotina "${nome}" aprovada e ligada.` : `Rotina "${nome}" recusada.`);
+      emitir('orq-estado');
+      emitir('contador');
+      v.render();
+    } catch (e) {
+      const msg = mensagemAmigavel(e);
+      erro.textContent = msg;
+      erro.hidden = false;
+      avisar(msg, true);
+      btAprovar.disabled = false;
+      if (btRecusar) btRecusar.disabled = false;
+    } finally {
+      ocupado = false;
+    }
+  };
+
+  const btAprovar = botao('Aprovar rotina', {
+    classe: 'primario pequeno',
+    'data-acao': 'porti-aprovar-rotina',
+    'data-rotina-id': String(r.id),
+  }, () => decidir(true));
+  const btRecusar = r.pode_recusar !== false ? botao('Recusar', {
+    classe: 'perigo pequeno',
+    'data-acao': 'porti-recusar-rotina',
+    'data-rotina-id': String(r.id),
+  }, () => decidir(false)) : null;
+  const btAgenda = botao('Ver na Agenda', {
+    classe: 'fantasma pequeno',
+    'data-acao': 'porti-rotina-agenda',
+  }, () => emitir('navegar', { vista: 'agenda', subvista: 'rotinas' }));
+
+  return h('article.cartao.perm.n3a-envio', { 'data-rotina-pendente': String(r.id) },
+    h('div.perm-cab',
+      h('span.perm-titulo', `Aprovar rotina: ${nome}`),
+      h('span.selo.vez', 'Rotina pendente'),
+      cron ? h('span.selo.mono', cron) : null,
+      dono ? h('span.apoio', `@${dono}`) : null),
+    resumo ? h('p.perm-desc', resumo) : null,
+    pend.length ? h('p.apoio', `Pendências: ${pend.join(' · ')}`) : null,
+    souPessoa() && podeEscrever() ? h('div.acoes', btAprovar, btRecusar, btAgenda) : h('div.acoes', btAgenda),
+    erro);
+}
 
 /**
  * Contadores da resposta da lista. O servidor soma e subtrai o contador a cada mudança, e ele pode guardar sobra
@@ -3047,15 +3148,19 @@ export async function dialogoPreferencias(m) {
 function secaoEnvios(v, compacta = false) {
   const st = v.n3a;
   const lista = st.dados.envios.filter(pendenteEnvio);
-  if (!lista.length) {
+  const rotinas = rotinasPendentesAprovacao();
+  if (!lista.length && !rotinas.length) {
     if (compacta) return null;
     if (st.situacao.envios === 'ausente') {
-      return h('div.estado-vazio', { 'data-vazio': 'n3a-envios' }, h('h2', 'Nenhum envio esperando'), h('p', 'Ações externas preparadas por agentes ou apps (e-mail, mensagem, publicação) esperam aqui a tua confirmação.'));
+      return h('div.estado-vazio', { 'data-vazio': 'n3a-envios' }, h('h2', 'Nenhum envio esperando'), h('p', 'Ações externas preparadas por agentes ou apps (e-mail, mensagem, publicação) e rotinas aguardando aprovação esperam aqui a tua confirmação.'));
     }
-    return estadoCarga(v, 'envios', 'Nenhum envio esperando', 'Ações externas preparadas por agentes ou apps (e-mail, mensagem, publicação) esperam aqui a tua confirmação.');
+    return estadoCarga(v, 'envios', 'Nenhum envio esperando', 'Ações externas preparadas por agentes ou apps (e-mail, mensagem, publicação) e rotinas aguardando aprovação esperam aqui a tua confirmação.');
   }
-  return h('section.n3a-porti-sec', { 'aria-label': 'Envios esperando confirmação' },
-    h('ul.lista', lista.map((e) => h('li.porti-item', cartaoEnvio(v, e)))));
+  return h('section.n3a-porti-sec', { 'aria-label': 'Envios e rotinas esperando confirmação' },
+    h('ul.lista', [
+      ...rotinas.map((r) => h('li.porti-item', cartaoRotinaPendente(v, r))),
+      ...lista.map((e) => h('li.porti-item', cartaoEnvio(v, e))),
+    ]));
 }
 
 function cartaoEnvio(v, e) {

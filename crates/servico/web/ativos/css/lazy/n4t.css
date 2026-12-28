@@ -4,7 +4,8 @@
 /* ---------- Cabeçalhos, grades e linhas ---------- */
 .n4t-corpo, .n4t-secao, .n4t-aba-corpo { display: grid; gap: 14px; min-width: 0; }
 .n4t-cab { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; min-width: 0; }
-.n4t-cab-txt { display: grid; gap: 4px; min-width: 0; flex: 1 1 240px; }
+.n4t-cab-txt { display: grid; gap: 4px; min-width: 0; flex: 1 1 240px; max-width: 100%; }
+.n4t-cab-txt p { margin: 0; overflow-wrap: anywhere; max-width: 100%; }
 .n4t-cab-txt h2, .n4t-cab h2 { margin: 0; }
 .n4t-sub { font-size: var(--t-corpo); margin: 6px 0 8px; }
 /* #104672: título da seção com ação à direita (Ocultar e-mails em Minhas contas). */
@@ -90,7 +91,31 @@
 .n4t-grupo .n4t-uso progress::-webkit-progress-bar { background: var(--linha); }
 
 /* ---------- Cartões e itens ---------- */
-.n4t-conta, .n4t-app, .n4t-pub, .n4t-hab, .n4t-int, .n4t-chave, .n4t-login { display: grid; gap: 10px; min-width: 0; }
+.n4t-conta, .n4t-app, .n4t-pub, .n4t-hab, .n4t-int, .n4t-chave, .n4t-login { display: grid; gap: 10px; min-width: 0; max-width: 100%; box-sizing: border-box; }
+.n4t-login { padding: 16px 18px; gap: 14px; border-left: 3px solid var(--marca); overflow: hidden; }
+.n4t-login[data-tom="ok"] { border-left-color: var(--ok-led); }
+.n4t-login[data-tom="erro"] { border-left-color: var(--erro); }
+.n4t-login-cab { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; min-width: 0; }
+.n4t-login-tit { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.n4t-login-tit strong { font-size: var(--t-corpo); overflow-wrap: anywhere; }
+.n4t-login-meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
+.n4t-login-prazo { font-size: var(--t-apoio); color: var(--apagado); font-variant-numeric: tabular-nums; padding: 2px 8px; border-radius: 999px; background: var(--realce); border: 1px solid var(--linha); }
+.n4t-login-passos { display: grid; gap: 12px; min-width: 0; }
+.n4t-login-passo { display: grid; gap: 8px; padding: 12px 14px; border-radius: var(--raio-2); background: var(--realce); border: 1px solid var(--linha); min-width: 0; box-sizing: border-box; }
+.n4t-login-passo-cab { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.n4t-login-num { flex: none; width: 22px; height: 22px; border-radius: 50%; display: inline-grid; place-items: center; background: var(--marca-suave); color: var(--marca-texto); border: 1px solid var(--marca-linha); font-size: 12px; font-weight: 700; margin-top: 1px; }
+.n4t-login-passo-txt { display: grid; gap: 2px; min-width: 0; }
+.n4t-login-passo-txt strong { font-size: var(--t-apoio); }
+.n4t-login-passo-txt p { margin: 0; font-size: var(--t-apoio); }
+.n4t-login-passo-corpo { display: grid; gap: 10px; padding-left: 32px; min-width: 0; box-sizing: border-box; }
+.n4t-login-inline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.n4t-login-input { width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; }
+.n4t-login-acoes { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.n4t-login-erro { display: grid; gap: 4px; padding: 10px 12px; border-radius: var(--raio-2); background: var(--erro-suave); border: 1px solid var(--erro-linha); color: var(--texto); min-width: 0; }
+.n4t-login-erro strong { color: var(--erro-texto); font-size: var(--t-apoio); }
+.n4t-login-erro p { margin: 0; font-size: var(--t-apoio); overflow-wrap: anywhere; }
+.n4t-login-ok { margin: 0; padding: 10px 12px; border-radius: var(--raio-2); background: var(--ok-suave); border: 1px solid var(--ok-linha); color: var(--ok-texto); font-weight: 600; font-size: var(--t-apoio); }
+.n4t-login-nota { margin: 0; }
 /* #104674: o cartão mais baixo da linha não espalha as linhas (nem as janelas de uso) pela altura. */
 .n4t-conta { align-content: start; }
 .n4t-conta-nome { display: inline-flex; align-items: center; gap: 2px; min-width: 0; margin-right: auto; }
