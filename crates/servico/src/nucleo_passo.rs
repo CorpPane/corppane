@@ -4867,6 +4867,92 @@ async fn reconciliar_duvidas_guardadas(
             )),
         }
     }
+
+    // Rede de segurança para dúvida `guardada` em sessão anterior fechada e substituída na troca
+    // para outro agente (`substituida_por` levando à sessão atual da conversa). Sessão fechada ou
+    // outra sessão sem `substituida_por` não entra (preserva as travas P-2).
+    let em_anterior = match nucleo.regras.duvidas_guardadas_em_sessao_anterior().await {
+        Ok(g) => g,
+        Err(e) => {
+            rel.erros.push(format!(
+                "caixa dúvidas guardadas em sessão anterior: {}",
+                e.mensagem
+            ));
+            return;
+        }
+    };
+    for duv in em_anterior {
+        let Some(sess_antiga) =
+            sessao_substituida_para(&srv, &duv.sessao_antiga, &duv.sessao_atual)
+        else {
+            continue;
+        };
+        let entregue_na_troca = item_levado_na_troca(&sess_antiga, duv.item_fila.as_deref());
+        match nucleo
+            .regras
+            .reconciliar_duvida_guardada_sessao_substituida(
+                &duv,
+                entregue_na_troca,
+                "servidor",
+                agora,
+            )
+            .await
+        {
+            Ok(true) => rel.caixa_duvidas_reconciliadas += 1,
+            Ok(false) => {}
+            Err(e) => rel.erros.push(format!(
+                "caixa dúvida {} guardada em sessão substituída {} não reconciliou: {}",
+                duv.id, duv.sessao_antiga, e.mensagem
+            )),
+        }
+    }
+}
+
+/// A cópia de `sessao_antiga` está fechada e a cadeia `substituida_por` leva até `sessao_atual`?
+/// Devolve a cópia de `sessao_antiga` só quando há essa substituição comprovada (máximo 5 saltos,
+/// sem ciclo); sessão fechada ou troca sem `substituida_por` devolve `None`.
+fn sessao_substituida_para(srv: &Srv, sessao_antiga: &str, sessao_atual: &str) -> Option<Value> {
+    if sessao_antiga.is_empty() || sessao_atual.is_empty() || sessao_antiga == sessao_atual {
+        return None;
+    }
+    let origem = srv
+        .banco
+        .ler::<Value>(SESSOES, sessao_antiga)
+        .ok()
+        .flatten()?;
+    if !matches!(origem["estado"].as_str(), Some("fechada" | "encerrada")) {
+        return None;
+    }
+    let mut cursor = origem["substituida_por"]
+        .as_str()
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    for _ in 0..5 {
+        if cursor == sessao_atual {
+            return Some(origem);
+        }
+        let prox = srv.banco.ler::<Value>(SESSOES, &cursor).ok().flatten()?;
+        cursor = prox["substituida_por"]
+            .as_str()
+            .filter(|s| !s.is_empty())?
+            .to_owned();
+    }
+    None
+}
+
+/// O registro `fila_levada_na_troca` gravado na sessão substituída confirma que o item da dúvida
+/// seguiu inteiro no pedido de abertura da nova sessão?
+fn item_levado_na_troca(sess_antiga: &Value, item_fila: Option<&str>) -> bool {
+    let reg = &sess_antiga["fila_levada_na_troca"];
+    if !reg.is_object() {
+        return false;
+    }
+    match item_fila {
+        Some(id) => reg["itens"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(id))),
+        None => reg["todos"].as_bool() == Some(true),
+    }
 }
 
 /// A cópia da sessão neste servidor diz, agora, que a fila anda? Sessão sem cópia, fechada

@@ -312,6 +312,29 @@ pub struct DuvidaGuardada {
     pub sessao: String,
 }
 
+/// Dúvida `guardada` cujo `resultado` aponta para uma sessão diferente da sessão atual da
+/// conversa ([`ServicoRegras::duvidas_guardadas_em_sessao_anterior`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuvidaGuardadaSessaoAnterior {
+    pub id: i64,
+    pub email: String,
+    pub conversa_id: i64,
+    pub sessao_atual: String,
+    pub sessao_antiga: String,
+    pub item_fila: Option<String>,
+}
+
+/// Resultado da conciliação de dúvidas guardadas na troca para outra sessão/agente
+/// ([`ServicoRegras::duvidas_guardadas_na_troca_de_sessao`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConciliacaoDuvidasTroca {
+    /// Dúvidas cuja resposta seguiu no pedido de abertura da nova sessão e passaram a `entregue`.
+    pub entregues: Vec<i64>,
+    /// Dúvidas cuja resposta não foi levada na abertura e voltaram a `respondida` para entrega na
+    /// nova sessão (onde passam a `entregue` ou a `guardada` na fila dela, nunca presas na antiga).
+    pub reabertas: Vec<i64>,
+}
+
 /// [`AVISO_FILA_PARADA`] com o item da fila que guarda o envio, quando o motor o disse.
 pub fn aviso_fila_parada(item: Option<&str>) -> String {
     match item.map(str::trim).filter(|i| !i.is_empty()) {
@@ -5702,6 +5725,225 @@ impl ServicoRegras {
                 sessao: sessao.trim().to_owned(),
             })
             .collect())
+    }
+
+    /// Concilia dúvidas `guardada` da sessão antiga quando a conversa trocou para outra sessão no
+    /// limite (`executar_troca_outro_agente_failover`). As respostas cujo item da fila seguiu
+    /// inteiro na abertura da nova sessão passam a `entregue` (`vai_rodar = true`); as que não
+    /// couberam ou não estavam na cópia da fila voltam a `respondida` para que o passo seguinte as
+    /// entregue na sessão nova (onde viram `entregue` ou `guardada` nela, nunca presas na antiga).
+    pub async fn duvidas_guardadas_na_troca_de_sessao(
+        &self,
+        sessao_antiga: &str,
+        sessao_nova: &str,
+        itens_levados: &[String],
+        todos_levados: bool,
+        via: &str,
+        t: i64,
+    ) -> Result<ConciliacaoDuvidasTroca, Recusa> {
+        let antiga = sessao_antiga.trim();
+        let nova = sessao_nova.trim();
+        if antiga.is_empty() || nova.is_empty() || antiga == nova {
+            return Ok(ConciliacaoDuvidasTroca::default());
+        }
+        let linhas = sqlx::query(
+            "SELECT d.*, c.sessao AS conversa_sessao FROM duvidas d \
+               JOIN conversas c ON c.id = d.conversa_id AND c.email = d.email \
+              WHERE d.estado = 'guardada' AND c.sessao IN (?1, ?2) \
+              ORDER BY d.id ASC",
+        )
+        .bind(antiga)
+        .bind(nova)
+        .fetch_all(&self.nucleo)
+        .await
+        .map_err(|e| {
+            Recusa::erro_interno(format!("Falha ao buscar dúvidas guardadas na troca: {e}"))
+        })?;
+
+        let mut out = ConciliacaoDuvidasTroca::default();
+        for linha in &linhas {
+            let duv = mapear_duvida(linha)?;
+            let conv_sessao =
+                col_req::<Option<String>>(linha, "conversa_sessao")?.unwrap_or_default();
+            let s_guardada = sessao_da_fila_guardada(&duv.resultado);
+            let pertence_a_antiga = match s_guardada {
+                Some(s) => s == antiga,
+                None => conv_sessao.trim() == antiga,
+            };
+            if !pertence_a_antiga {
+                continue;
+            }
+            let item = item_da_fila_guardado(&duv.resultado);
+            let levada = match item {
+                Some(i) => itens_levados.iter().any(|x| x == i),
+                None => todos_levados,
+            };
+            if levada {
+                if self.duvida_para_entregue(&duv, via, true, t).await? {
+                    out.entregues.push(duv.id);
+                }
+            } else if self
+                .reabrir_duvida_guardada_para_nova_sessao(&duv, antiga, nova, via, t)
+                .await?
+            {
+                out.reabertas.push(duv.id);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn reabrir_duvida_guardada_para_nova_sessao(
+        &self,
+        duv: &DuvidaDados,
+        sessao_antiga: &str,
+        sessao_nova: &str,
+        via: &str,
+        t: i64,
+    ) -> Result<bool, Recusa> {
+        let cas = sqlx::query(
+            "UPDATE duvidas SET estado = 'respondida', mandando_em = NULL, resultado = '' \
+              WHERE id = ?1 AND email = ?2 AND estado = 'guardada'",
+        )
+        .bind(duv.id)
+        .bind(&duv.email)
+        .execute(&self.nucleo)
+        .await
+        .map_err(|e| {
+            Recusa::erro_interno(format!(
+                "Falha ao reabrir dúvida guardada para nova sessão: {e}"
+            ))
+        })?;
+        if cas.rows_affected() != 1 {
+            return Ok(false);
+        }
+        self.anotar(
+            &duv.email,
+            via,
+            "duvida-reentregar",
+            &duv.id.to_string(),
+            &format!(
+                "conversa {} · guardada na sessão {} e voltou para entrega em {}",
+                duv.conversa_id, sessao_antiga, sessao_nova
+            ),
+            t,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// As dúvidas `guardada` cuja marca de sessão aponta para uma sessão diferente da sessão
+    /// atual da conversa (rede de segurança para a reconciliação do passo quando a sessão antiga
+    /// foi fechada e substituída por troca de agente).
+    pub async fn duvidas_guardadas_em_sessao_anterior(
+        &self,
+    ) -> Result<Vec<DuvidaGuardadaSessaoAnterior>, Recusa> {
+        let linhas: Vec<(i64, String, i64, String, String)> = sqlx::query_as(
+            "SELECT d.id, d.email, d.conversa_id, c.sessao, d.resultado FROM duvidas d \
+               JOIN conversas c ON c.id = d.conversa_id AND c.email = d.email \
+              WHERE d.estado = 'guardada' AND COALESCE(c.sessao, '') != '' \
+              ORDER BY d.id DESC LIMIT ?",
+        )
+        .bind(MAX_GUARDADAS_POR_RODADA)
+        .fetch_all(&self.nucleo)
+        .await
+        .map_err(|e| {
+            Recusa::erro_interno(format!(
+                "Falha ao listar dúvidas guardadas em sessão anterior: {e}"
+            ))
+        })?;
+        Ok(linhas
+            .into_iter()
+            .filter_map(|(id, email, conversa_id, sessao_atual, resultado)| {
+                let atual = sessao_atual.trim();
+                let antiga = sessao_da_fila_guardada(&resultado)?;
+                if antiga == atual {
+                    return None;
+                }
+                Some(DuvidaGuardadaSessaoAnterior {
+                    id,
+                    email,
+                    conversa_id,
+                    sessao_atual: atual.to_owned(),
+                    sessao_antiga: antiga.to_owned(),
+                    item_fila: item_da_fila_guardado(&resultado).map(str::to_owned),
+                })
+            })
+            .collect())
+    }
+
+    /// Reconciliação de dúvida `guardada` em sessão anterior comprovadamente fechada e substituída
+    /// por troca de agente: com `entregue_na_troca`, fecha em `entregue` (sem mexer no estado da
+    /// conversa, como [`Self::duvida_guardada_seguiu_por_fora`]); caso contrário, volta a
+    /// `respondida` para entrega na sessão atual da conversa.
+    pub async fn reconciliar_duvida_guardada_sessao_substituida(
+        &self,
+        duv: &DuvidaGuardadaSessaoAnterior,
+        entregue_na_troca: bool,
+        via: &str,
+        t: i64,
+    ) -> Result<bool, Recusa> {
+        if entregue_na_troca {
+            let cas = sqlx::query(
+                "UPDATE duvidas SET estado = 'entregue', entregue_em = ?1, mandando_em = NULL, \
+                        resultado = '' \
+                  WHERE id = ?2 AND email = ?3 AND estado = 'guardada'",
+            )
+            .bind(t)
+            .bind(duv.id)
+            .bind(&duv.email)
+            .execute(&self.nucleo)
+            .await
+            .map_err(|e| {
+                Recusa::erro_interno(format!(
+                    "Falha ao fechar dúvida guardada de sessão substituída: {e}"
+                ))
+            })?;
+            if cas.rows_affected() != 1 {
+                return Ok(false);
+            }
+            self.anotar(
+                &duv.email,
+                via,
+                "duvida-entregue",
+                &duv.id.to_string(),
+                &format!(
+                    "conversa {} · estava guardada em {} e seguiu na troca para {}",
+                    duv.conversa_id, duv.sessao_antiga, duv.sessao_atual
+                ),
+                t,
+            )
+            .await?;
+            return Ok(true);
+        }
+        let cas = sqlx::query(
+            "UPDATE duvidas SET estado = 'respondida', mandando_em = NULL, resultado = '' \
+              WHERE id = ?1 AND email = ?2 AND estado = 'guardada'",
+        )
+        .bind(duv.id)
+        .bind(&duv.email)
+        .execute(&self.nucleo)
+        .await
+        .map_err(|e| {
+            Recusa::erro_interno(format!(
+                "Falha ao reabrir dúvida guardada de sessão substituída: {e}"
+            ))
+        })?;
+        if cas.rows_affected() != 1 {
+            return Ok(false);
+        }
+        self.anotar(
+            &duv.email,
+            via,
+            "duvida-reentregar",
+            &duv.id.to_string(),
+            &format!(
+                "conversa {} · sessão {} foi substituída por {}; volta para entrega",
+                duv.conversa_id, duv.sessao_antiga, duv.sessao_atual
+            ),
+            t,
+        )
+        .await?;
+        Ok(true)
     }
 
     /// A fila que guardava a resposta foi solta sem passar por
