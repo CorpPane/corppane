@@ -3211,7 +3211,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/avatar.js",
-        "78eb2b47e7eea4e262a490279d05e6f9ef078a01e167739425337c62ba4d5cde",
+        "062f2b605015bc35c139b841aff041e87a741855fb616e86cda781a511c42dd1",
     ),
     (
         "ativos/js/caixa.js",
@@ -3347,7 +3347,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/mesa-chefe-3d.js",
-        "7acbfa80326b7de647f36aa0e670877a81671507704bdc8497f2707364d3b885",
+        "472a650307f2eec2507f093a1045dbc9b4481085cce25f2ef8b2deeffb2112ab",
     ),
     (
         "ativos/js/lazy/mesa-chefe-motor.js",

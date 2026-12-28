@@ -452,6 +452,13 @@ describe('W-6 / W-7 · avatares 16×16 e indicador .ag-ativo (avatar.js)', () =>
       assert.ok(ACESSORIOS.includes(p.acessorio), `${papel}: acessório`);
       assert.deepEqual(aparencia(papel), { ...p, semente: fnv1a32(papel) });
     }
+    // O Chefe/Coordenador usa o símbolo oficial do CorpPane (paleta ouro/laranjinha + olhos brilho + coroa)
+    for (const alias of ['chefe', '@chefe', 'coordenador']) {
+      const a = aparencia(alias);
+      assert.equal(a.paleta, 'ouro', `${alias}: paleta ouro`);
+      assert.equal(a.olhos, 'brilho', `${alias}: olhos brilho`);
+      assert.equal(a.acessorio, 'coroa', `${alias}: coroa`);
+    }
   });
 
   test('FNV-1a 32 bits: vetores oficiais', () => {
