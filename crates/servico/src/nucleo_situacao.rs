@@ -874,7 +874,8 @@ pub(crate) async fn orq_das_sessoes<F: FonteSessoes + Sync + ?Sized>(
     let r = sqlx::query(
         "SELECT c.id AS c_id, c.sessao, c.situacao, c.estado AS c_estado, c.resumo, c.espera, \
                 c.pede_subir AS c_pede_subir, c.situacao_em, c.situacao_de, c.mae_id AS c_mae_id, \
-                c.item_origem AS c_item_origem, c.origem_app AS c_origem_app, c.oculta AS c_oculta, \
+                c.item_origem AS c_item_origem, COALESCE(coa.origem_app, '') AS c_origem_app, \
+                COALESCE(coa.oculta, 0) AS c_oculta, \
                 m.titulo AS m_titulo, m.sessao AS m_sessao, mf.slug AS m_slug, \
                 it.id AS it_id, it.origem AS it_origem, it.autoridade AS it_autoridade, \
                 it.quem AS it_quem, it.texto AS it_texto, \
@@ -894,6 +895,7 @@ pub(crate) async fn orq_das_sessoes<F: FonteSessoes + Sync + ?Sized>(
                     AND (ag.repetir <> 0 OR ag.evento <> '' OR ag.origem <> 'pessoa') \
                   ORDER BY COALESCE(ag.ultimo_em, ag.criado_em) DESC, ag.id DESC LIMIT 1) AS ag_rotina_texto \
          FROM conversas c \
+         LEFT JOIN conversas_origem_app coa ON coa.conversa_id = c.id \
          LEFT JOIN funcionarios f ON f.id = c.funcionario_id \
          LEFT JOIN conversas m ON m.id = c.mae_id AND m.email = c.email \
          LEFT JOIN funcionarios mf ON mf.id = m.funcionario_id \

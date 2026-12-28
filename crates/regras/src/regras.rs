@@ -1390,9 +1390,13 @@ impl ServicoRegras {
         t: i64,
     ) -> Result<Vec<CandidataRoteamento>, Recusa> {
         let rows = sqlx::query(
-            "SELECT * FROM conversas \
-             WHERE email = ? AND estado IN ('ativa', 'nascendo') AND oculta = 0 \
-             ORDER BY coalesce(ultima_atividade, criado_em) DESC LIMIT 600",
+            "SELECT c.* FROM conversas c \
+             WHERE c.email = ? AND c.estado IN ('ativa', 'nascendo') \
+               AND NOT EXISTS ( \
+                 SELECT 1 FROM conversas_origem_app coa \
+                  WHERE coa.conversa_id = c.id AND coa.oculta != 0 \
+               ) \
+             ORDER BY coalesce(c.ultima_atividade, c.criado_em) DESC LIMIT 600",
         )
         .bind(&pes.email)
         .fetch_all(&self.nucleo)
@@ -1468,7 +1472,13 @@ impl ServicoRegras {
     }
 
     pub async fn um_item(&self, email: &str, id: i64) -> Result<ItemDados, Recusa> {
-        let row = sqlx::query("SELECT * FROM itens WHERE id = ? AND email = ?")
+        let row = sqlx::query(
+            "SELECT i.*, COALESCE(ioa.origem_app, '') AS origem_app, \
+                    COALESCE(ioa.chat_visivel, 1) AS chat_visivel \
+               FROM itens i \
+               LEFT JOIN itens_origem_app ioa ON ioa.item_id = i.id \
+              WHERE i.id = ? AND i.email = ?",
+        )
             .bind(id)
             .bind(email)
             .fetch_optional(&self.nucleo)
@@ -1944,7 +1954,8 @@ impl ServicoRegras {
                 match c {
                     Some(conv) if conv.estado != "arquivada" => {
                         let meta: Option<(String, i64)> = sqlx::query_as(
-                            "SELECT origem_app, oculta FROM conversas WHERE id = ? AND email = ?",
+                            "SELECT origem_app, oculta FROM conversas_origem_app \
+                              WHERE conversa_id = ? AND email = ?",
                         )
                         .bind(conv.id)
                         .bind(&pes.email)
@@ -2067,8 +2078,8 @@ impl ServicoRegras {
         let res_ins = sqlx::query(
             "INSERT INTO itens \
              (email, texto, area_trabalho, modelo, esforco, anexos, modelo_tarefa, esforco_tarefa, \
-              funcionario_id, startup_id, especialidade, origem, autoridade, origem_app, chat_visivel, criado_em) \
-             VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, 'app_roteador', 'app', ?, ?, ?)",
+              funcionario_id, startup_id, especialidade, origem, autoridade, criado_em) \
+             VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, 'app_roteador', 'app', ?)",
         )
         .bind(&pes.email)
         .bind(&texto_final)
@@ -2080,13 +2091,20 @@ impl ServicoRegras {
         .bind(func_id_ins)
         .bind(st_id_ins)
         .bind(&esp_ins)
-        .bind(&app_slug)
-        .bind(i64::from(entrada.chat_visivel))
         .bind(t)
         .execute(&mut *tx)
         .await
         .map_err(|e| Recusa::erro_interno(format!("Falha ao criar item do app: {e}")))?;
         let item_id = res_ins.last_insert_rowid();
+        sqlx::query(
+            "INSERT INTO itens_origem_app (item_id, origem_app, chat_visivel) VALUES (?1, ?2, ?3)",
+        )
+        .bind(item_id)
+        .bind(&app_slug)
+        .bind(i64::from(entrada.chat_visivel))
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao gravar origem do item do app: {e}")))?;
         let modo_json = opcoes_exec
             .modo
             .as_ref()
@@ -2249,7 +2267,8 @@ impl ServicoRegras {
             && let Some(ref c) = conv
         {
             let meta: Option<(String, i64)> = sqlx::query_as(
-                "SELECT origem_app, oculta FROM conversas WHERE id = ? AND email = ?",
+                "SELECT origem_app, oculta FROM conversas_origem_app \
+                  WHERE conversa_id = ? AND email = ?",
             )
             .bind(c.id)
             .bind(&pes.email)
@@ -2310,8 +2329,8 @@ impl ServicoRegras {
             let ins = sqlx::query(
                 "INSERT INTO conversas \
                  (email, titulo, area, area_trabalho, estado, orquestrada, item_origem, \
-                  funcionario_id, startup_id, origem_app, oculta, criado_em, atualizado_em) \
-                 VALUES (?, ?, ?, ?, 'nascendo', 1, ?, ?, ?, ?, ?, ?, ?)",
+                  funcionario_id, startup_id, criado_em, atualizado_em) \
+                 VALUES (?, ?, ?, ?, 'nascendo', 1, ?, ?, ?, ?, ?)",
             )
             .bind(&pes.email)
             .bind(&titulo)
@@ -2320,14 +2339,28 @@ impl ServicoRegras {
             .bind(item.id)
             .bind(func_id)
             .bind(st_id)
-            .bind(&item.origem_app)
-            .bind(oculta_ins)
             .bind(t)
             .bind(t)
             .execute(&self.nucleo)
             .await
             .map_err(|e| Recusa::erro_interno(format!("Falha ao criar conversa nascendo: {e}")))?;
-            ("nova", ins.last_insert_rowid(), area_limpa)
+            let nova_cid = ins.last_insert_rowid();
+            if !item.origem_app.is_empty() || oculta_ins != 0 {
+                sqlx::query(
+                    "INSERT INTO conversas_origem_app (conversa_id, email, origem_app, oculta, criado_em) \
+                     VALUES (?1, ?2, ?3, ?4, ?5) \
+                     ON CONFLICT(conversa_id) DO UPDATE SET origem_app = excluded.origem_app, oculta = excluded.oculta",
+                )
+                .bind(nova_cid)
+                .bind(&pes.email)
+                .bind(&item.origem_app)
+                .bind(oculta_ins)
+                .bind(t)
+                .execute(&self.nucleo)
+                .await
+                .map_err(|e| Recusa::erro_interno(format!("Falha ao gravar origem da conversa do app: {e}")))?;
+            }
+            ("nova", nova_cid, area_limpa)
         };
 
         let esp_final = d
@@ -6453,12 +6486,15 @@ impl ServicoRegras {
         // BF-25: filtrar pessoa/área no SQL ANTES do LIMIT em conversas, itens, dúvidas e agendados.
         // Conversas da área (janela 400)
         let sql_convs = format!(
-            "SELECT * FROM conversas \
-              WHERE email IN ({}) \
-                AND oculta = 0 \
-                AND (CASE WHEN area_trabalho = '' THEN ?{} ELSE area_trabalho END) = ?{} \
-                AND (email = ?{} OR (orquestrada != 0 AND estado != 'arquivada')) \
-              ORDER BY coalesce(ultima_atividade, criado_em) DESC LIMIT 400",
+            "SELECT c.* FROM conversas c \
+              WHERE c.email IN ({}) \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM conversas_origem_app coa \
+                     WHERE coa.conversa_id = c.id AND coa.oculta != 0 \
+                ) \
+                AND (CASE WHEN c.area_trabalho = '' THEN ?{} ELSE c.area_trabalho END) = ?{} \
+                AND (c.email = ?{} OR (c.orquestrada != 0 AND c.estado != 'arquivada')) \
+              ORDER BY coalesce(c.ultima_atividade, c.criado_em) DESC LIMIT 400",
             in_emails(1),
             n_emails + 1,
             n_emails + 2,
@@ -6507,12 +6543,15 @@ impl ServicoRegras {
 
         // Itens manuais e de app com chat visível (até 200); chats ocultos de app ficam fora da Caixa
         let sql_itens = format!(
-            "SELECT * FROM itens \
-              WHERE origem != 'rotina' \
-                AND chat_visivel != 0 \
-                AND email IN ({}) \
-                AND (CASE WHEN area_trabalho = '' THEN ?{} ELSE area_trabalho END) = ?{} \
-              ORDER BY id DESC LIMIT 200",
+            "SELECT i.*, COALESCE(ioa.origem_app, '') AS origem_app, \
+                    COALESCE(ioa.chat_visivel, 1) AS chat_visivel \
+               FROM itens i \
+               LEFT JOIN itens_origem_app ioa ON ioa.item_id = i.id \
+              WHERE i.origem != 'rotina' \
+                AND COALESCE(ioa.chat_visivel, 1) != 0 \
+                AND i.email IN ({}) \
+                AND (CASE WHEN i.area_trabalho = '' THEN ?{} ELSE i.area_trabalho END) = ?{} \
+              ORDER BY i.id DESC LIMIT 200",
             in_emails(1),
             n_emails + 1,
             n_emails + 2,
@@ -8354,9 +8393,9 @@ mod testes_rotina_sem_harness_de_rotina {
         // Conversa visível normal da pessoa (não pode receber item oculto de app).
         sqlx::query(
             "INSERT INTO conversas (id, email, agente, sessao, titulo, area, area_trabalho, cwd, \
-             estado, situacao, oculta, origem_app, criado_em, atualizado_em, ultima_atividade) \
+             estado, situacao, criado_em, atualizado_em, ultima_atividade) \
              VALUES (1, 'leo@ex.com', 'claude', 'sess-vis-1', 'Chat Normal', 'geral', 'trabalho', '/srv/trabalho', \
-                     'ativa', 'livre', 0, '', ?1, ?1, ?1)",
+                     'ativa', 'livre', ?1, ?1, ?1)",
         )
         .bind(t0)
         .execute(&bancos.nucleo.pool)
@@ -8378,11 +8417,7 @@ mod testes_rotina_sem_harness_de_rotina {
             titulo: Some("Triagem CRM".to_owned()),
         };
         let criado = svc.criar_item_app(&leo, &ent, true, t0 + 100).await?;
-        let item_row = sqlx::query("SELECT * FROM itens WHERE id = ?1")
-            .bind(criado.id)
-            .fetch_one(&bancos.nucleo.pool)
-            .await?;
-        let item = mapear_item(&item_row)?;
+        let item = svc.um_item("leo@ex.com", criado.id).await?;
         assert_eq!(item.origem, "app_roteador");
         assert_eq!(item.origem_app, "crm");
         assert!(!item.chat_visivel);
@@ -8411,7 +8446,7 @@ mod testes_rotina_sem_harness_de_rotina {
         assert_ne!(conv_id, 1, "item oculto de app não pode acoplar em conversa visível da pessoa");
 
         let (oculta, origem_app): (i64, String) =
-            sqlx::query_as("SELECT oculta, origem_app FROM conversas WHERE id = ?1")
+            sqlx::query_as("SELECT oculta, origem_app FROM conversas_origem_app WHERE conversa_id = ?1")
                 .bind(conv_id)
                 .fetch_one(&bancos.nucleo.pool)
                 .await?;

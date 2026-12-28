@@ -2478,9 +2478,10 @@ async fn rotear_um_pendente(
         let sql_ocultas = "SELECT c.id, c.titulo, c.area, c.funcionario_id, c.contexto_tokens, c.inicio, c.resumo, \
                         c.ultima_resposta, c.situacao, c.orquestrada, c.estado, c.ultima_atividade, c.criado_em \
                    FROM conversas c \
+                   JOIN conversas_origem_app coa ON coa.conversa_id = c.id \
                    LEFT JOIN servico_sessoes ss ON ss.sessao_id = c.sessao \
                   WHERE c.email = ?1 AND c.estado != 'arquivada' \
-                    AND c.oculta = 1 AND c.origem_app = ?4 \
+                    AND coa.oculta = 1 AND coa.origem_app = ?4 \
                     AND (c.sessao IS NULL OR c.sessao = '' OR COALESCE(ss.estado, '') NOT IN ('fechada', 'erro')) \
                     AND (c.area_trabalho = ?2 OR (c.area_trabalho = '' AND ?2 = ?3)) \
                   ORDER BY COALESCE(c.ultima_atividade, c.criado_em) DESC \
@@ -2506,7 +2507,11 @@ async fn rotear_um_pendente(
                         c.ultima_resposta, c.situacao, c.orquestrada, c.estado, c.ultima_atividade, c.criado_em \
                    FROM conversas c \
                    LEFT JOIN servico_sessoes ss ON ss.sessao_id = c.sessao \
-                  WHERE c.email = ?1 AND c.estado != 'arquivada' AND c.oculta = 0 \
+                  WHERE c.email = ?1 AND c.estado != 'arquivada' \
+                    AND NOT EXISTS ( \
+                        SELECT 1 FROM conversas_origem_app coa \
+                         WHERE coa.conversa_id = c.id AND coa.oculta != 0 \
+                    ) \
                     AND (c.sessao IS NULL OR c.sessao = '' OR COALESCE(ss.estado, '') NOT IN ('fechada', 'erro')) \
                     AND (c.area_trabalho = ?2 OR (c.area_trabalho = '' AND ?2 = ?3)) \
                   ORDER BY COALESCE(c.ultima_atividade, c.criado_em) DESC \
@@ -2516,7 +2521,11 @@ async fn rotear_um_pendente(
                         c.ultima_resposta, c.situacao, c.orquestrada, c.estado, c.ultima_atividade, c.criado_em \
                    FROM conversas c \
                    LEFT JOIN servico_sessoes ss ON ss.sessao_id = c.sessao \
-                  WHERE c.email = ?1 AND c.estado != 'arquivada' AND c.orquestrada = 1 AND c.oculta = 0 \
+                  WHERE c.email = ?1 AND c.estado != 'arquivada' AND c.orquestrada = 1 \
+                    AND NOT EXISTS ( \
+                        SELECT 1 FROM conversas_origem_app coa \
+                         WHERE coa.conversa_id = c.id AND coa.oculta != 0 \
+                    ) \
                     AND (c.sessao IS NULL OR c.sessao = '' OR COALESCE(ss.estado, '') NOT IN ('fechada', 'erro')) \
                     AND (c.area_trabalho = ?2 OR (c.area_trabalho = '' AND ?2 = ?3)) \
                   ORDER BY COALESCE(c.ultima_atividade, c.criado_em) DESC \

@@ -1720,9 +1720,11 @@ async fn sessoes(State(srv): State<Arc<Srv>>, uri: Uri, ident: Extension<Identid
     if let Some(n) = srv.nucleo()
         && let Ok(idt) = n.areas_srv.resolver_identidade_sync(&ator.pessoa)
         && let Ok(linhas) = sqlx::query_as::<_, (String, String, i64)>(
-            "SELECT sessao, origem_app, oculta FROM conversas \
-              WHERE email = ?1 AND sessao IS NOT NULL AND sessao != '' \
-                AND (oculta != 0 OR origem_app != '')",
+            "SELECT c.sessao, coa.origem_app, coa.oculta \
+               FROM conversas_origem_app coa \
+               JOIN conversas c ON c.id = coa.conversa_id \
+              WHERE coa.email = ?1 AND c.sessao IS NOT NULL AND c.sessao != '' \
+                AND (coa.oculta != 0 OR coa.origem_app != '')",
         )
         .bind(idt.email.trim().to_ascii_lowercase())
         .fetch_all(n.pool_nucleo())
@@ -2357,15 +2359,23 @@ async fn visibilidade_sessao(
         };
         let agora = crate::i2_comum::agora_ms();
         sqlx::query(
-            "UPDATE conversas SET oculta = ?1, atualizado_em = ?2 WHERE id = ?3 AND email = ?4",
+            "INSERT INTO conversas_origem_app (conversa_id, email, origem_app, oculta, criado_em) \
+             VALUES (?1, ?2, '', ?3, ?4) \
+             ON CONFLICT(conversa_id) DO UPDATE SET oculta = excluded.oculta",
         )
-        .bind(i64::from(oculta))
-        .bind(agora)
         .bind(conv_id)
         .bind(&email)
+        .bind(i64::from(oculta))
+        .bind(agora)
         .execute(nucleo.pool_nucleo())
         .await
         .map_err(|e| ErroApi::interno(&format!("Falha ao atualizar visibilidade da sessão: {e}")))?;
+        let _ = sqlx::query("UPDATE conversas SET atualizado_em = ?1 WHERE id = ?2 AND email = ?3")
+            .bind(agora)
+            .bind(conv_id)
+            .bind(&email)
+            .execute(nucleo.pool_nucleo())
+            .await;
         nucleo.situacao.emitir_da_conversa(conv_id).await;
         crate::nucleo::ok_json(json!({
             "ok": true,

@@ -508,9 +508,10 @@ async fn montar_json_estado(
     if let Ok(idt) = nucleo.areas_srv.resolver_identidade_sync(pessoa) {
         let email = idt.email.trim().to_ascii_lowercase();
         if let Ok((ativos, ocultos)) = sqlx::query_as::<_, (i64, i64)>(
-            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN oculta != 0 THEN 1 ELSE 0 END), 0) \
-               FROM conversas \
-              WHERE email = ?1 AND origem_app = ?2 AND estado != 'arquivada'",
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN coa.oculta != 0 THEN 1 ELSE 0 END), 0) \
+               FROM conversas_origem_app coa \
+               JOIN conversas c ON c.id = coa.conversa_id \
+              WHERE coa.email = ?1 AND coa.origem_app = ?2 AND c.estado != 'arquivada'",
         )
         .bind(&email)
         .bind(&app.slug)
@@ -1180,10 +1181,12 @@ pub(crate) async fn executar_rotear_app(
     // Teto de concorrência por (pessoa, app).
     let ativos_agora: i64 = sqlx::query_scalar(
         "SELECT \
-           (SELECT COUNT(*) FROM itens \
-             WHERE email = ?1 AND origem_app = ?2 AND estado IN ('pendente', 'decidido')) \
-         + (SELECT COUNT(*) FROM conversas \
-             WHERE email = ?1 AND origem_app = ?2 AND rodando != 0 AND estado != 'arquivada')",
+           (SELECT COUNT(*) FROM itens i \
+              JOIN itens_origem_app ioa ON ioa.item_id = i.id \
+             WHERE i.email = ?1 AND ioa.origem_app = ?2 AND i.estado IN ('pendente', 'decidido')) \
+         + (SELECT COUNT(*) FROM conversas c \
+              JOIN conversas_origem_app coa ON coa.conversa_id = c.id \
+             WHERE coa.email = ?1 AND coa.origem_app = ?2 AND c.rodando != 0 AND c.estado != 'arquivada')",
     )
     .bind(&email)
     .bind(&app.slug)
@@ -1295,13 +1298,15 @@ pub(crate) async fn consultar_item_do_app(
 ) -> Result<Value, ErroApi> {
     let row = sqlx::query(
         "SELECT i.id, i.estado, i.destino, i.conversa_id, i.area, i.area_trabalho, i.motivo, \
-                i.erro, i.chat_visivel, i.criado_em, i.decidido_em, i.entregue_em, \
+                i.erro, ioa.chat_visivel, i.criado_em, i.decidido_em, i.entregue_em, \
                 c.sessao AS c_sessao, c.titulo AS c_titulo, c.estado AS c_estado, \
-                c.oculta AS c_oculta, c.rodando AS c_rodando, c.ultima_resposta AS c_resp, \
+                coa.oculta AS c_oculta, c.rodando AS c_rodando, c.ultima_resposta AS c_resp, \
                 c.situacao AS c_situacao \
            FROM itens i \
+           JOIN itens_origem_app ioa ON ioa.item_id = i.id \
            LEFT JOIN conversas c ON c.id = i.conversa_id AND c.email = i.email \
-          WHERE i.id = ?1 AND i.email = ?2 AND i.origem_app = ?3",
+           LEFT JOIN conversas_origem_app coa ON coa.conversa_id = c.id \
+          WHERE i.id = ?1 AND i.email = ?2 AND ioa.origem_app = ?3",
     )
     .bind(item_id)
     .bind(email)
@@ -1385,8 +1390,10 @@ async fn buscar_conversa_do_app(
 ) -> Result<(i64, Option<String>, String, String, String, bool, bool, String), ErroApi> {
     let row = if let Some(cid) = conversa_id {
         sqlx::query(
-            "SELECT id, sessao, titulo, estado, situacao, oculta, rodando, ultima_resposta \
-               FROM conversas WHERE id = ?1 AND email = ?2 AND origem_app = ?3 LIMIT 1",
+            "SELECT c.id, c.sessao, c.titulo, c.estado, c.situacao, coa.oculta, c.rodando, c.ultima_resposta \
+               FROM conversas c \
+               JOIN conversas_origem_app coa ON coa.conversa_id = c.id \
+              WHERE c.id = ?1 AND coa.email = ?2 AND coa.origem_app = ?3 LIMIT 1",
         )
         .bind(cid)
         .bind(email)
@@ -1395,8 +1402,10 @@ async fn buscar_conversa_do_app(
         .await
     } else if let Some(sid) = sessao_id.map(str::trim).filter(|s| !s.is_empty()) {
         sqlx::query(
-            "SELECT id, sessao, titulo, estado, situacao, oculta, rodando, ultima_resposta \
-               FROM conversas WHERE sessao = ?1 AND email = ?2 AND origem_app = ?3 LIMIT 1",
+            "SELECT c.id, c.sessao, c.titulo, c.estado, c.situacao, coa.oculta, c.rodando, c.ultima_resposta \
+               FROM conversas c \
+               JOIN conversas_origem_app coa ON coa.conversa_id = c.id \
+              WHERE c.sessao = ?1 AND coa.email = ?2 AND coa.origem_app = ?3 LIMIT 1",
         )
         .bind(sid)
         .bind(email)
@@ -1453,15 +1462,17 @@ pub(crate) async fn executar_conversas_app(
             let incluir_ocultas = entrada.incluir_ocultas.unwrap_or(true);
             let limite = entrada.limite.unwrap_or(30).clamp(1, 100);
             let sql = if incluir_ocultas {
-                "SELECT id, sessao, titulo, estado, situacao, oculta, rodando, ultima_resposta, criado_em, atualizado_em \
-                   FROM conversas \
-                  WHERE email = ?1 AND origem_app = ?2 AND estado != 'arquivada' \
-                  ORDER BY COALESCE(ultima_atividade, criado_em) DESC LIMIT ?3"
+                "SELECT c.id, c.sessao, c.titulo, c.estado, c.situacao, coa.oculta, c.rodando, c.ultima_resposta, c.criado_em, c.atualizado_em \
+                   FROM conversas c \
+                   JOIN conversas_origem_app coa ON coa.conversa_id = c.id \
+                  WHERE coa.email = ?1 AND coa.origem_app = ?2 AND c.estado != 'arquivada' \
+                  ORDER BY COALESCE(c.ultima_atividade, c.criado_em) DESC LIMIT ?3"
             } else {
-                "SELECT id, sessao, titulo, estado, situacao, oculta, rodando, ultima_resposta, criado_em, atualizado_em \
-                   FROM conversas \
-                  WHERE email = ?1 AND origem_app = ?2 AND oculta = 0 AND estado != 'arquivada' \
-                  ORDER BY COALESCE(ultima_atividade, criado_em) DESC LIMIT ?3"
+                "SELECT c.id, c.sessao, c.titulo, c.estado, c.situacao, coa.oculta, c.rodando, c.ultima_resposta, c.criado_em, c.atualizado_em \
+                   FROM conversas c \
+                   JOIN conversas_origem_app coa ON coa.conversa_id = c.id \
+                  WHERE coa.email = ?1 AND coa.origem_app = ?2 AND coa.oculta = 0 AND c.estado != 'arquivada' \
+                  ORDER BY COALESCE(c.ultima_atividade, c.criado_em) DESC LIMIT ?3"
             };
             let rows = sqlx::query(sql)
                 .bind(&email)
@@ -1674,17 +1685,24 @@ pub(crate) async fn executar_conversas_app(
             )
             .await?;
             sqlx::query(
-                "UPDATE conversas SET oculta = ?1, atualizado_em = ?2 \
-                  WHERE id = ?3 AND email = ?4 AND origem_app = ?5",
+                "UPDATE conversas_origem_app SET oculta = ?1 \
+                  WHERE conversa_id = ?2 AND email = ?3 AND origem_app = ?4",
             )
             .bind(i64::from(oculta))
-            .bind(agora_ms())
             .bind(cid)
             .bind(&email)
             .bind(app_slug)
             .execute(nucleo.pool_nucleo())
             .await
             .map_err(|e| ErroApi::interno(&format!("c4_roteador visibilidade: {e}")))?;
+            let _ = sqlx::query(
+                "UPDATE conversas SET atualizado_em = ?1 WHERE id = ?2 AND email = ?3",
+            )
+            .bind(agora_ms())
+            .bind(cid)
+            .bind(&email)
+            .execute(nucleo.pool_nucleo())
+            .await;
             nucleo.situacao.emitir_da_conversa(cid).await;
             Ok((
                 StatusCode::OK,
