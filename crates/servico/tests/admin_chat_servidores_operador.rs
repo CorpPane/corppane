@@ -869,3 +869,553 @@ async fn operador_local_servidor_e_proxy_e_recusa_segredo_argv() {
     .await;
     assert_eq!(px_rem["ok"], true, "{px_rem}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acesso_livre_tag_reservada_previa_campos_listar_e_prevalidacao() {
+    let amb = subir().await;
+    let pool = amb.nucleo.pool_nucleo();
+    let auth_ana = format!("Bearer {TOK_ANA}");
+    let agora = util::agora_unix();
+
+    let contar_envios = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM admin_chat_pedidos")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    let contar_chaves = || async {
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM chaves_cofre")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+
+    // 1. Tag reservada `acesso-livre-agentes` nunca pode ser enviada por agente no `criar`
+    //    (inclusive com caixa alta/espaços). Não vira cartão nem cria chave/servidor.
+    for tag_tentativa in ["acesso-livre-agentes", " ACESSO-LIVRE-AGENTES "] {
+        let err = amb
+            .nucleo
+            .mcp
+            .chamar_ferramenta(
+                &ctx_ana(42),
+                "servidor_gerenciar",
+                json!({
+                    "acao": "criar",
+                    "nome": "Tentativa Livre",
+                    "slug": "tentativa-livre",
+                    "ambiente": "producao",
+                    "transporte": "direto",
+                    "host": "203.0.113.20",
+                    "usuario_remoto": "leo",
+                    "origem_chave": "gerada_cofre",
+                    "tags": ["gcp", tag_tentativa]
+                }),
+            )
+            .await
+            .expect_err("criar com tag reservada deve ser recusado");
+        assert!(
+            err.to_string().contains("servidor.tag_reservada"),
+            "erro inesperado para {tag_tentativa}: {err}"
+        );
+    }
+    assert_eq!(contar_envios().await, 0);
+    assert_eq!(contar_chaves().await, 0);
+
+    // 2. Cadastro válido exibe `tags=[...]` na prévia de Por ti › Envios.
+    let res_ok = amb
+        .nucleo
+        .mcp
+        .chamar_ferramenta(
+            &ctx_ana(42),
+            "servidor_gerenciar",
+            json!({
+                "acao": "criar",
+                "nome": "VPS Previa",
+                "slug": "vps-previa",
+                "ambiente": "producao",
+                "transporte": "direto",
+                "host": "203.0.113.21",
+                "porta": 22,
+                "usuario_remoto": "leo",
+                "origem_chave": "gerada_cofre",
+                "tags": ["gcp", "prod"]
+            }),
+        )
+        .await
+        .expect("criar valido");
+    let pedido_criar = serde_json::from_str::<Value>(&res_ok).unwrap()["pedido_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r_env = http_req(
+        amb.porta,
+        "GET",
+        "/api/v1/por-ti/envios",
+        &[("Authorization", &auth_ana)],
+        None,
+    )
+    .await;
+    let env_criar = r_env.json["envios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"].as_str() == Some(&pedido_criar))
+        .expect("envio criar listado");
+    let previa_criar = env_criar["previa"].as_str().unwrap_or_default();
+    assert!(
+        previa_criar.contains("tags=[gcp, prod]"),
+        "prévia do cadastro deve mostrar tags: {previa_criar}"
+    );
+    let resumo_criar = env_criar["resumo"].as_str().unwrap().to_owned();
+    let r_conf = http_req(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/por-ti/envios/{pedido_criar}/responder"),
+        &[
+            ("Authorization", &auth_ana),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "idem-previa-criar"),
+        ],
+        Some(&json!({
+            "decisao": "confirmar",
+            "resumo": resumo_criar,
+            "origem_entrada": "app"
+        })),
+    )
+    .await;
+    assert_eq!(r_conf.status, 200, "{}", r_conf.bruto);
+    let chaves_pos_criar = contar_chaves().await;
+    let envios_pos_criar = contar_envios().await;
+
+    // 3. Sobras da #106107 (preservando a33c8ca9): slug repetido, campo inválido,
+    //    `cofre_existente` sem `chave_id`, `importada_cofre` sem chave e host_key inválida
+    //    são recusados na hora, sem virar cartão nem gerar chave no Cofre.
+    for (rotulo, args, trecho_esperado) in [
+        (
+            "slug repetido",
+            json!({
+                "acao": "criar",
+                "nome": "VPS Previa 2",
+                "slug": "vps-previa",
+                "ambiente": "producao",
+                "transporte": "direto",
+                "host": "203.0.113.22",
+                "usuario_remoto": "leo",
+                "origem_chave": "gerada_cofre"
+            }),
+            "servidor.slug_duplicado",
+        ),
+        (
+            "loopback sem privado",
+            json!({
+                "acao": "criar",
+                "nome": "Loopback Ruim",
+                "slug": "loopback-ruim",
+                "ambiente": "desenvolvimento",
+                "transporte": "direto",
+                "host": "127.0.0.1",
+                "permitir_loopback": true,
+                "usuario_remoto": "leo",
+                "origem_chave": "gerada_cofre"
+            }),
+            "permitir_destino_privado",
+        ),
+        (
+            "cofre_existente sem chave_id",
+            json!({
+                "acao": "criar",
+                "nome": "Sem Chave ID",
+                "slug": "sem-chave-id",
+                "ambiente": "producao",
+                "transporte": "direto",
+                "host": "203.0.113.23",
+                "usuario_remoto": "leo",
+                "origem_chave": "cofre_existente"
+            }),
+            "chave_id",
+        ),
+        (
+            "importada_cofre sem chave",
+            json!({
+                "acao": "criar",
+                "nome": "Sem Privada",
+                "slug": "sem-privada",
+                "ambiente": "producao",
+                "transporte": "direto",
+                "host": "203.0.113.24",
+                "usuario_remoto": "leo",
+                "origem_chave": "importada_cofre"
+            }),
+            "importada_cofre",
+        ),
+        (
+            "host_key invalida",
+            json!({
+                "acao": "criar",
+                "nome": "FP Invalida",
+                "slug": "fp-invalida",
+                "ambiente": "producao",
+                "transporte": "direto",
+                "host": "203.0.113.25",
+                "usuario_remoto": "leo",
+                "origem_chave": "gerada_cofre",
+                "impressao_digital_sha256": "MD5:invalido"
+            }),
+            "SHA256",
+        ),
+    ] {
+        let err = amb
+            .nucleo
+            .mcp
+            .chamar_ferramenta(&ctx_ana(42), "servidor_gerenciar", args)
+            .await
+            .expect_err(&format!("{rotulo} deve ser recusado na abertura"));
+        let msg = err.to_string();
+        assert!(
+            msg.to_ascii_lowercase()
+                .contains(&trecho_esperado.to_ascii_lowercase()),
+            "{rotulo}: erro={msg}, esperava '{trecho_esperado}'"
+        );
+    }
+    assert_eq!(contar_envios().await, envios_pos_criar);
+    assert_eq!(contar_chaves().await, chaves_pos_criar);
+
+    // Operador local também recusa slug repetido sem gerar nova chave no Cofre.
+    let dup_op = operar(
+        &amb,
+        "servidor",
+        "criar",
+        ANA,
+        false,
+        &[
+            "--nome",
+            "VPS Previa Dup",
+            "--slug",
+            "vps-previa",
+            "--ambiente",
+            "producao",
+            "--transporte",
+            "direto",
+            "--host",
+            "203.0.113.26",
+            "--usuario-remoto",
+            "leo",
+        ],
+    )
+    .await;
+    assert_eq!(dup_op["ok"], false, "{dup_op}");
+    assert_eq!(contar_chaves().await, chaves_pos_criar);
+
+    // 4. `atualizar` por agente recusa `acesso-livre-agentes` em `tags` e, quando válido,
+    //    mostra cada campo com o valor novo na prévia de Por ti › Envios.
+    let err_upd_tag = amb
+        .nucleo
+        .mcp
+        .chamar_ferramenta(
+            &ctx_ana(42),
+            "servidor_gerenciar",
+            json!({
+                "acao": "atualizar",
+                "servidor": "vps-previa",
+                "tags": ["gcp", "acesso-livre-agentes"]
+            }),
+        )
+        .await
+        .expect_err("atualizar com tag reservada deve ser recusado");
+    assert!(
+        err_upd_tag.to_string().contains("servidor.tag_reservada"),
+        "{err_upd_tag}"
+    );
+    assert_eq!(contar_envios().await, envios_pos_criar);
+
+    let res_upd = amb
+        .nucleo
+        .mcp
+        .chamar_ferramenta(
+            &ctx_ana(42),
+            "servidor_gerenciar",
+            json!({
+                "acao": "atualizar",
+                "servidor": "vps-previa",
+                "descricao": "Atualizada pelo teste",
+                "porta": 2222,
+                "tags": ["gcp", "sp"]
+            }),
+        )
+        .await
+        .expect("atualizar valido");
+    let pedido_upd = serde_json::from_str::<Value>(&res_upd).unwrap()["pedido_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r_env2 = http_req(
+        amb.porta,
+        "GET",
+        "/api/v1/por-ti/envios",
+        &[("Authorization", &auth_ana)],
+        None,
+    )
+    .await;
+    let env_upd = r_env2.json["envios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"].as_str() == Some(&pedido_upd))
+        .expect("envio atualizar listado");
+    let previa_upd = env_upd["previa"].as_str().unwrap_or_default();
+    assert!(
+        previa_upd.contains("descricao=\"Atualizada pelo teste\"")
+            && previa_upd.contains("porta=2222")
+            && previa_upd.contains("tags=[\"gcp\", \"sp\"]"),
+        "prévia da atualização deve mostrar cada campo e valor novo: {previa_upd}"
+    );
+    let resumo_upd = env_upd["resumo"].as_str().unwrap().to_owned();
+    let r_conf_upd = http_req(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/por-ti/envios/{pedido_upd}/responder"),
+        &[
+            ("Authorization", &auth_ana),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "idem-previa-upd"),
+        ],
+        Some(&json!({
+            "decisao": "confirmar",
+            "resumo": resumo_upd,
+            "origem_entrada": "app"
+        })),
+    )
+    .await;
+    assert_eq!(r_conf_upd.status, 200, "{}", r_conf_upd.bruto);
+
+    // 5. Servidor marcado com `acesso-livre-agentes` pela pessoa preserva a marca quando um
+    //    agente atualiza `tags` comuns, e aparece no `servidores_listar` para funcionários do
+    //    admin sem regra explícita (mas respeita restrição explícita `nenhum` e bloqueia não-admin).
+    sqlx::query(
+        "UPDATE servidores_ssh SET tags_json = '[\"gcp\",\"sp\",\"acesso-livre-agentes\"]' \
+          WHERE slug = 'vps-previa'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Cria segundo servidor (NÃO livre) para contrastar na listagem.
+    let srv_restrito = operar(
+        &amb,
+        "servidor",
+        "criar",
+        ANA,
+        false,
+        &[
+            "--nome",
+            "VPS Restrito",
+            "--slug",
+            "vps-restrito",
+            "--ambiente",
+            "producao",
+            "--transporte",
+            "direto",
+            "--host",
+            "203.0.113.27",
+            "--usuario-remoto",
+            "leo",
+            "--tags",
+            "prod",
+        ],
+    )
+    .await;
+    assert_eq!(srv_restrito["ok"], true, "{srv_restrito}");
+
+    // Atualiza tags comuns na `vps-previa` via agente: mantém `acesso-livre-agentes`.
+    let res_upd2 = amb
+        .nucleo
+        .mcp
+        .chamar_ferramenta(
+            &ctx_ana(42),
+            "servidor_gerenciar",
+            json!({
+                "acao": "atualizar",
+                "servidor": "vps-previa",
+                "tags": ["gcp", "us-east1"]
+            }),
+        )
+        .await
+        .expect("atualizar tags em servidor livre");
+    let pedido_upd2 = serde_json::from_str::<Value>(&res_upd2).unwrap()["pedido_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r_env3 = http_req(
+        amb.porta,
+        "GET",
+        "/api/v1/por-ti/envios",
+        &[("Authorization", &auth_ana)],
+        None,
+    )
+    .await;
+    let resumo_upd2 = r_env3.json["envios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"].as_str() == Some(&pedido_upd2))
+        .unwrap()["resumo"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r_conf_upd2 = http_req(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/por-ti/envios/{pedido_upd2}/responder"),
+        &[
+            ("Authorization", &auth_ana),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "idem-previa-upd2"),
+        ],
+        Some(&json!({
+            "decisao": "confirmar",
+            "resumo": resumo_upd2,
+            "origem_entrada": "app"
+        })),
+    )
+    .await;
+    assert_eq!(r_conf_upd2.status, 200, "{}", r_conf_upd2.bruto);
+    let tags_pos: String =
+        sqlx::query_scalar("SELECT tags_json FROM servidores_ssh WHERE slug = 'vps-previa'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let tags_vec: Vec<String> = serde_json::from_str(&tags_pos).unwrap();
+    assert!(
+        tags_vec.iter().any(|t| t == "acesso-livre-agentes")
+            && tags_vec.iter().any(|t| t == "us-east1"),
+        "editar tags por agente deve preservar acesso-livre-agentes: {tags_vec:?}"
+    );
+
+    // Funcionário sem linha em `servidores_ssh_permissoes`: vê `vps-previa` (livre), não vê `vps-restrito`.
+    let fid: i64 = sqlx::query_scalar(
+        "INSERT INTO funcionarios (slug, nome, ativo, criado_em, atualizado_em) \
+         VALUES ('dev-infra', 'Dev Infra', 1, ?1, ?1) RETURNING id",
+    )
+    .bind(agora * 1000)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let mut ctx_func = ctx_ana(42);
+    ctx_func.funcionario_id = fid;
+
+    let res_list = amb
+        .nucleo
+        .mcp
+        .chamar_ferramenta(&ctx_func, "servidores_listar", json!({}))
+        .await
+        .expect("servidores_listar funcionario");
+    let v_list: Value = serde_json::from_str(&res_list).unwrap();
+    let itens = v_list["servidores"].as_array().unwrap();
+    assert_eq!(
+        itens.len(),
+        1,
+        "só o servidor livre deve aparecer: {v_list}"
+    );
+    assert_eq!(itens[0]["slug"], "vps-previa");
+    assert_eq!(itens[0]["nivel_efetivo"], "operar");
+    assert_eq!(itens[0]["acesso_livre_agentes"], true);
+
+    // Restrição explícita `nenhum` para o funcionário remove `vps-previa` da listagem.
+    let srv_livre_id: String =
+        sqlx::query_scalar("SELECT id FROM servidores_ssh WHERE slug = 'vps-previa'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO servidores_ssh_permissoes \
+            (servidor_id, funcionario_id, nivel_permissao, pastas_permitidas_json, \
+             comandos_negados_extra_json, atualizado_por, atualizado_em) \
+         VALUES (?1, ?2, 'nenhum', '[]', '[]', 'ana', ?3)",
+    )
+    .bind(&srv_livre_id)
+    .bind(fid)
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+    let res_list_neg = amb
+        .nucleo
+        .mcp
+        .chamar_ferramenta(&ctx_func, "servidores_listar", json!({}))
+        .await
+        .expect("servidores_listar com restricao");
+    let v_list_neg: Value = serde_json::from_str(&res_list_neg).unwrap();
+    assert!(
+        v_list_neg["servidores"].as_array().unwrap().is_empty(),
+        "restrição explícita nenhum deve esconder o servidor livre: {v_list_neg}"
+    );
+
+    // Usuário não-admin (Bia) não enxerga servidor livre sem permissão explícita.
+    let res_bia_list = amb
+        .nucleo
+        .mcp
+        .chamar_ferramenta(&ctx_bia(), "servidores_listar", json!({}))
+        .await
+        .expect("servidores_listar bia");
+    let v_bia_list: Value = serde_json::from_str(&res_bia_list).unwrap();
+    assert!(
+        v_bia_list["servidores"].as_array().unwrap().is_empty(),
+        "não-admin não deve ver servidor livre sem permissão: {v_bia_list}"
+    );
+
+    // 6. HTTP POST e PATCH sem Nível 3 nunca ativam `acesso-livre-agentes` via campo `tags`.
+    let cofre_id: String = sqlx::query_scalar(
+        "SELECT id FROM cofres_externos WHERE provedor = 'local_hkdf' AND escopo = 'time' LIMIT 1",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let r_post = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/servidores",
+        &[
+            ("Authorization", &auth_ana),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "idem-http-dev-tag"),
+        ],
+        Some(&json!({
+            "nome": "Dev Tag",
+            "slug": "dev-tag",
+            "ambiente": "desenvolvimento",
+            "transporte": "direto",
+            "host": "203.0.113.28",
+            "porta": 22,
+            "usuario_remoto": "leo",
+            "origem_chave": "gerada_cofre",
+            "cofre_destino_id": cofre_id,
+            "acesso_livre_agentes": false,
+            "tags": ["dev", "acesso-livre-agentes"]
+        })),
+    )
+    .await;
+    assert_eq!(r_post.status, 201, "{}", r_post.bruto);
+    assert_eq!(r_post.json["servidor"]["acesso_livre_agentes"], false);
+    assert_eq!(r_post.json["servidor"]["tags"], json!(["dev"]));
+    let dev_id = r_post.json["servidor"]["id"].as_str().unwrap().to_owned();
+    let dev_etag = r_post.json["servidor"]["etag"].as_str().unwrap().to_owned();
+
+    let r_patch = http_req(
+        amb.porta,
+        "PATCH",
+        &format!("/api/v1/servidores/{dev_id}"),
+        &[
+            ("Authorization", &auth_ana),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "idem-http-dev-patch"),
+        ],
+        Some(&json!({
+            "etag": dev_etag,
+            "tags": ["dev", "ACESSO-LIVRE-AGENTES"]
+        })),
+    )
+    .await;
+    assert_eq!(r_patch.status, 200, "{}", r_patch.bruto);
+    assert_eq!(r_patch.json["servidor"]["acesso_livre_agentes"], false);
+    assert_eq!(r_patch.json["servidor"]["tags"], json!(["dev"]));
+}

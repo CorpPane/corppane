@@ -1672,6 +1672,169 @@ async fn duvida_detecta_acesso_servidor_ssh_e_conector_sem_falsos_positivos() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duvida_nao_sugere_servidor_acesso_para_servidor_livre_salvo_restricao() {
+    let amb = subir().await;
+    let p = amb.porta;
+    let _ = semear_s24(&amb.srv).await;
+    let nucleo = amb.srv.banco.pool_nucleo();
+    let agora = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let ana_email = amb
+        .srv
+        .nucleo()
+        .unwrap()
+        .areas_srv
+        .resolver_identidade_sync("ana@exemplo.com")
+        .unwrap()
+        .email;
+
+    use nucleo_servidores::dominio::modelo::{
+        Ambiente as AmbSrv, CadastroServidorInput, ModoTransporte, OrigemChave, VisibilidadePessoas,
+    };
+    use nucleo_servidores::dominio::repositorio::RepositorioServidoresSsh;
+    let repo = RepositorioServidoresSsh::novo(
+        nucleo.clone(),
+        amb.srv.banco.pool_eventos().clone(),
+    );
+    let pub_teste = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForUnitTestOnly00000000000000000000 teste@host";
+    repo.criar_servidor(
+        &CadastroServidorInput {
+            id: "srv_livre000000000000000001".to_owned(),
+            slug: "gcp-vps-us1-livre".to_owned(),
+            nome: "GCP vps-us1 Livre".to_owned(),
+            descricao: String::new(),
+            ambiente: AmbSrv::Producao,
+            transporte: ModoTransporte::Direto,
+            host: "93.184.216.34".to_owned(),
+            porta: 22,
+            usuario_remoto: "deploy".to_owned(),
+            usuario_restrito_ro: false,
+            bastion_id: None,
+            no_ponte_id: None,
+            hostname_access: None,
+            cf_access_token_cofre_id: None,
+            permitir_destino_privado: false,
+            permitir_loopback: false,
+            origem_chave: OrigemChave::GeradaCofre,
+            chave_cofre_id: "ck_t1".to_owned(),
+            chave_publica_openssh: pub_teste.to_owned(),
+            pasta_padrao: "/srv/app".to_owned(),
+            pastas_permitidas: vec!["/srv/app".to_owned()],
+            tuneis_destinos_permitidos: Vec::new(),
+            tags: vec!["acesso-livre-agentes".to_owned()],
+            visibilidade_pessoas: VisibilidadePessoas::SomenteAdmin,
+            intervalo_sonda_s: 0,
+            impressao_digital_sha256: None,
+            host_key_algoritmo: None,
+        },
+        "ana@exemplo.com",
+        agora,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let fid: i64 = sqlx::query_scalar(
+        "INSERT INTO funcionarios (slug, nome, ativo, criado_em, atualizado_em) \
+         VALUES ('dev-infra', 'Dev Infra', 1, ?1, ?1) RETURNING id",
+    )
+    .bind(agora * 1000)
+    .fetch_one(nucleo)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO conversas (id, email, agente, funcionario_id, titulo, estado, sessao, \
+            area_trabalho, aberta, criado_em, atualizado_em) \
+         VALUES (8899, ?1, 'dev-infra', ?2, 'Infra', 'ativa', 'ses-8899', 'trabalho', 1, ?3, ?3)",
+    )
+    .bind(&ana_email)
+    .bind(fid)
+    .bind(agora * 1000)
+    .execute(nucleo)
+    .await
+    .unwrap();
+
+    // Dúvida cita o slug do servidor livre + pistas de intenção ("não aparece", "orq.servidor", "liberar"):
+    // como o servidor está em modo livre e não há restrição explícita, o Por ti NÃO injeta cartão falso.
+    let d_id: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, opcoes, titulo, area_trabalho, criado_em) \
+         VALUES (?1, 8899, ?2, '[\"Sim\"]', 'Duvida livre', 'trabalho', ?3) RETURNING id",
+    )
+    .bind(&ana_email)
+    .bind(
+        "O servidor gcp-vps-us1-livre continua liberado, mas hoje não aparece no orq.servidor para @dev-infra.",
+    )
+    .bind(agora * 1000)
+    .fetch_one(nucleo)
+    .await
+    .unwrap();
+
+    let auth_ana = bearer(TOKEN_ANA);
+    let r1 = req(
+        p,
+        "GET",
+        "/api/v1/por-ti/duvidas",
+        &[("Authorization", auth_ana.as_str()), ("Origin", ORIGEM_OK)],
+        "",
+    )
+    .await;
+    assert_eq!(r1.status, 200, "{:?}", r1.json());
+    let j1 = r1.json()["duvidas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == d_id.to_string())
+        .cloned()
+        .unwrap();
+    assert!(
+        j1.get("permissoes_vinculadas").is_none(),
+        "servidor livre sem restrição não deve gerar cartão falso servidor_acesso: {j1:?}"
+    );
+
+    // Se houver restrição explícita (`somente_leitura`) para `@dev-infra`, o cartão volta a aparecer.
+    sqlx::query(
+        "INSERT INTO servidores_ssh_permissoes \
+            (servidor_id, funcionario_id, nivel_permissao, pastas_permitidas_json, \
+             comandos_negados_extra_json, atualizado_por, atualizado_em) \
+         VALUES ('srv_livre000000000000000001', ?1, 'somente_leitura', '[]', '[]', \
+                 'ana@exemplo.com', ?2)",
+    )
+    .bind(fid)
+    .bind(agora)
+    .execute(nucleo)
+    .await
+    .unwrap();
+
+    let r2 = req(
+        p,
+        "GET",
+        "/api/v1/por-ti/duvidas",
+        &[("Authorization", auth_ana.as_str()), ("Origin", ORIGEM_OK)],
+        "",
+    )
+    .await;
+    assert_eq!(r2.status, 200, "{:?}", r2.json());
+    let j2 = r2.json()["duvidas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == d_id.to_string())
+        .cloned()
+        .unwrap();
+    let p2 = j2["permissoes_vinculadas"]
+        .as_array()
+        .expect("com restrição explícita somente_leitura, sugestão deve aparecer");
+    assert_eq!(p2.len(), 1);
+    assert_eq!(p2[0]["tipo"], "servidor_acesso");
+    assert_eq!(p2[0]["servidor_slug"], "gcp-vps-us1-livre");
+    assert_eq!(p2[0]["nivel_atual"], "somente_leitura");
+    assert_eq!(p2[0]["nivel_sugerido"], "operar_com_aprovacao");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s24_sem_limite_10min_e_autorizar_responde_duvida_vinculada_automaticamente() {
     use nucleo_servidores::dominio::modelo::{NivelAcao, OperacaoS24};
     use nucleo_servidores::dominio::repositorio::{NovoPedidoS24Input, RepositorioServidoresSsh};

@@ -1121,9 +1121,10 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
                     nome_norm: String,
                     ambiente: String,
                     etag: String,
+                    acesso_livre: bool,
                 }
                 let srvs: Vec<SrvLinha> = sqlx::query(
-                    "SELECT id, slug, nome, ambiente, etag FROM servidores_ssh ORDER BY nome ASC LIMIT 256",
+                    "SELECT id, slug, nome, ambiente, etag, tags_json FROM servidores_ssh ORDER BY nome ASC LIMIT 256",
                 )
                 .fetch_all(pool)
                 .await
@@ -1138,6 +1139,11 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
                     }
                     let nome: String = r.try_get("nome").unwrap_or_default();
                     let nome_norm = normalizar_ascii(&nome).trim().to_owned();
+                    let tags_raw: String = r.try_get("tags_json").unwrap_or_default();
+                    let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+                    let acesso_livre = tags
+                        .iter()
+                        .any(|t| crate::servidores_rotas::eh_tag_acesso_livre(t));
                     Some(SrvLinha {
                         id,
                         slug,
@@ -1146,6 +1152,7 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
                         nome_norm,
                         ambiente: r.try_get("ambiente").unwrap_or_default(),
                         etag: r.try_get("etag").unwrap_or_default(),
+                        acesso_livre,
                     })
                 })
                 .collect();
@@ -1222,7 +1229,10 @@ pub(crate) async fn enriquecer_duvidas_com_permissoes(
                             let (atual, pastas, negados) = perm_srv
                                 .get(&(s.id.clone(), alvo_func.id))
                                 .map(|p| (p.nivel.clone(), p.pastas.clone(), p.negados.clone()))
-                                .unwrap_or_else(|| ("nenhum".to_owned(), Vec::new(), Vec::new()));
+                                .unwrap_or_else(|| {
+                                    let base = if s.acesso_livre { "operar" } else { "nenhum" };
+                                    (base.to_owned(), Vec::new(), Vec::new())
+                                });
                             if ordem_nivel_ssh(&atual) >= ordem_nivel_ssh(sugerido) {
                                 continue;
                             }

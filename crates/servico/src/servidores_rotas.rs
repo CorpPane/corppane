@@ -51,6 +51,7 @@ use nucleo_servidores::dominio::modelo::{
     NivelAcao, OperacaoS24, OrigemChave, PapelConta, PedidoS24Ssh, PerfilAcesso,
     PermissaoFuncionario, PermissaoPessoa, RegistroAuditoriaSsh, RegistroSondaSsh,
     ResultadoAuditoria, ServidorSsh, TipoAtor as TipoAtorSsh, TipoBind, VisibilidadePessoas,
+    validar_cadastro_servidor,
 };
 use nucleo_servidores::dominio::politica_comandos::{
     classificar_operacao_comando, validar_comando_somente_leitura,
@@ -576,6 +577,10 @@ fn mensagem_de(codigo: &str) -> &'static str {
             "Impressão digital inválida. Use o formato SHA256:<43 caracteres>."
         }
         "servidor.conteudo_alterado_apos_pedido" => "O conteúdo mudou depois do pedido.",
+        "servidor.slug_duplicado" => "Já existe servidor com esse slug.",
+        "servidor.tag_reservada" => {
+            "A marca acesso-livre-agentes só pode ser alterada pela tela, com Nível 3."
+        }
         _ => "Operação recusada.",
     }
 }
@@ -765,17 +770,38 @@ async fn exigir_nivel3(
 }
 
 /// Campos aceitos no `PATCH /api/v1/servidores/{id}` (espelho de `AtualizacaoServidorInput`).
-const TAG_ACESSO_LIVRE_AGENTES: &str = "acesso-livre-agentes";
+pub(crate) const TAG_ACESSO_LIVRE_AGENTES: &str = "acesso-livre-agentes";
+
+pub(crate) fn eh_tag_acesso_livre(tag: &str) -> bool {
+    tag.trim().eq_ignore_ascii_case(TAG_ACESSO_LIVRE_AGENTES)
+}
+
+fn contem_tag_acesso_livre(tags: &[String]) -> bool {
+    tags.iter().any(|t| eh_tag_acesso_livre(t))
+}
 
 fn servidor_acesso_livre(s: &ServidorSsh) -> bool {
-    s.tags.iter().any(|t| t == TAG_ACESSO_LIVRE_AGENTES)
+    contem_tag_acesso_livre(&s.tags)
 }
 
 fn aplicar_tag_acesso_livre(tags: &mut Vec<String>, ligar: bool) {
-    tags.retain(|t| t != TAG_ACESSO_LIVRE_AGENTES);
+    tags.retain(|t| !eh_tag_acesso_livre(t));
     if ligar {
         tags.push(TAG_ACESSO_LIVRE_AGENTES.to_owned());
     }
+}
+
+fn recusar_acesso_livre_em_pedido_agente(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<(), Recusa> {
+    if obj.contains_key("acesso_livre_agentes")
+        || contem_tag_acesso_livre(&srv_obj_lista(obj, "tags"))
+    {
+        return Err(Recusa::proibido(
+            "servidor.tag_reservada: a marca \"acesso-livre-agentes\" não pode ser pedida por agente. Só a pessoa liga ou desliga \"Acesso livre para agentes\" em Conexões › Servidores (Nível 3).",
+        ));
+    }
+    Ok(())
 }
 
 const CAMPOS_PATCH_SERVIDOR: &[&str] = &[
@@ -2091,9 +2117,7 @@ async fn criar(
                 return Err(e);
             }
         }
-        if c.acesso_livre_agentes {
-            aplicar_tag_acesso_livre(&mut c.tags, true);
-        }
+        aplicar_tag_acesso_livre(&mut c.tags, c.acesso_livre_agentes);
         let input = CadastroServidorInput {
             id: novo_id("srv_")?,
             slug,
@@ -2221,6 +2245,10 @@ async fn editar(
             let mut tags = patch.tags.clone().unwrap_or_else(|| s0.tags.clone());
             aplicar_tag_acesso_livre(&mut tags, ligar_livre);
             patch.tags = Some(tags);
+        } else if let Some(ref mut tags) = patch.tags {
+            // `tags` sozinho nunca liga nem desliga a marca de acesso livre:
+            // só `acesso_livre_agentes` (com Nível 3) altera esse estado.
+            aplicar_tag_acesso_livre(tags, servidor_acesso_livre(&s0));
         }
         // `null` explícito limpa o campo (`Some(None)`); ausente deixa como está (`None`).
         for k in nulos {
@@ -4990,6 +5018,49 @@ struct AlvoAgente {
     conta: ContaAgente,
 }
 
+async fn nivel_efetivo_agente(
+    est: &EstadoServidores,
+    s: &ServidorSsh,
+    conta: &ContaAgente,
+    funcionario_id: Option<i64>,
+) -> Result<PerfilAcesso, ErroApi> {
+    let mut perfil = est
+        .repo
+        .nivel_efetivo(
+            &s.id,
+            &conta.pessoa,
+            conta.papel,
+            EscopoAcesso::Completo,
+            funcionario_id,
+        )
+        .await
+        .map_err(erro_recusa)?;
+    if servidor_acesso_livre(s)
+        && perfil == PerfilAcesso::Nenhum
+        && conta.papel == PapelConta::Administrador
+    {
+        // Se o servidor está marcado em acesso livre para agentes, concede `operar` por padrão
+        // salvo quando há restrição explícita para este funcionário em `servidores_ssh_permissoes`.
+        let tem_regra_explicita: bool = if let Some(fid) = funcionario_id {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT 1 FROM servidores_ssh_permissoes WHERE servidor_id = ?1 AND funcionario_id = ?2 LIMIT 1",
+            )
+            .bind(&s.id)
+            .bind(fid)
+            .fetch_optional(est.repo.nucleo())
+            .await
+            .map_err(erro_sql)?
+            .is_some()
+        } else {
+            false
+        };
+        if !tem_regra_explicita {
+            perfil = PerfilAcesso::Operar;
+        }
+    }
+    Ok(perfil)
+}
+
 async fn alvo_agente(
     srv: &Srv,
     est: &EstadoServidores,
@@ -5012,38 +5083,7 @@ async fn alvo_agente(
         )
     };
     let s = buscar_servidor(est, sel).await.map_err(|_| sem())?;
-    let mut perfil = est
-        .repo
-        .nivel_efetivo(
-            &s.id,
-            &conta.pessoa,
-            conta.papel,
-            EscopoAcesso::Completo,
-            ctx.funcionario_id,
-        )
-        .await
-        .map_err(erro_recusa)?;
-    let livre = servidor_acesso_livre(&s);
-    if livre && perfil == PerfilAcesso::Nenhum && conta.papel == PapelConta::Administrador {
-        // Se o servidor está marcado em acesso livre para agentes, concede `operar` por padrão
-        // salvo quando há restrição explícita para este funcionário em `servidores_ssh_permissoes`.
-        let tem_regra_explicita: bool = if let Some(fid) = ctx.funcionario_id {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT 1 FROM servidores_ssh_permissoes WHERE servidor_id = ?1 AND funcionario_id = ?2 LIMIT 1",
-            )
-            .bind(&s.id)
-            .bind(fid)
-            .fetch_optional(est.repo.nucleo())
-            .await
-            .map_err(erro_sql)?
-            .is_some()
-        } else {
-            false
-        };
-        if !tem_regra_explicita {
-            perfil = PerfilAcesso::Operar;
-        }
-    }
+    let perfil = nivel_efetivo_agente(est, &s, &conta, ctx.funcionario_id).await?;
     if perfil == PerfilAcesso::Nenhum {
         return Err(sem());
     }
@@ -5452,17 +5492,7 @@ async fn ferramenta_listar(
     };
     let mut out = Vec::new();
     for s in est.repo.listar_servidores().await.map_err(erro_recusa)? {
-        let n = est
-            .repo
-            .nivel_efetivo(
-                &s.id,
-                &conta.pessoa,
-                conta.papel,
-                EscopoAcesso::Completo,
-                ctx.funcionario_id,
-            )
-            .await
-            .map_err(erro_recusa)?;
+        let n = nivel_efetivo_agente(est, &s, &conta, ctx.funcionario_id).await?;
         if n == PerfilAcesso::Nenhum || !filtro.aceita(&s) {
             continue;
         }
@@ -5470,6 +5500,7 @@ async fn ferramenta_listar(
             json!({"id": s.id, "slug": s.slug, "nome": s.nome, "ambiente": s.ambiente.as_str(),
             "estado_conexao": s.estado_conexao.as_str(), "transporte": s.transporte.as_str(),
             "usuario_remoto": s.usuario_remoto, "usuario_restrito_ro": s.usuario_restrito_ro,
+            "acesso_livre_agentes": servidor_acesso_livre(&s),
             "nivel_efetivo": n.as_str(), "tags": s.tags, "rtt_ms": s.ultimo_rtt_ms,
             "verificado_em": s.ultima_sonda_em}),
         );
@@ -8080,17 +8111,36 @@ pub(crate) async fn listar_servidores_operador(srv: &Srv) -> Result<Value, ErroA
     Ok(json!({"ok": true, "servidores": lista}))
 }
 
-pub(crate) async fn criar_servidor_operador(
-    srv: &Srv,
-    pessoa: &str,
-    dados: &Value,
-    ensaiar: bool,
-    nivel3_auditado: bool,
-) -> Result<Value, ErroApi> {
-    let est = estado(srv)?;
-    let obj = dados
-        .as_object()
-        .ok_or_else(|| erro_codigo(400, "servidor.campo_invalido", "Dados devem ser objeto."))?;
+struct CadastroOperadorLido {
+    input: CadastroServidorInput,
+    impressao_digital_sha256: Option<String>,
+    host_key_algoritmo: Option<String>,
+}
+
+async fn recusar_slug_duplicado(est: &EstadoServidores, slug: &str) -> Result<(), ErroApi> {
+    if est
+        .repo
+        .obter_servidor_por_slug(slug)
+        .await
+        .map_err(erro_recusa)?
+        .is_some()
+    {
+        return Err(erro_codigo(
+            409,
+            "servidor.slug_duplicado",
+            &format!("Já existe servidor com slug \"{slug}\"."),
+        ));
+    }
+    Ok(())
+}
+
+/// Lê e valida o cadastro de servidor antes de abrir o Cofre ou gerar cartão em Por ti › Envios.
+/// Preserva o fluxo em 2 passos (`a33c8ca9`): `impressao_digital_sha256` e `host_key_algoritmo`
+/// são validados quanto ao formato e devolvidos à parte para a confirmação pós-cadastro.
+fn ler_cadastro_operador(
+    obj: &serde_json::Map<String, Value>,
+    permitir_no_ponte: bool,
+) -> Result<CadastroOperadorLido, ErroApi> {
     let nome = srv_obj_str(obj, "nome")
         .ok_or_else(|| erro_codigo(400, "servidor.campo_invalido", "nome é obrigatório."))?;
     let slug = srv_obj_str(obj, "slug").unwrap_or_else(|| slug_de(&nome));
@@ -8153,32 +8203,84 @@ pub(crate) async fn criar_servidor_operador(
             "cloudflared_access exige hostname_access.",
         ));
     }
-    if let Some(ref cf_id) = cf_access_token_cofre_id {
-        if transporte != ModoTransporte::CloudflaredAccess {
-            return Err(erro_codigo(
-                400,
-                "servidor.cf_access_token_so_cloudflared",
-                mensagem_de("servidor.cf_access_token_so_cloudflared"),
-            ));
-        }
-        cf_access_token_existente(srv, cf_id).await?;
-    }
-
-    if est
-        .repo
-        .obter_servidor(&slug)
-        .await
-        .map_err(erro_recusa)?
-        .is_some()
-    {
+    if cf_access_token_cofre_id.is_some() && transporte != ModoTransporte::CloudflaredAccess {
         return Err(erro_codigo(
-            409,
-            "servidor.slug_duplicado",
-            &format!("Já existe servidor com slug \"{slug}\"."),
+            400,
+            "servidor.cf_access_token_so_cloudflared",
+            mensagem_de("servidor.cf_access_token_so_cloudflared"),
         ));
     }
 
-    let cofre_id_resolvido = match origem_chave {
+    let chave_cofre_id = match origem_chave {
+        OrigemChave::CofreExistente => srv_obj_str(obj, "chave_id").ok_or_else(|| {
+            erro_codigo(400, "servidor.campo_invalido", "chave_id é obrigatório.")
+        })?,
+        OrigemChave::GeradaCofre | OrigemChave::ImportadaCofre => novo_id("chv_")?,
+    };
+    let provisoria = cripto::gerar_par_ed25519(&slug).map_err(erro_recusa)?;
+
+    let input = CadastroServidorInput {
+        id: novo_id("srv_")?,
+        slug,
+        nome,
+        descricao,
+        ambiente,
+        transporte,
+        host,
+        porta,
+        usuario_remoto,
+        usuario_restrito_ro,
+        bastion_id,
+        no_ponte_id,
+        hostname_access,
+        cf_access_token_cofre_id,
+        permitir_destino_privado,
+        permitir_loopback,
+        origem_chave,
+        chave_cofre_id,
+        chave_publica_openssh: provisoria.publica_openssh,
+        pasta_padrao,
+        pastas_permitidas,
+        tuneis_destinos_permitidos,
+        tags,
+        visibilidade_pessoas,
+        intervalo_sonda_s,
+        // C13-12.2: o cadastro sempre nasce em `aguardando_host_key` (sem pin inline no repositório);
+        // se a pessoa aprovou também a impressão digital, confirmamos no passo 2 com sonda real.
+        impressao_digital_sha256: None,
+        host_key_algoritmo: None,
+    };
+    validar_cadastro_servidor(&input, permitir_no_ponte).map_err(erro_recusa)?;
+    Ok(CadastroOperadorLido {
+        input,
+        impressao_digital_sha256,
+        host_key_algoritmo,
+    })
+}
+
+pub(crate) async fn criar_servidor_operador(
+    srv: &Srv,
+    pessoa: &str,
+    dados: &Value,
+    ensaiar: bool,
+    nivel3_auditado: bool,
+) -> Result<Value, ErroApi> {
+    let est = estado(srv)?;
+    let obj = dados
+        .as_object()
+        .ok_or_else(|| erro_codigo(400, "servidor.campo_invalido", "Dados devem ser objeto."))?;
+    let CadastroOperadorLido {
+        mut input,
+        impressao_digital_sha256,
+        host_key_algoritmo,
+    } = ler_cadastro_operador(obj, est.cfg.ep13_02_habilitada)?;
+
+    if let Some(ref cf_id) = input.cf_access_token_cofre_id {
+        cf_access_token_existente(srv, cf_id).await?;
+    }
+    recusar_slug_duplicado(&est, &input.slug).await?;
+
+    let cofre_id_resolvido = match input.origem_chave {
         OrigemChave::GeradaCofre | OrigemChave::ImportadaCofre => Some(
             resolver_cofre_destino_padrao(srv, srv_obj_str(obj, "cofre_destino_id").as_deref())
                 .await?,
@@ -8187,13 +8289,10 @@ pub(crate) async fn criar_servidor_operador(
     };
 
     if ensaiar {
-        if origem_chave == OrigemChave::CofreExistente {
-            let cid = srv_obj_str(obj, "chave_id").ok_or_else(|| {
-                erro_codigo(400, "servidor.campo_invalido", "chave_id é obrigatório.")
-            })?;
-            let _ = chave_existente(srv, &cid).await?;
+        if input.origem_chave == OrigemChave::CofreExistente {
+            let _ = chave_existente(srv, &input.chave_cofre_id).await?;
         }
-        if origem_chave == OrigemChave::ImportadaCofre {
+        if input.origem_chave == OrigemChave::ImportadaCofre {
             let mat = srv_obj_str(obj, "chave_privada")
                 .map(Zeroizing::new)
                 .ok_or_else(|| {
@@ -8211,21 +8310,21 @@ pub(crate) async fn criar_servidor_operador(
             "ok": true,
             "ensaio": true,
             "acao": "criar",
-            "slug": slug,
-            "nome": nome,
-            "ambiente": ambiente,
-            "transporte": transporte,
-            "host": host,
-            "porta": porta,
-            "usuario_remoto": usuario_remoto,
-            "hostname_access": hostname_access,
-            "cf_access_token_cofre_id": cf_access_token_cofre_id,
-            "origem_chave": origem_chave,
+            "slug": input.slug,
+            "nome": input.nome,
+            "ambiente": input.ambiente,
+            "transporte": input.transporte,
+            "host": input.host,
+            "porta": input.porta,
+            "usuario_remoto": input.usuario_remoto,
+            "hostname_access": input.hostname_access,
+            "cf_access_token_cofre_id": input.cf_access_token_cofre_id,
+            "origem_chave": input.origem_chave,
             "cofre_destino_id": cofre_id_resolvido,
         }));
     }
 
-    let (chave_id, publica, criada) = match origem_chave {
+    let (chave_id, publica, criada) = match input.origem_chave {
         OrigemChave::GeradaCofre => {
             let cofre = cofre_id_resolvido.as_deref().ok_or_else(|| {
                 erro_codigo(
@@ -8234,14 +8333,13 @@ pub(crate) async fn criar_servidor_operador(
                     "cofre_destino_id é obrigatório.",
                 )
             })?;
-            let par = cripto::gerar_par_ed25519(&slug).map_err(erro_recusa)?;
-            let id = gravar_chave_cofre(srv, pessoa, &slug, cofre, &par.privada_openssh).await?;
+            let par = cripto::gerar_par_ed25519(&input.slug).map_err(erro_recusa)?;
+            let id =
+                gravar_chave_cofre(srv, pessoa, &input.slug, cofre, &par.privada_openssh).await?;
             (id, par.publica_openssh.clone(), true)
         }
         OrigemChave::CofreExistente => {
-            let id = srv_obj_str(obj, "chave_id").ok_or_else(|| {
-                erro_codigo(400, "servidor.campo_invalido", "chave_id é obrigatório.")
-            })?;
+            let id = input.chave_cofre_id.clone();
             let p = chave_existente(srv, &id).await?;
             (id, p, false)
         }
@@ -8270,42 +8368,12 @@ pub(crate) async fn criar_servidor_operador(
             .map_err(erro_recusa)?;
             let pem = cripto::privada_openssh(&k).map_err(erro_recusa)?;
             let p = cripto::publica_de(&k).map_err(erro_recusa)?;
-            let id = gravar_chave_cofre(srv, pessoa, &slug, cofre, &pem).await?;
+            let id = gravar_chave_cofre(srv, pessoa, &input.slug, cofre, &pem).await?;
             (id, p, true)
         }
     };
-
-    let input = CadastroServidorInput {
-        id: novo_id("srv_")?,
-        slug,
-        nome,
-        descricao,
-        ambiente,
-        transporte,
-        host,
-        porta,
-        usuario_remoto,
-        usuario_restrito_ro,
-        bastion_id,
-        no_ponte_id,
-        hostname_access,
-        cf_access_token_cofre_id,
-        permitir_destino_privado,
-        permitir_loopback,
-        origem_chave,
-        chave_cofre_id: chave_id.clone(),
-        chave_publica_openssh: publica.clone(),
-        pasta_padrao,
-        pastas_permitidas,
-        tuneis_destinos_permitidos,
-        tags,
-        visibilidade_pessoas,
-        intervalo_sonda_s,
-        // C13-12.2: o cadastro sempre nasce em `aguardando_chave` (sem pin inline no repositório);
-        // se a pessoa aprovou também a impressão digital, confirmamos no passo 2 abaixo com sonda real.
-        impressao_digital_sha256: None,
-        host_key_algoritmo: None,
-    };
+    input.chave_cofre_id = chave_id.clone();
+    input.chave_publica_openssh = publica.clone();
 
     let s = match est
         .repo
@@ -8397,6 +8465,7 @@ pub(crate) async fn atualizar_servidor_operador(
     id_ou_slug: &str,
     patch_val: &Value,
     ensaiar: bool,
+    preservar_acesso_livre: bool,
 ) -> Result<Value, ErroApi> {
     let est = estado(srv)?;
     let s0 = buscar_servidor(&est, id_ou_slug).await?;
@@ -8405,7 +8474,7 @@ pub(crate) async fn atualizar_servidor_operador(
         .ok_or_else(|| erro_codigo(400, "servidor.campo_invalido", "Patch deve ser objeto."))?;
     let mut limpo = serde_json::Map::new();
     for k in CAMPOS_PATCH_SERVIDOR {
-        if *k == "etag" {
+        if *k == "etag" || (preservar_acesso_livre && *k == "acesso_livre_agentes") {
             continue;
         }
         if let Some(v) = obj_in.get(*k) {
@@ -8466,6 +8535,9 @@ pub(crate) async fn atualizar_servidor_operador(
             "hostname_access" => patch.hostname_access = Some(None),
             _ => patch.cf_access_token_cofre_id = Some(None),
         }
+    }
+    if preservar_acesso_livre && let Some(ref mut tags) = patch.tags {
+        aplicar_tag_acesso_livre(tags, servidor_acesso_livre(&s0));
     }
     if patch.chave_cofre_id.is_some() || patch.chave_publica_openssh.is_some() {
         let cid = patch
@@ -8812,6 +8884,36 @@ async fn extrair_fonte_chave_privada_servidor(
     Ok(None)
 }
 
+fn formatar_valor_previa(v: &Value) -> String {
+    match v {
+        Value::Null => "null".to_owned(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => {
+            let (cortado, trunc) = cortar_chars(s, 120);
+            let limpo = cortado.replace(['\r', '\n'], " ");
+            if trunc {
+                format!("\"{limpo}…\"")
+            } else {
+                format!("\"{limpo}\"")
+            }
+        }
+        Value::Array(arr) => {
+            let itens: Vec<String> = arr.iter().take(20).map(formatar_valor_previa).collect();
+            if arr.len() > 20 {
+                format!("[{}, … (+{})]", itens.join(", "), arr.len() - 20)
+            } else {
+                format!("[{}]", itens.join(", "))
+            }
+        }
+        Value::Object(_) => {
+            let raw = v.to_string();
+            let (cortado, trunc) = cortar_chars(&raw, 120);
+            if trunc { format!("{cortado}…") } else { cortado }
+        }
+    }
+}
+
 async fn preparar_mutacao_admin_chat_servidor(
     srv: &Srv,
     chamador: &crate::admin_chat::ChamadorAdminChat,
@@ -8820,6 +8922,7 @@ async fn preparar_mutacao_admin_chat_servidor(
 ) -> Result<(String, String, Value, Value), Recusa> {
     match acao {
         "criar" => {
+            recusar_acesso_livre_em_pedido_agente(obj)?;
             let nome = srv_obj_str(obj, "nome")
                 .ok_or_else(|| Recusa::entrada_invalida("Campo \"nome\" obrigatório."))?;
             let host = srv_obj_str(obj, "host")
@@ -8879,9 +8982,24 @@ async fn preparar_mutacao_admin_chat_servidor(
                     params[k] = json!(l);
                 }
             }
-            if let Some((pem, rot)) =
-                extrair_fonte_chave_privada_servidor(srv, chamador, obj).await?
-            {
+            // A mesma validação da execução, antes de o pedido virar cartão e sem abrir o
+            // Cofre: campo inválido, `cofre_existente` sem `chave_id` ou slug já usado volta na hora.
+            let est = estado(srv).map_err(recusa_de)?;
+            let campos = carga
+                .as_object()
+                .ok_or_else(|| Recusa::entrada_invalida("Carga de servidor inválida."))?;
+            let lido =
+                ler_cadastro_operador(campos, est.cfg.ep13_02_habilitada).map_err(recusa_de)?;
+            recusar_slug_duplicado(&est, &lido.input.slug)
+                .await
+                .map_err(recusa_de)?;
+            let fonte_chave = extrair_fonte_chave_privada_servidor(srv, chamador, obj).await?;
+            if lido.input.origem_chave == OrigemChave::ImportadaCofre && fonte_chave.is_none() {
+                return Err(Recusa::entrada_invalida(
+                    "servidor.campo_invalido: origem_chave \"importada_cofre\" exige a chave privada (\"chave_privada_cofre\", ou \"chave_privada_env_arquivo\" com \"chave_privada_env_chave\").",
+                ));
+            }
+            if let Some((pem, rot)) = fonte_chave {
                 carga["chave_privada"] = json!(pem.as_str());
                 params["chave_privada_fonte"] = json!(rot);
             }
@@ -8889,28 +9007,30 @@ async fn preparar_mutacao_admin_chat_servidor(
                 carga["passphrase"] = json!(pp);
                 params["passphrase_fonte"] = json!("literal (redigida)");
             }
-            if let Some(fp) = srv_obj_str(obj, "impressao_digital_sha256") {
-                nucleo_servidores::dominio::modelo::validar_host_key_sha256(&fp)?;
-            }
-            if let Some(alg) = srv_obj_str(obj, "host_key_algoritmo") {
-                nucleo_servidores::dominio::modelo::validar_algoritmo_host_key(&alg, false)?;
-            }
             let titulo = format!("Cadastrar servidor SSH: {slug}");
-            let sufixo_hk = srv_obj_str(obj, "impressao_digital_sha256")
+            let sufixo_hk = lido
+                .impressao_digital_sha256
+                .as_deref()
                 .map(|fp| format!(", host_key={fp}"))
                 .unwrap_or_default();
+            let sufixo_tags = if lido.input.tags.is_empty() {
+                ", tags=[]".to_owned()
+            } else {
+                format!(", tags=[{}]", lido.input.tags.join(", "))
+            };
             let previa = format!(
-                "Criar servidor SSH \"{nome}\" ({slug}): {usuario}@{host}:{porta} via {transporte} (ambiente={ambiente}, chave={origem}{sufixo_hk})."
+                "Criar servidor SSH \"{nome}\" ({slug}): {usuario}@{host}:{porta} via {transporte} (ambiente={ambiente}, chave={origem}{sufixo_hk}{sufixo_tags})."
             );
             Ok((titulo, previa, params, carga))
         }
         "atualizar" => {
+            recusar_acesso_livre_em_pedido_agente(obj)?;
             let alvo = srv_obj_str(obj, "servidor")
                 .or_else(|| srv_obj_str(obj, "slug"))
                 .ok_or_else(|| Recusa::entrada_invalida("Informe \"servidor\" (id ou slug)."))?;
             let mut patch = serde_json::Map::new();
             for k in CAMPOS_PATCH_SERVIDOR {
-                if *k == "etag" {
+                if *k == "etag" || *k == "acesso_livre_agentes" {
                     continue;
                 }
                 if let Some(v) = obj.get(*k) {
@@ -8922,12 +9042,19 @@ async fn preparar_mutacao_admin_chat_servidor(
                     "Informe ao menos um campo para atualizar.",
                 ));
             }
+            let mut chaves: Vec<&String> = patch.keys().collect();
+            chaves.sort();
+            let detalhes: Vec<String> = chaves
+                .into_iter()
+                .map(|k| format!("{k}={}", formatar_valor_previa(&patch[k])))
+                .collect();
             let carga = json!({ "servidor": alvo, "patch": Value::Object(patch.clone()) });
             let params = carga.clone();
             let titulo = format!("Atualizar servidor SSH: {alvo}");
             let previa = format!(
-                "Atualizar servidor SSH \"{alvo}\" ({} campo(s)).",
-                patch.len()
+                "Atualizar servidor SSH \"{alvo}\" ({} campo(s)): {}.",
+                patch.len(),
+                detalhes.join(", ")
             );
             Ok((titulo, previa, params, carga))
         }
@@ -9000,16 +9127,23 @@ pub(crate) async fn executar_mutacao_admin_chat(
         .as_object()
         .ok_or_else(|| Recusa::entrada_invalida("Carga de servidor inválida."))?;
     match acao {
-        "criar" => criar_servidor_operador(srv, &chamador.pessoa, carga, false, true)
-            .await
-            .map_err(recusa_de),
+        "criar" => {
+            recusar_acesso_livre_em_pedido_agente(obj)?;
+            criar_servidor_operador(srv, &chamador.pessoa, carga, false, true)
+                .await
+                .map_err(recusa_de)
+        }
         "atualizar" => {
             let alvo = srv_obj_str(obj, "servidor")
                 .ok_or_else(|| Recusa::entrada_invalida("Campo \"servidor\" ausente."))?;
             let patch = obj
                 .get("patch")
                 .ok_or_else(|| Recusa::entrada_invalida("Campo \"patch\" ausente."))?;
-            atualizar_servidor_operador(srv, &chamador.pessoa, &alvo, patch, false)
+            let patch_obj = patch
+                .as_object()
+                .ok_or_else(|| Recusa::entrada_invalida("Campo \"patch\" deve ser objeto."))?;
+            recusar_acesso_livre_em_pedido_agente(patch_obj)?;
+            atualizar_servidor_operador(srv, &chamador.pessoa, &alvo, patch, false, true)
                 .await
                 .map_err(recusa_de)
         }
@@ -9073,7 +9207,7 @@ pub(crate) async fn operar_servidor(
                 .ok_or_else(|| {
                     erro_codigo(400, "servidor.campo_invalido", "Informe --servidor.")
                 })?;
-            atualizar_servidor_operador(srv, pessoa, &alvo, dados, ensaiar).await
+            atualizar_servidor_operador(srv, pessoa, &alvo, dados, ensaiar, false).await
         }
         "remover" => {
             let alvo = srv_obj_str(obj, "servidor")
