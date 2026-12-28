@@ -70,6 +70,15 @@ pub struct PedidoChaveAgente {
     pub onde: Option<String>,
 }
 
+/// Argumentos de `orq.chave.buscar_proton(...)`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PedidoBuscarProtonAgente {
+    pub termo: String,
+    #[serde(default)]
+    pub limite: Option<usize>,
+}
+
 fn agora_segundos() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -358,7 +367,8 @@ impl ServicoConectores {
     }
 
     /// `orq.chave.pedir`: pede à pessoa da conversa que cadastre um item; o pedido aparece na
-    /// tela de chaves e o valor nunca volta ao agente.
+    /// tela de chaves e o valor nunca volta ao agente. Se houver cofre Proton Pass ativo com item
+    /// compatível por metadado (zero segredos), devolve `sugestoes_proton` para a pessoa vincular.
     pub async fn pedir_chave_pelo_agente(
         &self,
         pessoa: &PessoaConector,
@@ -371,6 +381,11 @@ impl ServicoConectores {
         } else {
             conversa.agente.trim().to_owned()
         };
+        let pessoa_alvo = usuario.pessoa.clone();
+        let nome_q = pedido.nome.clone();
+        let servico_q = pedido.servico.clone();
+        let onde_q = pedido.onde.clone();
+        let pra_q = pedido.pra.clone();
         let repo = self.repo_c5();
         let criado = repo
             .criar_pedido_chave(
@@ -388,12 +403,66 @@ impl ServicoConectores {
             )
             .await
             .map_err(|e| Recusa::nova(e.status, e.mensagem))?;
-        Ok(json!({
+        let sugestoes_proton = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            repo.sugerir_itens_proton_para_pedido(
+                &self.cofre,
+                &pessoa_alvo,
+                &nome_q,
+                &servico_q,
+                onde_q.as_deref(),
+                &pra_q,
+                5,
+            ),
+        )
+        .await
+        .unwrap_or_default();
+        let aviso = if sugestoes_proton.is_empty() {
+            "A pessoa vê o pedido na tela de chaves. Quando ela cadastrar, use orq.http ou preencher_cofre com este nome; o valor nunca volta para o agente."
+                .to_owned()
+        } else {
+            "A pessoa vê o pedido na tela de chaves e já foram encontrados itens compatíveis no Proton Pass (veja sugestoes_proton, somente metadados). Cite a referencia_sugerida para ela vincular sem copiar senha."
+                .to_owned()
+        };
+        let mut resp = json!({
             "pedido": criado.id,
             "nome": criado.nome,
             "estado": criado.estado,
             "expira_em": criado.expira_em,
-            "aviso": "A pessoa vê o pedido na tela de chaves. Quando ela cadastrar, use orq.http com este nome; o valor nunca volta para o agente.",
+            "aviso": aviso,
+        });
+        if !sugestoes_proton.is_empty()
+            && let Some(obj) = resp.as_object_mut()
+        {
+            obj.insert("sugestoes_proton".to_owned(), json!(sugestoes_proton));
+        }
+        Ok(resp)
+    }
+
+    /// `orq.chave.buscar_proton({ termo, limite? })`: busca somente METADADOS (títulos, cofres,
+    /// URLs, nomes de campos e referência `pass://` sugerida — ZERO segredos) nos cofres
+    /// Proton Pass ativos visíveis para a pessoa da conversa.
+    pub async fn buscar_proton_para_agente(
+        &self,
+        pessoa: &PessoaConector,
+        conversa: &ConversaConector,
+        pedido: PedidoBuscarProtonAgente,
+    ) -> Result<Value, Recusa> {
+        let usuario = self.usuario_item(pessoa, conversa).await?;
+        let repo = self.repo_c5();
+        let itens = repo
+            .buscar_itens_proton_para_agente(
+                &self.cofre,
+                &usuario.pessoa,
+                &pedido.termo,
+                pedido.limite.unwrap_or(5),
+            )
+            .await
+            .map_err(|e| Recusa::nova(e.status, e.mensagem))?;
+        Ok(json!({
+            "itens": itens,
+            "total": itens.len(),
+            "aviso": "Somente metadados (zero segredos). Para usar um item, peça à pessoa via orq.chave.pedir citando a referencia_sugerida para ela vincular no cofre.",
         }))
     }
 

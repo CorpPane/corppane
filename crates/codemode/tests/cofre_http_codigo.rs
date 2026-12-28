@@ -253,6 +253,10 @@ async fn escrita_e_pedido_de_chave_barrados_depois_de_dado_externo() {
             2,
             r#"orq.chave.pedir({ nome: "NOVA", servico: "exemplo", pra: "teste" })"#,
         ),
+        (
+            3,
+            r#"orq.chave.buscar_proton("natura")"#,
+        ),
     ] {
         let codigo = format!(
             "await orq.drive.ler(\"a.md\");\ntry {{ await {chamada}; return \"passou\"; }} catch (e) {{ return \"barrado: \" + String(e && e.message ? e.message : e); }}"
@@ -292,4 +296,28 @@ async fn pedido_de_chave_sem_contaminacao_vira_pedido() {
     .expect("script roda");
     assert!(saida.contains("\"nome\": \"NOVA_API\""), "{saida}");
     assert!(saida.contains("\"temPedido\": true"), "{saida}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn buscar_proton_sem_contaminacao_responde_metadados_e_rejeita_termo_curto() {
+    let a = amb().await;
+    let saida = rodar(
+        &a,
+        r#"
+            const ok = await orq.chave.buscar_proton("natura");
+            let erroCurto = "";
+            try {
+              await orq.chave.buscar_proton("ab");
+            } catch (e) {
+              erroCurto = String(e && e.message ? e.message : e);
+            }
+            return { total: ok.total, temAviso: typeof ok.aviso === "string", erroCurto };
+        "#,
+        4_100,
+    )
+    .await
+    .expect("script roda");
+    assert!(saida.contains("\"total\": 0"), "{saida}");
+    assert!(saida.contains("\"temAviso\": true"), "{saida}");
+    assert!(saida.contains("3 e 160 caracteres"), "{saida}");
 }

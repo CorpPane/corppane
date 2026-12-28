@@ -3395,7 +3395,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-duvida-chaves.js",
-        "12e6f0d915e3ab2c2e85de453c51812a728c691491a23248fd95b6032a2f3e1e",
+        "483f716e33463bd34274d1c7b864122c13c8e599afe4c4709d2fdff35e69bc18",
     ),
     (
         "ativos/js/lazy/n3a-duvida-conversa.js",
@@ -3527,7 +3527,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-conexoes.js",
-        "2ade5d19b1860718ff092b9129e243f059f2de4194cb13744d46d4876f3e1190",
+        "908d47008032fe791ce31015d2039dc48ebfb97fcec7393e1c37dae26cbb8e8f",
     ),
     (
         "ativos/js/lazy/n4t-config-a.js",

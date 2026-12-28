@@ -21,6 +21,60 @@ const RE_ACAO_GUARDAR_COFRE = /\b(?:col[ae]r?\b|cadastr|guard|cofre|pedido|conex
 const RE_URL_BRUTA = /\bhttps:\/\/[^\s),;'"<>`\]}]+/gi;
 const RE_DESTINO_URL = /(?:destino(?:\s+a\s+liberar)?|alvos?(?:\s+permitidos?)?)\s*:?\s*(https:\/\/[^\s),;'"<>`\]}]+)/gi;
 const RE_HOST_PAINEL = /^(?:dashboard|console|app|portal|account|accounts|myaccount|settings)\./i;
+const RE_MODO_SENHA = /\b(?:tipo\s*:\s*senha|tipo\s+senha|senha\s+de\s+site|preencher_cofre|login\.[a-z0-9.-]+)\b/i;
+const RE_MODO_PROCESSO = /\b(?:modo(?:\s+de\s+uso)?\s*:?\s*[«"']?processo|processo\s*\/\s*cli|orq-chave)\b/i;
+const MAX_OPCOES_PROTON = 100;
+
+const MODOS_CHAVE_INLINE = Object.freeze({
+  intermediado: { tipo: 'api', uso: 'intermediado', rotulo: 'Intermediado — só no servidor (padrão seguro)' },
+  processo: { tipo: 'env', uso: 'processo', rotulo: 'Processo / CLI (orq-chave e login do GitHub)' },
+  senha: { tipo: 'senha', uso: 'intermediado', rotulo: 'Senha de site (só navegador)' },
+});
+
+/** Detecta o modo de uso mais provável a partir do texto do pedido/dúvida e do nome da chave. */
+export function detectarModoUsoSugerido(texto = '', nome = '') {
+  const n = txt(nome).trim().toUpperCase();
+  const s = txt(texto);
+  if (/(?:^|_)SENHA(?:_|$)/.test(n) || RE_MODO_SENHA.test(s)) return 'senha';
+  if (RE_MODO_PROCESSO.test(s)) return 'processo';
+  return 'intermediado';
+}
+
+/** Filtra metadados de itens Proton Pass por todas as palavras da consulta (case-insensitive). */
+export function filtrarItensProton(itens = [], consulta = '') {
+  const todos = Array.isArray(itens) ? itens : [];
+  const partes = txt(consulta).trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!partes.length) return todos;
+  return todos.filter((it) => {
+    const alvo = [
+      txt(it && it.cofre),
+      txt(it && it.titulo),
+      ...(Array.isArray(it && it.urls) ? it.urls.map((u) => txt(u)) : []),
+    ].join(' ').toLowerCase();
+    return partes.every((p) => alvo.includes(p));
+  });
+}
+
+function sugerirTermosFiltroProton(nome = '', servico = '', alvos = []) {
+  const candidatos = [];
+  const add = (v) => {
+    const limpo = txt(v).trim().toLowerCase();
+    if (limpo.length >= 3 && !candidatos.includes(limpo)) candidatos.push(limpo);
+  };
+  for (const a of Array.isArray(alvos) ? alvos : []) {
+    const u = normalizarUrlHttps(a);
+    if (u && u.hostname) {
+      add(u.hostname);
+      const partesHost = u.hostname.split('.').filter((x) => !['www', 'login', 'accounts', 'account', 'app', 'api', 'com', 'net', 'org', 'br', 'io', 'dev'].includes(x));
+      if (partesHost[0]) add(partesHost[0]);
+    }
+  }
+  const stop = new Set(['senha', 'key', 'token', 'secret', 'api', 'pass', 'auth', 'cred', 'chave', 'consultoria', 'teste', 'test', 'prod', 'producao', 'leitura']);
+  for (const raw of `${txt(servico)} ${txt(nome)}`.toLowerCase().split(/[^a-z0-9.]+/)) {
+    if (raw.length >= 3 && !stop.has(raw)) add(raw);
+  }
+  return candidatos;
+}
 
 const CACHE_TTL_MS = 20_000;
 const estadoLocalChave = new Map();
@@ -238,13 +292,14 @@ function parsearAlvosEntrada(bruto) {
   return saida;
 }
 
-async function aplicarAlvosNaChave({ chaveId, escopo, alvos, chamarImpl, obterDesafio }) {
-  if (!chaveId || !alvos.length) return { ok: true, pulado: true };
+async function aplicarModeloNaChave({ chaveId, escopo, modoUso = 'intermediado', alvos = [], chamarImpl, obterDesafio }) {
+  const spec = MODOS_CHAVE_INLINE[modoUso] || MODOS_CHAVE_INLINE.intermediado;
+  if (!chaveId || (modoUso === 'intermediado' && !alvos.length)) return { ok: true, pulado: true };
   const alvosOrdenados = [...alvos].sort();
   const alvo = {
     chave_id: chaveId,
-    tipo: 'api',
-    uso: 'intermediado',
+    tipo: spec.tipo,
+    uso: spec.uso,
     alvos: alvosOrdenados,
     area_id: null,
   };
@@ -253,27 +308,28 @@ async function aplicarAlvosNaChave({ chaveId, escopo, alvos, chamarImpl, obterDe
     acao_codigo: 'conexoes.chaves.modelo',
     alvo,
   });
-  if (!desafio) return { ok: false, motivo: 'Confirmação cancelada ao configurar alvos.' };
+  if (!desafio) return { ok: false, motivo: 'Confirmação cancelada ao configurar modo de uso e alvos.' };
   await chamarImpl(`/api/v1/conexoes/chaves/${enc(chaveId)}/modelo`, {
     metodo: 'PUT',
-    corpo: { tipo: 'api', uso: 'intermediado', alvos: alvosOrdenados, area_id: null, desafio_id: desafio },
+    corpo: { tipo: spec.tipo, uso: spec.uso, alvos: alvosOrdenados, area_id: null, desafio_id: desafio },
     chave: novaChave(),
   });
   return { ok: true };
 }
 
 /**
- * Executa o fluxo completo de guardar um `chaves_pedidos` (+ alvos permitidos, se informados).
+ * Executa o fluxo completo de guardar um `chaves_pedidos` (+ modo de uso e alvos permitidos, se informados).
  */
 export async function guardarPedidoChaveNaDuvida(pedido, {
   valor,
   cofre,
+  modoUso = 'intermediado',
   alvos = [],
   chamarImpl = chamar,
   obterDesafioImpl = null,
 } = {}) {
   const v = String(valor || '');
-  if (!v.trim()) return { ok: false, erro: 'Informe o valor da credencial.' };
+  if (!v.trim()) return { ok: false, erro: 'Informe o valor da credencial ou uma referência pass://…' };
   if (!cofre || !cofre.id) return { ok: false, erro: 'Escolha um cofre de destino.' };
   const obterDesafio = obterDesafioImpl || (await import('./n4t-desafio.js')).obterDesafio;
   const tipoDesafio = pedido.app_slug ? 'admin_nivel3' : 'titular_reauth';
@@ -290,31 +346,33 @@ export async function guardarPedidoChaveNaDuvida(pedido, {
   const chaveMeta = resp && resp.dados && resp.dados.chave ? resp.dados.chave : null;
   const alvosLimpos = parsearAlvosEntrada(Array.isArray(alvos) ? alvos.join(', ') : alvos);
   let avisoAlvos = '';
-  if (alvosLimpos.length && chaveMeta && chaveMeta.id) {
+  if ((modoUso !== 'intermediado' || alvosLimpos.length) && chaveMeta && chaveMeta.id) {
     try {
-      const rMod = await aplicarAlvosNaChave({
+      const rMod = await aplicarModeloNaChave({
         chaveId: chaveMeta.id,
         escopo: txt(chaveMeta.escopo, cofre.escopo || 'pessoal'),
+        modoUso,
         alvos: alvosLimpos,
         chamarImpl,
         obterDesafio,
       });
-      if (!rMod.ok) avisoAlvos = rMod.motivo || 'Chave salva, mas os alvos não foram aplicados.';
+      if (!rMod.ok) avisoAlvos = rMod.motivo || 'Chave salva, mas o modo de uso/alvos não foram aplicados.';
     } catch (e) {
-      avisoAlvos = `Chave salva, mas falhou ao aplicar alvos: ${mensagemAmigavel(e)}`;
+      avisoAlvos = `Chave salva, mas falhou ao aplicar modo de uso/alvos: ${mensagemAmigavel(e)}`;
     }
   }
   cachePedidos.em = 0;
-  return { ok: true, chave: chaveMeta, alvos: alvosLimpos, avisoAlvos };
+  return { ok: true, chave: chaveMeta, modoUso, alvos: alvosLimpos, avisoAlvos };
 }
 
 /**
- * Cria diretamente uma chave no cofre (quando não há `chaves_pedidos` pendente) + aplica alvos.
+ * Cria diretamente uma chave no cofre (quando não há `chaves_pedidos` pendente) + aplica modo de uso e alvos.
  */
 export async function criarChaveNaDuvida({
   nome,
   valor,
   cofre,
+  modoUso = 'intermediado',
   alvos = [],
   servico = '',
   finalidade = '',
@@ -326,7 +384,7 @@ export async function criarChaveNaDuvida({
     return { ok: false, erro: 'Nome inválido: use só A-Z, 0-9 e _ (2 a 64 caracteres).' };
   }
   const v = String(valor || '');
-  if (!v.trim()) return { ok: false, erro: 'Informe o valor da credencial.' };
+  if (!v.trim()) return { ok: false, erro: 'Informe o valor da credencial ou uma referência pass://…' };
   if (!cofre || !cofre.id) return { ok: false, erro: 'Escolha um cofre de destino.' };
   const escopo = txt(cofre.escopo, 'pessoal');
   const dono_ou_app_id = escopo === 'pessoal'
@@ -357,21 +415,22 @@ export async function criarChaveNaDuvida({
   const chaveMeta = resp && resp.dados && resp.dados.chave ? resp.dados.chave : null;
   const alvosLimpos = parsearAlvosEntrada(Array.isArray(alvos) ? alvos.join(', ') : alvos);
   let avisoAlvos = '';
-  if (alvosLimpos.length && chaveMeta && chaveMeta.id) {
+  if ((modoUso !== 'intermediado' || alvosLimpos.length) && chaveMeta && chaveMeta.id) {
     try {
-      const rMod = await aplicarAlvosNaChave({
+      const rMod = await aplicarModeloNaChave({
         chaveId: chaveMeta.id,
         escopo,
+        modoUso,
         alvos: alvosLimpos,
         chamarImpl,
         obterDesafio,
       });
-      if (!rMod.ok) avisoAlvos = rMod.motivo || 'Chave salva, mas os alvos não foram aplicados.';
+      if (!rMod.ok) avisoAlvos = rMod.motivo || 'Chave salva, mas o modo de uso/alvos não foram aplicados.';
     } catch (e) {
-      avisoAlvos = `Chave salva, mas falhou ao aplicar alvos: ${mensagemAmigavel(e)}`;
+      avisoAlvos = `Chave salva, mas falhou ao aplicar modo de uso/alvos: ${mensagemAmigavel(e)}`;
     }
   }
-  return { ok: true, nome: nomeOk, chave: chaveMeta, alvos: alvosLimpos, avisoAlvos };
+  return { ok: true, nome: nomeOk, chave: chaveMeta, modoUso, alvos: alvosLimpos, avisoAlvos };
 }
 
 function construirCartaoInline({
@@ -463,6 +522,156 @@ function construirCartaoInline({
     btVer.setAttribute('aria-label', vis ? 'Mostrar valor enquanto digita' : 'Ocultar valor');
   });
 
+  const ehProtonAtual = () => Boolean(cofreAtual() && cofreAtual().provedor === 'proton_pass');
+
+  const alvosPadrao = pedido
+    ? extrairAlvosSugeridos(
+      `${txt(pedido.pra)}\n${txt(pedido.onde)}\n${textoDuvida}`,
+      linkSeguro ? [linkSeguro.href] : [],
+    )
+    : (sugestao && Array.isArray(sugestao.alvos) ? sugestao.alvos : []);
+
+  let modoUsoSel = detectarModoUsoSugerido(
+    `${txt(pedido && pedido.servico)}\n${txt(pedido && pedido.onde)}\n${txt(pedido && pedido.pra)}\n${textoDuvida}`,
+    nomeInicial,
+  );
+
+  const selModo = h('select.campo.n3a-duv-perm-sel', {
+    'aria-label': 'Modo de uso',
+    'data-campo': 'duvida-chave-modo',
+    on: {
+      change: (e) => { modoUsoSel = e.target.value; },
+    },
+  }, Object.entries(MODOS_CHAVE_INLINE).map(([k, spec]) => (
+    h('option', { value: k, selected: k === modoUsoSel }, spec.rotulo)
+  )));
+  selModo.value = modoUsoSel;
+
+  const caixaProtonLista = h('div.apoio', { hidden: true, 'data-lista-proton': '1' });
+  const btBuscarProton = botao('Buscar no Proton Pass', {
+    classe: 'fantasma pequeno',
+    'data-acao': 'duvida-chave-proton-buscar',
+  }, async () => {
+    const c = cofreAtual();
+    if (!c || c.provedor !== 'proton_pass') return;
+    caixaProtonLista.hidden = false;
+    limpar(caixaProtonLista, 'Carregando metadados do Proton Pass…');
+    try {
+      const { dados } = await (ctx.chamarImpl || chamar)(`/api/v1/conexoes/cofres/${enc(c.id)}/itens`);
+      const todos = Array.isArray(dados && dados.itens) ? dados.itens : [];
+      if (!todos.length) {
+        limpar(caixaProtonLista, 'Nenhum item encontrado nos cofres visíveis deste token.');
+        return;
+      }
+      const termosSug = sugerirTermosFiltroProton(nomeInicial, pedido && pedido.servico, alvosPadrao);
+      let filtroInicial = '';
+      for (const t of termosSug) {
+        if (filtrarItensProton(todos, t).length > 0) {
+          filtroInicial = t;
+          break;
+        }
+      }
+      let filtrados = filtrarItensProton(todos, filtroInicial);
+      let idxItem = 0;
+      let campoSel = 'password';
+
+      const selCampo = h('select.campo.n3a-duv-perm-sel', {
+        'aria-label': 'Campo do item no Proton Pass',
+        'data-campo': 'duvida-chave-proton-campo',
+        on: { change: (e) => { campoSel = e.target.value; } },
+      });
+      const selItem = h('select.campo.n3a-duv-perm-sel', {
+        'aria-label': 'Item no Proton Pass',
+        'data-campo': 'duvida-chave-proton-item',
+        on: {
+          change: (e) => {
+            idxItem = Number(e.target.value) || 0;
+            atualizarCamposItem();
+          },
+        },
+      });
+      const resumoCont = h('span.apoio', { 'data-proton-contagem': '1' });
+
+      const atualizarCamposItem = () => {
+        const it = filtrados[idxItem] || null;
+        const campos = it && Array.isArray(it.campos) && it.campos.length ? it.campos : ['password'];
+        campoSel = campos.includes('password') ? 'password' : campos[0];
+        limpar(selCampo, ...campos.map((cp) => h('option', { value: cp, selected: cp === campoSel }, cp)));
+        selCampo.value = campoSel;
+      };
+
+      const redesenharOpcoes = (q) => {
+        filtrados = filtrarItensProton(todos, q);
+        idxItem = 0;
+        const visiveis = filtrados.slice(0, MAX_OPCOES_PROTON);
+        if (!visiveis.length) {
+          limpar(selItem, h('option', { value: '' }, 'Nenhum item encontrado para esse filtro'));
+          selItem.value = '';
+          btUsar.disabled = true;
+          resumoCont.textContent = `0 de ${todos.length} itens`;
+        } else {
+          limpar(selItem, ...visiveis.map((it, i) => (
+            h('option', { value: String(i), selected: i === 0 }, `${txt(it.cofre)} / ${txt(it.titulo)} (${txt(it.tipo, 'item')})`)
+          )));
+          selItem.value = '0';
+          btUsar.disabled = false;
+          resumoCont.textContent = filtrados.length > MAX_OPCOES_PROTON
+            ? `Mostrando ${MAX_OPCOES_PROTON} de ${filtrados.length} (${todos.length} no cofre) — refine o filtro`
+            : `${filtrados.length} de ${todos.length} itens`;
+        }
+        atualizarCamposItem();
+      };
+
+      const inpFiltro = h('input.campo', {
+        type: 'search',
+        value: filtroInicial,
+        placeholder: 'Filtrar por site, título ou cofre…',
+        'aria-label': 'Filtrar itens no Proton Pass',
+        'data-campo': 'duvida-chave-proton-filtro',
+        autocomplete: 'off',
+        on: { input: (e) => redesenharOpcoes(e.target.value) },
+      });
+
+      const btUsar = botao('Usar referência', {
+        classe: 'pequeno',
+        'data-acao': 'duvida-chave-proton-usar',
+      }, () => {
+        const it = filtrados[idxItem];
+        if (!it) return;
+        const cofreRef = txt(it.cofre) || txt(it.share_id);
+        const itemRef = txt(it.titulo) || txt(it.item_id);
+        campoValor.value = `pass://${cofreRef}/${itemRef}/${campoSel}`;
+        campoValor.type = 'text';
+        campoValor.setAttribute('type', 'text');
+        btVer.setAttribute('aria-pressed', 'true');
+        if (txt(it.tipo) === 'login' && (campoSel === 'password' || campoSel === 'totp')) {
+          modoUsoSel = 'senha';
+          selModo.value = 'senha';
+        }
+        if (!campoAlvos.value.trim() && Array.isArray(it.urls) && it.urls.length) {
+          const origs = parsearAlvosEntrada(it.urls.join(', ')).filter((u) => u.startsWith('https://'));
+          if (origs.length) campoAlvos.value = origs.join(', ');
+        }
+        avisar(`Referência preenchida (${txt(it.titulo)} · ${campoSel}). Clique em Guardar no cofre.`);
+      });
+
+      redesenharOpcoes(filtroInicial);
+      limpar(
+        caixaProtonLista,
+        h('div.n3a-duv-chave-grade',
+          inpFiltro,
+          resumoCont,
+          h('div.acoes', selItem, selCampo, btUsar)),
+      );
+    } catch (e) {
+      limpar(caixaProtonLista, mensagemAmigavel(e));
+    }
+  });
+
+  const blocoProton = h('div.n3a-duv-proton-busca', { hidden: !ehProtonAtual() },
+    h('div.acoes', btBuscarProton),
+    caixaProtonLista);
+
   const selCofre = h('select.campo.n3a-duv-perm-sel', {
     'aria-label': 'Cofre de destino',
     'data-campo': 'duvida-chave-cofre',
@@ -470,6 +679,9 @@ function construirCartaoInline({
       change: (e) => {
         cofreSelId = e.target.value;
         campoValor.placeholder = placeholderValor(cofreAtual());
+        const ehP = ehProtonAtual();
+        blocoProton.hidden = !ehP;
+        if (!ehP) caixaProtonLista.hidden = true;
       },
     },
   }, cofres.length
@@ -480,15 +692,11 @@ function construirCartaoInline({
     })
     : [h('option', { value: '' }, 'Nenhum cofre disponível')]);
 
-  const alvosPadrao = pedido
-    ? extrairAlvosSugeridos(`${txt(pedido.pra)}\n${textoDuvida}`, pedido.onde ? [pedido.onde] : [])
-    : (sugestao && Array.isArray(sugestao.alvos) ? sugestao.alvos : []);
-
   const campoAlvos = h('input.campo.mono', {
     type: 'text',
     value: alvosPadrao.join(', '),
     maxlength: '600',
-    placeholder: 'Ex.: origem de destino permitida (opcional)',
+    placeholder: 'Ex.: origem https://… permitida (opcional)',
     'aria-label': 'Alvos permitidos (opcional)',
     'data-campo': 'duvida-chave-alvos',
     autocomplete: 'off',
@@ -510,6 +718,7 @@ function construirCartaoInline({
         ? await guardarPedidoChaveNaDuvida(pedido, {
           valor,
           cofre: cofreAtual(),
+          modoUso: modoUsoSel,
           alvos: campoAlvos.value,
           chamarImpl: ctx.chamarImpl || chamar,
           obterDesafioImpl: ctx.obterDesafioImpl || null,
@@ -518,6 +727,7 @@ function construirCartaoInline({
           nome: campoNome ? campoNome.value : nomeInicial,
           valor,
           cofre: cofreAtual(),
+          modoUso: modoUsoSel,
           alvos: campoAlvos.value,
           chamarImpl: ctx.chamarImpl || chamar,
           obterDesafioImpl: ctx.obterDesafioImpl || null,
@@ -595,8 +805,10 @@ function construirCartaoInline({
       h('label.n3a-campo',
         h('span', 'Valor secreto (vai cifrado direto pro cofre, sem ir pro chat)'),
         h('div.n3a-seg-valor-linha', campoValor, btVer)),
+      blocoProton,
       h('div.n3a-duv-chave-linha2',
         h('label.n3a-campo', h('span', 'Cofre'), selCofre),
+        h('label.n3a-campo', h('span', 'Modo de uso'), selModo),
         h('label.n3a-campo', h('span', 'Alvos permitidos (opcional)'), campoAlvos))),
     h('div.acoes.n3a-duv-perm-acoes', btGuardar, btDisp),
     erroEl);

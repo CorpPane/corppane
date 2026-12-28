@@ -707,3 +707,170 @@ async fn segredo_curto_5_bytes_em_orq_http_e_redigido_em_dados_e_corpo() {
         "{corpo_esc}"
     );
 }
+
+#[tokio::test]
+async fn buscar_proton_e_pedir_chave_retornam_sugestoes_somente_metadados() {
+    #[derive(Debug)]
+    struct FakeProtonNatura;
+    impl nucleo_arquivos_eventos::c5::cofre_externo::ResolvedorCofreExterno for FakeProtonNatura {
+        fn testar_proton<'a>(
+            &'a self,
+            _pat: &'a str,
+            _visiveis: &'a [String],
+        ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<
+            'a,
+            nucleo_arquivos_eventos::c5::cofre_externo::ResultadoTesteProton,
+        > {
+            Box::pin(async {
+                Ok(
+                    nucleo_arquivos_eventos::c5::cofre_externo::ResultadoTesteProton {
+                        ok: true,
+                        cli_encontrado: true,
+                        cli_versao: Some("1.0".to_owned()),
+                        cofres: vec![
+                            nucleo_arquivos_eventos::c5::cofre_externo::CofreProtonResumo {
+                                share_id: "shr_p".to_owned(),
+                                nome: "Personal".to_owned(),
+                            },
+                        ],
+                        detalhe: "ok".to_owned(),
+                    },
+                )
+            })
+        }
+
+        fn listar_itens_proton<'a>(
+            &'a self,
+            _pat: &'a str,
+            _visiveis: &'a [String],
+        ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<
+            'a,
+            Vec<nucleo_arquivos_eventos::c5::cofre_externo::ItemProtonResumo>,
+        > {
+            Box::pin(async {
+                Ok(vec![
+                    nucleo_arquivos_eventos::c5::cofre_externo::ItemProtonResumo {
+                        item_id: "it_natura".to_owned(),
+                        share_id: "shr_p".to_owned(),
+                        cofre: "Personal".to_owned(),
+                        titulo: "login.natura.net".to_owned(),
+                        tipo: "login".to_owned(),
+                        urls: vec![],
+                        campos: vec![
+                            "password".to_owned(),
+                            "username".to_owned(),
+                            "totp".to_owned(),
+                        ],
+                    },
+                    nucleo_arquivos_eventos::c5::cofre_externo::ItemProtonResumo {
+                        item_id: "it_outro".to_owned(),
+                        share_id: "shr_p".to_owned(),
+                        cofre: "Personal".to_owned(),
+                        titulo: "github.com".to_owned(),
+                        tipo: "login".to_owned(),
+                        urls: vec!["https://github.com".to_owned()],
+                        campos: vec!["password".to_owned()],
+                    },
+                ])
+            })
+        }
+
+        fn resolver_referencia_proton<'a>(
+            &'a self,
+            _pat: &'a str,
+            _visiveis: &'a [String],
+            _referencia: &'a nucleo_arquivos_eventos::c5::cofre_externo::ReferenciaProtonPass,
+        ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<'a, zeroize::Zeroizing<String>>
+        {
+            Box::pin(async { Ok(zeroize::Zeroizing::new("NAO_EXPOR".to_owned())) })
+        }
+
+        fn criar_item_proton<'a>(
+            &'a self,
+            _pat: &'a str,
+            _visiveis: &'a [String],
+            _titulo: &'a str,
+            _campo: &'a str,
+            _valor: &'a str,
+            _nota: &'a str,
+        ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<
+            'a,
+            nucleo_arquivos_eventos::c5::cofre_externo::ReferenciaProtonPass,
+        > {
+            Box::pin(async {
+                nucleo_arquivos_eventos::c5::cofre_externo::ReferenciaProtonPass::parsear(
+                    "pass://Personal/fake/secret",
+                )
+            })
+        }
+    }
+
+    let a = amb(true, &[]).await;
+    let fake: Arc<dyn nucleo_arquivos_eventos::c5::cofre_externo::ResolvedorCofreExterno> =
+        Arc::new(FakeProtonNatura);
+    let repo =
+        RepositorioC5::novo(a.n.clone(), a.ev.clone()).com_resolvedor_externo(Arc::clone(&fake));
+    let cofre = Cofre::novo(MESTRA);
+    repo.criar_cofre(
+        &ContextoAutorizacaoC5::admin_valido(true),
+        PESSOA_ANA,
+        true,
+        &cofre,
+        &nucleo_arquivos_eventos::c5::repositorio::PedidoCriarCofre {
+            nome: "Proton Pass".to_owned(),
+            provedor: nucleo_arquivos_eventos::c5::repositorio::ProvedorCofre::ProtonPass,
+            escopo: nucleo_arquivos_eventos::c5::repositorio::EscopoCofreC5::Time,
+            prioridade: 50,
+            credencial: Some(
+                "pst_cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc::teste"
+                    .to_owned(),
+            ),
+            cofres_visiveis: vec![],
+            lista_acesso: vec![],
+        },
+        Some(true),
+        10,
+    )
+    .await
+    .unwrap();
+
+    let svc = a.svc.com_resolvedor_externo(fake);
+
+    let busca = svc
+        .buscar_proton_para_agente(
+            &a.ana,
+            &a.conv,
+            nucleo_conectores::conectores::PedidoBuscarProtonAgente {
+                termo: "natura".to_owned(),
+                limite: Some(5),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(busca["total"], 1);
+    assert_eq!(
+        busca["itens"][0]["referencia_sugerida"],
+        "pass://Personal/login.natura.net/password"
+    );
+    assert!(!busca.to_string().contains("NAO_EXPOR"));
+
+    let pedido = svc
+        .pedir_chave_pelo_agente(
+            &a.ana,
+            &a.conv,
+            PedidoChaveAgente {
+                nome: "NATURA_CONSULTORIA_SENHA".into(),
+                servico: "Natura · Consultoria de Beleza (login.natura.net)".into(),
+                pra: "Entrar no painel da consultora sem a senha passar pelo agente.".into(),
+                onde: Some("Tipo Senha, com alvo https://login.natura.net.".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pedido["nome"], "NATURA_CONSULTORIA_SENHA");
+    assert_eq!(
+        pedido["sugestoes_proton"][0]["referencia_sugerida"],
+        "pass://Personal/login.natura.net/password"
+    );
+    assert!(!pedido.to_string().contains("NAO_EXPOR"));
+}

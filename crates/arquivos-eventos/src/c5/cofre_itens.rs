@@ -22,6 +22,207 @@ use super::*;
 /// Teto de alvos por item (o CHECK da 084 também barra acima disso).
 pub const MAX_ALVOS_ITEM_COFRE: usize = 16;
 
+/// Metadado seguro de um item já existente no Proton Pass para sugestão ao agente (ZERO segredos).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SugestaoProtonAgente {
+    pub cofre_id: String,
+    pub cofre_nome: String,
+    pub cofre_vault: String,
+    pub titulo: String,
+    pub tipo: String,
+    pub urls: Vec<String>,
+    pub campos: Vec<String>,
+    pub referencia_sugerida: String,
+}
+
+const STOPWORDS_PROTON: &[&str] = &[
+    "https", "http", "www", "com", "net", "org", "gov", "edu", "br", "app", "dev", "io", "key",
+    "token", "secret", "senha", "pass", "password", "api", "auth", "cred", "chave", "tipo",
+    "alvo", "alvos", "url", "site", "login", "conta", "usuario", "user", "para", "com", "das",
+    "dos", "que", "uma", "por", "sem",
+];
+
+fn extrair_tokens_busca_proton(texto_low: &str) -> Vec<String> {
+    let mut todos: Vec<String> = Vec::new();
+    for parte in texto_low.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if parte.len() >= 3 && !todos.iter().any(|t| t == parte) {
+            todos.push(parte.to_owned());
+        }
+    }
+    let filtrados: Vec<String> = todos
+        .iter()
+        .filter(|t| !STOPWORDS_PROTON.contains(&t.as_str()))
+        .cloned()
+        .collect();
+    if !filtrados.is_empty() {
+        filtrados
+    } else {
+        todos
+    }
+}
+
+fn extrair_hosts_texto_proton(textos: &[&str]) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for t in textos {
+        for raw in t.split_whitespace() {
+            let limpo = raw.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';' | '.' | '!' | '?'
+                )
+            });
+            let sem_esquema = if let Some(r) = limpo
+                .strip_prefix("https://")
+                .or_else(|| limpo.strip_prefix("http://"))
+            {
+                r
+            } else if limpo.contains('.')
+                && !limpo.contains('@')
+                && limpo
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'/' | b':'))
+            {
+                limpo
+            } else {
+                continue;
+            };
+            let autoridade = sem_esquema
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or("");
+            let host = autoridade
+                .rsplit_once('@')
+                .map(|(_, h)| h)
+                .unwrap_or(autoridade)
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .trim_matches('.')
+                .to_ascii_lowercase();
+            if host.contains('.')
+                && host.len() >= 4
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+                && !hosts.contains(&host)
+            {
+                hosts.push(host);
+            }
+        }
+    }
+    hosts
+}
+
+fn campo_preferido_proton(tipo: &str, campos: &[String]) -> String {
+    if tipo.eq_ignore_ascii_case("login")
+        && campos.iter().any(|c| c.eq_ignore_ascii_case("password"))
+    {
+        return "password".to_owned();
+    }
+    campos
+        .iter()
+        .find(|c| !c.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "password".to_owned())
+}
+
+fn montar_sugestao_proton(
+    cofre_id: &str,
+    cofre_nome: &str,
+    it: ItemProtonResumo,
+) -> SugestaoProtonAgente {
+    let cofre_ref = if !it.cofre.trim().is_empty() {
+        it.cofre.trim().to_owned()
+    } else {
+        it.share_id.trim().to_owned()
+    };
+    let item_ref = if !it.titulo.trim().is_empty() {
+        it.titulo.trim().to_owned()
+    } else {
+        it.item_id.trim().to_owned()
+    };
+    let campo = campo_preferido_proton(&it.tipo, &it.campos);
+    let referencia_sugerida = format!("pass://{cofre_ref}/{item_ref}/{campo}");
+    SugestaoProtonAgente {
+        cofre_id: cofre_id.to_owned(),
+        cofre_nome: cofre_nome.to_owned(),
+        cofre_vault: it.cofre,
+        titulo: it.titulo,
+        tipo: it.tipo,
+        urls: it.urls,
+        campos: it.campos,
+        referencia_sugerida,
+    }
+}
+
+fn pontuar_item_proton(
+    it: &ItemProtonResumo,
+    frase: &str,
+    tokens: &[String],
+    exigir_todos_curtos: bool,
+) -> i32 {
+    let tit = it.titulo.to_ascii_lowercase();
+    let cof = it.cofre.to_ascii_lowercase();
+    let urls_low: Vec<String> = it.urls.iter().map(|u| u.to_ascii_lowercase()).collect();
+    let mut score: i32 = 0;
+
+    if !frase.is_empty() {
+        if tit == frase {
+            score += 120;
+        } else if tit.contains(frase) {
+            score += 80;
+        }
+        if urls_low.iter().any(|u| u.contains(frase)) {
+            score += 65;
+        }
+        if cof.contains(frase) {
+            score += 20;
+        }
+    }
+
+    if !tokens.is_empty() {
+        let mut casados = 0usize;
+        for tok in tokens {
+            let em_tit = tit.contains(tok.as_str());
+            let em_url = urls_low.iter().any(|u| u.contains(tok.as_str()));
+            let em_cof = cof.contains(tok.as_str());
+            if em_tit {
+                casados += 1;
+                score += 30;
+            } else if em_url {
+                casados += 1;
+                score += 25;
+            } else if em_cof {
+                casados += 1;
+                score += 10;
+            }
+        }
+        if exigir_todos_curtos && score < 60 && tokens.len() <= 2 && casados < tokens.len() {
+            return 0;
+        }
+    }
+
+    if score > 0 && it.tipo.eq_ignore_ascii_case("login") {
+        score += 5;
+    }
+    score
+}
+
+fn ordenar_e_cortar_sugestoes_proton(
+    encontrados: &mut Vec<(i32, SugestaoProtonAgente)>,
+    teto: usize,
+) {
+    encontrados.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.titulo.to_ascii_lowercase().cmp(&b.1.titulo.to_ascii_lowercase()))
+            .then_with(|| a.1.cofre_vault.cmp(&b.1.cofre_vault))
+            .then_with(|| a.1.cofre_id.cmp(&b.1.cofre_id))
+    });
+    let mut vistos = std::collections::BTreeSet::new();
+    encontrados.retain(|(_, s)| vistos.insert((s.cofre_id.clone(), s.referencia_sugerida.clone())));
+    encontrados.truncate(teto);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TipoItemCofre {
@@ -768,6 +969,190 @@ impl RepositorioC5 {
         self.resolvedor_externo
             .listar_itens_proton(cred.as_str(), &visiveis)
             .await
+    }
+
+    async fn cofres_proton_ativos_para_pessoa(
+        &self,
+        pessoa: &str,
+    ) -> Result<Vec<(String, String)>, ErroC5> {
+        let eh_admin: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM auth_contas \
+                  WHERE lower(pessoa) = lower(?1) \
+                    AND papel = 'administrador' \
+                    AND estado = 'ativa' \
+             )",
+        )
+        .bind(pessoa)
+        .fetch_one(&self.pool_nucleo)
+        .await
+        .map_err(|e| mapear_erro_sqlx("verificar_admin_proton_agente", e))?;
+
+        let cofres: Vec<(String, String)> = if eh_admin {
+            sqlx::query_as(
+                "SELECT id, nome \
+                   FROM cofres_externos \
+                  WHERE provedor = 'proton_pass' \
+                    AND estado = 'ativo' \
+                    AND ((escopo = 'pessoal' AND lower(dono_pessoa) = lower(?1)) \
+                      OR escopo IN ('restrito', 'time')) \
+                  ORDER BY CASE escopo WHEN 'pessoal' THEN 0 WHEN 'restrito' THEN 1 ELSE 2 END ASC, \
+                           prioridade ASC, id ASC \
+                  LIMIT 8",
+            )
+            .bind(pessoa)
+            .fetch_all(&self.pool_nucleo)
+            .await
+            .map_err(|e| mapear_erro_sqlx("cofres_proton_ativos admin", e))?
+        } else {
+            sqlx::query_as(
+                "SELECT c.id, c.nome \
+                   FROM cofres_externos c \
+                  WHERE c.provedor = 'proton_pass' \
+                    AND c.estado = 'ativo' \
+                    AND ( \
+                          (c.escopo = 'pessoal' AND lower(c.dono_pessoa) = lower(?1)) \
+                       OR (c.escopo = 'time' AND ( \
+                              NOT EXISTS (SELECT 1 FROM cofres_acessos a WHERE a.cofre_id = c.id) \
+                           OR EXISTS (SELECT 1 FROM cofres_acessos a \
+                                       WHERE a.cofre_id = c.id AND lower(a.pessoa) = lower(?1)) \
+                          )) \
+                       OR (c.escopo = 'restrito' AND EXISTS ( \
+                              SELECT 1 FROM cofres_acessos a \
+                               WHERE a.cofre_id = c.id AND lower(a.pessoa) = lower(?1) \
+                          )) \
+                    ) \
+                  ORDER BY CASE c.escopo WHEN 'pessoal' THEN 0 WHEN 'restrito' THEN 1 ELSE 2 END ASC, \
+                           c.prioridade ASC, c.id ASC \
+                  LIMIT 8",
+            )
+            .bind(pessoa)
+            .fetch_all(&self.pool_nucleo)
+            .await
+            .map_err(|e| mapear_erro_sqlx("cofres_proton_ativos membro", e))?
+        };
+        Ok(cofres)
+    }
+
+    /// Busca somente METADADOS (título, cofre, tipo, URLs, nomes de campos e referência `pass://`
+    /// sugerida — ZERO segredos) nos cofres Proton Pass ativos visíveis para `pessoa`.
+    /// Exige termo com pelo menos 3 caracteres e limita o resultado a 1..=10 itens para impedir
+    /// enumeração completa do cofre pessoal.
+    pub async fn buscar_itens_proton_para_agente(
+        &self,
+        cofre_hkdf: &Cofre,
+        pessoa: &str,
+        termo: &str,
+        limite: usize,
+    ) -> Result<Vec<SugestaoProtonAgente>, ErroC5> {
+        let pessoa_ok = validar_identificador_simples(pessoa, "pessoa", 128)?;
+        let consulta = termo.trim();
+        let n_chars = consulta.chars().count();
+        if !(3..=160).contains(&n_chars) {
+            return Err(ErroC5::invalido(
+                "cofre.termo_invalido",
+                "Informe entre 3 e 160 caracteres para buscar metadados no Proton Pass.",
+            ));
+        }
+        let teto = limite.clamp(1, 10);
+        let cofres = self.cofres_proton_ativos_para_pessoa(&pessoa_ok).await?;
+        if cofres.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let frase = consulta.to_ascii_lowercase();
+        let tokens = extrair_tokens_busca_proton(&frase);
+        let mut encontrados: Vec<(i32, SugestaoProtonAgente)> = Vec::new();
+        let mut algum_ok = false;
+        let mut ultimo_erro: Option<ErroC5> = None;
+
+        for (cofre_id, cofre_nome) in cofres {
+            match self.listar_itens_cofre_proton(cofre_hkdf, &cofre_id).await {
+                Ok(itens) => {
+                    algum_ok = true;
+                    for it in itens {
+                        let score = pontuar_item_proton(&it, &frase, &tokens, true);
+                        if score > 0 {
+                            encontrados.push((score, montar_sugestao_proton(&cofre_id, &cofre_nome, it)));
+                        }
+                    }
+                }
+                Err(e) => {
+                    ultimo_erro = Some(e);
+                }
+            }
+        }
+        if !algum_ok
+            && let Some(err) = ultimo_erro
+        {
+            return Err(err);
+        }
+        ordenar_e_cortar_sugestoes_proton(&mut encontrados, teto);
+        Ok(encontrados.into_iter().map(|(_, s)| s).collect())
+    }
+
+    /// Sugere, em melhor esforço (sem falhar o pedido), itens já existentes no Proton Pass que
+    /// batem com os metadados de um `pedir_chave` (`nome`, `servico`, `onde`, `pra`). Zero segredos.
+    pub async fn sugerir_itens_proton_para_pedido(
+        &self,
+        cofre_hkdf: &Cofre,
+        pessoa: &str,
+        nome: &str,
+        servico: &str,
+        onde: Option<&str>,
+        pra: &str,
+        limite: usize,
+    ) -> Vec<SugestaoProtonAgente> {
+        let Ok(pessoa_ok) = validar_identificador_simples(pessoa, "pessoa", 128) else {
+            return Vec::new();
+        };
+        let Ok(cofres) = self.cofres_proton_ativos_para_pessoa(&pessoa_ok).await else {
+            return Vec::new();
+        };
+        if cofres.is_empty() {
+            return Vec::new();
+        }
+        let hosts = extrair_hosts_texto_proton(&[
+            onde.unwrap_or(""),
+            servico,
+            pra,
+        ]);
+        let bruto = format!("{nome} {servico} {}", onde.unwrap_or(""));
+        let mut tokens = extrair_tokens_busca_proton(&bruto.to_ascii_lowercase());
+        for h in &hosts {
+            if !tokens.contains(h) {
+                tokens.push(h.clone());
+            }
+        }
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+        let frase_host = hosts.first().cloned().unwrap_or_default();
+        let teto = limite.clamp(1, 5);
+        let mut encontrados: Vec<(i32, SugestaoProtonAgente)> = Vec::new();
+        for (cofre_id, cofre_nome) in cofres {
+            let Ok(itens) = self.listar_itens_cofre_proton(cofre_hkdf, &cofre_id).await else {
+                continue;
+            };
+            for it in itens {
+                let mut score = pontuar_item_proton(&it, &frase_host, &tokens, false);
+                let tit_low = it.titulo.to_ascii_lowercase();
+                for h in &hosts {
+                    if tit_low == *h {
+                        score += 120;
+                    } else if tit_low.contains(h.as_str())
+                        || it.urls.iter().any(|u| u.to_ascii_lowercase().contains(h.as_str()))
+                    {
+                        score += 70;
+                    }
+                }
+                if score >= 25 {
+                    encontrados.push((score, montar_sugestao_proton(&cofre_id, &cofre_nome, it)));
+                }
+            }
+        }
+        ordenar_e_cortar_sugestoes_proton(&mut encontrados, teto);
+        encontrados.into_iter().map(|(_, s)| s).collect()
     }
 
     /// Abre o segredo de uma linha de `chaves_cofre`: se `secreto_local`, decifra via HKDF;

@@ -702,6 +702,25 @@ impl nucleo_arquivos_eventos::c5::cofre_externo::ResolvedorCofreExterno for Fake
             )))
         })
     }
+
+    fn criar_item_proton<'a>(
+        &'a self,
+        _credencial: &'a str,
+        _cofres_visiveis: &'a [String],
+        _titulo: &'a str,
+        _campo: &'a str,
+        _valor: &'a str,
+        _nota: &'a str,
+    ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<
+        'a,
+        nucleo_arquivos_eventos::c5::cofre_externo::ReferenciaProtonPass,
+    > {
+        Box::pin(async {
+            nucleo_arquivos_eventos::c5::cofre_externo::ReferenciaProtonPass::parsear(
+                "pass://Agentes/fake/secret",
+            )
+        })
+    }
 }
 
 #[tokio::test]
@@ -762,7 +781,7 @@ async fn proton_pass_f14_resolve_referencia_externa_e_preencher_senha_navegador(
                 escopo: EscopoChaveC5::Pessoal,
                 dono_ou_app_id: Some("ana".to_owned()),
                 cofre_id: cofre_proton.id.clone(),
-                valor: "nao-e-pass-uri".to_owned(),
+                valor: "pass://malformada".to_owned(),
                 servico: "instagram".to_owned(),
                 finalidade: "login".to_owned(),
                 expira_em: None,
@@ -910,4 +929,175 @@ async fn proton_pass_f14_resolve_referencia_externa_e_preencher_senha_navegador(
     .unwrap();
     assert_eq!(n_nav, 2);
     assert_eq!(vazou, 0);
+}
+
+#[tokio::test]
+async fn buscar_e_sugerir_itens_proton_para_agente_filtra_e_isola_sem_segredos() {
+    #[derive(Debug)]
+    struct MultiItemFakeProton;
+    impl nucleo_arquivos_eventos::c5::cofre_externo::ResolvedorCofreExterno for MultiItemFakeProton {
+        fn testar_proton<'a>(
+            &'a self,
+            _pat: &'a str,
+            _visiveis: &'a [String],
+        ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<
+            'a,
+            nucleo_arquivos_eventos::c5::cofre_externo::ResultadoTesteProton,
+        > {
+            Box::pin(async {
+                Ok(
+                    nucleo_arquivos_eventos::c5::cofre_externo::ResultadoTesteProton {
+                        ok: true,
+                        cli_encontrado: true,
+                        cli_versao: Some("1.0".to_owned()),
+                        cofres: vec![nucleo_arquivos_eventos::c5::cofre_externo::CofreProtonResumo {
+                            share_id: "shr_1".to_owned(),
+                            nome: "Personal".to_owned(),
+                        }],
+                        detalhe: "ok".to_owned(),
+                    },
+                )
+            })
+        }
+
+        fn listar_itens_proton<'a>(
+            &'a self,
+            _pat: &'a str,
+            _visiveis: &'a [String],
+        ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<
+            'a,
+            Vec<nucleo_arquivos_eventos::c5::cofre_externo::ItemProtonResumo>,
+        > {
+            Box::pin(async {
+                Ok(vec![
+                    nucleo_arquivos_eventos::c5::cofre_externo::ItemProtonResumo {
+                        item_id: "it_1".to_owned(),
+                        share_id: "shr_1".to_owned(),
+                        cofre: "Personal".to_owned(),
+                        titulo: "login.natura.net".to_owned(),
+                        tipo: "login".to_owned(),
+                        urls: vec![],
+                        campos: vec!["password".to_owned(), "username".to_owned(), "totp".to_owned()],
+                    },
+                    nucleo_arquivos_eventos::c5::cofre_externo::ItemProtonResumo {
+                        item_id: "it_2".to_owned(),
+                        share_id: "shr_1".to_owned(),
+                        cofre: "Personal".to_owned(),
+                        titulo: "www.natura.com.br".to_owned(),
+                        tipo: "login".to_owned(),
+                        urls: vec!["https://www.natura.com.br".to_owned()],
+                        campos: vec!["password".to_owned(), "username".to_owned()],
+                    },
+                    nucleo_arquivos_eventos::c5::cofre_externo::ItemProtonResumo {
+                        item_id: "it_3".to_owned(),
+                        share_id: "shr_1".to_owned(),
+                        cofre: "Personal".to_owned(),
+                        titulo: "Stripe Producao".to_owned(),
+                        tipo: "login".to_owned(),
+                        urls: vec!["https://dashboard.stripe.com".to_owned()],
+                        campos: vec!["password".to_owned()],
+                    },
+                ])
+            })
+        }
+
+        fn resolver_referencia_proton<'a>(
+            &'a self,
+            _pat: &'a str,
+            _visiveis: &'a [String],
+            _referencia: &'a nucleo_arquivos_eventos::c5::cofre_externo::ReferenciaProtonPass,
+        ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<'a, zeroize::Zeroizing<String>>
+        {
+            Box::pin(async { Ok(zeroize::Zeroizing::new("NUNCA_CHAMADO".to_owned())) })
+        }
+
+        fn criar_item_proton<'a>(
+            &'a self,
+            _pat: &'a str,
+            _visiveis: &'a [String],
+            _titulo: &'a str,
+            _campo: &'a str,
+            _valor: &'a str,
+            _nota: &'a str,
+        ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<
+            'a,
+            nucleo_arquivos_eventos::c5::cofre_externo::ReferenciaProtonPass,
+        > {
+            Box::pin(async {
+                nucleo_arquivos_eventos::c5::cofre_externo::ReferenciaProtonPass::parsear(
+                    "pass://Personal/fake/secret",
+                )
+            })
+        }
+    }
+
+    let a = amb().await;
+    let repo = a
+        .repo
+        .clone()
+        .com_resolvedor_externo(std::sync::Arc::new(MultiItemFakeProton));
+
+    let pat = "pst_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb::chave-teste";
+    let cofre = repo
+        .criar_cofre(
+            &ContextoAutorizacaoC5::admin_valido(true),
+            "ana",
+            true,
+            &a.cofre,
+            &PedidoCriarCofre {
+                nome: "Proton Pessoal Ana".to_owned(),
+                provedor: ProvedorCofre::ProtonPass,
+                escopo: EscopoCofreC5::Pessoal,
+                prioridade: 50,
+                credencial: Some(pat.to_owned()),
+                cofres_visiveis: vec![],
+                lista_acesso: Vec::new(),
+            },
+            Some(true),
+            AGORA,
+        )
+        .await
+        .unwrap();
+
+    // Termo curto (< 3 chars) é recusado para impedir enumeração total do cofre.
+    let err = repo
+        .buscar_itens_proton_para_agente(&a.cofre, "ana", "na", 5)
+        .await
+        .unwrap_err();
+    assert_eq!(err.codigo, "cofre.termo_invalido");
+
+    // Outra pessoa não enxerga cofre pessoal da Ana.
+    let outro = repo
+        .buscar_itens_proton_para_agente(&a.cofre, "bia", "natura", 5)
+        .await
+        .unwrap();
+    assert!(outro.is_empty());
+
+    // Busca da própria dona acha os 2 itens Natura e ranqueia login.natura.net no topo quando busca pelo host.
+    let itens = repo
+        .buscar_itens_proton_para_agente(&a.cofre, "ana", "natura", 5)
+        .await
+        .unwrap();
+    assert_eq!(itens.len(), 2);
+    assert!(itens.iter().all(|i| i.cofre_id == cofre.id));
+    assert!(itens.iter().any(|i| i.referencia_sugerida == "pass://Personal/login.natura.net/password"));
+
+    // Sugestão automática de pedido casa login.natura.net em 1º lugar.
+    let sugs = repo
+        .sugerir_itens_proton_para_pedido(
+            &a.cofre,
+            "ana",
+            "NATURA_CONSULTORIA_SENHA",
+            "Natura · Consultoria de Beleza (login.natura.net)",
+            Some("Tipo Senha, com alvo https://login.natura.net"),
+            "Entrar no painel da consultora",
+            5,
+        )
+        .await;
+    assert!(!sugs.is_empty());
+    assert_eq!(sugs[0].titulo, "login.natura.net");
+    assert_eq!(
+        sugs[0].referencia_sugerida,
+        "pass://Personal/login.natura.net/password"
+    );
 }

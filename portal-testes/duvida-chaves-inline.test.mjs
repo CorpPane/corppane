@@ -9,7 +9,9 @@ import { estado, ouvir, limparEstado } from '../crates/servico/web/ativos/js/est
 import {
   combinarPedidosComDuvida,
   detectarCredencialNoTexto,
+  detectarModoUsoSugerido,
   extrairAlvosSugeridos,
+  filtrarItensProton,
   sincronizarChavesNaDuvida,
   guardarPedidoChaveNaDuvida,
   criarChaveNaDuvida,
@@ -297,6 +299,124 @@ describe('Credencial inline dentro do cartão da Dúvida', () => {
       assert.equal(chamadas[0].corpo.nome, 'NOTA_STRIPE_TEST_SECRET_KEY');
       assert.equal(chamadas[1].caminho, '/api/v1/conexoes/chaves/chv_manual_1/modelo');
       assert.deepEqual(chamadas[1].corpo.alvos, ['https://api.stripe.com']);
+    } finally {
+      limparEstado();
+      limparCacheDuvidaChaves();
+      des();
+    }
+  });
+
+  test('pedido de senha (#103254 Natura): auto-detecta modo senha + alvo, filtra Proton Pass e vincula pass://', async () => {
+    assert.equal(detectarModoUsoSugerido('Tipo Senha, com alvo https://login.natura.net', 'NATURA_CONSULTORIA_SENHA'), 'senha');
+    assert.equal(detectarModoUsoSugerido('Modo processo / CLI com orq-chave', 'GH_TOKEN'), 'processo');
+    assert.equal(detectarModoUsoSugerido('Chave API Stripe', 'STRIPE_KEY'), 'intermediado');
+
+    const itensProton = [
+      { cofre: 'Personal', titulo: 'github.com', tipo: 'login', urls: ['https://github.com'], campos: ['password', 'username'] },
+      { cofre: 'Personal', titulo: 'login.natura.net', tipo: 'login', urls: [], campos: ['password', 'username', 'totp'] },
+      { cofre: 'Personal', titulo: 'www.natura.com.br', tipo: 'login', urls: [], campos: ['password', 'username'] },
+    ];
+    assert.equal(filtrarItensProton(itensProton, 'natura').length, 2);
+    assert.equal(filtrarItensProton(itensProton, 'login.natura.net').length, 1);
+
+    const des = instalarDomFalso();
+    try {
+      limparEstado();
+      limparCacheDuvidaChaves();
+      estado.eu = { pessoa: 'leo', papel: 'administrador', tipo_ator: 'pessoa' };
+
+      const duvidaNatura = {
+        id: 103254,
+        conversa_id: 105506,
+        estado: 'aberta',
+        pergunta: 'O pedido da senha da Natura já está na tela de chaves com o nome NATURA_CONSULTORIA_SENHA.\n• tipo: Senha\n• alvo: https://login.natura.net',
+      };
+      const pedidoNatura = {
+        id: 'pch_natura_103254',
+        sessao_id: 'conversa:105506',
+        nome: 'NATURA_CONSULTORIA_SENHA',
+        servico: 'Natura · Consultoria de Beleza (login.natura.net)',
+        pra: 'Entrar no painel da consultora sem a senha passar pelo agente.',
+        onde: 'Tipo Senha, com alvo https://login.natura.net.',
+        app_slug: null,
+        estado: 'pendente',
+      };
+      const cofresProtonPref = {
+        preferidoId: 'cfr_proton',
+        lista: [
+          { id: 'cfr_proton', nome: 'Proton Pass', provedor: 'proton_pass', escopo: 'time' },
+          { id: 'cfr_pessoal', nome: 'Cofre local', provedor: 'local_hkdf', escopo: 'pessoal' },
+        ],
+      };
+
+      const art = h('article.cartao.permissao.duvida', { 'data-duvida': '103254' },
+        h('div.duv-pergunta', duvidaNatura.pergunta));
+      document.body.append(art);
+
+      const chamadas = [];
+      const chamarMock = async (caminho, opts = {}) => {
+        chamadas.push({ caminho, metodo: opts.metodo || 'GET', corpo: opts.corpo });
+        if (caminho === '/api/v1/conexoes/cofres/cfr_proton/itens') {
+          return { dados: { ok: true, itens: itensProton, total: itensProton.length } };
+        }
+        if (caminho.endsWith('/guardar')) {
+          return {
+            dados: {
+              ok: true,
+              chave: {
+                id: 'chv_natura_1',
+                nome: 'NATURA_CONSULTORIA_SENHA',
+                escopo: 'time',
+                sufixo_mascarado: 'pass://…/password',
+              },
+            },
+          };
+        }
+        return { dados: { ok: true } };
+      };
+      const desafios = [];
+      const obterDesafioMock = async (tipo, spec) => {
+        desafios.push({ tipo, acao: spec.acao_codigo, alvo: spec.alvo });
+        return 'des_natura_ok';
+      };
+
+      const n = await sincronizarChavesNaDuvida(art, duvidaNatura, {
+        pedidosPendentes: [pedidoNatura],
+        cofresInfo: cofresProtonPref,
+        chamarImpl: chamarMock,
+        obterDesafioImpl: obterDesafioMock,
+        permitirDesconectado: true,
+      });
+      assert.equal(n, 1);
+
+      const selModo = art.querySelector('[data-campo="duvida-chave-modo"]');
+      const inpAlvos = art.querySelector('[data-campo="duvida-chave-alvos"]');
+      const btBuscar = art.querySelector('[data-acao="duvida-chave-proton-buscar"]');
+      assert.equal(selModo.value, 'senha', 'auto-detectou modo senha');
+      assert.equal(inpAlvos.value, 'https://login.natura.net', 'extraiu alvo https://login.natura.net');
+      assert.ok(btBuscar, 'botão Buscar no Proton Pass disponível');
+
+      btBuscar.dispatch('click');
+      await new Promise((r) => setTimeout(r, 20));
+
+      const inpFiltro = art.querySelector('[data-campo="duvida-chave-proton-filtro"]');
+      const btUsar = art.querySelector('[data-acao="duvida-chave-proton-usar"]');
+      assert.equal(inpFiltro.value, 'login.natura.net', 'pré-filtrou pelo host do alvo');
+      btUsar.dispatch('click');
+
+      const inpValor = art.querySelector('[data-campo="duvida-chave-valor"]');
+      assert.equal(inpValor.value, 'pass://Personal/login.natura.net/password');
+
+      art.querySelector('[data-acao="duvida-chave-guardar"]').dispatch('click');
+      await new Promise((r) => setTimeout(r, 20));
+
+      const postGuardar = chamadas.find((c) => c.caminho.endsWith('/guardar'));
+      const putModelo = chamadas.find((c) => c.caminho === '/api/v1/conexoes/chaves/chv_natura_1/modelo');
+      assert.ok(postGuardar && putModelo);
+      assert.equal(postGuardar.corpo.valor, 'pass://Personal/login.natura.net/password');
+      assert.equal(putModelo.corpo.tipo, 'senha');
+      assert.equal(putModelo.corpo.uso, 'intermediado');
+      assert.deepEqual(putModelo.corpo.alvos, ['https://login.natura.net']);
     } finally {
       limparEstado();
       limparCacheDuvidaChaves();

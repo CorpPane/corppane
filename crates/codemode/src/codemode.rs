@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 
 use nucleo_conectores::c5_cofres::pedidos_e_chaves::RedatorSegredos;
 use nucleo_conectores::conectores::{
-    ConversaConector, EntradaUsarConector, PedidoChaveAgente, PedidoHttpCofre, PessoaConector,
-    ServicoConectores, registrar_segredo_e_variantes,
+    ConversaConector, EntradaUsarConector, PedidoBuscarProtonAgente, PedidoChaveAgente,
+    PedidoHttpCofre, PessoaConector, ServicoConectores, registrar_segredo_e_variantes,
 };
 use nucleo_fundacao::Recusa;
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,8 @@ const GUIA_AJUDA: &str = concat!(
     "orq.equipe(): Promise<{ startups: unknown[]; setores: unknown[]; funcionarios: unknown[] }>\n",
     "orq.http(args: { url: string; chave: string; metodo?: \"GET\"|\"POST\"|\"PUT\"|\"PATCH\"|\"DELETE\"; cabecalho?: string; prefixo?: string; corpo?: unknown; tipo?: string; cabecalhos?: Record<string, string> }): Promise<{ status: number; tipo: string; dados?: unknown; corpo?: string; aviso?: string }> // a chave do cofre vai no cabeçalho pelo servidor, só para origens liberadas no item; o valor nunca volta\n",
     "orq.chave.listar(): Promise<{ chaves: Array<{ chave_id: string; nome: string; tipo: \"senha\"|\"env\"|\"api\"|\"oauth\"; uso: \"intermediado\"|\"processo\"; alvos: string[] }>; total: number }> // lista metadados das chaves liberadas para esta conversa (nunca valores)\n",
-    "orq.chave.pedir(args: { nome: string; servico: string; pra: string; onde?: string }): Promise<{ pedido: string; nome: string; estado: string; expira_em: number; aviso: string }> // pede à pessoa que cadastre o item; ela vê o pedido na tela\n",
+    "orq.chave.buscar_proton(termoOuArgs: string | { termo: string; limite?: number }): Promise<{ itens: Array<{ cofre_id: string; cofre_nome: string; cofre_vault: string; titulo: string; tipo: string; urls: string[]; campos: string[]; referencia_sugerida: string }>; total: number; aviso: string }> // busca somente metadados (zero segredos) no Proton Pass conectado antes de pedir senha nova\n",
+    "orq.chave.pedir(args: { nome: string; servico: string; pra: string; onde?: string }): Promise<{ pedido: string; nome: string; estado: string; expira_em: number; aviso: string; sugestoes_proton?: Array<{ cofre_id: string; cofre_nome: string; cofre_vault: string; titulo: string; tipo: string; urls: string[]; campos: string[]; referencia_sugerida: string }> }> // pede à pessoa que cadastre/vincule o item; ela vê o pedido na tela\n",
     "orq.conversas(opcoes?: { todas?: boolean; busca?: string }): Promise<unknown>\n",
     "orq.ler(conversa: number | { conversa: number }): Promise<{ conversa: number; titulo: string; agora: string; ultima_resposta: string }>\n",
     "orq.parar(conversa: number | { conversa: number; motivo?: string }, motivo?: string): Promise<unknown>\n",
@@ -129,6 +130,7 @@ globalThis.orq = Object.freeze({{
   http: (args) => __pedir('cofre', 'http', args ?? {{}}),
   chave: Object.freeze({{
     listar: () => __pedir('cofre', 'listar', {{}}),
+    buscar_proton: (termoOuArgs, limite = undefined) => __pedir('cofre', 'buscar_proton', typeof termoOuArgs === 'string' ? {{ termo: termoOuArgs, ...(limite != null ? {{ limite }} : {{}}) }} : (termoOuArgs ?? {{}})),
     pedir: (args) => __pedir('cofre', 'pedir', args ?? {{}}),
   }}),
   conversas: (opcoes = {{}}) => __pedir('orq', 'conversas', opcoes ?? {{}}),
@@ -1300,6 +1302,7 @@ impl ChamadorHost for PonteCodeMode {
                     }
                 }
                 "pedir" => self.exigir_sem_contaminacao("orq.chave.pedir")?,
+                "buscar_proton" => self.exigir_sem_contaminacao("orq.chave.buscar_proton")?,
                 _ => {}
             },
             // `orq.servidor`: a contaminação é marcada na volta da chamada (o dado só fica
@@ -1427,6 +1430,13 @@ impl PonteCodeMode {
             "listar" => {
                 conectores
                     .listar_chaves_para_agente(&self.pessoa, &self.conversa)
+                    .await
+            }
+            "buscar_proton" => {
+                let pedido: PedidoBuscarProtonAgente = serde_json::from_value(Value::Object(args))
+                    .map_err(|e| Recusa::entrada_invalida(format!("orq.chave.buscar_proton: {e}")))?;
+                conectores
+                    .buscar_proton_para_agente(&self.pessoa, &self.conversa, pedido)
                     .await
             }
             "pedir" => {

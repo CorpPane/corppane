@@ -3355,6 +3355,82 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       assert.deepEqual(m.divergencias, []);
     });
   });
+
+  test('PainelChaves: pedido de chave oferece busca filtrada no Proton Pass, Modo de uso e Alvos permitidos', async () => {
+    await comTela('admin', ANA, async ({ m, des, envios }) => {
+      const { PainelChaves } = await import(jsUrl('lazy/n4t-conexoes.js'));
+      m.cofres.push(cofreMeta({
+        id: 'cf_proton_natura',
+        nome: 'Proton Pass',
+        provedor: 'proton_pass',
+        escopo: 'time',
+        estado: 'ativo',
+        etag: 'vpn1',
+        criado_em: 50,
+      }));
+      m.cofresPreferidos = { ...(m.cofresPreferidos || {}), [ANA.pessoa]: 'cf_proton_natura' };
+      m.pedidosChave = [{
+        id: 'pk_natura',
+        nome: 'NATURA_CONSULTORIA_SENHA',
+        servico: 'Natura · Consultoria de Beleza (login.natura.net)',
+        pra: 'Entrar no painel da consultora sem a senha passar pelo agente.',
+        onde: 'Tipo Senha, com alvo https://login.natura.net.',
+        cofre_sugerido_id: 'cf_proton_natura',
+        agente: 'claude',
+        app_slug: null,
+        estado: 'pendente',
+      }];
+      const fetchOrig = globalThis.fetch;
+      globalThis.fetch = async (url, init = {}) => {
+        const s = String(url);
+        if (s.includes('/api/v1/conexoes/cofres/cf_proton_natura/itens')) {
+          return new Response(JSON.stringify({
+            ok: true,
+            itens: [
+              { cofre: 'Personal', titulo: 'github.com', tipo: 'login', urls: ['https://github.com'], campos: ['password', 'username'] },
+              { cofre: 'Personal', titulo: 'login.natura.net', tipo: 'login', urls: [], campos: ['password', 'username', 'totp'] },
+              { cofre: 'Personal', titulo: 'www.natura.com.br', tipo: 'login', urls: [], campos: ['password'] },
+            ],
+            total: 3,
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return fetchOrig(url, init);
+      };
+      try {
+        const obter = async (tipo, corpo) => des(tipo === 'titular_reauth' ? 'titular' : 'nivel3', corpo.acao_codigo, corpo.alvo);
+        const { raiz } = await painel(PainelChaves, { obter });
+
+        const cartao = raiz.querySelector('article[data-pedido-chave="pk_natura"]');
+        assert.ok(cartao, 'cartão do pedido de chave renderizado');
+        const selModo = cartao.querySelector('[data-campo="pedido-modo-chave"]');
+        const inpAlvos = cartao.querySelector('[data-campo="pedido-alvos-chave"]');
+        assert.equal(selModo.value, 'senha', 'modo senha auto-selecionado');
+        assert.equal(inpAlvos.value, 'https://login.natura.net', 'alvo extraído do pedido');
+
+        const btBuscar = cartao.querySelector('button[data-acao="buscar-itens-proton-pedido"]');
+        assert.ok(btBuscar, 'botão Buscar itens no Proton Pass presente no cartão do pedido');
+        btBuscar.dispatch('click');
+        await assentar();
+
+        const inpFiltro = cartao.querySelector('input[data-campo="proton-filtro"]');
+        assert.equal(inpFiltro.value, 'login.natura.net', 'pré-filtrou pelo host do alvo');
+        cartao.querySelector('button[data-acao="aplicar-item-proton"]').dispatch('click');
+
+        const segInp = cartao.querySelector('input[data-segredo="1"]');
+        assert.equal(segInp.value, 'pass://Personal/login.natura.net/password');
+
+        cartao.querySelector('button[data-acao="guardar-chave"]').dispatch('click');
+        await assentar();
+
+        const postGuardar = envios.find((x) => x.metodo === 'POST' && x.caminho === '/api/v1/conexoes/chaves/pedidos/pk_natura/guardar');
+        assert.ok(postGuardar, 'POST /guardar enviado');
+        assert.equal(postGuardar.corpo.valor, 'pass://Personal/login.natura.net/password');
+        assert.equal(postGuardar.corpo.cofre_id, 'cf_proton_natura');
+      } finally {
+        globalThis.fetch = fetchOrig;
+      }
+    });
+  });
 });
 
 describe('Onda 3 UI: F2 (2FA pendente), F3 (Passkey login), N-F01 (R2 URL), N-F06 (foco Rede/Config), N-F11 (origem app), N-F12 (Testar cofre)', () => {
