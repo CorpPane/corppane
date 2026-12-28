@@ -7159,38 +7159,45 @@ async fn p2_soltura_automatica_nao_troca_de_agente_com_fila_parada_de_proposito(
     .await
     .unwrap();
 
-    // Quatro sessões no limite, iguais em tudo menos no motivo da fila parada. A de sessão
-    // gravada antes do motivo existir (sem `parada_por`) vale como parada de propósito.
-    let de_proposito = ["s-p2x-pessoa", "s-p2x-laco", "s-p2x-antiga"];
-    for (sessao, parada_por) in [
-        ("s-p2x-pessoa", Some("pessoa")),
-        ("s-p2x-laco", Some("laco")),
-        ("s-p2x-antiga", None),
-        ("s-p2x-queda", Some("queda")),
+    // Seis sessões no limite, iguais em tudo menos no motivo da fila parada e na lista de
+    // reserva. A de sessão gravada antes do motivo existir (sem `parada_por`) vale como parada
+    // de propósito. Sem lista de reserva, a troca para outro agente sai pelo passo 2d do
+    // failover; com outro agente na lista, sai pelo passo 2. A guarda tem de valer nos dois.
+    let de_proposito = [
+        "s-p2x-pessoa",
+        "s-p2x-laco",
+        "s-p2x-antiga",
+        "s-p2x-reserva-pessoa",
+    ];
+    let por_queda = ["s-p2x-queda", "s-p2x-reserva-queda"];
+    for (sessao, parada_por, com_reserva) in [
+        ("s-p2x-pessoa", Some("pessoa"), false),
+        ("s-p2x-laco", Some("laco"), false),
+        ("s-p2x-antiga", None, false),
+        ("s-p2x-queda", Some("queda"), false),
+        ("s-p2x-reserva-pessoa", Some("pessoa"), true),
+        ("s-p2x-reserva-queda", Some("queda"), true),
     ] {
         let mut fila = json!({ "parada": true, "itens": [] });
         if let Some(motivo) = parada_por {
             fila["parada_por"] = json!(motivo);
         }
-        amb.srv
-            .banco
-            .gravar(
-                SESSOES,
-                sessao,
-                &json!({
-                    "sessao": sessao,
-                    "no": no,
-                    "dono_sessao": "ana@exemplo.com",
-                    "pasta": amb.pasta_trabalho,
-                    "estado": "parada_no_limite",
-                    "motivo": "falta_login",
-                    "agente": "claude",
-                    "modelo": "opus",
-                    "perfil": "p-p2x-cl-a",
-                    "fila": fila,
-                }),
-            )
-            .unwrap();
+        let mut dados = json!({
+            "sessao": sessao,
+            "no": no,
+            "dono_sessao": "ana@exemplo.com",
+            "pasta": amb.pasta_trabalho,
+            "estado": "parada_no_limite",
+            "motivo": "falta_login",
+            "agente": "claude",
+            "modelo": "opus",
+            "perfil": "p-p2x-cl-a",
+            "fila": fila,
+        });
+        if com_reserva {
+            dados["reserva"] = json!([{ "agente": "antigravity" }]);
+        }
+        amb.srv.banco.gravar(SESSOES, sessao, &dados).unwrap();
         servico::agentes_contas::registrar_conta_da_conversa(
             &amb.srv,
             sessao,
@@ -7218,14 +7225,17 @@ async fn p2_soltura_automatica_nao_troca_de_agente_com_fila_parada_de_proposito(
             .and_then(|v| v["substituida_por"].as_str().map(str::to_owned))
     };
 
-    // --- 1. A varredura passa pelas quatro. A parada por queda troca de agente (prova de que
-    //        a saída existia); as paradas de propósito ficam como estavam. ---
+    // --- 1. A varredura passa pelas seis. As paradas por queda trocam de agente (prova de que
+    //        a saída existia, com e sem lista de reserva); as paradas de propósito ficam como
+    //        estavam. ---
     log_no.lock().unwrap().clear();
     let _ = servico::agentes_limites::recuperar_sessoes_paradas_no_limite(&amb.srv).await;
-    assert!(
-        substituta("s-p2x-queda").is_some(),
-        "a parada por queda não segura a troca para outro agente"
-    );
+    for sessao in por_queda {
+        assert!(
+            substituta(sessao).is_some(),
+            "a parada por queda não segura a troca para outro agente ({sessao})"
+        );
+    }
     let cmds_1 = log_no.lock().unwrap().clone();
     for sessao in de_proposito {
         assert_eq!(
@@ -7249,8 +7259,8 @@ async fn p2_soltura_automatica_nao_troca_de_agente_com_fila_parada_de_proposito(
         .collect::<Vec<_>>();
     assert_eq!(
         abertas.len(),
-        1,
-        "só a sessão parada por queda abre outra no outro agente: {cmds_1:?}"
+        2,
+        "só as duas sessões paradas por queda abrem outra no outro agente: {cmds_1:?}"
     );
 
     // --- 2. O Soltar que alguém pede na fila que a pessoa parou segue podendo trocar de
