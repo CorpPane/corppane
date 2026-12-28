@@ -659,6 +659,8 @@ pub struct EntradaCriarItem {
     #[serde(default)]
     pub forcar_modelo: bool,
     #[serde(default)]
+    pub nova_conversa: bool,
+    #[serde(default)]
     pub area: Option<String>,
     #[serde(default)]
     pub origem: Option<String>,
@@ -2003,6 +2005,31 @@ impl ServicoRegras {
                     t,
                 )
                 .await?;
+            } else if entrada.nova_conversa {
+                let motivo = if origem == "rotina" {
+                    format!("Rotina pra @{slug} ({nome}): conversa nova.")
+                } else {
+                    format!("Endereçado direto pra @{slug} ({nome}): conversa nova solicitada.")
+                };
+                self.destinar(
+                    &pes,
+                    &item,
+                    &DestinoItem {
+                        destino: "nova".to_owned(),
+                        conversa: None,
+                        area: area_f,
+                        titulo,
+                        motivo,
+                        funcionario_id: Some(fid),
+                        startup_id: entrada.startup_id.or(f_st),
+                        especialidade: Some(f_esp.clone()),
+                        colega_secundario: None,
+                    },
+                    "pessoa",
+                    None,
+                    t,
+                )
+                .await?;
             } else if !roteador_vivo {
                 self.destinar(
                     &pes,
@@ -2026,7 +2053,22 @@ impl ServicoRegras {
                 )
                 .await?;
             }
-        } else if forcou {
+        } else if forcou || entrada.nova_conversa {
+            let motivo = if forcou {
+                if origem == "rotina" {
+                    format!(
+                        "Conversa nova no modelo e esforço da rotina ({escolha_forcada}), sem passar pelo roteador."
+                    )
+                } else {
+                    format!(
+                        "Conversa nova no modelo e esforço forçados na Caixa ({escolha_forcada}), sem passar pelo roteador."
+                    )
+                }
+            } else if origem == "rotina" {
+                "Conversa nova da rotina (conversa anterior indisponível).".to_owned()
+            } else {
+                "Conversa nova solicitada.".to_owned()
+            };
             self.destinar(
                 &pes,
                 &item,
@@ -2039,15 +2081,7 @@ impl ServicoRegras {
                         "geral/manual".to_owned()
                     },
                     titulo: corta(&texto_final.split_whitespace().collect::<Vec<_>>().join(" "), 58),
-                    motivo: if origem == "rotina" {
-                        format!(
-                            "Conversa nova no modelo e esforço da rotina ({escolha_forcada}), sem passar pelo roteador."
-                        )
-                    } else {
-                        format!(
-                            "Conversa nova no modelo e esforço forçados na Caixa ({escolha_forcada}), sem passar pelo roteador."
-                        )
-                    },
+                    motivo,
                     funcionario_id: None,
                     startup_id: None,
                     especialidade: None,

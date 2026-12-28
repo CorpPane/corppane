@@ -158,6 +158,8 @@ pub struct PedidoItemAgenda {
     pub forcar_modelo: bool,
     pub origem_rotina: bool,
     pub autoridade: String,
+    #[serde(default)]
+    pub nova_conversa: bool,
 }
 
 pub type FutAgenda<'a, T> = Pin<Box<dyn Future<Output = Result<T, Recusa>> + Send + 'a>>;
@@ -2424,6 +2426,7 @@ impl ServicoAgendados {
             } else {
                 "app".to_owned()
             },
+            nova_conversa: false,
         };
         match self.host.criar_item(p, pedido).await {
             Ok((item_id, _)) => {

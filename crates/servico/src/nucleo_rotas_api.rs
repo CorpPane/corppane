@@ -1222,6 +1222,7 @@ async fn post_criar_item(
         funcionario_id: raw.funcionario_id,
         startup_id: raw.startup_id,
         forcar_modelo: raw.forcar_modelo,
+        nova_conversa: false,
         area: Some(area_reg.id.clone()),
         origem: raw.origem,
         autoridade: raw.autoridade,

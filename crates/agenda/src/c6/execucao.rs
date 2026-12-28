@@ -277,6 +277,13 @@ impl ChaveDisparo {
         Self::finalizar(format!("evento:{fonte_ou_seq}:{chave_entrega}"))
     }
 
+    /// `webhook:<rotina_ou_fonte>:<chave_entrega>`
+    pub fn webhook(rotina_ou_fonte: &str, chave_entrega: &str) -> Result<Self, ErroExecucaoC6> {
+        validar_segmento_chave("rotina_ou_fonte", rotina_ou_fonte, true)?;
+        validar_segmento_chave("chave_entrega", chave_entrega, false)?;
+        Self::finalizar(format!("webhook:{rotina_ou_fonte}:{chave_entrega}"))
+    }
+
     /// `retomada:<espera_id>:<tentativa>`
     pub fn retomada(espera_id: &str, tentativa: u32) -> Result<Self, ErroExecucaoC6> {
         validar_segmento_chave("espera_id", espera_id, true)?;

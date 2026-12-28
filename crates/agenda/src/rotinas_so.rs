@@ -510,6 +510,22 @@ pub struct RetornoDespachoPc {
     pub motivo: Option<String>,
 }
 
+/// Desfecho do disparo de um aviso (webhook/gatilho) no motor novo (`agenda_itens`,
+/// `dono_motor = 'novo'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultadoDisparoMotorNovo {
+    /// A execução foi adquirida sob cerca A6 e despachada no motor novo.
+    Disparada,
+    /// O item está com execução em curso ou sem vaga; o aviso deve ser consolidado num pendente só.
+    Ocupada,
+    /// Item desligado (`ligada = 0`) ou `dono_motor = 'pausado'`.
+    Pausada,
+    /// Item suspenso (`suspensa_por != ''`) ou bloqueado sem aprovação (`126`).
+    Suspensa,
+    /// Motor novo desligado (`agendador_ligado = false`) ou indisponível no host.
+    Indisponivel,
+}
+
 /// Integração plugável com o host (Caixa, validação de modelo, pasta da área, ponte PC e sino).
 pub trait HostRotinasSo: Send + Sync {
     fn criar_item<'a>(
@@ -561,6 +577,18 @@ pub trait HostRotinasSo: Send + Sync {
         Box::pin(async { Ok(false) })
     }
 
+    /// Dispara no motor novo A6 (`agenda_itens.dono_motor = 'novo'`) uma rotina acionada por
+    /// webhook/gatilho, levando os dados do aviso.
+    fn disparar_webhook_motor_novo<'a>(
+        &'a self,
+        _item_id: &'a str,
+        _rotina: &'a RotinaLinha,
+        _gatilho: &'a Gatilho,
+        _agora_ms: i64,
+    ) -> FutAgenda<'a, ResultadoDisparoMotorNovo> {
+        Box::pin(async { Ok(ResultadoDisparoMotorNovo::Indisponivel) })
+    }
+
     fn avisar_sino(&self, _aviso: AvisoSinoAgenda) {}
 }
 
@@ -574,6 +602,37 @@ fn codificar_hex(bytes: &[u8]) -> String {
         out.push(TAB[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+/// Verdadeiro quando a cópia da sessão em `servico_sessoes` indica fila parada de propósito
+/// (`fila.parada = true`, sem `parada_por = 'queda'` e sem estar esperando o fim do limite).
+/// JSON inválido ou ausente devolve `false` para nunca bloquear a rotina.
+fn fila_parada_de_proposito(estado_sessao: &str, dados_json: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(dados_json) else {
+        return false;
+    };
+    let estado = if !estado_sessao.is_empty() {
+        estado_sessao
+    } else {
+        v["estado"].as_str().unwrap_or("")
+    };
+    let fila = &v["fila"];
+    if fila["parada"].as_bool() != Some(true) {
+        return false;
+    }
+    if fila["parada_por"].as_str() == Some("queda") {
+        return false;
+    }
+    if fila["motivo_espera"].as_str() == Some("limite") {
+        return false;
+    }
+    if estado == "parada_no_limite"
+        && fila["parada_por"].as_str().is_none()
+        && fila["motivo_espera"].as_str() != Some("parada")
+    {
+        return false;
+    }
+    true
 }
 
 pub fn hash_token_webhook(token: &str) -> String {
@@ -2113,10 +2172,10 @@ impl ServicoRotinasSo {
     }
 
     async fn podar_execucoes(&self, rotina_id: i64) -> Result<(), Recusa> {
-        // Nunca poda execuções em curso (`estado != 'rodando'`, T20)
+        // Nunca poda execuções em curso (`estado NOT IN ('rodando', 'entregando')`, T20)
         let ids: Vec<i64> = sqlx::query_scalar(
             "SELECT id FROM rotinas_execucoes \
-             WHERE rotina_id = ? AND estado != 'rodando' \
+             WHERE rotina_id = ? AND estado NOT IN ('rodando', 'entregando') \
              ORDER BY id DESC LIMIT 200 OFFSET ?",
         )
         .bind(rotina_id)
@@ -2270,6 +2329,28 @@ impl ServicoRotinasSo {
         Ok(())
     }
 
+    /// Verdadeiro quando a cópia da sessão em `servico_sessoes` indica fila parada de propósito
+    /// (`fila.parada = true`, sem `parada_por = 'queda'` e sem estar esperando o fim do limite).
+    /// Qualquer erro na leitura ou JSON inválido devolve `false` para nunca impedir a rotina.
+    async fn conversa_com_fila_parada(&self, sessao_id: &str) -> bool {
+        if sessao_id.trim().is_empty() {
+            return false;
+        }
+        let row = match sqlx::query(
+            "SELECT estado, dados_json FROM servico_sessoes WHERE sessao_id = ? LIMIT 1",
+        )
+        .bind(sessao_id)
+        .fetch_optional(&self.pool_nucleo)
+        .await
+        {
+            Ok(Some(r)) => r,
+            Ok(None) | Err(_) => return false,
+        };
+        let estado: String = row.try_get("estado").unwrap_or_default();
+        let dados_json: String = row.try_get("dados_json").unwrap_or_default();
+        fila_parada_de_proposito(&estado, &dados_json)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn entregar_para_agente(
         &self,
@@ -2282,23 +2363,129 @@ impl ServicoRotinasSo {
         autoridade: &str,
         agora_ms: i64,
     ) -> Result<(), Recusa> {
+        // Reivindicação idempotente por `chave_ex`: garante que a mesma execução nunca abra duas
+        // conversas novas, mesmo em reentrega de recibo ou após queda no meio da entrega.
+        let mut tx_reiv = self
+            .pool_nucleo
+            .begin()
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let ex_existente = sqlx::query(
+            "SELECT id, estado, inicio, item_id, conversa_id \
+               FROM rotinas_execucoes WHERE chave = ? LIMIT 1",
+        )
+        .bind(chave_ex)
+        .fetch_optional(&mut *tx_reiv)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+        let (ex_id, ex_inicio, criada_agora) = if let Some(ex) = ex_existente {
+            let id: i64 = ex
+                .try_get("id")
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            let estado: String = ex
+                .try_get("estado")
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            let ini: i64 = ex
+                .try_get("inicio")
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            let item_ja: Option<i64> = ex
+                .try_get("item_id")
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            let conv_ja: Option<i64> = ex
+                .try_get("conversa_id")
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            if estado != "rodando" || item_ja.is_some() {
+                if let Some(iid) = item_ja
+                    && r.execucao_atual == chave_ex
+                {
+                    let _ = sqlx::query(
+                        "UPDATE rotinas_so \
+                            SET conversa_id = COALESCE(?, conversa_id), item_id = ?, \
+                                rodando_desde = NULL, execucao_atual = '', atualizado_em = ? \
+                          WHERE id = ?",
+                    )
+                    .bind(conv_ja)
+                    .bind(iid)
+                    .bind(agora_ms)
+                    .bind(r.id)
+                    .execute(&mut *tx_reiv)
+                    .await;
+                }
+                let _ = tx_reiv.commit().await;
+                return Ok(());
+            }
+            let cas = sqlx::query(
+                "UPDATE rotinas_execucoes SET estado = 'entregando' \
+                  WHERE id = ? AND estado = 'rodando' AND item_id IS NULL",
+            )
+            .bind(id)
+            .execute(&mut *tx_reiv)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            if cas.rows_affected() == 0 {
+                let _ = tx_reiv.commit().await;
+                return Ok(());
+            }
+            (id, ini, false)
+        } else {
+            let gat_json = g
+                .and_then(|x| serde_json::to_string(x).ok())
+                .unwrap_or_default();
+            let ins = sqlx::query(
+                "INSERT INTO rotinas_execucoes \
+                 (rotina_id, email, chave, origem, gatilho, estado, codigo, inicio, autoridade, cauda_log) \
+                 VALUES (?, ?, ?, ?, ?, 'entregando', 0, ?, ?, '')",
+            )
+            .bind(r.id)
+            .bind(&pes.email)
+            .bind(chave_ex)
+            .bind(origem)
+            .bind(&gat_json)
+            .bind(agora_ms)
+            .bind(autoridade)
+            .execute(&mut *tx_reiv)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            (ins.last_insert_rowid(), agora_ms, true)
+        };
+        tx_reiv
+            .commit()
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
         let mut conversa_alvo = r.conversa_id;
+        let mut conversa_parada: Option<i64> = None;
         if let Some(cid) = conversa_alvo {
-            let st: Option<String> =
-                sqlx::query_scalar("SELECT estado FROM conversas WHERE id = ? AND email = ?")
-                    .bind(cid)
-                    .bind(&pes.email)
-                    .fetch_optional(&self.pool_nucleo)
-                    .await
-                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-            if st.as_deref().is_none_or(|s| s == "arquivada") {
-                conversa_alvo = None;
+            let row_conv = sqlx::query(
+                "SELECT estado, COALESCE(sessao, '') AS sessao \
+                   FROM conversas WHERE id = ? AND email = ?",
+            )
+            .bind(cid)
+            .bind(&pes.email)
+            .fetch_optional(&self.pool_nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            match row_conv {
+                None => {
+                    conversa_alvo = None;
+                }
+                Some(rc) => {
+                    let st: String = rc.try_get("estado").unwrap_or_default();
+                    let sessao_id: String = rc.try_get("sessao").unwrap_or_default();
+                    if st == "arquivada" {
+                        conversa_alvo = None;
+                    } else if self.conversa_com_fila_parada(&sessao_id).await {
+                        conversa_alvo = None;
+                        conversa_parada = Some(cid);
+                    }
+                }
             }
         }
         let texto = texto_para_agente(r, saida_gate, r.total_execucoes + 1, g);
         let tem_escolha =
             conversa_alvo.is_none() && (!r.modelo.is_empty() || !r.esforco.is_empty());
-        let (item_id, _) = self
+        let criado = self
             .host
             .criar_item(
                 pes,
@@ -2312,17 +2499,103 @@ impl ServicoRotinasSo {
                     forcar_modelo: tem_escolha,
                     origem_rotina: true,
                     autoridade: autoridade.to_owned(),
+                    nova_conversa: conversa_parada.is_some(),
                 },
             )
-            .await?;
+            .await;
+        let (item_id, _) = match criado {
+            Ok(v) => v,
+            Err(e) => {
+                if criada_agora {
+                    let _ = sqlx::query(
+                        "DELETE FROM rotinas_execucoes \
+                          WHERE id = ? AND estado = 'entregando' AND item_id IS NULL",
+                    )
+                    .bind(ex_id)
+                    .execute(&self.pool_nucleo)
+                    .await;
+                } else {
+                    let _ = sqlx::query(
+                        "UPDATE rotinas_execucoes SET estado = 'rodando' \
+                          WHERE id = ? AND estado = 'entregando' AND item_id IS NULL",
+                    )
+                    .bind(ex_id)
+                    .execute(&self.pool_nucleo)
+                    .await;
+                }
+                return Err(e);
+            }
+        };
+
+        // Quando o host abriu conversa nova imediatamente (ex.: `nova_conversa = true`), já fixa
+        // o novo `conversa_id` na mesma transação em que atualiza `rotinas_so` e `rotinas_execucoes`.
+        let conversa_do_item: Option<i64> = if conversa_alvo.is_none() {
+            sqlx::query_scalar("SELECT conversa_id FROM itens WHERE id = ?")
+                .bind(item_id)
+                .fetch_optional(&self.pool_nucleo)
+                .await
+                .ok()
+                .flatten()
+                .flatten()
+        } else {
+            None
+        };
+        let conversa_gravar = conversa_alvo.or(conversa_do_item);
 
         let voltou = r.alarme_ativo;
-        let resumo = format!(
-            "Pedido #{item_id} enviado{}",
-            conversa_alvo
-                .map(|c| format!(" pra conversa #{c}"))
-                .unwrap_or_else(|| " pro especialista".to_owned())
-        );
+        let resumo = if let Some(cid_parada) = conversa_parada {
+            format!(
+                "Pedido #{item_id} enviado (conversa #{cid_parada} com a fila parada; abri outra)"
+            )
+        } else {
+            format!(
+                "Pedido #{item_id} enviado{}",
+                conversa_gravar
+                    .map(|c| format!(" pra conversa #{c}"))
+                    .unwrap_or_else(|| " pro especialista".to_owned())
+            )
+        };
+        let cauda_gravar = if let Some(cid_parada) = conversa_parada {
+            if !saida_gate.is_empty() {
+                corta_utf8(
+                    &format!("conversa #{cid_parada} com a fila parada; abri outra\n{saida_gate}"),
+                    8_000,
+                )
+            } else {
+                format!(
+                    "conversa #{cid_parada} com a fila parada; abri outra (pedido #{item_id}){}.",
+                    if autoridade == "pessoa" {
+                        ""
+                    } else {
+                        ", como pedido do app"
+                    }
+                )
+            }
+        } else if criada_agora {
+            format!(
+                "Entregue direto ao especialista (pedido #{item_id}){}.",
+                if autoridade == "pessoa" {
+                    ""
+                } else {
+                    ", como pedido do app"
+                }
+            )
+        } else if !saida_gate.is_empty() {
+            corta_utf8(saida_gate, 8_000)
+        } else {
+            String::new()
+        };
+        let dur = if criada_agora {
+            0
+        } else {
+            (agora_ms - ex_inicio).max(0)
+        };
+
+        let mut tx = self
+            .pool_nucleo
+            .begin()
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
         sqlx::query(
             "UPDATE rotinas_so \
              SET conversa_id = ?, item_id = ?, rodando_desde = NULL, execucao_atual = '', \
@@ -2331,81 +2604,37 @@ impl ServicoRotinasSo {
                  total_execucoes = total_execucoes + 1, atualizado_em = ? \
              WHERE id = ?",
         )
-        .bind(conversa_alvo)
+        .bind(conversa_gravar)
         .bind(item_id)
         .bind(r.rodando_desde.unwrap_or(agora_ms))
         .bind(agora_ms)
         .bind(&resumo)
         .bind(agora_ms)
         .bind(r.id)
-        .execute(&self.pool_nucleo)
+        .execute(&mut *tx)
         .await
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
 
-        let ex_row =
-            sqlx::query("SELECT id, inicio FROM rotinas_execucoes WHERE chave = ? LIMIT 1")
-                .bind(chave_ex)
-                .fetch_optional(&self.pool_nucleo)
-                .await
-                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        if let Some(ex) = ex_row {
-            let ex_id: i64 = ex
-                .try_get("id")
-                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-            let ini: i64 = ex
-                .try_get("inicio")
-                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-            let dur = (agora_ms - ini).max(0);
-            sqlx::query(
-                "UPDATE rotinas_execucoes \
-                 SET estado = 'agente', codigo = 0, fim = ?, duracao_ms = ?, conversa_id = ?, item_id = ?, \
-                     cauda_log = CASE WHEN ? != '' THEN ? ELSE cauda_log END \
-                 WHERE id = ?",
-            )
-            .bind(agora_ms)
-            .bind(dur)
-            .bind(conversa_alvo)
-            .bind(item_id)
-            .bind(saida_gate)
-            .bind(corta_utf8(saida_gate, 8_000))
-            .bind(ex_id)
-            .execute(&self.pool_nucleo)
+        sqlx::query(
+            "UPDATE rotinas_execucoes \
+             SET estado = 'agente', codigo = 0, fim = ?, duracao_ms = ?, conversa_id = ?, item_id = ?, \
+                 cauda_log = CASE WHEN ? != '' THEN ? ELSE cauda_log END \
+             WHERE id = ?",
+        )
+        .bind(agora_ms)
+        .bind(dur)
+        .bind(conversa_gravar)
+        .bind(item_id)
+        .bind(&cauda_gravar)
+        .bind(&cauda_gravar)
+        .bind(ex_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        tx.commit()
             .await
             .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        } else {
-            let gat_json = g
-                .and_then(|x| serde_json::to_string(x).ok())
-                .unwrap_or_default();
-            let cauda = format!(
-                "Entregue direto ao especialista (pedido #{item_id}){}.",
-                if autoridade == "pessoa" {
-                    ""
-                } else {
-                    ", como pedido do app"
-                }
-            );
-            sqlx::query(
-                "INSERT INTO rotinas_execucoes \
-                 (rotina_id, email, chave, origem, gatilho, estado, codigo, inicio, fim, duracao_ms, \
-                  conversa_id, item_id, autoridade, cauda_log) \
-                 VALUES (?, ?, ?, ?, ?, 'agente', 0, ?, ?, 0, ?, ?, ?, ?)",
-            )
-            .bind(r.id)
-            .bind(&pes.email)
-            .bind(chave_ex)
-            .bind(origem)
-            .bind(&gat_json)
-            .bind(agora_ms)
-            .bind(agora_ms)
-            .bind(conversa_alvo)
-            .bind(item_id)
-            .bind(autoridade)
-            .bind(&cauda)
-            .execute(&self.pool_nucleo)
-            .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-            self.podar_execucoes(r.id).await?;
-        }
+        self.podar_execucoes(r.id).await?;
 
         if voltou {
             self.host.avisar_sino(AvisoSinoAgenda {
@@ -3098,12 +3327,369 @@ impl ServicoRotinasSo {
         Ok(true)
     }
 
+    async fn buscar_item_motor_novo(
+        &self,
+        rotina_id: i64,
+    ) -> Option<(String, String, bool, String)> {
+        let row = sqlx::query(
+            "SELECT id, dono_motor, ligada, suspensa_por \
+               FROM agenda_itens WHERE rotina_so_id = ? LIMIT 1",
+        )
+        .bind(rotina_id)
+        .fetch_optional(&self.pool_nucleo)
+        .await
+        .ok()
+        .flatten()?;
+        let id: String = row.try_get("id").ok()?;
+        let dono_motor: String = row.try_get("dono_motor").ok()?;
+        let ligada: i64 = row.try_get("ligada").unwrap_or(0);
+        let suspensa_por: String = row.try_get("suspensa_por").unwrap_or_default();
+        Some((id, dono_motor, ligada != 0, suspensa_por))
+    }
+
+    async fn juntar_gatilho_pendente(
+        &self,
+        rotina_id: i64,
+        g: &Gatilho,
+        agora_ms: i64,
+    ) -> Result<(), Recusa> {
+        let mut tx = self
+            .pool_nucleo
+            .begin()
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let pend_atual: String =
+            sqlx::query_scalar("SELECT gatilho_pendente FROM rotinas_so WHERE id = ?")
+                .bind(rotina_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?
+                .unwrap_or_default();
+        let antes = ler_gatilho(&pend_atual);
+        let novo = Gatilho {
+            nome: g.nome.clone(),
+            dados: g.dados.clone(),
+            em: g.em,
+            juntados: antes
+                .map(|a| a.juntados.saturating_add(1).saturating_add(g.juntados))
+                .unwrap_or(g.juntados),
+        };
+        let novo_json =
+            serde_json::to_string(&novo).map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        sqlx::query(
+            "UPDATE rotinas_so \
+                SET gatilho_pendente = ?, total_juntados = total_juntados + 1, atualizado_em = ? \
+              WHERE id = ?",
+        )
+        .bind(&novo_json)
+        .bind(agora_ms)
+        .bind(rotina_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn reverter_disparo_gatilho_cas(
+        &self,
+        rotina_id: i64,
+        ultimo_anterior: Option<i64>,
+        agora_ms: i64,
+    ) {
+        let _ = sqlx::query(
+            "UPDATE rotinas_so \
+                SET ultimo_gatilho_em = ?, \
+                    total_gatilhos = CASE WHEN total_gatilhos > 0 THEN total_gatilhos - 1 ELSE 0 END, \
+                    atualizado_em = ? \
+              WHERE id = ? AND ultimo_gatilho_em = ?",
+        )
+        .bind(ultimo_anterior)
+        .bind(agora_ms)
+        .bind(rotina_id)
+        .bind(agora_ms)
+        .execute(&self.pool_nucleo)
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn por_gatilho_motor_novo(
+        &self,
+        r: &RotinaLinha,
+        item_id: &str,
+        dono_motor: &str,
+        ai_ligada: bool,
+        ai_suspensa_por: &str,
+        g: &Gatilho,
+        agora_ms: i64,
+    ) -> Result<&'static str, Recusa> {
+        if dono_motor == "pausado" || !ai_ligada {
+            return Ok("pausada");
+        }
+        if !ai_suspensa_por.trim().is_empty() {
+            return Ok("suspensa");
+        }
+
+        // Lê estado fresco de espera/pendente para evitar TOCTOU com disparos recentes.
+        let estado_gat = sqlx::query(
+            "SELECT ultimo_gatilho_em, gatilho_pendente FROM rotinas_so WHERE id = ? LIMIT 1",
+        )
+        .bind(r.id)
+        .fetch_optional(&self.pool_nucleo)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let ultimo_gat: Option<i64> = estado_gat
+            .as_ref()
+            .and_then(|x| x.try_get("ultimo_gatilho_em").ok())
+            .unwrap_or(r.ultimo_gatilho_em);
+        let pend_atual: String = estado_gat
+            .as_ref()
+            .and_then(|x| x.try_get("gatilho_pendente").ok())
+            .unwrap_or_else(|| r.gatilho_pendente.clone());
+
+        let na_espera =
+            ultimo_gat.is_some_and(|u| agora_ms - u < r.gatilho_espera_min * MIN_MS);
+        let agora_s = (agora_ms / 1000).max(1);
+        let lease_ativo: bool = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM agenda_leases \
+              WHERE item_id = ? AND estado = 'ativo' AND lease_expira_em > ?",
+        )
+        .bind(item_id)
+        .bind(agora_s)
+        .fetch_one(&self.pool_nucleo)
+        .await
+        .unwrap_or(0)
+            > 0;
+
+        if !lease_ativo && !na_espera && pend_atual.is_empty() {
+            let cas = if let Some(ult) = ultimo_gat {
+                sqlx::query(
+                    "UPDATE rotinas_so \
+                     SET ultimo_gatilho_em = ?, total_gatilhos = total_gatilhos + 1, atualizado_em = ? \
+                     WHERE id = ? AND gatilho_pendente = '' AND ultimo_gatilho_em = ?",
+                )
+                .bind(agora_ms)
+                .bind(agora_ms)
+                .bind(r.id)
+                .bind(ult)
+                .execute(&self.pool_nucleo)
+                .await
+            } else {
+                sqlx::query(
+                    "UPDATE rotinas_so \
+                     SET ultimo_gatilho_em = ?, total_gatilhos = total_gatilhos + 1, atualizado_em = ? \
+                     WHERE id = ? AND gatilho_pendente = '' AND ultimo_gatilho_em IS NULL",
+                )
+                .bind(agora_ms)
+                .bind(agora_ms)
+                .bind(r.id)
+                .execute(&self.pool_nucleo)
+                .await
+            }
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+            if cas.rows_affected() > 0 {
+                match self
+                    .host
+                    .disparar_webhook_motor_novo(item_id, r, g, agora_ms)
+                    .await?
+                {
+                    ResultadoDisparoMotorNovo::Disparada => return Ok("disparada"),
+                    ResultadoDisparoMotorNovo::Ocupada => {
+                        self.reverter_disparo_gatilho_cas(r.id, ultimo_gat, agora_ms)
+                            .await;
+                        self.juntar_gatilho_pendente(r.id, g, agora_ms).await?;
+                        return Ok("juntada");
+                    }
+                    ResultadoDisparoMotorNovo::Pausada => {
+                        self.reverter_disparo_gatilho_cas(r.id, ultimo_gat, agora_ms)
+                            .await;
+                        return Ok("pausada");
+                    }
+                    ResultadoDisparoMotorNovo::Suspensa => {
+                        self.reverter_disparo_gatilho_cas(r.id, ultimo_gat, agora_ms)
+                            .await;
+                        return Ok("suspensa");
+                    }
+                    ResultadoDisparoMotorNovo::Indisponivel => {
+                        self.reverter_disparo_gatilho_cas(r.id, ultimo_gat, agora_ms)
+                            .await;
+                        return Ok("indisponivel");
+                    }
+                }
+            }
+        }
+
+        self.juntar_gatilho_pendente(r.id, g, agora_ms).await?;
+        Ok("juntada")
+    }
+
+    /// Drena até 20 gatilhos pendentes consolidados em `rotinas_so.gatilho_pendente` cujas
+    /// rotinas já pertencem ao motor novo (`agenda_itens.dono_motor = 'novo'`), respeitando
+    /// `ligada`, `suspensa_por`, lease livre e `gatilho_espera_min`.
+    pub async fn drenar_gatilhos_pendentes_motor_novo(
+        &self,
+        agora_ms: i64,
+    ) -> Result<usize, Recusa> {
+        let tem_agenda_c6: bool = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM sqlite_master \
+              WHERE type = 'table' AND name IN ('agenda_itens', 'agenda_leases')",
+        )
+        .fetch_one(&self.pool_nucleo)
+        .await
+        .unwrap_or(0)
+            == 2;
+        if !tem_agenda_c6 {
+            return Ok(0);
+        }
+
+        let agora_s = (agora_ms / 1000).max(1);
+        let linhas = sqlx::query(
+            "SELECT r.*, ai.id AS _ai_id \
+               FROM rotinas_so r \
+               JOIN agenda_itens ai ON ai.rotina_so_id = r.id \
+               LEFT JOIN agenda_leases l ON l.item_id = ai.id \
+              WHERE r.gatilho_pendente != '' \
+                AND ai.dono_motor = 'novo' \
+                AND ai.ligada = 1 \
+                AND ai.suspensa_por = '' \
+                AND (l.item_id IS NULL OR l.estado = 'livre' OR l.lease_expira_em <= ?) \
+              LIMIT 20",
+        )
+        .bind(agora_s)
+        .fetch_all(&self.pool_nucleo)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+        let mut disparadas = 0usize;
+        for row in &linhas {
+            let mut r = Self::mapear_rotina(row)?;
+            let item_id: String = row
+                .try_get("_ai_id")
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            if r.ultimo_gatilho_em
+                .is_some_and(|u| agora_ms - u < r.gatilho_espera_min * MIN_MS)
+            {
+                continue;
+            }
+            let Some(g) = ler_gatilho(&r.gatilho_pendente) else {
+                let _ = sqlx::query(
+                    "UPDATE rotinas_so SET gatilho_pendente = '', atualizado_em = ? \
+                      WHERE id = ? AND gatilho_pendente = ?",
+                )
+                .bind(agora_ms)
+                .bind(r.id)
+                .bind(&r.gatilho_pendente)
+                .execute(&self.pool_nucleo)
+                .await;
+                continue;
+            };
+            let ult_ant = r.ultimo_gatilho_em;
+            let pend_bruto = r.gatilho_pendente.clone();
+            let cas = sqlx::query(
+                "UPDATE rotinas_so \
+                    SET gatilho_pendente = '', ultimo_gatilho_em = ?, total_gatilhos = total_gatilhos + 1, atualizado_em = ? \
+                  WHERE id = ? AND gatilho_pendente = ?",
+            )
+            .bind(agora_ms)
+            .bind(agora_ms)
+            .bind(r.id)
+            .bind(&pend_bruto)
+            .execute(&self.pool_nucleo)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            if cas.rows_affected() == 0 {
+                continue;
+            }
+            r.gatilho_pendente.clear();
+            match self
+                .host
+                .disparar_webhook_motor_novo(&item_id, &r, &g, agora_ms)
+                .await
+            {
+                Ok(ResultadoDisparoMotorNovo::Disparada) => {
+                    disparadas += 1;
+                }
+                Ok(ResultadoDisparoMotorNovo::Ocupada | ResultadoDisparoMotorNovo::Indisponivel)
+                | Err(_) => {
+                    self.reverter_disparo_gatilho_cas(r.id, ult_ant, agora_ms)
+                        .await;
+                    // Restaura o pendente sem perder avisos que tenham chegado durante a tentativa.
+                    let mut tx = match self.pool_nucleo.begin().await {
+                        Ok(t) => t,
+                        Err(_) => continue,
+                    };
+                    let atual: String = sqlx::query_scalar(
+                        "SELECT gatilho_pendente FROM rotinas_so WHERE id = ?",
+                    )
+                    .bind(r.id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                    let combinado = if let Some(mais_novo) = ler_gatilho(&atual) {
+                        Gatilho {
+                            nome: mais_novo.nome,
+                            dados: mais_novo.dados,
+                            em: mais_novo.em,
+                            juntados: mais_novo
+                                .juntados
+                                .saturating_add(1)
+                                .saturating_add(g.juntados),
+                        }
+                    } else {
+                        g
+                    };
+                    if let Ok(json_comb) = serde_json::to_string(&combinado) {
+                        let _ = sqlx::query(
+                            "UPDATE rotinas_so SET gatilho_pendente = ?, atualizado_em = ? WHERE id = ?",
+                        )
+                        .bind(&json_comb)
+                        .bind(agora_ms)
+                        .bind(r.id)
+                        .execute(&mut *tx)
+                        .await;
+                    }
+                    let _ = tx.commit().await;
+                }
+                Ok(ResultadoDisparoMotorNovo::Pausada | ResultadoDisparoMotorNovo::Suspensa) => {
+                    self.reverter_disparo_gatilho_cas(r.id, ult_ant, agora_ms)
+                        .await;
+                }
+            }
+        }
+        Ok(disparadas)
+    }
+
     pub async fn por_gatilho(
         &self,
         r: &RotinaLinha,
         g: &Gatilho,
         agora_ms: i64,
     ) -> Result<&'static str, Recusa> {
+        // Quando a rotina já está vinculada ao motor novo (`agenda_itens` com `dono_motor != 'antigo'`),
+        // o dono exclusivo é o motor novo — ignora `rotinas_so.ligada` (evita tanto o descarte falso
+        // quando o cadastro antigo foi desligado quanto a execução duplicada quando os dois seguem ligados).
+        if let Some((item_id, dono_motor, ai_ligada, ai_suspensa_por)) =
+            self.buscar_item_motor_novo(r.id).await
+            && dono_motor != "antigo"
+        {
+            return self
+                .por_gatilho_motor_novo(
+                    r,
+                    &item_id,
+                    &dono_motor,
+                    ai_ligada,
+                    &ai_suspensa_por,
+                    g,
+                    agora_ms,
+                )
+                .await;
+        }
+
         if !r.ligada {
             return Ok("pausada");
         }
@@ -3144,39 +3730,15 @@ impl ServicoRotinasSo {
                 let res = self
                     .iniciar_disparo(&pes, r, "gatilho", Some(g), "servidor", agora_ms)
                     .await?;
-                return Ok(if res.via == "suspensa" {
-                    "suspensa"
-                } else {
-                    "disparada"
+                return Ok(match res.via.as_str() {
+                    "suspensa" => "suspensa",
+                    "recusada_area" => "recusada_area",
+                    _ => "disparada",
                 });
             }
         }
 
-        let pend_atual: String =
-            sqlx::query_scalar("SELECT gatilho_pendente FROM rotinas_so WHERE id = ?")
-                .bind(r.id)
-                .fetch_optional(&self.pool_nucleo)
-                .await
-                .map_err(|e| Recusa::erro_interno(e.to_string()))?
-                .unwrap_or_default();
-        let antes = ler_gatilho(&pend_atual);
-        let novo = Gatilho {
-            nome: g.nome.clone(),
-            dados: g.dados.clone(),
-            em: g.em,
-            juntados: antes.map(|a| a.juntados + 1).unwrap_or(0),
-        };
-        let novo_json =
-            serde_json::to_string(&novo).map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        sqlx::query(
-            "UPDATE rotinas_so SET gatilho_pendente = ?, total_juntados = total_juntados + 1, atualizado_em = ? WHERE id = ?",
-        )
-        .bind(&novo_json)
-        .bind(agora_ms)
-        .bind(r.id)
-        .execute(&self.pool_nucleo)
-        .await
-        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        self.juntar_gatilho_pendente(r.id, g, agora_ms).await?;
         Ok("juntada")
     }
 
@@ -3347,10 +3909,40 @@ impl ServicoRotinasSo {
             agora_ms,
         )
         .await;
-        RespostaWebhook {
-            status: 202,
-            corpo: json!({ "ok": true, "situacao": situacao }),
+        let (status, ok, erro) = match situacao {
+            "disparada" | "juntada" => (202u16, true, None),
+            "pausada" => (
+                409u16,
+                false,
+                Some("Rotina pausada ou desligada; aviso descartado."),
+            ),
+            "suspensa" => (409u16, false, Some("Rotina suspensa; aviso descartado.")),
+            "recusada_area" => (
+                403u16,
+                false,
+                Some("Área da rotina indisponível; aviso descartado."),
+            ),
+            "sem_pessoa" => (
+                409u16,
+                false,
+                Some("Dono da rotina não encontrado; aviso descartado."),
+            ),
+            "indisponivel" => (
+                503u16,
+                false,
+                Some("Motor de execução indisponível; aviso descartado."),
+            ),
+            _ => (
+                500u16,
+                false,
+                Some("Falha interna ao processar aviso da rotina."),
+            ),
+        };
+        let mut corpo = json!({ "ok": ok, "situacao": situacao });
+        if let Some(msg) = erro {
+            corpo["erro"] = Value::String(msg.to_owned());
         }
+        RespostaWebhook { status, corpo }
     }
 
     /// Ciclo periódico (reentrância protegida por RAII `GuardaPasso`):
@@ -3450,6 +4042,44 @@ impl ServicoRotinasSo {
                     &pes, &r, &chave_ex, "falhou", 124, desde, agora_ms, &log_presa, agora_ms,
                 )
                 .await;
+        }
+
+        // 2b. Recuperar execuções órfãs em `entregando` (queda no meio da entrega ao agente)
+        let limite_entregando = agora_ms - 10 * MIN_MS;
+        let orfas_entregando = sqlx::query(
+            "SELECT id, rotina_id, chave FROM rotinas_execucoes \
+              WHERE estado = 'entregando' AND item_id IS NULL AND inicio <= ?",
+        )
+        .bind(limite_entregando)
+        .fetch_all(&self.pool_nucleo)
+        .await
+        .unwrap_or_default();
+        for ex in &orfas_entregando {
+            let ex_id: i64 = ex.try_get("id").unwrap_or(0);
+            let rid: i64 = ex.try_get("rotina_id").unwrap_or(0);
+            let ch: String = ex.try_get("chave").unwrap_or_default();
+            let _ = sqlx::query(
+                "UPDATE rotinas_execucoes \
+                  SET estado = 'falhou', codigo = 124, fim = ?, duracao_ms = MAX(0, ? - inicio), \
+                      cauda_log = CASE WHEN cauda_log = '' THEN 'Entrega interrompida antes de concluir.' ELSE cauda_log END \
+                  WHERE id = ? AND estado = 'entregando' AND item_id IS NULL",
+            )
+            .bind(agora_ms)
+            .bind(agora_ms)
+            .bind(ex_id)
+            .execute(&self.pool_nucleo)
+            .await;
+            if rid > 0 && !ch.is_empty() {
+                let _ = sqlx::query(
+                    "UPDATE rotinas_so SET rodando_desde = NULL, execucao_atual = '', atualizado_em = ? \
+                      WHERE id = ? AND execucao_atual = ?",
+                )
+                .bind(agora_ms)
+                .bind(rid)
+                .bind(&ch)
+                .execute(&self.pool_nucleo)
+                .await;
+            }
         }
 
         // 3. Disparar até 20 rotinas vencidas (CAS em proxima_em).
@@ -3565,6 +4195,9 @@ impl ServicoRotinasSo {
                     .await;
             }
         }
+
+        // 4b. Drenar gatilhos pendentes consolidados para rotinas já migradas ao motor novo.
+        let _ = self.drenar_gatilhos_pendentes_motor_novo(agora_ms).await;
 
         Ok(())
     }

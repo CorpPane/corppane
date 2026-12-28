@@ -8500,14 +8500,23 @@ impl RepositorioC6 {
             validar_elegibilidade_item_tx(&mut *conn, &item).await?;
 
             if req_origem_disparo == OrigemDisparoC6::Webhook
-                && item.autoridade != AutoridadeAgenda::App
+                && item.suspensa_por != MotivoSuspensaoItem::Nenhum
             {
-                return Err(ErroRepositorioC6::proibido(
-                    "agenda.webhook_autoridade_invalida",
-                    "Disparo por webhook exige autoridade = 'app'.",
+                return Err(ErroRepositorioC6::conflito(
+                    "agenda.item_suspenso_ou_desligado",
+                    "Item suspenso não é elegível para disparo por webhook.",
                 )
-                .com_regra("C6-06.5"));
+                .com_regra("C6-05.4"));
             }
+
+            // C6-06.5: disparo por webhook roda sempre com autoridade 'app' (nunca 'rotina' nem
+            // 'pessoa'), mesmo quando o item migrado (rotina_agente / script) tem autoridade
+            // 'rotina' para execuções por cron/manual. Satisfaz o CHECK de `agenda_execucoes_hist`.
+            let autoridade_efetiva = if req_origem_disparo == OrigemDisparoC6::Webhook {
+                AutoridadeAgenda::App
+            } else {
+                item.autoridade
+            };
 
             // Garante que a linha de lease existe (zero `INSERT OR REPLACE`).
             sqlx::query(
@@ -8625,7 +8634,7 @@ impl RepositorioC6 {
                     .bind(req_chave_disparo.as_str())
                     .bind(fencing_atual)
                     .bind(req_origem_disparo.as_str())
-                    .bind(item.autoridade.as_str())
+                    .bind(autoridade_efetiva.as_str())
                     .bind(i64::from(CODIGO_SAIDA_SEM_APROVACAO))
                     .bind(juntados)
                     .bind(req_sessao_id.as_deref())
@@ -8836,7 +8845,7 @@ impl RepositorioC6 {
             .bind(req_chave_disparo.as_str())
             .bind(fencing_token)
             .bind(req_origem_disparo.as_str())
-            .bind(item.autoridade.as_str())
+            .bind(autoridade_efetiva.as_str())
             .bind(juntados)
             .bind(req_sessao_id.as_deref())
             .bind(&item.no_id)
@@ -8872,7 +8881,7 @@ impl RepositorioC6 {
                     chave_disparo: req_chave_disparo.as_str().to_owned(),
                     fencing_token,
                     lease_expira_em: expira_em,
-                    autoridade: item.autoridade,
+                    autoridade: autoridade_efetiva,
                 }),
                 None,
             ))
