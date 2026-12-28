@@ -128,12 +128,28 @@ if [ "$criar_politica" = "1" ] && [ ! -f "$politica" ]; then
             print "[" out "]"
         }')
     pasta_esc=$(printf '%s' "$pasta_real" | sed 's/\\/\\\\/g; s/"/\\"/g')
+    teto_mem_mb=8192
+    if [ -r /proc/meminfo ]; then
+        mem_kb=$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || echo 0)
+        case "$mem_kb" in
+            ''|*[!0-9]*) mem_kb=0 ;;
+        esac
+        if [ "$mem_kb" -gt 0 ]; then
+            calc_mb=$(( (mem_kb / 1024) * 3 / 4 ))
+            if [ "$calc_mb" -gt 262144 ]; then
+                teto_mem_mb=262144
+            elif [ "$calc_mb" -gt 8192 ]; then
+                teto_mem_mb=$calc_mb
+            fi
+        fi
+    fi
     cat > "$politica" <<EOF
 # Gerado por scripts/instalar-servico.sh (edite para liberar mais pastas ou restringir modos).
 pastas_permitidas = ["$pasta_esc"]
 agentes_permitidos = $agentes_toml
 modos_permitidos = ["planejamento", "pergunta_sempre", "aceita_edicoes", "sem_permissao", "automatico"]
 teto_sessoes_acordadas = 0
+teto_memoria_no_mb = $teto_mem_mb
 abrir_sem_limites_impostos = true
 permitir_perfis_geridos = true
 permitir_login_no_agente = true

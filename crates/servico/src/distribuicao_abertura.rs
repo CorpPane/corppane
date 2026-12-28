@@ -150,6 +150,10 @@ pub struct Abertura<'a> {
     pub tipo: &'static str,
     /// Chave lógica da abertura (sem caminho, até 128).
     pub chave: &'a str,
+    /// Quando `true` (rotinas da VPS sem destino PC explícito), mantém a abertura na `Casa`
+    /// configurada da área (`Modo::Fixo`), esperando a vez nela em vez de redirecionar para um
+    /// nó secundário cujo disco pode não ter os arquivos/segredos locais da VPS.
+    pub fixar_casa: bool,
 }
 
 /// Por que não há nó.
@@ -653,6 +657,14 @@ pub async fn juntar(
         }
         None => (Modo::Automatico, None, false),
     };
+    let modo = if ab.fixar_casa
+        && modo == Modo::Automatico
+        && let Some(no_casa) = casa.as_ref()
+    {
+        Modo::Fixo(no_casa.clone())
+    } else {
+        modo
+    };
 
     // Sessões vivas: teto da área por nó e vagas em nós alheios. Só lê se algo usa.
     let precisa_sessoes = incluir_autorizados || ligados.values().any(|(_, t)| t.is_some());
@@ -1070,6 +1082,7 @@ pub(crate) async fn abrir_pela_rota(
             no_referencia: None,
             tipo: "abertura",
             chave: &chave,
+            fixar_casa: d["primeiro_pedido"]["origem"].as_str() == Some("rotina"),
         },
     ) else {
         return Err(ErroApi::invalido("Falta no."));

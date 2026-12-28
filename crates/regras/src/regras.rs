@@ -1783,13 +1783,19 @@ impl ServicoRegras {
             self.area_efetiva(&pes.area_trabalho).to_owned()
         };
 
-        // R11: só valida modelo/esforço quando enviados explicitamente nesta requisição
+        // R11: só valida modelo/esforço quando enviados explicitamente nesta requisição.
+        // Rotinas, tarefas, respostas de dúvida e itens do sistema sem modelo explícito NUNCA
+        // herdam `pes.modelo_tarefa`/`pes.esforco_tarefa` (escolha temporária da caixa manual,
+        // #103259); seguem a regra do funcionário/equipe.
+        let herda_padrao_caixa = matches!(entrada.origem.as_deref(), None | Some("") | Some("manual"));
         let mod_ped = match &entrada.modelo_tarefa {
             Some(v) => validar_modelo_tarefa(v).map_err(Recusa::entrada_invalida)?,
+            None if !herda_padrao_caixa => String::new(),
             None => pes.modelo_tarefa.clone(),
         };
         let esf_ped = match &entrada.esforco_tarefa {
             Some(v) => validar_esforco_tarefa(v).map_err(Recusa::entrada_invalida)?,
+            None if !herda_padrao_caixa => String::new(),
             None => pes.esforco_tarefa.clone(),
         };
 
@@ -2241,11 +2247,11 @@ impl ServicoRegras {
 
         let mod_ped = match &entrada.modelo_tarefa {
             Some(v) => validar_modelo_tarefa(v).map_err(Recusa::entrada_invalida)?,
-            None => pes.modelo_tarefa.clone(),
+            None => String::new(),
         };
         let esf_ped = match &entrada.esforco_tarefa {
             Some(v) => validar_esforco_tarefa(v).map_err(Recusa::entrada_invalida)?,
-            None => pes.esforco_tarefa.clone(),
+            None => String::new(),
         };
         let modo_norm = match entrada.modo.as_ref() {
             Some(v) => validar_modo_item(v).map_err(Recusa::entrada_invalida)?,
@@ -5391,6 +5397,7 @@ impl ServicoRegras {
                 &EntradaCriarItem {
                     texto: txt_pedido,
                     area: Some(area_duv),
+                    origem: Some("duvida".to_owned()),
                     ..Default::default()
                 },
                 true,
@@ -6209,6 +6216,7 @@ impl ServicoRegras {
                     area: Some(area_duv),
                     funcionario_id: conv.funcionario_id,
                     startup_id: conv.startup_id,
+                    origem: Some("duvida".to_owned()),
                     autoridade: Some("pessoa".to_owned()),
                     ..Default::default()
                 },
@@ -9482,5 +9490,94 @@ mod testes_rotina_sem_harness_de_rotina {
             Some(&com_rotinas),
         );
         assert_eq!(r5.harness, "antigravity");
+    }
+
+    #[tokio::test]
+    async fn rotina_tarefa_e_duvida_nao_herdam_modelo_da_caixa_manual() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let bancos = abrir_conjunto_bancos(dir.path()).await?;
+        let t0 = 1_760_000_000_000_i64;
+        let cfg = ConfigRegras {
+            area_casa: "trabalho".to_owned(),
+            areas: vec![AreaDefinicao {
+                id: "trabalho".to_owned(),
+                nome: "Trabalho".to_owned(),
+                caminho: "/srv/trabalho".to_owned(),
+                membros: vec!["leo".to_owned()],
+            }],
+            ..ConfigRegras::default()
+        };
+        let svc = ServicoRegras::novo(
+            bancos.nucleo.pool.clone(),
+            bancos.eventos.pool.clone(),
+            cfg,
+            None,
+        )
+        .com_harness_rotinas(vec!["claude".to_owned(), "antigravity".to_owned()]);
+        let leo = PessoaAgenda {
+            email: "leo@ex.com".to_owned(),
+            nome: "Leo".to_owned(),
+            usuario: "leo".to_owned(),
+            via: "app_hmac".to_owned(),
+            eh_ponte: true,
+        };
+        let _ = svc.tocar_pessoa(&leo, t0).await?;
+        sqlx::query("UPDATE pessoas SET usuario = 'leo', modelo_tarefa = 'antigravity/gemini-4-neon', esforco_tarefa = 'xhigh' WHERE email = 'leo@ex.com'")
+            .execute(&bancos.nucleo.pool)
+            .await?;
+
+        // 1) Rotina sem modelo explícito não herda modelo_tarefa/esforco_tarefa da caixa manual
+        let rot = svc
+            .criar_item(
+                &leo,
+                &EntradaCriarItem {
+                    texto: "Rodar rotina de suporte".to_owned(),
+                    origem: Some("rotina".to_owned()),
+                    autoridade: Some("app".to_owned()),
+                    ..Default::default()
+                },
+                false,
+                t0 + 10,
+            )
+            .await?;
+        let it_rot = svc.um_item("leo@ex.com", rot.id).await?;
+        assert_eq!(it_rot.modelo_tarefa, "");
+        assert_eq!(it_rot.esforco_tarefa, "");
+
+        // 2) Resposta de dúvida/tarefa sem modelo explícito também não herda
+        let duv = svc
+            .criar_item(
+                &leo,
+                &EntradaCriarItem {
+                    texto: "Resposta à dúvida #103253".to_owned(),
+                    origem: Some("duvida".to_owned()),
+                    ..Default::default()
+                },
+                false,
+                t0 + 20,
+            )
+            .await?;
+        let it_duv = svc.um_item("leo@ex.com", duv.id).await?;
+        assert_eq!(it_duv.modelo_tarefa, "");
+        assert_eq!(it_duv.esforco_tarefa, "");
+
+        // 3) Pedido manual sem override na requisição segue herdando a preferência da caixa
+        let man = svc
+            .criar_item(
+                &leo,
+                &EntradaCriarItem {
+                    texto: "Pedido manual".to_owned(),
+                    ..Default::default()
+                },
+                false,
+                t0 + 30,
+            )
+            .await?;
+        let it_man = svc.um_item("leo@ex.com", man.id).await?;
+        assert_eq!(it_man.modelo_tarefa, "antigravity/gemini-4-neon");
+        assert_eq!(it_man.esforco_tarefa, "xhigh");
+
+        bancos.fechar().await;
+        Ok(())
     }
 }

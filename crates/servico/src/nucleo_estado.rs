@@ -6336,6 +6336,7 @@ impl HostFiscalSubidas for HostFiscalReal {
             let ent = EntradaCriarItem {
                 texto: texto.to_owned(),
                 area: area.map(str::to_owned),
+                origem: Some("sistema".to_owned()),
                 ..EntradaCriarItem::default()
             };
             self.fonte

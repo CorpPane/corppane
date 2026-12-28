@@ -1317,6 +1317,7 @@ async fn abrir_distribuido(
             no_referencia,
             tipo,
             chave: &chave,
+            fixar_casa: d["primeiro_pedido"]["origem"].as_str() == Some("rotina"),
         },
     )?;
     let sem_no = |m: &str| {

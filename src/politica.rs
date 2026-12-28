@@ -88,8 +88,28 @@ fn teto_sessoes_padrao() -> u32 {
 fn teto_mem_sessao_padrao() -> u64 {
     2048
 }
+/// Calcula o teto padrão de memória do nó (MiB) como 75% da RAM total informada em `/proc/meminfo`,
+/// com piso de 8192 MiB e teto de 262144 MiB (fallback 8192 MiB se ilegível).
+fn teto_mem_no_de_meminfo(meminfo: &str) -> u64 {
+    let kb = meminfo
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))
+        .and_then(|resto| resto.split_whitespace().next())
+        .and_then(|n| n.parse::<u64>().ok());
+    match kb {
+        Some(k) if k > 0 => {
+            let mb = k / 1024;
+            let tres_quartos = mb.saturating_mul(3) / 4;
+            tres_quartos.clamp(8192, 262_144)
+        }
+        _ => 8192,
+    }
+}
+
 fn teto_mem_no_padrao() -> u64 {
-    8192
+    std::fs::read_to_string("/proc/meminfo")
+        .map(|s| teto_mem_no_de_meminfo(&s))
+        .unwrap_or(8192)
 }
 
 impl ArquivoPolitica {
@@ -746,5 +766,14 @@ mod testes {
         assert_eq!(v["valida"], false);
         assert!(v["motivo"].as_str().unwrap().contains("recusa"));
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn teto_memoria_no_padrao_escala_com_ram_do_host() {
+        assert_eq!(teto_mem_no_de_meminfo("MemTotal:        4096000 kB\n"), 8192);
+        assert_eq!(teto_mem_no_de_meminfo("MemTotal:       16777216 kB\n"), 12288);
+        assert_eq!(teto_mem_no_de_meminfo("MemTotal:       33554432 kB\n"), 24576);
+        assert_eq!(teto_mem_no_de_meminfo("MemTotal:       67108864 kB\n"), 49152);
+        assert_eq!(teto_mem_no_de_meminfo("invalido"), 8192);
     }
 }
