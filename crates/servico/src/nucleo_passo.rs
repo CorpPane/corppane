@@ -125,6 +125,10 @@ pub struct PedidoEntregaConversa {
     pub texto: String,
     pub como_pessoa: bool,
     pub de_agente: bool,
+    /// Avulso ou evento único: o agendado dispara só esta vez. Série (`repetir > 0`) e rotina
+    /// contínua (`evento_sempre`) vêm com `false` (`agendados::volta_a_disparar`). Com
+    /// `de_agente`, é o lembrete que a conversa deixou para si mesma; sem isto, é rotina.
+    pub ocorrencia_unica: bool,
 }
 
 pub type FutEntrega<'a> = Pin<Box<dyn Future<Output = EntregaConversa> + Send + 'a>>;
@@ -1418,6 +1422,7 @@ async fn drenar_agendados(
             Ok(ResultadoDisparoAgendado::Abrir {
                 como_pessoa,
                 de_agente,
+                ocorrencia_unica,
                 sessao,
                 texto,
                 ..
@@ -1437,6 +1442,7 @@ async fn drenar_agendados(
                             texto,
                             como_pessoa,
                             de_agente,
+                            ocorrencia_unica,
                         };
                         env.entregar(&pedido).await
                     }

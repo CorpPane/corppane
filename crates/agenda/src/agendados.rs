@@ -331,6 +331,12 @@ pub enum ResultadoDisparoAgendado {
     Abrir {
         como_pessoa: bool,
         de_agente: bool,
+        /// Avulso ou evento único: esta é a única vez que o agendado dispara. Série
+        /// (`repetir > 0`) e rotina contínua (`evento_sempre`) vêm com `false`
+        /// ([`volta_a_disparar`]). Quem entrega usa isto para separar o lembrete que a
+        /// conversa deixou para si mesma da rotina. Ausente, vale `false`: na dúvida é rotina.
+        #[serde(default)]
+        ocorrencia_unica: bool,
         agente: String,
         sessao: String,
         titulo: String,
@@ -346,6 +352,14 @@ pub enum ResultadoDisparoAgendado {
         sessao: String,
         titulo: String,
     },
+}
+
+/// Série (`repetir > 0`) ou rotina contínua (`evento_sempre`): o agendado que volta a disparar
+/// depois desta ocorrência. Avulso e evento único disparam uma vez só. É a divisão da recusa
+/// permanente (pular a ocorrência ou encerrar) e a que separa a rotina do lembrete na entrega
+/// à conversa (`ResultadoDisparoAgendado::Abrir::ocorrencia_unica`).
+pub fn volta_a_disparar(a: &AgendadoLinha) -> bool {
+    (!a.evento.is_empty() && a.evento_sempre) || (a.evento.is_empty() && a.repetir > 0)
 }
 
 /// Próximo agendado pendente indexado por `conversa_id`.
@@ -2196,6 +2210,7 @@ impl ServicoAgendados {
             ResultadoDisparoAgendado::Abrir {
                 como_pessoa,
                 de_agente,
+                ocorrencia_unica: _,
                 agente,
                 sessao,
                 titulo,
@@ -2384,6 +2399,7 @@ impl ServicoAgendados {
             return Ok(ResultadoDisparoAgendado::Abrir {
                 como_pessoa,
                 de_agente: a.de_agente,
+                ocorrencia_unica: !volta_a_disparar(&a),
                 agente: c.agente,
                 sessao: c.sessao.unwrap_or_default(),
                 titulo: c.titulo,
@@ -2439,9 +2455,7 @@ impl ServicoAgendados {
                 // "Sua conta não tem usuário local") não pode voltar no mesmo `quando` e travar
                 // o lote `LIMIT 50`. Avulso ou evento único encerra; série (`repetir > 0`) pula
                 // só esta ocorrência via `proxima_vez`; `evento_sempre` volta para `armado`.
-                if (!a.evento.is_empty() && a.evento_sempre)
-                    || (a.evento.is_empty() && a.repetir > 0)
-                {
+                if volta_a_disparar(&a) {
                     self.pular_recusado(p, &a, &e.mensagem, agora_ms).await;
                     Err(RecusaAgendado::pulado(e))
                 } else {
@@ -2729,7 +2743,7 @@ impl ServicoAgendados {
         if a.estado != "mandando" {
             return Err(Recusa::conflito("Esse agendado não estava sendo mandado."));
         }
-        if (!a.evento.is_empty() && a.evento_sempre) || (a.evento.is_empty() && a.repetir > 0) {
+        if volta_a_disparar(&a) {
             self.pular_recusado(p, &a, motivo, agora_ms).await;
             Ok(TipoRecusaAgendado::Pulado)
         } else {
