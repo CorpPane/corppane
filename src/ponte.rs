@@ -2,9 +2,10 @@
 //! contrato, seção 7).
 //!
 //! O agente sobe `motor ponte-mcp --sessao S --servidor N` como servidor MCP
-//! stdio. Esse processo só copia bytes entre a entrada e saída padrão e um
-//! soquete Unix `0600` numa pasta `0700` (no Linux; o ponto local e a
-//! conferência ficam em `sistema::ponte`). O motor, do outro lado do soquete,
+//! stdio. Esse processo passa as mensagens entre a entrada e saída padrão e um
+//! soquete Unix `0600` numa pasta `0700`, e religa quando o motor reinicia
+//! (`ponte_cliente`; no Linux, o ponto local e a conferência ficam em
+//! `sistema::ponte`). O motor, do outro lado do soquete,
 //! confere o usuário de quem conecta (`SO_PEERCRED`), barra ferramenta fora
 //! do escopo e repassa ao servidor de ferramentas por Streamable HTTP sobre
 //! TLS estrito, acrescentando `Authorization: Bearer <credencial>`. A
@@ -30,6 +31,7 @@ use crate::armazenamento::agora_ms;
 use crate::caminhos::{self, Pastas};
 use crate::http;
 use crate::nucleo::Motor;
+use crate::ponte_cliente;
 
 struct EntradaPronta {
     tx: watch::Sender<Option<Instant>>,
@@ -638,12 +640,22 @@ fn mensagens_da_resposta(r: &http::Resposta) -> Vec<Value> {
     }
 }
 
-/// `motor ponte-mcp --sessao S --servidor N`: copia stdio ↔ ponto local.
+/// `motor ponte-mcp --sessao S --servidor N`: o lado do agente da ponte.
 pub fn rodar_cliente(pastas: &Pastas, sessao: &str, servidor: &str) -> std::io::Result<()> {
     let p = caminho_soquete(pastas, sessao, servidor);
-    #[cfg(unix)]
-    validar_pai_e_soquete_cliente(&p)?;
-    Local::rodar_cliente(&p)
+    let ligar = || {
+        // Em toda ligação, e não só na primeira: o motor pode ter recriado a
+        // pasta e o soquete enquanto esteve fora.
+        #[cfg(unix)]
+        validar_pai_e_soquete_cliente(&p)?;
+        Local::ligar_cliente(&p)
+    };
+    ponte_cliente::rodar(
+        std::io::stdin(),
+        std::io::stdout(),
+        ligar,
+        ponte_cliente::Prazos::default(),
+    )
 }
 
 #[cfg(test)]
