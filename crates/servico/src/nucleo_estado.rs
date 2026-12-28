@@ -5725,6 +5725,7 @@ impl HostAgendados for HostAgendaReal {
                 esforco_tarefa: (!pedido.esforco_tarefa.is_empty())
                     .then_some(pedido.esforco_tarefa),
                 forcar_modelo: pedido.forcar_modelo,
+                nova_conversa: pedido.nova_conversa,
                 origem: pedido.origem_rotina.then(|| "rotina".to_owned()),
                 autoridade: (!pedido.autoridade.is_empty()).then_some(pedido.autoridade),
                 ..EntradaCriarItem::default()

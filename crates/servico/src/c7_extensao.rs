@@ -2189,6 +2189,7 @@ async fn caixa(State(srv): State<Arc<Srv>>, uri: Uri, cab: HeaderMap, corpo: Byt
             funcionario_id,
             startup_id: None,
             forcar_modelo: false,
+            nova_conversa: false,
             area: Some(area_id.clone()),
             origem: Some("extensao_chrome".to_owned()),
             autoridade: Some("pessoa".to_owned()),
