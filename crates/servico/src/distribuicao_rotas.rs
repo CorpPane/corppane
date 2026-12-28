@@ -25,6 +25,7 @@
 //! O Nível 3 do C3 exige administrador (`auth.nivel3_requer_administrador`): dono que não é
 //! administrador não liga nó a área nesta fatia (pergunta aberta 9 do desenho).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::Router;
@@ -37,13 +38,14 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
 
-use crate::Srv;
 use crate::api::{ErroApi, ler_no};
 use crate::autenticacao::Ator;
+use crate::banco::NOS;
+use crate::canal::No;
 use crate::config::{Papel, TipoAtor, validar_area_id};
 use crate::i2_comum::{exigir_acao, exigir_humano, exigir_nivel3, json_corpo};
 use crate::seguranca::{Credencial, Identidade};
-use crate::util;
+use crate::{Publico, Srv, util};
 
 /// Rotas `/api/v1` desta fatia (método, caminho), na mesma ordem do bloco de `api_v1::ROTAS`.
 pub const ROTAS: &[(&str, &str)] = &[
@@ -795,6 +797,312 @@ pub(crate) async fn vincular_areas_padrao_do_no(srv: &Srv, no_id: &str, retrato:
     }
 }
 
+/// Extrai provedores do catálogo instalados e permitidos pela política a partir do retrato completo
+/// `no.estado` (retorna vazio no sinal de vida reduzido de 30 s ou com política inválida).
+pub(crate) fn extrair_agentes_instalados_permitidos(retrato: &Value) -> Vec<String> {
+    if retrato
+        .get("politica")
+        .and_then(|p| p.get("valida"))
+        .and_then(Value::as_bool)
+        == Some(false)
+        || retrato
+            .get("politica")
+            .and_then(|p| p.get("erro"))
+            .and_then(Value::as_str)
+            .is_some()
+    {
+        return Vec::new();
+    }
+    let Some(agentes) = retrato.get("agentes").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let permitidos: Option<BTreeSet<&str>> = retrato
+        .get("politica")
+        .and_then(|p| p.get("agentes_permitidos"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect());
+    let mut out = BTreeSet::new();
+    for item in agentes {
+        if item.get("instalado").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(ag) = item.get("agente").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        if ag.is_empty() || !crate::agentes_catalogo::provedor_valido(ag) {
+            continue;
+        }
+        if let Some(ref lista) = permitidos
+            && !lista.contains(ag)
+        {
+            continue;
+        }
+        out.insert(ag.to_owned());
+    }
+    out.into_iter().collect()
+}
+
+/// Provedores instalados num nó extra que já têm conta de assinatura (`login_assinatura`) pronta
+/// em outro nó, mas ainda não têm perfil pronto neste nó nem conta portável (`chave_api`/`sem_conta`).
+pub(crate) fn provedores_assinatura_faltando_no_no(
+    instalados: &[String],
+    prontos_outros_nos: &[String],
+    prontos_neste_no: &[String],
+    portaveis: &[String],
+) -> Vec<String> {
+    let outros: BTreeSet<&str> = prontos_outros_nos.iter().map(String::as_str).collect();
+    let neste: BTreeSet<&str> = prontos_neste_no.iter().map(String::as_str).collect();
+    let port: BTreeSet<&str> = portaveis.iter().map(String::as_str).collect();
+    let mut faltando = BTreeSet::new();
+    for ag in instalados {
+        let s = ag.as_str();
+        if outros.contains(s) && !neste.contains(s) && !port.contains(s) {
+            faltando.insert(ag.clone());
+        }
+    }
+    faltando.into_iter().collect()
+}
+
+async fn retirar_avisos_prontidao(srv: &Srv, dono: &str, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
+    let Some(nucleo) = srv.nucleo.get() else {
+        return;
+    };
+    let agora = util::agora_unix();
+    let mut retirou = false;
+    for id in ids {
+        if nucleo.c6.marcar_aviso_lido(dono, id, agora).await.is_ok() {
+            retirou = true;
+            srv.avisar(
+                "por_ti.aviso",
+                json!({ "tipo": "lido", "aviso_id": id }),
+                Publico::Pessoa(dono.to_owned()),
+            );
+        }
+    }
+    if retirou {
+        crate::i2_manutencao::cutucar_dreno(srv);
+    }
+}
+
+/// Quando o cliente opera com 2+ nós ativos e `[distribuicao] ligada = true`, confere se o nó
+/// recém-hidratado já tem conta pronta para os provedores instalados cuja conta no restante da
+/// instalação é `login_assinatura` (que não pode ser copiada entre máquinas).
+///
+/// Emite um único aviso deduplicado no sino apontando para `/configuracoes/agentes` e o limpa
+/// automaticamente assim que o login (ou uma chave de API portável) ficar disponível no nó.
+pub(crate) async fn conferir_prontidao_distribuicao_no(srv: &Srv, no_id: &str, retrato: &Value) {
+    if !srv.cfg.distribuicao.ligada || !util::id_valido(no_id) {
+        return;
+    }
+    let Some(nucleo) = srv.nucleo.get() else {
+        return;
+    };
+    let instalados = extrair_agentes_instalados_permitidos(retrato);
+    if instalados.is_empty() {
+        return;
+    }
+    let Ok(no) = ler_no(srv, no_id) else {
+        return;
+    };
+    if no.estado != "ativo" {
+        return;
+    }
+    let ativos_do_dono = srv
+        .banco
+        .listar::<No>(NOS)
+        .ok()
+        .map(|lista| {
+            lista
+                .into_iter()
+                .filter(|(_, n)| n.dono == no.dono && n.estado == "ativo")
+                .count()
+        })
+        .unwrap_or(0);
+    if ativos_do_dono < 2 {
+        return;
+    }
+    let pool = srv.banco.pool_nucleo();
+    let mut habilitados = Vec::with_capacity(instalados.len());
+    for ag in instalados {
+        let desligado = crate::agentes_contas::estado_provedor_no_no(pool, no_id, &ag)
+            .await
+            .map(|(d, _, _)| d)
+            .unwrap_or(false);
+        if !desligado {
+            habilitados.push(ag);
+        }
+    }
+    let portaveis: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT c.provedor FROM agentes_contas c \
+           JOIN agentes_contas_alcance v ON v.conta_id = c.conta_id AND v.pessoa = ?1 \
+          WHERE NOT (c.escopo_conta = 'pessoal' AND COALESCE(c.dono_pessoa, '') != ?1) \
+            AND c.ciclo != 'removendo' \
+            AND c.pausada = 0 \
+            AND c.estado_conta = 'ativa' \
+            AND c.tipo IN ('chave_api', 'sem_conta')",
+    )
+    .bind(&no.dono)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let perfis_prontos: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT c.provedor, p.no_id FROM agentes_contas c \
+           JOIN agentes_contas_alcance v ON v.conta_id = c.conta_id AND v.pessoa = ?1 \
+           JOIN agentes_contas_perfis p ON p.conta_id = c.conta_id \
+          WHERE NOT (c.escopo_conta = 'pessoal' AND COALESCE(c.dono_pessoa, '') != ?1) \
+            AND c.ciclo != 'removendo' \
+            AND c.pausada = 0 \
+            AND c.estado_conta = 'ativa' \
+            AND c.tipo = 'login_assinatura' \
+            AND p.estado_local = 'pronto'",
+    )
+    .bind(&no.dono)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    let mut prontos_neste_no = Vec::new();
+    let mut prontos_outros_nos = Vec::new();
+    for (prov, nid) in perfis_prontos {
+        if nid == no_id {
+            prontos_neste_no.push(prov);
+        } else {
+            prontos_outros_nos.push(prov);
+        }
+    }
+    let faltando = provedores_assinatura_faltando_no_no(
+        &habilitados,
+        &prontos_outros_nos,
+        &prontos_neste_no,
+        &portaveis,
+    );
+    let origem_id = format!("dist-no:{no_id}");
+    let abertos: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, chave_dedupe FROM avisos_central \
+          WHERE origem_tipo = 'sistema' AND origem_id = ?1 AND destinatario = ?2 \
+            AND lido_em IS NULL \
+          ORDER BY criado_em ASC LIMIT 50",
+    )
+    .bind(&origem_id)
+    .bind(&no.dono)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+    if faltando.is_empty() {
+        let ids: Vec<String> = abertos.into_iter().map(|(id, _)| id).collect();
+        retirar_avisos_prontidao(srv, &no.dono, &ids).await;
+        return;
+    }
+    let chave: String = format!("dist-sem-login:{no_id}:{}", faltando.join(","))
+        .chars()
+        .take(128)
+        .collect();
+    let obsoletos: Vec<String> = abertos
+        .iter()
+        .filter(|(_, c)| c != &chave)
+        .map(|(id, _)| id.clone())
+        .collect();
+    retirar_avisos_prontidao(srv, &no.dono, &obsoletos).await;
+    let ja_avisado: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM avisos_central \
+          WHERE origem_tipo = 'sistema' AND origem_id = ?1 AND destinatario = ?2 \
+            AND chave_dedupe = ?3 LIMIT 1",
+    )
+    .bind(&origem_id)
+    .bind(&no.dono)
+    .bind(&chave)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    if ja_avisado.is_some() {
+        return;
+    }
+    let acesso_ok: Option<String> = sqlx::query_scalar(
+        "SELECT pessoa FROM auth_contas \
+          WHERE pessoa = ?1 AND estado = 'ativa' AND escopo_acesso = 'completo'",
+    )
+    .bind(&no.dono)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    if acesso_ok.is_none() {
+        return;
+    }
+    let nome_no = no
+        .nome
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&no.maquina);
+    let lista = faltando.join(", ");
+    let titulo: String = format!("Nó {nome_no} pronto, mas sem login de assinatura ({lista})")
+        .chars()
+        .take(140)
+        .collect();
+    let detalhe: String = format!(
+        "O nó {nome_no} tem {lista} instalado(s), mas contas de assinatura não são copiadas \
+         entre máquinas. Conecte uma conta (ou chave de API) neste nó em Configurações › Agentes \
+         para ele receber sessões automaticamente."
+    )
+    .chars()
+    .take(300)
+    .collect();
+    use nucleo_agenda::c6::avisos::GravidadeAviso;
+    use nucleo_agenda::c6::redacao::RedatorSegredos;
+    use nucleo_agenda::c6::repositorio::{NovoAvisoC6, ResultadoEmissaoAvisoC6};
+    let req = NovoAvisoC6 {
+        destinatario: no.dono.clone(),
+        area_id: None,
+        origem_tipo: "sistema".to_owned(),
+        origem_id: origem_id.chars().take(128).collect(),
+        categoria_push: "aviso".to_owned(),
+        gravidade: GravidadeAviso::Atencao,
+        chave_dedupe: chave,
+        titulo,
+        detalhe,
+        rota_destino: Some("/configuracoes/agentes".to_owned()),
+        silencioso: false,
+        origem_taxa: None,
+        agora_s: util::agora_unix(),
+    };
+    if let Ok(ResultadoEmissaoAvisoC6::Aceito {
+        aviso,
+        deduplicado,
+        contadores,
+        ..
+    }) = nucleo.c6.emitir_aviso(&req, &RedatorSegredos::novo()).await
+    {
+        crate::i2_manutencao::cutucar_dreno(srv);
+        srv.avisar(
+            "por_ti.aviso",
+            json!({
+                "tipo": if deduplicado { "atualizado" } else { "novo" },
+                "aviso_id": aviso.id,
+                "ref": aviso.ref_push,
+                "gravidade": aviso.gravidade.as_str(),
+                "nao_lidos_total": contadores.nao_lidos_total,
+            }),
+            Publico::Pessoa(no.dono.clone()),
+        );
+        srv.avisar(
+            "aviso.criado",
+            json!({
+                "id": aviso.id,
+                "origem_tipo": "sistema",
+                "origem_id": origem_id,
+                "gravidade": "atencao",
+                "titulo": aviso.titulo,
+                "rota_destino": aviso.rota_destino,
+            }),
+            Publico::Pessoa(no.dono.clone()),
+        );
+    }
+}
+
 #[cfg(test)]
 mod testes {
     #![allow(clippy::unwrap_used)]
@@ -911,5 +1219,58 @@ mod testes {
         assert!(
             escolher_vinculos_padrao(&["relativo/trabalho".to_owned()], &areas).is_empty()
         );
+    }
+
+    #[test]
+    fn provedores_assinatura_faltando_detecta_so_quando_nao_ha_portavel_nem_pronto() {
+        let instalados = vec![
+            "antigravity".to_owned(),
+            "claude".to_owned(),
+            "opencode".to_owned(),
+        ];
+        let outros = vec!["antigravity".to_owned(), "claude".to_owned()];
+        let neste = vec!["antigravity".to_owned()];
+        let portaveis = vec!["opencode".to_owned()];
+
+        // antigravity já pronto neste nó; opencode já tem chave_api; só claude falta.
+        assert_eq!(
+            provedores_assinatura_faltando_no_no(&instalados, &outros, &neste, &portaveis),
+            vec!["claude".to_owned()]
+        );
+
+        // Se claude também tiver chave_api portável, não há nada faltando.
+        let portaveis_com_claude = vec!["opencode".to_owned(), "claude".to_owned()];
+        assert!(
+            provedores_assinatura_faltando_no_no(&instalados, &outros, &neste, &portaveis_com_claude)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn extrair_agentes_instalados_permitidos_respeita_politica_e_instalado() {
+        let retrato = json!({
+            "agentes": [
+                {"agente": "claude", "instalado": true},
+                {"agente": "antigravity", "instalado": true},
+                {"agente": "codex", "instalado": false}
+            ],
+            "politica": {
+                "valida": true,
+                "agentes_permitidos": ["claude", "codex"]
+            }
+        });
+        assert_eq!(
+            extrair_agentes_instalados_permitidos(&retrato),
+            vec!["claude".to_owned()]
+        );
+
+        let invalida = json!({
+            "agentes": [{"agente": "claude", "instalado": true}],
+            "politica": {"valida": false, "erro": "permissao"}
+        });
+        assert!(extrair_agentes_instalados_permitidos(&invalida).is_empty());
+
+        // Sinal de vida reduzido (sem `agentes`) retorna vazio sem erro.
+        assert!(extrair_agentes_instalados_permitidos(&json!({"carga": {}})).is_empty());
     }
 }

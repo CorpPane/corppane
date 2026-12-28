@@ -7,7 +7,7 @@
 #   1. Se receber --pedido <json> (gatilho systemd), lê os parâmetros e remove o arquivo-gatilho.
 #   2. Atualiza o repositório Git (`git fetch -- <remoto> <branch>`) e verifica se há commits novos.
 #   3. Compila `servico` (e `motor`, salvo --sem-motor) em modo release SEM tirar o serviço do ar.
-#   4. Faz backup com timestamp dos binários atuais e dos bancos SQLite (`.backup` quando `sqlite3` existe).
+#   4. Faz backup com timestamp dos binários atuais e dos bancos SQLite (`VACUUM INTO`, com fallback `.backup`).
 #   5. Troca os binários de forma atômica, reinicia o(s) serviço(s) systemd e confere `/saude`.
 #   6. Se o `/saude` não responder HTTP 200 dentro do prazo, restaura binários + bancos e sobe a versão anterior.
 #
@@ -232,7 +232,13 @@ else
       [ -f "$db" ] || continue
       nome="$(basename "$db")"
       if command -v sqlite3 >/dev/null 2>&1; then
-        sqlite3 "$db" ".timeout 10000" ".backup '$BACKUP_DIR/bancos/$nome'"
+        # VACUUM INTO cria snapshot consistente em passo único mesmo sob escrita WAL intensa
+        # (evita livelock do `.backup`, que reinicia da página 1 a cada commit concorrente).
+        rm -f "$BACKUP_DIR/bancos/$nome"
+        if ! sqlite3 "$db" "PRAGMA busy_timeout=15000; VACUUM INTO '$BACKUP_DIR/bancos/$nome';" 2>/dev/null; then
+          rm -f "$BACKUP_DIR/bancos/$nome"
+          sqlite3 "$db" ".timeout 15000" ".backup '$BACKUP_DIR/bancos/$nome'"
+        fi
       else
         cp -a "$db" "$BACKUP_DIR/bancos/$nome"
         [ -f "${db}-wal" ] && cp -a "${db}-wal" "$BACKUP_DIR/bancos/${nome}-wal"

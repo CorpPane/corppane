@@ -1641,6 +1641,7 @@ pub(crate) async fn estado_no(
             guardar_retrato_completo(&srv, &no, &v["resultado"]);
             crate::nos_metricas::registrar_de_no_estado(&srv, &no, &v["resultado"]).await;
             crate::distribuicao_rotas::vincular_areas_padrao_do_no(&srv, &no, &v["resultado"]).await;
+            crate::distribuicao_rotas::conferir_prontidao_distribuicao_no(&srv, &no, &v["resultado"]).await;
             Ok(resposta_ok(&v))
         }
         Err(r) => Ok(*r),

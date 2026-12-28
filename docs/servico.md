@@ -90,6 +90,11 @@ lote_recifra = 50 # caracteres recusa a subida. Trocar: grava cofre-v2.key,
 # repo_branch = "main"
 # gatilho_atualizacao = "/var/lib/corppane/prod/atualizar-pedido.json"
 
+# [distribuicao] # recomendado quando houver 2+ nós (docs/distribuicao-entre-nos.md)
+# ligada = true # hidrata no.estado ao conectar, vincula áreas padrão e avisa se faltar login em nó extra
+# max_nos_por_abertura = 3 # tenta até 3 nós em recusa antes de criar sessão
+# balancear_ocupado = true # (padrão true) redistribui novas sessões quando a Casa está ocupada e outro nó está livre
+
 [[token]]
 resumo = "sha256:<64 hex>" # só o resumo; CM-3.1: apenas tipo_ator = "servico" em produção
 pessoa = "robo-ci"

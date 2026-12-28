@@ -148,13 +148,28 @@ else
 fi
 
 echo
-echo "4. Adaptadores e CLIs de IA no PATH"
+echo "4. Adaptadores e CLIs de IA (PATH e pastas padrão do CorpPane)"
 ACHOU_AGENTE=0
 for bin in claude-agent-acp claude opencode codex-acp gemini antigravity dsh; do
-  if command -v "$bin" >/dev/null 2>&1; then
+  CAMINHO_BIN="$(command -v "$bin" 2>/dev/null || true)"
+  if [ -z "$CAMINHO_BIN" ]; then
+    for cand in \
+      "$HOME/.local/bin/$bin" \
+      "$HOME/.npm-global/bin/$bin" \
+      "$HOME/.opencode/bin/$bin" \
+      "$HOME/.antigravity/bin/$bin" \
+      "/usr/local/lib/motor-clis/bin/$bin" \
+      "/opt/corppane/adaptadores/bin/$bin" \
+      "/opt/corppane/adaptadores/$bin/$bin"; do
+      if [ -x "$cand" ] && [ -f "$cand" ]; then
+        CAMINHO_BIN="$cand"
+        break
+      fi
+    done
+  fi
+  if [ -n "$CAMINHO_BIN" ]; then
     ACHOU_AGENTE=1
-    CAMINHO_BIN="$(command -v "$bin")"
-    VER="$("$bin" --version 2>/dev/null | head -n 1 || true)"
+    VER="$("$CAMINHO_BIN" --version 2>/dev/null | head -n 1 || true)"
     ok "$bin encontrado ($CAMINHO_BIN${VER:+ · $VER})"
   fi
 done

@@ -806,6 +806,12 @@ async fn contrato(srv: &Arc<Srv>, mut ws: Ws, exportado: [u8; 32], ola: &Value) 
                         &v["resultado"],
                     )
                     .await;
+                    crate::distribuicao_rotas::conferir_prontidao_distribuicao_no(
+                        &srv_est,
+                        &no_est,
+                        &v["resultado"],
+                    )
+                    .await;
                 }
             });
         }

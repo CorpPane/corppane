@@ -15,7 +15,7 @@
 //! existe `SemIsolamento`, que diz em `no.estado` que não impõe limites.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -95,16 +95,82 @@ pub fn abrir_permitido(i: &dyn Isolamento, liberado_pela_politica: bool) -> bool
     i.por_sessao() || (liberado_pela_politica && i.liberavel())
 }
 
-/// Acha o executável: caminho com `/` vale como está; senão procura no PATH.
-pub fn achar_executavel(nome: &str) -> Option<PathBuf> {
+#[cfg(unix)]
+fn eh_executavel(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    p.metadata()
+        .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+}
+
+#[cfg(not(unix))]
+fn eh_executavel(p: &Path) -> bool {
+    p.is_file()
+}
+
+/// Procura o executável em `path` e, se não achar, nas pastas padrão de adaptadores do CorpPane
+/// (`XDG_DATA_HOME`, diretório irmão `adaptadores/`, `/usr/local/lib/motor-clis/bin`,
+/// `/opt/corppane/adaptadores` e diretórios padrão de usuário sob `HOME`).
+fn achar_executavel_em(
+    nome: &str,
+    path: Option<&OsStr>,
+    xdg_data_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
     if nome.contains('/') {
         let p = PathBuf::from(nome);
         return p.is_file().then_some(p);
     }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|d| d.join(nome))
-        .find(|p| p.is_file())
+    if nome.is_empty() || nome == "." || nome == ".." || nome.contains('\\') {
+        return None;
+    }
+    if let Some(p) = path
+        && let Some(achado) = std::env::split_paths(p)
+            .map(|d| d.join(nome))
+            .find(|cand| cand.is_file())
+    {
+        return Some(achado);
+    }
+    let mut extras: Vec<PathBuf> = Vec::new();
+    if let Some(xdg) = xdg_data_home
+        && !xdg.is_empty()
+    {
+        let base = Path::new(xdg);
+        extras.push(base.join("adaptadores").join("bin").join(nome));
+        extras.push(base.join("adaptadores").join(nome).join(nome));
+        if let Some(pai) = base.parent() {
+            extras.push(pai.join("adaptadores").join("bin").join(nome));
+            extras.push(pai.join("adaptadores").join(nome).join(nome));
+        }
+    }
+    extras.push(PathBuf::from("/usr/local/lib/motor-clis/bin").join(nome));
+    extras.push(PathBuf::from("/opt/corppane/adaptadores/bin").join(nome));
+    extras.push(
+        PathBuf::from("/opt/corppane/adaptadores")
+            .join(nome)
+            .join(nome),
+    );
+    if let Some(h) = home
+        && !h.is_empty()
+    {
+        let base = Path::new(h);
+        extras.push(base.join(".local/bin").join(nome));
+        extras.push(base.join(".npm-global/bin").join(nome));
+        extras.push(base.join(".opencode/bin").join(nome));
+        extras.push(base.join(".antigravity/bin").join(nome));
+        extras.push(base.join(".antigravity").join(nome));
+    }
+    extras.into_iter().find(|cand| eh_executavel(cand))
+}
+
+/// Acha o executável: caminho com `/` vale como está; senão procura no PATH e nas pastas padrão
+/// de adaptadores do CorpPane.
+pub fn achar_executavel(nome: &str) -> Option<PathBuf> {
+    achar_executavel_em(
+        nome,
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
 }
 
 /// O que vai no ambiente do agente. Não tem `Debug`: a chave do perfil vai
@@ -978,6 +1044,57 @@ pub fn aplicar_oom_hierarquia(pid_agente: i32, sessao: &str) -> (bool, usize) {
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn achar_executavel_encontra_adaptador_padrao_fora_do_path() {
+        let raiz = std::env::temp_dir().join(format!(
+            "corppane-achar-exec-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let xdg = raiz.join("dados");
+        let adapt_dir = raiz.join("adaptadores").join("antigravity");
+        let home = raiz.join("home");
+        let opencode_dir = home.join(".opencode/bin");
+        std::fs::create_dir_all(&xdg).unwrap();
+        std::fs::create_dir_all(&adapt_dir).unwrap();
+        std::fs::create_dir_all(&opencode_dir).unwrap();
+
+        let bin_ag = adapt_dir.join("antigravity");
+        std::fs::write(&bin_ag, "#!/bin/sh\necho ok\n").unwrap();
+        let bin_oc = opencode_dir.join("opencode");
+        std::fs::write(&bin_oc, "#!/bin/sh\necho ok\n").unwrap();
+        let nao_exec = adapt_dir.join("somente-texto");
+        std::fs::write(&nao_exec, "nao executavel\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin_ag, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&bin_oc, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&nao_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let vazio = OsStr::new("");
+        assert_eq!(
+            achar_executavel_em("antigravity", Some(vazio), Some(xdg.as_os_str()), Some(home.as_os_str())),
+            Some(bin_ag)
+        );
+        assert_eq!(
+            achar_executavel_em("opencode", Some(vazio), Some(xdg.as_os_str()), Some(home.as_os_str())),
+            Some(bin_oc)
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            achar_executavel_em("somente-texto", Some(vazio), Some(xdg.as_os_str()), Some(home.as_os_str())),
+            None
+        );
+        assert_eq!(
+            achar_executavel_em("../escape", Some(vazio), Some(xdg.as_os_str()), Some(home.as_os_str())),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
 
     /// M-43: a chave chega ao ambiente do filho, mas não aparece no `Debug`
     /// do `Command` (nem no normal, nem no alternativo).

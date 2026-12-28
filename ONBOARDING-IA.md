@@ -114,8 +114,21 @@ scripts/pilha-local.sh
 6. Entre no portal com a conta de administrador criada no item 3, gere o primeiro convite em **Conexões › Nós** e pareie na VPS com `motor parear --convite - && systemctl --user start motor.service`. Ao conectar pela primeira vez, o servidor vincula automaticamente o nó à área correspondente em `nos_areas`.
 
 ### Cenário C — VPS leve 24/7 + PC desktop como núcleo pesado (ou mais VPS Linux)
-1. **Para cada VPS/workstation Linux extra:** rode `scripts/instalar-servico.sh` (ou `--pasta <pasta-existente>`) e pareie com um convite novo (`corppane-convite:...`). O convite fixa `raiz_tls` no `pareamento.json` sem mexer em `SSL_CERT_FILE` global, e a pasta padrão é vinculada automaticamente à área ao conectar.
-2. **Para PC Windows como núcleo pesado (`docs/no-windows-processador.md`):**
+1. **No `servico.toml` do servidor principal**, habilite a distribuição automática multi-nó:
+   ```toml
+   [distribuicao]
+   ligada = true
+   max_nos_por_abertura = 3
+   balancear_ocupado = true
+   ```
+   Com isso ligado, todo nó novo ao conectar já:
+   - hidrata automaticamente o `no.estado` completo (agentes, política, carga e voz) sem precisar abrir a tela de Máquinas;
+   - encontra adaptadores tanto no `PATH` quanto nas pastas padrão (`~/.local/bin`, `~/.npm-global/bin`, `~/.opencode/bin`, `/usr/local/lib/motor-clis/bin`, `/opt/corppane/adaptadores/` e `adaptadores/` do volume do nó);
+   - vincula automaticamente a pasta padrão à área correspondente em `nos_areas`;
+   - distribui proativamente novas sessões quando a `Casa` está `Ocupada` e outro nó elegível está `Livre` (`balancear_ocupado = true`);
+   - emite aviso automático no sino (e limpa sozinho quando resolvido) se o nó extra tiver CLIs instalados mas ainda não possuir conta de assinatura (`login_assinatura`) ou chave de API portável para eles.
+2. **Para cada VPS/workstation Linux extra:** rode `scripts/instalar-servico.sh` (ou `--pasta <pasta-existente>`) e pareie com um convite novo (`corppane-convite:...`). O convite fixa `raiz_tls` no `pareamento.json` sem mexer em `SSL_CERT_FILE` global, e a pasta padrão é vinculada automaticamente à área ao conectar.
+3. **Para PC Windows como núcleo pesado (`docs/no-windows-processador.md`):**
    - Suba o nó Linux no Docker Desktop + WSL2 com `deploy/no-windows/iniciar-no-processador.ps1` (ex.: `-NomeNo "pc-principal"`). Sem `-PastasPermitidas`, o script cria automaticamente `%USERPROFILE%\corppane\areas\trabalho` (montada em `/workspaces/trabalho`, vinculada sozinha à área `trabalho`); para usar uma pasta existente, passe `-PastasPermitidas @("C:\sua-pasta")`.
    - Se o servidor estiver atrás de **Cloudflare Access**, configure Service Token (`CF-Access-Client-Id` / `CF-Access-Client-Secret`) + `x-orq-desktop-token`.
    - **Atenção a contas OAuth em múltiplos nós:** para provedores com refresh token rotativo (ex.: assinatura do Claude), conecte **independentemente em cada nó** (ou use `chave_api`). Nunca copie `.credentials.json` de um nó para outro.

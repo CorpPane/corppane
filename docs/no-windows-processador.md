@@ -50,7 +50,7 @@ Ou usando a string de convite (`corppane-convite:...`):
 | `-MaxSessoesAcordadas` | `24` | Teto gravado na `politica.toml` (`0` = sem teto fixo) |
 | `-MemoriaNoMb` | `32768` | Limite de memória do container (`--memory`) e `teto_memoria_no_mb` |
 | `-MemoriaSessaoMb` | `4096` | `teto_memoria_sessao_mb` na política |
-| `-PermitirLoginNoAgente` | desligado | Libera `permitir_login_no_agente = true` na política local |
+| `-PermitirLoginNoAgente` | ligado por padrão (use `-SemLoginNoAgente` para desligar) | Controla `permitir_login_no_agente` e `permitir_login_conduzido` na política local |
 | `-SoloBuild` | desligado | Compila apenas a imagem `corppane-motor-pc:local` sem alterar volume ou container |
 
 ## Passo 2 — Ligar o nó às áreas e ativar distribuição no servidor
@@ -73,9 +73,10 @@ Ou usando a string de convite (`corppane-convite:...`):
    [distribuicao]
    ligada = true
    max_nos_por_abertura = 3
+   balancear_ocupado = true
    ```
 
-   Reinicie o serviço na VPS para aplicar. A partir daí, novas aberturas escolhem automaticamente o nó com maior folga (ou redistribuem quando o nó de afinidade/casa estiver saturado ou offline), fazendo fallback automático caso um nó recuse antes da criação da sessão (`recusa_certa`).
+   Reinicie o serviço na VPS para aplicar. A partir daí, assim que o nó do PC conecta, o servidor hidrata automaticamente o `no.estado` completo, vincula áreas padrão e descobre adaptadores instalados em `/var/lib/corppane-motor/adaptadores/`. Novas aberturas distribuem automaticamente quando a `Casa` está ocupada e o PC está livre (`balancear_ocupado = true`) ou quando a `Casa` está saturada/offline, com fallback automático em `recusa_certa`. Se o PC tiver uma CLI instalada sem conta de assinatura conectada nele (e sem chave de API portável), o sino avisa automaticamente com link direto para **Configurações › Agentes**.
 
 ## Passo 3 — Conector Windows + painel Computadores
 
