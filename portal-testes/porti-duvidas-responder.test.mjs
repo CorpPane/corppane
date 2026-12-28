@@ -1,6 +1,6 @@
 // Regressão (#106047): responder dúvida em /por-ti não pode ressuscitar cópia congelada do núcleo
 // nem engolir conflito HTTP 409 de pré-condição como se a dúvida já estivesse respondida.
-// Rodar via suite-gate: node /srv/ratoeira/areas/trabalho/scripts/suite-gate.mjs --prioridade rapido -- node --test portal-testes/porti-duvidas-responder.test.mjs
+// Rodar: node --test portal-testes/porti-duvidas-responder.test.mjs
 
 import test, { describe, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
