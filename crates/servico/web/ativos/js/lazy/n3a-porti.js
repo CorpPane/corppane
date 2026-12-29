@@ -2342,7 +2342,28 @@ function criarBotaoAbrirChat(sessaoId) {
     classe: 'fantasma pequeno',
     icone: 'conversas',
     'data-abrir-sessao': sessaoId,
-  }, (e) => emitir('abrir-sessao', { sessao: sessaoId, origem: e.currentTarget }));
+  }, async (e) => {
+    const origem = e.currentTarget;
+    let alvo = String(sessaoId || '').trim();
+    if (/^\d+$/.test(alvo)) {
+      const resolvido = resolverSessaoPorConversaId(alvo);
+      if (resolvido) {
+        alvo = resolvido;
+      } else if (typeof globalThis.fetch === 'function') {
+        try {
+          const area = estado.areaAtiva ? `?area=${enc(estado.areaAtiva)}` : '';
+          const { dados } = await chamar(`/api/orq/estado${area}`);
+          const sid = resolverSessaoPorConversaId(alvo, [...estado.sessoes.values()], dados);
+          if (sid) alvo = sid;
+        } catch { /* fallback abaixo */ }
+      }
+      if (/^\d+$/.test(alvo)) {
+        avisar('A conversa desta dúvida ainda não tem sessão aberta.', true);
+        return;
+      }
+    }
+    emitir('abrir-sessao', { sessao: alvo, origem });
+  });
 }
 
 /**
@@ -2411,33 +2432,94 @@ export function sessaoDoPedido(itemId, orqEstado = estado.orqEstado, sessoes = [
 }
 
 /**
- * Segue o pedido até a conversa dele ter sessão e abre o chat. Só abre sozinho com o Por ti ainda na tela
- * (não tira a pessoa de onde ela foi); fora dele, ou passado o prazo, fica o aviso. Devolve o desligar.
+ * Segue o pedido até a conversa dele ter sessão e abre o chat. Escuta `n4t-evento` (`item.entregue`
+ * já traz o UUID da sessão sem esperar nova volta de `/api/orq/estado`), `orq-estado`, `sessao` e
+ * mantém sonda leve encadeada contra `/api/orq/estado` caso o SSE global perca eventos por lag.
+ * Só abre sozinho com o Por ti ainda na tela; fora dele ou no prazo esgotado, fica o aviso.
  */
-export function seguirPedidoAteOChat(v, itemId, esperaMs = ESPERA_CHAT_ROTINA_MS) {
+export function seguirPedidoAteOChat(v, itemId, esperaMs = ESPERA_CHAT_ROTINA_MS, pollMs = 1200) {
   let feito = false;
   let relogio = null;
+  let sondaTimer = null;
+  let sondaEmVoo = false;
+  const areaIni = estado.areaAtiva || '';
   const desligar = [];
   const fim = () => {
     feito = true;
     clearTimeout(relogio);
+    clearTimeout(sondaTimer);
     for (const f of desligar.splice(0)) f();
   };
-  const conferir = () => {
-    if (feito) return;
-    const sid = sessaoDoPedido(itemId);
-    if (!sid) return;
+  const abrir = (sid) => {
+    if (feito || !sid) return;
     fim();
     if (vistaVisivel(v.raiz)) emitir('abrir-sessao', { sessao: sid, origem: null });
     else avisar(`O chat do pedido #${itemId} começou: abra pela Caixa.`);
   };
-  desligar.push(ouvir('orq-estado', conferir), ouvir('sessao', conferir), ouvir('estado-limpo', fim), ouvir('area-trocada', fim));
+  const checarEstado = (orqEst) => {
+    if (feito) return false;
+    const its = orqEst && Array.isArray(orqEst.itens) ? orqEst.itens : [];
+    const it = its.find((x) => x && String(x.id) === String(itemId));
+    if (it && it.estado === 'erro') {
+      fim();
+      avisar(txt(it.erro, `Não foi possível abrir o chat do pedido #${itemId}.`), true);
+      return true;
+    }
+    const sid = sessaoDoPedido(itemId, orqEst);
+    if (sid) {
+      abrir(sid);
+      return true;
+    }
+    return false;
+  };
+  const conferir = () => { checarEstado(estado.orqEstado); };
+  const aoEventoSse = (ev) => {
+    if (feito || !ev || ev.nome !== 'orq.atualizado' || !ev.dados) return;
+    const tipo = ev.dados.tipo;
+    const det = ev.dados.detalhe && typeof ev.dados.detalhe === 'object' ? ev.dados.detalhe : null;
+    if (!det || String(det.item_id ?? det.item ?? '') !== String(itemId)) return;
+    if (tipo === 'item.entregue' && typeof det.sessao === 'string' && det.sessao.trim()) {
+      abrir(det.sessao.trim());
+    } else if (tipo === 'item.erro' && det.passageiro === false) {
+      fim();
+      avisar(txt(det.erro, `Não foi possível abrir o chat do pedido #${itemId}.`), true);
+    }
+  };
+  let passoPoll = 0;
+  const agendarSonda = () => {
+    if (feito || !(pollMs > 0) || typeof globalThis.fetch !== 'function') return;
+    const atraso = passoPoll === 0 ? pollMs : (passoPoll === 1 ? Math.max(pollMs, 2000) : Math.max(pollMs, 3000));
+    passoPoll += 1;
+    sondaTimer = setTimeout(async () => {
+      if (feito || sondaEmVoo) return;
+      if ((estado.areaAtiva || '') !== areaIni) return fim();
+      if (!vistaVisivel(v.raiz)) { agendarSonda(); return; }
+      sondaEmVoo = true;
+      try {
+        const qsArea = areaIni ? `?area=${enc(areaIni)}` : '';
+        const { dados } = await chamar(`/api/orq/estado${qsArea}`);
+        if (feito || (estado.areaAtiva || '') !== areaIni) return;
+        if (dados && checarEstado(dados)) return;
+      } catch { /* segue tentando até o prazo */ } finally {
+        sondaEmVoo = false;
+      }
+      if (!feito) agendarSonda();
+    }, atraso);
+  };
+  desligar.push(
+    ouvir('orq-estado', conferir),
+    ouvir('sessao', conferir),
+    ouvir('n4t-evento', aoEventoSse),
+    ouvir('estado-limpo', fim),
+    ouvir('area-trocada', fim),
+  );
   relogio = setTimeout(() => {
     if (feito) return;
     fim();
     avisar(`O pedido #${itemId} ainda não chegou a uma conversa; ele segue na Caixa.`);
   }, esperaMs);
   conferir();
+  if (!feito) agendarSonda();
   return fim;
 }
 

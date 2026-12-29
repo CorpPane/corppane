@@ -3443,7 +3443,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "25b5ac0fd59cc1da38965babded51bc60da4cc0426a8e1b2243809954827ecb7",
+        "9c8493dece19603c8b267a5810de8b9f84259c46b3a662dd37e2404082a751f4",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
