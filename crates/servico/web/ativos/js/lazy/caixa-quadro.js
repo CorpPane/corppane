@@ -834,11 +834,20 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
       const rotaSlot = h('div.cx-rota-slot');
       const acoes = h('div.caixa-pedido-acoes.cx-item-acoes');
       const rodape = h('div.cx-ativ-pe', { hidden: true });
-      let ref = btCard;
-      while (ref && ref.parentNode && ref.parentNode !== li) ref = ref.parentNode;
-      if (typeof li.insertBefore === 'function' && ref && ref.parentNode === li) {
-        li.insertBefore(avCol, ref);
-        if (ref.nextSibling) li.insertBefore(stepperSlot, ref.nextSibling);
+      let ancora = btCard;
+      while (ancora && ancora.parentNode && ancora.parentNode !== li) {
+        ancora = ancora.parentNode;
+      }
+      if (typeof li.insertBefore === 'function' && ancora && ancora.parentNode === li) {
+        li.insertBefore(avCol, ancora);
+        if (ancora.nextSibling && ancora.nextSibling.parentNode === li) {
+          li.insertBefore(stepperSlot, ancora.nextSibling);
+        } else {
+          li.append(stepperSlot);
+        }
+      } else if (typeof li.insertBefore === 'function') {
+        li.insertBefore(avCol, li.firstChild || null);
+        if (faixaSlot && faixaSlot.parentNode === li) li.insertBefore(stepperSlot, faixaSlot);
         else li.append(stepperSlot);
       } else {
         li.append(avCol, stepperSlot);
