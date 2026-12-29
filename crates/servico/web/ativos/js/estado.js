@@ -555,7 +555,9 @@ export function pendentesDaSessao(sessao) {
 }
 
 export function sessaoParada(s) {
-  return !!(s && (s.estado === 'erro' || s.estado === 'parada_no_limite' || s.interrompida === true));
+  if (!s) return false;
+  if (s.estado === 'erro' || s.estado === 'parada_no_limite') return true;
+  return s.interrompida === true && s.estado !== 'rodando' && s.estado !== 'fechada';
 }
 
 export function contarAtencaoCaixa() {

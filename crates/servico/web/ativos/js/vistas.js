@@ -3,8 +3,8 @@
 import { h, botao, limpar } from './dom.js';
 import { criarAvatar, definirEstadoAvatar, reviverAvataresEm } from './avatar.js';
 import { normalizarEquipe, temEquipe, assinaturaEquipe, criarFaixaConversaCard, substituirPreservandoFoco } from './multiAgente.js';
-import { estado, ouvir, emitir, pendente, pendentesDaSessao, sessaoParada, sessaoFixada, sessaoNaoLida, podeEscrever, horaIso, duvidaAberta, nomeMaquina, rotuloNo } from './estado.js';
-import { api, mensagemAmigavel } from './api.js';
+import { estado, ouvir, emitir, atualizarSessao, pendente, pendentesDaSessao, sessaoParada, sessaoFixada, sessaoNaoLida, podeEscrever, horaIso, duvidaAberta, nomeMaquina, rotuloNo } from './estado.js';
+import { api, chamar, enc, novaChave, mensagemAmigavel } from './api.js';
 import { criarCartaoPermissao } from './permissao.js';
 import { blocoErro } from './conversa.js';
 import { avisar } from './dialogos.js';
@@ -558,7 +558,21 @@ export class VistaPorTi {
         podeEscrever() ? botao('Retentar', { classe: 'pequeno', 'data-acao': 'retentar-sessao', 'data-retentar-sessao': s.sessao }, async (e) => {
           const bt = e.currentTarget;
           bt.disabled = true;
-          try { await api.soltarFila(s.sessao); avisar('Retomada enviada.'); } catch (err) { avisar(mensagemAmigavel(err), true); } finally { bt.disabled = false; }
+          try {
+            const resp = await api.soltarFila(s.sessao);
+            const itens = Number((resp && resp.resultado && resp.resultado.itens) ?? (resp && resp.itens) ?? 0);
+            if (itens === 0 && (s.interrompida || s.estado === 'erro')) {
+              await chamar(`/api/v1/sessoes/${enc(s.sessao)}/mensagens`, {
+                metodo: 'POST',
+                corpo: { texto: 'Continue de onde parou.' },
+                chave: novaChave(),
+              });
+              atualizarSessao(s.sessao, { estado: 'rodando', interrompida: false, ultima_atividade: new Date().toISOString() });
+            } else {
+              atualizarSessao(s.sessao, { interrompida: false });
+            }
+            avisar('Retomada enviada.');
+          } catch (err) { avisar(mensagemAmigavel(err), true); } finally { bt.disabled = false; }
         }) : null),
     ));
   }

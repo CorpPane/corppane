@@ -5464,10 +5464,7 @@ impl Sessao {
     }
 
     fn ev_estado(&self, estado: &str) -> EventoNovo {
-        let mut d = json!({"estado": estado});
-        if self.d.interrompida {
-            d["interrompida"] = json!(true);
-        }
+        let d = json!({"estado": estado, "interrompida": self.d.interrompida});
         EventoNovo::novo("sessao.estado", Some(&self.d.sessao), None, d)
     }
 
@@ -5597,9 +5594,16 @@ impl Sessao {
                 } else if !mantem_parada && estava_erro_ou_interrompida && self.d.fila.is_empty() {
                     // BF-13/BF-27: fila.soltar em sessão erro/interrompida com fila vazia
                     // limpa `interrompida` e acorda o agente (ou entra em `dormindo` por vaga).
+                    let limpou_interrompida = self.d.interrompida;
                     self.d.interrompida = false;
                     if self.ag.is_some() {
-                        evs.extend(self.mudar_estado("livre"));
+                        if let Some(ev) = self.mudar_estado("livre") {
+                            evs.push(ev);
+                        } else if limpou_interrompida {
+                            evs.push(self.ev_estado(&self.d.estado));
+                        }
+                    } else if limpou_interrompida && self.d.estado != "erro" {
+                        evs.push(self.ev_estado(&self.d.estado));
                     }
                 }
                 let n = self.d.fila.len();
