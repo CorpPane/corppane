@@ -3011,7 +3011,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/config.css",
-        "407c3b644215a3a881731cdce0beeafaec9dbb558f495ee93c089cf4c68134ba",
+        "e8b69cf89ec389cd54348da51b892f1666322f4a6d2e3d9715bd7c054bb10a52",
     ),
     (
         "ativos/css/lazy/conversa-simples.css",
@@ -3035,7 +3035,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/mesa-chefe.css",
-        "2b6da50b3f7f32a9baa7d113ad68989ecfcfada512b53e884980ac69d0219031",
+        "acaf81bc2a056d92fd609292aacadaec69f64359566900ff478ae966ae8d442a",
     ),
     (
         "ativos/css/lazy/n3a-celular.css",
