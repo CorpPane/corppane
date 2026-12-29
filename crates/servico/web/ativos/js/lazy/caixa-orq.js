@@ -462,18 +462,26 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
   }, h('span.caixa-orq-escolha-rot', 'Modelo'), selModeloTarefa, selEsforcoTarefa, wrapForcar);
 
   const elControles = v.btOpcoes && v.btOpcoes.parentNode;
-  const grupoAgente = v.selAgente && v.selAgente.parentNode;
-  const grupoNo = v.selNo && v.selNo.parentNode;
+  const grupoAgente = (v.selAgente && typeof v.selAgente.closest === 'function' && v.selAgente.closest('.compor-grupo'))
+    || (v.selAgente && v.selAgente.parentNode);
+  const grupoNo = (v.selNo && typeof v.selNo.closest === 'function' && v.selNo.closest('.compor-grupo'))
+    || (v.selNo && v.selNo.parentNode);
   const parPerfil = v.selPerfil && v.selPerfil.parentNode;
 
   const elEscolhas = h('div.caixa-orq-escolhas', { hidden: true }, wrapFunc, wrapOnde, wrapModelo);
   if (elControles) {
     // Barra principal minimalista: Anexar, Ditar, Segredo, Ideias, Agendar, Opções
-    if (v.btAnexar) inserirAntes(elControles, v.btAnexar, v.btOpcoes);
+    if (v.btAnexar) {
+      if (!v.btAnexar.getAttribute('title')) v.btAnexar.setAttribute('title', 'Anexar arquivo');
+      inserirAntes(elControles, v.btAnexar, v.btOpcoes);
+    }
     if (v.btDitar) inserirAntes(elControles, v.btDitar, v.btOpcoes);
     if (v.btSegredo) inserirAntes(elControles, v.btSegredo, v.btOpcoes);
     if (v.btIdeias) inserirAntes(elControles, v.btIdeias, v.btOpcoes);
-    if (v.btAgendar) inserirAntes(elControles, v.btAgendar, v.btOpcoes);
+    if (v.btAgendar) {
+      if (!v.btAgendar.getAttribute('title')) v.btAgendar.setAttribute('title', 'Agendar envio');
+      inserirAntes(elControles, v.btAgendar, v.btOpcoes);
+    }
   }
   if (v.painelOpcoes) {
     inserirAntes(v.painelOpcoes, elEscolhas, v.painelOpcoes.firstChild || null);

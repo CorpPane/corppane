@@ -48,6 +48,35 @@ const simPost = async (rota, corpo = {}) => (await fetch(`${alvo}/_sim/${rota}`,
   body: JSON.stringify(corpo),
 })).json();
 
+await fetch(`${alvo}/_n3a/caixa-orq`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({
+    eu: {
+      modelo: 'jev',
+      esforco: 'low',
+      considerar_abertas: true,
+      entrega_servidor: true,
+      entrega_servidor_disponivel: true,
+      permissao: 'bypassPermissions',
+    },
+    roteador: {
+      ligado: true,
+      opcoes: {
+        modelos_roteador: [
+          { valor: 'jev', nome: 'JEV, na dúvida Gemini Helium (Low)' },
+          { valor: 'haiku', nome: 'Claude Haiku' },
+        ],
+        modelos_tarefa: [{ valor: 'sonnet', nome: 'Claude Sonnet' }],
+        esforcos: [{ valor: 'low', nome: 'Baixo' }, { valor: 'medium', nome: 'Médio' }],
+      },
+    },
+    funcionarios: [
+      { id: 10, slug: 'front-ui', nome: 'Especialista Frontend', modelo_efetivo: { modelo: 'sonnet', esforco: 'medium' }, ativo: true },
+    ],
+  }),
+});
+
 for (let i = 0; i < 12; i++) {
   const s = (await simPost('cenario', { nome: 'abrir-sessao-teste', titulo: `Pedido de teste ${i + 1}` })).sessao;
   const obj = sim.mundo.sessoes.get(s);
@@ -69,11 +98,18 @@ async function entrar(page) {
   await form.locator('button[type="submit"]').click();
   await page.locator('#casca:not([hidden])').waitFor({ timeout: 15000 });
   await page.locator('#vista-caixa .caixa-modos').waitFor({ timeout: 10000 });
+  await page.locator('#vista-caixa .compor.caixa-modo-roteado').waitFor({ timeout: 10000 });
   await page.locator('#vista-caixa [data-acao="caixa-filtros-toggle"]').waitFor({ state: 'attached', timeout: 10000 });
 }
 
 const medir = (page) => page.evaluate(() => {
   const barra = document.querySelector('#vista-caixa .caixa-barra');
+  const compor = document.querySelector('#vista-caixa .compor');
+  const compBarra = compor.querySelector('.compor-barra');
+  const btAnexar = compor.querySelector('[data-acao="anexar"]');
+  const btMandar = compor.querySelector('[data-acao="mandar-pedido"]');
+  const ajustesSum = compor.querySelector('.caixa-ajustes > summary');
+  const avOrfao = compor.querySelector('.compor-quem-av');
   const modos = barra.querySelector('.caixa-modos');
   const btF = barra.querySelector('[data-acao="caixa-filtros-toggle"]');
   const sub = barra.querySelector('.sub-abas');
@@ -88,7 +124,14 @@ const medir = (page) => page.evaluate(() => {
     overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
     scrollW: document.documentElement.scrollWidth,
     innerW: window.innerWidth,
-    inlineStyles: document.querySelectorAll('#vista-caixa .caixa-barra [style]').length,
+    inlineStyles: document.querySelectorAll('#vista-caixa :is(.compor, .caixa-barra) [style]').length,
+    comporRoteado: compor.classList.contains('caixa-modo-roteado'),
+    comporH: Math.round(r(compor).height),
+    compBarraH: Math.round(r(compBarra).height),
+    anexarTop: Math.round(r(btAnexar).top),
+    mandarTop: Math.round(r(btMandar).top),
+    ajustesSumH: Math.round(r(ajustesSum).height),
+    avOrfaoVis: Boolean(avOrfao && avOrfao.getClientRects().length > 0),
     barraH: Math.round(r(barra).height),
     modosTop: Math.round(r(modos).top),
     modosH: Math.round(r(modos).height),
@@ -135,14 +178,20 @@ async function rodar(largura, tema) {
   const tag = `${largura}px-${tema}`;
   const m1 = await medir(page);
   conferir(!m1.overflow, `${tag}: sem overflow (${m1.scrollW}/${m1.innerW})`);
-  conferir(m1.inlineStyles === 0, `${tag}: 0 style inline na barra`);
+  conferir(m1.inlineStyles === 0, `${tag}: 0 style inline no compositor/barra`);
+  conferir(m1.comporRoteado && !m1.avOrfaoVis, `${tag}: sem avatar órfão no modo roteado`);
+  conferir(m1.ajustesSumH <= 36, `${tag}: resumo do roteador em 1 linha (${m1.ajustesSumH}px <= 36px)`);
+  conferir(Math.abs(m1.anexarTop - m1.mandarTop) <= 6, `${tag}: ações e Mandar na mesma linha (${m1.anexarTop}/${m1.mandarTop}, barra=${m1.compBarraH}px)`);
   conferir(m1.subVis && m1.subLinhas === 1, `${tag}: .sub-abas em 1 linha única (linhas=${m1.subLinhas}, h=${m1.subH}px, overflowX=${m1.subOverflowX})`);
 
   if (movel) {
+    conferir(m1.comporH <= 175, `${tag}: compositor compacto (${m1.comporH}px <= 175px)`);
     conferir(m1.barraH <= 85, `${tag}: barra recolhida compacta (${m1.barraH}px <= 85px)`);
     conferir(m1.btFVis && Math.abs(m1.btFTop - m1.modosTop) <= 6, `${tag}: Lista|Quadro|Enviados e Filtros na mesma linha (modosTop=${m1.modosTop}, btFTop=${m1.btFTop})`);
     conferir(!m1.filtrosVis, `${tag}: .caixa-filtros oculta por padrão no celular`);
     if (PRINTS) {
+      await page.screenshot({ path: join(PRINTS, `tela-${tag}.png`) });
+      await page.locator('#vista-caixa .compor').screenshot({ path: join(PRINTS, `compor-${tag}.png`) });
       await page.locator('#vista-caixa .caixa-barra').screenshot({ path: join(PRINTS, `barra-${tag}-recolhida.png`) });
     }
 

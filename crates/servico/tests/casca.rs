@@ -2995,7 +2995,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/caixa-orq.css",
-        "8e611f44166e65214287f3d7aa04df362b77af29b1c4143289b6cb6f35f61f39",
+        "40bce7fbf7bba3ae64f3273cb7f81dda552c334bdd8613a73b5452bdeb548cb8",
     ),
     (
         "ativos/css/lazy/caixa-quadro.css",
@@ -3275,7 +3275,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/caixa-orq.js",
-        "91b6c8530c3c010e22978adf062236b4fca936a52e53260aa0fca3d48a05345f",
+        "28431850ae870724552931fa73fc749b11344ba3c44438c60c7cfea0b568bab9",
     ),
     (
         "ativos/js/lazy/caixa-quadro.js",
