@@ -2,7 +2,7 @@
 // faixa "Trabalhando agora" e lista filtrável de pedidos reais.
 
 import { h, botao, limpar, icone } from './dom.js';
-import { criarAvatar, definirEstadoAvatar } from './avatar.js';
+import { criarAvatar, definirEstadoAvatar, reviverAvataresEm } from './avatar.js';
 import {
   normalizarEquipe, temEquipe, assinaturaEquipe, participantePrincipal, criarPilhaAvatares, criarFaixaPedidoCaixa,
   substituirPreservandoFoco,
@@ -767,6 +767,8 @@ export class VistaCaixa {
           },
           aoAbrir: (id, origem) => emitir('abrir-sessao', { sessao: id, origem }),
         }), c.bt);
+      } else {
+        reviverAvataresEm(c.faixaSlot);
       }
     } else {
       c.env.classList.remove('cartao', 'pedido-com-equipe', 'vez', 'erro');

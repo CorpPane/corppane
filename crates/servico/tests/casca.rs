@@ -2995,11 +2995,11 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/caixa-orq.css",
-        "8e611f44166e65214287f3d7aa04df362b77af29b1c4143289b6cb6f35f61f39",
+        "40bce7fbf7bba3ae64f3273cb7f81dda552c334bdd8613a73b5452bdeb548cb8",
     ),
     (
         "ativos/css/lazy/caixa-quadro.css",
-        "caf3a4867f91bfd522ed2797c2ef997b5a272fa7734b3a2ec90a0beda25bb478",
+        "7e4a206a57f1150be6f855c4d009deef1743999f9de4375eb716bd4a59542734",
     ),
     (
         "ativos/css/lazy/codigo.css",
@@ -3011,7 +3011,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/config.css",
-        "407c3b644215a3a881731cdce0beeafaec9dbb558f495ee93c089cf4c68134ba",
+        "e8b69cf89ec389cd54348da51b892f1666322f4a6d2e3d9715bd7c054bb10a52",
     ),
     (
         "ativos/css/lazy/conversa-simples.css",
@@ -3035,7 +3035,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/mesa-chefe.css",
-        "2b6da50b3f7f32a9baa7d113ad68989ecfcfada512b53e884980ac69d0219031",
+        "acaf81bc2a056d92fd609292aacadaec69f64359566900ff478ae966ae8d442a",
     ),
     (
         "ativos/css/lazy/n3a-celular.css",
@@ -3211,15 +3211,15 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/avatar.js",
-        "062f2b605015bc35c139b841aff041e87a741855fb616e86cda781a511c42dd1",
+        "87a91acd1e154c037e1a094d8348ab4ec67e0a6e7473ab5814a03522d70f19e8",
     ),
     (
         "ativos/js/caixa.js",
-        "7f71953a7a6a909a56db4bfc3ee7b578ccf4068d737bf21b503eadbacc63f161",
+        "0ea1508706624e5d10d0815765482e4fcb7c89880ca5bf7564d30ed41f3756bc",
     ),
     (
         "ativos/js/conversa.js",
-        "53d4f1801c0dde6b03693df744e7714ec600ed8771cb7e956fa75ecb768f6184",
+        "cc471f79eea06bd3c57ff882f5a8488d89a235d704e59c5034aef353f2be90e8",
     ),
     (
         "ativos/js/dialogos.js",
@@ -3231,7 +3231,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/estado.js",
-        "6ee8b35d4e8c2980ce368b711ca5a20efeeae23f74cc62a97aea66232c89b3a6",
+        "4285425d63406925027f2dad79e30aff4303a8346b78cf4428a6592392ff80fa",
     ),
     (
         "ativos/js/ferramenta.js",
@@ -3275,11 +3275,11 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/caixa-orq.js",
-        "91b6c8530c3c010e22978adf062236b4fca936a52e53260aa0fca3d48a05345f",
+        "28431850ae870724552931fa73fc749b11344ba3c44438c60c7cfea0b568bab9",
     ),
     (
         "ativos/js/lazy/caixa-quadro.js",
-        "2d82ac105a5705e9f070644b4af963cb32a5a6c501e725a615dd320b8f315e0f",
+        "5f60edda148555c5d5ade15a03dd0aecd215ae74cbe468f71bc8b014a53427f0",
     ),
     (
         "ativos/js/lazy/colab-painel.js",
@@ -3379,7 +3379,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-conversa.js",
-        "f4f72ccb38f73567ffd4fc8d202ae1a412a43c24c0310b8de1f84fcb25830fc7",
+        "fbfcbff4d566843d8eef6ca9d841c929fb66badd7b3df9b4b5c2f02d2e7b3d1d",
     ),
     (
         "ativos/js/lazy/n3a-coordenacao.js",
@@ -3443,7 +3443,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "25b5ac0fd59cc1da38965babded51bc60da4cc0426a8e1b2243809954827ecb7",
+        "9c8493dece19603c8b267a5810de8b9f84259c46b3a662dd37e2404082a751f4",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
@@ -3535,7 +3535,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-config-agentes.js",
-        "f9df055eb715f51ebc5883d0a0495526efcc4a34d4b124601333acc8c03d91f1",
+        "7c7879687b58f78c5971baa2053178add980b4c48b6821c69df9cf1893045008",
     ),
     (
         "ativos/js/lazy/n4t-config-b.js",
@@ -3711,7 +3711,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/vistas.js",
-        "e28280b58f61fa0985ea3bc169dc5f6030890bf56d2714363f4ecfcc0203b59c",
+        "cdefee1f649708c9d054e152eaa5b4f2b1e18c2b1fa1a7bf7f1a62e007c07cb2",
     ),
     (
         "ativos/pwa/lazy/apple-touch-icon.png",

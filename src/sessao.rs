@@ -5014,6 +5014,9 @@ impl Sessao {
     async fn rodar(mut self) {
         self.tentar_andar().await;
         loop {
+            if self.m.saindo() {
+                break;
+            }
             self.drenar_acks();
             let prazo = self.proximo_prazo();
             let ev = {
@@ -5046,6 +5049,9 @@ impl Sessao {
                     _ = async { match prazo { Some(p) => tokio::time::sleep_until(p).await, None => std::future::pending().await } } => Ev::Prazo,
                 }
             };
+            if self.m.saindo() {
+                break;
+            }
             match ev {
                 Ev::Msg(None) => break,
                 Ev::Msg(Some(msg)) => {
@@ -5458,10 +5464,7 @@ impl Sessao {
     }
 
     fn ev_estado(&self, estado: &str) -> EventoNovo {
-        let mut d = json!({"estado": estado});
-        if self.d.interrompida {
-            d["interrompida"] = json!(true);
-        }
+        let d = json!({"estado": estado, "interrompida": self.d.interrompida});
         EventoNovo::novo("sessao.estado", Some(&self.d.sessao), None, d)
     }
 
@@ -5591,9 +5594,16 @@ impl Sessao {
                 } else if !mantem_parada && estava_erro_ou_interrompida && self.d.fila.is_empty() {
                     // BF-13/BF-27: fila.soltar em sessão erro/interrompida com fila vazia
                     // limpa `interrompida` e acorda o agente (ou entra em `dormindo` por vaga).
+                    let limpou_interrompida = self.d.interrompida;
                     self.d.interrompida = false;
                     if self.ag.is_some() {
-                        evs.extend(self.mudar_estado("livre"));
+                        if let Some(ev) = self.mudar_estado("livre") {
+                            evs.push(ev);
+                        } else if limpou_interrompida {
+                            evs.push(self.ev_estado(&self.d.estado));
+                        }
+                    } else if limpou_interrompida && self.d.estado != "erro" {
+                        evs.push(self.ev_estado(&self.d.estado));
                     }
                 }
                 let n = self.d.fila.len();
@@ -7633,6 +7643,14 @@ impl Sessao {
 
     async fn fila_promover(&mut self, d: &Value, chave: Option<String>) -> Resultado {
         let item_id = texto(d, "item")?;
+        let interromper = d
+            .get("interromper")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let apenas_fila = d
+            .get("apenas_fila")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let Some(pos) = self.d.fila.iter().position(|x| x.item == item_id) else {
             return Err(Erro::novo(
                 contrato::FILA_ITEM_NAO_ENCONTRADO,
@@ -7643,6 +7661,34 @@ impl Sessao {
             .as_deref()
             .and_then(|k| self.m.arm.comando(k).ok().flatten())
             .map(|x| x.conteudo);
+
+        // Modo `apenas_fila` ("Passar pra 1º"): apenas reordena para a posição 1 sem
+        // interromper o turno atual, sem injetar mid-turn e sem soltar fila parada.
+        if apenas_fila {
+            let d_antes = self.d.clone();
+            let mut item = self.d.fila.remove(pos);
+            item.prioridade = contrato::PrioridadeEnvio::FurarFila;
+            self.d.fila.insert(0, item);
+            self.d.furos_consecutivos = 0;
+            let mut r = json!({
+                "situacao": "na_fila",
+                "item": item_id,
+                "posicao": 1,
+                "prioridade": "furar_fila",
+            });
+            if let Some(mo) = self.motivo_espera() {
+                r["motivo_espera"] = json!(mo);
+            }
+            let reg = Self::reg_resultado(chave.as_deref(), "fila.promover", conteudo, &r);
+            if let Err(e) = self.gravar_ou_desfazer(vec![self.ev_fila()], |t| match &reg {
+                Some((k, rg)) => t.comando(k, rg),
+                None => Ok(()),
+            }) {
+                self.d = d_antes;
+                return Err(e);
+            }
+            return Ok(r);
+        }
 
         let turno_ativo = self
             .turno
@@ -7746,6 +7792,125 @@ impl Sessao {
                     return Err(e);
                 }
             }
+        }
+
+        // Caso 2.5: "Enviar agora" com `interromper: true` durante turno ativo em agente sem
+        // injeção mid-turn — coloca o item em 1º, mantém o resto da fila solta e interrompe
+        // o turno atual para disparar este item imediatamente.
+        if interromper && self.em_turno_real() && !bloqueio_duro {
+            let d_antes = self.d.clone();
+            let aviso_retido_antes = self.aviso_retido;
+            let aviso_vaga_antes = self.aviso_vaga;
+            let mut item = self.d.fila.remove(pos);
+            item.prioridade = contrato::PrioridadeEnvio::EntrarJa;
+            self.d.fila.insert(0, item);
+            self.d.furos_consecutivos = 0;
+            self.d.soltar_fila();
+            self.d.motivo_espera = None;
+            self.aviso_retido = false;
+            self.aviso_vaga = false;
+            self.d.interrompida = false;
+
+            let perg_cancel: Vec<String> = self.perguntas.keys().cloned().collect();
+            self.encerrar_perguntas(perg_cancel, "turno_cancelado");
+
+            let mut fechou_imediato = false;
+            if let Some(ref mut mq) = self.maquina {
+                let agora = std::time::Instant::now();
+                match mq.ao_sessao_parar(agora) {
+                    AcaoParada::CancelarImediatoSemM74 { tokens } => {
+                        if let Some(ag) = &self.ag {
+                            ag.cancelar(self.d.sessao_acp.as_deref().unwrap_or_default());
+                        }
+                        let lista: Vec<(String, &str)> = self
+                            .perms
+                            .drain()
+                            .map(|(k, _)| (k, "turno_cancelado"))
+                            .collect();
+                        self.encerrar_pedidos(lista, None);
+                        if let Some(t) = self.turno.as_mut() {
+                            t.cancelado = true;
+                        }
+                        self.concluir_turno_real_interno("cancelado", None, tokens, false);
+                        fechou_imediato = true;
+                    }
+                    AcaoParada::CancelarRpcAtivo | AcaoParada::CancelarAguardandoPassos { .. } => {
+                        if let Some(t) = self.turno.as_mut() {
+                            t.cancelado = true;
+                        }
+                        if let Some(ag) = &self.ag {
+                            ag.cancelar(self.d.sessao_acp.as_deref().unwrap_or_default());
+                        }
+                        let mut evs_p = Vec::new();
+                        for (pid, p) in self.perms.drain() {
+                            if let Some(ag) = &self.ag {
+                                ag.permissao_cancelada(
+                                    &p.id_rpc,
+                                    Some(json!({"pedido": pid, "motivo": "turno_cancelado", "quem": "motor"})),
+                                );
+                            }
+                            evs_p.push((pid, "turno_cancelado"));
+                        }
+                        self.encerrar_pedidos(evs_p, None);
+                        self.sincronizar_estado_maquina();
+                        if self.em_anfitriao() && !self.d.turno_cancelado {
+                            self.d.turno_cancelado = true;
+                        }
+                    }
+                    AcaoParada::SemTurno | AcaoParada::CancelarSegundoPlanoEmOcioso => {
+                        if self.turno.as_ref().is_some_and(|t| !t.cancelado) {
+                            self.cancelar_turno(contrato::SESSAO_CANCELAMENTO_SEM_RESPOSTA);
+                        } else if let Some(ag) = &self.ag {
+                            ag.cancelar(self.d.sessao_acp.as_deref().unwrap_or_default());
+                        }
+                        self.sincronizar_estado_maquina();
+                    }
+                }
+            } else if self.turno.as_ref().is_some_and(|t| !t.cancelado) {
+                self.cancelar_turno(contrato::SESSAO_CANCELAMENTO_SEM_RESPOSTA);
+            }
+
+            if fechou_imediato && !self.em_turno_real() && self.ag.is_some() && !self.d.fila.is_empty() {
+                let item_agora = self.d.fila.remove(0);
+                match self
+                    .iniciar_turno(item_agora.clone(), true, chave.as_deref(), conteudo)
+                    .await
+                {
+                    Ok(turno) => {
+                        return Ok(json!({
+                            "situacao": "entregue_agora",
+                            "item": item_id,
+                            "turno": turno,
+                            "prioridade": "entrar_ja",
+                            "interrompeu": true,
+                        }));
+                    }
+                    Err(e) => {
+                        self.d.fila.insert(0, item_agora);
+                        let _ = self.gravar(vec![self.ev_fila()]);
+                        return Err(e);
+                    }
+                }
+            }
+
+            let r = json!({
+                "situacao": "na_fila",
+                "item": item_id,
+                "posicao": 1,
+                "prioridade": "entrar_ja",
+                "interrompeu": true,
+            });
+            let reg = Self::reg_resultado(chave.as_deref(), "fila.promover", conteudo, &r);
+            if let Err(e) = self.gravar_ou_desfazer(vec![self.ev_fila()], |t| match &reg {
+                Some((k, rg)) => t.comando(k, rg),
+                None => Ok(()),
+            }) {
+                self.d = d_antes;
+                self.aviso_retido = aviso_retido_antes;
+                self.aviso_vaga = aviso_vaga_antes;
+                return Err(e);
+            }
+            return Ok(r);
         }
 
         // Caso 3: fallback `furar_fila` — move para o índice 0 e, se ocioso, destrava fila parada.
@@ -11926,6 +12091,87 @@ mod testes {
         assert_eq!(r_env["prioridade"], "furar_fila");
         assert_eq!(r_env["fallback_de"], "entrar_ja");
         let _rx_cli = h_env.await.unwrap();
+
+        drop(s);
+        drop(m);
+        let _ = std::fs::remove_dir_all(raiz);
+    }
+
+    #[tokio::test]
+    async fn fila_promover_separa_passar_pra_primeiro_de_interromper_e_enviar_agora() {
+        let (raiz, m) = motor_de_teste("fila-promover-interromper");
+        let mut s = sessao_de_teste(m.clone());
+        let (mut ag, mut rx_cli, _pendentes) = agente_anfitriao_teste(&m);
+        ag.entrada.capacidades.injecao_no_turno = false;
+        s.ag = Some(ag);
+        s.d.sessao_acp = Some("acp-int".into());
+        s.d.estado = "rodando".into();
+        s.d.turno = Some("t-ativo".into());
+        s.turno = Some(TurnoVivo {
+            id: "t-ativo".into(),
+            resposta: None,
+            pedidos: 0,
+            aviso_teto: false,
+            cancelado: false,
+            parar: Vec::new(),
+        });
+        let mk_item = |id: &str, txt: &str| ItemFila {
+            item: id.into(),
+            texto: txt.into(),
+            anexos: json!([]),
+            origem: "pessoa".into(),
+            criado_em: hora_agora(),
+            modo: None,
+            prioridade: contrato::PrioridadeEnvio::Normal,
+        };
+
+        // 1. `apenas_fila: true` ("Passar pra 1º"): só move para posição 1 sem cancelar turno
+        //    nem soltar uma fila pausada.
+        s.d.parar_fila(parada::PESSOA);
+        s.d.fila = vec![mk_item("i-1", "primeiro"), mk_item("i-2", "segundo")];
+        let (tx_sub, rx_sub) = oneshot::channel();
+        let _ = s
+            .tratar_msg(Msg::FilaPromover {
+                dados: json!({"item": "i-2", "apenas_fila": true}),
+                chave: None,
+                r: tx_sub,
+            })
+            .await;
+        let r_sub = rx_sub.await.unwrap().unwrap();
+        assert_eq!(r_sub["situacao"], "na_fila");
+        assert_eq!(r_sub["posicao"], 1);
+        assert_eq!(r_sub["prioridade"], "furar_fila");
+        assert_eq!(r_sub.get("interrompeu"), None);
+        assert!(s.d.fila_parada, "Passar pra 1º não solta fila pausada");
+        assert_eq!(s.d.fila[0].item, "i-2");
+        assert_eq!(s.d.fila[1].item, "i-1");
+        assert!(!s.turno.as_ref().unwrap().cancelado, "Passar pra 1º não cancela o turno ativo");
+        assert!(rx_cli.try_recv().is_err(), "Passar pra 1º não envia cancelamento ao agente");
+
+        // 2. `interromper: true` ("Enviar agora"): move para 1º, solta a fila mantendo o resto intacto e cancela o turno ativo.
+        let (tx_int, rx_int) = oneshot::channel();
+        let _ = s
+            .tratar_msg(Msg::FilaPromover {
+                dados: json!({"item": "i-1", "interromper": true}),
+                chave: None,
+                r: tx_int,
+            })
+            .await;
+        let r_int = rx_int.await.unwrap().unwrap();
+        assert_eq!(r_int["situacao"], "na_fila");
+        assert_eq!(r_int["item"], "i-1");
+        assert_eq!(r_int["posicao"], 1);
+        assert_eq!(r_int["prioridade"], "entrar_ja");
+        assert_eq!(r_int["interrompeu"], true);
+        assert!(!s.d.fila_parada, "fila permanece solta para disparar o item 1 logo após o cancelamento");
+        assert_eq!(s.d.fila.len(), 2);
+        assert_eq!(s.d.fila[0].item, "i-1");
+        assert_eq!(s.d.fila[1].item, "i-2");
+        assert!(s.turno.as_ref().unwrap().cancelado, "Enviar agora cancela o turno ativo");
+        let cmd_cancel = rx_cli.try_recv().expect("enviou cancelamento ao anfitrião");
+        let v_cancel: Value = serde_json::from_str(&cmd_cancel).unwrap();
+        assert_eq!(v_cancel["tipo"], "cancelar");
+        assert_eq!(v_cancel["sessao_acp"], "acp-int");
 
         drop(s);
         drop(m);

@@ -1570,3 +1570,122 @@ async fn c5_cache_metadados_proton_pass_reusa_e_respeita_atualizar_e_invalidar()
     assert_eq!(itens4[0].titulo, "Natura v3");
     assert_eq!(contador.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn chave_pessoal_sem_alvos_nao_sombreia_copia_time_com_alvo_para_agente() {
+    let a = amb().await;
+    sqlx::query(
+        "INSERT INTO cofres_externos \
+            (id, nome, provedor, escopo, dono_pessoa, prioridade, credencial_enc, estado, \
+             cofres_visiveis_json, criado_por, criado_em, atualizado_em, etag) \
+         VALUES ('cofre-adm', 'cofre-adm', 'local_hkdf', 'pessoal', 'adm', 100, NULL, 'nao_testado', '[]', 'adm', ?1, ?1, '\"etag-adm\"')",
+    )
+    .bind(AGORA)
+    .execute(&a.n)
+    .await
+    .unwrap();
+    // 1) Administrador (adm) tem uma cópia pessoal antiga SEM alvos...
+    let ch_pessoal = a
+        .repo
+        .salvar_chave_cofre(
+            &ContextoAutorizacaoC5::admin_valido(true),
+            "adm",
+            true,
+            &a.cofre,
+            &PedidoSalvarChave {
+                nome: "STRIPE_NOVA_PAINEL_SECRET_KEY".to_owned(),
+                escopo: EscopoChaveC5::Pessoal,
+                dono_ou_app_id: Some("adm".to_owned()),
+                cofre_id: "cofre-adm".to_owned(),
+                valor: "sk_live_antiga_sem_alvos_1234".to_owned(),
+                servico: "stripe".to_owned(),
+                finalidade: "antiga".to_owned(),
+                expira_em: None,
+            },
+            AGORA,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ch_pessoal.escopo, EscopoChaveC5::Pessoal);
+
+    // 2) ...e cria uma cópia de time configurada com o alvo https://api.stripe.com.
+    let ch_time = a
+        .repo
+        .salvar_chave_cofre(
+            &ContextoAutorizacaoC5::admin_valido(true),
+            "adm",
+            true,
+            &a.cofre,
+            &PedidoSalvarChave {
+                nome: "STRIPE_NOVA_PAINEL_SECRET_KEY".to_owned(),
+                escopo: EscopoChaveC5::Time,
+                dono_ou_app_id: None,
+                cofre_id: "cofre-time".to_owned(),
+                valor: "sk_live_time_correta_9999".to_owned(),
+                servico: "stripe".to_owned(),
+                finalidade: "nova".to_owned(),
+                expira_em: None,
+            },
+            AGORA + 10,
+        )
+        .await
+        .unwrap();
+    a.repo
+        .definir_modelo_item(
+            "adm",
+            PapelConta::Administrador,
+            &ch_time.id,
+            &ModeloItemCofre {
+                tipo: TipoItemCofre::Api,
+                uso: UsoItemCofre::Intermediado,
+                alvos: vec!["https://api.stripe.com".to_owned()],
+                area_id: None,
+            },
+            AGORA + 11,
+        )
+        .await
+        .unwrap();
+
+    // 3) listar_itens_para_agente devolve a cópia configurada (com alvos) para o agente do adm.
+    let usr_adm = usuario("adm", Some(12), "trabalho");
+    let listados = a
+        .repo
+        .listar_itens_para_agente(&usr_adm, AGORA + 12)
+        .await
+        .unwrap();
+    let item = listados
+        .iter()
+        .find(|i| i.nome == "STRIPE_NOVA_PAINEL_SECRET_KEY")
+        .expect("chave deve aparecer na listagem");
+    assert_eq!(item.chave_id, ch_time.id);
+    assert_eq!(item.alvos, vec!["https://api.stripe.com".to_owned()]);
+
+    // 4) abrir_item_para_saida escolhe a cópia time autorizada que casa com o alvo.
+    let aberto = a
+        .repo
+        .abrir_item_para_saida(
+            &a.cofre,
+            &usr_adm,
+            "STRIPE_NOVA_PAINEL_SECRET_KEY",
+            &http("https://api.stripe.com/v1/customers/cus_123"),
+            AGORA + 13,
+        )
+        .await
+        .unwrap();
+    assert_eq!(aberto.item.chave_id, ch_time.id);
+    assert_eq!(aberto.valor.as_str(), "sk_live_time_correta_9999");
+
+    // 5) Segurança preservada: membro comum sem concessão continua recebendo 404.
+    let negado_membro = a
+        .repo
+        .abrir_item_para_saida(
+            &a.cofre,
+            &usuario("bia", Some(12), "trabalho"),
+            "STRIPE_NOVA_PAINEL_SECRET_KEY",
+            &http("https://api.stripe.com/v1/customers/cus_123"),
+            AGORA + 14,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(negado_membro.status, 404);
+}

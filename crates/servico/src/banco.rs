@@ -1341,7 +1341,10 @@ pub fn aquecer_cache_bancos(pasta: &Path) -> u64 {
 /// Quantos eventos a poda da retenção (S-38) apaga por transação de escrita em `eventos.db`.
 pub const LOTE_PODA_EVENTOS: usize = 200;
 
-/// Folga depois de cada lote da poda, para as outras gravações de `eventos.db` entrarem.
+/// Quantas entradas de `servico_eventos_dedup` a poda inspeciona/apaga por lote em `nucleo.db`.
+pub const LOTE_PODA_DEDUP: usize = 500;
+
+/// Folga depois de cada lote da poda, para as outras gravações entrarem.
 pub const FOLGA_ENTRE_LOTES_PODA: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// Um lote da poda: apaga as linhas `(seq_global, evento_id, tamanho_bytes)` de `eventos_consumo`
@@ -1411,8 +1414,7 @@ impl Banco {
         let pasta_buf = pasta.to_path_buf();
         let pasta_abrir = pasta_buf.clone();
         let raiz_buf = raiz_areas.map(Path::to_path_buf);
-        let conferir_no_boot =
-            std::env::var_os("ORQ_QUICK_CHECK_BOOT").is_some_and(|v| v == "1");
+        let conferir_no_boot = std::env::var_os("ORQ_QUICK_CHECK_BOOT").is_some_and(|v| v == "1");
         let conjunto = ponte.executar(move |rt| {
             rt.block_on(async move {
                 let c = abrir_conjunto_bancos_com_raiz_e_integridade(
@@ -2654,32 +2656,133 @@ impl Banco {
     /// Remove entradas antigas (`criado_em < limite_criado_em`) de `servico_eventos_dedup`,
     /// preservando sempre o maior `seq` de cada `(no_id, epoca)` para manter a monotonicidade
     /// e a proteção contra replay após a poda.
+    ///
+    /// A poda percorre o índice da chave primária `(no_id, epoca, seq)` sem índice adicional:
+    /// - descobre cada grupo `(no_id, epoca)` e seu `MAX(seq)` fora de transação de escrita;
+    /// - lê janelas de até [`LOTE_PODA_DEDUP`] linhas em ordem crescente de `seq` a partir do
+    ///   índice (pulando eventuais buracos de `seq`) sempre com `seq < max_seq`;
+    /// - para o grupo na primeira janela sem nenhuma linha vencida (sem abrir escrita);
+    /// - quando há linhas vencidas na janela, apaga apenas aquele trecho numa transação curta
+    ///   `BEGIN IMMEDIATE` e solta a trava com [`FOLGA_ENTRE_LOTES_PODA`] antes da próxima janela.
     pub fn limpar_eventos_dedup(&self, limite_criado_em: i64) -> Res<u64> {
         let pool_n = self.conjunto.nucleo.pool.clone();
         self.ponte.executar(move |rt| {
             rt.block_on(async move {
-                let grupos: Vec<(String, String, i64)> = sqlx::query_as(
-                    "SELECT no_id, epoca, MAX(seq) AS max_seq \
-                     FROM servico_eventos_dedup \
-                     GROUP BY no_id, epoca",
-                )
-                .fetch_all(&pool_n)
-                .await
-                .map_err(erro)?;
-                let mut total = 0u64;
-                for (no_id, epoca, max_seq) in grupos {
-                    let res = sqlx::query(
-                        "DELETE FROM servico_eventos_dedup \
-                         WHERE no_id = ?1 AND epoca = ?2 AND criado_em < ?3 AND seq < ?4",
+                let lote_i64 = i64::try_from(LOTE_PODA_DEDUP).unwrap_or(500);
+                // Descoberta de grupos `(no_id, epoca)` por busca no índice primário (sem varrer
+                // a tabela inteira): duas buscas O(log n) por grupo, fora de transação de escrita.
+                let mut grupos: Vec<(String, String, i64)> = Vec::new();
+                let mut ultimo_grupo: Option<(String, String)> = None;
+                loop {
+                    let proximo: Option<(String, String)> = match ultimo_grupo.as_ref() {
+                        None => sqlx::query_as(
+                            "SELECT no_id, epoca FROM servico_eventos_dedup \
+                             ORDER BY no_id, epoca LIMIT 1",
+                        )
+                        .fetch_optional(&pool_n)
+                        .await
+                        .map_err(erro)?,
+                        Some((no_id, epoca)) => sqlx::query_as(
+                            "SELECT no_id, epoca FROM servico_eventos_dedup \
+                             WHERE (no_id, epoca) > (?1, ?2) \
+                             ORDER BY no_id, epoca LIMIT 1",
+                        )
+                        .bind(no_id)
+                        .bind(epoca)
+                        .fetch_optional(&pool_n)
+                        .await
+                        .map_err(erro)?,
+                    };
+                    let Some((no_id, epoca)) = proximo else {
+                        break;
+                    };
+                    let max_seq: Option<i64> = sqlx::query_scalar(
+                        "SELECT MAX(seq) FROM servico_eventos_dedup \
+                         WHERE no_id = ?1 AND epoca = ?2",
                     )
                     .bind(&no_id)
                     .bind(&epoca)
-                    .bind(limite_criado_em)
-                    .bind(max_seq)
-                    .execute(&pool_n)
+                    .fetch_one(&pool_n)
                     .await
                     .map_err(erro)?;
-                    total = total.saturating_add(res.rows_affected());
+                    if let Some(max_seq) = max_seq {
+                        grupos.push((no_id.clone(), epoca.clone(), max_seq));
+                    }
+                    ultimo_grupo = Some((no_id, epoca));
+                }
+
+                let mut total = 0u64;
+                for (no_id, epoca, max_seq) in grupos {
+                    let mut cursor: Option<i64> = None;
+                    loop {
+                        let janela: Vec<(i64, i64)> = match cursor {
+                            None => sqlx::query_as(
+                                "SELECT seq, criado_em FROM servico_eventos_dedup \
+                                 WHERE no_id = ?1 AND epoca = ?2 AND seq < ?3 \
+                                 ORDER BY seq LIMIT ?4",
+                            )
+                            .bind(&no_id)
+                            .bind(&epoca)
+                            .bind(max_seq)
+                            .bind(lote_i64)
+                            .fetch_all(&pool_n)
+                            .await
+                            .map_err(erro)?,
+                            Some(apos_seq) => sqlx::query_as(
+                                "SELECT seq, criado_em FROM servico_eventos_dedup \
+                                 WHERE no_id = ?1 AND epoca = ?2 AND seq > ?3 AND seq < ?4 \
+                                 ORDER BY seq LIMIT ?5",
+                            )
+                            .bind(&no_id)
+                            .bind(&epoca)
+                            .bind(apos_seq)
+                            .bind(max_seq)
+                            .bind(lote_i64)
+                            .fetch_all(&pool_n)
+                            .await
+                            .map_err(erro)?,
+                        };
+                        let Some(&(ultimo_lido, _)) = janela.last() else {
+                            break;
+                        };
+                        let mut primeiro_vencido: Option<i64> = None;
+                        let mut ultimo_vencido: Option<i64> = None;
+                        for &(seq, criado_em) in &janela {
+                            if criado_em < limite_criado_em {
+                                if primeiro_vencido.is_none() {
+                                    primeiro_vencido = Some(seq);
+                                }
+                                ultimo_vencido = Some(seq);
+                            }
+                        }
+                        let (Some(seq_ini), Some(seq_fim)) = (primeiro_vencido, ultimo_vencido)
+                        else {
+                            // Primeira janela sem nenhuma linha vencida: encerra o grupo sem pedir
+                            // a trava de escrita.
+                            break;
+                        };
+                        let mut tx = pool_n.begin_with("BEGIN IMMEDIATE").await.map_err(erro)?;
+                        let res = sqlx::query(
+                            "DELETE FROM servico_eventos_dedup \
+                             WHERE no_id = ?1 AND epoca = ?2 \
+                               AND seq >= ?3 AND seq <= ?4 AND criado_em < ?5",
+                        )
+                        .bind(&no_id)
+                        .bind(&epoca)
+                        .bind(seq_ini)
+                        .bind(seq_fim)
+                        .bind(limite_criado_em)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(erro)?;
+                        tx.commit().await.map_err(erro)?;
+                        total = total.saturating_add(res.rows_affected());
+                        tokio::time::sleep(FOLGA_ENTRE_LOTES_PODA).await;
+                        if janela.len() < LOTE_PODA_DEDUP {
+                            break;
+                        }
+                        cursor = Some(ultimo_lido);
+                    }
                 }
                 Ok(total)
             })
@@ -2744,6 +2847,344 @@ mod testes_limpar_dedup {
                 ("no-b".to_owned(), "ep-2".to_owned(), 11),
             ]
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn limpa_dedup_pula_buracos_de_seq_e_preserva_max_quando_tudo_venceu() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 tempdir");
+        }
+        let banco = Banco::abrir(dir.path()).expect("abrir banco");
+        let pool = banco.pool_nucleo().clone();
+        let corte = 1_000_000i64;
+
+        let mut tx = pool.begin().await.expect("tx");
+        // Grupo 1: todas as 1.250 linhas vencidas (> 2 lotes de 500) -> remove 1.249, guarda só 1.250.
+        sqlx::query(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 1250) \
+             INSERT INTO servico_eventos_dedup \
+             (no_id, epoca, seq, evento_id, seq_global, sessao_id, criado_em) \
+             SELECT 'no-tudo', 'ep-1', x, x, x, '', ?1 FROM cnt",
+        )
+        .bind(corte - 100)
+        .execute(&mut *tx)
+        .await
+        .expect("ins grupo 1");
+
+        // Grupo 2: 500 vencidas (1..=500), buraco enorme, 41 vencidas (50_000..=50_040),
+        // outro buraco, 601 recentes (200_000..=200_600).
+        // Se a janela avançasse por `ini + 500`, pararia no primeiro buraco e deixaria 50_000..=50_040.
+        sqlx::query(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 500) \
+             INSERT INTO servico_eventos_dedup \
+             (no_id, epoca, seq, evento_id, seq_global, sessao_id, criado_em) \
+             SELECT 'no-buraco', 'ep-1', x, 10000 + x, 10000 + x, '', ?1 FROM cnt",
+        )
+        .bind(corte - 200)
+        .execute(&mut *tx)
+        .await
+        .expect("ins grupo 2a");
+        sqlx::query(
+            "WITH RECURSIVE cnt(x) AS (SELECT 50000 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50040) \
+             INSERT INTO servico_eventos_dedup \
+             (no_id, epoca, seq, evento_id, seq_global, sessao_id, criado_em) \
+             SELECT 'no-buraco', 'ep-1', x, x, x, '', ?1 FROM cnt",
+        )
+        .bind(corte - 50)
+        .execute(&mut *tx)
+        .await
+        .expect("ins grupo 2b");
+        sqlx::query(
+            "WITH RECURSIVE cnt(x) AS (SELECT 200000 UNION ALL SELECT x + 1 FROM cnt WHERE x < 200600) \
+             INSERT INTO servico_eventos_dedup \
+             (no_id, epoca, seq, evento_id, seq_global, sessao_id, criado_em) \
+             SELECT 'no-buraco', 'ep-1', x, x, x, '', ?1 FROM cnt",
+        )
+        .bind(corte + 50)
+        .execute(&mut *tx)
+        .await
+        .expect("ins grupo 2c");
+
+        // Grupo 3: uma única linha vencida (seq = 0) -> não pode ser apagada.
+        sqlx::query(
+            "INSERT INTO servico_eventos_dedup \
+             (no_id, epoca, seq, evento_id, seq_global, sessao_id, criado_em) \
+             VALUES ('no-um', 'ep-1', 0, 999999, 999999, '', ?1)",
+        )
+        .bind(corte - 10)
+        .execute(&mut *tx)
+        .await
+        .expect("ins grupo 3");
+        tx.commit().await.expect("commit");
+
+        let removidas = banco.limpar_eventos_dedup(corte).expect("limpar");
+        assert_eq!(removidas, 1249 + 541);
+
+        let resumo: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+            "SELECT no_id, COUNT(*), MIN(seq), MAX(seq) \
+             FROM servico_eventos_dedup GROUP BY no_id ORDER BY no_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("resumo");
+        assert_eq!(
+            resumo,
+            vec![
+                ("no-buraco".to_owned(), 601, 200_000, 200_600),
+                ("no-tudo".to_owned(), 1, 1_250, 1_250),
+                ("no-um".to_owned(), 1, 0, 0),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn limpa_dedup_sem_vencidas_nao_pede_trava_de_escrita() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 tempdir");
+        }
+        let banco = Arc::new(Banco::abrir(dir.path()).expect("abrir banco"));
+        let pool = banco.pool_nucleo().clone();
+        let corte = 1_000_000i64;
+
+        let mut tx = pool.begin().await.expect("tx");
+        sqlx::query(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 1000) \
+             INSERT INTO servico_eventos_dedup \
+             (no_id, epoca, seq, evento_id, seq_global, sessao_id, criado_em) \
+             SELECT 'no-a', 'ep-1', x, x, x, '', ?1 FROM cnt",
+        )
+        .bind(corte + 100)
+        .execute(&mut *tx)
+        .await
+        .expect("ins");
+        tx.commit().await.expect("commit");
+
+        // Outra conexão segura a trava exclusiva de escrita em `nucleo.db`.
+        let mut trava = pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin immediate");
+
+        let b = banco.clone();
+        let removidas = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || b.limpar_eventos_dedup(corte)),
+        )
+        .await
+        .expect("a poda sem vencidas não pode esperar pela trava de escrita")
+        .expect("join")
+        .expect("limpar");
+        assert_eq!(removidas, 0);
+
+        trava.rollback().await.expect("rollback");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn limpa_dedup_em_lotes_solta_escrita_entre_lotes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 tempdir");
+        }
+        let banco = Arc::new(Banco::abrir(dir.path()).expect("abrir banco"));
+        let pool = banco.pool_nucleo().clone();
+        let corte = 1_000_000i64;
+
+        // 4.000 vencidas (8 lotes de 500) + 500 recentes.
+        let mut tx = pool.begin().await.expect("tx");
+        sqlx::query(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 4500) \
+             INSERT INTO servico_eventos_dedup \
+             (no_id, epoca, seq, evento_id, seq_global, sessao_id, criado_em) \
+             SELECT 'no-a', 'ep-1', x, x, x, '', CASE WHEN x <= 4000 THEN ?1 ELSE ?2 END FROM cnt",
+        )
+        .bind(corte - 100)
+        .bind(corte + 100)
+        .execute(&mut *tx)
+        .await
+        .expect("ins");
+        tx.commit().await.expect("commit");
+
+        let parar = Arc::new(AtomicBool::new(false));
+        let parar_g = parar.clone();
+        let mut conn_g = pool.acquire().await.expect("conn");
+        sqlx::query("PRAGMA busy_timeout = 0")
+            .execute(&mut *conn_g)
+            .await
+            .expect("busy_timeout 0");
+        let gravador = tokio::spawn(async move {
+            let mut vistos: Vec<i64> = Vec::new();
+            let mut i = 0i64;
+            while !parar_g.load(Ordering::Relaxed) {
+                i += 1;
+                let gravou = sqlx::query(
+                    "INSERT INTO servico_meta (chave, valor_json, atualizado_em) \
+                     VALUES ('teste-dedup-lote', ?1, ?2) \
+                     ON CONFLICT(chave) DO UPDATE SET valor_json = excluded.valor_json, \
+                                                      atualizado_em = excluded.atualizado_em",
+                )
+                .bind(i.to_string())
+                .bind(i)
+                .execute(&mut *conn_g)
+                .await
+                .is_ok();
+                if gravou {
+                    let rest: i64 =
+                        sqlx::query_scalar("SELECT COUNT(*) FROM servico_eventos_dedup")
+                            .fetch_one(&mut *conn_g)
+                            .await
+                            .expect("count");
+                    vistos.push(rest);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let _ = sqlx::query("PRAGMA busy_timeout = 15000")
+                .execute(&mut *conn_g)
+                .await;
+            vistos
+        });
+
+        let b = banco.clone();
+        let removidas = tokio::task::spawn_blocking(move || b.limpar_eventos_dedup(corte))
+            .await
+            .expect("join")
+            .expect("limpar");
+        parar.store(true, Ordering::Relaxed);
+        let vistos = gravador.await.expect("gravador");
+
+        assert_eq!(removidas, 4_000);
+        assert!(
+            vistos.iter().any(|&n| n > 500 && n < 4_500),
+            "outra escrita precisa entrar nos vãos entre lotes (contagens vistas: {vistos:?})"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn limpa_dedup_um_milhao_de_linhas_nao_trava_laco_nem_escrita() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 tempdir");
+        }
+        let banco = Arc::new(Banco::abrir(dir.path()).expect("abrir banco"));
+        let pool = banco.pool_nucleo().clone();
+        let corte = 1_000_000i64;
+        let total_linhas = 1_000_000i64;
+        let vencidas = 3_000i64;
+
+        // 1.000.000 de linhas numa única época (tamanho de produção): 3.000 vencidas + 997.000 recentes.
+        let mut tx = pool.begin().await.expect("tx");
+        sqlx::query(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < ?1) \
+             INSERT INTO servico_eventos_dedup \
+             (no_id, epoca, seq, evento_id, seq_global, sessao_id, criado_em) \
+             SELECT 'no-vps', 'ep-prod', x, x, x, '', CASE WHEN x <= ?2 THEN ?3 ELSE ?4 END FROM cnt",
+        )
+        .bind(total_linhas)
+        .bind(vencidas)
+        .bind(corte - 100)
+        .bind(corte + 100)
+        .execute(&mut *tx)
+        .await
+        .expect("semear 1M linhas");
+        tx.commit().await.expect("commit 1M");
+
+        let parar = Arc::new(AtomicBool::new(false));
+        let parar_laco = parar.clone();
+        let vigia_laco = tokio::spawn(async move {
+            let passo = Duration::from_millis(20);
+            let mut pior = Duration::ZERO;
+            while !parar_laco.load(Ordering::Relaxed) {
+                let t0 = Instant::now();
+                tokio::time::sleep(passo).await;
+                let atraso = t0.elapsed().saturating_sub(passo);
+                if atraso > pior {
+                    pior = atraso;
+                }
+            }
+            pior
+        });
+
+        let parar_esc = parar.clone();
+        let mut conn_esc = pool.acquire().await.expect("conn esc");
+        let escritor = tokio::spawn(async move {
+            let mut pior = Duration::ZERO;
+            let mut escritas = 0u64;
+            while !parar_esc.load(Ordering::Relaxed) {
+                escritas += 1;
+                let t0 = Instant::now();
+                sqlx::query(
+                    "INSERT INTO servico_meta (chave, valor_json, atualizado_em) \
+                     VALUES ('teste-dedup-1m', ?1, ?2) \
+                     ON CONFLICT(chave) DO UPDATE SET valor_json = excluded.valor_json, \
+                                                      atualizado_em = excluded.atualizado_em",
+                )
+                .bind(escritas.to_string())
+                .bind(escritas as i64)
+                .execute(&mut *conn_esc)
+                .await
+                .expect("escrita concorrente");
+                let dt = t0.elapsed();
+                if dt > pior {
+                    pior = dt;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            (escritas, pior)
+        });
+
+        let inicio = Instant::now();
+        let b = banco.clone();
+        let removidas = tokio::task::spawn_blocking(move || b.limpar_eventos_dedup(corte))
+            .await
+            .expect("join")
+            .expect("limpar 1M");
+        let duracao = inicio.elapsed();
+        parar.store(true, Ordering::Relaxed);
+
+        let pior_laco = vigia_laco.await.expect("vigia_laco");
+        let (escritas, pior_escrita) = escritor.await.expect("escritor");
+
+        assert_eq!(removidas, vencidas as u64);
+        assert!(
+            pior_laco < Duration::from_secs(1),
+            "laço do serviço atrasou {pior_laco:?} (>= 1 s) na poda de 1M linhas"
+        );
+        assert!(
+            pior_escrita < Duration::from_secs(1),
+            "escrita concorrente em nucleo.db esperou {pior_escrita:?} (>= 1 s) na poda de 1M linhas"
+        );
+        assert!(
+            escritas >= 1,
+            "nenhuma escrita concorrente rodou durante a poda ({duracao:?})"
+        );
+
+        let (min_seq, max_seq): (i64, i64) = sqlx::query_as(
+            "SELECT MIN(seq), MAX(seq) FROM servico_eventos_dedup \
+             WHERE no_id = 'no-vps' AND epoca = 'ep-prod'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("min/max");
+        assert_eq!((min_seq, max_seq), (vencidas + 1, total_linhas));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

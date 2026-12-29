@@ -52,6 +52,18 @@ pub fn mesclar_retrato_no(anterior: Option<&Value>, novo: &Value) -> Value {
     }
 }
 
+fn atualizar_interrompida_por_estado(s: &mut Value, estado: Option<&str>, valor_evento: Option<&Value>) {
+    if let Some(i) = valor_evento {
+        s["interrompida"] = i.clone();
+    } else if matches!(
+        estado,
+        Some("livre" | "rodando" | "fechada" | "dormindo" | "aguardando_permissao" | "esperando_permissao")
+    ) {
+        // Motores anteriores omitiam `"interrompida": false` ao sair de `erro`.
+        s["interrompida"] = json!(false);
+    }
+}
+
 /// Aplica um evento na projeção. Retorna `true` somente quando uma `sessao.aberta`
 /// inédita consumiu a `AberturaEmVoo` corrente do nó.
 pub fn aplicar(
@@ -166,9 +178,7 @@ pub fn aplicar(
                 )?;
             }
             s["motivo"] = d.get("motivo").cloned().unwrap_or(Value::Null);
-            if let Some(i) = d.get("interrompida") {
-                s["interrompida"] = i.clone();
-            }
+            atualizar_interrompida_por_estado(&mut s, d["estado"].as_str(), d.get("interrompida"));
         }
         "sessao.info" => {
             for k in ["titulo", "comandos", "modo", "modelo", "esforco"] {
@@ -179,6 +189,7 @@ pub fn aplicar(
         }
         "turno.inicio" => {
             s["turno"] = d["turno"].clone();
+            s["interrompida"] = json!(false);
             if let Some(orig) = d
                 .get("origem")
                 .and_then(Value::as_str)
@@ -189,6 +200,7 @@ pub fn aplicar(
         }
         "turno.fim" => {
             s["turno"] = Value::Null;
+            s["interrompida"] = json!(false);
             s["ultimo_turno_fim"] = d.clone();
         }
         "fila.mudou" => s["fila"] = d.clone(),
@@ -382,5 +394,24 @@ mod tests {
             &json!("Auditoria quedas HP"),
         );
         assert_eq!(s_legado["titulo"], "Auditoria quedas HP");
+    }
+
+    #[test]
+    fn sessao_estado_limpa_interrompida_ao_sair_de_erro_mesmo_sem_campo_explicito() {
+        let mut s = json!({ "estado": "erro", "interrompida": true });
+        super::atualizar_interrompida_por_estado(&mut s, Some("livre"), None);
+        assert_eq!(s["interrompida"], json!(false));
+
+        s["interrompida"] = json!(true);
+        super::atualizar_interrompida_por_estado(&mut s, Some("rodando"), Some(&json!(false)));
+        assert_eq!(s["interrompida"], json!(false));
+
+        s["interrompida"] = json!(false);
+        super::atualizar_interrompida_por_estado(&mut s, Some("erro"), Some(&json!(true)));
+        assert_eq!(s["interrompida"], json!(true));
+
+        // Novo evento `erro` sem campo explícito preserva a flag atual.
+        super::atualizar_interrompida_por_estado(&mut s, Some("erro"), None);
+        assert_eq!(s["interrompida"], json!(true));
     }
 }

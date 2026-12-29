@@ -169,7 +169,7 @@ OpenAI em `https://api.lyber.ai/v1`; o primeiro é o `@buscador-bugs`). Troca a 
 - **Protocolo e recursos (`M12-03`, `M12-04`, `M12-07`, `M12-08`, `M12-09`, `M12-13`):** ACP v1, `session/resume` íntegro com `0` replay (`capacidades.retomada = "session_resume"`), `session/cancel` encerra filhos em `7 ms`, ponte MCP stdio validada sem `--process-per-session` (`1` processo CLI, `226–251 MiB` RSS / `118–134 MiB` PSS), `injecao_no_turno = false` (2º prompt encerra RPC 1 cedo), `rotinas_suportadas = true` (liberado em 28/12/2026 para rotinas e failover no limite do Claude), `lembrete_proprio_suportado = true` (27/12/2026: lembrete que a própria conversa deixou por `orq_agendar`), `verificacao_exige_sonda_turno = false` (`--sandbox` degradado no host com `apparmor_restrict_unprivileged_userns = 1`), `flag_log_sessao` omitida em sessões contínuas (CLI não abre com `O_APPEND` e grava e-mail no log interno) e `{"useG1Credits": false}` gravado em `.gemini/antigravity-cli/settings.json` do perfil.
 - **Modelos e uso (`M12-05`, `M12-06`, `M12-11`):** com `clientInfo` honesto (`motor`), apenas `gemini-4-hydrogen` (`low..xhigh`) foi anunciado; `/usage --output-format json` funciona sem gastar cota (`0` tokens), mas leva `3.19–4.37 s` (> meta `2 s`) e `238 MiB` RSS, portanto `uso_programatico_habilitado = false` por padrão na tabela; `identidade_conhecida = false` (identidade não vem em campo estruturado RPC).
 
-## DeepSeek Harness 0.3.0-rc.4 (`dsh --profile acp`): na tabela, falta instalar no servidor
+## DeepSeek Harness 0.3.0-rc.5 (`dsh --profile acp`)
 
 Pedido do Leo (#104931, "corppane deve ter deepseek harness"): o DeepSeek Harness (`@deepseek-ai/dsh`) entra como o
 agente `deepseek`, ao lado de claude, codex, grok, opencode, antigravity e gemini. Antes disso `deepseek` só existia como
@@ -201,6 +201,20 @@ escolha por ele nunca chegava a um agente.
     skill-canário nesse caminho: sem a variável, ela chega ao pedido do modelo; com a variável numa pasta vazia, não chega e o
     turno fecha igual. A tabela aponta `DSH_AGENTS_HOME` para a subpasta `agentes` do perfil (`pastas_extras`, persistente,
     0o700).
+- **Medido em 27/12/2026 com o 0.3.0-rc.5** (#105983), numa pasta de preparo, sem chave, pelo lançador e contra o mesmo
+  servidor falso em `127.0.0.1`:
+  - `dsh --version` diz `0.3.0-rc.5`; `agentInfo` segue `{name: "deepseek-harness-acp", version: "0.0.1"}`, ACP v1, e o
+    `session/new` lista a rota oficial e os oito modelos da base do Lyber. A entrada da tabela não muda.
+  - Árvore instalada: os mesmos 665 pacotes do rc.4, com os 378 do escopo `@deepseek-ai` no rc.5 e quatro de fora com
+    correção (`ajv`, `eventsource-parser`, `fast-deep-equal`, `lru-cache`). O pacote pede `@earendil-works/pi-ai` em
+    `^1.9.0` e o npm já publica a 1.12.0: a instalação fixa a **1.11.0** (a medida) com `overrides`.
+  - Um turno por modelo ativo: `max_tokens: 40000`, `reasoning_effort: "high"`, sem `store`, e `thinking_token_budget:
+    24000` só em `cyberseek-1214` e nos dois `deepseek-v4.1-flash-1214`; Kimi, Ergo e Qwen4 não levam o campo.
+  - Telemetria: com `strace -f` na sessão inteira (abertura e três turnos), a árvore de processos fez um único
+    `connect()`, para o servidor falso. Nenhuma consulta de DNS nem outro endereço.
+  - Partida com a máquina cheia (carga 13 a 24): `initialize` de 1,9 a 4 s com os arquivos já em memória (8,4 s na primeira
+    vez) e `session/new` menos de 0,3 s depois, longe dos tetos de 40 s e 25 s do `perfil.conferir`. O cache de compilação
+    (abaixo) tira perto de 0,5 s disso.
 - **Entrada na tabela (`dados/agentes.toml`, `id = "deepseek"`):** `executavel = "dsh"`, `argumentos = ["--profile",
   "acp"]`, só `chave_api` (o pacote tem login da conta DeepSeek pelo navegador, que o motor não conduz),
   `rotinas_suportadas = false` até medir turno real e estabilidade (H12), sem `[agente.repasse]` (F8).
@@ -219,12 +233,13 @@ escolha por ele nunca chegava a um agente.
   `"" | deepseek | lyber` (`/variante` inválido). A chave nunca vai no chat: pela tela de contas ou `pedir_chave`.
 - **Rota do Lyber e sync dinâmico:** o pacote não conhece o Lyber. O lançador `dados/adaptadores/dsh/dsh` liga a rota `lyber`
   (`api: openai-completions`, `baseURL: https://api.lyber.ai/v1`, `apiKeyEnv: LYBER_API_KEY`) usando `lyber.patch.yml` (na
-  mesma pasta, somente-leitura) como base com os cinco modelos ativos da Lyber (`deepseek-v4.1-flash-1214-abliterated`,
-  `cyberseek-1214`, `kimi-k31-pro-abliterated`, `ergo-abliterated` só texto e `qwen4-35b-a3b-abliterated`), mais os dois
-  aposentados (`deepseek-v4.1-flash-1017-abliterated` e `hy4-abliterated`) por compatibilidade. `thinkingTokenBudgetField:
-  thinking_token_budget` fica no `compat` individual **apenas** dos modelos que suportam `thinking_token_budget_max`
-  (`deepseek-v4.1-flash-1214-abliterated`, `cyberseek-1214` e `1017`), evitando enviar `thinking_token_budget` a Kimi, Ergo,
-  Qwen4 e HY4 (`dsh-llm-pi-ai` 0.3.0-rc.4 mescla `model.compat` campo a campo sobre `provider.compat`).
+  mesma pasta, somente-leitura) como base com os seis modelos ativos da Lyber (`deepseek-v4.1-flash-1214-abliterated`,
+  `deepseek-v4.1-flash-1214-fast-abliterated`, `cyberseek-1214`, `kimi-k31-pro-abliterated`, `ergo-abliterated` só texto e
+  `qwen4-35b-a3b-abliterated`), mais os dois aposentados (`deepseek-v4.1-flash-1017-abliterated` e `hy4-abliterated`) por
+  compatibilidade. `thinkingTokenBudgetField: thinking_token_budget` fica no `compat` individual **apenas** dos modelos que
+  suportam `thinking_token_budget_max` (os dois `deepseek-v4.1-flash-1214`, `cyberseek-1214` e `1017`), evitando enviar
+  `thinking_token_budget` a Kimi, Ergo, Qwen4 e HY4 (`dsh-llm-pi-ai`, medido no 0.3.0-rc.4 e no 0.3.0-rc.5, mescla
+  `model.compat` campo a campo sobre `provider.compat`).
   Quando `LYBER_API_KEY` e `DSH_HOME` estão no ambiente do perfil (variante `lyber`) e `sync-lyber.mjs` está ao lado do
   lançador, o `dsh` executa `sync-lyber.mjs --resolver` de forma fail-open: consulta `GET https://api.lyber.ai/v1/models`
   (URL fixa em HTTPS, `redirect: 'manual'`, timeout 3 s, sem nunca ler URL de variável de ambiente nem logar a chave) e grava
@@ -253,23 +268,58 @@ escolha por ele nunca chegava a um agente.
   `/opt/corppane/adaptadores/bin` vem primeiro. O pacote pesa ~840 MB e a CLI 0.3.x pede Node `^24.22.3 || >=26.13.1`:
 
   ```sh
-  D=/opt/corppane/adaptadores/dsh-0.3.0-rc.4
+  D=/opt/corppane/adaptadores/dsh-0.3.0-rc.5
   install -d -m 0755 "$D/app"
   cp -a /opt/deepseek-harness/node "$D/node"          # Node 24.22.3 desta máquina; ou outro >= 24.22.3
   cd "$D/app"
   printf 'ignore-scripts=true\nsave-exact=true\nfund=false\n' > .npmrc
-  PATH="$D/node/bin:$PATH" npm init -y >/dev/null
-  PATH="$D/node/bin:$PATH" npm install --ignore-scripts --save-exact @deepseek-ai/dsh@0.3.0-rc.4
+  printf '{"name":"dsh-app","private":true,"dependencies":{"@deepseek-ai/dsh":"0.3.0-rc.5"},"overrides":{"@earendil-works/pi-ai":"1.11.0"}}\n' > package.json
+  PATH="$D/node/bin:$PATH" npm install --ignore-scripts --save-exact
   install -m 0755 <repo>/dados/adaptadores/dsh/dsh "$D/dsh"
   install -m 0755 <repo>/dados/adaptadores/dsh/sync-lyber.mjs "$D/sync-lyber.mjs"
   install -m 0644 <repo>/dados/adaptadores/dsh/lyber.patch.yml "$D/lyber.patch.yml"
-  ln -sfn "$D/dsh" /opt/corppane/adaptadores/bin/dsh
   chown -R root:root "$D"
+  sudo -u corppane-no-prod env -i PATH=/usr/bin:/bin HOME=/nonexistent \
+    DSH_TELEMETRY_DISABLED=1 DSH_TELEMETRY_MODE=DISABLED "$D/dsh" --version   # tem de dizer 0.3.0-rc.5
+  ln -sfn "$D/dsh" /opt/corppane/adaptadores/bin/dsh   # por último: é a troca
   ```
+
+  O `dsh` não roda como root em nenhuma linha destas receitas, nem para ler a versão: a conferência é com o usuário do
+  motor (`corppane-no-prod` na VPS), que é quem vai rodá-lo. Além de provar que ele lê e executa a árvore, isso evita que o
+  root grave na pasta instalada o cache de compilação dele (abaixo).
+
+  Versão nova entra em pasta nova e a antiga fica: as conversas abertas seguem no processo que já subiu dela, e a volta é
+  apontar o link para a pasta anterior. A limpeza automática de disco não mexe em `/opt/corppane/adaptadores`.
+
+  **Cache de compilação do Node (opcional).** Com `$D/v8-cache` presente, o lançador liga `NODE_COMPILE_CACHE` em modo
+  portátil. O Node guarda o cache numa subpasta por usuário (`v24.22.3-x64-<tag>-<uid>`): gerado como root ele não serve ao
+  motor, e foi assim que o cache instalado em 24/12/2026 ficou parado, sem erro nenhum (a pasta só tinha a subpasta `…-0`,
+  a do root). Gere com o usuário do motor e depois passe a pasta para o root, só leitura. Todo `dsh` abaixo vai por
+  `sudo -u`: com `v8-cache` presente, um `"$D/dsh"` rodado direto pelo root gravaria ali a subpasta dele, porque o modo só
+  leitura não segura o root:
+
+  ```sh
+  install -d -m 0755 -o corppane-no-prod "$D/v8-cache"
+  T=$(sudo -u corppane-no-prod mktemp -d)
+  printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}' \
+    | sudo -u corppane-no-prod env -i PATH=/usr/bin:/bin HOME="$T" DSH_HOME="$T/dsh" \
+        DSH_TELEMETRY_DISABLED=1 DSH_TELEMETRY_MODE=DISABLED DSH_PERMISSION_MODE=read-only "$D/dsh" --profile acp >/dev/null
+  rm -rf "$T"
+  chown -R root:root "$D/v8-cache" && chmod -R a+rX,a-w "$D/v8-cache"   # o Node grava 0600: sem o a+r o motor não lê
+  ls "$D/v8-cache"                                     # uma subpasta terminada no uid do usuário do motor
+  sudo -u corppane-no-prod env -i PATH=/usr/bin:/bin HOME=/nonexistent NODE_DEBUG_NATIVE=COMPILE_CACHE \
+    "$D/dsh" --version 2>&1 | grep -c 'was accepted'   # maior que zero: o cache está valendo para o motor
+  ```
+
+  Medido no rc.5: 1.147 entradas (8 MB) só com o `initialize`. O cache também pode nascer numa pasta de preparo e ir junto
+  na cópia para `/opt`: o modo portátil guarda os caminhos relativos à pasta do cache (provado em
+  `sync-lyber.test.mjs`). Conferir se está valendo: `NODE_DEBUG_NATIVE=COMPILE_CACHE` na partida mostra `was accepted`
+  por módulo.
 
   O pacote não tem script de instalação (`--ignore-scripts` não tira nada). Guarde o `package-lock.json` fora do repositório,
   como o adaptador do Claude (`docs/instalar.md`). `/opt/deepseek-harness/node` pertence ao usuário `leo`: copie, não aponte.
-  O 0.3.0-rc.4 é pré-lançamento (`latest` do npm em 18/12/2026). Licenças (campo `license` do `package.json`, instalação
+  O 0.3.0-rc.4 era o `latest` do npm em 18/12/2026 e o 0.3.0-rc.5 é o último da linha 0.3 (27/12/2026; o `latest` já é
+  a linha 0.4, não medida). Os dois são pré-lançamento. Licenças (campo `license` do `package.json`, instalação
   medida): o `@deepseek-ai/dsh` é MIT; dos 389 pacotes do escopo `@deepseek-ai`, 385 são MIT, `node-addon-system*` são
   BSD-3-Clause e `libreoffice-kit*` são MPL-2.0 (o `libreoffice-kit-linux-x64-glibc` sozinho tem ~244 MB dos ~840 MB). A CLI é instalada no servidor, não
   vai dentro do executável do CorpPane (a política M-62 de `THIRD-PARTY-NOTICES.md` é sobre o `Cargo.lock`); as dependências de
@@ -321,8 +371,9 @@ escolha por ele nunca chegava a um agente.
    `dados/adaptadores/dsh/lyber.patch.yml`;
  - `dados/adaptadores/dsh/sync-lyber.test.mjs`: mapeamento de modelos, `thinkingTokenBudgetField` restrito a modelos com
    `thinking_token_budget_max`, proteção de modelos em uso no `--podar-aposentados`, anti-symlink/`O_EXCL` + recusa de
-   `.credentials.yaml` e redirects 3xx, cache TTL 15 min com invalidação por SHA-256 da base, fail-open no lançador `dsh` e
-   prova de handshake/wire contra o `dsh` 0.3.0-rc.4;
+   `.credentials.yaml` e redirects 3xx, cache TTL 15 min com invalidação por SHA-256 da base, fail-open no lançador `dsh`,
+   cache de compilação do Node (só com `v8-cache` de verdade, e valendo depois de a árvore mudar de pasta) e prova de
+   handshake/wire contra o `dsh` instalado (0.3.0-rc.5, ou 0.3.0-rc.4 enquanto a troca não acontece);
  - `crates/motor-acp/src/cliente.rs`: valor de opção em array JSON vira `rota:modelo` e volta ao valor cru;
  - `crates/fundacao/tests/migracao_agentes_deepseek_116.rs`: banco novo, subida da 115 e da 112 para a 116 sem perder linha,
    objetos iguais antes e depois, `CHECK` ainda recusa provedor desconhecido, `CHECK` diferente recusa a migração, o que a 116

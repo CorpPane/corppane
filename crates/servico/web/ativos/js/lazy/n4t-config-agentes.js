@@ -69,7 +69,7 @@ const DICA_CHAVE_API = {
 const GUIA_INSTALAR_CLI = {
   claude: {
     binario: 'claude-agent-acp e claude',
-    comando: 'npm install -g @agentclientprotocol/claude-agent-acp@0.119.2',
+    comando: 'npm install -g @agentclientprotocol/claude-agent-acp@0.120.1',
     nota: 'Além do adaptador acima, instale o CLI oficial claude no PATH do serviço motor.',
   },
   codex: {

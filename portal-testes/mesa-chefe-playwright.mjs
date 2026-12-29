@@ -167,6 +167,50 @@ try {
   await page.waitForSelector('#aba-mesa-chefe', { timeout: 10000 });
   conferir(true, 'desktop: botão #aba-mesa-chefe injetado na barra lateral');
 
+  // Regressão: badge mobile #mob-cont-mesa-chefe ancora no canto superior direito de #bt-mob-mesa-chefe
+  // mesmo ANTES de mesa-chefe.css carregar (carregamento inicial no celular).
+  const conferirBadgeMobile = async (fase) => {
+    for (const [larg, alt] of [[360, 800], [390, 844], [430, 932]]) {
+      await page.setViewportSize({ width: larg, height: alt });
+      await esperar(80);
+      const geo = await page.evaluate(() => {
+        const bt = document.getElementById('bt-mob-mesa-chefe');
+        const bg = document.getElementById('mob-cont-mesa-chefe');
+        const cssLazy = Boolean(document.getElementById('css-lazy-mesa-chefe'));
+        if (!bt || !bg) return { ok: false, motivo: 'elemento ausente', cssLazy };
+        const eraOculto = bg.hidden;
+        if (eraOculto) {
+          bg.textContent = '17';
+          bg.hidden = false;
+        }
+        const rb = bt.getBoundingClientRect();
+        const rg = bg.getBoundingClientRect();
+        const pos = getComputedStyle(bt).position;
+        if (eraOculto) bg.hidden = true;
+        return {
+          ok: true,
+          cssLazy,
+          pos,
+          bt: { l: rb.left, r: rb.right, t: rb.top, b: rb.bottom, w: rb.width, h: rb.height, cx: rb.left + rb.width / 2 },
+          bg: { l: rg.left, r: rg.right, t: rg.top, b: rg.bottom, w: rg.width, h: rg.height, cx: rg.left + rg.width / 2 },
+        };
+      });
+      conferir(
+        geo.ok
+        && geo.pos === 'relative'
+        && geo.bg.cx >= geo.bt.cx
+        && geo.bg.l >= geo.bt.l
+        && geo.bg.r <= geo.bt.r + 4
+        && geo.bg.t >= 0
+        && geo.bg.b <= geo.bt.b,
+        `${fase} ${larg}px: badge #mob-cont-mesa-chefe no canto superior direito de #bt-mob-mesa-chefe (pos=${geo.pos}, cssLazy=${geo.cssLazy}, bt=[${Math.round(geo.bt?.l ?? 0)}..${Math.round(geo.bt?.r ?? 0)}], bg=[${Math.round(geo.bg?.l ?? 0)}..${Math.round(geo.bg?.r ?? 0)}] top=${Math.round(geo.bg?.t ?? -1)})`,
+      );
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await esperar(80);
+  };
+  await conferirBadgeMobile('antes-de-abrir-mesa');
+
   // Abre Mesa do Chefe pela barra lateral
   await page.click('#aba-mesa-chefe');
   await page.waitForSelector('#mesa-chefe-palco .mc-cartao[data-item-tipo="duvida"]', { timeout: 8000 });
@@ -241,7 +285,8 @@ try {
   await page.waitForSelector('#mesa-chefe-palco', { state: 'detached', timeout: 4000 });
   conferir(true, 'desktop: Escape fecha a Mesa do Chefe');
 
-  // Mobile 360px: botão #bt-mob-mesa-chefe no topo abre a Mesa
+  // Mobile 360px: botão #bt-mob-mesa-chefe no topo abre a Mesa e mantém o badge à direita após carregar mesa-chefe.css
+  await conferirBadgeMobile('depois-de-abrir-mesa');
   await page.setViewportSize({ width: 360, height: 800 });
   await esperar(80);
   const mobVis = await page.isVisible('#bt-mob-mesa-chefe');

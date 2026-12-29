@@ -1199,7 +1199,13 @@ yolo = "sem_permissao"
 
     /// Sobe `motor executar` e espera a conexão.
     pub async fn subir(&mut self) {
-        let mut c = Command::new(MOTOR);
+        self.subir_com_binario(Path::new(MOTOR), Duration::from_secs(20))
+            .await;
+    }
+
+    /// Sobe um executável `motor` específico com prazo configurável até conectar.
+    pub async fn subir_com_binario(&mut self, bin: &Path, prazo: Duration) {
+        let mut c = Command::new(bin);
         c.arg("executar");
         self.ambiente_motor(&mut c);
         let log = std::fs::OpenOptions::new()
@@ -1213,10 +1219,8 @@ yolo = "sem_permissao"
         let mut c = tokio::process::Command::from(c);
         c.kill_on_drop(true);
         self.motor = Some(c.spawn().unwrap());
-        self.esperar(Duration::from_secs(20), "conexão do motor", || {
-            self.srv.conectado()
-        })
-        .await;
+        self.esperar(prazo, "conexão do motor", || self.srv.conectado())
+            .await;
     }
 
     /// Sobe `motor executar` sem esperar conexão (servidor com defeito).
@@ -1252,6 +1256,15 @@ yolo = "sem_permissao"
 
     /// SIGTERM gracioso no motor (simula `systemctl --user restart motor.service`).
     pub async fn parar_motor_gracioso(&mut self) {
+        let _ = self
+            .parar_motor_gracioso_com_prazo(Duration::from_secs(10))
+            .await;
+    }
+
+    /// SIGTERM gracioso no motor com prazo explícito; devolve `(duracao, saiu_limpo)`.
+    pub async fn parar_motor_gracioso_com_prazo(&mut self, prazo: Duration) -> (Duration, bool) {
+        let t0 = Instant::now();
+        let mut saiu_limpo = false;
         if let Some(mut m) = self.motor.take() {
             if let Some(pid) = m.id() {
                 // SAFETY: SIGTERM no processo `motor` iniciado por este teste.
@@ -1259,13 +1272,20 @@ yolo = "sem_permissao"
                     libc::kill(pid as i32, libc::SIGTERM);
                 }
             }
-            let _ = tokio::time::timeout(Duration::from_secs(10), m.wait()).await;
+            if let Ok(Ok(st)) = tokio::time::timeout(prazo, m.wait()).await {
+                saiu_limpo = st.success();
+            } else {
+                let _ = m.start_kill();
+                let _ = m.wait().await;
+            }
         }
+        let dur = t0.elapsed();
         let fim = Instant::now() + Duration::from_secs(5);
         while self.srv.conectado() && Instant::now() < fim {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         self.srv.estado().saida = None;
+        (dur, saiu_limpo)
     }
 
     pub fn pastas(&self) -> motor::caminhos::Pastas {

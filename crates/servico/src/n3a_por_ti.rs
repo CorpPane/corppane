@@ -1819,7 +1819,8 @@ async fn anexar_acoes_subidas_nas_duvidas(
     }
 }
 
-/// Enriquece `val["duvidas"]` de `GET /api/orq/estado` com `permissoes_vinculadas`.
+/// Enriquece `val["duvidas"]` de `GET /api/orq/estado` com `sessao` (UUID real da conversa,
+/// evitando fallback para `conversa_id` numérico) e `permissoes_vinculadas`.
 pub(crate) async fn enriquecer_estado_orq_duvidas(
     nucleo: &Arc<NucleoDominio>,
     ator: &Ator,
@@ -1827,11 +1828,87 @@ pub(crate) async fn enriquecer_estado_orq_duvidas(
     eh_admin: bool,
     val: &mut Value,
 ) {
+    // 1) Mapeia `conversa_id -> sessao` a partir de `val["conversas"]` (já em memória) e busca no
+    // banco em lote apenas os `conversa_id > 0` ausentes da janela de 400 conversas.
+    let mut sessao_por_cid: HashMap<i64, String> = HashMap::new();
+    if let Some(convs) = val.get("conversas").and_then(Value::as_array) {
+        for c in convs {
+            if let Some(cid) = c.get("id").and_then(Value::as_i64).filter(|&x| x > 0)
+                && let Some(s) = c
+                    .get("sessao")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                sessao_por_cid.insert(cid, s.to_owned());
+            }
+        }
+    }
+    let faltam_cids: Vec<i64> = val
+        .get("duvidas")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            let mut set = std::collections::BTreeSet::new();
+            for d in arr {
+                let tem_sessao = d
+                    .get("sessao")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !tem_sessao
+                    && let Some(cid) = d.get("conversa_id").and_then(Value::as_i64)
+                    && cid > 0
+                    && !sessao_por_cid.contains_key(&cid)
+                {
+                    set.insert(cid);
+                }
+            }
+            set.into_iter().collect()
+        })
+        .unwrap_or_default();
+    if !faltam_cids.is_empty() {
+        let ph = (0..faltam_cids.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT id, sessao FROM conversas WHERE email = ?1 AND id IN ({ph}) AND sessao IS NOT NULL AND sessao != ''"
+        );
+        let mut q = sqlx::query(&sql).bind(email);
+        for cid in &faltam_cids {
+            q = q.bind(*cid);
+        }
+        if let Ok(rows) = q.fetch_all(nucleo.pool_nucleo()).await {
+            for r in rows {
+                if let (Ok(cid), Ok(s)) = (r.try_get::<i64, _>("id"), r.try_get::<String, _>("sessao")) {
+                    let s = s.trim();
+                    if !s.is_empty() {
+                        sessao_por_cid.insert(cid, s.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
     let Some(arr) = val.get_mut("duvidas").and_then(Value::as_array_mut) else {
         return;
     };
     if arr.is_empty() {
         return;
+    }
+    for d in arr.iter_mut() {
+        let Some(obj) = d.as_object_mut() else {
+            continue;
+        };
+        let tem_sessao = obj
+            .get("sessao")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !tem_sessao
+            && let Some(cid) = obj.get("conversa_id").and_then(Value::as_i64)
+            && let Some(s) = sessao_por_cid.get(&cid)
+        {
+            obj.insert("sessao".to_owned(), Value::String(s.clone()));
+        }
     }
     let Ok(lista_areas) = nucleo.areas_srv.listar_para_ator(ator, false).await else {
         return;

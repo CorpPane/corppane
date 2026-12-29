@@ -622,6 +622,42 @@ describe('4. P2 · "Desfazer" de 3 s em dúvidas/perguntas de clique único (NUN
       emitir('orq-estado', estado.orqEstado);
       assert.deepEqual(aberturas.map((a) => a.sessao), ['s-60']);
       parar();
+
+      // SSE item.entregue (n4t-evento / orq.atualizado) abre direto sem esperar novo GET /api/orq/estado
+      estado.orqEstado = { itens: [], conversas: [] };
+      const pararSse = portiN3a.seguirPedidoAteOChat(v, 7, 5000, 0);
+      emitir('n4t-evento', { nome: 'orq.atualizado', dados: { tipo: 'item.entregue', detalhe: { item_id: 7, conversa_id: 70, sessao: 's-70-sse' } } });
+      assert.deepEqual(aberturas.map((a) => a.sessao), ['s-60', 's-70-sse']);
+      pararSse();
+
+      // fallback por sonda (/api/orq/estado) abre mesmo quando SSE não entrega orq.atualizado
+      let sondas = 0;
+      const restPoll = mockFetch(async (url) => {
+        if (url.startsWith('/api/orq/estado')) {
+          sondas += 1;
+          return { body: { itens: [{ id: 8, conversa_id: 80, estado: 'entregue' }], conversas: [{ id: 80, sessao: 's-80-poll' }] } };
+        }
+        return { body: { ok: true } };
+      });
+      try {
+        estado.orqEstado = { itens: [], conversas: [] };
+        const pararPoll = portiN3a.seguirPedidoAteOChat(v, 8, 5000, 15);
+        await new Promise((r) => setTimeout(r, 60));
+        assert.ok(sondas >= 1, 'sonda consultou /api/orq/estado quando SSE não chegou');
+        assert.deepEqual(aberturas.map((a) => a.sessao), ['s-60', 's-70-sse', 's-80-poll']);
+        pararPoll();
+      } finally {
+        restPoll();
+      }
+
+      // item.erro definitivo encerra o seguimento sem ficar esperando 2 min
+      estado.orqEstado = { itens: [], conversas: [] };
+      const pararErro = portiN3a.seguirPedidoAteOChat(v, 9, 5000, 0);
+      emitir('n4t-evento', { nome: 'orq.atualizado', dados: { tipo: 'item.erro', detalhe: { item_id: 9, erro: 'sem conta', passageiro: false } } });
+      emitir('n4t-evento', { nome: 'orq.atualizado', dados: { tipo: 'item.entregue', detalhe: { item_id: 9, conversa_id: 90, sessao: 's-90' } } });
+      assert.deepEqual(aberturas.map((a) => a.sessao), ['s-60', 's-70-sse', 's-80-poll']);
+      pararErro();
+
       rp.remove();
     } finally {
       desligar();

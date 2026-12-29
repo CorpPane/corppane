@@ -2479,8 +2479,20 @@ async fn promover_item(
     uri: Uri,
     ident: Extension<Identidade>,
     Path((s, item)): Path<(String, String)>,
+    b: Bytes,
 ) -> Response {
-    let corpo = com_corpo(json!({"item": item}));
+    let mut obj = json!({"item": item});
+    if !b.is_empty()
+        && let Ok(Value::Object(m)) = serde_json::from_slice::<Value>(&b)
+    {
+        if let Some(v) = m.get("interromper").and_then(Value::as_bool) {
+            obj["interromper"] = json!(v);
+        }
+        if let Some(v) = m.get("apenas_fila").and_then(Value::as_bool) {
+            obj["apenas_fila"] = json!(v);
+        }
+    }
+    let corpo = com_corpo(obj);
     comando_de_fila(srv, c, uri, ident, s, "promover", corpo).await
 }
 

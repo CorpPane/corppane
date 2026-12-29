@@ -1,5 +1,10 @@
 //! Grupo de testes com o Claude de verdade, pelo adaptador público
-//! `@agentclientprotocol/claude-agent-acp` 0.112.0 (terceira entrega).
+//! `@agentclientprotocol/claude-agent-acp` (terceira entrega, medida na 0.112.0).
+//!
+//! **Versão do adaptador:** vale a que estiver instalada em `MOTOR_TESTE_ADAPTADOR_BIN`, desde
+//! que caia na faixa do `claude` em `dados/agentes.toml`. O primeiro cenário confere isso e
+//! grava a versão medida no resumo (`fatos["adaptador.versao"]`): é assim que uma versão nova
+//! do adaptador é medida com conta antes de ir para produção.
 //!
 //! **Só roda com opção explícita:** `MOTOR_TESTE_REAL=1`. Sem ela, os testes
 //! daqui terminam na hora sem fazer nada, mesmo que o arquivo da chave
@@ -46,6 +51,9 @@ use tokio::sync::mpsc;
 /// os do motor e os das sondas diretas. O plano usa 11.
 const TETO_PEDIDOS: u32 = 14;
 static PEDIDOS: AtomicU32 = AtomicU32::new(0);
+/// Versão que o adaptador anunciou ao motor no primeiro cenário. As sondas diretas pegam na
+/// tabela a entrada dessa versão, que é a mesma que o motor usou.
+static VERSAO_ADAPTADOR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 const S: Duration = Duration::from_secs(1);
 const PERFIL: &str = "claude-teste";
@@ -425,7 +433,10 @@ struct Sonda {
 impl Sonda {
     async fn subir(a: &Ambiente, chave: &Segredo, cfg: &Path, sonda_home: &Path) -> Self {
         let tab = Tabela::embutida();
-        let e = tab.entrada("claude", "0.112.0").expect("tabela do claude");
+        let versao = VERSAO_ADAPTADOR
+            .get()
+            .expect("a sonda sobe depois do primeiro cenário, que mede a versão do adaptador");
+        let e = tab.entrada("claude", versao).expect("tabela do claude");
         let mut vars = BTreeMap::new();
         vars.insert(
             "PATH".into(),
@@ -567,7 +578,26 @@ async fn cenario_t18_e_m18(a: &mut Ambiente, c: &mut Contas) -> String {
     let r = abrir_claude(a, json!({})).await;
     let s = r["sessao"].as_str().unwrap().to_owned();
     let an = &r["anuncio"];
-    assert_eq!(an["agente"]["versao"], "0.112.0");
+    // A versão é a do adaptador instalado (`MOTOR_TESTE_ADAPTADOR_BIN`): vale qualquer uma da
+    // faixa do `claude` na tabela embutida, e a medida vai para o resumo. Exigir "0.112.0" aqui
+    // barrava a medição de uma versão nova logo no primeiro cenário (#105983).
+    let versao = an["agente"]["versao"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let tab = Tabela::embutida();
+    let entrada = tab.entrada("claude", &versao).unwrap_or_else(|| {
+        panic!("o adaptador anunciou a versão {versao:?}, fora da faixa do claude na tabela")
+    });
+    c.fato(
+        "adaptador.versao",
+        json!({
+            "anunciada": versao,
+            "faixa": [entrada.versao_minima, entrada.versao_maxima_exclusiva],
+            "em_versoes_medidas": entrada.versoes_medidas.contains(&versao),
+        }),
+    );
+    let _ = VERSAO_ADAPTADOR.set(versao);
     assert_eq!(r["modo"]["classe"], "pergunta_sempre");
     assert_eq!(r["modo"]["id"], "default");
     // M-18: em que modo a sessão nasceu, antes de o motor fixar.

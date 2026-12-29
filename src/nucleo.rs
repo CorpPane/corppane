@@ -416,6 +416,9 @@ impl Motor {
     /// alguém pede (entrega 8; teto do lote em memória). O `fsync` roda fora dos fios do tokio.
     pub async fn fechar_lotes(self: Arc<Self>) {
         loop {
+            if self.saindo() || self.arm.esta_fechado() {
+                return;
+            }
             // Com o disco cheio quem reabre é `vigiar_disco`; a reabertura
             // também fecha o lote.
             if self.arm.esta_cheio() {
@@ -439,9 +442,15 @@ impl Motor {
                     }
                 }
             }
+            if self.saindo() || self.arm.esta_fechado() {
+                return;
+            }
             let m = self.clone();
             match tokio::task::spawn_blocking(move || m.arm.fechar_lote()).await {
                 Ok(Err(e)) => {
+                    if self.saindo() || self.arm.esta_fechado() {
+                        return;
+                    }
                     eprintln!("motor: falha ao fechar o lote de eventos: {e}");
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
@@ -652,9 +661,15 @@ impl Motor {
     pub async fn vigiar_disco(self: Arc<Self>) {
         let mut avisou = false;
         loop {
+            if self.saindo() || self.arm.esta_fechado() {
+                return;
+            }
             tokio::select! {
                 _ = self.arm.aviso_cheio.notified() => {}
                 _ = tokio::time::sleep(crate::padroes::INTERVALO_DISCO_CHEIO) => {}
+            }
+            if self.saindo() || self.arm.esta_fechado() {
+                return;
             }
             if !self.arm.esta_cheio() {
                 continue;
@@ -664,6 +679,9 @@ impl Motor {
                 self.avisar_sessoes(|| Msg::DiscoCheio);
             }
             if let Err(e) = self.arm.reabrir() {
+                if self.saindo() || self.arm.esta_fechado() {
+                    return;
+                }
                 eprintln!("motor: armazenamento ainda sem reabrir: {e}");
                 continue;
             }
@@ -687,10 +705,62 @@ impl Motor {
     /// (ADR-001); o agente direto quem encerra é a saída (M-53).
     pub fn sair(&self) {
         self.saindo.store(true, Ordering::SeqCst);
+        self.arm.lote_aberto.notify_waiters();
+        self.arm.fechar_ja.notify_waiters();
+        self.arm.aviso_cheio.notify_waiters();
     }
 
     pub fn saindo(&self) -> bool {
         self.saindo.load(Ordering::SeqCst)
+    }
+
+    /// Encerra apenas as sessões diretas (M-53) e limpa as pastas efêmeras
+    /// delas (M-47) na saída limpa do motor. Sessões sob anfitrião persistente
+    /// seguem vivas e são adotadas na volta (ADR-001).
+    ///
+    /// Lê a pasta de execução `a/` uma única vez para pular em memória as
+    /// centenas/milhares de sessões `dormindo`/`fechada` sem `pid` nem pasta,
+    /// sem abrir descritores nem varrer `/proc`. Devolve quantas sessões
+    /// precisaram de checagem/limpeza.
+    pub fn encerrar_sessoes_diretas(pastas: &Pastas, sessoes: &[Value]) -> usize {
+        let pastas_existentes: Option<HashSet<String>> =
+            match std::fs::read_dir(pastas.execucao.join("a")) {
+                Ok(dir) => Some(
+                    dir.flatten()
+                        .filter_map(|e| e.file_name().into_string().ok())
+                        .collect(),
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(HashSet::new()),
+                Err(_) => None,
+            };
+        let mut tratadas = 0usize;
+        for s in sessoes {
+            let Some(id) = s["sessao"].as_str() else {
+                continue;
+            };
+            if s["host_ns"].as_str().is_some_and(|h| !h.is_empty()) {
+                continue;
+            }
+            let pid = s["pid"].as_i64().map(|p| p as i32);
+            let tem_pasta = match &pastas_existentes {
+                Some(set) => set.contains(id),
+                None => true,
+            };
+            if pid.is_none() && !tem_pasta {
+                continue;
+            }
+            tratadas += 1;
+            if crate::anfitriao::tem_anfitriao_vivo(pastas, id) {
+                continue;
+            }
+            if let Some(pid) = pid {
+                crate::processo::matar_arvore(pid);
+            }
+            if tem_pasta {
+                crate::processo::limpar_pastas_da_sessao(&pastas.pastas_da_sessao(id));
+            }
+        }
+        tratadas
     }
 
     fn notificar_vaga_aberta(&self) {
@@ -1285,8 +1355,8 @@ impl Motor {
             },
             Err(e) => erro(e),
         };
-        let erro_transitorio = !r.ok
-            && (nome == "sessao.abrir" || r.erro.as_ref().is_some_and(|e| e.pode_repetir));
+        let erro_transitorio =
+            !r.ok && (nome == "sessao.abrir" || r.erro.as_ref().is_some_and(|e| e.pode_repetir));
         if erro_transitorio {
             // Erros transitórios repetíveis (`pode_repetir: true`) e falhas de `sessao.abrir`
             // (onde nenhuma sessão foi criada) não devem ficar presos no cache de idempotência:
@@ -2296,6 +2366,60 @@ mod testes {
             .expect("deve enxergar a sessao registrada e recusar com PERFIL_EM_USO");
         assert_eq!(err.codigo, contrato::PERFIL_EM_USO.codigo);
         let _ = responder.await;
+        let _ = std::fs::remove_dir_all(raiz);
+    }
+
+    #[test]
+    fn encerrar_sessoes_diretas_pula_dormindo_e_limpa_so_diretas_com_pasta() {
+        let raiz =
+            std::env::temp_dir().join(format!("motor-encerrar-sessoes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&raiz);
+        let p = Pastas {
+            config: raiz.join("c"),
+            dados: raiz.join("d"),
+            execucao: raiz.join("x"),
+        };
+        p.preparar().unwrap();
+
+        let pasta_direta = p.pastas_da_sessao("s-direta");
+        let pasta_anf = p.pastas_da_sessao("s-anf");
+        std::fs::create_dir_all(&pasta_direta).unwrap();
+        std::fs::write(pasta_direta.join("tmp.txt"), b"x").unwrap();
+        std::fs::create_dir_all(&pasta_anf).unwrap();
+        std::fs::write(pasta_anf.join("keep.txt"), b"y").unwrap();
+
+        let mut sessoes = Vec::with_capacity(1802);
+        for i in 0..1800 {
+            sessoes.push(json!({
+                "sessao": format!("s-dormindo-{i}"),
+                "estado": if i % 10 == 0 { "fechada" } else { "dormindo" },
+                "pid": null,
+                "host_ns": null,
+            }));
+        }
+        sessoes.push(json!({
+            "sessao": "s-anf",
+            "estado": "rodando",
+            "pid": null,
+            "host_ns": "0123456789abcdef",
+        }));
+        sessoes.push(json!({
+            "sessao": "s-direta",
+            "estado": "livre",
+            "pid": null,
+            "host_ns": null,
+        }));
+
+        let tratadas = Motor::encerrar_sessoes_diretas(&p, &sessoes);
+        assert_eq!(
+            tratadas, 1,
+            "deve tratar apenas a sessão direta com pasta existente"
+        );
+        assert!(!pasta_direta.exists(), "pasta da sessão direta deve sumir");
+        assert!(
+            pasta_anf.join("keep.txt").exists(),
+            "pasta da sessão com host_ns deve ser preservada"
+        );
         let _ = std::fs::remove_dir_all(raiz);
     }
 }

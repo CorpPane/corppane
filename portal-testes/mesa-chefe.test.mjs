@@ -1,6 +1,8 @@
 // Testes unitários do Modo Mesa do Chefe (motor puro + controlador + acoplamento lazy 0 B Faixa 1).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 import { instalarDomFalso } from './dom-falso.mjs';
 import { medirPacote, medirModulosLazy, auditar } from './medir.mjs';
@@ -337,4 +339,14 @@ test('orçamento lazy (<= 60 KiB) e auditoria TW-16/PS-C4 com 0 violações', ()
   assert.equal(aud.violacoes.length, 0, `0 violações TW-16/PS-C4: ${JSON.stringify(aud.violacoes)}`);
   const inicial = medirPacote();
   assert.equal(inicial.dentro, true, `Faixa 1 dentro do orçamento (${inicial.gzipKiB.toFixed(2)} KiB)`);
+});
+
+test('CSS inicial (config.css) e lazy (mesa-chefe.css) ancoram .mc-mob-bt .mob-badge à direita sem corte no mobile', () => {
+  const configCss = readFileSync(fileURLToPath(new URL('../crates/servico/web/ativos/css/lazy/config.css', import.meta.url)), 'utf8');
+  const mesaCss = readFileSync(fileURLToPath(new URL('../crates/servico/web/ativos/css/lazy/mesa-chefe.css', import.meta.url)), 'utf8');
+  for (const [nome, css] of [['config.css', configCss], ['mesa-chefe.css', mesaCss]]) {
+    assert.match(css, /\.mc-mob-bt\s*\{[^}]*position:\s*relative/, `${nome}: .mc-mob-bt precisa de position: relative`);
+    assert.match(css, /\.mc-mob-bt\s+\.mob-badge\s*\{[^}]*right:\s*-4px/, `${nome}: .mc-mob-bt .mob-badge ancorado à direita`);
+    assert.match(css, /@media\s*\(max-width:\s*720px\),\s*\(pointer:\s*coarse\)\s*\{[\s\S]*?\.mc-mob-bt\s+\.mob-badge\s*\{[^}]*top:\s*2px;\s*right:\s*2px;/, `${nome}: ajuste mobile top: 2px; right: 2px; evita corte no topo`);
+  }
 });

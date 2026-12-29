@@ -74,8 +74,18 @@ executavel = "claude-agent-acp"
 argumentos = []
 # Faixa de versões a que esta entrada se aplica: [minima, maxima_exclusiva).
 versao_minima = "0.112.0"
-versao_maxima_exclusiva = "0.120.0"
-versoes_medidas = ["0.112.0", "0.119.2"] # 0.119.2 medida em 23/12/2026 (Opus 5.6 / Sonnet 5.6, ACP v1, modos e _claude/model preservados)
+versao_maxima_exclusiva = "0.121.0"
+# 0.119.2: medida em 23/12/2026 (Opus 5.6 / Sonnet 5.6, ACP v1, modos e _claude/model preservados).
+# 0.120.1: medida em 27/12/2026 no staging, SEM login (#105983). `initialize` e `session/new` iguais
+# aos da 0.119.2 fora do número da versão (ACP v1, modos, opções de modelo; `bypassPermissions` some
+# com `allowDangerouslySkipPermissions = false`). Mesmo SDK (0.3.355) e mesmo binário do Claude Code
+# embutido (2.1.355, sha256 igual): mudou só o código do adaptador. O que muda para o motor, lido no
+# código: a retomada não volta sozinha a `bypassPermissions` (o motor já refixa o modo na partida e
+# na retomada); nesse modo o adaptador nega sozinho o `rm` perigoso, sem `session/request_permission`;
+# e provedor sem modelo compatível responde `-32012` em vez de `-32603`. O `usage` segue na resposta
+# do `session/prompt`, porque o motor não declara `session.tokenUsage`. Turno real com conta
+# (tests/real.rs, que pede chave de API) ainda não rodou nesta versão.
+versoes_medidas = ["0.112.0", "0.119.2", "0.120.1"]
 protocolo_acp = 1
 
 [agente.credenciais]
@@ -105,6 +115,7 @@ estado = { executavel = "claude", argumentos = ["auth", "status", "--json"], for
 # e domínios oficiais de login da assinatura Claude. Medido em 23/12/2026 no Claude Code 2.1.357
 # (`claude auth login` em PTY isolado): imprime apenas a URL `https://claude.ai/oauth/authorize?...`
 # (com link OSC-8), o prompt `Paste code here if prompted > ` e o status final — nunca token/segredo.
+# Igual na 2.1.358 (27/12/2026, staging): mesma URL, mesmo prompt, nenhum arquivo de credencial criado.
 login_forma = "link_codigo_colado"
 login_imprime_credencial = false
 login_dominios = [{ dominio = "claude.ai" }, { dominio = "claude.com" }]
@@ -247,9 +258,14 @@ executavel = "claude"
 # --setting-sources= + --no-session-persistence + dontAsk -> JSON válido, 0 ferramentas).
 # Versão nova do nó faz o revisor (e a reserva do roteador da Caixa) responder `revisor_sem_modo_seguro`
 # até a prova dela; o motor deixa uma linha no log por versão fora da lista.
+# 2.1.358: ainda NÃO provada (#105983). Medido em 27/12/2026 no staging, SEM login: `--help` idêntico
+# ao da 2.1.357, os argumentos abaixo aceitos (resposta JSON "Not logged in", custo 0), `auth status
+# --json` igual, e o binário segue lendo CLAUDE_SECURESTORAGE_CONFIG_DIR e `.oauth_refresh.lock`.
+# Só entra na lista depois de `prova_cli_real_modo_seguro` passar com perfil logado ou chave de API;
+# até lá o link `claude` do nó fica na 2.1.357.
 versoes_provadas = ["2.1.337", "2.1.357"]
-# A que a próxima prova roda (a instalada em produção desde 23/12/2026).
-versao_candidata = "2.1.357"
+# A que a próxima prova roda (em staging desde 27/12/2026; a instalada em produção segue a 2.1.357).
+versao_candidata = "2.1.358"
 # fonte: `claude --help` da 2.1.331. `--tools ""`: nenhuma ferramenta; `--setting-sources=`
 # (vazio, a mesma forma que o SDK manda): nenhuma configuração de usuário, projeto ou local;
 # `--strict-mcp-config` com lista vazia: nenhum MCP; `--no-session-persistence`: nada gravado;
@@ -1109,8 +1125,9 @@ executavel = "dsh"
 # `--profile acp` é o perfil que fala ACP pela entrada e saída padrão (README do pacote). O
 # lançador acrescenta `--patch <lyber.patch.yml>` (rota do Lyber), sem mexer no resto.
 argumentos = ["--profile", "acp"]
-# medido: `agentInfo.version` é a do adaptador ACP ("0.0.1"), a mesma nas CLIs 0.2.2-rc.1 e
-# 0.3.0-rc.4; a versão da CLI (`dsh --version`) traz sufixo `-rc.N`, que a tabela não aceita.
+# medido: `agentInfo.version` é a do adaptador ACP ("0.0.1"), a mesma nas CLIs 0.2.2-rc.1,
+# 0.3.0-rc.4 e 0.3.0-rc.5 (27/12/2026, staging); a versão da CLI (`dsh --version`) traz sufixo
+# `-rc.N`, que a tabela não aceita.
 versao_minima = "0.0.1"
 versao_maxima_exclusiva = "0.1.0"
 versoes_medidas = ["0.0.1"]
@@ -1208,5 +1225,5 @@ modo_inicial = "pergunta_sempre"               # medido: read-only pede permiss�
 opcoes_de_modelo = "model"                     # medido: categoria model, valor `["rota","modelo"]` em texto
 opcoes_de_esforco = "reasoning_effort"         # medido: categoria thought_level (off, low, high, max)
 retoma_sessao = true                           # medido: sessionCapabilities.resume
-node_minimo = "24.22.3"                      # engines: 0.2.2-rc.1 pede >=24.9.0; 0.3.0-rc.4 pede ^24.22.3 || >=26.13.1
+node_minimo = "24.22.3"                      # engines: 0.2.2-rc.1 pede >=24.9.0; 0.3.0-rc.4 e 0.3.0-rc.5 pedem ^24.22.3 || >=26.13.1
 pedido_medido = false                          # 18/12: nenhum pedido real ao modelo (sem chave)

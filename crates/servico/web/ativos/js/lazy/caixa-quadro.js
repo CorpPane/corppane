@@ -1,9 +1,14 @@
-// Alternador Lista | Quadro (5 raias Kanban) | Enviados (cronológico) e ação "Continuar"
-// nos cards parados/com erro da Caixa.
-// CSP C-8 / Trusted Types: só h(), limpar() e textContent, sem estilo inline nem HTML cru.
+// Alternador Lista | Quadro (5 raias Kanban) | Enviados (cronológico), cards vivos
+// no estilo do site (stepper de etapas, subagentes "Abriu N colegas", retorno expansível,
+// ações Abrir conversa / Ao lado / Parar pedido / Continuar e rodapé de coordenação).
+// CSP C-8 / Trusted Types: só h(), createElementNS, limpar() e textContent, sem estilo inline nem HTML cru.
 
-import { h, botao, limpar } from '../dom.js';
-import { criarAvatar } from '../avatar.js';
+import { h, botao, limpar, icone } from '../dom.js';
+import { criarAvatar, definirEstadoAvatar, reviverAvataresEm, indicadorAtivo } from '../avatar.js';
+import {
+  normalizarEquipe, temEquipe, assinaturaEquipe, chaveAvatarParticipante, rotuloParticipante,
+  criarChipMae, substituirPreservandoFoco,
+} from '../multiAgente.js';
 import { api, chamar, enc, novaChave, ErroApi, mensagemAmigavel } from '../api.js';
 import { avisar } from '../dialogos.js';
 import {
@@ -11,8 +16,11 @@ import {
 } from '../estado.js';
 import { textoBusca, normalizarBusca, ordenarSessoes, rotularAgente, rotularEspecialista } from '../vistas.js';
 import {
-  ROTULO_ESTADO, txt, tempoRelativo, resumoPasta, textoGastoCurto, dicaGasto, FMT_DATA_HORA,
+  ROTULO_ESTADO, txt, nomeAgente, modeloCurto, tempoRelativo, resumoPasta, textoGastoCurto, dicaGasto, FMT_DATA_HORA,
 } from '../util.js';
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const LIMITE_COLEGAS_VISIVEL = 4;
 
 export const MODOS_CAIXA = [
   ['lista', 'Lista'],
@@ -39,6 +47,63 @@ const ROTULO_ITEM = {
 };
 
 const MOTIVOS_FALHA_FECHADA = new Set(['erro', 'falha', 'cancelada', 'interrompida', 'timeout']);
+
+const ESTADO_CANVAS_MULTI = {
+  trabalhando: 'rodando',
+  esperando: 'esperando_permissao',
+  enfileirado: 'esperando_permissao',
+  erro: 'erro',
+  travada: 'erro',
+  concluido: 'livre',
+  parou: 'dormindo',
+};
+
+function criarSvg(elems, tam = 14) {
+  if (typeof document === 'undefined' || typeof document.createElementNS !== 'function') return null;
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('width', String(tam));
+  svg.setAttribute('height', String(tam));
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const [tag, attrs] of elems) {
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    svg.append(el);
+  }
+  return svg;
+}
+
+const iconeModo = (id) => {
+  if (id === 'lista') {
+    return criarSvg([
+      ['path', { d: 'M8 6h13M8 12h13M8 18h13' }],
+      ['path', { d: 'M3 6h.01M3 12h.01M3 18h.01' }],
+    ], 13);
+  }
+  if (id === 'quadro') {
+    return criarSvg([
+      ['rect', { x: 3, y: 4, width: 5, height: 16, rx: 1 }],
+      ['rect', { x: 10, y: 4, width: 5, height: 11, rx: 1 }],
+      ['rect', { x: 17, y: 4, width: 4, height: 14, rx: 1 }],
+    ], 13);
+  }
+  return criarSvg([
+    ['path', { d: 'M22 2L11 13' }],
+    ['path', { d: 'M22 2l-7 20-4-9-9-4 20-7z' }],
+  ], 13);
+};
+
+const iconeRamo = () => criarSvg([
+  ['circle', { cx: 6, cy: 6, r: 3 }],
+  ['circle', { cx: 18, cy: 6, r: 3 }],
+  ['circle', { cx: 6, cy: 18, r: 3 }],
+  ['path', { d: 'M6 9v6M18 9c0 5-3 6-12 6' }],
+], 14);
 
 export function garantirCssCaixaQuadro() {
   if (typeof document === 'undefined' || document.getElementById('css-lazy-caixa-quadro')) return;
@@ -73,6 +138,124 @@ export function classificarRaiaQuadro(s, pendentesCount = 0) {
   if (st === 'rodando') return 'rodando';
   if (st === 'fechada') return 'concluidos';
   return 'fila';
+}
+
+function slugPrincipalDe(s) {
+  const fn = s && s.funcionario && typeof s.funcionario === 'object' ? s.funcionario : null;
+  const raw = txt((fn && (fn.slug || fn.identificador)) || (s && s.funcionario_slug)).trim().replace(/^@+/, '');
+  return raw;
+}
+
+function quemPrincipalDe(s) {
+  const sl = slugPrincipalDe(s);
+  if (sl) return `@${sl}`;
+  const ag = txt(s && s.agente).trim();
+  return ag ? `@${ag}` : 'Agente';
+}
+
+function chaveAvatarSessao(s) {
+  return slugPrincipalDe(s) || txt(s && s.agente).trim() || txt(s && s.sessao).trim() || 'agente';
+}
+
+/** Rótulo enxuto do modelo/provedor no chip do colega (Claude, Gemini, Codex, DeepSeek…). */
+export function rotuloModeloColega(d) {
+  if (!d || typeof d !== 'object') return '';
+  const ag = txt(d.agente).trim().toLowerCase();
+  const mod = txt(d.modelo).trim().toLowerCase();
+  if (mod.includes('claude') || mod.includes('opus') || mod.includes('sonnet') || mod.includes('haiku') || mod.includes('fable')) return 'Claude';
+  if (mod.includes('gemini') || mod.includes('neon') || mod.includes('helium') || mod.includes('hydrogen') || mod.includes('carbon') || ag === 'antigravity') return 'Gemini';
+  if (mod.includes('codex') || mod.includes('gpt') || ag === 'codex') return 'Codex';
+  if (mod.includes('deepseek') || ag === 'dsh' || ag === 'deepseek') return 'DeepSeek';
+  if (ag === 'opencode') return 'OpenCode';
+  return modeloCurto(d.agente, d.modelo) || nomeAgente(d.agente);
+}
+
+/** Texto de resumo no cabeçalho de "Abriu N colegas" (ex.: "3 trabalhando · 1 respondeu"). */
+export function resumoColegasTexto(r) {
+  if (!r || typeof r !== 'object') return '';
+  const partes = [];
+  if (r.trabalhando > 0) partes.push(`${r.trabalhando} trabalhando`);
+  if (r.concluidos > 0) partes.push(`${r.concluidos} ${r.concluidos === 1 ? 'respondeu' : 'responderam'}`);
+  if (r.esperando > 0) partes.push(`${r.esperando} esperando`);
+  if (r.enfileirados > 0) partes.push(`${r.enfileirados} na fila`);
+  if (r.erros > 0) partes.push(`${r.erros} ${r.erros === 1 ? 'erro' : 'erros'}`);
+  if (r.travadas > 0) partes.push(`${r.travadas} ${r.travadas === 1 ? 'travada' : 'travadas'}`);
+  if (r.parados > 0 && !partes.length) partes.push(`${r.parados} ${r.parados === 1 ? 'parou' : 'pararam'}`);
+  return partes.join(' · ');
+}
+
+function entregaDaSessao(s, orqEstado) {
+  if (!s || !orqEstado || !Array.isArray(orqEstado.entregas)) return null;
+  const cid = s.conversa_id != null ? String(s.conversa_id) : '';
+  const sid = txt(s.sessao);
+  return orqEstado.entregas.find((e) => e && (
+    (sid && txt(e.sessao) === sid)
+    || (cid && e.conversa_id != null && String(e.conversa_id) === cid)
+  )) || null;
+}
+
+/** Calcula os 5 passos do stepper de pedido (Caixa -> Roteado -> Execução/Equipe -> Revisão -> Subir). */
+export function calcularEtapasPedido(s, equipe, orqEstado = null, pendentesCount = 0) {
+  const st = txt(s && s.estado, 'livre').toLowerCase();
+  const quem = quemPrincipalDe(s);
+  const delegs = (equipe && Array.isArray(equipe.delegados)) ? equipe.delegados : [];
+  const totalCol = delegs.length;
+  const r = (equipe && equipe.resumo) || { trabalhando: 0, concluidos: 0, esperando: 0, erros: 0, travadas: 0, parados: 0 };
+  const revisores = delegs.filter((d) => d.papel === 'revisor' || d.tipo === 'revisao');
+  const revAtivo = revisores.some((d) => d.estado === 'trabalhando' || d.estado === 'esperando' || d.estado === 'enfileirado');
+  const revOk = revisores.some((d) => d.estado === 'concluido' && d.parecer !== 'bloqueado');
+  const entrega = entregaDaSessao(s, orqEstado);
+  const entEst = txt(entrega && entrega.estado).toLowerCase();
+  const pedeSubir = Boolean((s && s.orq && s.orq.pede_subir) || (entrega && ['pronta', 'aprovada', 'subindo', 'pendente', 'em_revisao'].includes(entEst)));
+  const subiuOk = Boolean(entrega && ['no_ar', 'publicada', 'concluida', 'subida'].includes(entEst));
+  const problema = st === 'erro' || st === 'parada_no_limite' || Boolean(s && s.interrompida && st !== 'rodando' && st !== 'fechada');
+
+  let rotExec = totalCol > 0
+    ? `Em equipe (${totalCol} ${totalCol === 1 ? 'colega' : 'colegas'})`
+    : (st === 'rodando' ? 'Executando' : st === 'fechada' ? 'Concluído' : problema ? 'Parou' : 'Em curso');
+  let estExec = 'pendente';
+  if (problema) {
+    estExec = 'erro';
+  } else if (st === 'rodando' || r.trabalhando > 0 || pendentesCount > 0 || st === 'esperando_permissao') {
+    estExec = 'ativo';
+  } else if (subiuOk || pedeSubir || revOk || st === 'fechada' || (totalCol > 0 && r.concluidos === totalCol)) {
+    estExec = 'ok';
+  } else {
+    estExec = 'ok';
+    if (totalCol === 0 && st === 'livre') rotExec = 'Pronto';
+  }
+
+  let estRev = 'pendente';
+  if (subiuOk || pedeSubir || revOk) estRev = 'ok';
+  else if (revAtivo) estRev = 'ativo';
+
+  let estSubir = 'pendente';
+  if (subiuOk) estSubir = 'ok';
+  else if (pedeSubir) estSubir = 'ativo';
+
+  return [
+    { id: 'caixa', rotulo: 'Caixa', estado: 'ok' },
+    { id: 'roteado', rotulo: `Roteado · ${quem}`, estado: 'ok' },
+    { id: 'execucao', rotulo: rotExec, estado: estExec },
+    { id: 'revisao', rotulo: 'Revisão', estado: estRev },
+    { id: 'subir', rotulo: 'Subir', estado: estSubir },
+  ];
+}
+
+/** Frase viva do rodapé do card quando o pedido ou subagentes estão ativos. */
+export function rodapeVivoTexto(s, equipe) {
+  const st = txt(s && s.estado, 'livre').toLowerCase();
+  const r = (equipe && equipe.resumo) || { trabalhando: 0, concluidos: 0 };
+  const delegs = (equipe && Array.isArray(equipe.delegados)) ? equipe.delegados : [];
+  if (st !== 'rodando' && r.trabalhando <= 0) return '';
+  const quem = quemPrincipalDe(s);
+  if (r.trabalhando > 0) {
+    const ultimoResp = delegs.find((d) => d.estado === 'concluido');
+    const base = `${quem} coordenando ${r.trabalhando} ${r.trabalhando === 1 ? 'subagente ativo' : 'subagentes ativos'}`;
+    return ultimoResp ? `${base} · último retorno de ${rotuloParticipante(ultimoResp)}` : base;
+  }
+  const detalhe = txt((s && s.orq && s.orq.resumo) || resumoPasta(s && s.pasta));
+  return detalhe ? `${quem} trabalhando · ${detalhe}` : `${quem} trabalhando agora…`;
 }
 
 function textoBuscaItem(it) {
@@ -265,8 +448,153 @@ export function montarListaEnviados(orqEstado, sessoes, funcionarios = [], { que
   return filtradas;
 }
 
+function criarStepperDom(etapas) {
+  const filhos = [];
+  for (let i = 0; i < etapas.length; i++) {
+    const p = etapas[i];
+    if (i > 0) {
+      const aceso = p.estado === 'ok' || p.estado === 'ativo' || p.estado === 'erro';
+      filhos.push(h(`span.cx-fluxo-fio${aceso ? '.aceso' : ''}`, { 'aria-hidden': 'true' }));
+    }
+    const cls = p.estado === 'ok' ? '.est-ok' : p.estado === 'ativo' ? '.est-ativo' : p.estado === 'erro' ? '.est-erro' : '';
+    const dot = p.estado === 'ativo'
+      ? h('span.cx-fluxo-dot', indicadorAtivo('marca'))
+      : h('span.cx-fluxo-dot', { 'aria-hidden': 'true' });
+    filhos.push(h(`span.cx-fluxo-passo${cls}`, { 'data-etapa': p.id }, dot, h('span', p.rotulo)));
+  }
+  return h('div.cx-fluxo-stepper', { 'aria-label': 'Etapas do pedido' }, filhos);
+}
+
+function rotuloEstadoColega(d) {
+  if (d.superada) return { est: 'parou', texto: 'Anterior' };
+  if (d.estado === 'trabalhando') return { est: 'trabalhando', texto: 'Trabalhando' };
+  if (d.estado === 'concluido') return { est: 'respondeu', texto: d.parecer ? d.parecer : 'Respondeu' };
+  if (d.estado === 'esperando') return { est: 'esperando', texto: 'Esperando' };
+  if (d.estado === 'enfileirado') return { est: 'enfileirado', texto: 'Na fila' };
+  if (d.estado === 'erro') return { est: 'erro', texto: 'Erro' };
+  if (d.estado === 'travada') return { est: 'erro', texto: 'Travada' };
+  return { est: 'parou', texto: 'Parou' };
+}
+
+function criarItemColega(d, animar, aoAbrir) {
+  const { est, texto } = rotuloEstadoColega(d);
+  const quem = rotuloParticipante(d);
+  const mod = rotuloModeloColega(d);
+  const assunto = txt(d.assunto || d.plano_titulo || (!d.superada && d.estado !== 'concluido' ? d.agora_faz : ''));
+  const avEst = ESTADO_CANVAS_MULTI[d.estado] || 'livre';
+  const av = criarAvatar(chaveAvatarParticipante(d), avEst, 'p', undefined, {
+    animar: animar && !d.superada && d.estado === 'trabalhando',
+    semSelo: true,
+  });
+  const indEst = est === 'trabalhando'
+    ? h('span.cx-gira', { 'aria-hidden': 'true' })
+    : h('span.cx-colega-dot', { 'aria-hidden': 'true' });
+
+  const conteudoLinha = [
+    av,
+    h('span.cx-colega-info',
+      h('span.cx-colega-quem', `${d.nivel >= 2 ? '↳ ' : ''}${quem}`),
+      mod ? h('span.cx-colega-mod', mod) : null,
+      assunto ? h('span.cx-colega-assunto', assunto) : null,
+    ),
+    h('span.cx-colega-est', { 'data-est': est }, indEst, texto),
+  ];
+
+  const linha = d.sessao
+    ? h('button.cx-colega-linha.ma-chip', {
+      type: 'button',
+      'data-abrir-sessao': d.sessao,
+      'data-ma-estado': d.superada ? 'superada' : d.estado,
+      'data-ma-papel': d.papel,
+      'aria-label': `${quem}, ${texto}${assunto ? `: ${assunto}` : ''}. Abrir conversa`,
+    }, conteudoLinha)
+    : h('div.cx-colega-linha.ma-chip.ma-chip-fixo', {
+      'data-ma-estado': d.superada ? 'superada' : d.estado,
+      'data-ma-papel': d.papel,
+    }, conteudoLinha);
+
+  if (d.sessao) {
+    linha.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      aoAbrir(d.sessao, linha);
+    });
+  }
+
+  const retorno = txt(d.agora_faz).trim();
+  const mostrarRetorno = Boolean(retorno && retorno !== assunto && (d.estado === 'concluido' || d.parecer || d.estado === 'erro' || d.estado === 'esperando'));
+  const detalhes = mostrarRetorno
+    ? h('details.cx-colega-resp',
+      h('summary', `Ver retorno de ${quem}`),
+      h('p.cx-colega-resp-txt', retorno),
+    )
+    : null;
+
+  return h('li.cx-colega-item', linha, detalhes);
+}
+
+function criarCardColegas(eq, { expandido, animar, aoAlternarExpandir, aoAbrir }) {
+  if (!temEquipe(eq)) return null;
+  const raiz = h(`div.ma-pedido-faixa.cx-colegas-card${animar ? '' : '.ma-estatico'}`, {
+    'data-ma-faixa': 'pedido',
+    role: 'region',
+    'aria-label': eq.delegados.length
+      ? `Abriu ${eq.delegados.length} ${eq.delegados.length === 1 ? 'colega' : 'colegas'}`
+      : 'Equipe do pedido',
+  });
+
+  if (eq.mae) {
+    raiz.append(h('div.cx-colegas-mae', criarChipMae(eq.mae, { modo: 'curto', aoAbrir })));
+  }
+
+  const total = eq.delegados.length;
+  if (!total && !eq.superadas.length) return raiz;
+
+  const tituloCab = total > 0
+    ? `Abriu ${total} ${total === 1 ? 'colega' : 'colegas'}`
+    : `Tentativas anteriores (${eq.superadas.length})`;
+  const resumoTxt = resumoColegasTexto(eq.resumo);
+  raiz.append(h('div.cx-colegas-cab',
+    iconeRamo(),
+    h('strong', tituloCab),
+    resumoTxt ? h('span.cx-colegas-resumo', resumoTxt) : null,
+  ));
+
+  const visiveis = expandido ? eq.delegados : eq.delegados.slice(0, LIMITE_COLEGAS_VISIVEL);
+  if (visiveis.length) {
+    raiz.append(h('ul.cx-colegas-lista', visiveis.map((d) => criarItemColega(d, animar, aoAbrir))));
+  }
+
+  const ocultos = Math.max(0, total - LIMITE_COLEGAS_VISIVEL);
+  if (expandido && eq.superadas.length) {
+    raiz.append(h('div.ma-superadas.cx-superadas',
+      h('div.ma-superadas-tit', 'Tentativas anteriores'),
+      h('ul.cx-colegas-lista', eq.superadas.map((d) => criarItemColega(d, false, aoAbrir))),
+    ));
+  }
+
+  if (!expandido && (ocultos > 0 || eq.superadas.length > 0)) {
+    const rot = ocultos > 0 ? `+${ocultos} mais` : `Anteriores (${eq.superadas.length})`;
+    raiz.append(h('div.cx-colegas-pe',
+      botao(rot, { classe: 'fantasma pequeno', 'data-acao': 'pedido-equipe-mais' }, (e) => {
+        e.stopPropagation();
+        aoAlternarExpandir(true);
+      }),
+    ));
+  } else if (expandido && (ocultos > 0 || eq.superadas.length > 0)) {
+    raiz.append(h('div.cx-colegas-pe',
+      botao('Mostrar menos', { classe: 'fantasma pequeno', 'data-acao': 'pedido-equipe-menos' }, (e) => {
+        e.stopPropagation();
+        aoAlternarExpandir(false);
+      }),
+    ));
+  }
+
+  return raiz;
+}
+
 /**
- * Monta alternador Lista | Quadro | Enviados, raias Kanban, visão Enviados e botão "Continuar".
+ * Monta alternador Lista | Quadro | Enviados, cards ricos da Lista no estilo do site,
+ * raias Kanban, visão Enviados e ações Abrir conversa / Ao lado / Parar pedido / Continuar.
  */
 export function ligarCaixaQuadro(v, { aoMudar } = {}) {
   if (!v || !v.raiz) return null;
@@ -274,31 +602,76 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
   garantirCssCaixaQuadro();
 
   let modo = 'lista';
+  let filtrosAbertos = false;
   const continuando = new Set();
-  const sessoesAcoesLista = new WeakMap();
+  const parando = new Set();
+  const cardsDecorados = new WeakMap();
 
   const barra = v.raiz.querySelector('.caixa-barra');
   const barraAbas = barra && barra.querySelector('.sub-abas');
   const botoesModo = new Map();
+  let quadroContEl = null;
 
   const alternador = h('div.caixa-modos', { role: 'tablist', 'aria-label': 'Modo de visualização da Caixa' },
     MODOS_CAIXA.map(([id, rot]) => {
+      const cont = id === 'quadro' ? h('span.cx-conta', { 'data-quadro-cont': '1', hidden: true }, '0') : null;
+      if (cont) quadroContEl = cont;
       const bt = h('button.caixa-modo-bt', {
         type: 'button',
         role: 'tab',
         'aria-selected': id === modo ? 'true' : 'false',
         'data-modo-caixa': id,
-      }, rot);
+      }, iconeModo(id), h('span', rot), cont);
       bt.addEventListener('click', () => definirModo(id));
       botoesModo.set(id, bt);
       return bt;
     }),
   );
 
+  const contFiltros = h('span.caixa-filtros-bt-cont', { hidden: true });
+  const btFiltros = h('button.caixa-filtros-bt', {
+    type: 'button',
+    'data-acao': 'caixa-filtros-toggle',
+    'aria-expanded': 'false',
+    'aria-label': 'Filtrar e buscar',
+  }, icone('lupa'), h('span.caixa-filtros-bt-rot', 'Filtros'), contFiltros);
+
+  function atualizarFiltros() {
+    const ativos = (txt(v.quem).trim() ? 1 : 0) + (txt(v.busca).trim() ? 1 : 0);
+    if (barra) {
+      if (filtrosAbertos) barra.setAttribute('data-filtros-abertos', '1');
+      else barra.removeAttribute('data-filtros-abertos');
+    }
+    btFiltros.setAttribute('aria-expanded', filtrosAbertos ? 'true' : 'false');
+    if (ativos > 0) {
+      btFiltros.setAttribute('data-tem-filtro', '1');
+      btFiltros.setAttribute('aria-label', `Filtrar e buscar (${ativos} ${ativos === 1 ? 'ativo' : 'ativos'})`);
+      contFiltros.textContent = String(ativos);
+      contFiltros.hidden = false;
+    } else {
+      btFiltros.removeAttribute('data-tem-filtro');
+      btFiltros.setAttribute('aria-label', 'Filtrar e buscar');
+      contFiltros.textContent = '';
+      contFiltros.hidden = true;
+    }
+  }
+
+  btFiltros.addEventListener('click', () => {
+    filtrosAbertos = !filtrosAbertos;
+    atualizarFiltros();
+  });
+  if (v.campoBusca) {
+    v.campoBusca.addEventListener('input', atualizarFiltros);
+    v.campoBusca.addEventListener('search', atualizarFiltros);
+  }
+  if (v.selQuemFiltro) {
+    v.selQuemFiltro.addEventListener('change', atualizarFiltros);
+  }
+
   if (barra) {
-    if (typeof barra.prepend === 'function') barra.prepend(alternador);
-    else if (typeof barra.replaceChildren === 'function') barra.replaceChildren(alternador, ...barra.childNodes);
-    else barra.append(alternador);
+    if (typeof barra.prepend === 'function') barra.prepend(alternador, btFiltros);
+    else if (typeof barra.replaceChildren === 'function') barra.replaceChildren(alternador, btFiltros, ...barra.childNodes);
+    else barra.append(alternador, btFiltros);
   }
 
   function definirRotuloContinuar(bt, emCurso) {
@@ -343,11 +716,42 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
     }
   }
 
+  async function pararSessao(s, bt) {
+    const id = txt(s && s.sessao);
+    if (!id || !podeEscrever() || parando.has(id)) return;
+    parando.add(id);
+    if (bt) {
+      bt.disabled = true;
+      bt.textContent = 'Parando…';
+      bt.setAttribute('aria-busy', 'true');
+    }
+    try {
+      await chamar(`/api/v1/sessoes/${enc(id)}/parar`, {
+        metodo: 'POST',
+        corpo: {},
+        chave: novaChave(),
+      });
+      avisar('Pedido interrompido.');
+    } catch (err) {
+      if (!(err instanceof ErroApi && err.status === 401)) {
+        avisar(mensagemAmigavel(err), true);
+      }
+    } finally {
+      parando.delete(id);
+      if (bt && bt.isConnected) {
+        bt.disabled = false;
+        bt.textContent = 'Parar pedido';
+        bt.removeAttribute('aria-busy');
+      }
+      render();
+    }
+  }
+
   function criarBotaoContinuar(s) {
     const id = txt(s && s.sessao);
     const emCurso = continuando.has(id);
     return botao(emCurso ? 'Continuando…' : 'Continuar', {
-      classe: 'primario pequeno',
+      classe: 'primario pequeno cx-btn-fino',
       disabled: emCurso,
       'data-acao': 'continuar-sessao',
       'data-sessao': id,
@@ -358,36 +762,213 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
     });
   }
 
+  function criarLinhaRota(s, eq, np) {
+    const st = txt(s.estado, 'livre').toLowerCase();
+    const quem = quemPrincipalDe(s);
+    const tit = txt(s.titulo) || resumoPasta(s.pasta) || s.sessao;
+    const eloBt = h('button.cx-elo-link', { type: 'button', 'data-abrir-sessao': s.sessao }, tit);
+    eloBt.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      emitir('abrir-sessao', { sessao: s.sessao, origem: eloBt });
+    });
+
+    const etqs = [];
+    if (st === 'erro') {
+      etqs.push(h('span.cx-etq.erro', 'erro'));
+    } else if (st === 'parada_no_limite') {
+      etqs.push(h('span.cx-etq.espera', 'limite'));
+    } else if (s.interrompida && st !== 'rodando' && st !== 'fechada') {
+      etqs.push(h('span.cx-etq.espera', 'interrompida'));
+    } else if (st === 'fechada') {
+      etqs.push(h('span.cx-etq.ok', 'concluído'));
+    } else {
+      etqs.push(h('span.cx-etq.ok', 'entregue'));
+    }
+
+    if (np > 0 || st === 'esperando_permissao') {
+      etqs.push(h('span.cx-etq.espera', np > 0 ? `por ti (${np})` : 'por ti'));
+    } else if (eq.resumo.trabalhando > 0) {
+      etqs.push(h('span.cx-etq.trabalhando', h('span.cx-gira', { 'aria-hidden': 'true' }), 'em equipe'));
+    } else if (st === 'rodando') {
+      etqs.push(h('span.cx-etq.trabalhando', h('span.cx-gira', { 'aria-hidden': 'true' }), 'trabalhando'));
+    }
+
+    const pastaCurta = resumoPasta(s.pasta);
+    if (pastaCurta) etqs.push(h('span.cx-etq.area', pastaCurta));
+    const maq = nomeMaquina(s.no);
+    if (maq) etqs.push(h('span.cx-etq.area', maq));
+    const gastoTxt = textoGastoCurto(s.gasto);
+    if (gastoTxt) etqs.push(h('span.cx-etq.area', { title: dicaGasto(s.gasto) }, gastoTxt));
+
+    return h('div.cx-rota',
+      h('span.cx-rota-seta', { 'aria-hidden': 'true' }, '→'),
+      h('span.cx-who-nome', quem),
+      eloBt,
+      etqs,
+    );
+  }
+
+  function decorarCardLista(li, btCard, s, orq) {
+    const pode = podeEscrever();
+    const st = txt(s.estado, 'livre').toLowerCase();
+    const animar = st === 'rodando';
+    const eq = normalizarEquipe(s.equipe);
+    const np = pendentesDaSessao(s.sessao).length;
+    const podeCont = Boolean(pode && sessaoPodeContinuar(s));
+    const podeParar = Boolean(pode && st === 'rodando');
+    const vez = Boolean(btCard && btCard.classList.contains('vez'));
+    const err = Boolean(btCard && btCard.classList.contains('erro'));
+    const aberta = Boolean(btCard && btCard.classList.contains('aberta'));
+
+    li.classList.add('cx-site-card');
+    li.classList.toggle('pedido-com-continuar', podeCont);
+    li.classList.toggle('vez', vez);
+    li.classList.toggle('erro', err);
+    li.classList.toggle('aberta', aberta);
+
+    let rec = cardsDecorados.get(li);
+    const faixaSlot = li.querySelector('.pedido-equipe-slot');
+    if (!rec) {
+      const avCol = h('div.cx-av-col');
+      const stepperSlot = h('div.cx-stepper-slot');
+      const rotaSlot = h('div.cx-rota-slot');
+      const acoes = h('div.caixa-pedido-acoes.cx-item-acoes');
+      const rodape = h('div.cx-ativ-pe', { hidden: true });
+      let ancora = btCard;
+      while (ancora && ancora.parentNode && ancora.parentNode !== li) {
+        ancora = ancora.parentNode;
+      }
+      if (typeof li.insertBefore === 'function' && ancora && ancora.parentNode === li) {
+        li.insertBefore(avCol, ancora);
+        if (ancora.nextSibling && ancora.nextSibling.parentNode === li) {
+          li.insertBefore(stepperSlot, ancora.nextSibling);
+        } else {
+          li.append(stepperSlot);
+        }
+      } else if (typeof li.insertBefore === 'function') {
+        li.insertBefore(avCol, li.firstChild || null);
+        if (faixaSlot && faixaSlot.parentNode === li) li.insertBefore(stepperSlot, faixaSlot);
+        else li.append(stepperSlot);
+      } else {
+        li.append(avCol, stepperSlot);
+      }
+      li.append(rotaSlot, acoes, rodape);
+      rec = { avCol, avEl: null, avChave: '', stepperSlot, rotaSlot, acoes, rodape, eqAssin: '' };
+      cardsDecorados.set(li, rec);
+    }
+
+    const chaveAv = chaveAvatarSessao(s);
+    if (!rec.avEl || rec.avChave !== chaveAv) {
+      rec.avChave = chaveAv;
+      rec.avEl = criarAvatar(chaveAv, st, 'm', undefined, { animar });
+      limpar(rec.avCol, rec.avEl);
+    } else {
+      definirEstadoAvatar(rec.avEl, st, { animar });
+    }
+
+    const etapas = calcularEtapasPedido(s, eq, orq, np);
+    limpar(rec.stepperSlot, criarStepperDom(etapas));
+
+    if (faixaSlot && temEquipe(eq)) {
+      const expandido = Boolean(v.equipesExpandidas && v.equipesExpandidas.has(s.sessao));
+      const eqAssin = `${assinaturaEquipe(s.equipe)}|${animar ? 1 : 0}|${expandido ? 1 : 0}`;
+      const jaNosso = Boolean(faixaSlot.querySelector('.cx-colegas-card'));
+      if (!jaNosso || rec.eqAssin !== eqAssin) {
+        rec.eqAssin = eqAssin;
+        const cardCol = criarCardColegas(eq, {
+          expandido,
+          animar,
+          aoAlternarExpandir: (novo) => {
+            if (v.equipesExpandidas) {
+              if (novo) v.equipesExpandidas.add(s.sessao);
+              else v.equipesExpandidas.delete(s.sessao);
+            }
+            decorarCardLista(li, btCard, s, orq);
+          },
+          aoAbrir: (id, origem) => emitir('abrir-sessao', { sessao: id, origem }),
+        });
+        substituirPreservandoFoco(faixaSlot, cardCol, btCard);
+      } else {
+        reviverAvataresEm(faixaSlot);
+      }
+      faixaSlot.hidden = false;
+    } else if (faixaSlot) {
+      rec.eqAssin = '';
+      faixaSlot.hidden = true;
+    }
+
+    limpar(rec.rotaSlot, criarLinhaRota(s, eq, np));
+
+    rec.acoes.classList.toggle('vez', vez);
+    rec.acoes.classList.toggle('erro', err);
+    rec.acoes.classList.toggle('aberta', aberta);
+    rec.acoes.hidden = false;
+
+    const bts = [
+      botao('Abrir conversa', {
+        classe: 'fantasma pequeno cx-btn-fino',
+        'data-acao': 'abrir-conversa',
+        'data-abrir-sessao': s.sessao,
+      }, (ev) => {
+        ev.stopPropagation();
+        emitir('abrir-sessao', { sessao: s.sessao, origem: ev.currentTarget });
+      }),
+      botao('Ao lado', {
+        classe: 'fantasma pequeno cx-btn-fino',
+        'data-acao': 'abrir-ao-lado',
+        'data-abrir-sessao': s.sessao,
+      }, (ev) => {
+        ev.stopPropagation();
+        emitir('abrir-sessao', { sessao: s.sessao, origem: ev.currentTarget, emAba: true, dividir: true });
+      }),
+    ];
+    if (podeParar) {
+      const emParada = parando.has(s.sessao);
+      bts.push(botao(emParada ? 'Parando…' : 'Parar pedido', {
+        classe: 'fantasma pequeno cx-btn-fino',
+        disabled: emParada,
+        'data-acao': 'parar-pedido',
+        'data-sessao': s.sessao,
+      }, (ev) => {
+        ev.stopPropagation();
+        pararSessao(s, ev.currentTarget);
+      }));
+    }
+    if (podeCont) {
+      bts.push(criarBotaoContinuar(s));
+    }
+    limpar(rec.acoes, bts);
+
+    const fraseVivo = rodapeVivoTexto(s, eq);
+    if (fraseVivo) {
+      rec.rodape.hidden = false;
+      const quando = tempoRelativo(s.ultima_atividade);
+      limpar(rec.rodape,
+        h('span.cx-gira', { 'aria-hidden': 'true' }),
+        h('span.cx-ativ-txt', fraseVivo),
+        quando ? h('span.cx-ativ-tempo', quando) : null,
+      );
+    } else {
+      rec.rodape.hidden = true;
+      rec.rodape.replaceChildren();
+    }
+  }
+
   function decorarLista() {
     if (!v.lista) return;
-    const pode = podeEscrever();
+    const orq = v.caixaOrq && v.caixaOrq.orqEstado ? v.caixaOrq.orqEstado() : estado.orqEstado;
     for (const li of v.lista.querySelectorAll('.pedido-env')) {
       const btCard = li.querySelector('.pedido[data-sessao]');
       const id = btCard && btCard.getAttribute('data-sessao');
       const s = id ? estado.sessoes.get(id) : null;
-      const deveMostrar = Boolean(pode && s && sessaoPodeContinuar(s));
-      li.classList.toggle('pedido-com-continuar', deveMostrar);
-      let slot = sessoesAcoesLista.get(li);
-      if (!deveMostrar) {
-        if (slot) slot.hidden = true;
-        continue;
-      }
-      if (!slot) {
-        slot = h('div.caixa-pedido-acoes');
-        sessoesAcoesLista.set(li, slot);
-        li.append(slot);
-      }
-      slot.classList.toggle('vez', Boolean(btCard && btCard.classList.contains('vez')));
-      slot.classList.toggle('erro', Boolean(btCard && btCard.classList.contains('erro')));
-      slot.classList.toggle('aberta', Boolean(btCard && btCard.classList.contains('aberta')));
-      slot.hidden = false;
-      limpar(slot, criarBotaoContinuar(s));
+      if (!s) continue;
+      decorarCardLista(li, btCard, s, orq);
     }
   }
 
   function cartaoQuadroSessao(s) {
     const st = s.estado || 'livre';
-    const slug = txt((s.funcionario && s.funcionario.slug) || s.agente) || txt(s.sessao);
+    const slug = chaveAvatarSessao(s);
     const espEl = h('span.esp-id');
     const esp = rotularEspecialista(espEl, s);
     const agEl = rotularAgente(h('span.agente-nome'), s);
@@ -457,6 +1038,16 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
     );
   }
 
+  function atualizarContadorQuadro() {
+    if (!quadroContEl) return;
+    const orq = v.caixaOrq && v.caixaOrq.orqEstado ? v.caixaOrq.orqEstado() : estado.orqEstado;
+    const colunas = agruparQuadro(estado.sessoes, orq, { quem: v.quem, busca: v.busca });
+    let total = 0;
+    for (const lista of colunas.values()) total += lista.length;
+    quadroContEl.textContent = String(total);
+    quadroContEl.hidden = total === 0;
+  }
+
   function renderQuadro() {
     const orq = v.caixaOrq && v.caixaOrq.orqEstado ? v.caixaOrq.orqEstado() : estado.orqEstado;
     const colunas = agruparQuadro(estado.sessoes, orq, { quem: v.quem, busca: v.busca });
@@ -496,7 +1087,7 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
         const acoes = [];
         if (e.sessaoId || e.conversaId != null) {
           acoes.push(botao('Abrir conversa', {
-            classe: 'fantasma pequeno',
+            classe: 'fantasma pequeno cx-btn-fino',
             'data-acao': 'abrir-conversa',
           }, (ev) => {
             if (e.sessaoId) emitir('abrir-sessao', { sessao: e.sessaoId, origem: ev.currentTarget });
@@ -508,7 +1099,7 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
         const travado = emVoo || descartando;
         if (e.itemId != null && podeEscrever() && e.podeRotear && v.caixaOrq && typeof v.caixaOrq.rotearDeNovo === 'function') {
           acoes.push(botao(emVoo ? 'Roteando…' : 'Rotear de novo', {
-            classe: 'pequeno',
+            classe: 'pequeno cx-btn-fino',
             disabled: travado,
             'data-acao': 'rotear-de-novo',
             'data-item': String(e.itemId),
@@ -516,7 +1107,7 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
         }
         if (e.itemId != null && podeEscrever() && e.podeDescartar && v.caixaOrq && typeof v.caixaOrq.descartarItem === 'function') {
           acoes.push(botao(descartando ? 'Descartando…' : 'Descartar', {
-            classe: 'fantasma pequeno',
+            classe: 'fantasma pequeno cx-btn-fino',
             disabled: travado,
             'data-acao': 'descartar-item',
             'data-item': String(e.itemId),
@@ -546,6 +1137,7 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
       bt.setAttribute('aria-selected', id === modo ? 'true' : 'false');
     }
     if (barraAbas) barraAbas.hidden = modo !== 'lista';
+    atualizarContadorQuadro();
   }
 
   function definirModo(novo) {
@@ -559,6 +1151,7 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
 
   function render() {
     atualizarAbas();
+    atualizarFiltros();
     if (modo === 'quadro') renderQuadro();
     else if (modo === 'enviados') renderEnviados();
     else decorarLista();
@@ -566,19 +1159,26 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
 
   function zerar() {
     modo = 'lista';
+    filtrosAbertos = false;
     continuando.clear();
+    parando.clear();
     atualizarAbas();
+    atualizarFiltros();
   }
 
   v.caixaQuadro = {
     el: alternador,
+    btFiltros,
     modo: () => modo,
     definirModo,
+    filtrosAbertos: () => filtrosAbertos,
     render,
     decorarLista,
     continuarSessao,
+    pararSessao,
     zerar,
   };
   atualizarAbas();
+  atualizarFiltros();
   return v.caixaQuadro;
 }

@@ -154,6 +154,11 @@ pub struct Abertura<'a> {
     /// configurada da área (`Modo::Fixo`), esperando a vez nela em vez de redirecionar para um
     /// nó secundário cujo disco pode não ter os arquivos/segredos locais da VPS.
     pub fixar_casa: bool,
+    /// Quando `true` (conversa aberta por outra conversa: consulta, sub chat, repasse, bastão),
+    /// torna obrigatória a afinidade de referência (`Modo::Fixo` em `no_referencia`), esperando a
+    /// vez na máquina da conversa que abriu em vez de redistribuir para outro nó onde o material
+    /// local (ramos, worktrees, arquivos) não existe.
+    pub fixar_referencia: bool,
 }
 
 /// Por que não há nó.
@@ -203,13 +208,26 @@ impl<'a> Distribuidor<'a> {
     /// Mensagem da recusa com contexto dos candidatos já juntados (quando disponível).
     pub fn mensagem_recusa_detalhada(&self, motivo_recusa: &str) -> String {
         match self.fatos.as_ref() {
-            Some((_, candidatos)) => mensagem_recusa_candidatos_com_alvo(
+            Some((pedido, candidatos)) => mensagem_recusa_para_alvo(
                 motivo_recusa,
+                no_fixado_do_modo(&pedido.modo),
                 candidatos,
                 self.ab.agente,
                 self.ab.modelo,
             ),
             None => mensagem_recusa(motivo_recusa),
+        }
+    }
+
+    /// Verdadeiro quando a recusa desta decisão aconteceu exclusivamente por falta de conta
+    /// elegível (no modo automático ou no nó fixado), sem mascarar falhas de conexão, acesso,
+    /// área, pasta, agente ou teto da área cheio.
+    pub fn recusa_foi_so_por_conta(&self, motivo_recusa: &str) -> bool {
+        match self.fatos.as_ref() {
+            Some((pedido, candidatos)) => {
+                recusa_foi_so_por_conta(motivo_recusa, no_fixado_do_modo(&pedido.modo), candidatos)
+            }
+            None => false,
         }
     }
 
@@ -657,7 +675,12 @@ pub async fn juntar(
         }
         None => (Modo::Automatico, None, false),
     };
-    let modo = if ab.fixar_casa
+    let modo = if ab.fixar_referencia
+        && modo == Modo::Automatico
+        && let Some(no_ref) = ab.no_referencia
+    {
+        Modo::Fixo(no_ref.to_owned())
+    } else if ab.fixar_casa
         && modo == Modo::Automatico
         && let Some(no_casa) = casa.as_ref()
     {
@@ -1083,6 +1106,7 @@ pub(crate) async fn abrir_pela_rota(
             tipo: "abertura",
             chave: &chave,
             fixar_casa: d["primeiro_pedido"]["origem"].as_str() == Some("rotina"),
+            fixar_referencia: false,
         },
     ) else {
         return Err(ErroApi::invalido("Falta no."));
@@ -1093,12 +1117,19 @@ pub(crate) async fn abrir_pela_rota(
             Ok(Some(no)) => no,
             Ok(None) => return ultima.unwrap_or_else(|| Err(sem_no(""))),
             Err(SemNo::Recusado(m)) => {
-                return Err(ErroApi::novo(
+                let mut err = ErroApi::novo(
                     409,
                     "distribuicao.sem_no",
                     &dist.mensagem_recusa_detalhada(m),
                     true,
-                ));
+                );
+                if dist.recusa_foi_so_por_conta(m) {
+                    err = err.com_detalhes(json!({
+                        "motivo": m,
+                        "causa": "sem_conta_elegivel",
+                    }));
+                }
+                return Err(err);
             }
             Err(SemNo::Conflito) => {
                 return Err(ErroApi::novo(
@@ -1145,45 +1176,101 @@ pub fn mensagem_recusa(motivo_recusa: &str) -> String {
     }
 }
 
-/// Refina a recusa `escolha_servidor` quando todos os servidores próprios conectados já têm
-/// área e pasta válidas, mas falharam só por falta de conta elegível ou agente instalado.
-pub fn mensagem_recusa_candidatos(motivo_recusa: &str, candidatos: &[Candidato]) -> String {
-    mensagem_recusa_candidatos_com_alvo(motivo_recusa, candidatos, "", None)
+fn no_fixado_do_modo(modo: &Modo) -> Option<&str> {
+    match modo {
+        Modo::Fixo(n) | Modo::SoEste(n) => Some(n.as_str()),
+        Modo::Automatico => None,
+    }
 }
 
-/// Variante de [`mensagem_recusa_candidatos`] que inclui o agente/modelo pedidos no aviso,
-/// facilitando diagnosticar qual provedor ou variante ficou sem conta pronta.
-pub fn mensagem_recusa_candidatos_com_alvo(
+fn sufixo_alvo_recusa(agente: &str, modelo: Option<&str>) -> String {
+    let ag = agente.trim();
+    let md = modelo.map(str::trim).filter(|s| !s.is_empty());
+    match (ag.is_empty(), md) {
+        (false, Some(m)) => format!(" [{ag} · {m}]"),
+        (false, None) => format!(" [{ag}]"),
+        (true, Some(m)) => format!(" [{m}]"),
+        (true, None) => String::new(),
+    }
+}
+
+/// Verdadeiro quando o candidato `c` tem acesso, está conectado, tem vínculo de área, pasta e
+/// agente válidos e não atingiu o teto da área, falhando exclusivamente por `!c.conta`.
+fn falhou_exclusivamente_por_conta(c: &Candidato) -> bool {
+    c.acesso
+        && c.conectado
+        && c.area != VinculoArea::Nao
+        && c.pasta
+        && c.agente
+        && !c.teto_area_cheio
+        && !c.conta
+}
+
+/// Verdadeiro quando a recusa da decisão aconteceu exclusivamente por falta de conta elegível
+/// (em `escolha_servidor` nos nós próprios conectados, ou em `fixado_inelegivel` no nó fixado),
+/// sem mascarar falhas reais de conexão, acesso, área, pasta, agente ou teto da área cheio.
+pub fn recusa_foi_so_por_conta(
     motivo_recusa: &str,
+    no_fixado: Option<&str>,
+    candidatos: &[Candidato],
+) -> bool {
+    match motivo_recusa {
+        motivo::FIXADO_INELEGIVEL => {
+            let fixado = match no_fixado {
+                Some(no) => candidatos.iter().find(|c| c.no == no),
+                None if candidatos.len() == 1 => candidatos.first(),
+                None => None,
+            };
+            fixado.is_some_and(falhou_exclusivamente_por_conta)
+        }
+        motivo::ESCOLHA_SERVIDOR => {
+            let proprios: Vec<&Candidato> = candidatos
+                .iter()
+                .filter(|c| c.acesso && c.dono && c.conectado)
+                .collect();
+            if proprios.is_empty() {
+                return false;
+            }
+            let tem_elegivel_conta = proprios.iter().any(|c| {
+                c.area != VinculoArea::Nao && c.pasta && c.agente && !c.teto_area_cheio && c.conta
+            });
+            let faltou_so_conta = proprios
+                .iter()
+                .copied()
+                .any(falhou_exclusivamente_por_conta);
+            faltou_so_conta && !tem_elegivel_conta
+        }
+        _ => false,
+    }
+}
+
+/// Refina a recusa `escolha_servidor` ou `fixado_inelegivel` quando a falha aconteceu
+/// exclusivamente por falta de conta elegível (ou, em `escolha_servidor`, por falta de agente).
+pub fn mensagem_recusa_para_alvo(
+    motivo_recusa: &str,
+    no_fixado: Option<&str>,
     candidatos: &[Candidato],
     agente: &str,
     modelo: Option<&str>,
 ) -> String {
+    let alvo = sufixo_alvo_recusa(agente, modelo);
+    if recusa_foi_so_por_conta(motivo_recusa, no_fixado, candidatos) {
+        return if motivo_recusa == motivo::FIXADO_INELEGIVEL {
+            format!(
+                "Nenhuma conta elegível disponível agora no nó fixado para o agente/modelo escolhido{alvo} (cota esgotada, modelo não oferecido ou sem perfil pronto)."
+            )
+        } else {
+            format!(
+                "Nenhuma conta elegível disponível agora para o agente/modelo escolhido{alvo} (cota esgotada, modelo em limite ou sem perfil pronto nos servidores conectados)."
+            )
+        };
+    }
     if motivo_recusa == motivo::ESCOLHA_SERVIDOR {
         let proprios: Vec<&Candidato> = candidatos
             .iter()
             .filter(|c| c.acesso && c.dono && c.conectado)
             .collect();
         if !proprios.is_empty() {
-            let ag = agente.trim();
-            let md = modelo.map(str::trim).filter(|s| !s.is_empty());
-            let alvo = match (ag.is_empty(), md) {
-                (false, Some(m)) => format!(" [{ag} · {m}]"),
-                (false, None) => format!(" [{ag}]"),
-                (true, Some(m)) => format!(" [{m}]"),
-                (true, None) => String::new(),
-            };
-            let tem_elegivel_conta = proprios.iter().any(|c| {
-                c.area != VinculoArea::Nao && c.pasta && c.agente && !c.teto_area_cheio && c.conta
-            });
-            let faltou_so_conta = proprios.iter().any(|c| {
-                c.area != VinculoArea::Nao && c.pasta && c.agente && !c.teto_area_cheio && !c.conta
-            });
-            if faltou_so_conta && !tem_elegivel_conta {
-                return format!(
-                    "Nenhuma conta elegível disponível agora para o agente/modelo escolhido{alvo} (cota esgotada, modelo em limite ou sem perfil pronto nos servidores conectados)."
-                );
-            }
             let tem_elegivel_agente = proprios
                 .iter()
                 .any(|c| c.area != VinculoArea::Nao && c.pasta && c.agente);
@@ -1198,6 +1285,23 @@ pub fn mensagem_recusa_candidatos_com_alvo(
         }
     }
     mensagem_recusa(motivo_recusa)
+}
+
+/// Refina a recusa `escolha_servidor` quando todos os servidores próprios conectados já têm
+/// área e pasta válidas, mas falharam só por falta de conta elegível ou agente instalado.
+pub fn mensagem_recusa_candidatos(motivo_recusa: &str, candidatos: &[Candidato]) -> String {
+    mensagem_recusa_candidatos_com_alvo(motivo_recusa, candidatos, "", None)
+}
+
+/// Variante de [`mensagem_recusa_candidatos`] que inclui o agente/modelo pedidos no aviso,
+/// facilitando diagnosticar qual provedor ou variante ficou sem conta pronta.
+pub fn mensagem_recusa_candidatos_com_alvo(
+    motivo_recusa: &str,
+    candidatos: &[Candidato],
+    agente: &str,
+    modelo: Option<&str>,
+) -> String {
+    mensagem_recusa_para_alvo(motivo_recusa, None, candidatos, agente, modelo)
 }
 
 #[cfg(test)]
@@ -1664,5 +1768,176 @@ mod testes {
         c2.no = "srv-2".to_owned();
         let msg_area = mensagem_recusa_candidatos(motivo::ESCOLHA_SERVIDOR, &[c1, c2]);
         assert!(msg_area.contains("Conexões › Máquinas"), "{msg_area}");
+    }
+
+    #[test]
+    fn fixado_inelegivel_so_por_conta_devolve_diagnostico_sem_conta() {
+        let casa_saturada_sem_conta = Candidato {
+            no: "no-0G0bCwSIUt2PVpQk".to_owned(),
+            acesso: true,
+            dono: true,
+            area: VinculoArea::Ligado,
+            pasta: true,
+            agente: true,
+            conta: false,
+            teto_area_cheio: false,
+            casa: true,
+            conectado: true,
+            carga: EstadoCarga::Saturado(MotivoSaturado::TetoMemoria),
+        };
+        let outro_no = Candidato {
+            no: "no-z8ft4aWTfnXjFgXI".to_owned(),
+            casa: false,
+            carga: EstadoCarga::Livre { folga: 0.75 },
+            ..casa_saturada_sem_conta.clone()
+        };
+
+        assert!(recusa_foi_so_por_conta(
+            motivo::FIXADO_INELEGIVEL,
+            Some("no-0G0bCwSIUt2PVpQk"),
+            &[casa_saturada_sem_conta.clone(), outro_no.clone()],
+        ));
+
+        let msg_multi = mensagem_recusa_para_alvo(
+            motivo::FIXADO_INELEGIVEL,
+            Some("no-0G0bCwSIUt2PVpQk"),
+            &[casa_saturada_sem_conta.clone(), outro_no],
+            "antigravity",
+            Some("gemini-helium"),
+        );
+        assert!(
+            msg_multi.contains("Nenhuma conta elegível disponível agora no nó fixado"),
+            "{msg_multi}"
+        );
+        assert!(
+            msg_multi.contains("[antigravity · gemini-helium]"),
+            "{msg_multi}"
+        );
+
+        let msg_unico = mensagem_recusa_candidatos_com_alvo(
+            motivo::FIXADO_INELEGIVEL,
+            std::slice::from_ref(&casa_saturada_sem_conta),
+            "antigravity",
+            Some("gemini-helium"),
+        );
+        assert!(msg_unico.contains("Nenhuma conta elegível"), "{msg_unico}");
+        assert!(
+            msg_unico.contains("[antigravity · gemini-helium]"),
+            "{msg_unico}"
+        );
+    }
+
+    #[test]
+    fn fixado_inelegivel_nao_mascara_falhas_reais_do_no_fixado() {
+        let base_sem_conta = Candidato {
+            no: "no-casa".to_owned(),
+            acesso: true,
+            dono: true,
+            area: VinculoArea::Ligado,
+            pasta: true,
+            agente: true,
+            conta: false,
+            teto_area_cheio: false,
+            casa: true,
+            conectado: true,
+            carga: EstadoCarga::Livre { folga: 0.8 },
+        };
+
+        let casos: [(&str, Candidato); 6] = [
+            (
+                "desconectado",
+                Candidato {
+                    conectado: false,
+                    ..base_sem_conta.clone()
+                },
+            ),
+            (
+                "sem_acesso",
+                Candidato {
+                    acesso: false,
+                    ..base_sem_conta.clone()
+                },
+            ),
+            (
+                "fora_da_area",
+                Candidato {
+                    area: VinculoArea::Nao,
+                    ..base_sem_conta.clone()
+                },
+            ),
+            (
+                "sem_pasta",
+                Candidato {
+                    pasta: false,
+                    ..base_sem_conta.clone()
+                },
+            ),
+            (
+                "sem_agente",
+                Candidato {
+                    agente: false,
+                    ..base_sem_conta.clone()
+                },
+            ),
+            (
+                "teto_area_cheio",
+                Candidato {
+                    teto_area_cheio: true,
+                    ..base_sem_conta.clone()
+                },
+            ),
+        ];
+
+        for (nome, cand) in casos {
+            assert!(
+                !recusa_foi_so_por_conta(
+                    motivo::FIXADO_INELEGIVEL,
+                    Some("no-casa"),
+                    std::slice::from_ref(&cand),
+                ),
+                "não pode classificar {nome} como falta exclusiva de conta"
+            );
+            let msg = mensagem_recusa_para_alvo(
+                motivo::FIXADO_INELEGIVEL,
+                Some("no-casa"),
+                std::slice::from_ref(&cand),
+                "antigravity",
+                Some("gemini-helium"),
+            );
+            assert!(msg.contains("Onde roda"), "{nome}: {msg}");
+        }
+
+        // Nó fixado falhou por pasta (`conta = true`), enquanto outro nó falhou por conta:
+        // nunca pode confundir os nós.
+        let fixado_sem_pasta = Candidato {
+            pasta: false,
+            conta: true,
+            ..base_sem_conta.clone()
+        };
+        let outro_sem_conta = Candidato {
+            no: "no-outro".to_owned(),
+            casa: false,
+            ..base_sem_conta
+        };
+        assert!(!recusa_foi_so_por_conta(
+            motivo::FIXADO_INELEGIVEL,
+            Some("no-casa"),
+            &[fixado_sem_pasta.clone(), outro_sem_conta.clone()],
+        ));
+        let msg_conf = mensagem_recusa_para_alvo(
+            motivo::FIXADO_INELEGIVEL,
+            Some("no-casa"),
+            &[fixado_sem_pasta, outro_sem_conta.clone()],
+            "antigravity",
+            Some("gemini-helium"),
+        );
+        assert!(msg_conf.contains("Onde roda"), "{msg_conf}");
+
+        // Nó fixado inexistente não vira falta de conta.
+        assert!(!recusa_foi_so_por_conta(
+            motivo::FIXADO_INEXISTENTE,
+            Some("no-sumido"),
+            &[outro_sem_conta],
+        ));
     }
 }

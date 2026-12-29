@@ -22,17 +22,17 @@ O executável fica em `target/release/motor`. O passo 6 copia esse arquivo para 
 
 ## 3. Instalar o adaptador do Claude
 
-O adaptador não vem com o motor (M-63): ele é instalado na máquina, pelo npm, num prefixo do próprio usuário. Use a versão exata que a tabela `dados/agentes.toml` conhece (ex.: `0.119.2`, com suporte a Opus/Sonnet 5.6) e não deixe os scripts de instalação rodarem:
+O adaptador não vem com o motor (M-63): ele é instalado na máquina, pelo npm, num prefixo do próprio usuário. Use a versão exata que a tabela `dados/agentes.toml` conhece (ex.: `0.120.1`, com suporte a Opus/Sonnet 5.6) e não deixe os scripts de instalação rodarem:
 
 ```
-mkdir -p ~/.npm-global/adaptadores/claude-agent-acp-0.119.2 ~/.npm-global/bin
-cd ~/.npm-global/adaptadores/claude-agent-acp-0.119.2
+mkdir -p ~/.npm-global/adaptadores/claude-agent-acp-0.120.1 ~/.npm-global/bin
+cd ~/.npm-global/adaptadores/claude-agent-acp-0.120.1
 printf 'ignore-scripts=true\nsave-exact=true\nfund=false\n' > .npmrc
 npm init -y >/dev/null
-npm install --ignore-scripts --save-exact @agentclientprotocol/claude-agent-acp@0.119.2
+npm install --ignore-scripts --save-exact @agentclientprotocol/claude-agent-acp@0.120.1
 ln -sf "$PWD/node_modules/.bin/claude-agent-acp" ~/.npm-global/bin/claude-agent-acp
 npm ls --all >/dev/null && npm audit signatures      # árvore inteira coerente e assinada
-install -D -m 0600 package-lock.json ~/.config/motor-adaptadores/claude-agent-acp-0.119.2.package-lock.json
+install -D -m 0600 package-lock.json ~/.config/motor-adaptadores/claude-agent-acp-0.120.1.package-lock.json
 ```
 
 Guarde o arquivo de travamento fora de qualquer repositório. Para reinstalar a mesma árvore, conferindo o sha512 de cada pacote, rode `npm ci --ignore-scripts` com ele. O motor acha o executável pelo `PATH`, então ponha `~/.npm-global/bin` no `PATH` do serviço (passo 6) ou use um caminho absoluto numa tabela local (`~/.config/motor/agentes.toml`).

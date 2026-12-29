@@ -318,13 +318,31 @@ function liberarCanvasGpu(cv) {
   } catch { /* ignorado em ambientes sem setter */ }
 }
 
+function restaurarCanvasGpu(av) {
+  if (!av || !av.canvas) return;
+  const dim = Math.max(16, Math.round(av.dim || TAMANHOS[av.tamanho] || 32));
+  if (av.canvas.width !== dim || av.canvas.height !== dim) {
+    av.canvas.width = dim;
+    av.canvas.height = dim;
+  }
+  if (!av.ctx && av.canvas.getContext) {
+    av.ctx = av.canvas.getContext('2d', { alpha: false });
+  }
+  if (av.ctx) av.ctx.imageSmoothingEnabled = false;
+}
+
 function mestre(ap, estado, q, escuro, px) {
   const lado = Math.max(16, Math.round(px || 16));
   const chave = chaveMestre(ap, estado, lado);
   const existente = mestres.get(chave);
   if (existente !== undefined) {
     if (!existente) return null;
-    if (existente.q !== q || existente.escuro !== escuro) {
+    const redim = existente.cv.width !== lado || existente.cv.height !== lado;
+    if (redim) {
+      existente.cv.width = lado;
+      existente.cv.height = lado;
+    }
+    if (redim || existente.q !== q || existente.escuro !== escuro) {
       existente.ctx.imageSmoothingEnabled = false;
       desenhar(existente.ctx, ap, estado, q, escuro, lado);
       desenhosMestre++;
@@ -359,10 +377,11 @@ function mestre(ap, estado, q, escuro, px) {
 function pintar(av, q) {
   av.quadro = q;
   av.geracao = geracao;
+  restaurarCanvasGpu(av);
   const ctx = av.ctx;
   if (!ctx) return;
   const escuro = temaEscuro();
-  const lado = Math.max(16, av.canvas.width || 16);
+  const lado = Math.max(16, av.canvas.width || av.dim || 16);
   ctx.imageSmoothingEnabled = false;
   const m = typeof ctx.drawImage === 'function' ? mestre(av.ap, av.estado, q, escuro, lado) : null;
   if (m) {
@@ -497,9 +516,10 @@ export function criarAvatar(id, estadoSessao, tamanho = 'm', rotulo, opcoes = {}
   const tam = Object.prototype.hasOwnProperty.call(TAMANHOS, tamanho) ? tamanho : 'm';
   const css = TAMANHOS[tam];
   const dpr = Math.min(2, Math.max(1, Math.round((typeof devicePixelRatio === 'number' ? devicePixelRatio : 1) * 2) / 2));
+  const dim = Math.round(css * dpr);
   const canvas = document.createElement('canvas');
-  canvas.width = Math.round(css * dpr);
-  canvas.height = Math.round(css * dpr);
+  canvas.width = dim;
+  canvas.height = dim;
   canvas.className = `av av-${tam}`;
   canvas.setAttribute('aria-hidden', 'true');
   const casulo = document.createElement('span');
@@ -515,7 +535,10 @@ export function criarAvatar(id, estadoSessao, tamanho = 'm', rotulo, opcoes = {}
   if (ctx) ctx.imageSmoothingEnabled = false;
   const estatico = !!(opcoes && opcoes.animar === false);
   const semSelo = !!(opcoes && opcoes.semSelo === true);
-  const av = { canvas, ctx, ap, tamanho: tam, estado: 'pronto', estatico, semSelo, visivel: false, criadoEm: Date.now(), quadro: -1, geracao: -1 };
+  const av = { canvas, ctx, ap, tamanho: tam, dim, estado: 'pronto', estatico, semSelo, visivel: false, criadoEm: Date.now(), quadro: -1, geracao: -1 };
+  if (typeof canvas.addEventListener === 'function') {
+    canvas.addEventListener('contextrestored', () => pintar(av, av.estatico ? 0 : quadroAtual()));
+  }
   casulo._av = av;
   registrar(av);
   definirEstadoAvatar(casulo, estadoSessao, opcoes);
@@ -528,10 +551,12 @@ export function definirEstadoAvatar(casulo, estadoSessao, opcoes) {
   if (!av) return;
   if (opcoes && typeof opcoes.animar === 'boolean') av.estatico = !opcoes.animar;
   if (opcoes && typeof opcoes.semSelo === 'boolean') av.semSelo = opcoes.semSelo;
-  if (av.solto) {
-
-    av.criadoEm = Date.now();
-    registrar(av);
+  if (av.solto || !av.canvas.width || !av.canvas.height) {
+    restaurarCanvasGpu(av);
+    if (av.solto) {
+      av.criadoEm = Date.now();
+      registrar(av);
+    }
   }
   av.estado = estadoAvatar(estadoSessao);
   const classeBase = `av-casulo av-tam-${av.tamanho} pal-${av.ap.paleta} est-${av.estado}${av.estatico ? ' av-estatico' : ''}`;
@@ -559,6 +584,23 @@ export function definirEstadoAvatar(casulo, estadoSessao, opcoes) {
   pintar(av, av.estatico ? 0 : quadroAtual());
   if (!av.estatico && av.visivel) garantirLoop();
   else if (av.estatico && !temAnimadoVisivel()) pararLoop();
+}
+
+export function reviverAvataresEm(raiz) {
+  if (!raiz || typeof raiz.querySelectorAll !== 'function') return;
+  for (const casulo of raiz.querySelectorAll('.av-casulo')) {
+    const av = casulo && casulo._av;
+    if (!av) continue;
+    if (av.solto || !av.canvas.width || !av.canvas.height) {
+      restaurarCanvasGpu(av);
+      if (av.solto) {
+        av.criadoEm = Date.now();
+        registrar(av);
+      }
+      pintar(av, av.estatico ? 0 : quadroAtual());
+      if (!av.estatico && av.visivel) garantirLoop();
+    }
+  }
 }
 
 export function indicadorAtivo(paleta = 'marca') {

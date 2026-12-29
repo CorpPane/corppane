@@ -174,7 +174,7 @@ for bin in claude-agent-acp claude opencode codex-acp gemini antigravity dsh; do
   fi
 done
 if [ "$ACHOU_AGENTE" -eq 0 ]; then
-  aviso "Nenhum adaptador/CLI de IA no PATH ainda (instale ex.: @agentclientprotocol/claude-agent-acp@0.119.2 e claude CLI)"
+  aviso "Nenhum adaptador/CLI de IA no PATH ainda (instale ex.: @agentclientprotocol/claude-agent-acp@0.120.1 e claude CLI)"
 elif [ -f "$HOME/.config/systemd/user/motor.service" ]; then
   if ! grep -Eq '^[[:space:]]*Environment=.*PATH=.*\.npm-global/bin' "$HOME/.config/systemd/user/motor.service"; then
     if [ -d "$HOME/.npm-global/bin" ]; then
