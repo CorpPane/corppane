@@ -632,3 +632,60 @@ async fn d5_rota_pasta_windows_so_em_no_windows() {
     assert_eq!(d.len(), 1);
     assert_eq!(d[0]["pasta"], "C:\\Projetos\\app");
 }
+
+/// Caso #108307 (outro lado): pedido manual da Caixa (`origem = "pessoa"`) e resposta de dúvida
+/// (`origem = "duvida"`) seguem podendo ser redistribuídos para outro nó livre quando a casa está
+/// saturada, enquanto rotina (`origem = "rotina"`) continua presa na casa.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d5_caixa_manual_e_resposta_de_duvida_continuam_distribuidas_quando_casa_satura() {
+    let amb = subir_com(|cfg| cfg.distribuicao.ligada = true).await;
+    let log_a = ligar_no(&amb, "no-a", estado(4, 4)).await;
+    let log_b = ligar_no(&amb, "no-b", estado(0, 10)).await;
+    ligar_area(&amb, "no-a").await;
+    ligar_area(&amb, "no-b").await;
+    casa(&amb, "no-a").await;
+
+    let r_pessoa = abrir_sem_no(
+        &amb,
+        None,
+        json!({"area": "trabalho", "primeiro_pedido": {"texto": "pedido manual", "origem": "pessoa"}}),
+    )
+    .await;
+    assert_eq!(
+        r_pessoa.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&r_pessoa.corpo)
+    );
+    assert_eq!(r_pessoa.json()["sessao"], "s-no-b-1");
+
+    let r_duvida = abrir_sem_no(
+        &amb,
+        None,
+        json!({"area": "trabalho", "primeiro_pedido": {"texto": "resposta da duvida", "origem": "duvida"}}),
+    )
+    .await;
+    assert_eq!(
+        r_duvida.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&r_duvida.corpo)
+    );
+    assert_eq!(r_duvida.json()["sessao"], "s-no-b-2");
+    assert_eq!((aberturas(&log_a), aberturas(&log_b)), (0, 2));
+
+    let r_rotina = abrir_sem_no(
+        &amb,
+        None,
+        json!({"area": "trabalho", "primeiro_pedido": {"texto": "rodada de rotina", "origem": "rotina"}}),
+    )
+    .await;
+    assert_eq!(
+        r_rotina.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&r_rotina.corpo)
+    );
+    assert_eq!(r_rotina.json()["sessao"], "s-no-a-1");
+    assert_eq!((aberturas(&log_a), aberturas(&log_b)), (1, 2));
+}

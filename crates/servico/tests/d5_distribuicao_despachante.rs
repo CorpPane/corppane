@@ -835,3 +835,153 @@ async fn d5_politica_vazia_tira_o_no() {
         .unwrap();
     assert_eq!(a["elegivel"], false);
 }
+
+/// Caso #108307: conversa aberta por outra conversa (consulta, repasse, sub chat) fica na máquina
+/// da conversa que abriu (`no_referencia`), esperando a vez mesmo quando essa máquina está
+/// saturada e outra está livre — inclusive sem retentar no segundo nó em caso de recusa certa.
+/// Conversa sem conversa de origem segue sendo distribuída normalmente.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d5_filha_fica_no_no_da_origem_mesmo_saturado_e_raiz_continua_distribuida() {
+    let amb = subir().await;
+    let log_a = ligar_no(&amb, "no-a", saturado(), Jeito::Abre).await;
+    let log_b = ligar_no(&amb, "no-b", livre(), Jeito::Abre).await;
+    ligar_area(&amb, "no-a", "trabalho", &amb.pasta).await;
+    ligar_area(&amb, "no-b", "trabalho", "/srv/nob/trabalho").await;
+    casa(&amb, "trabalho", "no-a").await;
+
+    amb.srv
+        .banco
+        .gravar(
+            SESSOES,
+            "s-origem-a",
+            &json!({
+                "sessao": "s-origem-a",
+                "no": "no-a",
+                "dono_sessao": ANA,
+                "estado": "livre",
+                "area": "trabalho",
+                "pasta": &amb.pasta,
+            }),
+        )
+        .unwrap();
+    let t = util::agora_unix();
+    sqlx::query(
+        "INSERT INTO conversas (id, email, sessao, titulo, area_trabalho, cwd, criado_em, atualizado_em) \
+         VALUES (77, ?1, 's-origem-a', 'Origem na VPS', 'trabalho', ?2, ?3, ?3)",
+    )
+    .bind(ANA)
+    .bind(&amb.pasta)
+    .bind(t)
+    .execute(amb.pool())
+    .await
+    .unwrap();
+
+    // 1. Consulta / repasse (`no_de = Some(77)`, sem `mae_id`): fica no nó da origem (`no-a`),
+    // em fila, mesmo com `no-a` saturado e `no-b` livre.
+    let mut p_consulta = pedido(&amb, "CONSULTA-LOCAL");
+    p_consulta.no_de = Some(77);
+    let r = amb
+        .desp
+        .abrir_conversa(p_consulta)
+        .await
+        .expect("consulta fica no nó da conversa que abriu");
+    assert_eq!(r.sessao, "s-no-a-1");
+    assert_eq!(aberturas(&log_a).len(), 1);
+    assert!(
+        aberturas(&log_b).is_empty(),
+        "consulta nunca vai para outro nó onde o ramo/arquivo local não existe"
+    );
+
+    // 2. Sub chat (`mae_id = Some(77)` e `no_de = Some(77)`): também fica em `no-a`.
+    let mut p_sub = pedido(&amb, "SUBCHAT-LOCAL");
+    p_sub.mae_id = Some(77);
+    p_sub.no_de = Some(77);
+    let r_sub = amb
+        .desp
+        .abrir_conversa(p_sub)
+        .await
+        .expect("sub chat fica no nó da mãe");
+    assert_eq!(r_sub.sessao, "s-no-a-2");
+    assert_eq!(aberturas(&log_a).len(), 2);
+    assert!(aberturas(&log_b).is_empty());
+
+    let d = decisoes(&amb).await;
+    assert_eq!(d.len(), 2, "{d:?}");
+    for row in &d {
+        assert_eq!(row.1.as_deref(), Some("no-a"));
+        assert_eq!(row.2.as_deref(), Some("no-a"));
+        assert_eq!(
+            (row.3.as_str(), row.4.as_str()),
+            ("fila", "fixado_saturado")
+        );
+    }
+
+    // 3. Conversa sem conversa de origem no mesmo cenário continua sendo redistribuída para `no-b`.
+    let r_raiz = amb
+        .desp
+        .abrir_conversa(pedido(&amb, "RAIZ-DISTRIBUIDA"))
+        .await
+        .expect("abertura sem origem continua distribuída");
+    assert_eq!(r_raiz.sessao, "s-no-b-1");
+    assert_eq!(aberturas(&log_b).len(), 1);
+    let d = decisoes(&amb).await;
+    assert_eq!(
+        (d[2].2.as_deref(), d[2].3.as_str(), d[2].4.as_str()),
+        (Some("no-b"), "escolhido", "redistribuido")
+    );
+
+    // 4. Mesmo quando `no-a` devolve recusa certa (`politica.teto_sessoes`), a filha não tenta
+    // `no-b`: devolve a recusa do nó da origem para esperar a vez nele.
+    let amb2 = subir().await;
+    let log2_a = ligar_no(
+        &amb2,
+        "no-a",
+        saturado(),
+        Jeito::Recusa("politica.teto_sessoes"),
+    )
+    .await;
+    let log2_b = ligar_no(&amb2, "no-b", livre(), Jeito::Abre).await;
+    ligar_area(&amb2, "no-a", "trabalho", &amb2.pasta).await;
+    ligar_area(&amb2, "no-b", "trabalho", "/srv/nob/trabalho").await;
+    casa(&amb2, "trabalho", "no-a").await;
+    amb2.srv
+        .banco
+        .gravar(
+            SESSOES,
+            "s-origem-a2",
+            &json!({
+                "sessao": "s-origem-a2",
+                "no": "no-a",
+                "dono_sessao": ANA,
+                "estado": "livre",
+                "area": "trabalho",
+                "pasta": &amb2.pasta,
+            }),
+        )
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO conversas (id, email, sessao, titulo, area_trabalho, cwd, criado_em, atualizado_em) \
+         VALUES (78, ?1, 's-origem-a2', 'Origem 2', 'trabalho', ?2, ?3, ?3)",
+    )
+    .bind(ANA)
+    .bind(&amb2.pasta)
+    .bind(t)
+    .execute(amb2.pool())
+    .await
+    .unwrap();
+
+    let mut p_rec = pedido(&amb2, "CONSULTA-TETO");
+    p_rec.no_de = Some(78);
+    let err = amb2
+        .desp
+        .abrir_conversa(p_rec)
+        .await
+        .expect_err("recusa certa no nó da origem não transborda para o segundo nó");
+    assert_eq!(err.status, 403, "{}", err.mensagem);
+    assert_eq!(aberturas(&log2_a).len(), 1);
+    assert!(
+        aberturas(&log2_b).is_empty(),
+        "nunca tenta o segundo nó para filha"
+    );
+    assert_eq!(decisoes(&amb2).await.len(), 1);
+}
