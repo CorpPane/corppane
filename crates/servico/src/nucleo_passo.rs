@@ -4190,6 +4190,18 @@ async fn despachar_lote_release(
         let com_conta = agentes_com_conta(pool).await;
         let mut limitados = harness_sem_conta(&com_conta, &func_ref, &rankings);
         limitados.extend(limitados_das_contas(pool, &pessoa.email, agora).await);
+        if let Ok(ident_lim) = nucleo.areas_srv.resolver_identidade_sync(&pessoa.email) {
+            limitados.extend(
+                crate::reserva_modelos::modelos_ausentes_no_ranking(
+                    pool,
+                    &ident_lim.pessoa_casca,
+                    None,
+                    &func_ref,
+                    &rankings,
+                )
+                .await,
+            );
+        }
         let res = resolver_modelo(
             &func_ref,
             &rankings,
@@ -5845,6 +5857,171 @@ async fn mandar_na_sessao_existente(
     }
 }
 
+/// Verdadeiro quando a abertura falhou exclusivamente por falta de conta elegível ou opção de
+/// modelo indisponível — habilitando avançar para o próximo degrau da escada de reserva sem
+/// mascarar falhas reais de nó fora do ar, sem pasta, sem agente instalado ou teto da área cheio.
+fn eh_falha_sem_conta_ou_opcao(cod: &str, detalhes: Option<&Value>, msg: &str) -> bool {
+    if matches!(
+        cod,
+        "conta.nenhuma_elegivel" | "agentes.sem_conta_elegivel" | "agente.opcao_indisponivel"
+    ) {
+        return true;
+    }
+    if cod == "distribuicao.sem_no"
+        && detalhes.and_then(|d| d["causa"].as_str()) == Some("sem_conta_elegivel")
+    {
+        return true;
+    }
+    msg.contains("Nenhuma conta elegível disponível agora")
+        || msg.contains("Nenhuma conta elegível disponível para este agente")
+        || msg.contains("Sem conta disponível para o agente")
+}
+
+/// Descobre o nó fixado da abertura (quando explícito, fixado em "Onde roda" ou `no_casa` de
+/// rotina) para consultar apenas os perfis prontos e `opcoes_json` desse nó.
+async fn no_alvo_para_contas_abertura(
+    pool: &sqlx::SqlitePool,
+    pessoa: &str,
+    area: &str,
+    no_escolhido: Option<&str>,
+    fixar_casa: bool,
+) -> Option<String> {
+    if let Some(no) = no_escolhido.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(no.to_owned());
+    }
+    let pref: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT modo, no_fixo, no_casa FROM distribuicao_preferencias \
+          WHERE pessoa = ?1 AND area_id = ?2",
+    )
+    .bind(pessoa)
+    .bind(area)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let (modo, no_fixo, no_casa) = pref?;
+    if matches!(modo.as_str(), "fixo" | "so_este") {
+        return no_fixo
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+    }
+    if fixar_casa {
+        return no_casa
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+    }
+    None
+}
+
+struct EntradaFallbackAbertura<'a> {
+    srv: &'a Arc<Srv>,
+    pool: &'a sqlx::SqlitePool,
+    pessoa_casca: &'a str,
+    no_alvo_contas: Option<&'a str>,
+    conversa: i64,
+    funcionario_id: Option<i64>,
+    agente_ef: &'a str,
+    modelo_orig: &'a str,
+    eh_rotina: bool,
+    agora: i64,
+}
+
+async fn montar_candidatos_fallback_abertura(
+    ent: &EntradaFallbackAbertura<'_>,
+    existentes: &[(String, String, String, bool)],
+) -> Vec<(String, String, String, bool)> {
+    let mut brutos: Vec<(String, String, String)> = Vec::new();
+    if let Some(func_id) = ent.funcionario_id {
+        let mae_id: Option<i64> = sqlx::query_scalar("SELECT mae_id FROM conversas WHERE id = ?1")
+            .bind(ent.conversa)
+            .fetch_optional(ent.pool)
+            .await
+            .ok()
+            .flatten();
+        brutos.extend(
+            crate::reserva_modelos::opcoes_reserva_para_abertura(
+                ent.srv,
+                ent.pessoa_casca,
+                ent.no_alvo_contas,
+                func_id,
+                (ent.agente_ef, ent.modelo_orig),
+                mae_id,
+                ent.agora,
+            )
+            .await,
+        );
+    }
+    // Fallbacks gerais seguros (mesma política de `agentes_limites` Passo 2c/2d:
+    // nunca cai automaticamente em `opencode` ou `deepseek` sem reserva explícita).
+    if ent.agente_ef == "claude" && !ent.modelo_orig.is_empty() {
+        brutos.push(("claude".to_owned(), "sonnet".to_owned(), String::new()));
+        brutos.push(("claude".to_owned(), "opus".to_owned(), String::new()));
+    }
+    if ent.agente_ef == "antigravity" {
+        brutos.push((
+            "antigravity".to_owned(),
+            "gemini-4-neon".to_owned(),
+            String::new(),
+        ));
+        brutos.push((
+            "antigravity".to_owned(),
+            "gemini-4-hydrogen".to_owned(),
+            String::new(),
+        ));
+        brutos.push(("claude".to_owned(), String::new(), String::new()));
+    } else {
+        brutos.push((
+            "antigravity".to_owned(),
+            "gemini-4-neon".to_owned(),
+            String::new(),
+        ));
+        brutos.push((
+            "antigravity".to_owned(),
+            "gemini-4-hydrogen".to_owned(),
+            String::new(),
+        ));
+        if ent.agente_ef != "claude" {
+            brutos.push(("claude".to_owned(), String::new(), String::new()));
+        }
+    }
+
+    let mut saida: Vec<(String, String, String, bool)> = Vec::new();
+    for (ag, md, ef) in brutos {
+        let ag_l = ag.trim().to_owned();
+        let md_l = md.trim().to_owned();
+        let ef_l = ef.trim().to_owned();
+        if ag_l.is_empty() {
+            continue;
+        }
+        if ent.eh_rotina
+            && !crate::agentes_catalogo::CatalogoAgentes::global().rotinas_suportadas(&ag_l)
+        {
+            continue;
+        }
+        if existentes
+            .iter()
+            .any(|(a, m, _, _)| a == &ag_l && m == &md_l)
+            || saida.iter().any(|(a, m, _, _)| a == &ag_l && m == &md_l)
+        {
+            continue;
+        }
+        if !md_l.is_empty()
+            && crate::reserva_modelos::modelo_ausente_em_opcoes_medidas(
+                ent.pool,
+                ent.pessoa_casca,
+                ent.no_alvo_contas,
+                &ag_l,
+                &md_l,
+            )
+            .await
+        {
+            continue;
+        }
+        saida.push((ag_l, md_l, ef_l, true));
+    }
+    saida
+}
+
 /// Ramo `Nova` de [`entregar_item_pelo_srv`]: abre a sessão (PC pareado ou máquina da rota) e
 /// manda o pedido nela. Função própria pelo mesmo motivo de [`entregar_abrir_pelo_srv`].
 async fn entregar_nova_pelo_srv(
@@ -6038,20 +6215,58 @@ async fn entregar_nova_pelo_srv(
             .map(str::trim)
             .is_none_or(str::is_empty);
         let pode_fallback_abertura = !*forcado && sem_conta_fixa;
-        let eh_falha_sem_conta_ou_opcao = |cod: &str, msg: &str| -> bool {
-            cod == "agentes.sem_conta_elegivel"
-                || cod == "agente.opcao_indisponivel"
-                || msg.contains("Nenhuma conta elegível disponível agora")
-                || msg.contains("Sem conta disponível para o agente")
+        let eh_rotina = origem_item == "rotina";
+        let modelo_orig = modelo.trim();
+        let no_alvo_contas = no_alvo_para_contas_abertura(
+            n.pool_nucleo(),
+            &pessoa_casca,
+            area_trabalho,
+            no_escolhido.as_deref(),
+            eh_rotina,
+        )
+        .await;
+        let ent_fallback = EntradaFallbackAbertura {
+            srv,
+            pool: n.pool_nucleo(),
+            pessoa_casca: &pessoa_casca,
+            no_alvo_contas: no_alvo_contas.as_deref(),
+            conversa: *conversa,
+            funcionario_id: *funcionario_id,
+            agente_ef,
+            modelo_orig,
+            eh_rotina,
+            agora,
         };
 
         let mut candidatos_abertura: Vec<(String, String, String, bool)> = vec![(
             agente_ef.to_owned(),
-            modelo.trim().to_owned(),
+            modelo_orig.to_owned(),
             esforco.trim().to_owned(),
             false,
         )];
         let mut ja_montou_fallback = false;
+        // Se o modelo inicial (não forçado) está comprovadamente ausente em `opcoes_json` das
+        // contas ativas/prontas do nó alvo (ex.: `gemini-helium` no ranking quando os perfis só
+        // oferecem `gemini-4-neon`/`gemini-4-hydrogen`), já inicia direto pela escada de reservas
+        // em vez de insistir num modelo impossível.
+        if pode_fallback_abertura
+            && !modelo_orig.is_empty()
+            && crate::reserva_modelos::modelo_ausente_em_opcoes_medidas(
+                n.pool_nucleo(),
+                &pessoa_casca,
+                no_alvo_contas.as_deref(),
+                agente_ef,
+                modelo_orig,
+            )
+            .await
+        {
+            let reservas =
+                montar_candidatos_fallback_abertura(&ent_fallback, &candidatos_abertura).await;
+            if !reservas.is_empty() {
+                candidatos_abertura = reservas;
+                ja_montou_fallback = true;
+            }
+        }
         let mut idx_cand = 0usize;
         let mut ultimo_erro_res: Option<R> = None;
 
@@ -6139,17 +6354,26 @@ async fn entregar_nova_pelo_srv(
                                         passageiro,
                                     };
                                 }
-                                if eh_fallback && !cand_mod.is_empty() {
-                                    let _ = sqlx::query(
-                                        "UPDATE conversas SET modelo_atual = ?1, atualizado_em = ?2 \
-                                          WHERE id = ?3 AND email = ?4",
-                                    )
-                                    .bind(&cand_mod)
-                                    .bind(agora)
-                                    .bind(*conversa)
-                                    .bind(email)
-                                    .execute(n.pool_nucleo())
-                                    .await;
+                                if eh_fallback {
+                                    let novo_modelo = if !cand_mod.is_empty() {
+                                        Some(cand_mod.as_str())
+                                    } else if cand_ag != agente_ef {
+                                        Some(res["modelo"].as_str().unwrap_or_default().trim())
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(mod_gravar) = novo_modelo {
+                                        let _ = sqlx::query(
+                                            "UPDATE conversas SET modelo_atual = ?1, atualizado_em = ?2 \
+                                              WHERE id = ?3 AND email = ?4",
+                                        )
+                                        .bind(mod_gravar)
+                                        .bind(agora)
+                                        .bind(*conversa)
+                                        .bind(email)
+                                        .execute(n.pool_nucleo())
+                                        .await;
+                                    }
                                 }
                                 if let Some(func_id) = *funcionario_id {
                                     let no_abertura = srv
@@ -6187,8 +6411,13 @@ async fn entregar_nova_pelo_srv(
                                     } else {
                                         format!("{cand_ag}/{cand_mod}")
                                     };
+                                    let orig_desc = if modelo_orig.is_empty() {
+                                        agente_ef.to_owned()
+                                    } else {
+                                        format!("{agente_ef}/{modelo_orig}")
+                                    };
                                     Some(format!(
-                                        "Abriu em {alvo_desc} porque {agente_ef} está sem conta livre agora."
+                                        "Abriu em {alvo_desc} porque {orig_desc} está sem conta elegível agora."
                                     ))
                                 } else {
                                     None
@@ -6231,7 +6460,8 @@ async fn entregar_nova_pelo_srv(
                             if ultimo_erro_res.is_none() {
                                 ultimo_erro_res = Some(res_err);
                             }
-                            pode_fallback_abertura && eh_falha_sem_conta_ou_opcao(cod, &msg)
+                            pode_fallback_abertura
+                                && eh_falha_sem_conta_ou_opcao(cod, v["erro"].get("detalhes"), &msg)
                         }
                     }
                 }
@@ -6262,7 +6492,8 @@ async fn entregar_nova_pelo_srv(
                         ultimo_erro_res = Some(res_err);
                     }
                     pode_fallback_abertura
-                        && (eh_perfil_ausente || eh_falha_sem_conta_ou_opcao(&e.codigo, &msg))
+                        && (eh_perfil_ausente
+                            || eh_falha_sem_conta_ou_opcao(&e.codigo, e.detalhes.as_deref(), &msg))
                 }
             };
 
@@ -6274,83 +6505,9 @@ async fn entregar_nova_pelo_srv(
 
             if !ja_montou_fallback {
                 ja_montou_fallback = true;
-                let eh_rotina = origem_item == "rotina";
-                let mut adicionar = |ag: String, md: String, ef: String| {
-                    let ag_l = ag.trim().to_owned();
-                    let md_l = md.trim().to_owned();
-                    let ef_l = ef.trim().to_owned();
-                    if ag_l.is_empty() {
-                        return;
-                    }
-                    if eh_rotina
-                        && !crate::agentes_catalogo::CatalogoAgentes::global()
-                            .rotinas_suportadas(&ag_l)
-                    {
-                        return;
-                    }
-                    if candidatos_abertura
-                        .iter()
-                        .any(|(a, m, _, _)| a == &ag_l && m == &md_l)
-                    {
-                        return;
-                    }
-                    candidatos_abertura.push((ag_l, md_l, ef_l, true));
-                };
-                if let Some(func_id) = *funcionario_id {
-                    let mae_id: Option<i64> =
-                        sqlx::query_scalar("SELECT mae_id FROM conversas WHERE id = ?1")
-                            .bind(*conversa)
-                            .fetch_optional(n.pool_nucleo())
-                            .await
-                            .ok()
-                            .flatten();
-                    for (ag, md, ef) in crate::reserva_modelos::opcoes_reserva_para_abertura(
-                        srv,
-                        &pessoa_casca,
-                        no_escolhido.as_deref(),
-                        func_id,
-                        (agente_ef, modelo.trim()),
-                        mae_id,
-                        agora,
-                    )
-                    .await
-                    {
-                        adicionar(ag, md, ef);
-                    }
-                }
-                // Fallbacks gerais seguros (mesma política de `agentes_limites` Passo 2c/2d:
-                // nunca cai automaticamente em `opencode` ou `deepseek` sem reserva explícita).
-                if agente_ef == "claude" && !modelo.trim().is_empty() {
-                    adicionar("claude".to_owned(), "sonnet".to_owned(), String::new());
-                    adicionar("claude".to_owned(), "opus".to_owned(), String::new());
-                }
-                if agente_ef == "antigravity" {
-                    adicionar(
-                        "antigravity".to_owned(),
-                        "gemini-4-neon".to_owned(),
-                        String::new(),
-                    );
-                    adicionar(
-                        "antigravity".to_owned(),
-                        "gemini-4-hydrogen".to_owned(),
-                        String::new(),
-                    );
-                    adicionar("claude".to_owned(), String::new(), String::new());
-                } else {
-                    adicionar(
-                        "antigravity".to_owned(),
-                        "gemini-4-neon".to_owned(),
-                        String::new(),
-                    );
-                    adicionar(
-                        "antigravity".to_owned(),
-                        "gemini-4-hydrogen".to_owned(),
-                        String::new(),
-                    );
-                    if agente_ef != "claude" {
-                        adicionar("claude".to_owned(), String::new(), String::new());
-                    }
-                }
+                let reservas =
+                    montar_candidatos_fallback_abertura(&ent_fallback, &candidatos_abertura).await;
+                candidatos_abertura.extend(reservas);
             }
 
             idx_cand += 1;
@@ -6785,5 +6942,645 @@ mod testes_reserva_no {
                 .unwrap();
         assert_eq!(rodando, 1);
         assert_eq!(desde, Some(agora));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod testes_failover_fixado_conta {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::banco::NOS;
+    use crate::config::{AreaConfig, Config, Limites, Token};
+    use crate::distribuicao_abertura::ConfigDistribuicao;
+    use crate::nucleo::estado::{ConfigNucleoDominio, sha256_hex};
+    use crate::retencao::Retencao;
+    use crate::{Conexao, Saida, travar};
+    use tokio::sync::mpsc;
+
+    const LEO_EMAIL: &str = "leo@exemplo.com";
+    const HASH_SENHA_DEMO: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g";
+
+    struct AmbFailover {
+        srv: Arc<Srv>,
+        nucleo: Arc<NucleoDominio>,
+        pasta: String,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn subir_amb_failover() -> AmbFailover {
+        let dir = tempfile::tempdir().unwrap();
+        let pasta_srv = dir.path().join("srv");
+        std::fs::create_dir_all(&pasta_srv).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&pasta_srv, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let raiz = dir.path().join("areas");
+        std::fs::create_dir_all(raiz.join("trabalho")).unwrap();
+        let raiz = std::fs::canonicalize(&raiz).unwrap();
+        let pasta = raiz.join("trabalho").to_string_lossy().into_owned();
+        let cfg = Config {
+            pasta_dados: pasta_srv.clone(),
+            endereco_nos: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            nome_publico: "localhost".to_owned(),
+            endereco_publico: None,
+            certificado: pasta_srv.join("dummy.crt"),
+            chave_tls: pasta_srv.join("dummy.key"),
+            endereco_api: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            validade_conexao_s: 600,
+            validade_codigo_s: 600,
+            prazo_comando_s: 15,
+            prazo_abrir_s: 30,
+            token: vec![Token {
+                resumo: format!("sha256:{}", sha256_hex("tok-failover-fixado")),
+                pessoa: LEO_EMAIL.to_owned(),
+                nome: "Leo".to_owned(),
+                papel: Papel::Administrador,
+                tipo_ator: TipoAtor::Pessoa,
+                escopos: Vec::new(),
+            }],
+            origens_permitidas: vec!["https://tela.exemplo".to_owned()],
+            limites: Limites {
+                escritas_por_minuto: 500,
+                aberturas_por_minuto: 200,
+                ..Limites::default()
+            },
+            proxy_confiavel: None,
+            tls_consumo: None,
+            servidor_ferramentas: Vec::new(),
+            introspeccao_resumo: None,
+            validade_credencial_s: 600,
+            retencao: Retencao::default(),
+            pasta_ativos: None,
+            raiz_areas: Some(raiz.clone()),
+            raizes_proibidas_extras: Vec::new(),
+            area_padrao: Some("trabalho".to_owned()),
+            area: vec![AreaConfig {
+                id: "trabalho".to_owned(),
+                nome: "Trabalho".to_owned(),
+                descricao: String::new(),
+                caminho: raiz.join("trabalho"),
+                cor: "azul".to_owned(),
+                arquivada: false,
+                membros: vec![LEO_EMAIL.to_owned()],
+            }],
+            navegador: Default::default(),
+            terminal: Default::default(),
+            apps: Default::default(),
+            origens_apps_permitidas: Vec::new(),
+            permitir_token_pessoa_teste: true,
+            cadernos: Default::default(),
+            instalacao: Default::default(),
+            gasto: Default::default(),
+            distribuicao: ConfigDistribuicao {
+                ligada: true,
+                ..ConfigDistribuicao::default()
+            },
+        };
+        let srv = Srv::novo(cfg).unwrap();
+        let cfg_n2 = ConfigNucleoDominio::da_config(&srv.cfg);
+        let seeds = srv.cfg.area.clone();
+        let nucleo = NucleoDominio::abrir_com_bancos(
+            cfg_n2,
+            srv.banco.conjunto().clone(),
+            &seeds,
+            &[LEO_EMAIL.to_owned()],
+        )
+        .await
+        .unwrap();
+        let _ = srv.nucleo.set(Arc::clone(&nucleo));
+        AmbFailover {
+            srv,
+            nucleo,
+            pasta,
+            _dir: dir,
+        }
+    }
+
+    async fn ligar_no_falso(
+        amb: &AmbFailover,
+        no_id: &str,
+        saturado: bool,
+        pastas_permitidas: &[&str],
+    ) -> Arc<Mutex<Vec<Value>>> {
+        let gib: u64 = 1 << 30;
+        let estado = json!({
+            "sessoes_acordadas": if saturado { 10 } else { 0 },
+            "memoria_bytes": 0,
+            "agentes": [
+                {"agente": "claude", "instalado": true},
+                {"agente": "antigravity", "instalado": true},
+            ],
+            "politica": {
+                "valida": true,
+                "agentes_permitidos": ["claude", "antigravity"],
+                "pastas_permitidas": pastas_permitidas,
+            },
+            "carga": {
+                "lido_em": util::agora(),
+                "cpus": 8,
+                "carga_1m": 0.5,
+                "cpu_pct": 10.0,
+                "mem_total_bytes": 16 * gib,
+                "mem_disponivel_bytes": 12 * gib,
+                "psi_cpu_some10": 0.0,
+                "psi_mem_some10": 0.0,
+                "disco_livre_bytes": 100 * gib,
+                "fila_local": 0,
+                "tetos": {"sessoes_acordadas": 10, "memoria_no_mb": 0},
+                "saturado": saturado,
+                "motivo": if saturado { "teto_memoria" } else { "" },
+            }
+        });
+        let reg = json!({
+            "no": no_id,
+            "chave_publica": "kpub-teste-failover",
+            "impressao_digital": util::sha256_hex(no_id.as_bytes()),
+            "dono": LEO_EMAIL,
+            "autorizados": [],
+            "estado": "ativo",
+            "maquina": format!("maq-{no_id}"),
+            "usuario": "leo",
+            "ultimo_no_estado": estado,
+            "criado_em": util::agora(),
+        });
+        amb.srv.banco.gravar(NOS, no_id, &reg).unwrap();
+        let agora_s = util::agora_unix();
+        let pool = amb.nucleo.pool_nucleo();
+        sqlx::query(
+            "INSERT INTO auth_contas \
+             (pessoa, email, nome, papel, escopo_acesso, origem_auth, estado, senha_hash, criado_em, atualizado_em) \
+             VALUES (?1, ?1, 'Leo', 'administrador', 'completo', 'local', 'ativa', ?2, ?3, ?3) \
+             ON CONFLICT(pessoa) DO UPDATE SET estado = 'ativa', \
+                 senha_hash = COALESCE(auth_contas.senha_hash, excluded.senha_hash), \
+                 atualizado_em = excluded.atualizado_em",
+        )
+        .bind(LEO_EMAIL)
+        .bind(HASH_SENHA_DEMO)
+        .bind(agora_s)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO nos_usuarios_so \
+             (no_id, dono_pessoa, usuario_so_fixado, sistema_op, impressao_chave_no, pareado_em) \
+             VALUES (?1, ?2, 'leo', 'linux', ?3, ?4) \
+             ON CONFLICT(no_id) DO NOTHING",
+        )
+        .bind(no_id)
+        .bind(LEO_EMAIL)
+        .bind(util::sha256_hex(no_id.as_bytes()))
+        .bind(agora_s)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO nos_areas (no_id, area_id, raiz_no, teto_sessoes, ligado_por, ligado_em, atualizado_em) \
+             VALUES (?1, 'trabalho', ?2, NULL, ?3, ?4, ?4) \
+             ON CONFLICT(no_id, area_id) DO UPDATE SET raiz_no = excluded.raiz_no",
+        )
+        .bind(no_id)
+        .bind(&amb.pasta)
+        .bind(LEO_EMAIL)
+        .bind(agora_s)
+        .execute(pool)
+        .await
+        .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (ftx, frx) = watch::channel(false);
+        let con = Arc::new(Conexao {
+            no: no_id.to_owned(),
+            geracao: 1,
+            saida: tx,
+            pendentes: Default::default(),
+            fechada: frx,
+            compativel: true,
+        });
+        travar(&amb.srv.conexoes).insert(no_id.to_owned(), con.clone());
+        let log: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_c = log.clone();
+        let seq = AtomicUsize::new(0);
+        let prefixo = format!("s-{no_id}");
+        tokio::spawn(async move {
+            let _manter = ftx;
+            while let Some(msg) = rx.recv().await {
+                let Saida::Texto(txt) = msg else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                log_c.lock().unwrap().push(v.clone());
+                let id = v["id"].as_str().unwrap_or_default().to_owned();
+                let resultado = match v["nome"].as_str().unwrap_or_default() {
+                    "sessao.abrir" => {
+                        let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        json!({
+                            "sessao": format!("{prefixo}-{n}"),
+                            "agente": v["dados"]["agente"].as_str().unwrap_or("antigravity"),
+                            "pasta": v["dados"]["pasta"].as_str().unwrap_or(""),
+                            "primeiro_pedido": {"situacao": "entregue_agora"},
+                        })
+                    }
+                    _ => json!({}),
+                };
+                let env = json!({
+                    "v": 1, "tipo": "resposta", "id": id, "ok": true, "resultado": resultado
+                });
+                if let Some(p) = travar(&con.pendentes).remove(&id) {
+                    let _ = p.resposta.send(env);
+                }
+            }
+        });
+        log
+    }
+
+    async fn inserir_conta_com_perfil(
+        pool: &sqlx::SqlitePool,
+        conta_id: &str,
+        provedor: &str,
+        no_id: &str,
+        perfil_nome: &str,
+        opcoes_json: &str,
+    ) {
+        let agora_s = util::agora_unix();
+        sqlx::query(
+            "INSERT INTO agentes_contas \
+             (conta_id, escopo_conta, dono_pessoa, provedor, tipo, apelido, quem_usa, \
+              estado_tecnico, pausada, estado_conta, motivo_estado, ciclo, \
+              identificacao_mascarada, criada_por, desafio_tipo, desafio_hash, etag, \
+              criada_em, conectada_em, atualizada_em) \
+             VALUES (?1, 'pessoal', ?2, ?3, 'login_assinatura', ?4, 'dono', \
+                     'ativa', 0, 'ativa', '', 'vigente', 'l•••@exemplo.com', ?2, \
+                     'titular_reauth', ?5, 'etag-12345678', ?6, ?6, ?6)",
+        )
+        .bind(conta_id)
+        .bind(LEO_EMAIL)
+        .bind(provedor)
+        .bind(conta_id)
+        .bind(util::sha256_hex(conta_id.as_bytes()))
+        .bind(agora_s)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agentes_contas_perfis \
+             (conta_id, no_id, perfil_nome, origem, estado_local, conduzido_por, opcoes_json, \
+              opcoes_medidas_em, criado_em, atualizado_em) \
+             VALUES (?1, ?2, ?3, 'importado_pasta', 'pronto', ?4, ?5, ?6, ?6, ?6)",
+        )
+        .bind(conta_id)
+        .bind(no_id)
+        .bind(perfil_nome)
+        .bind(LEO_EMAIL)
+        .bind(opcoes_json)
+        .bind(agora_s)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn entregar_nova_rotina_fixa_faz_failover_por_conta_ou_modelo_ausente() {
+        let amb = subir_amb_failover().await;
+        let pool = amb.nucleo.pool_nucleo();
+        let agora_s = util::agora_unix();
+        let agora = agora_ms();
+
+        // Casa saturada (como no incidente real #2452..#2456) + segundo nó livre.
+        let pasta_ref = amb.pasta.clone();
+        let log_casa = ligar_no_falso(&amb, "no-casa", true, &[pasta_ref.as_str()]).await;
+        let log_extra = ligar_no_falso(&amb, "no-extra", false, &[pasta_ref.as_str()]).await;
+
+        sqlx::query(
+            "INSERT INTO distribuicao_preferencias \
+             (pessoa, area_id, modo, no_fixo, no_casa, incluir_autorizados, atualizado_em) \
+             VALUES (?1, 'trabalho', 'auto', NULL, 'no-casa', 0, ?2)",
+        )
+        .bind(LEO_EMAIL)
+        .bind(agora_s)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        // Antigravity com `opcoes_json` real contendo neon/hydrogen, sem `gemini-helium`.
+        let opcoes_ag = json!({
+            "config": [{
+                "id": "model",
+                "category": "model",
+                "options": [
+                    {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                    {"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}
+                ]
+            }, {
+                "id": "thought_level",
+                "category": "thought_level",
+                "options": [
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"}
+                ]
+            }]
+        })
+        .to_string();
+        inserir_conta_com_perfil(
+            pool,
+            "ct_ag_failover_1",
+            "antigravity",
+            "no-casa",
+            "p-ag-1",
+            &opcoes_ag,
+        )
+        .await;
+
+        // Claude pronta em `no-casa` sem `opcoes_json` medido, porém em limite 5h ativo.
+        inserir_conta_com_perfil(
+            pool,
+            "ct_cl_failover_1",
+            "claude",
+            "no-casa",
+            "p-cl-1",
+            "{}",
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO agentes_cotas_estado \
+             (escopo_conta, dono_pessoa, provedor, conta_id, grupo_cota, apelido_conta, \
+              estado_conta, estado_grupo, uso_5h_pct, volta_5h_em, volta_efetiva_em, \
+              ultimo_erro_codigo, medido_em, atualizado_em, fonte_ultima_marca) \
+             VALUES ('pessoal', ?1, 'claude', 'ct_cl_failover_1', 'padrao', 'ct_cl_failover_1', \
+                     'ativa', 'limitado_5h', 100.0, ?2, ?2, 'limitado_5h', ?3, ?3, 'erro_turno')",
+        )
+        .bind(LEO_EMAIL)
+        .bind(agora_s + 3600)
+        .bind(agora_s)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        // Benchmark `copy_conteudo`: #1 gemini-helium (ausente), #2 claude/opus (em limite), #3 gemini-4-neon (disponível).
+        let ranking_copy = json!([
+            {"harness": "antigravity", "modelo": "gemini-helium", "esforco": "xhigh", "nome": "Gemini Helium", "score": 65.3, "motivo": "top1"},
+            {"harness": "claude", "modelo": "opus", "esforco": "max", "nome": "Claude Opus", "score": 64.5, "motivo": "top2"},
+            {"harness": "antigravity", "modelo": "gemini-4-neon", "esforco": "high", "nome": "Gemini 4 Neon", "score": 63.8, "motivo": "top3"}
+        ])
+        .to_string();
+        sqlx::query(
+            "INSERT INTO benchmarks (especialidade, fonte, ranking, proposta, atualizado_em) \
+             VALUES ('copy_conteudo', 'teste', ?1, '', ?2) \
+             ON CONFLICT(especialidade) DO UPDATE SET ranking = excluded.ranking, atualizado_em = excluded.atualizado_em",
+        )
+        .bind(&ranking_copy)
+        .bind(agora)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let func_id: i64 = sqlx::query_scalar(
+            "INSERT INTO funcionarios \
+             (slug, nome, papel, especialidade, modo_modelo, harness, modelo, esforco, conta, \
+              fallback_harness, fallback_modelo, cwd_padrao, ativo, criado_em, atualizado_em) \
+             VALUES ('suporte-nota', 'Suporte Nota', 'especialista', 'copy_conteudo', 'benchmark', \
+                     'claude', 'sonnet', 'high', '', '', '', ?1, 1, ?2, ?2) \
+             RETURNING id",
+        )
+        .bind(&amb.pasta)
+        .bind(agora)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+
+        let conv_a: i64 = sqlx::query_scalar(
+            "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, estado, \
+             orquestrada, cwd, funcionario_id, modelo_atual, criado_em, atualizado_em) \
+             VALUES (?1, 'antigravity', NULL, 'Rotina A', 'trabalho', 'trabalho', 'nascendo', 1, \
+                     ?2, ?3, 'gemini-helium', ?4, ?4) RETURNING id",
+        )
+        .bind(LEO_EMAIL)
+        .bind(&amb.pasta)
+        .bind(func_id)
+        .bind(agora)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+
+        // Subcaso A: rotina em modo fixo (Casa) com `antigravity/gemini-helium` ausente em `opcoes_json`.
+        let pedido_a = PedidoEntregaItemCaixa::Nova {
+            item_id: 106360,
+            email: LEO_EMAIL.to_owned(),
+            area_trabalho: "trabalho".to_owned(),
+            origem_item: "rotina".to_owned(),
+            texto: "Triar suporte".to_owned(),
+            titulo: "so-suporte-nota-triagem".to_owned(),
+            agente: "antigravity".to_owned(),
+            modelo: "gemini-helium".to_owned(),
+            esforco: "xhigh".to_owned(),
+            conta: String::new(),
+            cwd: amb.pasta.clone(),
+            permissao: Vec::new(),
+            conversa: conv_a,
+            funcionario_id: Some(func_id),
+            area: "trabalho".to_owned(),
+            como_pessoa: false,
+            forcado: false,
+            opcoes: OpcoesExecucaoItem::default(),
+        };
+        let res_a = entregar_nova_pelo_srv(&amb.srv, pool, &amb.nucleo, &pedido_a, agora).await;
+        match res_a {
+            ResultadoDespachoCaixa::Entregue {
+                sessao,
+                agente,
+                aviso,
+                ..
+            } => {
+                assert!(
+                    sessao.starts_with("s-no-casa-"),
+                    "abriu fora da Casa: {sessao}"
+                );
+                assert_eq!(agente.as_deref(), Some("antigravity"));
+                assert!(
+                    aviso
+                        .as_deref()
+                        .is_some_and(|a| a.contains("gemini-4-neon")),
+                    "aviso inesperado: {aviso:?}"
+                );
+            }
+            outro => panic!("esperava failover em modo fixo para gemini-4-neon, veio: {outro:?}"),
+        }
+        let modelo_conv_a: String =
+            sqlx::query_scalar("SELECT modelo_atual FROM conversas WHERE id = ?1")
+                .bind(conv_a)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(modelo_conv_a, "gemini-4-neon");
+        assert_eq!(
+            log_extra
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|v| v["nome"] == "sessao.abrir")
+                .count(),
+            0,
+            "rotina em modo fixo nunca sai da Casa"
+        );
+        let aberturas_casa: Vec<Value> = log_casa
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v["nome"] == "sessao.abrir")
+            .map(|v| v["dados"].clone())
+            .collect();
+        assert_eq!(aberturas_casa.len(), 1);
+        assert_eq!(aberturas_casa[0]["modelo"], "gemini-4-neon");
+
+        // Subcaso B: rotina em modo fixo começa em `claude/opus` (sem `opcoes_json` medido,
+        // falha na D5 com `FIXADO_INELEGIVEL` exclusivamente por cota 5h esgotada) e faz failover
+        // para `antigravity/gemini-4-neon` na própria Casa.
+        let conv_b: i64 = sqlx::query_scalar(
+            "INSERT INTO conversas (email, agente, sessao, titulo, area, area_trabalho, estado, \
+             orquestrada, cwd, funcionario_id, modelo_atual, criado_em, atualizado_em) \
+             VALUES (?1, 'claude', NULL, 'Rotina B', 'trabalho', 'trabalho', 'nascendo', 1, \
+                     ?2, ?3, 'opus', ?4, ?4) RETURNING id",
+        )
+        .bind(LEO_EMAIL)
+        .bind(&amb.pasta)
+        .bind(func_id)
+        .bind(agora)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let pedido_b = PedidoEntregaItemCaixa::Nova {
+            item_id: 106364,
+            email: LEO_EMAIL.to_owned(),
+            area_trabalho: "trabalho".to_owned(),
+            origem_item: "rotina".to_owned(),
+            texto: "Triar suporte 2".to_owned(),
+            titulo: "so-suporte-nota-triagem".to_owned(),
+            agente: "claude".to_owned(),
+            modelo: "opus".to_owned(),
+            esforco: "max".to_owned(),
+            conta: String::new(),
+            cwd: amb.pasta.clone(),
+            permissao: Vec::new(),
+            conversa: conv_b,
+            funcionario_id: Some(func_id),
+            area: "trabalho".to_owned(),
+            como_pessoa: false,
+            forcado: false,
+            opcoes: OpcoesExecucaoItem::default(),
+        };
+        let res_b = entregar_nova_pelo_srv(&amb.srv, pool, &amb.nucleo, &pedido_b, agora).await;
+        match res_b {
+            ResultadoDespachoCaixa::Entregue { sessao, agente, .. } => {
+                assert!(
+                    sessao.starts_with("s-no-casa-"),
+                    "abriu fora da Casa: {sessao}"
+                );
+                assert_eq!(agente.as_deref(), Some("antigravity"));
+            }
+            outro => panic!("esperava failover pós FIXADO_INELEGIVEL(!conta), veio: {outro:?}"),
+        }
+
+        // Subcaso C: falha real de pasta proibida no nó fixado NÃO faz failover de modelo nem
+        // mascara o motivo de "Onde roda".
+        let pedido_pasta_ruim = PedidoEntregaItemCaixa::Nova {
+            item_id: 106365,
+            email: LEO_EMAIL.to_owned(),
+            area_trabalho: "trabalho".to_owned(),
+            origem_item: "rotina".to_owned(),
+            texto: "Pasta fora da política".to_owned(),
+            titulo: "rotina-pasta-ruim".to_owned(),
+            agente: "claude".to_owned(),
+            modelo: "opus".to_owned(),
+            esforco: "max".to_owned(),
+            conta: String::new(),
+            cwd: "/pasta/proibida/inexistente".to_owned(),
+            permissao: Vec::new(),
+            conversa: conv_b,
+            funcionario_id: Some(func_id),
+            area: "trabalho".to_owned(),
+            como_pessoa: false,
+            forcado: false,
+            opcoes: OpcoesExecucaoItem::default(),
+        };
+        let res_c =
+            entregar_nova_pelo_srv(&amb.srv, pool, &amb.nucleo, &pedido_pasta_ruim, agora).await;
+        match res_c {
+            ResultadoDespachoCaixa::Passageiro(msg) | ResultadoDespachoCaixa::Permanente(msg) => {
+                assert!(
+                    msg.contains("Onde roda"),
+                    "falha de pasta no nó fixado não pode ser mascarada como sem conta: {msg}"
+                );
+            }
+            outro => panic!("esperava recusa por pasta no nó fixado, veio: {outro:?}"),
+        }
+
+        // Subcaso D: pedido com `forcado = true` em `antigravity/gemini-helium` NÃO troca de
+        // modelo silenciosamente e devolve diagnóstico específico de falta de conta no nó fixado.
+        let pedido_forcado = PedidoEntregaItemCaixa::Nova {
+            item_id: 106366,
+            email: LEO_EMAIL.to_owned(),
+            area_trabalho: "trabalho".to_owned(),
+            origem_item: "rotina".to_owned(),
+            texto: "Forcado em gemini-helium".to_owned(),
+            titulo: "rotina-forcada".to_owned(),
+            agente: "antigravity".to_owned(),
+            modelo: "gemini-helium".to_owned(),
+            esforco: "xhigh".to_owned(),
+            conta: String::new(),
+            cwd: amb.pasta.clone(),
+            permissao: Vec::new(),
+            conversa: conv_b,
+            funcionario_id: Some(func_id),
+            area: "trabalho".to_owned(),
+            como_pessoa: false,
+            forcado: true,
+            opcoes: OpcoesExecucaoItem::default(),
+        };
+        let res_d =
+            entregar_nova_pelo_srv(&amb.srv, pool, &amb.nucleo, &pedido_forcado, agora).await;
+        match res_d {
+            ResultadoDespachoCaixa::Passageiro(msg) | ResultadoDespachoCaixa::Permanente(msg) => {
+                assert!(
+                    msg.contains("Nenhuma conta elegível disponível agora no nó fixado"),
+                    "esperava diagnóstico de sem conta no nó fixado, veio: {msg}"
+                );
+                assert!(
+                    msg.contains("[antigravity · gemini-helium]"),
+                    "esperava alvo no diagnóstico, veio: {msg}"
+                );
+            }
+            outro => panic!("pedido forçado não deve fazer failover silencioso: {outro:?}"),
+        }
+    }
+
+    #[test]
+    fn eh_falha_sem_conta_ou_opcao_reconhece_fixado_sem_conta_e_recusa_falha_infra() {
+        let det_conta = json!({
+            "motivo": "fixado_inelegivel",
+            "causa": "sem_conta_elegivel"
+        });
+        assert!(eh_falha_sem_conta_ou_opcao(
+            "distribuicao.sem_no",
+            Some(&det_conta),
+            "Nenhuma conta elegível disponível agora no nó fixado para o agente/modelo escolhido [antigravity · gemini-helium]."
+        ));
+        assert!(eh_falha_sem_conta_ou_opcao(
+            "conta.nenhuma_elegivel",
+            None,
+            "Nenhuma conta elegível disponível para este agente neste nó."
+        ));
+        assert!(eh_falha_sem_conta_ou_opcao(
+            "agente.opcao_indisponivel",
+            None,
+            "Modelo indisponível"
+        ));
+        assert!(!eh_falha_sem_conta_ou_opcao(
+            "distribuicao.sem_no",
+            None,
+            "O nó fixado em \"Onde roda\" para esta área não pode abrir este trabalho (sem acesso, fora da área, sem a pasta, o agente ou a conta)."
+        ));
     }
 }
