@@ -2995,11 +2995,11 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/caixa-orq.css",
-        "8e611f44166e65214287f3d7aa04df362b77af29b1c4143289b6cb6f35f61f39",
+        "40bce7fbf7bba3ae64f3273cb7f81dda552c334bdd8613a73b5452bdeb548cb8",
     ),
     (
         "ativos/css/lazy/caixa-quadro.css",
-        "0d65ec51139f7e930c5f669cd1a08528732bd95cfafa6e37103a02613bc965b2",
+        "c1fc5058909b531d8e0ad88bc0f39af79a178f241ea525884dd6b8e557be6995",
     ),
     (
         "ativos/css/lazy/codigo.css",
@@ -3275,11 +3275,11 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/caixa-orq.js",
-        "91b6c8530c3c010e22978adf062236b4fca936a52e53260aa0fca3d48a05345f",
+        "28431850ae870724552931fa73fc749b11344ba3c44438c60c7cfea0b568bab9",
     ),
     (
         "ativos/js/lazy/caixa-quadro.js",
-        "baac607144d47b1a4d396fe9e82ad71cca835db3ec5e6e07fa60e1603efc846a",
+        "f6ef35b8807191a3926953b8b55595c375410fa033a68b252716671f2eaf2d0b",
     ),
     (
         "ativos/js/lazy/colab-painel.js",

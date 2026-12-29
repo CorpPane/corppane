@@ -3,7 +3,7 @@
 // ações Abrir conversa / Ao lado / Parar pedido / Continuar e rodapé de coordenação).
 // CSP C-8 / Trusted Types: só h(), createElementNS, limpar() e textContent, sem estilo inline nem HTML cru.
 
-import { h, botao, limpar } from '../dom.js';
+import { h, botao, limpar, icone } from '../dom.js';
 import { criarAvatar, definirEstadoAvatar, reviverAvataresEm, indicadorAtivo } from '../avatar.js';
 import {
   normalizarEquipe, temEquipe, assinaturaEquipe, chaveAvatarParticipante, rotuloParticipante,
@@ -602,6 +602,7 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
   garantirCssCaixaQuadro();
 
   let modo = 'lista';
+  let filtrosAbertos = false;
   const continuando = new Set();
   const parando = new Set();
   const cardsDecorados = new WeakMap();
@@ -627,10 +628,50 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
     }),
   );
 
+  const contFiltros = h('span.caixa-filtros-bt-cont', { hidden: true });
+  const btFiltros = h('button.caixa-filtros-bt', {
+    type: 'button',
+    'data-acao': 'caixa-filtros-toggle',
+    'aria-expanded': 'false',
+    'aria-label': 'Filtrar e buscar',
+  }, icone('lupa'), h('span.caixa-filtros-bt-rot', 'Filtros'), contFiltros);
+
+  function atualizarFiltros() {
+    const ativos = (txt(v.quem).trim() ? 1 : 0) + (txt(v.busca).trim() ? 1 : 0);
+    if (barra) {
+      if (filtrosAbertos) barra.setAttribute('data-filtros-abertos', '1');
+      else barra.removeAttribute('data-filtros-abertos');
+    }
+    btFiltros.setAttribute('aria-expanded', filtrosAbertos ? 'true' : 'false');
+    if (ativos > 0) {
+      btFiltros.setAttribute('data-tem-filtro', '1');
+      btFiltros.setAttribute('aria-label', `Filtrar e buscar (${ativos} ${ativos === 1 ? 'ativo' : 'ativos'})`);
+      contFiltros.textContent = String(ativos);
+      contFiltros.hidden = false;
+    } else {
+      btFiltros.removeAttribute('data-tem-filtro');
+      btFiltros.setAttribute('aria-label', 'Filtrar e buscar');
+      contFiltros.textContent = '';
+      contFiltros.hidden = true;
+    }
+  }
+
+  btFiltros.addEventListener('click', () => {
+    filtrosAbertos = !filtrosAbertos;
+    atualizarFiltros();
+  });
+  if (v.campoBusca) {
+    v.campoBusca.addEventListener('input', atualizarFiltros);
+    v.campoBusca.addEventListener('search', atualizarFiltros);
+  }
+  if (v.selQuemFiltro) {
+    v.selQuemFiltro.addEventListener('change', atualizarFiltros);
+  }
+
   if (barra) {
-    if (typeof barra.prepend === 'function') barra.prepend(alternador);
-    else if (typeof barra.replaceChildren === 'function') barra.replaceChildren(alternador, ...barra.childNodes);
-    else barra.append(alternador);
+    if (typeof barra.prepend === 'function') barra.prepend(alternador, btFiltros);
+    else if (typeof barra.replaceChildren === 'function') barra.replaceChildren(alternador, btFiltros, ...barra.childNodes);
+    else barra.append(alternador, btFiltros);
   }
 
   function definirRotuloContinuar(bt, emCurso) {
@@ -793,9 +834,11 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
       const rotaSlot = h('div.cx-rota-slot');
       const acoes = h('div.caixa-pedido-acoes.cx-item-acoes');
       const rodape = h('div.cx-ativ-pe', { hidden: true });
-      if (typeof li.insertBefore === 'function') {
-        li.insertBefore(avCol, btCard);
-        if (btCard.nextSibling) li.insertBefore(stepperSlot, btCard.nextSibling);
+      let ref = btCard;
+      while (ref && ref.parentNode && ref.parentNode !== li) ref = ref.parentNode;
+      if (typeof li.insertBefore === 'function' && ref && ref.parentNode === li) {
+        li.insertBefore(avCol, ref);
+        if (ref.nextSibling) li.insertBefore(stepperSlot, ref.nextSibling);
         else li.append(stepperSlot);
       } else {
         li.append(avCol, stepperSlot);
@@ -1099,6 +1142,7 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
 
   function render() {
     atualizarAbas();
+    atualizarFiltros();
     if (modo === 'quadro') renderQuadro();
     else if (modo === 'enviados') renderEnviados();
     else decorarLista();
@@ -1106,15 +1150,19 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
 
   function zerar() {
     modo = 'lista';
+    filtrosAbertos = false;
     continuando.clear();
     parando.clear();
     atualizarAbas();
+    atualizarFiltros();
   }
 
   v.caixaQuadro = {
     el: alternador,
+    btFiltros,
     modo: () => modo,
     definirModo,
+    filtrosAbertos: () => filtrosAbertos,
     render,
     decorarLista,
     continuarSessao,
@@ -1122,5 +1170,6 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
     zerar,
   };
   atualizarAbas();
+  atualizarFiltros();
   return v.caixaQuadro;
 }

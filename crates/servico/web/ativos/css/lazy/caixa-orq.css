@@ -161,7 +161,7 @@
 
 /* ---------- painel recolhível Ajustes do roteador ---------- */
 .caixa-ajustes {
-  padding-top: 8px;
+  padding-top: 5px;
   border-top: 1px dashed var(--linha);
   min-width: 0;
 }
@@ -169,11 +169,12 @@
 .caixa-ajustes > summary {
   display: flex;
   align-items: center;
-  gap: 8px;
-  min-height: 32px;
+  gap: 6px;
+  min-height: 26px;
   cursor: pointer;
   color: var(--texto-2);
-  font-size: var(--t-apoio);
+  font-size: 12px;
+  line-height: 1.25;
   list-style: none;
 }
 
@@ -193,8 +194,8 @@
 }
 
 .caixa-ajustes-ind {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: var(--ok);
   flex: none;
@@ -208,6 +209,13 @@
   min-width: 0;
   overflow-wrap: anywhere;
   flex: 1 1 auto;
+}
+
+.caixa-ajustes:not([open]) .caixa-ajustes-resumo {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: normal;
 }
 
 .caixa-ajustes-seta {
@@ -411,12 +419,159 @@
   margin-top: 2px;
 }
 
-/* ---------- modo roteado: oculta seletores duplicados de modelo/esforço em Opções ---------- */
-.compor.caixa-modo-roteado .caixa-par-direto {
+/* ---------- compositor compacto da Caixa (#106399) ---------- */
+.compor.caixa-modo-roteado {
+  padding: 10px 12px 8px;
+  gap: 6px;
+}
+
+.compor.caixa-modo-roteado > textarea.compor-texto {
+  min-height: 44px;
+  padding: 2px;
+  line-height: 1.38;
+}
+
+.compor.caixa-modo-roteado .compor-barra {
+  padding-top: 6px;
+  gap: 6px;
+}
+
+.compor.caixa-modo-roteado .compor-controles {
+  gap: 2px 4px;
+}
+
+/* modo roteado: oculta seletores duplicados de modelo/esforço em Opções e grupos diretos (inclusive avatar órfão) */
+.compor.caixa-modo-roteado .caixa-par-direto,
+.compor.caixa-modo-roteado .compor-grupo {
   display: none;
 }
 
-/* ---------- celular (360-430 px) e toque ---------- */
+/* ---------- celular (360-430 px) e coluna estreita ---------- */
+@media (max-width: 720px) {
+  #vista-caixa {
+    gap: 10px;
+  }
+
+  .caixa-cab h1 {
+    font-size: 20px;
+    line-height: 1.2;
+  }
+
+  .compor.caixa-modo-roteado {
+    padding: 8px 10px 6px;
+    gap: 5px;
+  }
+
+  .compor.caixa-modo-roteado > textarea.compor-texto {
+    min-height: 42px;
+    max-height: 26vh;
+    max-height: 26dvh;
+    padding: 1px 2px;
+    line-height: 1.35;
+  }
+
+  .compor.caixa-modo-roteado .compor-barra {
+    flex-wrap: nowrap;
+    align-items: center;
+    padding-top: 5px;
+    gap: 4px;
+  }
+
+  .compor.caixa-modo-roteado .compor-controles {
+    flex: 1 1 auto;
+    min-width: 0;
+    flex-wrap: nowrap;
+    gap: 2px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .compor.caixa-modo-roteado .compor-controles::-webkit-scrollbar {
+    display: none;
+  }
+
+  .compor.caixa-modo-roteado .compor-controles > .botao:is([data-acao="anexar"], [data-acao="ditar"], [data-acao="inserir-segredo"], [data-acao="abrir-ideias"], [data-acao="agendar"]) {
+    flex: none;
+    width: 34px;
+    min-width: 34px;
+    min-height: 36px;
+    height: 36px;
+    padding: 0;
+    gap: 0;
+    font-size: 0;
+  }
+
+  .compor.caixa-modo-roteado .compor-controles > .botao[data-acao="compor-opcoes"] {
+    flex: none;
+    min-width: 0;
+    min-height: 36px;
+    height: 36px;
+    padding: 0 7px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  .compor.caixa-modo-roteado .compor-enviar {
+    flex: none;
+    width: auto;
+    margin-left: auto;
+    gap: 0;
+  }
+
+  .compor.caixa-modo-roteado .compor-enviar > .botao[data-acao="mandar-pedido"] {
+    min-height: 36px;
+    height: 36px;
+    min-width: 0;
+    padding: 0 10px;
+    gap: 4px;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+
+  .compor.caixa-modo-roteado .compor-enviar > .botao[data-acao="mandar-pedido"] > svg {
+    width: 15px;
+    height: 15px;
+  }
+}
+
+@container coluna (max-width: 600px) {
+  .compor.caixa-modo-roteado .compor-barra {
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .compor.caixa-modo-roteado .compor-controles {
+    flex: 1 1 auto;
+    min-width: 0;
+    flex-wrap: nowrap;
+    gap: 2px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .compor.caixa-modo-roteado .compor-controles::-webkit-scrollbar {
+    display: none;
+  }
+
+  .compor.caixa-modo-roteado .compor-controles > .botao:is([data-acao="anexar"], [data-acao="ditar"], [data-acao="inserir-segredo"], [data-acao="abrir-ideias"], [data-acao="agendar"]) {
+    flex: none;
+    width: 32px;
+    min-width: 32px;
+    padding: 0;
+    gap: 0;
+    font-size: 0;
+  }
+
+  .compor.caixa-modo-roteado .compor-enviar {
+    flex: none;
+    width: auto;
+    margin-left: auto;
+  }
+}
+
 @media (max-width: 720px), (pointer: coarse) {
   .caixa-orq-escolhas {
     flex-basis: 100%;
@@ -454,7 +609,8 @@
   }
 
   .caixa-ajustes > summary {
-    min-height: 40px;
+    min-height: 28px;
+    padding: 2px 0;
   }
 
   .caixa-ajustes-chk {
