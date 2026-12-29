@@ -2999,7 +2999,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/caixa-quadro.css",
-        "0d65ec51139f7e930c5f669cd1a08528732bd95cfafa6e37103a02613bc965b2",
+        "a1c8266578567f125cee4e7a4ff4460b799f3581498aee70b8a0e7296b822528",
     ),
     (
         "ativos/css/lazy/codigo.css",
@@ -3279,7 +3279,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/caixa-quadro.js",
-        "baac607144d47b1a4d396fe9e82ad71cca835db3ec5e6e07fa60e1603efc846a",
+        "e2522cc065b4a1d61af70cc292906a3bf724a8267d184e59941a05a330a536b7",
     ),
     (
         "ativos/js/lazy/colab-painel.js",

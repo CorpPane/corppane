@@ -127,13 +127,25 @@
   padding-top: 1px;
 }
 
-.pedido-env.cx-site-card > .cartao-sessao.pedido {
+.pedido-env.cx-site-card > .n3a-card-linha,
+.pedido-env.cx-site-card.n3a-com-mais > .n3a-card-linha {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pedido-env.cx-site-card > .cartao-sessao.pedido,
+.pedido-env.cx-site-card > .n3a-card-linha > .cartao-sessao.pedido {
   grid-column: 2;
   grid-row: 1;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
+  flex: 1 1 auto;
   width: 100%;
   margin: 0;
   padding: 0;
@@ -145,23 +157,38 @@
   min-width: 0;
 }
 
-.pedido-env.cx-site-card > .cartao-sessao.pedido:hover {
+.pedido-env.cx-site-card.n3a-com-mais > .n3a-card-linha > .n3a-conv-mais {
+  position: static;
+  flex: none;
+  margin-top: -4px;
+  margin-right: -4px;
+}
+
+.pedido-env.cx-site-card > .cartao-sessao.pedido:hover,
+.pedido-env.cx-site-card > .n3a-card-linha > .cartao-sessao.pedido:hover {
   background: transparent;
 }
 
 .pedido-env.cx-site-card > .cartao-sessao.pedido .pedido-topo,
-.pedido-env.cx-site-card > .cartao-sessao.pedido .pedido-dir {
+.pedido-env.cx-site-card > .cartao-sessao.pedido .pedido-dir,
+.pedido-env.cx-site-card > .n3a-card-linha > .cartao-sessao.pedido .pedido-topo,
+.pedido-env.cx-site-card > .n3a-card-linha > .cartao-sessao.pedido .pedido-dir {
   display: contents;
 }
 
 .pedido-env.cx-site-card > .cartao-sessao.pedido .agente-chip,
 .pedido-env.cx-site-card > .cartao-sessao.pedido .pedido-pend,
 .pedido-env.cx-site-card > .cartao-sessao.pedido .pedido-est,
-.pedido-env.cx-site-card > .cartao-sessao.pedido .pedido-meta {
+.pedido-env.cx-site-card > .cartao-sessao.pedido .pedido-meta,
+.pedido-env.cx-site-card > .n3a-card-linha > .cartao-sessao.pedido .agente-chip,
+.pedido-env.cx-site-card > .n3a-card-linha > .cartao-sessao.pedido .pedido-pend,
+.pedido-env.cx-site-card > .n3a-card-linha > .cartao-sessao.pedido .pedido-est,
+.pedido-env.cx-site-card > .n3a-card-linha > .cartao-sessao.pedido .pedido-meta {
   display: none;
 }
 
-.pedido-env.cx-site-card > .cartao-sessao.pedido .pedido-titulo {
+.pedido-env.cx-site-card > .cartao-sessao.pedido .pedido-titulo,
+.pedido-env.cx-site-card > .n3a-card-linha > .cartao-sessao.pedido .pedido-titulo {
   order: 1;
   flex: 1 1 auto;
   min-width: 0;
@@ -173,8 +200,15 @@
   overflow-wrap: anywhere;
 }
 
-.pedido-env.cx-site-card > .cartao-sessao.pedido .cs-hora {
+.pedido-env.cx-site-card > .cartao-sessao.pedido .n3a-selo-ok,
+.pedido-env.cx-site-card > .n3a-card-linha > .cartao-sessao.pedido .n3a-selo-ok {
   order: 2;
+  flex: none;
+}
+
+.pedido-env.cx-site-card > .cartao-sessao.pedido .cs-hora,
+.pedido-env.cx-site-card > .n3a-card-linha > .cartao-sessao.pedido .cs-hora {
+  order: 3;
   flex: none;
   font-family: var(--f-mono);
   font-size: 13px;
