@@ -263,18 +263,33 @@ function sugerirTermosFiltroPedido(p, alvos = []) {
   return termos;
 }
 
+const CACHE_PROTON_N4T_TTL_MS = 300_000;
+const cacheItensProtonN4t = new Map();
+
 function criarSeletorProtonPass({ obterCofreId, termosIniciais = [], acaoBotao = 'buscar-itens-proton', aoAplicar }) {
   const caixaProtonLista = h('div.apoio', { hidden: true, 'data-lista-proton': '1' });
-  const btBuscarProton = botao('Buscar itens no Proton Pass', { classe: 'pequeno fantasma', 'data-acao': acaoBotao }, async () => {
+  const carregarLista = async (forcar = false) => {
     const cid = obterCofreId();
     if (!cid) return;
     caixaProtonLista.hidden = false;
-    limpar(caixaProtonLista, 'Carregando metadados do Proton Pass…');
+    const agoraMs = Date.now();
+    const emCache = !forcar && cacheItensProtonN4t.get(cid);
+    if (!emCache || agoraMs - emCache.em >= CACHE_PROTON_N4T_TTL_MS) {
+      limpar(caixaProtonLista, 'Carregando metadados do Proton Pass…');
+    }
     try {
-      const { dados } = await ler(`/api/v1/conexoes/cofres/${enc(cid)}/itens`);
-      const todos = lista(dados && dados.itens);
+      let todos;
+      if (emCache && agoraMs - emCache.em < CACHE_PROTON_N4T_TTL_MS) {
+        todos = emCache.itens;
+      } else {
+        const qs = forcar ? '?atualizar=1' : '';
+        const { dados } = await ler(`/api/v1/conexoes/cofres/${enc(cid)}/itens${qs}`);
+        todos = lista(dados && dados.itens);
+        cacheItensProtonN4t.set(cid, { em: Date.now(), itens: todos });
+      }
       if (!todos.length) {
-        limpar(caixaProtonLista, 'Nenhum item encontrado nos cofres visíveis deste token.');
+        const btRec = botao('Atualizar', { classe: 'pequeno fantasma', 'data-acao': 'atualizar-itens-proton' }, () => carregarLista(true));
+        limpar(caixaProtonLista, h('div.acoes', h('span', 'Nenhum item encontrado nos cofres visíveis deste token.'), btRec));
         return;
       }
       let filtroInicial = '';
@@ -355,12 +370,15 @@ function criarSeletorProtonPass({ obterCofreId, termosIniciais = [], acaoBotao =
         on: { input: (e) => redesenhar(e.target.value) },
       });
 
+      const btRecarregar = botao('Atualizar', { classe: 'pequeno fantasma', 'data-acao': 'atualizar-itens-proton' }, () => carregarLista(true));
+
       redesenhar(filtroInicial);
-      limpar(caixaProtonLista, h('div.form-grade', inpFiltro, contagemEl, h('div.acoes', selItem, selCampo, btUsar)));
+      limpar(caixaProtonLista, h('div.form-grade', inpFiltro, h('div.acoes', contagemEl, btRecarregar), h('div.acoes', selItem, selCampo, btUsar)));
     } catch (e) {
       limpar(caixaProtonLista, textoErro(e));
     }
-  });
+  };
+  const btBuscarProton = botao('Buscar itens no Proton Pass', { classe: 'pequeno fantasma', 'data-acao': acaoBotao }, () => carregarLista(false));
   return { btBuscarProton, caixaProtonLista };
 }
 const AVISO_MODO_PROCESSO = "Com modo 'processo', o segredo vai ao comando/CLI no nó (ex.: gh auth login ou orq-chave) e um agente com shell consegue ler o valor.";
@@ -1314,6 +1332,7 @@ export class PainelChaves {
     this.cofreRecenteId = '';
     this.testandoCofreId = '';
     this.salvandoPreferidoId = '';
+    cacheItensProtonN4t.clear();
     this.rec.zerar();
   }
 
@@ -1855,7 +1874,11 @@ export class PainelChaves {
     let cofre = sugerido ? sugerido[0] : (preferido ? preferido[0] : (opcoes[0] ? opcoes[0][0] : ''));
     const cofreObj = () => listaCofres.find((v) => txt(v.id) === cofre) || null;
     const ehProtonAtual = () => Boolean(cofreObj() && txt(cofreObj().provedor) === 'proton_pass');
-    const tipoDesafio = p.app_slug ? 'admin_nivel3' : 'titular_reauth';
+    const tipoDesafioAtual = () => (
+      p.app_slug || (cofreObj() && txt(cofreObj().escopo) !== 'pessoal')
+        ? 'admin_nivel3'
+        : 'titular_reauth'
+    );
     const seg = campoSegredo(`Valor de ${txt(p.nome)} (ou pass://… no Proton Pass)`);
     const alvosSug = extrairAlvosPedidoChave(p);
     let modoUso = detectarModoPedidoChave(p);
@@ -1958,7 +1981,7 @@ export class PainelChaves {
             const alvoDesafio = temModelo
               ? { pedido_id: txt(p.id), cofre_id: cofre, tipo: spec.tipo, uso: spec.uso, alvos }
               : { pedido_id: txt(p.id), cofre_id: cofre };
-            const desafio = await obter(tipoDesafio, { acao_codigo: 'conexoes.chaves.pedidos.guardar', alvo: alvoDesafio });
+            const desafio = await obter(tipoDesafioAtual(), { acao_codigo: 'conexoes.chaves.pedidos.guardar', alvo: alvoDesafio });
             if (!desafio) return;
             if (camposForm.ativo()) camposForm.zerar();
             else valor = seg.lerEZerar();

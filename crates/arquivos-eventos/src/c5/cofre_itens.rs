@@ -1277,6 +1277,12 @@ impl RepositorioC5 {
         Ok((provedor, Zeroizing::new(aberta), visiveis))
     }
 
+    /// Invalida o cache em memória de metadados do Proton Pass para um cofre específico.
+    pub async fn invalidar_cache_proton(&self, cofre_id: &str) {
+        let mut cache = self.cache_itens_proton.lock().await;
+        cache.remove(cofre_id);
+    }
+
     /// Testa autenticação e listagem de cofres de um cofre externo Proton Pass via `pass-cli`.
     pub async fn testar_cofre_proton(
         &self,
@@ -1292,17 +1298,35 @@ impl RepositorioC5 {
                 "Teste real de conectividade ligado apenas para Proton Pass no momento.",
             ));
         }
+        self.invalidar_cache_proton(cofre_id).await;
         self.resolvedor_externo
             .testar_proton(cred.as_str(), &visiveis)
             .await
     }
 
-    /// Lista apenas METADADOS (títulos, URLs e nomes de campos) dos itens acessíveis no Proton Pass.
+    /// Lista apenas METADADOS (títulos, URLs e nomes de campos) dos itens acessíveis no Proton Pass,
+    /// com cache em memória (TTL 5 min, zero segredos) e deduplicação concorrente por cofre.
     pub async fn listar_itens_cofre_proton(
         &self,
         cofre_hkdf: &Cofre,
         cofre_id: &str,
     ) -> Result<Vec<ItemProtonResumo>, ErroC5> {
+        let (itens, _) = self
+            .listar_itens_cofre_proton_atualizando(cofre_hkdf, cofre_id, false)
+            .await?;
+        Ok(itens)
+    }
+
+    /// Lista metadados do Proton Pass devolvendo `(itens, veio_do_cache)`.
+    /// Quando `forcar_atualizar = true`, ignora o cache vigente e refaz a leitura no `pass-cli`.
+    pub async fn listar_itens_cofre_proton_atualizando(
+        &self,
+        cofre_hkdf: &Cofre,
+        cofre_id: &str,
+        forcar_atualizar: bool,
+    ) -> Result<(Vec<ItemProtonResumo>, bool), ErroC5> {
+        const TTL_CACHE_PROTON: std::time::Duration = std::time::Duration::from_secs(300);
+
         let (provedor, cred, visiveis) = self
             .ler_credencial_cofre_externo(cofre_hkdf, cofre_id)
             .await?;
@@ -1312,9 +1336,73 @@ impl RepositorioC5 {
                 "Listagem de itens ligada apenas para cofres Proton Pass.",
             ));
         }
-        self.resolvedor_externo
+
+        // Impressão criptográfica de (credencial, cofres_visiveis): se o token ou os cofres
+        // visíveis mudarem por qualquer via, o cache antigo nunca é servido.
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(b"proton-itens-v1\0");
+        h.update(cred.as_str().as_bytes());
+        h.update(b"\0");
+        for v in &visiveis {
+            h.update(v.as_bytes());
+            h.update(b"\0");
+        }
+        let impressao_cred: [u8; 32] = h.finalize().into();
+
+        if !forcar_atualizar {
+            let cache = self.cache_itens_proton.lock().await;
+            if let Some(ent) = cache.get(cofre_id)
+                && ent.impressao_cred == impressao_cred
+                && ent.expira_em > std::time::Instant::now()
+            {
+                return Ok((ent.itens.clone(), true));
+            }
+        }
+
+        // Singleflight por cofre: chamadas paralelas (UI + agentes) compartilham uma única
+        // execução do `pass-cli` em vez de abrir múltiplos subprocessos concorrentes.
+        let trava_cofre = {
+            let mut mapa = self.singleflight_proton.lock().await;
+            Arc::clone(
+                mapa.entry(cofre_id.to_owned())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let _guarda = trava_cofre.lock().await;
+
+        if !forcar_atualizar {
+            let cache = self.cache_itens_proton.lock().await;
+            if let Some(ent) = cache.get(cofre_id)
+                && ent.impressao_cred == impressao_cred
+                && ent.expira_em > std::time::Instant::now()
+            {
+                return Ok((ent.itens.clone(), true));
+            }
+        }
+
+        let itens = self
+            .resolvedor_externo
             .listar_itens_proton(cred.as_str(), &visiveis)
-            .await
+            .await?;
+
+        {
+            let mut cache = self.cache_itens_proton.lock().await;
+            if cache.len() >= 64 && !cache.contains_key(cofre_id) {
+                let agora_inst = std::time::Instant::now();
+                cache.retain(|_, v| v.expira_em > agora_inst);
+            }
+            cache.insert(
+                cofre_id.to_owned(),
+                EntradaCacheItensProton {
+                    impressao_cred,
+                    expira_em: std::time::Instant::now() + TTL_CACHE_PROTON,
+                    itens: itens.clone(),
+                },
+            );
+        }
+
+        Ok((itens, false))
     }
 
     async fn cofres_proton_ativos_para_pessoa(

@@ -1451,34 +1451,265 @@ pub async fn verificar_versoes_adaptadores(
 }
 
 /// Extrai IDs de modelos a partir do `opcoes_json` medido via ACP numa conta conectada.
+/// Suporta os três formatos gravados em `agentes_contas_perfis.opcoes_json`:
+/// 1. `opcoes` (ACP normalizado pelo motor: `categoria == "model" || id == "model"` → `valores[].valor`);
+/// 2. `config` (ACP bruto: `category == "model" || id == "model"` → `options[].value`);
+/// 3. `modelos` (formato legado: strings ou `{ id | modelo | nome }`).
 pub fn extrair_modelos_de_opcoes_json(opcoes: &Value) -> Vec<String> {
-    let Some(arr) = opcoes.get("modelos").and_then(Value::as_array) else {
-        return Vec::new();
-    };
     let mut brutos = Vec::new();
-    for m in arr {
-        let id_opt = m
-            .as_str()
-            .or_else(|| {
-                m.get("id")
+
+    if let Some(arr) = opcoes.get("opcoes").and_then(Value::as_array) {
+        for item in arr {
+            let eh_modelo = item
+                .get("categoria")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+                || item
+                    .get("id")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .or_else(|| {
-                m.get("modelo")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-            })
-            .or_else(|| {
-                m.get("nome")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-            });
-        if let Some(s) = id_opt {
-            brutos.push(s.to_owned());
+                    .is_some_and(|id| id.eq_ignore_ascii_case("model"));
+            if !eh_modelo {
+                continue;
+            }
+            if let Some(valores) = item.get("valores").and_then(Value::as_array) {
+                for v in valores {
+                    let id_opt = v
+                        .as_str()
+                        .or_else(|| {
+                            v.get("valor")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .or_else(|| {
+                            v.get("value")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .or_else(|| {
+                            v.get("id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        });
+                    if let Some(s) = id_opt {
+                        brutos.push(s.to_owned());
+                    }
+                }
+            }
+            if let Some(atual) = item
+                .get("atual")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                brutos.push(atual.to_owned());
+            }
         }
     }
+
+    if let Some(arr) = opcoes.get("config").and_then(Value::as_array) {
+        for item in arr {
+            let eh_modelo = item
+                .get("category")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+                || item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.eq_ignore_ascii_case("model"));
+            if !eh_modelo {
+                continue;
+            }
+            if let Some(opts) = item.get("options").and_then(Value::as_array) {
+                for opt in opts {
+                    let id_opt = opt
+                        .as_str()
+                        .or_else(|| {
+                            opt.get("value")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .or_else(|| {
+                            opt.get("valor")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .or_else(|| {
+                            opt.get("id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        });
+                    if let Some(s) = id_opt {
+                        brutos.push(s.to_owned());
+                    }
+                }
+            }
+            if let Some(atual) = item
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                brutos.push(atual.to_owned());
+            }
+        }
+    }
+
+    if let Some(arr) = opcoes.get("modelos").and_then(Value::as_array) {
+        for m in arr {
+            let id_opt = m
+                .as_str()
+                .or_else(|| {
+                    m.get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
+                    m.get("modelo")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
+                    m.get("nome")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                });
+            if let Some(s) = id_opt {
+                brutos.push(s.to_owned());
+            }
+        }
+    }
+
     normalizar_lista_modelos_ids(&brutos)
+}
+
+/// Confere se um perfil com `opcoes_json` medido oferece `modelo_alvo`.
+/// - Quando `opcoes_json` está ausente, vazio ou não contém lista de modelos medida (ex.: `{}` em
+///   provedores que não anunciam lista ACP), devolve `true` para não gerar falso negativo.
+/// - Quando a lista de modelos foi medida, devolve `true` apenas se `modelo_alvo` (ignorando caixa
+///   e eventual prefixo `<provedor>/`, ou apelido curto `opus`/`sonnet`/`haiku` no Claude) constar
+///   na lista anunciada por aquela conta.
+pub fn perfil_oferece_modelo(
+    opcoes_json: Option<&str>,
+    provedor: &str,
+    modelo_alvo: &str,
+) -> bool {
+    let alvo_trim = modelo_alvo.trim();
+    if alvo_trim.is_empty() {
+        return true;
+    }
+    let Some(raw) = opcoes_json.map(str::trim).filter(|s| s.len() > 2) else {
+        return true;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return true;
+    };
+    let oferecidos = extrair_modelos_de_opcoes_json(&val);
+    if oferecidos.is_empty() {
+        return true;
+    }
+    let sem_pref = alvo_trim
+        .strip_prefix(&format!("{provedor}/"))
+        .unwrap_or(alvo_trim)
+        .trim();
+    if oferecidos.iter().any(|m| {
+        m.eq_ignore_ascii_case(alvo_trim)
+            || m.eq_ignore_ascii_case(sem_pref)
+            || m.strip_prefix(&format!("{provedor}/"))
+                .is_some_and(|ms| ms.eq_ignore_ascii_case(sem_pref))
+    }) {
+        return true;
+    }
+    if provedor.eq_ignore_ascii_case("claude") {
+        let low = sem_pref.to_ascii_lowercase();
+        if matches!(low.as_str(), "opus" | "sonnet" | "haiku") {
+            let pref = format!("claude-{low}");
+            return oferecidos
+                .iter()
+                .any(|m| m.to_ascii_lowercase().starts_with(&pref));
+        }
+    }
+    false
+}
+
+/// Atualiza o bloco de modelos dentro de `opcoes_json` a partir da lista `oferecidos` devolvida
+/// pelo motor em `agente.opcao_indisponivel` (`recurso == "modelo"`), preservando modos e demais
+/// opções medidas (`thought_level`, `mode`, etc.).
+pub fn mesclar_modelos_oferecidos_em_opcoes_json(
+    opcoes_json_atual: Option<&str>,
+    oferecidos: &[String],
+) -> Option<String> {
+    use serde_json::json;
+    let limpos = normalizar_lista_modelos_ids(oferecidos);
+    if limpos.is_empty() {
+        return None;
+    }
+    let mut raiz = opcoes_json_atual
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let Some(obj) = raiz.as_object_mut() else {
+        return None;
+    };
+    let valores_opcoes: Vec<Value> = limpos
+        .iter()
+        .map(|m| json!({ "valor": m, "nome": m, "descricao": Value::Null }))
+        .collect();
+    let options_cfg: Vec<Value> = limpos
+        .iter()
+        .map(|m| json!({ "value": m, "name": m }))
+        .collect();
+    let atual_padrao = limpos.first().cloned().unwrap_or_default();
+
+    let mut atualizou_opcoes = false;
+    if let Some(arr) = obj.get_mut("opcoes").and_then(Value::as_array_mut) {
+        for item in arr.iter_mut() {
+            let eh_modelo = item
+                .get("categoria")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+                || item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.eq_ignore_ascii_case("model"));
+            if eh_modelo {
+                item["valores"] = Value::Array(valores_opcoes.clone());
+                item["atual"] = json!(atual_padrao);
+                atualizou_opcoes = true;
+            }
+        }
+    }
+    if !atualizou_opcoes {
+        let mut arr = obj
+            .get("opcoes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        arr.push(json!({
+            "id": "model",
+            "categoria": "model",
+            "atual": atual_padrao,
+            "valores": valores_opcoes,
+        }));
+        obj.insert("opcoes".to_owned(), Value::Array(arr));
+    }
+
+    if let Some(arr) = obj.get_mut("config").and_then(Value::as_array_mut) {
+        for item in arr.iter_mut() {
+            let eh_modelo = item
+                .get("category")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+                || item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.eq_ignore_ascii_case("model"));
+            if eh_modelo {
+                item["options"] = Value::Array(options_cfg.clone());
+                item["currentValue"] = json!(atual_padrao);
+            }
+        }
+    }
+
+    obj.remove("modelos");
+    serde_json::to_string(&raiz).ok()
 }
 
 /// Varre os `opcoes_json` medidos nas contas vigentes (`agentes_contas_perfis`) e registra os
@@ -1703,5 +1934,94 @@ mod testes_radar {
             extrair_modelos_nao_mapeados_kaggle(&boards),
             vec!["claude-opus-5.7"]
         );
+    }
+
+    #[test]
+    fn extrai_modelos_acp_opcoes_config_e_verifica_perfil_oferece_modelo() {
+        let agy_free = json!({
+            "modos": [{"id": "default", "nome": "Default"}],
+            "config": [{
+                "id": "model",
+                "category": "model",
+                "currentValue": "gemini-4-hydrogen",
+                "options": [{"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}]
+            }],
+            "opcoes": [{
+                "id": "model",
+                "categoria": "model",
+                "atual": "gemini-4-hydrogen",
+                "valores": [{"valor": "gemini-4-hydrogen", "nome": "Gemini 4 Hydrogen"}]
+            }]
+        });
+        let agy_ultra = json!({
+            "opcoes": [{
+                "id": "model",
+                "categoria": "model",
+                "atual": "gemini-4-neon",
+                "valores": [
+                    {"valor": "gemini-4-neon", "nome": "Gemini 4 Neon"},
+                    {"valor": "claude-opus-5-5", "nome": "Claude Opus 5.5"},
+                    {"valor": "claude-sonnet-5-5", "nome": "Claude Sonnet 5.5"}
+                ]
+            }]
+        });
+        assert_eq!(
+            extrair_modelos_de_opcoes_json(&agy_free),
+            vec!["gemini-4-hydrogen"]
+        );
+        assert_eq!(
+            extrair_modelos_de_opcoes_json(&agy_ultra),
+            vec!["gemini-4-neon", "claude-opus-5-5", "claude-sonnet-5-5"]
+        );
+
+        let free_str = agy_free.to_string();
+        let ultra_str = agy_ultra.to_string();
+        assert!(!perfil_oferece_modelo(
+            Some(&free_str),
+            "antigravity",
+            "claude-opus-5-5"
+        ));
+        assert!(!perfil_oferece_modelo(
+            Some(&free_str),
+            "antigravity",
+            "antigravity/claude-opus-5-5"
+        ));
+        assert!(perfil_oferece_modelo(
+            Some(&free_str),
+            "antigravity",
+            "gemini-4-hydrogen"
+        ));
+        assert!(perfil_oferece_modelo(
+            Some(&ultra_str),
+            "antigravity",
+            "claude-opus-5-5"
+        ));
+        // Conta ainda não sondada (`{}` / `None`): não gera falso negativo.
+        assert!(perfil_oferece_modelo(Some("{}"), "claude", "opus"));
+        assert!(perfil_oferece_modelo(None, "antigravity", "claude-opus-5-5"));
+
+        // Mescla de `oferecidos` devolvidos em `agente.opcao_indisponivel` preserva modos e atualiza lista.
+        let mesclado = mesclar_modelos_oferecidos_em_opcoes_json(
+            Some(&free_str),
+            &["gemini-helium".to_owned(), "gemini-4-hydrogen".to_owned()],
+        )
+        .expect("mescla válida");
+        assert!(perfil_oferece_modelo(
+            Some(&mesclado),
+            "antigravity",
+            "gemini-helium"
+        ));
+        assert!(perfil_oferece_modelo(
+            Some(&mesclado),
+            "antigravity",
+            "gemini-4-hydrogen"
+        ));
+        assert!(!perfil_oferece_modelo(
+            Some(&mesclado),
+            "antigravity",
+            "claude-opus-5-5"
+        ));
+        let v_mesc: Value = serde_json::from_str(&mesclado).expect("json válido");
+        assert_eq!(v_mesc["modos"][0]["id"], "default");
     }
 }

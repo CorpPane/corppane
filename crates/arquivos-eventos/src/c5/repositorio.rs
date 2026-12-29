@@ -5200,6 +5200,13 @@ fn papel_area_str(p: PapelArea) -> &'static str {
 // Repositório unificado do Caderno 5 (`nucleo.db` + `eventos.db`)
 // =========================================================================
 
+#[derive(Debug, Clone)]
+pub(super) struct EntradaCacheItensProton {
+    pub(super) impressao_cred: [u8; 32],
+    pub(super) expira_em: std::time::Instant,
+    pub(super) itens: Vec<ItemProtonResumo>,
+}
+
 /// Camada de persistência SQLite (`sqlx`) do `CADERNO-5` §8 sobre o split
 /// `nucleo.db` (estado transacional) + `eventos.db` (eventos de consumo e auditoria append-only).
 #[derive(Debug, Clone)]
@@ -5207,6 +5214,12 @@ pub struct RepositorioC5 {
     pool_nucleo: SqlitePool,
     pool_eventos: SqlitePool,
     resolvedor_externo: Arc<dyn ResolvedorCofreExterno>,
+    pub(super) cache_itens_proton: Arc<
+        tokio::sync::Mutex<std::collections::HashMap<String, EntradaCacheItensProton>>,
+    >,
+    pub(super) singleflight_proton: Arc<
+        tokio::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    >,
 }
 
 impl RepositorioC5 {
@@ -5228,6 +5241,10 @@ impl RepositorioC5 {
             pool_nucleo,
             pool_eventos,
             resolvedor_externo: Arc::new(ExecutorProtonPassCli::padrao()),
+            cache_itens_proton: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            singleflight_proton: Arc::new(tokio::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
         }
     }
 
@@ -13113,13 +13130,15 @@ impl RepositorioC5 {
                 && agora_s < ped_pre.expira_em
             {
                 let eh_app = ped_pre.app_slug.is_some();
-                validar_autorizacao_mutacao_cofre_ou_chave(
-                    ctx,
-                    !eh_app,
-                    (!eh_app).then_some(ped_pre.pessoa_alvo.as_str()),
-                    &pessoa_ok,
-                    reauth_titular_ok,
-                )?;
+                if eh_app {
+                    validar_autorizacao_mutacao_cofre_ou_chave(
+                        ctx,
+                        false,
+                        None,
+                        &pessoa_ok,
+                        reauth_titular_ok,
+                    )?;
+                }
                 let pre_cofre: Option<(String, String, Option<String>)> = sqlx::query_as(
                     "SELECT provedor, escopo, dono_pessoa FROM cofres_externos WHERE id = ?1",
                 )
@@ -13127,39 +13146,39 @@ impl RepositorioC5 {
                 .fetch_optional(&self.pool_nucleo)
                 .await
                 .map_err(|e| mapear_erro_sqlx("pre-ler cofre pedido", e))?;
-                if let Some((prov_s, esc_s, dono_s)) = pre_cofre
-                    && prov_s == "proton_pass"
-                {
+                if let Some((prov_s, esc_s, dono_s)) = pre_cofre {
                     let esc_c = EscopoCofreC5::parsear(&esc_s)?;
-                    let permitido_cofre = if ped_pre.app_slug.is_some() {
-                        true
-                    } else {
-                        match esc_c {
-                            EscopoCofreC5::Pessoal => {
-                                dono_s.as_deref() == Some(pessoa_ok.as_str())
+                    let eh_pessoal = !eh_app && esc_c == EscopoCofreC5::Pessoal;
+                    validar_autorizacao_mutacao_cofre_ou_chave(
+                        ctx,
+                        eh_pessoal,
+                        eh_pessoal.then_some(ped_pre.pessoa_alvo.as_str()),
+                        &pessoa_ok,
+                        reauth_titular_ok,
+                    )?;
+                    if prov_s == "proton_pass" {
+                        let permitido_cofre = if eh_app {
+                            true
+                        } else {
+                            match esc_c {
+                                EscopoCofreC5::Pessoal => {
+                                    dono_s.as_deref() == Some(pessoa_ok.as_str())
+                                }
+                                EscopoCofreC5::Restrito | EscopoCofreC5::Time => true,
                             }
-                            EscopoCofreC5::Restrito | EscopoCofreC5::Time => {
-                                validar_autorizacao_c5(
-                                    ctx,
-                                    TipoOperacaoC5::Nivel3Administrativa,
-                                    false,
-                                    false,
+                        };
+                        if permitido_cofre {
+                            ref_proton_pedido = self
+                                .preparar_valor_cofre_proton(
+                                    cofre_hkdf,
+                                    cofre_destino_id,
+                                    &ped_pre.nome,
+                                    &ped_pre.servico,
+                                    &ped_pre.pra,
+                                    &valor_principal,
                                 )
-                                .is_ok()
-                            }
+                                .await?;
                         }
-                    };
-                    if permitido_cofre {
-                        ref_proton_pedido = self
-                            .preparar_valor_cofre_proton(
-                                cofre_hkdf,
-                                cofre_destino_id,
-                                &ped_pre.nome,
-                                &ped_pre.servico,
-                                &ped_pre.pra,
-                                &valor_principal,
-                            )
-                            .await?;
                     }
                 }
             }
@@ -13212,13 +13231,15 @@ impl RepositorioC5 {
                 }
 
                 let eh_app = ped.app_slug.is_some();
-                if let Err(e) = validar_autorizacao_mutacao_cofre_ou_chave(
-                    ctx,
-                    !eh_app,
-                    (!eh_app).then_some(ped.pessoa_alvo.as_str()),
-                    &pessoa_ok,
-                    reauth_titular_ok,
-                ) {
+                if eh_app
+                    && let Err(e) = validar_autorizacao_mutacao_cofre_ou_chave(
+                        ctx,
+                        false,
+                        None,
+                        &pessoa_ok,
+                        reauth_titular_ok,
+                    )
+                {
                     break '__tx_c5 DesfechoTx::Reverter(e);
                 }
 
@@ -13323,6 +13344,17 @@ impl RepositorioC5 {
                     Ok(v) => v,
                     Err(e) => break '__tx_c5 DesfechoTx::Reverter(e),
                 };
+
+                let eh_pessoal = !eh_app && cofre_escopo == EscopoCofreC5::Pessoal;
+                if let Err(e) = validar_autorizacao_mutacao_cofre_ou_chave(
+                    ctx,
+                    eh_pessoal,
+                    eh_pessoal.then_some(ped.pessoa_alvo.as_str()),
+                    &pessoa_ok,
+                    reauth_titular_ok,
+                ) {
+                    break '__tx_c5 DesfechoTx::Reverter(e);
+                }
 
                 let (escopo_chave, dono_ou_app_id) = if let Some(ref slug) = ped.app_slug {
                     (EscopoChaveC5::App, slug.clone())

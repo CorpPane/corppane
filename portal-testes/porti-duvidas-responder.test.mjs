@@ -186,4 +186,39 @@ describe('Responder dúvidas sem ressurreição de cartão nem falso 409', () =>
       estadoMod.limparEstado();
     }
   });
+
+  test('sair do Por ti (podar) ou trocar sub-aba antes de 3 s faz flush imediato da resposta e impede ressurreição por snapshot atrasado', async () => {
+    const dOrq = { id: 103306, conversa_id: 104345, pergunta: 'Confirmar pausa do anúncio?', estado: 'aberta', opcoes: ['Pausar agora', 'Manter'] };
+    estado.orqDuvidas = [dOrq];
+
+    const { raiz, v, chamadas } = await montarPorTi({
+      resposta: (p) => {
+        if (p === '/api/orq/duvidas/103306/responder') return json({ ok: true });
+        return json({ ok: true });
+      },
+    });
+    try {
+      v.n3aDesfazerMs = 3000;
+      const cardOrq = raiz.querySelector('[data-duvida="103306"]');
+      assert.ok(cardOrq, 'cartão ORQ aparece');
+      const bt = cardOrq.querySelector('button[data-opcao-orq="Pausar agora"]');
+      assert.ok(bt);
+      bt.dispatch('click');
+      assert.equal(cardOrq.getAttribute('data-desfazer-ativo'), '1', 'cartão ORQ protegido contra clobber durante contagem');
+      assert.equal(chamadas.filter((c) => c.pathname === '/api/orq/duvidas/103306/responder').length, 0, 'nenhum POST antes do flush');
+
+      // Pessoa sai da aba /por-ti antes dos 3 s -> flush imediato (sem perder o clique)
+      v.podar();
+      await esperar(40);
+      assert.equal(chamadas.filter((c) => c.pathname === '/api/orq/duvidas/103306/responder').length, 1, 'podar disparou o POST na hora');
+
+      // Mesmo se chegar um snapshot atrasado com a dúvida ainda aberta, respostaDuvida segura por 60 s
+      estado.orqDuvidas = [{ id: 103306, conversa_id: 104345, pergunta: 'Confirmar pausa do anúncio?', estado: 'aberta', opcoes: ['Pausar agora', 'Manter'] }];
+      v.render();
+      assert.equal(raiz.querySelector('[data-duvida="103306"]'), null, 'snapshot atrasado não ressuscita dúvida já respondida');
+    } finally {
+      raiz.remove();
+      estadoMod.limparEstado();
+    }
+  });
 });

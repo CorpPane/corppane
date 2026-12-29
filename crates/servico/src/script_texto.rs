@@ -58,7 +58,15 @@ pub const PRAZO_MINIMO_S: u64 = 10;
 pub const PRAZO_MAXIMO_S: u64 = 600;
 const PREFIXO_TOKEN: &str = "ntx_";
 /// Contas conferidas por pedido.
-const MAX_CONTAS: i64 = 16;
+const MAX_CONTAS: i64 = 32;
+/// Modelos seguros de reserva sem ferramenta para `POST /api/v1/script/texto` no Antigravity
+/// (quando todas as contas Claude elegíveis estão limitadas ou indisponíveis; usa o mesmo
+/// `revisor.perguntar` com CLI provada já usado pelo roteador da Caixa em `nucleo_passo.rs`).
+const MODELOS_RESERVA_ANTIGRAVITY: &[&str] = &[
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+    "gemini-helium",
+];
 
 struct Vaga {
     pasta_dados: PathBuf,
@@ -405,6 +413,11 @@ pub(crate) async fn pedir_texto(
     let contas = contas_ao_alcance(nucleo.pool_nucleo(), &vaga.pessoa)
         .await
         .map_err(|e| ErroApi::interno(&e.to_string()))?;
+    let contas_antigravity: Vec<(String, String)> = contas
+        .iter()
+        .filter(|(ag, _, _)| ag == "antigravity")
+        .map(|(_, cid, ap)| (cid.clone(), ap.clone()))
+        .collect();
     let agora_s = util::agora_unix();
     let mut motivos = Vec::new();
     let mut candidatas = Vec::new();
@@ -438,9 +451,6 @@ pub(crate) async fn pedir_texto(
                 "motivo": motor.motivo_indisponivel(&agente, &conta).unwrap_or("indisponivel"),
             })),
         }
-    }
-    if candidatas.is_empty() {
-        return Err(sem_conta(motivos));
     }
     let inicio = Instant::now();
     let prazo_total = Duration::from_secs(prazo);
@@ -555,7 +565,33 @@ pub(crate) async fn pedir_texto(
             }
         }
     }
-    if tem_imagem && !alguma_outra_falha {
+
+    // Reserva só-texto no Antigravity via `revisor.perguntar` quando nenhuma conta do revisor
+    // principal (Claude) serviu (ex.: cota semanal do Claude esgotada). A revisão de plugins
+    // (Plugins §1.13) continua restrita ao Claude em `revisor_motor::modelo_do_revisor`.
+    if !tem_imagem && !contas_antigravity.is_empty() {
+        match tentar_reserva_antigravity_texto(
+            &srv,
+            nucleo.pool_nucleo(),
+            &contas_antigravity,
+            &c.pedido,
+            prazo,
+            prazo_total,
+            inicio,
+            agora_s,
+            &vaga,
+            &mut motivos,
+            &mut alguma_outra_falha,
+        )
+        .await
+        {
+            Ok(Some(resp)) => return Ok(resp),
+            Ok(None) => {}
+            Err(e) => return Err(e),
+        }
+    }
+
+    if !alguma_outra_falha {
         return Err(sem_conta(motivos));
     }
     Err(ErroApi::novo(
@@ -565,6 +601,185 @@ pub(crate) async fn pedir_texto(
         true,
     )
     .com_detalhes(json!({ "contas": motivos })))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn tentar_reserva_antigravity_texto(
+    srv: &Arc<Srv>,
+    pool: &sqlx::SqlitePool,
+    contas_antigravity: &[(String, String)],
+    pedido_texto: &str,
+    prazo: u64,
+    prazo_total: Duration,
+    inicio: Instant,
+    agora_s: i64,
+    vaga: &DaVaga,
+    motivos: &mut Vec<serde_json::Value>,
+    alguma_outra_falha: &mut bool,
+) -> Result<Option<Response>, ErroApi> {
+    let atualizar_motivo = |motivos: &mut Vec<serde_json::Value>, apelido: &str, novo: &str| {
+        if let Some(ent) = motivos.iter_mut().find(|m| {
+            m["agente"].as_str() == Some("antigravity") && m["conta"].as_str() == Some(apelido)
+        }) {
+            ent["motivo"] = json!(novo);
+        } else {
+            motivos.push(json!({
+                "agente": "antigravity",
+                "conta": apelido,
+                "motivo": novo,
+            }));
+        }
+    };
+
+    for (conta_id, apelido) in contas_antigravity {
+        let perfis: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT no_id, perfil_nome, opcoes_json \
+               FROM agentes_contas_perfis \
+              WHERE conta_id = ?1 AND estado_local = 'pronto' \
+              ORDER BY no_id",
+        )
+        .bind(conta_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| ErroApi::interno(&e.to_string()))?;
+
+        let Some((no_id, perfil_nome, opcoes_json)) = perfis
+            .into_iter()
+            .find(|(n, p, _)| !n.is_empty() && !p.is_empty() && srv.conectado(n))
+        else {
+            continue;
+        };
+
+        let mut modelo_escolhido: Option<&'static str> = None;
+        let mut motivo_cota_ult: Option<&'static str> = None;
+        for &cand_mod in MODELOS_RESERVA_ANTIGRAVITY {
+            if !crate::modelos_descoberta::perfil_oferece_modelo(
+                opcoes_json.as_deref(),
+                "antigravity",
+                cand_mod,
+            ) {
+                continue;
+            }
+            match motivo_limite_conta(pool, conta_id, "antigravity", cand_mod, agora_s)
+                .await
+                .map_err(|e| ErroApi::interno(&e.to_string()))?
+            {
+                None => {
+                    modelo_escolhido = Some(cand_mod);
+                    break;
+                }
+                Some(m) => {
+                    motivo_cota_ult = Some(m);
+                }
+            }
+        }
+        let Some(modelo) = modelo_escolhido else {
+            if let Some(m) = motivo_cota_ult {
+                atualizar_motivo(motivos, apelido, m);
+            }
+            continue;
+        };
+
+        let restante = prazo_total.saturating_sub(inicio.elapsed());
+        if restante.is_zero() {
+            return Err(ErroApi::novo(
+                504,
+                "texto.prazo",
+                &format!("O modelo não respondeu em {prazo} s."),
+                true,
+            ));
+        }
+        let prazo_cmd_s = restante.as_secs().clamp(1, PRAZO_MAXIMO_S);
+        let r = tokio::time::timeout(
+            restante,
+            crate::agentes_contas::encaminhar_no(
+                srv,
+                &no_id,
+                "revisor.perguntar",
+                json!({
+                    "perfil": perfil_nome,
+                    "modelo": modelo,
+                    "texto": pedido_texto,
+                    "prazo_s": prazo_cmd_s,
+                }),
+                Duration::from_secs(prazo_cmd_s.saturating_add(5)),
+            ),
+        )
+        .await;
+        let duracao_ms = u64::try_from(inicio.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match r {
+            Err(_) => {
+                return Err(ErroApi::novo(
+                    504,
+                    "texto.prazo",
+                    &format!("O modelo não respondeu em {prazo} s."),
+                    true,
+                ));
+            }
+            Ok(Ok(crate::comandos::Resultado::Resposta(v))) if v["ok"] == true => {
+                let res = &v["resultado"];
+                let Some(texto) = res["texto"].as_str() else {
+                    *alguma_outra_falha = true;
+                    atualizar_motivo(motivos, apelido, "indisponivel");
+                    continue;
+                };
+                let tokens_entrada = res["tokens_entrada"].as_u64().unwrap_or(0);
+                let tokens_saida = res["tokens_saida"].as_u64().unwrap_or(0);
+                if tokens_entrada > TETO_TOKENS_ENTRADA || tokens_saida > TETO_TOKENS_SAIDA {
+                    return Err(ErroApi::novo(
+                        422,
+                        "texto.teto_custo",
+                        &format!(
+                            "A resposta passou do teto de tokens ({TETO_TOKENS_ENTRADA} de entrada, \
+                             {TETO_TOKENS_SAIDA} de saída)."
+                        ),
+                        false,
+                    ));
+                }
+                util::registrar(&format!(
+                    "texto para script da agenda (reserva antigravity): execução {}, item {}, \
+                     antigravity / {conta_id} ({modelo}), {tokens_entrada} tokens de entrada, \
+                     {tokens_saida} de saída, {duracao_ms} ms",
+                    vaga.execucao_id, vaga.item_id
+                ));
+                return Ok(Some(
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "texto": texto,
+                            "agente": "antigravity",
+                            "conta": apelido,
+                            "modelo": modelo,
+                            "tokens_entrada": tokens_entrada,
+                            "tokens_saida": tokens_saida,
+                            "duracao_ms": duracao_ms,
+                            "imagens_entregues": 0,
+                        })),
+                    )
+                        .into_response(),
+                ));
+            }
+            Ok(Ok(crate::comandos::Resultado::Resposta(v))) => {
+                let det = &v["erro"]["detalhes"];
+                let mot = if det["motivo"].as_str() == Some("revisor_sem_modo_seguro") {
+                    if det["versao"].is_string() {
+                        "versao_nao_provada"
+                    } else {
+                        "revisor_sem_modo_seguro"
+                    }
+                } else {
+                    *alguma_outra_falha = true;
+                    "indisponivel"
+                };
+                atualizar_motivo(motivos, apelido, mot);
+            }
+            _ => {
+                *alguma_outra_falha = true;
+                atualizar_motivo(motivos, apelido, "indisponivel");
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

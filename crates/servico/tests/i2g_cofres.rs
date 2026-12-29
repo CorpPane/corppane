@@ -1790,4 +1790,82 @@ async fn campos_declarados_e_uma_passkey_em_criar_e_guardar_chave() {
     assert_eq!(r.json()["chave"]["tipo"], "senha");
     assert_eq!(r.json()["chave"]["alvos"], json!(["https://conta.exemplo.com"]));
     assert_eq!(r.json()["chave"]["campos"].as_array().unwrap().len(), 2);
+
+    // 3) Guardar pedido sem app em cofre de TIME (ex.: Proton Pass do time): exige Nível 3
+    //    e conclui com 200 OK sem erro 403 CM-27.
+    let (cofre_time, _) = semear_time_local(&env).await;
+    let ped_adm = env
+        .nucleo
+        .c5
+        .criar_pedido_chave(
+            &PedidoCriarChaveSolicitacao {
+                pessoa_alvo: "adm".to_owned(),
+                sessao_id: "conversa:adm-time-1".to_owned(),
+                agente: "bot".to_owned(),
+                nome: "PEDIDO_COFRE_TIME".to_owned(),
+                servico: "natura".to_owned(),
+                pra: "guardar no cofre do time".to_owned(),
+                onde: Some("https://login.natura.net".to_owned()),
+                app_slug: None,
+            },
+            agora(),
+        )
+        .await
+        .expect("criar pedido para adm");
+    // Sem desafio: deve exigir admin_nivel3 (não titular_reauth!).
+    let r_sem_n3 = pedir(
+        p,
+        "POST",
+        &format!("/api/v1/conexoes/chaves/pedidos/{}/guardar", ped_adm.id),
+        &mutar_idem(TOK_ADM, "gd-time-sem-n3"),
+        Some(
+            &json!({
+                "valor": "segredo-time-9876",
+                "cofre_id": cofre_time.id,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(r_sem_n3.status, 403, "{}", texto(&r_sem_n3));
+    assert_eq!(r_sem_n3.codigo(), "auth.nivel3_obrigatorio");
+
+    // Com Nível 3: grava com 200 OK no cofre de time (sem CM-27!).
+    let des_n3 = n3_adm(
+        &env,
+        "conexoes.chaves.pedidos.guardar",
+        &json!({
+            "pedido_id": ped_adm.id,
+            "cofre_id": cofre_time.id,
+            "tipo": "senha",
+            "uso": "intermediado",
+            "alvos": ["https://login.natura.net"],
+        }),
+    )
+    .await;
+    let r_ok_time = pedir(
+        p,
+        "POST",
+        &format!("/api/v1/conexoes/chaves/pedidos/{}/guardar", ped_adm.id),
+        &mutar_idem(TOK_ADM, "gd-time-ok"),
+        Some(
+            &json!({
+                "campos": {
+                    "usuario": "consultora@exemplo.com",
+                    "senha": "SENHA_TIME_OK_123"
+                },
+                "cofre_id": cofre_time.id,
+                "tipo": "senha",
+                "uso": "intermediado",
+                "alvos": ["https://login.natura.net"],
+                "desafio_id": des_n3,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(r_ok_time.status, 200, "{}", texto(&r_ok_time));
+    assert_eq!(r_ok_time.json()["chave"]["escopo"], "time");
+    assert_eq!(r_ok_time.json()["chave"]["cofre_id"], cofre_time.id);
+    assert!(!texto(&r_ok_time).contains("SENHA_TIME_OK_123"));
 }

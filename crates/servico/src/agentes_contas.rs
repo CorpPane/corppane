@@ -2953,7 +2953,7 @@ pub async fn resolver_conta_automatica(
     // só passa do laço abaixo na variante exigida pelo modelo.
     let candidatas = sqlx::query(
         "SELECT c.conta_id, c.escopo_conta, c.tipo, c.variante, c.estado_conta, c.prioridade, \
-                c.criada_em, f.perfil_nome, f.estado_local \
+                c.criada_em, f.perfil_nome, f.estado_local, f.opcoes_json \
            FROM agentes_contas_alcance v \
            JOIN agentes_contas c ON c.conta_id = v.conta_id \
            LEFT JOIN agentes_contas_perfis f ON f.conta_id = c.conta_id AND f.no_id = ?3 \
@@ -3056,6 +3056,7 @@ pub async fn resolver_conta_automatica(
         let estado_local: Option<String> = r
             .try_get("estado_local")
             .map_err(|e| ErroApi::interno(&e.to_string()))?;
+        let opcoes_json: Option<String> = r.try_get("opcoes_json").ok().flatten();
 
         if let Some(var) = variante_exigida {
             // Leo #104667: modelo da variante só abre com a chave dela (ver `variante_exigida`).
@@ -3095,6 +3096,18 @@ pub async fn resolver_conta_automatica(
                 continue;
             }
         };
+        // Verifica se a conta realmente oferece o modelo pedido (evita `agente.opcao_indisponivel`
+        // quando uma conta só expõe subconjunto menor de modelos em `opcoes_json`).
+        if let Some(mod_id) = modelo_opt
+            && !crate::modelos_descoberta::perfil_oferece_modelo(
+                opcoes_json.as_deref(),
+                provedor,
+                mod_id,
+            )
+        {
+            motivos.push(format!("{conta_id}:modelo_nao_oferecido"));
+            continue;
+        }
         // Verifica restrição por modelo ativa (EP12-05) se modelo foi informado.
         if let Some(mod_id) = modelo_opt {
             let corte_credito = agora.saturating_sub(crate::agentes_limites::TTL_CREDITO_APARTE_S);
@@ -4129,6 +4142,9 @@ pub async fn processar_eventos_lote_no(srv: &Arc<Srv>, no: &str, aceitos: &[Valu
             Some("limite") => crate::agentes_limites::processar_evento_limite(srv, no, ev).await,
             Some("sessao.estado") => {
                 crate::agentes_limites::ao_sessao_estado(srv, no, ev, &sessoes_com_limite).await;
+            }
+            Some("erro") => {
+                crate::agentes_limites::ao_evento_erro(srv, no, ev).await;
             }
             Some("turno.fim") => {
                 processar_turno_fim(srv, no, ev).await;

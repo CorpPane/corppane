@@ -1409,3 +1409,164 @@ async fn pedido_declarado_campos_mistos_e_login_multi_campo_sem_vazamento() {
     assert_eq!(meta_legado.uso, UsoItemCofre::Intermediado);
     assert!(meta_legado.alvos.is_empty());
 }
+
+#[derive(Debug)]
+struct FakeProtonComContador {
+    chamadas_listar: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl nucleo_arquivos_eventos::c5::cofre_externo::ResolvedorCofreExterno for FakeProtonComContador {
+    fn testar_proton<'a>(
+        &'a self,
+        _credencial: &'a str,
+        _cofres_visiveis: &'a [String],
+    ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<
+        'a,
+        nucleo_arquivos_eventos::c5::cofre_externo::ResultadoTesteProton,
+    > {
+        Box::pin(async {
+            Ok(
+                nucleo_arquivos_eventos::c5::cofre_externo::ResultadoTesteProton {
+                    ok: true,
+                    cli_encontrado: true,
+                    cli_versao: Some("pass-cli 1.7.0".to_owned()),
+                    cofres: vec![
+                        nucleo_arquivos_eventos::c5::cofre_externo::CofreProtonResumo {
+                            share_id: "shr_1".to_owned(),
+                            nome: "Personal".to_owned(),
+                        },
+                    ],
+                    detalhe: "ok".to_owned(),
+                },
+            )
+        })
+    }
+
+    fn listar_itens_proton<'a>(
+        &'a self,
+        _credencial: &'a str,
+        _cofres_visiveis: &'a [String],
+    ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<
+        'a,
+        Vec<nucleo_arquivos_eventos::c5::cofre_externo::ItemProtonResumo>,
+    > {
+        let c = self.chamadas_listar.clone();
+        Box::pin(async move {
+            let n = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Ok(vec![
+                nucleo_arquivos_eventos::c5::cofre_externo::ItemProtonResumo {
+                    item_id: format!("itm_{n}"),
+                    share_id: "shr_1".to_owned(),
+                    cofre: "Personal".to_owned(),
+                    titulo: format!("Natura v{n}"),
+                    tipo: "login".to_owned(),
+                    urls: vec!["https://login.natura.net".to_owned()],
+                    campos: vec!["username".to_owned(), "password".to_owned()],
+                },
+            ])
+        })
+    }
+
+    fn resolver_referencia_proton<'a>(
+        &'a self,
+        _credencial: &'a str,
+        _cofres_visiveis: &'a [String],
+        _referencia: &'a nucleo_arquivos_eventos::c5::cofre_externo::ReferenciaProtonPass,
+    ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<
+        'a,
+        zeroize::Zeroizing<String>,
+    > {
+        Box::pin(async { Ok(zeroize::Zeroizing::new("segredo-teste".to_owned())) })
+    }
+
+    fn criar_item_proton<'a>(
+        &'a self,
+        _credencial: &'a str,
+        _cofres_visiveis: &'a [String],
+        _titulo: &'a str,
+        _campo: &'a str,
+        _valor: &'a str,
+        _nota: &'a str,
+    ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<
+        'a,
+        nucleo_arquivos_eventos::c5::cofre_externo::ReferenciaProtonPass,
+    > {
+        Box::pin(async {
+            nucleo_arquivos_eventos::c5::cofre_externo::ReferenciaProtonPass::parsear(
+                "pass://Personal/fake/password",
+            )
+        })
+    }
+}
+
+#[tokio::test]
+async fn c5_cache_metadados_proton_pass_reusa_e_respeita_atualizar_e_invalidar() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let a = amb().await;
+    let contador = Arc::new(AtomicUsize::new(0));
+    let repo = a.repo.clone().com_resolvedor_externo(Arc::new(
+        FakeProtonComContador {
+            chamadas_listar: contador.clone(),
+        },
+    ));
+    let pat = "pst_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb::segredo-ok";
+    let cofre = repo
+        .criar_cofre(
+            &ContextoAutorizacaoC5::admin_valido(true),
+            "adm",
+            false,
+            &a.cofre,
+            &PedidoCriarCofre {
+                nome: "Proton Time Cache".to_owned(),
+                provedor: ProvedorCofre::ProtonPass,
+                escopo: EscopoCofreC5::Time,
+                prioridade: 10,
+                credencial: Some(pat.to_owned()),
+                cofres_visiveis: vec!["Personal".to_owned()],
+                lista_acesso: Vec::new(),
+            },
+            Some(true),
+            AGORA,
+        )
+        .await
+        .unwrap();
+
+    // 1ª chamada: miss -> executa pass-cli (1x).
+    let (itens1, hit1) = repo
+        .listar_itens_cofre_proton_atualizando(&a.cofre, &cofre.id, false)
+        .await
+        .unwrap();
+    assert!(!hit1);
+    assert_eq!(itens1[0].titulo, "Natura v1");
+    assert_eq!(contador.load(Ordering::SeqCst), 1);
+
+    // 2ª chamada: hit em memória -> zero subprocesso novo.
+    let (itens2, hit2) = repo
+        .listar_itens_cofre_proton_atualizando(&a.cofre, &cofre.id, false)
+        .await
+        .unwrap();
+    assert!(hit2);
+    assert_eq!(itens2[0].titulo, "Natura v1");
+    assert_eq!(contador.load(Ordering::SeqCst), 1);
+
+    // 3ª chamada com forcar_atualizar = true: relê direto (2x) e renova cache.
+    let (itens3, hit3) = repo
+        .listar_itens_cofre_proton_atualizando(&a.cofre, &cofre.id, true)
+        .await
+        .unwrap();
+    assert!(!hit3);
+    assert_eq!(itens3[0].titulo, "Natura v2");
+    assert_eq!(contador.load(Ordering::SeqCst), 2);
+
+    // Invalidação explícita força miss na chamada seguinte (3x).
+    repo.invalidar_cache_proton(&cofre.id).await;
+    let (itens4, hit4) = repo
+        .listar_itens_cofre_proton_atualizando(&a.cofre, &cofre.id, false)
+        .await
+        .unwrap();
+    assert!(!hit4);
+    assert_eq!(itens4[0].titulo, "Natura v3");
+    assert_eq!(contador.load(Ordering::SeqCst), 3);
+}

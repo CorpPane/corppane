@@ -5870,6 +5870,7 @@ async fn entregar_nova_pelo_srv(
         conversa,
         funcionario_id,
         como_pessoa,
+        forcado,
         opcoes,
         ..
     } = pedido
@@ -6025,155 +6026,338 @@ async fn entregar_nova_pelo_srv(
             d["conta_id"] = json!(cid.trim());
         }
 
-        // Chave de idempotência derivada do conteúdo (como `nucleo_despachante.rs`):
-        // mesma tentativa repetida reutiliza a resposta, mas "Rotear de novo" com
-        // modelo/conta/máquina diferente não colide com `409 contrato.conflito_idempotencia`.
-        let alvo_chave = no_escolhido.as_deref().unwrap_or("d5");
-        let chave = format!(
-            "caixa-abrir-{}",
-            util::sha256_hex(
-                json!([item_id, conversa, alvo_chave, &d])
-                    .to_string()
-                    .as_bytes()
-            )
-        );
-        let headers = cabecalho_idempotencia(&chave);
+        // Tenta abrir no agente/modelo principal; quando o pedido não foi forçado nem fixou conta
+        // e o provedor principal está sem conta livre (cota esgotada / modelo indisponível),
+        // percorre automaticamente as reservas da equipe e provedores compatíveis para a conversa
+        // não ficar travada em `nascendo` nem desistir após 4 tentativas.
         let pessoa_casca = ator.pessoa.clone();
-        let resp_abertura = match no_escolhido.clone() {
-            Some(no) => api::abrir_sessao_da_rota(Arc::clone(srv), ator, headers, no, d).await,
-            None => {
-                crate::distribuicao_abertura::abrir_pela_rota(Arc::clone(srv), ator, headers, d)
-                    .await
-            }
+        let alvo_chave = no_escolhido.as_deref().unwrap_or("d5");
+        let sem_conta_fixa = opcoes
+            .conta_id
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty);
+        let pode_fallback_abertura = !*forcado && sem_conta_fixa;
+        let eh_falha_sem_conta_ou_opcao = |cod: &str, msg: &str| -> bool {
+            cod == "agentes.sem_conta_elegivel"
+                || cod == "agente.opcao_indisponivel"
+                || msg.contains("Nenhuma conta elegível disponível agora")
+                || msg.contains("Sem conta disponível para o agente")
         };
-        match resp_abertura {
-            Ok(resp) => {
-                // Abertura com anexo cujo envio falhou depois de a sessão abrir: a rota
-                // devolve o erro do envio e, no cabeçalho, a sessão que ficou aberta.
-                let sessao_aberta = resp
-                    .headers()
-                    .get(api::CABECALHO_SESSAO_ABERTA)
-                    .and_then(|h| h.to_str().ok())
-                    .filter(|s| util::id_valido(s))
-                    .map(str::to_owned);
-                let (st, v) = ler_corpo_resposta(resp).await;
-                match st {
-                            _ if st != 200 && st != 202 && sessao_aberta.is_some() => {
-                                R::SessaoAbertaSemPedido {
-                                    sessao: sessao_aberta.unwrap_or_default(),
-                                    agente: Some(agente_ef.to_owned()),
-                                    cwd: None,
-                                    erro: msg_erro_corpo(st, &v),
-                                    passageiro: st == 429
-                                        || st >= 500
-                                        || v["erro"]["pode_repetir"].as_bool() == Some(true),
+
+        let mut candidatos_abertura: Vec<(String, String, String, bool)> = vec![(
+            agente_ef.to_owned(),
+            modelo.trim().to_owned(),
+            esforco.trim().to_owned(),
+            false,
+        )];
+        let mut ja_montou_fallback = false;
+        let mut idx_cand = 0usize;
+        let mut ultimo_erro_res: Option<R> = None;
+
+        loop {
+            let (cand_ag, cand_mod, cand_esf, eh_fallback) =
+                candidatos_abertura[idx_cand].clone();
+            let mut d_tent = d.clone();
+            d_tent["agente"] = json!(cand_ag);
+            if let Some(obj) = d_tent.as_object_mut() {
+                if cand_mod.is_empty() {
+                    obj.remove("modelo");
+                } else {
+                    obj.insert("modelo".to_owned(), json!(cand_mod));
+                }
+                if cand_esf.is_empty() {
+                    obj.remove("esforco");
+                } else {
+                    obj.insert("esforco".to_owned(), json!(cand_esf));
+                }
+            }
+            let chave = format!(
+                "caixa-abrir-{}",
+                util::sha256_hex(
+                    json!([item_id, conversa, alvo_chave, &d_tent])
+                        .to_string()
+                        .as_bytes()
+                )
+            );
+            let headers = cabecalho_idempotencia(&chave);
+            let resp_abertura = match no_escolhido.clone() {
+                Some(no) => {
+                    api::abrir_sessao_da_rota(Arc::clone(srv), ator.clone(), headers, no, d_tent)
+                        .await
+                }
+                None => {
+                    crate::distribuicao_abertura::abrir_pela_rota(
+                        Arc::clone(srv),
+                        ator.clone(),
+                        headers,
+                        d_tent,
+                    )
+                    .await
+                }
+            };
+            let tentar_proximo = match resp_abertura {
+                Ok(resp) => {
+                    let sessao_aberta = resp
+                        .headers()
+                        .get(api::CABECALHO_SESSAO_ABERTA)
+                        .and_then(|h| h.to_str().ok())
+                        .filter(|s| util::id_valido(s))
+                        .map(str::to_owned);
+                    let (st, v) = ler_corpo_resposta(resp).await;
+                    match st {
+                        _ if st != 200 && st != 202 && sessao_aberta.is_some() => {
+                            return R::SessaoAbertaSemPedido {
+                                sessao: sessao_aberta.unwrap_or_default(),
+                                agente: Some(cand_ag),
+                                cwd: None,
+                                erro: msg_erro_corpo(st, &v),
+                                passageiro: st == 429
+                                    || st >= 500
+                                    || v["erro"]["pode_repetir"].as_bool() == Some(true),
+                            };
+                        }
+                        200 => {
+                            let res = &v["resultado"];
+                            let sess = res["sessao"].as_str().unwrap_or_default().to_owned();
+                            if util::id_valido(&sess) {
+                                let ag_res = res["agente"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                                    .or_else(|| Some(cand_ag.clone()));
+                                let pasta_res = res["pasta"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned);
+                                if let Some((erro_pp, passageiro)) = avaliar_primeiro_pedido(&v) {
+                                    return R::SessaoAbertaSemPedido {
+                                        sessao: sess,
+                                        agente: ag_res,
+                                        cwd: pasta_res,
+                                        erro: erro_pp,
+                                        passageiro,
+                                    };
                                 }
-                            }
-                            200 => {
-                                let res = &v["resultado"];
-                                let sess = res["sessao"].as_str().unwrap_or_default().to_owned();
-                                if util::id_valido(&sess) {
-                                    let ag_res = res["agente"]
-                                        .as_str()
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_owned)
-                                        .or_else(|| Some(agente_ef.to_owned()));
-                                    let pasta_res = res["pasta"]
-                                        .as_str()
-                                        .filter(|s| !s.is_empty())
-                                        .map(str::to_owned);
-                                    // B13: confere `primeiro_pedido` e `primeiro_pedido_erro` — se
-                                    // o motor abriu a sessão mas recusou o primeiro pedido, vincula
-                                    // a sessão sem marcar o item como entregue para reenviar.
-                                    if let Some((erro_pp, passageiro)) = avaliar_primeiro_pedido(&v)
-                                    {
-                                        R::SessaoAbertaSemPedido {
-                                            sessao: sess,
-                                            agente: ag_res,
-                                            cwd: pasta_res,
-                                            erro: erro_pp,
-                                            passageiro,
-                                        }
-                                    } else {
-                                        if let Some(func_id) = *funcionario_id {
-                                            let no_abertura = srv
-                                                .banco
-                                                .ler::<Value>(crate::banco::SESSOES, &sess)
-                                                .ok()
-                                                .flatten()
-                                                .and_then(|s| s["no"].as_str().map(str::to_owned))
-                                                .or_else(|| no_escolhido.clone())
-                                                .unwrap_or_default();
-                                            let mae_id: Option<i64> = sqlx::query_scalar(
-                                                "SELECT mae_id FROM conversas WHERE id = ?1",
-                                            )
-                                            .bind(*conversa)
-                                            .fetch_optional(n.pool_nucleo())
-                                            .await
-                                            .ok()
-                                            .flatten();
-                                            let ag_str = ag_res.as_deref().unwrap_or(agente_ef);
-                                            crate::reserva_modelos::gravar_reserva_da_abertura(
-                                                srv,
-                                                &pessoa_casca,
-                                                &no_abertura,
-                                                &sess,
-                                                func_id,
-                                                (ag_str, modelo.trim()),
-                                                mae_id,
-                                                agora,
-                                            )
-                                            .await;
-                                        }
-                                        R::Entregue {
-                                            sessao: sess,
-                                            agente: ag_res,
-                                            cwd: pasta_res,
-                                            aviso: None,
-                                        }
-                                    }
-                                } else {
-                                    R::Passageiro(
-                                        "O nó abriu a conversa sem devolver identificador de sessão."
-                                            .to_owned(),
+                                if eh_fallback && !cand_mod.is_empty() {
+                                    let _ = sqlx::query(
+                                        "UPDATE conversas SET modelo_atual = ?1, atualizado_em = ?2 \
+                                          WHERE id = ?3 AND email = ?4",
                                     )
+                                    .bind(&cand_mod)
+                                    .bind(agora)
+                                    .bind(*conversa)
+                                    .bind(email)
+                                    .execute(n.pool_nucleo())
+                                    .await;
                                 }
+                                if let Some(func_id) = *funcionario_id {
+                                    let no_abertura = srv
+                                        .banco
+                                        .ler::<Value>(crate::banco::SESSOES, &sess)
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|s| s["no"].as_str().map(str::to_owned))
+                                        .or_else(|| no_escolhido.clone())
+                                        .unwrap_or_default();
+                                    let mae_id: Option<i64> = sqlx::query_scalar(
+                                        "SELECT mae_id FROM conversas WHERE id = ?1",
+                                    )
+                                    .bind(*conversa)
+                                    .fetch_optional(n.pool_nucleo())
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                    let ag_str = ag_res.as_deref().unwrap_or(&cand_ag);
+                                    crate::reserva_modelos::gravar_reserva_da_abertura(
+                                        srv,
+                                        &pessoa_casca,
+                                        &no_abertura,
+                                        &sess,
+                                        func_id,
+                                        (ag_str, &cand_mod),
+                                        mae_id,
+                                        agora,
+                                    )
+                                    .await;
+                                }
+                                let aviso = if eh_fallback {
+                                    let alvo_desc = if cand_mod.is_empty() {
+                                        cand_ag.clone()
+                                    } else {
+                                        format!("{cand_ag}/{cand_mod}")
+                                    };
+                                    Some(format!(
+                                        "Abriu em {alvo_desc} porque {agente_ef} está sem conta livre agora."
+                                    ))
+                                } else {
+                                    None
+                                };
+                                return R::Entregue {
+                                    sessao: sess,
+                                    agente: ag_res,
+                                    cwd: pasta_res,
+                                    aviso,
+                                };
                             }
-                            202 => R::Passageiro(
+                            return R::Passageiro(
+                                "O nó abriu a conversa sem devolver identificador de sessão."
+                                    .to_owned(),
+                            );
+                        }
+                        202 => {
+                            return R::Passageiro(
                                 "A máquina recebeu o pedido e ainda está abrindo a conversa; tentando novamente."
                                     .to_owned(),
-                            ),
-                            409 if v["erro"]["pode_repetir"].as_bool() == Some(true)
-                                || v["erro"]["codigo"].as_str()
-                                    == Some("sessao.abertura_em_andamento") =>
-                            {
-                                R::Passageiro(msg_erro_corpo(st, &v))
-                            }
-                            429 | 500..=599 => R::Passageiro(msg_erro_corpo(st, &v)),
-                            _ => R::Permanente(normalizar_erro_abertura_caixa(
-                                agente_ef,
+                            );
+                        }
+                        _ => {
+                            let cod = v["erro"]["codigo"].as_str().unwrap_or_default();
+                            let msg = normalizar_erro_abertura_caixa(
+                                &cand_ag,
                                 &v,
                                 msg_erro_corpo(st, &v),
-                            )),
+                            );
+                            let res_err = if st == 429
+                                || st >= 500
+                                || (st == 409
+                                    && (v["erro"]["pode_repetir"].as_bool() == Some(true)
+                                        || cod == "sessao.abertura_em_andamento"))
+                            {
+                                R::Passageiro(msg.clone())
+                            } else {
+                                R::Permanente(msg.clone())
+                            };
+                            if ultimo_erro_res.is_none() {
+                                ultimo_erro_res = Some(res_err);
+                            }
+                            pode_fallback_abertura && eh_falha_sem_conta_ou_opcao(cod, &msg)
                         }
-            }
-            Err(e) => {
-                let eh_perfil_ausente = e.codigo == "contrato.campo_invalido"
-                    && (e.detalhes.as_deref().and_then(|d| d["campo"].as_str()) == Some("/perfil")
-                        || e.mensagem.contains("/perfil"));
-                if eh_perfil_ausente {
-                    R::Permanente(format!(
-                        "Sem conta disponível para o agente '{agente_ef}'. Conecte uma conta nas Configurações."
-                    ))
-                } else if e.pode_repetir
-                    || e.status >= 500
-                    || e.status == 429
-                    || (e.status == 409 && e.codigo == "sessao.abertura_em_andamento")
-                {
-                    R::Passageiro(e.mensagem)
-                } else {
-                    R::Permanente(e.mensagem)
+                    }
                 }
+                Err(e) => {
+                    let eh_perfil_ausente = e.codigo == "contrato.campo_invalido"
+                        && (e.detalhes.as_deref().and_then(|d| d["campo"].as_str())
+                            == Some("/perfil")
+                            || e.mensagem.contains("/perfil"));
+                    let msg = if eh_perfil_ausente {
+                        format!(
+                            "Sem conta disponível para o agente '{cand_ag}'. Conecte uma conta nas Configurações."
+                        )
+                    } else {
+                        e.mensagem.clone()
+                    };
+                    let res_err = if eh_perfil_ausente {
+                        R::Permanente(msg.clone())
+                    } else if e.pode_repetir
+                        || e.status >= 500
+                        || e.status == 429
+                        || (e.status == 409 && e.codigo == "sessao.abertura_em_andamento")
+                    {
+                        R::Passageiro(msg.clone())
+                    } else {
+                        R::Permanente(msg.clone())
+                    };
+                    if ultimo_erro_res.is_none() {
+                        ultimo_erro_res = Some(res_err);
+                    }
+                    pode_fallback_abertura
+                        && (eh_perfil_ausente || eh_falha_sem_conta_ou_opcao(&e.codigo, &msg))
+                }
+            };
+
+            if !tentar_proximo {
+                return ultimo_erro_res.unwrap_or_else(|| {
+                    R::Passageiro("Falha ao abrir a conversa.".to_owned())
+                });
+            }
+
+            if !ja_montou_fallback {
+                ja_montou_fallback = true;
+                let eh_rotina = origem_item == "rotina";
+                let mut adicionar = |ag: String, md: String, ef: String| {
+                    let ag_l = ag.trim().to_owned();
+                    let md_l = md.trim().to_owned();
+                    let ef_l = ef.trim().to_owned();
+                    if ag_l.is_empty() {
+                        return;
+                    }
+                    if eh_rotina
+                        && !crate::agentes_catalogo::CatalogoAgentes::global()
+                            .rotinas_suportadas(&ag_l)
+                    {
+                        return;
+                    }
+                    if candidatos_abertura
+                        .iter()
+                        .any(|(a, m, _, _)| a == &ag_l && m == &md_l)
+                    {
+                        return;
+                    }
+                    candidatos_abertura.push((ag_l, md_l, ef_l, true));
+                };
+                if let Some(func_id) = *funcionario_id {
+                    let mae_id: Option<i64> =
+                        sqlx::query_scalar("SELECT mae_id FROM conversas WHERE id = ?1")
+                            .bind(*conversa)
+                            .fetch_optional(n.pool_nucleo())
+                            .await
+                            .ok()
+                            .flatten();
+                    for (ag, md, ef) in crate::reserva_modelos::opcoes_reserva_para_abertura(
+                        srv,
+                        &pessoa_casca,
+                        no_escolhido.as_deref(),
+                        func_id,
+                        (agente_ef, modelo.trim()),
+                        mae_id,
+                        agora,
+                    )
+                    .await
+                    {
+                        adicionar(ag, md, ef);
+                    }
+                }
+                // Fallbacks gerais seguros (mesma política de `agentes_limites` Passo 2c/2d:
+                // nunca cai automaticamente em `opencode` ou `deepseek` sem reserva explícita).
+                if agente_ef == "claude" && !modelo.trim().is_empty() {
+                    adicionar("claude".to_owned(), "sonnet".to_owned(), String::new());
+                    adicionar("claude".to_owned(), "opus".to_owned(), String::new());
+                }
+                if agente_ef == "antigravity" {
+                    adicionar(
+                        "antigravity".to_owned(),
+                        "gemini-4-neon".to_owned(),
+                        String::new(),
+                    );
+                    adicionar(
+                        "antigravity".to_owned(),
+                        "gemini-4-hydrogen".to_owned(),
+                        String::new(),
+                    );
+                    adicionar("claude".to_owned(), String::new(), String::new());
+                } else {
+                    adicionar(
+                        "antigravity".to_owned(),
+                        "gemini-4-neon".to_owned(),
+                        String::new(),
+                    );
+                    adicionar(
+                        "antigravity".to_owned(),
+                        "gemini-4-hydrogen".to_owned(),
+                        String::new(),
+                    );
+                    if agente_ef != "claude" {
+                        adicionar("claude".to_owned(), String::new(), String::new());
+                    }
+                }
+            }
+
+            idx_cand += 1;
+            if idx_cand >= candidatos_abertura.len() {
+                return ultimo_erro_res.unwrap_or_else(|| {
+                    R::Passageiro("Nenhuma conta elegível disponível agora.".to_owned())
+                });
             }
         }
     }

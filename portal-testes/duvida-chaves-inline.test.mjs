@@ -355,7 +355,7 @@ describe('Credencial inline dentro do cartão da Dúvida', () => {
       const chamadas = [];
       const chamarMock = async (caminho, opts = {}) => {
         chamadas.push({ caminho, metodo: opts.metodo || 'GET', corpo: opts.corpo });
-        if (caminho === '/api/v1/conexoes/cofres/cfr_proton/itens') {
+        if (caminho.startsWith('/api/v1/conexoes/cofres/cfr_proton/itens')) {
           return { dados: { ok: true, itens: itensProton, total: itensProton.length } };
         }
         if (caminho.endsWith('/guardar')) {
@@ -397,6 +397,23 @@ describe('Credencial inline dentro do cartão da Dúvida', () => {
 
       btBuscar.dispatch('click');
       await new Promise((r) => setTimeout(r, 20));
+      // 2º clique imediato reutiliza cache local (não dispara nova busca lenta).
+      btBuscar.dispatch('click');
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(
+        chamadas.filter((c) => c.caminho.startsWith('/api/v1/conexoes/cofres/cfr_proton/itens')).length,
+        1,
+        'cache cliente evitou chamada duplicada no Proton Pass',
+      );
+      // Botão Atualizar força ?atualizar=1.
+      const btAtualizar = art.querySelector('[data-acao="duvida-chave-proton-atualizar"]');
+      assert.ok(btAtualizar, 'botão Atualizar lista Proton Pass presente');
+      btAtualizar.dispatch('click');
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(
+        chamadas.some((c) => c.caminho === '/api/v1/conexoes/cofres/cfr_proton/itens?atualizar=1'),
+        'Atualizar pediu ?atualizar=1 ao servidor',
+      );
 
       const inpFiltro = art.querySelector('[data-campo="duvida-chave-proton-filtro"]');
       const btUsar = art.querySelector('[data-acao="duvida-chave-proton-usar"]');
@@ -416,6 +433,7 @@ describe('Credencial inline dentro do cartão da Dúvida', () => {
       const postGuardar = chamadas.find((c) => c.caminho.endsWith('/guardar'));
       assert.ok(postGuardar);
       assert.equal(desafios.length, 1, '1 única Passkey para salvar todos os campos + tipo + alvos');
+      assert.equal(desafios[0].tipo, 'admin_nivel3', 'cofre de time exige admin_nivel3 (evita 403 CM-27)');
       assert.equal(postGuardar.corpo.valor, 'pass://Personal/login.natura.net/password');
       assert.deepEqual(postGuardar.corpo.campos, {
         usuario: 'pass://Personal/login.natura.net/username',

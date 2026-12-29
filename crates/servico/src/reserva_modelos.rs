@@ -58,6 +58,101 @@ fn juntar(lista: &mut Vec<OpcaoDaConta>, novas: Option<&Vec<Value>>) {
     }
 }
 
+fn extrair_esforcos_de_opcoes_json(v: &Value) -> Vec<OpcaoDaConta> {
+    let mut out = Vec::new();
+    let mut push = |valor: &str, nome: Option<&str>| {
+        let val = valor.trim();
+        if val.is_empty() || out.iter().any(|x: &OpcaoDaConta| x.valor == val) {
+            return;
+        }
+        let nom = nome
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(val);
+        out.push(OpcaoDaConta {
+            valor: val.to_owned(),
+            nome: nom.to_owned(),
+        });
+    };
+    if let Some(arr) = v.get("opcoes").and_then(Value::as_array) {
+        for item in arr {
+            let eh_esf = item
+                .get("categoria")
+                .and_then(Value::as_str)
+                .is_some_and(|c| {
+                    c.eq_ignore_ascii_case("thought_level")
+                        || c.eq_ignore_ascii_case("effort")
+                        || c.eq_ignore_ascii_case("reasoning_effort")
+                })
+                || item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| {
+                        id.eq_ignore_ascii_case("thought_level")
+                            || id.eq_ignore_ascii_case("effort")
+                            || id.eq_ignore_ascii_case("reasoning_effort")
+                    });
+            if !eh_esf {
+                continue;
+            }
+            if let Some(valores) = item.get("valores").and_then(Value::as_array) {
+                for val in valores {
+                    if let Some(s) = val
+                        .as_str()
+                        .or_else(|| val.get("valor").and_then(Value::as_str))
+                        .or_else(|| val.get("value").and_then(Value::as_str))
+                        .or_else(|| val.get("id").and_then(Value::as_str))
+                    {
+                        push(s, val.get("nome").and_then(Value::as_str));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(arr) = v.get("config").and_then(Value::as_array) {
+        for item in arr {
+            let eh_esf = item
+                .get("category")
+                .and_then(Value::as_str)
+                .is_some_and(|c| {
+                    c.eq_ignore_ascii_case("thought_level")
+                        || c.eq_ignore_ascii_case("effort")
+                        || c.eq_ignore_ascii_case("reasoning_effort")
+                })
+                || item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| {
+                        id.eq_ignore_ascii_case("thought_level")
+                            || id.eq_ignore_ascii_case("effort")
+                            || id.eq_ignore_ascii_case("reasoning_effort")
+                    });
+            if !eh_esf {
+                continue;
+            }
+            if let Some(opts) = item.get("options").and_then(Value::as_array) {
+                for opt in opts {
+                    if let Some(s) = opt
+                        .as_str()
+                        .or_else(|| opt.get("value").and_then(Value::as_str))
+                        .or_else(|| opt.get("valor").and_then(Value::as_str))
+                        .or_else(|| opt.get("id").and_then(Value::as_str))
+                    {
+                        push(
+                            s,
+                            opt.get("name")
+                                .and_then(Value::as_str)
+                                .or_else(|| opt.get("nome").and_then(Value::as_str)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    juntar(&mut out, v["esforcos"].as_array());
+    out
+}
+
 /// O que a pessoa tem ao alcance no nó: os provedores das contas dela (fora as que estão
 /// saindo) e, por provedor, a união dos modelos e esforços medidos nesse nó. Provedor com
 /// conta e sem medição entra sem lista (o modelo não é conferido).
@@ -95,19 +190,69 @@ pub async fn conta_da_pessoa(
         let Some(v) = cru.and_then(|s| serde_json::from_str::<Value>(&s).ok()) else {
             continue;
         };
-        let mut modelos = Vec::new();
-        juntar(&mut modelos, v["modelos"].as_array());
-        if modelos.is_empty() {
+        let ids_modelos = crate::modelos_descoberta::extrair_modelos_de_opcoes_json(&v);
+        if ids_modelos.is_empty() {
             continue;
         }
         let ag = por_provedor.entry(provedor).or_default();
-        juntar(&mut ag.modelos, v["modelos"].as_array());
-        juntar(&mut ag.esforcos, v["esforcos"].as_array());
+        for id in ids_modelos {
+            if !ag.modelos.iter().any(|x| x.valor == id) {
+                ag.modelos.push(OpcaoDaConta {
+                    valor: id.clone(),
+                    nome: id,
+                });
+            }
+        }
+        for esf in extrair_esforcos_de_opcoes_json(&v) {
+            if !ag.esforcos.iter().any(|x| x.valor == esf.valor) {
+                ag.esforcos.push(esf);
+            }
+        }
     }
     Ok(ContaDaPessoa {
         opcoes: por_provedor,
         provedores,
     })
+}
+
+/// Calcula a lista ordenada de reservas `(agente, modelo, esforco)` antes mesmo de a sessão
+/// nascer, usada como fallback de abertura quando o agente/modelo primário está sem conta livre.
+#[allow(clippy::too_many_arguments)]
+pub async fn opcoes_reserva_para_abertura(
+    srv: &Srv,
+    pessoa: &str,
+    no_opt: Option<&str>,
+    func_id: i64,
+    atual: (&str, &str),
+    mae_id: Option<i64>,
+    agora_ms: i64,
+) -> Vec<(String, String, String)> {
+    let Some(n) = srv.nucleo() else {
+        return Vec::new();
+    };
+    let Ok(conta) = conta_da_pessoa(n.pool_nucleo(), pessoa, no_opt).await else {
+        return Vec::new();
+    };
+    let Ok(lista) = n
+        .equipe
+        .reserva_para_abertura(func_id, atual, mae_id, &conta, agora_ms)
+        .await
+    else {
+        return Vec::new();
+    };
+    lista
+        .into_iter()
+        .filter_map(|item| {
+            let v = serde_json::to_value(item).ok()?;
+            let ag = v["agente"].as_str()?.trim().to_owned();
+            if ag.is_empty() {
+                return None;
+            }
+            let md = v["modelo"].as_str().unwrap_or("").trim().to_owned();
+            let ef = v["esforco"].as_str().unwrap_or("").trim().to_owned();
+            Some((ag, md, ef))
+        })
+        .collect()
 }
 
 /// Grava na sessão `s`, recém-aberta no nó `no` pelo despachante da equipe, a reserva com

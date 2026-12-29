@@ -483,7 +483,8 @@ export class VistaPorTi {
     const assin = JSON.stringify([id, d.pergunta, d.texto, d.titulo, d.opcoes, d.estado, d.respondida, !!eco, escreve]);
     const ant = this.duvEls.get(k);
     const focado = typeof document !== 'undefined' && document.activeElement && ant?.el?.contains?.(document.activeElement);
-    if (ant && (focado || ant.assin === assin)) {
+    const emDesf = Boolean(ant?.el?.querySelector?.('[data-desfazer-ativo="1"]'));
+    if (ant && (focado || emDesf || ant.assin === assin)) {
       if (!focado && rascunhosDuvida.has(k)) ant.campo.value = rascunhosDuvida.get(k);
       return ant.el;
     }

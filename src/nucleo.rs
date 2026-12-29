@@ -1949,14 +1949,19 @@ impl Motor {
         if completo {
             let pol = self.politica();
             v["politica"] = pol.para_no_estado();
+            let mut agentes_no: Vec<(String, bool)> = Vec::new();
+            for e in &self.tabela.agentes {
+                let inst = processo::achar_executavel(&e.executavel).is_some();
+                if let Some((_, ja_inst)) = agentes_no.iter_mut().find(|(id, _)| id == &e.id) {
+                    *ja_inst |= inst;
+                } else {
+                    agentes_no.push((e.id.clone(), inst));
+                }
+            }
             v["agentes"] = Value::Array(
-                self.tabela
-                    .agentes
-                    .iter()
-                    .map(|e| {
-                        let inst = processo::achar_executavel(&e.executavel).is_some();
-                        json!({"agente": e.id, "instalado": inst})
-                    })
+                agentes_no
+                    .into_iter()
+                    .map(|(id, inst)| json!({"agente": id, "instalado": inst}))
                     .collect(),
             );
             let manut = self

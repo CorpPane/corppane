@@ -183,7 +183,9 @@ function sugerirTermosFiltroProton(nome = '', servico = '', alvos = []) {
 }
 
 const CACHE_TTL_MS = 20_000;
+const CACHE_PROTON_TTL_MS = 300_000;
 const estadoLocalChave = new Map();
+const cacheItensProton = new Map();
 let cachePedidos = { em: 0, lista: [], promessa: null };
 let cacheCofres = { em: 0, lista: [], preferidoId: '', promessa: null };
 let escutasLigadas = false;
@@ -193,6 +195,7 @@ function garantirEscutas() {
   escutasLigadas = true;
   const limparCaches = () => {
     estadoLocalChave.clear();
+    cacheItensProton.clear();
     cachePedidos = { em: 0, lista: [], promessa: null };
     cacheCofres = { em: 0, lista: [], preferidoId: '', promessa: null };
   };
@@ -205,6 +208,7 @@ const souPessoa = () => !estado.eu || !estado.eu.tipo_ator || estado.eu.tipo_ato
 /** Limpa caches em memória (usado após guardar/dispensar e em testes). */
 export function limparCacheDuvidaChaves() {
   estadoLocalChave.clear();
+  cacheItensProton.clear();
   cachePedidos = { em: 0, lista: [], promessa: null };
   cacheCofres = { em: 0, lista: [], preferidoId: '', promessa: null };
 }
@@ -422,7 +426,9 @@ export async function guardarPedidoChaveNaDuvida(pedido, {
     ? { pedido_id: txt(pedido.id), cofre_id: txt(cofre.id), tipo: spec.tipo, uso: spec.uso, alvos: alvosLimpos }
     : { pedido_id: txt(pedido.id), cofre_id: txt(cofre.id) };
   const obterDesafio = obterDesafioImpl || (await import('./n4t-desafio.js')).obterDesafio;
-  const tipoDesafio = pedido.app_slug ? 'admin_nivel3' : 'titular_reauth';
+  const tipoDesafio = (pedido.app_slug || (cofre && cofre.escopo !== 'pessoal'))
+    ? 'admin_nivel3'
+    : 'titular_reauth';
   const desafio = await obterDesafio(tipoDesafio, {
     acao_codigo: 'conexoes.chaves.pedidos.guardar',
     alvo,
@@ -726,19 +732,29 @@ function construirCartaoInline({
   montarCamposDinamicos();
 
   const caixaProtonLista = h('div.apoio', { hidden: true, 'data-lista-proton': '1' });
-  const btBuscarProton = botao('Buscar no Proton Pass', {
-    classe: 'fantasma pequeno',
-    'data-acao': 'duvida-chave-proton-buscar',
-  }, async () => {
+  const carregarListaProton = async (forcar = false) => {
     const c = cofreAtual();
     if (!c || c.provedor !== 'proton_pass') return;
     caixaProtonLista.hidden = false;
-    limpar(caixaProtonLista, 'Carregando metadados do Proton Pass…');
+    const chaveCache = txt(c.id);
+    const agoraMs = Date.now();
+    const emCacheCliente = !forcar && cacheItensProton.get(chaveCache);
+    if (!emCacheCliente || agoraMs - emCacheCliente.em >= CACHE_PROTON_TTL_MS) {
+      limpar(caixaProtonLista, 'Carregando metadados do Proton Pass…');
+    }
     try {
-      const { dados } = await (ctx.chamarImpl || chamar)(`/api/v1/conexoes/cofres/${enc(c.id)}/itens`);
-      const todos = Array.isArray(dados && dados.itens) ? dados.itens : [];
+      let todos;
+      if (emCacheCliente && agoraMs - emCacheCliente.em < CACHE_PROTON_TTL_MS) {
+        todos = emCacheCliente.itens;
+      } else {
+        const qs = forcar ? '?atualizar=1' : '';
+        const { dados } = await (ctx.chamarImpl || chamar)(`/api/v1/conexoes/cofres/${enc(c.id)}/itens${qs}`);
+        todos = Array.isArray(dados && dados.itens) ? dados.itens : [];
+        cacheItensProton.set(chaveCache, { em: Date.now(), itens: todos });
+      }
       if (!todos.length) {
-        limpar(caixaProtonLista, 'Nenhum item encontrado nos cofres visíveis deste token.');
+        const btRec = botao('Atualizar', { classe: 'fantasma pequeno', 'data-acao': 'duvida-chave-proton-atualizar' }, () => carregarListaProton(true));
+        limpar(caixaProtonLista, h('div.acoes', h('span', 'Nenhum item encontrado nos cofres visíveis deste token.'), btRec));
         return;
       }
       const termosSug = sugerirTermosFiltroProton(nomeInicial, pedido && pedido.servico, alvosPadrao);
@@ -851,18 +867,27 @@ function construirCartaoInline({
         }
       });
 
+      const btRecarregar = botao('Atualizar', {
+        classe: 'fantasma pequeno',
+        'data-acao': 'duvida-chave-proton-atualizar',
+      }, () => carregarListaProton(true));
+
       redesenharOpcoes(filtroInicial);
       limpar(
         caixaProtonLista,
         h('div.n3a-duv-chave-grade',
           inpFiltro,
-          resumoCont,
+          h('div.acoes', resumoCont, btRecarregar),
           h('div.acoes', selItem, selCampo, btUsar)),
       );
     } catch (e) {
       limpar(caixaProtonLista, mensagemAmigavel(e));
     }
-  });
+  };
+  const btBuscarProton = botao('Buscar no Proton Pass', {
+    classe: 'fantasma pequeno',
+    'data-acao': 'duvida-chave-proton-buscar',
+  }, () => carregarListaProton(false));
 
   const blocoProton = h('div.n3a-duv-proton-busca', { hidden: !ehProtonAtual() },
     h('div.acoes', btBuscarProton),

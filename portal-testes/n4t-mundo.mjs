@@ -1594,7 +1594,7 @@ export class MundoN4 {
       const alvo = temModelo
         ? { pedido_id: p.id, cofre_id: cofre.id, tipo: b.tipo || 'api', uso: b.uso || 'intermediado', alvos: alvosNorm }
         : { pedido_id: p.id, cofre_id: cofre.id };
-      const e = this.exigirDesafio(b, { acao: 'conexoes.chaves.pedidos.guardar', alvo, tipo: p.app_slug ? 'nivel3' : 'titular' }); if (e) return e;
+      const e = this.exigirDesafio(b, { acao: 'conexoes.chaves.pedidos.guardar', alvo, tipo: (p.app_slug || cofre.escopo !== 'pessoal') ? 'nivel3' : 'titular' }); if (e) return e;
       const camposMapa = b.campos && typeof b.campos === 'object' ? b.campos : {};
       const valEf = String(b.valor || camposMapa.senha || Object.values(camposMapa)[0] || '');
       if (!valEf) return erro(422, 'chave.vazia', 'Valor vazio.');

@@ -1108,6 +1108,7 @@ async fn remover_cofre(
                 .remover_cofre(&q.ctx, &q.ator.pessoa, reauth, &cofre.id, agora_s())
                 .await
                 .map_err(erro_c5)?;
+            q.nucleo.c5.invalidar_cache_proton(&cofre.id).await;
             if let Ok(valor_json) = serde_json::to_string(&cofre.id) {
                 let _ = sqlx::query(
                     "DELETE FROM servico_meta WHERE chave LIKE 'cofre_preferido_pessoa:%' AND valor_json = ?1",
@@ -1333,11 +1334,13 @@ async fn testar_cofre(
 
 /// `GET /conexoes/cofres/{id}/itens`: lista apenas METADADOS (títulos, URLs e nomes de campos,
 /// zero segredos) dos itens visíveis em um cofre Proton Pass para escolha de referências `pass://`.
+/// Aceita `?atualizar=1` para ignorar o cache em memória (TTL 5 min) e reler direto do `pass-cli`.
 async fn listar_itens_cofre(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
     Extension(cred): Extension<Credencial>,
     AxPath(id): AxPath<String>,
+    uri: axum::http::Uri,
     cab: HeaderMap,
 ) -> Result<Response, ErroApi> {
     ident.ator()?;
@@ -1350,10 +1353,18 @@ async fn listar_itens_cofre(
             "provedor": cofre.provedor.as_str(),
         })));
     }
-    let itens = q
+    let forcar_atualizar = uri.query().is_some_and(|qs| {
+        qs.split('&').any(|par| {
+            matches!(
+                par.split_once('='),
+                Some(("atualizar", "1" | "true" | "sim"))
+            )
+        })
+    });
+    let (itens, em_cache) = q
         .nucleo
         .c5
-        .listar_itens_cofre_proton(&q.nucleo.cofre, &cofre.id)
+        .listar_itens_cofre_proton_atualizando(&q.nucleo.cofre, &cofre.id, forcar_atualizar)
         .await
         .map_err(erro_c5)?;
     Ok(sem_cache(resposta(
@@ -1364,6 +1375,7 @@ async fn listar_itens_cofre(
             "provedor": cofre.provedor.as_str(),
             "itens": itens,
             "total": itens.len(),
+            "em_cache": em_cache,
         }),
     )))
 }
@@ -1446,6 +1458,7 @@ async fn atualizar_acessos_cofre(
                 )
                 .await
                 .map_err(erro_c5)?;
+            q.nucleo.c5.invalidar_cache_proton(&cofre.id).await;
             Ok(resposta(
                 StatusCode::OK,
                 json!({ "ok": true, "cofre": atualizado }),
@@ -1544,6 +1557,7 @@ async fn trocar_credencial_cofre(
                 )
                 .await
                 .map_err(erro_c5)?;
+            q.nucleo.c5.invalidar_cache_proton(&cofre.id).await;
             Ok(resposta(
                 StatusCode::OK,
                 json!({ "ok": true, "cofre": atualizado }),
@@ -1682,6 +1696,7 @@ async fn editar_cofre(
                 )
                 .await
                 .map_err(erro_c5)?;
+            q.nucleo.c5.invalidar_cache_proton(&cofre.id).await;
             Ok(resposta(
                 StatusCode::OK,
                 json!({ "ok": true, "cofre": atualizado }),
@@ -2670,8 +2685,15 @@ async fn guardar_pedido(
         .into_iter()
         .find(|p| iguais_ct(&p.id, &id))
         .ok_or_else(pedido_nao_encontrado)?;
-    let prova = exigir_admin_para(&q.ator, pedido.app_slug.is_none())?;
+    // Pedido de app exige administrador+Nível 3 antes mesmo de inspecionar o cofre (sem oráculo).
+    if pedido.app_slug.is_some() {
+        let _ = exigir_admin_para(&q.ator, false)?;
+    }
     let cofre = cofre_visivel(&q, cofre_id.trim()).await?;
+    // Cofre pessoal (sem app) exige reautenticação do titular; cofre de time/restrito ou app
+    // exige administrador com confirmação Nível 3 (mesma regra de `guardar_pedido_chave_completo_cas`, CM-27).
+    let eh_pessoal = pedido.app_slug.is_none() && cofre.escopo == EscopoCofreC5::Pessoal;
+    let prova = exigir_admin_para(&q.ator, eh_pessoal)?;
     // Corpo com segredo: resumo por HMAC (M14).
     let resumo = resumo_corpo_idempotencia(&srv, &corpo)?;
     let rota = format!("/api/v1/conexoes/chaves/pedidos/{}/guardar", pedido.id);

@@ -154,9 +154,10 @@ async function marcarTodosEntregaveisConferidos(v, itens) {
   }
 }
 
-function marcarDuvidaEncerradaLocal(v, d, estadoAlvo = 'respondida') {
+function marcarDuvidaEncerradaLocal(v, d, estadoAlvo = 'respondida', respTexto = 'respondida') {
   const id = d && d.id !== undefined && d.id !== null ? String(d.id) : '';
   if (!id) return;
+  respostaDuvida.set(id, { resp: String(respTexto || 'respondida'), ok: true, em: Date.now() });
   const duvN3a = v && v.n3a && v.n3a.dados && Array.isArray(v.n3a.dados.duvidas) ? v.n3a.dados.duvidas : [];
   const duvN3aEst = estado.n3aPorTi && Array.isArray(estado.n3aPorTi.duvidas) ? estado.n3aPorTi.duvidas : [];
   for (const x of [d, ...(Array.isArray(estado.orqDuvidas) ? estado.orqDuvidas : []), ...duvN3a, ...duvN3aEst]) {
@@ -938,6 +939,7 @@ export function ligar(v) {
     const cont = h('span.sub-cont', '0');
     const bt = h('button.sub-aba', { type: 'button', role: 'tab', 'aria-selected': 'false', 'data-subvista': 'entregaveis' }, 'Entregáveis', ' ', cont);
     bt.addEventListener('click', () => {
+      if (typeof v.confirmarDesfazeres === 'function') v.confirmarDesfazeres();
       v.subvista = 'entregaveis';
       estado.subvista.porti = 'entregaveis';
       for (const [k, obj] of v.abas) obj.bt.setAttribute('aria-selected', k === 'entregaveis' ? 'true' : 'false');
@@ -951,6 +953,7 @@ export function ligar(v) {
     const cont = h('span.sub-cont', '0');
     const bt = h('button.sub-aba', { type: 'button', role: 'tab', 'aria-selected': 'false', 'data-subvista': 'envios' }, 'Envios', ' ', cont);
     bt.addEventListener('click', () => {
+      if (typeof v.confirmarDesfazeres === 'function') v.confirmarDesfazeres();
       v.subvista = 'envios';
       estado.subvista.porti = 'envios';
       for (const [k, obj] of v.abas) obj.bt.setAttribute('aria-selected', k === 'envios' ? 'true' : 'false');
@@ -962,6 +965,7 @@ export function ligar(v) {
   }
   const definirOrig = v.definirSubvista.bind(v);
   v.definirSubvista = (id) => {
+    if (id !== v.subvista && typeof v.confirmarDesfazeres === 'function') v.confirmarDesfazeres();
     if (id === 'envios' || id === 'entregaveis') {
       v.subvista = id;
       estado.subvista.porti = id;
@@ -1019,9 +1023,35 @@ export function ligar(v) {
   }
   const cancelarDesfazeres = () => {
     if (!st.desfazeres) return;
-    for (const fn of st.desfazeres) fn(false);
+    for (const item of [...st.desfazeres]) {
+      if (typeof item === 'function') item(false);
+      else if (item && typeof item.cancelar === 'function') item.cancelar(false);
+    }
     st.desfazeres.clear();
   };
+  const confirmarDesfazeres = () => {
+    if (!st.desfazeres || !st.desfazeres.size) return;
+    for (const item of [...st.desfazeres]) {
+      if (item && typeof item.confirmar === 'function') item.confirmar();
+    }
+    st.desfazeres.clear();
+  };
+  v.confirmarDesfazeres = confirmarDesfazeres;
+  if (typeof v.podar === 'function') {
+    const podarOrig = v.podar.bind(v);
+    v.podar = () => {
+      confirmarDesfazeres();
+      return podarOrig();
+    };
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', () => confirmarDesfazeres());
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') confirmarDesfazeres();
+    });
+  }
   ouvir('estado-limpo', () => {
     cancelarDesfazeres();
     okConcluidos.clear();
@@ -1105,18 +1135,20 @@ export function ligar(v) {
           if (ativo) return;
           for (const b of opsWrap.querySelectorAll('button')) b.disabled = true;
           travarLivre(true);
+          if (art && art.setAttribute) art.setAttribute('data-desfazer-ativo', '1');
           st.desfazeres ||= new Set();
           ativo = criarContagemDesfazer({
             rotulo: planoSubida ? `${opTexto} (executar agora)` : opTexto,
             duracaoMs: v.n3aDesfazerMs ?? DESFAZER_MS,
             cont: slotDesf,
             aoConfirmar: async () => {
-              if (ativo) st.desfazeres.delete(ativo.cancelar);
+              if (ativo) st.desfazeres.delete(ativo);
               ativo = null;
+              if (art && art.removeAttribute) art.removeAttribute('data-desfazer-ativo');
               try {
                 if (acaoFiscal) {
                   const res = await executarAcaoFiscalDuvida(d, acaoFiscal);
-                  marcarDuvidaEncerradaLocal(v, d, 'entregue');
+                  marcarDuvidaEncerradaLocal(v, d, 'entregue', opTexto);
                   avisar((res && res.resumo) || 'Ação executada.');
                 } else if (planoSubida) {
                   const res = await executarPlanoOpcaoDuvida(d, planoSubida, opTexto, { preferirV1: false });
@@ -1127,12 +1159,12 @@ export function ligar(v) {
                     v.render();
                     return;
                   }
-                  marcarDuvidaEncerradaLocal(v, d, 'respondida');
+                  marcarDuvidaEncerradaLocal(v, d, 'respondida', opTexto);
                   avisar(`${res.sucessos.length} ação(ões) executada(s) e dúvida respondida.`);
                 } else {
                   const corpo = d.modo === 'fiscal-acao' ? { resposta: opTexto, jeito: 'pedido' } : { resposta: opTexto };
                   await chamar(`/api/orq/duvidas/${enc(d.id)}/responder`, { metodo: 'POST', corpo, chave: `orq-duv-${d.id}-${Date.now()}` });
-                  marcarDuvidaEncerradaLocal(v, d, 'respondida');
+                  marcarDuvidaEncerradaLocal(v, d, 'respondida', opTexto);
                   avisar('Dúvida respondida.');
                 }
                 emitir('orq-estado');
@@ -1141,7 +1173,7 @@ export function ligar(v) {
               } catch (e) {
                 const jaEncerrada = e && e.status === 409 && conflitoDuvidaJaEncerrada(e);
                 if (jaEncerrada) {
-                  marcarDuvidaEncerradaLocal(v, d, acaoFiscal ? 'entregue' : 'respondida');
+                  marcarDuvidaEncerradaLocal(v, d, acaoFiscal ? 'entregue' : 'respondida', opTexto);
                   avisar('Dúvida já respondida.');
                   emitir('orq-estado');
                   emitir('contador');
@@ -1154,14 +1186,15 @@ export function ligar(v) {
               }
             },
             aoDesfazer: () => {
-              if (ativo) st.desfazeres.delete(ativo.cancelar);
+              if (ativo) st.desfazeres.delete(ativo);
               ativo = null;
+              if (art && art.removeAttribute) art.removeAttribute('data-desfazer-ativo');
               for (const b of opsWrap.querySelectorAll('button')) b.disabled = false;
               travarLivre(false);
               avisar('Envio cancelado.');
             },
           });
-          st.desfazeres.add(ativo.cancelar);
+          st.desfazeres.add(ativo);
         });
         if (planoSubida) bNovo.append(' ', h('span.n3a-op-exec-tag', '· executa agora'));
         bOrig.replaceWith(bNovo);
@@ -2520,7 +2553,10 @@ function cartaoDuvida(v, d) {
     try {
       const r = await int.executar(`/api/v1/por-ti/duvidas/${enc(d.id)}/responder`, { metodo: 'POST', corpo });
       if (r) {
-        marcarDuvidaEncerradaLocal(v, d, 'respondida');
+        const respTxt = corpoExtra && typeof corpoExtra.texto === 'string' && corpoExtra.texto.trim()
+          ? corpoExtra.texto.trim()
+          : (Array.isArray(corpoExtra && corpoExtra.opcoes) && corpoExtra.opcoes.length ? corpoExtra.opcoes.join(', ') : 'respondida');
+        marcarDuvidaEncerradaLocal(v, d, 'respondida', respTxt);
         avisar('Dúvida respondida.');
         emitir('orq-estado');
         emitir('contador');
@@ -2567,20 +2603,20 @@ function cartaoDuvida(v, d) {
       duracaoMs: v.n3aDesfazerMs ?? DESFAZER_MS,
       cont: slotDesfazer,
       aoConfirmar: async () => {
-        if (desfazerAtivo) v.n3a.desfazeres.delete(desfazerAtivo.cancelar);
+        if (desfazerAtivo) v.n3a.desfazeres.delete(desfazerAtivo);
         desfazerAtivo = null;
         if (el && el.removeAttribute) el.removeAttribute('data-desfazer-ativo');
         if (acaoFiscal) {
           try {
             const res = await executarAcaoFiscalDuvida(d, acaoFiscal);
-            marcarDuvidaEncerradaLocal(v, d, 'entregue');
+            marcarDuvidaEncerradaLocal(v, d, 'entregue', rotulo);
             avisar((res && res.resumo) || 'Ação executada.');
             emitir('orq-estado');
             emitir('contador');
             v.render();
           } catch (e) {
             if (e && e.status === 409 && conflitoDuvidaJaEncerrada(e)) {
-              marcarDuvidaEncerradaLocal(v, d, 'entregue');
+              marcarDuvidaEncerradaLocal(v, d, 'entregue', rotulo);
               avisar('Dúvida já respondida.');
               emitir('orq-estado');
               emitir('contador');
@@ -2599,7 +2635,7 @@ function cartaoDuvida(v, d) {
         if (planoSubida) {
           const res = await executarPlanoOpcaoDuvida(d, planoSubida, rotulo, { preferirV1: true });
           if (res.ok && res.duvidaRespondida) {
-            marcarDuvidaEncerradaLocal(v, d, 'respondida');
+            marcarDuvidaEncerradaLocal(v, d, 'respondida', rotulo);
             avisar(`${res.sucessos.length} ação(ões) executada(s) e dúvida respondida.`);
             v.render();
           } else {
@@ -2614,14 +2650,14 @@ function cartaoDuvida(v, d) {
         });
       },
       aoDesfazer: () => {
-        if (desfazerAtivo) v.n3a.desfazeres.delete(desfazerAtivo.cancelar);
+        if (desfazerAtivo) v.n3a.desfazeres.delete(desfazerAtivo);
         desfazerAtivo = null;
         if (el && el.removeAttribute) el.removeAttribute('data-desfazer-ativo');
         travarOpcoes(false);
         avisar('Envio cancelado.');
       },
     });
-    v.n3a.desfazeres.add(desfazerAtivo.cancelar);
+    v.n3a.desfazeres.add(desfazerAtivo);
   };
   opsEl = souPessoa() && ops.length ? h('div.perm-opcoes', ops.map((o, idx) => {
     const id = typeof o === 'string' ? o : o.id;

@@ -633,7 +633,7 @@ describe('Criação do desafio no formato CorpoCriarDesafio (c3_pessoas.rs:1980)
     }
   });
 
-  test('guardar pedido de chave (c5_cofres.rs): cofre_id opaco, alvo {pedido_id, cofre_id} e tipo pelo app', () => {
+  test('guardar pedido de chave (c5_cofres.rs): cofre_id opaco, alvo {pedido_id, cofre_id} e tipo pelo app ou escopo do cofre', () => {
     const m = new MundoN4({ credencialId: 'c', rpId: 'localhost' });
     m.perfil = 'admin';
     const b64 = (t) => Buffer.from(t).toString('base64url');
@@ -646,14 +646,18 @@ describe('Criação do desafio no formato CorpoCriarDesafio (c3_pessoas.rs:1980)
       return id;
     };
     const guardar = (corpo) => m.responderN4({ metodo: 'POST', caminho: '/api/v1/conexoes/chaves/pedidos/pk1/guardar', busca: '', corpo });
-    const cofreId = m.cofres[0].id;
+    const cofreTime = m.cofres.find((c) => c.escopo !== 'pessoal');
+    const cofrePessoal = m.cofres.find((c) => c.escopo === 'pessoal');
+    assert.ok(cofreTime && cofrePessoal, 'mundo tem cofre de time e pessoal');
     assert.equal(guardar({ valor: 'v', cofre: 'equipe', desafio_id: 'x' }).status, 400, '`cofre` é campo desconhecido');
     assert.equal(guardar({ valor: 'v', cofre_id: 'equipe', desafio_id: 'x' }).status, 404, 'segmento não é id de cofre');
-    assert.equal(guardar({ valor: 'v', cofre_id: cofreId, desafio_id: des('nivel3', { pedido_id: 'pk1', cofre_id: cofreId }) }).json.erro.codigo,
-      'auth.desafio_acao_divergente', 'pedido sem app pede o titular, não Nível 3');
-    assert.equal(guardar({ valor: 'v', cofre_id: cofreId, desafio_id: des('titular', { pedido_id: 'pk1', cofre_id: 'equipe' }) }).json.erro.codigo,
+    assert.equal(guardar({ valor: 'v', cofre_id: cofreTime.id, desafio_id: des('titular', { pedido_id: 'pk1', cofre_id: cofreTime.id }) }).json.erro.codigo,
+      'auth.desafio_acao_divergente', 'cofre de time exige Nível 3, não titular (CM-27)');
+    assert.equal(guardar({ valor: 'v', cofre_id: cofrePessoal.id, desafio_id: des('nivel3', { pedido_id: 'pk1', cofre_id: cofrePessoal.id }) }).json.erro.codigo,
+      'auth.desafio_acao_divergente', 'cofre pessoal sem app pede o titular, não Nível 3');
+    assert.equal(guardar({ valor: 'v', cofre_id: cofrePessoal.id, desafio_id: des('titular', { pedido_id: 'pk1', cofre_id: 'equipe' }) }).json.erro.codigo,
       'auth.desafio_acao_divergente', 'alvo com o segmento diverge');
-    assert.equal(guardar({ valor: 'v', cofre_id: cofreId, desafio_id: des('titular', { pedido_id: 'pk1', cofre_id: cofreId }) }).status, 201);
+    assert.equal(guardar({ valor: 'v', cofre_id: cofreTime.id, desafio_id: des('nivel3', { pedido_id: 'pk1', cofre_id: cofreTime.id }) }).status, 201);
   });
 
   test('rede: ação e alvo de c11_rede.rs', async () => {
