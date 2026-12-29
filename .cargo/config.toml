@@ -1,0 +1,10 @@
+# Normaliza o caminho do registry de dependências em todos os binários do workspace
+# para que a soma SHA-256 do `motor` não dependa do `CARGO_HOME` da máquina que
+# compila (PC `/cargo`, CI `/cargo-home`, VPS `/root/.cargo`, Docker `/usr/local/cargo`).
+[build]
+rustflags = [
+  "--remap-path-prefix=/root/.cargo/registry/src=/cargo/registry/src",
+  "--remap-path-prefix=/cargo-home/registry/src=/cargo/registry/src",
+  "--remap-path-prefix=/usr/local/cargo/registry/src=/cargo/registry/src",
+  "--remap-path-prefix=/opt/cargo/registry/src=/cargo/registry/src",
+]

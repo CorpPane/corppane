@@ -5014,6 +5014,9 @@ impl Sessao {
     async fn rodar(mut self) {
         self.tentar_andar().await;
         loop {
+            if self.m.saindo() {
+                break;
+            }
             self.drenar_acks();
             let prazo = self.proximo_prazo();
             let ev = {
@@ -5046,6 +5049,9 @@ impl Sessao {
                     _ = async { match prazo { Some(p) => tokio::time::sleep_until(p).await, None => std::future::pending().await } } => Ev::Prazo,
                 }
             };
+            if self.m.saindo() {
+                break;
+            }
             match ev {
                 Ev::Msg(None) => break,
                 Ev::Msg(Some(msg)) => {

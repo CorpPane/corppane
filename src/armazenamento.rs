@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -253,11 +253,30 @@ pub struct Retencao {
     pub degrau: u8,
 }
 
+/// Resultado de `Armazenamento::encerrar`: lista de sessões lida antes de
+/// fechar o arquivo, eventuais erros e tempos por etapa para diagnóstico.
+#[derive(Debug, Default)]
+pub struct SaidaArmazenamento {
+    pub sessoes: Vec<Value>,
+    pub erro_lote: Option<ErroArm>,
+    pub erro_fechar: Option<ErroArm>,
+    pub lote_ms: u128,
+    pub sessoes_ms: u128,
+    pub fechar_db_ms: u128,
+}
+
 pub struct Armazenamento {
-    /// `None` só entre fechar e reabrir depois de uma falha de escrita: o
-    /// redb recusa tudo depois de um erro de E/S até ser reaberto.
+    /// `None` entre fechar e reabrir depois de uma falha de escrita (o redb
+    /// recusa tudo depois de um erro de E/S até ser reaberto) ou após `encerrar`.
     db: RwLock<Option<Database>>,
     arquivo: PathBuf,
+    /// `encerrar()` já fechou o banco na saída do motor (distinto de `cheio`).
+    fechado: AtomicBool,
+    /// Gravações duráveis usam `set_quick_repair(true)` (estado do alocador +
+    /// commit em 2 fases) para reabrir em milissegundos mesmo após SIGKILL.
+    reparo_rapido: AtomicBool,
+    /// Se o redb precisou rodar reparo completo na abertura deste arquivo.
+    reparou_na_abertura: bool,
     /// M-72: a última escrita falhou por falta de espaço.
     cheio: AtomicBool,
     /// Acordado quando o armazenamento passa a estar cheio.
@@ -368,7 +387,18 @@ impl Armazenamento {
             }
             _ => false,
         };
-        let mut db = match Database::create(&arquivo) {
+        let t0_abrir = std::time::Instant::now();
+        let reparou = Arc::new(AtomicBool::new(false));
+        let abrir_redb = |caminho: &std::path::Path, flag: &Arc<AtomicBool>| {
+            flag.store(false, Ordering::SeqCst);
+            let f = flag.clone();
+            Database::builder()
+                .set_repair_callback(move |_| {
+                    f.store(true, Ordering::SeqCst);
+                })
+                .create(caminho)
+        };
+        let mut db = match abrir_redb(&arquivo, &reparou) {
             Ok(db) => db,
             Err(motivo) if eh_corrompido(&motivo) => {
                 // Queda abrupta do host/VM (ex.: reboot do Windows com Docker Desktop) pode
@@ -378,18 +408,20 @@ impl Armazenamento {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                let quarentena = arquivo.with_file_name(format!("armazenamento.redb.corrompido-{ts}"));
+                let quarentena =
+                    arquivo.with_file_name(format!("armazenamento.redb.corrompido-{ts}"));
                 let _ = std::fs::rename(&arquivo, &quarentena);
                 eprintln!(
                     "motor: armazenamento.redb corrompido ({motivo}); movido para {} e recriado com nova época",
                     quarentena.display()
                 );
                 drop(caminhos::abrir_privado(&arquivo).map_err(erro)?);
-                Database::create(&arquivo).map_err(erro)?
+                abrir_redb(&arquivo, &reparou).map_err(erro)?
             }
             Err(e) => return Err(erro(e)),
         };
-        let tx = db.begin_write().map_err(erro)?;
+        let reparou_na_abertura = reparou.load(Ordering::SeqCst);
+        let mut tx = db.begin_write().map_err(erro)?;
         {
             for t in [META, COMANDOS, SESSOES, PEDIDOS, PERGUNTAS] {
                 tx.open_table(t).map_err(erro)?;
@@ -434,11 +466,14 @@ impl Armazenamento {
                 pend_bytes: 0,
             }
         };
+        tx.set_quick_repair(true);
         tx.commit().map_err(erro)?;
         // Compacta uma vez no boot se o arquivo físico inchou muito além do conteúdo lógico
         // (o redb não encolhe o arquivo no filesystem após remoções sem `compact()`).
+        let mut tam_disco_log = 0u64;
         if let Ok(meta_arq) = std::fs::metadata(&arquivo) {
             let tam_disco = meta_arq.len();
+            tam_disco_log = tam_disco;
             let limite_folga = cfg
                 .teto_registro_bytes
                 .saturating_add(PISO_COMPACTACAO_BOOT_BYTES);
@@ -455,29 +490,25 @@ impl Armazenamento {
                         TETO_COMPACTACAO_BOOT_SINCRONA_BYTES >> 20
                     );
                 } else {
-                    match db.compact(redb::CompactionMode::Balanced) {
-                        Ok(true) => {
-                            let novo_tam = std::fs::metadata(&arquivo)
-                                .map(|m| m.len())
-                                .unwrap_or(tam_disco);
-                            eprintln!(
-                                "motor: armazenamento.redb compactado no boot: {} MiB -> {} MiB",
-                                tam_disco >> 20,
-                                novo_tam >> 20
-                            );
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            eprintln!("motor: compactação de armazenamento.redb ignorada ({e})");
-                        }
-                    }
+                    let (_, novo_tam) = compactar_no_boot(&mut db, &arquivo, tam_disco);
+                    tam_disco_log = novo_tam;
                 }
             }
+        }
+        let abrir_ms = t0_abrir.elapsed().as_millis();
+        if reparou_na_abertura || abrir_ms >= 250 || tam_disco_log >= 64 * 1024 * 1024 {
+            eprintln!(
+                "motor: armazenamento aberto em {abrir_ms}ms ({} MiB, reparo={reparou_na_abertura})",
+                tam_disco_log >> 20
+            );
         }
         let seq_duravel = c.proximo_seq - 1;
         Ok(Armazenamento {
             db: RwLock::new(Some(db)),
             arquivo,
+            fechado: AtomicBool::new(false),
+            reparo_rapido: AtomicBool::new(true),
+            reparou_na_abertura,
             cheio: AtomicBool::new(false),
             aviso_cheio: Notify::new(),
             espaco: Mutex::new((None, false)),
@@ -501,10 +532,38 @@ impl Armazenamento {
         })
     }
 
+    fn erro_encerrado() -> ErroArm {
+        ErroArm {
+            cheio: false,
+            msg: "armazenamento encerrado".into(),
+        }
+    }
+
+    /// Se o redb precisou de reparo completo ao abrir o arquivo.
+    pub fn reparou_na_abertura(&self) -> bool {
+        self.reparou_na_abertura
+    }
+
+    /// Liga ou desliga `set_quick_repair(true)` nas gravações duráveis (ligado por padrão).
+    pub fn definir_reparo_rapido(&self, ligado: bool) {
+        self.reparo_rapido.store(ligado, Ordering::SeqCst);
+    }
+
+    /// Se `set_quick_repair(true)` está ativo nas gravações duráveis.
+    pub fn reparo_rapido(&self) -> bool {
+        self.reparo_rapido.load(Ordering::SeqCst)
+    }
+
+    /// O armazenamento já foi encerrado para saída limpa do motor.
+    pub fn esta_fechado(&self) -> bool {
+        self.fechado.load(Ordering::SeqCst)
+    }
+
     fn com_db<R>(&self, f: impl FnOnce(&Database) -> Res<R>) -> Res<R> {
         let g = self.db.read().expect("db");
         match g.as_ref() {
             Some(d) => f(d),
+            None if self.esta_fechado() => Err(Self::erro_encerrado()),
             None => Err(ErroArm {
                 cheio: self.esta_cheio(),
                 msg: "armazenamento fechado depois de uma falha de escrita".into(),
@@ -565,6 +624,9 @@ impl Armazenamento {
     /// à última transação confirmada: nada pela metade fica valendo.
     pub fn reabrir(&self) -> Res<()> {
         let _escrita = self.escrita.lock().expect("trava de escrita");
+        if self.esta_fechado() {
+            return Err(Self::erro_encerrado());
+        }
         let mut g = self.db.write().expect("db");
         *g = None;
         let novo = Database::create(&self.arquivo).map_err(erro)?;
@@ -677,11 +739,7 @@ impl Armazenamento {
         c.lote_gravacoes + 1 >= TETO_LOTE_GRAVACOES || c.lote_bytes + bytes >= TETO_LOTE_BYTES
     }
 
-    /// Fecha o lote aberto: uma transação `Immediate` que grava o lote em
-    /// memória e os contadores (inclusive `confirmado_ate`) e torna durável
-    /// tudo o que veio antes dela.
-    pub fn fechar_lote(&self) -> Res<()> {
-        let mut c = self.escrita.lock().expect("trava de escrita");
+    fn gravar_lote_travado(&self, c: &mut Contadores) -> Res<()> {
         if c.lote_desde.is_none() && !c.tem_pendentes() {
             return Ok(());
         }
@@ -695,7 +753,7 @@ impl Armazenamento {
             .map_err(falhou)?;
         let mut t = Transacao {
             tx,
-            c: &mut c,
+            c: &mut *c,
             arm: self,
             gravados: 0,
             estado: true,
@@ -703,24 +761,85 @@ impl Armazenamento {
             volume: Vec::new(),
         };
         let r = t.drenar_pendentes().and_then(|_| t.gravar_contadores());
+        let mut tx = t.tx;
         if let Err(e) = r {
-            let _ = t.tx.abort();
+            let _ = tx.abort();
             *c = copia;
             return Err(falhou(e));
         }
-        if let Err(e) = t.tx.commit() {
+        tx.set_quick_repair(self.reparo_rapido());
+        if let Err(e) = tx.commit() {
             *c = copia;
             return Err(falhou(erro(e)));
         }
-        self.depois_do_commit(&mut c, true, 0);
+        self.depois_do_commit(c, true, 0);
+        Ok(())
+    }
+
+    /// Fecha o lote aberto: uma transação `Immediate` que grava o lote em
+    /// memória e os contadores (inclusive `confirmado_ate`) e torna durável
+    /// tudo o que veio antes dela.
+    pub fn fechar_lote(&self) -> Res<()> {
+        let mut c = self.escrita.lock().expect("trava de escrita");
+        if self.esta_fechado() {
+            return Ok(());
+        }
+        if c.lote_desde.is_none() && !c.tem_pendentes() {
+            return Ok(());
+        }
+        self.gravar_lote_travado(&mut c)?;
         // Os eventos de volume entram por aqui, e não só por `escrever`: o
         // teto do registro vale também num streaming longo sem evento de estado.
         let precisa_podar = self.precisa_podar(&c);
         drop(c);
-        if precisa_podar {
+        if precisa_podar && !self.esta_fechado() {
             let _ = self.podar();
         }
         Ok(())
+    }
+
+    /// Saída limpa do motor (SIGTERM): grava o último lote sem podar, lê a
+    /// lista atual de sessões e fecha o `Database` do redb imediatamente, antes
+    /// da limpeza de processos e pastas. Garante que mesmo um `SIGKILL` logo
+    /// depois encontre o arquivo limpo e abra sem varredura completa.
+    pub fn encerrar(&self) -> SaidaArmazenamento {
+        self.fechado.store(true, Ordering::SeqCst);
+        self.lote_aberto.notify_waiters();
+        self.fechar_ja.notify_waiters();
+        self.aviso_cheio.notify_waiters();
+
+        let mut c = self.escrita.lock().unwrap_or_else(|e| e.into_inner());
+        if self.db.read().unwrap_or_else(|e| e.into_inner()).is_none() {
+            return SaidaArmazenamento::default();
+        }
+
+        let t_lote = std::time::Instant::now();
+        let erro_lote = self.gravar_lote_travado(&mut c).err();
+        let lote_ms = t_lote.elapsed().as_millis();
+
+        let t_ses = std::time::Instant::now();
+        let sessoes = self.ler_sessoes_sem_drenar().unwrap_or_default();
+        let sessoes_ms = t_ses.elapsed().as_millis();
+
+        let t_db = std::time::Instant::now();
+        let db = {
+            let mut g = self.db.write().unwrap_or_else(|e| e.into_inner());
+            g.take()
+        };
+        let erro_fechar = match db {
+            Some(d) => d.close().map_err(erro).err(),
+            None => None,
+        };
+        let fechar_db_ms = t_db.elapsed().as_millis();
+
+        SaidaArmazenamento {
+            sessoes,
+            erro_lote,
+            erro_fechar,
+            lote_ms,
+            sessoes_ms,
+            fechar_db_ms,
+        }
     }
 
     /// Guarda eventos de volume (pedaço, uso, plano, ferramenta, sinal de
@@ -730,6 +849,9 @@ impl Armazenamento {
     /// Evento que não é de volume, disco cheio ou lote em memória desligado:
     /// grava na hora, numa transação, como antes (`escrever`).
     pub fn gravar_volume(&self, sessao: Option<(&str, &Value)>, evs: Vec<EventoNovo>) -> Res<()> {
+        if self.esta_fechado() {
+            return Err(Self::erro_encerrado());
+        }
         let direto = !self.lote_em_memoria()
             || self.esta_cheio()
             || evs.iter().any(|e| !evento_de_volume(e.nome));
@@ -745,6 +867,9 @@ impl Armazenamento {
             });
         }
         let mut c = self.escrita.lock().expect("trava de escrita");
+        if self.esta_fechado() {
+            return Err(Self::erro_encerrado());
+        }
         if let Some((id, v)) = sessao {
             if let Some(i) = c.pend_sessoes.iter().position(|(s, _)| s == id) {
                 c.pend_sessoes[i].1 = v.clone();
@@ -818,6 +943,9 @@ impl Armazenamento {
             if *rx.borrow_and_update() >= alvo {
                 return Ok(());
             }
+            if self.esta_fechado() {
+                return Err(Self::erro_encerrado());
+            }
             if self.esta_cheio() || self.lote_falhou.load(Ordering::SeqCst) {
                 return Err(ErroArm {
                     cheio: self.esta_cheio(),
@@ -876,6 +1004,9 @@ impl Armazenamento {
             }));
         }
         let mut guarda = self.escrita.lock().expect("trava de escrita");
+        if self.esta_fechado() {
+            return Err(Self::erro_encerrado());
+        }
         let copia = guarda.clone();
         let tx = self
             .com_db(|d| d.begin_write().map_err(erro))
@@ -912,9 +1043,12 @@ impl Armazenamento {
         // Com o disco cheio, toda gravação fecha o lote: a falha aparece
         // para quem gravou, como antes (M-72).
         let fechar = t.estado || drenou || Self::fecha_lote(t.c, bytes) || self.esta_cheio();
+        let reparo_rapido = self.reparo_rapido();
         let r_commit = t.gravar_contadores().and_then(|_| {
             let mut tx = t.tx;
-            if !fechar {
+            if fechar {
+                tx.set_quick_repair(reparo_rapido);
+            } else {
                 tx.set_durability(Durability::None).map_err(erro)?;
             }
             tx.commit().map_err(erro)
@@ -943,7 +1077,7 @@ impl Armazenamento {
         self.depois_do_commit(&mut guarda, fechar, bytes);
         let precisa_podar = self.precisa_podar(&guarda);
         drop(guarda);
-        if precisa_podar {
+        if precisa_podar && !self.esta_fechado() {
             let _ = self.podar();
         }
         Ok(r)
@@ -1028,10 +1162,13 @@ impl Armazenamento {
     /// Evento não confirmado não sai por aqui.
     fn podar(&self) -> Res<()> {
         let mut c = self.escrita.lock().expect("trava");
-        if !self.precisa_podar(&c) {
+        if self.esta_fechado() || !self.precisa_podar(&c) {
             return Ok(());
         }
-        let alvo = (self.cfg.teto_registro_bytes.saturating_mul(HISTERESE_PODA_NUM))
+        let alvo = (self
+            .cfg
+            .teto_registro_bytes
+            .saturating_mul(HISTERESE_PODA_NUM))
             / HISTERESE_PODA_DEN;
         let copia = c.clone();
         let tx = self
@@ -1065,6 +1202,7 @@ impl Armazenamento {
                 return Err(self.falha(e));
             }
         }
+        t.tx.set_quick_repair(self.reparo_rapido());
         if let Err(e) = t.tx.commit() {
             *c = copia;
             return Err(self.falha(erro(e)));
@@ -1173,8 +1311,7 @@ impl Armazenamento {
             .and_then(|v| serde_json::from_slice(v.value()).ok()))
     }
 
-    pub fn sessoes(&self) -> Res<Vec<Value>> {
-        self.drenar_para_ler()?;
+    fn ler_sessoes_sem_drenar(&self) -> Res<Vec<Value>> {
         let tx = self.ler()?;
         let t = tx.open_table(SESSOES).map_err(erro)?;
         let mut v = Vec::new();
@@ -1185,6 +1322,11 @@ impl Armazenamento {
             }
         }
         Ok(v)
+    }
+
+    pub fn sessoes(&self) -> Res<Vec<Value>> {
+        self.drenar_para_ler()?;
+        self.ler_sessoes_sem_drenar()
     }
 
     pub fn sessao(&self, id: &str) -> Res<Option<Value>> {
@@ -1284,6 +1426,9 @@ impl Armazenamento {
 
 impl Drop for Armazenamento {
     fn drop(&mut self) {
+        if self.esta_fechado() {
+            return;
+        }
         if let Err(e) = self.fechar_lote() {
             eprintln!("motor: falha ao fechar o último lote: {e}");
         }
@@ -1519,6 +1664,39 @@ impl Transacao<'_> {
             .map_err(erro)?;
         Ok(())
     }
+}
+
+fn compactar_no_boot(db: &mut Database, arquivo: &Path, tam_disco: u64) -> (Option<bool>, u64) {
+    let mut tam_final = tam_disco;
+    let resultado = match db.compact(redb::CompactionMode::Balanced) {
+        Ok(true) => {
+            let novo_tam = std::fs::metadata(arquivo)
+                .map(|m| m.len())
+                .unwrap_or(tam_disco);
+            tam_final = novo_tam;
+            eprintln!(
+                "motor: armazenamento.redb compactado no boot: {} MiB -> {} MiB",
+                tam_disco >> 20,
+                novo_tam >> 20
+            );
+            Some(true)
+        }
+        Ok(false) => Some(false),
+        Err(e) => {
+            eprintln!("motor: compactação de armazenamento.redb ignorada ({e})");
+            None
+        }
+    };
+    // No redb 5.0.0, `compact()` sempre começa com `drain_pending_free_pages()`
+    // em um commit durável sem `quick_repair`, apagando `ALLOCATOR_STATE_TABLE`
+    // mesmo quando devolve `Ok(false)` ou falha após esse primeiro commit.
+    // Regravamos um commit rápido fora do `Ok(true)` para que um SIGKILL logo
+    // após o boot não force reparo completo.
+    if let Ok(mut tx_pos) = db.begin_write() {
+        tx_pos.set_quick_repair(true);
+        let _ = tx_pos.commit();
+    }
+    (resultado, tam_final)
 }
 
 #[cfg(test)]
@@ -1793,9 +1971,17 @@ mod testes {
         let quarentenas: Vec<_> = std::fs::read_dir(&p.dados)
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().starts_with("armazenamento.redb.corrompido-"))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("armazenamento.redb.corrompido-")
+            })
             .collect();
-        assert_eq!(quarentenas.len(), 1, "arquivo corrompido deve ficar isolado em backup");
+        assert_eq!(
+            quarentenas.len(),
+            1,
+            "arquivo corrompido deve ficar isolado em backup"
+        );
         drop(a);
         std::fs::remove_dir_all(raiz).unwrap();
     }
@@ -1874,6 +2060,194 @@ mod testes {
         );
 
         drop(a);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn reparo_rapido_ativo_por_padrao_e_alternavel() {
+        let (raiz, p) = pastas("reparo_rapido_flag");
+        let a = Armazenamento::abrir(&p, Arc::new(Mascara::nova()), cfg(100, 300)).unwrap();
+        assert!(a.reparo_rapido(), "reparo rápido deve começar ligado");
+        assert!(!a.reparou_na_abertura(), "banco novo não exige reparo");
+        a.definir_reparo_rapido(false);
+        assert!(!a.reparo_rapido());
+        a.definir_reparo_rapido(true);
+        assert!(a.reparo_rapido());
+        drop(a);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn encerrar_grava_lote_le_sessoes_fecha_db_e_recusa_sem_marcar_cheio() {
+        let (raiz, p) = pastas("encerrar");
+        let m = Arc::new(Mascara::nova());
+        let a = Armazenamento::abrir(&p, m.clone(), cfg(100, 300)).unwrap();
+        let reg1 = json!({"sessao": "s1", "estado": "rodando", "pid": null});
+        a.escrever(|t| {
+            t.sessao("s1", &reg1)?;
+            t.evento(EventoNovo::novo(
+                "turno.inicio",
+                Some("s1"),
+                Some("t1"),
+                json!({"turno": "t1"}),
+            ))
+        })
+        .unwrap();
+        a.confirmar(1).unwrap();
+        // Lote em memória ainda não gravado em disco.
+        let reg2 = json!({"sessao": "s2", "estado": "rodando", "pid": null});
+        a.gravar_volume(Some(("s2", &reg2)), vec![pedaco("s2", "em-memoria-1")])
+            .unwrap();
+        a.gravar_volume(None, vec![pedaco("s2", "em-memoria-2")])
+            .unwrap();
+
+        let saida = a.encerrar();
+        assert!(
+            saida.erro_lote.is_none(),
+            "erro_lote: {:?}",
+            saida.erro_lote
+        );
+        assert!(
+            saida.erro_fechar.is_none(),
+            "erro_fechar: {:?}",
+            saida.erro_fechar
+        );
+        assert!(a.esta_fechado());
+        assert!(!a.esta_cheio());
+        let ids: Vec<&str> = saida
+            .sessoes
+            .iter()
+            .filter_map(|s| s["sessao"].as_str())
+            .collect();
+        assert!(
+            ids.contains(&"s1") && ids.contains(&"s2"),
+            "sessoes: {ids:?}"
+        );
+
+        // Operações após encerrar falham sem marcar disco cheio.
+        let e1 = a
+            .escrever(|t| t.evento(pedaco("s1", "depois")))
+            .unwrap_err();
+        assert!(!e1.cheio, "não deve marcar disco cheio: {e1:?}");
+        let e2 = a
+            .gravar_volume(None, vec![pedaco("s1", "depois2")])
+            .unwrap_err();
+        assert!(!e2.cheio, "não deve marcar disco cheio: {e2:?}");
+        let e3 = a.reabrir().unwrap_err();
+        assert!(!e3.cheio);
+        assert!(!a.esta_cheio());
+        // Idempotente.
+        let saida2 = a.encerrar();
+        assert!(saida2.sessoes.is_empty());
+        drop(a);
+
+        // Reabre limpo, sem reparo, com tudo o que estava no lote em memória.
+        let b = Armazenamento::abrir(&p, m, cfg(100, 300)).unwrap();
+        assert!(
+            !b.reparou_na_abertura(),
+            "fechamento limpo não pode disparar reparo"
+        );
+        assert_eq!(b.ultimo_seq(), 3);
+        assert_eq!(b.confirmado_ate(), 1);
+        let (evs_s2, _) = b.eventos_da_sessao("s2", 0, 10).unwrap();
+        let textos: Vec<&str> = evs_s2
+            .iter()
+            .filter_map(|e| e["dados"]["texto"].as_str())
+            .collect();
+        assert_eq!(textos, vec!["em-memoria-1", "em-memoria-2"]);
+        drop(b);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn encerrar_nao_executa_poda_na_saida() {
+        let (raiz, p) = pastas("encerrar_sem_poda");
+        let mut c = cfg(10_000, 50_000);
+        c.teto_registro_bytes = 20_000;
+        let a = Armazenamento::abrir(&p, Arc::new(Mascara::nova()), c.clone()).unwrap();
+        let corpo = "x".repeat(800);
+        for _ in 0..15 {
+            a.gravar_volume(None, vec![pedaco("s1", &corpo)]).unwrap();
+        }
+        a.fechar_lote().unwrap();
+        a.confirmar(a.ultimo_seq()).unwrap();
+        // Empurra acima do teto só no lote em memória e encerra: não pode gastar tempo podando.
+        for _ in 0..10 {
+            a.gravar_volume(None, vec![pedaco("s1", &corpo)]).unwrap();
+        }
+        let saida = a.encerrar();
+        assert!(saida.erro_lote.is_none());
+        assert!(saida.erro_fechar.is_none());
+        drop(a);
+
+        let b = Armazenamento::abrir(&p, Arc::new(Mascara::nova()), c).unwrap();
+        assert!(!b.reparou_na_abertura());
+        assert_eq!(b.ultimo_seq(), 25);
+        assert_eq!(
+            b.primeiro_seq().unwrap(),
+            Some(1),
+            "encerrar() não deve podar eventos durante o SIGTERM"
+        );
+        drop(b);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn compactacao_boot_ok_false_preserva_reparo_rapido() {
+        let (raiz, p) = pastas("compact_ok_false");
+        std::fs::create_dir_all(&p.dados).unwrap();
+        let arquivo = p.armazenamento();
+        let mut db = Database::create(&arquivo).unwrap();
+        // Grava alguns dados e compacta até estabilizar para garantir que a próxima
+        // chamada a `db.compact(Balanced)` devolva `Ok(false)` (nenhuma página movida).
+        {
+            let mut tx = db.begin_write().unwrap();
+            {
+                let mut t = tx.open_table(META).unwrap();
+                for i in 0..32u32 {
+                    let k = format!("k-{i:02}");
+                    let v = format!("valor-{i:02}-{}", "x".repeat(2048));
+                    t.insert(k.as_str(), v.as_bytes()).unwrap();
+                }
+            }
+            tx.set_quick_repair(true);
+            tx.commit().unwrap();
+        }
+        while matches!(db.compact(redb::CompactionMode::Balanced), Ok(true)) {}
+        // Simula o estado de `Armazenamento::abrir` imediatamente antes da compactação
+        // no boot: o commit inicial já gravou com `set_quick_repair(true)`.
+        {
+            let mut tx = db.begin_write().unwrap();
+            tx.set_quick_repair(true);
+            tx.commit().unwrap();
+        }
+        let tam = std::fs::metadata(&arquivo).unwrap().len();
+        let (compactou, _) = compactar_no_boot(&mut db, &arquivo, tam);
+        assert_eq!(
+            compactou,
+            Some(false),
+            "o teste precisa exercitar o ramo Ok(false) do db.compact()"
+        );
+
+        // Snapshot do arquivo ainda aberto (sem close/drop): tem `recovery_required=true`,
+        // equivalente exato ao estado em disco após um SIGKILL logo depois do boot.
+        let copia = p.dados.join("snapshot-sigkill.redb");
+        std::fs::copy(&arquivo, &copia).unwrap();
+        drop(db);
+
+        let reparou = Arc::new(AtomicBool::new(false));
+        let reparou_cb = reparou.clone();
+        let db2 = Database::builder()
+            .set_repair_callback(move |_| {
+                reparou_cb.store(true, Ordering::SeqCst);
+            })
+            .open(&copia)
+            .unwrap();
+        drop(db2);
+        assert!(
+            !reparou.load(Ordering::SeqCst),
+            "SIGKILL após compact() == Ok(false) não pode exigir reparo completo"
+        );
         std::fs::remove_dir_all(raiz).unwrap();
     }
 }
