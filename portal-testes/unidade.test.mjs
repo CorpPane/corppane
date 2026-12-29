@@ -1926,6 +1926,39 @@ describe('Rodada 003 · regressões do Chrome real (TW-1, TW-4, TW-6, TW-8, TW-1
     }
   });
 
+  test('Fila da conversa: item 1 oculta Passar pra 1º e item >= 2 mostra Passar pra 1º + Enviar agora', () => {
+    const des = instalarDomFalso();
+    const rel = relogioFalso();
+    try {
+      const raiz = document.createElement('section');
+      document.body.append(raiz);
+      const c = new Conversa('s-fila-botoes', raiz, {});
+      let id = 0;
+      const env = (nome, dados, extra = {}) => ({ evento_id: ++id, sessao: 's-fila-botoes', nome, dados, ...extra });
+      c.aplicar(env('sessao.estado', { estado: 'rodando' }), true);
+      c.aplicar(env('fila.mudou', {
+        parada: false,
+        itens: [
+          { item: 'f1', posicao: 1, texto: 'primeiro da fila' },
+          { item: 'f2', posicao: 2, texto: 'segundo da fila' },
+        ],
+      }), true);
+      c.descarregar();
+      const lis = c.elFila.querySelectorAll('li.fila-item');
+      assert.equal(lis.length, 2);
+      assert.equal(lis[0].querySelector('button[data-acao="subir-fila"]'), null, 'item 1 não mostra Passar pra 1º');
+      assert.ok(lis[0].querySelector('button[data-acao="promover"]'), 'item 1 mostra Enviar agora');
+      assert.ok(lis[1].querySelector('button[data-acao="subir-fila"]'), 'item 2 mostra Passar pra 1º');
+      assert.ok(lis[1].querySelector('button[data-acao="promover"]'), 'item 2 mostra Enviar agora');
+      c.fechar();
+      raiz.remove();
+      rel.rodar(2);
+    } finally {
+      rel.restaurar();
+      des();
+    }
+  });
+
   test('TW-14 / W-5: Escape no <dialog> fecha já (input search preenchido) e devolve o foco', () => {
     const des = instalarDomFalso();
     try {

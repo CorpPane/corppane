@@ -3502,7 +3502,7 @@ pub(crate) async fn comando_fila(
         "editar" => ("fila.editar", &["item", "texto"]),
         "tirar" => ("fila.tirar", &["item"]),
         "soltar" => ("fila.soltar", &[]),
-        "promover" => ("fila.promover", &["item"]),
+        "promover" => ("fila.promover", &["item", "interromper", "apenas_fila"]),
         _ => return Err(ErroApi::nao_encontrado("Ação desconhecida.")),
     };
     let d = corpo(&b)?;

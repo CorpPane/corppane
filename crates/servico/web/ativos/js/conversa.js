@@ -740,11 +740,18 @@ export class Conversa {
       const eu = estado.eu && estado.eu.pessoa;
       const autor = it.meu === true || (it.autor ? it.autor === eu : it.meu === undefined && (!this.info.dono || this.info.dono === eu));
       const meu = escreve && (autor || this.info.dono === eu);
+      const pos = Number(it.posicao) || 0;
+      const rodando = this.info.estado === 'rodando' || this.info.estado === 'esperando_permissao';
       const li = h('li.fila-item', { 'data-item': it.item },
         h('span.pos', `${it.posicao}.`),
         h('span.txt', txt(it.texto)),
         escreve && autor ? botao('Editar', { classe: 'pequeno', 'data-acao': 'editar' }, () => this.editarItem(li, it)) : null,
-        meu ? botao('Enviar agora', { classe: 'primario pequeno', 'data-acao': 'promover' }, () => this.acaoFila('promover', it)) : null,
+        meu && pos > 1 ? botao('Passar pra 1º', { classe: 'pequeno', 'data-acao': 'subir-fila', title: 'Colocar como próxima da fila sem interromper o turno atual' }, () => this.acaoFila('subir-fila', it)) : null,
+        meu ? botao('Enviar agora', {
+          classe: 'primario pequeno',
+          'data-acao': 'promover',
+          title: rodando ? 'Interrompe o turno atual (mantendo o resto da fila) e envia esta mensagem agora' : 'Enviar esta mensagem agora',
+        }, () => this.acaoFila('promover', it)) : null,
         meu ? botao('Tirar', { classe: 'pequeno perigo', 'data-acao': 'tirar' }, () => this.acaoFila('tirar', it)) : null,
       );
       ul.append(li);
@@ -782,14 +789,19 @@ export class Conversa {
       let r;
       if (acao === 'editar') r = await int.executar(`${base}/${enc(it.item)}`, { metodo: 'PATCH', corpo: { texto } });
       else if (acao === 'tirar') r = await int.executar(`${base}/${enc(it.item)}`, { metodo: 'DELETE' });
-      else if (acao === 'promover') r = await int.executar(`${base}/${enc(it.item)}/promover`, { metodo: 'POST', corpo: {} });
+      else if (acao === 'subir-fila') r = await int.executar(`${base}/${enc(it.item)}/promover`, { metodo: 'POST', corpo: { apenas_fila: true } });
+      else if (acao === 'promover') r = await int.executar(`${base}/${enc(it.item)}/promover`, { metodo: 'POST', corpo: { interromper: true } });
       else r = await int.executar(`${base}/soltar`, { metodo: 'POST', corpo: {} });
       if (r && r.status === 202) avisar('Comando aceito pelo nó; aguardando a fila atualizar.');
-      else if (acao === 'promover') {
+      else if (acao === 'subir-fila') {
+        avisar('Movida para 1º na fila (sem interromper o turno atual).');
+      } else if (acao === 'promover') {
         const res = resultadoDe(r && r.dados);
-        if (res.situacao === 'entregue_agora') avisar('Mensagem enviada agora.');
-        else if (res.situacao === 'na_fila') {
-          avisar(res.fallback_de === 'entrar_ja'
+        if (res.situacao === 'entregue_agora') {
+          avisar(res.interrompeu ? 'Turno atual interrompido; mensagem enviada agora.' : 'Mensagem enviada agora.');
+        } else if (res.situacao === 'na_fila') {
+          if (res.interrompeu) avisar('Interrompendo o turno atual para enviar esta mensagem agora…');
+          else avisar(res.fallback_de === 'entrar_ja'
             ? 'Colocada em 1º na fila; este agente conclui o turno atual antes da próxima mensagem.'
             : 'Item movido para o início da fila.');
         }

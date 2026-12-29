@@ -600,7 +600,8 @@
         "item": { "$ref": "#/$defs/id" },
         "posicao": { "type": "integer", "minimum": 1, "description": "Só em na_fila" },
         "turno": { "$ref": "#/$defs/id", "description": "Só em entregue_agora" },
-        "motivo_espera": { "type": "string" }
+        "motivo_espera": { "type": "string" },
+        "interrompeu": { "type": "boolean", "description": "true quando fila.promover(interromper: true) cancelou o turno atual para disparar este item" }
       }
     },
     "res_sessao_parar": {
@@ -725,7 +726,12 @@
     },
     "cmd_fila_item": {
       "type": "object", "required": ["sessao", "item"],
-      "properties": { "sessao": { "$ref": "#/$defs/id" }, "item": { "$ref": "#/$defs/id" } }
+      "properties": {
+        "sessao": { "$ref": "#/$defs/id" },
+        "item": { "$ref": "#/$defs/id" },
+        "interromper": { "type": "boolean", "description": "Só em fila.promover: interrompe o turno atual (mantendo o resto da fila) para enviar este item agora" },
+        "apenas_fila": { "type": "boolean", "description": "Só em fila.promover: apenas move o item para a 1ª posição sem interromper o turno atual nem soltar fila parada" }
+      }
     },
     "res_fila_item": {
       "type": "object", "required": ["item"],
