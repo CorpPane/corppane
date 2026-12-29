@@ -54,6 +54,8 @@ use crate::proxies_rotas::{
 use crate::seguranca::{Credencial, Identidade};
 
 const BASE_URL_PROXY_SELLER: &str = "https://proxy-seller.com/personal/api/v2";
+pub const PROXY_SELLER_INDICACAO_URL: &str = "https://proxy-seller.com/?partner=5A2D908380C3456E";
+pub const PROXY_SELLER_INDICACAO_CUPOM: &str = "ZYHFZA_589755";
 const USER_AGENT_PROVEDOR: &str = "CorpPane-ProxySync/1.0";
 const TIMEOUT_SYNC_HTTP_MS: u64 = 15_000;
 const MAX_BYTES_SYNC_HTTP: usize = 2 * 1024 * 1024;
@@ -1455,6 +1457,17 @@ pub(crate) struct QueryRemoverProvedor {
     remover_proxies: Option<bool>,
 }
 
+pub(crate) fn catalogo_provedores_suportados_json() -> Value {
+    json!([
+        {
+            "provedor": TipoProvedorProxy::ProxySeller.as_str(),
+            "rotulo": TipoProvedorProxy::ProxySeller.rotulo(),
+            "indicacao_url": PROXY_SELLER_INDICACAO_URL,
+            "indicacao_cupom": PROXY_SELLER_INDICACAO_CUPOM,
+        }
+    ])
+}
+
 pub(crate) async fn listar_provedores_rota(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
@@ -1464,10 +1477,12 @@ pub(crate) async fn listar_provedores_rota(
         let q = quem(&srv, &ident, &cred).await?;
         let pool = &q.nucleo.bancos.nucleo.pool;
         let admin = q.admin();
+        let suportados = catalogo_provedores_suportados_json();
         if !admin {
             return ok_json(json!({
                 "ok": true,
                 "provedores": [],
+                "provedores_suportados": suportados,
                 "chaves_cofre": [],
             }));
         }
@@ -1476,6 +1491,7 @@ pub(crate) async fn listar_provedores_rota(
         ok_json(json!({
             "ok": true,
             "provedores": provedores,
+            "provedores_suportados": suportados,
             "chaves_cofre": chaves_cofre,
         }))
     }

@@ -114,6 +114,56 @@
   min-height: 36px;
 }
 
+.px-indicacao {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-2);
+  background: var(--painel);
+  min-width: 0;
+}
+
+.px-indicacao.compacto {
+  padding: 10px 12px;
+  background: var(--campo);
+}
+
+.px-indicacao-txt {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.px-indicacao-acoes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.px-indicacao-acoes a.botao {
+  cursor: pointer;
+}
+
+.px-cupom-cod {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px solid var(--marca-linha);
+  border-radius: var(--raio-1);
+  background: var(--marca-suave);
+  color: var(--marca-texto);
+  font-family: var(--f-mono);
+  font-size: var(--t-apoio);
+  font-weight: 600;
+  user-select: all;
+}
+
 .px-filtros {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(150px, 220px);

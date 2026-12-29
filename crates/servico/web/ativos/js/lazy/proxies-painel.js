@@ -80,6 +80,21 @@ export function parsearAtalhoProxy(bruta) {
   return { protocolo: esquema, host: host.toLowerCase(), porta, usuario, senha };
 }
 
+function urlHttpsSegura(u) {
+  const s = txt(u).trim();
+  return /^https:\/\/[^\s"'<>]+$/i.test(s) ? s : '';
+}
+
+function infoIndicacaoProvedor(d, provedor = 'proxy_seller') {
+  const itens = lista(obj(d).provedores_suportados);
+  const item = itens.find((x) => txt(x && x.provedor).toLowerCase() === provedor);
+  if (!item) return null;
+  const url = urlHttpsSegura(item.indicacao_url);
+  const cupom = txt(item.indicacao_cupom).trim();
+  if (!url && !cupom) return null;
+  return { rotulo: txt(item.rotulo, 'Proxy-Seller'), url, cupom };
+}
+
 function seloTexto(texto, classeExtra = '') {
   return h(`span.selo${classeExtra ? '.' + classeExtra : ''}`, texto);
 }
@@ -250,9 +265,12 @@ export function montarPainelProxies(raiz) {
   async function abrirModalProvedor(existente = null) {
     const editando = !!existente;
     let chavesCofre = [];
+    let infoInd = infoIndicacaoProvedor(dados);
     try {
       const r = await ler(BASE_PROVEDORES);
-      chavesCofre = lista(obj(r.dados).chaves_cofre);
+      const dProv = obj(r.dados);
+      chavesCofre = lista(dProv.chaves_cofre);
+      infoInd = infoIndicacaoProvedor(dProv) || infoInd;
     } catch {
       chavesCofre = [];
     }
@@ -325,6 +343,7 @@ export function montarPainelProxies(raiz) {
       rotuloEnviando: editando ? 'Salvando…' : 'Conectando…',
       corpo: [
         h('p.apoio', 'A chave de API é gravada cifrada no Cofre do CorpPane e nunca volta pela API nem para agentes. Cada proxy importado mantém credenciais isoladas (inclusive slots ISP no mesmo gateway).'),
+        !editando ? blocoIndicacaoProxySeller(infoInd, { compacto: true }) : null,
         h('div.px-modal-linha-dupla',
           h('label.rotulo', 'Nome', nomeInp),
           h('label.rotulo', 'Protocolo padrão', protoSel)),
@@ -572,10 +591,50 @@ export function montarPainelProxies(raiz) {
     });
   }
 
+  function blocoIndicacaoProxySeller(info, { compacto = false, mostrarConectar = false } = {}) {
+    if (!info || (!info.url && !info.cupom)) return null;
+    const rotulo = txt(info.rotulo, 'Proxy-Seller');
+    return h(`div.px-indicacao${compacto ? '.compacto' : ''}`, { 'data-indicacao-proxy-seller': '1' },
+      h('div.px-indicacao-txt',
+        h('strong', compacto ? `Contratar proxies na ${rotulo}` : `Ainda não tem conta na ${rotulo}?`),
+        h('span.apoio',
+          info.cupom ? 'Crie ou renove pelo link de indicação e use o cupom no checkout: ' : 'Crie ou renove proxies diretamente pelo link de indicação.',
+          info.cupom ? h('code.px-cupom-cod', { 'data-cupom-proxy-seller': '1' }, seguro(info.cupom)) : null)),
+      h('div.px-indicacao-acoes',
+        info.url
+          ? h('a.botao.pequeno', {
+            href: info.url,
+            target: '_blank',
+            rel: 'noopener noreferrer',
+            referrerpolicy: 'no-referrer',
+            'data-acao': 'abrir-indicacao-proxy-seller',
+          }, `Abrir ${rotulo}`)
+          : null,
+        info.cupom
+          ? botao('Copiar cupom', {
+            classe: 'pequeno',
+            icone: 'copiar',
+            'data-acao': 'copiar-cupom-proxy-seller',
+          }, () => copiarTexto(info.cupom, avisar))
+          : null,
+        mostrarConectar
+          ? botao('Conectar provedor', {
+            classe: 'primario pequeno',
+            'data-acao': 'conectar-provedor-indicacao',
+          }, () => abrirModalProvedor(null))
+          : null));
+  }
+
   function blocoProvedores(d, admin) {
     if (!admin) return null;
     const provs = lista(d.provedores);
-    if (!provs.length) return null;
+    const infoInd = infoIndicacaoProvedor(d);
+    if (!provs.length) {
+      if (!infoInd) return null;
+      return h('section.px-subsec', { 'aria-label': 'Provedor Proxy-Seller', 'data-secao-provedores': '1' },
+        h('h3.n4t-sub', 'Provedor nativo: Proxy-Seller'),
+        blocoIndicacaoProxySeller(infoInd, { compacto: false, mostrarConectar: true }));
+    }
     return h('section.px-subsec', { 'aria-label': 'Provedores de proxy conectados', 'data-secao-provedores': '1' },
       h('h3.n4t-sub', `Provedores conectados (${provs.length})`),
       h('div.n4t-grade', provs.map((prov) => {
@@ -611,7 +670,8 @@ export function montarPainelProxies(raiz) {
               () => abrirModalProvedor(prov)),
             botao('Remover', { classe: 'perigo pequeno', 'data-acao': 'remover-provedor' },
               () => removerProvedor(prov))));
-      })));
+      })),
+      blocoIndicacaoProxySeller(infoInd, { compacto: true, mostrarConectar: false }));
   }
 
   function cartaoProxy(p, admin) {

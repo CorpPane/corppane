@@ -131,6 +131,14 @@ describe('Conexões > Proxies (parsearAtalhoProxy, rota e UI lazy)', () => {
             ultimo_erro: null,
           },
         ],
+        provedores_suportados: [
+          {
+            provedor: 'proxy_seller',
+            rotulo: 'Proxy-Seller',
+            indicacao_url: 'https://proxy-seller.com/?partner=5A2D908380C3456E',
+            indicacao_cupom: 'ZYHFZA_589755',
+          },
+        ],
         warp: { habilitado: true, estado: 'conectado', bind: 'socks5h://127.0.0.1:40100', ip_saida: '104.28.1.10' },
         nos_proxy: [{ no_id: 'pc-leo', nome: 'PC Leo', online: true }],
         tuneis_ativos: [{ tunel_id: 'pxt_01', proxy_slug: 'farm-a1-br', proxy_url: 'http://127.0.0.1:41234', conversa_id: 19, expira_em: 1765845000 }],
@@ -153,6 +161,14 @@ describe('Conexões > Proxies (parsearAtalhoProxy, rota e UI lazy)', () => {
     assert.ok(texto.includes('PROXY_SELLER_BR'));
     assert.ok(texto.includes('Conectar provedor'));
     assert.ok(texto.includes('Sincronizar'));
+    assert.ok(texto.includes('ZYHFZA_589755'));
+    assert.ok(texto.includes('Abrir Proxy-Seller'));
+    assert.ok(texto.includes('Copiar cupom'));
+    const linkInd = raiz.querySelector('[data-acao="abrir-indicacao-proxy-seller"]');
+    assert.ok(linkInd, 'link de indicação Proxy-Seller presente');
+    assert.equal(linkInd.getAttribute('href'), 'https://proxy-seller.com/?partner=5A2D908380C3456E');
+    assert.equal(linkInd.getAttribute('target'), '_blank');
+    assert.equal(linkInd.getAttribute('rel'), 'noopener noreferrer');
     assert.ok(texto.includes('Cloudflare WARP local'));
     assert.ok(texto.includes('http://127.0.0.1:41234'));
     assert.ok(chamadas.some((c) => c.url === '/api/v1/conexoes/proxies'));

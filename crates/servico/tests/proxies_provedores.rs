@@ -598,7 +598,46 @@ async fn provedor_proxy_seller_cofre_sync_dedup_adocao_e_sigilo() {
     assert_eq!(resp_mcp.status, 200);
     let txt_mcp = resp_mcp.corpo.unwrap().to_string();
     assert!(txt_mcp.contains("Proxy-Seller BR"));
+    assert!(txt_mcp.contains("https://proxy-seller.com/?partner=5A2D908380C3456E"));
+    assert!(txt_mcp.contains("ZYHFZA_589755"));
     assert!(!txt_mcp.contains(API_KEY_TESTE));
+
+    // 8b. GET /api/v1/conexoes/proxies e /provedores expõem link e cupom de indicação Proxy-Seller
+    let r_cat = http_req(
+        amb.porta,
+        "GET",
+        "/api/v1/conexoes/proxies",
+        &[("Authorization", &auth_ana)],
+        None,
+    )
+    .await;
+    assert_eq!(r_cat.status, 200, "resp={}", r_cat.bruto);
+    assert_eq!(
+        r_cat.json["provedores_suportados"][0]["indicacao_url"],
+        "https://proxy-seller.com/?partner=5A2D908380C3456E"
+    );
+    assert_eq!(
+        r_cat.json["provedores_suportados"][0]["indicacao_cupom"],
+        "ZYHFZA_589755"
+    );
+
+    let r_pcat = http_req(
+        amb.porta,
+        "GET",
+        "/api/v1/conexoes/proxies/provedores",
+        &[("Authorization", &auth_ana)],
+        None,
+    )
+    .await;
+    assert_eq!(r_pcat.status, 200, "resp={}", r_pcat.bruto);
+    assert_eq!(
+        r_pcat.json["provedores_suportados"][0]["indicacao_url"],
+        "https://proxy-seller.com/?partner=5A2D908380C3456E"
+    );
+    assert_eq!(
+        r_pcat.json["provedores_suportados"][0]["indicacao_cupom"],
+        "ZYHFZA_589755"
+    );
 
     // 9. PATCH atualiza protocolo + DELETE remove conexão preservando os proxies (remover_proxies=false)
     let r_patch = http_req(

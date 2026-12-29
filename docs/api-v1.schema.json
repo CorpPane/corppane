@@ -74754,6 +74754,12 @@
                       "items": {
                         "type": "object"
                       }
+                    },
+                    "provedores_suportados": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
                     }
                   },
                   "required": [
@@ -78284,6 +78290,12 @@
                       "const": true
                     },
                     "provedores": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "provedores_suportados": {
                       "type": "array",
                       "items": {
                         "type": "object"

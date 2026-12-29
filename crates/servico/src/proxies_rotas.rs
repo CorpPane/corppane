@@ -2316,6 +2316,7 @@ async fn listar_rota(
             "ok": true,
             "proxies": lista_json,
             "provedores": provedores,
+            "provedores_suportados": crate::proxies_provedores::catalogo_provedores_suportados_json(),
             "resumo": resumo,
             "warp": warp,
             "nos_proxy": nos_proxy,
@@ -3921,6 +3922,7 @@ impl nucleo_mcp::mcp::PortaFerramentaMcp for PortaProxiesMcp {
                     json!({
                         "ok": true,
                         "provedores": provedores,
+                        "provedores_suportados": crate::proxies_provedores::catalogo_provedores_suportados_json(),
                     })
                 }
                 "criar"

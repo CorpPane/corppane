@@ -3155,7 +3155,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/proxies.css",
-        "5d9933b4fa1ffe6b21095425b02abed59f48234d7a30c25fbbbd9185486abc8d",
+        "e3d26e5c3182ab5f7b2495fd7bba30506194f2942af12a3c0c3fd08a3e976599",
     ),
     (
         "ativos/css/lazy/servidores.css",
@@ -3619,7 +3619,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/proxies-painel.js",
-        "966db11b59178d4c3870cbd4c92257828c6acb255a5488b2d9f405100e827f81",
+        "ff6fb51b4f6171035f747cb87095f135705441a1c8bea7e2a6fb611960a2acb5",
     ),
     (
         "ativos/js/lazy/realce-codigo.js",
