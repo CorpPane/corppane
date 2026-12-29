@@ -377,9 +377,34 @@ describe('Onda 3 · Integração Caixa (áudio único, Opções, Escritório ao 
       await assentar(25);
       assert.ok(chamadas.some((c) => c.metodo === 'POST' && c.url === '/api/orq/itens/90/descartar'));
 
+      // Alternador compacto de filtros (mobile) + badge de filtros ativos + reset no zerar()
+      const barraCaixa = raiz.querySelector('.caixa-barra');
+      const btFiltros = raiz.querySelector('[data-acao="caixa-filtros-toggle"]');
+      const contFiltros = btFiltros && btFiltros.querySelector('.caixa-filtros-bt-cont');
+      assert.ok(btFiltros, 'botão compacto de filtros montado na .caixa-barra');
+      assert.equal(btFiltros.getAttribute('aria-expanded'), 'false');
+      assert.equal(barraCaixa.getAttribute('data-filtros-abertos'), null);
+      assert.equal(contFiltros.hidden, true);
+      clicar(btFiltros);
+      assert.equal(btFiltros.getAttribute('aria-expanded'), 'true');
+      assert.equal(barraCaixa.getAttribute('data-filtros-abertos'), '1');
+      assert.equal(vc.caixaQuadro.filtrosAbertos(), true);
+      vc.campoBusca.value = 'oauth';
+      vc.campoBusca.dispatch('input');
+      assert.equal(btFiltros.getAttribute('data-tem-filtro'), '1');
+      assert.equal(contFiltros.hidden, false);
+      assert.equal(contFiltros.textContent, '1');
+      vc.campoBusca.value = '';
+      vc.campoBusca.dispatch('input');
+      assert.equal(btFiltros.getAttribute('data-tem-filtro'), null);
+      assert.equal(contFiltros.hidden, true);
+
       // zerar limpa tudo
       vc.zerar();
       assert.equal(vc.caixaQuadro.modo(), 'lista');
+      assert.equal(vc.caixaQuadro.filtrosAbertos(), false);
+      assert.equal(barraCaixa.getAttribute('data-filtros-abertos'), null);
+      assert.equal(btFiltros.getAttribute('aria-expanded'), 'false');
       assert.equal(raiz.querySelector('[data-cotas-mostrador="1"]'), null);
       assert.equal(vc.btOpcoes.getAttribute('data-tem-opcoes'), '0');
       raiz.remove();
