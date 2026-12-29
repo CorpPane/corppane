@@ -1049,7 +1049,7 @@ impl PonteCodeMode {
                     ));
                 }
                 "proxies" => match metodo {
-                    "listar" | "status" | "listar_tuneis" | "listar_provedores" => {
+                    "listar" | "status" | "listar_tuneis" => {
                         if !tem("leitura") {
                             return Err(Recusa::proibido(
                                 "Escopo MCP externo insuficiente: \"orq.proxies\" de leitura exige o escopo \"leitura\".",
@@ -2357,6 +2357,27 @@ mod tests_muse {
                 .map(|e| e.status),
             Some(501)
         );
+        assert_eq!(
+            ponte_leitura
+                .chamar("proxies".to_owned(), "listar".to_owned(), Map::new())
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(501)
+        );
+        // `proxies.listar_provedores` não entra em `leitura` externa (alinhado com `escopo_exigido_externo`).
+        assert_eq!(
+            ponte_leitura
+                .chamar(
+                    "proxies".to_owned(),
+                    "listar_provedores".to_owned(),
+                    Map::new()
+                )
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(403)
+        );
 
         // Token só execução bloqueia cofre e leituras de servidor/conectores.
         let ponte_exec = PonteCodeMode {
@@ -2394,6 +2415,26 @@ mod tests_muse {
                 .err()
                 .map(|e| e.status),
             Some(403)
+        );
+        assert_eq!(
+            ponte_exec
+                .chamar("proxies".to_owned(), "listar".to_owned(), Map::new())
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(403)
+        );
+        assert_eq!(
+            ponte_exec
+                .chamar(
+                    "proxies".to_owned(),
+                    "listar_provedores".to_owned(),
+                    Map::new()
+                )
+                .await
+                .err()
+                .map(|e| e.status),
+            Some(501)
         );
         assert_eq!(
             ponte_exec

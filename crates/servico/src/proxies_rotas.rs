@@ -3916,6 +3916,8 @@ impl nucleo_mcp::mcp::PortaFerramentaMcp for PortaProxiesMcp {
                     }
                 }
                 "listar_provedores" => {
+                    let _chamador =
+                        crate::admin_chat::verificar_chamador_admin_chat(&srv, ctx).await?;
                     let provedores = crate::proxies_provedores::listar_provedores_json(pool)
                         .await
                         .map_err(erro_api_para_recusa)?;

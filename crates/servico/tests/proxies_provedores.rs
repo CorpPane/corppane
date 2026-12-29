@@ -15,15 +15,25 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use nucleo_arquivos_eventos::c5::arquivos_e_previas::ContextoAutorizacaoC5;
+use nucleo_arquivos_eventos::c5::cofre_externo::{
+    FutCofreExterno, ItemProtonResumo, ReferenciaProtonPass, ResolvedorCofreExterno,
+    ResultadoTesteProton,
+};
+use nucleo_arquivos_eventos::c5::repositorio::{
+    EscopoChaveC5, EscopoCofreC5, PedidoCriarCofre, PedidoSalvarChave, ProvedorCofre,
+    RepositorioC5,
+};
 use nucleo_fundacao::Recusa;
 use nucleo_fundacao::ssrf::{
     ConectorTransporte, DestinoPinado, FluxoHttp, FutConectar, ResolvedorDns,
 };
-use nucleo_mcp::mcp::ContextoChamadaMcp;
+use nucleo_mcp::mcp::{ContextoChamadaMcp, ContextoExternoMcp, EscopoMcpExterno};
 use serde_json::{Value, json};
 use servico::config::{AreaConfig, Config, Limites, Papel, TipoAtor, Token};
 use servico::nucleo::estado::{ConfigNucleoDominio, NucleoDominio};
-use servico::proxies_provedores::sincronizar_provedor_com;
+use servico::proxies_provedores::{sincronizar_provedor_com, sincronizar_provedor_com_c5};
+use zeroize::Zeroizing;
 use servico::retencao::Retencao;
 use servico::seguranca::Par;
 use servico::{Srv, montar_app, util};
@@ -666,4 +676,490 @@ async fn provedor_proxy_seller_cofre_sync_dedup_adocao_e_sigilo() {
         .await
         .unwrap();
     assert_eq!(total_depois, 5);
+}
+
+#[derive(Debug)]
+struct ResolvedorProtonFake {
+    esperado_cofre: &'static str,
+    esperado_item: &'static str,
+    esperado_campo: &'static str,
+    segredo: &'static str,
+}
+
+impl ResolvedorCofreExterno for ResolvedorProtonFake {
+    fn testar_proton<'a>(
+        &'a self,
+        _credencial: &'a str,
+        _cofres_visiveis: &'a [String],
+    ) -> FutCofreExterno<'a, ResultadoTesteProton> {
+        Box::pin(async {
+            Ok(ResultadoTesteProton {
+                ok: true,
+                cli_encontrado: true,
+                cli_versao: Some("fake-1.0".to_owned()),
+                cofres: Vec::new(),
+                detalhe: "ok".to_owned(),
+            })
+        })
+    }
+
+    fn listar_itens_proton<'a>(
+        &'a self,
+        _credencial: &'a str,
+        _cofres_visiveis: &'a [String],
+    ) -> FutCofreExterno<'a, Vec<ItemProtonResumo>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn resolver_referencia_proton<'a>(
+        &'a self,
+        _credencial: &'a str,
+        _cofres_visiveis: &'a [String],
+        referencia: &'a ReferenciaProtonPass,
+    ) -> FutCofreExterno<'a, Zeroizing<String>> {
+        let ok = referencia.cofre == self.esperado_cofre
+            && referencia.item == self.esperado_item
+            && referencia.campo == self.esperado_campo;
+        let seg = self.segredo.to_owned();
+        Box::pin(async move {
+            assert!(ok, "referência Proton inesperada");
+            Ok(Zeroizing::new(seg))
+        })
+    }
+
+    fn criar_item_proton<'a>(
+        &'a self,
+        _credencial: &'a str,
+        _cofres_visiveis: &'a [String],
+        _titulo: &'a str,
+        _campo: &'a str,
+        _valor: &'a str,
+        _nota: &'a str,
+    ) -> FutCofreExterno<'a, ReferenciaProtonPass> {
+        Box::pin(async {
+            ReferenciaProtonPass::parsear("pass://CorpPane/ProxySeller/api_key")
+        })
+    }
+}
+
+async fn subir_mock_revisao(corpo_isp: Arc<Mutex<String>>) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let porta = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let st = Arc::clone(&corpo_isp);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req_txt = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = req_txt
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let (status_line, body) = if !path.contains(API_KEY_TESTE) {
+                    (
+                        "HTTP/1.1 403 Forbidden",
+                        r#"{"status":"error","errors":[{"message":"Unauthorized"}]}"#.to_owned(),
+                    )
+                } else {
+                    ("HTTP/1.1 200 OK", st.lock().unwrap().clone())
+                };
+                let resp = format!(
+                    "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    porta
+}
+
+#[tokio::test]
+async fn provedor_ajustes_revisao_cofre_externo_colisao_fallback_e_authz() {
+    let amb = subir().await;
+    let auth_ana = format!("Bearer {TOK_ANA}");
+    let agora = util::agora_unix();
+    let n3 = ContextoAutorizacaoC5::admin_valido(true);
+
+    // 1. Achado #1 (Proton Pass referencia_externa + resolução por chave_cofre_id sem colisão por nome)
+    let fake_proton: Arc<dyn ResolvedorCofreExterno> = Arc::new(ResolvedorProtonFake {
+        esperado_cofre: "CorpPane",
+        esperado_item: "ProxySeller",
+        esperado_campo: "api_key",
+        segredo: API_KEY_TESTE,
+    });
+    let c5_com_proton = RepositorioC5::abrir_sobre_esquema_oficial(
+        amb.nucleo.bancos.nucleo.pool.clone(),
+        amb.nucleo.bancos.eventos.pool.clone(),
+    )
+    .await
+    .unwrap()
+    .com_resolvedor_externo(fake_proton);
+
+    let cofre_proton = c5_com_proton
+        .criar_cofre(
+            &n3,
+            ANA,
+            true,
+            &amb.nucleo.cofre,
+            &PedidoCriarCofre {
+                nome: "Proton Proxies".to_owned(),
+                provedor: ProvedorCofre::ProtonPass,
+                escopo: EscopoCofreC5::Time,
+                prioridade: 50,
+                credencial: Some(
+                    "pst_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa::teste"
+                        .to_owned(),
+                ),
+                cofres_visiveis: vec!["CorpPane".to_owned()],
+                lista_acesso: Vec::new(),
+            },
+            Some(true),
+            agora,
+        )
+        .await
+        .expect("criar cofre proton");
+
+    let chave_proton = c5_com_proton
+        .salvar_chave_cofre(
+            &n3,
+            ANA,
+            true,
+            &amb.nucleo.cofre,
+            &PedidoSalvarChave {
+                nome: "PROXY_SELLER_DUP".to_owned(),
+                escopo: EscopoChaveC5::Time,
+                dono_ou_app_id: None,
+                cofre_id: cofre_proton.id.clone(),
+                valor: "pass://CorpPane/ProxySeller/api_key".to_owned(),
+                servico: "proxy_seller".to_owned(),
+                finalidade: "sync proton".to_owned(),
+                expira_em: None,
+            },
+            agora,
+        )
+        .await
+        .expect("salvar chave proton");
+
+    // Cria também uma chave pessoal com o MESMO nome (`PROXY_SELLER_DUP`) contendo chave errada
+    // para provar que `abrir_api_key_cofre_com` abre exatamente `chave_cofre_id` sem colisão por nome.
+    let cofre_pessoal_ana = c5_com_proton
+        .criar_cofre(
+            &n3,
+            ANA,
+            true,
+            &amb.nucleo.cofre,
+            &PedidoCriarCofre {
+                nome: "Pessoal Ana".to_owned(),
+                provedor: ProvedorCofre::LocalHkdf,
+                escopo: EscopoCofreC5::Pessoal,
+                prioridade: 10,
+                credencial: None,
+                cofres_visiveis: Vec::new(),
+                lista_acesso: Vec::new(),
+            },
+            None,
+            agora,
+        )
+        .await
+        .expect("criar cofre pessoal");
+    c5_com_proton
+        .salvar_chave_cofre(
+            &n3,
+            ANA,
+            true,
+            &amb.nucleo.cofre,
+            &PedidoSalvarChave {
+                nome: "PROXY_SELLER_DUP".to_owned(),
+                escopo: EscopoChaveC5::Pessoal,
+                dono_ou_app_id: Some(ANA.to_owned()),
+                cofre_id: cofre_pessoal_ana.id,
+                valor: "ChaveErradaPessoal999".to_owned(),
+                servico: "proxy_seller".to_owned(),
+                finalidade: "conflito de nome".to_owned(),
+                expira_em: None,
+            },
+            agora,
+        )
+        .await
+        .expect("salvar chave pessoal conflitante");
+
+    // Mock com:
+    // - dois itens com os MESMOS 8 alfanuméricos finais ("deadbeef") -> testa colisão no mesmo lote (Achado #2)
+    // - um item APENAS com port_http ("8080") -> testa fallback socks5h -> http (Achado #3)
+    // - um item APENAS com port_socks ("1080") -> testa fallback http -> socks5h (Achado #3)
+    let corpo_lote = Arc::new(Mutex::new(
+        r#"{"status":"success","data":{"items":[
+          {"id":"aaaa1111deadbeef","order_number":"C1","ip":"79.127.208.74","port_http":"50100","port_socks":"50101","login":"col_u1","password":"p1","country":"Brazil","status":"Active"},
+          {"id":"bbbb2222deadbeef","order_number":"C1","ip":"79.127.208.74","port_http":"50100","port_socks":"50101","login":"col_u2","password":"p2","country":"Brazil","status":"Active"},
+          {"id":"cccc3333http0001","order_number":"C2","ip":"181.215.11.212","port_http":"8080","login":"only_http","password":"p3","country":"Brazil","status":"Active"}
+        ]},"errors":[]}"#
+            .to_owned(),
+    ));
+    let mock_porta = subir_mock_revisao(Arc::clone(&corpo_lote)).await;
+    let base_mock = format!("http://proxy-seller.com:{mock_porta}/personal/api/v2");
+
+    // Conecta Provedor A apontando para a chave Proton Pass (`protocolo_padrao = socks5h`).
+    let r_a = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies/provedores",
+        &[
+            ("Authorization", &auth_ana),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "prov-revisao-a-1"),
+        ],
+        Some(&json!({
+            "provedor": "proxy_seller",
+            "nome": "PS Proton A",
+            "chave_cofre_id": chave_proton.id,
+            "protocolo_padrao": "socks5h",
+            "tipos": ["isp"],
+            "sincronizar_agora": false
+        })),
+    )
+    .await;
+    assert_eq!(r_a.status, 201, "resp={}", r_a.bruto);
+    let prov_a_id = r_a.json["provedor"]["id"].as_str().unwrap().to_owned();
+
+    let (_, res_a) = sincronizar_provedor_com_c5(
+        &amb.srv,
+        &amb.nucleo,
+        &c5_com_proton,
+        &prov_a_id,
+        ANA,
+        false,
+        &base_mock,
+        &DnsPublicoFalso,
+        &ConectorMockLocal(mock_porta),
+        false,
+    )
+    .await
+    .expect("sync via Proton Pass deve resolver referencia_externa e ignorar chave pessoal homônima");
+    assert_eq!(res_a.criados, 3, "dois itens colidindo sufixo + 1 HTTP-only devem virar 3 proxies");
+    assert_eq!(res_a.atualizados, 0);
+
+    // Achado #2 (mesmo lote): ambos os itens terminados em "deadbeef" existem com slugs livres distintos
+    let slugs_col: Vec<String> = sqlx::query_scalar(
+        "SELECT slug FROM proxies_conectados WHERE slug LIKE 'ps-isp-br-deadbeef%' ORDER BY slug ASC",
+    )
+    .fetch_all(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+    assert_eq!(
+        slugs_col,
+        vec![
+            "ps-isp-br-deadbeef".to_owned(),
+            "ps-isp-br-deadbeef-2".to_owned()
+        ]
+    );
+
+    // Achado #3 (fallback socks5h -> http): item só com port_http=8080 gravou protocolo='http' e porta=8080
+    let (proto_http_only, porta_http_only): (String, i64) = sqlx::query_as(
+        "SELECT protocolo, porta FROM proxies_conectados WHERE slug = 'ps-isp-br-http0001'",
+    )
+    .fetch_one(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+    assert_eq!(proto_http_only, "http");
+    assert_eq!(porta_http_only, 8080);
+
+    // 2. Achado #2 (roubo de vínculo entre provedores) + Achado #3 (fallback http -> socks5h)
+    let px_a_antes: String = sqlx::query_scalar(
+        "SELECT proxy_id FROM proxies_provedor_itens WHERE provedor_id = ?1 AND item_externo_id = 'aaaa1111deadbeef'",
+    )
+    .bind(&prov_a_id)
+    .fetch_one(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+
+    *corpo_lote.lock().unwrap() = r#"{"status":"success","data":{"items":[
+      {"id":"aaaa1111deadbeef","order_number":"C1","ip":"79.127.208.74","port_http":"50100","port_socks":"50101","login":"col_u1_b","password":"p1b","country":"Brazil","status":"Active"},
+      {"id":"dddd4444sock0001","order_number":"C3","ip":"185.187.233.127","port_socks":"1080","login":"only_socks","password":"p4","country":"Brazil","status":"Active"}
+    ]},"errors":[]}"#
+        .to_owned();
+
+    let r_b = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies/provedores",
+        &[
+            ("Authorization", &auth_ana),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "prov-revisao-b-1"),
+        ],
+        Some(&json!({
+            "provedor": "proxy_seller",
+            "nome": "PS Local B",
+            "api_key": API_KEY_TESTE,
+            "protocolo_padrao": "http",
+            "tipos": ["isp"],
+            "sincronizar_agora": false
+        })),
+    )
+    .await;
+    assert_eq!(r_b.status, 201, "resp={}", r_b.bruto);
+    let prov_b_id = r_b.json["provedor"]["id"].as_str().unwrap().to_owned();
+
+    let (_, res_b) = sincronizar_provedor_com(
+        &amb.srv,
+        &amb.nucleo,
+        &prov_b_id,
+        ANA,
+        false,
+        &base_mock,
+        &DnsPublicoFalso,
+        &ConectorMockLocal(mock_porta),
+        false,
+    )
+    .await
+    .expect("sync provedor B");
+    assert_eq!(res_b.criados, 2, "provedor B não pode roubar proxy do provedor A");
+
+    let px_a_depois: String = sqlx::query_scalar(
+        "SELECT proxy_id FROM proxies_provedor_itens WHERE provedor_id = ?1 AND item_externo_id = 'aaaa1111deadbeef'",
+    )
+    .bind(&prov_a_id)
+    .fetch_one(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+    let px_b_depois: String = sqlx::query_scalar(
+        "SELECT proxy_id FROM proxies_provedor_itens WHERE provedor_id = ?1 AND item_externo_id = 'aaaa1111deadbeef'",
+    )
+    .bind(&prov_b_id)
+    .fetch_one(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+    assert_eq!(px_a_antes, px_a_depois, "vínculo do provedor A deve permanecer intacto");
+    assert_ne!(px_a_depois, px_b_depois, "provedor B deve criar proxy próprio com slug livre");
+
+    // Achado #3 (fallback http -> socks5h): item só com port_socks=1080 gravou protocolo='socks5h' e porta=1080
+    let (proto_socks_only, porta_socks_only): (String, i64) = sqlx::query_as(
+        "SELECT protocolo, porta FROM proxies_conectados WHERE slug = 'ps-isp-br-sock0001'",
+    )
+    .fetch_one(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+    assert_eq!(proto_socks_only, "socks5h");
+    assert_eq!(porta_socks_only, 1080);
+
+    // 3. Achado #4: MCP orq_proxies(acao="listar_provedores") bloqueia não-admin, MCP externo e rotina
+    sqlx::query(
+        "INSERT INTO conversas \
+         (id, email, area_trabalho, agente, sessao, titulo, estado, criado_em, atualizado_em) \
+         VALUES \
+         (44, ?1, 'trabalho', 'claude', 'sess-rotina-px', 'Rotina PX', 'ativa', ?3, ?3), \
+         (99, ?2, 'trabalho', 'claude', 'sess-bia-px', 'Bia PX', 'ativa', ?3, ?3)",
+    )
+    .bind(ANA_EMAIL)
+    .bind(BIA_EMAIL)
+    .bind(agora)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO rotinas_so \
+         (email, slug, nome, cron, conversa_id, area_trabalho, criado_em, atualizado_em) \
+         VALUES (?1, 'rotina-px-teste', 'Rotina PX', '0 * * * *', 44, 'trabalho', ?2, ?2)",
+    )
+    .bind(ANA_EMAIL)
+    .bind(agora)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+
+    let rpc_listar_prov = json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+            "name": "orq_proxies",
+            "arguments": { "acao": "listar_provedores" }
+        }
+    });
+
+    // Não-admin (Bia) -> recusado sem vazar metadados
+    let ctx_bia = ContextoChamadaMcp {
+        email: BIA_EMAIL.to_owned(),
+        nome: "Bia".to_owned(),
+        usuario: BIA.to_owned(),
+        conversa_id: 99,
+        funcionario_id: 0,
+        externo: None,
+        ferramentas_permitidas: None,
+    };
+    let resp_bia = amb
+        .nucleo
+        .mcp
+        .atender_bytes(&ctx_bia, rpc_listar_prov.to_string().as_bytes())
+        .await;
+    let corpo_bia = resp_bia.corpo.unwrap();
+    assert_eq!(corpo_bia["result"]["isError"], true, "não-admin não pode listar provedores: {corpo_bia}");
+    assert!(!corpo_bia.to_string().contains("PS Proton A"));
+
+    // Token MCP externo (mesmo com escopo Execucao + Leitura) -> recusado sem vazar metadados
+    let ctx_ext = ContextoChamadaMcp {
+        email: ANA_EMAIL.to_owned(),
+        nome: "Ana".to_owned(),
+        usuario: ANA.to_owned(),
+        conversa_id: 42,
+        funcionario_id: 0,
+        externo: Some(ContextoExternoMcp {
+            token_id: "mcptok_px_ext".to_owned(),
+            nome_token: "Externo".to_owned(),
+            area_id: "trabalho".to_owned(),
+            escopos: vec![EscopoMcpExterno::Leitura, EscopoMcpExterno::Execucao],
+        }),
+        ferramentas_permitidas: None,
+    };
+    let resp_ext = amb
+        .nucleo
+        .mcp
+        .atender_bytes(&ctx_ext, rpc_listar_prov.to_string().as_bytes())
+        .await;
+    let corpo_ext = resp_ext.corpo.unwrap();
+    assert_eq!(corpo_ext["result"]["isError"], true, "MCP externo não pode listar provedores: {corpo_ext}");
+    assert!(!corpo_ext.to_string().contains("PS Proton A"));
+
+    // Rotina automática -> recusada sem vazar metadados
+    let ctx_rotina = ContextoChamadaMcp {
+        email: ANA_EMAIL.to_owned(),
+        nome: "Ana".to_owned(),
+        usuario: ANA.to_owned(),
+        conversa_id: 44,
+        funcionario_id: 0,
+        externo: None,
+        ferramentas_permitidas: None,
+    };
+    let resp_rot = amb
+        .nucleo
+        .mcp
+        .atender_bytes(&ctx_rotina, rpc_listar_prov.to_string().as_bytes())
+        .await;
+    let corpo_rot = resp_rot.corpo.unwrap();
+    assert_eq!(corpo_rot["result"]["isError"], true, "rotina não pode listar provedores: {corpo_rot}");
+    assert!(!corpo_rot.to_string().contains("PS Proton A"));
+
+    // Admin local ativo -> permitido
+    let ctx_ana = ContextoChamadaMcp {
+        email: ANA_EMAIL.to_owned(),
+        nome: "Ana".to_owned(),
+        usuario: ANA.to_owned(),
+        conversa_id: 42,
+        funcionario_id: 0,
+        externo: None,
+        ferramentas_permitidas: None,
+    };
+    let resp_ana = amb
+        .nucleo
+        .mcp
+        .atender_bytes(&ctx_ana, rpc_listar_prov.to_string().as_bytes())
+        .await;
+    let corpo_ana = resp_ana.corpo.unwrap();
+    assert_ne!(corpo_ana["result"]["isError"], true, "admin local deve listar provedores: {corpo_ana}");
+    assert!(corpo_ana.to_string().contains("PS Proton A"));
+    assert!(corpo_ana.to_string().contains("PS Local B"));
 }

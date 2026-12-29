@@ -2148,6 +2148,70 @@ impl RepositorioC5 {
             .await
     }
 
+    /// Abre o valor de uma chave do Cofre diretamente pelo `chave_id` para uso interno do
+    /// servidor em integração administrativa (ex.: sincronização de provedores de proxy).
+    /// Suporta `secreto_local` (HKDF) e `referencia_externa` (Proton Pass via `resolvedor_externo`).
+    /// Rejeita chaves expiradas e impede que terceiros abram chaves de escopo `pessoal`,
+    /// resolvendo sempre pelo `chave_id` exato (sem colisão por nome) e auditando sem valor.
+    pub async fn abrir_chave_por_id_para_integracao(
+        &self,
+        cofre_hkdf: &Cofre,
+        chave_id: &str,
+        pessoa: &str,
+        finalidade: &str,
+        agora_s: i64,
+    ) -> Result<Zeroizing<String>, ErroC5> {
+        let id = validar_identificador_simples(chave_id, "chave_id", 128)?;
+        let pessoa_ok = validar_identificador_simples(pessoa, "pessoa", 128)?;
+        let resultado = async {
+            let linha: Option<(String, String, String, String, String)> = sqlx::query_as(
+                "SELECT escopo, dono_ou_app_id, cofre_id, tipo_valor, valor_enc \
+                   FROM chaves_cofre \
+                  WHERE id = ?1 AND (expira_em IS NULL OR expira_em > ?2) \
+                  LIMIT 1",
+            )
+            .bind(&id)
+            .bind(agora_s)
+            .fetch_optional(&self.pool_nucleo)
+            .await
+            .map_err(|e| mapear_erro_sqlx("abrir_chave_por_id_para_integracao", e))?;
+            let Some((escopo_raw, dono, cofre_id, tipo_valor_raw, valor_enc)) = linha else {
+                return Err(ErroC5::nao_encontrado(
+                    "chave.nao_encontrada",
+                    "Chave de API vinculada não existe mais ou expirou no Cofre.",
+                ));
+            };
+            let escopo = EscopoChaveC5::parsear(&escopo_raw)?;
+            if escopo == EscopoChaveC5::Pessoal && !dono.eq_ignore_ascii_case(&pessoa_ok) {
+                return Err(ErroC5::proibido(
+                    "chave.acesso_negado",
+                    "Chave pessoal vinculada só pode ser aberta pelo próprio titular.",
+                ));
+            }
+            let tipo_valor = TipoValorChave::parsear(&tipo_valor_raw)?;
+            self.abrir_valor_da_linha(cofre_hkdf, &cofre_id, escopo, &dono, tipo_valor, &valor_enc)
+                .await
+        }
+        .await;
+        let (res_txt, motivo) = match &resultado {
+            Ok(_) => ("resolvida", String::new()),
+            Err(e) => ("negada", e.codigo.clone()),
+        };
+        self.auditar_item(EntradaAuditoriaC5 {
+            categoria: "chave".to_owned(),
+            pessoa: pessoa_ok,
+            area_id: String::new(),
+            acao: "usar_integracao".to_owned(),
+            alvo: id,
+            motivo,
+            resultado: res_txt.to_owned(),
+            detalhes: json!({ "como": finalidade }),
+            criado_em: agora_s,
+        })
+        .await;
+        resultado
+    }
+
     async fn abrir_item_conector_sem_auditoria(
         &self,
         cofre_hkdf: &Cofre,

@@ -1231,6 +1231,10 @@ async fn onda3_ns15_ns14_ns18_m08_e_ns10_ns13_no_servidor_mcp() {
         Some(EscopoMcpExterno::Leitura)
     );
     assert_eq!(
+        escopo_exigido_externo("proxies", &json!({ "acao": "listar_provedores" })),
+        Some(EscopoMcpExterno::Execucao)
+    );
+    assert_eq!(
         escopo_exigido_externo("proxies", &json!({})),
         Some(EscopoMcpExterno::Execucao)
     );

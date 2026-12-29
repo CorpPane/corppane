@@ -930,7 +930,7 @@ pub fn catalogo_ferramentas_proxies(prefixo: &str) -> Vec<DefinicaoFerramentaMcp
     vec![def_tool(
         prefixo,
         "proxies",
-        "Proxies conectados do CorpPane (listar, status, testar, testar_todos, criar, atualizar, remover, requisitar HTTP/HTTPS via proxy, abrir_tunel loopback local, listar_tuneis, fechar_tunel, listar_provedores, conectar_provedor, sincronizar_provedor, remover_provedor). Mutações exigem administrador em conversa local (nunca MCP externo) e passam por Por ti › Envios (S-24) ou modo direto se habilitado em Configurações. Prefira chave_cofre_id/senha_cofre ou *_env_arquivo+*_env_chave; credenciais nunca são expostas ao agente.",
+        "Proxies conectados do CorpPane (listar, status, testar, testar_todos, criar, atualizar, remover, requisitar HTTP/HTTPS via proxy, abrir_tunel loopback local, listar_tuneis, fechar_tunel, listar_provedores, conectar_provedor, sincronizar_provedor, remover_provedor). listar_provedores e mutações exigem administrador em conversa local (nunca MCP externo); mutações passam por Por ti › Envios (S-24) ou modo direto se habilitado em Configurações. Prefira chave_cofre_id/senha_cofre ou *_env_arquivo+*_env_chave; credenciais nunca são expostas ao agente.",
         json!({
             "type": "object",
             "properties": Value::Object(props),

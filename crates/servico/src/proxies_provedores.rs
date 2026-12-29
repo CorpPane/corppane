@@ -28,9 +28,9 @@ use axum::extract::{Extension, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::future::join_all;
-use nucleo_arquivos_eventos::c5::PapelConta;
-use nucleo_arquivos_eventos::c5::arquivos_e_previas::EscopoAcessoConta;
+use nucleo_arquivos_eventos::c5::repositorio::RepositorioC5;
 use nucleo_fundacao::Recusa;
+use nucleo_fundacao::cofre::Cofre;
 use nucleo_fundacao::ssrf::{
     ConectorTransporte, OpcoesPostHttp, ResolvedorDns, ResolvedorSistema,
     requisitar_http_seguro_com,
@@ -730,14 +730,18 @@ async fn localizar_chave_cofre_por_id_ou_nome(
     chave_id: Option<&str>,
     chave_nome: Option<&str>,
 ) -> Result<String, ErroApi> {
+    let agora = agora_s();
     if let Some(id) = chave_id.map(str::trim).filter(|s| !s.is_empty()) {
         let row: Option<(String, String)> = sqlx::query_as(
             "SELECT id, escopo FROM chaves_cofre \
-             WHERE id = ?1 AND (escopo IN ('time', 'restrito') OR (escopo = 'pessoal' AND lower(dono_ou_app_id) = lower(?2))) \
+             WHERE id = ?1 \
+               AND (expira_em IS NULL OR expira_em > ?3) \
+               AND (escopo IN ('time', 'restrito') OR (escopo = 'pessoal' AND lower(dono_ou_app_id) = lower(?2))) \
              LIMIT 1",
         )
         .bind(id)
         .bind(pessoa)
+        .bind(agora)
         .fetch_optional(pool)
         .await
         .map_err(|e| ErroApi::interno(&format!("chaves_cofre obter id: {e}")))?;
@@ -748,11 +752,14 @@ async fn localizar_chave_cofre_por_id_ou_nome(
     if let Some(nome) = chave_nome.map(str::trim).filter(|s| !s.is_empty()) {
         let row: Option<String> = sqlx::query_scalar(
             "SELECT id FROM chaves_cofre \
-             WHERE nome = ?1 AND (escopo IN ('time', 'restrito') OR (escopo = 'pessoal' AND lower(dono_ou_app_id) = lower(?2))) \
+             WHERE nome = ?1 \
+               AND (expira_em IS NULL OR expira_em > ?3) \
+               AND (escopo IN ('time', 'restrito') OR (escopo = 'pessoal' AND lower(dono_ou_app_id) = lower(?2))) \
              ORDER BY CASE escopo WHEN 'pessoal' THEN 0 WHEN 'restrito' THEN 1 ELSE 2 END ASC LIMIT 1",
         )
         .bind(nome)
         .bind(pessoa)
+        .bind(agora)
         .fetch_optional(pool)
         .await
         .map_err(|e| ErroApi::interno(&format!("chaves_cofre obter nome: {e}")))?;
@@ -765,79 +772,72 @@ async fn localizar_chave_cofre_por_id_ou_nome(
     ))
 }
 
-async fn abrir_api_key_cofre(
-    nucleo: &NucleoDominio,
+pub async fn abrir_api_key_cofre_com(
+    c5: &RepositorioC5,
+    cofre: &Cofre,
     pessoa: &str,
     chave_cofre_id: &str,
 ) -> Result<Zeroizing<String>, ErroApi> {
-    let pool = &nucleo.bancos.nucleo.pool;
-    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
-        "SELECT nome, escopo, dono_ou_app_id, tipo_valor, valor_enc \
-         FROM chaves_cofre WHERE id = ?1 LIMIT 1",
-    )
-    .bind(chave_cofre_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| ErroApi::interno(&format!("chaves_cofre ler provedor: {e}")))?;
-    let Some((nome, escopo, dono, tipo_valor, valor_enc)) = row else {
-        return Err(ErroApi::novo(
-            422,
-            "proxy.chave_cofre_ausente",
-            "Chave de API vinculada ao provedor não existe mais no Cofre.",
-            false,
-        ));
-    };
-    if tipo_valor == "secreto_local" {
-        let ec = crate::agentes_contas::escopo_cofre_chave(&escopo, &dono);
-        let aberto = nucleo
-            .cofre
-            .abrir_no_escopo(&ec, &valor_enc)
-            .ok_or_else(|| {
-                ErroApi::novo(
-                    503,
-                    "proxy.chave_cofre_ilegivel",
-                    "Chave de API no Cofre não pôde ser aberta (verifique a chave mestra).",
-                    false,
-                )
-            })?;
-        return validar_api_key_bruta(&aberto);
-    }
-    // Chave externa (ex.: Proton Pass): resolve por nome pelo motor C5.
-    let res = nucleo
-        .c5
-        .resolver_chave_por_nome(
+    let valor = c5
+        .abrir_chave_por_id_para_integracao(
+            cofre,
+            chave_cofre_id,
             pessoa,
-            PapelConta::Administrador,
-            EscopoAcessoConta::Completo,
-            &nucleo.cofre,
-            &nome,
+            "proxies:provedor",
             agora_s(),
         )
         .await
-        .map_err(|e| {
-            ErroApi::novo(
+        .map_err(|e| match e.codigo.as_str() {
+            "chave.nao_encontrada" => ErroApi::novo(
+                422,
+                "proxy.chave_cofre_ausente",
+                "Chave de API vinculada ao provedor não existe mais ou expirou no Cofre.",
+                false,
+            ),
+            "chave.acesso_negado" => {
+                ErroApi::novo(403, "proxy.chave_cofre_proibida", &e.mensagem, false)
+            }
+            "chave.decifragem_falhou" => ErroApi::novo(
+                503,
+                "proxy.chave_cofre_ilegivel",
+                "Chave de API no Cofre não pôde ser aberta (verifique a chave mestra).",
+                false,
+            ),
+            "chave.referencia_externa" => ErroApi::novo(
+                501,
+                "proxy.chave_cofre_externa_nao_suportada",
+                &e.mensagem,
+                false,
+            ),
+            _ => ErroApi::novo(
                 502,
                 "proxy.chave_cofre_externa_erro",
-                &format!("Não foi possível abrir a chave no Cofre externo: {}", e.mensagem),
-                true,
-            )
+                &format!(
+                    "Não foi possível abrir a chave no Cofre externo: {}",
+                    e.mensagem
+                ),
+                e.pode_repetir,
+            ),
         })?;
-    validar_api_key_bruta(&res.valor_aberto)
+    validar_api_key_bruta(valor.as_str())
 }
 
 async fn listar_chaves_cofre_elegiveis(
     pool: &SqlitePool,
     pessoa: &str,
 ) -> Result<Vec<Value>, ErroApi> {
+    let agora = agora_s();
     let rows = sqlx::query(
         "SELECT id, nome, escopo, servico, sufixo_mascarado, tipo_valor \
          FROM chaves_cofre \
-         WHERE escopo IN ('time', 'restrito') \
-            OR (escopo = 'pessoal' AND lower(dono_ou_app_id) = lower(?1)) \
+         WHERE (expira_em IS NULL OR expira_em > ?2) \
+           AND (escopo IN ('time', 'restrito') \
+                OR (escopo = 'pessoal' AND lower(dono_ou_app_id) = lower(?1))) \
          ORDER BY CASE WHEN lower(servico) = 'proxy_seller' OR lower(nome) LIKE '%proxy%' THEN 0 ELSE 1 END ASC, nome ASC \
          LIMIT 200",
     )
     .bind(pessoa)
+    .bind(agora)
     .fetch_all(pool)
     .await
     .map_err(|e| ErroApi::interno(&format!("chaves_cofre listar provedor: {e}")))?;
@@ -1053,6 +1053,32 @@ fn formatar_metadados_item(
     (nome, regiao, notas)
 }
 
+/// Resolve o par `(protocolo_efetivo, porta)` mantendo sempre o protocolo compatível
+/// com a porta realmente disponível no item remoto (evita gravar `socks5h` numa porta HTTP
+/// ou `http` numa porta SOCKS5).
+fn resolver_protocolo_e_porta(
+    protocolo_padrao: ProtocoloProxy,
+    porta_http: Option<u16>,
+    porta_socks: Option<u16>,
+) -> Option<(ProtocoloProxy, u16)> {
+    match protocolo_padrao {
+        ProtocoloProxy::Http | ProtocoloProxy::Https => {
+            if let Some(p) = porta_http {
+                Some((protocolo_padrao, p))
+            } else {
+                porta_socks.map(|p| (ProtocoloProxy::Socks5h, p))
+            }
+        }
+        ProtocoloProxy::Socks5h | ProtocoloProxy::Socks5 => {
+            if let Some(p) = porta_socks {
+                Some((protocolo_padrao, p))
+            } else {
+                porta_http.map(|p| (ProtocoloProxy::Http, p))
+            }
+        }
+    }
+}
+
 /// Sincroniza um provedor conectado (injetável para testes offline determinísticos).
 #[allow(clippy::too_many_arguments)]
 pub async fn sincronizar_provedor_com(
@@ -1066,11 +1092,41 @@ pub async fn sincronizar_provedor_com(
     conector: &dyn ConectorTransporte,
     exigir_porta_padrao: bool,
 ) -> Result<(RegistroProvedorProxy, ResumoSyncProvedor), ErroApi> {
+    sincronizar_provedor_com_c5(
+        srv,
+        nucleo,
+        &nucleo.c5,
+        provedor_id,
+        pessoa,
+        testar_apos,
+        base_url,
+        dns,
+        conector,
+        exigir_porta_padrao,
+    )
+    .await
+}
+
+/// Variante com `RepositorioC5` injetável (permite testar resolução de chaves externas
+/// do Proton Pass ponta a ponta sem `pass-cli` real).
+#[allow(clippy::too_many_arguments)]
+pub async fn sincronizar_provedor_com_c5(
+    srv: &Srv,
+    nucleo: &NucleoDominio,
+    c5: &RepositorioC5,
+    provedor_id: &str,
+    pessoa: &str,
+    testar_apos: bool,
+    base_url: &str,
+    dns: &dyn ResolvedorDns,
+    conector: &dyn ConectorTransporte,
+    exigir_porta_padrao: bool,
+) -> Result<(RegistroProvedorProxy, ResumoSyncProvedor), ErroApi> {
     let pool = &nucleo.bancos.nucleo.pool;
     let prov = obter_provedor_db(pool, provedor_id)
         .await?
         .ok_or_else(|| ErroApi::nao_encontrado("Provedor de proxy não encontrado."))?;
-    let api_key = abrir_api_key_cofre(nucleo, pessoa, &prov.chave_cofre_id).await?;
+    let api_key = abrir_api_key_cofre_com(c5, &nucleo.cofre, pessoa, &prov.chave_cofre_id).await?;
 
     let busca = buscar_proxy_seller_com(
         base_url,
@@ -1107,7 +1163,7 @@ pub async fn sincronizar_provedor_com(
     let mut ids_desligados: Vec<String> = Vec::new();
 
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| ErroApi::interno(&format!("proxies sync tx: {e}")))?;
 
@@ -1122,6 +1178,7 @@ pub async fn sincronizar_provedor_com(
     let mapa_prev: HashMap<String, String> = prev_rows.into_iter().collect();
 
     let mut vistos_externos: HashSet<String> = HashSet::new();
+    let mut proxies_tratados_no_lote: HashSet<String> = HashSet::new();
     let mut contador_tipo: HashMap<String, usize> = HashMap::new();
 
     for it in &itens {
@@ -1132,13 +1189,9 @@ pub async fn sincronizar_provedor_com(
             .or_insert(1);
         let idx_atual = *idx;
 
-        let porta = match prov.protocolo_padrao {
-            ProtocoloProxy::Http => it.porta_http.or(it.porta_socks),
-            ProtocoloProxy::Socks5h | ProtocoloProxy::Socks5 | ProtocoloProxy::Https => {
-                it.porta_socks.or(it.porta_http)
-            }
-        };
-        let Some(porta) = porta else {
+        let Some((protocolo_efetivo, porta)) =
+            resolver_protocolo_e_porta(prov.protocolo_padrao, it.porta_http, it.porta_socks)
+        else {
             continue;
         };
         let (nome, regiao, notas) = formatar_metadados_item(it, idx_atual);
@@ -1159,7 +1212,9 @@ pub async fn sincronizar_provedor_com(
 
         // 1) Tenta achar pelo vínculo existente em `proxies_provedor_itens`.
         let mut existente_id: Option<String> = None;
-        if let Some(pid) = mapa_prev.get(&it.item_externo_id) {
+        if let Some(pid) = mapa_prev.get(&it.item_externo_id)
+            && !proxies_tratados_no_lote.contains(pid)
+        {
             let vivo: Option<String> =
                 sqlx::query_scalar("SELECT id FROM proxies_conectados WHERE id = ?1 LIMIT 1")
                     .bind(pid)
@@ -1168,16 +1223,28 @@ pub async fn sincronizar_provedor_com(
                     .map_err(|e| ErroApi::interno(&format!("proxies sync check id: {e}")))?;
             existente_id = vivo;
         }
-        // 2) Se ainda não vinculado, tenta adotar por slug determinístico (evita duplicatas!).
+        // 2) Se ainda não vinculado, adota por slug determinístico APENAS se o proxy ainda não
+        //    pertencer a nenhum vínculo em `proxies_provedor_itens` (nem de outro provedor nem
+        //    já criado/adotado neste lote), evitando roubo de vínculo ou sobrescrita em colisão.
         if existente_id.is_none() {
             let por_slug: Option<String> = sqlx::query_scalar(
-                "SELECT id FROM proxies_conectados WHERE lower(slug) = lower(?1) LIMIT 1",
+                "SELECT p.id \
+                 FROM proxies_conectados p \
+                 WHERE lower(p.slug) = lower(?1) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM proxies_provedor_itens i WHERE i.proxy_id = p.id \
+                   ) \
+                 LIMIT 1",
             )
             .bind(&slug_det)
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| ErroApi::interno(&format!("proxies sync check slug: {e}")))?;
-            existente_id = por_slug;
+            if let Some(pid) = por_slug
+                && !proxies_tratados_no_lote.contains(&pid)
+            {
+                existente_id = Some(pid);
+            }
         }
 
         let proxy_id = if let Some(pid) = existente_id {
@@ -1190,7 +1257,7 @@ pub async fn sincronizar_provedor_com(
                  WHERE id = ?11",
             )
             .bind(&nome)
-            .bind(prov.protocolo_padrao.as_str())
+            .bind(protocolo_efetivo.as_str())
             .bind(&it.host)
             .bind(i64::from(porta))
             .bind(&it.usuario)
@@ -1217,7 +1284,7 @@ pub async fn sincronizar_provedor_com(
             .bind(&pid)
             .bind(&slug_livre)
             .bind(&nome)
-            .bind(prov.protocolo_padrao.as_str())
+            .bind(protocolo_efetivo.as_str())
             .bind(&it.host)
             .bind(i64::from(porta))
             .bind(&it.usuario)
@@ -1234,6 +1301,8 @@ pub async fn sincronizar_provedor_com(
             criados += 1;
             pid
         };
+
+        proxies_tratados_no_lote.insert(proxy_id.clone());
 
         sqlx::query(
             "INSERT INTO proxies_provedor_itens \
@@ -1828,7 +1897,7 @@ async fn remover_provedor_interno(
             .map_err(|e| ErroApi::interno(&format!("proxies_provedor_itens listar rem: {e}")))?;
 
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| ErroApi::interno(&format!("proxies_provedores del tx: {e}")))?;
     sqlx::query("DELETE FROM proxies_provedor_itens WHERE provedor_id = ?1")
@@ -2255,5 +2324,41 @@ mod testes {
         let corpo = br#"{"status":"error","errors":[{"message":"Error api key","code":503}]}"#;
         let err = parsear_resposta_proxy_seller("ipv4", corpo).unwrap_err();
         assert!(err.contains("Error api key"));
+    }
+
+    #[test]
+    fn resolver_protocolo_e_porta_alinha_fallback_ao_protocolo_real() {
+        assert_eq!(
+            resolver_protocolo_e_porta(ProtocoloProxy::Socks5h, Some(50100), Some(50101)),
+            Some((ProtocoloProxy::Socks5h, 50101))
+        );
+        assert_eq!(
+            resolver_protocolo_e_porta(ProtocoloProxy::Socks5h, Some(8080), None),
+            Some((ProtocoloProxy::Http, 8080))
+        );
+        assert_eq!(
+            resolver_protocolo_e_porta(ProtocoloProxy::Socks5, Some(8080), None),
+            Some((ProtocoloProxy::Http, 8080))
+        );
+        assert_eq!(
+            resolver_protocolo_e_porta(ProtocoloProxy::Http, Some(50100), Some(50101)),
+            Some((ProtocoloProxy::Http, 50100))
+        );
+        assert_eq!(
+            resolver_protocolo_e_porta(ProtocoloProxy::Http, None, Some(1080)),
+            Some((ProtocoloProxy::Socks5h, 1080))
+        );
+        assert_eq!(
+            resolver_protocolo_e_porta(ProtocoloProxy::Https, Some(8443), Some(1080)),
+            Some((ProtocoloProxy::Https, 8443))
+        );
+        assert_eq!(
+            resolver_protocolo_e_porta(ProtocoloProxy::Https, None, Some(1080)),
+            Some((ProtocoloProxy::Socks5h, 1080))
+        );
+        assert_eq!(
+            resolver_protocolo_e_porta(ProtocoloProxy::Socks5h, None, None),
+            None
+        );
     }
 }
