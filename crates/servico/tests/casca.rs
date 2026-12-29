@@ -2999,7 +2999,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/caixa-quadro.css",
-        "caf3a4867f91bfd522ed2797c2ef997b5a272fa7734b3a2ec90a0beda25bb478",
+        "0d65ec51139f7e930c5f669cd1a08528732bd95cfafa6e37103a02613bc965b2",
     ),
     (
         "ativos/css/lazy/codigo.css",
@@ -3231,7 +3231,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/estado.js",
-        "6ee8b35d4e8c2980ce368b711ca5a20efeeae23f74cc62a97aea66232c89b3a6",
+        "4285425d63406925027f2dad79e30aff4303a8346b78cf4428a6592392ff80fa",
     ),
     (
         "ativos/js/ferramenta.js",
@@ -3279,7 +3279,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/caixa-quadro.js",
-        "2d82ac105a5705e9f070644b4af963cb32a5a6c501e725a615dd320b8f315e0f",
+        "baac607144d47b1a4d396fe9e82ad71cca835db3ec5e6e07fa60e1603efc846a",
     ),
     (
         "ativos/js/lazy/colab-painel.js",
@@ -3711,7 +3711,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/vistas.js",
-        "217b0b737e03d2e927f966724c89efdeece88f8164ad77f7831dd8f7fd5bce95",
+        "cdefee1f649708c9d054e152eaa5b4f2b1e18c2b1fa1a7bf7f1a62e007c07cb2",
     ),
     (
         "ativos/pwa/lazy/apple-touch-icon.png",

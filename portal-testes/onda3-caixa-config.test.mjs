@@ -13,14 +13,16 @@ import { gzipSync } from 'node:zlib';
 
 import { instalarDomFalso } from './dom-falso.mjs';
 import { WEB } from './medir.mjs';
-import { estado, limparEstado, ouvir } from '../crates/servico/web/ativos/js/estado.js';
+import { estado, limparEstado, ouvir, sessaoParada } from '../crates/servico/web/ativos/js/estado.js';
 import { VistaCaixa } from '../crates/servico/web/ativos/js/caixa.js';
+import { VistaPorTi } from '../crates/servico/web/ativos/js/vistas.js';
 import { envolverCaixa } from '../crates/servico/web/ativos/js/lazy/n3a-caixa.js';
 import { normalizarOpcoesRoteador } from '../crates/servico/web/ativos/js/lazy/caixa-orq.js';
 import { agentesAtivosEscritorio } from '../crates/servico/web/ativos/js/lazy/escritorio-vivo.js';
 import { resumirCotasPainel } from '../crates/servico/web/ativos/js/lazy/cotas-mostrador.js';
 import {
   RAIAS_QUADRO, sessaoPodeContinuar, classificarRaiaQuadro, agruparQuadro, montarListaEnviados,
+  calcularEtapasPedido, rotuloModeloColega, resumoColegasTexto, rodapeVivoTexto,
 } from '../crates/servico/web/ativos/js/lazy/caixa-quadro.js';
 import { coletarModelosRoteador, PainelTrabalho, PainelDitado } from '../crates/servico/web/ativos/js/lazy/n4t-config-a.js';
 import { PainelAgentes, textoErroAg } from '../crates/servico/web/ativos/js/lazy/n4t-config-agentes.js';
@@ -241,6 +243,7 @@ describe('Onda 3 · Integração Caixa (áudio único, Opções, Escritório ao 
         ultimo_estado: { agentes: [{ agente: 'claude', instalado: true }], perfis: [], politica: { valida: true, pastas_permitidas: ['/srv/trabalho'] } },
       }];
       estado.sessoesSituacao = 'ok';
+      estado.permissoesSituacao = 'ok';
       estado.sessoes.set('s-ativa', {
         sessao: 's-ativa', agente: 'claude', estado: 'rodando', titulo: 'Refatorar API',
         no: 'no-leo', pasta: '/srv/trabalho', ultima_atividade: '2026-12-17T12:00:00Z',
@@ -386,6 +389,128 @@ describe('Onda 3 · Integração Caixa (áudio único, Opções, Escritório ao 
     } finally {
       soltarOuvir1();
       soltarOuvir2();
+      globalThis.fetch = fetchOrig;
+      limparEstado();
+      des();
+    }
+  });
+
+  test('cards da Lista no estilo do site: stepper, Abriu N colegas com retorno expansível, Ao lado, Parar pedido e Retentar em Por ti', async () => {
+    const des = instalarDomFalso();
+    const fetchOrig = globalThis.fetch;
+    const chamadas = [];
+    const aberturas = [];
+    globalThis.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      const m = (opts.method || 'GET').toUpperCase();
+      chamadas.push({ metodo: m, url: u, corpo: opts.body });
+      if (u.startsWith('/api/orq/estado')) return { ok: true, status: 200, headers: new Headers(), json: async () => ({ itens: [], entregas: [], eu: {} }) };
+      if (u.startsWith('/api/orq/equipe')) return { ok: true, status: 200, headers: new Headers(), json: async () => ({ funcionarios: [] }) };
+      if (u.includes('/fila/soltar')) return { ok: true, status: 200, headers: new Headers(), json: async () => ({ ok: true, resultado: { situacao: 'andando', itens: 0 } }) };
+      return { ok: true, status: 200, headers: new Headers(), json: async () => ({ ok: true, resultado: { situacao: 'entregue_agora' } }) };
+    };
+    const soltar = ouvir('abrir-sessao', (x) => aberturas.push(x));
+    try {
+      limparEstado();
+      estado.eu = { pessoa: 'leo', papel: 'dono' };
+      estado.areaAtiva = 'trabalho';
+      estado.areas = [{ id: 'trabalho', nome: 'Trabalho', somente_leitura: false, arquivada: false }];
+      estado.sessoesSituacao = 'ok';
+      estado.permissoesSituacao = 'ok';
+      estado.nos = [{ no: 'n1', nome: 'corppane', conectada: true }];
+
+      const equipeBruta = {
+        delegados: [
+          { sessao: 'd1', slug: 'engenharia', nome: 'Engenharia', agente: 'claude', modelo: 'claude-opus-5-5', estado: 'trabalhando', assunto: 'Implementar retry idempotente', nivel: 1 },
+          { sessao: 'd2', slug: 'front-ui', nome: 'Front', agente: 'antigravity', modelo: 'gemini-4-neon', estado: 'trabalhando', assunto: 'Polir mobile 360 px', nivel: 1 },
+          { sessao: 'd3', slug: 'revisao', nome: 'Revisão', papel: 'revisor', tipo: 'revisao', agente: 'codex', modelo: 'gpt-5.4', estado: 'trabalhando', assunto: 'Auditar segurança cross-model', nivel: 1 },
+          { sessao: 'd4', slug: 'analista', nome: 'Analista', agente: 'dsh', modelo: 'deepseek-r2', estado: 'concluido', assunto: 'Baseline de latência p99', agora_faz: 'Baseline salvo: p99 48 ms, zero regressão.', atualizado_em: '2026-12-29T20:00:00Z', nivel: 1 },
+          { sessao: 'd5', slug: 'extra', nome: 'Extra', agente: 'claude', modelo: 'claude-sonnet-5-5', estado: 'concluido', assunto: 'Validar métricas', atualizado_em: '2026-12-29T19:00:00Z', nivel: 1 },
+          { sessao: 'd0', slug: 'antigo', nome: 'Antigo', agente: 'claude', modelo: 'claude-sonnet-5-5', estado: 'parou', superada: true, assunto: 'Tentativa 1', nivel: 1 },
+        ],
+      };
+      const sessaoChefe = {
+        sessao: 's-chefe',
+        no: 'n1',
+        agente: 'claude',
+        funcionario: { slug: 'chefe', nome: 'Chefe' },
+        estado: 'rodando',
+        titulo: 'Lançar novo checkout v2',
+        pasta: '/srv/checkout/v2',
+        ultima_atividade: new Date().toISOString(),
+        equipe: equipeBruta,
+      };
+      estado.sessoes.set('s-chefe', sessaoChefe);
+
+      assert.equal(rotuloModeloColega(equipeBruta.delegados[0]), 'Claude');
+      assert.equal(rotuloModeloColega(equipeBruta.delegados[1]), 'Gemini');
+      assert.equal(rotuloModeloColega(equipeBruta.delegados[2]), 'Codex');
+      assert.equal(rotuloModeloColega(equipeBruta.delegados[3]), 'DeepSeek');
+      assert.match(resumoColegasTexto({ trabalhando: 3, concluidos: 1 }), /3 trabalhando · 1 respondeu/);
+      assert.match(rodapeVivoTexto(sessaoChefe, { delegados: equipeBruta.delegados.slice(0, 5), resumo: { trabalhando: 3, concluidos: 1 } }), /@chefe coordenando 3 subagentes ativos · último retorno de @analista/);
+
+      const etapas = calcularEtapasPedido(sessaoChefe, { delegados: equipeBruta.delegados.slice(0, 5), resumo: { trabalhando: 3, concluidos: 1 } });
+      assert.deepEqual(etapas.map((e) => e.id), ['caixa', 'roteado', 'execucao', 'revisao', 'subir']);
+      assert.equal(etapas[1].rotulo, 'Roteado · @chefe');
+      assert.equal(etapas[2].estado, 'ativo');
+      assert.equal(etapas[3].estado, 'ativo');
+
+      envolverCaixa();
+      const raiz = document.createElement('section');
+      document.body.append(raiz);
+      const vc = new VistaCaixa(raiz, { aoRecarregar() {}, aoIrMaquinas() {}, aoParear() {}, aoVerConversas() {} });
+      vc.render();
+      await vc.n3aP;
+      await assentar(30);
+
+      const li = vc.lista.querySelector('button[data-sessao="s-chefe"]').closest('.pedido-env');
+      assert.ok(li.classList.contains('cx-site-card'), 'card recebeu classe visual do site');
+      assert.equal(li.querySelectorAll('.cx-fluxo-passo').length, 5, 'stepper tem 5 etapas');
+      assert.equal(li.querySelector('.ma-pedido-faixa').querySelectorAll('.ma-chip').length, 4, 'mostra 4 colegas iniciais (compatível com TW-23)');
+      assert.match(li.querySelector('.cx-colegas-cab').textContent, /Abriu 5 colegas/);
+      const det = li.querySelector('details.cx-colega-resp');
+      assert.ok(det && det.textContent.includes('Ver retorno de @analista') && det.textContent.includes('p99 48 ms'));
+
+      // Expandir +1 mais revela Tentativas anteriores e recolhe
+      clicar(li.querySelector('[data-acao="pedido-equipe-mais"]'));
+      assert.ok(li.querySelector('.ma-superadas-tit').textContent.includes('Tentativas anteriores'));
+      clicar(li.querySelector('[data-acao="pedido-equipe-menos"]'));
+      assert.equal(li.querySelector('.ma-pedido-faixa').querySelectorAll('.ma-chip').length, 4);
+
+      // Ao lado abre em painel dividido e Parar pedido chama /parar
+      clicar(li.querySelector('[data-acao="abrir-ao-lado"]'));
+      assert.ok(aberturas.some((a) => a.sessao === 's-chefe' && a.emAba === true && a.dividir === true));
+      clicar(li.querySelector('[data-acao="parar-pedido"]'));
+      await assentar(20);
+      assert.ok(chamadas.some((c) => c.metodo === 'POST' && c.url === '/api/v1/sessoes/s-chefe/parar'));
+
+      // Contador do modo Quadro aparece atualizado
+      const contQuadro = raiz.querySelector('[data-quadro-cont="1"]');
+      assert.ok(contQuadro && contQuadro.textContent === '1');
+
+      // sessaoParada ignora interrompida obsoleta em rodando/fechada e Retentar em Por ti reenvia continuação quando fila vazia
+      assert.equal(sessaoParada({ estado: 'rodando', interrompida: true }), false);
+      assert.equal(sessaoParada({ estado: 'fechada', interrompida: true }), false);
+      assert.equal(sessaoParada({ estado: 'livre', interrompida: true }), true);
+
+      estado.sessoes.set('s-inter', { sessao: 's-inter', no: 'n1', agente: 'antigravity', estado: 'erro', interrompida: true, titulo: 'Interrompida' });
+      const raizPt = document.createElement('section');
+      document.body.append(raizPt);
+      const vpt = new VistaPorTi(raizPt, { aoRecarregar() {} });
+      vpt.subvista = 'paradas';
+      vpt.render();
+      const btRet = raizPt.querySelector('[data-retentar-sessao="s-inter"]');
+      assert.ok(btRet, 'botão Retentar aparece em Por ti');
+      clicar(btRet);
+      await assentar(25);
+      assert.ok(chamadas.some((c) => c.metodo === 'POST' && c.url === '/api/v1/sessoes/s-inter/fila/soltar'));
+      assert.ok(chamadas.some((c) => c.metodo === 'POST' && c.url === '/api/v1/sessoes/s-inter/mensagens'));
+      assert.equal(estado.sessoes.get('s-inter').interrompida, false);
+
+      raiz.remove();
+      raizPt.remove();
+    } finally {
+      soltar();
       globalThis.fetch = fetchOrig;
       limparEstado();
       des();
