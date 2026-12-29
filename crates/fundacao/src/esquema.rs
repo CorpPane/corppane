@@ -1072,7 +1072,22 @@ pub const SQL_NUCLEO_APPS_ROTEADOR: &str = include_str!(concat!(
     arquivo_migracao_apps_roteador_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_APPS_ROTEADOR_NUCLEO;
+// Campos declarados pela conversa em pedidos de chave e credenciais compostas (login/multi-campo) no cofre.
+macro_rules! arquivo_migracao_chaves_campos_nucleo {
+    () => {
+        "124-chaves-campos-declarados.sql"
+    };
+}
+/// Versão (`user_version`) das colunas de campos declarados em `chaves_pedidos` e
+/// `campos_enc`/`campos_meta_json` em `chaves_cofre` em `nucleo.db`.
+pub const VERSAO_MIGRACAO_CHAVES_CAMPOS_NUCLEO: u32 = 124;
+pub const NOME_MIGRACAO_CHAVES_CAMPOS_NUCLEO: &str = arquivo_migracao_chaves_campos_nucleo!();
+pub const SQL_NUCLEO_CHAVES_CAMPOS: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_chaves_campos_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_CHAVES_CAMPOS_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -1140,6 +1155,7 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_AGENDA_FREIO_NUCLEO,
     NOME_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO,
     NOME_MIGRACAO_APPS_ROTEADOR_NUCLEO,
+    NOME_MIGRACAO_CHAVES_CAMPOS_NUCLEO,
     NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS,
     NOME_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS,
 ];
@@ -1453,6 +1469,11 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_APPS_ROTEADOR_NUCLEO,
         nome: NOME_MIGRACAO_APPS_ROTEADOR_NUCLEO,
         sql: SQL_NUCLEO_APPS_ROTEADOR,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_CHAVES_CAMPOS_NUCLEO,
+        nome: NOME_MIGRACAO_CHAVES_CAMPOS_NUCLEO,
+        sql: SQL_NUCLEO_CHAVES_CAMPOS,
     },
 ];
 
@@ -1895,6 +1916,13 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         "table",
         "apps_roteador_consentimentos",
     ),
+    // Campos declarados em pedidos de chave e credenciais compostas no cofre (124).
+    SentinelaMigracao {
+        versao: VERSAO_MIGRACAO_CHAVES_CAMPOS_NUCLEO,
+        tipo: "table",
+        nome: "chaves_cofre",
+        trecho: Some("campos_meta_json"),
+    },
 ];
 
 /// Uma sentinela por migração de [`MIGRACOES_EVENTOS`], na mesma ordem.

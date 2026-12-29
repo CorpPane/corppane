@@ -285,7 +285,7 @@ function normalizarListaOrigensCofre(lista) {
   return out;
 }
 
-function fnFocarCampoSenhaCofre(seletor) {
+function fnFocarCampoLoginCofre(tipoCampo, seletor, permitirFocoAtual) {
   const idCss = '__orq_destaque_css';
   if (!document.getElementById(idCss)) {
     const st = document.createElement('style');
@@ -298,29 +298,107 @@ function fnFocarCampoSenhaCofre(seletor) {
     const r = el.getBoundingClientRect?.();
     return Boolean(r && r.width > 0 && r.height > 0);
   };
+  const tipo = String(tipoCampo || 'senha').trim().toLowerCase();
+  const ignoradosTexto = new Set(['hidden', 'password', 'checkbox', 'radio', 'submit', 'button', 'file', 'search', 'image', 'reset', 'range', 'color']);
+  const ehInputTexto = (el) => {
+    if (!el || String(el.tagName || '').toLowerCase() !== 'input') return false;
+    const t = String(el.getAttribute('type') || 'text').trim().toLowerCase();
+    return !ignoradosTexto.has(t);
+  };
+  const textoCampo = (el) =>
+    [
+      el.getAttribute('autocomplete') || '',
+      el.getAttribute('name') || '',
+      el.getAttribute('id') || '',
+      el.getAttribute('placeholder') || '',
+      el.getAttribute('aria-label') || '',
+      el.getAttribute('data-testid') || '',
+    ]
+      .join(' ')
+      .toLowerCase();
+
   let el = null;
   if (seletor) {
     el = document.querySelector(seletor);
+  } else if (tipo === 'senha' || tipo === 'password') {
+    const senhas = Array.from(document.querySelectorAll('input[type="password"]'));
+    el = senhas.find(visivel) || senhas[0] || null;
+    if (!el && permitirFocoAtual) {
+      const ativo = document.activeElement;
+      if (
+        ativo &&
+        ativo !== document.body &&
+        (String(ativo.tagName || '').toLowerCase() === 'input' || ativo.isContentEditable) &&
+        visivel(ativo)
+      ) {
+        el = ativo;
+      }
+    }
+  } else if (tipo === 'usuario' || tipo === 'username' || tipo === 'email') {
+    const inputs = Array.from(document.querySelectorAll('input')).filter((i) => ehInputTexto(i) && visivel(i));
+    el =
+      inputs.find((i) => {
+        const t = String(i.getAttribute('type') || '').toLowerCase();
+        const ac = String(i.getAttribute('autocomplete') || '').toLowerCase();
+        return t === 'email' || ac === 'username' || ac === 'email';
+      }) ||
+      inputs.find((i) => /(e-?mail|user|usuario|usuário|login|cpf|cnpj|codigo|código|consultor|account|conta|matricula|matrícula|identific)/.test(textoCampo(i))) ||
+      null;
+    if (!el) {
+      const senhaVis = Array.from(document.querySelectorAll('input[type="password"]')).find(visivel);
+      const raiz = senhaVis?.form || document;
+      const todos = Array.from(raiz.querySelectorAll('input')).filter(visivel);
+      const idxSenha = senhaVis ? todos.indexOf(senhaVis) : -1;
+      if (idxSenha > 0) {
+        for (let k = idxSenha - 1; k >= 0; k -= 1) {
+          if (ehInputTexto(todos[k])) {
+            el = todos[k];
+            break;
+          }
+        }
+      }
+    }
+    if (!el && permitirFocoAtual) {
+      const ativo = document.activeElement;
+      if (ativo && ativo !== document.body && ehInputTexto(ativo) && visivel(ativo)) {
+        el = ativo;
+      }
+    }
+  } else if (tipo === 'totp' || tipo === 'otp' || tipo === '2fa') {
+    const inputs = Array.from(document.querySelectorAll('input')).filter((i) => ehInputTexto(i) && visivel(i));
+    el =
+      inputs.find((i) => String(i.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code') ||
+      inputs.find((i) => /(totp|otp|2fa|two.?factor|verific|codigo|código|token|code|pin)/.test(textoCampo(i))) ||
+      inputs.find((i) => String(i.getAttribute('inputmode') || '').toLowerCase() === 'numeric') ||
+      null;
+    if (!el && permitirFocoAtual) {
+      const ativo = document.activeElement;
+      if (ativo && ativo !== document.body && ehInputTexto(ativo) && visivel(ativo)) {
+        el = ativo;
+      }
+    }
   } else {
-    const ativo = document.activeElement;
-    if (
-      ativo &&
-      ativo !== document.body &&
-      (String(ativo.tagName || '').toLowerCase() === 'input' || ativo.isContentEditable) &&
-      visivel(ativo)
-    ) {
-      el = ativo;
-    } else {
-      const senhas = Array.from(document.querySelectorAll('input[type="password"]'));
-      el = senhas.find(visivel) || senhas[0] || null;
+    const inputs = Array.from(document.querySelectorAll('input, textarea')).filter(visivel);
+    el = inputs.find((i) => textoCampo(i).includes(tipo)) || null;
+    if (!el && permitirFocoAtual) {
+      const ativo = document.activeElement;
+      if (
+        ativo &&
+        ativo !== document.body &&
+        (String(ativo.tagName || '').toLowerCase() === 'input' || ativo.isContentEditable) &&
+        visivel(ativo)
+      ) {
+        el = ativo;
+      }
     }
   }
+
   if (!el || el === document.body) {
     return {
       ok: false,
       erro: seletor
-        ? `Campo de senha não encontrado: ${seletor}`
-        : 'Nenhum campo input[type="password"] visível encontrado na aba (informe seletor ou foque o campo).',
+        ? `Campo "${tipo}" não encontrado: ${seletor}`
+        : `Nenhum campo visível para "${tipo}" encontrado na aba (informe seletor ou foque o campo).`,
     };
   }
   const selMuseBloq =
@@ -328,6 +406,10 @@ function fnFocarCampoSenhaCofre(seletor) {
   if (typeof el.closest === 'function' && el.closest(selMuseBloq)) {
     return { ok: false, erro: 'Cartão de aprovação da Meta Muse AI só pode ser acionado pela ação muse.' };
   }
+  for (const ant of document.querySelectorAll('[data-orq-cofre-alvo="1"]')) {
+    ant.removeAttribute('data-orq-cofre-alvo');
+  }
+  el.setAttribute('data-orq-cofre-alvo', '1');
   el.setAttribute('data-orq-destaque', '1');
   if (typeof el.scrollIntoView === 'function') {
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
@@ -2384,11 +2466,21 @@ export function criarExecutorAcoes({
         }
 
         case 'preencher_cofre': {
-          const valorSegredo = typeof params.valor_cofre === 'string' ? params.valor_cofre : '';
+          const camposMapa = {};
+          if (params.campos_cofre && typeof params.campos_cofre === 'object' && !Array.isArray(params.campos_cofre)) {
+            for (const [k, v] of Object.entries(params.campos_cofre)) {
+              if (typeof v === 'string' && v.length > 0) {
+                camposMapa[String(k).trim().toLowerCase()] = v;
+              }
+            }
+          }
+          if (Object.keys(camposMapa).length === 0 && typeof params.valor_cofre === 'string' && params.valor_cofre.length > 0) {
+            camposMapa.senha = params.valor_cofre;
+          }
           const nomeChave = String(params.chave || '').trim();
           const origensPermitidas = normalizarListaOrigensCofre(params.origens_permitidas);
-          if (!valorSegredo) {
-            throw new Error('Segredo do cofre ausente para preenchimento seguro.');
+          if (Object.keys(camposMapa).length === 0) {
+            throw new Error('Credencial do cofre ausente para preenchimento seguro.');
           }
           if (origensPermitidas.length === 0) {
             throw new Error('preencher_cofre exige origens_permitidas https:// válidas.');
@@ -2415,57 +2507,98 @@ export function criarExecutorAcoes({
             await notificarOverlay(aba.id, {
               estado: 'executando',
               acao: 'preencher_cofre',
-              contexto: contexto || `Preencher senha (${nomeChave || 'cofre'})`,
+              contexto: contexto || `Preencher login (${nomeChave || 'cofre'})`,
             });
           }
+          const campoPedido = String(params.campo || '').trim().toLowerCase();
+          let ordem = [];
+          if (campoPedido && campoPedido !== 'todos') {
+            if (typeof camposMapa[campoPedido] === 'string' && camposMapa[campoPedido].length > 0) {
+              ordem = [campoPedido];
+            } else {
+              throw new Error(`Campo "${campoPedido}" indisponível na credencial recebida do cofre.`);
+            }
+          } else {
+            if (camposMapa.usuario) ordem.push('usuario');
+            if (camposMapa.senha) ordem.push('senha');
+            for (const k of Object.keys(camposMapa)) {
+              if (!ordem.includes(k)) ordem.push(k);
+            }
+          }
+          const seletorUsuario = String(params.seletor_usuario ?? params.selector_usuario ?? '').trim();
           const seletor = String(params.seletor ?? params.selector ?? '').trim();
           const enviar = Boolean(params.enviar);
+          const unicoCampo = ordem.length === 1;
           const usarReal = params.real !== false && cfg.usar_debugger && Boolean(chromeApi?.debugger?.sendCommand);
-          if (usarReal && (await anexarDebugger(aba.id, cfg))) {
-            if (!aba.active) await aplicarFocoEmuladoSegundoPlano(aba.id, cfg);
-            const foco = await executarNaPagina(aba.id, fnFocarCampoSenhaCofre, [seletor]);
-            if (foco?.ok) {
+          const cdpAtivo = usarReal && (await anexarDebugger(aba.id, cfg));
+          if (cdpAtivo && !aba.active) {
+            await aplicarFocoEmuladoSegundoPlano(aba.id, cfg);
+          }
+
+          const preenchidos = [];
+          const naoEncontrados = [];
+          let viaUsada = cdpAtivo ? 'cdp' : 'dom';
+          let ultimoErro = '';
+
+          for (let idx = 0; idx < ordem.length; idx += 1) {
+            const nomeCampo = ordem[idx];
+            const valorCampo = camposMapa[nomeCampo];
+            const selCampo =
+              nomeCampo === 'usuario'
+                ? (seletorUsuario || (unicoCampo ? seletor : ''))
+                : (nomeCampo === 'senha' || unicoCampo ? seletor : '');
+            const isUltimo = idx === ordem.length - 1;
+            const enviarAgora = enviar && isUltimo;
+
+            const foco = await executarNaPagina(aba.id, fnFocarCampoLoginCofre, [
+              nomeCampo,
+              selCampo,
+              unicoCampo,
+            ]);
+            if (!foco?.ok) {
+              ultimoErro = foco?.erro || `Campo "${nomeCampo}" não encontrado.`;
+              naoEncontrados.push(nomeCampo);
+              continue;
+            }
+            if (cdpAtivo) {
               if (foco.caixa && typeof foco.caixa.x === 'number' && typeof foco.caixa.y === 'number') {
                 await despacharMouseCdp(aba.id, { x: foco.caixa.x, y: foco.caixa.y, cliques: 1 });
               }
-              await digitarTextoCdpNaAba(aba.id, valorSegredo, { limpar: true, enviar });
-              return {
-                ok: true,
-                dados: {
-                  tab_id: aba.id,
-                  chave: nomeChave,
-                  origem: origemDepois,
-                  preenchido: true,
-                  via: 'cdp',
-                  confiavel: true,
-                },
-              };
-            }
-            if (foco && !foco.ok) {
-              throw new Error(foco.erro || 'Campo de senha não encontrado.');
+              await digitarTextoCdpNaAba(aba.id, valorCampo, { limpar: true, enviar: enviarAgora });
+              preenchidos.push(nomeCampo);
+            } else {
+              viaUsada = 'dom';
+              const res = await executarNaPagina(aba.id, fnDigitarOuPreencher, [
+                [{ seletor: selCampo || '[data-orq-cofre-alvo="1"]', valor: valorCampo }],
+                true,
+                enviarAgora,
+              ]);
+              if (!res?.ok) {
+                ultimoErro = res?.erro || `Não foi possível preencher o campo "${nomeCampo}".`;
+                naoEncontrados.push(nomeCampo);
+                continue;
+              }
+              preenchidos.push(nomeCampo);
             }
           }
-          const focoDom = await executarNaPagina(aba.id, fnFocarCampoSenhaCofre, [seletor]);
-          if (!focoDom?.ok) {
-            throw new Error(focoDom?.erro || 'Campo de senha não encontrado.');
+
+          if (preenchidos.length === 0) {
+            throw new Error(ultimoErro || 'Nenhum campo de login encontrado na aba.');
           }
-          const res = await executarNaPagina(aba.id, fnDigitarOuPreencher, [
-            [{ seletor: seletor || 'input[type="password"]', valor: valorSegredo }],
-            true,
-            enviar,
-          ]);
-          if (!res?.ok) throw new Error(res?.erro || 'Não foi possível preencher o campo de senha.');
-          return {
-            ok: true,
-            dados: {
-              tab_id: aba.id,
-              chave: nomeChave,
-              origem: origemDepois,
-              preenchido: true,
-              via: 'dom',
-              confiavel: false,
-            },
+          const dadosResp = {
+            tab_id: aba.id,
+            chave: nomeChave,
+            origem: origemDepois,
+            preenchido: true,
+            campos_preenchidos: preenchidos,
+            via: viaUsada,
+            confiavel: viaUsada === 'cdp',
           };
+          if (naoEncontrados.length > 0) {
+            dadosResp.campos_nao_encontrados = naoEncontrados;
+            dadosResp.aviso = `Preenchido: ${preenchidos.join(', ')}. Não encontrado nesta tela: ${naoEncontrados.join(', ')} (se o login for em 2 etapas, avance e chame preencher_cofre novamente com o campo restante).`;
+          }
+          return { ok: true, dados: dadosResp };
         }
 
         case 'selecionar': {

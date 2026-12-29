@@ -1642,3 +1642,152 @@ async fn editar_cofre_e_marcar_preferido_no_servidor() {
     .await;
     assert_eq!(r.status, 404, "{}", texto(&r));
 }
+
+#[tokio::test]
+async fn campos_declarados_e_uma_passkey_em_criar_e_guardar_chave() {
+    let env = subir().await;
+    let p = env.porta;
+
+    // Cria cofre pessoal do Bob.
+    let des_cf = titular_bob(
+        &env,
+        "conexoes.cofres.criar",
+        &json!({ "nome": "Pessoal Multi", "provedor": "local_hkdf", "escopo": "pessoal", "lista_acesso": [] }),
+    )
+    .await;
+    let r = pedir(
+        p,
+        "POST",
+        "/api/v1/conexoes/cofres",
+        &mutar_idem(TOK_BOB, "cf-multi-1"),
+        Some(
+            &json!({
+                "nome": "Pessoal Multi",
+                "provedor": "local_hkdf",
+                "escopo": "pessoal",
+                "lista_acesso": [],
+                "desafio_id": des_cf,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", texto(&r));
+    let cofre_id = r.json()["cofre"]["id"].as_str().unwrap().to_owned();
+
+    // 1) POST /conexoes/chaves com campos + tipo=senha + alvos em 1 única passkey.
+    let des_cr = titular_bob(
+        &env,
+        "conexoes.chaves.criar",
+        &json!({
+            "nome": "SITE_LOGIN_MULTI",
+            "escopo": "pessoal",
+            "cofre_id": cofre_id,
+            "dono_ou_app_id": "bob",
+            "tipo": "senha",
+            "uso": "intermediado",
+            "alvos": ["https://login.natura.net"],
+        }),
+    )
+    .await;
+    let r = pedir(
+        p,
+        "POST",
+        "/api/v1/conexoes/chaves",
+        &mutar_idem(TOK_BOB, "cr-multi-1"),
+        Some(
+            &json!({
+                "nome": "SITE_LOGIN_MULTI",
+                "escopo": "pessoal",
+                "dono_ou_app_id": "bob",
+                "cofre_id": cofre_id,
+                "campos": {
+                    "usuario": "bob.secreto@exemplo.com",
+                    "senha": "SENHA_SECRETA_HTTP_123",
+                    "totp": "TOTP_SECRETO_456"
+                },
+                "tipo": "senha",
+                "uso": "intermediado",
+                "alvos": ["https://login.natura.net"],
+                "desafio_id": des_cr,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{}", texto(&r));
+    let corpo_txt = texto(&r);
+    assert!(!corpo_txt.contains("bob.secreto@exemplo.com"));
+    assert!(!corpo_txt.contains("SENHA_SECRETA_HTTP_123"));
+    assert!(!corpo_txt.contains("TOTP_SECRETO_456"));
+    let j = r.json();
+    assert_eq!(j["chave"]["tipo"], "senha");
+    assert_eq!(j["chave"]["alvos"], json!(["https://login.natura.net"]));
+    assert_eq!(j["chave"]["campos"].as_array().unwrap().len(), 3);
+
+    // Recusa senha + processo antes da passkey (400).
+    let r_bad = pedir(
+        p,
+        "POST",
+        "/api/v1/conexoes/chaves",
+        &mutar_idem(TOK_BOB, "cr-multi-bad"),
+        Some(
+            &json!({
+                "nome": "SENHA_PROC_PROIBIDA",
+                "escopo": "pessoal",
+                "dono_ou_app_id": "bob",
+                "cofre_id": cofre_id,
+                "valor": "abc123456",
+                "tipo": "senha",
+                "uso": "processo",
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(r_bad.status, 400, "{}", texto(&r_bad));
+    assert_eq!(r_bad.codigo(), "chave.senha_nao_vai_a_processo");
+
+    // 2) Pedido com campos declarados + POST .../guardar atômico em 1 única passkey.
+    let ped = semear_pedido_bob(&env, "PEDIDO_LOGIN_MULTI").await;
+    let des_gd = titular_bob(
+        &env,
+        "conexoes.chaves.pedidos.guardar",
+        &json!({
+            "pedido_id": ped.id,
+            "cofre_id": cofre_id,
+            "tipo": "senha",
+            "uso": "intermediado",
+            "alvos": ["https://conta.exemplo.com"],
+        }),
+    )
+    .await;
+    let r = pedir(
+        p,
+        "POST",
+        &format!("/api/v1/conexoes/chaves/pedidos/{}/guardar", ped.id),
+        &mutar_idem(TOK_BOB, "gd-multi-1"),
+        Some(
+            &json!({
+                "campos": {
+                    "usuario": "login.pedido@exemplo.com",
+                    "senha": "SENHA_PEDIDO_789"
+                },
+                "cofre_id": cofre_id,
+                "tipo": "senha",
+                "uso": "intermediado",
+                "alvos": ["https://conta.exemplo.com"],
+                "desafio_id": des_gd,
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    let gd_txt = texto(&r);
+    assert!(!gd_txt.contains("login.pedido@exemplo.com"));
+    assert!(!gd_txt.contains("SENHA_PEDIDO_789"));
+    assert_eq!(r.json()["chave"]["tipo"], "senha");
+    assert_eq!(r.json()["chave"]["alvos"], json!(["https://conta.exemplo.com"]));
+    assert_eq!(r.json()["chave"]["campos"].as_array().unwrap().len(), 2);
+}

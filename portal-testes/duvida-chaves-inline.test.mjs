@@ -236,14 +236,14 @@ describe('Credencial inline dentro do cartão da Dúvida', () => {
       btGuardar.dispatch('click');
       await new Promise((r) => setTimeout(r, 20));
 
-      assert.equal(chamadas.length, 2);
+      assert.equal(chamadas.length, 1, 'guarda + alvos em 1 única requisição');
       assert.equal(chamadas[0].caminho, `/api/v1/conexoes/chaves/pedidos/${PEDIDO_STRIPE.id}/guardar`);
       assert.equal(chamadas[0].corpo.cofre_id, 'cfr_pessoal');
       assert.equal(chamadas[0].corpo.valor, 'sk_test_ficticio_unitario_9999');
-      assert.equal(chamadas[1].caminho, '/api/v1/conexoes/chaves/chv_nova_stripe/modelo');
-      assert.deepEqual(chamadas[1].corpo.alvos, ['https://api.stripe.com']);
+      assert.deepEqual(chamadas[0].corpo.alvos, ['https://api.stripe.com']);
+      assert.equal(desafios.length, 1, 'apenas 1 confirmação de Passkey');
       assert.equal(desafios[0].acao, 'conexoes.chaves.pedidos.guardar');
-      assert.equal(desafios[1].acao, 'conexoes.chaves.modelo');
+      assert.deepEqual(desafios[0].alvo.alvos, ['https://api.stripe.com']);
       assert.deepEqual(guardadas, ['NOTA_STRIPE_TEST_SECRET_KEY']);
 
       const itemSalvo = art.querySelector('[data-duvida-chave-estado="guardada"]');
@@ -294,11 +294,10 @@ describe('Credencial inline dentro do cartão da Dúvida', () => {
       btGuardar.dispatch('click');
       await new Promise((r) => setTimeout(r, 20));
 
-      assert.equal(chamadas.length, 2);
+      assert.equal(chamadas.length, 1, 'cria + aplica alvos em 1 única requisição');
       assert.equal(chamadas[0].caminho, '/api/v1/conexoes/chaves');
       assert.equal(chamadas[0].corpo.nome, 'NOTA_STRIPE_TEST_SECRET_KEY');
-      assert.equal(chamadas[1].caminho, '/api/v1/conexoes/chaves/chv_manual_1/modelo');
-      assert.deepEqual(chamadas[1].corpo.alvos, ['https://api.stripe.com']);
+      assert.deepEqual(chamadas[0].corpo.alvos, ['https://api.stripe.com']);
     } finally {
       limparEstado();
       limparCacheDuvidaChaves();
@@ -404,19 +403,101 @@ describe('Credencial inline dentro do cartão da Dúvida', () => {
       assert.equal(inpFiltro.value, 'login.natura.net', 'pré-filtrou pelo host do alvo');
       btUsar.dispatch('click');
 
-      const inpValor = art.querySelector('[data-campo="duvida-chave-valor"]');
+      const inpUsuario = art.querySelector('[data-campo-declarado="usuario"]');
+      const inpValor = art.querySelector('[data-campo-declarado="senha"]');
+      const inpTotp = art.querySelector('[data-campo-declarado="totp"]');
+      assert.equal(inpUsuario.value, 'pass://Personal/login.natura.net/username');
       assert.equal(inpValor.value, 'pass://Personal/login.natura.net/password');
+      assert.equal(inpTotp.value, 'pass://Personal/login.natura.net/totp');
 
       art.querySelector('[data-acao="duvida-chave-guardar"]').dispatch('click');
       await new Promise((r) => setTimeout(r, 20));
 
       const postGuardar = chamadas.find((c) => c.caminho.endsWith('/guardar'));
-      const putModelo = chamadas.find((c) => c.caminho === '/api/v1/conexoes/chaves/chv_natura_1/modelo');
-      assert.ok(postGuardar && putModelo);
+      assert.ok(postGuardar);
+      assert.equal(desafios.length, 1, '1 única Passkey para salvar todos os campos + tipo + alvos');
       assert.equal(postGuardar.corpo.valor, 'pass://Personal/login.natura.net/password');
-      assert.equal(putModelo.corpo.tipo, 'senha');
-      assert.equal(putModelo.corpo.uso, 'intermediado');
-      assert.deepEqual(putModelo.corpo.alvos, ['https://login.natura.net']);
+      assert.deepEqual(postGuardar.corpo.campos, {
+        usuario: 'pass://Personal/login.natura.net/username',
+        senha: 'pass://Personal/login.natura.net/password',
+        totp: 'pass://Personal/login.natura.net/totp',
+      });
+      assert.equal(postGuardar.corpo.tipo, 'senha');
+      assert.equal(postGuardar.corpo.uso, 'intermediado');
+      assert.deepEqual(postGuardar.corpo.alvos, ['https://login.natura.net']);
+    } finally {
+      limparEstado();
+      limparCacheDuvidaChaves();
+      des();
+    }
+  });
+
+  test('pedido com campos declarados personalizados pela conversa renderiza cada campo e envia tudo cifrado em 1 passkey', async () => {
+    const des = instalarDomFalso();
+    try {
+      limparEstado();
+      limparCacheDuvidaChaves();
+      estado.eu = { pessoa: 'leo', papel: 'administrador', tipo_ator: 'pessoa' };
+
+      const duvidaDecl = {
+        id: 103300,
+        conversa_id: 105600,
+        estado: 'aberta',
+        pergunta: 'Preciso do login do portal da consultora.',
+      };
+      const pedidoDecl = {
+        id: 'pch_decl_custom',
+        sessao_id: 'conversa:105600',
+        nome: 'PORTAL_CONSULTORA_LOGIN',
+        servico: 'Consultoria Natura',
+        pra: 'Entrar e conferir cupons',
+        onde: 'https://login.natura.net',
+        tipo: 'senha',
+        uso: 'intermediado',
+        alvos: ['https://login.natura.net'],
+        campos: [
+          { chave: 'codigo_consultora', rotulo: 'Código da consultora', tipo: 'texto', obrigatorio: true, secreto: false },
+          { chave: 'senha', rotulo: 'Senha do portal', tipo: 'senha', obrigatorio: true, secreto: true },
+        ],
+        app_slug: null,
+        estado: 'pendente',
+      };
+
+      const art = h('article.cartao.permissao.duvida', { 'data-duvida': '103300' },
+        h('div.duv-pergunta', duvidaDecl.pergunta));
+      document.body.append(art);
+
+      const chamadas = [];
+      const chamarMock = async (caminho, opts = {}) => {
+        chamadas.push({ caminho, metodo: opts.metodo || 'GET', corpo: opts.corpo });
+        return { dados: { ok: true, chave: { id: 'chv_decl_1', nome: 'PORTAL_CONSULTORA_LOGIN', sufixo_mascarado: '••••4321' } } };
+      };
+      await sincronizarChavesNaDuvida(art, duvidaDecl, {
+        pedidosPendentes: [pedidoDecl],
+        cofresInfo: COFRES_INFO,
+        chamarImpl: chamarMock,
+        obterDesafioImpl: async () => 'des_decl_1',
+        permitirDesconectado: true,
+      });
+
+      const inpCod = art.querySelector('[data-campo-declarado="codigo_consultora"]');
+      const inpSen = art.querySelector('[data-campo-declarado="senha"]');
+      assert.ok(inpCod && inpSen, 'campos declarados pela conversa renderizados');
+      assert.equal(inpCod.getAttribute('type'), 'text');
+      assert.equal(inpSen.getAttribute('type'), 'password');
+
+      inpCod.value = '12345678';
+      inpSen.value = 'MinhaSenhaForte4321';
+      art.querySelector('[data-acao="duvida-chave-guardar"]').dispatch('click');
+      await new Promise((r) => setTimeout(r, 20));
+
+      assert.equal(chamadas.length, 1);
+      assert.deepEqual(chamadas[0].corpo.campos, {
+        codigo_consultora: '12345678',
+        senha: 'MinhaSenhaForte4321',
+      });
+      assert.equal(chamadas[0].corpo.tipo, 'senha');
+      assert.deepEqual(chamadas[0].corpo.alvos, ['https://login.natura.net']);
     } finally {
       limparEstado();
       limparCacheDuvidaChaves();

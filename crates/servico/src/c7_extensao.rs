@@ -1300,10 +1300,15 @@ async fn despachar_comando(
         let obj = parametros
             .as_object()
             .ok_or_else(|| campo_invalido("parametros deve ser um objeto."))?;
-        if obj.contains_key("valor_cofre") || obj.contains_key("valor") || obj.contains_key("senha")
+        if obj.contains_key("valor_cofre")
+            || obj.contains_key("campos_cofre")
+            || obj.contains_key("usuario_cofre")
+            || obj.contains_key("totp_cofre")
+            || obj.contains_key("valor")
+            || obj.contains_key("senha")
         {
             return Err(campo_invalido(
-                "Não informe a senha diretamente: informe apenas o nome da chave em \"chave\".",
+                "Não informe credenciais diretamente: informe apenas o nome da chave em \"chave\".",
             ));
         }
         let chave_nome = obj
@@ -1315,6 +1320,11 @@ async fn despachar_comando(
         let origem_hint = obj
             .get("origem")
             .or_else(|| obj.get("url"))
+            .and_then(Value::as_str);
+        let campo = obj.get("campo").and_then(Value::as_str);
+        let seletor_usuario = obj
+            .get("seletor_usuario")
+            .or_else(|| obj.get("selector_usuario"))
             .and_then(Value::as_str);
         let seletor = obj
             .get("seletor")
@@ -1338,22 +1348,24 @@ async fn despachar_comando(
             sessao: None,
             cwd: String::new(),
         };
-        let (nome_ok, valor_sec, alvos) = q
+        let (nome_ok, campos_sec, alvos) = q
             .nucleo
             .conectores
-            .abrir_senha_para_navegador(&pessoa_con, &conv_con, chave_nome, origem_hint)
+            .abrir_login_para_navegador(&pessoa_con, &conv_con, chave_nome, origem_hint, campo)
             .await
             .map_err(er)?;
         q.nucleo
             .chrome
-            .chamar_preencher_cofre(
+            .chamar_preencher_cofre_campos(
                 &q.pessoa_agenda(),
                 sessao.as_deref(),
                 c.conversa_id,
                 (!contexto.is_empty()).then_some(contexto),
                 &nome_ok,
-                valor_sec,
+                campos_sec,
+                campo,
                 alvos,
+                seletor_usuario,
                 seletor,
                 tab_id,
                 enviar,

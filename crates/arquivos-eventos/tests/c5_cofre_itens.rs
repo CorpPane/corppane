@@ -7,10 +7,10 @@
 use nucleo_arquivos_eventos::c5::PapelConta;
 use nucleo_arquivos_eventos::c5::arquivos_e_previas::ContextoAutorizacaoC5;
 use nucleo_arquivos_eventos::c5::repositorio::{
-    AQuemConcessao, EscopoChaveC5, EscopoCofreC5, ModeloItemCofre, PedidoConcessaoCofre,
-    PedidoCriarCofre, PedidoSalvarChave, ProvedorCofre, RepositorioC5, SaidaItemCofre,
-    TipoItemCofre, TipoValorChave, UsoItemCofre, UsuarioItemCofre, normalizar_alvo_cofre,
-    origem_de_url_cofre,
+    AQuemConcessao, DeclaracaoPedidoChave, EscopoChaveC5, EscopoCofreC5, ModeloItemCofre,
+    OpcoesSalvarChaveExtras, PedidoConcessaoCofre, PedidoCriarChaveSolicitacao, PedidoCriarCofre,
+    PedidoSalvarChave, ProvedorCofre, RepositorioC5, SaidaItemCofre, TipoItemCofre, TipoValorChave,
+    UsoItemCofre, UsuarioItemCofre, normalizar_alvo_cofre, origem_de_url_cofre,
 };
 use nucleo_fundacao::cofre::Cofre;
 use nucleo_fundacao::esquema::abrir_conjunto_bancos;
@@ -1100,4 +1100,312 @@ async fn buscar_e_sugerir_itens_proton_para_agente_filtra_e_isola_sem_segredos()
         sugs[0].referencia_sugerida,
         "pass://Personal/login.natura.net/password"
     );
+}
+
+#[tokio::test]
+async fn pedido_declarado_campos_mistos_e_login_multi_campo_sem_vazamento() {
+    #[derive(Debug)]
+    struct LoginProtonFake;
+
+    impl nucleo_arquivos_eventos::c5::cofre_externo::ResolvedorCofreExterno for LoginProtonFake {
+        fn testar_proton<'a>(
+            &'a self,
+            _pat: &'a str,
+            _visiveis: &'a [String],
+        ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<
+            'a,
+            nucleo_arquivos_eventos::c5::cofre_externo::ResultadoTesteProton,
+        > {
+            Box::pin(async {
+                Ok(
+                    nucleo_arquivos_eventos::c5::cofre_externo::ResultadoTesteProton {
+                        ok: true,
+                        cli_encontrado: true,
+                        cli_versao: Some("1.0".to_owned()),
+                        cofres: vec![
+                            nucleo_arquivos_eventos::c5::cofre_externo::CofreProtonResumo {
+                                share_id: "shr_1".to_owned(),
+                                nome: "Personal".to_owned(),
+                            },
+                        ],
+                        detalhe: "ok".to_owned(),
+                    },
+                )
+            })
+        }
+
+        fn listar_itens_proton<'a>(
+            &'a self,
+            _pat: &'a str,
+            _visiveis: &'a [String],
+        ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<
+            'a,
+            Vec<nucleo_arquivos_eventos::c5::cofre_externo::ItemProtonResumo>,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn resolver_referencia_proton<'a>(
+            &'a self,
+            _pat: &'a str,
+            _visiveis: &'a [String],
+            referencia: &'a nucleo_arquivos_eventos::c5::cofre_externo::ReferenciaProtonPass,
+        ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<'a, zeroize::Zeroizing<String>>
+        {
+            let campo = referencia.campo.clone();
+            Box::pin(async move {
+                let v = match campo.as_str() {
+                    "password" => "SENHA_NATURA_SUPER_SECRETA_99",
+                    "totp" => "TOTP_SEGREDO_654321",
+                    "username" => "consultora.proton@natura.exemplo",
+                    _ => "OUTRO",
+                };
+                Ok(zeroize::Zeroizing::new(v.to_owned()))
+            })
+        }
+
+        fn criar_item_proton<'a>(
+            &'a self,
+            _pat: &'a str,
+            _visiveis: &'a [String],
+            _titulo: &'a str,
+            _campo: &'a str,
+            _valor: &'a str,
+            _nota: &'a str,
+        ) -> nucleo_arquivos_eventos::c5::cofre_externo::FutCofreExterno<
+            'a,
+            nucleo_arquivos_eventos::c5::cofre_externo::ReferenciaProtonPass,
+        > {
+            Box::pin(async {
+                nucleo_arquivos_eventos::c5::cofre_externo::ReferenciaProtonPass::parsear(
+                    "pass://Personal/login.natura.net/password",
+                )
+            })
+        }
+    }
+
+    let a = amb().await;
+    let repo = a
+        .repo
+        .clone()
+        .com_resolvedor_externo(std::sync::Arc::new(LoginProtonFake));
+
+    let pat = "pst_cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc::chave-login";
+    let cofre_proton = repo
+        .criar_cofre(
+            &ContextoAutorizacaoC5::admin_valido(true),
+            "ana",
+            true,
+            &a.cofre,
+            &PedidoCriarCofre {
+                nome: "Proton Pessoal".to_owned(),
+                provedor: ProvedorCofre::ProtonPass,
+                escopo: EscopoCofreC5::Pessoal,
+                prioridade: 50,
+                credencial: Some(pat.to_owned()),
+                cofres_visiveis: vec!["Personal".to_owned()],
+                lista_acesso: Vec::new(),
+            },
+            Some(true),
+            AGORA,
+        )
+        .await
+        .unwrap();
+
+    // 1) Pedido com tipo=senha e campos vazios preenche padrão [usuario, senha, totp].
+    let ped = repo
+        .criar_pedido_chave_com_declaracao(
+            &PedidoCriarChaveSolicitacao {
+                pessoa_alvo: "ana".to_owned(),
+                sessao_id: "conversa:500".to_owned(),
+                agente: "bot".to_owned(),
+                nome: "NATURA_LOGIN_COMPLETO".to_owned(),
+                servico: "Natura Consultoria".to_owned(),
+                pra: "Acessar cupons da loja".to_owned(),
+                onde: Some("https://login.natura.net".to_owned()),
+                app_slug: None,
+            },
+            &DeclaracaoPedidoChave {
+                tipo: TipoItemCofre::Senha,
+                uso: UsoItemCofre::Intermediado,
+                alvos: vec!["https://login.natura.net".to_owned()],
+                campos: Vec::new(),
+            },
+            AGORA,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ped.tipo, TipoItemCofre::Senha);
+    assert_eq!(ped.alvos, vec!["https://login.natura.net".to_owned()]);
+    assert_eq!(
+        ped.campos.iter().map(|c| c.chave.as_str()).collect::<Vec<_>>(),
+        vec!["usuario", "senha", "totp"]
+    );
+
+    // 2) Guarda em 1 transação misturando override local (usuario) + referências Proton (senha, totp).
+    let mut mapa = std::collections::BTreeMap::new();
+    mapa.insert("usuario".to_owned(), "cpf.secreto.123456@exemplo.com".to_owned());
+    mapa.insert(
+        "senha".to_owned(),
+        "pass://Personal/login.natura.net/password".to_owned(),
+    );
+    mapa.insert(
+        "totp".to_owned(),
+        "pass://Personal/login.natura.net/totp".to_owned(),
+    );
+    let extras = OpcoesSalvarChaveExtras {
+        tipo: Some(TipoItemCofre::Senha),
+        uso: Some(UsoItemCofre::Intermediado),
+        alvos: Some(vec!["https://login.natura.net".to_owned()]),
+        campos: mapa,
+        definicoes_campos: ped.campos.clone(),
+    };
+    let dbg_extras = format!("{extras:?}");
+    assert!(!dbg_extras.contains("cpf.secreto.123456"), "Debug não vaza usuario");
+
+    let (_ped_res, meta) = repo
+        .guardar_pedido_chave_completo_cas(
+            &ContextoAutorizacaoC5::admin_valido(true),
+            "ana",
+            true,
+            &a.cofre,
+            &ped.id,
+            &cofre_proton.id,
+            "",
+            &extras,
+            AGORA + 1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta.tipo, TipoItemCofre::Senha);
+    assert_eq!(meta.alvos, vec!["https://login.natura.net".to_owned()]);
+    assert_eq!(meta.campos.len(), 3);
+    let meta_json = serde_json::to_string(&meta).unwrap();
+    assert!(!meta_json.contains("cpf.secreto.123456"));
+    assert!(!meta_json.contains("SENHA_NATURA"));
+
+    // 3) Lista do agente devolve apenas nomes dos campos, nunca valores.
+    let usr = UsuarioItemCofre {
+        pessoa: "ana".to_owned(),
+        area_id: "a1".to_owned(),
+        funcionario_id: Some(7),
+    };
+    let itens = repo.listar_itens_para_agente(&usr, AGORA + 2).await.unwrap();
+    let item = itens.iter().find(|i| i.nome == "NATURA_LOGIN_COMPLETO").unwrap();
+    assert_eq!(item.campos, vec!["usuario", "senha", "totp"]);
+
+    // 4) abrir_login_para_navegador com campo=None abre usuario + senha juntos (sem expor em Debug).
+    let login = repo
+        .abrir_login_para_navegador(
+            &a.cofre,
+            &usr,
+            "NATURA_LOGIN_COMPLETO",
+            Some("https://login.natura.net/entrar"),
+            None,
+            AGORA + 3,
+        )
+        .await
+        .unwrap();
+    let dbg_login = format!("{login:?}");
+    assert!(!dbg_login.contains("cpf.secreto.123456"));
+    assert!(!dbg_login.contains("SENHA_NATURA_SUPER_SECRETA_99"));
+    assert_eq!(
+        login.campos.get("usuario").map(|z| z.as_str()),
+        Some("cpf.secreto.123456@exemplo.com")
+    );
+    assert_eq!(
+        login.campos.get("senha").map(|z| z.as_str()),
+        Some("SENHA_NATURA_SUPER_SECRETA_99")
+    );
+    assert!(!login.campos.contains_key("totp"));
+
+    // 5) campo="totp" abre somente o totp via Proton Pass; origem não autorizada falha fechado.
+    let totp = repo
+        .abrir_login_para_navegador(
+            &a.cofre,
+            &usr,
+            "NATURA_LOGIN_COMPLETO",
+            Some("https://login.natura.net/2fa"),
+            Some("totp"),
+            AGORA + 4,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        totp.campos.get("totp").map(|z| z.as_str()),
+        Some("TOTP_SEGREDO_654321")
+    );
+    assert_eq!(totp.campos.len(), 1);
+
+    let err_orig = repo
+        .abrir_login_para_navegador(
+            &a.cofre,
+            &usr,
+            "NATURA_LOGIN_COMPLETO",
+            Some("https://phishing.exemplo"),
+            None,
+            AGORA + 5,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_orig.codigo, "chave.alvo_nao_permitido");
+
+    // 6) Declaração não confiável `uso=processo` no pedido NÃO eleva automaticamente se `extras.uso` for None.
+    let ped_proc = repo
+        .criar_pedido_chave_com_declaracao(
+            &PedidoCriarChaveSolicitacao {
+                pessoa_alvo: "ana".to_owned(),
+                sessao_id: "conversa:501".to_owned(),
+                agente: "bot".to_owned(),
+                nome: "SEM_ELEVACAO_SILENCIOSA".to_owned(),
+                servico: "cli".to_owned(),
+                pra: "teste".to_owned(),
+                onde: None,
+                app_slug: None,
+            },
+            &DeclaracaoPedidoChave {
+                tipo: TipoItemCofre::Env,
+                uso: UsoItemCofre::Processo,
+                alvos: vec!["https://api.exemplo.com".to_owned()],
+                campos: Vec::new(),
+            },
+            AGORA + 6,
+        )
+        .await
+        .unwrap();
+    let cofre_local = repo
+        .criar_cofre(
+            &ContextoAutorizacaoC5::admin_valido(true),
+            "ana",
+            true,
+            &a.cofre,
+            &PedidoCriarCofre {
+                nome: "Local Pessoal Ana".to_owned(),
+                provedor: ProvedorCofre::LocalHkdf,
+                escopo: EscopoCofreC5::Pessoal,
+                prioridade: 10,
+                credencial: None,
+                cofres_visiveis: Vec::new(),
+                lista_acesso: Vec::new(),
+            },
+            None,
+            AGORA + 6,
+        )
+        .await
+        .unwrap();
+    let (_, meta_legado) = repo
+        .guardar_pedido_chave_cas(
+            &ContextoAutorizacaoC5::admin_valido(true),
+            "ana",
+            true,
+            &a.cofre,
+            &ped_proc.id,
+            &cofre_local.id,
+            "segredo-legado-1234",
+            AGORA + 7,
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta_legado.uso, UsoItemCofre::Intermediado);
+    assert!(meta_legado.alvos.is_empty());
 }

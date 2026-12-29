@@ -27,10 +27,177 @@ const MODOS_CHAVE = Object.freeze({
   processo: { tipo: 'env', uso: 'processo', rotulo: 'Processo / CLI (orq-chave e login do GitHub)' },
   senha: { tipo: 'senha', uso: 'intermediado', rotulo: 'Senha de site (só navegador)' },
 });
+const CAMPOS_LOGIN_PADRAO = Object.freeze([
+  { chave: 'usuario', rotulo: 'E-mail, CPF ou usuário', tipo: 'texto', obrigatorio: false, secreto: false, dica: 'Fica cifrado só no Cofre (nunca vai pro chat)' },
+  { chave: 'senha', rotulo: 'Senha', tipo: 'senha', obrigatorio: true, secreto: true, dica: '' },
+  { chave: 'totp', rotulo: '2FA / TOTP (opcional)', tipo: 'totp', obrigatorio: false, secreto: true, dica: 'Referência pass://…/totp ou segredo 2FA' },
+]);
 const MAX_OPCOES_PROTON = 100;
 const RE_MODO_SENHA_PEDIDO = /\b(?:tipo\s*:\s*senha|tipo\s+senha|senha\s+de\s+site|preencher_cofre|login\.[a-z0-9.-]+)\b/i;
 const RE_MODO_PROCESSO_PEDIDO = /\b(?:modo(?:\s+de\s+uso)?\s*:?\s*[«"']?processo|processo\s*\/\s*cli|orq-chave)\b/i;
 const RE_URL_ALVO_PEDIDO = /(?:destino(?:\s+a\s+liberar)?|alvos?(?:\s+permitidos?)?)\s*:?\s*(https:\/\/[^\s),;'"<>`\]}]+)/gi;
+
+function resolverCamposFormChave(p, modoUso) {
+  const declarados = lista(p && p.campos).filter((c) => c && txt(c.chave).trim());
+  if (declarados.length) {
+    return declarados.map((c) => ({
+      chave: txt(c.chave).trim().toLowerCase(),
+      rotulo: txt(c.rotulo).trim() || txt(c.chave).trim(),
+      tipo: txt(c.tipo, 'senha').trim().toLowerCase(),
+      obrigatorio: c.obrigatorio !== false,
+      secreto: c.secreto !== false,
+      dica: txt(c.dica).trim(),
+    }));
+  }
+  return modoUso === 'senha' ? CAMPOS_LOGIN_PADRAO : [];
+}
+
+function mapearItemProtonNosCampos(item, camposDefs, campoSel = 'password') {
+  if (!item) return {};
+  const cofreRef = txt(item.cofre) || txt(item.share_id);
+  const itemRef = txt(item.titulo) || txt(item.item_id);
+  const disponiveis = lista(item.campos).length ? lista(item.campos).map((x) => txt(x)) : ['password'];
+  const achar = (cands) => {
+    for (const c of cands) {
+      const f = disponiveis.find((d) => d.toLowerCase() === c.toLowerCase());
+      if (f) return f;
+    }
+    return '';
+  };
+  const mapa = {};
+  for (const def of camposDefs) {
+    const k = def.chave;
+    let alvo = '';
+    if (k === 'usuario' || k === 'email' || k === 'login' || k === 'username') alvo = achar(['username', 'email', k]);
+    else if (k === 'senha' || k === 'password') alvo = achar(['password', k]);
+    else if (k === 'totp' || k === 'otp' || k === '2fa') alvo = achar(['totp', 'otp', k]);
+    else alvo = achar([k]);
+    if (alvo) mapa[k] = `pass://${cofreRef}/${itemRef}/${alvo}`;
+  }
+  if (!Object.keys(mapa).length && camposDefs.length) {
+    const dest = camposDefs.find((d) => d.chave === 'senha' || d.secreto) || camposDefs[0];
+    mapa[dest.chave] = `pass://${cofreRef}/${itemRef}/${campoSel || disponiveis[0]}`;
+  }
+  return mapa;
+}
+
+function valorPrincipalMapa(camposObj) {
+  for (const pref of ['senha', 'password', 'secret', 'token', 'api_key', 'chave']) {
+    if (camposObj[pref] && camposObj[pref].trim()) return camposObj[pref];
+  }
+  return Object.values(camposObj).find((v) => String(v).trim()) || '';
+}
+
+function criarBlocoCamposDeclarados(ehProtonAtualFn) {
+  const caixa = h('div.form-grade', { 'data-campos-declarados': '1', hidden: true });
+  const mapa = new Map();
+  let defsAtuais = [];
+
+  const renderizar = (defs, valorFallback = '') => {
+    const prev = {};
+    for (const [k, s] of mapa.entries()) prev[k] = s.input.value;
+    if (!Object.keys(prev).length && valorFallback) prev.senha = valorFallback;
+    defsAtuais = lista(defs);
+    mapa.clear();
+    if (!defsAtuais.length) {
+      caixa.hidden = true;
+      limpar(caixa);
+      return prev.senha || '';
+    }
+    caixa.hidden = false;
+    const nos = defsAtuais.map((def) => {
+      const mascarar = def.tipo === 'senha' || def.tipo === 'totp' || def.secreto !== false;
+      const val = prev[def.chave] || '';
+      if (mascarar && def.tipo !== 'multilinha') {
+        const s = campoSegredo(`${def.rotulo}${def.obrigatorio ? '' : ' (opcional)'}`);
+        s.input.value = val;
+        s.input.setAttribute('data-campo-declarado', def.chave);
+        if (def.dica) s.input.placeholder = def.dica;
+        else if (ehProtonAtualFn()) s.input.placeholder = `${def.rotulo} (ou pass://…)`;
+        mapa.set(def.chave, { def, input: s.input, lerEZerar: s.lerEZerar });
+        return s.el;
+      }
+      const inp = def.tipo === 'multilinha'
+        ? h('textarea.campo.mono', {
+          rows: '3',
+          maxlength: '16384',
+          placeholder: def.dica || `Informe ${def.rotulo.toLowerCase()}`,
+          'aria-label': def.rotulo,
+          'data-campo-declarado': def.chave,
+          autocomplete: 'off',
+          spellcheck: 'false',
+        })
+        : h('input.campo.mono', {
+          type: def.tipo === 'email' ? 'email' : 'text',
+          value: val,
+          maxlength: '16384',
+          placeholder: def.dica || (ehProtonAtualFn() ? `${def.rotulo} (ou pass://…)` : `Informe ${def.rotulo.toLowerCase()}`),
+          'aria-label': def.rotulo,
+          'data-campo-declarado': def.chave,
+          autocomplete: 'off',
+          spellcheck: 'false',
+        });
+      if (def.tipo === 'multilinha') inp.value = val;
+      mapa.set(def.chave, {
+        def,
+        input: inp,
+        lerEZerar: () => {
+          const v = inp.value;
+          inp.value = '';
+          return v;
+        },
+      });
+      return h('label.rotulo', `${def.rotulo}${def.obrigatorio ? '' : ' (opcional)'}`, inp);
+    });
+    limpar(caixa, ...nos);
+    return '';
+  };
+
+  const coletarValidar = () => {
+    const out = {};
+    for (const def of defsAtuais) {
+      const slot = mapa.get(def.chave);
+      const val = slot ? String(slot.input.value || '') : '';
+      if (def.obrigatorio && !val.trim()) {
+        return { erro: `Preencha o campo obrigatório "${def.rotulo}".` };
+      }
+      if (val.trim()) out[def.chave] = val;
+    }
+    const principal = valorPrincipalMapa(out);
+    if (!principal.trim()) return { erro: 'Informe ao menos um campo da credencial.' };
+    return { campos: out, valor: principal };
+  };
+
+  const zerar = () => {
+    for (const slot of mapa.values()) slot.input.value = '';
+  };
+
+  const aplicarProton = (item, campoSel) => {
+    const mapeados = mapearItemProtonNosCampos(item, defsAtuais, campoSel);
+    const preenchidos = [];
+    for (const [k, refVal] of Object.entries(mapeados)) {
+      const slot = mapa.get(k);
+      if (!slot) continue;
+      slot.input.value = refVal;
+      if ((slot.input.type || slot.input.getAttribute('type')) === 'password') {
+        slot.input.type = 'text';
+        slot.input.setAttribute('type', 'text');
+      }
+      preenchidos.push(k);
+    }
+    return preenchidos;
+  };
+
+  return {
+    caixa,
+    ativo: () => defsAtuais.length > 0,
+    defs: () => defsAtuais,
+    renderizar,
+    coletarValidar,
+    zerar,
+    aplicarProton,
+  };
+}
 
 function filtrarItensProtonLista(itens = [], consulta = '') {
   const todos = lista(itens);
@@ -47,6 +214,8 @@ function filtrarItensProtonLista(itens = [], consulta = '') {
 }
 
 function detectarModoPedidoChave(p) {
+  if (p && txt(p.uso) === 'processo') return 'processo';
+  if (p && txt(p.tipo) === 'senha') return 'senha';
   const nome = txt(p && p.nome).trim().toUpperCase();
   const texto = `${txt(p && p.servico)}\n${txt(p && p.onde)}\n${txt(p && p.pra)}`;
   if (/(?:^|_)SENHA(?:_|$)/.test(nome) || RE_MODO_SENHA_PEDIDO.test(texto)) return 'senha';
@@ -55,6 +224,8 @@ function detectarModoPedidoChave(p) {
 }
 
 function extrairAlvosPedidoChave(p) {
+  const declarados = lista(p && p.alvos).map((a) => txt(a)).filter(Boolean);
+  if (declarados.length) return normalizarAlvosChave(declarados);
   const texto = `${txt(p && p.onde)}\n${txt(p && p.pra)}`;
   const achados = [];
   for (const m of texto.matchAll(RE_URL_ALVO_PEDIDO)) {
@@ -1524,23 +1695,41 @@ export class PainelChaves {
 
     const seg = campoSegredo('Valor / segredo (no Proton Pass cria o item automaticamente)');
     const refInp = h('input.campo.mono', { type: 'text', autocomplete: 'off', maxlength: '512', placeholder: 'Opcional: pass://Cofre/Item/password para vincular item já existente', 'aria-label': 'Referência Proton Pass (opcional)', 'data-campo': 'referencia-proton' });
+    let modoUso = 'intermediado';
+    const camposForm = criarBlocoCamposDeclarados(ehProtonAtual);
+    const slotValorNova = h('div', seg.el);
+    const sincronizarCamposNova = () => {
+      const defs = resolverCamposFormChave(null, modoUso);
+      const sobra = camposForm.renderizar(defs, seg.input.value || refInp.value);
+      if (defs.length > 0) {
+        limpar(slotValorNova, camposForm.caixa);
+      } else {
+        if (sobra && !seg.input.value) seg.input.value = sobra;
+        limpar(slotValorNova, seg.el);
+      }
+    };
     const { btBuscarProton, caixaProtonLista } = criarSeletorProtonPass({
       obterCofreId: () => cofreId,
       acaoBotao: 'buscar-itens-proton',
       aoAplicar: ({ item: it, campo: campoSel, referencia }) => {
-        refInp.value = referencia;
         if (!nomeInp.value.trim()) nomeInp.value = sugerirNomeChave(it.titulo);
-        if (txt(it.tipo) === 'login' && (campoSel === 'password' || campoSel === 'totp')) {
+        if (txt(it.tipo) === 'login' && modoUso !== 'senha') {
           modoUso = 'senha';
           selModo.value = 'senha';
           avisoProc.hidden = true;
+          sincronizarCamposNova();
+        }
+        if (camposForm.ativo()) {
+          const preenchidos = camposForm.aplicarProton(it, campoSel);
+          avisar(`Campos vinculados do Proton Pass (${txt(it.titulo)}: ${preenchidos.join(', ')}).`);
+        } else {
+          refInp.value = referencia;
+          avisar(`Referência preenchida (${txt(it.titulo)} · ${campoSel}).`);
         }
         const origens = parsearAlvosTexto(lista(it.urls).join(', ')).filter((u) => u.startsWith('https://'));
         if (origens.length && !alvosInp.value.trim()) alvosInp.value = origens.join(', ');
-        avisar(`Referência preenchida (${txt(it.titulo)} · ${campoSel}).`);
       },
     });
-    const blocoSegredoLocal = h('div', seg.el);
     const blocoRefProton = h('div', { hidden: !ehProtonAtual() },
       h('label.rotulo', 'Ou vincular referência Proton Pass existente (opcional)', refInp),
       h('div.acoes', btBuscarProton),
@@ -1548,7 +1737,6 @@ export class PainelChaves {
     );
     const atualizarModoCofre = () => {
       const p = ehProtonAtual();
-      blocoSegredoLocal.hidden = false;
       blocoRefProton.hidden = !p;
       if (!p) caixaProtonLista.hidden = true;
     };
@@ -1571,7 +1759,6 @@ export class PainelChaves {
     const servInp = h('input.campo', { type: 'text', autocomplete: 'off', maxlength: '80', placeholder: 'Ex.: openai, stripe, instagram', 'aria-label': 'Serviço (opcional)' });
     const finInp = h('input.campo', { type: 'text', autocomplete: 'off', maxlength: '240', placeholder: 'Uso da chave (opcional)', 'aria-label': 'Finalidade (opcional)' });
     const alvosInp = h('input.campo.mono', { type: 'text', autocomplete: 'off', maxlength: '600', placeholder: 'Ex.: origem https do site ou conector:slug (separados por vírgula)', 'aria-label': 'Origens / alvos permitidos (opcional)', 'data-campo': 'alvos-chave' });
-    let modoUso = 'intermediado';
     const avisoProc = h('p.alerta', { hidden: true, 'data-aviso-processo': '1' }, AVISO_MODO_PROCESSO);
     const selModo = seletor('Modo de uso', Object.entries(MODOS_CHAVE).map(([k, v]) => [k, v.rotulo]), modoUso, {
       'data-campo': 'modo-chave',
@@ -1579,6 +1766,7 @@ export class PainelChaves {
         change: (e) => {
           modoUso = e.target.value;
           avisoProc.hidden = modoUso !== 'processo';
+          sincronizarCamposNova();
         },
       },
     });
@@ -1586,13 +1774,13 @@ export class PainelChaves {
       titulo: 'Adicionar chave no cofre',
       rotuloOk: 'Guardar chave',
       corpo: [
-        h('p.apoio', 'O segredo (ou a referência pass:// do Proton Pass) entra cifrado por HKDF e nunca volta na tela nem em logs.'),
+        h('p.apoio', 'O segredo (e usuário/2FA quando for login de site) entra cifrado por HKDF e nunca volta na tela nem no chat.'),
         h('label.rotulo', 'Nome', nomeInp),
         h('label.rotulo', 'Cofre', selCofre),
-        blocoSegredoLocal,
-        blocoRefProton,
         h('label.rotulo', 'Modo de uso', selModo),
         avisoProc,
+        slotValorNova,
+        blocoRefProton,
         h('label.rotulo', 'Alvos permitidos (origens https:// ou conector:slug)', alvosInp),
         h('label.rotulo', 'Serviço', servInp),
         h('label.rotulo', 'Finalidade', finInp),
@@ -1602,62 +1790,52 @@ export class PainelChaves {
         if (!nome) throw 'Informe o nome da chave.';
         const alvoCofre = cofreAtual();
         const ehProton = txt(alvoCofre.provedor) === 'proton_pass';
-        const refVal = ehProton ? refInp.value.trim() : '';
-        if (ehProton) {
-          if (refVal && !refVal.startsWith('pass://')) throw 'Referência Proton Pass deve começar com pass://<Cofre>/<Item>/<Campo> (ou deixe em branco e preencha o segredo acima).';
-          if (!refVal && !seg.input.value.trim()) throw 'Informe o valor secreto para criar no Proton Pass ou preencha uma referência pass://…';
-        } else if (!seg.input.value) {
-          throw 'Informe o valor da chave.';
+        let valor = '';
+        let camposEnviar = null;
+        if (camposForm.ativo()) {
+          const col = camposForm.coletarValidar();
+          if (col.erro) throw col.erro;
+          valor = col.valor;
+          camposEnviar = col.campos;
+        } else {
+          const refVal = ehProton ? refInp.value.trim() : '';
+          if (ehProton) {
+            if (refVal && !refVal.startsWith('pass://')) throw 'Referência Proton Pass deve começar com pass://<Cofre>/<Item>/<Campo> (ou deixe em branco e preencha o segredo acima).';
+            if (!refVal && !seg.input.value.trim()) throw 'Informe o valor secreto para criar no Proton Pass ou preencha uma referência pass://…';
+          } else if (!seg.input.value) {
+            throw 'Informe o valor da chave.';
+          }
+          valor = refVal || seg.input.value;
         }
         const escopo = txt(alvoCofre.escopo, 'time');
         const dono_ou_app_id = escopo === 'pessoal'
           ? txt(estado.eu && estado.eu.pessoa)
           : (escopo === 'restrito' ? txt(alvoCofre.id) : null);
-        const desafio = await desafioCofre(escopo, 'conexoes.chaves.criar', {
-          nome,
-          escopo,
-          cofre_id: txt(alvoCofre.id),
-          dono_ou_app_id: dono_ou_app_id || null,
-        }, this.obter);
+        const alvos = parsearAlvosTexto(alvosInp.value);
+        const spec = MODOS_CHAVE[modoUso] || MODOS_CHAVE.intermediado;
+        const temModelo = modoUso !== 'intermediado' || alvos.length > 0;
+        const alvoDesafio = temModelo
+          ? { nome, escopo, cofre_id: txt(alvoCofre.id), dono_ou_app_id: dono_ou_app_id || null, tipo: spec.tipo, uso: spec.uso, alvos }
+          : { nome, escopo, cofre_id: txt(alvoCofre.id), dono_ou_app_id: dono_ou_app_id || null };
+        const desafio = await desafioCofre(escopo, 'conexoes.chaves.criar', alvoDesafio, this.obter);
         if (!desafio) return false;
-        const valor = refVal || seg.lerEZerar();
+        if (!camposForm.ativo() && (!ehProton || !refInp.value.trim())) valor = seg.lerEZerar();
+        else camposForm.zerar();
         const servico = servInp.value.trim();
         const finalidade = finInp.value.trim();
-        const alvos = parsearAlvosTexto(alvosInp.value);
-        const criado = await mudar('POST', '/api/v1/conexoes/chaves', {
+        await mudar('POST', '/api/v1/conexoes/chaves', {
           nome,
           escopo,
           cofre_id: txt(alvoCofre.id),
           ...(dono_ou_app_id ? { dono_ou_app_id } : {}),
           valor,
+          ...(camposEnviar ? { campos: camposEnviar } : {}),
+          ...(temModelo ? { tipo: spec.tipo, uso: spec.uso, alvos } : {}),
           ...(servico ? { servico } : {}),
           ...(finalidade ? { finalidade } : {}),
           desafio_id: desafio,
         });
-        const novaId = txt(criado && criado.dados && ((criado.dados.chave && criado.dados.chave.id) || criado.dados.id));
-        let avisoModo = null;
-        if ((modoUso !== 'intermediado' || alvos.length > 0) && novaId) {
-          const spec = MODOS_CHAVE[modoUso] || MODOS_CHAVE.intermediado;
-          const alvoModelo = { chave_id: novaId, tipo: spec.tipo, uso: spec.uso, alvos, area_id: null };
-          try {
-            const desafioModelo = await desafioCofre(escopo, 'conexoes.chaves.modelo', alvoModelo, this.obter);
-            if (!desafioModelo) {
-              avisoModo = [`${nome} guardada em modo intermediado. Use "Modo de uso" no cartão para ajustar.`, true];
-            } else {
-              await mudar('PUT', `/api/v1/conexoes/chaves/${enc(novaId)}/modelo`, {
-                tipo: spec.tipo,
-                uso: spec.uso,
-                alvos,
-                area_id: null,
-                desafio_id: desafioModelo,
-              });
-            }
-          } catch {
-            avisoModo = [`${nome} guardada em modo intermediado; ajuste depois em "Modo de uso".`, true];
-          }
-        }
-        if (avisoModo) avisar(avisoModo[0], avisoModo[1]);
-        else avisar(modoUso === 'processo' ? `${nome} guardada no cofre em modo processo.` : `${nome} guardada no cofre.`);
+        avisar(modoUso === 'processo' ? `${nome} guardada no cofre em modo processo.` : `${nome} guardada no cofre.`);
         this.rec.carregar(true);
       },
     });
@@ -1666,7 +1844,8 @@ export class PainelChaves {
   /**
    * Pedido de chave (c5_cofres.rs guardar_pedido): o cofre de destino é um da lista real
    * (/conexoes/cofres, pelo id opaco), o corpo leva `cofre_id`, e o tipo de desafio vem do pedido:
-   * sem app, reautenticação do titular; com app, Nível 3. Alvo `{ pedido_id, cofre_id }`.
+   * sem app, reautenticação do titular; com app, Nível 3. Aplica campos, tipo, uso e alvos em 1
+   * única confirmação quando definidos.
    */
   cartaoPedido(p, cofres = [], cofrePreferidoId = '') {
     const listaCofres = lista(cofres).filter((v) => txt(v.id));
@@ -1680,6 +1859,18 @@ export class PainelChaves {
     const seg = campoSegredo(`Valor de ${txt(p.nome)} (ou pass://… no Proton Pass)`);
     const alvosSug = extrairAlvosPedidoChave(p);
     let modoUso = detectarModoPedidoChave(p);
+    const camposForm = criarBlocoCamposDeclarados(ehProtonAtual);
+    const slotValorPedido = h('div', seg.el);
+    const sincronizarCamposPedido = () => {
+      const defs = resolverCamposFormChave(p, modoUso);
+      const sobra = camposForm.renderizar(defs, seg.input.value);
+      if (defs.length > 0) {
+        limpar(slotValorPedido, camposForm.caixa);
+      } else {
+        if (sobra && !seg.input.value) seg.input.value = sobra;
+        limpar(slotValorPedido, seg.el);
+      }
+    };
     const avisoProc = h('p.alerta', { hidden: modoUso !== 'processo', 'data-aviso-processo-pedido': '1' }, AVISO_MODO_PROCESSO);
     const selModo = seletor('Modo de uso', Object.entries(MODOS_CHAVE).map(([k, v]) => [k, v.rotulo]), modoUso, {
       'data-campo': 'pedido-modo-chave',
@@ -1687,9 +1878,11 @@ export class PainelChaves {
         change: (e) => {
           modoUso = e.target.value;
           avisoProc.hidden = modoUso !== 'processo';
+          sincronizarCamposPedido();
         },
       },
     });
+    sincronizarCamposPedido();
     const alvosInp = h('input.campo.mono', {
       type: 'text',
       value: alvosSug.join(', '),
@@ -1704,17 +1897,23 @@ export class PainelChaves {
       termosIniciais: sugerirTermosFiltroPedido(p, alvosSug),
       acaoBotao: 'buscar-itens-proton-pedido',
       aoAplicar: ({ item: it, campo: campoSel, referencia }) => {
-        seg.input.value = referencia;
-        seg.input.type = 'text';
-        seg.input.setAttribute('type', 'text');
-        if (txt(it.tipo) === 'login' && (campoSel === 'password' || campoSel === 'totp')) {
+        if (txt(it.tipo) === 'login' && modoUso !== 'senha') {
           modoUso = 'senha';
           selModo.value = 'senha';
           avisoProc.hidden = true;
+          sincronizarCamposPedido();
+        }
+        if (camposForm.ativo()) {
+          const preenchidos = camposForm.aplicarProton(it, campoSel);
+          avisar(`Campos vinculados do Proton Pass (${txt(it.titulo)}: ${preenchidos.join(', ')}).`);
+        } else {
+          seg.input.value = referencia;
+          seg.input.type = 'text';
+          seg.input.setAttribute('type', 'text');
+          avisar(`Referência preenchida (${txt(it.titulo)} · ${campoSel}).`);
         }
         const origens = parsearAlvosTexto(lista(it.urls).join(', ')).filter((u) => u.startsWith('https://'));
         if (origens.length && !alvosInp.value.trim()) alvosInp.value = origens.join(', ');
-        avisar(`Referência preenchida (${txt(it.titulo)} · ${campoSel}).`);
       },
     });
     const blocoProton = h('div', { hidden: !ehProtonAtual(), 'data-proton-pedido': '1' },
@@ -1726,7 +1925,7 @@ export class PainelChaves {
       h('p', 'Precisa da chave ', h('code', seguro(p.nome)), p.pra ? [' para ', seguro(p.pra)] : null, '.'),
       lista(p.quem_le).length ? h('div.orq-card-meta', 'Quem vai poder ler: ', pilhaAgentes(p.quem_le)) : null,
       souPessoa() ? h('div.form-grade',
-        seg.el,
+        slotValorPedido,
         blocoProton,
         opcoes.length
           ? h('label.rotulo', 'Guardar no cofre', segmentos('Cofre de destino', opcoes, cofre, (v) => {
@@ -1742,39 +1941,37 @@ export class PainelChaves {
         h('div.acoes',
           botao('Guardar no cofre', { classe: 'primario pequeno', icone: 'cadeado', 'data-acao': 'guardar-chave' }, async () => {
             if (!cofre) { avisar('Escolha um cofre.', true); return; }
-            if (!seg.input.value.trim()) { avisar('Informe o valor ou selecione um item do Proton Pass.', true); return; }
-            const desafio = await obter(tipoDesafio, { acao_codigo: 'conexoes.chaves.pedidos.guardar', alvo: { pedido_id: txt(p.id), cofre_id: cofre } });
+            let valor = '';
+            let camposEnviar = null;
+            if (camposForm.ativo()) {
+              const col = camposForm.coletarValidar();
+              if (col.erro) { avisar(col.erro, true); return; }
+              valor = col.valor;
+              camposEnviar = col.campos;
+            } else {
+              if (!seg.input.value.trim()) { avisar('Informe o valor ou selecione um item do Proton Pass.', true); return; }
+              valor = seg.input.value;
+            }
+            const alvos = parsearAlvosTexto(alvosInp.value);
+            const spec = MODOS_CHAVE[modoUso] || MODOS_CHAVE.intermediado;
+            const temModelo = modoUso !== 'intermediado' || alvos.length > 0;
+            const alvoDesafio = temModelo
+              ? { pedido_id: txt(p.id), cofre_id: cofre, tipo: spec.tipo, uso: spec.uso, alvos }
+              : { pedido_id: txt(p.id), cofre_id: cofre };
+            const desafio = await obter(tipoDesafio, { acao_codigo: 'conexoes.chaves.pedidos.guardar', alvo: alvoDesafio });
             if (!desafio) return;
-            const valor = seg.lerEZerar();
+            if (camposForm.ativo()) camposForm.zerar();
+            else valor = seg.lerEZerar();
             if (!valor) { avisar('Informe o valor ou selecione um item do Proton Pass.', true); return; }
             try {
-              const salvo = await mudar('POST', `/api/v1/conexoes/chaves/pedidos/${enc(p.id)}/guardar`, { valor, cofre_id: cofre, desafio_id: desafio });
-              const chaveSalva = salvo && salvo.dados && salvo.dados.chave ? salvo.dados.chave : null;
-              const novaId = txt(chaveSalva && chaveSalva.id);
-              const escopoSalvo = txt((chaveSalva && chaveSalva.escopo) || (cofreObj() && cofreObj().escopo), 'pessoal');
-              const alvos = parsearAlvosTexto(alvosInp.value);
-              let avisoModo = '';
-              if ((modoUso !== 'intermediado' || alvos.length > 0) && novaId) {
-                const spec = MODOS_CHAVE[modoUso] || MODOS_CHAVE.intermediado;
-                const alvoModelo = { chave_id: novaId, tipo: spec.tipo, uso: spec.uso, alvos, area_id: null };
-                try {
-                  const desafioModelo = await desafioCofre(escopoSalvo, 'conexoes.chaves.modelo', alvoModelo, obter);
-                  if (!desafioModelo) {
-                    avisoModo = `${txt(p.nome)} guardada, mas o modo de uso/alvos ficou no padrão. Ajuste em "Modo de uso".`;
-                  } else {
-                    await mudar('PUT', `/api/v1/conexoes/chaves/${enc(novaId)}/modelo`, {
-                      tipo: spec.tipo,
-                      uso: spec.uso,
-                      alvos,
-                      area_id: null,
-                      desafio_id: desafioModelo,
-                    });
-                  }
-                } catch {
-                  avisoModo = `${txt(p.nome)} guardada, mas falhou ao aplicar modo de uso/alvos. Ajuste no cartão.`;
-                }
-              }
-              avisar(avisoModo || `${txt(p.nome)} guardada. O agente recebe só a confirmação do nome.`, Boolean(avisoModo));
+              await mudar('POST', `/api/v1/conexoes/chaves/pedidos/${enc(p.id)}/guardar`, {
+                valor,
+                ...(camposEnviar ? { campos: camposEnviar } : {}),
+                cofre_id: cofre,
+                ...(temModelo ? { tipo: spec.tipo, uso: spec.uso, alvos } : {}),
+                desafio_id: desafio,
+              });
+              avisar(`${txt(p.nome)} guardada. O agente recebe só a confirmação do nome.`);
               this.rec.carregar(true);
             } catch (e) { avisar(textoErro(e), true); }
           }),
@@ -1806,6 +2003,7 @@ export class PainelChaves {
         h('span.selo', { 'data-uso-chave': txt(c.uso) || 'intermediado' }, rotuloUsoChave(c)),
         c.tipo_valor === 'referencia_externa' ? h('span.selo', { 'data-ref-externa': '1' }, 'Ref. externa') : null,
         h('span.selo', { 'data-cofre-chave': txt(c.cofre_id) }, cofre ? seguro(cofre.nome) : 'Cofre não listado')),
+      lista(c.campos).length ? h('p.apoio', { 'data-campos-chave': '1' }, `Campos: ${lista(c.campos).map((x) => txt(x && x.chave)).filter(Boolean).join(', ')}`) : null,
       lista(c.alvos).length ? h('p.apoio.mono', `Alvos: ${lista(c.alvos).join(', ')}`) : null,
       venceLogo ? h('p.alerta', { 'data-vence': '1' }, expira * 1000 < Date.now() ? 'Venceu em ' : 'Vence em ', quando(expira), '.') : null,
       h('div.orq-card-meta', temAgentes ? pilhaAgentes(agentes) : null, h('span', 'Trocada em ', quando(c.rotacionado_em))),

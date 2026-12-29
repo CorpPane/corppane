@@ -432,6 +432,9 @@ pub fn resumir_params_para_banco(entrada: &Value) -> String {
                 | "password"
                 | "secret"
                 | "valor_cofre"
+                | "campos_cofre"
+                | "usuario_cofre"
+                | "totp_cofre"
                 | "segredo"
         ) {
             out.insert(k.clone(), Value::String("[REDACTED]".to_owned()));
@@ -3732,7 +3735,7 @@ impl ServicoChrome {
 
     /// Preenche campo de senha diretamente no Chrome usando valor resolvido pelo servidor no
     /// Cofre (local HKDF ou Proton Pass), sem jamais expor o segredo ao agente nem gravá-lo no
-    /// banco `chrome_comandos` (`resumir_params_para_banco` redige `valor_cofre`).
+    /// banco `chrome_comandos` (`resumir_params_para_banco` redige `valor_cofre` e `campos_cofre`).
     #[allow(clippy::too_many_arguments)]
     pub async fn chamar_preencher_cofre(
         &self,
@@ -3747,12 +3750,55 @@ impl ServicoChrome {
         tab_id: Option<i64>,
         enviar: bool,
     ) -> Result<RespostaAcaoChrome, Recusa> {
+        if valor_secreto.is_empty() {
+            return Err(Recusa::entrada_invalida(
+                "Segredo vazio devolvido pelo cofre para preencher_cofre.",
+            ));
+        }
+        let mut campos = std::collections::BTreeMap::new();
+        campos.insert("senha".to_owned(), valor_secreto);
+        self.chamar_preencher_cofre_campos(
+            pessoa,
+            sessao_alvo,
+            conversa_id,
+            contexto,
+            chave_nome,
+            campos,
+            Some("senha"),
+            origens_permitidas,
+            None,
+            seletor,
+            tab_id,
+            enviar,
+        )
+        .await
+    }
+
+    /// Preenche um ou mais campos (`usuario`, `senha`, `totp`, etc.) de um item `tipo = senha`
+    /// diretamente no Chrome usando valores resolvidos pelo servidor no Cofre (local HKDF ou
+    /// Proton Pass), sem jamais expor nenhum campo ao agente nem gravá-lo em `chrome_comandos`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn chamar_preencher_cofre_campos(
+        &self,
+        pessoa: &PessoaAgenda,
+        sessao_alvo: Option<&str>,
+        conversa_id: Option<i64>,
+        contexto: Option<&str>,
+        chave_nome: &str,
+        campos_cofre: std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,
+        campo: Option<&str>,
+        origens_permitidas: Vec<String>,
+        seletor_usuario: Option<&str>,
+        seletor: Option<&str>,
+        tab_id: Option<i64>,
+        enviar: bool,
+    ) -> Result<RespostaAcaoChrome, Recusa> {
         if origens_permitidas.is_empty() {
             return Err(Recusa::proibido(
                 "preencher_cofre exige ao menos uma origem https:// liberada nos alvos da chave.",
             ));
         }
-        if valor_secreto.is_empty() {
+        if campos_cofre.is_empty() || campos_cofre.values().all(|v| v.is_empty()) {
             return Err(Recusa::entrada_invalida(
                 "Segredo vazio devolvido pelo cofre para preencher_cofre.",
             ));
@@ -3761,14 +3807,33 @@ impl ServicoChrome {
             .resolver_sessao_alvo(&pessoa.email, sessao_alvo)
             .await?;
 
+        let mut campos_obj = Map::new();
+        for (k, v) in &campos_cofre {
+            if !v.is_empty() {
+                campos_obj.insert(k.clone(), Value::String(v.as_str().to_owned()));
+            }
+        }
         let mut params = Map::new();
         params.insert("chave".to_owned(), Value::String(chave_nome.to_owned()));
         params.insert("origens_permitidas".to_owned(), json!(origens_permitidas));
-        params.insert(
-            "valor_cofre".to_owned(),
-            Value::String(valor_secreto.as_str().to_owned()),
-        );
+        params.insert("campos_cofre".to_owned(), Value::Object(campos_obj));
+        // Retrocompatibilidade para extensões mais antigas (0.5.5) quando só há senha ou senha presente:
+        if let Some(senha_v) = campos_cofre.get("senha").filter(|s| !s.is_empty()) {
+            params.insert(
+                "valor_cofre".to_owned(),
+                Value::String(senha_v.as_str().to_owned()),
+            );
+        }
+        if let Some(c) = campo.map(str::trim).filter(|s| !s.is_empty()) {
+            params.insert("campo".to_owned(), Value::String(c.to_owned()));
+        }
         params.insert("enviar".to_owned(), Value::Bool(enviar));
+        if let Some(sel_u) = seletor_usuario.map(str::trim).filter(|s| !s.is_empty()) {
+            params.insert(
+                "seletor_usuario".to_owned(),
+                Value::String(sel_u.to_owned()),
+            );
+        }
         if let Some(sel) = seletor.map(str::trim).filter(|s| !s.is_empty()) {
             params.insert("seletor".to_owned(), Value::String(sel.to_owned()));
         }
@@ -3780,7 +3845,15 @@ impl ServicoChrome {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| extrair_objetivo_limpo(s, 160))
-            .unwrap_or_else(|| format!("Preencher senha do cofre ({chave_nome})"));
+            .unwrap_or_else(|| format!("Preencher login do cofre ({chave_nome})"));
+
+        let redigir_todos = |texto: &mut String| {
+            for v in campos_cofre.values() {
+                if !v.is_empty() && texto.contains(v.as_str()) {
+                    *texto = texto.replace(v.as_str(), "[REDACTED]");
+                }
+            }
+        };
 
         let mut resp = self
             .despachar_comando_bruto(
@@ -3796,25 +3869,22 @@ impl ServicoChrome {
             )
             .await
             .map_err(|mut e| {
-                if !valor_secreto.is_empty() && e.mensagem.contains(valor_secreto.as_str()) {
-                    e.mensagem = e.mensagem.replace(valor_secreto.as_str(), "[REDACTED]");
-                }
+                redigir_todos(&mut e.mensagem);
                 e
             })?;
 
-        // Defesa em profundidade: remove qualquer eventual eco do valor na resposta/erro.
-        if let Some(ref mut err) = resp.erro
-            && err.contains(valor_secreto.as_str())
-        {
-            *err = err.replace(valor_secreto.as_str(), "[REDACTED]");
+        // Defesa em profundidade: remove qualquer eventual eco de qualquer campo na resposta/erro.
+        if let Some(ref mut err) = resp.erro {
+            redigir_todos(err);
         }
         let mut texto_bruto = resp.dados.to_string();
-        if texto_bruto.contains(valor_secreto.as_str()) {
-            texto_bruto = texto_bruto.replace(valor_secreto.as_str(), "[REDACTED]");
+        let antes = texto_bruto.clone();
+        redigir_todos(&mut texto_bruto);
+        if texto_bruto != antes {
             resp.dados = serde_json::from_str(&texto_bruto)
                 .unwrap_or_else(|_| json!({ "preenchido": resp.ok, "chave": chave_nome }));
         }
-        drop(valor_secreto);
+        drop(campos_cofre);
         resp.texto_cercado = Some(cercar_dado_chrome(&texto_bruto));
         Ok(resp)
     }
@@ -5218,7 +5288,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(extensao_dir.join("manifest.json")).unwrap())
                 .unwrap();
         assert_eq!(manifest["manifest_version"], json!(3));
-        assert_eq!(manifest["version"], json!("0.5.4"));
+        assert_eq!(manifest["version"], json!("0.5.6"));
 
         let dir = TempDir::new().unwrap();
         let bancos = abrir_conjunto_bancos(dir.path()).await.unwrap();
@@ -5233,8 +5303,8 @@ mod tests {
         );
 
         let pacote = srv.pacote_extensao().unwrap();
-        assert_eq!(pacote.versao, "0.5.4");
-        assert_eq!(pacote.nome_arquivo, "orquestrador-chrome-v0.5.4.zip");
+        assert_eq!(pacote.versao, "0.5.6");
+        assert_eq!(pacote.nome_arquivo, "orquestrador-chrome-v0.5.6.zip");
         assert!(pacote.bytes.starts_with(b"PK\x03\x04"));
         assert!((pacote.bytes.len() as u64) <= MAX_ARQ_EXTENSAO_BYTES);
 

@@ -593,6 +593,10 @@ CREATE TABLE IF NOT EXISTS chaves_cofre (
         CHECK (json_valid(alvos_json) AND json_type(alvos_json) = 'array'
                AND json_array_length(alvos_json) <= 16),
     area_id             TEXT CHECK (area_id IS NULL OR length(area_id) BETWEEN 1 AND 64),
+    campos_enc          TEXT,
+    campos_meta_json    TEXT NOT NULL DEFAULT '[]'
+        CHECK (json_valid(campos_meta_json) AND json_type(campos_meta_json) = 'array'
+               AND json_array_length(campos_meta_json) <= 16),
     UNIQUE (nome, escopo, dono_ou_app_id),
     CHECK (escopo != 'time'     OR dono_ou_app_id = '_'),
     CHECK (escopo != 'restrito' OR dono_ou_app_id = cofre_id),
@@ -646,7 +650,17 @@ CREATE TABLE IF NOT EXISTS chaves_pedidos (
                         CHECK (estado IN ('pendente', 'guardada', 'recusada', 'expirada')),
     criado_em           INTEGER NOT NULL,
     expira_em           INTEGER NOT NULL,
-    resolvido_em        INTEGER
+    resolvido_em        INTEGER,
+    tipo                TEXT NOT NULL DEFAULT 'api'
+                        CHECK (tipo IN ('senha', 'env', 'api', 'oauth')),
+    uso                 TEXT NOT NULL DEFAULT 'intermediado'
+                        CHECK (uso IN ('intermediado', 'processo')),
+    alvos_json          TEXT NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(alvos_json) AND json_type(alvos_json) = 'array'
+                               AND json_array_length(alvos_json) <= 16),
+    campos_json         TEXT NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(campos_json) AND json_type(campos_json) = 'array'
+                               AND json_array_length(campos_json) <= 16)
 );
 CREATE INDEX IF NOT EXISTS idx_chaves_pedidos_alvo ON chaves_pedidos(pessoa_alvo, estado, expira_em);
 
@@ -1115,6 +1129,10 @@ CREATE TABLE IF NOT EXISTS chaves_cofre (
         CHECK (json_valid(alvos_json) AND json_type(alvos_json) = 'array'
                AND json_array_length(alvos_json) <= 16),
     area_id             TEXT CHECK (area_id IS NULL OR length(area_id) BETWEEN 1 AND 64),
+    campos_enc          TEXT,
+    campos_meta_json    TEXT NOT NULL DEFAULT '[]'
+        CHECK (json_valid(campos_meta_json) AND json_type(campos_meta_json) = 'array'
+               AND json_array_length(campos_meta_json) <= 16),
     UNIQUE (nome, escopo, dono_ou_app_id),
     CHECK (escopo != 'time'     OR dono_ou_app_id = '_'),
     CHECK (escopo != 'restrito' OR dono_ou_app_id = cofre_id),
@@ -1168,7 +1186,17 @@ CREATE TABLE IF NOT EXISTS chaves_pedidos (
                         CHECK (estado IN ('pendente', 'guardada', 'recusada', 'expirada')),
     criado_em           INTEGER NOT NULL,
     expira_em           INTEGER NOT NULL,
-    resolvido_em        INTEGER
+    resolvido_em        INTEGER,
+    tipo                TEXT NOT NULL DEFAULT 'api'
+                        CHECK (tipo IN ('senha', 'env', 'api', 'oauth')),
+    uso                 TEXT NOT NULL DEFAULT 'intermediado'
+                        CHECK (uso IN ('intermediado', 'processo')),
+    alvos_json          TEXT NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(alvos_json) AND json_type(alvos_json) = 'array'
+                               AND json_array_length(alvos_json) <= 16),
+    campos_json         TEXT NOT NULL DEFAULT '[]'
+                        CHECK (json_valid(campos_json) AND json_type(campos_json) = 'array'
+                               AND json_array_length(campos_json) <= 16)
 );
 CREATE INDEX IF NOT EXISTS idx_chaves_pedidos_alvo ON chaves_pedidos(pessoa_alvo, estado, expira_em);
 
@@ -3197,6 +3225,8 @@ pub struct ChaveMetadados {
     pub alvos: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub area_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub campos: Vec<CampoSalvoMeta>,
     pub sufixo_mascarado: String,
     pub servico: String,
     pub finalidade: String,
@@ -3261,6 +3291,14 @@ pub struct PedidoChaveMetadados {
     pub onde: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_slug: Option<String>,
+    #[serde(default)]
+    pub tipo: TipoItemCofre,
+    #[serde(default)]
+    pub uso: UsoItemCofre,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alvos: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub campos: Vec<CampoDeclaradoChave>,
     pub estado: EstadoPedidoChave,
     pub criado_em: i64,
     pub expira_em: i64,
@@ -3592,8 +3630,8 @@ async fn ler_chave_meta_na_conexao(
 ) -> Result<ChaveMetadados, ErroC5> {
     let linha: Option<LinhaChaveMetadados> = sqlx::query_as(
         "SELECT id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, tipo, uso, alvos_json, \
-                area_id, sufixo_mascarado, servico, finalidade, expira_em, criado_por, \
-                criado_em, rotacionado_em, etag \
+                area_id, campos_meta_json, sufixo_mascarado, servico, finalidade, expira_em, \
+                criado_por, criado_em, rotacionado_em, etag \
            FROM chaves_cofre \
           WHERE id = ?1",
     )
@@ -4908,6 +4946,7 @@ struct LinhaChaveMetadados {
     uso: String,
     alvos_json: String,
     area_id: Option<String>,
+    campos_meta_json: String,
     sufixo_mascarado: String,
     servico: String,
     finalidade: String,
@@ -4928,6 +4967,7 @@ impl_from_row_sqlite!(LinhaChaveMetadados {
     uso,
     alvos_json,
     area_id,
+    campos_meta_json,
     sufixo_mascarado,
     servico,
     finalidade,
@@ -4951,6 +4991,7 @@ impl LinhaChaveMetadados {
             uso: UsoItemCofre::parsear(&self.uso)?,
             alvos: serde_json::from_str::<Vec<String>>(&self.alvos_json).unwrap_or_default(),
             area_id: self.area_id,
+            campos: campos_meta_de(&self.campos_meta_json),
             sufixo_mascarado: self.sufixo_mascarado,
             servico: self.servico,
             finalidade: self.finalidade,
@@ -4994,6 +5035,10 @@ struct LinhaPedidoChave {
     pra: String,
     onde: Option<String>,
     app_slug: Option<String>,
+    tipo: String,
+    uso: String,
+    alvos_json: String,
+    campos_json: String,
     estado: String,
     criado_em: i64,
     expira_em: i64,
@@ -5009,6 +5054,10 @@ impl_from_row_sqlite!(LinhaPedidoChave {
     pra,
     onde,
     app_slug,
+    tipo,
+    uso,
+    alvos_json,
+    campos_json,
     estado,
     criado_em,
     expira_em,
@@ -5027,6 +5076,11 @@ impl LinhaPedidoChave {
             pra: self.pra,
             onde: self.onde,
             app_slug: self.app_slug,
+            tipo: TipoItemCofre::parsear(&self.tipo).unwrap_or(TipoItemCofre::Api),
+            uso: UsoItemCofre::parsear(&self.uso).unwrap_or(UsoItemCofre::Intermediado),
+            alvos: serde_json::from_str::<Vec<String>>(&self.alvos_json).unwrap_or_default(),
+            campos: serde_json::from_str::<Vec<CampoDeclaradoChave>>(&self.campos_json)
+                .unwrap_or_default(),
             estado: EstadoPedidoChave::parsear(&self.estado)?,
             criado_em: self.criado_em,
             expira_em: self.expira_em,
@@ -11833,8 +11887,8 @@ impl RepositorioC5 {
         let removida = tx_imediata!(&self.pool_nucleo, "remover_chave_cofre", async |conn| {
             let linha: Option<LinhaChaveMetadados> = sqlx::query_as(
                 "SELECT id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, tipo, uso, \
-                            alvos_json, area_id, sufixo_mascarado, servico, finalidade, expira_em, \
-                            criado_por, criado_em, rotacionado_em, etag \
+                            alvos_json, area_id, campos_meta_json, sufixo_mascarado, servico, \
+                            finalidade, expira_em, criado_por, criado_em, rotacionado_em, etag \
                        FROM chaves_cofre \
                       WHERE id = ?1",
             )
@@ -11967,9 +12021,61 @@ impl RepositorioC5 {
         pedido: &PedidoSalvarChave,
         agora_s: i64,
     ) -> Result<ChaveMetadados, ErroC5> {
+        self.salvar_chave_cofre_com_opcoes(
+            ctx,
+            pessoa_atual,
+            reauth_titular_ok,
+            cofre_hkdf,
+            pedido,
+            &OpcoesSalvarChaveExtras::default(),
+            agora_s,
+        )
+        .await
+    }
+
+    /// Grava uma nova chave cifrada com `tipo`, `uso`, `alvos` e `campos` compostos opcionais na
+    /// mesma transação atômica (1 confirmação de passkey, migração 124).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn salvar_chave_cofre_com_opcoes(
+        &self,
+        ctx: &ContextoAutorizacaoC5,
+        pessoa_atual: &str,
+        reauth_titular_ok: bool,
+        cofre_hkdf: &Cofre,
+        pedido: &PedidoSalvarChave,
+        extras: &OpcoesSalvarChaveExtras,
+        agora_s: i64,
+    ) -> Result<ChaveMetadados, ErroC5> {
         let pessoa_ok = validar_identificador_simples(pessoa_atual, "pessoa_atual", 128)?;
         let nome_ok = validar_nome_chave(&pedido.nome)?;
-        validar_valor_segredo(&pedido.valor)?;
+        let valor_principal = Zeroizing::new(escolher_valor_principal(&pedido.valor, &extras.campos));
+        validar_valor_segredo(&valor_principal)?;
+
+        let tipo_efetivo = extras.tipo.unwrap_or(TipoItemCofre::Api);
+        let uso_efetivo = extras.uso.unwrap_or(UsoItemCofre::Intermediado);
+        if tipo_efetivo == TipoItemCofre::Senha && uso_efetivo == UsoItemCofre::Processo {
+            return Err(ErroC5::invalido(
+                "chave.senha_nao_vai_a_processo",
+                "Senha de site só pode ser usada no navegador (uso = intermediado).",
+            ));
+        }
+        let mut alvos_norm: Vec<String> = Vec::new();
+        if let Some(ref raw_alvos) = extras.alvos {
+            if raw_alvos.len() > MAX_ALVOS_ITEM_COFRE {
+                return Err(ErroC5::invalido(
+                    "chave.alvos_excesso",
+                    format!("No máximo {MAX_ALVOS_ITEM_COFRE} alvos permitidos."),
+                ));
+            }
+            for a in raw_alvos {
+                let norm = normalizar_alvo_cofre(a)?;
+                if !alvos_norm.contains(&norm) {
+                    alvos_norm.push(norm);
+                }
+            }
+            alvos_norm.sort();
+        }
+        let alvos_json = serde_json::to_string(&alvos_norm).unwrap_or_else(|_| "[]".to_owned());
 
         let dono_ou_app_id = match pedido.escopo {
             EscopoChaveC5::Pessoal => pedido
@@ -12028,13 +12134,15 @@ impl RepositorioC5 {
                 &nome_ok,
                 &pedido.servico,
                 &pedido.finalidade,
-                &pedido.valor,
+                &valor_principal,
             )
             .await?;
         let valor_para_cifrar = ref_proton
             .as_ref()
             .map(ReferenciaProtonPass::canonica);
-        let valor_efetivo = valor_para_cifrar.as_deref().unwrap_or(&pedido.valor);
+        let valor_efetivo = valor_para_cifrar
+            .as_deref()
+            .unwrap_or(valor_principal.as_str());
 
         let escopo_cifra = escopo_hkdf_chave(pedido.escopo, &dono_ou_app_id);
         let valor_enc = cofre_hkdf
@@ -12045,9 +12153,14 @@ impl RepositorioC5 {
                     "Chave mestra HKDF indisponível para cifrar segredo.",
                 )
             })?;
-        let sufixo_padrao = calcular_sufixo_mascarado(&pedido.valor);
+        let sufixo_padrao = calcular_sufixo_mascarado(&valor_principal);
         let chave_id = format!("chv_{}", gerar_token_csprng_hex(16)?);
         let etag = format!("\"chv-{}\"", gerar_token_csprng_hex(16)?);
+        let defs_padrao = if extras.definicoes_campos.is_empty() {
+            campos_padrao_para_tipo(tipo_efetivo)
+        } else {
+            extras.definicoes_campos.clone()
+        };
 
         let salva = tx_imediata!(&self.pool_nucleo, "salvar_chave_cofre", async |conn| {
             let provedor_opt: Option<String> =
@@ -12063,24 +12176,34 @@ impl RepositorioC5 {
                     "Cofre destino não encontrado.",
                 ));
             };
-            let (tipo_valor, sufixo_mascarado) = if provedor_str == "local_hkdf" {
+            let provedor = ProvedorCofre::parsear(&provedor_str)?;
+            let (tipo_valor, sufixo_mascarado) = if provedor == ProvedorCofre::LocalHkdf {
                 (TipoValorChave::SecretoLocal, sufixo_padrao.clone())
-            } else if provedor_str == "proton_pass" {
+            } else if provedor == ProvedorCofre::ProtonPass {
                 let ref_p = match ref_proton.as_ref() {
                     Some(r) => r.clone(),
-                    None => ReferenciaProtonPass::parsear(&pedido.valor)?,
+                    None => ReferenciaProtonPass::parsear(&valor_principal)?,
                 };
                 (TipoValorChave::ReferenciaExterna, ref_p.sufixo_mascarado())
             } else {
                 (TipoValorChave::ReferenciaExterna, sufixo_padrao.clone())
             };
 
+            let (campos_enc, campos_meta_json, campos_metas) = preparar_campos_cifrados(
+                cofre_hkdf,
+                &escopo_cifra,
+                provedor,
+                &extras.campos,
+                &defs_padrao,
+            )?;
+
             sqlx::query(
                 "INSERT INTO chaves_cofre \
                      (id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, valor_enc, \
                       sufixo_mascarado, servico, finalidade, expira_em, criado_por, criado_em, \
-                      rotacionado_em, etag) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14)",
+                      rotacionado_em, etag, tipo, uso, alvos_json, campos_enc, campos_meta_json) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, ?14, \
+                             ?15, ?16, ?17, ?18, ?19)",
             )
             .bind(&chave_id)
             .bind(&nome_ok)
@@ -12096,6 +12219,11 @@ impl RepositorioC5 {
             .bind(&pessoa_ok)
             .bind(agora_s)
             .bind(&etag)
+            .bind(tipo_efetivo.as_str())
+            .bind(uso_efetivo.as_str())
+            .bind(&alvos_json)
+            .bind(&campos_enc)
+            .bind(&campos_meta_json)
             .execute(&mut *conn)
             .await
             .map_err(|e| {
@@ -12117,10 +12245,11 @@ impl RepositorioC5 {
                 dono_ou_app_id,
                 cofre_id: pedido.cofre_id.clone(),
                 tipo_valor,
-                tipo: TipoItemCofre::Api,
-                uso: UsoItemCofre::Intermediado,
-                alvos: Vec::new(),
+                tipo: tipo_efetivo,
+                uso: uso_efetivo,
+                alvos: alvos_norm,
                 area_id: None,
+                campos: campos_metas,
                 sufixo_mascarado,
                 servico: pedido.servico.clone(),
                 finalidade: pedido.finalidade.clone(),
@@ -12462,8 +12591,8 @@ impl RepositorioC5 {
         let linhas: Vec<LinhaChaveMetadados> = if eh_admin {
             sqlx::query_as(
                 "SELECT id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, tipo, uso, \
-                        alvos_json, area_id, sufixo_mascarado, servico, finalidade, expira_em, \
-                        criado_por, criado_em, rotacionado_em, etag \
+                        alvos_json, area_id, campos_meta_json, sufixo_mascarado, servico, \
+                        finalidade, expira_em, criado_por, criado_em, rotacionado_em, etag \
                    FROM chaves_cofre \
                   WHERE (escopo = 'pessoal' AND dono_ou_app_id = ?1) \
                      OR escopo IN ('restrito', 'time', 'app') \
@@ -12476,9 +12605,9 @@ impl RepositorioC5 {
         } else {
             sqlx::query_as(
                 "SELECT k.id, k.nome, k.escopo, k.dono_ou_app_id, k.cofre_id, k.tipo_valor, \
-                        k.tipo, k.uso, k.alvos_json, k.area_id, k.sufixo_mascarado, k.servico, \
-                        k.finalidade, k.expira_em, k.criado_por, k.criado_em, k.rotacionado_em, \
-                        k.etag \
+                        k.tipo, k.uso, k.alvos_json, k.area_id, k.campos_meta_json, \
+                        k.sufixo_mascarado, k.servico, k.finalidade, k.expira_em, k.criado_por, \
+                        k.criado_em, k.rotacionado_em, k.etag \
                    FROM chaves_cofre k \
                   WHERE (k.escopo = 'pessoal' AND lower(k.dono_ou_app_id) = lower(?1)) \
                      OR (k.escopo = 'time' AND ( \
@@ -12736,6 +12865,18 @@ impl RepositorioC5 {
         pedido: &PedidoCriarChaveSolicitacao,
         agora_s: i64,
     ) -> Result<PedidoChaveMetadados, ErroC5> {
+        self.criar_pedido_chave_com_declaracao(pedido, &DeclaracaoPedidoChave::default(), agora_s)
+            .await
+    }
+
+    /// Cria um pedido seguro `pedir_chave` com declaração estruturada (`tipo`, `uso`, `alvos` e
+    /// `campos` que a conversa espera receber, migração 124).
+    pub async fn criar_pedido_chave_com_declaracao(
+        &self,
+        pedido: &PedidoCriarChaveSolicitacao,
+        declaracao: &DeclaracaoPedidoChave,
+        agora_s: i64,
+    ) -> Result<PedidoChaveMetadados, ErroC5> {
         let pessoa_alvo = validar_identificador_simples(&pedido.pessoa_alvo, "pessoa_alvo", 128)?;
         let sessao_id = validar_identificador_simples(&pedido.sessao_id, "sessao_id", 128)?;
         let agente = validar_identificador_simples(&pedido.agente, "agente", 80)?;
@@ -12764,6 +12905,35 @@ impl RepositorioC5 {
             None => None,
         };
 
+        if declaracao.tipo == TipoItemCofre::Senha && declaracao.uso == UsoItemCofre::Processo {
+            return Err(ErroC5::invalido(
+                "chave.senha_nao_vai_a_processo",
+                "Senha de site não pode pedir uso processo.",
+            ));
+        }
+        if declaracao.alvos.len() > MAX_ALVOS_ITEM_COFRE {
+            return Err(ErroC5::invalido(
+                "chave.alvos_excesso",
+                format!("No máximo {MAX_ALVOS_ITEM_COFRE} alvos permitidos."),
+            ));
+        }
+        let mut alvos = Vec::new();
+        for a in &declaracao.alvos {
+            let norm = normalizar_alvo_cofre(a)?;
+            if !alvos.contains(&norm) {
+                alvos.push(norm);
+            }
+        }
+        alvos.sort();
+        let campos_validos = validar_campos_declarados(&declaracao.campos)?;
+        let campos = if campos_validos.is_empty() && declaracao.tipo == TipoItemCofre::Senha {
+            campos_padrao_para_tipo(TipoItemCofre::Senha)
+        } else {
+            campos_validos
+        };
+        let alvos_json = serde_json::to_string(&alvos).unwrap_or_else(|_| "[]".to_owned());
+        let campos_json = serde_json::to_string(&campos).unwrap_or_else(|_| "[]".to_owned());
+
         let id = format!("pch_{}", gerar_token_csprng_hex(16)?);
         let expira_em = agora_s.saturating_add(TTL_PEDIDO_CHAVE_S);
 
@@ -12777,6 +12947,10 @@ impl RepositorioC5 {
             pra: pra.clone(),
             onde: onde.clone(),
             app_slug: app_slug.clone(),
+            tipo: declaracao.tipo,
+            uso: declaracao.uso,
+            alvos,
+            campos,
             estado: EstadoPedidoChave::Pendente,
             criado_em: agora_s,
             expira_em,
@@ -12787,8 +12961,8 @@ impl RepositorioC5 {
             sqlx::query(
                 "INSERT INTO chaves_pedidos \
                      (id, pessoa_alvo, sessao_id, agente, nome, servico, pra, onde, app_slug, \
-                      estado, criado_em, expira_em, resolvido_em) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pendente', ?10, ?11, NULL)",
+                      tipo, uso, alvos_json, campos_json, estado, criado_em, expira_em, resolvido_em) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'pendente', ?14, ?15, NULL)",
             )
             .bind(&id)
             .bind(&pessoa_alvo)
@@ -12799,6 +12973,10 @@ impl RepositorioC5 {
             .bind(&pra)
             .bind(&onde)
             .bind(&app_slug)
+            .bind(declaracao.tipo.as_str())
+            .bind(declaracao.uso.as_str())
+            .bind(&alvos_json)
+            .bind(&campos_json)
             .bind(agora_s)
             .bind(expira_em)
             .execute(&mut *conn)
@@ -12818,6 +12996,7 @@ impl RepositorioC5 {
                         "pedido_id": criado.id,
                         "nome": criado.nome,
                         "servico": criado.servico,
+                        "tipo": criado.tipo.as_str(),
                         "estado": "pendente",
                     }),
                     criado_em: agora_s,
@@ -12841,7 +13020,7 @@ impl RepositorioC5 {
         validar_autorizacao_c5(ctx, TipoOperacaoC5::Leitura, false, false)?;
         let linhas: Vec<LinhaPedidoChave> = sqlx::query_as(
             "SELECT id, pessoa_alvo, sessao_id, agente, nome, servico, pra, onde, app_slug, \
-                    estado, criado_em, expira_em, resolvido_em \
+                    tipo, uso, alvos_json, campos_json, estado, criado_em, expira_em, resolvido_em \
                FROM chaves_pedidos \
               WHERE pessoa_alvo = ?1 AND estado = 'pendente' \
                 AND criado_em <= ?2 AND expira_em > ?2 \
@@ -12877,15 +13056,46 @@ impl RepositorioC5 {
         valor: &str,
         agora_s: i64,
     ) -> Result<(PedidoChaveMetadados, ChaveMetadados), ErroC5> {
+        self.guardar_pedido_chave_completo_cas(
+            ctx,
+            pessoa_atual,
+            reauth_titular_ok,
+            cofre_hkdf,
+            pedido_id,
+            cofre_destino_id,
+            valor,
+            &OpcoesSalvarChaveExtras::default(),
+            agora_s,
+        )
+        .await
+    }
+
+    /// Versão completa de [`Self::guardar_pedido_chave_cas`] que também aceita campos declarados
+    /// (`campos_enc` / `campos_meta_json`) e aplica `tipo`, `uso` e `alvos` na mesma transação
+    /// atômica (1 única passkey).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn guardar_pedido_chave_completo_cas(
+        &self,
+        ctx: &ContextoAutorizacaoC5,
+        pessoa_atual: &str,
+        reauth_titular_ok: bool,
+        cofre_hkdf: &Cofre,
+        pedido_id: &str,
+        cofre_destino_id: &str,
+        valor: &str,
+        extras: &OpcoesSalvarChaveExtras,
+        agora_s: i64,
+    ) -> Result<(PedidoChaveMetadados, ChaveMetadados), ErroC5> {
         validar_autorizacao_c5(ctx, TipoOperacaoC5::Mutacao, false, false)?;
-        validar_valor_segredo(valor)?;
+        let valor_principal = Zeroizing::new(escolher_valor_principal(valor, &extras.campos));
+        validar_valor_segredo(&valor_principal)?;
         let pessoa_ok = validar_identificador_simples(pessoa_atual, "pessoa_atual", 128)?;
 
         // Pré-checagem leve fora da transação de escrita: se o destino for `proton_pass` com
         // valor cru, cria o item no Proton Pass sem segurar lock SQLite.
         let pre_ped: Option<LinhaPedidoChave> = sqlx::query_as(
             "SELECT id, pessoa_alvo, sessao_id, agente, nome, servico, pra, onde, app_slug, \
-                    estado, criado_em, expira_em, resolvido_em \
+                    tipo, uso, alvos_json, campos_json, estado, criado_em, expira_em, resolvido_em \
                FROM chaves_pedidos \
               WHERE id = ?1",
         )
@@ -12947,7 +13157,7 @@ impl RepositorioC5 {
                                 &ped_pre.nome,
                                 &ped_pre.servico,
                                 &ped_pre.pra,
-                                valor,
+                                &valor_principal,
                             )
                             .await?;
                     }
@@ -12957,7 +13167,9 @@ impl RepositorioC5 {
         let valor_canonico_ped = ref_proton_pedido
             .as_ref()
             .map(ReferenciaProtonPass::canonica);
-        let valor_efetivo_ped = valor_canonico_ped.as_deref().unwrap_or(valor);
+        let valor_efetivo_ped = valor_canonico_ped
+            .as_deref()
+            .unwrap_or(valor_principal.as_str());
         let sufixo_proton_ped = ref_proton_pedido
             .as_ref()
             .map(ReferenciaProtonPass::sufixo_mascarado);
@@ -12969,7 +13181,7 @@ impl RepositorioC5 {
             async |conn| {
                 let linha_ped: Option<LinhaPedidoChave> = match sqlx::query_as(
                     "SELECT id, pessoa_alvo, sessao_id, agente, nome, servico, pra, onde, app_slug, \
-                            estado, criado_em, expira_em, resolvido_em \
+                            tipo, uso, alvos_json, campos_json, estado, criado_em, expira_em, resolvido_em \
                        FROM chaves_pedidos \
                       WHERE id = ?1",
                 )
@@ -13044,6 +13256,38 @@ impl RepositorioC5 {
                         false,
                     ));
                 }
+
+                // `ped.tipo`/`ped.uso`/`ped.alvos` são sugestões da conversa para pré-preencher a
+                // tela; só valem quando a pessoa confirma explicitamente em `extras` (amarrado na
+                // passkey). Nunca eleva `uso` ou `alvos` silenciosamente a partir do pedido.
+                let tipo_efetivo = extras.tipo.unwrap_or(TipoItemCofre::Api);
+                let uso_efetivo = extras.uso.unwrap_or(UsoItemCofre::Intermediado);
+                if tipo_efetivo == TipoItemCofre::Senha && uso_efetivo == UsoItemCofre::Processo {
+                    break '__tx_c5 DesfechoTx::Reverter(ErroC5::invalido(
+                        "chave.senha_nao_vai_a_processo",
+                        "Senha de site só pode ser usada no navegador (uso = intermediado).",
+                    ));
+                }
+                let raw_alvos: &[String] = extras.alvos.as_deref().unwrap_or(&[]);
+                if raw_alvos.len() > MAX_ALVOS_ITEM_COFRE {
+                    break '__tx_c5 DesfechoTx::Reverter(ErroC5::invalido(
+                        "chave.alvos_excesso",
+                        format!("No máximo {MAX_ALVOS_ITEM_COFRE} alvos permitidos."),
+                    ));
+                }
+                let mut alvos_norm: Vec<String> = Vec::new();
+                for a in raw_alvos {
+                    match normalizar_alvo_cofre(a) {
+                        Ok(n) => {
+                            if !alvos_norm.contains(&n) {
+                                alvos_norm.push(n);
+                            }
+                        }
+                        Err(e) => break '__tx_c5 DesfechoTx::Reverter(e),
+                    }
+                }
+                alvos_norm.sort();
+                let alvos_json = serde_json::to_string(&alvos_norm).unwrap_or_else(|_| "[]".to_owned());
 
                 let linha_cofre: Option<LinhaCofreExterno> = match sqlx::query_as(
                     "SELECT id, nome, provedor, escopo, dono_pessoa, prioridade, estado, \
@@ -13122,13 +13366,13 @@ impl RepositorioC5 {
                     if cofre_provedor == ProvedorCofre::LocalHkdf {
                         (
                             TipoValorChave::SecretoLocal,
-                            valor,
-                            calcular_sufixo_mascarado(valor),
+                            valor_principal.as_str(),
+                            calcular_sufixo_mascarado(&valor_principal),
                         )
                     } else if cofre_provedor == ProvedorCofre::ProtonPass {
                         let ref_suf = match sufixo_proton_ped.as_deref() {
                             Some(s) => s.to_owned(),
-                            None => match ReferenciaProtonPass::parsear(valor.trim()) {
+                            None => match ReferenciaProtonPass::parsear(valor_principal.trim()) {
                                 Ok(r) => r.sufixo_mascarado(),
                                 Err(e) => break '__tx_c5 DesfechoTx::Reverter(e),
                             },
@@ -13141,8 +13385,8 @@ impl RepositorioC5 {
                     } else {
                         (
                             TipoValorChave::ReferenciaExterna,
-                            valor,
-                            calcular_sufixo_mascarado(valor),
+                            valor_principal.as_str(),
+                            calcular_sufixo_mascarado(&valor_principal),
                         )
                     };
                 let escopo_cifra = escopo_hkdf_chave(escopo_chave, &dono_ou_app_id);
@@ -13154,6 +13398,23 @@ impl RepositorioC5 {
                             "Chave mestra HKDF indisponível para cifrar segredo.",
                         ));
                     }
+                };
+                let defs_campos = if !extras.definicoes_campos.is_empty() {
+                    extras.definicoes_campos.clone()
+                } else if !ped.campos.is_empty() {
+                    ped.campos.clone()
+                } else {
+                    campos_padrao_para_tipo(tipo_efetivo)
+                };
+                let (campos_enc, campos_meta_json, _) = match preparar_campos_cifrados(
+                    cofre_hkdf,
+                    &escopo_cifra,
+                    cofre_provedor,
+                    &extras.campos,
+                    &defs_campos,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => break '__tx_c5 DesfechoTx::Reverter(e),
                 };
                 let chave_etag = match gerar_token_csprng_hex(16) {
                     Ok(h) => format!("\"chv-{h}\""),
@@ -13211,8 +13472,10 @@ impl RepositorioC5 {
                         "UPDATE chaves_cofre \
                             SET cofre_id = ?1, tipo_valor = ?2, valor_enc = ?3, \
                                 sufixo_mascarado = ?4, servico = ?5, finalidade = ?6, \
-                                expira_em = NULL, rotacionado_em = ?7, etag = ?8 \
-                          WHERE id = ?9",
+                                expira_em = NULL, rotacionado_em = ?7, etag = ?8, \
+                                tipo = ?9, uso = ?10, alvos_json = ?11, \
+                                campos_enc = ?12, campos_meta_json = ?13 \
+                          WHERE id = ?14",
                     )
                     .bind(cofre_destino_id)
                     .bind(tipo_valor.as_str())
@@ -13222,6 +13485,11 @@ impl RepositorioC5 {
                     .bind(&ped.pra)
                     .bind(agora_s)
                     .bind(&chave_etag)
+                    .bind(tipo_efetivo.as_str())
+                    .bind(uso_efetivo.as_str())
+                    .bind(&alvos_json)
+                    .bind(&campos_enc)
+                    .bind(&campos_meta_json)
                     .bind(&id_ex)
                     .execute(&mut *conn)
                     .await
@@ -13241,8 +13509,9 @@ impl RepositorioC5 {
                         "INSERT INTO chaves_cofre \
                          (id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, valor_enc, \
                           sufixo_mascarado, servico, finalidade, expira_em, criado_por, criado_em, \
-                          rotacionado_em, etag) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?12, ?13)",
+                          rotacionado_em, etag, tipo, uso, alvos_json, campos_enc, campos_meta_json) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12, ?12, ?13, \
+                                 ?14, ?15, ?16, ?17, ?18)",
                     )
                     .bind(&novo_id)
                     .bind(&ped.nome)
@@ -13257,6 +13526,11 @@ impl RepositorioC5 {
                     .bind(&pessoa_ok)
                     .bind(agora_s)
                     .bind(&chave_etag)
+                    .bind(tipo_efetivo.as_str())
+                    .bind(uso_efetivo.as_str())
+                    .bind(&alvos_json)
+                    .bind(&campos_enc)
+                    .bind(&campos_meta_json)
                     .execute(&mut *conn)
                     .await
                     {
@@ -13267,8 +13541,8 @@ impl RepositorioC5 {
 
                 let linha_chave: LinhaChaveMetadados = match sqlx::query_as(
                     "SELECT id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, tipo, uso, \
-                            alvos_json, area_id, sufixo_mascarado, servico, finalidade, expira_em, \
-                            criado_por, criado_em, rotacionado_em, etag \
+                            alvos_json, area_id, campos_meta_json, sufixo_mascarado, servico, \
+                            finalidade, expira_em, criado_por, criado_em, rotacionado_em, etag \
                        FROM chaves_cofre \
                       WHERE id = ?1",
                 )
@@ -13360,7 +13634,7 @@ impl RepositorioC5 {
             async |conn| {
                 let linha_ped: Option<LinhaPedidoChave> = match sqlx::query_as(
                     "SELECT id, pessoa_alvo, sessao_id, agente, nome, servico, pra, onde, app_slug, \
-                            estado, criado_em, expira_em, resolvido_em \
+                            tipo, uso, alvos_json, campos_json, estado, criado_em, expira_em, resolvido_em \
                        FROM chaves_pedidos \
                       WHERE id = ?1",
                 )

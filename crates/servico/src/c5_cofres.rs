@@ -113,9 +113,10 @@ use nucleo_arquivos_eventos::c5::arquivos_e_previas::{
 };
 use nucleo_arquivos_eventos::c5::repositorio::{
     AQuemConcessao, CasChave, ChaveMetadados, CofreMetadados, EscopoChaveC5, EscopoCofreC5,
-    ModeloItemCofre, PedidoConcessaoCofre, PedidoCriarCofre, PedidoMoverChave, PedidoSalvarChave,
-    ProvedorCofre, TipoItemCofre, TipoValorChave, UsoItemCofre, validar_nome_chave,
-    validar_valor_segredo,
+    MAX_CAMPOS_ITEM_COFRE, ModeloItemCofre, OpcoesSalvarChaveExtras, PedidoConcessaoCofre,
+    PedidoCriarCofre, PedidoMoverChave, PedidoSalvarChave, ProvedorCofre, TipoItemCofre,
+    TipoValorChave, UsoItemCofre, campos_padrao_para_tipo, validar_chave_campo,
+    validar_nome_chave, validar_valor_segredo,
 };
 use nucleo_arquivos_eventos::c5::{ErroC5, PapelConta, TipoAtor as TipoAtorC5};
 use nucleo_fundacao::Recusa;
@@ -1769,7 +1770,16 @@ struct CorpoCriarChave {
     #[serde(default)]
     dono_ou_app_id: Option<String>,
     cofre_id: String,
+    #[serde(default)]
     valor: String,
+    #[serde(default)]
+    campos: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    tipo: Option<TipoItemCofre>,
+    #[serde(default)]
+    uso: Option<UsoItemCofre>,
+    #[serde(default)]
+    alvos: Option<Vec<String>>,
     #[serde(default)]
     servico: Option<String>,
     #[serde(default)]
@@ -1780,9 +1790,72 @@ struct CorpoCriarChave {
     desafio_id: Option<String>,
 }
 
+/// Valida o mapa opcional `campos` e confere se existe ao menos um valor principal válido
+/// (`valor` ou um dos campos) antes de gastar a confirmação da passkey.
+fn validar_valor_ou_campos(
+    valor: &str,
+    campos: Option<std::collections::BTreeMap<String, String>>,
+) -> Result<std::collections::BTreeMap<String, String>, ErroApi> {
+    let mut limpos = std::collections::BTreeMap::new();
+    if let Some(mapa) = campos {
+        if mapa.len() > MAX_CAMPOS_ITEM_COFRE {
+            return Err(ErroApi::novo(
+                400,
+                "chave.campos_excesso",
+                &format!("No máximo {MAX_CAMPOS_ITEM_COFRE} campos por item."),
+                false,
+            ));
+        }
+        for (k, v) in mapa {
+            let chave_ok = validar_chave_campo(&k).map_err(erro_c5)?;
+            if v.trim().is_empty() {
+                continue;
+            }
+            valor_segredo(&v)?;
+            limpos.insert(chave_ok, v);
+        }
+    }
+    if !valor.trim().is_empty() {
+        valor_segredo(valor)?;
+    } else if limpos.is_empty() {
+        valor_segredo(valor)?;
+    }
+    Ok(limpos)
+}
+
+fn validar_alvos_e_modelo_antes_prova(
+    tipo: Option<TipoItemCofre>,
+    uso: Option<UsoItemCofre>,
+    alvos: Option<&[String]>,
+) -> Result<Option<Vec<String>>, ErroApi> {
+    let tipo_eff = tipo.unwrap_or_default();
+    let uso_eff = uso.unwrap_or_default();
+    if tipo_eff == TipoItemCofre::Senha && uso_eff == UsoItemCofre::Processo {
+        return Err(ErroApi::novo(
+            400,
+            "chave.senha_nao_vai_a_processo",
+            "Senha de site é preenchida pelo servidor no navegador; não vai a processo do agente.",
+            false,
+        ));
+    }
+    if let Some(lista) = alvos {
+        let mut norm: Vec<String> = lista
+            .iter()
+            .map(|a| a.trim().to_owned())
+            .filter(|a| !a.is_empty())
+            .collect();
+        norm.sort();
+        norm.dedup();
+        Ok(Some(norm))
+    } else {
+        Ok(None)
+    }
+}
+
 /// `POST /conexoes/chaves`. Prova: `conexoes.chaves.criar`, `alvo`
-/// `{ nome (normalizado), escopo, cofre_id (aparado), dono_ou_app_id (aparado ou null) }`.
-/// Nunca o valor.
+/// `{ nome (normalizado), escopo, cofre_id (aparado), dono_ou_app_id (aparado ou null) }`
+/// (ou incluindo `tipo`, `uso`, `alvos` quando o cliente já define o modelo na criação, em 1 única
+/// passkey). Nunca o valor nem os valores de `campos`.
 async fn criar_chave(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
@@ -1798,6 +1871,10 @@ async fn criar_chave(
         dono_ou_app_id,
         cofre_id,
         valor,
+        campos,
+        tipo,
+        uso,
+        alvos,
         servico,
         finalidade,
         expira_em,
@@ -1805,7 +1882,8 @@ async fn criar_chave(
     } = corpo_sem_eco(&corpo)?;
     let mut valor = Zeroizing::new(valor);
     let nome = nome_chave(&nome)?;
-    valor_segredo(&valor)?;
+    let campos_limpos = validar_valor_ou_campos(&valor, campos)?;
+    let alvos_norm = validar_alvos_e_modelo_antes_prova(tipo, uso, alvos.as_deref())?;
     let servico = texto_opcional(servico.as_deref(), "servico", 80)?;
     let finalidade = texto_opcional(finalidade.as_deref(), "finalidade", 240)?;
     if let Some(exp) = expira_em
@@ -1834,12 +1912,28 @@ async fn criar_chave(
     let cofre = cofre_visivel(&q, cofre_id.trim()).await?;
     // Corpo com segredo: resumo por HMAC, nunca `sha256` do corpo (M14).
     let resumo = resumo_corpo_idempotencia(&srv, &corpo)?;
-    let alvo = json!({
-        "nome": nome,
-        "escopo": escopo.as_str(),
-        "cofre_id": cofre.id,
-        "dono_ou_app_id": dono,
-    });
+    let tem_modelo = tipo.is_some() || uso.is_some() || alvos_norm.is_some();
+    let alvo = if tem_modelo {
+        let tipo_eff = tipo.unwrap_or_default();
+        let uso_eff = uso.unwrap_or_default();
+        let alvos_prova = alvos_norm.clone().unwrap_or_default();
+        json!({
+            "nome": nome,
+            "escopo": escopo.as_str(),
+            "cofre_id": cofre.id,
+            "dono_ou_app_id": dono,
+            "tipo": tipo_eff.as_str(),
+            "uso": uso_eff.as_str(),
+            "alvos": alvos_prova,
+        })
+    } else {
+        json!({
+            "nome": nome,
+            "escopo": escopo.as_str(),
+            "cofre_id": cofre.id,
+            "dono_ou_app_id": dono,
+        })
+    };
     let pessoa = q.ator.pessoa.clone();
     let srv_r: &Srv = &srv;
     let cred_r = &cred;
@@ -1873,19 +1967,38 @@ async fn criar_chave(
                 finalidade: finalidade.unwrap_or_default(),
                 expira_em,
             };
+            let definicoes_campos = if tipo == Some(TipoItemCofre::Senha)
+                || campos_limpos.contains_key("usuario")
+                || campos_limpos.contains_key("totp")
+            {
+                campos_padrao_para_tipo(TipoItemCofre::Senha)
+            } else {
+                Vec::new()
+            };
+            let mut extras = OpcoesSalvarChaveExtras {
+                tipo,
+                uso,
+                alvos: alvos_norm,
+                campos: campos_limpos,
+                definicoes_campos,
+            };
             let r = q
                 .nucleo
                 .c5
-                .salvar_chave_cofre(
+                .salvar_chave_cofre_com_opcoes(
                     &q.ctx,
                     &q.ator.pessoa,
                     reauth,
                     &q.nucleo.cofre,
                     &pedido,
+                    &extras,
                     agora_s(),
                 )
                 .await;
             pedido.valor.zeroize();
+            for v in extras.campos.values_mut() {
+                v.zeroize();
+            }
             let meta = r.map_err(erro_c5)?;
             Ok(resposta(
                 StatusCode::CREATED,
@@ -2503,15 +2616,26 @@ async fn listar_pedidos(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CorpoGuardar {
+    #[serde(default)]
     valor: String,
+    #[serde(default)]
+    campos: Option<std::collections::BTreeMap<String, String>>,
     #[serde(alias = "cofre_destino_id")]
     cofre_id: String,
+    #[serde(default)]
+    tipo: Option<TipoItemCofre>,
+    #[serde(default)]
+    uso: Option<UsoItemCofre>,
+    #[serde(default)]
+    alvos: Option<Vec<String>>,
     #[serde(default)]
     desafio_id: Option<String>,
 }
 
 /// `POST /conexoes/chaves/pedidos/{id}/guardar`. Prova: sem app, `conexoes.chaves.pedidos.guardar`
-/// do titular; com app, Nível 3. `alvo` `{ pedido_id, cofre_id }` (nunca o valor).
+/// do titular; com app, Nível 3. `alvo`: `{ pedido_id, cofre_id }` (legado) ou
+/// `{ pedido_id, cofre_id, tipo, uso, alvos }` quando o cliente já envia o modelo para aplicar
+/// tudo em 1 única passkey (nunca valores de segredo).
 async fn guardar_pedido(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
@@ -2524,11 +2648,16 @@ async fn guardar_pedido(
     let chave = exigir_chave_idempotencia(&cab)?;
     let CorpoGuardar {
         valor,
+        campos,
         cofre_id,
+        tipo,
+        uso,
+        alvos,
         desafio_id,
     } = corpo_sem_eco(&corpo)?;
     let valor = Zeroizing::new(valor);
-    valor_segredo(&valor)?;
+    let campos_limpos = validar_valor_ou_campos(&valor, campos)?;
+    let alvos_norm = validar_alvos_e_modelo_antes_prova(tipo, uso, alvos.as_deref())?;
     id_do_caminho(&id, pedido_nao_encontrado)?;
     // Só os pendentes do próprio titular: alheio, inexistente e já resolvido dão o mesmo 404.
     let pedidos = q
@@ -2546,7 +2675,21 @@ async fn guardar_pedido(
     // Corpo com segredo: resumo por HMAC (M14).
     let resumo = resumo_corpo_idempotencia(&srv, &corpo)?;
     let rota = format!("/api/v1/conexoes/chaves/pedidos/{}/guardar", pedido.id);
-    let alvo = json!({ "pedido_id": pedido.id, "cofre_id": cofre.id });
+    let tem_modelo = tipo.is_some() || uso.is_some() || alvos_norm.is_some();
+    let alvo = if tem_modelo {
+        let tipo_eff = tipo.unwrap_or_default();
+        let uso_eff = uso.unwrap_or_default();
+        let alvos_prova = alvos_norm.clone().unwrap_or_default();
+        json!({
+            "pedido_id": pedido.id,
+            "cofre_id": cofre.id,
+            "tipo": tipo_eff.as_str(),
+            "uso": uso_eff.as_str(),
+            "alvos": alvos_prova,
+        })
+    } else {
+        json!({ "pedido_id": pedido.id, "cofre_id": cofre.id })
+    };
     let pessoa = q.ator.pessoa.clone();
     let srv_r: &Srv = &srv;
     let cred_r = &cred;
@@ -2569,10 +2712,27 @@ async fn guardar_pedido(
                 desafio_id.as_deref(),
             )
             .await?;
-            let (pedido, meta) = q
+            let definicoes_campos = if !pedido.campos.is_empty() {
+                pedido.campos.clone()
+            } else if tipo == Some(TipoItemCofre::Senha)
+                || campos_limpos.contains_key("usuario")
+                || campos_limpos.contains_key("totp")
+            {
+                campos_padrao_para_tipo(TipoItemCofre::Senha)
+            } else {
+                Vec::new()
+            };
+            let mut extras = OpcoesSalvarChaveExtras {
+                tipo,
+                uso,
+                alvos: alvos_norm,
+                campos: campos_limpos,
+                definicoes_campos,
+            };
+            let res = q
                 .nucleo
                 .c5
-                .guardar_pedido_chave_cas(
+                .guardar_pedido_chave_completo_cas(
                     &q.ctx,
                     &q.ator.pessoa,
                     reauth,
@@ -2580,10 +2740,14 @@ async fn guardar_pedido(
                     &pedido.id,
                     &cofre.id,
                     &valor,
+                    &extras,
                     agora_s(),
                 )
-                .await
-                .map_err(erro_pedido)?;
+                .await;
+            for v in extras.campos.values_mut() {
+                v.zeroize();
+            }
+            let (pedido, meta) = res.map_err(erro_pedido)?;
             // `chave.resolvida` (sem valor) foi para o outbox do C5: acorda o dreno central.
             cutucar_dreno(srv_r);
             // Ao agente vai só `{ nome, guardada }` (pelo evento); aqui, só metadados.

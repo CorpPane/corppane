@@ -3416,8 +3416,12 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
         assert.equal(inpFiltro.value, 'login.natura.net', 'pré-filtrou pelo host do alvo');
         cartao.querySelector('button[data-acao="aplicar-item-proton"]').dispatch('click');
 
-        const segInp = cartao.querySelector('input[data-segredo="1"]');
+        const inpUsuario = cartao.querySelector('[data-campo-declarado="usuario"]');
+        const segInp = cartao.querySelector('[data-campo-declarado="senha"]');
+        const inpTotp = cartao.querySelector('[data-campo-declarado="totp"]');
+        assert.equal(inpUsuario.value, 'pass://Personal/login.natura.net/username');
         assert.equal(segInp.value, 'pass://Personal/login.natura.net/password');
+        assert.equal(inpTotp.value, 'pass://Personal/login.natura.net/totp');
 
         cartao.querySelector('button[data-acao="guardar-chave"]').dispatch('click');
         await assentar();
@@ -3425,6 +3429,14 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
         const postGuardar = envios.find((x) => x.metodo === 'POST' && x.caminho === '/api/v1/conexoes/chaves/pedidos/pk_natura/guardar');
         assert.ok(postGuardar, 'POST /guardar enviado');
         assert.equal(postGuardar.corpo.valor, 'pass://Personal/login.natura.net/password');
+        assert.deepEqual(postGuardar.corpo.campos, {
+          usuario: 'pass://Personal/login.natura.net/username',
+          senha: 'pass://Personal/login.natura.net/password',
+          totp: 'pass://Personal/login.natura.net/totp',
+        });
+        assert.equal(postGuardar.corpo.tipo, 'senha');
+        assert.equal(postGuardar.corpo.uso, 'intermediado');
+        assert.deepEqual(postGuardar.corpo.alvos, ['https://login.natura.net']);
         assert.equal(postGuardar.corpo.cofre_id, 'cf_proton_natura');
       } finally {
         globalThis.fetch = fetchOrig;

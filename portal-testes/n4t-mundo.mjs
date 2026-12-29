@@ -271,6 +271,10 @@ function canonico(v) {
 export function chaveMeta(x) {
   const c = { id: x.id, nome: x.nome, escopo: x.escopo, dono_ou_app_id: x.dono_ou_app_id || '_', cofre_id: x.cofre_id, tipo_valor: x.tipo_valor || 'secreto_local', sufixo_mascarado: x.sufixo_mascarado, servico: x.servico || '', finalidade: x.finalidade || '' };
   if (x.expira_em != null) c.expira_em = x.expira_em;
+  if (x.tipo) c.tipo = x.tipo;
+  if (x.uso) c.uso = x.uso;
+  if (Array.isArray(x.alvos)) c.alvos = x.alvos;
+  if (Array.isArray(x.campos) && x.campos.length) c.campos = x.campos;
   return { ...c, criado_por: x.criado_por || 'leo', criado_em: x.criado_em, rotacionado_em: x.rotacionado_em, etag: x.etag };
 }
 
@@ -1578,18 +1582,46 @@ export class MundoN4 {
       return ok({ cofres: vis, cofre_preferido_id: prefValido });
     }
     if ((m = /^\/api\/v1\/conexoes\/chaves\/pedidos\/([^/]+)\/guardar$/.exec(c))) {
-      // CorpoGuardar (deny_unknown_fields): valor, cofre_id (alias cofre_destino_id), desafio_id.
-      if (Object.keys(b).some((k) => !['valor', 'cofre_id', 'cofre_destino_id', 'desafio_id'].includes(k))) return erro(400, 'requisicao.invalida', 'Campo desconhecido.');
+      // CorpoGuardar (deny_unknown_fields): valor?, campos?, cofre_id (alias cofre_destino_id), tipo?, uso?, alvos?, desafio_id.
+      if (Object.keys(b).some((k) => !['valor', 'campos', 'cofre_id', 'cofre_destino_id', 'tipo', 'uso', 'alvos', 'desafio_id'].includes(k))) return erro(400, 'requisicao.invalida', 'Campo desconhecido.');
       const p = this.pedidosChave.find((x) => x.id === m[1]);
       if (!p) return erro(404, 'chave.pedido_inexistente', 'Pedido não encontrado.');
       const cofreId = String(b.cofre_id || b.cofre_destino_id || '').trim();
       const cofre = this.cofres.find((x) => x.id === cofreId);
       if (!cofre) return erro(404, 'cofre.inexistente', 'Cofre não encontrado.');
-      const e = this.exigirDesafio(b, { acao: 'conexoes.chaves.pedidos.guardar', alvo: { pedido_id: p.id, cofre_id: cofre.id }, tipo: p.app_slug ? 'nivel3' : 'titular' }); if (e) return e;
-      if (!b.valor) return erro(422, 'chave.vazia', 'Valor vazio.');
+      const temModelo = b.tipo !== undefined || b.uso !== undefined || b.alvos !== undefined;
+      const alvosNorm = Array.isArray(b.alvos) ? [...new Set(b.alvos.map((a) => String(a).trim()).filter(Boolean))].sort() : [];
+      const alvo = temModelo
+        ? { pedido_id: p.id, cofre_id: cofre.id, tipo: b.tipo || 'api', uso: b.uso || 'intermediado', alvos: alvosNorm }
+        : { pedido_id: p.id, cofre_id: cofre.id };
+      const e = this.exigirDesafio(b, { acao: 'conexoes.chaves.pedidos.guardar', alvo, tipo: p.app_slug ? 'nivel3' : 'titular' }); if (e) return e;
+      const camposMapa = b.campos && typeof b.campos === 'object' ? b.campos : {};
+      const valEf = String(b.valor || camposMapa.senha || Object.values(camposMapa)[0] || '');
+      if (!valEf) return erro(422, 'chave.vazia', 'Valor vazio.');
+      const camposMeta = Object.entries(camposMapa).filter(([, v]) => String(v).trim()).map(([k, v]) => ({
+        chave: k,
+        tipo_valor: String(v).startsWith('pass://') ? 'referencia_externa' : 'secreto_local',
+        sufixo_mascarado: `••••${String(v).slice(-4)}`,
+      }));
       this.pedidosChave = this.pedidosChave.filter((x) => x.id !== m[1]);
-      this.chaves.push(chaveMeta({ id: `ch_${this.seq++}`, nome: p.nome, escopo: cofre.escopo, dono_ou_app_id: cofre.escopo === 'pessoal' ? this.eu.pessoa : '_', cofre_id: cofre.id, sufixo_mascarado: `••••${String(b.valor).slice(-4)}`, criado_em: t, rotacionado_em: t, etag: 'n' }));
-      return ok({}, 201);
+      const ch = chaveMeta({
+        id: `ch_${this.seq++}`,
+        nome: p.nome,
+        escopo: cofre.escopo,
+        dono_ou_app_id: cofre.escopo === 'pessoal' ? this.eu.pessoa : '_',
+        cofre_id: cofre.id,
+        tipo_valor: cofre.provedor === 'proton_pass' && valEf.startsWith('pass://') ? 'referencia_externa' : 'secreto_local',
+        sufixo_mascarado: `••••${valEf.slice(-4)}`,
+        tipo: temModelo ? (b.tipo || 'api') : 'api',
+        uso: temModelo ? (b.uso || 'intermediado') : 'intermediado',
+        alvos: temModelo ? alvosNorm : [],
+        campos: camposMeta,
+        criado_em: t,
+        rotacionado_em: t,
+        etag: 'n',
+      });
+      this.chaves.push(ch);
+      return ok({ chave: { ...ch } }, 201);
     }
     if (/^\/api\/v1\/conexoes\/chaves\/pedidos\/[^/]+\/dispensar$/.test(c)) return ok({});
     // c5_cofres.rs remover_chave: prova pelo escopo da chave (pessoal → titular, senão Nível 3), alvo `{ chave_id }`.
@@ -1786,20 +1818,45 @@ export class MundoN4 {
 
   criarChave(b) {
     const t = agora();
-    const conhecidas = ['nome', 'escopo', 'dono_ou_app_id', 'cofre_id', 'valor', 'servico', 'finalidade', 'expira_em', 'desafio_id'];
+    const conhecidas = ['nome', 'escopo', 'dono_ou_app_id', 'cofre_id', 'valor', 'campos', 'tipo', 'uso', 'alvos', 'servico', 'finalidade', 'expira_em', 'desafio_id'];
     if (Object.keys(b).some((k) => !conhecidas.includes(k))) return erro(400, 'requisicao.invalida', 'Campo desconhecido.');
-    if (typeof b.nome !== 'string' || !['pessoal', 'restrito', 'time', 'app'].includes(b.escopo) || typeof b.cofre_id !== 'string' || typeof b.valor !== 'string') return erro(400, 'requisicao.invalida', 'Corpo inválido.');
+    const camposMapa = b.campos && typeof b.campos === 'object' ? b.campos : {};
+    const valEf = typeof b.valor === 'string' && b.valor ? b.valor : String(camposMapa.senha || Object.values(camposMapa)[0] || '');
+    if (typeof b.nome !== 'string' || !['pessoal', 'restrito', 'time', 'app'].includes(b.escopo) || typeof b.cofre_id !== 'string') return erro(400, 'requisicao.invalida', 'Corpo inválido.');
     if (!/^[A-Z0-9_]{2,64}$/.test(b.nome)) return erro(400, 'chave.nome_invalido', 'Nome inválido.');
-    if (!b.valor || b.valor.length > 8192 || /[\r\n]/.test(b.valor)) return erro(400, 'chave.valor_invalido', 'Valor inválido.');
+    if (!valEf || valEf.length > 8192 || /[\r\n]/.test(valEf)) return erro(400, 'chave.valor_invalido', 'Valor inválido.');
     if (b.escopo === 'app' && !b.dono_ou_app_id) return erro(400, 'campo.invalido', 'dono_ou_app_id');
     if (b.escopo !== 'pessoal' && !this.ehAdmin()) return erro(403, 'acesso.requer_nivel3_admin', 'Cofres e chaves do time, restritos ou de app só são geridos por administrador com Nível 3.');
     const cofre = this.cofres.find((x) => x.id === b.cofre_id.trim() && (x.escopo !== 'pessoal' || x.dono_pessoa === this.eu.pessoa));
     if (!cofre) return erro(404, 'cofre.nao_encontrado', 'Cofre não encontrado.');
-    const alvo = { nome: b.nome, escopo: b.escopo, cofre_id: cofre.id, dono_ou_app_id: b.dono_ou_app_id ? String(b.dono_ou_app_id).trim() : null };
+    const temModelo = b.tipo !== undefined || b.uso !== undefined || b.alvos !== undefined;
+    const alvosNorm = Array.isArray(b.alvos) ? [...new Set(b.alvos.map((a) => String(a).trim()).filter(Boolean))].sort() : [];
+    const baseAlvo = { nome: b.nome, escopo: b.escopo, cofre_id: cofre.id, dono_ou_app_id: b.dono_ou_app_id ? String(b.dono_ou_app_id).trim() : null };
+    const alvo = temModelo ? { ...baseAlvo, tipo: b.tipo || 'api', uso: b.uso || 'intermediado', alvos: alvosNorm } : baseAlvo;
     const e = this.exigirDesafio(b, { acao: 'conexoes.chaves.criar', alvo, tipo: b.escopo === 'pessoal' ? 'titular' : 'nivel3' }); if (e) return e;
     if (cofre.escopo !== (b.escopo === 'app' ? 'time' : b.escopo)) return erro(422, 'chave.cofre_incompativel', 'O cofre de destino não aceita chave deste escopo.');
     if (this.chaves.some((x) => x.nome === b.nome && x.cofre_id === cofre.id)) return erro(409, 'chave.ja_existe', 'Já existe chave com este nome neste cofre.');
-    const ch = chaveMeta({ id: `ch_${this.seq++}`, nome: b.nome, escopo: b.escopo, dono_ou_app_id: b.escopo === 'pessoal' ? this.eu.pessoa : (alvo.dono_ou_app_id || '_'), cofre_id: cofre.id, sufixo_mascarado: `••••${b.valor.slice(-4)}`, criado_em: t, rotacionado_em: t, etag: `e${this.seq}` });
+    const camposMeta = Object.entries(camposMapa).filter(([, v]) => String(v).trim()).map(([k, v]) => ({
+      chave: k,
+      tipo_valor: String(v).startsWith('pass://') ? 'referencia_externa' : 'secreto_local',
+      sufixo_mascarado: `••••${String(v).slice(-4)}`,
+    }));
+    const ch = chaveMeta({
+      id: `ch_${this.seq++}`,
+      nome: b.nome,
+      escopo: b.escopo,
+      dono_ou_app_id: b.escopo === 'pessoal' ? this.eu.pessoa : (baseAlvo.dono_ou_app_id || '_'),
+      cofre_id: cofre.id,
+      tipo_valor: cofre.provedor === 'proton_pass' && valEf.startsWith('pass://') ? 'referencia_externa' : 'secreto_local',
+      sufixo_mascarado: `••••${valEf.slice(-4)}`,
+      tipo: temModelo ? (b.tipo || 'api') : 'api',
+      uso: temModelo ? (b.uso || 'intermediado') : 'intermediado',
+      alvos: temModelo ? alvosNorm : [],
+      campos: camposMeta,
+      criado_em: t,
+      rotacionado_em: t,
+      etag: `e${this.seq}`,
+    });
     this.chaves.push(ch);
     return ok({ chave: { ...ch } }, 201);
   }

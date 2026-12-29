@@ -1366,10 +1366,10 @@ async fn c7_n4d_disponibilidade_prazo_restante_e_pacote_extensao_v04() {
         Arc::new(HostChromeNulo),
     ));
 
-    // Pacote real da extensão v0.5.4
+    // Pacote real da extensão v0.5.6
     let zip = srv.pacote_extensao().unwrap();
-    assert_eq!(zip.versao, "0.5.4");
-    assert_eq!(zip.nome_arquivo, "orquestrador-chrome-v0.5.4.zip");
+    assert_eq!(zip.versao, "0.5.6");
+    assert_eq!(zip.nome_arquivo, "orquestrador-chrome-v0.5.6.zip");
     assert!(zip.bytes.starts_with(b"PK\x03\x04"));
     assert!((zip.bytes.len() as u64) <= MAX_ARQ_EXTENSAO_BYTES);
     let eocd = &zip.bytes[zip.bytes.len() - 22..];
@@ -1544,4 +1544,92 @@ async fn c7_n4d_disponibilidade_prazo_restante_e_pacote_extensao_v04() {
     .unwrap();
     assert!(!params_db.contains(segredo), "segredo vazou no SQLite!");
     assert!(params_db.contains("[REDACTED]"), "params_db={params_db}");
+
+    // Multi-campo: chamar_preencher_cofre_campos envia usuario + senha só em RAM, redige
+    // ambos no retorno/erro e grava [REDACTED] em chrome_comandos.
+    let usuario_sec = "consultora.sigilosa.999@natura.exemplo";
+    let senha_sec = "SENHA_MULTICAMPO_SECRETA_777";
+    let srv_ext3 = Arc::clone(&srv);
+    let tok3 = par.token.to_string();
+    let u_esp = usuario_sec.to_owned();
+    let s_esp = senha_sec.to_owned();
+    let h_ext3 = tokio::spawn(async move {
+        let lp = srv_ext3
+            .esperar_long_poll(
+                &tok3,
+                PulsoExtensao {
+                    espera_ms: Some(2_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let cmd = &lp.comandos[0];
+        assert_eq!(cmd.acao, "preencher_cofre");
+        assert_eq!(cmd.parametros["campos_cofre"]["usuario"], json!(u_esp));
+        assert_eq!(cmd.parametros["campos_cofre"]["senha"], json!(s_esp));
+        assert_eq!(cmd.parametros["valor_cofre"], json!(s_esp));
+        assert_eq!(cmd.parametros["seletor_usuario"], json!("#email"));
+        srv_ext3
+            .responder_comando(
+                &tok3,
+                cmd.id,
+                RespostaComandoEntrada {
+                    ok: true,
+                    dados: json!({
+                        "preenchido": true,
+                        "campos_preenchidos": ["usuario", "senha"],
+                        "eco_u": u_esp,
+                        "eco_s": s_esp,
+                    }),
+                    erro: None,
+                    imagem_base64: None,
+                },
+            )
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let mut campos_map = std::collections::BTreeMap::new();
+    campos_map.insert(
+        "usuario".to_owned(),
+        zeroize::Zeroizing::new(usuario_sec.to_owned()),
+    );
+    campos_map.insert(
+        "senha".to_owned(),
+        zeroize::Zeroizing::new(senha_sec.to_owned()),
+    );
+    let resp_multi = srv
+        .chamar_preencher_cofre_campos(
+            &ana,
+            None,
+            None,
+            None,
+            "NATURA_LOGIN",
+            campos_map,
+            Some("todos"),
+            vec!["https://login.natura.net".to_owned()],
+            Some("#email"),
+            Some("#senha"),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    h_ext3.await.unwrap();
+    assert!(resp_multi.ok);
+    let cercado_multi = resp_multi.texto_cercado.unwrap_or_default();
+    assert!(!cercado_multi.contains(usuario_sec), "usuario vazou!");
+    assert!(!cercado_multi.contains(senha_sec), "senha vazou!");
+    assert!(!resp_multi.dados.to_string().contains(usuario_sec));
+    assert!(!resp_multi.dados.to_string().contains(senha_sec));
+
+    let params_db2: String = sqlx::query_scalar(
+        "SELECT parametros FROM chrome_comandos WHERE acao = 'preencher_cofre' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&bancos.nucleo.pool)
+    .await
+    .unwrap();
+    assert!(!params_db2.contains(usuario_sec), "usuario vazou no SQLite!");
+    assert!(!params_db2.contains(senha_sec), "senha vazou no SQLite!");
 }

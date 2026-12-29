@@ -32272,7 +32272,7 @@
             "nivel3_admin (time/restrito/app)"
           ],
           "acao": "conexoes.chaves.criar",
-          "alvo": "{nome, escopo, cofre_id, dono_ou_app_id}",
+          "alvo": "{nome, escopo, cofre_id, dono_ou_app_id} (ou +{tipo, uso, alvos} quando o modelo vai na criação em 1 única passkey); campos opcionais vão cifrados em campos_enc",
           "desafio_id": "no corpo JSON (opcional); ausente: 403 auth.reauth_titular_obrigatoria / auth.nivel3_obrigatorio com detalhes {acao, tipo}",
           "idempotencia": {
             "cabecalho": "Idempotency-Key",
@@ -32812,7 +32812,7 @@
             "nivel3_admin"
           ],
           "acao": "conexoes.chaves.pedidos.guardar",
-          "alvo": "{pedido_id, cofre_id}",
+          "alvo": "{pedido_id, cofre_id} (ou +{tipo, uso, alvos} quando o modelo vai na guarda em 1 única passkey); campos opcionais vão cifrados em campos_enc",
           "desafio_id": "no corpo JSON (opcional); ausente: 403 auth.reauth_titular_obrigatoria / auth.nivel3_obrigatorio com detalhes {acao, tipo}",
           "idempotencia": {
             "cabecalho": "Idempotency-Key",

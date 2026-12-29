@@ -21,6 +21,323 @@ use super::*;
 
 /// Teto de alvos por item (o CHECK da 084 também barra acima disso).
 pub const MAX_ALVOS_ITEM_COFRE: usize = 16;
+/// Teto de campos declarados por pedido ou item de cofre (CHECK da migração 124).
+pub const MAX_CAMPOS_ITEM_COFRE: usize = 16;
+
+fn tipo_campo_padrao() -> String {
+    "senha".to_owned()
+}
+
+fn bool_verdadeiro() -> bool {
+    true
+}
+
+/// Definição de um campo declarado pela conversa ao pedir uma credencial (`chaves_pedidos.campos_json`).
+/// Mesmo campos com `secreto = false` (ex.: e-mail, CPF, usuário) ficam cifrados em `campos_enc`
+/// no Cofre e nunca voltam ao agente nem em GET — só o nome/rótulo/sufixo mascarado volta.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CampoDeclaradoChave {
+    pub chave: String,
+    pub rotulo: String,
+    #[serde(default = "tipo_campo_padrao")]
+    pub tipo: String,
+    #[serde(default = "bool_verdadeiro")]
+    pub obrigatorio: bool,
+    #[serde(default = "bool_verdadeiro")]
+    pub secreto: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dica: String,
+}
+
+/// Metadado de um campo guardado em `chaves_cofre.campos_meta_json` (ZERO valores em claro).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CampoSalvoMeta {
+    pub chave: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rotulo: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tipo: String,
+    pub tipo_valor: TipoValorChave,
+    pub sufixo_mascarado: String,
+}
+
+/// Entrada cifrada dentro de `chaves_cofre.campos_enc` (nunca exposta fora da abertura segura).
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct CampoArmazenadoEnc {
+    pub tv: String,
+    pub v: String,
+}
+
+/// Declaração estruturada enviada pela conversa em `orq.chave.pedir`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeclaracaoPedidoChave {
+    pub tipo: TipoItemCofre,
+    pub uso: UsoItemCofre,
+    pub alvos: Vec<String>,
+    pub campos: Vec<CampoDeclaradoChave>,
+}
+
+/// Opções extras ao gravar ou atender pedido de chave em 1 transação (sem exposição em `Debug`).
+#[derive(Clone, Default)]
+pub struct OpcoesSalvarChaveExtras {
+    pub tipo: Option<TipoItemCofre>,
+    pub uso: Option<UsoItemCofre>,
+    pub alvos: Option<Vec<String>>,
+    pub campos: std::collections::BTreeMap<String, String>,
+    pub definicoes_campos: Vec<CampoDeclaradoChave>,
+}
+
+impl std::fmt::Debug for OpcoesSalvarChaveExtras {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let nomes: Vec<&str> = self.campos.keys().map(String::as_str).collect();
+        f.debug_struct("OpcoesSalvarChaveExtras")
+            .field("tipo", &self.tipo)
+            .field("uso", &self.uso)
+            .field("alvos", &self.alvos)
+            .field("campos_chaves", &nomes)
+            .finish()
+    }
+}
+
+/// Valida o identificador de um campo declarado (`[a-z0-9_-]{1,32}`, iniciando por alfanumérico).
+pub fn validar_chave_campo(chave: &str) -> Result<String, ErroC5> {
+    let c = chave.trim().to_ascii_lowercase();
+    let ok = !c.is_empty()
+        && c.len() <= 32
+        && c.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && c.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'));
+    if !ok {
+        return Err(ErroC5::invalido(
+            "chave.campo_invalido",
+            "Identificador de campo deve usar apenas a-z, 0-9, _ ou - (1 a 32 caracteres).",
+        ));
+    }
+    Ok(c)
+}
+
+/// Valida e normaliza a lista de campos declarados pela conversa (`0..=16`, chaves únicas).
+pub fn validar_campos_declarados(
+    campos: &[CampoDeclaradoChave],
+) -> Result<Vec<CampoDeclaradoChave>, ErroC5> {
+    if campos.len() > MAX_CAMPOS_ITEM_COFRE {
+        return Err(ErroC5::invalido(
+            "chave.campos_excesso",
+            format!("No máximo {MAX_CAMPOS_ITEM_COFRE} campos declarados por item."),
+        ));
+    }
+    let mut vistos = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(campos.len());
+    for c in campos {
+        let chave = validar_chave_campo(&c.chave)?;
+        if !vistos.insert(chave.clone()) {
+            return Err(ErroC5::invalido(
+                "chave.campo_duplicado",
+                format!("Campo declarado duplicado: {chave}."),
+            ));
+        }
+        let rotulo = validar_identificador_simples(&c.rotulo, "rotulo_campo", 80)?;
+        let tipo_norm = c.tipo.trim().to_ascii_lowercase();
+        let tipo = match tipo_norm.as_str() {
+            "" => {
+                if c.secreto {
+                    "senha".to_owned()
+                } else {
+                    "texto".to_owned()
+                }
+            }
+            "texto" | "email" | "senha" | "totp" | "multilinha" => tipo_norm,
+            _ => {
+                return Err(ErroC5::invalido(
+                    "chave.campo_tipo_invalido",
+                    "Tipo de campo declarado: texto, email, senha, totp ou multilinha.",
+                ));
+            }
+        };
+        let dica_trim = c.dica.trim();
+        let dica = if dica_trim.is_empty() {
+            String::new()
+        } else {
+            validar_identificador_simples(dica_trim, "dica_campo", 160)?
+        };
+        out.push(CampoDeclaradoChave {
+            chave,
+            rotulo,
+            tipo,
+            obrigatorio: c.obrigatorio,
+            secreto: c.secreto,
+            dica,
+        });
+    }
+    Ok(out)
+}
+
+/// Campos padrão sugeridos quando a conversa declara `tipo = senha` sem listar campos próprios.
+pub fn campos_padrao_para_tipo(tipo: TipoItemCofre) -> Vec<CampoDeclaradoChave> {
+    if tipo != TipoItemCofre::Senha {
+        return Vec::new();
+    }
+    vec![
+        CampoDeclaradoChave {
+            chave: "usuario".to_owned(),
+            rotulo: "E-mail, CPF ou usuário".to_owned(),
+            tipo: "texto".to_owned(),
+            obrigatorio: false,
+            secreto: false,
+            dica: "Como tu entra no site (fica só no Cofre, nunca vai pro chat)".to_owned(),
+        },
+        CampoDeclaradoChave {
+            chave: "senha".to_owned(),
+            rotulo: "Senha".to_owned(),
+            tipo: "senha".to_owned(),
+            obrigatorio: true,
+            secreto: true,
+            dica: String::new(),
+        },
+        CampoDeclaradoChave {
+            chave: "totp".to_owned(),
+            rotulo: "2FA / TOTP (opcional)".to_owned(),
+            tipo: "totp".to_owned(),
+            obrigatorio: false,
+            secreto: true,
+            dica: "Referência pass://…/totp ou segredo 2FA".to_owned(),
+        },
+    ]
+}
+
+/// Escolhe o valor principal (para `valor_enc` e retrocompatibilidade) a partir de `valor` direto
+/// ou do mapa de `campos` enviados.
+pub(super) fn escolher_valor_principal(
+    valor_direto: &str,
+    campos: &std::collections::BTreeMap<String, String>,
+) -> String {
+    if !valor_direto.trim().is_empty() {
+        return valor_direto.to_owned();
+    }
+    for pref in ["senha", "password", "secret", "token", "api_key", "chave"] {
+        if let Some(v) = campos.get(pref)
+            && !v.trim().is_empty()
+        {
+            return v.clone();
+        }
+    }
+    for v in campos.values() {
+        if !v.trim().is_empty() {
+            return v.clone();
+        }
+    }
+    String::new()
+}
+
+/// Valida e cifra o mapa de campos (`campos_enc` via HKDF-v2) e monta `campos_meta_json` (zero valores).
+pub(super) fn preparar_campos_cifrados(
+    cofre_hkdf: &Cofre,
+    escopo_cifra: &EscopoCofre,
+    provedor_cofre: ProvedorCofre,
+    campos_valores: &std::collections::BTreeMap<String, String>,
+    definicoes: &[CampoDeclaradoChave],
+) -> Result<(Option<String>, String, Vec<CampoSalvoMeta>), ErroC5> {
+    let mut limpos: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for (k, v) in campos_valores {
+        let chave = validar_chave_campo(k)?;
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        validar_valor_segredo(val)?;
+        limpos.insert(chave, v.clone());
+    }
+    if limpos.is_empty() {
+        return Ok((None, "[]".to_owned(), Vec::new()));
+    }
+    if limpos.len() > MAX_CAMPOS_ITEM_COFRE {
+        return Err(ErroC5::invalido(
+            "chave.campos_excesso",
+            format!("No máximo {MAX_CAMPOS_ITEM_COFRE} campos por item."),
+        ));
+    }
+
+    let mut mapa_enc: std::collections::BTreeMap<String, CampoArmazenadoEnc> =
+        std::collections::BTreeMap::new();
+    let mut metas: Vec<CampoSalvoMeta> = Vec::with_capacity(limpos.len());
+
+    // Mantém a ordem das definições declaradas primeiro, e extras em ordem alfabética.
+    let mut ordem: Vec<String> = Vec::with_capacity(limpos.len());
+    for d in definicoes {
+        if let Ok(k) = validar_chave_campo(&d.chave)
+            && limpos.contains_key(&k)
+            && !ordem.contains(&k)
+        {
+            ordem.push(k);
+        }
+    }
+    for k in limpos.keys() {
+        if !ordem.contains(k) {
+            ordem.push(k.clone());
+        }
+    }
+
+    for chave in ordem {
+        let Some(val) = limpos.get(&chave) else {
+            continue;
+        };
+        let def = definicoes
+            .iter()
+            .find(|d| d.chave.eq_ignore_ascii_case(&chave));
+        let rotulo = def.map(|d| d.rotulo.clone()).unwrap_or_default();
+        let tipo = def.map(|d| d.tipo.clone()).unwrap_or_default();
+        let aparado = val.trim();
+        let (tv, valor_guardar, sufixo) =
+            if provedor_cofre == ProvedorCofre::ProtonPass && aparado.starts_with("pass://") {
+                let ref_p = ReferenciaProtonPass::parsear(aparado)?;
+                (
+                    TipoValorChave::ReferenciaExterna,
+                    ref_p.canonica(),
+                    ref_p.sufixo_mascarado(),
+                )
+            } else {
+                (
+                    TipoValorChave::SecretoLocal,
+                    val.clone(),
+                    calcular_sufixo_mascarado(aparado),
+                )
+            };
+        mapa_enc.insert(
+            chave.clone(),
+            CampoArmazenadoEnc {
+                tv: tv.as_str().to_owned(),
+                v: valor_guardar,
+            },
+        );
+        metas.push(CampoSalvoMeta {
+            chave,
+            rotulo,
+            tipo,
+            tipo_valor: tv,
+            sufixo_mascarado: sufixo,
+        });
+    }
+
+    let json_enc = Zeroizing::new(
+        serde_json::to_string(&mapa_enc)
+            .map_err(|e| ErroC5::interno("chave.serializar_campos", e.to_string()))?,
+    );
+    let campos_enc = cofre_hkdf
+        .cifrar_no_escopo(escopo_cifra, json_enc.as_str())
+        .map_err(|_| {
+            ErroC5::indisponivel(
+                "cofre.chave_mestra_indisponivel",
+                "Chave mestra HKDF indisponível para cifrar campos do cofre.",
+            )
+        })?;
+    let meta_json = serde_json::to_string(&metas).unwrap_or_else(|_| "[]".to_owned());
+    Ok((Some(campos_enc), meta_json, metas))
+}
+
+/// Extrai lista de `CampoSalvoMeta` de `campos_meta_json`.
+pub(super) fn campos_meta_de(json_txt: &str) -> Vec<CampoSalvoMeta> {
+    serde_json::from_str::<Vec<CampoSalvoMeta>>(json_txt).unwrap_or_default()
+}
 
 /// Metadado seguro de um item já existente no Proton Pass para sugestão ao agente (ZERO segredos).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,11 +540,12 @@ fn ordenar_e_cortar_sugestoes_proton(
     encontrados.truncate(teto);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TipoItemCofre {
     Senha,
     Env,
+    #[default]
     Api,
     Oauth,
 }
@@ -256,10 +574,11 @@ impl TipoItemCofre {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UsoItemCofre {
     /// O valor só abre no servidor e vai direto ao destino (padrão).
+    #[default]
     Intermediado,
     /// O valor vai ao ambiente de um processo do agente (`orq-chave NOME -- comando`). O agente
     /// consegue ler se quiser: escolha explícita, com aviso na tela.
@@ -417,7 +736,7 @@ pub struct UsuarioItemCofre {
     pub area_id: String,
 }
 
-/// O que o agente pode saber do item: nunca o valor.
+/// O que o agente pode saber do item: nunca os valores (nem usuário/CPF/e-mail).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemParaAgente {
     pub chave_id: String,
@@ -425,6 +744,9 @@ pub struct ItemParaAgente {
     pub tipo: TipoItemCofre,
     pub uso: UsoItemCofre,
     pub alvos: Vec<String>,
+    /// Apenas os nomes dos campos cadastrados (ex.: `["usuario", "senha", "totp"]`), zero valores.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub campos: Vec<String>,
 }
 
 /// Como o valor vai sair do servidor, conferido antes de abrir.
@@ -466,6 +788,23 @@ impl std::fmt::Debug for ValorItemCofre {
     }
 }
 
+/// Login completo (`usuario`, `senha`, `totp`, etc.) aberto exclusivamente para preenchimento
+/// intermediado no Chrome (`preencher_cofre`). Sem `Debug` com valores.
+pub struct LoginCofreNavegador {
+    pub item: ItemParaAgente,
+    pub campos: std::collections::BTreeMap<String, Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for LoginCofreNavegador {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let nomes: Vec<&str> = self.campos.keys().map(String::as_str).collect();
+        f.debug_struct("LoginCofreNavegador")
+            .field("item", &self.item)
+            .field("campos", &nomes)
+            .finish()
+    }
+}
+
 type LinhaItem = (
     String,
     String,
@@ -476,6 +815,8 @@ type LinhaItem = (
     String,
     String,
     String,
+    String,
+    Option<String>,
     String,
 );
 
@@ -822,7 +1163,7 @@ impl RepositorioC5 {
             .map(|f| f.to_string());
         sqlx::query_as::<_, LinhaItem>(
             "SELECT k.id, k.nome, k.escopo, k.dono_ou_app_id, k.tipo_valor, k.valor_enc, \
-                    k.tipo, k.uso, k.alvos_json, k.cofre_id \
+                    k.tipo, k.uso, k.alvos_json, k.cofre_id, k.campos_enc, k.campos_meta_json \
                FROM chaves_cofre k \
               WHERE k.nome = ?1 \
                 AND (k.expira_em IS NULL OR k.expira_em > ?4) \
@@ -864,7 +1205,7 @@ impl RepositorioC5 {
         let nome_ok = validar_nome_chave(nome)?;
         sqlx::query_as::<_, LinhaItem>(
             "SELECT k.id, k.nome, k.escopo, k.dono_ou_app_id, k.tipo_valor, k.valor_enc, \
-                    k.tipo, k.uso, k.alvos_json, k.cofre_id \
+                    k.tipo, k.uso, k.alvos_json, k.cofre_id, k.campos_enc, k.campos_meta_json \
                FROM chaves_cofre k \
               WHERE k.nome = ?1 \
                 AND (k.expira_em IS NULL OR k.expira_em > ?2) \
@@ -881,12 +1222,17 @@ impl RepositorioC5 {
     }
 
     fn item_da_linha(l: &LinhaItem) -> Result<ItemParaAgente, ErroC5> {
+        let campos: Vec<String> = campos_meta_de(&l.11)
+            .into_iter()
+            .map(|c| c.chave)
+            .collect();
         Ok(ItemParaAgente {
             chave_id: l.0.clone(),
             nome: l.1.clone(),
             tipo: TipoItemCofre::parsear(&l.6)?,
             uso: UsoItemCofre::parsear(&l.7)?,
             alvos: alvos_de(&l.8),
+            campos,
         })
     }
 
@@ -1224,7 +1570,7 @@ impl RepositorioC5 {
             .map(|f| f.to_string());
         let linhas: Vec<LinhaItem> = sqlx::query_as(
             "SELECT k.id, k.nome, k.escopo, k.dono_ou_app_id, k.tipo_valor, k.valor_enc, \
-                    k.tipo, k.uso, k.alvos_json, k.cofre_id \
+                    k.tipo, k.uso, k.alvos_json, k.cofre_id, k.campos_enc, k.campos_meta_json \
                FROM chaves_cofre k \
               WHERE (k.expira_em IS NULL OR k.expira_em > ?3) \
                 AND (k.area_id IS NULL OR k.area_id = ?2) \
@@ -1260,22 +1606,57 @@ impl RepositorioC5 {
         Ok(itens)
     }
 
-    /// Abre um item `tipo = senha` exclusivamente para preenchimento intermediado na extensão
-    /// Chrome (`preencher_cofre`). Exige `alvos` não vazio; se `url_ou_origem` vier informada,
-    /// confere a origem antes de abrir. Suporta cofre local HKDF e Proton Pass (`referencia_externa`).
-    /// O valor nunca volta ao agente nem entra em auditoria ou banco de comandos.
-    pub async fn abrir_senha_para_navegador(
+    async fn abrir_campo_armazenado(
+        &self,
+        cofre_hkdf: &Cofre,
+        cofre_id: &str,
+        entry: &CampoArmazenadoEnc,
+    ) -> Result<Zeroizing<String>, ErroC5> {
+        match TipoValorChave::parsear(&entry.tv)? {
+            TipoValorChave::SecretoLocal => Ok(Zeroizing::new(entry.v.clone())),
+            TipoValorChave::ReferenciaExterna => {
+                let (provedor, cred, visiveis) = self
+                    .ler_credencial_cofre_externo(cofre_hkdf, cofre_id)
+                    .await?;
+                if provedor != ProvedorCofre::ProtonPass {
+                    return Err(ErroC5::novo(
+                        501,
+                        "chave.referencia_externa",
+                        "Item de cofre externo ainda não abre por aqui para este provedor.",
+                        false,
+                    ));
+                }
+                let ref_proton = ReferenciaProtonPass::parsear(entry.v.as_str())?;
+                self.resolvedor_externo
+                    .resolver_referencia_proton(cred.as_str(), &visiveis, &ref_proton)
+                    .await
+            }
+        }
+    }
+
+    /// Abre um ou mais campos (`usuario`, `senha`, `totp`, etc.) de um item `tipo = senha`
+    /// exclusivamente para preenchimento intermediado no Chrome (`preencher_cofre`).
+    /// - `campo_pedido = Some("todos")` ou `None` (quando o item tem `usuario` e `senha`):
+    ///   abre `usuario` + `senha` juntos.
+    /// - `campo_pedido = Some("usuario" | "senha" | "totp" | "<campo>")`: abre só o campo pedido.
+    /// - Item legado (sem `campos_enc`): abre `valor_enc` como `"senha"`.
+    /// Nenhum valor volta ao agente nem entra em auditoria ou `chrome_comandos`.
+    pub async fn abrir_login_para_navegador(
         &self,
         cofre_hkdf: &Cofre,
         usuario: &UsuarioItemCofre,
         nome: &str,
         url_ou_origem: Option<&str>,
+        campo_pedido: Option<&str>,
         agora_s: i64,
-    ) -> Result<ValorItemCofre, ErroC5> {
+    ) -> Result<LoginCofreNavegador, ErroC5> {
         let origem_hint = url_ou_origem.map(str::trim).filter(|s| !s.is_empty());
         let origem_aud = origem_hint
             .and_then(origem_de_url_cofre)
             .unwrap_or_else(|| "extensao".to_owned());
+        let campo_norm = campo_pedido
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty());
         let resultado = async {
             let Some(l) = self.linha_item_para_agente(usuario, nome, agora_s).await? else {
                 return Err(ErroC5::nao_encontrado(
@@ -1315,15 +1696,77 @@ impl RepositorioC5 {
             }
             let escopo = EscopoChaveC5::parsear(&l.2)?;
             let tipo_valor = TipoValorChave::parsear(&l.4)?;
-            let valor = self
-                .abrir_valor_da_linha(cofre_hkdf, &l.9, escopo, &l.3, tipo_valor, &l.5)
-                .await?;
-            Ok(ValorItemCofre { item, valor })
+            let escopo_cifra = escopo_hkdf_chave(escopo, &l.3);
+            let mapa_armazenado: std::collections::BTreeMap<String, CampoArmazenadoEnc> =
+                if let Some(ref c_enc) = l.10 {
+                    let Some(aberto) = cofre_hkdf.abrir_no_escopo(&escopo_cifra, c_enc) else {
+                        return Err(ErroC5::interno(
+                            "chave.decifragem_falhou",
+                            "Não foi possível decifrar os campos do item no escopo autorizado.",
+                        ));
+                    };
+                    let aberto_z = Zeroizing::new(aberto);
+                    serde_json::from_str(aberto_z.as_str()).unwrap_or_default()
+                } else {
+                    std::collections::BTreeMap::new()
+                };
+
+            let mut resolvidos: std::collections::BTreeMap<String, Zeroizing<String>> =
+                std::collections::BTreeMap::new();
+
+            let pedir_todos = matches!(campo_norm.as_deref(), Some("todos"));
+            if let Some(ref nome_campo) = campo_norm
+                && !pedir_todos
+            {
+                let chave_campo = validar_chave_campo(nome_campo)?;
+                if let Some(entry) = mapa_armazenado.get(&chave_campo) {
+                    let v = self.abrir_campo_armazenado(cofre_hkdf, &l.9, entry).await?;
+                    resolvidos.insert(chave_campo, v);
+                } else if chave_campo == "senha" {
+                    let v = self
+                        .abrir_valor_da_linha(cofre_hkdf, &l.9, escopo, &l.3, tipo_valor, &l.5)
+                        .await?;
+                    resolvidos.insert("senha".to_owned(), v);
+                } else {
+                    return Err(ErroC5::nao_encontrado(
+                        "chave.campo_nao_encontrado",
+                        format!(
+                            "O item {} não possui o campo \"{chave_campo}\" cadastrado no cofre.",
+                            item.nome
+                        ),
+                    ));
+                }
+            } else {
+                // `None` ou `Some("todos")`: se existir `usuario`, abre junto com `senha`.
+                if let Some(entry_u) = mapa_armazenado.get("usuario") {
+                    let v = self.abrir_campo_armazenado(cofre_hkdf, &l.9, entry_u).await?;
+                    resolvidos.insert("usuario".to_owned(), v);
+                }
+                if let Some(entry_s) = mapa_armazenado.get("senha") {
+                    let v = self.abrir_campo_armazenado(cofre_hkdf, &l.9, entry_s).await?;
+                    resolvidos.insert("senha".to_owned(), v);
+                } else {
+                    let v = self
+                        .abrir_valor_da_linha(cofre_hkdf, &l.9, escopo, &l.3, tipo_valor, &l.5)
+                        .await?;
+                    resolvidos.insert("senha".to_owned(), v);
+                }
+            }
+
+            Ok(LoginCofreNavegador {
+                item,
+                campos: resolvidos,
+            })
         }
         .await;
-        let (res_txt, motivo, alvo) = match &resultado {
-            Ok(v) => ("resolvida", String::new(), v.item.chave_id.clone()),
-            Err(e) => ("negada", e.codigo.clone(), nome.trim().to_owned()),
+        let (res_txt, motivo, alvo, campos_aud) = match &resultado {
+            Ok(v) => (
+                "resolvida",
+                String::new(),
+                v.item.chave_id.clone(),
+                v.campos.keys().cloned().collect::<Vec<_>>(),
+            ),
+            Err(e) => ("negada", e.codigo.clone(), nome.trim().to_owned(), Vec::new()),
         };
         self.auditar_item(EntradaAuditoriaC5 {
             categoria: "chave".to_owned(),
@@ -1335,12 +1778,38 @@ impl RepositorioC5 {
             resultado: res_txt.to_owned(),
             detalhes: json!({
                 "como": format!("navegador:{origem_aud}"),
+                "campos": campos_aud,
                 "funcionario_id": usuario.funcionario_id,
             }),
             criado_em: agora_s,
         })
         .await;
         resultado
+    }
+
+    /// Abre um item `tipo = senha` exclusivamente para preenchimento intermediado na extensão
+    /// Chrome (`preencher_cofre`). Exige `alvos` não vazio; se `url_ou_origem` vier informada,
+    /// confere a origem antes de abrir. Suporta cofre local HKDF e Proton Pass (`referencia_externa`).
+    /// O valor nunca volta ao agente nem entra em auditoria ou banco de comandos.
+    pub async fn abrir_senha_para_navegador(
+        &self,
+        cofre_hkdf: &Cofre,
+        usuario: &UsuarioItemCofre,
+        nome: &str,
+        url_ou_origem: Option<&str>,
+        agora_s: i64,
+    ) -> Result<ValorItemCofre, ErroC5> {
+        let mut login = self
+            .abrir_login_para_navegador(cofre_hkdf, usuario, nome, url_ou_origem, Some("senha"), agora_s)
+            .await?;
+        let valor = login
+            .campos
+            .remove("senha")
+            .ok_or_else(|| ErroC5::nao_encontrado("chave.campo_nao_encontrado", "Senha ausente."))?;
+        Ok(ValorItemCofre {
+            item: login.item,
+            valor,
+        })
     }
 
     /// O que o agente sabe do item (nome, tipo, uso, alvos), sem abrir o valor.
@@ -1702,6 +2171,40 @@ impl RepositorioC5 {
                 Err(_) => r.falhas += 1,
             }
         }
+        let restam_campos =
+            limite.saturating_sub(u32::try_from(r.recifrados + r.falhas).unwrap_or(u32::MAX));
+        let chaves_campos: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT id, escopo, dono_ou_app_id, campos_enc FROM chaves_cofre \
+              WHERE campos_enc IS NOT NULL AND campos_enc NOT LIKE ?1 \
+              ORDER BY random() LIMIT ?2",
+        )
+        .bind(&padrao)
+        .bind(i64::from(restam_campos))
+        .fetch_all(&self.pool_nucleo)
+        .await
+        .map_err(|e| mapear_erro_sqlx("recifrar_lote_c5 campos", e))?;
+        for (id, escopo, dono, velho) in chaves_campos {
+            let Ok(esc) = EscopoChaveC5::parsear(&escopo) else {
+                r.falhas += 1;
+                continue;
+            };
+            match cofre.recifrar_no_escopo(&escopo_hkdf_chave(esc, &dono), &velho) {
+                Ok(Some(novo)) => {
+                    let feito = sqlx::query(
+                        "UPDATE chaves_cofre SET campos_enc = ?1 WHERE id = ?2 AND campos_enc = ?3",
+                    )
+                    .bind(&novo)
+                    .bind(&id)
+                    .bind(&velho)
+                    .execute(&self.pool_nucleo)
+                    .await
+                    .map_err(|e| mapear_erro_sqlx("recifrar_lote_c5 campos", e))?;
+                    r.recifrados += feito.rows_affected();
+                }
+                Ok(None) => {}
+                Err(_) => r.falhas += 1,
+            }
+        }
         let restam =
             limite.saturating_sub(u32::try_from(r.recifrados + r.falhas).unwrap_or(u32::MAX));
         let cofres: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
@@ -1741,6 +2244,8 @@ impl RepositorioC5 {
         let faltam: i64 = sqlx::query_scalar(
             "SELECT (SELECT COUNT(*) FROM chaves_cofre \
                       WHERE tipo_valor = 'secreto_local' AND valor_enc NOT LIKE ?1) \
+                  + (SELECT COUNT(*) FROM chaves_cofre \
+                      WHERE campos_enc IS NOT NULL AND campos_enc NOT LIKE ?1) \
                   + (SELECT COUNT(*) FROM cofres_externos \
                       WHERE credencial_enc IS NOT NULL AND credencial_enc NOT LIKE ?1)",
         )

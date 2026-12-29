@@ -7,7 +7,8 @@
 //! redigido (cru, sem prefixo, base64, URL e hex). O valor nunca volta ao script.
 
 use nucleo_arquivos_eventos::c5::repositorio::{
-    PedidoCriarChaveSolicitacao, SaidaItemCofre, UsuarioItemCofre,
+    CampoDeclaradoChave, DeclaracaoPedidoChave, PedidoCriarChaveSolicitacao, SaidaItemCofre,
+    TipoItemCofre, UsoItemCofre, UsuarioItemCofre,
 };
 use nucleo_fundacao::ssrf::{
     ConectorTransporte, EsquemaHttp, OpcoesPostHttp, ResolvedorDns, requisitar_http_seguro_com,
@@ -68,6 +69,14 @@ pub struct PedidoChaveAgente {
     pub pra: String,
     #[serde(default)]
     pub onde: Option<String>,
+    #[serde(default)]
+    pub tipo: Option<TipoItemCofre>,
+    #[serde(default)]
+    pub uso: Option<UsoItemCofre>,
+    #[serde(default)]
+    pub alvos: Option<Vec<String>>,
+    #[serde(default)]
+    pub campos: Option<Vec<CampoDeclaradoChave>>,
 }
 
 /// Argumentos de `orq.chave.buscar_proton(...)`.
@@ -387,8 +396,14 @@ impl ServicoConectores {
         let onde_q = pedido.onde.clone();
         let pra_q = pedido.pra.clone();
         let repo = self.repo_c5();
+        let declaracao = DeclaracaoPedidoChave {
+            tipo: pedido.tipo.unwrap_or_default(),
+            uso: pedido.uso.unwrap_or_default(),
+            alvos: pedido.alvos.unwrap_or_default(),
+            campos: pedido.campos.unwrap_or_default(),
+        };
         let criado = repo
-            .criar_pedido_chave(
+            .criar_pedido_chave_com_declaracao(
                 &PedidoCriarChaveSolicitacao {
                     pessoa_alvo: usuario.pessoa,
                     sessao_id: format!("conversa:{}", conversa.id),
@@ -399,6 +414,7 @@ impl ServicoConectores {
                     onde: pedido.onde,
                     app_slug: None,
                 },
+                &declaracao,
                 agora_segundos(),
             )
             .await
@@ -418,15 +434,19 @@ impl ServicoConectores {
         .await
         .unwrap_or_default();
         let aviso = if sugestoes_proton.is_empty() {
-            "A pessoa vê o pedido na tela de chaves. Quando ela cadastrar, use orq.http ou preencher_cofre com este nome; o valor nunca volta para o agente."
+            "A pessoa vê o pedido na tela de chaves (e dentro da dúvida) com os campos declarados. Quando ela cadastrar, use orq.http ou preencher_cofre com este nome; nenhum valor volta para o agente."
                 .to_owned()
         } else {
-            "A pessoa vê o pedido na tela de chaves e já foram encontrados itens compatíveis no Proton Pass (veja sugestoes_proton, somente metadados). Cite a referencia_sugerida para ela vincular sem copiar senha."
+            "A pessoa vê o pedido na tela de chaves e já foram encontrados itens compatíveis no Proton Pass (veja sugestoes_proton, somente metadados). Cite a referencia_sugerida para ela vincular todos os campos com 1 clique."
                 .to_owned()
         };
         let mut resp = json!({
             "pedido": criado.id,
             "nome": criado.nome,
+            "tipo": criado.tipo.as_str(),
+            "uso": criado.uso.as_str(),
+            "alvos": criado.alvos,
+            "campos": criado.campos,
             "estado": criado.estado,
             "expira_em": criado.expira_em,
             "aviso": aviso,
@@ -498,6 +518,32 @@ impl ServicoConectores {
             .await
             .map_err(|e| Recusa::nova(e.status, e.mensagem))?;
         Ok((aberto.item.nome, aberto.valor, aberto.item.alvos))
+    }
+
+    /// Abre um ou mais campos (`usuario`, `senha`, `totp`, etc.) de um item `tipo = senha` do
+    /// cofre exclusivamente para envio intermediado à extensão Chrome (`preencher_cofre`).
+    pub async fn abrir_login_para_navegador(
+        &self,
+        pessoa: &PessoaConector,
+        conversa: &ConversaConector,
+        nome: &str,
+        url_ou_origem: Option<&str>,
+        campo: Option<&str>,
+    ) -> Result<(String, BTreeMap<String, zeroize::Zeroizing<String>>, Vec<String>), Recusa> {
+        let usuario = self.usuario_item(pessoa, conversa).await?;
+        let repo = self.repo_c5();
+        let aberto = repo
+            .abrir_login_para_navegador(
+                &self.cofre,
+                &usuario,
+                nome,
+                url_ou_origem,
+                campo,
+                agora_segundos(),
+            )
+            .await
+            .map_err(|e| Recusa::nova(e.status, e.mensagem))?;
+        Ok((aberto.item.nome, aberto.campos, aberto.item.alvos))
     }
 }
 

@@ -460,6 +460,10 @@ async fn pedir_chave_cria_pedido_para_a_pessoa_da_conversa() {
                 servico: "exemplo".into(),
                 pra: "listar pedidos".into(),
                 onde: None,
+                tipo: None,
+                uso: None,
+                alvos: None,
+                campos: None,
             },
         )
         .await
@@ -863,11 +867,18 @@ async fn buscar_proton_e_pedir_chave_retornam_sugestoes_somente_metadados() {
                 servico: "Natura · Consultoria de Beleza (login.natura.net)".into(),
                 pra: "Entrar no painel da consultora sem a senha passar pelo agente.".into(),
                 onde: Some("Tipo Senha, com alvo https://login.natura.net.".into()),
+                tipo: Some(TipoItemCofre::Senha),
+                uso: Some(UsoItemCofre::Intermediado),
+                alvos: Some(vec!["https://login.natura.net".into()]),
+                campos: None,
             },
         )
         .await
         .unwrap();
     assert_eq!(pedido["nome"], "NATURA_CONSULTORIA_SENHA");
+    assert_eq!(pedido["tipo"], "senha");
+    assert_eq!(pedido["alvos"], serde_json::json!(["https://login.natura.net"]));
+    assert_eq!(pedido["campos"].as_array().unwrap().len(), 3);
     assert_eq!(
         pedido["sugestoes_proton"][0]["referencia_sugerida"],
         "pass://Personal/login.natura.net/password"

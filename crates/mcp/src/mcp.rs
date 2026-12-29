@@ -2722,21 +2722,22 @@ impl Default for ConfigMcp {
     }
 }
 
-/// Segredo `tipo = senha` resolvido pelo servidor no Cofre (local HKDF ou Proton Pass)
+/// Credenciais `tipo = senha` resolvidas pelo servidor no Cofre (local HKDF ou Proton Pass)
 /// exclusivamente para preenchimento intermediado na extensão Chrome (`preencher_cofre`).
 pub struct SenhaCofreNavegador {
     pub chave: String,
-    pub valor: zeroize::Zeroizing<String>,
+    pub campos: std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,
     pub origens_permitidas: Vec<String>,
 }
 
-/// Porta do Cofre para preenchimento intermediado de senhas no Chrome (`preencher_cofre`).
+/// Porta do Cofre para preenchimento intermediado de logins/senhas no Chrome (`preencher_cofre`).
 pub trait PortaCofreChromeMcp: Send + Sync {
     fn abrir_senha_navegador<'a>(
         &'a self,
         ctx: &'a ContextoChamadaMcp,
         chave: &'a str,
         url_ou_origem: Option<&'a str>,
+        campo: Option<&'a str>,
     ) -> FutMcp<'a, Result<SenhaCofreNavegador, Recusa>>;
 }
 
@@ -3823,11 +3824,14 @@ impl ServidorMcp {
                     let sessao_alvo = args_obj.get("sessao").and_then(Value::as_str);
                     if acao == "preencher_cofre" {
                         if args_obj.contains_key("valor_cofre")
+                            || args_obj.contains_key("campos_cofre")
+                            || args_obj.contains_key("usuario_cofre")
+                            || args_obj.contains_key("totp_cofre")
                             || args_obj.contains_key("valor")
                             || args_obj.contains_key("senha")
                         {
                             return Err(Recusa::entrada_invalida(
-                                "Não informe a senha diretamente em preencher_cofre: passe apenas o nome da chave em \"chave\".",
+                                "Não informe credenciais diretamente em preencher_cofre: passe apenas o nome da chave em \"chave\" (e opcionalmente \"campo\": \"todos\"|\"usuario\"|\"senha\"|\"totp\").",
                             ));
                         }
                         let chave = args_obj
@@ -3850,9 +3854,14 @@ impl ServidorMcp {
                             .get("origem")
                             .or_else(|| args_obj.get("url"))
                             .and_then(Value::as_str);
+                        let campo = args_obj.get("campo").and_then(Value::as_str);
                         let resolvida = cofre_chrome
-                            .abrir_senha_navegador(ctx, chave, origem_hint)
+                            .abrir_senha_navegador(ctx, chave, origem_hint, campo)
                             .await?;
+                        let seletor_usuario = args_obj
+                            .get("seletor_usuario")
+                            .or_else(|| args_obj.get("selector_usuario"))
+                            .and_then(Value::as_str);
                         let seletor = args_obj
                             .get("seletor")
                             .or_else(|| args_obj.get("selector"))
@@ -3866,14 +3875,16 @@ impl ServidorMcp {
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
                         let resp = chr
-                            .chamar_preencher_cofre(
+                            .chamar_preencher_cofre_campos(
                                 &pessoa,
                                 sessao_alvo,
                                 Some(ctx.conversa_id),
                                 None,
                                 &resolvida.chave,
-                                resolvida.valor,
+                                resolvida.campos,
+                                campo,
                                 resolvida.origens_permitidas,
+                                seletor_usuario,
                                 seletor,
                                 tab_id,
                                 enviar,

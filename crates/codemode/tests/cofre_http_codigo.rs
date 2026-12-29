@@ -321,3 +321,40 @@ async fn buscar_proton_sem_contaminacao_responde_metadados_e_rejeita_termo_curto
     assert!(saida.contains("\"temAviso\": true"), "{saida}");
     assert!(saida.contains("3 e 160 caracteres"), "{saida}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pedido_de_chave_declara_tipo_senha_alvos_e_campos() {
+    let a = amb().await;
+    let saida = rodar(
+        &a,
+        r#"
+            const p = await orq.chave.pedir({
+              nome: "NATURA_LOGIN_DECL",
+              servico: "Natura Consultoria",
+              pra: "Entrar no portal da consultora",
+              tipo: "senha",
+              alvos: ["https://login.natura.net"],
+              campos: [
+                { chave: "usuario", rotulo: "CPF ou código", tipo: "texto", obrigatorio: true, secreto: false },
+                { chave: "senha", rotulo: "Senha", tipo: "senha", obrigatorio: true, secreto: true },
+                { chave: "totp", rotulo: "2FA", tipo: "totp", obrigatorio: false, secreto: true },
+              ],
+            });
+            return {
+              nome: p.nome,
+              tipo: p.tipo,
+              alvos: p.alvos,
+              chavesCampos: (p.campos || []).map((c) => c.chave),
+            };
+        "#,
+        4_200,
+    )
+    .await
+    .expect("script roda");
+    assert!(saida.contains("\"nome\": \"NATURA_LOGIN_DECL\""), "{saida}");
+    assert!(saida.contains("\"tipo\": \"senha\""), "{saida}");
+    assert!(saida.contains("https://login.natura.net"), "{saida}");
+    assert!(saida.contains("\"usuario\""), "{saida}");
+    assert!(saida.contains("\"senha\""), "{saida}");
+    assert!(saida.contains("\"totp\""), "{saida}");
+}

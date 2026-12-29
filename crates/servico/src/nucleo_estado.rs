@@ -3831,6 +3831,7 @@ impl PortaCofreChromeMcp for PortaCofreChromeReal {
         ctx: &'a ContextoChamadaMcp,
         chave: &'a str,
         url_ou_origem: Option<&'a str>,
+        campo: Option<&'a str>,
     ) -> FutMcp<'a, Result<SenhaCofreNavegador, Recusa>> {
         Box::pin(async move {
             let func_banco: Option<i64> = if ctx.conversa_id > 0 {
@@ -3860,13 +3861,13 @@ impl PortaCofreChromeMcp for PortaCofreChromeReal {
                 sessao: None,
                 cwd: String::new(),
             };
-            let (chave_ok, valor, origens_permitidas) = self
+            let (chave_ok, campos, origens_permitidas) = self
                 .conectores
-                .abrir_senha_para_navegador(&pessoa, &conversa, chave, url_ou_origem)
+                .abrir_login_para_navegador(&pessoa, &conversa, chave, url_ou_origem, campo)
                 .await?;
             Ok(SenhaCofreNavegador {
                 chave: chave_ok,
-                valor,
+                campos,
                 origens_permitidas,
             })
         })
