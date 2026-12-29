@@ -32,19 +32,39 @@ use sqlx::{Row, SqlitePool};
 use crate::banco::SESSOES;
 use crate::{Srv, util};
 
+/// Canoniza valor de opção de modelo no mesmo molde do motor (`["rota","modelo"]` → `"rota:modelo"`).
+pub fn canonizar_valor_modelo(valor: &str) -> String {
+    let limpo = valor.trim();
+    if limpo.starts_with('[')
+        && let Ok(partes) = serde_json::from_str::<Vec<String>>(limpo)
+        && let [rota, modelo] = partes.as_slice()
+        && !rota.trim().is_empty()
+        && !modelo.trim().is_empty()
+    {
+        return format!("{}:{}", rota.trim(), modelo.trim());
+    }
+    limpo.to_owned()
+}
+
 /// Uma opção da medição da conta (`agentes_contas_perfis.opcoes_json`): texto puro ou
-/// objeto com `id`/`valor` e `nome`.
+/// objeto com `id`/`valor`/`value` e `nome`/`name`.
 fn opcao(item: &Value) -> Option<OpcaoDaConta> {
-    let valor = item
+    let bruto = item
         .as_str()
         .or_else(|| item["id"].as_str())
         .or_else(|| item["valor"].as_str())
+        .or_else(|| item["value"].as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())?
-        .to_owned();
+        .filter(|s| !s.is_empty())?;
+    let valor = canonizar_valor_modelo(bruto);
+    if valor.is_empty() {
+        return None;
+    }
     let nome = item["nome"]
         .as_str()
-        .filter(|s| !s.trim().is_empty())
+        .or_else(|| item["name"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| valor.clone());
     Some(OpcaoDaConta { valor, nome })
@@ -52,10 +72,302 @@ fn opcao(item: &Value) -> Option<OpcaoDaConta> {
 
 fn juntar(lista: &mut Vec<OpcaoDaConta>, novas: Option<&Vec<Value>>) {
     for o in novas.into_iter().flatten().filter_map(opcao) {
-        if !lista.iter().any(|x| x.valor == o.valor) {
+        if !lista.iter().any(|x| x.valor.eq_ignore_ascii_case(&o.valor)) {
             lista.push(o);
         }
     }
+}
+
+fn categoria_corresponde(item: &Value, campo_cat: &str, cat_alvo: &str, ids_alvo: &[&str]) -> bool {
+    if let Some(cat) = item[campo_cat]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return cat.eq_ignore_ascii_case(cat_alvo);
+    }
+    item["id"]
+        .as_str()
+        .map(str::trim)
+        .is_some_and(|id| ids_alvo.iter().any(|alvo| id.eq_ignore_ascii_case(alvo)))
+}
+
+fn coletar_de_opcoes_contrato(
+    v: &Value,
+    cat_alvo: &str,
+    ids_alvo: &[&str],
+    destino: &mut Vec<OpcaoDaConta>,
+) {
+    let Some(arr) = v["opcoes"].as_array() else {
+        return;
+    };
+    for item in arr {
+        if !categoria_corresponde(item, "categoria", cat_alvo, ids_alvo) {
+            continue;
+        }
+        juntar(destino, item["valores"].as_array());
+    }
+}
+
+fn coletar_de_config_acp(
+    v: &Value,
+    cat_alvo: &str,
+    ids_alvo: &[&str],
+    destino: &mut Vec<OpcaoDaConta>,
+) {
+    let Some(arr) = v["config"].as_array() else {
+        return;
+    };
+    for item in arr {
+        if let Some(tipo) = item["type"].as_str()
+            && !tipo.eq_ignore_ascii_case("select")
+        {
+            continue;
+        }
+        if !categoria_corresponde(item, "category", cat_alvo, ids_alvo) {
+            continue;
+        }
+        let Some(opts) = item["options"].as_array() else {
+            continue;
+        };
+        for x in opts {
+            if x.get("group").is_some() {
+                juntar(destino, x["options"].as_array());
+            } else if let Some(o) = opcao(x)
+                && !destino
+                    .iter()
+                    .any(|e| e.valor.eq_ignore_ascii_case(&o.valor))
+            {
+                destino.push(o);
+            }
+        }
+    }
+}
+
+/// Extrai `(modelos, esforcos)` de `agentes_contas_perfis.opcoes_json`, suportando:
+/// 1) formato direto (`{"modelos": [...], "esforcos": [...]}`),
+/// 2) formato canônico gravado pelo motor (`{"opcoes": [{"categoria":"model","valores":[...]}]}`),
+/// 3) formato cru ACP (`{"config": [{"category":"model","type":"select","options":[...]}]}`).
+pub(crate) fn extrair_opcoes_de_valor(v: &Value) -> (Vec<OpcaoDaConta>, Vec<OpcaoDaConta>) {
+    let mut modelos = Vec::new();
+    juntar(&mut modelos, v["modelos"].as_array());
+    if modelos.is_empty() {
+        coletar_de_opcoes_contrato(v, "model", &["model"], &mut modelos);
+    }
+    if modelos.is_empty() {
+        coletar_de_config_acp(v, "model", &["model"], &mut modelos);
+    }
+
+    let mut esforcos = Vec::new();
+    juntar(&mut esforcos, v["esforcos"].as_array());
+    if esforcos.is_empty() {
+        coletar_de_opcoes_contrato(
+            v,
+            "thought_level",
+            &["thought_level", "reasoning_effort"],
+            &mut esforcos,
+        );
+    }
+    if esforcos.is_empty() {
+        coletar_de_config_acp(
+            v,
+            "thought_level",
+            &["thought_level", "reasoning_effort"],
+            &mut esforcos,
+        );
+    }
+    (modelos, esforcos)
+}
+
+/// Lista os IDs canônicos de modelos medidos em `agentes_contas_perfis.opcoes_json`.
+/// Devolve lista vazia quando o perfil ainda não teve medição de modelos.
+pub fn modelos_medidos_em_opcoes_json(opcoes_json: Option<&str>) -> Vec<String> {
+    let Some(raw) = opcoes_json.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    extrair_opcoes_de_valor(&v)
+        .0
+        .into_iter()
+        .map(|o| o.valor)
+        .collect()
+}
+
+/// Confere se um perfil com `opcoes_json` oferece `modelo`.
+/// Mantém fallback seguro (`true`) quando `opcoes_json` ainda não foi medido, está vazio ou não
+/// possui lista de modelos; quando há modelos medidos, exige correspondência explícita.
+pub fn perfil_oferece_modelo(opcoes_json: Option<&str>, modelo: &str) -> bool {
+    let alvo = canonizar_valor_modelo(modelo);
+    if alvo.is_empty() {
+        return true;
+    }
+    let medidos = modelos_medidos_em_opcoes_json(opcoes_json);
+    if medidos.is_empty() {
+        return true;
+    }
+    medidos.iter().any(|m| m.eq_ignore_ascii_case(&alvo))
+}
+
+/// Atualiza a lista de modelos oferecidos dentro de `opcoes_json` a partir dos `oferecidos`
+/// anunciados em runtime (`agente.opcao_indisponivel`), preservando `modos`, esforços e metadados
+/// (`nome`, `descricao`, `grupo_cota`) dos modelos que continuam presentes.
+pub fn atualizar_modelos_em_opcoes_json(
+    opcoes_atual: Option<&str>,
+    oferecidos: &[String],
+) -> String {
+    let mut lista: Vec<String> = Vec::new();
+    for raw in oferecidos {
+        let canon = canonizar_valor_modelo(raw);
+        if !canon.is_empty() && !lista.iter().any(|x| x.eq_ignore_ascii_case(&canon)) {
+            lista.push(canon);
+        }
+    }
+    let mut root = opcoes_atual
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if lista.is_empty() {
+        return root.to_string();
+    }
+
+    // Preserva nome, descricao e grupo_cota conhecidos antes de substituir a lista.
+    let mut meta: HashMap<String, (String, Value, Option<String>)> = HashMap::new();
+    if let Some(arr) = root["opcoes"].as_array() {
+        for item in arr {
+            if !categoria_corresponde(item, "categoria", "model", &["model"]) {
+                continue;
+            }
+            for v in item["valores"].as_array().into_iter().flatten() {
+                if let Some(op) = opcao(v) {
+                    let desc = v.get("descricao").cloned().unwrap_or(Value::Null);
+                    let grupo = v["grupo_cota"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    meta.insert(op.valor.to_ascii_lowercase(), (op.nome, desc, grupo));
+                }
+            }
+        }
+    }
+    for op in extrair_opcoes_de_valor(&root).0 {
+        meta.entry(op.valor.to_ascii_lowercase())
+            .or_insert_with(|| (op.nome, Value::Null, None));
+    }
+
+    let montar_valores_contrato = || -> Vec<Value> {
+        lista
+            .iter()
+            .map(|val| {
+                let (nome, desc, grupo) = meta
+                    .get(&val.to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| (val.clone(), Value::Null, None));
+                let mut item = json!({
+                    "valor": val,
+                    "nome": nome,
+                    "descricao": desc,
+                });
+                if let Some(g) = grupo {
+                    item["grupo_cota"] = json!(g);
+                }
+                item
+            })
+            .collect()
+    };
+
+    let montar_modelos_legado = || -> Vec<Value> {
+        lista
+            .iter()
+            .map(|val| {
+                let nome = meta
+                    .get(&val.to_ascii_lowercase())
+                    .map(|(n, _, _)| n.clone())
+                    .unwrap_or_else(|| val.clone());
+                json!({ "id": val, "nome": nome })
+            })
+            .collect()
+    };
+
+    let montar_options_config = || -> Vec<Value> {
+        lista
+            .iter()
+            .map(|val| {
+                let nome = meta
+                    .get(&val.to_ascii_lowercase())
+                    .map(|(n, _, _)| n.clone())
+                    .unwrap_or_else(|| val.clone());
+                json!({ "value": val, "name": nome })
+            })
+            .collect()
+    };
+
+    let mut atualizou_algum = false;
+    if let Some(obj) = root.as_object_mut() {
+        if obj.get("modelos").is_some_and(Value::is_array) {
+            obj.insert("modelos".to_owned(), Value::Array(montar_modelos_legado()));
+            atualizou_algum = true;
+        }
+        if let Some(arr) = obj.get_mut("opcoes").and_then(Value::as_array_mut) {
+            let valores = montar_valores_contrato();
+            if let Some(item) = arr
+                .iter_mut()
+                .find(|it| categoria_corresponde(it, "categoria", "model", &["model"]))
+            {
+                item["valores"] = Value::Array(valores);
+                let atual_ok = item["atual"]
+                    .as_str()
+                    .map(canonizar_valor_modelo)
+                    .is_some_and(|a| lista.iter().any(|x| x.eq_ignore_ascii_case(&a)));
+                if !atual_ok {
+                    item["atual"] = json!(lista[0]);
+                }
+            } else {
+                arr.push(json!({
+                    "id": "model",
+                    "categoria": "model",
+                    "atual": lista[0],
+                    "valores": valores,
+                }));
+            }
+            atualizou_algum = true;
+        }
+        if let Some(arr) = obj.get_mut("config").and_then(Value::as_array_mut) {
+            let options = montar_options_config();
+            if let Some(item) = arr.iter_mut().find(|it| {
+                it["type"]
+                    .as_str()
+                    .is_none_or(|t| t.eq_ignore_ascii_case("select"))
+                    && categoria_corresponde(it, "category", "model", &["model"])
+            }) {
+                item["options"] = Value::Array(options);
+                let atual_ok = item["currentValue"]
+                    .as_str()
+                    .map(canonizar_valor_modelo)
+                    .is_some_and(|a| lista.iter().any(|x| x.eq_ignore_ascii_case(&a)));
+                if !atual_ok {
+                    item["currentValue"] = json!(lista[0]);
+                }
+                atualizou_algum = true;
+            }
+        }
+        if !atualizou_algum {
+            obj.insert(
+                "opcoes".to_owned(),
+                json!([{
+                    "id": "model",
+                    "categoria": "model",
+                    "atual": lista[0],
+                    "valores": montar_valores_contrato(),
+                }]),
+            );
+        }
+    }
+    root.to_string()
 }
 
 /// O que a pessoa tem ao alcance no nó: os provedores das contas dela (fora as que estão
@@ -95,14 +407,29 @@ pub async fn conta_da_pessoa(
         let Some(v) = cru.and_then(|s| serde_json::from_str::<Value>(&s).ok()) else {
             continue;
         };
-        let mut modelos = Vec::new();
-        juntar(&mut modelos, v["modelos"].as_array());
+        let (modelos, esforcos) = extrair_opcoes_de_valor(&v);
         if modelos.is_empty() {
             continue;
         }
         let ag = por_provedor.entry(provedor).or_default();
-        juntar(&mut ag.modelos, v["modelos"].as_array());
-        juntar(&mut ag.esforcos, v["esforcos"].as_array());
+        for o in modelos {
+            if !ag
+                .modelos
+                .iter()
+                .any(|x| x.valor.eq_ignore_ascii_case(&o.valor))
+            {
+                ag.modelos.push(o);
+            }
+        }
+        for o in esforcos {
+            if !ag
+                .esforcos
+                .iter()
+                .any(|x| x.valor.eq_ignore_ascii_case(&o.valor))
+            {
+                ag.esforcos.push(o);
+            }
+        }
     }
     Ok(ContaDaPessoa {
         opcoes: por_provedor,
@@ -331,5 +658,165 @@ pub async fn registrar_e_avisar_troca(
             util::registrar(&format!("aviso da troca de modelo não entrou ({sessao})"));
             None
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod testes_opcoes_perfil {
+    use super::*;
+
+    #[test]
+    fn le_opcoes_reais_antigravity_deepseek_e_legado_com_fallback_seguro() {
+        // Formato real de produção (agy-1dd4: só gemini-4-hydrogen, sem claude-opus-5-5 nem neon)
+        let agy_so_hydrogen = json!({
+            "modos": [{"id": "default", "nome": "Default"}],
+            "config": [{
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-4-hydrogen",
+                "options": [{"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}]
+            }],
+            "opcoes": [{
+                "id": "model",
+                "categoria": "model",
+                "atual": "gemini-4-hydrogen",
+                "valores": [{"valor": "gemini-4-hydrogen", "nome": "Gemini 4 Hydrogen", "grupo_cota": "gemini"}]
+            }, {
+                "id": "thought_level",
+                "categoria": "thought_level",
+                "atual": "high",
+                "valores": [{"valor": "low", "nome": "Low"}, {"valor": "high", "nome": "High"}]
+            }]
+        })
+        .to_string();
+
+        assert_eq!(
+            modelos_medidos_em_opcoes_json(Some(&agy_so_hydrogen)),
+            vec!["gemini-4-hydrogen".to_owned()]
+        );
+        assert!(perfil_oferece_modelo(
+            Some(&agy_so_hydrogen),
+            "gemini-4-hydrogen"
+        ));
+        assert!(!perfil_oferece_modelo(
+            Some(&agy_so_hydrogen),
+            "claude-opus-5-5"
+        ));
+        assert!(!perfil_oferece_modelo(
+            Some(&agy_so_hydrogen),
+            "gemini-4-neon"
+        ));
+
+        // Formato real DeepSeek só em `config` agrupado (canoniza ["lyber","cyberseek-1214"])
+        let deepseek_config = json!({
+            "config": [{
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "options": [{
+                    "group": "lyber",
+                    "name": "Lyber AI",
+                    "options": [
+                        {"value": "[\"lyber\",\"cyberseek-1214\"]", "name": "CyberSeek 1214"}
+                    ]
+                }]
+            }]
+        })
+        .to_string();
+        assert!(perfil_oferece_modelo(
+            Some(&deepseek_config),
+            "lyber:cyberseek-1214"
+        ));
+        assert!(!perfil_oferece_modelo(
+            Some(&deepseek_config),
+            "deepseek-official:deepseek-v4-flash"
+        ));
+
+        // Formato legado `modelos`
+        let legado = json!({
+            "modelos": [{"id": "claude-opus-5-5", "nome": "Claude Opus 5.5"}],
+            "esforcos": ["low", "high"]
+        })
+        .to_string();
+        assert!(perfil_oferece_modelo(Some(&legado), "claude-opus-5-5"));
+        assert!(!perfil_oferece_modelo(Some(&legado), "gemini-4-hydrogen"));
+
+        // Fallback seguro: não medido / vazio / inválido / sem lista de modelos -> aceita
+        assert!(perfil_oferece_modelo(None, "claude-opus-5-5"));
+        assert!(perfil_oferece_modelo(Some(""), "claude-opus-5-5"));
+        assert!(perfil_oferece_modelo(Some("{}"), "claude-opus-5-5"));
+        assert!(perfil_oferece_modelo(Some("invalido"), "claude-opus-5-5"));
+        assert!(perfil_oferece_modelo(
+            Some(r#"{"modos":[{"id":"default"}]}"#),
+            "claude-opus-5-5"
+        ));
+    }
+
+    #[test]
+    fn atualiza_opcoes_json_com_oferecidos_preservando_modos_e_esforco() {
+        let antes = json!({
+            "modos": [{"id": "default", "nome": "Default"}],
+            "config": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "claude-opus-5-5",
+                    "options": [
+                        {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+                        {"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "high",
+                    "options": [{"value": "high", "name": "High"}]
+                }
+            ],
+            "opcoes": [
+                {
+                    "id": "model",
+                    "categoria": "model",
+                    "atual": "claude-opus-5-5",
+                    "valores": [
+                        {"valor": "claude-opus-5-5", "nome": "Claude Opus 5.5", "grupo_cota": "claude_gpt"},
+                        {"valor": "gemini-4-hydrogen", "nome": "Gemini 4 Hydrogen", "grupo_cota": "gemini"}
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "categoria": "thought_level",
+                    "atual": "high",
+                    "valores": [{"valor": "high", "nome": "High"}]
+                }
+            ]
+        })
+        .to_string();
+
+        let oferecidos = vec!["gemini-helium".to_owned(), "gemini-4-hydrogen".to_owned()];
+        let depois = atualizar_modelos_em_opcoes_json(Some(&antes), &oferecidos);
+
+        assert!(!perfil_oferece_modelo(Some(&depois), "claude-opus-5-5"));
+        assert!(perfil_oferece_modelo(Some(&depois), "gemini-helium"));
+        assert!(perfil_oferece_modelo(Some(&depois), "gemini-4-hydrogen"));
+
+        let v: Value = serde_json::from_str(&depois).unwrap();
+        assert_eq!(v["modos"][0]["id"], "default");
+        let (_, esforcos) = extrair_opcoes_de_valor(&v);
+        assert_eq!(esforcos.len(), 1);
+        assert_eq!(esforcos[0].valor, "high");
+        // Metadados conhecidos de gemini-4-hydrogen preservados
+        assert_eq!(v["opcoes"][0]["valores"][1]["nome"], "Gemini 4 Hydrogen");
+        assert_eq!(v["opcoes"][0]["valores"][1]["grupo_cota"], "gemini");
+
+        // Também funciona quando `opcoes_json` era vazio
+        let de_vazio = atualizar_modelos_em_opcoes_json(None, &oferecidos);
+        assert!(!perfil_oferece_modelo(Some(&de_vazio), "claude-opus-5-5"));
+        assert!(perfil_oferece_modelo(Some(&de_vazio), "gemini-helium"));
+        assert!(perfil_oferece_modelo(Some(&de_vazio), "gemini-4-hydrogen"));
     }
 }

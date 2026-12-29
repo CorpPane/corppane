@@ -1845,23 +1845,232 @@ fn escolher_esforco_oferecido(desejado: &str, oferecidos: &[String]) -> Option<S
     abaixo.or(acima).map(|(_, s)| s.clone())
 }
 
-/// Extrai `(recurso, oferecidos)` quando o motor devolve `agente.opcao_indisponivel`.
-fn extrair_opcao_indisponivel(v: &Value) -> Option<(String, Vec<String>)> {
+/// Extrai `(recurso, valor_opt, oferecidos)` quando o motor devolve `agente.opcao_indisponivel`.
+fn extrair_detalhes_opcao_indisponivel(v: &Value) -> Option<(String, Option<String>, Vec<String>)> {
     let err = v.get("erro").unwrap_or(v);
     if err["codigo"].as_str() != Some("agente.opcao_indisponivel") {
         return None;
     }
     let det = &err["detalhes"];
     let recurso = det["recurso"].as_str()?.trim().to_owned();
+    let valor = det["valor"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let oferecidos = det["oferecidos"]
         .as_array()
         .map(|arr| {
             arr.iter()
-                .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(ToOwned::to_owned)
                 .collect()
         })
         .unwrap_or_default();
-    Some((recurso, oferecidos))
+    Some((recurso, valor, oferecidos))
+}
+
+/// Extrai `(recurso, oferecidos)` quando o motor devolve `agente.opcao_indisponivel`.
+fn extrair_opcao_indisponivel(v: &Value) -> Option<(String, Vec<String>)> {
+    extrair_detalhes_opcao_indisponivel(v).map(|(rec, _, ofer)| (rec, ofer))
+}
+
+/// Verifica se o último erro gravado na sessão é `agente.opcao_indisponivel` para `recurso = "modelo"`.
+fn sess_ultimo_erro_modelo_indisponivel(sess: &Value) -> Option<(Option<String>, Vec<String>)> {
+    let (rec, val, ofer) = extrair_detalhes_opcao_indisponivel(&sess["ultimo_erro"])?;
+    (rec == "modelo").then_some((val, ofer))
+}
+
+/// Registra que a conta `conta` no nó `no_id` não oferece `modelo_recusado`, atualizando
+/// `agentes_contas_perfis.opcoes_json` com `oferecidos` (quando o runtime devolveu a lista real)
+/// ou gravando restrição temporária em `agentes_modelos_restricoes` (`limitado_modelo`) como
+/// reserva quando `oferecidos` veio vazio ou o perfil ainda não tem linha em `agentes_contas_perfis`.
+/// Devolve `false` apenas se `modelo_recusado` for vazio ou contraditoriamente presente em `oferecidos`.
+async fn registrar_modelo_indisponivel_na_conta(
+    pool: &SqlitePool,
+    no_id: &str,
+    conta: &ContaLimiteInfo,
+    modelo_recusado: &str,
+    oferecidos: &[String],
+    agora: i64,
+) -> bool {
+    let modelo_canon = crate::reserva_modelos::canonizar_valor_modelo(modelo_recusado);
+    if modelo_canon.is_empty() {
+        return false;
+    }
+    let oferecidos_limpos: Vec<String> = oferecidos
+        .iter()
+        .map(|s| crate::reserva_modelos::canonizar_valor_modelo(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if oferecidos_limpos
+        .iter()
+        .any(|o| o.eq_ignore_ascii_case(&modelo_canon))
+    {
+        return false;
+    }
+
+    if !oferecidos_limpos.is_empty() {
+        let atual_opt: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT opcoes_json FROM agentes_contas_perfis WHERE conta_id = ?1 AND no_id = ?2",
+        )
+        .bind(&conta.conta_id)
+        .bind(no_id)
+        .fetch_optional(pool)
+        .await
+        .ok();
+        if let Some(opcoes_atual) = atual_opt {
+            let novo_json = crate::reserva_modelos::atualizar_modelos_em_opcoes_json(
+                opcoes_atual.as_deref(),
+                &oferecidos_limpos,
+            );
+            let _ = sqlx::query(
+                "UPDATE agentes_contas_perfis \
+                    SET opcoes_json = ?1, \
+                        opcoes_medidas_em = ?2, \
+                        atualizado_em = ?2 \
+                  WHERE conta_id = ?3 AND no_id = ?4",
+            )
+            .bind(&novo_json)
+            .bind(agora)
+            .bind(&conta.conta_id)
+            .bind(no_id)
+            .execute(pool)
+            .await;
+            return true;
+        }
+    }
+
+    if modelo_canon.len() <= 128 {
+        let grupo = normalizar_grupo_cota(&conta.provedor, None, Some(&modelo_canon));
+        let _ = upsert_modelo_restricao(
+            pool,
+            &conta.escopo_conta,
+            conta.dono_pessoa.as_deref(),
+            &conta.provedor,
+            &conta.conta_id,
+            &grupo,
+            &modelo_canon,
+            "limitado_modelo",
+            Some(agora.saturating_add(VOLTA_PADRAO_S)),
+            agora,
+        )
+        .await;
+    }
+    true
+}
+
+/// Processa evento `erro` do nó quando o runtime recusa um modelo por incompatibilidade da conta
+/// (`agente.opcao_indisponivel` com `recurso = "modelo"`): atualiza os modelos conhecidos da conta
+/// incompatível e aciona failover para outra conta compatível ou espera de limite, preservando M-19.
+pub async fn processar_evento_erro_opcao_indisponivel(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
+    let Some((recurso, valor_opt, oferecidos)) = extrair_detalhes_opcao_indisponivel(&ev["dados"])
+    else {
+        return;
+    };
+    if recurso != "modelo" {
+        return;
+    }
+    let Some(sessao_id) = ev["sessao"].as_str().filter(|s| util::id_valido(s)) else {
+        return;
+    };
+    let pool = srv.banco.pool_nucleo();
+    let Some(conta) = resolver_conta_do_evento_limite(pool, no_id, None, Some(sessao_id)).await
+    else {
+        return;
+    };
+    if conta.ciclo == "removendo" {
+        return;
+    }
+    let sess = srv.banco.ler::<Value>(SESSOES, sessao_id).ok().flatten();
+    if sess.as_ref().is_some_and(|s| {
+        matches!(s["estado"].as_str(), Some("fechada" | "encerrada"))
+            || (s["no"]
+                .as_str()
+                .is_some_and(|n| !n.is_empty() && n != no_id))
+    }) {
+        return;
+    }
+    let modelo_recusado = valor_opt.or_else(|| {
+        sess.as_ref()
+            .and_then(|s| s["modelo"].as_str())
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned)
+    });
+    let Some(modelo_id) = modelo_recusado else {
+        return;
+    };
+    let agora = util::agora_unix();
+    if !registrar_modelo_indisponivel_na_conta(pool, no_id, &conta, &modelo_id, &oferecidos, agora)
+        .await
+    {
+        return;
+    }
+    let grupo = normalizar_grupo_cota(&conta.provedor, None, Some(&modelo_id));
+    let srv_f = srv.clone();
+    let no_f = no_id.to_owned();
+    let sid_f = sessao_id.to_owned();
+    tokio::spawn(async move {
+        let _ = aplicar_failover_ou_espera(
+            &srv_f,
+            &no_f,
+            &sid_f,
+            &conta,
+            &grupo,
+            "modelo_indisponivel",
+            Some(&modelo_id),
+            None,
+        )
+        .await;
+    });
+}
+
+/// Libera `estado = "erro"` para `"livre"` antes de `fila.soltar` interno do failover/retomada,
+/// permitindo emissão de credenciais de ferramentas (`ferramentas.rs`) sem abrir brecha para
+/// `"fechada"`. Devolve `Some(ultimo_evento_id)` se alterou o estado.
+fn liberar_estado_erro_para_retomada(srv: &Srv, sessao_id: &str, no_id: &str) -> Option<Value> {
+    let sid = sessao_id.to_owned();
+    let no = no_id.to_owned();
+    srv.banco
+        .transacao(move |tx| {
+            let Some(mut cur) = banco::ler::<Value>(tx, SESSOES, &sid)? else {
+                return Ok(None);
+            };
+            if cur["no"] != no.as_str() || cur["estado"].as_str() != Some("erro") {
+                return Ok(None);
+            }
+            let antes = cur.get("ultimo_evento_id").cloned().unwrap_or(Value::Null);
+            cur["estado"] = json!("livre");
+            banco::gravar(tx, SESSOES, &sid, &cur)?;
+            Ok(Some(antes))
+        })
+        .ok()
+        .flatten()
+}
+
+fn restaurar_estado_erro_se_inalterado(
+    srv: &Srv,
+    sessao_id: &str,
+    no_id: &str,
+    ultimo_evento_antes: Option<Value>,
+) {
+    let Some(antes) = ultimo_evento_antes else {
+        return;
+    };
+    let sid = sessao_id.to_owned();
+    let no = no_id.to_owned();
+    let _ = srv.banco.transacao(move |tx| {
+        if let Some(mut cur) = banco::ler::<Value>(tx, SESSOES, &sid)?
+            && cur["no"] == no.as_str()
+            && cur["estado"].as_str() == Some("livre")
+            && cur.get("ultimo_evento_id").cloned().unwrap_or(Value::Null) == antes
+        {
+            cur["estado"] = json!("erro");
+            banco::gravar(tx, SESSOES, &sid, &cur)?;
+        }
+        Ok(())
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1971,9 +2180,9 @@ async fn aplicar_failover_ou_espera_travada(
         "falta_login" | "verificacao_pendente" | "sem_licenca"
     );
 
-    // Marca a conta atual como já tentada nesta parada (em `limitado_modelo` chaveia só por
-    // `(conta, modelo)` para liberar outros modelos da mesma conta; nos demais, a conta toda).
-    let chave_inicial = if tipo_limite == "limitado_modelo" {
+    // Marca a conta atual como já tentada nesta parada (em `limitado_modelo` / `modelo_indisponivel`
+    // chaveia só por `(conta, modelo)` para liberar outros modelos da mesma conta; nos demais, a conta toda).
+    let chave_inicial = if matches!(tipo_limite, "limitado_modelo" | "modelo_indisponivel") {
         chave_tentativa_failover(&conta_atual.conta_id, modelo_atual)
     } else {
         conta_atual.conta_id.clone()
@@ -2088,7 +2297,7 @@ async fn aplicar_failover_ou_espera_travada(
     // Passo 1.5: quando nenhuma outra conta livre do mesmo provedor assumiu,
     // avalia redefinição gratuita de limite ("Reset for free" / banked reset) conforme política.
     if !conta_indisponivel
-        && tipo_limite != "credito_aparte"
+        && !matches!(tipo_limite, "credito_aparte" | "modelo_indisponivel")
         && crate::agentes_redefinicao::tentar_redefinicao_no_limite(
             srv,
             &pessoa,
@@ -2192,8 +2401,8 @@ async fn aplicar_failover_ou_espera_travada(
                     .await
                     {
                         ResultadoCrossFailover::Sucesso => return true,
-                        ResultadoCrossFailover::OpcaoModeloIndisponivel => break,
-                        ResultadoCrossFailover::FalhaConta => {
+                        ResultadoCrossFailover::OpcaoModeloIndisponivel
+                        | ResultadoCrossFailover::FalhaConta => {
                             ja_tentadas = srv.agentes.marcar_e_listar_tentadas_parada(
                                 sessao_id,
                                 &chave_tentativa_failover(&cand.conta_id, op_modelo),
@@ -2371,7 +2580,11 @@ async fn aplicar_failover_ou_espera_travada(
     // `opencode` (`sem_conta`) e `deepseek` (Lyber/sem-censura) nunca entram no fallback
     // automático genérico para evitar vazar conversas privadas/financeiras para provedores
     // não solicitados explicitamente na reserva.
-    if reserva.is_empty() && troca_automatica == 1 && !sem_troca_de_agente {
+    if reserva.is_empty()
+        && troca_automatica == 1
+        && !sem_troca_de_agente
+        && tipo_limite != "modelo_indisponivel"
+    {
         const PROVEDORES_FALLBACK: &[&str] = &["claude", "antigravity", "codex", "gemini"];
         for &prov_cand in PROVEDORES_FALLBACK {
             if prov_cand == conta_atual.provedor {
@@ -2459,18 +2672,58 @@ async fn aplicar_failover_ou_espera_travada(
         None
     };
 
+    if tipo_limite == "modelo_indisponivel" {
+        // A conta atual não oferece o modelo: nunca agendar espera nela. Só cria espera se existir
+        // outra conta compatível com `modelo_ef` em limite temporal cuja volta é conhecida.
+        if troca_automatica == 1
+            && let Some((cid_m, v_m, est_m)) = menor_volta_na_fila(
+                pool,
+                &pessoa,
+                no_id,
+                &conta_atual.provedor,
+                grupo_atual,
+                modelo_ef,
+                agora,
+            )
+            .await
+        {
+            let mot_esp = if est_m == "limitado_semanal" {
+                "limitado_semanal"
+            } else {
+                "limitado_5h"
+            };
+            let _ = criar_espera_limite(
+                srv,
+                &pessoa,
+                Some(sessao_id),
+                None,
+                &conta_atual.provedor,
+                &cid_m,
+                grupo_atual,
+                mot_esp,
+                None,
+                v_m,
+                agora,
+            )
+            .await;
+        }
+        return false;
+    }
+
     let mut melhor_conta = conta_atual.conta_id.clone();
     let mut melhor_volta = volta_em_opt.unwrap_or(agora + VOLTA_PADRAO_S);
+    let mut melhor_motivo = motivo_limite;
 
-    // Escolhe o menor `volta_em` dentre as contas elegíveis na fila (`PLT-AGT-22`).
+    // Escolhe o menor `volta_em` dentre as contas elegíveis na fila que oferecem `modelo_ef` (`PLT-AGT-22`).
     if troca_automatica == 1
         && motivo_limite != "limitado_modelo"
-        && let Some((cid_m, v_m)) = menor_volta_na_fila(
+        && let Some((cid_m, v_m, est_m)) = menor_volta_na_fila(
             pool,
             &pessoa,
             no_id,
             &conta_atual.provedor,
             grupo_atual,
+            modelo_ef,
             agora,
         )
         .await
@@ -2478,6 +2731,9 @@ async fn aplicar_failover_ou_espera_travada(
     {
         melhor_conta = cid_m;
         melhor_volta = v_m;
+        if est_m == "limitado_semanal" {
+            melhor_motivo = "limitado_semanal";
+        }
     }
 
     let _ = criar_espera_limite(
@@ -2488,7 +2744,7 @@ async fn aplicar_failover_ou_espera_travada(
         &conta_atual.provedor,
         &melhor_conta,
         grupo_atual,
-        motivo_limite,
+        melhor_motivo,
         modelo_esp.as_deref(),
         melhor_volta,
         agora,
@@ -2721,13 +2977,16 @@ async fn filtrar_candidatas_fila_rows(
         let Ok(cid) = r.try_get::<String, _>("conta_id") else {
             continue;
         };
-        if conta_ja_tentada_para_modelo(ja_tentadas, &cid, modelo_alvo) || !visto.insert(cid.clone()) {
+        if conta_ja_tentada_para_modelo(ja_tentadas, &cid, modelo_alvo)
+            || !visto.insert(cid.clone())
+        {
             continue;
         }
         let posicao: i64 = r.try_get("posicao").unwrap_or(posicao_padrao);
         let tipo: String = r.try_get("tipo").unwrap_or_default();
         let perfil_nome: Option<String> = r.try_get("perfil_nome").ok().flatten();
         let estado_local: Option<String> = r.try_get("estado_local").ok().flatten();
+        let opcoes_json: Option<String> = r.try_get("opcoes_json").ok().flatten();
 
         // M2 (revisão R1): `chave_api` sem perfil prévio materializa sob demanda no nó.
         let pnome = if let Some(pn) = perfil_nome {
@@ -2754,10 +3013,13 @@ async fn filtrar_candidatas_fila_rows(
             continue;
         }
 
-        if let Some(m_id) = modelo_alvo
-            && modelo_restrito_ativo(pool, &cid, m_id, agora).await
-        {
-            continue;
+        if let Some(m_id) = modelo_alvo.map(str::trim).filter(|m| !m.is_empty()) {
+            if !crate::reserva_modelos::perfil_oferece_modelo(opcoes_json.as_deref(), m_id) {
+                continue;
+            }
+            if modelo_restrito_ativo(pool, &cid, m_id, agora).await {
+                continue;
+            }
         }
 
         let u5: f64 = r.try_get("uso_5h_pct").unwrap_or(0.0);
@@ -2798,7 +3060,7 @@ async fn listar_contas_fila_livres(
 
     let rows_explicitas = sqlx::query(
         "SELECT fi.conta_id, fi.posicao, c.tipo, c.estado_conta, c.ciclo, \
-                f.perfil_nome, f.estado_local, \
+                f.perfil_nome, f.estado_local, f.opcoes_json, \
                 q.estado_grupo, q.uso_5h_pct, q.volta_5h_em, \
                 q.uso_semanal_pct, q.volta_semanal_em, q.volta_efetiva_em \
            FROM agentes_fila_itens fi \
@@ -2832,7 +3094,7 @@ async fn listar_contas_fila_livres(
     // após as explícitas (`entra = 0` continua bloqueado; `chave_api` nunca entra sem `entra = 1`).
     let rows_auto = sqlx::query(
         "SELECT c.conta_id, 1000000 AS posicao, c.tipo, c.estado_conta, c.ciclo, \
-                f.perfil_nome, f.estado_local, \
+                f.perfil_nome, f.estado_local, f.opcoes_json, \
                 q.estado_grupo, q.uso_5h_pct, q.volta_5h_em, \
                 q.uso_semanal_pct, q.volta_semanal_em, q.volta_efetiva_em \
            FROM agentes_contas_alcance v \
@@ -2930,9 +3192,15 @@ async fn conta_elegivel_e_livre_para_modelo(
         return false;
     }
 
-    type ElegivelCotaRow = (String, Option<String>, Option<String>, Option<i64>);
+    type ElegivelCotaRow = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+    );
     let ok_sel: Option<ElegivelCotaRow> = sqlx::query_as(
-        "SELECT c.tipo, f.estado_local, q.estado_grupo, q.volta_efetiva_em \
+        "SELECT c.tipo, f.estado_local, f.opcoes_json, q.estado_grupo, q.volta_efetiva_em \
            FROM agentes_contas_alcance v \
            JOIN agentes_contas c ON c.conta_id = v.conta_id \
            LEFT JOIN agentes_contas_perfis f ON f.conta_id = c.conta_id AND f.no_id = ?3 \
@@ -2960,7 +3228,7 @@ async fn conta_elegivel_e_livre_para_modelo(
     .ok()
     .flatten();
 
-    let Some((tipo, estado_local, est_grupo, volta_ef)) = ok_sel else {
+    let Some((tipo, estado_local, opcoes_json, est_grupo, volta_ef)) = ok_sel else {
         return false;
     };
     let perfil_ok = match tipo.as_str() {
@@ -2979,10 +3247,13 @@ async fn conta_elegivel_e_livre_para_modelo(
     if !grupo_livre {
         return false;
     }
-    if let Some(m_id) = modelo_opt
-        && modelo_restrito_ativo(pool, conta_id, m_id, agora).await
-    {
-        return false;
+    if let Some(m_id) = modelo_opt.map(str::trim).filter(|m| !m.is_empty()) {
+        if !crate::reserva_modelos::perfil_oferece_modelo(opcoes_json.as_deref(), m_id) {
+            return false;
+        }
+        if modelo_restrito_ativo(pool, conta_id, m_id, agora).await {
+            return false;
+        }
     }
     true
 }
@@ -3018,13 +3289,15 @@ async fn menor_volta_na_fila(
     no_id: &str,
     provedor: &str,
     grupo_cota: &str,
+    modelo_alvo: Option<&str>,
     agora: i64,
-) -> Option<(String, i64)> {
+) -> Option<(String, i64, String)> {
     if !no_ativo_e_provedor_ligado(pool, no_id, provedor).await {
         return None;
     }
-    let row: Option<(String, i64)> = sqlx::query_as(
-        "SELECT c.conta_id, q.volta_efetiva_em \
+    type VoltaFilaRow = (String, i64, String, Option<String>);
+    let rows: Vec<VoltaFilaRow> = sqlx::query_as(
+        "SELECT c.conta_id, q.volta_efetiva_em, q.estado_grupo, f.opcoes_json \
            FROM agentes_contas_alcance v \
            JOIN agentes_contas c ON c.conta_id = v.conta_id \
            LEFT JOIN agentes_fila_itens fi ON fi.pessoa = v.pessoa AND fi.conta_id = c.conta_id \
@@ -3033,7 +3306,7 @@ async fn menor_volta_na_fila(
              ON q.provedor = c.provedor AND q.conta_id = c.conta_id AND q.grupo_cota = ?4 \
             AND q.escopo_conta = c.escopo_conta AND q.dono_pessoa IS c.dono_pessoa \
           WHERE v.pessoa = ?1 AND c.provedor = ?2 \
-            AND c.estado_conta = 'ativa' AND c.ciclo = 'vigente' \
+            AND c.estado_conta = 'ativa' AND c.pausada = 0 AND c.ciclo = 'vigente' \
             AND ( \
                 fi.entra = 1 \
                 OR (fi.conta_id IS NULL AND c.tipo IN ('login_assinatura', 'token_longo')) \
@@ -3047,18 +3320,29 @@ async fn menor_volta_na_fila(
                 SELECT 1 FROM nos_usuarios_so n \
                  WHERE n.no_id = ?3 AND n.revogado_em IS NOT NULL \
             ) \
-          ORDER BY q.volta_efetiva_em ASC, COALESCE(fi.posicao, 1000000) ASC, c.prioridade ASC, c.criada_em ASC LIMIT 1",
+          ORDER BY q.volta_efetiva_em ASC, COALESCE(fi.posicao, 1000000) ASC, c.prioridade ASC, c.criada_em ASC LIMIT 64",
     )
     .bind(pessoa)
     .bind(provedor)
     .bind(no_id)
     .bind(grupo_cota)
     .bind(agora)
-    .fetch_optional(pool)
+    .fetch_all(pool)
     .await
-    .ok()
-    .flatten();
-    row
+    .unwrap_or_default();
+
+    for (cid, volta, est_grupo, opcoes_json) in rows {
+        if let Some(m_id) = modelo_alvo.map(str::trim).filter(|m| !m.is_empty()) {
+            if !crate::reserva_modelos::perfil_oferece_modelo(opcoes_json.as_deref(), m_id) {
+                continue;
+            }
+            if modelo_restrito_ativo(pool, &cid, m_id, agora).await {
+                continue;
+            }
+        }
+        return Some((cid, volta, est_grupo));
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3103,6 +3387,14 @@ async fn executar_troca_perfil_failover(
     } else {
         None
     };
+    let perfil_anterior: Option<String> = srv
+        .banco
+        .ler::<Value>(SESSOES, sessao_id)
+        .ok()
+        .flatten()
+        .and_then(|s| s["perfil"].as_str().map(str::to_owned))
+        .filter(|p| !p.is_empty());
+
     let resp = encaminhar_no(
         srv,
         no_id,
@@ -3124,32 +3416,8 @@ async fn executar_troca_perfil_failover(
                 || v["resultado"]["reiniciou_processo"].as_bool() == Some(false)
     );
 
-    let _ = srv.agentes.marcar_e_listar_tentadas_parada(
-        sessao_id,
-        &chave_tentativa_failover(&cand.conta_id, modelo_opt),
-    );
-    let _ = registrar_conta_da_conversa(
-        srv,
-        sessao_id,
-        pessoa,
-        no_id,
-        provedor,
-        &cand.conta_id,
-        "contingencia",
-    )
-    .await;
-
-    let sid_p = sessao_id.to_owned();
-    let perf_p = perfil_ef.clone();
-    let _ = srv.banco.transacao(move |tx| {
-        if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &sid_p)? {
-            s["perfil"] = json!(perf_p);
-            banco::gravar(tx, SESSOES, &sid_p, &s)?;
-        }
-        Ok(())
-    });
-
     let mut esforco_ef = normalizar_esforco_para_agente(provedor, esforco_opt);
+    let mut definiu_ok = false;
     if modelo_opt.is_some() || esforco_ef.is_some() {
         let mut d_def = json!({ "sessao": sessao_id });
         if let Some(m) = modelo_opt {
@@ -3192,25 +3460,104 @@ async fn executar_troca_perfil_failover(
                 .await;
             }
         }
-        if matches!(r_def, Ok(crate::comandos::Resultado::Resposta(ref v)) if v["ok"] == true) {
-            // B4 (revisão R1): atualiza `SESSOES[sessao]["modelo"]` imediatamente após `sessao.definir`.
-            let sid_m = sessao_id.to_owned();
-            let mod_m = modelo_opt.map(str::to_owned);
-            let esf_m = esforco_ef.clone();
-            let _ = srv.banco.transacao(move |tx| {
-                if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &sid_m)? {
-                    if let Some(ref m) = mod_m {
-                        s["modelo"] = json!(m);
+        if let Ok(crate::comandos::Resultado::Resposta(ref v)) = r_def
+            && v["ok"] != true
+            && let Some((rec, val_opt, ofer)) = extrair_detalhes_opcao_indisponivel(v)
+            && rec == "modelo"
+        {
+            let pool = srv.banco.pool_nucleo();
+            if let Some(conta_cand) = resolver_conta_por_id(pool, &cand.conta_id).await
+                && let Some(mod_rec) = val_opt.as_deref().or(modelo_opt)
+            {
+                let _ = registrar_modelo_indisponivel_na_conta(
+                    pool,
+                    no_id,
+                    &conta_cand,
+                    mod_rec,
+                    &ofer,
+                    util::agora_unix(),
+                )
+                .await;
+            }
+            let revertido = if let Some(ref p_ant) = perfil_anterior
+                && p_ant != &perfil_ef
+            {
+                matches!(
+                    encaminhar_no(
+                        srv,
+                        no_id,
+                        "sessao.trocar_perfil",
+                        json!({ "sessao": sessao_id, "perfil": p_ant }),
+                        Duration::from_secs(srv.cfg.prazo_comando_s.min(10)),
+                    )
+                    .await,
+                    Ok(crate::comandos::Resultado::Resposta(ref rv)) if rv["ok"] == true
+                )
+            } else {
+                false
+            };
+            if !revertido {
+                let _ = registrar_conta_da_conversa(
+                    srv,
+                    sessao_id,
+                    pessoa,
+                    no_id,
+                    provedor,
+                    &cand.conta_id,
+                    "contingencia",
+                )
+                .await;
+                let sid_p = sessao_id.to_owned();
+                let perf_p = perfil_ef.clone();
+                let _ = srv.banco.transacao(move |tx| {
+                    if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &sid_p)? {
+                        s["perfil"] = json!(perf_p);
+                        banco::gravar(tx, SESSOES, &sid_p, &s)?;
                     }
-                    if let Some(ref ef) = esf_m {
-                        s["esforco"] = json!(ef);
-                    }
-                    banco::gravar(tx, SESSOES, &sid_m, &s)?;
-                }
-                Ok(())
-            });
+                    Ok(())
+                });
+            }
+            return false;
         }
+        definiu_ok =
+            matches!(r_def, Ok(crate::comandos::Resultado::Resposta(ref v)) if v["ok"] == true);
     }
+
+    let _ = srv.agentes.marcar_e_listar_tentadas_parada(
+        sessao_id,
+        &chave_tentativa_failover(&cand.conta_id, modelo_opt),
+    );
+    let _ = registrar_conta_da_conversa(
+        srv,
+        sessao_id,
+        pessoa,
+        no_id,
+        provedor,
+        &cand.conta_id,
+        "contingencia",
+    )
+    .await;
+
+    let sid_p = sessao_id.to_owned();
+    let perf_p = perfil_ef.clone();
+    let mod_m = definiu_ok
+        .then_some(modelo_opt)
+        .flatten()
+        .map(str::to_owned);
+    let esf_m = definiu_ok.then_some(esforco_ef).flatten();
+    let _ = srv.banco.transacao(move |tx| {
+        if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &sid_p)? {
+            s["perfil"] = json!(perf_p);
+            if let Some(ref m) = mod_m {
+                s["modelo"] = json!(m);
+            }
+            if let Some(ref ef) = esf_m {
+                s["esforco"] = json!(ef);
+            }
+            banco::gravar(tx, SESSOES, &sid_p, &s)?;
+        }
+        Ok(())
+    });
 
     let mut ev_dados = json!({
         "sessao_id": sessao_id,
@@ -3256,6 +3603,7 @@ async fn retomar_turno_pos_failover(
     sessao_id: &str,
     texto_override: Option<&str>,
 ) {
+    let erro_liberado = liberar_estado_erro_para_retomada(srv, sessao_id, no_id);
     // P-2: quem solta aqui é o serviço, por conta própria (`automatico`). O motor não
     // desfaz a parada de propósito: só a pessoa solta o que ela parou.
     let r_soltar = encaminhar_no(
@@ -3267,13 +3615,16 @@ async fn retomar_turno_pos_failover(
     )
     .await;
     let Ok(crate::comandos::Resultado::Resposta(ref v)) = r_soltar else {
+        restaurar_estado_erro_se_inalterado(srv, sessao_id, no_id, erro_liberado);
         return;
     };
     if v["ok"] != true {
+        restaurar_estado_erro_se_inalterado(srv, sessao_id, no_id, erro_liberado);
         return;
     }
     let res = &v["resultado"];
     if fila_seguiu_parada(res) {
+        restaurar_estado_erro_se_inalterado(srv, sessao_id, no_id, erro_liberado);
         return;
     }
     let drenou_fila = res["retomou"].as_bool() == Some(true)
@@ -3284,8 +3635,7 @@ async fn retomar_turno_pos_failover(
     if drenou_fila {
         return;
     }
-    let texto = texto_override
-        .unwrap_or("Continue de onde parou após troca automática no limite.");
+    let texto = texto_override.unwrap_or("Continue de onde parou após troca automática no limite.");
     let _ = encaminhar_no(
         srv,
         no_id,
@@ -3360,6 +3710,25 @@ async fn executar_troca_modelo_mesma_conta(
     }
     let ok = matches!(resp, Ok(crate::comandos::Resultado::Resposta(ref v)) if v["ok"] == true);
     if !ok {
+        if let Ok(crate::comandos::Resultado::Resposta(ref v)) = resp
+            && let Some((rec, val_opt, ofer)) = extrair_detalhes_opcao_indisponivel(v)
+            && rec == "modelo"
+        {
+            let pool = srv.banco.pool_nucleo();
+            if let Some(conta_info) = resolver_conta_por_id(pool, conta_id).await
+                && let Some(mod_rec) = val_opt.as_deref().or(modelo_opt)
+            {
+                let _ = registrar_modelo_indisponivel_na_conta(
+                    pool,
+                    no_id,
+                    &conta_info,
+                    mod_rec,
+                    &ofer,
+                    util::agora_unix(),
+                )
+                .await;
+            }
+        }
         return false;
     }
 
@@ -4168,11 +4537,26 @@ async fn executar_troca_outro_agente_failover(
             .unwrap_or_default();
         if st == StatusCode::CONFLICT
             && let Ok(v_err) = serde_json::from_str::<Value>(&corpo)
-            && let Some((rec, ofer)) = extrair_opcao_indisponivel(&v_err)
+            && let Some((rec, val_opt, ofer)) = extrair_detalhes_opcao_indisponivel(&v_err)
         {
             if rec == "modelo" {
+                let pool = srv.banco.pool_nucleo();
+                if let Some(conta_cand) = resolver_conta_por_id(pool, &cand.conta_id).await
+                    && let Some(mod_rec) = val_opt.as_deref().or(op_modelo)
+                {
+                    let _ = registrar_modelo_indisponivel_na_conta(
+                        pool,
+                        no_id,
+                        &conta_cand,
+                        mod_rec,
+                        &ofer,
+                        util::agora_unix(),
+                    )
+                    .await;
+                }
                 util::registrar(&format!(
-                    "failover cross-motor: modelo indisponível em {op_agente} ({sessao_id}): {corpo}"
+                    "failover cross-motor: modelo indisponível em {op_agente} ({}, {sessao_id}): {corpo}",
+                    cand.conta_id
                 ));
                 return ResultadoCrossFailover::OpcaoModeloIndisponivel;
             }
@@ -4966,9 +5350,14 @@ async fn despachar_retomada_sessao_travada(
             .flatten();
     let precisa_trocar = conta_atual_conv.as_deref() != Some(conta_alvo);
 
+    let modelo_sess = sess["modelo"]
+        .as_str()
+        .map(str::trim)
+        .filter(|m| !m.is_empty());
+
     if tipo_alvo == "login_assinatura" {
-        let perfil_pronto: Option<String> = sqlx::query_scalar(
-            "SELECT perfil_nome FROM agentes_contas_perfis \
+        let perfil_pronto: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT perfil_nome, opcoes_json FROM agentes_contas_perfis \
               WHERE conta_id = ?1 AND no_id = ?2 AND estado_local = 'pronto'",
         )
         .bind(conta_alvo)
@@ -4977,9 +5366,14 @@ async fn despachar_retomada_sessao_travada(
         .await
         .ok()
         .flatten();
-        let Some(perfil_alvo) = perfil_pronto else {
+        let Some((perfil_alvo, opcoes_json)) = perfil_pronto else {
             return false;
         };
+        if let Some(m_id) = modelo_sess
+            && !crate::reserva_modelos::perfil_oferece_modelo(opcoes_json.as_deref(), m_id)
+        {
+            return false;
+        }
         if precisa_trocar
             && !executar_troca_perfil_retomada(
                 srv,
@@ -4996,8 +5390,8 @@ async fn despachar_retomada_sessao_travada(
             return false;
         }
     } else if tipo_alvo == "chave_api" {
-        let perfil_est: Option<(String, String)> = sqlx::query_as(
-            "SELECT perfil_nome, estado_local FROM agentes_contas_perfis \
+        let perfil_est: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT perfil_nome, estado_local, opcoes_json FROM agentes_contas_perfis \
               WHERE conta_id = ?1 AND no_id = ?2",
         )
         .bind(conta_alvo)
@@ -5007,7 +5401,14 @@ async fn despachar_retomada_sessao_travada(
         .ok()
         .flatten();
         let perfil_alvo = match perfil_est {
-            Some((p, est)) if est == "pronto" => p,
+            Some((p, est, opcoes_json)) if est == "pronto" => {
+                if let Some(m_id) = modelo_sess
+                    && !crate::reserva_modelos::perfil_oferece_modelo(opcoes_json.as_deref(), m_id)
+                {
+                    return false;
+                }
+                p
+            }
             Some(_) => return false,
             None => {
                 match assegurar_perfil_chave_api_no_no(srv, no_id, provedor, conta_alvo, pessoa)
@@ -5063,6 +5464,7 @@ async fn despachar_retomada_sessao_travada(
     // NÃO cair em `sessao.enviar { origem: "aplicativo" }` (que não limpa `parada_no_limite`):
     // devolver `false` para retry com backoff.
     // P-2: soltura automática (`automatico`): a parada de propósito fica.
+    let erro_liberado = liberar_estado_erro_para_retomada(srv, sessao_id, no_id);
     let r_soltar = encaminhar_no(
         srv,
         no_id,
@@ -5072,15 +5474,18 @@ async fn despachar_retomada_sessao_travada(
     )
     .await;
     let Ok(crate::comandos::Resultado::Resposta(ref v)) = r_soltar else {
+        restaurar_estado_erro_se_inalterado(srv, sessao_id, no_id, erro_liberado);
         return false;
     };
     if v["ok"] != true {
+        restaurar_estado_erro_se_inalterado(srv, sessao_id, no_id, erro_liberado);
         return false;
     }
     let res = &v["resultado"];
     // A espera do limite acabou e a sessão saiu dele; a fila segue parada porque alguém a
     // parou de propósito. Não há o que tentar de novo, nem "continue" a mandar.
     if fila_seguiu_parada(res) {
+        restaurar_estado_erro_se_inalterado(srv, sessao_id, no_id, erro_liberado);
         return true;
     }
     let drenou_fila = res["retomou"].as_bool() == Some(true)
@@ -5296,10 +5701,7 @@ pub async fn tentar_retornar_a_primaria_antes_de_enviar(
     );
 }
 
-async fn ler_politica_fila_pessoa(
-    pool: &SqlitePool,
-    pessoa: &str,
-) -> (bool, bool, EstrategiaFila) {
+async fn ler_politica_fila_pessoa(pool: &SqlitePool, pessoa: &str) -> (bool, bool, EstrategiaFila) {
     let cfg_opt: Option<(i64, i64, String)> = sqlx::query_as(
         "SELECT troca_automatica, esperar_no_limite, estrategia \
            FROM agentes_fila_config WHERE pessoa = ?1",
@@ -5516,7 +5918,13 @@ pub async fn tentar_failover_antes_de_soltar_fila(
     let Ok(Some(sess)) = srv.banco.ler::<Value>(SESSOES, sessao_id) else {
         return false;
     };
-    if sess["estado"].as_str() != Some("parada_no_limite") {
+    let estado = sess["estado"].as_str().unwrap_or("");
+    let erro_modelo_indisp = if estado == "erro" {
+        sess_ultimo_erro_modelo_indisponivel(&sess)
+    } else {
+        None
+    };
+    if estado != "parada_no_limite" && erro_modelo_indisp.is_none() {
         return false;
     }
     let Some(no_id) = sess["no"].as_str().filter(|s| util::id_valido(s)) else {
@@ -5539,10 +5947,23 @@ pub async fn tentar_failover_antes_de_soltar_fila(
         .unwrap_or(pessoa_chamador);
     let agora = util::agora_unix();
     let modelo_opt = sess["modelo"].as_str().filter(|s| !s.is_empty());
-    let grupo = normalizar_grupo_cota(&conta.provedor, None, modelo_opt);
-    let motivo_raw = sess["motivo"].as_str().unwrap_or("");
-    let tipo_lim = tipo_limite_de_motivo_parada(motivo_raw);
-    if tipo_lim != "credito_aparte"
+    let (tipo_lim, modelo_ef) = if let Some((val_err, ofer_err)) = erro_modelo_indisp {
+        let mod_ef = val_err.or_else(|| modelo_opt.map(str::to_owned));
+        if let Some(ref m) = mod_ef {
+            let _ =
+                registrar_modelo_indisponivel_na_conta(pool, no_id, &conta, m, &ofer_err, agora)
+                    .await;
+        }
+        ("modelo_indisponivel", mod_ef)
+    } else {
+        let motivo_raw = sess["motivo"].as_str().unwrap_or("");
+        (
+            tipo_limite_de_motivo_parada(motivo_raw),
+            modelo_opt.map(str::to_owned),
+        )
+    };
+    let grupo = normalizar_grupo_cota(&conta.provedor, None, modelo_ef.as_deref());
+    if !matches!(tipo_lim, "credito_aparte" | "modelo_indisponivel")
         && conta_elegivel_e_livre_para_modelo(
             pool,
             pessoa,
@@ -5550,7 +5971,7 @@ pub async fn tentar_failover_antes_de_soltar_fila(
             &conta.provedor,
             &conta.conta_id,
             &grupo,
-            modelo_opt,
+            modelo_ef.as_deref(),
             agora,
         )
         .await
@@ -5564,7 +5985,7 @@ pub async fn tentar_failover_antes_de_soltar_fila(
         &conta,
         &grupo,
         tipo_lim,
-        modelo_opt,
+        modelo_ef.as_deref(),
         None,
         true,
     )
@@ -5633,18 +6054,14 @@ pub async fn recuperar_sessoes_paradas_no_limite(srv: &Arc<Srv>) -> (usize, bool
         let pessoa = if !dono_sessao.trim().is_empty() {
             dono_sessao
         } else {
-            sess["dono_sessao"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned()
+            sess["dono_sessao"].as_str().unwrap_or_default().to_owned()
         };
         if pessoa.is_empty() {
             continue;
         }
 
         let (troca_auto, esperar_lim, _) = ler_politica_fila_pessoa(pool, &pessoa).await;
-        let serve_rotina =
-            crate::agentes_contas::sessao_serve_rotina(pool, &sid, &sess).await;
+        let serve_rotina = crate::agentes_contas::sessao_serve_rotina(pool, &sid, &sess).await;
         if !troca_auto && !esperar_lim && !serve_rotina {
             continue;
         }
@@ -5687,14 +6104,7 @@ pub async fn recuperar_sessoes_paradas_no_limite(srv: &Arc<Srv>) -> (usize, bool
         }
 
         if aplicar_failover_ou_espera(
-            srv,
-            &no_id,
-            &sid,
-            &conta,
-            &grupo,
-            tipo_lim,
-            modelo_opt,
-            None,
+            srv, &no_id, &sid, &conta, &grupo, tipo_lim, modelo_opt, None,
         )
         .await
         {
@@ -7153,5 +7563,994 @@ mod testes {
             "{}",
             corte.texto
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod testes_seletor_opcoes_modelo {
+    use super::*;
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+
+    use crate::banco::{NOS, SESSOES};
+    use crate::config::{AreaConfig, Config, Limites};
+    use crate::retencao::Retencao;
+    use crate::{Conexao, Saida, travar};
+    use tokio::sync::{mpsc, watch};
+
+    const PESSOA: &str = "leo@exemplo.com";
+    const NO_ID: &str = "no-seletor-prod1";
+    const HASH_SENHA_DEMO: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g";
+
+    fn opcoes_agy_completo() -> String {
+        json!({
+            "modos": [{"id": "default", "nome": "Default"}],
+            "config": [{
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-4-neon",
+                "options": [
+                    {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                    {"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"},
+                    {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"},
+                    {"value": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5"}
+                ]
+            }],
+            "opcoes": [{
+                "id": "model",
+                "categoria": "model",
+                "atual": "gemini-4-neon",
+                "valores": [
+                    {"valor": "gemini-4-neon", "nome": "Gemini 4 Neon", "grupo_cota": "gemini"},
+                    {"valor": "gemini-4-hydrogen", "nome": "Gemini 4 Hydrogen", "grupo_cota": "gemini"},
+                    {"valor": "claude-opus-5-5", "nome": "Claude Opus 5.5", "grupo_cota": "claude_gpt"},
+                    {"valor": "claude-sonnet-5-5", "nome": "Claude Sonnet 5.5", "grupo_cota": "claude_gpt"}
+                ]
+            }]
+        })
+        .to_string()
+    }
+
+    fn opcoes_agy_so_hydrogen() -> String {
+        json!({
+            "modos": [{"id": "default", "nome": "Default"}],
+            "config": [{
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "gemini-4-hydrogen",
+                "options": [
+                    {"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}
+                ]
+            }],
+            "opcoes": [{
+                "id": "model",
+                "categoria": "model",
+                "atual": "gemini-4-hydrogen",
+                "valores": [
+                    {"valor": "gemini-4-hydrogen", "nome": "Gemini 4 Hydrogen", "grupo_cota": "gemini"}
+                ]
+            }]
+        })
+        .to_string()
+    }
+
+    struct Bancada {
+        srv: Arc<Srv>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Bancada {
+        async fn nova() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let pasta_srv = dir.path().join("srv");
+            std::fs::create_dir_all(&pasta_srv).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&pasta_srv, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            let raiz = dir.path().join("areas");
+            std::fs::create_dir_all(raiz.join("trabalho")).unwrap();
+            let raiz = std::fs::canonicalize(&raiz).unwrap();
+
+            let cfg = Config {
+                pasta_dados: pasta_srv.clone(),
+                endereco_nos: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+                nome_publico: "localhost".to_owned(),
+                endereco_publico: None,
+                certificado: pasta_srv.join("dummy.crt"),
+                chave_tls: pasta_srv.join("dummy.key"),
+                endereco_api: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+                validade_conexao_s: 600,
+                validade_codigo_s: 600,
+                prazo_comando_s: 15,
+                prazo_abrir_s: 30,
+                token: Vec::new(),
+                origens_permitidas: vec!["https://tela.exemplo".to_owned()],
+                limites: Limites::default(),
+                proxy_confiavel: None,
+                tls_consumo: None,
+                servidor_ferramentas: Vec::new(),
+                introspeccao_resumo: None,
+                validade_credencial_s: 600,
+                retencao: Retencao::default(),
+                pasta_ativos: None,
+                raiz_areas: Some(raiz.clone()),
+                raizes_proibidas_extras: Vec::new(),
+                area_padrao: Some("trabalho".to_owned()),
+                area: vec![AreaConfig {
+                    id: "trabalho".to_owned(),
+                    nome: "Trabalho".to_owned(),
+                    descricao: String::new(),
+                    caminho: raiz.join("trabalho"),
+                    cor: "azul".to_owned(),
+                    arquivada: false,
+                    membros: vec![PESSOA.to_owned()],
+                }],
+                navegador: Default::default(),
+                terminal: Default::default(),
+                apps: Default::default(),
+                origens_apps_permitidas: Vec::new(),
+                instalacao: Default::default(),
+                gasto: Default::default(),
+                distribuicao: Default::default(),
+                permitir_token_pessoa_teste: true,
+                cadernos: Default::default(),
+            };
+            let srv = Srv::novo(cfg).unwrap();
+            let pool = srv.banco.pool_nucleo();
+            let agora = util::agora_unix();
+            sqlx::query(
+                "INSERT INTO auth_contas \
+                 (pessoa, email, nome, papel, escopo_acesso, origem_auth, estado, senha_hash, criado_em, atualizado_em) \
+                 VALUES (?1, ?1, 'Leo', 'administrador', 'completo', 'local', 'ativa', ?2, ?3, ?3)",
+            )
+            .bind(PESSOA)
+            .bind(HASH_SENHA_DEMO)
+            .bind(agora)
+            .execute(pool)
+            .await
+            .unwrap();
+
+            sqlx::query(
+                "INSERT INTO agentes_fila_config \
+                 (pessoa, troca_automatica, retornar_a_primaria, esperar_no_limite, estrategia, \
+                  aviso_troca_versao, aviso_troca_aceito_em, etag, atualizado_em) \
+                 VALUES (?1, 1, 0, 1, 'renova_primeiro', 'troca-1', ?2, 'etag-seletor-1', ?2)",
+            )
+            .bind(PESSOA)
+            .bind(agora)
+            .execute(pool)
+            .await
+            .unwrap();
+
+            Self { srv, _dir: dir }
+        }
+
+        async fn conectar_no(
+            &self,
+            handler: impl Fn(&str, &Value) -> Value + Send + Sync + 'static,
+        ) -> Arc<Mutex<Vec<Value>>> {
+            let reg = json!({
+                "no": NO_ID,
+                "chave_publica": "kpub-teste-seletor",
+                "impressao_digital": util::sha256_hex(NO_ID.as_bytes()),
+                "dono": PESSOA,
+                "autorizados": [PESSOA],
+                "estado": "ativo",
+                "maquina": "maq-seletor",
+                "usuario": "leo",
+                "criado_em": util::agora(),
+            });
+            self.srv.banco.gravar(NOS, NO_ID, &reg).unwrap();
+            crate::agentes_contas::garantir_no_em_nos_usuarios_so(&self.srv, NO_ID)
+                .await
+                .unwrap();
+
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (_ftx, frx) = watch::channel(false);
+            let con = Arc::new(Conexao {
+                no: NO_ID.to_owned(),
+                geracao: 1,
+                saida: tx,
+                pendentes: Default::default(),
+                fechada: frx,
+                compativel: true,
+            });
+            travar(&self.srv.conexoes).insert(NO_ID.to_owned(), con.clone());
+
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let log_c = log.clone();
+            let con_c = con.clone();
+            tokio::spawn(async move {
+                let _keep = _ftx;
+                while let Some(msg) = rx.recv().await {
+                    if let Saida::Texto(txt) = msg
+                        && let Ok(v) = serde_json::from_str::<Value>(&txt)
+                    {
+                        log_c.lock().unwrap().push(v.clone());
+                        let id = v["id"].as_str().unwrap_or_default().to_owned();
+                        let nome = v["nome"].as_str().unwrap_or_default();
+                        let resp_body = handler(nome, &v["dados"]);
+                        let envelope = if resp_body.get("ok").is_some() {
+                            let mut e = resp_body;
+                            e["v"] = json!(1);
+                            e["tipo"] = json!("resposta");
+                            e["id"] = json!(id);
+                            e
+                        } else {
+                            json!({
+                                "v": 1,
+                                "tipo": "resposta",
+                                "id": id,
+                                "ok": true,
+                                "resultado": resp_body,
+                            })
+                        };
+                        if let Some(p) = travar(&con_c.pendentes).remove(&id) {
+                            let _ = p.resposta.send(envelope);
+                        }
+                    }
+                }
+            });
+            log
+        }
+
+        async fn semear_conta_agy(
+            &self,
+            conta_id: &str,
+            apelido: &str,
+            opcoes_json: &str,
+            claude_estado: &str,
+            claude_volta_em: Option<i64>,
+            gemini_estado: &str,
+            posicao: i64,
+        ) {
+            let pool = self.srv.banco.pool_nucleo();
+            let agora = util::agora_unix();
+            let perfil = nome_perfil_para_conta(conta_id);
+            sqlx::query(
+                "INSERT INTO agentes_contas \
+                 (conta_id, escopo_conta, dono_pessoa, provedor, tipo, apelido, quem_usa, \
+                  estado_tecnico, pausada, estado_conta, motivo_estado, ciclo, \
+                  identificacao_mascarada, criada_por, desafio_tipo, desafio_hash, etag, \
+                  criada_em, conectada_em, atualizada_em) \
+                 VALUES (?1, 'pessoal', ?2, 'antigravity', 'login_assinatura', ?3, \
+                         'dono', 'ativa', 0, 'ativa', '', 'vigente', 'l•••@exemplo.com', ?2, \
+                         'titular_reauth', ?4, ?5, ?6, ?6, ?6)",
+            )
+            .bind(conta_id)
+            .bind(PESSOA)
+            .bind(apelido)
+            .bind(util::sha256_hex(conta_id.as_bytes()))
+            .bind(format!("etag-{conta_id}"))
+            .bind(agora)
+            .execute(pool)
+            .await
+            .unwrap();
+
+            sqlx::query(
+                "INSERT INTO agentes_contas_perfis \
+                 (conta_id, no_id, perfil_nome, origem, estado_local, conduzido_por, opcoes_json, \
+                  opcoes_medidas_em, criado_em, atualizado_em) \
+                 VALUES (?1, ?2, ?3, 'importado_pasta', 'pronto', ?4, ?5, ?6, ?6, ?6)",
+            )
+            .bind(conta_id)
+            .bind(NO_ID)
+            .bind(&perfil)
+            .bind(PESSOA)
+            .bind(opcoes_json)
+            .bind(agora)
+            .execute(pool)
+            .await
+            .unwrap();
+
+            sqlx::query(
+                "INSERT INTO agentes_fila_itens (pessoa, conta_id, posicao, entra) \
+                 VALUES (?1, ?2, ?3, 1)",
+            )
+            .bind(PESSOA)
+            .bind(conta_id)
+            .bind(posicao)
+            .execute(pool)
+            .await
+            .unwrap();
+
+            let uso_cl = if claude_estado == "limitado_semanal" {
+                100.0
+            } else {
+                0.0
+            };
+            sqlx::query(
+                "INSERT INTO agentes_cotas_estado \
+                 (escopo_conta, dono_pessoa, provedor, conta_id, grupo_cota, apelido_conta, \
+                  estado_conta, estado_grupo, uso_5h_pct, volta_5h_em, uso_semanal_pct, \
+                  volta_semanal_em, volta_efetiva_em, ultimo_erro_codigo, medido_em, atualizado_em) \
+                 VALUES ('pessoal', ?1, 'antigravity', ?2, 'claude_gpt', ?3, \
+                         'ativa', ?4, 0.0, ?5, ?6, ?5, ?5, '', ?7, ?7)",
+            )
+            .bind(PESSOA)
+            .bind(conta_id)
+            .bind(apelido)
+            .bind(claude_estado)
+            .bind(claude_volta_em)
+            .bind(uso_cl)
+            .bind(agora)
+            .execute(pool)
+            .await
+            .unwrap();
+
+            let (uso_gm, volta_gm) = if gemini_estado == "limitado_semanal" {
+                (100.0, claude_volta_em.or(Some(agora + 3600)))
+            } else {
+                (0.0, None)
+            };
+            sqlx::query(
+                "INSERT INTO agentes_cotas_estado \
+                 (escopo_conta, dono_pessoa, provedor, conta_id, grupo_cota, apelido_conta, \
+                  estado_conta, estado_grupo, uso_5h_pct, volta_5h_em, uso_semanal_pct, \
+                  volta_semanal_em, volta_efetiva_em, ultimo_erro_codigo, medido_em, atualizado_em) \
+                 VALUES ('pessoal', ?1, 'antigravity', ?2, 'gemini', ?3, \
+                         'ativa', ?4, 0.0, ?5, ?6, ?5, ?5, '', ?7, ?7)",
+            )
+            .bind(PESSOA)
+            .bind(conta_id)
+            .bind(apelido)
+            .bind(gemini_estado)
+            .bind(volta_gm)
+            .bind(uso_gm)
+            .bind(agora)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cenario_producao_quatro_opus_limitadas_e_uma_so_hydrogen_nao_roteia_incompativel() {
+        let b = Bancada::nova().await;
+        let log = b
+            .conectar_no(|nome, _dados| match nome {
+                "sessao.trocar_perfil" => json!({ "sessao_acp_renovada": true }),
+                "sessao.definir" => json!({}),
+                "fila.soltar" => json!({ "retomou": true, "liberados": 1 }),
+                _ => json!({}),
+            })
+            .await;
+
+        let agora = util::agora_unix();
+        let volta_mais_cedo = agora + 48 * 3600;
+        let op_full = opcoes_agy_completo();
+        let op_hydro = opcoes_agy_so_hydrogen();
+
+        // Exatamente o cenário de produção: 4 contas com claude-opus-5-5 em limitado_semanal
+        // + 1 conta ativa (agy-1dd4) com claude_gpt = livre (0%), mas opcoes_json só gemini-4-hydrogen.
+        b.semear_conta_agy(
+            "ct_agy_0a9e",
+            "agy-0a9e",
+            &op_full,
+            "limitado_semanal",
+            Some(agora + 49 * 3600),
+            "livre",
+            1,
+        )
+        .await;
+        b.semear_conta_agy(
+            "ct_agy_7dcc",
+            "agy-7dcc",
+            &op_full,
+            "limitado_semanal",
+            Some(volta_mais_cedo),
+            "livre",
+            2,
+        )
+        .await;
+        b.semear_conta_agy(
+            "ct_agy_8c26",
+            "agy-8c26",
+            &op_full,
+            "limitado_semanal",
+            Some(agora + 144 * 3600),
+            "livre",
+            3,
+        )
+        .await;
+        b.semear_conta_agy(
+            "ct_agy_f844",
+            "agy-f844",
+            &op_full,
+            "limitado_semanal",
+            Some(agora + 50 * 3600),
+            "livre",
+            4,
+        )
+        .await;
+        b.semear_conta_agy(
+            "ct_agy_1dd4",
+            "agy-1dd4",
+            &op_hydro,
+            "livre",
+            None,
+            "livre",
+            5,
+        )
+        .await;
+
+        let pool = b.srv.banco.pool_nucleo();
+
+        // 1) Abertura automática para claude-opus-5-5 NÃO escolhe ct_agy_1dd4.
+        let err_ab =
+            resolver_conta_automatica(pool, PESSOA, NO_ID, "antigravity", Some("claude-opus-5-5"))
+                .await
+                .expect_err("não deve escolher conta que não oferece claude-opus-5-5");
+        assert_eq!(err_ab.codigo, "conta.nenhuma_elegivel");
+        let motivos = err_ab
+            .detalhes
+            .as_ref()
+            .and_then(|d| d["motivos"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            motivos
+                .iter()
+                .any(|m| m.as_str() == Some("ct_agy_1dd4:modelo_nao_oferecido")),
+            "motivos esperavam ct_agy_1dd4:modelo_nao_oferecido, veio: {motivos:?}"
+        );
+
+        // Para gemini-4-hydrogen, ct_agy_1dd4 continua elegível.
+        assert!(
+            conta_elegivel_e_livre_para_modelo(
+                pool,
+                PESSOA,
+                NO_ID,
+                "antigravity",
+                "ct_agy_1dd4",
+                "gemini",
+                Some("gemini-4-hydrogen"),
+                agora,
+            )
+            .await
+        );
+        assert!(
+            !conta_elegivel_e_livre_para_modelo(
+                pool,
+                PESSOA,
+                NO_ID,
+                "antigravity",
+                "ct_agy_1dd4",
+                "claude_gpt",
+                Some("claude-opus-5-5"),
+                agora,
+            )
+            .await
+        );
+
+        // 2) Failover sem lista reserva (M-19): NÃO roteia para ct_agy_1dd4, NÃO troca modelo
+        // silenciosamente e cria espera durável na conta compatível que volta mais cedo (ct_agy_7dcc).
+        let sid = "sess-prod-105478";
+        let sess_val = json!({
+            "sessao": sid,
+            "no": NO_ID,
+            "dono_sessao": PESSOA,
+            "agente": "antigravity",
+            "perfil": nome_perfil_para_conta("ct_agy_0a9e"),
+            "modelo": "claude-opus-5-5",
+            "estado": "parada_no_limite",
+            "motivo": "limite_grupo",
+            "reserva": [],
+        });
+        b.srv.banco.gravar(SESSOES, sid, &sess_val).unwrap();
+        registrar_conta_da_conversa(
+            &b.srv,
+            sid,
+            PESSOA,
+            NO_ID,
+            "antigravity",
+            "ct_agy_0a9e",
+            "padrao",
+        )
+        .await
+        .unwrap();
+
+        let conta_0a9e = resolver_conta_por_id(pool, "ct_agy_0a9e").await.unwrap();
+        let migrou = aplicar_failover_ou_espera(
+            &b.srv,
+            NO_ID,
+            sid,
+            &conta_0a9e,
+            "claude_gpt",
+            "limitado_semanal",
+            Some("claude-opus-5-5"),
+            Some(agora + 49 * 3600),
+        )
+        .await;
+        assert!(
+            !migrou,
+            "sem conta livre que ofereça claude-opus-5-5 e sem reserva, deve aguardar limite"
+        );
+
+        let cmds = log.lock().unwrap().clone();
+        assert!(
+            cmds.iter()
+                .all(|c| c["nome"].as_str() != Some("sessao.trocar_perfil")),
+            "jamais deve mandar sessao.trocar_perfil para conta incompatível: {cmds:?}"
+        );
+        let sess_depois: Value = b.srv.banco.ler(SESSOES, sid).unwrap().unwrap();
+        assert_eq!(
+            sess_depois["modelo"], "claude-opus-5-5",
+            "regra M-19: não trocar modelo silenciosamente"
+        );
+
+        let espera: (String, String, i64) = sqlx::query_as(
+            "SELECT conta_id, motivo_limite, volta_em FROM agenda_esperas_limite \
+              WHERE sessao_id = ?1 AND estado = 'aguardando'",
+        )
+        .bind(sid)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(espera.0, "ct_agy_7dcc");
+        assert_eq!(espera.1, "limitado_semanal");
+        assert_eq!(espera.2, volta_mais_cedo);
+
+        // 3) Failover com reserva explícita `gemini-4-neon`: ignora ct_agy_1dd4 (não oferece neon)
+        // e troca modelo na própria ct_agy_0a9e (que oferece neon e tem gemini livre).
+        let sid_res = "sess-prod-reserva";
+        let sess_res = json!({
+            "sessao": sid_res,
+            "no": NO_ID,
+            "dono_sessao": PESSOA,
+            "agente": "antigravity",
+            "perfil": nome_perfil_para_conta("ct_agy_0a9e"),
+            "modelo": "claude-opus-5-5",
+            "estado": "parada_no_limite",
+            "reserva": [{"agente": "antigravity", "modelo": "gemini-4-neon"}],
+        });
+        b.srv.banco.gravar(SESSOES, sid_res, &sess_res).unwrap();
+        registrar_conta_da_conversa(
+            &b.srv,
+            sid_res,
+            PESSOA,
+            NO_ID,
+            "antigravity",
+            "ct_agy_0a9e",
+            "padrao",
+        )
+        .await
+        .unwrap();
+
+        let migrou_res = aplicar_failover_ou_espera(
+            &b.srv,
+            NO_ID,
+            sid_res,
+            &conta_0a9e,
+            "claude_gpt",
+            "limitado_semanal",
+            Some("claude-opus-5-5"),
+            Some(agora + 49 * 3600),
+        )
+        .await;
+        assert!(
+            migrou_res,
+            "com reserva explícita neon, deve trocar na própria 0a9e"
+        );
+        let sess_res_pos: Value = b.srv.banco.ler(SESSOES, sid_res).unwrap().unwrap();
+        assert_eq!(sess_res_pos["modelo"], "gemini-4-neon");
+        assert_eq!(
+            sess_res_pos["perfil"],
+            nome_perfil_para_conta("ct_agy_0a9e")
+        );
+
+        // 4) Fallback seguro: conta nova ainda sem `opcoes_json` medido (`"{}"`) continua elegível.
+        b.semear_conta_agy("ct_agy_nova", "agy-nova", "{}", "livre", None, "livre", 6)
+            .await;
+        let escolhida =
+            resolver_conta_automatica(pool, PESSOA, NO_ID, "antigravity", Some("claude-opus-5-5"))
+                .await
+                .expect("conta sem opcoes_json medido deve entrar no fallback seguro");
+        assert_eq!(escolhida.conta_id, "ct_agy_nova");
+    }
+
+    #[tokio::test]
+    async fn runtime_erro_opcao_indisponivel_atualiza_perfil_migra_ou_espera_sem_loop() {
+        let b = Bancada::nova().await;
+        let log = b
+            .conectar_no(|nome, _dados| match nome {
+                "sessao.trocar_perfil" => json!({ "sessao_acp_renovada": true }),
+                "fila.soltar" => json!({ "retomou": true, "liberados": 1 }),
+                _ => json!({}),
+            })
+            .await;
+
+        let agora = util::agora_unix();
+        let volta_7dcc = agora + 3600 * 24;
+
+        // Cenário A: `ct_agy_1dd4` ainda sem medição (`"{}"`), `ct_agy_ok01` livre com claude-opus-5-5.
+        b.semear_conta_agy("ct_agy_1dd4", "agy-1dd4", "{}", "livre", None, "livre", 1)
+            .await;
+        b.semear_conta_agy(
+            "ct_agy_ok01",
+            "agy-ok01",
+            &opcoes_agy_completo(),
+            "livre",
+            None,
+            "livre",
+            2,
+        )
+        .await;
+        b.semear_conta_agy(
+            "ct_agy_7dcc",
+            "agy-7dcc",
+            &opcoes_agy_completo(),
+            "limitado_semanal",
+            Some(volta_7dcc),
+            "livre",
+            3,
+        )
+        .await;
+
+        let pool = b.srv.banco.pool_nucleo();
+
+        let sid_a = "sess-erro-migra";
+        let ev_erro_dados = json!({
+            "regra": null,
+            "codigo": "agente.opcao_indisponivel",
+            "mensagem": "O agente não oferece esse valor de modelo.",
+            "pode_repetir": false,
+            "detalhes": {
+                "valor": "claude-opus-5-5",
+                "recurso": "modelo",
+                "oferecidos": ["gemini-helium", "gemini-4-hydrogen"]
+            }
+        });
+        b.srv
+            .banco
+            .gravar(
+                SESSOES,
+                sid_a,
+                &json!({
+                    "sessao": sid_a,
+                    "no": NO_ID,
+                    "dono_sessao": PESSOA,
+                    "agente": "antigravity",
+                    "perfil": nome_perfil_para_conta("ct_agy_1dd4"),
+                    "modelo": "claude-opus-5-5",
+                    "estado": "erro",
+                    "ultimo_erro": ev_erro_dados,
+                    "fila": { "parada": true, "parada_por": "queda", "itens": [{"item": "i1", "texto": "oi"}] },
+                    "reserva": [],
+                }),
+            )
+            .unwrap();
+        registrar_conta_da_conversa(
+            &b.srv,
+            sid_a,
+            PESSOA,
+            NO_ID,
+            "antigravity",
+            "ct_agy_1dd4",
+            "contingencia",
+        )
+        .await
+        .unwrap();
+
+        let ev = json!({
+            "nome": "erro",
+            "sessao": sid_a,
+            "dados": ev_erro_dados,
+        });
+        crate::agentes_contas::processar_eventos_lote_no(&b.srv, NO_ID, &[ev]).await;
+
+        // Aguarda a tarefa spawnada concluir a migração.
+        let mut migrada_para = String::new();
+        for _ in 0..40 {
+            let cid: Option<String> = sqlx::query_scalar(
+                "SELECT conta_id FROM agentes_contas_conversas WHERE sessao_id = ?1",
+            )
+            .bind(sid_a)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+            if cid.as_deref() == Some("ct_agy_ok01") {
+                migrada_para = cid.unwrap();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(migrada_para, "ct_agy_ok01");
+
+        // `opcoes_json` de `ct_agy_1dd4` foi atualizado com os `oferecidos` reais.
+        let op_1dd4: String = sqlx::query_scalar(
+            "SELECT opcoes_json FROM agentes_contas_perfis WHERE conta_id = 'ct_agy_1dd4' AND no_id = ?1",
+        )
+        .bind(NO_ID)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(!crate::reserva_modelos::perfil_oferece_modelo(
+            Some(&op_1dd4),
+            "claude-opus-5-5"
+        ));
+        assert!(crate::reserva_modelos::perfil_oferece_modelo(
+            Some(&op_1dd4),
+            "gemini-helium"
+        ));
+        assert!(crate::reserva_modelos::perfil_oferece_modelo(
+            Some(&op_1dd4),
+            "gemini-4-hydrogen"
+        ));
+
+        // Estado `"erro"` foi liberado para `"livre"` ao soltar a fila, e modelo segue intocado (M-19).
+        let sess_a_pos: Value = b.srv.banco.ler(SESSOES, sid_a).unwrap().unwrap();
+        assert_eq!(sess_a_pos["estado"], "livre");
+        assert_eq!(sess_a_pos["modelo"], "claude-opus-5-5");
+
+        // Cenário B: quando a única conta compatível (`ct_agy_7dcc`) está em limitado_semanal e
+        // `ct_agy_ok01` também bateu limite, o `agente.opcao_indisponivel` na `ct_agy_1dd4`
+        // (via "Soltar fila" em sessão já em `erro`) cria espera em `ct_agy_7dcc` (não em 1dd4)
+        // e NÃO troca o modelo silenciosamente.
+        sqlx::query(
+            "UPDATE agentes_cotas_estado \
+                SET estado_grupo = 'limitado_semanal', uso_semanal_pct = 100.0, \
+                    volta_semanal_em = ?1, volta_efetiva_em = ?1 \
+              WHERE conta_id = 'ct_agy_ok01' AND grupo_cota = 'claude_gpt'",
+        )
+        .bind(agora + 3600 * 72)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        log.lock().unwrap().clear();
+        let sid_b = "sess-erro-espera";
+        b.srv
+            .banco
+            .gravar(
+                SESSOES,
+                sid_b,
+                &json!({
+                    "sessao": sid_b,
+                    "no": NO_ID,
+                    "dono_sessao": PESSOA,
+                    "agente": "antigravity",
+                    "perfil": nome_perfil_para_conta("ct_agy_1dd4"),
+                    "modelo": "claude-opus-5-5",
+                    "estado": "erro",
+                    "ultimo_erro": ev_erro_dados,
+                    "fila": { "parada": true, "parada_por": "queda", "itens": [{"item": "i2", "texto": "oi"}] },
+                    "reserva": [],
+                }),
+            )
+            .unwrap();
+        registrar_conta_da_conversa(
+            &b.srv,
+            sid_b,
+            PESSOA,
+            NO_ID,
+            "antigravity",
+            "ct_agy_1dd4",
+            "contingencia",
+        )
+        .await
+        .unwrap();
+
+        let trav = b.srv.agentes.trava_sessao(sid_b);
+        let _g = trav.lock().await;
+        let soltou = tentar_failover_antes_de_soltar_fila(&b.srv, sid_b, PESSOA).await;
+        drop(_g);
+        assert!(
+            !soltou,
+            "todas as contas com claude-opus-5-5 estão limitadas; deve entrar em espera"
+        );
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "não deve tentar trocar para conta incompatível em loop"
+        );
+        let esp_b: (String, String, i64) = sqlx::query_as(
+            "SELECT conta_id, motivo_limite, volta_em FROM agenda_esperas_limite \
+              WHERE sessao_id = ?1 AND estado = 'aguardando'",
+        )
+        .bind(sid_b)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(esp_b.0, "ct_agy_7dcc");
+        assert_eq!(esp_b.1, "limitado_semanal");
+        assert_eq!(esp_b.2, volta_7dcc);
+
+        // Quando a espera vence, a retomada troca o perfil de `ct_agy_1dd4` para `ct_agy_7dcc`
+        // e libera `estado = "erro"` antes de `fila.soltar`.
+        let trav2 = b.srv.agentes.trava_sessao(sid_b);
+        let _g2 = trav2.lock().await;
+        let retomou =
+            despachar_retomada_sessao_travada(&b.srv, sid_b, PESSOA, "antigravity", "ct_agy_7dcc")
+                .await;
+        drop(_g2);
+        assert!(retomou);
+        let sess_b_pos: Value = b.srv.banco.ler(SESSOES, sid_b).unwrap().unwrap();
+        assert_eq!(sess_b_pos["perfil"], nome_perfil_para_conta("ct_agy_7dcc"));
+        assert_eq!(sess_b_pos["estado"], "livre");
+        assert_eq!(sess_b_pos["modelo"], "claude-opus-5-5");
+
+        // Cenário C: erro `agente.opcao_indisponivel` sem lista `oferecidos` grava restrição
+        // temporária em `agentes_modelos_restricoes`, evitando nova seleção da conta.
+        b.semear_conta_agy("ct_agy_vazio", "agy-vazio", "{}", "livre", None, "livre", 4)
+            .await;
+        let conta_vazio = resolver_conta_por_id(pool, "ct_agy_vazio").await.unwrap();
+        assert!(
+            registrar_modelo_indisponivel_na_conta(
+                pool,
+                NO_ID,
+                &conta_vazio,
+                "claude-opus-5-5",
+                &[],
+                agora,
+            )
+            .await
+        );
+        assert!(modelo_restrito_ativo(pool, "ct_agy_vazio", "claude-opus-5-5", agora).await);
+        assert!(
+            !conta_elegivel_e_livre_para_modelo(
+                pool,
+                PESSOA,
+                NO_ID,
+                "antigravity",
+                "ct_agy_vazio",
+                "claude_gpt",
+                Some("claude-opus-5-5"),
+                agora,
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn failover_troca_perfil_rejeita_definir_opcao_indisponivel_e_tenta_proxima_conta() {
+        let b = Bancada::nova().await;
+        let perfil_atual = Arc::new(Mutex::new(nome_perfil_para_conta("ct_agy_orig")));
+        let pa_c = perfil_atual.clone();
+        let _log = b
+            .conectar_no(move |nome, dados| match nome {
+                "sessao.trocar_perfil" => {
+                    if let Some(p) = dados["perfil"].as_str() {
+                        *pa_c.lock().unwrap() = p.to_owned();
+                    }
+                    json!({ "sessao_acp_renovada": true })
+                }
+                "sessao.definir" => {
+                    let cur = pa_c.lock().unwrap().clone();
+                    if cur == nome_perfil_para_conta("ct_agy_ruim") {
+                        json!({
+                            "ok": false,
+                            "erro": {
+                                "codigo": "agente.opcao_indisponivel",
+                                "mensagem": "O agente não oferece esse valor de modelo.",
+                                "pode_repetir": false,
+                                "detalhes": {
+                                    "recurso": "modelo",
+                                    "valor": "gemini-4-neon",
+                                    "oferecidos": ["gemini-4-hydrogen"]
+                                }
+                            }
+                        })
+                    } else {
+                        json!({})
+                    }
+                }
+                "fila.soltar" => json!({ "retomou": true, "liberados": 1 }),
+                _ => json!({}),
+            })
+            .await;
+
+        let agora = util::agora_unix();
+        b.semear_conta_agy(
+            "ct_agy_orig",
+            "agy-orig",
+            &opcoes_agy_completo(),
+            "limitado_semanal",
+            Some(agora + 48 * 3600),
+            "limitado_semanal",
+            1,
+        )
+        .await;
+        // Ambas com `claude_gpt` limitado e `gemini` livre, sem medição prévia:
+        // o failover cai na reserva `gemini-4-neon`, `ct_agy_ruim` (pos 2) recusa neon em
+        // `sessao.definir` (runtime) e `ct_agy_boaa` (pos 3) aceita.
+        b.semear_conta_agy(
+            "ct_agy_ruim",
+            "agy-ruim",
+            "{}",
+            "limitado_semanal",
+            Some(agora + 48 * 3600),
+            "livre",
+            2,
+        )
+        .await;
+        b.semear_conta_agy(
+            "ct_agy_boaa",
+            "agy-boaa",
+            "{}",
+            "limitado_semanal",
+            Some(agora + 48 * 3600),
+            "livre",
+            3,
+        )
+        .await;
+
+        let pool = b.srv.banco.pool_nucleo();
+        let sid = "sess-def-fallback";
+        b.srv
+            .banco
+            .gravar(
+                SESSOES,
+                sid,
+                &json!({
+                    "sessao": sid,
+                    "no": NO_ID,
+                    "dono_sessao": PESSOA,
+                    "agente": "antigravity",
+                    "perfil": nome_perfil_para_conta("ct_agy_orig"),
+                    "modelo": "claude-opus-5-5",
+                    "estado": "parada_no_limite",
+                    "reserva": [{"agente": "antigravity", "modelo": "gemini-4-neon"}],
+                }),
+            )
+            .unwrap();
+        registrar_conta_da_conversa(
+            &b.srv,
+            sid,
+            PESSOA,
+            NO_ID,
+            "antigravity",
+            "ct_agy_orig",
+            "padrao",
+        )
+        .await
+        .unwrap();
+
+        let conta_orig = resolver_conta_por_id(pool, "ct_agy_orig").await.unwrap();
+        let migrou = aplicar_failover_ou_espera(
+            &b.srv,
+            NO_ID,
+            sid,
+            &conta_orig,
+            "claude_gpt",
+            "limitado_semanal",
+            Some("claude-opus-5-5"),
+            Some(agora + 48 * 3600),
+        )
+        .await;
+        assert!(
+            migrou,
+            "deve descartar ct_agy_ruim e concluir em ct_agy_boaa"
+        );
+
+        let cid_final: String = sqlx::query_scalar(
+            "SELECT conta_id FROM agentes_contas_conversas WHERE sessao_id = ?1",
+        )
+        .bind(sid)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(cid_final, "ct_agy_boaa");
+
+        let op_ruim: String = sqlx::query_scalar(
+            "SELECT opcoes_json FROM agentes_contas_perfis WHERE conta_id = 'ct_agy_ruim' AND no_id = ?1",
+        )
+        .bind(NO_ID)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(!crate::reserva_modelos::perfil_oferece_modelo(
+            Some(&op_ruim),
+            "gemini-4-neon"
+        ));
+        assert!(crate::reserva_modelos::perfil_oferece_modelo(
+            Some(&op_ruim),
+            "gemini-4-hydrogen"
+        ));
     }
 }
