@@ -32,6 +32,7 @@ use nucleo_mcp::mcp::{ContextoChamadaMcp, ContextoExternoMcp, EscopoMcpExterno};
 use serde_json::{Value, json};
 use servico::config::{AreaConfig, Config, Limites, Papel, TipoAtor, Token};
 use servico::nucleo::estado::{ConfigNucleoDominio, NucleoDominio};
+use servico::operador_local as cli;
 use servico::proxies_provedores::{sincronizar_provedor_com, sincronizar_provedor_com_c5};
 use zeroize::Zeroizing;
 use servico::retencao::Retencao;
@@ -40,6 +41,7 @@ use servico::{Srv, montar_app, util};
 use sqlx::Row;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 
 const ANA: &str = "ana";
 const ANA_EMAIL: &str = "ana@exemplo.com";
@@ -1162,4 +1164,403 @@ async fn provedor_ajustes_revisao_cofre_externo_colisao_fallback_e_authz() {
     assert_ne!(corpo_ana["result"]["isError"], true, "admin local deve listar provedores: {corpo_ana}");
     assert!(corpo_ana.to_string().contains("PS Proton A"));
     assert!(corpo_ana.to_string().contains("PS Local B"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operador_local_provedores_redacao_api_key_subcomandos_e_remocao_tx() {
+    let amb = subir().await;
+    let soquete = cli::caminho_soquete(&amb.srv.cfg.pasta_dados);
+    let sock_ouv = cli::abrir_soquete(&soquete).unwrap();
+    let (_parar_tx, parar_rx) = watch::channel(false);
+    tokio::spawn(cli::servir(amb.srv.clone(), sock_ouv, parar_rx));
+    let soquete_s = soquete.to_string_lossy().to_string();
+
+    // 1. CLI recusa --api-key em argv (com ou sem valor) e combinação --senha-stdin + --api-key-stdin.
+    for caso in [
+        vec![
+            "proxy", "conectar-provedor", "--soquete", &soquete_s, "--pessoa", ANA,
+            "--nome", "PS CLI", "--api-key", "PsArgvSegredo777",
+        ],
+        vec![
+            "proxy", "conectar-provedor", "--soquete", &soquete_s, "--pessoa", ANA,
+            "--nome", "PS CLI", "--api-key",
+        ],
+        vec![
+            "proxy", "conectar-provedor", "--soquete", &soquete_s, "--pessoa", ANA,
+            "--senha-stdin", "--api-key-stdin",
+        ],
+    ] {
+        let a: Vec<String> = caso.into_iter().map(str::to_owned).collect();
+        assert!(cli::parsear_args(&a).is_err(), "deveria recusar {a:?}");
+    }
+
+    // 2. Flags booleanos de provedor funcionam sem valor (true) e com valor explícito (false/true).
+    let op_bools = cli::parsear_args(
+        &[
+            "proxy",
+            "conectar-provedor",
+            "--soquete",
+            &soquete_s,
+            "--pessoa",
+            ANA,
+            "--nome",
+            "PS Bools",
+            "--api-key-stdin",
+            "--remover-proxies",
+            "--permitir-agentes-padrao",
+            "--desligar-ausentes",
+            "--sincronizar-agora",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>(),
+    )
+    .expect("flags booleanos sem valor devem ser aceitos");
+    assert_eq!(op_bools.dados.get("api_key_stdin"), Some(&json!(true)));
+    assert_eq!(op_bools.dados.get("remover_proxies"), Some(&json!(true)));
+    assert_eq!(
+        op_bools.dados.get("permitir_agentes_padrao"),
+        Some(&json!(true))
+    );
+    assert_eq!(op_bools.dados.get("desligar_ausentes"), Some(&json!(true)));
+    assert_eq!(op_bools.dados.get("sincronizar_agora"), Some(&json!(true)));
+
+    let op_false = cli::parsear_args(
+        &[
+            "proxy",
+            "conectar-provedor",
+            "--soquete",
+            &soquete_s,
+            "--pessoa",
+            ANA,
+            "--sincronizar-agora",
+            "false",
+            "--testar-apos",
+            "false",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>(),
+    )
+    .expect("flags booleanos com false explícito devem ser aceitos");
+    assert_eq!(
+        op_false.dados.get("sincronizar_agora"),
+        Some(&json!(false))
+    );
+    assert_eq!(op_false.dados.get("testar_apos"), Some(&json!(false)));
+
+    // 3. Conectar provedor via cli_operar_com_entrada (--api-key-stdin) sem vazar chave.
+    let segredo_ok = "PsOperadorSegredo999";
+    let args_conectar: Vec<String> = [
+        "proxy",
+        "conectar-provedor",
+        "--soquete",
+        &soquete_s,
+        "--pessoa",
+        ANA,
+        "--json",
+        "--nome",
+        "PS Operador",
+        "--tipos",
+        "isp,ipv4",
+        "--api-key-stdin",
+        "--permitir-agentes-padrao",
+        "--desligar-ausentes",
+        "--sincronizar-agora",
+        "false",
+        "--testar-apos",
+        "false",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let segredo_stdin = format!("{segredo_ok}\n");
+    let (saida_con, ok_con) = tokio::task::spawn_blocking(move || {
+        let mut cursor = std::io::Cursor::new(segredo_stdin.into_bytes());
+        cli::cli_operar_com_entrada(&args_conectar, &mut cursor)
+    })
+    .await
+    .unwrap()
+    .expect("conectar-provedor via operador_local");
+    assert!(ok_con, "conectar-provedor falhou: {saida_con}");
+    assert!(
+        !saida_con.contains(segredo_ok),
+        "resposta de conectar-provedor não pode conter api_key"
+    );
+    let json_con: Value = serde_json::from_str(&saida_con).unwrap();
+    let prov_id = json_con["resultado"]["provedor"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 4. Subcomandos listar-provedores, provedores e sincronizar-provedor --ensaiar funcionam via operador_local.
+    for sub in ["listar-provedores", "provedores"] {
+        let op = cli::parsear_args(
+            &[
+                "proxy", sub, "--soquete", &soquete_s, "--pessoa", ANA, "--json",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let r = cli::pedir(&soquete, &cli::montar_pedido(&op)).await.unwrap();
+        assert_eq!(r["ok"], true, "{sub}: {r}");
+        assert_eq!(
+            r["resultado"]["provedores"].as_array().unwrap().len(),
+            1,
+            "{sub}: {r}"
+        );
+        assert!(
+            r["resultado"]["provedores_suportados"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
+            "{sub} deve incluir catálogo de provedores"
+        );
+        assert!(!r.to_string().contains(segredo_ok));
+    }
+
+    let op_sync_ens = cli::parsear_args(
+        &[
+            "proxy",
+            "sincronizar-provedor",
+            "--soquete",
+            &soquete_s,
+            "--pessoa",
+            ANA,
+            "--provedor-id",
+            &prov_id,
+            "--ensaiar",
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let r_sync_ens = cli::pedir(&soquete, &cli::montar_pedido(&op_sync_ens))
+        .await
+        .unwrap();
+    assert_eq!(r_sync_ens["ok"], true, "{r_sync_ens}");
+    assert_eq!(r_sync_ens["resultado"]["ensaio"], true);
+    assert_eq!(r_sync_ens["resultado"]["acao"], "sincronizar_provedor");
+
+    // 5. Pedido recusado (acao desconhecida) com dados.api_key (string e não-string) é redigido em registro (eventos.db).
+    let segredo_rec = "PsRecusadoSegredo888";
+    let r_rec = cli::pedir(
+        &soquete,
+        &json!({
+            "v": 1,
+            "grupo": "proxy",
+            "acao": "acao-inexistente",
+            "pessoa": ANA,
+            "ensaiar": false,
+            "dados": { "api_key": segredo_rec }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_rec["ok"], false);
+    assert_eq!(r_rec["status"], 400);
+    assert_eq!(r_rec["erro"]["codigo"], "operador.acao_desconhecida");
+
+    let r_rec_arr = cli::pedir(
+        &soquete,
+        &json!({
+            "v": 1,
+            "grupo": "proxy",
+            "acao": "acao-inexistente",
+            "pessoa": ANA,
+            "ensaiar": false,
+            "dados": { "api_key": [99999111] }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_rec_arr["ok"], false);
+
+    let srv_aud = amb.srv.clone();
+    let registros = tokio::task::spawn_blocking(move || srv_aud.banco.auditoria().unwrap())
+        .await
+        .unwrap();
+    let mut viu_conectar_omitido = false;
+    let mut viu_recusado_omitido = false;
+    for reg in &registros {
+        let txt = reg.to_string();
+        assert!(
+            !txt.contains(segredo_ok),
+            "auditoria vazou api_key aceita: {txt}"
+        );
+        assert!(
+            !txt.contains(segredo_rec),
+            "auditoria vazou api_key recusada: {txt}"
+        );
+        assert!(
+            !txt.contains("99999111"),
+            "auditoria vazou api_key não-string: {txt}"
+        );
+        if reg["grupo"] == "proxy" && reg["acao"] == "conectar-provedor" {
+            assert_eq!(reg["dados"]["api_key"], "<omitido>");
+            viu_conectar_omitido = true;
+        }
+        if reg["grupo"] == "proxy" && reg["acao"] == "acao-inexistente" {
+            assert_eq!(reg["dados"]["api_key"], "<omitido>");
+            viu_recusado_omitido = true;
+        }
+    }
+    assert!(viu_conectar_omitido, "esperava registro de conectar-provedor");
+    assert!(viu_recusado_omitido, "esperava registro de ação recusada");
+
+    // 6. Sincroniza 2 proxies e remove via operador_local com --remover-proxies (bare flag, tudo em BEGIN IMMEDIATE).
+    let l_mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_porta = l_mock.local_addr().unwrap().port();
+    let excluir_no_meio: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let excluir_srv = Arc::clone(&excluir_no_meio);
+    let pool_mock = amb.nucleo.pool_nucleo().clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l_mock.accept().await {
+            let ex = Arc::clone(&excluir_srv);
+            let pm = pool_mock.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let alvo_del = ex.lock().unwrap().take();
+                if let Some(pid_del) = alvo_del {
+                    let _ = sqlx::query("DELETE FROM proxies_provedores WHERE id = ?1")
+                        .bind(&pid_del)
+                        .execute(&pm)
+                        .await;
+                }
+                let body = if path.ends_with("/proxy/list/isp") {
+                    r#"{"status":"success","data":{"items":[
+                      {"id":"op111111aaaa0001","order_number":"OP","ip":"79.127.208.74","port_http":"50100","port_socks":"50101","login":"op_u1","password":"op_p1","country":"Brazil","status":"Active"}
+                    ]},"errors":[]}"#
+                } else {
+                    r#"{"status":"success","data":{"items":[
+                      {"id":"op222222bbbb0002","order_number":"OP","ip":"181.215.11.212","port_http":"50100","port_socks":"50101","login":"op_u2","password":"op_p2","country":"Brazil","status":"Active"}
+                    ]},"errors":[]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    let base_mock = format!("http://proxy-seller.exemplo:{mock_porta}/personal/api/v1");
+
+    let (_, res_sync) = sincronizar_provedor_com(
+        &amb.srv,
+        &amb.nucleo,
+        &prov_id,
+        ANA,
+        false,
+        &base_mock,
+        &DnsPublicoFalso,
+        &ConectorMockLocal(mock_porta),
+        false,
+    )
+    .await
+    .expect("sync via provedor conectado no operador");
+    assert_eq!(res_sync.criados, 2);
+
+    let op_rem = cli::parsear_args(
+        &[
+            "proxy",
+            "remover-provedor",
+            "--soquete",
+            &soquete_s,
+            "--pessoa",
+            ANA,
+            "--provedor-id",
+            &prov_id,
+            "--remover-proxies",
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let r_rem = cli::pedir(&soquete, &cli::montar_pedido(&op_rem))
+        .await
+        .unwrap();
+    assert_eq!(r_rem["ok"], true, "{r_rem}");
+    assert_eq!(r_rem["resultado"]["proxies_removidos"], 2);
+
+    let n_prov: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proxies_provedores")
+        .fetch_one(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+    let n_itens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proxies_provedor_itens")
+        .fetch_one(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+    let n_px: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proxies_conectados")
+        .fetch_one(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+    assert_eq!((n_prov, n_itens, n_px), (0, 0, 0));
+
+    // 7. Corrida sync vs remoção: se o provedor for removido durante o HTTP externo,
+    // sincronizar_provedor_com aborta dentro do BEGIN IMMEDIATE sem deixar proxy órfão.
+    let auth_ana = format!("Bearer {TOK_ANA}");
+    let r_p2 = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies/provedores",
+        &[
+            ("Authorization", &auth_ana),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "prov-race-1"),
+        ],
+        Some(&json!({
+            "provedor": "proxy_seller",
+            "nome": "PS Corrida",
+            "api_key": segredo_ok,
+            "tipos": ["isp"],
+            "sincronizar_agora": false
+        })),
+    )
+    .await;
+    assert_eq!(r_p2.status, 201, "{}", r_p2.bruto);
+    let prov_race_id = r_p2.json["provedor"]["id"].as_str().unwrap().to_owned();
+    *excluir_no_meio.lock().unwrap() = Some(prov_race_id.clone());
+
+    let err_race = sincronizar_provedor_com(
+        &amb.srv,
+        &amb.nucleo,
+        &prov_race_id,
+        ANA,
+        false,
+        &base_mock,
+        &DnsPublicoFalso,
+        &ConectorMockLocal(mock_porta),
+        false,
+    )
+    .await
+    .expect_err("sync deve falhar com 404 se provedor foi removido durante a chamada HTTP");
+    assert_eq!(err_race.status, 404);
+
+    let n_px_race: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proxies_conectados")
+        .fetch_one(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+    let n_it_race: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proxies_provedor_itens")
+        .fetch_one(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+    assert_eq!(
+        (n_px_race, n_it_race),
+        (0, 0),
+        "sync concorrente com remoção não pode criar proxy órfão"
+    );
 }

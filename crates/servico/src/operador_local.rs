@@ -148,8 +148,8 @@ pub const USO_OPERAR: &str = "uso:
   servico operar mcp-token revogar --id <token_id>
   servico operar servidor listar|criar|atualizar|remover|sondar-host-key|confirmar-chave|sondar|permissoes
       (criar gera Ed25519 no Cofre por padrão; importada usa --chave-privada-stdin, nunca argumento)
-  servico operar proxy listar|criar|atualizar|remover|testar|testar-todos
-      (senha via --senha-stdin, --senha-cofre ou --senha-env-arquivo + --senha-env-chave)
+  servico operar proxy listar|criar|atualizar|remover|testar|testar-todos|listar-provedores|provedores|conectar-provedor|sincronizar-provedor|remover-provedor
+      (senha via --senha-stdin, --senha-cofre ou --senha-env-arquivo + --senha-env-chave; api_key via --api-key-stdin, --chave-cofre-id, --chave-cofre-nome ou --api-key-env-arquivo + --api-key-env-chave)
   servico operar no renomear --no <no_id> (--nome <nome> | --limpar)   (nome de exibição; --limpar volta ao hostname)
   servico operar rotina webhook --slug <slug>   (token só nesta saída; rodar de novo gira e invalida o anterior)
   servico operar conversa arquivar --conversa <id>   (só nascendo, sem sessão, itens em erro/cancelado)
@@ -290,14 +290,27 @@ async fn atender(srv: Arc<Srv>, s: UnixStream) {
     let _ = escrita.shutdown().await;
 }
 
-/// Zera e troca por `<omitido>` o segredo do pedido (`cofre gravar`) depois da ação: nada
-/// adiante (auditoria, resposta) o vê.
+/// Campos de segredo em `pedido["dados"]` que nunca podem permanecer em memória nem ir à auditoria.
+const CAMPOS_SEGREDOS: &[&str] = &[
+    "valor",
+    "senha",
+    "api_key",
+    "chave_privada",
+    "passphrase",
+    "cf_access_client_secret",
+    "cf_access_token",
+];
+
+/// Zera e troca por `<omitido>` os segredos do pedido depois da ação: nada adiante
+/// (auditoria, resposta) os vê.
 fn apagar_valor(pedido: &mut Value) {
     if let Some(obj) = pedido.get_mut("dados").and_then(Value::as_object_mut) {
-        for campo in ["valor", "senha", "chave_privada", "passphrase"] {
-            if let Some(Value::String(v)) = obj.get_mut(campo) {
-                v.zeroize();
-                *v = "<omitido>".to_owned();
+        for campo in CAMPOS_SEGREDOS {
+            if let Some(v) = obj.get_mut(*campo) {
+                if let Value::String(s) = v {
+                    s.zeroize();
+                }
+                *v = Value::String("<omitido>".to_owned());
             }
         }
     }
@@ -323,33 +336,27 @@ fn nomes_do_env(bruto: &str) -> Vec<String> {
 /// caminho de pasta de login, `C10-05`).
 async fn auditar(srv: &Arc<Srv>, pedido: &Value, r: Result<&Value, &ErroApi>) {
     let mut dados = pedido["dados"].clone();
-    if let Some(o) = dados.as_object_mut()
-        && o.contains_key("caminho")
-    {
-        o.insert("caminho".to_owned(), json!("<omitido>"));
-    }
-    if let Some(o) = dados.as_object_mut()
-        && o.contains_key("valor")
-    {
-        o.insert("valor".to_owned(), json!("<omitido>"));
-    }
-    if let Some(o) = dados.as_object_mut()
-        && let Some(e) = o.get("env").and_then(Value::as_str)
-    {
-        let nomes = nomes_do_env(e);
-        o.insert("env".to_owned(), json!(nomes));
-    }
-    if let Some(o) = dados.as_object_mut()
-        && let Some(m) = o.get("manifesto").and_then(Value::as_str)
-    {
-        let resumo = format!("sha256:{}", util::sha256_hex(m.as_bytes()));
-        o.insert("manifesto".to_owned(), json!(resumo));
-    }
-    if let Some(o) = dados.as_object_mut()
-        && let Some(p) = o.get("prompt").and_then(Value::as_str)
-    {
-        let resumo = format!("sha256:{}", util::sha256_hex(p.as_bytes()));
-        o.insert("prompt".to_owned(), json!(resumo));
+    if let Some(o) = dados.as_object_mut() {
+        if o.contains_key("caminho") {
+            o.insert("caminho".to_owned(), json!("<omitido>"));
+        }
+        for campo in CAMPOS_SEGREDOS {
+            if o.contains_key(*campo) {
+                o.insert((*campo).to_owned(), json!("<omitido>"));
+            }
+        }
+        if let Some(e) = o.get("env").and_then(Value::as_str) {
+            let nomes = nomes_do_env(e);
+            o.insert("env".to_owned(), json!(nomes));
+        }
+        if let Some(m) = o.get("manifesto").and_then(Value::as_str) {
+            let resumo = format!("sha256:{}", util::sha256_hex(m.as_bytes()));
+            o.insert("manifesto".to_owned(), json!(resumo));
+        }
+        if let Some(p) = o.get("prompt").and_then(Value::as_str) {
+            let resumo = format!("sha256:{}", util::sha256_hex(p.as_bytes()));
+            o.insert("prompt".to_owned(), json!(resumo));
+        }
     }
     let (resultado, codigo) = match r {
         Ok(_) => ("ok", String::new()),
@@ -496,7 +503,17 @@ async fn tratar(srv: &Arc<Srv>, pedido: &Value) -> Result<Value, ErroApi> {
             )
             | (
                 "proxy",
-                "listar" | "criar" | "atualizar" | "remover" | "testar" | "testar-todos"
+                "listar"
+                    | "criar"
+                    | "atualizar"
+                    | "remover"
+                    | "testar"
+                    | "testar-todos"
+                    | "listar-provedores"
+                    | "provedores"
+                    | "conectar-provedor"
+                    | "sincronizar-provedor"
+                    | "remover-provedor"
             )
     );
     if !conhecida {
@@ -1097,9 +1114,14 @@ const CAMPOS_BOOLEANOS: &[&str] = &[
     "permitir-loopback",
     "usuario-restrito-ro",
     "senha-stdin",
+    "api-key-stdin",
     "chave-privada-stdin",
     "desabilitar",
     "bloquear-agentes",
+    "remover-proxies",
+    "permitir-agentes-padrao",
+    "desligar-ausentes",
+    "sincronizar-agora",
 ];
 
 /// Teto do valor lido da entrada padrão em `cofre gravar` (o C5 aceita até 8 KiB numa linha).
@@ -1236,27 +1258,42 @@ pub fn parsear_args(args: &[String]) -> Result<OpcoesOperar, String> {
             "ensaiar" => op.ensaiar = true,
             "json" => op.json = true,
             n if CAMPOS_BOOLEANOS.contains(&n) => {
-                op.dados.insert(n.replace('-', "_"), Value::Bool(true));
+                let val = match args.get(i + 1).map(String::as_str) {
+                    Some("true" | "1") => {
+                        i += 1;
+                        true
+                    }
+                    Some("false" | "0") => {
+                        i += 1;
+                        false
+                    }
+                    _ => true,
+                };
+                op.dados.insert(n.replace('-', "_"), Value::Bool(val));
             }
             n => {
                 if n.is_empty() || !n.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
                     return Err(format!("opção inválida: {flag}\n{USO_OPERAR}"));
+                }
+                if matches!(
+                    n,
+                    "valor"
+                        | "senha"
+                        | "api-key"
+                        | "chave-privada"
+                        | "passphrase"
+                        | "cf-access-client-secret"
+                        | "cf-access-token"
+                ) {
+                    return Err(format!(
+                        "--{n} não existe: segredo vem só pela entrada padrão (--senha-stdin / --api-key-stdin / --chave-privada-stdin / cofre gravar), --senha-cofre, --chave-cofre-id, --chave-cofre-nome, --api-key-env-arquivo ou --cf-access-token-cofre-id.\n{USO_OPERAR}"
+                    ));
                 }
                 i += 1;
                 let Some(valor) = args.get(i) else {
                     return Err(format!("{flag} exige um valor.\n{USO_OPERAR}"));
                 };
                 match n {
-                    "valor"
-                    | "senha"
-                    | "chave-privada"
-                    | "passphrase"
-                    | "cf-access-client-secret"
-                    | "cf-access-token" => {
-                        return Err(format!(
-                            "--{n} não existe: segredo vem só pela entrada padrão (--senha-stdin / --chave-privada-stdin / cofre gravar), --senha-cofre ou --cf-access-token-cofre-id.\n{USO_OPERAR}"
-                        ));
-                    }
                     "config" => op.config = Some(PathBuf::from(valor)),
                     "soquete" => op.soquete = Some(PathBuf::from(valor)),
                     "pessoa" => op.pessoa = valor.clone(),
@@ -1293,6 +1330,14 @@ pub fn parsear_args(args: &[String]) -> Result<OpcoesOperar, String> {
             }
         }
         i += 1;
+    }
+    if op.grupo == "proxy"
+        && op.dados.get("senha_stdin") == Some(&Value::Bool(true))
+        && op.dados.get("api_key_stdin") == Some(&Value::Bool(true))
+    {
+        return Err(format!(
+            "proxy: use --senha-stdin ou --api-key-stdin, não os dois.\n{USO_OPERAR}"
+        ));
     }
     if op.grupo == "rotina" && op.acao == "editar" {
         let prompt_stdin = op.dados.get("prompt_stdin") == Some(&Value::Bool(true));
@@ -1396,10 +1441,14 @@ fn resumo_texto(op: &OpcoesOperar, r: &Value) -> String {
 /// `cofre gravar` lê o valor da entrada padrão (num terminal, sem eco).
 pub fn cli_operar(args: &[String]) -> Result<(String, bool), String> {
     use std::io::IsTerminal as _;
-    if args.first().map(String::as_str) == Some("cofre")
-        && args.get(1).map(String::as_str) == Some("gravar")
-        && std::io::stdin().is_terminal()
-    {
+    let ler_terminal_sem_eco = std::io::stdin().is_terminal()
+        && ((args.first().map(String::as_str) == Some("cofre")
+            && args.get(1).map(String::as_str) == Some("gravar"))
+            || (args.first().map(String::as_str) == Some("proxy")
+                && args
+                    .iter()
+                    .any(|a| a == "--senha-stdin" || a == "--api-key-stdin")));
+    if ler_terminal_sem_eco {
         return cli_operar_com_leitores(args, ler_valor_do_terminal, || {
             Err("rotina editar não usa leitura sem eco.".to_owned())
         });
@@ -1455,6 +1504,15 @@ fn cli_operar_com_leitores(
         if let Some(d) = pedido["dados"].as_object_mut() {
             d.remove("senha_stdin");
             d.insert("senha".to_owned(), Value::String(valor.as_str().to_owned()));
+        }
+    } else if op.grupo == "proxy" && op.dados.get("api_key_stdin") == Some(&Value::Bool(true)) {
+        let valor = ler_valor()?;
+        if let Some(d) = pedido["dados"].as_object_mut() {
+            d.remove("api_key_stdin");
+            d.insert(
+                "api_key".to_owned(),
+                Value::String(valor.as_str().to_owned()),
+            );
         }
     }
     if op.grupo == "servidor" && op.dados.get("chave_privada_stdin") == Some(&Value::Bool(true)) {

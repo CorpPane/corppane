@@ -1167,6 +1167,18 @@ pub async fn sincronizar_provedor_com_c5(
         .await
         .map_err(|e| ErroApi::interno(&format!("proxies sync tx: {e}")))?;
 
+    let ainda_existe: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM proxies_provedores WHERE id = ?1 LIMIT 1")
+            .bind(&prov.id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| ErroApi::interno(&format!("proxies_provedores conferir tx: {e}")))?;
+    if ainda_existe.is_none() {
+        return Err(ErroApi::nao_encontrado(
+            "Provedor de proxy foi removido durante a sincronização.",
+        ));
+    }
+
     // Carrega vínculos já existentes deste provedor (item_externo_id -> proxy_id).
     let prev_rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT item_externo_id, proxy_id FROM proxies_provedor_itens WHERE provedor_id = ?1",
@@ -1886,22 +1898,28 @@ async fn remover_provedor_interno(
     remover_proxies: bool,
 ) -> Result<usize, ErroApi> {
     let pool = &nucleo.bancos.nucleo.pool;
-    let atual = obter_provedor_db(pool, id)
-        .await?
-        .ok_or_else(|| ErroApi::nao_encontrado("Provedor de proxy não encontrado."))?;
-    let proxy_ids: Vec<String> =
-        sqlx::query_scalar("SELECT proxy_id FROM proxies_provedor_itens WHERE provedor_id = ?1")
-            .bind(&atual.id)
-            .fetch_all(pool)
-            .await
-            .map_err(|e| ErroApi::interno(&format!("proxies_provedor_itens listar rem: {e}")))?;
-
     let mut tx = pool
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|e| ErroApi::interno(&format!("proxies_provedores del tx: {e}")))?;
+
+    let prov_id: String =
+        sqlx::query_scalar("SELECT id FROM proxies_provedores WHERE id = ?1 LIMIT 1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| ErroApi::interno(&format!("proxies_provedores obter rem: {e}")))?
+            .ok_or_else(|| ErroApi::nao_encontrado("Provedor de proxy não encontrado."))?;
+
+    let proxy_ids: Vec<String> =
+        sqlx::query_scalar("SELECT proxy_id FROM proxies_provedor_itens WHERE provedor_id = ?1")
+            .bind(&prov_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| ErroApi::interno(&format!("proxies_provedor_itens listar rem: {e}")))?;
+
     sqlx::query("DELETE FROM proxies_provedor_itens WHERE provedor_id = ?1")
-        .bind(&atual.id)
+        .bind(&prov_id)
         .execute(&mut *tx)
         .await
         .map_err(|e| ErroApi::interno(&format!("proxies_provedor_itens del: {e}")))?;
@@ -1920,7 +1938,7 @@ async fn remover_provedor_interno(
         }
     }
     sqlx::query("DELETE FROM proxies_provedores WHERE id = ?1")
-        .bind(&atual.id)
+        .bind(&prov_id)
         .execute(&mut *tx)
         .await
         .map_err(|e| ErroApi::interno(&format!("proxies_provedores del: {e}")))?;

@@ -4838,7 +4838,11 @@ pub(crate) async fn operar_proxy(
         }
         "listar-provedores" | "provedores" => {
             let provedores = crate::proxies_provedores::listar_provedores_json(&pool).await?;
-            Ok(json!({ "ok": true, "provedores": provedores }))
+            Ok(json!({
+                "ok": true,
+                "provedores": provedores,
+                "provedores_suportados": crate::proxies_provedores::catalogo_provedores_suportados_json(),
+            }))
         }
         "conectar-provedor" | "sincronizar-provedor" | "remover-provedor" => {
             let acao_mcp = match acao {
@@ -4866,13 +4870,20 @@ pub(crate) async fn operar_proxy(
                 area_trabalho: nucleo.area_casa.clone(),
                 eh_rotina: false,
             };
-            let (titulo, previa, params_san, carga) =
-                crate::proxies_provedores::preparar_mutacao_admin_chat_provedor(
-                    srv, &chamador, acao_mcp, &norm,
-                )
-                .await
-                .map_err(recusa_para_erro_api)?;
+            let prep = crate::proxies_provedores::preparar_mutacao_admin_chat_provedor(
+                srv, &chamador, acao_mcp, &norm,
+            )
+            .await;
+            if let Some(Value::String(s)) = norm.get_mut("api_key") {
+                use zeroize::Zeroize as _;
+                s.zeroize();
+            }
+            let (titulo, previa, params_san, mut carga) = prep.map_err(recusa_para_erro_api)?;
             if ensaiar {
+                if let Some(Value::String(s)) = carga.get_mut("api_key") {
+                    use zeroize::Zeroize as _;
+                    s.zeroize();
+                }
                 return Ok(json!({
                     "ok": true,
                     "ensaio": true,
@@ -4882,11 +4893,15 @@ pub(crate) async fn operar_proxy(
                     "parametros": params_san,
                 }));
             }
-            crate::proxies_provedores::executar_mutacao_admin_chat_provedor(
+            let res = crate::proxies_provedores::executar_mutacao_admin_chat_provedor(
                 srv, &chamador, acao_mcp, &carga,
             )
-            .await
-            .map_err(recusa_para_erro_api)
+            .await;
+            if let Some(Value::String(s)) = carga.get_mut("api_key") {
+                use zeroize::Zeroize as _;
+                s.zeroize();
+            }
+            res.map_err(recusa_para_erro_api)
         }
         outro => Err(ErroApi::novo(
             400,
