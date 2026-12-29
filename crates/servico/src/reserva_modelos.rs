@@ -23,7 +23,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nucleo_equipe::benchmarks::{ContaDaPessoa, OpcaoDaConta, OpcoesAgente};
+use nucleo_equipe::benchmarks::{
+    ContaDaPessoa, EntradaRanking, FuncionarioModeloRef, OpcaoDaConta, OpcoesAgente,
+    benchmark_padrao, normalizar_id_modelo,
+};
 use nucleo_equipe::empresa::TrocaAplicada;
 use nucleo_fundacao::Recusa;
 use serde_json::{Value, json};
@@ -215,6 +218,216 @@ pub async fn conta_da_pessoa(
     })
 }
 
+/// Versão de [`conta_da_pessoa`] restrita às contas ativas e perfis prontos para abertura
+/// naquele nó (ou em qualquer nó quando `no_id` é `None`). Contas pausadas, inativas ou perfis em
+/// erro não entram e não anunciam modelos fantasmas; se houver ao menos uma conta elegível sem
+/// medição de modelos (`opcoes_json` vazio/ausente), o provedor segue sem restrição de lista.
+pub async fn conta_da_pessoa_para_abertura(
+    pool: &SqlitePool,
+    pessoa: &str,
+    no_id: Option<&str>,
+) -> Result<ContaDaPessoa, Recusa> {
+    let linhas = sqlx::query(
+        "SELECT a.provedor AS provedor, f.opcoes_json AS opcoes_json \
+           FROM agentes_contas_alcance a \
+           JOIN agentes_contas c ON c.conta_id = a.conta_id \
+           LEFT JOIN agentes_contas_perfis f ON f.conta_id = a.conta_id \
+                                       AND f.estado_local = 'pronto' \
+                                       AND (?2 IS NULL OR f.no_id = ?2) \
+          WHERE a.pessoa = ?1 \
+            AND c.ciclo != 'removendo' \
+            AND c.pausada = 0 \
+            AND c.estado_conta = 'ativa' \
+            AND (c.escopo_conta != 'pessoal' OR c.dono_pessoa = ?1) \
+            AND (c.tipo IN ('sem_conta', 'chave_api') OR f.conta_id IS NOT NULL)",
+    )
+    .bind(pessoa)
+    .bind(no_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| Recusa::erro_interno(format!("ler as contas ativas da pessoa: {e}")))?;
+    let mut provedores = HashSet::new();
+    let mut por_provedor: HashMap<String, OpcoesAgente> = HashMap::new();
+    let mut sem_medicao: HashSet<String> = HashSet::new();
+    for l in linhas {
+        let provedor: String = l
+            .try_get("provedor")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        let cru: Option<String> = l
+            .try_get("opcoes_json")
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        provedores.insert(provedor.clone());
+        let ids_modelos = cru
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .map(|v| {
+                let ids = crate::modelos_descoberta::extrair_modelos_de_opcoes_json(&v);
+                let esfs = extrair_esforcos_de_opcoes_json(&v);
+                (ids, esfs)
+            });
+        let Some((ids_modelos, esforcos)) = ids_modelos.filter(|(ids, _)| !ids.is_empty()) else {
+            sem_medicao.insert(provedor);
+            continue;
+        };
+        let ag = por_provedor.entry(provedor).or_default();
+        for id in ids_modelos {
+            if !ag.modelos.iter().any(|x| x.valor == id) {
+                ag.modelos.push(OpcaoDaConta {
+                    valor: id.clone(),
+                    nome: id,
+                });
+            }
+        }
+        for esf in esforcos {
+            if !ag.esforcos.iter().any(|x| x.valor == esf.valor) {
+                ag.esforcos.push(esf);
+            }
+        }
+    }
+    for prov in sem_medicao {
+        por_provedor.remove(&prov);
+    }
+    Ok(ContaDaPessoa {
+        opcoes: por_provedor,
+        provedores,
+    })
+}
+
+/// Verdadeiro apenas quando existem contas ativas/prontas com `opcoes_json` medido (lista não
+/// vazia de modelos) e nenhuma delas oferece `modelo` via [`crate::modelos_descoberta::perfil_oferece_modelo`].
+/// Quando não há contas ou alguma conta elegível não tem lista medida, devolve `false` (sem falso
+/// positivo).
+fn modelo_ausente_nos_perfis(perfis: &[Option<String>], provedor: &str, modelo: &str) -> bool {
+    if perfis.is_empty() || modelo.trim().is_empty() {
+        return false;
+    }
+    let mut tem_medicao = false;
+    for opcoes in perfis {
+        let tem_lista_medida = opcoes
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .is_some_and(|v| {
+                !crate::modelos_descoberta::extrair_modelos_de_opcoes_json(&v).is_empty()
+            });
+        if tem_lista_medida {
+            tem_medicao = true;
+        }
+        if crate::modelos_descoberta::perfil_oferece_modelo(opcoes.as_deref(), provedor, modelo) {
+            return false;
+        }
+    }
+    tem_medicao
+}
+
+/// Carrega os `opcoes_json` das contas ativas e perfis prontos da pessoa, agrupados por provedor.
+async fn perfis_ativos_por_provedor(
+    pool: &SqlitePool,
+    pessoa: &str,
+    no_id: Option<&str>,
+    provedor_opt: Option<&str>,
+) -> HashMap<String, Vec<Option<String>>> {
+    let Ok(linhas) = sqlx::query(
+        "SELECT a.provedor AS provedor, f.opcoes_json AS opcoes_json \
+           FROM agentes_contas_alcance a \
+           JOIN agentes_contas c ON c.conta_id = a.conta_id \
+           LEFT JOIN agentes_contas_perfis f ON f.conta_id = a.conta_id \
+                                       AND f.estado_local = 'pronto' \
+                                       AND (?2 IS NULL OR f.no_id = ?2) \
+          WHERE a.pessoa = ?1 \
+            AND (?3 IS NULL OR a.provedor = ?3) \
+            AND c.ciclo != 'removendo' \
+            AND c.pausada = 0 \
+            AND c.estado_conta = 'ativa' \
+            AND (c.escopo_conta != 'pessoal' OR c.dono_pessoa = ?1) \
+            AND (c.tipo IN ('sem_conta', 'chave_api') OR f.conta_id IS NOT NULL)",
+    )
+    .bind(pessoa)
+    .bind(no_id)
+    .bind(provedor_opt)
+    .fetch_all(pool)
+    .await
+    else {
+        return HashMap::new();
+    };
+    let mut mapa: HashMap<String, Vec<Option<String>>> = HashMap::new();
+    for l in linhas {
+        let Ok(provedor) = l.try_get::<String, _>("provedor") else {
+            continue;
+        };
+        let opcoes: Option<String> = l.try_get("opcoes_json").ok().flatten();
+        mapa.entry(provedor).or_default().push(opcoes);
+    }
+    mapa
+}
+
+/// Confere se `provedor/modelo` está comprovadamente ausente das medições `opcoes_json` de todas
+/// as contas ativas e perfis prontos da pessoa no nó `no_id` (ou em todos os nós se `None`).
+pub async fn modelo_ausente_em_opcoes_medidas(
+    pool: &SqlitePool,
+    pessoa: &str,
+    no_id: Option<&str>,
+    provedor: &str,
+    modelo: &str,
+) -> bool {
+    let prov = provedor.trim();
+    let mod_id = modelo.trim();
+    if prov.is_empty() || mod_id.is_empty() || !crate::agentes_catalogo::provedor_valido(prov) {
+        return false;
+    }
+    let mapa = perfis_ativos_por_provedor(pool, pessoa, no_id, Some(prov)).await;
+    mapa.get(prov)
+        .is_some_and(|perfis| modelo_ausente_nos_perfis(perfis, prov, mod_id))
+}
+
+/// Chaves `<provedor>:<modelo>` do ranking da especialidade (e padrão/fallback do funcionário)
+/// comprovadamente ausentes de `opcoes_json` nas contas ativas/prontas da pessoa, para entrar em
+/// `limitados` antes da escolha inicial (`resolver_modelo`).
+pub async fn modelos_ausentes_no_ranking(
+    pool: &SqlitePool,
+    pessoa: &str,
+    no_id: Option<&str>,
+    func: &FuncionarioModeloRef,
+    rankings: &HashMap<String, Vec<EntradaRanking>>,
+) -> HashSet<String> {
+    let padrao;
+    let base: &[EntradaRanking] = match rankings.get(&func.especialidade) {
+        Some(v) => v.as_slice(),
+        None => {
+            padrao = benchmark_padrao(&func.especialidade).1;
+            padrao.as_slice()
+        }
+    };
+    let mapa = perfis_ativos_por_provedor(pool, pessoa, no_id, None).await;
+    let mut saida = HashSet::new();
+    let candidatos = base
+        .iter()
+        .map(|e| (e.harness.as_str(), e.modelo.as_str()))
+        .chain([
+            (func.harness.as_str(), func.modelo.as_str()),
+            (
+                func.fallback_harness.as_str(),
+                func.fallback_modelo.as_str(),
+            ),
+        ]);
+    for (h, m) in candidatos {
+        let prov = h.trim();
+        let mod_id = m.trim();
+        if prov.is_empty() || mod_id.is_empty() {
+            continue;
+        }
+        if let Some(perfis) = mapa.get(prov)
+            && modelo_ausente_nos_perfis(perfis, prov, mod_id)
+        {
+            let m_norm = normalizar_id_modelo(Some(mod_id));
+            if !m_norm.is_empty() {
+                saida.insert(format!("{prov}:{m_norm}"));
+            }
+            saida.insert(format!("{prov}:{mod_id}"));
+        }
+    }
+    saida
+}
+
 /// Calcula a lista ordenada de reservas `(agente, modelo, esforco)` antes mesmo de a sessão
 /// nascer, usada como fallback de abertura quando o agente/modelo primário está sem conta livre.
 #[allow(clippy::too_many_arguments)]
@@ -230,7 +443,7 @@ pub async fn opcoes_reserva_para_abertura(
     let Some(n) = srv.nucleo() else {
         return Vec::new();
     };
-    let Ok(conta) = conta_da_pessoa(n.pool_nucleo(), pessoa, no_opt).await else {
+    let Ok(conta) = conta_da_pessoa_para_abertura(n.pool_nucleo(), pessoa, no_opt).await else {
         return Vec::new();
     };
     let Ok(lista) = n
@@ -476,5 +689,268 @@ pub async fn registrar_e_avisar_troca(
             util::registrar(&format!("aviso da troca de modelo não entrou ({sessao})"));
             None
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod testes {
+    use super::*;
+    use nucleo_equipe::benchmarks::{OpcoesResolverModelo, PerfilBenchmark, resolver_modelo};
+
+    async fn pool_contas_teste() -> SqlitePool {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query(
+            "CREATE TABLE agentes_contas (\
+                conta_id TEXT PRIMARY KEY, \
+                escopo_conta TEXT NOT NULL, \
+                dono_pessoa TEXT, \
+                provedor TEXT NOT NULL, \
+                tipo TEXT NOT NULL, \
+                pausada INTEGER NOT NULL DEFAULT 0, \
+                estado_conta TEXT NOT NULL DEFAULT 'ativa', \
+                ciclo TEXT NOT NULL DEFAULT 'vigente'\
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE agentes_contas_alcance (\
+                conta_id TEXT NOT NULL, \
+                pessoa TEXT NOT NULL, \
+                provedor TEXT NOT NULL\
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE agentes_contas_perfis (\
+                conta_id TEXT NOT NULL, \
+                no_id TEXT NOT NULL, \
+                estado_local TEXT NOT NULL, \
+                opcoes_json TEXT\
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn modelo_ausente_em_opcoes_medidas_e_ranking_ignoram_gemini_helium_e_contas_em_erro() {
+        let pool = pool_contas_teste().await;
+
+        let opcoes_pronto = json!({
+            "config": [{
+                "id": "model",
+                "category": "model",
+                "options": [
+                    {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                    {"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}
+                ]
+            }]
+        })
+        .to_string();
+        let opcoes_erro_velho = json!({
+            "modelos": ["gemini-helium", "gemini-4-neon"]
+        })
+        .to_string();
+
+        // Conta ativa e pronta no nó Casa: só tem neon e hydrogen.
+        sqlx::query(
+            "INSERT INTO agentes_contas (conta_id, escopo_conta, dono_pessoa, provedor, tipo, pausada, estado_conta, ciclo) \
+             VALUES ('ct_ag_pronta', 'pessoal', 'leo', 'antigravity', 'login_assinatura', 0, 'ativa', 'vigente')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agentes_contas_alcance (conta_id, pessoa, provedor) \
+             VALUES ('ct_ag_pronta', 'leo', 'antigravity')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agentes_contas_perfis (conta_id, no_id, estado_local, opcoes_json) \
+             VALUES ('ct_ag_pronta', 'no-casa', 'pronto', ?1)",
+        )
+        .bind(&opcoes_pronto)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Conta em erro com `opcoes_json` antigo citando `gemini-helium`: não pode mascarar a ausência.
+        sqlx::query(
+            "INSERT INTO agentes_contas (conta_id, escopo_conta, dono_pessoa, provedor, tipo, pausada, estado_conta, ciclo) \
+             VALUES ('ct_ag_quebrada', 'pessoal', 'leo', 'antigravity', 'login_assinatura', 0, 'indisponivel', 'vigente')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agentes_contas_alcance (conta_id, pessoa, provedor) \
+             VALUES ('ct_ag_quebrada', 'leo', 'antigravity')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agentes_contas_perfis (conta_id, no_id, estado_local, opcoes_json) \
+             VALUES ('ct_ag_quebrada', 'no-casa', 'erro', ?1)",
+        )
+        .bind(&opcoes_erro_velho)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(
+            modelo_ausente_em_opcoes_medidas(
+                &pool,
+                "leo",
+                Some("no-casa"),
+                "antigravity",
+                "gemini-helium"
+            )
+            .await
+        );
+        assert!(
+            !modelo_ausente_em_opcoes_medidas(
+                &pool,
+                "leo",
+                Some("no-casa"),
+                "antigravity",
+                "gemini-4-neon"
+            )
+            .await
+        );
+        assert!(
+            !modelo_ausente_em_opcoes_medidas(
+                &pool,
+                "leo",
+                Some("no-casa"),
+                "antigravity",
+                "gemini-4-hydrogen"
+            )
+            .await
+        );
+
+        let conta = conta_da_pessoa_para_abertura(&pool, "leo", Some("no-casa"))
+            .await
+            .unwrap();
+        let mods_ag: Vec<&str> = conta
+            .opcoes
+            .get("antigravity")
+            .unwrap()
+            .modelos
+            .iter()
+            .map(|m| m.valor.as_str())
+            .collect();
+        assert!(!mods_ag.contains(&"gemini-helium"), "{mods_ag:?}");
+        assert!(mods_ag.contains(&"gemini-4-neon"), "{mods_ag:?}");
+        assert!(mods_ag.contains(&"gemini-4-hydrogen"), "{mods_ag:?}");
+
+        let func = FuncionarioModeloRef {
+            papel: "especialista".to_owned(),
+            especialidade: "copy_conteudo".to_owned(),
+            modo_modelo: "benchmark".to_owned(),
+            harness: "claude".to_owned(),
+            modelo: "sonnet".to_owned(),
+            esforco: "high".to_owned(),
+            conta: String::new(),
+            fallback_harness: String::new(),
+            fallback_modelo: String::new(),
+        };
+        let mut rankings = HashMap::new();
+        rankings.insert(
+            "copy_conteudo".to_owned(),
+            vec![
+                EntradaRanking {
+                    harness: "antigravity".to_owned(),
+                    modelo: "gemini-helium".to_owned(),
+                    esforco: "xhigh".to_owned(),
+                    esforco_economico: Some("medium".to_owned()),
+                    nome: "Gemini Helium".to_owned(),
+                    score: 65.3,
+                    elo: None,
+                    preco_in: None,
+                    preco_out: None,
+                    motivo: "top1".to_owned(),
+                    fixado: None,
+                },
+                EntradaRanking {
+                    harness: "antigravity".to_owned(),
+                    modelo: "gemini-4-neon".to_owned(),
+                    esforco: "high".to_owned(),
+                    esforco_economico: Some("medium".to_owned()),
+                    nome: "Gemini 4 Neon".to_owned(),
+                    score: 63.8,
+                    elo: None,
+                    preco_in: None,
+                    preco_out: None,
+                    motivo: "top2".to_owned(),
+                    fixado: None,
+                },
+            ],
+        );
+        let ausentes =
+            modelos_ausentes_no_ranking(&pool, "leo", Some("no-casa"), &func, &rankings).await;
+        assert!(
+            ausentes.contains("antigravity:gemini-helium"),
+            "{ausentes:?}"
+        );
+        assert!(
+            !ausentes.contains("antigravity:gemini-4-neon"),
+            "{ausentes:?}"
+        );
+
+        let res = resolver_modelo(
+            &func,
+            &rankings,
+            &OpcoesResolverModelo {
+                perfil: PerfilBenchmark::Desempenho,
+                limitados: Some(&ausentes),
+                ..Default::default()
+            },
+        );
+        assert_eq!(res.harness, "antigravity");
+        assert_eq!(res.modelo, "gemini-4-neon");
+
+        // Se existir uma conta ativa e pronta sem medição (`{}`), não gera falso positivo.
+        sqlx::query(
+            "INSERT INTO agentes_contas (conta_id, escopo_conta, dono_pessoa, provedor, tipo, pausada, estado_conta, ciclo) \
+             VALUES ('ct_ag_sem_med', 'pessoal', 'leo', 'antigravity', 'login_assinatura', 0, 'ativa', 'vigente')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agentes_contas_alcance (conta_id, pessoa, provedor) \
+             VALUES ('ct_ag_sem_med', 'leo', 'antigravity')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agentes_contas_perfis (conta_id, no_id, estado_local, opcoes_json) \
+             VALUES ('ct_ag_sem_med', 'no-casa', 'pronto', '{}')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(
+            !modelo_ausente_em_opcoes_medidas(
+                &pool,
+                "leo",
+                Some("no-casa"),
+                "antigravity",
+                "gemini-helium"
+            )
+            .await
+        );
     }
 }
