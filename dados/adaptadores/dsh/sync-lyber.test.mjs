@@ -1,8 +1,9 @@
-// Testes unitários, de segurança e de integração (com dsh 0.3.0-rc.4 quando instalado)
-// do adaptador DeepSeek Harness do CorpPane (`dados/adaptadores/dsh`).
+// Testes unitários, de segurança e de integração (com o dsh instalado: 0.3.0-rc.5 ou, enquanto
+// a troca não acontece, 0.3.0-rc.4) do adaptador DeepSeek Harness do CorpPane
+// (`dados/adaptadores/dsh`). `CORPPANE_TEST_DSH_DIR` aponta outra instalação (a de staging).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -30,7 +31,9 @@ const SYNC_REPO = path.join(HERE, 'sync-lyber.mjs');
 function acharInstalacaoDsh() {
   const candidatos = [
     process.env.CORPPANE_TEST_DSH_DIR,
+    '/opt/corppane/adaptadores/dsh-0.3.0-rc.5',
     '/opt/corppane/adaptadores/dsh-0.3.0-rc.4',
+    '/var/lib/corppane-no/prod/wt/_instalar-dsh-0.3.0-rc.5',
     '/var/lib/corppane-no/prod/wt/_instalar-dsh-0.3.0-rc.4',
   ].filter(Boolean);
   for (const dir of candidatos) {
@@ -46,6 +49,11 @@ function acharInstalacaoDsh() {
 
 const DSH_INSTALADO = acharInstalacaoDsh();
 const YAML_MOD = DSH_INSTALADO ? carregarYaml(DSH_INSTALADO.pkg) : null;
+const DSH_VERSAO = DSH_INSTALADO ? JSON.parse(fs.readFileSync(DSH_INSTALADO.pkg, 'utf8')).version : null;
+// Node que vem na instalação (`<pasta>/node/bin/node`): é o que o lançador usa em produção.
+const NODE_DA_INSTALACAO = DSH_INSTALADO && fs.existsSync(path.join(DSH_INSTALADO.dir, 'node', 'bin', 'node'))
+  ? path.join(DSH_INSTALADO.dir, 'node', 'bin', 'node')
+  : null;
 
 const FIXTURE_LYBER_CATALOG = [
   {
@@ -74,6 +82,20 @@ const FIXTURE_LYBER_CATALOG = [
       thinking_token_budget_max: 262144,
       max_output_tokens: 262144,
       presentation: { display_name: 'DeepSeek V4.1 Flash 1214' },
+    },
+  },
+  {
+    id: 'deepseek-v4.1-flash-1214-fast-abliterated',
+    name: 'DeepSeek V4.1 Flash 1214 Fast',
+    context_length: 1040000,
+    lyber: {
+      ready: true,
+      offering: 'hosted',
+      image_input: true,
+      reasoning_effort_options: ['none', 'low', 'high', 'xhigh', 'max'],
+      thinking_token_budget_max: 262144,
+      max_output_tokens: 262144,
+      presentation: { display_name: 'DeepSeek V4.1 Flash 1214 Fast' },
     },
   },
   {
@@ -157,6 +179,17 @@ test('converterModeloLyberParaDsh e sincronizarModelosNoPatchYaml: thinkingToken
   assert.deepEqual(cyber.compat, { thinkingTokenBudgetField: 'thinking_token_budget' });
   assert.deepEqual(cyber.input, ['text', 'image']);
 
+  const fast = converterModeloLyberParaDsh(FIXTURE_LYBER_CATALOG.find((m) => m.id === 'deepseek-v4.1-flash-1214-fast-abliterated'));
+  assert.deepEqual(fast, {
+    id: 'deepseek-v4.1-flash-1214-fast-abliterated',
+    name: 'DeepSeek V4.1 Flash 1214 Fast',
+    contextWindow: 1040000,
+    maxTokens: 40000,
+    compat: { thinkingTokenBudgetField: 'thinking_token_budget' },
+    reasoningEfforts: { off: null, low: 'low', high: 'high', xhigh: 'xhigh', max: 'max' },
+    input: ['text', 'image'],
+  });
+
   const ergo = converterModeloLyberParaDsh(FIXTURE_LYBER_CATALOG.find((m) => m.id === 'ergo-abliterated'));
   assert.equal(ergo.maxTokens, 40000);
   assert.equal(ergo.compat, undefined);
@@ -171,7 +204,8 @@ test('converterModeloLyberParaDsh e sincronizarModelosNoPatchYaml: thinkingToken
   assert.equal(kimi.compat, undefined);
   assert.deepEqual(kimi.input, ['text', 'image']);
 
-  // Mescla sobre a base oficial do repositório: adiciona deepseek-v5-abliterated, ignora hy4-flash (ready:false), preserva 1017 e hy4-abliterated
+  // Mescla sobre a base oficial do repositório: adiciona deepseek-v5-abliterated, ignora hy4-flash (ready:false), preserva 1017 e hy4-abliterated.
+  // O Fast já está na base igual ao que a Lyber anuncia: não entra em `adicionados` nem em `atualizados`.
   const baseYaml = fs.readFileSync(BASE_PATCH_REPO, 'utf8');
   const res = sincronizarModelosNoPatchYaml(baseYaml, FIXTURE_LYBER_CATALOG, { yamlMod: YAML_MOD });
   assert.equal(res.mudou, true);
@@ -401,7 +435,7 @@ test('lançador shell dados/adaptadores/dsh/dsh: fail-open sem sync-lyber.mjs, u
         path.join(adapt, 'app', 'node_modules', 'yaml'),
       );
     }
-    fs.writeFileSync(path.join(pkgDir, 'package.json'), '{"name":"@deepseek-ai/dsh","version":"0.3.0-rc.4"}\n');
+    fs.writeFileSync(path.join(pkgDir, 'package.json'), '{"name":"@deepseek-ai/dsh","version":"0.3.0-rc.5"}\n');
     fs.writeFileSync(path.join(pkgDir, 'lib', 'bin.js'), 'console.log(JSON.stringify(process.argv.slice(2)));\n');
     fs.copyFileSync(LANCADOR_REPO, path.join(adapt, 'dsh'));
     fs.chmodSync(path.join(adapt, 'dsh'), 0o755);
@@ -459,6 +493,9 @@ test('lançador shell dados/adaptadores/dsh/dsh: fail-open sem sync-lyber.mjs, u
 
     // 5) #105752: sem cache, o lançador NÃO bloqueia a partida do ACP esperando sync-lyber.mjs
     //    (mesmo que sync-lyber.mjs durma 5 s, o dsh sobe imediato com a base e sincroniza em 2º plano).
+    //    O teto é 4 s, não 1 s: quem bloqueia espera os 5 s do stub, então abaixo de 4 s já prova que
+    //    não bloqueou, e sobra folga para a máquina cheia (com 1 s o passo reprovou em 2,45 s na fila
+    //    estrangulada, sem defeito nenhum; fora da fila ele leva 0,1 s).
     fs.unlinkSync(cacheFile);
     fs.writeFileSync(
       path.join(adapt, 'sync-lyber.mjs'),
@@ -472,13 +509,142 @@ test('lançador shell dados/adaptadores/dsh/dsh: fail-open sem sync-lyber.mjs, u
     }));
     const dtMs = Date.now() - t0;
     assert.deepEqual(out5, ['--profile', 'acp', '--patch', path.join(adapt, 'lyber.patch.yml')]);
-    assert.ok(dtMs < 1000, `lançador dsh não pode bloquear no sync-lyber.mjs (levou ${dtMs} ms)`);
+    assert.ok(dtMs < 4000, `lançador dsh não pode bloquear no sync-lyber.mjs (levou ${dtMs} ms)`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('integração real dsh 0.3.0-rc.4: ACP lista todos os 7+1 modelos e envia thinking_token_budget só em CyberSeek/DeepSeek 1214 (não em Kimi/Ergo)', { skip: !DSH_INSTALADO }, async () => {
+// Devolve a escrita às pastas antes de apagar: o cache de compilação é posto só leitura de propósito.
+function apagarArvore(dir) {
+  const soltar = (d) => {
+    let st;
+    try { st = fs.lstatSync(d); } catch { return; }
+    if (!st.isDirectory()) return;
+    try { fs.chmodSync(d, 0o700); } catch {}
+    for (const n of fs.readdirSync(d)) soltar(path.join(d, n));
+  };
+  soltar(dir);
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+test('lançador shell dados/adaptadores/dsh/dsh (#105983): liga o cache de compilação do Node só com <pasta>/v8-cache de verdade e sem trocar o que o ambiente já traz', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'corppane-dsh-v8-'));
+  try {
+    const adapt = path.join(dir, 'adaptador');
+    const pkgDir = path.join(adapt, 'app', 'node_modules', '@deepseek-ai', 'dsh');
+    fs.mkdirSync(path.join(pkgDir, 'lib'), { recursive: true });
+    fs.writeFileSync(path.join(pkgDir, 'package.json'), '{"name":"@deepseek-ai/dsh","version":"0.3.0-rc.5"}\n');
+    fs.writeFileSync(
+      path.join(pkgDir, 'lib', 'bin.js'),
+      'console.log(JSON.stringify({ argv: process.argv.slice(2), cache: process.env.NODE_COMPILE_CACHE ?? null, portatil: process.env.NODE_COMPILE_CACHE_PORTABLE ?? null }));\n',
+    );
+    fs.copyFileSync(LANCADOR_REPO, path.join(adapt, 'dsh'));
+    fs.chmodSync(path.join(adapt, 'dsh'), 0o755);
+    fs.copyFileSync(BASE_PATCH_REPO, path.join(adapt, 'lyber.patch.yml'));
+    const baseEnv = { PATH: `${path.dirname(process.execPath)}:/usr/bin:/bin` };
+    const rodar = (args, extra = {}) => JSON.parse(execFileSync(path.join(adapt, 'dsh'), args, {
+      env: { ...baseEnv, ...extra },
+      encoding: 'utf8',
+    }));
+    const cacheV8 = path.join(adapt, 'v8-cache');
+    const patchBase = path.join(adapt, 'lyber.patch.yml');
+
+    // 1) Instalação sem a pasta: o lançador não inventa cache
+    assert.deepEqual(rodar(['--version']), { argv: ['--version'], cache: null, portatil: null });
+
+    // 2) Com a pasta: cache e modo portátil exportados, com e sem `--profile`
+    fs.mkdirSync(cacheV8);
+    assert.deepEqual(rodar(['--version']), { argv: ['--version'], cache: cacheV8, portatil: '1' });
+    assert.deepEqual(rodar(['--profile', 'acp']), {
+      argv: ['--profile', 'acp', '--patch', patchBase],
+      cache: cacheV8,
+      portatil: '1',
+    });
+
+    // 3) O ambiente já aponta outro cache: fica o do ambiente, sem modo portátil forçado
+    const doAmbiente = path.join(dir, 'cache-do-ambiente');
+    assert.deepEqual(rodar(['--version'], { NODE_COMPILE_CACHE: doAmbiente }), {
+      argv: ['--version'],
+      cache: doAmbiente,
+      portatil: null,
+    });
+
+    // 4) Symlink plantado no lugar da pasta: ignorado
+    apagarArvore(cacheV8);
+    fs.mkdirSync(path.join(dir, 'fora'));
+    fs.symlinkSync(path.join(dir, 'fora'), cacheV8);
+    assert.deepEqual(rodar(['--version']), { argv: ['--version'], cache: null, portatil: null });
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'fora')), []);
+  } finally {
+    apagarArvore(dir);
+  }
+});
+
+test('lançador + Node da instalação (#105983): cache de compilação gerado numa pasta vale em outra, só leitura, e só serve ao usuário que gerou', { skip: !NODE_DA_INSTALACAO }, () => {
+  // É o caminho da instalação: o cache nasce na pasta de staging, com o usuário do motor, e a
+  // árvore é copiada para /opt (dono root, só leitura). Sem `NODE_COMPILE_CACHE_PORTABLE=1` o Node
+  // amarra cada entrada ao caminho absoluto e o cache copiado fica parado, sem erro nenhum.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'corppane-dsh-v8p-'));
+  try {
+    const preparo = path.join(dir, 'staging', 'dsh-x');
+    const lib = path.join(preparo, 'app', 'node_modules', '@deepseek-ai', 'dsh', 'lib');
+    fs.mkdirSync(lib, { recursive: true });
+    fs.writeFileSync(path.join(lib, 'dep.js'), 'module.exports = function soma(a, b) { return a + b; };\n');
+    fs.writeFileSync(path.join(lib, 'bin.js'), 'const soma = require("./dep.js");\nconsole.log(soma(2, 3));\n');
+    fs.mkdirSync(path.join(preparo, 'node', 'bin'), { recursive: true });
+    fs.symlinkSync(NODE_DA_INSTALACAO, path.join(preparo, 'node', 'bin', 'node'));
+    fs.copyFileSync(LANCADOR_REPO, path.join(preparo, 'dsh'));
+    fs.chmodSync(path.join(preparo, 'dsh'), 0o755);
+    fs.mkdirSync(path.join(preparo, 'v8-cache'));
+
+    const rodar = (base) => {
+      const r = spawnSync(path.join(base, 'dsh'), [], {
+        env: { PATH: '/usr/bin:/bin', NODE_DEBUG_NATIVE: 'COMPILE_CACHE' },
+        encoding: 'utf8',
+      });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout.trim(), '5');
+      const linhas = r.stderr.split('\n').filter((l) => l.includes('[compile cache]'));
+      return {
+        aceitos: linhas.filter((l) => l.includes('was accepted')).length,
+        gravados: linhas.filter((l) => l.includes('Renaming') && l.includes('success')).length,
+        linhas,
+      };
+    };
+
+    // 1ª partida: nada para ler, grava as duas entradas (bin.js e dep.js)
+    const gerou = rodar(preparo);
+    assert.equal(gerou.aceitos, 0, gerou.linhas.join('\n'));
+    assert.equal(gerou.gravados, 2, gerou.linhas.join('\n'));
+    const porUsuario = fs.readdirSync(path.join(preparo, 'v8-cache'));
+    assert.equal(porUsuario.length, 1);
+    assert.match(porUsuario[0], new RegExp(`-${process.getuid()}$`), 'a subpasta do cache leva o uid de quem gerou');
+
+    // Tranca em só leitura e muda a árvore de lugar, como a cópia do staging para /opt
+    const travar = (d) => {
+      for (const n of fs.readdirSync(d)) {
+        const f = path.join(d, n);
+        if (fs.lstatSync(f).isDirectory()) travar(f);
+        else fs.chmodSync(f, 0o444);
+      }
+      fs.chmodSync(d, 0o555);
+    };
+    travar(path.join(preparo, 'v8-cache'));
+    const instalado = path.join(dir, 'opt', 'dsh-x');
+    fs.mkdirSync(path.dirname(instalado));
+    fs.renameSync(preparo, instalado);
+
+    const usou = rodar(instalado);
+    assert.equal(usou.aceitos, 2, `o cache movido tem de valer para bin.js e dep.js:\n${usou.linhas.join('\n')}`);
+    assert.equal(usou.gravados, 0);
+  } finally {
+    apagarArvore(dir);
+  }
+});
+
+test('integração real com o dsh instalado (0.3.0-rc.5; rc.4 até a troca): ACP lista os 8+1 modelos e envia thinking_token_budget só em CyberSeek e nos dois DeepSeek 1214 (não em Kimi/Ergo/Qwen4)', { skip: !DSH_INSTALADO }, async (t) => {
+  t.diagnostic(`dsh ${DSH_VERSAO} em ${DSH_INSTALADO.dir}`);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'corppane-dsh-real-'));
   const pedidos = [];
   const srv = http.createServer((req, res) => {
@@ -585,17 +751,19 @@ test('integração real dsh 0.3.0-rc.4: ACP lista todos os 7+1 modelos e envia t
       'qwen4-35b-a3b-abliterated',
       'deepseek-v4.1-flash-1017-abliterated',
       'hy4-abliterated',
+      'deepseek-v4.1-flash-1214-fast-abliterated',
       'deepseek-v5-abliterated',
     ]) {
       assert.ok(valores.includes(`["lyber","${id}"]`), `modelo ${id} ausente no ACP session/new`);
     }
 
-    // Testa os 5 modelos ativos no fio: cyberseek/deepseek-1214 (COM thinking_token_budget),
+    // Testa os 6 modelos ativos no fio: cyberseek e os dois deepseek-1214 (COM thinking_token_budget),
     // kimi/ergo/qwen4 (SEM thinking_token_budget)
     let rpcId = 10;
     const modelosNoFio = [
       'cyberseek-1214',
       'deepseek-v4.1-flash-1214-abliterated',
+      'deepseek-v4.1-flash-1214-fast-abliterated',
       'kimi-k31-pro-abliterated',
       'ergo-abliterated',
       'qwen4-35b-a3b-abliterated',
@@ -620,7 +788,10 @@ test('integração real dsh 0.3.0-rc.4: ACP lista todos os 7+1 modelos e envia t
       assert.equal(promptRes.error, undefined, `erro em ${modeloId}: ${JSON.stringify(promptRes.error)}`);
     }
 
-    assert.equal(pedidos.length, 5);
+    // Um pedido por turno e nada além deles: o servidor falso é o único endereço da rota, e
+    // telemetria ou sondagem que passasse por ela apareceria aqui.
+    assert.equal(pedidos.length, modelosNoFio.length);
+    assert.deepEqual([...new Set(pedidos.map((p) => p.url))], ['/v1/chat/completions']);
     const porModelo = new Map(pedidos.map((p) => [p.body.model, p]));
 
     // Todos enviam Bearer, max_tokens: 40000, reasoning_effort: 'high' e omitindo store
@@ -633,9 +804,10 @@ test('integração real dsh 0.3.0-rc.4: ACP lista todos os 7+1 modelos e envia t
       assert.equal(req.body.reasoning_effort, 'high');
       assert.equal('store' in req.body, false);
     }
-    // Somente cyberseek-1214 e deepseek-v4.1-flash-1214-abliterated levam thinking_token_budget: 24000
-    assert.equal(porModelo.get('cyberseek-1214').body.thinking_token_budget, 24000);
-    assert.equal(porModelo.get('deepseek-v4.1-flash-1214-abliterated').body.thinking_token_budget, 24000);
+    // Somente cyberseek-1214 e os dois deepseek-v4.1-flash-1214 levam thinking_token_budget: 24000
+    for (const comBudget of ['cyberseek-1214', 'deepseek-v4.1-flash-1214-abliterated', 'deepseek-v4.1-flash-1214-fast-abliterated']) {
+      assert.equal(porModelo.get(comBudget).body.thinking_token_budget, 24000, `${comBudget} deve enviar thinking_token_budget`);
+    }
     for (const semBudget of ['kimi-k31-pro-abliterated', 'ergo-abliterated', 'qwen4-35b-a3b-abliterated']) {
       assert.equal('thinking_token_budget' in porModelo.get(semBudget).body, false, `${semBudget} não deve enviar thinking_token_budget`);
     }

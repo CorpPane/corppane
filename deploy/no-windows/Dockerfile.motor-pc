@@ -35,8 +35,20 @@ RUN cargo build --release --locked --bin motor \
 FROM debian:bookworm-slim AS runtime
 
 ARG NODE_VERSAO=22.14.0
-ARG CLAUDE_ACP_VERSAO=0.112.0
+# CLIs dos agentes, todos com versão fixa: a tabela `dados/agentes.toml` vai embutida no `motor`
+# compilado acima, e ele recusa adaptador fora da faixa dela (`agente.versao_desconhecida`). Trocar
+# uma versão aqui é trocar junto na tabela.
+# A CLI `claude` é a maior de `[agente.revisor].versoes_provadas`: com outra o revisor responde
+# `revisor_sem_modo_seguro` neste nó. A 2.1.358 (`versao_candidata`) entra aqui no mesmo commit
+# que a puser naquela lista, depois da prova com a CLI real.
+ARG CLAUDE_ACP_VERSAO=0.120.1
+ARG CLAUDE_CLI_VERSAO=2.1.357
 ARG INSTALAR_OPENCODE=1
+ARG OPENCODE_VERSAO=1.19.6
+ARG INSTALAR_DSH=1
+ARG DSH_VERSAO=0.3.0-rc.5
+ARG DSH_PI_AI_VERSAO=1.11.0
+ARG DSH_NODE_VERSAO=24.22.3
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates \
@@ -71,7 +83,9 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*; \
     gh --version
 
-# Adaptador ACP do Claude + CLI oficial Claude Code em prefixo dedicado (M-63)
+# Adaptador ACP do Claude + CLI oficial Claude Code em prefixo dedicado (M-63).
+# Os dois num `npm install` só: o segundo, partindo do travamento do primeiro, traz também os
+# pacotes `-musl` (o travamento não guarda a libc), perto de 230 MB a mais sem uso.
 RUN set -eux; \
     arch="$(dpkg --print-architecture)"; \
     case "${arch}" in \
@@ -83,8 +97,9 @@ RUN set -eux; \
     cd /usr/local/lib/motor-clis; \
     printf 'ignore-scripts=true\nsave-exact=true\nfund=false\naudit=false\n' > .npmrc; \
     npm init -y >/dev/null; \
-    npm install --ignore-scripts --save-exact "@agentclientprotocol/claude-agent-acp@${CLAUDE_ACP_VERSAO}"; \
-    npm install --ignore-scripts "@anthropic-ai/claude-code"; \
+    npm install --ignore-scripts --save-exact \
+      "@agentclientprotocol/claude-agent-acp@${CLAUDE_ACP_VERSAO}" \
+      "@anthropic-ai/claude-code@${CLAUDE_CLI_VERSAO}"; \
     ln -sf /usr/local/lib/motor-clis/node_modules/.bin/claude-agent-acp /usr/local/lib/motor-clis/bin/claude-agent-acp; \
     claude_bin="/usr/local/lib/motor-clis/node_modules/@anthropic-ai/claude-code-linux-${claude_arch}/claude"; \
     if [ -x "${claude_bin}" ]; then \
@@ -92,14 +107,66 @@ RUN set -eux; \
     else \
       ln -sf /usr/local/lib/motor-clis/node_modules/.bin/claude /usr/local/lib/motor-clis/bin/claude; \
     fi; \
-    /usr/local/lib/motor-clis/bin/claude --version; \
+    test "$(/usr/local/lib/motor-clis/bin/claude --version)" = "${CLAUDE_CLI_VERSAO} (Claude Code)"; \
+    test "$(node -p "require('/usr/local/lib/motor-clis/node_modules/@agentclientprotocol/claude-agent-acp/package.json').version")" = "${CLAUDE_ACP_VERSAO}"; \
     npm cache clean --force
 
-# OpenCode opcional (best-effort quando disponível sem quebrar o build)
+# OpenCode V1 opcional, com versão fixa (best-effort: sem ele o build segue, com aviso).
+# O instalador oficial não lê pasta de destino: grava sempre em `$HOME/.opencode/bin`, que no build
+# é a casa do root e fica fora do PATH do `motor`. Por isso o binário é copiado para o prefixo dos
+# CLIs. Versão `1.x` no instalador é a linha V1 (`opencode acp`), a da entrada V1 da tabela; sem
+# `VERSION` ele instala a mais nova, que pode ser de outra linha.
+# Os passos vão encadeados por `&&` (`set -e` não vale numa lista seguida de `||`) e o instalador é
+# baixado inteiro antes de rodar (com `curl | bash`, download cortado roda pela metade).
+# A conferência de versão roda com casa e pasta temporária descartáveis: já no `--version` o
+# `opencode` cria pastas na casa e a `$TMPDIR/opencode` (0700), e uma `/tmp/opencode` do root ficaria
+# na imagem, fechada para o usuário `corppane`.
 RUN if [ "${INSTALAR_OPENCODE}" = "1" ]; then \
-      (curl -fsSL https://opencode.ai/install | OPENCODE_INSTALL_DIR=/usr/local/lib/motor-clis/bin bash) \
-      || echo "aviso: opencode não instalado automaticamente durante o build"; \
+      { curl -fsSL https://opencode.ai/install -o /tmp/opencode-install.sh \
+        && VERSION="${OPENCODE_VERSAO}" bash /tmp/opencode-install.sh --no-modify-path \
+        && install -m 0755 "${HOME}/.opencode/bin/opencode" /usr/local/lib/motor-clis/bin/opencode \
+        && mkdir -p /tmp/opencode-build \
+        && test "$(HOME=/tmp/opencode-build TMPDIR=/tmp/opencode-build /usr/local/lib/motor-clis/bin/opencode --version)" = "${OPENCODE_VERSAO}"; \
+      } || { rm -f /usr/local/lib/motor-clis/bin/opencode; \
+             echo "aviso: opencode ${OPENCODE_VERSAO} não instalado durante o build"; }; \
+      rm -rf "${HOME}/.opencode" /tmp/opencode-install.sh /tmp/opencode-build; \
     fi
+
+# DeepSeek Harness (`dsh`) opcional, em prefixo próprio: o pacote pede Node 24.22.3+, e o Node da
+# imagem (22) segue sendo o do adaptador do Claude. Lançador, rota do Lyber e sincronizador são os
+# do repositório. `pi-ai` fica fixo na versão medida (o pacote aceita `^1.9.0`).
+# Sem `v8-cache`: o lançador segue sem cache de compilação (ele é por usuário; ver o lançador).
+COPY dados/adaptadores/dsh/dsh dados/adaptadores/dsh/sync-lyber.mjs dados/adaptadores/dsh/lyber.patch.yml /tmp/dsh-repo/
+RUN set -eux; \
+    if [ "${INSTALAR_DSH}" != "1" ]; then rm -rf /tmp/dsh-repo; exit 0; fi; \
+    arch="$(dpkg --print-architecture)"; \
+    case "${arch}" in \
+      amd64) node_arch="x64" ;; \
+      arm64) node_arch="arm64" ;; \
+      *) echo "Arquitetura não suportada: ${arch}" >&2; exit 1 ;; \
+    esac; \
+    D=/usr/local/lib/motor-dsh; \
+    mkdir -p "${D}/node" "${D}/app"; \
+    cd /tmp; \
+    arq="node-v${DSH_NODE_VERSAO}-linux-${node_arch}.tar.xz"; \
+    curl -fsSL "https://nodejs.org/dist/v${DSH_NODE_VERSAO}/${arq}" -o "${arq}"; \
+    curl -fsSL "https://nodejs.org/dist/v${DSH_NODE_VERSAO}/SHASUMS256.txt" | grep -F "  ${arq}" | sha256sum -c -; \
+    tar -xJf "${arq}" -C "${D}/node" --strip-components=1; \
+    rm -f "${arq}"; \
+    cd "${D}/app"; \
+    printf 'ignore-scripts=true\nsave-exact=true\nfund=false\naudit=false\n' > .npmrc; \
+    printf '{"name":"motor-dsh","private":true,"dependencies":{"@deepseek-ai/dsh":"%s"},"overrides":{"@earendil-works/pi-ai":"%s"}}\n' \
+      "${DSH_VERSAO}" "${DSH_PI_AI_VERSAO}" > package.json; \
+    PATH="${D}/node/bin:${PATH}" npm install --ignore-scripts --save-exact; \
+    install -m 0755 /tmp/dsh-repo/dsh "${D}/dsh"; \
+    install -m 0755 /tmp/dsh-repo/sync-lyber.mjs "${D}/sync-lyber.mjs"; \
+    install -m 0644 /tmp/dsh-repo/lyber.patch.yml "${D}/lyber.patch.yml"; \
+    rm -rf /tmp/dsh-repo; \
+    ln -sf "${D}/dsh" /usr/local/lib/motor-clis/bin/dsh; \
+    test "$(DSH_HOME=/tmp/dsh-build DSH_TELEMETRY_DISABLED=1 DSH_TELEMETRY_MODE=DISABLED /usr/local/lib/motor-clis/bin/dsh --version)" = "${DSH_VERSAO}"; \
+    test "$("${D}/node/bin/node" -p "require('${D}/app/node_modules/@earendil-works/pi-ai/package.json').version")" = "${DSH_PI_AI_VERSAO}"; \
+    rm -rf /tmp/dsh-build; \
+    PATH="${D}/node/bin:${PATH}" npm cache clean --force
 
 COPY --from=construtor /src/target/release/motor /usr/local/bin/motor
 RUN chmod 0755 /usr/local/bin/motor

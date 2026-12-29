@@ -21,8 +21,8 @@
 // Uso manual (dry-run por padrão, só grava com `--aplicar`; rode SEMPRE como o usuário dono
 // do serviço/perfil, ex. `sudo -u corppane-no-prod ...`, nunca como `root`):
 //   node dados/adaptadores/dsh/sync-lyber.mjs --base dados/adaptadores/dsh/lyber.patch.yml --origem catalog
-//   sudo -u corppane-no-prod node /opt/corppane/adaptadores/dsh-0.3.0-rc.4/sync-lyber.mjs \
-//     --base /opt/corppane/adaptadores/dsh-0.3.0-rc.4/lyber.patch.yml \
+//   sudo -u corppane-no-prod node /opt/corppane/adaptadores/dsh-<versão>/sync-lyber.mjs \
+//     --base /opt/corppane/adaptadores/dsh-<versão>/lyber.patch.yml \
 //     --destino "$DSH_HOME/cache/lyber.patch.yml" --aplicar
 import { createHash, randomBytes } from 'node:crypto';
 import {

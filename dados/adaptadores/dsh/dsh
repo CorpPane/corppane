@@ -10,8 +10,20 @@
 #      SHA-256 da base) ou cai na base somente-leitura (`<pasta>/lyber.patch.yml`), atualizando
 #      os modelos via `sync-lyber.mjs --resolver` em segundo plano (sem bloquear a partida do ACP
 #      nem somar um segundo processo Node síncrono sob carga no cgroup do motor);
-#   3. não lê nem muda nada do ambiente: pasta do perfil (DSH_HOME), modo de permissão e telemetria
-#      já vêm fixados pela tabela do motor.
+#   3. liga o cache de compilação do Node (V8) quando a instalação traz `<pasta>/v8-cache` (pasta de
+#      verdade, não symlink) e o ambiente não aponta outro: o pacote carrega mais de mil módulos
+#      antes de responder ao `initialize` (medido na 0.3.0-rc.5 em 27/12/2026: perto de 0,5 s a
+#      menos em 3 s de partida). Duas coisas que o Node faz e que já deixaram esse cache parado
+#      sem ninguém notar (24/12/2026):
+#        - guarda o cache numa subpasta por usuário (`v<node>-<arq>-<tag>-<uid>`). Cache gerado como
+#          root (`...-0`) não serve ao usuário do motor, que também não consegue criar a dele numa
+#          pasta só leitura: o Node segue sem cache, calado;
+#        - sem `NODE_COMPILE_CACHE_PORTABLE=1`, amarra cada entrada ao caminho absoluto de onde foi
+#          gerada, e o cache preparado numa pasta não vale depois de copiado para outra.
+#      Por isso o cache é gerado pelo usuário que roda o motor, em modo portátil, e vai junto da
+#      instalação, só leitura (docs/agentes.md);
+#   4. fora isso não lê nem muda nada do ambiente: pasta do perfil (DSH_HOME), modo de permissão e
+#      telemetria já vêm fixados pela tabela do motor.
 # Instalação (root, uma vez por versão): docs/agentes.md, seção "DeepSeek Harness".
 set -eu
 
@@ -27,6 +39,13 @@ fi
 if [ -z "$NODE" ] || [ ! -x "$NODE" ]; then
   echo "dsh: Node não encontrado (ponha o Node 24.22.3+ em $AQUI/node ou no PATH)" >&2
   exit 127
+fi
+
+CACHE_V8="$AQUI/v8-cache"
+if [ -z "${NODE_COMPILE_CACHE-}" ] && [ -d "$CACHE_V8" ] && [ ! -L "$CACHE_V8" ]; then
+  NODE_COMPILE_CACHE=$CACHE_V8
+  NODE_COMPILE_CACHE_PORTABLE=1
+  export NODE_COMPILE_CACHE NODE_COMPILE_CACHE_PORTABLE
 fi
 
 if [ "${1-}" = "--profile" ] && [ -n "${2-}" ]; then

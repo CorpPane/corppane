@@ -166,13 +166,13 @@ permitir_login_conduzido = true
 ### 4B. Instalar o adaptador e CLI do agente escolhido
 Confira sempre a faixa aceita em [`dados/agentes.toml`](dados/agentes.toml) — o motor recusa versões fora da faixa por segurança (fail-closed):
 
-- **Claude (Opus/Sonnet 5.6 — `claude-agent-acp 0.119.2` + `claude 2.1.357`):**
+- **Claude (Opus/Sonnet 5.6 — `claude-agent-acp 0.120.1` + `claude 2.1.357`):**
   ```bash
-  mkdir -p ~/.npm-global/adaptadores/claude-agent-acp-0.119.2 ~/.npm-global/bin
-  cd ~/.npm-global/adaptadores/claude-agent-acp-0.119.2
+  mkdir -p ~/.npm-global/adaptadores/claude-agent-acp-0.120.1 ~/.npm-global/bin
+  cd ~/.npm-global/adaptadores/claude-agent-acp-0.120.1
   printf 'ignore-scripts=true\nsave-exact=true\nfund=false\n' > .npmrc
   npm init -y >/dev/null
-  npm install --ignore-scripts --save-exact @agentclientprotocol/claude-agent-acp@0.119.2
+  npm install --ignore-scripts --save-exact @agentclientprotocol/claude-agent-acp@0.120.1
   ln -sf "$PWD/node_modules/.bin/claude-agent-acp" ~/.npm-global/bin/claude-agent-acp
   ```
   Instale também o CLI oficial `claude` (versão provada em `dados/agentes.toml`, ex.: `2.1.357`) pelo canal oficial da Anthropic e garanta que `~/.npm-global/bin` e o binário `claude` estão no `PATH` da unidade `motor.service` (`docs/instalar.md`, passo 6).
@@ -287,6 +287,6 @@ O botão **Configurações › Atualizações** funciona **1-clique direto na te
 | `A pasta da sessão fica na pasta de áreas, mas fora da pasta desta área (PS-A1)` | A sessão tentou abrir na pasta-mãe (`/srv/corppane/areas`) em vez da subpasta da área (`/srv/corppane/areas/trabalho`) | Use a subpasta da área (ex.: `/srv/corppane/areas/trabalho`); o portal já resolve isso automaticamente a partir de `pastas_permitidas` |
 | `CLI do provedor não está instalada neste nó (conta.provedor_desligado)` | O executável/adaptador daquele agente (ex.: `codex` + `codex-acp`) não está no `PATH` do `motor` | Instale a CLI/adaptador na máquina (o diálogo **Adicionar conta** mostra o comando) e reinicie o serviço `motor` |
 | `atualizacao.nao_configurada` / botão *Procurar agora* desabilitado | Falta `[cadernos.c8_instalacao]` (`repo_dir` + `gatilho_atualizacao`) em `servico.toml` | Siga o Passo 9 para habilitar 1-clique pela tela (qualquer Git, x86_64/ARM64) ou rode `bash scripts/atualizar-da-fonte.sh` |
-| `versão desconhecida` / fora da faixa no agente | Adaptador/CLI instalado difere de `dados/agentes.toml` | Instale a versão exata listada em `dados/agentes.toml` (ex.: `claude-agent-acp@0.119.2`) |
+| `versão desconhecida` / fora da faixa no agente | Adaptador/CLI instalado difere de `dados/agentes.toml` | Instale a versão exata listada em `dados/agentes.toml` (ex.: `claude-agent-acp@0.120.1`) |
 | Compilação `cargo build` morta pelo kernel (`Killed` / OOM) | VPS com < 6 GB de RAM sem swap | Crie 4 GiB de swap e compile com `CARGO_BUILD_JOBS=2` |
 | Nó ou automação leva 302/403 atrás do Cloudflare Access | Sessão OAuth expirou ou redirecionou para login | Use **Service Token** (`CF-Access-Client-Id` + `CF-Access-Client-Secret`) em vez de OAuth |
