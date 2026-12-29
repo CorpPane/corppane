@@ -79,6 +79,8 @@ details > summary { list-style: none; }
 .dlg, .form-grade { grid-template-columns: minmax(0, 1fr); }
 .dlg > *, .form-grade > * { min-width: 0; }
 select, select.campo { height: var(--alt); white-space: nowrap; overflow-wrap: normal; text-overflow: ellipsis; }
+.mc-mob-bt { position: relative; flex: none; overflow: visible; }
+.mc-mob-bt .mob-badge { position: absolute; top: -4px; right: -4px; min-width: 18px; height: 18px; padding: 0 5px; font-size: 11px; line-height: 18px; text-align: center; pointer-events: none; }
 /* rail-recolher atua como fechar no mobile */
 @media (max-width: 1023px) {
   .rail { background: var(--fundo); isolation: isolate; backface-visibility: hidden; overflow: hidden; }
@@ -86,6 +88,7 @@ select, select.campo { height: var(--alt); white-space: nowrap; overflow-wrap: n
 }
 @media (max-width: 720px), (pointer: coarse) {
   .menu-texto-chat button, .aparencia-empresa-faixa .botao { min-height: 44px; }
+  .mc-mob-bt .mob-badge { top: 2px; right: 2px; }
 }
 
 /* >>> Aparência · gerado por scripts/gerar-aparencia.mjs, não editar à mão */
