@@ -1884,6 +1884,48 @@ describe('Rodada 003 · regressões do Chrome real (TW-1, TW-4, TW-6, TW-8, TW-1
     }
   });
 
+  test('Conversa: limiteAtual limpa ao trocar conta/modelo, iniciar turno ou voltar para rodando', () => {
+    const des = instalarDomFalso();
+    const rel = relogioFalso();
+    try {
+      const raiz = document.createElement('section');
+      document.body.append(raiz);
+      const c = new Conversa('s-lim', raiz, {});
+      let id = 0;
+      const env = (nome, dados, extra = {}) => ({ evento_id: ++id, sessao: 's-lim', nome, dados, ...extra });
+      const limEv = { perfil: 'c-antiga', tipo: 'limitado', volta_em: new Date(Date.now() + 86400e3).toISOString() };
+
+      c.aplicar(env('turno.fim', { turno: 't1', motivo: 'fim' }, { turno: 't1' }), true);
+      c.aplicar(env('limite', limEv), true);
+      assert.ok(c.limiteAtual && c.limiteAtual.perfil === 'c-antiga', 'limite registrado');
+
+      c.aplicar(env('troca', { de: { perfil: 'c-antiga', modelo: 'claude-opus-5-5' }, para: { perfil: 'c-nova', modelo: 'gemini-4-neon' }, motivo: 'limitado' }), true);
+      assert.equal(c.limiteAtual, null, 'troca limpa limite antigo');
+
+      c.aplicar(env('limite', limEv), true);
+      assert.ok(c.limiteAtual);
+      c.aplicar(env('turno.inicio', { turno: 't2', origem: 'colega', pedido: { texto: 'seguindo fila' } }, { turno: 't2' }), true);
+      assert.equal(c.limiteAtual, null, 'turno.inicio limpa limite antigo');
+
+      c.aplicar(env('limite', limEv), true);
+      assert.ok(c.limiteAtual);
+      c.aplicar(env('sessao.estado', { estado: 'rodando' }), true);
+      assert.equal(c.limiteAtual, null, 'sessao.estado=rodando limpa limite antigo');
+
+      c.aplicar(env('limite', limEv), true);
+      assert.ok(c.limiteAtual);
+      c.aplicar(env('sessao.info', { modelo: 'gemini-4-neon', quem_mudou: 'reserva' }), true);
+      assert.equal(c.limiteAtual, null, 'troca de modelo em sessao.info limpa limite antigo');
+
+      c.fechar();
+      raiz.remove();
+      rel.rodar(2);
+    } finally {
+      rel.restaurar();
+      des();
+    }
+  });
+
   test('TW-14 / W-5: Escape no <dialog> fecha já (input search preenchido) e devolve o foco', () => {
     const des = instalarDomFalso();
     try {

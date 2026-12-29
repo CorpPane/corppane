@@ -3219,7 +3219,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/conversa.js",
-        "53d4f1801c0dde6b03693df744e7714ec600ed8771cb7e956fa75ecb768f6184",
+        "606157fe9dc0b03d6385f097694cc1e637f9b298962921350fc3ec87e3f89fd0",
     ),
     (
         "ativos/js/dialogos.js",
@@ -3379,7 +3379,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-conversa.js",
-        "f4f72ccb38f73567ffd4fc8d202ae1a412a43c24c0310b8de1f84fcb25830fc7",
+        "fbfcbff4d566843d8eef6ca9d841c929fb66badd7b3df9b4b5c2f02d2e7b3d1d",
     ),
     (
         "ativos/js/lazy/n3a-coordenacao.js",

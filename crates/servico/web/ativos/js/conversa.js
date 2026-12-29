@@ -967,6 +967,7 @@ export class Conversa {
         }
         if (typeof d.modelo === 'string') {
           this.info.modelo = d.modelo;
+          this.limiteAtual = null;
           mudou.push(`modelo ${d.modelo}`);
         }
         if (typeof d.esforco === 'string') {
@@ -983,6 +984,7 @@ export class Conversa {
       }
       case 'sessao.estado':
         if (typeof d.estado === 'string') this.info.estado = d.estado;
+        if (d.estado === 'rodando' || d.estado === 'fechada') this.limiteAtual = null;
         atualizarSessao(this.sessao, { estado: this.info.estado });
         if (d.estado !== 'rodando' && d.estado !== 'esperando_permissao') this.encerrarCursores(undefined, aoVivo);
         this.cabecalhoSujo(aoVivo);
@@ -990,6 +992,10 @@ export class Conversa {
       case 'turno.inicio': {
         const turno = d.turno || env.turno;
         this.turnoAtivo = turno;
+        if (this.limiteAtual) {
+          this.limiteAtual = null;
+          this.cabecalhoSujo(aoVivo);
+        }
         const chave = `pedido:${turno}`;
         const ped = d.pedido || {};
         if (this.porChave.has(chave)) {
@@ -1080,6 +1086,7 @@ export class Conversa {
       case 'limite':
         this.limiteAtual = d;
         this.novoItem({ tipo: 'faixa', classe: 'vez', titulo: 'Limite atingido', texto: [`tipo ${txt(d.tipo)}`, `perfil ${txt(d.perfil)}`, d.janela ? `janela ${txt(d.janela)}` : '', d.volta_em ? `volta por volta de ${dataHora(d.volta_em)}` : ''].filter(Boolean).join(' · ') }, aoVivo);
+        this.cabecalhoSujo(aoVivo);
         break;
       case 'conta.estado':
         this.n3aFaz((m) => m.contaEstado(this, d));
@@ -1092,8 +1099,10 @@ export class Conversa {
         }
         break;
       case 'troca': {
+        this.limiteAtual = null;
         const fmt = (x) => (x && typeof x === 'object' ? [txt(x.perfil), txt(x.modelo)].filter(Boolean).join(' / ') : '');
         this.novoItem({ tipo: 'nota', texto: `Troca: de ${fmt(d.de) || '—'} para ${fmt(d.para) || '—'} · motivo: ${txt(d.motivo, 'não informado')}` }, aoVivo);
+        this.cabecalhoSujo(aoVivo);
         break;
       }
       case 'pergunta.pedida': case 'pergunta.respondida': case 'sessao.perfil_trocado': case 'sessao.segundo_plano': case 'perfil.login': {
@@ -1106,7 +1115,11 @@ export class Conversa {
           this.segundoPlano = d;
           this.cabecalhoSujo(aoVivo);
         } else if (nome !== 'pergunta.respondida') this.novoItem({ tipo: 'n3a', nome, chave: ch || undefined, d, hora: env.hora }, aoVivo);
-        if (nome === 'sessao.perfil_trocado' && d.perfil_novo) this.info.perfil = d.perfil_novo;
+        if (nome === 'sessao.perfil_trocado') {
+          if (d.perfil_novo) this.info.perfil = d.perfil_novo;
+          this.limiteAtual = null;
+          this.cabecalhoSujo(aoVivo);
+        }
         break;
       }
       case 'aviso':

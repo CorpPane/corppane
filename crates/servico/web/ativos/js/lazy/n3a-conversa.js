@@ -640,7 +640,7 @@ function barra(c) {
       `cache lido ${milhar(ct.cache_lida || 0)} · gravado ${milhar(ct.cache_gravada || 0)}`));
   }
   const lim = c.limiteAtual;
-  if (lim && (c.info.estado === 'parada_no_limite' || (lim.volta_em && Date.parse(lim.volta_em) > Date.now()))) {
+  if (lim && c.info.estado !== 'rodando' && c.info.estado !== 'fechada' && (c.info.estado === 'parada_no_limite' || (lim.volta_em && Date.parse(lim.volta_em) > Date.now()))) {
     partes.push(h('div.faixa.vez.n3a-limite', { role: 'status' },
       h('span.faixa-tit', 'Limite da conta atingido'),
       h('span', lim.volta_em ? `Volta por volta de ${dataHora(lim.volta_em)}` : `Tipo ${txt(lim.tipo)}`),

@@ -3433,12 +3433,14 @@ impl ServicoEquipe {
             });
         }
 
+        let titulo_falar = (!assunto.trim().is_empty())
+            .then(|| format!("@{} · {}", func_dest.slug, assunto.trim()));
         match self
             .despachar_conversa_func(
                 &p.email,
                 &func_dest,
                 &cab_com_col,
-                None,
+                titulo_falar.as_deref(),
                 None,
                 entrada.nova,
                 Some(conv_origem.id),
@@ -5888,12 +5890,14 @@ impl ServicoEquipe {
                         .ok_or_else(|| {
                             Recusa::nao_encontrado("Funcionário de destino inativo ou ausente.")
                         })?;
+                    let titulo_falar = (!tr.assunto.trim().is_empty())
+                        .then(|| format!("@{} · {}", fd.slug, tr.assunto.trim()));
                     let (conv, _, _) = self
                         .despachar_conversa_func(
                             &tr.email,
                             &fd,
                             &cab,
-                            None,
+                            titulo_falar.as_deref(),
                             None,
                             nova_conversa,
                             tr.origem_conversa_id,
