@@ -7,6 +7,7 @@
 import { h, botao, limpar, icone } from '../dom.js';
 import { chamar, novaChave, ErroApi, mensagemAmigavel, ehIndisponivel, enc } from '../api.js';
 import { estado, ouvir, emitir, sinalAreaAtual, geracaoValida, podeEscrever, ehSoApps, logado, vistaVisivel } from '../estado.js';
+import { resolverIdSessao } from './sessao-id.js';
 import { abrirDialogo, confirmar, avisar } from '../dialogos.js';
 import { revelarEm, contarOcultos } from '../revelar.js';
 import { esqueleto } from '../vistas.js';
@@ -807,7 +808,7 @@ export class VistaIdeias {
     }
 
     if (rodadaAtiva) {
-      const sid = txt(this.ultimaRodada.sessao_id || this.ultimaRodada.conversa_id);
+      const sid = resolverIdSessao(txt(this.ultimaRodada.sessao_id) || txt(this.ultimaRodada.conversa_id));
       limpar(this.elBanner, h('section.id-banner', { role: 'status', 'aria-label': 'Brainstorming em andamento', 'data-brainstorming': 'ativo' },
         h('span.id-ic.id-tom-marca', criarIconeIdeia('centelha')),
         h('div.id-banner-txt',
@@ -1843,7 +1844,7 @@ export class VistaIdeias {
         this.subvistaEscolhidaManual = true;
         this.definirSubvista('para-voce');
         this.renderConteudo();
-        const sid = txt(dados.sessao_id || (dados.rodada && dados.rodada.sessao_id));
+        const sid = resolverIdSessao(txt(dados.sessao_id) || txt(dados.conversa_id) || txt(dados.rodada && dados.rodada.sessao_id) || txt(dados.rodada && dados.rodada.conversa_id));
         if (sid) emitir('abrir-sessao', { sessao: sid });
         avisar('Brainstorming iniciado. As sugestões aparecem em Para você assim que o agente salvar.');
       } catch (e) {

@@ -9,6 +9,7 @@ import {
   estado, emitir, ouvir, podeEscrever, sessaoFixada, sessaoNaoLida,
 } from '../estado.js';
 import { ROTULO_ESTADO, txt, resumoPasta } from '../util.js';
+import { resolverIdSessao } from './sessao-id.js';
 
 let ativo = null; // { el, veu, origem, aoFechar, desligar }
 let ouvintesGlobaisLigados = false;
@@ -302,6 +303,7 @@ function urlRota(caminho) {
  * lista lateral de conversas, vista Conversas ou cartões da Caixa).
  */
 export function construirMenuSessao(sessaoId, ctx = {}) {
+  sessaoId = resolverIdSessao(sessaoId) || sessaoId;
   const s = estado.sessoes.get(sessaoId) || { sessao: sessaoId };
   const titulo = txt(s.titulo) || resumoPasta(s.pasta) || sessaoId;
   const st = s.estado || 'livre';

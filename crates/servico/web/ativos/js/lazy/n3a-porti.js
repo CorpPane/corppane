@@ -11,6 +11,7 @@ import { rascunhosDuvida, duvidasDescartadas, descartarDuvidaOtimista } from '..
 import { abrirDialogo, avisar, confirmar } from '../dialogos.js';
 import { revelarEm } from '../revelar.js';
 import { estado, emitir, ouvir, vistaVisivel, pendente, sessaoParada, duvidaAberta, podeEscrever, respostaDuvida } from '../estado.js';
+import { resolverIdSessao } from './sessao-id.js';
 import { criarAvatar } from '../avatar.js';
 import { txt, tempoRelativo, PRODUTO, bytesUtf8, FMT_NUMERO } from '../util.js';
 import { garantirCss, inserirAntes, dialogoSegredo, ligarAlertaSegredo } from './n3a-compositor.js';
@@ -325,15 +326,7 @@ export function rotaDestinoSegura(bruta) {
 
 /** Mapeia um `conversa_id` numérico para o UUID real de sessão já conhecido na memória (nunca devolve o número cru). */
 function resolverSessaoPorConversaId(cid, sessoes = [...estado.sessoes.values()], orqEstado = estado.orqEstado) {
-  const s = cid !== undefined && cid !== null ? String(cid).trim() : '';
-  if (!s || s === '0') return '';
-  if (!/^\d+$/.test(s)) return s;
-  const listaSessoes = Array.isArray(sessoes) ? sessoes : [];
-  const sesMatch = listaSessoes.find((x) => entregaLigaSessao({ conversa_id: s }, x));
-  if (sesMatch && typeof sesMatch.sessao === 'string' && sesMatch.sessao.trim()) return sesMatch.sessao.trim();
-  const convs = orqEstado && Array.isArray(orqEstado.conversas) ? orqEstado.conversas : [];
-  const convMatch = convs.find((c) => c && String(c.id) === s && typeof c.sessao === 'string' && c.sessao.trim());
-  return convMatch ? convMatch.sessao.trim() : '';
+  return resolverIdSessao(cid, sessoes, orqEstado);
 }
 
 /**

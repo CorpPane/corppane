@@ -5,6 +5,7 @@
 
 import { botao } from '../dom.js';
 import { areaAtual, emitir, logado, podeEscrever } from '../estado.js';
+import { resolverIdSessao } from './sessao-id.js';
 import { segmentar } from '../revelar.js';
 
 const MAX_TRECHO = 240;
@@ -176,7 +177,7 @@ export function pedirNaSessao(sessaoId, texto, { origem = null, fallbackCaixa = 
   if (!logado() || !podeEscrever()) return false;
   const limpo = textoLimpoParaPedido(texto, 2400);
   if (!limpo) return false;
-  const sid = String(sessaoId ?? '').trim();
+  const sid = resolverIdSessao(String(sessaoId ?? '').trim());
   if (!sid) return fallbackCaixa ? pedirPraIa(limpo) : false;
 
   emitir('abrir-sessao', { sessao: sid, origem });

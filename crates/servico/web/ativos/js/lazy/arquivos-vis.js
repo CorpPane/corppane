@@ -12,6 +12,7 @@ import { abrirDialogo, confirmar, avisar } from '../dialogos.js';
 import { blocoMudanca } from '../ferramenta.js';
 import { txt, bytes, dataHora } from '../util.js';
 import { renderizarMarkdown, urlComVersao } from './markdown-doc.js';
+import { resolverIdSessao } from './sessao-id.js';
 import { extensaoDe, pastaPai, garantirCssArquivos } from './arvore-vps.js';
 import {
   botaoPedirIa, pedidoInvestigarM73, pedirPraIa, pedirNaSessao, pedidoCorrigirCommit,
@@ -157,7 +158,7 @@ export function normalizarProveniencia(item, extra = null) {
 
   const rotuloAgente = ROTULOS_AGENTE[agente] || (agente ? agente : '');
   const rotuloOrigem = ROTULOS_ORIGEM[origem] || (origem ? origem : '');
-  const chatId = sessaoId || conversaId;
+  const chatId = resolverIdSessao(sessaoId || conversaId);
   const chatRotulo = conversaId
     ? (/^\d+$/.test(conversaId) ? `conversa #${conversaId}` : conversaId)
     : sessaoId;

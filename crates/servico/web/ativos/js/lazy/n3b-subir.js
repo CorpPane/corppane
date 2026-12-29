@@ -14,6 +14,7 @@ import {
   abrirConversa, irPara, pedidoNaCaixa, barra, h, botao, limpar, icone, txt, avisar, blocoErroN3b, podeDecidir,
 } from './n3b-base.js';
 import { botaoPedirIa, pedidoLigarRecurso } from './pedir-ia.js';
+import { resolverIdSessao } from './sessao-id.js';
 
 export const ETAPAS_SUBIDA = [
   ['integracao', 'Integração na principal'],
@@ -468,7 +469,7 @@ export function enriquecerEntrega(vs, e, art, { esperando = false, emCurso = fal
     if (autor) noInicio(cab, avatarDe(autor, 'livre', 'pp'));
     const tit = cab.querySelector('strong');
     if (tit && e.conversa_id) {
-      const b = h('button.n3b-tarefa-tit', { type: 'button', 'data-abrir-sessao': txt(e.conversa_id) }, T(projetoDe(e)));
+      const b = h('button.n3b-tarefa-tit', { type: 'button', 'data-abrir-sessao': resolverIdSessao(e.conversa_id) || txt(e.conversa_id) }, T(projetoDe(e)));
       b.addEventListener('click', () => abrirConversa(e.conversa_id, b));
       tit.replaceWith(b);
     }
