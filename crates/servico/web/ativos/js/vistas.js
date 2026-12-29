@@ -1,7 +1,7 @@
 // Vistas Conversas e Por ti.
 
 import { h, botao, limpar } from './dom.js';
-import { criarAvatar, definirEstadoAvatar } from './avatar.js';
+import { criarAvatar, definirEstadoAvatar, reviverAvataresEm } from './avatar.js';
 import { normalizarEquipe, temEquipe, assinaturaEquipe, criarFaixaConversaCard, substituirPreservandoFoco } from './multiAgente.js';
 import { estado, ouvir, emitir, pendente, pendentesDaSessao, sessaoParada, sessaoFixada, sessaoNaoLida, podeEscrever, horaIso, duvidaAberta, nomeMaquina, rotuloNo } from './estado.js';
 import { api, mensagemAmigavel } from './api.js';
@@ -375,6 +375,8 @@ export class VistaConversas {
           animar,
           aoAbrir: (id, origem) => emitir('abrir-sessao', { sessao: id, origem }),
         }), c.bt);
+      } else {
+        reviverAvataresEm(c.faixaSlot);
       }
     } else {
       c.env.classList.remove('cartao', 'cs-com-equipe', 'vez', 'erro');

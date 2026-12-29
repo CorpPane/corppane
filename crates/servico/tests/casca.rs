@@ -3211,11 +3211,11 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/avatar.js",
-        "062f2b605015bc35c139b841aff041e87a741855fb616e86cda781a511c42dd1",
+        "87a91acd1e154c037e1a094d8348ab4ec67e0a6e7473ab5814a03522d70f19e8",
     ),
     (
         "ativos/js/caixa.js",
-        "7f71953a7a6a909a56db4bfc3ee7b578ccf4068d737bf21b503eadbacc63f161",
+        "0ea1508706624e5d10d0815765482e4fcb7c89880ca5bf7564d30ed41f3756bc",
     ),
     (
         "ativos/js/conversa.js",
@@ -3711,7 +3711,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/vistas.js",
-        "e28280b58f61fa0985ea3bc169dc5f6030890bf56d2714363f4ecfcc0203b59c",
+        "217b0b737e03d2e927f966724c89efdeece88f8164ad77f7831dd8f7fd5bce95",
     ),
     (
         "ativos/pwa/lazy/apple-touch-icon.png",

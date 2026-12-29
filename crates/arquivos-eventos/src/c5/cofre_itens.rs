@@ -1147,13 +1147,16 @@ impl RepositorioC5 {
             .collect())
     }
 
-    /// Item que o agente pode usar, sem valor (regra no topo do módulo). `None` se não há.
-    async fn linha_item_para_agente(
+    /// Todos os itens com `nome` que o agente pode usar nesta área, ordenados colocando primeiro
+    /// os que já têm uso/alvos configurados (evita que uma cópia pessoal antiga com `alvos: []`
+    /// sombreie uma cópia `time` ou concedida com alvos válidos), mantendo prioridade de escopo
+    /// (`pessoal` > `restrito` > `time` > `app`) em caso de empate.
+    async fn linhas_itens_para_agente(
         &self,
         usuario: &UsuarioItemCofre,
         nome: &str,
         agora_s: i64,
-    ) -> Result<Option<LinhaItem>, ErroC5> {
+    ) -> Result<Vec<LinhaItem>, ErroC5> {
         let pessoa = validar_identificador_simples(&usuario.pessoa, "pessoa", 128)?;
         let area = validar_area(&usuario.area_id)?;
         let nome_ok = validar_nome_chave(nome)?;
@@ -1180,19 +1183,35 @@ impl RepositorioC5 {
                                  AND (c.area_id IS NULL OR c.area_id = ?3) \
                                  AND ((c.a_quem_tipo = 'pessoa' AND c.a_quem_id = ?2) \
                                    OR (c.a_quem_tipo = 'funcionario' AND c.a_quem_id = ?5))) ) \
-              ORDER BY (k.escopo = 'pessoal' AND k.dono_ou_app_id = ?2) DESC, \
+              ORDER BY (k.uso = 'processo' OR (k.alvos_json IS NOT NULL AND k.alvos_json != '' AND k.alvos_json != '[]')) DESC, \
+                       (k.escopo = 'pessoal' AND k.dono_ou_app_id = ?2) DESC, \
                        CASE k.escopo WHEN 'pessoal' THEN 0 WHEN 'restrito' THEN 1 \
-                                     WHEN 'time' THEN 2 ELSE 3 END, k.id \
-              LIMIT 1",
+                                     WHEN 'time' THEN 2 ELSE 3 END, \
+                       k.criado_em DESC, k.id ASC \
+              LIMIT 16",
         )
         .bind(&nome_ok)
         .bind(&pessoa)
         .bind(&area)
         .bind(agora_s)
         .bind(func)
-        .fetch_optional(&self.pool_nucleo)
+        .fetch_all(&self.pool_nucleo)
         .await
-        .map_err(|e| mapear_erro_sqlx("linha_item_para_agente", e))
+        .map_err(|e| mapear_erro_sqlx("linhas_itens_para_agente", e))
+    }
+
+    /// Item prioritário que o agente pode usar, sem valor (regra no topo do módulo). `None` se não há.
+    async fn linha_item_para_agente(
+        &self,
+        usuario: &UsuarioItemCofre,
+        nome: &str,
+        agora_s: i64,
+    ) -> Result<Option<LinhaItem>, ErroC5> {
+        Ok(self
+            .linhas_itens_para_agente(usuario, nome, agora_s)
+            .await?
+            .into_iter()
+            .next())
     }
 
     /// Item `time`/`restrito` global para login humano de CLI por administrador (`eh_admin = true`),
@@ -1674,7 +1693,12 @@ impl RepositorioC5 {
                                  AND (c.area_id IS NULL OR c.area_id = ?2) \
                                  AND ((c.a_quem_tipo = 'pessoa' AND c.a_quem_id = ?1) \
                                    OR (c.a_quem_tipo = 'funcionario' AND c.a_quem_id = ?4))) ) \
-              ORDER BY k.nome ASC, k.id ASC \
+              ORDER BY k.nome ASC, \
+                       (k.uso = 'processo' OR (k.alvos_json IS NOT NULL AND k.alvos_json != '' AND k.alvos_json != '[]')) DESC, \
+                       (k.escopo = 'pessoal' AND k.dono_ou_app_id = ?1) DESC, \
+                       CASE k.escopo WHEN 'pessoal' THEN 0 WHEN 'restrito' THEN 1 \
+                                     WHEN 'time' THEN 2 ELSE 3 END, \
+                       k.criado_em DESC, k.id ASC \
               LIMIT 200",
         )
         .bind(&pessoa)
@@ -1746,42 +1770,69 @@ impl RepositorioC5 {
             .map(|c| c.trim().to_ascii_lowercase())
             .filter(|c| !c.is_empty());
         let resultado = async {
-            let Some(l) = self.linha_item_para_agente(usuario, nome, agora_s).await? else {
+            let candidatos = self
+                .linhas_itens_para_agente(usuario, nome, agora_s)
+                .await?;
+            if candidatos.is_empty() {
                 return Err(ErroC5::nao_encontrado(
                     "chave.nao_encontrada",
                     "Não há item com este nome liberado para este agente nesta área.",
                 ));
-            };
-            let item = Self::item_da_linha(&l)?;
-            if item.tipo != TipoItemCofre::Senha {
-                return Err(ErroC5::proibido(
-                    "chave.tipo_nao_senha",
-                    "Preenchimento no navegador aceita apenas itens do cofre com tipo \"senha\". Ajuste em Conexões › Chaves › Modo de uso.",
-                ));
             }
-            if item.alvos.is_empty() {
-                return Err(ErroC5::proibido(
-                    "chave.alvo_nao_permitido",
-                    "Esta senha não tem origens (https://…) liberadas nos alvos do item. Cadastre a origem do site em Conexões › Chaves › Modo de uso.",
-                ));
-            }
-            if let Some(raw_url) = origem_hint {
-                let origem = origem_de_url_cofre(raw_url).ok_or_else(|| {
+            let origem_esperada = if let Some(raw_url) = origem_hint {
+                Some(origem_de_url_cofre(raw_url).ok_or_else(|| {
                     ErroC5::proibido(
                         "chave.url_invalida",
                         "A origem informada para preenchimento de senha deve ser https://.",
                     )
-                })?;
-                if !item.alvos.contains(&origem) {
-                    return Err(ErroC5::proibido(
+                })?)
+            } else {
+                None
+            };
+            let mut escolhido: Option<(LinhaItem, ItemParaAgente)> = None;
+            let mut primeiro_erro: Option<ErroC5> = None;
+            for cand in candidatos {
+                let item = Self::item_da_linha(&cand)?;
+                let err = if item.tipo != TipoItemCofre::Senha {
+                    Some(ErroC5::proibido(
+                        "chave.tipo_nao_senha",
+                        "Preenchimento no navegador aceita apenas itens do cofre com tipo \"senha\". Ajuste em Conexões › Chaves › Modo de uso.",
+                    ))
+                } else if item.alvos.is_empty() {
+                    Some(ErroC5::proibido(
+                        "chave.alvo_nao_permitido",
+                        "Esta senha não tem origens (https://…) liberadas nos alvos do item. Cadastre a origem do site em Conexões › Chaves › Modo de uso.",
+                    ))
+                } else if let Some(ref origem) = origem_esperada
+                    && !item.alvos.contains(origem)
+                {
+                    Some(ErroC5::proibido(
                         "chave.alvo_nao_permitido",
                         format!(
                             "Esta senha não está liberada para a origem {origem}. Origens permitidas no item: {}.",
                             item.alvos.join(", ")
                         ),
-                    ));
+                    ))
+                } else {
+                    None
+                };
+                if let Some(e) = err {
+                    if primeiro_erro.is_none() {
+                        primeiro_erro = Some(e);
+                    }
+                    continue;
                 }
+                escolhido = Some((cand, item));
+                break;
             }
+            let Some((l, item)) = escolhido else {
+                return Err(primeiro_erro.unwrap_or_else(|| {
+                    ErroC5::nao_encontrado(
+                        "chave.nao_encontrada",
+                        "Não há item com este nome liberado para este agente nesta área.",
+                    )
+                }));
+            };
             let escopo = EscopoChaveC5::parsear(&l.2)?;
             let tipo_valor = TipoValorChave::parsear(&l.4)?;
             let escopo_cifra = escopo_hkdf_chave(escopo, &l.3);
@@ -1931,61 +1982,96 @@ impl RepositorioC5 {
         let como = saida.como();
         let negar = |codigo: &str, msg: &str| ErroC5::proibido(codigo.to_owned(), msg.to_owned());
         let resultado = async {
-            let Some(l) = self.linha_item_para_agente(usuario, nome, agora_s).await? else {
+            let candidatos = self
+                .linhas_itens_para_agente(usuario, nome, agora_s)
+                .await?;
+            if candidatos.is_empty() {
                 return Err(ErroC5::nao_encontrado(
                     "chave.nao_encontrada",
                     "Não há item com este nome liberado para este agente nesta área.",
                 ));
+            }
+            let origem_http = match saida {
+                SaidaItemCofre::Intermediado { url } => Some(origem_de_url_cofre(url).ok_or_else(|| {
+                    negar(
+                        "chave.url_invalida",
+                        "A URL tem de ser https://, sem usuário nem senha.",
+                    )
+                })?),
+                _ => None,
             };
-            let item = Self::item_da_linha(&l)?;
-            if item.tipo == TipoItemCofre::Senha {
-                return Err(negar(
-                    "chave.senha_so_no_navegador",
-                    "Senha de site só é preenchida pelo servidor no navegador.",
-                ));
+            let mut escolhido: Option<(LinhaItem, ItemParaAgente)> = None;
+            let mut primeiro_erro: Option<ErroC5> = None;
+            for cand in candidatos {
+                let item = Self::item_da_linha(&cand)?;
+                let err = if item.tipo == TipoItemCofre::Senha {
+                    Some(negar(
+                        "chave.senha_so_no_navegador",
+                        "Senha de site só é preenchida pelo servidor no navegador.",
+                    ))
+                } else {
+                    match saida {
+                        SaidaItemCofre::Intermediado { .. } => {
+                            let origem = origem_http.as_deref().unwrap_or("");
+                            if !item.alvos.iter().any(|a| a == origem) {
+                                Some(negar(
+                                    "chave.alvo_nao_permitido",
+                                    "Este item não pode ser enviado a esta origem (não está nos alvos dele).",
+                                ))
+                            } else {
+                                None
+                            }
+                        }
+                        SaidaItemCofre::Conector { slug } => {
+                            if !item.alvos.contains(&format!("conector:{slug}")) {
+                                Some(negar(
+                                    "chave.alvo_nao_permitido",
+                                    "Este item não está liberado para este conector.",
+                                ))
+                            } else {
+                                None
+                            }
+                        }
+                        SaidaItemCofre::Processo { executavel } => {
+                            if item.uso != UsoItemCofre::Processo {
+                                Some(negar(
+                                    "chave.uso_nao_processo",
+                                    "Este item é só intermediado: não vai a processo do agente. O dono pode mudar para \"processo\", com o aviso de que o agente consegue ler.",
+                                ))
+                            } else {
+                                let exe_ok = !executavel.is_empty()
+                                    && executavel.len() <= 80
+                                    && !executavel.contains(['/', '\\', ' '])
+                                    && !contem_controle_ou_m73(executavel);
+                                if !exe_ok {
+                                    Some(ErroC5::invalido(
+                                        "chave.executavel_invalido",
+                                        "Informe só o nome do executável.",
+                                    ))
+                                } else {
+                                    None
+                                }
+                            }
+                        }
+                    }
+                };
+                if let Some(e) = err {
+                    if primeiro_erro.is_none() {
+                        primeiro_erro = Some(e);
+                    }
+                    continue;
+                }
+                escolhido = Some((cand, item));
+                break;
             }
-            match saida {
-                SaidaItemCofre::Intermediado { url } => {
-                    let origem = origem_de_url_cofre(url).ok_or_else(|| {
-                        negar(
-                            "chave.url_invalida",
-                            "A URL tem de ser https://, sem usuário nem senha.",
-                        )
-                    })?;
-                    if !item.alvos.contains(&origem) {
-                        return Err(negar(
-                            "chave.alvo_nao_permitido",
-                            "Este item não pode ser enviado a esta origem (não está nos alvos dele).",
-                        ));
-                    }
-                }
-                SaidaItemCofre::Conector { slug } => {
-                    if !item.alvos.contains(&format!("conector:{slug}")) {
-                        return Err(negar(
-                            "chave.alvo_nao_permitido",
-                            "Este item não está liberado para este conector.",
-                        ));
-                    }
-                }
-                SaidaItemCofre::Processo { executavel } => {
-                    if item.uso != UsoItemCofre::Processo {
-                        return Err(negar(
-                            "chave.uso_nao_processo",
-                            "Este item é só intermediado: não vai a processo do agente. O dono pode mudar para \"processo\", com o aviso de que o agente consegue ler.",
-                        ));
-                    }
-                    let exe_ok = !executavel.is_empty()
-                        && executavel.len() <= 80
-                        && !executavel.contains(['/', '\\', ' '])
-                        && !contem_controle_ou_m73(executavel);
-                    if !exe_ok {
-                        return Err(ErroC5::invalido(
-                            "chave.executavel_invalido",
-                            "Informe só o nome do executável.",
-                        ));
-                    }
-                }
-            }
+            let Some((l, item)) = escolhido else {
+                return Err(primeiro_erro.unwrap_or_else(|| {
+                    ErroC5::nao_encontrado(
+                        "chave.nao_encontrada",
+                        "Não há item com este nome liberado para este agente nesta área.",
+                    )
+                }));
+            };
             let escopo = EscopoChaveC5::parsear(&l.2)?;
             let tipo_valor = TipoValorChave::parsear(&l.4)?;
             let valor = self

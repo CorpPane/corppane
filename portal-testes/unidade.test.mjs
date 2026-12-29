@@ -22,7 +22,7 @@ import { urlSegura, analisar, inline, renderizar } from '../crates/servico/web/a
 import { tipoOculto, marcador, segmentar, contarOcultos, revelarEm, lerPonteiro, textoDeTerminal } from '../crates/servico/web/ativos/js/revelar.js';
 import {
   PALETAS, CHAVES_PALETA, OLHOS, ACESSORIOS, PRESETS, fnv1a32, aparencia, estadoAvatar, indicadorAtivo,
-  desenhar, criarAvatar, definirEstadoAvatar, repintarTodos, estatisticasAvatares, pausarAvataresPor,
+  desenhar, criarAvatar, definirEstadoAvatar, reviverAvataresEm, repintarTodos, estatisticasAvatares, pausarAvataresPor,
 } from '../crates/servico/web/ativos/js/avatar.js';
 import { renderFerramenta } from '../crates/servico/web/ativos/js/ferramenta.js';
 import { abrirDialogo } from '../crates/servico/web/ativos/js/dialogos.js';
@@ -2203,6 +2203,75 @@ describe('Rodada 004 · TW-13, TW-14 e TW-15 (cache de avatar, foco na lista, hi
       rel.rodar(1); // o loop para com este relógio, antes de restaurá-lo
       MQ_REDUZIDO.matches = false;
       document.documentElement.removeAttribute('data-tema');
+      if (antes.io === undefined) delete globalThis.IntersectionObserver;
+      else globalThis.IntersectionObserver = antes.io;
+      if (antes.mm === undefined) delete globalThis.matchMedia;
+      else globalThis.matchMedia = antes.mm;
+      rel.restaurar();
+      des();
+    }
+  });
+
+  test('W-6 / GPU faxina: reanexar cartão em cache restaura width/height do canvas (sem quadrado preto)', () => {
+    const des = instalarDomFalso();
+    const rel = relogioFalso();
+    const antes = { io: globalThis.IntersectionObserver, mm: globalThis.matchMedia, now: Date.now };
+    let agoraMs = antes.now() + 10_000;
+    Date.now = () => agoraMs;
+    globalThis.IntersectionObserver = IOFalso;
+    globalThis.matchMedia = () => MQ_REDUZIDO;
+    MQ_REDUZIDO.matches = false;
+    const ativos = [];
+    try {
+      const ancora = criarAvatar('chefe', 'rodando', 'p');
+      const card = criarAvatar('dev-piloto-pixel', 'rodando', 'p');
+      const faixa = document.createElement('div');
+      const mini = criarAvatar('release', 'livre', 'xs', undefined, { animar: false, semSelo: true });
+      faixa.append(mini);
+      document.body.append(ancora, card, faixa);
+      ativos.push(ancora, card, faixa);
+
+      const cvCard = card.querySelector('canvas');
+      const cvMini = mini.querySelector('canvas');
+      const dimCard = cvCard.width;
+      const dimMini = cvMini.width;
+      assert.ok(dimCard >= 16 && dimMini >= 16, 'dimensões iniciais válidas');
+
+      const io = IOFalso.instancias.at(-1);
+      io.disparar([ancora.querySelector('canvas'), cvCard, cvMini], true);
+
+      // Simula troca de aba/filtro: card e faixa saem do DOM enquanto o loop roda > 2 s
+      card.remove();
+      faixa.remove();
+      agoraMs += 2600;
+      rel.rodar(1);
+
+      assert.equal(cvCard.width, 0, 'faxina liberou buffer GPU do avatar desconectado');
+      assert.equal(cvCard.height, 0);
+      assert.equal(cvMini.width, 0, 'faxina liberou buffer GPU do mini-avatar na faixa');
+      assert.equal(cvMini.height, 0);
+
+      // Volta para a aba: cartões em cache voltam ao DOM; definirEstadoAvatar e reviverAvataresEm restauram o canvas
+      document.body.append(card, faixa);
+      definirEstadoAvatar(card, 'rodando', { animar: true });
+      reviverAvataresEm(faixa);
+
+      assert.equal(cvCard.width, dimCard, 'definirEstadoAvatar restaurou width do canvas');
+      assert.equal(cvCard.height, dimCard, 'definirEstadoAvatar restaurou height do canvas');
+      const copiaCard = cvCard.copias.at(-1);
+      assert.ok(copiaCard && copiaCard.w === dimCard && copiaCard.h === dimCard, 'drawImage desenhou com dimensões reais');
+
+      assert.equal(cvMini.width, dimMini, 'reviverAvataresEm restaurou width do mini-avatar');
+      assert.equal(cvMini.height, dimMini, 'reviverAvataresEm restaurou height do mini-avatar');
+      const copiaMini = cvMini.copias.at(-1);
+      assert.ok(copiaMini && copiaMini.w === dimMini && copiaMini.h === dimMini, 'mini-avatar redesenhado com dimensões reais');
+    } finally {
+      for (const el of ativos) el.remove();
+      const io = IOFalso.instancias.at(-1);
+      if (io) io.disparar([...io.alvos], false);
+      rel.rodar(1);
+      Date.now = antes.now;
+      MQ_REDUZIDO.matches = false;
       if (antes.io === undefined) delete globalThis.IntersectionObserver;
       else globalThis.IntersectionObserver = antes.io;
       if (antes.mm === undefined) delete globalThis.matchMedia;
