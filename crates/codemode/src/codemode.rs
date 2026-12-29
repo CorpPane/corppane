@@ -76,7 +76,7 @@ const GUIA_AJUDA: &str = concat!(
     "orq.servidor.tarefa(args: { servidor: string; acao: \"iniciar\"|\"ver\"|\"parar\"|\"listar\"; comando?: string; tarefa_id?: string; estado?: string; cursor?: string }): Promise<unknown>\n",
     "orq.servidor.arquivos(args: { servidor: string; acao: \"listar\"|\"stat\"|\"ler\"|\"escrever\"|\"baixar\"|\"enviar\"; caminho: string; conteudo?: string; sobrescrever?: boolean; limite_bytes?: number }): Promise<unknown>\n",
     "orq.servidor.tunel(args: { servidor: string; acao: \"abrir\"|\"listar\"|\"fechar\"; host_remoto?: string; porta_remota?: number; ttl_s?: number; tunel_id?: string }): Promise<unknown>\n",
-    "orq.proxies.listar(filtros?) | orq.proxies.status(proxy?) | orq.proxies.testar(proxy?) | orq.proxies.requisitar({ url, metodo?, proxy?, pais?, cabecalhos?, corpo?, timeout_ms?, max_bytes? }) | orq.proxies.abrir_tunel({ proxy?, pais?, ttl_s? }) | orq.proxies.listar_tuneis() | orq.proxies.fechar_tunel(tunel_id)\n",
+    "orq.proxies.listar(filtros?) | orq.proxies.status(proxy?) | orq.proxies.testar(proxy?) | orq.proxies.testar_todos() | orq.proxies.criar(args) | orq.proxies.atualizar(args) | orq.proxies.remover(proxy) | orq.proxies.requisitar({ url, metodo?, proxy?, pais?, cabecalhos?, corpo?, timeout_ms?, max_bytes? }) | orq.proxies.abrir_tunel({ proxy?, pais?, ttl_s? }) | orq.proxies.listar_tuneis() | orq.proxies.fechar_tunel(tunel_id) | orq.proxies.listar_provedores() | orq.proxies.conectar_provedor(args) | orq.proxies.sincronizar_provedor(provedorIdOuArgs) | orq.proxies.remover_provedor(provedorIdOuArgs)\n",
     "orq.muse(opOuArgs) | orq.muse.estado() | orq.muse.abrir() | orq.muse.listarConversas() | orq.muse.enviar(args) | orq.muse.lerMensagens(args?) | orq.muse.cota()\n",
     "orq.ideias.contexto(args?) | orq.ideias.listar(args?) | orq.ideias.propor(args) | orq.ideias.atualizar(args)"
 );
@@ -172,10 +172,18 @@ globalThis.orq = Object.freeze({{
     listar: (filtros = {{}}) => __pedir('proxies', 'listar', filtros ?? {{}}),
     status: (proxy) => __pedir('proxies', 'status', typeof proxy === 'string' ? {{ proxy }} : (proxy ?? {{}})),
     testar: (proxy) => __pedir('proxies', 'testar', typeof proxy === 'string' ? {{ proxy }} : (proxy ?? {{}})),
+    testar_todos: () => __pedir('proxies', 'testar_todos', {{}}),
+    criar: (args) => __pedir('proxies', 'criar', args ?? {{}}),
+    atualizar: (args) => __pedir('proxies', 'atualizar', args ?? {{}}),
+    remover: (proxy) => __pedir('proxies', 'remover', typeof proxy === 'string' ? {{ proxy }} : (proxy ?? {{}})),
     requisitar: (args) => __pedir('proxies', 'requisitar', typeof args === 'string' ? {{ url: args }} : (args ?? {{}})),
     abrir_tunel: (args = {{}}) => __pedir('proxies', 'abrir_tunel', typeof args === 'string' ? {{ proxy: args }} : (args ?? {{}})),
     listar_tuneis: () => __pedir('proxies', 'listar_tuneis', {{}}),
     fechar_tunel: (tunelId) => __pedir('proxies', 'fechar_tunel', typeof tunelId === 'string' ? {{ tunel_id: tunelId }} : (tunelId ?? {{}})),
+    listar_provedores: () => __pedir('proxies', 'listar_provedores', {{}}),
+    conectar_provedor: (args) => __pedir('proxies', 'conectar_provedor', args ?? {{}}),
+    sincronizar_provedor: (idOuArgs) => __pedir('proxies', 'sincronizar_provedor', typeof idOuArgs === 'string' ? {{ provedor_id: idOuArgs }} : (idOuArgs ?? {{}})),
+    remover_provedor: (idOuArgs) => __pedir('proxies', 'remover_provedor', typeof idOuArgs === 'string' ? {{ provedor_id: idOuArgs }} : (idOuArgs ?? {{}})),
   }}),
   muse: Object.freeze(Object.assign(
     (opOuArgs = {{ operacao: 'estado' }}) => __pedir('muse', 'operacao', typeof opOuArgs === 'string' ? {{ operacao: opOuArgs }} : (opOuArgs ?? {{}})),
@@ -1041,7 +1049,7 @@ impl PonteCodeMode {
                     ));
                 }
                 "proxies" => match metodo {
-                    "listar" | "status" | "listar_tuneis" => {
+                    "listar" | "status" | "listar_tuneis" | "listar_provedores" => {
                         if !tem("leitura") {
                             return Err(Recusa::proibido(
                                 "Escopo MCP externo insuficiente: \"orq.proxies\" de leitura exige o escopo \"leitura\".",
@@ -1275,7 +1283,10 @@ impl ChamadorHost for PonteCodeMode {
                 }
             }
             "proxies" => {
-                if !matches!(metodo, "listar" | "status" | "listar_tuneis") {
+                if !matches!(
+                    metodo,
+                    "listar" | "status" | "listar_tuneis" | "listar_provedores"
+                ) {
                     self.exigir_sem_contaminacao(&format!("orq.proxies.{metodo}"))?;
                 }
                 if metodo == "requisitar" {

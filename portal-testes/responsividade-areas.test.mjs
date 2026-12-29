@@ -258,6 +258,15 @@ function criarServidorAuditoria() {
           },
         ],
         resumo: { total: 2, conectados: 1, degradados: 1, indisponiveis: 0, desligados: 0, liberados_agentes: 2, tuneis_ativos: 1, total_usos: 22 },
+        provedores: [
+          {
+            id: 'pxp_1', provedor: 'proxy_seller', provedor_rotulo: 'Proxy-Seller',
+            nome: 'Proxy-Seller Brasil', chave_cofre_id: 'chv_ps1', chave_cofre_nome: 'PROXY_SELLER_BR',
+            chave_cofre_sufixo: '…5xHJ', protocolo_padrao: 'socks5h', tipos: ['isp', 'ipv4'],
+            permitir_agentes_padrao: true, desligar_ausentes: true, habilitado: true,
+            ultima_sync_em: Math.floor(Date.now() / 1000) - 60, ultima_sync_ok: true, ultima_sync_total: 20, ultimo_erro: null,
+          },
+        ],
         warp: { habilitado: true, estado: 'conectado', bind: 'socks5h://127.0.0.1:40100', ip_saida: '198.51.100.99' },
         nos_proxy: [{ no_id: 'no-pc', nome: 'PC Trabalho', online: true }],
         tuneis_ativos: [{ tunel_id: 'pxt_01', proxy_slug: 'saida-br', proxy_url: 'http://127.0.0.1:41234', conversa_id: 12, expira_em: Math.floor(Date.now() / 1000) + 1800 }],

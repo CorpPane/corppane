@@ -139,6 +139,7 @@ pub(crate) mod operador_agenda;
 pub mod operador_local;
 pub mod ouvinte;
 pub mod projecao;
+pub mod proxies_provedores;
 pub mod proxies_rotas;
 pub mod rede_aplicacao;
 pub mod rede_coletor;

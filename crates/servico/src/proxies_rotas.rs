@@ -62,7 +62,7 @@ use crate::nucleo::{NucleoDominio, ok_json, recusa_para_erro};
 use crate::seguranca::{Credencial, Identidade};
 use crate::{Srv, travar};
 
-/// Lista fechada das 7 rotas `/api/v1/conexoes/proxies*`.
+/// Lista fechada das 12 rotas `/api/v1/conexoes/proxies*`.
 pub const ROTAS_PROXIES: &[(&str, &str)] = &[
     ("GET", "/api/v1/conexoes/proxies"),
     ("POST", "/api/v1/conexoes/proxies"),
@@ -71,6 +71,11 @@ pub const ROTAS_PROXIES: &[(&str, &str)] = &[
     ("POST", "/api/v1/conexoes/proxies/{id}/testar"),
     ("POST", "/api/v1/conexoes/proxies/testar-todos"),
     ("DELETE", "/api/v1/conexoes/proxies/tuneis/{tunel_id}"),
+    ("GET", "/api/v1/conexoes/proxies/provedores"),
+    ("POST", "/api/v1/conexoes/proxies/provedores"),
+    ("PATCH", "/api/v1/conexoes/proxies/provedores/{id}"),
+    ("DELETE", "/api/v1/conexoes/proxies/provedores/{id}"),
+    ("POST", "/api/v1/conexoes/proxies/provedores/{id}/sincronizar"),
 ];
 
 const ESCOPO_COFRE_PROXIES: &str = "proxies";
@@ -112,6 +117,20 @@ pub fn rotas() -> Router<Arc<Srv>> {
         .route(
             "/api/v1/conexoes/proxies/testar-todos",
             post(testar_todos_rota),
+        )
+        .route(
+            "/api/v1/conexoes/proxies/provedores",
+            get(crate::proxies_provedores::listar_provedores_rota)
+                .post(crate::proxies_provedores::criar_provedor_rota),
+        )
+        .route(
+            "/api/v1/conexoes/proxies/provedores/{id}",
+            patch(crate::proxies_provedores::atualizar_provedor_rota)
+                .delete(crate::proxies_provedores::remover_provedor_rota),
+        )
+        .route(
+            "/api/v1/conexoes/proxies/provedores/{id}/sincronizar",
+            post(crate::proxies_provedores::sincronizar_provedor_rota),
         )
         .route(
             "/api/v1/conexoes/proxies/tuneis/{tunel_id}",
@@ -190,9 +209,9 @@ impl OrigemProxy {
 }
 
 #[derive(Debug, Clone)]
-struct RegistroProxy {
-    id: String,
-    slug: String,
+pub(crate) struct RegistroProxy {
+    pub(crate) id: String,
+    pub(crate) slug: String,
     nome: String,
     protocolo: ProtocoloProxy,
     host: String,
@@ -203,7 +222,7 @@ struct RegistroProxy {
     regiao: Option<String>,
     pais: Option<String>,
     notas: Option<String>,
-    habilitado: bool,
+    pub(crate) habilitado: bool,
     permitir_agentes: bool,
     padrao: bool,
     estado: String,
@@ -372,7 +391,7 @@ impl RegistroProxy {
     }
 }
 
-fn escopo_proxies() -> EscopoCofre {
+pub(crate) fn escopo_proxies() -> EscopoCofre {
     EscopoCofre::Personalizado {
         escopo: ESCOPO_COFRE_PROXIES.to_owned(),
         id: "global".to_owned(),
@@ -449,7 +468,7 @@ pub fn parsear_url_proxy(bruta: &str) -> Result<UrlProxyParseada, String> {
     })
 }
 
-fn validar_slug_proxy(s: &str) -> Result<String, ErroApi> {
+pub(crate) fn validar_slug_proxy(s: &str) -> Result<String, ErroApi> {
     let limpo = s.trim().to_ascii_lowercase();
     let len = limpo.len();
     if !(2..=48).contains(&len) {
@@ -497,7 +516,7 @@ fn gerar_slug_de_nome(nome: &str) -> String {
     }
 }
 
-fn validar_host_proxy(h: &str) -> Result<String, String> {
+pub(crate) fn validar_host_proxy(h: &str) -> Result<String, String> {
     let limpo = h.trim().trim_start_matches('[').trim_end_matches(']');
     if limpo.is_empty() || limpo.len() > 253 {
         return Err("Host do proxy inválido (1..253 caracteres).".to_owned());
@@ -552,7 +571,7 @@ fn validar_pais_opc(v: Option<String>) -> Result<Option<String>, ErroApi> {
     Ok(Some(limpo))
 }
 
-fn gerar_id_hex(prefixo: &str, bytes_aleat: usize) -> Result<String, ErroApi> {
+pub(crate) fn gerar_id_hex(prefixo: &str, bytes_aleat: usize) -> Result<String, ErroApi> {
     let mut buf = vec![0u8; bytes_aleat];
     getrandom::fill(&mut buf)
         .map_err(|e| ErroApi::interno(&format!("Falha de entropia ao gerar id de proxy: {e}")))?;
@@ -565,11 +584,11 @@ fn gerar_id_hex(prefixo: &str, bytes_aleat: usize) -> Result<String, ErroApi> {
     Ok(hex)
 }
 
-fn agora_s() -> i64 {
+pub(crate) fn agora_s() -> i64 {
     agora_ms() / 1000
 }
 
-fn url_sonda_efetiva() -> String {
+pub(crate) fn url_sonda_efetiva() -> String {
     if let Ok(v) = std::env::var("CORPPANE_PROXY_URL_SONDA") {
         let t = v.trim();
         if !t.is_empty() {
@@ -627,9 +646,9 @@ impl TunelProxyAtivo {
     }
 }
 
-struct EstadoProxies {
+pub(crate) struct EstadoProxies {
     tuneis: Mutex<HashMap<String, TunelProxyAtivo>>,
-    semaforo_sonda: Arc<Semaphore>,
+    pub(crate) semaforo_sonda: Arc<Semaphore>,
     ultima_manutencao_s: AtomicI64,
 }
 
@@ -650,7 +669,7 @@ fn chave_srv(srv: &Srv) -> usize {
     std::ptr::from_ref(srv) as usize
 }
 
-fn estado_proxies(srv: &Srv) -> Arc<EstadoProxies> {
+pub(crate) fn estado_proxies(srv: &Srv) -> Arc<EstadoProxies> {
     let mut mapa = travar(&ESTADOS);
     Arc::clone(
         mapa.entry(chave_srv(srv))
@@ -678,7 +697,7 @@ fn encerrar_tuneis_expirados(est: &EstadoProxies, agora: i64) {
     }
 }
 
-fn encerrar_tuneis_do_proxy(est: &EstadoProxies, proxy_id: &str) {
+pub(crate) fn encerrar_tuneis_do_proxy(est: &EstadoProxies, proxy_id: &str) {
     let removidos: Vec<TunelProxyAtivo> = {
         let mut mapa = travar(&est.tuneis);
         let ids: Vec<String> = mapa
@@ -1676,10 +1695,10 @@ async fn requisitar_via_proxy(
 // ------------------------------------------------------------------ sonda e histórico
 
 #[derive(Debug, Clone, Serialize)]
-struct ResultadoSonda {
+pub(crate) struct ResultadoSonda {
     proxy_id: String,
     slug: String,
-    ok: bool,
+    pub(crate) ok: bool,
     estado: String,
     ip_saida: Option<String>,
     latencia_ms: i64,
@@ -1789,7 +1808,7 @@ fn extrair_ip_saida(corpo: &[u8]) -> Option<String> {
     None
 }
 
-async fn executar_sonda_proxy(
+pub(crate) async fn executar_sonda_proxy(
     pool: &SqlitePool,
     nucleo: &NucleoDominio,
     reg: &RegistroProxy,
@@ -2029,7 +2048,7 @@ async fn listar_todos_db(pool: &SqlitePool) -> Result<Vec<RegistroProxy>, ErroAp
     linhas.iter().map(RegistroProxy::from_row).collect()
 }
 
-async fn obter_proxy_por_id_ou_slug(
+pub(crate) async fn obter_proxy_por_id_ou_slug(
     pool: &SqlitePool,
     chave: &str,
 ) -> Result<Option<RegistroProxy>, ErroApi> {
@@ -2275,10 +2294,28 @@ async fn listar_rota(
         )
         .await?;
         let (warp, nos_proxy) = resumir_saidas_nativas(&srv, q.nucleo, &q.a7, admin).await;
-        let lista_json: Vec<Value> = proxies.iter().map(|p| p.json_tela(admin)).collect();
+        let provedores = if admin {
+            crate::proxies_provedores::listar_provedores_json(&pool).await?
+        } else {
+            Vec::new()
+        };
+        let mapa_meta = crate::proxies_provedores::mapa_meta_provedor_por_proxy(&pool).await?;
+        let lista_json: Vec<Value> = proxies
+            .iter()
+            .map(|p| {
+                let mut v = p.json_tela(admin);
+                if let Some(meta) = mapa_meta.get(&p.id)
+                    && let Some(m) = v.as_object_mut()
+                {
+                    m.insert("provedor_meta".to_owned(), json!(meta));
+                }
+                v
+            })
+            .collect();
         ok_json(json!({
             "ok": true,
             "proxies": lista_json,
+            "provedores": provedores,
             "resumo": resumo,
             "warp": warp,
             "nos_proxy": nos_proxy,
@@ -2705,6 +2742,7 @@ async fn remover_rota(
             .ok_or_else(|| ErroApi::nao_encontrado("Proxy não encontrado."))?;
         let est = estado_proxies(&srv);
         encerrar_tuneis_do_proxy(&est, &atual.id);
+        crate::proxies_provedores::limpar_meta_proxy(&pool, &atual.id).await;
         sqlx::query("DELETE FROM proxies_conectados WHERE id = ?1")
             .bind(&atual.id)
             .execute(&pool)
@@ -3876,11 +3914,35 @@ impl nucleo_mcp::mcp::PortaFerramentaMcp for PortaProxiesMcp {
                         None => return Err(Recusa::nao_encontrado("Túnel não encontrado.")),
                     }
                 }
-                "criar" | "atualizar" | "remover" | "testar_todos" => {
+                "listar_provedores" => {
+                    let provedores = crate::proxies_provedores::listar_provedores_json(pool)
+                        .await
+                        .map_err(erro_api_para_recusa)?;
+                    json!({
+                        "ok": true,
+                        "provedores": provedores,
+                    })
+                }
+                "criar"
+                | "atualizar"
+                | "remover"
+                | "testar_todos"
+                | "conectar_provedor"
+                | "sincronizar_provedor"
+                | "remover_provedor" => {
                     let chamador =
                         crate::admin_chat::verificar_chamador_admin_chat(&srv, ctx).await?;
-                    let (titulo, previa, params_san, carga) =
-                        preparar_mutacao_admin_chat_proxy(&srv, &chamador, acao, obj).await?;
+                    let (titulo, previa, params_san, carga) = if matches!(
+                        acao,
+                        "conectar_provedor" | "sincronizar_provedor" | "remover_provedor"
+                    ) {
+                        crate::proxies_provedores::preparar_mutacao_admin_chat_provedor(
+                            &srv, &chamador, acao, obj,
+                        )
+                        .await?
+                    } else {
+                        preparar_mutacao_admin_chat_proxy(&srv, &chamador, acao, obj).await?
+                    };
                     crate::admin_chat::despachar_mutacao_admin(
                         &srv,
                         &chamador,
@@ -4481,6 +4543,7 @@ pub(crate) async fn executar_mutacao_admin_chat(
                 .ok_or_else(|| Recusa::nao_encontrado("Proxy não encontrado."))?;
             let est = estado_proxies(srv);
             encerrar_tuneis_do_proxy(&est, &atual.id);
+            crate::proxies_provedores::limpar_meta_proxy(pool, &atual.id).await;
             sqlx::query("DELETE FROM proxies_conectados WHERE id = ?1")
                 .bind(&atual.id)
                 .execute(pool)
@@ -4523,13 +4586,19 @@ pub(crate) async fn executar_mutacao_admin_chat(
                 "resumo": calcular_resumo(&atualizados, n_tuneis),
             }))
         }
+        "conectar_provedor" | "sincronizar_provedor" | "remover_provedor" => {
+            crate::proxies_provedores::executar_mutacao_admin_chat_provedor(
+                srv, chamador, acao, carga,
+            )
+            .await
+        }
         outro => Err(Recusa::entrada_invalida(format!(
             "Ação de proxy inválida: \"{outro}\"."
         ))),
     }
 }
 
-fn erro_api_para_recusa(e: ErroApi) -> Recusa {
+pub(crate) fn erro_api_para_recusa(e: ErroApi) -> Recusa {
     Recusa::nova(e.status, e.mensagem)
 }
 
@@ -4762,6 +4831,58 @@ pub(crate) async fn operar_proxy(
             executar_mutacao_admin_chat(srv, &chamador, acao_mcp, &carga)
                 .await
                 .map_err(recusa_para_erro_api)
+        }
+        "listar-provedores" | "provedores" => {
+            let provedores = crate::proxies_provedores::listar_provedores_json(&pool).await?;
+            Ok(json!({ "ok": true, "provedores": provedores }))
+        }
+        "conectar-provedor" | "sincronizar-provedor" | "remover-provedor" => {
+            let acao_mcp = match acao {
+                "conectar-provedor" => "conectar_provedor",
+                "sincronizar-provedor" => "sincronizar_provedor",
+                _ => "remover_provedor",
+            };
+            let mut norm = obj_in.clone();
+            for k in [
+                "permitir_agentes_padrao",
+                "desligar_ausentes",
+                "sincronizar_agora",
+                "testar_apos",
+                "remover_proxies",
+            ] {
+                if let Some(b) = px_norm_bool(obj_in, k) {
+                    norm.insert(k.to_owned(), json!(b));
+                }
+            }
+            let chamador = crate::admin_chat::ChamadorAdminChat {
+                pessoa: pessoa.to_owned(),
+                email: email.to_owned(),
+                conversa_id: 0,
+                agente: "operador_local".to_owned(),
+                area_trabalho: nucleo.area_casa.clone(),
+                eh_rotina: false,
+            };
+            let (titulo, previa, params_san, carga) =
+                crate::proxies_provedores::preparar_mutacao_admin_chat_provedor(
+                    srv, &chamador, acao_mcp, &norm,
+                )
+                .await
+                .map_err(recusa_para_erro_api)?;
+            if ensaiar {
+                return Ok(json!({
+                    "ok": true,
+                    "ensaio": true,
+                    "acao": acao_mcp,
+                    "titulo": titulo,
+                    "previa": previa,
+                    "parametros": params_san,
+                }));
+            }
+            crate::proxies_provedores::executar_mutacao_admin_chat_provedor(
+                srv, &chamador, acao_mcp, &carga,
+            )
+            .await
+            .map_err(recusa_para_erro_api)
         }
         outro => Err(ErroApi::novo(
             400,

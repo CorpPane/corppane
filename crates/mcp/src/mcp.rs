@@ -850,7 +850,7 @@ pub const FERRAMENTAS_IDEIAS: [&str; 1] = ["ideias"];
 pub const FERRAMENTAS_PROXIES: [&str; 1] = ["proxies"];
 
 /// Ações permitidas em `orq_proxies`.
-pub const ACOES_PROXIES_MCP: [&str; 11] = [
+pub const ACOES_PROXIES_MCP: [&str; 15] = [
     "listar",
     "status",
     "testar",
@@ -862,51 +862,78 @@ pub const ACOES_PROXIES_MCP: [&str; 11] = [
     "abrir_tunel",
     "listar_tuneis",
     "fechar_tunel",
+    "listar_provedores",
+    "conectar_provedor",
+    "sincronizar_provedor",
+    "remover_provedor",
 ];
 
 /// Catálogo estrito da ferramenta `proxies` (`orq_proxies`), esquema plano sem `anyOf`/`oneOf`.
 pub fn catalogo_ferramentas_proxies(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
+    let mut props = serde_json::Map::new();
+    let entradas: [(&str, Value); 38] = [
+        ("acao", json!({ "type": "string", "enum": ACOES_PROXIES_MCP })),
+        ("proxy", json!({ "type": "string", "minLength": 1, "maxLength": 64, "description": "slug ou id do proxy (opcional: escolhe automático/padrão)" })),
+        ("pais", json!({ "type": "string", "minLength": 2, "maxLength": 2, "description": "código ISO-2 opcional (ex.: BR, US)" })),
+        ("incluir_indisponiveis", json!({ "type": "boolean" })),
+        ("url", json!({ "type": "string", "minLength": 1, "maxLength": 2048, "description": "URL http:// ou https:// para acao=\"requisitar\"" })),
+        ("metodo", json!({ "type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] })),
+        ("cabecalhos", json!({ "type": "object", "additionalProperties": { "type": "string", "maxLength": 4096 } })),
+        ("corpo", json!({ "type": "string", "maxLength": 131072 })),
+        ("timeout_ms", json!({ "type": "integer", "minimum": 1000, "maximum": 30000 })),
+        ("max_bytes", json!({ "type": "integer", "minimum": 1024, "maximum": 262144 })),
+        ("ttl_s", json!({ "type": "integer", "minimum": 60, "maximum": 1800, "description": "TTL em segundos para acao=\"abrir_tunel\" (padrão 300)" })),
+        ("tunel_id", json!({ "type": "string", "minLength": 1, "maxLength": 64 })),
+        ("nome", json!({ "type": "string", "minLength": 1, "maxLength": 80, "description": "Nome do proxy ou provedor (criar/atualizar/conectar_provedor)" })),
+        ("slug", json!({ "type": "string", "minLength": 1, "maxLength": 64, "description": "Slug único opcional (criar)" })),
+        ("protocolo", json!({ "type": "string", "enum": ["socks5h", "socks5", "http", "https"] })),
+        ("host", json!({ "type": "string", "minLength": 1, "maxLength": 253 })),
+        ("porta", json!({ "type": "integer", "minimum": 1, "maximum": 65535 })),
+        ("usuario", json!({ "type": "string", "maxLength": 128 })),
+        ("senha", json!({ "type": "string", "maxLength": 256, "description": "Senha literal opcional (nunca ecoada; prefira senha_cofre ou senha_env_arquivo)" })),
+        ("senha_cofre", json!({ "type": "string", "minLength": 1, "maxLength": 128, "description": "Nome da chave no Cofre do CorpPane" })),
+        ("senha_env_arquivo", json!({ "type": "string", "minLength": 1, "maxLength": 512, "description": "Caminho de arquivo .env dentro de área autorizada" })),
+        ("senha_env_chave", json!({ "type": "string", "minLength": 1, "maxLength": 128, "description": "Nome da variável dentro de senha_env_arquivo" })),
+        ("limpar_senha", json!({ "type": "boolean" })),
+        ("origem", json!({ "type": "string", "maxLength": 32 })),
+        ("regiao", json!({ "type": "string", "maxLength": 80 })),
+        ("notas", json!({ "type": "string", "maxLength": 400 })),
+        ("habilitado", json!({ "type": "boolean" })),
+        ("permitir_agentes", json!({ "type": "boolean" })),
+        ("padrao", json!({ "type": "boolean" })),
+        ("testar_apos", json!({ "type": "boolean", "description": "Testar conexão após criar/atualizar/sincronizar (padrão true)" })),
+        ("provedor", json!({ "type": "string", "enum": ["proxy_seller"], "description": "Tipo de provedor externo (conectar_provedor)" })),
+        ("provedor_id", json!({ "type": "string", "minLength": 3, "maxLength": 64, "description": "ID da conexão do provedor (sincronizar_provedor/remover_provedor)" })),
+        ("chave_cofre_id", json!({ "type": "string", "minLength": 3, "maxLength": 128, "description": "ID de chave existente no Cofre com a API key do provedor" })),
+        ("chave_cofre_nome", json!({ "type": "string", "minLength": 1, "maxLength": 128, "description": "Nome de chave existente no Cofre com a API key do provedor" })),
+        ("api_key", json!({ "type": "string", "maxLength": 256, "description": "Chave de API do provedor (gravada cifrada no Cofre, nunca ecoada)" })),
+        ("api_key_env_arquivo", json!({ "type": "string", "minLength": 1, "maxLength": 512, "description": "Arquivo .env autorizado contendo a chave de API do provedor" })),
+        ("api_key_env_chave", json!({ "type": "string", "minLength": 1, "maxLength": 128, "description": "Variável em api_key_env_arquivo com a chave de API do provedor" })),
+        ("protocolo_padrao", json!({ "type": "string", "enum": ["socks5h", "socks5", "http"], "description": "Protocolo usado para proxies sincronizados do provedor" })),
+    ];
+    for (k, v) in entradas {
+        props.insert(k.to_owned(), v);
+    }
+    props.insert(
+        "tipos".to_owned(),
+        json!({
+            "type": "array",
+            "items": { "type": "string", "enum": ["isp", "ipv4", "ipv6", "mobile", "mix"] },
+            "description": "Tipos de proxy do provedor a sincronizar (padrão [\"isp\", \"ipv4\"])"
+        }),
+    );
+    props.insert("permitir_agentes_padrao".to_owned(), json!({ "type": "boolean" }));
+    props.insert("desligar_ausentes".to_owned(), json!({ "type": "boolean" }));
+    props.insert("sincronizar_agora".to_owned(), json!({ "type": "boolean" }));
+    props.insert("remover_proxies".to_owned(), json!({ "type": "boolean" }));
+
     vec![def_tool(
         prefixo,
         "proxies",
-        "Proxies conectados do CorpPane (listar, status, testar, testar_todos, criar, atualizar, remover, requisitar HTTP/HTTPS via proxy, abrir_tunel loopback local, listar_tuneis, fechar_tunel). Mutações exigem administrador em conversa local (nunca MCP externo) e passam por Por ti › Envios (S-24) ou modo direto se habilitado em Configurações. Prefira senha_cofre ou senha_env_arquivo+senha_env_chave; credenciais nunca são expostas ao agente.",
+        "Proxies conectados do CorpPane (listar, status, testar, testar_todos, criar, atualizar, remover, requisitar HTTP/HTTPS via proxy, abrir_tunel loopback local, listar_tuneis, fechar_tunel, listar_provedores, conectar_provedor, sincronizar_provedor, remover_provedor). Mutações exigem administrador em conversa local (nunca MCP externo) e passam por Por ti › Envios (S-24) ou modo direto se habilitado em Configurações. Prefira chave_cofre_id/senha_cofre ou *_env_arquivo+*_env_chave; credenciais nunca são expostas ao agente.",
         json!({
             "type": "object",
-            "properties": {
-                "acao": { "type": "string", "enum": ACOES_PROXIES_MCP },
-                "proxy": { "type": "string", "minLength": 1, "maxLength": 64, "description": "slug ou id do proxy (opcional: escolhe automático/padrão)" },
-                "pais": { "type": "string", "minLength": 2, "maxLength": 2, "description": "código ISO-2 opcional (ex.: BR, US)" },
-                "incluir_indisponiveis": { "type": "boolean" },
-                "url": { "type": "string", "minLength": 1, "maxLength": 2048, "description": "URL http:// ou https:// para acao=\"requisitar\"" },
-                "metodo": { "type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] },
-                "cabecalhos": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string", "maxLength": 4096 }
-                },
-                "corpo": { "type": "string", "maxLength": 131072 },
-                "timeout_ms": { "type": "integer", "minimum": 1000, "maximum": 30000 },
-                "max_bytes": { "type": "integer", "minimum": 1024, "maximum": 262144 },
-                "ttl_s": { "type": "integer", "minimum": 60, "maximum": 1800, "description": "TTL em segundos para acao=\"abrir_tunel\" (padrão 300)" },
-                "tunel_id": { "type": "string", "minLength": 1, "maxLength": 64 },
-                "nome": { "type": "string", "minLength": 1, "maxLength": 80, "description": "Nome do proxy (criar/atualizar)" },
-                "slug": { "type": "string", "minLength": 1, "maxLength": 64, "description": "Slug único opcional (criar)" },
-                "protocolo": { "type": "string", "enum": ["socks5h", "socks5", "http", "https"] },
-                "host": { "type": "string", "minLength": 1, "maxLength": 253 },
-                "porta": { "type": "integer", "minimum": 1, "maximum": 65535 },
-                "usuario": { "type": "string", "maxLength": 128 },
-                "senha": { "type": "string", "maxLength": 256, "description": "Senha literal opcional (nunca ecoada; prefira senha_cofre ou senha_env_arquivo)" },
-                "senha_cofre": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Nome da chave no Cofre do CorpPane" },
-                "senha_env_arquivo": { "type": "string", "minLength": 1, "maxLength": 512, "description": "Caminho de arquivo .env dentro de área autorizada" },
-                "senha_env_chave": { "type": "string", "minLength": 1, "maxLength": 128, "description": "Nome da variável dentro de senha_env_arquivo" },
-                "limpar_senha": { "type": "boolean" },
-                "origem": { "type": "string", "maxLength": 32 },
-                "regiao": { "type": "string", "maxLength": 80 },
-                "notas": { "type": "string", "maxLength": 400 },
-                "habilitado": { "type": "boolean" },
-                "permitir_agentes": { "type": "boolean" },
-                "padrao": { "type": "boolean" },
-                "testar_apos": { "type": "boolean", "description": "Testar conexão após criar/atualizar (padrão true)" }
-            },
+            "properties": Value::Object(props),
             "required": ["acao"],
             "additionalProperties": false
         }),

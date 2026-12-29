@@ -811,7 +811,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/mcp/tokens"),
     ("POST", "/api/v1/mcp/tokens"),
     ("POST", "/api/v1/mcp/tokens/{id}/revogar"),
-    // Proxies conectados (`proxies_rotas.rs`): listagem, CRUD, sondas e túneis para agentes.
+    // Proxies conectados (`proxies_rotas.rs` + `proxies_provedores.rs`): listagem, CRUD, sondas, túneis e provedores.
     ("GET", "/api/v1/conexoes/proxies"),
     ("POST", "/api/v1/conexoes/proxies"),
     ("PATCH", "/api/v1/conexoes/proxies/{id}"),
@@ -819,6 +819,11 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/conexoes/proxies/{id}/testar"),
     ("POST", "/api/v1/conexoes/proxies/testar-todos"),
     ("DELETE", "/api/v1/conexoes/proxies/tuneis/{tunel_id}"),
+    ("GET", "/api/v1/conexoes/proxies/provedores"),
+    ("POST", "/api/v1/conexoes/proxies/provedores"),
+    ("PATCH", "/api/v1/conexoes/proxies/provedores/{id}"),
+    ("DELETE", "/api/v1/conexoes/proxies/provedores/{id}"),
+    ("POST", "/api/v1/conexoes/proxies/provedores/{id}/sincronizar"),
     // Configurações globais de sistema e ajuda (`config_sistema.rs`).
     ("GET", "/api/v1/config/roteador"),
     ("PUT", "/api/v1/config/roteador"),

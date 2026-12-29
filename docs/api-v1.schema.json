@@ -53200,9 +53200,15 @@
       "put": {
         "summary": "B3 (c8_instalacao): troca modo de instalação (sozinho/base/no) com Nível 3 e Idempotency-Key",
         "responses": {
-          "200": { "description": "ok" },
-          "400": { "description": "modo inválido" },
-          "403": { "description": "administrador + Nível 3 obrigatório" }
+          "200": {
+            "description": "ok"
+          },
+          "400": {
+            "description": "modo inválido"
+          },
+          "403": {
+            "description": "administrador + Nível 3 obrigatório"
+          }
         }
       }
     },
@@ -53210,9 +53216,15 @@
       "put": {
         "summary": "B3 (c8_instalacao): configura domínios de hospedagem (portal/apps/publicados) com Nível 3 e Idempotency-Key",
         "responses": {
-          "200": { "description": "ok" },
-          "400": { "description": "domínio inválido" },
-          "403": { "description": "administrador + Nível 3 obrigatório" }
+          "200": {
+            "description": "ok"
+          },
+          "400": {
+            "description": "domínio inválido"
+          },
+          "403": {
+            "description": "administrador + Nível 3 obrigatório"
+          }
         }
       }
     },
@@ -74736,6 +74748,12 @@
                       "items": {
                         "type": "object"
                       }
+                    },
+                    "provedores": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
                     }
                   },
                   "required": [
@@ -78240,6 +78258,661 @@
           },
           "503": {
             "description": "S-44: servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conexoes/proxies/provedores": {
+      "get": {
+        "summary": "Lista provedores de proxy conectados e metadados de chaves do Cofre",
+        "responses": {
+          "200": {
+            "description": "Lista de provedores e chaves do Cofre (metadados)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "provedores": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "chaves_cofre": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "provedores",
+                    "chaves_cofre"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Conecta um provedor de proxy (ex.: Proxy-Seller) vinculando chave no Cofre",
+        "parameters": [
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "provedor": {
+                    "type": "string",
+                    "enum": [
+                      "proxy_seller"
+                    ]
+                  },
+                  "nome": {
+                    "type": "string"
+                  },
+                  "chave_cofre_id": {
+                    "type": "string"
+                  },
+                  "chave_cofre_nome": {
+                    "type": "string"
+                  },
+                  "api_key": {
+                    "type": "string"
+                  },
+                  "cofre_destino_id": {
+                    "type": "string"
+                  },
+                  "protocolo_padrao": {
+                    "type": "string",
+                    "enum": [
+                      "socks5h",
+                      "socks5",
+                      "http"
+                    ]
+                  },
+                  "tipos": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "permitir_agentes_padrao": {
+                    "type": "boolean"
+                  },
+                  "desligar_ausentes": {
+                    "type": "boolean"
+                  },
+                  "sincronizar_agora": {
+                    "type": "boolean"
+                  },
+                  "testar_apos": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "nome"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Provedor conectado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "provedor": {
+                      "type": "object"
+                    },
+                    "sync": {},
+                    "sync_erro": {}
+                  },
+                  "required": [
+                    "ok",
+                    "provedor"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "recurso.conflito",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "regra.recusada",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "provedor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conexoes/proxies/provedores/{id}": {
+      "patch": {
+        "summary": "Atualiza configuração ou chave no Cofre de um provedor de proxy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "nome": {
+                    "type": "string"
+                  },
+                  "chave_cofre_id": {
+                    "type": "string"
+                  },
+                  "chave_cofre_nome": {
+                    "type": "string"
+                  },
+                  "api_key": {
+                    "type": "string"
+                  },
+                  "cofre_destino_id": {
+                    "type": "string"
+                  },
+                  "protocolo_padrao": {
+                    "type": "string",
+                    "enum": [
+                      "socks5h",
+                      "socks5",
+                      "http"
+                    ]
+                  },
+                  "tipos": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "permitir_agentes_padrao": {
+                    "type": "boolean"
+                  },
+                  "desligar_ausentes": {
+                    "type": "boolean"
+                  },
+                  "habilitado": {
+                    "type": "boolean"
+                  }
+                },
+                "required": []
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Provedor atualizado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "provedor": {
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "provedor"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "recurso.nao_encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "regra.recusada",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Remove conexão de provedor de proxy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "remover_proxies",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Provedor removido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "proxies_removidos": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "id"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "recurso.nao_encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conexoes/proxies/provedores/{id}/sincronizar": {
+      "post": {
+        "summary": "Sincroniza proxies ativos do provedor externo via API usando chave do Cofre",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "testar_apos": {
+                    "type": "boolean"
+                  }
+                },
+                "required": []
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Sincronização concluída",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "provedor": {
+                      "type": "object"
+                    },
+                    "sync": {
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "provedor",
+                    "sync"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "recurso.nao_encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "regra.recusada",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "provedor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.indisponivel",
             "content": {
               "application/json": {
                 "schema": {

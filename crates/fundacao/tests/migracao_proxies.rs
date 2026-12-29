@@ -2,8 +2,9 @@
 //! criação das tabelas e índices, CHECK constraints e compatibilidade com a guarda de forma.
 
 use nucleo_fundacao::esquema::{
-    MIGRACOES_NUCLEO, NOME_MIGRACAO_PROXIES_NUCLEO, VERSAO_ESQUEMA_NUCLEO,
-    VERSAO_MIGRACAO_PROXIES_NUCLEO, abrir_conjunto_bancos, conferir_esquema_oficial,
+    MIGRACOES_NUCLEO, NOME_MIGRACAO_PROXIES_NUCLEO, NOME_MIGRACAO_PROXIES_PROVEDORES_NUCLEO,
+    VERSAO_ESQUEMA_NUCLEO, VERSAO_MIGRACAO_PROXIES_NUCLEO,
+    VERSAO_MIGRACAO_PROXIES_PROVEDORES_NUCLEO, abrir_conjunto_bancos, conferir_esquema_oficial,
     eh_migracao_consolidada_cadernos, objetos_da_migracao,
 };
 use sqlx::Row;
@@ -12,7 +13,7 @@ type Res<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 #[tokio::test]
 async fn migracao_112_cria_tabelas_indices_e_regras() -> Res {
-    assert_eq!(VERSAO_ESQUEMA_NUCLEO, 112);
+    assert!(VERSAO_ESQUEMA_NUCLEO >= 112);
     assert_eq!(VERSAO_MIGRACAO_PROXIES_NUCLEO, 112);
 
     let m = MIGRACOES_NUCLEO
@@ -104,5 +105,86 @@ async fn migracao_112_cria_tabelas_indices_e_regras() -> Res {
         .await?
         .get("n");
     assert_eq!(total, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn migracao_125_cria_tabelas_proxies_provedores() -> Res {
+    assert!(VERSAO_ESQUEMA_NUCLEO >= VERSAO_MIGRACAO_PROXIES_PROVEDORES_NUCLEO);
+    assert_eq!(VERSAO_MIGRACAO_PROXIES_PROVEDORES_NUCLEO, 125);
+
+    let m = MIGRACOES_NUCLEO
+        .iter()
+        .find(|m| m.versao == VERSAO_MIGRACAO_PROXIES_PROVEDORES_NUCLEO)
+        .ok_or("migração 125 ausente")?;
+    assert_eq!(m.nome, NOME_MIGRACAO_PROXIES_PROVEDORES_NUCLEO);
+    assert!(eh_migracao_consolidada_cadernos(m.nome));
+
+    let objs = objetos_da_migracao(MIGRACOES_NUCLEO, m).await?;
+    let tabelas: Vec<&String> = objs
+        .criados
+        .keys()
+        .filter(|k| k.starts_with("table:"))
+        .collect();
+    let indices: Vec<&String> = objs
+        .criados
+        .keys()
+        .filter(|k| k.starts_with("index:"))
+        .collect();
+    assert!(
+        tabelas.iter().any(|t| *t == "table:proxies_provedores"),
+        "tabelas={tabelas:?}"
+    );
+    assert!(
+        tabelas.iter().any(|t| *t == "table:proxies_provedor_itens"),
+        "tabelas={tabelas:?}"
+    );
+    assert!(
+        indices
+            .iter()
+            .any(|i| *i == "index:idx_proxies_provedores_tipo"),
+        "indices={indices:?}"
+    );
+    assert!(
+        indices
+            .iter()
+            .any(|i| *i == "index:idx_proxies_provedor_itens_prov"),
+        "indices={indices:?}"
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let conj = abrir_conjunto_bancos(tmp.path()).await?;
+    conferir_esquema_oficial(&conj.nucleo.pool, Some(&conj.eventos.pool)).await?;
+
+    sqlx::query(
+        "INSERT INTO proxies_provedores \
+         (id, provedor, nome, chave_cofre_id, criado_por, criado_em, atualizado_em) \
+         VALUES ('pxp_01', 'proxy_seller', 'Proxy-Seller BR', 'chv_01', 'ana', 1700000000, 1700000000)",
+    )
+    .execute(&conj.nucleo.pool)
+    .await?;
+
+    let err_prov = sqlx::query(
+        "INSERT INTO proxies_provedores \
+         (id, provedor, nome, chave_cofre_id, criado_por, criado_em, atualizado_em) \
+         VALUES ('pxp_02', 'desconhecido', 'Bad', 'chv_01', 'ana', 1700000000, 1700000000)",
+    )
+    .execute(&conj.nucleo.pool)
+    .await;
+    assert!(err_prov.is_err(), "provedor inválido deve ser rejeitado");
+
+    sqlx::query(
+        "INSERT INTO proxies_provedor_itens \
+         (proxy_id, provedor_id, item_externo_id, tipo_externo, pedido_externo, vence_texto, porta_http, porta_socks, atualizado_em) \
+         VALUES ('px_01', 'pxp_01', '6b1c722da0671376464dc1f7', 'isp', 'NS_1', '06.12.2027', 50100, 50101, 1700000000)",
+    )
+    .execute(&conj.nucleo.pool)
+    .await?;
+
+    let n: i64 = sqlx::query("SELECT COUNT(*) AS n FROM proxies_provedor_itens")
+        .fetch_one(&conj.nucleo.pool)
+        .await?
+        .get("n");
+    assert_eq!(n, 1);
     Ok(())
 }

@@ -1286,6 +1286,26 @@
       "dono": "nuvem_rotas"
     },
     {
+      "op": "DELETE /api/v1/conexoes/proxies/provedores/{id}",
+      "dono": "proxies_provedores"
+    },
+    {
+      "op": "GET /api/v1/conexoes/proxies/provedores",
+      "dono": "proxies_provedores"
+    },
+    {
+      "op": "PATCH /api/v1/conexoes/proxies/provedores/{id}",
+      "dono": "proxies_provedores"
+    },
+    {
+      "op": "POST /api/v1/conexoes/proxies/provedores",
+      "dono": "proxies_provedores"
+    },
+    {
+      "op": "POST /api/v1/conexoes/proxies/provedores/{id}/sincronizar",
+      "dono": "proxies_provedores"
+    },
+    {
       "op": "DELETE /api/v1/conexoes/proxies/{id}",
       "dono": "proxies_rotas"
     },

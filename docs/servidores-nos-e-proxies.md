@@ -132,14 +132,16 @@ Com a distribuição ligada e os nós vinculados às áreas (`PUT /api/v1/nos/{n
 
 Implementação: `crates/servico/src/proxies_rotas.rs` (migração `112-proxies-conectados.sql`) e [`docs/rede-e-borda.md`](rede-e-borda.md).
 
-### 4.1 Protocolos, rotas e saúde
+### 4.1 Protocolos, provedores, rotas e saúde
 
 - **Protocolos de saída:** `socks5h`, `socks5`, `http` e `https` (TLS via `rustls`), além da receita local de **Cloudflare WARP** (`proxy_warp_local`).
+- **Provedores externos (migração `125-proxies-provedores.sql`):** integração nativa com a **Proxy-Seller API v2** (`crates/servico/src/proxies_provedores.rs`), armazenando a chave de API cifrada no Cofre v2 (`chaves_cofre`, vinculada por `chave_cofre_id` sem nunca expor o segredo), deduplicando por `item_externo_id` (múltiplos slots ISP no mesmo gateway com logins distintos) e reconciliando proxies expirados/removidos sob controle do administrador.
 - **Rotas `/api/v1/conexoes/proxies*`:**
-  - `GET /api/v1/conexoes/proxies` — lista proxies (visão sanitizada, nunca devolve senha), último IP de saída, país/região, latência e estado.
+  - `GET /api/v1/conexoes/proxies` — lista proxies (visão sanitizada, nunca devolve senha), provedores conectados, último IP de saída, país/região, latência e estado.
   - `POST /api/v1/conexoes/proxies` · `PATCH /api/v1/conexoes/proxies/{id}` · `DELETE /api/v1/conexoes/proxies/{id}` — cadastro e manutenção.
   - `POST /api/v1/conexoes/proxies/{id}/testar` · `POST /api/v1/conexoes/proxies/testar-todos` — sonda de conectividade, latência e IP de saída (também há sonda periódica a cada `300 s`, até 4 sondas por volta).
   - `DELETE /api/v1/conexoes/proxies/tuneis/{tunel_id}` — encerra túnel loopback ativo.
+  - `GET /api/v1/conexoes/proxies/provedores` · `POST /api/v1/conexoes/proxies/provedores` · `PATCH /api/v1/conexoes/proxies/provedores/{id}` · `DELETE /api/v1/conexoes/proxies/provedores/{id}` · `POST /api/v1/conexoes/proxies/provedores/{id}/sincronizar` — gestão e sincronização 1-clique de provedores (Proxy-Seller) usando chave no Cofre.
 
 ### 4.2 Segurança e túneis loopback para processos
 
@@ -150,10 +152,10 @@ Implementação: `crates/servico/src/proxies_rotas.rs` (migração `112-proxies-
 
 ### 4.3 Ferramenta MCP `orq_proxies` e CLI
 
-A ferramenta `orq_proxies` (e `orq.proxies` no modo código) expõe 11 ações:
+A ferramenta `orq_proxies` (e `orq.proxies` no modo código) expõe 15 ações:
 
-- **Leitura e uso:** `listar`, `status`, `testar`, `testar_todos`, `requisitar` (HTTP/HTTPS direto via proxy, seleção por `proxy`, `pais` ISO-2 ou padrão, limite de até `256 KiB` e `30 s`), `abrir_tunel`, `listar_tuneis`, `fechar_tunel`.
-- **Administração (conversa local de admin):** `criar`, `atualizar` e `remover` (com `testar_apos`, padrão `true`). Aceitam `senha_cofre`, `senha_env_arquivo` + `senha_env_chave` ou `senha` (nunca ecoada). Passam por aprovação S-24 em **Por ti › Envios**, salvo opt-in `roteador.admin_chat_direto`.
+- **Leitura e uso:** `listar`, `status`, `testar`, `testar_todos`, `requisitar` (HTTP/HTTPS direto via proxy, seleção por `proxy`, `pais` ISO-2 ou padrão, limite de até `256 KiB` e `30 s`), `abrir_tunel`, `listar_tuneis`, `fechar_tunel`, `listar_provedores`.
+- **Administração (conversa local de admin):** `criar`, `atualizar`, `remover`, `conectar_provedor`, `sincronizar_provedor` e `remover_provedor` (com `testar_apos`, padrão `true`). Aceitam referência ao Cofre (`chave_cofre_id`/`chave_cofre_nome`/`senha_cofre`), arquivo `.env` em área autorizada (`*_env_arquivo` + `*_env_chave`) ou literal opcional (nunca ecoada). Passam por aprovação S-24 em **Por ti › Envios**, salvo opt-in `roteador.admin_chat_direto`.
 
 Via operador local (`servico operar proxy`):
 

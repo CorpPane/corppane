@@ -111,6 +111,26 @@ describe('Conexões > Proxies (parsearAtalhoProxy, rota e UI lazy)', () => {
           tuneis_ativos: 1,
           total_usos: 15,
         },
+        provedores: [
+          {
+            id: 'pxp_1',
+            provedor: 'proxy_seller',
+            provedor_rotulo: 'Proxy-Seller',
+            nome: 'Proxy-Seller Brasil',
+            chave_cofre_id: 'chv_ps1',
+            chave_cofre_nome: 'PROXY_SELLER_BR',
+            chave_cofre_sufixo: '…5xHJ',
+            protocolo_padrao: 'socks5h',
+            tipos: ['isp', 'ipv4'],
+            permitir_agentes_padrao: true,
+            desligar_ausentes: true,
+            habilitado: true,
+            ultima_sync_em: 1765840000,
+            ultima_sync_ok: true,
+            ultima_sync_total: 20,
+            ultimo_erro: null,
+          },
+        ],
         warp: { habilitado: true, estado: 'conectado', bind: 'socks5h://127.0.0.1:40100', ip_saida: '104.28.1.10' },
         nos_proxy: [{ no_id: 'pc-leo', nome: 'PC Leo', online: true }],
         tuneis_ativos: [{ tunel_id: 'pxt_01', proxy_slug: 'farm-a1-br', proxy_url: 'http://127.0.0.1:41234', conversa_id: 19, expira_em: 1765845000 }],
@@ -129,6 +149,10 @@ describe('Conexões > Proxies (parsearAtalhoProxy, rota e UI lazy)', () => {
     assert.ok(texto.includes('198.51.100.10'));
     assert.ok(texto.includes('Fly.io EUA'));
     assert.ok(texto.includes('Timeout conectando ao upstream'));
+    assert.ok(texto.includes('Proxy-Seller Brasil'));
+    assert.ok(texto.includes('PROXY_SELLER_BR'));
+    assert.ok(texto.includes('Conectar provedor'));
+    assert.ok(texto.includes('Sincronizar'));
     assert.ok(texto.includes('Cloudflare WARP local'));
     assert.ok(texto.includes('http://127.0.0.1:41234'));
     assert.ok(chamadas.some((c) => c.url === '/api/v1/conexoes/proxies'));

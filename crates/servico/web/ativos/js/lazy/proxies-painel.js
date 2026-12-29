@@ -12,7 +12,10 @@ import {
 } from './n4t-comum.js';
 
 const BASE = '/api/v1/conexoes/proxies';
+const BASE_PROVEDORES = '/api/v1/conexoes/proxies/provedores';
 const PROTOCOLOS = [['socks5h', 'SOCKS5H (DNS remoto)'], ['socks5', 'SOCKS5'], ['http', 'HTTP'], ['https', 'HTTPS']];
+const PROTOCOLOS_PROVEDOR = [['socks5h', 'SOCKS5H (DNS remoto)'], ['socks5', 'SOCKS5'], ['http', 'HTTP']];
+const TIPOS_PROXY_SELLER = [['isp', 'ISP'], ['ipv4', 'IPv4'], ['ipv6', 'IPv6'], ['mobile', 'Mobile'], ['mix', 'Mix']];
 const ORIGENS = [['manual', 'Manual'], ['vps', 'VPS'], ['provedor', 'Provedor'], ['warp', 'WARP'], ['no_pc', 'Nó PC']];
 
 const souPessoa = () => !!estado.eu && estado.eu.tipo_ator === 'pessoa';
@@ -92,7 +95,10 @@ export function montarPainelProxies(raiz) {
   let erroAtual = null;
   let dados = null;
   let testandoTodos = false;
+  let filtroTexto = '';
+  let filtroEstado = 'todos';
   const testando = new Set();
+  const sincronizando = new Set();
 
   async function carregar() {
     if (destruido) return;
@@ -195,6 +201,187 @@ export function montarPainelProxies(raiz) {
     } catch (e) {
       avisar(textoErro(e), true);
     }
+  }
+
+  async function sincronizarProvedor(prov) {
+    const id = txt(prov.id);
+    if (!id || sincronizando.has(id)) return;
+    sincronizando.add(id);
+    desenhar();
+    try {
+      const r = await mudar('POST', `${BASE_PROVEDORES}/${enc(id)}/sincronizar`, { testar_apos: true });
+      const s = obj(obj(r.dados).sync);
+      const partes = [
+        `${num(s.total_remoto)} remoto(s)`,
+        `${num(s.criados)} novo(s)`,
+        `${num(s.atualizados)} atualizado(s)`,
+      ];
+      if (Number(s.desligados || 0) > 0) partes.push(`${num(s.desligados)} desligado(s)`);
+      if (Number(s.sondados_ok || 0) + Number(s.sondados_erro || 0) > 0) {
+        partes.push(`${num(s.sondados_ok)} conectado(s)`);
+      }
+      avisar(`${txt(prov.nome)}: ${partes.join(' · ')}.`, Number(s.sondados_erro || 0) > 0);
+      await carregar();
+    } catch (e) {
+      avisar(textoErro(e), true);
+      await carregar();
+    } finally {
+      sincronizando.delete(id);
+      desenhar();
+    }
+  }
+
+  async function removerProvedor(prov) {
+    const ok = await confirmarDestrutivo({
+      titulo: `Remover conexão ${txt(prov.nome, 'Proxy-Seller')}?`,
+      texto: 'Remove a sincronização deste provedor. Os proxies já cadastrados e a chave no Cofre são mantidos.',
+      rotuloOk: 'Remover provedor',
+    });
+    if (!ok) return;
+    try {
+      await mudar('DELETE', `${BASE_PROVEDORES}/${enc(prov.id)}`, {});
+      avisar('Provedor removido.');
+      await carregar();
+    } catch (e) {
+      avisar(textoErro(e), true);
+    }
+  }
+
+  async function abrirModalProvedor(existente = null) {
+    const editando = !!existente;
+    let chavesCofre = [];
+    try {
+      const r = await ler(BASE_PROVEDORES);
+      chavesCofre = lista(obj(r.dados).chaves_cofre);
+    } catch {
+      chavesCofre = [];
+    }
+
+    const nomeInp = h('input.campo', {
+      type: 'text', maxlength: '80', autocomplete: 'off',
+      value: txt(existente && existente.nome, 'Proxy-Seller Brasil'),
+      placeholder: 'Ex.: Proxy-Seller Brasil',
+      'aria-label': 'Nome da conexão do provedor', 'data-campo': 'prov-nome',
+    });
+    const opcoesCofre = [
+      ['__nova__', editando ? 'Manter chave atual ou salvar nova abaixo' : 'Salvar nova chave de API no Cofre'],
+      ...chavesCofre.map((c) => [
+        txt(c.id),
+        `${txt(c.nome)} (${txt(c.escopo)}${c.sufixo_mascarado ? ` · ${txt(c.sufixo_mascarado)}` : ''})`,
+      ]),
+    ];
+    const valorCofreInicial = editando && existente.chave_cofre_id && chavesCofre.some((c) => txt(c.id) === txt(existente.chave_cofre_id))
+      ? txt(existente.chave_cofre_id)
+      : '__nova__';
+    const cofreSel = seletor('Chave de API no Cofre', opcoesCofre, valorCofreInicial, {
+      'data-campo': 'prov-chave-cofre',
+    });
+    const apiKeyCampo = campoSegredo(
+      editando ? 'Nova chave de API (opcional, substitui no Cofre)' : 'Chave de API da Proxy-Seller (salva cifrada no Cofre)',
+      'prov-api-key',
+    );
+    const atualizarVisibilidadeApiKey = () => {
+      const usarNova = cofreSel.value === '__nova__';
+      apiKeyCampo.el.hidden = !usarNova;
+    };
+    cofreSel.addEventListener('change', atualizarVisibilidadeApiKey);
+    atualizarVisibilidadeApiKey();
+
+    const protoSel = seletor('Protocolo dos proxies', PROTOCOLOS_PROVEDOR, txt(existente && existente.protocolo_padrao, 'socks5h'), {
+      'data-campo': 'prov-protocolo',
+    });
+
+    const tiposAtuais = new Set(
+      editando && Array.isArray(existente.tipos) && existente.tipos.length
+        ? existente.tipos.map((t) => txt(t).toLowerCase())
+        : ['isp', 'ipv4'],
+    );
+    const checksTipos = TIPOS_PROXY_SELLER.map(([cod, rot]) => {
+      const inp = h('input', {
+        type: 'checkbox',
+        checked: tiposAtuais.has(cod) ? true : undefined,
+        'data-campo': `prov-tipo-${cod}`,
+      });
+      return { cod, el: h('label.n4t-check.px-tipo-check', inp, h('span', rot)), inp };
+    });
+
+    const chkAgentes = h('input', {
+      type: 'checkbox',
+      checked: !existente || existente.permitir_agentes_padrao !== false ? true : undefined,
+      'data-campo': 'prov-agentes',
+    });
+    const chkDesligar = h('input', {
+      type: 'checkbox',
+      checked: !existente || existente.desligar_ausentes !== false ? true : undefined,
+      'data-campo': 'prov-desligar-ausentes',
+    });
+    const chkSyncAgora = !editando
+      ? h('input', { type: 'checkbox', checked: true, 'data-campo': 'prov-sync-agora' })
+      : null;
+
+    dialogoForm({
+      titulo: editando ? `Editar ${txt(existente.nome)}` : 'Conectar Proxy-Seller',
+      rotuloOk: editando ? 'Salvar provedor' : 'Conectar e sincronizar',
+      rotuloEnviando: editando ? 'Salvando…' : 'Conectando…',
+      corpo: [
+        h('p.apoio', 'A chave de API é gravada cifrada no Cofre do CorpPane e nunca volta pela API nem para agentes. Cada proxy importado mantém credenciais isoladas (inclusive slots ISP no mesmo gateway).'),
+        h('div.px-modal-linha-dupla',
+          h('label.rotulo', 'Nome', nomeInp),
+          h('label.rotulo', 'Protocolo padrão', protoSel)),
+        h('label.rotulo', 'Chave de API no Cofre', cofreSel),
+        apiKeyCampo.el,
+        h('fieldset.px-tipos-grupo',
+          h('legend.rotulo', 'Tipos de proxy a sincronizar'),
+          h('div.px-tipos-lista', ...checksTipos.map((x) => x.el))),
+        h('label.n4t-check', chkAgentes, h('span', 'Liberar proxies sincronizados para agentes (orq_proxies)')),
+        h('label.n4t-check', chkDesligar, h('span', 'Desligar automaticamente proxies expirados ou removidos do provedor')),
+        chkSyncAgora ? h('label.n4t-check', chkSyncAgora, h('span', 'Sincronizar e testar proxies agora ao salvar')) : null,
+      ],
+      enviar: async () => {
+        const nome = nomeInp.value.trim();
+        const tipos = checksTipos.filter((x) => x.inp.checked).map((x) => x.cod);
+        const apiKey = apiKeyCampo.lerEZerar().trim();
+        const cofreEscolhido = cofreSel.value;
+        if (!nome) throw 'Informe o nome da conexão.';
+        if (!tipos.length) throw 'Selecione ao menos um tipo de proxy (ex.: ISP ou IPv4).';
+
+        const corpo = {
+          nome,
+          protocolo_padrao: protoSel.value,
+          tipos,
+          permitir_agentes_padrao: !!chkAgentes.checked,
+          desligar_ausentes: !!chkDesligar.checked,
+        };
+        if (cofreEscolhido && cofreEscolhido !== '__nova__') {
+          corpo.chave_cofre_id = cofreEscolhido;
+        } else if (apiKey) {
+          corpo.api_key = apiKey;
+        } else if (!editando) {
+          throw 'Informe a chave de API da Proxy-Seller ou escolha uma chave já salva no Cofre.';
+        }
+
+        if (!editando) {
+          corpo.provedor = 'proxy_seller';
+          corpo.sincronizar_agora = chkSyncAgora ? !!chkSyncAgora.checked : true;
+          corpo.testar_apos = true;
+          const r = await mudar('POST', BASE_PROVEDORES, corpo);
+          const dResp = obj(r.dados);
+          const s = obj(dResp.sync);
+          if (dResp.sync_erro) {
+            avisar(`Provedor salvo no Cofre, mas a sincronização falhou: ${txt(dResp.sync_erro)}`, true);
+          } else if (s && Object.keys(s).length) {
+            avisar(`Proxy-Seller conectado: ${num(s.criados)} novo(s), ${num(s.atualizados)} atualizado(s), ${num(s.sondados_ok)} conectado(s).`);
+          } else {
+            avisar('Provedor Proxy-Seller conectado.');
+          }
+        } else {
+          await mudar('PATCH', `${BASE_PROVEDORES}/${enc(existente.id)}`, corpo);
+          avisar('Provedor atualizado.');
+        }
+        await carregar();
+        return true;
+      },
+    });
   }
 
   function abrirModalProxy(existente = null) {
@@ -385,6 +572,48 @@ export function montarPainelProxies(raiz) {
     });
   }
 
+  function blocoProvedores(d, admin) {
+    if (!admin) return null;
+    const provs = lista(d.provedores);
+    if (!provs.length) return null;
+    return h('section.px-subsec', { 'aria-label': 'Provedores de proxy conectados', 'data-secao-provedores': '1' },
+      h('h3.n4t-sub', `Provedores conectados (${provs.length})`),
+      h('div.n4t-grade', provs.map((prov) => {
+        const id = txt(prov.id);
+        const emSync = sincronizando.has(id);
+        const tiposTxt = lista(prov.tipos).map((t) => txt(t).toUpperCase()).join(', ') || 'ISP, IPv4';
+        const chaveTxt = [txt(prov.chave_cofre_nome, txt(prov.chave_cofre_id)), txt(prov.chave_cofre_sufixo)]
+          .filter(Boolean)
+          .join(' · ');
+        const estadoSync = prov.ultima_sync_ok === true
+          ? 'conectado'
+          : prov.ultima_sync_ok === false
+            ? 'erro'
+            : 'nao_conferido';
+        return h('article.cartao.orq-card.px-card', { 'data-provedor-proxy': id },
+          h('div.px-card-cab',
+            h('div.px-card-tit',
+              h('strong', seguro(prov.nome)),
+              h('span.px-slug', seguro(txt(prov.provedor_rotulo, 'Proxy-Seller')))),
+            h('div.px-selos',
+              seloEstado(estadoSync),
+              h('span.selo.px-proto', seguro(txt(prov.protocolo_padrao, 'socks5h'))))),
+          h('dl.n4t-meta',
+            h('div', h('dt', 'Cofre'), h('dd.mono', seguro(chaveTxt || '—'))),
+            h('div', h('dt', 'Tipos'), h('dd', seguro(tiposTxt))),
+            h('div', h('dt', 'Última sync'), h('dd', prov.ultima_sync_em ? `${quando(prov.ultima_sync_em)} · ${num(prov.ultima_sync_total || 0)} proxy(s)` : 'Nunca sincronizado'))),
+          prov.ultimo_erro ? h('p.px-erro', { role: 'note' }, 'Último erro: ', seguro(prov.ultimo_erro)) : null,
+          h('div.acoes',
+            botao(emSync ? 'Sincronizando…' : 'Sincronizar', {
+              classe: 'primario pequeno', disabled: emSync ? true : undefined, 'data-acao': 'sincronizar-provedor',
+            }, () => sincronizarProvedor(prov)),
+            botao('Editar', { classe: 'pequeno', icone: 'editar', 'data-acao': 'editar-provedor' },
+              () => abrirModalProvedor(prov)),
+            botao('Remover', { classe: 'perigo pequeno', 'data-acao': 'remover-provedor' },
+              () => removerProvedor(prov))));
+      })));
+  }
+
   function cartaoProxy(p, admin) {
     const id = txt(p.id);
     const slug = txt(p.slug);
@@ -392,6 +621,7 @@ export function montarPainelProxies(raiz) {
     const ligado = p.habilitado !== false;
     const loc = [txt(p.pais), txt(p.regiao)].filter(Boolean).join(' · ') || '—';
     const end = p.host ? `${txt(p.host)}:${txt(p.porta)}` : 'Visível apenas ao administrador';
+    const pmeta = p.provedor_meta ? obj(p.provedor_meta) : null;
     return h('article.cartao.orq-card.px-card', { 'data-proxy': id, 'data-proxy-slug': slug },
       h('div.px-card-cab',
         h('div.px-card-tit',
@@ -401,12 +631,14 @@ export function montarPainelProxies(raiz) {
           seloEstado(txt(p.estado, 'nao_conferido')),
           h('span.selo.px-proto', seguro(txt(p.protocolo, 'socks5h'))),
           p.padrao ? seloTexto('padrão', 'marca') : null,
+          pmeta && pmeta.tipo_externo ? seloTexto(txt(pmeta.tipo_externo).toUpperCase()) : null,
           p.tem_auth ? seloTexto('auth') : null)),
       h('div.px-end', seguro(end)),
       h('dl.n4t-meta',
         h('div', h('dt', 'IP de saída'), h('dd.mono', seguro(txt(p.ultimo_ip_saida, '—')))),
         h('div', h('dt', 'Latência'), h('dd.num', p.ultima_latencia_ms !== null && p.ultima_latencia_ms !== undefined ? `${num(p.ultima_latencia_ms)} ms` : '—')),
         h('div', h('dt', 'Região'), h('dd', seguro(loc))),
+        pmeta && pmeta.vence_texto ? h('div', h('dt', 'Validade'), h('dd', seguro(pmeta.vence_texto))) : null,
         h('div', h('dt', 'Agentes'), h('dd', ligado && p.permitir_agentes !== false ? 'Liberado (orq_proxies)' : 'Bloqueado')),
         h('div', h('dt', 'Sonda / Usos'), h('dd', `${quando(p.ultima_sonda_em)} · ${num(p.total_usos || 0)} uso(s)`))),
       p.ultimo_erro ? h('p.px-erro', { role: 'note' }, 'Último erro: ', seguro(p.ultimo_erro)) : null,
@@ -518,6 +750,9 @@ export function montarPainelProxies(raiz) {
             classe: 'pequeno', disabled: testandoTodos ? true : undefined, 'data-acao': 'testar-todos-proxies',
           }, () => testarTodos())
           : null,
+        botao('Conectar provedor', {
+          classe: 'pequeno', 'data-acao': 'conectar-provedor-proxy',
+        }, () => abrirModalProvedor(null)),
         botao('Adicionar proxy', {
           classe: 'primario', icone: 'novo', 'data-acao': 'adicionar-proxy',
         }, () => abrirModalProxy(null)),
@@ -526,7 +761,7 @@ export function montarPainelProxies(raiz) {
 
     const cab = cabSecao(
       'Proxies conectados',
-      'Saídas SOCKS5/HTTP com IP verificado, latência ao vivo e uso pelos agentes via orq_proxies.',
+      'Saídas SOCKS5/HTTP com IP verificado, latência ao vivo, sincronização de provedores e uso pelos agentes via orq_proxies.',
       ...acoesTopo,
     );
     const kpis = resumoTopo([
@@ -536,15 +771,62 @@ export function montarPainelProxies(raiz) {
       [Number(resumo.total_usos || 0), 'Usos totais', ''],
     ]);
 
-    const grade = proxies.length
-      ? h('div.n4t-grade', proxies.map((p) => cartaoProxy(p, admin)))
-      : vazioN4('Nenhum proxy conectado',
-        'Adicione o proxy de uma VPS (SOCKS5/HTTP) ou provedor para que agentes saiam por IPs dedicados sem expor senhas.');
+    const gradeWrap = h('div.px-grade-wrap');
+    const atualizarGrade = () => {
+      const termo = filtroTexto.trim().toLowerCase();
+      const filtrados = proxies.filter((p) => {
+        if (filtroEstado === 'conectado' && !(p.habilitado !== false && p.estado === 'conectado')) return false;
+        if (filtroEstado === 'falha' && !(p.habilitado !== false && (p.estado === 'degradado' || p.estado === 'indisponivel'))) return false;
+        if (filtroEstado === 'desligado' && !(p.habilitado === false || p.estado === 'desligado')) return false;
+        if (!termo) return true;
+        const alvo = [p.nome, p.slug, p.host, p.ultimo_ip_saida, p.pais, p.regiao, p.origem]
+          .map((x) => txt(x).toLowerCase())
+          .join(' ');
+        return alvo.includes(termo);
+      });
+      const conteudo = proxies.length
+        ? (filtrados.length
+          ? h('div.n4t-grade', filtrados.map((p) => cartaoProxy(p, admin)))
+          : vazioN4('Nenhum proxy corresponde ao filtro', 'Limpe a busca ou troque o estado selecionado para ver todos os proxies conectados.'))
+        : vazioN4('Nenhum proxy conectado',
+          'Adicione o proxy de uma VPS (SOCKS5/HTTP) ou conecte a Proxy-Seller para que agentes saiam por IPs dedicados sem expor senhas.');
+      limpar(gradeWrap, conteudo);
+    };
+
+    let barraFiltro = null;
+    if (proxies.length > 6) {
+      const buscaInp = h('input.campo.px-filtro-busca', {
+        type: 'search',
+        value: filtroTexto,
+        placeholder: `Filtrar ${proxies.length} proxies por nome, slug, IP ou país…`,
+        'aria-label': 'Filtrar proxies',
+        'data-campo': 'proxy-filtro-busca',
+      });
+      buscaInp.addEventListener('input', () => {
+        filtroTexto = buscaInp.value;
+        atualizarGrade();
+      });
+      const estSel = seletor('Filtrar por estado', [
+        ['todos', `Todos (${proxies.length})`],
+        ['conectado', 'Conectados'],
+        ['falha', 'Com falha'],
+        ['desligado', 'Desligados'],
+      ], filtroEstado, { 'data-campo': 'proxy-filtro-estado' });
+      estSel.addEventListener('change', () => {
+        filtroEstado = estSel.value;
+        atualizarGrade();
+      });
+      barraFiltro = h('div.px-filtros', buscaInp, estSel);
+    }
+
+    atualizarGrade();
 
     limpar(wrap,
       cab,
       kpis,
-      grade,
+      blocoProvedores(d, admin),
+      barraFiltro,
+      gradeWrap,
       blocoNativas(d),
       blocoTuneis(d, admin),
       blocoUsos(d));
@@ -559,6 +841,7 @@ export function montarPainelProxies(raiz) {
       if (ctl) ctl.abort();
       ctl = null;
       testando.clear();
+      sincronizando.clear();
       limpar(raiz);
     },
   };

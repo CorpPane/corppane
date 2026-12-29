@@ -1087,7 +1087,22 @@ pub const SQL_NUCLEO_CHAVES_CAMPOS: &str = include_str!(concat!(
     arquivo_migracao_chaves_campos_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_CHAVES_CAMPOS_NUCLEO;
+// Provedores externos de proxies (Proxy-Seller API v2) e vínculo por item sincronizado.
+macro_rules! arquivo_migracao_proxies_provedores_nucleo {
+    () => {
+        "125-proxies-provedores.sql"
+    };
+}
+/// Versão (`user_version`) das tabelas `proxies_provedores` e `proxies_provedor_itens` em `nucleo.db`.
+pub const VERSAO_MIGRACAO_PROXIES_PROVEDORES_NUCLEO: u32 = 125;
+pub const NOME_MIGRACAO_PROXIES_PROVEDORES_NUCLEO: &str =
+    arquivo_migracao_proxies_provedores_nucleo!();
+pub const SQL_NUCLEO_PROXIES_PROVEDORES: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_proxies_provedores_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_PROXIES_PROVEDORES_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -1156,6 +1171,7 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_REDEFINICAO_LIMITE_NUCLEO,
     NOME_MIGRACAO_APPS_ROTEADOR_NUCLEO,
     NOME_MIGRACAO_CHAVES_CAMPOS_NUCLEO,
+    NOME_MIGRACAO_PROXIES_PROVEDORES_NUCLEO,
     NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS,
     NOME_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS,
 ];
@@ -1474,6 +1490,11 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_CHAVES_CAMPOS_NUCLEO,
         nome: NOME_MIGRACAO_CHAVES_CAMPOS_NUCLEO,
         sql: SQL_NUCLEO_CHAVES_CAMPOS,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_PROXIES_PROVEDORES_NUCLEO,
+        nome: NOME_MIGRACAO_PROXIES_PROVEDORES_NUCLEO,
+        sql: SQL_NUCLEO_PROXIES_PROVEDORES,
     },
 ];
 
@@ -1923,6 +1944,12 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         nome: "chaves_cofre",
         trecho: Some("campos_meta_json"),
     },
+    // Provedores externos de proxies (Proxy-Seller API v2, 125).
+    sentinela(
+        VERSAO_MIGRACAO_PROXIES_PROVEDORES_NUCLEO,
+        "table",
+        "proxies_provedores",
+    ),
 ];
 
 /// Uma sentinela por migração de [`MIGRACOES_EVENTOS`], na mesma ordem.

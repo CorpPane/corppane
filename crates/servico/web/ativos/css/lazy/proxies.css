@@ -95,7 +95,44 @@
   min-width: 0;
 }
 
+.px-tipos-grupo {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-2);
+  min-width: 0;
+}
+
+.px-tipos-lista {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-top: 6px;
+}
+
+.px-tipo-check {
+  min-height: 36px;
+}
+
+.px-filtros {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(150px, 220px);
+  gap: 10px;
+  min-width: 0;
+}
+
+.px-filtro-busca {
+  min-width: 0;
+  width: 100%;
+}
+
 @media (max-width: 720px) {
+  .px-filtros {
+    grid-template-columns: 1fr;
+  }
+  .px-tipo-check {
+    min-height: 44px;
+  }
   .px-wrap input.campo,
   .px-wrap select.campo,
   .px-wrap textarea.campo,
