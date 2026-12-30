@@ -23,6 +23,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,7 @@ use zeroize::Zeroizing;
 use crate::Srv;
 use crate::api::ErroApi;
 use crate::c4_plugins::revisao::{FalhaMotorRevisor, PedidoMotorRevisor};
+use crate::nucleo::NucleoDominio;
 use crate::seguranca::{IpCliente, Par, ViaPar};
 use crate::util;
 
@@ -62,11 +64,85 @@ const MAX_CONTAS: i64 = 32;
 /// Modelos seguros de reserva sem ferramenta para `POST /api/v1/script/texto` no Antigravity
 /// (quando todas as contas Claude elegíveis estão limitadas ou indisponíveis; usa o mesmo
 /// `revisor.perguntar` com CLI provada já usado pelo roteador da Caixa em `nucleo_passo.rs`).
-const MODELOS_RESERVA_ANTIGRAVITY: &[&str] = &[
+pub(crate) const MODELOS_RESERVA_ANTIGRAVITY: &[&str] = &[
     "gemini-4-hydrogen",
     "gemini-4-neon",
     "gemini-helium",
 ];
+
+/// Lista fechada de modelos seguros aceitos na preferência explícita de `POST /api/v1/apps/{app}/texto`.
+pub(crate) const MODELOS_SEGUROS_TEXTO_APP: &[&str] = &[
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-helium",
+    "gemini-helium-low",
+    "claude-opus-5-5",
+];
+
+/// Cursor leve para distribuir pedidos de apps entre as contas Antigravity elegíveis.
+static CURSOR_ANTIGRAVITY_TEXTO: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PreferenciaAgenteTexto {
+    #[default]
+    Auto,
+    Claude,
+    Antigravity,
+}
+
+impl PreferenciaAgenteTexto {
+    pub(crate) fn parsear(raw: Option<&str>) -> Result<Self, ErroApi> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(Self::Auto),
+            Some(s) if s.eq_ignore_ascii_case("auto") => Ok(Self::Auto),
+            Some(s) if s.eq_ignore_ascii_case("claude") => Ok(Self::Claude),
+            Some(s) if s.eq_ignore_ascii_case("antigravity") => Ok(Self::Antigravity),
+            Some(_) => Err(ErroApi::invalido(
+                "agente inválido: use auto, antigravity ou claude.",
+            )),
+        }
+    }
+}
+
+pub(crate) fn validar_modelo_seguro_app(raw: Option<&str>) -> Result<Option<&'static str>, ErroApi> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if s.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    for &permitido in MODELOS_SEGUROS_TEXTO_APP {
+        if s.eq_ignore_ascii_case(permitido) {
+            return Ok(Some(permitido));
+        }
+    }
+    Err(ErroApi::invalido(
+        "modelo inválido: use auto, gemini-4-neon, gemini-4-hydrogen, gemini-helium, gemini-helium-low ou claude-opus-5-5.",
+    ))
+}
+
+pub(crate) struct PedidoTextoSemFerramenta<'a> {
+    pub pessoa: &'a str,
+    pub pedido: &'a str,
+    pub prazo_s: u64,
+    pub imagens: &'a [motor_contrato::contrato::ImagemRevisor],
+    pub origem_log: &'a str,
+    pub agente_preferido: PreferenciaAgenteTexto,
+    pub modelo_preferido: Option<&'static str>,
+    pub rotacionar_antigravity: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RespostaTextoSemFerramenta {
+    pub texto: String,
+    pub agente: String,
+    pub conta: String,
+    pub modelo: String,
+    pub tokens_entrada: u64,
+    pub tokens_saida: u64,
+    pub duracao_ms: u64,
+    pub imagens_entregues: usize,
+}
 
 struct Vaga {
     pasta_dados: PathBuf,
@@ -376,24 +452,70 @@ pub(crate) async fn pedir_texto(
         }
     };
     let c: Corpo = crate::i2_comum::json_corpo(&corpo)?;
-    if c.pedido.trim().is_empty() || c.pedido.len() > MAX_PEDIDO_BYTES || c.pedido.contains('\0') {
-        return Err(ErroApi::invalido(&format!(
-            "pedido deve ter texto, até {MAX_PEDIDO_BYTES} bytes, sem byte NUL."
-        )));
-    }
-    let prazo = c.prazo_s.unwrap_or(PRAZO_PADRAO_S);
-    if !(PRAZO_MINIMO_S..=PRAZO_MAXIMO_S).contains(&prazo) {
-        return Err(ErroApi::invalido(&format!(
-            "prazo_s deve ficar entre {PRAZO_MINIMO_S} e {PRAZO_MAXIMO_S}."
-        )));
-    }
     let imagens = motor_contrato::contrato::validar_imagens_revisor(
         c.imagens
             .iter()
             .map(|i| (i.mime.as_deref(), i.dados_b64.as_str())),
     )
     .map_err(|e| ErroApi::invalido(&e.to_string()))?;
-    let tem_imagem = !imagens.is_empty();
+    let origem_log = format!(
+        "script da agenda (execução {}, item {})",
+        vaga.execucao_id, vaga.item_id
+    );
+    let resp = executar_texto_sem_ferramenta(
+        &srv,
+        nucleo,
+        &PedidoTextoSemFerramenta {
+            pessoa: &vaga.pessoa,
+            pedido: &c.pedido,
+            prazo_s: c.prazo_s.unwrap_or(PRAZO_PADRAO_S),
+            imagens: &imagens,
+            origem_log: &origem_log,
+            agente_preferido: PreferenciaAgenteTexto::Auto,
+            modelo_preferido: None,
+            rotacionar_antigravity: false,
+        },
+    )
+    .await?;
+    Ok((
+        StatusCode::OK,
+        axum::Json(json!({
+            "texto": resp.texto,
+            "agente": resp.agente,
+            "conta": resp.conta,
+            "modelo": resp.modelo,
+            "tokens_entrada": resp.tokens_entrada,
+            "tokens_saida": resp.tokens_saida,
+            "duracao_ms": resp.duracao_ms,
+            "imagens_entregues": resp.imagens_entregues,
+        })),
+    )
+        .into_response())
+}
+
+/// Executa inferência sem ferramenta via `revisor.perguntar` (Claude Max + reserva/pool Antigravity),
+/// respeitando o alcance de contas da pessoa e as cotas vigentes em `agentes_cotas_estado`.
+/// Compartilhado entre `POST /api/v1/script/texto` e `POST /api/v1/apps/{app}/texto`.
+pub(crate) async fn executar_texto_sem_ferramenta(
+    srv: &Arc<Srv>,
+    nucleo: &NucleoDominio,
+    req: &PedidoTextoSemFerramenta<'_>,
+) -> Result<RespostaTextoSemFerramenta, ErroApi> {
+    if req.pedido.trim().is_empty()
+        || req.pedido.len() > MAX_PEDIDO_BYTES
+        || req.pedido.contains('\0')
+    {
+        return Err(ErroApi::invalido(&format!(
+            "pedido deve ter texto, até {MAX_PEDIDO_BYTES} bytes, sem byte NUL."
+        )));
+    }
+    let prazo = req.prazo_s;
+    if !(PRAZO_MINIMO_S..=PRAZO_MAXIMO_S).contains(&prazo) {
+        return Err(ErroApi::invalido(&format!(
+            "prazo_s deve ficar entre {PRAZO_MINIMO_S} e {PRAZO_MAXIMO_S}."
+        )));
+    }
+    let tem_imagem = !req.imagens.is_empty();
     let sem_conta = |contas: Vec<serde_json::Value>| {
         ErroApi::novo(
             503,
@@ -407,77 +529,113 @@ pub(crate) async fn pedir_texto(
         )
         .com_detalhes(json!({ "contas": contas }))
     };
-    let Some(motor) = crate::c4_plugins::revisao::motor_de(nucleo) else {
-        return Err(sem_conta(Vec::new()));
-    };
-    let contas = contas_ao_alcance(nucleo.pool_nucleo(), &vaga.pessoa)
+    let motor = crate::c4_plugins::revisao::motor_de(nucleo);
+    let contas = contas_ao_alcance(nucleo.pool_nucleo(), req.pessoa)
         .await
         .map_err(|e| ErroApi::interno(&e.to_string()))?;
-    let contas_antigravity: Vec<(String, String)> = contas
+    let mut contas_antigravity: Vec<(String, String)> = contas
         .iter()
         .filter(|(ag, _, _)| ag == "antigravity")
         .map(|(_, cid, ap)| (cid.clone(), ap.clone()))
         .collect();
-    let agora_s = util::agora_unix();
-    let mut motivos = Vec::new();
-    let mut candidatas = Vec::new();
-    for (agente, conta, apelido) in contas {
-        motor.atualizar(&agente, &conta).await;
-        match motor.descrever(&agente, &conta) {
-            Some(d) => {
-                if tem_imagem && !motor.aceita_imagem(&agente, &conta) {
-                    motivos.push(json!({
-                        "agente": agente,
-                        "conta": apelido,
-                        "motivo": "revisor_sem_imagem",
-                    }));
-                } else if let Some(motivo_cota) =
-                    motivo_limite_conta(nucleo.pool_nucleo(), &conta, &agente, &d.modelo, agora_s)
-                        .await
-                        .map_err(|e| ErroApi::interno(&e.to_string()))?
-                {
-                    motivos.push(json!({
-                        "agente": agente,
-                        "conta": apelido,
-                        "motivo": motivo_cota,
-                    }));
-                } else {
-                    candidatas.push((agente, conta, apelido, d));
-                }
-            }
-            None => motivos.push(json!({
-                "agente": agente,
-                "conta": apelido,
-                "motivo": motor.motivo_indisponivel(&agente, &conta).unwrap_or("indisponivel"),
-            })),
-        }
+    if req.rotacionar_antigravity && contas_antigravity.len() > 1 {
+        let off =
+            CURSOR_ANTIGRAVITY_TEXTO.fetch_add(1, Ordering::Relaxed) % contas_antigravity.len();
+        contas_antigravity.rotate_left(off);
     }
+    if motor.is_none() && (tem_imagem || contas_antigravity.is_empty()) {
+        return Err(sem_conta(Vec::new()));
+    }
+
+    let agora_s = util::agora_unix();
     let inicio = Instant::now();
     let prazo_total = Duration::from_secs(prazo);
+    let mut motivos = Vec::new();
     let mut alguma_outra_falha = false;
-    for (agente, conta, apelido, descricao) in candidatas {
-        let restante = prazo_total.saturating_sub(inicio.elapsed());
-        if restante.is_zero() {
-            return Err(ErroApi::novo(
-                504,
-                "texto.prazo",
-                &format!("O modelo não respondeu em {prazo} s."),
-                true,
-            ));
+
+    let modelo_eh_antigravity = req
+        .modelo_preferido
+        .is_some_and(|m| m.starts_with("gemini-"));
+    let tentar_antigravity_primeiro = !tem_imagem
+        && !contas_antigravity.is_empty()
+        && (req.agente_preferido == PreferenciaAgenteTexto::Antigravity
+            || (req.agente_preferido == PreferenciaAgenteTexto::Auto && modelo_eh_antigravity));
+
+    let mut modelos_antigravity: Vec<&'static str> = Vec::with_capacity(4);
+    if let Some(m) = req.modelo_preferido
+        && m.starts_with("gemini-")
+    {
+        modelos_antigravity.push(m);
+    }
+    for &m in MODELOS_RESERVA_ANTIGRAVITY {
+        if !modelos_antigravity.contains(&m) {
+            modelos_antigravity.push(m);
         }
-        let pedido = PedidoMotorRevisor {
-            agente: agente.clone(),
-            conta: conta.clone(),
-            modelo: descricao.modelo.clone(),
-            texto: c.pedido.clone(),
-            imagens: imagens.clone(),
-            teto_tokens_entrada: TETO_TOKENS_ENTRADA,
-            teto_tokens_saida: TETO_TOKENS_SAIDA,
-        };
-        let r = tokio::time::timeout(restante, motor.revisar(pedido)).await;
-        let duracao_ms = u64::try_from(inicio.elapsed().as_millis()).unwrap_or(u64::MAX);
-        match r {
-            Err(_) => {
+    }
+
+    if tentar_antigravity_primeiro
+        && let Some(resp) = tentar_antigravity_texto(
+            srv,
+            nucleo.pool_nucleo(),
+            &contas_antigravity,
+            &modelos_antigravity,
+            req.pedido,
+            prazo,
+            prazo_total,
+            inicio,
+            agora_s,
+            req.origem_log,
+            &mut motivos,
+            &mut alguma_outra_falha,
+        )
+        .await?
+    {
+        return Ok(resp);
+    }
+
+    if let Some(ref motor) = motor {
+        let mut candidatas = Vec::new();
+        for (agente, conta, apelido) in &contas {
+            motor.atualizar(agente, conta).await;
+            match motor.descrever(agente, conta) {
+                Some(d) => {
+                    if tem_imagem && !motor.aceita_imagem(agente, conta) {
+                        motivos.push(json!({
+                            "agente": agente,
+                            "conta": apelido,
+                            "motivo": "revisor_sem_imagem",
+                        }));
+                    } else if let Some(motivo_cota) =
+                        motivo_limite_conta(nucleo.pool_nucleo(), conta, agente, &d.modelo, agora_s)
+                            .await
+                            .map_err(|e| ErroApi::interno(&e.to_string()))?
+                    {
+                        motivos.push(json!({
+                            "agente": agente,
+                            "conta": apelido,
+                            "motivo": motivo_cota,
+                        }));
+                    } else {
+                        candidatas.push((agente.clone(), conta.clone(), apelido.clone(), d));
+                    }
+                }
+                None => {
+                    if !(tentar_antigravity_primeiro && agente == "antigravity") {
+                        motivos.push(json!({
+                            "agente": agente,
+                            "conta": apelido,
+                            "motivo": motor
+                                .motivo_indisponivel(agente, conta)
+                                .unwrap_or("indisponivel"),
+                        }));
+                    }
+                }
+            }
+        }
+
+        for (agente, conta, apelido, descricao) in candidatas {
+            let restante = prazo_total.saturating_sub(inicio.elapsed());
+            if restante.is_zero() {
                 return Err(ErroApi::novo(
                     504,
                     "texto.prazo",
@@ -485,110 +643,123 @@ pub(crate) async fn pedir_texto(
                     true,
                 ));
             }
-            Ok(Err(FalhaMotorRevisor::TetoCusto)) => {
-                return Err(ErroApi::novo(
-                    422,
-                    "texto.teto_custo",
-                    &format!(
-                        "A resposta passou do teto de tokens ({TETO_TOKENS_ENTRADA} de entrada, \
-                         {TETO_TOKENS_SAIDA} de saída)."
-                    ),
-                    false,
-                ));
-            }
-            Ok(Err(FalhaMotorRevisor::SemSuporteImagem)) => {
-                util::registrar(&format!(
-                    "texto para script da agenda: {agente} / {conta} não aceita imagem \
-                     (execução {}, item {}); tentando próxima conta elegível",
-                    vaga.execucao_id, vaga.item_id
-                ));
-                motivos.push(json!({
-                    "agente": agente,
-                    "conta": apelido,
-                    "motivo": "revisor_sem_imagem",
-                }));
-            }
-            Ok(Err(FalhaMotorRevisor::Indisponivel)) => {
-                alguma_outra_falha = true;
-                util::registrar(&format!(
-                    "texto para script da agenda: falha em {agente} / {conta} (execução {}, \
-                     item {}); tentando próxima conta elegível",
-                    vaga.execucao_id, vaga.item_id
-                ));
-                motivos.push(json!({
-                    "agente": agente,
-                    "conta": apelido,
-                    "motivo": "indisponivel",
-                }));
-            }
-            Ok(Ok(resp)) => {
-                if resp.imagens_entregues != imagens.len() {
-                    alguma_outra_falha = true;
+            let pedido = PedidoMotorRevisor {
+                agente: agente.clone(),
+                conta: conta.clone(),
+                modelo: descricao.modelo.clone(),
+                texto: req.pedido.to_owned(),
+                imagens: req.imagens.to_vec(),
+                teto_tokens_entrada: TETO_TOKENS_ENTRADA,
+                teto_tokens_saida: TETO_TOKENS_SAIDA,
+            };
+            let r = tokio::time::timeout(restante, motor.revisar(pedido)).await;
+            let duracao_ms = u64::try_from(inicio.elapsed().as_millis()).unwrap_or(u64::MAX);
+            match r {
+                Err(_) => {
+                    return Err(ErroApi::novo(
+                        504,
+                        "texto.prazo",
+                        &format!("O modelo não respondeu em {prazo} s."),
+                        true,
+                    ));
+                }
+                Ok(Err(FalhaMotorRevisor::TetoCusto)) => {
+                    return Err(ErroApi::novo(
+                        422,
+                        "texto.teto_custo",
+                        &format!(
+                            "A resposta passou do teto de tokens ({TETO_TOKENS_ENTRADA} de entrada, \
+                             {TETO_TOKENS_SAIDA} de saída)."
+                        ),
+                        false,
+                    ));
+                }
+                Ok(Err(FalhaMotorRevisor::SemSuporteImagem)) => {
                     util::registrar(&format!(
-                        "texto para script da agenda: {agente} / {conta} confirmou {} de {} \
-                         imagem(ns) (execução {}, item {}); descartando resposta",
-                        resp.imagens_entregues,
-                        imagens.len(),
-                        vaga.execucao_id,
-                        vaga.item_id
+                        "texto sem ferramenta ({}): {agente} / {conta} não aceita imagem; \
+                         tentando próxima conta elegível",
+                        req.origem_log
                     ));
                     motivos.push(json!({
                         "agente": agente,
                         "conta": apelido,
-                        "motivo": "imagem_nao_entregue",
+                        "motivo": "revisor_sem_imagem",
                     }));
-                    continue;
                 }
-                util::registrar(&format!(
-                    "texto para script da agenda: execução {}, item {}, {agente} / {conta}, \
-                     {} imagem(ns), {} tokens de entrada, {} de saída, {duracao_ms} ms",
-                    vaga.execucao_id,
-                    vaga.item_id,
-                    resp.imagens_entregues,
-                    resp.tokens_entrada,
-                    resp.tokens_saida
-                ));
-                return Ok((
-                    StatusCode::OK,
-                    axum::Json(json!({
-                        "texto": resp.texto,
+                Ok(Err(FalhaMotorRevisor::Indisponivel)) => {
+                    alguma_outra_falha = true;
+                    util::registrar(&format!(
+                        "texto sem ferramenta ({}): falha em {agente} / {conta}; \
+                         tentando próxima conta elegível",
+                        req.origem_log
+                    ));
+                    motivos.push(json!({
                         "agente": agente,
-                        "conta": descricao.rotulo,
-                        "modelo": descricao.modelo,
-                        "tokens_entrada": resp.tokens_entrada,
-                        "tokens_saida": resp.tokens_saida,
-                        "duracao_ms": duracao_ms,
-                        "imagens_entregues": resp.imagens_entregues,
-                    })),
-                )
-                    .into_response());
+                        "conta": apelido,
+                        "motivo": "indisponivel",
+                    }));
+                }
+                Ok(Ok(resp)) => {
+                    if resp.imagens_entregues != req.imagens.len() {
+                        alguma_outra_falha = true;
+                        util::registrar(&format!(
+                            "texto sem ferramenta ({}): {agente} / {conta} confirmou {} de {} \
+                             imagem(ns); descartando resposta",
+                            req.origem_log,
+                            resp.imagens_entregues,
+                            req.imagens.len()
+                        ));
+                        motivos.push(json!({
+                            "agente": agente,
+                            "conta": apelido,
+                            "motivo": "imagem_nao_entregue",
+                        }));
+                        continue;
+                    }
+                    util::registrar(&format!(
+                        "texto sem ferramenta ({}): {agente} / {conta}, {} imagem(ns), \
+                         {} tokens de entrada, {} de saída, {duracao_ms} ms",
+                        req.origem_log,
+                        resp.imagens_entregues,
+                        resp.tokens_entrada,
+                        resp.tokens_saida
+                    ));
+                    return Ok(RespostaTextoSemFerramenta {
+                        texto: resp.texto,
+                        agente,
+                        conta: descricao.rotulo,
+                        modelo: descricao.modelo,
+                        tokens_entrada: resp.tokens_entrada,
+                        tokens_saida: resp.tokens_saida,
+                        duracao_ms,
+                        imagens_entregues: resp.imagens_entregues,
+                    });
+                }
             }
         }
     }
 
-    // Reserva só-texto no Antigravity via `revisor.perguntar` quando nenhuma conta do revisor
-    // principal (Claude) serviu (ex.: cota semanal do Claude esgotada). A revisão de plugins
-    // (Plugins §1.13) continua restrita ao Claude em `revisor_motor::modelo_do_revisor`.
-    if !tem_imagem && !contas_antigravity.is_empty() {
-        match tentar_reserva_antigravity_texto(
-            &srv,
+    // Reserva só-texto no Antigravity via `revisor.perguntar` quando ainda não tentada.
+    if !tentar_antigravity_primeiro
+        && !tem_imagem
+        && !contas_antigravity.is_empty()
+        && let Some(resp) = tentar_antigravity_texto(
+            srv,
             nucleo.pool_nucleo(),
             &contas_antigravity,
-            &c.pedido,
+            &modelos_antigravity,
+            req.pedido,
             prazo,
             prazo_total,
             inicio,
             agora_s,
-            &vaga,
+            req.origem_log,
             &mut motivos,
             &mut alguma_outra_falha,
         )
-        .await
-        {
-            Ok(Some(resp)) => return Ok(resp),
-            Ok(None) => {}
-            Err(e) => return Err(e),
-        }
+        .await?
+    {
+        return Ok(resp);
     }
 
     if !alguma_outra_falha {
@@ -604,19 +775,20 @@ pub(crate) async fn pedir_texto(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn tentar_reserva_antigravity_texto(
+async fn tentar_antigravity_texto(
     srv: &Arc<Srv>,
     pool: &sqlx::SqlitePool,
     contas_antigravity: &[(String, String)],
+    modelos_antigravity: &[&'static str],
     pedido_texto: &str,
     prazo: u64,
     prazo_total: Duration,
     inicio: Instant,
     agora_s: i64,
-    vaga: &DaVaga,
+    origem_log: &str,
     motivos: &mut Vec<serde_json::Value>,
     alguma_outra_falha: &mut bool,
-) -> Result<Option<Response>, ErroApi> {
+) -> Result<Option<RespostaTextoSemFerramenta>, ErroApi> {
     let atualizar_motivo = |motivos: &mut Vec<serde_json::Value>, apelido: &str, novo: &str| {
         if let Some(ent) = motivos.iter_mut().find(|m| {
             m["agente"].as_str() == Some("antigravity") && m["conta"].as_str() == Some(apelido)
@@ -647,12 +819,13 @@ async fn tentar_reserva_antigravity_texto(
             .into_iter()
             .find(|(n, p, _)| !n.is_empty() && !p.is_empty() && srv.conectado(n))
         else {
+            atualizar_motivo(motivos, apelido, "no_fora");
             continue;
         };
 
         let mut modelo_escolhido: Option<&'static str> = None;
         let mut motivo_cota_ult: Option<&'static str> = None;
-        for &cand_mod in MODELOS_RESERVA_ANTIGRAVITY {
+        for &cand_mod in modelos_antigravity {
             if !crate::modelos_descoberta::perfil_oferece_modelo(
                 opcoes_json.as_deref(),
                 "antigravity",
@@ -737,27 +910,20 @@ async fn tentar_reserva_antigravity_texto(
                     ));
                 }
                 util::registrar(&format!(
-                    "texto para script da agenda (reserva antigravity): execução {}, item {}, \
-                     antigravity / {conta_id} ({modelo}), {tokens_entrada} tokens de entrada, \
-                     {tokens_saida} de saída, {duracao_ms} ms",
-                    vaga.execucao_id, vaga.item_id
+                    "texto sem ferramenta ({origem_log}, antigravity): antigravity / {conta_id} \
+                     ({modelo}), {tokens_entrada} tokens de entrada, {tokens_saida} de saída, \
+                     {duracao_ms} ms"
                 ));
-                return Ok(Some(
-                    (
-                        StatusCode::OK,
-                        axum::Json(json!({
-                            "texto": texto,
-                            "agente": "antigravity",
-                            "conta": apelido,
-                            "modelo": modelo,
-                            "tokens_entrada": tokens_entrada,
-                            "tokens_saida": tokens_saida,
-                            "duracao_ms": duracao_ms,
-                            "imagens_entregues": 0,
-                        })),
-                    )
-                        .into_response(),
-                ));
+                return Ok(Some(RespostaTextoSemFerramenta {
+                    texto: texto.to_owned(),
+                    agente: "antigravity".to_owned(),
+                    conta: apelido.clone(),
+                    modelo: modelo.to_owned(),
+                    tokens_entrada,
+                    tokens_saida,
+                    duracao_ms,
+                    imagens_entregues: 0,
+                }));
             }
             Ok(Ok(crate::comandos::Resultado::Resposta(v))) => {
                 let det = &v["erro"]["detalhes"];
