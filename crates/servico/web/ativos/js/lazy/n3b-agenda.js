@@ -950,6 +950,8 @@ export function normalizarItemC6(bruto, tipoPadrao = 'script') {
   const estadoAprovacao = script ? script.estado_aprovacao : '';
   const hashExec = script ? script.hash_exec_sha256 : '';
   const chavesRefs = script ? script.chaves_refs : [];
+  const suspensaBruto = txt(it.suspensa_por).trim().toLowerCase();
+  const suspensaPor = suspensaBruto === 'nenhum' ? '' : suspensaBruto;
   return {
     id,
     tipo,
@@ -961,7 +963,7 @@ export function normalizarItemC6(bruto, tipoPadrao = 'script') {
     descricao: txt(it.descricao),
     dono_motor: donoMotor,
     ligada: it.ligada !== false,
-    suspensa_por: txt(it.suspensa_por),
+    suspensa_por: suspensaPor,
     cron_expr: txt(ler(it, 'cron_expr', 'cron')),
     fuso: txt(it.fuso, 'UTC'),
     etag: txt(it.etag),
@@ -1344,7 +1346,8 @@ export function motivoIndisponivelRodarC6(it) {
   if (it.precisa_aprovacao_n3) return 'Aprove com Passkey antes de rodar.';
   if (it.dono_motor !== 'novo') return 'Disponível apenas no motor novo (vire o item para "novo" antes de rodar por aqui).';
   if (!it.ligada) return 'Item pausado: ligue antes de rodar agora.';
-  if (it.suspensa_por && it.suspensa_por !== 'freio') return `Item suspenso (${it.suspensa_por}): resolva a suspensão antes de rodar agora.`;
+  const susp = txt(it.suspensa_por).trim().toLowerCase();
+  if (susp && susp !== 'nenhum' && susp !== 'freio') return `Item suspenso (${susp}): resolva a suspensão antes de rodar agora.`;
   if (it.no_id) return 'Item de nó remoto não executa localmente na VPS.';
   return '';
 }

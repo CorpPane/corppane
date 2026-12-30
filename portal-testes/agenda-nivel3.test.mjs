@@ -124,6 +124,7 @@ class MundoAgendaC6 {
         descricao: 'Confere cota do GitHub Actions',
         dono_motor: 'antigo',
         ligada: true,
+        suspensa_por: 'nenhum',
         cron_expr: '0 8 * * *',
         fuso: 'UTC',
         etag: 'etag-actions-1',
@@ -156,6 +157,7 @@ class MundoAgendaC6 {
         descricao: '',
         dono_motor: 'antigo',
         ligada: true,
+        suspensa_por: 'nenhum',
         cron_expr: '30 3 * * *',
         fuso: 'UTC',
         etag: 'etag-backup-1',
@@ -190,6 +192,7 @@ class MundoAgendaC6 {
         descricao: '',
         dono_motor: 'antigo',
         ligada: true,
+        suspensa_por: 'nenhum',
         cron_expr: '*/15 * * * *',
         fuso: 'UTC',
         etag: 'etag-rot-1',
@@ -222,6 +225,7 @@ class MundoAgendaC6 {
         descricao: '',
         dono_motor: 'antigo',
         ligada: true,
+        suspensa_por: 'nenhum',
         cron_expr: '0 9 * * 1-5',
         fuso: 'UTC',
         etag: 'etag-rot-2',
@@ -421,7 +425,7 @@ class MundoAgendaC6 {
       if (item.dono_motor !== 'novo') {
         return erroS44(409, 'agenda.dono_motor_nao_novo', 'Item não pertence ao novo motor de agendamento.');
       }
-      if (!item.ligada || (item.suspensa_por && item.suspensa_por !== 'freio')) {
+      if (!item.ligada || (item.suspensa_por && item.suspensa_por !== 'nenhum' && item.suspensa_por !== 'freio')) {
         return erroS44(409, 'agenda.item_suspenso_ou_desligado', 'Item desligado ou suspenso.');
       }
       if (item.script && item.script.estado_aprovacao !== 'aprovado') {
@@ -458,8 +462,9 @@ class MundoAgendaC6 {
         return erroS44(409, 'agenda.etag_divergente', 'O item mudou.');
       }
       item.ligada = acaoPausar === 'ligar';
+      item.suspensa_por = acaoPausar === 'ligar' ? 'nenhum' : 'manual';
       item.etag = `${item.etag}+`;
-      return { status: 200, json: { ok: true, id: item.id, slug: item.slug, ligada: item.ligada, suspensa_por: '', falhas_seguidas: 0, proxima_em: null, etag: item.etag, muda: true } };
+      return { status: 200, json: { ok: true, id: item.id, slug: item.slug, ligada: item.ligada, suspensa_por: acaoPausar === 'ligar' ? '' : 'manual', falhas_seguidas: 0, proxima_em: null, etag: item.etag, muda: true } };
     }
 
     // PATCH /api/v1/agenda/scripts/{id}
@@ -724,11 +729,15 @@ describe('Agenda Nível 3 (C6) — helpers puros e aderência ao contrato Rust/O
     assert.match(N3.erroNivel3Agenda(new Api.ErroApi(501, { codigo: 'agenda.execucao_no_nao_suportada', mensagem: 'x' })).texto, /nó remoto/i);
     assert.match(N3.erroNivel3Agenda(new Api.ErroApi(501, { codigo: 'servidor.nao_ligado', mensagem: 'x', detalhes: { motivo: 'A6 desligado aqui.' } })).texto, /A6 desligado aqui\./);
 
+    assert.equal(N3.normalizarItemC6({ id: 'r1', tipo: 'rotina_agente', dono_motor: 'novo', ligada: true, suspensa_por: 'nenhum' }).suspensa_por, '');
+    assert.equal(N3.normalizarItemC6({ id: 'r1', tipo: 'rotina_agente', dono_motor: 'novo', ligada: true, suspensa_por: 'conta_suspensa' }).suspensa_por, 'conta_suspensa');
     assert.equal(N3.motivoIndisponivelRodarC6({ id: 'r1', dono_motor: 'novo', ligada: true, suspensa_por: '', precisa_aprovacao_n3: false, no_id: '' }), '');
+    assert.equal(N3.motivoIndisponivelRodarC6({ id: 'r1', dono_motor: 'novo', ligada: true, suspensa_por: 'nenhum', precisa_aprovacao_n3: false, no_id: '' }), '');
     assert.equal(N3.motivoIndisponivelRodarC6({ id: 'r1', dono_motor: 'novo', ligada: true, suspensa_por: 'freio', precisa_aprovacao_n3: false, no_id: '' }), '');
     assert.match(N3.motivoIndisponivelRodarC6({ id: 'r1', dono_motor: 'antigo', ligada: true, precisa_aprovacao_n3: false }), /motor novo/i);
     assert.match(N3.motivoIndisponivelRodarC6({ id: 'r1', dono_motor: 'novo', ligada: false, precisa_aprovacao_n3: false }), /pausado/i);
     assert.match(N3.motivoIndisponivelRodarC6({ id: 'r1', dono_motor: 'novo', ligada: true, suspensa_por: 'manual', precisa_aprovacao_n3: false }), /suspenso/i);
+    assert.match(N3.motivoIndisponivelRodarC6({ id: 'r1', dono_motor: 'novo', ligada: true, suspensa_por: 'conta_suspensa', precisa_aprovacao_n3: false }), /conta_suspensa/i);
     assert.match(N3.motivoIndisponivelRodarC6({ id: 'r1', dono_motor: 'novo', ligada: true, no_id: 'pc-1', precisa_aprovacao_n3: false }), /nó remoto/i);
   });
 });
@@ -1460,7 +1469,15 @@ describe('Agenda Nível 3 (C6) — fluxos completos de UI com n4t-desafio.js e P
     assert.ok(banner, 'erro ao rodar aparece na seção C6');
     assert.match(banner.textContent, /execução em andamento/i);
 
-    // 7. Item no motor antigo mostra Rodar agora desabilitado com dica.
+    // 7. Item suspenso (fora freio/nenhum) e item no motor antigo mostram Rodar agora desabilitado com dica.
+    mundo.rotinas[1].suspensa_por = 'conta_suspensa';
+    await vista.carregarSubvista('rotinas', true);
+    await assentar();
+    const btSusp = cardRot().querySelector('[data-acao="c6-rodar"]');
+    assert.equal(btSusp.disabled, true, 'item suspenso por conta_suspensa desabilita Rodar agora');
+    assert.match(btSusp.getAttribute('title') || '', /conta_suspensa/i);
+    mundo.rotinas[1].suspensa_por = 'nenhum';
+
     mundo.rotinas[1].dono_motor = 'antigo';
     await vista.carregarSubvista('rotinas', true);
     await assentar();
