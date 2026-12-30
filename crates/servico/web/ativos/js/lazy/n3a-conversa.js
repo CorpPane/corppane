@@ -1726,10 +1726,7 @@ export function resolverCaminhoEmArea(bruto, areas = estado.areas, areaAtivaId =
 
   const nome = cam.split('/').pop() || cam;
   const listaAreas = Array.isArray(areas) ? areas : [];
-  const areasComCaminho = listaAreas
-    .filter((a) => a && typeof a.caminho === 'string' && a.caminho.trim())
-    .map((a) => ({ id: a.id, base: a.caminho.trim().replace(/\/+$/, '') }))
-    .sort((a, b) => (b.base.length - a.base.length) || (a.id === areaAtivaId ? -1 : b.id === areaAtivaId ? 1 : 0));
+  const areasComCaminho = coletarRaizesAreas(listaAreas, areaAtivaId);
 
   if (cam.startsWith('/')) {
     for (const a of areasComCaminho) {
@@ -1759,6 +1756,33 @@ export function resolverCaminhoEmArea(bruto, areas = estado.areas, areaAtivaId =
   return { dentro: true, areaId: alvoArea, caminhoRel: cam, linha, nome, caminhoCompleto };
 }
 
+/**
+ * Coleta as raízes absolutas de cada área: a raiz do servidor (`caminho`) e as raízes alternativas
+ * em nós ligados (`raizes_nos`, vindas de `nos_areas.raiz_no`), da mais longa para a mais curta.
+ */
+function coletarRaizesAreas(listaAreas, areaAtivaId) {
+  const vistas = new Set();
+  const out = [];
+  const add = (id, bruto) => {
+    if (!id || typeof bruto !== 'string') return;
+    const base = bruto.trim().replace(/\/+$/, '');
+    if (!base || !base.startsWith('/')) return;
+    const chave = `${id}\0${base}`;
+    if (vistas.has(chave)) return;
+    vistas.add(chave);
+    out.push({ id, base });
+  };
+  for (const a of listaAreas) {
+    if (!a || !a.id) continue;
+    add(a.id, a.caminho);
+    if (Array.isArray(a.raizes_nos)) {
+      for (const r of a.raizes_nos) add(a.id, r);
+    }
+  }
+  out.sort((a, b) => (b.base.length - a.base.length) || (a.id === areaAtivaId ? -1 : b.id === areaAtivaId ? 1 : 0));
+  return out;
+}
+
 function abrirArquivoCitado(info) {
   if (!info || !info.dentro) return;
   emitir('arquivo:abrir', {
@@ -1774,9 +1798,12 @@ function baixarArquivoCitado(info) {
   dispararDownloadArea(api.urlArquivoConteudo(info.areaId, info.caminhoRel), info.nome);
 }
 
-/** Alguma área com a raiz (`caminho`)? Só a conta admin recebe, e só em `GET /api/v1/areas`. */
+/** Alguma área com a raiz (`caminho` ou `raizes_nos`)? Só a conta admin recebe, e só em `GET /api/v1/areas`. */
 function temRaizDeArea(areas) {
-  return Array.isArray(areas) && areas.some((a) => a && typeof a.caminho === 'string' && a.caminho.trim());
+  return Array.isArray(areas) && areas.some((a) => a && (
+    (typeof a.caminho === 'string' && a.caminho.trim())
+    || (Array.isArray(a.raizes_nos) && a.raizes_nos.some((r) => typeof r === 'string' && r.trim()))
+  ));
 }
 
 let buscaRaizesAreas = null;
@@ -1817,7 +1844,7 @@ function comArquivoCitado(info, acao) {
     return;
   }
   const refazer = () => {
-    const novo = resolverCaminhoEmArea(info.caminhoCompleto, estado.areas, estado.areaAtiva, info.pasta);
+    const novo = resolverCaminhoEmArea(info.caminhoCompleto, estado.areas, info.areaId || estado.areaAtiva, info.pasta);
     if (!novo) acao(info);
     else if (novo.dentro) acao(novo);
     else avisar(`Arquivo fora das áreas: ${info.caminhoCompleto}`, true);
@@ -1868,6 +1895,7 @@ function criarChipArquivo(info, rotulo) {
   return h('span.n3a-arq-chip.fora-area', {
     title: info.caminhoCompleto,
     'data-caminho-completo': info.caminhoCompleto,
+    'data-rotulo': rotulo,
   }, h('span.n3a-arq-nome-fora', rotuloVis), h('span.n3a-arq-selo', 'Fora da área'), btCopiarFora);
 }
 
@@ -2064,10 +2092,26 @@ export function processarLinksArquivosNaProsa(raiz, ctx = {}) {
   if (!raiz || typeof raiz.querySelectorAll !== 'function') return 0;
   const prosas = [...raiz.querySelectorAll('.prosa')];
   if (raiz.classList && raiz.classList.contains('prosa')) prosas.unshift(raiz);
+  const areasCtx = ctx.areas ?? estado.areas;
+  const areaAtivaCtx = ctx.areaAtiva ?? estado.areaAtiva;
+  const pastaCtx = ctx.pastaConversa || '';
   let alterados = 0;
 
   for (const prosa of prosas) {
     if (emAreaProibidaCaminho(prosa)) continue;
+    // Se a conversa renderizou antes de GET /api/v1/areas trazer `caminho` e `raizes_nos`,
+    // reavalia chips marcados como "Fora da área" assim que as raízes chegarem.
+    for (const chip of [...prosa.querySelectorAll('.n3a-arq-chip.fora-area[data-caminho-completo]')]) {
+      if (emAreaProibidaCaminho(chip)) continue;
+      const camComp = chip.getAttribute('data-caminho-completo') || '';
+      const info = resolverCaminhoEmArea(camComp, areasCtx, areaAtivaCtx, pastaCtx);
+      if (!info || !info.dentro) continue;
+      const rot = chip.getAttribute('data-rotulo') || chip.querySelector('.n3a-arq-nome-fora')?.textContent || info.nome;
+      const novo = criarChipArquivo(info, rot);
+      if (typeof chip.replaceWith === 'function') chip.replaceWith(novo);
+      else if (chip.parentNode && typeof chip.parentNode.replaceChild === 'function') chip.parentNode.replaceChild(novo, chip);
+      alterados++;
+    }
     const nos = [];
     coletarNosTextoProsa(prosa, nos);
     for (const no of nos) {
@@ -2079,7 +2123,7 @@ export function processarLinksArquivosNaProsa(raiz, ctx = {}) {
       while ((m = RE_MD_LINK_ARQ.exec(txtNo))) {
         const dest = m[3];
         if (!pareceDestinoArquivo(dest)) continue;
-        const info = resolverCaminhoEmArea(dest, ctx.areas ?? estado.areas, ctx.areaAtiva ?? estado.areaAtiva, ctx.pastaConversa || '');
+        const info = resolverCaminhoEmArea(dest, areasCtx, areaAtivaCtx, pastaCtx);
         if (!info) continue;
         const imagem = !!m[1] && info.dentro && RE_ARQ_IMAGEM.test(info.caminhoRel);
         // `!` de frase colado num link que não é imagem continua no texto
@@ -2224,11 +2268,11 @@ export function textoCopiadoComCaminhosCompletos(raiz, sel) {
   return copia ? copia.texto : null;
 }
 
-function acionarCodeCaminho(code, pastaConversa) {
+function acionarCodeCaminho(code, pastaConversa, areaAtiva = estado.areaAtiva) {
   if (!code) return;
   const full = code.getAttribute('data-caminho-completo');
   if (code.getAttribute('data-arq-resolvido') === '1' && full) {
-    const info = resolverCaminhoEmArea(full, estado.areas, estado.areaAtiva, pastaConversa);
+    const info = resolverCaminhoEmArea(full, estado.areas, areaAtiva, pastaConversa);
     if (info && info.dentro) {
       comArquivoCitado(info, abrirArquivoCitado);
       return;
@@ -2242,16 +2286,21 @@ function ligarCaminhosCurtos(c) {
   c.n3aCamLigado = true;
   let agendado = false;
   const pasta = () => (c.info && c.info.pasta) || '';
+  const areaConv = () => (c.info && c.info.area) || estado.areaAtiva;
   const rodar = () => {
     agendado = false;
     if (!c.destruida) {
+      const ctx = { pastaConversa: pasta(), areaAtiva: areaConv() };
       // antes dos outros: as células recebem os mesmos nós que eles encurtam e transformam
       tabelasNaProsa(c.lt);
-      processarLinksArquivosNaProsa(c.lt, { pastaConversa: pasta() });
-      encurtarCaminhosNaProsa(c.lt, { pastaConversa: pasta() });
+      processarLinksArquivosNaProsa(c.lt, ctx);
+      encurtarCaminhosNaProsa(c.lt, ctx);
       realcarBlocosNaConversa(c.lt);
       mascararSegredosNaConversa(c.lt);
       if (c.elFila) mascararSegredosNaFila(c.elFila);
+      if (!temRaizDeArea(estado.areas) && c.lt.querySelector('.n3a-arq-chip.fora-area, .n3a-cam-curto:not([data-arq-resolvido])')) {
+        garantirRaizesAreas();
+      }
       // Defesa geral: descarta os registros que o próprio `rodar` gerou (nada mais roda no
       // meio), para que um passo não idempotente não realimente o observador.
       if (c.n3aCamObs) c.n3aCamObs.takeRecords();
@@ -2267,14 +2316,14 @@ function ligarCaminhosCurtos(c) {
     const code = e.target && typeof e.target.closest === 'function' ? e.target.closest('.n3a-cam-curto[data-caminho-completo]') : null;
     if (!code) return;
     e.preventDefault();
-    acionarCodeCaminho(code, pasta());
+    acionarCodeCaminho(code, pasta(), areaConv());
   });
   c.lt.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
     const code = e.target && typeof e.target.closest === 'function' ? e.target.closest('.n3a-cam-curto[data-caminho-completo]') : null;
     if (!code) return;
     e.preventDefault();
-    acionarCodeCaminho(code, pasta());
+    acionarCodeCaminho(code, pasta(), areaConv());
   });
   c.lt.addEventListener('copy', (e) => {
     if (!e.clipboardData || typeof window === 'undefined' || typeof window.getSelection !== 'function') return;
@@ -2285,6 +2334,9 @@ function ligarCaminhosCurtos(c) {
       e.preventDefault();
     }
   });
+  if (Array.isArray(c.desligar)) {
+    c.desligar.push(ouvir('areas-lista', () => agendar()));
+  }
   if (typeof MutationObserver === 'function') {
     c.n3aCamObs = new MutationObserver(agendar);
     c.n3aCamObs.observe(c.lt, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });

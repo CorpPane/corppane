@@ -130,12 +130,98 @@ async fn detalhe_area_membro_e_administrador() {
         area.get("caminho").is_none(),
         "membro não vê o caminho no disco"
     );
+    assert!(
+        area.get("raizes_nos").is_none(),
+        "membro não vê raízes de nós no disco"
+    );
 
     let r = get(&a, TOK_ADM, "/api/v1/areas/trabalho").await;
     assert_eq!(r.status, 200);
     let area = &r.json()["area"];
     assert!(area["membros"].as_array().unwrap().len() >= 3);
     assert!(area.get("caminho").is_some());
+    assert!(area["raizes_nos"].is_array());
+}
+
+#[tokio::test]
+async fn areas_retorna_raizes_nos_so_para_admin() {
+    let a = subir().await;
+    let agora = servico::util::agora_unix();
+    let caminho_srv = get(&a, TOK_ADM, "/api/v1/areas/trabalho")
+        .await
+        .json()["area"]["caminho"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Liga dois nós à área `trabalho`: um com raiz igual à do servidor (não deve repetir)
+    // e outro com raiz alternativa (ex.: contêiner em nó remoto).
+    for (no_id, raiz_no) in [
+        ("no-srv-igual", caminho_srv.as_str()),
+        ("no-remoto-pc", "/workspaces/projeto-exemplo"),
+    ] {
+        sqlx::query(
+            "INSERT INTO nos_usuarios_so \
+             (no_id, dono_pessoa, usuario_so_fixado, sistema_op, impressao_chave_no, pareado_em) \
+             VALUES (?1, 'adm', 'adm', 'linux', ?2, ?3)",
+        )
+        .bind(no_id)
+        .bind(format!("sha256:{no_id}"))
+        .bind(agora)
+        .execute(a.srv.banco.pool_nucleo())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO nos_areas \
+             (no_id, area_id, raiz_no, teto_sessoes, ligado_por, ligado_em, atualizado_em) \
+             VALUES (?1, 'trabalho', ?2, NULL, 'adm', ?3, ?3)",
+        )
+        .bind(no_id)
+        .bind(raiz_no)
+        .bind(agora)
+        .execute(a.srv.banco.pool_nucleo())
+        .await
+        .unwrap();
+    }
+
+    // Lista e detalhe para administrador: traz `raizes_nos` sem repetir `caminho`.
+    let r_lista = get(&a, TOK_ADM, "/api/v1/areas").await;
+    assert_eq!(r_lista.status, 200);
+    let trabalho_lista = r_lista.json()["areas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == "trabalho")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        trabalho_lista["raizes_nos"],
+        json!(["/workspaces/projeto-exemplo"])
+    );
+
+    let r_det = get(&a, TOK_ADM, "/api/v1/areas/trabalho").await;
+    assert_eq!(r_det.status, 200);
+    assert_eq!(
+        r_det.json()["area"]["raizes_nos"],
+        json!(["/workspaces/projeto-exemplo"])
+    );
+
+    // Membro comum não recebe `raizes_nos` nem `caminho` na lista nem no detalhe.
+    let r_ana_lista = get(&a, TOK_ANA, "/api/v1/areas").await;
+    assert_eq!(r_ana_lista.status, 200);
+    let trabalho_ana = r_ana_lista.json()["areas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == "trabalho")
+        .unwrap()
+        .clone();
+    assert!(trabalho_ana.get("caminho").is_none());
+    assert!(trabalho_ana.get("raizes_nos").is_none());
+
+    let r_ana_det = get(&a, TOK_ANA, "/api/v1/areas/trabalho").await;
+    assert_eq!(r_ana_det.status, 200);
+    assert!(r_ana_det.json()["area"].get("raizes_nos").is_none());
 }
 
 #[tokio::test]

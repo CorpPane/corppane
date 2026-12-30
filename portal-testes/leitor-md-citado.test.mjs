@@ -516,6 +516,97 @@ describe('2. Arquivos citados no chat (.prosa): links, <code>, resolver, abrir e
     const src = readFileSync(new URL('../crates/servico/web/ativos/js/main.js', import.meta.url), 'utf8');
     assert.match(src, /if \(!inicial \|\| !estado\.areas\.length \|\| \(souAdmin\(\) && !estado\.areas\.some\(\(a\) => a\.caminho\)\)\) carregarAreas\(\);/);
   });
+
+  test('raizes_nos: resolve caminho citado por sessão em outro nó e reavalia chip Fora da área após áreas chegarem', () => {
+    const areasOrig = E.estado.areas;
+    const areaAtivaOrig = E.estado.areaAtiva;
+    const aberturas = [];
+    const desligar = E.ouvir('arquivo:abrir', (x) => aberturas.push(x));
+
+    const areasComNos = E.normalizarAreas([
+      {
+        id: 'trabalho',
+        nome: 'Trabalho',
+        caminho: '/srv/exemplo/areas/trabalho',
+        raizes_nos: ['/workspaces/projeto-exemplo', '/srv/no-secundario/areas/trabalho', '/'],
+      },
+    ], 'trabalho');
+
+    // Resolve diretamente contra raiz_no de outro nó (ex.: sessão em nó remoto) e ignora raiz bare "/"
+    const resNo = C.resolverCaminhoEmArea(
+      '/workspaces/projeto-exemplo/operacao/integracao/CONTRATO.md',
+      areasComNos,
+      'trabalho',
+      '/workspaces/projeto-exemplo/produtos/servico-a',
+    );
+    assert.deepEqual(resNo, {
+      dentro: true,
+      areaId: 'trabalho',
+      caminhoRel: 'operacao/integracao/CONTRATO.md',
+      linha: null,
+      nome: 'CONTRATO.md',
+      caminhoCompleto: '/workspaces/projeto-exemplo/operacao/integracao/CONTRATO.md',
+    });
+    const resEtc = C.resolverCaminhoEmArea('/etc/passwd', areasComNos, 'trabalho');
+    assert.equal(resEtc.dentro, false, 'raiz bare "/" em raizes_nos nunca libera o sistema inteiro');
+
+    // Corrida de abertura direta: conversa renderiza antes de GET /api/v1/areas (sem caminho/raizes_nos)
+    // com pasta em subpasta e arquivo irmão -> nasce "Fora da área", depois promove ao chegarem as áreas.
+    E.estado.areas = E.normalizarAreas([{ id: 'trabalho', nome: 'Trabalho' }], 'trabalho');
+    E.estado.areaAtiva = 'trabalho';
+    const host = document.createElement('div');
+    const prosa = document.createElement('div');
+    prosa.className = 'prosa';
+    F.renderizar(
+      prosa,
+      'Contrato em [CONTRATO.md](file:///workspaces/projeto-exemplo/operacao/integracao/CONTRATO.md) '
+      + 'e `/workspaces/projeto-exemplo/operacao/integracao/CONTRATO.md`.',
+    );
+    host.append(prosa);
+    document.body.append(host);
+
+    const dl = mockDownloadBlob();
+    try {
+      const ctxConv = { pastaConversa: '/workspaces/projeto-exemplo/produtos/servico-a', areaAtiva: 'trabalho' };
+      assert.equal(C.processarLinksArquivosNaProsa(host, ctxConv), 1);
+      assert.ok(C.encurtarCaminhosNaProsa(host, ctxConv) >= 1);
+      assert.ok(host.querySelector('.n3a-arq-chip.fora-area'), 'antes das raízes fica marcado Fora da área');
+      assert.equal(host.querySelector('.n3a-arq-acoes'), null, 'code ainda sem ações antes das raízes');
+
+      // Chega GET /api/v1/areas com caminho + raizes_nos
+      E.estado.areas = areasComNos;
+      assert.equal(C.processarLinksArquivosNaProsa(host, ctxConv), 1, 'chip Fora da área promovido para dentro da área');
+      assert.equal(C.processarLinksArquivosNaProsa(host, ctxConv), 0, 'idempotente após promoção');
+      assert.ok(C.encurtarCaminhosNaProsa(host, ctxConv) >= 1, 'code ganha ações inline após raízes');
+      assert.equal(C.encurtarCaminhosNaProsa(host, ctxConv), 0, 'idempotente no code');
+
+      const chip = host.querySelector('.n3a-arq-chip');
+      assert.ok(chip && !chip.classList.contains('fora-area'));
+      assert.equal(chip.getAttribute('data-area'), 'trabalho');
+      assert.equal(chip.getAttribute('data-caminho'), 'operacao/integracao/CONTRATO.md');
+
+      clicar(chip.querySelector('.n3a-arq-bt-abrir'));
+      assert.deepEqual(aberturas[0], {
+        area: 'trabalho',
+        caminho: 'operacao/integracao/CONTRATO.md',
+        linha: null,
+        modo: 'previa',
+      });
+      clicar(chip.querySelector('.n3a-arq-bt-baixar'));
+      assert.equal(dl.cliques.length, 1);
+      assert.equal(dl.cliques[0].download, 'CONTRATO.md');
+      assert.equal(
+        dl.cliques[0].href,
+        '/api/v1/areas/trabalho/arquivos/conteudo?caminho=operacao%2Fintegracao%2FCONTRATO.md',
+      );
+    } finally {
+      desligar();
+      dl.restaurar();
+      E.estado.areas = areasOrig;
+      E.estado.areaAtiva = areaAtivaOrig;
+      host.remove();
+    }
+  });
 });
 
 describe('3. VisualizadorArquivo: opc.modo e alternância Código | Markdown em texto', () => {

@@ -314,6 +314,13 @@
           "caminho": {
             "type": "string"
           },
+          "raizes_nos": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Só para administrador: raízes alternativas desta área em nós ligados (nos_areas.raiz_no), sem repetir caminho."
+          },
           "membros": {
             "type": "array"
           },

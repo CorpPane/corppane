@@ -34,17 +34,38 @@ function caminhosTocados(c) {
   return [...caminhos];
 }
 
+function raizesDaArea(areaObj) {
+  if (!areaObj) return [];
+  const brutas = [areaObj.caminho, ...(Array.isArray(areaObj.raizes_nos) ? areaObj.raizes_nos : [])];
+  const vistas = new Set();
+  const out = [];
+  for (const r of brutas) {
+    if (typeof r !== 'string') continue;
+    const norm = r.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+    if (!norm || vistas.has(norm)) continue;
+    vistas.add(norm);
+    out.push(norm);
+  }
+  out.sort((a, b) => b.length - a.length);
+  return out;
+}
+
 function normalizarCaminhoArea(bruto, pastaConversa, areaObj) {
   const raw = txt(bruto).trim();
   if (!raw) return '';
-  const baseArea = txt(areaObj && areaObj.caminho).replace(/\\/g, '/').replace(/\/+$/, '');
+  const bases = raizesDaArea(areaObj);
   const norm = raw.replace(/\\/g, '/');
-  if (baseArea && norm.startsWith(baseArea + '/')) return norm.slice(baseArea.length + 1);
-  if (baseArea && norm === baseArea) return '';
+  for (const baseArea of bases) {
+    if (norm.startsWith(baseArea + '/')) return norm.slice(baseArea.length + 1);
+    if (norm === baseArea) return '';
+  }
   const baseConv = txt(pastaConversa).replace(/\\/g, '/').replace(/\/+$/, '');
-  if (baseConv && baseArea && baseConv.startsWith(baseArea + '/') && !norm.startsWith('/')) {
-    const relConv = baseConv.slice(baseArea.length + 1);
-    return norm.startsWith(relConv + '/') ? norm : `${relConv}/${norm}`;
+  if (baseConv && !norm.startsWith('/')) {
+    const baseArea = bases.find((b) => baseConv.startsWith(b + '/'));
+    if (baseArea) {
+      const relConv = baseConv.slice(baseArea.length + 1);
+      return norm.startsWith(relConv + '/') ? norm : `${relConv}/${norm}`;
+    }
   }
   return norm.replace(/^\/+/, '');
 }
@@ -97,10 +118,10 @@ function montarPasta(c, painel) {
   let destruida = false;
   let ctl = typeof AbortController === 'function' ? new AbortController() : null;
   let caminhoAtual = '';
-  if (pastaConv && areaObj && areaObj.caminho) {
-    const base = txt(areaObj.caminho).replace(/\\/g, '/').replace(/\/+$/, '');
+  if (pastaConv) {
     const conv = pastaConv.replace(/\\/g, '/').replace(/\/+$/, '');
-    if (conv.startsWith(base + '/')) caminhoAtual = conv.slice(base.length + 1);
+    const base = raizesDaArea(areaObj).find((b) => conv.startsWith(b + '/'));
+    if (base) caminhoAtual = conv.slice(base.length + 1);
   }
 
   const secTocados = h('section.cartao.cvp-pasta-info');
