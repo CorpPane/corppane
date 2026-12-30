@@ -1802,6 +1802,7 @@ fn limite_corpo_ponte(metodo: &Method, caminho: &str) -> Option<usize> {
         | ("POST", "/_nucleo/ponte/rotear")
         | ("POST", "/_nucleo/ponte/conversas") => Some(64 * 1024),
         ("POST", "/_nucleo/ponte/tela") => Some(4 * 1024),
+        ("POST", "/_nucleo/publicado/mensagem") => Some(16 * 1024),
         ("PUT", "/_nucleo/previa/estado") => Some(1024 * 1024),
         _ if rota_do_host_isolado(caminho) => Some(4 * 1024),
         _ => None,
@@ -2247,6 +2248,10 @@ mod testes {
         assert_eq!(
             limite_corpo_ponte(&Method::POST, "/_nucleo/entrar"),
             Some(4096)
+        );
+        assert_eq!(
+            limite_corpo_ponte(&Method::POST, "/_nucleo/publicado/mensagem"),
+            Some(16 * 1024)
         );
         assert_eq!(
             limite_corpo_ponte(&Method::PUT, "/_nucleo/previa/estado"),

@@ -2205,6 +2205,10 @@ fn c4_23_mcp_vinculos_limite_5_permissoes_e_revogacao() -> Res {
 
 #[test]
 fn c4_24_prova_criptografica_humana_forja_replay_troca_nao_humana_recuo_e_cursor() -> Res {
+    assert_eq!(
+        serde_json::to_string(&OrigemEntradaMensagem::PublicadoAjuste)?,
+        "\"publicado_ajuste\""
+    );
     // 1. Invariante CM-28.4: origens não elegíveis e ator não-pessoa devolvem `None`.
     for (ator, origem) in [
         (TipoAtorMensagem::Agente, OrigemEntradaMensagem::App),
@@ -2217,6 +2221,14 @@ fn c4_24_prova_criptografica_humana_forja_replay_troca_nao_humana_recuo_e_cursor
         (
             TipoAtorMensagem::Pessoa,
             OrigemEntradaMensagem::Compartilhar,
+        ),
+        (
+            TipoAtorMensagem::Pessoa,
+            OrigemEntradaMensagem::PublicadoAjuste,
+        ),
+        (
+            TipoAtorMensagem::Servico,
+            OrigemEntradaMensagem::PublicadoAjuste,
         ),
     ] {
         let ent = EntradaMensagemHumana {

@@ -13,8 +13,9 @@
 //! - `/_ratoeira/*` → ponte dos apps da Ratoeira (`c4_ponte_ratoeira`: `app.js`; as rotas que
 //!   dependem do portal da Ratoeira dão `501`);
 //! - `/<nome>/_nucleo/entrar` → troca do bilhete por sessão `__Secure-{app,pub}_<nome>` com
-//!   `Path=/<nome>/` (`c4_ponte::entrar_por_caminho`); qualquer outro `/<nome>/_nucleo/*` → `404`
-//!   (nunca chega ao app nem ao publicado);
+//!   `Path=/<nome>/` (`c4_ponte::entrar_por_caminho`); `/<nome>/_nucleo/publicado/mensagem` →
+//!   mensagem de ajuste autenticada para publicados `time` (`c4_ponte::publicado_mensagem_por_caminho`);
+//!   qualquer outro `/<nome>/_nucleo/*` → `404` (nunca chega ao app nem ao publicado);
 //! - `/<nome>/…` de publicado → servidor estático (`c4_estatico::servir`) com a URI sem o prefixo;
 //!   de app hospedado → proxy reverso (`c4_proxy_caminho::atender_app`) com a URI inteira.
 //!
@@ -34,6 +35,8 @@ use crate::c4_ponte::{AlvoCaminho, AlvoPublicado};
 
 /// Teto do corpo de `POST /<nome>/_nucleo/entrar` (o mesmo de `/_nucleo/*` no host isolado).
 const LIMITE_CORPO_ENTRAR: usize = 4 * 1024;
+/// Teto do corpo de `POST /<nome>/_nucleo/publicado/mensagem` (UTF-8 até 4096 B + JSON).
+const LIMITE_CORPO_PUBLICADO_MENSAGEM: usize = 16 * 1024;
 
 /// Primeiros segmentos que nunca são app nem publicado no host por caminho.
 pub(crate) const NOMES_RESERVADOS_CAMINHO: &[&str] = &[
@@ -203,11 +206,38 @@ pub(crate) async fn atender(srv: &Arc<Srv>, ip: IpAddr, alvo: AlvoCaminho, req: 
             Err(e) => fechada(e.into_response()),
         },
         // `/_nucleo/*` sob o prefixo é do núcleo: troca (`/entrar`), handshake do palco
-        // (`/embutir`, só para app hospedado), script da ponte (`/app.js`) e ponte autenticada
-        // (`/_nucleo/ponte/*`).
+        // (`/embutir`, só para app hospedado), script da ponte (`/app.js`), ponte autenticada
+        // (`/_nucleo/ponte/*`) e mensagem de ajuste de publicado `time` (`/_nucleo/publicado/mensagem`).
         RotaCaminho::Dentro { nome, resto }
             if resto == "/_nucleo" || resto.starts_with("/_nucleo/") =>
         {
+            if resto == "/_nucleo/publicado/mensagem" {
+                match dono_do_nome(srv, nome).await {
+                    Ok(Some(Dono::Publicado)) => {}
+                    Ok(_) => return fechada(nao_encontrado().into_response()),
+                    Err(e) => return fechada(e.into_response()),
+                }
+                let Ok(bytes) = axum::body::to_bytes(corpo, LIMITE_CORPO_PUBLICADO_MENSAGEM).await
+                else {
+                    return fechada(
+                        ErroApi::novo(
+                            413,
+                            "pedido.corpo_grande_demais",
+                            "Corpo grande demais.",
+                            false,
+                        )
+                        .into_response(),
+                    );
+                };
+                return match crate::c4_ponte::publicado_mensagem_por_caminho(
+                    srv, ip, &alvo, nome, metodo, uri, cab, &bytes,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => fechada(e.into_response()),
+                };
+            }
             if resto == "/_nucleo/app.js" {
                 match dono_do_nome(srv, nome).await {
                     Ok(Some(Dono::App)) => {}
