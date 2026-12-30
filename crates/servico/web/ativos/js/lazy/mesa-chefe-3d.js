@@ -6,7 +6,7 @@
 // e clique direto nos agentes ou no microfone da mesa.
 
 import { h, botao } from '../dom.js';
-import { PALETAS, aparencia } from '../avatar.js';
+import { PALETAS, aparencia, inferirPapelAvatar } from '../avatar.js';
 import { txt } from '../util.js';
 
 export const PRESETS_CAMERA = Object.freeze({
@@ -102,6 +102,14 @@ function posFilaDestino(indice) {
 function rotuloAgente3d(item) {
   if (!item) return 'Agente';
   return txt(item.etiqueta || item.nome, 'Agente');
+}
+
+function resolverAparencia3d(it) {
+  const chaveBase = txt(it && (it.slug || it.nome));
+  const ctx = `${txt(it && it.nome)} ${txt(it && it.cargo)}`.trim();
+  const ap = aparencia(chaveBase, ctx);
+  const papel = inferirPapelAvatar(chaveBase) || inferirPapelAvatar(ctx) || '';
+  return { chaveAp: `${chaveBase}|${ctx}`, ap, papel };
 }
 
 function rotLocal(lx, ly, lz, rotY, ox, oy, oz) {
@@ -530,13 +538,14 @@ export class PalcoMesa3D {
 
     visiveis.forEach((it, idx) => {
       const dest = posFilaDestino(idx);
-      const chaveAp = it.slug || it.nome;
+      const { chaveAp, ap, papel } = resolverAparencia3d(it);
       const ex = this.atores.get(it.chave);
       if (ex) {
         ex.item = it;
         if (ex.chaveAp !== chaveAp) {
           ex.chaveAp = chaveAp;
-          ex.ap = aparencia(chaveAp);
+          ex.ap = ap;
+          ex.papel = papel;
         }
         ex.indiceFila = idx;
         ex.saindo = false;
@@ -549,7 +558,8 @@ export class PalcoMesa3D {
           chave: it.chave,
           chaveAp,
           item: it,
-          ap: aparencia(chaveAp),
+          ap,
+          papel,
           indiceFila: idx,
           x: idx === 0 && this.atores.size === 0 ? dest.x : entrada.x,
           z: idx === 0 && this.atores.size === 0 ? dest.z - 1.2 : Math.max(-7.8, entrada.z - 0.65),
@@ -759,6 +769,9 @@ export class PalcoMesa3D {
       adicionarCaixa(pols, [bex, bey, bez], [0.16, 0.54, 0.18], rY, pal.corpo, cam, W, H);
       adicionarCaixa(pols, [bdx, bdy, bdz], [0.16, 0.54, 0.18], rY, pal.corpo, cam, W, H);
 
+      // Uniforme, crachá e item na mão conforme o papel do agente
+      this.adicionarDetalheCorpo3d(pols, ator.papel, ator.ap.acessorio, x, balancoY, z, rY, bracoDirY, pernaOsc, cam, W, H);
+
       // Cabeça + visor facial branco
       const cabY = 1.48 + balancoY + (confirmando ? Math.sin(this.tempo * 10) * 0.05 : 0);
       adicionarCaixa(pols, [x, cabY, z], [0.64, 0.56, 0.56], rY, pal.corpo, cam, W, H, {
@@ -767,8 +780,8 @@ export class PalcoMesa3D {
       const [fx, fy, fz] = rotLocal(0, cabY - 0.02, 0.29, rY, x, 0, z);
       adicionarCaixa(pols, [fx, fy, fz], [0.48, 0.34, 0.04], rY, '#f8fafc', cam, W, H, { brilhoExtra: 0.1 });
 
-      // Acessório 3D no topo da cabeça conforme aparencia(slug)
-      this.adicionarAcessorio3d(pols, ator.ap.acessorio, x, cabY, z, rY, cam, W, H);
+      // Acessório 3D no topo da cabeça/rosto conforme aparencia(slug)
+      this.adicionarAcessorio3d(pols, ator.ap.acessorio, x, cabY, z, rY, cam, W, H, falando);
 
       // Projeção para hitbox, olhos/boca animada e balão de fala 2D
       const centroCab = projetarPonto(x, cabY, z, cam, W, H);
@@ -909,7 +922,93 @@ export class PalcoMesa3D {
     this.hitboxes = novasHitboxes;
   }
 
-  adicionarAcessorio3d(pols, tipo, x, cabY, z, rY, cam, W, H) {
+  adicionarDetalheCorpo3d(pols, papel, acessorio, x, balancoY, z, rY, bracoDirY, pernaOsc, cam, W, H) {
+    const p = papel || (
+      acessorio === 'coroa' ? 'coordenador'
+        : acessorio === 'viseira' ? 'infra'
+          : acessorio === 'boina' ? 'frontend'
+            : acessorio === 'oculos' ? 'revisor'
+              : acessorio === 'antena' ? 'pesquisa'
+                : acessorio === 'headset' ? 'suporte'
+                  : acessorio === 'estrela' ? 'midia'
+                    : acessorio === 'cartola' ? 'curador'
+                      : acessorio === 'raio' ? 'release'
+                        : acessorio === 'bone' ? 'dev'
+                          : acessorio === 'aviador' ? 'operador'
+                            : ''
+    );
+    const yPeito = 0.86 + balancoY;
+    const yMao = 0.72 + balancoY + bracoDirY;
+    const zMao = 0.28 + pernaOsc * 0.55;
+
+    switch (p) {
+      case 'coordenador':
+        // Colarinho branco + gravata rubi de chefia
+        adicionarCaixa(pols, rotLocal(0, yPeito + 0.22, 0.2, rY, x, 0, z), [0.28, 0.1, 0.04], rY, '#ffffff', cam, W, H, { brilhoExtra: 0.1 });
+        adicionarCaixa(pols, rotLocal(0, yPeito + 0.03, 0.21, rY, x, 0, z), [0.1, 0.34, 0.04], rY, '#dc2626', cam, W, H, { brilhoExtra: 0.1 });
+        break;
+      case 'infra':
+        // Faixa refletiva técnica no tronco + mini rack/servidor com LED verde na mão
+        adicionarCaixa(pols, rotLocal(0, yPeito - 0.08, 0.2, rY, x, 0, z), [0.6, 0.09, 0.04], rY, '#bef264', cam, W, H, { brilhoExtra: 0.18 });
+        adicionarCaixa(pols, rotLocal(0.42, yMao, zMao, rY, x, 0, z), [0.22, 0.28, 0.16], rY, '#1e293b', cam, W, H);
+        adicionarCaixa(pols, rotLocal(0.42, yMao + 0.06, zMao + 0.09, rY, x, 0, z), [0.14, 0.05, 0.02], rY, '#22c55e', cam, W, H, { brilhoExtra: 0.28 });
+        break;
+      case 'frontend':
+        // Paleta / placa de cores UI na mão direita
+        adicionarCaixa(pols, rotLocal(0.44, yMao, zMao, rY, x, 0, z), [0.26, 0.22, 0.05], rY, '#f8fafc', cam, W, H, { brilhoExtra: 0.1 });
+        adicionarCaixa(pols, rotLocal(0.38, yMao + 0.04, zMao + 0.03, rY, x, 0, z), [0.07, 0.07, 0.02], rY, '#ec4899', cam, W, H, { brilhoExtra: 0.2 });
+        adicionarCaixa(pols, rotLocal(0.48, yMao + 0.04, zMao + 0.03, rY, x, 0, z), [0.07, 0.07, 0.02], rY, '#38bdf8', cam, W, H, { brilhoExtra: 0.2 });
+        adicionarCaixa(pols, rotLocal(0.43, yMao - 0.05, zMao + 0.03, rY, x, 0, z), [0.07, 0.07, 0.02], rY, '#facc15', cam, W, H, { brilhoExtra: 0.2 });
+        break;
+      case 'revisor':
+        // Prancheta de revisão com selo verde na mão
+        adicionarCaixa(pols, rotLocal(0.44, yMao, zMao, rY, x, 0, z), [0.24, 0.3, 0.04], rY, '#e2e8f0', cam, W, H, { brilhoExtra: 0.08 });
+        adicionarCaixa(pols, rotLocal(0.44, yMao + 0.14, zMao + 0.02, rY, x, 0, z), [0.12, 0.05, 0.04], rY, '#475569', cam, W, H);
+        adicionarCaixa(pols, rotLocal(0.44, yMao - 0.02, zMao + 0.03, rY, x, 0, z), [0.12, 0.08, 0.02], rY, '#10b981', cam, W, H, { brilhoExtra: 0.22 });
+        break;
+      case 'pesquisa':
+        // Tablet / radar ciano brilhante na mão
+        adicionarCaixa(pols, rotLocal(0.44, yMao, zMao, rY, x, 0, z), [0.24, 0.28, 0.05], rY, '#0f172a', cam, W, H);
+        adicionarCaixa(pols, rotLocal(0.44, yMao, zMao + 0.03, rY, x, 0, z), [0.18, 0.2, 0.02], rY, '#38bdf8', cam, W, H, { brilhoExtra: 0.26 });
+        break;
+      case 'suporte':
+        // Crachá de atendimento no peito
+        adicionarCaixa(pols, rotLocal(-0.12, yPeito + 0.08, 0.2, rY, x, 0, z), [0.2, 0.16, 0.04], rY, '#ffffff', cam, W, H, { brilhoExtra: 0.12 });
+        adicionarCaixa(pols, rotLocal(-0.12, yPeito + 0.08, 0.22, rY, x, 0, z), [0.12, 0.05, 0.02], rY, '#14b8a6', cam, W, H, { brilhoExtra: 0.18 });
+        break;
+      case 'midia':
+        // Megafone / placa de campanha coral + destaque dourado
+        adicionarCaixa(pols, rotLocal(0.44, yMao + 0.02, zMao, rY, x, 0, z), [0.16, 0.16, 0.26], rY, '#f8fafc', cam, W, H, { brilhoExtra: 0.1 });
+        adicionarCaixa(pols, rotLocal(0.44, yMao + 0.02, zMao + 0.14, rY, x, 0, z), [0.22, 0.22, 0.06], rY, '#facc15', cam, W, H, { brilhoExtra: 0.22 });
+        break;
+      case 'curador':
+        // Gravata borboleta esmeralda + caixa de catálogo na mão
+        adicionarCaixa(pols, rotLocal(0, yPeito + 0.18, 0.2, rY, x, 0, z), [0.22, 0.09, 0.04], rY, '#10b981', cam, W, H, { brilhoExtra: 0.15 });
+        adicionarCaixa(pols, rotLocal(0.44, yMao, zMao, rY, x, 0, z), [0.22, 0.22, 0.18], rY, '#f59e0b', cam, W, H, { brilhoExtra: 0.12 });
+        break;
+      case 'release':
+        // Maleta de deploy com faixa dourada
+        adicionarCaixa(pols, rotLocal(0.44, yMao - 0.06, zMao, rY, x, 0, z), [0.26, 0.2, 0.12], rY, '#1e293b', cam, W, H);
+        adicionarCaixa(pols, rotLocal(0.44, yMao - 0.06, zMao + 0.07, rY, x, 0, z), [0.22, 0.05, 0.02], rY, '#facc15', cam, W, H, { brilhoExtra: 0.24 });
+        break;
+      case 'dev':
+        // Notebook com tela verde terminal na mão
+        adicionarCaixa(pols, rotLocal(0.42, yMao - 0.04, zMao, rY, x, 0, z), [0.28, 0.05, 0.22], rY, '#334155', cam, W, H);
+        adicionarCaixa(pols, rotLocal(0.42, yMao + 0.08, zMao - 0.08, rY, x, 0, z), [0.26, 0.2, 0.04], rY, '#0f172a', cam, W, H);
+        adicionarCaixa(pols, rotLocal(0.42, yMao + 0.08, zMao - 0.05, rY, x, 0, z), [0.2, 0.14, 0.02], rY, '#34d399', cam, W, H, { brilhoExtra: 0.24 });
+        break;
+      case 'operador':
+        // Rádio comunicador na mão + faixa operacional no peito
+        adicionarCaixa(pols, rotLocal(0, yPeito + 0.04, 0.2, rY, x, 0, z), [0.58, 0.08, 0.04], rY, '#38bdf8', cam, W, H, { brilhoExtra: 0.18 });
+        adicionarCaixa(pols, rotLocal(0.42, yMao, zMao, rY, x, 0, z), [0.12, 0.24, 0.1], rY, '#1e293b', cam, W, H);
+        adicionarCaixa(pols, rotLocal(0.42, yMao + 0.18, zMao, rY, x, 0, z), [0.04, 0.14, 0.04], rY, '#64748b', cam, W, H);
+        break;
+      default:
+        break;
+    }
+  }
+
+  adicionarAcessorio3d(pols, tipo, x, cabY, z, rY, cam, W, H, falando = false) {
     switch (tipo) {
       case 'coroa':
         adicionarCaixa(pols, [x, cabY + 0.35, z], [0.5, 0.16, 0.5], rY, '#facc15', cam, W, H, { brilhoExtra: 0.16 });
@@ -918,29 +1017,60 @@ export class PalcoMesa3D {
         adicionarCaixa(pols, rotLocal(0.17, cabY + 0.47, 0.14, rY, x, 0, z), [0.11, 0.1, 0.11], rY, '#facc15', cam, W, H, { brilhoExtra: 0.18 });
         adicionarCaixa(pols, rotLocal(0, cabY + 0.36, 0.26, rY, x, 0, z), [0.09, 0.09, 0.04], rY, '#ef4444', cam, W, H, { brilhoExtra: 0.2 });
         break;
+      case 'viseira':
+        // Capacete técnico verde-esmeralda + viseira frontal acima dos olhos
+        adicionarCaixa(pols, [x, cabY + 0.33, z], [0.68, 0.16, 0.62], rY, '#059669', cam, W, H, { brilhoExtra: 0.12 });
+        adicionarCaixa(pols, rotLocal(0, cabY + 0.18, 0.33, rY, x, 0, z), [0.58, 0.08, 0.14], rY, '#10b981', cam, W, H, { brilhoExtra: 0.22 });
+        adicionarCaixa(pols, rotLocal(0, cabY + 0.24, 0.35, rY, x, 0, z), [0.62, 0.05, 0.16], rY, '#047857', cam, W, H);
+        break;
+      case 'oculos':
+        // Armação escura + lentes azuladas na frente do rosto
+        adicionarCaixa(pols, rotLocal(-0.14, cabY + 0.02, 0.33, rY, x, 0, z), [0.22, 0.16, 0.04], rY, '#1e293b', cam, W, H);
+        adicionarCaixa(pols, rotLocal(0.14, cabY + 0.02, 0.33, rY, x, 0, z), [0.22, 0.16, 0.04], rY, '#1e293b', cam, W, H);
+        adicionarCaixa(pols, rotLocal(-0.14, cabY + 0.02, 0.35, rY, x, 0, z), [0.16, 0.1, 0.02], rY, '#38bdf8', cam, W, H, { brilhoExtra: 0.24 });
+        adicionarCaixa(pols, rotLocal(0.14, cabY + 0.02, 0.35, rY, x, 0, z), [0.16, 0.1, 0.02], rY, '#38bdf8', cam, W, H, { brilhoExtra: 0.24 });
+        adicionarCaixa(pols, rotLocal(0, cabY + 0.04, 0.33, rY, x, 0, z), [0.08, 0.04, 0.04], rY, '#1e293b', cam, W, H);
+        break;
+      case 'aviador':
+        // Faixa roxa escura + lentes aviador ciano no topo da testa
+        adicionarCaixa(pols, [x, cabY + 0.28, z], [0.68, 0.12, 0.62], rY, '#4c1d95', cam, W, H);
+        adicionarCaixa(pols, rotLocal(-0.14, cabY + 0.28, 0.32, rY, x, 0, z), [0.2, 0.12, 0.06], rY, '#38bdf8', cam, W, H, { brilhoExtra: 0.24 });
+        adicionarCaixa(pols, rotLocal(0.14, cabY + 0.28, 0.32, rY, x, 0, z), [0.2, 0.12, 0.06], rY, '#38bdf8', cam, W, H, { brilhoExtra: 0.24 });
+        break;
       case 'cartola':
         adicionarCaixa(pols, [x, cabY + 0.32, z], [0.76, 0.08, 0.76], rY, '#1e293b', cam, W, H);
         adicionarCaixa(pols, [x, cabY + 0.54, z], [0.46, 0.38, 0.46], rY, '#0f172a', cam, W, H);
+        adicionarCaixa(pols, [x, cabY + 0.4, z], [0.48, 0.08, 0.48], rY, '#10b981', cam, W, H, { brilhoExtra: 0.18 });
         break;
       case 'bone':
         adicionarCaixa(pols, [x, cabY + 0.34, z], [0.64, 0.16, 0.6], rY, '#ea580c', cam, W, H);
         adicionarCaixa(pols, rotLocal(0, cabY + 0.28, 0.36, rY, x, 0, z), [0.5, 0.06, 0.28], rY, '#9a3412', cam, W, H);
         break;
       case 'boina':
-        adicionarCaixa(pols, [x, cabY + 0.34, z], [0.72, 0.14, 0.68], rY, '#db2777', cam, W, H);
+        adicionarCaixa(pols, [x, cabY + 0.34, z], [0.74, 0.14, 0.7], rY, '#db2777', cam, W, H, { brilhoExtra: 0.08 });
+        adicionarCaixa(pols, [x, cabY + 0.44, z], [0.12, 0.1, 0.12], rY, '#9d174d', cam, W, H);
         break;
-      case 'antena':
+      case 'antena': {
+        const corPonta = falando && Math.sin(this.tempo * 10) > 0 ? '#fde047' : '#38bdf8';
         adicionarCaixa(pols, [x, cabY + 0.44, z], [0.07, 0.32, 0.07], rY, '#475569', cam, W, H);
-        adicionarCaixa(pols, [x, cabY + 0.64, z], [0.16, 0.14, 0.16], rY, '#38bdf8', cam, W, H, { brilhoExtra: 0.25 });
+        adicionarCaixa(pols, [x, cabY + 0.64, z], [0.18, 0.16, 0.18], rY, corPonta, cam, W, H, { brilhoExtra: 0.28 });
         break;
+      }
       case 'headset':
         adicionarCaixa(pols, [x, cabY + 0.33, z], [0.72, 0.08, 0.14], rY, '#334155', cam, W, H);
         adicionarCaixa(pols, rotLocal(-0.36, cabY, 0, rY, x, 0, z), [0.1, 0.26, 0.22], rY, '#1e293b', cam, W, H);
         adicionarCaixa(pols, rotLocal(0.36, cabY, 0, rY, x, 0, z), [0.1, 0.26, 0.22], rY, '#1e293b', cam, W, H);
+        adicionarCaixa(pols, rotLocal(0.28, cabY - 0.14, 0.22, rY, x, 0, z), [0.22, 0.05, 0.06], rY, '#475569', cam, W, H);
+        adicionarCaixa(pols, rotLocal(0.16, cabY - 0.14, 0.28, rY, x, 0, z), [0.09, 0.09, 0.09], rY, '#a855f7', cam, W, H, { brilhoExtra: 0.22 });
         break;
       case 'estrela':
+        adicionarCaixa(pols, [x, cabY + 0.46, z], [0.14, 0.34, 0.12], rY, '#facc15', cam, W, H, { brilhoExtra: 0.24 });
+        adicionarCaixa(pols, [x, cabY + 0.46, z], [0.34, 0.14, 0.12], rY, '#fde047', cam, W, H, { brilhoExtra: 0.24 });
+        break;
       case 'raio':
-        adicionarCaixa(pols, [x, cabY + 0.42, z], [0.22, 0.26, 0.12], rY, '#facc15', cam, W, H, { brilhoExtra: 0.22 });
+        adicionarCaixa(pols, rotLocal(0.04, cabY + 0.56, 0, rY, x, 0, z), [0.16, 0.12, 0.1], rY, '#fef08a', cam, W, H, { brilhoExtra: 0.26 });
+        adicionarCaixa(pols, rotLocal(-0.04, cabY + 0.46, 0, rY, x, 0, z), [0.2, 0.1, 0.1], rY, '#facc15', cam, W, H, { brilhoExtra: 0.24 });
+        adicionarCaixa(pols, rotLocal(0.03, cabY + 0.36, 0, rY, x, 0, z), [0.14, 0.12, 0.1], rY, '#f59e0b', cam, W, H, { brilhoExtra: 0.22 });
         break;
       default:
         break;
@@ -963,22 +1093,51 @@ export class PalcoMesa3D {
       ctx.restore();
     }
 
-    // Olhos + boca animada na face projetada quando o agente olha para a câmera
+    // Olhos estilizados por perfil + bochechas + boca animada na face projetada
     if (rostoFrente && Math.cos(ator.rotY - this.camera.yaw) > -0.25) {
       const sc = rostoFrente.escala;
       const dxOlho = sc * 0.1;
       const rOlho = Math.max(1.8, sc * 0.032);
+      const yOlho = rostoFrente.sy - sc * 0.03;
       const piscando = ((this.tempo * 0.9 + (ator.ap.semente % 13)) % 4.1) > 3.92;
       ctx.save();
+      // Bochechas sutis combinando com a paleta do avatar 2D
+      ctx.fillStyle = pal.bochecha || '#fb7185';
+      ctx.fillRect(rostoFrente.sx - dxOlho * 1.65, rostoFrente.sy + sc * 0.03, Math.max(2, sc * 0.045), Math.max(1.5, sc * 0.025));
+      ctx.fillRect(rostoFrente.sx + dxOlho * 1.2, rostoFrente.sy + sc * 0.03, Math.max(2, sc * 0.045), Math.max(1.5, sc * 0.025));
+
       ctx.fillStyle = '#0f172a';
       if (piscando) {
-        ctx.fillRect(rostoFrente.sx - dxOlho - rOlho, rostoFrente.sy - sc * 0.03, rOlho * 2, 1.5);
-        ctx.fillRect(rostoFrente.sx + dxOlho - rOlho, rostoFrente.sy - sc * 0.03, rOlho * 2, 1.5);
+        ctx.fillRect(rostoFrente.sx - dxOlho - rOlho, yOlho, rOlho * 2, 1.5);
+        ctx.fillRect(rostoFrente.sx + dxOlho - rOlho, yOlho, rOlho * 2, 1.5);
+      } else if (ator.ap.olhos === 'feliz') {
+        ctx.strokeStyle = '#0f172a';
+        ctx.lineWidth = Math.max(1.5, rOlho * 0.6);
+        ctx.beginPath();
+        ctx.arc(rostoFrente.sx - dxOlho, yOlho + rOlho * 0.3, rOlho, Math.PI, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(rostoFrente.sx + dxOlho, yOlho + rOlho * 0.3, rOlho, Math.PI, Math.PI * 2);
+        ctx.stroke();
+      } else if (ator.ap.olhos === 'pixel') {
+        ctx.fillRect(rostoFrente.sx - dxOlho - rOlho, yOlho - rOlho, rOlho * 2, rOlho * 2);
+        ctx.fillRect(rostoFrente.sx + dxOlho - rOlho, yOlho - rOlho, rOlho * 2, rOlho * 2);
       } else {
         ctx.beginPath();
-        ctx.arc(rostoFrente.sx - dxOlho, rostoFrente.sy - sc * 0.03, rOlho, 0, Math.PI * 2);
-        ctx.arc(rostoFrente.sx + dxOlho, rostoFrente.sy - sc * 0.03, rOlho, 0, Math.PI * 2);
+        ctx.arc(rostoFrente.sx - dxOlho, yOlho, rOlho, 0, Math.PI * 2);
+        ctx.arc(rostoFrente.sx + dxOlho, yOlho, rOlho, 0, Math.PI * 2);
         ctx.fill();
+        if (ator.ap.olhos === 'brilho') {
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(rostoFrente.sx - dxOlho - rOlho * 0.4, yOlho - rOlho * 0.45, Math.max(1, rOlho * 0.55), Math.max(1, rOlho * 0.55));
+          ctx.fillRect(rostoFrente.sx + dxOlho - rOlho * 0.4, yOlho - rOlho * 0.45, Math.max(1, rOlho * 0.55), Math.max(1, rOlho * 0.55));
+          ctx.fillStyle = '#0f172a';
+        } else if (ator.ap.olhos === 'focado') {
+          ctx.fillStyle = pal.sombra;
+          ctx.fillRect(rostoFrente.sx - dxOlho - rOlho * 1.1, yOlho - rOlho * 1.3, rOlho * 2.2, Math.max(1.5, rOlho * 0.55));
+          ctx.fillRect(rostoFrente.sx + dxOlho - rOlho * 1.1, yOlho - rOlho * 1.3, rOlho * 2.2, Math.max(1.5, rOlho * 0.55));
+          ctx.fillStyle = '#0f172a';
+        }
       }
       // Boca abre e fecha ritmicamente enquanto fala
       const bocaY = rostoFrente.sy + sc * 0.07;

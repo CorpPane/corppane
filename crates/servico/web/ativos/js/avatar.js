@@ -47,10 +47,45 @@ const ALIASES_PRESET = {
   chefe: 'coordenador',
 };
 
-export function aparencia(id) {
+const REGRAS_PAPEL = [
+  ['coordenador', /^(?:chefe|coord(?:enador)?|ceo|diretor|gerente|lider|lead)$/],
+  ['infra', /^(?:infra|devops|sre|servidor(?:es)?|cloud|rede|redes|banco|db|sec|seguranca|latencia)$/],
+  ['frontend', /^(?:front(?:end)?|ui|ux|design(?:er)?|css|layout|visual)$/],
+  ['revisor', /^(?:rev(?:isor|isao)?|qa|audit(?:or)?|fiscal|vigia|test(?:e|es|er)?)$/],
+  ['suporte', /^(?:suporte|support|atend(?:imento|ente)?|ajuda|helpdesk|sac|cx)$/],
+  ['pesquisa', /^(?:pesquis(?:a|ador|adora)?|radar|seo|dados|analista|analytics|busca|intel)$/],
+  ['midia', /^(?:midia|media|ads|anuncio(?:s)?|marketing|mkt|growth|social|video|conteudo|copy|meme|reels)$/],
+  ['release', /^(?:release|deploy|subida(?:s)?|publica(?:cao|r)?|ci|cd)$/],
+  ['curador', /^(?:curador(?:ia)?|catalog(?:o)?|produto(?:s)?|cupom|cupons|oferta(?:s)?|preco(?:s)?)$/],
+  ['operador', /^(?:operador|operacao|ops|rotina(?:s)?|admin|automacao)$/],
+  ['dev', /^(?:dev|back(?:end)?|api|eng(?:enheiro)?|cod(?:igo|e)?|fullstack|mobile|bot|rust)$/],
+];
+
+/** Infere um dos 11 papéis genéricos a partir de tokens de slug/nome/cargo (sem termos internos). */
+export function inferirPapelAvatar(texto) {
+  const norm = String(texto || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase();
+  if (!norm) return '';
+  if (Object.prototype.hasOwnProperty.call(ALIASES_PRESET, norm)) return ALIASES_PRESET[norm];
+  if (Object.prototype.hasOwnProperty.call(PRESETS, norm)) return norm;
+  const tokens = norm.split(/[^a-z0-9]+/).filter(Boolean);
+  if (!tokens.length) return '';
+  for (const [papel, re] of REGRAS_PAPEL) {
+    if (tokens.some((t) => re.test(t))) return papel;
+  }
+  return '';
+}
+
+export function aparencia(id, contexto = '') {
   const chave = String(id || '').trim().replace(/^@+/, '').toLowerCase();
-  const alvo = Object.prototype.hasOwnProperty.call(ALIASES_PRESET, chave) ? ALIASES_PRESET[chave] : chave;
-  if (Object.prototype.hasOwnProperty.call(PRESETS, alvo)) return { ...PRESETS[alvo], semente: fnv1a32(chave) };
+  const alvo = inferirPapelAvatar(chave) || (contexto ? inferirPapelAvatar(contexto) : '');
+  if (alvo && Object.prototype.hasOwnProperty.call(PRESETS, alvo)) {
+    return { ...PRESETS[alvo], semente: fnv1a32(chave) };
+  }
   const h = fnv1a32(chave);
   return {
     paleta: CHAVES_PALETA[h % 12],

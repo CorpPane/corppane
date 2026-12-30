@@ -12,6 +12,9 @@ instalarDomFalso();
 const { projetarPonto, criarPalcoMesa3D, PRESETS_CAMERA } = await import(
   '../crates/servico/web/ativos/js/lazy/mesa-chefe-3d.js'
 );
+const { aparencia, inferirPapelAvatar } = await import(
+  '../crates/servico/web/ativos/js/avatar.js'
+);
 
 function criarCtxFalso() {
   const ops = [];
@@ -152,6 +155,57 @@ test('PalcoMesa3D posiciona até 8 agentes à frente da parede, exibe @slug do f
   assert.notEqual(palco.atores.get('duvida:2').ap.semente, apAntes);
   assert.equal(palco.atores.get('duvida:2').ap.acessorio, 'coroa');
 
+  palco.destruir();
+});
+
+test('aparencia e PalcoMesa3D mapeiam slugs compostos e cargos ao papel visual correspondente', () => {
+  const casos = [
+    ['dev-infra', 'infra', 'laranja', 'viseira'],
+    ['front-ui', 'frontend', 'magenta', 'boina'],
+    ['pesquisador', 'pesquisa', 'ciano', 'antena'],
+    ['rev-codigo', 'revisor', 'ardosia', 'oculos'],
+    ['fiscal-subidas', 'revisor', 'ardosia', 'oculos'],
+    ['ads-meta', 'midia', 'coral', 'estrela'],
+    ['suporte-cliente', 'suporte', 'menta', 'headset'],
+    ['catalogo-produtos', 'curador', 'lavanda', 'cartola'],
+    ['release', 'release', 'ouro', 'raio'],
+    ['dev-backend', 'dev', 'esmeralda', 'bone'],
+    ['chefe', 'coordenador', 'ouro', 'coroa'],
+  ];
+  for (const [slug, papelEsp, palEsp, acEsp] of casos) {
+    assert.equal(inferirPapelAvatar(slug), papelEsp, `${slug} -> papel ${papelEsp}`);
+    const ap = aparencia(slug);
+    assert.equal(ap.paleta, palEsp, `${slug} -> paleta ${palEsp}`);
+    assert.equal(ap.acessorio, acEsp, `${slug} -> acessório ${acEsp}`);
+  }
+  // Fallback por cargo quando o slug é neutro (ex.: nome próprio)
+  const apPorCargo = aparencia('joao', 'Especialista de Suporte e Atendimento');
+  assert.equal(apPorCargo.paleta, 'menta');
+  assert.equal(apPorCargo.acessorio, 'headset');
+
+  // Palco 3D renderiza todos os papéis com props e acessórios sem erro
+  const ctx = criarCtxFalso();
+  const palco = criarPalcoMesa3D({
+    doc: globalThis.document,
+    g: { matchMedia: () => ({ matches: false }) },
+    ctx,
+  });
+  const itens = casos.slice(0, 8).map(([slug], i) => ({
+    chave: `papel:${i}`,
+    slug,
+    etiqueta: `@${slug}`,
+    nome: slug,
+    cargo: '',
+    tipo: 'duvida',
+    titulo: `Teste ${slug}`,
+    corpo: `Teste ${slug}`,
+  }));
+  palco.atualizarEstado({ itens, chaveAtual: 'papel:0', fase: 'falando' });
+  palco.renderizarQuadro(0.05);
+  assert.equal(palco.atores.get('papel:0').papel, 'infra');
+  assert.equal(palco.atores.get('papel:1').papel, 'frontend');
+  assert.equal(palco.atores.get('papel:2').papel, 'pesquisa');
+  assert.equal(palco.atores.get('papel:3').papel, 'revisor');
   palco.destruir();
 });
 
