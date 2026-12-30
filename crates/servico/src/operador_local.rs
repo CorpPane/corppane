@@ -153,6 +153,8 @@ pub const USO_OPERAR: &str = "uso:
   servico operar no renomear --no <no_id> (--nome <nome> | --limpar)   (nome de exibição; --limpar volta ao hostname)
   servico operar rotina webhook --slug <slug>   (token só nesta saída; rodar de novo gira e invalida o anterior)
   servico operar conversa arquivar --conversa <id>   (só nascendo, sem sessão, itens em erro/cancelado)
+  servico operar fila soltar (--sessao <id> | --conversa <id>)   (solta a fila parada de uma sessão pelo mesmo miolo da tela)
+  servico operar duvida descartar --id <id>   (descarta dúvida aberta/obsoleta e marca o aviso duvida/fiscal-acao como lido)
   servico operar legado sincronizar --origem <snapshot .db> [--midia <pasta> [--dados-antigo <pasta>]] [--transcricoes <pasta>] [--incluir-vivos]
   servico operar consumo importar --de <consumo.db> [--ensaiar]
       (histórico do Orquestrador antigo: conversas, itens, entregas, trocas, dúvidas, agendados,
@@ -486,6 +488,8 @@ async fn tratar(srv: &Arc<Srv>, pedido: &Value) -> Result<Value, ErroApi> {
             | ("provedor", "provar")
             | ("perfil", "remover")
             | ("conversa", "arquivar")
+            | ("fila", "soltar")
+            | ("duvida", "descartar")
             | ("legado", "sincronizar")
             | ("consumo", "importar")
             | ("no", "renomear")
@@ -654,6 +658,8 @@ async fn tratar(srv: &Arc<Srv>, pedido: &Value) -> Result<Value, ErroApi> {
             crate::agentes_importar_cli::perfil_remover(srv, &p.pessoa, dados, ensaiar).await
         }
         ("conversa", _) => conversa_arquivar(srv, &p, dados, ensaiar).await,
+        ("fila", "soltar") => fila_soltar(srv, &p, dados, ensaiar).await,
+        ("duvida", "descartar") => duvida_descartar(srv, &p, dados, ensaiar).await,
         ("no", _) => no_renomear(srv, &p, dados, ensaiar),
         ("scripts", "chaves") => {
             crate::operador_agenda::scripts_chaves(srv, &p.pessoa, dados, ensaiar).await
@@ -870,6 +876,149 @@ async fn conversa_arquivar(
         v["ensaio"] = json!(true);
     }
     Ok(v)
+}
+
+/// `fila soltar (--sessao <id> | --conversa <id>)`: solta a fila parada de uma sessão pelo mesmo
+/// miolo da rota `POST /api/v1/sessoes/{id}/fila/soltar`, com auditoria `operador_local`.
+async fn fila_soltar(
+    srv: &Arc<Srv>,
+    p: &PessoaOperador,
+    dados: &Value,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let sess_arg = dados["sessao"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let conv_arg = dados["conversa"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let sessao_id = match (sess_arg, conv_arg) {
+        (Some(sid), None) => sid.to_owned(),
+        (None, Some(cid_str)) => {
+            let cid: i64 = cid_str
+                .parse()
+                .ok()
+                .filter(|n: &i64| *n > 0)
+                .ok_or_else(|| crate::agentes_contas::erro_campo_invalido("/conversa"))?;
+            let (_st, ch) = chamador_operador(srv, p)?;
+            let sid: Option<String> = sqlx::query_scalar(
+                "SELECT sessao FROM conversas WHERE id = ?1 AND lower(email) = lower(?2) LIMIT 1",
+            )
+            .bind(cid)
+            .bind(&ch.email)
+            .fetch_optional(srv.banco.pool_nucleo())
+            .await
+            .map_err(|e| ErroApi::interno(&format!("consultar conversa #{cid}: {e}")))?
+            .flatten();
+            sid.map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ErroApi::novo(
+                        404,
+                        "conversa.sem_sessao",
+                        "Conversa não encontrada ou sem sessão vinculada para esta pessoa.",
+                        false,
+                    )
+                })?
+        }
+        (Some(_), Some(_)) => {
+            return Err(invalido("fila soltar: informe --sessao OU --conversa, não ambos."));
+        }
+        (None, None) => {
+            return Err(invalido("fila soltar: informe --sessao <id> ou --conversa <id>."));
+        }
+    };
+    let ator = ator_operador(p);
+    crate::api::soltar_fila_pelo_operador(srv, &ator, &sessao_id, ensaiar).await
+}
+
+/// `duvida descartar --id <id>`: descarta uma dúvida aberta ou respondida antiga pelo mesmo miolo
+/// da tela (`regras.descartar_duvida`), marca `duvida-<id>` e `fiscal-acao-<id>` como lidos no sino
+/// e avisa os clientes conectados via SSE `por_ti.duvida`.
+async fn duvida_descartar(
+    srv: &Arc<Srv>,
+    p: &PessoaOperador,
+    dados: &Value,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let id: i64 = campo(dados, "id")?
+        .parse()
+        .ok()
+        .filter(|n: &i64| *n > 0)
+        .ok_or_else(|| crate::agentes_contas::erro_campo_invalido("/id"))?;
+    let (st, ch) = chamador_operador(srv, p)?;
+    crate::nucleo::rotas_api::autorizar_objeto(
+        &st,
+        &ch,
+        crate::nucleo::rotas_api::ObjetoOrq::Duvida,
+        id,
+        true,
+    )
+    .await?;
+    if ensaiar {
+        let row: Option<(String, i64, String, String)> = sqlx::query_as(
+            "SELECT estado, conversa_id, modo, origem FROM duvidas WHERE id = ?1 AND lower(email) = lower(?2) LIMIT 1",
+        )
+        .bind(id)
+        .bind(&ch.email)
+        .fetch_optional(srv.banco.pool_nucleo())
+        .await
+        .map_err(|e| ErroApi::interno(&format!("consultar dúvida #{id}: {e}")))?;
+        let Some((estado, conversa_id, modo, origem)) = row else {
+            return Err(ErroApi::nao_encontrado("Dúvida não encontrada."));
+        };
+        return Ok(json!({
+            "ok": true,
+            "ensaio": true,
+            "duvida": {
+                "id": id,
+                "estado": estado,
+                "conversa_id": conversa_id,
+                "modo": modo,
+                "origem": origem,
+            },
+        }));
+    }
+    st.nucleo
+        .regras_vivas()
+        .await
+        .map_err(recusa_para_erro)?
+        .descartar_duvida(&ch.como_pessoa_agenda(), id, crate::nucleo::agora_ms())
+        .await
+        .map_err(recusa_para_erro)?;
+    let orig = vec![format!("duvida-{id}"), format!("fiscal-acao-{id}")];
+    if let Ok(r) = st
+        .nucleo
+        .c6
+        .marcar_avisos_lidos_por_origem(&ch.pessoa_casca, &orig, &[], crate::util::agora_unix())
+        .await
+        && r.marcados_qtd > 0
+    {
+        crate::i2_manutencao::cutucar_dreno(srv);
+        srv.avisar(
+            "por_ti.aviso",
+            json!({
+                "tipo": "lidos",
+                "marcados": r.marcados_qtd,
+                "nao_lidos_total": r.contadores.nao_lidos_total,
+            }),
+            crate::Publico::Pessoa(ch.pessoa_casca.clone()),
+        );
+    }
+    srv.avisar(
+        "por_ti.duvida",
+        json!({ "tipo": "descartada", "id": id.to_string() }),
+        crate::Publico::Pessoa(ch.pessoa_casca.clone()),
+    );
+    Ok(json!({
+        "ok": true,
+        "duvida": {
+            "id": id,
+            "descartada": true,
+        },
+    }))
 }
 
 /// `rotina rodar (--slug | --item)` e `scripts rodar --item`: o disparo manual de

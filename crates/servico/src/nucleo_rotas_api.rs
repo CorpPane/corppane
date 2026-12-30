@@ -2034,7 +2034,13 @@ async fn post_responder_duvida(
         .responder_duvida(&ch.como_pessoa_agenda(), id, &ent, agora_ms())
         .await
         .map_err(recusa_para_erro)?;
-    marcar_avisos_lidos_e_notificar(&st, &ch.pessoa_casca, &[format!("duvida-{id}")], &[]).await;
+    marcar_avisos_lidos_e_notificar(
+        &st,
+        &ch.pessoa_casca,
+        &[format!("duvida-{id}"), format!("fiscal-acao-{id}")],
+        &[],
+    )
+    .await;
     if res.executor {
         // C6-26.1: a resposta é para o executor da rotina; o despacho acorda na hora.
         crate::c6_despacho_duvidas::acordar(&st.srv);
@@ -2087,7 +2093,13 @@ async fn post_descartar_duvida(
         .descartar_duvida(&ch.como_pessoa_agenda(), id, agora_ms())
         .await
         .map_err(recusa_para_erro)?;
-    marcar_avisos_lidos_e_notificar(&st, &ch.pessoa_casca, &[format!("duvida-{id}")], &[]).await;
+    marcar_avisos_lidos_e_notificar(
+        &st,
+        &ch.pessoa_casca,
+        &[format!("duvida-{id}"), format!("fiscal-acao-{id}")],
+        &[],
+    )
+    .await;
     ok_json(json!({ "ok": true }))
 }
 

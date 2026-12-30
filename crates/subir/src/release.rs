@@ -1641,6 +1641,25 @@ impl ServicoSubida {
         )
         .await?;
 
+        if matches!(situacao, "no_ar" | "retirada") {
+            let resp_txt = format!("Entrega #{} encerrada ({situacao}).", e.id);
+            let res_txt = if resultado.is_empty() {
+                resp_txt.clone()
+            } else {
+                resultado.to_owned()
+            };
+            let _ = crate::fiscal_subidas::fechar_duvidas_fiscais_obsoletas(
+                &self.db,
+                &p.email,
+                &[e.id],
+                &resp_txt,
+                "chat",
+                &res_txt,
+                agora_ms,
+            )
+            .await;
+        }
+
         if situacao == "no_ar" {
             self.host.avisar_sino(AvisoSinoAgenda {
                 email: p.email.clone(),
@@ -2673,7 +2692,27 @@ impl ServicoSubida {
                 "Alteração manual de entrega só é permitida pela tela autenticada da pessoa.",
             ));
         }
-        self.mudar_entrega_validado(p, id, acao, agora_ms).await
+        self.mudar_entrega_validado(p, id, acao, agora_ms, true)
+            .await
+    }
+
+    /// Igual a [`Self::mudar_entrega`], mas sem fechar dúvidas `fiscal-acao` obsoletas no meio
+    /// da transição — usado por [`crate::fiscal_subidas::ServicoFiscalSubidas::executar_acao_fiscal`],
+    /// que fecha explicitamente a própria `duvida_id` com CAS e só depois limpa as demais.
+    pub(crate) async fn mudar_entrega_acao_fiscal(
+        &self,
+        p: &PessoaAgenda,
+        id: i64,
+        acao: AcaoMudarEntrega,
+        agora_ms: i64,
+    ) -> Result<(), Recusa> {
+        if !p.tela_com_login() {
+            return Err(Recusa::proibido(
+                "Alteração manual de entrega só é permitida pela tela autenticada da pessoa.",
+            ));
+        }
+        self.mudar_entrega_validado(p, id, acao, agora_ms, false)
+            .await
     }
 
     /// Transições de higiene de fila (sem deploy) chamadas exclusivamente por
@@ -2697,7 +2736,8 @@ impl ServicoSubida {
                 "Transição fora do escopo de higiene do @fiscal-subidas.",
             ));
         }
-        self.mudar_entrega_validado(p, id, acao, agora_ms).await
+        self.mudar_entrega_validado(p, id, acao, agora_ms, false)
+            .await
     }
 
     async fn mudar_entrega_validado(
@@ -2706,6 +2746,7 @@ impl ServicoSubida {
         id: i64,
         acao: AcaoMudarEntrega,
         agora_ms: i64,
+        fechar_fiscais: bool,
     ) -> Result<(), Recusa> {
         let _guarda = GuardaEntrega::adquirir(&self.em_operacao_entrega, id)?;
         let e = self.uma_entrega(&p.email, id).await?;
@@ -2806,6 +2847,24 @@ impl ServicoSubida {
             agora_ms,
         )
         .await?;
+        if fechar_fiscais && matches!(acao, AcaoMudarEntrega::NoAr | AcaoMudarEntrega::Dispensar) {
+            let novo_est = if acao == AcaoMudarEntrega::NoAr {
+                "no_ar"
+            } else {
+                "retirada"
+            };
+            let resp_txt = format!("Entrega #{id} encerrada ({novo_est}).");
+            let _ = crate::fiscal_subidas::fechar_duvidas_fiscais_obsoletas(
+                &self.db,
+                &p.email,
+                &[id],
+                &resp_txt,
+                p.via_efetiva(),
+                &resp_txt,
+                agora_ms,
+            )
+            .await;
+        }
         Ok(())
     }
 

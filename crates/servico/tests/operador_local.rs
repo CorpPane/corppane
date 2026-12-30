@@ -228,6 +228,7 @@ async fn ambiente_montar(
             let resultado = match v["nome"].as_str().unwrap_or_default() {
                 "perfil.importar" => json!({ "arquivos": 4, "bytes": 2048 }),
                 "perfil.remover" | "perfil.gerir" => json!({}),
+                "fila.soltar" => json!({ "retomou": true, "itens": 1 }),
                 "perfil.conferir" if v["dados"]["perfil"].is_null() => json!({
                     "isolamento": if reprovar_c.load(Ordering::SeqCst) { "reprovado" } else { "ok" },
                 }),
@@ -5980,4 +5981,175 @@ async fn rotina_editar_modelo_e_prompt_com_ensaiar_stdin_e_travas() {
     .await
     .unwrap();
     assert_eq!(mod_ana, "sonnet");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operador_fila_soltar_e_duvida_descartar() {
+    let amb = ambiente().await;
+    let pool = amb.srv.banco.pool_nucleo();
+    let agora_s = util::agora_unix();
+    let agora_ms = agora_s * 1000;
+
+    // 1. Semeia conversa ativa ligada a uma sessão com fila parada (`parada_por = "pessoa"`).
+    let sess_id = "ses-op-fila-1";
+    let conv_id = semear_conversa(&amb, "ativa", Some(sess_id)).await;
+    amb.srv
+        .banco
+        .gravar(
+            servico::banco::SESSOES,
+            sess_id,
+            &json!({
+                "sessao": sess_id,
+                "no": "no-adm",
+                "dono_sessao": "adm@exemplo.com",
+                "area": "trabalho",
+                "estado": "dormindo",
+                "agente": "claude",
+                "perfil": "local-a",
+                "fila": {
+                    "parada": true,
+                    "parada_por": "pessoa",
+                    "itens": [{ "origem": "pessoa", "texto": "pergunta presa" }]
+                }
+            }),
+        )
+        .unwrap();
+
+    // Ensaio de `fila soltar --conversa`: lê estado sem mandar comando ao nó.
+    let cid_txt = conv_id.to_string();
+    let r_ens = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["fila", "soltar"],
+            "adm@exemplo.com",
+            &["--conversa", &cid_txt, "--ensaiar"],
+        ),
+    )
+    .await;
+    assert_eq!(r_ens["ok"], true, "{r_ens}");
+    assert_eq!(r_ens["resultado"]["ensaio"], true);
+    assert_eq!(r_ens["resultado"]["sessao"], sess_id);
+    assert_eq!(r_ens["resultado"]["parada"], true);
+    assert_eq!(r_ens["resultado"]["parada_por"], "pessoa");
+    assert_eq!(r_ens["resultado"]["itens_qtd"], 1);
+    assert!(
+        !amb.log.lock().unwrap().iter().any(|v| v["nome"] == "fila.soltar"),
+        "ensaio não pode enviar fila.soltar ao nó"
+    );
+
+    // Execução real de `fila soltar --conversa`: encaminha `fila.soltar` ao nó.
+    let r_sol = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["fila", "soltar"],
+            "adm@exemplo.com",
+            &["--conversa", &cid_txt],
+        ),
+    )
+    .await;
+    assert_eq!(r_sol["ok"], true, "{r_sol}");
+    assert_eq!(r_sol["resultado"]["sessao"], sess_id);
+    assert!(
+        amb.log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|v| v["nome"] == "fila.soltar" && v["dados"]["sessao"] == sess_id),
+        "esperava fila.soltar no nó: {:?}",
+        amb.log.lock().unwrap()
+    );
+
+    // Erro de uso: ambos --sessao e --conversa.
+    let r_ambos = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["fila", "soltar"],
+            "adm@exemplo.com",
+            &["--sessao", sess_id, "--conversa", &cid_txt],
+        ),
+    )
+    .await;
+    assert_eq!(r_ambos["ok"], false, "{r_ambos}");
+    assert_eq!(r_ambos["status"], 400, "{r_ambos}");
+
+    // 2. Semeia dúvida `fiscal-acao` aberta + aviso `fiscal-acao-<id>` não lido no sino.
+    let duv_id: i64 = sqlx::query_scalar(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, estado, origem, modo, area_trabalho, criado_em) \
+         VALUES ('adm@exemplo.com', ?1, 'Obsoleta?', 'aberta', 'so-fiscal-subidas', 'fiscal-acao', 'trabalho', ?2) \
+         RETURNING id",
+    )
+    .bind(conv_id)
+    .bind(agora_ms)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let aviso_id = format!("aviso_op_{duv_id}");
+    let ref_push = format!("ref_push_operador_fiscal_duvida_{duv_id:08}");
+    let orig_fiscal = format!("fiscal-acao-{duv_id}");
+    sqlx::query(
+        "INSERT INTO avisos_central \
+         (id, ref_push, destinatario, area_id, origem_tipo, origem_id, categoria_push, gravidade, \
+          chave_dedupe, titulo, detalhe, rota_destino, sinais_texto_json, ocorrencias, lido_em, \
+          ultimo_push_em, criado_em, atualizado_em) \
+         VALUES (?1, ?2, 'adm@exemplo.com', 'trabalho', 'sistema', ?3, 'duvida', 'atencao', \
+                 ?3, 'Fiscal obsoleto', 'detalhe', '/por-ti', '[]', 1, NULL, NULL, ?4, ?4)",
+    )
+    .bind(&aviso_id)
+    .bind(&ref_push)
+    .bind(&orig_fiscal)
+    .bind(agora_s)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Ensaio de `duvida descartar --id`: não muda estado nem marca aviso como lido.
+    let did_txt = duv_id.to_string();
+    let r_dens = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["duvida", "descartar"],
+            "adm@exemplo.com",
+            &["--id", &did_txt, "--ensaiar"],
+        ),
+    )
+    .await;
+    assert_eq!(r_dens["ok"], true, "{r_dens}");
+    assert_eq!(r_dens["resultado"]["ensaio"], true);
+    assert_eq!(r_dens["resultado"]["duvida"]["estado"], "aberta");
+
+    // Execução real de `duvida descartar --id`: muda para `descartada` e limpa `fiscal-acao-<id>`.
+    let r_desc = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["duvida", "descartar"],
+            "adm@exemplo.com",
+            &["--id", &did_txt],
+        ),
+    )
+    .await;
+    assert_eq!(r_desc["ok"], true, "{r_desc}");
+    assert_eq!(r_desc["resultado"]["duvida"]["descartada"], true);
+
+    let est_duv: String = sqlx::query_scalar("SELECT estado FROM duvidas WHERE id = ?1")
+        .bind(duv_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(est_duv, "descartada");
+
+    let lido_em: Option<i64> =
+        sqlx::query_scalar("SELECT lido_em FROM avisos_central WHERE id = ?1")
+            .bind(&aviso_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(
+        lido_em.is_some(),
+        "aviso fiscal-acao-{duv_id} deve ser marcado como lido ao descartar"
+    );
 }

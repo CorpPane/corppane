@@ -3636,6 +3636,139 @@ pub(crate) async fn comando_fila(
     }
 }
 
+/// Solta a fila de uma sessão pelo operador local (`servico operar fila soltar`), usando o mesmo
+/// miolo e validações de `POST /api/v1/sessoes/{id}/fila/soltar` (trava da sessão, failover,
+/// `preparar_retomada_erro`, encaminhamento `fila.soltar` ao nó e `duvidas_guardadas_seguem`).
+pub(crate) async fn soltar_fila_pelo_operador(
+    srv: &Arc<Srv>,
+    a: &Ator,
+    s: &str,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    if !util::id_valido(s) {
+        return Err(ErroApi::invalido("sessao inválida."));
+    }
+    let _trava_sessao = srv.agentes.trava_sessao(s).lock_owned().await;
+    let sess = sessao_autorizada(srv, a, s, true).await?;
+    let no = sess["no"].as_str().unwrap_or_default().to_owned();
+    let fila = &sess["fila"];
+    let parada = fila["parada"].as_bool().unwrap_or(false);
+    let parada_por = fila["parada_por"].as_str().unwrap_or("");
+    let itens_qtd = fila["itens"].as_array().map_or(0, Vec::len);
+    if ensaiar {
+        return Ok(json!({
+            "ok": true,
+            "ensaio": true,
+            "sessao": s,
+            "no": no,
+            "estado": sess["estado"],
+            "parada": parada,
+            "parada_por": if parada_por.is_empty() { Value::Null } else { json!(parada_por) },
+            "itens_qtd": itens_qtd,
+        }));
+    }
+    crate::agentes_contas::verificar_sessao_bloqueada_por_conta(
+        srv,
+        s,
+        &no,
+        sess["agente"].as_str(),
+    )
+    .await?;
+    let mut fez_failover = false;
+    if crate::agentes_limites::tentar_failover_antes_de_soltar_fila(srv, s, &a.pessoa).await {
+        fez_failover = true;
+        if a.humano() {
+            let _ = crate::agentes_limites::cancelar_esperas_da_sessao(srv, s).await;
+        }
+        if let Some(nova) = sessao_substituida_por(srv, s) {
+            return Ok(json!({
+                "ok": true,
+                "sessao": s,
+                "retomou": true,
+                "failover": true,
+                "substituida_por": nova,
+            }));
+        }
+    } else {
+        let _ = crate::agentes_limites::assegurar_conta_saudavel_antes_de_enviar(srv, s, &a.pessoa)
+            .await;
+    }
+    let dados = json!({ "sessao": s });
+    let cab = HeaderMap::new();
+    let retomada_de_erro =
+        preparar_retomada_erro(srv, &a.pessoa, &cab, "fila.soltar", &sess, &dados)?;
+    let chave = comandos::chave(srv, &a.pessoa, "fila.soltar", None, &no, "fila.soltar")?;
+    let res = comandos::encaminhar(
+        srv,
+        &no,
+        "fila.soltar",
+        dados,
+        Some(chave),
+        prazo(srv, "fila.soltar"),
+    )
+    .await;
+    match res {
+        Ok(Resultado::Resposta(mut v)) if v["ok"] == true => {
+            if let Some(ultimo_evento_antes) = retomada_de_erro
+                && guardado_em_fila_parada(&v)
+            {
+                reverter_guardado_no_banco(&srv.banco, s, &no, ultimo_evento_antes);
+            }
+            duvidas_guardadas_seguem(srv, s, "soltar", &v).await;
+            if fez_failover {
+                v["resultado"]["retomou"] = json!(true);
+                v["resultado"]["failover"] = json!(true);
+            }
+            Ok(json!({
+                "ok": true,
+                "sessao": s,
+                "no": no,
+                "resultado": v["resultado"],
+            }))
+        }
+        Ok(Resultado::Resposta(v)) => {
+            if let Some(ultimo_evento_antes) = retomada_de_erro {
+                reverter_retomada_erro(srv, s, &no, ultimo_evento_antes);
+            }
+            if fez_failover
+                && let Some(nova) = sessao_substituida_por(srv, s)
+            {
+                return Ok(json!({
+                    "ok": true,
+                    "sessao": s,
+                    "retomou": true,
+                    "failover": true,
+                    "substituida_por": nova,
+                }));
+            }
+            Err(ErroApi::do_no(&v["erro"]))
+        }
+        Ok(Resultado::EmAndamento { chave }) => Ok(json!({
+            "ok": true,
+            "sessao": s,
+            "situacao": "em_andamento",
+            "chave": chave,
+        })),
+        Err(e) => {
+            if let Some(ultimo_evento_antes) = retomada_de_erro {
+                reverter_retomada_erro(srv, s, &no, ultimo_evento_antes);
+            }
+            if fez_failover
+                && let Some(nova) = sessao_substituida_por(srv, s)
+            {
+                return Ok(json!({
+                    "ok": true,
+                    "sessao": s,
+                    "retomou": true,
+                    "failover": true,
+                    "substituida_por": nova,
+                }));
+            }
+            Err(e)
+        }
+    }
+}
+
 /// Sessão substituta gravada na cópia local quando a troca para outro agente fechou `sessao`.
 fn sessao_substituida_por(srv: &Srv, sessao: &str) -> Option<String> {
     let s = srv.banco.ler::<Value>(SESSOES, sessao).ok().flatten()?;
@@ -5224,7 +5357,7 @@ fn reverter_guardado_no_banco(
 /// vale só para a dúvida daquele item, e o que só leva o item à frente de uma fila que segue
 /// parada (`na_fila` com `motivo_espera: parada`) não muda dúvida nenhuma. Falha aqui não
 /// desfaz o comando: fica no registro.
-async fn duvidas_guardadas_seguem(srv: &Arc<Srv>, sessao: &str, acao: &str, v: &Value) {
+pub(crate) async fn duvidas_guardadas_seguem(srv: &Arc<Srv>, sessao: &str, acao: &str, v: &Value) {
     let Some(n) = srv.nucleo() else {
         return;
     };

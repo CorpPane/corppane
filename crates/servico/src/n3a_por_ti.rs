@@ -2326,9 +2326,12 @@ async fn responder_duvida(
     .await
 }
 
-/// Marca como lido o aviso `duvida-<id>` no sino central ao responder ou descartar a dúvida.
+/// Marca como lido o aviso `duvida-<id>` (e `fiscal-acao-<id>`) no sino central ao responder ou descartar a dúvida.
 async fn marcar_aviso_duvida_lido(srv: &Srv, nucleo: &NucleoDominio, pessoa: &str, duvida_id: i64) {
-    let orig = vec![format!("duvida-{duvida_id}")];
+    let orig = vec![
+        format!("duvida-{duvida_id}"),
+        format!("fiscal-acao-{duvida_id}"),
+    ];
     match nucleo
         .c6
         .marcar_avisos_lidos_por_origem(pessoa, &orig, &[], util::agora_unix())

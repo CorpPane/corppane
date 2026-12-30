@@ -3558,6 +3558,43 @@ async fn retomar_turno_pos_failover_com_chave(
     aceito
 }
 
+/// Solta a fila de uma sessão parada por queda (`parada_por = "queda"`) que já tem itens
+/// aguardando, sem injetar texto sintético quando a fila estiver vazia. O motor só acata
+/// `automatico: true` para paradas de queda, preservando `parada_por = "pessoa"`.
+async fn soltar_fila_parada_por_queda(srv: &Arc<Srv>, no_id: &str, sessao_id: &str) -> bool {
+    let retomada_erro = preparar_retomada_erro_failover(srv, no_id, sessao_id);
+    let r_soltar = encaminhar_no(
+        srv,
+        no_id,
+        "fila.soltar",
+        json!({ "sessao": sessao_id, "automatico": true }),
+        Duration::from_secs(srv.cfg.prazo_comando_s.min(10)),
+    )
+    .await;
+    let Ok(crate::comandos::Resultado::Resposta(ref v)) = r_soltar else {
+        restaurar_erro_failover_se_nao_avancou(srv, no_id, sessao_id, retomada_erro);
+        return false;
+    };
+    if v["ok"] != true {
+        restaurar_erro_failover_se_nao_avancou(srv, no_id, sessao_id, retomada_erro);
+        return false;
+    }
+    let res = &v["resultado"];
+    if fila_seguiu_parada(res) {
+        restaurar_erro_failover_se_nao_avancou(srv, no_id, sessao_id, retomada_erro);
+        return false;
+    }
+    let drenou_fila = res["retomou"].as_bool() == Some(true)
+        || res["liberados"].as_u64().unwrap_or(0) > 0
+        || res["soltos"].as_u64().unwrap_or(0) > 0
+        || res["itens"].as_u64().unwrap_or(0) > 0
+        || res["quantidade"].as_u64().unwrap_or(0) > 0;
+    if drenou_fila {
+        crate::api::duvidas_guardadas_seguem(srv, sessao_id, "soltar", v).await;
+    }
+    drenou_fila
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn executar_troca_modelo_mesma_conta(
     srv: &Arc<Srv>,
@@ -5911,6 +5948,28 @@ fn chave_retomada_reinicio(sessao_id: &str, sess: &Value) -> String {
     format!("reinicio-{}", &hash[..24])
 }
 
+/// Erros transitórios de turno cuja fila parada por queda (`parada_por = "queda"`) com itens
+/// aguardando deve ser solta automaticamente (com backoff anti-laço), sem exigir clique manual.
+const ERROS_QUEDA_FILA_SOLTAR: &[&str] = &[
+    "agente.falhou_ao_iniciar",
+    "agente.morreu",
+    "perfil.partida_ocupada",
+];
+
+/// Confere se a conversa ligada à sessão está encerrada ou parada manualmente (`situacao = 'parou'`),
+/// caso em que não devemos soltar a fila automaticamente após queda.
+async fn conversa_bloqueia_soltar_queda(pool: &SqlitePool, sessao_id: &str) -> bool {
+    let conv: Option<(String, String)> = sqlx::query_as(
+        "SELECT estado, situacao FROM conversas WHERE sessao = ?1 LIMIT 1",
+    )
+    .bind(sessao_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    matches!(conv, Some((estado, situacao)) if estado != "ativa" || situacao == "parou")
+}
+
 /// Confere se a conversa ligada à sessão bloqueia retomada automática após reinício do motor
 /// (conversa encerrada/parada manualmente ou já esperando aprovação humana em dúvida/entrega).
 async fn conversa_bloqueia_retomada_reinicio(pool: &SqlitePool, sessao_id: &str) -> bool {
@@ -6006,6 +6065,13 @@ pub async fn recuperar_sessoes_paradas_no_limite(srv: &Arc<Srv>) -> (usize, bool
         let erro_opcao_modelo = erro_codigo == "agente.opcao_indisponivel"
             && sess["ultimo_erro"]["detalhes"]["recurso"].as_str() == Some("modelo");
         let erro_credencial_ferr = erro_codigo == "ferramentas.credencial_indisponivel";
+        let tem_itens_na_fila = sess["fila"]["itens"]
+            .as_array()
+            .is_some_and(|itens| !itens.is_empty());
+        let erro_queda_com_itens = !eh_parada_limite
+            && eh_queda_recuperavel
+            && tem_itens_na_fila
+            && ERROS_QUEDA_FILA_SOLTAR.contains(&erro_codigo);
 
         // Continuação automática de chats interrompidos por reinício do motor (`M-58` / `P-2`):
         // vale para qualquer sessão (direta, avulsa, item da Caixa ou delegada), com guarda de
@@ -6123,6 +6189,109 @@ pub async fn recuperar_sessoes_paradas_no_limite(srv: &Arc<Srv>) -> (usize, bool
             }));
             if ok {
                 recuperadas += 1;
+            }
+            continue;
+        }
+
+        // Solta automática de fila parada por queda (`parada_por = "queda"`) em erro transitório
+        // de turno (`agente.falhou_ao_iniciar`, `agente.morreu`, `perfil.partida_ocupada`) quando
+        // há itens aguardando na fila (`#103378` / `#105729`). Funciona tanto com conta gerida
+        // quanto com perfil local, sempre com backoff anti-laço (`pode_tentar_recuperacao_parada`),
+        // sem injetar texto sintético e respeitando `parada_por = "pessoa"` e `situacao = 'parou'`.
+        if erro_queda_com_itens {
+            if !srv.agentes.pode_tentar_recuperacao_parada(&sid) {
+                tem_em_cooldown = true;
+                continue;
+            }
+            if conversa_bloqueia_soltar_queda(pool, &sid).await {
+                continue;
+            }
+            if recuperadas >= MAX_RECUPERAR_PARADA_POR_CICLO {
+                tem_mais_prontas = true;
+                break;
+            }
+
+            let pessoa = if !dono_sessao.trim().is_empty() {
+                dono_sessao.clone()
+            } else {
+                sess["dono_sessao"].as_str().unwrap_or_default().to_owned()
+            };
+            let modelo_opt = sess["modelo"].as_str().filter(|s| !s.is_empty());
+
+            if let Some(conta) =
+                resolver_conta_do_evento_limite(pool, &no_id, None, Some(&sid)).await
+            {
+                if conta.ciclo == "removendo" {
+                    continue;
+                }
+                if !pessoa.is_empty() {
+                    let grupo = normalizar_grupo_cota(&conta.provedor, None, modelo_opt);
+                    let conta_ok = conta_elegivel_e_livre_para_modelo(
+                        pool,
+                        &pessoa,
+                        &no_id,
+                        &conta.provedor,
+                        &conta.conta_id,
+                        &grupo,
+                        modelo_opt,
+                        agora,
+                    )
+                    .await;
+                    if !conta_ok {
+                        let (troca_auto, esperar_lim, _) =
+                            ler_politica_fila_pessoa(pool, &pessoa).await;
+                        let serve_rotina =
+                            crate::agentes_contas::sessao_serve_rotina(pool, &sid, &sess).await;
+                        if troca_auto || esperar_lim || serve_rotina {
+                            srv.agentes.registrar_tentativa_recuperacao_parada(&sid);
+                            if aplicar_failover_ou_espera(
+                                srv,
+                                &no_id,
+                                &sid,
+                                &conta,
+                                &grupo,
+                                "limitado_5h",
+                                modelo_opt,
+                                None,
+                            )
+                            .await
+                            {
+                                recuperadas += 1;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            srv.agentes.registrar_tentativa_recuperacao_parada(&sid);
+            let trava = srv.agentes.trava_sessao(&sid);
+            let _g = trava.lock().await;
+            let ainda_com_itens = srv
+                .banco
+                .ler::<Value>(SESSOES, &sid)
+                .ok()
+                .flatten()
+                .is_some_and(|s| {
+                    s["no"] == no_id.as_str()
+                        && matches!(s["estado"].as_str(), Some("erro" | "livre"))
+                        && crate::api::fila_parada_por_queda(&s)
+                        && s["fila"]["itens"]
+                            .as_array()
+                            .is_some_and(|itens| !itens.is_empty())
+                });
+            if ainda_com_itens {
+                let ok = soltar_fila_parada_por_queda(srv, &no_id, &sid).await;
+                srv.banco.auditar(json!({
+                    "tipo": "sessao.fila_solta_queda",
+                    "sessao": sid,
+                    "no": no_id,
+                    "erro_codigo": erro_codigo,
+                    "ok": ok,
+                }));
+                if ok {
+                    recuperadas += 1;
+                }
             }
             continue;
         }

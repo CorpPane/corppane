@@ -4525,7 +4525,7 @@ async fn destino_uds(
         return Err(erro_codigo(
             501,
             "servidor.tunel_uds_indisponivel",
-            "Sem usuário do sistema associado a esta pessoa para o túnel local.",
+            "Sem usuário do sistema associado a esta pessoa para o túnel local. Use orq_servidor_executar (comando direto no servidor, com aprovação) em vez de abrir túnel.",
         ));
     };
     Ok((PathBuf::from(format!("/run/user/{uid}/orq-tuneis")), uid))
@@ -6301,6 +6301,12 @@ async fn ferramenta_tunel(
             };
             let ttl = args["ttl_s"].as_i64().unwrap_or(900);
             let descricao = args["descricao"].as_str().unwrap_or("").to_owned();
+            // `corppane-tunel-sem-uid-so-20261225`: em `modo = base`, o túnel de agente usa UDS
+            // vinculado a `auth_contas.uid_so`. Conferir ANTES de reter pedido S-24 evita pedir
+            // aprovação humana para um túnel fadado a falhar com `servidor.tunel_uds_indisponivel`.
+            if est.cfg.modo_instalacao != ModoInstalacao::Sozinho {
+                let _ = destino_uds(srv, est, &a.conta.pessoa).await?;
+            }
             let mut detalhe_dispensa: Option<String> = None;
             if let Some((nivel, motivos)) = portoes(&a, ctx, false)? {
                 let alvo_tunel = format!("{host}:{porta}");
