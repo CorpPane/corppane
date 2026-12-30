@@ -4584,8 +4584,10 @@ describe('Onda 1 · correções do frontend (C-F1..C-F6, auditorias G e R do 05d
     assert.equal(E.contarSubirEsperando(), 3, 'selo lê contagens.subir_pedem');
     E.estado.orqEstado = { entregas: ents };
     assert.equal(E.contarSubirEsperando(), 2, 'sem contagens conta pronta+falhou');
-    const ar = E.normalizarAreas([{ id: 't', nome: 'T', caminho: '/srv/t' }, { id: 'u', nome: 'U', pendencias: 1 }], 't', [{ id: 't', pendencias: 4 }, { id: 'u', pendencias: 9 }]);
+    const ar = E.normalizarAreas([{ id: 't', nome: 'T', caminho: '/srv/t', raizes_nos: ['/workspaces/T/', '/workspaces/T', ''] }, { id: 'u', nome: 'U', pendencias: 1 }], 't', [{ id: 't', pendencias: 4 }, { id: 'u', pendencias: 9 }]);
     assert.equal(ar[0].caminho, '/srv/t', 'caminho (resposta de admin) mantido');
+    assert.deepEqual(ar[0].raizes_nos, ['/workspaces/T'], 'raizes_nos normalizadas e deduplicadas');
+    assert.deepEqual(ar[1].raizes_nos, [], 'raizes_nos ausente vira lista vazia');
     assert.equal(ar[0].pendencias, 4, 'B-7: pendencias ausente fica a que já se tinha');
     assert.equal(ar[1].pendencias, 1, 'pendencias presente vale');
 

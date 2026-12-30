@@ -419,6 +419,7 @@ Dados: `agente` (obrig.). O motor sobe o agente, faz só o `initialize` do ACP e
 | `voz.transcrever` | não | `audio_b64` (<= 10 MiB em bruto), `mime`, `idioma?`, `modelo?`, `pontuacao?` | `{ texto, modelo, motor }`. Encaminha o áudio para o motor local de STT em loopback (`127.0.0.1` / `localhost` / `[::1]`, compatível com `/v1/audio/transcriptions`, ex.: Speaches / Faster-Whisper) sem abrir porta externa |
 | `voz.falar` | não | `texto` (1..4000 chars), `modelo?`, `voz?`, `velocidade?` (0.5..2.0), `idioma?` | `{ audio_b64, mime, modelo, motor }`. Sintetiza áudio pelo motor local de TTS em loopback (`127.0.0.1` / `localhost` / `[::1]`, compatível com `/v1/audio/speech`, ex.: Speaches / Kokoro-FastAPI / Piper) |
 | `voz.conferir` | não | `{}` | `{ conferido_em, stt_pronto, tts_pronto, motor_stt, motor_tts, gpu }` (mesmo formato de `no.estado.voz`). Reconfere imediatamente o motor local de voz em loopback e a GPU do nó |
+| `area.arquivo_ler` | não | `raiz` (caminho absoluto permitido em `politica.pastas_permitidas`), `caminho` (relativo sem `..`/symlink/item sensível), `inicio?` (`>= 0`), `limite?` (`0..=1048576`) | `{ tamanho, modificado_ms, etag, inicio, fim, tem_mais, dados_b64 }`. Leitura confinada (somente leitura, sem seguir link simbólico, sem `.git` nem itens sensíveis PS-A6) de arquivo regular dentro da raiz da área no nó |
 
 ---
 
@@ -672,6 +673,12 @@ O código é estável: não muda de sentido e não some dentro de uma versão do
 | `repasse.fornecedor_indisponivel` | sim | erro de rede, TLS, redirecionamento ou resposta inválida do fornecedor no repasse (revisão 11) |
 | `repasse.limite` | sim | limite de taxa ou de repasses simultâneos atingido (revisão 11) |
 | `conta.teto_pessoa_atingido` | não | teto diário de uso desta pessoa nesta conta atingido (revisão 11 / F7) |
+| `no_arquivo.nao_encontrado` | não | arquivo não encontrado na raiz informada em `area.arquivo_ler` |
+| `no_arquivo.fora_da_area` | não | caminho fora da raiz permitida da área em `area.arquivo_ler` |
+| `no_arquivo.link_nao_seguido` | não | link simbólico recusado durante a resolução confinada de `area.arquivo_ler` |
+| `no_arquivo.trancado` | não | item sensível protegido pela política PS-A6 recusado em `area.arquivo_ler` |
+| `no_arquivo.fora_do_alcance` | não | deslocamento `inicio` acima do tamanho do arquivo em `area.arquivo_ler` |
+| `no_arquivo.grande_demais` | não | arquivo acima do teto permitido para leitura remota (`100 MiB`) |
 
 ---
 

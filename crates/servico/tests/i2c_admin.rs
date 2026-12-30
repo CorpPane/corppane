@@ -130,12 +130,338 @@ async fn detalhe_area_membro_e_administrador() {
         area.get("caminho").is_none(),
         "membro não vê o caminho no disco"
     );
+    assert!(
+        area.get("raizes_nos").is_none(),
+        "membro não vê raízes de nós no disco"
+    );
 
     let r = get(&a, TOK_ADM, "/api/v1/areas/trabalho").await;
     assert_eq!(r.status, 200);
     let area = &r.json()["area"];
     assert!(area["membros"].as_array().unwrap().len() >= 3);
     assert!(area.get("caminho").is_some());
+    assert!(area["raizes_nos"].is_array());
+}
+
+#[tokio::test]
+async fn areas_retorna_raizes_nos_so_para_admin() {
+    let a = subir().await;
+    let agora = servico::util::agora_unix();
+    let caminho_srv = get(&a, TOK_ADM, "/api/v1/areas/trabalho").await.json()["area"]["caminho"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Liga dois nós à área `trabalho`: um com raiz igual à do servidor (não deve repetir)
+    // e outro com raiz alternativa (ex.: contêiner em nó remoto).
+    for (no_id, raiz_no) in [
+        ("no-srv-igual", caminho_srv.as_str()),
+        ("no-remoto-pc", "/workspaces/projeto-exemplo"),
+    ] {
+        sqlx::query(
+            "INSERT INTO nos_usuarios_so \
+             (no_id, dono_pessoa, usuario_so_fixado, sistema_op, impressao_chave_no, pareado_em) \
+             VALUES (?1, 'adm', 'adm', 'linux', ?2, ?3)",
+        )
+        .bind(no_id)
+        .bind(format!("sha256:{no_id}"))
+        .bind(agora)
+        .execute(a.srv.banco.pool_nucleo())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO nos_areas \
+             (no_id, area_id, raiz_no, teto_sessoes, ligado_por, ligado_em, atualizado_em) \
+             VALUES (?1, 'trabalho', ?2, NULL, 'adm', ?3, ?3)",
+        )
+        .bind(no_id)
+        .bind(raiz_no)
+        .bind(agora)
+        .execute(a.srv.banco.pool_nucleo())
+        .await
+        .unwrap();
+    }
+
+    // Lista e detalhe para administrador: traz `raizes_nos` sem repetir `caminho`.
+    let r_lista = get(&a, TOK_ADM, "/api/v1/areas").await;
+    assert_eq!(r_lista.status, 200);
+    let trabalho_lista = r_lista.json()["areas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == "trabalho")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        trabalho_lista["raizes_nos"],
+        json!(["/workspaces/projeto-exemplo"])
+    );
+
+    let r_det = get(&a, TOK_ADM, "/api/v1/areas/trabalho").await;
+    assert_eq!(r_det.status, 200);
+    assert_eq!(
+        r_det.json()["area"]["raizes_nos"],
+        json!(["/workspaces/projeto-exemplo"])
+    );
+
+    // Membro comum não recebe `raizes_nos` nem `caminho` na lista nem no detalhe.
+    let r_ana_lista = get(&a, TOK_ANA, "/api/v1/areas").await;
+    assert_eq!(r_ana_lista.status, 200);
+    let trabalho_ana = r_ana_lista.json()["areas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == "trabalho")
+        .unwrap()
+        .clone();
+    assert!(trabalho_ana.get("caminho").is_none());
+    assert!(trabalho_ana.get("raizes_nos").is_none());
+
+    let r_ana_det = get(&a, TOK_ANA, "/api/v1/areas/trabalho").await;
+    assert_eq!(r_ana_det.status, 200);
+    assert!(r_ana_det.json()["area"].get("raizes_nos").is_none());
+}
+
+#[tokio::test]
+async fn arquivos_leitura_e_download_em_no_remoto_autorizado() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use servico::banco::NOS;
+    use servico::{Conexao, Saida};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::{mpsc, watch};
+
+    let a = subir().await;
+    garantir_ana(&a).await;
+    let agora = servico::util::agora_unix();
+    let no_id = "no-remoto-arq";
+    let raiz_no = "/workspaces/projeto-exemplo";
+
+    // Grava arquivo comum na VPS para provar precedência de `?no=` vs disco local.
+    let cam_vps = get(&a, TOK_ADM, "/api/v1/areas/trabalho").await.json()["area"]["caminho"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::create_dir_all(std::path::Path::new(&cam_vps).join("docs")).unwrap();
+    std::fs::write(
+        std::path::Path::new(&cam_vps).join("docs/comum.md"),
+        b"versao vps",
+    )
+    .unwrap();
+
+    // Registra o nó remoto pertencente a `adm` (não autorizado para `ana`) e ligado à área `trabalho`.
+    let reg = json!({
+        "no": no_id,
+        "chave_publica": "kpub-teste-arq",
+        "impressao_digital": servico::util::sha256_hex(no_id.as_bytes()),
+        "dono": "adm",
+        "autorizados": [],
+        "estado": "ativo",
+        "maquina": "pc-remoto",
+        "usuario": "adm",
+        "criado_em": servico::util::agora(),
+        "ultimo_no_estado": {
+            "revisao_contrato": 11,
+            "recursos": ["area.arquivo_ler"],
+        },
+    });
+    a.srv.banco.gravar(NOS, no_id, &reg).unwrap();
+    servico::agentes_contas::garantir_no_em_nos_usuarios_so(&a.srv, no_id)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO nos_areas \
+         (no_id, area_id, raiz_no, teto_sessoes, ligado_por, ligado_em, atualizado_em) \
+         VALUES (?1, 'trabalho', ?2, NULL, 'adm', ?3, ?3)",
+    )
+    .bind(no_id)
+    .bind(raiz_no)
+    .bind(agora)
+    .execute(a.srv.banco.pool_nucleo())
+    .await
+    .unwrap();
+
+    let arquivos_no: Arc<HashMap<String, Vec<u8>>> = Arc::new(HashMap::from([
+        (
+            "operacao/estudo/ESTUDO.md".to_owned(),
+            b"# Estudo no PC\nconteudo remoto".to_vec(),
+        ),
+        ("docs/comum.md".to_owned(), b"versao no remoto".to_vec()),
+    ]));
+    let chamadas: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (ftx, frx) = watch::channel(false);
+    let con = Arc::new(Conexao {
+        no: no_id.to_owned(),
+        geracao: 1,
+        saida: tx,
+        pendentes: Default::default(),
+        fechada: frx,
+        compativel: true,
+    });
+    servico::travar(&a.srv.conexoes).insert(no_id.to_owned(), con.clone());
+    let arquivos_c = arquivos_no.clone();
+    let chamadas_c = chamadas.clone();
+    tokio::spawn(async move {
+        let _manter = ftx;
+        while let Some(msg) = rx.recv().await {
+            let Saida::Texto(txt) = msg else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+                continue;
+            };
+            chamadas_c.lock().unwrap().push(v.clone());
+            let id = v["id"].as_str().unwrap_or_default().to_owned();
+            let dados = &v["dados"];
+            let cam = dados["caminho"].as_str().unwrap_or_default();
+            let inicio = dados["inicio"].as_u64().unwrap_or(0) as usize;
+            let limite = dados["limite"].as_u64().unwrap_or(1024 * 1024) as usize;
+            let envelope = if dados["raiz"].as_str() != Some(raiz_no) {
+                json!({
+                    "v": 1, "tipo": "resposta", "id": id, "ok": false,
+                    "erro": { "codigo": "no_arquivo.fora_da_area", "mensagem": "raiz diferente", "pode_repetir": false }
+                })
+            } else if let Some(conteudo) = arquivos_c.get(cam) {
+                let fim = inicio.saturating_add(limite).min(conteudo.len());
+                let fatia = if inicio <= conteudo.len() {
+                    &conteudo[inicio..fim]
+                } else {
+                    &[]
+                };
+                json!({
+                    "v": 1, "tipo": "resposta", "id": id, "ok": true,
+                    "resultado": {
+                        "tamanho": conteudo.len(),
+                        "modificado_ms": 1_798_605_000_000_i64,
+                        "etag": "\"no-teste-etag\"",
+                        "inicio": inicio,
+                        "fim": fim,
+                        "tem_mais": fim < conteudo.len(),
+                        "dados_b64": URL_SAFE_NO_PAD.encode(fatia),
+                    }
+                })
+            } else {
+                json!({
+                    "v": 1, "tipo": "resposta", "id": id, "ok": false,
+                    "erro": { "codigo": "no_arquivo.nao_encontrado", "mensagem": "nao achou", "pode_repetir": false }
+                })
+            };
+            if let Some(p) = servico::travar(&con.pendentes).remove(&id) {
+                let _ = p.resposta.send(envelope);
+            }
+        }
+    });
+
+    // 1) Fallback automático em /texto quando arquivo só existe no nó remoto.
+    let r = get(
+        &a,
+        TOK_ADM,
+        "/api/v1/areas/trabalho/arquivos/texto?caminho=operacao/estudo/ESTUDO.md",
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.corpo));
+    let j = r.json();
+    assert_eq!(j["conteudo"], "# Estudo no PC\nconteudo remoto");
+    assert_eq!(j["somente_leitura"], true);
+    assert_eq!(j["origem_no"], no_id);
+
+    // 2) Download integral, Range 206, If-None-Match 304 e HEAD em /conteudo no nó remoto.
+    let r_dl = get(
+        &a,
+        TOK_ADM,
+        "/api/v1/areas/trabalho/arquivos/conteudo?caminho=operacao/estudo/ESTUDO.md",
+    )
+    .await;
+    assert_eq!(r_dl.status, 200);
+    assert_eq!(r_dl.corpo, b"# Estudo no PC\nconteudo remoto");
+    let r_range = pedir(
+        a.porta,
+        "GET",
+        "/api/v1/areas/trabalho/arquivos/conteudo?caminho=operacao/estudo/ESTUDO.md",
+        &[bearer(TOK_ADM), origem(), ("Range", "bytes=0-6".into())],
+        None,
+    )
+    .await;
+    assert_eq!(r_range.status, 206);
+    assert_eq!(r_range.corpo, b"# Estud");
+    let r_304 = pedir(
+        a.porta,
+        "GET",
+        "/api/v1/areas/trabalho/arquivos/conteudo?caminho=operacao/estudo/ESTUDO.md",
+        &[
+            bearer(TOK_ADM),
+            origem(),
+            ("If-None-Match", "\"no-teste-etag\"".into()),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(r_304.status, 304);
+    let r_head = pedir(
+        a.porta,
+        "HEAD",
+        "/api/v1/areas/trabalho/arquivos/conteudo?caminho=operacao/estudo/ESTUDO.md",
+        &[bearer(TOK_ADM), origem()],
+        None,
+    )
+    .await;
+    assert_eq!(r_head.status, 200);
+    assert!(r_head.corpo.is_empty());
+
+    // 3) Precedência: sem `?no=` lê VPS; com `?no=` lê versão viva do nó remoto.
+    let r_vps = get(
+        &a,
+        TOK_ADM,
+        "/api/v1/areas/trabalho/arquivos/texto?caminho=docs/comum.md",
+    )
+    .await;
+    assert_eq!(r_vps.status, 200);
+    assert_eq!(r_vps.json()["conteudo"], "versao vps");
+    assert!(r_vps.json().get("origem_no").is_none());
+
+    let r_no = get(
+        &a,
+        TOK_ADM,
+        &format!("/api/v1/areas/trabalho/arquivos/texto?caminho=docs/comum.md&no={no_id}"),
+    )
+    .await;
+    assert_eq!(r_no.status, 200);
+    assert_eq!(r_no.json()["conteudo"], "versao no remoto");
+    assert_eq!(r_no.json()["origem_no"], no_id);
+    assert_eq!(r_no.json()["somente_leitura"], true);
+
+    // 4) Segurança: `ana` (sem permissão no nó de `adm`) leva 403 com `?no=` e 404 sem `?no=`,
+    // sem disparar nenhuma chamada ao nó; item sensível PS-A6 também bloqueia antes do nó.
+    let chamadas_antes = chamadas.lock().unwrap().len();
+    let r_ana_no = get(
+        &a,
+        TOK_ANA,
+        &format!(
+            "/api/v1/areas/trabalho/arquivos/texto?caminho=operacao/estudo/ESTUDO.md&no={no_id}"
+        ),
+    )
+    .await;
+    assert_eq!(r_ana_no.status, 403);
+    let r_ana_fb = get(
+        &a,
+        TOK_ANA,
+        "/api/v1/areas/trabalho/arquivos/texto?caminho=operacao/estudo/ESTUDO.md",
+    )
+    .await;
+    assert_eq!(r_ana_fb.status, 404);
+    let r_sens = get(
+        &a,
+        TOK_ADM,
+        &format!("/api/v1/areas/trabalho/arquivos/texto?caminho=.secrets/a.env&no={no_id}"),
+    )
+    .await;
+    assert_eq!(r_sens.status, 403);
+    assert_eq!(r_sens.codigo(), "arquivo.trancado");
+    assert_eq!(
+        chamadas.lock().unwrap().len(),
+        chamadas_antes,
+        "recusas de autorização e PS-A6 nunca encostam no nó remoto"
+    );
 }
 
 #[tokio::test]

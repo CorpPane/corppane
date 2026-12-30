@@ -288,7 +288,7 @@ export const api = {
     return chamar(arqUrl(a, 'arvore', q), { sinal: ehOpc ? s : o });
   },
   arquivosBuscar: (a, q, limite = 50, sinal) => chamar(arqUrl(a, 'buscar', { q, limite }), { sinal }),
-  arquivosTexto: (a, caminho, sinal) => chamar(arqUrl(a, 'texto', { caminho }), { sinal }),
+  arquivosTexto: (a, caminho, sinal, no) => chamar(arqUrl(a, 'texto', no ? { caminho, no } : { caminho }), { sinal }),
   arquivosPdfMeta: (a, caminho, sinal) => chamar(arqUrl(a, 'pdf/meta', { caminho }), { sinal }),
   arquivosSalvar: (a, corpo, sinal) => chamar(arqUrl(a, 'conteudo'), { metodo: 'PUT', corpo, chave: novaChave(), sinal }),
   arquivosCriar: (a, corpo, sinal) => chamar(arqUrl(a, 'criar'), { metodo: 'POST', corpo, chave: novaChave(), sinal }),
@@ -302,7 +302,7 @@ export const api = {
     sinal,
   }),
   arquivosVersoes: (a, caminho, { limite = 20, sha = '' } = {}, sinal) => chamar(arqUrl(a, 'versoes', { caminho, limite, sha }), { sinal }),
-  urlArquivoConteudo: (a, caminho) => arqUrl(a, 'conteudo', { caminho }),
+  urlArquivoConteudo: (a, caminho, no) => arqUrl(a, 'conteudo', no ? { caminho, no } : { caminho }),
   urlArquivoPrevia: (a, caminho) => arqUrl(a, 'previa', { caminho }),
   urlArquivoPdfPagina: (a, caminho, n, escala = '1.5') => arqUrl(a, `pdf/pagina/${enc(n)}`, { caminho, escala }),
   urlArquivoPdfOriginal: (a, caminho) => arqUrl(a, 'pdf/original', { caminho }),

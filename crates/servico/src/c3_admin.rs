@@ -542,6 +542,10 @@ async fn detalhe_area_interno(
     }
     let membros = svc.listar_membros(&area.id).await.map_err(erro_recusa)?;
     let mut obj = serializar_area(&area, papel.as_deref(), &membros, eh_admin);
+    if eh_admin {
+        let raizes = svc.listar_raizes_nos_da_area(&area.id).await;
+        areas::anexar_raizes_nos(&mut obj, &area.caminho, &raizes);
+    }
     areas::anexar_etag_membros(&mut obj, &membros, &ator);
     if !eh_admin && papel.as_deref() == Some("administrador") {
         obj["membros"] = json!(membros);

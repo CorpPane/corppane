@@ -54,6 +54,7 @@ pub mod api;
 pub mod api_v1;
 pub mod apps;
 pub mod areas;
+pub(crate) mod arquivo_no;
 pub mod arquivos;
 pub mod arquivos_mini;
 pub mod arquivos_pdf;

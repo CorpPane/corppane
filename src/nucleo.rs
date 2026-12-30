@@ -1588,6 +1588,7 @@ impl Motor {
             "voz.transcrever" => crate::voz_no::comando_transcrever(self.clone(), d).await,
             "voz.falar" => crate::voz_no::comando_falar(self.clone(), d).await,
             "voz.conferir" => crate::voz_no::comando_conferir(self.clone()).await,
+            "area.arquivo_ler" => crate::arquivo_ler::comando_ler(self.clone(), d).await,
             "perfil.importar" => self.perfil_importar(d),
             "revisor.perguntar" => crate::revisor::perguntar(self.clone(), d).await,
             _ => Err(Erro::novo(
@@ -2008,6 +2009,7 @@ impl Motor {
                 contrato::RECURSO_ANEXO_GRAVAR,
                 contrato::RECURSO_REPASSE,
                 contrato::RECURSO_VOZ_NO,
+                contrato::RECURSO_ARQUIVO_LER,
             ],
         });
         // Revisão 9: a carga vai em todo retrato, inclusive no sinal de vida (só lê arquivos).

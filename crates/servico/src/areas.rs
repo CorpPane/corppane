@@ -13,7 +13,7 @@
     clippy::todo
 )]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -953,6 +953,52 @@ impl ServicoAreas {
             .unwrap_or_else(|| self.area_padrao.clone())
     }
 
+    /// Raízes alternativas de cada área em nós ligados (`nos_areas.raiz_no`), deduplicadas e
+    /// ordenadas. Falha de leitura (ex.: banco mínimo sem tabela `nos_areas`) cai em mapa vazio.
+    pub async fn listar_raizes_nos_por_area(&self) -> HashMap<String, Vec<String>> {
+        let Ok(rows) =
+            sqlx::query("SELECT area_id, raiz_no FROM nos_areas ORDER BY area_id ASC, raiz_no ASC")
+                .fetch_all(&self.pool_nucleo)
+                .await
+        else {
+            return HashMap::new();
+        };
+        let mut por_area: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for r in rows {
+            let area_id: String = r.try_get("area_id").unwrap_or_default();
+            let raiz_raw: String = r.try_get("raiz_no").unwrap_or_default();
+            let raiz = raiz_raw.trim().trim_end_matches('/');
+            if !area_id.is_empty() && !raiz.is_empty() {
+                por_area.entry(area_id).or_default().insert(raiz.to_owned());
+            }
+        }
+        por_area
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect()))
+            .collect()
+    }
+
+    /// Raízes alternativas de uma área específica em nós ligados (`nos_areas.raiz_no`).
+    pub async fn listar_raizes_nos_da_area(&self, area_id: &str) -> Vec<String> {
+        let Ok(rows) =
+            sqlx::query("SELECT raiz_no FROM nos_areas WHERE area_id = ?1 ORDER BY raiz_no ASC")
+                .bind(area_id)
+                .fetch_all(&self.pool_nucleo)
+                .await
+        else {
+            return Vec::new();
+        };
+        let mut set = BTreeSet::new();
+        for r in rows {
+            let raiz_raw: String = r.try_get("raiz_no").unwrap_or_default();
+            let raiz = raiz_raw.trim().trim_end_matches('/');
+            if !raiz.is_empty() {
+                set.insert(raiz.to_owned());
+            }
+        }
+        set.into_iter().collect()
+    }
+
     /// Conta permissões ACP pendentes de `pessoa` agrupadas por área, via consulta SQL direta
     /// sobre `servico_permissoes JOIN servico_sessoes` (sem carregar `dados_json` de todas as
     /// sessões em memória).
@@ -1823,6 +1869,17 @@ pub(crate) fn serializar_area(
     obj
 }
 
+/// Anexa `raizes_nos` (somente administrador), removendo duplicata da própria raiz do servidor.
+pub(crate) fn anexar_raizes_nos(obj: &mut Value, caminho_area: &str, raizes: &[String]) {
+    let base_srv = caminho_area.trim().trim_end_matches('/');
+    let filtradas: Vec<&str> = raizes
+        .iter()
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty() && *s != base_srv)
+        .collect();
+    obj["raizes_nos"] = json!(filtradas);
+}
+
 /// `etag_membros` (A4b) só para quem pode fazer o `PUT .../membros`: administrador pessoa. O
 /// mesmo critério nos dois `GET` (lista e detalhe); token de serviço não recebe.
 pub(crate) fn anexar_etag_membros(obj: &mut Value, membros: &[MembroArea], ator: &Ator) {
@@ -1962,10 +2019,22 @@ pub async fn listar(
         Err(e) => return e.into_response(),
     };
     let eh_admin = a.admin();
+    let raizes_por_area = if eh_admin {
+        svc.listar_raizes_nos_por_area().await
+    } else {
+        HashMap::new()
+    };
     let itens: Vec<Value> = lista
         .iter()
         .map(|(ar, papel, membros)| {
             let mut obj = serializar_area(ar, papel.as_deref(), membros, eh_admin);
+            if eh_admin {
+                let raizes = raizes_por_area
+                    .get(&ar.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                anexar_raizes_nos(&mut obj, &ar.caminho, raizes);
+            }
             anexar_etag_membros(&mut obj, membros, &a);
             obj
         })

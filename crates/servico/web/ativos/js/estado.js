@@ -270,6 +270,9 @@ export function normalizarAreas(lista, areaAtiva, anteriores = []) {
       const id = a.id.trim();
       const temPend = a.pendencias !== undefined && a.pendencias !== null && Number.isFinite(Number(a.pendencias));
       const pendAntes = antes.has(id) ? Number(antes.get(id).pendencias) || 0 : 0;
+      const raizesNos = Array.isArray(a.raizes_nos)
+        ? [...new Set(a.raizes_nos.filter((r) => typeof r === 'string').map((r) => r.trim().replace(/\/+$/, '')).filter(Boolean))]
+        : [];
       return {
         id,
         nome: String(a.nome || a.id).trim(),
@@ -282,17 +285,18 @@ export function normalizarAreas(lista, areaAtiva, anteriores = []) {
         membros_qtd: Number.isFinite(Number(a.membros_qtd)) ? Number(a.membros_qtd) : null,
         origem: a.origem || '',
         caminho: typeof a.caminho === 'string' ? a.caminho : '',
+        raizes_nos: raizesNos,
       };
     });
   if (!norm.length) {
     const id = typeof areaAtiva === 'string' && areaAtiva.trim() ? areaAtiva.trim() : 'trabalho';
-    norm.push({ id, nome: id === 'trabalho' ? 'Trabalho' : id, descricao: '', cor: 'ambar', arquivada: false, pendencias: 0, somente_leitura: false, etag: '', membros_qtd: null, origem: '', caminho: '' });
+    norm.push({ id, nome: id === 'trabalho' ? 'Trabalho' : id, descricao: '', cor: 'ambar', arquivada: false, pendencias: 0, somente_leitura: false, etag: '', membros_qtd: null, origem: '', caminho: '', raizes_nos: [] });
   }
   return norm;
 }
 
 export function areaAtual() {
-  return estado.areas.find((a) => a.id === estado.areaAtiva) || estado.areas[0] || { id: estado.areaAtiva || 'trabalho', nome: 'Trabalho', cor: 'ambar', caminho: '', arquivada: false, pendencias: 0, somente_leitura: false };
+  return estado.areas.find((a) => a.id === estado.areaAtiva) || estado.areas[0] || { id: estado.areaAtiva || 'trabalho', nome: 'Trabalho', cor: 'ambar', caminho: '', raizes_nos: [], arquivada: false, pendencias: 0, somente_leitura: false };
 }
 
 function normCaminhoPasta(p) {

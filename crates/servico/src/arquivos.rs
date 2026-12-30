@@ -1040,7 +1040,7 @@ pub fn mime_conteudo_seguro(nome: &str, prefixo: &[u8]) -> &'static str {
 }
 
 /// Dica de MIME para metadados da árvore e resposta JSON de `/texto` (nunca usada em `/conteudo`).
-fn mime_dica_extensao(nome: &str) -> &'static str {
+pub(crate) fn mime_dica_extensao(nome: &str) -> &'static str {
     match extensao_lower(nome).as_deref() {
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
@@ -2608,7 +2608,7 @@ pub async fn texto(
 
 #[allow(clippy::result_large_err)]
 async fn texto_interno(
-    srv: &Srv,
+    srv: &Arc<Srv>,
     area_id: &str,
     uri: &Uri,
     ident: &Identidade,
@@ -2632,6 +2632,21 @@ async fn texto_interno(
         Err(r) => return Ok(r),
     };
     conferir_sensivel_leitura(&ctx, srv, &cam)?;
+
+    let faixa_no = crate::arquivo_no::FaixaTextoQuery {
+        inicio: q.get("inicio").map(String::as_str),
+        limite: q.get("limite").map(String::as_str),
+        etag: q.get("etag").map(String::as_str),
+    };
+    let no_param = q.get("no").map(|s| s.trim()).filter(|s| !s.is_empty());
+    if let Some(no_id) = no_param
+        && let crate::arquivo_no::AlvoNoExplicito::PreferirNo(cand) =
+            crate::arquivo_no::resolver_no_explicito(srv, &ctx.ator, &ctx.area.id, &ctx.raiz, no_id)
+                .await?
+        && let Some(resp) = crate::arquivo_no::ler_texto_de_no(srv, &cand, &cam, faixa_no).await?
+    {
+        return Ok(resp);
+    }
 
     let raiz_fd = abrir_raiz_fd(&ctx.raiz)?;
     let (fd, st) = match abrir_arquivo_regular(&raiz_fd, &cam, &ctx, srv) {
@@ -2660,6 +2675,19 @@ async fn texto_interno(
                     q.get("etag").map(String::as_str),
                 )
                 .await;
+            }
+            if no_param.is_none()
+                && let Some(resp) = crate::arquivo_no::ler_texto_fallback(
+                    srv,
+                    &ctx.ator,
+                    &ctx.area.id,
+                    &ctx.raiz,
+                    &cam,
+                    faixa_no,
+                )
+                .await?
+            {
+                return Ok(resp);
             }
             return Err(e);
         }
@@ -2967,7 +2995,7 @@ pub async fn conteudo_head(
 }
 
 async fn conteudo_comum(
-    srv: &Srv,
+    srv: &Arc<Srv>,
     area_id: &str,
     cabecalhos: &HeaderMap,
     uri: &Uri,
@@ -2992,6 +3020,40 @@ async fn conteudo_comum(
     }
     if let Err(e) = conferir_sensivel_leitura(&ctx, srv, &cam) {
         return e.into_response();
+    }
+    let no_param = q.get("no").map(|s| s.trim()).filter(|s| !s.is_empty());
+    if let Some(no_id) = no_param {
+        match crate::arquivo_no::resolver_no_explicito(
+            srv,
+            &ctx.ator,
+            &ctx.area.id,
+            &ctx.raiz,
+            no_id,
+        )
+        .await
+        {
+            Ok(crate::arquivo_no::AlvoNoExplicito::PreferirNo(cand)) => {
+                match crate::arquivo_no::servir_conteudo_de_no(
+                    srv,
+                    &ctx.ator.pessoa,
+                    &cand,
+                    &cam,
+                    cabecalhos,
+                    somente_cabeca,
+                )
+                .await
+                {
+                    Ok(Some(resp)) => return resp,
+                    Ok(None) => {}
+                    Err(e) => return e.into_response(),
+                }
+            }
+            Ok(
+                crate::arquivo_no::AlvoNoExplicito::LocalVps
+                | crate::arquivo_no::AlvoNoExplicito::IndisponivelFallbackVps,
+            ) => {}
+            Err(e) => return e.into_response(),
+        }
     }
     let raiz_fd = match abrir_raiz_fd(&ctx.raiz) {
         Ok(fd) => fd,
@@ -3019,6 +3081,23 @@ async fn conteudo_comum(
                     &vinc,
                 )
                 .await;
+            }
+            if no_param.is_none() {
+                match crate::arquivo_no::servir_conteudo_fallback(
+                    srv,
+                    &ctx.ator,
+                    &ctx.area.id,
+                    &ctx.raiz,
+                    &cam,
+                    cabecalhos,
+                    somente_cabeca,
+                )
+                .await
+                {
+                    Ok(Some(resp)) => return resp,
+                    Ok(None) => {}
+                    Err(err) => return err.into_response(),
+                }
             }
             return e.into_response();
         }

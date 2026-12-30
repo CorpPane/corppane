@@ -21,6 +21,7 @@ pub mod agentes;
 pub mod anexos;
 pub mod anfitriao;
 pub mod armazenamento;
+pub mod arquivo_ler;
 pub mod caminhos;
 pub mod carga;
 pub mod conexao;

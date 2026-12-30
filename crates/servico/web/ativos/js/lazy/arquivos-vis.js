@@ -375,6 +375,7 @@ export class VisualizadorArquivo {
     this.raiz = raiz;
     this.area = opcoes.area || estado.areaAtiva;
     this.caminho = String(opcoes.caminho || '');
+    this.no = typeof opcoes.no === 'string' && opcoes.no.trim() ? opcoes.no.trim() : '';
     this.nome = this.caminho.split('/').pop() || this.caminho;
     this.metaInicial = opcoes.meta || {};
     this.nuvem = this.metaInicial && this.metaInicial.nuvem && typeof this.metaInicial.nuvem === 'object' ? this.metaInicial.nuvem : null;
@@ -608,7 +609,7 @@ export class VisualizadorArquivo {
     this.carregando = true;
     this.render();
     try {
-      const { dados } = await api.arquivosTexto(this.area, this.caminho, sinal);
+      const { dados } = await api.arquivosTexto(this.area, this.caminho, sinal, this.no);
       if (this.destruido || gerLoc !== this.geracaoLocal || !aindaValido(gerArea, this.area)) return;
       this.metaTexto = dados;
       this.conteudoDisco = txt(dados.conteudo);
@@ -969,7 +970,7 @@ export class VisualizadorArquivo {
       )
       : null;
 
-    const urlBaixar = api.urlArquivoConteudo(this.area, this.caminho);
+    const urlBaixar = api.urlArquivoConteudo(this.area, this.caminho, this.no);
     const btSalvar = this.modo === 'editar' && podeEdit
       ? botao(this.salvando ? 'Salvando…' : 'Salvar', {
         classe: 'primario pequeno',
@@ -994,7 +995,7 @@ export class VisualizadorArquivo {
       this.menuAberto ? h('div.menu.arq-menu', { role: 'menu' },
         botao('Abrir ao lado', { classe: 'fantasma pequeno', icone: 'dividir', role: 'menuitem' }, () => {
           this.menuAberto = false;
-          this.aoAbrirArquivo({ caminho: this.caminho, nome: this.nome }, { dividir: true });
+          this.aoAbrirArquivo({ caminho: this.caminho, nome: this.nome }, { dividir: true, ...(this.no ? { no: this.no } : {}) });
           this.render();
         }),
         botao('Copiar caminho', { classe: 'fantasma pequeno', icone: 'copiar', role: 'menuitem' }, async () => {
@@ -1062,7 +1063,7 @@ export class VisualizadorArquivo {
 
   // 1. Vídeo
   montarVideo() {
-    const url = api.urlArquivoConteudo(this.area, this.caminho);
+    const url = api.urlArquivoConteudo(this.area, this.caminho, this.no);
     const metaEl = h('span.apoio.num', this.metaInicial.tamanho ? bytes(this.metaInicial.tamanho) : 'Carregando metadados…');
     const fallback = h('div.cartao.vis-fallback', { hidden: true },
       h('h3', 'Codec ou formato de vídeo não suportado neste navegador.'),
@@ -1112,7 +1113,7 @@ export class VisualizadorArquivo {
   // 2. Foto / Imagem e SVG (SVG exclusivamente via <img>, nunca inline nem iframe — D3/PS-A8)
   montarImagem() {
     const tokenVersao = this.tokenVersaoImagem();
-    const urlBaseOriginal = api.urlArquivoConteudo(this.area, this.caminho);
+    const urlBaseOriginal = api.urlArquivoConteudo(this.area, this.caminho, this.no);
     const urlOriginal = urlComVersao(urlBaseOriginal, tokenVersao);
     // Prévia leve (1024 px, feita no servidor). O original só é buscado com zoom ou a pedido.
     const urlMini = urlComVersao(`${urlBaseOriginal.replace('/arquivos/conteudo?', '/arquivos/miniatura?')}&lado=1024`, tokenVersao);
@@ -1179,7 +1180,7 @@ export class VisualizadorArquivo {
 
   // 3. Áudio
   montarAudio() {
-    const url = api.urlArquivoConteudo(this.area, this.caminho);
+    const url = api.urlArquivoConteudo(this.area, this.caminho, this.no);
     const metaEl = h('span.apoio.num', this.metaInicial.tamanho ? bytes(this.metaInicial.tamanho) : '');
     const fallback = h('div.nota', { hidden: true },
       'Formato de áudio não suportado pelo navegador. ',
@@ -1277,7 +1278,7 @@ export class VisualizadorArquivo {
 
   // 6. PDF rasterizado paginado (D1 / PS-A10 / PS-A12)
   montarPdf() {
-    const urlBaixar = api.urlArquivoConteudo(this.area, this.caminho);
+    const urlBaixar = api.urlArquivoConteudo(this.area, this.caminho, this.no);
     const urlOriginal = api.urlArquivoPdfOriginal(this.area, this.caminho);
     if (!this.metaPdf) {
       return h('div.cartao.vis-fallback',
@@ -1690,7 +1691,7 @@ export class VisualizadorArquivo {
 
   // 8. Binários / Escritório
   montarBinario() {
-    const urlBaixar = api.urlArquivoConteudo(this.area, this.caminho);
+    const urlBaixar = api.urlArquivoConteudo(this.area, this.caminho, this.no);
     const tit = h('h2');
     revelarEm(tit, this.nome);
     const camEl = h('dd.mono');
@@ -2071,7 +2072,7 @@ export class VisualizadorArquivo {
           h('div.acoes',
             botao('Tentar novamente', { classe: 'pequeno' }, () => this.carregar()),
             this.erro.status !== 403
-              ? botao('Baixar', { classe: 'primario pequeno', icone: 'baixar' }, () => dispararDownload(api.urlArquivoConteudo(this.area, this.caminho), this.nome))
+              ? botao('Baixar', { classe: 'primario pequeno', icone: 'baixar' }, () => dispararDownload(api.urlArquivoConteudo(this.area, this.caminho, this.no), this.nome))
               : null,
           ),
         ),
@@ -2177,6 +2178,7 @@ export function montarAbaArquivo(aba, box, area, hooks = {}) {
   const vis = new VisualizadorArquivo(box, {
     area,
     caminho: aba.caminho,
+    no: aba.no || '',
     meta: aba.meta || {},
     linha: aba.linha || null,
     modo: aba.modo || null,
@@ -2190,6 +2192,13 @@ export function montarAbaArquivo(aba, box, area, hooks = {}) {
 export function notificarAbaArquivo(abaId, opcoes = {}) {
   const vis = abasVis.get(abaId);
   if (!vis) return;
+  if (opcoes.no !== undefined) {
+    const novoNo = typeof opcoes.no === 'string' ? opcoes.no.trim() : '';
+    if (novoNo !== vis.no) {
+      vis.no = novoNo;
+      vis.carregar();
+    }
+  }
   if (opcoes.linha) vis.irParaLinha(opcoes.linha);
   const m = opcoes.modo ? vis.modoInicialValido(opcoes.modo) : null;
   if (m && m !== vis.modo) vis.definirModo(m);

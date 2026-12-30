@@ -110,6 +110,16 @@ pub const RECURSO_REPASSE: &str = "repasse";
 /// Nome do recurso em `no.estado.recursos` de quem aceita processamento local de voz no nó
 /// (`voz.transcrever`, `voz.falar`, `voz.conferir`).
 pub const RECURSO_VOZ_NO: &str = "voz.no";
+/// Nome do recurso em `no.estado.recursos` de quem aceita leitura confinada de arquivo da área
+/// (`area.arquivo_ler`).
+pub const RECURSO_ARQUIVO_LER: &str = "area.arquivo_ler";
+
+/// Teto de bytes crus por fatia em `area.arquivo_ler` (`1 MiB` -> ~`1,33 MiB` base64url).
+pub const ARQUIVO_LER_MAX_FATIA_BYTES: usize = 1024 * 1024;
+/// Teto do tamanho total de arquivo servido a partir de nó remoto (`100 MiB`).
+pub const ARQUIVO_LER_MAX_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
+/// Teto de comprimento do caminho relativo em `area.arquivo_ler`.
+pub const ARQUIVO_LER_MAX_CAMINHO_BYTES: usize = 1024;
 
 /// Limites do repasse de conta compartilhada de chave de API (revisão 11, §2.9).
 /// Teto do corpo do pedido enviado ao fornecedor (`4 MiB`).
@@ -935,6 +945,11 @@ pub const COMANDOS: &[Comando] = &[
         nome: "voz.conferir",
         muda_estado: false,
     },
+    // Leitura confinada de arquivo regular dentro de uma raiz permitida no nó (somente leitura).
+    Comando {
+        nome: "area.arquivo_ler",
+        muda_estado: false,
+    },
 ];
 
 /// Pedidos que o nó faz ao servidor (seção 7 da especificação, revisão 7 e revisão 11).
@@ -1160,6 +1175,12 @@ codigos! {
     REPASSE_FORNECEDOR_INDISPONIVEL = "repasse.fornecedor_indisponivel", true;
     REPASSE_LIMITE = "repasse.limite", true;
     CONTA_TETO_PESSOA_ATINGIDO = "conta.teto_pessoa_atingido", false;
+    NO_ARQUIVO_NAO_ENCONTRADO = "no_arquivo.nao_encontrado", false;
+    NO_ARQUIVO_FORA_DA_AREA = "no_arquivo.fora_da_area", false;
+    NO_ARQUIVO_LINK_NAO_SEGUIDO = "no_arquivo.link_nao_seguido", false;
+    NO_ARQUIVO_TRANCADO = "no_arquivo.trancado", false;
+    NO_ARQUIVO_FORA_DO_ALCANCE = "no_arquivo.fora_do_alcance", false;
+    NO_ARQUIVO_GRANDE_DEMAIS = "no_arquivo.grande_demais", false;
 }
 
 /// Motivos de "sem efeito" em `permissao.responder` (M-26, M-71).
