@@ -73,6 +73,9 @@ export function criarServidorN3a(opcoes = {}) {
     envios: [
       { id: 'e1', titulo: 'Responder e-mail do fornecedor', canal: 'email', destino: 'fornecedor@exemplo.invalid', previa: 'Olá! Confirmamos o pedido 1234 para sexta.', situacao: 'pendente', criado_em: new Date().toISOString() },
     ],
+    rotinasPendentes: [],
+    rotinasTeto: 25,
+    rotinasTotalPendentes: null,
     espacos: [],
     inscricoes: [],
     // M1-WIRE-2a/2b
@@ -427,7 +430,34 @@ export function criarServidorN3a(opcoes = {}) {
       proximo_cursor: temMais && ultimo ? codificarCursorAviso(ultimo.atualizado_em, ultimo.id) : null,
     });
   });
-  rota('GET', '/api/v1/por-ti/envios', async (req, res) => json(res, 200, { envios: estado.envios }));
+  rota('GET', '/api/v1/por-ti/envios', async (req, res) => {
+    const rotinas = Array.isArray(estado.rotinasPendentes) ? estado.rotinasPendentes : [];
+    const total = Number.isFinite(estado.rotinasTotalPendentes) ? estado.rotinasTotalPendentes : rotinas.length;
+    return json(res, 200, {
+      ok: true,
+      envios: estado.envios,
+      rotinas,
+      rotinas_teto: estado.rotinasTeto || 25,
+      rotinas_total_pendentes: total,
+    });
+  });
+  rota('POST', '/api/orq/rotinas-so/([^/]+)/(aprovar|recusar)', async (req, res, [id, acao], corpo) => {
+    const b = lerJson(corpo) || {};
+    const idx = estado.rotinasPendentes.findIndex((r) => String(r.id) === String(id));
+    if (idx < 0) return erro(res, 404, 'recurso.nao_encontrado', 'Rotina não encontrada.');
+    const r = estado.rotinasPendentes[idx];
+    if (b.esperado_atualizado_em != null && r.atualizado_em != null && Number(b.esperado_atualizado_em) !== Number(r.atualizado_em)) {
+      return erro(res, 409, 'conflito', 'Esta rotina mudou enquanto tu olhava. Confira os novos detalhes antes de aprovar.');
+    }
+    estado.rotinasPendentes.splice(idx, 1);
+    if (Number.isFinite(estado.rotinasTotalPendentes) && estado.rotinasTotalPendentes > 0) {
+      estado.rotinasTotalPendentes -= 1;
+    }
+    if (acao === 'aprovar') {
+      return json(res, 200, { ok: true, ligada: b.ligar !== false, proxima_em: Date.now() + 3600000 });
+    }
+    return json(res, 200, { ok: true, acao: 'proposta_removida' });
+  });
   rota('POST', '/api/v1/por-ti/duvidas/([^/]+)/responder', async (req, res, [d]) => {
     const x = estado.duvidas.find((y) => y.id === d);
     if (!x) return erro(res, 404, 'recurso.nao_encontrado', 'dúvida');
@@ -917,6 +947,14 @@ export function criarServidorN3a(opcoes = {}) {
         agentesVazios: Boolean(b.agentesVazios),
       };
       return json(res, 200, { ok: true, ativo: Boolean(estado.caixaOrq) });
+    }
+    if (caminho === '/_n3a/rotinas-pendentes' && req.method === 'POST') {
+      const b = JSON.parse((await lerCorpo(req)).toString() || '{}');
+      estado.rotinasPendentes = Array.isArray(b.rotinas) ? b.rotinas : [];
+      if (Number.isFinite(b.teto) && b.teto > 0) estado.rotinasTeto = b.teto;
+      estado.rotinasTotalPendentes = Number.isFinite(b.total) ? b.total : estado.rotinasPendentes.length;
+      if (Array.isArray(b.envios)) estado.envios = b.envios;
+      return json(res, 200, { ok: true, rotinas: estado.rotinasPendentes.length, total: estado.rotinasTotalPendentes });
     }
     if (caminho === '/_n3a/orq-itens' && req.method === 'POST') {
       // Fatia R: itens do /api/orq/estado com fluxo.coordenacao ({ area?, itens: [...] })

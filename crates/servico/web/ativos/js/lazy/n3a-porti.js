@@ -867,8 +867,10 @@ function revelado(tag, texto) {
 /** Estado do módulo por vista (dados do núcleo, situação de carga, filtro e paginação de avisos). */
 function novoEstado() {
   return {
-    dados: { duvidas: [], avisos: [], envios: [] },
+    dados: { duvidas: [], avisos: [], envios: [], rotinas: [] },
     situacao: { duvidas: 'nunca', avisos: 'nunca', envios: 'nunca' }, // nunca | carregando | ok | erro | ausente
+    rotinasTeto: 25,
+    rotinasTotalPendentes: 0,
     erro: {},
     em: 0,
     filtroAvisos: 'nao_lidos',
@@ -1003,6 +1005,14 @@ export function ligar(v) {
     if (v.raiz && v.raiz.isConnected === false) return;
     carregar(v, true);
   });
+  ouvir('n4t-evento', (ev) => {
+    if (v.raiz && v.raiz.isConnected === false) return;
+    if (!ev || ev.nome !== 'orq.atualizado' || !ev.dados) return;
+    const tipo = txt(ev.dados.tipo);
+    if (tipo === 'rotina.criada' || tipo === 'rotina.proposta' || tipo === 'rotina.aprovada' || tipo === 'rotina.recusada') {
+      carregar(v, true);
+    }
+  });
   ouvir('n3a-situacao', () => {
     if (v.raiz && v.raiz.isConnected === false) return;
     deFora(v);
@@ -1049,6 +1059,7 @@ export function ligar(v) {
     cancelarDesfazeres();
     okConcluidos.clear();
     entregaveisConferidos.clear();
+    rotinasDecididasLocal.clear();
     limparEnvios();
     estado.n3aPorTiAvisos = null;
     estado.n3aPorTi = null;
@@ -1060,6 +1071,7 @@ export function ligar(v) {
     cancelarDesfazeres();
     okConcluidos.clear();
     entregaveisConferidos.clear();
+    rotinasDecididasLocal.clear();
     estado.n3aPorTiAvisos = null;
     estado.n3aPorTi = null;
     Object.assign(st, novoEstado());
@@ -1303,7 +1315,10 @@ export function chavesNaTela(v) {
     for (const d of duvidasVisiveis(st)) out.push(`nd:${d.id}`);
   }
   const envs = st ? st.dados.envios.filter(pendenteEnvio) : [];
-  if (tudo || sub === 'envios') for (const e of envs) out.push(`ne:${e.id}`);
+  if (tudo || sub === 'envios') {
+    for (const r of rotinasPendentesAprovacao(st)) out.push(`rot:${r.id}:${r.atualizado_em ?? ''}`);
+    for (const e of envs) out.push(`ne:${e.id}`);
+  }
   if (tudo || sub === 'entregaveis') {
     const ents = coletarEntregaveis({ orqEstado: estado.orqEstado, sessoes: [...estado.sessoes.values()] });
     for (const it of ents) out.push(`ent:${it.id}`);
@@ -1417,7 +1432,7 @@ function depoisDoRender(v) {
     if (secEnt) partes.push(secEnt);
     if (duvidasVisiveis(st).length) partes.push(secaoDuvidas(v, true));
     const envs = st.dados.envios.filter(pendenteEnvio);
-    const rotsPend = rotinasPendentesAprovacao();
+    const rotsPend = rotinasPendentesAprovacao(st);
     if (envs.length || rotsPend.length) partes.push(secaoEnvios(v, true));
     if (partes.length) anexarSecao(v, h('div.n3a-porti-tudo', partes));
     enriquecerIdentidadeEColaboradoresPorTi(v);
@@ -2001,7 +2016,7 @@ function contarNucleo(v) {
     ? st.dados.avisos.filter((a) => a && !a.lido && !a.lido_em).length
     : totalServidor;
   const envPendentes = st.dados.envios.filter(pendenteEnvio);
-  const nEnv = envPendentes.length + rotinasPendentesAprovacao().length;
+  const nEnv = envPendentes.length + rotinasPendentesAprovacao(st).length;
   const nEnt = coletarEntregaveis({
     orqEstado: estado.orqEstado,
     sessoes: [...estado.sessoes.values()],
@@ -2048,33 +2063,84 @@ function contadores(v) {
 }
 
 const pendenteEnvio = (e) => e && (!e.situacao || e.situacao === 'pendente');
-const rotinasDecididasLocal = new Set();
+const rotinasDecididasLocal = new Map();
 
-function rotinaPendenteAprovacao(r) {
+function assinaturaRotina(r) {
+  return `${txt(r && r.hash_revisao)}|${r && r.atualizado_em != null ? String(r.atualizado_em) : ''}`;
+}
+
+export function rotinaPendenteAprovacao(r) {
   if (!r || typeof r !== 'object' || !r.id) return false;
-  if (rotinasDecididasLocal.has(String(r.id))) return false;
+  const idStr = String(r.id);
+  if (rotinasDecididasLocal.has(idStr) && rotinasDecididasLocal.get(idStr) === assinaturaRotina(r)) return false;
   const sit = txt(r.situacao || r.estado).toLowerCase();
   if (sit === 'pendente') return true;
-  if (r.pendente === true || r.aprovada === false) return true;
+  if (r.pendente === true || r.aprovada === false || r.aguardando_aprovacao === true) return true;
   if (r.proposta && typeof r.proposta === 'object') return true;
+  if (Array.isArray(r.pendencias) && r.pendencias.length > 0) return true;
   return false;
 }
 
-function rotinasPendentesAprovacao() {
-  const bruto = estado.orqEstado && Array.isArray(estado.orqEstado.rotinas_so)
-    ? estado.orqEstado.rotinas_so
-    : [];
-  return bruto.filter(rotinaPendenteAprovacao);
+export function rotinasPendentesAprovacao(st = null) {
+  const porId = new Map();
+  const doNucleo = st && st.dados && Array.isArray(st.dados.rotinas) ? st.dados.rotinas : [];
+  for (const r of doNucleo) {
+    if (r && r.id != null) porId.set(String(r.id), r);
+  }
+  const doOrq = estado.orqEstado && Array.isArray(estado.orqEstado.rotinas_so) ? estado.orqEstado.rotinas_so : [];
+  for (const r of doOrq) {
+    if (r && r.id != null && !porId.has(String(r.id))) porId.set(String(r.id), r);
+  }
+  return [...porId.values()].filter(rotinaPendenteAprovacao);
+}
+
+function resolverDonoRotina(r) {
+  const direto = txt(r.funcionario_slug || r.agente).replace(/^@/, '');
+  if (direto) return direto;
+  const fid = Number(r.funcionario_id);
+  if (Number.isFinite(fid) && fid > 0 && estado.orqEstado && Array.isArray(estado.orqEstado.funcionarios)) {
+    const f = estado.orqEstado.funcionarios.find((x) => x && Number(x.id) === fid);
+    if (f) return txt(f.slug || f.nome).replace(/^@/, '');
+  }
+  return '';
 }
 
 function cartaoRotinaPendente(v, r) {
-  const nome = txt(r.nome || r.slug || `Rotina #${r.id}`);
-  const cron = txt(r.cron || r.quando);
-  const dono = txt(r.funcionario_slug || r.agente).replace(/^@/, '');
-  const resumo = txt(r.ultimo_resumo || r.descricao || '');
+  const prop = r.proposta && typeof r.proposta === 'object' ? r.proposta : null;
+  const tipoProp = txt(prop && prop.tipo).toLowerCase();
+  const camposProp = prop && prop.campos && typeof prop.campos === 'object' ? prop.campos : null;
+  const nome = txt((camposProp && camposProp.nome) || r.nome || r.slug || `Rotina #${r.id}`);
+  const slug = txt(r.slug);
+  const modo = txt((camposProp && camposProp.modo) || r.modo);
+  const grupo = txt((camposProp && camposProp.grupo) || r.grupo);
+  const cron = txt((camposProp && camposProp.cron) || r.cron || r.quando);
+  const legendaCron = txt(r.legenda_cron);
+  const tetoMin = Number((camposProp && (camposProp.tetoMin ?? camposProp.teto_min)) ?? r.teto_min);
+  const dono = resolverDonoRotina(r);
+  const modelo = txt((camposProp && camposProp.modelo) || r.modelo);
+  const esforco = txt((camposProp && camposProp.esforco) || r.esforco);
+  const notaProp = txt(prop && prop.nota);
+  const resumo = txt((camposProp && camposProp.descricao) || r.descricao || r.ultimo_resumo || '');
+  const mudancas = Array.isArray(r.mudancas) ? r.mudancas.filter(Boolean) : [];
   const pend = Array.isArray(r.pendencias) ? r.pendencias.filter(Boolean) : [];
+  const comando = txt((camposProp && camposProp.comando) || r.comando);
+  const gateCmd = txt((camposProp && (camposProp.gateCmd ?? camposProp.gate_cmd)) || r.gate_cmd);
+  const prompt = txt((camposProp && camposProp.prompt) || r.prompt);
+  const cwd = txt((camposProp && camposProp.cwd) || r.cwd);
+  const cidRaw = (prop && (prop.conversaId ?? prop.conversa_id)) ?? r.conversa_id;
+  const conversaId = Number(cidRaw);
   const erro = h('p.alerta', { role: 'alert', hidden: true });
   let ocupado = false;
+
+  const seloTipo = tipoProp === 'criar'
+    ? 'Nova rotina'
+    : tipoProp === 'atualizar'
+      ? 'Alteração proposta'
+      : 'Rotina pendente';
+
+  const podeEscreverItem = souPessoa() && podeEscrever() && r.pode_escrever !== false;
+  const podeAprovar = podeEscreverItem && r.pode_responder !== false;
+  const podeRecusar = podeEscreverItem && r.pode_recusar !== false;
 
   const cas = () => {
     const c = {};
@@ -2087,14 +2153,16 @@ function cartaoRotinaPendente(v, r) {
 
   const decidir = async (aprovar) => {
     if (ocupado) return;
-    if (!souPessoa() || !podeEscrever()) {
-      erro.textContent = 'Só uma pessoa autorizada pode aprovar rotinas.';
+    if (aprovar ? !podeAprovar : !podeRecusar) {
+      erro.textContent = aprovar && r.exige_admin
+        ? 'Aprovar rotina com script ou comando exige perfil de administrador.'
+        : 'Só uma pessoa autorizada pode aprovar ou recusar rotinas.';
       erro.hidden = false;
       return;
     }
     ocupado = true;
     erro.hidden = true;
-    btAprovar.disabled = true;
+    if (btAprovar) btAprovar.disabled = true;
     if (btRecusar) btRecusar.disabled = true;
     try {
       const rota = aprovar
@@ -2102,12 +2170,20 @@ function cartaoRotinaPendente(v, r) {
         : `/api/orq/rotinas-so/${enc(r.id)}/recusar`;
       const corpo = aprovar ? { ligar: true, ...cas() } : cas();
       await chamar(rota, { metodo: 'POST', corpo, chave: novaChave() });
-      rotinasDecididasLocal.add(String(r.id));
+      const idStr = String(r.id);
+      rotinasDecididasLocal.set(idStr, assinaturaRotina(r));
       r.situacao = aprovar ? 'ativa' : 'recusada';
       r.ligada = aprovar;
       r.pendente = false;
+      r.proposta = null;
+      r.pendencias = [];
+      if (v.n3a && v.n3a.dados && Array.isArray(v.n3a.dados.rotinas)) {
+        v.n3a.dados.rotinas = v.n3a.dados.rotinas.filter((x) => !x || String(x.id) !== idStr);
+        if (v.n3a.rotinasTotalPendentes > 0) v.n3a.rotinasTotalPendentes -= 1;
+      }
       avisar(aprovar ? `Rotina "${nome}" aprovada e ligada.` : `Rotina "${nome}" recusada.`);
       emitir('orq-estado');
+      emitir('n3a-porti');
       emitir('contador');
       v.render();
     } catch (e) {
@@ -2115,37 +2191,74 @@ function cartaoRotinaPendente(v, r) {
       erro.textContent = msg;
       erro.hidden = false;
       avisar(msg, true);
-      btAprovar.disabled = false;
+      if (e && e.status === 409) carregar(v, true);
+      if (btAprovar) btAprovar.disabled = false;
       if (btRecusar) btRecusar.disabled = false;
     } finally {
       ocupado = false;
     }
   };
 
-  const btAprovar = botao('Aprovar rotina', {
+  const btAprovar = podeAprovar ? botao('Aprovar rotina', {
     classe: 'primario pequeno',
     'data-acao': 'porti-aprovar-rotina',
     'data-rotina-id': String(r.id),
-  }, () => decidir(true));
-  const btRecusar = r.pode_recusar !== false ? botao('Recusar', {
+  }, () => decidir(true)) : null;
+  const btRecusar = podeRecusar ? botao('Recusar', {
     classe: 'perigo pequeno',
     'data-acao': 'porti-recusar-rotina',
     'data-rotina-id': String(r.id),
   }, () => decidir(false)) : null;
+  const btChat = Number.isFinite(conversaId) && conversaId > 0
+    ? criarBotaoAbrirChat(resolverSessaoPorConversaId(conversaId) || String(conversaId))
+    : null;
   const btAgenda = botao('Ver na Agenda', {
     classe: 'fantasma pequeno',
     'data-acao': 'porti-rotina-agenda',
-  }, () => emitir('navegar', { vista: 'agenda', subvista: 'rotinas' }));
+  }, () => emitir('navegar', { vista: 'agenda', subvista: modo === 'script' ? 'scripts' : 'rotinas' }));
 
-  return h('article.cartao.perm.n3a-envio', { 'data-rotina-pendente': String(r.id) },
-    h('div.perm-cab',
-      h('span.perm-titulo', `Aprovar rotina: ${nome}`),
-      h('span.selo.vez', 'Rotina pendente'),
-      cron ? h('span.selo.mono', cron) : null,
-      dono ? h('span.apoio', `@${dono}`) : null),
-    resumo ? h('p.perm-desc', resumo) : null,
-    pend.length ? h('p.apoio', `Pendências: ${pend.join(' · ')}`) : null,
-    souPessoa() && podeEscrever() ? h('div.acoes', btAprovar, btRecusar, btAgenda) : h('div.acoes', btAgenda),
+  const metaItens = [];
+  if (slug && slug !== nome) metaItens.push(h('code.mono', slug));
+  if (legendaCron) metaItens.push(h('span', legendaCron));
+  if (grupo) metaItens.push(revelado('span', grupo));
+  if (dono) metaItens.push(h('span', `@${dono}`));
+  if (Number.isFinite(tetoMin) && tetoMin > 0) metaItens.push(h('span', `teto ${tetoMin} min`));
+  if (modelo) metaItens.push(h('span.mono', esforco ? `${modelo} · ${esforco}` : modelo));
+
+  const linhasDet = [];
+  if (cwd) linhasDet.push(h('div.n3a-rotina-det-linha', h('span.apoio', 'Pasta: '), revelado('code.mono', cwd)));
+  if (comando) linhasDet.push(h('div.n3a-rotina-det-linha', h('span.apoio', 'Comando: '), revelado('code.mono', comando)));
+  if (gateCmd) linhasDet.push(h('div.n3a-rotina-det-linha', h('span.apoio', 'Gate: '), revelado('code.mono', gateCmd)));
+  if (prompt) {
+    const pre = h('pre.n3a-rotina-pre');
+    revelarEm(pre, prompt.length > 4000 ? `${prompt.slice(0, 3999)}…` : prompt);
+    linhasDet.push(h('div.n3a-rotina-det-bloco', h('span.apoio', 'Prompt:'), pre));
+  }
+  const detalhes = linhasDet.length
+    ? h('details.n3a-rotina-det', h('summary', 'Ver detalhes técnicos'), h('div.n3a-rotina-det-corpo', linhasDet))
+    : null;
+
+  const notaAdmin = podeEscreverItem && !podeAprovar && r.exige_admin
+    ? h('p.apoio', 'Aprovar rotina com script ou comando exige perfil de administrador.')
+    : null;
+
+  return h('article.cartao.perm.n3a-envio.n3a-rotina-card', {
+    'data-rotina-pendente': String(r.id),
+    'data-rotina-slug': slug,
+  },
+    h('div.perm-cab.n3a-rotina-cab',
+      revelado('span.perm-titulo', nome),
+      h('span.selo.vez', seloTipo),
+      modo ? h('span.selo', modo) : null,
+      cron ? h('span.selo.mono', cron) : null),
+    metaItens.length ? h('div.n3a-rotina-meta.apoio', metaItens) : null,
+    notaProp ? revelado('p.n3a-rotina-nota', notaProp) : null,
+    resumo && resumo !== notaProp ? revelado('p.perm-desc', resumo) : null,
+    mudancas.length ? revelado('p.apoio.n3a-rotina-mudancas', `Alterações: ${mudancas.join(' · ')}`) : null,
+    pend.length ? revelado('p.apoio', `Pendências: ${pend.join(' · ')}`) : null,
+    detalhes,
+    notaAdmin,
+    h('div.acoes.n3a-rotina-acoes', btAprovar, btRecusar, btChat, btAgenda),
     erro);
 }
 
@@ -2294,6 +2407,15 @@ export async function carregar(v, forcar = false, { daPessoa = false } = {}) {
       const { dados } = await chamar(`/api/v1/por-ti/${k}${area}`);
       if (ger !== estado.geracaoArea) return;
       st.dados[k] = Array.isArray(dados[k]) ? dados[k] : Array.isArray(dados.itens) ? dados.itens : [];
+      if (k === 'envios') {
+        st.dados.rotinas = Array.isArray(dados.rotinas) ? dados.rotinas : [];
+        if (Number.isFinite(Number(dados.rotinas_teto)) && Number(dados.rotinas_teto) > 0) {
+          st.rotinasTeto = Number(dados.rotinas_teto);
+        }
+        st.rotinasTotalPendentes = Number.isFinite(Number(dados.rotinas_total_pendentes))
+          ? Math.max(0, Number(dados.rotinas_total_pendentes))
+          : st.dados.rotinas.length;
+      }
       st.situacao[k] = 'ok';
     } catch (e) {
       if (e instanceof ErroApi && (e.status === 404 || e.status === 501)) st.situacao[k] = 'ausente';
@@ -3270,7 +3392,7 @@ export async function dialogoPreferencias(m) {
 function secaoEnvios(v, compacta = false) {
   const st = v.n3a;
   const lista = st.dados.envios.filter(pendenteEnvio);
-  const rotinas = rotinasPendentesAprovacao();
+  const rotinas = rotinasPendentesAprovacao(st);
   if (!lista.length && !rotinas.length) {
     if (compacta) return null;
     if (st.situacao.envios === 'ausente') {
@@ -3278,7 +3400,19 @@ function secaoEnvios(v, compacta = false) {
     }
     return estadoCarga(v, 'envios', 'Nenhum envio esperando', 'Ações externas preparadas por agentes ou apps (e-mail, mensagem, publicação) e rotinas aguardando aprovação esperam aqui a tua confirmação.');
   }
+  const teto = Number.isFinite(st.rotinasTeto) && st.rotinasTeto > 0 ? st.rotinasTeto : 25;
+  const totalPend = Math.max(Number(st.rotinasTotalPendentes) || 0, rotinas.length);
+  const noTeto = rotinas.length > 0 && totalPend >= teto;
+  const faixaRotinas = rotinas.length ? h(`div.n3a-rotinas-faixa${noTeto ? '.teto' : ''}`, {
+    'data-rotinas-resumo': `${totalPend}/${teto}`,
+    role: noTeto ? 'status' : undefined,
+  },
+    h('span.n3a-rotinas-faixa-txt', noTeto
+      ? `Rotinas aguardando aprovação: ${totalPend}/${teto} (teto atingido — aprove ou recuse ao menos uma para liberar novas propostas).`
+      : `${rotinas.length} ${rotinas.length === 1 ? 'rotina aguardando aprovação' : 'rotinas aguardando aprovação'} (${totalPend}/${teto} do teto).`),
+    botao('Ver na Agenda', { classe: 'fantasma pequeno', 'data-acao': 'porti-rotinas-agenda' }, () => emitir('navegar', { vista: 'agenda', subvista: 'rotinas' }))) : null;
   return h('section.n3a-porti-sec', { 'aria-label': 'Envios e rotinas esperando confirmação' },
+    faixaRotinas,
     h('ul.lista', [
       ...rotinas.map((r) => h('li.porti-item', cartaoRotinaPendente(v, r))),
       ...lista.map((e) => h('li.porti-item', cartaoEnvio(v, e))),
