@@ -4,6 +4,7 @@
 
 import { h, botao, limpar, icone } from '../dom.js';
 import { estado, souAdmin, podeEscrever, emitir } from '../estado.js';
+import { resolverIdSessao } from './sessao-id.js';
 import { chamar, novaChave, ErroApi, mensagemAmigavel, enc } from '../api.js';
 import { revelarEm } from '../revelar.js';
 import { avisar } from '../dialogos.js';
@@ -428,14 +429,15 @@ export function trocarUrl(vista, caminho) {
 
 /** Abre a conversa no painel direito (W-9), pelo mesmo tópico que a Caixa usa. */
 export function abrirConversa(id, origem = null) {
-  const s = txt(id);
+  const s = resolverIdSessao(txt(id));
   if (s) emitir('abrir-sessao', { sessao: s, origem });
 }
 
 export function linkConversa(id, rotulo) {
-  const s = txt(id);
+  const bruto = txt(id);
+  const s = resolverIdSessao(bruto);
   if (!s) return null;
-  const b = h('button.n3b-link-conv', { type: 'button', 'data-abrir-sessao': s }, rotulo || `conversa #${s}`);
+  const b = h('button.n3b-link-conv', { type: 'button', 'data-abrir-sessao': s }, rotulo || `conversa #${bruto}`);
   b.addEventListener('click', () => abrirConversa(s, b));
   return b;
 }
