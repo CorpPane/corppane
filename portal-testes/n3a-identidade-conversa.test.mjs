@@ -205,4 +205,149 @@ describe('n3a-identidade-conversa', () => {
     assert.ok(permCab.querySelector('button[data-abrir-sessao="s-pt-1"]'), 'botão Abrir chat promovido ao cabeçalho da permissão');
     assert.equal(art.querySelector('div.acoes'), null, 'rodapé duplicado de Abrir conversa removido');
   });
+
+  test('chips Trabalhando junto mostram @dev-nota com avatar e símbolo do provedor (e título em subchat sem especialista)', async () => {
+    const ma = await import(js('multiAgente.js'));
+    const folha = await import(js('lazy/n3a-conversa-folha.js'));
+
+    E.estado.orqEstado = {
+      funcionarios: [
+        { id: 5, slug: 'dev-nota', nome: 'Dev Nota & notas.dev', aparencia: '{"cor":"esmeralda","olhos":"pixel","acessorio":"bone"}' },
+        { id: 1, slug: 'rev-codigo', nome: 'Revisor de Código & Banco' },
+        { id: 12, slug: 'pesquisador', nome: 'Pesquisador & Radar' },
+      ],
+      conversas: [
+        { id: 105729, sessao: 's-pesq', funcionario_id: 12, titulo: 'Estudar Blood' },
+        { id: 105841, sessao: 's-dev-nota', funcionario_id: 5, titulo: '@dev-nota · Corrigir XML', agente: 'antigravity' },
+        { id: 105842, sessao: 's-rev', funcionario_id: 1, titulo: '@rev-codigo · Revisão', agente: 'codex' },
+        { id: 105772, sessao: 's-blood-1', funcionario_id: null, titulo: 'Blood #01 · minijinja (Jinja2)', agente: 'antigravity' },
+        { id: 105773, sessao: 's-blood-2', funcionario_id: null, titulo: 'Blood #02 · jsonschema', agente: 'claude' },
+      ],
+      trocas: [
+        { origem_conversa_id: 105729, destino_conversa_id: 105842, destino_funcionario_id: 1, tipo: 'revisao', estado: 'devolvida', parecer: 'aprovado', assunto: 'Revisar lote' },
+      ],
+    };
+
+    // Delegados vieram legados sem slug e com nome='antigravity' — deve enriquecer e nunca repetir "Subchat: antigravity"
+    const info = {
+      sessao: 's-pesq',
+      agente: 'antigravity',
+      orq: { conversa_id: 105729, funcionario_slug: 'pesquisador' },
+      equipe: {
+        delegados: [
+          { sessao: 's-dev-nota', slug: null, nome: 'antigravity', papel: 'subchat', agente: 'antigravity', estado: 'concluido' },
+          { sessao: 's-rev', slug: null, nome: 'codex', papel: 'subchat', agente: 'codex', estado: 'concluido' },
+          { sessao: 's-blood-1', slug: null, nome: 'antigravity', papel: 'subchat', agente: 'antigravity', estado: 'concluido', assunto: 'Blood #01 · minijinja (Jinja2)' },
+          { sessao: 's-blood-2', slug: null, nome: 'claude', papel: 'subchat', agente: 'claude', estado: 'trabalhando', assunto: 'Blood #02 · jsonschema' },
+        ],
+      },
+    };
+
+    const colabs = ident.resolverColaboradores(info, { sessaoId: 's-pesq', conversaId: 105729 });
+    assert.equal(colabs.colegas.length, 4);
+
+    const dev = colabs.colegas.find((c) => c.sessao === 's-dev-nota');
+    assert.equal(dev.slug, 'dev-nota');
+    assert.equal(dev.nome, 'Dev Nota & notas.dev');
+    assert.equal(dev.agente, 'antigravity');
+
+    const rev = colabs.colegas.find((c) => c.sessao === 's-rev');
+    assert.equal(rev.slug, 'rev-codigo');
+    assert.equal(rev.papel, 'revisor', 'troca de revisão enriquece papel em vez de ser descartada');
+    assert.equal(rev.parecer, 'aprovado');
+
+    const faixa = ident.criarFaixaColaboradores(colabs, { limite: 2 });
+    assert.ok(faixa);
+    const chipsIniciais = faixa.querySelectorAll('button.n3a-colab-chip[data-acao="abrir-colaborador"]');
+    assert.equal(chipsIniciais.length, 2);
+    const btMais = faixa.querySelector('button[data-acao="colabs-mais"]');
+    assert.ok(btMais, 'mostra botão +2');
+    assert.equal(btMais.textContent, '+2');
+
+    // Expandir inline funciona sem precisar de callback externo
+    btMais.dispatch('click');
+    const chipsTodos = faixa.querySelectorAll('button.n3a-colab-chip[data-acao="abrir-colaborador"]');
+    assert.equal(chipsTodos.length, 4, 'clicar em +2 expande todos os 4 agentes inline');
+    const btMenos = faixa.querySelector('button[data-acao="colabs-menos"]');
+    assert.ok(btMenos, 'mostra botão Mostrar menos após expandir');
+
+    const chipDev = [...chipsTodos].find((b) => b.getAttribute('data-abrir-sessao') === 's-dev-nota');
+    assert.ok(chipDev);
+    assert.equal(chipDev.querySelector('.n3a-colab-nome').textContent, '@dev-nota');
+    assert.doesNotMatch(chipDev.textContent, /Subchat:/i);
+    const avDev = chipDev.querySelector('.n3a-colab-av');
+    assert.ok(avDev && avDev.querySelector('canvas'), 'chip de especialista tem avatar pixelado');
+    const simDevWrap = chipDev.querySelector('.n3a-colab-sim');
+    const simDev = simDevWrap && simDevWrap.querySelector('svg.sim-ag');
+    assert.ok(simDev, 'chip tem símbolo SVG do provedor');
+    assert.equal(simDev.getAttribute('data-sim-agente'), 'antigravity');
+
+    const chipRev = [...chipsTodos].find((b) => b.getAttribute('data-abrir-sessao') === 's-rev');
+    assert.ok(chipRev);
+    assert.match(chipRev.textContent, /Revisor:/);
+    assert.equal(chipRev.querySelector('.n3a-colab-nome').textContent, '@rev-codigo');
+    assert.match(chipRev.textContent, /Aprovado/);
+    assert.equal(chipRev.querySelector('.n3a-colab-sim').querySelector('svg.sim-ag').getAttribute('data-sim-agente'), 'codex');
+
+    const chipBlood = [...chipsTodos].find((b) => b.getAttribute('data-abrir-sessao') === 's-blood-1');
+    assert.ok(chipBlood);
+    assert.equal(chipBlood.querySelector('.n3a-colab-nome').textContent, 'Blood #01 · minijinja (Jinja2)');
+    assert.doesNotMatch(chipBlood.textContent, /Subchat:/i);
+    assert.equal(chipBlood.querySelector('.n3a-colab-sim').querySelector('svg.sim-ag').getAttribute('data-sim-agente'), 'antigravity');
+
+    // Recolher volta para o limite
+    btMenos.dispatch('click');
+    assert.equal(faixa.querySelectorAll('button.n3a-colab-chip[data-acao="abrir-colaborador"]').length, 2);
+
+    // multiAgente.rotuloParticipante também evita exibir nome cru do provedor quando há assunto
+    assert.equal(ma.rotuloParticipante({ slug: 'dev-nota', nome: 'Dev Nota', agente: 'antigravity' }), '@dev-nota');
+    assert.equal(ma.rotuloParticipante({ slug: null, nome: 'antigravity', agente: 'antigravity', assunto: 'Blood #01 · minijinja' }), 'Blood #01 · minijinja');
+    assert.equal(ma.rotuloParticipante({ slug: null, nome: 'antigravity', agente: 'antigravity', assunto: '' }), 'antigravity');
+
+    // Cartão rico de delegado na aba Equipe inclui símbolo do provedor e não repete o assunto
+    const cardSub = folha.criarCartaoDelegadoRico(ma.normalizarEquipe({
+      delegados: [{ sessao: 's-blood-1', slug: null, nome: 'antigravity', agente: 'antigravity', estado: 'concluido', assunto: 'Blood #01 · minijinja' }],
+    }).delegados[0]);
+    const simCard = cardSub.querySelector('.n3a-eq-sim');
+    assert.ok(simCard && simCard.querySelector('svg.sim-ag') && simCard.querySelector('svg.sim-ag').getAttribute('data-sim-agente') === 'antigravity');
+    assert.match(cardSub.querySelector('.n3a-eq-nome').textContent, /Blood #01 · minijinja/);
+    assert.equal(cardSub.querySelector('.n3a-eq-agora'), null, 'não duplica o assunto quando ele já é o título do cartão');
+  });
+
+  test('enriquecerIdentidadeEColaboradoresPorTi troca avatar padrão pelo do especialista na dúvida', () => {
+    const h = dom.h;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      text: async () => '{"ok":true,"cofres":[]}',
+    });
+    try {
+      E.estado.orqEstado = {
+        funcionarios: [{ id: 12, slug: 'pesquisador', nome: 'Pesquisador & Radar' }],
+        conversas: [{ id: 105729, sessao: 's-pesq-duv', funcionario_id: 12 }],
+      };
+      E.estado.sessoes.set('s-pesq-duv', {
+        sessao: 's-pesq-duv',
+        agente: 'antigravity',
+        modelo: 'gemini-4-neon',
+        funcionario: { slug: 'pesquisador', nome: 'Pesquisador & Radar' },
+        orq: { conversa_id: 105729 },
+      });
+      E.estado.orqDuvidas = [{ id: 103353, conversa_id: 105729, pergunta: 'Ok?', estado: 'aberta' }];
+      const avAntigo = h('span.av-casulo.pal-ouro');
+      const permCab = h('div.perm-cab', avAntigo, h('div.perm-id'));
+      const art = h('article.permissao.duvida', { 'data-duvida': '103353' }, permCab);
+      const corpo = h('div', art);
+
+      porti.enriquecerIdentidadeEColaboradoresPorTi({ corpo });
+      const avNovo = permCab.querySelector('.av-casulo');
+      assert.ok(avNovo);
+      assert.notEqual(avNovo, avAntigo, 'substitui avatar genérico coordenador pelo do especialista');
+      assert.ok(String(avNovo.getAttribute('data-n3a-av-seed') || '').startsWith('pesquisador|'));
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

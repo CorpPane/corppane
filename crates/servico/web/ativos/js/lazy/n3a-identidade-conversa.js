@@ -6,15 +6,62 @@
 import { h, icone, limpar } from '../dom.js';
 import { estado, emitir } from '../estado.js';
 import { avisar } from '../dialogos.js';
+import { criarAvatar, definirEstadoAvatar, CHAVES_PALETA, OLHOS, ACESSORIOS } from '../avatar.js';
 import {
   normalizarEquipe, normalizarEstadoMulti, PRIORIDADE_ESTADO, ROTULO_ESTADO_MULTI,
-  ROTULO_PAPEL, rotuloParticipante,
+  ROTULO_PARECER, rotuloParticipante,
 } from '../multiAgente.js';
 import { revelarEm } from '../revelar.js';
 import { txt, rotuloAgenteModelo } from '../util.js';
-import { simboloAgente } from './simbolos-agentes.js';
+import { simboloAgente, garantirCssSimbolos, idDoAgente, GENERICO } from './simbolos-agentes.js';
 
 const limparSlug = (v) => String(v || '').trim().replace(/^@+/, '').toLowerCase();
+
+export function parseAparencia(ap) {
+  if (!ap) return null;
+  if (typeof ap === 'object') return ap;
+  if (typeof ap === 'string' && ap.trim().startsWith('{')) {
+    try {
+      const o = JSON.parse(ap);
+      return o && typeof o === 'object' ? o : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function criarAvatarEspecialista(slug, estadoSessao = 'livre', tamanho = 'xs', ap = null, opcoes = {}) {
+  const id = limparSlug(slug) || 'agente';
+  const casulo = criarAvatar(id, estadoSessao, tamanho, undefined, opcoes);
+  const parsed = parseAparencia(ap);
+  const av = casulo && casulo._av;
+  if (av && parsed) {
+    const paleta = parsed.paleta || parsed.cor;
+    const novo = { ...av.ap };
+    if (CHAVES_PALETA.includes(paleta)) novo.paleta = paleta;
+    if (OLHOS.includes(parsed.olhos)) novo.olhos = parsed.olhos;
+    if (ACESSORIOS.includes(parsed.acessorio)) novo.acessorio = parsed.acessorio;
+    av.ap = novo;
+    definirEstadoAvatar(casulo, estadoSessao, opcoes);
+  }
+  return casulo;
+}
+
+function ehNomeSoProvedor(nome, agente) {
+  const n = String(nome || '').trim().toLowerCase();
+  if (!n) return true;
+  const ag = String(agente || '').trim().toLowerCase();
+  if (ag && n === ag) return true;
+  const id = idDoAgente(n);
+  return Boolean(id && id !== GENERICO);
+}
+
+function funcionarioDeTitulo(titulo, funcsOrq) {
+  const m = String(titulo || '').trim().match(/^@([a-z0-9][a-z0-9_-]{0,63})(?=[\s·:,-]|$)/i);
+  if (!m) return null;
+  return buscarFuncionario(m[1], funcsOrq);
+}
 
 function conversaIdNum(v) {
   if (v === null || v === undefined || v === '') return 0;
@@ -132,6 +179,10 @@ export function resolverIdentidadeConversa(info = null, extras = {}) {
   const idCopia = conversaId > 0 ? `#${conversaId}` : sessaoId;
   const idRotulo = conversaId > 0 ? `#${conversaId}` : (sessaoId ? sessaoId.slice(0, 8) : '');
   const titulo = txt(base.titulo || ses.titulo || convOrq.titulo || extras.titulo).trim();
+  const aparencia = parseAparencia(
+    (funcObj && funcObj.aparencia)
+    || (ses.funcionario && typeof ses.funcionario === 'object' ? ses.funcionario.aparencia : null),
+  );
 
   return {
     conversaId,
@@ -141,6 +192,7 @@ export function resolverIdentidadeConversa(info = null, extras = {}) {
     especialistaNome,
     especialistaSlug,
     especialistaCargo,
+    aparencia,
     agente,
     modelo,
     modeloCurto: rotMod.texto,
@@ -153,9 +205,86 @@ function prioridadeColab(c) {
   return PRIORIDADE_ESTADO[c.estado] ?? 4;
 }
 
+function enriquecerColab(col, lig) {
+  const sid = txt(col.sessao).trim();
+  let cid = conversaIdNum(col.conversaId);
+  const sesAlvo = sid ? (estado.sessoes.get(sid) || null) : null;
+  if (!cid && sesAlvo && sesAlvo.orq) cid = conversaIdNum(sesAlvo.orq.conversa_id);
+  let convAlvo = cid ? lig.conversasOrq.find((c) => c && conversaIdNum(c.id) === cid) : null;
+  if (!convAlvo && sid) {
+    convAlvo = lig.conversasOrq.find((c) => c && txt(c.sessao).trim() === sid) || null;
+    if (convAlvo && !cid) cid = conversaIdNum(convAlvo.id);
+  }
+  const sidEf = sid || txt(convAlvo && convAlvo.sessao).trim();
+  const sesEf = sesAlvo || (sidEf ? (estado.sessoes.get(sidEf) || null) : null);
+
+  const assunto = txt(col.assunto || (convAlvo && convAlvo.titulo) || (sesEf && sesEf.titulo)).trim();
+  const funcSes = sesEf && sesEf.funcionario && typeof sesEf.funcionario === 'object' ? sesEf.funcionario : null;
+  const funcObj = funcSes
+    || buscarFuncionario(
+      col.slug
+      || (sesEf && sesEf.orq && sesEf.orq.funcionario_slug)
+      || (convAlvo && convAlvo.funcionario_id)
+      || col.funcionarioId,
+      lig.funcsOrq,
+    )
+    || funcionarioDeTitulo(assunto, lig.funcsOrq);
+
+  const slug = limparSlug(
+    col.slug
+    || (funcObj && funcObj.slug)
+    || (typeof (sesEf && sesEf.funcionario) === 'string' ? sesEf.funcionario : '')
+    || (sesEf && sesEf.orq && sesEf.orq.funcionario_slug)
+    || '',
+  );
+  const agente = txt(col.agente || (sesEf && sesEf.agente) || (convAlvo && convAlvo.agente)).trim();
+  const modelo = txt(col.modelo || (sesEf && sesEf.modelo) || (convAlvo && convAlvo.modelo)).trim();
+  const nomeBruto = txt(col.nome).trim();
+  const nomeFunc = txt(funcObj && funcObj.nome).trim();
+  const nome = nomeFunc
+    || (!ehNomeSoProvedor(nomeBruto, agente) ? nomeBruto : '')
+    || (slug ? `@${slug}` : '');
+  const aparencia = parseAparencia(
+    col.aparencia
+    || (funcObj && funcObj.aparencia)
+    || (funcSes && funcSes.aparencia),
+  );
+
+  return {
+    ...col,
+    sessao: sidEf,
+    conversaId: cid,
+    slug,
+    nome,
+    agente,
+    modelo,
+    assunto,
+    aparencia,
+  };
+}
+
+function mesclarColab(alvo, extra) {
+  if (!alvo || !extra) return alvo;
+  if (!alvo.sessao && extra.sessao) alvo.sessao = extra.sessao;
+  if (!alvo.conversaId && extra.conversaId) alvo.conversaId = extra.conversaId;
+  if (!alvo.slug && extra.slug) alvo.slug = extra.slug;
+  if ((!alvo.nome || ehNomeSoProvedor(alvo.nome, alvo.agente)) && extra.nome && !ehNomeSoProvedor(extra.nome, extra.agente)) {
+    alvo.nome = extra.nome;
+  } else if (!alvo.nome && extra.nome) {
+    alvo.nome = extra.nome;
+  }
+  if (!alvo.agente && extra.agente) alvo.agente = extra.agente;
+  if (!alvo.modelo && extra.modelo) alvo.modelo = extra.modelo;
+  if (!alvo.assunto && extra.assunto) alvo.assunto = extra.assunto;
+  if (!alvo.aparencia && extra.aparencia) alvo.aparencia = extra.aparencia;
+  if (!alvo.parecer && extra.parecer) alvo.parecer = extra.parecer;
+  if (extra.papel === 'revisor' && alvo.papel !== 'principal') alvo.papel = 'revisor';
+  return alvo;
+}
+
 /**
  * Reúne o agente principal (`equipe.mae` ou origem de troca) e colegas trabalhando
- * em conjunto (`equipe.delegados` + `estado.orqEstado.trocas`), deduplicados.
+ * em conjunto (`equipe.delegados` + `estado.orqEstado.trocas`), deduplicados e enriquecidos.
  */
 export function resolverColaboradores(info = null, extras = {}) {
   const base = info && typeof info === 'object' ? info : {};
@@ -175,35 +304,49 @@ export function resolverColaboradores(info = null, extras = {}) {
   if (eq.mae && eq.mae.sessao !== meuSid) {
     const sesMae = estado.sessoes.get(eq.mae.sessao) || null;
     const cidMae = conversaIdNum(sesMae && sesMae.orq && sesMae.orq.conversa_id);
-    principal = {
+    principal = enriquecerColab({
       papel: 'principal',
       sessao: eq.mae.sessao,
       conversaId: cidMae,
       slug: eq.mae.slug || '',
-      nome: eq.mae.nome || (eq.mae.slug ? `@${eq.mae.slug}` : txt(eq.mae.titulo, 'Principal')),
+      nome: eq.mae.nome || '',
       agente: txt(eq.mae.agente || (sesMae && sesMae.agente)),
       estado: sesMae ? normalizarEstadoMulti(sesMae.estado) : 'trabalhando',
       assunto: txt(eq.mae.titulo),
       parecer: '',
-    };
+    }, lig);
   }
 
   const colegas = [];
-  const vistos = new Set();
-  if (meuSid) vistos.add(`s:${meuSid}`);
-  if (meuCid) vistos.add(`c:${meuCid}`);
-  if (principal && principal.sessao) vistos.add(`s:${principal.sessao}`);
-  if (principal && principal.conversaId) vistos.add(`c:${principal.conversaId}`);
+  const porChave = new Map();
+  const registrarIndices = (col) => {
+    if (col.sessao) porChave.set(`s:${col.sessao}`, col);
+    if (col.conversaId) porChave.set(`c:${col.conversaId}`, col);
+    if (!col.sessao && !col.conversaId && col.slug) porChave.set(`f:${col.slug}`, col);
+  };
+  const ehPropria = (col) => Boolean((meuSid && col.sessao === meuSid) || (meuCid && col.conversaId === meuCid));
+  const ehPrincipalItem = (col) => Boolean(
+    principal && ((principal.sessao && col.sessao === principal.sessao) || (principal.conversaId && col.conversaId === principal.conversaId)),
+  );
 
-  const adicionar = (col) => {
-    const kS = col.sessao ? `s:${col.sessao}` : '';
-    const kC = col.conversaId ? `c:${col.conversaId}` : '';
-    const kF = !kS && !kC && col.slug ? `f:${col.slug}` : '';
-    if ((kS && vistos.has(kS)) || (kC && vistos.has(kC)) || (kF && vistos.has(kF))) return;
-    if (kS) vistos.add(kS);
-    if (kC) vistos.add(kC);
-    if (kF) vistos.add(kF);
+  const adicionar = (bruto) => {
+    const col = enriquecerColab(bruto, lig);
+    if (ehPropria(col)) return;
+    if (ehPrincipalItem(col)) {
+      mesclarColab(principal, col);
+      return;
+    }
+    const existente = (col.sessao && porChave.get(`s:${col.sessao}`))
+      || (col.conversaId && porChave.get(`c:${col.conversaId}`))
+      || (!col.sessao && !col.conversaId && col.slug && porChave.get(`f:${col.slug}`))
+      || null;
+    if (existente) {
+      mesclarColab(existente, col);
+      registrarIndices(existente);
+      return;
+    }
     colegas.push(col);
+    registrarIndices(col);
   };
 
   for (const d of eq.delegados) {
@@ -214,6 +357,7 @@ export function resolverColaboradores(info = null, extras = {}) {
       slug: d.slug || '',
       nome: d.nome || rotuloParticipante(d),
       agente: txt(d.agente),
+      modelo: txt(d.modelo),
       estado: d.estado || 'parou',
       assunto: txt(d.assunto),
       parecer: txt(d.parecer),
@@ -241,25 +385,21 @@ export function resolverColaboradores(info = null, extras = {}) {
       const convAlvo = alvoCid ? lig.conversasOrq.find((c) => c && conversaIdNum(c.id) === alvoCid) : null;
       const sidAlvo = txt(convAlvo && convAlvo.sessao).trim();
       const sesAlvo = sidAlvo ? (estado.sessoes.get(sidAlvo) || null) : null;
-      const fAlvo = buscarFuncionario(alvoFuncId || (convAlvo && convAlvo.funcionario_id), lig.funcsOrq);
-      const slugAlvo = limparSlug((fAlvo && fAlvo.slug) || (sesAlvo && sesAlvo.funcionario && sesAlvo.funcionario.slug));
-      const nomeAlvo = txt(fAlvo && fAlvo.nome).trim() || (slugAlvo ? `@${slugAlvo}` : (alvoCid ? `Conversa #${alvoCid}` : 'Especialista'));
       const est = normalizarEstadoMulti(tr.estado || (sesAlvo && sesAlvo.estado) || 'parou');
-      const item = {
+      const item = enriquecerColab({
         papel: tr.tipo === 'revisao' ? 'revisor' : comoPrincipal ? 'principal' : 'delegado',
         sessao: sidAlvo,
         conversaId: alvoCid,
-        slug: slugAlvo,
-        nome: nomeAlvo,
+        funcionarioId: alvoFuncId || (convAlvo && convAlvo.funcionario_id) || null,
+        slug: '',
+        nome: '',
         agente: txt((sesAlvo && sesAlvo.agente) || (convAlvo && convAlvo.agente)),
         estado: est,
         assunto: txt(tr.assunto || (convAlvo && convAlvo.titulo)),
         parecer: txt(tr.parecer),
-      };
+      }, lig);
       if (comoPrincipal && !principal) {
-        principal = item;
-        if (item.sessao) vistos.add(`s:${item.sessao}`);
-        if (item.conversaId) vistos.add(`c:${item.conversaId}`);
+        if (!ehPropria(item)) principal = item;
       } else {
         adicionar(item);
       }
@@ -267,7 +407,7 @@ export function resolverColaboradores(info = null, extras = {}) {
   }
 
   colegas.sort((a, b) => prioridadeColab(a) - prioridadeColab(b)
-    || String(a.slug || a.nome).localeCompare(String(b.slug || b.nome)));
+    || String(a.slug || a.nome || a.assunto || '').localeCompare(String(b.slug || b.nome || b.assunto || '')));
 
   return { principal, colegas };
 }
@@ -347,26 +487,60 @@ const CLASSE_LED_MULTI = {
   concluido: 'estado-livre',
 };
 
+const ESTADO_CANVAS_COLAB = {
+  trabalhando: 'rodando',
+  esperando: 'esperando_permissao',
+  enfileirado: 'esperando_permissao',
+  erro: 'erro',
+  travada: 'erro',
+  concluido: 'livre',
+  parou: 'dormindo',
+};
+
+function rotuloChipColaborador(col) {
+  if (col.slug) return `@${col.slug}`;
+  const nome = txt(col.nome).trim();
+  if (nome && !ehNomeSoProvedor(nome, col.agente)) return nome;
+  const assunto = txt(col.assunto).trim();
+  if (assunto) return assunto;
+  if (col.conversaId > 0) return `Subchat #${col.conversaId}`;
+  return nome || txt(col.agente, 'Agente');
+}
+
 function chipColaborador(col, { ehPrincipal = false, aoAbrir = null } = {}) {
+  garantirCssSimbolos();
   const est = normalizarEstadoMulti(col.estado);
-  const estTxt = ROTULO_ESTADO_MULTI[est] || est;
+  const estTxt = (est === 'concluido' && col.parecer && ROTULO_PARECER[col.parecer])
+    ? ROTULO_PARECER[col.parecer]
+    : (ROTULO_ESTADO_MULTI[est] || est);
+  const rotulo = rotuloChipColaborador(col);
   const quem = col.nome && col.slug && limparSlug(col.nome) !== col.slug
     ? `${col.nome} (@${col.slug})`
-    : (col.slug ? `@${col.slug}` : txt(col.nome, 'Agente'));
+    : rotulo;
   const papelTxt = ehPrincipal
     ? 'Principal'
-    : (col.papel === 'revisor' || col.papel === 'subchat' ? (ROTULO_PAPEL[col.papel] || '') : '');
+    : (col.papel === 'revisor' ? 'Revisor' : '');
+  const assuntoDica = col.assunto && col.assunto !== rotulo ? col.assunto : '';
   const dica = [
     papelTxt ? `${papelTxt}: ${quem}` : quem,
     estTxt,
-    col.assunto,
+    assuntoDica,
   ].filter(Boolean).join(' · ');
+  const avEl = col.slug
+    ? h('span.n3a-colab-av', { 'aria-hidden': 'true' },
+      criarAvatarEspecialista(col.slug, ESTADO_CANVAS_COLAB[est] || 'livre', 'xs', col.aparencia, { animar: false, semSelo: true }))
+    : null;
+  const simEl = col.agente
+    ? h('span.n3a-colab-sim', { 'aria-hidden': 'true' }, simboloAgente(col.agente, { tamanho: 16 }))
+    : null;
   const filhos = [
     h(`span.led.${CLASSE_LED_MULTI[est] || 'estado-dormindo'}`, { 'aria-hidden': 'true' }),
+    avEl,
+    simEl,
     ehPrincipal ? h('span.n3a-colab-papel', 'Principal:') : (papelTxt ? h('span.n3a-colab-papel', `${papelTxt}:`) : null),
     (() => {
       const sp = h('span.n3a-colab-nome');
-      revelarEm(sp, col.slug ? `@${col.slug}` : txt(col.nome, 'Agente'));
+      revelarEm(sp, rotulo);
       return sp;
     })(),
     h('span.n3a-colab-est', estTxt),
@@ -376,6 +550,7 @@ function chipColaborador(col, { ehPrincipal = false, aoAbrir = null } = {}) {
       type: 'button',
       'data-acao': 'abrir-colaborador',
       'data-abrir-sessao': col.sessao,
+      'data-colab-slug': col.slug || '',
       title: `${dica} · Clique para abrir`,
       'aria-label': `${dica}. Abrir conversa`,
     }, filhos);
@@ -386,7 +561,10 @@ function chipColaborador(col, { ehPrincipal = false, aoAbrir = null } = {}) {
     });
     return bt;
   }
-  return h(`span.n3a-colab-chip${ehPrincipal ? '.principal' : ''}.${est}`, { title: dica }, filhos);
+  return h(`span.n3a-colab-chip${ehPrincipal ? '.principal' : ''}.${est}`, {
+    'data-colab-slug': col.slug || '',
+    title: dica,
+  }, filhos);
 }
 
 /**
@@ -399,26 +577,54 @@ export function criarFaixaColaboradores(
 ) {
   const lista = Array.isArray(colegas) ? colegas : [];
   if (!principal && !lista.length) return null;
-  const vis = lista.slice(0, Math.max(1, limite));
-  const resto = lista.length - vis.length;
-  const chips = [];
-  if (principal) chips.push(chipColaborador(principal, { ehPrincipal: true, aoAbrir }));
-  for (const col of vis) chips.push(chipColaborador(col, { ehPrincipal: false, aoAbrir }));
-  if (resto > 0) {
-    const btMais = h('button.n3a-colab-chip.mais', {
-      type: 'button',
-      'data-acao': 'colabs-mais',
-      'aria-label': `Ver mais ${resto} agentes`,
-    }, `+${resto}`);
-    btMais.addEventListener('click', (e) => {
-      if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
-      if (typeof aoExpandir === 'function') aoExpandir(btMais, e);
-    });
-    chips.push(btMais);
-  }
+  const maxVis = Math.max(1, limite);
+  const contLista = h('div.n3a-colabs-lista');
+  let expandido = false;
+
+  const desenhar = () => {
+    const vis = expandido ? lista : lista.slice(0, maxVis);
+    const resto = lista.length - vis.length;
+    const chips = [];
+    if (principal) chips.push(chipColaborador(principal, { ehPrincipal: true, aoAbrir }));
+    for (const col of vis) chips.push(chipColaborador(col, { ehPrincipal: false, aoAbrir }));
+    if (resto > 0) {
+      const btMais = h('button.n3a-colab-chip.mais', {
+        type: 'button',
+        'data-acao': 'colabs-mais',
+        'aria-expanded': 'false',
+        'aria-label': `Ver mais ${resto} ${resto === 1 ? 'agente' : 'agentes'}`,
+      }, `+${resto}`);
+      btMais.addEventListener('click', (e) => {
+        if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+        if (typeof aoExpandir === 'function') {
+          aoExpandir(btMais, e);
+        } else {
+          expandido = true;
+          desenhar();
+        }
+      });
+      chips.push(btMais);
+    } else if (expandido && lista.length > maxVis) {
+      const btMenos = h('button.n3a-colab-chip.mais', {
+        type: 'button',
+        'data-acao': 'colabs-menos',
+        'aria-expanded': 'true',
+        'aria-label': 'Mostrar menos agentes',
+      }, 'Mostrar menos');
+      btMenos.addEventListener('click', (e) => {
+        if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+        expandido = false;
+        desenhar();
+      });
+      chips.push(btMenos);
+    }
+    limpar(contLista, chips);
+  };
+
+  desenhar();
   return h('div.n3a-colabs-bar', { 'data-n3a-colabs': '1', role: 'group', 'aria-label': rotulo },
     h('span.n3a-colabs-rot', rotulo),
-    h('div.n3a-colabs-lista', chips));
+    contLista);
 }
 
 /** Limpa um slot preservando referência nula de forma segura. */

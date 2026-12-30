@@ -2999,7 +2999,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/caixa-quadro.css",
-        "7e4a206a57f1150be6f855c4d009deef1743999f9de4375eb716bd4a59542734",
+        "6e3476448e391851203ab27b2df286e298d1a382a6a0bcefa10a7e69226563e2",
     ),
     (
         "ativos/css/lazy/codigo.css",
@@ -3043,7 +3043,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3a-conversa-folha.css",
-        "a0b3a6b89a171557bbfef948a1fbe576e7d66d413111578762f89d2cd1d0e350",
+        "c33e2edb61ef93d23a5da8fdc5158b113f8feaa712bae1b7edaaf0d42e98fbef",
     ),
     (
         "ativos/css/lazy/n3a-lembrete.css",
@@ -3063,7 +3063,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3a-topo.css",
-        "c0767d74a4dad5b7f1cad14c5c64d8fa08b1907645688bcf6b26edeb8740ed8c",
+        "8f382b9e4f518c8df1101b4135a5196d7e674f2b7cdc0feb8264789d0f0f83c1",
     ),
     (
         "ativos/css/lazy/n3a.css",
@@ -3155,7 +3155,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/proxies.css",
-        "e3d26e5c3182ab5f7b2495fd7bba30506194f2942af12a3c0c3fd08a3e976599",
+        "2e9dc040eabaf6c6b7c5e34e6bbdb3f1ff95e170eb3faf1e5b280efca55c0aa3",
     ),
     (
         "ativos/css/lazy/servidores.css",
@@ -3279,7 +3279,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/caixa-quadro.js",
-        "2785b5e080766b56a5167734e962794773d5b4bdae7d724e4a590f769ad12f17",
+        "8608a682c1f8abab8256e0f9883794e8a189f2303e6a42db17ee585785cdb5ef",
     ),
     (
         "ativos/js/lazy/colab-painel.js",
@@ -3375,7 +3375,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-conversa-folha.js",
-        "f98631087feacdb4f86dfa06bac30e378c92db739246b0e2b576bba1445db1b9",
+        "38e8bbf597e19428d1bac6f2d069c418a09de793b3cc1f1a7a6ae486e6931a26",
     ),
     (
         "ativos/js/lazy/n3a-conversa.js",
@@ -3411,7 +3411,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-identidade-conversa.js",
-        "ba92a2e2b101fec670a45ce99018317a6be4222bfdb46f879ff24b55d4cf800f",
+        "6d4651f27dd4af4a2400af38c43cc6e14f141fcff6a9e059f32cbd83470ded63",
     ),
     (
         "ativos/js/lazy/n3a-leitor-md.js",
@@ -3443,7 +3443,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "9c8493dece19603c8b267a5810de8b9f84259c46b3a662dd37e2404082a751f4",
+        "5208057424a47c88139619032506e7e40820515e57740d0aef3cbff9a9127e82",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
@@ -3619,7 +3619,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/proxies-painel.js",
-        "ff6fb51b4f6171035f747cb87095f135705441a1c8bea7e2a6fb611960a2acb5",
+        "21bd3b72ea959d38561355282764c98a9b5b8947e1ea6ba64292df30ce147d82",
     ),
     (
         "ativos/js/lazy/realce-codigo.js",
@@ -3679,7 +3679,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/multiAgente.js",
-        "7740ad56db990e75930958857d352665e4356b783c32a86214a4047fa29907f5",
+        "eca1e79a5afab46d5056e115ffca20fff5aed87513920cf8ded6328a73b65190",
     ),
     (
         "ativos/js/painelLateral.js",

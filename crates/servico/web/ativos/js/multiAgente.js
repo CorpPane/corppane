@@ -50,17 +50,34 @@ const truncar = (s, max) => { const t = String(s || '').trim(); return t.length 
 const numInt = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.floor(Number(v)) : 0);
 const ts = (d) => Date.parse(d.atualizado_em || d.criado_em) || 0;
 
+const PROVEDORES_AGENTE = new Set(['antigravity', 'claude', 'codex', 'grok', 'opencode', 'deepseek', 'gemini']);
+const ehNomeProvedor = (nome, agente) => {
+  const n = String(nome || '').trim().toLowerCase();
+  if (!n) return true;
+  const a = String(agente || '').trim().toLowerCase();
+  return (Boolean(a) && n === a) || PROVEDORES_AGENTE.has(n);
+};
+
 export const chaveAvatarParticipante = (d) => (d && typeof d === 'object' ? limparSlug(d.slug) || txt(d.agente).trim() || txt(d.sessao).trim() || 'agente' : 'agente');
 export function rotuloParticipante(d) {
   if (!d || typeof d !== 'object') return 'Agente';
   const slug = limparSlug(d.slug);
   if (slug) return `@${slug}`;
-  return txt(d.nome).trim() || txt(d.agente).trim() || (d.sessao ? (d.papel === 'subchat' ? `sub ${d.sessao.slice(0, 10)}` : d.sessao.slice(0, 12)) : 'Agente');
+  const nome = txt(d.nome).trim();
+  if (nome && !ehNomeProvedor(nome, d.agente)) return nome;
+  const assunto = txt(d.assunto).trim();
+  if (assunto) return truncar(assunto, 40);
+  return nome || txt(d.agente).trim() || (d.sessao ? (d.papel === 'subchat' ? `sub ${d.sessao.slice(0, 10)}` : d.sessao.slice(0, 12)) : 'Agente');
 }
 export function rotuloMae(mae) {
   if (!mae || typeof mae !== 'object') return '';
   const slug = limparSlug(mae.slug);
-  return slug ? `@${slug}` : (txt(mae.nome).trim() || txt(mae.agente).trim() || txt(mae.sessao).trim());
+  if (slug) return `@${slug}`;
+  const nome = txt(mae.nome).trim();
+  if (nome && !ehNomeProvedor(nome, mae.agente)) return nome;
+  const tit = txt(mae.titulo).trim();
+  if (tit) return truncar(tit, 36);
+  return nome || txt(mae.agente).trim() || txt(mae.sessao).trim();
 }
 
 function compararDelegados(a, b) {
@@ -150,7 +167,7 @@ export function tooltipParticipante(d) {
   const quem = d.nome && d.slug ? `${d.nome} (@${d.slug})` : rotuloParticipante(d);
   const est = d.superada ? 'Tentativa anterior' : (d.estado === 'concluido' && d.parecer ? ROTULO_PARECER[d.parecer] : ROTULO_ESTADO_MULTI[d.estado]);
   const linhas = [`${quem} · ${ROTULO_PAPEL[d.papel] || 'Delegado'} · ${est}`];
-  if (d.assunto) linhas.push(truncar(d.assunto, 84));
+  if (d.assunto && d.assunto !== quem) linhas.push(truncar(d.assunto, 84));
   if (d.sessao) linhas.push('Clique para abrir conversa');
   else if (d.modelo) linhas.push(truncar(modeloCurto(d.agente, d.modelo), 60));
   return linhas.slice(0, 3).join('\n');

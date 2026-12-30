@@ -12,6 +12,7 @@ import {
 import { revelarEm } from '../revelar.js';
 import { txt } from '../util.js';
 import { criarSeloAcessoTotal } from './n3a-topo-conversa.js';
+import { simboloAgente, garantirCssSimbolos } from './simbolos-agentes.js';
 
 const LIMITE_VISIVEL = 4;
 
@@ -404,8 +405,14 @@ export function criarCartaoDelegadoRico(d, { animar = true, mae = null, aoAbrir 
     : (d.estado === 'concluido' && d.parecer ? ROTULO_PARECER[d.parecer] : (ROTULO_ESTADO_MULTI[d.estado] || d.estado));
   const parCls = d.estado === 'concluido' && d.parecer ? `.ma-par-${d.parecer}` : '';
 
+  const rotulo = rotuloParticipante(d);
   const nomeEl = h('span.n3a-eq-nome');
-  revelarEm(nomeEl, `${d.nivel >= 2 ? '↳ ' : ''}${rotuloParticipante(d)}`);
+  revelarEm(nomeEl, `${d.nivel >= 2 ? '↳ ' : ''}${rotulo}`);
+
+  if (d.agente) garantirCssSimbolos();
+  const simEl = d.agente
+    ? h('span.n3a-eq-sim', { 'aria-hidden': 'true' }, simboloAgente(d.agente, { tamanho: 16 }))
+    : null;
 
   const cobr = Number(d.cobrancas) > 0
     ? h('span.n3a-eq-cobr', `${Math.floor(Number(d.cobrancas))} ${Math.floor(Number(d.cobrancas)) === 1 ? 'cobrança' : 'cobranças'}`)
@@ -417,6 +424,7 @@ export function criarCartaoDelegadoRico(d, { animar = true, mae = null, aoAbrir 
 
   const topo = h('div.n3a-eq-topo',
     criarAvatarMultiAgente(d, { tamanho: 'pp', animar: animar && !d.superada }),
+    simEl,
     nomeEl,
     seloAcesso,
     cobr,
@@ -434,7 +442,9 @@ export function criarCartaoDelegadoRico(d, { animar = true, mae = null, aoAbrir 
     );
   }
 
-  const linhaViva = txt(d.agora_faz).trim() || txt(d.assunto).trim();
+  const agoraTxt = txt(d.agora_faz).trim();
+  const assuntoTxt = txt(d.assunto).trim();
+  const linhaViva = agoraTxt || (assuntoTxt && assuntoTxt !== rotulo ? assuntoTxt : '');
   let elAgora = null;
   if (linhaViva) {
     elAgora = h('div.n3a-eq-agora', { 'data-agora-faz': d.agora_faz ? '1' : '0' });

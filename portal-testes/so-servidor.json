@@ -1326,7 +1326,15 @@
       "dono": "proxies_rotas"
     },
     {
+      "op": "POST /api/v1/conexoes/proxies/{id}/credenciais",
+      "dono": "proxies_rotas"
+    },
+    {
       "op": "POST /api/v1/conexoes/proxies/{id}/testar",
+      "dono": "proxies_rotas"
+    },
+    {
+      "op": "POST /api/v1/conexoes/proxies/exportar",
       "dono": "proxies_rotas"
     },
     {

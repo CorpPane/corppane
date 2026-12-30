@@ -263,9 +263,21 @@ button.n3a-eq-card:hover {
 .n3a-eq-topo {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 8px;
+  flex-wrap: nowrap;
+  gap: 6px;
   min-width: 0;
+}
+
+.n3a-eq-sim {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: var(--texto-2);
+}
+.n3a-eq-sim .sim-ag {
+  width: 14px;
+  height: 14px;
+  min-width: 14px;
 }
 
 .n3a-eq-nome {
@@ -275,7 +287,7 @@ button.n3a-eq-card:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 0;
 }
 
 .n3a-eq-selo {
