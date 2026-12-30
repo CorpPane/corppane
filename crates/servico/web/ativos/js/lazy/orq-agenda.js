@@ -366,6 +366,9 @@ export class VistaAgenda {
       this.n3b.c6Filtro = 'todos';
       this.n3b.c6AprovandoId = null;
       if (this.n3b.c6Rodando instanceof Set) this.n3b.c6Rodando.clear();
+      this.n3b.paginas = {};
+      this.n3b.filtrosPag = {};
+      this.n3b.abertos = {};
       if (this.n3b.c6Dlg && this.n3b.c6Dlg.open) {
         try { this.n3b.c6Dlg.close(); } catch { /* */ }
       }
@@ -777,14 +780,20 @@ export class VistaAgenda {
       await this.carregarSubvista('agendados', true, { silencioso: true });
     });
 
-    const lista = this.estadoLista(this.situacao.agendados, 'Agendamentos (/api/orq/agendados)', () => (!itens.length
-      ? estadoVazio(
-        'ag-vazio',
-        'Nenhum agendamento ativo',
-        'Disparos programados de conversas aparecem aqui.',
-        !ehSoApps() ? botao('Explorar ideias prontas', { classe: 'fantasma pequeno', icone: 'ideias', 'data-acao': 'agenda-explorar-ideias' }, () => emitir('navegar', { vista: 'ideias' })) : null,
-      )
-      : h('div.lista', itens.map((a) => {
+    const lista = this.estadoLista(this.situacao.agendados, 'Agendamentos (/api/orq/agendados)', () => {
+      if (!itens.length) {
+        return estadoVazio(
+          'ag-vazio',
+          'Nenhum agendamento ativo',
+          'Disparos programados de conversas aparecem aqui.',
+          !ehSoApps() ? botao('Explorar ideias prontas', { classe: 'fantasma pequeno', icone: 'ideias', 'data-acao': 'agenda-explorar-ideias' }, () => emitir('navegar', { vista: 'ideias' })) : null,
+        );
+      }
+      const pag = N3.paginarLista(this, 'agendados', itens, {
+        porPagina: N3.POR_PAGINA_AGENDADOS,
+        rotulo: 'agendamentos',
+      });
+      return h('div.lista', pag.fatia.map((a) => {
         const est = txt(ler(a, 'estado', 'situacao'), a.ligada === false ? 'pausada' : 'agendado');
         const q = ler(a, 'quando', 'proxima_em');
         const rotQuando = Number.isFinite(paraMs(q)) ? rotuloTempo(q) : txt(q);
@@ -817,7 +826,8 @@ export class VistaAgenda {
             }, 'Agendamento cancelado.'))),
           ),
         ));
-      }))));
+      }), pag.barra);
+    });
     return h('div.lista', N3.introAgendados(), form, lista, this.situacao.agendados === 'ok' ? N3.disparosRecentes(this) : null);
   }
 
@@ -850,9 +860,13 @@ export class VistaAgenda {
     });
   }
 
-  renderExecucoes(execs) {
+  renderExecucoes(execs, rotinaId = '') {
     if (!execs.length) return h('p.apoio', 'Nenhuma execução registrada ainda.');
-    return h('ul.orq-mini-lista', { 'aria-label': 'Execuções da rotina' }, execs.map((ex) => {
+    const pag = N3.paginarLista(this, `execucoes-${txt(rotinaId, 'geral')}`, execs, {
+      porPagina: N3.POR_PAGINA_EXECUCOES,
+      rotulo: 'execuções da rotina',
+    });
+    const ul = h('ul.orq-mini-lista', { 'aria-label': 'Execuções da rotina' }, pag.fatia.map((ex) => {
       const inicio = rotuloTempo(ler(ex, 'inicio', 'iniciado_em', 'criado_em'));
       const dur = Number(ex.duracao_ms);
       const linha = ultimaLinha(ler(ex, 'cauda_log', 'resumo'));
@@ -865,6 +879,7 @@ export class VistaAgenda {
         linha ? h('span.mono', linha) : null,
       );
     }));
+    return pag.barra ? h('div.lista', ul, pag.barra) : ul;
   }
 
   renderRotinasOuScripts(ehScript) {
@@ -944,6 +959,7 @@ export class VistaAgenda {
             botao(execs ? 'Ocultar execuções' : 'Execuções', { classe: 'fantasma pequeno', 'aria-expanded': execs ? 'true' : 'false' }, async () => {
               if (execs) {
                 this.execucoesPorRotina.delete(r.id);
+                delete N3.ui(this).paginas[`execucoes-${txt(r.id, 'geral')}`];
                 this.render();
                 return;
               }
@@ -983,14 +999,24 @@ export class VistaAgenda {
             pendente && r.pode_recusar !== false ? this.so(botao('Recusar', { classe: 'perigo pequeno' }, this.acao(() => api.orqRecusarRotinaSo(r.id, hashCas()), 'Rotina recusada.'))) : null,
           ),
           editando ? this.formEditarRotina(r) : null,
-          execs ? this.renderExecucoes(execs) : null,
+          execs ? this.renderExecucoes(execs, r.id) : null,
         );
     };
+    let corpoLista;
+    if (ehScript) {
+      const pagScripts = N3.paginarLista(this, 'scripts', itens, {
+        porPagina: N3.POR_PAGINA_ROTINAS,
+        rotulo: 'scripts',
+      });
+      corpoLista = [h('div.lista', pagScripts.fatia.map(cartao), pagScripts.barra)];
+    } else {
+      corpoLista = N3.agruparRotinas(itens, cartao, this);
+    }
     return h('div.lista',
       this.renderSegredoUnico(),
       secaoC6,
       ehScript ? N3.resumoScripts(itens) : null,
-      ...(ehScript ? [h('div.lista', itens.map(cartao))] : N3.agruparRotinas(itens, cartao)),
+      ...corpoLista,
     );
   }
 
@@ -1176,8 +1202,10 @@ export class VistaAgenda {
       else await this.carregarSubvista('gatilhos', true, { silencioso: true });
     });
 
+    garantirCss('agenda');
+    const pagFontes = N3.paginarLista(this, 'gatilhos-fontes', fontes, { porPagina: N3.POR_PAGINA_GATILHOS, rotulo: 'fontes de webhook' });
     const listaFontes = fontes.length
-      ? h('ul.orq-mini-lista', fontes.map((f) => {
+      ? [h('ul.orq-mini-lista', pagFontes.fatia.map((f) => {
         const url = juntarUrl(basePublica, f.urlRelativa);
         return h('li.orq-card', { 'data-fonte-slug': f.slug },
           h('div.orq-card-cab',
@@ -1220,11 +1248,12 @@ export class VistaAgenda {
             }, 'Fonte removida.'))),
           ),
         );
-      }))
+      })), pagFontes.barra]
       : h('p.apoio', 'Nenhuma fonte de webhook cadastrada.');
 
+    const pagRegras = N3.paginarLista(this, 'gatilhos-regras', regras, { porPagina: N3.POR_PAGINA_GATILHOS, rotulo: 'regras de gatilho' });
     const listaRegras = regras.length
-      ? h('ul.orq-mini-lista', regras.map((r) => {
+      ? [h('ul.orq-mini-lista', pagRegras.fatia.map((r) => {
         const ativa = r.ativa !== false;
         const cfg = r.acao_config && typeof r.acao_config === 'object' ? r.acao_config : {};
         const alvo = txt(ler(cfg, 'texto', 'titulo', 'url'));
@@ -1254,11 +1283,12 @@ export class VistaAgenda {
             }, 'Regra removida.'))),
           ),
         );
-      }))
+      })), pagRegras.barra]
       : h('p.apoio', 'Nenhuma regra de roteamento de evento configurada.');
 
+    const pagChaves = N3.paginarLista(this, 'gatilhos-chaves', chaves, { porPagina: N3.POR_PAGINA_GATILHOS, rotulo: 'chaves API' });
     const listaChaves = chaves.length
-      ? h('ul.orq-mini-lista', chaves.map((c) => {
+      ? [h('ul.orq-mini-lista', pagChaves.fatia.map((c) => {
         const pref = Array.isArray(c.prefixos) ? c.prefixos : Array.isArray(c.prefixos_evento) ? c.prefixos_evento : [];
         const teto = ler(c, 'teto_hora', 'limite_hora');
         return h('li.orq-card', { 'data-chave-id': txt(c.id) },
@@ -1281,11 +1311,20 @@ export class VistaAgenda {
             }, 'Chave revogada.'))),
           ),
         );
-      }))
+      })), pagChaves.barra]
       : h('p.apoio', 'Nenhuma chave API externa emitida.');
 
-    const recentes = [
-      ...entregas.slice(0, 15).map((e) => {
+    const recentesItens = [
+      ...entregas.map((e) => ({ tipo: 'entrega', item: e })),
+      ...eventos.map((ev) => ({ tipo: 'evento', item: ev })),
+    ];
+    const pagRecentes = N3.paginarLista(this, 'gatilhos-recentes', recentesItens, {
+      porPagina: N3.POR_PAGINA_GATILHOS,
+      rotulo: 'entregas e eventos recentes',
+    });
+    const recentes = pagRecentes.fatia.map((reg) => {
+      if (reg.tipo === 'entrega') {
+        const e = reg.item;
         const origem = e.fonte_id != null ? nomeFonte.get(String(e.fonte_id)) || `fonte ${txt(e.fonte_id)}`
           : e.rotina_id != null ? `rotina ${txt(e.rotina_id)}` : txt(ler(e, 'fonte', 'fonte_slug'), 'webhook');
         const quando = rotuloTempo(ler(e, 'em', 'recebido_em'));
@@ -1304,17 +1343,16 @@ export class VistaAgenda {
             return true;
           }, 'Entrega reenviada.')))) : null,
         );
-      }),
-      ...eventos.slice(0, 15).map((ev) => {
-        const quando = rotuloTempo(ler(ev, 'em', 'criado_em'));
-        return h('li', { 'data-evento-id': txt(ev.id) },
-          h('span.mono', txt(ler(ev, 'nome', 'evento', 'tipo'), 'evento')),
-          ev.origem ? h('span.apoio', txt(ev.origem)) : null,
-          Number(ev.disparos) > 0 ? h('span.apoio', `${txt(ev.disparos)} disparo(s)`) : null,
-          quando ? h('span.apoio', quando) : null,
-        );
-      }),
-    ];
+      }
+      const ev = reg.item;
+      const quando = rotuloTempo(ler(ev, 'em', 'criado_em'));
+      return h('li', { 'data-evento-id': txt(ev.id) },
+        h('span.mono', txt(ler(ev, 'nome', 'evento', 'tipo'), 'evento')),
+        ev.origem ? h('span.apoio', txt(ev.origem)) : null,
+        Number(ev.disparos) > 0 ? h('span.apoio', `${txt(ev.disparos)} disparo(s)`) : null,
+        quando ? h('span.apoio', quando) : null,
+      );
+    });
 
     return h('div.lista', { 'data-subvista-ativa': 'gatilhos' },
       this.renderSegredoUnico(),
@@ -1335,7 +1373,7 @@ export class VistaAgenda {
         this.renderSimulacao(this.ultimaSimulacao),
       ),
       this.secaoGatilho('Entregas e eventos recentes', h('h2', 'Entregas de webhook & eventos recentes'), 'entregas',
-        recentes.length ? h('ul.orq-mini-lista', recentes) : h('p.apoio', 'Nenhuma entrega de webhook ou evento recebido nesta janela.')),
+        recentesItens.length ? [h('ul.orq-mini-lista', recentes), pagRecentes.barra] : h('p.apoio', 'Nenhuma entrega de webhook ou evento recebido nesta janela.')),
     );
   }
 

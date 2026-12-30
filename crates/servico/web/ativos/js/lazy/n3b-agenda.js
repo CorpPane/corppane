@@ -112,12 +112,26 @@ function dono(t) {
 
 // ---------- Tarefas: barra, filtros, lista, kanban ----------
 
+// ---------- Paginação das listas da Agenda ----------
+
+export const POR_PAGINA_TAREFAS = 24;
+export const POR_PAGINA_CONCLUIDAS = 10;
+export const POR_PAGINA_MUDANCAS = 10;
+export const POR_PAGINA_KANBAN_COL = 15;
+export const POR_PAGINA_AGENDADOS = 24;
+export const POR_PAGINA_DISPAROS = 15;
+export const POR_PAGINA_C6 = 20;
+export const POR_PAGINA_ROTINAS = 20;
+export const POR_PAGINA_EXECUCOES = 10;
+export const POR_PAGINA_GATILHOS = 20;
+
 /** Estado de UI da Agenda N3-B guardado na própria vista (sobrevive às recargas por evento). */
 export function ui(v) {
   if (!v.n3b) {
     v.n3b = {
       modo: 'lista', filtro: 'todas', busca: '', dono: '',
       c6Filtro: 'todos', c6Sel: new Set(), c6Erro: null, c6AprovandoId: null, c6Rodando: new Set(), c6Dlg: null,
+      paginas: {}, filtrosPag: {}, abertos: {},
     };
   }
   if (!v.n3b.c6Filtro) v.n3b.c6Filtro = 'todos';
@@ -125,7 +139,108 @@ export function ui(v) {
   if (v.n3b.c6AprovandoId === undefined) v.n3b.c6AprovandoId = null;
   if (!(v.n3b.c6Rodando instanceof Set)) v.n3b.c6Rodando = new Set();
   if (v.n3b.c6Dlg === undefined) v.n3b.c6Dlg = null;
+  if (!v.n3b.paginas || typeof v.n3b.paginas !== 'object') v.n3b.paginas = {};
+  if (!v.n3b.filtrosPag || typeof v.n3b.filtrosPag !== 'object') v.n3b.filtrosPag = {};
+  if (!v.n3b.abertos || typeof v.n3b.abertos !== 'object') v.n3b.abertos = {};
   return v.n3b;
+}
+
+/** Altera a página ativa de uma lista da Agenda e redesenha a vista. */
+export function irPaginaAgenda(v, chave, pagina, { compacto = false, aoMudar = null } = {}) {
+  const u = ui(v);
+  const alvo = Math.max(1, Math.trunc(Number(pagina) || 1));
+  if (u.paginas[chave] === alvo) return;
+  u.paginas[chave] = alvo;
+  if (typeof aoMudar === 'function') aoMudar(alvo);
+  v.render();
+  if (!compacto && v.corpo && typeof v.corpo.querySelectorAll === 'function') {
+    const navs = [...v.corpo.querySelectorAll('nav[data-paginacao]')];
+    const nav = navs.find((el) => el.getAttribute('data-paginacao') === chave);
+    const ancora = nav && nav.parentNode;
+    if (ancora && typeof ancora.getBoundingClientRect === 'function' && typeof ancora.scrollIntoView === 'function') {
+      try {
+        if (ancora.getBoundingClientRect().top < 0) ancora.scrollIntoView({ block: 'start' });
+      } catch { /* ambiente sem layout */ }
+    }
+  }
+}
+
+/** Fatia uma lista da Agenda e devolve a barra de paginação (null quando cabe em 1 página). */
+export function paginarLista(v, chave, itens, {
+  porPagina = POR_PAGINA_TAREFAS,
+  rotulo = 'itens',
+  assinatura = undefined,
+  compacto = false,
+  aoMudar = null,
+} = {}) {
+  const u = ui(v);
+  if (assinatura !== undefined) {
+    if (Object.prototype.hasOwnProperty.call(u.filtrosPag, chave) && u.filtrosPag[chave] !== assinatura) {
+      u.paginas[chave] = 1;
+    }
+    u.filtrosPag[chave] = assinatura;
+  }
+  const lista = Array.isArray(itens) ? itens : [];
+  const lim = Math.max(1, Math.trunc(Number(porPagina) || POR_PAGINA_TAREFAS));
+  const total = lista.length;
+  const totalPaginas = Math.max(1, Math.ceil(total / lim));
+  const bruta = Number(u.paginas[chave]);
+  const pagina = Math.min(totalPaginas, Math.max(1, Number.isFinite(bruta) ? Math.trunc(bruta) : 1));
+  u.paginas[chave] = pagina;
+  const ini = (pagina - 1) * lim;
+  const fim = Math.min(ini + lim, total);
+  const fatia = total > lim ? lista.slice(ini, fim) : lista;
+  if (totalPaginas <= 1) return { fatia, barra: null, pagina, totalPaginas, total, ini, fim };
+
+  garantirCss('agenda');
+  const ir = (p) => irPaginaAgenda(v, chave, Math.min(totalPaginas, Math.max(1, p)), { compacto, aoMudar });
+  const btAnt = botao('Anterior', {
+    classe: 'pequeno fantasma',
+    'data-acao': 'pag-anterior',
+    rotuloAria: `Página anterior de ${rotulo}`,
+    disabled: pagina <= 1 ? true : undefined,
+  }, () => ir(pagina - 1));
+  const btProx = botao('Próxima', {
+    classe: 'pequeno fantasma',
+    'data-acao': 'pag-proxima',
+    rotuloAria: `Próxima página de ${rotulo}`,
+    disabled: pagina >= totalPaginas ? true : undefined,
+  }, () => ir(pagina + 1));
+
+  if (compacto) {
+    const barra = h('nav.n3b-paginacao.n3b-pag-compacta', {
+      'aria-label': `Paginação de ${rotulo}`,
+      'data-paginacao': chave,
+    },
+      h('span.apoio.num', `${ini + 1}–${fim} de ${total} · ${pagina}/${totalPaginas}`),
+      h('div.acoes', btAnt, btProx),
+    );
+    return { fatia, barra, pagina, totalPaginas, total, ini, fim };
+  }
+
+  const mostrarExt = totalPaginas > 2;
+  const btPrim = mostrarExt ? botao('«', {
+    classe: 'pequeno fantasma n3b-pag-ext',
+    'data-acao': 'pag-primeira',
+    rotuloAria: `Primeira página de ${rotulo}`,
+    title: 'Primeira página',
+    disabled: pagina <= 1 ? true : undefined,
+  }, () => ir(1)) : null;
+  const btUlt = mostrarExt ? botao('»', {
+    classe: 'pequeno fantasma n3b-pag-ext',
+    'data-acao': 'pag-ultima',
+    rotuloAria: `Última página de ${rotulo}`,
+    title: 'Última página',
+    disabled: pagina >= totalPaginas ? true : undefined,
+  }, () => ir(totalPaginas)) : null;
+  const barra = h('nav.n3b-paginacao', {
+    'aria-label': `Paginação de ${rotulo}`,
+    'data-paginacao': chave,
+  },
+    h('span.apoio.num', `Mostrando ${ini + 1}–${fim} de ${total} · Página ${pagina} de ${totalPaginas}`),
+    h('div.acoes', btPrim, btAnt, btProx, btUlt),
+  );
+  return { fatia, barra, pagina, totalPaginas, total, ini, fim };
 }
 
 /** "Precisa de ti" (resumo da Central): o que espera decisão humana, numa faixa. */
@@ -303,17 +418,31 @@ export function listaTarefas(v, itens, concluidas) {
   const concl = filtrarTarefas(concluidas, u);
   const filtrado = u.filtro !== 'todas' || u.busca || u.dono;
   const blocos = [filtrosRapidos(v, filtrarTarefas(itens, u)), blocoMudancas(v)];
-  if (visiveis.length) blocos.push(h('div.lista', visiveis.map((t) => enriquecerCartao(v, t, v._cartaoTarefa(t)))));
-  else {
+  if (visiveis.length) {
+    const pag = paginarLista(v, 'tarefas', visiveis, {
+      porPagina: POR_PAGINA_TAREFAS,
+      rotulo: 'tarefas',
+      assinatura: `${u.filtro}\0${u.busca}\0${u.dono}`,
+    });
+    blocos.push(h('div.lista', pag.fatia.map((t) => enriquecerCartao(v, t, v._cartaoTarefa(t))), pag.barra));
+  } else {
     blocos.push(h('div.n3b-vazio', { role: 'status', 'data-estado': filtrado ? 'vazio-filtro' : 'vazio' },
       h('h2', filtrado ? 'Nada com esse filtro' : 'Nenhuma tarefa aberta agora'),
       filtrado ? botao('Limpar filtros', { classe: 'pequeno' }, () => { Object.assign(u, { filtro: 'todas', busca: '', dono: '' }); v.esquecer('tarefa.busca'); v.render(); }) : null));
   }
   if (concl.length) {
-    blocos.push(h('details.orq-concluidas',
+    const pagConcl = paginarLista(v, 'tarefas-concluidas', concl, {
+      porPagina: POR_PAGINA_CONCLUIDAS,
+      rotulo: 'tarefas concluídas',
+      assinatura: `${u.busca}\0${u.dono}`,
+      aoMudar: () => { u.abertos.concluidas = true; },
+    });
+    const det = h('details.orq-concluidas', { open: u.abertos.concluidas ? true : undefined },
       h('summary', `Concluídas recentemente (${concl.length})`),
-      h('div.lista', concl.map((t) => enriquecerCartao(v, t, v._cartaoTarefa(t)))),
-    ));
+      h('div.lista', pagConcl.fatia.map((t) => enriquecerCartao(v, t, v._cartaoTarefa(t))), pagConcl.barra),
+    );
+    det.addEventListener('toggle', () => { u.abertos.concluidas = Boolean(det.open); });
+    blocos.push(det);
   }
   return h('div.lista', ...blocos);
 }
@@ -323,14 +452,22 @@ export function kanban(v, itens, concluidas) {
   const todas = filtrarTarefas([...itens, ...concluidas], u);
   const porCol = new Map(COLUNAS_KANBAN.map(([id]) => [id, []]));
   for (const t of todas) porCol.get(colunaDe(t)).push(t);
+  const ass = `${u.busca}\0${u.dono}`;
   return h('div.n3b-kanban', { role: 'list', 'aria-label': 'Quadro de tarefas' },
     COLUNAS_KANBAN.map(([id, rot]) => {
       const lista = ordenarPorPrioridade(porCol.get(id));
+      const pag = paginarLista(v, `kanban-${id}`, lista, {
+        porPagina: POR_PAGINA_KANBAN_COL,
+        rotulo: `coluna ${rot}`,
+        assinatura: ass,
+        compacto: true,
+      });
       return h('section.n3b-kan-col', { role: 'listitem', 'data-coluna': id, 'aria-label': `${rot}: ${lista.length}` },
         h('header.n3b-kan-cab', h('h3', rot), h('span.n3b-seg-n', String(lista.length))),
         lista.length
-          ? h('div.n3b-kan-lista', lista.map((t) => enriquecerCartao(v, t, v._cartaoTarefa(t), true)))
+          ? h('div.n3b-kan-lista', pag.fatia.map((t) => enriquecerCartao(v, t, v._cartaoTarefa(t), true)))
           : h('p.apoio.n3b-kan-vazio', 'Nada aqui.'),
+        pag.barra,
       );
     }));
 }
@@ -351,9 +488,13 @@ export function mudancasNaFila(dadosTarefas) {
 export function blocoMudancas(v) {
   const itens = mudancasNaFila(v.dados.tarefas);
   if (!itens.length) return null;
+  const pag = paginarLista(v, 'tarefas-mudancas', itens, {
+    porPagina: POR_PAGINA_MUDANCAS,
+    rotulo: 'mudanças na fila',
+  });
   return h('section.cartao.n3b-cartao.n3b-mudancas', { 'aria-label': 'Mudanças pedidas na fila' },
     h('div.n3b-cartao-cab', h('strong', `Mudanças pedidas na fila (${itens.length})`)),
-    h('ul.orq-mini-lista', itens.map((m) => {
+    h('ul.orq-mini-lista', pag.fatia.map((m) => {
       const falhou = m.estado === 'erro';
       const nome = NOME_MUDANCA[m.acao] || txt(m.acao, 'mudança');
       // O servidor só deixa quem pediu cancelar, e só a que falhou ou a que espera há 10 min.
@@ -371,7 +512,9 @@ export function blocoMudancas(v) {
         m.minha === false && m.nome ? h('span.apoio', `pedido por ${txt(m.nome)}`) : null,
         m.criado_em ? h('span.apoio', quando(falhou ? m.fim_em || m.criado_em : m.criado_em)) : null,
         b);
-    })));
+    })),
+    pag.barra,
+  );
 }
 
 // ---------- Diálogos: detalhe e nova tarefa ----------
@@ -541,20 +684,29 @@ function editarHora(v, a) {
 
 /** "Disparos recentes": vem no payload dos agendados (`disparos`) ou da rota v1 (faltando). */
 export function disparosRecentes(v) {
+  const u = ui(v);
   const lista = listaDe(v.dados.agendados, 'disparos', 'disparos_recentes');
   const rot = { entregue: 'entregue e concluído', rodando: 'entregue, rodando', erro: 'erro', reagendado: 'reagendado por limite' };
-  return h('details.n3b-disparos',
+  const pag = paginarLista(v, 'agendados-disparos', lista, {
+    porPagina: POR_PAGINA_DISPAROS,
+    rotulo: 'disparos recentes',
+    aoMudar: () => { u.abertos.disparos = true; },
+  });
+  const det = h('details.n3b-disparos', { open: u.abertos.disparos ? true : undefined },
     h('summary', `Disparos recentes${lista.length ? ` (${lista.length})` : ''}`),
     lista.length
-      ? h('ul.orq-mini-lista', lista.slice(0, 30).map((d) => {
+      ? [h('ul.orq-mini-lista', pag.fatia.map((d) => {
         const est = txt(ler(d, 'desfecho', 'estado', 'situacao'));
         return h('li', { 'data-disparo-estado': est },
           seloEstado(est === 'entregue' ? 'ok' : est === 'erro' ? 'erro' : 'rodando', rot[est] || est || '—'),
           h('span.apoio', dataHoraCurta(ler(d, 'em', 'quando', 'disparado_em'))),
           T(ler(d, 'texto', 'pedido')),
           linkConversa(ler(d, 'conversa_id', 'sessao_id')));
-      }))
-      : h('p.apoio', 'Nenhum disparo registrado nesta janela.'));
+      })), pag.barra]
+      : h('p.apoio', 'Nenhum disparo registrado nesta janela.'),
+  );
+  det.addEventListener('toggle', () => { u.abertos.disparos = Boolean(det.open); });
+  return det;
 }
 
 // ---------- Rotinas (W-50) e Scripts (W-51) ----------
@@ -624,13 +776,21 @@ export function enriquecerRotina(v, r, art, ehScript) {
 }
 
 /** Grupos "Por horário" e "Por evento" + trilha de fronteira (S-8/S-24). */
-export function agruparRotinas(itens, cartao) {
+export function agruparRotinas(itens, cartao, v = null) {
   garantirCss('agenda');
   const hor = itens.filter((r) => grupoRotina(r) === 'horario');
   const evt = itens.filter((r) => grupoRotina(r) === 'evento');
-  const sec = (id, rot, lista) => (lista.length ? h('section.n3b-sec', { 'data-grupo-rotina': id },
-    h('div.n3b-sec-cab', h('h2', `${rot} (${lista.length})`)),
-    h('div.lista', lista.map(cartao))) : null);
+  const sec = (id, rot, lista) => {
+    if (!lista.length) return null;
+    const pag = v
+      ? paginarLista(v, `rotinas-${id}`, lista, { porPagina: POR_PAGINA_ROTINAS, rotulo: `rotinas ${rot.toLowerCase()}` })
+      : { fatia: lista, barra: null };
+    return h('section.n3b-sec', { 'data-grupo-rotina': id },
+      h('div.n3b-sec-cab', h('h2', `${rot} (${lista.length})`)),
+      h('div.lista', pag.fatia.map(cartao)),
+      pag.barra,
+    );
+  };
   return [
     h('p.n3b-faixa.n3b-fronteira', icone('cadeado'), h('span', 'Rotina roda como serviço (origem "rotina"): não responde permissão nem autoriza gasto, publicação ou ação externa sem uma pessoa.')),
     sec('horario', 'Por horário', hor),
@@ -1750,6 +1910,12 @@ export function secaoNucleoC6(v) {
     )
     : null;
 
+  const pagC6 = paginarLista(v, 'c6', visiveis, {
+    porPagina: POR_PAGINA_C6,
+    rotulo: 'itens do núcleo',
+    assinatura: u.c6Filtro,
+  });
+
   return h('section.cartao.n3b-cartao', { 'data-secao-c6': '1', 'aria-label': 'Scripts e Rotinas do núcleo' },
     h('div.n3b-sec-cab',
       h('h2', 'Scripts & Rotinas do núcleo'),
@@ -1765,7 +1931,7 @@ export function secaoNucleoC6(v) {
     barraLote,
     itens.length
       ? (visiveis.length
-        ? h('div.lista', { 'data-c6-lista': '1' }, visiveis.map((it) => cartaoItemC6(v, it, podeN3)))
+        ? [h('div.lista', { 'data-c6-lista': '1' }, pagC6.fatia.map((it) => cartaoItemC6(v, it, podeN3))), pagC6.barra]
         : h('div.n3b-vazio', { role: 'status', 'data-estado': 'vazio-filtro' },
           h('p.apoio', 'Nenhum item do núcleo com esse filtro.'),
           botao('Mostrar todos', { classe: 'pequeno' }, () => { u.c6Filtro = 'todos'; v.render(); })))
