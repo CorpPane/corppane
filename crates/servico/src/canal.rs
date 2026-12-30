@@ -1451,6 +1451,7 @@ fn gravar_lote_com(
                 Some(
                     "conta.estado"
                         | "perfil.login"
+                        | "sessao.aberta"
                         | "turno.inicio"
                         | "turno.fim"
                         | "limite"
@@ -1901,5 +1902,158 @@ mod testes_vida_do_canal {
             }
         }
         assert!(viu_fechamento, "o servidor avisa o fechamento ao nó");
+    }
+
+    /// Regressão de produção: `sessao.aberta` recebida no laço real do canal precisa passar pelo
+    /// filtro `aceitos_agentes` em `gravar_lote`, entrar no worker FIFO (`enfileirar_eventos_no`)
+    /// e reconciliar `agentes_contas_perfis.opcoes_json` e `opcoes_versao_cli` preservando modos.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessao_aberta_no_laco_do_canal_reconcilia_opcoes_json_do_perfil() {
+        let (_dir, srv) = srv_de_teste();
+        let agora = util::agora_unix();
+        let pool = srv.banco.pool_nucleo();
+
+        sqlx::query(
+            "INSERT INTO auth_contas \
+             (pessoa, email, nome, papel, escopo_acesso, origem_auth, estado, criado_em, atualizado_em) \
+             VALUES ('ana@exemplo.com', 'ana@exemplo.com', 'Ana', 'usuario', 'completo', 'oidc', \
+                     'ativa', ?1, ?1) \
+             ON CONFLICT(pessoa) DO UPDATE SET estado = 'ativa', escopo_acesso = 'completo', origem_auth = 'oidc'",
+        )
+        .bind(agora)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let no_reg = json!({
+            "no": NO,
+            "chave_publica": "kpub-teste-canal",
+            "impressao_digital": util::sha256_hex(NO.as_bytes()),
+            "dono": "ana@exemplo.com",
+            "autorizados": [],
+            "estado": "ativo",
+            "maquina": "maq-teste-canal",
+            "usuario": "leo",
+            "criado_em": util::agora(),
+        });
+        srv.banco.gravar(NOS, NO, &no_reg).unwrap();
+        crate::agentes_contas::garantir_no_em_nos_usuarios_so(&srv, NO)
+            .await
+            .unwrap();
+
+        let opcoes_antigo = json!({
+            "modos": [{"id": "default", "nome": "Default"}],
+            "config": [{
+                "id": "model",
+                "category": "model",
+                "currentValue": "gemini-4-neon",
+                "options": [
+                    {"value": "gemini-4-neon", "name": "Gemini 4 Neon"}
+                ]
+            }]
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO agentes_contas \
+             (conta_id, escopo_conta, dono_pessoa, provedor, tipo, apelido, quem_usa, \
+              estado_tecnico, pausada, estado_conta, motivo_estado, ciclo, \
+              identificacao_mascarada, criada_por, desafio_tipo, desafio_hash, etag, \
+              criada_em, conectada_em, atualizada_em) \
+             VALUES ('ct_canal_aberta_1', 'pessoal', 'ana@exemplo.com', 'antigravity', \
+                     'login_assinatura', 'agy-canal', 'dono', 'ativa', 0, 'ativa', '', \
+                     'vigente', 'a•••@exemplo.com', 'ana@exemplo.com', 'titular_reauth', \
+                     ?1, 'etag-12345678', ?2, ?2, ?2)",
+        )
+        .bind(util::sha256_hex(b"ct_canal_aberta_1"))
+        .bind(agora)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agentes_contas_perfis \
+             (conta_id, no_id, perfil_nome, origem, estado_local, conduzido_por, opcoes_json, \
+              opcoes_medidas_em, opcoes_versao_cli, criado_em, atualizado_em) \
+             VALUES ('ct_canal_aberta_1', ?1, 'c10-ct_canal_aberta_1', 'importado_pasta', \
+                     'pronto', 'ana@exemplo.com', ?2, ?3, '1.5.24', ?3, ?3)",
+        )
+        .bind(NO)
+        .bind(&opcoes_antigo)
+        .bind(agora - 86_400)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let mut b = subir_laco(&srv, Cadencia::PADRAO).await;
+        let ev = json!({
+            "v": 1,
+            "tipo": "evento",
+            "nome": "sessao.aberta",
+            "seq": 1,
+            "epoca": "ep-canal-opcoes-1",
+            "hora": util::agora(),
+            "sessao": "s-canal-opcoes-1",
+            "dados": {
+                "agente": "antigravity",
+                "modelo": "gemini-4-neon",
+                "perfil": {"nome": "c10-ct_canal_aberta_1", "tipo": "login_no_agente"},
+                "anuncio": {
+                    "agente": {"id": "antigravity", "nome": "Antigravity ACP Server", "versao": "1.5.25"},
+                    "opcoes": [{
+                        "id": "model",
+                        "categoria": "model",
+                        "atual": "gemini-4-neon",
+                        "valores": [
+                            {"valor": "gemini-4-neon", "nome": "Gemini Neon"},
+                            {"valor": "gemini-helium", "nome": "Gemini Helium"}
+                        ]
+                    }]
+                }
+            }
+        });
+        b.no.send(Message::text(ev.to_string())).await.unwrap();
+
+        let mut confirmou = false;
+        while let Some(m) = proximo(&mut b.no).await {
+            if let Message::Text(t) = m
+                && let Ok(v) = serde_json::from_str::<Value>(t.as_str())
+                && v["tipo"] == "confirmacao"
+                && v["ate_seq"] == 1
+            {
+                confirmou = true;
+                break;
+            }
+        }
+        assert!(
+            confirmou,
+            "servidor deve confirmar o lote com sessao.aberta"
+        );
+
+        // `enfileirar_eventos_no` roda antes do envio de `confirmacao`; aguarda a drenagem FIFO.
+        srv.agentes
+            .aguardar_drenagem_eventos(Duration::from_secs(5))
+            .await;
+
+        let (op_atual, ver_atual, med_em): (String, String, Option<i64>) = sqlx::query_as(
+            "SELECT opcoes_json, opcoes_versao_cli, opcoes_medidas_em \
+               FROM agentes_contas_perfis \
+              WHERE conta_id = 'ct_canal_aberta_1' AND no_id = ?1",
+        )
+        .bind(NO)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(ver_atual, "1.5.25");
+        assert!(med_em.is_some_and(|t| t >= agora));
+        assert!(
+            crate::modelos_descoberta::perfil_oferece_modelo(
+                Some(&op_atual),
+                "antigravity",
+                "gemini-helium"
+            ),
+            "opcoes_json deve incluir gemini-helium após sessao.aberta no canal: {op_atual}"
+        );
+        let v_op: Value = serde_json::from_str(&op_atual).unwrap();
+        assert_eq!(v_op["modos"][0]["id"], "default");
+        b.tarefa.abort();
     }
 }
