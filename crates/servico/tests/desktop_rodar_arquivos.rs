@@ -947,3 +947,283 @@ async fn computador_fora_avisa_uma_vez_por_queda_e_sai_do_sino_quando_volta() {
         Some(false)
     );
 }
+
+#[tokio::test]
+async fn docker_run_blindagem_limites_encoded_command_docker_imagem_e_trava_concorrente() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_PADRAO;
+
+    let amb = subir().await;
+
+    // 1. docker run direto sem --cpus/--memory e enviado como "leve" -> injeta teto,
+    //    CARGO_BUILD_JOBS=8 e promove para "pesado" com dockerTravaExclusiva=true.
+    let t1 = chamar_mcp_desktop(
+        &amb,
+        json!({
+            "acao": "rodar",
+            "no": "principal1",
+            "comando": "docker run --rm -v C:/wt/quill:/src quill-ci-linux:1.101 cargo clippy --all-targets",
+            "categoria": "leve",
+            "esperarSeg": 0,
+        }),
+    )
+    .await
+    .expect("t1 enfileirada");
+    assert_eq!(t1["categoria"], "pesado");
+    let t1_id = t1["tarefa"].as_i64().unwrap();
+
+    // 2. docker run acima do teto (--cpus 16 --memory 16g -e CARGO_BUILD_JOBS=16) -> limitado.
+    let t2 = chamar_mcp_desktop(
+        &amb,
+        json!({
+            "acao": "rodar",
+            "no": "principal1",
+            "comando": "docker run --rm --cpus 16 --memory 16g -e CARGO_BUILD_JOBS=16 corppane-builder:ubuntu24-rust199 cargo test --locked",
+            "categoria": "pesado",
+            "esperarSeg": 0,
+        }),
+    )
+    .await
+    .expect("t2 enfileirada");
+    let t2_id = t2["tarefa"].as_i64().unwrap();
+
+    // 3. docker run via powershell -EncodedCommand (UTF-16LE Base64) -> decodificado, blindado e re-encodado.
+    let ps_cmd = "docker run --rm quill-ci-linux:1.101 cargo test";
+    let ps_bytes: Vec<u8> = ps_cmd.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let ps_b64 = BASE64_PADRAO.encode(ps_bytes);
+    let t3 = chamar_mcp_desktop(
+        &amb,
+        json!({
+            "acao": "rodar",
+            "no": "principal1",
+            "comando": format!("powershell -NoProfile -EncodedCommand {ps_b64}"),
+            "categoria": "leve",
+            "esperarSeg": 0,
+        }),
+    )
+    .await
+    .expect("t3 enfileirada");
+    assert_eq!(t3["categoria"], "pesado");
+    let t3_id = t3["tarefa"].as_i64().unwrap();
+
+    // 4. dockerImagem -> promove para pesado, grava dockerCpus/dockerMemory/dockerTravaExclusiva e limita CARGO_BUILD_JOBS.
+    let t4 = chamar_mcp_desktop(
+        &amb,
+        json!({
+            "acao": "rodar",
+            "no": "principal1",
+            "comando": "cargo build --release",
+            "dockerImagem": "quill-ci-linux:1.101",
+            "categoria": "leve",
+            "env": { "CARGO_BUILD_JOBS": "32" },
+            "esperarSeg": 0,
+        }),
+    )
+    .await
+    .expect("t4 enfileirada");
+    assert_eq!(t4["categoria"], "pesado");
+    assert_eq!(t4["tipo"], "docker");
+    let t4_id = t4["tarefa"].as_i64().unwrap();
+
+    // 5. docker run dinâmico/ofuscado é recusado (fail-closed) na entrada.
+    let err_din = chamar_mcp_desktop(
+        &amb,
+        json!({
+            "acao": "rodar",
+            "no": "principal1",
+            "comando": "docker run --cpus $CPUS --memory 9g alpine true",
+            "categoria": "pesado",
+            "esperarSeg": 0,
+        }),
+    )
+    .await
+    .expect_err("docker run com --cpus dinâmico deve ser recusado");
+    assert!(
+        err_din.contains("docker_run_bloqueado") || err_din.contains("--cpus"),
+        "{err_din}"
+    );
+
+    // 6. Comandos somente leitura do Docker (ps/inspect/logs/exec) passam em "leve" sem alteração e sem trava.
+    let mut ids_leitura = Vec::new();
+    for cmd_leitura in [
+        "docker ps --format {{.ID}}:{{.Names}}",
+        "docker inspect ml-cupons-runner-ml-cupons-1",
+        "docker logs --tail 20 saascupomshopeebot",
+        "docker exec ml-cupons-runner-ml-cupons-1 curl -s http://127.0.0.1:8080/health",
+    ] {
+        let tl = chamar_mcp_desktop(
+            &amb,
+            json!({
+                "acao": "rodar",
+                "no": "principal1",
+                "comando": cmd_leitura,
+                "categoria": "leve",
+                "esperarSeg": 0,
+            }),
+        )
+        .await
+        .expect("leitura docker enfileirada");
+        assert_eq!(tl["categoria"], "leve");
+        ids_leitura.push(tl["tarefa"].as_i64().unwrap());
+    }
+
+    // 7. Heartbeat 1: entrega APENAS t1 (1ª docker run) + os 4 comandos de leitura leve; t2/t3/t4 ficam na fila!
+    let hb1 = bater(&amb, TOKEN_NO_1).await;
+    assert_eq!(hb1.status, 200, "{:?}", hb1.json());
+    let pend1 = hb1.json()["pendentes"].as_array().cloned().unwrap();
+    let ids1: Vec<i64> = pend1.iter().filter_map(|t| t["id"].as_i64()).collect();
+    assert!(ids1.contains(&t1_id), "hb1 deveria entregar t1: {ids1:?}");
+    assert!(
+        !ids1.contains(&t2_id),
+        "hb1 não pode entregar t2 junto com t1: {ids1:?}"
+    );
+    assert!(
+        !ids1.contains(&t3_id),
+        "hb1 não pode entregar t3 junto com t1: {ids1:?}"
+    );
+    assert!(
+        !ids1.contains(&t4_id),
+        "hb1 não pode entregar t4 junto com t1: {ids1:?}"
+    );
+    for id_l in &ids_leitura {
+        assert!(
+            ids1.contains(id_l),
+            "leitura docker #{id_l} não pode ser bloqueada: {ids1:?}"
+        );
+    }
+
+    let item_t1 = pend1.iter().find(|t| t["id"] == t1_id).unwrap();
+    assert_eq!(
+        item_t1["pedido"].as_str().unwrap(),
+        "docker run --cpus=8 --memory=9g -e CARGO_BUILD_JOBS=8 --rm -v C:/wt/quill:/src quill-ci-linux:1.101 cargo clippy --all-targets"
+    );
+    let spec_t1: Value = serde_json::from_str(item_t1["contexto_json"].as_str().unwrap()).unwrap();
+    assert_eq!(spec_t1["categoria"], "pesado");
+    assert_eq!(spec_t1["dockerTravaExclusiva"], true);
+
+    // 8. Enquanto t1 está em execução (rodando), Heartbeat 2 NÃO entrega t2/t3/t4!
+    let upd_rod = http_req(
+        amb.porta,
+        "POST",
+        &format!("/api/orq/no/tarefas/{t1_id}"),
+        &[
+            ("x-orq-desktop-token", TOKEN_NO_1),
+            ("content-type", "application/json"),
+        ],
+        Some(br#"{"estado":"rodando","progresso":"compilando"}"#),
+    )
+    .await;
+    assert_eq!(upd_rod.status, 200);
+
+    let hb2 = http_req(
+        amb.porta,
+        "POST",
+        "/api/orq/no/heartbeat",
+        &[
+            ("x-orq-desktop-token", TOKEN_NO_1),
+            ("content-type", "application/json"),
+        ],
+        Some(json!({ "em_execucao": [t1_id] }).to_string().as_bytes()),
+    )
+    .await;
+    assert_eq!(hb2.status, 200);
+    let ids2: Vec<i64> = hb2.json()["pendentes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_i64())
+        .collect();
+    assert!(
+        !ids2.contains(&t2_id) && !ids2.contains(&t3_id) && !ids2.contains(&t4_id),
+        "{ids2:?}"
+    );
+
+    // 9. Quando t1 conclui, Heartbeat 3 entrega t2 (com teto limitado), e t3/t4 continuam aguardando.
+    let upd_fim1 = http_req(
+        amb.porta,
+        "POST",
+        &format!("/api/orq/no/tarefas/{t1_id}"),
+        &[
+            ("x-orq-desktop-token", TOKEN_NO_1),
+            ("content-type", "application/json"),
+        ],
+        Some(br#"{"estado":"concluida","resultado":"ok","codigo_saida":0}"#),
+    )
+    .await;
+    assert_eq!(upd_fim1.status, 200);
+
+    let hb3 = bater(&amb, TOKEN_NO_1).await;
+    assert_eq!(hb3.status, 200);
+    let pend3 = hb3.json()["pendentes"].as_array().cloned().unwrap();
+    let item_t2 = pend3
+        .iter()
+        .find(|t| t["id"] == t2_id)
+        .expect("hb3 entrega t2");
+    assert_eq!(
+        item_t2["pedido"].as_str().unwrap(),
+        "docker run --rm --cpus=8 --memory=9g -e CARGO_BUILD_JOBS=8 corppane-builder:ubuntu24-rust199 cargo test --locked"
+    );
+    assert!(pend3.iter().all(|t| t["id"] != t3_id && t["id"] != t4_id));
+
+    // Conclui t2 -> libera t3 (EncodedCommand blindado)
+    let _ = http_req(
+        amb.porta,
+        "POST",
+        &format!("/api/orq/no/tarefas/{t2_id}"),
+        &[
+            ("x-orq-desktop-token", TOKEN_NO_1),
+            ("content-type", "application/json"),
+        ],
+        Some(br#"{"estado":"concluida","resultado":"ok","codigo_saida":0}"#),
+    )
+    .await;
+    let hb4 = bater(&amb, TOKEN_NO_1).await;
+    let pend4 = hb4.json()["pendentes"].as_array().cloned().unwrap();
+    let item_t3 = pend4
+        .iter()
+        .find(|t| t["id"] == t3_id)
+        .expect("hb4 entrega t3");
+    let novo_b64 = item_t3["pedido"]
+        .as_str()
+        .unwrap()
+        .split_whitespace()
+        .last()
+        .unwrap();
+    let dec_bytes = BASE64_PADRAO.decode(novo_b64.as_bytes()).unwrap();
+    let dec_u16: Vec<u16> = dec_bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+        .collect();
+    let dec_str = String::from_utf16(&dec_u16).unwrap();
+    assert_eq!(
+        dec_str,
+        "docker run --cpus=8 --memory=9g -e CARGO_BUILD_JOBS=8 --rm quill-ci-linux:1.101 cargo test"
+    );
+
+    // Conclui t3 -> libera t4 (dockerImagem com dockerCpus/dockerMemory/CARGO_BUILD_JOBS=8)
+    let _ = http_req(
+        amb.porta,
+        "POST",
+        &format!("/api/orq/no/tarefas/{t3_id}"),
+        &[
+            ("x-orq-desktop-token", TOKEN_NO_1),
+            ("content-type", "application/json"),
+        ],
+        Some(br#"{"estado":"concluida","resultado":"ok","codigo_saida":0}"#),
+    )
+    .await;
+    let hb5 = bater(&amb, TOKEN_NO_1).await;
+    let pend5 = hb5.json()["pendentes"].as_array().cloned().unwrap();
+    let item_t4 = pend5
+        .iter()
+        .find(|t| t["id"] == t4_id)
+        .expect("hb5 entrega t4");
+    let spec_t4: Value = serde_json::from_str(item_t4["contexto_json"].as_str().unwrap()).unwrap();
+    assert_eq!(spec_t4["dockerImagem"], "quill-ci-linux:1.101");
+    assert_eq!(spec_t4["dockerCpus"], "8");
+    assert_eq!(spec_t4["dockerMemory"], "9g");
+    assert_eq!(spec_t4["dockerTravaExclusiva"], true);
+    assert_eq!(spec_t4["env"]["CARGO_BUILD_JOBS"], "8");
+}

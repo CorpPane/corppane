@@ -6,6 +6,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use nucleo_desktop_core::{ResultadoBlindagemDocker, TetosDockerNo, blindar_comando_docker_run};
+
 /// Tarefas antigas até este identificador nunca são executadas nem removidas automaticamente.
 pub const ID_MINIMO_TAREFA_SEGURA: i64 = 865;
 
@@ -30,6 +32,7 @@ pub enum MotivoIgnorarTarefa {
     CwdVazio,
     CwdInvalido,
     ForaDasPastasPermitidas,
+    DockerRunBloqueado,
 }
 
 fn contem_travessia(caminho: &Path) -> bool {
@@ -261,7 +264,24 @@ pub fn validar_tarefa_local(
         }
         return Err(MotivoIgnorarTarefa::CwdVazio);
     }
+    if !eh_pc_tela {
+        blindar_comando_docker_run(&tarefa.comando, TetosDockerNo::default())
+            .map_err(|_| MotivoIgnorarTarefa::DockerRunBloqueado)?;
+    }
     validar_caminho_em_pastas(cfg, cwd_bruto)
+}
+
+/// Valida a tarefa remota e devolve `(cwd_validado, comando_blindado)` aplicando a política
+/// portável de `docker run` (`--cpus=8`, `--memory=9g`, `CARGO_BUILD_JOBS<=8`).
+pub fn validar_e_blindar_tarefa_local(
+    cfg: &ConfigPonteNo,
+    tarefa: &TarefaPendenteNo,
+    tetos: TetosDockerNo,
+) -> Result<(PathBuf, ResultadoBlindagemDocker), MotivoIgnorarTarefa> {
+    let cwd = validar_tarefa_local(cfg, tarefa)?;
+    let blind = blindar_comando_docker_run(&tarefa.comando, tetos)
+        .map_err(|_| MotivoIgnorarTarefa::DockerRunBloqueado)?;
+    Ok((cwd, blind))
 }
 
 #[cfg(test)]
@@ -403,5 +423,54 @@ mod tests {
             validar_tarefa_local(&cfg, &binario_fora),
             Err(MotivoIgnorarTarefa::ForaDasPastasPermitidas)
         );
+    }
+
+    #[test]
+    fn blinda_docker_run_e_recusa_ofuscacao_em_no_ponte() {
+        let cfg = cfg_padrao();
+        let tarefa_sem_teto = TarefaPendenteNo {
+            id: 960,
+            cwd: "C:\\wt\\quill".to_owned(),
+            comando: "docker run --rm quill-ci-linux:1.101 cargo clippy".to_owned(),
+        };
+        let (cwd, blind) =
+            validar_e_blindar_tarefa_local(&cfg, &tarefa_sem_teto, TetosDockerNo::default())
+                .ok()
+                .unwrap_or_else(|| {
+                    (
+                        PathBuf::new(),
+                        ResultadoBlindagemDocker {
+                            comando: String::new(),
+                            usa_docker_run: false,
+                            alterado: false,
+                            gerencia_trava_externa: false,
+                            docker_cpus: None,
+                            docker_memory: None,
+                            env: None,
+                        },
+                    )
+                });
+        assert_eq!(cwd, PathBuf::from("C:\\wt\\quill"));
+        assert!(blind.usa_docker_run);
+        assert!(blind.comando.contains("--cpus=8"));
+        assert!(blind.comando.contains("--memory=9g"));
+        assert!(blind.comando.contains("-e CARGO_BUILD_JOBS=8"));
+
+        let dinamico = TarefaPendenteNo {
+            id: 961,
+            cwd: "C:\\wt\\quill".to_owned(),
+            comando: "docker run --cpus $N --memory 9g alpine true".to_owned(),
+        };
+        assert_eq!(
+            validar_tarefa_local(&cfg, &dinamico),
+            Err(MotivoIgnorarTarefa::DockerRunBloqueado)
+        );
+
+        let leitura = TarefaPendenteNo {
+            id: 962,
+            cwd: "C:\\wt".to_owned(),
+            comando: "docker ps --format {{.ID}}".to_owned(),
+        };
+        assert!(validar_tarefa_local(&cfg, &leitura).is_ok());
     }
 }

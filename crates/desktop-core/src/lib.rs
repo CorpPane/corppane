@@ -34,6 +34,7 @@ pub mod guarda_a4;
 pub mod guarda_partida;
 pub mod midia_proxy;
 pub mod pareamento_nivel3;
+pub mod politica_docker;
 pub mod seguranca_url;
 pub mod sessao_cliente;
 
@@ -99,6 +100,12 @@ pub use pareamento_nivel3::{
     derivar_sas_4_digitos, executar_lote_nivel3_pos_confirmacao, executar_pareamento_commit_reveal,
     montar_mensagem_commit_servidor, montar_mensagem_prova_posse, motivo_servidor_nivel3,
     prazo_efetivo_nivel3,
+};
+pub use politica_docker::{
+    DOCKER_RUN_CARGO_JOBS_TETO_PADRAO, DOCKER_RUN_CPUS_TETO_PADRAO, DOCKER_RUN_MEMORIA_MIN_MIB,
+    DOCKER_RUN_MEMORIA_TETO_PADRAO_MIB, ResultadoBlindagemDocker, TetosDockerNo,
+    blindar_comando_docker_run, blindar_processamento_docker, comando_usa_docker_run,
+    parsear_cpus_docker, parsear_memoria_docker_bytes,
 };
 pub use seguranca_url::{
     DecisaoJanelaNovaFilha, DecisaoNavegacao, LancadorUsoUnico, MotivoBloqueioUrl,

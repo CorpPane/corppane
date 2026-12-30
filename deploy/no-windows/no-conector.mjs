@@ -9,8 +9,20 @@ import { fileURLToPath } from "node:url";
 
 export const ID_MINIMO_SEGURO = 865;
 export const PREFIXO_PC_TELA = "pc_tela:";
-export const VERSAO_CONECTOR = "0.7.0-processador-ia";
+export const VERSAO_CONECTOR = "0.7.1-docker-limites";
 export const CONTAINER_MOTOR_PC_PADRAO = "corppane-no-pc";
+export const MAX_PESADAS = 1;
+export const MAX_LEVES = 4;
+export const DOCKER_RUN_CPUS_TETO_PADRAO = 8;
+export const DOCKER_RUN_MEMORIA_TETO_PADRAO_MIB = 9 * 1024;
+export const DOCKER_RUN_CARGO_JOBS_TETO_PADRAO = 8;
+export const DOCKER_RUN_MEMORIA_MIN_MIB = 512;
+export const TRAVA_DOCKER_PADRAO = "C:\\wt\\_vez\\dono.txt";
+const RESTART_POLICIES_FIXOS = new Set(["always", "unless-stopped"]);
+const MAX_PROFUNDIDADE_RECURSAO_DOCKER = 4;
+const RE_IMAGEM_DOCKER_SEGURA = /^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,180}$/;
+const RE_ENV_NOME_SEGURO = /^[A-Z_][A-Z0-9_]{0,60}$/;
+const TIMEOUT_PROBE_DOCKER_MS = 5_000;
 export const CLIS_IA_CONHECIDAS = Object.freeze(["claude", "codex", "gemini", "opencode", "antigravity"]);
 const CLIS_BASE_CONHECIDAS = Object.freeze(["node", "python", "cargo", "git", "pwsh"]);
 const TTL_DETECCAO_MS = 30_000;
@@ -48,8 +60,10 @@ const TIMEOUT_TELA_MS = 25_000;
 const PASTAS_FALLBACK = [path.join(os.homedir(), "Projetos")];
 const CAMINHO_SCRIPT_TELA_PADRAO = path.join(DIR_SCRIPT, "controle-pc-win32.ps1");
 
-const emExecucao = new Map(); // tarefa_id -> { child, categoria, cancelada, expirou }
+const emExecucao = new Map(); // tarefa_id -> { child, categoria, usaDockerRun, cancelada, expirou }
 const skipsRegistrados = new Set(); // "id:motivo" já logado
+const falhasReportadas = new Set(); // tarefa_id cuja recusa local já foi reportada ao servidor
+let iniciandoExclusiva = false;
 let ultimoPulsoAtivoEm = 0;
 
 function registrar(linha) {
@@ -292,6 +306,812 @@ function validarAppAbrirApp(bruto, pastasPermitidas = null) {
   return { ok: true, valor: app };
 }
 
+function formatarCpusDocker(v) {
+  const arred = Math.round(v * 100) / 100;
+  if (Math.abs(arred - Math.trunc(arred)) < 1e-6) return String(Math.trunc(arred));
+  return arred.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+}
+
+export function resolverTetosDockerNo({ cpusLogicos = os.cpus().length, ramTotalMb = Math.round(os.totalmem() / 1_048_576) } = {}) {
+  const cNum = Number(cpusLogicos);
+  const maxCpus = Number.isFinite(cNum) && cNum > 0
+    ? Math.max(1, Math.min(DOCKER_RUN_CPUS_TETO_PADRAO, cNum))
+    : DOCKER_RUN_CPUS_TETO_PADRAO;
+  const rNum = Number(ramTotalMb);
+  const maxMemoriaMib = Number.isFinite(rNum) && rNum > 0
+    ? Math.max(DOCKER_RUN_MEMORIA_MIN_MIB, Math.min(DOCKER_RUN_MEMORIA_TETO_PADRAO_MIB, Math.floor(rNum / 2)))
+    : DOCKER_RUN_MEMORIA_TETO_PADRAO_MIB;
+  const maxCargoJobs = Math.max(1, Math.min(DOCKER_RUN_CARGO_JOBS_TETO_PADRAO, Math.floor(maxCpus)));
+  return {
+    maxCpus,
+    maxMemoriaMib,
+    maxMemoriaBytes: maxMemoriaMib * 1024 * 1024,
+    maxCargoJobs,
+    cpusFormatado: formatarCpusDocker(maxCpus),
+    memoriaFormatada: maxMemoriaMib % 1024 === 0 ? `${maxMemoriaMib / 1024}g` : `${maxMemoriaMib}m`,
+  };
+}
+
+export function parsearCpusDocker(cru) {
+  const s = String(cru ?? "").trim();
+  if (!s || !/^\d+(?:\.\d+)?$/.test(s)) {
+    return { ok: false, erro: `Valor de --cpus inválido ou dinâmico em docker run: ${cru}` };
+  }
+  const v = Number(s);
+  if (!Number.isFinite(v) || v < 0) {
+    return { ok: false, erro: `Valor de --cpus inválido em docker run: ${cru}` };
+  }
+  return { ok: true, valor: v };
+}
+
+export function parsearMemoriaDockerBytes(cru) {
+  const s = String(cru ?? "").trim();
+  if (!s) return { ok: false, erro: "Valor de --memory vazio em docker run não é permitido." };
+  const m = /^(\d+(?:\.\d+)?)([a-zA-Z]*)$/.exec(s);
+  if (!m) {
+    return { ok: false, erro: `Valor de --memory inválido ou dinâmico em docker run: ${cru}` };
+  }
+  const num = Number(m[1]);
+  const suf = m[2].toLowerCase();
+  const multMapa = {
+    "": 1,
+    b: 1,
+    k: 1024,
+    kb: 1024,
+    kib: 1024,
+    m: 1024 * 1024,
+    mb: 1024 * 1024,
+    mib: 1024 * 1024,
+    g: 1024 * 1024 * 1024,
+    gb: 1024 * 1024 * 1024,
+    gib: 1024 * 1024 * 1024,
+    t: 1024 * 1024 * 1024 * 1024,
+    tb: 1024 * 1024 * 1024 * 1024,
+    tib: 1024 * 1024 * 1024 * 1024,
+  };
+  if (!(suf in multMapa) || !Number.isFinite(num) || num < 0) {
+    return { ok: false, erro: `Unidade ou valor de --memory inválido em docker run: ${cru}` };
+  }
+  return { ok: true, bytes: Math.round(num * multMapa[suf]) };
+}
+
+function validarOuLimitarJobsDocker(cru, maxJobs) {
+  const s = String(cru ?? "").trim();
+  if (!/^\d+$/.test(s)) {
+    return { ok: false, erro: `Valor de CARGO_BUILD_JOBS inválido ou dinâmico em docker run: ${cru}` };
+  }
+  const n = Number.parseInt(s, 10);
+  const efetivo = !Number.isFinite(n) || n === 0 || n > maxJobs ? maxJobs : n;
+  return { ok: true, valor: String(efetivo) };
+}
+
+function desofuscarEscapesShell(s) {
+  return String(s || "").replace(/[\^`]/g, "");
+}
+
+function nomeExecutavelShell(tok) {
+  const semAspas = String(tok || "").trim().replace(/^["']|["']$/g, "");
+  const partes = semAspas.split(/[\\/]/);
+  const folha = (partes[partes.length - 1] || semAspas).toLowerCase();
+  return folha.replace(/\.(?:exe|cmd|bat)$/, "");
+}
+
+function comandoGerenciaTravaExterna(s) {
+  const lower = String(s || "").toLowerCase();
+  return lower.includes("_vez\\dono.txt") || lower.includes("_vez/dono.txt") || lower.includes("corppane-build-pc.mjs");
+}
+
+function comandoInvocaCorppaneBuildPc(s) {
+  return String(s || "").toLowerCase().includes("corppane-build-pc.mjs");
+}
+
+function textoInvocaCargo(texto) {
+  const lower = String(texto || "").toLowerCase();
+  if (lower.includes("pc-cargo.sh")) return true;
+  for (const parte of lower.split(/[^a-z0-9_.\-/\\]+/)) {
+    if (!parte) continue;
+    const segs = parte.split(/[\\/]/);
+    const folha = segs[segs.length - 1];
+    if (folha === "cargo" || folha === "cargo.exe") return true;
+  }
+  return false;
+}
+
+function tokenizarShellDocker(s) {
+  const n = s.length;
+  let i = 0;
+  const out = [];
+  while (i < n) {
+    const ch = s[i];
+    if (ch === " " || ch === "\t") {
+      i++;
+      continue;
+    }
+    if (ch === "\r" || ch === "\n") {
+      const start = i++;
+      if (ch === "\r" && i < n && s[i] === "\n") i++;
+      out.push({ tipo: "sep", start, end: i });
+      continue;
+    }
+    if (ch === "^" && i + 1 < n && (s[i + 1] === "|" || s[i + 1] === "&")) {
+      out.push({ tipo: "sep", start: i, end: i + 2 });
+      i += 2;
+      continue;
+    }
+    if (ch === ";" || ch === "(" || ch === ")") {
+      out.push({ tipo: "sep", start: i, end: i + 1 });
+      i++;
+      continue;
+    }
+    if (ch === "&" || ch === "|") {
+      const start = i++;
+      if (i < n && s[i] === ch) i++;
+      out.push({ tipo: "sep", start, end: i });
+      continue;
+    }
+
+    const start = i;
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i++;
+      const innerStart = i;
+      let texto = "";
+      let innerEnd = n;
+      while (i < n) {
+        const c = s[i];
+        if (quote === '"' && c === "\\" && i + 1 < n && (s[i + 1] === '"' || s[i + 1] === "\\")) {
+          texto += s[i + 1];
+          i += 2;
+          continue;
+        }
+        if (c === quote) {
+          if (quote === "'" && i + 1 < n && s[i + 1] === "'") {
+            texto += "'";
+            i += 2;
+            continue;
+          }
+          innerEnd = i;
+          i++;
+          break;
+        }
+        texto += c;
+        i++;
+      }
+      if (innerEnd === n) innerEnd = i;
+      out.push({ tipo: "palavra", start, end: i, innerStart, innerEnd, texto, aspas: quote });
+      continue;
+    }
+
+    let texto = "";
+    let emAspas = null;
+    while (i < n) {
+      const c = s[i];
+      if (emAspas) {
+        if (emAspas === '"' && c === "\\" && i + 1 < n && (s[i + 1] === '"' || s[i + 1] === "\\")) {
+          texto += s[i + 1];
+          i += 2;
+          continue;
+        }
+        if (c === emAspas) {
+          if (emAspas === "'" && i + 1 < n && s[i + 1] === "'") {
+            texto += "'";
+            i += 2;
+            continue;
+          }
+          emAspas = null;
+          i++;
+          continue;
+        }
+        texto += c;
+        i++;
+        continue;
+      }
+      if (c === " " || c === "\t" || c === "\r" || c === "\n" || c === ";" || c === "(" || c === ")" || c === "|") {
+        break;
+      }
+      if (c === "&" && !(i > start && s[i - 1] === ">")) break;
+      if (c === "^" && i + 1 < n && (s[i + 1] === "|" || s[i + 1] === "&")) break;
+      if (c === '"' || c === "'") {
+        emAspas = c;
+        i++;
+        continue;
+      }
+      texto += c;
+      i++;
+    }
+    out.push({ tipo: "palavra", start, end: i, innerStart: start, innerEnd: i, texto, aspas: "" });
+  }
+  return out;
+}
+
+function aplicarEdicoesTexto(original, edicoes) {
+  if (!edicoes.length) return original;
+  const ordenadas = [...edicoes].sort((a, b) => a.start - b.start || a.end - b.end);
+  let out = "";
+  let cursor = 0;
+  for (const ed of ordenadas) {
+    if (ed.start < cursor || ed.end > original.length || ed.start > ed.end) continue;
+    out += original.slice(cursor, ed.start) + ed.texto;
+    cursor = ed.end;
+  }
+  return out + original.slice(cursor);
+}
+
+function ehFlagPsEncodedCommand(flagLower) {
+  const limpo = flagLower.replace(/^[-/]+/, "");
+  if (!limpo || limpo.startsWith("ex") || limpo.startsWith("ep")) return false;
+  return "encodedcommand".startsWith(limpo) || limpo === "ec";
+}
+
+function ehFlagPsCommand(flagLower) {
+  const limpo = flagLower.replace(/^[-/]+/, "");
+  return Boolean(limpo) && "command".startsWith(limpo);
+}
+
+function ehFlagPsFile(flagLower) {
+  const limpo = flagLower.replace(/^[-/]+/, "");
+  return Boolean(limpo) && "file".startsWith(limpo);
+}
+
+function ehFlagPsComArg(flagLower) {
+  const limpo = flagLower.replace(/^[-/]+/, "");
+  return [
+    "executionpolicy", "ep", "ex", "windowstyle", "w", "outputformat", "of",
+    "inputformat", "if", "workingdirectory", "wd", "configurationname", "settingsfile", "custompipename",
+  ].includes(limpo);
+}
+
+function decodificarPsEncodedCommand(b64) {
+  const limpo = String(b64 || "").replace(/\s+/g, "");
+  if (!limpo || limpo.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(limpo)) {
+    return { ok: false, erro: "Parâmetro -EncodedCommand com Base64 inválido recusado pela política de docker run." };
+  }
+  const buf = Buffer.from(limpo, "base64");
+  if (buf.length === 0 || buf.length % 2 !== 0) {
+    return { ok: false, erro: "Parâmetro -EncodedCommand com UTF-16LE inválido recusado pela política de docker run." };
+  }
+  const texto = buf.toString("utf16le").replace(/^\uFEFF/, "");
+  return { ok: true, texto };
+}
+
+function codificarPsEncodedCommand(script) {
+  return Buffer.from(String(script || ""), "utf16le").toString("base64");
+}
+
+const FLAGS_DOCKER_GLOBAL_ARG = new Set([
+  "-H", "--host", "-c", "--context", "--config", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey",
+]);
+const FLAGS_DOCKER_RUN_BOOL = new Set([
+  "--rm", "--init", "--detach", "--interactive", "--tty", "--privileged", "--read-only",
+  "--publish-all", "--oom-kill-disable", "--sig-proxy", "--no-healthcheck", "--quiet",
+  "--disable-content-trust", "--help", "--use-api-socket",
+]);
+
+function ehFlagDockerRunBool(flag) {
+  if (FLAGS_DOCKER_RUN_BOOL.has(flag)) return true;
+  if (flag.startsWith("-") && !flag.startsWith("--") && flag.length > 1) {
+    return /^[ditPq]+$/.test(flag.slice(1));
+  }
+  return false;
+}
+
+function analisarDockerDiretoJs(seg, tetos, edicoes) {
+  let i = 1;
+  while (i < seg.length) {
+    const arg = seg[i].texto;
+    if (!arg.startsWith("-")) break;
+    if (arg.includes("=")) i++;
+    else if (FLAGS_DOCKER_GLOBAL_ARG.has(arg)) i += 2;
+    else i++;
+  }
+  if (i >= seg.length) return { ok: true, usaDockerRun: false, gerenciaTravaExterna: false };
+  const sub = seg[i].texto.toLowerCase();
+  let runPosFim;
+  let optIdx;
+  if (sub === "run") {
+    runPosFim = seg[i].end;
+    optIdx = i + 1;
+  } else if (sub === "container" && i + 1 < seg.length && seg[i + 1].texto.toLowerCase() === "run") {
+    runPosFim = seg[i + 1].end;
+    optIdx = i + 2;
+  } else {
+    return { ok: true, usaDockerRun: false, gerenciaTravaExterna: false };
+  }
+
+  let temCpus = false;
+  let cpusEfetivo = tetos.maxCpus;
+  let temMemory = false;
+  const envsCargoJobs = [];
+
+  while (optIdx < seg.length) {
+    const tok = seg[optIdx];
+    const arg = tok.texto;
+    if (arg === "--") {
+      optIdx++;
+      break;
+    }
+    if (!arg.startsWith("-") || arg === "-") break;
+
+    if (arg.startsWith("--cpus=")) {
+      temCpus = true;
+      const p = parsearCpusDocker(arg.slice(7));
+      if (!p.ok) return p;
+      if (p.valor <= 0 || p.valor > tetos.maxCpus) {
+        edicoes.push({ start: tok.start, end: tok.end, texto: `--cpus=${tetos.cpusFormatado}` });
+        cpusEfetivo = tetos.maxCpus;
+      } else {
+        cpusEfetivo = p.valor;
+      }
+      optIdx++;
+      continue;
+    }
+    if (arg === "--cpus") {
+      const prox = seg[optIdx + 1];
+      if (!prox) return { ok: false, erro: "Flag --cpus sem valor em docker run." };
+      temCpus = true;
+      const p = parsearCpusDocker(prox.texto);
+      if (!p.ok) return p;
+      if (p.valor <= 0 || p.valor > tetos.maxCpus) {
+        edicoes.push({ start: tok.start, end: prox.end, texto: `--cpus=${tetos.cpusFormatado}` });
+        cpusEfetivo = tetos.maxCpus;
+      } else {
+        cpusEfetivo = p.valor;
+      }
+      optIdx += 2;
+      continue;
+    }
+
+    const memInline = arg.startsWith("--memory=")
+      ? arg.slice(9)
+      : arg.startsWith("-m=")
+        ? arg.slice(3)
+        : arg.startsWith("-m") && !arg.startsWith("--") && arg.length > 2
+          ? arg.slice(2)
+          : null;
+    if (memInline !== null) {
+      temMemory = true;
+      const p = parsearMemoriaDockerBytes(memInline);
+      if (!p.ok) return p;
+      if (p.bytes === 0 || p.bytes > tetos.maxMemoriaBytes) {
+        edicoes.push({ start: tok.start, end: tok.end, texto: `--memory=${tetos.memoriaFormatada}` });
+      }
+      optIdx++;
+      continue;
+    }
+    if (arg === "--memory" || arg === "-m") {
+      const prox = seg[optIdx + 1];
+      if (!prox) return { ok: false, erro: "Flag --memory/-m sem valor em docker run." };
+      temMemory = true;
+      const p = parsearMemoriaDockerBytes(prox.texto);
+      if (!p.ok) return p;
+      if (p.bytes === 0 || p.bytes > tetos.maxMemoriaBytes) {
+        edicoes.push({ start: tok.start, end: prox.end, texto: `--memory=${tetos.memoriaFormatada}` });
+      }
+      optIdx += 2;
+      continue;
+    }
+
+    if (arg.startsWith("--memory-swap=")) {
+      const v = arg.slice(14).trim();
+      let excede = v === "-1";
+      if (!excede) {
+        const p = parsearMemoriaDockerBytes(v);
+        if (!p.ok) return p;
+        excede = p.bytes === 0 || p.bytes > tetos.maxMemoriaBytes;
+      }
+      if (excede) {
+        edicoes.push({ start: tok.start, end: tok.end, texto: `--memory-swap=${tetos.memoriaFormatada}` });
+      }
+      optIdx++;
+      continue;
+    }
+    if (arg === "--memory-swap") {
+      const prox = seg[optIdx + 1];
+      if (!prox) return { ok: false, erro: "Flag --memory-swap sem valor em docker run." };
+      const v = prox.texto.trim();
+      let excede = v === "-1";
+      if (!excede) {
+        const p = parsearMemoriaDockerBytes(v);
+        if (!p.ok) return p;
+        excede = p.bytes === 0 || p.bytes > tetos.maxMemoriaBytes;
+      }
+      if (excede) {
+        edicoes.push({ start: tok.start, end: prox.end, texto: `--memory-swap=${tetos.memoriaFormatada}` });
+      }
+      optIdx += 2;
+      continue;
+    }
+
+    const envInline = arg.startsWith("--env=")
+      ? arg.slice(6)
+      : arg.startsWith("-e=")
+        ? arg.slice(3)
+        : arg.startsWith("-e") && !arg.startsWith("--") && arg.length > 2
+          ? arg.slice(2)
+          : null;
+    if (envInline !== null) {
+      if (envInline.startsWith("CARGO_BUILD_JOBS=")) {
+        envsCargoJobs.push({ start: tok.start, end: tok.end, valor: envInline.slice(17) });
+      } else if (envInline === "CARGO_BUILD_JOBS") {
+        envsCargoJobs.push({ start: tok.start, end: tok.end, valor: null });
+      }
+      optIdx++;
+      continue;
+    }
+    if (arg === "-e" || arg === "--env") {
+      const prox = seg[optIdx + 1];
+      if (prox) {
+        if (prox.texto.startsWith("CARGO_BUILD_JOBS=")) {
+          envsCargoJobs.push({ start: tok.start, end: prox.end, valor: prox.texto.slice(17) });
+        } else if (prox.texto === "CARGO_BUILD_JOBS") {
+          envsCargoJobs.push({ start: tok.start, end: prox.end, valor: null });
+        }
+        optIdx += 2;
+      } else {
+        optIdx++;
+      }
+      continue;
+    }
+
+    if (arg.includes("=") || ehFlagDockerRunBool(arg) || (arg.startsWith("-") && !arg.startsWith("--") && arg.length > 2)) {
+      optIdx++;
+    } else {
+      optIdx += 2;
+    }
+  }
+
+  const maxJobsEfetivo = Math.max(1, Math.min(tetos.maxCargoJobs, Math.floor(cpusEfetivo)));
+  let temCargoJobs = false;
+  for (const item of envsCargoJobs) {
+    temCargoJobs = true;
+    if (item.valor === null) {
+      edicoes.push({ start: item.start, end: item.end, texto: `-e CARGO_BUILD_JOBS=${maxJobsEfetivo}` });
+    } else {
+      const lim = validarOuLimitarJobsDocker(item.valor, maxJobsEfetivo);
+      if (!lim.ok) return lim;
+      if (lim.valor !== item.valor.trim()) {
+        edicoes.push({ start: item.start, end: item.end, texto: `-e CARGO_BUILD_JOBS=${lim.valor}` });
+      }
+    }
+  }
+
+  const containerInvocaCargo = optIdx + 1 < seg.length
+    && seg.slice(optIdx + 1).some((t) => textoInvocaCargo(t.texto));
+
+  const injecoes = [];
+  if (!temCpus) injecoes.push(`--cpus=${tetos.cpusFormatado}`);
+  if (!temMemory) injecoes.push(`--memory=${tetos.memoriaFormatada}`);
+  if (!temCargoJobs && containerInvocaCargo) injecoes.push(`-e CARGO_BUILD_JOBS=${maxJobsEfetivo}`);
+  if (injecoes.length > 0) {
+    edicoes.push({ start: runPosFim, end: runPosFim, texto: ` ${injecoes.join(" ")}` });
+  }
+  return { ok: true, usaDockerRun: true, gerenciaTravaExterna: false };
+}
+
+function analisarEBlindarJs(s, tetos, profundidade = 0) {
+  if (profundidade > MAX_PROFUNDIDADE_RECURSAO_DOCKER) {
+    return { ok: false, erro: "Encadeamento excessivo de subshells ao validar política de docker run." };
+  }
+  const lowerTotal = s.toLowerCase();
+  const mencionaDocker = lowerTotal.includes("docker") || desofuscarEscapesShell(lowerTotal).includes("docker");
+  if (mencionaDocker && lowerTotal.includes("frombase64string")) {
+    return { ok: false, erro: "Execução dinâmica de docker via FromBase64String é bloqueada no nó Desktop." };
+  }
+
+  const tokens = tokenizarShellDocker(s);
+  const edicoes = [];
+  let usaDockerRun = false;
+  let gerenciaTravaExterna = comandoGerenciaTravaExterna(s);
+
+  const analisarSubResto = (resto) => {
+    if (!resto.length) return { ok: true, usaDockerRun: false, gerenciaTravaExterna: false };
+    if (resto.length === 1 && resto[0].aspas) {
+      const inner = analisarEBlindarJs(resto[0].texto, tetos, profundidade + 1);
+      if (!inner.ok) return inner;
+      if (inner.alterado) {
+        edicoes.push({ start: resto[0].innerStart, end: resto[0].innerEnd, texto: inner.comando });
+      }
+      return inner;
+    }
+    const ini = resto[0].start;
+    const fim = resto[resto.length - 1].end;
+    const inner = analisarEBlindarJs(s.slice(ini, fim), tetos, profundidade + 1);
+    if (!inner.ok) return inner;
+    if (inner.alterado) edicoes.push({ start: ini, end: fim, texto: inner.comando });
+    return inner;
+  };
+
+  let idx = 0;
+  while (idx < tokens.length) {
+    if (tokens[idx].tipo === "sep") {
+      idx++;
+      continue;
+    }
+    let fim = idx;
+    while (fim < tokens.length && tokens[fim].tipo !== "sep") fim++;
+    const seg = tokens.slice(idx, fim);
+    idx = fim;
+
+    let pos = 0;
+    while (pos < seg.length) {
+      const t = seg[pos];
+      if (!t.aspas && (/^(?:[12]?>|<)/.test(t.texto) || /^[A-Za-z0-9_]+=/.test(t.texto))) {
+        pos++;
+        continue;
+      }
+      const tl = t.texto.toLowerCase();
+      if (!t.aspas && (tl === "call" || tl === "else" || tl === "do")) {
+        pos++;
+        continue;
+      }
+      if (!t.aspas && tl === "env") {
+        pos++;
+        while (pos < seg.length) {
+          const sub = seg[pos].texto;
+          if (sub === "-u" || sub === "--unset") {
+            pos += 2;
+            continue;
+          }
+          if (sub.startsWith("-") || /^[A-Za-z0-9_]+=/.test(sub)) {
+            pos++;
+            continue;
+          }
+          break;
+        }
+        continue;
+      }
+      if (!t.aspas && tl === "if") {
+        let j = pos + 1;
+        if (seg[j] && seg[j].texto.toLowerCase() === "not") j++;
+        if (seg[j] && (seg[j].texto.toLowerCase() === "exist" || seg[j].texto.toLowerCase() === "defined") && j + 2 <= seg.length) {
+          pos = j + 2;
+          continue;
+        }
+      }
+      break;
+    }
+    if (pos >= seg.length) continue;
+
+    const cmdRaw = seg[pos].texto;
+    const exeCru = nomeExecutavelShell(cmdRaw);
+    const exeDesof = nomeExecutavelShell(desofuscarEscapesShell(cmdRaw));
+    if (exeCru !== "docker" && exeDesof === "docker") {
+      return { ok: false, erro: "Invocação ofuscada de docker recusada no nó Desktop." };
+    }
+
+    let segRes = { ok: true, usaDockerRun: false, gerenciaTravaExterna: false };
+    if (["start-process", "saps", "start", "iex", "invoke-expression"].includes(exeCru)) {
+      const restoTxt = desofuscarEscapesShell(seg.slice(pos + 1).map((t) => t.texto).join(" ")).toLowerCase();
+      if (restoTxt.includes("docker")) {
+        return { ok: false, erro: "Invocação indireta ou dinâmica de docker (Start-Process/start/Invoke-Expression) é bloqueada no nó Desktop." };
+      }
+    } else if (exeCru === "cmd") {
+      let j = pos + 1;
+      while (j < seg.length) {
+        const al = seg[j].texto.toLowerCase();
+        if (al === "/c" || al === "/k") {
+          segRes = analisarSubResto(seg.slice(j + 1));
+          break;
+        }
+        if (al.startsWith("/")) j++;
+        else break;
+      }
+    } else if (["sh", "bash", "zsh", "dash", "ash"].includes(exeCru)) {
+      let j = pos + 1;
+      while (j < seg.length) {
+        const a = seg[j].texto;
+        if (a === "-c" || (a.startsWith("-") && !a.startsWith("--") && a.endsWith("c"))) {
+          if (seg[j + 1]) {
+            const inner = analisarEBlindarJs(seg[j + 1].texto, tetos, profundidade + 1);
+            if (!inner.ok) return inner;
+            if (inner.alterado) {
+              edicoes.push({ start: seg[j + 1].innerStart, end: seg[j + 1].innerEnd, texto: inner.comando });
+            }
+            segRes = inner;
+          }
+          break;
+        }
+        if (a === "-o" || a === "+o") j += 2;
+        else if (a.startsWith("-")) j++;
+        else break;
+      }
+    } else if (exeCru === "powershell" || exeCru === "pwsh") {
+      let j = pos + 1;
+      while (j < seg.length) {
+        const al = seg[j].texto.toLowerCase();
+        if (al.startsWith("-") || al.startsWith("/")) {
+          if (ehFlagPsEncodedCommand(al)) {
+            const prox = seg[j + 1];
+            if (!prox) return { ok: false, erro: "Parâmetro -EncodedCommand sem valor recusado pela política de docker run." };
+            const dec = decodificarPsEncodedCommand(prox.texto);
+            if (!dec.ok) return dec;
+            const inner = analisarEBlindarJs(dec.texto, tetos, profundidade + 1);
+            if (!inner.ok) return inner;
+            if (inner.usaDockerRun && inner.alterado) {
+              edicoes.push({ start: prox.start, end: prox.end, texto: codificarPsEncodedCommand(inner.comando) });
+            }
+            segRes = inner;
+            break;
+          }
+          if (ehFlagPsCommand(al)) {
+            segRes = analisarSubResto(seg.slice(j + 1));
+            break;
+          }
+          if (ehFlagPsFile(al)) break;
+          if (ehFlagPsComArg(al)) j += 2;
+          else j++;
+          continue;
+        }
+        if (!al.endsWith(".ps1")) {
+          segRes = analisarSubResto(seg.slice(j));
+        }
+        break;
+      }
+    } else if (exeCru === "docker") {
+      segRes = analisarDockerDiretoJs(seg.slice(pos), tetos, edicoes);
+    }
+
+    if (!segRes.ok) return segRes;
+    if (segRes.usaDockerRun) usaDockerRun = true;
+    if (segRes.gerenciaTravaExterna) gerenciaTravaExterna = true;
+  }
+
+  const alterado = edicoes.length > 0;
+  const comando = alterado ? aplicarEdicoesTexto(s, edicoes) : s;
+  return { ok: true, comando, usaDockerRun, alterado, gerenciaTravaExterna };
+}
+
+export function blindarComandoDockerRun(comando, opts = {}) {
+  const texto = String(comando || "");
+  const tetos = opts.tetos || resolverTetosDockerNo(opts);
+  const res = analisarEBlindarJs(texto, tetos, 0);
+  if (!res.ok) return res;
+  const usaScriptBuild = comandoInvocaCorppaneBuildPc(res.comando);
+  return {
+    ok: true,
+    comando: res.comando,
+    usaDockerRun: res.usaDockerRun || usaScriptBuild,
+    alterado: res.alterado,
+    gerenciaTravaExterna: res.gerenciaTravaExterna || comandoGerenciaTravaExterna(texto),
+    tetos,
+  };
+}
+
+export function montarArgsDockerImagem({ imagem, comando, cwd, env = null, tetos = resolverTetosDockerNo() } = {}) {
+  const img = String(imagem || "").trim();
+  if (!img || !RE_IMAGEM_DOCKER_SEGURA.test(img)) {
+    return { ok: false, erro: `Imagem Docker inválida: ${imagem}` };
+  }
+  const envLimpo = {};
+  if (env && typeof env === "object") {
+    for (const [k, v] of Object.entries(env)) {
+      if (!RE_ENV_NOME_SEGURO.test(k)) {
+        return { ok: false, erro: `Variável de ambiente inválida em dockerImagem: ${k}` };
+      }
+      if (k === "CARGO_BUILD_JOBS") {
+        const lim = validarOuLimitarJobsDocker(v, tetos.maxCargoJobs);
+        if (!lim.ok) return lim;
+        envLimpo[k] = lim.valor;
+      } else {
+        envLimpo[k] = String(v ?? "");
+      }
+    }
+  }
+  if (!("CARGO_BUILD_JOBS" in envLimpo) && textoInvocaCargo(comando)) {
+    envLimpo.CARGO_BUILD_JOBS = String(tetos.maxCargoJobs);
+  }
+  const args = [
+    "run",
+    "--rm",
+    `--cpus=${tetos.cpusFormatado}`,
+    `--memory=${tetos.memoriaFormatada}`,
+    "-w",
+    "/work",
+    "-v",
+    `${cwd}:/work`,
+  ];
+  for (const [k, v] of Object.entries(envLimpo)) {
+    args.push("-e", `${k}=${v}`);
+  }
+  args.push(img, "sh", "-c", String(comando || ""));
+  return { ok: true, args, env: envLimpo, dockerCpus: tetos.cpusFormatado, dockerMemory: tetos.memoriaFormatada };
+}
+
+export async function verificarContainersEfemerosAtivos(execFileFn = execFile, timeoutMs = TIMEOUT_PROBE_DOCKER_MS) {
+  const ps = await executarProbe(execFileFn, "docker", ["ps", "-q"], timeoutMs);
+  if (!ps.ok) {
+    return { ok: false, erro: "docker ps falhou ou expirou ao verificar containers ativos.", ativos: [] };
+  }
+  const ids = ps.stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (ids.length === 0) {
+    return { ok: true, ativos: [] };
+  }
+  const insp = await executarProbe(
+    execFileFn,
+    "docker",
+    ["inspect", "--format", "{{.Id}}|{{.Name}}|{{.HostConfig.RestartPolicy.Name}}|{{.Config.Image}}", ...ids],
+    timeoutMs,
+  );
+  if (!insp.ok) {
+    return { ok: false, erro: "docker inspect falhou ou expirou ao conferir RestartPolicy.", ativos: [] };
+  }
+  const efemeros = [];
+  for (const linha of insp.stdout.split(/\r?\n/)) {
+    const t = linha.trim();
+    if (!t) continue;
+    const [cid = "", nome = "", restart = "", imagem = ""] = t.split("|");
+    if (RESTART_POLICIES_FIXOS.has(restart.trim().toLowerCase())) {
+      continue;
+    }
+    efemeros.push({ id: cid.slice(0, 12), nome, restart: restart || "no", imagem });
+  }
+  return { ok: true, ativos: efemeros };
+}
+
+export function adquirirTravaDockerArquivo(travaArquivo, assinatura, fsDeps = fs) {
+  try {
+    fsDeps.mkdirSync(path.dirname(travaArquivo), { recursive: true });
+    fsDeps.writeFileSync(travaArquivo, `${assinatura}\n`, { encoding: "utf8", flag: "wx" });
+    return { ok: true, ocupada: false, dono: assinatura };
+  } catch (err) {
+    if (err?.code === "EEXIST") {
+      let dono = "(ocupada)";
+      try {
+        dono = String(fsDeps.readFileSync(travaArquivo, "utf8") || "").trim() || "(sem identificação)";
+      } catch {}
+      return { ok: false, ocupada: true, dono };
+    }
+    return { ok: false, ocupada: false, erro: err?.message || String(err) };
+  }
+}
+
+export function liberarTravaDockerArquivo(travaArquivo, assinatura, fsDeps = fs) {
+  try {
+    const atual = String(fsDeps.readFileSync(travaArquivo, "utf8") || "").trim();
+    if (atual !== String(assinatura || "").trim()) return false;
+    fsDeps.rmSync(travaArquivo, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function selecionarProximasTarefas(
+  validadas,
+  { ativos = [], maxPesadas = MAX_PESADAS, maxLeves = MAX_LEVES } = {},
+) {
+  let rodandoPesadas = 0;
+  let rodandoLeves = 0;
+  for (const t of ativos) {
+    if (t?.categoria === "pesado" || t?.usaDockerRun) rodandoPesadas++;
+    else rodandoLeves++;
+  }
+  const aceitas = [];
+  const adiadas = [];
+  for (const v of validadas) {
+    const ehExclusiva = v.categoria === "pesado" || Boolean(v.usaDockerRun);
+    if (ehExclusiva) {
+      if (rodandoPesadas >= maxPesadas) {
+        adiadas.push({ tarefa: v, motivo: "fila_pesado_ou_docker_ocupada" });
+        continue;
+      }
+      rodandoPesadas++;
+      aceitas.push(v);
+    } else {
+      if (rodandoLeves >= maxLeves) {
+        adiadas.push({ tarefa: v, motivo: "fila_leve_ocupada" });
+        continue;
+      }
+      rodandoLeves++;
+      aceitas.push(v);
+    }
+  }
+  return { aceitas, adiadas };
+}
+
 function lerSpecContexto(tarefa) {
   try {
     const v = JSON.parse(String(tarefa?.contexto_json || "{}"));
@@ -394,6 +1214,7 @@ export function validarTarefaLocal(tarefa, pastasPermitidas, deps = {}) {
   const existsSync = deps.existsSync || fs.existsSync;
   const statSync = deps.statSync || fs.statSync;
   const tmpdir = deps.tmpdir || os.tmpdir();
+  const tetos = deps.tetos || resolverTetosDockerNo();
   const id = Number(tarefa?.id || 0);
   if (!Number.isFinite(id) || id < ID_MINIMO_SEGURO) {
     return { ok: false, motivo: `legado_protegido_id_${id}` };
@@ -471,7 +1292,53 @@ export function validarTarefaLocal(tarefa, pastasPermitidas, deps = {}) {
     return { ok: false, motivo: "cwd_inexistente" };
   }
 
-  return { ok: true, tipo: "comando", id, categoria, cwd: cwdResolvido, comando, timeoutMs };
+  const blind = blindarComandoDockerRun(comando, { tetos });
+  if (!blind.ok) {
+    return { ok: false, motivo: `docker_run_bloqueado:${blind.erro}`, reportarFalha: true, erro: blind.erro };
+  }
+
+  const dockerImagem = String(spec.dockerImagem || spec.docker_imagem || "").trim();
+  if (dockerImagem) {
+    const mont = montarArgsDockerImagem({
+      imagem: dockerImagem,
+      comando: blind.comando,
+      cwd: cwdResolvido,
+      env: spec.env || null,
+      tetos,
+    });
+    if (!mont.ok) {
+      return { ok: false, motivo: `docker_imagem_invalida:${mont.erro}`, reportarFalha: true, erro: mont.erro };
+    }
+    return {
+      ok: true,
+      tipo: "docker",
+      id,
+      categoria: "pesado",
+      usaDockerRun: true,
+      gerenciaTravaExterna: false,
+      cwd: cwdResolvido,
+      comando: blind.comando,
+      dockerImagem,
+      dockerArgs: mont.args,
+      dockerCpus: mont.dockerCpus,
+      dockerMemory: mont.dockerMemory,
+      timeoutMs,
+    };
+  }
+
+  const usaDockerRun = Boolean(blind.usaDockerRun || spec.dockerTravaExclusiva || spec.docker_trava_exclusiva);
+  const categoriaFinal = usaDockerRun ? "pesado" : categoria;
+  return {
+    ok: true,
+    tipo: "comando",
+    id,
+    categoria: categoriaFinal,
+    usaDockerRun,
+    gerenciaTravaExterna: Boolean(blind.gerenciaTravaExterna),
+    cwd: cwdResolvido,
+    comando: blind.comando,
+    timeoutMs,
+  };
 }
 
 let cacheDeteccao = null;
@@ -973,12 +1840,15 @@ async function executarTelaValidada(cfg, v, aoConcluir) {
   }
 }
 
-function executarTarefaValidada(cfg, v, aoConcluir) {
+function executarTarefaValidada(cfg, v, aoConcluir, travaReservada = null) {
   if (v.tipo === "tela") {
     void executarTelaValidada(cfg, v, aoConcluir);
     return;
   }
-  if (emExecucao.has(v.id)) return;
+  if (emExecucao.has(v.id)) {
+    if (travaReservada) liberarTravaDockerArquivo(travaReservada.arquivo, travaReservada.assinatura);
+    return;
+  }
   const inicio = Date.now();
   const chunks = [];
   let totalBytes = 0;
@@ -997,15 +1867,22 @@ function executarTarefaValidada(cfg, v, aoConcluir) {
     totalBytes += fatia.length;
   };
 
-  const child = spawn("cmd.exe", ["/d", "/s", "/c", v.comando], {
-    cwd: v.cwd,
-    windowsHide: true,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const child = v.tipo === "docker"
+    ? spawn("docker", v.dockerArgs, {
+        cwd: v.cwd,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+    : spawn("cmd.exe", ["/d", "/s", "/c", v.comando], {
+        cwd: v.cwd,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
 
   const entrada = {
     child,
     categoria: v.categoria,
+    usaDockerRun: Boolean(v.usaDockerRun),
     cancelada: false,
     expirou: false,
     cancelar: () => {
@@ -1014,7 +1891,7 @@ function executarTarefaValidada(cfg, v, aoConcluir) {
     },
   };
   emExecucao.set(v.id, entrada);
-  registrar(`RUN tarefa id=${v.id} cwd=${v.cwd}`);
+  registrar(`RUN tarefa id=${v.id} tipo=${v.tipo} cat=${v.categoria} docker=${Boolean(v.usaDockerRun)} cwd=${v.cwd}`);
   void reportarTarefa(cfg, v.id, { estado: "rodando", progresso: "Executando no nó Windows", pct: 10 }).catch(() => {});
 
   const timer = setTimeout(() => {
@@ -1030,6 +1907,9 @@ function executarTarefaValidada(cfg, v, aoConcluir) {
     finalizada = true;
     clearTimeout(timer);
     emExecucao.delete(v.id);
+    if (travaReservada) {
+      liberarTravaDockerArquivo(travaReservada.arquivo, travaReservada.assinatura);
+    }
     const duracaoMs = Date.now() - inicio;
     let saida = Buffer.concat(chunks).toString("utf8");
     if (truncado) saida += "\n[saida truncada em 96 KiB]";
@@ -1109,10 +1989,70 @@ async function enviarHeartbeat(cfg, aoConcluirTarefa) {
   }
 
   let aceitas = 0;
+  const validadas = [];
   for (const tarefa of listaPendentes) {
+    const tid = Number(tarefa?.id || 0);
+    if (emExecucao.has(tid)) continue;
     const v = validarTarefaLocal(tarefa, cfg.pastasPermitidas);
     if (!v.ok) {
       registrarSkip(tarefa?.id ?? "?", v.motivo);
+      if (v.reportarFalha && tid > 0 && !falhasReportadas.has(tid)) {
+        falhasReportadas.add(tid);
+        void reportarTarefa(cfg, tid, {
+          estado: "falhou",
+          erro: v.erro || v.motivo,
+          codigo_saida: 1,
+        }).catch(() => {});
+      }
+      continue;
+    }
+    validadas.push(v);
+  }
+
+  const { aceitas: candidatas } = selecionarProximasTarefas(validadas, {
+    ativos: Array.from(emExecucao.values()),
+    maxPesadas: MAX_PESADAS,
+    maxLeves: MAX_LEVES,
+  });
+
+  const travaArq = String(process.env.CORPPANE_DOCKER_TRAVA || TRAVA_DOCKER_PADRAO).trim();
+  for (const v of candidatas) {
+    const ehExclusiva = v.categoria === "pesado" || Boolean(v.usaDockerRun);
+    if (ehExclusiva && iniciandoExclusiva) {
+      continue;
+    }
+    if (v.usaDockerRun) {
+      iniciandoExclusiva = true;
+      let travaReservada = null;
+      try {
+        if (fs.existsSync(travaArq)) {
+          registrar(`DEFER tarefa id=${v.id} motivo=trava_docker_ocupada:${travaArq}`);
+          continue;
+        }
+        const chk = await verificarContainersEfemerosAtivos();
+        if (!chk.ok) {
+          registrar(`DEFER tarefa id=${v.id} motivo=${chk.erro}`);
+          continue;
+        }
+        if (chk.ativos.length > 0) {
+          const nomes = chk.ativos.map((c) => `${c.id}:${c.imagem}`).join(",");
+          registrar(`DEFER tarefa id=${v.id} motivo=container_efemero_ativo:${nomes}`);
+          continue;
+        }
+        if (!v.gerenciaTravaExterna) {
+          const assinatura = `corppane-no:${v.id}:pid=${process.pid}`;
+          const aq = adquirirTravaDockerArquivo(travaArq, assinatura);
+          if (!aq.ok) {
+            registrar(`DEFER tarefa id=${v.id} motivo=trava_docker_concorrente:${aq.dono || aq.erro}`);
+            continue;
+          }
+          travaReservada = { arquivo: travaArq, assinatura };
+        }
+        aceitas++;
+        executarTarefaValidada(cfg, v, aoConcluirTarefa, travaReservada);
+      } finally {
+        iniciandoExclusiva = false;
+      }
       continue;
     }
     aceitas++;
