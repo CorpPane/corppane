@@ -76,6 +76,7 @@ const GUIA_AJUDA: &str = concat!(
     "orq.servidor.tarefa(args: { servidor: string; acao: \"iniciar\"|\"ver\"|\"parar\"|\"listar\"; comando?: string; tarefa_id?: string; estado?: string; cursor?: string }): Promise<unknown>\n",
     "orq.servidor.arquivos(args: { servidor: string; acao: \"listar\"|\"stat\"|\"ler\"|\"escrever\"|\"baixar\"|\"enviar\"; caminho: string; conteudo?: string; sobrescrever?: boolean; limite_bytes?: number }): Promise<unknown>\n",
     "orq.servidor.tunel(args: { servidor: string; acao: \"abrir\"|\"listar\"|\"fechar\"; host_remoto?: string; porta_remota?: number; ttl_s?: number; tunel_id?: string }): Promise<unknown>\n",
+    "orq.servidor.gerenciar(args: { acao: \"criar\"|\"atualizar\"|\"remover\"|\"sondar_host_key\"|\"confirmar_chave\"|\"permissoes\"; servidor?: string; [campo: string]: unknown }): Promise<unknown> // admin local (S-24 ou direto se admin_chat_direto)\n",
     "orq.proxies.listar(filtros?) | orq.proxies.status(proxy?) | orq.proxies.testar(proxy?) | orq.proxies.testar_todos() | orq.proxies.criar(args) | orq.proxies.atualizar(args) | orq.proxies.remover(proxy) | orq.proxies.requisitar({ url, metodo?, proxy?, pais?, cabecalhos?, corpo?, timeout_ms?, max_bytes? }) | orq.proxies.abrir_tunel({ proxy?, pais?, ttl_s? }) | orq.proxies.listar_tuneis() | orq.proxies.fechar_tunel(tunel_id) | orq.proxies.listar_provedores() | orq.proxies.conectar_provedor(args) | orq.proxies.sincronizar_provedor(provedorIdOuArgs) | orq.proxies.remover_provedor(provedorIdOuArgs)\n",
     "orq.muse(opOuArgs) | orq.muse.estado() | orq.muse.abrir() | orq.muse.listarConversas() | orq.muse.enviar(args) | orq.muse.lerMensagens(args?) | orq.muse.cota()\n",
     "orq.ideias.contexto(args?) | orq.ideias.listar(args?) | orq.ideias.propor(args) | orq.ideias.atualizar(args)"
@@ -158,6 +159,7 @@ globalThis.orq = Object.freeze({{
     tarefa: (args) => __pedir('servidor', 'tarefa', args ?? {{}}),
     arquivos: (args) => __pedir('servidor', 'arquivos', args ?? {{}}),
     tunel: (args) => __pedir('servidor', 'tunel', args ?? {{}}),
+    gerenciar: (args) => __pedir('servidor', 'gerenciar', args ?? {{}}),
   }}),
   colab: Object.freeze({{
     contas: () => __pedir('colab', 'contas', {{}}),
@@ -1028,6 +1030,11 @@ impl PonteCodeMode {
                     }
                 },
                 "servidor" => match metodo {
+                    "gerenciar" => {
+                        return Err(Recusa::proibido(
+                            "Ações administrativas pelo chat (orq.servidor.gerenciar) não são permitidas via MCP externo.",
+                        ));
+                    }
                     "listar" | "sondar" => {
                         if !tem("leitura") {
                             return Err(Recusa::proibido(
@@ -1101,6 +1108,7 @@ impl PonteCodeMode {
                 "tarefa" => Some("servidor_tarefa"),
                 "arquivos" => Some("servidor_arquivos"),
                 "tunel" => Some("servidor_tunel"),
+                "gerenciar" => Some("servidor_gerenciar"),
                 _ => Some("servidor_executar"),
             },
             "colab" => Some("colab"),
@@ -1316,9 +1324,22 @@ impl ChamadorHost for PonteCodeMode {
                 "buscar_proton" => self.exigir_sem_contaminacao("orq.chave.buscar_proton")?,
                 _ => {}
             },
-            // `orq.servidor`: a contaminação é marcada na volta da chamada (o dado só fica
-            // visível ao script depois que ela resolve) e a mutação não é barrada aqui: vai
-            // como `_contaminado_a4` e volta pendente de `S-24` (ver `tratar_servidor`).
+            // `orq.servidor`: `gerenciar` (exceto leitura `sondar_host_key`) exige execução limpa
+            // contra injeção de prompt (pode executar direto quando `admin_chat_direto` estiver
+            // ligado). Nos demais métodos, a contaminação é marcada na volta da chamada e a
+            // mutação segue como `_contaminado_a4` para rebaixamento a `S-24` (ver `tratar_servidor`).
+            "servidor" => {
+                if metodo == "gerenciar" {
+                    let acao = args
+                        .get("acao")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if acao != "sondar_host_key" {
+                        self.exigir_sem_contaminacao("orq.servidor.gerenciar")?;
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1359,11 +1380,16 @@ impl ChamadorHost for PonteCodeMode {
 
 /// `true` quando o método de `orq.servidor` devolve dado lido do servidor remoto (`C13-30.2`).
 fn servidor_traz_dado(metodo: &str, args: &Map<String, Value>) -> bool {
-    let acao = args.get("acao").and_then(Value::as_str).unwrap_or("");
+    let acao = args
+        .get("acao")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
     match metodo {
         "sondar" | "executar" => true,
         "tarefa" => acao == "ver",
         "arquivos" => matches!(acao, "listar" | "ler" | "baixar" | "stat"),
+        "gerenciar" => acao == "sondar_host_key",
         _ => false,
     }
 }
@@ -1373,6 +1399,7 @@ fn servidor_traz_dado(metodo: &str, args: &Map<String, Value>) -> bool {
 fn fonte_servidor(args: &Map<String, Value>) -> String {
     let sel: String = args
         .get("servidor")
+        .or_else(|| args.get("slug"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
@@ -1472,7 +1499,7 @@ impl PonteCodeMode {
     ) -> Result<Value, Recusa> {
         if !matches!(
             metodo,
-            "listar" | "sondar" | "executar" | "tarefa" | "arquivos" | "tunel"
+            "listar" | "sondar" | "executar" | "tarefa" | "arquivos" | "tunel" | "gerenciar"
         ) {
             return Err(Recusa::nao_encontrado(format!(
                 "Método desconhecido em orq.servidor: {metodo}"

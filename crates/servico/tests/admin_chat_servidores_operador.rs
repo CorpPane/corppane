@@ -1419,3 +1419,247 @@ async fn acesso_livre_tag_reservada_previa_campos_listar_e_prevalidacao() {
     assert_eq!(r_patch.json["servidor"]["acesso_livre_agentes"], false);
     assert_eq!(r_patch.json["servidor"]["tags"], json!(["dev"]));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codemode_orq_servidor_gerenciar_s24_direto_e_travas() {
+    let amb = subir().await;
+    let auth_ana = format!("Bearer {TOK_ANA}");
+
+    // 1. Padrão S-24 (admin_chat_direto = false): orq.servidor.gerenciar via `codigo` gera `ac_`.
+    let res_s24 = amb
+        .nucleo
+        .mcp
+        .chamar_ferramenta(
+            &ctx_ana(42),
+            "codigo",
+            json!({
+                "codigo": r#"return await orq.servidor.gerenciar({
+                    acao: "criar",
+                    nome: "GCP US2 CodeMode",
+                    slug: "gcp-us2-cm",
+                    ambiente: "producao",
+                    transporte: "direto",
+                    host: "35.211.221.85",
+                    porta: 22,
+                    usuario_remoto: "leo",
+                    origem_chave: "gerada_cofre"
+                });"#
+            }),
+        )
+        .await
+        .expect("criar servidor via orq.servidor.gerenciar (S-24)");
+    let v_s24: Value = serde_json::from_str(&res_s24).expect("json s24");
+    assert_eq!(v_s24["ok"], true, "{v_s24}");
+    assert_eq!(v_s24["pendente"], true, "{v_s24}");
+    assert_eq!(v_s24["modo"], "por_ti_s24", "{v_s24}");
+    let pedido_id = v_s24["pedido_id"].as_str().unwrap().to_owned();
+
+    let n_antes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM servidores_ssh")
+        .fetch_one(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+    assert_eq!(n_antes, 0);
+
+    // Confirma em Por ti › Envios e verifica criação sem vazar chave privada.
+    let r_env = http_req(
+        amb.porta,
+        "GET",
+        "/api/v1/por-ti/envios",
+        &[("Authorization", &auth_ana)],
+        None,
+    )
+    .await;
+    let resumo = r_env.json["envios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"].as_str() == Some(&pedido_id))
+        .unwrap()["resumo"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r_ok = http_req(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/por-ti/envios/{pedido_id}/responder"),
+        &[
+            ("Authorization", &auth_ana),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "idem-cm-srv-s24-1"),
+        ],
+        Some(&json!({
+            "decisao": "confirmar",
+            "resumo": resumo,
+            "origem_entrada": "app"
+        })),
+    )
+    .await;
+    assert_eq!(r_ok.status, 200, "{}", r_ok.bruto);
+    assert!(!r_ok.bruto.contains("OPENSSH PRIVATE KEY"));
+
+    // 2. Ativa opt-in admin_chat_direto = true.
+    let r_get = http_req(
+        amb.porta,
+        "GET",
+        "/api/v1/config/roteador",
+        &[("Authorization", &auth_ana)],
+        None,
+    )
+    .await;
+    let etag = r_get.json["etag"].as_str().unwrap().to_owned();
+    let r_put = http_req(
+        amb.porta,
+        "PUT",
+        "/api/v1/config/roteador",
+        &[("Authorization", &auth_ana), ("X-Nucleo-Acao", "1")],
+        Some(&json!({
+            "roteador": {
+                "modelo": r_get.json["roteador"]["modelo"],
+                "incluir_fora_caixa": r_get.json["roteador"]["incluir_fora_caixa"],
+                "segundo_plano": r_get.json["roteador"]["segundo_plano"],
+                "carregar_config_do_projeto": r_get.json["roteador"]["carregar_config_do_projeto"],
+                "admin_chat_direto": true
+            },
+            "classe_modo": r_get.json["classe_modo"],
+            "recuperacao": r_get.json["recuperacao"],
+            "limites_maquina": r_get.json["limites_maquina"],
+            "etag_base": etag
+        })),
+    )
+    .await;
+    assert_eq!(r_put.status, 200, "{}", r_put.bruto);
+
+    // 3. Travas mesmo com admin_chat_direto = true: MCP externo, não-admin, rotina e allowlist.
+    let script_criar = r#"return await orq.servidor.gerenciar({
+        acao: "criar",
+        nome: "Negado CM",
+        slug: "negado-cm",
+        ambiente: "outro",
+        transporte: "direto",
+        host: "1.2.3.4",
+        usuario_remoto: "root"
+    });"#;
+    for (rotulo, ctx) in [
+        ("mcp_externo", ctx_ext_exec()),
+        ("nao_admin", ctx_bia()),
+        ("rotina", ctx_ana(44)),
+        (
+            "allowlist_sem_gerenciar",
+            ContextoChamadaMcp {
+                ferramentas_permitidas: Some(vec![
+                    "codigo".to_owned(),
+                    "servidores_listar".to_owned(),
+                ]),
+                ..ctx_ana(42)
+            },
+        ),
+    ] {
+        let err = amb
+            .nucleo
+            .mcp
+            .chamar_ferramenta(&ctx, "codigo", json!({ "codigo": script_criar }))
+            .await
+            .expect_err(&format!("{rotulo} deveria ser recusado"));
+        assert_eq!(err.status, 403, "{rotulo}: {}", err.mensagem);
+    }
+
+    // 4. Criar, atualizar e remover direto via orq.servidor.gerenciar.
+    let r_dir = amb
+        .nucleo
+        .mcp
+        .chamar_ferramenta(
+            &ctx_ana(42),
+            "codigo",
+            json!({
+                "codigo": r#"return await orq.servidor.gerenciar({
+                    acao: "criar",
+                    nome: "KVM4 CM",
+                    slug: "kvm4-cm",
+                    ambiente: "producao",
+                    transporte: "cloudflared_access",
+                    host: "kvm4-cm-ssh.exemplo.com",
+                    hostname_access: "kvm4-cm-ssh.exemplo.com",
+                    usuario_remoto: "root"
+                });"#
+            }),
+        )
+        .await
+        .expect("criar direto via codemode");
+    let v_dir: Value = serde_json::from_str(&r_dir).unwrap();
+    assert_eq!(v_dir["executado"], true, "{v_dir}");
+    assert_eq!(v_dir["modo"], "direto", "{v_dir}");
+    assert!(
+        v_dir["resultado"]["chave_publica_openssh"]
+            .as_str()
+            .unwrap()
+            .starts_with("ssh-ed25519 ")
+    );
+    assert!(!r_dir.contains("OPENSSH PRIVATE KEY"));
+
+    let r_upd = amb
+        .nucleo
+        .mcp
+        .chamar_ferramenta(
+            &ctx_ana(42),
+            "codigo",
+            json!({
+                "codigo": r#"return await orq.servidor.gerenciar({
+                    acao: "atualizar",
+                    servidor: "kvm4-cm",
+                    descricao: "Atualizado via Code Mode"
+                });"#
+            }),
+        )
+        .await
+        .expect("atualizar direto via codemode");
+    assert_eq!(
+        serde_json::from_str::<Value>(&r_upd).unwrap()["executado"],
+        true
+    );
+
+    let r_rem = amb
+        .nucleo
+        .mcp
+        .chamar_ferramenta(
+            &ctx_ana(42),
+            "codigo",
+            json!({
+                "codigo": r#"return await orq.servidor.gerenciar({
+                    acao: "remover",
+                    servidor: "kvm4-cm",
+                    revogar_chave_cofre: true
+                });"#
+            }),
+        )
+        .await
+        .expect("remover direto via codemode");
+    assert_eq!(
+        serde_json::from_str::<Value>(&r_rem).unwrap()["executado"],
+        true
+    );
+
+    let n_kvm4: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM servidores_ssh WHERE slug = 'kvm4-cm'")
+            .fetch_one(amb.nucleo.pool_nucleo())
+            .await
+            .unwrap();
+    assert_eq!(n_kvm4, 0);
+
+    // 5. sondar_host_key em servidor inexistente devolve erro limpo (404) e nunca 500.
+    let err_hk = amb
+        .nucleo
+        .mcp
+        .chamar_ferramenta(
+            &ctx_ana(42),
+            "codigo",
+            json!({
+                "codigo": r#"return await orq.servidor.gerenciar({
+                    acao: "sondar_host_key",
+                    servidor: "nao-existe-cm"
+                });"#
+            }),
+        )
+        .await
+        .expect_err("sondar_host_key inexistente");
+    assert_eq!(err_hk.status, 404, "{}", err_hk.mensagem);
+}

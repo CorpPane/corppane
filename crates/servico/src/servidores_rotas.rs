@@ -5342,9 +5342,54 @@ fn recusa_de(e: ErroApi) -> Recusa {
     Recusa::nova(e.status, format!("{}: {}", e.codigo, e.mensagem))
 }
 
-/// Porta MCP das 6 ferramentas de servidor (`C13-29`). O servidor MCP não sabe se o turno já
-/// leu dado externo, então a chamada entra como contaminada (`A4`, fail-closed): mutação vira
-/// pedido `S-24`; leitura segue livre.
+/// Executa a ferramenta administrativa `servidor_gerenciar` (compartilhada entre MCP direto e
+/// `orq.servidor.gerenciar` no Code Mode): valida chamador admin local (sem MCP externo nem
+/// rotina), atende `sondar_host_key` e despacha mutações via `admin_chat` (S-24 ou direto).
+async fn executar_ferramenta_servidor_gerenciar(
+    srv: &Srv,
+    ctx: &nucleo_mcp::mcp::ContextoChamadaMcp,
+    args: &Value,
+) -> Result<Value, Recusa> {
+    let chamador = crate::admin_chat::verificar_chamador_admin_chat(srv, ctx).await?;
+    let obj = args.as_object().ok_or_else(|| {
+        Recusa::entrada_invalida("Argumentos de servidor_gerenciar devem ser objeto.")
+    })?;
+    let acao = obj
+        .get("acao")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Recusa::entrada_invalida("Campo \"acao\" obrigatório."))?;
+    if acao == "sondar_host_key" {
+        let alvo = obj
+            .get("servidor")
+            .or_else(|| obj.get("slug"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Recusa::entrada_invalida("Informe \"servidor\" (id ou slug)."))?;
+        return sondar_host_key_operador(srv, alvo)
+            .await
+            .map_err(recusa_de);
+    }
+    let (titulo, previa, params_san, carga) =
+        preparar_mutacao_admin_chat_servidor(srv, &chamador, acao, obj).await?;
+    crate::admin_chat::despachar_mutacao_admin(
+        srv,
+        &chamador,
+        "servidores",
+        acao,
+        &titulo,
+        &previa,
+        &params_san,
+        &carga,
+    )
+    .await
+}
+
+/// Porta MCP das 7 ferramentas de servidor (`C13-29` + Fase 2 `servidor_gerenciar`). O servidor
+/// MCP não sabe se o turno já leu dado externo, então as ferramentas operacionais entram como
+/// contaminadas (`A4`, fail-closed): mutação vira pedido `S-24`; leitura segue livre.
 pub struct PortaServidoresMcp {
     pub vinculo: VinculoSrv,
 }
@@ -5359,44 +5404,7 @@ impl nucleo_mcp::mcp::PortaFerramentaMcp for PortaServidoresMcp {
         Box::pin(async move {
             let srv = srv_do_vinculo(&self.vinculo)?;
             if nome_canonico == "servidor_gerenciar" {
-                let chamador = crate::admin_chat::verificar_chamador_admin_chat(&srv, ctx).await?;
-                let obj = args.as_object().ok_or_else(|| {
-                    Recusa::entrada_invalida("Argumentos de servidor_gerenciar devem ser objeto.")
-                })?;
-                let acao = obj
-                    .get("acao")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| Recusa::entrada_invalida("Campo \"acao\" obrigatório."))?;
-                if acao == "sondar_host_key" {
-                    let alvo = obj
-                        .get("servidor")
-                        .or_else(|| obj.get("slug"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            Recusa::entrada_invalida("Informe \"servidor\" (id ou slug).")
-                        })?;
-                    let v = sondar_host_key_operador(&srv, alvo)
-                        .await
-                        .map_err(recusa_de)?;
-                    return Ok(serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".to_owned()));
-                }
-                let (titulo, previa, params_san, carga) =
-                    preparar_mutacao_admin_chat_servidor(&srv, &chamador, acao, obj).await?;
-                let v = crate::admin_chat::despachar_mutacao_admin(
-                    &srv,
-                    &chamador,
-                    "servidores",
-                    acao,
-                    &titulo,
-                    &previa,
-                    &params_san,
-                    &carga,
-                )
-                .await?;
+                let v = executar_ferramenta_servidor_gerenciar(&srv, ctx, &args).await?;
                 return Ok(serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".to_owned()));
             }
             let (rotina_id, servico) = rotina_da_conversa(&srv, ctx.conversa_id).await;
@@ -5418,8 +5426,14 @@ impl nucleo_mcp::mcp::PortaFerramentaMcp for PortaServidoresMcp {
     }
 }
 
-/// Despachante do módulo `orq.servidor` do Code Mode (`C13-30`). A ponte do Code Mode põe
-/// `_contaminado_a4` em `args`; a fonte canônica volta em `_fonte` para `registrar_fonte`.
+static OPCOES_CODEMODE_SERVIDOR_VAZIAS: nucleo_codemode::codemode::OpcoesChamadaCodeMode =
+    nucleo_codemode::codemode::OpcoesChamadaCodeMode {
+        externo: None,
+        ferramentas_permitidas: None,
+    };
+
+/// Despachante do módulo `orq.servidor` do Code Mode (`C13-30` + `gerenciar`). A ponte do Code
+/// Mode põe `_contaminado_a4` em `args`; a fonte canônica volta em `_fonte` para `registrar_fonte`.
 pub struct DespachanteServidoresCodeMode {
     pub vinculo: VinculoSrv,
 }
@@ -5431,6 +5445,16 @@ impl nucleo_codemode::codemode::DespachanteCodeMode for DespachanteServidoresCod
         conversa: &'a nucleo_conectores::conectores::ConversaConector,
         chamada: nucleo_codemode::codemode::ChamadaHostModulo,
     ) -> nucleo_codemode::FuturoHost<'a> {
+        self.chamar_modulo_com_opcoes(pessoa, conversa, chamada, &OPCOES_CODEMODE_SERVIDOR_VAZIAS)
+    }
+
+    fn chamar_modulo_com_opcoes<'a>(
+        &'a self,
+        pessoa: &'a nucleo_conectores::conectores::PessoaConector,
+        conversa: &'a nucleo_conectores::conectores::ConversaConector,
+        chamada: nucleo_codemode::codemode::ChamadaHostModulo,
+        opcoes: &'a nucleo_codemode::codemode::OpcoesChamadaCodeMode,
+    ) -> nucleo_codemode::FuturoHost<'a> {
         Box::pin(async move {
             let srv = srv_do_vinculo(&self.vinculo)?;
             let mut args = chamada.args;
@@ -5439,6 +5463,52 @@ impl nucleo_codemode::codemode::DespachanteCodeMode for DespachanteServidoresCod
                 .remove("_contaminado_a4")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            if chamada.metodo == "gerenciar" {
+                if !conversa.email.eq_ignore_ascii_case(&pessoa.email) {
+                    return Err(Recusa::proibido("Esta conversa pertence a outra pessoa."));
+                }
+                let externo = opcoes.externo.as_ref().map(|e| {
+                    let escopos = e
+                        .escopos
+                        .iter()
+                        .filter_map(|s| nucleo_mcp::mcp::EscopoMcpExterno::parse(s).ok())
+                        .collect();
+                    nucleo_mcp::mcp::ContextoExternoMcp {
+                        token_id: e.token_id.clone(),
+                        nome_token: e.nome_token.clone(),
+                        area_id: e.area_id.clone(),
+                        escopos,
+                    }
+                });
+                let ctx = nucleo_mcp::mcp::ContextoChamadaMcp {
+                    email: pessoa.email.clone(),
+                    nome: pessoa.nome.clone(),
+                    usuario: String::new(),
+                    conversa_id: conversa.id,
+                    funcionario_id: conversa.funcionario_id.unwrap_or(0),
+                    externo,
+                    ferramentas_permitidas: opcoes.ferramentas_permitidas.clone(),
+                };
+                let eh_sonda_hk = args
+                    .get("acao")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some("sondar_host_key");
+                let mut valor =
+                    executar_ferramenta_servidor_gerenciar(&srv, &ctx, &Value::Object(args))
+                        .await?;
+                if eh_sonda_hk
+                    && let Some(slug) = valor
+                        .get("slug")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                    && let Some(obj) = valor.as_object_mut()
+                {
+                    obj.insert("_fonte".to_owned(), Value::String(format!("servidor:{slug}")));
+                }
+                return Ok(valor);
+            }
             let nome = match chamada.metodo.as_str() {
                 "listar" => "servidores_listar",
                 "sondar" => "servidor_sondar",
