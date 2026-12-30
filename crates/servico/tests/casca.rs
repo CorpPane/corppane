@@ -3115,7 +3115,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n4t.css",
-        "2bad1a70f012518e53e9d4fb8fb0119d9209c7856b7be0d5f1a55083f3ad4be8",
+        "c7e694ad23ef5e54c7c6cf0c24c8af4ebf4674e2c50a05d868c57c49a30e56b2",
     ),
     (
         "ativos/css/lazy/navegador.css",
@@ -3295,7 +3295,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/config.js",
-        "aad21e2968d97c6333ad6db6a5dc3d043828c875097ed567c7ed8b3833124489",
+        "d588542cca8d73fa019c7e40fdb3468a50f8e458ce4048a1579c2c9ea990f3df",
     ),
     (
         "ativos/js/lazy/conversa-simples.js",
@@ -3447,7 +3447,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "5208057424a47c88139619032506e7e40820515e57740d0aef3cbff9a9127e82",
+        "bb19bbbafc31e8cbf3e49d8693c2e81b6e528b9b2feb7d2ed04ea2d95f2a41ae",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
@@ -3539,7 +3539,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-config-a.js",
-        "ebc23f8eca16d845bc4c66eb988673c1ee39931de4d930a36ad6cf65bb5a4207",
+        "3c69f7c41bb31c93b84f197928a3d10cb025f075774bebabf3353ed3f5c85abd",
     ),
     (
         "ativos/js/lazy/n4t-config-agentes.js",
@@ -3564,6 +3564,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     (
         "ativos/js/lazy/n4t-faixa-rede.js",
         "0879d18eadafe88a111696f348d181a95437a701ca31f96867f4ebca473e28e1",
+    ),
+    (
+        "ativos/js/lazy/n4t-filtros-revisao.js",
+        "c36bce0e9b4899af27c694be39f42450bb37c8a89d831b52a8668cf970fb3d01",
     ),
     (
         "ativos/js/lazy/n4t-rede.js",
@@ -3683,7 +3687,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/main.js",
-        "a66bdc29c3ede811a3f7d68898e7c31e6db74f2de5e6e3172a153d7ac15410cf",
+        "641a1ed0bafb554c6b7a5108f3280854a41e8de5e6738093a62a78351ea95aea",
     ),
     (
         "ativos/js/multiAgente.js",
@@ -3695,7 +3699,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/permissao.js",
-        "e95d5cf66c38ff387ec4d4185821abdac6511724f93f53ed1f8ac120b4226102",
+        "8ee64755fdd9f4de165f7a8dd81674fb15faddad979c88ffbd847837e2d4e1d9",
     ),
     (
         "ativos/js/revelar.js",

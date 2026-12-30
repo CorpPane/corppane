@@ -1094,6 +1094,22 @@
       "dono": "equipe_v1"
     },
     {
+      "op": "GET /api/v1/config/filtros-revisao",
+      "dono": "filtros_revisao_rotas"
+    },
+    {
+      "op": "POST /api/v1/config/filtros-revisao/regras",
+      "dono": "filtros_revisao_rotas"
+    },
+    {
+      "op": "POST /api/v1/config/filtros-revisao/testar",
+      "dono": "filtros_revisao_rotas"
+    },
+    {
+      "op": "PUT /api/v1/config/filtros-revisao",
+      "dono": "filtros_revisao_rotas"
+    },
+    {
       "op": "POST /api/v1/nos/{no}/logins-cli/conferir",
       "dono": "login_cli"
     },

@@ -834,6 +834,11 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/ajuda/sugestoes"),
     ("POST", "/api/v1/ajuda/sugestoes"),
     ("POST", "/api/v1/ajuda/relatos"),
+    // Filtros configuráveis de dispensa de revisão (`filtros_revisao_rotas.rs`).
+    ("GET", "/api/v1/config/filtros-revisao"),
+    ("PUT", "/api/v1/config/filtros-revisao"),
+    ("POST", "/api/v1/config/filtros-revisao/regras"),
+    ("POST", "/api/v1/config/filtros-revisao/testar"),
     // Voz (STT local/API + TTS navegador/API, `voz.rs`).
     ("GET", "/api/v1/config/voz"),
     ("PUT", "/api/v1/config/voz"),
@@ -1168,6 +1173,7 @@ pub fn rotas() -> Router<Arc<Srv>> {
         .merge(crate::mcp_externo::rotas_api_v1())
         .merge(crate::proxies_rotas::rotas())
         .merge(crate::config_sistema::rotas())
+        .merge(crate::filtros_revisao_rotas::rotas())
         .merge(crate::voz::rotas())
         .merge(crate::busca_v1::rotas())
 }

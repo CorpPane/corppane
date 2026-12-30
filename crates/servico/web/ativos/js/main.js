@@ -53,7 +53,7 @@ const ROTAS = {
   config: '/config/conta',
 };
 
-const SECOES_CONFIG_URL = ['conta', 'pessoas', 'avisos', 'agentes', 'trabalho', 'ditado', 'empresa', 'instalacao', 'rede', 'meu-uso-rede', 'atualizacoes', 'areas', 'aparencia', 'ajuda', 'sobre'];
+const SECOES_CONFIG_URL = ['conta', 'pessoas', 'avisos', 'agentes', 'trabalho', 'filtros-revisao', 'ditado', 'empresa', 'instalacao', 'rede', 'meu-uso-rede', 'atualizacoes', 'areas', 'aparencia', 'ajuda', 'sobre'];
 
 const ICONE = new URL('../icone.svg', import.meta.url).pathname;
 

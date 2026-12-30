@@ -21,6 +21,7 @@ export const SECOES_CONFIG = [
   ['avisos', 'Avisos'],
   ['agentes', 'Agentes e consumo'],
   ['trabalho', 'Roteador e permissões'],
+  ['filtros-revisao', 'Filtros de revisão'],
   ['ditado', 'Voz'],
   ['empresa', 'Empresa'],
   ['instalacao', 'Onde roda'],
@@ -49,6 +50,7 @@ export function secaoVisivel(id) {
     case 'agentes':
       return souPessoa() && !soApps();
     case 'trabalho':
+    case 'filtros-revisao':
     case 'ditado':
     case 'empresa':
     case 'areas':
@@ -65,6 +67,7 @@ const PAINEIS_N4 = {
   pessoas: ['a', 'PainelPessoas'],
   avisos: ['a', 'PainelAvisos'],
   trabalho: ['a', 'PainelTrabalho'],
+  'filtros-revisao': ['filtros', 'PainelFiltrosRevisao'],
   ditado: ['a', 'PainelDitado'],
   empresa: ['b', 'PainelEmpresa'],
   instalacao: ['b', 'PainelInstalacao'],
@@ -78,6 +81,7 @@ const CARREGAR_MODULO = {
   a: () => import('./n4t-config-a.js'),
   b: () => import('./n4t-config-b.js'),
   agentes: () => import('./n4t-config-agentes.js'),
+  filtros: () => import('./n4t-filtros-revisao.js'),
   rede: () => import('./n4t-rede.js'),
 };
 
