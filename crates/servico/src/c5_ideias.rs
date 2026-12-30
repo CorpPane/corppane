@@ -19,7 +19,7 @@
     clippy::todo
 )]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::Router;
@@ -807,11 +807,60 @@ struct CorpoBrainstorming {
     quantidade: Option<u8>,
 }
 
-fn escolher_no_brainstorming(
+const PRIORIDADE_AGENTES_BRAINSTORMING: &[&str] = &[
+    "claude",
+    "antigravity",
+    "codex",
+    "gemini",
+    "grok",
+    "opencode",
+];
+const MAX_TENTATIVAS_ABERTURA_BRAINSTORMING: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NivelCandidatoBrainstorming {
+    ContaReal = 0,
+    LegadoComPerfil = 1,
+    LegadoSemInfo = 2,
+    SemConta = 3,
+}
+
+fn resolver_agente_e_modelo_pedidos(
+    agente_req: Option<&str>,
+    modelo_req: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let ag = agente_req
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let md = modelo_req
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if ag.is_some() {
+        return (ag, md);
+    }
+    if let Some(ref m) = md
+        && let Some((pref, resto)) = m.split_once('/')
+    {
+        let pref_l = pref.trim().to_ascii_lowercase();
+        let resto_l = resto.trim();
+        if !resto_l.is_empty() && crate::agentes_catalogo::provedor_valido(&pref_l) {
+            if pref_l == "opencode" {
+                return (Some(pref_l), Some(m.clone()));
+            }
+            return (Some(pref_l), Some(resto_l.to_owned()));
+        }
+    }
+    (None, md)
+}
+
+async fn listar_nos_brainstorming(
     srv: &Srv,
     ator: &Ator,
+    area_sessao: Option<&str>,
     no_pedido: Option<&str>,
-) -> Result<String, ErroApi> {
+) -> Result<Vec<No>, ErroApi> {
     if let Some(n) = no_pedido.map(str::trim).filter(|s| !s.is_empty()) {
         if !util::id_valido(n) {
             return Err(ErroApi::invalido("Parâmetro 'no' inválido."));
@@ -842,7 +891,7 @@ fn escolher_no_brainstorming(
                 true,
             ));
         }
-        return Ok(reg.no);
+        return Ok(vec![reg]);
     }
 
     let nos: Vec<(String, No)> = srv
@@ -856,23 +905,72 @@ fn escolher_no_brainstorming(
             reg.estado == "ativo" && crate::api::pode_usar_no(ator, reg) && srv.conectado(&reg.no)
         })
         .collect();
+    if candidatos.is_empty() {
+        return Err(ErroApi::novo(
+            503,
+            "servidor.indisponivel",
+            "Nenhum nó conectado para iniciar o brainstorming. Conecte um servidor ou PC e tente novamente.",
+            true,
+        ));
+    }
+
+    let pool = srv.banco.pool_nucleo();
+    let (modo_dist, no_fixo, no_casa, nos_da_area) = if let Some(area) = area_sessao {
+        let pref: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT modo, no_fixo, no_casa FROM distribuicao_preferencias \
+              WHERE pessoa = ?1 AND area_id = ?2",
+        )
+        .bind(&ator.pessoa)
+        .bind(area)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+        let ligados: HashSet<String> =
+            sqlx::query_scalar::<_, String>("SELECT no_id FROM nos_areas WHERE area_id = ?1")
+                .bind(area)
+                .fetch_all(pool)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+        match pref {
+            Some((m, fixo, casa)) => (
+                m,
+                fixo.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+                casa.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+                ligados,
+            ),
+            None => (String::new(), None, None, ligados),
+        }
+    } else {
+        (String::new(), None, None, HashSet::new())
+    };
+
+    if modo_dist == "so_este"
+        && let Some(ref fixo) = no_fixo
+        && candidatos.iter().any(|r| r.no == *fixo)
+    {
+        candidatos.retain(|r| r.no == *fixo);
+    }
+
     candidatos.sort_by(|a, b| {
+        let a_fixo = no_fixo.as_deref() == Some(a.no.as_str());
+        let b_fixo = no_fixo.as_deref() == Some(b.no.as_str());
+        let a_casa = no_casa.as_deref() == Some(a.no.as_str());
+        let b_casa = no_casa.as_deref() == Some(b.no.as_str());
+        let a_area = nos_da_area.contains(&a.no);
+        let b_area = nos_da_area.contains(&b.no);
         let a_dono = a.dono == ator.pessoa;
         let b_dono = b.dono == ator.pessoa;
-        b_dono.cmp(&a_dono).then_with(|| a.no.cmp(&b.no))
+        b_fixo
+            .cmp(&a_fixo)
+            .then_with(|| b_casa.cmp(&a_casa))
+            .then_with(|| b_area.cmp(&a_area))
+            .then_with(|| b_dono.cmp(&a_dono))
+            .then_with(|| a.no.cmp(&b.no))
     });
-    candidatos
-        .into_iter()
-        .next()
-        .map(|reg| reg.no)
-        .ok_or_else(|| {
-            ErroApi::novo(
-                503,
-                "servidor.indisponivel",
-                "Nenhum nó conectado para iniciar o brainstorming. Conecte um servidor ou PC e tente novamente.",
-                true,
-            )
-        })
+    Ok(candidatos)
 }
 
 /// C-B3: para brainstorming de esfera `pessoal`, encontra uma área ativa editável para hospedar
@@ -932,43 +1030,47 @@ async fn resolver_area_sessao_brainstorming_pessoal(
     ))
 }
 
-async fn resolver_agente_padrao_brainstorming(srv: &Srv, pessoa: &str, no_id: &str) -> String {
-    const PRIORIDADE: &[&str] = &[
-        "claude",
-        "antigravity",
-        "opencode",
-        "codex",
-        "gemini",
-        "grok",
-    ];
-    let pool = srv.banco.pool_nucleo();
-    let contas_ativas: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT c.provedor \
-           FROM agentes_contas c \
-           JOIN agentes_contas_perfis p ON p.conta_id = c.conta_id \
-          WHERE p.no_id = ?1 \
-            AND c.ciclo = 'vigente' \
-            AND c.pausada = 0 \
-            AND p.estado_local = 'pronto' \
-            AND (c.escopo_conta = 'time' OR c.dono_pessoa = ?2)",
-    )
-    .bind(no_id)
-    .bind(pessoa)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+fn agente_disponivel_no_retrato(reg: &No, agente: &str) -> bool {
+    let Some(ref est) = reg.ultimo_no_estado else {
+        return true;
+    };
+    if est["politica"].is_object() && est["politica"]["valida"] == false {
+        return false;
+    }
+    if let Some(arr) = est["agentes"].as_array()
+        && !arr.is_empty()
+    {
+        let achou = arr.iter().any(|x| {
+            let nome = x["agente"]
+                .as_str()
+                .or_else(|| x["id"].as_str())
+                .map(str::trim);
+            nome == Some(agente)
+                && x["instalado"].as_bool() != Some(false)
+                && x["disponivel"].as_bool() != Some(false)
+                && x["estado"].as_str() != Some("ausente")
+        });
+        if !achou {
+            return false;
+        }
+    }
+    if let Some(perm) = est["politica"]["agentes_permitidos"].as_array()
+        && !perm.iter().any(|x| x.as_str() == Some(agente))
+    {
+        return false;
+    }
+    true
+}
 
-    let disponiveis: Vec<String> = srv
-        .banco
-        .ler::<No>(NOS, no_id)
-        .ok()
-        .flatten()
-        .and_then(|n| n.ultimo_no_estado)
-        .and_then(|u| u["agentes"].as_array().cloned())
+fn agentes_do_retrato(reg: &No) -> Vec<String> {
+    reg.ultimo_no_estado
+        .as_ref()
+        .and_then(|u| u["agentes"].as_array())
         .map(|arr| {
             arr.iter()
                 .filter(|x| {
-                    x["disponivel"].as_bool() != Some(false)
+                    x["instalado"].as_bool() != Some(false)
+                        && x["disponivel"].as_bool() != Some(false)
                         && x["estado"].as_str() != Some("ausente")
                 })
                 .filter_map(|x| {
@@ -981,28 +1083,184 @@ async fn resolver_agente_padrao_brainstorming(srv: &Srv, pessoa: &str, no_id: &s
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
 
-    for cand in PRIORIDADE {
-        let tem_conta = contas_ativas.iter().any(|a| a == cand);
-        let no_ok = disponiveis.is_empty() || disponiveis.iter().any(|d| d == cand);
-        if tem_conta && no_ok {
-            return (*cand).to_owned();
+/// Avalia se o par `(nó, agente)` passa nas mesmas portas de elegibilidade que
+/// `api::abrir_sessao_da_rota` vai aplicar (`resolver_conta_automatica`, `estado_provedor_no_no`,
+/// concessão de área, teto por pessoa e retrato do nó).
+async fn classificar_par_brainstorming(
+    srv: &Srv,
+    ator: &Ator,
+    reg: &No,
+    agente: &str,
+    modelo_opt: Option<&str>,
+    area_sessao: Option<&str>,
+) -> Option<NivelCandidatoBrainstorming> {
+    if !agente_disponivel_no_retrato(reg, agente) {
+        return None;
+    }
+    let pool = srv.banco.pool_nucleo();
+    if crate::agentes_contas::estado_provedor_no_no(pool, &reg.no, agente)
+        .await
+        .map(|(desligado, _, _)| desligado)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    if !crate::agentes_catalogo::provedor_valido(agente) {
+        return Some(NivelCandidatoBrainstorming::LegadoSemInfo);
+    }
+    let modulo_ativo = crate::agentes_contas::modulo_contas_ativo_para_provedor(pool, agente)
+        .await
+        .ok()?;
+    if modulo_ativo {
+        let cr = crate::agentes_contas::resolver_conta_automatica(
+            pool,
+            &ator.pessoa,
+            &reg.no,
+            agente,
+            modelo_opt,
+        )
+        .await
+        .ok()?;
+        if !cr.conta_id.is_empty() {
+            if crate::agentes_concessoes::verificar_area_concessao(
+                srv,
+                &ator.pessoa,
+                &cr.conta_id,
+                area_sessao.unwrap_or(""),
+            )
+            .await
+            .is_err()
+            {
+                return None;
+            }
+            if crate::agentes_concessoes::verificar_teto_pessoa(srv, &ator.pessoa, &cr.conta_id)
+                .await
+                .is_err()
+            {
+                return None;
+            }
+        }
+        return Some(if cr.tipo == "sem_conta" {
+            NivelCandidatoBrainstorming::SemConta
+        } else {
+            NivelCandidatoBrainstorming::ContaReal
+        });
+    }
+
+    if let Some(perfis) = reg
+        .ultimo_no_estado
+        .as_ref()
+        .and_then(|u| u["perfis"].as_array())
+        && !perfis.is_empty()
+    {
+        let tem_perfil = perfis.iter().any(|p| {
+            p["agente"]
+                .as_str()
+                .map(str::trim)
+                .is_none_or(|a| a.is_empty() || a == agente)
+        });
+        return if tem_perfil {
+            Some(NivelCandidatoBrainstorming::LegadoComPerfil)
+        } else {
+            None
+        };
+    }
+    Some(NivelCandidatoBrainstorming::LegadoSemInfo)
+}
+
+/// Monta a fila ordenada de pares `(no_id, agente)` elegíveis para abrir o brainstorming.
+/// Prioriza contas reais ativas no nó preferido da área antes de pular para outro nó ou fallback.
+async fn planejar_tentativas_brainstorming(
+    srv: &Srv,
+    ator: &Ator,
+    nos: &[No],
+    agente_pedido: Option<&str>,
+    modelo_opt: Option<&str>,
+    area_sessao: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut agentes: Vec<String> = Vec::new();
+    if let Some(ag) = agente_pedido {
+        agentes.push(ag.to_owned());
+    } else {
+        for cand in PRIORIDADE_AGENTES_BRAINSTORMING {
+            agentes.push((*cand).to_owned());
+        }
+        for reg in nos {
+            for extra in agentes_do_retrato(reg) {
+                if !agentes.iter().any(|a| a == &extra) {
+                    agentes.push(extra);
+                }
+            }
         }
     }
-    if let Some(primeiro_disp) = PRIORIDADE
-        .iter()
-        .find(|c| disponiveis.iter().any(|d| d == *c))
+
+    let mut ranqueados: Vec<(NivelCandidatoBrainstorming, usize, usize, String, String)> =
+        Vec::new();
+    for (idx_no, reg) in nos.iter().enumerate() {
+        for (idx_ag, ag) in agentes.iter().enumerate() {
+            if let Some(nivel) =
+                classificar_par_brainstorming(srv, ator, reg, ag, modelo_opt, area_sessao).await
+            {
+                ranqueados.push((nivel, idx_no, idx_ag, reg.no.clone(), ag.clone()));
+            }
+        }
+    }
+    ranqueados.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let mut saida: Vec<(String, String)> = ranqueados
+        .into_iter()
+        .take(MAX_TENTATIVAS_ABERTURA_BRAINSTORMING)
+        .map(|(_, _, _, no, ag)| (no, ag))
+        .collect();
+
+    if saida.is_empty()
+        && let Some(primeiro_no) = nos.first()
     {
-        return (*primeiro_disp).to_owned();
+        let ag_fallback = agente_pedido
+            .map(str::to_owned)
+            .or_else(|| {
+                let disp = agentes_do_retrato(primeiro_no);
+                PRIORIDADE_AGENTES_BRAINSTORMING
+                    .iter()
+                    .find(|c| disp.iter().any(|d| d == *c))
+                    .map(|c| (*c).to_owned())
+                    .or_else(|| disp.into_iter().next())
+            })
+            .unwrap_or_else(|| "claude".to_owned());
+        saida.push((primeiro_no.no.clone(), ag_fallback));
     }
-    if let Some(primeiro_raw) = disponiveis.into_iter().next() {
-        return primeiro_raw;
-    }
-    if let Some(primeira_conta) = contas_ativas.into_iter().next() {
-        return primeira_conta;
-    }
-    "claude".to_owned()
+    saida
+}
+
+fn eh_recusa_tentar_proximo_brainstorming(cod: &str) -> bool {
+    matches!(
+        cod,
+        "conta.nenhuma_elegivel"
+            | "agentes.sem_conta_elegivel"
+            | "conta.area_nao_concedida"
+            | "conta.teto_atingido"
+            | "conta.pausada"
+            | "conta.login_vencido"
+            | "conta.indisponivel"
+            | "provedor.desligado_no_no"
+            | "agente.opcao_indisponivel"
+            | "agente.nao_instalado"
+            | "agente.proibido"
+            | "agente.versao_desconhecida"
+            | "agente.falhou_ao_iniciar"
+            | "perfil.nao_encontrado"
+            | "perfil.tipo_nao_aceito"
+            | "perfil.em_manutencao"
+            | "perfil.credencial_indisponivel"
+            | "sessao.pasta_inexistente"
+    )
 }
 
 async fn iniciar_brainstorming(
@@ -1083,7 +1341,14 @@ async fn iniciar_brainstorming(
         .await
         .map_err(erro_c5)?;
 
-    let no_alvo = match escolher_no_brainstorming(&srv, &q.ator, c.no.as_deref()) {
+    let nos_candidatos = match listar_nos_brainstorming(
+        &srv,
+        &q.ator,
+        area_sessao.as_deref(),
+        c.no.as_deref(),
+    )
+    .await
+    {
         Ok(n) => n,
         Err(e) => {
             let _ = q
@@ -1110,78 +1375,115 @@ async fn iniciar_brainstorming(
     // M6: abre a sessão SEM `primeiro_pedido`, persiste `conversas` + `ideias_rodadas` antes de
     // despachar o prompt inicial, eliminando a janela de corrida `conversa_id = 0` no MCP.
     // C-B3: envia `area_sessao` (editável) para `abrir_sessao_da_rota` sem alterar `rodada.area_id`.
-    let agente_efetivo = match c.agente.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(ag) => ag.to_owned(),
-        None => resolver_agente_padrao_brainstorming(&srv, &q.ator.pessoa, &no_alvo).await,
-    };
-    let mut payload_abrir = json!({ "agente": agente_efetivo });
-    if let Some(a) = area_sessao.as_deref() {
-        payload_abrir["area"] = json!(a);
-    }
-    if let Some(md) = c.modelo.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        payload_abrir["modelo"] = json!(md);
-    }
-
-    let resp_abrir = crate::api::abrir_sessao_da_rota(
-        Arc::clone(&srv),
-        q.ator.clone(),
-        HeaderMap::new(),
-        no_alvo,
-        payload_abrir,
+    let (agente_pedido, modelo_efetivo) =
+        resolver_agente_e_modelo_pedidos(c.agente.as_deref(), c.modelo.as_deref());
+    let tentativas = planejar_tentativas_brainstorming(
+        &srv,
+        &q.ator,
+        &nos_candidatos,
+        agente_pedido.as_deref(),
+        modelo_efetivo.as_deref(),
+        area_sessao.as_deref(),
     )
     .await;
 
-    let resp_ok = match resp_abrir {
-        Ok(r) => r,
-        Err(e) => {
+    let mut aberto: Option<(String, String)> = None;
+    let mut ultimo_erro: Option<ErroApi> = None;
+    let total_tentativas = tentativas.len();
+    for (idx, (no_tent, ag_tent)) in tentativas.into_iter().enumerate() {
+        let mut payload_abrir = json!({ "agente": ag_tent });
+        if let Some(a) = area_sessao.as_deref() {
+            payload_abrir["area"] = json!(a);
+        }
+        if let Some(md) = modelo_efetivo.as_deref() {
+            payload_abrir["modelo"] = json!(md);
+        }
+        let tem_proximo = idx + 1 < total_tentativas;
+        match crate::api::abrir_sessao_da_rota(
+            Arc::clone(&srv),
+            q.ator.clone(),
+            HeaderMap::new(),
+            no_tent,
+            payload_abrir,
+        )
+        .await
+        {
+            Ok(resp_ok) => {
+                let status_abrir = resp_ok.status();
+                let bytes_abrir = axum::body::to_bytes(resp_ok.into_body(), 4 * 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let v_abrir: Value = serde_json::from_slice(&bytes_abrir).unwrap_or(Value::Null);
+                if status_abrir == StatusCode::OK {
+                    let sessao_id = v_abrir["resultado"]["sessao"]
+                        .as_str()
+                        .filter(|s| util::id_valido(s))
+                        .unwrap_or_default()
+                        .to_owned();
+                    if sessao_id.is_empty() {
+                        let _ = q
+                            .nucleo
+                            .c5
+                            .atualizar_sessao_rodada_brainstorming(
+                                &rodada.id, None, "", "falhou", agora_s,
+                            )
+                            .await;
+                        return Err(ErroApi::interno(
+                            "c5_ideias: sessão de brainstorming aberta sem identificador",
+                        ));
+                    }
+                    aberto = Some((sessao_id, ag_tent));
+                    break;
+                }
+                let cod = v_abrir["erro"]["codigo"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("ideias.brainstorming_abertura_falhou");
+                let msg = v_abrir["erro"]["mensagem"]
+                    .as_str()
+                    .unwrap_or("Falha ao abrir sessão de brainstorming no nó.");
+                let status_code = if status_abrir.as_u16() >= 400 {
+                    status_abrir.as_u16()
+                } else {
+                    502
+                };
+                let err = ErroApi::novo(status_code, cod, msg, status_code >= 500);
+                if tem_proximo && eh_recusa_tentar_proximo_brainstorming(cod) {
+                    ultimo_erro = Some(err);
+                    continue;
+                }
+                ultimo_erro = Some(err);
+                break;
+            }
+            Err(e) => {
+                if tem_proximo && eh_recusa_tentar_proximo_brainstorming(&e.codigo) {
+                    ultimo_erro = Some(e);
+                    continue;
+                }
+                ultimo_erro = Some(e);
+                break;
+            }
+        }
+    }
+
+    let (sessao_id, agente_efetivo) = match aberto {
+        Some(par) => par,
+        None => {
             let _ = q
                 .nucleo
                 .c5
                 .atualizar_sessao_rodada_brainstorming(&rodada.id, None, "", "falhou", agora_s)
                 .await;
-            return Err(e);
+            return Err(ultimo_erro.unwrap_or_else(|| {
+                ErroApi::novo(
+                    422,
+                    "conta.nenhuma_elegivel",
+                    "Nenhuma conta elegível disponível para iniciar o brainstorming nos nós conectados.",
+                    false,
+                )
+            }));
         }
     };
-    let status_abrir = resp_ok.status();
-    let bytes_abrir = axum::body::to_bytes(resp_ok.into_body(), 4 * 1024 * 1024)
-        .await
-        .unwrap_or_default();
-    let v_abrir: Value = serde_json::from_slice(&bytes_abrir).unwrap_or(Value::Null);
-    if status_abrir != StatusCode::OK {
-        let _ = q
-            .nucleo
-            .c5
-            .atualizar_sessao_rodada_brainstorming(&rodada.id, None, "", "falhou", agora_s)
-            .await;
-        let cod = v_abrir["erro"]["codigo"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("ideias.brainstorming_abertura_falhou");
-        let msg = v_abrir["erro"]["mensagem"]
-            .as_str()
-            .unwrap_or("Falha ao abrir sessão de brainstorming no nó.");
-        let status_code = if status_abrir.as_u16() >= 400 {
-            status_abrir.as_u16()
-        } else {
-            502
-        };
-        return Err(ErroApi::novo(status_code, cod, msg, status_code >= 500));
-    }
-    let sessao_id = v_abrir["resultado"]["sessao"]
-        .as_str()
-        .filter(|s| util::id_valido(s))
-        .unwrap_or_default()
-        .to_owned();
-    if sessao_id.is_empty() {
-        let _ = q
-            .nucleo
-            .c5
-            .atualizar_sessao_rodada_brainstorming(&rodada.id, None, "", "falhou", agora_s)
-            .await;
-        return Err(ErroApi::interno(
-            "c5_ideias: sessão de brainstorming aberta sem identificador",
-        ));
-    }
 
     // M6: registra linha em `conversas` propagando erro (sem `.ok()` silencioso) ANTES de enviar o prompt.
     let conversa_id = match criar_conversa_brainstorming(
@@ -1189,7 +1491,7 @@ async fn iniciar_brainstorming(
         &sessao_id,
         area_rodada,
         Some(&agente_efetivo),
-        c.modelo.as_deref(),
+        modelo_efetivo.as_deref(),
         c.funcionario_slug.as_deref(),
         agora_ms(),
     )
