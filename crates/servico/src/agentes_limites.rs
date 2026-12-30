@@ -2562,19 +2562,20 @@ async fn sincronizar_modelos_oferecidos_perfil(
     .await
     .ok()
     .flatten();
-    let Some(novo_json) =
-        crate::modelos_descoberta::mesclar_modelos_oferecidos_em_opcoes_json(
-            atual.as_deref(),
-            oferecidos,
-        )
-    else {
+    let Some(novo_json) = crate::modelos_descoberta::mesclar_modelos_oferecidos_em_opcoes_json(
+        atual.as_deref(),
+        oferecidos,
+    )
+    .filter(|s| s.len() <= 65_536) else {
         return;
     };
     let agora = util::agora_unix();
     let _ = sqlx::query(
         "UPDATE agentes_contas_perfis \
-            SET opcoes_json = ?1, atualizado_em = ?2 \
-          WHERE conta_id = ?3 AND no_id = ?4",
+            SET opcoes_json = ?1, opcoes_medidas_em = ?2, atualizado_em = ?2 \
+          WHERE conta_id = ?3 AND no_id = ?4 \
+            AND estado_local != 'removendo' \
+            AND NOT (estado_local = 'erro' AND motivo_local IN ('identidade_divergente', 'isolamento_reprovado'))",
     )
     .bind(&novo_json)
     .bind(agora)

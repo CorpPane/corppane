@@ -5857,170 +5857,10 @@ async fn mandar_na_sessao_existente(
     }
 }
 
-/// Verdadeiro quando a abertura falhou exclusivamente por falta de conta elegível ou opção de
-/// modelo indisponível — habilitando avançar para o próximo degrau da escada de reserva sem
-/// mascarar falhas reais de nó fora do ar, sem pasta, sem agente instalado ou teto da área cheio.
-fn eh_falha_sem_conta_ou_opcao(cod: &str, detalhes: Option<&Value>, msg: &str) -> bool {
-    if matches!(
-        cod,
-        "conta.nenhuma_elegivel" | "agentes.sem_conta_elegivel" | "agente.opcao_indisponivel"
-    ) {
-        return true;
-    }
-    if cod == "distribuicao.sem_no"
-        && detalhes.and_then(|d| d["causa"].as_str()) == Some("sem_conta_elegivel")
-    {
-        return true;
-    }
-    msg.contains("Nenhuma conta elegível disponível agora")
-        || msg.contains("Nenhuma conta elegível disponível para este agente")
-        || msg.contains("Sem conta disponível para o agente")
-}
-
-/// Descobre o nó fixado da abertura (quando explícito, fixado em "Onde roda" ou `no_casa` de
-/// rotina) para consultar apenas os perfis prontos e `opcoes_json` desse nó.
-async fn no_alvo_para_contas_abertura(
-    pool: &sqlx::SqlitePool,
-    pessoa: &str,
-    area: &str,
-    no_escolhido: Option<&str>,
-    fixar_casa: bool,
-) -> Option<String> {
-    if let Some(no) = no_escolhido.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(no.to_owned());
-    }
-    let pref: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT modo, no_fixo, no_casa FROM distribuicao_preferencias \
-          WHERE pessoa = ?1 AND area_id = ?2",
-    )
-    .bind(pessoa)
-    .bind(area)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten();
-    let (modo, no_fixo, no_casa) = pref?;
-    if matches!(modo.as_str(), "fixo" | "so_este") {
-        return no_fixo
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-    }
-    if fixar_casa {
-        return no_casa
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-    }
-    None
-}
-
-struct EntradaFallbackAbertura<'a> {
-    srv: &'a Arc<Srv>,
-    pool: &'a sqlx::SqlitePool,
-    pessoa_casca: &'a str,
-    no_alvo_contas: Option<&'a str>,
-    conversa: i64,
-    funcionario_id: Option<i64>,
-    agente_ef: &'a str,
-    modelo_orig: &'a str,
-    eh_rotina: bool,
-    agora: i64,
-}
-
-async fn montar_candidatos_fallback_abertura(
-    ent: &EntradaFallbackAbertura<'_>,
-    existentes: &[(String, String, String, bool)],
-) -> Vec<(String, String, String, bool)> {
-    let mut brutos: Vec<(String, String, String)> = Vec::new();
-    if let Some(func_id) = ent.funcionario_id {
-        let mae_id: Option<i64> = sqlx::query_scalar("SELECT mae_id FROM conversas WHERE id = ?1")
-            .bind(ent.conversa)
-            .fetch_optional(ent.pool)
-            .await
-            .ok()
-            .flatten();
-        brutos.extend(
-            crate::reserva_modelos::opcoes_reserva_para_abertura(
-                ent.srv,
-                ent.pessoa_casca,
-                ent.no_alvo_contas,
-                func_id,
-                (ent.agente_ef, ent.modelo_orig),
-                mae_id,
-                ent.agora,
-            )
-            .await,
-        );
-    }
-    // Fallbacks gerais seguros (mesma política de `agentes_limites` Passo 2c/2d:
-    // nunca cai automaticamente em `opencode` ou `deepseek` sem reserva explícita).
-    if ent.agente_ef == "claude" && !ent.modelo_orig.is_empty() {
-        brutos.push(("claude".to_owned(), "sonnet".to_owned(), String::new()));
-        brutos.push(("claude".to_owned(), "opus".to_owned(), String::new()));
-    }
-    if ent.agente_ef == "antigravity" {
-        brutos.push((
-            "antigravity".to_owned(),
-            "gemini-4-neon".to_owned(),
-            String::new(),
-        ));
-        brutos.push((
-            "antigravity".to_owned(),
-            "gemini-4-hydrogen".to_owned(),
-            String::new(),
-        ));
-        brutos.push(("claude".to_owned(), String::new(), String::new()));
-    } else {
-        brutos.push((
-            "antigravity".to_owned(),
-            "gemini-4-neon".to_owned(),
-            String::new(),
-        ));
-        brutos.push((
-            "antigravity".to_owned(),
-            "gemini-4-hydrogen".to_owned(),
-            String::new(),
-        ));
-        if ent.agente_ef != "claude" {
-            brutos.push(("claude".to_owned(), String::new(), String::new()));
-        }
-    }
-
-    let mut saida: Vec<(String, String, String, bool)> = Vec::new();
-    for (ag, md, ef) in brutos {
-        let ag_l = ag.trim().to_owned();
-        let md_l = md.trim().to_owned();
-        let ef_l = ef.trim().to_owned();
-        if ag_l.is_empty() {
-            continue;
-        }
-        if ent.eh_rotina
-            && !crate::agentes_catalogo::CatalogoAgentes::global().rotinas_suportadas(&ag_l)
-        {
-            continue;
-        }
-        if existentes
-            .iter()
-            .any(|(a, m, _, _)| a == &ag_l && m == &md_l)
-            || saida.iter().any(|(a, m, _, _)| a == &ag_l && m == &md_l)
-        {
-            continue;
-        }
-        if !md_l.is_empty()
-            && crate::reserva_modelos::modelo_ausente_em_opcoes_medidas(
-                ent.pool,
-                ent.pessoa_casca,
-                ent.no_alvo_contas,
-                &ag_l,
-                &md_l,
-            )
-            .await
-        {
-            continue;
-        }
-        saida.push((ag_l, md_l, ef_l, true));
-    }
-    saida
-}
+use crate::reserva_modelos::{
+    EntradaFallbackAbertura, eh_falha_sem_conta_ou_opcao, montar_candidatos_fallback_abertura,
+    no_alvo_para_contas_abertura,
+};
 
 /// Ramo `Nova` de [`entregar_item_pelo_srv`]: abre a sessão (PC pareado ou máquina da rota) e
 /// manda o pedido nela. Função própria pelo mesmo motivo de [`entregar_abrir_pelo_srv`].
@@ -6225,12 +6065,22 @@ async fn entregar_nova_pelo_srv(
             eh_rotina,
         )
         .await;
+        let mae_id_conv: Option<i64> = if funcionario_id.is_some() {
+            sqlx::query_scalar("SELECT mae_id FROM conversas WHERE id = ?1")
+                .bind(*conversa)
+                .fetch_optional(n.pool_nucleo())
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         let ent_fallback = EntradaFallbackAbertura {
             srv,
             pool: n.pool_nucleo(),
             pessoa_casca: &pessoa_casca,
             no_alvo_contas: no_alvo_contas.as_deref(),
-            conversa: *conversa,
+            mae_id: mae_id_conv,
             funcionario_id: *funcionario_id,
             agente_ef,
             modelo_orig,

@@ -468,6 +468,195 @@ pub async fn opcoes_reserva_para_abertura(
         .collect()
 }
 
+/// Verdadeiro quando a abertura falhou exclusivamente por falta de conta elegível ou opção de
+/// modelo indisponível — habilitando avançar para o próximo degrau da escada de reserva sem
+/// mascarar falhas reais de nó fora do ar, sem pasta, sem agente instalado ou teto da área cheio.
+pub(crate) fn eh_falha_sem_conta_ou_opcao(cod: &str, detalhes: Option<&Value>, msg: &str) -> bool {
+    if matches!(
+        cod,
+        "conta.nenhuma_elegivel" | "agentes.sem_conta_elegivel" | "agente.opcao_indisponivel"
+    ) {
+        return true;
+    }
+    if cod == "distribuicao.sem_no"
+        && detalhes.and_then(|d| d["causa"].as_str()) == Some("sem_conta_elegivel")
+    {
+        return true;
+    }
+    msg.contains("Nenhuma conta elegível disponível agora")
+        || msg.contains("Nenhuma conta elegível disponível para este agente")
+        || msg.contains("Sem conta disponível para o agente")
+}
+
+/// Descobre o nó fixado da abertura (quando explícito, fixado em "Onde roda" ou `no_casa` de
+/// rotina) para consultar apenas os perfis prontos e `opcoes_json` desse nó.
+pub(crate) async fn no_alvo_para_contas_abertura(
+    pool: &SqlitePool,
+    pessoa: &str,
+    area: &str,
+    no_escolhido: Option<&str>,
+    fixar_casa: bool,
+) -> Option<String> {
+    if let Some(no) = no_escolhido.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(no.to_owned());
+    }
+    let pref: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT modo, no_fixo, no_casa FROM distribuicao_preferencias \
+          WHERE pessoa = ?1 AND area_id = ?2",
+    )
+    .bind(pessoa)
+    .bind(area)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let (modo, no_fixo, no_casa) = pref?;
+    if matches!(modo.as_str(), "fixo" | "so_este") {
+        return no_fixo
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+    }
+    if fixar_casa {
+        return no_casa
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+    }
+    None
+}
+
+pub(crate) struct EntradaFallbackAbertura<'a> {
+    pub srv: &'a Arc<Srv>,
+    pub pool: &'a SqlitePool,
+    pub pessoa_casca: &'a str,
+    pub no_alvo_contas: Option<&'a str>,
+    pub mae_id: Option<i64>,
+    pub funcionario_id: Option<i64>,
+    pub agente_ef: &'a str,
+    pub modelo_orig: &'a str,
+    pub eh_rotina: bool,
+    pub agora: i64,
+}
+
+/// Monta a escada ordenada de candidatos reserva `(agente, modelo, esforco, eh_fallback)` para
+/// abertura automática (Caixa/Rotinas e despachante da equipe `orq_falar`/`orq_abrir`/`bastao`),
+/// combinando a reserva da especialidade do funcionário com fallbacks gerais seguros — nunca
+/// promovendo automaticamente `opencode`/`deepseek` fora da reserva explícita e filtrando modelos
+/// comprovadamente ausentes de `opcoes_json` e provedores sem conta ativa quando o módulo de
+/// contas está em uso.
+pub(crate) async fn montar_candidatos_fallback_abertura(
+    ent: &EntradaFallbackAbertura<'_>,
+    existentes: &[(String, String, String, bool)],
+) -> Vec<(String, String, String, bool)> {
+    let mut brutos: Vec<(String, String, String, bool)> = Vec::new();
+    if let Some(func_id) = ent.funcionario_id {
+        for (ag, md, ef) in opcoes_reserva_para_abertura(
+            ent.srv,
+            ent.pessoa_casca,
+            ent.no_alvo_contas,
+            func_id,
+            (ent.agente_ef, ent.modelo_orig),
+            ent.mae_id,
+            ent.agora,
+        )
+        .await
+        {
+            brutos.push((ag, md, ef, false));
+        }
+    }
+    // Fallbacks gerais seguros (mesma política de `agentes_limites` Passo 2c/2d:
+    // nunca cai automaticamente em `opencode` ou `deepseek` sem reserva explícita).
+    if ent.agente_ef == "claude" && !ent.modelo_orig.is_empty() {
+        brutos.push((
+            "claude".to_owned(),
+            "sonnet".to_owned(),
+            String::new(),
+            true,
+        ));
+        brutos.push(("claude".to_owned(), "opus".to_owned(), String::new(), true));
+    }
+    if ent.agente_ef == "antigravity" {
+        brutos.push((
+            "antigravity".to_owned(),
+            "gemini-4-neon".to_owned(),
+            String::new(),
+            true,
+        ));
+        brutos.push((
+            "antigravity".to_owned(),
+            "gemini-4-hydrogen".to_owned(),
+            String::new(),
+            true,
+        ));
+        brutos.push(("claude".to_owned(), String::new(), String::new(), true));
+    } else {
+        brutos.push((
+            "antigravity".to_owned(),
+            "gemini-4-neon".to_owned(),
+            String::new(),
+            true,
+        ));
+        brutos.push((
+            "antigravity".to_owned(),
+            "gemini-4-hydrogen".to_owned(),
+            String::new(),
+            true,
+        ));
+        if ent.agente_ef != "claude" {
+            brutos.push(("claude".to_owned(), String::new(), String::new(), true));
+        }
+    }
+
+    let tem_contas_no_banco: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT 1 FROM agentes_contas WHERE ciclo != 'removendo' LIMIT 1",
+    )
+    .fetch_optional(ent.pool)
+    .await
+    .ok()
+    .flatten()
+    .is_some();
+    let perfis_por_provedor = if tem_contas_no_banco {
+        Some(perfis_ativos_por_provedor(ent.pool, ent.pessoa_casca, ent.no_alvo_contas, None).await)
+    } else {
+        None
+    };
+
+    let mut saida: Vec<(String, String, String, bool)> = Vec::new();
+    for (ag, md, ef, eh_geral) in brutos {
+        let ag_l = ag.trim().to_owned();
+        let md_l = md.trim().to_owned();
+        let ef_l = ef.trim().to_owned();
+        if ag_l.is_empty() {
+            continue;
+        }
+        if ent.eh_rotina
+            && !crate::agentes_catalogo::CatalogoAgentes::global().rotinas_suportadas(&ag_l)
+        {
+            continue;
+        }
+        if existentes
+            .iter()
+            .any(|(a, m, _, _)| a == &ag_l && m == &md_l)
+            || saida.iter().any(|(a, m, _, _)| a == &ag_l && m == &md_l)
+        {
+            continue;
+        }
+        if let Some(ref mapa) = perfis_por_provedor {
+            if eh_geral && !mapa.contains_key(&ag_l) {
+                continue;
+            }
+            if !md_l.is_empty()
+                && mapa
+                    .get(&ag_l)
+                    .is_some_and(|perfis| modelo_ausente_nos_perfis(perfis, &ag_l, &md_l))
+            {
+                continue;
+            }
+        }
+        saida.push((ag_l, md_l, ef_l, true));
+    }
+    saida
+}
+
 /// Grava na sessão `s`, recém-aberta no nó `no` pelo despachante da equipe, a reserva com
 /// que nasce a conversa do funcionário `func_id`. Falha só vai para o log (a sessão segue sem
 /// lista, como antes).

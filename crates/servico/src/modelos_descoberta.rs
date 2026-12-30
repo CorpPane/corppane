@@ -1619,7 +1619,7 @@ pub fn perfil_oferece_modelo(
     }
     if provedor.eq_ignore_ascii_case("claude") {
         let low = sem_pref.to_ascii_lowercase();
-        if matches!(low.as_str(), "opus" | "sonnet" | "haiku") {
+        if matches!(low.as_str(), "opus" | "sonnet" | "haiku" | "fable") {
             let pref = format!("claude-{low}");
             return oferecidos
                 .iter()
@@ -1627,6 +1627,29 @@ pub fn perfil_oferece_modelo(
         }
     }
     false
+}
+
+/// Verdadeiro quando o conjunto normalizado de modelos oferecidos difere do que já está salvo em
+/// `opcoes_json_atual` (comparação insensível a caixa e independente de ordem). Evita gravações
+/// redundantes em `agentes_contas_perfis` a cada `sessao.aberta` sem mudança real.
+pub fn modelos_oferecidos_mudaram(
+    opcoes_json_atual: Option<&str>,
+    novos_oferecidos: &[String],
+) -> bool {
+    let novos = normalizar_lista_modelos_ids(novos_oferecidos);
+    if novos.is_empty() {
+        return false;
+    }
+    let novos_set: std::collections::BTreeSet<String> =
+        novos.into_iter().map(|m| m.to_ascii_lowercase()).collect();
+    let atuais_set: std::collections::BTreeSet<String> = opcoes_json_atual
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .map(|v| extrair_modelos_de_opcoes_json(&v))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| m.to_ascii_lowercase())
+        .collect();
+    atuais_set != novos_set
 }
 
 /// Atualiza o bloco de modelos dentro de `opcoes_json` a partir da lista `oferecidos` devolvida
@@ -2023,5 +2046,36 @@ mod testes_radar {
         ));
         let v_mesc: Value = serde_json::from_str(&mesclado).expect("json válido");
         assert_eq!(v_mesc["modos"][0]["id"], "default");
+
+        // Apelido curto `fable` no Claude casa `claude-fable-*`.
+        let claude_fable = json!({
+            "opcoes": [{
+                "id": "model",
+                "categoria": "model",
+                "atual": "claude-fable-5-2",
+                "valores": [{"valor": "claude-fable-5-2", "nome": "Claude Fable 5.2"}]
+            }]
+        })
+        .to_string();
+        assert!(perfil_oferece_modelo(
+            Some(&claude_fable),
+            "claude",
+            "fable"
+        ));
+
+        // `modelos_oferecidos_mudaram`: ignora ordem/caixa e detecta modelo novo ou `{}`.
+        assert!(!modelos_oferecidos_mudaram(
+            Some(&mesclado),
+            &["GEMINI-4-HYDROGEN".to_owned(), "gemini-helium".to_owned(),],
+        ));
+        assert!(modelos_oferecidos_mudaram(
+            Some(&free_str),
+            &["gemini-4-hydrogen".to_owned(), "gemini-helium".to_owned(),],
+        ));
+        assert!(modelos_oferecidos_mudaram(
+            Some("{}"),
+            &["gemini-helium".to_owned()],
+        ));
+        assert!(!modelos_oferecidos_mudaram(Some(&free_str), &[]));
     }
 }

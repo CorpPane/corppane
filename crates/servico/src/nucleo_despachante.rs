@@ -1217,18 +1217,26 @@ async fn abrir_no_servidor(
 ) -> Result<Value, Recusa> {
     abrir_no_servidor_cod(srv, a, no, d, identidade)
         .await
-        .map_err(|(r, _)| r)
+        .map_err(|(r, _, _)| r)
 }
 
-/// Como [`abrir_no_servidor`], com o código estável da recusa (S-44), quando houver: a
-/// distribuição (D5) só passa ao próximo nó com recusa certa.
+/// Erro de abertura no despachante da equipe, indicando se a recusa ocorreu exclusivamente por
+/// falta de conta elegível ou opção de modelo indisponível (permitindo avançar para a reserva).
+struct FalhaAberturaEquipe {
+    recusa: Recusa,
+    pode_fallback_conta: bool,
+}
+
+/// Como [`abrir_no_servidor`], com o código estável da recusa (S-44) e a indicação de falha
+/// exclusiva de conta/opção: a distribuição (D5) só passa ao próximo nó com recusa certa, e o
+/// despachante só avança na escada de reserva quando o motivo é falta de conta ou opção de modelo.
 async fn abrir_no_servidor_cod(
     srv: &Arc<Srv>,
     a: Ator,
     no: String,
     d: Value,
     identidade: Value,
-) -> Result<Value, (Recusa, Option<String>)> {
+) -> Result<Value, (Recusa, Option<String>, bool)> {
     let chave = format!(
         "equipe-abrir-{}",
         util::sha256_hex(json!([identidade, d]).to_string().as_bytes())
@@ -1236,8 +1244,17 @@ async fn abrir_no_servidor_cod(
     let r = api::abrir_sessao_com(Arc::clone(srv), a, com_chave(Some(&chave)), no, d)
         .await
         .map_err(|e| {
+            let eh_perfil_ausente = e.codigo == "contrato.campo_invalido"
+                && (e.detalhes.as_deref().and_then(|d| d["campo"].as_str()) == Some("/perfil")
+                    || e.mensagem.contains("/perfil"));
+            let pode_fb = eh_perfil_ausente
+                || crate::reserva_modelos::eh_falha_sem_conta_ou_opcao(
+                    &e.codigo,
+                    e.detalhes.as_deref(),
+                    &e.mensagem,
+                );
             let cod = e.codigo.clone();
-            (recusa_da_api(e), Some(cod))
+            (recusa_da_api(e), Some(cod), pode_fb)
         })?;
     let (st, mut v) = corpo_json(r).await;
     match st {
@@ -1249,16 +1266,24 @@ async fn abrir_no_servidor_cod(
                 Err((
                     Recusa::erro_interno("O nó abriu a conversa sem sessão."),
                     None,
+                    false,
                 ))
             }
         }
         202 => Err((
             Recusa::indisponivel("O nó recebeu a abertura e ainda não respondeu."),
             None,
+            false,
         )),
         _ => {
             let cod = v["erro"]["codigo"].as_str().map(str::to_owned);
-            Err((recusa_do_corpo(st, &v), cod))
+            let rec = recusa_do_corpo(st, &v);
+            let pode_fb = crate::reserva_modelos::eh_falha_sem_conta_ou_opcao(
+                cod.as_deref().unwrap_or(""),
+                v["erro"].get("detalhes"),
+                &rec.mensagem,
+            );
+            Err((rec, cod, pode_fb))
         }
     }
 }
@@ -1293,7 +1318,7 @@ async fn abrir_distribuido(
     tipo: &'static str,
     d: &Value,
     identidade: &Value,
-) -> Option<Result<Value, Recusa>> {
+) -> Option<Result<Value, FalhaAberturaEquipe>> {
     use crate::distribuicao_abertura::{self as da, Abertura, Distribuidor, SemNo};
     // A área decidida vai fixa no corpo (achado 11): a abertura nunca rotula
     // outra, nem se a área ativa mudar no meio.
@@ -1321,40 +1346,58 @@ async fn abrir_distribuido(
             fixar_referencia: no_referencia.is_some(),
         },
     )?;
-    let sem_no = |m: &str| {
-        Recusa::indisponivel(format!(
+    let sem_no = |m: &str| FalhaAberturaEquipe {
+        recusa: Recusa::indisponivel(format!(
             "{ERRO_ESCOLHA_SERVIDOR}: {}",
             da::mensagem_recusa(m)
-        ))
+        )),
+        pode_fallback_conta: false,
     };
-    let mut ultima: Option<Recusa> = None;
+    let mut ultima: Option<FalhaAberturaEquipe> = None;
     loop {
         let no = match dist.proximo().await {
             Ok(Some(no)) => no,
             Ok(None) => return Some(Err(ultima.unwrap_or_else(|| sem_no("")))),
             Err(SemNo::Recusado(m)) => {
-                return Some(Err(Recusa::indisponivel(format!(
-                    "{ERRO_ESCOLHA_SERVIDOR}: {}",
-                    dist.mensagem_recusa_detalhada(m)
-                ))));
+                return Some(Err(FalhaAberturaEquipe {
+                    recusa: Recusa::indisponivel(format!(
+                        "{ERRO_ESCOLHA_SERVIDOR}: {}",
+                        dist.mensagem_recusa_detalhada(m)
+                    )),
+                    pode_fallback_conta: dist.recusa_foi_so_por_conta(m),
+                }));
             }
             Err(SemNo::Legado) => return None,
             // Revisão, achados 4 e 5: nunca cai na regra de hoje (abriria noutro nó).
             Err(SemNo::Conflito) => {
-                return Some(Err(Recusa::conflito(
-                    "Esta abertura já foi decidida para outra área.",
-                )));
+                return Some(Err(FalhaAberturaEquipe {
+                    recusa: Recusa::conflito("Esta abertura já foi decidida para outra área."),
+                    pode_fallback_conta: false,
+                }));
             }
             Err(SemNo::Falha) => {
-                return Some(Err(Recusa::indisponivel(
-                    "A decisão anterior desta abertura não pôde ser lida; tente de novo.",
-                )));
+                return Some(Err(FalhaAberturaEquipe {
+                    recusa: Recusa::indisponivel(
+                        "A decisão anterior desta abertura não pôde ser lida; tente de novo.",
+                    ),
+                    pode_fallback_conta: false,
+                }));
             }
         };
         match abrir_no_servidor_cod(srv, a.clone(), no, d.clone(), identidade.clone()).await {
             Ok(v) => return Some(Ok(v)),
-            Err((r, cod)) if dist.pode_seguir(cod.as_deref()) => ultima = Some(r),
-            Err((r, _)) => return Some(Err(r)),
+            Err((r, cod, pode_fb)) if dist.pode_seguir(cod.as_deref()) => {
+                ultima = Some(FalhaAberturaEquipe {
+                    recusa: r,
+                    pode_fallback_conta: pode_fb,
+                });
+            }
+            Err((r, _, pode_fb)) => {
+                return Some(Err(FalhaAberturaEquipe {
+                    recusa: r,
+                    pode_fallback_conta: pode_fb,
+                }));
+            }
         }
     }
 }
@@ -1493,37 +1536,8 @@ async fn abrir(srv: &Arc<Srv>, p: PedidoAbrirConversa) -> Result<ConversaAberta,
         .as_ref()
         .is_some_and(|m| m["dono_sessao"].as_str() == Some(a.pessoa.as_str()));
     let mesma_area = referencia.is_some() && area_filha == area_mae;
-    let modo_res = resolver_modo_filha(&EntradaModoFilha {
-        modo_mae,
-        modo_mae_antes_p22,
-        agente_mae,
-        agente_destino: p.agente.trim(),
-        modo_pedido: None,
-        origem: Some(p.origem_abertura()),
-        mesma_pessoa,
-        mesma_area,
-        ator_humano: false,
-        herdar: referencia.is_some(),
-    })
-    .unwrap_or(ModoFilhaResolvido {
-        classe: ClasseModo::PerguntaSempre,
-        herdado: false,
-        rebaixado: false,
-        bloqueado_por: None,
-    });
-    d["modo"] = json!({ "classe": modo_res.classe.as_str() });
-    if eh_filha_da_mae && modo_res.herdado {
-        d["herdar_modo"] = json!(true);
-    }
-    for (k, v) in [
-        ("agente", &p.agente),
-        ("modelo", &p.modelo),
-        ("esforco", &p.esforco),
-        ("pasta", &p.cwd),
-    ] {
-        if !v.trim().is_empty() {
-            d[k] = json!(v);
-        }
+    if !p.cwd.trim().is_empty() {
+        d["pasta"] = json!(&p.cwd);
     }
     if d.get("carregar_config_do_projeto").is_none()
         && area_filha.is_some()
@@ -1544,31 +1558,204 @@ async fn abrir(srv: &Arc<Srv>, p: PedidoAbrirConversa) -> Result<ConversaAberta,
         None => area_da_decisao(srv, &a, &p.area_trabalho).await,
         Some(_) => None,
     };
-    let distribuida = match area_dist {
-        Some(area) => {
-            abrir_distribuido(
-                srv,
-                &a,
-                &area,
-                &p.agente,
-                &p.modelo,
-                no_ref,
-                "abertura",
-                &d,
-                &identidade,
-            )
-            .await
-        }
-        None => None,
+
+    // Failover de abertura (mesma regra da Caixa em `nucleo_passo::entregar_nova_pelo_srv`):
+    // quando a conversa pertence a um funcionário (modelo resolvido pelo benchmark/reserva) ou
+    // não fixou modelo explícito, evita travar a troca (`orq_falar`/`orq_abrir`/`bastao`) se o
+    // modelo primário estiver ausente em `opcoes_json` ou sem conta elegível no nó alvo —
+    // sem nunca mascarar falhas reais de nó, pasta, agente ausente ou teto da área.
+    let pode_fallback_abertura = p.funcionario_id.is_some() || p.modelo.trim().is_empty();
+    let agente_orig = p.agente.trim();
+    let modelo_orig = p.modelo.trim();
+    let esforco_orig = p.esforco.trim();
+    let agora_ms = util::agora_unix().saturating_mul(1000);
+    let no_alvo_contas: Option<String> = if let Some(nr) = no_ref {
+        Some(nr.to_owned())
+    } else if let Some(ref nl) = no_legado {
+        Some(nl.clone())
+    } else if let Some(ref area) = area_dist
+        && let Some(n) = srv.nucleo()
+    {
+        crate::reserva_modelos::no_alvo_para_contas_abertura(
+            n.pool_nucleo(),
+            &pessoa,
+            area,
+            None,
+            p.origem_abertura() == "rotina",
+        )
+        .await
+    } else {
+        None
     };
-    let res = match (distribuida, no_legado) {
-        (Some(r), _) => r?,
-        (None, Some(no)) => abrir_no_servidor(srv, a, no, d, identidade).await?,
-        (None, None) => {
-            let no = escolher_no(srv, &a, referencia.as_ref(), "")?;
-            abrir_no_servidor(srv, a, no, d, identidade).await?
+
+    let mut candidatos: Vec<(String, String, String, bool)> = vec![(
+        agente_orig.to_owned(),
+        modelo_orig.to_owned(),
+        esforco_orig.to_owned(),
+        false,
+    )];
+    let mut ja_montou_fallback = false;
+    if pode_fallback_abertura
+        && !agente_orig.is_empty()
+        && !modelo_orig.is_empty()
+        && let Some(n) = srv.nucleo()
+        && crate::reserva_modelos::modelo_ausente_em_opcoes_medidas(
+            n.pool_nucleo(),
+            &pessoa,
+            no_alvo_contas.as_deref(),
+            agente_orig,
+            modelo_orig,
+        )
+        .await
+    {
+        let ent_fb = crate::reserva_modelos::EntradaFallbackAbertura {
+            srv,
+            pool: n.pool_nucleo(),
+            pessoa_casca: &pessoa,
+            no_alvo_contas: no_alvo_contas.as_deref(),
+            mae_id: p.conversa_origem_heranca(),
+            funcionario_id: p.funcionario_id,
+            agente_ef: agente_orig,
+            modelo_orig,
+            eh_rotina: false,
+            agora: agora_ms,
+        };
+        let reservas =
+            crate::reserva_modelos::montar_candidatos_fallback_abertura(&ent_fb, &candidatos).await;
+        if !reservas.is_empty() {
+            candidatos = reservas;
+            ja_montou_fallback = true;
+        }
+    }
+
+    let mut idx_cand = 0usize;
+    let mut primeiro_erro: Option<Recusa> = None;
+    let (res, cand_ag_ok, cand_mod_ok) = loop {
+        let (cand_ag, cand_mod, cand_esf, _eh_fb) = candidatos[idx_cand].clone();
+        let mut d_tent = d.clone();
+        let modo_res = resolver_modo_filha(&EntradaModoFilha {
+            modo_mae,
+            modo_mae_antes_p22,
+            agente_mae,
+            agente_destino: cand_ag.trim(),
+            modo_pedido: None,
+            origem: Some(p.origem_abertura()),
+            mesma_pessoa,
+            mesma_area,
+            ator_humano: false,
+            herdar: referencia.is_some(),
+        })
+        .unwrap_or(ModoFilhaResolvido {
+            classe: ClasseModo::PerguntaSempre,
+            herdado: false,
+            rebaixado: false,
+            bloqueado_por: None,
+        });
+        d_tent["modo"] = json!({ "classe": modo_res.classe.as_str() });
+        if eh_filha_da_mae && modo_res.herdado {
+            d_tent["herdar_modo"] = json!(true);
+        } else if let Some(obj) = d_tent.as_object_mut() {
+            obj.remove("herdar_modo");
+        }
+        if let Some(obj) = d_tent.as_object_mut() {
+            for (k, v) in [
+                ("agente", cand_ag.as_str()),
+                ("modelo", cand_mod.as_str()),
+                ("esforco", cand_esf.as_str()),
+            ] {
+                if v.trim().is_empty() {
+                    obj.remove(k);
+                } else {
+                    obj.insert(k.to_owned(), json!(v));
+                }
+            }
+        }
+        let distribuida = match area_dist.as_deref() {
+            Some(area) => {
+                abrir_distribuido(
+                    srv,
+                    &a,
+                    area,
+                    &cand_ag,
+                    &cand_mod,
+                    no_ref,
+                    "abertura",
+                    &d_tent,
+                    &identidade,
+                )
+                .await
+            }
+            None => None,
+        };
+        let tentativa = match (distribuida, no_legado.as_ref()) {
+            (Some(r), _) => r,
+            (None, Some(no)) => {
+                abrir_no_servidor_cod(srv, a.clone(), no.clone(), d_tent, identidade.clone())
+                    .await
+                    .map_err(|(recusa, _, pode_fallback_conta)| FalhaAberturaEquipe {
+                        recusa,
+                        pode_fallback_conta,
+                    })
+            }
+            (None, None) => {
+                let no = escolher_no(srv, &a, referencia.as_ref(), "")?;
+                abrir_no_servidor_cod(srv, a.clone(), no, d_tent, identidade.clone())
+                    .await
+                    .map_err(|(recusa, _, pode_fallback_conta)| FalhaAberturaEquipe {
+                        recusa,
+                        pode_fallback_conta,
+                    })
+            }
+        };
+        match tentativa {
+            Ok(v) => break (v, cand_ag, cand_mod),
+            Err(falha) => {
+                if primeiro_erro.is_none() {
+                    primeiro_erro = Some(falha.recusa);
+                }
+                if !pode_fallback_abertura || !falha.pode_fallback_conta {
+                    return Err(primeiro_erro
+                        .unwrap_or_else(|| Recusa::indisponivel("Falha ao abrir a conversa.")));
+                }
+                if !ja_montou_fallback {
+                    ja_montou_fallback = true;
+                    if let Some(n) = srv.nucleo() {
+                        let ent_fb = crate::reserva_modelos::EntradaFallbackAbertura {
+                            srv,
+                            pool: n.pool_nucleo(),
+                            pessoa_casca: &pessoa,
+                            no_alvo_contas: no_alvo_contas.as_deref(),
+                            mae_id: p.conversa_origem_heranca(),
+                            funcionario_id: p.funcionario_id,
+                            agente_ef: if agente_orig.is_empty() {
+                                "claude"
+                            } else {
+                                agente_orig
+                            },
+                            modelo_orig,
+                            eh_rotina: false,
+                            agora: agora_ms,
+                        };
+                        let reservas = crate::reserva_modelos::montar_candidatos_fallback_abertura(
+                            &ent_fb,
+                            &candidatos,
+                        )
+                        .await;
+                        candidatos.extend(reservas);
+                    }
+                }
+                idx_cand += 1;
+                if idx_cand >= candidatos.len() {
+                    return Err(primeiro_erro.unwrap_or_else(|| {
+                        Recusa::indisponivel("Nenhuma conta elegível disponível agora.")
+                    }));
+                }
+            }
         }
     };
+    let texto = |k: &str| res[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let agente_final = texto("agente").unwrap_or(cand_ag_ok);
+    let modelo_final = texto("modelo").unwrap_or(cand_mod_ok);
     // O nó onde a sessão abriu (a abertura distribuída escolhe o nó lá dentro).
     let no_abertura = res["sessao"]
         .as_str()
@@ -1593,28 +1780,21 @@ async fn abrir(srv: &Arc<Srv>, p: PedidoAbrirConversa) -> Result<ConversaAberta,
             &no_abertura,
             sessao,
             func_id,
-            (
-                res["agente"]
-                    .as_str()
-                    .filter(|x| !x.is_empty())
-                    .unwrap_or(&p.agente),
-                &p.modelo,
-            ),
+            (&agente_final, &modelo_final),
             p.mae_id,
             util::agora_unix().saturating_mul(1000),
         )
         .await;
     }
-    let texto = |k: &str| res[k].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
     if let (Some(id), Some(s)) = (registro, texto("sessao")) {
         crate::nucleo::origem::vincular(srv, id, &s);
     }
     Ok(ConversaAberta {
-        agente: texto("agente").unwrap_or(p.agente),
+        agente: agente_final,
         sessao: texto("sessao").unwrap_or_default(),
         titulo: p.titulo,
         cwd: texto("pasta").unwrap_or(p.cwd),
-        modelo: p.modelo,
+        modelo: modelo_final,
     })
 }
 
@@ -1708,7 +1888,7 @@ async fn abrir_subchat(
         None
     };
     let res = match distribuida {
-        Some(r) => r?,
+        Some(r) => r.map_err(|f| f.recusa)?,
         None => {
             let no = escolher_no(srv, &a, mae.as_ref(), no_id.trim())?;
             abrir_no_servidor(srv, a, no, d, identidade).await?
