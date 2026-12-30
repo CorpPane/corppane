@@ -21,7 +21,8 @@ use crate::agentes_contas::{
     GuardaChaveCandidataEmVoo, GuardaConferenciaEmVoo, MAX_LOGINS_EM_15_MIN, MAX_LOGINS_EM_24_H,
     MAX_REAUTH_EM_15_MIN, PRAZO_LOGIN_AGUARDANDO_ADMIN_S, PRAZO_LOGIN_EXECUCAO_S,
     ResultadoConferenciaBanco, ResultadoIsolamento, TTL_CODIGO_RAM_S,
-    agendar_dreno_filas_perfil_bloqueado, aplicar_resultado_conferencia_no_banco, auditar_agentes,
+    agendar_dreno_filas_perfil_bloqueado, aplicar_identidade_conferencia,
+    aplicar_resultado_conferencia_no_banco, auditar_agentes,
     avaliar_isolamento_conferencia, contar_turnos_ativos_da_conta, emitir_aviso_dedup,
     emitir_evento_conta_alterada, emitir_evento_login, encaminhar_no, erro_campo_invalido,
     erro_com_detalhes, escopo_cofre_chave, estado_provedor_no_no, exigir_pessoa_completa,
@@ -6962,6 +6963,27 @@ pub async fn consultar_verificacao(
             "A conferência acusou isolamento reprovado; provedor desligado neste nó.",
             false,
         ));
+    }
+    match aplicar_identidade_conferencia(&srv, &conta_id, &no_alvo, &provedor, res).await? {
+        ResultadoConferenciaBanco::Ok => {}
+        ResultadoConferenciaBanco::IdentidadeDivergente
+        | ResultadoConferenciaBanco::IdentidadeDivergenteJaBloqueada => {
+            return Err(ErroApi::novo(
+                422,
+                "conta.identidade_divergente",
+                "A conferência acusou identidade diferente da conta registrada.",
+                false,
+            ));
+        }
+        ResultadoConferenciaBanco::IsolamentoReprovado
+        | ResultadoConferenciaBanco::IsolamentoReprovadoJaBloqueado => {
+            return Err(ErroApi::novo(
+                422,
+                "conta.isolamento_reprovado",
+                "A conferência acusou isolamento reprovado; provedor desligado neste nó.",
+                false,
+            ));
+        }
     }
     let (host_verif, url_validada) = match res["url_verificacao"].as_str().filter(|s| !s.is_empty())
     {

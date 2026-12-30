@@ -492,3 +492,182 @@ async fn t3_desligado_nao_liga_o_laco() {
     };
     assert!(servico::agentes_ping::iniciar(srv, cfg, rx).is_none());
 }
+
+#[tokio::test]
+async fn t3_ping_preenche_identificacao_inclusive_verificacao_pendente_e_bloqueia_divergente() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = subir_srv(&dir).await;
+
+    let imp_boa = "1".repeat(64);
+    let imp_verif = "2".repeat(64);
+    let imp_lic = "3".repeat(64);
+    let imp_div = "4".repeat(64);
+
+    let (imp_boa_c, imp_verif_c, imp_lic_c, imp_div_c) = (
+        imp_boa.clone(),
+        imp_verif.clone(),
+        imp_lic.clone(),
+        imp_div.clone(),
+    );
+    let _pedidos = registrar_no(&srv, move |nome, dados| {
+        if nome != "perfil.conferir" {
+            return Some(json!({}));
+        }
+        match dados["perfil"].as_str().unwrap_or_default() {
+            "p-id-ok" => Some(json!({
+                "autenticado": true,
+                "verificacao_pendente": false,
+                "rotulo": "ok.ultra@exemplo.com",
+                "impressao": imp_boa_c,
+                "ping": true,
+            })),
+            "p-id-verif" => Some(json!({
+                "autenticado": false,
+                "falta_login": false,
+                "verificacao_pendente": true,
+                "host_verificacao": "accounts.google.com",
+                "url_verificacao": format!("https://accounts.google.com/v?plt={ISCA}"),
+                "rotulo": "pendente.9a18y@exemplo.com",
+                "impressao": imp_verif_c,
+                "motivo": "validation_required",
+                "ping": true,
+            })),
+            "p-id-lic" => Some(json!({
+                "autenticado": null,
+                "sem_licenca": true,
+                "rotulo": "semlicenca@exemplo.com",
+                "impressao": imp_lic_c,
+                "motivo": "sem_licenca",
+                "ping": true,
+            })),
+            "p-id-div" => Some(json!({
+                "autenticado": true,
+                "verificacao_pendente": false,
+                "rotulo": "intruso@exemplo.com",
+                "impressao": imp_div_c,
+                "ping": true,
+            })),
+            _ => Some(json!({ "autenticado": null })),
+        }
+    })
+    .await;
+
+    for (cid, perf, est) in [
+        ("ct_id_ok", "p-id-ok", "pronto"),
+        ("ct_id_verif", "p-id-verif", "verificacao_pendente"),
+        ("ct_id_lic", "p-id-lic", "pronto"),
+    ] {
+        inserir_conta(&srv, cid, perf, est).await;
+        // Simula conta Antigravity antiga gravada sem `identificacao` nem `identificacao_mascarada`.
+        sqlx::query(
+            "UPDATE agentes_contas SET identificacao = NULL, identificacao_mascarada = '' WHERE conta_id = ?1",
+        )
+        .bind(cid)
+        .execute(srv.banco.pool_nucleo())
+        .await
+        .unwrap();
+    }
+
+    let mut sse = srv.avisos.subscribe();
+    let cfg = ConfigPing {
+        prazo_s: 1,
+        paralelo: 2,
+        ..ConfigPing::default()
+    };
+    let rel = rodada(&srv, &cfg).await;
+
+    assert_eq!(rel.desfecho("ct_id_ok"), Some(&DesfechoPing::Ok));
+    assert_eq!(
+        rel.desfecho("ct_id_verif"),
+        Some(&DesfechoPing::Verificacao { com_host: true })
+    );
+    assert_eq!(rel.desfecho("ct_id_lic"), Some(&DesfechoPing::SemLicenca));
+
+    let ler_ident = |cid: &'static str| {
+        let pool = srv.banco.pool_nucleo().clone();
+        async move {
+            sqlx::query_as::<_, (Option<String>, String, Option<String>)>(
+                "SELECT identificacao, identificacao_mascarada, impressao_identidade \
+                   FROM agentes_contas WHERE conta_id = ?1",
+            )
+            .bind(cid)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    let (id_ok, masc_ok, imp_s_ok) = ler_ident("ct_id_ok").await;
+    assert_eq!(id_ok.as_deref(), Some("ok.ultra@exemplo.com"));
+    assert_eq!(masc_ok, "o•••@e•••");
+    assert!(imp_s_ok.is_some());
+
+    let (id_v, masc_v, imp_s_v) = ler_ident("ct_id_verif").await;
+    assert_eq!(id_v.as_deref(), Some("pendente.9a18y@exemplo.com"));
+    assert_eq!(masc_v, "p•••@e•••");
+    assert!(imp_s_v.is_some());
+
+    let (id_l, masc_l, imp_s_l) = ler_ident("ct_id_lic").await;
+    assert_eq!(id_l.as_deref(), Some("semlicenca@exemplo.com"));
+    assert_eq!(masc_l, "s•••@e•••");
+    assert!(imp_s_l.is_some());
+
+    // Impressão local gravada no perfil.
+    let imp_loc_v: Option<String> = sqlx::query_scalar(
+        "SELECT impressao_local FROM agentes_contas_perfis WHERE conta_id = 'ct_id_verif' AND no_id = ?1",
+    )
+    .bind(NO)
+    .fetch_one(srv.banco.pool_nucleo())
+    .await
+    .unwrap();
+    assert_eq!(imp_loc_v.as_deref(), Some(imp_verif.as_str()));
+
+    // Rodada 2: conta cuja identidade diverge da registrada deve ser bloqueada sem promover a `pronto`.
+    inserir_conta(&srv, "ct_id_div", "p-id-div", "verificacao_pendente").await;
+    let imp_original = servico::agentes_url::impressao_identidade(
+        srv.agentes.chave_identidade(),
+        "antigravity",
+        "original@exemplo.com",
+    );
+    sqlx::query(
+        "UPDATE agentes_contas SET identificacao = 'original@exemplo.com', \
+         identificacao_mascarada = 'o•••@e•••', impressao_identidade = ?1 WHERE conta_id = 'ct_id_div'",
+    )
+    .bind(&imp_original)
+    .execute(srv.banco.pool_nucleo())
+    .await
+    .unwrap();
+    let rel2 = rodada(&srv, &cfg).await;
+    assert_eq!(
+        rel2.desfecho("ct_id_div"),
+        Some(&DesfechoPing::Erro("conta.identidade_divergente".into()))
+    );
+
+    // Divergente foi bloqueada (jamais promovida a `pronto`) e manteve a identidade original.
+    assert_eq!(
+        estado_do_perfil(&srv, "ct_id_div").await,
+        ("erro".to_owned(), "identidade_divergente".to_owned())
+    );
+    let (id_d, _, _) = ler_ident("ct_id_div").await;
+    assert_eq!(id_d.as_deref(), Some("original@exemplo.com"));
+
+    // E-mail cru e link de verificação não vazam para avisos, auditoria, SSE nem resumo.
+    let aud = auditoria(&srv).await.join("\n");
+    assert!(!aud.contains("pendente.9a18y@exemplo.com"));
+    assert!(!aud.contains(ISCA));
+    let avisos: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT chave_dedupe, titulo, detalhe FROM avisos_central")
+            .fetch_all(srv.banco.pool_nucleo())
+            .await
+            .unwrap();
+    let avisos_txt = format!("{avisos:?}");
+    assert!(!avisos_txt.contains("pendente.9a18y@exemplo.com"));
+    assert!(!avisos_txt.contains(ISCA));
+    let mut ao_vivo = String::new();
+    while let Ok(av) = sse.try_recv() {
+        ao_vivo.push_str(&av.dados.to_string());
+    }
+    assert!(!ao_vivo.contains("pendente.9a18y@exemplo.com"));
+    assert!(!ao_vivo.contains(ISCA));
+    assert!(!rel.resumo().contains("pendente.9a18y@exemplo.com"));
+}
