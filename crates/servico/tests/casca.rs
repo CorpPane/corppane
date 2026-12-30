@@ -3075,7 +3075,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3b-agenda.css",
-        "93f9898520d75c4c0f602287d1d23275e55c8ee4ba1de61dec0cb3a72c3981d4",
+        "f71c58f73766df8e40e59b84b4801d6d737068aeed358d30bff1750ad50d05e0",
     ),
     (
         "ativos/css/lazy/n3b-arquivos.css",
