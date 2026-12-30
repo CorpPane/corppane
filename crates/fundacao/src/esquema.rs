@@ -4084,8 +4084,11 @@ pub async fn abrir_conjunto_bancos_com_raiz(
 }
 
 /// Abre o conjunto de bancos permitindo adiar `PRAGMA quick_check` + `foreign_key_check` para
-/// segundo plano (`conferir_no_boot = false`) em reinícios limpos do serviço, quando todos os
-/// bancos já existiam no disco e nenhuma migração precisou rodar.
+/// segundo plano (`conferir_no_boot = false`) em reinícios limpos do serviço.
+///
+/// Quando `conferir_no_boot = false`, a conferência síncrona no boot roda **por banco**: apenas
+/// para o banco que acabou de ser criado ou que acabou de aplicar migrações (`!snapshots.is_empty()`),
+/// evitando varrer `eventos.db` (multi-GiB) no boot quando somente `nucleo.db` migrou.
 pub async fn abrir_conjunto_bancos_com_raiz_e_integridade(
     dir_dados: &Path,
     raiz_areas: Option<&Path>,
@@ -4095,11 +4098,17 @@ pub async fn abrir_conjunto_bancos_com_raiz_e_integridade(
     let arq_nucleo = dir_dados.join("nucleo.db");
     let arq_eventos = dir_dados.join("eventos.db");
     let arq_busca = dir_dados.join("busca.db");
-    let ja_existiam = arq_nucleo.is_file() && arq_eventos.is_file() && arq_busca.is_file();
 
     for arq in [&arq_nucleo, &arq_eventos, &arq_busca] {
         validar_caminho_nao_symlink(arq)?;
     }
+
+    let existia_nao_vazio = |p: &Path| {
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file() && m.len() > 0)
+    };
+    let existia_nucleo = existia_nao_vazio(&arq_nucleo);
+    let existia_eventos = existia_nao_vazio(&arq_eventos);
+    let existia_busca = existia_nao_vazio(&arq_busca);
 
     let s_nucleo = arq_nucleo
         .to_str()
@@ -4120,11 +4129,13 @@ pub async fn abrir_conjunto_bancos_com_raiz_e_integridade(
     for arq in [&arq_nucleo, &arq_eventos, &arq_busca] {
         ajustar_permissao_arquivo_db(arq)?;
     }
-    let migrou_agora =
-        !nucleo.snapshots.is_empty() || !eventos.snapshots.is_empty() || !busca.snapshots.is_empty();
-    if conferir_no_boot || !ja_existiam || migrou_agora {
+    if conferir_no_boot || !existia_nucleo || !nucleo.snapshots.is_empty() {
         conferir_integridade(&nucleo.pool).await?;
+    }
+    if conferir_no_boot || !existia_eventos || !eventos.snapshots.is_empty() {
         conferir_integridade(&eventos.pool).await?;
+    }
+    if conferir_no_boot || !existia_busca || !busca.snapshots.is_empty() {
         conferir_integridade(&busca.pool).await?;
     }
 

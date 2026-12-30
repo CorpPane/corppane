@@ -1873,3 +1873,115 @@ async fn bancos_preserva_0700_ao_abrir_reabrir_e_tirar_snapshot() -> Res {
     conj3.fechar().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn migracao_somente_nucleo_nao_confere_eventos_no_boot_mas_confere_nucleo() -> Res {
+    use nucleo_fundacao::esquema::abrir_conjunto_bancos_com_raiz_e_integridade;
+    use sqlx::Connection;
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+
+    // 1. Inicializa o conjunto completo no disco e fecha.
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("bancos");
+    let conj = abrir_conjunto_bancos(&dir).await?;
+    conj.fechar().await;
+
+    // 2. Injeta uma violação de FK isolada em `eventos.db` (sem mexer no user_version de eventos).
+    //    Se `conferir_integridade(&eventos.pool)` rodar no boot, falhará em `foreign_key_check`.
+    let mut conn_ev = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(dir.join("eventos.db"))
+            .foreign_keys(false),
+    )
+    .await?;
+    sqlx::Executor::execute(
+        &mut conn_ev,
+        sqlx::raw_sql(
+            "CREATE TABLE _teste_fk_pai (id INTEGER PRIMARY KEY);
+             CREATE TABLE _teste_fk_filho (id INTEGER PRIMARY KEY, pai_id INTEGER NOT NULL REFERENCES _teste_fk_pai(id));
+             INSERT INTO _teste_fk_filho (id, pai_id) VALUES (1, 999);",
+        ),
+    )
+    .await?;
+    conn_ev.close().await?;
+
+    // 3. Regride apenas `nucleo.db` da última versão (125 -> 124) para forçar migração só em `nucleo.db`.
+    let mut conn_n = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(dir.join("nucleo.db"))
+            .foreign_keys(false),
+    )
+    .await?;
+    sqlx::Executor::execute(
+        &mut conn_n,
+        sqlx::raw_sql(
+            "DROP TABLE IF EXISTS proxies_provedor_itens;
+             DROP TABLE IF EXISTS proxies_provedores;
+             PRAGMA user_version = 124;",
+        ),
+    )
+    .await?;
+    conn_n.close().await?;
+
+    // 4. Com `conferir_no_boot = false`, apenas `nucleo.db` migrou e é conferido no boot;
+    //    `eventos.db` (que não migrou) não bloqueia o boot (evita scan de multi-GiB / HTTP 524).
+    let conj_mig = abrir_conjunto_bancos_com_raiz_e_integridade(&dir, None, false).await?;
+    assert!(
+        !conj_mig.nucleo.snapshots.is_empty(),
+        "nucleo.db deve ter migrado (124 -> 125) com snapshot"
+    );
+    assert!(
+        conj_mig.eventos.snapshots.is_empty(),
+        "eventos.db não teve migração pendente"
+    );
+    conj_mig.fechar().await;
+
+    // 5. Contraprova A: com `conferir_no_boot = true`, `eventos.db` é conferido no boot e falha.
+    let err_ev = abrir_conjunto_bancos_com_raiz_e_integridade(&dir, None, true)
+        .await
+        .err()
+        .ok_or("conferir_no_boot=true deveria falhar com violação de FK em eventos.db")?;
+    assert!(
+        err_ev.mensagem.contains("foreign_key_check"),
+        "esperava falha em foreign_key_check, veio: {}",
+        err_ev.mensagem
+    );
+
+    // 6. Contraprova B: se o próprio banco que migrou (`nucleo.db`) tiver violação de FK,
+    //    mesmo com `conferir_no_boot = false` o boot falha fechado.
+    let tmp2 = tempfile::tempdir()?;
+    let dir2 = tmp2.path().join("bancos");
+    let conj2 = abrir_conjunto_bancos(&dir2).await?;
+    conj2.fechar().await;
+
+    let mut conn_n2 = SqliteConnection::connect_with(
+        &SqliteConnectOptions::new()
+            .filename(dir2.join("nucleo.db"))
+            .foreign_keys(false),
+    )
+    .await?;
+    sqlx::Executor::execute(
+        &mut conn_n2,
+        sqlx::raw_sql(
+            "CREATE TABLE _teste_fk_pai_n (id INTEGER PRIMARY KEY);
+             CREATE TABLE _teste_fk_filho_n (id INTEGER PRIMARY KEY, pai_id INTEGER NOT NULL REFERENCES _teste_fk_pai_n(id));
+             INSERT INTO _teste_fk_filho_n (id, pai_id) VALUES (1, 999);
+             DROP TABLE IF EXISTS proxies_provedor_itens;
+             DROP TABLE IF EXISTS proxies_provedores;
+             PRAGMA user_version = 124;",
+        ),
+    )
+    .await?;
+    conn_n2.close().await?;
+
+    let err_n = abrir_conjunto_bancos_com_raiz_e_integridade(&dir2, None, false)
+        .await
+        .err()
+        .ok_or("nucleo.db que acabou de migrar deve ser conferido no boot e falhar")?;
+    assert!(
+        err_n.mensagem.contains("foreign_key_check"),
+        "esperava falha em foreign_key_check para nucleo.db, veio: {}",
+        err_n.mensagem
+    );
+    Ok(())
+}

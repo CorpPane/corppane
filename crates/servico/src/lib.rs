@@ -462,6 +462,16 @@ impl Srv {
             .unwrap_or_else(|| cfg.pasta_dados.join("areas"));
         let banco =
             banco::Banco::abrir_com_raiz(&cfg.pasta_dados.join("bancos"), Some(&raiz_areas))?;
+        // Gancho exclusivo de teste (apenas com `token_pessoa_teste_permitido`, no laço local)
+        // para reproduzir inicialização longa com soquetes herdados do systemd.
+        if permite_pessoa_teste
+            && let Some(ms) = std::env::var("ORQ_TESTE_ATRASO_BOOT_MS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&ms| ms > 0 && ms <= 30_000)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
         fases.marcar("bancos (migrações, esquema, quick_check, outbox)");
         let (chave, servidor, semente_srv) =
             chave::carregar_ou_gerar_com_semente(&cfg.pasta_dados, &banco)?;
@@ -911,11 +921,110 @@ pub async fn executar(cfg: config::Config) -> Result<(), String> {
 /// servidor começar a desligar (enquanto isso, conexão nova espera na fila do soquete).
 const DRENO_API: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// Janela de graça antes de a guarda de inicialização passar a responder `503 servico.iniciando`
+/// nos soquetes herdados do systemd. Em religadas normais (1–9 s), a fila do soquete segura as
+/// conexões sem nenhum 5xx; em subidas longas (ex.: `VACUUM INTO` + migração pesada), a resposta
+/// rápida `503 servico.iniciando` com `Retry-After: 2` evita o timeout de 100 s da borda (HTTP 524)
+/// e aciona o backoff transparente já implementado no portal (`api.js` / `auto-erro.js`).
+const GRACA_INICIANDO_PADRAO_MS: u64 = 15_000;
+const GRACA_INICIANDO_MIN_MS: u64 = 50;
+const GRACA_INICIANDO_MAX_MS: u64 = 90_000;
+const MAX_CONEXOES_INICIANDO: usize = 128;
+
+const CORPO_SERVICO_INICIANDO: &str = r#"{"ok":false,"erro":{"codigo":"servico.iniciando","mensagem":"Servidor iniciando (preparando bancos e migrações). Tente novamente em instantes.","pode_repetir":true}}"#;
+
+fn graca_iniciando() -> std::time::Duration {
+    let ms = std::env::var("ORQ_INICIANDO_GRACA_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(GRACA_INICIANDO_MIN_MS, GRACA_INICIANDO_MAX_MS))
+        .unwrap_or(GRACA_INICIANDO_PADRAO_MS);
+    std::time::Duration::from_millis(ms)
+}
+
+async fn abrir_ouvinte_api(
+    herdados: &mut soquete_herdado::Herdados,
+    endereco_api: SocketAddr,
+    tls_consumo: Option<&config::TlsConsumo>,
+    soquete_proxy: Option<&std::path::Path>,
+    uids_proxy: &[u32],
+    avisos_ip_cliente: &[String],
+) -> Result<(ouvinte::Ouvinte, SocketAddr, &'static str), String> {
+    let tcp_api = soquete_herdado::abrir(herdados, endereco_api, "interface de consumo").await?;
+    let end_api = tcp_api.local_addr().map_err(|e| e.to_string())?;
+    let (ouvinte_api, esquema) = match tls_consumo {
+        Some(t) => (
+            ouvinte::Ouvinte::tls(tcp_api, ouvinte::acceptor(&t.certificado, &t.chave)?)?,
+            "https",
+        ),
+        None => (ouvinte::Ouvinte::claro(tcp_api)?, "http"),
+    };
+    // O proxy da borda na mesma máquina entra pelo soquete Unix (UID por `SO_PEERCRED`),
+    // nunca pelo laço.
+    for aviso in avisos_ip_cliente {
+        util::registrar(&format!("aviso: {aviso}"));
+    }
+    let ouvinte_api = match soquete_proxy {
+        Some(caminho) => {
+            let uds = soquete_herdado::abrir_proxy(herdados, caminho)?;
+            util::registrar(&format!("proxy da borda: soquete em {}", caminho.display()));
+            ouvinte_api.com_proxy_uds(uds, uids_proxy.to_vec())
+        }
+        None => ouvinte_api,
+    };
+    Ok((ouvinte_api, end_api, esquema))
+}
+
+async fn responder_iniciando(mut io: ouvinte::Io) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut buf = [0u8; 2048];
+    let mut lidos = 0usize;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while lidos < buf.len() {
+            match io.read(&mut buf[lidos..]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    lidos += n;
+                    if buf[..lidos].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+
+    let eh_head = buf[..lidos].starts_with(b"HEAD ");
+    let cab = format!(
+        "HTTP/1.1 503 Service Unavailable\r\n\
+         Content-Type: application/json; charset=utf-8\r\n\
+         Retry-After: 2\r\n\
+         Cache-Control: no-store\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\
+         \r\n",
+        CORPO_SERVICO_INICIANDO.len()
+    );
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        if io.write_all(cab.as_bytes()).await.is_ok() {
+            if !eh_head {
+                let _ = io.write_all(CORPO_SERVICO_INICIANDO.as_bytes()).await;
+            }
+            let _ = io.flush().await;
+        }
+        let _ = io.shutdown().await;
+    })
+    .await;
+}
+
 /// [`executar`] com os soquetes de escuta herdados do systemd ([`soquete_herdado`]).
 pub async fn executar_herdando(
     cfg: config::Config,
     mut herdados: soquete_herdado::Herdados,
 ) -> Result<(), String> {
+    use axum::serve::Listener as _;
+
     util::configurar_alocador_sistema();
     // I1 (`docs/multi-instalacao.md`): antes de abrir banco ou porta, a pasta de dados fica só
     // deste processo até ele sair (a trava cai com o processo, inclusive num `kill -9`).
@@ -930,40 +1039,108 @@ pub async fn executar_herdando(
         let lidos = banco::aquecer_cache_bancos(&cfg.pasta_dados.join("bancos"));
         fases.marcar(&format!("cache dos bancos ({} MiB)", lidos >> 20));
     }
-    let srv = Srv::novo_medindo(cfg, &mut fases)?;
+
+    let tem_herdado_api = herdados.tem(cfg.endereco_api)
+        || cfg
+            .cadernos
+            .ip_cliente
+            .soquete_proxy
+            .as_deref()
+            .is_some_and(|p| herdados.tem_unix(p));
+
+    let mut ouvinte_api_pronto: Option<(ouvinte::Ouvinte, SocketAddr, &'static str)> = None;
+    let srv = if tem_herdado_api {
+        let end_api_cfg = cfg.endereco_api;
+        let tls_consumo_cfg = cfg.tls_consumo.clone();
+        let soquete_proxy_cfg = cfg.cadernos.ip_cliente.soquete_proxy.clone();
+        let uids_proxy_cfg = cfg.cadernos.ip_cliente.uids_proxy.clone();
+        let avisos_ip_cfg = cfg.cadernos.ip_cliente.avisos();
+        let graca = graca_iniciando();
+
+        let mut init_handle = tokio::task::spawn_blocking(move || {
+            let r = Srv::novo_medindo(cfg, &mut fases);
+            (r, fases)
+        });
+
+        let (res_srv, fases_apos) = tokio::select! {
+            biased;
+            res = &mut init_handle => {
+                res.map_err(|e| format!("falha na inicialização do servidor: {e}"))?
+            }
+            () = tokio::time::sleep(graca) => {
+                for aviso in std::mem::take(&mut herdados.avisos) {
+                    util::registrar(&format!("aviso: {aviso}"));
+                }
+                let (mut ouvinte_api, end_api, esquema) = abrir_ouvinte_api(
+                    &mut herdados,
+                    end_api_cfg,
+                    tls_consumo_cfg.as_ref(),
+                    soquete_proxy_cfg.as_deref(),
+                    &uids_proxy_cfg,
+                    &avisos_ip_cfg,
+                )
+                .await?;
+                util::registrar(&format!(
+                    "subida: inicialização acima de {} ms; respondendo 503 servico.iniciando nos soquetes herdados até concluir",
+                    graca.as_millis()
+                ));
+                let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONEXOES_INICIANDO));
+                let mut atendidas: u64 = 0;
+                let resultado = loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut init_handle => {
+                            break res.map_err(|e| format!("falha na inicialização do servidor: {e}"))?;
+                        }
+                        (io, _par) = ouvinte_api.accept() => {
+                            atendidas += 1;
+                            if let Ok(perm) = sem.clone().try_acquire_owned() {
+                                tokio::spawn(async move {
+                                    let _perm = perm;
+                                    responder_iniciando(io).await;
+                                });
+                            }
+                        }
+                    }
+                };
+                if atendidas > 0 {
+                    util::registrar(&format!(
+                        "subida: guarda de inicialização encerrada após {atendidas} resposta(s) 503 servico.iniciando"
+                    ));
+                }
+                ouvinte_api_pronto = Some((ouvinte_api, end_api, esquema));
+                resultado
+            }
+        };
+        fases = fases_apos;
+        res_srv?
+    } else {
+        Srv::novo_medindo(cfg, &mut fases)?
+    };
+
     for aviso in std::mem::take(&mut herdados.avisos) {
         util::registrar(&format!("aviso: {aviso}"));
     }
     let ouvinte_nos =
         soquete_herdado::abrir(&mut herdados, srv.cfg.endereco_nos, "canal dos nós").await?;
-    let ouvinte_api =
-        soquete_herdado::abrir(&mut herdados, srv.cfg.endereco_api, "interface de consumo").await?;
-    let (end_nos, end_api) = (
-        ouvinte_nos.local_addr().map_err(|e| e.to_string())?,
-        ouvinte_api.local_addr().map_err(|e| e.to_string())?,
-    );
+    let end_nos = ouvinte_nos.local_addr().map_err(|e| e.to_string())?;
+    let (ouvinte_api, end_api, esquema) = match ouvinte_api_pronto {
+        Some(pronto) => pronto,
+        None => {
+            let avisos_ip = srv.cfg.cadernos.ip_cliente.avisos();
+            abrir_ouvinte_api(
+                &mut herdados,
+                srv.cfg.endereco_api,
+                srv.cfg.tls_consumo.as_ref(),
+                srv.cfg.cadernos.ip_cliente.soquete_proxy.as_deref(),
+                &srv.cfg.cadernos.ip_cliente.uids_proxy,
+                &avisos_ip,
+            )
+            .await?
+        }
+    };
     *travar(&srv.endereco_nos) = Some(end_nos);
     let tls = ouvinte::acceptor(&srv.cfg.certificado, &srv.cfg.chave_tls)?;
-    let (ouvinte_api, esquema) = match &srv.cfg.tls_consumo {
-        Some(t) => (
-            ouvinte::Ouvinte::tls(ouvinte_api, ouvinte::acceptor(&t.certificado, &t.chave)?)?,
-            "https",
-        ),
-        None => (ouvinte::Ouvinte::claro(ouvinte_api)?, "http"),
-    };
-    // O proxy da borda na mesma máquina entra pelo soquete Unix (UID por `SO_PEERCRED`),
-    // nunca pelo laço.
-    for aviso in srv.cfg.cadernos.ip_cliente.avisos() {
-        util::registrar(&format!("aviso: {aviso}"));
-    }
-    let ouvinte_api = match &srv.cfg.cadernos.ip_cliente.soquete_proxy {
-        Some(caminho) => {
-            let uds = soquete_herdado::abrir_proxy(&mut herdados, caminho)?;
-            util::registrar(&format!("proxy da borda: soquete em {}", caminho.display()));
-            ouvinte_api.com_proxy_uds(uds, srv.cfg.cadernos.ip_cliente.uids_proxy.clone())
-        }
-        None => ouvinte_api,
-    };
     for sobra in herdados.descartar_sobras() {
         util::registrar(&format!(
             "aviso: soquete herdado do systemd em {sobra} não é endereco_nos, endereco_api nem \
@@ -1426,6 +1603,18 @@ pub mod soquete_herdado {
             }
         }
 
+        /// Indica se existe um soquete Unix herdado neste caminho (sem removê-lo).
+        pub fn tem_unix(&self, caminho: &Path) -> bool {
+            let real = |p: &Path| {
+                let pasta = p.parent().and_then(|d| std::fs::canonicalize(d).ok());
+                pasta.zip(p.file_name()).map(|(d, n)| d.join(n))
+            };
+            let alvo = real(caminho);
+            self.livres_unix
+                .iter()
+                .any(|(p, _)| p == caminho || (alvo.is_some() && real(p) == alvo))
+        }
+
         /// O soquete Unix herdado neste caminho (comparado como escrito e, se der, resolvido).
         pub fn tomar_unix(&mut self, caminho: &Path) -> Option<UnixListener> {
             let real = |p: &Path| {
@@ -1438,6 +1627,11 @@ pub mod soquete_herdado {
                 .iter()
                 .position(|(p, _)| p == caminho || (alvo.is_some() && real(p) == alvo))?;
             Some(self.livres_unix.swap_remove(i).1)
+        }
+
+        /// Indica se existe um soquete TCP herdado neste endereço (sem removê-lo).
+        pub fn tem(&self, endereco: SocketAddr) -> bool {
+            self.livres.iter().any(|(a, _)| *a == endereco)
         }
 
         /// O soquete herdado com exatamente este endereço, se houver.

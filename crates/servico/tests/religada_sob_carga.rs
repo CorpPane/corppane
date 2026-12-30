@@ -43,18 +43,49 @@ async fn get_proxy(
     porta: u16,
     caminho: &str,
 ) -> std::io::Result<u16> {
+    let (status, _) = http_proxy_bruto(caminho_soquete, porta, "GET", caminho).await?;
+    Ok(status)
+}
+
+/// Requisição HTTP/1.1 pelo soquete Unix do proxy devolvendo `(status, resposta_bruta)`.
+async fn http_proxy_bruto(
+    caminho_soquete: &std::path::Path,
+    porta: u16,
+    metodo: &str,
+    caminho: &str,
+) -> std::io::Result<(u16, String)> {
     let mut s = tokio::net::UnixStream::connect(caminho_soquete).await?;
     let req = format!(
-        "GET {caminho} HTTP/1.1\r\nHost: 127.0.0.1:{porta}\r\nX-Real-IP: 203.0.113.7\r\nConnection: close\r\n\r\n"
+        "{metodo} {caminho} HTTP/1.1\r\nHost: 127.0.0.1:{porta}\r\nX-Real-IP: 203.0.113.7\r\nConnection: close\r\n\r\n"
     );
     s.write_all(req.as_bytes()).await?;
     let mut buf = Vec::new();
     s.read_to_end(&mut buf).await?;
-    let t = String::from_utf8_lossy(&buf);
-    Ok(t.split(' ')
+    let t = String::from_utf8_lossy(&buf).into_owned();
+    let status = t
+        .split(' ')
         .nth(1)
         .and_then(|x| x.parse().ok())
-        .unwrap_or(0))
+        .unwrap_or(0);
+    Ok((status, t))
+}
+
+/// Requisição HTTP/1.1 crua em TCP devolvendo `(status, resposta_bruta)`.
+async fn http_tcp_bruto(porta: u16, metodo: &str, caminho: &str) -> std::io::Result<(u16, String)> {
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", porta)).await?;
+    let req = format!(
+        "{metodo} {caminho} HTTP/1.1\r\nHost: 127.0.0.1:{porta}\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).await?;
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).await?;
+    let t = String::from_utf8_lossy(&buf).into_owned();
+    let status = t
+        .split(' ')
+        .nth(1)
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(0);
+    Ok((status, t))
 }
 
 /// 20 requisições por segundo, alternando `/` e `/saude`.
@@ -81,6 +112,16 @@ fn subir_herdando(
     proxy: &std::os::unix::net::UnixListener,
     log: &str,
 ) -> tokio::process::Child {
+    subir_herdando_env(m, ouvinte, proxy, log, &[])
+}
+
+fn subir_herdando_env(
+    m: &Mesa,
+    ouvinte: &std::net::TcpListener,
+    proxy: &std::os::unix::net::UnixListener,
+    log: &str,
+    envs: &[(&str, &str)],
+) -> tokio::process::Child {
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -100,6 +141,9 @@ fn subir_herdando(
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .stdin(std::process::Stdio::null());
+    for (k, v) in envs {
+        c.env(k, v);
+    }
     // SAFETY: entre o fork e o exec só chamadas async-signal-safe (dup2/fcntl), sobre um fd que
     // este processo mantém aberto até depois do spawn.
     unsafe {
@@ -370,4 +414,120 @@ async fn sem_soquete_herdado_a_religada_recusa_conexao() {
         "a contraprova não viu a porta fechada: o teste não mede a religada"
     );
     parar(novo).await;
+}
+
+/// Regressão HTTP 524 em `GET /api/v1/nos/pareamentos` (#106439): quando uma subida com soquetes
+/// herdados do systemd demora além da graça (ex.: migração de banco com `VACUUM INTO`), o
+/// servidor responde rapidamente `503 servico.iniciando` + `Retry-After: 2` tanto pelo soquete
+/// Unix do proxy quanto pela porta TCP (evitando o timeout de 100 s da borda / HTTP 524 e
+/// permitindo retry transparente no portal) e, ao concluir, reassume os mesmos soquetes em `200 OK`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn subida_lenta_com_soquete_herdado_responde_503_servico_iniciando_sem_timeout() {
+    const NOME: &str = "religada-subida-lenta";
+    let sock = soquete_proxy_de(NOME);
+    let mut m = Mesa::nova(NOME, &ip_cliente_por_soquete(NOME)).await;
+    assert!(m.srv.sigterm().await.success());
+    let porta = m.srv.porta_api;
+    let _ = std::fs::remove_file(&sock);
+
+    let mut reserva = Vec::new();
+    while reserva.len() < 4 {
+        reserva.push(std::fs::File::open("/dev/null").unwrap());
+    }
+    let systemd = std::net::TcpListener::bind(("127.0.0.1", porta)).unwrap();
+    let systemd_proxy = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let ino = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&sock).unwrap());
+
+    // Simula boot lento (2,5 s) com graça curta (150 ms) para a guarda entrar em ação.
+    let mut atual = subir_herdando_env(
+        &m,
+        &systemd,
+        &systemd_proxy,
+        "servico-lento.log",
+        &[
+            ("ORQ_INICIANDO_GRACA_MS", "150"),
+            ("ORQ_TESTE_ATRASO_BOOT_MS", "2500"),
+        ],
+    );
+
+    // 1. Pelo soquete Unix do proxy (caminho real do portal / Cloudflare): responde rápido 503
+    //    `servico.iniciando` sem ficar pendurado esperando os 2,5 s do boot.
+    let t_proxy = Instant::now();
+    let (st_proxy, resp_proxy) = tokio::time::timeout(
+        Duration::from_millis(1800),
+        http_proxy_bruto(&sock, porta, "GET", "/api/v1/nos/pareamentos"),
+    )
+    .await
+    .expect("GET /api/v1/nos/pareamentos pelo proxy pendurou durante subida lenta")
+    .unwrap();
+    assert_eq!(st_proxy, 503, "resposta pelo proxy:\n{resp_proxy}");
+    assert!(
+        t_proxy.elapsed() < Duration::from_millis(1800),
+        "resposta 503 demorou demais: {:?}",
+        t_proxy.elapsed()
+    );
+    assert!(
+        resp_proxy.contains("Retry-After: 2")
+            && resp_proxy.contains("Cache-Control: no-store")
+            && resp_proxy.contains(r#""codigo":"servico.iniciando""#)
+            && resp_proxy.contains(r#""pode_repetir":true"#),
+        "cabeçalhos ou JSON inesperados pelo proxy:\n{resp_proxy}"
+    );
+
+    // 2. Pela porta TCP local: mesma resposta 503 `servico.iniciando`.
+    let (st_tcp, resp_tcp) = tokio::time::timeout(
+        Duration::from_millis(1500),
+        http_tcp_bruto(porta, "GET", "/api/v1/nos/pareamentos"),
+    )
+    .await
+    .expect("GET /api/v1/nos/pareamentos por TCP pendurou durante subida lenta")
+    .unwrap();
+    assert_eq!(st_tcp, 503, "resposta TCP:\n{resp_tcp}");
+    assert!(
+        resp_tcp.contains(r#""codigo":"servico.iniciando""#),
+        "JSON inesperado por TCP:\n{resp_tcp}"
+    );
+
+    // 3. HEAD recebe 503 sem corpo (RFC 9110).
+    let (st_head, resp_head) = tokio::time::timeout(
+        Duration::from_millis(1500),
+        http_tcp_bruto(porta, "HEAD", "/saude"),
+    )
+    .await
+    .expect("HEAD /saude pendurou durante subida lenta")
+    .unwrap();
+    assert_eq!(st_head, 503, "resposta HEAD:\n{resp_head}");
+    let corpo_head = resp_head.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    assert!(
+        corpo_head.is_empty(),
+        "HEAD não deve enviar corpo: {corpo_head:?}"
+    );
+
+    // 4. Quando o boot conclui, os mesmos soquetes passam a atender o servidor real (200 OK).
+    esperar_saude(porta, &mut atual).await;
+    let st_pos_proxy = get_proxy(&sock, porta, "/saude").await.unwrap();
+    assert_eq!(st_pos_proxy, 200, "proxy deve voltar a 200 após o boot");
+    let (st_pareamentos_pos, _) = http_proxy_bruto(&sock, porta, "GET", "/api/v1/nos/pareamentos")
+        .await
+        .unwrap();
+    assert_eq!(
+        st_pareamentos_pos, 401,
+        "rota autenticada deve voltar a ser servida pelo axum real (401 sem credencial), não 503"
+    );
+    assert_eq!(
+        ino,
+        std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&sock).unwrap()),
+        "o soquete Unix herdado não pode ser recriado"
+    );
+
+    parar(atual).await;
+    let log = std::fs::read_to_string(m.dir.join("servico-lento.log")).unwrap_or_default();
+    assert!(
+        log.contains("respondendo 503 servico.iniciando nos soquetes herdados")
+            && log.contains("guarda de inicialização encerrada após"),
+        "log de guarda ausente:\n{log}"
+    );
+
+    drop((systemd, systemd_proxy, reserva));
+    let _ = std::fs::remove_file(&sock);
 }

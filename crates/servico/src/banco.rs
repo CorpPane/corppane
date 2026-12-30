@@ -1415,6 +1415,13 @@ impl Banco {
         let pasta_abrir = pasta_buf.clone();
         let raiz_buf = raiz_areas.map(Path::to_path_buf);
         let conferir_no_boot = std::env::var_os("ORQ_QUICK_CHECK_BOOT").is_some_and(|v| v == "1");
+        let existia_nao_vazio = |nome: &str| {
+            std::fs::symlink_metadata(pasta_abrir.join(nome))
+                .is_ok_and(|m| m.file_type().is_file() && m.len() > 0)
+        };
+        let existia_nucleo = existia_nao_vazio("nucleo.db");
+        let existia_eventos = existia_nao_vazio("eventos.db");
+        let existia_busca = existia_nao_vazio("busca.db");
         let conjunto = ponte.executar(move |rt| {
             rt.block_on(async move {
                 let c = abrir_conjunto_bancos_com_raiz_e_integridade(
@@ -1424,16 +1431,39 @@ impl Banco {
                 )
                 .await
                 .map_err(|e| format!("banco: {}", e.mensagem))?;
-                if !conferir_no_boot {
-                    let pn = c.nucleo.pool.clone();
-                    let pe = c.eventos.pool.clone();
-                    let pb = c.busca.pool.clone();
+                let conferido_nucleo =
+                    conferir_no_boot || !existia_nucleo || !c.nucleo.snapshots.is_empty();
+                let conferido_eventos =
+                    conferir_no_boot || !existia_eventos || !c.eventos.snapshots.is_empty();
+                let conferido_busca =
+                    conferir_no_boot || !existia_busca || !c.busca.snapshots.is_empty();
+                let migraram: Vec<&str> = [
+                    (!c.nucleo.snapshots.is_empty()).then_some("nucleo.db"),
+                    (!c.eventos.snapshots.is_empty()).then_some("eventos.db"),
+                    (!c.busca.snapshots.is_empty()).then_some("busca.db"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                if !migraram.is_empty() {
+                    crate::util::registrar(&format!(
+                        "bancos: migração aplicada em {} (integridade conferida no boot; demais bancos conferidos pós-subida)",
+                        migraram.join(", ")
+                    ));
+                }
+                let mut adiar: Vec<(&'static str, SqlitePool)> = Vec::new();
+                if !conferido_nucleo {
+                    adiar.push(("nucleo.db", c.nucleo.pool.clone()));
+                }
+                if !conferido_eventos {
+                    adiar.push(("eventos.db", c.eventos.pool.clone()));
+                }
+                if !conferido_busca {
+                    adiar.push(("busca.db", c.busca.pool.clone()));
+                }
+                if !adiar.is_empty() {
                     rt.spawn(async move {
-                        for (nome, pool) in [
-                            ("nucleo.db", pn),
-                            ("eventos.db", pe),
-                            ("busca.db", pb),
-                        ] {
+                        for (nome, pool) in adiar {
                             if let Err(e) = conferir_integridade(&pool).await {
                                 crate::util::registrar(&format!(
                                     "integridade pós-subida ({nome}): {}",
