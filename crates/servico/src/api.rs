@@ -3166,6 +3166,17 @@ async fn enviar_na_sessao_com(
             dados[k] = v.clone();
         }
     }
+    if let Some(v) = d.get("prioridade").filter(|v| !v.is_null()) {
+        let Some(p) = v
+            .as_str()
+            .filter(|p| matches!(*p, "normal" | "furar_fila" | "entrar_ja"))
+        else {
+            return Err(caixa(ErroApi::invalido(
+                "Campo /prioridade deve ser normal, furar_fila ou entrar_ja.",
+            )));
+        };
+        dados["prioridade"] = json!(p);
+    }
     origem(a, &mut dados).map_err(caixa)?;
     texto_no_limite(srv, &dados).map_err(caixa)?;
     let mudou_modo = dados.get("modo").is_some_and(|v| !v.is_null());

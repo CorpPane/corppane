@@ -1959,6 +1959,53 @@ describe('Rodada 003 · regressões do Chrome real (TW-1, TW-4, TW-6, TW-8, TW-1
     }
   });
 
+  test('Conversa: sessao.info entrar_ja com texto exibe balão no turno e ignora formato legado sem texto', () => {
+    const des = instalarDomFalso();
+    const rel = relogioFalso();
+    try {
+      const raiz = document.createElement('section');
+      document.body.append(raiz);
+      const c = new Conversa('s-entrar-ja', raiz, {});
+      let id = 0;
+      const env = (nome, dados, extra = {}) => ({
+        evento_id: ++id,
+        sessao: 's-entrar-ja',
+        nome,
+        hora: '2026-12-30T14:00:00Z',
+        dados,
+        ...extra,
+      });
+      // Formato legado sem texto: não cria balão vazio.
+      c.aplicar(env('sessao.info', { entrar_ja: { item: 'i-legado', turno: 't1', origem: 'colega' } }), true);
+      c.descarregar();
+      assert.equal(c.lt.querySelectorAll('.balao').length, 0, 'sem texto não cria balão');
+
+      // Com texto (retorno injetado no turno): cria balão com selo de origem e selo "entrou no turno", sem duplicar pelo item.
+      const ev = {
+        entrar_ja: {
+          item: 'i-ret-1',
+          turno: 't1',
+          origem: 'colega',
+          texto: '[RETORNO de filha] ok',
+        },
+      };
+      c.aplicar(env('sessao.info', ev), true);
+      c.aplicar(env('sessao.info', ev), true);
+      c.descarregar();
+      const baloes = c.lt.querySelectorAll('.balao');
+      assert.equal(baloes.length, 1, 'exibe 1 balão deduplicado por item');
+      assert.ok(baloes[0].textContent.includes('[RETORNO de filha] ok'), baloes[0].textContent);
+      assert.ok(baloes[0].textContent.includes('origem: colega'), baloes[0].textContent);
+      assert.ok(baloes[0].textContent.includes('entrou no turno'), baloes[0].textContent);
+      c.fechar();
+      raiz.remove();
+      rel.rodar(2);
+    } finally {
+      rel.restaurar();
+      des();
+    }
+  });
+
   test('TW-14 / W-5: Escape no <dialog> fecha já (input search preenchido) e devolve o foco', () => {
     const des = instalarDomFalso();
     try {

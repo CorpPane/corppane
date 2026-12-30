@@ -297,6 +297,23 @@ pub fn anotar_evento(srv: &Srv, ev: &mut Value) {
             }
         }
         Some("fila.mudou") => anotar_fila(srv, &sessao, &mut ev["dados"]),
+        Some("sessao.info") => {
+            let ej = &ev["dados"]["entrar_ja"];
+            if ej["origem"] != "colega" {
+                return;
+            }
+            let Some(texto) = ej["texto"].as_str().map(str::to_owned) else {
+                return;
+            };
+            let Some(dono) = dono_da_sessao(srv, &sessao) else {
+                return;
+            };
+            if let Some(de) = achar(srv, &dono, &sessao, &texto, Visto::Fila)
+                && let Some(obj) = ev["dados"]["entrar_ja"].as_object_mut()
+            {
+                obj.insert("de_conversa".to_owned(), de);
+            }
+        }
         _ => {}
     }
 }

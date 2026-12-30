@@ -1237,8 +1237,10 @@ async fn cobrancas_da_principal_travam_na_quarta_e_so_plano_pessoa_e_retorno_zer
     let envios = envios_para(&log, "s-filha-trav");
     assert_eq!(envios.len(), 10);
     assert!(envios.iter().all(|v| v["dados"]["origem"] == "colega"));
+    assert!(envios.iter().all(|v| v["dados"].get("prioridade").is_none()));
     let voltas = envios_para(&log, "s-mae-trav");
     assert_eq!(voltas.len(), 1);
+    assert_eq!(voltas[0]["dados"]["prioridade"], "entrar_ja");
     let cabecalho_trav = format!(
         "[RETORNO de Filha que não anda · conversa #{filha_id} · repasse #{troca_id} (Auditoria)]"
     );
@@ -1302,6 +1304,7 @@ async fn filha_ja_concluida_no_fim_do_turno_ainda_devolve_a_principal() {
     let voltas = envios_para(&log, "s-mae-ja");
     assert_eq!(voltas.len(), 1);
     assert_eq!(voltas[0]["dados"]["origem"], "colega");
+    assert_eq!(voltas[0]["dados"]["prioridade"], "entrar_ja");
     let cabecalho_ja = format!(
         "[RETORNO de Filha já concluída · conversa #{ja_id} · repasse #{troca_ja} (Fechamento)]"
     );

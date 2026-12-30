@@ -3223,7 +3223,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/conversa.js",
-        "cc471f79eea06bd3c57ff882f5a8488d89a235d704e59c5034aef353f2be90e8",
+        "751efbfddda8b59098c95981e9b2c8f4b13d32e7771343ceff84883198f49c52",
     ),
     (
         "ativos/js/dialogos.js",
