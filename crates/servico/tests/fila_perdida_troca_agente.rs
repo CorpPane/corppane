@@ -1150,3 +1150,292 @@ async fn comando_fila_soltar_em_troca_mesmo_agente_devolve_erro_real_do_no() {
     assert_eq!(r.json()["ok"], false, "{}", r.texto());
     assert_eq!(r.json()["erro"]["codigo"], "agente.morreu", "{}", r.texto());
 }
+
+/// 5. Chat interrompido por reinício do motor (`sessao.interrompida_por_reinicio`) continua sozinho:
+///    - com fila vazia (inclusive sessão avulsa sem `agentes_contas` nem `conversas`), solta a fila
+///      com `automatico: true` e manda `sessao.enviar` (`origem: "aplicativo"`, chave determinística)
+///      pedindo para continuar de onde parou;
+///    - com item já na fila (`itens: 1`), só solta a fila e não manda `sessao.enviar` duplicado;
+///    - o evento `erro` com `sessao.interrompida_por_reinicio` acorda imediatamente `acordar_esperas`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retomada_automatica_apos_reinicio_do_motor_solta_fila_ou_continua_chat_sozinho() {
+    let amb = Amb::novo(200_000).await;
+    let cmds = amb
+        .ligar_no(move |nome, dados| match nome {
+            "fila.soltar" => {
+                let sid = dados["sessao"].as_str().unwrap_or("");
+                let itens = if sid == "s-reinicio-fila" { 1 } else { 0 };
+                json!({ "ok": true, "resultado": { "situacao": "andando", "itens": itens } })
+            }
+            "sessao.enviar" => {
+                json!({ "ok": true, "resultado": { "situacao": "iniciado", "turno": "t-ret-1" } })
+            }
+            _ => json!({ "ok": true, "resultado": { "ok": true } }),
+        })
+        .await;
+
+    // 1) Evento `erro` (`sessao.interrompida_por_reinicio`) acorda o agendador na hora.
+    let acordou = amb.srv.agentes.acordar_esperas.notified();
+    tokio::pin!(acordou);
+    acordou.as_mut().enable();
+    servico::agentes_limites::ao_evento_erro(
+        &amb.srv,
+        NO_ANA,
+        &json!({
+            "nome": "erro",
+            "sessao": "s-reinicio-vazia",
+            "dados": {
+                "codigo": "sessao.interrompida_por_reinicio",
+                "mensagem": "O motor reiniciou com um turno aberto. Retome com fila.soltar ou sessao.enviar.",
+                "pode_repetir": true
+            }
+        }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_millis(200), acordou)
+        .await
+        .expect("ao_evento_erro deve acordar acordar_esperas");
+
+    // 2) Sessão avulsa (sem `conversas` e sem `agentes_contas`) com fila vazia.
+    let s_vazia = json!({
+        "sessao": "s-reinicio-vazia",
+        "no": NO_ANA,
+        "dono_sessao": ANA,
+        "pasta": amb.pasta_trabalho,
+        "area": "trabalho",
+        "estado": "erro",
+        "interrompida": true,
+        "agente": "claude",
+        "perfil": "perfil-local",
+        "ultimo_evento_id": 42,
+        "fila": { "parada": true, "parada_por": "queda", "itens": [] },
+        "ultimo_erro": {
+            "codigo": "sessao.interrompida_por_reinicio",
+            "mensagem": "O motor reiniciou com um turno aberto. Retome com fila.soltar ou sessao.enviar.",
+            "pode_repetir": true
+        }
+    });
+    amb.srv
+        .banco
+        .gravar(SESSOES, "s-reinicio-vazia", &s_vazia)
+        .unwrap();
+
+    // 3) Sessão com 1 item já esperando na fila.
+    let s_fila = json!({
+        "sessao": "s-reinicio-fila",
+        "no": NO_ANA,
+        "dono_sessao": ANA,
+        "pasta": amb.pasta_trabalho,
+        "area": "trabalho",
+        "estado": "erro",
+        "interrompida": true,
+        "agente": "claude",
+        "perfil": "perfil-local",
+        "ultimo_evento_id": 43,
+        "fila": {
+            "parada": true,
+            "parada_por": "queda",
+            "itens": [{ "item": "i-1", "posicao": 1, "origem": "pessoa", "texto": "Passo 2" }]
+        },
+        "ultimo_erro": {
+            "codigo": "sessao.interrompida_por_reinicio",
+            "mensagem": "O motor reiniciou com um turno aberto. Retome com fila.soltar ou sessao.enviar.",
+            "pode_repetir": true
+        }
+    });
+    amb.srv
+        .banco
+        .gravar(SESSOES, "s-reinicio-fila", &s_fila)
+        .unwrap();
+
+    let (recuperadas, _, _) =
+        servico::agentes_limites::recuperar_sessoes_paradas_no_limite(&amb.srv).await;
+    assert_eq!(recuperadas, 2);
+
+    let lista = cmds.lock().unwrap().clone();
+    let soltar_vazia = lista
+        .iter()
+        .find(|c| c["nome"] == "fila.soltar" && c["dados"]["sessao"] == "s-reinicio-vazia")
+        .expect("fila.soltar para s-reinicio-vazia");
+    assert_eq!(soltar_vazia["dados"]["automatico"], true);
+
+    let enviar_vazia = lista
+        .iter()
+        .find(|c| c["nome"] == "sessao.enviar" && c["dados"]["sessao"] == "s-reinicio-vazia")
+        .expect("sessao.enviar de continuação para s-reinicio-vazia");
+    assert_eq!(enviar_vazia["dados"]["origem"], "aplicativo");
+    assert!(
+        enviar_vazia["dados"]["texto"]
+            .as_str()
+            .unwrap_or("")
+            .contains("O motor reiniciou"),
+        "{enviar_vazia}"
+    );
+    assert!(
+        enviar_vazia["chave"]
+            .as_str()
+            .is_some_and(|k| k.starts_with("reinicio-")),
+        "chave determinística ausente: {enviar_vazia}"
+    );
+
+    assert!(
+        lista
+            .iter()
+            .any(|c| c["nome"] == "fila.soltar" && c["dados"]["sessao"] == "s-reinicio-fila")
+    );
+    assert!(
+        !lista
+            .iter()
+            .any(|c| c["nome"] == "sessao.enviar" && c["dados"]["sessao"] == "s-reinicio-fila"),
+        "com item já na fila, não deve mandar sessao.enviar extra: {lista:?}"
+    );
+}
+
+/// 6. Guardas de segurança da retomada após reinício do motor:
+///    - nunca solta parada de propósito (`parada_por = "pessoa"`);
+///    - ignora sessão antiga (> 30 min);
+///    - respeita conversa parada manualmente (`situacao = 'parou'`) ou com dúvida aberta;
+///    - aplica janela anti-laço de 3 tentativas em 30 min (não zera na reconexão do nó, só em
+///      `limpar_tentadas_parada` após turno concluído).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retomada_automatica_apos_reinicio_respeita_guardas_e_anti_laco() {
+    let amb = Amb::novo(200_000).await;
+    let cmds = amb
+        .ligar_no(move |nome, _dados| match nome {
+            "fila.soltar" => {
+                json!({ "ok": true, "resultado": { "situacao": "andando", "itens": 0 } })
+            }
+            "sessao.enviar" => {
+                json!({ "ok": true, "resultado": { "situacao": "iniciado", "turno": "t-ok" } })
+            }
+            _ => json!({ "ok": true, "resultado": { "ok": true } }),
+        })
+        .await;
+
+    let pool = amb.nucleo.pool_nucleo();
+    let agora_s = util::agora_unix();
+    let agora_ms = servico::nucleo::agora_ms();
+
+    let montar = |sid: &str, parada_por: &str| {
+        json!({
+            "sessao": sid,
+            "no": NO_ANA,
+            "dono_sessao": ANA,
+            "pasta": amb.pasta_trabalho,
+            "area": "trabalho",
+            "estado": "erro",
+            "interrompida": true,
+            "agente": "claude",
+            "perfil": "perfil-local",
+            "ultimo_evento_id": 99,
+            "fila": { "parada": true, "parada_por": parada_por, "itens": [] },
+            "ultimo_erro": {
+                "codigo": "sessao.interrompida_por_reinicio",
+                "mensagem": "O motor reiniciou com um turno aberto.",
+                "pode_repetir": true
+            }
+        })
+    };
+
+    // a) Parada de propósito pela pessoa -> não retoma.
+    amb.srv
+        .banco
+        .gravar(SESSOES, "s-rein-pessoa", &montar("s-rein-pessoa", "pessoa"))
+        .unwrap();
+
+    // b) Sessão histórica antiga (2 h atrás) -> não retoma.
+    amb.srv
+        .banco
+        .gravar(SESSOES, "s-rein-antiga", &montar("s-rein-antiga", "queda"))
+        .unwrap();
+    sqlx::query("UPDATE servico_sessoes SET atualizado_em = ?1 WHERE sessao_id = 's-rein-antiga'")
+        .bind(agora_s - 7_200)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    // c) Conversa parada manualmente (`situacao = 'parou'`) -> não retoma.
+    amb.srv
+        .banco
+        .gravar(SESSOES, "s-rein-parou", &montar("s-rein-parou", "queda"))
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, situacao, estado, criado_em, atualizado_em, cwd) \
+         VALUES (?1, 'claude', 's-rein-parou', 'Parada', 'trabalho', 'parou', 'ativa', ?2, ?2, ?3)",
+    )
+    .bind(ANA)
+    .bind(agora_ms)
+    .bind(&amb.pasta_trabalho)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // d) Conversa com dúvida aberta esperando resposta humana -> não retoma.
+    amb.srv
+        .banco
+        .gravar(SESSOES, "s-rein-duv", &montar("s-rein-duv", "queda"))
+        .unwrap();
+    let conv_duv: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, situacao, estado, criado_em, atualizado_em, cwd) \
+         VALUES (?1, 'claude', 's-rein-duv', 'Dúvida', 'trabalho', 'esperando', 'ativa', ?2, ?2, ?3) RETURNING id",
+    )
+    .bind(ANA)
+    .bind(agora_ms)
+    .bind(&amb.pasta_trabalho)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, estado, criado_em) \
+         VALUES (?1, ?2, 'Confirma?', 'aberta', ?3)",
+    )
+    .bind(ANA)
+    .bind(conv_duv)
+    .bind(agora_ms)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let (rec_bloqueadas, _, _) =
+        servico::agentes_limites::recuperar_sessoes_paradas_no_limite(&amb.srv).await;
+    assert_eq!(rec_bloqueadas, 0);
+    assert!(
+        cmds.lock().unwrap().is_empty(),
+        "{:?}",
+        cmds.lock().unwrap()
+    );
+
+    // e) Anti-laço: 3 tentativas registradas sobrevivem a `limpar_recuperacao_paradas()` (reconexão),
+    // bloqueando a 4ª; `limpar_tentadas_parada` (turno.fim) zera e libera de novo.
+    amb.srv
+        .banco
+        .gravar(SESSOES, "s-rein-laco", &montar("s-rein-laco", "queda"))
+        .unwrap();
+    for _ in 0..3 {
+        let _ = amb.srv.agentes.registrar_retomada_reinicio("s-rein-laco");
+    }
+    amb.srv.agentes.limpar_recuperacao_paradas();
+    assert_eq!(
+        amb.srv.agentes.estado_retomada_reinicio("s-rein-laco"),
+        servico::agentes_contas::EstadoRetomadaReinicio::Esgotada
+    );
+    let (rec_esg, _, _) =
+        servico::agentes_limites::recuperar_sessoes_paradas_no_limite(&amb.srv).await;
+    assert_eq!(rec_esg, 0);
+    assert!(cmds.lock().unwrap().is_empty());
+
+    amb.srv.agentes.limpar_tentadas_parada("s-rein-laco");
+    assert_eq!(
+        amb.srv.agentes.estado_retomada_reinicio("s-rein-laco"),
+        servico::agentes_contas::EstadoRetomadaReinicio::Pronta
+    );
+    let (rec_pos_limpar, _, _) =
+        servico::agentes_limites::recuperar_sessoes_paradas_no_limite(&amb.srv).await;
+    assert_eq!(rec_pos_limpar, 1);
+    assert!(
+        cmds.lock()
+            .unwrap()
+            .iter()
+            .any(|c| c["nome"] == "sessao.enviar" && c["dados"]["sessao"] == "s-rein-laco")
+    );
+}

@@ -103,6 +103,18 @@ pub type MapaChavesCandidatas = HashMap<(String, String), (u64, SegredoVolatil, 
 pub type MapaTravasPerfil = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
 
 /// Estado volátil em memória do módulo de contas de agentes (`C10-05`, `C10-13`, `C10-28`).
+/// Estado da janela anti-laço para retomada automática após `sessao.interrompida_por_reinicio`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EstadoRetomadaReinicio {
+    Pronta,
+    EmEspera,
+    Esgotada,
+}
+
+const MAX_RETOMADAS_REINICIO_JANELA: usize = 3;
+const JANELA_RETOMADA_REINICIO_S: u64 = 1_800;
+const ESPERA_ENTRE_RETOMADAS_REINICIO_S: u64 = 30;
+
 pub struct EstadoAgentes {
     pub codigos_login: Mutex<HashMap<String, CodigoEmVoo>>,
     pub conferencias_em_voo: Mutex<HashMap<(String, String), usize>>,
@@ -122,6 +134,9 @@ pub struct EstadoAgentes {
     pub tentativas_failover_parada: Mutex<HashMap<String, (Instant, HashSet<String>)>>,
     /// Backoff em memória da varredura de recuperação de sessões em `parada_no_limite`.
     pub recuperacao_parada_tentativas: Mutex<HashMap<String, (Instant, u32)>>,
+    /// Janela anti-laço para retomada automática após `sessao.interrompida_por_reinicio`
+    /// (não limpa na reconexão do nó; só em `limpar_tentadas_parada` após turno concluído).
+    pub retomada_reinicio_tentativas: Mutex<HashMap<String, VecDeque<Instant>>>,
     /// C6-21 / C6-31: acorda o agendador de esperas por limite sem polling de 1 s.
     pub acordar_esperas: Arc<tokio::sync::Notify>,
     filas_eventos_nos: Mutex<HashMap<String, Arc<Mutex<FilaEventosNoEstado>>>>,
@@ -330,6 +345,7 @@ impl EstadoAgentes {
             saude_perfil_recente: Mutex::new(HashMap::new()),
             tentativas_failover_parada: Mutex::new(HashMap::new()),
             recuperacao_parada_tentativas: Mutex::new(HashMap::new()),
+            retomada_reinicio_tentativas: Mutex::new(HashMap::new()),
             acordar_esperas: Arc::new(tokio::sync::Notify::new()),
             filas_eventos_nos: Mutex::new(HashMap::new()),
             workers_eventos_ativos: Arc::new(AtomicUsize::new(0)),
@@ -680,6 +696,55 @@ impl EstadoAgentes {
     pub fn limpar_tentadas_parada(&self, sessao_id: &str) {
         travar(&self.tentativas_failover_parada).remove(sessao_id);
         travar(&self.recuperacao_parada_tentativas).remove(sessao_id);
+        travar(&self.retomada_reinicio_tentativas).remove(sessao_id);
+    }
+
+    pub fn estado_retomada_reinicio(&self, sessao_id: &str) -> EstadoRetomadaReinicio {
+        let agora = Instant::now();
+        let janela = Duration::from_secs(JANELA_RETOMADA_REINICIO_S);
+        let espera = Duration::from_secs(ESPERA_ENTRE_RETOMADAS_REINICIO_S);
+        let mut map = travar(&self.retomada_reinicio_tentativas);
+        let Some(fila) = map.get_mut(sessao_id) else {
+            return EstadoRetomadaReinicio::Pronta;
+        };
+        while fila
+            .front()
+            .is_some_and(|t| agora.duration_since(*t) >= janela)
+        {
+            fila.pop_front();
+        }
+        if fila.is_empty() {
+            map.remove(sessao_id);
+            return EstadoRetomadaReinicio::Pronta;
+        }
+        if fila.len() >= MAX_RETOMADAS_REINICIO_JANELA {
+            return EstadoRetomadaReinicio::Esgotada;
+        }
+        if fila
+            .back()
+            .is_some_and(|t| agora.duration_since(*t) < espera)
+        {
+            return EstadoRetomadaReinicio::EmEspera;
+        }
+        EstadoRetomadaReinicio::Pronta
+    }
+
+    pub fn registrar_retomada_reinicio(&self, sessao_id: &str) -> usize {
+        let agora = Instant::now();
+        let janela = Duration::from_secs(JANELA_RETOMADA_REINICIO_S);
+        let mut map = travar(&self.retomada_reinicio_tentativas);
+        map.retain(|_, f| {
+            while f
+                .front()
+                .is_some_and(|t| agora.duration_since(*t) >= janela)
+            {
+                f.pop_front();
+            }
+            !f.is_empty()
+        });
+        let fila = map.entry(sessao_id.to_owned()).or_default();
+        fila.push_back(agora);
+        fila.len()
     }
 
     pub fn limpar_recuperacao_paradas(&self) {
