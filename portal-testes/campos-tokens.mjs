@@ -26,7 +26,7 @@ const PASTA_WEB = WEB || fileURLToPath(new URL('../crates/servico/web/', import.
 const PALETAS = readdirSync(join(PASTA_WEB, 'ativos', 'css', 'lazy'))
   .map((f) => /^paleta-([a-z]+)\.css$/.exec(f)).filter(Boolean).map((m) => m[1]);
 
-const SECOES_CONFIG = ['conta', 'pessoas', 'avisos', 'agentes', 'trabalho', 'ditado', 'empresa', 'instalacao', 'rede', 'meu-uso-rede', 'atualizacoes', 'areas', 'aparencia', 'ajuda', 'sobre'];
+const SECOES_CONFIG = ['conta', 'pessoas', 'avisos', 'agentes', 'trabalho', 'filtros-revisao', 'ditado', 'empresa', 'instalacao', 'rede', 'meu-uso-rede', 'atualizacoes', 'areas', 'aparencia', 'ajuda', 'sobre'];
 const ROTAS = [
   '/caixa', '/por-ti', '/subir', '/equipe', '/agenda', '/agenda/gatilhos', '/conversas', '/conhecimento',
   '/arquivos', '/apps', '/conexoes/servidores', '/conexoes/maquinas', '/conexoes/navegadores', '/conexoes/conectores',

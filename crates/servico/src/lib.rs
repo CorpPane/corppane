@@ -114,6 +114,7 @@ pub mod distribuicao_rotas;
 pub mod equipe;
 pub mod equipe_v1;
 pub mod ferramentas;
+pub mod filtros_revisao_rotas;
 pub mod gasto;
 pub mod gasto_semanal;
 pub mod i2_comum;

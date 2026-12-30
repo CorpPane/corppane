@@ -243,7 +243,7 @@ export const FILTROS_AVISOS = Object.freeze([
 ]);
 const SUBS = ['duvidas', 'avisos', 'envios'];
 const SECOES_CONFIG_AVISO = new Set([
-  'conta', 'pessoas', 'avisos', 'agentes', 'trabalho', 'ditado', 'empresa', 'instalacao',
+  'conta', 'pessoas', 'avisos', 'agentes', 'trabalho', 'filtros-revisao', 'ditado', 'empresa', 'instalacao',
   'rede', 'meu-uso-rede', 'atualizacoes', 'areas', 'aparencia', 'ajuda', 'sobre',
 ]);
 const ESQUEMAS_PROIBIDOS_ROTA = ['javascript', 'data', 'vbscript', 'file'];
@@ -3381,6 +3381,26 @@ function cartaoEnvio(v, e) {
         () => decidir('confirmar'),
       )));
   const exigePasskeyDireto = ehServidorS24 && Number(e.nivel_acao) >= 3;
+  const podeCriarFiltro = Boolean(
+    estado.eu && estado.eu.tipo_ator === 'pessoa' && estado.eu.papel === 'administrador'
+    && (ehServidorS24 || e.canal === 'conector'),
+  );
+  const btSempreLiberar = podeCriarFiltro
+    ? botao('Sempre liberar…', {
+      classe: 'fantasma pequeno',
+      'data-acao': 'envio-sempre-liberar',
+      title: 'Criar regra em Filtros de revisão para não pedir revisão neste padrão',
+    }, () => {
+      import('./n4t-filtros-revisao.js')
+        .then((m) => m.abrirModalCriarFiltroDePedido(
+          ehServidorS24
+            ? { tipo: 'servidor_ssh', ...e }
+            : { tipo: 'conector', ...e },
+          { aoSalvarEAprovar: () => decidir('confirmar') },
+        ))
+        .catch((err) => mostrar(erro, mensagemAmigavel(err)));
+    })
+    : null;
   const passo1 = h('div.acoes',
     botao(
       ehServidorS24 ? 'Aprovar operação SSH' : ehAdmin ? 'Confirmar alteração' : 'Confirmar envio',
@@ -3394,6 +3414,7 @@ function cartaoEnvio(v, e) {
         passo2.hidden = false;
       },
     ),
+    btSempreLiberar,
     botao(ehServidorS24 ? 'Negar' : 'Cancelar', { classe: 'pequeno', 'data-acao': 'envio-cancelar' }, () => decidir('cancelar')));
   const previa = h('pre.n3a-envio-previa');
   revelarEm(previa, txt(e.previa || e.conteudo).slice(0, 20000));

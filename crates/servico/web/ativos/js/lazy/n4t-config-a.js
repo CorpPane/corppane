@@ -1133,8 +1133,9 @@ export function coletarModelosRoteador(r, orqEstado = estado.orqEstado, nos = es
 }
 
 export class PainelTrabalho {
-  constructor({ aoMudar }) {
+  constructor({ aoMudar, aoIrSecao }) {
     carregarCssN4();
+    this.aoIrSecao = aoIrSecao;
     this.rec = new Recurso((s) => ler(`${C}/roteador`, s).then((x) => x.dados), { aoMudar });
   }
 
@@ -1195,7 +1196,8 @@ export class PainelTrabalho {
         h('section.cartao.cfg-bloco', { 'aria-label': 'Permissão padrão' },
           h('h2', 'Permissão padrão de novas conversas'),
           grupoModo,
-          h('p.n4t-faixa-segura', { role: 'note' }, 'Em qualquer modo, subir para produção, gastar dinheiro, enviar para fora, apagar dados e mudar conta ou sistema sempre pedem a tua confirmação.')),
+          h('p.n4t-faixa-segura', { role: 'note' }, 'Em qualquer modo, subir para produção, gastar dinheiro, enviar para fora, apagar dados e mudar conta ou sistema sempre pedem a tua confirmação.'),
+          this.aoIrSecao ? h('div.acoes', botao('Gerenciar filtros de comandos SSH, conectores e sessões', { classe: 'pequeno fantasma', 'data-acao': 'ir-filtros-revisao' }, () => this.aoIrSecao('filtros-revisao'))) : null),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Recuperação automática' },
           h('h2', 'Recuperação automática'),
           h('label.rotulo', 'Retomar conversa parada depois de (min)', retomar),

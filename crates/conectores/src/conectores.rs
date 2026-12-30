@@ -3083,7 +3083,29 @@ impl ServicoConectores {
             ));
         }
 
-        if uso.nivel == NivelConector::Aprovar && !leitura {
+        let filtros_cfg =
+            nucleo_fundacao::filtros_revisao::carregar_config_filtros_pool(&self.pool_nucleo)
+                .await;
+        let regra_filtro_conector = if uso.nivel == NivelConector::Aprovar && !leitura {
+            let alvos = [uso.conector.slug.as_str()];
+            let res = nucleo_fundacao::filtros_revisao::avaliar_filtro(
+                &filtros_cfg.regras,
+                &nucleo_fundacao::filtros_revisao::EntradaAvaliacaoFiltro {
+                    fluxo: nucleo_fundacao::filtros_revisao::EscopoFluxoFiltro::Conector,
+                    operacao: "",
+                    alvos: &alvos,
+                    funcionario_id: (funcionario_id > 0).then_some(funcionario_id),
+                    texto: &uso.ferramenta.nome,
+                    privilegiado: false,
+                    fora_da_pasta: false,
+                },
+            );
+            res.regra.filter(|_| res.dispensado)
+        } else {
+            None
+        };
+
+        if uso.nivel == NivelConector::Aprovar && !leitura && regra_filtro_conector.is_none() {
             let pendentes_rows = sqlx::query(
                 "SELECT * FROM conector_chamadas WHERE email = ? AND estado = 'pendente' AND conversa_id = ? ORDER BY id ASC",
             )
@@ -3197,12 +3219,16 @@ impl ServicoConectores {
         .await
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
 
+        let detalhe_uso = match regra_filtro_conector.as_ref() {
+            Some(r) => format!("{}.{} · filtro:{}", uso.conector.slug, uso.ferramenta.nome, r.id),
+            None => format!("{}.{}", uso.conector.slug, uso.ferramenta.nome),
+        };
         self.anotar(
             &p.email,
             "chat",
             "conector-usar",
             &id.to_string(),
-            &format!("{}.{}", uso.conector.slug, uso.ferramenta.nome),
+            &detalhe_uso,
             agora_ms,
         )
         .await?;
@@ -4425,7 +4451,29 @@ impl ServicoConectores {
             ));
         }
 
-        if uso.nivel == NivelConector::Aprovar && !leitura {
+        let filtros_cfg =
+            nucleo_fundacao::filtros_revisao::carregar_config_filtros_pool(&self.pool_nucleo)
+                .await;
+        let regra_filtro_conector = if uso.nivel == NivelConector::Aprovar && !leitura {
+            let alvos = [uso.conector.slug.as_str()];
+            let res = nucleo_fundacao::filtros_revisao::avaliar_filtro(
+                &filtros_cfg.regras,
+                &nucleo_fundacao::filtros_revisao::EntradaAvaliacaoFiltro {
+                    fluxo: nucleo_fundacao::filtros_revisao::EscopoFluxoFiltro::Conector,
+                    operacao: "",
+                    alvos: &alvos,
+                    funcionario_id: (funcionario_id > 0).then_some(funcionario_id),
+                    texto: &uso.ferramenta.nome,
+                    privilegiado: false,
+                    fora_da_pasta: false,
+                },
+            );
+            res.regra.filter(|_| res.dispensado)
+        } else {
+            None
+        };
+
+        if uso.nivel == NivelConector::Aprovar && !leitura && regra_filtro_conector.is_none() {
             guarda_antes(&uso.conector.slug, false, false)?;
             let pendentes_rows = sqlx::query(
                 "SELECT * FROM conector_chamadas WHERE email = ? AND estado = 'pendente' AND conversa_id = ? ORDER BY id ASC",
@@ -4568,12 +4616,16 @@ impl ServicoConectores {
         .await
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
 
+        let detalhe_uso = match regra_filtro_conector.as_ref() {
+            Some(r) => format!("{}.{} · filtro:{}", uso.conector.slug, uso.ferramenta.nome, r.id),
+            None => format!("{}.{}", uso.conector.slug, uso.ferramenta.nome),
+        };
         self.anotar(
             &p.email,
             "chat",
             "conector-usar",
             &id.to_string(),
-            &format!("{}.{}", uso.conector.slug, uso.ferramenta.nome),
+            &detalhe_uso,
             agora_ms,
         )
         .await?;

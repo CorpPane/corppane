@@ -43,6 +43,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 use futures_util::{Stream, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
 use nucleo_fundacao::cofre::Cofre;
+use nucleo_fundacao::filtros_revisao::{
+    EntradaAvaliacaoFiltro, EscopoFluxoFiltro, avaliar_filtro, carregar_config_filtros_pool,
+};
 use nucleo_fundacao::recusa::Recusa;
 use nucleo_servidores::cripto;
 use nucleo_servidores::dominio::modelo::{
@@ -64,7 +67,7 @@ use nucleo_servidores::dominio::repositorio::{
     RepositorioServidoresSsh, ResumoTeardown,
 };
 use nucleo_servidores::dominio::sftp_e_tuneis::{
-    normalizar_caminho_posix, validar_caminho_leitura_comando,
+    eh_caminho_sensivel_remoto, normalizar_caminho_posix, validar_caminho_leitura_comando,
 };
 use nucleo_servidores::execucao::{self, OpcoesExec};
 use nucleo_servidores::pool::{EventoPool, LimitesPool, Pool};
@@ -5623,6 +5626,45 @@ fn conferir_cwd(comando: &str, cwd: Option<&str>, pastas: &[String]) -> Result<(
     Ok(())
 }
 
+/// Consulta as regras de filtro de revisão configuradas na empresa para operações SSH.
+/// Nunca eleva `SomenteLeitura` nem sobrepõe `comandos_negados_extra` (já validados antes).
+/// Comandos/caminhos do Portão 2 (`privilegiado == true`) continuam retidos, salvo se a regra
+/// tiver `permitir_privilegiado == true` (gravada com Nível 3).
+async fn checar_filtro_ssh(
+    srv: &Srv,
+    a: &AlvoAgente,
+    ctx: &ContextoAgente,
+    operacao: &str,
+    texto: &str,
+    privilegiado: bool,
+) -> Option<String> {
+    if a.perfil < PerfilAcesso::OperarComAprovacao {
+        return None;
+    }
+    let cfg = carregar_config_filtros_pool(srv.banco.pool_nucleo()).await;
+    if !cfg
+        .regras
+        .iter()
+        .any(|r| r.ativa && r.fluxo == EscopoFluxoFiltro::Ssh)
+    {
+        return None;
+    }
+    let alvos = [a.s.id.as_str(), a.s.slug.as_str()];
+    let res = avaliar_filtro(
+        &cfg.regras,
+        &EntradaAvaliacaoFiltro {
+            fluxo: EscopoFluxoFiltro::Ssh,
+            operacao,
+            alvos: &alvos,
+            funcionario_id: ctx.funcionario_id,
+            texto,
+            privilegiado,
+            fora_da_pasta: false,
+        },
+    );
+    res.regra.filter(|_| res.dispensado).map(|r| r.id)
+}
+
 async fn ferramenta_executar(
     srv: &Srv,
     est: &EstadoServidores,
@@ -5656,23 +5698,36 @@ async fn ferramenta_executar(
         &a.negados,
     )
     .map_err(erro_recusa)?;
+    let mut detalhe_dispensa: Option<String> = None;
     if c.exige_s24 {
-        let nivel = c.nivel_acao.unwrap_or(NivelAcao::Nivel2);
-        let carga = json!({"operacao": "executar", "servidor_id": a.s.id, "comando": comando,
-                           "cwd": cwd, "timeout_s": timeout, "funcionario_id": ctx.funcionario_id});
-        return reter_s24(
-            srv,
-            est,
-            ctx,
-            &a,
-            OperacaoS24::Executar,
-            carga,
-            comando.to_owned(),
-            cwd.map(|x| vec![x.to_owned()]).unwrap_or_default(),
-            nivel,
-            c.motivos,
-        )
-        .await;
+        let livre_autonomo = servidor_acesso_livre(&a.s) && a.perfil == PerfilAcesso::Operar;
+        if livre_autonomo {
+            detalhe_dispensa = Some("acesso_livre_agentes".to_owned());
+        } else {
+            let privilegiado = c.motivos.iter().any(|m| m == "comando_privilegiado");
+            if let Some(regra_id) =
+                checar_filtro_ssh(srv, &a, ctx, "executar", comando, privilegiado).await
+            {
+                detalhe_dispensa = Some(format!("filtro_revisao:{regra_id}"));
+            } else {
+                let nivel = c.nivel_acao.unwrap_or(NivelAcao::Nivel2);
+                let carga = json!({"operacao": "executar", "servidor_id": a.s.id, "comando": comando,
+                                   "cwd": cwd, "timeout_s": timeout, "funcionario_id": ctx.funcionario_id});
+                return reter_s24(
+                    srv,
+                    est,
+                    ctx,
+                    &a,
+                    OperacaoS24::Executar,
+                    carga,
+                    comando.to_owned(),
+                    cwd.map(|x| vec![x.to_owned()]).unwrap_or_default(),
+                    nivel,
+                    c.motivos,
+                )
+                .await;
+            }
+        }
     }
     let somente_leitura = a.perfil == PerfilAcesso::SomenteLeitura;
     if somente_leitura && cwd.is_some() {
@@ -5699,7 +5754,11 @@ async fn ferramenta_executar(
         .alvo(comando);
     match v {
         Ok((v, ms)) => {
-            auditar(est, aud.duracao(ms)).await;
+            let aud = match detalhe_dispensa.as_deref() {
+                Some(d) => aud.duracao(ms).detalhe(d),
+                None => aud.duracao(ms),
+            };
+            auditar(est, aud).await;
             Ok(RespostaAgente {
                 valor: v,
                 fonte: Some(format!("servidor:{}", a.s.slug)),
@@ -5943,34 +6002,42 @@ async fn ferramenta_tarefa(
             .map_err(erro_recusa)?;
             let privilegiado = c.motivos.iter().any(|m| m == "comando_privilegiado");
             let portao = portoes(&a, ctx, privilegiado)?;
+            let mut detalhe_dispensa: Option<String> = None;
             if let Some((nivel, motivos)) = portao {
-                let nivel = c.nivel_acao.map_or(nivel, |n| n.max(nivel));
-                let carga = json!({"operacao": "tarefa_iniciar", "servidor_id": a.s.id, "comando": comando,
-                                   "cwd": cwd, "funcionario_id": ctx.funcionario_id});
-                return reter_s24(
-                    srv,
-                    est,
-                    ctx,
-                    &a,
-                    OperacaoS24::TarefaIniciar,
-                    carga,
-                    comando.to_owned(),
-                    cwd.map(|x| vec![x.to_owned()]).unwrap_or_default(),
-                    nivel,
-                    motivos,
-                )
-                .await;
+                if let Some(regra_id) =
+                    checar_filtro_ssh(srv, &a, ctx, "tarefa_iniciar", comando, privilegiado).await
+                {
+                    detalhe_dispensa = Some(format!("filtro_revisao:{regra_id}"));
+                } else {
+                    let nivel = c.nivel_acao.map_or(nivel, |n| n.max(nivel));
+                    let carga = json!({"operacao": "tarefa_iniciar", "servidor_id": a.s.id, "comando": comando,
+                                       "cwd": cwd, "funcionario_id": ctx.funcionario_id});
+                    return reter_s24(
+                        srv,
+                        est,
+                        ctx,
+                        &a,
+                        OperacaoS24::TarefaIniciar,
+                        carga,
+                        comando.to_owned(),
+                        cwd.map(|x| vec![x.to_owned()]).unwrap_or_default(),
+                        nivel,
+                        motivos,
+                    )
+                    .await;
+                }
             }
             let pessoa = a.conta.pessoa.clone();
             let v =
                 iniciar_tarefa_direto(srv, est, &a.s, &pessoa, ctx, comando, cwd, false).await?;
-            auditar(
-                est,
-                Auditoria::nova(&a.s.id, &pessoa, "tarefa_iniciar")
-                    .agente(ctx)
-                    .alvo(comando),
-            )
-            .await;
+            let aud = Auditoria::nova(&a.s.id, &pessoa, "tarefa_iniciar")
+                .agente(ctx)
+                .alvo(comando);
+            let aud = match detalhe_dispensa.as_deref() {
+                Some(d) => aud.detalhe(d),
+                None => aud,
+            };
+            auditar(est, aud).await;
             Ok(sem_fonte(v))
         }
         "parar" => {
@@ -6002,31 +6069,42 @@ async fn ferramenta_tarefa(
                 m.push("recurso_alheio".to_owned());
                 portao = Some((n, m));
             }
+            let mut detalhe_dispensa: Option<String> = None;
             if let Some((nivel, motivos)) = portao {
-                let carga =
-                    json!({"operacao": "tarefa_parar", "servidor_id": a.s.id, "tarefa_id": tid});
-                return reter_s24(
-                    srv,
-                    est,
-                    ctx,
-                    &a,
-                    OperacaoS24::TarefaParar,
-                    carga,
-                    tid.clone(),
-                    Vec::new(),
-                    nivel,
-                    motivos,
-                )
-                .await;
+                let dispensado = if !alheia {
+                    checar_filtro_ssh(srv, &a, ctx, "tarefa_parar", &tid, false).await
+                } else {
+                    None
+                };
+                if let Some(regra_id) = dispensado {
+                    detalhe_dispensa = Some(format!("filtro_revisao:{regra_id}"));
+                } else {
+                    let carga =
+                        json!({"operacao": "tarefa_parar", "servidor_id": a.s.id, "tarefa_id": tid});
+                    return reter_s24(
+                        srv,
+                        est,
+                        ctx,
+                        &a,
+                        OperacaoS24::TarefaParar,
+                        carga,
+                        tid.clone(),
+                        Vec::new(),
+                        nivel,
+                        motivos,
+                    )
+                    .await;
+                }
             }
             let (e, rc) = parar_tarefa_comum(srv, est, &a.s, &tid, &dono, &dir).await?;
-            auditar(
-                est,
-                Auditoria::nova(&a.s.id, &a.conta.pessoa, "tarefa_parar")
-                    .agente(ctx)
-                    .alvo(&tid),
-            )
-            .await;
+            let aud = Auditoria::nova(&a.s.id, &a.conta.pessoa, "tarefa_parar")
+                .agente(ctx)
+                .alvo(&tid);
+            let aud = match detalhe_dispensa.as_deref() {
+                Some(d) => aud.detalhe(d),
+                None => aud,
+            };
+            auditar(est, aud).await;
             Ok(sem_fonte(
                 json!({"tarefa_id": tid, "estado": e.as_str(), "codigo_saida": rc}),
             ))
@@ -6116,34 +6194,43 @@ async fn ferramenta_arquivos(
                 ));
             }
             let sobrescrever = args["sobrescrever"].as_bool().unwrap_or(false);
+            let mut detalhe_dispensa: Option<String> = None;
             if let Some((nivel, motivos)) = portoes(&a, ctx, false)? {
-                let carga = json!({"operacao": "sftp_escrever", "servidor_id": a.s.id, "caminho": caminho,
-                                   "conteudo": conteudo, "sobrescrever": sobrescrever,
-                                   "funcionario_id": ctx.funcionario_id});
-                return reter_s24(
-                    srv,
-                    est,
-                    ctx,
-                    &a,
-                    OperacaoS24::SftpEscrever,
-                    carga,
-                    format!("{caminho}\n{conteudo}"),
-                    vec![caminho.clone()],
-                    nivel,
-                    motivos,
-                )
-                .await;
+                let sensivel = eh_caminho_sensivel_remoto(&caminho);
+                if let Some(regra_id) =
+                    checar_filtro_ssh(srv, &a, ctx, "sftp_escrever", &caminho, sensivel).await
+                {
+                    detalhe_dispensa = Some(format!("filtro_revisao:{regra_id}"));
+                } else {
+                    let carga = json!({"operacao": "sftp_escrever", "servidor_id": a.s.id, "caminho": caminho,
+                                       "conteudo": conteudo, "sobrescrever": sobrescrever,
+                                       "funcionario_id": ctx.funcionario_id});
+                    return reter_s24(
+                        srv,
+                        est,
+                        ctx,
+                        &a,
+                        OperacaoS24::SftpEscrever,
+                        carga,
+                        format!("{caminho}\n{conteudo}"),
+                        vec![caminho.clone()],
+                        nivel,
+                        motivos,
+                    )
+                    .await;
+                }
             }
             let n = escrever_direto(srv, est, &a.s, &a.pastas, &caminho, conteudo, sobrescrever)
                 .await?;
-            auditar(
-                est,
-                Auditoria::nova(&a.s.id, &a.conta.pessoa, "sftp_escrever")
-                    .agente(ctx)
-                    .alvo(&caminho)
-                    .bytes(n),
-            )
-            .await;
+            let aud = Auditoria::nova(&a.s.id, &a.conta.pessoa, "sftp_escrever")
+                .agente(ctx)
+                .alvo(&caminho)
+                .bytes(n);
+            let aud = match detalhe_dispensa.as_deref() {
+                Some(d) => aud.detalhe(d),
+                None => aud,
+            };
+            auditar(est, aud).await;
             Ok(RespostaAgente {
                 valor: json!({"ok": true, "caminho": caminho, "tamanho": n}),
                 fonte: None,
@@ -6214,23 +6301,31 @@ async fn ferramenta_tunel(
             };
             let ttl = args["ttl_s"].as_i64().unwrap_or(900);
             let descricao = args["descricao"].as_str().unwrap_or("").to_owned();
+            let mut detalhe_dispensa: Option<String> = None;
             if let Some((nivel, motivos)) = portoes(&a, ctx, false)? {
-                let carga = json!({"operacao": "tunel_abrir", "servidor_id": a.s.id, "host_remoto": host,
-                                   "porta_remota": porta, "ttl_s": ttl, "descricao": descricao,
-                                   "funcionario_id": ctx.funcionario_id});
-                return reter_s24(
-                    srv,
-                    est,
-                    ctx,
-                    &a,
-                    OperacaoS24::TunelAbrir,
-                    carga,
-                    format!("{host}:{porta} ttl={ttl}"),
-                    Vec::new(),
-                    nivel,
-                    motivos,
-                )
-                .await;
+                let alvo_tunel = format!("{host}:{porta}");
+                if let Some(regra_id) =
+                    checar_filtro_ssh(srv, &a, ctx, "tunel_abrir", &alvo_tunel, false).await
+                {
+                    detalhe_dispensa = Some(format!("filtro_revisao:{regra_id}"));
+                } else {
+                    let carga = json!({"operacao": "tunel_abrir", "servidor_id": a.s.id, "host_remoto": host,
+                                       "porta_remota": porta, "ttl_s": ttl, "descricao": descricao,
+                                       "funcionario_id": ctx.funcionario_id});
+                    return reter_s24(
+                        srv,
+                        est,
+                        ctx,
+                        &a,
+                        OperacaoS24::TunelAbrir,
+                        carga,
+                        format!("{host}:{porta} ttl={ttl}"),
+                        Vec::new(),
+                        nivel,
+                        motivos,
+                    )
+                    .await;
+                }
             }
             let t = abrir_tunel_agente(
                 srv,
@@ -6244,13 +6339,14 @@ async fn ferramenta_tunel(
                 descricao,
             )
             .await?;
-            auditar(
-                est,
-                Auditoria::nova(&a.s.id, &a.conta.pessoa, "tunel_abrir")
-                    .agente(ctx)
-                    .alvo(&format!("{}:{}", t.host_remoto, t.porta_remota)),
-            )
-            .await;
+            let aud = Auditoria::nova(&a.s.id, &a.conta.pessoa, "tunel_abrir")
+                .agente(ctx)
+                .alvo(&format!("{}:{}", t.host_remoto, t.porta_remota));
+            let aud = match detalhe_dispensa.as_deref() {
+                Some(d) => aud.detalhe(d),
+                None => aud,
+            };
+            auditar(est, aud).await;
             Ok(RespostaAgente {
                 valor: visao_tunel(&t),
                 fonte: None,

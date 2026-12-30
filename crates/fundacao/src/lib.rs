@@ -11,6 +11,7 @@ pub mod confinado;
 pub mod cron;
 pub mod deps;
 pub mod esquema;
+pub mod filtros_revisao;
 pub mod recusa;
 pub mod ssrf;
 pub mod topicos;

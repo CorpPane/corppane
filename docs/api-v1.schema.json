@@ -79231,6 +79231,1072 @@
           }
         }
       }
+    },
+    "/api/v1/config/filtros-revisao": {
+      "get": {
+        "summary": "Lê regras de filtros de revisão (SSH, conectores e sessões) e opções de escopo.",
+        "x-fatia": "N4",
+        "x-arquivo": "crates/servico/src/filtros_revisao_rotas.rs",
+        "x-quem": "login (exceto so_apps)",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "versao",
+                    "etag",
+                    "regras",
+                    "opcoes",
+                    "pode_editar"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "versao": {
+                      "type": "integer"
+                    },
+                    "etag": {
+                      "type": "string"
+                    },
+                    "regras": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "fluxo",
+                          "padrao"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "nome": {
+                            "type": "string"
+                          },
+                          "ativa": {
+                            "type": "boolean"
+                          },
+                          "fluxo": {
+                            "type": "string",
+                            "enum": [
+                              "ssh",
+                              "conector",
+                              "sessao"
+                            ]
+                          },
+                          "operacoes": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "alvo": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "funcionario_id": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "modo": {
+                            "type": "string",
+                            "enum": [
+                              "prefixo",
+                              "exato",
+                              "glob"
+                            ]
+                          },
+                          "padrao": {
+                            "type": "string"
+                          },
+                          "permitir_privilegiado": {
+                            "type": "boolean"
+                          },
+                          "permitir_fora_da_pasta": {
+                            "type": "boolean"
+                          },
+                          "observacao": {
+                            "type": "string"
+                          },
+                          "criado_em": {
+                            "type": "integer"
+                          },
+                          "atualizado_em": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    },
+                    "opcoes": {
+                      "type": "object"
+                    },
+                    "pode_editar": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "servidor.erro_interno",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.dominio_indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Substitui o conjunto de filtros de revisão (admin pessoa, CAS por etag_base; Nível 3 se criar/alterar regra privilegiada ou fora da pasta).",
+        "x-fatia": "N4",
+        "x-arquivo": "crates/servico/src/filtros_revisao_rotas.rs",
+        "x-quem": "administrador pessoa (X-Nucleo-Acao: 1; Nível 3 quando regra privilegiada)",
+        "parameters": [
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "regras"
+                ],
+                "properties": {
+                  "regras": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "fluxo",
+                        "padrao"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "nome": {
+                          "type": "string"
+                        },
+                        "ativa": {
+                          "type": "boolean"
+                        },
+                        "fluxo": {
+                          "type": "string",
+                          "enum": [
+                            "ssh",
+                            "conector",
+                            "sessao"
+                          ]
+                        },
+                        "operacoes": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "alvo": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "funcionario_id": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "modo": {
+                          "type": "string",
+                          "enum": [
+                            "prefixo",
+                            "exato",
+                            "glob"
+                          ]
+                        },
+                        "padrao": {
+                          "type": "string"
+                        },
+                        "permitir_privilegiado": {
+                          "type": "boolean"
+                        },
+                        "permitir_fora_da_pasta": {
+                          "type": "boolean"
+                        },
+                        "observacao": {
+                          "type": "string"
+                        },
+                        "criado_em": {
+                          "type": "integer"
+                        },
+                        "atualizado_em": {
+                          "type": "integer"
+                        }
+                      }
+                    }
+                  },
+                  "etag_base": {
+                    "type": "string"
+                  },
+                  "desafio_nivel3_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "versao",
+                    "etag",
+                    "regras"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "versao": {
+                      "type": "integer"
+                    },
+                    "etag": {
+                      "type": "string"
+                    },
+                    "regras": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "fluxo",
+                          "padrao"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "nome": {
+                            "type": "string"
+                          },
+                          "ativa": {
+                            "type": "boolean"
+                          },
+                          "fluxo": {
+                            "type": "string",
+                            "enum": [
+                              "ssh",
+                              "conector",
+                              "sessao"
+                            ]
+                          },
+                          "operacoes": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "alvo": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "funcionario_id": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ]
+                          },
+                          "modo": {
+                            "type": "string",
+                            "enum": [
+                              "prefixo",
+                              "exato",
+                              "glob"
+                            ]
+                          },
+                          "padrao": {
+                            "type": "string"
+                          },
+                          "permitir_privilegiado": {
+                            "type": "boolean"
+                          },
+                          "permitir_fora_da_pasta": {
+                            "type": "boolean"
+                          },
+                          "observacao": {
+                            "type": "string"
+                          },
+                          "criado_em": {
+                            "type": "integer"
+                          },
+                          "atualizado_em": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido / auth.nivel3_obrigatorio",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "filtro.etag_divergente",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "contrato.corpo_grande",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "servidor.erro_interno",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "nucleo.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config/filtros-revisao/regras": {
+      "post": {
+        "summary": "Cria uma regra individual de filtro de revisão (atalho de Por ti › Envios / Permissão; idempotente por assinatura; Nível 3 se privilegiada).",
+        "x-fatia": "N4",
+        "x-arquivo": "crates/servico/src/filtros_revisao_rotas.rs",
+        "x-quem": "administrador pessoa (X-Nucleo-Acao: 1; Nível 3 quando regra privilegiada)",
+        "parameters": [
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "regra"
+                ],
+                "properties": {
+                  "regra": {
+                    "type": "object",
+                    "required": [
+                      "fluxo",
+                      "padrao"
+                    ],
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "nome": {
+                        "type": "string"
+                      },
+                      "ativa": {
+                        "type": "boolean"
+                      },
+                      "fluxo": {
+                        "type": "string",
+                        "enum": [
+                          "ssh",
+                          "conector",
+                          "sessao"
+                        ]
+                      },
+                      "operacoes": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "alvo": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "funcionario_id": {
+                        "type": [
+                          "integer",
+                          "null"
+                        ]
+                      },
+                      "modo": {
+                        "type": "string",
+                        "enum": [
+                          "prefixo",
+                          "exato",
+                          "glob"
+                        ]
+                      },
+                      "padrao": {
+                        "type": "string"
+                      },
+                      "permitir_privilegiado": {
+                        "type": "boolean"
+                      },
+                      "permitir_fora_da_pasta": {
+                        "type": "boolean"
+                      },
+                      "observacao": {
+                        "type": "string"
+                      },
+                      "criado_em": {
+                        "type": "integer"
+                      },
+                      "atualizado_em": {
+                        "type": "integer"
+                      }
+                    }
+                  },
+                  "desafio_nivel3_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Já existia ou foi reativada",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "criada",
+                    "regra",
+                    "versao",
+                    "etag"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "criada": {
+                      "type": "boolean"
+                    },
+                    "reativada": {
+                      "type": "boolean"
+                    },
+                    "regra": {
+                      "type": "object",
+                      "required": [
+                        "fluxo",
+                        "padrao"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "nome": {
+                          "type": "string"
+                        },
+                        "ativa": {
+                          "type": "boolean"
+                        },
+                        "fluxo": {
+                          "type": "string",
+                          "enum": [
+                            "ssh",
+                            "conector",
+                            "sessao"
+                          ]
+                        },
+                        "operacoes": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "alvo": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "funcionario_id": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "modo": {
+                          "type": "string",
+                          "enum": [
+                            "prefixo",
+                            "exato",
+                            "glob"
+                          ]
+                        },
+                        "padrao": {
+                          "type": "string"
+                        },
+                        "permitir_privilegiado": {
+                          "type": "boolean"
+                        },
+                        "permitir_fora_da_pasta": {
+                          "type": "boolean"
+                        },
+                        "observacao": {
+                          "type": "string"
+                        },
+                        "criado_em": {
+                          "type": "integer"
+                        },
+                        "atualizado_em": {
+                          "type": "integer"
+                        }
+                      }
+                    },
+                    "versao": {
+                      "type": "integer"
+                    },
+                    "etag": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Criada",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "criada",
+                    "regra",
+                    "versao",
+                    "etag"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "criada": {
+                      "type": "boolean"
+                    },
+                    "reativada": {
+                      "type": "boolean"
+                    },
+                    "regra": {
+                      "type": "object",
+                      "required": [
+                        "fluxo",
+                        "padrao"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "nome": {
+                          "type": "string"
+                        },
+                        "ativa": {
+                          "type": "boolean"
+                        },
+                        "fluxo": {
+                          "type": "string",
+                          "enum": [
+                            "ssh",
+                            "conector",
+                            "sessao"
+                          ]
+                        },
+                        "operacoes": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "alvo": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "funcionario_id": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "modo": {
+                          "type": "string",
+                          "enum": [
+                            "prefixo",
+                            "exato",
+                            "glob"
+                          ]
+                        },
+                        "padrao": {
+                          "type": "string"
+                        },
+                        "permitir_privilegiado": {
+                          "type": "boolean"
+                        },
+                        "permitir_fora_da_pasta": {
+                          "type": "boolean"
+                        },
+                        "observacao": {
+                          "type": "string"
+                        },
+                        "criado_em": {
+                          "type": "integer"
+                        },
+                        "atualizado_em": {
+                          "type": "integer"
+                        }
+                      }
+                    },
+                    "versao": {
+                      "type": "integer"
+                    },
+                    "etag": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido / filtro.limite_regras",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido / auth.nivel3_obrigatorio",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "filtro.id_duplicado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "contrato.corpo_grande",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "servidor.erro_interno",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "nucleo.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/config/filtros-revisao/testar": {
+      "post": {
+        "summary": "Simula uma operação SSH, de conector ou de sessão contra os filtros de revisão sem mutar estado.",
+        "x-fatia": "N4",
+        "x-arquivo": "crates/servico/src/filtros_revisao_rotas.rs",
+        "x-quem": "login (exceto so_apps, X-Nucleo-Acao: 1)",
+        "parameters": [
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "fluxo",
+                  "texto"
+                ],
+                "properties": {
+                  "fluxo": {
+                    "type": "string",
+                    "enum": [
+                      "ssh",
+                      "conector",
+                      "sessao"
+                    ]
+                  },
+                  "operacao": {
+                    "type": "string"
+                  },
+                  "alvo": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "funcionario_id": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "texto": {
+                    "type": "string"
+                  },
+                  "fora_da_pasta": {
+                    "type": "boolean"
+                  },
+                  "regras": {
+                    "type": [
+                      "array",
+                      "null"
+                    ],
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "fluxo",
+                        "padrao"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "nome": {
+                          "type": "string"
+                        },
+                        "ativa": {
+                          "type": "boolean"
+                        },
+                        "fluxo": {
+                          "type": "string",
+                          "enum": [
+                            "ssh",
+                            "conector",
+                            "sessao"
+                          ]
+                        },
+                        "operacoes": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "alvo": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "funcionario_id": {
+                          "type": [
+                            "integer",
+                            "null"
+                          ]
+                        },
+                        "modo": {
+                          "type": "string",
+                          "enum": [
+                            "prefixo",
+                            "exato",
+                            "glob"
+                          ]
+                        },
+                        "padrao": {
+                          "type": "string"
+                        },
+                        "permitir_privilegiado": {
+                          "type": "boolean"
+                        },
+                        "permitir_fora_da_pasta": {
+                          "type": "boolean"
+                        },
+                        "observacao": {
+                          "type": "string"
+                        },
+                        "criado_em": {
+                          "type": "integer"
+                        },
+                        "atualizado_em": {
+                          "type": "integer"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "dispensado",
+                    "privilegiado",
+                    "bloqueado_portao2",
+                    "bloqueado_fora_da_pasta",
+                    "motivo"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "dispensado": {
+                      "type": "boolean"
+                    },
+                    "privilegiado": {
+                      "type": "boolean"
+                    },
+                    "bloqueado_portao2": {
+                      "type": "boolean"
+                    },
+                    "bloqueado_fora_da_pasta": {
+                      "type": "boolean"
+                    },
+                    "regra_casada": {},
+                    "motivo": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "contrato.campo_invalido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "contrato.corpo_grande",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "servidor.erro_interno",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.dominio_indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

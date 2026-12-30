@@ -132,7 +132,8 @@ function montar(el, reg) {
 
     const leitura = !podeEscrever();
     const ops = h('div.perm-opcoes', { role: 'group', 'aria-label': 'Decisão' });
-    for (const o of opcoesValidas(p.opcoes)) {
+    const opsValidas = opcoesValidas(p.opcoes);
+    for (const o of opsValidas) {
       const negar = o.tipo.startsWith('negar');
       const b = botao(txt(o.nome) || rotuloTipoOpcao(o.tipo), {
         classe: negar ? 'perigo' : o.tipo === 'permitir_uma_vez' ? 'primario' : '',
@@ -142,6 +143,17 @@ function montar(el, reg) {
         disabled: leitura || reg.situacao !== 'pendente' || reg.recusadas.has(o.opcao),
       }, () => responder(reg, o));
       ops.append(b);
+    }
+    const opUma = opsValidas.find((o) => o.tipo === 'permitir_uma_vez');
+    if (!leitura && estado.eu && estado.eu.tipo_ator === 'pessoa' && estado.eu.papel === 'administrador' && p.tipo_ferramenta !== 'trocar_modo') {
+      ops.append(botao('Sempre liberar…', {
+        classe: 'fantasma pequeno',
+        'data-acao': 'perm-sempre-liberar',
+        disabled: reg.situacao !== 'pendente',
+      }, () => import('./lazy/n4t-filtros-revisao.js').then((m) => m.abrirModalCriarFiltroDePedido(
+        { tipo: 'sessao', ...p, agente: sessao ? txt(sessao.agente) : '' },
+        { aoSalvarEAprovar: opUma ? () => responder(reg, opUma) : undefined },
+      ))));
     }
     partes.push(ops);
     if (leitura) partes.push(h('div.perm-nota', { 'data-somente-leitura': '1' }, 'Somente leitura nesta área: quem decide é quem opera a área.'));

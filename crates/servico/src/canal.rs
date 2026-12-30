@@ -1325,11 +1325,19 @@ where
     // o fluxo ao vivo nem as rotas enquanto o disco trabalha. A confirmação
     // só sai quando ela volta (S-32, S-33).
     let (srv2, no2) = (srv.clone(), no.to_owned());
-    let Ok(Some((ult, houve, salto, aceitos_agentes))) =
+    let Ok(Some((ult, houve, salto, aceitos_agentes, permissoes_abertas))) =
         tokio::task::spawn_blocking(move || gravar_lote(&srv2, &no2, lote)).await
     else {
         return false;
     };
+    for (sessao_id, dados_perm) in permissoes_abertas {
+        crate::filtros_revisao_rotas::tentar_auto_aprovar_permissao_sessao(
+            Arc::clone(srv),
+            no.to_owned(),
+            sessao_id,
+            dados_perm,
+        );
+    }
     // C1 (revisão R1) + M1-R2: enfileira IMEDIATAMENTE após o commit de `gravar_lote` e ANTES de
     // `ws.send(confirmacao)`, no worker FIFO serializado por `no_id` (reutilizado em `Substituida`),
     // evitando perda permanente se `ws.send(confirmacao)` falhar e mantendo `laco()` livre.
@@ -1396,17 +1404,23 @@ pub fn gravar_lote_do_no_para_teste(srv: &Srv, no: &str, lote: Vec<Value>) -> bo
 }
 
 /// Confere a sequência e grava o lote (S-32). `None` quando a conexão tem
-/// de fechar; senão `(ate_seq, confirmar?, houve salto?, eventos_agentes)`.
-fn gravar_lote(srv: &Srv, no: &str, lote: Vec<Value>) -> Option<(u64, bool, bool, Vec<Value>)> {
+/// de fechar; senão `(ate_seq, confirmar?, houve salto?, eventos_agentes, permissoes_abertas)`.
+#[allow(clippy::type_complexity)]
+fn gravar_lote(
+    srv: &Srv,
+    no: &str,
+    lote: Vec<Value>,
+) -> Option<(u64, bool, bool, Vec<Value>, Vec<(String, Value)>)> {
     gravar_lote_com(srv, no, lote, None)
 }
 
+#[allow(clippy::type_complexity)]
 fn gravar_lote_com(
     srv: &Srv,
     no: &str,
     lote: Vec<Value>,
     pausa: Option<&dyn Fn()>,
-) -> Option<(u64, bool, bool, Vec<Value>)> {
+) -> Option<(u64, bool, bool, Vec<Value>, Vec<(String, Value)>)> {
     let registro: Option<No> = srv.banco.ler(NOS, no).ok().flatten();
     let registro = registro?;
     let (mut ult, mut ep) = (registro.ultimo_seq, registro.epoca.clone());
@@ -1443,24 +1457,52 @@ fn gravar_lote_com(
         return None;
     }
     let teve_aceitos = !aceitos.is_empty();
-    let aceitos_agentes: Vec<Value> = aceitos
-        .into_iter()
-        .filter(|e| {
-            matches!(
-                e["nome"].as_str(),
-                Some(
-                    "conta.estado"
-                        | "perfil.login"
-                        | "sessao.aberta"
-                        | "turno.inicio"
-                        | "turno.fim"
-                        | "limite"
-                        | "no.estado"
-                )
-            )
+    let encerradas_lote: std::collections::HashSet<String> = aceitos
+        .iter()
+        .filter(|e| e["nome"].as_str() == Some("permissao.encerrada"))
+        .filter_map(|e| {
+            e["dados"]["pedido"]
+                .as_str()
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
         })
         .collect();
-    Some((ult, houve || teve_aceitos, salto.is_some(), aceitos_agentes))
+    let mut permissoes_abertas: Vec<(String, Value)> = Vec::new();
+    let mut aceitos_agentes: Vec<Value> = Vec::new();
+    for e in aceitos {
+        match e["nome"].as_str() {
+            Some("permissao.pedida") => {
+                let ped = e["dados"]["pedido"].as_str().unwrap_or_default();
+                let sid = e["sessao"].as_str().unwrap_or_default();
+                if !ped.is_empty() && !sid.is_empty() && !encerradas_lote.contains(ped) {
+                    let mut dados = e["dados"].clone();
+                    if dados.get("turno").is_none_or(Value::is_null)
+                        && let Some(o) = dados.as_object_mut()
+                    {
+                        o.insert("turno".to_owned(), e["turno"].clone());
+                    }
+                    permissoes_abertas.push((sid.to_owned(), dados));
+                }
+            }
+            Some(
+                "conta.estado"
+                | "perfil.login"
+                | "sessao.aberta"
+                | "turno.inicio"
+                | "turno.fim"
+                | "limite"
+                | "no.estado",
+            ) => aceitos_agentes.push(e),
+            _ => {}
+        }
+    }
+    Some((
+        ult,
+        houve || teve_aceitos,
+        salto.is_some(),
+        aceitos_agentes,
+        permissoes_abertas,
+    ))
 }
 
 /// Uma transação atômica no `nucleo.db` (outbox + projeção + auditoria) seguida
