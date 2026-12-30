@@ -139,6 +139,38 @@
   color: var(--marca-texto);
 }
 
+.mc-vol-grupo {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px 2px 4px;
+  border-radius: var(--raio-1);
+  border: 1px solid var(--linha);
+  background: var(--campo);
+}
+
+.mc-bt-mudo[aria-pressed="true"] {
+  color: var(--erro-texto);
+  background: var(--erro-suave);
+  border-color: var(--erro-linha);
+}
+
+.mc-vol-slider {
+  width: 82px;
+  height: 22px;
+  margin: 0;
+  accent-color: var(--marca);
+  cursor: pointer;
+}
+
+.mc-vol-pct {
+  font-size: 12px;
+  color: var(--texto-2);
+  min-width: 34px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
 /* ---------- Palco 3D interativo da Mesa do Chefe ---------- */
 .mc-3d-wrap {
   padding: 10px 12px;
@@ -279,6 +311,27 @@
   color: var(--texto);
 }
 
+.mc-item-slug {
+  font-size: 12px;
+  color: var(--marca-texto);
+  background: var(--marca-suave);
+  border: 1px solid var(--marca-linha);
+  border-radius: var(--raio-1);
+  padding: 1px 6px;
+}
+
+.mc-selo-adiado {
+  background: var(--campo);
+  border-color: var(--linha-botao);
+  color: var(--texto-2);
+}
+
+.mc-selo-topo {
+  background: var(--marca-suave);
+  border-color: var(--marca-linha);
+  color: var(--marca-texto);
+}
+
 .mc-item-meta {
   font-size: 13px;
   color: var(--texto-2);
@@ -287,8 +340,15 @@
 .mc-item-cab-acoes {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   flex: none;
+}
+
+.mc-bt-descartar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .mc-item-tit {
@@ -520,6 +580,19 @@
   font-family: var(--f-titulo);
 }
 
+.mc-fila-filtros {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mc-filtro-bt[aria-pressed="true"] {
+  background: var(--marca-suave);
+  border-color: var(--marca-linha);
+  color: var(--marca-texto);
+}
+
 .mc-fila,
 .mc-hist {
   list-style: none;
@@ -530,8 +603,16 @@
   gap: 6px;
 }
 
+.mc-fila-linha {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+
 .mc-fila-item {
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   text-align: left;
   padding: 10px 12px;
   border-radius: var(--raio-1);
@@ -543,6 +624,31 @@
   gap: 4px;
   cursor: pointer;
   transition: background-color 140ms ease-out, border-color 140ms ease-out;
+}
+
+.mc-fila-acoes {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  flex: none;
+}
+
+.mc-fila-acao {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mc-fila-selos {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex: none;
 }
 
 .mc-fila-item:hover,
@@ -613,6 +719,36 @@
   }
 
   .mc-cab-acoes {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .mc-vol-grupo {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .mc-vol-slider {
+    flex: 1 1 auto;
+    min-height: 44px;
+  }
+
+  .mc-cab-acoes .botao,
+  .mc-item-cab-acoes .botao,
+  .mc-dock-sec .botao,
+  .mc-filtro-bt,
+  .mc-fila-acao,
+  .mc-3d-bt {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .mc-fila-linha {
+    flex-wrap: wrap;
+  }
+
+  .mc-fila-acoes {
+    flex-direction: row;
     width: 100%;
     justify-content: flex-end;
   }

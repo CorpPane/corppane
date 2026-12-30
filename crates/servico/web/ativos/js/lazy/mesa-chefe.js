@@ -8,16 +8,18 @@ import { api, chamar, novaChave, enc, ErroApi, mensagemAmigavel } from '../api.j
 import { avisar } from '../dialogos.js';
 import { revelarEm } from '../revelar.js';
 import { criarAvatar } from '../avatar.js';
-import { estado, emitir, ouvir, logado, ehSoApps, podeEscrever } from '../estado.js';
+import { estado, emitir, ouvir, logado, ehSoApps, podeEscrever, lerPref, salvarPref } from '../estado.js';
 import { txt, tempoRelativo } from '../util.js';
 import {
   tocarViaApiOuNavegador, pararNarrador, garantirConfigVoz, VELOCIDADES, formatarVelocidade, proximaVelocidade,
+  definirVolumeNarrador, obterVolumeNarrador, definirVelocidadeNarrador, normalizarVolume,
 } from './n3a-narrador.js';
 import { escolherMime, transcrever } from './n3a-ditado.js';
 import {
   ESCOPOS_MESA, coletarFilaMesa, montarRoteiroFalado, montarResumoEncerramento, interpretarFalaChefe,
 } from './mesa-chefe-motor.js';
 import { vincularArquivosNaDuvida } from './n3a-conversa.js';
+import { copiarTextoSeguro } from './n3a-identidade-conversa.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -33,9 +35,38 @@ export const TAMANHO_MAX_AUDIO = 15 * 1024 * 1024;
 let cssInjetado = false;
 let cascaLigada = false;
 let instanciaAtiva = null;
+let seqOrdemFila = 0;
+const ordemFilaPorArea = new Map(); // area -> { adiados: Map<chave, seq>, priorizados: Map<chave, seq> }
 
 /** Escopo padrão da fila (ajustável conforme decisão de produto). */
 let escopoPadrao = ESCOPOS_MESA.DUVIDAS_CONCLUIDOS;
+
+function obterOrdemArea(area) {
+  const k = String(area || 'padrao');
+  let reg = ordemFilaPorArea.get(k);
+  if (!reg) {
+    reg = { adiados: new Map(), priorizados: new Map() };
+    ordemFilaPorArea.set(k, reg);
+  }
+  return reg;
+}
+
+function carregarPrefsMesa() {
+  try {
+    const bruto = lerPref('portal.mesaPrefs');
+    if (!bruto) return {};
+    const parsed = JSON.parse(bruto);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function salvarPrefsMesa(prefs) {
+  try {
+    salvarPref('portal.mesaPrefs', JSON.stringify(prefs));
+  } catch { /* ignora */ }
+}
 
 export function definirEscopoPadraoMesa(escopo) {
   if (Object.values(ESCOPOS_MESA).includes(escopo)) escopoPadrao = escopo;
@@ -97,9 +128,14 @@ const iconeMic = (tam = 20) => criarSvg([
 const iconeTocar = (tam = 18) => criarSvg(['M7 5l12 7-12 7V5z'], tam);
 const iconePausar = (tam = 18) => criarSvg(['M8 5v14', 'M16 5v14'], tam);
 const iconeRepetir = (tam = 16) => criarSvg(['M3 12a9 9 0 1 0 3-6.7L3 8', 'M3 3v5h5'], tam);
-const iconePular = (tam = 16) => criarSvg(['M5 5l9 7-9 7V5z', 'M19 5v14'], tam);
+const iconeAnterior = (tam = 16) => criarSvg(['M19 5l-9 7 9 7V5z', 'M5 5v14'], tam);
+const iconeFinalFila = (tam = 16) => criarSvg(['M12 4v11', 'M7 10l5 5 5-5', 'M5 20h14'], tam);
+const iconeTopoFila = (tam = 16) => criarSvg(['M12 20V9', 'M7 14l5-5 5 5', 'M5 4h14'], tam);
+const iconeVolume = (tam = 16) => criarSvg(['M11 5L6 9H2v6h4l5 4V5z', 'M15.5 8.5a5 5 0 0 1 0 7', 'M18.5 5.5a9 9 0 0 1 0 13'], tam);
+const iconeMudo = (tam = 16) => criarSvg(['M11 5L6 9H2v6h4l5 4V5z', 'M23 9l-6 6', 'M17 9l6 6'], tam);
 const iconeFechar = (tam = 18) => criarSvg(['M6 6l12 12', 'M18 6L6 18'], tam);
 const iconeCaixa = (tam = 16) => criarSvg(['M4 4h16v16H4z', 'M4 13h5l2 3h2l2-3h5'], tam);
+const iconeLixeira = (tam = 15) => criarSvg(['M3 6h18', 'M8 6V4h8v2', 'M6 6l1 14h10l1-14'], tam);
 
 function souPessoa() {
   return Boolean(estado.eu && (!estado.eu.tipo_ator || estado.eu.tipo_ator === 'pessoa') && !ehSoApps());
@@ -143,9 +179,11 @@ function atualizarBadgesMesa(doc = typeof document !== 'undefined' ? document : 
  */
 export class ControladorMesaChefe {
   constructor(opcoes = {}) {
+    const prefs = opcoes.ignorarPrefs ? {} : carregarPrefsMesa();
     this.doc = opcoes.doc || (typeof document !== 'undefined' ? document : null);
     this.g = opcoes.g || globalThis;
-    this.escopo = opcoes.escopo || escopoPadrao;
+    this.escopo = opcoes.escopo
+      || (Object.values(ESCOPOS_MESA).includes(prefs.escopo) ? prefs.escopo : escopoPadrao);
     this.confirmarMs = Number.isFinite(opcoes.confirmarMs) ? opcoes.confirmarMs : CONFIRMAR_MS_PADRAO;
     this.silencioFimMs = Number.isFinite(opcoes.silencioFimMs) ? opcoes.silencioFimMs : SILENCIO_FIM_MS;
     this.esperaInicioMs = Number.isFinite(opcoes.esperaInicioMs) ? opcoes.esperaInicioMs : ESPERA_INICIO_FALA_MS;
@@ -159,20 +197,44 @@ export class ControladorMesaChefe {
     this.aoFechar = opcoes.aoFechar || (() => {});
 
     this.aberto = false;
-    this.maosLivres = true;
-    this.modo3d = Boolean(opcoes.modo3d ?? true);
+    this.maosLivres = typeof opcoes.maosLivres === 'boolean'
+      ? opcoes.maosLivres
+      : (typeof prefs.maosLivres === 'boolean' ? prefs.maosLivres : true);
+    this.modo3d = typeof opcoes.modo3d === 'boolean'
+      ? opcoes.modo3d
+      : (typeof prefs.modo3d === 'boolean' ? prefs.modo3d : true);
     this.palco3d = null;
     this.carregando3d = false;
     this.micNivel = 0;
-    this.velocidade = 1;
+
+    const velInicial = Number.isFinite(opcoes.velocidade)
+      ? opcoes.velocidade
+      : (VELOCIDADES.includes(Number(prefs.velocidade)) ? Number(prefs.velocidade) : 1);
+    this.velocidade = velInicial;
+
+    const volInicial = Number.isFinite(opcoes.volume)
+      ? normalizarVolume(opcoes.volume, 1)
+      : (Number.isFinite(Number(prefs.volume)) ? normalizarVolume(prefs.volume, 1) : obterVolumeNarrador());
+    this.volume = volInicial;
+    this.mudo = typeof opcoes.mudo === 'boolean' ? opcoes.mudo : Boolean(prefs.mudo);
+    this.volumeAntesMudo = this.volume > 0 ? this.volume : 0.8;
+    definirVolumeNarrador(this.volumeEfetivo());
+
     this.fase = 'ocioso'; // ocioso | carregando | falando | escutando | aguardando | transcrevendo | confirmando | enviando | pausado | erro
     this.mensagemErro = '';
 
     this.itens = [];
+    this.itensTodos = [];
+    this.filtroTipo = 'todos'; // todos | duvida | concluido
     this.contagens = { duvidas: 0, concluidos: 0, esperandoOk: 0, subir: 0, envios: 0 };
     this.chaveAtual = '';
     this.tratados = new Set();
-    this.pulados = new Set();
+    const ordemArea = opcoes.isolarOrdem
+      ? { adiados: new Map(), priorizados: new Map() }
+      : obterOrdemArea(estado.areaAtiva);
+    this.adiados = ordemArea.adiados;
+    this.priorizados = ordemArea.priorizados;
+    this.pulados = this.adiados; // alias de compatibilidade
     this.historico = [];
 
     this.confirmacao = null; // { interpretacao, itemAlvo, texto, editando, restanteMs, timer, tick }
@@ -187,8 +249,76 @@ export class ControladorMesaChefe {
     this.canvasMic = null;
     this.elProgConfirmar = null;
     this.elTempoConfirmar = null;
+    this.elVolSlider = null;
+    this.elVolPct = null;
+    this.elBtMudo = null;
     this.onKeyDown = (e) => this.tratarTecla(e);
     this.unsubs = [];
+  }
+
+  volumeEfetivo() {
+    return this.mudo ? 0 : normalizarVolume(this.volume, 1);
+  }
+
+  persistirPrefs() {
+    salvarPrefsMesa({
+      volume: this.volume,
+      mudo: this.mudo,
+      velocidade: this.velocidade,
+      modo3d: this.modo3d,
+      maosLivres: this.maosLivres,
+      escopo: this.escopo,
+    });
+  }
+
+  atualizarControlesVolumeDom() {
+    const pct = Math.round(this.volumeEfetivo() * 100);
+    if (this.elVolSlider && String(this.elVolSlider.value) !== String(pct)) {
+      this.elVolSlider.value = String(pct);
+    }
+    if (this.elVolPct) this.elVolPct.textContent = `${pct}%`;
+    if (this.elBtMudo) {
+      const mudoVis = this.mudo || pct === 0;
+      this.elBtMudo.setAttribute('aria-pressed', mudoVis ? 'true' : 'false');
+      this.elBtMudo.setAttribute('aria-label', mudoVis ? 'Ativar som da Mesa do Chefe (M)' : 'Silenciar voz da Mesa do Chefe (M)');
+      this.elBtMudo.setAttribute('title', mudoVis ? 'Ativar som (M)' : 'Silenciar voz (M)');
+      this.elBtMudo.replaceChildren(mudoVis ? iconeMudo(16) : iconeVolume(16));
+    }
+  }
+
+  definirVolume(novoVol, { renderizar = false, anunciar = false } = {}) {
+    const v = normalizarVolume(novoVol, this.volume);
+    this.volume = v;
+    if (v > 0) {
+      this.volumeAntesMudo = v;
+      this.mudo = false;
+    } else {
+      this.mudo = true;
+    }
+    definirVolumeNarrador(this.volumeEfetivo());
+    this.persistirPrefs();
+    if (renderizar) this.render();
+    else this.atualizarControlesVolumeDom();
+    if (anunciar) {
+      const pct = Math.round(this.volumeEfetivo() * 100);
+      avisar(pct === 0 ? 'Voz silenciada.' : `Volume ajustado para ${pct}%.`);
+    }
+  }
+
+  alternarMudo({ anunciar = false } = {}) {
+    if (this.mudo || this.volume === 0) {
+      this.mudo = false;
+      if (this.volume <= 0) this.volume = this.volumeAntesMudo > 0 ? this.volumeAntesMudo : 0.8;
+    } else {
+      if (this.volume > 0) this.volumeAntesMudo = this.volume;
+      this.mudo = true;
+    }
+    definirVolumeNarrador(this.volumeEfetivo());
+    this.persistirPrefs();
+    this.atualizarControlesVolumeDom();
+    if (anunciar) {
+      avisar(this.mudo ? 'Voz silenciada.' : `Som ativado (${Math.round(this.volumeEfetivo() * 100)}%).`);
+    }
   }
 
   itemAtual() {
@@ -300,7 +430,76 @@ export class ControladorMesaChefe {
       else if (this.fase === 'falando') this.interromperEFalar();
       else if (this.fase === 'confirmando') this.confirmarAgora();
       else this.iniciarEscuta();
+      return;
     }
+    if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+      const k = String(e.key || '').toLowerCase();
+      if (k === 'm') {
+        e.preventDefault();
+        this.alternarMudo({ anunciar: true });
+      } else if (k === '[') {
+        e.preventDefault();
+        this.definirVolume(this.volumeEfetivo() - 0.1, { anunciar: true });
+      } else if (k === ']') {
+        e.preventDefault();
+        this.definirVolume(this.volumeEfetivo() + 0.1, { anunciar: true });
+      }
+    }
+  }
+
+  aplicarFiltroEOrdem(itensBrutos, { manterAtual = true } = {}) {
+    const lista = Array.isArray(itensBrutos) ? itensBrutos : [];
+    const adiados = this.adiados;
+    const priorizados = this.priorizados;
+    const pesoGrupo = { duvida: 0, esperando_ok: 1, concluido: 2, aviso_subir: 3, aviso_envio: 3 };
+    const ordenados = [...lista].map((it) => ({
+      ...it,
+      adiado: adiados.has(it.chave),
+      pulado: adiados.has(it.chave),
+      priorizado: priorizados.has(it.chave),
+    })).sort((a, b) => {
+      const aAd = adiados.has(a.chave);
+      const bAd = adiados.has(b.chave);
+      if (aAd !== bAd) return aAd ? 1 : -1;
+      if (aAd && bAd) {
+        const diff = (adiados.get(a.chave) || 0) - (adiados.get(b.chave) || 0);
+        if (diff !== 0) return diff;
+      }
+      const aPr = priorizados.has(a.chave);
+      const bPr = priorizados.has(b.chave);
+      if (aPr !== bPr) return aPr ? -1 : 1;
+      if (aPr && bPr) {
+        const diff = (priorizados.get(b.chave) || 0) - (priorizados.get(a.chave) || 0);
+        if (diff !== 0) return diff;
+      }
+      const gDiff = (pesoGrupo[a.tipo] ?? 9) - (pesoGrupo[b.tipo] ?? 9);
+      if (gDiff !== 0) return gDiff;
+      return b.criadoEm - a.criadoEm;
+    });
+    this.itensTodos = ordenados;
+    const filtrados = this.filtroTipo === 'todos'
+      ? ordenados
+      : ordenados.filter((x) => x.tipo === this.filtroTipo);
+    this.itens = filtrados;
+    if (manterAtual && this.chaveAtual && filtrados.some((x) => x.chave === this.chaveAtual)) {
+      return;
+    }
+    this.chaveAtual = filtrados[0] ? filtrados[0].chave : '';
+  }
+
+  definirFiltroTipo(tipo) {
+    if (!['todos', 'duvida', 'concluido'].includes(tipo)) return;
+    this.filtroTipo = tipo;
+    this.aplicarFiltroEOrdem(this.itensTodos, { manterAtual: true });
+    this.render();
+  }
+
+  alternarIncluirEsperando() {
+    this.escopo = this.escopo === ESCOPOS_MESA.COM_ESPERANDO_OK
+      ? ESCOPOS_MESA.DUVIDAS_CONCLUIDOS
+      : ESCOPOS_MESA.COM_ESPERANDO_OK;
+    this.persistirPrefs();
+    this.carregarFila({ iniciar: false });
   }
 
   async carregarDadosBrutos(sinal) {
@@ -317,12 +516,14 @@ export class ControladorMesaChefe {
     if (resOrq && resOrq.dados && typeof resOrq.dados === 'object') {
       estado.orqEstado = resOrq.dados;
     }
-    const funcs = (resEq && resEq.dados && (resEq.dados.funcionarios || resEq.dados.equipe)) || [];
+    const orqDados = (resOrq && resOrq.dados) || estado.orqEstado || {};
+    const funcsEq = (resEq && resEq.dados && (resEq.dados.funcionarios || resEq.dados.equipe)) || [];
+    const funcsOrq = Array.isArray(orqDados.funcionarios) ? orqDados.funcionarios : [];
     return {
       duvidasV1: (resDuv && resDuv.dados && resDuv.dados.duvidas) || [],
-      orqEstado: (resOrq && resOrq.dados) || estado.orqEstado || {},
+      orqEstado: orqDados,
       sessoes: estado.sessoes,
-      funcionarios: Array.isArray(funcs) ? funcs : [],
+      funcionarios: [...funcsOrq, ...(Array.isArray(funcsEq) ? funcsEq : [])],
       enviosV1: (resEnv && resEnv.dados && resEnv.dados.envios) || [],
     };
   }
@@ -340,20 +541,15 @@ export class ControladorMesaChefe {
     try {
       const brutos = await this.carregarDadosBrutos(ctl ? ctl.signal : undefined);
       if (!this.aberto) return;
-      const antesAtual = this.chaveAtual;
       const { itens, contagens } = coletarFilaMesa({
         ...brutos,
         escopo: this.escopo,
         tratados: this.tratados,
-        pulados: this.pulados,
+        adiados: this.adiados,
+        priorizados: this.priorizados,
       });
-      this.itens = itens;
       this.contagens = contagens;
-      if (antesAtual && itens.some((x) => x.chave === antesAtual)) {
-        this.chaveAtual = antesAtual;
-      } else {
-        this.chaveAtual = itens[0] ? itens[0].chave : '';
-      }
+      this.aplicarFiltroEOrdem(itens, { manterAtual: true });
       atualizarBadgesMesa(this.doc);
       if (!silencioso) {
         this.fase = 'ocioso';
@@ -431,7 +627,7 @@ export class ControladorMesaChefe {
 
     if (this.falarFn) {
       try {
-        await this.falarFn(texto, { velocidade: this.velocidade, aoFim: concluir });
+        await this.falarFn(texto, { velocidade: this.velocidade, volume: this.volumeEfetivo(), aoFim: concluir });
       } catch (e) {
         if (!this.aberto || this.geracaoFala !== ger) return;
         this.fase = 'erro';
@@ -445,6 +641,7 @@ export class ControladorMesaChefe {
     if (!this.aberto || this.geracaoFala !== ger) return;
     const res = await tocarViaApiOuNavegador(texto, {
       velocidade: this.velocidade,
+      volume: this.volumeEfetivo(),
       g: this.g,
       aoFim: concluir,
       aoErro: (msg) => {
@@ -496,22 +693,84 @@ export class ControladorMesaChefe {
     else this.render();
   }
 
-  pularAtual({ falarProximo = true } = {}) {
-    const atual = this.itemAtual();
-    if (!atual) return;
-    this.pulados.add(atual.chave);
-    const restantes = this.itens.filter((x) => x.chave !== atual.chave);
-    const prox = restantes.find((x) => !this.pulados.has(x.chave)) || restantes[0] || null;
-    if (prox) {
-      this.itens = [...restantes, { ...atual, pulado: true }];
-      this.chaveAtual = prox.chave;
-      if (falarProximo) this.iniciarBriefing();
-      else this.render();
-    } else {
+  /** Move a tarefa informada (ou a atual) para o final absoluto da fila. */
+  moverParaFinalDaFila(chave = '', { falarProximo = true } = {}) {
+    const alvo = chave
+      ? (this.itens.find((x) => x.chave === chave) || this.itensTodos.find((x) => x.chave === chave))
+      : this.itemAtual();
+    if (!alvo) return false;
+    if (this.itens.length <= 1 && this.itensTodos.length <= 1) {
       avisar('Este é o único item na fila.');
       this.fase = 'aguardando';
       this.render();
+      return false;
     }
+    const eraAtual = this.itemAtual() && this.itemAtual().chave === alvo.chave;
+    const idxAntes = this.itens.findIndex((x) => x.chave === alvo.chave);
+    const proxSugerido = eraAtual
+      ? (this.itens[idxAntes + 1] || this.itens.find((x) => x.chave !== alvo.chave) || null)
+      : null;
+
+    this.priorizados.delete(alvo.chave);
+    this.adiados.set(alvo.chave, ++seqOrdemFila);
+    this.aplicarFiltroEOrdem(this.itensTodos.length ? this.itensTodos : this.itens, { manterAtual: !eraAtual });
+
+    if (eraAtual && proxSugerido && this.itens.some((x) => x.chave === proxSugerido.chave)) {
+      this.chaveAtual = proxSugerido.chave;
+    }
+    const quem = alvo.etiqueta || alvo.nome;
+    avisar(`${quem} movido para o final da fila.`);
+
+    if (eraAtual) {
+      this.geracaoFala += 1;
+      clearTimeout(this.timerProximo);
+      this.timerProximo = null;
+      this.cancelarConfirmacao({ silencioso: true });
+      this.pararGravacaoInterna({ descartar: true });
+      try { this.pararFalaFn(); } catch { /* ignora */ }
+      if (falarProximo && this.fase !== 'pausado' && this.fase !== 'ocioso') {
+        this.iniciarBriefing();
+      } else {
+        this.render();
+      }
+    } else {
+      this.render();
+    }
+    return true;
+  }
+
+  /** Traz qualquer item da fila para o topo (prioriza imediatamente). */
+  moverParaTopoDaFila(chave, { falar = false } = {}) {
+    if (!chave) return false;
+    const alvo = this.itensTodos.find((x) => x.chave === chave) || this.itens.find((x) => x.chave === chave);
+    if (!alvo) return false;
+    this.adiados.delete(alvo.chave);
+    this.priorizados.set(alvo.chave, ++seqOrdemFila);
+    this.aplicarFiltroEOrdem(this.itensTodos.length ? this.itensTodos : this.itens, { manterAtual: false });
+    this.chaveAtual = alvo.chave;
+    avisar(`${alvo.etiqueta || alvo.nome} movido para o topo da fila.`);
+    if (falar) this.iniciarBriefing();
+    else this.render();
+    return true;
+  }
+
+  /** Navega para o item anterior da fila sem alterar a ordem. */
+  irParaAnterior({ falar = true } = {}) {
+    if (this.itens.length <= 1) {
+      avisar('Não há outro item na fila.');
+      return false;
+    }
+    const atual = this.itemAtual();
+    const idx = atual ? this.itens.findIndex((x) => x.chave === atual.chave) : 0;
+    const prevIdx = (idx - 1 + this.itens.length) % this.itens.length;
+    this.chaveAtual = this.itens[prevIdx].chave;
+    if (falar && this.fase !== 'pausado' && this.fase !== 'ocioso') this.iniciarBriefing();
+    else this.render();
+    return true;
+  }
+
+  pularAtual({ falarProximo = true } = {}) {
+    return this.moverParaFinalDaFila('', { falarProximo });
   }
 
   // -------------------------------------------------------------------------
@@ -749,12 +1008,42 @@ export class ControladorMesaChefe {
       this.render();
       return;
     }
+    if (interp.acao === 'volume_delta') {
+      this.definirVolume(this.volumeEfetivo() + Number(interp.delta || 0), { anunciar: true });
+      this.fase = 'aguardando';
+      this.render();
+      return;
+    }
+    if (interp.acao === 'volume_definir') {
+      this.definirVolume(interp.volume, { anunciar: true });
+      this.fase = 'aguardando';
+      this.render();
+      return;
+    }
+    if (interp.acao === 'mutar') {
+      if (!this.mudo) this.alternarMudo({ anunciar: true });
+      else avisar('A voz já está silenciada.');
+      this.fase = 'aguardando';
+      this.render();
+      return;
+    }
+    if (interp.acao === 'desmutar') {
+      if (this.mudo || this.volume === 0) this.alternarMudo({ anunciar: true });
+      else avisar(`Som ativo (${Math.round(this.volumeEfetivo() * 100)}%).`);
+      this.fase = 'aguardando';
+      this.render();
+      return;
+    }
     if (interp.acao === 'repetir') {
       this.iniciarBriefing();
       return;
     }
-    if (interp.acao === 'pular') {
-      this.pularAtual({ falarProximo: true });
+    if (interp.acao === 'pular' || interp.acao === 'final_fila') {
+      this.moverParaFinalDaFila('', { falarProximo: true });
+      return;
+    }
+    if (interp.acao === 'anterior') {
+      this.irParaAnterior({ falar: true });
       return;
     }
     if (interp.acao === 'pausar') {
@@ -871,6 +1160,9 @@ export class ControladorMesaChefe {
       // Se tratou o item atual, remove da fila imediatamente (otimista)
       if (item && acao !== 'caixa') {
         this.tratados.add(item.chave);
+        this.adiados.delete(item.chave);
+        this.priorizados.delete(item.chave);
+        this.itensTodos = this.itensTodos.filter((x) => x.chave !== item.chave);
         this.itens = this.itens.filter((x) => x.chave !== item.chave);
         this.chaveAtual = this.itens[0] ? this.itens[0].chave : '';
         emitir('orq-estado');
@@ -947,7 +1239,45 @@ export class ControladorMesaChefe {
           resposta: interp.acao === 'responder_duvida_opcao' ? (interp.opcaoRotulo || interp.texto) : interp.texto,
         });
       }
-      return `Dúvida de ${item.nome} respondida`;
+      return `Dúvida de ${item.etiqueta || item.nome} respondida`;
+    }
+
+    if (interp.acao === 'descartar_duvida') {
+      const viaOrq = () => api.orqDescartarDuvida(item.id);
+      const corpoV1 = item.resumoS24
+        ? { resumo: item.resumoS24, ...(item.vistoAteEventoId ? { visto_ate_evento_id: item.vistoAteEventoId } : {}), origem_entrada: 'app' }
+        : {};
+      const viaV1 = () => chamar(`/api/v1/por-ti/duvidas/${enc(item.id)}/descartar`, {
+        metodo: 'POST',
+        corpo: corpoV1,
+        chave: novaChave(),
+      });
+      const preferirV1 = item.origemApi === 'v1';
+      try {
+        try {
+          await (preferirV1 ? viaV1() : viaOrq());
+        } catch (e) {
+          if (e && e.status === 404) await (preferirV1 ? viaOrq() : viaV1());
+          else throw e;
+        }
+      } catch (e) {
+        if (!(e && (e.status === 404 || e.status === 409))) throw e;
+      }
+      return `Dúvida de ${item.etiqueta || item.nome} descartada`;
+    }
+
+    if (interp.acao === 'concluir_espera') {
+      const cidNum = Number(item.conversaId);
+      const url = Number.isInteger(cidNum) && cidNum > 0
+        ? `/api/orq/conversas/${enc(cidNum)}/concluir`
+        : (item.sessao ? `/api/v1/sessoes/${enc(item.sessao)}/concluir` : '');
+      if (!url) throw new ErroApi(400, { codigo: 'mesa.conversa_invalida', mensagem: 'Conversa inválida para concluir.' });
+      try {
+        await chamar(url, { metodo: 'POST', corpo: {}, chave: novaChave() });
+      } catch (e) {
+        if (!(e && (e.status === 404 || e.status === 409))) throw e;
+      }
+      return `${item.etiqueta || item.nome} concluído`;
     }
 
     if (interp.acao === 'conferir') {
@@ -960,7 +1290,7 @@ export class ControladorMesaChefe {
         corpo: { ids: [cidNum] },
         chave: novaChave(),
       });
-      return `${item.nome} marcado como conferido`;
+      return `${item.etiqueta || item.nome} marcado como conferido`;
     }
 
     if (interp.acao === 'responder_chat') {
@@ -1025,6 +1355,7 @@ export class ControladorMesaChefe {
 
   alternarModo3d() {
     this.modo3d = !this.modo3d;
+    this.persistirPrefs();
     if (!this.modo3d && this.palco3d) {
       try { this.palco3d.destruir(); } catch { /* ignora */ }
       this.palco3d = null;
@@ -1080,6 +1411,9 @@ export class ControladorMesaChefe {
     this.canvasMic = null;
     this.elProgConfirmar = null;
     this.elTempoConfirmar = null;
+    this.elVolSlider = null;
+    this.elVolPct = null;
+    this.elBtMudo = null;
 
     const atual = this.itemAtual();
 
@@ -1098,9 +1432,44 @@ export class ControladorMesaChefe {
       title: 'Alternar entre escuta automática (mãos livres) e toque para falar',
     }, () => {
       this.maosLivres = !this.maosLivres;
+      this.persistirPrefs();
       avisar(this.maosLivres ? 'Mãos livres ligado: abre o microfone após cada agente.' : 'Toque para falar ligado.');
       this.render();
     });
+
+    // Controle de volume ao vivo + mudo
+    const pctVol = Math.round(this.volumeEfetivo() * 100);
+    const mudoVis = this.mudo || pctVol === 0;
+    const btMudo = h('button.botao.fantasma.pequeno.icone.mc-bt-mudo', {
+      type: 'button',
+      'data-acao': 'mc-mudo',
+      'aria-pressed': mudoVis ? 'true' : 'false',
+      'aria-label': mudoVis ? 'Ativar som da Mesa do Chefe (M)' : 'Silenciar voz da Mesa do Chefe (M)',
+      title: mudoVis ? 'Ativar som (M)' : 'Silenciar voz (M)',
+    }, mudoVis ? iconeMudo(16) : iconeVolume(16));
+    btMudo.addEventListener('click', () => this.alternarMudo({ anunciar: false }));
+
+    const sliderVol = h('input.mc-vol-slider', {
+      type: 'range',
+      min: '0',
+      max: '100',
+      step: '5',
+      value: String(pctVol),
+      'data-acao': 'mc-volume',
+      'aria-label': 'Volume da voz da Mesa do Chefe',
+      title: 'Volume da voz ([ / ])',
+    });
+    sliderVol.value = String(pctVol);
+    sliderVol.addEventListener('input', () => {
+      const n = Number(sliderVol.value);
+      if (Number.isFinite(n)) this.definirVolume(n / 100, { renderizar: false });
+    });
+
+    const pctEl = h('span.mc-vol-pct.mono', { 'aria-hidden': 'true' }, `${pctVol}%`);
+    this.elBtMudo = btMudo;
+    this.elVolSlider = sliderVol;
+    this.elVolPct = pctEl;
+    const grupoVol = h('div.mc-vol-grupo', { role: 'group', 'aria-label': 'Volume da voz' }, btMudo, sliderVol, pctEl);
 
     const btVel = botao(formatarVelocidade(this.velocidade), {
       classe: 'fantasma pequeno mc-bt-vel',
@@ -1109,6 +1478,8 @@ export class ControladorMesaChefe {
       rotuloAria: `Velocidade ${formatarVelocidade(this.velocidade)}. Trocar velocidade`,
     }, () => {
       this.velocidade = proximaVelocidade(this.velocidade);
+      definirVelocidadeNarrador(this.velocidade);
+      this.persistirPrefs();
       this.render();
     });
 
@@ -1134,7 +1505,7 @@ export class ControladorMesaChefe {
           h('span.mc-status', { 'data-fase': this.fase, role: 'status', 'aria-live': 'polite' }, this.rotuloFase()),
         ),
       ),
-      h('div.mc-cab-acoes', bt3d, btModo, btVel, btAtualizar, btFechar),
+      h('div.mc-cab-acoes', grupoVol, btVel, bt3d, btModo, btAtualizar, btFechar),
     );
 
     const alerta = this.mensagemErro
@@ -1264,6 +1635,41 @@ export class ControladorMesaChefe {
       )
       : null;
 
+    const btCopiarId = (atual.conversaId || atual.sessao)
+      ? (() => {
+        const idTxt = atual.conversaId ? `#${atual.conversaId}` : atual.sessao.slice(0, 8);
+        const idCopia = atual.conversaId ? `#${atual.conversaId}` : atual.sessao;
+        return botao(idTxt, {
+          classe: 'fantasma pequeno mono mc-bt-id',
+          'data-acao': 'mc-copiar-id',
+          title: `Copiar ${idCopia}`,
+          rotuloAria: `Copiar identificador ${idCopia}`,
+        }, async () => {
+          const ok = await copiarTextoSeguro(idCopia);
+          avisar(ok ? `ID ${idCopia} copiado.` : `Não deu para copiar ${idCopia}.`, !ok);
+        });
+      })()
+      : null;
+
+    const btDescartar = atual.tipo === 'duvida'
+      ? (() => {
+        const bt = h('button.botao.fantasma.pequeno.mc-bt-descartar', {
+          type: 'button',
+          'data-acao': 'mc-descartar',
+          title: 'Descartar esta dúvida',
+          'aria-label': `Descartar dúvida de ${atual.etiqueta || atual.nome}`,
+        }, iconeLixeira(15), h('span', 'Descartar'));
+        bt.addEventListener('click', () => {
+          this.abrirConfirmacao({
+            acao: 'descartar_duvida',
+            texto: 'Descartar dúvida',
+            rotuloDestino: `Descartar dúvida de ${atual.etiqueta || atual.nome}`,
+          }, atual);
+        });
+        return bt;
+      })()
+      : null;
+
     const btAbrirChat = atual.sessao
       ? botao('Abrir chat', {
         classe: 'fantasma pequeno',
@@ -1286,9 +1692,15 @@ export class ControladorMesaChefe {
       })
       : null;
 
+    const mostrarSlugSeparado = Boolean(
+      atual.funcionarioSlug
+      && atual.nome.toLowerCase() !== `@${atual.funcionarioSlug}`.toLowerCase()
+      && atual.nome.toLowerCase() !== atual.funcionarioSlug.toLowerCase(),
+    );
+
     const metaPartes = [
-      atual.slug && atual.nome.toLowerCase() !== atual.slug.toLowerCase() ? `@${atual.slug}` : '',
       atual.cargo,
+      atual.modeloCurto,
       atual.area,
       atual.criadoEm ? tempoRelativo(new Date(atual.criadoEm).toISOString()) : '',
     ].filter(Boolean);
@@ -1299,11 +1711,13 @@ export class ControladorMesaChefe {
         h('div.mc-item-id',
           h('div.mc-item-nome-linha',
             h('strong.mc-item-nome', atual.nome),
+            mostrarSlugSeparado ? h('span.mc-item-slug.mono', `@${atual.funcionarioSlug}`) : null,
             h('span', { classe: seloCls }, seloTxt),
+            atual.adiado ? h('span.selo.mc-selo-adiado', 'Final da fila') : null,
           ),
           metaPartes.length ? h('div.mc-item-meta', metaPartes.join(' · ')) : null,
         ),
-        h('div.mc-item-cab-acoes', btAbrirAbaCritica, btAbrirChat),
+        h('div.mc-item-cab-acoes', btCopiarId, btDescartar, btAbrirAbaCritica, btAbrirChat),
       ),
       titEl,
       corpoEl,
@@ -1446,13 +1860,35 @@ export class ControladorMesaChefe {
         }, () => this.abrirConfirmacao({
           acao: 'conferir',
           texto: 'Conferido',
-          rotuloDestino: `Marcar concluído de ${atual.nome} como conferido`,
+          rotuloDestino: `Marcar concluído de ${atual.etiqueta || atual.nome} como conferido`,
+        }, atual)));
+      }
+      if (atual && atual.tipo === 'esperando_ok') {
+        acoesSec.push(botao('Concluir', {
+          classe: 'pequeno',
+          'data-acao': 'mc-concluir-direto',
+        }, () => this.abrirConfirmacao({
+          acao: 'concluir_espera',
+          texto: 'Concluir',
+          rotuloDestino: `Concluir conversa de ${atual.etiqueta || atual.nome}`,
         }, atual)));
       }
       if (atual && this.itens.length > 1) {
-        const btPul = h('button.botao.fantasma.pequeno', { type: 'button', 'data-acao': 'mc-pular' }, iconePular(16), h('span', 'Próximo'));
-        btPul.addEventListener('click', () => this.pularAtual({ falarProximo: true }));
-        acoesSec.push(btPul);
+        const btAnt = h('button.botao.fantasma.pequeno', {
+          type: 'button',
+          'data-acao': 'mc-anterior',
+          title: 'Voltar para o item anterior da fila',
+        }, iconeAnterior(16), h('span', 'Anterior'));
+        btAnt.addEventListener('click', () => this.irParaAnterior({ falar: true }));
+        acoesSec.push(btAnt);
+
+        const btFim = h('button.botao.fantasma.pequeno', {
+          type: 'button',
+          'data-acao': 'mc-final-fila',
+          title: 'Mover esta tarefa para o final da fila e avançar',
+        }, iconeFinalFila(16), h('span', 'Final da fila'));
+        btFim.addEventListener('click', () => this.moverParaFinalDaFila('', { falarProximo: true }));
+        acoesSec.push(btFim);
       }
     }
 
@@ -1502,7 +1938,7 @@ export class ControladorMesaChefe {
       ? (this.maosLivres
         ? 'Fale normalmente. Ao ficar 2 s em silêncio, transcreve e mostra 3 s antes de enviar.'
         : 'Gravando. Toque em "Enviar fala agora" ou aperte Espaço ao terminar.')
-      : 'Comandos de voz: "conferido", "próximo", "repetir", "pausar" ou "caixa: seu pedido".';
+      : 'Voz: "conferido", "final da fila", "anterior", "repetir", "descartar", "volume 50%", "mudo" ou "caixa: pedido".';
 
     return h('section.cartao.mc-dock', { 'aria-label': 'Controles de voz' },
       h('div.mc-dock-topo', btPrincipal, canvas, h('div.mc-dock-sec', acoesSec)),
@@ -1512,18 +1948,51 @@ export class ControladorMesaChefe {
   }
 
   renderLateral(atual) {
+    const totalTodos = this.itensTodos.length;
+    const qtdDuv = this.itensTodos.filter((x) => x.tipo === 'duvida').length;
+    const qtdConc = this.itensTodos.filter((x) => x.tipo === 'concluido').length;
+    const filtros = [
+      ['todos', `Todos (${totalTodos})`],
+      ['duvida', `Dúvidas (${qtdDuv})`],
+      ['concluido', `Concluídos (${qtdConc})`],
+    ];
+    const barraFiltros = h('div.mc-fila-filtros', { role: 'group', 'aria-label': 'Filtrar fila por tipo' },
+      ...filtros.map(([id, rot]) => botao(rot, {
+        classe: 'fantasma pequeno mc-filtro-bt',
+        'data-acao': `mc-filtro-${id}`,
+        'aria-pressed': this.filtroTipo === id ? 'true' : 'false',
+      }, () => this.definirFiltroTipo(id))),
+      this.contagens.esperandoOk > 0 || this.escopo === ESCOPOS_MESA.COM_ESPERANDO_OK
+        ? botao(`Esperando (${this.contagens.esperandoOk})`, {
+          classe: 'fantasma pequeno mc-filtro-bt',
+          'data-acao': 'mc-incluir-esperando',
+          'aria-pressed': this.escopo === ESCOPOS_MESA.COM_ESPERANDO_OK ? 'true' : 'false',
+          title: 'Incluir ou ocultar conversas aguardando resposta',
+        }, () => this.alternarIncluirEsperando())
+        : null,
+    );
+
     const itensFila = this.itens.length
-      ? h('ul.mc-fila', this.itens.map((it) => {
+      ? h('ul.mc-fila', this.itens.map((it, idx) => {
         const ativo = atual && atual.chave === it.chave;
+        const quem = it.etiqueta || it.nome;
+        const ehPrimeiro = idx === 0;
+        const ehUltimo = idx === this.itens.length - 1;
+        const seloTipoCls = it.tipo === 'duvida' ? 'selo vez' : it.tipo === 'concluido' ? 'selo ok' : 'selo';
+        const seloTipoTxt = it.tipo === 'duvida' ? 'Dúvida' : it.tipo === 'concluido' ? 'Concluído' : it.tipo === 'esperando_ok' ? 'Esperando' : 'Aviso';
+
         const bt = h('button.mc-fila-item', {
           type: 'button',
           'aria-current': ativo ? 'true' : 'false',
           'data-fila-chave': it.chave,
         },
           h('span.mc-fila-topo',
-            h('strong.mc-fila-nome', it.nome),
-            h('span', { classe: it.tipo === 'duvida' ? 'selo vez' : it.tipo === 'concluido' ? 'selo ok' : 'selo' },
-              it.tipo === 'duvida' ? 'Dúvida' : it.tipo === 'concluido' ? 'Concluído' : 'Aviso'),
+            h('strong.mc-fila-nome', quem),
+            h('span.mc-fila-selos',
+              it.adiado ? h('span.selo.mc-selo-adiado', 'Final') : null,
+              it.priorizado && !it.adiado ? h('span.selo.mc-selo-topo', 'Topo') : null,
+              h('span', { classe: seloTipoCls }, seloTipoTxt),
+            ),
           ),
           (() => {
             const sp = h('span.mc-fila-tit');
@@ -1532,9 +2001,42 @@ export class ControladorMesaChefe {
           })(),
         );
         bt.addEventListener('click', () => this.selecionarItem(it.chave, { falar: true }));
-        return h('li', bt);
+
+        const acoesItem = [];
+        if (this.itens.length > 1) {
+          if (!ehPrimeiro) {
+            const btTopo = h('button.botao.fantasma.pequeno.icone.mc-fila-acao', {
+              type: 'button',
+              'data-acao': 'mc-item-topo',
+              'data-fila-alvo': it.chave,
+              title: `Trazer ${quem} para o topo da fila`,
+              'aria-label': `Trazer ${quem} para o topo da fila`,
+            }, iconeTopoFila(14));
+            btTopo.addEventListener('click', (e) => {
+              e.stopPropagation();
+              this.moverParaTopoDaFila(it.chave, { falar: false });
+            });
+            acoesItem.push(btTopo);
+          }
+          if (!ehUltimo || !it.adiado) {
+            const btFinal = h('button.botao.fantasma.pequeno.icone.mc-fila-acao', {
+              type: 'button',
+              'data-acao': 'mc-item-final-fila',
+              'data-fila-alvo': it.chave,
+              title: `Mover ${quem} para o final da fila`,
+              'aria-label': `Mover ${quem} para o final da fila`,
+            }, iconeFinalFila(14));
+            btFinal.addEventListener('click', (e) => {
+              e.stopPropagation();
+              this.moverParaFinalDaFila(it.chave, { falarProximo: ativo });
+            });
+            acoesItem.push(btFinal);
+          }
+        }
+
+        return h('li.mc-fila-linha', bt, acoesItem.length ? h('div.mc-fila-acoes', acoesItem) : null);
       }))
-      : h('p.texto-2.mc-fila-vazia', 'Nenhum agente esperando na fila.');
+      : h('p.texto-2.mc-fila-vazia', totalTodos > 0 ? 'Nenhum item neste filtro.' : 'Nenhum agente esperando na fila.');
 
     const histEl = this.historico.length
       ? h('ul.mc-hist', this.historico.slice(0, 8).map((reg) => h('li.mc-hist-item',
@@ -1549,6 +2051,7 @@ export class ControladorMesaChefe {
           h('h2', 'Na fila'),
           h('span.contador-aba', String(this.itens.length)),
         ),
+        barraFiltros,
         itensFila,
       ),
       h('section.cartao.mc-lat-sec',
@@ -1645,6 +2148,7 @@ export function ligarMesaChefe(doc = typeof document !== 'undefined' ? document 
     ouvir('n3a-porti', () => atualizarBadgesMesa(doc));
     ouvir('contador', () => atualizarBadgesMesa(doc));
     ouvir('estado-limpo', () => {
+      ordemFilaPorArea.clear();
       fecharMesaChefe();
       atualizarBadgesMesa(doc);
     });

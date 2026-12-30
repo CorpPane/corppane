@@ -3,7 +3,17 @@
 // da fala da pessoa para responder dúvida, chat, marcar conferido ou mandar pra Caixa.
 // CSP C-8 / TW-16: 0 bytes na Faixa 1, sem eval, sem console.*, sem localStorage.
 
-import { txt } from '../util.js';
+import { txt, nomeAgente, rotuloAgenteModelo } from '../util.js';
+
+const PROVEDORES_MODELO = new Set([
+  'antigravity', 'claude', 'codex', 'gemini', 'opencode', 'deepseek', 'grok',
+  'cursor', 'mcp', 'openrouter', 'openai', 'anthropic', 'google',
+]);
+
+const ORIGENS_GENERICAS = new Set([
+  'sistema', 'orquestrador', 'rotina', 'app', 'aplicativo', 'pessoa',
+  'colega', 'mesa', 'usuario', 'portal', 'duvida', 'envio', 'subir',
+]);
 
 export const ESCOPOS_MESA = Object.freeze({
   DUVIDAS_CONCLUIDOS: 'duvidas_concluidos',
@@ -36,9 +46,51 @@ const COMANDOS_PULAR = new Set([
   'deixa pra depois', 'deixar pra depois', 'vai pro proximo', 'pode pular', 'avancar', 'avanca',
 ]);
 
+const COMANDOS_FINAL_FILA = new Set([
+  'final da fila', 'fim da fila', 'mover para o final', 'mover pro final', 'mover para o fim',
+  'mover pro fim', 'mover para o final da fila', 'mover pro final da fila', 'jogar pro final',
+  'joga pro final', 'jogar para o final', 'jogar pro final da fila', 'mandar pro final',
+  'manda pro final', 'mandar para o final', 'mandar pro final da fila', 'vai pro final',
+  'vai pro final da fila', 'colocar no final', 'coloca no final', 'colocar no final da fila',
+  'deixar por ultimo', 'deixa por ultimo', 'por ultimo', 'adiar', 'adia',
+]);
+
+const COMANDOS_ANTERIOR = new Set([
+  'anterior', 'voltar', 'volta', 'item anterior', 'tarefa anterior', 'agente anterior',
+  'volta um', 'voltar um',
+]);
+
 const COMANDOS_PAUSAR = new Set([
   'pausar', 'pausa', 'pause', 'parar', 'para', 'silencio', 'espera ai', 'calma', 'segura',
 ]);
+
+const COMANDOS_VOL_MAIS = new Set([
+  'aumentar volume', 'aumenta o volume', 'aumenta volume', 'subir volume', 'sobe o volume',
+  'sobe volume', 'mais alto', 'volume mais alto', 'fala mais alto',
+]);
+
+const COMANDOS_VOL_MENOS = new Set([
+  'baixar volume', 'baixa o volume', 'baixa volume', 'diminuir volume', 'diminui o volume',
+  'diminui volume', 'abaixar volume', 'abaixa o volume', 'abaixa volume', 'mais baixo',
+  'volume mais baixo', 'fala mais baixo',
+]);
+
+const COMANDOS_MUTAR = new Set([
+  'mutar', 'mudo', 'silenciar', 'silencia', 'tirar o som', 'tira o som', 'desligar som',
+  'desliga o som', 'sem som', 'deixar mudo',
+]);
+
+const COMANDOS_DESMUTAR = new Set([
+  'desmutar', 'ativar som', 'ativa o som', 'ligar som', 'liga o som', 'voltar som',
+  'volta o som', 'tirar do mudo', 'tira do mudo', 'com som',
+]);
+
+const COMANDOS_DESCARTAR = new Set([
+  'descartar', 'descarta', 'descarte', 'descartar duvida', 'descarta duvida',
+  'descartar essa duvida', 'dispensar', 'dispensa', 'ignorar', 'ignora',
+]);
+
+const RE_VOLUME_PCT = /^(?:colocar?\s+|definir?\s+|ajustar?\s+|deixar?\s+|por\s+|botar?\s+)?(?:o\s+)?volume\s+(?:em\s+|para\s+|pra\s+|no\s+)?(\d{1,3})\s*(?:%|por\s*cento)?$/;
 
 const COMANDOS_CONFERIR = new Set([
   'ok', 'okay', 'conferido', 'conferir', 'marcar conferido', 'marcar como conferido',
@@ -128,27 +180,173 @@ function normalizarTsMs(v) {
   return 0;
 }
 
-function mapaFuncionarios(lista) {
-  const mapa = new Map();
-  for (const f of Array.isArray(lista) ? lista : []) {
-    if (!f || typeof f !== 'object') continue;
-    const sl = txt(f.slug || f.identificador).replace(/^@/, '').toLowerCase();
-    if (sl) mapa.set(sl, f);
-  }
-  return mapa;
+function limparSlug(valor) {
+  return txt(valor).replace(/^@+/, '').trim().toLowerCase();
 }
 
-function resolverAgenteInfo({ slugBruto, nomeBruto, agenteBruto, modeloBruto, mapaFunc }) {
-  const slug = txt(slugBruto).replace(/^@/, '').trim();
-  const func = slug ? mapaFunc.get(slug.toLowerCase()) : null;
-  const nome = txt((func && func.nome) || nomeBruto || (slug ? `@${slug}` : '') || agenteBruto, 'Agente');
-  const cargo = txt(func && (func.cargo || func.especialidade));
+function idNumValido(v) {
+  if (v === null || v === undefined || v === '') return 0;
+  const n = Number(String(v).replace(/^#+/, '').trim());
+  return Number.isInteger(n) && n > 0 ? n : 0;
+}
+
+function construirIndiceFuncionarios(funcionarios, orqEstado, sessoesLista) {
+  const porId = new Map();
+  const porSlug = new Map();
+  const registrar = (f) => {
+    if (!f || typeof f !== 'object') return;
+    const sl = limparSlug(f.slug || f.identificador);
+    const id = idNumValido(f.id ?? f.funcionario_id);
+    const prev = (sl && porSlug.get(sl)) || (id && porId.get(id)) || {};
+    const mesclado = {
+      id: id || prev.id || 0,
+      slug: sl || prev.slug || '',
+      nome: txt(f.nome || prev.nome).trim(),
+      cargo: txt(f.cargo || f.especialidade || prev.cargo).trim(),
+    };
+    if (mesclado.slug) porSlug.set(mesclado.slug, mesclado);
+    if (mesclado.id) porId.set(mesclado.id, mesclado);
+  };
+  if (orqEstado && Array.isArray(orqEstado.funcionarios)) {
+    for (const f of orqEstado.funcionarios) registrar(f);
+  }
+  if (Array.isArray(funcionarios)) {
+    for (const f of funcionarios) registrar(f);
+  }
+  for (const s of sessoesLista) {
+    if (s && s.funcionario && typeof s.funcionario === 'object') registrar(s.funcionario);
+  }
+  return { porId, porSlug };
+}
+
+function extrairFuncDeObjeto(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  const sl = limparSlug(obj.slug || obj.identificador);
+  const id = idNumValido(obj.id ?? obj.funcionario_id);
+  const nome = txt(obj.nome).trim();
+  const cargo = txt(obj.cargo || obj.especialidade).trim();
+  if (!sl && !id && !nome) return null;
+  return { id, slug: sl, nome, cargo };
+}
+
+function resolverAgenteInfo({ item = null, conv = null, ses = null, indiceFunc }) {
+  const porId = (indiceFunc && indiceFunc.porId) || new Map();
+  const porSlug = (indiceFunc && indiceFunc.porSlug) || new Map();
+  const sesOrq = ses && ses.orq && typeof ses.orq === 'object' ? ses.orq : null;
+
+  // 1) Objeto funcionário direto em item, conversa ou sessão
+  let funcObj = (item && typeof item.funcionario === 'object' ? extrairFuncDeObjeto(item.funcionario) : null)
+    || (conv && typeof conv.funcionario === 'object' ? extrairFuncDeObjeto(conv.funcionario) : null)
+    || (ses && typeof ses.funcionario === 'object' ? extrairFuncDeObjeto(ses.funcionario) : null);
+
+  // 2) Lookup por funcionario_id numérico (formato padrão de /api/orq/estado)
+  const candIds = [
+    item && item.funcionario_id,
+    conv && conv.funcionario_id,
+    ses && ses.funcionario_id,
+    sesOrq && sesOrq.funcionario_id,
+    funcObj && funcObj.id,
+  ];
+  let funcCad = null;
+  for (const cid of candIds) {
+    const num = idNumValido(cid);
+    if (num && porId.has(num)) {
+      funcCad = porId.get(num);
+      break;
+    }
+  }
+
+  // 3) Lookup por slug explícito de funcionário
+  const candSlugs = [
+    funcObj && funcObj.slug,
+    funcCad && funcCad.slug,
+    item && typeof item.funcionario === 'string' ? item.funcionario : '',
+    item && item.funcionario_slug,
+    conv && typeof conv.funcionario === 'string' ? conv.funcionario : '',
+    conv && conv.funcionario_slug,
+    ses && typeof ses.funcionario === 'string' ? ses.funcionario : '',
+    ses && ses.funcionario_slug,
+    sesOrq && sesOrq.funcionario_slug,
+  ];
+  let slugFunc = '';
+  for (const bruto of candSlugs) {
+    const sl = limparSlug(bruto);
+    if (!sl) continue;
+    if (porSlug.has(sl)) {
+      funcCad = funcCad || porSlug.get(sl);
+      slugFunc = funcCad.slug || sl;
+      break;
+    }
+    if (!PROVEDORES_MODELO.has(sl) && !ORIGENS_GENERICAS.has(sl)) {
+      slugFunc = sl;
+      break;
+    }
+  }
+
+  // 4) Fallback em `origem` somente quando corresponde a um funcionário real (nunca motor/provedor)
+  if (!slugFunc && item && item.origem) {
+    const orig = limparSlug(item.origem);
+    if (orig && porSlug.has(orig)) {
+      funcCad = funcCad || porSlug.get(orig);
+      slugFunc = funcCad.slug || orig;
+    } else if (orig && !PROVEDORES_MODELO.has(orig) && !ORIGENS_GENERICAS.has(orig)) {
+      slugFunc = orig;
+    }
+  }
+
+  const agenteBruto = txt(
+    (item && item.agente) || (conv && conv.agente) || (ses && ses.agente),
+  ).trim();
+  const modeloBruto = txt(
+    (item && item.modelo) || (conv && conv.modelo) || (ses && ses.modelo),
+  ).trim();
+
+  // 5) Último check: se `agente` for na verdade um slug cadastrado de funcionário
+  if (!slugFunc && agenteBruto) {
+    const agSl = limparSlug(agenteBruto);
+    if (agSl && porSlug.has(agSl)) {
+      funcCad = porSlug.get(agSl);
+      slugFunc = funcCad.slug || agSl;
+    }
+  }
+
+  if (slugFunc && !funcCad && porSlug.has(slugFunc)) {
+    funcCad = porSlug.get(slugFunc);
+  }
+
+  const provedorLimpo = limparSlug(agenteBruto);
+  const nomeFunc = txt(
+    (funcCad && funcCad.nome)
+    || (funcObj && funcObj.nome)
+    || (item && item.funcionario_nome)
+    || (conv && conv.funcionario_nome),
+  ).trim();
+  const cargo = txt(
+    (funcCad && funcCad.cargo)
+    || (funcObj && funcObj.cargo),
+  ).trim();
+
+  const rotMod = agenteBruto || modeloBruto ? rotuloAgenteModelo(agenteBruto, modeloBruto) : { texto: '', dica: '' };
+  const temFuncionario = Boolean(slugFunc);
+  const etiqueta = temFuncionario
+    ? `@${slugFunc}`
+    : (nomeFunc || (agenteBruto ? nomeAgente(agenteBruto) : 'Agente'));
+  const nome = nomeFunc || etiqueta;
+  const nomeFalado = nomeFunc && !nomeFunc.startsWith('@')
+    ? nomeFunc
+    : (temFuncionario ? slugFunc.replace(/[-_]+/g, ' ') : nome);
+
   return {
-    slug: slug || txt(agenteBruto, 'agente'),
+    funcionarioSlug: slugFunc,
+    slug: slugFunc || provedorLimpo || 'agente',
+    etiqueta,
     nome,
+    nomeFalado,
     cargo,
-    agente: txt(agenteBruto),
-    modelo: txt(modeloBruto),
+    agente: agenteBruto,
+    modelo: modeloBruto,
+    modeloCurto: rotMod.texto,
+    modeloDica: rotMod.dica,
   };
 }
 
@@ -189,6 +387,26 @@ function resolverSessaoParaConversa(conversaId, sessaoDireta, sessoesLista, conv
   return '';
 }
 
+function normalizarMapaOrdem(entrada) {
+  const mapa = new Map();
+  if (!entrada) return mapa;
+  if (entrada instanceof Map) {
+    let i = 1;
+    for (const [k, v] of entrada.entries()) {
+      const chave = String(k || '').trim();
+      if (!chave) continue;
+      mapa.set(chave, Number.isFinite(Number(v)) ? Number(v) : i++);
+    }
+    return mapa;
+  }
+  let i = 1;
+  for (const k of entrada) {
+    const chave = String(k || '').trim();
+    if (chave) mapa.set(chave, i++);
+  }
+  return mapa;
+}
+
 /**
  * Monta a fila unificada do Modo Mesa do Chefe a partir dos dados já carregados no CorpPane.
  * Retorna `{ itens, contagens: { duvidas, concluidos, esperandoOk, subir, envios } }`.
@@ -202,19 +420,47 @@ export function coletarFilaMesa({
   escopo = ESCOPOS_MESA.DUVIDAS_CONCLUIDOS,
   tratados = new Set(),
   pulados = new Set(),
+  adiados = null,
+  priorizados = null,
 } = {}) {
-  const mapaFunc = mapaFuncionarios(funcionarios);
   const sessoesLista = sessoes instanceof Map
     ? [...sessoes.values()].filter(Boolean)
     : (Array.isArray(sessoes) ? sessoes.filter(Boolean) : []);
+  const indiceFunc = construirIndiceFuncionarios(funcionarios, orqEstado, sessoesLista);
   const conversasOrq = orqEstado && Array.isArray(orqEstado.conversas) ? orqEstado.conversas.filter(Boolean) : [];
   const entregasOrq = orqEstado && Array.isArray(orqEstado.entregas) ? orqEstado.entregas.filter(Boolean) : [];
   const duvidasOrq = orqEstado && Array.isArray(orqEstado.duvidas) ? orqEstado.duvidas.filter(Boolean) : [];
 
+  const mapaAdiados = normalizarMapaOrdem(adiados || pulados);
+  const mapaPriorizados = normalizarMapaOrdem(priorizados);
+
   const convPorId = new Map();
+  const convPorSessao = new Map();
   for (const c of conversasOrq) {
-    if (c && c.id !== undefined && c.id !== null) convPorId.set(String(c.id), c);
+    if (!c) continue;
+    if (c.id !== undefined && c.id !== null) convPorId.set(String(c.id), c);
+    if (typeof c.sessao === 'string' && c.sessao.trim()) convPorSessao.set(c.sessao.trim(), c);
   }
+
+  const sesPorId = new Map();
+  const sesPorConvId = new Map();
+  for (const s of sessoesLista) {
+    if (!s) continue;
+    if (typeof s.sessao === 'string' && s.sessao.trim()) sesPorId.set(s.sessao.trim(), s);
+    const ocid = s.orq && s.orq.conversa_id !== undefined && s.orq.conversa_id !== null
+      ? String(s.orq.conversa_id).trim()
+      : '';
+    if (ocid && ocid !== '0') sesPorConvId.set(ocid, s);
+  }
+
+  const acharConvESes = (conversaId, sessaoDireta) => {
+    const cid = conversaId !== undefined && conversaId !== null ? String(conversaId).trim() : '';
+    const sidDireta = typeof sessaoDireta === 'string' ? sessaoDireta.trim() : '';
+    const conv = (cid && convPorId.get(cid)) || (sidDireta && convPorSessao.get(sidDireta)) || null;
+    const sessao = resolverSessaoParaConversa(cid || (conv && conv.id), sidDireta || (conv && conv.sessao), sessoesLista, conversasOrq);
+    const ses = (sessao && sesPorId.get(sessao)) || (cid && sesPorConvId.get(cid)) || null;
+    return { conv, ses, sessao };
+  };
 
   const duvidas = [];
   const duvidasVistas = new Set();
@@ -227,23 +473,18 @@ export function coletarFilaMesa({
     const chave = `duvida:${id}`;
     if (tratados.has(chave) || duvidasVistas.has(id)) continue;
     duvidasVistas.add(id);
-    const conv = d.conversa_id !== undefined && d.conversa_id !== null ? convPorId.get(String(d.conversa_id)) : null;
-    const info = resolverAgenteInfo({
-      slugBruto: d.funcionario || d.funcionario_slug || (conv && conv.funcionario) || d.origem || d.agente,
-      nomeBruto: d.funcionario_nome || (conv && conv.funcionario_nome),
-      agenteBruto: d.agente || (conv && conv.agente),
-      modeloBruto: d.modelo || (conv && conv.modelo),
-      mapaFunc,
-    });
-    const sessao = resolverSessaoParaConversa(d.conversa_id, d.sessao, sessoesLista, conversasOrq);
+    const { conv, ses, sessao } = acharConvESes(d.conversa_id, d.sessao);
+    const info = resolverAgenteInfo({ item: d, conv, ses, indiceFunc });
+    const adiado = mapaAdiados.has(chave);
     duvidas.push({
       chave,
       tipo: 'duvida',
       origemApi: 'v1',
       id,
-      conversaId: d.conversa_id !== undefined && d.conversa_id !== null ? String(d.conversa_id) : '',
+      conversaId: d.conversa_id !== undefined && d.conversa_id !== null ? String(d.conversa_id) : (conv && conv.id !== undefined ? String(conv.id) : ''),
       sessao,
-      area: txt(d.area || (conv && conv.area)),
+      area: txt(d.area || (conv && conv.area) || (ses && ses.area)),
+      area_trabalho: txt(d.area_trabalho || (conv && conv.area_trabalho)),
       titulo: txt(d.titulo || (conv && conv.titulo), 'Dúvida pendente'),
       corpo: txt(d.pergunta || d.titulo),
       contexto: txt(d.contexto),
@@ -251,7 +492,9 @@ export function coletarFilaMesa({
       resumoS24: typeof d.resumo === 'string' ? d.resumo : null,
       vistoAteEventoId: typeof d.visto_ate_evento_id === 'string' ? d.visto_ate_evento_id : null,
       criadoEm: normalizarTsMs(d.criada_em || d.criado_em),
-      pulado: pulados.has(chave),
+      pulado: adiado,
+      adiado,
+      priorizado: mapaPriorizados.has(chave),
       ...info,
     });
   }
@@ -264,23 +507,18 @@ export function coletarFilaMesa({
     const chave = `duvida:${id}`;
     if (tratados.has(chave)) continue;
     duvidasVistas.add(id);
-    const conv = d.conversa_id !== undefined && d.conversa_id !== null ? convPorId.get(String(d.conversa_id)) : null;
-    const info = resolverAgenteInfo({
-      slugBruto: d.funcionario || (conv && conv.funcionario) || d.origem,
-      nomeBruto: d.funcionario_nome || (conv && conv.funcionario_nome),
-      agenteBruto: d.agente || (conv && conv.agente),
-      modeloBruto: d.modelo || (conv && conv.modelo),
-      mapaFunc,
-    });
-    const sessao = resolverSessaoParaConversa(d.conversa_id, d.sessao, sessoesLista, conversasOrq);
+    const { conv, ses, sessao } = acharConvESes(d.conversa_id, d.sessao);
+    const info = resolverAgenteInfo({ item: d, conv, ses, indiceFunc });
+    const adiado = mapaAdiados.has(chave);
     duvidas.push({
       chave,
       tipo: 'duvida',
       origemApi: 'orq',
       id,
-      conversaId: d.conversa_id !== undefined && d.conversa_id !== null ? String(d.conversa_id) : '',
+      conversaId: d.conversa_id !== undefined && d.conversa_id !== null ? String(d.conversa_id) : (conv && conv.id !== undefined ? String(conv.id) : ''),
       sessao,
-      area: txt(d.area || (conv && conv.area)),
+      area: txt(d.area || (conv && conv.area) || (ses && ses.area)),
+      area_trabalho: txt(d.area_trabalho || (conv && conv.area_trabalho)),
       titulo: txt(d.titulo || (conv && conv.titulo), 'Dúvida pendente'),
       corpo: txt(d.pergunta || d.titulo),
       contexto: txt(d.contexto),
@@ -288,7 +526,9 @@ export function coletarFilaMesa({
       resumoS24: typeof d.resumo === 'string' ? d.resumo : null,
       vistoAteEventoId: null,
       criadoEm: normalizarTsMs(d.criada_em || d.criado_em),
-      pulado: pulados.has(chave),
+      pulado: adiado,
+      adiado,
+      priorizado: mapaPriorizados.has(chave),
       ...info,
     });
   }
@@ -305,14 +545,9 @@ export function coletarFilaMesa({
     const chave = `concluido:${cid}`;
     if (tratados.has(chave)) continue;
     concluidosVistos.add(cid);
-    const info = resolverAgenteInfo({
-      slugBruto: c.funcionario || c.funcionario_slug || c.agente,
-      nomeBruto: c.funcionario_nome,
-      agenteBruto: c.agente,
-      modeloBruto: c.modelo,
-      mapaFunc,
-    });
-    const sessao = resolverSessaoParaConversa(cid, c.sessao, sessoesLista, conversasOrq);
+    const { ses, sessao } = acharConvESes(cid, c.sessao);
+    const info = resolverAgenteInfo({ item: c, conv: c, ses, indiceFunc });
+    const adiado = mapaAdiados.has(chave);
     concluidos.push({
       chave,
       tipo: 'concluido',
@@ -320,13 +555,16 @@ export function coletarFilaMesa({
       id: cid,
       conversaId: cid,
       sessao,
-      area: txt(c.area),
+      area: txt(c.area || (ses && ses.area)),
+      area_trabalho: txt(c.area_trabalho),
       titulo: txt(c.titulo, 'Trabalho concluído'),
       corpo: txt(c.resumo || c.ultimo_resumo || c.titulo),
       contexto: '',
       opcoes: [],
-      criadoEm: normalizarTsMs(c.atualizado_em || c.concluida_em || c.criado_em),
-      pulado: pulados.has(chave),
+      criadoEm: normalizarTsMs(c.atualizado_em || c.concluida_em || c.conferir_em || c.criado_em),
+      pulado: adiado,
+      adiado,
+      priorizado: mapaPriorizados.has(chave),
       ...info,
     });
   }
@@ -349,14 +587,9 @@ export function coletarFilaMesa({
     if (!espOk) continue;
     const chave = `esperando:${cid}`;
     if (tratados.has(chave)) continue;
-    const info = resolverAgenteInfo({
-      slugBruto: c.funcionario || c.funcionario_slug || c.agente,
-      nomeBruto: c.funcionario_nome,
-      agenteBruto: c.agente,
-      modeloBruto: c.modelo,
-      mapaFunc,
-    });
-    const sessao = resolverSessaoParaConversa(cid, c.sessao, sessoesLista, conversasOrq);
+    const { ses, sessao } = acharConvESes(cid, c.sessao);
+    const info = resolverAgenteInfo({ item: c, conv: c, ses, indiceFunc });
+    const adiado = mapaAdiados.has(chave);
     esperandoOk.push({
       chave,
       tipo: 'esperando_ok',
@@ -364,13 +597,16 @@ export function coletarFilaMesa({
       id: cid,
       conversaId: cid,
       sessao,
-      area: txt(c.area),
+      area: txt(c.area || (ses && ses.area)),
+      area_trabalho: txt(c.area_trabalho),
       titulo: txt(c.titulo, 'Aguardando resposta'),
       corpo: txt(c.espera || c.resumo || c.titulo),
       contexto: txt(c.resumo && c.espera && c.resumo !== c.espera ? c.resumo : ''),
       opcoes: [],
       criadoEm: normalizarTsMs(c.atualizado_em || c.criado_em),
-      pulado: pulados.has(chave),
+      pulado: adiado,
+      adiado,
+      priorizado: mapaPriorizados.has(chave),
       ...info,
     });
   }
@@ -387,6 +623,7 @@ export function coletarFilaMesa({
       if (!id) continue;
       const chave = `aviso_subir:${id}`;
       if (tratados.has(chave)) continue;
+      const adiado = mapaAdiados.has(chave);
       avisosCriticos.push({
         chave,
         tipo: 'aviso_subir',
@@ -400,13 +637,20 @@ export function coletarFilaMesa({
         contexto: '',
         opcoes: [],
         criadoEm: normalizarTsMs(e.criado_em || e.atualizado_em),
-        pulado: pulados.has(chave),
+        pulado: adiado,
+        adiado,
+        priorizado: mapaPriorizados.has(chave),
         somenteClique: true,
+        funcionarioSlug: '',
         slug: 'subir',
+        etiqueta: 'Aba Subir',
         nome: 'Aba Subir',
+        nomeFalado: 'Aba Subir',
         cargo: 'Aprovação exige clique',
         agente: '',
         modelo: '',
+        modeloCurto: '',
+        modeloDica: '',
       });
     }
     for (const ev of enviosPendentes) {
@@ -414,6 +658,7 @@ export function coletarFilaMesa({
       if (!id) continue;
       const chave = `aviso_envio:${id}`;
       if (tratados.has(chave)) continue;
+      const adiado = mapaAdiados.has(chave);
       avisosCriticos.push({
         chave,
         tipo: 'aviso_envio',
@@ -427,30 +672,57 @@ export function coletarFilaMesa({
         contexto: '',
         opcoes: [],
         criadoEm: normalizarTsMs(ev.criado_em),
-        pulado: pulados.has(chave),
+        pulado: adiado,
+        adiado,
+        priorizado: mapaPriorizados.has(chave),
         somenteClique: true,
+        funcionarioSlug: '',
         slug: txt(ev.agente, 'envio'),
+        etiqueta: txt(ev.canal || 'Envio externo'),
         nome: txt(ev.canal || 'Envio externo'),
+        nomeFalado: txt(ev.canal || 'Envio externo'),
         cargo: 'Confirmação exige clique',
         agente: txt(ev.agente),
         modelo: '',
+        modeloCurto: '',
+        modeloDica: '',
       });
     }
   }
 
-  const ordenarGrupo = (arr) => [...arr].sort((a, b) => {
-    if (a.pulado !== b.pulado) return a.pulado ? 1 : -1;
+  const pesoGrupo = { duvida: 0, esperando_ok: 1, concluido: 2, aviso_subir: 3, aviso_envio: 3 };
+  const todos = [
+    ...duvidas,
+    ...(escopo === ESCOPOS_MESA.COM_ESPERANDO_OK || escopo === ESCOPOS_MESA.TUDO_PORTI
+      ? esperandoOk
+      : []),
+    ...concluidos,
+    ...avisosCriticos,
+  ];
+
+  // Ordem final:
+  // 1) Priorizados no topo (mais recente primeiro)
+  // 2) Itens normais por grupo (dúvidas -> esperando_ok -> concluídos -> avisos) e recência
+  // 3) Itens movidos para o final da fila (depois de TODOS os normais, na ordem em que foram movidos)
+  const itens = [...todos].sort((a, b) => {
+    const aAd = mapaAdiados.has(a.chave);
+    const bAd = mapaAdiados.has(b.chave);
+    if (aAd !== bAd) return aAd ? 1 : -1;
+    if (aAd && bAd) {
+      const diff = (mapaAdiados.get(a.chave) || 0) - (mapaAdiados.get(b.chave) || 0);
+      if (diff !== 0) return diff;
+    }
+    const aPr = mapaPriorizados.has(a.chave);
+    const bPr = mapaPriorizados.has(b.chave);
+    if (aPr !== bPr) return aPr ? -1 : 1;
+    if (aPr && bPr) {
+      const diff = (mapaPriorizados.get(b.chave) || 0) - (mapaPriorizados.get(a.chave) || 0);
+      if (diff !== 0) return diff;
+    }
+    const gDiff = (pesoGrupo[a.tipo] ?? 9) - (pesoGrupo[b.tipo] ?? 9);
+    if (gDiff !== 0) return gDiff;
     return b.criadoEm - a.criadoEm;
   });
-
-  const itens = [
-    ...ordenarGrupo(duvidas),
-    ...(escopo === ESCOPOS_MESA.COM_ESPERANDO_OK || escopo === ESCOPOS_MESA.TUDO_PORTI
-      ? ordenarGrupo(esperandoOk)
-      : []),
-    ...ordenarGrupo(concluidos),
-    ...ordenarGrupo(avisosCriticos),
-  ];
 
   return {
     itens,
@@ -467,7 +739,7 @@ export function coletarFilaMesa({
 /** Monta o texto falado para um item da Mesa do Chefe (curto, claro, sem markdown cru). */
 export function montarRoteiroFalado(item) {
   if (!item || typeof item !== 'object') return '';
-  const quem = txt(item.nome, 'Um agente').replace(/^@/, '');
+  const quem = txt(item.nomeFalado || item.nome, 'Um agente').replace(/^@/, '');
   const titulo = limparTextoParaFala(item.titulo, 140);
   const corpo = limparTextoParaFala(item.corpo, 620);
 
@@ -556,15 +828,45 @@ export function interpretarFalaChefe(textoOriginal, itemAtual = null) {
   }
   const norm = normalizarFala(original);
 
-  // 1) Comandos universais de controle da Mesa
+  // 1) Comandos universais de controle da Mesa (áudio e navegação)
+  if (COMANDOS_VOL_MAIS.has(norm)) {
+    return { acao: 'volume_delta', delta: 0.2, texto: original, rotuloDestino: 'Aumentar volume' };
+  }
+  if (COMANDOS_VOL_MENOS.has(norm)) {
+    return { acao: 'volume_delta', delta: -0.2, texto: original, rotuloDestino: 'Baixar volume' };
+  }
+  if (COMANDOS_MUTAR.has(norm)) {
+    return { acao: 'mutar', texto: original, rotuloDestino: 'Silenciar voz' };
+  }
+  if (COMANDOS_DESMUTAR.has(norm)) {
+    return { acao: 'desmutar', texto: original, rotuloDestino: 'Ativar voz' };
+  }
+  const mVol = RE_VOLUME_PCT.exec(norm);
+  if (mVol) {
+    const pct = Math.max(0, Math.min(100, Number(mVol[1])));
+    return { acao: 'volume_definir', volume: pct / 100, pct, texto: original, rotuloDestino: `Ajustar volume para ${pct}%` };
+  }
   if (itemAtual && COMANDOS_REPETIR.has(norm)) {
     return { acao: 'repetir', texto: original, rotuloDestino: 'Repetir leitura atual' };
+  }
+  if (itemAtual && COMANDOS_FINAL_FILA.has(norm)) {
+    return { acao: 'final_fila', texto: original, rotuloDestino: 'Mover tarefa para o final da fila' };
   }
   if (itemAtual && COMANDOS_PULAR.has(norm)) {
     return { acao: 'pular', texto: original, rotuloDestino: 'Pular para o próximo' };
   }
+  if (itemAtual && COMANDOS_ANTERIOR.has(norm)) {
+    return { acao: 'anterior', texto: original, rotuloDestino: 'Voltar para o item anterior' };
+  }
   if (COMANDOS_PAUSAR.has(norm)) {
     return { acao: 'pausar', texto: original, rotuloDestino: 'Pausar Mesa do Chefe' };
+  }
+  if (itemAtual && itemAtual.tipo === 'duvida' && COMANDOS_DESCARTAR.has(norm)) {
+    return {
+      acao: 'descartar_duvida',
+      texto: original,
+      rotuloDestino: `Descartar dúvida de ${itemAtual.etiqueta || itemAtual.nome}`,
+    };
   }
 
   // 2) Prefixo explícito para a Caixa (funciona mesmo com item aberto na mesa)

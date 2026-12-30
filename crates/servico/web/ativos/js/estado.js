@@ -51,6 +51,7 @@ const CHAVES_EXATAS = new Set([
   'nucleo.latW',
   'portal.vistaConversa',
   'portal.ocultarEmails',
+  'portal.mesaPrefs',
 ]);
 const RE_CHAVE_ABAS = /^nucleo\.abas\.v1\.[a-z0-9._-]{1,64}\.[a-z0-9-]{1,31}$/;
 const RE_CHAVE_PASTAS = /^portal\.pastas\.v1\.[a-z0-9._-]{1,64}\.[a-z0-9-]{1,31}$/;

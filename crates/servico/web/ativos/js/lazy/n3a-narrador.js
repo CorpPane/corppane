@@ -14,7 +14,50 @@ let vozVelocidadePadrao = null;
 let vozIdPadrao = '';
 let autoLerRespostas = false;
 let promConfigVoz = null;
-let audioAtivo = null; // { src, ctx, controleAbortar }
+let audioAtivo = null; // { src, ctx, gain, ctl, velocidade }
+let volumeAtual = 1;
+
+export function normalizarVolume(v, padrao = 1) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return padrao;
+  return Math.max(0, Math.min(1, Math.round(n * 100) / 100));
+}
+
+export function obterVolumeNarrador() {
+  return volumeAtual;
+}
+
+/** Ajusta o volume (0..1) global do narrador e aplica ao vivo no áudio em reprodução (GainNode). */
+export function definirVolumeNarrador(v) {
+  volumeAtual = normalizarVolume(v, volumeAtual);
+  if (audioAtivo && audioAtivo.gain && audioAtivo.gain.gain) {
+    try {
+      const ctx = audioAtivo.ctx;
+      if (ctx && typeof audioAtivo.gain.gain.setValueAtTime === 'function' && Number.isFinite(ctx.currentTime)) {
+        audioAtivo.gain.gain.setValueAtTime(volumeAtual, ctx.currentTime);
+      } else {
+        audioAtivo.gain.gain.value = volumeAtual;
+      }
+    } catch {
+      try { audioAtivo.gain.gain.value = volumeAtual; } catch { /* ignora */ }
+    }
+  }
+  return volumeAtual;
+}
+
+/** Ajusta a velocidade de fala ao vivo quando o áudio da API está tocando. */
+export function definirVelocidadeNarrador(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return velocidadeAtual;
+  velocidadeAtual = n;
+  if (audioAtivo) {
+    audioAtivo.velocidade = n;
+    if (audioAtivo.src && audioAtivo.src.playbackRate) {
+      try { audioAtivo.src.playbackRate.value = n; } catch { /* ignora */ }
+    }
+  }
+  return velocidadeAtual;
+}
 
 function aplicarConfigVoz(dados) {
   if (!dados || typeof dados !== 'object') return;
@@ -96,13 +139,14 @@ function lerCabecalho(res, nome) {
   return String(res.headers.get(nome) || res.headers.get(nome.toLowerCase()) || '').trim();
 }
 
-function falarViaNavegador(texto, { idioma = 'pt-BR', velocidade = 1, aoFim, g = globalThis, provedor = 'navegador', fallback = false } = {}) {
+function falarViaNavegador(texto, { idioma = 'pt-BR', velocidade = 1, volume = volumeAtual, aoFim, g = globalThis, provedor = 'navegador', fallback = false } = {}) {
   const synth = g && g.speechSynthesis;
   const Utterance = g && g.SpeechSynthesisUtterance;
   if (synth && typeof Utterance === 'function') {
     const utt = new Utterance(String(texto));
     utt.lang = String(idioma || 'pt-BR');
     utt.rate = Number(velocidade) || 1;
+    utt.volume = normalizarVolume(volume, volumeAtual);
     if (typeof synth.getVoices === 'function') {
       const v = escolherVozPtBr(synth.getVoices());
       if (v) utt.voice = v;
@@ -146,17 +190,18 @@ export function fatiarTextoTts(texto, maxChars = 340) {
   return blocos;
 }
 
-export async function tocarViaApiOuNavegador(texto, { velocidade = 1, voz = '', aoFim, aoErro, g = globalThis } = {}) {
+export async function tocarViaApiOuNavegador(texto, { velocidade = 1, volume = volumeAtual, voz = '', aoFim, aoErro, g = globalThis } = {}) {
   pararAudioApi();
+  const volInicial = normalizarVolume(volume, volumeAtual);
   const ctl = typeof AbortController === 'function' ? new AbortController() : null;
-  const reg = { ctl, src: null, ctx: null };
+  const reg = { ctl, src: null, ctx: null, gain: null, velocidade: Number(velocidade) || 1 };
   audioAtivo = reg;
 
   const tentarFallbackNavegador = (msgErro) => {
     if (audioAtivo === reg) audioAtivo = null;
     if (narradorSuportado(g)) {
       avisar('Voz do servidor indisponível; usando voz do navegador.');
-      return falarViaNavegador(texto, { velocidade, aoFim, g, provedor: 'navegador', fallback: true });
+      return falarViaNavegador(texto, { velocidade: reg.velocidade, volume: volInicial, aoFim, g, provedor: 'navegador', fallback: true });
     }
     if (aoErro) aoErro(msgErro);
     else avisar(msgErro, true);
@@ -222,6 +267,12 @@ export async function tocarViaApiOuNavegador(texto, { velocidade = 1, voz = '', 
       }
       const ctx = new AC();
       reg.ctx = ctx;
+      if (typeof ctx.createGain === 'function') {
+        const gain = ctx.createGain();
+        if (gain && gain.gain) gain.gain.value = volInicial;
+        gain.connect(ctx.destination);
+        reg.gain = gain;
+      }
       const tocarFila = async (resAtual, indice) => {
         if (audioAtivo !== reg) return;
         const proxProm = indice + 1 < blocos.length ? buscarBloco(blocos[indice + 1]).catch(() => null) : null;
@@ -231,8 +282,8 @@ export async function tocarViaApiOuNavegador(texto, { velocidade = 1, voz = '', 
         if (audioAtivo !== reg) return;
         const src = ctx.createBufferSource();
         src.buffer = decodificado;
-        src.playbackRate.value = Number(velocidade) || 1;
-        src.connect(ctx.destination);
+        if (src.playbackRate) src.playbackRate.value = Number(reg.velocidade) || 1;
+        src.connect(reg.gain || ctx.destination);
         reg.src = src;
         src.onended = async () => {
           if (audioAtivo !== reg) return;
@@ -269,6 +320,7 @@ export async function tocarViaApiOuNavegador(texto, { velocidade = 1, voz = '', 
     return falarViaNavegador(String(dados.texto || texto), {
       idioma: dados.idioma || 'pt-BR',
       velocidade: dados.velocidade || velocidade,
+      volume: volInicial,
       aoFim,
       g,
       provedor: prov,
@@ -280,10 +332,10 @@ export async function tocarViaApiOuNavegador(texto, { velocidade = 1, voz = '', 
 }
 
 /** Ouve um texto avulso (pergunta de dúvida, teste em Voz) usando API ou navegador. */
-export async function ouvirTexto(texto, { velocidade = velocidadeAtual, voz = '', aoFim, aoErro, g = globalThis } = {}) {
+export async function ouvirTexto(texto, { velocidade = velocidadeAtual, volume = volumeAtual, voz = '', aoFim, aoErro, g = globalThis } = {}) {
   const limpo = String(texto || '').trim();
   if (!limpo) return null;
-  return await tocarViaApiOuNavegador(limpo.slice(0, 4000), { velocidade, voz, aoFim, aoErro, g });
+  return await tocarViaApiOuNavegador(limpo.slice(0, 4000), { velocidade, volume, voz, aoFim, aoErro, g });
 }
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -537,6 +589,7 @@ async function falarIndiceAtual(g) {
   if (vozTtsModo === 'api' && ((g && typeof g.fetch === 'function') || typeof fetch === 'function')) {
     tocarViaApiOuNavegador(it.texto, {
       velocidade: velocidadeAtual,
+      volume: volumeAtual,
       voz: vozIdPadrao,
       g,
       aoFim: () => {
@@ -570,6 +623,7 @@ async function falarIndiceAtual(g) {
   const utt = new Utterance(it.texto);
   utt.lang = 'pt-BR';
   utt.rate = velocidadeAtual;
+  utt.volume = volumeAtual;
   if (typeof synth.getVoices === 'function') {
     const voz = escolherVozPtBr(synth.getVoices());
     if (voz) utt.voice = voz;

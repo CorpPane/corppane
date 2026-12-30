@@ -113,6 +113,48 @@ test('PalcoMesa3D anima fila, fala, clique em agente/microfone, câmera orbital 
   assert.equal(palco.atores.size, 0);
 });
 
+test('PalcoMesa3D posiciona até 8 agentes à frente da parede, exibe @slug do funcionário e badge +N na fila', () => {
+  const ctx = criarCtxFalso();
+  const palco = criarPalcoMesa3D({
+    doc: globalThis.document,
+    g: { matchMedia: () => ({ matches: false }) },
+    ctx,
+  });
+
+  const slugs = ['dev-infra', 'front-ui', 'pesquisador', 'chefe', 'rev-codigo', 'ads-meta', 'suporte-nota', 'hp-catalogo', 'release', 'fiscal-subidas'];
+  const itens = slugs.map((sl, i) => ({
+    chave: `duvida:${i + 1}`,
+    slug: sl,
+    funcionarioSlug: sl,
+    etiqueta: `@${sl}`,
+    nome: sl,
+    tipo: 'duvida',
+    titulo: `Tarefa ${i + 1}`,
+    corpo: `Detalhes ${i + 1}`,
+  }));
+
+  palco.atualizarEstado({ itens, chaveAtual: 'duvida:1', fase: 'falando' });
+  for (let i = 0; i < 60; i++) palco.renderizarQuadro(0.05);
+
+  assert.equal(palco.atores.size, 8, 'exibe no máximo 8 agentes simultâneos no corredor');
+  for (const ator of palco.atores.values()) {
+    assert.ok(ator.z > -8.0, `agente ${ator.item.etiqueta} dentro da sala à frente da parede (z=${ator.z})`);
+  }
+  const textos = ctx.ops.filter((op) => op[0] === 'text').map((op) => String(op[1]));
+  assert.ok(textos.some((t) => t.includes('@dev-infra')), 'exibe @dev-infra no balão ativo');
+  assert.ok(textos.some((t) => t.includes('@front-ui')), 'exibe @front-ui na fila');
+  assert.ok(textos.some((t) => t.includes('+2 na fila')), 'exibe contador de excedentes no portal');
+
+  // Atualização de slug (ex.: fallback -> funcionário real) atualiza a aparência do ator
+  const apAntes = palco.atores.get('duvida:2').ap.semente;
+  const atualizados = itens.map((it) => (it.chave === 'duvida:2' ? { ...it, slug: 'chefe', etiqueta: '@chefe' } : it));
+  palco.atualizarEstado({ itens: atualizados, chaveAtual: 'duvida:1', fase: 'falando' });
+  assert.notEqual(palco.atores.get('duvida:2').ap.semente, apAntes);
+  assert.equal(palco.atores.get('duvida:2').ap.acessorio, 'coroa');
+
+  palco.destruir();
+});
+
 test('mesa-chefe-3d.js respeita orçamento lazy <= 60 KiB gzip e auditoria estática TW-16', () => {
   const lazy = medirModulosLazy();
   const mod = lazy.arquivos.find((a) => a.arquivo === 'ativos/js/lazy/mesa-chefe-3d.js');

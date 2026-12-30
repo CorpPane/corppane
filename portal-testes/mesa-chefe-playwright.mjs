@@ -40,7 +40,7 @@ let duvidasMock = [
     contexto: 'Ambos já estão com chave no cofre.',
     conversa_id: 901,
     area: 'trabalho',
-    funcionario: 'dev-infra',
+    agente: 'antigravity',
     criada_em: new Date().toISOString(),
     respondida: false,
     resumo: 'sha-mc-1',
@@ -67,13 +67,29 @@ try {
       contentType: 'application/json',
       body: JSON.stringify({
         ok: true,
+        funcionarios: [
+          { id: 1, slug: 'dev-infra', nome: 'Engenheiro Infra', cargo: 'SO & Latência' },
+          { id: 2, slug: 'pesquisador', nome: 'Pesquisador', cargo: 'Radar & SEO' },
+        ],
         duvidas: [],
         conversas: [
+          {
+            id: 901,
+            sessao: 'ses-mc-901',
+            titulo: 'Escolher provedor de voz',
+            funcionario_id: 1,
+            agente: 'antigravity',
+            modelo: 'gemini-3-pro',
+            situacao: 'esperando',
+            area: 'trabalho',
+          },
           {
             id: 902,
             sessao: 'ses-mc-902',
             titulo: 'Relatório semanal de latência',
-            funcionario: 'pesquisador',
+            funcionario_id: 2,
+            agente: 'antigravity',
+            modelo: 'claude-sonnet-4',
             situacao: 'concluida',
             conferir: true,
             resumo: 'Latência p50 caiu 18% após o ajuste do cache.',
@@ -214,7 +230,37 @@ try {
   // Abre Mesa do Chefe pela barra lateral
   await page.click('#aba-mesa-chefe');
   await page.waitForSelector('#mesa-chefe-palco .mc-cartao[data-item-tipo="duvida"]', { timeout: 8000 });
-  conferir(true, 'desktop: Mesa do Chefe abriu exibindo a dúvida de Engenheiro Infra');
+  const identCartao = await page.textContent('#mesa-chefe-palco .mc-item-cab');
+  const identFila = await page.textContent('#mesa-chefe-palco .mc-fila');
+  conferir(
+    /Engenheiro Infra/.test(identCartao || '') && /@dev-infra/.test(identCartao || '') && !/@antigravity/i.test(identFila || ''),
+    'desktop: exibe agente real (@dev-infra / @pesquisador) em vez do provedor @antigravity',
+  );
+
+  // Ajusta volume pelo slider e alterna mudo
+  await page.locator('[data-acao="mc-volume"]').fill('40');
+  await page.locator('[data-acao="mc-volume"]').dispatchEvent('input');
+  const pctDepois = await page.textContent('#mesa-chefe-palco .mc-vol-pct');
+  conferir(pctDepois === '40%', `desktop: slider de volume atualiza para 40% (lido=${pctDepois})`);
+  await page.click('[data-acao="mc-mudo"]');
+  const mudoApos = await page.getAttribute('[data-acao="mc-mudo"]', 'aria-pressed');
+  const pctMudo = await page.textContent('#mesa-chefe-palco .mc-vol-pct');
+  conferir(mudoApos === 'true' && pctMudo === '0%', `desktop: botão mudo silencia (pressed=${mudoApos}, pct=${pctMudo})`);
+  await page.click('[data-acao="mc-mudo"]');
+  const pctVoltou = await page.textContent('#mesa-chefe-palco .mc-vol-pct');
+  conferir(pctVoltou === '40%', `desktop: desmutar restaura volume anterior (pct=${pctVoltou})`);
+
+  // Move dúvida para o final da fila -> concluído assume a frente; traz dúvida de volta pro topo
+  await page.click('[data-acao="mc-final-fila"]');
+  await page.waitForSelector('#mesa-chefe-palco .mc-cartao[data-item-tipo="concluido"]', { timeout: 4000 });
+  const ordemDepoisFinal = await page.locator('#mesa-chefe-palco .mc-fila-item').evaluateAll((els) => els.map((e) => e.getAttribute('data-fila-chave')));
+  conferir(
+    ordemDepoisFinal[0] === 'concluido:902' && ordemDepoisFinal[1] === 'duvida:duv-mc-1',
+    `desktop: Final da fila move dúvida para depois do concluído (${ordemDepoisFinal.join(' -> ')})`,
+  );
+  await page.click('[data-acao="mc-item-topo"][data-fila-alvo="duvida:duv-mc-1"]');
+  await page.waitForSelector('#mesa-chefe-palco .mc-cartao[data-item-tipo="duvida"]', { timeout: 4000 });
+  conferir(true, 'desktop: botão Topo traz a tarefa de volta para o início da fila');
 
   // Alterna modo Mãos livres <-> Toque pra falar
   const modoAntes = await page.getAttribute('[data-acao="mc-modo"]', 'aria-pressed');

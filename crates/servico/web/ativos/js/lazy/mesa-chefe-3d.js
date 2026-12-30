@@ -83,14 +83,25 @@ export function projetarPonto(x, y, z, cam, larg, alt) {
   };
 }
 
+const POSICOES_CORREDOR = [
+  { x: 1.85, z: -1.75, rotY: -0.38 },
+  { x: -1.95, z: -2.15, rotY: 0.38 },
+  { x: 2.75, z: -3.25, rotY: -0.42 },
+  { x: -2.85, z: -3.65, rotY: 0.42 },
+  { x: 1.35, z: -4.45, rotY: -0.22 },
+  { x: -1.45, z: -4.95, rotY: 0.22 },
+  { x: 2.45, z: -6.15, rotY: -0.3 },
+];
+
 function posFilaDestino(indice) {
   if (indice <= 0) return { x: 0, z: -0.45, rotY: 0 };
-  const passo = indice;
-  const z = -2.05 - (passo - 1) * 1.25;
-  const x = passo % 2 === 1
-    ? 1.18 + Math.min(0.45, (passo - 1) * 0.1)
-    : -1.55 - Math.min(0.45, (passo - 2) * 0.1);
-  return { x, z, rotY: x > 0 ? -0.26 : 0.26 };
+  const idx = Math.min(indice - 1, POSICOES_CORREDOR.length - 1);
+  return POSICOES_CORREDOR[idx];
+}
+
+function rotuloAgente3d(item) {
+  if (!item) return 'Agente';
+  return txt(item.etiqueta || item.nome, 'Agente');
 }
 
 function rotLocal(lx, ly, lz, rotY, ox, oy, oz) {
@@ -469,14 +480,16 @@ export class PalcoMesa3D {
       const it = acerto.item;
       const tipoTxt = it.tipo === 'duvida' ? 'Dúvida' : it.tipo === 'concluido' ? 'Concluído' : 'Aviso';
       const acao = it.chave === this.chaveAtual ? 'Clique para ouvir novamente' : 'Clique para chamar à mesa';
-      this.elLegenda.textContent = `${it.nome} (${tipoTxt}): ${txt(it.titulo).slice(0, 72)} · ${acao}`;
+      const quem = rotuloAgente3d(it);
+      this.elLegenda.textContent = `${quem} (${tipoTxt}): ${txt(it.titulo).slice(0, 72)} · ${acao}`;
       return;
     }
     const atual = this.itens.find((x) => x.chave === this.chaveAtual) || this.itens[0];
     if (!atual) {
       this.elLegenda.textContent = 'Mesa livre · Clique no microfone 3D ou fale para mandar um pedido à Caixa';
     } else {
-      this.elLegenda.textContent = `${atual.nome} na mesa (${this.itens.length} na fila) · Arraste para girar ou clique em outro agente`;
+      const quem = rotuloAgente3d(atual);
+      this.elLegenda.textContent = `${quem} na mesa (${this.itens.length} na fila) · Arraste para girar ou clique em outro agente`;
     }
   }
 
@@ -505,25 +518,41 @@ export class PalcoMesa3D {
       if (!atualObj || it.chave !== atualObj.chave) ordenados.push(it);
     }
 
-    ordenados.slice(0, 8).forEach((it, idx) => {
+    const visiveis = ordenados.slice(0, 8);
+    const chavesVisiveis = new Set(visiveis.map((it) => it.chave));
+
+    // Remove da cena agentes que foram empurrados além da 8ª posição (mas continuam na fila)
+    for (const [k, ator] of [...this.atores]) {
+      if (novasChaves.has(k) && !chavesVisiveis.has(k) && !ator.saindo) {
+        this.atores.delete(k);
+      }
+    }
+
+    visiveis.forEach((it, idx) => {
       const dest = posFilaDestino(idx);
+      const chaveAp = it.slug || it.nome;
       const ex = this.atores.get(it.chave);
       if (ex) {
         ex.item = it;
+        if (ex.chaveAp !== chaveAp) {
+          ex.chaveAp = chaveAp;
+          ex.ap = aparencia(chaveAp);
+        }
         ex.indiceFila = idx;
         ex.saindo = false;
         ex.tx = dest.x;
         ex.tz = dest.z;
         ex.tRotY = dest.rotY;
       } else {
-        const entrada = posFilaDestino(Math.max(idx + 1, 2));
+        const entrada = posFilaDestino(Math.min(idx + 1, 7));
         this.atores.set(it.chave, {
           chave: it.chave,
+          chaveAp,
           item: it,
-          ap: aparencia(it.slug || it.nome),
+          ap: aparencia(chaveAp),
           indiceFila: idx,
           x: idx === 0 && this.atores.size === 0 ? dest.x : entrada.x,
-          z: idx === 0 && this.atores.size === 0 ? dest.z - 1.4 : entrada.z - 0.9,
+          z: idx === 0 && this.atores.size === 0 ? dest.z - 1.2 : Math.max(-7.8, entrada.z - 0.65),
           rotY: dest.rotY,
           tx: dest.x,
           tz: dest.z,
@@ -644,17 +673,17 @@ export class PalcoMesa3D {
     // 2) Chão do escritório + tapete do corredor
     const corChao = escuro ? '#162033' : '#dde3ec';
     const corLinha = escuro ? 'rgba(148,163,184,0.12)' : 'rgba(71,85,105,0.12)';
-    adicionarPlano(pols, [[-5.6, 0, -8.2], [5.6, 0, -8.2], [5.6, 0, 2.8], [-5.6, 0, 2.8]], corChao, cam, W, H, corLinha);
+    adicionarPlano(pols, [[-5.6, 0, -8.6], [5.6, 0, -8.6], [5.6, 0, 2.8], [-5.6, 0, 2.8]], corChao, cam, W, H, corLinha);
 
     // Tapete executivo ligando o corredor à Mesa do Chefe
     const corTapete = escuro ? '#1e3a5f' : '#cbd5e1';
     const corBordaTap = escuro ? '#3b82f6' : '#64748b';
-    adicionarPlano(pols, [[-1.35, 0.01, -7.8], [1.35, 0.01, -7.8], [1.35, 0.01, 0.6], [-1.35, 0.01, 0.6]], corTapete, cam, W, H, corBordaTap);
+    adicionarPlano(pols, [[-1.5, 0.01, -8.3], [1.5, 0.01, -8.3], [1.5, 0.01, 0.6], [-1.5, 0.01, 0.6]], corTapete, cam, W, H, corBordaTap);
 
-    // Parede de fundo e portal do corredor
-    adicionarCaixa(pols, [-3.6, 1.85, -8.1], [4.0, 3.7, 0.25], 0, escuro ? '#1e293b' : '#e2e8f0', cam, W, H);
-    adicionarCaixa(pols, [3.6, 1.85, -8.1], [4.0, 3.7, 0.25], 0, escuro ? '#1e293b' : '#e2e8f0', cam, W, H);
-    adicionarCaixa(pols, [0, 3.2, -8.1], [3.4, 1.0, 0.28], 0, escuro ? '#334155' : '#cbd5e1', cam, W, H);
+    // Parede de fundo e portal do corredor (bem atrás do último agente em z = -6.95)
+    adicionarCaixa(pols, [-3.7, 1.85, -8.5], [3.8, 3.7, 0.25], 0, escuro ? '#1e293b' : '#e2e8f0', cam, W, H);
+    adicionarCaixa(pols, [3.7, 1.85, -8.5], [3.8, 3.7, 0.25], 0, escuro ? '#1e293b' : '#e2e8f0', cam, W, H);
+    adicionarCaixa(pols, [0, 3.2, -8.5], [3.6, 1.0, 0.28], 0, escuro ? '#334155' : '#cbd5e1', cam, W, H);
 
     // 3) Mesa do Chefe (madeira + pés + monitores + placa + microfone 3D)
     const corMadeira = escuro ? '#7c4a24' : '#9a5b2b';
@@ -672,9 +701,9 @@ export class PalcoMesa3D {
     adicionarCaixa(pols, [-0.95, 1.36, 1.43], [0.84, 0.46, 0.03], 0.24, corTela, cam, W, H, { brilhoExtra: 0.2 });
     adicionarCaixa(pols, [0.95, 1.36, 1.48], [0.95, 0.56, 0.08], -0.24, '#1e293b', cam, W, H);
     adicionarCaixa(pols, [0.95, 1.36, 1.43], [0.84, 0.46, 0.03], -0.24, corTela, cam, W, H, { brilhoExtra: 0.2 });
-    // Plaquinha dourada "CHEFE"
-    adicionarCaixa(pols, [-0.62, 1.05, 0.86], [0.58, 0.14, 0.1], -0.1, '#d97706', cam, W, H, { brilhoExtra: 0.12 });
-    // Base do microfone no centro da mesa
+    // Plaquinha dourada "CHEFE" no centro-frente da mesa (entre os monitores, sem sobrepor)
+    adicionarCaixa(pols, [0, 1.04, 1.78], [0.68, 0.14, 0.1], 0, '#d97706', cam, W, H, { brilhoExtra: 0.14 });
+    // Base do microfone no centro da mesa (livre da projeção do agente ativo)
     const corMic = this.fase === 'escutando' ? '#10b981' : this.fase === 'falando' ? '#3b82f6' : '#64748b';
     adicionarCaixa(pols, [0, 1.03, 0.92], [0.24, 0.08, 0.24], 0, '#1e293b', cam, W, H);
     adicionarCaixa(pols, [0, 1.24, 0.92], [0.06, 0.34, 0.06], 0, '#475569', cam, W, H);
@@ -821,7 +850,7 @@ export class PalcoMesa3D {
     }
 
     // Placa "CHEFE" legível sobre a mesa
-    const placaProj = projetarPonto(-0.62, 1.07, 0.78, cam, W, H);
+    const placaProj = projetarPonto(0, 1.06, 1.84, cam, W, H);
     if (placaProj && placaProj.escala > 45) {
       ctx.save();
       ctx.font = `700 ${Math.max(9, Math.round(placaProj.escala * 0.085))}px sans-serif`;
@@ -830,6 +859,30 @@ export class PalcoMesa3D {
       ctx.textBaseline = 'middle';
       ctx.fillText('CHEFE', placaProj.sx, placaProj.sy);
       ctx.restore();
+    }
+
+    // Indicador de fila excedente no portal do corredor quando há > 8 itens
+    if (this.itens.length > 8) {
+      const portalProj = projetarPonto(0, 2.35, -8.2, cam, W, H);
+      if (portalProj) {
+        const extraTxt = `+${this.itens.length - 8} na fila`;
+        ctx.save();
+        ctx.font = '600 11px sans-serif';
+        const mw = Math.max(66, ctx.measureText(extraTxt).width + 18);
+        const bx = limitar(portalProj.sx - mw * 0.5, 10, W - mw - 10);
+        const by = limitar(portalProj.sy - 11, 8, H - 30);
+        desenharRetanguloArredondado(ctx, bx, by, mw, 22, 8);
+        ctx.fillStyle = escuro ? 'rgba(15,23,42,0.88)' : 'rgba(255,255,255,0.92)';
+        ctx.fill();
+        ctx.strokeStyle = escuro ? '#475569' : '#94a3b8';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = escuro ? '#e2e8f0' : '#334155';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(extraTxt, bx + mw * 0.5, by + 11);
+        ctx.restore();
+      }
     }
 
     // Aviso sutil se a fila está vazia
@@ -977,7 +1030,8 @@ export class PalcoMesa3D {
         34,
         2,
       );
-      const cabNome = `${ator.item.nome}${falando ? ' · falando…' : ouvindo ? ' · ouvindo você' : ''}`;
+      const rot = rotuloAgente3d(ator.item);
+      const cabNome = `${rot}${falando ? ' · falando…' : ouvindo ? ' · ouvindo você' : ''}`;
       ctx.save();
       ctx.font = '700 12px sans-serif';
       let largBalao = ctx.measureText(cabNome).width;
@@ -1009,7 +1063,7 @@ export class PalcoMesa3D {
       ctx.restore();
     } else if (topo) {
       // Pill compacta para agentes esperando na fila
-      const nomeCurto = txt(ator.item.nome).slice(0, 18);
+      const nomeCurto = rotuloAgente3d(ator.item).slice(0, 20);
       ctx.save();
       ctx.font = '600 11px sans-serif';
       const wPill = Math.max(44, ctx.measureText(nomeCurto).width + 16);

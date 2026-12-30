@@ -3035,7 +3035,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/mesa-chefe.css",
-        "acaf81bc2a056d92fd609292aacadaec69f64359566900ff478ae966ae8d442a",
+        "9b5ab0c2483ced94a2aab93916196375b7523279371bf7439836656f4c8f5f9d",
     ),
     (
         "ativos/css/lazy/n3a-celular.css",
@@ -3231,7 +3231,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/estado.js",
-        "f476a201804cdd05a96d83d2b045272fd4e0b962d177e3d638aab6d97b33dd40",
+        "3a3edabcbe793418d4e979672674b5bc654307eebcf4c4f53a7c943339176c3e",
     ),
     (
         "ativos/js/ferramenta.js",
@@ -3347,15 +3347,15 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/mesa-chefe-3d.js",
-        "472a650307f2eec2507f093a1045dbc9b4481085cce25f2ef8b2deeffb2112ab",
+        "1a9a12f9f8bc79b951a6df17b27b1a3ab9372631aa7f1003cecbbe6d5049dca0",
     ),
     (
         "ativos/js/lazy/mesa-chefe-motor.js",
-        "bdea62d61820cf1da3c7bfc295ad55bf6a1be784179e274bb1b2200cc9a95a57",
+        "6cfc0b92a118cd64fe3ac8009d9b04de8de8eb5786d54ea80cdb4f9174fff596",
     ),
     (
         "ativos/js/lazy/mesa-chefe.js",
-        "fe8bbdc2caff32f4eaf98843deff2283b908672d1eefc2c3b710e8de77370faa",
+        "99936618a2214270281354840c8358fe6761b623a1dccd710e2f744caa4621a3",
     ),
     (
         "ativos/js/lazy/muse-sugestao.js",
@@ -3435,7 +3435,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-narrador.js",
-        "5d590cb01aebf48b618726659a81bc9185aaf849df9b80a49aa1a63f63d7b47f",
+        "0bc809e6d65a754448662dab68731aa4996eff95ef1e05ee9fe83a77fdc09c94",
     ),
     (
         "ativos/js/lazy/n3a-offline.js",
