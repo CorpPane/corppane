@@ -47,6 +47,14 @@ dialog.n3b-dlg-tarefa .dlg, dialog.n3b-dlg-log .dlg { width: min(720px, calc(100
 .n3b-fronteira { align-items: center; }
 .n3b-log { max-height: 55vh; }
 
+.n3b-paginacao { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-top: 8px; padding-top: 10px; border-top: 1px solid var(--linha); min-width: 0; }
+.n3b-paginacao > span { min-width: 0; overflow-wrap: anywhere; }
+.n3b-paginacao .acoes { flex-wrap: wrap; gap: 6px; }
+.n3b-pag-ext { min-width: 34px; padding-inline: 8px; }
+.n3b-pag-compacta { flex-direction: column; align-items: stretch; gap: 6px; margin-top: 4px; padding-top: 8px; }
+.n3b-pag-compacta > span { font-size: 12.5px; text-align: center; }
+.n3b-pag-compacta .acoes { justify-content: space-between; }
+
 @container coluna (max-width: 720px) {
   .n3b-kanban { grid-template-columns: repeat(5, minmax(78%, 1fr)); }
   .n3b-agendado { grid-template-columns: 1fr; }
@@ -62,4 +70,6 @@ dialog.n3b-dlg-tarefa .dlg, dialog.n3b-dlg-log .dlg { width: min(720px, calc(100
 }
 @media (max-width: 720px), (pointer: coarse) {
   .n3b-disparos summary, .orq-concluidas summary { min-height: 44px; }
+  .n3b-paginacao .acoes .botao,
+  .n3b-cartao .n3b-paginacao .acoes .botao { min-height: 44px; min-width: 44px; }
 }
