@@ -2341,6 +2341,7 @@ impl NucleoDominio {
             nucleo: pool_nucleo.clone(),
             motor: cfg.motor_subchat.clone(),
             situacao: Arc::clone(&situacao),
+            vinculo_srv: Arc::clone(&vinculo_servidores),
         });
         let porta_real_mcp = Arc::new(PortaFerramentaMcpReal {
             regras: Arc::clone(&regras),

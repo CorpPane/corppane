@@ -4532,10 +4532,22 @@ async fn executar_troca_outro_agente_failover(
             titulo_herdado = Some(limpo.chars().take(120).collect());
         }
     }
+    let mae_herdada: Option<String> = sess_old
+        .get("sessao_mae")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != nova_sessao.as_str())
+        .map(ToOwned::to_owned);
+    let delegacao_herdada: Option<Value> = sess_old
+        .get("delegacao")
+        .filter(|v| v.is_object())
+        .cloned();
     {
         let ns = nova_sessao.clone();
         let sid_ant = sessao_id.to_owned();
         let tit_opt = titulo_herdado.clone();
+        let mae_opt = mae_herdada.clone();
+        let del_opt = delegacao_herdada.clone();
         let _ = srv.banco.transacao(move |tx| {
             if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &ns)? {
                 s["continuacao_de"] = json!(sid_ant);
@@ -4543,8 +4555,22 @@ async fn executar_troca_outro_agente_failover(
                     s["titulo"] = json!(tit);
                     s["titulo_fixo"] = json!(true);
                 }
+                if s.get("sessao_mae").and_then(Value::as_str).is_none()
+                    && let Some(ref mae) = mae_opt
+                {
+                    s["sessao_mae"] = json!(mae);
+                }
+                if s.get("delegacao").is_none_or(Value::is_null)
+                    && let Some(ref del) = del_opt
+                {
+                    s["delegacao"] = del.clone();
+                }
                 banco::gravar(tx, SESSOES, &ns, &s)?;
+                if let Some(ref mae) = mae_opt {
+                    let _ = banco::remover_vinculo_tx(tx, mae, &sid_ant);
+                }
             }
+            let _ = banco::migrar_filhas_tx(tx, &sid_ant, &ns);
             Ok(())
         });
     }
@@ -4631,6 +4657,7 @@ async fn executar_troca_outro_agente_failover(
         }
         Ok(())
     });
+    crate::equipe::notificar_atualizacao(srv, pessoa, &nova_sessao);
 
     let _ = encaminhar_no(
         srv,

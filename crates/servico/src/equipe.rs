@@ -43,7 +43,7 @@ fn usize_eh_zero(n: &usize) -> bool {
 const TIPOS_VALIDOS: &[&str] = &[
     "repasse", "consulta", "subchat", "revisao", "aviso", "mensagem",
 ];
-const TIPOS_ESTRUTURAIS: &[&str] = &["repasse", "consulta", "subchat", "revisao"];
+const TIPOS_ESTRUTURAIS: &[&str] = &["repasse", "consulta", "subchat", "revisao", "aviso"];
 const PAPEIS_VALIDOS: &[&str] = &["principal", "delegado", "revisor", "subchat"];
 const PARECERES_VALIDOS: &[&str] = &["", "aprovado", "ajustes", "bloqueado"];
 
@@ -1082,11 +1082,460 @@ fn sessao_visivel_para<F: FonteSessoes + ?Sized>(
             .is_some_and(|n| pode_usar_no_pessoa(fonte, pessoa, n, nos_cache))
 }
 
+#[derive(Debug, Clone)]
+struct MetaVinculoNucleo {
+    tipo: String,
+    troca_id: Option<String>,
+    assunto: Option<String>,
+    parecer: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct TrocaNaFilaNucleo {
+    troca_id: String,
+    tipo: String,
+    slug: Option<String>,
+    nome: String,
+    assunto: String,
+    criado_em: String,
+    atualizado_em: String,
+}
+
+/// Vínculos de conversas lidos do `nucleo.db` (`conversas.mae_id` e `trocas` de
+/// `subchat`/`repasse`/`consulta`/`revisao`/`aviso`), unificando na projeção `equipe`
+/// conversas iniciadas por `orq_falar`, `revisao`, bastão ou trocas ainda na fila.
+#[derive(Debug, Clone, Default)]
+struct VinculosNucleo {
+    /// `filha_sessao` -> `(mae_sessao, veio_de_mae_id, meta vinda de trocas)`.
+    mae_de: HashMap<String, (String, bool, Option<MetaVinculoNucleo>)>,
+    /// `mae_sessao` -> lista ordenada e deduplicada de `filha_sessao`.
+    filhas_de: HashMap<String, Vec<String>>,
+    /// `orig_sessao` -> trocas enfileiradas/abrindo ainda sem conversa de destino.
+    enfileiradas_de: HashMap<String, Vec<TrocaNaFilaNucleo>>,
+}
+
+impl VinculosNucleo {
+    fn filhas_de(&self, mae: &str) -> &[String] {
+        self.filhas_de.get(mae).map_or(&[], Vec::as_slice)
+    }
+
+    fn enfileiradas_de(&self, mae: &str) -> &[TrocaNaFilaNucleo] {
+        self.enfileiradas_de.get(mae).map_or(&[], Vec::as_slice)
+    }
+}
+
+fn eh_ancestral_vinculo(
+    mae_de: &HashMap<String, (String, bool, Option<MetaVinculoNucleo>)>,
+    candidato_filha: &str,
+    possivel_ancestral: &str,
+) -> bool {
+    let mut cur = candidato_filha;
+    for _ in 0..=MAX_ANCESTRAIS {
+        if cur == possivel_ancestral {
+            return true;
+        }
+        let Some((m, _, _)) = mae_de.get(cur) else {
+            return false;
+        };
+        cur = m.as_str();
+    }
+    false
+}
+
+fn ms_para_rfc3339(ms: i64) -> String {
+    if ms <= 0 {
+        return String::new();
+    }
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .ok()
+        .and_then(|dt| {
+            dt.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_default()
+}
+
+/// Conferência pontual O(log N) para o fast-path de sessões isoladas: diz se `sessao_id`
+/// participa de algum vínculo em `conversas.mae_id` ou `trocas`.
+async fn sessao_tem_vinculo_nucleo(pool_n: &sqlx::SqlitePool, email: &str, sessao_id: &str) -> bool {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT 1 FROM conversas c \
+          WHERE c.email = ?1 AND c.sessao = ?2 \
+            AND ( \
+              c.mae_id IS NOT NULL \
+              OR EXISTS (SELECT 1 FROM conversas f WHERE f.mae_id = c.id AND f.email = c.email LIMIT 1) \
+              OR EXISTS (SELECT 1 FROM trocas t WHERE t.origem_conversa_id = c.id AND t.email = c.email \
+                          AND t.tipo IN ('subchat', 'repasse', 'consulta', 'revisao', 'aviso') LIMIT 1) \
+              OR EXISTS (SELECT 1 FROM trocas t WHERE t.destino_conversa_id = c.id AND t.email = c.email \
+                          AND t.tipo IN ('subchat', 'repasse', 'consulta', 'revisao', 'aviso') LIMIT 1) \
+            ) \
+          LIMIT 1",
+    )
+    .bind(email)
+    .bind(sessao_id)
+    .fetch_optional(pool_n)
+    .await
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+/// Carrega em lote todos os vínculos mãe→filha e trocas na fila do dono no `nucleo.db`.
+/// Três consultas indexadas por pedido, independentemente do número de sessões.
+async fn carregar_vinculos_nucleo(pool_n: &sqlx::SqlitePool, email: &str) -> VinculosNucleo {
+    let mut mae_de: HashMap<String, (String, bool, Option<MetaVinculoNucleo>)> = HashMap::new();
+
+    if let Ok(rows) = sqlx::query(
+        "SELECT m.sessao AS mae_sessao, c.sessao AS filha_sessao \
+           FROM conversas c \
+           JOIN conversas m ON m.id = c.mae_id AND m.email = c.email \
+          WHERE c.email = ?1 \
+            AND c.mae_id IS NOT NULL \
+            AND c.sessao IS NOT NULL AND c.sessao != '' \
+            AND m.sessao IS NOT NULL AND m.sessao != '' \
+            AND m.sessao != c.sessao \
+          ORDER BY c.id ASC",
+    )
+    .bind(email)
+    .fetch_all(pool_n)
+    .await
+    {
+        for r in rows {
+            let mae: String = r.try_get("mae_sessao").unwrap_or_default();
+            let filha: String = r.try_get("filha_sessao").unwrap_or_default();
+            if mae.is_empty() || filha.is_empty() || mae == filha {
+                continue;
+            }
+            if !mae_de.contains_key(&filha) && !eh_ancestral_vinculo(&mae_de, &mae, &filha) {
+                mae_de.insert(filha, (mae, true, None));
+            }
+        }
+    }
+
+    if let Ok(rows) = sqlx::query(
+        "SELECT t.id, t.tipo, t.assunto, t.parecer, \
+                o.sessao AS orig_sessao, d.sessao AS dest_sessao \
+           FROM trocas t \
+           JOIN conversas o ON o.id = t.origem_conversa_id AND o.email = t.email \
+           JOIN conversas d ON d.id = t.destino_conversa_id AND d.email = t.email \
+          WHERE t.email = ?1 \
+            AND t.tipo IN ('subchat', 'repasse', 'consulta', 'revisao', 'aviso') \
+            AND t.origem_conversa_id IS NOT NULL \
+            AND t.destino_conversa_id IS NOT NULL \
+            AND t.origem_conversa_id != t.destino_conversa_id \
+            AND o.sessao IS NOT NULL AND o.sessao != '' \
+            AND d.sessao IS NOT NULL AND d.sessao != '' \
+            AND o.sessao != d.sessao \
+          ORDER BY t.id ASC",
+    )
+    .bind(email)
+    .fetch_all(pool_n)
+    .await
+    {
+        for r in rows {
+            let tid: i64 = r.try_get("id").unwrap_or(0);
+            let tipo_raw: String = r.try_get("tipo").unwrap_or_default();
+            let tipo = tipo_raw.trim().to_ascii_lowercase();
+            if !TIPOS_ESTRUTURAIS.contains(&tipo.as_str()) {
+                continue;
+            }
+            let orig: String = r.try_get("orig_sessao").unwrap_or_default();
+            let dest: String = r.try_get("dest_sessao").unwrap_or_default();
+            if orig.is_empty() || dest.is_empty() || orig == dest {
+                continue;
+            }
+            let assunto_raw: String = r.try_get("assunto").unwrap_or_default();
+            let assunto_limpo = limpar_espacos(&assunto_raw);
+            let assunto = (!assunto_limpo.is_empty()).then(|| truncar_chars(&assunto_limpo, 200));
+            let parecer_raw: String = r.try_get("parecer").unwrap_or_default();
+            let parecer_limpo = parecer_raw.trim().to_ascii_lowercase();
+            let parecer = (!parecer_limpo.is_empty()
+                && PARECERES_VALIDOS.contains(&parecer_limpo.as_str()))
+            .then_some(parecer_limpo);
+            let troca_id = (tid > 0).then(|| tid.to_string());
+            let nova_meta = MetaVinculoNucleo {
+                tipo,
+                troca_id,
+                assunto,
+                parecer,
+            };
+
+            match mae_de.get_mut(&dest) {
+                None => {
+                    if !eh_ancestral_vinculo(&mae_de, &orig, &dest) {
+                        mae_de.insert(dest, (orig, false, Some(nova_meta)));
+                    }
+                }
+                Some((mae_atual, _, meta_atual)) if mae_atual == &orig => {
+                    // Mesma aresta mãe→filha: atualiza com a troca mais recente preservando assunto.
+                    let assunto_final = nova_meta
+                        .assunto
+                        .or_else(|| meta_atual.as_ref().and_then(|m| m.assunto.clone()));
+                    let parecer_final = nova_meta
+                        .parecer
+                        .or_else(|| meta_atual.as_ref().and_then(|m| m.parecer.clone()));
+                    *meta_atual = Some(MetaVinculoNucleo {
+                        tipo: nova_meta.tipo,
+                        troca_id: nova_meta.troca_id,
+                        assunto: assunto_final,
+                        parecer: parecer_final,
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    let mut filhas_de: HashMap<String, Vec<String>> = HashMap::new();
+    for (filha, (mae, _, _)) in &mae_de {
+        filhas_de
+            .entry(mae.clone())
+            .or_default()
+            .push(filha.clone());
+    }
+    for lista in filhas_de.values_mut() {
+        lista.sort();
+        lista.dedup();
+    }
+
+    let mut enfileiradas_de: HashMap<String, Vec<TrocaNaFilaNucleo>> = HashMap::new();
+    if let Ok(rows) = sqlx::query(
+        "SELECT t.id, t.tipo, t.assunto, t.criado_em, t.atualizado_em, \
+                o.sessao AS orig_sessao, f.slug AS dest_slug, f.nome AS dest_nome \
+           FROM trocas t \
+           JOIN conversas o ON o.id = t.origem_conversa_id AND o.email = t.email \
+           LEFT JOIN funcionarios f ON f.id = t.destino_funcionario_id \
+          WHERE t.email = ?1 \
+            AND t.tipo IN ('subchat', 'repasse', 'consulta', 'revisao', 'aviso') \
+            AND t.destino_conversa_id IS NULL \
+            AND t.estado IN ('aberta', 'enfileirada', 'abrindo') \
+            AND o.sessao IS NOT NULL AND o.sessao != '' \
+          ORDER BY t.id ASC",
+    )
+    .bind(email)
+    .fetch_all(pool_n)
+    .await
+    {
+        for r in rows {
+            let tid: i64 = r.try_get("id").unwrap_or(0);
+            if tid <= 0 {
+                continue;
+            }
+            let tipo_raw: String = r.try_get("tipo").unwrap_or_default();
+            let tipo = tipo_raw.trim().to_ascii_lowercase();
+            if !TIPOS_ESTRUTURAIS.contains(&tipo.as_str()) {
+                continue;
+            }
+            let orig: String = r.try_get("orig_sessao").unwrap_or_default();
+            if orig.is_empty() {
+                continue;
+            }
+            let slug = r
+                .try_get::<Option<String>, _>("dest_slug")
+                .ok()
+                .flatten()
+                .map(|x| x.trim().trim_start_matches('@').to_ascii_lowercase())
+                .filter(|x| !x.is_empty());
+            let nome_bruto = r
+                .try_get::<Option<String>, _>("dest_nome")
+                .ok()
+                .flatten()
+                .map(|x| limpar_espacos(&x))
+                .filter(|x| !x.is_empty());
+            let nome = nome_bruto
+                .or_else(|| slug.as_ref().map(|s| format!("@{s}")))
+                .unwrap_or_else(|| "Colega".to_owned());
+            let assunto_bruto: String = r.try_get("assunto").unwrap_or_default();
+            let assunto_limpo = limpar_espacos(&assunto_bruto);
+            let assunto = if assunto_limpo.is_empty() {
+                nome.clone()
+            } else {
+                truncar_chars(&assunto_limpo, 140)
+            };
+            let criado_ms: i64 = r.try_get("criado_em").unwrap_or(0);
+            let atualizado_ms: i64 = r.try_get("atualizado_em").unwrap_or(criado_ms);
+            enfileiradas_de
+                .entry(orig)
+                .or_default()
+                .push(TrocaNaFilaNucleo {
+                    troca_id: tid.to_string(),
+                    tipo,
+                    slug,
+                    nome,
+                    assunto,
+                    criado_em: ms_para_rfc3339(criado_ms),
+                    atualizado_em: ms_para_rfc3339(atualizado_ms),
+                });
+        }
+    }
+
+    VinculosNucleo {
+        mae_de,
+        filhas_de,
+        enfileiradas_de,
+    }
+}
+
+fn mae_efetiva_da_sessao(s: &Value, vinculos: &VinculosNucleo) -> Option<String> {
+    let sid = s["sessao"].as_str()?;
+    let mae_sess = s
+        .get("sessao_mae")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != sid);
+    if let Some((mae_nuc, veio_mae_id, _)) = vinculos.mae_de.get(sid)
+        && mae_nuc != sid
+    {
+        if mae_sess.is_none() || (*veio_mae_id && mae_sess != Some(mae_nuc.as_str())) {
+            return Some(mae_nuc.clone());
+        }
+    }
+    mae_sess.map(str::to_owned)
+}
+
+fn filhas_efetivas<F: FonteSessoes + ?Sized>(
+    fonte: &F,
+    vinculos: &VinculosNucleo,
+    mae: &str,
+) -> Vec<String> {
+    let mut out = fonte.filhas_de(mae);
+    let extras = vinculos.filhas_de(mae);
+    if !extras.is_empty() {
+        out.extend(extras.iter().cloned());
+        out.sort();
+        out.dedup();
+    }
+    out
+}
+
+/// Se `sid` foi substituída em troca cross-motor (`estado == "fechada"` e `substituida_por`
+/// preenchido), segue a cadeia até a sessão viva (até 4 saltos, guarda anti-ciclo), preservando
+/// `sessao_mae`/`delegacao` caso a substituta ainda não os carregue.
+fn resolver_sessao_viva<F: FonteSessoes + ?Sized>(
+    fonte: &F,
+    pessoa: &str,
+    sid: &str,
+    nos_cache: &mut HashMap<String, bool>,
+) -> Option<(String, Value)> {
+    let mut cur_id = sid.to_owned();
+    let mut herd_mae: Option<String> = None;
+    let mut herd_del: Option<Value> = None;
+    let mut vistos = HashSet::new();
+    for _ in 0..4 {
+        if !vistos.insert(cur_id.clone()) {
+            return None;
+        }
+        let mut s = fonte.sessao(&cur_id)?;
+        if !sessao_visivel_para(fonte, pessoa, &s, nos_cache) {
+            return None;
+        }
+        if herd_mae.is_none() {
+            herd_mae = s
+                .get("sessao_mae")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_owned);
+        }
+        if herd_del.is_none() {
+            herd_del = s.get("delegacao").filter(|v| v.is_object()).cloned();
+        }
+        let sub = (s["estado"].as_str() == Some("fechada"))
+            .then(|| {
+                s.get("substituida_por")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty() && *x != cur_id)
+                    .map(str::to_owned)
+            })
+            .flatten();
+        if let Some(prox) = sub
+            && fonte
+                .sessao(&prox)
+                .is_some_and(|p| sessao_visivel_para(fonte, pessoa, &p, nos_cache))
+        {
+            cur_id = prox;
+            continue;
+        }
+        if s.get("sessao_mae").and_then(Value::as_str).is_none()
+            && let Some(m) = herd_mae
+            && m != cur_id
+        {
+            s["sessao_mae"] = json!(m);
+        }
+        if s.get("delegacao").is_none_or(Value::is_null)
+            && let Some(d) = herd_del
+        {
+            s["delegacao"] = d;
+        }
+        return Some((cur_id, s));
+    }
+    None
+}
+
+fn aplicar_vinculo_nucleo_na_sessao(
+    s: &mut Value,
+    vinculos: &VinculosNucleo,
+    substituicoes: &HashMap<String, String>,
+) {
+    let Some(sid) = s["sessao"].as_str().map(str::to_owned) else {
+        return;
+    };
+    if let Some(mae_ef) = mae_efetiva_da_sessao(s, vinculos) {
+        let mae_final = substituicoes
+            .get(&mae_ef)
+            .cloned()
+            .unwrap_or(mae_ef);
+        if mae_final != sid {
+            s["sessao_mae"] = json!(mae_final);
+        }
+    }
+    if let Some((_, _, Some(meta))) = vinculos.mae_de.get(&sid) {
+        let mut del = s
+            .get("delegacao")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let tipo_atual = del.get("tipo").and_then(Value::as_str).map(str::to_owned);
+        let sobrescreve_sub = tipo_atual.as_deref() == Some("subchat") && meta.tipo != "subchat";
+        if tipo_atual.is_none() || sobrescreve_sub {
+            del.insert("tipo".into(), json!(meta.tipo));
+            if del.get("papel").and_then(Value::as_str).is_none() || sobrescreve_sub {
+                del.insert("papel".into(), json!(papel_padrao_para_tipo(&meta.tipo)));
+            }
+        }
+        if del.get("troca_id").and_then(Value::as_str).is_none()
+            && let Some(ref tid) = meta.troca_id
+        {
+            del.insert("troca_id".into(), json!(tid));
+        }
+        if del
+            .get("assunto")
+            .and_then(Value::as_str)
+            .is_none_or(|x| x.trim().is_empty())
+            && let Some(ref ass) = meta.assunto
+        {
+            del.insert("assunto".into(), json!(ass));
+        }
+        if del
+            .get("parecer")
+            .and_then(Value::as_str)
+            .is_none_or(|x| x.trim().is_empty())
+            && let Some(ref par) = meta.parecer
+        {
+            del.insert("parecer".into(), json!(par));
+        }
+        s["delegacao"] = Value::Object(del);
+    }
+}
+
 /// As sessões da árvore de `sessao_id` que `pessoa` vê (ela, os ancestrais e os descendentes),
-/// ou `None` quando não há equipe a projetar: sessão que a pessoa não vê, ou sem mãe nem filhas.
+/// ou `None` quando não há equipe a projetar: sessão que a pessoa não vê, ou sem mãe, filhas
+/// nem trocas na fila.
 /// Aplica isolamento estrito `S-22`/`S-23` (dono + `pode_usar_no`) em todos os nós da árvore.
 fn coletar_arvore<F: FonteSessoes + ?Sized>(
     fonte: &F,
+    vinculos: &VinculosNucleo,
     pessoa: &str,
     sessao_id: &str,
 ) -> Option<HashMap<String, Value>> {
@@ -1095,20 +1544,19 @@ fn coletar_arvore<F: FonteSessoes + ?Sized>(
     if !sessao_visivel_para(fonte, pessoa, &raiz, &mut nos_cache) {
         return None;
     }
-    let tem_mae = raiz.get("sessao_mae").and_then(Value::as_str).is_some();
-    let filhas_diretas = fonte.filhas_de(sessao_id);
-    if !tem_mae && filhas_diretas.is_empty() {
+    let mae_raiz = mae_efetiva_da_sessao(&raiz, vinculos);
+    let filhas_diretas = filhas_efetivas(fonte, vinculos, sessao_id);
+    let tem_enfileiradas = !vinculos.enfileiradas_de(sessao_id).is_empty();
+    if mae_raiz.is_none() && filhas_diretas.is_empty() && !tem_enfileiradas {
         return None;
     }
 
     let mut coletadas: HashMap<String, Value> = HashMap::new();
-    coletadas.insert(sessao_id.to_owned(), raiz.clone());
+    let mut substituicoes: HashMap<String, String> = HashMap::new();
+    coletadas.insert(sessao_id.to_owned(), raiz);
 
-    // Ancestrais (até MAX_ANCESTRAIS) por leitura pontual.
-    let mut cur_mae = raiz
-        .get("sessao_mae")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
+    // Ancestrais (até MAX_ANCESTRAIS) por leitura pontual (seguindo `substituida_por`).
+    let mut cur_mae = mae_raiz;
     for _ in 0..MAX_ANCESTRAIS {
         let Some(mid) = cur_mae.take() else {
             break;
@@ -1116,20 +1564,20 @@ fn coletar_arvore<F: FonteSessoes + ?Sized>(
         if coletadas.contains_key(&mid) {
             break;
         }
-        let Some(m) = fonte.sessao(&mid) else {
+        let Some((id_vivo, m)) = resolver_sessao_viva(fonte, pessoa, &mid, &mut nos_cache) else {
             break;
         };
-        if !sessao_visivel_para(fonte, pessoa, &m, &mut nos_cache) {
+        if id_vivo != mid {
+            substituicoes.insert(mid, id_vivo.clone());
+        }
+        if coletadas.contains_key(&id_vivo) {
             break;
         }
-        cur_mae = m
-            .get("sessao_mae")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        coletadas.insert(mid, m);
+        cur_mae = mae_efetiva_da_sessao(&m, vinculos);
+        coletadas.insert(id_vivo, m);
     }
 
-    // Descendentes (BFS até MAX_PROFUNDIDADE) pelo índice `equipe_filhas`.
+    // Descendentes (BFS até MAX_PROFUNDIDADE) pelo índice `servico_sessoes_filhas` + `nucleo.db`.
     let mut fila: VecDeque<(String, u8)> = VecDeque::new();
     for fid in filhas_diretas {
         fila.push_back((fid, 1));
@@ -1140,42 +1588,175 @@ fn coletar_arvore<F: FonteSessoes + ?Sized>(
         if prof > MAX_PROFUNDIDADE || !visitados_desc.insert(fid.clone()) {
             continue;
         }
-        let Some(f) = fonte.sessao(&fid) else {
+        let Some((id_vivo, mut f)) = resolver_sessao_viva(fonte, pessoa, &fid, &mut nos_cache)
+        else {
             continue;
         };
-        if !sessao_visivel_para(fonte, pessoa, &f, &mut nos_cache) {
-            continue;
-        }
-        let estrutural = eh_tipo_estrutural(delegacao_tipo(&f));
-        coletadas.insert(fid.clone(), f);
-        if estrutural && prof < MAX_PROFUNDIDADE {
-            for neta in fonte.filhas_de(&fid) {
-                fila.push_back((neta, prof + 1));
+        if id_vivo != fid {
+            substituicoes.insert(fid.clone(), id_vivo.clone());
+            if !visitados_desc.insert(id_vivo.clone()) {
+                continue;
             }
         }
+        aplicar_vinculo_nucleo_na_sessao(&mut f, vinculos, &substituicoes);
+        let estrutural = eh_tipo_estrutural(delegacao_tipo(&f));
+        coletadas.insert(id_vivo.clone(), f);
+        if estrutural && prof < MAX_PROFUNDIDADE {
+            for neta in filhas_efetivas(fonte, vinculos, &id_vivo) {
+                fila.push_back((neta, prof + 1));
+            }
+            if id_vivo != fid {
+                for neta in filhas_efetivas(fonte, vinculos, &fid) {
+                    fila.push_back((neta, prof + 1));
+                }
+            }
+        }
+    }
+
+    for s in coletadas.values_mut() {
+        aplicar_vinculo_nucleo_na_sessao(s, vinculos, &substituicoes);
     }
     Some(coletadas)
 }
 
-/// A equipe de `sessao_id` a partir das sessões coletadas da árvore dela (já enriquecidas).
+/// A equipe de `sessao_id` a partir das sessões coletadas da árvore dela (já enriquecidas),
+/// somando eventuais trocas na fila (`destino_conversa_id IS NULL`) como `enfileirado`.
 fn montar_equipe(
     sessao_id: &str,
     coletadas: HashMap<String, Value>,
     pendentes: &HashMap<String, usize>,
+    vinculos: &VinculosNucleo,
 ) -> EquipeSessao {
-    let lista: Vec<Value> = coletadas.into_values().collect();
-    let mut mapa = projetar_todas(&lista, pendentes);
-    mapa.remove(sessao_id).unwrap_or_else(EquipeSessao::vazia)
+    let lista: Vec<Value> = coletadas.values().cloned().collect();
+    let mut por_id: HashMap<&str, &Value> = HashMap::with_capacity(lista.len());
+    for s in &lista {
+        if let Some(id) = s["sessao"].as_str() {
+            por_id.insert(id, s);
+        }
+    }
+    let Some(&sess_raiz) = por_id.get(sessao_id) else {
+        return EquipeSessao::vazia();
+    };
+    let mut filhas_por_mae: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for s in &lista {
+        let Some(id) = s["sessao"].as_str() else {
+            continue;
+        };
+        let Some(mae) = s.get("sessao_mae").and_then(Value::as_str) else {
+            continue;
+        };
+        if mae == id || !por_id.contains_key(mae) {
+            continue;
+        }
+        filhas_por_mae.entry(mae).or_default().push(s);
+    }
+
+    let mae = resolver_mae(sess_raiz, &por_id);
+    let mut delegados_brutos = coletar_descendentes(sessao_id, &por_id, &filhas_por_mae, pendentes);
+
+    // Acrescenta trocas ainda na fila (sem conversa de destino) da raiz e de seus descendentes
+    // estruturais dentro de MAX_PROFUNDIDADE.
+    let mut origens_fila: Vec<(String, u8)> = vec![(sessao_id.to_owned(), 0)];
+    for (d, _) in &delegados_brutos {
+        if d.nivel < MAX_PROFUNDIDADE
+            && eh_tipo_estrutural(&d.tipo)
+            && let Some(ref dsid) = d.sessao
+        {
+            origens_fila.push((dsid.clone(), d.nivel));
+        }
+    }
+    let mut trocas_vistas: HashSet<String> = delegados_brutos
+        .iter()
+        .filter_map(|(d, _)| d.troca_id.clone())
+        .collect();
+    for (orig_sid, prof) in origens_fila {
+        let prox_nivel = prof + 1;
+        if prox_nivel > MAX_PROFUNDIDADE {
+            continue;
+        }
+        let mae_tit = por_id
+            .get(orig_sid.as_str())
+            .map(|m| titulo_sessao(m))
+            .filter(|t| !t.is_empty())
+            .map(|t| truncar_chars(&t, 120));
+        for tf in vinculos.enfileiradas_de(&orig_sid) {
+            if !trocas_vistas.insert(tf.troca_id.clone()) {
+                continue;
+            }
+            let assunto_norm = normalizar_assunto(&tf.assunto);
+            let ass_opt = (!assunto_norm.is_empty()).then_some(assunto_norm);
+            delegados_brutos.push((
+                DelegadoSessao {
+                    troca_id: Some(tf.troca_id.clone()),
+                    tipo: tf.tipo.clone(),
+                    papel: papel_padrao_para_tipo(&tf.tipo).to_owned(),
+                    sessao: None,
+                    slug: tf.slug.clone(),
+                    nome: tf.nome.clone(),
+                    estado: "enfileirado".to_owned(),
+                    superada: false,
+                    parecer: String::new(),
+                    assunto: tf.assunto.clone(),
+                    modelo: String::new(),
+                    agente: String::new(),
+                    nivel: prox_nivel,
+                    criado_em: tf.criado_em.clone(),
+                    fim_em: None,
+                    atualizado_em: tf.atualizado_em.clone(),
+                    plano_passo: None,
+                    plano_total: None,
+                    plano_titulo: None,
+                    agora_faz: Some("Na fila para abrir".to_owned()),
+                    cobrancas: None,
+                    mae_titulo: mae_tit.clone(),
+                    modo_classe: None,
+                    modo_herdado: None,
+                    esperando_resposta: Vec::new(),
+                },
+                ass_opt,
+            ));
+        }
+    }
+
+    if mae.is_none() && delegados_brutos.is_empty() {
+        return EquipeSessao::vazia();
+    }
+    let (delegados, resumo) = consolidar_delegados(delegados_brutos);
+    EquipeSessao {
+        mae,
+        delegados,
+        resumo,
+        esperando_resposta: Vec::new(),
+    }
 }
 
-/// Projeta `EquipeSessao` de uma única sessão em O(árvore) usando o índice `equipe_filhas`
-/// e leituras pontuais em `SESSOES`/`PERMISSOES` (sem varrer tabelas inteiras).
-/// Aplica isolamento estrito `S-22`/`S-23` (dono + `pode_usar_no`) em todos os nós da árvore.
-///
-/// Para muitas sessões de uma vez (a lista), [`projetar_sessoes_em_lote`] dá o mesmo resultado
-/// sem uma ida ao banco por sessão.
-pub fn projetar_sessao_do_banco(srv: &Srv, pessoa: &str, sessao_id: &str) -> EquipeSessao {
-    let Some(mut coletadas) = coletar_arvore(srv, pessoa, sessao_id) else {
+fn carregar_vinculos_para_sessao_sync(
+    srv: &Srv,
+    pessoa: &str,
+    sessao_id: &str,
+    tem_vinculo_local: bool,
+) -> VinculosNucleo {
+    let Some((pool_n, email)) = info_nucleo_da_pessoa(srv, pessoa) else {
+        return VinculosNucleo::default();
+    };
+    let sid = sessao_id.to_owned();
+    srv.banco
+        .executar_async(move || async move {
+            if !tem_vinculo_local && !sessao_tem_vinculo_nucleo(&pool_n, &email, &sid).await {
+                return Ok(VinculosNucleo::default());
+            }
+            Ok(carregar_vinculos_nucleo(&pool_n, &email).await)
+        })
+        .unwrap_or_default()
+}
+
+fn projetar_sessao_do_banco_com_vinculos(
+    srv: &Srv,
+    pessoa: &str,
+    sessao_id: &str,
+    vinculos: &VinculosNucleo,
+) -> EquipeSessao {
+    let Some(mut coletadas) = coletar_arvore(srv, vinculos, pessoa, sessao_id) else {
         return EquipeSessao::vazia();
     };
     let mut pendentes: HashMap<String, usize> = HashMap::new();
@@ -1186,27 +1767,50 @@ pub fn projetar_sessao_do_banco(srv: &Srv, pessoa: &str, sessao_id: &str) -> Equ
         }
     }
     enriquecer_sessoes_com_progresso(srv, pessoa, &mut coletadas);
-    let mut eq = montar_equipe(sessao_id, coletadas, &pendentes);
+    let mut eq = montar_equipe(sessao_id, coletadas, &pendentes, vinculos);
     anotar_esperas(srv, sessao_id, &mut eq);
     eq
 }
 
+/// Projeta `EquipeSessao` de uma única sessão em O(árvore) usando o índice `servico_sessoes_filhas`,
+/// os vínculos de `nucleo.db` (`conversas.mae_id` e `trocas`) e leituras pontuais em
+/// `SESSOES`/`PERMISSOES` (sem varrer tabelas inteiras).
+/// Aplica isolamento estrito `S-22`/`S-23` (dono + `pode_usar_no`) em todos os nós da árvore.
+///
+/// Para muitas sessões de uma vez (a lista), [`projetar_sessoes_em_lote`] dá o mesmo resultado
+/// sem uma ida ao banco por sessão.
+pub fn projetar_sessao_do_banco(srv: &Srv, pessoa: &str, sessao_id: &str) -> EquipeSessao {
+    let Some(raiz) = srv.sessao(sessao_id) else {
+        return EquipeSessao::vazia();
+    };
+    let tem_local = raiz.get("sessao_mae").and_then(Value::as_str).is_some()
+        || srv.banco.tem_filhas(sessao_id).unwrap_or(false);
+    let vinculos = carregar_vinculos_para_sessao_sync(srv, pessoa, sessao_id, tem_local);
+    projetar_sessao_do_banco_com_vinculos(srv, pessoa, sessao_id, &vinculos)
+}
+
 /// A equipe de várias sessões de uma vez, para a lista (`GET /api/v1/sessoes`): a projeção de
 /// [`projetar_sessao_do_banco`] sem atravessar a ponte síncrona do banco. As sessões, as filhas
-/// e o acesso ao nó vêm de `fonte` (o retrato em lote); as permissões pendentes e o progresso de
-/// todas as árvores saem de uma leitura só, direto no `SqlitePool`. Sessão sem equipe fica fora
-/// do mapa.
+/// e o acesso ao nó vêm de `fonte` (o retrato em lote); os vínculos de `nucleo.db`, as
+/// permissões pendentes e o progresso de todas as árvores saem em lote, direto no `SqlitePool`.
+/// Sessão sem equipe fica fora do mapa.
 pub(crate) async fn projetar_sessoes_em_lote<F: FonteSessoes + Sync + ?Sized>(
     srv: &Srv,
     fonte: &F,
     pessoa: &str,
     sessoes: &[String],
 ) -> HashMap<String, EquipeSessao> {
+    let nucleo_info = info_nucleo_da_pessoa(srv, pessoa);
+    let vinculos = match &nucleo_info {
+        Some((pool_n, email)) => carregar_vinculos_nucleo(pool_n, email).await,
+        None => VinculosNucleo::default(),
+    };
+
     let mut arvores: Vec<(String, HashMap<String, Value>)> = Vec::new();
     let mut pares_no: Vec<(String, String)> = Vec::new();
     let mut vistos: HashSet<String> = HashSet::new();
     for sid in sessoes {
-        let Some(coletadas) = coletar_arvore(fonte, pessoa, sid) else {
+        let Some(coletadas) = coletar_arvore(fonte, &vinculos, pessoa, sid) else {
             continue;
         };
         for (id, s) in &coletadas {
@@ -1224,15 +1828,11 @@ pub(crate) async fn projetar_sessoes_em_lote<F: FonteSessoes + Sync + ?Sized>(
     let membros: Vec<String> = pares_no.iter().map(|(id, _)| id.clone()).collect();
     let pendentes =
         crate::sessoes_lote::pendentes_das_sessoes(srv.banco.pool_nucleo(), &membros).await;
-    let extras = carregar_progresso(
-        srv.banco.pool_eventos().clone(),
-        info_nucleo_da_pessoa(srv, pessoa),
-        pares_no,
-    )
-    .await;
+    let extras =
+        carregar_progresso(srv.banco.pool_eventos().clone(), nucleo_info, pares_no).await;
     for (sid, mut coletadas) in arvores {
         aplicar_progresso(&mut coletadas, &extras);
-        let mut eq = montar_equipe(&sid, coletadas, &pendentes);
+        let mut eq = montar_equipe(&sid, coletadas, &pendentes, &vinculos);
         // As esperas ficam por árvore, com o teto por consulta de `esperas_por_sessao`.
         let ids = ids_das_esperas(&sid, &eq);
         match nucleo_equipe::empresa::esperas::esperas_por_sessao(srv.banco.pool_nucleo(), &ids)
@@ -1798,7 +2398,8 @@ pub(crate) async fn pos_turno_fim_filha(srv: &Arc<Srv>, no: &str, ev: &Value) {
 }
 
 /// Notifica o dono da sessão (e ancestrais até profundidade 3) quando a árvore de equipe muda.
-/// Fast-path O(log N): sessões isoladas sem mãe nem filhas não varrem `SESSOES` nem emitem aviso.
+/// Fast-path O(log N): sessões isoladas sem mãe nem filhas (nem em `nucleo.db`) não varrem
+/// `SESSOES` nem emitem aviso.
 /// Sempre projeta com checagem `S-22`/`S-23` (`pode_usar_no`) igual ao GET.
 pub fn notificar_atualizacao(srv: &Srv, pessoa: &str, sessao_alterada: &str) {
     let Ok(Some(raiz)) = srv.banco.ler::<Value>(SESSOES, sessao_alterada) else {
@@ -1807,8 +2408,14 @@ pub fn notificar_atualizacao(srv: &Srv, pessoa: &str, sessao_alterada: &str) {
     if raiz["dono_sessao"].as_str() != Some(pessoa) {
         return;
     }
-    let tem_mae = raiz.get("sessao_mae").and_then(Value::as_str).is_some();
-    if !tem_mae && !srv.banco.tem_filhas(sessao_alterada).unwrap_or(false) {
+    let tem_local = raiz.get("sessao_mae").and_then(Value::as_str).is_some()
+        || srv.banco.tem_filhas(sessao_alterada).unwrap_or(false);
+    let vinculos = carregar_vinculos_para_sessao_sync(srv, pessoa, sessao_alterada, tem_local);
+    let tem_mae = mae_efetiva_da_sessao(&raiz, &vinculos).is_some();
+    let tem_filhas = srv.banco.tem_filhas(sessao_alterada).unwrap_or(false)
+        || !vinculos.filhas_de(sessao_alterada).is_empty()
+        || !vinculos.enfileiradas_de(sessao_alterada).is_empty();
+    if !tem_mae && !tem_filhas {
         return;
     }
 
@@ -1817,6 +2424,7 @@ pub fn notificar_atualizacao(srv: &Srv, pessoa: &str, sessao_alterada: &str) {
 
     let mut alvos = Vec::new();
     let mut vistos = HashSet::new();
+    let mut nos_cache = HashMap::new();
     let mut cur = Some((sessao_alterada.to_owned(), raiz));
     for _ in 0..=MAX_PROFUNDIDADE {
         let Some((id, s)) = cur.take() else {
@@ -1825,23 +2433,13 @@ pub fn notificar_atualizacao(srv: &Srv, pessoa: &str, sessao_alterada: &str) {
         if !vistos.insert(id.clone()) {
             break;
         }
-        let prox_mae = s
-            .get("sessao_mae")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let prox_mae = mae_efetiva_da_sessao(&s, &vinculos);
         alvos.push(id);
-        cur = prox_mae.and_then(|mid| {
-            srv.banco
-                .ler::<Value>(SESSOES, &mid)
-                .ok()
-                .flatten()
-                .filter(|m| m["dono_sessao"].as_str() == Some(pessoa))
-                .map(|m| (mid, m))
-        });
+        cur = prox_mae.and_then(|mid| resolver_sessao_viva(srv, pessoa, &mid, &mut nos_cache));
     }
 
     for id in alvos {
-        let eq = projetar_sessao_do_banco(srv, pessoa, &id);
+        let eq = projetar_sessao_do_banco_com_vinculos(srv, pessoa, &id, &vinculos);
         srv.avisar(
             "equipe.atualizada",
             json!({"sessao": id, "equipe": eq}),
@@ -2304,7 +2902,12 @@ mod tests {
         ]);
         aplicar_progresso(&mut coletadas, &extras);
 
-        let eq_mae = montar_equipe("s-mae", coletadas.clone(), &HashMap::new());
+        let eq_mae = montar_equipe(
+            "s-mae",
+            coletadas.clone(),
+            &HashMap::new(),
+            &VinculosNucleo::default(),
+        );
         let dev = eq_mae
             .delegados
             .iter()
@@ -2324,9 +2927,146 @@ mod tests {
         assert_eq!(blood.assunto, "Blood #01 · minijinja (Jinja2)");
         assert_eq!(blood.agente, "antigravity");
 
-        let eq_filha = montar_equipe("s-dev-nota", coletadas, &HashMap::new());
+        let eq_filha = montar_equipe(
+            "s-dev-nota",
+            coletadas,
+            &HashMap::new(),
+            &VinculosNucleo::default(),
+        );
         let mae = eq_filha.mae.expect("mae hidratada");
         assert_eq!(mae.slug.as_deref(), Some("pesquisador"));
         assert_eq!(mae.nome, "Pesquisador & Radar");
+    }
+
+    struct FonteMemoria {
+        sessoes: HashMap<String, Value>,
+        filhas: HashMap<String, Vec<String>>,
+    }
+
+    impl FonteSessoes for FonteMemoria {
+        fn sessao(&self, id: &str) -> Option<Value> {
+            self.sessoes.get(id).cloned()
+        }
+        fn filhas_de(&self, mae: &str) -> Vec<String> {
+            self.filhas.get(mae).cloned().unwrap_or_default()
+        }
+        fn pode_usar_no(&self, pessoa: &str, _no: &str) -> bool {
+            pessoa == "ana"
+        }
+    }
+
+    #[test]
+    fn vinculos_nucleo_unificam_falar_revisao_failover_e_fila_na_mesma_equipe() {
+        let s_raiz = sessao("s-raiz", "livre", None, None, "2026-12-30T01:00:00Z");
+        let s_repasse = sessao("s-repasse", "rodando", None, None, "2026-12-30T01:01:00Z");
+        let s_revisao = sessao("s-revisao", "rodando", None, None, "2026-12-30T01:02:00Z");
+        let mut s_old = sessao(
+            "s-old",
+            "fechada",
+            Some("s-raiz"),
+            Some(json!({"tipo": "subchat", "slug": "dev", "assunto": "Migrar API"})),
+            "2026-12-30T01:03:00Z",
+        );
+        s_old["substituida_por"] = json!("s-new");
+        let s_new = sessao("s-new", "rodando", None, None, "2026-12-30T01:04:00Z");
+
+        let fonte = FonteMemoria {
+            sessoes: HashMap::from([
+                ("s-raiz".into(), s_raiz),
+                ("s-repasse".into(), s_repasse),
+                ("s-revisao".into(), s_revisao),
+                ("s-old".into(), s_old),
+                ("s-new".into(), s_new),
+            ]),
+            filhas: HashMap::from([("s-raiz".into(), vec!["s-old".into()])]),
+        };
+
+        let vinculos = VinculosNucleo {
+            mae_de: HashMap::from([
+                (
+                    "s-repasse".into(),
+                    (
+                        "s-raiz".into(),
+                        false,
+                        Some(MetaVinculoNucleo {
+                            tipo: "repasse".into(),
+                            troca_id: Some("101".into()),
+                            assunto: Some("Ajustar botão".into()),
+                            parecer: None,
+                        }),
+                    ),
+                ),
+                (
+                    "s-revisao".into(),
+                    (
+                        "s-repasse".into(),
+                        false,
+                        Some(MetaVinculoNucleo {
+                            tipo: "revisao".into(),
+                            troca_id: Some("102".into()),
+                            assunto: Some("Revisar PR".into()),
+                            parecer: Some("aprovado".into()),
+                        }),
+                    ),
+                ),
+            ]),
+            filhas_de: HashMap::from([
+                ("s-raiz".into(), vec!["s-repasse".into()]),
+                ("s-repasse".into(), vec!["s-revisao".into()]),
+            ]),
+            enfileiradas_de: HashMap::from([(
+                "s-raiz".into(),
+                vec![TrocaNaFilaNucleo {
+                    troca_id: "103".into(),
+                    tipo: "consulta".into(),
+                    slug: Some("infra".into()),
+                    nome: "Infra".into(),
+                    assunto: "Conferir limite".into(),
+                    criado_em: "2026-12-30T01:05:00Z".into(),
+                    atualizado_em: "2026-12-30T01:05:00Z".into(),
+                }],
+            )]),
+        };
+
+        let col_raiz = coletar_arvore(&fonte, &vinculos, "ana", "s-raiz").expect("arvore raiz");
+        let eq_raiz = montar_equipe("s-raiz", col_raiz, &HashMap::new(), &vinculos);
+        assert_eq!(eq_raiz.resumo.trabalhando, 3, "repasse + revisao + s-new");
+        assert_eq!(eq_raiz.resumo.enfileirados, 1, "troca 103 na fila");
+        assert!(
+            !eq_raiz
+                .delegados
+                .iter()
+                .any(|d| d.sessao.as_deref() == Some("s-old")),
+            "sessao fechada substituida por failover não duplica"
+        );
+        let d_new = eq_raiz
+            .delegados
+            .iter()
+            .find(|d| d.sessao.as_deref() == Some("s-new"))
+            .expect("substituta viva s-new");
+        assert_eq!(d_new.slug.as_deref(), Some("dev"));
+        assert_eq!(d_new.assunto, "Migrar API");
+
+        let d_rev = eq_raiz
+            .delegados
+            .iter()
+            .find(|d| d.sessao.as_deref() == Some("s-revisao"))
+            .expect("revisao nivel 2");
+        assert_eq!(d_rev.nivel, 2);
+        assert_eq!(d_rev.papel, "revisor");
+        assert_eq!(d_rev.parecer, "aprovado");
+
+        let d_fila = eq_raiz
+            .delegados
+            .iter()
+            .find(|d| d.troca_id.as_deref() == Some("103"))
+            .expect("delegado enfileirado");
+        assert!(d_fila.sessao.is_none());
+        assert_eq!(d_fila.estado, "enfileirado");
+
+        // A filha de `orq_falar` resolve `equipe.mae` para a raiz!
+        let col_rep = coletar_arvore(&fonte, &vinculos, "ana", "s-repasse").expect("arvore repasse");
+        let eq_rep = montar_equipe("s-repasse", col_rep, &HashMap::new(), &vinculos);
+        assert_eq!(eq_rep.mae.as_ref().map(|m| m.sessao.as_str()), Some("s-raiz"));
     }
 }

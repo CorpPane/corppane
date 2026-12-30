@@ -1076,6 +1076,62 @@ pub(crate) async fn orq_das_sessoes<F: FonteSessoes + Sync + ?Sized>(
         }
     };
     let slugs = carregar_slugs_funcionarios(n.pool_nucleo()).await;
+    // Origem via primeira troca recebida (`repasse`/`consulta`/`revisao`/`aviso`/`subchat`)
+    // para conversas abertas sem `mae_id` (`orq_falar`, `revisao` de entrega).
+    let mut origem_troca_por_conv: HashMap<i64, (i64, String, String, String)> = HashMap::new();
+    let sem_mae_ids: Vec<i64> = linhas
+        .iter()
+        .filter(|r| r.try_get::<Option<i64>, _>("c_mae_id").ok().flatten().is_none())
+        .filter_map(|r| r.try_get::<i64, _>("c_id").ok())
+        .collect();
+    if !sem_mae_ids.is_empty()
+        && let Ok(trows) = sqlx::query(
+            "SELECT t.destino_conversa_id AS dest_id, o.id AS o_id, o.titulo AS o_titulo, \
+                    o.sessao AS o_sessao, ofunc.slug AS o_slug \
+               FROM trocas t \
+               JOIN conversas o ON o.id = t.origem_conversa_id AND o.email = t.email \
+               LEFT JOIN funcionarios ofunc ON ofunc.id = o.funcionario_id \
+              WHERE t.email = ?1 \
+                AND t.destino_conversa_id IN (SELECT value FROM json_each(?2)) \
+                AND t.tipo IN ('subchat', 'repasse', 'consulta', 'revisao', 'aviso') \
+                AND t.origem_conversa_id IS NOT NULL \
+                AND t.origem_conversa_id != t.destino_conversa_id \
+                AND COALESCE(o.mae_id, 0) != t.destino_conversa_id \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM trocas prev \
+                     WHERE prev.email = t.email \
+                       AND prev.origem_conversa_id = t.destino_conversa_id \
+                       AND prev.tipo IN ('subchat', 'repasse', 'consulta', 'revisao', 'aviso') \
+                       AND prev.id < t.id \
+                ) \
+              ORDER BY t.id ASC",
+        )
+        .bind(&ident.email)
+        .bind(json!(sem_mae_ids).to_string())
+        .fetch_all(n.pool_nucleo())
+        .await
+    {
+        for tr in trows {
+            let Ok(dest_id) = tr.try_get::<i64, _>("dest_id") else {
+                continue;
+            };
+            if origem_troca_por_conv.contains_key(&dest_id) {
+                continue;
+            }
+            let Ok(o_id) = tr.try_get::<i64, _>("o_id") else {
+                continue;
+            };
+            origem_troca_por_conv.insert(
+                dest_id,
+                (
+                    o_id,
+                    texto(&tr, "o_titulo"),
+                    texto(&tr, "o_sessao"),
+                    texto(&tr, "o_slug"),
+                ),
+            );
+        }
+    }
     //  P4: de quem cada sessão espera resposta (uma consulta só).
     let mut esperas =
         match nucleo_equipe::empresa::esperas::esperas_por_sessao(n.pool_nucleo(), sessoes).await {
@@ -1128,12 +1184,25 @@ pub(crate) async fn orq_das_sessoes<F: FonteSessoes + Sync + ?Sized>(
             tem_entrega_pronta,
             &slugs,
         );
+        let c_id_opt = r.try_get::<i64, _>("c_id").ok();
         let mae_id = r.try_get::<Option<i64>, _>("c_mae_id").ok().flatten();
+        let troca_orig = if mae_id.is_none() {
+            c_id_opt.and_then(|cid| origem_troca_por_conv.get(&cid))
+        } else {
+            None
+        };
         let mae_titulo_bruto = texto(r, "m_titulo");
-        let mae_titulo: Option<String> = mae_id.and_then(|_| {
-            let limpo = mae_titulo_bruto.trim();
-            (!limpo.is_empty()).then(|| cortar_chars(limpo, 120, true))
-        });
+        let mae_titulo: Option<String> = mae_id
+            .and_then(|_| {
+                let limpo = mae_titulo_bruto.trim();
+                (!limpo.is_empty()).then(|| cortar_chars(limpo, 120, true))
+            })
+            .or_else(|| {
+                troca_orig.and_then(|(_, otit, _, _)| {
+                    let limpo = otit.trim();
+                    (!limpo.is_empty()).then(|| cortar_chars(limpo, 120, true))
+                })
+            });
         let mae_sessao = texto(r, "m_sessao");
         let mae_slug = texto(r, "m_slug");
         let ag_rotina_id = r.try_get::<Option<i64>, _>("ag_rotina_id").ok().flatten();
@@ -1161,6 +1230,24 @@ pub(crate) async fn orq_das_sessoes<F: FonteSessoes + Sync + ?Sized>(
                 .clone()
                 .unwrap_or_else(|| format!("Conversa #{mid}"));
             let oslug = (!mae_slug.trim().is_empty()).then(|| mae_slug.trim().to_owned());
+            Some(OrigemSessao {
+                tipo: "conversa".to_owned(),
+                id: oid,
+                titulo: otit,
+                slug: oslug,
+            })
+        } else if let Some((oid_num, otit_bruto, osess, oslug_bruto)) = troca_orig {
+            let oid = if !osess.trim().is_empty() {
+                osess.trim().to_owned()
+            } else {
+                oid_num.to_string()
+            };
+            let otit = if !otit_bruto.trim().is_empty() {
+                cortar_chars(otit_bruto.trim(), 120, true)
+            } else {
+                format!("Conversa #{oid_num}")
+            };
+            let oslug = (!oslug_bruto.trim().is_empty()).then(|| oslug_bruto.trim().to_owned());
             Some(OrigemSessao {
                 tipo: "conversa".to_owned(),
                 id: oid,

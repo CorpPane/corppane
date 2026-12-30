@@ -24,6 +24,7 @@ import { ligarTopoConversa, atualizarTopoConversa } from './n3a-topo-conversa.js
 import { resolverIdentidadeConversa, copiarTextoSeguro } from './n3a-identidade-conversa.js';
 import { ligarNarrador } from './n3a-narrador.js';
 import { atualizarBadgeEquipeEsperando } from './n3a-conversa-folha.js';
+import { ligarSubAbasSessao, atualizarSubAbasSessao, selecionarFilhaSessao } from './n3a-sessao-filhas.js';
 import { iniciarTextoChat } from './n3a-texto-chat.js';
 import { ligarCasca } from './n3a-lembrete.js';
 import { ehFerramentaNavegador, renderCartaoBrowser } from './browser-cartao.js';
@@ -358,6 +359,7 @@ export function ligar(c) {
   ligarCasca();
   ligarTopoConversa(c);
   ligarNarrador(c);
+  ligarSubAbasSessao(c);
   if (typeof c.atualizarEquipe === 'function' && !c.__n3aEqBadgeEnvolvido) {
     c.__n3aEqBadgeEnvolvido = true;
     const eqOrig = c.atualizarEquipe.bind(c);
@@ -365,6 +367,7 @@ export function ligar(c) {
       const r = eqOrig(...a);
       atualizarBadgeEquipeEsperando(c);
       atualizarTopoConversa(c);
+      atualizarSubAbasSessao(c);
       return r;
     };
   }
@@ -394,6 +397,10 @@ export function abrirDelegado(c, sessao, origem, evento) {
   if (evento && (evento.metaKey || evento.ctrlKey)) {
     emitir('abrir-sessao', { sessao, origem, emAba: true });
     return Promise.resolve(null);
+  }
+  if (c && !(c.o && c.o.ehSubAba)) {
+    selecionarFilhaSessao(c, sessao);
+    return Promise.resolve(c.__subAbas || null);
   }
   return import('./n3a-conversa-folha.js').then((m) => m.abrirFolhaFilha({ sessao, mae: c, origem, evento }));
 }
@@ -601,6 +608,7 @@ function cabecalho(c) {
   barra(c);
   atualizarBadgeEquipeEsperando(c);
   atualizarTopoConversa(c);
+  atualizarSubAbasSessao(c);
   // verificação de conta: com o retrato da conversa em mãos e sempre que o perfil dela muda, vale o
   // estado durável da conta (o aviso ao vivo é efêmero e o retrato da sessão não o guarda)
   const perfil = podeConferirConta(c) ? perfilDe(c.info.perfil) : null;

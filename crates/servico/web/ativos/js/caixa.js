@@ -5,7 +5,7 @@ import { h, botao, limpar, icone } from './dom.js';
 import { criarAvatar, definirEstadoAvatar, reviverAvataresEm } from './avatar.js';
 import {
   normalizarEquipe, temEquipe, assinaturaEquipe, participantePrincipal, criarPilhaAvatares, criarFaixaPedidoCaixa,
-  substituirPreservandoFoco,
+  substituirPreservandoFoco, ehFilhaAgrupada, resumoGrupoSessao, ativasPorRaiz, casaGrupo,
 } from './multiAgente.js';
 import {
   estado, ouvir, emitir, souDonoOuAutorizado, atualizarSessao, pendentesDaSessao, sessaoParada,
@@ -30,13 +30,17 @@ const sessaoConcluida = (s) => Boolean(
   ),
 );
 
+const pendCount = (id) => pendentesDaSessao(id).length;
+const grupoInfo = (s) => resumoGrupoSessao(s, estado.sessoes, pendCount);
+const abrirNoGrupo = (raizId, id, origem) => emitir('abrir-sessao', id === raizId ? { sessao: raizId, origem } : { sessao: raizId, filha: id, origem });
+
 const SUBVISTAS_CAIXA = [
   ['todos', 'Todos', () => true],
-  ['aberto', 'Em aberto', (s) => ['rodando', 'livre', 'esperando_permissao', 'dormindo'].includes(s.estado) && !sessaoConcluida(s)],
-  ['rodando', 'Rodando', (s) => s.estado === 'rodando'],
-  ['porti', 'Por ti', (s) => s.estado === 'esperando_permissao' || pendentesDaSessao(s.sessao).length > 0],
+  ['aberto', 'Em aberto', (s, g) => (g.ativo || ['rodando', 'livre', 'esperando_permissao', 'dormindo'].includes(s.estado)) && !(sessaoConcluida(s) && !g.ativo)],
+  ['rodando', 'Rodando', (s, g) => g.rodando],
+  ['porti', 'Por ti', (s, g) => g.esperandoPermissao],
   ['parou', 'Parou ou erro', (s) => sessaoParada(s)],
-  ['concluidos', 'Concluídos', (s) => sessaoConcluida(s)],
+  ['concluidos', 'Concluídos', (s, g) => !g.ativo && sessaoConcluida(s)],
 ];
 
 const chaveAgente = (s) => txt((s && s.funcionario && s.funcionario.slug) || (s && s.agente)) || txt(s && s.sessao) || 'agente';
@@ -544,12 +548,13 @@ export class VistaCaixa {
 
   renderLista() {
     const todas = ordenarSessoes([...estado.sessoes.values()]);
-
-    const ativasBase = todas.filter((s) => s.estado === 'rodando' || s.estado === 'esperando_permissao');
+    const raizes = todas.filter((s) => !ehFilhaAgrupada(s, estado.sessoes));
+    const grupos = new Map(raizes.map((s) => [s.sessao, grupoInfo(s)]));
+    raizes.sort((a, b) => (sessaoFixada(b.sessao) - sessaoFixada(a.sessao)) || (grupos.get(b.sessao).ultimaAtividade - grupos.get(a.sessao).ultimaAtividade));
+    const filtro = { quem: this.quem, busca: this.busca, textoBuscaFn: textoBusca };
+    const ativasBase = ativasPorRaiz(estado.sessoes, pendCount);
     const filtroAtivo = Boolean(this.busca || this.quem);
-    const ativas = filtroAtivo
-      ? ativasBase.filter((s) => (!this.quem || txt(s.agente) === this.quem) && (!this.busca || textoBusca(s).includes(this.busca)))
-      : ativasBase;
+    const ativas = filtroAtivo ? ativasBase.filter(([s]) => casaGrupo(s, estado.sessoes, filtro)) : ativasBase;
     this.agoraCont.textContent = filtroAtivo && ativas.length !== ativasBase.length
       ? `${ativas.length}/${ativasBase.length}`
       : String(ativas.length);
@@ -559,12 +564,12 @@ export class VistaCaixa {
         : 'Nenhuma conversa rodando agora — use o campo acima para iniciar um pedido.';
       substituirPreservandoFoco(this.agoraFaixa, h('p.agora-vazio', msgVazioAgora), this.campoTexto);
     } else {
-      substituirPreservandoFoco(this.agoraFaixa, ativas.map((s) => this.cartaoAgora(s)), this.campoTexto);
+      substituirPreservandoFoco(this.agoraFaixa, ativas.map(([s, g]) => this.cartaoAgora(s, g)), this.campoTexto);
     }
 
     for (const [id, , pred] of SUBVISTAS_CAIXA) {
       const obj = this.chips.get(id);
-      if (obj) obj.cont.textContent = String(todas.filter(pred).length);
+      if (obj) obj.cont.textContent = String(raizes.filter((s) => pred(s, grupos.get(s.sessao))).length);
     }
 
     const agentes = new Set();
@@ -604,7 +609,7 @@ export class VistaCaixa {
     }
 
     const pred = SUBVISTAS_CAIXA.find((x) => x[0] === this.filtro)[2];
-    const vis = todas.filter((s) => pred(s) && (!this.quem || txt(s.agente) === this.quem) && (!this.busca || textoBusca(s).includes(this.busca)));
+    const vis = raizes.filter((s) => pred(s, grupos.get(s.sessao)) && casaGrupo(s, estado.sessoes, filtro));
     if (!vis.length) {
       const temOrq = Boolean(this.caixaOrq && typeof this.caixaOrq.temItensVisiveis === 'function' && this.caixaOrq.temItensVisiveis());
       const titVazio = temOrq ? 'Nenhuma conversa na lista' : 'Nada encontrado';
@@ -624,13 +629,16 @@ export class VistaCaixa {
     this.marcarAberta();
   }
 
-  cartaoAgora(s) {
-    const st = s.estado || 'rodando';
+  cartaoAgora(s, g = grupoInfo(s)) {
+    const st = g.ativo ? g.estado : s.estado || 'rodando';
+    const ep = st === 'esperando_permissao';
+    const animar = g.rodando || st === 'rodando';
     const ag = chaveAgente(s);
     const espEl = h('span.esp-id');
     const esp = rotularEspecialista(espEl, s);
     const agEl = rotularAgente(h('span.agente-nome'), s);
-    const rot = st === 'esperando_permissao' ? 'Por ti' : ROTULO_ESTADO[st] || txt(st);
+    const rot = ep ? 'Por ti' : ROTULO_ESTADO[st] || txt(st);
+    const seloCls = `selo${ep ? ' vez' : st === 'rodando' ? ' ok' : ''}`;
     const eq = normalizarEquipe(s.equipe);
     const gastoTxt = textoGastoCurto(s.gasto);
     const chipGasto = gastoTxt ? h('span.gasto-chip.mono.num', { title: dicaGasto(s.gasto), 'data-gasto-sessao': s.sessao }, gastoTxt) : null;
@@ -638,11 +646,11 @@ export class VistaCaixa {
       const bt = h('button.cartao.agora-cartao', {
         type: 'button',
         'data-sessao': s.sessao,
-        classe: st === 'esperando_permissao' ? 'vez' : '',
+        classe: ep ? 'vez' : '',
       },
         h('div.agora-topo',
-          h('span.agente-chip', criarAvatar(ag, st, 'p', undefined, { animar: st === 'rodando' }), esp ? espEl : agEl),
-          h('span', { classe: `selo${st === 'esperando_permissao' ? ' vez' : st === 'rodando' ? ' ok' : ''}` }, rot),
+          h('span.agente-chip', criarAvatar(ag, st, 'p', undefined, { animar }), esp ? espEl : agEl),
+          h('span', { classe: seloCls }, rot),
         ),
         h('div.agora-titulo', txt(s.titulo) || resumoPasta(s.pasta) || s.sessao),
         h('div.agora-meta',
@@ -656,13 +664,13 @@ export class VistaCaixa {
       return bt;
     }
 
-    const totalAgentes = 1 + eq.resumo.total;
+    const totalAgentes = Math.max(1 + eq.resumo.total, g.totalAgentes);
     const principal = participantePrincipal(s);
-    const abrir = (id, origem) => emitir('abrir-sessao', { sessao: id, origem });
+    const abrir = (id, origem) => abrirNoGrupo(s.sessao, id, origem);
     const pilha = criarPilhaAvatares(principal, eq.delegados, {
       max: 4,
       tamanho: 'p',
-      animar: st === 'rodando',
+      animar,
       clicavel: true,
       aoAbrir: abrir,
       sessaoOverflow: s.sessao,
@@ -686,11 +694,11 @@ export class VistaCaixa {
     corpoBt.addEventListener('click', () => abrir(s.sessao, corpoBt));
     return h('article.cartao.agora-cartao.agora-multi', {
       'data-sessao': s.sessao,
-      classe: st === 'esperando_permissao' ? 'vez' : '',
+      classe: ep ? 'vez' : '',
     },
       h('div.agora-topo.agora-topo-multi',
         pilha,
-        h('span', { classe: `selo${st === 'esperando_permissao' ? ' vez' : st === 'rodando' ? ' ok' : ''}` }, rot),
+        h('span', { classe: seloCls }, rot),
       ),
       corpoBt,
     );
@@ -724,8 +732,9 @@ export class VistaCaixa {
       c = { li, env: li, bt, faixaSlot, eqAssin: '', av, espEl, agNome, tit, hora, led, est, maq, pasta, gasto, pend };
       this.cartoes.set(s.sessao, c);
     }
-    const st = s.estado || 'livre';
-    const animar = st === 'rodando';
+    const g = grupoInfo(s);
+    const st = g.ativo ? g.estado : (s.estado || 'livre');
+    const animar = g.rodando || st === 'rodando';
     c.tit.textContent = txt(s.titulo) || resumoPasta(s.pasta) || s.sessao;
     const esp = rotularEspecialista(c.espEl, s);
     rotularAgente(c.agNome, s);
@@ -740,11 +749,11 @@ export class VistaCaixa {
     c.gasto.textContent = gastoTxt;
     if (gastoTxt) c.gasto.setAttribute('title', dicaGasto(s.gasto));
     else c.gasto.removeAttribute('title');
-    const np = pendentesDaSessao(s.sessao).length;
+    const np = g.pendentes;
     c.pend.hidden = !np;
     c.pend.textContent = `Por ti (${np})`;
-    const vez = st === 'esperando_permissao' || st === 'parada_no_limite' || np > 0;
-    const err = st === 'erro';
+    const vez = st === 'esperando_permissao' || s.estado === 'parada_no_limite' || np > 0;
+    const err = s.estado === 'erro';
     c.bt.classList.toggle('vez', vez);
     c.bt.classList.toggle('erro', err);
     c.bt.classList.toggle('fixada', sessaoFixada(s.sessao));
@@ -772,7 +781,7 @@ export class VistaCaixa {
             else this.equipesExpandidas.delete(s.sessao);
             this.cartaoPedido(s);
           },
-          aoAbrir: (id, origem) => emitir('abrir-sessao', { sessao: id, origem }),
+          aoAbrir: (id, origem) => abrirNoGrupo(s.sessao, id, origem),
         }), c.bt);
       } else {
         reviverAvataresEm(c.faixaSlot);

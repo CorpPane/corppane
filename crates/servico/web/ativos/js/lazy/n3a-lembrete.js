@@ -13,6 +13,7 @@ import {
   contarPendentes, contarAtencaoCaixa, contarSubirEsperando, contarPendenciasOutrasAreas,
 } from '../estado.js';
 import { criarAvatar } from '../avatar.js';
+import { ehFilhaAgrupada, resumoGrupoSessao, filhasDoGrupo, casaGrupo } from '../multiAgente.js';
 import { PainelLateral } from '../painelLateral.js';
 import { VistaConversas, textoBusca, mesmosFilhos } from '../vistas.js';
 import { VistaCaixa } from '../caixa.js';
@@ -880,16 +881,20 @@ function envolverPainelLateral() {
   PainelLateral.prototype.renderListaConversas = function renderListaConversasEnriquecida(alvo) {
     instanciasPainelLat.add(this);
     const todas = ordenarSessoesComLembrete([...estado.sessoes.values()])
-      .filter((s) => !this.buscaConv || textoBusca(s).includes(this.buscaConv));
+      .filter((s) => !(s.substituida_por && estado.sessoes.has(s.substituida_por)) && !ehFilhaAgrupada(s, estado.sessoes))
+      .filter((s) => !this.buscaConv || casaGrupo(s, estado.sessoes, { busca: this.buscaConv, textoBuscaFn: textoBusca }));
     if (!todas.length) {
       limpar(alvo, h('p.apoio.lat-vazio', 'Nenhuma conversa nesta área.'));
       return;
     }
     const fuso = obterFusoEmpresa();
-    const esperando = todas.filter((s) => s.estado === 'esperando_permissao' || pendentesDaSessao(s.sessao).length > 0 || sessaoParada(s) || sessaoEsperandoOk(s));
+    const pendFn = (id) => pendentesDaSessao(id).length;
+    const grupos = new Map(todas.map((s) => [s.sessao, resumoGrupoSessao(s, estado.sessoes, pendFn)]));
+    const espOkGrupo = (s) => sessaoEsperandoOk(s) || filhasDoGrupo(s, estado.sessoes).some(sessaoEsperandoOk);
+    const esperando = todas.filter((s) => grupos.get(s.sessao).esperandoPermissao || sessaoParada(s) || espOkGrupo(s));
     const comLembrete = todas.filter((s) => lembreteDaSessao(s) && !esperando.includes(s));
     const fixadas = todas.filter((s) => sessaoFixada(s.sessao) && !esperando.includes(s) && !comLembrete.includes(s));
-    const rodando = todas.filter((s) => s.estado === 'rodando' && !esperando.includes(s) && !comLembrete.includes(s) && !fixadas.includes(s));
+    const rodando = todas.filter((s) => grupos.get(s.sessao).rodando && !esperando.includes(s) && !comLembrete.includes(s) && !fixadas.includes(s));
     const recentes = todas.filter((s) => !esperando.includes(s) && !comLembrete.includes(s) && !fixadas.includes(s) && !rodando.includes(s)).slice(0, 30);
 
     const bloco = (titulo, lista, { destaque = false, grupoId = '', iconeGrupo = null } = {}) => {
@@ -900,14 +905,17 @@ function envolverPainelLateral() {
           iconeGrupo ? h('span.n3a-lemb-grupo-ico', { 'aria-hidden': 'true' }, icone(iconeGrupo)) : null,
           `${titulo} (${lista.length})`),
         h('ul.lat-lista', lista.map((s) => {
+          const g = grupos.get(s.sessao);
+          const stEf = g.ativo ? g.estado : s.estado;
           const ativa = s.sessao === estado.sessaoAberta;
           const naoLida = sessaoEhNaoLida(s);
           const fix = sessaoFixada(s.sessao);
-          const espOk = sessaoEsperandoOk(s);
+          const espOk = espOkGrupo(s);
           const lemb = lembreteDaSessao(s);
           const titTexto = txt(s.titulo) || resumoPasta(s.pasta) || s.sessao;
           const sp = h('span.lat-item-tit');
           revelarEm(sp, titTexto);
+          const agSuf = g.totalAgentes > 1 ? ` · ${g.totalAgentes} agentes` : '';
           const bt = h('button.lat-item', {
             type: 'button',
             classe: `${ativa ? 'ativa' : ''}${destaque ? ' vez' : ''}${naoLida ? ' nao-lida' : ''}${fix ? ' fixada' : ''}`.trim(),
@@ -915,13 +923,13 @@ function envolverPainelLateral() {
             'data-esperando-ok': espOk ? '1' : undefined,
             on: { click: (e) => this.aoAbrirSessao(s.sessao, e.currentTarget) },
           },
-            criarAvatar(txt(s.agente) || s.sessao, s.estado, 'pp', undefined, { animar: s.estado === 'rodando' }),
+            criarAvatar(txt(s.agente) || s.sessao, stEf, 'pp', undefined, { animar: g.rodando }),
             h('span.lat-item-txt',
               sp,
               h('span.n3a-lat-meta',
                 espOk ? h('span.selo.vez.n3a-selo-ok', 'Esperando ok') : null,
                 lemb ? h('span.selo.n3a-selo-lemb', icone('relogio'), formatarQuandoLembrete(lemb.quando, fuso) || 'Lembrar') : null,
-                h('span.apoio', `${ROTULO_ESTADO[s.estado] || txt(s.estado)} · ${tempoRelativo(s.ultima_atividade)}`),
+                h('span.apoio', `${ROTULO_ESTADO[stEf] || txt(stEf)}${agSuf} · ${tempoRelativo(s.ultima_atividade)}`),
               ),
             ),
             naoLida ? h('span.conv-nao-lida', { title: 'Não lida', 'aria-label': 'Não lida' }) : null,
@@ -1223,18 +1231,30 @@ function envolverVistaCaixa() {
     instanciasCaixa.add(this);
     listaNoLugar(this.lista); // #105383: idem na Caixa (e a rolagem não pula um cartão)
     renderListaOrig.call(this);
-    const todas = ordenarSessoesComLembrete([...estado.sessoes.values()]);
-    const ehConcluido = (s) => (
-      s.estado === 'fechada'
-      || (s.orq && s.orq.situacao === 'concluida' && s.estado !== 'rodando' && !sessaoParada(s))
-    ) && !sessaoEsperandoOk(s);
-    const ehAberto = (s) => (
-      ['rodando', 'livre', 'esperando_permissao', 'dormindo'].includes(s.estado) && !ehConcluido(s)
-    ) || sessaoEsperandoOk(s);
-    const ehPorTi = (s) => s.estado === 'esperando_permissao' || pendentesDaSessao(s.sessao).length > 0 || sessaoEsperandoOk(s);
+    const todas = ordenarSessoesComLembrete([...estado.sessoes.values()])
+      .filter((s) => !ehFilhaAgrupada(s, estado.sessoes));
+    const pendFn = (id) => pendentesDaSessao(id).length;
+    const grupos = new Map(todas.map((s) => [s.sessao, resumoGrupoSessao(s, estado.sessoes, pendFn)]));
+    const espOkGrupo = (s) => sessaoEsperandoOk(s) || filhasDoGrupo(s, estado.sessoes).some(sessaoEsperandoOk);
+    const ehConcluido = (s) => {
+      const g = grupos.get(s.sessao);
+      return !g.ativo && !espOkGrupo(s) && (
+        s.estado === 'fechada'
+        || (s.orq && s.orq.situacao === 'concluida' && s.estado !== 'rodando' && !sessaoParada(s))
+      );
+    };
+    const ehAberto = (s) => {
+      const g = grupos.get(s.sessao);
+      return (g.ativo || ['rodando', 'livre', 'esperando_permissao', 'dormindo'].includes(s.estado)) && !ehConcluido(s) || espOkGrupo(s);
+    };
+    const ehPorTi = (s) => grupos.get(s.sessao).esperandoPermissao || espOkGrupo(s);
 
+    const cTodos = this.chips.get('todos');
+    if (cTodos) cTodos.cont.textContent = String(todas.length);
     const cAb = this.chips.get('aberto');
     if (cAb) cAb.cont.textContent = String(todas.filter(ehAberto).length);
+    const cRod = this.chips.get('rodando');
+    if (cRod) cRod.cont.textContent = String(todas.filter((s) => grupos.get(s.sessao).rodando).length);
     const cPt = this.chips.get('porti');
     if (cPt) cPt.cont.textContent = String(todas.filter(ehPorTi).length);
     const cCo = this.chips.get('concluidos');
@@ -1243,14 +1263,15 @@ function envolverVistaCaixa() {
     const predMapa = {
       todos: () => true,
       aberto: ehAberto,
-      rodando: (s) => s.estado === 'rodando',
+      rodando: (s) => grupos.get(s.sessao).rodando,
       porti: ehPorTi,
       parou: (s) => sessaoParada(s),
       concluidos: ehConcluido,
     };
     const pred = predMapa[this.filtro];
     if (pred && estado.sessoesSituacao !== 'carregando' && estado.sessoesSituacao !== 'erro' && todas.length) {
-      const vis = todas.filter((s) => pred(s) && (!this.quem || txt(s.agente) === this.quem) && (!this.busca || textoBusca(s).includes(this.busca)));
+      const filtro = { quem: this.quem, busca: this.busca, textoBuscaFn: textoBusca };
+      const vis = todas.filter((s) => pred(s) && casaGrupo(s, estado.sessoes, filtro));
       if (!vis.length) {
         limpar(this.corpoLista, h('div.vazio', h('h2', 'Nada encontrado'), h('p', 'Nenhum pedido combina com os filtros atuais.')));
         return;

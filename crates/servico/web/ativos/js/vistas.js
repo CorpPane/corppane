@@ -102,7 +102,7 @@ export function textoBusca(s) {
   const extras = f ? [f.nome, f.slug, f.cargo] : [];
   if (eq && eq.mae) extras.push(eq.mae.slug, eq.mae.nome);
   if (eq && Array.isArray(eq.delegados)) {
-    for (const d of eq.delegados) if (d) extras.push(d.slug, d.nome, d.assunto);
+    for (const d of eq.delegados) if (d) extras.push(d.slug, d.nome, d.assunto, d.sessao, d.agente);
   }
   const itensOrq = estado && estado.orqEstado && Array.isArray(estado.orqEstado.itens) ? estado.orqEstado.itens : null;
   if (itensOrq && s) {
