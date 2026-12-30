@@ -39,6 +39,7 @@ pub(crate) struct FerramentasConversa {
     pub nucleo: SqlitePool,
     pub motor: Option<Arc<dyn PortaMotorSubchat>>,
     pub situacao: Arc<EmissorSituacao>,
+    pub vinculo_srv: crate::servidores_rotas::VinculoSrv,
 }
 
 fn texto(args: &Value, k: &str) -> String {
@@ -164,6 +165,27 @@ impl FerramentasConversa {
         ))
     }
 
+    fn notificar_equipe_vinculo(&self, origem_sessao: Option<&str>, dest_sessao: Option<&str>) {
+        let Some(srv) = self.vinculo_srv.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let mut avisadas = std::collections::HashSet::new();
+        for sid in [dest_sessao, origem_sessao].into_iter().flatten() {
+            if sid.is_empty() || !avisadas.insert(sid) {
+                continue;
+            }
+            let dono = srv
+                .banco
+                .ler::<Value>(crate::banco::SESSOES, sid)
+                .ok()
+                .flatten()
+                .and_then(|s| s["dono_sessao"].as_str().map(str::to_owned));
+            if let Some(dono) = dono {
+                crate::equipe::notificar_atualizacao(&srv, &dono, sid);
+            }
+        }
+    }
+
     async fn abrir(
         &self,
         ctx: &ContextoChamadaMcp,
@@ -188,6 +210,7 @@ impl FerramentasConversa {
             .equipe
             .abrir_subchat(&pessoa_equipe(ctx), &origem, &ent, t)
             .await?;
+        self.notificar_equipe_vinculo(origem.sessao.as_deref(), r.sessao.as_deref());
         let para = r
             .para
             .as_deref()
@@ -256,6 +279,7 @@ impl FerramentasConversa {
             .equipe
             .falar_pelo_chat(&pessoa_equipe(ctx), &origem, &ent, t)
             .await?;
+        self.notificar_equipe_vinculo(origem.sessao.as_deref(), r.sessao.as_deref());
         Ok(match r.modo.as_str() {
             "enfileirada" if !r.por_escopo.is_empty() => format!(
                 "Troca #{} pra @{} ficou NA FILA por colisão de escopo: {}. Não repita a chamada.",

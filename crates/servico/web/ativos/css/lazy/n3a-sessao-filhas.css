@@ -1,0 +1,264 @@
+/* Sub-abas de conversas ligadas (Principal + filhas/delegados/revisores) dentro da mesma sessão.
+ * Carregado sob demanda (0 B na Faixa 1). Compatível com temas claro/escuro e mobile 360–430 px. */
+
+.n3a-filhas-barra {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--borda);
+  background: var(--fundo);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  flex: 0 0 auto;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.n3a-filhas-barra::-webkit-scrollbar {
+  display: none;
+}
+
+.n3a-filhas-barra[hidden] {
+  display: none;
+}
+
+.n3a-filha-aba {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  max-width: 240px;
+  padding: 4px 10px;
+  border: 1px solid var(--borda);
+  border-radius: 999px;
+  background: var(--superficie);
+  color: var(--tinta-suave);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.n3a-filha-aba:hover:not(:disabled) {
+  color: var(--tinta);
+  border-color: var(--borda-forte, var(--borda));
+  background: var(--superficie-2, var(--superficie));
+}
+
+.n3a-filha-aba:focus-visible {
+  outline: 2px solid var(--marca);
+  outline-offset: 1px;
+}
+
+.n3a-filha-aba[aria-selected="true"] {
+  background: var(--marca-suave, color-mix(in srgb, var(--marca) 14%, var(--superficie)));
+  border-color: var(--marca);
+  color: var(--tinta);
+  font-weight: 600;
+}
+
+.n3a-filha-aba:disabled {
+  opacity: 0.72;
+  cursor: default;
+}
+
+.n3a-filha-aba[data-filha-alerta="1"]:not([aria-selected="true"]) {
+  border-color: var(--vez, #d97706);
+}
+
+.n3a-filha-aba[data-filha-estado="erro"]:not([aria-selected="true"]),
+.n3a-filha-aba[data-filha-estado="travada"]:not([aria-selected="true"]) {
+  border-color: var(--erro, #dc2626);
+}
+
+.n3a-filha-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: var(--tinta-suave);
+}
+
+.n3a-filha-dot[data-est="trabalhando"],
+.n3a-filha-dot[data-est="rodando"] {
+  background: var(--ok, #16a34a);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok, #16a34a) 25%, transparent);
+}
+
+.n3a-filha-dot[data-est="esperando"],
+.n3a-filha-dot[data-est="esperando_permissao"],
+.n3a-filha-dot[data-est="enfileirado"] {
+  background: var(--vez, #d97706);
+}
+
+.n3a-filha-dot[data-est="erro"],
+.n3a-filha-dot[data-est="travada"] {
+  background: var(--erro, #dc2626);
+}
+
+.n3a-filha-dot[data-est="concluido"],
+.n3a-filha-dot[data-est="livre"],
+.n3a-filha-dot[data-est="fechada"],
+.n3a-filha-dot[data-est="dormindo"] {
+  background: var(--tinta-suave);
+  opacity: 0.65;
+}
+
+.n3a-filha-rot {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.n3a-filha-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--fundo);
+  color: var(--tinta-suave);
+  flex: 0 0 auto;
+}
+
+.n3a-filha-tag.vez {
+  background: color-mix(in srgb, var(--vez, #d97706) 18%, transparent);
+  color: var(--vez, #b45309);
+}
+
+.n3a-filha-tag.erro {
+  background: color-mix(in srgb, var(--erro, #dc2626) 16%, transparent);
+  color: var(--erro, #dc2626);
+}
+
+/* Quando uma sub-aba filha está selecionada, o cabeçalho da raiz mantém só a linha principal e a barra de abas,
+ * escondendo as sub-vistas/meta/plano da raiz para dar todo o palco à filha ativa. */
+[data-subaba-filha] > .conv-topo > .cvp-vistas,
+[data-subaba-filha] > .conv-topo > .plano-faixa,
+[data-subaba-filha] > .conv-topo > .n3a-topo-bar,
+[data-subaba-filha] > .conv-topo > .n3a-topo-acesso-mob,
+[data-subaba-filha] > .conv-topo > .n3a-topo-ident-bar,
+[data-subaba-filha] > .n3a-barra {
+  display: none;
+}
+
+.n3a-filha-palco {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--superficie);
+}
+
+.n3a-filha-palco[hidden] {
+  display: none;
+}
+
+.n3a-filha-subcab {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--borda);
+  background: var(--superficie-2, var(--fundo));
+  font-size: 12px;
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.n3a-filha-subcab-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.n3a-filha-subcab-papel {
+  font-weight: 600;
+  color: var(--tinta-suave);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.n3a-filha-subcab-assunto {
+  color: var(--tinta);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.n3a-filha-subcab-acoes {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.n3a-filha-corpo {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  container-type: inline-size;
+  container-name: conversa;
+}
+
+/* Evita duplicar controles de janela, chip "Aberta por" e faixa de equipe redundante na sub-aba filha */
+.n3a-filha-corpo > .conv-topo [data-acao="voltar"],
+.n3a-filha-corpo > .conv-topo [data-acao="fechar"],
+.n3a-filha-corpo > .conv-topo [data-acao="foco"],
+.n3a-filha-corpo > .conv-topo .n3a-topo-origem,
+.n3a-filha-corpo > .conv-mae-slot,
+.n3a-filha-corpo > .conv-equipe-slot {
+  display: none;
+}
+
+.n3a-filha-corpo > .conv-topo .conv-linha {
+  min-height: 40px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+@media (max-width: 720px), (pointer: coarse) {
+  .n3a-filhas-barra {
+    padding: 6px 10px;
+    gap: 6px;
+  }
+
+  .n3a-filha-aba {
+    min-height: 40px;
+    padding: 6px 12px;
+    font-size: 13px;
+    max-width: 210px;
+  }
+
+  .n3a-filha-subcab {
+    padding: 4px 10px;
+    gap: 6px;
+  }
+
+  .n3a-filha-subcab-papel {
+    display: none;
+  }
+
+  .n3a-filha-subcab-acoes button {
+    min-height: 36px;
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+}

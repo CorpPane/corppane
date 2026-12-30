@@ -502,3 +502,60 @@ export function criarFaixaPedidoCaixa(equipe, { expandido = false, animar = true
   );
   return faixa;
 }
+
+const mapaSess = (s) => (s instanceof Map ? s : new Map((Array.isArray(s) ? s : []).filter((x) => x?.sessao).map((x) => [x.sessao, x])));
+
+export function resolverRaizSessaoId(id, sessoes) {
+  const m = mapaSess(sessoes);
+  let c = id;
+  for (let i = 0, v = new Set(); i < 8 && c && !v.has(c); i++) {
+    v.add(c);
+    const s = m.get(c);
+    const n = s && ((m.has(s.substituida_por) && s.substituida_por) || (m.has(s.equipe?.mae?.sessao) && s.equipe.mae.sessao));
+    if (n && n !== c && !v.has(n)) c = n;
+    else break;
+  }
+  return c || id;
+}
+
+export const ehFilhaAgrupada = (s, sessoes) => Boolean(s?.sessao && resolverRaizSessaoId(s.sessao, sessoes) !== s.sessao);
+export const filhasDoGrupo = (r, sessoes) => (r?.sessao ? [...mapaSess(sessoes).values()].filter((s) => s?.sessao && s.sessao !== r.sessao && resolverRaizSessaoId(s.sessao, sessoes) === r.sessao) : []);
+
+export function resumoGrupoSessao(r, sessoes, pFn) {
+  const m = mapaSess(sessoes);
+  const eq = normalizarEquipe(r?.equipe);
+  const p = (id) => (pFn && id ? +pFn(id) || 0 : 0);
+  let pendentes = r ? p(r.sessao) : 0;
+  let rodando = r?.estado === 'rodando';
+  let esperandoPermissao = Boolean(r && (r.estado === 'esperando_permissao' || pendentes > 0));
+  let ultimaAtividade = Date.parse(r?.ultima_atividade) || 0;
+  const v = new Set(r?.sessao ? [r.sessao] : []);
+  const ver = (f) => {
+    if (!f?.sessao || v.has(f.sessao)) return;
+    v.add(f.sessao);
+    ultimaAtividade = Math.max(ultimaAtividade, Date.parse(f.ultima_atividade) || 0);
+    const np = p(f.sessao);
+    pendentes += np;
+    esperandoPermissao ||= f.estado === 'esperando_permissao' || np > 0;
+    rodando ||= f.estado === 'rodando';
+  };
+  for (const d of eq.delegados) {
+    ultimaAtividade = Math.max(ultimaAtividade, Date.parse(d.atualizado_em || d.criado_em) || 0);
+    if (m.has(d.sessao)) ver(m.get(d.sessao));
+    else { const np = p(d.sessao); pendentes += np; rodando ||= d.estado === 'trabalhando'; esperandoPermissao ||= np > 0; }
+  }
+  for (const s of filhasDoGrupo(r, m)) ver(s);
+  const ativo = rodando || esperandoPermissao;
+  return { ativo, estado: esperandoPermissao ? 'esperando_permissao' : rodando ? 'rodando' : r?.estado || 'livre', rodando, esperandoPermissao, pendentes, ultimaAtividade, totalAgentes: 1 + Math.max(eq.resumo.total, v.size - 1) };
+}
+
+export const ativasPorRaiz = (sessoes, pFn) => {
+  const m = mapaSess(sessoes);
+  return [...m.values()].filter((s) => s && !ehFilhaAgrupada(s, m)).map((s) => [s, resumoGrupoSessao(s, m, pFn)]).filter(([, g]) => g.ativo).sort(([, a], [, b]) => (b.esperandoPermissao - a.esperandoPermissao) || (b.ultimaAtividade - a.ultimaAtividade));
+};
+
+export const casaGrupo = (s, sessoes, { quem, busca, textoBuscaFn } = {}) => {
+  const fs = (quem || busca) ? filhasDoGrupo(s, sessoes) : [];
+  if (quem && txt(s.agente) !== quem && !normalizarEquipe(s.equipe).delegados.some((d) => txt(d.agente) === quem) && !fs.some((f) => txt(f.agente) === quem)) return false;
+  return !busca || !textoBuscaFn || textoBuscaFn(s).includes(busca) || fs.some((f) => textoBuscaFn(f).includes(busca));
+};

@@ -2514,6 +2514,59 @@ pub fn registrar_vinculo_tx(tx: &mut Tx<'_>, mae: &str, filha: &str) -> Res<()> 
     Ok(())
 }
 
+pub fn remover_vinculo_tx(tx: &mut Tx<'_>, mae: &str, filha: &str) -> Res<()> {
+    if mae.is_empty() || filha.is_empty() {
+        return Ok(());
+    }
+    let (conn, rt) = tx.conexao();
+    rt.block_on(
+        sqlx::query(
+            "DELETE FROM servico_sessoes_filhas WHERE mae_sessao = ?1 AND filha_sessao = ?2",
+        )
+        .bind(mae)
+        .bind(filha)
+        .execute(&mut *conn),
+    )
+    .map_err(erro)?;
+    Ok(())
+}
+
+/// Migra o índice `servico_sessoes_filhas` e o campo `sessao_mae` das filhas diretas de `antiga`
+/// para `nova` (ex.: troca cross-motor por limite). Devolve os IDs migrados.
+pub fn migrar_filhas_tx(tx: &mut Tx<'_>, antiga: &str, nova: &str) -> Res<Vec<String>> {
+    if antiga.is_empty() || nova.is_empty() || antiga == nova {
+        return Ok(Vec::new());
+    }
+    let filhas: Vec<String> = {
+        let (conn, rt) = tx.conexao();
+        rt.block_on(
+            sqlx::query_scalar(
+                "SELECT filha_sessao FROM servico_sessoes_filhas \
+                  WHERE mae_sessao = ?1 ORDER BY filha_sessao",
+            )
+            .bind(antiga)
+            .fetch_all(&mut *conn),
+        )
+        .map_err(erro)?
+    };
+    let mut migradas = Vec::new();
+    for fid in filhas {
+        if fid == nova || fid == antiga {
+            continue;
+        }
+        registrar_vinculo_tx(tx, nova, &fid)?;
+        remover_vinculo_tx(tx, antiga, &fid)?;
+        if let Some(mut f) = ler::<Value>(tx, SESSOES, &fid)?
+            && f.get("sessao_mae").and_then(Value::as_str) == Some(antiga)
+        {
+            f["sessao_mae"] = Value::String(nova.to_owned());
+            gravar(tx, SESSOES, &fid, &f)?;
+        }
+        migradas.push(fid);
+    }
+    Ok(migradas)
+}
+
 pub fn auditar(tx: &mut Tx<'_>, registro: &Value) -> Res<()> {
     let mut r = registro.clone();
     if r.get("hora").is_none() {

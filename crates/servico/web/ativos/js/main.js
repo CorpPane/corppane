@@ -14,6 +14,7 @@ import {
 } from './estado.js';
 import { recarregarPendentes } from './permissao.js';
 import { Conversa, blocoErro } from './conversa.js';
+import { resolverRaizSessaoId } from './multiAgente.js';
 import { VistaCaixa } from './caixa.js';
 import { VistaConversas, VistaPorTi, cartaoDaOrigem, camposConta } from './vistas.js';
 import { Sidebar } from './sidebar.js';
@@ -1066,11 +1067,17 @@ function largo() {
   return typeof matchMedia === 'function' ? matchMedia('(min-width: 1280px)').matches : true;
 }
 
-function abrirSessao(id, origem, push = true) {
+function abrirSessao(id, origem, push = true, op = {}) {
   if (!id) return;
+  const raizId = op.isolada ? id : resolverRaizSessaoId(id, estado.sessoes);
+  const filhaAlvo = op.filha || (raizId !== id ? id : null);
+  id = raizId;
   marcarSessaoLida(id, false);
+  if (filhaAlvo) marcarSessaoLida(filhaAlvo, false);
   if (conversa && conversa.sessao === id) {
-    conversa.focarCompositor();
+    if (typeof conversa.selecionarFilha === 'function') conversa.selecionarFilha(filhaAlvo);
+    else if (filhaAlvo) conversa.o.filhaInicial = filhaAlvo;
+    if (!filhaAlvo) conversa.focarCompositor();
     return;
   }
   if (conversa) conversa.fechar();
@@ -1082,6 +1089,8 @@ function abrirSessao(id, origem, push = true) {
   document.body.classList.add('com-conversa');
   if (!largo()) document.documentElement.classList.add('trava-rolagem');
   conversa = new Conversa(id, raiz, {
+    filhaInicial: filhaAlvo,
+    aoRedirecionarRaiz: (maeId, fId) => abrirSessao(maeId, null, false, { filha: fId }),
     aoFechar: () => fecharSessao(true),
     aoFoco: () => {
       const ligado = $('palco').classList.toggle('foco');
@@ -1594,7 +1603,7 @@ function prepararCasca() {
     if (mq.addEventListener) mq.addEventListener('change', ajustar);
   }
 
-  ouvir('abrir-sessao', ({ sessao, origem, emAba, dividir }) => (emAba ? abrirConversaEmAba(sessao, { dividir }) : abrirSessao(sessao, origem)));
+  ouvir('abrir-sessao', ({ sessao, filha, origem, emAba, dividir }) => (emAba ? abrirConversaEmAba(sessao, { dividir }) : abrirSessao(sessao, origem, true, { filha })));
   ouvir('contador', () => { if (sidebar) sidebar.atualizarBadges(); });
   ouvir('nos-lista', atualizarIndicadorNos);
   ouvir('navegar', (x) => navegar(x.vista, true, x.subvista || null));

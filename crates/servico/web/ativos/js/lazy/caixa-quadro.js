@@ -7,7 +7,7 @@ import { h, botao, limpar, icone } from '../dom.js';
 import { criarAvatar, definirEstadoAvatar, reviverAvataresEm, indicadorAtivo } from '../avatar.js';
 import {
   normalizarEquipe, temEquipe, assinaturaEquipe, chaveAvatarParticipante, rotuloParticipante,
-  criarChipMae, substituirPreservandoFoco,
+  criarChipMae, substituirPreservandoFoco, ehFilhaAgrupada, resumoGrupoSessao, filhasDoGrupo,
 } from '../multiAgente.js';
 import { api, chamar, enc, novaChave, ErroApi, mensagemAmigavel } from '../api.js';
 import { avisar } from '../dialogos.js';
@@ -139,7 +139,7 @@ export function sessaoPodeContinuar(s) {
 }
 
 /** Classifica uma sessão em uma das 5 raias do Kanban. */
-export function classificarRaiaQuadro(s, pendentesCount = 0) {
+export function classificarRaiaQuadro(s, pendentesCount = 0, sessoes = null) {
   if (!s || typeof s !== 'object') return 'fila';
   const st = txt(s.estado).toLowerCase();
   const orq = s.orq && typeof s.orq === 'object' ? s.orq : null;
@@ -147,12 +147,15 @@ export function classificarRaiaQuadro(s, pendentesCount = 0) {
   const espOk = Boolean(orq && orq.esperando_ok === true);
   const eq = normalizarEquipe(s.equipe);
   const fila = filaPendenteDaSessao(s);
+  const g = sessoes
+    ? resumoGrupoSessao(s, sessoes, (id) => (id === s.sessao ? pendentesCount : pendentesDaSessao(id).length))
+    : null;
 
-  if (st === 'esperando_permissao' || pendentesCount > 0 || espOk) return 'porti';
+  if (st === 'esperando_permissao' || pendentesCount > 0 || espOk || (g && g.esperandoPermissao)) return 'porti';
   if (sessaoParada(s) || sessaoPodeContinuar(s)) return 'parou';
   if (st !== 'rodando' && st !== 'fechada' && ['parou', 'parada', 'travada'].includes(sit)) return 'parou';
   if (st !== 'rodando' && st !== 'fechada' && fila.parada && fila.qtd > 0) return 'parou';
-  if (st === 'rodando' || eq.resumo.trabalhando > 0) return 'rodando';
+  if (st === 'rodando' || eq.resumo.trabalhando > 0 || (g && g.rodando)) return 'rodando';
   if (st === 'fechada' || sit === 'concluida') return 'concluidos';
   if (fila.qtd > 0 || txt(s.motivo_espera).toLowerCase() === 'teto_sessoes') return 'fila';
   if (sit === 'esperando') return 'fila';
@@ -325,12 +328,22 @@ export function agruparQuadro(sessoes, orqEstado = null, {
   const qQuem = txt(quem).trim();
   const conversasComSessao = new Set();
 
+  const mapaSessoes = new Map();
+  for (const s of ordenadas) if (s && s.sessao) mapaSessoes.set(s.sessao, s);
+
   for (const s of ordenadas) {
     if (!s || !s.sessao) continue;
     if (s.conversa_id != null) conversasComSessao.add(String(s.conversa_id));
-    if (qQuem && txt(s.agente) !== qQuem && txt(s.funcionario && s.funcionario.slug) !== qQuem.replace(/^@/, '')) continue;
-    if (q && !textoBuscaFn(s).includes(q)) continue;
-    const raia = classificarRaiaQuadro(s, pendentesFn(s.sessao));
+    if (ehFilhaAgrupada(s, mapaSessoes)) continue;
+    const filhas = filhasDoGrupo(s, mapaSessoes);
+    if (qQuem) {
+      const qLimpo = qQuem.replace(/^@/, '');
+      const casaAg = (x) => txt(x.agente) === qQuem || txt(x.funcionario && x.funcionario.slug) === qLimpo;
+      const eq = normalizarEquipe(s.equipe);
+      if (!casaAg(s) && !filhas.some(casaAg) && !eq.delegados.some((d) => txt(d.agente) === qQuem || txt(d.slug) === qLimpo)) continue;
+    }
+    if (q && !textoBuscaFn(s).includes(q) && !filhas.some((f) => textoBuscaFn(f).includes(q))) continue;
+    const raia = classificarRaiaQuadro(s, pendentesFn(s.sessao), mapaSessoes);
     mapa.get(raia).push({ tipo: 'sessao', sessao: s });
   }
 
@@ -409,7 +422,7 @@ export function montarListaEnviados(orqEstado, sessoes, funcionarios = [], { que
 
   for (const s of listaSessoes) {
     if (!s || !s.sessao || sessoesUsadas.has(s.sessao)) continue;
-    if (s.mae_id || s.origem === 'rotina') continue;
+    if (s.mae_id || s.origem === 'rotina' || ehFilhaAgrupada(s, porSessao)) continue;
     const origemCaixa = s.origem === 'caixa'
       || s.ultima_origem_turno === 'caixa'
       || Boolean(s.origem_entrada)
@@ -912,7 +925,7 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
             }
             decorarCardLista(li, btCard, s, orq);
           },
-          aoAbrir: (id, origem) => emitir('abrir-sessao', { sessao: id, origem }),
+          aoAbrir: (id, origem) => emitir('abrir-sessao', id === s.sessao ? { sessao: s.sessao, origem } : { sessao: s.sessao, filha: id, origem }),
         });
         substituirPreservandoFoco(faixaSlot, cardCol, btCard);
       } else {
@@ -994,21 +1007,22 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
   }
 
   function cartaoQuadroSessao(s) {
-    const st = s.estado || 'livre';
+    const g = resumoGrupoSessao(s, estado.sessoes, (id) => pendentesDaSessao(id).length);
+    const st = g.ativo ? g.estado : (s.estado || 'livre');
     const slug = chaveAvatarSessao(s);
     const espEl = h('span.esp-id');
     const esp = rotularEspecialista(espEl, s);
     const agEl = rotularAgente(h('span.agente-nome'), s);
     const gastoTxt = textoGastoCurto(s.gasto);
-    const np = pendentesDaSessao(s.sessao).length;
+    const np = g.pendentes;
     const tit = txt(s.titulo) || resumoPasta(s.pasta) || s.sessao;
     const abrirBt = h('button.quadro-card-corpo', {
       type: 'button',
       'data-abrir-sessao': s.sessao,
-      'aria-label': `${tit}${esp ? ` · ${esp}` : ''} · ${ROTULO_ESTADO[st] || st}`,
+      'aria-label': `${tit}${esp ? ` · ${esp}` : ''}${g.totalAgentes > 1 ? ` · ${g.totalAgentes} agentes` : ''} · ${ROTULO_ESTADO[st] || st}`,
     },
       h('div.quadro-card-topo',
-        criarAvatar(slug, st, 'p', undefined, { animar: st === 'rodando' }),
+        criarAvatar(slug, st, 'p', undefined, { animar: g.rodando }),
         h('div.quadro-card-id',
           esp ? espEl : agEl,
           esp ? agEl : null,
@@ -1017,6 +1031,7 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
       ),
       h('div.quadro-card-tit', tit),
       h('div.quadro-card-meta',
+        g.totalAgentes > 1 ? h('span.agora-ag-cont', `${g.totalAgentes} agentes`) : null,
         s.no ? h('span', nomeMaquina(s.no)) : null,
         s.pasta ? h('span.mono', resumoPasta(s.pasta)) : null,
         gastoTxt ? h('span.gasto-chip.mono.num', { title: dicaGasto(s.gasto) }, gastoTxt) : null,

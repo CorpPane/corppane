@@ -7,6 +7,7 @@ import {
   contarPendenciasOutrasAreas, contarPendentes, contarAtencaoCaixa, contarSubirEsperando,
   souAdmin, ehSoApps, lerPref, salvarPref,
 } from './estado.js';
+import { ativasPorRaiz, resumoGrupoSessao } from './multiAgente.js';
 import { revelarEm, segmentar } from './revelar.js';
 import { txt, resumoPasta } from './util.js';
 
@@ -51,17 +52,7 @@ function textoLimpoM73(valor) {
   return segmentar(txt(valor)).segs.map((x) => (x.t !== undefined ? x.t : x.u)).join('');
 }
 
-export function sessoesTrabalhandoAgora(sessoes) {
-  const lista = sessoes instanceof Map ? [...sessoes.values()] : (Array.isArray(sessoes) ? [...sessoes] : []);
-  return lista
-    .filter((s) => s && (s.estado === 'rodando' || s.estado === 'esperando_permissao'))
-    .sort((a, b) => {
-      const pa = a.estado === 'esperando_permissao' ? 1 : 0;
-      const pb = b.estado === 'esperando_permissao' ? 1 : 0;
-      if (pa !== pb) return pb - pa;
-      return (Date.parse(b.ultima_atividade) || 0) - (Date.parse(a.ultima_atividade) || 0);
-    });
-}
+export const sessoesTrabalhandoAgora = (sessoes) => ativasPorRaiz(sessoes).map(([s]) => s);
 
 export class Sidebar {
   constructor(opcoes = {}) {
@@ -363,14 +354,20 @@ export class Sidebar {
     this.vivoSec.hidden = false;
     if (this.vivoCont) this.vivoCont.textContent = String(ativas.length);
     const vis = ativas.slice(0, 4).map((s) => {
+      const g = resumoGrupoSessao(s, estado.sessoes);
       const f = s.funcionario;
       const sl = f ? txt(f.slug || f).trim().replace(/^@+/, '') : '';
       const quem = (f && txt(f.nome).trim()) || (sl ? `@${sl}` : '') || txt(s.agente, 'Agente');
       const oque = txt(s.titulo) || resumoPasta(s.pasta) || txt(s.sessao);
-      const esp = s.estado === 'esperando_permissao';
-      const quemEl = h('span.rail-vivo-quem', textoComM73('', quem), esp ? h('span.rail-vivo-tag', 'aguardando') : null);
+      const esp = g.esperandoPermissao;
+      const extras = g.totalAgentes > 1 ? `+${g.totalAgentes - 1}` : '';
+      const quemEl = h('span.rail-vivo-quem',
+        textoComM73('', quem),
+        extras ? h('span.rail-vivo-tag', extras) : null,
+        esp ? h('span.rail-vivo-tag', 'aguardando') : null,
+      );
       const oqueEl = textoComM73('rail-vivo-oque', oque);
-      const rot = `${textoLimpoM73(quem)}${esp ? ' (aguardando)' : ''} · ${textoLimpoM73(oque)}`;
+      const rot = `${textoLimpoM73(quem)}${extras ? ` (${extras})` : ''}${esp ? ' (aguardando)' : ''} · ${textoLimpoM73(oque)}`;
       const b = h('a.rail-item.rail-vivo-item', {
         href: `/sessoes/${encodeURIComponent(txt(s.sessao))}`,
         'data-sessao': txt(s.sessao),
@@ -378,7 +375,7 @@ export class Sidebar {
         title: rot,
         'aria-label': rot,
       },
-        h(`span.led.estado-${txt(s.estado, 'rodando')}.rail-vivo-led`, { 'aria-hidden': 'true' }),
+        h(`span.led.estado-${txt(g.estado, 'rodando')}.rail-vivo-led`, { 'aria-hidden': 'true' }),
         h('span.rail-vivo-info.rail-txt', quemEl, oqueEl),
       );
       b.addEventListener('click', (e) => {

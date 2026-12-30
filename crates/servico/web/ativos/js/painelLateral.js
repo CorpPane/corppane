@@ -9,6 +9,7 @@ import {
 import { api, ehIndisponivel, mensagemAmigavel } from './api.js';
 import { criarAvatar } from './avatar.js';
 import { ordenarSessoes, textoBusca, normalizarBusca } from './vistas.js';
+import { ehFilhaAgrupada, resumoGrupoSessao, casaGrupo } from './multiAgente.js';
 import { revelarEm } from './revelar.js';
 import { ROTULO_ESTADO, txt, tempoRelativo, resumoPasta } from './util.js';
 
@@ -265,17 +266,18 @@ export class PainelLateral {
 
   renderListaConversas(alvo) {
     const todas = ordenarSessoes([...estado.sessoes.values()])
-      .filter((s) => !(s.substituida_por && estado.sessoes.has(s.substituida_por)))
-      .filter((s) => !this.buscaConv || textoBusca(s).includes(this.buscaConv));
+      .filter((s) => !(s.substituida_por && estado.sessoes.has(s.substituida_por)) && !ehFilhaAgrupada(s, estado.sessoes))
+      .filter((s) => !this.buscaConv || casaGrupo(s, estado.sessoes, { busca: this.buscaConv, textoBuscaFn: textoBusca }));
     if (!todas.length) {
       limpar(alvo, h('p.apoio.lat-vazio', 'Nenhuma conversa nesta área.'));
       return;
     }
-    const esperando = todas.filter((s) => s.estado === 'esperando_permissao' || pendentesDaSessao(s.sessao).length > 0 || sessaoParada(s));
+    const grupos = new Map(todas.map((s) => [s.sessao, resumoGrupoSessao(s, estado.sessoes, (id) => pendentesDaSessao(id).length)]));
+    const esperando = todas.filter((s) => grupos.get(s.sessao).esperandoPermissao || sessaoParada(s));
     const espSet = new Set(esperando);
     const fixadas = todas.filter((s) => !espSet.has(s) && sessaoFixada(s.sessao));
     const fixSet = new Set(fixadas);
-    const rodando = todas.filter((s) => !espSet.has(s) && !fixSet.has(s) && s.estado === 'rodando');
+    const rodando = todas.filter((s) => !espSet.has(s) && !fixSet.has(s) && grupos.get(s.sessao).rodando);
     const rodSet = new Set(rodando);
     const recentes = todas.filter((s) => !espSet.has(s) && !fixSet.has(s) && !rodSet.has(s)).slice(0, 30);
 
@@ -284,11 +286,14 @@ export class PainelLateral {
       return h('section.lat-grupo',
         h('h3.lat-grupo-tit', destaque ? h('span.aba-ponto.vez', { 'aria-hidden': 'true' }) : null, `${titulo} (${lista.length})`),
         h('ul.lat-lista', lista.map((s) => {
+          const g = grupos.get(s.sessao);
+          const stEf = g.ativo ? g.estado : s.estado;
           const ativa = s.sessao === estado.sessaoAberta;
           const naoLida = sessaoNaoLida(s.sessao);
           const fix = sessaoFixada(s.sessao);
           const sp = h('span.lat-item-tit');
           revelarEm(sp, txt(s.titulo) || resumoPasta(s.pasta) || s.sessao);
+          const agSuf = g.totalAgentes > 1 ? ` · ${g.totalAgentes} agentes` : '';
           return h('li',
             h('button.lat-item', {
               type: 'button',
@@ -296,10 +301,10 @@ export class PainelLateral {
               'data-sessao': s.sessao,
               on: { click: (e) => this.aoAbrirSessao(s.sessao, e.currentTarget) },
             },
-              criarAvatar(txt(s.agente) || s.sessao, s.estado, 'pp', undefined, { animar: s.estado === 'rodando' }),
+              criarAvatar(txt(s.agente) || s.sessao, stEf, 'pp', undefined, { animar: g.rodando }),
               h('span.lat-item-txt',
                 sp,
-                h('span.apoio', `${ROTULO_ESTADO[s.estado] || txt(s.estado)} · ${tempoRelativo(s.ultima_atividade)}`),
+                h('span.apoio', `${ROTULO_ESTADO[stEf] || txt(stEf)}${agSuf} · ${tempoRelativo(s.ultima_atividade)}`),
               ),
               naoLida ? h('span.conv-nao-lida', { title: 'Não lida', 'aria-label': 'Não lida' }) : null,
             ),
