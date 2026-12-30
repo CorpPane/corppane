@@ -3084,6 +3084,28 @@ impl ServicoRotinasSo {
             }
         }
 
+        // Quando o esquema C6 está ativo no banco, não existe consumidor para `fila/<usuario>/rotina-*.json`
+        // (`via = "roteador"`). Materializamos a rotina em `agenda_itens` + `agenda_scripts` (`pendente_n3`)
+        // em vez de travá-la em `rodando_desde` até o timeout de 55 min.
+        let tem_agenda_c6: bool = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM sqlite_master \
+              WHERE type = 'table' AND name IN ('agenda_itens', 'agenda_scripts')",
+        )
+        .fetch_one(&self.pool_nucleo)
+        .await
+        .unwrap_or(0)
+            == 2;
+        if tem_agenda_c6
+            && self
+                .sincronizar_shell_no_a6(r.id, &r.area_trabalho, agora_ms)
+                .await?
+                .is_some()
+        {
+            return Err(Recusa::conflito(
+                "Rotina com script ou gate roda pelo motor da Agenda. Aprove com Nível 3 e dispare pela aba Agenda.",
+            ));
+        }
+
         if pes.usuario.trim().is_empty() {
             return Err(Recusa::conflito(
                 "Tua conta não tem usuário Linux próprio para rodar scripts ou gates.",
@@ -4420,6 +4442,7 @@ impl ServicoRotinasSo {
                 ));
             }
         }
+        let _ = self.sincronizar_shell_no_a6(id, area, agora_ms).await?;
         let token_opt = if d.webhook {
             Some(
                 self.gerar_webhook_interno(&p.email, p.via_efetiva(), &nova, agora_ms)
@@ -4956,26 +4979,37 @@ impl ServicoRotinasSo {
                 "Esta rotina mudou enquanto tu editava. Recarregue e confira os campos antes de salvar.",
             ));
         }
+        let _ = self
+            .sincronizar_shell_no_a6(r.id, &r.area_trabalho, agora_ms)
+            .await?;
         if nova_ligada != r.ligada {
             self.espelhar_no_a6(r.id, agora_ms).await?;
         }
         if novo_cron != r.cron || novo_fuso != r.fuso || novo_teto != r.teto_min {
-            let agora_s = agora_ms.div_euclid(1000);
-            let prox_s = nova_prox.map(|ms| ms.div_euclid(1000));
-            sqlx::query(
-                "UPDATE agenda_itens \
-                    SET cron_expr = ?1, fuso = ?2, teto_min = ?3, proxima_em = ?4, atualizado_em = ?5 \
-                  WHERE rotina_so_id = ?6",
+            let tem_agenda_itens: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'agenda_itens'",
             )
-            .bind(&novo_cron)
-            .bind(&novo_fuso)
-            .bind(novo_teto)
-            .bind(prox_s)
-            .bind(agora_s)
-            .bind(r.id)
-            .execute(&self.pool_nucleo)
+            .fetch_one(&self.pool_nucleo)
             .await
-            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            .unwrap_or(0);
+            if tem_agenda_itens > 0 {
+                let agora_s = agora_ms.div_euclid(1000);
+                let prox_s = nova_prox.map(|ms| ms.div_euclid(1000));
+                sqlx::query(
+                    "UPDATE agenda_itens \
+                        SET cron_expr = ?1, fuso = ?2, teto_min = ?3, proxima_em = ?4, atualizado_em = ?5 \
+                      WHERE rotina_so_id = ?6",
+                )
+                .bind(&novo_cron)
+                .bind(&novo_fuso)
+                .bind(novo_teto.clamp(1, 240))
+                .bind(prox_s)
+                .bind(agora_s)
+                .bind(r.id)
+                .execute(&self.pool_nucleo)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            }
         }
 
         let salva = self.uma_rotina(&p.email, r.id).await?;
@@ -5035,6 +5069,36 @@ impl ServicoRotinasSo {
         tx.commit().await.map_err(erro)?;
         guarda.marcar_limpa_se_fora_tx();
         Ok(())
+    }
+
+    /// Materializa ou sincroniza em `agenda_itens` + `agenda_scripts` uma rotina de `rotinas_so`
+    /// que executa shell na VPS (`modo = 'script'` ou `modo = 'agente'` com `gate_cmd`), numa
+    /// transação `BEGIN IMMEDIATE` própria.
+    async fn sincronizar_shell_no_a6(
+        &self,
+        rotina_so_id: i64,
+        area_trabalho: &str,
+        agora_ms: i64,
+    ) -> Result<Option<String>, Recusa> {
+        let erro = |e: sqlx::Error| Recusa::erro_interno(e.to_string());
+        let area_raiz = self.raiz_de(area_trabalho);
+        let mut guarda = nucleo_fundacao::banco::GuardaTxImediata::nova(
+            self.pool_nucleo.acquire().await.map_err(erro)?,
+        );
+        let mut tx = sqlx::Connection::begin_with(guarda.conn_mut(), "BEGIN IMMEDIATE")
+            .await
+            .map_err(erro)?;
+        let item_id = crate::c6::repositorio::sincronizar_rotina_so_shell_tx(
+            &mut tx,
+            rotina_so_id,
+            &area_raiz,
+            agora_ms,
+        )
+        .await
+        .map_err(erro)?;
+        tx.commit().await.map_err(erro)?;
+        guarda.marcar_limpa_se_fora_tx();
+        Ok(item_id)
     }
 
     pub async fn alternar(
@@ -5107,6 +5171,17 @@ impl ServicoRotinasSo {
             Some("operador_local") => RESUMO_RELIGADA_OPERADOR_LOCAL,
             _ => RESUMO_RELIGADA_TELA,
         };
+        if ligar {
+            let area_raiz = self.raiz_de(&atual.area_trabalho);
+            let _ = crate::c6::repositorio::sincronizar_rotina_so_shell_tx(
+                &mut tx,
+                atual.id,
+                &area_raiz,
+                agora_ms,
+            )
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        }
         espelhar_ligada_no_a6(&mut tx, atual.id, ligar, prox, agora_ms, resumo_religada)
             .await
             .map_err(|e| Recusa::erro_interno(e.to_string()))?;
@@ -5204,6 +5279,17 @@ impl ServicoRotinasSo {
         .execute(&mut *tx)
         .await
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        if ligar {
+            let area_raiz = self.raiz_de(&atual.area_trabalho);
+            let _ = crate::c6::repositorio::sincronizar_rotina_so_shell_tx(
+                &mut tx,
+                atual.id,
+                &area_raiz,
+                agora_ms,
+            )
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        }
         espelhar_ligada_no_a6(&mut tx, atual.id, ligar, prox, agora_ms, "chat_agente")
             .await
             .map_err(|e| Recusa::erro_interno(e.to_string()))?;
@@ -5328,20 +5414,28 @@ impl ServicoRotinasSo {
         .execute(&mut *tx)
         .await
         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-        sqlx::query(
-            "UPDATE agenda_itens \
-                SET cron_expr = ?1, fuso = ?2, teto_min = ?3, proxima_em = ?4, atualizado_em = ?5 \
-              WHERE rotina_so_id = ?6",
+        let tem_agenda_itens: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'agenda_itens'",
         )
-        .bind(&novo_cron)
-        .bind(&novo_fuso)
-        .bind(novo_teto)
-        .bind(prox_s)
-        .bind(agora_s)
-        .bind(atual.id)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
-        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        .unwrap_or(0);
+        if tem_agenda_itens > 0 {
+            sqlx::query(
+                "UPDATE agenda_itens \
+                    SET cron_expr = ?1, fuso = ?2, teto_min = ?3, proxima_em = ?4, atualizado_em = ?5 \
+                  WHERE rotina_so_id = ?6",
+            )
+            .bind(&novo_cron)
+            .bind(&novo_fuso)
+            .bind(novo_teto.clamp(1, 240))
+            .bind(prox_s)
+            .bind(agora_s)
+            .bind(atual.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        }
         tx.commit()
             .await
             .map_err(|e| Recusa::erro_interno(e.to_string()))?;
@@ -5615,6 +5709,9 @@ impl ServicoRotinasSo {
             (lig, prx)
         };
 
+        let _ = self
+            .sincronizar_shell_no_a6(atual.id, &atual.area_trabalho, agora_ms)
+            .await?;
         if ligada_final != atual.ligada {
             self.espelhar_no_a6(atual.id, agora_ms).await?;
         }
@@ -6153,6 +6250,15 @@ impl ServicoRotinasSo {
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    let area_raiz_lote = self.raiz_de(area);
+                    let _ = crate::c6::repositorio::sincronizar_rotina_so_shell_tx(
+                        &mut tx,
+                        id,
+                        &area_raiz_lote,
+                        agora_ms,
+                    )
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
                     criadas.push(it.slug.clone());
                 }
                 Some(ex) if it.acao_atualizar => {
@@ -6234,6 +6340,15 @@ impl ServicoRotinasSo {
                     if cas.rows_affected() == 0 {
                         conflitos.push(it.slug.clone());
                     } else {
+                        let area_raiz_ex = self.raiz_de(&ex.area_trabalho);
+                        let _ = crate::c6::repositorio::sincronizar_rotina_so_shell_tx(
+                            &mut tx,
+                            ex.id,
+                            &area_raiz_ex,
+                            agora_ms,
+                        )
+                        .await
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
                         // R2: ligar/pausar pelo lote também chega ao item A6 espelhado.
                         if d.ligar != ex.ligada {
                             espelhar_ligada_no_a6(
@@ -7774,28 +7889,58 @@ async fn espelhar_ligada_no_a6(
         .await?;
         return Ok(());
     }
-    let religados: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM agenda_itens \
-          WHERE rotina_so_id = ?1 \
-            AND (ligada = 0 OR suspensa_por = 'freio') \
-            AND suspensa_por IN ('', 'manual', 'freio')",
+    let tem_scripts: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'agenda_scripts'",
     )
-    .bind(rotina_so_id)
-    .fetch_all(&mut *conn)
+    .fetch_one(&mut *conn)
     .await?;
-    sqlx::query(
-        "UPDATE agenda_itens \
-            SET ligada = 1, suspensa_por = '', falhas_seguidas = 0, proxima_em = ?1, \
-                atualizado_em = ?2 \
-          WHERE rotina_so_id = ?3 \
-            AND (ligada = 0 OR suspensa_por = 'freio') \
-            AND suspensa_por IN ('', 'manual', 'freio')",
-    )
-    .bind(prox_ms.map(|ms| ms.div_euclid(1000)))
-    .bind(agora_s)
-    .bind(rotina_so_id)
-    .execute(&mut *conn)
-    .await?;
+    let (sql_sel, sql_upd) = if tem_scripts > 0 {
+        (
+            "SELECT id FROM agenda_itens \
+              WHERE rotina_so_id = ?1 \
+                AND (ligada = 0 OR suspensa_por = 'freio') \
+                AND suspensa_por IN ('', 'manual', 'freio') \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM agenda_scripts s \
+                     WHERE s.item_id = agenda_itens.id \
+                       AND s.estado_aprovacao != 'aprovado' \
+                )",
+            "UPDATE agenda_itens \
+                SET ligada = 1, suspensa_por = '', falhas_seguidas = 0, proxima_em = ?1, \
+                    atualizado_em = ?2 \
+              WHERE rotina_so_id = ?3 \
+                AND (ligada = 0 OR suspensa_por = 'freio') \
+                AND suspensa_por IN ('', 'manual', 'freio') \
+                AND NOT EXISTS ( \
+                    SELECT 1 FROM agenda_scripts s \
+                     WHERE s.item_id = agenda_itens.id \
+                       AND s.estado_aprovacao != 'aprovado' \
+                )",
+        )
+    } else {
+        (
+            "SELECT id FROM agenda_itens \
+              WHERE rotina_so_id = ?1 \
+                AND (ligada = 0 OR suspensa_por = 'freio') \
+                AND suspensa_por IN ('', 'manual', 'freio')",
+            "UPDATE agenda_itens \
+                SET ligada = 1, suspensa_por = '', falhas_seguidas = 0, proxima_em = ?1, \
+                    atualizado_em = ?2 \
+              WHERE rotina_so_id = ?3 \
+                AND (ligada = 0 OR suspensa_por = 'freio') \
+                AND suspensa_por IN ('', 'manual', 'freio')",
+        )
+    };
+    let religados: Vec<String> = sqlx::query_scalar(sql_sel)
+        .bind(rotina_so_id)
+        .fetch_all(&mut *conn)
+        .await?;
+    sqlx::query(sql_upd)
+        .bind(prox_ms.map(|ms| ms.div_euclid(1000)))
+        .bind(agora_s)
+        .bind(rotina_so_id)
+        .execute(&mut *conn)
+        .await?;
     for item_id in &religados {
         crate::c6::repositorio::gravar_marco_religada_tx(
             &mut *conn,

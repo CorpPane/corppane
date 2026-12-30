@@ -2252,6 +2252,389 @@ pub fn harness_sem_conta(
         .collect()
 }
 
+/// Perfis ativos e prontos de uma pessoa agrupados por provedor (`opcoes_json` de cada conta
+/// elegível), para filtrar modelos comprovadamente ausentes antes de [`resolver_modelo`].
+#[derive(Debug, Default, Clone)]
+pub struct PerfisAtivosPorProvedor {
+    por_provedor: HashMap<String, Vec<Option<String>>>,
+}
+
+impl PerfisAtivosPorProvedor {
+    /// Chaves `<provedor>:<modelo>` do ranking da especialidade (e padrão/fallback do funcionário)
+    /// comprovadamente ausentes de `opcoes_json` em todas as contas ativas/prontas da pessoa.
+    /// Se não há contas do provedor ou se alguma conta elegível não tem lista de modelos medida,
+    /// não exclui o modelo (zero falso positivo).
+    pub fn modelos_ausentes(
+        &self,
+        func: &FuncionarioModeloRef,
+        rankings: &HashMap<String, Vec<EntradaRanking>>,
+    ) -> HashSet<String> {
+        if self.por_provedor.is_empty() {
+            return HashSet::new();
+        }
+        let padrao;
+        let base: &[EntradaRanking] = match rankings.get(&func.especialidade) {
+            Some(v) => v.as_slice(),
+            None => {
+                padrao = benchmark_padrao(&func.especialidade).1;
+                padrao.as_slice()
+            }
+        };
+        let mut saida = HashSet::new();
+        let candidatos = base
+            .iter()
+            .map(|e| (e.harness.as_str(), e.modelo.as_str()))
+            .chain([
+                (func.harness.as_str(), func.modelo.as_str()),
+                (
+                    func.fallback_harness.as_str(),
+                    func.fallback_modelo.as_str(),
+                ),
+            ]);
+        for (h, m) in candidatos {
+            let prov = h.trim();
+            let mod_id = m.trim();
+            if prov.is_empty() || mod_id.is_empty() {
+                continue;
+            }
+            if let Some(perfis) = self.por_provedor.get(prov)
+                && modelo_ausente_nos_perfis_opcoes(perfis, prov, mod_id)
+            {
+                let m_norm = normalizar_id_modelo(Some(mod_id));
+                if !m_norm.is_empty() {
+                    saida.insert(format!("{prov}:{m_norm}"));
+                }
+                saida.insert(format!("{prov}:{mod_id}"));
+            }
+        }
+        saida
+    }
+}
+
+fn limpar_modelo_id_opcoes(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 160
+        || trimmed
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7F || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Extrai os identificadores de modelo anunciados num `opcoes_json` de `agentes_contas_perfis`,
+/// cobrindo os três formatos gravados pelo motor (`opcoes[]`, `config[]`, `modelos[]`).
+pub fn extrair_modelos_de_opcoes_json(opcoes: &serde_json::Value) -> Vec<String> {
+    use serde_json::Value;
+
+    let mut vistos = HashSet::new();
+    let mut out = Vec::new();
+    let mut push = |raw: &str| {
+        if out.len() >= 256 {
+            return;
+        }
+        if let Some(limpo) = limpar_modelo_id_opcoes(raw)
+            && vistos.insert(limpo.clone())
+        {
+            out.push(limpo);
+        }
+    };
+
+    if let Some(arr) = opcoes.get("opcoes").and_then(Value::as_array) {
+        for item in arr {
+            let eh_modelo = item
+                .get("categoria")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+                || item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.eq_ignore_ascii_case("model"));
+            if !eh_modelo {
+                continue;
+            }
+            if let Some(valores) = item.get("valores").and_then(Value::as_array) {
+                for v in valores {
+                    let id_opt = v
+                        .as_str()
+                        .or_else(|| {
+                            v.get("valor")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .or_else(|| {
+                            v.get("value")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .or_else(|| {
+                            v.get("id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        });
+                    if let Some(s) = id_opt {
+                        push(s);
+                    }
+                }
+            }
+            if let Some(atual) = item
+                .get("atual")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                push(atual);
+            }
+        }
+    }
+
+    if let Some(arr) = opcoes.get("config").and_then(Value::as_array) {
+        for item in arr {
+            let eh_modelo = item
+                .get("category")
+                .and_then(Value::as_str)
+                .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+                || item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.eq_ignore_ascii_case("model"));
+            if !eh_modelo {
+                continue;
+            }
+            if let Some(opts) = item.get("options").and_then(Value::as_array) {
+                for opt in opts {
+                    let id_opt = opt
+                        .as_str()
+                        .or_else(|| {
+                            opt.get("value")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .or_else(|| {
+                            opt.get("valor")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .or_else(|| {
+                            opt.get("id")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        });
+                    if let Some(s) = id_opt {
+                        push(s);
+                    }
+                }
+            }
+            if let Some(atual) = item
+                .get("currentValue")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                push(atual);
+            }
+        }
+    }
+
+    if let Some(arr) = opcoes.get("modelos").and_then(Value::as_array) {
+        for m in arr {
+            let id_opt = m
+                .as_str()
+                .or_else(|| {
+                    m.get("id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
+                    m.get("modelo")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
+                    m.get("nome")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                });
+            if let Some(s) = id_opt {
+                push(s);
+            }
+        }
+    }
+
+    out
+}
+
+fn perfil_oferece_modelo_opcoes(
+    opcoes_json: Option<&str>,
+    provedor: &str,
+    modelo_alvo: &str,
+) -> bool {
+    let alvo_trim = modelo_alvo.trim();
+    if alvo_trim.is_empty() {
+        return true;
+    }
+    let Some(raw) = opcoes_json.map(str::trim).filter(|s| s.len() > 2) else {
+        return true;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return true;
+    };
+    let oferecidos = extrair_modelos_de_opcoes_json(&val);
+    if oferecidos.is_empty() {
+        return true;
+    }
+    let prefixo = format!("{provedor}/");
+    let sem_pref = alvo_trim
+        .strip_prefix(&prefixo)
+        .unwrap_or(alvo_trim)
+        .trim();
+    if oferecidos.iter().any(|m| {
+        m.eq_ignore_ascii_case(alvo_trim)
+            || m.eq_ignore_ascii_case(sem_pref)
+            || m.strip_prefix(&prefixo)
+                .is_some_and(|ms| ms.eq_ignore_ascii_case(sem_pref))
+    }) {
+        return true;
+    }
+    if provedor.eq_ignore_ascii_case("claude") {
+        let low = sem_pref.to_ascii_lowercase();
+        if matches!(low.as_str(), "opus" | "sonnet" | "haiku" | "fable") {
+            let pref = format!("claude-{low}");
+            return oferecidos
+                .iter()
+                .any(|m| m.to_ascii_lowercase().starts_with(&pref));
+        }
+    }
+    false
+}
+
+fn modelo_ausente_nos_perfis_opcoes(
+    perfis: &[Option<String>],
+    provedor: &str,
+    modelo: &str,
+) -> bool {
+    if perfis.is_empty() || modelo.trim().is_empty() {
+        return false;
+    }
+    let mut tem_medicao = false;
+    for opcoes in perfis {
+        let tem_lista_medida = opcoes
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .is_some_and(|v| !extrair_modelos_de_opcoes_json(&v).is_empty());
+        if tem_lista_medida {
+            tem_medicao = true;
+        }
+        if perfil_oferece_modelo_opcoes(opcoes.as_deref(), provedor, modelo) {
+            return false;
+        }
+    }
+    tem_medicao
+}
+
+/// Carrega os `opcoes_json` das contas ativas e perfis prontos da pessoa (identificada por `email`),
+/// respeitando a regra de escopo (`so_propria`/`sempre_time`) em `agentes_contas_regras`.
+/// Falha de leitura ou banco sem tabelas de contas devolve mapa vazio (nunca bloqueia a escolha).
+pub async fn carregar_perfis_ativos_por_provedor(
+    pool: &SqlitePool,
+    email: &str,
+) -> PerfisAtivosPorProvedor {
+    let email_trim = email.trim();
+    if email_trim.is_empty() {
+        return PerfisAtivosPorProvedor::default();
+    }
+    let pessoa: Option<String> =
+        sqlx::query_scalar("SELECT usuario FROM pessoas WHERE lower(email) = lower(?1) LIMIT 1")
+            .bind(email_trim)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    let Some(pessoa) = pessoa
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    else {
+        return PerfisAtivosPorProvedor::default();
+    };
+
+    let regras_rows =
+        sqlx::query("SELECT provedor, regra FROM agentes_contas_regras WHERE pessoa = ?1")
+            .bind(&pessoa)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+    let mut regras: HashMap<String, String> = HashMap::new();
+    for r in regras_rows {
+        if let (Ok(p), Ok(reg)) = (
+            r.try_get::<String, _>("provedor"),
+            r.try_get::<String, _>("regra"),
+        ) {
+            regras.insert(p, reg);
+        }
+    }
+
+    let Ok(linhas) = sqlx::query(
+        "SELECT a.provedor AS provedor, c.escopo_conta AS escopo_conta, \
+                c.tipo AS tipo, f.opcoes_json AS opcoes_json \
+           FROM agentes_contas_alcance a \
+           JOIN agentes_contas c ON c.conta_id = a.conta_id \
+           LEFT JOIN agentes_contas_perfis f ON f.conta_id = a.conta_id \
+                                            AND f.estado_local = 'pronto' \
+          WHERE a.pessoa = ?1 \
+            AND c.ciclo != 'removendo' \
+            AND c.pausada = 0 \
+            AND c.estado_conta = 'ativa' \
+            AND (c.escopo_conta != 'pessoal' OR COALESCE(c.dono_pessoa, '') = ?1) \
+            AND (c.tipo IN ('sem_conta', 'chave_api') OR f.conta_id IS NOT NULL)",
+    )
+    .bind(&pessoa)
+    .fetch_all(pool)
+    .await
+    else {
+        return PerfisAtivosPorProvedor::default();
+    };
+
+    let mut por_provedor: HashMap<String, Vec<Option<String>>> = HashMap::new();
+    for l in linhas {
+        let Ok(provedor) = l.try_get::<String, _>("provedor") else {
+            continue;
+        };
+        let escopo_conta = l.try_get::<String, _>("escopo_conta").unwrap_or_default();
+        let tipo = l.try_get::<String, _>("tipo").unwrap_or_default();
+        let regra = regras
+            .get(&provedor)
+            .map(String::as_str)
+            .unwrap_or("so_propria");
+        let regra_ok = match regra {
+            "so_propria" => {
+                escopo_conta == "pessoal" || tipo == "sem_conta" || tipo == "chave_api"
+            }
+            "sempre_time" => escopo_conta == "time" || tipo == "sem_conta" || tipo == "chave_api",
+            _ => true,
+        };
+        if !regra_ok {
+            continue;
+        }
+        let opcoes: Option<String> = l.try_get("opcoes_json").ok().flatten();
+        por_provedor.entry(provedor).or_default().push(opcoes);
+    }
+
+    PerfisAtivosPorProvedor { por_provedor }
+}
+
+/// Chaves `<provedor>:<modelo>` do ranking do funcionário comprovadamente ausentes em
+/// `agentes_contas_perfis.opcoes_json` nas contas ativas/prontas da pessoa (`email`), para
+/// entrar em `limitados` antes de [`resolver_modelo`] / `resolver_modelo_para_item`.
+pub async fn modelos_ausentes_das_contas(
+    pool: &SqlitePool,
+    email: &str,
+    func: &FuncionarioModeloRef,
+    rankings: &HashMap<String, Vec<EntradaRanking>>,
+) -> HashSet<String> {
+    let perfis = carregar_perfis_ativos_por_provedor(pool, email).await;
+    perfis.modelos_ausentes(func, rankings)
+}
+
 /// O mesmo modelo Claude rodando pelo Antigravity (desde 29/11/2026, Orquestrador #1636; mesma regra de
 /// `claudeNoAntigravity` em `lib/benchmarks.ts`): só a mesma linha (Opus ou Sonnet), na versão mais nova que a conta
 /// tem; sem retrato do Antigravity, o id de hoje; conta sem Claude, nada.
@@ -7606,5 +7989,215 @@ mod testes_limitados_das_contas {
             .find(|r| r.modelo == "gemini-4-neon")
             .unwrap();
         assert!(r_neon.motivo.contains("interno 30d"), "motivo={}", r_neon.motivo);
+    }
+
+    #[tokio::test]
+    async fn modelos_ausentes_das_contas_pula_gemini_helium_ausente_em_opcoes_json() {
+        let (_tmp, pool) = abrir_pool_com_pessoa().await;
+        inserir_conta(&pool, "ct_ag_teste_1", "antigravity", HASH_A).await;
+        inserir_conta(&pool, "ct_ag_teste_2", "antigravity", HASH_B).await;
+        inserir_conta(&pool, "ct_cl_teste_1", "claude", HASH_A).await;
+
+        sqlx::query(
+            "INSERT INTO nos_usuarios_so \
+             (no_id, dono_pessoa, usuario_so_fixado, uid_so_fixado, sistema_op, impressao_chave_no, pareado_em) \
+             VALUES ('no-vps', ?1, 'ana', 1000, 'linux', 'chave-vps', 1700000000)",
+        )
+        .bind(PESSOA)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let opcoes_ag_1 = serde_json::json!({
+            "opcoes": [{
+                "id": "model",
+                "categoria": "model",
+                "valores": [
+                    {"valor": "gemini-4-neon"},
+                    {"valor": "gemini-4-hydrogen"}
+                ]
+            }]
+        })
+        .to_string();
+        let opcoes_ag_2 = serde_json::json!({
+            "config": [{
+                "id": "model",
+                "category": "model",
+                "options": [
+                    {"value": "gemini-4-hydrogen"}
+                ]
+            }]
+        })
+        .to_string();
+
+        for (cid, op) in [
+            ("ct_ag_teste_1", opcoes_ag_1.as_str()),
+            ("ct_ag_teste_2", opcoes_ag_2.as_str()),
+            ("ct_cl_teste_1", "{}"),
+        ] {
+            sqlx::query(
+                "INSERT INTO agentes_contas_perfis \
+                 (conta_id, no_id, perfil_nome, origem, estado_local, opcoes_json, conduzido_por, criado_em, atualizado_em) \
+                 VALUES (?1, 'no-vps', ?1, 'importado_pasta', 'pronto', ?2, ?3, 1700000000, 1700000000)",
+            )
+            .bind(cid)
+            .bind(op)
+            .bind(PESSOA)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let func = FuncionarioModeloRef {
+            papel: "especialista".to_owned(),
+            especialidade: "arquitetura".to_owned(),
+            modo_modelo: "benchmark".to_owned(),
+            harness: "antigravity".to_owned(),
+            modelo: "gemini-helium".to_owned(),
+            esforco: "xhigh".to_owned(),
+            conta: String::new(),
+            fallback_harness: "claude".to_owned(),
+            fallback_modelo: "opus".to_owned(),
+        };
+        let mut rankings: HashMap<String, Vec<EntradaRanking>> = HashMap::new();
+        rankings.insert(
+            "arquitetura".to_owned(),
+            vec![
+                EntradaRanking {
+                    harness: "antigravity".to_owned(),
+                    modelo: "gemini-helium".to_owned(),
+                    esforco: "xhigh".to_owned(),
+                    esforco_economico: None,
+                    nome: "Gemini Helium".to_owned(),
+                    score: 99.0,
+                    elo: None,
+                    preco_in: None,
+                    preco_out: None,
+                    motivo: "topo".to_owned(),
+                    fixado: None,
+                },
+                EntradaRanking {
+                    harness: "antigravity".to_owned(),
+                    modelo: "gemini-4-neon".to_owned(),
+                    esforco: "xhigh".to_owned(),
+                    esforco_economico: None,
+                    nome: "Gemini 4 Neon".to_owned(),
+                    score: 95.0,
+                    elo: None,
+                    preco_in: None,
+                    preco_out: None,
+                    motivo: "segundo".to_owned(),
+                    fixado: None,
+                },
+                EntradaRanking {
+                    harness: "claude".to_owned(),
+                    modelo: "opus".to_owned(),
+                    esforco: "max".to_owned(),
+                    esforco_economico: None,
+                    nome: "Claude Opus".to_owned(),
+                    score: 90.0,
+                    elo: None,
+                    preco_in: None,
+                    preco_out: None,
+                    motivo: "terceiro".to_owned(),
+                    fixado: None,
+                },
+            ],
+        );
+
+        let ausentes = modelos_ausentes_das_contas(&pool, EMAIL, &func, &rankings).await;
+        assert!(ausentes.contains("antigravity:gemini-helium"));
+        assert!(!ausentes.contains("antigravity:gemini-4-neon"));
+        assert!(
+            !ausentes.contains("claude:opus"),
+            "conta sem lista medida ('{{}}') não pode gerar falso positivo"
+        );
+
+        let res = resolver_modelo(
+            &func,
+            &rankings,
+            &OpcoesResolverModelo {
+                limitados: Some(&ausentes),
+                perfil: PerfilBenchmark::Desempenho,
+                ..OpcoesResolverModelo::default()
+            },
+        );
+        assert_eq!(res.harness, "antigravity");
+        assert_eq!(res.modelo, "gemini-4-neon");
+    }
+
+    #[tokio::test]
+    async fn modelos_ausentes_das_contas_sem_falso_positivo_quando_outra_conta_sem_medicao() {
+        let (_tmp, pool) = abrir_pool_com_pessoa().await;
+        inserir_conta(&pool, "ct_ag_medida", "antigravity", HASH_A).await;
+        inserir_conta(&pool, "ct_ag_sem_med", "antigravity", HASH_B).await;
+
+        sqlx::query(
+            "INSERT INTO nos_usuarios_so \
+             (no_id, dono_pessoa, usuario_so_fixado, uid_so_fixado, sistema_op, impressao_chave_no, pareado_em) \
+             VALUES ('no-vps', ?1, 'ana', 1000, 'linux', 'chave-vps', 1700000000)",
+        )
+        .bind(PESSOA)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let opcoes_medida = serde_json::json!({
+            "opcoes": [{
+                "id": "model",
+                "categoria": "model",
+                "valores": [{"valor": "gemini-4-neon"}]
+            }]
+        })
+        .to_string();
+
+        for (cid, op) in [("ct_ag_medida", opcoes_medida.as_str()), ("ct_ag_sem_med", "{}")] {
+            sqlx::query(
+                "INSERT INTO agentes_contas_perfis \
+                 (conta_id, no_id, perfil_nome, origem, estado_local, opcoes_json, conduzido_por, criado_em, atualizado_em) \
+                 VALUES (?1, 'no-vps', ?1, 'importado_pasta', 'pronto', ?2, ?3, 1700000000, 1700000000)",
+            )
+            .bind(cid)
+            .bind(op)
+            .bind(PESSOA)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let func = FuncionarioModeloRef {
+            papel: "especialista".to_owned(),
+            especialidade: "arquitetura".to_owned(),
+            modo_modelo: "benchmark".to_owned(),
+            harness: "antigravity".to_owned(),
+            modelo: "gemini-helium".to_owned(),
+            esforco: "xhigh".to_owned(),
+            conta: String::new(),
+            fallback_harness: String::new(),
+            fallback_modelo: String::new(),
+        };
+        let mut rankings: HashMap<String, Vec<EntradaRanking>> = HashMap::new();
+        rankings.insert(
+            "arquitetura".to_owned(),
+            vec![EntradaRanking {
+                harness: "antigravity".to_owned(),
+                modelo: "gemini-helium".to_owned(),
+                esforco: "xhigh".to_owned(),
+                esforco_economico: None,
+                nome: "Gemini Helium".to_owned(),
+                score: 99.0,
+                elo: None,
+                preco_in: None,
+                preco_out: None,
+                motivo: "topo".to_owned(),
+                fixado: None,
+            }],
+        );
+
+        let ausentes = modelos_ausentes_das_contas(&pool, EMAIL, &func, &rankings).await;
+        assert!(
+            ausentes.is_empty(),
+            "com conta ativa sem medição de modelos, não pode excluir gemini-helium"
+        );
     }
 }

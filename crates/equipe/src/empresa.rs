@@ -41,9 +41,11 @@ use crate::benchmarks::{
     FuncionarioModeloRef, HARNESSES, ItemCatalogoConta, ItemReserva, MAX_RESERVA,
     ModeloLyberCatalogo, OpcoesAgentes, OpcoesResolverModelo, PerfilBenchmark, ResolucaoModelo,
     ResultadoSincronizacaoBenchmarks, ResultadoSincronizacaoCompleta, ResultadoSincronizacaoLyber,
-    agentes_com_conta, catalogo_da_conta, catalogo_modelos_curado, definir_benchmark_manual,
-    esforco_que_cabe, fontes_benchmarks_especialidade, garantir_benchmarks, harness_sem_conta,
-    limitados_das_contas, listar_benchmarks, mapa_benchmarks, nivel_esforco, normalizar_id_modelo,
+    agentes_com_conta, carregar_perfis_ativos_por_provedor, catalogo_da_conta,
+    catalogo_modelos_curado, definir_benchmark_manual, esforco_que_cabe,
+    fontes_benchmarks_especialidade, garantir_benchmarks, harness_sem_conta, limitados_das_contas,
+    listar_benchmarks, mapa_benchmarks, modelos_ausentes_das_contas, nivel_esforco,
+    normalizar_id_modelo,
     ordenar_ranking_por_perfil, problema_na_escolha, reconciliar_propostas_automaticas,
     reserva_do_funcionario, resolver_modelo, resolver_proposta_benchmark, rotulo_especialidade,
     sincronizar_benchmarks_com_dados, sincronizar_benchmarks_completo,
@@ -2910,6 +2912,10 @@ impl ServicoEquipe {
         let com_conta = agentes_com_conta(&self.pool_nucleo).await;
         let mut sem_conta = harness_sem_conta(&com_conta, &func.modelo_ref(), &rankings);
         sem_conta.extend(limitados_das_contas(&self.pool_nucleo, email, agora_ms).await);
+        sem_conta.extend(
+            modelos_ausentes_das_contas(&self.pool_nucleo, email, &func.modelo_ref(), &rankings)
+                .await,
+        );
         let res_mod = resolver_modelo(
             &func.modelo_ref(),
             &rankings,
@@ -5193,6 +5199,15 @@ impl ServicoEquipe {
                 let com_conta = agentes_com_conta(&self.pool_nucleo).await;
                 let mut sem_conta = harness_sem_conta(&com_conta, &f.modelo_ref(), &rankings);
                 sem_conta.extend(limitados_das_contas(&self.pool_nucleo, email, agora_ms).await);
+                sem_conta.extend(
+                    modelos_ausentes_das_contas(
+                        &self.pool_nucleo,
+                        email,
+                        &f.modelo_ref(),
+                        &rankings,
+                    )
+                    .await,
+                );
                 let r = resolver_modelo(
                     &f.modelo_ref(),
                     &rankings,
@@ -6669,6 +6684,7 @@ impl ServicoEquipe {
         // conta quando outro candidato tem.
         let com_conta = agentes_com_conta(&self.pool_nucleo).await;
         let lim_contas = limitados_das_contas(&self.pool_nucleo, email, agora_ms).await;
+        let perfis_ativos = carregar_perfis_ativos_por_provedor(&self.pool_nucleo, email).await;
         let funcs_view: Vec<FuncionarioEstadoView> = funcs
             .into_iter()
             .map(|f| {
@@ -6676,6 +6692,7 @@ impl ServicoEquipe {
                     crate::reservas::estado_de(&f, listas.remove(&f.id).unwrap_or_default());
                 let mut sem_conta = harness_sem_conta(&com_conta, &f.modelo_ref(), &rankings);
                 sem_conta.extend(lim_contas.iter().cloned());
+                sem_conta.extend(perfis_ativos.modelos_ausentes(&f.modelo_ref(), &rankings));
                 let res = resolver_modelo(
                     &f.modelo_ref(),
                     &rankings,

@@ -608,6 +608,25 @@ pub fn iniciar_agendador(
                 e.codigo
             ));
         }
+        match nucleo
+            .c6
+            .reconciliar_rotinas_so_shell_na_partida(agora_ms())
+            .await
+        {
+            Ok(criadas) if !criadas.is_empty() => {
+                crate::util::registrar(&format!(
+                    "c6_executor: {} rotina(s) legada(s) com shell materializada(s) em agenda_itens (pendente_n3)",
+                    criadas.len()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                crate::util::registrar(&format!(
+                    "c6_executor: reconciliação inicial de rotinas_so shell falhou ({})",
+                    e.codigo
+                ));
+            }
+        }
 
         crate::util::registrar(&format!(
             "c6_executor: agendador A6 ligado (intervalo={}s, ttl={}s, max_concorrentes={})",
