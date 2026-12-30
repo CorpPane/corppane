@@ -2273,6 +2273,18 @@ struct RatoeiraPlay {
     #[serde(default)]
     #[allow(dead_code)]
     dominio: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    criado_na_conversa: Option<i64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    criado_na_sessao: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    criado_por_agente: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    origem_sessao_id: Option<String>,
 }
 
 /// Teto do `ratoeira-play.json`.
@@ -6548,5 +6560,36 @@ mod testes {
         let itens = v.get("itens").and_then(Value::as_array).unwrap();
         assert!(!itens.is_empty());
         assert_eq!(URL_BIBLIOTECA_PADRAO, "https://corppane.com/api/biblioteca");
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn ratoeira_play_aceita_metadados_criador_e_bloqueia_campo_desconhecido() {
+        let ok = br#"{
+            "nome": "estudo-antes-depois",
+            "tipo": "pagina",
+            "titulo": "Estudo",
+            "acesso": "time",
+            "entrada": "index.html",
+            "criado_na_conversa": 12345,
+            "criado_na_sessao": "c68154d1-e297-4523-a5de-8dfc37e6a087",
+            "criado_por_agente": "@dev",
+            "origem_sessao_id": "c68154d1-e297-4523-a5de-8dfc37e6a087"
+        }"#;
+        let parsed: RatoeiraPlay = serde_json::from_slice(ok).unwrap();
+        assert_eq!(parsed.nome, "estudo-antes-depois");
+        assert_eq!(parsed.criado_na_conversa, Some(12345));
+        assert_eq!(
+            parsed.criado_na_sessao.as_deref(),
+            Some("c68154d1-e297-4523-a5de-8dfc37e6a087")
+        );
+
+        let desconhecido = br#"{
+            "nome": "estudo-antes-depois",
+            "tipo": "pagina",
+            "titulo": "Estudo",
+            "campo_inesperado": true
+        }"#;
+        assert!(serde_json::from_slice::<RatoeiraPlay>(desconhecido).is_err());
     }
 }

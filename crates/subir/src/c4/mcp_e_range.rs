@@ -629,6 +629,9 @@ pub enum OrigemEntradaMensagem {
     Notificacao,
     Ditado,
     Compartilhar,
+    /// Mensagem de ajuste enviada por botão flutuante em página publicada (`visibilidade = 'time'`).
+    /// Nunca conta como confirmação humana Nível 3 / A4 (`CM-28.4`).
+    PublicadoAjuste,
 }
 
 /// Tipo do ator autor da mensagem (`C4-24.2`).
@@ -733,8 +736,8 @@ pub struct EntradaMensagemHumana {
 /// Aplica rigorosamente a invariante `CM-28.4` (`C4-24.2`): devolve `Some(UltimaMensagemHumana)`
 /// **somente** se `tipo_ator == pessoa`, `origem_entrada == app`, aparelho online desbloqueado,
 /// `visto_ate_evento_id` validado, entrega síncrona e cursor `g1:<n>` válido. Em qualquer turno
-/// de rotina, webhook, sistema, `fila_offline`, `notificacao`, `ditado` ou `compartilhar`,
-/// devolve `None` (`"ultima_mensagem_humana": null`).
+/// de rotina, webhook, sistema, `fila_offline`, `notificacao`, `ditado`, `compartilhar` ou
+/// `publicado_ajuste`, devolve `None` (`"ultima_mensagem_humana": null`).
 pub fn avaliar_elegibilidade_ultima_mensagem_humana(
     entrada: &EntradaMensagemHumana,
 ) -> Option<UltimaMensagemHumana> {

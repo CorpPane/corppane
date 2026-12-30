@@ -335,7 +335,7 @@ pub(crate) fn exposicao(p: &PublicadoLinha) -> ResultadoExposicaoPublicado {
 }
 
 /// Domínio próprio que o publicado serve agora: liberado (`PUB-15`) e com TLS ativo (`C4-31.2`).
-fn dominio_proprio_servido(
+pub(crate) fn dominio_proprio_servido(
     p: &PublicadoLinha,
     exp: &ResultadoExposicaoPublicado,
 ) -> Option<String> {
@@ -1167,8 +1167,13 @@ enum Acesso {
 }
 
 /// `time`: conta ativa, escopo completo e acesso atual à área (o mesmo teste do C4 no bilhete e
-/// na troca, `verificar_acesso_area_conn`), conferido a cada pedido.
-async fn pessoa_ve_area(n: &NucleoDominio, pessoa: &str, area_id: &str) -> Result<bool, ErroApi> {
+/// na troca, `verificar_acesso_area_conn`), conferido a cada pedido. Devolve o papel da conta
+/// (`"administrador"` ou `"usuario"`) quando o acesso está liberado.
+pub(crate) async fn papel_pessoa_na_area(
+    n: &NucleoDominio,
+    pessoa: &str,
+    area_id: &str,
+) -> Result<Option<String>, ErroApi> {
     // (estado, escopo_acesso, papel, arquivada, politica_acesso, membro)
     let linha = sqlx::query_as::<_, (String, String, String, i64, String, i64)>(
         "SELECT c.estado, c.escopo_acesso, c.papel, a.arquivada, a.politica_acesso, \
@@ -1181,16 +1186,19 @@ async fn pessoa_ve_area(n: &NucleoDominio, pessoa: &str, area_id: &str) -> Resul
     .fetch_optional(n.c4.nucleo())
     .await
     .map_err(|_| indisponivel())?;
-    Ok(
-        linha.is_some_and(|(estado, escopo, papel, arquivada, politica, membro)| {
-            estado == "ativa"
-                && escopo == "completo"
-                && arquivada == 0
-                && (papel == "administrador"
-                    || politica == "todos_membros"
-                    || (politica == "lista" && membro != 0))
-        }),
-    )
+    Ok(linha.and_then(|(estado, escopo, papel, arquivada, politica, membro)| {
+        let pode = estado == "ativa"
+            && escopo == "completo"
+            && arquivada == 0
+            && (papel == "administrador"
+                || politica == "todos_membros"
+                || (politica == "lista" && membro != 0));
+        pode.then_some(papel)
+    }))
+}
+
+async fn pessoa_ve_area(n: &NucleoDominio, pessoa: &str, area_id: &str) -> Result<bool, ErroApi> {
+    Ok(papel_pessoa_na_area(n, pessoa, area_id).await?.is_some())
 }
 
 fn indisponivel() -> ErroApi {
