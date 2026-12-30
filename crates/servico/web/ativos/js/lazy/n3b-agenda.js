@@ -117,12 +117,13 @@ export function ui(v) {
   if (!v.n3b) {
     v.n3b = {
       modo: 'lista', filtro: 'todas', busca: '', dono: '',
-      c6Filtro: 'todos', c6Sel: new Set(), c6Erro: null, c6AprovandoId: null, c6Dlg: null,
+      c6Filtro: 'todos', c6Sel: new Set(), c6Erro: null, c6AprovandoId: null, c6Rodando: new Set(), c6Dlg: null,
     };
   }
   if (!v.n3b.c6Filtro) v.n3b.c6Filtro = 'todos';
   if (!(v.n3b.c6Sel instanceof Set)) v.n3b.c6Sel = new Set();
   if (v.n3b.c6AprovandoId === undefined) v.n3b.c6AprovandoId = null;
+  if (!(v.n3b.c6Rodando instanceof Set)) v.n3b.c6Rodando = new Set();
   if (v.n3b.c6Dlg === undefined) v.n3b.c6Dlg = null;
   return v.n3b;
 }
@@ -800,6 +801,7 @@ export function normalizarItemC6(bruto, tipoPadrao = 'script') {
     descricao: txt(it.descricao),
     dono_motor: donoMotor,
     ligada: it.ligada !== false,
+    suspensa_por: txt(it.suspensa_por),
     cron_expr: txt(ler(it, 'cron_expr', 'cron')),
     fuso: txt(it.fuso, 'UTC'),
     etag: txt(it.etag),
@@ -1043,14 +1045,30 @@ export function erroNivel3Agenda(err) {
       return { texto: 'O item mudou desde a última leitura. Atualize a Agenda e tente de novo.', irPasskeys: false };
     case 'agenda.item_suspenso':
       return { texto: 'Essa rotina está suspensa por um motivo que religar não resolve. Corrija a causa e tente de novo.', irPasskeys: false };
+    case 'agenda.item_suspenso_ou_desligado':
+      return { texto: 'Item desligado ou suspenso. Ligue ou resolva a suspensão antes de rodar agora.', irPasskeys: false };
+    case 'agenda.dono_motor_nao_novo':
+      return { texto: 'Este item ainda está no motor antigo; vire para o motor novo antes de rodar por aqui.', irPasskeys: false };
+    case 'agenda.ja_disparado':
+      return { texto: 'Este disparo manual já foi registrado.', irPasskeys: false };
     case 'agenda.item_em_execucao':
-      return { texto: 'Pelo menos um item do lote está em execução agora. Aguarde terminar e tente de novo.', irPasskeys: false };
+      return { texto: 'Já existe uma execução em andamento agora. Aguarde terminar e tente de novo.', irPasskeys: false };
+    case 'agenda.max_concorrentes_atingido':
+      return { texto: 'Limite de execuções simultâneas atingido agora; tente de novo em instantes.', irPasskeys: false };
+    case 'agenda.execucao_no_nao_suportada':
+      return { texto: 'Item de nó remoto não pode ser executado localmente na VPS.', irPasskeys: false };
+    case 'script.sem_aprovacao':
+      return { texto: 'Script ou gate sem aprovação Nível 3 válida. Aprove com Passkey antes de rodar.', irPasskeys: false };
     case 'agenda.dono_motor_divergente':
       return { texto: 'Algum item selecionado está em outro motor. Atualize a lista e confira a direção escolhida.', irPasskeys: false };
     case 'virada.script_sem_aprovacao':
       return { texto: 'Há script ou gate pendente de aprovação Nível 3 no lote. Aprove com Passkey antes de virar para o motor novo.', irPasskeys: false };
     case 'agenda.agendador_a6_desligado':
       return { texto: 'O executor A6 do núcleo está desligado neste servidor (agendador_ligado = false); virar para "novo" deixaria o item sem disparo.', irPasskeys: false };
+    case 'servidor.nao_ligado': {
+      const mot = err && err.detalhes && typeof err.detalhes === 'object' ? txt(err.detalhes.motivo) : '';
+      return { texto: mot || 'O executor A6 do núcleo está desligado neste servidor.', irPasskeys: false };
+    }
     case 'contrato.conflito_idempotencia':
       return { texto: 'Pedido em conflito com tentativa anterior. Tente novamente.', irPasskeys: false };
     default: {
@@ -1158,6 +1176,51 @@ export async function pausarOuLigarC6(v, item, ligar) {
     avisar(erroNivel3Agenda(err).texto, true);
   }
   await v.carregarSubvista(v.subvista, true, { silencioso: true });
+}
+
+/** Motivo pelo qual um item C6 não pode ser disparado agora pela tela (vazio = liberado). */
+export function motivoIndisponivelRodarC6(it) {
+  if (!it || !it.id) return 'Item da agenda inválido.';
+  if (it.precisa_aprovacao_n3) return 'Aprove com Passkey antes de rodar.';
+  if (it.dono_motor !== 'novo') return 'Disponível apenas no motor novo (vire o item para "novo" antes de rodar por aqui).';
+  if (!it.ligada) return 'Item pausado: ligue antes de rodar agora.';
+  if (it.suspensa_por && it.suspensa_por !== 'freio') return `Item suspenso (${it.suspensa_por}): resolva a suspensão antes de rodar agora.`;
+  if (it.no_id) return 'Item de nó remoto não executa localmente na VPS.';
+  return '';
+}
+
+/** `POST /api/v1/agenda/{rotinas,scripts}/{id}/rodar`: disparo manual imediato sob cerca A6 (sem Passkey). */
+export async function rodarItemC6(v, item) {
+  if (!podeEscrever() || !ehPessoa() || !item || !item.id) return false;
+  const ehScript = item.tipo === 'script';
+  if (!ehScript && item.tipo !== 'rotina_agente') return false;
+  const u = ui(v);
+  if (u.c6Rodando.has(item.id)) return false;
+  const marca = typeof v._marca === 'function' ? v._marca() : null;
+  u.c6Rodando.add(item.id);
+  u.c6Erro = null;
+  v.render();
+  const seg = ehScript ? 'scripts' : 'rotinas';
+  try {
+    const { dados } = await mandar('POST', `/api/v1/agenda/${seg}/${enc(item.id)}/rodar`, {}, novaChave());
+    if (!marcaValidaDe(v, marca)) return false;
+    const enfileirado = Boolean(dados && dados.enfileirado);
+    avisar(enfileirado
+      ? (ehScript ? 'Script já está rodando; disparo enfileirado para rodar em seguida.' : 'Rotina já está rodando; disparo enfileirado para rodar em seguida.')
+      : (ehScript ? 'Script disparado agora.' : 'Rotina disparada agora.'));
+    await v.carregarSubvista(v.subvista, true, { silencioso: true });
+    return true;
+  } catch (err) {
+    if (!marcaValidaDe(v, marca) || ehAbortOu401(err)) return false;
+    const info = erroNivel3Agenda(err);
+    u.c6Erro = info;
+    avisar(info.texto, true);
+    v.render();
+    return false;
+  } finally {
+    u.c6Rodando.delete(item.id);
+    if (marcaValidaDe(v, marca)) v.render();
+  }
 }
 
 /** Abre diálogo para editar `chaves_refs` de um script C6 com confirmação Nível 3 (Passkey). */
@@ -1480,6 +1543,20 @@ function cartaoItemC6(v, it, podeN3) {
 
   const emVoo = Boolean(u.c6AprovandoId);
   const esteEmVoo = u.c6AprovandoId === it.id;
+  const rodandoEste = u.c6Rodando.has(it.id);
+  const motivoBloqRodar = motivoIndisponivelRodarC6(it);
+  const btRodar = podeEscrever() && ehPessoa() && !it.precisa_aprovacao_n3 && (it.tipo === 'rotina_agente' || it.tipo === 'script')
+    ? botao(rodandoEste ? 'Disparando…' : 'Rodar agora', {
+      classe: 'pequeno',
+      disabled: emVoo || rodandoEste || Boolean(motivoBloqRodar),
+      'aria-busy': rodandoEste ? 'true' : undefined,
+      title: motivoBloqRodar || undefined,
+      'data-acao': 'c6-rodar',
+      'data-c6-id': it.id,
+      rotuloAria: `Rodar ${it.nome} agora`,
+    }, () => rodarItemC6(v, it))
+    : null;
+
   const btAprovar = podeN3 && it.precisa_aprovacao_n3
     ? botao('Aprovar (Passkey)', {
       classe: 'primario pequeno',
@@ -1505,7 +1582,7 @@ function cartaoItemC6(v, it, podeN3) {
   const btPausar = (it.tipo === 'rotina_agente' || (it.tipo === 'script' && podeN3)) && it.etag && podeEscrever()
     ? botao(it.ligada ? 'Pausar' : 'Ligar', {
       classe: 'pequeno',
-      disabled: emVoo,
+      disabled: emVoo || rodandoEste,
       'data-acao': it.ligada ? 'c6-pausar' : 'c6-ligar',
       'data-c6-id': it.id,
       rotuloAria: `${it.ligada ? 'Pausar' : 'Ligar'} ${it.nome}`,
@@ -1546,6 +1623,10 @@ function cartaoItemC6(v, it, podeN3) {
     ),
   ) : null;
 
+  const ultExec = it.ultima_execucao && typeof it.ultima_execucao === 'object' ? it.ultima_execucao : null;
+  const ultEstado = ultExec ? txt(ultExec.estado) : '';
+  const ultQuando = ultExec ? quando(ler(ultExec, 'fim_em', 'inicio_em')) : '';
+
   const art = h('article.cartao.orq-card', {
     'data-c6-item-id': it.id,
     'data-c6-tipo': it.tipo,
@@ -1563,11 +1644,12 @@ function cartaoItemC6(v, it, podeN3) {
     h('span.mono', T(it.id)),
     it.cron_expr ? h('span.mono', { title: fc || it.cron_expr }, T(it.cron_expr)) : null,
     it.fuso ? h('span.apoio', T(it.fuso)) : null,
+    ultEstado ? h('span.apoio', { 'data-c6-ultima': ultEstado }, 'última: ', T(ultEstado), ultQuando ? ` · ${ultQuando}` : '') : null,
     it.script ? h('span.mono', { 'data-c6-chaves': it.chaves_refs.join(',') }, it.chaves_refs.length ? ['chaves: ', T(it.chaves_refs.join(', '))] : 'chaves: nenhuma') : null,
     hash ? h('span.mono', { title: hash, 'data-c6-hash': hash }, 'hash: ', T(hashCurto)) : null,
   ),
   detalhes,
-  btAprovar || btChaves || btPausar ? h('div.acoes', btAprovar, btChaves, btPausar) : null,
+  btRodar || btAprovar || btChaves || btPausar ? h('div.acoes', btRodar, btAprovar, btChaves, btPausar) : null,
   );
   const avisoM73 = faixaOcultos(art, 'neste item do núcleo');
   if (avisoM73) noInicio(art, avisoM73);

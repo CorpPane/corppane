@@ -365,6 +365,7 @@ export class VistaAgenda {
       this.n3b.c6Erro = null;
       this.n3b.c6Filtro = 'todos';
       this.n3b.c6AprovandoId = null;
+      if (this.n3b.c6Rodando instanceof Set) this.n3b.c6Rodando.clear();
       if (this.n3b.c6Dlg && this.n3b.c6Dlg.open) {
         try { this.n3b.c6Dlg.close(); } catch { /* */ }
       }

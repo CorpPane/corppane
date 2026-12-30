@@ -24,8 +24,8 @@ use nucleo_agenda::c6::repositorio::{NovoAvisoC6, RepositorioC6};
 use nucleo_agenda::gatilhos::{FutGatilho, HostGatilhos, ServicoGatilhos};
 use nucleo_agenda::rotina_aprovacao::{OpcoesChaveAprovacao, abrir_chave_de_aprovacao};
 use nucleo_agenda::rotinas_so::{
-    Gatilho, HostRotinasSo, PedidoExecucaoPc, ResultadoDisparoMotorNovo, RetornoDespachoPc,
-    RotinaLinha, ServicoRotinasSo,
+    Gatilho, HostRotinasSo, PedidoExecucaoPc, ResultadoDisparo, ResultadoDisparoMotorNovo,
+    RetornoDespachoPc, RotinaLinha, ServicoRotinasSo,
 };
 use nucleo_arquivos_eventos::c5::repositorio::RepositorioC5;
 use nucleo_arquivos_eventos::drive::{
@@ -5816,6 +5816,70 @@ impl HostRotinasSo for HostAgendaReal {
                 srv, nucleo, &item_id, &gatilho, agora_ms,
             )
             .await)
+        })
+    }
+
+    fn disparar_manual_motor_novo<'a>(
+        &'a self,
+        item_id: &'a str,
+        _rotina: &'a RotinaLinha,
+        chave: &'a str,
+        _agora_ms: i64,
+    ) -> FutAgenda<'a, ResultadoDisparo> {
+        let item_id = item_id.to_owned();
+        let chave = chave.to_owned();
+        Box::pin(async move {
+            let Some(srv) = self.vinculo_srv.get().and_then(std::sync::Weak::upgrade) else {
+                return Err(Recusa::indisponivel(
+                    "O servidor do núcleo não está disponível para disparar a rotina agora.",
+                ));
+            };
+            if !srv.cfg.cadernos.c6_agenda.agendador_ligado {
+                return Err(Recusa::indisponivel(
+                    "O executor A6 está desligado neste servidor (agendador_ligado = false).",
+                ));
+            }
+            let Some(nucleo) = srv.nucleo().cloned() else {
+                return Err(Recusa::indisponivel(
+                    "O núcleo não está pronto para disparar a rotina agora.",
+                ));
+            };
+            let Some(item) = nucleo
+                .c6
+                .obter_item(&item_id)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.mensagem))?
+            else {
+                return Err(Recusa::nao_encontrado(
+                    "Item da rotina no motor novo não encontrado.",
+                ));
+            };
+            let resp = crate::c6_executor::disparar_manual_a6(srv, nucleo, item, &chave)
+                .await
+                .map_err(|e| Recusa::nova(e.status, e.mensagem))?;
+            let enfileirado = resp
+                .get("enfileirado")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let chave_ret = resp
+                .get("execucao_id")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    resp.get("chave_disparo")
+                        .and_then(serde_json::Value::as_str)
+                })
+                .unwrap_or(&chave)
+                .to_owned();
+            Ok(ResultadoDisparo {
+                chave: chave_ret,
+                via: if enfileirado {
+                    "motor_novo_enfileirado".to_owned()
+                } else {
+                    "motor_novo".to_owned()
+                },
+                tarefa_id: None,
+                no_slug: None,
+            })
         })
     }
 
