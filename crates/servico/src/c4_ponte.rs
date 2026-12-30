@@ -2663,41 +2663,6 @@ async fn processar_publicado_mensagem(
         .areas_srv
         .resolver_identidade_sync(&pessoa)
         .map_err(|_| nao_encontrado())?;
-    let email = ident.email.trim().to_ascii_lowercase();
-    let linha_conv: Option<(i64, String)> = sqlx::query_as(
-        "SELECT c.id, COALESCE(NULLIF(c.area_trabalho, ''), mae.area_trabalho, '') \
-           FROM conversas c \
-           LEFT JOIN conversas mae ON mae.id = c.mae_id \
-          WHERE c.sessao = ?1 \
-            AND lower(c.email) = ?2 \
-            AND c.estado != 'arquivada'",
-    )
-    .bind(&sessao_id)
-    .bind(&email)
-    .fetch_optional(nucleo.pool_nucleo())
-    .await
-    .map_err(|_| {
-        ErroApi::novo(
-            503,
-            "servico.indisponivel",
-            "Serviço temporariamente ocupado; tente novamente.",
-            true,
-        )
-    })?;
-    let Some((conv_id, area_trabalho)) = linha_conv else {
-        return Err(nao_encontrado());
-    };
-    if conversa_id_esperada.is_some_and(|esperada| esperada != conv_id) {
-        return Err(nao_encontrado());
-    }
-    let area_conv = if area_trabalho.trim().is_empty() {
-        nucleo.area_casa.as_str()
-    } else {
-        area_trabalho.trim()
-    };
-    if area_conv != p.area_id {
-        return Err(nao_encontrado());
-    }
     let sess: Value = srv
         .banco
         .ler(SESSOES, &sessao_id)
@@ -2716,6 +2681,55 @@ async fn processar_publicado_mensagem(
     if nucleo.areas_srv.area_da_sessao_sync(&sess) != p.area_id {
         return Err(nao_encontrado());
     }
+
+    let email = ident.email.trim().to_ascii_lowercase();
+    let linha_conv: Option<(i64, String, String, String)> = sqlx::query_as(
+        "SELECT c.id, c.email, c.estado, COALESCE(NULLIF(c.area_trabalho, ''), mae.area_trabalho, '') \
+           FROM conversas c \
+           LEFT JOIN conversas mae ON mae.id = c.mae_id \
+          WHERE c.sessao = ?1 \
+          ORDER BY c.id DESC \
+          LIMIT 1",
+    )
+    .bind(&sessao_id)
+    .fetch_optional(nucleo.pool_nucleo())
+    .await
+    .map_err(|_| {
+        ErroApi::novo(
+            503,
+            "servico.indisponivel",
+            "Serviço temporariamente ocupado; tente novamente.",
+            true,
+        )
+    })?;
+    let conv_id: Option<i64> = match linha_conv {
+        Some((id, conv_email, estado, area_trabalho)) => {
+            if !conv_email.trim().eq_ignore_ascii_case(&email) || estado == "arquivada" {
+                return Err(nao_encontrado());
+            }
+            if conversa_id_esperada.is_some_and(|esperada| esperada != id) {
+                return Err(nao_encontrado());
+            }
+            let area_conv = if area_trabalho.trim().is_empty() {
+                nucleo.area_casa.as_str()
+            } else {
+                area_trabalho.trim()
+            };
+            if area_conv != p.area_id {
+                return Err(nao_encontrado());
+            }
+            Some(id)
+        }
+        None => {
+            // Sessão direta aberta por `POST /api/v1/sessoes` (sem linha em `conversas`):
+            // posse e área já foram validadas em `SESSOES`; só é aceita quando `conversa_id`
+            // foi omitido ou 0 (se um `conversa_id > 0` foi exigido, recusa com o mesmo 404).
+            if conversa_id_esperada.is_some() {
+                return Err(nao_encontrado());
+            }
+            None
+        }
+    };
     if sess["estado"].as_str() == Some("fechada") {
         return Err(ErroApi::novo(
             409,

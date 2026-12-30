@@ -14,7 +14,10 @@
 //! - `e_*`: autorização de posse e área sem oráculo (outra pessoa, inclusive admin, outra área,
 //!   arquivada, `conversa_id` divergente e UUID inexistente devolvem exatamente o mesmo `404`);
 //!   sessão fechada da própria pessoa na mesma área devolve `409`;
-//! - `f_*`: rate limit `30/h` isolado por `(pessoa, slug)` devolvendo `429` + `Retry-After`.
+//! - `f_*`: rate limit `30/h` isolado por `(pessoa, slug)` devolvendo `429` + `Retry-After`;
+//! - `g_*`: sessão direta (`POST /api/v1/sessoes`, presente só em `SESSOES`, sem linha em `conversas`)
+//!   com `conversa_id` omitido ou `0`, bloqueando `conversa_id > 0`, outra pessoa, outra área e
+//!   sessão fechada (`409`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -56,6 +59,9 @@ const SESSAO_ANA_OUTRA_AREA: &str = "11111111-2222-4333-8444-777777777777";
 const SESSAO_ANA_ARQUIVADA: &str = "11111111-2222-4333-8444-888888888888";
 const SESSAO_ANA_FECHADA: &str = "11111111-2222-4333-8444-999999999999";
 const SESSAO_BOB_1: &str = "22222222-3333-4444-8555-666666666666";
+const SESSAO_DIRETA_ANA: &str = "33333333-4444-4555-8666-777777777777";
+const SESSAO_DIRETA_OUTRA_AREA: &str = "33333333-4444-4555-8666-888888888888";
+const SESSAO_DIRETA_FECHADA: &str = "33333333-4444-4555-8666-999999999999";
 const SESSAO_INEXISTENTE: &str = "99999999-aaaa-4bbb-8ccc-dddddddddddd";
 
 // ------------------------------------------------------------ HTTP com Host escolhido
@@ -1240,4 +1246,234 @@ async fn f_rate_limit_por_pessoa_e_slug_devolve_429_com_retry_after() {
     .await;
     assert_eq!(r_bob.status, 200, "{}", texto(&r_bob));
     assert_eq!(no_bob.enviados().len(), 1);
+}
+
+// ------------------------------------------------------------ g. sessão direta sem linha em conversas
+
+fn registrar_sessao_direta(
+    amb: &Ambiente,
+    no_id: &str,
+    dono: &str,
+    sessao_id: &str,
+    area: &str,
+    estado_sessao: &str,
+) {
+    let sess = json!({
+        "sessao": sessao_id,
+        "no": no_id,
+        "dono_sessao": dono,
+        "agente": "claude",
+        "pasta": amb.raiz_trabalho.to_string_lossy(),
+        "area": area,
+        "estado": estado_sessao,
+        "criada_em": util::agora(),
+    });
+    amb.srv.banco.gravar(SESSOES, sessao_id, &sess).unwrap();
+}
+
+#[tokio::test]
+async fn g_sessao_direta_sem_linha_em_conversas_entrega_com_conversa_id_ausente_ou_zero() {
+    let tmp_outra = tempfile::tempdir().unwrap();
+    let raiz_outra = std::fs::canonicalize(tmp_outra.path()).unwrap();
+    let raiz_outra_c = raiz_outra.clone();
+    let amb = subir_com(move |cfg| {
+        cfg.area.push(AreaConfig {
+            id: "outra".to_owned(),
+            nome: "Outra".to_owned(),
+            descricao: String::new(),
+            caminho: raiz_outra_c,
+            cor: "verde".to_owned(),
+            arquivada: false,
+            membros: vec!["adm".to_owned(), "ana".to_owned(), "bob".to_owned()],
+        });
+    })
+    .await;
+    hospedagem(&amb, Some(HOST_CAMINHO)).await;
+    let slug = "estudo-dir-g";
+    let orig_cam = format!("https://{HOST_CAMINHO}");
+    criar_publicado_aovivo(&amb, slug, "g-cria").await;
+    let no = ligar_no(&amb, "no-ana-g", "ana").await;
+
+    // Sessões diretas (apenas em SESSOES, sem nenhuma linha em `conversas`).
+    registrar_sessao_direta(&amb, "no-ana-g", "ana", SESSAO_DIRETA_ANA, "trabalho", "livre");
+    registrar_sessao_direta(
+        &amb,
+        "no-ana-g",
+        "ana",
+        SESSAO_DIRETA_OUTRA_AREA,
+        "outra",
+        "livre",
+    );
+    registrar_sessao_direta(
+        &amb,
+        "no-ana-g",
+        "ana",
+        SESSAO_DIRETA_FECHADA,
+        "trabalho",
+        "fechada",
+    );
+
+    let cookie_ana =
+        obter_cookie_publicado(&amb, TOK_ANA, slug, Some(HOST_CAMINHO), "g-ana").await;
+    let cookie_bob =
+        obter_cookie_publicado(&amb, TOK_BOB, slug, Some(HOST_CAMINHO), "g-bob").await;
+    let cookie_adm =
+        obter_cookie_publicado(&amb, TOK_ADM, slug, Some(HOST_CAMINHO), "g-adm").await;
+
+    // 1. Caminho feliz com `conversa_id: 0` (botão flutuante em sessão direta por caminho).
+    let r_zero = pedir_host(
+        amb.porta,
+        "POST",
+        &format!("/{slug}/_nucleo/publicado/mensagem"),
+        HOST_CAMINHO,
+        &[
+            par("Origin", &orig_cam),
+            par("Sec-Fetch-Site", "same-origin"),
+            par("Cookie", &cookie_ana),
+        ],
+        Some(JSON_CT),
+        &json!({
+            "sessao_id": SESSAO_DIRETA_ANA,
+            "conversa_id": 0,
+            "slug": slug,
+            "secao": "resumo",
+            "texto": "Ajuste em sessão direta com conversa_id=0.",
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(r_zero.status, 200, "{}", texto(&r_zero));
+    confere_sem_cors_e_seguro(&r_zero);
+    let j0 = r_zero.json();
+    assert_eq!(j0["ok"], true);
+    assert!(j0["conversa_id"].is_null(), "{j0}");
+    assert_eq!(j0["sessao_id"], SESSAO_DIRETA_ANA);
+    assert_eq!(j0["origem_entrada"], "publicado_ajuste");
+
+    // 2. Caminho feliz com `conversa_id` omitido.
+    let r_omit = pedir_host(
+        amb.porta,
+        "POST",
+        &format!("/{slug}/_nucleo/publicado/mensagem"),
+        HOST_CAMINHO,
+        &[
+            par("Origin", &orig_cam),
+            par("Sec-Fetch-Site", "same-origin"),
+            par("Cookie", &cookie_ana),
+        ],
+        Some(JSON_CT),
+        &json!({
+            "sessao_id": SESSAO_DIRETA_ANA,
+            "slug": slug,
+            "texto": "Ajuste em sessão direta sem conversa_id.",
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(r_omit.status, 200, "{}", texto(&r_omit));
+    assert!(r_omit.json()["conversa_id"].is_null());
+    assert_eq!(no.enviados().len(), 2);
+    assert_eq!(no.enviados()[0]["origem"], "aplicativo");
+    assert_eq!(no.enviados()[1]["origem"], "aplicativo");
+
+    // 3. Sem oráculo: conversa_id > 0 explícito, outra pessoa (bob/adm) ou outra área -> 404 idêntico.
+    let casos_404: Vec<(&str, &str, Value)> = vec![
+        (
+            "conversa_id > 0 em sessao direta",
+            &cookie_ana,
+            json!({
+                "sessao_id": SESSAO_DIRETA_ANA,
+                "conversa_id": 12345,
+                "slug": slug,
+                "texto": "oi",
+            }),
+        ),
+        (
+            "bob na sessao direta da ana",
+            &cookie_bob,
+            json!({
+                "sessao_id": SESSAO_DIRETA_ANA,
+                "conversa_id": 0,
+                "slug": slug,
+                "texto": "oi",
+            }),
+        ),
+        (
+            "adm na sessao direta da ana",
+            &cookie_adm,
+            json!({
+                "sessao_id": SESSAO_DIRETA_ANA,
+                "conversa_id": 0,
+                "slug": slug,
+                "texto": "oi",
+            }),
+        ),
+        (
+            "sessao direta da ana em outra area",
+            &cookie_ana,
+            json!({
+                "sessao_id": SESSAO_DIRETA_OUTRA_AREA,
+                "conversa_id": 0,
+                "slug": slug,
+                "texto": "oi",
+            }),
+        ),
+        (
+            "uuid inexistente",
+            &cookie_ana,
+            json!({
+                "sessao_id": SESSAO_INEXISTENTE,
+                "conversa_id": 0,
+                "slug": slug,
+                "texto": "oi",
+            }),
+        ),
+    ];
+    let mut ref_404: Option<Vec<u8>> = None;
+    for (nome, ck, payload) in casos_404 {
+        let r = pedir_host(
+            amb.porta,
+            "POST",
+            &format!("/{slug}/_nucleo/publicado/mensagem"),
+            HOST_CAMINHO,
+            &[
+                par("Origin", &orig_cam),
+                par("Sec-Fetch-Site", "same-origin"),
+                par("Cookie", ck),
+            ],
+            Some(JSON_CT),
+            &payload.to_string(),
+        )
+        .await;
+        assert_eq!(r.status, 404, "caso={nome} resp={}", texto(&r));
+        match &ref_404 {
+            None => ref_404 = Some(r.corpo),
+            Some(esp) => assert_eq!(&r.corpo, esp, "oráculo em '{nome}'"),
+        }
+    }
+
+    // 4. Sessão direta fechada da própria dona na mesma área -> 409 sessao.fechada.
+    let r_fech = pedir_host(
+        amb.porta,
+        "POST",
+        &format!("/{slug}/_nucleo/publicado/mensagem"),
+        HOST_CAMINHO,
+        &[
+            par("Origin", &orig_cam),
+            par("Sec-Fetch-Site", "same-origin"),
+            par("Cookie", &cookie_ana),
+        ],
+        Some(JSON_CT),
+        &json!({
+            "sessao_id": SESSAO_DIRETA_FECHADA,
+            "conversa_id": 0,
+            "slug": slug,
+            "texto": "oi",
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(r_fech.status, 409, "{}", texto(&r_fech));
+    assert_eq!(r_fech.codigo(), "sessao.fechada");
+    assert_eq!(no.enviados().len(), 2);
 }
