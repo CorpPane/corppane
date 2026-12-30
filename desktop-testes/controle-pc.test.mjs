@@ -9,12 +9,19 @@ import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 import {
+  adquirirTravaDockerArquivo,
+  blindarComandoDockerRun,
   ID_MINIMO_SEGURO,
+  liberarTravaDockerArquivo,
   matarArvoreProcessos,
+  montarArgsDockerImagem,
   montarCapacidadesHeartbeat,
   normalizarPayloadTela,
+  resolverTetosDockerNo,
   resolverUrlBaseNo,
+  selecionarProximasTarefas,
   validarTarefaLocal,
+  verificarContainersEfemerosAtivos,
   WorkerTelaWin32,
 } from "../deploy/no-windows/no-conector.mjs";
 
@@ -435,6 +442,229 @@ test("N-F05: WorkerTelaWin32 suporta cancelamento em fila e ação ativa + matar
     },
   });
   assert.equal(sinal, "SIGKILL");
+});
+
+test("dúvida #103377: no-conector.mjs blinda docker run (sem teto, acima do teto, EncodedCommand, dockerImagem) e preserva leitura/pc-build", () => {
+  const pastas = ["C:\\Projetos", "C:\\wt"];
+  const fakeFs = {
+    existsSync: (p) => pastas.includes(p) || p === "C:\\wt\\quill",
+    statSync: () => ({ isDirectory: () => true }),
+    tetos: resolverTetosDockerNo({ cpusLogicos: 32, ramTotalMb: 63092 }),
+  };
+
+  // 1. docker run direto sem --cpus/--memory em categoria "leve" -> injeta teto, CARGO_BUILD_JOBS=8 e promove para "pesado"
+  const semTeto = validarTarefaLocal(
+    {
+      id: 107473,
+      modelo_local: "__pc_processamento__",
+      cwd: "C:\\wt\\quill",
+      contexto_json: JSON.stringify({
+        comando: "docker run --rm -v C:/wt/quill:/src quill-ci-linux:1.101 cargo clippy --all-targets",
+        categoria: "leve",
+      }),
+    },
+    pastas,
+    fakeFs,
+  );
+  assert.equal(semTeto.ok, true);
+  assert.equal(semTeto.categoria, "pesado");
+  assert.equal(semTeto.usaDockerRun, true);
+  assert.equal(semTeto.gerenciaTravaExterna, false);
+  assert.equal(
+    semTeto.comando,
+    "docker run --cpus=8 --memory=9g -e CARGO_BUILD_JOBS=8 --rm -v C:/wt/quill:/src quill-ci-linux:1.101 cargo clippy --all-targets",
+  );
+
+  // 2. docker run acima do teto (--cpus 16 --memory 16g -e CARGO_BUILD_JOBS=16 --memory-swap=-1) -> limitado
+  const acima = blindarComandoDockerRun(
+    "docker run --rm --cpus 16 --memory 16g --memory-swap=-1 -e CARGO_BUILD_JOBS=16 corppane-builder:ubuntu24-rust199 cargo test",
+    { tetos: fakeFs.tetos },
+  );
+  assert.equal(acima.ok, true);
+  assert.equal(acima.alterado, true);
+  assert.equal(
+    acima.comando,
+    "docker run --rm --cpus=8 --memory=9g --memory-swap=9g -e CARGO_BUILD_JOBS=8 corppane-builder:ubuntu24-rust199 cargo test",
+  );
+
+  // 3. docker run via powershell -EncodedCommand (UTF-16LE Base64) -> decodificado, blindado e re-encodado
+  const psB64 = Buffer.from("docker run --rm quill-ci-linux:1.101 cargo test", "utf16le").toString("base64");
+  const psRes = validarTarefaLocal(
+    {
+      id: 107500,
+      modelo_local: "__pc_processamento__",
+      cwd: "C:\\wt",
+      contexto_json: JSON.stringify({
+        comando: `powershell -NoProfile -EncodedCommand ${psB64}`,
+        categoria: "leve",
+      }),
+    },
+    pastas,
+    fakeFs,
+  );
+  assert.equal(psRes.ok, true);
+  assert.equal(psRes.categoria, "pesado");
+  assert.equal(psRes.usaDockerRun, true);
+  const novoB64 = psRes.comando.split(/\s+/).at(-1);
+  assert.equal(
+    Buffer.from(novoB64, "base64").toString("utf16le"),
+    "docker run --cpus=8 --memory=9g -e CARGO_BUILD_JOBS=8 --rm quill-ci-linux:1.101 cargo test",
+  );
+
+  // 4. dockerImagem -> tipo "docker", categoria "pesado", args com --cpus=8 --memory=9g e CARGO_BUILD_JOBS limitado
+  const imgTask = validarTarefaLocal(
+    {
+      id: 107501,
+      modelo_local: "__pc_processamento__",
+      cwd: "C:\\wt\\quill",
+      contexto_json: JSON.stringify({
+        comando: "cargo clippy",
+        dockerImagem: "quill-ci-linux:1.101",
+        categoria: "leve",
+        env: { CARGO_BUILD_JOBS: "24" },
+      }),
+    },
+    pastas,
+    fakeFs,
+  );
+  assert.equal(imgTask.ok, true);
+  assert.equal(imgTask.tipo, "docker");
+  assert.equal(imgTask.categoria, "pesado");
+  assert.equal(imgTask.usaDockerRun, true);
+  assert.ok(imgTask.dockerArgs.includes("--cpus=8"));
+  assert.ok(imgTask.dockerArgs.includes("--memory=9g"));
+  assert.ok(imgTask.dockerArgs.includes("CARGO_BUILD_JOBS=8"));
+
+  // 5. pc-build.mjs dentro do teto fica intocado e marca gerenciaTravaExterna=true
+  const pcBuildCmd = "(if exist C:\\wt\\_vez\\dono.txt (echo ERRO & exit /b 1)) && docker info >nul && (docker run --rm --cpus=8 --memory=9g -e CARGO_BUILD_JOBS=8 corppane-ci-local:1.99 sh /in/pc-cargo.sh test)";
+  const pcBuildRes = blindarComandoDockerRun(pcBuildCmd, { tetos: fakeFs.tetos });
+  assert.equal(pcBuildRes.ok, true);
+  assert.equal(pcBuildRes.alterado, false);
+  assert.equal(pcBuildRes.usaDockerRun, true);
+  assert.equal(pcBuildRes.gerenciaTravaExterna, true);
+  assert.equal(pcBuildRes.comando, pcBuildCmd);
+
+  // 6. Comandos somente leitura (ps/inspect/logs/exec) passam sem bloqueio nem promoção para pesado
+  for (const cmd of [
+    "docker ps --format {{.ID}}:{{.Names}}",
+    "docker inspect ml-cupons-runner-ml-cupons-1",
+    "docker logs --tail 20 saascupomshopeebot",
+    "docker exec ml-cupons-runner-ml-cupons-1 curl -s http://127.0.0.1:8080/health",
+  ]) {
+    const v = validarTarefaLocal(
+      { id: 107510, modelo_local: "__pc_processamento__", cwd: "C:\\wt", contexto_json: JSON.stringify({ comando: cmd, categoria: "leve" }) },
+      pastas,
+      fakeFs,
+    );
+    assert.equal(v.ok, true, cmd);
+    assert.equal(v.categoria, "leve", cmd);
+    assert.equal(v.usaDockerRun, false, cmd);
+    assert.equal(v.comando, cmd);
+  }
+
+  // 7. Tentativas dinâmicas/ofuscadas falham fechadas com reportarFalha=true
+  for (const ruim of [
+    "docker run --cpus $CPUS --memory 9g alpine true",
+    "powershell -NoProfile -Command \"Start-Process docker -ArgumentList 'run --rm alpine true'\"",
+    "doc^ker run --rm alpine true",
+  ]) {
+    const v = validarTarefaLocal(
+      { id: 107520, modelo_local: "__pc_processamento__", cwd: "C:\\wt", pedido: ruim },
+      pastas,
+      fakeFs,
+    );
+    assert.equal(v.ok, false, ruim);
+    assert.equal(v.reportarFalha, true, ruim);
+  }
+
+  // 8. montarArgsDockerImagem respeita nó com menos recursos
+  const montMenor = montarArgsDockerImagem({
+    imagem: "rust:1.99",
+    comando: "cargo test",
+    cwd: "C:\\wt",
+    tetos: resolverTetosDockerNo({ cpusLogicos: 4, ramTotalMb: 8192 }),
+  });
+  assert.equal(montMenor.ok, true);
+  assert.ok(montMenor.args.includes("--cpus=4"));
+  assert.ok(montMenor.args.includes("--memory=4g"));
+  assert.ok(montMenor.args.includes("CARGO_BUILD_JOBS=4"));
+});
+
+test("dúvida #103377: serialização de 2 docker run, preservação de 11 fixos (always/unless-stopped) e trava atômica", async () => {
+  // 1. Concorrência: 2 docker run + 2 leituras leves -> só 1 docker run entra, leituras leves passam juntas
+  const sel1 = selecionarProximasTarefas(
+    [
+      { id: 1, categoria: "pesado", usaDockerRun: true },
+      { id: 2, categoria: "pesado", usaDockerRun: true },
+      { id: 3, categoria: "leve", usaDockerRun: false },
+      { id: 4, categoria: "leve", usaDockerRun: false },
+    ],
+    { ativos: [] },
+  );
+  assert.deepEqual(sel1.aceitas.map((t) => t.id), [1, 3, 4]);
+  assert.deepEqual(sel1.adiadas.map((d) => d.tarefa.id), [2]);
+
+  // Enquanto #1 está rodando, #2 segue adiado e leitura leve #5 passa
+  const sel2 = selecionarProximasTarefas(
+    [
+      { id: 2, categoria: "pesado", usaDockerRun: true },
+      { id: 5, categoria: "leve", usaDockerRun: false },
+    ],
+    { ativos: [{ categoria: "pesado", usaDockerRun: true }] },
+  );
+  assert.deepEqual(sel2.aceitas.map((t) => t.id), [5]);
+  assert.deepEqual(sel2.adiadas.map((d) => d.tarefa.id), [2]);
+
+  // 2. verificarContainersEfemerosAtivos ignora containers fixos (always / unless-stopped) e detecta efêmero (no)
+  const fakeExecSoFixos = (cmd, args, _opts, cb) => {
+    if (cmd === "docker" && args[0] === "ps") return cb(null, "aaa111\nbbb222\n", "");
+    if (cmd === "docker" && args[0] === "inspect") {
+      return cb(
+        null,
+        "aaa111111111|/ml-cupons-runner-ml-cupons-1|always|ml-cupons:a242bf57\n"
+          + "bbb222222222|/corppane-no-pc|unless-stopped|corppane-motor-pc:local\n",
+        "",
+      );
+    }
+    cb(new Error("inesperado"), "", "");
+  };
+  const rFixos = await verificarContainersEfemerosAtivos(fakeExecSoFixos);
+  assert.equal(rFixos.ok, true);
+  assert.equal(rFixos.ativos.length, 0);
+
+  const fakeExecComEfemero = (cmd, args, _opts, cb) => {
+    if (cmd === "docker" && args[0] === "ps") return cb(null, "aaa111\nccc333\n", "");
+    if (cmd === "docker" && args[0] === "inspect") {
+      return cb(
+        null,
+        "aaa111111111|/ml-cupons-runner-ml-cupons-1|always|ml-cupons:a242bf57\n"
+          + "ccc333333333|/quill-build|no|quill-ci-linux:1.101\n",
+        "",
+      );
+    }
+    cb(new Error("inesperado"), "", "");
+  };
+  const rEf = await verificarContainersEfemerosAtivos(fakeExecComEfemero);
+  assert.equal(rEf.ok, true);
+  assert.equal(rEf.ativos.length, 1);
+  assert.equal(rEf.ativos[0].imagem, "quill-ci-linux:1.101");
+
+  // 3. Trava atômica de arquivo (adquirir / bloquear concorrente / liberar só pelo dono)
+  const dirTmp = fs.mkdtempSync(path.join(os.tmpdir(), "corppane-docker-trava-"));
+  const arqTrava = path.join(dirTmp, "_vez", "dono.txt");
+  try {
+    const a1 = adquirirTravaDockerArquivo(arqTrava, "corppane-no:101:pid=1");
+    assert.equal(a1.ok, true);
+    const a2 = adquirirTravaDockerArquivo(arqTrava, "corppane-no:102:pid=2");
+    assert.equal(a2.ok, false);
+    assert.equal(a2.ocupada, true);
+    assert.equal(liberarTravaDockerArquivo(arqTrava, "corppane-no:102:pid=2"), false);
+    assert.equal(fs.existsSync(arqTrava), true);
+    assert.equal(liberarTravaDockerArquivo(arqTrava, "corppane-no:101:pid=1"), true);
+    assert.equal(fs.existsSync(arqTrava), false);
+  } finally {
+    fs.rmSync(dirTmp, { recursive: true, force: true });
+  }
 });
 
 test("controle-pc-win32.ps1 (ao vivo no Windows): estado, janelas, captura JPEG e movimento real do cursor", {

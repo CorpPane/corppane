@@ -54,6 +54,9 @@ pub const CANCELAMENTO_SEM_LISTA_MS: i64 = 30_000;
 pub const MAX_CANCELAMENTOS_RAM: usize = 4_096;
 pub const SAIDAS_TAREFA_TTL_MS: i64 = 6 * 3_600_000;
 pub const MAX_SAIDAS_TAREFAS_RAM: usize = 2_048;
+/// Janela de handoff em RAM para uma tarefa exclusiva (`pesado`/`docker run`) entregue no
+/// heartbeat antes de o nó reportar `rodando`, evitando duplo disparo em heartbeats seguidos.
+pub const RESERVA_EXCLUSIVA_EM_VOO_MS: i64 = 15_000;
 
 pub type FutDesktop<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -294,6 +297,12 @@ pub struct SpecProcessamento {
     pub prioridade_baixa: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker_imagem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_cpus: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_memory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_trava_exclusiva: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -830,6 +839,9 @@ struct EstadoRamDesktop {
     notificar_no: HashMap<i64, Arc<Notify>>,
     /// Notificadores para acordar quem espera a conclusão da tarefa.
     notificar_tarefa: HashMap<i64, Arc<Notify>>,
+    /// `no_id -> (tarefa_id, entregue_em_ms)`: reserva de handoff da tarefa exclusiva (`pesado`
+    /// ou `docker run`) já devolvida no heartbeat antes de o nó reportar `rodando`.
+    exclusiva_em_voo: HashMap<i64, (i64, i64)>,
 }
 
 pub struct ServicoDesktop {
@@ -972,6 +984,16 @@ impl ServicoDesktop {
             if mapa.is_empty() {
                 g.cancelamentos_recentes.remove(&no_id);
             }
+        }
+    }
+
+    fn limpar_exclusiva_em_voo(&self, no_id: i64, tarefa_id: i64) {
+        if let Ok(mut g) = self.ram.lock()
+            && g.exclusiva_em_voo
+                .get(&no_id)
+                .is_some_and(|(tid, _)| *tid == tarefa_id)
+        {
+            g.exclusiva_em_voo.remove(&no_id);
         }
     }
 
@@ -1425,6 +1447,25 @@ impl ServicoDesktop {
             )
             .await?;
 
+        let caps_alvo = ler_capacidades(&alvo.capacidades);
+        let tetos_docker = crate::desktop_core::TetosDockerNo::para_capacidades(
+            caps_alvo.cpus_logicos,
+            caps_alvo.ram_total_mb,
+        );
+        let blind = crate::desktop_core::blindar_processamento_docker(
+            comando,
+            req.docker_imagem.trim(),
+            req.env,
+            tetos_docker,
+        )
+        .map_err(Recusa::from)?;
+        if blind.comando.chars().count() > 15_000 {
+            return Err(Recusa::nova(
+                400,
+                "Comando excede 15.000 caracteres após aplicar os limites de docker run.",
+            ));
+        }
+
         if let Some(conv_id) = req.conversa_origem_id {
             let existe =
                 sqlx::query("SELECT 1 FROM conversas WHERE id = ?1 AND email = ?2 LIMIT 1")
@@ -1488,26 +1529,34 @@ impl ServicoDesktop {
         } else {
             "docker".to_string()
         };
-        let prioridade_baixa = req.prioridade_baixa.unwrap_or(req.categoria == "pesado");
+        let categoria_final = if blind.usa_docker_run {
+            "pesado".to_string()
+        } else {
+            req.categoria.clone()
+        };
+        let prioridade_baixa = req.prioridade_baixa.unwrap_or(categoria_final == "pesado");
         let titulo_base = req
             .titulo
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| comando.lines().next().map(str::trim))
+            .or_else(|| blind.comando.lines().next().map(str::trim))
             .unwrap_or("Processamento no PC");
         let titulo = cortar_chars(titulo_base, 180);
 
         let spec = SpecProcessamento {
             versao: 1,
             tipo: tipo.clone(),
-            categoria: req.categoria.clone(),
-            comando: comando.to_string(),
+            categoria: categoria_final.clone(),
+            comando: blind.comando.clone(),
             timeout_seg: req.timeout_seg,
             prioridade_baixa,
             docker_imagem: (!req.docker_imagem.trim().is_empty())
                 .then(|| req.docker_imagem.trim().to_string()),
-            env: req.env.filter(|m| !m.is_empty()),
+            docker_cpus: blind.docker_cpus,
+            docker_memory: blind.docker_memory,
+            docker_trava_exclusiva: blind.usa_docker_run.then_some(true),
+            env: blind.env.filter(|m| !m.is_empty()),
             entradas: (!entradas_spec.is_empty()).then_some(entradas_spec),
             saidas: (!req.saidas.is_empty()).then_some(req.saidas),
             rotina_id: req.rotina_id,
@@ -1531,9 +1580,9 @@ impl ServicoDesktop {
         .bind(email)
         .bind(req.conversa_origem_id)
         .bind(&titulo)
-        .bind(comando)
+        .bind(&blind.comando)
         .bind(MODELO_PONTE_PROCESSAMENTO)
-        .bind(&req.categoria)
+        .bind(&categoria_final)
         .bind(&contexto_json)
         .bind(cortar_chars(req.cwd.trim(), 400))
         .bind(agora_ms)
@@ -1571,7 +1620,7 @@ impl ServicoDesktop {
             &format!(
                 "{} [{}/{}]: {}",
                 alvo.slug,
-                req.categoria,
+                categoria_final,
                 tipo,
                 cortar_chars(&titulo, 72)
             ),
@@ -1630,6 +1679,7 @@ impl ServicoDesktop {
             if tar.modelo_local == MODELO_PONTE_PROCESSAMENTO {
                 self.registrar_cancelamento_ram(tar.no_id, tar.id, agora_ms);
             }
+            self.limpar_exclusiva_em_voo(tar.no_id, tar.id);
             self.acordar_tarefa(tar.id);
             self.anotar(
                 email,
@@ -1888,6 +1938,7 @@ impl ServicoDesktop {
             .bind(no.id)
             .execute(&self.nucleo)
             .await;
+            self.limpar_exclusiva_em_voo(no.id, tar.id);
             return Ok(json!({ "ok": true }));
         }
 
@@ -2001,6 +2052,7 @@ impl ServicoDesktop {
         .await;
 
         self.limpar_cancelamento_ram(no.id, tar.id);
+        self.limpar_exclusiva_em_voo(no.id, tar.id);
         self.acordar_tarefa(tar.id);
 
         if let Some(spec) = spec_atual
@@ -2227,6 +2279,7 @@ impl ServicoDesktop {
         let ativas_pc: Option<HashSet<i64>> =
             hb.em_execucao.as_ref().map(|v| v.iter().copied().collect());
         let mut orfas_reconciliadas = Vec::new();
+        let mut rodando_exclusivas: HashSet<i64> = HashSet::new();
         let motivo_orfa = "Execução interrompida no PC (Orquestrador Desktop foi reiniciado ou encerrado antes de concluir).";
 
         for row in rodando_rows {
@@ -2254,6 +2307,9 @@ impl ServicoDesktop {
                 None => idade >= limite_sem_lista,
             };
             if !eh_orfa {
+                if tarefa_exige_exclusividade(&tar, spec.as_ref()) {
+                    rodando_exclusivas.insert(tar.id);
+                }
                 continue;
             }
 
@@ -2310,6 +2366,7 @@ impl ServicoDesktop {
             )
             .await;
             self.acordar_tarefa(tar.id);
+            self.limpar_exclusiva_em_voo(no.id, tar.id);
 
             if let Some(spec) = spec
                 && let (Some(rotina_id), Some(chave), Some(porta_rotina)) =
@@ -2352,14 +2409,14 @@ impl ServicoDesktop {
                  FROM desktop_tarefas \
                  WHERE no_id = ?1 AND estado = 'pendente' \
                  ORDER BY id ASC \
-                 LIMIT 10",
+                 LIMIT 50",
             )
             .bind(no.id)
             .fetch_all(&self.nucleo)
             .await
             .map_err(|e| Recusa::nova(500, format!("Falha ao listar pendentes do nó: {e}")))?;
 
-            let mut out = Vec::with_capacity(rows.len());
+            let mut candidatas = Vec::with_capacity(rows.len());
             for row in rows {
                 let tar = mapear_tarefa(&row)?;
                 if tar.modelo_local == MODELO_PONTE_PROCESSAMENTO
@@ -2367,7 +2424,60 @@ impl ServicoDesktop {
                 {
                     continue;
                 }
-                out.push(self.formatar_pendente_para_no(&tar, usuario_fallback));
+                let spec = if tar.modelo_local == MODELO_PONTE_PROCESSAMENTO {
+                    ler_spec_processamento(&tar.contexto_json)
+                } else {
+                    None
+                };
+                let exclusiva = tarefa_exige_exclusividade(&tar, spec.as_ref());
+                if exclusiva && ativas_pc.as_ref().is_some_and(|s| s.contains(&tar.id)) {
+                    rodando_exclusivas.insert(tar.id);
+                }
+                candidatas.push((tar, exclusiva));
+            }
+
+            let tid_voo_ativo: Option<i64> = self
+                .ram
+                .lock()
+                .ok()
+                .and_then(|g| g.exclusiva_em_voo.get(&no.id).copied())
+                .and_then(|(tid, em)| {
+                    let ainda_pendente = candidatas.iter().any(|(t, ex)| *ex && t.id == tid);
+                    (ainda_pendente && agora_ms.saturating_sub(em) < RESERVA_EXCLUSIVA_EM_VOO_MS)
+                        .then_some(tid)
+                });
+
+            let mut exclusiva_ocupada = !rodando_exclusivas.is_empty();
+            let mut exclusiva_entregue_agora: Option<i64> = None;
+            let mut out = Vec::with_capacity(candidatas.len().min(10));
+            for (tar, exclusiva) in &candidatas {
+                if out.len() >= 10 {
+                    break;
+                }
+                if ativas_pc.as_ref().is_some_and(|s| s.contains(&tar.id)) {
+                    continue;
+                }
+                if *exclusiva {
+                    if exclusiva_ocupada {
+                        continue;
+                    }
+                    if let Some(tid_voo) = tid_voo_ativo
+                        && tar.id != tid_voo
+                    {
+                        continue;
+                    }
+                    exclusiva_ocupada = true;
+                    exclusiva_entregue_agora = Some(tar.id);
+                }
+                out.push(self.formatar_pendente_para_no(tar, usuario_fallback));
+            }
+
+            if let Ok(mut g) = self.ram.lock() {
+                if let Some(tid) = exclusiva_entregue_agora {
+                    g.exclusiva_em_voo.insert(no.id, (tid, agora_ms));
+                } else if !rodando_exclusivas.is_empty() || tid_voo_ativo.is_none() {
+                    g.exclusiva_em_voo.remove(&no.id);
+                }
             }
             out
         } else {
@@ -3107,6 +3217,8 @@ impl ServicoDesktop {
             mapa.retain(|_, q| agora_ms.saturating_sub(*q) <= CANCELAMENTO_RAM_TTL_MS);
         }
         g.cancelamentos_recentes.retain(|_, m| !m.is_empty());
+        g.exclusiva_em_voo
+            .retain(|_, (_, em)| agora_ms.saturating_sub(*em) <= RESERVA_EXCLUSIVA_EM_VOO_MS);
         Ok(())
     }
 
@@ -3265,6 +3377,33 @@ impl ServicoDesktop {
             equipe_top,
         })
     }
+}
+
+/// Indica se a tarefa de ponte exige fila exclusiva (`maxPesadas = 1` / trava única `docker run`).
+///
+/// Tarefas `leve` somente leitura (`docker ps`, `docker logs`, `docker inspect`, `docker exec`,
+/// `pc_tela:`, etc.) retornam `false` e continuam em paralelo sem bloqueio.
+fn tarefa_exige_exclusividade(tar: &TarefaDesktop, spec: Option<&SpecProcessamento>) -> bool {
+    if tar.modelo_local != MODELO_PONTE_PROCESSAMENTO {
+        return false;
+    }
+    if tar.esforco == "pesado" {
+        return true;
+    }
+    if let Some(s) = spec {
+        if s.categoria == "pesado"
+            || s.docker_trava_exclusiva == Some(true)
+            || s.docker_imagem
+                .as_deref()
+                .is_some_and(|img| !img.trim().is_empty())
+        {
+            return true;
+        }
+        if crate::desktop_core::comando_usa_docker_run(&s.comando) {
+            return true;
+        }
+    }
+    crate::desktop_core::comando_usa_docker_run(&tar.pedido)
 }
 
 /// Tempo corrido em linguagem de gente: `12 min`, `5 h`, `3 dias`.
