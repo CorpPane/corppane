@@ -11,7 +11,7 @@ import { abrirDialogo, confirmar, avisar } from '../dialogos.js';
 import { revelarEm, contarOcultos } from '../revelar.js';
 import { esqueleto } from '../vistas.js';
 import { txt, tempoRelativo } from '../util.js';
-import { pedirPraIa, pedirNaSessao, textoLimpoParaPedido } from './pedir-ia.js';
+import { pedirPraIa, textoLimpoParaPedido } from './pedir-ia.js';
 import { protegerSegredos, paraIsoNoFuso } from './n3a-compositor.js';
 import { fraseCron } from './n3b-agenda.js';
 
@@ -232,7 +232,7 @@ export function sintetizarIncluido(item) {
     const rot = item && item.frequencia_sugerida && item.frequencia_sugerida.rotulo ? ` (${txt(item.frequencia_sugerida.rotulo)})` : '';
     return [{ tipo: 'agendamento', titulo: 'Agendamento', descricao: `Disparo programado na hora escolhida${rot}, com revisão antes de confirmar.` }];
   }
-  return [{ tipo: 'tarefa', titulo: 'Pedido pronto', descricao: 'Insere o roteiro no rascunho da Caixa ou da conversa ativa para você revisar antes de mandar.' }];
+  return [{ tipo: 'tarefa', titulo: 'Pedido pronto', descricao: 'Insere o roteiro no rascunho da Caixa para você revisar antes de mandar.' }];
 }
 
 function textoSeguro(valor, fallback = '', tag = 'span') {
@@ -348,17 +348,6 @@ function textoComOcultos(item) {
     ...(Array.isArray(item.incluido) ? item.incluido.flatMap((b) => [b && b.titulo, b && b.descricao]) : []),
   ];
   return campos.reduce((acc, s) => acc + contarOcultos(txt(s)), 0);
-}
-
-function conversaAtivaEditavel() {
-  if (!estado.sessaoAberta || typeof document === 'undefined') return null;
-  const raiz = document.getElementById('conversa');
-  if (!raiz || raiz.hidden) return null;
-  const leitura = raiz.querySelector('.leitura');
-  if (leitura && !leitura.hidden) return null;
-  const campo = raiz.querySelector('.comp-texto');
-  if (!campo || campo.disabled) return null;
-  return estado.sessaoAberta;
 }
 
 function fecharMenusAbertos(exceto = null) {
@@ -1123,7 +1112,7 @@ export class VistaIdeias {
         ? 'Depois da sua confirmação de horário e prompt, a rotina passa a rodar na Agenda e entrega o resumo sem executar ações externas sem seu ok.'
         : atual.tipo === 'agendamento'
           ? 'Você escolhe o horário, revisa o texto do pedido e acompanha o resultado na Agenda.'
-          : 'O texto entra pronto no rascunho da Caixa ou da conversa ativa para você revisar antes de mandar.'
+          : 'O texto entra pronto no rascunho da Caixa para você revisar antes de mandar.'
     );
 
     const corpo = h('div.id-det-corpo',
@@ -1210,30 +1199,22 @@ export class VistaIdeias {
     const escreve = podeEscrever() && ehPessoa();
     const vars = extrairVariaveis(corpoPrompt, it.variaveis);
 
-    const entregar = (textoFinal, destino = 'auto') => {
+    const entregar = (textoFinal) => {
       if (!escreve) {
         copiarTexto(textoFinal, 'Prompt copiado (área em modo leitura).');
         return;
       }
       const limpo = textoLimpoParaPedido(textoFinal, 32000);
       if (!limpo) return;
-      const convId = destino === 'conversa' || (destino === 'auto' && conversaAtivaEditavel()) ? conversaAtivaEditavel() : null;
-      if (convId) {
-        pedirNaSessao(convId, limpo);
-        avisar('Prompt colocado no rascunho da conversa. Revise antes de enviar.');
-      } else {
-        pedirPraIa(limpo);
-        avisar('Prompt colocado no rascunho da Caixa. Revise antes de mandar.');
-      }
+      pedirPraIa(limpo, { maxLen: 32000 });
+      avisar('Prompt colocado no rascunho da Caixa. Revise antes de mandar.');
     };
 
     if (!vars.length) {
-      entregar(corpoPrompt, 'auto');
+      entregar(corpoPrompt);
       return;
     }
 
-    const convAberta = conversaAtivaEditavel();
-    let destino = convAberta ? 'conversa' : 'caixa';
     const valores = {};
     const previa = h('pre.id-previa', { tabindex: '0', 'aria-label': 'Prévia do prompt' });
     const atualizarPrevia = () => {
@@ -1258,22 +1239,12 @@ export class VistaIdeias {
     });
     atualizarPrevia();
 
-    let selDest = null;
-    if (convAberta && escreve) {
-      selDest = h('select.campo', { 'aria-label': 'Onde inserir o rascunho' },
-        h('option', { value: 'conversa', selected: true }, 'Rascunho da conversa aberta'),
-        h('option', { value: 'caixa' }, 'Novo pedido na Caixa'),
-      );
-      selDest.addEventListener('change', () => { destino = selDest.value; });
-    }
-
     const dlg = abrirDialogo({
       titulo: 'Preencher detalhes do pedido',
       corpo: [
         h('div.id-form',
-          h('p.apoio', 'O texto entra apenas no rascunho para você revisar; nada é enviado sozinho.'),
+          h('p.apoio', 'O texto entra apenas no rascunho da Caixa para você revisar; nada é enviado sozinho.'),
           ...campos,
-          selDest ? h('label.id-campo', h('span', 'Destino do rascunho'), selDest) : null,
           h('div.id-campo', h('span', 'Prévia'), previa),
         ),
       ],
@@ -1282,7 +1253,7 @@ export class VistaIdeias {
         botao(escreve ? 'Inserir no rascunho' : 'Copiar prompt', { classe: 'primario', 'data-acao': 'inserir-rascunho' }, () => {
           const final = substituirVariaveis(corpoPrompt, valores);
           dlg.close();
-          entregar(final, destino);
+          entregar(final);
         }),
       ],
     });

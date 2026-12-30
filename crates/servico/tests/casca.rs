@@ -3319,7 +3319,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/ideias.js",
-        "a8a8a27c3e34dea58ece9c4453815acf9081ebb256fbdc4fe8d501f8c0cfbe5d",
+        "7e2e5847d9535bc776fd62929c7c8a10c314a5d83636d9426c3c57b2a4b861e8",
     ),
     (
         "ativos/js/lazy/login-cli.js",
@@ -3615,7 +3615,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/pedir-ia.js",
-        "da63908a281565a67ae224ca370c0bdf530e88ba8b4b6128da92d4a0cd250fa2",
+        "baa5a77fc170908ec3575a134eb9401cc66a5f54999495c2a0197493519a12ab",
     ),
     (
         "ativos/js/lazy/proxies-painel.js",

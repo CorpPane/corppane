@@ -297,6 +297,105 @@ describe('Ideias · VistaIdeias, Drawer Muse, M-73, A4/S-24 e isolamento', () =>
     raiz.remove();
   });
 
+  test('Ideia selecionada com chat aberto ao lado sempre vai para a Caixa e preserva o chat (com e sem variáveis)', async () => {
+    const promptLongo = `Analise detalhadamente este escopo: ${'x'.repeat(2400)}`;
+    const respComLongo = {
+      ...RESPOSTA_IDEIAS_BASE,
+      itens: [
+        ...RESPOSTA_IDEIAS_BASE.itens,
+        {
+          id: 'usr_sem_var',
+          slug: 'pedido-sem-var',
+          esfera: 'empresa',
+          origem: 'customizada',
+          categoria: 'briefing-gestao',
+          tipo: 'pedido',
+          icone: 'doc',
+          titulo: 'Posso revisar o escopo completo.',
+          descricao: 'Pedido sem variáveis e maior que 2000 caracteres.',
+          incluido: [],
+          como_funciona: '',
+          corpo_prompt: promptLongo,
+          variaveis: [],
+          frequencia_sugerida: null,
+          requisitos: [],
+          requisitos_status: [],
+          estado_efetivo: 'disponivel',
+          instalada: false,
+          vinculos: [],
+          editavel: true,
+          removivel: true,
+          etag: 'e-longo',
+        },
+      ],
+    };
+    const f = fetchFalso({ 'GET /api/v1/ideias': respComLongo });
+    globalThis.fetch = f;
+
+    // Monta compositor da Caixa e chat aberto editável ao lado (#conversa)
+    const secCaixa = document.createElement('section');
+    secCaixa.id = 'vista-caixa';
+    const taCaixa = document.createElement('textarea');
+    taCaixa.className = 'compor-texto campo';
+    taCaixa.id = 'compor-texto';
+    secCaixa.append(taCaixa);
+
+    const secConv = document.createElement('section');
+    secConv.id = 'conversa';
+    const taConv = document.createElement('textarea');
+    taConv.className = 'comp-texto';
+    taConv.value = 'rascunho existente no chat ao lado';
+    secConv.append(taConv);
+    document.body.append(secCaixa, secConv);
+    E.estado.sessaoAberta = 'sess-ao-lado';
+
+    const navs = [];
+    const sessoesAbertas = [];
+    const d1 = E.ouvir('navegar', (ev) => navs.push(ev));
+    const d2 = E.ouvir('abrir-sessao', (ev) => sessoesAbertas.push(ev));
+
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    try {
+      const v = new Ideias.VistaIdeias(raiz);
+      v.definirSubvista('empresa');
+      await assentar();
+
+      // 1) Ideia sem variáveis (e > 2000 chars): vai direto pra Caixa sem truncar e sem mexer no chat ao lado
+      const linSemVar = raiz.querySelector('li[data-ideia-id="usr_sem_var"]');
+      clicar(linSemVar.querySelector('button[data-acao="ideia-rapida"]'));
+      assert.equal(navs.at(-1)?.vista, 'caixa', 'ideia sem variável navega para a Caixa');
+      assert.equal(taCaixa.value, promptLongo, 'prompt longo entra inteiro no rascunho da Caixa');
+      assert.equal(taConv.value, 'rascunho existente no chat ao lado', 'chat aberto ao lado permanece intacto');
+      assert.equal(sessoesAbertas.length, 0, 'não redireciona para abrir-sessao');
+
+      // 2) Ideia com {{variaveis}}: não exibe seletor de conversa e envia para a Caixa
+      clicar(raiz.querySelector('button[data-abrir-detalhe="fab_dossie"]'));
+      const dlgDet = document.querySelector('dialog.id-detalhe');
+      clicar(dlgDet.querySelector('button[data-acao="detalhe-usar"]'));
+      const dlgVars = [...document.querySelectorAll('dialog')].find((d) => d.open);
+      assert.ok(dlgVars, 'modal de variáveis aberto');
+      assert.equal(dlgVars.querySelector('select[aria-label="Onde inserir o rascunho"]'), null, 'sem seletor que desvie para conversa aberta');
+      const inp = dlgVars.querySelector('input[name="empresa_ou_lead"]');
+      inp.value = 'Beta LTDA';
+      inp.dispatch('input');
+      clicar(dlgVars.querySelector('button[data-acao="inserir-rascunho"]'));
+
+      assert.equal(navs.at(-1)?.vista, 'caixa', 'ideia com variável navega para a Caixa');
+      assert.match(taCaixa.value, /Beta LTDA/, 'ideia com variável preenche compositor da Caixa');
+      assert.equal(taConv.value, 'rascunho existente no chat ao lado', 'chat aberto ao lado segue intacto');
+      assert.equal(sessoesAbertas.length, 0, 'nenhum abrir-sessao emitido');
+      assert.equal(f.pedidos.filter((p) => p.caminho === '/api/v1/sessoes').length, 0, 'trava A4 mantida');
+    } finally {
+      d1();
+      d2();
+      E.estado.sessaoAberta = null;
+      raiz.remove();
+      secCaixa.remove();
+      secConv.remove();
+    }
+  });
+
   test('S-24: Instalar rotina exige confirmação humana e muda para Instalado', async () => {
     const rotinasCriadas = [];
     const f = fetchFalso({
