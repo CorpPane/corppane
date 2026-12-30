@@ -23,6 +23,7 @@
 //! | PUT | `/api/v1/apps/{app}/roteador/consentimento` | pessoa com acesso + `X-Nucleo-Acao` | Etapa 3: consentimento, modo e chat oculto |
 //! | POST | `/api/v1/apps/{app}/rotear` | público (HMAC `x-nucleo-app-assinatura`) | Enviar pedido ao roteador (visível ou oculto) |
 //! | POST | `/api/v1/apps/{app}/conversas` | público (HMAC `x-nucleo-app-assinatura`) | Consultar/listar/ler/mandar/esperar/parar/visibilidade dos chats DO próprio app |
+//! | POST | `/api/v1/apps/{app}/texto` | público (HMAC `x-nucleo-app-assinatura`) | Inferência sem ferramenta (`revisor.perguntar`, até 512 KiB) sob a mesma governança 3 etapas |
 
 #![forbid(unsafe_code)]
 #![allow(clippy::result_large_err)]
@@ -34,8 +35,9 @@
     clippy::todo
 )]
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -77,12 +79,14 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("PUT", "/api/v1/apps/{app}/roteador/consentimento"),
     ("POST", "/api/v1/apps/{app}/rotear"),
     ("POST", "/api/v1/apps/{app}/conversas"),
+    ("POST", "/api/v1/apps/{app}/texto"),
 ];
 
 /// Rotas públicas (autenticadas por assinatura HMAC exclusiva do app).
 pub const ROTAS_PUBLICAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/apps/{app}/rotear"),
     ("POST", "/api/v1/apps/{app}/conversas"),
+    ("POST", "/api/v1/apps/{app}/texto"),
 ];
 
 pub(crate) fn rotas() -> Router<Arc<Srv>> {
@@ -98,22 +102,72 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
         )
         .route("/api/v1/apps/{app}/rotear", post(rotear_hmac))
         .route("/api/v1/apps/{app}/conversas", post(conversas_hmac))
+        .route("/api/v1/apps/{app}/texto", post(texto_hmac))
 }
 
 /// Limite de corpo das chamadas HMAC e da ponte ao roteador de apps (64 KiB).
 pub(crate) const LIMITE_CORPO_ROTEADOR_APP_BYTES: usize = 64 * 1024;
+/// Limite de corpo das chamadas HMAC de inferência sem ferramenta (`/apps/{app}/texto`: 512 KiB + envelope JSON).
+pub(crate) const LIMITE_CORPO_TEXTO_APP_BYTES: usize = 540 * 1024;
 /// Cooldown de envio do aviso no sino pedindo consentimento da pessoa (6 horas).
 pub(crate) const COOLDOWN_AVISO_CONSENTIMENTO_S: i64 = 6 * 3600;
 /// Janela de retenção de nonces para anti-replay (10 min; janela HMAC é ±5 min).
 const JANELA_NONCE_ROTEADOR_S: i64 = 600;
-/// Limite por app por hora nas chamadas HMAC.
+/// Limite por app por janela nas chamadas HMAC de `/rotear` e `/conversas`.
 const TETO_CHAMADAS_HORA_POR_APP: i64 = 240;
+/// Limite separado por app para `/texto` (não compete com a cota de `/rotear`/`/conversas`).
+const TETO_TEXTO_POR_APP: i64 = 600;
 /// Baldes pré-assinatura (por IP e global).
 const TENTATIVAS_ROTEADOR_POR_IP_MINUTO: usize = 120;
 const TENTATIVAS_ROTEADOR_GLOBAL_MINUTO: usize = 600;
 const CHAVE_GLOBAL_ROTEADOR_APP: &str = "global:app_roteador";
 /// Teto de espera síncrona (`esperar_segundos`).
 const MAX_ESPERAR_SEGUNDOS: u64 = 45;
+/// Prazo padrão das chamadas de inferência sem ferramenta por app (`POST /api/v1/apps/{app}/texto`).
+const PRAZO_TEXTO_APP_PADRAO_S: u64 = 180;
+
+/// Contador em memória de chamadas `/texto` simultâneas por `(email, app_slug)`.
+static TEXTO_APP_EM_VOO: LazyLock<Mutex<HashMap<(String, String), usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct GuardaTextoEmVoo {
+    chave: (String, String),
+}
+
+impl GuardaTextoEmVoo {
+    fn adquirir(email: &str, app_slug: &str, teto: u8) -> Result<Self, ErroApi> {
+        let max = usize::from(teto.max(1));
+        let chave = (email.to_owned(), app_slug.to_owned());
+        let mut mapa = TEXTO_APP_EM_VOO
+            .lock()
+            .map_err(|_| ErroApi::interno("trava de concorrência do texto de app envenenada"))?;
+        let atual = mapa.get(&chave).copied().unwrap_or(0);
+        if atual >= max {
+            return Err(ErroApi::novo(
+                429,
+                "app.roteador_limite_concorrencia",
+                "Limite de chamadas simultâneas de texto deste app atingido; aguarde uma concluir.",
+                true,
+            ));
+        }
+        mapa.insert(chave.clone(), atual + 1);
+        Ok(Self { chave })
+    }
+}
+
+impl Drop for GuardaTextoEmVoo {
+    fn drop(&mut self) {
+        if let Ok(mut mapa) = TEXTO_APP_EM_VOO.lock()
+            && let Some(n) = mapa.get_mut(&self.chave)
+        {
+            if *n <= 1 {
+                mapa.remove(&self.chave);
+            } else {
+                *n -= 1;
+            }
+        }
+    }
+}
 
 fn agora_s() -> i64 {
     agora_ms() / 1000
@@ -1745,6 +1799,26 @@ pub(crate) async fn registrar_nonce_roteador_app(
     nonce_hash: &str,
     agora: i64,
 ) -> Result<(), ErroApi> {
+    registrar_nonce_escopo(pool, app_slug, nonce_hash, agora, TETO_CHAMADAS_HORA_POR_APP).await
+}
+
+pub(crate) async fn registrar_nonce_texto_app(
+    pool: &SqlitePool,
+    app_slug: &str,
+    nonce_hash: &str,
+    agora: i64,
+) -> Result<(), ErroApi> {
+    let escopo = format!("{app_slug}:texto");
+    registrar_nonce_escopo(pool, &escopo, nonce_hash, agora, TETO_TEXTO_POR_APP).await
+}
+
+async fn registrar_nonce_escopo(
+    pool: &SqlitePool,
+    escopo: &str,
+    nonce_hash: &str,
+    agora: i64,
+    teto_janela: i64,
+) -> Result<(), ErroApi> {
     let corte_nonce = agora.saturating_sub(JANELA_NONCE_ROTEADOR_S);
     let _ = sqlx::query("DELETE FROM apps_roteador_nonces WHERE criado_em < ?1")
         .bind(corte_nonce)
@@ -1754,23 +1828,23 @@ pub(crate) async fn registrar_nonce_roteador_app(
     let usados_hora: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM apps_roteador_nonces WHERE app_slug = ?1 AND criado_em >= ?2",
     )
-    .bind(app_slug)
+    .bind(escopo)
     .bind(corte_hora)
     .fetch_one(pool)
     .await
     .map_err(|e| ErroApi::interno(&format!("c4_roteador contar nonces: {e}")))?;
-    if usados_hora >= TETO_CHAMADAS_HORA_POR_APP {
+    if usados_hora >= teto_janela {
         return Err(ErroApi::novo(
             429,
             "app.roteador_taxa_excedida",
-            "Limite horário de chamadas ao roteador atingido para este app.",
+            "Limite de chamadas ao roteador atingido para este app.",
             true,
         ));
     }
     let ins = sqlx::query(
         "INSERT INTO apps_roteador_nonces (app_slug, nonce_hash, criado_em) VALUES (?1, ?2, ?3)",
     )
-    .bind(app_slug)
+    .bind(escopo)
     .bind(nonce_hash)
     .bind(agora)
     .execute(pool)
@@ -1795,7 +1869,28 @@ async fn autenticar_hmac_app<'a>(
     headers: &HeaderMap,
     corpo: &'a [u8],
 ) -> Result<(&'a str, String, Zeroizing<String>), ErroApi> {
-    if corpo.len() > LIMITE_CORPO_ROTEADOR_APP_BYTES {
+    autenticar_hmac_app_com_limite(
+        srv,
+        nucleo,
+        ip,
+        slug,
+        headers,
+        corpo,
+        LIMITE_CORPO_ROTEADOR_APP_BYTES,
+    )
+    .await
+}
+
+async fn autenticar_hmac_app_com_limite<'a>(
+    srv: &Srv,
+    nucleo: &NucleoDominio,
+    ip: std::net::IpAddr,
+    slug: &str,
+    headers: &HeaderMap,
+    corpo: &'a [u8],
+    limite_bytes: usize,
+) -> Result<(&'a str, String, Zeroizing<String>), ErroApi> {
+    if corpo.len() > limite_bytes {
         return Err(ErroApi::novo(
             413,
             "pedido.grande_demais",
@@ -1899,6 +1994,124 @@ async fn conversas_hmac(
         registrar_nonce_roteador_app(nucleo.pool_nucleo(), &slug, &nonce_hash, agora_s()).await?;
         let (st, json) =
             executar_conversas_app(&srv, nucleo, &slug, &pessoa, "app_hmac", &entrada).await?;
+        Ok(resposta_privada(st, json))
+    }
+    .await;
+    match res {
+        Ok(r) => r,
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EntradaTextoApp {
+    #[serde(default)]
+    pub pessoa: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    pub pedido: String,
+    #[serde(default)]
+    pub prazo_s: Option<u64>,
+    #[serde(default)]
+    pub agente: Option<String>,
+    #[serde(default)]
+    pub modelo: Option<String>,
+    /// Carimbo unix (usado pela compatibilidade `/_ratoeira/texto`).
+    #[serde(default)]
+    pub em: Option<i64>,
+}
+
+/// Executa inferência sem ferramenta (`revisor.perguntar`) em nome de um app hospedado,
+/// sob a mesma governança em 3 etapas (`manifesto → admin → pessoa`) e limite de concorrência.
+pub(crate) async fn executar_texto_app(
+    srv: &Arc<Srv>,
+    nucleo: &NucleoDominio,
+    app_slug: &str,
+    pessoa: &str,
+    via: &str,
+    entrada: &EntradaTextoApp,
+) -> Result<(StatusCode, Value), ErroApi> {
+    let (app, pol) = validar_governanca_para_acao(srv, nucleo, app_slug, pessoa).await?;
+    let agente_preferido =
+        crate::script_texto::PreferenciaAgenteTexto::parsear(entrada.agente.as_deref())?;
+    let modelo_preferido =
+        crate::script_texto::validar_modelo_seguro_app(entrada.modelo.as_deref())?;
+    let idt = nucleo
+        .areas_srv
+        .resolver_identidade_sync(pessoa)
+        .map_err(recusa_para_erro)?;
+    let email = idt.email.trim().to_ascii_lowercase();
+    let _guarda = GuardaTextoEmVoo::adquirir(&email, &app.slug, pol.rodando_max_efetivo)?;
+    let origem_log = format!("app/{} ({via})", app.slug);
+    let resp = crate::script_texto::executar_texto_sem_ferramenta(
+        srv,
+        nucleo,
+        &crate::script_texto::PedidoTextoSemFerramenta {
+            pessoa,
+            pedido: &entrada.pedido,
+            prazo_s: entrada.prazo_s.unwrap_or(PRAZO_TEXTO_APP_PADRAO_S),
+            imagens: &[],
+            origem_log: &origem_log,
+            agente_preferido,
+            modelo_preferido,
+            rotacionar_antigravity: true,
+        },
+    )
+    .await?;
+    Ok((
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "app": app.slug,
+            "texto": resp.texto,
+            "agente": resp.agente,
+            "conta": resp.conta,
+            "modelo": resp.modelo,
+            "tokens_entrada": resp.tokens_entrada,
+            "tokens_saida": resp.tokens_saida,
+            "duracao_ms": resp.duracao_ms,
+        }),
+    ))
+}
+
+async fn texto_hmac(
+    State(srv): State<Arc<Srv>>,
+    Extension(IpCliente(ip)): Extension<IpCliente>,
+    AxumPath(slug): AxumPath<String>,
+    headers: HeaderMap,
+    corpo: Bytes,
+) -> Response {
+    let res: Result<Response, ErroApi> = async {
+        let Some(nucleo) = srv.nucleo() else {
+            return Err(ErroApi::novo(
+                503,
+                "servidor.indisponivel",
+                "Domínio do núcleo indisponível.",
+                true,
+            ));
+        };
+        let (corpo_utf8, nonce_hash, _segredo) = autenticar_hmac_app_com_limite(
+            &srv,
+            nucleo,
+            ip,
+            &slug,
+            &headers,
+            &corpo,
+            LIMITE_CORPO_TEXTO_APP_BYTES,
+        )
+        .await?;
+        let entrada: EntradaTextoApp = serde_json::from_str(corpo_utf8)
+            .map_err(|_| ErroApi::invalido("Payload JSON inválido ou com campos desconhecidos."))?;
+        let pessoa = resolver_pessoa_alvo(
+            nucleo,
+            entrada.pessoa.as_deref(),
+            entrada.email.as_deref(),
+        )
+        .await?;
+        registrar_nonce_texto_app(nucleo.pool_nucleo(), &slug, &nonce_hash, agora_s()).await?;
+        let (st, json) =
+            executar_texto_app(&srv, nucleo, &slug, &pessoa, "app_hmac", &entrada).await?;
         Ok(resposta_privada(st, json))
     }
     .await;
@@ -2044,5 +2257,56 @@ mod testes {
         assert!(pol.pode_rotear);
         assert!(pol.permite_visivel);
         assert!(!pol.permite_oculto);
+    }
+
+    #[test]
+    fn guarda_texto_em_voo_respeita_teto_e_libera_ao_cair() {
+        let email = "teste-guarda-texto@exemplo.invalid";
+        let app = "artex-guarda-unit";
+        let g1 = GuardaTextoEmVoo::adquirir(email, app, 2);
+        assert!(g1.is_ok());
+        let g2 = GuardaTextoEmVoo::adquirir(email, app, 2);
+        assert!(g2.is_ok());
+        let g3 = GuardaTextoEmVoo::adquirir(email, app, 2);
+        assert!(g3.is_err());
+        if let Err(e) = g3 {
+            assert_eq!(e.status, 429);
+            assert_eq!(e.codigo, "app.roteador_limite_concorrencia");
+        }
+        drop(g1);
+        let g4 = GuardaTextoEmVoo::adquirir(email, app, 2);
+        assert!(g4.is_ok());
+        drop(g2);
+        drop(g4);
+    }
+
+    #[test]
+    fn preferencia_agente_e_modelo_seguro_app() {
+        use crate::script_texto::{PreferenciaAgenteTexto, validar_modelo_seguro_app};
+        assert_eq!(
+            PreferenciaAgenteTexto::parsear(None).ok(),
+            Some(PreferenciaAgenteTexto::Auto)
+        );
+        assert_eq!(
+            PreferenciaAgenteTexto::parsear(Some("antigravity")).ok(),
+            Some(PreferenciaAgenteTexto::Antigravity)
+        );
+        assert_eq!(
+            PreferenciaAgenteTexto::parsear(Some("CLAUDE")).ok(),
+            Some(PreferenciaAgenteTexto::Claude)
+        );
+        assert!(PreferenciaAgenteTexto::parsear(Some("openai")).is_err());
+
+        assert_eq!(validar_modelo_seguro_app(None).ok(), Some(None));
+        assert_eq!(validar_modelo_seguro_app(Some("auto")).ok(), Some(None));
+        assert_eq!(
+            validar_modelo_seguro_app(Some("gemini-4-neon")).ok(),
+            Some(Some("gemini-4-neon"))
+        );
+        assert_eq!(
+            validar_modelo_seguro_app(Some("claude-opus-5-5")).ok(),
+            Some(Some("claude-opus-5-5"))
+        );
+        assert!(validar_modelo_seguro_app(Some("gpt-5")).is_err());
     }
 }

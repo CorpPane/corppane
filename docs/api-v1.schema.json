@@ -43942,6 +43942,238 @@
         }
       }
     },
+    "/api/v1/apps/{app}/texto": {
+      "post": {
+        "summary": "Backend do app executa inferência sem ferramenta (revisor.perguntar, até 512 KiB) via HMAC sob a governança em 3 etapas",
+        "parameters": [
+          {
+            "name": "app",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "pedido"
+                ],
+                "properties": {
+                  "pessoa": {
+                    "type": "string"
+                  },
+                  "email": {
+                    "type": "string"
+                  },
+                  "pedido": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 524288
+                  },
+                  "prazo_s": {
+                    "type": "integer",
+                    "minimum": 10,
+                    "maximum": 600
+                  },
+                  "agente": {
+                    "type": "string",
+                    "enum": [
+                      "auto",
+                      "antigravity",
+                      "claude"
+                    ]
+                  },
+                  "modelo": {
+                    "type": "string",
+                    "enum": [
+                      "auto",
+                      "gemini-4-neon",
+                      "gemini-4-hydrogen",
+                      "gemini-helium",
+                      "gemini-helium-low",
+                      "claude-opus-5-5"
+                    ]
+                  },
+                  "em": {
+                    "type": "integer"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Resposta de texto gerada pelo motor sem ferramenta",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "app",
+                    "texto",
+                    "agente",
+                    "conta",
+                    "modelo",
+                    "tokens_entrada",
+                    "tokens_saida",
+                    "duracao_ms"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "app": {
+                      "type": "string"
+                    },
+                    "texto": {
+                      "type": "string"
+                    },
+                    "agente": {
+                      "type": "string"
+                    },
+                    "conta": {
+                      "type": "string"
+                    },
+                    "modelo": {
+                      "type": "string"
+                    },
+                    "tokens_entrada": {
+                      "type": "integer"
+                    },
+                    "tokens_saida": {
+                      "type": "integer"
+                    },
+                    "duracao_ms": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Payload, agente, modelo, prazo ou pessoa inválida",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Assinatura HMAC inválida ou expirada",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Governança/aprovação admin ou consentimento da pessoa pendente",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "App não encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "App fora do ar ou replay de nonce",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Corpo acima do limite de 540 KiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Resposta acima do teto de tokens",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Taxa ou limite de concorrência atingido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Nenhuma conta elegível respondeu com sucesso",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Nenhuma conta elegível ou domínio do núcleo indisponível",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "Prazo da inferência estourado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/apps/{app}/conversas": {
       "post": {
         "summary": "Backend do app consulta, lista, envia, espera, para ou muda visibilidade de suas próprias conversas via HMAC",

@@ -480,6 +480,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("PUT", "/api/v1/apps/{app}/roteador/consentimento"),
     ("POST", "/api/v1/apps/{app}/rotear"),
     ("POST", "/api/v1/apps/{app}/conversas"),
+    ("POST", "/api/v1/apps/{app}/texto"),
     // M-rotas (`equipe_v1.rs`): Equipe da N3B sobre o `ServicoEquipe`, com a lista de modelos do
     // funcionário (M4) e a aplicação em massa pelo benchmark (M5).
     ("GET", "/api/v1/equipe/agentes"),

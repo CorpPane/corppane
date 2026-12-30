@@ -458,6 +458,10 @@
       "dono": "c4_roteador"
     },
     {
+      "op": "POST /api/v1/apps/{app}/texto",
+      "dono": "c4_roteador"
+    },
+    {
       "op": "PUT /api/v1/apps/{app}/roteador/aprovacao",
       "dono": "c4_roteador"
     },

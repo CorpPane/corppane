@@ -478,8 +478,8 @@ fn resposta_ratoeira(avisados: &[String], ignorados: &[String]) -> Response {
 }
 
 /// `/_ratoeira/*` fora do host por caminho (portal e laço). Aceita `POST /_ratoeira/aviso`,
-/// `POST /_ratoeira/rotear` e `POST /_ratoeira/conversas`, sempre só em [`pedido_do_laco`];
-/// pelo endereço público, `404` (como na Ratoeira).
+/// `POST /_ratoeira/rotear`, `POST /_ratoeira/conversas` e `POST /_ratoeira/texto`, sempre só em
+/// [`pedido_do_laco`]; pelo endereço público, `404` (como na Ratoeira).
 pub(crate) async fn atender_laco(
     srv: &Arc<Srv>,
     par: &Par,
@@ -491,7 +491,7 @@ pub(crate) async fn atender_laco(
     let caminho = req.uri().path().to_owned();
     if !matches!(
         caminho.as_str(),
-        "/_ratoeira/aviso" | "/_ratoeira/rotear" | "/_ratoeira/conversas"
+        "/_ratoeira/aviso" | "/_ratoeira/rotear" | "/_ratoeira/conversas" | "/_ratoeira/texto"
     ) || !pedido_do_laco(par, req.headers())
     {
         return nao_achou();
@@ -503,10 +503,10 @@ pub(crate) async fn atender_laco(
         return r;
     }
     let (partes, corpo) = req.into_parts();
-    let limite = if caminho == "/_ratoeira/aviso" {
-        crate::c6_avisos::LIMITE_CORPO_AVISO_APP_BYTES
-    } else {
-        crate::c4_roteador::LIMITE_CORPO_ROTEADOR_APP_BYTES
+    let limite = match caminho.as_str() {
+        "/_ratoeira/aviso" => crate::c6_avisos::LIMITE_CORPO_AVISO_APP_BYTES,
+        "/_ratoeira/texto" => crate::c4_roteador::LIMITE_CORPO_TEXTO_APP_BYTES,
+        _ => crate::c4_roteador::LIMITE_CORPO_ROTEADOR_APP_BYTES,
     };
     let Ok(corpo) = axum::body::to_bytes(corpo, limite).await else {
         return ErroApi::novo(
@@ -522,6 +522,7 @@ pub(crate) async fn atender_laco(
         "/_ratoeira/aviso" => aviso_ratoeira(srv, ip, &partes.headers, &corpo).await,
         "/_ratoeira/rotear" => rotear_ratoeira(srv, ip, &partes.headers, &corpo).await,
         "/_ratoeira/conversas" => conversas_ratoeira(srv, ip, &partes.headers, &corpo).await,
+        "/_ratoeira/texto" => texto_ratoeira(srv, ip, &partes.headers, &corpo).await,
         _ => return nao_achou(),
     };
     match res {
@@ -656,6 +657,50 @@ async fn conversas_ratoeira(
     )
     .await?;
     let (st, val) = crate::c4_roteador::executar_conversas_app(
+        srv,
+        &nucleo,
+        &app,
+        &pessoa,
+        "ratoeira_laco",
+        &entrada,
+    )
+    .await?;
+    let mut r = (st, axum::Json(val)).into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(r)
+}
+
+async fn texto_ratoeira(
+    srv: &Arc<Srv>,
+    ip: std::net::IpAddr,
+    cab: &HeaderMap,
+    corpo: &[u8],
+) -> Result<Response, ErroApi> {
+    let (nucleo, app, nonce) =
+        autenticar_laco_roteador(srv, ip, cab, corpo, "ratoeira-texto").await?;
+    let entrada: crate::c4_roteador::EntradaTextoApp = serde_json::from_slice(corpo)
+        .map_err(|_| ErroApi::invalido("Corpo JSON inválido ou com campos desconhecidos."))?;
+    let Some(em) = entrada.em else {
+        return Err(falha_ratoeira());
+    };
+    if crate::util::agora_unix().abs_diff(em) > 300 {
+        return Err(falha_ratoeira());
+    }
+    let pessoa = crate::c4_roteador::resolver_pessoa_alvo(
+        &nucleo,
+        entrada.pessoa.as_deref(),
+        entrada.email.as_deref(),
+    )
+    .await?;
+    crate::c4_roteador::registrar_nonce_texto_app(
+        nucleo.pool_nucleo(),
+        &app,
+        &nonce,
+        crate::util::agora_unix(),
+    )
+    .await?;
+    let (st, val) = crate::c4_roteador::executar_texto_app(
         srv,
         &nucleo,
         &app,
