@@ -445,12 +445,28 @@
   flex-wrap: wrap;
 }
 
+.cx-colega-sim {
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  flex: none;
+  color: var(--texto-2);
+}
+.cx-colega-sim .sim-ag {
+  width: 14px;
+  height: 14px;
+  min-width: 14px;
+}
+
 .cx-colega-quem {
   font-family: var(--f-mono);
   font-size: 13px;
   font-weight: 600;
   color: var(--texto);
   white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .cx-colega-mod {

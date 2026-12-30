@@ -268,6 +268,18 @@ button.n3a-eq-card:hover {
   min-width: 0;
 }
 
+.n3a-eq-sim {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: var(--texto-2);
+}
+.n3a-eq-sim .sim-ag {
+  width: 14px;
+  height: 14px;
+  min-width: 14px;
+}
+
 .n3a-eq-nome {
   font-weight: 650;
   font-size: var(--t-apoio);

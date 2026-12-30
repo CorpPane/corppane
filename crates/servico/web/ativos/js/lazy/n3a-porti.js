@@ -29,7 +29,7 @@ import { garantirCssTopo } from './n3a-topo-conversa.js';
 import { listaNoLugar, desenharNoLugar, lugarNaTela, voltarAoLugar } from './lugar-na-tela.js';
 import {
   resolverIdentidadeConversa, resolverColaboradores, criarBotaoCopiarId,
-  criarSeloAgenteIdent, criarFaixaColaboradores,
+  criarSeloAgenteIdent, criarFaixaColaboradores, criarAvatarEspecialista,
 } from './n3a-identidade-conversa.js';
 import {
   sincronizarPermissoesNaDuvida,
@@ -1444,6 +1444,17 @@ function aplicarIdentidadeNoCartao(art, { sessaoId = '', conversaId = 0, funcion
   const assinIdent = JSON.stringify([ident, colabs]);
   if (art.getAttribute && art.getAttribute('data-n3a-ident-assin') === assinIdent) return;
   if (art.setAttribute) art.setAttribute('data-n3a-ident-assin', assinIdent);
+
+  const permCabEl = art.querySelector('.perm-cab');
+  if (permCabEl && ident.especialistaSlug) {
+    const avAtual = permCabEl.querySelector('.av-casulo');
+    const chaveAv = `${ident.especialistaSlug}|${JSON.stringify(ident.aparencia || null)}`;
+    if (avAtual && typeof avAtual.replaceWith === 'function' && avAtual.getAttribute('data-n3a-av-seed') !== chaveAv) {
+      const novoAv = criarAvatarEspecialista(ident.especialistaSlug, 'esperando_permissao', 'm', ident.aparencia, { animar: false });
+      novoAv.setAttribute('data-n3a-av-seed', chaveAv);
+      avAtual.replaceWith(novoAv);
+    }
+  }
 
   const permId = art.querySelector('.perm-id') || art.querySelector('.n3a-ok-cab');
   if (permId) {
