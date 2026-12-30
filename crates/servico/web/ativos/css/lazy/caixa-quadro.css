@@ -572,6 +572,10 @@
   border-top: 1px solid var(--linha);
 }
 
+.cx-colegas-cab + .cx-colegas-pe {
+  border-top: 0;
+}
+
 /* ---------- Linha de rota + pílulas + botões finos + rodapé vivo ---------- */
 .cx-rota {
   display: flex;

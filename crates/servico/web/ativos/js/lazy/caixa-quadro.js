@@ -21,7 +21,6 @@ import {
 import { simboloAgente, garantirCssSimbolos } from './simbolos-agentes.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
-const LIMITE_COLEGAS_VISIVEL = 4;
 
 export const MODOS_CAIXA = [
   ['lista', 'Lista'],
@@ -599,12 +598,13 @@ function criarCardColegas(eq, { expandido, animar, aoAlternarExpandir, aoAbrir }
     resumoTxt ? h('span.cx-colegas-resumo', resumoTxt) : null,
   ));
 
-  const visiveis = expandido ? eq.delegados : eq.delegados.slice(0, LIMITE_COLEGAS_VISIVEL);
+  const trabalhando = eq.delegados.filter((d) => d.estado === 'trabalhando');
+  const visiveis = expandido ? eq.delegados : trabalhando;
   if (visiveis.length) {
     raiz.append(h('ul.cx-colegas-lista', visiveis.map((d) => criarItemColega(d, animar, aoAbrir))));
   }
 
-  const ocultos = Math.max(0, total - LIMITE_COLEGAS_VISIVEL);
+  const ocultos = Math.max(0, total - trabalhando.length);
   if (expandido && eq.superadas.length) {
     raiz.append(h('div.ma-superadas.cx-superadas',
       h('div.ma-superadas-tit', 'Tentativas anteriores'),
