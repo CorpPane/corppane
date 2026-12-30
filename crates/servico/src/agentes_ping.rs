@@ -38,8 +38,8 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::agentes_contas::{
-    GuardaConferenciaEmVoo, auditar_agentes, encaminhar_no, estado_provedor_no_no,
-    projetar_ping_conta,
+    GuardaConferenciaEmVoo, ResultadoConferenciaBanco, aplicar_identidade_conferencia,
+    auditar_agentes, encaminhar_no, estado_provedor_no_no, projetar_ping_conta,
 };
 use crate::comandos::Resultado;
 use crate::{Srv, util};
@@ -345,9 +345,32 @@ pub async fn pingar_perfil(srv: &Arc<Srv>, alvo: &AlvoPing, prazo_s: u64) -> Des
                         | DesfechoPing::SemLicenca
                         | DesfechoPing::SemLogin
                 ) {
-                    projetar_ping_conta(srv, &alvo.no_id, &alvo.perfil, res).await;
+                    match aplicar_identidade_conferencia(
+                        srv,
+                        &alvo.conta_id,
+                        &alvo.no_id,
+                        &alvo.provedor,
+                        res,
+                    )
+                    .await
+                    {
+                        Ok(ResultadoConferenciaBanco::Ok) => {
+                            projetar_ping_conta(srv, &alvo.no_id, &alvo.perfil, res).await;
+                            d
+                        }
+                        Ok(
+                            ResultadoConferenciaBanco::IdentidadeDivergente
+                            | ResultadoConferenciaBanco::IdentidadeDivergenteJaBloqueada,
+                        ) => DesfechoPing::Erro("conta.identidade_divergente".into()),
+                        Ok(
+                            ResultadoConferenciaBanco::IsolamentoReprovado
+                            | ResultadoConferenciaBanco::IsolamentoReprovadoJaBloqueado,
+                        ) => DesfechoPing::Erro("conta.isolamento_reprovado".into()),
+                        Err(e) => DesfechoPing::Erro(e.codigo.chars().take(64).collect()),
+                    }
+                } else {
+                    d
                 }
-                d
             }
             Ok(Resultado::Resposta(v)) => DesfechoPing::Erro(
                 v["erro"]["codigo"]

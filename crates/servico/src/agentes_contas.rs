@@ -6896,8 +6896,10 @@ pub fn prazo_conferencia_no_comando_s(srv: &Srv) -> u64 {
         .clamp(1, 55)
 }
 
-/// Atualiza metadados de identidade mascarada, impressão e plano obtidos de `perfil.conferir` (`EP10-18`).
-pub async fn aplicar_resultado_conferencia_no_banco(
+/// Valida e persiste metadados de identidade (`identificacao`, `identificacao_mascarada`,
+/// `impressao_identidade` e `impressao_local`) vindos de `perfil.conferir` (`EP10-18` / `#104672`),
+/// aplicando as travas fail-closed de bloqueio crítico e divergência (`A2`/`R6`/`C10-07.9`).
+pub async fn aplicar_identidade_conferencia(
     srv: &Arc<Srv>,
     conta_id: &str,
     no_id: &str,
@@ -6906,58 +6908,10 @@ pub async fn aplicar_resultado_conferencia_no_banco(
 ) -> Result<ResultadoConferenciaBanco, ErroApi> {
     let pool = srv.banco.pool_nucleo();
     let agora = util::agora_unix();
-
-    // C2 (revisão R1) + H4 + Follow-up: se a conferência acusar isolamento `"reprovado"`,
-    // desliga o provedor no nó, marca o perfil como `'erro'` (`isolamento_reprovado`), recomputa
-    // a conta, drena filas pendentes no nó e INTERROMPE imediatamente — jamais grava `'pronto'`.
-    if avaliar_isolamento_conferencia(res) == ResultadoIsolamento::Reprovado {
-        marcar_provedor_desligado_no_no(srv, no_id, provedor, "isolamento_reprovado", agora).await;
-        // Consulta: o bloqueio também encerra a verificação pendente para as conversas.
-        let saiu_de_verificacao = sair_de_verificacao_pendente(
-            pool,
-            conta_id,
-            no_id,
-            "erro",
-            "isolamento_reprovado",
-            agora,
-        )
-        .await;
-        let _ = sqlx::query(
-            "UPDATE agentes_contas_perfis \
-                SET estado_local = 'erro', motivo_local = 'isolamento_reprovado', \
-                    conferido_em = ?1, atualizado_em = ?1 \
-              WHERE conta_id = ?2 AND no_id = ?3 AND estado_local != 'removendo'",
-        )
-        .bind(agora)
-        .bind(conta_id)
-        .bind(no_id)
-        .execute(pool)
-        .await;
-        let _ = recomputar_estado_conta(srv, conta_id).await;
-        if let Some(ref perfil) = saiu_de_verificacao {
-            notificar_conta_estado_conversas(
-                srv, no_id, perfil, provedor, conta_id, false, None, None,
-            )
-            .await;
-        }
-        agendar_dreno_filas_perfil_bloqueado(
-            srv,
-            no_id,
-            conta_id,
-            provedor,
-            "isolamento_reprovado",
-        );
-        return Ok(ResultadoConferenciaBanco::IsolamentoReprovado);
-    }
-
     let rotulo_opt = res["rotulo"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let plano_opt = res["plano"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.contains('@') && s.len() <= 60);
     let imp_local_opt = res["impressao"]
         .as_str()
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -7046,6 +7000,93 @@ pub async fn aplicar_resultado_conferencia_no_banco(
         .await
         .map_err(|e| traduzir_erro_sql(&e))?;
     }
+
+    if let Some(ref imp_local) = imp_local_opt {
+        sqlx::query(
+            "UPDATE agentes_contas_perfis \
+                SET impressao_local = COALESCE(impressao_local, ?1), atualizado_em = ?2 \
+              WHERE conta_id = ?3 AND no_id = ?4 AND impressao_local IS NULL \
+                AND estado_local != 'removendo'",
+        )
+        .bind(imp_local)
+        .bind(agora)
+        .bind(conta_id)
+        .bind(no_id)
+        .execute(pool)
+        .await
+        .map_err(|e| traduzir_erro_sql(&e))?;
+    }
+
+    Ok(ResultadoConferenciaBanco::Ok)
+}
+
+/// Atualiza metadados de identidade mascarada, impressão e plano obtidos de `perfil.conferir` (`EP10-18`).
+pub async fn aplicar_resultado_conferencia_no_banco(
+    srv: &Arc<Srv>,
+    conta_id: &str,
+    no_id: &str,
+    provedor: &str,
+    res: &Value,
+) -> Result<ResultadoConferenciaBanco, ErroApi> {
+    let pool = srv.banco.pool_nucleo();
+    let agora = util::agora_unix();
+
+    // C2 (revisão R1) + H4 + Follow-up: se a conferência acusar isolamento `"reprovado"`,
+    // desliga o provedor no nó, marca o perfil como `'erro'` (`isolamento_reprovado`), recomputa
+    // a conta, drena filas pendentes no nó e INTERROMPE imediatamente — jamais grava `'pronto'`.
+    if avaliar_isolamento_conferencia(res) == ResultadoIsolamento::Reprovado {
+        marcar_provedor_desligado_no_no(srv, no_id, provedor, "isolamento_reprovado", agora).await;
+        // Consulta: o bloqueio também encerra a verificação pendente para as conversas.
+        let saiu_de_verificacao = sair_de_verificacao_pendente(
+            pool,
+            conta_id,
+            no_id,
+            "erro",
+            "isolamento_reprovado",
+            agora,
+        )
+        .await;
+        let _ = sqlx::query(
+            "UPDATE agentes_contas_perfis \
+                SET estado_local = 'erro', motivo_local = 'isolamento_reprovado', \
+                    conferido_em = ?1, atualizado_em = ?1 \
+              WHERE conta_id = ?2 AND no_id = ?3 AND estado_local != 'removendo'",
+        )
+        .bind(agora)
+        .bind(conta_id)
+        .bind(no_id)
+        .execute(pool)
+        .await;
+        let _ = recomputar_estado_conta(srv, conta_id).await;
+        if let Some(ref perfil) = saiu_de_verificacao {
+            notificar_conta_estado_conversas(
+                srv, no_id, perfil, provedor, conta_id, false, None, None,
+            )
+            .await;
+        }
+        agendar_dreno_filas_perfil_bloqueado(
+            srv,
+            no_id,
+            conta_id,
+            provedor,
+            "isolamento_reprovado",
+        );
+        return Ok(ResultadoConferenciaBanco::IsolamentoReprovado);
+    }
+
+    let res_ident = aplicar_identidade_conferencia(srv, conta_id, no_id, provedor, res).await?;
+    if res_ident != ResultadoConferenciaBanco::Ok {
+        return Ok(res_ident);
+    }
+
+    let plano_opt = res["plano"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('@') && s.len() <= 60);
+    let imp_local_opt = res["impressao"]
+        .as_str()
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase);
 
     // DeepSeek 1214 #17: o plano anterior não pode virar "" por erro de leitura (o DELETE das
     // restrições `credito_aparte` rodaria sem troca de plano), e plano e restrições mudam juntos

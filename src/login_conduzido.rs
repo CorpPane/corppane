@@ -1958,7 +1958,8 @@ fn ping_respondeu(
     })
 }
 
-/// A resposta do ping de conta: o desfecho, sem link de verificação, rótulo nem opções.
+/// A resposta do ping de conta: o desfecho e a identidade local (sem link de verificação nem opções).
+/// EP10-03: `rotulo` cru existe somente nesta resposta volátil (nunca gravada em evento/log).
 fn resposta_do_ping(res: ResultadoConferencia) -> Value {
     let mut out = json!({ "autenticado": res.autenticado, "ping": true });
     if let Some(fl) = res.falta_login {
@@ -1969,6 +1970,12 @@ fn resposta_do_ping(res: ResultadoConferencia) -> Value {
     }
     if let Some(hv) = res.host_verificacao {
         out["host_verificacao"] = json!(hv);
+    }
+    if let Some(rot) = res.rotulo_cru {
+        out["rotulo"] = json!(rot);
+    }
+    if let Some(imp) = res.impressao {
+        out["impressao"] = json!(imp);
     }
     if let Some(mot) = res.motivo {
         match mot.as_str() {
@@ -1982,6 +1989,31 @@ fn resposta_do_ping(res: ResultadoConferencia) -> Value {
         out["versao_agente"] = json!(va);
     }
     out
+}
+
+/// Preenche `rotulo_cru` a partir do arquivo local de credencial (quando ausente) e calcula a
+/// `impressao` HMAC-SHA256 da identidade do perfil. Nunca lê `access_token` nem `refresh_token`.
+fn enriquecer_identidade_local(
+    m: &Motor,
+    agente: &str,
+    pasta_cfg: &Path,
+    res: &mut ResultadoConferencia,
+) {
+    if agente == "antigravity" && res.rotulo_cru.is_none() {
+        res.rotulo_cru = ler_email_token_antigravity(pasta_cfg);
+    }
+    if agente == "claude" && res.rotulo_cru.is_none() {
+        res.rotulo_cru = ler_email_config_claude(pasta_cfg);
+    }
+    if res.impressao.is_none()
+        && let Some(ref rot) = res.rotulo_cru
+    {
+        res.impressao = Some(resumo::impressao_identidade_conta(
+            &m.chave_resumo,
+            agente,
+            rot,
+        ));
+    }
 }
 
 /// Executa a conferência completa de um perfil, emite `conta.estado` conforme
@@ -2087,20 +2119,7 @@ async fn conferir_perfil_completo_com_prazo(
         }
     }
 
-    if perfil.agente == "antigravity" && res.rotulo_cru.is_none() {
-        res.rotulo_cru = ler_email_token_antigravity(&pasta_cfg);
-    }
-    if perfil.agente == "claude" && res.rotulo_cru.is_none() {
-        res.rotulo_cru = ler_email_config_claude(&pasta_cfg);
-    }
-
-    if let Some(ref rot) = res.rotulo_cru {
-        res.impressao = Some(resumo::impressao_identidade_conta(
-            &m.chave_resumo,
-            &perfil.agente,
-            rot,
-        ));
-    }
+    enriquecer_identidade_local(m, &perfil.agente, &pasta_cfg, &mut res);
 
     // Emite `conta.estado` conforme EP10-18: NUNCA envia e-mail cru nem plano com '@'.
     let mut ev_dados = json!({ "perfil": nome_perfil });
@@ -2206,8 +2225,15 @@ pub async fn comando_conferir(m: Arc<Motor>, d: &Value) -> Resultado {
                     .and_then(Value::as_u64)
                     .unwrap_or(PRAZO_PING_S_PADRAO)
                     .clamp(PRAZO_PING_S_MIN, PRAZO_PING_S_MAX);
-                let res =
+                let mut res =
                     executar_ping_conta(&m, nome, entrada, Duration::from_secs(prazo_s)).await?;
+                if !matches!(
+                    res.motivo.as_deref(),
+                    Some("em_uso" | "ping_sem_suporte")
+                ) {
+                    let pasta_cfg = m.segredos.pasta_config_do_perfil(nome);
+                    enriquecer_identidade_local(&m, &p.agente, &pasta_cfg, &mut res);
+                }
                 return Ok(resposta_do_ping(res));
             }
             // Consumo: leitura ativa de uso (/usage) sob demanda, exclusiva como o ping.
@@ -2219,6 +2245,17 @@ pub async fn comando_conferir(m: Arc<Motor>, d: &Value) -> Resultado {
             }
             // EP12-04: leitura sob demanda da URL volátil em cache sem disparar CLI.
             if ler_url_verif && !confirmar_desbloqueio && !prova_iso && !ler_opcoes {
+                let mut id_res = ResultadoConferencia::default();
+                let pasta_cfg = m.segredos.pasta_config_do_perfil(nome);
+                enriquecer_identidade_local(&m, &p.agente, &pasta_cfg, &mut id_res);
+                let anexar_identidade = |out: &mut Value| {
+                    if let Some(ref rot) = id_res.rotulo_cru {
+                        out["rotulo"] = json!(rot);
+                    }
+                    if let Some(ref imp) = id_res.impressao {
+                        out["impressao"] = json!(imp);
+                    }
+                };
                 if let Some(url_vol) = m.cache_verificacao.ler_url(nome, Instant::now())
                     && let Ok(val) = url_login::validar_url_login(
                         url_vol.como_str(),
@@ -2226,12 +2263,14 @@ pub async fn comando_conferir(m: Arc<Motor>, d: &Value) -> Resultado {
                         &entrada.credenciais.login_retornos,
                     )
                 {
-                    return Ok(json!({
+                    let mut out = json!({
                         "autenticado": false,
                         "verificacao_pendente": true,
                         "host_verificacao": val.host,
                         "url_verificacao": val.url,
-                    }));
+                    });
+                    anexar_identidade(&mut out);
+                    return Ok(out);
                 }
                 if m.cache_verificacao.esta_pendente(nome) {
                     let mut out = json!({
@@ -2241,9 +2280,12 @@ pub async fn comando_conferir(m: Arc<Motor>, d: &Value) -> Resultado {
                     if let Some(h) = m.cache_verificacao.host_pendente(nome) {
                         out["host_verificacao"] = json!(h);
                     }
+                    anexar_identidade(&mut out);
                     return Ok(out);
                 }
-                return Ok(json!({ "autenticado": Value::Null }));
+                let mut out = json!({ "autenticado": Value::Null });
+                anexar_identidade(&mut out);
+                return Ok(out);
             }
 
             let prazo_acp = Duration::from_secs(
@@ -2253,7 +2295,10 @@ pub async fn comando_conferir(m: Arc<Motor>, d: &Value) -> Resultado {
                     .clamp(PRAZO_CONFERIR_ACP_MIN_S, PRAZO_CONFERIR_ACP_MAX_S),
             );
             let mut res = if confirmar_desbloqueio {
-                executar_sonda_confirmar_desbloqueio(&m, nome, entrada).await?
+                let mut r = executar_sonda_confirmar_desbloqueio(&m, nome, entrada).await?;
+                let pasta_cfg = m.segredos.pasta_config_do_perfil(nome);
+                enriquecer_identidade_local(&m, &p.agente, &pasta_cfg, &mut r);
+                r
             } else {
                 conferir_perfil_completo_com_prazo(
                     &m, nome, &p, entrada, ler_opcoes, prova_iso, prazo_acp,
@@ -3553,7 +3598,11 @@ fn ler_email_token_antigravity(pasta_cfg: &Path) -> Option<String> {
         return None;
     }
     let v: Value = serde_json::from_str(&raw).ok()?;
-    let email = v.get("id_token_email")?.as_str()?.trim();
+    let email = v
+        .get("id_token_email")
+        .or_else(|| v.get("email"))?
+        .as_str()?
+        .trim();
     if email.is_empty()
         || email.len() > 120
         || !email.contains('@')
@@ -3753,7 +3802,41 @@ mod testes {
             ler_email_token_antigravity(&base).as_deref(),
             Some("Leo.Dev@Exemplo.com")
         );
+        // Fallback para campo `email` quando `id_token_email` não está presente.
+        std::fs::write(
+            cfg.join("antigravity-oauth-token"),
+            r#"{"token":{"access_token":"ya29.segredo"},"email":"fallback@exemplo.com"}"#,
+        )
+        .expect("write fallback");
+        assert_eq!(
+            ler_email_token_antigravity(&base).as_deref(),
+            Some("fallback@exemplo.com")
+        );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resposta_do_ping_inclui_rotulo_e_impressao_sem_url_nem_opcoes() {
+        let out = resposta_do_ping(ResultadoConferencia {
+            autenticado: Some(false),
+            falta_login: Some(false),
+            verificacao_pendente: Some(true),
+            host_verificacao: Some("accounts.google.com".into()),
+            url_verificacao_volatil: Some(UrlVolatil::nova(
+                "https://accounts.google.com/v?plt=SEGREDO".into(),
+            )),
+            rotulo_cru: Some("ultra4@exemplo.com".into()),
+            impressao: Some("a".repeat(64)),
+            opcoes: Some(json!({"modelos": ["gemini"]})),
+            motivo: Some("validation_required".into()),
+            ..Default::default()
+        });
+        assert_eq!(out["ping"], true);
+        assert_eq!(out["verificacao_pendente"], true);
+        assert_eq!(out["rotulo"], "ultra4@exemplo.com");
+        assert_eq!(out["impressao"], "a".repeat(64));
+        assert!(out.get("url_verificacao").is_none());
+        assert!(out.get("opcoes").is_none());
     }
 
     #[test]
