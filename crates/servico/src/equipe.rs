@@ -331,19 +331,33 @@ fn slug_sessao(s: &Value) -> Option<String> {
     s.get("delegacao")
         .and_then(|d| d.get("slug"))
         .and_then(Value::as_str)
+        .or_else(|| {
+            s.get("funcionario")
+                .and_then(|f| f.get("slug").or(Some(f)))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            s.get("orq")
+                .and_then(|o| o.get("funcionario_slug"))
+                .and_then(Value::as_str)
+        })
         .map(|x| x.trim().trim_start_matches('@').to_ascii_lowercase())
         .filter(|x| !x.is_empty())
 }
 
 fn nome_sessao(s: &Value, slug: Option<&str>) -> String {
-    if let Some(n) = s
-        .get("delegacao")
-        .and_then(|d| d.get("nome"))
-        .and_then(Value::as_str)
-        .map(limpar_espacos)
-        .filter(|x| !x.is_empty())
-    {
-        return n;
+    for candidato in [
+        s.get("delegacao").and_then(|d| d.get("nome")),
+        s.get("funcionario").and_then(|f| f.get("nome")),
+        s.get("orq").and_then(|o| o.get("funcionario_nome")),
+    ] {
+        if let Some(n) = candidato
+            .and_then(Value::as_str)
+            .map(limpar_espacos)
+            .filter(|x| !x.is_empty())
+        {
+            return n;
+        }
     }
     if let Some(sl) = slug {
         return format!("@{sl}");
@@ -1297,8 +1311,19 @@ fn enriquecer_sessoes_com_progresso(
     aplicar_progresso(coletadas, &extras);
 }
 
-/// O que [`carregar_progresso`] acha de cada sessão: `(plano, última ferramenta, orq, cobranças)`.
-type ExtrasPorSessao = HashMap<String, (Option<Value>, Option<Value>, Option<Value>, Option<u32>)>;
+/// O que [`carregar_progresso`] acha de cada sessão: plano, última ferramenta,
+/// dados do Orquestrador (`orq`), cobranças, especialista (`funcionario`) e título.
+#[derive(Default)]
+struct ExtrasSessao {
+    plano: Option<Value>,
+    ultima_ferramenta: Option<Value>,
+    orq: Option<Value>,
+    cobrancas: Option<u32>,
+    funcionario: Option<Value>,
+    titulo: Option<String>,
+}
+
+type ExtrasPorSessao = HashMap<String, ExtrasSessao>;
 
 /// O banco do domínio e o e-mail de `pessoa` nele, para o estado da conversa e as cobranças.
 fn info_nucleo_da_pessoa(srv: &Srv, pessoa: &str) -> Option<(sqlx::SqlitePool, String)> {
@@ -1351,7 +1376,14 @@ async fn carregar_progresso(
         }
 
         if plano_opt.is_some() || fer_opt.is_some() {
-            out.insert(sid.clone(), (plano_opt, fer_opt, None, None));
+            out.insert(
+                sid.clone(),
+                ExtrasSessao {
+                    plano: plano_opt,
+                    ultima_ferramenta: fer_opt,
+                    ..ExtrasSessao::default()
+                },
+            );
         }
     }
 
@@ -1359,10 +1391,12 @@ async fn carregar_progresso(
         let sids: Vec<&str> = pares_no.iter().map(|(s, _)| s.as_str()).collect();
         let slugs = crate::nucleo::situacao::carregar_slugs_funcionarios(&pool_n).await;
         if let Ok(rows) = sqlx::query(
-            "SELECT c.id, c.sessao, c.situacao, c.estado, c.resumo, c.espera, c.pede_subir, \
+            "SELECT c.id, c.sessao, c.titulo, c.area, c.situacao, c.estado, c.resumo, c.espera, c.pede_subir, \
+                    f.slug AS f_slug, f.nome AS f_nome, \
                     EXISTS (SELECT 1 FROM duvidas d WHERE d.email = c.email AND d.conversa_id = c.id AND d.estado = 'aberta') AS tem_duvida_aberta, \
                     EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = c.id AND e.estado = 'pronta') AS tem_entrega_pronta \
              FROM conversas c \
+             LEFT JOIN funcionarios f ON f.id = c.funcionario_id \
              WHERE c.email = ?1 AND c.sessao IN (SELECT value FROM json_each(?2))",
         )
         .bind(&email)
@@ -1380,6 +1414,26 @@ async fn carregar_progresso(
                 if sid.is_empty() {
                     continue;
                 }
+                let titulo_c: String = r
+                    .try_get::<Option<String>, _>("titulo")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let area_c: String = r
+                    .try_get::<Option<String>, _>("area")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let f_slug: String = r
+                    .try_get::<Option<String>, _>("f_slug")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let f_nome: String = r
+                    .try_get::<Option<String>, _>("f_nome")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
                 let mut situacao: String = r.try_get("situacao").unwrap_or_default();
                 let estado_c: String = r.try_get("estado").unwrap_or_default();
                 let resumo: String = r.try_get("resumo").unwrap_or_default();
@@ -1400,7 +1454,7 @@ async fn carregar_progresso(
 
                 // A contagem vigente: só o retorno entregue à principal, a mensagem da
                 // pessoa e o avanço do plano zeram (turno novo não).
-                let plano_agora = ponto_do_plano(out.get(&sid).and_then(|e| e.0.as_ref()));
+                let plano_agora = ponto_do_plano(out.get(&sid).and_then(|e| e.plano.as_ref()));
                 let cob_opt: Option<u32> =
                     match cobrancas_vigentes(&pool_n, &email, cid).await.ok().flatten() {
                         Some(est) if plano_avancou_desde_cobranca(&est, &plano_agora) => {
@@ -1418,16 +1472,40 @@ async fn carregar_progresso(
                         None => None,
                     };
 
-                let orq_val = json!({
+                let mut orq_val = json!({
+                    "conversa_id": cid,
                     "situacao": situacao,
                     "resumo": resumo,
                     "espera": espera,
                     "esperando_ok": esperando_ok,
                     "motivo_espera": motivo_espera,
                 });
-                let ent = out.entry(sid).or_insert((None, None, None, None));
-                ent.2 = Some(orq_val);
-                ent.3 = cob_opt;
+                let area_limpa = area_c.trim();
+                if !area_limpa.is_empty() {
+                    orq_val["area"] = json!(area_limpa);
+                }
+                let slug_limpo = f_slug.trim();
+                let nome_limpo = f_nome.trim();
+                if !slug_limpo.is_empty() {
+                    orq_val["funcionario_slug"] = json!(slug_limpo);
+                }
+                if !nome_limpo.is_empty() {
+                    orq_val["funcionario_nome"] = json!(nome_limpo);
+                }
+                let func_opt = (!slug_limpo.is_empty() || !nome_limpo.is_empty()).then(|| {
+                    json!({
+                        "slug": slug_limpo,
+                        "nome": nome_limpo,
+                    })
+                });
+                let titulo_limpo = titulo_c.trim();
+                let titulo_opt = (!titulo_limpo.is_empty()).then(|| titulo_limpo.to_owned());
+
+                let ent = out.entry(sid).or_default();
+                ent.orq = Some(orq_val);
+                ent.cobrancas = cob_opt;
+                ent.funcionario = func_opt;
+                ent.titulo = titulo_opt;
             }
         }
     }
@@ -1439,28 +1517,41 @@ async fn carregar_progresso(
 /// sessão já traz.
 fn aplicar_progresso(coletadas: &mut HashMap<String, Value>, extras: &ExtrasPorSessao) {
     for (sid, s) in coletadas.iter_mut() {
-        let Some((plano_opt, fer_opt, orq_opt, cob_opt)) = extras.get(sid) else {
+        let Some(ex) = extras.get(sid) else {
             continue;
         };
-        if let Some(p) = plano_opt
+        if let Some(p) = &ex.plano
             && s.get("plano").is_none_or(Value::is_null)
         {
             s["plano"] = p.clone();
         }
-        if let Some(f) = fer_opt
+        if let Some(f) = &ex.ultima_ferramenta
             && s.get("ultima_ferramenta").is_none_or(Value::is_null)
         {
             s["ultima_ferramenta"] = f.clone();
         }
-        if let Some(o) = orq_opt
+        if let Some(o) = &ex.orq
             && s.get("orq").is_none_or(Value::is_null)
         {
             s["orq"] = o.clone();
         }
-        if let Some(c) = cob_opt
+        if let Some(c) = ex.cobrancas
             && s.get("cobrancas").is_none_or(Value::is_null)
         {
             s["cobrancas"] = json!(c);
+        }
+        if let Some(func) = &ex.funcionario
+            && s.get("funcionario").is_none_or(Value::is_null)
+        {
+            s["funcionario"] = func.clone();
+        }
+        if let Some(t) = &ex.titulo
+            && s.get("titulo")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+        {
+            s["titulo"] = json!(t);
         }
     }
 }
@@ -2153,5 +2244,89 @@ mod tests {
             "nenhuma superada falsa: {:?}",
             eq.delegados
         );
+    }
+
+    #[test]
+    fn subchat_sem_delegacao_slug_herda_especialista_e_titulo_do_orquestrador() {
+        let mut s_mae = sessao("s-mae", "rodando", None, None, "2026-12-30T01:00:00.000Z");
+        s_mae["agente"] = json!("antigravity");
+        s_mae["titulo"] = json!("");
+
+        let mut s_dev = sessao(
+            "s-dev-nota",
+            "fechada",
+            Some("s-mae"),
+            Some(json!({"tipo": "subchat", "papel": "subchat"})),
+            "2026-12-30T01:01:00.000Z",
+        );
+        s_dev["agente"] = json!("antigravity");
+        s_dev["titulo"] = json!("");
+
+        let mut s_sub_sem_func = sessao(
+            "s-blood-01",
+            "fechada",
+            Some("s-mae"),
+            Some(json!({"tipo": "subchat", "papel": "subchat"})),
+            "2026-12-30T01:02:00.000Z",
+        );
+        s_sub_sem_func["agente"] = json!("antigravity");
+        s_sub_sem_func["titulo"] = json!("");
+
+        let mut coletadas = HashMap::from([
+            ("s-mae".to_owned(), s_mae),
+            ("s-dev-nota".to_owned(), s_dev),
+            ("s-blood-01".to_owned(), s_sub_sem_func),
+        ]);
+        let extras = HashMap::from([
+            (
+                "s-mae".to_owned(),
+                ExtrasSessao {
+                    funcionario: Some(json!({"slug": "pesquisador", "nome": "Pesquisador & Radar"})),
+                    titulo: Some("@pesquisador · estudar Blood".to_owned()),
+                    ..ExtrasSessao::default()
+                },
+            ),
+            (
+                "s-dev-nota".to_owned(),
+                ExtrasSessao {
+                    funcionario: Some(json!({"slug": "dev-nota", "nome": "Dev Nota & notas.dev"})),
+                    titulo: Some("@dev-nota · Corrigir emissão".to_owned()),
+                    ..ExtrasSessao::default()
+                },
+            ),
+            (
+                "s-blood-01".to_owned(),
+                ExtrasSessao {
+                    titulo: Some("Blood #01 · minijinja (Jinja2)".to_owned()),
+                    ..ExtrasSessao::default()
+                },
+            ),
+        ]);
+        aplicar_progresso(&mut coletadas, &extras);
+
+        let eq_mae = montar_equipe("s-mae", coletadas.clone(), &HashMap::new());
+        let dev = eq_mae
+            .delegados
+            .iter()
+            .find(|d| d.sessao.as_deref() == Some("s-dev-nota"))
+            .expect("delegado dev-nota");
+        assert_eq!(dev.slug.as_deref(), Some("dev-nota"));
+        assert_eq!(dev.nome, "Dev Nota & notas.dev");
+        assert_eq!(dev.agente, "antigravity");
+        assert_eq!(dev.assunto, "@dev-nota · Corrigir emissão");
+
+        let blood = eq_mae
+            .delegados
+            .iter()
+            .find(|d| d.sessao.as_deref() == Some("s-blood-01"))
+            .expect("subchat blood");
+        assert!(blood.slug.is_none());
+        assert_eq!(blood.assunto, "Blood #01 · minijinja (Jinja2)");
+        assert_eq!(blood.agente, "antigravity");
+
+        let eq_filha = montar_equipe("s-dev-nota", coletadas, &HashMap::new());
+        let mae = eq_filha.mae.expect("mae hidratada");
+        assert_eq!(mae.slug.as_deref(), Some("pesquisador"));
+        assert_eq!(mae.nome, "Pesquisador & Radar");
     }
 }

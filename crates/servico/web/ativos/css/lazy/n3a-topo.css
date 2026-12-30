@@ -426,6 +426,8 @@ button.n3a-acesso-selo:focus-visible {
   align-items: center;
   gap: 5px;
   min-height: 24px;
+  max-width: 100%;
+  min-width: 0;
   padding: 2px 8px;
   border-radius: 999px;
   border: 1px solid var(--linha);
@@ -435,6 +437,22 @@ button.n3a-acesso-selo:focus-visible {
   font-size: 12px;
   line-height: 1.2;
   white-space: nowrap;
+}
+.n3a-colab-av {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.n3a-colab-sim {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: var(--texto-2);
+}
+.n3a-colab-sim .sim-ag {
+  width: 14px;
+  height: 14px;
+  min-width: 14px;
 }
 button.n3a-colab-chip {
   cursor: pointer;
@@ -463,7 +481,8 @@ button.n3a-colab-chip:focus-visible {
 }
 .n3a-colab-nome {
   font-weight: 600;
-  max-width: 150px;
+  max-width: 210px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -488,6 +507,9 @@ button.n3a-colab-chip:focus-visible {
   button.n3a-colab-chip {
     min-height: 32px;
     padding: 4px 10px;
+  }
+  .n3a-colab-nome {
+    max-width: 185px;
   }
 }
 

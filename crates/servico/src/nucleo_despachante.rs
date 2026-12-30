@@ -1402,6 +1402,59 @@ async fn abrir(srv: &Arc<Srv>, p: PedidoAbrirConversa) -> Result<ConversaAberta,
     let eh_filha_da_mae = p.eh_abertura_filha_da_mae() && referencia.is_some();
     if eh_filha_da_mae && let Some(sm) = &sessao_ref {
         d["sessao_mae"] = json!(sm);
+        let mut del = serde_json::Map::new();
+        let mut func_slug: Option<String> = None;
+        if let Some(func_id) = p.funcionario_id
+            && let Some(n) = srv.nucleo()
+            && let Ok(Some((slug, nome))) = sqlx::query_as::<_, (String, String)>(
+                "SELECT slug, nome FROM funcionarios WHERE id = ?1",
+            )
+            .bind(func_id)
+            .fetch_optional(n.pool_nucleo())
+            .await
+        {
+            let sl = slug.trim().trim_start_matches('@').to_ascii_lowercase();
+            if !sl.is_empty()
+                && sl.len() <= 64
+                && sl
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+            {
+                del.insert("slug".into(), json!(sl));
+                func_slug = Some(sl);
+            }
+            let nm: String = nome
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(120)
+                .collect();
+            if !nm.is_empty() {
+                del.insert("nome".into(), json!(nm));
+            }
+        }
+        del.insert("tipo".into(), json!("subchat"));
+        del.insert(
+            "papel".into(),
+            json!(if func_slug.is_some() {
+                "delegado"
+            } else {
+                "subchat"
+            }),
+        );
+        let assunto: String = p
+            .titulo
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(200)
+            .collect();
+        if !assunto.is_empty() {
+            del.insert("assunto".into(), json!(assunto));
+        }
+        d["delegacao"] = Value::Object(del);
     }
     if !p.area_trabalho.trim().is_empty() {
         d["area"] = json!(p.area_trabalho.trim());
@@ -1587,6 +1640,20 @@ async fn abrir_subchat(
     if let Some(m) = &mae {
         // Mãe do servidor: o vínculo vai junto, e o subchat nasce na área e na pasta dela.
         d["sessao_mae"] = json!(sessao_mae);
+        let assunto_limpo: String = assunto
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(200)
+            .collect();
+        if !assunto_limpo.is_empty() {
+            d["delegacao"] = json!({
+                "tipo": "subchat",
+                "papel": "subchat",
+                "assunto": assunto_limpo,
+            });
+        }
         for k in ["area", "pasta"] {
             if let Some(v) = m[k].as_str().filter(|x| !x.is_empty()) {
                 d[k] = json!(v);

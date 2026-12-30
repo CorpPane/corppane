@@ -18,6 +18,7 @@ import { textoBusca, normalizarBusca, ordenarSessoes, rotularAgente, rotularEspe
 import {
   ROTULO_ESTADO, txt, nomeAgente, modeloCurto, tempoRelativo, resumoPasta, textoGastoCurto, dicaGasto, FMT_DATA_HORA,
 } from '../util.js';
+import { simboloAgente, garantirCssSimbolos } from './simbolos-agentes.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const LIMITE_COLEGAS_VISIVEL = 4;
@@ -509,12 +510,19 @@ function criarItemColega(d, animar, aoAbrir) {
     ? h('span.cx-gira', { 'aria-hidden': 'true' })
     : h('span.cx-colega-dot', { 'aria-hidden': 'true' });
 
+  if (d.agente) garantirCssSimbolos();
+  const simEl = d.agente
+    ? h('span.cx-colega-sim', { 'aria-hidden': 'true' }, simboloAgente(d.agente, { tamanho: 16 }))
+    : null;
+  const assuntoVis = assunto && assunto !== quem ? assunto : '';
+
   const conteudoLinha = [
     av,
     h('span.cx-colega-info',
+      simEl,
       h('span.cx-colega-quem', `${d.nivel >= 2 ? '↳ ' : ''}${quem}`),
       mod ? h('span.cx-colega-mod', mod) : null,
-      assunto ? h('span.cx-colega-assunto', assunto) : null,
+      assuntoVis ? h('span.cx-colega-assunto', assuntoVis) : null,
     ),
     h('span.cx-colega-est', { 'data-est': est }, indEst, texto),
   ];
