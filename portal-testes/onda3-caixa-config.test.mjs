@@ -507,16 +507,72 @@ describe('Onda 3 · Integração Caixa (áudio único, Opções, Escritório ao 
       const li = vc.lista.querySelector('button[data-sessao="s-chefe"]').closest('.pedido-env');
       assert.ok(li.classList.contains('cx-site-card'), 'card recebeu classe visual do site');
       assert.equal(li.querySelectorAll('.cx-fluxo-passo').length, 5, 'stepper tem 5 etapas');
-      assert.equal(li.querySelector('.ma-pedido-faixa').querySelectorAll('.ma-chip').length, 4, 'mostra 4 colegas iniciais (compatível com TW-23)');
+      assert.equal(li.querySelector('.ma-pedido-faixa').querySelectorAll('.ma-chip').length, 3, 'mostra apenas os 3 colegas trabalhando na hora');
       assert.match(li.querySelector('.cx-colegas-cab').textContent, /Abriu 5 colegas/);
+      const btMais = li.querySelector('[data-acao="pedido-equipe-mais"]');
+      assert.equal(btMais && btMais.textContent.trim(), '+2 mais', 'botão +2 mais para os 2 colegas não trabalhando');
+
+      // Expandir +2 mais revela concluídos (com retorno expansível) e Tentativas anteriores, e recolhe de volta para os trabalhando
+      clicar(btMais);
+      assert.equal(li.querySelector('.ma-pedido-faixa').querySelectorAll('.ma-chip').length, 6, 'expandido mostra 5 colegas + 1 tentativa anterior');
       const det = li.querySelector('details.cx-colega-resp');
       assert.ok(det && det.textContent.includes('Ver retorno de @analista') && det.textContent.includes('p99 48 ms'));
-
-      // Expandir +1 mais revela Tentativas anteriores e recolhe
-      clicar(li.querySelector('[data-acao="pedido-equipe-mais"]'));
       assert.ok(li.querySelector('.ma-superadas-tit').textContent.includes('Tentativas anteriores'));
       clicar(li.querySelector('[data-acao="pedido-equipe-menos"]'));
-      assert.equal(li.querySelector('.ma-pedido-faixa').querySelectorAll('.ma-chip').length, 4);
+      assert.equal(li.querySelector('.ma-pedido-faixa').querySelectorAll('.ma-chip').length, 3);
+
+      // 8 colegas com 1 trabalhando: mostra só 1 trabalhando e botão "+7 mais"
+      estado.sessoes.set('s-oito', {
+        sessao: 's-oito',
+        no: 'n1',
+        agente: 'claude',
+        estado: 'rodando',
+        titulo: 'Lote com 8 colegas',
+        ultima_atividade: new Date().toISOString(),
+        equipe: {
+          delegados: [
+            { sessao: 'o1', slug: 'ativo', nome: 'Ativo', agente: 'claude', estado: 'trabalhando', nivel: 1 },
+            ...Array.from({ length: 7 }, (_, i) => ({
+              sessao: `o${i + 2}`, slug: `col-${i + 2}`, nome: `Col ${i + 2}`, agente: 'claude', estado: 'concluido', nivel: 1,
+            })),
+          ],
+        },
+      });
+      // 3 colegas com 0 trabalhando: mostra 0 linhas inicialmente e "+3 mais"
+      estado.sessoes.set('s-zero', {
+        sessao: 's-zero',
+        no: 'n1',
+        agente: 'claude',
+        estado: 'livre',
+        titulo: 'Lote finalizado',
+        ultima_atividade: new Date().toISOString(),
+        equipe: {
+          delegados: Array.from({ length: 3 }, (_, i) => ({
+            sessao: `z${i + 1}`, slug: `fim-${i + 1}`, nome: `Fim ${i + 1}`, agente: 'claude', estado: 'concluido', nivel: 1,
+          })),
+        },
+      });
+      vc.render();
+      await assentar(20);
+      const liOito = vc.lista.querySelector('button[data-sessao="s-oito"]').closest('.pedido-env');
+      assert.match(liOito.querySelector('.cx-colegas-cab').textContent, /Abriu 8 colegas/);
+      assert.equal(liOito.querySelector('.ma-pedido-faixa').querySelectorAll('.ma-chip').length, 1, '8 colegas com 1 trabalhando mostra só 1');
+      assert.equal(liOito.querySelector('[data-acao="pedido-equipe-mais"]').textContent.trim(), '+7 mais');
+      clicar(liOito.querySelector('[data-acao="pedido-equipe-mais"]'));
+      assert.equal(liOito.querySelector('.ma-pedido-faixa').querySelectorAll('.ma-chip').length, 8, 'expandir +7 mais mostra todos os 8');
+      clicar(liOito.querySelector('[data-acao="pedido-equipe-menos"]'));
+      assert.equal(liOito.querySelector('.ma-pedido-faixa').querySelectorAll('.ma-chip').length, 1);
+
+      const liZero = vc.lista.querySelector('button[data-sessao="s-zero"]').closest('.pedido-env');
+      assert.match(liZero.querySelector('.cx-colegas-cab').textContent, /Abriu 3 colegas/);
+      assert.equal(liZero.querySelector('.ma-pedido-faixa').querySelectorAll('.ma-chip').length, 0, '0 trabalhando não mostra chips recolhido');
+      assert.equal(liZero.querySelector('[data-acao="pedido-equipe-mais"]').textContent.trim(), '+3 mais');
+      clicar(liZero.querySelector('[data-acao="pedido-equipe-mais"]'));
+      assert.equal(liZero.querySelector('.ma-pedido-faixa').querySelectorAll('.ma-chip').length, 3);
+      estado.sessoes.delete('s-oito');
+      estado.sessoes.delete('s-zero');
+      vc.render();
+      await assentar(20);
 
       // Ao lado abre em painel dividido e Parar pedido chama /parar
       clicar(li.querySelector('[data-acao="abrir-ao-lado"]'));

@@ -479,15 +479,16 @@ export function criarFaixaPedidoCaixa(equipe, { expandido = false, animar = true
   if (equipe.mae) faixa.append(criarChipMae(equipe.mae, { modo: 'curto', aoAbrir }));
   if (!equipe.delegados.length && !equipe.superadas.length) return faixa;
 
-  const pref = equipe.resumo.trabalhando > 0
+  const trabalhando = equipe.delegados.filter((d) => d.estado === 'trabalhando');
+  const pref = trabalhando.length > 0
     ? h('span.ma-pedido-pref', animar ? indicadorAtivo('esmeralda') : null, 'Trabalhando:')
     : h('span.ma-pedido-pref', 'Equipe:');
   const con = criarConectorDelegacao(estadoDominante(equipe), animar);
 
   if (!expandido) {
-    const ocultos = Math.max(0, equipe.delegados.length - LIMITE_VISIVEL);
+    const ocultos = Math.max(0, equipe.delegados.length - trabalhando.length);
     faixa.append(h('div.ma-equipe-chips', pref, con,
-      equipe.delegados.slice(0, LIMITE_VISIVEL).map((d) => criarChipParticipante(d, { animar, mostrarAssunto: false, aoAbrir })),
+      trabalhando.map((d) => criarChipParticipante(d, { animar, mostrarAssunto: false, aoAbrir })),
       ocultos > 0 || equipe.superadas.length > 0
         ? botao(ocultos > 0 ? `+${ocultos} mais` : `Anteriores (${equipe.superadas.length})`, { classe: 'pequeno ma-chip-mais', 'data-acao': 'pedido-equipe-mais' }, (e) => { e.stopPropagation(); aoAlternarExpandir && aoAlternarExpandir(true); })
         : null,

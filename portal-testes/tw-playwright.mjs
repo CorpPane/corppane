@@ -1619,7 +1619,8 @@ export async function executar(opcoes = {}) {
 
       // Superfície D: Lista de Pedidos com faixa expansível + chip ← @coordenador
       const pedMae = page.locator('#vista-caixa li.pedido-com-equipe').filter({ has: page.locator('[data-sessao="s-eq-mae"]') });
-      v.ok((await pedMae.locator('.ma-pedido-faixa .ma-chip').count()) === 4, `${rot}: 4 chips iniciais no pedido mãe`);
+      v.ok((await pedMae.locator('.ma-pedido-faixa .ma-chip').count()) === 2, `${rot}: 2 chips trabalhando iniciais no pedido mãe`);
+      v.ok((await pedMae.locator('[data-acao="pedido-equipe-mais"]').innerText()).trim() === '+6 mais', `${rot}: botão +6 mais no pedido mãe`);
       await pedMae.locator('[data-acao="pedido-equipe-mais"]').click();
       v.ok((await pedMae.locator('.ma-superadas-tit').innerText()).includes('Tentativas anteriores'), `${rot}: Tentativas anteriores ao expandir pedido`);
       await pedMae.locator('[data-acao="pedido-equipe-menos"]').click();
