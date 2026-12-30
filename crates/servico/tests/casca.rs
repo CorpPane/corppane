@@ -3207,7 +3207,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/api.js",
-        "51c73f0a8fdac6332b23a3293e00f4ec315d9eb94fc8e54b2304f0c055abed50",
+        "f358b120a5082ae1993d2d61ec4085951bb620f4b014a1f4d4d8879af0bce325",
     ),
     (
         "ativos/js/avatar.js",
@@ -3255,7 +3255,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/arquivos-vis.js",
-        "90ed5e2a7c1dff0fe8096024419118d3e8f61a02392bc1b960ce661de4f93113",
+        "f8bace3b5e7f18d330f89f29835d1bffb7b5c02a19a9c732de513dc6a7d17e44",
     ),
     (
         "ativos/js/lazy/arvore-vps.js",
@@ -3299,7 +3299,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/conversa-subabas.js",
-        "77377b09df153f5570c01283b037a88d5c58f985bb1d13969d560be91868cf49",
+        "32dc5579be7b50fd54742246753207a6affe743fe30c0fd5e73c8e11ed93cfcd",
     ),
     (
         "ativos/js/lazy/cotas-mostrador.js",
@@ -3379,7 +3379,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-conversa.js",
-        "04f741d7bc857d8886c1fb0a4d4c5556e303a42dee4f340053a74023700aa3b8",
+        "c1f76654d194674595be45afee5f06c7d236f18930b1457701419f4100c3bc23",
     ),
     (
         "ativos/js/lazy/n3a-coordenacao.js",
@@ -3675,7 +3675,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/main.js",
-        "5d7a90e40252129985a47c5612e2cf9771e4d80e35427fd727502942185bdc77",
+        "afeb5f27fddadd5bbdc43d0b5af55dbd26be93679fbc6d43606052500fb2afb2",
     ),
     (
         "ativos/js/multiAgente.js",

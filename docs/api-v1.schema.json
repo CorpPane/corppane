@@ -7565,6 +7565,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "no",
+            "in": "query",
+            "required": false,
+            "description": "ID de nó remoto ligado à área em nos_areas para ler o arquivo diretamente do nó quando existir lá (fallback automático para VPS).",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -7626,6 +7635,10 @@
                     },
                     "linha_cortada": {
                       "type": "boolean"
+                    },
+                    "origem_no": {
+                      "type": "string",
+                      "description": "Presente quando o conteúdo foi lido diretamente de um nó remoto ligado à área."
                     }
                   },
                   "required": [
@@ -7789,6 +7802,15 @@
             }
           },
           {
+            "name": "no",
+            "in": "query",
+            "required": false,
+            "description": "ID de nó remoto ligado à área em nos_areas para baixar diretamente do nó quando existir lá.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "name": "Range",
             "in": "header",
             "required": false,
@@ -7889,6 +7911,16 @@
               }
             }
           },
+          "413": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "416": {
             "description": "Intervalo fora da faixa ou multi-range (Content-Range: bytes */N)"
           },
@@ -7950,6 +7982,15 @@
             "name": "caminho",
             "in": "query",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "no",
+            "in": "query",
+            "required": false,
+            "description": "ID de nó remoto ligado à área em nos_areas.",
             "schema": {
               "type": "string"
             }
@@ -8030,6 +8071,16 @@
             }
           },
           "409": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
             "description": "Erro no formato único S-44",
             "content": {
               "application/json": {
@@ -60163,6 +60214,10 @@
                     },
                     "linha_cortada": {
                       "type": "boolean"
+                    },
+                    "origem_no": {
+                      "type": "string",
+                      "description": "Presente quando o conteúdo foi lido diretamente de um nó remoto ligado à área."
                     }
                   },
                   "required": [

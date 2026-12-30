@@ -956,11 +956,10 @@ impl ServicoAreas {
     /// Raízes alternativas de cada área em nós ligados (`nos_areas.raiz_no`), deduplicadas e
     /// ordenadas. Falha de leitura (ex.: banco mínimo sem tabela `nos_areas`) cai em mapa vazio.
     pub async fn listar_raizes_nos_por_area(&self) -> HashMap<String, Vec<String>> {
-        let Ok(rows) = sqlx::query(
-            "SELECT area_id, raiz_no FROM nos_areas ORDER BY area_id ASC, raiz_no ASC",
-        )
-        .fetch_all(&self.pool_nucleo)
-        .await
+        let Ok(rows) =
+            sqlx::query("SELECT area_id, raiz_no FROM nos_areas ORDER BY area_id ASC, raiz_no ASC")
+                .fetch_all(&self.pool_nucleo)
+                .await
         else {
             return HashMap::new();
         };
@@ -970,10 +969,7 @@ impl ServicoAreas {
             let raiz_raw: String = r.try_get("raiz_no").unwrap_or_default();
             let raiz = raiz_raw.trim().trim_end_matches('/');
             if !area_id.is_empty() && !raiz.is_empty() {
-                por_area
-                    .entry(area_id)
-                    .or_default()
-                    .insert(raiz.to_owned());
+                por_area.entry(area_id).or_default().insert(raiz.to_owned());
             }
         }
         por_area
@@ -984,12 +980,11 @@ impl ServicoAreas {
 
     /// Raízes alternativas de uma área específica em nós ligados (`nos_areas.raiz_no`).
     pub async fn listar_raizes_nos_da_area(&self, area_id: &str) -> Vec<String> {
-        let Ok(rows) = sqlx::query(
-            "SELECT raiz_no FROM nos_areas WHERE area_id = ?1 ORDER BY raiz_no ASC",
-        )
-        .bind(area_id)
-        .fetch_all(&self.pool_nucleo)
-        .await
+        let Ok(rows) =
+            sqlx::query("SELECT raiz_no FROM nos_areas WHERE area_id = ?1 ORDER BY raiz_no ASC")
+                .bind(area_id)
+                .fetch_all(&self.pool_nucleo)
+                .await
         else {
             return Vec::new();
         };

@@ -567,7 +567,7 @@ describe('2. Arquivos citados no chat (.prosa): links, <code>, resolver, abrir e
 
     const dl = mockDownloadBlob();
     try {
-      const ctxConv = { pastaConversa: '/workspaces/projeto-exemplo/produtos/servico-a', areaAtiva: 'trabalho' };
+      const ctxConv = { pastaConversa: '/workspaces/projeto-exemplo/produtos/servico-a', areaAtiva: 'trabalho', no: 'no-remoto-1' };
       assert.equal(C.processarLinksArquivosNaProsa(host, ctxConv), 1);
       assert.ok(C.encurtarCaminhosNaProsa(host, ctxConv) >= 1);
       assert.ok(host.querySelector('.n3a-arq-chip.fora-area'), 'antes das raízes fica marcado Fora da área');
@@ -591,13 +591,22 @@ describe('2. Arquivos citados no chat (.prosa): links, <code>, resolver, abrir e
         caminho: 'operacao/integracao/CONTRATO.md',
         linha: null,
         modo: 'previa',
+        no: 'no-remoto-1',
       });
       clicar(chip.querySelector('.n3a-arq-bt-baixar'));
       assert.equal(dl.cliques.length, 1);
       assert.equal(dl.cliques[0].download, 'CONTRATO.md');
       assert.equal(
         dl.cliques[0].href,
-        '/api/v1/areas/trabalho/arquivos/conteudo?caminho=operacao%2Fintegracao%2FCONTRATO.md',
+        '/api/v1/areas/trabalho/arquivos/conteudo?caminho=operacao%2Fintegracao%2FCONTRATO.md&no=no-remoto-1',
+      );
+      const acoesCode = prosa.querySelector('.n3a-arq-acoes');
+      assert.ok(acoesCode, 'ações inline adicionadas ao <code> promovido');
+      clicar(acoesCode.querySelector('.n3a-arq-bt-baixar'));
+      assert.equal(dl.cliques.length, 2);
+      assert.equal(
+        dl.cliques[1].href,
+        '/api/v1/areas/trabalho/arquivos/conteudo?caminho=operacao%2Fintegracao%2FCONTRATO.md&no=no-remoto-1',
       );
     } finally {
       desligar();

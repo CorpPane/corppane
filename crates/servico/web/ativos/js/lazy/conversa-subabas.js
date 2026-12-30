@@ -113,6 +113,7 @@ function montarTerminal(c, painel) {
 
 function montarPasta(c, painel) {
   const area = areaDaConversa(c);
+  const noConv = txt(c && c.info && c.info.no).trim();
   const areaObj = areaAtual();
   const pastaConv = txt(c.info && c.info.pasta);
   let destruida = false;
@@ -157,14 +158,14 @@ function montarPasta(c, painel) {
       h('div.cvp-sub-cab', h('h2', 'Prévia de arquivo'), h('span.mono', camArea)),
       h('p.apoio', 'Carregando…'));
     try {
-      const { dados } = await api.arquivosTexto(area, camArea, novoSinal());
+      const { dados } = await api.arquivosTexto(area, camArea, novoSinal(), noConv);
       if (destruida) return;
       const pre = h('pre.saida');
       revelarEm(pre, txt(dados && dados.conteudo));
       limpar(secPrevia,
         h('div.cvp-sub-cab',
           h('h2', 'Prévia de arquivo'),
-          botao('Abrir no editor', { classe: 'fantasma pequeno', icone: 'externo', 'data-acao': 'abrir-arquivo-aba' }, () => emitir('arquivo:abrir', { caminho: camArea, area })),
+          botao('Abrir no editor', { classe: 'fantasma pequeno', icone: 'externo', 'data-acao': 'abrir-arquivo-aba' }, () => emitir('arquivo:abrir', { caminho: camArea, area, ...(noConv ? { no: noConv } : {}) })),
         ),
         h('div.apoio.mono', camArea),
         pre);
@@ -176,7 +177,7 @@ function montarPasta(c, painel) {
       limpar(secPrevia,
         h('div.cvp-sub-cab',
           h('h2', 'Prévia de arquivo'),
-          botao('Abrir na aba', { classe: 'fantasma pequeno', icone: 'externo' }, () => emitir('arquivo:abrir', { caminho: camArea, area })),
+          botao('Abrir na aba', { classe: 'fantasma pequeno', icone: 'externo' }, () => emitir('arquivo:abrir', { caminho: camArea, area, ...(noConv ? { no: noConv } : {}) })),
         ),
         h('div.apoio.mono', camArea),
         h('p.apoio', msg));

@@ -826,6 +826,7 @@ function abrirArquivoVps(itemOuCaminho, opc = {}) {
     tipo: 'arquivo',
     area,
     caminho: cam,
+    no: opc.no || null,
     linha: opc.linha || null,
     modo: opc.modo || null,
     meta: itemOuCaminho && typeof itemOuCaminho === 'object' ? itemOuCaminho : null,

@@ -41,7 +41,8 @@
     "cli.conferir":         { "muda_estado": false, "dados": "#/$defs/vazio",                    "resultado": "#/$defs/res_cli_conferir" },
     "voz.transcrever":      { "muda_estado": false, "dados": "#/$defs/cmd_voz_transcrever",      "resultado": "#/$defs/res_voz_transcrever" },
     "voz.falar":            { "muda_estado": false, "dados": "#/$defs/cmd_voz_falar",            "resultado": "#/$defs/res_voz_falar" },
-    "voz.conferir":         { "muda_estado": false, "dados": "#/$defs/vazio",                    "resultado": "#/$defs/res_voz_no" }
+    "voz.conferir":         { "muda_estado": false, "dados": "#/$defs/vazio",                    "resultado": "#/$defs/res_voz_no" },
+    "area.arquivo_ler":     { "muda_estado": false, "dados": "#/$defs/cmd_area_arquivo_ler",     "resultado": "#/$defs/res_area_arquivo_ler" }
   },
 
   "x-pedidos-do-no": {
@@ -170,7 +171,13 @@
     "repasse.tempo_esgotado":                { "pode_repetir": true,  "frase": "Tempo esgotado na chamada de repasse ao fornecedor." },
     "repasse.fornecedor_indisponivel":       { "pode_repetir": true,  "frase": "Fornecedor indisponível ou resposta inválida no repasse." },
     "repasse.limite":                        { "pode_repetir": true,  "frase": "Limite de taxa ou de chamadas simultâneas de repasse atingido." },
-    "conta.teto_pessoa_atingido":            { "pode_repetir": false, "frase": "Teto diário de uso desta pessoa nesta conta atingido." }
+    "conta.teto_pessoa_atingido":            { "pode_repetir": false, "frase": "Teto diário de uso desta pessoa nesta conta atingido." },
+    "no_arquivo.nao_encontrado":             { "pode_repetir": false, "frase": "Arquivo não encontrado na raiz informada." },
+    "no_arquivo.fora_da_area":               { "pode_repetir": false, "frase": "Caminho fora da raiz permitida da área." },
+    "no_arquivo.link_nao_seguido":           { "pode_repetir": false, "frase": "Links simbólicos não são seguidos na leitura de arquivo." },
+    "no_arquivo.trancado":                   { "pode_repetir": false, "frase": "Arquivo protegido pela política de segurança." },
+    "no_arquivo.fora_do_alcance":            { "pode_repetir": false, "frase": "Deslocamento inicial fora do tamanho do arquivo." },
+    "no_arquivo.grande_demais":              { "pode_repetir": false, "frase": "Arquivo ultrapassa o limite permitido para leitura remota." }
   },
 
   "x-motivos-sem-efeito": [
@@ -1722,6 +1729,29 @@
         "mime": { "type": "string", "minLength": 1 },
         "modelo": { "type": "string" },
         "motor": { "type": "string" }
+      }
+    },
+    "cmd_area_arquivo_ler": {
+      "type": "object",
+      "required": ["raiz", "caminho"],
+      "properties": {
+        "raiz": { "type": "string", "minLength": 2, "maxLength": 1024 },
+        "caminho": { "type": "string", "minLength": 1, "maxLength": 1024 },
+        "inicio": { "type": "integer", "minimum": 0 },
+        "limite": { "type": "integer", "minimum": 0, "maximum": 1048576 }
+      }
+    },
+    "res_area_arquivo_ler": {
+      "type": "object",
+      "required": ["tamanho", "etag", "inicio", "fim", "tem_mais", "dados_b64"],
+      "properties": {
+        "tamanho": { "type": "integer", "minimum": 0 },
+        "modificado_ms": { "type": ["integer", "null"] },
+        "etag": { "type": "string", "minLength": 1 },
+        "inicio": { "type": "integer", "minimum": 0 },
+        "fim": { "type": "integer", "minimum": 0 },
+        "tem_mais": { "type": "boolean" },
+        "dados_b64": { "type": "string" }
       }
     }
   }
