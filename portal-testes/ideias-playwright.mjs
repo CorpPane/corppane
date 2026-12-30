@@ -274,6 +274,50 @@ try {
   conferir(rascunhoCaixa.includes('Nerd Tech LTDA'), 'A4: Usar agora com variável preenche rascunho na Caixa');
   conferir(sessoesDepois === sessoesAntes, `A4: 0 POST /api/v1/sessoes ao usar ideia (${sessoesAntes} -> ${sessoesDepois})`);
 
+  // Regressão: com chat aberto ao lado no desktop, ideia selecionada (com e sem variável) vai para a Caixa e preserva o chat
+  const cartaoSessao = page.locator('#vista-caixa [data-sessao]').first();
+  if (await cartaoSessao.count()) {
+    await cartaoSessao.click();
+    await page.waitForSelector('#conversa:not([hidden]) .comp-texto', { timeout: 5000 });
+    const taChatAoLado = page.locator('#conversa .comp-texto').first();
+    await taChatAoLado.fill('rascunho-chat-ao-lado');
+
+    // 1) Ideia sem variável (via menu "..." -> Usar agora na Caixa)
+    await page.click('#aba-ideias');
+    await page.waitForSelector('#vista-ideias li[data-ideia-id="fab_plano-do-dia-caixa-e-agenda"]', { timeout: 5000 });
+    const linSemVar = page.locator('#vista-ideias li[data-ideia-id="fab_plano-do-dia-caixa-e-agenda"]');
+    await linSemVar.locator('details.id-menu > summary').click();
+    await linSemVar.locator('button[data-acao="usar-agora"]').click();
+    await page.waitForSelector('#vista-caixa:not([hidden])', { timeout: 5000 });
+    const valCaixaSemVar = await page.locator('#vista-caixa textarea.compor-texto').first().inputValue();
+    const valChatSemVar = await taChatAoLado.inputValue();
+    const focoSemVar = await page.evaluate(() => document.activeElement && document.activeElement.id);
+    conferir(valCaixaSemVar.includes('e-mails'), 'Chat ao lado: ideia sem variável preenche rascunho da Caixa');
+    conferir(valChatSemVar === 'rascunho-chat-ao-lado', `Chat ao lado: compositor do chat permanece intacto (${valChatSemVar})`);
+    conferir(focoSemVar === 'compor-texto', `Chat ao lado: foco vai para o compositor da Caixa (${focoSemVar})`);
+
+    // 2) Ideia com variável (via Drawer -> Usar agora -> Inserir no rascunho)
+    await page.click('#aba-ideias');
+    await page.waitForSelector('#vista-ideias button[data-abrir-detalhe="fab_dossie-rapido-de-prospect"]', { timeout: 5000 });
+    await page.click('#vista-ideias button[data-abrir-detalhe="fab_dossie-rapido-de-prospect"]');
+    await page.waitForSelector('dialog.id-detalhe[open] button[data-acao="detalhe-usar"]', { timeout: 5000 });
+    await page.click('dialog.id-detalhe button[data-acao="detalhe-usar"]');
+    await page.waitForSelector('dialog[open] input[name="empresa_ou_lead"]', { timeout: 5000 });
+    const temSeletorChat = await page.locator('dialog[open] select[aria-label="Onde inserir o rascunho"]').count();
+    conferir(temSeletorChat === 0, 'Chat ao lado: modal de variáveis não oferece desvio para o chat aberto');
+    await page.fill('dialog[open] input[name="empresa_ou_lead"]', 'Empresa Caixa');
+    await page.click('dialog[open] button[data-acao="inserir-rascunho"]');
+    await page.waitForSelector('#vista-caixa:not([hidden])', { timeout: 5000 });
+    const valCaixaComVar = await page.locator('#vista-caixa textarea.compor-texto').first().inputValue();
+    const valChatComVar = await taChatAoLado.inputValue();
+    conferir(valCaixaComVar.includes('Empresa Caixa'), 'Chat ao lado: ideia com variável preenche rascunho da Caixa');
+    conferir(valChatComVar === 'rascunho-chat-ao-lado', 'Chat ao lado: compositor do chat segue intacto após ideia com variável');
+
+    // Fecha o chat aberto ao lado para continuar o restante da suíte no estado limpo
+    const btFecharConv = page.locator('#conversa button[data-acao="fechar"], #conversa button[aria-label="Fechar conversa"]').first();
+    if (await btFecharConv.count()) await btFecharConv.click();
+  }
+
   // Atalho contextual na Caixa (botão Ideias + paleta / com ?incluir_ideias=1)
   const btIdeiasCaixa = await page.locator('#vista-caixa button[data-acao="abrir-ideias"]').isVisible();
   conferir(btIdeiasCaixa, 'Caixa: botão sutil "Ideias" disponível no compositor');

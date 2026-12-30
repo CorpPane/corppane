@@ -1470,3 +1470,377 @@ async fn achados_revisao_1784_rotinas_cb3_cota_e_slug_mcp() {
         "falhas 503 não devem consumir cota 5/h"
     );
 }
+
+async fn ligar_no_falso_ideias(
+    srv: &std::sync::Arc<servico::Srv>,
+    no_id: &str,
+    dono: &str,
+    ultimo_no_estado: Option<Value>,
+    handler: impl Fn(&str, &Value) -> Value + Send + Sync + 'static,
+) -> std::sync::Arc<std::sync::Mutex<Vec<Value>>> {
+    let reg = json!({
+        "no": no_id,
+        "chave_publica": "kpub-ideias-teste",
+        "impressao_digital": servico::util::sha256_hex(no_id.as_bytes()),
+        "dono": dono,
+        "autorizados": [],
+        "estado": "ativo",
+        "maquina": format!("maq-{no_id}"),
+        "usuario": dono,
+        "criado_em": servico::util::agora(),
+        "ultimo_no_estado": ultimo_no_estado,
+    });
+    srv.banco.gravar(servico::banco::NOS, no_id, &reg).unwrap();
+    servico::agentes_contas::garantir_no_em_nos_usuarios_so(srv, no_id)
+        .await
+        .unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ftx, frx) = tokio::sync::watch::channel(false);
+    let con = std::sync::Arc::new(servico::Conexao {
+        no: no_id.to_owned(),
+        geracao: 1,
+        saida: tx,
+        pendentes: Default::default(),
+        fechada: frx,
+        compativel: true,
+    });
+    servico::travar(&srv.conexoes).insert(no_id.to_owned(), con.clone());
+    let pedidos = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ped_c = pedidos.clone();
+    tokio::spawn(async move {
+        let _manter = ftx;
+        while let Some(msg) = rx.recv().await {
+            let servico::Saida::Texto(txt) = msg else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+                continue;
+            };
+            ped_c.lock().unwrap().push(v.clone());
+            let id = v["id"].as_str().unwrap_or_default().to_owned();
+            let nome = v["nome"].as_str().unwrap_or_default();
+            let mut env = handler(nome, &v);
+            env["id"] = json!(id);
+            if let Some(p) = servico::travar(&con.pendentes).remove(&id) {
+                let _ = p.resposta.send(env);
+            }
+        }
+    });
+    pedidos
+}
+
+async fn inserir_conta_teste(
+    pool: &sqlx::SqlitePool,
+    conta_id: &str,
+    dono: &str,
+    provedor: &str,
+    estado_tecnico: &str,
+    no_id: Option<&str>,
+    perfil_nome: Option<&str>,
+    agora: i64,
+) {
+    let dhash = servico::util::sha256_hex(format!("des-{conta_id}").as_bytes());
+    sqlx::query(
+        "INSERT INTO agentes_contas \
+         (conta_id, escopo_conta, dono_pessoa, provedor, tipo, variante, apelido, quem_usa, \
+          estado_tecnico, pausada, estado_conta, motivo_estado, ciclo, \
+          identificacao_mascarada, criada_por, desafio_tipo, desafio_hash, etag, \
+          criada_em, conectada_em, atualizada_em) \
+         VALUES (?1, 'pessoal', ?2, ?3, 'login_assinatura', '', ?4, 'dono', \
+                 ?5, 0, ?5, '', 'vigente', 'a•••@exemplo.com', ?2, \
+                 'titular_reauth', ?6, ?7, ?8, ?8, ?8)",
+    )
+    .bind(conta_id)
+    .bind(dono)
+    .bind(provedor)
+    .bind(format!("Conta {conta_id}"))
+    .bind(estado_tecnico)
+    .bind(&dhash)
+    .bind(format!("etag-{conta_id}"))
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    if let (Some(no), Some(perf)) = (no_id, perfil_nome) {
+        sqlx::query(
+            "INSERT INTO agentes_contas_perfis \
+             (conta_id, no_id, perfil_nome, origem, estado_local, conduzido_por, criado_em, atualizado_em) \
+             VALUES (?1, ?2, ?3, 'importado_pasta', 'pronto', ?4, ?5, ?5)",
+        )
+        .bind(conta_id)
+        .bind(no)
+        .bind(perf)
+        .bind(dono)
+        .bind(agora)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn brainstorming_escolhe_no_e_agente_com_conta_elegivel_sem_falhar_nenhuma_elegivel() {
+    // 1) Mesmo nó: `claude` limitado (5h) e outro `claude` com `login_vencido`, enquanto
+    //    `antigravity` está ativo e pronto -> brainstorming pula `claude` e abre com `antigravity`.
+    {
+        let amb = subir().await;
+        let pool = amb.nucleo.pool_nucleo();
+        let agora = servico::util::agora_unix();
+        let estado_no = json!({
+            "agentes": [
+                { "agente": "claude", "instalado": true },
+                { "agente": "antigravity", "instalado": true }
+            ]
+        });
+        let peds = ligar_no_falso_ideias(
+            &amb.srv,
+            "no-ideias-1",
+            "ana",
+            Some(estado_no),
+            |nome, v| match nome {
+                "sessao.abrir" => json!({
+                    "v": 1, "tipo": "resposta", "ok": true,
+                    "resultado": {
+                        "sessao": "sess-brain-ag-1",
+                        "agente": v["dados"]["agente"],
+                        "perfil": v["dados"]["perfil"]
+                    }
+                }),
+                "sessao.enviar" => json!({
+                    "v": 1, "tipo": "resposta", "ok": true,
+                    "resultado": { "situacao": "entregue_agora", "item": "it-1" }
+                }),
+                _ => json!({ "v": 1, "tipo": "resposta", "ok": true, "resultado": {} }),
+            },
+        )
+        .await;
+
+        inserir_conta_teste(
+            pool,
+            "ct_cl_lim_1",
+            "ana",
+            "claude",
+            "ativa",
+            Some("no-ideias-1"),
+            Some("p-cl-lim"),
+            agora,
+        )
+        .await;
+        inserir_conta_teste(
+            pool,
+            "ct_cl_venc_1",
+            "ana",
+            "claude",
+            "login_vencido",
+            Some("no-ideias-1"),
+            Some("p-cl-venc"),
+            agora,
+        )
+        .await;
+        let grupo_claude = servico::agentes_catalogo::CatalogoAgentes::global()
+            .resolver_grupo_cota("claude", None);
+        sqlx::query(
+            "INSERT INTO agentes_cotas_estado \
+             (escopo_conta, dono_pessoa, provedor, conta_id, grupo_cota, estado_conta, estado_grupo, \
+              uso_5h_pct, volta_5h_em, volta_efetiva_em, medido_em, atualizado_em) \
+             VALUES ('pessoal', 'ana', 'claude', 'ct_cl_lim_1', ?1, 'ativa', 'limitado_5h', \
+                     100.0, ?2, ?2, ?3, ?3)",
+        )
+        .bind(&grupo_claude)
+        .bind(agora + 3600)
+        .bind(agora)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        inserir_conta_teste(
+            pool,
+            "ct_ag_ok_1",
+            "ana",
+            "antigravity",
+            "ativa",
+            Some("no-ideias-1"),
+            Some("p-ag-ok"),
+            agora,
+        )
+        .await;
+
+        let r = pedir(
+            amb.porta,
+            "POST",
+            "/api/v1/ideias/brainstorming",
+            &mutar(TOK_ANA),
+            Some(&json!({ "esfera": "empresa", "area": "trabalho", "foco": "Testar failover agente" }).to_string()),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            201,
+            "esperava 201 com antigravity: {:?}",
+            r.json()
+        );
+        assert_eq!(r.json()["sessao_id"], "sess-brain-ag-1");
+
+        let aberturas: Vec<Value> = peds
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v["nome"] == "sessao.abrir")
+            .cloned()
+            .collect();
+        assert_eq!(aberturas.len(), 1);
+        assert_eq!(aberturas[0]["dados"]["agente"], "antigravity");
+        assert_eq!(aberturas[0]["dados"]["perfil"], "p-ag-ok");
+    }
+
+    // 2) Dois nós: `no-a-sem-conta` vem antes alfabeticamente mas não tem conta real elegível;
+    //    `no-z-pronto` está ligado à área e tem conta real de `codex` -> escolhe `no-z-pronto` + `codex`.
+    {
+        let amb = subir().await;
+        let pool = amb.nucleo.pool_nucleo();
+        let agora = servico::util::agora_unix();
+        let peds_a = ligar_no_falso_ideias(&amb.srv, "no-a-sem-conta", "ana", None, |_, _| {
+            json!({
+                "v": 1, "tipo": "resposta", "ok": false,
+                "erro": { "codigo": "contrato.campo_invalido", "mensagem": "falta /perfil", "detalhes": { "campo": "/perfil" } }
+            })
+        })
+        .await;
+        let peds_z =
+            ligar_no_falso_ideias(&amb.srv, "no-z-pronto", "ana", None, |nome, v| match nome {
+                "sessao.abrir" => json!({
+                    "v": 1, "tipo": "resposta", "ok": true,
+                    "resultado": {
+                        "sessao": "sess-brain-no-z",
+                        "agente": v["dados"]["agente"],
+                        "perfil": v["dados"]["perfil"]
+                    }
+                }),
+                "sessao.enviar" => json!({
+                    "v": 1, "tipo": "resposta", "ok": true,
+                    "resultado": { "situacao": "entregue_agora", "item": "it-z" }
+                }),
+                _ => json!({ "v": 1, "tipo": "resposta", "ok": true, "resultado": {} }),
+            })
+            .await;
+
+        sqlx::query(
+            "INSERT INTO nos_areas (no_id, area_id, raiz_no, teto_sessoes, ligado_por, ligado_em, atualizado_em) \
+             VALUES ('no-z-pronto', 'trabalho', ?1, NULL, 'ana', ?2, ?2)",
+        )
+        .bind(amb.raiz_trabalho.to_string_lossy().as_ref())
+        .bind(agora)
+        .execute(pool)
+        .await
+        .unwrap();
+
+        // `claude` cadastrado mas sem perfil em nenhum nó (módulo ativo -> 422 se escolhido)
+        inserir_conta_teste(
+            pool,
+            "ct_cl_sem_perf",
+            "ana",
+            "claude",
+            "ativa",
+            None,
+            None,
+            agora,
+        )
+        .await;
+        // `codex` com conta real pronta em `no-z-pronto`
+        inserir_conta_teste(
+            pool,
+            "ct_codex_z",
+            "ana",
+            "codex",
+            "ativa",
+            Some("no-z-pronto"),
+            Some("p-codex-z"),
+            agora,
+        )
+        .await;
+
+        let r = pedir(
+            amb.porta,
+            "POST",
+            "/api/v1/ideias/brainstorming",
+            &mutar(TOK_ANA),
+            Some(&json!({ "esfera": "empresa", "area": "trabalho" }).to_string()),
+        )
+        .await;
+        assert_eq!(r.status, 201, "esperava 201 em no-z-pronto: {:?}", r.json());
+        assert_eq!(r.json()["sessao_id"], "sess-brain-no-z");
+        assert!(
+            peds_a.lock().unwrap().is_empty(),
+            "no-a-sem-conta não deve nem ser chamado quando no-z-pronto tem conta real"
+        );
+        let aberturas_z: Vec<Value> = peds_z
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v["nome"] == "sessao.abrir")
+            .cloned()
+            .collect();
+        assert_eq!(aberturas_z.len(), 1);
+        assert_eq!(aberturas_z[0]["dados"]["agente"], "codex");
+        assert_eq!(aberturas_z[0]["dados"]["perfil"], "p-codex-z");
+    }
+
+    // 3) Fallback em tempo de abertura: sem módulo de contas ativo, o motor recusa `claude` por
+    //    `/perfil` ausente (422 conta.nenhuma_elegivel) e aceita `antigravity` -> avança e abre 201.
+    {
+        let amb = subir().await;
+        let estado_no = json!({
+            "agentes": [
+                { "agente": "claude", "instalado": true },
+                { "agente": "antigravity", "instalado": true }
+            ]
+        });
+        let peds = ligar_no_falso_ideias(&amb.srv, "no-fallback-rt", "ana", Some(estado_no), |nome, v| {
+            match nome {
+                "sessao.abrir" if v["dados"]["agente"] == "claude" => json!({
+                    "v": 1, "tipo": "resposta", "ok": false,
+                    "erro": { "codigo": "contrato.campo_invalido", "mensagem": "falta /perfil", "detalhes": { "campo": "/perfil" } }
+                }),
+                "sessao.abrir" => json!({
+                    "v": 1, "tipo": "resposta", "ok": true,
+                    "resultado": {
+                        "sessao": "sess-brain-fb-rt",
+                        "agente": v["dados"]["agente"]
+                    }
+                }),
+                "sessao.enviar" => json!({
+                    "v": 1, "tipo": "resposta", "ok": true,
+                    "resultado": { "situacao": "entregue_agora", "item": "it-rt" }
+                }),
+                _ => json!({ "v": 1, "tipo": "resposta", "ok": true, "resultado": {} }),
+            }
+        })
+        .await;
+
+        let r = pedir(
+            amb.porta,
+            "POST",
+            "/api/v1/ideias/brainstorming",
+            &mutar(TOK_ANA),
+            Some(&json!({ "esfera": "empresa", "area": "trabalho" }).to_string()),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            201,
+            "esperava fallback runtime 201: {:?}",
+            r.json()
+        );
+        assert_eq!(r.json()["sessao_id"], "sess-brain-fb-rt");
+        let agentes_tentados: Vec<String> = peds
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v["nome"] == "sessao.abrir")
+            .filter_map(|v| v["dados"]["agente"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(agentes_tentados, vec!["claude", "antigravity"]);
+    }
+}

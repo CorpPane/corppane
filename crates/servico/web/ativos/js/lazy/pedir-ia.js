@@ -38,9 +38,9 @@ function contextoArea() {
  * Abre a Caixa e pré-preenche o compositor com `texto` sanitizado.
  * Nada é enviado automaticamente: a pessoa revisa e envia quando quiser.
  */
-export function pedirPraIa(texto) {
+export function pedirPraIa(texto, { maxLen = 2000 } = {}) {
   if (!logado() || !podeEscrever()) return false;
-  const limpo = textoLimpoParaPedido(texto, 2000);
+  const limpo = textoLimpoParaPedido(texto, maxLen);
   if (!limpo) return false;
 
   emitir('navegar', { vista: 'caixa', pedido: limpo });
