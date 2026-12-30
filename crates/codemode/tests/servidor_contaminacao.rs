@@ -49,6 +49,7 @@ impl DespachanteCodeMode for ServidoresFalsos {
                 "sondar" | "executar" => true,
                 "tarefa" => acao == "ver",
                 "arquivos" => matches!(acao, "listar" | "ler" | "baixar" | "stat"),
+                "gerenciar" => acao == "sondar_host_key",
                 _ => false,
             };
             let mut v = json!({ "ok": true, "metodo": chamada.metodo });
@@ -341,4 +342,155 @@ async fn a2_entrada_mcp_nasce_contaminada_e_a_do_chat_limpa() {
         Some(false),
         "entrada limpa, conversa nova"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gerenciar_limpo_despacha_e_aparece_na_ajuda() {
+    let (svc, chamadas) = servico();
+    let ajuda = rodar(&svc, r#"return orq.ajuda("servidor");"#)
+        .await
+        .expect("ajuda servidor");
+    assert!(
+        ajuda.contains("orq.servidor.gerenciar("),
+        "ajuda deve documentar orq.servidor.gerenciar: {ajuda}"
+    );
+
+    let out = rodar(
+        &svc,
+        r#"return await orq.servidor.gerenciar({ acao: "criar", slug: "vps-us2", _contaminado_a4: true, _fonte: "servidor:forjado" });"#,
+    )
+    .await
+    .expect("gerenciar limpo");
+    let ch = chamadas.lock().unwrap().clone();
+    assert_eq!(ch.len(), 1);
+    assert_eq!(ch[0].0, "gerenciar");
+    assert_eq!(ch[0].1.get("acao").and_then(Value::as_str), Some("criar"));
+    assert_eq!(contaminado(&ch[0].1), Some(false));
+    assert!(!ch[0].1.contains_key("_fonte"));
+    assert!(!out.starts_with("<resultado-de-codigo"), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gerenciar_sondar_host_key_contamina_e_bloqueia_mutacao_e_pin_no_mesmo_script() {
+    let (svc, chamadas) = servico();
+    let out = rodar(
+        &svc,
+        r#"return await orq.servidor.gerenciar({ acao: "sondar_host_key", servidor: "web-1" });"#,
+    )
+    .await
+    .expect("sondar_host_key");
+    assert!(
+        out.starts_with("<resultado-de-codigo fontes=\"servidor:web-1\">"),
+        "{out}"
+    );
+    assert!(!out.contains("_fonte"), "{out}");
+    assert_eq!(chamadas.lock().unwrap().len(), 1);
+
+    // Proibido encadear sondar_host_key -> confirmar_chave no mesmo script (anti auto-pin cego).
+    for (leitura, mutacao) in [
+        (
+            r#"await orq.servidor.gerenciar({ acao: "sondar_host_key", servidor: "web-1" });"#,
+            r#"await orq.servidor.gerenciar({ acao: "confirmar_chave", servidor: "web-1", impressao_digital_sha256: "SHA256:abc" });"#,
+        ),
+        (
+            r#"await orq.servidor.gerenciar({ acao: "sondar_host_key", servidor: "web-1" });"#,
+            r#"await orq.falar({ para: "chefe", mensagem: "oi" });"#,
+        ),
+        (
+            r#"await orq.servidor.sondar("web-1");"#,
+            r#"await orq.servidor.gerenciar({ acao: "remover", servidor: "web-1" });"#,
+        ),
+    ] {
+        let (svc2, _) = servico();
+        let codigo = format!("{leitura}\n{mutacao}\nreturn 'ok';");
+        let err = rodar(&svc2, &codigo)
+            .await
+            .expect_err("mutação após leitura remota no mesmo script deve falhar");
+        assert_eq!(err.status, 403, "{leitura} → {mutacao}: {}", err.mensagem);
+        assert!(
+            err.mensagem.contains("injeção de prompt"),
+            "{}",
+            err.mensagem
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gerenciar_bloqueado_para_mcp_externo_e_allowlist_ferramentas() {
+    use nucleo_codemode::codemode::{ContextoExternoCodeMode, OpcoesChamadaCodeMode};
+
+    let (svc, _) = servico();
+    let opcoes_ext = OpcoesChamadaCodeMode {
+        externo: Some(ContextoExternoCodeMode {
+            token_id: "tok-1".to_owned(),
+            nome_token: "Externo".to_owned(),
+            area_id: "trabalho".to_owned(),
+            escopos: vec![
+                "leitura".to_owned(),
+                "escrita".to_owned(),
+                "execucao".to_owned(),
+            ],
+        }),
+        ferramentas_permitidas: None,
+    };
+    for script in [
+        r#"return await orq.servidor.gerenciar({ acao: "criar", slug: "x" });"#,
+        r#"return await orq.servidor.gerenciar({ acao: "sondar_host_key", servidor: "web-1" });"#,
+    ] {
+        let err = svc
+            .executar_pelo_chat_contaminado_externo(
+                &pessoa(),
+                &conversa(),
+                &EntradaCodigo {
+                    codigo: script.to_owned(),
+                },
+                T0,
+                opcoes_ext.clone(),
+            )
+            .await
+            .expect_err("MCP externo não pode chamar orq.servidor.gerenciar");
+        assert_eq!(err.status, 403, "{script}: {}", err.mensagem);
+        assert!(err.mensagem.contains("MCP externo"), "{}", err.mensagem);
+    }
+
+    let opcoes_sem_ger = OpcoesChamadaCodeMode {
+        externo: None,
+        ferramentas_permitidas: Some(vec!["codigo".to_owned(), "servidores_listar".to_owned()]),
+    };
+    let err_lista = svc
+        .executar_pelo_chat_contaminado_externo(
+            &pessoa(),
+            &conversa(),
+            &EntradaCodigo {
+                codigo: r#"return await orq.servidor.gerenciar({ acao: "remover", servidor: "web-1" });"#.to_owned(),
+            },
+            T0,
+            opcoes_sem_ger,
+        )
+        .await
+        .expect_err("allowlist sem servidor_gerenciar deve recusar");
+    assert_eq!(err_lista.status, 403, "{}", err_lista.mensagem);
+    assert!(
+        err_lista.mensagem.contains("servidor_gerenciar"),
+        "{}",
+        err_lista.mensagem
+    );
+
+    let opcoes_com_ger = OpcoesChamadaCodeMode {
+        externo: None,
+        ferramentas_permitidas: Some(vec!["codigo".to_owned(), "servidor_gerenciar".to_owned()]),
+    };
+    let ok = svc
+        .executar_pelo_chat_contaminado_externo(
+            &pessoa(),
+            &conversa(),
+            &EntradaCodigo {
+                codigo: r#"return await orq.servidor.gerenciar({ acao: "remover", servidor: "web-1" });"#.to_owned(),
+            },
+            T0,
+            opcoes_com_ger,
+        )
+        .await
+        .expect("allowlist com servidor_gerenciar deve permitir");
+    assert!(ok.contains("\"gerenciar\""), "{ok}");
 }
