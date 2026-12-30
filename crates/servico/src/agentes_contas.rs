@@ -4119,8 +4119,8 @@ pub fn sanitizar_evento_antes_de_gravar(ev: &mut Value) {
     }
 }
 
-/// Processa eventos relevantes do nó (`conta.estado`, `perfil.login`, `turno.inicio`, `turno.fim`,
-/// `limite`, `sessao.estado`, `no.estado`)
+/// Processa eventos relevantes do nó (`conta.estado`, `perfil.login`, `sessao.aberta`,
+/// `turno.inicio`, `turno.fim`, `limite`, `sessao.estado`, `no.estado`)
 /// após a gravação do lote no `canal.rs` (sem segurar `srv.gravacao` nem transação de escrita).
 pub async fn processar_eventos_lote_no(srv: &Arc<Srv>, no: &str, aceitos: &[Value]) {
     let sessoes_com_limite: HashSet<&str> = aceitos
@@ -4139,6 +4139,7 @@ pub async fn processar_eventos_lote_no(srv: &Arc<Srv>, no: &str, aceitos: &[Valu
         match ev["nome"].as_str() {
             Some("conta.estado") => processar_conta_estado(srv, no, ev).await,
             Some("perfil.login") => processar_perfil_login(srv, no, ev).await,
+            Some("sessao.aberta") => processar_sessao_aberta_opcoes(srv, no, ev).await,
             Some("limite") => crate::agentes_limites::processar_evento_limite(srv, no, ev).await,
             Some("sessao.estado") => {
                 crate::agentes_limites::ao_sessao_estado(srv, no, ev, &sessoes_com_limite).await;
@@ -4162,6 +4163,115 @@ pub async fn processar_eventos_lote_no(srv: &Arc<Srv>, no: &str, aceitos: &[Valu
             }
             _ => {}
         }
+    }
+}
+
+/// Sincroniza `agentes_contas_perfis.opcoes_json` a partir dos modelos anunciados ao vivo pelo
+/// motor em `sessao.aberta` (`dados.anuncio.opcoes`). Evita que perfis medidos em versão ou
+/// rollout anterior fiquem congelados sem modelos recém-liberados pelo provedor (ex.: rollout
+/// server-side de `gemini-helium` mantendo a mesma CLI) e passem a ser recusados como
+/// `modelo_nao_oferecido`. Só grava no banco quando a lista de modelos ou a versão da CLI mudam.
+pub(crate) async fn processar_sessao_aberta_opcoes(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
+    let dados = &ev["dados"];
+    let Some(agente) = dados["agente"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && crate::agentes_catalogo::provedor_valido(s))
+    else {
+        return;
+    };
+    let Some(perfil_nome) = dados["perfil"]
+        .as_str()
+        .or_else(|| dados["perfil"]["nome"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let Some(anuncio) = dados.get("anuncio").filter(|v| v.is_object()) else {
+        return;
+    };
+    let oferecidos = crate::modelos_descoberta::extrair_modelos_de_opcoes_json(anuncio);
+    if oferecidos.is_empty() {
+        return;
+    }
+    let versao_cli: String = anuncio["agente"]["versao"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("")
+        .chars()
+        .take(64)
+        .collect();
+
+    let pool = srv.banco.pool_nucleo();
+    let Ok(Some((conta_id, opcoes_atual, versao_atual))) = sqlx::query_as::<
+        _,
+        (String, String, String),
+    >(
+        "SELECT f.conta_id, f.opcoes_json, f.opcoes_versao_cli \
+           FROM agentes_contas_perfis f \
+           JOIN agentes_contas c ON c.conta_id = f.conta_id \
+          WHERE f.no_id = ?1 \
+            AND f.perfil_nome = ?2 \
+            AND c.provedor = ?3 \
+            AND c.ciclo != 'removendo' \
+            AND f.estado_local != 'removendo' \
+            AND NOT (f.estado_local = 'erro' AND f.motivo_local IN ('identidade_divergente', 'isolamento_reprovado')) \
+          LIMIT 1",
+    )
+    .bind(no_id)
+    .bind(perfil_nome)
+    .bind(agente)
+    .fetch_optional(pool)
+    .await
+    else {
+        return;
+    };
+
+    let modelos_mudaram = crate::modelos_descoberta::modelos_oferecidos_mudaram(
+        Some(opcoes_atual.as_str()),
+        &oferecidos,
+    );
+    let versao_mudou = !versao_cli.is_empty() && versao_cli != versao_atual.trim();
+    if !modelos_mudaram && !versao_mudou {
+        return;
+    }
+
+    let novo_json = if modelos_mudaram {
+        crate::modelos_descoberta::mesclar_modelos_oferecidos_em_opcoes_json(
+            Some(opcoes_atual.as_str()),
+            &oferecidos,
+        )
+        .filter(|s| s.len() <= 65_536)
+    } else {
+        None
+    };
+    if novo_json.is_none() && !versao_mudou {
+        return;
+    }
+
+    let agora = util::agora_unix();
+    let _ = sqlx::query(
+        "UPDATE agentes_contas_perfis \
+            SET opcoes_json = COALESCE(?1, opcoes_json), \
+                opcoes_medidas_em = CASE WHEN ?1 IS NOT NULL THEN ?2 ELSE opcoes_medidas_em END, \
+                opcoes_versao_cli = CASE WHEN ?3 != '' THEN ?3 ELSE opcoes_versao_cli END, \
+                atualizado_em = ?2 \
+          WHERE conta_id = ?4 AND no_id = ?5 \
+            AND estado_local != 'removendo' \
+            AND NOT (estado_local = 'erro' AND motivo_local IN ('identidade_divergente', 'isolamento_reprovado'))",
+    )
+    .bind(novo_json.as_deref())
+    .bind(agora)
+    .bind(&versao_cli)
+    .bind(&conta_id)
+    .bind(no_id)
+    .execute(pool)
+    .await;
+
+    if modelos_mudaram {
+        let _ =
+            crate::modelos_descoberta::registrar_modelos_provedor(srv, agente, &oferecidos).await;
     }
 }
 

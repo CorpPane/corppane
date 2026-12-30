@@ -985,3 +985,335 @@ async fn d5_filha_fica_no_no_da_origem_mesmo_saturado_e_raiz_continua_distribuid
     );
     assert_eq!(decisoes(&amb2).await.len(), 1);
 }
+
+/// Regressão do despacho da equipe (`orq_falar` / `orq_abrir` / `bastao`):
+/// 1) Quando `opcoes_json` está desatualizado (sem `gemini-helium`) ou a conta está limitada no nó
+///    fixado da conversa de origem (`no_de`), `DespachanteEquipeSrv::abrir_conversa` faz failover
+///    para a reserva do funcionário (`gemini-4-neon`) no próprio nó da origem sem vazar para outro
+///    nó e devolve o modelo efetivo em `ConversaAberta.modelo`.
+/// 2) Falha real de política/pasta no nó fixado NÃO faz failover silencioso.
+/// 3) Quando `sessao.aberta` chega com `dados.anuncio.opcoes` trazendo `gemini-helium`, o servidor
+///    reconcilia `agentes_contas_perfis.opcoes_json` (idempotente se nada mudar) e a próxima
+///    abertura em `antigravity/gemini-helium` passa direto sem precisar de failover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d5_despachante_failover_conta_e_sincronizacao_opcoes_em_sessao_aberta() {
+    let amb = subir().await;
+    let pool = amb.pool();
+    let agora_s = util::agora_unix();
+    let agora_ms = servico::nucleo::agora_ms();
+
+    sqlx::query(
+        "INSERT INTO auth_contas \
+         (pessoa, email, nome, papel, escopo_acesso, origem_auth, estado, criado_em, atualizado_em) \
+         VALUES (?1, ?1, 'Ana', 'usuario', 'completo', 'oidc', 'ativa', ?2, ?2) \
+         ON CONFLICT(pessoa) DO UPDATE SET estado = 'ativa', escopo_acesso = 'completo', origem_auth = 'oidc'",
+    )
+    .bind(ANA)
+    .bind(agora_s)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let mut est_a = livre();
+    est_a["politica"] = json!({
+        "valida": true,
+        "agentes_permitidos": ["claude", "antigravity"],
+        "pastas_permitidas": [&amb.pasta]
+    });
+    let log_a = ligar_no(&amb, "no-a", est_a, Jeito::Abre).await;
+    let log_b = ligar_no(&amb, "no-b", livre(), Jeito::Abre).await;
+    ligar_area(&amb, "no-a", "trabalho", &amb.pasta).await;
+    ligar_area(&amb, "no-b", "trabalho", "/srv/nob/trabalho").await;
+    casa(&amb, "trabalho", "no-a").await;
+
+    // Sessão mãe rodando em `no-a`.
+    amb.srv
+        .banco
+        .gravar(
+            SESSOES,
+            "s-origem-a",
+            &json!({
+                "sessao": "s-origem-a",
+                "no": "no-a",
+                "dono_sessao": ANA,
+                "estado": "livre",
+                "agente": "antigravity",
+                "area": "trabalho",
+                "pasta": &amb.pasta,
+                "modo": {"classe": "sem_permissao", "id": "sem-permissao"},
+            }),
+        )
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO conversas (id, email, agente, sessao, titulo, area_trabalho, cwd, criado_em, atualizado_em) \
+         VALUES (77, ?1, 'antigravity', 's-origem-a', 'Origem em no-a', 'trabalho', ?2, ?3, ?3)",
+    )
+    .bind(ANA)
+    .bind(&amb.pasta)
+    .bind(agora_ms)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Conta Antigravity pronta em `no-a`, com `opcoes_json` antigo (sem `gemini-helium`).
+    let opcoes_antigo = json!({
+        "modos": [{"id": "default", "nome": "Default"}],
+        "config": [{
+            "id": "model",
+            "category": "model",
+            "currentValue": "gemini-4-neon",
+            "options": [
+                {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+                {"value": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"}
+            ]
+        }]
+    })
+    .to_string();
+    for (cid, prov, apelido, perfil, opcoes) in [
+        (
+            "ct_ag_eq_1",
+            "antigravity",
+            "agy-1",
+            "c10-ct_ag_eq_1",
+            opcoes_antigo.as_str(),
+        ),
+        ("ct_cl_eq_1", "claude", "claude-1", "c10-ct_cl_eq_1", "{}"),
+    ] {
+        sqlx::query(
+            "INSERT INTO agentes_contas \
+             (conta_id, escopo_conta, dono_pessoa, provedor, tipo, apelido, quem_usa, \
+              estado_tecnico, pausada, estado_conta, motivo_estado, ciclo, \
+              identificacao_mascarada, criada_por, desafio_tipo, desafio_hash, etag, \
+              criada_em, conectada_em, atualizada_em) \
+             VALUES (?1, 'pessoal', ?2, ?3, 'login_assinatura', ?4, 'dono', 'ativa', 0, 'ativa', \
+                     '', 'vigente', 'a•••@exemplo.com', ?2, 'titular_reauth', ?5, 'etag-12345678', \
+                     ?6, ?6, ?6)",
+        )
+        .bind(cid)
+        .bind(ANA)
+        .bind(prov)
+        .bind(apelido)
+        .bind(util::sha256_hex(cid.as_bytes()))
+        .bind(agora_s)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO agentes_contas_perfis \
+             (conta_id, no_id, perfil_nome, origem, estado_local, conduzido_por, opcoes_json, \
+              opcoes_medidas_em, opcoes_versao_cli, criado_em, atualizado_em) \
+             VALUES (?1, 'no-a', ?2, 'importado_pasta', 'pronto', ?3, ?4, ?5, '1.5.24', ?5, ?5)",
+        )
+        .bind(cid)
+        .bind(perfil)
+        .bind(ANA)
+        .bind(opcoes)
+        .bind(agora_s - 86_400)
+        .execute(pool)
+        .await
+        .unwrap();
+        servico::agentes_contas::garantir_linhas_cota_da_conta(pool, cid)
+            .await
+            .unwrap();
+    }
+    // Claude em limite semanal ativo.
+    sqlx::query(
+        "UPDATE agentes_cotas_estado \
+            SET estado_grupo = 'limitado_semanal', uso_5h_pct = 100.0, uso_semanal_pct = 100.0, \
+                volta_semanal_em = ?1, volta_efetiva_em = ?1, ultimo_erro_codigo = 'limitado_semanal', \
+                medido_em = ?2, atualizado_em = ?2, fonte_ultima_marca = 'leitura_uso' \
+          WHERE conta_id = 'ct_cl_eq_1'",
+    )
+    .bind(agora_s + 3600)
+    .bind(agora_s)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Benchmark `copy_conteudo`: #1 gemini-helium, #2 claude/opus (limitado), #3 gemini-4-neon.
+    let ranking_copy = json!([
+        {"harness": "antigravity", "modelo": "gemini-helium", "esforco": "xhigh", "nome": "Gemini Helium", "score": 65.4, "motivo": "top1"},
+        {"harness": "claude", "modelo": "opus", "esforco": "max", "nome": "Claude Opus", "score": 64.5, "motivo": "top2"},
+        {"harness": "antigravity", "modelo": "gemini-4-neon", "esforco": "high", "nome": "Gemini 4 Neon", "score": 63.8, "motivo": "top3"}
+    ])
+    .to_string();
+    sqlx::query(
+        "INSERT INTO benchmarks (especialidade, fonte, ranking, proposta, atualizado_em) \
+         VALUES ('copy_conteudo', 'teste', ?1, '', ?2) \
+         ON CONFLICT(especialidade) DO UPDATE SET ranking = excluded.ranking, atualizado_em = excluded.atualizado_em",
+    )
+    .bind(&ranking_copy)
+    .bind(agora_ms)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let func_id: i64 = sqlx::query_scalar(
+        "INSERT INTO funcionarios \
+         (slug, nome, papel, especialidade, modo_modelo, harness, modelo, esforco, conta, \
+          fallback_harness, fallback_modelo, cwd_padrao, ativo, criado_em, atualizado_em) \
+         VALUES ('copy-exec', 'Especialista Copy', 'executor', 'copy_conteudo', 'benchmark', \
+                 'claude', 'sonnet', 'medium', '', 'antigravity', 'gemini-4-hydrogen', ?1, 1, ?2, ?2) \
+         RETURNING id",
+    )
+    .bind(&amb.pasta)
+    .bind(agora_ms)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+
+    // 1) Consulta (`orq_falar`) para @copy-exec com `gemini-helium` ausente em `opcoes_json`:
+    //    cai automaticamente para `gemini-4-neon` em `no-a` (sem vazar para `no-b`).
+    let mut p_helium = pedido(&amb, "ESTUDO-COPY-1");
+    p_helium.agente = "antigravity".to_owned();
+    p_helium.modelo = "gemini-helium".to_owned();
+    p_helium.esforco = "xhigh".to_owned();
+    p_helium.funcionario_id = Some(func_id);
+    p_helium.no_de = Some(77);
+    let r1 = amb
+        .desp
+        .abrir_conversa(p_helium)
+        .await
+        .expect("failover de abertura no despachante deve abrir em gemini-4-neon");
+    assert_eq!(r1.sessao, "s-no-a-1");
+    assert_eq!(r1.agente, "antigravity");
+    assert_eq!(r1.modelo, "gemini-4-neon");
+    assert!(aberturas(&log_b).is_empty(), "nunca vaza para no-b");
+    let ab1 = aberturas(&log_a);
+    assert_eq!(ab1.len(), 1);
+    assert_eq!(ab1[0]["dados"]["modelo"], "gemini-4-neon");
+
+    // 2) Consulta começando em `claude/opus` (conta limitada na D5 → `fixado_inelegivel` por
+    //    `!conta`): avança para `antigravity/gemini-4-neon` em `no-a`.
+    let mut p_opus = pedido(&amb, "ESTUDO-COPY-2");
+    p_opus.agente = "claude".to_owned();
+    p_opus.modelo = "opus".to_owned();
+    p_opus.esforco = "max".to_owned();
+    p_opus.funcionario_id = Some(func_id);
+    p_opus.no_de = Some(77);
+    let r2 = amb
+        .desp
+        .abrir_conversa(p_opus)
+        .await
+        .expect("failover após fixado_inelegivel(!conta) deve abrir em gemini-4-neon");
+    assert_eq!(r2.sessao, "s-no-a-2");
+    assert_eq!(r2.agente, "antigravity");
+    assert_eq!(r2.modelo, "gemini-4-neon");
+    assert!(aberturas(&log_b).is_empty());
+
+    // 3) Falha real de pasta fora da política em `no-a`: NÃO faz failover de modelo.
+    let mut p_pasta_ruim = pedido(&amb, "PASTA-PROIBIDA");
+    p_pasta_ruim.agente = "claude".to_owned();
+    p_pasta_ruim.modelo = "opus".to_owned();
+    p_pasta_ruim.cwd = "/pasta/proibida/inexistente".to_owned();
+    p_pasta_ruim.funcionario_id = Some(func_id);
+    p_pasta_ruim.no_de = Some(77);
+    let err_pasta = amb
+        .desp
+        .abrir_conversa(p_pasta_ruim)
+        .await
+        .expect_err("pasta proibida não pode fazer failover silencioso");
+    assert!(
+        err_pasta.mensagem.contains("Onde roda"),
+        "esperava erro de nó fixado/pasta, veio: {}",
+        err_pasta.mensagem
+    );
+    assert_eq!(aberturas(&log_a).len(), 2);
+
+    // 4) `sessao.aberta` chega do nó `no-a` anunciando `gemini-helium` no `anuncio.opcoes`:
+    //    `agentes_contas_perfis.opcoes_json` atualiza na hora (preservando modos), uma repetição
+    //    idêntica não regrava o banco, e a próxima abertura em `gemini-helium` passa direto.
+    let ev_aberta = json!({
+        "v": 1,
+        "tipo": "evento",
+        "nome": "sessao.aberta",
+        "sessao": "s-no-a-1",
+        "dados": {
+            "agente": "antigravity",
+            "modelo": "gemini-4-neon",
+            "perfil": {"nome": "c10-ct_ag_eq_1", "tipo": "login_no_agente"},
+            "anuncio": {
+                "agente": {"id": "antigravity", "nome": "Antigravity ACP Server", "versao": "1.5.25"},
+                "opcoes": [{
+                    "id": "model",
+                    "categoria": "model",
+                    "atual": "gemini-4-neon",
+                    "valores": [
+                        {"valor": "gemini-4-neon", "nome": "Gemini Neon"},
+                        {"valor": "gemini-helium", "nome": "Gemini Helium"},
+                        {"valor": "gemini-4-hydrogen", "nome": "Gemini Hydrogen"}
+                    ]
+                }]
+            }
+        }
+    });
+    servico::agentes_contas::processar_eventos_lote_no(
+        &amb.srv,
+        "no-a",
+        std::slice::from_ref(&ev_aberta),
+    )
+    .await;
+
+    let (op_atual, ver_atual, med_em, atu_em): (String, String, Option<i64>, i64) = sqlx::query_as(
+        "SELECT opcoes_json, opcoes_versao_cli, opcoes_medidas_em, atualizado_em \
+           FROM agentes_contas_perfis \
+          WHERE conta_id = 'ct_ag_eq_1' AND no_id = 'no-a'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(ver_atual, "1.5.25");
+    assert!(med_em.is_some_and(|t| t >= agora_s));
+    assert!(
+        servico::modelos_descoberta::perfil_oferece_modelo(
+            Some(&op_atual),
+            "antigravity",
+            "gemini-helium"
+        ),
+        "opcoes_json deveria incluir gemini-helium após sessao.aberta: {op_atual}"
+    );
+    let op_val: Value = serde_json::from_str(&op_atual).unwrap();
+    assert_eq!(op_val["modos"][0]["id"], "default");
+
+    // Repetição com o mesmo conjunto de modelos e versão: não reescreve a linha.
+    sqlx::query(
+        "UPDATE agentes_contas_perfis SET atualizado_em = ?1 \
+          WHERE conta_id = 'ct_ag_eq_1' AND no_id = 'no-a'",
+    )
+    .bind(atu_em - 10)
+    .execute(pool)
+    .await
+    .unwrap();
+    servico::agentes_contas::processar_eventos_lote_no(&amb.srv, "no-a", &[ev_aberta]).await;
+    let atu_depois: i64 = sqlx::query_scalar(
+        "SELECT atualizado_em FROM agentes_contas_perfis \
+          WHERE conta_id = 'ct_ag_eq_1' AND no_id = 'no-a'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        atu_depois,
+        atu_em - 10,
+        "sessao.aberta sem mudança real não deve regravar agentes_contas_perfis"
+    );
+
+    // Agora a consulta em `antigravity/gemini-helium` abre direto no modelo pedido.
+    let mut p_helium_ok = pedido(&amb, "ESTUDO-COPY-3");
+    p_helium_ok.agente = "antigravity".to_owned();
+    p_helium_ok.modelo = "gemini-helium".to_owned();
+    p_helium_ok.esforco = "xhigh".to_owned();
+    p_helium_ok.funcionario_id = Some(func_id);
+    p_helium_ok.no_de = Some(77);
+    let r3 = amb
+        .desp
+        .abrir_conversa(p_helium_ok)
+        .await
+        .expect("após sessao.aberta atualizar opcoes_json, gemini-helium abre direto");
+    assert_eq!(r3.sessao, "s-no-a-3");
+    assert_eq!(r3.agente, "antigravity");
+    assert_eq!(r3.modelo, "gemini-helium");
+    let ab_final = aberturas(&log_a);
+    assert_eq!(ab_final.len(), 3);
+    assert_eq!(ab_final[2]["dados"]["modelo"], "gemini-helium");
+}
