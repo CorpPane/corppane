@@ -48,10 +48,13 @@ export const IMAGEM_CI_PADRAO = "corppane-ci-local:1.99";
 export const IMAGEM_UBUNTU24 = "corppane-builder:ubuntu24-rust199";
 export const REGISTRY_VOL_PADRAO = "corppane-cargo-registry";
 export const NO_PADRAO = "principal1";
+export const CPUS_PADRAO = "8";
+export const MEMORY_PADRAO = "9g";
 export const JOBS_PADRAO = 8;
 export const TIMEOUT_SEG_PADRAO = 300;
 export const PC_WORK_PADRAO = "C:\\wt";
 export const PC_REPO_PADRAO = "projetos\\orquestrador-nucleo";
+export const TRAVA_PC_PADRAO = "C:\\wt\\_vez\\dono.txt";
 export const MAX_CMD_CHARS = 7000;
 export const LINHA_B64_CERTUTIL = 76;
 export const LINHA_B64_DELTA = 1500;
@@ -73,6 +76,9 @@ const RE_VOL = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
 const RE_IMAGEM = /^[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,160}$/;
 const RE_CARGO_ARG_SEGURO = /^[A-Za-z0-9_./:=+,-]+$/;
 const RE_CAMINHO_WIN_SEGURO = /^[A-Za-z0-9_.:\\-]+$/;
+const RE_CPUS = /^(?:[1-9]\d*(?:\.\d+)?|0\.[1-9]\d*)$/;
+const RE_MEMORY = /^[1-9]\d*[bkmgBKMG]$/;
+const RE_ASSINATURA_TRAVA = /^[A-Za-z0-9:._-]+$/;
 const RE_CMD_PERIGOSO = /["\r\n]/;
 
 export function sanitizarSlug(cru) {
@@ -113,6 +119,102 @@ export function validarCaminhoWin(valor, rotulo) {
     throw new Error(`${rotulo} inválido para cmd.exe sem aspas: ${JSON.stringify(valor)}`);
   }
   return texto;
+}
+
+export function validarCpus(valor, rotulo = "--cpus") {
+  const texto = String(valor ?? "").trim();
+  const num = Number(texto);
+  if (!RE_CPUS.test(texto) || !Number.isFinite(num) || num <= 0 || num > 64) {
+    throw new Error(`${rotulo} inválido (use número entre 0.1 e 64): ${valor}`);
+  }
+  return texto;
+}
+
+export function validarMemory(valor, rotulo = "--memory") {
+  const texto = String(valor ?? "").trim();
+  if (!RE_MEMORY.test(texto)) {
+    throw new Error(`${rotulo} inválido (use valor Docker como 9g ou 8192m): ${valor}`);
+  }
+  return texto;
+}
+
+export function validarTravaWin(valor, rotulo = "--trava") {
+  const caminho = validarCaminhoWin(valor, rotulo);
+  const idx = caminho.lastIndexOf("\\");
+  if (idx <= 0 || idx === caminho.length - 1) {
+    throw new Error(`${rotulo} deve informar pasta e arquivo (ex.: ${TRAVA_PC_PADRAO}): ${JSON.stringify(valor)}`);
+  }
+  return {
+    arquivo: caminho,
+    pasta: caminho.slice(0, idx),
+  };
+}
+
+export function resolverLimitesBuild({ cpus: cpusArg, memory: memoryArg, jobs: jobsArg } = {}) {
+  const cpus = validarCpus(cpusArg ?? CPUS_PADRAO, "--cpus");
+  const cpusNum = Number(cpus);
+  const memory = validarMemory(memoryArg ?? MEMORY_PADRAO, "--memory");
+  const maxJobsParaCpus = Math.max(1, Math.min(32, Math.ceil(cpusNum)));
+
+  let jobs;
+  if (jobsArg === undefined || jobsArg === null || jobsArg === "") {
+    jobs = Math.max(1, Math.min(32, Math.floor(cpusNum)));
+  } else {
+    const jobsTexto = String(jobsArg).trim();
+    if (!/^[1-9]\d*$/.test(jobsTexto)) {
+      throw new Error(`--jobs inválido (use 1..32): ${jobsArg}`);
+    }
+    jobs = Number.parseInt(jobsTexto, 10);
+    if (!Number.isInteger(jobs) || jobs < 1 || jobs > 32) {
+      throw new Error(`--jobs inválido (use 1..32): ${jobsArg}`);
+    }
+    if (jobs > maxJobsParaCpus) {
+      throw new Error(`--jobs (${jobs}) não pode exceder --cpus (${cpus}); informe --cpus maior ou reduza --jobs.`);
+    }
+  }
+  return { cpus, memory, jobs };
+}
+
+export function montarComandoComTrava({
+  passosPrep = [],
+  dockerCmd,
+  travaArq = TRAVA_PC_PADRAO,
+  assinaturaTrava,
+  imagensConcorrentes = [IMAGEM_UBUNTU24, IMAGEM_CI_PADRAO],
+  rotulo = "execucao docker com trava",
+}) {
+  const trava = validarTravaWin(travaArq, "--trava");
+  const assinatura = String(assinaturaTrava ?? "").trim();
+  if (!assinatura || !RE_ASSINATURA_TRAVA.test(assinatura)) {
+    throw new Error(`assinaturaTrava inválida para cmd.exe sem aspas: ${JSON.stringify(assinaturaTrava)}`);
+  }
+  const imagens = [...new Set(imagensConcorrentes.filter(Boolean))];
+  if (imagens.length === 0) {
+    throw new Error("imagensConcorrentes não pode ser vazio.");
+  }
+  for (const img of imagens) {
+    if (!RE_IMAGEM.test(img)) {
+      throw new Error(`imagem concorrente inválida: ${img}`);
+    }
+  }
+
+  const checarTrava = `(if exist ${trava.arquivo} (echo ERRO: build bloqueado - trava ocupada em ${trava.arquivo} & type ${trava.arquivo} & exit /b 1))`;
+  const checarDocker = "docker info >nul";
+  const filtrosPs = imagens.map((img) => `--filter ancestor=${img}`).join(" ");
+  const checarContainers = `(docker ps ${filtrosPs} --format {{.ID}}:{{.Names}}:{{.Image}} | findstr . && (echo ERRO: build bloqueado - container Docker de build ja ativo & exit /b 1) || ver >nul)`;
+  const adquirirTrava = `(if not exist ${trava.pasta} mkdir ${trava.pasta}) && ${checarTrava} && (>${trava.arquivo} echo:${assinatura})`;
+  const liberarSeDono = `findstr /l /c:${assinatura} ${trava.arquivo} >nul && del /f /q ${trava.arquivo} 2>nul`;
+  const executarComLiberacao = `(${dockerCmd} && ((${liberarSeDono}) & ver >nul) || ((${liberarSeDono}) & exit /b 1))`;
+
+  const cmd = [
+    checarTrava,
+    checarDocker,
+    checarContainers,
+    ...passosPrep,
+    adquirirTrava,
+    executarComLiberacao,
+  ].join(" && ");
+  return garantirComandoCmdSeguro(cmd, rotulo);
 }
 
 export function garantirComandoCmdSeguro(cmd, rotulo = "comando") {
@@ -350,7 +452,7 @@ function resolverMountGitWin(pcRepoWin) {
   return `%CD%\\${pcRepoWin}\\.git`;
 }
 
-function montarPlano(opts) {
+export function montarPlano(opts) {
   const repo = detectarRaizGit(opts.repo);
   const head = git(repo, ["rev-parse", "--short=8", "HEAD"]).trim();
   const branch = git(repo, ["rev-parse", "--abbrev-ref", "HEAD"]).trim();
@@ -380,10 +482,11 @@ function montarPlano(opts) {
   }
   const targetVol = `nck-tgt-${slug}`;
   const cargoHome = cargoHomeDaImagem(imagem, opts.cargoHome);
-  const jobs = Number.parseInt(String(opts.jobs ?? JOBS_PADRAO), 10);
-  if (!Number.isInteger(jobs) || jobs < 1 || jobs > 32) {
-    throw new Error(`--jobs inválido (use 1..32): ${opts.jobs}`);
-  }
+  const { cpus, memory, jobs } = resolverLimitesBuild({
+    cpus: opts.cpus,
+    memory: opts.memory,
+    jobs: opts.jobs,
+  });
   const timeoutSeg = Number.parseInt(String(opts.timeout ?? TIMEOUT_SEG_PADRAO), 10);
   if (!Number.isInteger(timeoutSeg) || timeoutSeg < 10 || timeoutSeg > 7200) {
     throw new Error(`--timeout inválido (use 10..7200): ${opts.timeout}`);
@@ -391,6 +494,9 @@ function montarPlano(opts) {
 
   const pcWork = validarCaminhoWin(opts.pcWork || PC_WORK_PADRAO, "--pc-work");
   const pcRepo = validarCaminhoWin(opts.pcRepo || PC_REPO_PADRAO, "--pc-repo");
+  const trava = validarTravaWin(opts.trava || TRAVA_PC_PADRAO, "--trava");
+  const assinaturaTrava = `pc-build:${slug}:${head}`;
+  const imagensConcorrentes = [...new Set([IMAGEM_UBUNTU24, IMAGEM_CI_PADRAO, imagem])];
   const pcInDir = `${pcWork}\\nck-${slug}`;
   const pcOutDir = `${pcWork}\\nck-out-${slug}`;
   const no = validarArgCmd(opts.no || NO_PADRAO, "--no");
@@ -432,10 +538,15 @@ function montarPlano(opts) {
   }
 
   const passos = [];
+  const dockerLimites = [
+    `--cpus=${cpus}`,
+    `--memory=${memory}`,
+  ];
   const dockerEnv = [
     "-e CARGO_TARGET_DIR=/t",
     `-e PC_BUILD_SLUG=${slug}`,
     `-e PC_BUILD_JOBS=${jobs}`,
+    `-e CARGO_BUILD_JOBS=${jobs}`,
     "-e PC_BUILD_EXTRAIR=1",
   ];
   const dockerMounts = [
@@ -490,12 +601,18 @@ function montarPlano(opts) {
     });
     passos.push(...prepPassos);
 
-    const cmdRun = [
-      montarCopyPartesB64(`${pcInDir}\\pc-cargo`, prepPassos.length, `${pcInDir}\\pc-cargo.b64`),
-      `certutil -decode -f ${pcInDir}\\pc-cargo.b64 ${pcInDir}\\pc-cargo.sh >nul`,
-      `docker run --rm ${dockerMounts.join(" ")} ${dockerEnv.join(" ")} ${imagem} sh /in/pc-cargo.sh ${modo}${extras.length ? ` ${extras.join(" ")}` : ""}`,
-    ].join(" && ");
-    garantirComandoCmdSeguro(cmdRun, "execucao docker (ponte)");
+    const dockerCmd = `docker run --rm ${dockerLimites.join(" ")} ${dockerMounts.join(" ")} ${dockerEnv.join(" ")} ${imagem} sh /in/pc-cargo.sh ${modo}${extras.length ? ` ${extras.join(" ")}` : ""}`;
+    const cmdRun = montarComandoComTrava({
+      passosPrep: [
+        montarCopyPartesB64(`${pcInDir}\\pc-cargo`, prepPassos.length, `${pcInDir}\\pc-cargo.b64`),
+        `certutil -decode -f ${pcInDir}\\pc-cargo.b64 ${pcInDir}\\pc-cargo.sh >nul`,
+      ],
+      dockerCmd,
+      travaArq: trava.arquivo,
+      assinaturaTrava,
+      imagensConcorrentes,
+      rotulo: "execucao docker (ponte)",
+    });
 
     passos.push({
       titulo: `Build PC (${modo}) · ${slug}`,
@@ -594,18 +711,24 @@ function montarPlano(opts) {
     const refFetch = opts.ref && opts.ref.startsWith("origin/") ? opts.ref.slice("origin/".length) : "main";
     validarArgCmd(refFetch, "refFetch");
 
-    const prepararDirsSeUnico = !precisaStaging ? [initDirs] : [];
+    const prepararDirsSeUnico = !precisaStaging ? [`(${initDirs})`] : [];
     const prepararRunnerCmd = runnerIgualNaBase
       ? `git -C ${pcRepo} show ${baseCommit}:scripts/pc-cargo.sh > ${pcInDir}\\pc-cargo.sh`
       : `${montarCopyPartesB64(`${pcInDir}\\pc-cargo`, totalPartesRunner, `${pcInDir}\\pc-cargo.b64`)} && certutil -decode -f ${pcInDir}\\pc-cargo.b64 ${pcInDir}\\pc-cargo.sh >nul`;
 
-    const cmdRun = [
-      ...prepararDirsSeUnico,
-      `(git -C ${pcRepo} cat-file -e ${baseCommit} 2>nul || git -C ${pcRepo} fetch origin ${refFetch})`,
-      prepararRunnerCmd,
-      `docker run --rm ${dockerMounts.join(" ")} ${dockerEnv.join(" ")} ${imagem} sh /in/pc-cargo.sh ${modo}${extras.length ? ` ${extras.join(" ")}` : ""}`,
-    ].join(" && ");
-    garantirComandoCmdSeguro(cmdRun, "execucao docker (git/delta)");
+    const dockerCmd = `docker run --rm ${dockerLimites.join(" ")} ${dockerMounts.join(" ")} ${dockerEnv.join(" ")} ${imagem} sh /in/pc-cargo.sh ${modo}${extras.length ? ` ${extras.join(" ")}` : ""}`;
+    const cmdRun = montarComandoComTrava({
+      passosPrep: [
+        ...prepararDirsSeUnico,
+        `(git -C ${pcRepo} cat-file -e ${baseCommit} 2>nul || git -C ${pcRepo} fetch origin ${refFetch})`,
+        prepararRunnerCmd,
+      ],
+      dockerCmd,
+      travaArq: trava.arquivo,
+      assinaturaTrava,
+      imagensConcorrentes,
+      rotulo: "execucao docker (git/delta)",
+    });
 
     passos.push({
       titulo: `Build PC (${modo}) · ${slug} @ ${head}`,
@@ -640,7 +763,11 @@ function montarPlano(opts) {
     cargoHome,
     targetVol,
     registryVol,
+    cpus,
+    memory,
     jobs,
+    trava: trava.arquivo,
+    assinaturaTrava,
     timeoutSeg,
     pcInDir,
     pcOutDir,
@@ -669,7 +796,7 @@ export function montarComandoLimpar(slugCru, pcWorkCru = PC_WORK_PADRAO, apagarV
   return garantirComandoCmdSeguro(cmd, "limpar");
 }
 
-function parsearArgs(argv) {
+export function parsearArgs(argv) {
   const sep = argv.indexOf("--");
   const proprios = sep >= 0 ? argv.slice(0, sep) : argv;
   const extras = sep >= 0 ? argv.slice(sep + 1) : [];
@@ -687,8 +814,11 @@ function parsearArgs(argv) {
   };
 
   for (let i = inicio; i < proprios.length; i++) {
-    const k = proprios[i];
+    const raw = proprios[i];
+    const eq = raw.indexOf("=");
+    const k = eq > 0 && raw.startsWith("--") ? raw.slice(0, eq) : raw;
     const prox = () => {
+      if (eq > 0 && raw.startsWith("--")) return raw.slice(eq + 1);
       if (i + 1 >= proprios.length) throw new Error(`Opção ${k} exige um valor.`);
       return proprios[++i];
     };
@@ -727,8 +857,17 @@ function parsearArgs(argv) {
       case "--registry-vol":
         opts.registryVol = prox();
         break;
+      case "--cpus":
+        opts.cpus = prox();
+        break;
+      case "--memory":
+        opts.memory = prox();
+        break;
       case "--jobs":
         opts.jobs = prox();
+        break;
+      case "--trava":
+        opts.trava = prox();
         break;
       case "--timeout":
         opts.timeout = prox();
@@ -758,7 +897,7 @@ function parsearArgs(argv) {
         opts.saida = prox();
         break;
       default:
-        throw new Error(`Opção desconhecida: ${k}. Use --help.`);
+        throw new Error(`Opção desconhecida: ${raw}. Use --help.`);
     }
   }
   return opts;
@@ -779,7 +918,10 @@ Opções do subcomando plano:
   --imagem <ref>             Imagem Docker (padrão: ${IMAGEM_CI_PADRAO})
   --ubuntu24                 Atalho para ${IMAGEM_UBUNTU24} (glibc 2.39, sem clippy/rustfmt)
   --registry-vol <vol>       Volume de registry compartilhado (padrão: ${REGISTRY_VOL_PADRAO})
-  --jobs <N>                 CARGO_BUILD_JOBS (padrão: ${JOBS_PADRAO})
+  --cpus <N>                 Limite --cpus do container Docker (padrão: ${CPUS_PADRAO})
+  --memory <M>               Limite --memory do container Docker (padrão: ${MEMORY_PADRAO})
+  --jobs <N>                 PC_BUILD_JOBS / CARGO_BUILD_JOBS (padrão: coerente com --cpus, ${JOBS_PADRAO})
+  --trava <caminho>          Arquivo de trava única no PC (padrão: ${TRAVA_PC_PADRAO})
   --timeout <seg>            timeoutSeg da tarefa pesada (padrão: ${TIMEOUT_SEG_PADRAO})
   --transporte <auto|ponte|delta|git>  Transporte do código (padrão: auto)
   --pasta-entradas <dir>     Pasta da ponte de arquivos na VPS (para transporte ponte)
@@ -841,7 +983,26 @@ function rodarAutoteste() {
   assert(cmdLimparSemVol.endsWith("ver >nul"), "limpar sem volume termina com exit 0");
   assert(passosB64[0].esperarSeg === 30, "esperarSeg <= 30 em passo leve");
 
-  console.log("autoteste pc-build.mjs: PASSOU (9/9)");
+  const limPadrao = resolverLimitesBuild();
+  assert(limPadrao.cpus === CPUS_PADRAO && limPadrao.memory === MEMORY_PADRAO && limPadrao.jobs === JOBS_PADRAO, "limites padrão");
+  const lim4 = resolverLimitesBuild({ cpus: "4", memory: "6g" });
+  assert(lim4.cpus === "4" && lim4.memory === "6g" && lim4.jobs === 4, "jobs coerente com --cpus");
+
+  const cmdComTrava = montarComandoComTrava({
+    passosPrep: ["echo prep"],
+    dockerCmd: "docker run --rm --cpus=8 --memory=9g corppane-ci-local:1.99 sh /in/pc-cargo.sh check",
+    travaArq: TRAVA_PC_PADRAO,
+    assinaturaTrava: "pc-build:teste:12345678",
+    imagensConcorrentes: [IMAGEM_UBUNTU24, IMAGEM_CI_PADRAO],
+  });
+  assert(!cmdComTrava.includes('"'), "comando com trava sem aspas duplas");
+  assert(cmdComTrava.includes("if exist C:\\wt\\_vez\\dono.txt"), "verifica dono.txt");
+  assert(cmdComTrava.includes(`--filter ancestor=${IMAGEM_UBUNTU24}`), "verifica corppane-builder ativo");
+  assert(cmdComTrava.includes("--cpus=8 --memory=9g"), "inclui --cpus e --memory");
+  assert(cmdComTrava.includes(">C:\\wt\\_vez\\dono.txt echo:pc-build:teste:12345678"), "adquire dono.txt");
+  assert(cmdComTrava.includes("findstr /l /c:pc-build:teste:12345678 C:\\wt\\_vez\\dono.txt >nul && del /f /q C:\\wt\\_vez\\dono.txt 2>nul"), "libera dono.txt apenas se ainda dono");
+
+  console.log("autoteste pc-build.mjs: PASSOU (12/12)");
 }
 
 function main() {
@@ -909,7 +1070,8 @@ function main() {
   console.log(`  imagem:     ${plano.imagem} (CARGO_HOME=${plano.cargoHome})`);
   console.log(`  target:     ${plano.targetVol}:/t (CARGO_TARGET_DIR=/t)`);
   console.log(`  registry:   ${plano.registryVol}:${plano.cargoHome}/registry`);
-  console.log(`  jobs:       ${plano.jobs} · timeout: ${plano.timeoutSeg}s`);
+  console.log(`  limites:    --cpus=${plano.cpus} --memory=${plano.memory} · jobs: ${plano.jobs} · timeout: ${plano.timeoutSeg}s`);
+  console.log(`  trava PC:   ${plano.trava} (${plano.assinaturaTrava})`);
   console.log(`  transporte: ${JSON.stringify(plano.transporte)}`);
   if (plano.notaPonte) console.log(`  aviso:      ${plano.notaPonte}`);
   console.log(`  saídas PC:  ${plano.pcOutDir} (build.log, resumo.json${plano.modo === "release" ? ", bin/, SHA256SUMS" : ""})`);
