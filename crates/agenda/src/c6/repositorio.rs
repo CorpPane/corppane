@@ -16024,6 +16024,7 @@ struct RotinaSoPonteRow {
     modo: String,
     cron: String,
     fuso: String,
+    ligada: i64,
     teto_min: i64,
     cwd: String,
     comando: String,
@@ -16046,6 +16047,7 @@ impl_from_row_sqlite!(RotinaSoPonteRow {
     modo,
     cron,
     fuso,
+    ligada,
     teto_min,
     cwd,
     comando,
@@ -16234,7 +16236,7 @@ pub(crate) async fn sincronizar_rotina_so_shell_tx(
     }
 
     let Some(r) = sqlx::query_as::<_, RotinaSoPonteRow>(
-        "SELECT id, email, slug, nome, descricao, modo, cron, fuso, teto_min, cwd, \
+        "SELECT id, email, slug, nome, descricao, modo, cron, fuso, ligada, teto_min, cwd, \
                 comando, gate_cmd, executar_em, area_trabalho, rodando_desde, proposta, \
                 aprov_em, aprov_por, aprov_selo \
            FROM rotinas_so WHERE id = ?1",
@@ -16563,7 +16565,8 @@ pub(crate) async fn sincronizar_rotina_so_shell_tx(
         Some(
             s @ ("conta_suspensa" | "conta_so_apps" | "area_arquivada" | "sem_acesso_area"),
         ) => s,
-        _ => "manual",
+        _ if r.ligada != 0 => "manual",
+        _ => "",
     };
     let dono_motor_eff = item_prev
         .as_ref()

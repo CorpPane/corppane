@@ -521,12 +521,13 @@ async fn proposta_entra_no_a6_ao_aprovar_espelho_nao_fura_n3_e_bloqueia_via_rote
             .await?;
     assert_eq!(ligada_apos_alt, 0);
 
-    // 4) Disparo manual no legado é recusado com 409 e não grava rotina-*.json na fila morta
+    // 4) Disparo manual encaminha ao motor novo A6 (503 no stub HostMinimo) e nunca grava
+    // rotina-*.json na fila legada morta
     let err = svc
         .disparar_manual(&leo, rid, T0_MS + 3_000)
         .await
-        .expect_err("disparo legado de rotina shell em banco C6 deve recusar");
-    assert_eq!(err.status, 409);
+        .expect_err("disparo manual de rotina shell em banco C6 deve recusar sem cair na fila legada");
+    assert_eq!(err.status, 503);
     let fila_dir = tmp.path().join("dados").join("fila").join(PESSOA);
     let tem_arquivos_fila = fila_dir
         .exists()
