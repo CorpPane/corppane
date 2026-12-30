@@ -6024,7 +6024,15 @@ impl Sessao {
                     });
                     let ev = self.ev(
                         "sessao.info",
-                        json!({"entrar_ja": {"item": item.item, "turno": turno_id, "origem": item.origem}}),
+                        json!({
+                            "entrar_ja": {
+                                "item": item.item,
+                                "turno": turno_id,
+                                "origem": item.origem,
+                                "texto": item.texto,
+                                "anexos": item.anexos,
+                            }
+                        }),
                     );
                     let reg = Self::reg_resultado(chave.as_deref(), "sessao.enviar", conteudo, &r);
                     self.gravar_com(vec![ev], |t| match &reg {
@@ -7732,7 +7740,15 @@ impl Sessao {
                 });
                 let ev_info = self.ev(
                     "sessao.info",
-                    json!({"entrar_ja": {"item": item_id, "turno": turno_id, "origem": origem_item}}),
+                    json!({
+                        "entrar_ja": {
+                            "item": item_id,
+                            "turno": turno_id,
+                            "origem": origem_item,
+                            "texto": &item_removido.texto,
+                            "anexos": &item_removido.anexos,
+                        }
+                    }),
                 );
                 let ev_fila = self.ev_fila();
                 let reg = Self::reg_resultado(chave.as_deref(), "fila.promover", conteudo, &r);
@@ -11998,6 +12014,20 @@ mod testes {
         assert_eq!(r_inj["injetado"], true);
         assert_eq!(s.d.fila.len(), 1);
         assert_eq!(s.d.fila[0].item, "i-1");
+        let evs_inj: Vec<Value> = m
+            .arm
+            .eventos_desde(0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|(_, b)| serde_json::from_slice::<Value>(&b).unwrap())
+            .collect();
+        let ev_ej = evs_inj
+            .iter()
+            .rev()
+            .find(|e| e["nome"] == "sessao.info" && e["dados"]["entrar_ja"]["item"] == "i-2")
+            .expect("sessao.info com entrar_ja gravado");
+        assert_eq!(ev_ej["dados"]["entrar_ja"]["texto"], "urgente");
+        assert_eq!(ev_ej["dados"]["entrar_ja"]["origem"], "pessoa");
         let mut rx_cli = h_inj.await.unwrap();
 
         // 3. Corrida de fim de turno: `_session/steering` devolve `outcome: "promptRequired"` ->
@@ -12090,7 +12120,62 @@ mod testes {
         assert_eq!(r_env["situacao"], "na_fila");
         assert_eq!(r_env["prioridade"], "furar_fila");
         assert_eq!(r_env["fallback_de"], "entrar_ja");
-        let _rx_cli = h_env.await.unwrap();
+        let mut rx_cli = h_env.await.unwrap();
+
+        // 6. `sessao.enviar` com `origem: "colega"` e `prioridade: "entrar_ja"` (retorno de chat)
+        //    injeta via `_session/steering` preservando o prefixo de origem e grava o texto em `sessao.info`.
+        let p_col = pendentes.clone();
+        let h_col = tokio::spawn(async move {
+            let txt = rx_cli.recv().await.unwrap();
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            assert_eq!(v["metodo"], acp::METODO_STEERING);
+            assert_eq!(v["params"]["_meta"]["origem"], "colega");
+            assert_eq!(v["params"]["_meta"]["prioridade"], "entrar_ja");
+            let blocos = v["params"]["prompt"].as_array().unwrap();
+            assert!(
+                blocos[0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("[origem: colega. Não é palavra de uma pessoa.]"),
+                "prefixo de colega obrigatório: {blocos:?}"
+            );
+            assert_eq!(blocos[1]["text"], "[RETORNO de filha] pronto");
+            let req_id = v["req_id"].as_u64().unwrap();
+            let tx = p_col.lock().unwrap().remove(&req_id).unwrap();
+            let _ = tx.send(Ok(json!({"outcome": "injected"})));
+            rx_cli
+        });
+        let (tx_col, rx_col) = oneshot::channel();
+        let _ = s
+            .tratar_msg(Msg::Enviar {
+                dados: json!({"texto": "[RETORNO de filha] pronto", "origem": "colega", "prioridade": "entrar_ja"}),
+                chave: None,
+                r: tx_col,
+            })
+            .await;
+        let r_col = rx_col.await.unwrap().unwrap();
+        assert_eq!(r_col["situacao"], "entregue_agora");
+        assert_eq!(r_col["prioridade"], "entrar_ja");
+        assert_eq!(r_col["injetado"], true);
+        let item_col = r_col["item"].as_str().unwrap().to_owned();
+        let evs_col: Vec<Value> = m
+            .arm
+            .eventos_desde(0, 200)
+            .unwrap()
+            .into_iter()
+            .map(|(_, b)| serde_json::from_slice::<Value>(&b).unwrap())
+            .collect();
+        let ev_col = evs_col
+            .iter()
+            .rev()
+            .find(|e| e["nome"] == "sessao.info" && e["dados"]["entrar_ja"]["item"] == item_col)
+            .expect("sessao.info entrar_ja do retorno");
+        assert_eq!(ev_col["dados"]["entrar_ja"]["origem"], "colega");
+        assert_eq!(
+            ev_col["dados"]["entrar_ja"]["texto"],
+            "[RETORNO de filha] pronto"
+        );
+        let _rx_cli = h_col.await.unwrap();
 
         drop(s);
         drop(m);

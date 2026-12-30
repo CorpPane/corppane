@@ -3327,3 +3327,233 @@ async fn t4447_pergunta_passa_pelo_freio_por_par_uma_pendente_e_resposta_nao_rep
     assert_ne!(pid2, pid);
     assert_eq!(enviados_para(&log, &s_a).len(), 2);
 }
+
+async fn post_api_json(porta: u16, caminho: &str, tok: &str, corpo: &Value) -> Resp {
+    let dados = serde_json::to_string(corpo).unwrap();
+    let s = format!(
+        "POST {caminho} HTTP/1.1\r\nHost: 127.0.0.1:{porta}\r\nConnection: close\r\nContent-Length: {}\r\nAuthorization: Bearer {tok}\r\nOrigin: https://tela.exemplo\r\nContent-Type: application/json\r\n\r\n",
+        dados.len()
+    );
+    let mut c = TcpStream::connect(("127.0.0.1", porta)).await.unwrap();
+    c.write_all(s.as_bytes()).await.unwrap();
+    c.write_all(dados.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), c.read_to_end(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let i = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(buf.len());
+    let cabeca = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
+    let status = cabeca
+        .lines()
+        .next()
+        .and_then(|l| l.split(' ').nth(1))
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(0);
+    let resto = buf.get(i + 4..).unwrap_or_default().to_vec();
+    let corpo = if cabeca.contains("transfer-encoding: chunked") {
+        desfazer_chunked(&resto)
+    } else {
+        resto
+    };
+    Resp { status, corpo }
+}
+
+/// Retornos de chats (`retorno` pelo dreno ou `final: true` e `resposta_pergunta`) saem com
+/// `prioridade: "entrar_ja"` e `origem: "colega"`, enquanto mensagens/perguntas comuns mantêm
+/// a prioridade padrão (omitida). `sessao.info` com `entrar_ja` também ganha `de_conversa`, e
+/// a rota HTTP valida `/prioridade`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retornos_de_chats_usam_entrar_ja_e_sessao_info_anota_de_conversa() {
+    let amb = subir().await;
+    let log = ligar_no(&amb, "no-ana", ANA, "s-ana").await;
+    let s_a = abrir_sessao(&amb, "PEDIDO-A", None).await;
+    let a = conversa(&amb, &s_a, "A", None).await;
+    let s_b = abrir_sessao(&amb, "PEDIDO-B", Some(a)).await;
+    let b = conversa(&amb, &s_b, "B", Some(a)).await;
+    token_mcp(&amb, TOK_MCP_A, a);
+    token_mcp(&amb, TOK_MCP_B, b);
+
+    let envios_cmd = |sessao: &str| -> Vec<Value> {
+        comandos(&log, "sessao.enviar")
+            .into_iter()
+            .filter(|c| c["dados"]["sessao"] == sessao)
+            .collect()
+    };
+
+    // 1. Mensagem normal (espera_resposta) não leva prioridade.
+    let r = chamar(
+        &amb,
+        TOK_MCP_A,
+        "orq_mandar",
+        json!({"conversa": b, "mensagem": "Confere o relatório", "espera_resposta": true}),
+    )
+    .await;
+    assert!(!r.deu_erro(), "{}", r.texto());
+    let para_b = envios_cmd(&s_b);
+    assert_eq!(para_b.len(), 1);
+    assert_eq!(para_b[0]["dados"]["origem"], "colega");
+    assert!(
+        para_b[0]["dados"].get("prioridade").is_none(),
+        "mensagem comum não deve mandar prioridade: {}",
+        para_b[0]["dados"]
+    );
+
+    // 2. Retorno entregue pelo dreno (`devolver_retornos_pendentes`) leva `prioridade: "entrar_ja"`.
+    turno(
+        &amb,
+        &s_b,
+        "turno.inicio",
+        json!({"turno": "t1", "origem": "colega"}),
+    )
+    .await;
+    resposta_do_agente(&amb, &s_b, "no-ana", "Relatório conferido.", 91_001).await;
+    turno(
+        &amb,
+        &s_b,
+        "turno.fim",
+        json!({"turno": "t1", "motivo": "fim"}),
+    )
+    .await;
+    let depois = servico::nucleo::agora_ms() + 60_000;
+    assert_eq!(
+        amb.nucleo
+            .equipe
+            .devolver_retornos_pendentes(depois)
+            .await
+            .unwrap(),
+        1
+    );
+    let para_a = envios_cmd(&s_a);
+    assert_eq!(para_a.len(), 1);
+    assert_eq!(para_a[0]["dados"]["origem"], "colega");
+    assert_eq!(para_a[0]["dados"]["prioridade"], "entrar_ja");
+    let texto_retorno = para_a[0]["dados"]["texto"].as_str().unwrap().to_owned();
+    assert!(texto_retorno.starts_with("[RETORNO de "), "{texto_retorno}");
+
+    // 3. `sessao.info` com `entrar_ja` ganha `de_conversa` ao ser gravado pelo canal.
+    let evs = gravar_e_reler(
+        &amb,
+        &s_a,
+        vec![ev_no(
+            &s_a,
+            10,
+            "sessao.info",
+            json!({
+                "entrar_ja": {
+                    "item": "it-ret-1",
+                    "turno": "t-ativo",
+                    "origem": "colega",
+                    "texto": texto_retorno,
+                }
+            }),
+        )],
+    );
+    let ej_ev = evs
+        .iter()
+        .find(|e| e["nome"] == "sessao.info" && e["dados"]["entrar_ja"]["item"] == "it-ret-1")
+        .expect("sessao.info entrar_ja gravado");
+    assert_eq!(
+        ej_ev["dados"]["entrar_ja"]["de_conversa"]["tipo"], "retorno",
+        "{ej_ev}"
+    );
+
+    // 4. Retorno direto com `final: true` também leva `prioridade: "entrar_ja"`.
+    let r = chamar(
+        &amb,
+        TOK_MCP_A,
+        "orq_mandar",
+        json!({"conversa": b, "mensagem": "Segunda rodada", "espera_resposta": true}),
+    )
+    .await;
+    assert!(!r.deu_erro(), "{}", r.texto());
+    turno(
+        &amb,
+        &s_b,
+        "turno.inicio",
+        json!({"turno": "t2", "origem": "colega"}),
+    )
+    .await;
+    let r = chamar(
+        &amb,
+        TOK_MCP_B,
+        "orq_mandar",
+        json!({"para": "mae", "mensagem": "Segunda rodada concluída.", "final": true}),
+    )
+    .await;
+    assert!(!r.deu_erro(), "{}", r.texto());
+    let para_a = envios_cmd(&s_a);
+    assert_eq!(para_a.len(), 2);
+    assert_eq!(para_a[1]["dados"]["origem"], "colega");
+    assert_eq!(para_a[1]["dados"]["prioridade"], "entrar_ja");
+
+    // 5. Pergunta da filha (num turno novo) vai com prioridade padrão; resposta da mãe (`resposta_pergunta`) vai com `entrar_ja`.
+    turno(
+        &amb,
+        &s_b,
+        "turno.fim",
+        json!({"turno": "t2", "motivo": "fim"}),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    turno(
+        &amb,
+        &s_b,
+        "turno.inicio",
+        json!({"turno": "t3", "origem": "pessoa"}),
+    )
+    .await;
+    let v = ficar_esperando(&amb, TOK_MCP_B, "Aguardo a mãe escolher entre A e B").await;
+    assert!(v["pergunta_a_mae"]["troca"].as_i64().is_some(), "{v}");
+    let para_a = envios_cmd(&s_a);
+    assert_eq!(para_a.len(), 3);
+    assert!(
+        para_a[2]["dados"].get("prioridade").is_none(),
+        "pergunta não deve levar prioridade entrar_ja: {}",
+        para_a[2]["dados"]
+    );
+    let r = chamar(
+        &amb,
+        TOK_MCP_A,
+        "orq_mandar",
+        json!({"conversa": b, "mensagem": "Escolha A."}),
+    )
+    .await;
+    assert!(!r.deu_erro(), "{}", r.texto());
+    let para_b = envios_cmd(&s_b);
+    let resp_perg = para_b.last().unwrap();
+    assert!(
+        resp_perg["dados"]["texto"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("[RESPOSTA À PERGUNTA de "),
+        "{resp_perg}"
+    );
+    assert_eq!(resp_perg["dados"]["origem"], "colega");
+    assert_eq!(resp_perg["dados"]["prioridade"], "entrar_ja");
+
+    // 6. Rota HTTP valida `/prioridade` (400 em valor inválido) e repassa `entrar_ja` ao nó.
+    let bad = post_api_json(
+        amb.porta,
+        &format!("/api/v1/sessoes/{s_a}/mensagens"),
+        "tok-cea-ana-0123456789abcdef",
+        &json!({"texto": "teste", "prioridade": "invalida"}),
+    )
+    .await;
+    assert_eq!(bad.status, 400, "{}", String::from_utf8_lossy(&bad.corpo));
+
+    let ok = post_api_json(
+        amb.porta,
+        &format!("/api/v1/sessoes/{s_a}/mensagens"),
+        "tok-cea-ana-0123456789abcdef",
+        &json!({"texto": "urgente da pessoa", "prioridade": "entrar_ja"}),
+    )
+    .await;
+    assert_eq!(ok.status, 200, "{}", String::from_utf8_lossy(&ok.corpo));
+    let ultimo_a = envios_cmd(&s_a).pop().unwrap();
+    assert_eq!(ultimo_a["dados"]["origem"], "pessoa");
+    assert_eq!(ultimo_a["dados"]["prioridade"], "entrar_ja");
+}

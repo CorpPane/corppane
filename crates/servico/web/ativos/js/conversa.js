@@ -990,6 +990,23 @@ export class Conversa {
           const por = { servidor: 'pelo portal', reserva: 'pela reserva', agente: 'pelo agente', motor: 'pelo motor' }[d.quem_mudou] || '';
           this.novoItem({ tipo: 'nota', texto: `Ajuste da sessão: ${mudou.join(', ')} ${por}`.trim() }, aoVivo);
         }
+        if (d.entrar_ja && typeof d.entrar_ja === 'object' && typeof d.entrar_ja.texto === 'string' && d.entrar_ja.texto.length) {
+          const ej = d.entrar_ja;
+          const chave = ej.item ? `entrar_ja:${ej.item}` : undefined;
+          if (!chave || !this.porChave.has(chave)) {
+            this.novoItem({
+              tipo: 'pedido',
+              chave,
+              turno: ej.turno || env.turno || this.turnoAtivo,
+              texto: txt(ej.texto),
+              origem: ej.origem || 'pessoa',
+              anexos: ej.anexos,
+              hora: env.hora,
+              entrouNoTurno: true,
+              deInicio: true,
+            }, aoVivo);
+          }
+        }
         atualizarSessao(this.sessao, { titulo: this.info.titulo });
         this.cabecalhoSujo(aoVivo);
         break;
@@ -1319,6 +1336,7 @@ export class Conversa {
     if (it.tipo === 'pedido') {
       const meta = h('div.balao-meta');
       if (it.origem && it.origem !== 'pessoa') meta.append(h('span.selo.vez', `origem: ${txt(it.origem)}`));
+      if (it.entrouNoTurno) meta.append(h('span.selo', 'entrou no turno'));
       for (const a of Array.isArray(it.anexos) ? it.anexos : []) meta.append(h('span.selo', txt(a.nome) || txt(a.caminho) || txt(a.tipo, 'anexo')));
       if (it.hora) meta.append(h('time', { datetime: it.hora }, horaCurta(it.hora)));
       limpar(el, it.texto, meta);

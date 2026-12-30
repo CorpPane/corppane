@@ -60,7 +60,7 @@ use nucleo_equipe::bastao::{
 };
 use nucleo_equipe::trocas::{
     ConversaAberta, DespachanteConversas, FutAbrir, FutEnviar, PedidoAbrirConversa,
-    PedidoEnviarConversa,
+    PedidoEnviarConversa, RemetenteConversa,
 };
 use nucleo_fundacao::Recusa;
 use nucleo_redesenho::equipe_conversa::{FutEquipe, PortaMotorSubchat};
@@ -1897,6 +1897,32 @@ async fn abrir_subchat(
     Ok(res["sessao"].as_str().unwrap_or_default().to_owned())
 }
 
+/// Prioridade de entrega no `sessao.enviar` (contrato, revisão 5: `CONV-16, 17`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrioridadeEntrega {
+    /// Padrão: entra no fim da fila quando a sessão está ocupada (omite o campo no pedido).
+    Normal,
+    /// Retornos de chats (`retorno` e `resposta_pergunta`): injeta no turno ativo quando o
+    /// agente suporta (`_session/steering` / `injecao_no_turno`) ou cai limpo em `furar_fila`.
+    EntrarJa,
+}
+
+impl PrioridadeEntrega {
+    fn como_str(self) -> Option<&'static str> {
+        match self {
+            Self::Normal => None,
+            Self::EntrarJa => Some("entrar_ja"),
+        }
+    }
+}
+
+fn eh_retorno_de_chat(de: Option<&RemetenteConversa>) -> bool {
+    matches!(
+        de.and_then(|d| d.tipo.as_deref()),
+        Some("retorno" | "resposta_pergunta")
+    )
+}
+
 /// `sessao.enviar` como colega na sessão da pessoa (recusa tipada fora do núcleo). O texto
 /// sai sem nenhuma imitação da marca das palavras da pessoa.
 async fn enviar_texto(
@@ -1906,23 +1932,44 @@ async fn enviar_texto(
     texto: &str,
     chave: Option<&str>,
 ) -> Result<(), Recusa> {
-    enviar_texto_dizendo(srv, email, sessao, texto, chave)
+    enviar_texto_com_prioridade(srv, email, sessao, texto, chave, PrioridadeEntrega::Normal).await
+}
+
+async fn enviar_texto_com_prioridade(
+    srv: &Arc<Srv>,
+    email: &str,
+    sessao: &str,
+    texto: &str,
+    chave: Option<&str>,
+    prioridade: PrioridadeEntrega,
+) -> Result<(), Recusa> {
+    enviar_texto_dizendo_com_prioridade(srv, email, sessao, texto, chave, prioridade)
         .await
         .map(|_| ())
 }
 
 /// [`enviar_texto`] dizendo se o nó só guardou a mensagem numa fila parada de propósito
 /// (`true`: nada roda até alguém soltar a fila; P-2 do motor).
-async fn enviar_texto_dizendo(
+async fn enviar_texto_dizendo_com_prioridade(
     srv: &Arc<Srv>,
     email: &str,
     sessao: &str,
     texto: &str,
     chave: Option<&str>,
+    prioridade: PrioridadeEntrega,
 ) -> Result<bool, Recusa> {
     let a = ator_servico(srv, email)?;
     let texto = neutralizar_marca_reservada(texto);
-    enviar_com_origem_dizendo(srv, &a, OrigemEntrega::Colega, sessao, &texto, chave).await
+    enviar_com_origem_dizendo(
+        srv,
+        &a,
+        OrigemEntrega::Colega,
+        sessao,
+        &texto,
+        chave,
+        prioridade,
+    )
+    .await
 }
 
 /// O único ponto que monta o `sessao.enviar` do despachante. A origem é a pedida e tem de
@@ -1936,9 +1983,17 @@ async fn enviar_com_origem(
     texto: &str,
     chave: Option<&str>,
 ) -> Result<(), Recusa> {
-    enviar_com_origem_dizendo(srv, a, origem, sessao, texto, chave)
-        .await
-        .map(|_| ())
+    enviar_com_origem_dizendo(
+        srv,
+        a,
+        origem,
+        sessao,
+        texto,
+        chave,
+        PrioridadeEntrega::Normal,
+    )
+    .await
+    .map(|_| ())
 }
 
 /// [`enviar_com_origem`] dizendo se o nó só guardou a mensagem numa fila parada de propósito
@@ -1950,6 +2005,7 @@ async fn enviar_com_origem_dizendo(
     sessao: &str,
     texto: &str,
     chave: Option<&str>,
+    prioridade: PrioridadeEntrega,
 ) -> Result<bool, Recusa> {
     if (origem == OrigemEntrega::Pessoa) != a.humano() {
         return Err(Recusa::proibido(
@@ -1957,7 +2013,10 @@ async fn enviar_com_origem_dizendo(
         ));
     }
     sessao_da_pessoa(srv, a, sessao)?;
-    let corpo = json!({"texto": texto, "origem": origem.como_str()});
+    let mut corpo = json!({"texto": texto, "origem": origem.como_str()});
+    if let Some(p) = prioridade.como_str() {
+        corpo["prioridade"] = json!(p);
+    }
     match api::enviar_na_sessao(srv, a, sessao, &corpo, &com_chave(chave)).await {
         Ok(v) => Ok(api::guardado_em_fila_parada(&v)),
         Err(r) => {
@@ -2066,15 +2125,21 @@ async fn enviar_conversa_do_pedido(
         &pedido.texto,
         pedido.de.as_ref(),
     );
+    let prioridade = if eh_retorno_de_chat(pedido.de.as_ref()) {
+        PrioridadeEntrega::EntrarJa
+    } else {
+        PrioridadeEntrega::Normal
+    };
     let guardada = com_prazo(
         prazo_comando(srv),
         "O envio à conversa",
-        enviar_texto_dizendo(
+        enviar_texto_dizendo_com_prioridade(
             srv,
             &pedido.email,
             &pedido.sessao,
             &pedido.texto,
             Some(&chave),
+            prioridade,
         ),
     )
     .await?;
@@ -2266,6 +2331,7 @@ async fn repassar_fala_da_pessoa(
             &v.filha_sessao,
             &texto_enviado,
             Some(&chave),
+            PrioridadeEntrega::Normal,
         ),
     )
     .await?;
@@ -2489,9 +2555,11 @@ async fn entregar_retorno_com_posse(
     .fetch_optional(pool)
     .await
     .map_err(|e| Recusa::erro_interno(format!("erro ao ler quem devolve: {e}")))?;
-    let quem = match nomes.unwrap_or((None, None)) {
-        (Some(s), _) if !s.is_empty() => format!("@{s}"),
-        (_, Some(t)) if !t.trim().is_empty() => t,
+    let (slug_func, titulo_dest) = nomes.unwrap_or((None, None));
+    let slug_limpo = slug_func.filter(|s| !s.is_empty());
+    let quem = match (slug_limpo.as_deref(), titulo_dest) {
+        (Some(s), _) => format!("@{s}"),
+        (None, Some(t)) if !t.trim().is_empty() => t,
         _ => format!("conversa #{}", r.destino_conversa_id.unwrap_or(r.id)),
     };
     let rot = if r.tipo == "subchat" {
@@ -2518,11 +2586,35 @@ async fn entregar_retorno_com_posse(
         &cortar_chars(&r.resposta, TETO_RESPOSTA_ENTREGUE, true),
         "",
     );
+    let de_retorno = RemetenteConversa {
+        conversa_id: r.destino_conversa_id,
+        troca: Some(r.id),
+        tipo: Some("retorno".to_owned()),
+        espera_resposta: Some(false),
+        funcionario_slug: slug_limpo,
+        titulo: Some(quem.clone()),
+        assunto: Some(r.assunto.clone()),
+        ..RemetenteConversa::default()
+    };
+    crate::nucleo::origem::registrar(
+        srv,
+        email,
+        Some(sessao_mae),
+        &texto,
+        Some(&de_retorno),
+    );
     let chave = chave_de_envio(email, mae_conversa_id, sessao_mae, &texto);
     let envio = com_prazo(
         prazo_comando(srv),
         "O envio do retorno da filha",
-        enviar_texto(srv, email, sessao_mae, &texto, Some(&chave)),
+        enviar_texto_com_prioridade(
+            srv,
+            email,
+            sessao_mae,
+            &texto,
+            Some(&chave),
+            PrioridadeEntrega::EntrarJa,
+        ),
     )
     .await;
     match envio {

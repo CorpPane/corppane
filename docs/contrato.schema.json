@@ -596,6 +596,7 @@
         "anexos": { "type": "array", "items": { "$ref": "#/$defs/anexo" } },
         "origem": { "$ref": "#/$defs/origem" },
         "modo": { "$ref": "#/$defs/pedido_modo" },
+        "prioridade": { "$ref": "#/$defs/prioridade_envio" },
         "lembrete_proprio": { "type": "boolean", "description": "Lembrete que a própria conversa deixou. Só tem efeito com origem rotina e o valor true: passa em agente sem rotinas_suportadas que tenha lembrete_proprio_suportado. Só o servidor o põe, na entrega do agendado" }
       }
     },
@@ -863,7 +864,18 @@
         "esforco": { "type": "string" },
         "quem_mudou": { "enum": ["servidor", "reserva", "agente", "motor"] },
         "origem": { "enum": ["permitir_sempre", "pedido_de_troca", "retomada"], "description": "P-22: de onde veio a troca de modo (permitir sempre num pedido de escrita, pedido de troca de modo respondido por pessoa, ou volta ao modo da abertura na retomada)" },
-        "pedido": { "$ref": "#/$defs/id", "description": "P-22: o pedido de permissão cujo permitir sempre ligou o modo" }
+        "pedido": { "$ref": "#/$defs/id", "description": "P-22: o pedido de permissão cujo permitir sempre ligou o modo" },
+        "entrar_ja": {
+          "type": "object",
+          "required": ["item", "turno", "origem"],
+          "properties": {
+            "item": { "$ref": "#/$defs/id" },
+            "turno": { "$ref": "#/$defs/id" },
+            "origem": { "$ref": "#/$defs/origem" },
+            "texto": { "type": "string" },
+            "anexos": { "type": "array", "items": { "$ref": "#/$defs/anexo" } }
+          }
+        }
       }
     },
     "ev_turno_inicio": {
