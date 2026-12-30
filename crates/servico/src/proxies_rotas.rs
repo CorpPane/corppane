@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Extension, Path as AxumPath, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use base64::Engine as _;
@@ -62,12 +62,14 @@ use crate::nucleo::{NucleoDominio, ok_json, recusa_para_erro};
 use crate::seguranca::{Credencial, Identidade};
 use crate::{Srv, travar};
 
-/// Lista fechada das 12 rotas `/api/v1/conexoes/proxies*`.
+/// Lista fechada das 14 rotas `/api/v1/conexoes/proxies*`.
 pub const ROTAS_PROXIES: &[(&str, &str)] = &[
     ("GET", "/api/v1/conexoes/proxies"),
     ("POST", "/api/v1/conexoes/proxies"),
+    ("POST", "/api/v1/conexoes/proxies/exportar"),
     ("PATCH", "/api/v1/conexoes/proxies/{id}"),
     ("DELETE", "/api/v1/conexoes/proxies/{id}"),
+    ("POST", "/api/v1/conexoes/proxies/{id}/credenciais"),
     ("POST", "/api/v1/conexoes/proxies/{id}/testar"),
     ("POST", "/api/v1/conexoes/proxies/testar-todos"),
     ("DELETE", "/api/v1/conexoes/proxies/tuneis/{tunel_id}"),
@@ -115,6 +117,10 @@ pub fn rotas() -> Router<Arc<Srv>> {
             get(listar_rota).post(criar_rota),
         )
         .route(
+            "/api/v1/conexoes/proxies/exportar",
+            post(exportar_proxies_rota),
+        )
+        .route(
             "/api/v1/conexoes/proxies/testar-todos",
             post(testar_todos_rota),
         )
@@ -139,6 +145,10 @@ pub fn rotas() -> Router<Arc<Srv>> {
         .route(
             "/api/v1/conexoes/proxies/{id}",
             patch(atualizar_rota).delete(remover_rota),
+        )
+        .route(
+            "/api/v1/conexoes/proxies/{id}/credenciais",
+            post(credenciais_proxy_rota),
         )
         .route("/api/v1/conexoes/proxies/{id}/testar", post(testar_um_rota))
 }
@@ -2866,6 +2876,651 @@ async fn fechar_tunel_rota(
     res.unwrap_or_else(|e| e.into_response())
 }
 
+// ------------------------------------------------------------------ credenciais e exportação (admin)
+
+fn ok_json_sem_cache(v: Value) -> Result<Response, ErroApi> {
+    let mut r = ok_json(v)?;
+    r.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, private"),
+    );
+    r.headers_mut()
+        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    r.headers_mut().insert(
+        header::VARY,
+        HeaderValue::from_static("Cookie, Authorization"),
+    );
+    Ok(r)
+}
+
+fn formatar_host_porta(host: &str, porta: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{porta}")
+    } else {
+        format!("{host}:{porta}")
+    }
+}
+
+/// Percent-encoding RFC 3986 para `userinfo` em URL de proxy (preserva unreserved).
+fn codificar_userinfo(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn montar_url_proxy(
+    protocolo: &str,
+    host: &str,
+    porta: u16,
+    usuario: Option<&str>,
+    senha: Option<&str>,
+) -> String {
+    let hp = formatar_host_porta(host, porta);
+    let u = usuario.filter(|s| !s.is_empty());
+    let s = senha.filter(|s| !s.is_empty());
+    match (u, s) {
+        (Some(usr), Some(pwd)) => format!(
+            "{protocolo}://{}:{}@{hp}",
+            codificar_userinfo(usr),
+            codificar_userinfo(pwd)
+        ),
+        (Some(usr), None) => format!("{protocolo}://{}@{hp}", codificar_userinfo(usr)),
+        (None, Some(pwd)) => format!("{protocolo}://:{}@{hp}", codificar_userinfo(pwd)),
+        (None, None) => format!("{protocolo}://{hp}"),
+    }
+}
+
+fn montar_host_porta_auth(
+    host: &str,
+    porta: u16,
+    usuario: Option<&str>,
+    senha: Option<&str>,
+) -> String {
+    let hp = formatar_host_porta(host, porta);
+    let u = usuario
+        .map(|s| s.replace(['\r', '\n'], ""))
+        .filter(|s| !s.is_empty());
+    let s = senha
+        .map(|s| s.replace(['\r', '\n'], ""))
+        .filter(|s| !s.is_empty());
+    match (u.as_deref(), s.as_deref()) {
+        (Some(usr), Some(pwd)) => format!("{hp}:{usr}:{pwd}"),
+        (Some(usr), None) => format!("{hp}:{usr}"),
+        (None, Some(pwd)) => format!("{hp}::{pwd}"),
+        (None, None) => hp,
+    }
+}
+
+fn montar_auth_host_porta(
+    host: &str,
+    porta: u16,
+    usuario: Option<&str>,
+    senha: Option<&str>,
+) -> String {
+    let hp = formatar_host_porta(host, porta);
+    let u = usuario
+        .map(|s| s.replace(['\r', '\n'], ""))
+        .filter(|s| !s.is_empty());
+    let s = senha
+        .map(|s| s.replace(['\r', '\n'], ""))
+        .filter(|s| !s.is_empty());
+    match (u.as_deref(), s.as_deref()) {
+        (Some(usr), Some(pwd)) => format!("{usr}:{pwd}@{hp}"),
+        (Some(usr), None) => format!("{usr}@{hp}"),
+        (None, Some(pwd)) => format!(":{pwd}@{hp}"),
+        (None, None) => hp,
+    }
+}
+
+fn escapar_shell_simples(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
+
+fn escapar_csv_celula(s: &str, neutralizar_formula: bool) -> String {
+    let limpo = s.replace(['\r', '\n'], " ");
+    let seguro = if neutralizar_formula
+        && matches!(
+            limpo.as_bytes().first().copied(),
+            Some(b'=' | b'+' | b'-' | b'@' | b'\t')
+        ) {
+        format!("'{limpo}")
+    } else {
+        limpo
+    };
+    format!("\"{}\"", seguro.replace('"', "\"\""))
+}
+
+fn chave_env_proxy(slug: &str) -> String {
+    let mut out = String::from("PROXY_");
+    let mut prev_sep = true;
+    for ch in slug.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+            prev_sep = false;
+        } else if !prev_sep {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    while out.ends_with('_') && out.len() > 6 {
+        out.pop();
+    }
+    if out.len() == 6 {
+        out.push_str("ITEM");
+    }
+    out
+}
+
+fn valor_env_seguro(val: &str) -> String {
+    if val
+        .bytes()
+        .any(|b| b <= 0x20 || matches!(b, b'#' | b'"' | b'\'' | b'$' | b'\\' | b'`'))
+    {
+        format!("'{}'", escapar_shell_simples(val))
+    } else {
+        val.to_owned()
+    }
+}
+
+fn resolver_proto_e_porta_export(
+    p: &RegistroProxy,
+    meta: Option<&crate::proxies_provedores::MetaProvedorProxy>,
+    pref: &str,
+) -> (&'static str, u16) {
+    let ph = meta.and_then(|m| m.porta_http);
+    let ps = meta.and_then(|m| m.porta_socks);
+    match pref {
+        "http" => {
+            if let Some(porta) = ph {
+                ("http", porta)
+            } else if matches!(p.protocolo, ProtocoloProxy::Http | ProtocoloProxy::Https) {
+                (p.protocolo.as_str(), p.porta)
+            } else {
+                ("http", p.porta)
+            }
+        }
+        "socks5" => {
+            if let Some(porta) = ps {
+                ("socks5h", porta)
+            } else if matches!(
+                p.protocolo,
+                ProtocoloProxy::Socks5h | ProtocoloProxy::Socks5
+            ) {
+                (p.protocolo.as_str(), p.porta)
+            } else {
+                ("socks5h", p.porta)
+            }
+        }
+        _ => (p.protocolo.as_str(), p.porta),
+    }
+}
+
+async fn credenciais_proxy_rota(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    AxumPath(id): AxumPath<String>,
+    cab: HeaderMap,
+) -> Response {
+    let res: Result<Response, ErroApi> = async {
+        let q = quem_mutacao(&srv, &ident, &cred, &cab).await?;
+        q.exigir_admin_aparelho()?;
+        let pool = q.nucleo.bancos.nucleo.pool.clone();
+        let reg = obter_proxy_por_id_ou_slug(&pool, &id)
+            .await?
+            .ok_or_else(|| ErroApi::nao_encontrado("Proxy não encontrado."))?;
+        let mapa_meta = crate::proxies_provedores::mapa_meta_provedor_por_proxy(&pool).await?;
+        let meta = mapa_meta.get(&reg.id);
+        let auth = reg
+            .decifrar_auth(q.nucleo)
+            .map_err(|m| ErroApi::novo(503, "proxy.cofre_indisponivel", &m, false))?;
+        let usuario = auth
+            .as_ref()
+            .map(|(u, _)| u.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| reg.usuario.as_deref().filter(|s| !s.is_empty()));
+        let senha = auth
+            .as_ref()
+            .map(|(_, s)| s.expor())
+            .filter(|s| !s.is_empty());
+
+        let porta_http = meta.and_then(|m| m.porta_http).or_else(|| {
+            matches!(reg.protocolo, ProtocoloProxy::Http | ProtocoloProxy::Https)
+                .then_some(reg.porta)
+        });
+        let porta_socks = meta.and_then(|m| m.porta_socks).or_else(|| {
+            matches!(
+                reg.protocolo,
+                ProtocoloProxy::Socks5h | ProtocoloProxy::Socks5
+            )
+            .then_some(reg.porta)
+        });
+
+        let url_padrao = montar_url_proxy(
+            reg.protocolo.as_str(),
+            &reg.host,
+            reg.porta,
+            usuario,
+            senha,
+        );
+        let url_http = porta_http.map(|ph| {
+            let proto = if reg.protocolo == ProtocoloProxy::Https && ph == reg.porta {
+                "https"
+            } else {
+                "http"
+            };
+            montar_url_proxy(proto, &reg.host, ph, usuario, senha)
+        });
+        let url_socks5 = porta_socks.map(|ps| {
+            let proto = if reg.protocolo == ProtocoloProxy::Socks5 && ps == reg.porta {
+                "socks5"
+            } else {
+                "socks5h"
+            };
+            montar_url_proxy(proto, &reg.host, ps, usuario, senha)
+        });
+        let host_porta = formatar_host_porta(&reg.host, reg.porta);
+        let host_porta_auth = montar_host_porta_auth(&reg.host, reg.porta, usuario, senha);
+        let auth_host_porta = montar_auth_host_porta(&reg.host, reg.porta, usuario, senha);
+        let curl = format!(
+            "curl -x '{}' https://api.ipify.org",
+            escapar_shell_simples(&url_padrao)
+        );
+
+        let audit = json!({
+            "tipo": "proxies.credenciais.revelar",
+            "pessoa": q.pessoa(),
+            "proxy_id": reg.id,
+            "slug": reg.slug,
+            "tem_senha": reg.senha_cifrada.is_some(),
+        });
+        let s2 = srv.clone();
+        let _ = tokio::task::spawn_blocking(move || s2.banco.auditar(audit)).await;
+
+        ok_json_sem_cache(json!({
+            "ok": true,
+            "proxy": {
+                "id": reg.id,
+                "slug": reg.slug,
+                "nome": reg.nome,
+                "protocolo": reg.protocolo.as_str(),
+                "host": reg.host,
+                "porta": reg.porta,
+                "porta_http": porta_http,
+                "porta_socks": porta_socks,
+                "usuario": usuario,
+                "senha": senha,
+                "tem_senha": reg.senha_cifrada.is_some(),
+                "ultimo_ip_saida": reg.ultimo_ip_saida,
+                "pais": reg.pais,
+                "regiao": reg.regiao,
+                "origem": reg.origem.as_str(),
+                "formatos": {
+                    "url": url_padrao,
+                    "url_http": url_http,
+                    "url_socks5": url_socks5,
+                    "host_porta": host_porta,
+                    "host_porta_auth": host_porta_auth,
+                    "auth_host_porta": auth_host_porta,
+                    "curl": curl,
+                },
+            },
+        }))
+    }
+    .await;
+    res.unwrap_or_else(|e| e.into_response())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpoExportarProxies {
+    #[serde(default)]
+    ids: Option<Vec<String>>,
+    #[serde(default)]
+    formato: Option<String>,
+    #[serde(default)]
+    protocolo: Option<String>,
+    #[serde(default)]
+    incluir_senhas: Option<bool>,
+    #[serde(default)]
+    apenas_habilitados: Option<bool>,
+    #[serde(default)]
+    apenas_conectados: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+enum FormatoExportProxy {
+    HostPortaAuth,
+    Url,
+    AuthHostPorta,
+    Csv,
+    Json,
+    Env,
+}
+
+impl FormatoExportProxy {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "host_porta_auth" => Some(Self::HostPortaAuth),
+            "url" => Some(Self::Url),
+            "auth_host_porta" => Some(Self::AuthHostPorta),
+            "csv" => Some(Self::Csv),
+            "json" => Some(Self::Json),
+            "env" => Some(Self::Env),
+            _ => None,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::HostPortaAuth => "host_porta_auth",
+            Self::Url => "url",
+            Self::AuthHostPorta => "auth_host_porta",
+            Self::Csv => "csv",
+            Self::Json => "json",
+            Self::Env => "env",
+        }
+    }
+}
+
+async fn exportar_proxies_rota(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    cab: HeaderMap,
+    corpo: Bytes,
+) -> Response {
+    let res: Result<Response, ErroApi> = async {
+        let q = quem_mutacao(&srv, &ident, &cred, &cab).await?;
+        q.exigir_admin_aparelho()?;
+        let req: CorpoExportarProxies = if corpo.iter().all(u8::is_ascii_whitespace) {
+            CorpoExportarProxies::default()
+        } else {
+            json_corpo(&corpo)?
+        };
+        let formato_raw = req
+            .formato
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("host_porta_auth")
+            .to_ascii_lowercase();
+        let formato = FormatoExportProxy::parse(&formato_raw).ok_or_else(|| {
+            ErroApi::invalido(
+                "Formato inválido. Use: host_porta_auth, url, auth_host_porta, csv, json ou env.",
+            )
+        })?;
+        let protocolo_pref = req
+            .protocolo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("padrao")
+            .to_ascii_lowercase();
+        if !matches!(protocolo_pref.as_str(), "padrao" | "http" | "socks5") {
+            return Err(ErroApi::invalido(
+                "Protocolo de exportação inválido. Use: padrao, http ou socks5.",
+            ));
+        }
+        if let Some(ref ids) = req.ids
+            && ids.len() > 500
+        {
+            return Err(ErroApi::invalido(
+                "Máximo de 500 proxies por exportação.",
+            ));
+        }
+        let incluir_senhas = req.incluir_senhas.unwrap_or(false);
+        let apenas_habilitados = req.apenas_habilitados.unwrap_or(false);
+        let apenas_conectados = req.apenas_conectados.unwrap_or(false);
+
+        let filtro_ids: Option<HashSet<String>> = req.ids.map(|v| {
+            v.into_iter()
+                .map(|x| x.trim().to_ascii_lowercase())
+                .filter(|x| !x.is_empty())
+                .collect()
+        });
+
+        let pool = q.nucleo.bancos.nucleo.pool.clone();
+        let todos = listar_todos_db(&pool).await?;
+        let mapa_meta = crate::proxies_provedores::mapa_meta_provedor_por_proxy(&pool).await?;
+
+        let selecionados: Vec<&RegistroProxy> = todos
+            .iter()
+            .filter(|p| {
+                if apenas_habilitados && !p.habilitado {
+                    return false;
+                }
+                if apenas_conectados && !(p.habilitado && p.estado == "conectado") {
+                    return false;
+                }
+                if let Some(ref alvos) = filtro_ids {
+                    return alvos.contains(&p.id.to_ascii_lowercase())
+                        || alvos.contains(&p.slug.to_ascii_lowercase());
+                }
+                true
+            })
+            .collect();
+
+        struct LinhaExport {
+            slug: String,
+            nome: String,
+            protocolo: String,
+            host: String,
+            porta: u16,
+            porta_http: Option<u16>,
+            porta_socks: Option<u16>,
+            usuario: Option<String>,
+            senha: Option<Segredo>,
+            ip_saida: Option<String>,
+            pais: Option<String>,
+            regiao: Option<String>,
+            estado: String,
+            origem: String,
+            url: String,
+            host_porta_auth: String,
+            auth_host_porta: String,
+        }
+
+        let mut linhas: Vec<LinhaExport> = Vec::with_capacity(selecionados.len());
+        for p in selecionados {
+            let meta = mapa_meta.get(&p.id);
+            let (proto_ef, porta_ef) = resolver_proto_e_porta_export(p, meta, &protocolo_pref);
+            let (usr_opt, pwd_opt) = if incluir_senhas {
+                let auth = p
+                    .decifrar_auth(q.nucleo)
+                    .map_err(|m| ErroApi::novo(503, "proxy.cofre_indisponivel", &m, false))?;
+                match auth {
+                    Some((u, s)) => (
+                        (!u.is_empty()).then_some(u).or_else(|| p.usuario.clone()),
+                        (!s.expor().is_empty()).then_some(s),
+                    ),
+                    None => (p.usuario.clone(), None),
+                }
+            } else {
+                (p.usuario.clone(), None)
+            };
+            let usr_ref = usr_opt.as_deref();
+            let pwd_ref = pwd_opt.as_ref().map(Segredo::expor);
+            let url = montar_url_proxy(proto_ef, &p.host, porta_ef, usr_ref, pwd_ref);
+            let host_porta_auth = montar_host_porta_auth(&p.host, porta_ef, usr_ref, pwd_ref);
+            let auth_host_porta = montar_auth_host_porta(&p.host, porta_ef, usr_ref, pwd_ref);
+            let porta_http = meta.and_then(|m| m.porta_http).or_else(|| {
+                matches!(p.protocolo, ProtocoloProxy::Http | ProtocoloProxy::Https)
+                    .then_some(p.porta)
+            });
+            let porta_socks = meta.and_then(|m| m.porta_socks).or_else(|| {
+                matches!(
+                    p.protocolo,
+                    ProtocoloProxy::Socks5h | ProtocoloProxy::Socks5
+                )
+                .then_some(p.porta)
+            });
+            linhas.push(LinhaExport {
+                slug: p.slug.clone(),
+                nome: p.nome.clone(),
+                protocolo: proto_ef.to_owned(),
+                host: p.host.clone(),
+                porta: porta_ef,
+                porta_http,
+                porta_socks,
+                usuario: usr_opt,
+                senha: pwd_opt,
+                ip_saida: p.ultimo_ip_saida.clone(),
+                pais: p.pais.clone(),
+                regiao: p.regiao.clone(),
+                estado: p.estado.clone(),
+                origem: p.origem.as_str().to_owned(),
+                url,
+                host_porta_auth,
+                auth_host_porta,
+            });
+        }
+
+        let sufixo_sec = if incluir_senhas { "-com-senhas" } else { "" };
+        let (ext, mime, conteudo) = match formato {
+            FormatoExportProxy::HostPortaAuth => (
+                "txt",
+                "text/plain; charset=utf-8",
+                linhas
+                    .iter()
+                    .map(|l| l.host_porta_auth.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            FormatoExportProxy::Url => (
+                "txt",
+                "text/plain; charset=utf-8",
+                linhas
+                    .iter()
+                    .map(|l| l.url.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            FormatoExportProxy::AuthHostPorta => (
+                "txt",
+                "text/plain; charset=utf-8",
+                linhas
+                    .iter()
+                    .map(|l| l.auth_host_porta.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            FormatoExportProxy::Csv => {
+                let mut buf = String::from(
+                    "slug,nome,protocolo,host,porta,porta_http,porta_socks,usuario,senha,ip_saida,pais,regiao,estado,origem,url\n",
+                );
+                for l in &linhas {
+                    let campos = [
+                        escapar_csv_celula(&l.slug, false),
+                        escapar_csv_celula(&l.nome, true),
+                        escapar_csv_celula(&l.protocolo, false),
+                        escapar_csv_celula(&l.host, false),
+                        l.porta.to_string(),
+                        l.porta_http.map(|v| v.to_string()).unwrap_or_default(),
+                        l.porta_socks.map(|v| v.to_string()).unwrap_or_default(),
+                        escapar_csv_celula(l.usuario.as_deref().unwrap_or(""), false),
+                        escapar_csv_celula(
+                            l.senha.as_ref().map(Segredo::expor).unwrap_or(""),
+                            false,
+                        ),
+                        escapar_csv_celula(l.ip_saida.as_deref().unwrap_or(""), false),
+                        escapar_csv_celula(l.pais.as_deref().unwrap_or(""), true),
+                        escapar_csv_celula(l.regiao.as_deref().unwrap_or(""), true),
+                        escapar_csv_celula(&l.estado, false),
+                        escapar_csv_celula(&l.origem, false),
+                        escapar_csv_celula(&l.url, false),
+                    ];
+                    buf.push_str(&campos.join(","));
+                    buf.push('\n');
+                }
+                ("csv", "text/csv; charset=utf-8", buf)
+            }
+            FormatoExportProxy::Json => {
+                let arr: Vec<Value> = linhas
+                    .iter()
+                    .map(|l| {
+                        json!({
+                            "slug": l.slug,
+                            "nome": l.nome,
+                            "protocolo": l.protocolo,
+                            "host": l.host,
+                            "porta": l.porta,
+                            "porta_http": l.porta_http,
+                            "porta_socks": l.porta_socks,
+                            "usuario": l.usuario,
+                            "senha": l.senha.as_ref().map(Segredo::expor),
+                            "ip_saida": l.ip_saida,
+                            "pais": l.pais,
+                            "regiao": l.regiao,
+                            "estado": l.estado,
+                            "origem": l.origem,
+                            "url": l.url,
+                            "host_porta_auth": l.host_porta_auth,
+                        })
+                    })
+                    .collect();
+                let txt = serde_json::to_string_pretty(&arr)
+                    .map_err(|e| ErroApi::interno(&format!("proxies exportar json: {e}")))?;
+                ("json", "application/json; charset=utf-8", txt)
+            }
+            FormatoExportProxy::Env => {
+                let mut vistos: HashMap<String, usize> = HashMap::new();
+                let mut out_linhas = Vec::with_capacity(linhas.len());
+                for l in &linhas {
+                    let base = chave_env_proxy(&l.slug);
+                    let cnt = vistos
+                        .entry(base.clone())
+                        .and_modify(|c| *c += 1)
+                        .or_insert(1);
+                    let chave = if *cnt == 1 {
+                        base
+                    } else {
+                        format!("{base}_{cnt}")
+                    };
+                    out_linhas.push(format!("{chave}={}", valor_env_seguro(&l.url)));
+                }
+                ("env", "text/plain; charset=utf-8", out_linhas.join("\n"))
+            }
+        };
+
+        let nome_arquivo = format!("proxies-corppane{sufixo_sec}.{ext}");
+        let total = linhas.len();
+
+        let audit = json!({
+            "tipo": "proxies.exportar",
+            "pessoa": q.pessoa(),
+            "formato": formato.as_str(),
+            "protocolo": protocolo_pref,
+            "inclui_senhas": incluir_senhas,
+            "total": total,
+        });
+        let s2 = srv.clone();
+        let _ = tokio::task::spawn_blocking(move || s2.banco.auditar(audit)).await;
+
+        ok_json_sem_cache(json!({
+            "ok": true,
+            "formato": formato.as_str(),
+            "protocolo": protocolo_pref,
+            "inclui_senhas": incluir_senhas,
+            "total": total,
+            "nome_arquivo": nome_arquivo,
+            "mime": mime,
+            "conteudo": conteudo,
+        }))
+    }
+    .await;
+    res.unwrap_or_else(|e| e.into_response())
+}
+
 // ------------------------------------------------------------------ túnel loopback para agentes
 
 #[allow(clippy::too_many_arguments)]
@@ -4936,6 +5591,33 @@ mod testes {
 
         assert!(parsear_url_proxy("ftp://1.1.1.1:21").is_err());
         assert!(parsear_url_proxy("socks5h://1.1.1.1").is_err());
+    }
+
+    #[test]
+    fn formatadores_credenciais_e_exportacao_escapam_userinfo_ipv6_csv_e_env() {
+        assert_eq!(codificar_userinfo("u@a:b/c#1"), "u%40a%3Ab%2Fc%231");
+        let esp_url = format!("socks5h://{}:{}@79.127.208.74:50101", "u%401", "p%3A2%2F3");
+        assert_eq!(
+            montar_url_proxy("socks5h", "79.127.208.74", 50101, Some("u@1"), Some("p:2/3")),
+            esp_url
+        );
+        assert_eq!(
+            montar_url_proxy("http", "2001:db8::1", 8080, Some("usr"), None),
+            "http://usr@[2001:db8::1]:8080"
+        );
+        assert_eq!(
+            montar_host_porta_auth("79.127.208.74", 50101, Some("u1"), Some("p1")),
+            "79.127.208.74:50101:u1:p1"
+        );
+        assert_eq!(
+            montar_auth_host_porta("79.127.208.74", 50101, Some("u1"), Some("p1")),
+            "u1:p1@79.127.208.74:50101"
+        );
+        assert_eq!(escapar_csv_celula("=CMD|x", true), "\"'=CMD|x\"");
+        assert_eq!(escapar_csv_celula("=senha+1", false), "\"=senha+1\"");
+        assert_eq!(chave_env_proxy("ps-isp-br-464dc1f7"), "PROXY_PS_ISP_BR_464DC1F7");
+        let url_env = format!("socks5h://{}:{}@1.2.3.4:1080", "u", "p#1");
+        assert_eq!(valor_env_seguro(&url_env), format!("'{url_env}'"));
     }
 
     #[tokio::test]

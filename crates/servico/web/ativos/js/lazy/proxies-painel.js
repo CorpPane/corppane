@@ -3,6 +3,7 @@
 
 import { h, botao, limpar } from '../dom.js';
 import { estado, souAdmin, emitir } from '../estado.js';
+import { chamar } from '../api.js';
 import { avisar, abrirDialogo } from '../dialogos.js';
 import { esqueleto } from '../vistas.js';
 import { txt } from '../util.js';
@@ -17,6 +18,19 @@ const PROTOCOLOS = [['socks5h', 'SOCKS5H (DNS remoto)'], ['socks5', 'SOCKS5'], [
 const PROTOCOLOS_PROVEDOR = [['socks5h', 'SOCKS5H (DNS remoto)'], ['socks5', 'SOCKS5'], ['http', 'HTTP']];
 const TIPOS_PROXY_SELLER = [['isp', 'ISP'], ['ipv4', 'IPv4'], ['ipv6', 'IPv6'], ['mobile', 'Mobile'], ['mix', 'Mix']];
 const ORIGENS = [['manual', 'Manual'], ['vps', 'VPS'], ['provedor', 'Provedor'], ['warp', 'WARP'], ['no_pc', 'Nó PC']];
+const FORMATOS_EXPORT = [
+  ['host_porta_auth', 'host:porta:usuario:senha (.txt — Anti-detect / bots)'],
+  ['url', 'protocolo://<usuario>:<senha>@host:porta (.txt — URLs)'],
+  ['auth_host_porta', 'usuario:senha@host:porta (.txt)'],
+  ['csv', 'Planilha CSV (.csv — Excel / Google Sheets)'],
+  ['json', 'JSON estruturado (.json)'],
+  ['env', 'Variáveis .env (.env)'],
+];
+const PROTOCOLOS_EXPORT = [
+  ['padrao', 'Padrão de cada proxy'],
+  ['http', 'Forçar HTTP (usa porta HTTP do provedor quando houver)'],
+  ['socks5', 'Forçar SOCKS5 (usa porta SOCKS5 do provedor quando houver)'],
+];
 
 const souPessoa = () => !!estado.eu && estado.eu.tipo_ator === 'pessoa';
 const souAdminPessoa = () => souAdmin() && souPessoa();
@@ -97,6 +111,53 @@ function infoIndicacaoProvedor(d, provedor = 'proxy_seller') {
 
 function seloTexto(texto, classeExtra = '') {
   return h(`span.selo${classeExtra ? '.' + classeExtra : ''}`, texto);
+}
+
+function formatarHostPorta(host, porta) {
+  const hLimpo = txt(host).trim();
+  const pStr = txt(porta).trim();
+  if (!hLimpo || !pStr) return '';
+  return hLimpo.includes(':') && !hLimpo.startsWith('[') ? `[${hLimpo}]:${pStr}` : `${hLimpo}:${pStr}`;
+}
+
+function montarUrlSemSenha(protocolo, host, porta, usuario) {
+  const hp = formatarHostPorta(host, porta);
+  if (!hp) return '';
+  const proto = txt(protocolo, 'socks5h').trim();
+  const usr = txt(usuario).trim();
+  return usr ? `${proto}://${enc(usr)}@${hp}` : `${proto}://${hp}`;
+}
+
+function codificarUserinfoJs(s) {
+  return encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
+function mascararSenhaNoTexto(texto, senha) {
+  const s = txt(senha);
+  if (!s) return txt(texto);
+  let out = txt(texto);
+  const encRfc = codificarUserinfoJs(s);
+  const encStd = encodeURIComponent(s);
+  if (encRfc && encRfc !== s) out = out.split(encRfc).join('••••••');
+  if (encStd && encStd !== s && encStd !== encRfc) out = out.split(encStd).join('••••••');
+  return out.split(s).join('••••••');
+}
+
+function dispararDownloadTexto(conteudo, nomeArquivo, mime = 'text/plain; charset=utf-8') {
+  if (typeof Blob !== 'function' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function' || typeof document === 'undefined') {
+    return false;
+  }
+  const blob = new Blob([String(conteudo ?? '')], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = h('a', { href: url, download: nomeArquivo || 'proxies-corppane.txt', rel: 'noopener noreferrer', hidden: true });
+  document.body.append(a);
+  if (typeof a.click === 'function') a.click();
+  a.remove();
+  const t = setTimeout(() => {
+    try { URL.revokeObjectURL(url); } catch { /* ignora */ }
+  }, 1000);
+  if (t && typeof t.unref === 'function') t.unref();
+  return true;
 }
 
 export function montarPainelProxies(raiz) {
@@ -564,6 +625,330 @@ export function montarPainelProxies(raiz) {
     });
   }
 
+  function abrirModalConexao(p) {
+    const id = txt(p.id);
+    const slug = txt(p.slug);
+    const nome = txt(p.nome, slug);
+    const host = txt(p.host);
+    const porta = p.porta !== null && p.porta !== undefined ? String(p.porta) : '';
+    const proto = txt(p.protocolo, 'socks5h');
+    const usuario = txt(p.usuario);
+    const ipSaida = txt(p.ultimo_ip_saida);
+    const pmeta = p.provedor_meta ? obj(p.provedor_meta) : null;
+    const portaHttp = pmeta && pmeta.porta_http ? String(pmeta.porta_http) : (proto === 'http' || proto === 'https' ? porta : '');
+    const portaSocks = pmeta && pmeta.porta_socks ? String(pmeta.porta_socks) : (proto === 'socks5h' || proto === 'socks5' ? porta : '');
+    const hp = formatarHostPorta(host, porta);
+    const urlSemSenha = montarUrlSemSenha(proto, host, porta, usuario);
+
+    let cred = null;
+    let carregandoCred = false;
+    let mostrarSenha = false;
+    let erroCred = '';
+
+    const linhaCopiavel = (rotulo, valorCopiar, { exibicao = null, acao = undefined, extras = [] } = {}) => {
+      const mostrado = exibicao !== null ? exibicao : valorCopiar;
+      return h('div.px-copy-row',
+        h('div.px-copy-info',
+          h('span.px-copy-rot', rotulo),
+          h('code.px-copy-val', seguro(mostrado))),
+        h('div.px-copy-acoes',
+          ...extras,
+          botao('Copiar', {
+            classe: 'pequeno',
+            icone: 'copiar',
+            'aria-label': `Copiar ${rotulo}`,
+            'data-acao': acao,
+          }, () => copiarTexto(valorCopiar, (m, err) => avisar(err ? m : `${rotulo} copiado.`, err)))));
+    };
+
+    const areaCred = h('div.px-cred-area');
+
+    async function buscarCredenciais() {
+      if (cred) return cred;
+      if (carregandoCred) return null;
+      carregandoCred = true;
+      erroCred = '';
+      desenharCred();
+      try {
+        const r = await chamar(`${BASE}/${enc(id)}/credenciais`, { metodo: 'POST' });
+        cred = obj(obj(r.dados).proxy);
+        return cred;
+      } catch (e) {
+        erroCred = textoErro(e);
+        avisar(erroCred, true);
+        return null;
+      } finally {
+        carregandoCred = false;
+        desenharCred();
+      }
+    }
+
+    function desenharCred() {
+      if (!cred) {
+        if (!p.tem_senha) {
+          const hpAuth = usuario ? `${hp}:${usuario}` : hp;
+          const curlCmd = urlSemSenha ? `curl -x '${urlSemSenha.replace(/'/g, "'\\''")}' https://api.ipify.org` : '';
+          limpar(areaCred,
+            h('h4.px-subtit', 'Formatos prontos'),
+            hpAuth ? linhaCopiavel('host:porta', hpAuth, { acao: 'copiar-hpus-sem-senha' }) : null,
+            urlSemSenha ? linhaCopiavel('URL completa', urlSemSenha, { acao: 'copiar-url-sem-senha' }) : null,
+            curlCmd ? linhaCopiavel('Comando curl', curlCmd, { acao: 'copiar-curl-sem-senha' }) : null);
+          return;
+        }
+        limpar(areaCred,
+          h('div.px-cred-box',
+            h('p.apoio', 'A senha fica cifrada no Cofre e só é aberta sob demanda (o acesso fica registrado na auditoria).'),
+            erroCred ? h('p.px-erro', { role: 'alert' }, erroCred) : null,
+            h('div.acoes',
+              botao(carregandoCred ? 'Abrindo…' : 'Copiar URL com senha', {
+                classe: 'primario pequeno',
+                icone: 'copiar',
+                disabled: carregandoCred ? true : undefined,
+                'data-acao': 'copiar-url-com-senha',
+              }, async () => {
+                const c = await buscarCredenciais();
+                const u = txt(obj(c && c.formatos).url);
+                if (u) copiarTexto(u, (m, err) => avisar(err ? m : 'URL com senha copiada.', err));
+              }),
+              botao(carregandoCred ? 'Abrindo…' : 'Copiar host:porta:user:pass', {
+                classe: 'pequeno',
+                icone: 'copiar',
+                disabled: carregandoCred ? true : undefined,
+                'data-acao': 'copiar-hpus-proxy',
+              }, async () => {
+                const c = await buscarCredenciais();
+                const v = txt(obj(c && c.formatos).host_porta_auth);
+                if (v) copiarTexto(v, (m, err) => avisar(err ? m : 'host:porta:usuario:senha copiado.', err));
+              }),
+              botao(carregandoCred ? 'Abrindo…' : 'Revelar credenciais', {
+                classe: 'pequeno',
+                disabled: carregandoCred ? true : undefined,
+                'data-acao': 'revelar-credenciais-proxy',
+              }, () => buscarCredenciais()))));
+        return;
+      }
+
+      const fmt = obj(cred.formatos);
+      const senhaReal = txt(cred.senha);
+      const preview = (v) => (mostrarSenha ? txt(v) : mascararSenhaNoTexto(v, senhaReal));
+      const btMostrar = senhaReal
+        ? botao(mostrarSenha ? 'Ocultar' : 'Mostrar', {
+          classe: 'pequeno fantasma',
+          'data-acao': 'alternar-mostrar-senha-proxy',
+        }, () => {
+          mostrarSenha = !mostrarSenha;
+          desenharCred();
+        })
+        : null;
+
+      limpar(areaCred,
+        h('div.px-cred-cab',
+          h('h4.px-subtit', 'Credenciais e formatos prontos'),
+          btMostrar),
+        senhaReal
+          ? linhaCopiavel('Senha', senhaReal, {
+            exibicao: mostrarSenha ? senhaReal : '••••••••••••',
+            acao: 'copiar-senha-proxy',
+          })
+          : null,
+        fmt.url
+          ? linhaCopiavel(`URL ${proto.toUpperCase()}`, fmt.url, {
+            exibicao: preview(fmt.url),
+            acao: 'copiar-url-revelada',
+          })
+          : null,
+        fmt.url_http && fmt.url_http !== fmt.url
+          ? linhaCopiavel('URL HTTP', fmt.url_http, {
+            exibicao: preview(fmt.url_http),
+            acao: 'copiar-url-http-revelada',
+          })
+          : null,
+        fmt.url_socks5 && fmt.url_socks5 !== fmt.url
+          ? linhaCopiavel('URL SOCKS5', fmt.url_socks5, {
+            exibicao: preview(fmt.url_socks5),
+            acao: 'copiar-url-socks5-revelada',
+          })
+          : null,
+        fmt.host_porta_auth
+          ? linhaCopiavel('host:porta:usuario:senha', fmt.host_porta_auth, {
+            exibicao: preview(fmt.host_porta_auth),
+            acao: 'copiar-hpus-revelado',
+          })
+          : null,
+        fmt.auth_host_porta
+          ? linhaCopiavel('usuario:senha@host:porta', fmt.auth_host_porta, {
+            exibicao: preview(fmt.auth_host_porta),
+            acao: 'copiar-ahp-revelado',
+          })
+          : null,
+        fmt.curl
+          ? linhaCopiavel('Comando curl', fmt.curl, {
+            exibicao: preview(fmt.curl),
+            acao: 'copiar-curl-revelado',
+          })
+          : null);
+    }
+
+    desenharCred();
+
+    const corpoBasico = [
+      h('div.px-copy-lista',
+        host ? linhaCopiavel('Host', host, { acao: 'copiar-host-proxy' }) : null,
+        porta ? linhaCopiavel('Porta', porta, { acao: 'copiar-porta-proxy' }) : null,
+        portaHttp && portaHttp !== porta ? linhaCopiavel('Porta HTTP', portaHttp, { acao: 'copiar-porta-http-proxy' }) : null,
+        portaSocks && portaSocks !== porta ? linhaCopiavel('Porta SOCKS5', portaSocks, { acao: 'copiar-porta-socks-proxy' }) : null,
+        usuario ? linhaCopiavel('Usuário', usuario, { acao: 'copiar-usuario-proxy' }) : null,
+        ipSaida ? linhaCopiavel('IP de saída', ipSaida, { acao: 'copiar-ip-saida-proxy' }) : null,
+        hp ? linhaCopiavel('Endereço (host:porta)', hp, { acao: 'copiar-hp-proxy' }) : null,
+        urlSemSenha && p.tem_senha ? linhaCopiavel('URL (sem senha)', urlSemSenha, { acao: 'copiar-url-sem-senha-proxy' }) : null),
+      areaCred,
+    ];
+
+    const dlg = abrirDialogo({
+      titulo: `Dados de conexão — ${nome}`,
+      classe: 'n4t-dlg.px-dlg-conexao',
+      corpo: corpoBasico,
+      rodape: [botao('Fechar', { 'data-acao': 'fechar-conexao-proxy' }, () => dlg.close())],
+      aoFechar: () => {
+        cred = null;
+        mostrarSenha = false;
+        erroCred = '';
+        limpar(areaCred);
+      },
+    });
+  }
+
+  function abrirModalExportar(todos, filtrados) {
+    const nConectados = todos.filter((p) => p.habilitado !== false && p.estado === 'conectado').length;
+    const nHabilitados = todos.filter((p) => p.habilitado !== false).length;
+    const filtroAtivo = Boolean(filtroTexto.trim() || filtroEstado !== 'todos') && filtrados.length !== todos.length;
+
+    const opcoesEscopo = [
+      ...(filtroAtivo ? [['filtrados', `Somente filtrados na tela (${filtrados.length})`]] : []),
+      ['todos', `Todos os proxies (${todos.length})`],
+      ['conectados', `Somente conectados (${nConectados})`],
+      ['habilitados', `Somente habilitados (${nHabilitados})`],
+    ];
+    const escopoSel = seletor('Escopo da exportação', opcoesEscopo, filtroAtivo ? 'filtrados' : 'todos', {
+      'data-campo': 'export-escopo',
+    });
+    const formatoSel = seletor('Formato do arquivo', FORMATOS_EXPORT, 'host_porta_auth', {
+      'data-campo': 'export-formato',
+    });
+    const protoSel = seletor('Protocolo / porta', PROTOCOLOS_EXPORT, 'padrao', {
+      'data-campo': 'export-protocolo',
+    });
+    const chkSenhas = h('input', {
+      type: 'checkbox',
+      'data-campo': 'export-incluir-senhas',
+    });
+    const avisoSenhas = h('p.alerta', { role: 'note', hidden: true, 'data-aviso-export-senhas': '1' },
+      'Atenção: o texto copiado ou arquivo baixado conterá senhas em texto plano. Esta exportação fica registrada na auditoria.');
+    const resumoQtd = h('p.apoio', { 'data-resumo-export': '1' });
+    const erroBox = h('div.alerta', { role: 'alert', hidden: true });
+
+    let exportando = false;
+    const btCopiar = botao('Copiar lista', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'exportar-copiar' });
+    const btBaixar = botao('Baixar arquivo', { classe: 'primario', icone: 'baixar', 'data-acao': 'exportar-baixar' });
+
+    const contarEscopo = () => {
+      const esc = escopoSel.value;
+      if (esc === 'filtrados') return filtrados.length;
+      if (esc === 'conectados') return nConectados;
+      if (esc === 'habilitados') return nHabilitados;
+      return todos.length;
+    };
+
+    const atualizarEstado = () => {
+      const n = contarEscopo();
+      avisoSenhas.hidden = !chkSenhas.checked;
+      resumoQtd.textContent = `${n} proxy(s) selecionado(s) para exportação.`;
+      const semItens = n === 0 || exportando;
+      btCopiar.disabled = semItens;
+      btBaixar.disabled = semItens;
+    };
+
+    escopoSel.addEventListener('change', atualizarEstado);
+    formatoSel.addEventListener('change', atualizarEstado);
+    protoSel.addEventListener('change', atualizarEstado);
+    chkSenhas.addEventListener('change', atualizarEstado);
+    atualizarEstado();
+
+    const montarCorpoExport = () => {
+      const esc = escopoSel.value;
+      const corpo = {
+        formato: formatoSel.value,
+        protocolo: protoSel.value,
+        incluir_senhas: !!chkSenhas.checked,
+      };
+      if (esc === 'filtrados') corpo.ids = filtrados.map((p) => txt(p.id)).filter(Boolean);
+      else if (esc === 'conectados') corpo.apenas_conectados = true;
+      else if (esc === 'habilitados') corpo.apenas_habilitados = true;
+      return corpo;
+    };
+
+    const executarExport = async (modo) => {
+      if (exportando) return;
+      exportando = true;
+      erroBox.hidden = true;
+      atualizarEstado();
+      try {
+        const r = await chamar(`${BASE}/exportar`, { metodo: 'POST', corpo: montarCorpoExport() });
+        const dExp = obj(r.dados);
+        const conteudo = txt(dExp.conteudo);
+        const total = Number(dExp.total || 0);
+        if (total === 0) {
+          erroBox.hidden = false;
+          erroBox.textContent = 'Nenhum proxy encontrado para o filtro selecionado.';
+          return;
+        }
+        if (modo === 'copiar') {
+          let falhou = false;
+          await copiarTexto(conteudo, (m, err) => {
+            falhou = !!err;
+            avisar(err ? m : `${total} proxy(s) copiado(s) (${txt(dExp.formato)}).`, err);
+          });
+          if (!falhou) dlg.close();
+        } else {
+          const nomeArq = txt(dExp.nome_arquivo, 'proxies-corppane.txt');
+          const mime = txt(dExp.mime, 'text/plain; charset=utf-8');
+          const ok = dispararDownloadTexto(conteudo, nomeArq, mime);
+          avisar(ok ? `Arquivo ${nomeArq} baixado (${total} proxy(s)).` : 'Não deu para iniciar o download neste navegador.', !ok);
+          if (ok) dlg.close();
+        }
+      } catch (e) {
+        erroBox.hidden = false;
+        erroBox.textContent = textoErro(e);
+      } finally {
+        exportando = false;
+        atualizarEstado();
+      }
+    };
+
+    btCopiar.addEventListener('click', () => executarExport('copiar'));
+    btBaixar.addEventListener('click', () => executarExport('baixar'));
+
+    const dlg = abrirDialogo({
+      titulo: 'Exportar proxies',
+      classe: 'n4t-dlg.px-dlg-exportar',
+      corpo: [
+        h('div.form-grade',
+          h('label.rotulo', 'Quais proxies incluir', escopoSel),
+          h('label.rotulo', 'Formato', formatoSel),
+          h('label.rotulo', 'Protocolo e porta', protoSel),
+          h('label.n4t-check', chkSenhas, h('span', 'Incluir senhas reais na exportação')),
+          avisoSenhas,
+          resumoQtd,
+          erroBox),
+      ],
+      rodape: [
+        botao('Cancelar', { 'data-acao': 'exportar-cancelar' }, () => dlg.close()),
+        btCopiar,
+        btBaixar,
+      ],
+    });
+  }
+
   function abrirModalUsarComoNo(p) {
     const slug = txt(p.slug);
     const nome = txt(p.nome, slug);
@@ -680,8 +1065,11 @@ export function montarPainelProxies(raiz) {
     const emTeste = testando.has(id);
     const ligado = p.habilitado !== false;
     const loc = [txt(p.pais), txt(p.regiao)].filter(Boolean).join(' · ') || '—';
-    const end = p.host ? `${txt(p.host)}:${txt(p.porta)}` : 'Visível apenas ao administrador';
+    const end = p.host ? formatarHostPorta(p.host, p.porta) : 'Visível apenas ao administrador';
     const pmeta = p.provedor_meta ? obj(p.provedor_meta) : null;
+    const portasExtras = pmeta && pmeta.porta_http && pmeta.porta_socks && pmeta.porta_http !== pmeta.porta_socks
+      ? `HTTP :${txt(pmeta.porta_http)} · SOCKS :${txt(pmeta.porta_socks)}`
+      : '';
     return h('article.cartao.orq-card.px-card', { 'data-proxy': id, 'data-proxy-slug': slug },
       h('div.px-card-cab',
         h('div.px-card-tit',
@@ -693,11 +1081,23 @@ export function montarPainelProxies(raiz) {
           p.padrao ? seloTexto('padrão', 'marca') : null,
           pmeta && pmeta.tipo_externo ? seloTexto(txt(pmeta.tipo_externo).toUpperCase()) : null,
           p.tem_auth ? seloTexto('auth') : null)),
-      h('div.px-end', seguro(end)),
+      h('div.px-end-linha',
+        h('div.px-end-txt',
+          h('div.px-end', seguro(end)),
+          portasExtras ? h('span.px-portas-extra', seguro(portasExtras)) : null),
+        admin && p.host
+          ? botao('Copiar', {
+            classe: 'pequeno fantasma px-bt-copiar-inline',
+            icone: 'copiar',
+            'aria-label': `Copiar endereço ${end}`,
+            'data-acao': 'copiar-endpoint-proxy',
+          }, () => copiarTexto(end, (m, err) => avisar(err ? m : `${end} copiado.`, err)))
+          : null),
       h('dl.n4t-meta',
         h('div', h('dt', 'IP de saída'), h('dd.mono', seguro(txt(p.ultimo_ip_saida, '—')))),
         h('div', h('dt', 'Latência'), h('dd.num', p.ultima_latencia_ms !== null && p.ultima_latencia_ms !== undefined ? `${num(p.ultima_latencia_ms)} ms` : '—')),
         h('div', h('dt', 'Região'), h('dd', seguro(loc))),
+        admin && p.usuario ? h('div', h('dt', 'Usuário'), h('dd.mono', seguro(p.usuario))) : null,
         pmeta && pmeta.vence_texto ? h('div', h('dt', 'Validade'), h('dd', seguro(pmeta.vence_texto))) : null,
         h('div', h('dt', 'Agentes'), h('dd', ligado && p.permitir_agentes !== false ? 'Liberado (orq_proxies)' : 'Bloqueado')),
         h('div', h('dt', 'Sonda / Usos'), h('dd', `${quando(p.ultima_sonda_em)} · ${num(p.total_usos || 0)} uso(s)`))),
@@ -705,6 +1105,9 @@ export function montarPainelProxies(raiz) {
       p.notas ? h('p.apoio.n4t-quebra', seguro(p.notas)) : null,
       admin
         ? h('div.acoes',
+          botao('Conexão', {
+            classe: 'pequeno', icone: 'copiar', 'data-acao': 'ver-conexao-proxy',
+          }, () => abrirModalConexao(p)),
           botao(emTeste ? 'Testando…' : 'Testar', {
             classe: 'pequeno', disabled: emTeste ? true : undefined, 'data-acao': 'testar-proxy',
           }, () => testarUm(p)),
@@ -803,8 +1206,27 @@ export function montarPainelProxies(raiz) {
     const resumo = obj(d.resumo);
     const comAtencao = Number(resumo.degradados || 0) + Number(resumo.indisponiveis || 0);
 
+    const filtrarLista = () => {
+      const termo = filtroTexto.trim().toLowerCase();
+      return proxies.filter((p) => {
+        if (filtroEstado === 'conectado' && !(p.habilitado !== false && p.estado === 'conectado')) return false;
+        if (filtroEstado === 'falha' && !(p.habilitado !== false && (p.estado === 'degradado' || p.estado === 'indisponivel'))) return false;
+        if (filtroEstado === 'desligado' && !(p.habilitado === false || p.estado === 'desligado')) return false;
+        if (!termo) return true;
+        const alvo = [p.nome, p.slug, p.host, p.usuario, p.ultimo_ip_saida, p.pais, p.regiao, p.origem]
+          .map((x) => txt(x).toLowerCase())
+          .join(' ');
+        return alvo.includes(termo);
+      });
+    };
+
     const acoesTopo = admin
       ? [
+        proxies.length
+          ? botao('Exportar', {
+            classe: 'pequeno', icone: 'baixar', 'data-acao': 'exportar-proxies',
+          }, () => abrirModalExportar(proxies, filtrarLista()))
+          : null,
         proxies.length
           ? botao(testandoTodos ? 'Testando…' : 'Testar todos', {
             classe: 'pequeno', disabled: testandoTodos ? true : undefined, 'data-acao': 'testar-todos-proxies',
@@ -833,17 +1255,7 @@ export function montarPainelProxies(raiz) {
 
     const gradeWrap = h('div.px-grade-wrap');
     const atualizarGrade = () => {
-      const termo = filtroTexto.trim().toLowerCase();
-      const filtrados = proxies.filter((p) => {
-        if (filtroEstado === 'conectado' && !(p.habilitado !== false && p.estado === 'conectado')) return false;
-        if (filtroEstado === 'falha' && !(p.habilitado !== false && (p.estado === 'degradado' || p.estado === 'indisponivel'))) return false;
-        if (filtroEstado === 'desligado' && !(p.habilitado === false || p.estado === 'desligado')) return false;
-        if (!termo) return true;
-        const alvo = [p.nome, p.slug, p.host, p.ultimo_ip_saida, p.pais, p.regiao, p.origem]
-          .map((x) => txt(x).toLowerCase())
-          .join(' ');
-        return alvo.includes(termo);
-      });
+      const filtrados = filtrarLista();
       const conteudo = proxies.length
         ? (filtrados.length
           ? h('div.n4t-grade', filtrados.map((p) => cartaoProxy(p, admin)))

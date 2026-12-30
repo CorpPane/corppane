@@ -29,6 +29,7 @@ const TOK_ANA: &str = "tok-ana-proxies-integracao-0123456789";
 const TOK_BIA: &str = "tok-bia-proxies-integracao-0123456789";
 
 struct Amb {
+    srv: Arc<Srv>,
     nucleo: Arc<NucleoDominio>,
     porta: u16,
     _dir: tempfile::TempDir,
@@ -171,6 +172,7 @@ async fn subir() -> Amb {
     });
 
     Amb {
+        srv,
         nucleo,
         porta,
         _dir: dir,
@@ -179,6 +181,7 @@ async fn subir() -> Amb {
 
 struct Resp {
     status: u16,
+    cabeca: String,
     bruto: String,
     json: Value,
 }
@@ -226,6 +229,7 @@ async fn http_req(
     let json = serde_json::from_slice(corpo_bytes).unwrap_or(Value::Null);
     Resp {
         status,
+        cabeca,
         bruto,
         json,
     }
@@ -826,4 +830,331 @@ async fn isolamento_tuneis_historico_e_mascaramento_erros_n_s08_n_s16() {
         1
     );
     assert!(r_ana_list.json["usos_recentes"].as_array().unwrap().len() >= 2);
+}
+
+#[tokio::test]
+async fn credenciais_e_exportacao_proxies_authz_formatos_no_store_e_auditoria() {
+    let amb = subir().await;
+    let auth_ana = format!("Bearer {TOK_ANA}");
+    let auth_bia = format!("Bearer {TOK_BIA}");
+    let senha_especial = "S3nh@:p/1#x!z";
+
+    // Proxy 1: habilitado, com credenciais especiais e metadado de provedor (portas HTTP e SOCKS distintas)
+    let r_p1 = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies",
+        &[
+            ("Authorization", &auth_ana),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "k-exp-1"),
+        ],
+        Some(&json!({
+            "nome": "=SUM(A1) ISP BR",
+            "slug": "ps-isp-br-01",
+            "protocolo": "socks5h",
+            "host": "79.127.208.74",
+            "porta": 50101,
+            "usuario": "u@1",
+            "senha": senha_especial,
+            "pais": "BR",
+            "regiao": "São Paulo",
+            "origem": "provedor",
+            "testar_agora": false
+        })),
+    )
+    .await;
+    assert_eq!(r_p1.status, 201, "p1={}", r_p1.bruto);
+    let p1_id = r_p1.json["proxy"]["id"].as_str().unwrap().to_owned();
+
+    // Marca p1 como conectado e vincula metadados de portas HTTP/SOCKS do provedor
+    let agora = util::agora_unix();
+    sqlx::query(
+        "UPDATE proxies_conectados SET estado = 'conectado', ultimo_ip_saida = '177.88.99.10' WHERE id = ?1",
+    )
+    .bind(&p1_id)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO proxies_provedores \
+         (id, provedor, nome, chave_cofre_id, protocolo_padrao, tipos_json, permitir_agentes_padrao, desligar_ausentes, habilitado, criado_por, criado_em, atualizado_em) \
+         VALUES ('pxp_test_exp', 'proxy_seller', 'PS Teste', 'chv_fake', 'socks5h', '[\"isp\"]', 1, 1, 1, 'ana', ?1, ?1)",
+    )
+    .bind(agora)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO proxies_provedor_itens \
+         (proxy_id, provedor_id, item_externo_id, tipo_externo, pedido_externo, vence_texto, porta_http, porta_socks, atualizado_em) \
+         VALUES (?1, 'pxp_test_exp', '999001', 'isp', 'ord-1', '2027-01-30', 50100, 50101, ?2)",
+    )
+    .bind(&p1_id)
+    .bind(agora)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .unwrap();
+
+    // Proxy 2: desligado, sem senha
+    let r_p2 = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies",
+        &[
+            ("Authorization", &auth_ana),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "k-exp-2"),
+        ],
+        Some(&json!({
+            "nome": "VPS Reserva",
+            "slug": "vps-reserva",
+            "protocolo": "http",
+            "host": "203.0.113.44",
+            "porta": 3128,
+            "habilitado": false,
+            "testar_agora": false
+        })),
+    )
+    .await;
+    assert_eq!(r_p2.status, 201, "p2={}", r_p2.bruto);
+    let p2_id = r_p2.json["proxy"]["id"].as_str().unwrap().to_owned();
+
+    // 1. Autorização e X-Nucleo-Acao em ambas as rotas
+    for caminho in [
+        format!("/api/v1/conexoes/proxies/{p1_id}/credenciais"),
+        "/api/v1/conexoes/proxies/exportar".to_owned(),
+    ] {
+        let r_unauth = http_req(amb.porta, "POST", &caminho, &[("X-Nucleo-Acao", "1")], None).await;
+        assert_eq!(r_unauth.status, 401, "{caminho}");
+
+        let r_bia = http_req(
+            amb.porta,
+            "POST",
+            &caminho,
+            &[("Authorization", &auth_bia), ("X-Nucleo-Acao", "1")],
+            None,
+        )
+        .await;
+        assert_eq!(r_bia.status, 403, "{caminho}: {}", r_bia.bruto);
+
+        let r_sem_acao = http_req(
+            amb.porta,
+            "POST",
+            &caminho,
+            &[("Authorization", &auth_ana)],
+            None,
+        )
+        .await;
+        assert_eq!(r_sem_acao.status, 403, "{caminho}: {}", r_sem_acao.bruto);
+        assert_eq!(
+            r_sem_acao.json["erro"]["codigo"],
+            "acesso.cabecalho_acao_obrigatorio"
+        );
+    }
+
+    // 2. POST /{id}/credenciais como admin -> 200, Cache-Control: no-store, private, formatos corretos
+    let r_cred = http_req(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/conexoes/proxies/{p1_id}/credenciais"),
+        &[("Authorization", &auth_ana), ("X-Nucleo-Acao", "1")],
+        None,
+    )
+    .await;
+    assert_eq!(r_cred.status, 200, "cred={}", r_cred.bruto);
+    let cab_low = r_cred.cabeca.to_ascii_lowercase();
+    assert!(
+        cab_low.contains("cache-control: no-store"),
+        "cab={}",
+        r_cred.cabeca
+    );
+    assert!(cab_low.contains("pragma: no-cache"), "cab={}", r_cred.cabeca);
+    assert!(
+        cab_low.contains("vary: cookie, authorization"),
+        "cab={}",
+        r_cred.cabeca
+    );
+    assert_eq!(r_cred.json["proxy"]["senha"], senha_especial);
+    assert_eq!(r_cred.json["proxy"]["porta_http"], 50100);
+    assert_eq!(r_cred.json["proxy"]["porta_socks"], 50101);
+    let auth_enc = format!("{}:{}", "u%401", "S3nh%40%3Ap%2F1%23x%21z");
+    let url_socks_esp = format!("socks5h://{auth_enc}@79.127.208.74:50101");
+    let url_http_esp = format!("http://{auth_enc}@79.127.208.74:50100");
+    assert_eq!(r_cred.json["proxy"]["formatos"]["url"], url_socks_esp);
+    assert_eq!(r_cred.json["proxy"]["formatos"]["url_http"], url_http_esp);
+    assert_eq!(r_cred.json["proxy"]["formatos"]["url_socks5"], url_socks_esp);
+    assert_eq!(
+        r_cred.json["proxy"]["formatos"]["host_porta_auth"],
+        format!("79.127.208.74:50101:u@1:{senha_especial}")
+    );
+    assert_eq!(
+        r_cred.json["proxy"]["formatos"]["auth_host_porta"],
+        format!("u@1:{senha_especial}@79.127.208.74:50101")
+    );
+    assert!(
+        r_cred.json["proxy"]["formatos"]["curl"]
+            .as_str()
+            .unwrap()
+            .starts_with("curl -x 'socks5h://u%401:")
+    );
+
+    // 404 em ID inexistente
+    let r_404 = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies/px_inexistente/credenciais",
+        &[("Authorization", &auth_ana), ("X-Nucleo-Acao", "1")],
+        None,
+    )
+    .await;
+    assert_eq!(r_404.status, 404);
+
+    // 3. POST /exportar padrão (sem senhas) nunca inclui senha
+    let r_exp_sem = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies/exportar",
+        &[("Authorization", &auth_ana), ("X-Nucleo-Acao", "1")],
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(r_exp_sem.status, 200, "exp_sem={}", r_exp_sem.bruto);
+    let cab_exp_low = r_exp_sem.cabeca.to_ascii_lowercase();
+    assert!(cab_exp_low.contains("cache-control: no-store"), "cab={}", r_exp_sem.cabeca);
+    assert!(cab_exp_low.contains("pragma: no-cache"), "cab={}", r_exp_sem.cabeca);
+    assert_eq!(r_exp_sem.json["total"], 2);
+    assert_eq!(r_exp_sem.json["inclui_senhas"], false);
+    assert_eq!(r_exp_sem.json["nome_arquivo"], "proxies-corppane.txt");
+    assert!(!r_exp_sem.bruto.contains(senha_especial));
+
+    // ids: [] explícito retorna 0 itens (não todos)
+    let r_exp_vazio = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies/exportar",
+        &[("Authorization", &auth_ana), ("X-Nucleo-Acao", "1")],
+        Some(&json!({ "ids": [] })),
+    )
+    .await;
+    assert_eq!(r_exp_vazio.status, 200);
+    assert_eq!(r_exp_vazio.json["total"], 0);
+    assert_eq!(r_exp_vazio.json["conteudo"], "");
+
+    // 4. POST /exportar com senhas, protocolo=http (usa porta_http 50100) e apenas_conectados=true
+    let r_exp_http = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies/exportar",
+        &[("Authorization", &auth_ana), ("X-Nucleo-Acao", "1")],
+        Some(&json!({
+            "formato": "url",
+            "protocolo": "http",
+            "incluir_senhas": true,
+            "apenas_conectados": true
+        })),
+    )
+    .await;
+    assert_eq!(r_exp_http.status, 200, "exp_http={}", r_exp_http.bruto);
+    assert_eq!(r_exp_http.json["total"], 1);
+    assert_eq!(r_exp_http.json["nome_arquivo"], "proxies-corppane-com-senhas.txt");
+    assert_eq!(r_exp_http.json["conteudo"], url_http_esp);
+
+    // 5. CSV com fórmula neutralizada em nome, mantendo senha intacta
+    let r_exp_csv = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies/exportar",
+        &[("Authorization", &auth_ana), ("X-Nucleo-Acao", "1")],
+        Some(&json!({
+            "formato": "csv",
+            "incluir_senhas": true,
+            "ids": [p1_id]
+        })),
+    )
+    .await;
+    assert_eq!(r_exp_csv.status, 200, "exp_csv={}", r_exp_csv.bruto);
+    assert_eq!(r_exp_csv.json["nome_arquivo"], "proxies-corppane-com-senhas.csv");
+    let csv = r_exp_csv.json["conteudo"].as_str().unwrap();
+    assert!(csv.contains("\"'=SUM(A1) ISP BR\""), "csv={csv}");
+    assert!(csv.contains(&format!("\"{senha_especial}\"")), "csv={csv}");
+    assert!(csv.contains(",50100,50101,"), "csv={csv}");
+
+    // 6. JSON e ENV
+    let r_exp_json = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies/exportar",
+        &[("Authorization", &auth_ana), ("X-Nucleo-Acao", "1")],
+        Some(&json!({ "formato": "json", "ids": [p2_id] })),
+    )
+    .await;
+    assert_eq!(r_exp_json.status, 200);
+    let parsed: Value = serde_json::from_str(r_exp_json.json["conteudo"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed.as_array().unwrap().len(), 1);
+    assert_eq!(parsed[0]["slug"], "vps-reserva");
+
+    let r_exp_env = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies/exportar",
+        &[("Authorization", &auth_ana), ("X-Nucleo-Acao", "1")],
+        Some(&json!({ "formato": "env", "incluir_senhas": true, "apenas_habilitados": true })),
+    )
+    .await;
+    assert_eq!(r_exp_env.status, 200);
+    assert_eq!(r_exp_env.json["total"], 1);
+    assert!(
+        r_exp_env.json["conteudo"]
+            .as_str()
+            .unwrap()
+            .starts_with("PROXY_PS_ISP_BR_01=socks5h://u%401:")
+    );
+
+    // 7. Validações 400
+    let r_bad_fmt = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies/exportar",
+        &[("Authorization", &auth_ana), ("X-Nucleo-Acao", "1")],
+        Some(&json!({ "formato": "xml" })),
+    )
+    .await;
+    assert_eq!(r_bad_fmt.status, 400);
+
+    let r_bad_proto = http_req(
+        amb.porta,
+        "POST",
+        "/api/v1/conexoes/proxies/exportar",
+        &[("Authorization", &auth_ana), ("X-Nucleo-Acao", "1")],
+        Some(&json!({ "protocolo": "ftp" })),
+    )
+    .await;
+    assert_eq!(r_bad_proto.status, 400);
+
+    // 8. GET /api/v1/conexoes/proxies continua sem vazar senha
+    let r_list = http_req(
+        amb.porta,
+        "GET",
+        "/api/v1/conexoes/proxies",
+        &[("Authorization", &auth_ana)],
+        None,
+    )
+    .await;
+    assert_eq!(r_list.status, 200);
+    assert!(!r_list.bruto.contains(senha_especial));
+
+    // 9. Auditoria registrada em eventos.db sem nunca gravar senha em texto claro
+    let srv_aud = amb.srv.clone();
+    let logs = tokio::task::spawn_blocking(move || srv_aud.banco.auditoria())
+        .await
+        .unwrap()
+        .unwrap();
+    let logs_txt = serde_json::to_string(&logs).unwrap();
+    assert!(logs_txt.contains("proxies.credenciais.revelar"), "logs={logs_txt}");
+    assert!(logs_txt.contains("proxies.exportar"), "logs={logs_txt}");
+    assert!(
+        !logs_txt.contains(senha_especial),
+        "senha vazou na auditoria: {logs_txt}"
+    );
 }

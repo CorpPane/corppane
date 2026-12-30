@@ -811,11 +811,13 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/mcp/tokens"),
     ("POST", "/api/v1/mcp/tokens"),
     ("POST", "/api/v1/mcp/tokens/{id}/revogar"),
-    // Proxies conectados (`proxies_rotas.rs` + `proxies_provedores.rs`): listagem, CRUD, sondas, túneis e provedores.
+    // Proxies conectados (`proxies_rotas.rs` + `proxies_provedores.rs`): listagem, CRUD, credenciais, exportação, sondas, túneis e provedores.
     ("GET", "/api/v1/conexoes/proxies"),
     ("POST", "/api/v1/conexoes/proxies"),
+    ("POST", "/api/v1/conexoes/proxies/exportar"),
     ("PATCH", "/api/v1/conexoes/proxies/{id}"),
     ("DELETE", "/api/v1/conexoes/proxies/{id}"),
+    ("POST", "/api/v1/conexoes/proxies/{id}/credenciais"),
     ("POST", "/api/v1/conexoes/proxies/{id}/testar"),
     ("POST", "/api/v1/conexoes/proxies/testar-todos"),
     ("DELETE", "/api/v1/conexoes/proxies/tuneis/{tunel_id}"),
