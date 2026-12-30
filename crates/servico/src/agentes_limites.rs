@@ -4613,12 +4613,18 @@ async fn executar_troca_outro_agente_failover(
     } else {
         None
     };
+    let fila_toda_levada = cont_fila.total_omitidos == 0;
     let _ = srv.banco.transacao(move |tx| {
         if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &sid_old)? {
             s["substituida_por"] = json!(sid_new);
             s["estado"] = json!("fechada");
+            s["turno"] = Value::Null;
+            s["interrompida"] = json!(false);
             if let Some(ref fl) = fila_levada_reg {
                 s["fila_levada_na_troca"] = fl.clone();
+            }
+            if fila_toda_levada {
+                s["fila"] = Value::Null;
             }
             banco::gravar(tx, SESSOES, &sid_old, &s)?;
         }

@@ -1224,9 +1224,14 @@ function envolverVistaCaixa() {
     listaNoLugar(this.lista); // #105383: idem na Caixa (e a rolagem não pula um cartão)
     renderListaOrig.call(this);
     const todas = ordenarSessoesComLembrete([...estado.sessoes.values()]);
-    const ehAberto = (s) => ['rodando', 'livre', 'esperando_permissao', 'dormindo'].includes(s.estado) || sessaoEsperandoOk(s);
+    const ehConcluido = (s) => (
+      s.estado === 'fechada'
+      || (s.orq && s.orq.situacao === 'concluida' && s.estado !== 'rodando' && !sessaoParada(s))
+    ) && !sessaoEsperandoOk(s);
+    const ehAberto = (s) => (
+      ['rodando', 'livre', 'esperando_permissao', 'dormindo'].includes(s.estado) && !ehConcluido(s)
+    ) || sessaoEsperandoOk(s);
     const ehPorTi = (s) => s.estado === 'esperando_permissao' || pendentesDaSessao(s.sessao).length > 0 || sessaoEsperandoOk(s);
-    const ehConcluido = (s) => s.estado === 'fechada' && !sessaoEsperandoOk(s);
 
     const cAb = this.chips.get('aberto');
     if (cAb) cAb.cont.textContent = String(todas.filter(ehAberto).length);

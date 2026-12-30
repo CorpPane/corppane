@@ -64,6 +64,18 @@ fn atualizar_interrompida_por_estado(s: &mut Value, estado: Option<&str>, valor_
     }
 }
 
+fn limpar_turno_por_estado(s: &mut Value, estado: Option<&str>) {
+    // P-19: o motor não emite `turno.fim` sintético ao reiniciar; ao transitar para qualquer
+    // estado fora de execução, o `turno` projetado precisa ser limpo para que `reconciliar_rodando`
+    // e a retomada automática não fiquem presos indefinidamente em `rodando = 1`.
+    if matches!(
+        estado,
+        Some("erro" | "dormindo" | "livre" | "fechada" | "parada_no_limite")
+    ) {
+        s["turno"] = Value::Null;
+    }
+}
+
 /// Aplica um evento na projeção. Retorna `true` somente quando uma `sessao.aberta`
 /// inédita consumiu a `AberturaEmVoo` corrente do nó.
 pub fn aplicar(
@@ -179,6 +191,7 @@ pub fn aplicar(
             }
             s["motivo"] = d.get("motivo").cloned().unwrap_or(Value::Null);
             atualizar_interrompida_por_estado(&mut s, d["estado"].as_str(), d.get("interrompida"));
+            limpar_turno_por_estado(&mut s, d["estado"].as_str());
         }
         "sessao.info" => {
             for k in ["titulo", "comandos", "modo", "modelo", "esforco"] {
@@ -413,5 +426,26 @@ mod tests {
         // Novo evento `erro` sem campo explícito preserva a flag atual.
         super::atualizar_interrompida_por_estado(&mut s, Some("erro"), None);
         assert_eq!(s["interrompida"], json!(true));
+    }
+
+    #[test]
+    fn sessao_estado_limpa_turno_ao_sair_de_rodando() {
+        for estado in ["erro", "dormindo", "livre", "fechada", "parada_no_limite"] {
+            let mut s = json!({ "estado": "rodando", "turno": "turno-123" });
+            super::limpar_turno_por_estado(&mut s, Some(estado));
+            assert!(
+                s["turno"].is_null(),
+                "estado '{estado}' deveria limpar turno na projeção"
+            );
+        }
+        for estado in ["rodando", "esperando_permissao", "aguardando_permissao"] {
+            let mut s = json!({ "estado": "rodando", "turno": "turno-123" });
+            super::limpar_turno_por_estado(&mut s, Some(estado));
+            assert_eq!(
+                s["turno"],
+                json!("turno-123"),
+                "estado '{estado}' deve preservar turno aberto"
+            );
+        }
     }
 }

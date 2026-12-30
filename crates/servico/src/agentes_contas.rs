@@ -4145,6 +4145,7 @@ pub async fn processar_eventos_lote_no(srv: &Arc<Srv>, no: &str, aceitos: &[Valu
             }
             Some("erro") => {
                 crate::agentes_limites::ao_evento_erro(srv, no, ev).await;
+                crate::nucleo::situacao::ao_evento_erro(srv, no, ev).await;
             }
             Some("turno.fim") => {
                 processar_turno_fim(srv, no, ev).await;

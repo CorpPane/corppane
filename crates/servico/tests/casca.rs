@@ -3215,7 +3215,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/caixa.js",
-        "0ea1508706624e5d10d0815765482e4fcb7c89880ca5bf7564d30ed41f3756bc",
+        "9a9063612a8574ae107f2c0ecb343194b92bec0d5270818fa9916567e86b2189",
     ),
     (
         "ativos/js/conversa.js",
@@ -3231,7 +3231,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/estado.js",
-        "4285425d63406925027f2dad79e30aff4303a8346b78cf4428a6592392ff80fa",
+        "f476a201804cdd05a96d83d2b045272fd4e0b962d177e3d638aab6d97b33dd40",
     ),
     (
         "ativos/js/ferramenta.js",
@@ -3279,7 +3279,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/caixa-quadro.js",
-        "5f60edda148555c5d5ade15a03dd0aecd215ae74cbe468f71bc8b014a53427f0",
+        "2785b5e080766b56a5167734e962794773d5b4bdae7d724e4a590f769ad12f17",
     ),
     (
         "ativos/js/lazy/colab-painel.js",
@@ -3423,7 +3423,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-lembrete.js",
-        "c992ea3416455ac26d884a9ad8c5c2f6c9f32f88e37a9e69b767c8bd0790a50f",
+        "181e95be22fb9296b51f236472c0f11a702e6defee72266617fb74916543711e",
     ),
     (
         "ativos/js/lazy/n3a-markdown-chat.js",

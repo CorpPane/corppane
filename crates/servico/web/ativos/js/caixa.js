@@ -23,13 +23,20 @@ import {
 
 const CLASSES_OFERECIDAS = ['pergunta_sempre', 'aceita_edicoes', 'planejamento', 'automatico', 'sem_permissao'];
 
+const sessaoConcluida = (s) => Boolean(
+  s && (
+    s.estado === 'fechada'
+    || (s.orq && s.orq.situacao === 'concluida' && s.estado !== 'rodando' && !sessaoParada(s))
+  ),
+);
+
 const SUBVISTAS_CAIXA = [
   ['todos', 'Todos', () => true],
-  ['aberto', 'Em aberto', (s) => ['rodando', 'livre', 'esperando_permissao', 'dormindo'].includes(s.estado)],
+  ['aberto', 'Em aberto', (s) => ['rodando', 'livre', 'esperando_permissao', 'dormindo'].includes(s.estado) && !sessaoConcluida(s)],
   ['rodando', 'Rodando', (s) => s.estado === 'rodando'],
   ['porti', 'Por ti', (s) => s.estado === 'esperando_permissao' || pendentesDaSessao(s.sessao).length > 0],
   ['parou', 'Parou ou erro', (s) => sessaoParada(s)],
-  ['concluidos', 'Concluídos', (s) => s.estado === 'fechada'],
+  ['concluidos', 'Concluídos', (s) => sessaoConcluida(s)],
 ];
 
 const chaveAgente = (s) => txt((s && s.funcionario && s.funcionario.slug) || (s && s.agente)) || txt(s && s.sessao) || 'agente';

@@ -20,6 +20,7 @@ use nucleo_agenda::c6::avisos::GravidadeAviso;
 use nucleo_agenda::c6::redacao::RedatorSegredos;
 use nucleo_agenda::c6::repositorio::{NovoAvisoC6, RepositorioC6};
 use nucleo_arquivos_eventos::texto::{cortar_chars, sem_acento_minusculo};
+use nucleo_equipe::bastao::{PREFIXO_LIMITE_ERRO, limite_de_erro};
 use nucleo_equipe::empresa::AparenciaFuncionario;
 use nucleo_fundacao::Recusa;
 use nucleo_mcp::pedido::espera_eh_colega;
@@ -455,6 +456,60 @@ pub(crate) async fn ao_turno_inicio(srv: &Arc<Srv>, no: &str, ev: &Value) {
     }
 }
 
+/// Códigos de erro do motor que encerram um turno aberto sem `turno.fim` sintético (P-19).
+pub(crate) fn erro_motor_derruba_turno(codigo: &str) -> bool {
+    matches!(
+        codigo,
+        "sessao.interrompida_por_reinicio"
+            | "agente.morreu"
+            | "agente.falhou_ao_iniciar"
+            | "sessao.memoria_estourada"
+    )
+}
+
+/// Erro fatal de turno emitido pelo motor (`sessao.interrompida_por_reinicio`, `agente.morreu`,
+/// `agente.falhou_ao_iniciar`, `sessao.memoria_estourada`): o motor não emite `turno.fim`
+/// sintético (P-19), então solta `conversas.rodando` via `EventoMotorRetomada::TurnoFalhou`
+/// preservando `situacao = 'trabalhando'` para que a retomada automática (`passo_agora` e
+/// `passo_delegados`) recupere a conversa após `ESPERA_QUEDA_MS`.
+pub(crate) async fn ao_evento_erro(srv: &Arc<Srv>, no: &str, ev: &Value) {
+    let codigo = ev["dados"]["codigo"].as_str().unwrap_or("");
+    if !erro_motor_derruba_turno(codigo) {
+        return;
+    }
+    let Some(sessao) = ev["sessao"].as_str().filter(|s| util::id_valido(s)) else {
+        return;
+    };
+    let Some(n) = srv.nucleo() else {
+        return;
+    };
+    let Some((email, id, _)) = conversa_da_sessao(srv, no, sessao).await else {
+        return;
+    };
+    let t = crate::nucleo::estado::agora_ms();
+    let msg_bruta = ev["dados"]["mensagem"].as_str().unwrap_or("").trim();
+    let erro = if msg_bruta.is_empty() {
+        format!("O turno caiu ({codigo}).")
+    } else {
+        msg_bruta.to_owned()
+    };
+    if let Err(e) = n
+        .retomada
+        .ao_evento_motor(EventoMotorRetomada::TurnoFalhou {
+            email,
+            conversa_id: id,
+            erro,
+            agora_ms: t,
+        })
+        .await
+    {
+        util::registrar(&format!(
+            "erro de sessão ({codigo}): retomada não atualizada ({})",
+            e.mensagem
+        ));
+    }
+}
+
 /// : fim de turno da sessão (`turno.fim` do nó, depois de gravado), pela conversa do
 /// Orquestrador ligada a ela e com o dono dela; sessão sem conversa não faz nada. Por `motivo`:
 /// - `fim`: a retomada solta o turno (`TurnoConcluido`) e a conversa passa pela regra de
@@ -738,13 +793,34 @@ fn motivo_curto(motivo: &str) -> String {
 /// retomada → `sessao.enviar` → `turno.inicio` (o CAS da retomada marca antes de enviar).
 const FOLGA_RODANDO_MS: i64 = 10 * 60 * 1000;
 
+/// Verdadeiro quando a projeção da sessão indica que não há turno ativo rodando agora
+/// (turno nulo OU estado já fora de execução, cobrindo linhas legadas cujo `turno` ficou preso).
+pub(crate) fn sessao_sem_turno_ativo(sess: &Value) -> bool {
+    let em_execucao = matches!(
+        sess["estado"].as_str(),
+        Some("rodando" | "esperando_permissao" | "aguardando_permissao")
+    );
+    sess["turno"].is_null() || !em_execucao
+}
+
+/// Verdadeiro quando a sessão foi derrubada por queda/reinício do motor e deve ficar apta à
+/// retomada automática (`TurnoFalhou`) em vez de virar `parou` definitivo.
+pub(crate) fn sessao_interrompida_por_queda(sess: &Value) -> bool {
+    sess["estado"].as_str() == Some("erro")
+        || sess["interrompida"].as_bool() == Some(true)
+        || sess["motivo"].as_str() == Some("reinicio_do_motor")
+        || sess["fila"]["parada_por"].as_str() == Some("queda")
+}
+
 impl EmissorSituacao {
     /// : `rodando` preso. O motor não manda `turno.fim` sintético no reinício (P-19), e um
     /// `turno.fim` perdido deixaria `rodando = 1` para sempre (segura a conclusão e a
-    /// retomada). Solta quando a sessão do servidor não tem turno aberto (`turno` nulo na
-    /// projeção) e a marca é de antes deste processo subir (o primeiro passo depois do boot
-    /// já reconcilia) ou tem mais de [`FOLGA_RODANDO_MS`]. CAS no `rodando_desde` lido; quem
-    /// estava `trabalhando` vira `parou` (a varredura do mesmo passo emite).
+    /// retomada). Solta quando a sessão do servidor não tem turno ativo (`turno` nulo ou
+    /// estado fora de execução na projeção) e a marca é de antes deste processo subir (o
+    /// primeiro passo depois do boot já reconcilia) ou tem mais de [`FOLGA_RODANDO_MS`].
+    /// Quando a sessão foi interrompida por queda/reinício, preserva `situacao = 'trabalhando'`
+    /// e grava `parou_em` + `limite` de erro transitório para a retomada automática agir; nos
+    /// demais casos silenciosos, quem estava `trabalhando` vira `parou`.
     pub async fn reconciliar_rodando(&self, srv: Option<Arc<Srv>>, agora: i64) -> usize {
         let Some(srv) = srv else {
             return 0;
@@ -759,27 +835,47 @@ impl EmissorSituacao {
         .await
         .unwrap_or_default();
         let mut soltos = 0;
+        let lim_queda = limite_de_erro("O motor reiniciou com um turno aberto.");
+        let pref_erro = format!("{PREFIXO_LIMITE_ERRO}%");
         for (id, sessao, desde) in linhas {
             let Ok(Some(sess)) = srv.banco.ler::<Value>(crate::banco::SESSOES, &sessao) else {
                 continue;
             };
-            if !sess["turno"].is_null() {
+            if !sessao_sem_turno_ativo(&sess) {
                 continue;
             }
-            let r = sqlx::query(
-                "UPDATE conversas SET rodando = 0, atualizado_em = ?1, \
-                 situacao = CASE WHEN situacao = 'trabalhando' THEN 'parou' ELSE situacao END, \
-                 situacao_em = CASE WHEN situacao = 'trabalhando' THEN ?1 ELSE situacao_em END, \
-                 situacao_de = CASE WHEN situacao = 'trabalhando' THEN 'app' ELSE situacao_de END, \
-                 espera = CASE WHEN situacao = 'trabalhando' \
-                          THEN 'O turno terminou sem o aviso de fim (reinício).' ELSE espera END \
-                 WHERE id = ?2 AND rodando = 1 AND rodando_desde IS ?3",
-            )
-            .bind(agora)
-            .bind(id)
-            .bind(desde)
-            .execute(&self.nucleo)
-            .await;
+            let r = if sessao_interrompida_por_queda(&sess) {
+                sqlx::query(
+                    "UPDATE conversas SET rodando = 0, atualizado_em = ?1, \
+                     parou_em = CASE WHEN situacao = 'trabalhando' THEN ?1 ELSE parou_em END, \
+                     limite = CASE WHEN situacao = 'trabalhando' \
+                                    AND (COALESCE(limite, '') = '' OR limite LIKE ?4) \
+                                   THEN ?5 ELSE limite END \
+                     WHERE id = ?2 AND rodando = 1 AND rodando_desde IS ?3",
+                )
+                .bind(agora)
+                .bind(id)
+                .bind(desde)
+                .bind(&pref_erro)
+                .bind(&lim_queda)
+                .execute(&self.nucleo)
+                .await
+            } else {
+                sqlx::query(
+                    "UPDATE conversas SET rodando = 0, atualizado_em = ?1, \
+                     situacao = CASE WHEN situacao = 'trabalhando' THEN 'parou' ELSE situacao END, \
+                     situacao_em = CASE WHEN situacao = 'trabalhando' THEN ?1 ELSE situacao_em END, \
+                     situacao_de = CASE WHEN situacao = 'trabalhando' THEN 'app' ELSE situacao_de END, \
+                     espera = CASE WHEN situacao = 'trabalhando' \
+                              THEN 'O turno terminou sem o aviso de fim (reinício).' ELSE espera END \
+                     WHERE id = ?2 AND rodando = 1 AND rodando_desde IS ?3",
+                )
+                .bind(agora)
+                .bind(id)
+                .bind(desde)
+                .execute(&self.nucleo)
+                .await
+            };
             if r.is_ok_and(|r| r.rows_affected() > 0) {
                 soltos += 1;
             }
@@ -1633,5 +1729,50 @@ mod testes_motivo_espera {
             ),
             (true, Some("aprovacao"))
         );
+    }
+
+    #[test]
+    fn erro_motor_e_reconciliacao_de_turno_preso() {
+        use super::{
+            erro_motor_derruba_turno, sessao_interrompida_por_queda, sessao_sem_turno_ativo,
+        };
+        use serde_json::json;
+
+        assert!(erro_motor_derruba_turno("sessao.interrompida_por_reinicio"));
+        assert!(erro_motor_derruba_turno("agente.morreu"));
+        assert!(erro_motor_derruba_turno("agente.falhou_ao_iniciar"));
+        assert!(erro_motor_derruba_turno("sessao.memoria_estourada"));
+        assert!(!erro_motor_derruba_turno("agente.opcao_indisponivel"));
+        assert!(!erro_motor_derruba_turno("fila.cheia"));
+
+        assert!(sessao_sem_turno_ativo(
+            &json!({ "estado": "erro", "turno": "t-1" })
+        ));
+        assert!(sessao_sem_turno_ativo(
+            &json!({ "estado": "dormindo", "turno": "t-1" })
+        ));
+        assert!(sessao_sem_turno_ativo(
+            &json!({ "estado": "rodando", "turno": null })
+        ));
+        assert!(!sessao_sem_turno_ativo(
+            &json!({ "estado": "rodando", "turno": "t-1" })
+        ));
+        assert!(!sessao_sem_turno_ativo(
+            &json!({ "estado": "esperando_permissao", "turno": "t-1" })
+        ));
+
+        assert!(sessao_interrompida_por_queda(&json!({ "estado": "erro" })));
+        assert!(sessao_interrompida_por_queda(
+            &json!({ "estado": "dormindo", "interrompida": true })
+        ));
+        assert!(sessao_interrompida_por_queda(
+            &json!({ "estado": "dormindo", "motivo": "reinicio_do_motor" })
+        ));
+        assert!(sessao_interrompida_por_queda(
+            &json!({ "estado": "livre", "fila": { "parada": true, "parada_por": "queda" } })
+        ));
+        assert!(!sessao_interrompida_por_queda(
+            &json!({ "estado": "livre", "interrompida": false })
+        ));
     }
 }

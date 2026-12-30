@@ -186,6 +186,9 @@ describe('Onda 3 · Funções puras (escritorio-vivo, cotas-mostrador, caixa-qua
     assert.equal(sessaoPodeContinuar({ estado: 'fechada', erro: 'timeout' }), true);
     assert.equal(sessaoPodeContinuar({ estado: 'fechada' }), false);
     assert.equal(sessaoPodeContinuar({ estado: 'rodando' }), false);
+    assert.equal(sessaoPodeContinuar({ estado: 'dormindo', interrompida: true, orq: { situacao: 'concluida' } }), false);
+    assert.equal(sessaoParada({ estado: 'dormindo', interrompida: true, orq: { situacao: 'concluida' } }), false);
+    assert.equal(sessaoParada({ estado: 'erro', interrompida: true, orq: { situacao: 'concluida' } }), true);
 
     assert.equal(classificarRaiaQuadro({ estado: 'livre' }, 0), 'fila');
     assert.equal(classificarRaiaQuadro({ estado: 'rodando' }, 0), 'rodando');
@@ -193,6 +196,19 @@ describe('Onda 3 · Funções puras (escritorio-vivo, cotas-mostrador, caixa-qua
     assert.equal(classificarRaiaQuadro({ estado: 'rodando' }, 2), 'porti');
     assert.equal(classificarRaiaQuadro({ estado: 'erro' }, 0), 'parou');
     assert.equal(classificarRaiaQuadro({ estado: 'fechada' }, 0), 'concluidos');
+    // Sessões livres/dormindo concluídas ou esperando ok não caem em "Na fila"
+    assert.equal(classificarRaiaQuadro({ estado: 'livre', orq: { situacao: 'concluida' } }, 0), 'concluidos');
+    assert.equal(classificarRaiaQuadro({ estado: 'dormindo', orq: { situacao: 'concluida' } }, 0), 'concluidos');
+    assert.equal(classificarRaiaQuadro({ estado: 'dormindo', interrompida: true, orq: { situacao: 'concluida' } }, 0), 'concluidos');
+    assert.equal(classificarRaiaQuadro({ estado: 'livre', orq: { situacao: 'esperando', esperando_ok: true } }, 0), 'porti');
+    assert.equal(classificarRaiaQuadro({ estado: 'dormindo', orq: { situacao: 'parou' } }, 0), 'parou');
+    assert.equal(classificarRaiaQuadro({ estado: 'livre', fila: { parada: true, itens: [{ id: '1' }] } }, 0), 'parou');
+    assert.equal(classificarRaiaQuadro({ estado: 'livre', fila: { parada: false, itens: [{ id: '1' }] } }, 0), 'fila');
+    assert.equal(classificarRaiaQuadro({ estado: 'livre', equipe: { delegados: [{ estado: 'trabalhando' }] } }, 0), 'rodando');
+    assert.equal(classificarRaiaQuadro({ estado: 'dormindo' }, 0), 'concluidos');
+    assert.equal(classificarRaiaQuadro({ estado: 'dormindo', orq: { situacao: 'trabalhando' } }, 0), 'concluidos');
+    assert.equal(classificarRaiaQuadro({ estado: 'livre', ultimo_turno_fim: { motivo: 'fim' } }, 0), 'concluidos');
+    assert.equal(classificarRaiaQuadro({ estado: 'livre', ultimo_turno_fim: { motivo: 'fim' }, orq: { situacao: 'esperando', esperando_ok: false } }, 0), 'fila');
 
     const sessoes = [
       { sessao: 's-1', agente: 'claude', estado: 'rodando', titulo: 'Implementar quadro', ultima_atividade: '2026-12-17T10:00:00Z' },

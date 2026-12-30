@@ -557,6 +557,8 @@ export function pendentesDaSessao(sessao) {
 export function sessaoParada(s) {
   if (!s) return false;
   if (s.estado === 'erro' || s.estado === 'parada_no_limite') return true;
+  const sit = s.orq && typeof s.orq.situacao === 'string' ? s.orq.situacao.toLowerCase() : '';
+  if (sit === 'concluida') return false;
   return s.interrompida === true && s.estado !== 'rodando' && s.estado !== 'fechada';
 }
 

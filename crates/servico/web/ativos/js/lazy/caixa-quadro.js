@@ -115,12 +115,20 @@ export function garantirCssCaixaQuadro() {
   if (document.head) document.head.append(link);
 }
 
+function filaPendenteDaSessao(s) {
+  const f = s && s.fila && typeof s.fila === 'object' ? s.fila : null;
+  if (!f) return { qtd: 0, parada: false };
+  const qtd = Array.isArray(f.itens) ? f.itens.length : Math.max(0, Number(f.tamanho || 0));
+  return { qtd, parada: f.parada === true || f.parada === 1 };
+}
+
 /** Sessão em estado parado/erro apta a receber retomada pelo botão "Continuar". */
 export function sessaoPodeContinuar(s) {
   if (!s || typeof s !== 'object') return false;
   const st = txt(s.estado).toLowerCase();
+  const sit = txt(s.orq && s.orq.situacao).toLowerCase();
   if (['erro', 'parada_no_limite', 'cancelada', 'interrompida'].includes(st)) return true;
-  if (s.interrompida === true && st !== 'rodando') return true;
+  if (s.interrompida === true && st !== 'rodando' && sit !== 'concluida') return true;
   if (st === 'fechada') {
     if (s.falhou === true || s.com_falha === true) return true;
     if (txt(s.erro || s.motivo_erro || s.motivo_parada).trim()) return true;
@@ -133,10 +141,21 @@ export function sessaoPodeContinuar(s) {
 export function classificarRaiaQuadro(s, pendentesCount = 0) {
   if (!s || typeof s !== 'object') return 'fila';
   const st = txt(s.estado).toLowerCase();
-  if (st === 'esperando_permissao' || pendentesCount > 0) return 'porti';
+  const orq = s.orq && typeof s.orq === 'object' ? s.orq : null;
+  const sit = txt(orq && orq.situacao).toLowerCase();
+  const espOk = Boolean(orq && orq.esperando_ok === true);
+  const eq = normalizarEquipe(s.equipe);
+  const fila = filaPendenteDaSessao(s);
+
+  if (st === 'esperando_permissao' || pendentesCount > 0 || espOk) return 'porti';
   if (sessaoParada(s) || sessaoPodeContinuar(s)) return 'parou';
-  if (st === 'rodando') return 'rodando';
-  if (st === 'fechada') return 'concluidos';
+  if (st !== 'rodando' && st !== 'fechada' && ['parou', 'parada', 'travada'].includes(sit)) return 'parou';
+  if (st !== 'rodando' && st !== 'fechada' && fila.parada && fila.qtd > 0) return 'parou';
+  if (st === 'rodando' || eq.resumo.trabalhando > 0) return 'rodando';
+  if (st === 'fechada' || sit === 'concluida') return 'concluidos';
+  if (fila.qtd > 0 || txt(s.motivo_espera).toLowerCase() === 'teto_sessoes') return 'fila';
+  if (sit === 'esperando') return 'fila';
+  if (st === 'dormindo' || (st === 'livre' && s.ultimo_turno_fim)) return 'concluidos';
   return 'fila';
 }
 
