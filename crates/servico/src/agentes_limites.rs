@@ -2585,11 +2585,17 @@ async fn sincronizar_modelos_oferecidos_perfil(
     .await;
 }
 
-/// Reage imediatamente a eventos `erro` vindos do nó cujo código seja `agente.opcao_indisponivel`
-/// para `recurso == "modelo"`: reconcilia `opcoes_json` do perfil com os `oferecidos` reais e
-/// dispara failover automático (outra conta ou modelo compatível) para a fila nunca ficar parada.
+/// Reage imediatamente a eventos `erro` vindos do nó:
+/// - `sessao.interrompida_por_reinicio`: acorda a varredura de retomada para continuar o chat
+///   automaticamente (soltando a fila parada por queda ou enviando continuação);
+/// - `agente.opcao_indisponivel` para `recurso == "modelo"`: reconcilia `opcoes_json` do perfil
+///   com os `oferecidos` reais e dispara failover automático para a fila nunca ficar parada.
 pub async fn ao_evento_erro(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
     let dados = &ev["dados"];
+    if dados["codigo"].as_str() == Some("sessao.interrompida_por_reinicio") {
+        srv.agentes.acordar_esperas.notify_one();
+        return;
+    }
     if dados["codigo"].as_str() != Some("agente.opcao_indisponivel") {
         return;
     }
@@ -3479,6 +3485,16 @@ async fn retomar_turno_pos_failover(
     sessao_id: &str,
     texto_override: Option<&str>,
 ) {
+    let _ = retomar_turno_pos_failover_com_chave(srv, no_id, sessao_id, texto_override, None).await;
+}
+
+async fn retomar_turno_pos_failover_com_chave(
+    srv: &Arc<Srv>,
+    no_id: &str,
+    sessao_id: &str,
+    texto_override: Option<&str>,
+    chave_envio: Option<&str>,
+) -> bool {
     // Evita `ferramentas.credencial_indisponivel` ao acordar sessões que ficaram em `estado = "erro"`.
     let retomada_erro = preparar_retomada_erro_failover(srv, no_id, sessao_id);
     // P-2: quem solta aqui é o serviço, por conta própria (`automatico`). O motor não
@@ -3493,16 +3509,16 @@ async fn retomar_turno_pos_failover(
     .await;
     let Ok(crate::comandos::Resultado::Resposta(ref v)) = r_soltar else {
         restaurar_erro_failover_se_nao_avancou(srv, no_id, sessao_id, retomada_erro);
-        return;
+        return false;
     };
     if v["ok"] != true {
         restaurar_erro_failover_se_nao_avancou(srv, no_id, sessao_id, retomada_erro);
-        return;
+        return false;
     }
     let res = &v["resultado"];
     if fila_seguiu_parada(res) {
         restaurar_erro_failover_se_nao_avancou(srv, no_id, sessao_id, retomada_erro);
-        return;
+        return false;
     }
     let drenou_fila = res["retomou"].as_bool() == Some(true)
         || res["liberados"].as_u64().unwrap_or(0) > 0
@@ -3510,25 +3526,36 @@ async fn retomar_turno_pos_failover(
         || res["itens"].as_u64().unwrap_or(0) > 0
         || res["quantidade"].as_u64().unwrap_or(0) > 0;
     if drenou_fila {
-        return;
+        return true;
     }
-    let texto = texto_override
-        .unwrap_or("Continue de onde parou após troca automática no limite.");
-    let r_env = encaminhar_no(
-        srv,
-        no_id,
-        "sessao.enviar",
-        json!({
-            "sessao": sessao_id,
-            "origem": "aplicativo",
-            "texto": texto,
-        }),
-        Duration::from_secs(srv.cfg.prazo_comando_s.min(20)),
-    )
-    .await;
-    if !matches!(r_env, Ok(crate::comandos::Resultado::Resposta(ref vr)) if vr["ok"] == true) {
+    let texto = texto_override.unwrap_or("Continue de onde parou após troca automática no limite.");
+    let payload = json!({
+        "sessao": sessao_id,
+        "origem": "aplicativo",
+        "texto": texto,
+    });
+    let prazo = Duration::from_secs(srv.cfg.prazo_comando_s.min(20));
+    let r_env = if let Some(chave) = chave_envio.filter(|k| !k.is_empty()) {
+        crate::comandos::encaminhar(
+            srv,
+            no_id,
+            "sessao.enviar",
+            payload,
+            Some(chave.to_owned()),
+            prazo,
+        )
+        .await
+    } else {
+        encaminhar_no(srv, no_id, "sessao.enviar", payload, prazo).await
+    };
+    let aceito = matches!(
+        r_env,
+        Ok(crate::comandos::Resultado::Resposta(ref vr)) if vr["ok"] == true
+    ) || matches!(r_env, Ok(crate::comandos::Resultado::EmAndamento { .. }));
+    if !aceito {
         restaurar_erro_failover_se_nao_avancou(srv, no_id, sessao_id, retomada_erro);
     }
+    aceito
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5862,17 +5889,78 @@ pub async fn tentar_failover_antes_de_soltar_fila(
 /// de spawns simultâneos quando muitas conversas ficaram presas juntas).
 const MAX_RECUPERAR_PARADA_POR_CICLO: usize = 4;
 
+/// Idade máxima de uma interrupção `sessao.interrompida_por_reinicio` elegível para continuação
+/// automática (`30 min`), evitando acordar sessões históricas antigas ao religar o servidor.
+const MAX_IDADE_RETOMADA_REINICIO_S: i64 = 1_800;
+
+/// Mensagem enviada quando a fila estava vazia após `sessao.interrompida_por_reinicio`.
+const TEXTO_RETOMADA_REINICIO: &str = "O motor reiniciou no meio do turno anterior. Confira o estado atual no workspace e continue exatamente de onde parou, sem refazer o que já foi concluído.";
+
+/// Chave determinística de idempotência para a retomada automática de `sessao.interrompida_por_reinicio`,
+/// vinculada ao último evento projetado na sessão (evita duplicação em timeout/202).
+fn chave_retomada_reinicio(sessao_id: &str, sess: &Value) -> String {
+    let ev_id = sess
+        .get("ultimo_evento_id")
+        .and_then(|v| {
+            v.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(ToOwned::to_owned))
+        })
+        .unwrap_or_default();
+    let hash = util::sha256_hex(format!("reinicio:{sessao_id}:{ev_id}").as_bytes());
+    format!("reinicio-{}", &hash[..24])
+}
+
+/// Confere se a conversa ligada à sessão bloqueia retomada automática após reinício do motor
+/// (conversa encerrada/parada manualmente ou já esperando aprovação humana em dúvida/entrega).
+async fn conversa_bloqueia_retomada_reinicio(pool: &SqlitePool, sessao_id: &str) -> bool {
+    let conv: Option<(i64, String, String, String)> = sqlx::query_as(
+        "SELECT id, email, estado, situacao FROM conversas WHERE sessao = ?1 LIMIT 1",
+    )
+    .bind(sessao_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let Some((conv_id, email, estado, situacao)) = conv else {
+        return false;
+    };
+    if estado != "ativa" || situacao == "parou" {
+        return true;
+    }
+    let tem_duvida: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM duvidas WHERE email = ?1 AND conversa_id = ?2 AND estado = 'aberta'",
+    )
+    .bind(&email)
+    .bind(conv_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+    if tem_duvida > 0 {
+        return true;
+    }
+    let tem_entrega: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM entregas WHERE conversa_id = ?1 AND estado = 'pronta'",
+    )
+    .bind(conv_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+    tem_entrega > 0
+}
+
 /// Varre sessões presas em `parada_no_limite` (ou com fila parada por queda devido a
-/// `agente.opcao_indisponivel` / `ferramentas.credencial_indisponivel` / conta incompatível com o
-/// modelo) sem espera ativa em `agenda_esperas_limite`, retomando ou fazendo failover
-/// automaticamente assim que houver conta/modelo/provedor saudável livre.
+/// `sessao.interrompida_por_reinicio` / `agente.opcao_indisponivel` /
+/// `ferramentas.credencial_indisponivel` / conta incompatível com o modelo) sem espera ativa em
+/// `agenda_esperas_limite`, retomando ou fazendo failover automaticamente assim que houver
+/// conta/modelo/provedor saudável livre.
 /// Devolve `(recuperadas, tem_mais_prontas, tem_em_cooldown)`.
 pub async fn recuperar_sessoes_paradas_no_limite(srv: &Arc<Srv>) -> (usize, bool, bool) {
     let pool = srv.banco.pool_nucleo();
     let agora = util::agora_unix();
 
-    let candidatas: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT ss.sessao_id, ss.no_id, ss.dono_sessao \
+    let candidatas: Vec<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT ss.sessao_id, ss.no_id, ss.dono_sessao, ss.atualizado_em \
            FROM servico_sessoes ss \
           WHERE ( \
                 ss.estado = 'parada_no_limite' \
@@ -5895,13 +5983,150 @@ pub async fn recuperar_sessoes_paradas_no_limite(srv: &Arc<Srv>) -> (usize, bool
     let mut tem_mais_prontas = false;
     let mut tem_em_cooldown = false;
 
-    for (sid, no_id, dono_sessao) in candidatas {
+    for (sid, no_id, dono_sessao, atualizado_em) in candidatas {
         if srv.desligando.load(Ordering::SeqCst) {
             break;
         }
         if !util::id_valido(&sid) || !util::id_valido(&no_id) || !srv.conectado(&no_id) {
             continue;
         }
+
+        let Ok(Some(sess)) = srv.banco.ler::<Value>(SESSOES, &sid) else {
+            continue;
+        };
+        let estado_sess = sess["estado"].as_str().unwrap_or("");
+        let eh_parada_limite = estado_sess == "parada_no_limite";
+        let eh_queda_recuperavel =
+            matches!(estado_sess, "erro" | "livre") && crate::api::fila_parada_por_queda(&sess);
+        if !eh_parada_limite && !eh_queda_recuperavel {
+            continue;
+        }
+        let erro_codigo = sess["ultimo_erro"]["codigo"].as_str().unwrap_or("");
+        let erro_reinicio = erro_codigo == "sessao.interrompida_por_reinicio";
+        let erro_opcao_modelo = erro_codigo == "agente.opcao_indisponivel"
+            && sess["ultimo_erro"]["detalhes"]["recurso"].as_str() == Some("modelo");
+        let erro_credencial_ferr = erro_codigo == "ferramentas.credencial_indisponivel";
+
+        // Continuação automática de chats interrompidos por reinício do motor (`M-58` / `P-2`):
+        // vale para qualquer sessão (direta, avulsa, item da Caixa ou delegada), com guarda de
+        // janela recente, estado da conversa, anti-laço e failover se a conta estiver limitada.
+        if !eh_parada_limite && eh_queda_recuperavel && erro_reinicio {
+            if atualizado_em > 0
+                && agora.saturating_sub(atualizado_em) > MAX_IDADE_RETOMADA_REINICIO_S
+            {
+                continue;
+            }
+            match srv.agentes.estado_retomada_reinicio(&sid) {
+                crate::agentes_contas::EstadoRetomadaReinicio::EmEspera => {
+                    tem_em_cooldown = true;
+                    continue;
+                }
+                crate::agentes_contas::EstadoRetomadaReinicio::Esgotada => {
+                    continue;
+                }
+                crate::agentes_contas::EstadoRetomadaReinicio::Pronta => {}
+            }
+            if conversa_bloqueia_retomada_reinicio(pool, &sid).await {
+                continue;
+            }
+            if recuperadas >= MAX_RECUPERAR_PARADA_POR_CICLO {
+                tem_mais_prontas = true;
+                break;
+            }
+
+            let pessoa = if !dono_sessao.trim().is_empty() {
+                dono_sessao.clone()
+            } else {
+                sess["dono_sessao"].as_str().unwrap_or_default().to_owned()
+            };
+            let modelo_opt = sess["modelo"].as_str().filter(|s| !s.is_empty());
+
+            if let Some(conta) =
+                resolver_conta_do_evento_limite(pool, &no_id, None, Some(&sid)).await
+            {
+                if conta.ciclo == "removendo" {
+                    continue;
+                }
+                if !pessoa.is_empty() {
+                    let grupo = normalizar_grupo_cota(&conta.provedor, None, modelo_opt);
+                    let conta_ok = conta_elegivel_e_livre_para_modelo(
+                        pool,
+                        &pessoa,
+                        &no_id,
+                        &conta.provedor,
+                        &conta.conta_id,
+                        &grupo,
+                        modelo_opt,
+                        agora,
+                    )
+                    .await;
+                    if !conta_ok {
+                        let (troca_auto, esperar_lim, _) =
+                            ler_politica_fila_pessoa(pool, &pessoa).await;
+                        let serve_rotina =
+                            crate::agentes_contas::sessao_serve_rotina(pool, &sid, &sess).await;
+                        if troca_auto || esperar_lim || serve_rotina {
+                            let _ = srv.agentes.registrar_retomada_reinicio(&sid);
+                            if aplicar_failover_ou_espera(
+                                srv,
+                                &no_id,
+                                &sid,
+                                &conta,
+                                &grupo,
+                                "limitado_5h",
+                                modelo_opt,
+                                None,
+                            )
+                            .await
+                            {
+                                recuperadas += 1;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            let tentativa = srv.agentes.registrar_retomada_reinicio(&sid);
+            let trava = srv.agentes.trava_sessao(&sid);
+            let _g = trava.lock().await;
+            let sess_atual = srv
+                .banco
+                .ler::<Value>(SESSOES, &sid)
+                .ok()
+                .flatten()
+                .filter(|s| {
+                    s["no"] == no_id.as_str()
+                        && matches!(s["estado"].as_str(), Some("erro" | "livre"))
+                        && crate::api::fila_parada_por_queda(s)
+                        && s["ultimo_erro"]["codigo"].as_str()
+                            == Some("sessao.interrompida_por_reinicio")
+                });
+            let Some(s_atual) = sess_atual else {
+                continue;
+            };
+            let chave = chave_retomada_reinicio(&sid, &s_atual);
+            let ok = retomar_turno_pos_failover_com_chave(
+                srv,
+                &no_id,
+                &sid,
+                Some(TEXTO_RETOMADA_REINICIO),
+                Some(&chave),
+            )
+            .await;
+            srv.banco.auditar(json!({
+                "tipo": "sessao.retomada_reinicio",
+                "sessao": sid,
+                "no": no_id,
+                "tentativa": tentativa,
+                "ok": ok,
+            }));
+            if ok {
+                recuperadas += 1;
+            }
+            continue;
+        }
+
         if !srv.agentes.pode_tentar_recuperacao_parada(&sid) {
             tem_em_cooldown = true;
             continue;
@@ -5910,21 +6135,6 @@ pub async fn recuperar_sessoes_paradas_no_limite(srv: &Arc<Srv>) -> (usize, bool
             tem_mais_prontas = true;
             break;
         }
-
-        let Ok(Some(sess)) = srv.banco.ler::<Value>(SESSOES, &sid) else {
-            continue;
-        };
-        let estado_sess = sess["estado"].as_str().unwrap_or("");
-        let eh_parada_limite = estado_sess == "parada_no_limite";
-        let eh_queda_recuperavel = matches!(estado_sess, "erro" | "livre")
-            && crate::api::fila_parada_por_queda(&sess);
-        if !eh_parada_limite && !eh_queda_recuperavel {
-            continue;
-        }
-        let erro_codigo = sess["ultimo_erro"]["codigo"].as_str().unwrap_or("");
-        let erro_opcao_modelo = erro_codigo == "agente.opcao_indisponivel"
-            && sess["ultimo_erro"]["detalhes"]["recurso"].as_str() == Some("modelo");
-        let erro_credencial_ferr = erro_codigo == "ferramentas.credencial_indisponivel";
         let Some(conta) = resolver_conta_do_evento_limite(pool, &no_id, None, Some(&sid)).await
         else {
             continue;
