@@ -18,7 +18,7 @@ use nucleo_equipe::benchmarks::{
     EntradaRanking, FuncionarioModeloRef, OpcoesResolverModelo, PerfilBenchmark, ResolucaoModelo,
     agentes_com_conta, catalogo_modelos_curado, dividir_modelo, esforco_que_cabe,
     garantir_migracao_revisao_sem_grok, harness_sem_conta, ler_limitados, ler_opcoes_agentes,
-    limitados_das_contas, normalizar_id_modelo, resolver_modelo,
+    limitados_das_contas, modelos_ausentes_das_contas, normalizar_id_modelo, resolver_modelo,
 };
 use nucleo_fundacao::Recusa;
 use nucleo_fundacao::esquema::guarda_do_registro_recusa;
@@ -3520,6 +3520,9 @@ impl ServicoRegras {
                 let com_conta = agentes_com_conta(&self.nucleo).await;
                 limitados.extend(harness_sem_conta(&com_conta, &func_ref, &rankings));
                 limitados.extend(limitados_das_contas(&self.nucleo, &email, t).await);
+                limitados.extend(
+                    modelos_ausentes_das_contas(&self.nucleo, &email, &func_ref, &rankings).await,
+                );
             }
             let res = resolver_modelo_para_item(
                 &func_ref,
@@ -9576,6 +9579,152 @@ mod testes_rotina_sem_harness_de_rotina {
         let it_man = svc.um_item("leo@ex.com", man.id).await?;
         assert_eq!(it_man.modelo_tarefa, "antigravity/gemini-4-neon");
         assert_eq!(it_man.esforco_tarefa, "xhigh");
+
+        bancos.fechar().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn entregar_filtra_modelo_ausente_em_opcoes_json_antes_do_ranking()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let bancos = abrir_conjunto_bancos(dir.path()).await?;
+        let pool = &bancos.nucleo.pool;
+        let t0 = 1_800_000_000_000_i64;
+        let t0_s = t0 / 1_000;
+        let cfg = ConfigRegras {
+            area_casa: "trabalho".to_owned(),
+            areas: vec![AreaDefinicao {
+                id: "trabalho".to_owned(),
+                nome: "Trabalho".to_owned(),
+                caminho: "/srv/trabalho".to_owned(),
+                membros: vec!["leo".to_owned()],
+            }],
+            ..ConfigRegras::default()
+        };
+        let svc = ServicoRegras::novo(
+            pool.clone(),
+            bancos.eventos.pool.clone(),
+            cfg,
+            None,
+        )
+        .com_harness_rotinas(vec!["claude".to_owned(), "antigravity".to_owned()]);
+        let leo = PessoaAgenda {
+            email: "leo@ex.com".to_owned(),
+            nome: "Leo".to_owned(),
+            usuario: "leo".to_owned(),
+            via: "tela".to_owned(),
+            eh_ponte: false,
+        };
+        let _ = svc.tocar_pessoa(&leo, t0).await?;
+        sqlx::query("UPDATE pessoas SET usuario = 'leo' WHERE email = 'leo@ex.com'")
+            .execute(pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO auth_contas \
+             (pessoa, email, nome, papel, escopo_acesso, estado, origem_auth, senha_hash, \
+              versao_seguranca, epoca_aparelhos, criado_em, atualizado_em) \
+             VALUES ('leo', 'leo@ex.com', 'Leo', 'administrador', 'completo', 'ativa', 'local', \
+                     '$argon2id$v=19$m=19456,t=2,p=1$salteste12345678$hashteste1234567890', \
+                     1, 1, ?1, ?1)",
+        )
+        .bind(t0_s)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO nos_usuarios_so \
+             (no_id, dono_pessoa, usuario_so_fixado, uid_so_fixado, sistema_op, impressao_chave_no, pareado_em) \
+             VALUES ('no-vps', 'leo', 'leo', 1000, 'linux', 'chave-vps', ?1)",
+        )
+        .bind(t0_s)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO agentes_contas \
+             (conta_id, escopo_conta, dono_pessoa, provedor, tipo, apelido, quem_usa, \
+              estado_tecnico, pausada, estado_conta, ciclo, impressao_identidade, \
+              criada_por, desafio_tipo, desafio_hash, etag, criada_em, conectada_em, atualizada_em) \
+             VALUES ('ct_ag_leo', 'pessoal', 'leo', 'antigravity', 'login_assinatura', 'ag', 'dono', \
+                     'ativa', 0, 'ativa', 'vigente', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', \
+                     'leo', 'titular_reauth', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', \
+                     'etag-teste', ?1, ?1, ?1)",
+        )
+        .bind(t0_s)
+        .execute(pool)
+        .await?;
+        let opcoes_sem_helium = json!({
+            "opcoes": [{
+                "id": "model",
+                "categoria": "model",
+                "valores": [
+                    {"valor": "gemini-4-neon"},
+                    {"valor": "gemini-4-hydrogen"}
+                ]
+            }]
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO agentes_contas_perfis \
+             (conta_id, no_id, perfil_nome, origem, estado_local, opcoes_json, conduzido_por, criado_em, atualizado_em) \
+             VALUES ('ct_ag_leo', 'no-vps', 'ct_ag_leo', 'importado_pasta', 'pronto', ?1, 'leo', ?2, ?2)",
+        )
+        .bind(&opcoes_sem_helium)
+        .bind(t0_s)
+        .execute(pool)
+        .await?;
+
+        let ranking = json!([
+            {"harness": "antigravity", "modelo": "gemini-helium", "esforco": "xhigh", "nome": "Gemini Helium", "score": 99.0, "motivo": "topo"},
+            {"harness": "antigravity", "modelo": "gemini-4-neon", "esforco": "xhigh", "nome": "Gemini 4 Neon", "score": 95.0, "motivo": "segundo"}
+        ])
+        .to_string();
+        sqlx::query(
+            "INSERT OR REPLACE INTO benchmarks (especialidade, ranking, fonte, atualizado_em) \
+             VALUES ('arquitetura', ?1, 'teste', ?2)",
+        )
+        .bind(&ranking)
+        .bind(t0)
+        .execute(pool)
+        .await?;
+
+        let func_id: i64 = sqlx::query_scalar(
+            "INSERT INTO funcionarios \
+             (slug, nome, papel, especialidade, modo_modelo, harness, modelo, esforco, ativo, criado_em, atualizado_em) \
+             VALUES ('dev-infra', 'Dev Infra', 'especialista', 'arquitetura', 'benchmark', 'antigravity', 'gemini-helium', 'xhigh', 1, ?1, ?1) \
+             RETURNING id",
+        )
+        .bind(t0)
+        .fetch_one(pool)
+        .await?;
+
+        let criado = svc
+            .criar_item(
+                &leo,
+                &EntradaCriarItem {
+                    texto: "Investigar rotina".to_owned(),
+                    funcionario_id: Some(func_id),
+                    area: Some("trabalho".to_owned()),
+                    origem: Some("rotina".to_owned()),
+                    autoridade: Some("app".to_owned()),
+                    ..Default::default()
+                },
+                false,
+                t0 + 1_000,
+            )
+            .await?;
+
+        let (agente, modelo) = match svc
+            .entregar(&leo, criado.id, false, false, None, t0 + 2_000)
+            .await?
+        {
+            ResultadoEntregaItem::Nova { agente, modelo, .. } => (agente, modelo),
+            outro => return Err(format!("esperado Nova, veio {outro:?}").into()),
+        };
+        assert_eq!(agente, "antigravity");
+        assert_eq!(
+            modelo, "gemini-4-neon",
+            "gemini-helium ausente em opcoes_json deve ser filtrado antes de resolver_modelo_para_item"
+        );
 
         bancos.fechar().await;
         Ok(())

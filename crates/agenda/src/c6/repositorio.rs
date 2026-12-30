@@ -70,8 +70,8 @@ use crate::c6::execucao::{
     EntradaScriptC6, ErroExecucaoC6, ErroSeloScriptC6, EstadoAprovacaoScript, EstadoExecucaoC6,
     ModoExecScript, OrigemDisparoC6, PoliticaConcorrencia, PoliticaMisfire,
     atingiu_limiar_falhas_consecutivas, atraso_recuo_freio_s, backoff_oneshot_s,
-    decidir_concorrencia, hash_exec_sha256_c6, lease_esta_ativo, selo_hmac_c6, validar_teto_min,
-    verificar_selo_c6,
+    decidir_concorrencia, hash_exec_sha256_c6, lease_esta_ativo, selo_hmac_c6, validar_cwd_rel,
+    validar_teto_min, verificar_selo_c6,
 };
 use crate::c6::fontes_e_bastidores::{
     AutoridadeAgenda, CategoriaOrqAviso, CredencialPeerUds, DecisaoSincroniaMd, DonoMotor,
@@ -9951,6 +9951,59 @@ impl RepositorioC6 {
         })
     }
 
+    /// Reconciliação idempotente na partida do agendador A6: materializa rotinas de `rotinas_so`
+    /// que usam shell na VPS (`modo = 'script'` ou `modo = 'agente'` com `gate_cmd`), estão
+    /// ligadas (não são propostas `criar` pendentes) e ainda não possuem linha em `agenda_itens`.
+    ///
+    /// Cada rotina materializada nasce com `dono_motor = 'novo'`, `ligada = 0`,
+    /// `suspensa_por = 'manual'` e `agenda_scripts.estado_aprovacao = 'pendente_n3'`, limpando
+    /// eventual `rodando_desde` preso no legado.
+    pub async fn reconciliar_rotinas_so_shell_na_partida(
+        &self,
+        agora_ms: i64,
+    ) -> Result<Vec<String>, ErroRepositorioC6> {
+        let agora_s = agora_ms.div_euclid(1000);
+        validar_timestamp(agora_s, "agora_ms")?;
+        tx_imediata!(&self.nucleo, |conn| {
+            let tem_rotinas: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'rotinas_so'",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(mapear_erro_sqlx)?;
+            if tem_rotinas == 0 {
+                return Ok(Vec::new());
+            }
+
+            let ids: Vec<i64> = sqlx::query_scalar(
+                "SELECT r.id \
+                   FROM rotinas_so r \
+                  WHERE r.ligada != 0 \
+                    AND NOT EXISTS (SELECT 1 FROM agenda_itens ai WHERE ai.rotina_so_id = r.id) \
+                    AND ( \
+                        (lower(trim(r.modo)) = 'script' AND lower(trim(r.executar_em)) = 'vps' AND trim(r.comando) != '') \
+                        OR (lower(trim(r.modo)) = 'agente' AND trim(r.gate_cmd) != '') \
+                    ) \
+                  ORDER BY r.id ASC",
+            )
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(mapear_erro_sqlx)?;
+
+            let mut criadas = Vec::new();
+            for rid in ids {
+                if let Some(item_id) =
+                    sincronizar_rotina_so_shell_tx(&mut *conn, rid, "", agora_ms)
+                        .await
+                        .map_err(mapear_erro_sqlx)?
+                {
+                    criadas.push(item_id);
+                }
+            }
+            Ok(criadas)
+        })
+    }
+
     /// Consulta o estado atual do lease de um item.
     pub async fn obter_lease(
         &self,
@@ -15905,7 +15958,6 @@ fn hash_origem_rotina_so(ent: &EntradaImportacaoRotinaSo) -> Result<String, Erro
     );
     Ok(sha256_hex(payload.as_bytes()))
 }
-
 /// Hash de origem do agendado: tudo o que o upsert grava em `agenda_itens`, senão a
 /// reimportação que só muda `nome` ou `area_id` cai em `inalterados` e não os aplica
 /// (DeepSeek 1214 #9).
@@ -15957,4 +16009,723 @@ fn hash_origem_script_crontab(ent: &EntradaImportacaoScript) -> Result<String, E
         lote_idx,
     );
     Ok(sha256_hex(payload.as_bytes()))
+}
+
+// =============================================================================
+// Ponte transacional `rotinas_so` (shell/gate na VPS) → `agenda_itens` + `agenda_scripts`
+// =============================================================================
+
+struct RotinaSoPonteRow {
+    id: i64,
+    email: String,
+    slug: String,
+    nome: String,
+    descricao: String,
+    modo: String,
+    cron: String,
+    fuso: String,
+    teto_min: i64,
+    cwd: String,
+    comando: String,
+    gate_cmd: String,
+    executar_em: String,
+    area_trabalho: String,
+    rodando_desde: Option<i64>,
+    proposta: String,
+    aprov_em: Option<i64>,
+    aprov_por: String,
+    aprov_selo: String,
+}
+
+impl_from_row_sqlite!(RotinaSoPonteRow {
+    id,
+    email,
+    slug,
+    nome,
+    descricao,
+    modo,
+    cron,
+    fuso,
+    teto_min,
+    cwd,
+    comando,
+    gate_cmd,
+    executar_em,
+    area_trabalho,
+    rodando_desde,
+    proposta,
+    aprov_em,
+    aprov_por,
+    aprov_selo,
+});
+
+struct ItemAgendaPonteRow {
+    id: String,
+    tipo: String,
+    pessoa: String,
+    area_id: Option<String>,
+    no_id: Option<String>,
+    dono_motor: String,
+    ligada: i64,
+    suspensa_por: String,
+}
+
+impl_from_row_sqlite!(ItemAgendaPonteRow {
+    id,
+    tipo,
+    pessoa,
+    area_id,
+    no_id,
+    dono_motor,
+    ligada,
+    suspensa_por,
+});
+
+fn normalizar_slug_ponte(raw: &str, rotina_id: i64) -> String {
+    let mut limpo = String::with_capacity(raw.len().min(64));
+    let mut ultimo_hifen = false;
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        let ok = ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '-' | '_');
+        if ok {
+            limpo.push(ch);
+            ultimo_hifen = false;
+        } else if !ultimo_hifen && !limpo.is_empty() {
+            limpo.push('-');
+            ultimo_hifen = true;
+        }
+        if limpo.len() >= 64 {
+            break;
+        }
+    }
+    let trimmed = limpo.trim_matches('-').to_owned();
+    if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('/') {
+        format!("rotina-{rotina_id}")
+    } else {
+        trimmed
+    }
+}
+
+fn normalizar_cwd_rel_ponte(
+    cwd_bruto: &str,
+    raiz_rel: Option<&str>,
+    raizes_abs: &[String],
+) -> String {
+    let t = cwd_bruto.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    if !t.starts_with('/') {
+        let limpo = t.trim_start_matches("./").trim_end_matches('/');
+        if validar_cwd_rel(limpo).is_ok() {
+            return limpo.to_owned();
+        }
+        return String::new();
+    }
+    let t_sem_barra = t.trim_end_matches('/');
+    for raiz_raw in raizes_abs {
+        let raiz = raiz_raw.trim().trim_end_matches('/');
+        if raiz.is_empty() {
+            continue;
+        }
+        if t_sem_barra == raiz {
+            return String::new();
+        }
+        if let Some(sub) = t_sem_barra.strip_prefix(&format!("{raiz}/"))
+            && validar_cwd_rel(sub).is_ok()
+        {
+            return sub.to_owned();
+        }
+    }
+    if let Some(rel) = raiz_rel.map(|r| r.trim_matches('/')).filter(|r| !r.is_empty()) {
+        let sufixo_exato = format!("/{rel}");
+        if t_sem_barra.ends_with(&sufixo_exato) {
+            return String::new();
+        }
+        let marcador = format!("/{rel}/");
+        if let Some((_, sub)) = t_sem_barra.rsplit_once(&marcador)
+            && validar_cwd_rel(sub).is_ok()
+        {
+            return sub.to_owned();
+        }
+    }
+    String::new()
+}
+
+async fn queimar_desafio_script_tx(
+    conn: &mut SqliteConnection,
+    item_id: &str,
+) -> Result<(), sqlx::Error> {
+    let tem_desafios: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'auth_desafios'",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if tem_desafios == 0 {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE auth_desafios SET estado = 'queimado' \
+          WHERE estado = 'consumido' \
+            AND id = (SELECT desafio_n3_id FROM agenda_scripts WHERE item_id = ?1)",
+    )
+    .bind(item_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+async fn resolver_slug_disponivel_tx(
+    conn: &mut SqliteConnection,
+    pessoa: &str,
+    tipo: &str,
+    slug_base: &str,
+    rotina_id: i64,
+    excluir_item_id: Option<&str>,
+) -> Result<String, sqlx::Error> {
+    let conflito: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM agenda_itens \
+          WHERE pessoa = ?1 AND tipo = ?2 AND slug = ?3 \
+            AND (?4 IS NULL OR id != ?4) \
+          LIMIT 1",
+    )
+    .bind(pessoa)
+    .bind(tipo)
+    .bind(slug_base)
+    .bind(excluir_item_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if conflito.is_none() {
+        return Ok(slug_base.to_owned());
+    }
+    let sufixo = format!("-r{rotina_id}");
+    let max_pref = 64usize.saturating_sub(sufixo.len());
+    let pref: String = slug_base.chars().take(max_pref).collect();
+    Ok(format!("{}{sufixo}", pref.trim_end_matches('-')))
+}
+
+/// Materializa ou sincroniza uma rotina de `rotinas_so` que usa shell na VPS (`modo = 'script'`
+/// com `executar_em = 'vps'` e `comando != ''`, ou `modo = 'agente'` com `gate_cmd != ''`) em
+/// `agenda_itens` + `agenda_leases` + `agenda_scripts`.
+///
+/// Regras de segurança C6-09.3 preservadas:
+/// - Nunca grava `estado_aprovacao = 'aprovado'` sem desafio Nível 3 + selo HMAC;
+/// - Item novo ou com mudança no hash executável / área / tipo / `codigo_vazia` nasce/rebaixa em
+///   `estado_aprovacao = 'pendente_n3'` com `agenda_itens.ligada = 0` e `suspensa_por = 'manual'`
+///   (preservando suspensão estrutural se já havia);
+/// - Mudança apenas de metadados não executáveis (`nome`, `descricao`, `cron`, `fuso`, `teto_min`)
+///   preserva intacta eventual aprovação Nível 3 já selada;
+/// - Proposta `tipo = 'criar'` ainda não aprovada em "Por ti" não é materializada;
+/// - Banco legado sem as tabelas C6 (ou sem `auth_contas` da pessoa) retorna `Ok(None)` sem erro.
+pub(crate) async fn sincronizar_rotina_so_shell_tx(
+    conn: &mut SqliteConnection,
+    rotina_id: i64,
+    area_raiz_hint: &str,
+    agora_ms: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    let tabelas: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master \
+          WHERE type = 'table' \
+            AND name IN ('agenda_itens', 'agenda_scripts', 'agenda_leases', 'auth_contas', 'pessoas')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if tabelas < 5 {
+        return Ok(None);
+    }
+
+    let Some(r) = sqlx::query_as::<_, RotinaSoPonteRow>(
+        "SELECT id, email, slug, nome, descricao, modo, cron, fuso, teto_min, cwd, \
+                comando, gate_cmd, executar_em, area_trabalho, rodando_desde, proposta, \
+                aprov_em, aprov_por, aprov_selo \
+           FROM rotinas_so WHERE id = ?1",
+    )
+    .bind(rotina_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    // Proposta de criação ainda pendente em "Por ti": só entra em agenda_itens após aprovada.
+    let eh_proposta_criar_pendente =
+        crate::rotinas_so::ler_proposta(&r.proposta).is_some_and(|p| p.tipo == "criar")
+            && r.aprov_em.is_none()
+            && r.aprov_por.trim().is_empty()
+            && r.aprov_selo.trim().is_empty();
+    if eh_proposta_criar_pendente {
+        return Ok(None);
+    }
+
+    let modo = r.modo.trim().to_ascii_lowercase();
+    let exec_em = r.executar_em.trim().to_ascii_lowercase();
+    let comando_trim = r.comando.trim();
+    let gate_trim = r.gate_cmd.trim();
+    let usa_shell_vps = (modo == "script" && exec_em == "vps" && !comando_trim.is_empty())
+        || (modo == "agente" && !gate_trim.is_empty());
+
+    let item_prev: Option<ItemAgendaPonteRow> = sqlx::query_as(
+        "SELECT id, tipo, pessoa, area_id, no_id, dono_motor, ligada, suspensa_por \
+           FROM agenda_itens WHERE rotina_so_id = ?1 LIMIT 1",
+    )
+    .bind(r.id)
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    let agora_s = agora_ms.div_euclid(1000).max(1);
+
+    if !usa_shell_vps {
+        let Some(prev) = item_prev else {
+            return Ok(None);
+        };
+        if modo == "script" && exec_em != "vps" {
+            // Script de PC/pc_se_online volta ao despachante desktop do `rotinas_so`.
+            queimar_desafio_script_tx(&mut *conn, &prev.id).await?;
+            sqlx::query("DELETE FROM agenda_itens WHERE id = ?1")
+                .bind(&prev.id)
+                .execute(&mut *conn)
+                .await?;
+            return Ok(None);
+        }
+        if modo == "agente" && gate_trim.is_empty() {
+            // Rotina de agente removeu o gate_cmd: limpa eventual agenda_scripts obsoleto.
+            queimar_desafio_script_tx(&mut *conn, &prev.id).await?;
+            sqlx::query("DELETE FROM agenda_scripts WHERE item_id = ?1")
+                .bind(&prev.id)
+                .execute(&mut *conn)
+                .await?;
+        }
+        return Ok(Some(prev.id));
+    }
+
+    let pessoa: Option<String> = sqlx::query_scalar(
+        "SELECT usuario FROM pessoas WHERE lower(email) = lower(?1) LIMIT 1",
+    )
+    .bind(r.email.trim())
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten();
+    let Some(pessoa) = pessoa
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    let conta_valida: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM auth_contas WHERE pessoa = ?1 AND escopo_acesso != 'so_apps' LIMIT 1",
+    )
+    .bind(&pessoa)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if conta_valida.is_none() {
+        return Ok(None);
+    }
+
+    let mut area_id: Option<String> = None;
+    let mut raiz_rel: Option<String> = None;
+    let mut raizes_abs: Vec<String> = Vec::new();
+    if !area_raiz_hint.trim().is_empty() {
+        raizes_abs.push(area_raiz_hint.trim().to_owned());
+    }
+    let area_bruta = r.area_trabalho.trim();
+    if !area_bruta.is_empty() {
+        let tem_areas: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'areas'",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if tem_areas > 0
+            && let Some((aid, rrel)) = sqlx::query_as::<_, (String, String)>(
+                "SELECT id, COALESCE(raiz_rel, '') FROM areas WHERE id = ?1 LIMIT 1",
+            )
+            .bind(area_bruta)
+            .fetch_optional(&mut *conn)
+            .await?
+        {
+            raizes_abs.push(format!("/srv/ratoeira/areas/{aid}"));
+            let tem_nos_areas: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'nos_areas'",
+            )
+            .fetch_one(&mut *conn)
+            .await?;
+            if tem_nos_areas > 0 {
+                let raizes_nos: Vec<String> = sqlx::query_scalar(
+                    "SELECT raiz_no FROM nos_areas \
+                      WHERE area_id = ?1 AND trim(raiz_no) != '' \
+                      ORDER BY no_id ASC",
+                )
+                .bind(&aid)
+                .fetch_all(&mut *conn)
+                .await?;
+                raizes_abs.extend(raizes_nos);
+            }
+            area_id = Some(aid);
+            raiz_rel = (!rrel.trim().is_empty()).then_some(rrel);
+        }
+    }
+
+    let cwd_rel = normalizar_cwd_rel_ponte(&r.cwd, raiz_rel.as_deref(), &raizes_abs);
+    let (tipo_str, comando_shell, codigo_vazia, politica_aviso) = if modo == "script" {
+        ("script", comando_trim.to_owned(), None, PoliticaAviso::SoErro)
+    } else {
+        (
+            "rotina_agente",
+            gate_trim.to_owned(),
+            Some(1u8),
+            PoliticaAviso::QuandoPrecisar,
+        )
+    };
+
+    let slug_base = normalizar_slug_ponte(&r.slug, r.id);
+    let nome_limpo: String = {
+        let n = r.nome.trim();
+        let base = if n.is_empty() { slug_base.as_str() } else { n };
+        base.chars().take(80).collect()
+    };
+    let desc_limpa: String = r.descricao.trim().chars().take(500).collect();
+    let cron_limpo = r.cron.trim();
+    let fuso_limpo = {
+        let f = r.fuso.trim();
+        if f.is_empty() || f.len() > 64 {
+            "UTC"
+        } else {
+            f
+        }
+    };
+    let teto_u16 = u16::try_from(r.teto_min.clamp(1, 240)).unwrap_or(30);
+
+    // Se ainda não existe item vinculado por `rotina_so_id`, adota eventual item órfão do mesmo
+    // `(pessoa, tipo, slug)` sem `rotina_so_id`.
+    let item_prev = match item_prev {
+        Some(p) => Some(p),
+        None => sqlx::query_as::<_, ItemAgendaPonteRow>(
+            "SELECT id, tipo, pessoa, area_id, no_id, dono_motor, ligada, suspensa_por \
+               FROM agenda_itens \
+              WHERE pessoa = ?1 AND tipo = ?2 AND slug = ?3 AND rotina_so_id IS NULL \
+              LIMIT 1",
+        )
+        .bind(&pessoa)
+        .bind(tipo_str)
+        .bind(&slug_base)
+        .fetch_optional(&mut *conn)
+        .await?,
+    };
+
+    let slug_final = resolver_slug_disponivel_tx(
+        &mut *conn,
+        &pessoa,
+        tipo_str,
+        &slug_base,
+        r.id,
+        item_prev.as_ref().map(|p| p.id.as_str()),
+    )
+    .await?;
+
+    let alvo_id = match &item_prev {
+        Some(p) => p.id.clone(),
+        None => gerar_id_c6("rso").unwrap_or_else(|_| format!("rso_{:020x}", r.id)),
+    };
+    let no_id_prev = item_prev.as_ref().and_then(|p| p.no_id.clone());
+
+    let entrada_script = EntradaScriptC6 {
+        item_id: alvo_id.clone(),
+        pessoa: pessoa.clone(),
+        area_id: area_id.clone(),
+        no_id: no_id_prev.clone(),
+        modo_exec: ModoExecScript::Shell,
+        executavel: String::new(),
+        args: Vec::new(),
+        comando_shell: comando_shell.clone(),
+        cwd_rel: cwd_rel.clone(),
+        env_nao_secreto: BTreeMap::new(),
+        chaves_refs: Vec::new(),
+    };
+    if entrada_script.validar().is_err() {
+        return Ok(None);
+    }
+    let hash_exec = hash_exec_sha256_c6(&entrada_script);
+
+    let script_prev: Option<(String, String, Option<i64>)> = if item_prev.is_some() {
+        sqlx::query_as(
+            "SELECT estado_aprovacao, hash_exec_sha256, codigo_vazia \
+               FROM agenda_scripts WHERE item_id = ?1",
+        )
+        .bind(&alvo_id)
+        .fetch_optional(&mut *conn)
+        .await?
+    } else {
+        None
+    };
+
+    let era_aprovado = script_prev
+        .as_ref()
+        .is_some_and(|(est, _, _)| est == "aprovado");
+    let mesmo_escopo = item_prev
+        .as_ref()
+        .is_some_and(|p| p.pessoa == pessoa && p.tipo == tipo_str && p.area_id == area_id);
+    let preservar_aprovacao = era_aprovado
+        && mesmo_escopo
+        && script_prev.as_ref().is_some_and(|(_, h, cv)| {
+            h == &hash_exec && *cv == codigo_vazia.map(i64::from)
+        });
+
+    let fuso_cron = nucleo_fundacao::cron::FusoCron::parse(fuso_limpo)
+        .unwrap_or(nucleo_fundacao::cron::FusoCron::Utc);
+    let period_min = (!cron_limpo.is_empty()).then(|| {
+        let m = nucleo_fundacao::cron::intervalo_estimado_min(
+            cron_limpo,
+            fuso_cron,
+            agora_s.saturating_mul(1000),
+        );
+        u32::try_from(m.max(1)).unwrap_or(60)
+    });
+    let politica_misfire = PoliticaMisfire::padrao_para(period_min, false, false);
+
+    if preservar_aprovacao {
+        let prev_ligada = item_prev.as_ref().is_some_and(|p| p.ligada != 0);
+        let prev_susp = item_prev
+            .as_ref()
+            .map(|p| p.suspensa_por.as_str())
+            .unwrap_or("");
+        let prev_dono = item_prev
+            .as_ref()
+            .and_then(|p| parse_dono_motor(&p.dono_motor).ok())
+            .unwrap_or(DonoMotor::Novo);
+        let prox_s = if prev_ligada && !cron_limpo.is_empty() {
+            calcular_proximo_disparo_cron(cron_limpo, fuso_limpo, agora_s)
+        } else {
+            None
+        };
+        let etag = calcular_etag_item(
+            &alvo_id,
+            &pessoa,
+            area_id.as_deref(),
+            no_id_prev.as_deref(),
+            &nome_limpo,
+            &desc_limpa,
+            cron_limpo,
+            fuso_limpo,
+            prev_ligada,
+            prev_susp,
+            teto_u16,
+            politica_misfire,
+            PoliticaConcorrencia::PularSeRodando,
+            politica_aviso,
+            prox_s,
+            prev_dono,
+            agora_s,
+        );
+        sqlx::query(
+            "UPDATE agenda_itens \
+                SET nome = ?1, descricao = ?2, rotina_so_id = ?3, \
+                    cron_expr = ?4, fuso = ?5, politica_misfire = ?6, \
+                    teto_min = ?7, politica_aviso = ?8, proxima_em = ?9, \
+                    etag = ?10, atualizado_em = ?11 \
+              WHERE id = ?12",
+        )
+        .bind(&nome_limpo)
+        .bind(&desc_limpa)
+        .bind(r.id)
+        .bind(cron_limpo)
+        .bind(fuso_limpo)
+        .bind(politica_misfire.as_str())
+        .bind(i64::from(teto_u16))
+        .bind(politica_aviso.as_str())
+        .bind(prox_s)
+        .bind(&etag)
+        .bind(agora_s)
+        .bind(&alvo_id)
+        .execute(&mut *conn)
+        .await?;
+        return Ok(Some(alvo_id));
+    }
+
+    if era_aprovado {
+        queimar_desafio_script_tx(&mut *conn, &alvo_id).await?;
+        sqlx::query(
+            "UPDATE agenda_scripts \
+                SET estado_aprovacao = 'pendente_n3', \
+                    aprov_selo_hmac = NULL, \
+                    aprovado_por = NULL, \
+                    desafio_n3_id = NULL, \
+                    desafio_n3_hash = NULL, \
+                    aprovado_em = NULL, \
+                    atualizado_em = ?1 \
+              WHERE item_id = ?2",
+        )
+        .bind(agora_s)
+        .bind(&alvo_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+
+    let suspensa_nova = match item_prev.as_ref().map(|p| p.suspensa_por.as_str()) {
+        Some(
+            s @ ("conta_suspensa" | "conta_so_apps" | "area_arquivada" | "sem_acesso_area"),
+        ) => s,
+        _ => "manual",
+    };
+    let dono_motor_eff = item_prev
+        .as_ref()
+        .and_then(|p| parse_dono_motor(&p.dono_motor).ok())
+        .unwrap_or(DonoMotor::Novo);
+    let etag = calcular_etag_item(
+        &alvo_id,
+        &pessoa,
+        area_id.as_deref(),
+        no_id_prev.as_deref(),
+        &nome_limpo,
+        &desc_limpa,
+        cron_limpo,
+        fuso_limpo,
+        false,
+        suspensa_nova,
+        teto_u16,
+        politica_misfire,
+        PoliticaConcorrencia::PularSeRodando,
+        politica_aviso,
+        None,
+        dono_motor_eff,
+        agora_s,
+    );
+
+    if item_prev.is_some() {
+        sqlx::query(
+            "UPDATE agenda_itens \
+                SET tipo = ?1, pessoa = ?2, area_id = ?3, slug = ?4, \
+                    nome = ?5, descricao = ?6, rotina_so_id = ?7, \
+                    ligada = 0, suspensa_por = ?8, \
+                    cron_expr = ?9, fuso = ?10, politica_misfire = ?11, \
+                    teto_min = ?12, politica_aviso = ?13, proxima_em = NULL, \
+                    etag = ?14, atualizado_em = ?15 \
+              WHERE id = ?16",
+        )
+        .bind(tipo_str)
+        .bind(&pessoa)
+        .bind(&area_id)
+        .bind(&slug_final)
+        .bind(&nome_limpo)
+        .bind(&desc_limpa)
+        .bind(r.id)
+        .bind(suspensa_nova)
+        .bind(cron_limpo)
+        .bind(fuso_limpo)
+        .bind(politica_misfire.as_str())
+        .bind(i64::from(teto_u16))
+        .bind(politica_aviso.as_str())
+        .bind(&etag)
+        .bind(agora_s)
+        .bind(&alvo_id)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO agenda_itens ( \
+                id, tipo, pessoa, area_id, slug, nome, descricao, rotina_so_id, \
+                dono_motor, ligada, suspensa_por, cron_expr, fuso, politica_misfire, \
+                tolerancia_misfire_s, concorrencia, teto_min, politica_aviso, autoridade, \
+                proxima_em, falhas_seguidas, etag, criado_em, atualizado_em \
+             ) VALUES ( \
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, \
+                'novo', 0, ?9, ?10, ?11, ?12, \
+                300, 'pular_se_rodando', ?13, ?14, 'rotina', \
+                NULL, 0, ?15, ?16, ?16 \
+             )",
+        )
+        .bind(&alvo_id)
+        .bind(tipo_str)
+        .bind(&pessoa)
+        .bind(&area_id)
+        .bind(&slug_final)
+        .bind(&nome_limpo)
+        .bind(&desc_limpa)
+        .bind(r.id)
+        .bind(suspensa_nova)
+        .bind(cron_limpo)
+        .bind(fuso_limpo)
+        .bind(politica_misfire.as_str())
+        .bind(i64::from(teto_u16))
+        .bind(politica_aviso.as_str())
+        .bind(&etag)
+        .bind(agora_s)
+        .execute(&mut *conn)
+        .await?;
+    }
+
+    sqlx::query(
+        "INSERT INTO agenda_leases (item_id, fencing_token, estado, detentor_id) \
+         VALUES (?1, 0, 'livre', '') ON CONFLICT(item_id) DO NOTHING",
+    )
+    .bind(&alvo_id)
+    .execute(&mut *conn)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO agenda_scripts ( \
+            item_id, modo_exec, executavel, args_json, comando_shell, cwd_rel, \
+            env_nao_secreto_json, chaves_refs_json, codigo_vazia, \
+            estado_aprovacao, hash_exec_sha256, atualizado_em \
+         ) VALUES ( \
+            ?1, 'shell', '', '[]', ?2, ?3, '{}', '[]', ?4, 'pendente_n3', ?5, ?6 \
+         ) \
+         ON CONFLICT(item_id) DO UPDATE SET \
+            modo_exec = 'shell', \
+            executavel = '', \
+            args_json = '[]', \
+            comando_shell = excluded.comando_shell, \
+            cwd_rel = excluded.cwd_rel, \
+            env_nao_secreto_json = '{}', \
+            chaves_refs_json = '[]', \
+            codigo_vazia = excluded.codigo_vazia, \
+            estado_aprovacao = 'pendente_n3', \
+            hash_exec_sha256 = excluded.hash_exec_sha256, \
+            aprov_selo_hmac = NULL, \
+            aprovado_por = NULL, \
+            desafio_n3_id = NULL, \
+            desafio_n3_hash = NULL, \
+            aprovado_em = NULL, \
+            atualizado_em = excluded.atualizado_em",
+    )
+    .bind(&alvo_id)
+    .bind(&comando_shell)
+    .bind(&cwd_rel)
+    .bind(codigo_vazia.map(i64::from))
+    .bind(&hash_exec)
+    .bind(agora_s)
+    .execute(&mut *conn)
+    .await?;
+
+    // Na primeira materialização, limpa eventual execução órfã presa em `via = "roteador"`.
+    if item_prev.is_none() && r.rodando_desde.is_some() {
+        sqlx::query(
+            "UPDATE rotinas_so \
+                SET rodando_desde = NULL, execucao_atual = '', atualizado_em = ?1 \
+              WHERE id = ?2 AND rodando_desde IS NOT NULL",
+        )
+        .bind(agora_ms)
+        .bind(r.id)
+        .execute(&mut *conn)
+        .await?;
+        let tem_execs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'rotinas_execucoes'",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if tem_execs > 0 {
+            sqlx::query(
+                "UPDATE rotinas_execucoes \
+                    SET estado = 'cancelada', fim = ?1, duracao_ms = MAX(0, ?1 - inicio), \
+                        cauda_log = CASE WHEN trim(cauda_log) = '' \
+                            THEN 'Migrada para o motor A6; aguardando aprovação Nível 3 na aba Agenda.' \
+                            ELSE cauda_log END \
+                  WHERE rotina_id = ?2 AND estado = 'rodando'",
+            )
+            .bind(agora_ms)
+            .bind(r.id)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+
+    Ok(Some(alvo_id))
 }
