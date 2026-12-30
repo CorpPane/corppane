@@ -3043,7 +3043,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3a-conversa-folha.css",
-        "01ae0e7c9567c051bfdc4532e33a13db6ad739ea7cb4b88ea4a2ed8f13d54690",
+        "c33e2edb61ef93d23a5da8fdc5158b113f8feaa712bae1b7edaaf0d42e98fbef",
     ),
     (
         "ativos/css/lazy/n3a-lembrete.css",
