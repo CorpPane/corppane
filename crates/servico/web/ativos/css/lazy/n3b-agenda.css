@@ -72,4 +72,5 @@ dialog.n3b-dlg-tarefa .dlg, dialog.n3b-dlg-log .dlg { width: min(720px, calc(100
   .n3b-disparos summary, .orq-concluidas summary { min-height: 44px; }
   .n3b-paginacao .acoes .botao,
   .n3b-cartao .n3b-paginacao .acoes .botao { min-height: 44px; min-width: 44px; }
+  [data-secao-c6="1"] .orq-card .acoes .botao { min-height: 44px; }
 }

@@ -589,6 +589,22 @@ pub trait HostRotinasSo: Send + Sync {
         Box::pin(async { Ok(ResultadoDisparoMotorNovo::Indisponivel) })
     }
 
+    /// Dispara manualmente no motor novo A6 (`agenda_itens.dono_motor = 'novo'`) uma rotina
+    /// migrada, acionada pela tela (`POST /api/orq/rotinas-so/{id}/rodar`).
+    fn disparar_manual_motor_novo<'a>(
+        &'a self,
+        _item_id: &'a str,
+        _rotina: &'a RotinaLinha,
+        _chave: &'a str,
+        _agora_ms: i64,
+    ) -> FutAgenda<'a, ResultadoDisparo> {
+        Box::pin(async {
+            Err(Recusa::indisponivel(
+                "O executor do motor novo (A6) está indisponível neste servidor.",
+            ))
+        })
+    }
+
     fn avisar_sino(&self, _aviso: AvisoSinoAgenda) {}
 }
 
@@ -5835,6 +5851,38 @@ impl ServicoRotinasSo {
             return Err(Recusa::conflito(
                 "Esta rotina é uma proposta pendente de aprovação. Aprove em Por ti antes de rodar.",
             ));
+        }
+        // Quando a rotina já está vinculada ao motor novo (`agenda_itens` com `dono_motor != 'antigo'`),
+        // o disparo manual pela tela encaminha ao executor A6 em vez de cair na fila legada.
+        if let Some((item_id, dono_motor, _ai_ligada, _ai_suspensa_por)) =
+            self.buscar_item_motor_novo(r.id).await
+            && dono_motor != "antigo"
+        {
+            if dono_motor == "pausado" {
+                return Err(Recusa::conflito(
+                    "Rotina pausada no motor novo (dono_motor = pausado). Vire para o motor novo antes de rodar.",
+                ));
+            }
+            self.host
+                .conferir_disparo_rotina(&p.email, &r.area_trabalho)
+                .await?;
+            let mut rnd = [0u8; 4];
+            let _ = getrandom::fill(&mut rnd);
+            let chave_ex = format!("{}x{:x}{}", r.id, agora_ms, codificar_hex(&rnd));
+            let res = self
+                .host
+                .disparar_manual_motor_novo(&item_id, &r, &chave_ex, agora_ms)
+                .await?;
+            self.anotar(
+                &p.email,
+                p.via_efetiva(),
+                "rotina-disparar",
+                &r.id.to_string(),
+                &format!("{} ({})", r.slug, res.via),
+                agora_ms,
+            )
+            .await;
+            return Ok(res);
         }
         let res = self
             .iniciar_disparo(p, &r, "manual", None, &p.via, agora_ms)

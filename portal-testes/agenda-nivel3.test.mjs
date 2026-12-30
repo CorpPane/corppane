@@ -102,6 +102,10 @@ class MundoAgendaC6 {
     this.proximoErroEditar = null;
     this.proximoErroDonoLote = null;
     this.proximoErroDesafio = null;
+    this.proximoErroRodar = null;
+    this.atrasoRodar = null;
+    this.enfileirarProximoRodar = false;
+    this.seqExec = 0;
     this.erroScripts = null;
     this.erroRotinas = null;
     this.erroPasskeys = null;
@@ -120,6 +124,7 @@ class MundoAgendaC6 {
         descricao: 'Confere cota do GitHub Actions',
         dono_motor: 'antigo',
         ligada: true,
+        suspensa_por: 'nenhum',
         cron_expr: '0 8 * * *',
         fuso: 'UTC',
         etag: 'etag-actions-1',
@@ -152,6 +157,7 @@ class MundoAgendaC6 {
         descricao: '',
         dono_motor: 'antigo',
         ligada: true,
+        suspensa_por: 'nenhum',
         cron_expr: '30 3 * * *',
         fuso: 'UTC',
         etag: 'etag-backup-1',
@@ -186,6 +192,7 @@ class MundoAgendaC6 {
         descricao: '',
         dono_motor: 'antigo',
         ligada: true,
+        suspensa_por: 'nenhum',
         cron_expr: '*/15 * * * *',
         fuso: 'UTC',
         etag: 'etag-rot-1',
@@ -218,6 +225,7 @@ class MundoAgendaC6 {
         descricao: '',
         dono_motor: 'antigo',
         ligada: true,
+        suspensa_por: 'nenhum',
         cron_expr: '0 9 * * 1-5',
         fuso: 'UTC',
         etag: 'etag-rot-2',
@@ -393,6 +401,54 @@ class MundoAgendaC6 {
       return { status: 200, json: { ok: true, id: item.id, script: structuredClone(item.script) } };
     }
 
+    // POST /api/v1/agenda/{rotinas,scripts}/{id}/rodar: disparo manual A6 sem N3, com Idempotency-Key.
+    const mRodar = /^\/api\/v1\/agenda\/(rotinas|scripts)\/([^/]+)\/rodar$/.exec(caminho);
+    if (metodo === 'POST' && mRodar) {
+      const errCab = this._exigirCabecalhosMutacao(cab);
+      if (errCab) return errCab;
+      if (!this.agendadorLigado) {
+        return erroS44(501, 'servidor.nao_ligado', 'Recurso não ligado.', {
+          motivo: 'O executor A6 está desligado em [cadernos.c6_agenda] (agendador_ligado = false).',
+        });
+      }
+      if (this.proximoErroRodar) {
+        const e = this.proximoErroRodar;
+        this.proximoErroRodar = null;
+        return e;
+      }
+      const lista = mRodar[1] === 'scripts' ? this.scripts : this.rotinas;
+      const item = lista.find((x) => x.id === decodeURIComponent(mRodar[2]));
+      if (!item) return erroS44(404, 'agenda.item_nao_encontrado', 'Item da agenda não encontrado.');
+      if (item.no_id) {
+        return erroS44(501, 'agenda.execucao_no_nao_suportada', 'Item de nó remoto.');
+      }
+      if (item.dono_motor !== 'novo') {
+        return erroS44(409, 'agenda.dono_motor_nao_novo', 'Item não pertence ao novo motor de agendamento.');
+      }
+      if (!item.ligada || (item.suspensa_por && item.suspensa_por !== 'nenhum' && item.suspensa_por !== 'freio')) {
+        return erroS44(409, 'agenda.item_suspenso_ou_desligado', 'Item desligado ou suspenso.');
+      }
+      if (item.script && item.script.estado_aprovacao !== 'aprovado') {
+        item.ligada = false;
+        item.suspensa_por = 'manual';
+        return erroS44(409, 'script.sem_aprovacao', 'Script sem aprovação.');
+      }
+      if (this.enfileirarProximoRodar) {
+        this.enfileirarProximoRodar = false;
+        return { status: 202, json: { ok: true, enfileirado: true, chave_disparo: `manual:fila-${++this.seqExec}`, substituiu_anterior: false } };
+      }
+      const execId = `agexec_manual_${++this.seqExec}`;
+      const agoraS = Math.floor(Date.now() / 1000);
+      item.ultima_execucao = {
+        id: execId,
+        estado: 'ok',
+        origem_disparo: 'manual',
+        inicio_em: agoraS,
+        fim_em: agoraS,
+      };
+      return { status: 202, json: { ok: true, execucao_id: execId, fencing_token: this.seqExec } };
+    }
+
     // POST /api/v1/agenda/{rotinas,scripts}/{id}/pausar|ligar: sem N3, etag por ?etag_base.
     const mPausar = /^\/api\/v1\/agenda\/(rotinas|scripts)\/([^/]+)\/(pausar|ligar)$/.exec(caminho);
     if (metodo === 'POST' && mPausar) {
@@ -406,8 +462,9 @@ class MundoAgendaC6 {
         return erroS44(409, 'agenda.etag_divergente', 'O item mudou.');
       }
       item.ligada = acaoPausar === 'ligar';
+      item.suspensa_por = acaoPausar === 'ligar' ? 'nenhum' : 'manual';
       item.etag = `${item.etag}+`;
-      return { status: 200, json: { ok: true, id: item.id, slug: item.slug, ligada: item.ligada, suspensa_por: '', falhas_seguidas: 0, proxima_em: null, etag: item.etag, muda: true } };
+      return { status: 200, json: { ok: true, id: item.id, slug: item.slug, ligada: item.ligada, suspensa_por: acaoPausar === 'ligar' ? '' : 'manual', falhas_seguidas: 0, proxima_em: null, etag: item.etag, muda: true } };
     }
 
     // PATCH /api/v1/agenda/scripts/{id}
@@ -500,6 +557,9 @@ class MundoAgendaC6 {
       try { corpo = opc.body ? JSON.parse(opc.body) : null; } catch { corpo = opc.body; }
       if (metodo === 'POST' && u.pathname === '/api/v1/auth/nivel3/desafios' && this.atrasoDesafio) {
         await this.atrasoDesafio();
+      }
+      if (metodo === 'POST' && /^\/api\/v1\/agenda\/(rotinas|scripts)\/[^/]+\/rodar$/.test(u.pathname) && this.atrasoRodar) {
+        await this.atrasoRodar();
       }
       const r = this.responder({ metodo, caminho: u.pathname, busca: u.searchParams, corpo: corpo || {}, cab: opc.headers || {} });
       return new Response(JSON.stringify(r.json), {
@@ -661,6 +721,24 @@ describe('Agenda Nível 3 (C6) — helpers puros e aderência ao contrato Rust/O
 
     const reqAdmin = N3.erroNivel3Agenda(new Api.ErroApi(403, { codigo: 'auth.nivel3_requer_administrador', mensagem: 'Admin.' }));
     assert.match(reqAdmin.texto, /administrador/i);
+
+    assert.match(N3.erroNivel3Agenda(new Api.ErroApi(409, { codigo: 'agenda.dono_motor_nao_novo', mensagem: 'x' })).texto, /motor novo/i);
+    assert.match(N3.erroNivel3Agenda(new Api.ErroApi(409, { codigo: 'agenda.item_suspenso_ou_desligado', mensagem: 'x' })).texto, /desligado ou suspenso/i);
+    assert.match(N3.erroNivel3Agenda(new Api.ErroApi(409, { codigo: 'script.sem_aprovacao', mensagem: 'x' })).texto, /Passkey/i);
+    assert.match(N3.erroNivel3Agenda(new Api.ErroApi(429, { codigo: 'agenda.max_concorrentes_atingido', mensagem: 'x' })).texto, /simultâneas/i);
+    assert.match(N3.erroNivel3Agenda(new Api.ErroApi(501, { codigo: 'agenda.execucao_no_nao_suportada', mensagem: 'x' })).texto, /nó remoto/i);
+    assert.match(N3.erroNivel3Agenda(new Api.ErroApi(501, { codigo: 'servidor.nao_ligado', mensagem: 'x', detalhes: { motivo: 'A6 desligado aqui.' } })).texto, /A6 desligado aqui\./);
+
+    assert.equal(N3.normalizarItemC6({ id: 'r1', tipo: 'rotina_agente', dono_motor: 'novo', ligada: true, suspensa_por: 'nenhum' }).suspensa_por, '');
+    assert.equal(N3.normalizarItemC6({ id: 'r1', tipo: 'rotina_agente', dono_motor: 'novo', ligada: true, suspensa_por: 'conta_suspensa' }).suspensa_por, 'conta_suspensa');
+    assert.equal(N3.motivoIndisponivelRodarC6({ id: 'r1', dono_motor: 'novo', ligada: true, suspensa_por: '', precisa_aprovacao_n3: false, no_id: '' }), '');
+    assert.equal(N3.motivoIndisponivelRodarC6({ id: 'r1', dono_motor: 'novo', ligada: true, suspensa_por: 'nenhum', precisa_aprovacao_n3: false, no_id: '' }), '');
+    assert.equal(N3.motivoIndisponivelRodarC6({ id: 'r1', dono_motor: 'novo', ligada: true, suspensa_por: 'freio', precisa_aprovacao_n3: false, no_id: '' }), '');
+    assert.match(N3.motivoIndisponivelRodarC6({ id: 'r1', dono_motor: 'antigo', ligada: true, precisa_aprovacao_n3: false }), /motor novo/i);
+    assert.match(N3.motivoIndisponivelRodarC6({ id: 'r1', dono_motor: 'novo', ligada: false, precisa_aprovacao_n3: false }), /pausado/i);
+    assert.match(N3.motivoIndisponivelRodarC6({ id: 'r1', dono_motor: 'novo', ligada: true, suspensa_por: 'manual', precisa_aprovacao_n3: false }), /suspenso/i);
+    assert.match(N3.motivoIndisponivelRodarC6({ id: 'r1', dono_motor: 'novo', ligada: true, suspensa_por: 'conta_suspensa', precisa_aprovacao_n3: false }), /conta_suspensa/i);
+    assert.match(N3.motivoIndisponivelRodarC6({ id: 'r1', dono_motor: 'novo', ligada: true, no_id: 'pc-1', precisa_aprovacao_n3: false }), /nó remoto/i);
   });
 });
 
@@ -1309,5 +1387,120 @@ describe('Agenda Nível 3 (C6) — fluxos completos de UI com n4t-desafio.js e P
 
     const susp = N3.erroNivel3Agenda(new Api.ErroApi(409, { codigo: 'agenda.item_suspenso', mensagem: 'x' }));
     assert.match(susp.texto, /suspensa/);
+  });
+
+  test('#106563: Rodar agora nos cartões C6 (rotina e script) chama /rodar sem Passkey, trata enfileirado, bloqueios e erros', async () => {
+    const avisosEl = prepararDom('administrador');
+    const mundo = new MundoAgendaC6();
+    mundo.scripts[1].dono_motor = 'novo';
+    mundo.rotinas[1].dono_motor = 'novo';
+    globalThis.fetch = mundo.criarFetch();
+
+    const raiz = document.createElement('section');
+    document.body.append(raiz);
+    const vista = new OrqAgenda.VistaAgenda(raiz);
+    vista.definirSubvista('rotinas');
+    await assentar();
+
+    // 1. Pendentes N3 não exibem Rodar agora.
+    const cardPend = raiz.querySelector('article[data-c6-item-id="script-so-actions-cota"]');
+    assert.equal(cardPend.querySelector('[data-acao="c6-rodar"]'), null, 'script pendente N3 não exibe Rodar agora');
+    const cardRotGate = raiz.querySelector('article[data-c6-item-id="rotina-vigia-gate"]');
+    assert.equal(cardRotGate.querySelector('[data-acao="c6-rodar"]'), null, 'rotina com gate pendente não exibe Rodar agora');
+
+    // 2. Rotina em dono_motor=novo ligada dispara POST /api/v1/agenda/rotinas/{id}/rodar sem N3 e atualiza última execução.
+    const cardRot = () => raiz.querySelector('article[data-c6-item-id="rotina-pura-sem-gate"]');
+    const btRot = cardRot().querySelector('[data-acao="c6-rodar"]');
+    assert.ok(btRot && !btRot.disabled, 'rotina ativa no motor novo tem Rodar agora habilitado');
+    clicar(btRot);
+    await assentar();
+
+    const postRot = mundo.chamadas.find((c) => c.metodo === 'POST' && c.caminho === '/api/v1/agenda/rotinas/rotina-pura-sem-gate/rodar');
+    assert.ok(postRot, 'chamou POST /api/v1/agenda/rotinas/{id}/rodar');
+    assert.equal(postRot.cab['X-Nucleo-Acao'], '1');
+    assert.ok(postRot.cab['Idempotency-Key']);
+    assert.equal(mundo.chamadas.filter((c) => c.caminho === '/api/v1/auth/nivel3/desafios').length, 0, 'sem Passkey');
+    assert.match(avisosEl.textContent, /Rotina disparada agora/i);
+    assert.match(cardRot().querySelector('[data-c6-ultima="ok"]')?.textContent || '', /última: ok/);
+    assert.deepEqual(respostaNoEsquema('POST', '/api/v1/agenda/rotinas/{id}/rodar', 202, { ok: true, execucao_id: 'agexec_manual_1' }), []);
+
+    // 3. Script aprovado em dono_motor=novo dispara POST /api/v1/agenda/scripts/{id}/rodar com trava anti-duplo-clique.
+    let liberarRodar;
+    const pAtraso = new Promise((r) => { liberarRodar = r; });
+    mundo.atrasoRodar = () => pAtraso;
+    const cardScr = () => raiz.querySelector('article[data-c6-item-id="script-backup-diario"]');
+    clicar(cardScr().querySelector('[data-acao="c6-rodar"]'));
+    await assentar(4);
+    const btVoando = cardScr().querySelector('[data-acao="c6-rodar"]');
+    assert.equal(btVoando.disabled, true, 'botão fica desabilitado em voo');
+    assert.equal(btVoando.getAttribute('aria-busy'), 'true');
+    assert.equal(btVoando.textContent, 'Disparando…');
+    clicar(btVoando); // 2º clique em voo ignorado
+    liberarRodar();
+    mundo.atrasoRodar = null;
+    await assentar();
+
+    const postsScr = mundo.chamadas.filter((c) => c.metodo === 'POST' && c.caminho === '/api/v1/agenda/scripts/script-backup-diario/rodar');
+    assert.equal(postsScr.length, 1, 'duplo clique em voo envia apenas 1 POST');
+    assert.match(avisosEl.textContent, /Script disparado agora/i);
+    assert.deepEqual(respostaNoEsquema('POST', '/api/v1/agenda/scripts/{id}/rodar', 202, { ok: true, execucao_id: 'agexec_manual_2' }), []);
+
+    // 4. Resposta 202 enfileirado=true avisa enfileiramento.
+    mundo.enfileirarProximoRodar = true;
+    clicar(cardRot().querySelector('[data-acao="c6-rodar"]'));
+    await assentar();
+    assert.match(avisosEl.textContent, /enfileirado/i);
+
+    // 5. Pausar desabilita Rodar agora com dica; Ligar volta a habilitar.
+    clicar(cardRot().querySelector('[data-acao="c6-pausar"]'));
+    await assentar();
+    const btPausado = cardRot().querySelector('[data-acao="c6-rodar"]');
+    assert.equal(btPausado.disabled, true, 'rotina pausada desabilita Rodar agora');
+    assert.match(btPausado.getAttribute('title') || '', /pausado/i);
+    clicar(cardRot().querySelector('[data-acao="c6-ligar"]'));
+    await assentar();
+    assert.ok(!cardRot().querySelector('[data-acao="c6-rodar"]').disabled, 'após Ligar, Rodar agora habilita');
+
+    // 6. Erro 409 agenda.item_em_execucao exibe faixa de erro legível.
+    mundo.proximoErroRodar = erroS44(409, 'agenda.item_em_execucao', 'Já rodando.');
+    clicar(cardRot().querySelector('[data-acao="c6-rodar"]'));
+    await assentar();
+    const banner = raiz.querySelector('[data-c6-erro="1"]');
+    assert.ok(banner, 'erro ao rodar aparece na seção C6');
+    assert.match(banner.textContent, /execução em andamento/i);
+
+    // 7. Item suspenso (fora freio/nenhum) e item no motor antigo mostram Rodar agora desabilitado com dica.
+    mundo.rotinas[1].suspensa_por = 'conta_suspensa';
+    await vista.carregarSubvista('rotinas', true);
+    await assentar();
+    const btSusp = cardRot().querySelector('[data-acao="c6-rodar"]');
+    assert.equal(btSusp.disabled, true, 'item suspenso por conta_suspensa desabilita Rodar agora');
+    assert.match(btSusp.getAttribute('title') || '', /conta_suspensa/i);
+    mundo.rotinas[1].suspensa_por = 'nenhum';
+
+    mundo.rotinas[1].dono_motor = 'antigo';
+    await vista.carregarSubvista('rotinas', true);
+    await assentar();
+    const btAntigo = cardRot().querySelector('[data-acao="c6-rodar"]');
+    assert.equal(btAntigo.disabled, true, 'item em dono_motor=antigo desabilita Rodar agora');
+    assert.match(btAntigo.getAttribute('title') || '', /motor novo/i);
+
+    // 8. Somente leitura (C-F6) e serviço (S-24) não exibem Rodar agora.
+    prepararDom('usuario', true);
+    const raizRo = document.createElement('section');
+    document.body.append(raizRo);
+    const vistaRo = new OrqAgenda.VistaAgenda(raizRo);
+    vistaRo.definirSubvista('rotinas');
+    await assentar();
+    assert.equal(raizRo.querySelectorAll('[data-acao="c6-rodar"]').length, 0, 'somente_leitura oculta Rodar agora');
+
+    prepararDom('administrador', false);
+    E.estado.eu.tipo_ator = 'servico';
+    const raizSvc = document.createElement('section');
+    document.body.append(raizSvc);
+    const vistaSvc = new OrqAgenda.VistaAgenda(raizSvc);
+    vistaSvc.definirSubvista('rotinas');
+    await assentar();
+    assert.equal(raizSvc.querySelectorAll('[data-acao="c6-rodar"]').length, 0, 'serviço oculta Rodar agora');
   });
 });
