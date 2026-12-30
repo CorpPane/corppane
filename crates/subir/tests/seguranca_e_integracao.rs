@@ -1636,3 +1636,173 @@ async fn propor_acao_aceita_chefe_limites_32_e_mantem_tela_com_login() -> Res {
     );
     Ok(())
 }
+
+/// Regressão `#103381` / `#2669`: quando a conversa dona retira a entrega ou marca `no_ar` via
+/// `subida_pelo_chat` (ou a pessoa usa `mudar_entrega`), dúvidas `fiscal-acao` abertas que
+/// apontavam só para entregas já encerradas fecham automaticamente (`estado = 'entregue'`).
+#[tokio::test]
+async fn duvida_fiscal_obsoleta_fecha_quando_dona_retira_ou_sobe_entrega() -> Res {
+    let (_tmp, bancos) = abrir_bancos_temp().await?;
+    let svc_sub = Arc::new(ServicoSubida::novo(
+        bancos.nucleo.pool.clone(),
+        bancos.eventos.pool.clone(),
+        Arc::new(HostReleaseNulo),
+    ));
+    let svc_fisc = ServicoFiscalSubidas::novo(
+        Arc::clone(&svc_sub),
+        Arc::new(HostFiscalNulo) as Arc<dyn HostFiscalSubidas>,
+    );
+    let email = "leo@teste.local";
+    let t0 = 1_798_600_000_000_i64;
+    sqlx::query(
+        "INSERT INTO pessoas (email, nome, usuario, criado_em, visto_em) VALUES (?, 'Leo', 'leo', ?, ?)",
+    )
+    .bind(email)
+    .bind(t0)
+    .bind(t0)
+    .execute(&bancos.nucleo.pool)
+    .await?;
+    let func_fisc: i64 = sqlx::query_scalar(
+        "INSERT INTO funcionarios (slug, nome, papel, ativo, criado_em, atualizado_em) \
+         VALUES (?, 'Fiscal', 'fiscal', 1, ?, ?) RETURNING id",
+    )
+    .bind(SLUG_FISCAL_SUBIDAS)
+    .bind(t0)
+    .bind(t0)
+    .fetch_one(&bancos.nucleo.pool)
+    .await?;
+    let conv_dona: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, situacao, estado, \
+         ultima_atividade, criado_em, atualizado_em) \
+         VALUES (?, 'claude', 'sess-dona-2669', 'Bot', 'bot', 'trabalhando', 'ativa', ?, ?, ?) RETURNING id",
+    )
+    .bind(email)
+    .bind(t0)
+    .bind(t0)
+    .bind(t0)
+    .fetch_one(&bancos.nucleo.pool)
+    .await?;
+    let conv_fisc: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, situacao, estado, \
+         funcionario_id, ultima_atividade, criado_em, atualizado_em) \
+         VALUES (?, 'claude', 'sess-fisc-103381', 'Fiscal', 'area', 'trabalhando', 'ativa', ?, ?, ?, ?) RETURNING id",
+    )
+    .bind(email)
+    .bind(func_fisc)
+    .bind(t0)
+    .bind(t0)
+    .bind(t0)
+    .fetch_one(&bancos.nucleo.pool)
+    .await?;
+
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        let eid: i64 = sqlx::query_scalar(
+            "INSERT INTO entregas (email, conversa_id, produto, repo, branch, sha, muda, alvo, \
+             testes, migracao, estado, estado_de, sobe, criado_em, atualizado_em) \
+             VALUES (?, ?, 'bot-do-afiliado', 'produtos/bot-do-afiliado', ?, ?, 'm', 'a', 't', '', \
+                     'subindo', 'agente', 'release', ?, ?) RETURNING id",
+        )
+        .bind(email)
+        .bind(conv_dona)
+        .bind(format!("feat/b-{i}"))
+        .bind(format!("deadbeef{i:04}"))
+        .bind(t0)
+        .bind(t0)
+        .fetch_one(&bancos.nucleo.pool)
+        .await?;
+        ids.push(eid);
+    }
+    let (ent_2669, ent_2671, ent_2672) = (ids[0], ids[1], ids[2]);
+    let chat = pessoa(email, "chat", false);
+    let tela = pessoa(email, "tela", false);
+
+    // 1. Dúvida fiscal-acao para ent_2669 (caso #103381): fecha sozinha quando a dona retira ent_2669.
+    let prop_single = svc_fisc
+        .propor_acao(
+            &chat,
+            conv_fisc,
+            &EntradaProporAcao {
+                pergunta: "Voltar #2669 pra fila?".to_owned(),
+                titulo: Some("Bot parada".to_owned()),
+                contexto: None,
+                acoes: vec![AcaoFiscalEntrada {
+                    acao: TipoAcaoFiscal::Voltar,
+                    entregas: vec![ent_2669],
+                    parar_conversa: Some(true),
+                }],
+            },
+            t0 + 10,
+        )
+        .await?;
+
+    // 2. Dúvida fiscal-acao para lote [ent_2671, ent_2672]: só fecha quando AMBAS encerram.
+    let prop_dupla = svc_fisc
+        .propor_acao(
+            &chat,
+            conv_fisc,
+            &EntradaProporAcao {
+                pergunta: "Subir lote?".to_owned(),
+                titulo: Some("Lote".to_owned()),
+                contexto: None,
+                acoes: vec![AcaoFiscalEntrada {
+                    acao: TipoAcaoFiscal::VoltarESubirLote,
+                    entregas: vec![ent_2671, ent_2672],
+                    parar_conversa: None,
+                }],
+            },
+            t0 + 20,
+        )
+        .await?;
+
+    svc_sub
+        .subida_pelo_chat(
+            &chat,
+            "sess-dona-2669",
+            &EntradaSubidaChat {
+                entrega: ent_2669,
+                situacao: "retirada".to_owned(),
+                resultado: "Substituída por commit mais novo".to_owned(),
+                lote: None,
+            },
+            t0 + 30,
+        )
+        .await?;
+    let est_single: String = sqlx::query_scalar("SELECT estado FROM duvidas WHERE id = ?")
+        .bind(prop_single.duvida_id)
+        .fetch_one(&bancos.nucleo.pool)
+        .await?;
+    assert_eq!(est_single, "entregue", "dúvida fiscal-acao de entrega retirada pela dona deve fechar");
+
+    // Encerrar apenas a 1ª do lote não fecha a dúvida dupla.
+    svc_sub
+        .subida_pelo_chat(
+            &chat,
+            "sess-dona-2669",
+            &EntradaSubidaChat {
+                entrega: ent_2671,
+                situacao: "no_ar".to_owned(),
+                resultado: "No ar".to_owned(),
+                lote: None,
+            },
+            t0 + 40,
+        )
+        .await?;
+    let est_dupla_parcial: String = sqlx::query_scalar("SELECT estado FROM duvidas WHERE id = ?")
+        .bind(prop_dupla.duvida_id)
+        .fetch_one(&bancos.nucleo.pool)
+        .await?;
+    assert_eq!(est_dupla_parcial, "aberta", "dúvida com 1 entrega ainda aberta não deve fechar");
+
+    // Encerrar a 2ª via mudar_entrega(NoAr) fecha a dúvida dupla.
+    svc_sub
+        .mudar_entrega(&tela, ent_2672, AcaoMudarEntrega::NoAr, t0 + 50)
+        .await?;
+    let est_dupla_fim: String = sqlx::query_scalar("SELECT estado FROM duvidas WHERE id = ?")
+        .bind(prop_dupla.duvida_id)
+        .fetch_one(&bancos.nucleo.pool)
+        .await?;
+    assert_eq!(est_dupla_fim, "entregue", "dúvida fiscal-acao deve fechar quando todas as entregas encerram");
+
+    Ok(())
+}

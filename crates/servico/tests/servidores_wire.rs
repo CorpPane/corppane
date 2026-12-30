@@ -3244,3 +3244,95 @@ async fn s24_caso_102952_executar_codigo_saida_nao_zero_nunca_fecha_pergunta() {
         ("aberta".to_owned(), String::new())
     );
 }
+
+/// Regressão `corppane-tunel-sem-uid-so-20261225` / `#103381`: em `modo = base`, quando a conta
+/// do dono não tem `auth_contas.uid_so`, `servidor_tunel(acao="abrir")` falha na hora com
+/// `501 servidor.tunel_uds_indisponivel` orientando `orq_servidor_executar`, sem criar pedido S-24.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s24_tunel_sem_uid_so_falha_antes_de_pedir_aprovacao() {
+    use servico::servidores_rotas::{ContextoAgente, chamar_ferramenta};
+
+    let amb = subir().await;
+    let _ = semear_s24(&amb.srv).await;
+    let pool = amb.srv.banco.pool_nucleo();
+    let agora = servico::util::agora_unix();
+
+    // Garante que auth_contas.uid_so de Ana está vazio (estado real de produção em 25–30/12).
+    sqlx::query("UPDATE auth_contas SET usuario_so = NULL, uid_so = NULL WHERE lower(pessoa) = 'ana@exemplo.com'")
+        .execute(pool)
+        .await
+        .unwrap();
+
+    // Semeia funcionário + permissão operar_com_aprovacao em web-1 (que normalmente reteria S-24).
+    let fid: i64 = sqlx::query_scalar(
+        "INSERT INTO funcionarios (slug, nome, ativo, criado_em, atualizado_em) \
+         VALUES ('dev-bot-tunel', 'Dev Bot', 1, ?1, ?1) RETURNING id",
+    )
+    .bind(agora * 1000)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO servidores_ssh_permissoes \
+            (servidor_id, funcionario_id, nivel_permissao, pastas_permitidas_json, \
+             comandos_negados_extra_json, atualizado_por, atualizado_em) \
+         VALUES ('srv_0123456789abcdef0123456a', ?1, 'operar_com_aprovacao', '[]', '[]', \
+                 'ana@exemplo.com', ?2)",
+    )
+    .bind(fid)
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let antes_s24: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM servidores_ssh_pedidos_s24 WHERE operacao = 'tunel_abrir'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+
+    let ctx = ContextoAgente {
+        pessoa: "ana@exemplo.com".to_owned(),
+        funcionario_id: Some(fid),
+        conversa_id: Some(105_858),
+        sessao_id: "conversa:105858".to_owned(),
+        turno_id: String::new(),
+        rotina_id: String::new(),
+        servico: false,
+        contaminado: true,
+    };
+    let err = chamar_ferramenta(
+        &amb.srv,
+        &ctx,
+        "servidor_tunel",
+        &json!({
+            "servidor": "web-1",
+            "acao": "abrir",
+            "host_remoto": "127.0.0.1",
+            "porta_remota": 5432,
+            "ttl_s": 600
+        }),
+    )
+    .await
+    .expect_err("tunel_abrir sem uid_so deve falhar antes de criar S-24");
+
+    assert_eq!(err.status, 501, "{err:?}");
+    assert_eq!(err.codigo, "servidor.tunel_uds_indisponivel");
+    assert!(
+        err.mensagem.contains("orq_servidor_executar"),
+        "mensagem deve apontar o caminho alternativo: {}",
+        err.mensagem
+    );
+
+    let depois_s24: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM servidores_ssh_pedidos_s24 WHERE operacao = 'tunel_abrir'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        depois_s24, antes_s24,
+        "não pode criar pedido S-24 fadado ao erro servidor.tunel_uds_indisponivel"
+    );
+}

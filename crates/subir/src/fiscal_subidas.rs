@@ -3550,22 +3550,27 @@ impl ServicoFiscalSubidas {
                 for e in &ordenadas {
                     if e.estado == "subindo" {
                         self.subida
-                            .mudar_entrega(p, e.id, AcaoMudarEntrega::Voltar, agora_ms)
+                            .mudar_entrega_acao_fiscal(p, e.id, AcaoMudarEntrega::Voltar, agora_ms)
                             .await?;
                     } else if e.estado == "aprovada" {
                         self.subida
-                            .mudar_entrega(p, e.id, AcaoMudarEntrega::Desfazer, agora_ms)
+                            .mudar_entrega_acao_fiscal(
+                                p,
+                                e.id,
+                                AcaoMudarEntrega::Desfazer,
+                                agora_ms,
+                            )
                             .await?;
                     }
                     self.subida
-                        .mudar_entrega(p, e.id, AcaoMudarEntrega::Dispensar, agora_ms)
+                        .mudar_entrega_acao_fiscal(p, e.id, AcaoMudarEntrega::Dispensar, agora_ms)
                         .await?;
                 }
             }
             TipoAcaoFiscal::NoAr => {
                 for e in &ordenadas {
                     self.subida
-                        .mudar_entrega(p, e.id, AcaoMudarEntrega::NoAr, agora_ms)
+                        .mudar_entrega_acao_fiscal(p, e.id, AcaoMudarEntrega::NoAr, agora_ms)
                         .await?;
                 }
             }
@@ -3658,6 +3663,19 @@ impl ServicoFiscalSubidas {
                 )));
             }
             duvida_fechada = true;
+        }
+        if matches!(d.acao, TipoAcaoFiscal::Retirar | TipoAcaoFiscal::NoAr) {
+            let resposta_txt = format!("Ação executada na tela: {} ({ids_fmt})", d.acao.as_str());
+            let _ = fechar_duvidas_fiscais_obsoletas(
+                db,
+                &p.email,
+                &d.entregas,
+                &resposta_txt,
+                p.via_efetiva(),
+                &resumo,
+                agora_ms,
+            )
+            .await;
         }
 
         let ids_csv: Vec<String> = d.entregas.iter().map(i64::to_string).collect();
@@ -3888,69 +3906,21 @@ impl ServicoFiscalSubidas {
         // Fecha dúvidas `fiscal-acao` abertas cujas entregas tocadas já foram todas encerradas.
         let mut duvida_fechada = false;
         if matches!(d.tipo, TipoAcaoFiscal::Retirar | TipoAcaoFiscal::NoAr) {
-            let abertas = sqlx::query(
-                "SELECT id, dados FROM duvidas \
-                 WHERE email = ? AND estado = 'aberta' AND modo = 'fiscal-acao' AND origem = ?",
+            let resp_txt = format!(
+                "Higiene executada pelo @fiscal-subidas: {} ({ids_fmt})",
+                d.tipo.as_str()
+            );
+            let fechadas = fechar_duvidas_fiscais_obsoletas(
+                db,
+                &p.email,
+                &d.entregas,
+                &resp_txt,
+                p.via_efetiva(),
+                &resumo,
+                agora_ms,
             )
-            .bind(&p.email)
-            .bind(SLUG_ROTINA_FISCAL_SUBIDAS)
-            .fetch_all(db)
-            .await
-            .map_err(|e| Recusa::erro_interno(format!("erro ao varrer dúvidas fiscais: {e}")))?;
-
-            let tocadas: HashSet<i64> = d.entregas.iter().copied().collect();
-            for row in abertas {
-                let did: i64 = row.try_get("id").unwrap_or(0);
-                let dados_json: String = row.try_get("dados").unwrap_or_default();
-                let Some(acoes) = parse_acoes_duvida("fiscal-acao", &dados_json) else {
-                    continue;
-                };
-                let mut ids_duv = HashSet::new();
-                for ac in &acoes {
-                    for &eid in &ac.entregas {
-                        ids_duv.insert(eid);
-                    }
-                }
-                if ids_duv.is_empty() || !ids_duv.iter().any(|id| tocadas.contains(id)) {
-                    continue;
-                }
-                let mut todas_encerradas = true;
-                for &eid in &ids_duv {
-                    if let Ok(ent) = self.subida.uma_entrega(&p.email, eid).await
-                        && ENTREGA_ABERTA.contains(&ent.estado.as_str())
-                    {
-                        todas_encerradas = false;
-                        break;
-                    }
-                }
-                if todas_encerradas {
-                    let resp_txt = format!(
-                        "Higiene executada pelo @fiscal-subidas: {} ({ids_fmt})",
-                        d.tipo.as_str()
-                    );
-                    let upd = sqlx::query(
-                        "UPDATE duvidas SET estado = 'entregue', resposta = ?, resposta_via = ?, \
-                         resultado = ?, respondida_em = COALESCE(respondida_em, ?), entregue_em = ?, \
-                         mandando_em = NULL \
-                         WHERE id = ? AND email = ? AND estado = 'aberta'",
-                    )
-                    .bind(&resp_txt)
-                    .bind(p.via_efetiva())
-                    .bind(&resumo)
-                    .bind(agora_ms)
-                    .bind(agora_ms)
-                    .bind(did)
-                    .bind(&p.email)
-                    .execute(db)
-                    .await
-                    .map_err(|e| {
-                        Recusa::erro_interno(format!("erro ao fechar dúvida fiscal obsoleta: {e}"))
-                    })?;
-                    if upd.rows_affected() == 1 {
-                        duvida_fechada = true;
-                    }
-                }
-            }
+            .await?;
+            duvida_fechada = !fechadas.is_empty();
         }
 
         let ids_csv: Vec<String> = d.entregas.iter().map(i64::to_string).collect();
@@ -4138,6 +4108,92 @@ impl ServicoFiscalSubidas {
 
         Ok(valor)
     }
+}
+
+/// Fecha automaticamente dúvidas `fiscal-acao` abertas cuja lista de entregas tocadas já foi
+/// totalmente encerrada (fora de `ENTREGA_ABERTA`), seja por higiene do `@fiscal-subidas`,
+/// retirada pela conversa dona ou subida concluída (`no_ar` / `retirada`).
+pub(crate) async fn fechar_duvidas_fiscais_obsoletas(
+    db: &SqlitePool,
+    email: &str,
+    entregas_encerradas: &[i64],
+    resposta: &str,
+    resposta_via: &str,
+    resultado: &str,
+    agora_ms: i64,
+) -> Result<Vec<i64>, Recusa> {
+    if entregas_encerradas.is_empty() {
+        return Ok(Vec::new());
+    }
+    let abertas = sqlx::query(
+        "SELECT id, dados FROM duvidas \
+         WHERE email = ? AND estado = 'aberta' AND modo = 'fiscal-acao' AND origem = ?",
+    )
+    .bind(email)
+    .bind(SLUG_ROTINA_FISCAL_SUBIDAS)
+    .fetch_all(db)
+    .await
+    .map_err(|e| Recusa::erro_interno(format!("erro ao varrer dúvidas fiscais: {e}")))?;
+
+    let tocadas: HashSet<i64> = entregas_encerradas.iter().copied().collect();
+    let mut fechadas = Vec::new();
+    for row in abertas {
+        let did: i64 = row.try_get("id").unwrap_or(0);
+        let dados_json: String = row.try_get("dados").unwrap_or_default();
+        let Some(acoes) = parse_acoes_duvida("fiscal-acao", &dados_json) else {
+            continue;
+        };
+        let mut ids_duv = HashSet::new();
+        for ac in &acoes {
+            for &eid in &ac.entregas {
+                ids_duv.insert(eid);
+            }
+        }
+        if ids_duv.is_empty() || !ids_duv.iter().any(|id| tocadas.contains(id)) {
+            continue;
+        }
+        let mut todas_encerradas = true;
+        for &eid in &ids_duv {
+            let est: Option<String> = sqlx::query_scalar(
+                "SELECT estado FROM entregas WHERE id = ? AND email = ? LIMIT 1",
+            )
+            .bind(eid)
+            .bind(email)
+            .fetch_optional(db)
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("erro ao conferir entrega #{eid}: {e}")))?;
+            if let Some(estado) = est
+                && ENTREGA_ABERTA.contains(&estado.as_str())
+            {
+                todas_encerradas = false;
+                break;
+            }
+        }
+        if todas_encerradas {
+            let upd = sqlx::query(
+                "UPDATE duvidas SET estado = 'entregue', resposta = ?, resposta_via = ?, \
+                 resultado = ?, respondida_em = COALESCE(respondida_em, ?), entregue_em = ?, \
+                 mandando_em = NULL \
+                 WHERE id = ? AND email = ? AND estado = 'aberta'",
+            )
+            .bind(resposta)
+            .bind(resposta_via)
+            .bind(resultado)
+            .bind(agora_ms)
+            .bind(agora_ms)
+            .bind(did)
+            .bind(email)
+            .execute(db)
+            .await
+            .map_err(|e| {
+                Recusa::erro_interno(format!("erro ao fechar dúvida fiscal obsoleta: {e}"))
+            })?;
+            if upd.rows_affected() == 1 {
+                fechadas.push(did);
+            }
+        }
+    }
+    Ok(fechadas)
 }
 
 #[cfg(test)]

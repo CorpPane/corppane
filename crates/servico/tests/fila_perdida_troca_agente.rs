@@ -1439,3 +1439,126 @@ async fn retomada_automatica_apos_reinicio_respeita_guardas_e_anti_laco() {
             .any(|c| c["nome"] == "sessao.enviar" && c["dados"]["sessao"] == "s-rein-laco")
     );
 }
+
+/// 7. Regressão `#103378` / `#105729`: quando a fila para por queda (`parada_por = "queda"`) em
+///    erro transitório (`agente.falhou_ao_iniciar` / `agente.morreu` / `perfil.partida_ocupada`)
+///    com itens aguardando na fila, a varredura solta automaticamente via `fila.soltar`
+///    (`automatico: true`) sem injetar texto sintético — e respeita `parada_por = "pessoa"`,
+///    fila vazia e conversa parada/arquivada.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recuperacao_automatica_solta_fila_parada_por_queda_com_itens_em_falha_transitoria() {
+    let amb = Amb::novo(200_000).await;
+    let cmds = amb
+        .ligar_no(move |nome, _dados| match nome {
+            "fila.soltar" => {
+                json!({ "ok": true, "resultado": { "retomou": true, "itens": 2 } })
+            }
+            "sessao.enviar" => {
+                json!({ "ok": true, "resultado": { "situacao": "iniciado", "turno": "t-extra" } })
+            }
+            _ => json!({ "ok": true, "resultado": { "ok": true } }),
+        })
+        .await;
+
+    let pool = amb.nucleo.pool_nucleo();
+    let agora_ms = servico::nucleo::agora_ms();
+
+    let montar = |sid: &str, parada_por: &str, codigo_erro: &str, itens: Value| {
+        json!({
+            "sessao": sid,
+            "no": NO_ANA,
+            "dono_sessao": ANA,
+            "pasta": amb.pasta_trabalho,
+            "area": "trabalho",
+            "estado": "erro",
+            "agente": "claude",
+            "perfil": "perfil-local",
+            "ultimo_evento_id": 42,
+            "fila": { "parada": true, "parada_por": parada_por, "itens": itens },
+            "ultimo_erro": {
+                "codigo": codigo_erro,
+                "mensagem": "Falha transitória ao iniciar agente.",
+                "pode_repetir": true
+            }
+        })
+    };
+
+    let dois_itens = json!([
+        { "origem": "colega", "texto": "Retorno #105895" },
+        { "origem": "colega", "texto": "Retorno #105896" }
+    ]);
+
+    // 1) Elegível: queda + agente.falhou_ao_iniciar + 2 itens -> deve soltar automaticamente.
+    amb.srv
+        .banco
+        .gravar(
+            SESSOES,
+            "s-queda-itens-ok",
+            &montar("s-queda-itens-ok", "queda", "agente.falhou_ao_iniciar", dois_itens.clone()),
+        )
+        .unwrap();
+
+    // 2) Não elegível: parada de propósito pela pessoa (`parada_por = "pessoa"`).
+    amb.srv
+        .banco
+        .gravar(
+            SESSOES,
+            "s-queda-pessoa",
+            &montar("s-queda-pessoa", "pessoa", "agente.falhou_ao_iniciar", dois_itens.clone()),
+        )
+        .unwrap();
+
+    // 3) Não elegível: fila vazia (`itens = []`) -> não fabrica prompt sintético.
+    amb.srv
+        .banco
+        .gravar(
+            SESSOES,
+            "s-queda-vazia",
+            &montar("s-queda-vazia", "queda", "agente.morreu", json!([])),
+        )
+        .unwrap();
+
+    // 4) Não elegível: conversa ligada está com `situacao = 'parou'`.
+    amb.srv
+        .banco
+        .gravar(
+            SESSOES,
+            "s-queda-conv-parou",
+            &montar("s-queda-conv-parou", "queda", "agente.morreu", dois_itens),
+        )
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, situacao, estado, criado_em, atualizado_em, cwd) \
+         VALUES (?1, 'claude', 's-queda-conv-parou', 'Parada', 'trabalho', 'parou', 'ativa', ?2, ?2, ?3)",
+    )
+    .bind(ANA)
+    .bind(agora_ms)
+    .bind(&amb.pasta_trabalho)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let (recuperadas, _, _) =
+        servico::agentes_limites::recuperar_sessoes_paradas_no_limite(&amb.srv).await;
+    assert_eq!(recuperadas, 1, "só s-queda-itens-ok deve ser solta automaticamente");
+
+    let lista = cmds.lock().unwrap().clone();
+    assert!(
+        lista.iter().any(|c| {
+            c["nome"] == "fila.soltar"
+                && c["dados"]["sessao"] == "s-queda-itens-ok"
+                && c["dados"]["automatico"] == true
+        }),
+        "esperava fila.soltar automatico para s-queda-itens-ok: {lista:?}"
+    );
+    assert!(
+        !lista.iter().any(|c| c["nome"] == "sessao.enviar"),
+        "não deve injetar sessao.enviar sintético: {lista:?}"
+    );
+    for bloqueada in ["s-queda-pessoa", "s-queda-vazia", "s-queda-conv-parou"] {
+        assert!(
+            !lista.iter().any(|c| c["dados"]["sessao"] == bloqueada),
+            "{bloqueada} não podia receber comando: {lista:?}"
+        );
+    }
+}
