@@ -28,6 +28,7 @@ import { ligarSubAbasSessao, atualizarSubAbasSessao, selecionarFilhaSessao } fro
 import { iniciarTextoChat } from './n3a-texto-chat.js';
 import { ligarCasca } from './n3a-lembrete.js';
 import { ehFerramentaNavegador, renderCartaoBrowser } from './browser-cartao.js';
+import { ligarTrocaAgente, atualizarTrocaAgente, renderItemTroca } from './n3a-troca-agente.js';
 
 export const ESTRATEGIAS = ['entrar_ja', 'enfileirar'];
 export const MAX_FILA = 20;
@@ -360,6 +361,7 @@ export function ligar(c) {
   ligarTopoConversa(c);
   ligarNarrador(c);
   ligarSubAbasSessao(c);
+  ligarTrocaAgente(c);
   if (typeof c.atualizarEquipe === 'function' && !c.__n3aEqBadgeEnvolvido) {
     c.__n3aEqBadgeEnvolvido = true;
     const eqOrig = c.atualizarEquipe.bind(c);
@@ -609,6 +611,7 @@ function cabecalho(c) {
   atualizarBadgeEquipeEsperando(c);
   atualizarTopoConversa(c);
   atualizarSubAbasSessao(c);
+  atualizarTrocaAgente(c);
   // verificação de conta: com o retrato da conversa em mãos e sempre que o perfil dela muda, vale o
   // estado durável da conta (o aviso ao vivo é efêmero e o retrato da sessão não o guarda)
   const perfil = podeConferirConta(c) ? perfilDe(c.info.perfil) : null;
@@ -744,6 +747,8 @@ export function item(c, it) {
     }
     case 'conta.estado':
       return d.verificacao_pendente === true ? cartaoVerificacaoConta(c, it) : cartaoLoginVencido(c, it);
+    case 'thread.troca_aplicada':
+      return renderItemTroca(c, it);
     default:
       limpar(it.el);
   }
