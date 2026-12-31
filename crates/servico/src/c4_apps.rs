@@ -190,7 +190,7 @@ use nucleo_subir::c4::manifesto_e_acesso::{
 };
 use nucleo_subir::c4::publicados::{
     AOVIVO_PASTA_INTEIRA, MAX_ITENS_FOTO, MAX_TAMANHO_FOTO_BYTES, ModoPublicado, PRINCIPAL_AOVIVO,
-    TextosPublicado, VisibilidadePublicado, validar_origem_aovivo,
+    TextosPublicado, VisibilidadePublicado, validar_origem_aovivo, validar_textos_publicado,
 };
 use nucleo_subir::c4::repositorio::{
     AlteracaoPublicado, AppHospedadoLinha, AppManualLinha, AtalhoAppLinha,
@@ -1923,6 +1923,13 @@ async fn efeito_criar_publicado(
     area: &crate::areas::AreaRegistro,
     c: PedidoCriarPublicado,
 ) -> Result<Value, ErroApi> {
+    let textos = validar_textos_publicado(&TextosPublicado {
+        titulo: Some(c.titulo),
+        descricao: Some(c.descricao),
+    })
+    .map_err(erro_c4)?;
+    let titulo = textos.titulo.unwrap_or_default();
+    let descricao = textos.descricao.unwrap_or_default();
     if c.modo == ModoPublicado::Aovivo {
         conferir_origem_na_area(&area.caminho, &c.origem_rel).await?;
     }
@@ -1949,8 +1956,8 @@ async fn efeito_criar_publicado(
     };
     let entrada = EntradaCriarPublicado {
         slug: c.slug,
-        titulo: c.titulo.trim().to_owned(),
-        descricao: c.descricao,
+        titulo,
+        descricao,
         modo: c.modo,
         area_id: area.id.clone(),
         origem_rel: c.origem_rel,
@@ -2720,10 +2727,17 @@ pub(crate) async fn criar_publicado_pelo_operador(
         (format!("{pasta_rel}/{entrada}"), vizinhos.clone())
     };
     // Mesma validação do repositório, antes do ensaio também: `junto` com oculto, trancado,
-    // manifesto ou `*` misturado não passa (`C4-27.3`).
+    // manifesto ou `*` misturado não passa (`C4-27.3`), e título/descrição seguem `C4-34`.
     if ao_vivo {
         validar_origem_aovivo(&origem_rel, &arquivos_permitidos).map_err(erro_c4)?;
     }
+    let textos = validar_textos_publicado(&TextosPublicado {
+        titulo: Some(plano.titulo),
+        descricao: Some(plano.descricao),
+    })
+    .map_err(erro_c4)?;
+    let titulo = textos.titulo.unwrap_or_default();
+    let descricao = textos.descricao.unwrap_or_default();
     if ensaiar {
         // O que sairia: na foto, o que a cópia leva; no ao vivo, o alcance de hoje (a pasta
         // inteira ou o `junto`), só para informar (o ao vivo não tem teto).
@@ -2781,7 +2795,7 @@ pub(crate) async fn criar_publicado_pelo_operador(
             "ok": true,
             "ensaio": true,
             "slug": slug,
-            "titulo": plano.titulo.trim(),
+            "titulo": titulo,
             "modo": plano.modo.as_str(),
             "area_id": area.id,
             "origem_rel": origem_rel,
@@ -2801,8 +2815,8 @@ pub(crate) async fn criar_publicado_pelo_operador(
         &area,
         PedidoCriarPublicado {
             slug: slug.clone(),
-            titulo: plano.titulo,
-            descricao: plano.descricao,
+            titulo,
+            descricao,
             modo: plano.modo,
             origem_rel,
             arquivos_permitidos,

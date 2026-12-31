@@ -4210,3 +4210,100 @@ async fn r3_preparar_exclusao_app_nivel3_false_fail_closed() -> Res {
     verificar_integridade_sqlite(amb.repo.nucleo()).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn criar_publicado_valida_titulo_e_descricao_sem_500() -> Res {
+    let amb = criar_ambiente(4).await?;
+    inserir_conta(
+        amb.repo.nucleo(),
+        "admin@exemplo.invalid",
+        "administrador",
+        "completo",
+    )
+    .await?;
+    inserir_area(amb.repo.nucleo(), "trabalho", "admin@exemplo.invalid").await?;
+    configurar_hospedagem_padrao(&amb.repo, true).await?;
+
+    let montar = |slug: &str, titulo: &str, descricao: &str| EntradaCriarPublicado {
+        slug: slug.to_owned(),
+        titulo: titulo.to_owned(),
+        descricao: descricao.to_owned(),
+        modo: ModoPublicado::Aovivo,
+        area_id: "trabalho".to_owned(),
+        origem_rel: "playground/demo".to_owned(),
+        arquivos_permitidos: vec!["*".to_owned()],
+        itens_snapshot_foto: vec![],
+        visibilidade: VisibilidadePublicado::Time,
+        senha_hash: None,
+        dominio_proprio: None,
+        ips_resolvidos_dominio: vec![],
+        porta_local: None,
+        container_nome: None,
+        memoria_max_mb: None,
+        cpu_quota_pct: None,
+        hibernar_inativo: None,
+        confirmar_servico_proprio_ou_publico: None,
+        portas_nucleo_reservadas: vec![],
+        permitir_indexacao: false,
+        permitir_embed_midia: false,
+        criado_por: "admin@exemplo.invalid".to_owned(),
+        aprovado_por_admin_nivel3: false,
+        origem_sha256: String::new(),
+        etag: "pub-texto-1".to_owned(),
+    };
+
+    let titulo_81 = "a".repeat(81);
+    let desc_301 = "d".repeat(301);
+    let titulo_88 =
+        "Piloto, Painel, Pixel e Central · Botão azul com texto branco no escuro · Antes e Depois";
+    let casos_invalidos = [
+        ("", ""),
+        ("   ", ""),
+        (titulo_81.as_str(), ""),
+        (titulo_88, ""),
+        ("com\u{0007}sino", ""),
+        ("duas\nlinhas", ""),
+        ("invi\u{200B}sivel", ""),
+        ("Título ok", desc_301.as_str()),
+        ("Título ok", "desc\u{0001}ruim"),
+        ("Título ok", "desc\u{202E}bidi"),
+    ];
+    for (i, (titulo, descricao)) in casos_invalidos.iter().enumerate() {
+        let slug = format!("pub-inv-{i}");
+        let err = esperar_erro(
+            amb.repo
+                .criar_publicado(&montar(&slug, titulo, descricao), AGORA)
+                .await,
+        )?;
+        assert_eq!(err.status, 400, "caso {i} não pode virar 500: {err:?}");
+        assert_eq!(
+            err.codigo, "publicado.texto_invalido",
+            "caso {i} deve devolver publicado.texto_invalido"
+        );
+    }
+
+    let qtd: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM publicados")
+        .fetch_one(amb.repo.nucleo())
+        .await?;
+    assert_eq!(qtd, 0, "nenhum publicado inválido pode ser gravado");
+
+    // Limites exatos (80 e 300) passam e são gravados aparados nas pontas.
+    let titulo_80 = "t".repeat(80);
+    let desc_300 = "d".repeat(300);
+    let criado = amb
+        .repo
+        .criar_publicado(
+            &montar(
+                "pub-limites-ok",
+                &format!("  {titulo_80}  "),
+                &format!("  {desc_300}  "),
+            ),
+            AGORA + 1,
+        )
+        .await?;
+    assert_eq!(criado.titulo, titulo_80);
+    assert_eq!(criado.descricao, desc_300);
+
+    verificar_integridade_sqlite(amb.repo.nucleo()).await?;
+    Ok(())
+}

@@ -6720,6 +6720,10 @@ impl RepositorioC4 {
         entrada: &EntradaCriarPublicado,
         agora_unix_s: i64,
     ) -> Result<PublicadoLinha, ErroC4> {
+        let textos = validar_textos_publicado(&TextosPublicado {
+            titulo: Some(entrada.titulo.clone()),
+            descricao: Some(entrada.descricao.clone()),
+        })?;
         validar_flags_visibilidade(
             entrada.visibilidade,
             entrada.permitir_indexacao,
@@ -6736,9 +6740,19 @@ impl RepositorioC4 {
                     .com_regra("C4-29.2"));
                 }
             }
+        } else if let Some(h) = entrada.senha_hash.as_deref()
+            && !h.starts_with("$argon2id$v=19$")
+        {
+            return Err(ErroC4::entrada_invalida(
+                ERRO_PUBLICADO_SENHA_INVALIDA,
+                "senha_hash deve estar no formato Argon2id v19.",
+            )
+            .com_regra("C4-29.2"));
         }
 
-        let ent = entrada.clone();
+        let mut ent = entrada.clone();
+        ent.titulo = textos.titulo.unwrap_or_default();
+        ent.descricao = textos.descricao.unwrap_or_default();
         let linha = em_transacao_imediata(&self.nucleo, move |conn| {
             Box::pin(async move {
                 let doms = carregar_dominios_validados_conn(&mut *conn).await?;

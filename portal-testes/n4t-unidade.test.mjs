@@ -1833,6 +1833,33 @@ describe('#4064: título de publicado porta exposto e invisíveis do M-73', () =
     }
     assert.deepEqual(textosPublicado('Olá — 2027', 'Ç ã é'), { titulo: 'Olá — 2027', descricao: 'Ç ã é' }, 'texto comum passa');
   });
+
+  test('POST /api/v1/publicados e diálogo novo() validam título 1..80 e descrição até 300 sem controle/M-73', async () => {
+    const { corpoNovoPublicado, TITULO_PUB_MAX } = await import(jsUrl('lazy/n4t-apps.js'));
+    const { m, pedir } = novoMundo();
+    m.origensPub.add('trabalho/playground/demo');
+    const base = { slug: 'demo-pub', area_id: 'trabalho', origem_rel: 'playground/demo', visibilidade: 'time' };
+    const titulo88 = 'Piloto, Painel, Pixel e Central · Botão azul com texto branco no escuro · Antes e Depois';
+    assert.ok([...titulo88].length > TITULO_PUB_MAX);
+    assert.notDeepEqual(conferirCorpo('POST', '/api/v1/publicados', corpoNovoPublicado({ ...base, titulo: titulo88 })), [], 'título > 80 fora do esquema');
+    assert.notDeepEqual(conferirCorpo('POST', '/api/v1/publicados', { ...corpoNovoPublicado({ ...base, titulo: 'Ok' }), descricao: 'd'.repeat(301) }), [], 'descrição > 300 fora do esquema');
+    for (const ruim of ['   ', 'a\u200bb', 'duas\nlinhas']) {
+      const r = pedir('POST', '/api/v1/publicados', corpoNovoPublicado({ ...base, titulo: ruim }));
+      assert.equal(r.status, 400);
+      assert.equal(r.json.erro.codigo, 'publicado.texto_invalido');
+    }
+    const rDesc = pedir('POST', '/api/v1/publicados', { ...corpoNovoPublicado({ ...base, titulo: 'Ok' }), descricao: 'x\u034Fy' });
+    assert.equal(rDesc.status, 400);
+    assert.equal(rDesc.json.erro.codigo, 'publicado.texto_invalido');
+    const rOk = pedir('POST', '/api/v1/publicados', corpoNovoPublicado({ ...base, titulo: 't'.repeat(80) }));
+    assert.equal(rOk.status, 201);
+    const tela = readFileSync(js('lazy/n4t-apps.js'), 'utf8');
+    const iniNovo = tela.indexOf('  async novo() {');
+    const blocoNovo = tela.slice(iniNovo, tela.indexOf('\n  }\n', iniNovo));
+    assert.ok(blocoNovo.includes("maxlength: String(TITULO_PUB_MAX)"), 'campo título de novo() usa teto de 80');
+    assert.ok(!blocoNovo.includes("maxlength: '120'"), 'sem maxlength 120 divergente do banco');
+    assert.ok(blocoNovo.includes("textosPublicado(titulo.value, '')"), 'novo() valida título por textosPublicado antes do POST');
+  });
 });
 
 describe('T3 (#4034, A4): CAS das áreas nos projetos', () => {
