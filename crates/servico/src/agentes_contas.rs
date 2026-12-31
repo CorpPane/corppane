@@ -5117,6 +5117,11 @@ async fn processar_conta_estado(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
         )
         .await;
         // Aviso 1/24h sem URL completa (TC10-24 / EP12-04).
+        let detalhe_aviso = if host_v.is_empty() {
+            format!("Provedor {provedor} pediu verificação. Abra Contas para conferir.")
+        } else {
+            format!("Provedor {provedor} pediu verificação ({host_v}). Abra Contas para conferir.")
+        };
         let dests = destinatarios_aviso_conta(pool, &escopo, dono_opt.as_deref()).await;
         for d in dests {
             emitir_aviso_dedup(
@@ -5127,9 +5132,7 @@ async fn processar_conta_estado(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
                 &format!("verif:{conta_id}"),
                 "atencao",
                 "Conta aguardando verificação no fornecedor",
-                &format!(
-                    "Provedor {provedor} pediu verificação ({host_v}). Abra Contas para conferir."
-                ),
+                &detalhe_aviso,
                 "/config/agentes",
                 JANELA_AVISO_DEDUP_S,
             )
@@ -6918,6 +6921,10 @@ pub async fn validar_url_verificacao_servidor(
         Ok(val) => Ok((val.host, val.url)),
         Err(err) => {
             let host_diag = err.host.unwrap_or_default();
+            let det_aud = match err.host_retorno.as_deref() {
+                Some(hr) => format!("host={host_diag} host_retorno={hr}"),
+                None => format!("host={host_diag}"),
+            };
             auditar_agentes(
                 srv,
                 pessoa,
@@ -6929,15 +6936,19 @@ pub async fn validar_url_verificacao_servidor(
                 "",
                 "negado",
                 err.motivo,
-                &format!("host={host_diag}"),
+                &det_aud,
             )
             .await;
+            let mut det_err = json!({ "motivo": err.motivo, "host": host_diag });
+            if let Some(hr) = err.host_retorno {
+                det_err["host_retorno"] = json!(hr);
+            }
             Err(erro_com_detalhes(
                 422,
                 "login.endereco_fora_da_lista",
                 "O endereço de verificação devolvido pelo nó foi recusado pela lista de domínios permitidos.",
                 false,
-                json!({ "motivo": err.motivo, "host": host_diag }),
+                det_err,
             ))
         }
     }
