@@ -11,7 +11,9 @@ import { ROTULO_CLASSE_MODO, txt } from '../util.js';
 import { simboloAgente, nomeDoAgente, garantirCssSimbolos } from './simbolos-agentes.js';
 import { inserirAntes } from './n3a-compositor.js';
 
-const ORDEM_MODOS = ['somente_leitura', 'plano', 'pergunta_sempre', 'aceita_edicoes', 'sem_permissao'];
+// Ordem canônica espelhada de `ClasseModo` (crates/servico/src/nucleo_despachante.rs):
+// planejamento < pergunta_sempre < aceita_edicoes < automatico <= sem_permissao.
+export const ORDEM_MODOS = ['planejamento', 'pergunta_sempre', 'aceita_edicoes', 'automatico', 'sem_permissao'];
 const LIMITE_BUSCA_OPCOES = 8;
 const ATR_POP_ABERTA = 'data-n3a-troca-aberta';
 const ROTULO_INDISPONIVEL = {
@@ -56,7 +58,9 @@ export function rotuloModo(classe) {
 }
 
 function rankModo(classe) {
-  const i = ORDEM_MODOS.indexOf(txt(classe).trim());
+  const c = txt(classe).trim().toLowerCase();
+  const norm = c === 'plano' || c === 'somente_leitura' ? 'planejamento' : c;
+  const i = ORDEM_MODOS.indexOf(norm);
   return i >= 0 ? i : -1;
 }
 
@@ -378,6 +382,13 @@ export function ligarTrocaAgente(c) {
         if (nome === 'sessao.estado' && env.dados && env.dados.estado === 'fechada' && st.enviando) {
           return;
         }
+        // Defesa adicional contra replay de eventos já presentes na timeline (ex.: reconexão após troca).
+        if (nome === 'turno.fim') {
+          const t = (env.dados && env.dados.turno) || env.turno;
+          if (t && Array.isArray(c.itens) && c.itens.some((it) => it && it.tipo === 'divisor' && it.turno === t)) {
+            return;
+          }
+        }
         if (chaveEv && st.eventosVistos.has(chaveEv)) return;
         if (chaveEv) st.eventosVistos.add(chaveEv);
       }
@@ -511,12 +522,28 @@ export async function carregarAgentes(c, { forcar = false } = {}) {
 
 async function reidratarDivisoresHistoricos(c) {
   const st = c && c.n3aTroca;
-  if (!st || c.destruida || !c.sessao) return 0;
+  if (!st || c.destruida || !c.sessao || typeof document === 'undefined') return 0;
   const sessaoAlvo = c.sessao;
-  const { dados } = await api.eventos(sessaoAlvo, 0, 2500);
-  if (c.destruida || c.sessao !== sessaoAlvo) return 0;
-  const evs = Array.isArray(dados && dados.eventos) ? dados.eventos : [];
-  const trocas = evs.filter((ev) => ev && ev.nome === 'thread.troca_aplicada');
+  let desde = 0;
+  const trocas = [];
+  for (;;) {
+    const { dados } = await api.eventos(sessaoAlvo, desde, 2500);
+    if (typeof document === 'undefined' || c.destruida || c.sessao !== sessaoAlvo) return 0;
+    if (dados && typeof dados.seq_atual === 'string' && dados.seq_atual.startsWith('g1:')) {
+      const seq = Number(dados.seq_atual.slice(3));
+      if (Number.isFinite(seq) && seq > c.ultimoId) {
+        c.ultimoId = seq;
+        c.ultimoCursor = dados.seq_atual;
+      }
+    }
+    const evs = Array.isArray(dados && dados.eventos) ? dados.eventos : [];
+    for (const ev of evs) {
+      if (ev && ev.nome === 'thread.troca_aplicada') trocas.push(ev);
+    }
+    const ultimo = evs.length ? Number(evs[evs.length - 1].evento_id) : desde;
+    if (!dados || !dados.mais || !evs.length || !(ultimo > desde)) break;
+    desde = ultimo;
+  }
   if (!trocas.length) return 0;
   let inseridos = 0;
   for (const ev of trocas) {
@@ -989,7 +1016,11 @@ export function aplicarTrocaNaConversa(c, bruto, { aoVivo = true, hora = '', ori
     st.sessoesSuperadas.add(antiga);
     c.sessao = nova;
     if (c.n3aAnexos) c.n3aAnexos.sessao = nova;
-    if (c.info.estado === 'fechada' || c.info.estado === 'parada_no_limite') c.info.estado = 'livre';
+    if (typeof bruto === 'object' && bruto && typeof bruto.estado === 'string' && bruto.estado) {
+      c.info.estado = bruto.estado;
+    } else if (c.info.estado === 'fechada' || c.info.estado === 'parada_no_limite') {
+      c.info.estado = 'livre';
+    }
     c.info.substituida_por = null;
   }
   if (d.para.agente) c.info.agente = d.para.agente;
@@ -1036,6 +1067,7 @@ export function aplicarTrocaNaConversa(c, bruto, { aoVivo = true, hora = '', ori
   });
 
   if (mudouSessao) {
+    emitir('sessao-trocada', { de: antiga, para: nova });
     if (estado.sessaoAberta === antiga) {
       estado.sessaoAberta = nova;
       if (typeof location !== 'undefined' && typeof history !== 'undefined' && typeof history.replaceState === 'function' && /^\/sessoes\//.test(location.pathname || '')) {
@@ -1047,11 +1079,20 @@ export function aplicarTrocaNaConversa(c, bruto, { aoVivo = true, hora = '', ori
       }
       emitir('sessao-aberta', nova);
     }
-    // Religa o fluxo SSE na nova sessão preservando itens, rolagem e rascunho.
+    // Religa o fluxo SSE na nova sessão preservando o cursor monotônico global `g1:<seq>`
+    // da thread para evitar replay/duplicação do histórico ao voltar para uma sessão hibernada.
     if (c.fluxo) {
       c.fluxo.parar();
-      c.ultimoId = d.ultimo_evento_id && d.ultimo_evento_id > 0 ? d.ultimo_evento_id : 0;
-      c.ultimoCursor = d.ultimo_evento_id && d.ultimo_evento_id > 0 ? `g1:${d.ultimo_evento_id}` : '';
+      const curPayload = d.ultimo_evento_id && d.ultimo_evento_id > 0 ? d.ultimo_evento_id : 0;
+      const curAtual = Number(c.ultimoId) > 0 ? Number(c.ultimoId) : 0;
+      const curStr = typeof c.ultimoCursor === 'string' && c.ultimoCursor.startsWith('g1:')
+        ? Number(c.ultimoCursor.slice(3))
+        : 0;
+      const melhor = Math.max(curPayload, curAtual, Number.isFinite(curStr) ? curStr : 0);
+      if (melhor > 0) {
+        c.ultimoId = melhor;
+        c.ultimoCursor = `g1:${melhor}`;
+      }
       if (typeof c.iniciarFluxo === 'function') c.iniciarFluxo();
     }
   }

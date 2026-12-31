@@ -200,7 +200,7 @@ function criarEstadoSim() {
         sessao_hibernada: s.agente !== 'opencode' ? (s.visitados.get('opencode') || '') : '',
         conta_padrao_id: 'c-oc',
         conta_apelido: '',
-        modos_suportados: ['somente_leitura', 'pergunta_sempre', 'sem_permissao'],
+        modos_suportados: ['planejamento', 'pergunta_sempre', 'sem_permissao'],
         modelos: [
           { valor: 'glm-5', nome: 'GLM 5', esforcos: [], esforco_padrao: '' },
           { valor: 'qwen-3-coder', nome: 'Qwen 3 Coder', esforcos: [], esforco_padrao: '' },

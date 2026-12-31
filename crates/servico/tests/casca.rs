@@ -3211,7 +3211,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/abas.js",
-        "527fadb5486a2d1a4ecd783e86cfc1e52dded7ee32eb786f7bdf975cfa5faf06",
+        "b1d61208721b0b113b28a000e1de601e8c5d144d7aae94a2049d57c7c5900af0",
     ),
     (
         "ativos/js/api.js",
@@ -3479,7 +3479,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-troca-agente.js",
-        "fdfdb3445b0612459ffbfe1e31d6e2a340a9e35484882fdbf820d6adb4d73aad",
+        "3ed4be14546562324e0ea8d7b5b5c043310d6a4d98e006e572ca86062e63f584",
     ),
     (
         "ativos/js/lazy/n3b-agenda.js",

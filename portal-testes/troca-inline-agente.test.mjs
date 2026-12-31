@@ -188,13 +188,28 @@ test('auditoria estática TW-16/PS-C4, orçamento lazy <= 60 KiB e zero menção
   assert.doesNotMatch(srcJs, /orçamento|orcamento/i, 'sem menção a orçamento na UI');
 });
 
-test('avaliarCompatibilidadeModo respeita fail-closed e bloqueio C12-20', async () => {
-  const { avaliarCompatibilidadeModo, rotuloModeloCurto } = await import(JS('lazy/n3a-troca-agente.js'));
+test('avaliarCompatibilidadeModo respeita ClasseModo real (planejamento < pergunta_sempre < aceita_edicoes < automatico <= sem_permissao)', async () => {
+  const { avaliarCompatibilidadeModo, rotuloModeloCurto, ORDEM_MODOS } = await import(JS('lazy/n3a-troca-agente.js'));
 
-  const opencode = { modos_suportados: ['somente_leitura', 'pergunta_sempre', 'sem_permissao'] };
-  const antigravity = { modos_suportados: ['aceita_edicoes', 'sem_permissao'] };
+  assert.deepEqual(ORDEM_MODOS, ['planejamento', 'pergunta_sempre', 'aceita_edicoes', 'automatico', 'sem_permissao']);
+
+  const opencode = { modos_suportados: ['planejamento', 'pergunta_sempre', 'sem_permissao'] };
+  const antigravity = { modos_suportados: ['aceita_edicoes', 'automatico', 'sem_permissao'] };
+  const gemini = { modos_suportados: ['planejamento', 'pergunta_sempre', 'aceita_edicoes', 'sem_permissao'] };
 
   assert.equal(avaliarCompatibilidadeModo('aceita_edicoes', antigravity).situacao, 'igual');
+  assert.equal(avaliarCompatibilidadeModo('automatico', antigravity).situacao, 'igual');
+
+  // Cenário real da revisão #2738: automatico -> gemini (sem automatico) deve rebaixar para aceita_edicoes
+  const rebAuto = avaliarCompatibilidadeModo('automatico', gemini);
+  assert.equal(rebAuto.situacao, 'rebaixa');
+  assert.equal(rebAuto.efetivo, 'aceita_edicoes');
+  assert.match(rebAuto.aviso, /Aceita edições.*Automático/i);
+
+  // Cenário real: planejamento -> antigravity (sem planejamento) deve bloquear fail-closed (C12-20)
+  const bloqPlan = avaliarCompatibilidadeModo('planejamento', antigravity);
+  assert.equal(bloqPlan.situacao, 'bloqueado');
+  assert.equal(bloqPlan.efetivo, '');
 
   const reb = avaliarCompatibilidadeModo('aceita_edicoes', opencode);
   assert.equal(reb.situacao, 'rebaixa');
@@ -290,7 +305,8 @@ test('troca ociosa inline: preserva mensagens e rascunho, religa SSE, evita divi
     assert.equal(fluxos().parados, 1);
     assert.equal(fluxos().iniciados.length, 1);
     assert.equal(fluxos().iniciados[0].sessao, 's-ag-2');
-    assert.equal(fluxos().iniciados[0].ultimoId, 0, 'cursor reiniciado para a sessão nova');
+    assert.equal(fluxos().iniciados[0].ultimoId, 1, 'cursor monotônico da thread preservado (nunca zera para 0)');
+    assert.equal(fluxos().iniciados[0].ultimoCursor, 'g1:1');
 
     // Evento SSE duplicado com mesma epoca_troca não duplica divisor, mas enriquece o resumo/camadas do handoff
     c.aplicar({
@@ -461,7 +477,7 @@ test('conflito 409 troca.segundo_plano_ativo: oferece Aguardar e Parar comando e
   }
 });
 
-test('Fase 2: retorno retoma sessão com delta e reidrata divisores históricos sem duplicar', async () => {
+test('revisão #2738: retorno sem ultimo_evento_id preserva cursor SSE, paginação > 2500 reidrata divisores e GerenciadorAbas sincroniza aba', async () => {
   const limparDom = instalarDomFalso();
   const cat = clonar(CATALOGO_BASE);
   cat.sessao_ativa = 's-ag-2';
@@ -470,15 +486,29 @@ test('Fase 2: retorno retoma sessão com delta e reidrata divisores históricos 
   cat.provedores[0].retoma_sessao = true;
   cat.provedores[0].sessao_hibernada = 's-claude-1';
 
-  const { c, troca, restaurar } = await montarConversa((url) => {
+  const paginasPedidas = [];
+  const { c, troca, fluxos, restaurar } = await montarConversa((url) => {
     if (url.endsWith('/agentes')) return respostaJson(200, cat);
     if (url.includes('/eventos')) {
+      const m = /desde_evento=(\d+)/.exec(url);
+      const desde = m ? Number(m[1]) : 0;
+      paginasPedidas.push(desde);
+      if (desde === 0) {
+        return respostaJson(200, {
+          ok: true,
+          seq_atual: 'g1:2500',
+          mais: true,
+          eventos: [{ evento_id: 2500, hora: '2026-12-31T14:50:00Z', sessao: 's-claude-1', nome: 'turno.fim', dados: { turno: 't2500' } }],
+        });
+      }
       return respostaJson(200, {
         ok: true,
+        seq_atual: 'g1:2610',
+        mais: false,
         eventos: [
           {
-            evento_id: 5,
-            hora: '2026-12-31T15:00:00Z',
+            evento_id: 2605,
+            hora: '2026-12-31T15:05:00Z',
             sessao: 's-ag-2',
             nome: 'thread.troca_aplicada',
             dados: {
@@ -496,27 +526,47 @@ test('Fase 2: retorno retoma sessão com delta e reidrata divisores históricos 
     return respostaJson(200, { ok: true });
   }, { sessao: 's-ag-2', agente: 'antigravity', modelo: 'gemini-helium' });
 
+  const { GerenciadorAbas } = await import(JS('abas.js'));
+  const fechadas = [];
+  const abas = new GerenciadorAbas({ aoFecharConversa: (sid) => fechadas.push(sid) });
+  const abaConv = abas.abrir({ tipo: 'conversa', sessao: 's-ag-2', chave: 'conversa:s-ag-2', titulo: 'Thread' }, { focar: true, persistir: false });
+
   try {
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 40));
+    // 1) Paginação > 2500 eventos reidratou o divisor da página 2
+    assert.deepEqual(paginasPedidas, [0, 2500], 'reidratarDivisoresHistoricos paginou dados.mais');
     const divHist = c.itens.find((it) => it.nome === 'thread.troca_aplicada');
-    assert.ok(divHist, 'divisor histórico reidratado');
+    assert.ok(divHist, 'divisor após evento 2500 reidratado');
     troca.renderItemTroca(c, divHist);
     assert.match(divHist.el.textContent, /Trocou para Antigravity/);
-    assert.match(divHist.el.textContent, /Contexto transferido/);
-    // M-73: caractere bidi U+202E revelado como badge u-oculto
     assert.ok(divHist.el.querySelector('.u-oculto'), 'caractere bidi mascarado por revelarEm');
+    assert.equal(c.ultimoId, 2610);
+    assert.equal(c.ultimoCursor, 'g1:2610');
 
-    // Simula volta para Claude retomando sessão hibernada com delta
+    // 2) Volta para Claude SEM ultimo_evento_id no payload: cursor NÃO zera (evita replay/duplicação!)
     troca.aplicarTrocaNaConversa(c, {
       epoca_troca: 2,
       de: { sessao: 's-ag-2', agente: 'antigravity', modelo: 'gemini-helium' },
-      para: { sessao: 's-claude-1', agente: 'claude', modelo: 'claude-opus-5-6', ultimo_evento_id: 14 },
+      para: { sessao: 's-claude-1', agente: 'claude', modelo: 'claude-opus-5-6' },
       retomou_sessao: true,
       modo_canonico: 'aceita_edicoes',
       modo_efetivo: 'aceita_edicoes',
       rebaixou_modo: false,
       handoff: { tipo: 'delta', resumo_curto: 'Delta da volta', camadas: ['1 decisão fechada'] },
-    }, { aoVivo: true, origem: 'sse' });
+    }, { aoVivo: true, origem: 'http' });
+
+    const ultFluxo = fluxos().iniciados[fluxos().iniciados.length - 1];
+    assert.equal(ultFluxo.sessao, 's-claude-1');
+    assert.equal(ultFluxo.ultimoId, 2610, 'cursor mantido em 2610 ao voltar sem ultimo_evento_id');
+    assert.equal(ultFluxo.ultimoCursor, 'g1:2610');
+
+    // 3) GerenciadorAbas sincronizou aba.sessao e aba.chave para s-claude-1; fechar X fecha a sessão ativa
+    assert.equal(abaConv.sessao, 's-claude-1');
+    assert.equal(abaConv.chave, 'conversa:s-claude-1');
+    assert.ok(abas.encontrarPorChave('conversa:s-claude-1'));
+    assert.equal(abas.encontrarPorChave('conversa:s-ag-2'), null);
+    await abas.fechar(abaConv.id, { forcar: true });
+    assert.deepEqual(fechadas, ['s-claude-1'], 'fechar aba no X fecha a sessão nova após troca inline');
 
     const divVolta = c.itens.find((it) => it.chave === 'troca:ep:2');
     assert.ok(divVolta);
