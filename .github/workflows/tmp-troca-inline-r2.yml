@@ -1,0 +1,62 @@
+name: tmp-troca-inline-r2
+
+on:
+  push:
+    branches:
+      - tmp/test-troca-inline-r2
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "4"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_NET_RETRY: "5"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  test-troca-r2:
+    name: Rust tests + casca + fmt + clippy (troca-inline r2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain fixada + rustfmt + clippy
+        run: |
+          canal="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$canal" --profile minimal --component rustfmt --component clippy --no-self-update
+      - name: Ferramentas de sistema
+        run: |
+          for f in openssl sqlite3 curl jq; do command -v "$f" >/dev/null || faltam="$faltam $f"; done
+          if [ -n "${faltam:-}" ]; then sudo apt-get update -qq && sudo apt-get install -y -qq openssl sqlite3 curl jq; fi
+      - name: Cache do índice e dos fontes das dependências
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: tmp-troca-r2-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            tmp-troca-r2-${{ runner.os }}-
+            cargo-fontes-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+            cargo-fontes-${{ runner.os }}-
+      - name: rustfmt check (3 files)
+        run: rustfmt --edition 2024 --check crates/servico/src/troca_agente.rs crates/servico/src/busca_v1.rs crates/servico/tests/troca_inline_agente.rs
+      - name: cargo test troca_inline_agente
+        run: cargo test --locked --config profile.dev.package.servico.codegen-units=64 --config profile.test.codegen-units=16 -p servico --test troca_inline_agente
+      - name: cargo test n3b_busca
+        run: cargo test --locked --config profile.dev.package.servico.codegen-units=64 --config profile.test.codegen-units=16 -p servico --test n3b_busca
+      - name: cargo test n2d_c2_limites_failover
+        run: cargo test --locked --config profile.dev.package.servico.codegen-units=64 --config profile.test.codegen-units=16 -p servico --test n2d_c2_limites_failover
+      - name: cargo test casca
+        run: cargo test --locked --config profile.dev.package.servico.codegen-units=64 --config profile.test.codegen-units=16 -p servico --test casca
+      - name: cargo clippy
+        run: cargo clippy --no-deps --locked --config profile.dev.package.servico.codegen-units=64 --config profile.test.codegen-units=16 -p servico --lib --test troca_inline_agente -- -D warnings
