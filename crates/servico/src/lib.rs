@@ -148,6 +148,7 @@ pub mod rede_coletor;
 pub mod rede_filtro_l7;
 pub mod reserva_modelos;
 pub mod retencao;
+pub mod roteador_externo;
 pub mod script_texto;
 pub mod seguranca;
 pub mod servidores_rotas;

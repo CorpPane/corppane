@@ -684,6 +684,11 @@ fn rota_script_texto(m: &Method, caminho: &str) -> bool {
     *m == Method::POST && caminho == crate::script_texto::ROTA
 }
 
+/// `POST /api/v1/roteador/texto`: inferência sem ferramenta para clientes externos (`cp_rot_...`).
+fn rota_roteador_externo_texto(m: &Method, caminho: &str) -> bool {
+    *m == Method::POST && caminho == crate::roteador_externo::ROTA_TEXTO
+}
+
 /// Z1 (F7, C7:171): `POST .../navegadores/{id}/cookies/importar` (lista de cookies em JSON).
 pub const LIMITE_CORPO_COOKIES_BYTES: usize = 1024 * 1024;
 /// Z1 (F7, C7:311/344): `POST .../extensao/caixa` (pedido ≤ 8.000 + contexto ≤ 18.800 chars).
@@ -964,6 +969,10 @@ async fn antes(srv: &Arc<Srv>, conexao: Par, req: Request) -> Result<Request, Er
         && conexao.1 == ViaPar::Tcp
         && conexao.0.ip().is_loopback()
         && ip_cliente.is_loopback()
+    {
+        LIMITE_CORPO_SCRIPT_TEXTO_BYTES
+    } else if rota_roteador_externo_texto(&partes.method, &caminho)
+        && crate::roteador_externo::tem_bearer_roteador(&partes.headers)
     {
         LIMITE_CORPO_SCRIPT_TEXTO_BYTES
     } else if let Some(n) = limite_corpo_c7(srv, &partes.method, &caminho) {

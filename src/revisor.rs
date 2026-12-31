@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::agentes::TipoCredencial;
 use crate::contrato::{self, Erro};
@@ -50,6 +50,8 @@ pub const TETO_TEXTO_BYTES: usize = 4 * 1024 * 1024;
 pub const TETO_SAIDA_BYTES: usize = 256 * 1024;
 /// Teto de saída em `stream-json` (o texto aparece no evento `assistant` e no `result`).
 pub const TETO_SAIDA_STREAM_BYTES: usize = 512 * 1024;
+/// Teto de uma linha JSON-RPC vinda da CLI em `antigravity_acp`.
+const TETO_LINHA_ACP_BYTES: usize = 4 * 1024 * 1024;
 /// Prazo padrão e máximo de uma pergunta.
 pub const PRAZO_PADRAO_S: u64 = 300;
 pub const PRAZO_MAXIMO_S: u64 = 600;
@@ -78,6 +80,7 @@ pub enum FormatoSaidaRevisor {
 #[serde(rename_all = "snake_case")]
 pub enum FormatoImagemRevisor {
     ClaudeStreamJson,
+    AntigravityAcp,
 }
 
 /// Marca `[agente.revisor]` da tabela embutida.
@@ -381,6 +384,22 @@ fn ambiente(
         vars.insert(k.into(), v.into());
     }
     vars.insert(
+        "XDG_CONFIG_HOME".into(),
+        pasta.raiz.join("config").into_os_string(),
+    );
+    vars.insert(
+        "XDG_DATA_HOME".into(),
+        pasta.raiz.join("tmp").into_os_string(),
+    );
+    vars.insert(
+        "XDG_CACHE_HOME".into(),
+        pasta.raiz.join("tmp").into_os_string(),
+    );
+    vars.insert(
+        "XDG_STATE_HOME".into(),
+        pasta.raiz.join("tmp").into_os_string(),
+    );
+    vars.insert(
         marca.pasta_config_variavel.as_str().into(),
         pasta.config().into_os_string(),
     );
@@ -395,13 +414,17 @@ fn ambiente(
     AmbienteAgente { vars, segredo }
 }
 
-/// Preenche `{modelo}` e `{sistema}` numa lista fixa de argumentos (valor inteiro, nunca
+/// Preenche `{modelo}`, `{sistema}` e `{log}` numa lista fixa de argumentos (valor inteiro, nunca
 /// pedaço: o modelo já foi conferido e não vira outra opção).
-fn argumentos_de(base: &[String], modelo: &str) -> Vec<String> {
+fn argumentos_de(base: &[String], modelo: &str, log_caminho: Option<&Path>) -> Vec<String> {
+    let log_str = log_caminho
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/dev/null".to_owned());
     base.iter()
         .map(|a| match a.as_str() {
             "{modelo}" => modelo.to_owned(),
             "{sistema}" => SISTEMA.to_owned(),
+            "{log}" => log_str.clone(),
             _ => a.clone(),
         })
         .collect()
@@ -409,12 +432,21 @@ fn argumentos_de(base: &[String], modelo: &str) -> Vec<String> {
 
 /// Argumentos fixos da marca para texto puro.
 fn argumentos(marca: &MarcaRevisor, modelo: &str) -> Vec<String> {
-    argumentos_de(&marca.argumentos, modelo)
+    argumentos_de(&marca.argumentos, modelo, None)
 }
 
 /// Argumentos fixos da marca para pedidos com imagem.
 fn argumentos_imagem(marca: &MarcaRevisor, modelo: &str) -> Vec<String> {
-    argumentos_de(&marca.argumentos_imagem, modelo)
+    argumentos_de(&marca.argumentos_imagem, modelo, None)
+}
+
+/// Argumentos fixos da marca para pedidos com imagem com caminho de log temporário.
+fn argumentos_imagem_com_log(
+    marca: &MarcaRevisor,
+    modelo: &str,
+    log_caminho: &Path,
+) -> Vec<String> {
+    argumentos_de(&marca.argumentos_imagem, modelo, Some(log_caminho))
 }
 
 /// Texto enviado ao modelo: quando a lista de argumentos não traz `{sistema}`, o texto fixo
@@ -473,6 +505,7 @@ fn preparar_entrada_imagem(
             bytes.push(b'\n');
             Ok(bytes)
         }
+        FormatoImagemRevisor::AntigravityAcp => Ok(Vec::new()),
     }
 }
 
@@ -483,6 +516,402 @@ enum Fim {
     Prazo,
     SaidaGrande,
     NaoSubiu,
+}
+
+/// Resultado de uma execução `AntigravityAcp` (JSON-RPC 2.0 efêmero sem ferramenta).
+#[derive(Debug, PartialEq, Eq)]
+enum FimAcp {
+    Ok(Resposta),
+    Erro(&'static str),
+    Prazo,
+    SaidaGrande,
+    NaoSubiu,
+}
+
+fn extrair_tokens_uso_acp(u: &Value) -> (Option<u64>, Option<u64>) {
+    let inp = u["inputTokens"]
+        .as_u64()
+        .or_else(|| u["input_tokens"].as_u64())
+        .or_else(|| u["promptTokens"].as_u64());
+    let out = u["outputTokens"]
+        .as_u64()
+        .or_else(|| u["output_tokens"].as_u64())
+        .or_else(|| u["completionTokens"].as_u64());
+    (inp, out)
+}
+
+async fn enviar_frame_acp(stdin: &mut tokio::process::ChildStdin, frame: &Value) -> Result<(), ()> {
+    let mut bytes = serde_json::to_vec(frame).map_err(|_| ())?;
+    bytes.push(b'\n');
+    stdin.write_all(&bytes).await.map_err(|_| ())?;
+    stdin.flush().await.map_err(|_| ())
+}
+
+async fn ler_linha_limitada<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    teto: usize,
+) -> Result<Option<String>, FimAcp> {
+    let mut buf = Vec::new();
+    let mut lido = 0usize;
+    loop {
+        let disponivel = reader
+            .fill_buf()
+            .await
+            .map_err(|_| FimAcp::Erro("saida_invalida"))?;
+        if disponivel.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = disponivel.iter().position(|&b| b == b'\n') {
+            let trecho = &disponivel[..pos];
+            lido = lido.saturating_add(trecho.len());
+            if lido > teto {
+                return Err(FimAcp::SaidaGrande);
+            }
+            buf.extend_from_slice(trecho);
+            reader.consume(pos + 1);
+            break;
+        }
+        lido = lido.saturating_add(disponivel.len());
+        if lido > teto {
+            return Err(FimAcp::SaidaGrande);
+        }
+        buf.extend_from_slice(disponivel);
+        let n = disponivel.len();
+        reader.consume(n);
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let s = String::from_utf8(buf).map_err(|_| FimAcp::Erro("saida_invalida"))?;
+    Ok(Some(s))
+}
+
+async fn ler_ate_resposta_acp<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    id_esperado: u64,
+    coletar_texto: bool,
+    texto_out: &mut String,
+    tokens_in: &mut u64,
+    tokens_out: &mut u64,
+) -> Result<Value, FimAcp> {
+    loop {
+        let Some(linha) = ler_linha_limitada(reader, TETO_LINHA_ACP_BYTES).await? else {
+            return Err(FimAcp::Erro("saida_invalida"));
+        };
+        let aparada = linha.trim();
+        if aparada.is_empty() {
+            continue;
+        }
+        let v: Value =
+            serde_json::from_str(aparada).map_err(|_| FimAcp::Erro("saida_invalida"))?;
+        if let Some(metodo) = v.get("method").and_then(Value::as_str) {
+            if metodo == "session/request_permission" {
+                return Err(FimAcp::Erro("ferramenta_inesperada"));
+            }
+            if metodo == "session/update" {
+                let u = &v["params"]["update"];
+                match u["sessionUpdate"].as_str().unwrap_or_default() {
+                    "tool_call" | "tool_call_update" => {
+                        return Err(FimAcp::Erro("ferramenta_inesperada"));
+                    }
+                    "agent_message_chunk" if coletar_texto => {
+                        if u["content"]["type"].as_str() == Some("text")
+                            && let Some(pedaco) = u["content"]["text"].as_str()
+                        {
+                            if texto_out.len().saturating_add(pedaco.len()) > TETO_SAIDA_BYTES {
+                                return Err(FimAcp::SaidaGrande);
+                            }
+                            texto_out.push_str(pedaco);
+                        }
+                    }
+                    "usage_update" => {
+                        let fonte = if u.get("usage").is_some_and(Value::is_object) {
+                            &u["usage"]
+                        } else {
+                            u
+                        };
+                        let (i, o) = extrair_tokens_uso_acp(fonte);
+                        if let Some(i) = i {
+                            *tokens_in = i;
+                        }
+                        if let Some(o) = o {
+                            *tokens_out = o;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if v.get("id").is_some() {
+                return Err(FimAcp::Erro("ferramenta_inesperada"));
+            }
+            continue;
+        }
+        let id_match = v.get("id").and_then(Value::as_u64) == Some(id_esperado)
+            || v.get("id").and_then(Value::as_str) == Some(&id_esperado.to_string());
+        if !id_match {
+            continue;
+        }
+        if v.get("error").is_some_and(|e| !e.is_null()) {
+            return Err(FimAcp::Erro("erro_da_cli"));
+        }
+        return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+    }
+}
+
+/// Roda `antigravity acp --stdio` numa sessão efêmera com imagens inline (`ImageContentBlock`),
+/// falhando fechado em qualquer tentativa de uso de ferramenta ou pedido de permissão.
+#[allow(clippy::too_many_arguments)]
+async fn rodar_acp_imagem(
+    exe: &Path,
+    args: &[String],
+    pasta_trabalho: &Path,
+    amb: AmbienteAgente,
+    privilegio_liberado: bool,
+    modelo: &str,
+    texto: &str,
+    imagens: &[contrato::ImagemRevisor],
+    prazo: Duration,
+) -> FimAcp {
+    let Ok(mut filho) = processo::subir(exe, args, pasta_trabalho, amb, privilegio_liberado) else {
+        return FimAcp::NaoSubiu;
+    };
+    let pid = filho.id().map_or(0, |p| p as i32);
+    let Some(mut stdin) = filho.stdin.take() else {
+        if pid > 0 {
+            processo::matar_arvore(pid);
+        }
+        return FimAcp::NaoSubiu;
+    };
+    let Some(stdout) = filho.stdout.take() else {
+        if pid > 0 {
+            processo::matar_arvore(pid);
+        }
+        return FimAcp::NaoSubiu;
+    };
+    let stderr = filho.stderr.take();
+    let descarte = tokio::spawn(async move {
+        if let Some(mut e) = stderr {
+            let mut lixo = [0u8; 8192];
+            while matches!(e.read(&mut lixo).await, Ok(n) if n > 0) {}
+        }
+    });
+
+    let cwd_str = pasta_trabalho.to_string_lossy().into_owned();
+    let fluxo = async {
+        let mut reader = BufReader::new(stdout);
+        let mut texto_out = String::new();
+        let mut tokens_in = 0u64;
+        let mut tokens_out = 0u64;
+
+        enviar_frame_acp(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": {
+                        "name": "corppane-revisor",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                },
+            }),
+        )
+        .await
+        .map_err(|()| FimAcp::Erro("erro_da_cli"))?;
+        let init_res = ler_ate_resposta_acp(
+            &mut reader,
+            1,
+            false,
+            &mut texto_out,
+            &mut tokens_in,
+            &mut tokens_out,
+        )
+        .await?;
+        let suporta_sistema = init_res["agentCapabilities"]["sessionCapabilities"]["systemPrompt"]
+            .is_object()
+            || init_res["agentCapabilities"]["sessionCapabilities"]["systemPrompt"]
+                .as_bool()
+                .unwrap_or(false)
+            || init_res["agentCapabilities"]["promptCapabilities"]["systemPrompt"]
+                .as_bool()
+                .unwrap_or(false);
+
+        let mut params_new = json!({
+            "cwd": cwd_str,
+            "mcpServers": [],
+        });
+        if suporta_sistema {
+            params_new["systemPrompt"] = json!({
+                "mode": "append",
+                "content": [{ "type": "text", "text": SISTEMA }],
+            });
+        }
+        enviar_frame_acp(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": params_new,
+            }),
+        )
+        .await
+        .map_err(|()| FimAcp::Erro("erro_da_cli"))?;
+        let new_res = ler_ate_resposta_acp(
+            &mut reader,
+            2,
+            false,
+            &mut texto_out,
+            &mut tokens_in,
+            &mut tokens_out,
+        )
+        .await?;
+        let Some(sessao_id) = new_res["sessionId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            return Err(FimAcp::Erro("saida_invalida"));
+        };
+
+        let tem_plan = new_res["modes"]["availableModes"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|m| m["id"].as_str() == Some("plan")));
+        if tem_plan {
+            enviar_frame_acp(
+                &mut stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/set_mode",
+                    "params": {
+                        "sessionId": sessao_id,
+                        "modeId": "plan",
+                    },
+                }),
+            )
+            .await
+            .map_err(|()| FimAcp::Erro("erro_da_cli"))?;
+            let _ = ler_ate_resposta_acp(
+                &mut reader,
+                3,
+                false,
+                &mut texto_out,
+                &mut tokens_in,
+                &mut tokens_out,
+            )
+            .await?;
+        }
+
+        enviar_frame_acp(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/set_config_option",
+                "params": {
+                    "sessionId": sessao_id,
+                    "configId": "model",
+                    "value": modelo,
+                },
+            }),
+        )
+        .await
+        .map_err(|()| FimAcp::Erro("erro_da_cli"))?;
+        let _ = ler_ate_resposta_acp(
+            &mut reader,
+            4,
+            false,
+            &mut texto_out,
+            &mut tokens_in,
+            &mut tokens_out,
+        )
+        .await?;
+
+        let texto_final = if suporta_sistema {
+            texto.to_owned()
+        } else {
+            format!("{SISTEMA}\n\n{texto}")
+        };
+        let mut blocos = Vec::with_capacity(imagens.len() + 1);
+        for img in imagens {
+            blocos.push(json!({
+                "type": "image",
+                "mimeType": img.mime,
+                "data": img.dados_b64,
+            }));
+        }
+        blocos.push(json!({
+            "type": "text",
+            "text": texto_final,
+        }));
+        enviar_frame_acp(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": sessao_id,
+                    "prompt": blocos,
+                },
+            }),
+        )
+        .await
+        .map_err(|()| FimAcp::Erro("erro_da_cli"))?;
+        let prompt_res = ler_ate_resposta_acp(
+            &mut reader,
+            5,
+            true,
+            &mut texto_out,
+            &mut tokens_in,
+            &mut tokens_out,
+        )
+        .await?;
+
+        if let Some(motivo) = prompt_res["stopReason"].as_str()
+            && motivo != "end_turn"
+        {
+            return Err(FimAcp::Erro("erro_da_cli"));
+        }
+        if prompt_res.get("usage").is_some_and(Value::is_object) {
+            let (i, o) = extrair_tokens_uso_acp(&prompt_res["usage"]);
+            if let Some(i) = i {
+                tokens_in = i;
+            }
+            if let Some(o) = o {
+                tokens_out = o;
+            }
+        }
+        if texto_out.trim().is_empty() {
+            return Err(FimAcp::Erro("saida_invalida"));
+        }
+        Ok(Resposta {
+            texto: texto_out,
+            tokens_entrada: tokens_in,
+            tokens_saida: tokens_out,
+        })
+    };
+
+    let resultado = match tokio::time::timeout(prazo, fluxo).await {
+        Err(_) => FimAcp::Prazo,
+        Ok(Ok(r)) => FimAcp::Ok(r),
+        Ok(Err(e)) => e,
+    };
+    drop(stdin);
+    if pid > 0 {
+        processo::matar_arvore(pid);
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(5), filho.wait()).await;
+    descarte.abort();
+    resultado
 }
 
 /// Roda a CLI numa sessão Unix própria, manda `entrada` e lê até `teto` da saída. No prazo ou no
@@ -656,6 +1085,7 @@ fn ler_resposta_imagem(
                 tokens_saida: n("output_tokens"),
             })
         }
+        FormatoImagemRevisor::AntigravityAcp => Err("saida_invalida"),
     }
 }
 
@@ -823,6 +1253,63 @@ pub async fn perguntar(m: Arc<Motor>, d: &Value) -> Resultado {
         Some(fmt)
     };
     let amb = ambiente(&marca, &exe, &pasta, Some(cred));
+    let imagens_enviadas = p.imagens.len();
+    let trabalho = pasta.trabalho();
+    if formato_img == Some(FormatoImagemRevisor::AntigravityAcp) {
+        let log_acp = pasta.raiz.join("tmp").join("acp.log");
+        let args = argumentos_imagem_com_log(&marca, &p.modelo, &log_acp);
+        let fim = {
+            let rodando = rodar_acp_imagem(
+                &exe,
+                &args,
+                &trabalho,
+                amb,
+                privilegio,
+                &p.modelo,
+                &texto,
+                &p.imagens,
+                p.prazo,
+            );
+            let mut rodando = std::pin::pin!(rodando);
+            tokio::select! {
+                biased;
+                f = &mut rodando => f,
+                () = tokio::time::sleep(Duration::from_secs(2)) => {
+                    drop(partida);
+                    rodando.await
+                }
+            }
+        };
+        drop(pasta);
+        return match fim {
+            FimAcp::Ok(r) => Ok(json!({
+                "texto": r.texto,
+                "tokens_entrada": r.tokens_entrada,
+                "tokens_saida": r.tokens_saida,
+                "versao": versao,
+                "imagens_entregues": imagens_enviadas,
+            })),
+            FimAcp::Erro(motivo) => Err(falha(
+                contrato::AGENTE_MORREU,
+                motivo,
+                "A CLI do revisor terminou com erro.",
+            )),
+            FimAcp::Prazo => Err(falha(
+                contrato::AGENTE_MORREU,
+                "prazo",
+                "O revisor passou do prazo e foi encerrado.",
+            )),
+            FimAcp::SaidaGrande => Err(falha(
+                contrato::AGENTE_MORREU,
+                "saida_grande",
+                "A resposta do revisor passou do teto e foi descartada.",
+            )),
+            FimAcp::NaoSubiu => Err(Erro::novo(
+                contrato::AGENTE_FALHOU_AO_INICIAR,
+                "A CLI do revisor não subiu.",
+            )),
+        };
+    }
     let (args, entrada, teto_saida) = match formato_img {
         None => (
             argumentos(&marca, &p.modelo),
@@ -835,8 +1322,6 @@ pub async fn perguntar(m: Arc<Motor>, d: &Value) -> Resultado {
             TETO_SAIDA_STREAM_BYTES,
         ),
     };
-    let imagens_enviadas = p.imagens.len();
-    let trabalho = pasta.trabalho();
     let fim = {
         let rodando = rodar(
             &exe, &args, &trabalho, amb, privilegio, &entrada, teto_saida, p.prazo,
@@ -1693,7 +2178,17 @@ mod testes {
             );
         }
         let agy = marca_antigravity();
-        assert!(!agy.aceita_imagem("1.5.25"));
+        assert!(agy.aceita_imagem("1.5.25"));
+        assert!(!agy.aceita_imagem("1.5.17"));
+        assert_eq!(agy.formato_imagem, Some(FormatoImagemRevisor::AntigravityAcp));
+        let agy_img = argumentos_imagem(&agy, "gemini-helium");
+        assert!(agy_img.windows(2).any(|w| w == ["acp", "--stdio"]));
+        assert!(agy_img.iter().any(|x| x == "--disable-telemetry"));
+        assert!(agy_img.iter().any(|x| x == "--include-default-customizations=false"));
+        assert!(agy_img.windows(2).any(|w| w == ["--log-file", "/dev/null"]));
+        for proibido in ["--dangerously-skip-permissions", "--add-dir", "--resume", "--continue"] {
+            assert!(!agy_img.iter().any(|x| x == proibido), "{proibido}");
+        }
 
         // Modo imagem mantém TODAS as travas sem ferramenta, MCP, config nem sessão.
         let a = argumentos_imagem(&m, "claude-opus-5-5");
@@ -2138,5 +2633,169 @@ mod testes {
             r.tokens_saida,
             r.texto.chars().take(120).collect::<String>()
         );
+    }
+
+    #[tokio::test]
+    async fn antigravity_acp_imagem_caminho_feliz_e_fail_closed_em_ferramenta() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let area = base_teste();
+        let execucao = area.join("execucao");
+        std::fs::create_dir_all(&execucao).unwrap();
+        let pasta = PastaPergunta::criar(&execucao).unwrap();
+        let marca = marca_antigravity();
+        let pedido = ler_pedido(&json!({
+            "perfil": "p-agy",
+            "modelo": "gemini-helium",
+            "texto": "modere este print",
+            "imagens": [{ "mime": "image/png", "dados_b64": PNG_1X1_B64 }],
+        }))
+        .unwrap();
+
+        // 1) Caminho feliz: recebe initialize, session/new (mcpServers: []), set_mode plan,
+        //    set_config_option model e session/prompt com ImageContentBlock + TextContentBlock.
+        let registro = area.join("acp-ok.jsonl");
+        let exe_ok = area.join("fake-agy-ok");
+        let script_ok = format!(
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               printf '%s\\n' \"$line\" >> '{}'\n\
+               case \"$line\" in\n\
+                 *'\"method\":\"initialize\"'*)\n\
+                   printf '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{\"sessionCapabilities\":{{\"systemPrompt\":true}}}}}}}}\\n'\n\
+                   ;;\n\
+                 *'\"method\":\"session/new\"'*)\n\
+                   printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"sess-1\",\"modes\":{{\"availableModes\":[{{\"id\":\"plan\"}}]}}}}}}\\n'\n\
+                   ;;\n\
+                 *'\"method\":\"session/set_mode\"'*)\n\
+                   printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{}}}}\\n'\n\
+                   ;;\n\
+                 *'\"method\":\"session/set_config_option\"'*)\n\
+                   printf '{{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{{}}}}\\n'\n\
+                   ;;\n\
+                 *'\"method\":\"session/prompt\"'*)\n\
+                   printf '{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"sess-1\",\"update\":{{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"{{\\\"decisao\\\":\\\"aprovar\\\",\\\"motivo\\\":\\\"ok\\\"}}\"}}}}}}}}\\n'\n\
+                   printf '{{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{{\"stopReason\":\"end_turn\",\"usage\":{{\"inputTokens\":123,\"outputTokens\":17}}}}}}\\n'\n\
+                   exit 0\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+            registro.display()
+        );
+        std::fs::write(&exe_ok, script_ok).unwrap();
+        std::fs::set_permissions(&exe_ok, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let log_acp = pasta.raiz.join("tmp").join("acp.log");
+        let args = argumentos_imagem_com_log(&marca, &pedido.modelo, &log_acp);
+        let fim = rodar_acp_imagem(
+            &exe_ok,
+            &args,
+            &pasta.trabalho(),
+            ambiente(&marca, &exe_ok, &pasta, None),
+            false,
+            &pedido.modelo,
+            pedido.texto.as_deref().unwrap(),
+            &pedido.imagens,
+            Duration::from_secs(10),
+        )
+        .await;
+        match fim {
+            FimAcp::Ok(r) => {
+                assert_eq!(r.texto, r#"{"decisao":"aprovar","motivo":"ok"}"#);
+                assert_eq!((r.tokens_entrada, r.tokens_saida), (123, 17));
+            }
+            outro => panic!("esperava FimAcp::Ok, veio {outro:?}"),
+        }
+        let frames: Vec<Value> = std::fs::read_to_string(&registro)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(frames.len(), 5);
+        assert_eq!(frames[1]["method"], "session/new");
+        assert_eq!(frames[1]["params"]["mcpServers"], json!([]));
+        assert_eq!(frames[2]["method"], "session/set_mode");
+        assert_eq!(frames[2]["params"]["modeId"], "plan");
+        assert_eq!(frames[3]["method"], "session/set_config_option");
+        assert_eq!(frames[3]["params"]["value"], "gemini-helium");
+        assert_eq!(frames[4]["method"], "session/prompt");
+        assert_eq!(frames[4]["params"]["prompt"][0]["type"], "image");
+        assert_eq!(frames[4]["params"]["prompt"][0]["mimeType"], "image/png");
+        assert_eq!(frames[4]["params"]["prompt"][0]["data"], PNG_1X1_B64);
+
+        // 2) Fail-closed se o agente tentar chamar ferramenta (`tool_call`).
+        let exe_tool = area.join("fake-agy-tool");
+        let script_tool = "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"method\":\"initialize\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\\n'\n\
+                   ;;\n\
+                 *'\"method\":\"session/new\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-2\"}}\\n'\n\
+                   ;;\n\
+                 *'\"method\":\"session/set_config_option\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}\\n'\n\
+                   ;;\n\
+                 *'\"method\":\"session/prompt\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-2\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"read_file\"}}}\\n'\n\
+                   sleep 5\n\
+                   ;;\n\
+               esac\n\
+             done\n";
+        std::fs::write(&exe_tool, script_tool).unwrap();
+        std::fs::set_permissions(&exe_tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fim_tool = rodar_acp_imagem(
+            &exe_tool,
+            &args,
+            &pasta.trabalho(),
+            ambiente(&marca, &exe_tool, &pasta, None),
+            false,
+            &pedido.modelo,
+            pedido.texto.as_deref().unwrap(),
+            &pedido.imagens,
+            Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(fim_tool, FimAcp::Erro("ferramenta_inesperada"));
+
+        // 3) Fail-closed se o agente pedir permissão (`session/request_permission`).
+        let exe_perm = area.join("fake-agy-perm");
+        let script_perm = "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"method\":\"initialize\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}\\n'\n\
+                   ;;\n\
+                 *'\"method\":\"session/new\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-3\"}}\\n'\n\
+                   ;;\n\
+                 *'\"method\":\"session/set_config_option\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}\\n'\n\
+                   ;;\n\
+                 *'\"method\":\"session/prompt\"'*)\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"sess-3\"}}\\n'\n\
+                   sleep 5\n\
+                   ;;\n\
+               esac\n\
+             done\n";
+        std::fs::write(&exe_perm, script_perm).unwrap();
+        std::fs::set_permissions(&exe_perm, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fim_perm = rodar_acp_imagem(
+            &exe_perm,
+            &args,
+            &pasta.trabalho(),
+            ambiente(&marca, &exe_perm, &pasta, None),
+            false,
+            &pedido.modelo,
+            pedido.texto.as_deref().unwrap(),
+            &pedido.imagens,
+            Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(fim_perm, FimAcp::Erro("ferramenta_inesperada"));
+
+        drop(pasta);
+        let _ = std::fs::remove_dir_all(&area);
     }
 }

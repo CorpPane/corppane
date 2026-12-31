@@ -1362,6 +1362,22 @@
       "dono": "proxies_rotas"
     },
     {
+      "op": "GET /api/v1/roteador/tokens",
+      "dono": "roteador_externo"
+    },
+    {
+      "op": "POST /api/v1/roteador/texto",
+      "dono": "roteador_externo"
+    },
+    {
+      "op": "POST /api/v1/roteador/tokens",
+      "dono": "roteador_externo"
+    },
+    {
+      "op": "POST /api/v1/roteador/tokens/{id}/revogar",
+      "dono": "roteador_externo"
+    },
+    {
       "op": "DELETE /api/v1/servidores/{id}",
       "dono": "servidores_rotas"
     },

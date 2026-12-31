@@ -146,6 +146,9 @@ pub const USO_OPERAR: &str = "uso:
   servico operar mcp-token criar --nome <nome> --escopos <lista> [--area <area_id>] [--expira-em <ms>]
   servico operar mcp-token listar
   servico operar mcp-token revogar --id <token_id>
+  servico operar roteador-token criar --nome <nome> [--imagens] [--concorrencia <1..8>] [--limite-hora <1..2000>] [--expira-em <ms>]
+  servico operar roteador-token listar
+  servico operar roteador-token revogar --id <token_id>
   servico operar servidor listar|criar|atualizar|remover|sondar-host-key|confirmar-chave|sondar|permissoes
       (criar gera Ed25519 no Cofre por padrão; importada usa --chave-privada-stdin, nunca argumento)
   servico operar proxy listar|criar|atualizar|remover|testar|testar-todos|listar-provedores|provedores|conectar-provedor|sincronizar-provedor|remover-provedor
@@ -494,6 +497,7 @@ async fn tratar(srv: &Arc<Srv>, pedido: &Value) -> Result<Value, ErroApi> {
             | ("consumo", "importar")
             | ("no", "renomear")
             | ("mcp-token", "criar" | "listar" | "revogar")
+            | ("roteador-token", "criar" | "listar" | "revogar")
             | (
                 "servidor",
                 "listar"
@@ -694,6 +698,24 @@ async fn tratar(srv: &Arc<Srv>, pedido: &Value) -> Result<Value, ErroApi> {
         ("mcp-token", "revogar") => {
             let (st, _ch) = chamador_operador(srv, &p)?;
             crate::mcp_externo::revogar_token_pelo_operador(
+                srv, &st.nucleo, &p.pessoa, dados, ensaiar,
+            )
+            .await
+        }
+        ("roteador-token", "criar") => {
+            let (st, _ch) = chamador_operador(srv, &p)?;
+            crate::roteador_externo::criar_token_pelo_operador(
+                srv, &st.nucleo, &p.pessoa, dados, ensaiar,
+            )
+            .await
+        }
+        ("roteador-token", "listar") => {
+            let (st, _ch) = chamador_operador(srv, &p)?;
+            crate::roteador_externo::listar_tokens_pelo_operador(&st.nucleo, &p.pessoa).await
+        }
+        ("roteador-token", "revogar") => {
+            let (st, _ch) = chamador_operador(srv, &p)?;
+            crate::roteador_externo::revogar_token_pelo_operador(
                 srv, &st.nucleo, &p.pessoa, dados, ensaiar,
             )
             .await
