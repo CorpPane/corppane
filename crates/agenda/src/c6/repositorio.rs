@@ -12117,10 +12117,14 @@ impl RepositorioC6 {
             let mut ultimo_erro_codigo = anterior
                 .as_ref()
                 .map_or_else(String::new, |a| a.ultimo_erro_codigo.clone());
-            let fonte_ultima_marca = match &ev.evento {
+            let mut fonte_ultima_marca = match &ev.evento {
                 TipoEventoCotaC6::LeituraUso { .. } => "leitura_uso".to_owned(),
                 _ => "erro_turno".to_owned(),
             };
+            let fonte_anterior = anterior
+                .as_ref()
+                .map(|a| a.fonte_ultima_marca.as_str())
+                .unwrap_or("erro_turno");
             let mut marca_erro_em = anterior.as_ref().and_then(|a| a.marca_erro_em);
             let mut medido_5h_em = anterior.as_ref().and_then(|a| a.medido_5h_em);
             let mut medido_semanal_em = anterior.as_ref().and_then(|a| a.medido_semanal_em);
@@ -12218,12 +12222,22 @@ impl RepositorioC6 {
                         let m5_novo = medido_5h_em.is_some_and(|m| m > marca_err);
                         let ms_novo = medido_semanal_em.is_some_and(|m| m > marca_err);
 
-                        // Se `semanal` recuperou (< 100%) mas `5h` ainda está em 100%, rebaixa para
+                        const LIMIAR_LIMPEZA_ERRO_TURNO_PCT: f64 = 95.0;
+                        let erro_turno_vigente = estava_limitado
+                            && fonte_anterior == "erro_turno"
+                            && volta_efetiva_em.is_none_or(|v| v > ev.agora_s);
+                        let limiar = if erro_turno_vigente {
+                            LIMIAR_LIMPEZA_ERRO_TURNO_PCT
+                        } else {
+                            100.0
+                        };
+
+                        // Se `semanal` recuperou mas `5h` ainda está em 100%, rebaixa para
                         // `limitado_5h` sem travar em `limitado_semanal` quando `5h` recuperar depois.
                         if estado_grupo == "limitado_semanal"
                             && *janela_semanal
                             && ms_novo
-                            && uso_semanal_pct < 100.0
+                            && uso_semanal_pct < limiar
                             && uso_5h_pct >= 100.0
                         {
                             estado_grupo = "limitado_5h".to_owned();
@@ -12231,11 +12245,11 @@ impl RepositorioC6 {
                         }
 
                         let pode_limpar = if ultimo_erro_codigo == "limitado_janela_desconhecida" {
-                            m5_novo && ms_novo && uso_5h_pct < 100.0 && uso_semanal_pct < 100.0
+                            m5_novo && ms_novo && uso_5h_pct < limiar && uso_semanal_pct < limiar
                         } else if estado_grupo == "limitado_5h" {
-                            m5_novo && uso_5h_pct < 100.0 && uso_semanal_pct < 100.0
+                            m5_novo && uso_5h_pct < limiar && uso_semanal_pct < 100.0
                         } else if estado_grupo == "limitado_semanal" {
-                            ms_novo && uso_semanal_pct < 100.0 && uso_5h_pct < 100.0
+                            ms_novo && uso_semanal_pct < limiar && uso_5h_pct < 100.0
                         } else {
                             estado_grupo != "credito_aparte"
                         };
@@ -12252,6 +12266,8 @@ impl RepositorioC6 {
                             if estava_limitado {
                                 reconciliou_para_livre = true;
                             }
+                        } else if erro_turno_vigente {
+                            fonte_ultima_marca = "erro_turno".to_owned();
                         }
                     }
                 }
