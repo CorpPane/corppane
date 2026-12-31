@@ -31,7 +31,7 @@ function rotinaMock(id, extras = {}) {
     fuso: 'UTC',
     legenda_cron: 'A cada 2 h no minuto 17 (UTC)',
     teto_min: 45,
-    cwd: '/srv/ratoeira/areas/trabalho',
+    cwd: '/workspace/trabalho',
     comando: '',
     gate_cmd: 'node scripts/gate.mjs',
     prompt: 'Executar checagem segura.',
