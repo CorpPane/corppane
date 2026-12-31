@@ -5807,6 +5807,10 @@ async fn mandar_na_sessao_existente(
             "A conversa possui identificador de sessão inválido neste servidor.".to_owned(),
         );
     }
+    let sessao_ativa_owned =
+        crate::troca_agente::resolver_sessao_ativa_se_hibernada(srv.banco.pool_nucleo(), sessao)
+            .await;
+    let sessao = sessao_ativa_owned.as_deref().unwrap_or(sessao);
     let sess = match srv.banco.ler::<Value>(SESSOES, sessao) {
         Ok(Some(s)) => s,
         Ok(None) => {

@@ -1318,6 +1318,27 @@
               }
             ],
             "description": "#4335: null quando a conversa nunca trocou por limite (ou a sessão não é de conversa do Orquestrador)."
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "sessao_ativa": {
+            "type": "string"
+          },
+          "modo_canonico": {
+            "type": "string"
+          },
+          "troca_pendente": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "sessoes_thread": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
           }
         },
         "required": [
@@ -80519,6 +80540,707 @@
           },
           "503": {
             "description": "servidor.dominio_indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessoes/{sessao}/agentes": {
+      "get": {
+        "summary": "Lista agentes/provedores, modelos, esforços e estado da thread para troca inline",
+        "parameters": [
+          {
+            "name": "sessao",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Identificador da sessão"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "thread_id": {
+                      "type": "string"
+                    },
+                    "sessao_ativa": {
+                      "type": "string"
+                    },
+                    "agente_atual": {
+                      "type": "string"
+                    },
+                    "modelo_atual": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "esforco_atual": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "modo_canonico": {
+                      "type": "string"
+                    },
+                    "modo_efetivo": {
+                      "type": "string"
+                    },
+                    "rebaixou_modo": {
+                      "type": "boolean"
+                    },
+                    "em_turno": {
+                      "type": "boolean"
+                    },
+                    "segundo_plano_ativo": {
+                      "type": "boolean"
+                    },
+                    "troca_pendente": {
+                      "type": [
+                        "object",
+                        "null"
+                      ]
+                    },
+                    "provedores": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "agente": {
+                            "type": "string"
+                          },
+                          "nome": {
+                            "type": "string"
+                          },
+                          "instalado": {
+                            "type": "boolean"
+                          },
+                          "disponivel": {
+                            "type": "boolean"
+                          },
+                          "motivo_indisponivel": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "retoma_sessao": {
+                            "type": "boolean"
+                          },
+                          "sessao_hibernada": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "conta_padrao_id": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "conta_apelido": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "modos_suportados": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          },
+                          "modelos": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "valor": {
+                                  "type": "string"
+                                },
+                                "nome": {
+                                  "type": "string"
+                                },
+                                "esforcos": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  }
+                                },
+                                "esforco_padrao": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "valor",
+                                "nome",
+                                "esforcos",
+                                "esforco_padrao"
+                              ]
+                            }
+                          }
+                        },
+                        "required": [
+                          "agente",
+                          "nome",
+                          "instalado",
+                          "disponivel",
+                          "motivo_indisponivel",
+                          "retoma_sessao",
+                          "sessao_hibernada",
+                          "conta_padrao_id",
+                          "conta_apelido",
+                          "modos_suportados",
+                          "modelos"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "thread_id",
+                    "sessao_ativa",
+                    "agente_atual",
+                    "modelo_atual",
+                    "esforco_atual",
+                    "modo_canonico",
+                    "modo_efetivo",
+                    "rebaixou_modo",
+                    "em_turno",
+                    "segundo_plano_ativo",
+                    "troca_pendente",
+                    "provedores"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sessoes/{sessao}/trocar-agente": {
+      "post": {
+        "summary": "Troca o agente/modelo da conversa na mesma thread (imediata ou enfileirada no fim do turno)",
+        "parameters": [
+          {
+            "name": "sessao",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Identificador da sessão"
+          },
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1"
+            },
+            "description": "Cabeçalho anti-CSRF obrigatório em mutações"
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "description": "Chave de idempotência HTTP"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "agente": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "modelo": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "esforco": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "conta_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "quando": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "enum": [
+                      "auto",
+                      "apos_turno",
+                      "interromper",
+                      null
+                    ]
+                  },
+                  "parar_segundo_plano": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "agente"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Troca aplicada imediatamente",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "resultado": {
+                      "type": "object",
+                      "properties": {
+                        "situacao": {
+                          "const": "trocada"
+                        },
+                        "thread_id": {
+                          "type": "string"
+                        },
+                        "sessao_anterior": {
+                          "type": "string"
+                        },
+                        "sessao_ativa": {
+                          "type": "string"
+                        },
+                        "agente": {
+                          "type": "string"
+                        },
+                        "modelo": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "esforco": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "modo_canonico": {
+                          "type": "string"
+                        },
+                        "modo_efetivo": {
+                          "type": "string"
+                        },
+                        "rebaixou_modo": {
+                          "type": "boolean"
+                        },
+                        "retomou_sessao": {
+                          "type": "boolean"
+                        },
+                        "motivo_fallback": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "handoff_tokens": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "epoca_troca": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "required": [
+                        "situacao",
+                        "thread_id",
+                        "sessao_anterior",
+                        "sessao_ativa",
+                        "agente",
+                        "modelo",
+                        "esforco",
+                        "modo_canonico",
+                        "modo_efetivo",
+                        "rebaixou_modo",
+                        "retomou_sessao",
+                        "motivo_fallback",
+                        "handoff_tokens",
+                        "epoca_troca"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "resultado"
+                  ]
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Troca enfileirada para o fim do turno corrente",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "resultado": {
+                      "type": "object",
+                      "properties": {
+                        "situacao": {
+                          "const": "enfileirada"
+                        },
+                        "troca_pendente": {
+                          "type": "object",
+                          "properties": {
+                            "agente": {
+                              "type": "string"
+                            },
+                            "modelo": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "esforco": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "conta_id": {
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "epoca_base": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "criada_em": {
+                              "type": "integer"
+                            }
+                          },
+                          "required": [
+                            "agente",
+                            "epoca_base"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "situacao",
+                        "troca_pendente"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "resultado"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Cancela troca de agente enfileirada antes do fim do turno",
+        "parameters": [
+          {
+            "name": "sessao",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Identificador da sessão"
+          },
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "const": "1"
+            },
+            "description": "Cabeçalho anti-CSRF obrigatório em mutações"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Troca pendente cancelada",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "resultado": {
+                      "type": "object",
+                      "properties": {
+                        "cancelada": {
+                          "const": true
+                        }
+                      },
+                      "required": [
+                        "cancelada"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "resultado"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Erro no formato único S-44",
             "content": {
               "application/json": {
                 "schema": {

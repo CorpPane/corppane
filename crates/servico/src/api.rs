@@ -1951,6 +1951,19 @@ pub(crate) async fn abrir_sessao_failover_servidor(
     d: Value,
     conta_id: &str,
 ) -> R {
+    abrir_sessao_interna_servidor(srv, pessoa, c, no, d, Some(conta_id)).await
+}
+
+/// Abertura interna de sessão pelo servidor (usada pelo failover cross-motor e pela troca inline
+/// de agente, com `conta_id` opcional quando o provedor roda sem módulo de contas ativo).
+pub(crate) async fn abrir_sessao_interna_servidor(
+    srv: Arc<Srv>,
+    pessoa: &str,
+    c: HeaderMap,
+    no: String,
+    d: Value,
+    conta_id: Option<&str>,
+) -> R {
     let a = Ator {
         pessoa: pessoa.to_owned(),
         nome: String::new(),
@@ -1958,7 +1971,7 @@ pub(crate) async fn abrir_sessao_failover_servidor(
         tipo_ator: crate::config::TipoAtor::Servico,
         escopos: Vec::new(),
     };
-    abrir_sessao_com_impl(srv, a, c, no, d, Some(conta_id)).await
+    abrir_sessao_com_impl(srv, a, c, no, d, conta_id).await
 }
 
 /// Calcula o resumo de conteúdo usado na idempotência de `sessao.abrir`.
@@ -2987,11 +3000,38 @@ pub(crate) async fn historico(
             Err(r) => Ok(*r),
         };
     }
-    let (mut ev, seq_snap) = srv
-        .banco
-        .eventos_da_sessao_com_cursor(&s, desde, limite + 1)
-        .map_err(|e| ErroApi::interno(&e))?;
-    ev.retain(|(_, _, e)| e["no"] == no.as_str());
+    let sessoes_thread =
+        crate::troca_agente::sessoes_da_thread_de(srv.banco.pool_nucleo(), &s).await;
+    let (mut ev, seq_snap) = if sessoes_thread.len() > 1 {
+        srv.banco
+            .eventos_das_sessoes_com_cursor(&sessoes_thread, desde, limite + 1)
+            .map_err(|e| ErroApi::interno(&e))?
+    } else {
+        srv.banco
+            .eventos_da_sessao_com_cursor(&s, desde, limite + 1)
+            .map_err(|e| ErroApi::interno(&e))?
+    };
+    if sessoes_thread.len() > 1 {
+        let mut no_por_sessao: std::collections::HashMap<String, String> =
+            std::collections::HashMap::with_capacity(sessoes_thread.len());
+        no_por_sessao.insert(s.clone(), no.clone());
+        for sid_t in &sessoes_thread {
+            if !no_por_sessao.contains_key(sid_t)
+                && let Ok(Some(st)) = srv.banco.ler::<Value>(SESSOES, sid_t)
+                && let Some(nt) = st["no"].as_str()
+            {
+                no_por_sessao.insert(sid_t.clone(), nt.to_owned());
+            }
+        }
+        ev.retain(|(_, _, e)| {
+            e["sessao"]
+                .as_str()
+                .and_then(|sid| no_por_sessao.get(sid))
+                .is_some_and(|nt| e["no"].as_str() == Some(nt.as_str()))
+        });
+    } else {
+        ev.retain(|(_, _, e)| e["no"] == no.as_str());
+    }
     let mais = ev.len() > limite;
     ev.truncate(limite);
     // B1 (revisão 2208): quando a conversa recém-aberta está vazia, usa o cursor capturado no
@@ -3073,6 +3113,15 @@ pub(crate) async fn comando_sessao(
                     modo_enviado.as_ref(),
                     modo_rebaixado.as_ref(),
                 );
+                if let Some(cls) = d.get("modo").and_then(|m| {
+                    crate::nucleo::despachante::classe_do_modo_valor(
+                        m,
+                        sess["agente"].as_str().unwrap_or_default(),
+                    )
+                }) {
+                    crate::troca_agente::atualizar_modo_canonico_sessao(&srv, &s, cls.as_str())
+                        .await;
+                }
             }
             if nome == "sessao.fechar" {
                 let _ = crate::agentes_limites::cancelar_esperas_da_sessao(&srv, &s).await;
@@ -3155,6 +3204,11 @@ async fn enviar_na_sessao_com(
 ) -> Result<Value, Box<Response>> {
     let caixa = |e: ErroApi| Box::new(e.into_response());
     texto_no_limite(srv, d).map_err(caixa)?;
+    // Anti split-brain: se o chamador apontou para sessão hibernada da thread, roteia sempre
+    // para a `sessao_ativa` corrente antes de adquirir a trava.
+    let s_ativa_owned =
+        crate::troca_agente::resolver_sessao_ativa_se_hibernada(srv.banco.pool_nucleo(), s).await;
+    let s = s_ativa_owned.as_deref().unwrap_or(s);
     // C10-21.6 / TC10-36 / H7: serializa `sessao.enviar` sob `trava_sessao` contra
     // `PUT /api/v1/sessoes/{s}/conta`, failover assíncrono e retomada de espera.
     let _trava_sessao = srv.agentes.trava_sessao(s).lock_owned().await;
@@ -3411,7 +3465,11 @@ async fn entregar_agendado(
     if !util::id_valido(&p.sessao) {
         return E::Retida("a conversa não tem sessão da casca".to_owned());
     }
-    let sess = match srv.banco.ler::<Value>(SESSOES, &p.sessao) {
+    let sessao_alvo =
+        crate::troca_agente::resolver_sessao_ativa_se_hibernada(srv.banco.pool_nucleo(), &p.sessao)
+            .await
+            .unwrap_or_else(|| p.sessao.clone());
+    let sess = match srv.banco.ler::<Value>(SESSOES, &sessao_alvo) {
         Ok(Some(s)) => s,
         Ok(None) => return E::Retida("sessão desconhecida neste servidor".to_owned()),
         Err(e) => return E::Retida(format!("ler a sessão: {e}")),
@@ -3455,7 +3513,7 @@ async fn entregar_agendado(
     } else {
         Envio::Comum
     };
-    match enviar_na_sessao_com(srv, &a, &p.sessao, &corpo, &c, envio).await {
+    match enviar_na_sessao_com(srv, &a, &sessao_alvo, &corpo, &c, envio).await {
         Ok(v) if guardado_em_fila_parada(&v) => E::Guardada(aviso_do_guardado(&v)),
         Ok(_) => E::Aceita,
         Err(r) => match r.status().as_u16() {
@@ -4242,7 +4300,7 @@ pub(crate) fn fluxo_com(srv: Arc<Srv>, a: Ator, c: &HeaderMap, uri: &Uri, op: Op
         let marcar = || estourou2.store(true, std::sync::atomic::Ordering::SeqCst);
         let minhas = |srv: &Srv| -> Vec<String> {
             match &filtro {
-                Some(s) => vec![s.clone()],
+                Some(s) => crate::troca_agente::sessoes_da_thread_de_sync(srv, s),
                 None => srv
                     .banco
                     .listar::<Value>(SESSOES)
@@ -4385,6 +4443,10 @@ pub(crate) fn fluxo_com(srv: Arc<Srv>, a: Ator, c: &HeaderMap, uri: &Uri, op: Op
             }
             if filtro.is_none() {
                 for sid in minhas(&srv2) {
+                    conhecidas.insert(sid);
+                }
+            } else if let Some(ref s_f) = filtro {
+                for sid in crate::troca_agente::sessoes_da_thread_de_sync(&srv2, s_f) {
                     conhecidas.insert(sid);
                 }
             }
@@ -4580,7 +4642,19 @@ pub(crate) fn fluxo_com(srv: Arc<Srv>, a: Ator, c: &HeaderMap, uri: &Uri, op: Op
                         continue;
                     };
                     let minha = match &filtro {
-                        Some(f) => f == s,
+                        Some(_) => {
+                            if ev.envelope["nome"].as_str() == Some("thread.troca_aplicada")
+                                && ev.envelope["dados"]["de"]["sessao"]
+                                    .as_str()
+                                    .is_some_and(|de| conhecidas.contains(de))
+                                && let Some(para_s) = ev.envelope["dados"]["para"]["sessao"]
+                                    .as_str()
+                                    .filter(|x| !x.is_empty())
+                            {
+                                conhecidas.insert(para_s.to_owned());
+                            }
+                            conhecidas.contains(s)
+                        }
                         None => {
                             if !conhecidas.contains(s) {
                                 let dono =

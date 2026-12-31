@@ -1987,6 +1987,88 @@ impl Banco {
         })
     }
 
+    /// Grava um evento sintético de sessão (ex.: `thread.troca_*`) no outbox transacional,
+    /// atribuindo `evento_id = seq_global` para coexistir em ordem estritamente monotônica com
+    /// os eventos vindos do nó (`CM-29`).
+    pub fn publicar_evento_sintetico_sessao(
+        &self,
+        sessao_id: &str,
+        no_id: &str,
+        area_id: &str,
+        pessoa: &str,
+        nome: &str,
+        dados: &Value,
+    ) -> Res<(u64, Value)> {
+        let sess_s = sessao_id.to_owned();
+        let no_s = no_id.to_owned();
+        let area_s = area_id.to_owned();
+        let pessoa_s = pessoa.to_owned();
+        let nome_s = nome.to_owned();
+        let dados_v = dados.clone();
+        self.transacao(move |tx| {
+            let agora = crate::util::agora_unix();
+            let hora = crate::util::agora();
+            let sg: i64 = {
+                let (conn, rt) = tx.conexao();
+                rt.block_on(
+                    sqlx::query_scalar(
+                        "INSERT INTO eventos_outbox \
+                         (evento_id, sessao_id, no_id, area_id, pessoa, nome, hora, envelope_json, criado_em) \
+                         VALUES (NULL, ?1, ?2, ?3, ?4, ?5, ?6, '', ?7) \
+                         RETURNING seq_global",
+                    )
+                    .bind(&sess_s)
+                    .bind(&no_s)
+                    .bind(&area_s)
+                    .bind(&pessoa_s)
+                    .bind(&nome_s)
+                    .bind(&hora)
+                    .bind(agora)
+                    .fetch_one(&mut *conn),
+                )
+                .map_err(erro)?
+            };
+            let ev_id = sg as u64;
+            let env = serde_json::json!({
+                "evento_id": ev_id,
+                "sessao": sess_s,
+                "no": no_s,
+                "nome": nome_s,
+                "hora": hora,
+                "dados": dados_v,
+            });
+            let env_str = para_json(&env)?;
+            {
+                let (conn, rt) = tx.conexao();
+                rt.block_on(
+                    sqlx::query(
+                        "UPDATE eventos_outbox SET evento_id = ?1, envelope_json = ?2 WHERE seq_global = ?1",
+                    )
+                    .bind(sg)
+                    .bind(&env_str)
+                    .execute(&mut *conn),
+                )
+                .map_err(erro)?;
+            }
+            {
+                let (conn, rt) = tx.conexao();
+                rt.block_on(
+                    sqlx::query(
+                        "INSERT INTO servico_meta (chave, valor_json, atualizado_em) \
+                         VALUES ('ultimo_evento_id', ?1, ?2) \
+                         ON CONFLICT(chave) DO UPDATE SET valor_json = excluded.valor_json, atualizado_em = excluded.atualizado_em",
+                    )
+                    .bind(ev_id.to_string())
+                    .bind(agora)
+                    .execute(&mut *conn),
+                )
+                .map_err(erro)?;
+            }
+            tx.tem_outbox_eventos = true;
+            Ok((ev_id, env))
+        })
+    }
+
     /// Consulta a tabela unificada `idempotencia_http` por `(pessoa, metodo, rota, key)` (`CM-31`).
     pub fn ler_idempotencia_http(
         &self,
@@ -2136,6 +2218,64 @@ impl Banco {
     ) -> Res<Vec<EventoSessao>> {
         self.eventos_da_sessao_com_cursor(sessao, desde, limite)
             .map(|(v, _)| v)
+    }
+
+    /// Histórico paginado unificado de múltiplas sessões da mesma thread por `evento_id > desde`,
+    /// ordenado por `evento_id` crescente, capturando `seq_snap` na mesma transação WAL.
+    pub fn eventos_das_sessoes_com_cursor(
+        &self,
+        sessoes: &[String],
+        desde: u64,
+        limite: usize,
+    ) -> Res<(Vec<EventoSessao>, u64)> {
+        if sessoes.is_empty() || limite == 0 {
+            let seq = self.ultimo_seq_global()?;
+            return Ok((Vec::new(), seq));
+        }
+        if sessoes.len() == 1 {
+            return self.eventos_da_sessao_com_cursor(&sessoes[0], desde, limite);
+        }
+        let pool_e = self.conjunto.eventos.pool.clone();
+        let lista = sessoes.to_vec();
+        let lim = limite as i64;
+        self.ponte.executar(move |rt| {
+            rt.block_on(async move {
+                let mut tx = pool_e.begin().await.map_err(erro)?;
+                let seq_snap: i64 =
+                    sqlx::query_scalar("SELECT COALESCE(MAX(seq_global), 0) FROM eventos_consumo")
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(erro)?;
+                let mut todos = Vec::new();
+                for s in &lista {
+                    let rows = sqlx::query(
+                        "SELECT seq_global, evento_id, envelope_json \
+                         FROM eventos_consumo \
+                         WHERE sessao_id = ?1 AND evento_id IS NOT NULL AND evento_id > ?2 \
+                         ORDER BY evento_id ASC \
+                         LIMIT ?3",
+                    )
+                    .bind(s)
+                    .bind(desde as i64)
+                    .bind(lim)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(erro)?;
+                    for r in rows {
+                        let sg: i64 = r.try_get("seq_global").map_err(erro)?;
+                        let eid: i64 = r.try_get("evento_id").map_err(erro)?;
+                        let env_s: String = r.try_get("envelope_json").map_err(erro)?;
+                        if let Ok(j) = serde_json::from_str::<Value>(&env_s) {
+                            todos.push((sg as u64, eid as u64, j));
+                        }
+                    }
+                }
+                let _ = tx.commit().await;
+                todos.sort_by_key(|(sg, eid, _)| (*eid, *sg));
+                todos.truncate(limite);
+                Ok((todos, seq_snap.max(0) as u64))
+            })
+        })
     }
 
     /// Retomada SSE por cursor público `seq_global > desde_seq` (`CM-29`) para uma sessão
@@ -3051,7 +3191,7 @@ mod testes_limpar_dedup {
         tx.commit().await.expect("commit");
 
         // Outra conexão segura a trava exclusiva de escrita em `nucleo.db`.
-        let mut trava = pool
+        let trava = pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .expect("begin immediate");

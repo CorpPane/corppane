@@ -180,11 +180,18 @@ async fn instalacao_nova_chega_na_versao_oficial_com_sementes() -> Res {
     // S-24 genérica (`admin_chat_pedidos`), a 119 da remoção do limite de 10 min em S-24, a 120
     // do Service Token Cloudflare Access no cofre em `servidores_ssh`, a 121 do motivo `'freio'`
     // em `agenda_itens.suspensa_por`, a 122 das redefinições de limite, a 123 do roteador de apps,
-    // a 124 dos campos declarados no cofre e a 125 dos provedores externos de proxies (Proxy-Seller), última do núcleo.
+    // a 124 dos campos declarados no cofre, a 125 dos provedores externos de proxies (Proxy-Seller)
+    // e a 126 da troca inline de agente/modelo (`thread_estado`/`thread_sessoes`), última do núcleo.
     assert_eq!(
         VERSAO_ESQUEMA_NUCLEO,
-        nucleo_fundacao::esquema::VERSAO_MIGRACAO_PROXIES_PROVEDORES_NUCLEO
+        nucleo_fundacao::esquema::VERSAO_MIGRACAO_TROCA_INLINE_NUCLEO
     );
+    const {
+        assert!(
+            nucleo_fundacao::esquema::VERSAO_MIGRACAO_PROXIES_PROVEDORES_NUCLEO
+                < VERSAO_ESQUEMA_NUCLEO
+        )
+    };
     const {
         assert!(
             nucleo_fundacao::esquema::VERSAO_MIGRACAO_CHAVES_CAMPOS_NUCLEO < VERSAO_ESQUEMA_NUCLEO
