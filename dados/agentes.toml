@@ -993,7 +993,11 @@ login_no_agente_permitido = true
 login_forma = "terminal_da_pessoa"            #  (importação p/ existentes; acp --login candidato p/ nova)
 login = { executavel = "antigravity", argumentos = ["acp", "--login", "--disable-telemetry"] }
 login_dominios = [{ dominio = "accounts.google.com", exato = true }]
-login_retornos = [{ dominio = "antigravity.google", exato = true }] # medido em 01/12/2026 (M12-10)
+login_retornos = [
+  { dominio = "antigravity.google", exato = true },    # medido em 01/12/2026 (M12-10: acp --login)
+  { dominio = "developers.google.com", exato = true }, # medido em 04/12/2026: continue= do validation_url (VALIDATION_REQUIRED no Cloud Code Assist)
+  { dominio = "codeassist.google.com", exato = true }, # retorno oficial do Cloud Code Assist (alinhado ao gemini)
+]
 sessao_exige_login = true                     # medido em 01/12/2026 (M12-09: vazio -> -32000)
 isolamento_por_pasta = true                   # medido Linux em 01/12/2026 (M12-01/M12-10); Windows pendente N5
 teto_pessoais = 1000                          # C10-18.2; teto do banco desde a 074

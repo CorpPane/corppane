@@ -72,7 +72,23 @@ pub struct UrlValidada {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErroUrlLogin {
     pub host: Option<String>,
+    pub host_retorno: Option<String>,
     pub motivo: &'static str,
+}
+
+#[derive(Debug)]
+struct ErroParametro {
+    motivo: &'static str,
+    host_retorno: Option<String>,
+}
+
+impl From<&'static str> for ErroParametro {
+    fn from(motivo: &'static str) -> Self {
+        Self {
+            motivo,
+            host_retorno: None,
+        }
+    }
 }
 
 pub const TETO_URL_BYTES: usize = 2048;
@@ -160,18 +176,21 @@ pub fn validar_url_login(
     if url.is_empty() || url.len() > TETO_URL_BYTES {
         return Err(ErroUrlLogin {
             host: None,
+            host_retorno: None,
             motivo: "comprimento_invalido",
         });
     }
     if contem_char_proibido_m73(url) || url.chars().any(char::is_whitespace) {
         return Err(ErroUrlLogin {
             host: None,
+            host_retorno: None,
             motivo: "caractere_proibido",
         });
     }
     let Some(resto) = url.strip_prefix("https://") else {
         return Err(ErroUrlLogin {
             host: extrair_host_diagnostico(url),
+            host_retorno: None,
             motivo: "esquema_invalido",
         });
     };
@@ -183,11 +202,13 @@ pub fn validar_url_login(
     {
         return Err(ErroUrlLogin {
             host: extrair_host_diagnostico(url),
+            host_retorno: None,
             motivo: "autoridade_invalida",
         });
     }
     let (host_bruto, porta) = separar_host_porta(autoridade).ok_or(ErroUrlLogin {
         host: None,
+        host_retorno: None,
         motivo: "autoridade_invalida",
     })?;
     if let Some(p) = porta
@@ -195,16 +216,19 @@ pub fn validar_url_login(
     {
         return Err(ErroUrlLogin {
             host: normalizar_host_ascii(host_bruto),
+            host_retorno: None,
             motivo: "porta_invalida",
         });
     }
     let host = normalizar_host_ascii(host_bruto).ok_or(ErroUrlLogin {
         host: None,
+        host_retorno: None,
         motivo: "host_invalido",
     })?;
     if !host_na_lista(&host, dominios) {
         return Err(ErroUrlLogin {
             host: Some(host),
+            host_retorno: None,
             motivo: "dominio_nao_permitido",
         });
     }
@@ -220,6 +244,7 @@ pub fn validar_url_login(
     if caminho.contains('\\') {
         return Err(ErroUrlLogin {
             host: Some(host),
+            host_retorno: None,
             motivo: "caminho_invalido",
         });
     }
@@ -228,20 +253,22 @@ pub fn validar_url_login(
     if let Some(q) = query
         && !q.is_empty()
     {
-        validar_parametros(q, dominios, retornos, &mut retornos_vistos, 0).map_err(|motivo| {
+        validar_parametros(q, dominios, retornos, &mut retornos_vistos, 0).map_err(|err| {
             ErroUrlLogin {
                 host: Some(host.clone()),
-                motivo,
+                host_retorno: err.host_retorno,
+                motivo: err.motivo,
             }
         })?;
     }
     if let Some(f) = frag
         && !f.is_empty()
     {
-        validar_fragmento(f, dominios, retornos, &mut retornos_vistos, 0).map_err(|motivo| {
+        validar_fragmento(f, dominios, retornos, &mut retornos_vistos, 0).map_err(|err| {
             ErroUrlLogin {
                 host: Some(host.clone()),
-                motivo,
+                host_retorno: err.host_retorno,
+                motivo: err.motivo,
             }
         })?;
     }
@@ -478,7 +505,7 @@ fn validar_fragmento(
     retornos: &[DominioLogin],
     vistos: &mut HashSet<String>,
     profundidade: u8,
-) -> Result<(), &'static str> {
+) -> Result<(), ErroParametro> {
     for parte in frag.split('?') {
         if parte.is_empty() {
             continue;
@@ -518,7 +545,7 @@ fn validar_fragmento(
                 for pedaco in cand.split('&') {
                     if parece_endereco_retorno(pedaco) {
                         if contem_char_proibido_m73(pedaco) {
-                            return Err("retorno_caractere_proibido");
+                            return Err("retorno_caractere_proibido".into());
                         }
                         validar_valor_retorno(pedaco, false, dominios, retornos, profundidade)?;
                     }
@@ -535,7 +562,7 @@ fn validar_parametros(
     retornos: &[DominioLogin],
     vistos: &mut HashSet<String>,
     profundidade: u8,
-) -> Result<(), &'static str> {
+) -> Result<(), ErroParametro> {
     for par in trecho.split('&') {
         if par.is_empty() {
             continue;
@@ -553,12 +580,12 @@ fn validar_parametros(
             }
             let k_val = match decodificar_porcento(&k_dec) {
                 Some(d) => d,
-                None if k_dec.contains("://") => return Err("parametro_malformado"),
+                None if k_dec.contains("://") => return Err("parametro_malformado".into()),
                 None => k_dec,
             };
             if parece_endereco_retorno(&k_val) {
                 if contem_char_proibido_m73(&k_val) {
-                    return Err("retorno_caractere_proibido");
+                    return Err("retorno_caractere_proibido".into());
                 }
                 validar_valor_retorno(&k_val, false, dominios, retornos, profundidade)?;
             }
@@ -580,17 +607,17 @@ fn validar_parametros(
         if nomeado {
             let v = v_dec2.ok_or("retorno_malformado")?;
             if contem_char_proibido_m73(&v) {
-                return Err("retorno_caractere_proibido");
+                return Err("retorno_caractere_proibido".into());
             }
             if !vistos.insert(k) {
-                return Err("retorno_duplicado");
+                return Err("retorno_duplicado".into());
             }
             validar_valor_retorno(&v, true, dominios, retornos, profundidade)?;
         } else {
             // Se 1ª decodificação falhou e o valor bruto já tem cara de URL, falha fechado.
             let Some(ref p1) = v_dec1 else {
                 if parece_endereco_retorno(v_bruto) {
-                    return Err("retorno_malformado");
+                    return Err("retorno_malformado".into());
                 }
                 continue;
             };
@@ -600,10 +627,10 @@ fn validar_parametros(
                 || parece_endereco_retorno(candidato);
             if parece {
                 if contem_char_proibido_m73(p1) || contem_char_proibido_m73(candidato) {
-                    return Err("retorno_caractere_proibido");
+                    return Err("retorno_caractere_proibido".into());
                 }
                 if !vistos.insert(k) {
-                    return Err("retorno_duplicado");
+                    return Err("retorno_duplicado".into());
                 }
                 // Valida tanto o nível mais decodificado quanto o 1º nível (se divergir).
                 validar_valor_retorno(candidato, false, dominios, retornos, profundidade)?;
@@ -654,7 +681,7 @@ fn validar_sufixo_aninhado(
     dominios: &[DominioLogin],
     retornos: &[DominioLogin],
     profundidade: u8,
-) -> Result<(), &'static str> {
+) -> Result<(), ErroParametro> {
     let (antes_frag, frag) = match sufixo.find('#') {
         Some(i) => (&sufixo[..i], Some(&sufixo[i + 1..])),
         None => (sufixo, None),
@@ -665,7 +692,7 @@ fn validar_sufixo_aninhado(
         return Ok(());
     }
     if profundidade >= MAX_PROFUNDIDADE_RETORNO {
-        return Err("retorno_aninhado_profundo");
+        return Err("retorno_aninhado_profundo".into());
     }
     let mut vistos_sub = HashSet::new();
     if let Some(q) = query
@@ -687,17 +714,17 @@ fn validar_valor_retorno(
     dominios: &[DominioLogin],
     retornos: &[DominioLogin],
     profundidade: u8,
-) -> Result<(), &'static str> {
+) -> Result<(), ErroParametro> {
     if v.is_empty() || v.len() > TETO_URL_BYTES || v.chars().any(char::is_whitespace) {
-        return Err("retorno_invalido");
+        return Err("retorno_invalido".into());
     }
     if v.starts_with("//") || v.starts_with("\\\\") || v.starts_with("/\\") || v.starts_with("\\/")
     {
-        return Err("retorno_relativo_protocolo");
+        return Err("retorno_relativo_protocolo".into());
     }
     if aceita_relativo && v.starts_with('/') {
         if v.starts_with("/\\") || v.contains('\\') {
-            return Err("retorno_caminho_invalido");
+            return Err("retorno_caminho_invalido".into());
         }
         // H3: valida recursivamente query/fragmento embutidos em retornos relativos
         // (ex.: `?continue=%2FCheckCookie%3Fcontinue%3Dhttps%253A%252F%252Fevil.invalid`).
@@ -707,46 +734,58 @@ fn validar_valor_retorno(
     if let Some(resto) = v.strip_prefix("https://") {
         let (aut, sufixo) = separar_autoridade(resto);
         if aut.is_empty() || aut.contains('@') || aut.contains('\\') || aut.contains('%') {
-            return Err("retorno_autoridade_invalida");
+            return Err("retorno_autoridade_invalida".into());
         }
         if sufixo.contains('\\') {
-            return Err("retorno_caminho_invalido");
+            return Err("retorno_caminho_invalido".into());
         }
         let (h_bruto, porta) = separar_host_porta(aut).ok_or("retorno_autoridade_invalida")?;
         if let Some(p) = porta
             && p != "443"
         {
-            return Err("retorno_porta_invalida");
+            return Err(ErroParametro {
+                motivo: "retorno_porta_invalida",
+                host_retorno: normalizar_host_ascii(h_bruto),
+            });
         }
         let host = normalizar_host_ascii(h_bruto).ok_or("retorno_host_invalido")?;
         if host_na_lista(&host, dominios) || host_na_lista(&host, retornos) {
             validar_sufixo_aninhado(sufixo, dominios, retornos, profundidade)?;
             return Ok(());
         }
-        return Err("retorno_fora_da_lista");
+        return Err(ErroParametro {
+            motivo: "retorno_fora_da_lista",
+            host_retorno: Some(host),
+        });
     }
     if let Some(resto) = v.strip_prefix("http://") {
         let (aut, sufixo) = separar_autoridade(resto);
         if aut.is_empty() || aut.contains('@') || aut.contains('\\') || aut.contains('%') {
-            return Err("retorno_autoridade_invalida");
+            return Err("retorno_autoridade_invalida".into());
         }
         if sufixo.contains('\\') {
-            return Err("retorno_caminho_invalido");
+            return Err("retorno_caminho_invalido".into());
         }
         let (h_bruto, porta) = separar_host_porta(aut).ok_or("retorno_autoridade_invalida")?;
         if let Some(p) = porta {
             let num: u16 = p.parse().map_err(|_| "retorno_porta_invalida")?;
             if num == 0 {
-                return Err("retorno_porta_invalida");
+                return Err(ErroParametro {
+                    motivo: "retorno_porta_invalida",
+                    host_retorno: normalizar_host_ascii(h_bruto),
+                });
             }
         }
         let h_low = h_bruto.to_ascii_lowercase();
         if h_low == "127.0.0.1" || h_low == "[::1]" || h_low == "localhost" {
             return Ok(());
         }
-        return Err("retorno_http_nao_local");
+        return Err(ErroParametro {
+            motivo: "retorno_http_nao_local",
+            host_retorno: normalizar_host_ascii(h_bruto),
+        });
     }
-    Err("retorno_esquema_invalido")
+    Err("retorno_esquema_invalido".into())
 }
 
 fn decodificar_porcento(s: &str) -> Option<String> {
@@ -1133,5 +1172,41 @@ mod testes_r2 {
         let val =
             validar_url_login(url_real, doms, rets).expect("URL OAuth Google AI Ultra válida");
         assert_eq!(val.host, "accounts.google.com");
+    }
+
+    #[test]
+    fn antigravity_aceita_validation_url_cloud_code_assist_e_recusa_host_fora_da_lista() {
+        let (doms, rets) =
+            crate::agentes_catalogo::CatalogoAgentes::global().dominios_login("antigravity");
+        for url_ok in [
+            "https://accounts.google.com/v3/signin/continue?plt=TOKENFALSO&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser",
+            "https://accounts.google.com/v3/signin/continue?plt=TOKENFALSO&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser",
+            "https://accounts.google.com/v3/signin/continue?plt=TOKENFALSO&continue=https%3A%2F%2Fcodeassist.google.com%2Fauth%2Fdone",
+            "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Fcb",
+        ] {
+            let val = validar_url_login(url_ok, doms, rets)
+                .expect("validation_url válida do Antigravity");
+            assert_eq!(val.host, "accounts.google.com");
+        }
+        for (url_ruim, host_ret) in [
+            (
+                "https://accounts.google.com/v3/signin/continue?continue=https%3A%2F%2Fevil.invalid%2Fx",
+                "evil.invalid",
+            ),
+            (
+                "https://accounts.google.com/v3/signin/continue?continue=https%3A%2F%2Fsub.developers.google.com%2Fx",
+                "sub.developers.google.com",
+            ),
+            (
+                "https://accounts.google.com/v3/signin/continue?continue=https%3A%2F%2Fdevelopers.google.com.evil.invalid%2Fx",
+                "developers.google.com.evil.invalid",
+            ),
+        ] {
+            let err = validar_url_login(url_ruim, doms, rets)
+                .expect_err("retorno fora da lista deve falhar");
+            assert_eq!(err.motivo, "retorno_fora_da_lista");
+            assert_eq!(err.host.as_deref(), Some("accounts.google.com"));
+            assert_eq!(err.host_retorno.as_deref(), Some(host_ret));
+        }
     }
 }

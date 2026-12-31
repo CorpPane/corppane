@@ -494,6 +494,81 @@ async fn t3_desligado_nao_liga_o_laco() {
 }
 
 #[tokio::test]
+async fn t3_verificacao_sem_host_nao_emite_parenteses_vazios_no_aviso() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = subir_srv(&dir).await;
+
+    let _pedidos = registrar_no(&srv, |nome, dados| {
+        if nome != "perfil.conferir" {
+            return Some(json!({}));
+        }
+        match dados["perfil"].as_str().unwrap_or_default() {
+            "p-com-host" => Some(json!({
+                "autenticado": false,
+                "falta_login": false,
+                "verificacao_pendente": true,
+                "host_verificacao": "accounts.google.com",
+                "motivo": "validation_required",
+                "ping": true,
+            })),
+            "p-sem-host" => Some(json!({
+                "autenticado": false,
+                "falta_login": false,
+                "verificacao_pendente": true,
+                "motivo": "validation_required",
+                "ping": true,
+            })),
+            _ => Some(json!({ "autenticado": null })),
+        }
+    })
+    .await;
+
+    inserir_conta(&srv, "ct_verif_com_host", "p-com-host", "pronto").await;
+    inserir_conta(&srv, "ct_verif_sem_host", "p-sem-host", "pronto").await;
+
+    let cfg = ConfigPing {
+        prazo_s: 1,
+        paralelo: 2,
+        ..ConfigPing::default()
+    };
+    let rel = rodada(&srv, &cfg).await;
+    assert_eq!(
+        rel.desfecho("ct_verif_com_host"),
+        Some(&DesfechoPing::Verificacao { com_host: true })
+    );
+    assert_eq!(
+        rel.desfecho("ct_verif_sem_host"),
+        Some(&DesfechoPing::Verificacao { com_host: false })
+    );
+
+    let det_com: String = sqlx::query_scalar(
+        "SELECT detalhe FROM avisos_central WHERE chave_dedupe = 'verif:ct_verif_com_host'",
+    )
+    .fetch_one(srv.banco.pool_nucleo())
+    .await
+    .unwrap();
+    assert!(
+        det_com.contains("(accounts.google.com)"),
+        "com host deve exibir host no aviso: {det_com}"
+    );
+
+    let det_sem: String = sqlx::query_scalar(
+        "SELECT detalhe FROM avisos_central WHERE chave_dedupe = 'verif:ct_verif_sem_host'",
+    )
+    .fetch_one(srv.banco.pool_nucleo())
+    .await
+    .unwrap();
+    assert!(
+        !det_sem.contains("()"),
+        "sem host não pode exibir parênteses vazios: {det_sem}"
+    );
+    assert_eq!(
+        det_sem,
+        "Provedor antigravity pediu verificação. Abra Contas para conferir."
+    );
+}
+
+#[tokio::test]
 async fn t3_ping_preenche_identificacao_inclusive_verificacao_pendente_e_bloqueia_divergente() {
     let dir = tempfile::tempdir().unwrap();
     let srv = subir_srv(&dir).await;

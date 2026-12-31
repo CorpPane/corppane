@@ -8831,6 +8831,9 @@ impl Sessao {
                             if let Some(h) = err_u.host {
                                 det["host"] = json!(h);
                             }
+                            if let Some(hr) = err_u.host_retorno {
+                                det["host_retorno"] = json!(hr);
+                            }
                             evs.push(self.m.aviso(
                                 Some(&self.d.sessao),
                                 "agente",
