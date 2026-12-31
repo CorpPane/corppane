@@ -7,7 +7,7 @@ import { h, botao, limpar } from '../dom.js';
 import { chamar, novaChave, mensagemAmigavel, enc, ErroApi } from '../api.js';
 import { avisar } from '../dialogos.js';
 import { revelarEm } from '../revelar.js';
-import { estado, emitir, ouvir, podeEscrever } from '../estado.js';
+import { estado, emitir, ouvir, podeEscrever, podeMudarEmpresa } from '../estado.js';
 import { txt } from '../util.js';
 import { garantirCursorGlobal } from './n3a-duvida-permissoes.js';
 
@@ -80,7 +80,24 @@ function textoOpcaoNegativa(norm) {
 }
 
 function textoOpcaoNegativaRotina(norm) {
-  return /\b(deixa|deixar|mudei\s+de\s+ideia|nao\b|cancelar|manter|antes|investigar|aguardar|esperar|segurar)\b/.test(norm);
+  if (/\b(deixa|deixar|mudei\s+de\s+ideia|nao\b|cancelar|antes|investigar|aguardar|esperar|segurar)\b/.test(norm)) {
+    return true;
+  }
+  // Opção mista que exige trabalho de código/migração além de alternar rotina não deve
+  // fingir execução completa em 1 clique.
+  if (/\b(migrar|implementar|refatorar|reescrever|codar)\b/.test(norm)) {
+    return true;
+  }
+  // "Manter como está" é negativa; "(manter só nos timers ...)" acompanhando
+  // uma ação explícita de desligar/pausar/ligar não invalida a opção.
+  const temAcaoExplicita = /\b(pausei|pausar|desliguei|desligar|liguei|ligar|retomei|retomar|reativei|reativar|atualiz|troqu|alter|aplicar)\b/.test(norm);
+  if (/\bmanter\s+(?:como\s+esta|assim|por\s+enquanto|tudo\s+como\s+esta)\b/.test(norm)) {
+    return true;
+  }
+  if (!temAcaoExplicita && /\bmanter\b/.test(norm)) {
+    return true;
+  }
+  return false;
 }
 
 const RE_CRON_5 = /(?:^|[\s(`"':])((?:\*(?:\/[0-9]{1,2})?|[0-9]{1,2}(?:[-,/][0-9]{1,2})*)(?:\s+(?:\*(?:\/[0-9]{1,2})?|[0-9]{1,2}(?:[-,/][0-9]{1,2})*)){4})(?=$|[\s)`"',.;])/;
@@ -108,16 +125,101 @@ function limparNomeRotina(s) {
   return v;
 }
 
-function extrairRefRotinaDe(pergunta, opTexto) {
-  const junto = `${txt(opTexto)}\n${txt(pergunta)}`;
-  const mSlugSo = /\b(so-[a-z0-9][a-z0-9_-]{2,60})\b/i.exec(junto);
-  const mSlugParen = /\(([a-z0-9][a-z0-9_-]{3,60})\)/i.exec(txt(pergunta));
-  const slug = (mSlugSo && mSlugSo[1])
-    || (mSlugParen && /^[a-z0-9]+-[a-z0-9-]+$/i.test(mSlugParen[1]) ? mSlugParen[1] : '');
+const SLUGS_NAO_ROTINA = new Set([
+  'corppane-prod',
+  'corppane-servico',
+  'corppane-no',
+  'dry-run',
+  'read-only',
+  'so-leitura',
+  'artex-postgres-1',
+  'securo-db-1',
+  'vigia-backups',
+]);
+
+function ehSlugRotinaValido(raw) {
+  const s = txt(raw).trim().toLowerCase();
+  if (!s || s.length < 4 || s.length > 64) return false;
+  if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/.test(s)) return false;
+  if (SLUGS_NAO_ROTINA.has(s)) return false;
+  if (s.startsWith('corppane-ops-') || s.startsWith('ratoeira-app-')) return false;
+  if (/^\d{4}-\d{2}-\d{2}-/.test(s) || /^20\d{6}-/.test(s)) return false;
+  return true;
+}
+
+function extrairSlugsCandidatosTexto(texto) {
+  const vistos = new Set();
+  const lista = [];
+  const adicionar = (s) => {
+    const k = txt(s).trim().toLowerCase();
+    if (!ehSlugRotinaValido(k) || vistos.has(k)) return;
+    vistos.add(k);
+    lista.push(k);
+  };
+  const t = txt(texto);
+
+  // 1. Itens numerados ou em bullet (ex.: "1. **`backup-postgres-cruzado`** — ..." ou "backup-postgres-cruzado — ...")
+  const linhas = t.split(/\r?\n/);
+  const listados = [];
+  for (const linha of linhas) {
+    const m = /^\s*(?:\d+[.)]|[-*•])?\s*(?:\*\*|__)?`?([a-z][a-z0-9]*(?:-[a-z0-9]+)+)`?(?:\*\*|__)?\s*(?:[—–:-]|$)/i.exec(linha);
+    if (m && ehSlugRotinaValido(m[1])) {
+      const k = m[1].toLowerCase();
+      if (!vistos.has(k)) {
+        vistos.add(k);
+        listados.push(k);
+      }
+    }
+  }
+  if (listados.length) return listados;
+
+  // 2. Slugs explícitos `so-*` em qualquer posição (fora de caminhos/arquivos)
+  for (const m of t.matchAll(/(?<![./\\\w-])(so-[a-z0-9][a-z0-9_-]{2,60})(?![./\\\w-])/gi)) {
+    adicionar(m[1]);
+  }
+  // 3. Slugs em backticks que não são arquivos/paths/comandos
+  for (const m of t.matchAll(/`([a-z][a-z0-9]*(?:-[a-z0-9]+)+)`/gi)) {
+    adicionar(m[1]);
+  }
+  // 4. Slugs entre parênteses (ex.: "(backup-postgres-cruzado e securo-backup)")
+  for (const m of t.matchAll(/\(([^()\n]{3,140})\)/g)) {
+    for (const tok of m[1].matchAll(/(?<![./\\\w-])([a-z][a-z0-9]*(?:-[a-z0-9]+)+)(?![./\\\w-])/gi)) {
+      adicionar(tok[1]);
+    }
+  }
+  return lista;
+}
+
+function extrairRefsRotinasDe(pergunta, opTexto) {
+  const slugsPerg = extrairSlugsCandidatosTexto(pergunta);
+  const slugsPergSet = new Set(slugsPerg);
+
+  // Primeiro: slugs citados explicitamente na própria opção (subconjunto específico,
+  // ex.: "Desliguei só os 2 em alarme (backup-postgres-cruzado e securo-backup)").
+  const slugsOp = [];
+  const vistosOp = new Set();
+  for (const m of txt(opTexto).matchAll(/(?<![./\\\w-])([a-z][a-z0-9]*(?:-[a-z0-9]+)+)(?![./\\\w-])/gi)) {
+    const k = m[1].toLowerCase();
+    if (!ehSlugRotinaValido(k) || vistosOp.has(k)) continue;
+    // Se a pergunta lista slugs, aceita da opção os que estão na pergunta ou começam com `so-`
+    // (evita pegar termos como "corppane-ops" ou nomes de exemplo).
+    if (slugsPergSet.size === 0 || slugsPergSet.has(k) || k.startsWith('so-')) {
+      vistosOp.add(k);
+      slugsOp.push(k);
+    }
+  }
+  if (slugsOp.length) {
+    return slugsOp.map((slug) => ({ slug, nome: '' }));
+  }
+
+  if (slugsPerg.length) {
+    return slugsPerg.map((slug) => ({ slug, nome: '' }));
+  }
+
   const mNomeAspas = /(?:cartao|cartão|rotina|rotinas\s*[›>])\s*:?\s*["“”'‘’«»`]([^"“”'‘’«»`\n]{3,120})["“”'‘’«»`]/i.exec(txt(pergunta));
   const mNomeCaminho = /Rotinas\s*[›>]\s*([^\n(`]{3,80})/i.exec(txt(pergunta));
   const nome = limparNomeRotina((mNomeAspas && mNomeAspas[1]) || (mNomeCaminho && mNomeCaminho[1]) || '');
-  return { slug: slug.toLowerCase(), nome };
+  return nome ? [{ slug: '', nome }] : [];
 }
 
 function resolverPlanoRotinaDuvida(d, opTexto) {
@@ -125,11 +227,11 @@ function resolverPlanoRotinaDuvida(d, opTexto) {
   if (!normOp || textoOpcaoNegativaRotina(normOp)) return null;
   const pergunta = txt(d && (d.pergunta || d.texto || d.titulo));
   const normPerg = normalizarAscii(pergunta);
-  const mencionaRotina = /\b(rotina|rotinas|agendados|cron|so-[a-z0-9-]+)\b/.test(`${normPerg} ${normOp}`);
+  const mencionaRotina = /\b(rotina|rotinas|agendados|agenda|cron|scripts?|so-[a-z0-9-]+)\b/.test(`${normPerg} ${normOp}`);
   if (!mencionaRotina) return null;
 
-  const { slug, nome } = extrairRefRotinaDe(pergunta, opTexto);
-  if (!slug && !nome) return null;
+  const refs = extrairRefsRotinasDe(pergunta, opTexto);
+  if (!refs.length) return null;
 
   const cronOp = extrairCronDe(opTexto);
   const cronPerg = extrairCronDe(pergunta);
@@ -138,6 +240,7 @@ function resolverPlanoRotinaDuvida(d, opTexto) {
     const mTeto = /\bteto_min\s*[:=]\s*([0-9]{1,4})\b/i.exec(pergunta);
     const teto_min = mTeto ? Number(mTeto[1]) : undefined;
     const fuso = /\bUTC\b/.test(`${opTexto} ${pergunta}`) ? 'UTC' : undefined;
+    const { slug, nome } = refs[0];
     return {
       acao: 'rotina_editar',
       itens: [{ tipo: 'rotina', id: 0, slug, nome, cron, fuso, teto_min }],
@@ -147,14 +250,14 @@ function resolverPlanoRotinaDuvida(d, opTexto) {
   if (/\b(pausei|pausar|desliguei|desligar)\b/.test(normOp)) {
     return {
       acao: 'rotina_pausar',
-      itens: [{ tipo: 'rotina', id: 0, slug, nome, ligada: false }],
+      itens: refs.map(({ slug, nome }) => ({ tipo: 'rotina', id: 0, slug, nome, ligada: false })),
     };
   }
 
   if (/\b(liguei|ligar|retomei|retomar|reativei|reativar)\b/.test(normOp)) {
     return {
       acao: 'rotina_ligar',
-      itens: [{ tipo: 'rotina', id: 0, slug, nome, ligada: true }],
+      itens: refs.map(({ slug, nome }) => ({ tipo: 'rotina', id: 0, slug, nome, ligada: true })),
     };
   }
 
@@ -209,9 +312,10 @@ function casarRotinaPorRef(arr, item) {
 }
 
 async function localizarRotinaC6NoServidor(item, chamarImpl) {
+  const qs = podeMudarEmpresa() ? '?todas=1&limite=200' : '?limite=200';
   const [rScripts, rRotinas] = await Promise.allSettled([
-    chamarImpl('/api/v1/agenda/scripts', { metodo: 'GET' }),
-    chamarImpl('/api/v1/agenda/rotinas', { metodo: 'GET' }),
+    chamarImpl(`/api/v1/agenda/scripts${qs}`, { metodo: 'GET' }),
+    chamarImpl(`/api/v1/agenda/rotinas${qs}`, { metodo: 'GET' }),
   ]);
   const lista = [];
   const anexar = (res, seg) => {
