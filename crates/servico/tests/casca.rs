@@ -2979,7 +2979,7 @@ async fn base2_ordem_202_ao_vivo_e_no_revogado() {
 const PORTAL_N1B: &[(&str, &str)] = &[
     (
         "ativos/app.css",
-        "f11d1ba2b8cf7f7d943f7cdbcea8a9b192c9b82dfd94f175bc10610021f59dce",
+        "ca176eb9ef5648f353997840323414fab4efac7889582b7fb41ffbe10362e26e",
     ),
     (
         "ativos/css/lazy/apps-palco.css",
@@ -3651,11 +3651,11 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/orq-equipe.js",
-        "d577e4649ef69a6828cf3d0fb3fd5f45c8deb5c0b4ccdc842c5a4785358821fc",
+        "e124614e93ba9102108c99db87bcfb23cfe3491da6646d34f96a3cb0a8863ece",
     ),
     (
         "ativos/js/lazy/orq-subir.js",
-        "6853fcff8f346e14b35f0bb1b7a7c1dc7b22fcc4dc60b78f3a85e4d41c47ccf8",
+        "9f26d5c5a3a140df315a9d148af81f2cc50a1658b05ff1c5c3a02adc31818b81",
     ),
     (
         "ativos/js/lazy/painelLateral.js",

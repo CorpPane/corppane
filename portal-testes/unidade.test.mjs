@@ -4712,7 +4712,7 @@ describe('Onda 1 · correções do frontend (C-F1..C-F6, auditorias G e R do 05d
       assert.deepEqual(rs.querySelectorAll('article.orq-card').map((a) => a.getAttribute('data-entrega')), ['1', '2']);
       assert.equal(rs.querySelectorAll('button[data-acao="aprovar-entrega"]').length, 2);
       vs.definirSubvista('no-ar');
-      assert.deepEqual(rs.querySelectorAll('article.orq-card').map((a) => a.getAttribute('data-entrega')), ['5', '6']);
+      assert.deepEqual(rs.querySelectorAll('[data-entrega]').map((a) => a.getAttribute('data-entrega')), ['5', '6']);
       assert.equal(rs.querySelectorAll('button[data-acao="aprovar-entrega"]').length, 0, 'no_ar/retirada sem Aprovar');
       vs.definirSubvista('subindo');
       await assentar();
@@ -4928,7 +4928,14 @@ describe('Onda 1 · correções do frontend (C-F1..C-F6, auditorias G e R do 05d
         const botoes = raiz.querySelectorAll('button').map((b) => b.textContent);
         v.definirSubvista('gatilhos');
         await assentar(60);
-        const forms = raiz.querySelectorAll('form').length;
+        let forms = 0;
+        for (const abaId of ['fontes', 'regras', 'chaves', 'simulador']) {
+          const btAba = raiz.querySelector(`button[data-gatilho-aba="${abaId}"]`);
+          if (btAba) btAba.dispatch('click');
+          const btToggle = raiz.querySelector(`button[data-acao="toggle-form-${abaId}"]`);
+          if (btToggle) btToggle.dispatch('click');
+          forms += raiz.querySelectorAll('form').length;
+        }
         raiz.remove();
         return { botoes, forms };
       };

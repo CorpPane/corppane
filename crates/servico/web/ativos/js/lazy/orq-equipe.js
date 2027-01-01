@@ -184,6 +184,7 @@ export class VistaEquipe {
     );
 
     ouvir('area-trocada', () => {
+      if (this.tmr) { clearTimeout(this.tmr); this.tmr = null; }
       this.equipe = null;
       this.equipeSituacao = 'inicial';
       this.museDisp = null;
@@ -195,6 +196,7 @@ export class VistaEquipe {
       else limpar(this.corpo);
     });
     ouvir('estado-limpo', () => {
+      if (this.tmr) { clearTimeout(this.tmr); this.tmr = null; }
       this.equipe = null;
       this.equipeSituacao = 'inicial';
       this.museDisp = null;
@@ -225,7 +227,7 @@ export class VistaEquipe {
 
   agendarRender() {
     if (this.tmr) return;
-    this.tmr = setTimeout(() => { this.tmr = null; this.render(); }, 250);
+    this.tmr = setTimeout(() => { this.tmr = null; if (vistaVisivel(this.raiz)) this.render(); }, 250);
   }
 
   definirSubvista(id) {

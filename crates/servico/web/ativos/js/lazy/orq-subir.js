@@ -181,7 +181,7 @@ export class VistaSubir {
   }
 
   async carregarStartups() {
-    if (!logado()) return;
+    if (!logado() || !vistaVisivel(this.raiz)) return;
     const area = estado.areaAtiva;
     const ger = estado.geracaoArea;
     this.startupsSit = 'carregando';
