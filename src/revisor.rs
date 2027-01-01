@@ -1645,6 +1645,10 @@ mod testes {
                     "LANG",
                     "TERM",
                     "DBUS_SESSION_BUS_ADDRESS",
+                    "XDG_CONFIG_HOME",
+                    "XDG_DATA_HOME",
+                    "XDG_CACHE_HOME",
+                    "XDG_STATE_HOME",
                     "CLAUDE_CONFIG_DIR",
                     "CLAUDE_SECURESTORAGE_CONFIG_DIR",
                 ]
