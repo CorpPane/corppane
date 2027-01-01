@@ -739,6 +739,36 @@ impl Armazenamento {
                 }
             }
         }
+        // M-72: se o lote em memória falhou por disco cheio, os pedaços de texto que
+        // não couberam no arquivo também viram `lacuna` (`motivo: "disco_cheio"`) antes
+        // do próximo evento gravado da sessão.
+        if self.esta_cheio() && !c.pend_eventos.is_empty() {
+            let mut manter = Vec::new();
+            let mut bytes_manter = 0u64;
+            for (ev, hora) in std::mem::take(&mut c.pend_eventos) {
+                if ev.nome == "mensagem.pedaco"
+                    && let Some(s) = ev.sessao.as_deref()
+                {
+                    let b = ev.dados["texto"].as_str().map_or(0, str::len) as u64;
+                    let l = c.lacunas.entry(s.to_owned()).or_insert_with(|| Lacuna {
+                        seq_anterior: ultimo,
+                        de_hora: hora.clone(),
+                        ate_hora: hora.clone(),
+                        pedacos: 0,
+                        bytes: 0,
+                        motivo: Some("disco_cheio"),
+                    });
+                    l.ate_hora = hora;
+                    l.pedacos += 1;
+                    l.bytes += b;
+                } else {
+                    bytes_manter += ev.dados["texto"].as_str().map_or(0, str::len) as u64 + 160;
+                    manter.push((ev, hora));
+                }
+            }
+            c.pend_eventos = manter;
+            c.pend_bytes = bytes_manter;
+        }
         *g = Some(novo);
         drop(g);
         // O lote aberto pode não ter sobrevivido: as gerações dele não se
