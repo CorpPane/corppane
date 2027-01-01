@@ -2828,8 +2828,8 @@ mod testes {
         assert_eq!(a.escrita.lock().unwrap().saidas_bytes, 18_000);
         assert!(a.saida("s1", "c00").unwrap().is_some());
 
-        // Ultrapassar 20 KiB dispara poda FIFO até <= 75% (15 KiB).
-        for i in 18..22u32 {
+        // Ultrapassar 20 KiB no 21º item (c20) dispara poda FIFO até <= 75% (15 KiB).
+        for i in 18..=20u32 {
             a.escrever(|t| t.saida("s1", &format!("c{i:02}"), &corpo, corpo.len()))
                 .unwrap();
         }
@@ -2841,6 +2841,21 @@ mod testes {
         assert!(
             a.saida("s1", "c00").unwrap().is_none(),
             "saída mais antiga deve ter sido podada"
+        );
+        assert!(
+            a.saida("s1", "c20").unwrap().is_some(),
+            "saída mais recente deve permanecer"
+        );
+
+        // Histerese: próxima escrita (c21) eleva para 16 KiB sem nova poda imediata.
+        let duravel_pos_poda = *a.observar_duravel().borrow();
+        a.escrever(|t| t.saida("s1", "c21", &corpo, corpo.len()))
+            .unwrap();
+        assert_eq!(a.escrita.lock().unwrap().saidas_bytes, bytes + 1_000);
+        assert_eq!(
+            *a.observar_duravel().borrow(),
+            duravel_pos_poda,
+            "histerese deve evitar poda+fsync na escrita seguinte"
         );
         assert!(
             a.saida("s1", "c21").unwrap().is_some(),
