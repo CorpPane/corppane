@@ -1815,6 +1815,12 @@ impl NucleoDominio {
             .await?;
         // Atualiza benchmarks existentes para Claude Opus 5.6 / Sonnet 5.6 e AA v5.1 no boot (idempotente).
         nucleo_equipe::benchmarks::garantir_migracao_claude_56(&pool_nucleo, agora_ms()).await?;
+        // Recalibra gemini-helium (AA v5.1 55.0 / $1.5/$7.5) e unifica ordenação por score no boot (idempotente).
+        nucleo_equipe::benchmarks::garantir_migracao_calibracao_helium_elo(
+            &pool_nucleo,
+            agora_ms(),
+        )
+        .await?;
 
         let areas_srv = Arc::new(crate::areas::ServicoAreas::novo(
             pool_nucleo.clone(),
