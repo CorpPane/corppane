@@ -59,7 +59,13 @@ pub struct OrigemSessao {
 const COLUNAS: &str = "c.id, c.email, c.sessao, c.situacao, c.estado, c.resumo, c.espera, \
     c.pede_subir, c.situacao_em, \
     EXISTS (SELECT 1 FROM duvidas d WHERE d.email = c.email AND d.conversa_id = c.id AND d.estado = 'aberta') AS tem_duvida_aberta, \
-    EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = c.id AND e.estado = 'pronta') AS tem_entrega_pronta";
+    EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = c.id AND e.estado = 'pronta') AS tem_entrega_pronta, \
+    EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = c.id AND e.estado IN ('aprovada', 'subindo')) AS tem_entrega_em_andamento, \
+    (EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = c.id AND e.estado IN ('no_ar', 'retirada')) \
+     AND NOT EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = c.id AND e.estado IN ('pronta', 'aprovada', 'subindo', 'falhou')) \
+     AND COALESCE((SELECT MAX(COALESCE(e.fim_em, e.atualizado_em)) FROM entregas e WHERE e.conversa_id = c.id), 0) > COALESCE(c.situacao_em, 0) \
+     AND COALESCE(c.parou_em, 0) <= COALESCE((SELECT MAX(COALESCE(e.fim_em, e.atualizado_em)) FROM entregas e WHERE e.conversa_id = c.id), 0)) AS entrega_encerrada_pos_situacao, \
+    (c.pessoa_em IS NOT NULL AND c.situacao_em IS NOT NULL AND c.pessoa_em > c.situacao_em + 2000) AS pessoa_respondeu_pos_situacao";
 
 struct Linha {
     id: i64,
@@ -73,6 +79,9 @@ struct Linha {
     situacao_em: Option<i64>,
     tem_duvida_aberta: bool,
     tem_entrega_pronta: bool,
+    tem_entrega_em_andamento: bool,
+    entrega_encerrada_pos_situacao: bool,
+    pessoa_respondeu_pos_situacao: bool,
 }
 
 fn texto(r: &sqlx::sqlite::SqliteRow, c: &str) -> String {
@@ -148,6 +157,23 @@ fn espera_sem_acao_humana(espera: &str) -> bool {
         || norm.contains("confiro as ")
 }
 
+/// Contexto adicional de entregas e resposta humana usado por [`classificar_esperando_ok_com_estado`]
+/// para rebaixar conversas cuja subida já está em andamento, já foi ao ar ou já recebeu resposta da pessoa.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ContextoEsperaOk {
+    pub tem_entrega_em_andamento: bool,
+    pub entrega_encerrada_pos_situacao: bool,
+    pub pessoa_respondeu_pos_situacao: bool,
+}
+
+fn espera_cita_subida(norm: &str) -> bool {
+    norm.contains("subir")
+        || norm.contains("suba")
+        || norm.contains("subida")
+        || norm.contains("deploy")
+        || norm.contains("entrega")
+}
+
 pub(crate) fn classificar_esperando_ok(
     estado: &str,
     situacao: &str,
@@ -157,8 +183,40 @@ pub(crate) fn classificar_esperando_ok(
     tem_entrega_pronta: bool,
     slugs: &HashSet<String>,
 ) -> (bool, Option<&'static str>) {
+    let (esp, mot, _) = classificar_esperando_ok_com_estado(
+        estado,
+        situacao,
+        espera,
+        pede_subir,
+        tem_duvida_aberta,
+        tem_entrega_pronta,
+        ContextoEsperaOk::default(),
+        slugs,
+    );
+    (esp, mot)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classificar_esperando_ok_com_estado(
+    estado: &str,
+    situacao: &str,
+    espera: &str,
+    pede_subir: &str,
+    tem_duvida_aberta: bool,
+    tem_entrega_pronta: bool,
+    ctx: ContextoEsperaOk,
+    slugs: &HashSet<String>,
+) -> (bool, Option<&'static str>, Option<&'static str>) {
     if estado != "ativa" {
-        return (false, None);
+        return (false, None, None);
+    }
+    if tem_entrega_pronta {
+        return (true, Some("subir"), None);
+    }
+    // Leo: com dúvida aberta, o que falta é a resposta dela (não uma "aprovação" sem
+    // nada para aprovar na sessão); a tela mostra "Esperando ok · Dúvida" e leva à pergunta.
+    if tem_duvida_aberta {
+        return (true, Some("duvida"), None);
     }
     let pede_subir_txt = texto_pede_subir(pede_subir);
     let tem_pede_subir =
@@ -166,20 +224,27 @@ pub(crate) fn classificar_esperando_ok(
     let esperando_humano = situacao == "esperando"
         && !espera_eh_colega(espera, Some(slugs))
         && !espera_sem_acao_humana(espera);
-    let esperando_ok =
-        esperando_humano || tem_pede_subir || tem_entrega_pronta || tem_duvida_aberta;
+    let esperando_ok = esperando_humano || tem_pede_subir;
     if !esperando_ok {
-        return (false, None);
-    }
-    if tem_entrega_pronta || tem_pede_subir {
-        return (true, Some("subir"));
-    }
-    // Leo: com dúvida aberta, o que falta é a resposta dela (não uma "aprovação" sem
-    // nada para aprovar na sessão); a tela mostra "Esperando ok · Dúvida" e leva à pergunta.
-    if tem_duvida_aberta {
-        return (true, Some("duvida"));
+        return (false, None, None);
     }
     let norm = sem_acento_minusculo(&format!("{espera} {pede_subir_txt}"));
+    let cita_subida = tem_pede_subir || espera_cita_subida(&norm);
+    // Regra S04 (`subiu_virtual`) + entrega já aprovada/subindo: sem dúvida nem entrega pronta,
+    // a conversa não espera mais ok da pessoa.
+    if cita_subida && ctx.entrega_encerrada_pos_situacao {
+        return (false, None, Some("concluida"));
+    }
+    if cita_subida && ctx.tem_entrega_em_andamento {
+        return (false, None, Some("trabalhando"));
+    }
+    // A pessoa já mandou mensagem depois de `situacao_em` e não há dúvida aberta nem entrega pronta.
+    if situacao == "esperando" && ctx.pessoa_respondeu_pos_situacao {
+        return (false, None, Some("trabalhando"));
+    }
+    if tem_pede_subir {
+        return (true, Some("subir"), None);
+    }
     if norm.contains("publicar")
         || norm.contains("publique")
         || norm.contains("publicacao")
@@ -190,17 +255,12 @@ pub(crate) fn classificar_esperando_ok(
         || norm.contains("agende")
         || norm.contains("agendamento")
     {
-        return (true, Some("publicar"));
+        return (true, Some("publicar"), None);
     }
-    if norm.contains("subir")
-        || norm.contains("suba")
-        || norm.contains("subida")
-        || norm.contains("deploy")
-        || norm.contains("entrega")
-    {
-        return (true, Some("subir"));
+    if cita_subida {
+        return (true, Some("subir"), None);
     }
-    (true, Some("aprovacao"))
+    (true, Some("aprovacao"), None)
 }
 
 pub(crate) async fn carregar_slugs_funcionarios(pool: &SqlitePool) -> HashSet<String> {
@@ -226,6 +286,15 @@ fn linha(r: &sqlx::sqlite::SqliteRow) -> Linha {
         situacao_em: r.try_get::<Option<i64>, _>("situacao_em").ok().flatten(),
         tem_duvida_aberta: r.try_get::<i64, _>("tem_duvida_aberta").unwrap_or(0) > 0,
         tem_entrega_pronta: r.try_get::<i64, _>("tem_entrega_pronta").unwrap_or(0) > 0,
+        tem_entrega_em_andamento: r.try_get::<i64, _>("tem_entrega_em_andamento").unwrap_or(0) > 0,
+        entrega_encerrada_pos_situacao: r
+            .try_get::<i64, _>("entrega_encerrada_pos_situacao")
+            .unwrap_or(0)
+            > 0,
+        pessoa_respondeu_pos_situacao: r
+            .try_get::<i64, _>("pessoa_respondeu_pos_situacao")
+            .unwrap_or(0)
+            > 0,
     }
 }
 
@@ -233,12 +302,14 @@ fn cortar(s: &str) -> String {
     s.chars().take(RESUMO_MAX).collect()
 }
 
+type MarcaSituacao = (i64, String, bool, Option<&'static str>);
+
 /// Emite `sessao.situacao` pelo canal de avisos do SSE (`conectar_avisos`).
 pub struct EmissorSituacao {
     nucleo: SqlitePool,
     tx: Arc<OnceLock<tokio::sync::broadcast::Sender<crate::Aviso>>>,
-    /// `conversa_id → (situacao_em, situacao)` já emitido; podado pela janela da varredura.
-    vistos: Mutex<HashMap<i64, (i64, String)>>,
+    /// `conversa_id → (situacao_em, situacao, esperando_ok, motivo_espera)` já emitido.
+    vistos: Mutex<HashMap<i64, MarcaSituacao>>,
     /// Quando este processo subiu: `rodando` marcado antes disso é de outro processo.
     boot_ms: i64,
 }
@@ -256,36 +327,48 @@ impl EmissorSituacao {
         }
     }
 
-    /// Emite uma vez por `(situacao_em, situacao)`; conversa sem sessão não emite.
+    /// Emite uma vez por `(situacao_em, situacao, esperando_ok, motivo_espera)`; conversa sem sessão não emite.
     fn emitir(&self, l: &Linha, slugs: &HashSet<String>) -> bool {
         if l.sessao.is_empty() {
             return false;
         }
-        let marca = (l.situacao_em.unwrap_or(0), l.situacao.clone());
-        if travar(&self.vistos).insert(l.id, marca.clone()) == Some(marca) {
-            return false;
-        }
-        let Some(tx) = self.tx.get() else {
-            return false;
-        };
-        let (esperando_ok, motivo_espera) = classificar_esperando_ok(
+        let (esperando_ok, motivo_espera, sit_virtual) = classificar_esperando_ok_com_estado(
             &l.estado,
             &l.situacao,
             &l.espera,
             &l.pede_subir,
             l.tem_duvida_aberta,
             l.tem_entrega_pronta,
+            ContextoEsperaOk {
+                tem_entrega_em_andamento: l.tem_entrega_em_andamento,
+                entrega_encerrada_pos_situacao: l.entrega_encerrada_pos_situacao,
+                pessoa_respondeu_pos_situacao: l.pessoa_respondeu_pos_situacao,
+            },
             slugs,
         );
+        let sit_efetiva = sit_virtual.unwrap_or(l.situacao.as_str());
+        let espera_efetiva = if sit_virtual.is_some() { "" } else { l.espera.as_str() };
+        let marca: MarcaSituacao = (
+            l.situacao_em.unwrap_or(0),
+            sit_efetiva.to_owned(),
+            esperando_ok,
+            motivo_espera,
+        );
+        if travar(&self.vistos).insert(l.id, marca.clone()) == Some(marca) {
+            return false;
+        }
+        let Some(tx) = self.tx.get() else {
+            return false;
+        };
         let _ = tx.send(crate::Aviso {
             seq_global: None,
             nome: EVENTO_SITUACAO.to_owned(),
             dados: json!({
                 "sessao": l.sessao,
                 "conversa_id": l.id,
-                "situacao": l.situacao,
+                "situacao": sit_efetiva,
                 "resumo": cortar(&l.resumo),
-                "espera": l.espera,
+                "espera": espera_efetiva,
                 "situacao_em": l.situacao_em,
                 "esperando_ok": esperando_ok,
                 "motivo_espera": motivo_espera,
@@ -331,7 +414,7 @@ impl EmissorSituacao {
         .fetch_all(&self.nucleo)
         .await
         .map_err(|e| Recusa::erro_interno(format!("varredura de situação: {e}")))?;
-        travar(&self.vistos).retain(|_, (em, _)| *em >= desde);
+        travar(&self.vistos).retain(|_, (em, _, _, _)| *em >= desde);
         if linhas.is_empty() {
             return Ok(0);
         }
@@ -435,20 +518,70 @@ pub(crate) async fn ao_turno_inicio(srv: &Arc<Srv>, no: &str, ev: &Value) {
     }
     // `travada` só sai por fala direta da pessoa (`origem: pessoa`) ou por avanço do plano em
     // `equipe::pos_turno_fim_filha`; turno iniciado por colega/rotina não sobrescreve `travada`.
+    // Apenas dúvida `aberta` ou entrega `pronta` (e `falhou` quando não foi fala direta da pessoa)
+    // retêm `situacao = 'esperando'`: dúvida já `respondida` e entrega já `aprovada`/`subindo`
+    // não podem travar a conversa em "Esperando teu ok".
     let r = sqlx::query(
         "UPDATE conversas SET situacao = 'trabalhando', situacao_em = ?1, situacao_de = 'app', \
-         espera = '', atualizado_em = ?1 \
-         WHERE id = ?2 AND situacao <> 'trabalhando' \
+         espera = '', pede_subir = CASE WHEN ?3 = 1 THEN '' ELSE pede_subir END, atualizado_em = ?1 \
+         WHERE id = ?2 AND (situacao <> 'trabalhando' OR (?3 = 1 AND (espera <> '' OR pede_subir <> ''))) \
            AND (situacao <> 'travada' OR ?3 = 1) \
            AND NOT (situacao = 'esperando' AND ( \
            EXISTS (SELECT 1 FROM duvidas d WHERE d.email = conversas.email AND d.conversa_id = ?2 \
-                   AND d.estado IN ('aberta', 'respondida')) \
+                   AND d.estado = 'aberta') \
            OR EXISTS (SELECT 1 FROM entregas WHERE conversa_id = ?2 \
-                   AND estado IN ('pronta', 'aprovada', 'subindo', 'falhou'))))",
+                   AND (estado = 'pronta' OR (?3 = 0 AND estado = 'falhou')))))",
     )
     .bind(t)
     .bind(id)
     .bind(i64::from(eh_pessoa))
+    .execute(n.pool_nucleo())
+    .await;
+    if r.is_ok_and(|r| r.rows_affected() > 0) {
+        n.situacao.emitir_da_conversa(id).await;
+    }
+}
+
+/// Envio direto de mensagem pela pessoa (`POST /api/v1/sessoes/{s}/mensagens` aceito pelo nó):
+/// grava `pessoa_em` e tira a conversa de `esperando` (ou `concluida`/`parou`/`travada`) para
+/// `trabalhando` na hora — sem esperar `turno.inicio` assíncrono do nó — preservando `esperando`
+/// apenas se ainda houver dúvida `aberta` ou entrega `pronta`.
+pub async fn ao_pessoa_enviar_na_sessao(srv: &Arc<Srv>, pessoa: &str, sessao: &str) {
+    let Some(n) = srv.nucleo() else {
+        return;
+    };
+    let Ok(ident) = n.areas_srv.resolver_identidade_sync(pessoa) else {
+        return;
+    };
+    let Ok(Some(id)) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM conversas WHERE email = ?1 AND sessao = ?2 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&ident.email)
+    .bind(sessao)
+    .fetch_optional(n.pool_nucleo())
+    .await
+    else {
+        return;
+    };
+    let t = crate::nucleo::estado::agora_ms();
+    let _ = sqlx::query("UPDATE conversas SET pessoa_em = ?1, atualizado_em = ?1 WHERE id = ?2")
+        .bind(t)
+        .bind(id)
+        .execute(n.pool_nucleo())
+        .await;
+    let r = sqlx::query(
+        "UPDATE conversas SET situacao = 'trabalhando', situacao_em = ?1, situacao_de = 'app', \
+         espera = '', pede_subir = '', atualizado_em = ?1 \
+         WHERE id = ?2 \
+           AND (situacao <> 'trabalhando' OR espera <> '' OR pede_subir <> '') \
+           AND NOT (situacao = 'esperando' AND ( \
+               EXISTS (SELECT 1 FROM duvidas d WHERE d.email = conversas.email AND d.conversa_id = ?2 \
+                       AND d.estado = 'aberta') \
+               OR EXISTS (SELECT 1 FROM entregas WHERE conversa_id = ?2 AND estado = 'pronta') \
+           ))",
+    )
+    .bind(t)
+    .bind(id)
     .execute(n.pool_nucleo())
     .await;
     if r.is_ok_and(|r| r.rows_affected() > 0) {
@@ -1036,6 +1169,12 @@ pub(crate) async fn orq_das_sessoes<F: FonteSessoes + Sync + ?Sized>(
                 t.detalhe AS t_detalhe, t.em AS t_em, \
                 EXISTS (SELECT 1 FROM duvidas d WHERE d.email = c.email AND d.conversa_id = c.id AND d.estado = 'aberta') AS tem_duvida_aberta, \
                 EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = c.id AND e.estado = 'pronta') AS tem_entrega_pronta, \
+                EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = c.id AND e.estado IN ('aprovada', 'subindo')) AS tem_entrega_em_andamento, \
+                (EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = c.id AND e.estado IN ('no_ar', 'retirada')) \
+                 AND NOT EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = c.id AND e.estado IN ('pronta', 'aprovada', 'subindo', 'falhou')) \
+                 AND COALESCE((SELECT MAX(COALESCE(e.fim_em, e.atualizado_em)) FROM entregas e WHERE e.conversa_id = c.id), 0) > COALESCE(c.situacao_em, 0) \
+                 AND COALESCE(c.parou_em, 0) <= COALESCE((SELECT MAX(COALESCE(e.fim_em, e.atualizado_em)) FROM entregas e WHERE e.conversa_id = c.id), 0)) AS entrega_encerrada_pos_situacao, \
+                (c.pessoa_em IS NOT NULL AND c.situacao_em IS NOT NULL AND c.pessoa_em > c.situacao_em + 2000) AS pessoa_respondeu_pos_situacao, \
                 (SELECT ag.id FROM agendados ag \
                   WHERE ag.conversa_id = c.id AND ag.email = c.email \
                     AND (ag.repetir <> 0 OR ag.evento <> '' OR ag.origem <> 'pessoa') \
@@ -1169,21 +1308,42 @@ pub(crate) async fn orq_das_sessoes<F: FonteSessoes + Sync + ?Sized>(
                 })
             }
         };
-        let situacao = texto(r, "situacao");
+        let situacao_bruta = texto(r, "situacao");
         let estado = texto(r, "c_estado");
-        let espera = texto(r, "espera");
+        let espera_bruta = texto(r, "espera");
         let pede_subir = texto(r, "c_pede_subir");
         let tem_duvida_aberta = r.try_get::<i64, _>("tem_duvida_aberta").unwrap_or(0) > 0;
         let tem_entrega_pronta = r.try_get::<i64, _>("tem_entrega_pronta").unwrap_or(0) > 0;
-        let (esperando_ok, motivo_espera) = classificar_esperando_ok(
+        let ctx_ok = ContextoEsperaOk {
+            tem_entrega_em_andamento: r.try_get::<i64, _>("tem_entrega_em_andamento").unwrap_or(0)
+                > 0,
+            entrega_encerrada_pos_situacao: r
+                .try_get::<i64, _>("entrega_encerrada_pos_situacao")
+                .unwrap_or(0)
+                > 0,
+            pessoa_respondeu_pos_situacao: r
+                .try_get::<i64, _>("pessoa_respondeu_pos_situacao")
+                .unwrap_or(0)
+                > 0,
+        };
+        let (esperando_ok, motivo_espera, sit_virtual) = classificar_esperando_ok_com_estado(
             &estado,
-            &situacao,
-            &espera,
+            &situacao_bruta,
+            &espera_bruta,
             &pede_subir,
             tem_duvida_aberta,
             tem_entrega_pronta,
+            ctx_ok,
             &slugs,
         );
+        let situacao = sit_virtual
+            .map(str::to_owned)
+            .unwrap_or(situacao_bruta);
+        let espera = if sit_virtual.is_some() {
+            String::new()
+        } else {
+            espera_bruta
+        };
         let c_id_opt = r.try_get::<i64, _>("c_id").ok();
         let mae_id = r.try_get::<Option<i64>, _>("c_mae_id").ok().flatten();
         let troca_orig = if mae_id.is_none() {
@@ -1815,6 +1975,102 @@ mod testes_motivo_espera {
                 &slugs
             ),
             (true, Some("aprovacao"))
+        );
+    }
+
+    #[test]
+    fn esperando_ok_reconcilia_entrega_no_ar_em_andamento_e_envio_humano() {
+        use super::{ContextoEsperaOk, classificar_esperando_ok_com_estado};
+        let slugs = HashSet::new();
+
+        // 1) Entrega já foi `no_ar`/`retirada` após `situacao_em`: não fica mais em Esperando teu ok.
+        assert_eq!(
+            classificar_esperando_ok_com_estado(
+                "ativa",
+                "esperando",
+                "Aprovação/subida da entrega #2765 na aba Subir",
+                "",
+                false,
+                false,
+                ContextoEsperaOk {
+                    entrega_encerrada_pos_situacao: true,
+                    ..ContextoEsperaOk::default()
+                },
+                &slugs,
+            ),
+            (false, None, Some("concluida"))
+        );
+
+        // 2) Entrega já aprovada/subindo: deixa de esperar ok da pessoa e vai para trabalhando.
+        assert_eq!(
+            classificar_esperando_ok_com_estado(
+                "ativa",
+                "esperando",
+                "Subida via @release da entrega #2767",
+                "{\"texto\":\"subir\"}",
+                false,
+                false,
+                ContextoEsperaOk {
+                    tem_entrega_em_andamento: true,
+                    ..ContextoEsperaOk::default()
+                },
+                &slugs,
+            ),
+            (false, None, Some("trabalhando"))
+        );
+
+        // 3) Pessoa já respondeu depois de `situacao_em` (sem dúvida aberta nem entrega pronta).
+        assert_eq!(
+            classificar_esperando_ok_com_estado(
+                "ativa",
+                "esperando",
+                "Posso publicar essa alteração?",
+                "",
+                false,
+                false,
+                ContextoEsperaOk {
+                    pessoa_respondeu_pos_situacao: true,
+                    ..ContextoEsperaOk::default()
+                },
+                &slugs,
+            ),
+            (false, None, Some("trabalhando"))
+        );
+
+        // 4) Com entrega `pronta` ainda aberta, continua `esperando_ok: true` ("subir").
+        assert_eq!(
+            classificar_esperando_ok_com_estado(
+                "ativa",
+                "esperando",
+                "Aprovar entrega #2761 na aba Subir",
+                "",
+                false,
+                true,
+                ContextoEsperaOk {
+                    pessoa_respondeu_pos_situacao: true,
+                    ..ContextoEsperaOk::default()
+                },
+                &slugs,
+            ),
+            (true, Some("subir"), None)
+        );
+
+        // 5) Espera que não é sobre subida não é limpa por entrega antiga encerrada.
+        assert_eq!(
+            classificar_esperando_ok_com_estado(
+                "ativa",
+                "esperando",
+                "Salvar TG_ADS_TOKEN no cofre",
+                "",
+                false,
+                false,
+                ContextoEsperaOk {
+                    entrega_encerrada_pos_situacao: true,
+                    ..ContextoEsperaOk::default()
+                },
+                &slugs,
+            ),
+            (true, Some("aprovacao"), None)
         );
     }
 

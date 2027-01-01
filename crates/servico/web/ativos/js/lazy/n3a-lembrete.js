@@ -26,6 +26,7 @@ import { atualizarTopoConversa } from './n3a-topo-conversa.js';
 import { atualizarBadgeEquipeEsperando, folhaFilhaAberta } from './n3a-conversa-folha.js';
 import { marcarLeitura } from './n3a-leituras.js';
 import { listaNoLugar, ligarLugarNaTela } from './lugar-na-tela.js';
+import { podeAprovarSubidaOk, aprovarSubidaOk } from './n3a-subir-ok.js';
 
 export const PRESSAO_LONGA_MS = 500;
 export const PRESSAO_MOVIMENTO_MAX_PX = 10;
@@ -1022,22 +1023,41 @@ function envolverVistaConversas() {
       const meta = c.bt.querySelector('.cs-meta');
       if (meta) meta.append(c.n3aSeloOk, c.n3aSeloLemb, c.n3aSeloApp, c.n3aSeloOculta);
       // Garante botão ⋯ fora de button.cartao-sessao (HTML válido + WCAG 2.5.1)
-      if (!c.n3aLinha && typeof c.li.insertBefore === 'function') {
+      if (!c.n3aLinha) {
         c.n3aBtMais = criarBotaoOpcoesSessao(s.sessao, c.bt, c.tit.textContent);
+        c.n3aBtAprovarSubida = botao('Aprovar subida', {
+          classe: 'primario pequeno n3a-conv-aprovar',
+          'data-acao': 'conv-aprovar-subida',
+          hidden: true,
+        }, (e) => {
+          e.stopPropagation();
+          const cur = c._n3aSessaoAtual || s;
+          aprovarSubidaOk({
+            sessaoObj: cur,
+            sessao: cur && cur.sessao,
+            titulo: txt(cur && cur.titulo),
+            espera: txt(cur && cur.orq && cur.orq.espera),
+          });
+        });
         c.n3aBtVis = botao('', { classe: 'pequeno fantasma', 'data-acao': 'alternar-visibilidade', hidden: true }, () => {
           const cur = c._n3aSessaoAtual || s;
           alternarVisibilidadeSessao(this, cur, !(cur && cur.orq && cur.orq.oculta));
         });
         c.n3aLinha = h('div.n3a-card-linha');
         c.li.classList.add('n3a-com-mais');
-        c.li.insertBefore(c.n3aLinha, c.bt);
-        c.n3aLinha.append(c.bt, c.n3aBtVis, c.n3aBtMais);
+        inserirAntes(c.li, c.n3aLinha, c.bt);
+        c.n3aLinha.append(c.bt, c.n3aBtAprovarSubida, c.n3aBtVis, c.n3aBtMais);
       }
     }
     c._n3aSessaoAtual = s;
     c.n3aSeloApp.hidden = !origemApp;
     if (origemApp) c.n3aSeloApp.textContent = `App · ${origemApp}`;
     c.n3aSeloOculta.hidden = !ehOculta;
+    if (c.n3aBtAprovarSubida) {
+      const mostrarAprovar = Boolean(espOk && motivoEsperaSessao(s) === 'subir' && podeAprovarSubidaOk());
+      c.n3aBtAprovarSubida.hidden = !mostrarAprovar;
+      c.li.classList.toggle('n3a-com-aprovar', mostrarAprovar);
+    }
     if (c.n3aBtVis) {
       const mostrarBt = Boolean(origemApp || ehOculta);
       c.n3aBtVis.hidden = !mostrarBt;
@@ -1051,6 +1071,11 @@ function envolverVistaConversas() {
       c.bt.setAttribute('data-esperando-ok', '1');
     } else {
       c.bt.removeAttribute('data-esperando-ok');
+      const temPend = pendentesDaSessao(s.sessao).length > 0;
+      if (!temPend) {
+        c.bt.classList.remove('vez');
+        if (c.env && c.env.classList.contains('cs-com-equipe')) c.env.classList.remove('vez');
+      }
     }
     c.n3aSeloLemb.hidden = !lemb;
     if (lemb) {
@@ -1218,6 +1243,11 @@ function envolverVistaCaixa() {
       c.bt.setAttribute('data-esperando-ok', '1');
     } else {
       c.bt.removeAttribute('data-esperando-ok');
+      const temPend = pendentesDaSessao(s.sessao).length > 0;
+      if (!temPend) {
+        c.bt.classList.remove('vez');
+        if (c.env && c.env.classList.contains('pedido-com-equipe')) c.env.classList.remove('vez');
+      }
     }
     c.n3aSeloLemb.hidden = !lemb;
     if (lemb) {
@@ -1528,6 +1558,11 @@ export function ligarCasca() {
   ouvir('sessao-aberta', (sid) => limparNaoLidaServidor(sid));
   ouvir('sessao-prefs', (ev) => {
     if (ev && ev.naoLida === false && ev.sessao) limparNaoLidaServidor(ev.sessao);
+  });
+  ouvir('n3a-situacao', (ev) => {
+    if (!ev || !ev.sessao || !ev.orq) return;
+    sincronizarConversasAbertas(ev.sessao, { orq: ev.orq }, { atualizarUi: true });
+    atualizarInstanciasListas();
   });
   ouvir('orq-estado', () => atualizarInstanciasListas());
   ouvir('estado-limpo', () => {

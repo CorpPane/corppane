@@ -3047,7 +3047,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3a-lembrete.css",
-        "076047020903f47f09ebe268219e7878480939953d780d0450d2b2437d9c1b6b",
+        "bae2dae9b07bf10008c1e0c5f473bfef387dea520ba1fc873c2fdb81c4757c2d",
     ),
     (
         "ativos/css/lazy/n3a-mascara-segredo.css",
@@ -3067,7 +3067,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3a-topo.css",
-        "8f382b9e4f518c8df1101b4135a5196d7e674f2b7cdc0feb8264789d0f0f83c1",
+        "0b4eba59bae28eb69433128708f40794f1b415958fbf2b9d8ad39585890d45e9",
     ),
     (
         "ativos/css/lazy/n3a-troca-agente.css",
@@ -3387,7 +3387,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-conversa.js",
-        "ebce6e6821b7328fa44c7d05bd18bee8b87e0600df0a113e3b81809158a69a63",
+        "7246656c2e86821c9c5f41460ebaa2c9229ac6a63b61d7474f191592fc91ecb8",
     ),
     (
         "ativos/js/lazy/n3a-coordenacao.js",
@@ -3431,7 +3431,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-lembrete.js",
-        "70e110d9e9c616945570a9cad927421de04708e884d015b39cd4c206b9ce4c7f",
+        "b79cd7808ce1fe022d27fd899be1e38f72f35156bbf927327f3b8a125eda8a1f",
     ),
     (
         "ativos/js/lazy/n3a-markdown-chat.js",
@@ -3451,7 +3451,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "bdc06b2e634dee3b38bc8a1f018a1c9a054dbc66064ebcd55f0d102764b6a2f2",
+        "730ea9412949154001277693d33ba27fd4bc0d9a47b352cf99a20591feb4c605",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
@@ -3460,6 +3460,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     (
         "ativos/js/lazy/n3a-sessao-filhas.js",
         "ceb1343fbb364b1c76ff7212e3f67180e2a54e2b1aeb50f00f778d5cf084e18a",
+    ),
+    (
+        "ativos/js/lazy/n3a-subir-ok.js",
+        "b7f0e99be3884d3ed32b0426936c8c6bdb4b52082be2a5d9bcb38c99f677c079",
     ),
     (
         "ativos/js/lazy/n3a-sw.js",
@@ -3475,7 +3479,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-topo-conversa.js",
-        "f940299b410e83cce2d925279c80c5b89d3dc07681e4759ca7a60f057b9602ba",
+        "c8730809a380d6949279a33cd4f13d27c25ae91396ea805c1ed9543c472e1044",
     ),
     (
         "ativos/js/lazy/n3a-troca-agente.js",

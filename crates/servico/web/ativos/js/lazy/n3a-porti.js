@@ -22,6 +22,7 @@ import { ligarSimbolos } from './simbolos-agentes.js';
 import {
   motivoEsperaSessao, rotuloEsperandoOk, entregaLigaSessao, orqEsperandoOk, garantirCssLembrete, ligarCasca,
 } from './n3a-lembrete.js';
+import { podeAprovarSubidaOk, entregasParaAprovarSessao, aprovarSubidaOk } from './n3a-subir-ok.js';
 import { iniciarTextoChat } from './n3a-texto-chat.js';
 import { renderizarMarkdown } from './markdown-doc.js';
 import { ligarAudioNoCampo } from './n3a-ditado.js';
@@ -1850,16 +1851,23 @@ export function coletarEsperandoOk({
 
     const motivo = motivoEsperaSessao(s, orqEstado);
     const maeTit = txt(o.mae_titulo).trim();
+    const esperaTxt = txt(o.espera).trim();
+    const entsVinc = motivo === 'subir' ? entregasParaAprovarSessao(s, orqEstado) : [];
+    const detalhe = maeTit && esperaTxt
+      ? `Conversa filha de ${maeTit} · ${esperaTxt}`
+      : (esperaTxt || (maeTit ? `Conversa filha de ${maeTit}` : ''));
     itens.push({
       tipo: 'sessao',
       chave: `ses:${sid}`,
       sessaoObj: s,
       sessao: sid,
+      entrega: entsVinc[0] || null,
       motivo,
+      espera: esperaTxt,
       tom: 'vez',
       selo: rotuloEsperandoOk(motivo),
       titulo: txt(s.titulo) || sid,
-      detalhe: maeTit ? `Conversa filha de ${maeTit}` : '',
+      detalhe,
       agente: txt(s.agente),
       quando: s.ultima_atividade || null,
     });
@@ -1875,20 +1883,42 @@ function secaoEsperandoOk(v) {
     enviosPendentes: v.n3a.dados.envios.filter(pendenteEnvio),
   }).filter((it) => !okConcluidos.has(it.chave));
   if (!itens.length) return null;
+  const podeAprovarSub = podeAprovarSubidaOk();
   return h('section.n3a-porti-sec.n3a-ok-sec', { 'aria-label': 'Esperando teu ok', 'data-secao-porti': 'esperando-ok' },
     h('h2', 'Esperando teu ok'),
     h('ul.lista', itens.map((it) => {
       const acoes = [];
+      const ehSubir = it.tipo === 'entrega' || it.motivo === 'subir';
+      const temAprovarSub = ehSubir && podeAprovarSub && (Boolean(it.entrega) || Boolean(it.sessao));
+      if (temAprovarSub) {
+        acoes.push(botao('Aprovar subida', {
+          classe: 'primario pequeno',
+          'data-acao': 'ok-aprovar-subida',
+        }, async () => {
+          const ok = await aprovarSubidaOk({
+            sessaoObj: it.sessaoObj || (it.sessao ? estado.sessoes.get(it.sessao) : null),
+            sessao: it.sessao || '',
+            entrega: it.entrega || null,
+            titulo: it.titulo,
+            espera: it.espera || it.detalhe || '',
+          });
+          if (ok) {
+            okConcluidos.add(it.chave);
+            v.render();
+            emitir('contador');
+          }
+        }));
+      }
       if (it.sessao) {
         acoes.push(botao('Abrir conversa', {
-          classe: 'primario pequeno',
+          classe: temAprovarSub ? 'pequeno' : 'primario pequeno',
           'data-acao': 'ok-abrir-conversa',
           'data-abrir-sessao': it.sessao,
         }, (e) => emitir('abrir-sessao', { sessao: it.sessao, origem: e.currentTarget })));
       }
-      if (it.tipo === 'entrega' || it.motivo === 'subir') {
+      if (ehSubir) {
         acoes.push(botao('Ver em Subir', {
-          classe: it.sessao ? 'pequeno' : 'primario pequeno',
+          classe: (temAprovarSub || it.sessao) ? 'fantasma pequeno' : 'primario pequeno',
           'data-acao': 'ok-ver-subir',
         }, () => emitir('navegar', { vista: 'subir' })));
       }

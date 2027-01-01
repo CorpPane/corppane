@@ -1806,3 +1806,171 @@ async fn duvida_fiscal_obsoleta_fecha_quando_dona_retira_ou_sobe_entrega() -> Re
 
     Ok(())
 }
+
+/// Regressão: quando uma entrega é aprovada (`aprovar_lote`/`aprovar_entrega`), a conversa dona
+/// sai de `esperando` para `trabalhando` (limpando `espera` e `pede_subir`); quando encerra
+/// (`no_ar` ou `retirada` via `subida_pelo_chat` ou `mudar_entrega`), conclui a conversa dona.
+#[tokio::test]
+async fn sincroniza_conversa_dona_ao_aprovar_e_concluir_entrega() -> Res {
+    let (_tmp, bancos) = abrir_bancos_temp().await?;
+    let svc = ServicoSubida::novo(
+        bancos.nucleo.pool.clone(),
+        bancos.eventos.pool.clone(),
+        Arc::new(HostReleaseNulo),
+    );
+    let email = "leo@exemplo.com";
+    let t0 = 1_800_000_000_000_i64;
+    sqlx::query(
+        "INSERT INTO pessoas (email, nome, usuario, criado_em, visto_em) VALUES (?, 'Leo', 'leo', ?, ?)",
+    )
+    .bind(email)
+    .bind(t0)
+    .bind(t0)
+    .execute(&bancos.nucleo.pool)
+    .await?;
+
+    let conv_dona: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, situacao, situacao_em, \
+         situacao_de, espera, pede_subir, estado, orquestrada, criado_em, atualizado_em) \
+         VALUES (?, 'antigravity', 'sess-dona-sync', 'SEO Nota', 'nota', 'esperando', ?, \
+         'agente', 'Aprovação/subida da entrega na aba Subir', '{\"texto\":\"subir\"}', \
+         'ativa', 1, ?, ?) RETURNING id",
+    )
+    .bind(email)
+    .bind(t0)
+    .bind(t0)
+    .bind(t0)
+    .fetch_one(&bancos.nucleo.pool)
+    .await?;
+
+    let _conv_rel: i64 = sqlx::query_scalar(
+        "INSERT INTO conversas (email, agente, sessao, titulo, area, situacao, estado, \
+         orquestrada, criado_em, atualizado_em) \
+         VALUES (?, 'antigravity', 'sess-rel-sync', 'Release', 'nota-do-afiliado/release', \
+         'trabalhando', 'ativa', 1, ?, ?) RETURNING id",
+    )
+    .bind(email)
+    .bind(t0)
+    .bind(t0)
+    .fetch_one(&bancos.nucleo.pool)
+    .await?;
+
+    let chat = PessoaAgenda {
+        email: email.to_owned(),
+        nome: "Leo".to_owned(),
+        via: "chat".to_owned(),
+        usuario: "leo".to_owned(),
+        eh_ponte: false,
+    };
+    let tela = PessoaAgenda {
+        email: email.to_owned(),
+        nome: "Leo".to_owned(),
+        via: "tela".to_owned(),
+        usuario: "leo".to_owned(),
+        eh_ponte: false,
+    };
+
+    let dec = svc
+        .declarar_entrega_pelo_chat(
+            &chat,
+            conv_dona,
+            &EntradaDeclararEntrega {
+                produto: "nota-do-afiliado".to_owned(),
+                repo: "CssEoCAO/nota-do-afiliado".to_owned(),
+                branch: "feat/seo-cluster".to_owned(),
+                sha: "68392dcd11111111111111111111111111111111".to_owned(),
+                muda: "Consolida SEO".to_owned(),
+                alvo: "prod".to_owned(),
+                testes: "ok".to_owned(),
+                migracao: String::new(),
+                sobe: "release".to_owned(),
+            },
+            t0 + 10,
+        )
+        .await?;
+
+    // 1) Aprovar em lote já tira a conversa dona de `esperando` -> `trabalhando`.
+    let lote_id = svc
+        .aprovar_lote(
+            &tela,
+            &EntradaAprovarLote {
+                entregas: vec![dec.entrega],
+                auto: false,
+            },
+            t0 + 20,
+        )
+        .await?;
+    let (sit1, esp1, ps1): (String, String, String) = sqlx::query_as(
+        "SELECT situacao, espera, pede_subir FROM conversas WHERE id = ?",
+    )
+    .bind(conv_dona)
+    .fetch_one(&bancos.nucleo.pool)
+    .await?;
+    assert_eq!(sit1, "trabalhando");
+    assert!(esp1.is_empty(), "espera deve limpar ao aprovar: {esp1}");
+    assert!(ps1.is_empty(), "pede_subir deve limpar ao aprovar: {ps1}");
+
+    let _ = svc.mandar_lote(&tela, lote_id, false, t0 + 30).await?;
+
+    // 2) @release marca `no_ar`: conversa dona conclui e retorna `conversa_dona`.
+    let r_ar = svc
+        .subida_pelo_chat(
+            &chat,
+            "sess-rel-sync",
+            &EntradaSubidaChat {
+                entrega: dec.entrega,
+                situacao: "no_ar".to_owned(),
+                resultado: "Deploy concluído".to_owned(),
+                lote: Some(lote_id),
+            },
+            t0 + 40,
+        )
+        .await?;
+    assert_eq!(r_ar.estado, "no_ar");
+    assert_eq!(r_ar.conversa_dona, conv_dona);
+    let (sit2, esp2): (String, String) =
+        sqlx::query_as("SELECT situacao, espera FROM conversas WHERE id = ?")
+            .bind(conv_dona)
+            .fetch_one(&bancos.nucleo.pool)
+            .await?;
+    assert_eq!(sit2, "concluida");
+    assert!(esp2.is_empty());
+
+    // 3) Entrega retirada via `mudar_entrega(Dispensar)` também conclui conversa dona em `esperando`.
+    sqlx::query(
+        "UPDATE conversas SET situacao = 'esperando', situacao_em = ?, situacao_de = 'agente', \
+         espera = 'Aprovação/subida da entrega na aba Subir', atualizado_em = ? WHERE id = ?",
+    )
+    .bind(t0 + 50)
+    .bind(t0 + 50)
+    .bind(conv_dona)
+    .execute(&bancos.nucleo.pool)
+    .await?;
+    let dec2 = svc
+        .declarar_entrega_pelo_chat(
+            &chat,
+            conv_dona,
+            &EntradaDeclararEntrega {
+                produto: "nota-do-afiliado".to_owned(),
+                repo: "CssEoCAO/nota-do-afiliado".to_owned(),
+                branch: "feat/seo-cluster-2".to_owned(),
+                sha: "78392dcd11111111111111111111111111111111".to_owned(),
+                muda: "Ajuste 2".to_owned(),
+                alvo: "prod".to_owned(),
+                testes: "ok".to_owned(),
+                migracao: String::new(),
+                sobe: "dona".to_owned(),
+            },
+            t0 + 55,
+        )
+        .await?;
+    svc.mudar_entrega(&tela, dec2.entrega, AcaoMudarEntrega::Dispensar, t0 + 60)
+        .await?;
+    let sit3: String = sqlx::query_scalar("SELECT situacao FROM conversas WHERE id = ?")
+        .bind(conv_dona)
+        .fetch_one(&bancos.nucleo.pool)
+        .await?;
+    assert_eq!(sit3, "concluida");
+
+    Ok(())
+}

@@ -103,6 +103,39 @@
   border-radius: var(--raio-1);
 }
 
+.cs-env.n3a-com-aprovar > .n3a-card-linha {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  border: 1px solid var(--vez-linha);
+  border-radius: var(--raio-2);
+  background: var(--vez-suave);
+  overflow: hidden;
+}
+
+.cs-env.n3a-com-aprovar > .n3a-card-linha > .cartao-sessao {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.cs-env.n3a-com-aprovar > .n3a-card-linha > .n3a-conv-aprovar {
+  align-self: flex-start;
+  margin: 0 12px 10px;
+  min-height: 36px;
+  white-space: nowrap;
+}
+
+@media (max-width: 640px), (pointer: coarse) {
+  .cs-env.n3a-com-aprovar > .n3a-card-linha > .n3a-conv-aprovar {
+    align-self: stretch;
+    width: calc(100% - 24px);
+    margin: 0 12px 10px;
+    min-height: 44px;
+    justify-content: center;
+  }
+}
+
 .cartao-sessao:not(.pedido) .av-casulo,
 .cartao-sessao:not(.pedido) .av {
   align-self: start;
@@ -378,6 +411,7 @@
 }
 
 @media (max-width: 720px), (pointer: coarse) {
+  .n3a-ok-acoes .botao { min-height: 44px; }
   .n3a-conv-mais { min-width: 44px; min-height: 44px; width: 44px; height: 44px; }
   .cs-env.n3a-com-mais > .n3a-card-linha > .cartao-sessao,
   .pedido-env.n3a-com-mais > .n3a-card-linha > .cartao-sessao { padding-right: 52px; }
