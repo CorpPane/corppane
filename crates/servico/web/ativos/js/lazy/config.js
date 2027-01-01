@@ -132,7 +132,7 @@ export function ligarPaleta(id, doc = typeof document !== 'undefined' ? document
   doc.head.append(link);
   return link;
 }
-export const APARENCIA_PADRAO = Object.freeze({ paleta: 'grade', matiz: 285, cantos: 'arredondados', texto: 'padrao' });
+export const APARENCIA_PADRAO = Object.freeze({ paleta: 'grade', matiz: 268, cantos: 'arredondados', texto: 'padrao' });
 
 /** Matiz de 5 em 5 graus ou a Ultramar (268), as que têm regra no css/lazy/config.css. */
 export function matizValida(v) {
@@ -358,12 +358,12 @@ export function definirAparencia(parcial) {
 
 /** Atalhos de cor da marca; scripts/gerar-aparencia.mjs escreve uma regra pra cada (o teste confere). */
 export const MATIZES_NOMEADAS = [
-  [285, 'Violeta'],
   [268, 'Ultramar'],
   [245, 'Índigo'],
   [230, 'Cobalto'],
   [200, 'Petróleo'],
   [165, 'Esmeralda'],
+  [285, 'Violeta'],
   [315, 'Ameixa'],
   [350, 'Framboesa'],
   [30, 'Tijolo'],
@@ -981,10 +981,10 @@ export class VistaConfig {
     const atual = lerNavegacao();
     return h('section.cartao.cfg-bloco', { 'aria-label': 'Layout de navegação' },
       h('h2', 'Navegação'),
-      h('p.apoio', 'Topo em 2 linhas libera +224 px de largura útil no palco (padrão). A barra lateral clássica continua disponível quando preferir.'),
+      h('p.apoio', 'Escolha entre a barra horizontal no topo em 2 linhas (libera +232 px no palco) ou a barra lateral (recolhível com Ctrl+B), ambas com a mesma densidade e superfícies limpas.'),
       h('div.tema-grupo', { role: 'group', 'aria-label': 'Selecionar navegação' },
         [
-          ['topo', 'Topo em 2 linhas (padrão)'],
+          ['topo', 'Barra no topo (2 linhas)'],
           ['lateral', 'Barra lateral'],
         ].map(([id, rot]) => botao(rot, {
           classe: atual === id ? 'primario' : '',

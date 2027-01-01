@@ -1239,7 +1239,7 @@ export class MundoN4 {
     // c3_aparencia.rs: `versao` texto (16 hex), pública só ok/paleta/matiz/versao, GET da config para
     // qualquer pessoa logada, PUT só admin e matiz só na grade.
     const apAtual = () => {
-      const a = this.aparenciaEmpresa || { paleta: 'grade', matiz: 285, atualizado_em: 0 };
+      const a = this.aparenciaEmpresa || { paleta: 'grade', matiz: 268, atualizado_em: 0 };
       const versao = createHash('sha256').update(`${a.paleta}:${a.matiz === null ? 'None' : `Some(${a.matiz})`}:${a.atualizado_em}`).digest('hex').slice(0, 16);
       return { paleta: a.paleta, matiz: a.matiz, atualizado_em: a.atualizado_em, versao };
     };

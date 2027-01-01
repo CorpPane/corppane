@@ -221,8 +221,46 @@ select, select.campo { height: var(--alt); white-space: nowrap; overflow-wrap: n
 }
 .sub-aba:first-child[aria-selected="true"]::after { left: 2px; }
 
-/* Desktop >= 1024px: modo padrão Topo em 2 linhas (desligado apenas quando data-nav="lateral") */
+/* Desktop >= 1024px: densidade/superfícies universais (topo e lateral) + modos de navegação */
 @media (min-width: 1024px) {
+  .workspace {
+    padding: 0;
+    background: var(--fundo);
+  }
+  .palco {
+    background: var(--fundo);
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .painel-aba {
+    background: var(--fundo);
+  }
+  .painel-conversa {
+    background: var(--painel);
+    border-left: 1px solid var(--linha);
+  }
+  .barra-abas {
+    background: var(--fundo);
+    padding: 4px 20px 0;
+    min-height: 32px;
+    border-bottom-color: color-mix(in oklab, var(--linha) 55%, transparent);
+  }
+  .aba-nav.ativa {
+    background: var(--painel);
+    border-radius: 8px 8px 0 0;
+  }
+  .vista {
+    max-width: 1040px;
+    padding: 20px 24px 56px;
+    gap: 18px;
+  }
+  .palco.com-conversa .vista {
+    padding: 16px 18px 40px;
+    gap: 14px;
+  }
+
+  /* Modo Topo em 2 linhas (padrão; desligado quando data-nav="lateral") */
   :root:not([data-nav="lateral"]) .casca,
   :root:not([data-nav="lateral"]) .casca[data-rail="aberta"],
   :root:not([data-nav="lateral"]) .casca[data-rail="recolhida"] {
@@ -248,40 +286,6 @@ select, select.campo { height: var(--alt); white-space: nowrap; overflow-wrap: n
   }
   :root:not([data-nav="lateral"]) .workspace {
     grid-row: 2;
-    padding: 0;
-    background: var(--fundo);
-  }
-  :root:not([data-nav="lateral"]) .palco {
-    background: var(--fundo);
-    border: 0;
-    border-radius: 0;
-    box-shadow: none;
-  }
-  :root:not([data-nav="lateral"]) .painel-aba {
-    background: var(--fundo);
-  }
-  :root:not([data-nav="lateral"]) .painel-conversa {
-    background: var(--painel);
-    border-left: 1px solid var(--linha);
-  }
-  :root:not([data-nav="lateral"]) .barra-abas {
-    background: var(--fundo);
-    padding: 4px 20px 0;
-    min-height: 32px;
-    border-bottom-color: color-mix(in oklab, var(--linha) 55%, transparent);
-  }
-  :root:not([data-nav="lateral"]) .aba-nav.ativa {
-    background: var(--painel);
-    border-radius: 8px 8px 0 0;
-  }
-  :root:not([data-nav="lateral"]) .vista {
-    max-width: 1040px;
-    padding: 20px 24px 56px;
-    gap: 18px;
-  }
-  :root:not([data-nav="lateral"]) .palco.com-conversa .vista {
-    padding: 16px 18px 40px;
-    gap: 14px;
   }
 
   /* Transforma #rail no cabeçalho horizontal em 2 linhas (54px + 44px) */
@@ -591,6 +595,168 @@ select, select.campo { height: var(--alt); white-space: nowrap; overflow-wrap: n
     order: 21;
     padding-right: 12px;
   }
+
+  /* Modo Barra lateral (data-nav="lateral"): aplica as mesmas melhorias da barra do topo */
+  :root[data-nav="lateral"] .rail {
+    background: var(--painel);
+    border-right: 1px solid var(--linha);
+    padding: 12px 10px 10px;
+    gap: 8px;
+  }
+  :root[data-nav="lateral"] .rail-topo {
+    padding: 0 4px 2px;
+  }
+  :root[data-nav="lateral"] .marca-nome {
+    font-size: 20px;
+    letter-spacing: -0.035em;
+  }
+  :root[data-nav="lateral"] .area-seletor {
+    min-height: 34px;
+    padding: 0 10px;
+    background: var(--campo);
+    border-color: var(--linha);
+    box-shadow: none;
+    border-radius: 10px;
+    font-size: var(--t-apoio);
+  }
+  :root[data-nav="lateral"] .area-seletor:hover {
+    border-color: var(--linha-campo);
+    background: var(--realce);
+  }
+  :root[data-nav="lateral"] .rail-busca {
+    min-height: 34px;
+    height: 34px;
+    padding: 0 8px 0 10px;
+    background: var(--campo);
+    border-color: var(--linha);
+    box-shadow: none;
+    border-radius: 10px;
+  }
+  :root[data-nav="lateral"] .rail-busca:hover {
+    border-color: var(--linha-campo);
+    color: var(--texto-2);
+  }
+  :root[data-nav="lateral"] .rail-busca kbd {
+    background: var(--painel);
+    border-color: var(--linha);
+  }
+  :root[data-nav="lateral"] .rail-rolagem {
+    gap: 10px;
+    padding: 2px 0;
+  }
+  /* Remove caixas pesadas aninhadas na barra lateral e aplica separadores sutis */
+  :root[data-nav="lateral"] .rail-orq,
+  :root[data-nav="lateral"] .rail-vivo {
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+  :root[data-nav="lateral"] .rail-grupo + .rail-grupo {
+    padding-top: 8px;
+    border-top: 1px solid color-mix(in oklab, var(--linha) 65%, transparent);
+  }
+  :root[data-nav="lateral"] .rail-grp-tit {
+    padding: 2px 10px 4px;
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--apagado);
+  }
+  /* Mesma ordem do dia a dia do topo: Caixa, Por ti, Subir, Conversas primeiro */
+  :root[data-nav="lateral"] .rail-orq {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  :root[data-nav="lateral"] .rail-orq > .rail-grp-tit { order: 0; }
+  :root[data-nav="lateral"] #aba-caixa { order: 1; }
+  :root[data-nav="lateral"] #aba-porti { order: 2; }
+  :root[data-nav="lateral"] #aba-subir { order: 3; }
+  :root[data-nav="lateral"] #aba-conversas { order: 4; }
+  :root[data-nav="lateral"] #aba-ideias {
+    order: 6;
+    margin-top: 6px;
+  }
+  :root[data-nav="lateral"] #aba-equipe { order: 7; }
+  :root[data-nav="lateral"] #aba-agenda { order: 8; }
+  :root[data-nav="lateral"] #aba-conhecimento { order: 9; }
+
+  /* Itens limpos e estado ativo com indicador de marca (3px à esquerda) */
+  :root[data-nav="lateral"] .rail-item {
+    position: relative;
+    min-height: 34px;
+    padding: 0 10px;
+    gap: 9px;
+    border: 0;
+    border-radius: 9px;
+    color: var(--texto-2);
+    font-weight: 550;
+    transition: background-color var(--dur) var(--desliza), color var(--dur) var(--desliza);
+  }
+  :root[data-nav="lateral"] .rail-item svg {
+    color: var(--apagado);
+    transition: color var(--dur) var(--desliza);
+  }
+  :root[data-nav="lateral"] .rail-item:hover {
+    background: var(--realce);
+    color: var(--texto);
+  }
+  :root[data-nav="lateral"] .rail-item:hover svg {
+    color: var(--texto-2);
+  }
+  :root[data-nav="lateral"] .rail-item.ativa {
+    background: var(--marca-suave);
+    border-color: transparent;
+    box-shadow: none;
+    color: var(--marca-texto);
+    font-weight: 650;
+  }
+  :root[data-nav="lateral"] .rail-item.ativa svg {
+    color: var(--marca-texto);
+  }
+  :root[data-nav="lateral"] .rail-item.ativa::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 6px;
+    bottom: 6px;
+    width: 3px;
+    border-radius: 0 3px 3px 0;
+    background: var(--marca);
+  }
+  :root[data-nav="lateral"] .casca[data-rail="recolhida"] .rail-item.ativa::before {
+    top: 8px;
+    bottom: 8px;
+  }
+  :root[data-nav="lateral"] .casca[data-rail="recolhida"] .rail {
+    padding: 10px 6px;
+  }
+  :root[data-nav="lateral"] .casca[data-rail="recolhida"] .rail-grupo + .rail-grupo {
+    width: 100%;
+    align-items: center;
+    justify-items: center;
+  }
+  :root[data-nav="lateral"] .rail-rodape {
+    padding-top: 8px;
+    border-top: 1px solid color-mix(in oklab, var(--linha) 75%, transparent);
+  }
+  :root[data-nav="lateral"] .rail-rodape .pessoa-inicial {
+    width: 30px;
+    height: 30px;
+    font-family: var(--f-titulo);
+    font-weight: 750;
+  }
+  :root[data-nav="lateral"] .painel-lat {
+    margin: 0;
+    border-radius: 0;
+    border-top: 0;
+    border-left: 0;
+    border-bottom: 0;
+    box-shadow: none;
+  }
+  :root[data-nav="lateral"] .lat-div {
+    margin: 0;
+  }
 }
 @media (min-width: 1420px) {
   :root:not([data-nav="lateral"]) #bt-nos-topo .longo { display: inline; }
@@ -619,87 +785,81 @@ select, select.campo { height: var(--alt); white-space: nowrap; overflow-wrap: n
 /* >>> Aparência · gerado por scripts/gerar-aparencia.mjs, não editar à mão */
 :root:not([data-paleta]),
 :root[data-paleta="grade"] {
-  --matiz: 285;
+  --matiz: 268;
   --marca-le: calc(0.535 + 0.04 * cos(var(--matiz) * 1deg));
-  --fundo: oklch(0.972 0.007 var(--matiz));
+  --fundo: oklch(0.972 0.004 var(--matiz));
   --painel: oklch(1 0 var(--matiz));
-  --campo: oklch(0.957 0.009 var(--matiz));
-  --realce: oklch(0.938 0.013 var(--matiz));
-  --linha: oklch(0.905 0.013 var(--matiz));
-  --linha-botao: oklch(0.845 0.018 var(--matiz));
-  --linha-campo: oklch(0.6 0.022 var(--matiz));
-  --texto: oklch(0.215 0.03 var(--matiz));
-  --texto-2: oklch(0.38 0.026 var(--matiz));
-  --apagado: oklch(0.5 0.022 var(--matiz));
-  --marca: oklch(0.47 0.21 var(--matiz));
-  --marca-forte: oklch(0.41 0.2 var(--matiz));
+  --campo: oklch(0.955 0.006 var(--matiz));
+  --realce: oklch(0.935 0.008 var(--matiz));
+  --linha: oklch(0.9 0.008 var(--matiz));
+  --linha-botao: oklch(0.84 0.012 var(--matiz));
+  --linha-campo: oklch(0.6 0.018 var(--matiz));
+  --texto: oklch(0.21 0.025 var(--matiz));
+  --texto-2: oklch(0.38 0.022 var(--matiz));
+  --apagado: oklch(0.5 0.018 var(--matiz));
+  --marca: oklch(0.47 0.2 var(--matiz));
+  --marca-forte: oklch(0.41 0.19 var(--matiz));
   --marca-sobre: oklch(1 0 var(--matiz));
-  --marca-texto: oklch(0.45 0.2 var(--matiz));
-  --marca-suave: oklch(0.955 0.026 var(--matiz));
-  --marca-linha: oklch(0.83 0.075 var(--matiz));
+  --marca-texto: oklch(0.45 0.19 var(--matiz));
+  --marca-suave: oklch(0.95 0.028 var(--matiz));
+  --marca-linha: oklch(0.8 0.08 var(--matiz));
   --vez: oklch(0.82 0.15 72);
   --vez-sobre: oklch(0.25 0.05 72);
   --vez-led: oklch(0.6 0.15 60);
   --vez-texto: oklch(0.48 0.11 62);
-  --vez-suave: oklch(0.96 0.042 86);
-  --vez-linha: oklch(0.82 0.105 72);
+  --vez-suave: oklch(0.955 0.045 85);
+  --vez-linha: oklch(0.8 0.11 72);
   --ok: oklch(0.6 0.16 152);
   --ok-texto: oklch(0.44 0.12 152);
-  --ok-suave: oklch(0.957 0.04 152);
-  --ok-linha: oklch(0.84 0.085 152);
+  --ok-suave: oklch(0.955 0.04 152);
+  --ok-linha: oklch(0.85 0.07 152);
   --erro: oklch(0.58 0.2 27);
-  --erro-texto: oklch(0.47 0.18 27);
-  --erro-suave: oklch(0.958 0.024 27);
-  --erro-linha: oklch(0.84 0.068 27);
+  --erro-texto: oklch(0.48 0.18 27);
+  --erro-suave: oklch(0.955 0.03 27);
+  --erro-linha: oklch(0.85 0.06 27);
   --dif-mais: oklch(0.95 0.05 152);
   --dif-mais-forte: oklch(0.88 0.1 152);
-  --dif-menos: oklch(0.95 0.03 27);
-  --dif-menos-forte: oklch(0.88 0.07 27);
-  --foco: oklch(0.47 0.21 var(--matiz));
-  --sombra-flutua: 0 1px 2px oklch(0.2 0.03 var(--matiz) / 0.06), 0 12px 32px -6px oklch(0.2 0.03 var(--matiz) / 0.18);
-  --sombra-cartao: 0 1px 2px oklch(0.2 0.03 var(--matiz) / 0.045);
-  --veu: oklch(0.2 0.03 var(--matiz) / 0.38);
+  --dif-menos: oklch(0.95 0.035 27);
+  --dif-menos-forte: oklch(0.88 0.08 27);
+  --foco: oklch(0.47 0.2 var(--matiz));
 }
 :root:not([data-paleta])[data-tema="escuro"],
 :root[data-paleta="grade"][data-tema="escuro"] {
-  --fundo: oklch(0.155 0.014 var(--matiz));
-  --painel: oklch(0.212 0.018 var(--matiz));
-  --campo: oklch(0.182 0.016 var(--matiz));
-  --realce: oklch(0.268 0.022 var(--matiz));
-  --linha: oklch(0.305 0.022 var(--matiz));
-  --linha-botao: oklch(0.38 0.024 var(--matiz));
-  --linha-campo: oklch(0.55 0.024 var(--matiz));
-  --texto: oklch(0.955 0.008 var(--matiz));
-  --texto-2: oklch(0.85 0.016 var(--matiz));
-  --apagado: oklch(0.71 0.02 var(--matiz));
+  --fundo: oklch(0.145 0.01 var(--matiz));
+  --painel: oklch(0.205 0.014 var(--matiz));
+  --campo: oklch(0.175 0.012 var(--matiz));
+  --realce: oklch(0.26 0.016 var(--matiz));
+  --linha: oklch(0.3 0.016 var(--matiz));
+  --linha-botao: oklch(0.36 0.018 var(--matiz));
+  --linha-campo: oklch(0.55 0.02 var(--matiz));
+  --texto: oklch(0.95 0.006 var(--matiz));
+  --texto-2: oklch(0.84 0.012 var(--matiz));
+  --apagado: oklch(0.7 0.016 var(--matiz));
   --marca: oklch(var(--marca-le) 0.19 var(--matiz));
   --marca-forte: oklch(calc(var(--marca-le) - 0.05) 0.19 var(--matiz));
   --marca-sobre: oklch(1 0 var(--matiz));
-  --marca-texto: oklch(0.8 0.11 var(--matiz));
-  --marca-suave: oklch(0.285 0.065 var(--matiz));
-  --marca-linha: oklch(0.43 0.11 var(--matiz));
-  --vez: oklch(0.83 0.15 72);
+  --marca-texto: oklch(0.78 0.12 var(--matiz));
+  --marca-suave: oklch(0.27 0.06 var(--matiz));
+  --marca-linha: oklch(0.42 0.11 var(--matiz));
+  --vez: oklch(0.82 0.15 72);
   --vez-sobre: oklch(0.25 0.05 72);
-  --vez-led: oklch(0.83 0.15 72);
-  --vez-texto: oklch(0.85 0.13 82);
-  --vez-suave: oklch(0.285 0.05 72);
-  --vez-linha: oklch(0.47 0.09 72);
+  --vez-led: oklch(0.82 0.15 72);
+  --vez-texto: oklch(0.84 0.13 80);
+  --vez-suave: oklch(0.28 0.05 72);
+  --vez-linha: oklch(0.46 0.09 72);
   --ok: oklch(0.72 0.17 152);
-  --ok-texto: oklch(0.83 0.14 152);
-  --ok-suave: oklch(0.275 0.05 152);
-  --ok-linha: oklch(0.42 0.09 152);
+  --ok-texto: oklch(0.82 0.14 152);
+  --ok-suave: oklch(0.27 0.05 152);
+  --ok-linha: oklch(0.42 0.08 152);
   --erro: oklch(0.66 0.2 27);
-  --erro-texto: oklch(0.8 0.12 27);
-  --erro-suave: oklch(0.285 0.06 27);
-  --erro-linha: oklch(0.45 0.11 27);
-  --dif-mais: oklch(0.265 0.055 152);
+  --erro-texto: oklch(0.79 0.12 27);
+  --erro-suave: oklch(0.28 0.06 27);
+  --erro-linha: oklch(0.42 0.09 27);
+  --dif-mais: oklch(0.26 0.055 152);
   --dif-mais-forte: oklch(0.36 0.09 152);
-  --dif-menos: oklch(0.265 0.06 27);
+  --dif-menos: oklch(0.26 0.06 27);
   --dif-menos-forte: oklch(0.36 0.1 27);
-  --foco: oklch(0.8 0.11 var(--matiz));
-  --sombra-flutua: 0 1px 2px oklch(0 0 0 / 0.4), 0 16px 40px -8px oklch(0 0 0 / 0.6);
-  --sombra-cartao: 0 1px 2px oklch(0 0 0 / 0.25);
-  --veu: oklch(0.08 0.02 var(--matiz) / 0.62);
+  --foco: oklch(0.78 0.12 var(--matiz));
 }
 :root[data-matiz="0"]{--matiz:0}
 :root[data-matiz="5"]{--matiz:5}
@@ -788,21 +948,21 @@ select, select.campo { height: var(--alt); white-space: nowrap; overflow-wrap: n
   :root[data-texto-chat="m"] { --t-chat: 17px; }
   :root[data-texto-chat="g"] { --t-chat: 19px; }
 }
-.amostra-matiz[data-amostra="285"] { background: oklch(0.47 0.2 285); }
 .amostra-matiz[data-amostra="268"] { background: oklch(0.47 0.2 268); }
 .amostra-matiz[data-amostra="245"] { background: oklch(0.47 0.2 245); }
 .amostra-matiz[data-amostra="230"] { background: oklch(0.47 0.2 230); }
 .amostra-matiz[data-amostra="200"] { background: oklch(0.47 0.2 200); }
 .amostra-matiz[data-amostra="165"] { background: oklch(0.47 0.2 165); }
+.amostra-matiz[data-amostra="285"] { background: oklch(0.47 0.2 285); }
 .amostra-matiz[data-amostra="315"] { background: oklch(0.47 0.2 315); }
 .amostra-matiz[data-amostra="350"] { background: oklch(0.47 0.2 350); }
 .amostra-matiz[data-amostra="30"] { background: oklch(0.47 0.2 30); }
-:root[data-tema="escuro"] .amostra-matiz[data-amostra="285"] { background: oklch(0.545 0.19 285); }
 :root[data-tema="escuro"] .amostra-matiz[data-amostra="268"] { background: oklch(0.534 0.19 268); }
 :root[data-tema="escuro"] .amostra-matiz[data-amostra="245"] { background: oklch(0.518 0.19 245); }
 :root[data-tema="escuro"] .amostra-matiz[data-amostra="230"] { background: oklch(0.509 0.19 230); }
 :root[data-tema="escuro"] .amostra-matiz[data-amostra="200"] { background: oklch(0.497 0.19 200); }
 :root[data-tema="escuro"] .amostra-matiz[data-amostra="165"] { background: oklch(0.496 0.19 165); }
+:root[data-tema="escuro"] .amostra-matiz[data-amostra="285"] { background: oklch(0.545 0.19 285); }
 :root[data-tema="escuro"] .amostra-matiz[data-amostra="315"] { background: oklch(0.563 0.19 315); }
 :root[data-tema="escuro"] .amostra-matiz[data-amostra="350"] { background: oklch(0.574 0.19 350); }
 :root[data-tema="escuro"] .amostra-matiz[data-amostra="30"] { background: oklch(0.57 0.19 30); }

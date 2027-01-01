@@ -3011,7 +3011,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/config.css",
-        "b3d4a80a2f0de131ac8a49bef7ca8f7c6563d95f974fc906d94c116056d8a584",
+        "5f2ca392d0a1a12fddceac6f54c444f4f0e2d157a954f1dd6eaa04a390cc4a82",
     ),
     (
         "ativos/css/lazy/conversa-simples.css",
@@ -3307,7 +3307,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/config.js",
-        "ec1456edcb640b7e0a3e7112b05018e93fbca1e5c85fa7083d26128b5e9105c2",
+        "1ffb3828f7197887856ab65f2cbfcca087f19903979a7b778c97abf07ca1d342",
     ),
     (
         "ativos/js/lazy/conversa-simples.js",
@@ -3707,7 +3707,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/topo-mais.js",
-        "d45cd8e8f7867cd9ba259aeffd43cf55d2a0db0450fba3d97536327716e4936c",
+        "87b3bac93e65fd4481189ccf50417dec2e8775b117a786be75cabdb9659020a8",
     ),
     (
         "ativos/js/lazy/tt-nucleo.js",
@@ -3751,7 +3751,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/tema.js",
-        "e7a65b1a602bee5018f3ffd2e3543fd45eb45499b5598817f2967f3df8dbc3ea",
+        "74d1df21f2c2eda690575ea90cf82427d1ea2d7489fe25c20505370ee7d2e61c",
     ),
     (
         "ativos/js/util.js",

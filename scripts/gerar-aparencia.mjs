@@ -37,15 +37,15 @@ export const FIM = '/* <<< Aparência */';
 export const SEL_GRADE = [':root:not([data-paleta])', ':root[data-paleta="grade"]'];
 const selGrade = (sufixo = '') => SEL_GRADE.map((x) => x + sufixo).join(',\n');
 export const PASSO_MATIZ = 5;
-export const MATIZ_PADRAO = 285;
+export const MATIZ_PADRAO = 268;
 /** Atalhos da tela (iguais aos de lazy/config.js); a régua cobre o resto do círculo. */
 export const MATIZES_NOMEADAS = [
-  [285, 'Violeta'],
   [268, 'Ultramar'],
   [245, 'Índigo'],
   [230, 'Cobalto'],
   [200, 'Petróleo'],
   [165, 'Esmeralda'],
+  [285, 'Violeta'],
   [315, 'Ameixa'],
   [350, 'Framboesa'],
   [30, 'Tijolo'],
@@ -66,30 +66,30 @@ export function receita(H, LE) {
   const leForte = typeof LE === 'number' ? +(LE - 0.05).toFixed(3) : 'calc(var(--marca-le) - 0.05)';
   return {
     claro: {
-      '--fundo': o(0.972, 0.007, H), '--painel': o(1, 0, H), '--campo': o(0.957, 0.009, H), '--realce': o(0.938, 0.013, H),
-      '--linha': o(0.905, 0.013, H), '--linha-botao': o(0.845, 0.018, H), '--linha-campo': o(0.6, 0.022, H),
-      '--texto': o(0.215, 0.03, H), '--texto-2': o(0.38, 0.026, H), '--apagado': o(0.5, 0.022, H),
-      '--marca': o(0.47, 0.21, H), '--marca-forte': o(0.41, 0.2, H), '--marca-sobre': o(1, 0, H),
-      '--marca-texto': o(0.45, 0.2, H), '--marca-suave': o(0.955, 0.026, H), '--marca-linha': o(0.83, 0.075, H),
+      '--fundo': o(0.972, 0.004, H), '--painel': o(1, 0, H), '--campo': o(0.955, 0.006, H), '--realce': o(0.935, 0.008, H),
+      '--linha': o(0.9, 0.008, H), '--linha-botao': o(0.84, 0.012, H), '--linha-campo': o(0.6, 0.018, H),
+      '--texto': o(0.21, 0.025, H), '--texto-2': o(0.38, 0.022, H), '--apagado': o(0.5, 0.018, H),
+      '--marca': o(0.47, 0.2, H), '--marca-forte': o(0.41, 0.19, H), '--marca-sobre': o(1, 0, H),
+      '--marca-texto': o(0.45, 0.19, H), '--marca-suave': o(0.95, 0.028, H), '--marca-linha': o(0.8, 0.08, H),
       '--vez': o(0.82, 0.15, HV), '--vez-sobre': o(0.25, 0.05, HV), '--vez-led': o(0.6, 0.15, 60), '--vez-texto': o(0.48, 0.11, 62),
-      '--vez-suave': o(0.96, 0.042, 86), '--vez-linha': o(0.82, 0.105, HV),
-      '--ok': o(0.6, 0.16, HOK), '--ok-texto': o(0.44, 0.12, HOK), '--ok-suave': o(0.957, 0.04, HOK), '--ok-linha': o(0.84, 0.085, HOK),
-      '--erro': o(0.58, 0.2, HER), '--erro-texto': o(0.47, 0.18, HER), '--erro-suave': o(0.958, 0.024, HER), '--erro-linha': o(0.84, 0.068, HER),
-      '--dif-mais': o(0.95, 0.05, HOK), '--dif-mais-forte': o(0.88, 0.1, HOK), '--dif-menos': o(0.95, 0.03, HER), '--dif-menos-forte': o(0.88, 0.07, HER),
-      '--foco': o(0.47, 0.21, H),
+      '--vez-suave': o(0.955, 0.045, 85), '--vez-linha': o(0.8, 0.11, HV),
+      '--ok': o(0.6, 0.16, HOK), '--ok-texto': o(0.44, 0.12, HOK), '--ok-suave': o(0.955, 0.04, HOK), '--ok-linha': o(0.85, 0.07, HOK),
+      '--erro': o(0.58, 0.2, HER), '--erro-texto': o(0.48, 0.18, HER), '--erro-suave': o(0.955, 0.03, HER), '--erro-linha': o(0.85, 0.06, HER),
+      '--dif-mais': o(0.95, 0.05, HOK), '--dif-mais-forte': o(0.88, 0.1, HOK), '--dif-menos': o(0.95, 0.035, HER), '--dif-menos-forte': o(0.88, 0.08, HER),
+      '--foco': o(0.47, 0.2, H),
     },
     escuro: {
-      '--fundo': o(0.155, 0.014, H), '--painel': o(0.212, 0.018, H), '--campo': o(0.182, 0.016, H), '--realce': o(0.268, 0.022, H),
-      '--linha': o(0.305, 0.022, H), '--linha-botao': o(0.38, 0.024, H), '--linha-campo': o(0.55, 0.024, H),
-      '--texto': o(0.955, 0.008, H), '--texto-2': o(0.85, 0.016, H), '--apagado': o(0.71, 0.02, H),
+      '--fundo': o(0.145, 0.01, H), '--painel': o(0.205, 0.014, H), '--campo': o(0.175, 0.012, H), '--realce': o(0.26, 0.016, H),
+      '--linha': o(0.3, 0.016, H), '--linha-botao': o(0.36, 0.018, H), '--linha-campo': o(0.55, 0.02, H),
+      '--texto': o(0.95, 0.006, H), '--texto-2': o(0.84, 0.012, H), '--apagado': o(0.7, 0.016, H),
       '--marca': o(le, C_MARCA_ESCURO, H), '--marca-forte': o(leForte, C_MARCA_ESCURO, H), '--marca-sobre': o(1, 0, H),
-      '--marca-texto': o(0.8, 0.11, H), '--marca-suave': o(0.285, 0.065, H), '--marca-linha': o(0.43, 0.11, H),
-      '--vez': o(0.83, 0.15, HV), '--vez-sobre': o(0.25, 0.05, HV), '--vez-led': o(0.83, 0.15, HV), '--vez-texto': o(0.85, 0.13, 82),
-      '--vez-suave': o(0.285, 0.05, HV), '--vez-linha': o(0.47, 0.09, HV),
-      '--ok': o(0.72, 0.17, HOK), '--ok-texto': o(0.83, 0.14, HOK), '--ok-suave': o(0.275, 0.05, HOK), '--ok-linha': o(0.42, 0.09, HOK),
-      '--erro': o(0.66, 0.2, HER), '--erro-texto': o(0.8, 0.12, HER), '--erro-suave': o(0.285, 0.06, HER), '--erro-linha': o(0.45, 0.11, HER),
-      '--dif-mais': o(0.265, 0.055, HOK), '--dif-mais-forte': o(0.36, 0.09, HOK), '--dif-menos': o(0.265, 0.06, HER), '--dif-menos-forte': o(0.36, 0.1, HER),
-      '--foco': o(0.8, 0.11, H),
+      '--marca-texto': o(0.78, 0.12, H), '--marca-suave': o(0.27, 0.06, H), '--marca-linha': o(0.42, 0.11, H),
+      '--vez': o(0.82, 0.15, HV), '--vez-sobre': o(0.25, 0.05, HV), '--vez-led': o(0.82, 0.15, HV), '--vez-texto': o(0.84, 0.13, 80),
+      '--vez-suave': o(0.28, 0.05, HV), '--vez-linha': o(0.46, 0.09, HV),
+      '--ok': o(0.72, 0.17, HOK), '--ok-texto': o(0.82, 0.14, HOK), '--ok-suave': o(0.27, 0.05, HOK), '--ok-linha': o(0.42, 0.08, HOK),
+      '--erro': o(0.66, 0.2, HER), '--erro-texto': o(0.79, 0.12, HER), '--erro-suave': o(0.28, 0.06, HER), '--erro-linha': o(0.42, 0.09, HER),
+      '--dif-mais': o(0.26, 0.055, HOK), '--dif-mais-forte': o(0.36, 0.09, HOK), '--dif-menos': o(0.26, 0.06, HER), '--dif-menos-forte': o(0.36, 0.1, HER),
+      '--foco': o(0.78, 0.12, H),
     },
   };
 }
@@ -124,20 +124,10 @@ export function gerarBloco() {
   const OLD = tokensOldSchool();
   const r = receita(M);
   const LE = Object.fromEntries(MATIZES_NOMEADAS.map(([h]) => [h, +luminanciaMarcaEscuro(h).toFixed(3)]));
-  const sombrasClaro = {
-    '--sombra-flutua': '0 1px 2px oklch(0.2 0.03 var(--matiz) / 0.06), 0 12px 32px -6px oklch(0.2 0.03 var(--matiz) / 0.18)',
-    '--sombra-cartao': '0 1px 2px oklch(0.2 0.03 var(--matiz) / 0.045)',
-    '--veu': 'oklch(0.2 0.03 var(--matiz) / 0.38)',
-  };
-  const sombrasEscuro = {
-    '--sombra-flutua': '0 1px 2px oklch(0 0 0 / 0.4), 0 16px 40px -8px oklch(0 0 0 / 0.6)',
-    '--sombra-cartao': '0 1px 2px oklch(0 0 0 / 0.25)',
-    '--veu': 'oklch(0.08 0.02 var(--matiz) / 0.62)',
-  };
   const partes = [
     INICIO,
-    bloco(selGrade(), { '--matiz': MATIZ_PADRAO, '--marca-le': `calc(${LE_BASE} + ${LE_AMPLITUDE} * cos(var(--matiz) * 1deg))`, ...r.claro, ...sombrasClaro }),
-    bloco(selGrade('[data-tema="escuro"]'), { ...r.escuro, ...sombrasEscuro }),
+    bloco(selGrade(), { '--matiz': MATIZ_PADRAO, '--marca-le': `calc(${LE_BASE} + ${LE_AMPLITUDE} * cos(var(--matiz) * 1deg))`, ...r.claro }),
+    bloco(selGrade('[data-tema="escuro"]'), r.escuro),
     ...MATIZES.map((h) => `:root[data-matiz="${h}"]{--matiz:${h}}`),
     ':root[data-cantos="retos"] { --raio-1: 4px; --raio-2: 8px; --raio-3: 12px; }',
     ':root[data-texto="grande"] { --t-h1: 28px; --t-h2: 18px; --t-corpo: 15px; --t-apoio: 14px; }',

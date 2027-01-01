@@ -454,7 +454,7 @@ export class Mundo {
     this.rascunhosApp = new Map();
     this.telasApp = new Map(); // `${pessoa}|${app_slug}` -> { ... }
     this.mensagensExtras = [];
-    this.aparenciaEmpresa = { paleta: 'grade', matiz: 285, atualizado_em: 0 }; // versao: calculada como no c3_aparencia.rs
+    this.aparenciaEmpresa = { paleta: 'grade', matiz: 268, atualizado_em: 0 }; // versao: calculada como no c3_aparencia.rs
     this.lembretesPorSessao = new Map(); // sessao -> [lembrete no formato de sessoes_lembretes.rs (id inteiro, quando_ms, origem…)]
     this.lembreteSeq = 1;
     this.orqPorArea = new Map([

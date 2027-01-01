@@ -6580,7 +6580,7 @@ describe('Aparência (#3163) · Grade em toda matiz passa no W-2, tema.js antes 
       clicar(rc.querySelector('[data-paleta-config="grade"]'));
       assert.deepEqual(mudancas.at(-1), { paleta: 'grade' });
       assert.equal(rc.querySelectorAll('[data-matiz-config]').length, E.MATIZES_NOMEADAS.length);
-      assert.equal(rc.querySelector('[data-matiz-config="285"]').getAttribute('aria-pressed'), 'true');
+      assert.equal(rc.querySelector('[data-matiz-config="268"]').getAttribute('aria-pressed'), 'true');
       assert.ok(rc.querySelector('.matiz-regua'), 'régua de ajuste fino');
 
       clicar(rc.querySelector('[data-matiz-config="165"]'));

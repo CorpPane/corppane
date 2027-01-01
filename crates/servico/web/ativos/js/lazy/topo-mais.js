@@ -3,7 +3,7 @@
 // Atalhos de apps) mantendo os links/listeners originais do DOM sem duplicar lógica.
 import { h, icone } from '../dom.js';
 import { ouvir } from '../estado.js';
-import { definirNavegacao } from './config.js';
+import { definirNavegacao, lerNavegacao } from './config.js';
 
 let ligado = false;
 
@@ -135,6 +135,32 @@ export function ligarTopoMais(doc = typeof document !== 'undefined' ? document :
     }
   }
   sincronizarAtiva();
+
+  // Atalho no menu da conta (#menu-pessoa) para alternar barra no topo / lateral em qualquer modo
+  const menuPessoa = doc.getElementById('menu-pessoa');
+  const btSair = doc.getElementById('bt-sair');
+  if (menuPessoa && !doc.getElementById('bt-menu-nav-modo')) {
+    const rotuloNav = () => (lerNavegacao() === 'lateral' ? 'Usar barra no topo' : 'Usar barra lateral');
+    const btNav = h('button.botao.fantasma', {
+      id: 'bt-menu-nav-modo',
+      type: 'button',
+      role: 'menuitem',
+      'data-acao': 'alternar-nav-modo',
+    }, rotuloNav());
+    btNav.addEventListener('click', () => {
+      const prox = lerNavegacao() === 'lateral' ? 'topo' : 'lateral';
+      definirNavegacao(prox, doc);
+      btNav.textContent = rotuloNav();
+      menuPessoa.hidden = true;
+      const btPessoa = doc.getElementById('bt-pessoa');
+      if (btPessoa) btPessoa.setAttribute('aria-expanded', 'false');
+    });
+    const btPessoa = doc.getElementById('bt-pessoa');
+    if (btPessoa) btPessoa.addEventListener('click', () => { btNav.textContent = rotuloNav(); });
+    if (btSair && btSair.parentNode === menuPessoa) menuPessoa.insertBefore(btNav, btSair);
+    else menuPessoa.append(btNav);
+  }
+
   ligado = true;
   return true;
 }
