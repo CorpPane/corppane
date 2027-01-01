@@ -1077,7 +1077,7 @@ export function criarServidor(opcoes = {}) {
   });
   const aparenciaAtual = () => {
     const a = mundo.aparenciaEmpresa || {};
-    return aparenciaComVersao(a.paleta || 'grade', a.matiz === undefined ? 268 : a.matiz, a.atualizado_em || 0);
+    return aparenciaComVersao(a.paleta || 'grade', a.matiz === undefined ? 285 : a.matiz, a.atualizado_em || 0);
   };
   rota('GET', '/api/v1/config/aparencia', (req, res) => json(res, 200, { ok: true, ...aparenciaAtual() }));
   rota('PUT', '/api/v1/config/aparencia', (req, res, eu, _, corpo) => {

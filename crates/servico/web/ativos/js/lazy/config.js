@@ -132,7 +132,7 @@ export function ligarPaleta(id, doc = typeof document !== 'undefined' ? document
   doc.head.append(link);
   return link;
 }
-export const APARENCIA_PADRAO = Object.freeze({ paleta: 'grade', matiz: 268, cantos: 'arredondados', texto: 'padrao' });
+export const APARENCIA_PADRAO = Object.freeze({ paleta: 'grade', matiz: 285, cantos: 'arredondados', texto: 'padrao' });
 
 /** Matiz de 5 em 5 graus ou a Ultramar (268), as que têm regra no css/lazy/config.css. */
 export function matizValida(v) {
@@ -162,6 +162,7 @@ export function migrarAparencia(v) {
 }
 
 const IDS_TEXTO_CHAT = ['pp', 'p', 'm', 'g'];
+const MODOS_NAV = ['topo', 'lateral'];
 
 function lerTextoChatGuardado() {
   try {
@@ -170,6 +171,37 @@ function lerTextoChatGuardado() {
   } catch {
     return null;
   }
+}
+
+export function lerNavegacao() {
+  try {
+    const o = JSON.parse(lerPref('portal.aparencia') || 'null');
+    return o && typeof o === 'object' && o.nav === 'lateral' ? 'lateral' : 'topo';
+  } catch {
+    return 'topo';
+  }
+}
+
+export function definirNavegacao(modo, doc = typeof document !== 'undefined' ? document : null) {
+  const alvo = validarLista(modo, MODOS_NAV, 'topo');
+  let atual = null;
+  try {
+    atual = JSON.parse(lerPref('portal.aparencia') || 'null');
+  } catch {
+    atual = null;
+  }
+  const base = atual && typeof atual === 'object' && !Array.isArray(atual) ? { ...atual } : {};
+  if (alvo === 'lateral') base.nav = 'lateral';
+  else delete base.nav;
+  const chavesUteis = Object.keys(base).filter((k) => k !== 'v');
+  if (chavesUteis.length === 0) removerPref('portal.aparencia');
+  else salvarPref('portal.aparencia', JSON.stringify({ ...base, v: VERSAO_APARENCIA }));
+  if (doc && doc.documentElement) {
+    piscarSemTransicao(doc);
+    if (alvo === 'lateral') doc.documentElement.setAttribute('data-nav', 'lateral');
+    else doc.documentElement.removeAttribute('data-nav');
+  }
+  return alvo;
 }
 
 /** True se este aparelho definiu preferência pessoal (paleta, matiz, cantos ou texto). */
@@ -258,10 +290,12 @@ export function piscarSemTransicao(doc = typeof document !== 'undefined' ? docum
   }
 }
 
-/** Remove preferência pessoal de paleta/matiz/cantos/texto (preservando textoChat) e aplica padrão da empresa. */
+/** Remove preferência pessoal de paleta/matiz/cantos/texto (preservando textoChat e nav) e aplica padrão da empresa. */
 export function seguirPadraoEmpresa(doc = typeof document !== 'undefined' ? document : null) {
   const textoChat = lerTextoChatGuardado();
-  if (textoChat) salvarPref('portal.aparencia', JSON.stringify({ textoChat, v: VERSAO_APARENCIA }));
+  const nav = lerNavegacao() === 'lateral' ? 'lateral' : null;
+  const extras = { ...(textoChat ? { textoChat } : {}), ...(nav ? { nav } : {}) };
+  if (Object.keys(extras).length) salvarPref('portal.aparencia', JSON.stringify({ ...extras, v: VERSAO_APARENCIA }));
   else removerPref('portal.aparencia');
   const alvo = estado.aparenciaEmpresa
     ? { ...APARENCIA_PADRAO, paleta: estado.aparenciaEmpresa.paleta, matiz: estado.aparenciaEmpresa.matiz }
@@ -280,14 +314,16 @@ export function seguirPadraoEmpresa(doc = typeof document !== 'undefined' ? docu
 
 function guardarAparencia(ap) {
   const textoChat = lerTextoChatGuardado();
+  const nav = lerNavegacao() === 'lateral' ? 'lateral' : null;
+  const extras = { ...(textoChat ? { textoChat } : {}), ...(nav ? { nav } : {}) };
   const emp = estado.aparenciaEmpresa;
   const empDiferente = Boolean(emp && (emp.paleta !== APARENCIA_PADRAO.paleta || (emp.paleta === 'grade' && emp.matiz !== APARENCIA_PADRAO.matiz)));
   const ehPadrao = !empDiferente && Object.keys(APARENCIA_PADRAO).every((k) => ap[k] === APARENCIA_PADRAO[k]);
   if (ehPadrao) {
-    if (textoChat) salvarPref('portal.aparencia', JSON.stringify({ textoChat, v: VERSAO_APARENCIA }));
+    if (Object.keys(extras).length) salvarPref('portal.aparencia', JSON.stringify({ ...extras, v: VERSAO_APARENCIA }));
     else removerPref('portal.aparencia');
   } else {
-    const salvo = textoChat ? { ...ap, textoChat, v: VERSAO_APARENCIA } : { ...ap, v: VERSAO_APARENCIA };
+    const salvo = { ...ap, ...extras, v: VERSAO_APARENCIA };
     salvarPref('portal.aparencia', JSON.stringify(salvo));
   }
   if (typeof document !== 'undefined' && document.documentElement) {
@@ -322,12 +358,12 @@ export function definirAparencia(parcial) {
 
 /** Atalhos de cor da marca; scripts/gerar-aparencia.mjs escreve uma regra pra cada (o teste confere). */
 export const MATIZES_NOMEADAS = [
+  [285, 'Violeta'],
   [268, 'Ultramar'],
   [245, 'Índigo'],
   [230, 'Cobalto'],
   [200, 'Petróleo'],
   [165, 'Esmeralda'],
-  [285, 'Violeta'],
   [315, 'Ameixa'],
   [350, 'Framboesa'],
   [30, 'Tijolo'],
@@ -941,11 +977,33 @@ export class VistaConfig {
     );
   }
 
+  blocoNavegacao() {
+    const atual = lerNavegacao();
+    return h('section.cartao.cfg-bloco', { 'aria-label': 'Layout de navegação' },
+      h('h2', 'Navegação'),
+      h('p.apoio', 'Topo em 2 linhas libera +224 px de largura útil no palco (padrão). A barra lateral clássica continua disponível quando preferir.'),
+      h('div.tema-grupo', { role: 'group', 'aria-label': 'Selecionar navegação' },
+        [
+          ['topo', 'Topo em 2 linhas (padrão)'],
+          ['lateral', 'Barra lateral'],
+        ].map(([id, rot]) => botao(rot, {
+          classe: atual === id ? 'primario' : '',
+          'aria-pressed': atual === id ? 'true' : 'false',
+          'data-nav-config': id,
+        }, () => {
+          definirNavegacao(id);
+          this.render();
+        })),
+      ),
+    );
+  }
+
   blocosAparencia() {
     const ap = this.aparenciaAtual();
     const padrao = Object.keys(APARENCIA_PADRAO).every((k) => ap[k] === APARENCIA_PADRAO[k]);
     return [
       this.blocoTema(),
+      this.blocoNavegacao(),
       this.blocoPadraoEmpresa(),
       this.blocoPaleta(ap),
       ...(ap.paleta === 'grade' ? [this.blocoMatiz(ap)] : []),

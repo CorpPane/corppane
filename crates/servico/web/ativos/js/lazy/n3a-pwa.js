@@ -343,6 +343,7 @@ function iniciarMelhoriasVisuais() {
   import('./n3a-lembrete.js').then((m) => m.ligarCasca(), () => {});
   import('./n3a-caixa.js').then((m) => m.envolverCaixa(), () => {});
   import('./mesa-chefe.js').then((m) => m.ligarMesaChefe(), () => {});
+  import('./topo-mais.js').then((m) => m.ligarTopoMais(), () => {});
 }
 
 export async function iniciarPwa() {

@@ -3011,7 +3011,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/config.css",
-        "e8b69cf89ec389cd54348da51b892f1666322f4a6d2e3d9715bd7c054bb10a52",
+        "b3d4a80a2f0de131ac8a49bef7ca8f7c6563d95f974fc906d94c116056d8a584",
     ),
     (
         "ativos/css/lazy/conversa-simples.css",
@@ -3131,7 +3131,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/paleta-ambar.css",
-        "ebf51bd53057df379a1ee4b3f66ca973a061176315bd900e121f67b64fe792fc",
+        "b9dabc392fc00863da86d506bd2e815467cf11e49ff45f4735d4493d88a37fe7",
     ),
     (
         "ativos/css/lazy/paleta-contraste.css",
@@ -3143,7 +3143,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/paleta-matrix.css",
-        "c63df8e033263d328bf9e879da0da9a7e1fd4f6fa3893e8d5423f900d84c346f",
+        "24d993c3b53138164243c3ef16aff73c81596f09edc2faf4913dad057314377a",
     ),
     (
         "ativos/css/lazy/paleta-neutro.css",
@@ -3299,7 +3299,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/config.js",
-        "d588542cca8d73fa019c7e40fdb3468a50f8e458ce4048a1579c2c9ea990f3df",
+        "ec1456edcb640b7e0a3e7112b05018e93fbca1e5c85fa7083d26128b5e9105c2",
     ),
     (
         "ativos/js/lazy/conversa-simples.js",
@@ -3455,7 +3455,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
-        "e38c5b265a1d01afec21a9d8b1764b2dae6daf90af288b0ec50100791b607851",
+        "594f21be4a5a60a21ef7ad79627cfc42cb9ee203fcf179f49bc538627a01cf42",
     ),
     (
         "ativos/js/lazy/n3a-sessao-filhas.js",
@@ -3686,6 +3686,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
         "cf8741db8028e045fe0579618781496f32115113765d7f29796207d504756cca",
     ),
     (
+        "ativos/js/lazy/topo-mais.js",
+        "d45cd8e8f7867cd9ba259aeffd43cf55d2a0db0450fba3d97536327716e4936c",
+    ),
+    (
         "ativos/js/lazy/tt-nucleo.js",
         "ea362b27d3e0ce9b9e21822b641100e0bf9bd776cef48e3a4ebf3208aa3b969b",
     ),
@@ -3699,7 +3703,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/main.js",
-        "641a1ed0bafb554c6b7a5108f3280854a41e8de5e6738093a62a78351ea95aea",
+        "73a4bbfd234b130936092f61daaf54d792ff980397e9bc91a6637bed908726bb",
     ),
     (
         "ativos/js/multiAgente.js",
@@ -3727,7 +3731,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/tema.js",
-        "5226a6e8ec5a7cc23e2a8b60998c286a904cb74595f450cdb6b623f7c4311889",
+        "e7a65b1a602bee5018f3ffd2e3543fd45eb45499b5598817f2967f3df8dbc3ea",
     ),
     (
         "ativos/js/util.js",

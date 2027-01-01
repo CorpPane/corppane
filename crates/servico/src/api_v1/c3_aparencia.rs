@@ -73,8 +73,8 @@ pub const PALETAS_VERIFICADAS: [&str; 10] = [
 /// Paleta padrão quando `aparencia_instancia` ainda não tem linha gravada.
 pub const PALETA_PADRAO: &str = "grade";
 
-/// Matiz padrão ("Ultramar") da paleta `grade` (`scripts/gerar-aparencia.mjs`).
-pub const MATIZ_PADRAO_GRADE: u16 = 268;
+/// Matiz padrão ("Violeta") da paleta `grade` (`scripts/gerar-aparencia.mjs`).
+pub const MATIZ_PADRAO_GRADE: u16 = 285;
 
 /// Sub-roteador com as rotas deste módulo.
 pub fn rotas() -> Router<Arc<Srv>> {
