@@ -173,7 +173,7 @@
   min-height: 26px;
   cursor: pointer;
   color: var(--texto-2);
-  font-size: 12px;
+  font-size: var(--t-apoio);
   line-height: 1.25;
   list-style: none;
 }
@@ -391,7 +391,7 @@
 .caixa-item-texto {
   margin: 0;
   color: var(--texto);
-  font-size: var(--t-texto);
+  font-size: var(--t-corpo);
   overflow-wrap: anywhere;
 }
 
@@ -509,7 +509,7 @@
     min-height: 36px;
     height: 36px;
     padding: 0 7px;
-    font-size: 12px;
+    font-size: var(--t-apoio);
     white-space: nowrap;
   }
 
@@ -573,6 +573,37 @@
 }
 
 @media (max-width: 720px), (pointer: coarse) {
+  .compor.caixa-modo-roteado .compor-controles > .botao:is([data-acao="anexar"], [data-acao="ditar"], [data-acao="inserir-segredo"], [data-acao="abrir-ideias"], [data-acao="agendar"]) {
+    flex: none;
+    width: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    height: 44px;
+    padding: 0;
+    gap: 0;
+    font-size: 0;
+  }
+
+  .compor.caixa-modo-roteado .compor-controles > .botao[data-acao="compor-opcoes"] {
+    flex: none;
+    min-width: 0;
+    min-height: 44px;
+    height: 44px;
+    padding: 0 10px;
+    font-size: var(--t-apoio);
+    white-space: nowrap;
+  }
+
+  .compor.caixa-modo-roteado .compor-enviar > .botao[data-acao="mandar-pedido"] {
+    min-height: 44px;
+    height: 44px;
+    min-width: 44px;
+    padding: 0 12px;
+    gap: 4px;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+
   .caixa-orq-escolhas {
     flex-basis: 100%;
   }
@@ -581,14 +612,14 @@
     flex: 1 1 100%;
     flex-wrap: wrap;
     padding: 4px 8px;
-    min-height: 40px;
+    min-height: 44px;
   }
 
   .caixa-orq-sel,
   .caixa-orq-sel-esforco {
     flex: 1 1 130px;
     max-width: none;
-    min-height: 40px;
+    min-height: 44px;
     font-size: 16px;
   }
 
@@ -598,7 +629,7 @@
   }
 
   .caixa-orq-forcar {
-    min-height: 40px;
+    min-height: 44px;
     padding: 0 10px;
   }
 
@@ -609,23 +640,23 @@
   }
 
   .caixa-ajustes > summary {
-    min-height: 28px;
-    padding: 2px 0;
+    min-height: 44px;
+    padding: 4px 0;
   }
 
   .caixa-ajustes-chk {
-    min-height: 40px;
+    min-height: 44px;
   }
 
   .caixa-ajustes-campo .campo {
     font-size: 16px;
-    min-height: 40px;
+    min-height: 44px;
   }
 
   .caixa-quando-cab .botao,
   .caixa-agendou .botao,
   .caixa-item-acoes .botao {
-    min-height: 40px;
+    min-height: 44px;
   }
 }
 

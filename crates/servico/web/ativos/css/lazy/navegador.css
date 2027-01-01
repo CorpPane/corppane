@@ -323,21 +323,28 @@
 
   .nav-barra .botao,
   .nav-controles .botao,
+  .nav-subabas .botao,
   .nav-mob-barra .botao,
   .nav-seg-bt {
-    min-height: 40px;
-    min-width: 40px;
+    min-height: 44px;
+    min-width: 44px;
   }
 
   .nav-url,
   .nav-perfil,
   .nav-mob-tec-input {
     font-size: 16px;
-    min-height: 40px;
+    min-height: 44px;
   }
 
   .nav-perfil {
     max-width: 100%;
     flex: 1 1 160px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nav-seg-bt {
+    transition: none;
   }
 }

@@ -1,0 +1,163 @@
+/* Sistema único de animações e micro-interações do CorpPane (lazy, 0 B na Faixa 1).
+   GPU-only (transform/opacity), compatível com CSP style-src 'self' e iOS 16+ (sem @starting-style
+   ou interpolate-size obrigatórios). Usa tokens de :root em app.css; @keyframes cp-gira mora em app.css. */
+
+@keyframes cp-entrar-baixo {
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes cp-entrar-escala {
+  from { opacity: 0; transform: scale(0.96); }
+  to   { opacity: 1; transform: scale(1); }
+}
+
+@keyframes cp-sair-baixo {
+  from { opacity: 1; transform: translateY(0); }
+  to   { opacity: 0; transform: translateY(8px); }
+}
+
+@keyframes cp-pulso-vivo {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50%      { opacity: 0.42; transform: scale(0.88); }
+}
+
+@keyframes cp-pop {
+  0%   { transform: scale(0.86); }
+  65%  { transform: scale(1.06); }
+  100% { transform: scale(1); }
+}
+
+@keyframes cp-brilho {
+  from { opacity: 0.52; }
+  to   { opacity: 1; }
+}
+
+/* ---------- Accordion compatível com iOS 16+ (grid-template-rows: 0fr → 1fr) ---------- */
+.cp-acordeao {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows var(--dur-base) var(--curva-sai), opacity var(--dur-rapido) var(--curva-sai);
+}
+
+.cp-acordeao[data-aberto="1"],
+.cp-acordeao.aberto {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.cp-acordeao > .cp-acordeao-corpo {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* ---------- Popovers, menus, folhas, modais e toasts ---------- */
+.menu:not([hidden]),
+.menu-ctx,
+.pop-maquinas:not([hidden]),
+.abas-pop:not([hidden]),
+.n3a-troca-pop:not([hidden]) {
+  animation: cp-entrar-escala var(--dur-rapido) var(--curva-sai);
+}
+
+.menu-ctx[data-anc-x="esq"][data-anc-y="cima"] { transform-origin: top left; }
+.menu-ctx[data-anc-x="dir"][data-anc-y="cima"] { transform-origin: top right; }
+.menu-ctx[data-anc-x="esq"][data-anc-y="baixo"] { transform-origin: bottom left; }
+.menu-ctx[data-anc-x="dir"][data-anc-y="baixo"] { transform-origin: bottom right; }
+
+.mais-folha:not([hidden]),
+.n3a-folha:not([hidden]) {
+  animation: cp-entrar-baixo var(--dur-base) var(--curva-drawer);
+}
+
+dialog[open] {
+  animation: cp-entrar-escala var(--dur-base) var(--curva-sai);
+}
+
+.mais-folha.saindo,
+.n3a-folha.saindo,
+.aviso-flutua.saindo,
+[data-saindo="1"] {
+  animation: cp-sair-baixo var(--dur-saida) var(--curva-sai) forwards;
+  pointer-events: none;
+}
+
+/* ---------- Entrada de item novo em listas e micro-feedbacks ---------- */
+[data-novo="1"] {
+  animation: cp-entrar-baixo var(--dur-base) var(--curva-sai);
+}
+
+.cp-vivo,
+.n3b-led.vez,
+.n3a-filha-dot[data-est="trabalhando"],
+.n3a-filha-dot[data-est="rodando"] {
+  animation: cp-pulso-vivo var(--dur-vivo) var(--curva-sai) infinite;
+}
+
+.cp-brilho,
+.esqueleto-item {
+  animation: cp-brilho 1.6s var(--curva-sai) infinite alternate;
+}
+
+.botao:active:not(:disabled),
+.chip:active:not(:disabled),
+.sub-aba:active,
+.mob-nav-bt:active {
+  transform: scale(0.97);
+  transition: transform var(--dur-micro) var(--curva-sai);
+}
+
+[data-copiado="1"],
+.contador-vez.mudou {
+  animation: cp-pop var(--dur-base) var(--curva-mola);
+}
+
+.inicial .marca-simbolo {
+  animation: cp-brilho 1.6s var(--curva-sai) infinite alternate;
+}
+
+@media (max-width: 720px) {
+  .menu-ctx,
+  .n3a-troca-pop:not([hidden]),
+  dialog[open] {
+    transform-origin: bottom center;
+    animation: cp-entrar-baixo var(--dur-base) var(--curva-drawer);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cp-acordeao,
+  .botao:active:not(:disabled),
+  .chip:active:not(:disabled),
+  .sub-aba:active,
+  .mob-nav-bt:active {
+    transition: none;
+    transform: none;
+  }
+
+  .menu:not([hidden]),
+  .menu-ctx,
+  .pop-maquinas:not([hidden]),
+  .abas-pop:not([hidden]),
+  .n3a-troca-pop:not([hidden]),
+  .mais-folha:not([hidden]),
+  .n3a-folha:not([hidden]),
+  .mais-folha.saindo,
+  .n3a-folha.saindo,
+  dialog[open],
+  .aviso-flutua.saindo,
+  [data-novo="1"],
+  [data-saindo="1"],
+  [data-copiado="1"],
+  .contador-vez.mudou,
+  .cp-vivo,
+  .cp-brilho,
+  .esqueleto-item,
+  .n3b-led.vez,
+  .n3a-filha-dot[data-est="trabalhando"],
+  .n3a-filha-dot[data-est="rodando"],
+  .inicial .marca-simbolo {
+    animation: none;
+  }
+}

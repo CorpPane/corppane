@@ -45,34 +45,44 @@ dialog.n3b-dlg-midia .dlg { width: min(1100px, calc(100vw - 16px)); }
 .n3b-g-filtro[aria-pressed="true"] { border-color: var(--foco); background: var(--marca-suave); color: var(--texto); font-weight: 650; }
 .n3b-cat-selo { gap: 6px; }
 .n3b-g-chip { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex: none; }
+:root {
+  --n3b-g0: #1d4ed8;
+  --n3b-g3: #b91c1c;
+  --n3b-g4: #6d28d9;
+}
+:root[data-tema="escuro"] {
+  --n3b-g0: #60a5fa;
+  --n3b-g3: #f87171;
+  --n3b-g4: #c4b5fd;
+}
 .n3b-grafo-palco {
-  border: 1px solid #2b2924; border-radius: var(--raio-3);
-  background: radial-gradient(circle, rgba(255, 255, 255, 0.08) 1px, transparent 1px) 0 0 / 18px 18px, #11100e;
+  border: 1px solid var(--linha); border-radius: var(--raio-3);
+  background: radial-gradient(circle, color-mix(in srgb, var(--linha-campo) 45%, transparent) 1px, transparent 1px) 0 0 / 18px 18px, var(--campo);
   overflow: hidden;
 }
 .n3b-grafo { display: block; width: 100%; height: auto; max-height: 440px; }
-.n3b-g-aresta { stroke: #4b473f; stroke-width: 1.2; transition: opacity 120ms ease-out, stroke 120ms ease-out; }
+.n3b-g-aresta { stroke: var(--linha-botao); stroke-width: 1.2; transition: opacity 120ms ease-out, stroke 120ms ease-out; }
 .n3b-g-aresta.indireta { stroke-dasharray: 4 3; opacity: 0.55; }
-.n3b-g-aresta.ativa { stroke: var(--vez); stroke-width: 2; opacity: 1; }
+.n3b-g-aresta.ativa { stroke: var(--vez-led); stroke-width: 2; opacity: 1; }
 .n3b-g-aresta.esmaecido { opacity: 0.14; }
 .n3b-g-no { cursor: pointer; transition: opacity 120ms ease-out; }
 .n3b-g-no.esmaecido { opacity: 0.22; }
-.n3b-g-no circle { stroke: #11100e; stroke-width: 2; }
-.n3b-g-no text { fill: #e7e4de; font-size: 11px; }
-.n3b-g-no:hover circle, .n3b-g-no.foco circle, .n3b-g-no.ativo circle { stroke: var(--vez); stroke-width: 3; }
-.t-0 circle, .n3b-g-chip.t-0 { fill: #60a5fa; background: #60a5fa; }
+.n3b-g-no circle { stroke: var(--campo); stroke-width: 2; }
+.n3b-g-no text { fill: var(--texto); font-size: 13px; }
+.n3b-g-no:hover circle, .n3b-g-no.foco circle, .n3b-g-no.ativo circle { stroke: var(--vez-led); stroke-width: 3; }
+.t-0 circle, .n3b-g-chip.t-0 { fill: var(--n3b-g0); background: var(--n3b-g0); }
 .t-1 circle, .n3b-g-chip.t-1 { fill: var(--ok); background: var(--ok); }
-.t-2 circle, .n3b-g-chip.t-2 { fill: var(--vez); background: var(--vez); }
-.t-3 circle, .n3b-g-chip.t-3 { fill: #f87171; background: #f87171; }
-.t-4 circle, .n3b-g-chip.t-4 { fill: #c4b5fd; background: #c4b5fd; }
-.t-5 circle, .n3b-g-chip.t-5 { fill: #a5a4a2; background: #a5a4a2; }
+.t-2 circle, .n3b-g-chip.t-2 { fill: var(--vez-led); background: var(--vez-led); }
+.t-3 circle, .n3b-g-chip.t-3 { fill: var(--n3b-g3); background: var(--n3b-g3); }
+.t-4 circle, .n3b-g-chip.t-4 { fill: var(--n3b-g4); background: var(--n3b-g4); }
+.t-5 circle, .n3b-g-chip.t-5 { fill: var(--apagado); background: var(--apagado); }
 .n3b-grafo-inspetor {
   display: flex; flex-direction: column; gap: 8px; padding: 12px 14px;
   border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--painel);
   box-shadow: var(--sombra-cartao);
 }
 .n3b-insp-cab { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: var(--t-apoio); }
-.n3b-insp-tit { margin: 0; font-size: var(--t-sub); }
+.n3b-insp-tit { margin: 0; font-size: var(--t-h2); }
 .n3b-insp-resumo, .n3b-insp-cam { margin: 0; overflow-wrap: anywhere; }
 .n3b-insp-ligs { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: var(--t-apoio); }
 .n3b-mem-feed {
@@ -118,6 +128,9 @@ dialog.n3b-dlg-midia .dlg { width: min(1100px, calc(100vw - 16px)); }
   .mid-grade { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 720px), (pointer: coarse) {
-  .n3b-wiki-link, .n3b-g-filtro { min-height: 40px; display: inline-flex; align-items: center; }
+  .n3b-wiki-link, .n3b-g-filtro { min-height: 44px; display: inline-flex; align-items: center; }
   .n3b-mem-quando { margin-left: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .n3b-g-aresta, .n3b-g-no { transition: none; }
 }

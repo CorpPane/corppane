@@ -78,8 +78,8 @@
 .n3b-sem-decl .n3b-link-conv {
   background: transparent;
   color: var(--marca-texto);
-  border: 1px solid var(--borda-suave, transparent);
-  border-radius: var(--raio-p, var(--raio-1, 6px));
+  border: 1px solid transparent;
+  border-radius: var(--raio-1);
   padding: 4px 8px;
   flex: 0 0 auto;
   white-space: nowrap;

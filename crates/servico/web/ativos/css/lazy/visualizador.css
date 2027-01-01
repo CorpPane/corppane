@@ -20,7 +20,7 @@ dialog.vz-dlg .dlg-rodape .botao { min-height: 40px; font-size: var(--t-corpo); 
   background: var(--campo); border: 1px solid var(--linha); border-radius: var(--raio-2);
 }
 .vz-palco:focus { outline: none; }
-.vz-palco:focus-visible { outline: 2px solid var(--linha); outline-offset: 2px; }
+.vz-palco:focus-visible { outline: 2px solid var(--foco); outline-offset: 2px; }
 .vz-palco[data-tipo="markdown"], .vz-palco[data-tipo="texto"] { place-items: stretch; background: var(--painel); }
 .vz-palco[data-tipo="video"] { background: #000; }
 

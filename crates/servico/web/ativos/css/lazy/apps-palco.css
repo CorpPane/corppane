@@ -227,3 +227,9 @@
     max-width: 220px;
   }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .tela-chip-bt {
+    transition: none;
+  }
+}

@@ -47,7 +47,7 @@
 .px-proto {
   text-transform: uppercase;
   font-family: var(--f-mono);
-  font-size: 11px;
+  font-size: var(--t-apoio);
   letter-spacing: 0.03em;
 }
 
@@ -76,7 +76,7 @@
 
 .px-portas-extra {
   font-family: var(--f-mono);
-  font-size: 11px;
+  font-size: var(--t-apoio);
   color: var(--apagado);
 }
 
@@ -111,7 +111,7 @@
 }
 
 .px-copy-rot {
-  font-size: 11px;
+  font-size: var(--t-apoio);
   color: var(--apagado);
   text-transform: uppercase;
   letter-spacing: 0.03em;

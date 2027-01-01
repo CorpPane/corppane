@@ -45,7 +45,7 @@
 .n3b-sec { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .n3b-sec-cab { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
 .n3b-sec-cab h2 { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
-.n3b-pre { margin: 0; padding: 10px 12px; max-width: 100%; min-width: 0; max-height: 360px; overflow: auto; border: 1px solid var(--linha); border-radius: var(--raio-1); background: var(--campo); font: 12.5px/1.55 var(--f-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.n3b-pre { margin: 0; padding: 10px 12px; max-width: 100%; min-width: 0; max-height: 360px; overflow: auto; border: 1px solid var(--linha); border-radius: var(--raio-1); background: var(--campo); font: 13px/1.55 var(--f-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .n3b-pre:focus-visible { outline: 2px solid var(--foco); outline-offset: 2px; }
 .n3b-trecho { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; color: var(--texto-2, var(--apagado)); font-size: var(--t-apoio); min-width: 0; overflow-wrap: anywhere; }
 .n3b-tem-oculto .u-oculto { margin: 0 1px; }
@@ -80,8 +80,8 @@ button.n3b-link-conv,
   min-width: 0;
   min-height: var(--alt-p);
   padding: 4px 8px;
-  border: 1px solid var(--borda-suave, transparent);
-  border-radius: var(--raio-p, var(--raio-1, 6px));
+  border: 1px solid transparent;
+  border-radius: var(--raio-1);
   background: transparent;
   color: var(--marca-texto);
   font: inherit;
