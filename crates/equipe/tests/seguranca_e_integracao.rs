@@ -1822,9 +1822,9 @@ async fn troca_automatica_benchmarks_promove_soltas_preserva_fixados_e_reconcili
     .await?;
 
     // 3. Boards Kaggle:
-    //    - frontend_ui: gpt-6-astra lidera Landing Page Arena (Elo 1680), opus tem Elo 1560,
-    //      gpt-6.3-astra só tem FACTS Multimodal (sem Elo) -> líder real da medição em frontend_ui
-    //      é gpt-6-astra (pelo critério Elo+Score), NÃO gpt-6.3-astra!
+    //    - frontend_ui: gpt-6-astra lidera Landing Page Arena (Elo 1680 vs opus 1560),
+    //      gpt-6.3-astra só aparece sozinho em FACTS Multimodal -> após efeito fixo por placar,
+    //      gpt-6-astra vence por score calibrado!
     //    - backend_sql / arquitetura: gemini-4-neon supera fable no SWE-bench Pro HARD-51.
     let mut boards = std::collections::HashMap::new();
     boards.insert(
@@ -1927,7 +1927,7 @@ async fn troca_automatica_benchmarks_promove_soltas_preserva_fixados_e_reconcili
     .await?;
     assert_eq!(n_audit, 1);
 
-    // 4. Soltar frontend_ui mantém os dados do Kaggle e promove gpt-6-astra (Elo 1680) imediatamente
+    // 4. Soltar frontend_ui mantém os dados do Kaggle e promove gpt-6-astra imediatamente
     svc.definir_benchmark_manual(
         &p,
         "frontend_ui",
@@ -1951,7 +1951,7 @@ async fn troca_automatica_benchmarks_promove_soltas_preserva_fixados_e_reconcili
     assert_eq!(front_solto.ranking[0].entrada.fixado, None);
 
     // 5. Modo manual: fixa opus de volta em frontend_ui, desliga automático, sincroniza e verifica
-    //    que a proposta gerada é consistente (gpt-6-astra por Elo, NÃO gpt-6.3-astra sem Elo)
+    //    que a proposta gerada é consistente (gpt-6-astra pelo score calibrado)
     //    e que aceitar a proposta limpa o fixado antigo!
     svc.definir_benchmark_manual(
         &p,
@@ -1989,7 +1989,7 @@ async fn troca_automatica_benchmarks_promove_soltas_preserva_fixados_e_reconcili
         .ok_or("frontend_ui ausente")?;
     assert_eq!(
         front_prop.proposta_modelo, "codex/gpt-6-astra",
-        "proposta de frontend_ui deve seguir o critério de Elo da especialidade"
+        "proposta de frontend_ui deve seguir o critério unificado de score da especialidade"
     );
 
     svc.resolver_proposta_benchmark(&p, "frontend_ui", true, t0 + 520)
