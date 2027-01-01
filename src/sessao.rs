@@ -1849,6 +1849,10 @@ struct Sessao {
     modelo_efetivo_turno: Option<String>,
     /// C12-13.5: acumulador limitado (4 KiB) do texto do agente no turno atual para classificação canônica.
     texto_turno_buf: String,
+    /// Acumulador limitado (4 KiB) apenas do texto do agente emitido após a última ferramenta do turno:
+    /// quando a CLI bate na cota no meio de um turno com ferramentas e texto prévio, o aviso final
+    /// `⚠ Individual quota reached...` fica isolado aqui.
+    texto_pos_ferramenta_buf: String,
     /// C12-13.5 / TC12-08: ferramentas concluídas no turno atual (impede falso positivo sem erro RPC).
     ferramentas_concluidas_turno: u32,
     /// Evita emissão duplicada de `limite` / `conta.estado` no mesmo turno.
@@ -4071,6 +4075,7 @@ fn iniciar_ator_com(
         ultimo_check_log: None,
         modelo_efetivo_turno,
         texto_turno_buf: String::new(),
+        texto_pos_ferramenta_buf: String::new(),
         ferramentas_concluidas_turno: 0,
         bloqueio_classificado_turno: false,
         proxima_leitura_uso,
@@ -6258,6 +6263,7 @@ impl Sessao {
                 .and_then(|o| o.atual)
         });
         self.texto_turno_buf.clear();
+        self.texto_pos_ferramenta_buf.clear();
         self.ferramentas_concluidas_turno = 0;
         self.bloqueio_classificado_turno = false;
         self.turno = Some(TurnoVivo {
@@ -8517,6 +8523,7 @@ impl Sessao {
                 .and_then(|o| o.atual)
         });
         self.texto_turno_buf.clear();
+        self.texto_pos_ferramenta_buf.clear();
         self.ferramentas_concluidas_turno = 0;
         self.bloqueio_classificado_turno = false;
         self.sincronizar_estado_maquina();
@@ -8640,24 +8647,27 @@ impl Sessao {
             .and_then(|a| a.log_sessao.as_ref())
             .and_then(|l| l.ler_fatia_turno().ok())
             .unwrap_or_default();
+        let texto_para_classificar = if self.ferramentas_concluidas_turno > 0 {
+            self.texto_pos_ferramenta_buf.as_str()
+        } else {
+            self.texto_turno_buf.as_str()
+        };
         let mut classif = classificador::classificar(&EntradaClassificacao {
             em_replay,
             erro_rpc_codigo: erro_rpc.map(|e| e.codigo),
             erro_rpc_mensagem: erro_rpc.map(|e| e.mensagem.as_str()),
             erro_rpc_dados: erro_rpc.and_then(|e| e.dados.as_ref()),
-            texto_turno: &self.texto_turno_buf,
+            texto_turno: texto_para_classificar,
             fatia_log_turno: &fatia_log,
             ferramentas_concluidas_turno: self.ferramentas_concluidas_turno,
         });
         if matches!(classif, ClassificacaoTurno::Nenhuma) && !em_replay {
             let rpc_fallback = if let Some(err) = erro_rpc {
                 classificar_erro_rpc_acp(err)
-            } else if self.ferramentas_concluidas_turno == 0
-                && mensagem_aviso_erro_turno_isolada(&self.texto_turno_buf)
-            {
+            } else if mensagem_aviso_erro_turno_isolada(texto_para_classificar) {
                 let sint = ErroTurnoRpc {
                     codigo: -32603,
-                    mensagem: self.texto_turno_buf.trim().to_owned(),
+                    mensagem: texto_para_classificar.trim().to_owned(),
                     dados: None,
                 };
                 classificar_erro_rpc_acp(&sint)
@@ -8667,7 +8677,7 @@ impl Sessao {
             if let Some(c_acp) = rpc_fallback {
                 let texto_erro_volta = erro_rpc
                     .map(|e| e.mensagem.as_str())
-                    .unwrap_or(self.texto_turno_buf.trim());
+                    .unwrap_or(texto_para_classificar.trim());
                 let volta_em =
                     parsear_volta_reset_texto(texto_erro_volta, time::OffsetDateTime::now_utc());
                 classif = match c_acp {
@@ -9016,6 +9026,7 @@ impl Sessao {
         }
         self.modelo_efetivo_turno = None;
         self.texto_turno_buf.clear();
+        self.texto_pos_ferramenta_buf.clear();
         self.ferramentas_concluidas_turno = 0;
         self.bloqueio_classificado_turno = false;
         // C12-14.2: leitura pós-turno `/usage` quando habilitada na tabela (respeita taxa 1/30 s).
@@ -10125,18 +10136,23 @@ impl Sessao {
                     Some(&t2.id),
                     json!({"tipo": "agente", "de": "agente", "texto": texto_aviso}),
                 ));
-            } else if self.ferramentas_concluidas_turno == 0
-                && mensagem_aviso_erro_turno_isolada(&self.texto_turno_buf)
-            {
-                let sint = ErroTurnoRpc {
-                    codigo: -32603,
-                    mensagem: self.texto_turno_buf.trim().to_owned(),
-                    dados: None,
+            } else {
+                let texto_aviso_turno = if self.ferramentas_concluidas_turno > 0 {
+                    self.texto_pos_ferramenta_buf.as_str()
+                } else {
+                    self.texto_turno_buf.as_str()
                 };
-                if let Some(classif) = classificar_erro_rpc_acp(&sint) {
-                    motivo_parada_acp =
-                        Some(self.emitir_classificacao_rpc_acp(&t2.id, classif, &mut evs));
-                    d["motivo"] = json!("recusa");
+                if mensagem_aviso_erro_turno_isolada(texto_aviso_turno) {
+                    let sint = ErroTurnoRpc {
+                        codigo: -32603,
+                        mensagem: texto_aviso_turno.trim().to_owned(),
+                        dados: None,
+                    };
+                    if let Some(classif) = classificar_erro_rpc_acp(&sint) {
+                        motivo_parada_acp =
+                            Some(self.emitir_classificacao_rpc_acp(&t2.id, classif, &mut evs));
+                        d["motivo"] = json!("recusa");
+                    }
                 }
             }
         }
@@ -10149,6 +10165,7 @@ impl Sessao {
         self.d.turno = None;
         self.d.turno_prompt = None;
         self.texto_turno_buf.clear();
+        self.texto_pos_ferramenta_buf.clear();
         self.ferramentas_concluidas_turno = 0;
         self.bloqueio_classificado_turno = false;
         self.negadas.clear();
@@ -10217,19 +10234,20 @@ impl Sessao {
                 {
                     return;
                 }
-                if de == "agente"
-                    && (self.maquina.is_some() || self.turno.is_some())
-                    && self.texto_turno_buf.len() < 4096
-                {
-                    let restante = 4096usize.saturating_sub(self.texto_turno_buf.len());
-                    if texto.len() <= restante {
-                        self.texto_turno_buf.push_str(&texto);
-                    } else {
-                        let mut corte = restante;
-                        while corte > 0 && !texto.is_char_boundary(corte) {
-                            corte -= 1;
+                if de == "agente" && (self.maquina.is_some() || self.turno.is_some()) {
+                    for buf in [&mut self.texto_turno_buf, &mut self.texto_pos_ferramenta_buf] {
+                        if buf.len() < 4096 {
+                            let restante = 4096usize.saturating_sub(buf.len());
+                            if texto.len() <= restante {
+                                buf.push_str(&texto);
+                            } else {
+                                let mut corte = restante;
+                                while corte > 0 && !texto.is_char_boundary(corte) {
+                                    corte -= 1;
+                                }
+                                buf.push_str(&texto[..corte]);
+                            }
                         }
-                        self.texto_turno_buf.push_str(&texto[..corte]);
                     }
                 }
                 let espontaneo = self.turno.is_none();
@@ -10505,6 +10523,9 @@ impl Sessao {
         let estado = f
             .estado
             .unwrap_or(if f.nova { "pendente" } else { "rodando" });
+        if self.maquina.is_some() || self.turno.is_some() {
+            self.texto_pos_ferramenta_buf.clear();
+        }
         if estado == "concluida" && self.maquina.is_some() {
             self.ferramentas_concluidas_turno = self.ferramentas_concluidas_turno.saturating_add(1);
         }
@@ -10673,6 +10694,7 @@ mod testes {
             ultimo_check_log: None,
             modelo_efetivo_turno: None,
             texto_turno_buf: String::new(),
+            texto_pos_ferramenta_buf: String::new(),
             ferramentas_concluidas_turno: 0,
             bloqueio_classificado_turno: false,
             proxima_leitura_uso: None,

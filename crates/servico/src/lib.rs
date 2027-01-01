@@ -117,6 +117,7 @@ pub mod ferramentas;
 pub mod filtros_revisao_rotas;
 pub mod gasto;
 pub mod gasto_semanal;
+pub mod handoff;
 pub mod i2_comum;
 pub mod i2_manutencao;
 pub mod importar_redb;
@@ -158,6 +159,7 @@ pub mod shell_rapido_rotas;
 pub mod subir_v1;
 pub mod terminal;
 pub mod teto_script;
+pub mod troca_agente;
 pub mod util;
 pub mod voz;
 pub mod web;
@@ -875,6 +877,7 @@ pub fn montar_app(srv: Arc<Srv>, dominio: Option<Arc<nucleo::NucleoDominio>>) ->
         let _ = n.vinculo_servidores.set(Arc::downgrade(&srv));
         let _ = n.vinculo_colab.set(Arc::downgrade(&srv));
         let _ = n.vinculo_proxies.set(Arc::downgrade(&srv));
+        let _ = n.vinculo_publicados.set(Arc::downgrade(&srv));
     }
     let base = api::rotas(srv.clone());
     let porta = srv.clone();

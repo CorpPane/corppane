@@ -2983,6 +2983,76 @@ async fn r2_a5_a8_a10_a11_m10_m11_m12_b4_regressao_c2() {
     .unwrap();
     assert_eq!(est_a11_pos, "aviso_80");
 
+    // Caso real Antigravity (agy-8c26, 31/12/2026): `erro_turno` semanal vigente NÃO pode ser
+    // derrubado por `leitura_uso` posterior que reporta 99.1% na mesma janela ainda bloqueada.
+    amb.emitir_evento(
+        "no-ana",
+        json!({
+            "nome": "limite",
+            "dados": {
+                "perfil": "p-r2-prim",
+                "tipo": "limitado_semanal",
+                "grupo_cota": "gemini",
+                "uso_pct": 100.0,
+                "volta_em": agora + 135 * 3600,
+                "medido_em": agora + 20,
+                "fonte": "erro_turno"
+            }
+        }),
+    )
+    .await;
+    amb.emitir_evento(
+        "no-ana",
+        json!({
+            "nome": "limite",
+            "dados": {
+                "perfil": "p-r2-prim",
+                "tipo": "uso",
+                "grupo_cota": "gemini",
+                "janela": "semanal",
+                "uso_pct": 99.1,
+                "volta_em": agora + 135 * 3600,
+                "medido_em": agora + 30,
+                "fonte": "leitura_uso"
+            }
+        }),
+    )
+    .await;
+    let (est_99, fonte_99): (String, String) = sqlx::query_as(
+        "SELECT estado_grupo, fonte_ultima_marca FROM agentes_cotas_estado WHERE conta_id = 'ct_r2_prim' AND grupo_cota = 'gemini'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(est_99, "limitado_semanal", "99.1% não comprova reset de erro_turno semanal");
+    assert_eq!(fonte_99, "erro_turno", "fonte_ultima_marca permanece erro_turno");
+
+    // Folga real (< 95%) após `marca_erro_em` volta a limpar `limitado_semanal`
+    // (como `5h` já estava em 85%, o estado resultante é `aviso_80`, não mais limitado).
+    amb.emitir_evento(
+        "no-ana",
+        json!({
+            "nome": "limite",
+            "dados": {
+                "perfil": "p-r2-prim",
+                "tipo": "uso",
+                "grupo_cota": "gemini",
+                "janela": "semanal",
+                "uso_pct": 12.0,
+                "medido_em": agora + 40,
+                "fonte": "leitura_uso"
+            }
+        }),
+    )
+    .await;
+    let est_12: String = sqlx::query_scalar(
+        "SELECT estado_grupo FROM agentes_cotas_estado WHERE conta_id = 'ct_r2_prim' AND grupo_cota = 'gemini'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(est_12, "aviso_80");
+
     // --- M10(1): `credito_aparte` em modelo com grupo em `aviso_80` emite `estado_grupo = "aviso_80"` (não `"livre"`) ---
     amb.emitir_evento(
         "no-ana",

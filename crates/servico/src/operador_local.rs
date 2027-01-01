@@ -44,6 +44,7 @@
 //! | `app acessos` | `--app --pessoas p=papel[:custom][,…]` | `c4_apps::acessos_pelo_operador` → `efetivar_acessos_app`, o miolo de `PUT /apps/{app}/acessos` (Nível 3 `apps.acessos` gerado pelo operador, mesmo `alvo`); `--acesso-padrao` e `--palco-liberado` dão `501` como a rota |
 //! | `publicado ligar\|desligar` | `--slug` | `c4_apps::ligar_publicado_pelo_operador` → `conferir_ligar` + `efetivar_ligar_publicado` de `POST /publicados/{slug}/ligar`, `etag` lido na hora; religar o que fica exposto (senha, público ou domínio próprio) é `409 operador.exposicao_pela_tela` |
 //! | `publicado republicar` | `--slug` | `c4_apps::republicar_pelo_operador` → `conferir_republicar` + `efetivar_republicar_publicado` de `POST /publicados/{slug}/republicar`, `etag` lido na hora |
+//! | `publicado remover` | `--slug` | `c4_apps::remover_publicado_pelo_operador` → `efetivar_remocao_publicado` de `DELETE /publicados/{slug}`; só `visibilidade = time` sem domínio próprio (`foto`/`aovivo`), preserva arquivos da área |
 //! | `rotina rodar`, `scripts rodar` | `--slug` ou `--item` (rotina), `--item` (script) | `c6_agenda::rodar_pelo_operador` → `efetivar_rodar_item`, o miolo de `POST /agenda/{rotinas,scripts}/{id}/rodar` (disparo manual A6, chave `manual:operador-…`) |
 //!
 //! `servico agentes importar …` continua valendo como apelido de `servico operar conta importar …`.
@@ -141,6 +142,7 @@ pub const USO_OPERAR: &str = "uso:
   servico operar publicado ligar|desligar --slug <slug>
       (ligar só publicado de visibilidade time sem domínio próprio; o resto é pela tela)
   servico operar publicado republicar --slug <slug>   (nova cópia da pasta de origem)
+  servico operar publicado remover --slug <slug>   (só visibilidade time sem domínio próprio; preserva arquivos da área)
   servico operar rotina rodar (--slug <slug> | --item <item_id>)
   servico operar scripts rodar --item <item_id>
   servico operar mcp-token criar --nome <nome> --escopos <lista> [--area <area_id>] [--expira-em <ms>]
@@ -480,7 +482,7 @@ async fn tratar(srv: &Arc<Srv>, pedido: &Value) -> Result<Value, ErroApi> {
             "pausar" | "ligar" | "webhook" | "rodar" | "editar"
         ) | ("app", "publicar" | "tarefas" | "parar" | "acessos")
             | ("hospedagem", "configurar")
-            | ("publicado", "criar" | "ligar" | "desligar" | "republicar")
+            | ("publicado", "criar" | "ligar" | "desligar" | "republicar" | "remover")
             | (
                 "conta",
                 "importar" | "adotar" | "pausar" | "ligar" | "remover"
@@ -619,6 +621,17 @@ async fn tratar(srv: &Arc<Srv>, pedido: &Value) -> Result<Value, ErroApi> {
         ("publicado", "republicar") => {
             let (st, _ch) = chamador_operador(srv, &p)?;
             crate::c4_apps::republicar_pelo_operador(
+                srv,
+                &st.nucleo,
+                &ator_operador(&p),
+                campo(dados, "slug")?,
+                ensaiar,
+            )
+            .await
+        }
+        ("publicado", "remover") => {
+            let (st, _ch) = chamador_operador(srv, &p)?;
+            crate::c4_apps::remover_publicado_pelo_operador(
                 srv,
                 &st.nucleo,
                 &ator_operador(&p),

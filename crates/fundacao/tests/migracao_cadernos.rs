@@ -181,11 +181,17 @@ async fn instalacao_nova_chega_na_versao_oficial_com_sementes() -> Res {
     // do Service Token Cloudflare Access no cofre em `servidores_ssh`, a 121 do motivo `'freio'`
     // em `agenda_itens.suspensa_por`, a 122 das redefinições de limite, a 123 do roteador de apps,
     // a 124 dos campos declarados no cofre, a 125 dos provedores externos de proxies (Proxy-Seller)
-    // e a 126 dos tokens de clientes externos do roteador de IA, última do núcleo.
+    // a 126 da troca inline de agente/modelo (`thread_estado`/`thread_sessoes`) e a 127 dos tokens
+    // de clientes externos do roteador de IA, última do núcleo.
     assert_eq!(
         VERSAO_ESQUEMA_NUCLEO,
         nucleo_fundacao::esquema::VERSAO_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO
     );
+    const {
+        assert!(
+            nucleo_fundacao::esquema::VERSAO_MIGRACAO_TROCA_INLINE_NUCLEO < VERSAO_ESQUEMA_NUCLEO
+        )
+    };
     const {
         assert!(
             nucleo_fundacao::esquema::VERSAO_MIGRACAO_PROXIES_PROVEDORES_NUCLEO

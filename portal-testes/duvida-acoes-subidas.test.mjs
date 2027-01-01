@@ -220,10 +220,10 @@ describe('Ações executáveis inline nas dúvidas (subidas e lotes)', () => {
     let ligada = false;
     const chamarMock = async (caminho, opts = {}) => {
       chamadas.push({ caminho, metodo: opts.metodo || 'GET' });
-      if (caminho === '/api/v1/agenda/scripts') {
+      if (caminho.startsWith('/api/v1/agenda/scripts') && (opts.metodo || 'GET') === 'GET') {
         return { dados: { scripts: [{ id: 'migrs_1ac038c4', slug: 'so-moderacao-comentarios', nome: 'Moderação de comentários', ligada, etag: 'et-1' }] } };
       }
-      if (caminho === '/api/v1/agenda/rotinas') return { dados: { rotinas: [] } };
+      if (caminho.startsWith('/api/v1/agenda/rotinas') && (opts.metodo || 'GET') === 'GET') return { dados: { rotinas: [] } };
       if (caminho.includes('/ligar')) { ligada = true; return { dados: { ok: true } }; }
       return { dados: { ok: true } };
     };
@@ -277,5 +277,81 @@ describe('Ações executáveis inline nas dúvidas (subidas e lotes)', () => {
       globalThis.fetch = fetchOrig;
       des();
     }
+  });
+
+  test('#103452: opção recomendada com "(manter só nos timers...)" pausa todos os 4 scripts; opção 2 pausa só os 2 citados; opção de migrar fica sem execução automática', async () => {
+    limparEstado();
+    estado.eu = { pessoa: 'leo', papel: 'administrador', tipo_ator: 'pessoa' };
+    const duv103452 = {
+      id: 103452,
+      pergunta: [
+        '**Os backups reais estão verdes e rodaram com sucesso hoje (`31/12`).**',
+        '1. **`backup-postgres-cruzado`** — em alarme hoje.',
+        '2. **`securo-backup`** — em alarme hoje.',
+        '3. **`so-walg-painel-ensaio`** — vai falhar amanhã.',
+        '4. **`vigia-index-lock`** — duplicado a cada min com `corppane-ops-vigia-index-lock.timer`.',
+        '**Ação:** em **Agenda › Rotinas**, desligar esses 4 itens duplicados.',
+      ].join('\n'),
+      opcoes: [
+        '(Recomendado) Desliguei os 4 duplicados na Agenda do CorpPane (manter só nos timers corppane-ops-*)',
+        'Desliguei só os 2 em alarme (backup-postgres-cruzado e securo-backup)',
+        'Migrar securo-backup pro CorpPane sem sudo (estilo crawlseo-backup) e desligar os outros 3',
+        'Manter como está por enquanto',
+      ],
+    };
+
+    const p1 = resolverPlanoOpcaoDuvida(duv103452, duv103452.opcoes[0]);
+    assert.ok(p1, 'opção 1 recomendada deve ser executável');
+    assert.equal(p1.acao, 'rotina_pausar');
+    assert.deepEqual(p1.itens.map((x) => x.slug), [
+      'backup-postgres-cruzado',
+      'securo-backup',
+      'so-walg-painel-ensaio',
+      'vigia-index-lock',
+    ]);
+
+    const p2 = resolverPlanoOpcaoDuvida(duv103452, duv103452.opcoes[1]);
+    assert.ok(p2, 'opção 2 deve ser executável apenas para os 2 alvos citados');
+    assert.equal(p2.acao, 'rotina_pausar');
+    assert.deepEqual(p2.itens.map((x) => x.slug), [
+      'backup-postgres-cruzado',
+      'securo-backup',
+    ]);
+
+    assert.equal(resolverPlanoOpcaoDuvida(duv103452, duv103452.opcoes[2]), null, 'opção mista com migração não deve executar parcialmente');
+    assert.equal(resolverPlanoOpcaoDuvida(duv103452, duv103452.opcoes[3]), null, 'manter como está não deve executar');
+
+    const pausados = [];
+    const scripts = [
+      { id: 'migrs_1', slug: 'backup-postgres-cruzado', nome: 'Backup cruzado', ligada: true, etag: 'e1' },
+      { id: 'migrs_2', slug: 'securo-backup', nome: 'Backup do Securo', ligada: true, etag: 'e2' },
+      { id: 'migrs_3', slug: 'so-walg-painel-ensaio', nome: 'Ensaio WAL-G', ligada: true, etag: 'e3' },
+      { id: 'migrs_4', slug: 'vigia-index-lock', nome: 'Vigia index.lock', ligada: true, etag: 'e4' },
+    ];
+    const chamarMock = async (caminho, opts = {}) => {
+      if (caminho.startsWith('/api/v1/agenda/scripts') && opts.metodo === 'GET') {
+        assert.match(caminho, /limite=200/, 'deve pedir limite=200 para não cortar após 50 scripts');
+        return { dados: { scripts } };
+      }
+      if (caminho.startsWith('/api/v1/agenda/rotinas') && opts.metodo === 'GET') {
+        return { dados: { rotinas: [] } };
+      }
+      if (caminho.includes('/pausar')) {
+        pausados.push(caminho);
+        return { dados: { ok: true } };
+      }
+      return { dados: { ok: true } };
+    };
+
+    const res = await executarPlanoOpcaoDuvida({ ...duv103452 }, p1, duv103452.opcoes[0], { chamarImpl: chamarMock });
+    assert.equal(res.ok, true);
+    assert.equal(res.duvidaRespondida, true);
+    assert.deepEqual(pausados, [
+      '/api/v1/agenda/scripts/migrs_1/pausar?etag_base=e1',
+      '/api/v1/agenda/scripts/migrs_2/pausar?etag_base=e2',
+      '/api/v1/agenda/scripts/migrs_3/pausar?etag_base=e3',
+      '/api/v1/agenda/scripts/migrs_4/pausar?etag_base=e4',
+    ]);
+    limparEstado();
   });
 });

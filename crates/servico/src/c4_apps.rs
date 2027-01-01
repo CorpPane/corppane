@@ -194,9 +194,10 @@ use nucleo_subir::c4::publicados::{
 };
 use nucleo_subir::c4::repositorio::{
     AlteracaoPublicado, AppHospedadoLinha, AppManualLinha, AtalhoAppLinha,
-    ERRO_PUBLICADO_ETAG_CONFLITO, EntradaAppHospedado, EntradaCriarPublicado, EntradaEmitirBilhete,
-    EntradaHospedagemConfig, EntradaIniciarPublicacaoApp, HospedagemConfigLinha, OrigemBilhete,
-    PublicacaoAppLinha, PublicadoLinha,
+    ERRO_PUBLICADO_ETAG_CONFLITO, ERRO_PUBLICADO_EXIGE_CONFIRMACAO_HUMANA, EntradaAppHospedado,
+    EntradaCriarPublicado, EntradaEmitirBilhete, EntradaHospedagemConfig,
+    EntradaIniciarPublicacaoApp, HospedagemConfigLinha, OrigemBilhete, PublicacaoAppLinha,
+    PublicadoLinha, RestricaoRemocaoPublicado,
 };
 use nucleo_subir::c4::{ERRO_ACESSO_SOMENTE_APPS, ERRO_PUBLICADO_REPUBLICAR_SO_FOTO};
 #[cfg(unix)]
@@ -5819,28 +5820,138 @@ async fn efeito_remover_publicado(
         )
         .await?;
     }
-    let agora = agora_s();
-    let removido = match nucleo
-        .c4
-        .remover_publicado(&atual.slug, &ator.pessoa, agora)
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => auditoria_pos_commit(srv, nucleo, ator, atual, agora, e).await?,
-    };
-    if !removido {
-        return Err(ErroApi::nao_encontrado("Publicado não encontrado."));
-    }
-    crate::i2_manutencao::cutucar_dreno(srv);
-    crate::c4_ponte::invalidar_dominios();
-    if atual.modo == "foto" {
-        // PUB-07: tira a cópia privada (nunca a origem na área).
-        crate::c4_estatico::apagar_fotos(srv, &atual.slug).await;
-    }
+    efetivar_remocao_publicado(
+        srv,
+        nucleo,
+        ator,
+        atual,
+        &RestricaoRemocaoPublicado::default(),
+        None,
+    )
+    .await?;
     Ok(json_resp(
         StatusCode::OK,
         json!({ "ok": true, "slug": atual.slug, "removido": true }),
     ))
+}
+
+/// Efetiva a remoção de um publicado já autorizado (`DELETE /api/v1/publicados/{slug}`,
+/// `orq_publicados(acao="apagar")` e `servico operar publicado remover`): remove a linha,
+/// revoga sessões e bilhetes, grava auditoria `c4.publicado`/`publicado.remover`, cutuca o dreno,
+/// invalida domínios da ponte e, no modo `foto`, apaga a cópia privada (`PUB-07`: nunca toca nos
+/// arquivos da área).
+async fn efetivar_remocao_publicado(
+    srv: &Srv,
+    nucleo: &NucleoDominio,
+    ator: &Ator,
+    atual: &PublicadoLinha,
+    restricao: &RestricaoRemocaoPublicado<'_>,
+    origem_auditoria: Option<&str>,
+) -> Result<(), ErroApi> {
+    let agora = agora_s();
+    let modo_removido = match nucleo
+        .c4
+        .remover_publicado_com_restricao(&atual.slug, &ator.pessoa, restricao, origem_auditoria, agora)
+        .await
+    {
+        Ok(Some(modo)) => modo,
+        Ok(None) => return Err(ErroApi::nao_encontrado("Publicado não encontrado.")),
+        Err(e) if matches!(e.status, 400 | 403 | 404 | 409 | 422 | 501) => {
+            return Err(erro_c4(e));
+        }
+        Err(e) => {
+            let ok = auditoria_pos_commit(srv, nucleo, ator, atual, origem_auditoria, agora, e)
+                .await?;
+            if !ok {
+                return Err(ErroApi::nao_encontrado("Publicado não encontrado."));
+            }
+            atual.modo.clone()
+        }
+    };
+    crate::i2_manutencao::cutucar_dreno(srv);
+    crate::c4_ponte::invalidar_dominios();
+    if modo_removido == "foto" {
+        // PUB-07: tira a cópia privada (nunca a origem na área).
+        crate::c4_estatico::apagar_fotos(srv, &atual.slug).await;
+    }
+    Ok(())
+}
+
+/// Trava de segurança para remoção sem tela (`orq_publicados` e `servico operar publicado remover`):
+/// apenas páginas internas (`visibilidade == "time"`, sem `dominio_proprio`, modos `foto`/`aovivo`)
+/// podem ser removidas sem confirmação humana Nível 3 (`PUB-12`/`C4-34`).
+fn exigir_publicado_removivel_sem_tela(atual: &PublicadoLinha) -> Result<(), ErroApi> {
+    if matches!(atual.modo.as_str(), "docker" | "porta") {
+        return Err(nao_ligado_aqui(
+            "Remover publicado docker ou porta (desligar o processo pelo ajudante)",
+        ));
+    }
+    if !matches!(atual.modo.as_str(), "foto" | "aovivo")
+        || atual.visibilidade != "time"
+        || atual.dominio_proprio.is_some()
+    {
+        return Err(ErroApi::novo(
+            403,
+            ERRO_PUBLICADO_EXIGE_CONFIRMACAO_HUMANA,
+            "Publicados públicos, com senha ou com domínio próprio exigem confirmação humana (Nível 3) pela tela.",
+            false,
+        )
+        .com_detalhes(json!({
+            "slug": atual.slug,
+            "modo": atual.modo,
+            "visibilidade": atual.visibilidade,
+            "dominio_proprio": atual.dominio_proprio,
+        })));
+    }
+    Ok(())
+}
+
+/// `servico operar publicado remover --slug <slug>`: remove publicado interno (`visibilidade = time`,
+/// sem domínio próprio, modos `foto`/`aovivo`) pelo mesmo miolo de `DELETE /api/v1/publicados/{slug}`,
+/// sem exigir confirmação interativa nem tocar nos arquivos da área (`PUB-07`).
+pub(crate) async fn remover_publicado_pelo_operador(
+    srv: &Srv,
+    nucleo: &NucleoDominio,
+    ator: &Ator,
+    slug: &str,
+    ensaiar: bool,
+) -> Result<Value, ErroApi> {
+    let slug = exigir_slug(slug)?;
+    let atual = publicado_mutavel(nucleo, ator, &slug).await?;
+    exigir_publicado_removivel_sem_tela(&atual)?;
+    if ensaiar {
+        return Ok(json!({
+            "ok": true,
+            "ensaio": true,
+            "publicado": publicado_json(&atual),
+            "removeria": true,
+            "arquivos_area_preservados": true,
+        }));
+    }
+    let restricao = RestricaoRemocaoPublicado {
+        somente_interno_time: true,
+        criado_por: None,
+    };
+    efetivar_remocao_publicado(
+        srv,
+        nucleo,
+        ator,
+        &atual,
+        &restricao,
+        Some(&format!("via={}", crate::operador_local::ORIGEM)),
+    )
+    .await?;
+    Ok(json!({
+        "ok": true,
+        "slug": atual.slug,
+        "titulo": atual.titulo,
+        "modo": atual.modo,
+        "visibilidade": atual.visibilidade,
+        "area_id": atual.area_id,
+        "origem_rel": atual.origem_rel,
+        "removido": true,
+        "arquivos_area_preservados": true,
+    }))
 }
 
 // ------------------------------------------------------------ ligar e desligar publicado
@@ -6393,6 +6504,7 @@ async fn auditoria_pos_commit(
     nucleo: &NucleoDominio,
     ator: &Ator,
     atual: &PublicadoLinha,
+    origem_auditoria: Option<&str>,
     agora: i64,
     e: nucleo_subir::c4::ErroC4,
 ) -> Result<bool, ErroApi> {
@@ -6405,6 +6517,10 @@ async fn auditoria_pos_commit(
         "z7: auditoria de publicado.remover falhou depois do commit ({}); gravando de novo",
         e.codigo
     ));
+    let detalhe = match origem_auditoria.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(extra) => format!("modo={} {extra} auditoria=segunda_tentativa", atual.modo),
+        None => format!("modo={} auditoria=segunda_tentativa", atual.modo),
+    };
     match nucleo
         .c4
         .registrar_auditoria(
@@ -6412,7 +6528,7 @@ async fn auditoria_pos_commit(
             "c4.publicado",
             "publicado.remover",
             &atual.slug,
-            &format!("modo={} auditoria=segunda_tentativa", atual.modo),
+            &detalhe,
             agora,
         )
         .await
@@ -6475,6 +6591,257 @@ async fn limpar_erro_publicado(nucleo: &NucleoDominio, linha: &mut PublicadoLinh
             return;
         }
         linha.erro_sanitizado.clear();
+    }
+}
+
+// ------------------------------------------------------------ Porta MCP: orq_publicados
+
+fn endereco_publicado(h: Option<&HospedagemConfigLinha>, p: &PublicadoLinha) -> Option<String> {
+    if let Some(ref dom) = p.dominio_proprio
+        && !dom.trim().is_empty()
+        && p.dominio_tls_estado == "ativo"
+    {
+        return Some(format!("https://{}/", dom.trim()));
+    }
+    if let Some(url) = endereco_por_caminho(h, &p.slug) {
+        return Some(url);
+    }
+    h.map(|cfg| cfg.dominio_publicados.trim())
+        .filter(|d| !d.is_empty())
+        .map(|d| format!("https://{}.{d}/", p.slug))
+}
+
+fn erro_api_publicado_para_recusa(e: ErroApi) -> Recusa {
+    Recusa::nova(e.status, format!("{}: {}", e.codigo, e.mensagem))
+}
+
+async fn resolver_ator_mcp_publicados(
+    nucleo: &NucleoDominio,
+    ctx: &nucleo_mcp::mcp::ContextoChamadaMcp,
+) -> Result<Ator, Recusa> {
+    if ctx.externo.is_some() {
+        return Err(Recusa::proibido(
+            "orq_publicados é restrita a conversas internas autenticadas.",
+        ));
+    }
+    let email = ctx.email.trim().to_ascii_lowercase();
+    if email.is_empty() || ctx.conversa_id <= 0 {
+        return Err(Recusa::nao_autenticado(
+            "Titular ou conversa da chamada MCP ausente.",
+        ));
+    }
+    let conv_existe: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM conversas \
+          WHERE id = ?1 AND lower(email) = ?2 AND estado <> 'arquivada' \
+          LIMIT 1",
+    )
+    .bind(ctx.conversa_id)
+    .bind(&email)
+    .fetch_optional(nucleo.c4.nucleo())
+    .await
+    .map_err(|e| Recusa::erro_interno(format!("publicados mcp: ler conversa: {e}")))?;
+    if conv_existe.is_none() {
+        return Err(Recusa::nao_encontrado(
+            "Conversa chamadora não encontrada ou sem permissão.",
+        ));
+    }
+    let conta: Option<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT pessoa, nome, papel, escopo_acesso, estado \
+           FROM auth_contas \
+          WHERE lower(email) = ?1 OR lower(pessoa) = ?1 \
+          LIMIT 1",
+    )
+    .bind(&email)
+    .fetch_optional(nucleo.c4.nucleo())
+    .await
+    .map_err(|e| Recusa::erro_interno(format!("publicados mcp: ler conta: {e}")))?;
+    let Some((pessoa, nome, papel_str, escopo_acesso, estado)) = conta else {
+        return Err(Recusa::proibido(
+            "Conta sem cadastro ativo para operar publicados.",
+        ));
+    };
+    if estado != "ativa" {
+        return Err(Recusa::proibido(
+            "Conta inativa não pode operar publicados.",
+        ));
+    }
+    if escopo_acesso != "completo" {
+        return Err(Recusa::proibido(
+            "Contas somente apps não têm acesso à ferramenta de publicados.",
+        ));
+    }
+    let papel = if papel_str == "administrador" {
+        crate::config::Papel::Administrador
+    } else {
+        crate::config::Papel::Usuario
+    };
+    Ok(Ator {
+        pessoa,
+        nome,
+        papel,
+        tipo_ator: crate::config::TipoAtor::Pessoa,
+        escopos: Vec::new(),
+    })
+}
+
+/// Porta MCP da ferramenta `orq_publicados` (`orq.publicados.*` no Code Mode):
+/// lista publicados visíveis e apaga páginas internas (`visibilidade = time`, sem domínio próprio,
+/// modos `foto`/`aovivo`) diretamente via API sem precisar de Chrome nem confirmação humana,
+/// preservando os arquivos de origem na área (`PUB-07`) e mantendo `publico`/`senha`/domínio
+/// próprio protegidos pela tela (`PUB-12`).
+pub struct PortaPublicadosMcp {
+    pub vinculo: crate::servidores_rotas::VinculoSrv,
+}
+
+impl nucleo_mcp::mcp::PortaFerramentaMcp for PortaPublicadosMcp {
+    fn chamar<'a>(
+        &'a self,
+        _nome_canonico: &'a str,
+        ctx: &'a nucleo_mcp::mcp::ContextoChamadaMcp,
+        args: Value,
+    ) -> nucleo_mcp::mcp::FutMcp<'a, Result<String, Recusa>> {
+        Box::pin(async move {
+            let srv = self
+                .vinculo
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .ok_or_else(|| {
+                    Recusa::indisponivel("Servidor ainda não conectado ao módulo de publicados.")
+                })?;
+            let nucleo = srv
+                .nucleo()
+                .ok_or_else(|| Recusa::indisponivel("Domínio do núcleo indisponível."))?;
+            let ator = resolver_ator_mcp_publicados(nucleo, ctx).await?;
+            let Some(obj) = args.as_object() else {
+                return Err(Recusa::entrada_invalida(
+                    "Argumentos de orq_publicados devem ser um objeto JSON.",
+                ));
+            };
+            let acao = obj
+                .get("acao")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            match acao {
+                "listar" => {
+                    let filtro_area = obj
+                        .get("area")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let filtro_slug = obj
+                        .get("slug")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty());
+                    let hospedagem = nucleo
+                        .c4
+                        .obter_hospedagem_config()
+                        .await
+                        .map_err(|e| erro_api_publicado_para_recusa(erro_c4(e)))?;
+                    let linhas = sqlx::query_as::<_, PublicadoLinha>(
+                        "SELECT slug, titulo, descricao, modo, area_id, origem_rel, arquivos_permitidos_json, \
+                         itens_qtd, tamanho_total_bytes, visibilidade, versao_senha, dominio_proprio, \
+                         dominio_tls_estado, porta_local, container_nome, memoria_max_mb, cpu_quota_pct, \
+                         hibernar_inativo, permitir_indexacao, permitir_embed_midia, estado, origem_sha256, \
+                         origem_alterada, config_hash_sha256, aprovacao_hash_sha256, liberado_por, liberado_em, \
+                         criado_por, ultimo_acesso_em, acessos_total, erro_sanitizado, criado_em, atualizado_em, \
+                         etag FROM publicados ORDER BY criado_em DESC, slug ASC",
+                    )
+                    .fetch_all(nucleo.c4.nucleo())
+                    .await
+                    .map_err(|e| Recusa::erro_interno(format!("listar publicados mcp: {e}")))?;
+                    let publicados: Vec<Value> = linhas
+                        .iter()
+                        .filter(|p| pode_ver_publicado(nucleo, &ator, p))
+                        .filter(|p| filtro_area.is_none_or(|a| p.area_id == a))
+                        .filter(|p| filtro_slug.as_deref().is_none_or(|s| p.slug == s))
+                        .map(|p| {
+                            let mut item = publicado_json(p);
+                            if let Some(m) = item.as_object_mut() {
+                                m.insert(
+                                    "endereco".to_owned(),
+                                    endereco_publicado(hospedagem.as_ref(), p)
+                                        .map_or(Value::Null, Value::String),
+                                );
+                                m.insert(
+                                    "removivel_via_mcp".to_owned(),
+                                    Value::Bool(
+                                        (ator.admin() || p.criado_por == ator.pessoa)
+                                            && p.visibilidade == "time"
+                                            && p.dominio_proprio.is_none()
+                                            && matches!(p.modo.as_str(), "foto" | "aovivo"),
+                                    ),
+                                );
+                            }
+                            item
+                        })
+                        .collect();
+                    Ok(json!({
+                        "ok": true,
+                        "total": publicados.len(),
+                        "publicados": publicados,
+                    })
+                    .to_string())
+                }
+                "apagar" => {
+                    let agora_ms = crate::nucleo::agora_ms();
+                    if nucleo
+                        .codemode
+                        .conversa_contaminada_agora(ctx.conversa_id, agora_ms)
+                        .await
+                    {
+                        return Err(Recusa::proibido(
+                            "publicado.conversa_contaminada: A conversa leu dado externo recentemente; apagar publicado via orq_publicados foi bloqueado (trava A4).",
+                        ));
+                    }
+                    let slug_raw = obj
+                        .get("slug")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            Recusa::entrada_invalida(
+                                "Informe \"slug\" em orq_publicados(acao=\"apagar\").",
+                            )
+                        })?;
+                    let slug = exigir_slug(slug_raw).map_err(erro_api_publicado_para_recusa)?;
+                    let atual = publicado_mutavel(nucleo, &ator, &slug)
+                        .await
+                        .map_err(erro_api_publicado_para_recusa)?;
+                    exigir_publicado_removivel_sem_tela(&atual)
+                        .map_err(erro_api_publicado_para_recusa)?;
+                    let restricao = RestricaoRemocaoPublicado {
+                        somente_interno_time: true,
+                        criado_por: (!ator.admin()).then_some(ator.pessoa.as_str()),
+                    };
+                    let origem = format!("via=mcp conversa={}", ctx.conversa_id);
+                    efetivar_remocao_publicado(
+                        &srv,
+                        nucleo,
+                        &ator,
+                        &atual,
+                        &restricao,
+                        Some(&origem),
+                    )
+                    .await
+                    .map_err(erro_api_publicado_para_recusa)?;
+                    Ok(json!({
+                        "ok": true,
+                        "slug": atual.slug,
+                        "titulo": atual.titulo,
+                        "modo": atual.modo,
+                        "visibilidade": atual.visibilidade,
+                        "area_id": atual.area_id,
+                        "origem_rel": atual.origem_rel,
+                        "removido": true,
+                        "arquivos_area_preservados": true,
+                    })
+                    .to_string())
+                }
+                outra => Err(Recusa::entrada_invalida(format!(
+                    "Ação \"{outra}\" inválida em orq_publicados. Use: listar ou apagar."
+                ))),
+            }
+        })
     }
 }
 

@@ -1370,3 +1370,122 @@ async fn aparencia_funde_campo_a_campo_e_null_limpa() {
         esperada
     );
 }
+
+/// Regressão:
+/// 1) Conversa legada em `situacao='esperando'` citando subida cuja entrega já está `no_ar`
+///    após `situacao_em` retorna `orq.esperando_ok = false` e `orq.situacao = "concluida"`.
+/// 2) `turno.inicio` com dúvida já `respondida` ou entrega já `subindo` NÃO trava a conversa em
+///    `esperando` — atualiza para `trabalhando` e limpa `espera`.
+/// 3) `ao_pessoa_enviar_na_sessao` atualiza `esperando -> trabalhando` na hora e emite
+///    `sessao.situacao` (`esperando_ok: false`), preservando `esperando` se houver dúvida `aberta`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entrega_no_ar_e_envio_humano_atualizam_esperando_ok_na_hora() {
+    let pilha = subir().await;
+    let p = pilha.porta;
+    let pool = pilha.nucleo.pool_nucleo();
+    let t0 = servico::nucleo::agora_ms();
+
+    // 1) Entrega já `no_ar` depois de `situacao_em`: projeção no GET /api/v1/sessoes limpa esperando_ok.
+    sqlx::query(
+        "UPDATE conversas SET situacao = 'esperando', situacao_em = ?1, situacao_de = 'agente', \
+         espera = 'Aprovação/subida da entrega #991 na aba Subir', atualizado_em = ?1 WHERE id = ?2",
+    )
+    .bind(t0 - 60_000)
+    .bind(pilha.conversa)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO entregas (email, conversa_id, produto, repo, branch, sha, muda, estado, \
+         criado_em, atualizado_em, fim_em) \
+         VALUES (?1, ?2, 'nota-do-afiliado', 'CssEoCAO/nota-do-afiliado', 'fix/seo', \
+         'abcdef1234567890abcdef1234567890abcdef12', 'SEO', 'no_ar', ?3, ?4, ?4)",
+    )
+    .bind(ANA)
+    .bind(pilha.conversa)
+    .bind(t0 - 70_000)
+    .bind(t0 - 10_000)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let r = req(p, "GET", "/api/v1/sessoes?area=trabalho", TOK_ANA, None).await;
+    assert_eq!(r.status, 200, "{}", r.texto());
+    let v = r.json();
+    let orq = &item(&v, S_ANA)["orq"];
+    assert_eq!(orq["esperando_ok"], false, "{orq}");
+    assert_eq!(orq["situacao"], "concluida", "{orq}");
+    assert_eq!(orq["espera"], "", "{orq}");
+
+    // 2) Dúvida já `respondida` + entrega já `subindo`: `turno.inicio` da pessoa tira de `esperando`.
+    sqlx::query(
+        "INSERT INTO duvidas (email, conversa_id, pergunta, estado, criado_em) \
+         VALUES (?1, ?2, 'Pode seguir?', 'respondida', ?3)",
+    )
+    .bind(ANA)
+    .bind(pilha.conversa)
+    .bind(t0 - 5_000)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO entregas (email, conversa_id, produto, repo, branch, sha, muda, estado, \
+         criado_em, atualizado_em) \
+         VALUES (?1, ?2, 'nota-do-afiliado', 'CssEoCAO/nota-do-afiliado', 'fix/seo-2', \
+         '1234567890abcdef1234567890abcdef12345678', 'SEO 2', 'subindo', ?3, ?3)",
+    )
+    .bind(ANA)
+    .bind(pilha.conversa)
+    .bind(t0 - 4_000)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE conversas SET situacao = 'esperando', situacao_em = ?1, situacao_de = 'agente', \
+         espera = 'Subida via @release', pede_subir = '{\"texto\":\"subir\"}', atualizado_em = ?1 \
+         WHERE id = ?2",
+    )
+    .bind(t0 - 3_000)
+    .bind(pilha.conversa)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    turno_inicio(&pilha, S_ANA, "pessoa").await;
+    assert_eq!(situacao(&pilha).await.0, "trabalhando");
+    assert_eq!(coluna_txt(&pilha, "espera").await, "");
+    assert_eq!(coluna_txt(&pilha, "pede_subir").await, "");
+
+    // 3) Envio humano direto (`ao_pessoa_enviar_na_sessao`) atualiza na hora e emite `sessao.situacao`.
+    let (mut f_ana, mut txt_ana) = abrir_fluxo(p, TOK_ANA, "trabalho").await;
+    sqlx::query("DELETE FROM entregas WHERE conversa_id = ?1")
+        .bind(pilha.conversa)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE conversas SET situacao = 'esperando', situacao_em = ?1, situacao_de = 'agente', \
+         espera = 'Aguardando teu ok para subir', pede_subir = '{\"texto\":\"subir\"}', \
+         atualizado_em = ?1 WHERE id = ?2",
+    )
+    .bind(t0)
+    .bind(pilha.conversa)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    servico::nucleo::situacao::ao_pessoa_enviar_na_sessao(&pilha.srv, ANA, S_ANA).await;
+    assert_eq!(situacao(&pilha).await.0, "trabalhando");
+    assert_eq!(coluna_txt(&pilha, "espera").await, "");
+    assert_eq!(coluna_txt(&pilha, "pede_subir").await, "");
+    assert!(
+        ler_fluxo(
+            &mut f_ana,
+            &mut txt_ana,
+            "\"esperando_ok\":false",
+            Duration::from_secs(5),
+        )
+        .await,
+        "ana não recebeu sessao.situacao com esperando_ok=false: {txt_ana}"
+    );
+}

@@ -452,6 +452,13 @@ pub struct ResultadoMigracaoClaude56 {
     pub benchmarks: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultadoMigracaoCalibracaoHeliumElo {
+    pub mudou: bool,
+    pub benchmarks: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BenchmarkLinha {
@@ -1091,9 +1098,9 @@ pub fn catalogo_modelos_curado() -> Vec<ItemCatalogoModelo> {
             "gemini-helium",
             "Gemini Helium",
             "xhigh",
-            Some(62.0),
-            Some(3.0),
-            Some(15.0),
+            Some(55.0),
+            Some(1.5),
+            Some(7.5),
         ),
         cm(
             "antigravity",
@@ -1633,25 +1640,20 @@ pub fn ordenar_ranking_por_perfil(
             });
         }
         PerfilBenchmark::Desempenho => {
-            if especialidade == "frontend_ui" || especialidade == "pesquisa" {
-                enriquecida.sort_by(|a, b| {
-                    fixo(b)
-                        .cmp(&fixo(a))
-                        .then_with(|| {
-                            cmp_desc_f64(a.entrada.elo.unwrap_or(0.0), b.entrada.elo.unwrap_or(0.0))
-                        })
-                        .then_with(|| cmp_desc_f64(a.entrada.score, b.entrada.score))
-                });
-            } else {
-                enriquecida.sort_by(|a, b| {
-                    fixo(b)
-                        .cmp(&fixo(a))
-                        .then_with(|| cmp_desc_f64(a.entrada.score, b.entrada.score))
-                        .then_with(|| {
-                            cmp_desc_f64(a.entrada.elo.unwrap_or(0.0), b.entrada.elo.unwrap_or(0.0))
-                        })
-                });
-            }
+            // Todas as especialidades ordenam pelo `score` calibrado (que já combina cada arena
+            // Elo normalizada + benchmarks de razão + AA + telemetria 30d), usando `elo` apenas
+            // como desempate. Ordenar `frontend_ui`/`pesquisa` por Elo bruto antes do `score`
+            // distorcia o ranking entre arenas de escalas diferentes (ex.: LMArena WebDev ~1750+
+            // vs Kaggle Landing Page ~1470), jogando `gemini-helium` acima de `gemini-4-neon`.
+            let _ = especialidade;
+            enriquecida.sort_by(|a, b| {
+                fixo(b)
+                    .cmp(&fixo(a))
+                    .then_with(|| cmp_desc_f64(a.entrada.score, b.entrada.score))
+                    .then_with(|| {
+                        cmp_desc_f64(a.entrada.elo.unwrap_or(0.0), b.entrada.elo.unwrap_or(0.0))
+                    })
+            });
         }
     }
     enriquecida
@@ -3906,6 +3908,7 @@ pub async fn garantir_benchmarks(pool: &SqlitePool, agora_ms: i64) -> Result<(),
     garantir_migracao_revisao_sem_grok(pool, agora_ms).await?;
     garantir_migracao_lyber_modelos(pool, agora_ms).await?;
     garantir_migracao_claude_56(pool, agora_ms).await?;
+    garantir_migracao_calibracao_helium_elo(pool, agora_ms).await?;
     Ok(())
 }
 
@@ -4177,79 +4180,36 @@ pub async fn definir_benchmark_manual(
     })
 }
 
-fn especialidade_usa_elo(esp: &str) -> bool {
-    esp == "frontend_ui" || esp == "pesquisa"
+fn ordenar_entradas_por_medicao(_esp: &str, lista: &mut [EntradaRanking]) {
+    lista.sort_by(|a, b| {
+        cmp_desc_f64(a.score, b.score)
+            .then_with(|| cmp_desc_f64(a.elo.unwrap_or(0.0), b.elo.unwrap_or(0.0)))
+    });
 }
 
-fn ordenar_entradas_por_medicao(esp: &str, lista: &mut [EntradaRanking]) {
-    if especialidade_usa_elo(esp) {
-        lista.sort_by(|a, b| {
-            cmp_desc_f64(a.elo.unwrap_or(0.0), b.elo.unwrap_or(0.0))
-                .then_with(|| cmp_desc_f64(a.score, b.score))
-        });
-    } else {
-        lista.sort_by(|a, b| {
-            cmp_desc_f64(a.score, b.score)
-                .then_with(|| cmp_desc_f64(a.elo.unwrap_or(0.0), b.elo.unwrap_or(0.0)))
-        });
-    }
-}
-
-fn ordenar_preservando_fixados(esp: &str, lista: &mut [EntradaRanking]) {
+fn ordenar_preservando_fixados(_esp: &str, lista: &mut [EntradaRanking]) {
     let fixo = |x: &EntradaRanking| u8::from(x.fixado == Some(true));
-    if especialidade_usa_elo(esp) {
-        lista.sort_by(|a, b| {
-            fixo(b)
-                .cmp(&fixo(a))
-                .then_with(|| cmp_desc_f64(a.elo.unwrap_or(0.0), b.elo.unwrap_or(0.0)))
-                .then_with(|| cmp_desc_f64(a.score, b.score))
-        });
-    } else {
-        lista.sort_by(|a, b| {
-            fixo(b)
-                .cmp(&fixo(a))
-                .then_with(|| cmp_desc_f64(a.score, b.score))
-                .then_with(|| cmp_desc_f64(a.elo.unwrap_or(0.0), b.elo.unwrap_or(0.0)))
-        });
-    }
+    lista.sort_by(|a, b| {
+        fixo(b)
+            .cmp(&fixo(a))
+            .then_with(|| cmp_desc_f64(a.score, b.score))
+            .then_with(|| cmp_desc_f64(a.elo.unwrap_or(0.0), b.elo.unwrap_or(0.0)))
+    });
 }
 
-fn supera_lider_com_margem(esp: &str, melhor: &EntradaRanking, atual: &EntradaRanking) -> bool {
+fn supera_lider_com_margem(_esp: &str, melhor: &EntradaRanking, atual: &EntradaRanking) -> bool {
     if melhor.harness == atual.harness && melhor.modelo == atual.modelo {
         return false;
-    }
-    if especialidade_usa_elo(esp) {
-        let m_elo = melhor.elo.unwrap_or(0.0);
-        let a_elo = atual.elo.unwrap_or(0.0);
-        if m_elo > 0.0 || a_elo > 0.0 {
-            return m_elo >= a_elo + 15.0
-                || ((m_elo - a_elo).abs() < f64::EPSILON && melhor.score >= atual.score + 3.0);
-        }
     }
     melhor.score >= atual.score + 3.0
 }
 
 fn descrever_troca_benchmark(
-    esp: &str,
+    _esp: &str,
     novo: &EntradaRanking,
     anterior: &EntradaRanking,
     origem: &str,
 ) -> String {
-    if especialidade_usa_elo(esp)
-        && let (Some(ne), Some(ae)) = (novo.elo, anterior.elo)
-        && (ne - ae).abs() >= 1.0
-    {
-        return format!(
-            "{} (Elo {} · {}) passou {} (Elo {} · {}) {}.",
-            novo.nome,
-            ne.round() as i64,
-            novo.score,
-            anterior.nome,
-            ae.round() as i64,
-            anterior.score,
-            origem
-        );
-    }
     format!(
         "{} ({}) passou {} ({}) {}.",
         novo.nome, novo.score, anterior.nome, anterior.score, origem
@@ -4724,10 +4684,94 @@ pub async fn sincronizar_benchmarks_completo(
                 prev.into_iter().next()
             };
 
-            // Agrega notas do Kaggle + LMArena para esta especialidade (peso relativo 0.65 Kaggle / 0.35 LMArena quando ambos presentes)
+            // Agrega notas do Kaggle + LMArena para esta especialidade (peso relativo 0.65 Kaggle / 0.35 LMArena).
+            // Cada placar ativo é centrado na própria média entre os modelos mapeados antes de ponderar
+            // (efeito fixo por placar), eliminando o paradoxo de Simpson onde faltar em uma arena dura
+            // (ex.: ELI5 Arena ou Landing Page Arena) dava bônus fantasma a modelos ausentes. Da mesma
+            // forma, Elos de arenas em escalas diferentes são ancorados à escala da arena Elo de maior
+            // peso antes da média, mantendo o valor exato quando há apenas uma arena Elo.
             let boards_esp = boards_kaggle_especialidade(&esp);
             let lm_esp = boards_lmarena_especialidade(&esp);
-            // (soma_nota_ponderada, soma_pesos, soma_elo_ponderada, soma_pesos_elo, n_boards, ultima_entrada, titulos, usou_kaggle, usou_lmarena)
+            // (peso_ef, titulo, usou_kaggle, entradas_filtradas, media_norm, media_elo)
+            type BoardAtivo<'a> = (
+                f64,
+                &'static str,
+                bool,
+                Vec<(&'a (String, String), &'a EntradaKaggle)>,
+                f64,
+                Option<f64>,
+            );
+            let mut fontes_ativas: Vec<(
+                f64,
+                &'static str,
+                bool,
+                &HashMap<(String, String), EntradaKaggle>,
+            )> = Vec::new();
+            for b in boards_esp {
+                if let Some((_, mapa)) = parsed_boards.get(&(b.slug, b.task)) {
+                    fontes_ativas.push((b.peso * 0.65, b.titulo, true, mapa));
+                }
+            }
+            for lm in lm_esp {
+                if let Some((_, mapa)) = parsed_lmarena.get(lm.config) {
+                    fontes_ativas.push((lm.peso * 0.35, lm.titulo, false, mapa));
+                }
+            }
+
+            let mut boards_ativos: Vec<BoardAtivo<'_>> = Vec::new();
+            let mut esp_usou_kaggle = false;
+            let mut esp_usou_lmarena = false;
+            let mut esp_usou_interno = false;
+
+            for (peso_ef, titulo, eh_kaggle, mapa) in fontes_ativas {
+                let entradas: Vec<(&(String, String), &EntradaKaggle)> = mapa
+                    .iter()
+                    .filter(|(par, _)| {
+                        !(esp == "revisao_cross" && par.0 == "grok" && par.1 == "grok-4.7")
+                    })
+                    .collect();
+                if entradas.is_empty() {
+                    continue;
+                }
+                if eh_kaggle {
+                    esp_usou_kaggle = true;
+                } else {
+                    esp_usou_lmarena = true;
+                }
+                let soma_norm: f64 = entradas.iter().map(|(_, e)| e.nota_normalizada).sum();
+                let media_norm = soma_norm / entradas.len() as f64;
+                let mut soma_elo = 0.0;
+                let mut n_elo = 0usize;
+                for (par, e) in &entradas {
+                    modelos_mapeados_globais.insert((*par).clone());
+                    if let Some(elo) = e.elo_bruto {
+                        soma_elo += elo;
+                        n_elo += 1;
+                    }
+                }
+                let media_elo = (n_elo > 0).then(|| soma_elo / n_elo as f64);
+                boards_ativos.push((peso_ef, titulo, eh_kaggle, entradas, media_norm, media_elo));
+            }
+
+            let soma_pesos_ativos: f64 = boards_ativos.iter().map(|b| b.0).sum();
+            let media_global_norm = if soma_pesos_ativos > 0.0 {
+                boards_ativos.iter().map(|b| b.0 * b.4).sum::<f64>() / soma_pesos_ativos
+            } else {
+                0.0
+            };
+            // Escala Elo de referência: média da arena Elo de maior peso efetivo na especialidade.
+            let mut peso_elo_ref = -1.0_f64;
+            let mut elo_ref: Option<f64> = None;
+            for b in &boards_ativos {
+                if let Some(m_elo) = b.5
+                    && b.0 > peso_elo_ref
+                {
+                    peso_elo_ref = b.0;
+                    elo_ref = Some(m_elo);
+                }
+            }
+
+            // (soma_delta_norm_ponderada, soma_pesos, soma_elo_ancorado_ponderada, soma_pesos_elo, n_boards, melhor_esforco_entrada, titulos, usou_kaggle, usou_lmarena)
             type AcumExterno = (
                 f64,
                 f64,
@@ -4740,65 +4784,32 @@ pub async fn sincronizar_benchmarks_completo(
                 bool,
             );
             let mut acum: HashMap<(String, String), AcumExterno> = HashMap::new();
-            let mut esp_usou_kaggle = false;
-            let mut esp_usou_lmarena = false;
-            let mut esp_usou_interno = false;
 
-            for b in boards_esp {
-                let Some((_, mapa)) = parsed_boards.get(&(b.slug, b.task)) else {
-                    continue;
-                };
-                for (par, ent) in mapa {
-                    if esp == "revisao_cross" && par.0 == "grok" && par.1 == "grok-4.7" {
-                        continue;
-                    }
-                    esp_usou_kaggle = true;
-                    modelos_mapeados_globais.insert(par.clone());
-                    let peso_ef = b.peso * 0.65;
+            for (peso_ef, titulo, eh_kaggle, entradas, media_norm, media_elo) in boards_ativos {
+                for (par, ent) in entradas {
                     let entry = acum.entry(par.clone()).or_insert_with(|| {
                         (0.0, 0.0, 0.0, 0.0, 0, ent.clone(), Vec::new(), false, false)
                     });
-                    entry.0 += ent.nota_normalizada * peso_ef;
+                    entry.0 += (ent.nota_normalizada - media_norm) * peso_ef;
                     entry.1 += peso_ef;
-                    if let Some(elo) = ent.elo_bruto {
-                        entry.2 += elo * peso_ef;
+                    if let (Some(elo), Some(m_elo), Some(e_ref)) = (ent.elo_bruto, media_elo, elo_ref)
+                    {
+                        let elo_ancorado = (elo - m_elo) + e_ref;
+                        entry.2 += elo_ancorado * peso_ef;
                         entry.3 += peso_ef;
                     }
                     entry.4 += 1;
-                    entry.5 = ent.clone();
-                    if !entry.6.contains(&b.titulo) {
-                        entry.6.push(b.titulo);
+                    if nivel_esforco(Some(&ent.esforco)) > nivel_esforco(Some(&entry.5.esforco)) {
+                        entry.5 = ent.clone();
                     }
-                    entry.7 = true;
-                }
-            }
-
-            for lm in lm_esp {
-                let Some((_, mapa)) = parsed_lmarena.get(lm.config) else {
-                    continue;
-                };
-                for (par, ent) in mapa {
-                    if esp == "revisao_cross" && par.0 == "grok" && par.1 == "grok-4.7" {
-                        continue;
+                    if !entry.6.contains(&titulo) {
+                        entry.6.push(titulo);
                     }
-                    esp_usou_lmarena = true;
-                    modelos_mapeados_globais.insert(par.clone());
-                    let peso_ef = lm.peso * 0.35;
-                    let entry = acum.entry(par.clone()).or_insert_with(|| {
-                        (0.0, 0.0, 0.0, 0.0, 0, ent.clone(), Vec::new(), false, false)
-                    });
-                    entry.0 += ent.nota_normalizada * peso_ef;
-                    entry.1 += peso_ef;
-                    if let Some(elo) = ent.elo_bruto {
-                        entry.2 += elo * peso_ef;
-                        entry.3 += peso_ef;
+                    if eh_kaggle {
+                        entry.7 = true;
+                    } else {
+                        entry.8 = true;
                     }
-                    entry.4 += 1;
-                    entry.5 = ent.clone();
-                    if !entry.6.contains(&lm.titulo) {
-                        entry.6.push(lm.titulo);
-                    }
-                    entry.8 = true;
                 }
             }
 
@@ -4811,9 +4822,9 @@ pub async fn sincronizar_benchmarks_completo(
 
             type ScoreExternoAgregado = (f64, Option<f64>, usize, EntradaKaggle, String);
             let mut sk_por_par: HashMap<(String, String), ScoreExternoAgregado> = HashMap::new();
-            for (par, (sn, sp, se, spe, nb, ent, titulos, _, _)) in acum {
+            for (par, (sn_delta, sp, se, spe, nb, ent, titulos, _, _)) in acum {
                 if sp > 0.0 {
-                    let sk = sn / sp;
+                    let sk = (media_global_norm + (sn_delta / sp)).clamp(0.0, 100.0);
                     let elo = (spe > 0.0).then(|| (se / spe).round());
                     let lista_tit = titulos.join(" · ");
                     sk_por_par.insert(par, (sk, elo, nb, ent, lista_tit));
@@ -4958,7 +4969,12 @@ pub async fn sincronizar_benchmarks_completo(
                             item.motivo =
                                 format!("{rotulo_boards}{sufixo_aa}{sufixo_tel}: score {novo_score}.");
                         } else if !sufixo_tel.is_empty() {
-                            let base_m = item.motivo.trim_end_matches('.');
+                            let base_m = item
+                                .motivo
+                                .split(" + interno 30d")
+                                .next()
+                                .unwrap_or(&item.motivo)
+                                .trim_end_matches('.');
                             item.motivo = format!("{base_m}{sufixo_tel}: score {novo_score}.");
                         }
                     }
@@ -6542,6 +6558,210 @@ pub async fn garantir_migracao_claude_56(
                     .await
                     .map_err(|e| Recusa::erro_interno(e.to_string()))?;
                 Ok(ResultadoMigracaoClaude56 {
+                    mudou: n_benchmarks > 0,
+                    benchmarks: n_benchmarks,
+                })
+            }
+        }
+    };
+    if res.is_ok() {
+        guarda.marcar_limpa_se_fora_tx();
+    }
+    drop(guarda);
+    res
+}
+
+const CHAVE_MIGRACAO_CALIBRACAO_HELIUM_ELO: &str = "migracao_calibracao_helium_elo_20270101";
+
+/// Migração única e idempotente que corrige bancos legados onde `antigravity/gemini-helium`
+/// subiu acima de `antigravity/gemini-4-neon` por:
+/// 1) score curado inflado (`62.0` / `$3/$15` em vez de `55.0` / `$1.5/$7.5` no AA v5.1);
+/// 2) ordenação antiga por Elo bruto em `frontend_ui` e `pesquisa` somada à média de Elos
+///    entre arenas de escalas incompatíveis.
+///
+/// Recalibra entradas de `gemini-helium`, reordena cada especialidade por `score` (preservando
+/// `fixado`), limpa propostas obsoletas e recua `atualizado_em` nas linhas `kaggle`/`lmarena`
+/// afetadas para disparar resync imediato no próximo ciclo de `benchmarks_sync`.
+pub async fn garantir_migracao_calibracao_helium_elo(
+    pool: &SqlitePool,
+    agora_ms: i64,
+) -> Result<ResultadoMigracaoCalibracaoHeliumElo, Recusa> {
+    let ja: Option<String> = sqlx::query_scalar("SELECT valor FROM empresa_config WHERE chave = ?")
+        .bind(CHAVE_MIGRACAO_CALIBRACAO_HELIUM_ELO)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    if ja.is_some() {
+        return Ok(ResultadoMigracaoCalibracaoHeliumElo {
+            mudou: false,
+            benchmarks: 0,
+        });
+    }
+
+    let pool_conn = pool
+        .acquire()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let mut guarda = GuardaTxImediataBench::nova(pool_conn);
+    let res: Result<ResultadoMigracaoCalibracaoHeliumElo, Recusa> = {
+        let conn = guarda
+            .conn
+            .as_deref_mut()
+            .ok_or_else(|| Recusa::erro_interno("Conexão SQLite ausente.".to_owned()))?;
+        let mut tx = sqlx::Connection::begin_with(conn, "BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+        let ja_tx: Option<String> =
+            sqlx::query_scalar("SELECT valor FROM empresa_config WHERE chave = ?")
+                .bind(CHAVE_MIGRACAO_CALIBRACAO_HELIUM_ELO)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        if ja_tx.is_some() {
+            tx.rollback()
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            Ok(ResultadoMigracaoCalibracaoHeliumElo {
+                mudou: false,
+                benchmarks: 0,
+            })
+        } else {
+            let rows = sqlx::query(
+                "SELECT especialidade, fonte, ranking, proposta, atualizado_em FROM benchmarks",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+            if rows.is_empty() {
+                tx.rollback()
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                Ok(ResultadoMigracaoCalibracaoHeliumElo {
+                    mudou: false,
+                    benchmarks: 0,
+                })
+            } else {
+                let mut n_benchmarks = 0usize;
+
+                for row in rows {
+                    let esp: String = row
+                        .try_get("especialidade")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    if esp == "sem_censura" {
+                        continue;
+                    }
+                    let fonte_atual: String = row
+                        .try_get("fonte")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    let ranking_raw: String = row
+                        .try_get("ranking")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    let proposta_raw: String = row
+                        .try_get("proposta")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    let ranking: Vec<EntradaRanking> =
+                        serde_json::from_str(&ranking_raw).unwrap_or_default();
+                    if ranking.is_empty() {
+                        continue;
+                    }
+
+                    let eh_externo =
+                        fonte_atual.contains("kaggle") || fonte_atual.contains("lmarena");
+                    let mut novo = ranking.clone();
+                    let mut recalibrou_helium = false;
+
+                    for item in &mut novo {
+                        if let Some((base, resto)) = item.motivo.split_once(" + interno 30d")
+                            && resto.contains(" + interno 30d")
+                        {
+                            let ultimo = item
+                                .motivo
+                                .rsplit_once(" + interno 30d")
+                                .map(|(_, r)| r)
+                                .unwrap_or(resto);
+                            item.motivo =
+                                format!("{} + interno 30d{}", base.trim_end_matches('.'), ultimo);
+                        }
+                        if item.harness == "antigravity" && item.modelo == "gemini-helium" {
+                            let preco_antigo = item.preco_in == Some(3.0)
+                                || item.preco_out == Some(15.0)
+                                || (item.preco_in.is_none() && item.score > 55.0);
+                            if preco_antigo {
+                                let novo_score = if eh_externo {
+                                    // Desconta metade da diferença AA curada (55.0 - 62.0 = -7.0 -> -3.5)
+                                    (((item.score - 3.5).clamp(1.0, 100.0)) * 10.0).round() / 10.0
+                                } else {
+                                    55.0
+                                };
+                                item.score = novo_score;
+                                item.preco_in = Some(1.5);
+                                item.preco_out = Some(7.5);
+                                recalibrou_helium = true;
+                            }
+                        }
+                    }
+
+                    // Reordena (preservando fixado) apenas linhas afetadas pela recalibração do
+                    // Helium ou pela antiga ordenação por Elo bruto (`frontend_ui` / `pesquisa`).
+                    if recalibrou_helium || matches!(esp.as_str(), "frontend_ui" | "pesquisa") {
+                        ordenar_preservando_fixados(&esp, &mut novo);
+                    }
+
+                    let mut nova_proposta = proposta_raw.clone();
+                    if !proposta_raw.is_empty()
+                        && let Ok(prop) = serde_json::from_str::<PropostaBenchmark>(&proposta_raw)
+                        && ((prop.sugerido.harness == "antigravity"
+                            && prop.sugerido.modelo == "gemini-helium")
+                            || esp == "frontend_ui"
+                            || esp == "pesquisa")
+                    {
+                        nova_proposta.clear();
+                    }
+
+                    let mudou_linha = novo != ranking || nova_proposta != proposta_raw;
+                    let precisa_resync = eh_externo
+                        && (mudou_linha
+                            || recalibrou_helium
+                            || matches!(esp.as_str(), "frontend_ui" | "copy_conteudo" | "pesquisa"));
+                    if mudou_linha || precisa_resync {
+                        let novo_ranking_json = serde_json::to_string(&novo)
+                            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                        let novo_atualizado_em = if precisa_resync {
+                            agora_ms.saturating_sub(INTERVALO_RESYNC_KAGGLE_MS).max(1)
+                        } else {
+                            agora_ms
+                        };
+                        sqlx::query(
+                            "UPDATE benchmarks SET ranking = ?, proposta = ?, atualizado_em = ? \
+                             WHERE especialidade = ?",
+                        )
+                        .bind(&novo_ranking_json)
+                        .bind(&nova_proposta)
+                        .bind(novo_atualizado_em)
+                        .bind(&esp)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                        n_benchmarks += 1;
+                    }
+                }
+
+                sqlx::query(
+                    "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES (?, '1', ?) \
+                     ON CONFLICT(chave) DO NOTHING",
+                )
+                .bind(CHAVE_MIGRACAO_CALIBRACAO_HELIUM_ELO)
+                .bind(agora_ms)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+                tx.commit()
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                Ok(ResultadoMigracaoCalibracaoHeliumElo {
                     mudou: n_benchmarks > 0,
                     benchmarks: n_benchmarks,
                 })
@@ -8199,5 +8419,429 @@ mod testes_limitados_das_contas {
             ausentes.is_empty(),
             "com conta ativa sem medição de modelos, não pode excluir gemini-helium"
         );
+    }
+
+    #[tokio::test]
+    async fn frontend_ui_multi_arena_nao_rebaixa_neon_abaixo_de_helium_por_elo_bruto() {
+        let (_tmp, pool) = abrir_pool_com_pessoa().await;
+        let agora_ms = 1_798_780_000_000i64;
+        garantir_benchmarks(&pool, agora_ms).await.unwrap();
+
+        let mut kaggle = HashMap::new();
+        kaggle.insert(
+            "kaggle/landing-page-arena".to_owned(),
+            serde_json::json!({
+                "rows": [
+                    {
+                        "modelVersionSlug": "gpt-6.1-sol",
+                        "modelVersionName": "GPT-6.1 Sol",
+                        "modelVersionConfigName": "GPT-6.1 Sol Max",
+                        "taskResults": [{ "benchmarkTaskName": "Arena", "result": { "numericResult": { "value": 1683.8 } } }]
+                    },
+                    {
+                        "modelVersionSlug": "gemini-4-neon",
+                        "modelVersionName": "Gemini 4 Neon",
+                        "modelVersionConfigName": "Gemini 4 Neon High Reasoning",
+                        "taskResults": [{ "benchmarkTaskName": "Arena", "result": { "numericResult": { "value": 1473.0 } } }]
+                    }
+                ]
+            }),
+        );
+        kaggle.insert(
+            "kaggle/svg-arena".to_owned(),
+            serde_json::json!({
+                "rows": [
+                    {
+                        "modelVersionSlug": "gpt-6.1-sol",
+                        "modelVersionName": "GPT-6.1 Sol",
+                        "modelVersionConfigName": "GPT-6.1 Sol Max",
+                        "taskResults": [{ "benchmarkTaskName": "Arena", "result": { "numericResult": { "value": 1714.5 } } }]
+                    },
+                    {
+                        "modelVersionSlug": "gemini-4-neon",
+                        "modelVersionName": "Gemini 4 Neon",
+                        "modelVersionConfigName": "Gemini 4 Neon High Reasoning",
+                        "taskResults": [{ "benchmarkTaskName": "Arena", "result": { "numericResult": { "value": 1686.3 } } }]
+                    }
+                ]
+            }),
+        );
+        kaggle.insert(
+            "google/facts-multimodal".to_owned(),
+            serde_json::json!({
+                "rows": [
+                    {
+                        "modelVersionSlug": "gemini-4-neon",
+                        "modelVersionName": "Gemini 4 Neon",
+                        "modelVersionConfigName": "",
+                        "taskResults": [{ "benchmarkTaskName": "Overall", "result": { "numericResult": { "value": 0.6505 } } }]
+                    },
+                    {
+                        "modelVersionSlug": "gemini-helium",
+                        "modelVersionName": "Gemini Helium",
+                        "modelVersionConfigName": "",
+                        "taskResults": [{ "benchmarkTaskName": "Overall", "result": { "numericResult": { "value": 0.5932 } } }]
+                    }
+                ]
+            }),
+        );
+
+        let mut lm = HashMap::new();
+        lm.insert(
+            "webdev".to_owned(),
+            serde_json::json!({
+                "rows": [
+                    {"row": {"model_name": "Claude Opus 5.6 (Max)", "rating": 1914.0}},
+                    {"row": {"model_name": "Gemini 4 Neon (xHigh)", "rating": 1759.9}},
+                    {"row": {"model_name": "Gemini Helium (xHigh)", "rating": 1754.4}}
+                ]
+            }),
+        );
+
+        sincronizar_benchmarks_completo(&pool, &kaggle, &lm, 0, &[], agora_ms)
+            .await
+            .unwrap();
+
+        let mapa = mapa_benchmarks(&pool, agora_ms).await.unwrap();
+        let front = mapa.get("frontend_ui").expect("frontend_ui");
+        let idx_neon = front
+            .iter()
+            .position(|e| e.harness == "antigravity" && e.modelo == "gemini-4-neon")
+            .expect("neon em frontend_ui");
+        let idx_helium = front
+            .iter()
+            .position(|e| e.harness == "antigravity" && e.modelo == "gemini-helium")
+            .expect("helium em frontend_ui");
+        assert!(
+            idx_neon < idx_helium,
+            "Neon deve ficar à frente de Helium em frontend_ui: neon=#{idx_neon} ({:?}) vs helium=#{idx_helium} ({:?})",
+            front[idx_neon],
+            front[idx_helium]
+        );
+        assert!(
+            front[idx_neon].score > front[idx_helium].score,
+            "score Neon ({}) deve superar Helium ({})",
+            front[idx_neon].score,
+            front[idx_helium].score
+        );
+
+        // Com Claude limitado e Codex sem conta, @front-ui nasce em gemini-4-neon (não gemini-helium).
+        let func = FuncionarioModeloRef {
+            modo_modelo: "benchmark".into(),
+            especialidade: "frontend_ui".into(),
+            papel: "especialista".into(),
+            harness: "claude".into(),
+            modelo: "fable".into(),
+            esforco: "high".into(),
+            conta: String::new(),
+            fallback_harness: "claude".into(),
+            fallback_modelo: "opus".into(),
+        };
+        let lim: HashSet<String> = ["claude".to_owned(), "codex".to_owned()].into();
+        let res = resolver_modelo(
+            &func,
+            &mapa,
+            &OpcoesResolverModelo {
+                limitados: Some(&lim),
+                perfil: PerfilBenchmark::Desempenho,
+                ..OpcoesResolverModelo::default()
+            },
+        );
+        assert_eq!(res.harness, "antigravity");
+        assert_eq!(res.modelo, "gemini-4-neon");
+    }
+
+    #[tokio::test]
+    async fn copy_conteudo_nao_sofre_paradoxo_de_simpson_por_arena_ausente_do_helium() {
+        let (_tmp, pool) = abrir_pool_com_pessoa().await;
+        let agora_ms = 1_798_780_000_000i64;
+        garantir_benchmarks(&pool, agora_ms).await.unwrap();
+
+        let mut kaggle = HashMap::new();
+        kaggle.insert(
+            "jobbench/jobbench-v1".to_owned(),
+            serde_json::json!({
+                "rows": [
+                    {
+                        "modelVersionSlug": "gemini-4-neon",
+                        "modelVersionName": "Gemini 4 Neon",
+                        "modelVersionConfigName": "Gemini 4 Neon Xhigh Reasoning",
+                        "taskResults": [{ "benchmarkTaskName": "Overall", "result": { "numericResult": { "value": 0.7219 } } }]
+                    },
+                    {
+                        "modelVersionSlug": "gemini-helium",
+                        "modelVersionName": "Gemini Helium",
+                        "modelVersionConfigName": "Gemini Helium Xhigh Reasoning",
+                        "taskResults": [{ "benchmarkTaskName": "Overall", "result": { "numericResult": { "value": 0.6299 } } }]
+                    }
+                ]
+            }),
+        );
+        kaggle.insert(
+            "kaggle/eli5-arena".to_owned(),
+            serde_json::json!({
+                "rows": [
+                    {
+                        "modelVersionSlug": "gpt-6.1-sol",
+                        "modelVersionName": "GPT-6.1 Sol",
+                        "modelVersionConfigName": "GPT-6.1 Sol Max",
+                        "taskResults": [{ "benchmarkTaskName": "Arena", "result": { "numericResult": { "value": 1656.7 } } }]
+                    },
+                    {
+                        "modelVersionSlug": "gemini-4-neon",
+                        "modelVersionName": "Gemini 4 Neon",
+                        "modelVersionConfigName": "Gemini 4 Neon High Reasoning",
+                        "taskResults": [{ "benchmarkTaskName": "Arena", "result": { "numericResult": { "value": 1440.9 } } }]
+                    }
+                ]
+            }),
+        );
+        kaggle.insert(
+            "google/facts-parametric".to_owned(),
+            serde_json::json!({
+                "rows": [
+                    {
+                        "modelVersionSlug": "claude-opus-5-6",
+                        "modelVersionName": "Claude Opus 5.6",
+                        "modelVersionConfigName": "Max",
+                        "taskResults": [{ "benchmarkTaskName": "Overall", "result": { "numericResult": { "value": 0.8576 } } }]
+                    },
+                    {
+                        "modelVersionSlug": "gemini-4-neon",
+                        "modelVersionName": "Gemini 4 Neon",
+                        "modelVersionConfigName": "",
+                        "taskResults": [{ "benchmarkTaskName": "Overall", "result": { "numericResult": { "value": 0.8115 } } }]
+                    },
+                    {
+                        "modelVersionSlug": "gemini-helium",
+                        "modelVersionName": "Gemini Helium",
+                        "modelVersionConfigName": "",
+                        "taskResults": [{ "benchmarkTaskName": "Overall", "result": { "numericResult": { "value": 0.7875 } } }]
+                    }
+                ]
+            }),
+        );
+
+        let mut lm = HashMap::new();
+        lm.insert(
+            "text_style_control".to_owned(),
+            serde_json::json!({
+                "rows": [
+                    {"row": {"model_name": "Gemini 4 Neon (xHigh)", "rating": 1518.5}},
+                    {"row": {"model_name": "Gemini Helium (xHigh)", "rating": 1496.2}}
+                ]
+            }),
+        );
+        lm.insert(
+            "text_factuality".to_owned(),
+            serde_json::json!({
+                "rows": [
+                    {"row": {"model_name": "Gemini 4 Neon (xHigh)", "rating": 1508.7}},
+                    {"row": {"model_name": "Gemini Helium (xHigh)", "rating": 1499.8}}
+                ]
+            }),
+        );
+
+        sincronizar_benchmarks_completo(&pool, &kaggle, &lm, 0, &[], agora_ms)
+            .await
+            .unwrap();
+
+        let mapa = mapa_benchmarks(&pool, agora_ms).await.unwrap();
+        let copy = mapa.get("copy_conteudo").expect("copy_conteudo");
+        let neon = copy
+            .iter()
+            .find(|e| e.harness == "antigravity" && e.modelo == "gemini-4-neon")
+            .expect("neon em copy_conteudo");
+        let helium = copy
+            .iter()
+            .find(|e| e.harness == "antigravity" && e.modelo == "gemini-helium")
+            .expect("helium em copy_conteudo");
+        assert!(
+            neon.score >= helium.score + 2.0,
+            "Neon ({}) deve vencer Helium ({}) com folga em copy_conteudo após correção de Simpson + AA",
+            neon.score,
+            helium.score
+        );
+        assert_eq!(helium.preco_in, Some(1.5));
+        assert_eq!(helium.preco_out, Some(7.5));
+
+        let func = FuncionarioModeloRef {
+            modo_modelo: "benchmark".into(),
+            especialidade: "copy_conteudo".into(),
+            papel: "especialista".into(),
+            harness: "claude".into(),
+            modelo: "sonnet".into(),
+            esforco: "medium".into(),
+            conta: String::new(),
+            fallback_harness: "antigravity".into(),
+            fallback_modelo: "gemini-4-hydrogen".into(),
+        };
+        let lim: HashSet<String> = ["claude".to_owned(), "codex".to_owned()].into();
+        let res = resolver_modelo(
+            &func,
+            &mapa,
+            &OpcoesResolverModelo {
+                limitados: Some(&lim),
+                perfil: PerfilBenchmark::Desempenho,
+                ..OpcoesResolverModelo::default()
+            },
+        );
+        assert_eq!(res.harness, "antigravity");
+        assert_eq!(res.modelo, "gemini-4-neon");
+    }
+
+    #[tokio::test]
+    async fn migracao_calibracao_helium_elo_reordena_banco_legado_e_e_idempotente() {
+        let (_tmp, pool) = abrir_pool_com_pessoa().await;
+        let t0 = 1_798_780_000_000i64;
+
+        // Banco vazio: no-op e não grava chave em empresa_config
+        let vazio = garantir_migracao_calibracao_helium_elo(&pool, t0)
+            .await
+            .unwrap();
+        assert!(!vazio.mudou);
+        assert_eq!(vazio.benchmarks, 0);
+
+        // Semeia estado corrompido idêntico à produção (31/12/2026)
+        let front_corrompido = serde_json::json!([
+            {"harness":"claude","modelo":"opus","esforco":"max","esforcoEconomico":"medium","nome":"Claude Opus 5.6","score":70.9,"elo":1914.0,"precoIn":4.0,"precoOut":20.0,"motivo":"LMArena WebDev"},
+            {"harness":"codex","modelo":"gpt-6.2-sol","esforco":"xhigh","esforcoEconomico":"medium","nome":"GPT-6.2 Sol (Codex)","score":50.9,"elo":1756.0,"precoIn":2.0,"precoOut":10.0,"motivo":"WebDev"},
+            {"harness":"antigravity","modelo":"gemini-helium","esforco":"xhigh","esforcoEconomico":"medium","nome":"Gemini Helium","score":56.9,"elo":1754.0,"precoIn":3.0,"precoOut":15.0,"motivo":"WebDev"},
+            {"harness":"codex","modelo":"gpt-6.3-astra","esforco":"persistent","esforcoEconomico":"medium","nome":"GPT-6.3 Astra (Codex)","score":72.5,"elo":1738.0,"precoIn":8.0,"precoOut":40.0,"motivo":"WebDev + Vision"},
+            {"harness":"antigravity","modelo":"gemini-4-neon","esforco":"high","esforcoEconomico":"medium","nome":"Gemini 4 Neon","score":57.6,"elo":1641.0,"precoIn":3.0,"precoOut":15.0,"motivo":"Landing + SVG + WebDev"}
+        ])
+        .to_string();
+        let copy_corrompido = serde_json::json!([
+            {"harness":"antigravity","modelo":"gemini-helium","esforco":"xhigh","esforcoEconomico":"medium","nome":"Gemini Helium","score":65.3,"elo":1497.0,"precoIn":3.0,"precoOut":15.0,"motivo":"4 placares + AA"},
+            {"harness":"claude","modelo":"opus","esforco":"max","esforcoEconomico":"medium","nome":"Claude Opus 5.6","score":64.5,"elo":1489.0,"precoIn":4.0,"precoOut":20.0,"motivo":"2 placares + AA"},
+            {"harness":"antigravity","modelo":"gemini-4-neon","esforco":"high","esforcoEconomico":"medium","nome":"Gemini 4 Neon","score":63.8,"elo":1488.0,"precoIn":3.0,"precoOut":15.0,"motivo":"5 placares + AA"}
+        ])
+        .to_string();
+        let pesquisa_corrompido = serde_json::json!([
+            {"harness":"antigravity","modelo":"gemini-4-neon","esforco":"xhigh","esforcoEconomico":"medium","nome":"Gemini 4 Neon","score":63.4,"elo":1716.0,"precoIn":3.0,"precoOut":15.0,"motivo":"QualsBench"},
+            {"harness":"antigravity","modelo":"gemini-4-hydrogen","esforco":"high","esforcoEconomico":"medium","nome":"Gemini 4 Hydrogen","score":52.8,"elo":1611.0,"precoIn":1.5,"precoOut":7.5,"motivo":"QualsBench"},
+            {"harness":"claude","modelo":"opus","esforco":"max","esforcoEconomico":"medium","nome":"Claude Opus 5.6","score":65.3,"elo":1463.0,"precoIn":4.0,"precoOut":20.0,"motivo":"Artificial Analysis v5.1: 64.8 em Max (aguardando placares Kaggle 5.6) + interno 30d (98.2%, 11 convs): score 65.3 + interno 30d (98.2%, 11 convs): score 65.3."}
+        ])
+        .to_string();
+        let arq_fixado = serde_json::json!([
+            {"harness":"claude","modelo":"sonnet","esforco":"max","esforcoEconomico":"high","nome":"Claude Sonnet 5.6","score":62.7,"precoIn":2.0,"precoOut":10.0,"fixado":true,"motivo":"Fixado"},
+            {"harness":"claude","modelo":"fable","esforco":"max","esforcoEconomico":"high","nome":"Claude Fable 5.2","score":73.1,"precoIn":8.0,"precoOut":40.0,"motivo":"Fable"}
+        ])
+        .to_string();
+        let prop_helium = serde_json::json!({
+            "especialidade": "copy_conteudo",
+            "atual": {"harness":"claude","modelo":"opus","esforco":"max","nome":"Claude Opus 5.6","score":64.5,"motivo":""},
+            "sugerido": {"harness":"antigravity","modelo":"gemini-helium","esforco":"xhigh","nome":"Gemini Helium","score":65.3,"motivo":""},
+            "fonte": "kaggle+lmarena+interno",
+            "motivo": "Helium passou Opus",
+            "em": t0 - 1_000
+        })
+        .to_string();
+
+        for (esp, fonte, rk, prop) in [
+            ("frontend_ui", "kaggle+lmarena+interno", &front_corrompido, ""),
+            (
+                "copy_conteudo",
+                "kaggle+lmarena+interno",
+                &copy_corrompido,
+                prop_helium.as_str(),
+            ),
+            ("pesquisa", "kaggle+lmarena+interno", &pesquisa_corrompido, ""),
+            ("arquitetura", "manual+kaggle+lmarena", &arq_fixado, ""),
+        ] {
+            sqlx::query(
+                "INSERT INTO benchmarks (especialidade, fonte, ranking, proposta, atualizado_em) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(esp)
+            .bind(fonte)
+            .bind(rk)
+            .bind(prop)
+            .bind(t0)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        // Concorrência WAL: 8 chamadas simultâneas, exatamente 1 aplica
+        let mut handles = Vec::with_capacity(8);
+        for i in 0..8i64 {
+            let p = pool.clone();
+            handles.push(tokio::spawn(async move {
+                garantir_migracao_calibracao_helium_elo(&p, t0 + 100 + i).await
+            }));
+        }
+        let mut mudaram = 0usize;
+        for h in handles {
+            let r = h.await.unwrap().unwrap();
+            if r.mudou {
+                assert_eq!(r.benchmarks, 3);
+                mudaram += 1;
+            }
+        }
+        assert_eq!(mudaram, 1);
+
+        let front_upd_direto: i64 = sqlx::query_scalar(
+            "SELECT atualizado_em FROM benchmarks WHERE especialidade = 'frontend_ui'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            front_upd_direto <= t0 + 200 - INTERVALO_RESYNC_KAGGLE_MS,
+            "migração deve recuar atualizado_em 6h para disparar resync: {front_upd_direto}"
+        );
+
+        let pesq_rk_direto: String = sqlx::query_scalar(
+            "SELECT ranking FROM benchmarks WHERE especialidade = 'pesquisa'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let pesq_direto: Vec<EntradaRanking> = serde_json::from_str(&pesq_rk_direto).unwrap();
+        assert_eq!(pesq_direto[0].modelo, "opus");
+        assert_eq!(
+            pesq_direto[0].motivo,
+            "Artificial Analysis v5.1: 64.8 em Max (aguardando placares Kaggle 5.6) + interno 30d (98.2%, 11 convs): score 65.3."
+        );
+
+        let linhas = listar_benchmarks(&pool, t0 + 500).await.unwrap();
+
+        // frontend_ui: GPT-6.3 Astra (72.5) > Opus (70.9) > Neon (57.6) > Helium (53.4) > GPT-6.2 Sol (50.9)
+        let front = linhas.iter().find(|b| b.especialidade == "frontend_ui").unwrap();
+        assert_eq!(front.ranking[0].modelo, "gpt-6.3-astra");
+        let idx_f_neon = front.ranking.iter().position(|x| x.modelo == "gemini-4-neon").unwrap();
+        let idx_f_hel = front.ranking.iter().position(|x| x.modelo == "gemini-helium").unwrap();
+        assert!(idx_f_neon < idx_f_hel);
+        assert_eq!(front.ranking[idx_f_hel].score, 53.4);
+        assert_eq!(front.ranking[idx_f_hel].preco_in, Some(1.5));
+        assert_eq!(front.ranking[idx_f_hel].preco_out, Some(7.5));
+        assert!(front.atualizado_em <= t0 + 500 - INTERVALO_RESYNC_KAGGLE_MS);
+
+        // copy_conteudo: Opus (64.5) > Neon (63.8) > Helium (61.8); proposta obsoleta do Helium limpa
+        let copy = linhas.iter().find(|b| b.especialidade == "copy_conteudo").unwrap();
+        assert_eq!(copy.ranking[0].modelo, "opus");
+        assert_eq!(copy.ranking[1].modelo, "gemini-4-neon");
+        assert_eq!(copy.ranking[2].modelo, "gemini-helium");
+        assert_eq!(copy.ranking[2].score, 61.8);
+        assert!(copy.proposta.is_none());
+
+        // pesquisa: Opus (65.3) > Neon (63.4) > Hydrogen (52.8)
+        let pesq = linhas.iter().find(|b| b.especialidade == "pesquisa").unwrap();
+        assert_eq!(pesq.ranking[0].modelo, "opus");
+        assert_eq!(pesq.ranking[1].modelo, "gemini-4-neon");
+        assert_eq!(pesq.ranking[2].modelo, "gemini-4-hydrogen");
+
+        // arquitetura: mantém fixado manual intocado
+        let arq = linhas.iter().find(|b| b.especialidade == "arquitetura").unwrap();
+        assert_eq!(arq.ranking[0].modelo, "sonnet");
+        assert_eq!(arq.ranking[0].fixado, Some(true));
+
+        // 2ª chamada é no-op
+        let seg = garantir_migracao_calibracao_helium_elo(&pool, t0 + 900)
+            .await
+            .unwrap();
+        assert!(!seg.mudou);
+        assert_eq!(seg.benchmarks, 0);
     }
 }

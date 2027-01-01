@@ -192,6 +192,34 @@ pub fn aplicar(
             s["motivo"] = d.get("motivo").cloned().unwrap_or(Value::Null);
             atualizar_interrompida_por_estado(&mut s, d["estado"].as_str(), d.get("interrompida"));
             limpar_turno_por_estado(&mut s, d["estado"].as_str());
+            if d["estado"].as_str() == Some("fechada") {
+                s["segundo_plano_interno"] = Value::Null;
+                s["segundo_plano"] = Value::Null;
+                s["segundo_plano_comandos"] = Value::Null;
+            }
+        }
+        "sessao.segundo_plano" => {
+            let ativo = d["ativo"].as_bool().unwrap_or(false);
+            let origem = d["origem"].as_str().unwrap_or_default();
+            let motivo = d["motivo"].as_str().unwrap_or_default();
+            if origem == "motor" {
+                s["segundo_plano_interno"] = d.clone();
+                if !ativo {
+                    s["segundo_plano_comandos"] = Value::Null;
+                }
+            } else {
+                s["segundo_plano"] = d.clone();
+                if !ativo && motivo == "parada_usuario" {
+                    if let Some(sp_int) = s
+                        .get_mut("segundo_plano_interno")
+                        .and_then(Value::as_object_mut)
+                    {
+                        sp_int.insert("ativo".to_owned(), json!(false));
+                        sp_int.insert("motivo".to_owned(), json!("parada_usuario"));
+                    }
+                    s["segundo_plano_comandos"] = Value::Null;
+                }
+            }
         }
         "sessao.info" => {
             for k in ["titulo", "comandos", "modo", "modelo", "esforco"] {
@@ -252,6 +280,31 @@ pub fn aplicar(
             }
         }
         "limite" | "conta.estado" | "troca" | "aviso" | "lacuna" | "erro" => {
+            if nome == "aviso"
+                && d["detalhes"]["evento"].as_str() == Some("comando_promovido_segundo_plano")
+            {
+                let mut lista = s
+                    .get("segundo_plano_comandos")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let chamada = d["detalhes"]["chamada"].as_str().unwrap_or_default();
+                if !chamada.is_empty()
+                    && !lista
+                        .iter()
+                        .any(|item| item["chamada"].as_str() == Some(chamada))
+                {
+                    lista.push(json!({
+                        "chamada": chamada,
+                        "decorrido_s": d["detalhes"]["decorrido_s"],
+                        "mensagem": d["mensagem"],
+                    }));
+                    if lista.len() > 16 {
+                        lista.drain(..lista.len() - 16);
+                    }
+                    s["segundo_plano_comandos"] = Value::Array(lista);
+                }
+            }
             s[format!("ultimo_{}", nome.replace('.', "_"))] = d.clone();
         }
         // Evento desconhecido (revisão futura): fica só gravado (S-36).

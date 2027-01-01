@@ -1490,6 +1490,18 @@
       "dono": "terminal"
     },
     {
+      "op": "DELETE /api/v1/sessoes/{sessao}/trocar-agente",
+      "dono": "troca_agente"
+    },
+    {
+      "op": "GET /api/v1/sessoes/{sessao}/agentes",
+      "dono": "troca_agente"
+    },
+    {
+      "op": "POST /api/v1/sessoes/{sessao}/trocar-agente",
+      "dono": "troca_agente"
+    },
+    {
       "op": "GET /api/v1/config/voz",
       "dono": "voz"
     },

@@ -79,7 +79,8 @@ const GUIA_AJUDA: &str = concat!(
     "orq.servidor.gerenciar(args: { acao: \"criar\"|\"atualizar\"|\"remover\"|\"sondar_host_key\"|\"confirmar_chave\"|\"permissoes\"; servidor?: string; [campo: string]: unknown }): Promise<unknown> // admin local (S-24 ou direto se admin_chat_direto)\n",
     "orq.proxies.listar(filtros?) | orq.proxies.status(proxy?) | orq.proxies.testar(proxy?) | orq.proxies.testar_todos() | orq.proxies.criar(args) | orq.proxies.atualizar(args) | orq.proxies.remover(proxy) | orq.proxies.requisitar({ url, metodo?, proxy?, pais?, cabecalhos?, corpo?, timeout_ms?, max_bytes? }) | orq.proxies.abrir_tunel({ proxy?, pais?, ttl_s? }) | orq.proxies.listar_tuneis() | orq.proxies.fechar_tunel(tunel_id) | orq.proxies.listar_provedores() | orq.proxies.conectar_provedor(args) | orq.proxies.sincronizar_provedor(provedorIdOuArgs) | orq.proxies.remover_provedor(provedorIdOuArgs)\n",
     "orq.muse(opOuArgs) | orq.muse.estado() | orq.muse.abrir() | orq.muse.listarConversas() | orq.muse.enviar(args) | orq.muse.lerMensagens(args?) | orq.muse.cota()\n",
-    "orq.ideias.contexto(args?) | orq.ideias.listar(args?) | orq.ideias.propor(args) | orq.ideias.atualizar(args)"
+    "orq.ideias.contexto(args?) | orq.ideias.listar(args?) | orq.ideias.propor(args) | orq.ideias.atualizar(args)\n",
+    "orq.publicados.listar(opcoes?: { area?: string; slug?: string }) | orq.publicados.apagar(slug: string | { slug: string }) // apaga publicado interno (time, sem domínio próprio) sem confirmação humana; preserva arquivos da área"
 );
 
 fn construir_preludio_sdk() -> String {
@@ -206,6 +207,10 @@ globalThis.orq = Object.freeze({{
     listar: (args = {{}}) => __pedir('ideias', 'listar', args ?? {{}}),
     propor: (args = {{}}) => __pedir('ideias', 'propor', args ?? {{}}),
     atualizar: (args = {{}}) => __pedir('ideias', 'atualizar', args ?? {{}}),
+  }}),
+  publicados: Object.freeze({{
+    listar: (opcoes = {{}}) => __pedir('publicados', 'listar', typeof opcoes === 'string' ? {{ slug: opcoes }} : (opcoes ?? {{}})),
+    apagar: (slugOuArgs) => __pedir('publicados', 'apagar', typeof slugOuArgs === 'string' ? {{ slug: slugOuArgs }} : (slugOuArgs ?? {{}})),
   }}),
   memoria: Object.freeze({{
     buscar: (c, escopo, escopo_id) => __pedir('memoria', 'buscar', typeof c === 'string' ? {{ consulta: c, ...(escopo ? {{ escopo }} : {{}}), ...(escopo_id ? {{ escopo_id }} : {{}}) }} : (c ?? {{}})),
@@ -1092,6 +1097,11 @@ impl PonteCodeMode {
                         }
                     }
                 },
+                "publicados" => {
+                    return Err(Recusa::proibido(
+                        "Acesso a orq.publicados não é permitido para tokens MCP externos.",
+                    ));
+                }
                 _ => {}
             }
         }
@@ -1115,6 +1125,7 @@ impl PonteCodeMode {
             "proxies" => Some("proxies"),
             "muse" => Some("muse"),
             "ideias" => Some("ideias"),
+            "publicados" => Some("publicados"),
             _ => None,
         };
         if let Some(canonica) = ferramenta_local
@@ -1306,6 +1317,11 @@ impl ChamadorHost for PonteCodeMode {
                     self.exigir_sem_contaminacao(&format!("orq.ideias.{metodo}"))?;
                 }
             }
+            "publicados" => {
+                if metodo != "listar" {
+                    self.exigir_sem_contaminacao(&format!("orq.publicados.{metodo}"))?;
+                }
+            }
             // `orq.http`: só leitura (GET) depois de dado externo; a fonte `http:<host>` é marcada
             // na volta (ver `tratar_cofre`). Pedir chave é ação que a pessoa vê: sem contaminação.
             "cofre" => match metodo {
@@ -1367,6 +1383,7 @@ impl ChamadorHost for PonteCodeMode {
                 "desktop" => self.tratar_desktop(args).await,
                 "proxies" => self.tratar_proxies(&metodo, args).await,
                 "ideias" => self.tratar_ideias(&metodo, args).await,
+                "publicados" => self.tratar_publicados(&metodo, args).await,
                 "servidor" => self.tratar_servidor(&metodo, args).await,
                 "colab" => self.tratar_colab(&metodo, args).await,
                 "cofre" => self.tratar_cofre(&metodo, args).await,
@@ -2124,6 +2141,29 @@ impl PonteCodeMode {
             .await?;
         Ok(decodificar_json_ou_mensagem(val))
     }
+
+    async fn tratar_publicados(
+        &self,
+        metodo: &str,
+        mut args: Map<String, Value>,
+    ) -> Result<Value, Recusa> {
+        let desp = self.exigir_despachante("Módulo Publicados indisponível.")?;
+        args.entry("acao".to_owned())
+            .or_insert_with(|| Value::String(metodo.to_owned()));
+        let val = desp
+            .chamar_modulo_com_opcoes(
+                &self.pessoa,
+                &self.conversa,
+                ChamadaHostModulo {
+                    alvo: "publicados".to_owned(),
+                    metodo: metodo.to_owned(),
+                    args,
+                },
+                &self.opcoes,
+            )
+            .await?;
+        Ok(decodificar_json_ou_mensagem(val))
+    }
 }
 
 /// `orq.computador`: `estado`, `listar_sites` e, no `usar`, `listar_abas`, `ler` e `capturar`
@@ -2605,5 +2645,53 @@ mod tests_computador {
             preparar(json!({ "acao": "usar", "operacao": "digitar", "texto": "oi" })).is_ok(),
             "estado e listar_sites não trazem dado da página"
         );
+    }
+
+    #[tokio::test]
+    async fn publicados_respeita_trava_a4_e_recusa_token_externo() {
+        let ponte = ponte_limpa();
+        // Script limpo: listar e apagar passam na trava de contaminação.
+        assert!(ponte.preparar_chamada("publicados", "listar", &Map::new()).is_ok());
+        assert!(
+            ponte
+                .preparar_chamada("publicados", "apagar", &args(json!({ "slug": "demo" })))
+                .is_ok()
+        );
+        // Após ler dado externo (ex.: página/conector), listar segue permitido e apagar é barrado (A4).
+        ponte.registrar_fonte("chrome:ler".to_owned());
+        assert!(ponte.preparar_chamada("publicados", "listar", &Map::new()).is_ok());
+        let erro = ponte
+            .preparar_chamada("publicados", "apagar", &args(json!({ "slug": "demo" })))
+            .err();
+        assert_eq!(erro.as_ref().map(|e| e.status), Some(403));
+        assert!(
+            erro.as_ref()
+                .is_some_and(|e| e.mensagem.contains("orq.publicados.apagar")),
+            "{erro:?}"
+        );
+
+        // Token MCP externo nunca alcança orq.publicados (nem listar nem apagar).
+        let mut ponte_ext = ponte_limpa();
+        ponte_ext.opcoes.externo = Some(ContextoExternoCodeMode {
+            token_id: "tok-ext".to_owned(),
+            nome_token: "teste-ext".to_owned(),
+            escopos: vec![
+                "leitura".to_owned(),
+                "escrita".to_owned(),
+                "execucao".to_owned(),
+                "conhecimento".to_owned(),
+                "entregas".to_owned(),
+                "agenda".to_owned(),
+                "conversas".to_owned(),
+            ],
+            area_id: "trabalho".to_owned(),
+        });
+        for metodo in ["listar", "apagar"] {
+            let err = ponte_ext
+                .chamar("publicados".to_owned(), metodo.to_owned(), Map::new())
+                .await
+                .err();
+            assert_eq!(err.as_ref().map(|e| e.status), Some(403), "{metodo}");
+        }
     }
 }

@@ -1994,7 +1994,13 @@ async fn carregar_progresso(
             "SELECT c.id, c.sessao, c.titulo, c.area, c.situacao, c.estado, c.resumo, c.espera, c.pede_subir, \
                     f.slug AS f_slug, f.nome AS f_nome, \
                     EXISTS (SELECT 1 FROM duvidas d WHERE d.email = c.email AND d.conversa_id = c.id AND d.estado = 'aberta') AS tem_duvida_aberta, \
-                    EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = c.id AND e.estado = 'pronta') AS tem_entrega_pronta \
+                    EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = c.id AND e.estado = 'pronta') AS tem_entrega_pronta, \
+                    EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = c.id AND e.estado IN ('aprovada', 'subindo')) AS tem_entrega_em_andamento, \
+                    (EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = c.id AND e.estado IN ('no_ar', 'retirada')) \
+                     AND NOT EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = c.id AND e.estado IN ('pronta', 'aprovada', 'subindo', 'falhou')) \
+                     AND COALESCE((SELECT MAX(COALESCE(e.fim_em, e.atualizado_em)) FROM entregas e WHERE e.conversa_id = c.id), 0) > COALESCE(c.situacao_em, 0) \
+                     AND COALESCE(c.parou_em, 0) <= COALESCE((SELECT MAX(COALESCE(e.fim_em, e.atualizado_em)) FROM entregas e WHERE e.conversa_id = c.id), 0)) AS entrega_encerrada_pos_situacao, \
+                    (c.pessoa_em IS NOT NULL AND c.situacao_em IS NOT NULL AND c.pessoa_em > c.situacao_em + 2000) AS pessoa_respondeu_pos_situacao \
              FROM conversas c \
              LEFT JOIN funcionarios f ON f.id = c.funcionario_id \
              WHERE c.email = ?1 AND c.sessao IN (SELECT value FROM json_each(?2))",
@@ -2037,20 +2043,39 @@ async fn carregar_progresso(
                 let mut situacao: String = r.try_get("situacao").unwrap_or_default();
                 let estado_c: String = r.try_get("estado").unwrap_or_default();
                 let resumo: String = r.try_get("resumo").unwrap_or_default();
-                let espera: String = r.try_get("espera").unwrap_or_default();
+                let mut espera: String = r.try_get("espera").unwrap_or_default();
                 let pede_subir: String = r.try_get("pede_subir").unwrap_or_default();
                 let tem_duv = r.try_get::<i64, _>("tem_duvida_aberta").unwrap_or(0) > 0;
                 let tem_ent = r.try_get::<i64, _>("tem_entrega_pronta").unwrap_or(0) > 0;
-                let (esperando_ok, motivo_espera) =
-                    crate::nucleo::situacao::classificar_esperando_ok(
+                let ctx_ok = crate::nucleo::situacao::ContextoEsperaOk {
+                    tem_entrega_em_andamento: r
+                        .try_get::<i64, _>("tem_entrega_em_andamento")
+                        .unwrap_or(0)
+                        > 0,
+                    entrega_encerrada_pos_situacao: r
+                        .try_get::<i64, _>("entrega_encerrada_pos_situacao")
+                        .unwrap_or(0)
+                        > 0,
+                    pessoa_respondeu_pos_situacao: r
+                        .try_get::<i64, _>("pessoa_respondeu_pos_situacao")
+                        .unwrap_or(0)
+                        > 0,
+                };
+                let (esperando_ok, motivo_espera, sit_virtual) =
+                    crate::nucleo::situacao::classificar_esperando_ok_com_estado(
                         &estado_c,
                         &situacao,
                         &espera,
                         &pede_subir,
                         tem_duv,
                         tem_ent,
+                        ctx_ok,
                         &slugs,
                     );
+                if let Some(sv) = sit_virtual {
+                    situacao = sv.to_owned();
+                    espera.clear();
+                }
 
                 // A contagem vigente: só o retorno entregue à principal, a mensagem da
                 // pessoa e o avanço do plano zeram (turno novo não).

@@ -153,6 +153,7 @@ async fn servidor_cheio(
             ideias: Some(porta.clone()),
             proxies: Some(porta.clone()),
             banco_ler: Some(porta.clone()),
+            publicados: Some(porta.clone()),
             ..ServicosMcp::default()
         },
     );
@@ -201,6 +202,7 @@ async fn catalogo_compacto_cabe_no_teto_do_antigravity_e_preserva_chrome_desktop
         "orq_conectores",
         "orq_nuvem",
         "orq_banco_ler",
+        "orq_publicados",
         "orq_equipe",
         "orq_falar",
         "orq_abrir",

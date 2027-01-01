@@ -655,8 +655,9 @@ async fn ler_ate_resposta_acp<R: tokio::io::AsyncBufRead + Unpin>(
         if !id_match {
             continue;
         }
-        if v.get("error").is_some_and(|e| !e.is_null()) {
-            return Err(FimAcp::Erro("erro_da_cli"));
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+            let msg = err["message"].as_str().or_else(|| err.as_str());
+            return Err(FimAcp::Erro(classificar_erro_antigravity(msg)));
         }
         return Ok(v.get("result").cloned().unwrap_or(Value::Null));
     }
@@ -891,7 +892,7 @@ async fn rodar_acp_imagem(
             }
         }
         if texto_out.trim().is_empty() {
-            return Err(FimAcp::Erro("saida_invalida"));
+            return Err(FimAcp::Erro("resposta_vazia"));
         }
         Ok(Resposta {
             texto: texto_out,
@@ -983,6 +984,32 @@ struct Resposta {
     tokens_saida: u64,
 }
 
+/// Classifica o campo `error` devolvido pela CLI Antigravity em códigos fechados seguros,
+/// sem nunca registrar nem propagar texto do pedido ou da resposta.
+fn classificar_erro_antigravity(erro: Option<&str>) -> &'static str {
+    let Some(raw) = erro else {
+        return "erro_da_cli";
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("content safety")
+        || lower.contains("safety filter")
+        || lower.contains("prohibited use")
+        || lower.contains("blocked by content")
+        || lower.contains("violate google")
+    {
+        return "conteudo_bloqueado";
+    }
+    if lower.contains("resource_exhausted")
+        || lower.contains("quota reached")
+        || lower.contains("rate limit")
+        || lower.contains("http 429")
+        || lower.contains("code 429")
+    {
+        return "cota_atingida";
+    }
+    "erro_da_cli"
+}
+
 /// Lê o envelope JSON devolvido pela CLI conforme `formato`. Erro devolve só o motivo, nunca o
 /// texto.
 fn ler_resposta(bytes: &[u8], formato: FormatoSaidaRevisor) -> Result<Resposta, &'static str> {
@@ -1005,6 +1032,9 @@ fn ler_resposta(bytes: &[u8], formato: FormatoSaidaRevisor) -> Result<Resposta, 
                 return Err("erro_da_cli");
             }
             let texto = v["result"].as_str().ok_or("saida_invalida")?.to_owned();
+            if texto.trim().is_empty() {
+                return Err("resposta_vazia");
+            }
             let u = &v["usage"];
             let n = |k: &str| u[k].as_u64().unwrap_or(0);
             Ok(Resposta {
@@ -1020,9 +1050,12 @@ fn ler_resposta(bytes: &[u8], formato: FormatoSaidaRevisor) -> Result<Resposta, 
                 return Err("saida_invalida");
             };
             if status != "SUCCESS" {
-                return Err("erro_da_cli");
+                return Err(classificar_erro_antigravity(v["error"].as_str()));
             }
             let texto = v["response"].as_str().ok_or("saida_invalida")?.to_owned();
+            if texto.trim().is_empty() {
+                return Err("resposta_vazia");
+            }
             let u = &v["usage"];
             let n = |k: &str| u[k].as_u64().unwrap_or(0);
             // Na CLI Antigravity `input_tokens` já inclui `cache_read_tokens` (`total_tokens = input + output`).
@@ -1075,6 +1108,9 @@ fn ler_resposta_imagem(
                 return Err("erro_da_cli");
             }
             let texto = v["result"].as_str().ok_or("saida_invalida")?.to_owned();
+            if texto.trim().is_empty() {
+                return Err("resposta_vazia");
+            }
             let u = &v["usage"];
             let n = |k: &str| u[k].as_u64().unwrap_or(0);
             Ok(Resposta {
@@ -1363,8 +1399,13 @@ pub async fn perguntar(m: Arc<Motor>, d: &Value) -> Resultado {
         Fim::Saida { bytes, .. } => Err(falha(
             contrato::AGENTE_MORREU,
             match interpretar(&bytes) {
-                Err("erro_da_cli") => "erro_da_cli",
-                Err("ferramenta_inesperada") => "ferramenta_inesperada",
+                Err(
+                    m @ ("erro_da_cli"
+                    | "conteudo_bloqueado"
+                    | "cota_atingida"
+                    | "resposta_vazia"
+                    | "ferramenta_inesperada"),
+                ) => m,
                 _ => "saiu_com_erro",
             },
             "A CLI do revisor terminou com erro.",
@@ -1687,6 +1728,34 @@ mod testes {
                 FormatoSaidaRevisor::AntigravityJson,
             ),
             Err("erro_da_cli")
+        );
+        assert_eq!(
+            ler_resposta(
+                br#"{"conversation_id":"","status":"SUCCESS","response":"   ","usage":{"input_tokens":0,"output_tokens":0}}"#,
+                FormatoSaidaRevisor::AntigravityJson,
+            ),
+            Err("resposta_vazia")
+        );
+        assert_eq!(
+            ler_resposta(
+                br#"{"conversation_id":"","status":"ERROR","response":"","error":"A response attempt was blocked by content safety filters: prohibited use policy"}"#,
+                FormatoSaidaRevisor::AntigravityJson,
+            ),
+            Err("conteudo_bloqueado")
+        );
+        assert_eq!(
+            ler_resposta(
+                br#"{"conversation_id":"","status":"ERROR","response":"","error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached."}"#,
+                FormatoSaidaRevisor::AntigravityJson,
+            ),
+            Err("cota_atingida")
+        );
+        assert_eq!(
+            ler_resposta(
+                br#"{"type":"result","subtype":"success","is_error":false,"result":"   ","usage":{"input_tokens":0,"output_tokens":0}}"#,
+                FormatoSaidaRevisor::ClaudeJson,
+            ),
+            Err("resposta_vazia")
         );
         assert_eq!(
             ler_resposta(

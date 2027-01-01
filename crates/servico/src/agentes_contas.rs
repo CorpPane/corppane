@@ -1357,10 +1357,19 @@ pub async fn emitir_aviso_dedup(
         return;
     }
 
+    let titulo_seguro: String = redigir_detalhe_auditoria(titulo)
+        .chars()
+        .take(140)
+        .collect();
+    let detalhe_seguro: String = redigir_detalhe_auditoria(detalhe)
+        .chars()
+        .take(300)
+        .collect();
+
     let agora = util::agora_unix();
     let corte = agora.saturating_sub(janela_s.max(1));
-    let existente: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM avisos_central \
+    let existente: Option<(String, String)> = sqlx::query_as(
+        "SELECT id, detalhe FROM avisos_central \
          WHERE destinatario = ?1 AND origem_tipo = ?2 AND origem_id = ?3 \
            AND chave_dedupe = ?4 AND criado_em >= ?5 \
          ORDER BY criado_em DESC LIMIT 1",
@@ -1375,14 +1384,31 @@ pub async fn emitir_aviso_dedup(
     .ok()
     .flatten();
 
-    if let Some(aviso_id) = existente {
-        let _ = sqlx::query(
-            "UPDATE avisos_central SET ocorrencias = ocorrencias + 1, atualizado_em = ?1 WHERE id = ?2",
-        )
-        .bind(agora)
-        .bind(&aviso_id)
-        .execute(pool)
-        .await;
+    if let Some((aviso_id, detalhe_atual)) = existente {
+        let atualizar_detalhe = !detalhe_seguro.is_empty()
+            && (detalhe_atual.contains("()")
+                || detalhe_atual.is_empty()
+                || !(detalhe_atual.contains('(') && !detalhe_seguro.contains('(')));
+        if atualizar_detalhe {
+            let _ = sqlx::query(
+                "UPDATE avisos_central \
+                    SET ocorrencias = ocorrencias + 1, atualizado_em = ?1, detalhe = ?2 \
+                  WHERE id = ?3",
+            )
+            .bind(agora)
+            .bind(&detalhe_seguro)
+            .bind(&aviso_id)
+            .execute(pool)
+            .await;
+        } else {
+            let _ = sqlx::query(
+                "UPDATE avisos_central SET ocorrencias = ocorrencias + 1, atualizado_em = ?1 WHERE id = ?2",
+            )
+            .bind(agora)
+            .bind(&aviso_id)
+            .execute(pool)
+            .await;
+        }
         return;
     }
 
@@ -1395,14 +1421,6 @@ pub async fn emitir_aviso_dedup(
         use std::fmt::Write as _;
         let _ = write!(&mut ref_push, "{b:02x}");
     }
-    let titulo_seguro: String = redigir_detalhe_auditoria(titulo)
-        .chars()
-        .take(140)
-        .collect();
-    let detalhe_seguro: String = redigir_detalhe_auditoria(detalhe)
-        .chars()
-        .take(300)
-        .collect();
     let rota_segura = if rota_destino.starts_with('/')
         && !rota_destino.starts_with("//")
         && !rota_destino.contains('\\')
@@ -4215,6 +4233,7 @@ pub async fn processar_eventos_lote_no(srv: &Arc<Srv>, no: &str, aceitos: &[Valu
             }
             Some("turno.fim") => {
                 processar_turno_fim(srv, no, ev).await;
+                crate::troca_agente::ao_turno_fim_executar_troca_pendente(srv, no, ev).await;
                 // : conclusão automática da conversa ligada à sessão.
                 crate::nucleo::situacao::ao_turno_fim(srv, no, ev).await;
                 // P1: auto-conclusão de filha sem pendências + entrega não-bloqueante à principal.

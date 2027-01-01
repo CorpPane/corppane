@@ -2,7 +2,7 @@
 // CorpPane · Prova real no Chromium de `Por ti › Envios` exibindo propostas pendentes de rotinas:
 // desktop 1440×900 e celular 390×844, claro e escuro OKLCH.
 // Confere:
-// 1) Faixa de capacidade 25/25 (teto atingido) + contagem no selo da sub-aba Envios e da barra lateral;
+// 1) Faixa de resumo sem teto (mesmo com 26 pendentes) + contagem no selo da sub-aba Envios e da barra lateral;
 // 2) Cartões de Nova rotina (agente), Alteração proposta (com diff) e Script (com detalhes técnicos);
 // 3) Clique em "Aprovar rotina" e "Recusar" enviando CAS (hash_revisao + esperado_atualizado_em), removendo cartões e atualizando contadores;
 // 4) 0 overflow-x, alvos >= 44 px no celular, 0 atributo style, 0 erro JS/console/CSP.
@@ -181,7 +181,7 @@ async function passada(nome, largura, altura, tema) {
   await fetch(`${alvo}/_n3a/rotinas-pendentes`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ rotinas: ROTINAS_CENARIO(), teto: 25, total: 25, envios: [] }),
+    body: JSON.stringify({ rotinas: ROTINAS_CENARIO(), teto: null, total: 26, envios: [] }),
   });
 
   const ctx = await browser.newContext({
@@ -222,8 +222,10 @@ async function passada(nome, largura, altura, tema) {
 
     const contEnvios = await page.locator('#vista-porti [data-subvista="envios"] .sub-cont').innerText();
     conferir(contEnvios.trim() === '3', `contador Envios = 3 (veio ${contEnvios.trim()})`);
-    const faixaTxt = await page.locator('#vista-porti .n3a-rotinas-faixa').innerText();
-    conferir(faixaTxt.includes('25/25') && faixaTxt.includes('teto atingido'), `faixa de teto 25/25 visível`);
+    const faixaEl = page.locator('#vista-porti .n3a-rotinas-faixa');
+    const faixaTxt = await faixaEl.innerText();
+    const temTeto = await faixaEl.evaluate((el) => el.classList.contains('teto'));
+    conferir(!temTeto && faixaTxt.includes('3 rotinas aguardando aprovação (26 no total)') && !faixaTxt.includes('teto atingido') && !faixaTxt.includes('/25'), `faixa sem teto visível com 26 pendentes (${faixaTxt})`);
 
     const m = await page.evaluate(() => {
       const doc = document.documentElement;
@@ -264,7 +266,7 @@ async function passada(nome, largura, altura, tema) {
     const contFinal = await page.locator('#vista-porti [data-subvista="envios"] .sub-cont').innerText();
     conferir(contFinal.trim() === '1', `contador Envios caiu para 1 após aprovar e recusar (veio ${contFinal.trim()})`);
     const faixaPos = await page.locator('#vista-porti .n3a-rotinas-faixa').innerText();
-    conferir(faixaPos.includes('23/25'), `faixa atualizou de 25/25 para 23/25 (${faixaPos})`);
+    conferir(faixaPos.includes('1 rotina aguardando aprovação (24 no total)'), `faixa atualizou de 26 para 24 sem teto (${faixaPos})`);
     await print('depois-acao');
 
     conferir(erros.length === 0, `0 erros de console/página (${erros.join('; ') || 'ok'})`);

@@ -155,6 +155,7 @@ export class GerenciadorAbas {
       }
     });
     ouvir('sessao', () => this.atualizarEstadosAbas());
+    ouvir('sessao-trocada', (t) => t && this.trocarSessaoAba(t.de, t.para));
     ouvir('sessoes-lista', () => this.atualizarEstadosAbas());
     ouvir('contador', () => this.atualizarEstadosAbas());
     ouvir('sessao-prefs', () => this.render());
@@ -179,6 +180,22 @@ export class GerenciadorAbas {
       if (a) return { painel: p, aba: a };
     }
     return null;
+  }
+
+  trocarSessaoAba(de, para) {
+    if (!de || !para || de === para) return false;
+    const ach = this.encontrarPorChave(`conversa:${de}`);
+    if (!ach) return false;
+    const dup = this.encontrarPorChave(`conversa:${para}`);
+    if (dup && dup.aba !== ach.aba) {
+      this.fechar(ach.aba.id, { forcar: true });
+      return true;
+    }
+    ach.aba.sessao = para;
+    ach.aba.chave = `conversa:${para}`;
+    this.render();
+    this.salvar();
+    return true;
   }
 
   

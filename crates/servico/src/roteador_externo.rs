@@ -2,7 +2,7 @@
 //! `cp_rot_<64 hex>` para clientes fora da VPS (ex.: Cloudflare Workers atrás de Cloudflare Access
 //! com Service Token):
 //!
-//! - Tokens armazenados apenas por hash SHA-256 em `roteador_tokens_externos` (migração 126),
+//! - Tokens armazenados apenas por hash SHA-256 em `roteador_tokens_externos` (migração 127),
 //!   com `permite_imagens`, `max_concorrencia` (`1..=8`), `max_chamadas_hora` (`1..=2000`) e
 //!   revogação irreversível (trigger SQLite).
 //! - Na borda pública (domínio do portal), `POST /api/v1/roteador/texto` NÃO entra em
@@ -44,9 +44,8 @@ use zeroize::Zeroizing;
 
 use crate::Srv;
 use crate::api::ErroApi;
-use crate::config::Papel;
 use crate::i2_comum::{
-    agora_ms, erro_c3, exigir_acao, exigir_humano, exigir_travas_sem_desafio, json_corpo,
+    TipoProva, agora_ms, erro_c3, exigir_acao, exigir_humano, exigir_travas_sem_desafio, json_corpo,
 };
 use crate::nucleo::estado::{comparar_hex_constante, sha256_hex};
 use crate::nucleo::{NucleoDominio, ok_json};
@@ -654,23 +653,14 @@ async fn listar_tokens_rota(
     Extension(cred): Extension<Credencial>,
 ) -> Response {
     let res: Result<Response, ErroApi> = async {
-        let ator = ident.ator()?;
-        exigir_humano(ator)?;
-        exigir_travas_sem_desafio(&cred)?;
-        let Some(nucleo) = srv.nucleo() else {
-            return Err(ErroApi::novo(
-                503,
-                "servidor.indisponivel",
-                "Domínio do núcleo indisponível.",
-                true,
-            ));
-        };
+        let (ator, nucleo) = exigir_humano(&srv, &ident)?;
+        exigir_travas_sem_desafio(nucleo, TipoProva::Titular, &ator, &cred).await?;
         let tokens = listar_tokens_da_pessoa(nucleo, &ator.pessoa).await?;
-        Ok(ok_json(json!({
+        ok_json(json!({
             "ok": true,
             "endpoint": ROTA_TEXTO,
             "tokens": tokens,
-        })))
+        }))
     }
     .await;
     match res {
@@ -688,18 +678,9 @@ async fn criar_token_rota(
     corpo: Bytes,
 ) -> Response {
     let res: Result<Response, ErroApi> = async {
-        let ator = ident.ator()?;
-        exigir_humano(ator)?;
         exigir_acao(&headers)?;
-        exigir_travas_sem_desafio(&cred)?;
-        let Some(nucleo) = srv.nucleo() else {
-            return Err(ErroApi::novo(
-                503,
-                "servidor.indisponivel",
-                "Domínio do núcleo indisponível.",
-                true,
-            ));
-        };
+        let (ator, nucleo) = exigir_humano(&srv, &ident)?;
+        exigir_travas_sem_desafio(nucleo, TipoProva::Titular, &ator, &cred).await?;
         let entrada: CorpoCriarToken = json_corpo(&corpo)?;
         let nome = validar_e_normalizar_nome(&entrada.nome)?;
         let max_concorrencia = validar_concorrencia(entrada.max_concorrencia)?;
@@ -763,24 +744,15 @@ async fn revogar_token_rota(
     corpo: Bytes,
 ) -> Response {
     let res: Result<Response, ErroApi> = async {
-        let ator = ident.ator()?;
-        exigir_humano(ator)?;
         exigir_acao(&headers)?;
-        exigir_travas_sem_desafio(&cred)?;
+        let (ator, nucleo) = exigir_humano(&srv, &ident)?;
+        exigir_travas_sem_desafio(nucleo, TipoProva::Titular, &ator, &cred).await?;
         if !corpo.is_empty() {
             let _: CorpoRevogarToken = json_corpo(&corpo)?;
         }
-        let Some(nucleo) = srv.nucleo() else {
-            return Err(ErroApi::novo(
-                503,
-                "servidor.indisponivel",
-                "Domínio do núcleo indisponível.",
-                true,
-            ));
-        };
-        let eh_admin = ator.papel == Papel::Administrador;
-        let out = revogar_token_interno(&srv, nucleo, &ator.pessoa, eh_admin, &id, "api_v1").await?;
-        Ok(ok_json(out))
+        let out =
+            revogar_token_interno(&srv, nucleo, &ator.pessoa, ator.admin(), &id, "api_v1").await?;
+        ok_json(out)
     }
     .await;
     match res {

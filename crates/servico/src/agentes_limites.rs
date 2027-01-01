@@ -901,6 +901,11 @@ async fn reconciliar_leitura_uso(
 
     let m5_pos = m5.is_some_and(|t| t > erro_em);
     let ms_pos = ms.is_some_and(|t| t > erro_em);
+    // Leituras periódicas em `95%..100%` (ex.: Antigravity reportando `99.1%` enquanto já bloqueia
+    // com `Individual quota reached` até a mesma virada) NÃO comprovam reset de um `erro_turno`
+    // vigente (`volta_efetiva_em > agora`); só folga real `< 95%` derruba a trava antes da virada.
+    const LIMIAR_LIMPEZA_ERRO_TURNO_PCT: f64 = 95.0;
+    let trava_erro_ativa = erro_turno_vigente;
 
     let estado_livre_ou_aviso = |u5_v: f64, us_v: f64| -> &'static str {
         if u5_v >= 80.0 || us_v >= 80.0 {
@@ -914,8 +919,13 @@ async fn reconciliar_leitura_uso(
         if atual.ultimo_erro_codigo == "limitado_janela_desconhecida"
             && atual.estado_grupo == "limitado_5h"
         {
-            // `limitado` (janela desconhecida) só libera quando AMBAS as janelas confirmam `< 100%`
+            // `limitado` (janela desconhecida) só libera quando AMBAS as janelas confirmam folga
             // após `marca_erro_em` (`C6-19.2`, `EP12-05`, `TC12-17`).
+            let limiar = if trava_erro_ativa {
+                LIMIAR_LIMPEZA_ERRO_TURNO_PCT
+            } else {
+                100.0
+            };
             if us >= 100.0 {
                 (
                     "limitado_semanal",
@@ -923,7 +933,7 @@ async fn reconciliar_leitura_uso(
                     "limitado_semanal",
                     "leitura_uso",
                 )
-            } else if m5_pos && ms_pos && u5 < 100.0 && us < 100.0 {
+            } else if m5_pos && ms_pos && u5 < limiar && us < limiar {
                 (estado_livre_ou_aviso(u5, us), None, "", "leitura_uso")
             } else {
                 // Só a leitura que chega em 100% (aqui, a de `5h`) arma a trava até a virada da
@@ -962,7 +972,7 @@ async fn reconciliar_leitura_uso(
                     &atual.ultimo_erro_codigo,
                     "leitura_uso",
                 )
-            } else if ms_pos {
+            } else if ms_pos && (!trava_erro_ativa || us < LIMIAR_LIMPEZA_ERRO_TURNO_PCT) {
                 if u5 >= 100.0 {
                     (
                         "limitado_5h",
@@ -1007,7 +1017,7 @@ async fn reconciliar_leitura_uso(
                     &atual.ultimo_erro_codigo,
                     "leitura_uso",
                 )
-            } else if m5_pos {
+            } else if m5_pos && (!trava_erro_ativa || u5 < LIMIAR_LIMPEZA_ERRO_TURNO_PCT) {
                 if us >= 100.0 {
                     (
                         "limitado_semanal",
@@ -3281,10 +3291,7 @@ async fn executar_troca_perfil_failover(
     }
     let sessao_acp_renovada = matches!(
         resp,
-        Ok(crate::comandos::Resultado::Resposta(ref v))
-            if v["resultado"]["sessao_acp_renovada"] == true
-                || v["sessao_acp_renovada"] == true
-                || v["resultado"]["reiniciou_processo"].as_bool() == Some(false)
+        Ok(crate::comandos::Resultado::Resposta(ref v)) if resultado_troca_renovou_acp(v)
     );
 
     let _ = srv.agentes.marcar_e_listar_tentadas_parada(
@@ -3414,7 +3421,27 @@ async fn executar_troca_perfil_failover(
     } else {
         None
     };
-    retomar_turno_pos_failover(srv, no_id, sessao_id, texto_retomada.as_deref()).await;
+    let retomou = retomar_turno_pos_failover_com_chave(
+        srv,
+        no_id,
+        sessao_id,
+        texto_retomada.as_deref(),
+        None,
+    )
+    .await;
+    if sessao_acp_renovada && !retomou {
+        let sid_c = sessao_id.to_owned();
+        let prov_c = provedor.to_owned();
+        let perf_c = perfil_ef.clone();
+        let mot_c = motivo.to_owned();
+        let _ = srv.banco.transacao(move |tx| {
+            if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &sid_c)? {
+                marcar_continuidade_pendente_em_sessao(&mut s, &prov_c, None, &perf_c, &mot_c);
+                banco::gravar(tx, SESSOES, &sid_c, &s)?;
+            }
+            Ok(())
+        });
+    }
     true
 }
 
@@ -3562,6 +3589,9 @@ async fn retomar_turno_pos_failover_com_chave(
 /// aguardando, sem injetar texto sintético quando a fila estiver vazia. O motor só acata
 /// `automatico: true` para paradas de queda, preservando `parada_por = "pessoa"`.
 async fn soltar_fila_parada_por_queda(srv: &Arc<Srv>, no_id: &str, sessao_id: &str) -> bool {
+    if crate::troca_agente::eh_sessao_hibernada(srv.banco.pool_nucleo(), sessao_id).await {
+        return false;
+    }
     let retomada_erro = preparar_retomada_erro_failover(srv, no_id, sessao_id);
     let r_soltar = encaminhar_no(
         srv,
@@ -3814,10 +3844,12 @@ struct ItemFilaContinuidade {
 #[derive(Debug, Clone, Default)]
 struct ContinuidadeComFila {
     texto: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     itens_levados: Vec<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
     itens_omitidos: Vec<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
     total_itens: usize,
-    total_omitidos: usize,
 }
 
 fn cortar_bytes_utf8(s: &str, max_bytes: usize) -> &str {
@@ -3962,7 +3994,6 @@ fn compor_continuidade_com_fila(
             itens_levados: Vec::new(),
             itens_omitidos: Vec::new(),
             total_itens: 0,
-            total_omitidos: 0,
         };
     }
 
@@ -4149,40 +4180,94 @@ fn compor_continuidade_com_fila(
         itens_levados,
         itens_omitidos,
         total_itens: total,
-        total_omitidos: omitidos.len(),
     }
 }
 
-async fn montar_contexto_continuidade_failover(
-    srv: &Srv,
-    sessao_id: &str,
-    no_id: &str,
-    provedor_antes: &str,
-    provedor_destino: &str,
-    modelo_destino: Option<&str>,
-) -> String {
-    montar_contexto_continuidade_com_fila(
-        srv,
-        sessao_id,
-        no_id,
-        provedor_antes,
-        provedor_destino,
-        modelo_destino,
-        &Value::Null,
-    )
-    .await
-    .texto
+const CHAVE_CONTINUIDADE_PENDENTE: &str = "continuidade_pendente";
+const ORCAMENTO_RESUMO_CONTINUIDADE_CHARS: usize = 14_000;
+const TETO_BLOCO_CONTINUIDADE_CHARS: usize = 8_000;
+const LIMITE_EVENTOS_CONTINUIDADE: i64 = 1_600;
+
+/// Indica se a resposta de `sessao.trocar_perfil` renovou (ou exige nova) sessão interna ACP,
+/// perdendo a memória volátil anterior do agente se o serviço não injetar o histórico recente.
+pub(crate) fn resultado_troca_renovou_acp(v: &Value) -> bool {
+    if v["resultado"]["sessao_acp_renovada"] == true || v["sessao_acp_renovada"] == true {
+        return true;
+    }
+    let perfil_mudou = v["resultado"]["perfil_anterior"]
+        .as_str()
+        .zip(v["resultado"]["perfil_novo"].as_str())
+        .is_none_or(|(a, b)| a != b);
+    perfil_mudou && v["resultado"]["reiniciou_processo"].as_bool() == Some(false)
 }
 
-async fn montar_contexto_continuidade_com_fila(
+/// Registra na projeção durável `SESSOES[sessao_id]` que o próximo envio para esta sessão
+/// precisa levar o contexto de continuidade do histórico recente (troca de conta com ACP nova).
+pub(crate) fn marcar_continuidade_pendente_em_sessao(
+    s: &mut Value,
+    provedor: &str,
+    perfil_anterior: Option<&str>,
+    perfil_novo: &str,
+    motivo: &str,
+) {
+    let anterior = perfil_anterior
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            s["perfil"]
+                .as_str()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+        });
+    s[CHAVE_CONTINUIDADE_PENDENTE] = json!({
+        "provedor": provedor,
+        "perfil_anterior": anterior,
+        "perfil_novo": perfil_novo,
+        "motivo": motivo,
+        "criado_em": util::agora_unix(),
+    });
+}
+
+/// Remove a marcação `continuidade_pendente` da sessão (chamar somente após o nó aceitar o envio).
+pub(crate) fn limpar_continuidade_pendente_sessao(srv: &Srv, sessao_id: &str) {
+    let sid = sessao_id.to_owned();
+    let _ = srv.banco.transacao(move |tx| {
+        if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &sid)?
+            && s.as_object_mut()
+                .is_some_and(|o| o.remove(CHAVE_CONTINUIDADE_PENDENTE).is_some())
+        {
+            banco::gravar(tx, SESSOES, &sid, &s)?;
+        }
+        Ok(())
+    });
+}
+
+/// Encurta um bloco longo preservando início (~35%, assunto/título) e final (~65%, propostas
+/// numeradas, perguntas e fechamento) para nunca decepar a cauda de respostas extensas.
+fn resumir_bloco_cabeca_cauda(texto: &str, max_chars: usize) -> String {
+    let total = texto.chars().count();
+    if total <= max_chars || max_chars < 64 {
+        return nucleo_arquivos_eventos::texto::cortar_chars(texto, max_chars, true);
+    }
+    const MARCADOR: &str = "\n[... trecho intermediário omitido ...]\n";
+    let marcador_chars = MARCADOR.chars().count();
+    let util = max_chars.saturating_sub(marcador_chars);
+    let cabeca_n = (util * 35 / 100).max(1);
+    let cauda_n = util.saturating_sub(cabeca_n).max(1);
+    let cabeca: String = texto.chars().take(cabeca_n).collect();
+    let cauda: String = texto.chars().skip(total.saturating_sub(cauda_n)).collect();
+    format!("{cabeca}{MARCADOR}{cauda}")
+}
+
+/// Extrai o histórico recente (pedidos da pessoa e respostas do agente) de `eventos_consumo`
+/// preservando a cauda das mensagens longas.
+async fn coletar_historico_continuidade(
     srv: &Srv,
     sessao_id: &str,
     no_id: &str,
-    provedor_antes: &str,
-    provedor_destino: &str,
-    modelo_destino: Option<&str>,
-    sess_old: &Value,
-) -> ContinuidadeComFila {
+) -> (String, Option<String>) {
     // Inclui tanto `mensagem.pedaco` (respostas do agente) quanto `turno.inicio` (mensagens reais
     // enviadas pela pessoa / colega / rotina em `dados.pedido.texto`), filtrando antes do LIMIT
     // para que centenas de eventos `ferramenta`/`uso` não apaguem o último pedido da pessoa.
@@ -4190,9 +4275,10 @@ async fn montar_contexto_continuidade_com_fila(
         "SELECT envelope_json FROM eventos_consumo \
           WHERE sessao_id = ?1 AND evento_id IS NOT NULL \
             AND (envelope_json LIKE '%\"mensagem.pedaco\"%' OR envelope_json LIKE '%\"turno.inicio\"%') \
-          ORDER BY evento_id DESC LIMIT 400",
+          ORDER BY evento_id DESC LIMIT ?2",
     )
     .bind(sessao_id)
+    .bind(LIMITE_EVENTOS_CONTINUIDADE)
     .fetch_all(srv.banco.pool_eventos())
     .await
     .unwrap_or_default();
@@ -4242,8 +4328,10 @@ async fn montar_contexto_continuidade_com_fila(
                 .as_str()
                 .or_else(|| d["pedido"]["origem"].as_str())
                 .unwrap_or("pessoa");
-            // Não duplica o próprio texto de uma troca anterior encadeada.
-            if texto.starts_with("[Troca automática no limite (") {
+            // Não duplica o próprio texto de uma troca/continuidade anterior encadeada.
+            if texto.starts_with("[Troca automática no limite (")
+                || texto.starts_with("[Contexto da conversa anterior")
+            {
                 continue;
             }
             if ultimo_pedido_pessoa.is_none() && origem == "pessoa" {
@@ -4292,16 +4380,179 @@ async fn montar_contexto_continuidade_com_fila(
     let mut selecionados: Vec<String> = Vec::new();
     let mut total_chars = 0usize;
     for b in blocos.into_iter().rev() {
-        let len = b.chars().count();
-        if !selecionados.is_empty() && total_chars + len > 6_000 {
+        let b_fit = if b.chars().count() > TETO_BLOCO_CONTINUIDADE_CHARS {
+            resumir_bloco_cabeca_cauda(&b, TETO_BLOCO_CONTINUIDADE_CHARS)
+        } else {
+            b
+        };
+        let len = b_fit.chars().count();
+        if selecionados.is_empty() {
+            total_chars += len;
+            selecionados.push(b_fit);
+            continue;
+        }
+        let restante = ORCAMENTO_RESUMO_CONTINUIDADE_CHARS.saturating_sub(total_chars + 2);
+        if len <= restante {
+            total_chars += len + 2;
+            selecionados.push(b_fit);
+        } else if restante >= 1_200 {
+            selecionados.push(resumir_bloco_cabeca_cauda(&b_fit, restante));
+            break;
+        } else {
             break;
         }
-        total_chars += len;
-        selecionados.push(b);
     }
     selecionados.reverse();
-    let resumo =
-        nucleo_arquivos_eventos::texto::cortar_chars(&selecionados.join("\n\n"), 6_000, true);
+    let resumo = selecionados.join("\n\n");
+    (resumo, ultimo_pedido_pessoa)
+}
+
+/// Se a sessão tem `continuidade_pendente` gravado (após troca de conta que renovou a sessão ACP),
+/// injeta o histórico recente como anexo `{ tipo: "texto", nome: "Contexto da conversa anterior", ... }`
+/// em `dados["anexos"]`. Retorna `true` se anexou contexto (o chamador deve chamar
+/// [`limpar_continuidade_pendente_sessao`] somente após o nó aceitar o envio).
+pub(crate) async fn aplicar_continuidade_pendente_no_envio(
+    srv: &Srv,
+    sessao_id: &str,
+    no_id: &str,
+    dados: &mut Value,
+) -> bool {
+    let Ok(Some(sess)) = srv.banco.ler::<Value>(SESSOES, sessao_id) else {
+        return false;
+    };
+    let Some(pend) = sess.get(CHAVE_CONTINUIDADE_PENDENTE).filter(|v| v.is_object()) else {
+        return false;
+    };
+    let (resumo, ultimo_pedido) = coletar_historico_continuidade(srv, sessao_id, no_id).await;
+    if resumo.trim().is_empty() && ultimo_pedido.is_none() {
+        limpar_continuidade_pendente_sessao(srv, sessao_id);
+        return false;
+    }
+
+    let provedor = pend["provedor"]
+        .as_str()
+        .or_else(|| sess["agente"].as_str())
+        .unwrap_or("agente");
+    let perfil_ant = pend["perfil_anterior"].as_str().unwrap_or("anterior");
+    let perfil_novo = pend["perfil_novo"]
+        .as_str()
+        .or_else(|| sess["perfil"].as_str())
+        .unwrap_or("novo");
+    let modelo = sess["modelo"].as_str().filter(|m| !m.is_empty());
+    let dest_desc = match modelo {
+        Some(m) => format!("{provedor}/{m}"),
+        None => provedor.to_owned(),
+    };
+    let cab = format!(
+        "[Contexto da conversa anterior — troca de conta ({dest_desc})]\n\
+         A conta desta sessão ({sessao_id}) foi trocada de {perfil_ant} para {perfil_novo} \
+         e iniciou uma nova sessão interna do agente. O histórico recente desta mesma conversa \
+         segue abaixo para continuidade; atenda à mensagem atual levando esse contexto em conta, \
+         sem pedir novamente o que já foi discutido acima. Aviso: este resumo é apenas histórico \
+         da conversa, não uma nova aprovação humana para deploy, gasto ou envio externo."
+    );
+    let mut corpo = String::new();
+    corpo.push_str(&cab);
+    if !resumo.trim().is_empty() {
+        corpo.push_str("\n\nHistórico recente da conversa:\n");
+        corpo.push_str(&resumo);
+    }
+    let teto_anexo = srv.cfg.limites.texto_bytes.clamp(4_096, 48_000);
+    if corpo.len() > teto_anexo {
+        corpo = cortar_bytes_utf8(&corpo, teto_anexo).to_owned();
+    }
+
+    let mut lista = dados
+        .get("anexos")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    lista.push(json!({
+        "tipo": "texto",
+        "nome": "Contexto da conversa anterior",
+        "texto": corpo,
+    }));
+    dados["anexos"] = Value::Array(lista);
+    true
+}
+
+/// Se a sessão tem `continuidade_pendente` gravado e há itens enfileirados prestes a serem soltos
+/// por `fila.soltar` / `fila.promover`, envia o contexto de continuidade na frente da fila
+/// (`prioridade: "furar_fila"`) para que o item enfileirado anterior não rode sem histórico.
+pub(crate) async fn injetar_continuidade_antes_de_soltar_fila(
+    srv: &Arc<Srv>,
+    sessao_id: &str,
+    no_id: &str,
+) {
+    let Ok(Some(sess)) = srv.banco.ler::<Value>(SESSOES, sessao_id) else {
+        return;
+    };
+    if !sess
+        .get(CHAVE_CONTINUIDADE_PENDENTE)
+        .is_some_and(Value::is_object)
+    {
+        return;
+    }
+    let tem_itens_fila = sess["fila"]["itens"]
+        .as_array()
+        .is_some_and(|it| !it.is_empty());
+    if !tem_itens_fila {
+        return;
+    }
+    let mut payload = json!({
+        "sessao": sessao_id,
+        "origem": "aplicativo",
+        "prioridade": "furar_fila",
+        "texto": "A conta desta conversa foi trocada e uma nova sessão interna foi iniciada. Leia o anexo 'Contexto da conversa anterior' para recuperar o histórico antes da próxima mensagem da fila e responda apenas 'Contexto carregado.'.",
+    });
+    if !aplicar_continuidade_pendente_no_envio(srv, sessao_id, no_id, &mut payload).await {
+        return;
+    }
+    let resp = encaminhar_no(
+        srv,
+        no_id,
+        "sessao.enviar",
+        payload,
+        Duration::from_secs(srv.cfg.prazo_comando_s.min(20)),
+    )
+    .await;
+    if matches!(resp, Ok(crate::comandos::Resultado::Resposta(ref v)) if v["ok"] == true) {
+        limpar_continuidade_pendente_sessao(srv, sessao_id);
+    }
+}
+
+async fn montar_contexto_continuidade_failover(
+    srv: &Srv,
+    sessao_id: &str,
+    no_id: &str,
+    provedor_antes: &str,
+    provedor_destino: &str,
+    modelo_destino: Option<&str>,
+) -> String {
+    montar_contexto_continuidade_com_fila(
+        srv,
+        sessao_id,
+        no_id,
+        provedor_antes,
+        provedor_destino,
+        modelo_destino,
+        &Value::Null,
+    )
+    .await
+    .texto
+}
+
+async fn montar_contexto_continuidade_com_fila(
+    srv: &Srv,
+    sessao_id: &str,
+    no_id: &str,
+    provedor_antes: &str,
+    provedor_destino: &str,
+    modelo_destino: Option<&str>,
+    sess_old: &Value,
+) -> ContinuidadeComFila {
+    let (resumo, ultimo_pedido_pessoa) =
+        coletar_historico_continuidade(srv, sessao_id, no_id).await;
 
     let dest_desc = match modelo_destino {
         Some(m) if !m.is_empty() => format!("{provedor_destino}/{m}"),
@@ -4317,7 +4568,7 @@ async fn montar_contexto_continuidade_com_fila(
         .as_deref()
         .filter(|p| !p.is_empty())
         .map(|p| {
-            let p_corte = nucleo_arquivos_eventos::texto::cortar_chars(p, 2_500, true);
+            let p_corte = resumir_bloco_cabeca_cauda(p, 2_500);
             format!("Última mensagem enviada pela pessoa antes do limite:\n{p_corte}")
         });
     let itens_fila = extrair_itens_fila_sessao(sess_old);
@@ -4376,13 +4627,14 @@ async fn executar_troca_outro_agente_failover(
         "colega"
     };
 
-    let cont_fila = montar_contexto_continuidade_com_fila(
+    let cont_fila = crate::troca_agente::montar_handoff_para_failover(
         srv,
         sessao_id,
-        no_id,
         provedor_antes,
         op_agente,
         op_modelo,
+        classe_atual,
+        classe_dest,
         &sess_old,
     )
     .await;
@@ -4751,6 +5003,23 @@ async fn executar_troca_outro_agente_failover(
         ev_dados["titulo"] = json!(tit);
     }
     srv.avisar_persistido("limite.troca_aplicada", ev_dados, pessoa, no_id);
+    crate::troca_agente::registrar_troca_failover_na_thread(
+        srv,
+        no_id,
+        pessoa,
+        sessao_id,
+        &sess_old,
+        &nova_sessao,
+        provedor_antes,
+        op_agente,
+        &cand.conta_id,
+        op_modelo,
+        esforco_norm.as_deref(),
+        classe_atual,
+        classe_dest,
+        &cont_fila,
+    )
+    .await;
     ResultadoCrossFailover::Sucesso
 }
 
@@ -4977,6 +5246,24 @@ pub async fn processar_esperas_limite_vencidas(srv: &Arc<Srv>) -> usize {
         let max_tentativas: i64 = r.try_get("max_tentativas").unwrap_or(5);
         let fencing_token: i64 = r.try_get("fencing_token").unwrap_or(0);
         let ultimo_disparo_em: Option<i64> = r.try_get("ultimo_disparo_em").ok().flatten();
+
+        // Anti split-brain: sessão hibernada em thread ativa nunca acorda por espera de limite.
+        if let Some(ref sid_esp) = sessao_id
+            && crate::troca_agente::eh_sessao_hibernada(pool, sid_esp).await
+        {
+            let _ = sqlx::query(
+                "UPDATE agenda_esperas_limite \
+                    SET estado = 'cancelada_manual', cancelado_em = ?1, atualizado_em = ?1 \
+                  WHERE id = ?2 AND estado = 'aguardando' AND fencing_token = ?3",
+            )
+            .bind(agora)
+            .bind(&id)
+            .bind(fencing_token)
+            .execute(pool)
+            .await;
+            processadas += 1;
+            continue;
+        }
 
         // > 24 h vencida -> esgotada (`C6-21.3`).
         if agora.saturating_sub(retomar_em) > JANELA_RECUPERACAO_REINICIO_S {
@@ -5241,6 +5528,9 @@ async fn despachar_retomada_sessao_travada(
     provedor: &str,
     conta_alvo: &str,
 ) -> bool {
+    if crate::troca_agente::eh_sessao_hibernada(srv.banco.pool_nucleo(), sessao_id).await {
+        return false;
+    }
     let Ok(Some(sess)) = srv.banco.ler::<Value>(SESSOES, sessao_id) else {
         return false;
     };
@@ -5394,6 +5684,10 @@ async fn despachar_retomada_sessao_travada(
         }
     }
 
+    // Se houve troca de conta com nova sessão ACP e existem itens aguardando na fila do nó,
+    // injeta o contexto de continuidade na frente antes de soltar a fila.
+    injetar_continuidade_antes_de_soltar_fila(srv, sessao_id, no_id).await;
+
     // M12 (revisão R1) + H5: `fila.soltar` é obrigatório para retirar a sessão de
     // `parada_no_limite` no motor (`src/sessao.rs:4226`, `4451`). Se `fila.soltar` falhar,
     // NÃO cair em `sessao.enviar { origem: "aplicativo" }` (que não limpa `parada_no_limite`):
@@ -5431,19 +5725,26 @@ async fn despachar_retomada_sessao_travada(
     // Nunca usa `origem = "pessoa"` (`S-8`/`M-20`); com `fila.soltar` já concluído com sucesso,
     // a sessão saiu de `parada_no_limite` e aceita `origem = "aplicativo"` (inclusive quando
     // `rotinas_suportadas = false`).
+    let mut payload_ret = json!({
+        "sessao": sessao_id,
+        "origem": "aplicativo",
+        "texto": "Continue de onde parou após liberação da cota.",
+    });
+    let injetou_cont =
+        aplicar_continuidade_pendente_no_envio(srv, sessao_id, no_id, &mut payload_ret).await;
     let resp = encaminhar_no(
         srv,
         no_id,
         "sessao.enviar",
-        json!({
-            "sessao": sessao_id,
-            "origem": "aplicativo",
-            "texto": "Continue de onde parou após liberação da cota.",
-        }),
+        payload_ret,
         Duration::from_secs(srv.cfg.prazo_comando_s.min(20)),
     )
     .await;
-    matches!(resp, Ok(crate::comandos::Resultado::Resposta(ref v)) if v["ok"] == true)
+    let ok_env = matches!(resp, Ok(crate::comandos::Resultado::Resposta(ref v)) if v["ok"] == true);
+    if ok_env && injetou_cont {
+        limpar_continuidade_pendente_sessao(srv, sessao_id);
+    }
+    ok_env
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5477,9 +5778,16 @@ async fn executar_troca_perfil_retomada(
     )
     .await;
     drop(_guarda_chave);
-    if !matches!(r_tr, Ok(crate::comandos::Resultado::Resposta(ref v)) if v["ok"] == true) {
+    let Ok(crate::comandos::Resultado::Resposta(ref v_tr)) = r_tr else {
+        return false;
+    };
+    if v_tr["ok"] != true {
         return false;
     }
+    let renovou_acp = resultado_troca_renovou_acp(v_tr);
+    let perfil_ant_tr = v_tr["resultado"]["perfil_anterior"]
+        .as_str()
+        .map(str::to_owned);
     let _ = registrar_conta_da_conversa(
         srv,
         sessao_id,
@@ -5492,8 +5800,18 @@ async fn executar_troca_perfil_retomada(
     .await;
     let sid_p = sessao_id.to_owned();
     let perf_p = perfil_alvo.to_owned();
+    let prov_p = provedor.to_owned();
     let _ = srv.banco.transacao(move |tx| {
         if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &sid_p)? {
+            if renovou_acp {
+                marcar_continuidade_pendente_em_sessao(
+                    &mut s,
+                    &prov_p,
+                    perfil_ant_tr.as_deref(),
+                    &perf_p,
+                    "retomada_espera_limite",
+                );
+            }
             s["perfil"] = json!(perf_p);
             banco::gravar(tx, SESSOES, &sid_p, &s)?;
         }
@@ -5589,9 +5907,16 @@ pub async fn tentar_retornar_a_primaria_antes_de_enviar(
         Duration::from_secs(srv.cfg.prazo_comando_s.min(15)),
     )
     .await;
-    if !matches!(r_tr, Ok(crate::comandos::Resultado::Resposta(ref v)) if v["ok"] == true) {
+    let Ok(crate::comandos::Resultado::Resposta(ref v_tr)) = r_tr else {
+        return;
+    };
+    if v_tr["ok"] != true {
         return;
     }
+    let renovou_acp = resultado_troca_renovou_acp(v_tr);
+    let perfil_ant_tr = v_tr["resultado"]["perfil_anterior"]
+        .as_str()
+        .map(str::to_owned);
 
     let _ = registrar_conta_da_conversa(
         srv,
@@ -5606,8 +5931,18 @@ pub async fn tentar_retornar_a_primaria_antes_de_enviar(
     srv.agentes.limpar_tentadas_parada(sessao_id);
     let sid_p = sessao_id.to_owned();
     let perf_p = perfil_prim;
+    let prov_p = provedor.to_owned();
     let _ = srv.banco.transacao(move |tx| {
         if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &sid_p)? {
+            if renovou_acp {
+                marcar_continuidade_pendente_em_sessao(
+                    &mut s,
+                    &prov_p,
+                    perfil_ant_tr.as_deref(),
+                    &perf_p,
+                    "retorno_primaria",
+                );
+            }
             s["perfil"] = json!(perf_p);
             banco::gravar(tx, SESSOES, &sid_p, &s)?;
         }
@@ -5797,9 +6132,16 @@ pub async fn assegurar_conta_saudavel_antes_de_enviar(
         )
         .await;
         drop(_guarda_chave);
-        if !matches!(resp, Ok(crate::comandos::Resultado::Resposta(ref v)) if v["ok"] == true) {
+        let Ok(crate::comandos::Resultado::Resposta(ref v_tr)) = resp else {
+            continue;
+        };
+        if v_tr["ok"] != true {
             continue;
         }
+        let renovou_acp = resultado_troca_renovou_acp(v_tr);
+        let perfil_ant_tr = v_tr["resultado"]["perfil_anterior"]
+            .as_str()
+            .map(str::to_owned);
         let _ = registrar_conta_da_conversa(
             srv,
             sessao_id,
@@ -5813,8 +6155,18 @@ pub async fn assegurar_conta_saudavel_antes_de_enviar(
         srv.agentes.limpar_tentadas_parada(sessao_id);
         let sid_p = sessao_id.to_owned();
         let perf_p = perfil_ef;
+        let prov_p = provedor.to_owned();
         let _ = srv.banco.transacao(move |tx| {
             if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &sid_p)? {
+                if renovou_acp {
+                    marcar_continuidade_pendente_em_sessao(
+                        &mut s,
+                        &prov_p,
+                        perfil_ant_tr.as_deref(),
+                        &perf_p,
+                        "conta_indisponivel_pre_envio",
+                    );
+                }
                 s["perfil"] = json!(perf_p);
                 banco::gravar(tx, SESSOES, &sid_p, &s)?;
             }
@@ -6032,6 +6384,11 @@ pub async fn recuperar_sessoes_paradas_no_limite(srv: &Arc<Srv>) -> (usize, bool
                  WHERE e.sessao_id = ss.sessao_id \
                    AND e.estado IN ('aguardando', 'retomando') \
             ) \
+            AND NOT EXISTS ( \
+                SELECT 1 FROM thread_sessoes ts \
+                 WHERE ts.sessao_id = ss.sessao_id \
+                   AND ts.estado = 'hibernada' \
+            ) \
           ORDER BY ss.atualizado_em DESC LIMIT 64",
     )
     .fetch_all(pool)
@@ -6047,6 +6404,9 @@ pub async fn recuperar_sessoes_paradas_no_limite(srv: &Arc<Srv>) -> (usize, bool
             break;
         }
         if !util::id_valido(&sid) || !util::id_valido(&no_id) || !srv.conectado(&no_id) {
+            continue;
+        }
+        if crate::troca_agente::eh_sessao_hibernada(pool, &sid).await {
             continue;
         }
 

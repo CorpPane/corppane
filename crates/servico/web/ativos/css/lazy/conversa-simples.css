@@ -3,9 +3,9 @@
    (não empurra o texto quando a ação atual muda). Tokens do tema, zero estilo inline,
    textos >= 13px, alvo de toque >= 40px no celular. */
 
-/* botão da vista no topo: texto só com espaço no painel (o painel pode ter 350 px num monitor largo) */
+/* botão da vista no topo: texto só com folga no painel (<= 780 px fica só o ícone para .conv-linha não quebrar) */
 .n3a-vista-txt { display: none; }
-@container conversa (min-width: 621px) {
+@container conversa (min-width: 781px) {
   .n3a-vista-txt { display: inline; }
 }
 

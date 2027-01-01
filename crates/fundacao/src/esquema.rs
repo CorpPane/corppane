@@ -1102,14 +1102,28 @@ pub const SQL_NUCLEO_PROXIES_PROVEDORES: &str = include_str!(concat!(
     arquivo_migracao_proxies_provedores_nucleo!()
 ));
 
+// Troca inline de agente/modelo com 1 thread canônica -> N sessões de provedor (`thread_estado`, `thread_sessoes`).
+macro_rules! arquivo_migracao_troca_inline_nucleo {
+    () => {
+        "126-troca-inline-agente.sql"
+    };
+}
+/// Versão (`user_version`) das tabelas `thread_estado` e `thread_sessoes` em `nucleo.db`.
+pub const VERSAO_MIGRACAO_TROCA_INLINE_NUCLEO: u32 = 126;
+pub const NOME_MIGRACAO_TROCA_INLINE_NUCLEO: &str = arquivo_migracao_troca_inline_nucleo!();
+pub const SQL_NUCLEO_TROCA_INLINE: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_troca_inline_nucleo!()
+));
+
 // Tokens gerenciáveis para clientes externos do roteador de IA (`cp_rot_...`, Workers/serviços).
 macro_rules! arquivo_migracao_roteador_externos_nucleo {
     () => {
-        "126-roteador-clientes-externos.sql"
+        "127-roteador-clientes-externos.sql"
     };
 }
 /// Versão (`user_version`) da tabela `roteador_tokens_externos` em `nucleo.db`.
-pub const VERSAO_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO: u32 = 126;
+pub const VERSAO_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO: u32 = 127;
 pub const NOME_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO: &str =
     arquivo_migracao_roteador_externos_nucleo!();
 pub const SQL_NUCLEO_ROTEADOR_EXTERNOS: &str = include_str!(concat!(
@@ -1187,6 +1201,7 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_APPS_ROTEADOR_NUCLEO,
     NOME_MIGRACAO_CHAVES_CAMPOS_NUCLEO,
     NOME_MIGRACAO_PROXIES_PROVEDORES_NUCLEO,
+    NOME_MIGRACAO_TROCA_INLINE_NUCLEO,
     NOME_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO,
     NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS,
     NOME_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS,
@@ -1511,6 +1526,11 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_PROXIES_PROVEDORES_NUCLEO,
         nome: NOME_MIGRACAO_PROXIES_PROVEDORES_NUCLEO,
         sql: SQL_NUCLEO_PROXIES_PROVEDORES,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_TROCA_INLINE_NUCLEO,
+        nome: NOME_MIGRACAO_TROCA_INLINE_NUCLEO,
+        sql: SQL_NUCLEO_TROCA_INLINE,
     },
     MigracaoSql {
         versao: VERSAO_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO,
@@ -1971,7 +1991,13 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         "table",
         "proxies_provedores",
     ),
-    // Tokens de clientes externos do roteador de IA (126).
+    // Troca inline de agente/modelo com 1 thread -> N sessões (126).
+    sentinela(
+        VERSAO_MIGRACAO_TROCA_INLINE_NUCLEO,
+        "table",
+        "thread_sessoes",
+    ),
+    // Tokens de clientes externos do roteador de IA (127).
     sentinela(
         VERSAO_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO,
         "table",

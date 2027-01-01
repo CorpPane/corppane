@@ -2454,7 +2454,6 @@ async fn listar_envios(
     ident.ator()?;
     let q = quem(&srv, &ident, &cred).await?;
     let filtro_area = area_da_consulta(&consulta)?;
-    let rotinas_teto = nucleo_agenda::rotinas_so::MAX_PROPOSTAS_PENDENTES;
     if !q.completo() {
         return Ok(resposta_privada(
             StatusCode::OK,
@@ -2462,7 +2461,7 @@ async fn listar_envios(
                 "ok": true,
                 "envios": [],
                 "rotinas": [],
-                "rotinas_teto": rotinas_teto,
+                "rotinas_teto": Value::Null,
                 "rotinas_total_pendentes": 0,
             }),
         ));
@@ -2588,7 +2587,7 @@ async fn listar_envios(
             "ok": true,
             "envios": envios,
             "rotinas": rotinas,
-            "rotinas_teto": rotinas_teto,
+            "rotinas_teto": Value::Null,
             "rotinas_total_pendentes": rotinas_total_pendentes,
         }),
     ))
