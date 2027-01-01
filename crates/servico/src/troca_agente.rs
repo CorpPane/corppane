@@ -2204,7 +2204,6 @@ async fn executar_troca_imediata_travada(
     } else {
         modo_efetivo_final = modo_efetivo;
         rebaixou_modo_final = rebaixou_modo;
-        modo_rebaixado_no = None;
 
         let ent_nova = EntradaHandoff {
             tipo: TipoHandoff::Nova,
