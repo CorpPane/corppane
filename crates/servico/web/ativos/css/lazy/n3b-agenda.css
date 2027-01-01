@@ -3,7 +3,37 @@
 .n3b-precisa { align-items: center; }
 .n3b-agenda-barra .n3b-seg { flex: none; }
 
+.n3b-tarefa { transition: border-color var(--dur-rapido, 150ms) var(--desliza), background-color var(--dur-rapido, 150ms) var(--desliza); }
 .n3b-tarefa .orq-card-cab { flex-wrap: wrap; }
+.n3b-gasto-pill { flex: none; white-space: nowrap; }
+.n3b-json-status.erro { color: var(--erro-texto); font-weight: 600; }
+.n3b-gatilho-abas { overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none; }
+.n3b-gatilho-abas::-webkit-scrollbar { display: none; }
+@keyframes n3b-lote-entrar {
+  from { opacity: 0; transform: translateY(14px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+.n3b-lote-flutuante {
+  position: sticky;
+  bottom: calc(12px + env(safe-area-inset-bottom));
+  z-index: 20;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border: 1px solid var(--marca-linha);
+  border-radius: var(--raio-2);
+  background: var(--painel);
+  box-shadow: var(--sombra-flutua);
+  animation: n3b-lote-entrar var(--dur-base, 220ms) var(--curva-drawer, cubic-bezier(0.32, 0.72, 0, 1));
+}
+.n3b-lote-flutuante[hidden] { display: none; }
+[data-secao-c6="1"] .n3b-led.vez,
+.n3b-ag-rodando .n3b-led.vez,
+.n3b-tarefa.col-andando .n3b-led.vez {
+  animation: cp-pulso-vivo var(--dur-vivo, 1800ms) var(--desliza) infinite;
+}
 .n3b-prio { flex: none; padding: 1px 7px; border: 1px solid var(--linha); border-radius: 999px; font-size: 13px; font-weight: 650; color: var(--apagado); font-variant-numeric: tabular-nums; }
 .n3b-prio.p1 { background: var(--erro-suave); border-color: var(--erro-linha); color: var(--erro-texto); }
 .n3b-prio.p2 { background: var(--vez-suave); border-color: var(--vez-linha); color: var(--texto); }
@@ -37,7 +67,7 @@ dialog.n3b-dlg-tarefa .dlg, dialog.n3b-dlg-log .dlg { width: min(720px, calc(100
 
 .n3b-agendado { display: grid; grid-template-columns: 64px minmax(0, 1fr); column-gap: 14px; }
 .n3b-agendado > :not(.n3b-ag-hora) { grid-column: 2; }
-.n3b-ag-hora { grid-row: 1 / span 6; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; padding-top: 2px; }
+.n3b-ag-hora { grid-row: 1 / -1; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; padding-top: 2px; }
 .n3b-ag-dia { font-size: 13px; color: var(--apagado); text-transform: uppercase; letter-spacing: .02em; }
 .n3b-ag-h { font-size: 1.15rem; font-variant-numeric: tabular-nums; }
 .n3b-disparos summary, .orq-concluidas summary { min-height: var(--alt); display: flex; align-items: center; cursor: pointer; }
@@ -73,4 +103,11 @@ dialog.n3b-dlg-tarefa .dlg, dialog.n3b-dlg-log .dlg { width: min(720px, calc(100
   .n3b-paginacao .acoes .botao,
   .n3b-cartao .n3b-paginacao .acoes .botao { min-height: 44px; min-width: 44px; }
   [data-secao-c6="1"] .orq-card .acoes .botao { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .n3b-tarefa { transition: none; }
+  .n3b-lote-flutuante,
+  [data-secao-c6="1"] .n3b-led.vez,
+  .n3b-ag-rodando .n3b-led.vez,
+  .n3b-tarefa.col-andando .n3b-led.vez { animation: none; }
 }

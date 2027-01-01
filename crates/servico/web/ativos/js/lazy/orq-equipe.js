@@ -164,8 +164,10 @@ export class VistaEquipe {
     this.memoriasErro = null;
     this.filtroMem = ''; // preenchido pela busca da Memória em n3b-equipe-mais.js (renderMemoria)
     this.filtros = { busca: '', setor: '', projeto: '', situacao: 'todos' };
+    this.modoFunc = 'grade';
     this.agrupar = 'setor';
     this.mais = null; // módulo n3b-equipe-mais.js (Modelos, Trocas, Memória)
+    this._espAberta = null;
     this._funcCasca = null;
     this.corpo = h('div.n3b-corpo');
     this.abas = subAbas('Sub-vistas de Equipe', SUBVISTAS_EQUIPE, this.subvista, (id) => this.definirSubvista(id));
@@ -409,15 +411,33 @@ export class VistaEquipe {
     const selProj = seletor([['', 'Todos os projetos']], this.filtros.projeto, { 'aria-label': 'Filtrar por projeto' });
     selProj.addEventListener('change', () => { this.filtros.projeto = selProj.value; this.render(); });
     const segSlot = h('div.func-seg');
+    const toggleModo = h('div.func-modo', { role: 'group', 'aria-label': 'Modo de exibição' },
+      [['grade', 'Grade'], ['lista', 'Lista']].map(([m, rot]) => {
+        const bt = h('button.n3b-seg-op', {
+          type: 'button',
+          'data-modo-func': m,
+          'aria-pressed': this.modoFunc === m ? 'true' : 'false',
+        }, rot);
+        bt.addEventListener('click', () => {
+          this.modoFunc = m;
+          this.renderFuncionarios();
+        });
+        return bt;
+      }),
+    );
     const btModelos = botao('Modelos prontos', { classe: 'pequeno', 'data-acao': 'modelos-prontos' }, () => this.abrirNovo({ modelos: true }));
     const btNovo = botao('Novo funcionário', { classe: 'primario pequeno', icone: 'novo', 'data-acao': 'novo-funcionario' }, () => this.abrirNovo());
-    const barra = h('div.n3b-barra.func-barra', busca, selSetor, selProj, segSlot, btModelos, btNovo);
+    const filtrosDet = h('details.func-filtros-det',
+      h('summary.botao.pequeno.fantasma', 'Filtros'),
+      h('div.func-filtros-corpo', selSetor, selProj, btModelos),
+    );
+    const barra = h('div.n3b-barra.func-barra', busca, segSlot, toggleModo, filtrosDet, btNovo);
     const ocultosSlot = h('div.func-ocultos-slot', { hidden: true });
     const bannerSlot = h('div.func-banner-slot', { hidden: true });
     const resumo = h('p.n3b-resumo', { 'aria-live': 'polite' });
-    const gradeEl = h('div.func-grade', { role: 'list' });
+    const gradeEl = h('div.func-grade', { role: 'list', 'data-modo': this.modoFunc });
     const sec = h('div.n3b-sec', ocultosSlot, barra, bannerSlot, resumo, gradeEl);
-    this._funcCasca = { sec, ocultosSlot, busca, selSetor, selProj, segSlot, btModelos, btNovo, bannerSlot, resumo, gradeEl };
+    this._funcCasca = { sec, ocultosSlot, busca, selSetor, selProj, segSlot, toggleModo, filtrosDet, btModelos, btNovo, bannerSlot, resumo, gradeEl };
     return this._funcCasca;
   }
 
@@ -448,11 +468,15 @@ export class VistaEquipe {
     const podeCriar = pode('equipe_editar');
     casca.btModelos.hidden = !podeCriar;
     casca.btNovo.hidden = !podeCriar;
+    casca.gradeEl.setAttribute('data-modo', this.modoFunc);
+    casca.gradeEl.classList.toggle('func-lista', this.modoFunc === 'lista');
+    if (casca.toggleModo) {
+      for (const b of casca.toggleModo.querySelectorAll('button[data-modo-func]')) {
+        b.setAttribute('aria-pressed', b.getAttribute('data-modo-func') === this.modoFunc ? 'true' : 'false');
+      }
+    }
 
-    const resumoTxt = reserva && todos.length
-      ? `Nenhum funcionário cadastrado: ${todos.length} agente${todos.length === 1 ? '' : 's'} visto${todos.length === 1 ? '' : 's'} nas máquinas e conversas · ${trab} trabalhando`
-      : `${todos.length} funcionário${todos.length === 1 ? '' : 's'} · ${trab} trabalhando · ${porTi} esperando por ti`;
-    if (casca.resumo.textContent !== resumoTxt) casca.resumo.textContent = resumoTxt;
+    this._atualizarResumoFunc(casca, todos, vis, reserva);
 
     const mostrarMuse = deveSugerirAgenteMuse({
       museDetectado: Boolean(this.museDisp && this.museDisp.museDetectado),
@@ -501,11 +525,26 @@ export class VistaEquipe {
     return eq.funcionarios.length ? eq.funcionarios : funcionariosDeReserva();
   }
 
+  _atualizarResumoFunc(casca, todos, vis, reserva = false) {
+    if (!casca || !casca.resumo) return;
+    const filtrado = !!(this.filtros.busca || this.filtros.setor || this.filtros.projeto || this.filtros.situacao !== 'todos');
+    const base = filtrado ? vis : todos;
+    const trab = base.filter((f) => estadoDoFuncionario(f.bruto).estado === 'rodando').length;
+    const porTi = base.filter((f) => estadoDoFuncionario(f.bruto).estado === 'esperando_permissao').length;
+    const resumoTxt = filtrado
+      ? `Mostrando ${vis.length} de ${todos.length} funcionário${todos.length === 1 ? '' : 's'} · ${trab} trabalhando · ${porTi} esperando por ti`
+      : reserva && todos.length
+        ? `Nenhum funcionário cadastrado: ${todos.length} agente${todos.length === 1 ? '' : 's'} visto${todos.length === 1 ? '' : 's'} nas máquinas e conversas · ${trab} trabalhando`
+        : `${todos.length} funcionário${todos.length === 1 ? '' : 's'} · ${trab} trabalhando · ${porTi} esperando por ti`;
+    if (casca.resumo.textContent !== resumoTxt) casca.resumo.textContent = resumoTxt;
+  }
+
   refazerGrade() {
     if (!this.gradeEl || !this.equipe) return;
     const nomes = { setor: (id) => this.nomeSetor(id), projeto: (id) => this.nomeProjeto(id) };
     const todos = this.funcionarios();
     const vis = filtrarFuncionarios(todos, this.filtros, nomes);
+    const reserva = !this.equipe.funcionarios.length;
     this.preencherGrade(vis);
     if (this._funcCasca) {
       const contar = (sit) => filtrarFuncionarios(todos, { ...this.filtros, situacao: sit }, nomes).length;
@@ -514,6 +553,7 @@ export class VistaEquipe {
       atualizarSlot(this._funcCasca.segSlot, assinSeg, () => {
         limpar(this._funcCasca.segSlot, segmentado('Situação', contsSeg, this.filtros.situacao, (id) => { this.filtros.situacao = id; this.render(); }));
       });
+      this._atualizarResumoFunc(this._funcCasca, todos, vis, reserva);
     }
   }
 
@@ -656,8 +696,12 @@ export class VistaEquipe {
           h('div.n3b-cartao-cab', h('strong', T(p.nome)), admin ? botao('Editar', { classe: 'fantasma pequeno' }, () => editar('projeto', p)) : null),
           p.descricao ? h('p.n3b-trecho', T(p.descricao)) : null,
           p.pasta ? h('p.apoio.mono', T(p.pasta)) : null,
-          p.repos.length ? h('ul.set-repos', p.repos.map((r) => h('li.mono', T(r)))) : null,
-          p.regras ? h('aside.set-regra', h('strong', 'Regra geral do projeto'), h('p', T(p.regras)), h('span.apoio', 'Entra no contexto de todo funcionário vinculado.')) : null,
+          p.regras ? h('p.n3b-trecho.set-regra-prev', T(p.regras)) : null,
+          (p.repos.length || p.regras) ? h('details.n3b-det-leve',
+            h('summary', `Ver regra e repos${p.repos.length ? ` (${p.repos.length})` : ''}`),
+            p.repos.length ? h('ul.set-repos', p.repos.map((r) => h('li.mono', T(r)))) : null,
+            p.regras ? h('aside.set-regra', h('strong', 'Regra geral do projeto'), h('p', T(p.regras)), h('span.apoio', 'Entra no contexto de todo funcionário vinculado.')) : null,
+          ) : null,
           h('div.func-pe', pilha(gente), h('span.num', `${gente.length} integrante${gente.length === 1 ? '' : 's'}`)),
         );
       })) : vazioN3b('Nenhum projeto', 'Projetos agrupam código e regras que valem pra todo funcionário vinculado.'),

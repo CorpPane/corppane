@@ -460,35 +460,41 @@ export function faixaPolitica(u, aoConfigurar = () => irPara('subir', 'como-sobe
 }
 
 /** Enfeita o cartão de entrega pronta (autor, título que abre a conversa, verificações, ações). */
-export function enriquecerEntrega(vs, e, art, { esperando = false, emCurso = false } = {}) {
+export function enriquecerEntrega(vs, e, art, { esperando = false, emCurso = false, compacto = false } = {}) {
   garantirCss('subir');
   art.classList.add('n3b-entrega');
   const cab = art.querySelector('.orq-card-cab');
   const autor = txt(ler(e, 'autor', 'funcionario_slug', 'agente')).replace(/^@/, '');
+  const mudaTxt = txt(e.muda);
+  const titRotulo = (esperando && mudaTxt) ? mudaTxt : (compacto ? projetoDe(e) : (mudaTxt || projetoDe(e)));
   if (cab) {
     if (autor) noInicio(cab, avatarDe(autor, 'livre', 'pp'));
     const tit = cab.querySelector('strong');
     if (tit && e.conversa_id) {
-      const b = h('button.n3b-tarefa-tit', { type: 'button', 'data-abrir-sessao': resolverIdSessao(e.conversa_id) || txt(e.conversa_id) }, T(projetoDe(e)));
+      const b = h('button.n3b-tarefa-tit', { type: 'button', 'data-abrir-sessao': resolverIdSessao(e.conversa_id) || txt(e.conversa_id) }, T(titRotulo));
       b.addEventListener('click', () => abrirConversa(e.conversa_id, b));
       tit.replaceWith(b);
     }
   }
   const meta = art.querySelector('.orq-card-meta');
   if (meta) {
+    if (compacto && esperando && mudaTxt) noInicio(meta, h('span.n3b-entrega-proj', T(projetoDe(e))));
     noInicio(meta, h('span.mono', `#${txt(e.id)}`));
     if (autor) meta.append(h('span.mono', `@${autor}`));
     const arq = num(ler(e, 'arquivos', 'n_arquivos'), NaN);
-    if (Number.isFinite(arq)) meta.append(h('span', `${arq} arquivo${arq === 1 ? '' : 's'}`));
+    if (Number.isFinite(arq)) meta.append(h('span', `${arq} arq.`));
     const mais = num(ler(e, 'linhas_mais', 'adicionadas'), NaN);
     const menos = num(ler(e, 'linhas_menos', 'removidas'), NaN);
     if (Number.isFinite(mais) || Number.isFinite(menos)) {
-      meta.append(h('span.n3b-delta', h('span.ok', `+${Number.isFinite(mais) ? mais : 0}`), ' / ', h('span.erro', `−${Number.isFinite(menos) ? menos : 0}`)));
+      meta.append(h('span.n3b-delta', h('span.ok', `+${Number.isFinite(mais) ? mais : 0}`), '/', h('span.erro', `−${Number.isFinite(menos) ? menos : 0}`)));
     }
   }
   const ver = verificacoes(e);
   if (ver.length) {
-    art.append(h('ul.n3b-verif', { 'aria-label': 'Verificações' }, ver.map(([id, rot, fam]) => h('li', { 'data-verif': id }, h(`span.n3b-led.${fam}`), rot))));
+    art.append(h('ul.n3b-verif', { 'aria-label': 'Verificações' }, ver.map(([id, rot, fam]) => {
+      const curto = fam === 'ok' && id !== 'migracao' ? rot.replace(/^Revisão por outro modelo:/, 'Revisão:').replace(/^Orçamento de consultas:/, 'Orçamento:') : rot;
+      return h(`li.n3b-verif-pill.${fam}`, { 'data-verif': id, title: rot }, h(`span.n3b-led.${fam}`), curto);
+    })));
   }
   if (emCurso && esperando) art.append(h('p.n3b-nota-seg', icone('cadeado'), ' Já há uma subida em curso neste projeto: esta espera a vez.'));
   if (esperando && podeEscrever()) {
@@ -498,7 +504,6 @@ export function enriquecerEntrega(vs, e, art, { esperando = false, emCurso = fal
       e.conversa_id ? botao('Ver mudanças', { classe: 'fantasma pequeno' }, () => abrirConversa(e.conversa_id)) : null,
       podeDecidir('subir_aprovar') ? botao('Retirar', { classe: 'perigo pequeno', 'data-acao': 'retirar-entrega' }, () => retirar(vs, e)) : null,
       menuMais('Mais ações da entrega', [
-        e.conversa_id ? ['Abrir conversa', () => abrirConversa(e.conversa_id)] : null,
         ['Solicitar nova revisão', () => pedidoNaCaixa(`Revisar de novo a entrega #${txt(e.id)} (${projetoDe(e)} · ${txt(e.branch)} · ${txt(e.sha).slice(0, 10)}).`)],
         ['Agendar promoção', () => pedidoNaCaixa(`Agendar a subida da entrega #${txt(e.id)} (${projetoDe(e)}) para `)],
         e.sha ? ['Copiar commit', () => copiar(txt(e.sha), 'Commit copiado.')] : null,
@@ -582,13 +587,19 @@ export function cabecalhoProjeto(g) {
 export function etapasDe(e) {
   const at = etapaAtiva(e);
   const pct = num(ler(e, 'etapa_pct', 'progresso'), NaN);
-  return h('ol.n3b-etapas', { 'aria-label': 'Etapas da subida' }, ETAPAS_SUBIDA.map(([id, rot], i) => {
-    const est = i < at ? 'feita' : i === at ? 'ativa' : 'falta';
-    return h(`li.n3b-etapa.${est}`, { 'data-etapa': id, 'aria-current': est === 'ativa' ? 'step' : undefined },
-      h(`span.n3b-led.${est === 'feita' ? 'ok' : est === 'ativa' ? 'vez' : ''}`),
-      h('span', rot),
-      est === 'ativa' ? barra(Number.isFinite(pct) ? pct : 50, 100, `${rot} em andamento`) : null);
-  }));
+  const ativaObj = ETAPAS_SUBIDA[Math.min(Math.max(at, 0), ETAPAS_SUBIDA.length - 1)];
+  return h('div.n3b-stepper',
+    h('ol.n3b-etapas.n3b-etapas-horiz', { 'aria-label': 'Etapas da subida' }, ETAPAS_SUBIDA.map(([id, rot], i) => {
+      const est = i < at ? 'feita' : i === at ? 'ativa' : 'falta';
+      return h(`li.n3b-etapa.${est}`, { 'data-etapa': id, 'aria-current': est === 'ativa' ? 'step' : undefined, title: rot },
+        h(`span.n3b-led.${est === 'feita' ? 'ok' : est === 'ativa' ? 'vez' : ''}`),
+        est === 'ativa' ? h('span.n3b-etapa-rot', rot) : h('span.so-leitor', rot),
+        est === 'ativa' ? barra(Number.isFinite(pct) ? pct : 50, 100, `${rot} em andamento`) : null);
+    })),
+    ativaObj && at < ETAPAS_SUBIDA.length
+      ? h('span.apoio.n3b-stepper-resumo', `Etapa ${at + 1}/${ETAPAS_SUBIDA.length}: ${ativaObj[1]}`)
+      : null,
+  );
 }
 
 export function enriquecerLote(vs, l, art) {
@@ -637,6 +648,47 @@ export function fiscalMediana(f) {
 // ---------- No ar ----------
 
 const LAT = [['10m', '+10 min'], ['75m', '+75 min'], ['24h', '+24 h']];
+
+export function itemNoArCompacto(vs, e) {
+  garantirCss('subir');
+  const sha10 = txt(e.sha).slice(0, 10);
+  const qd = quando(e.fim_em || e.atualizado_em || e.criado_em);
+  const lat = e.latencia && typeof e.latencia === 'object' ? e.latencia : null;
+  const est = txt(e.estado, 'no_ar');
+  const dots = lat
+    ? h('ul.n3b-lat.n3b-lat-compacto', { 'aria-label': 'Conferência de latência' }, LAT.map(([k, rot]) => {
+      const v = txt(lat[k] ?? lat[`l${k}`]);
+      const fam = /aprov|ok|passou/.test(v) ? 'ok' : /reprov|falh/.test(v) ? 'erro' : 'vez';
+      return h('li', { title: `${rot}: ${v || 'pendente'}` }, h(`span.n3b-led.${v ? fam : ''}`), h('span.n3b-lat-rot', rot));
+    }))
+    : null;
+  const btCopiarSha = sha10
+    ? botao(sha10, { classe: 'fantasma pequeno mono n3b-sha-bt', title: 'Copiar commit' }, (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      copiar(txt(e.sha), 'Commit copiado.');
+    })
+    : null;
+  return h('details.cartao.n3b-noar-item', { 'data-entrega': String(e.id || ''), 'data-estado': est, 'data-detalhe-chave': `noar-${txt(e.id)}` },
+    h('summary.n3b-noar-sum',
+      h('strong', T(projetoDe(e))),
+      btCopiarSha,
+      qd ? h('span.apoio', qd) : null,
+      est === 'retirada' ? seloEstado('retirada') : null,
+      dots,
+    ),
+    h('div.n3b-noar-corpo',
+      e.muda ? h('p.orq-card-texto', T(e.muda)) : null,
+      e.resultado ? h('p.apoio', T(e.resultado)) : null,
+      est === 'no_ar' && podeEscrever()
+        ? h('div.acoes',
+          botao('Ver medição de latência', { classe: 'fantasma pequeno' }, () => pedidoNaCaixa(`Como está a latência do deploy de ${projetoDe(e)} (${sha10})?`)),
+          podeDecidir('subir_aprovar') ? botao('Reverter versão', { classe: 'perigo pequeno', 'data-acao': 'reverter' }, () => reverter(vs, e)) : null,
+        )
+        : null,
+    ),
+  );
+}
 
 export function enriquecerNoAr(vs, e, art) {
   garantirCss('subir');
@@ -765,10 +817,14 @@ export function renderComoSobe(vs, corpo, { startups = [], startupFiltro = '' } 
         h('div.n3b-startup-pol-cab',
           h('strong', T(s.nome)),
           h(`span.selo${s.subida_auto ? '.ok' : ''}`, s.subida_auto ? 'automática' : 'manual')),
-        s.repos && s.repos.length
-          ? h('div.n3b-startup-repos', s.repos.map((r) => h('span.mono', T(r))))
-          : null,
-        s.regras ? h('p.apoio', T(s.regras)) : null))));
+        (s.repos && s.repos.length) || s.regras
+          ? h('details.n3b-det-leve',
+            h('summary', `Repos e regras${s.repos && s.repos.length ? ` (${s.repos.length})` : ''}`),
+            s.repos && s.repos.length
+              ? h('div.n3b-startup-repos', s.repos.map((r) => h('span.mono', T(r))))
+              : null,
+            s.regras ? h('p.apoio', T(s.regras)) : null)
+          : null))));
   };
   const invariantes = () => h('section.cartao.n3b-cartao.n3b-invariantes', { 'aria-label': 'Regras fixas' },
     h('h2', 'Sempre vale'),

@@ -668,25 +668,20 @@ export class VistaConsumo {
             { 'data-grupo': `${txt(g.provedor)}:${txt(g.grupo_cota)}` },
             h('div.n3b-cons-grupo-res-l',
               h('strong', txt(g.grupo_cota)),
-              h('span.apoio', `${liv} de ${tot} contas livres`),
-              menor != null ? h('span.apoio', `menor uso: ${menor}%`) : null,
-              liv === 0 && g.proxima_volta_em ? h('span.apoio', `próxima volta ${quando(g.proxima_volta_em)}`) : null),
-            tot > 0 ? anelUsoSvg(Math.round((liv * 100) / tot), {
-              rotulo: `${txt(g.grupo_cota)}: ${liv} de ${tot} livres`,
-              classe: liv === 0 ? 'critico' : liv < tot ? 'atencao' : 'ok',
-              textoCentro: `${liv}/${tot}`,
-            }) : null);
+              h('span.apoio', `${liv}/${tot} livres${menor != null ? ` · menor uso ${menor}%` : ''}`),
+              liv === 0 && g.proxima_volta_em ? h('span.apoio', `próxima volta ${quando(g.proxima_volta_em)}`) : null));
         }))))) : null,
       esperas ? h('div.n3b-faixa.vez', `${esperas} pedido${esperas > 1 ? 's' : ''} esperando a cota voltar.`) : null,
       h('div.n3b-lista', contas.map((c) => {
         const sems = listaDe(c, 'semanas_anteriores');
+        const gruposConta = listaDe(c, 'grupos');
         return h('article.cartao.n3b-cartao.n3b-cons-conta', { 'data-conta': txt(c.conta_id) },
           h('div.n3b-cartao-cab',
             h('strong', T(ler(c, 'apelido', 'conta_id'))),
             comSimbolo(txt(c.provedor), h('span.selo', txt(c.provedor))),
             h('span.selo', txt(c.escopo) === 'time' ? 'do time' : 'pessoal'),
             txt(c.estado_conta) && txt(c.estado_conta) !== 'ativa' ? h('span.selo.erro', txt(c.estado_conta).replace(/_/g, ' ')) : null),
-          listaDe(c, 'grupos').length ? h('div.n3b-cons-grupos', listaDe(c, 'grupos').map((g) => {
+          gruposConta.length ? h('div.n3b-cons-grupos', gruposConta.map((g) => {
             const dest = txt(g.destaque_sobra);
             const sobraAtual = g.sobra_atual_pct != null ? Math.round(num(g.sobra_atual_pct)) : null;
             const sobraPrev = g.sobra_prevista_pct != null ? Math.round(num(g.sobra_prevista_pct)) : null;
@@ -706,11 +701,13 @@ export class VistaConsumo {
                   h('span.num', `${Math.round(p)}%`),
                   volta ? h('span.apoio', `zera ${quando(volta)}`) : null);
               }),
-              g.volta_semanal_em ? h('div.n3b-meta.n3b-cons-prev',
-                h('span.apoio', `Renova ${quando(g.volta_semanal_em)}`),
-                ritmo != null ? h('span.apoio', `Ritmo: ${ritmo}% da semana`) : null,
-                h('span.apoio', g.previsao_fim_em ? `Previsão de fim: ${quando(g.previsao_fim_em)}` : 'Previsão: não acaba antes'),
-                sobraAtual != null ? h('span.apoio', sobraPrev != null ? `Sobra na renovação: ${sobraAtual}% agora (${sobraPrev}% prevista)` : `Sobra na renovação: ${sobraAtual}%`) : null) : null);
+              (g.volta_semanal_em && (g.previsao_fim_em || sobraAtual != null))
+                ? h('details.n3b-cons-det',
+                  h('summary.apoio', 'Previsão e sobra'),
+                  h('div.n3b-meta',
+                    h('span.apoio', g.previsao_fim_em ? `Previsão de fim: ${quando(g.previsao_fim_em)}` : 'Previsão: não acaba antes'),
+                    sobraAtual != null ? h('span.apoio', sobraPrev != null ? `Sobra na renovação: ${sobraAtual}% agora (${sobraPrev}% prevista)` : `Sobra na renovação: ${sobraAtual}%`) : null))
+                : null);
           })) : null,
           sems.length ? h('details.n3b-cons-semanas',
             h('summary.apoio', `Semanas anteriores (${sems.length})`),
@@ -828,17 +825,14 @@ export class VistaConsumo {
           tokPorChamada > 0 ? h('span.n3b-cons-sub', `${tokensCurto(tokPorChamada)}/chamada`) : null),
         hitTotal != null ? h('div.n3b-num.n3b-cons-kpi',
           h('strong.num', `${hitTotal}%`),
-          h('span.apoio', 'taxa de cache hit')) : null,
-        h('div.n3b-num.n3b-cons-kpi', h('strong.num', tokensCurto(num(t.tokens_cache_gravada))), h('span.apoio', 'cache escrito')),
-        h('div.n3b-num.n3b-cons-kpi', h('strong.num', tokensCurto(num(t.tokens_cache_lida))), h('span.apoio', 'lidos do cache')),
+          h('span.apoio', 'cache hit')) : null,
         h('div.n3b-num.n3b-cons-kpi', h('strong.num', String(num(t.turnos))), h('span.apoio', 'chamadas')),
-        h('div.n3b-num.n3b-cons-kpi', h('strong.num', String(num(t.sessoes))), h('span.apoio', 'conversas')),
         h('p.apoio.n3b-resumo-frase', `${txt(d.de)} a ${txt(d.ate)} (UTC)${this.aba === 'time' ? ' · toda a instalação' : ' · só tuas'}`)),
       (cardDiario || cardDonut) ? h('div.n3b-cons-graficos',
         cardDiario,
         cardDonut) : null,
       compBloco ? h('div.cartao.n3b-cartao', compBloco) : null,
-      linhas.length ? h('div.n3b-tabela-wrap', h('table.n3b-tabela',
+      linhas.length ? h('div.n3b-tabela-wrap.n3b-cons-tab-wrap', h('table.n3b-tabela.n3b-cons-tab-cards',
         h('thead', h('tr',
           h('th', rotuloGrupo.replace('Por ', '')),
           h('th.num', 'Tokens'),
@@ -860,18 +854,18 @@ export class VistaConsumo {
                 ? rotuloOrigem(ch)
                 : T(ch, '—');
           return h('tr', { 'data-chave': ch },
-            h('td', celChave),
-            h('td.num', tokensCurto(tok)),
-            h('td.num', tokensCurto(num(l.tokens_cache_gravada))),
-            h('td.num', tokensCurto(num(l.tokens_cache_lida))),
-            h('td.num', String(num(l.turnos))),
-            h('td.num', usdL != null ? (dolar(usdL) || 'US$ 0,00') : '—'),
-            h('td.n3b-col-autor', barra(num(l.participacao_pct), 100, `${num(l.participacao_pct)}%`)),
-            h('td.num', String(num(l.sessoes))));
+            h('td.n3b-td-princ', { 'data-label': rotuloGrupo.replace('Por ', '') }, celChave),
+            h('td.num', { 'data-label': 'Tokens' }, tokensCurto(tok)),
+            h('td.num', { 'data-label': 'Cache escrito' }, tokensCurto(num(l.tokens_cache_gravada))),
+            h('td.num', { 'data-label': 'Cache lido' }, tokensCurto(num(l.tokens_cache_lida))),
+            h('td.num', { 'data-label': 'Chamadas' }, String(num(l.turnos))),
+            h('td.num', { 'data-label': 'US$' }, usdL != null ? (dolar(usdL) || 'US$ 0,00') : '—'),
+            h('td.n3b-col-autor', { 'data-label': 'Participação' }, barra(num(l.participacao_pct), 100, `${num(l.participacao_pct)}%`)),
+            h('td.num', { 'data-label': 'Conversas' }, String(num(l.sessoes))));
         })))) : h('div.n3b-vazio', h('h2', 'Sem consumo nesta janela'), h('p.apoio', 'Nenhum turno de agente registrado no período.')),
-      porDia.length ? h('section.n3b-sec',
-        h('h2', 'Por dia'),
-        h('div.n3b-tabela-wrap', h('table.n3b-tabela',
+      porDia.length ? h('details.cartao.n3b-cartao.n3b-cons-det',
+        h('summary', `Por dia (${porDia.length})`),
+        h('div.n3b-tabela-wrap.n3b-cons-tab-wrap', h('table.n3b-tabela.n3b-cons-tab-cards',
           h('thead', h('tr',
             h('th', 'Dia'),
             h('th.num', 'Tokens'),
@@ -889,32 +883,31 @@ export class VistaConsumo {
                 ? Math.round((tokD * 100) / maxDiaTok)
                 : 0;
             return h('tr', { 'data-dia': txt(dia.dia) },
-              h('td.mono', txt(dia.dia)),
-              h('td.num', tokensCurto(tokD)),
-              h('td.num', tokensCurto(num(dia.tokens_cache_gravada))),
-              h('td.num', tokensCurto(num(dia.tokens_cache_lida))),
-              h('td.num', String(num(dia.turnos))),
-              h('td.n3b-col-autor', barra(relDia, 100, `${relDia}%`)),
-              h('td.num', usdD != null ? (dolar(usdD) || 'US$ 0,00') : '—'));
+              h('td.mono.n3b-td-princ', { 'data-label': 'Dia' }, txt(dia.dia)),
+              h('td.num', { 'data-label': 'Tokens' }, tokensCurto(tokD)),
+              h('td.num', { 'data-label': 'Cache escrito' }, tokensCurto(num(dia.tokens_cache_gravada))),
+              h('td.num', { 'data-label': 'Cache lido' }, tokensCurto(num(dia.tokens_cache_lida))),
+              h('td.num', { 'data-label': 'Chamadas' }, String(num(dia.turnos))),
+              h('td.n3b-col-autor', { 'data-label': 'Volume' }, barra(relDia, 100, `${relDia}%`)),
+              h('td.num', { 'data-label': 'US$' }, usdD != null ? (dolar(usdD) || 'US$ 0,00') : '—'));
           }))))) : null);
   }
 
   abrirGavetaConversa(p, base) {
     this.fecharGavetaConversa();
+    const origem = typeof document !== 'undefined' ? document.activeElement : null;
     const g = p.gasto || {};
     const usd = num(g.custo_usd) > 0 ? num(g.custo_usd) : (num(g.custo_micros) > 0 ? num(g.custo_micros) / 1e6 : null);
     const pct20x = base ? pctSemanaDe(g, base) : null;
     const modelos = listaDe(p, 'por_modelo');
     const comp = barraComposicaoTokens(g);
     const fechar = () => this.fecharGavetaConversa();
-    const onKey = (ev) => { if (ev.key === 'Escape') fechar(); };
-    if (typeof addEventListener === 'function') addEventListener('keydown', onKey);
     const fundo = h('div.n3b-cons-gaveta-fundo', { 'data-gaveta-conversa': txt(p.sessao) });
     fundo.addEventListener('click', (ev) => { if (ev.target === fundo) fechar(); });
-    const painel = h('aside.n3b-cons-gaveta', { role: 'dialog', 'aria-label': `Detalhe de ${txt(p.titulo, `conversa #${txt(p.sessao)}`)}` },
+    const painel = h('aside.n3b-cons-gaveta', { role: 'dialog', 'aria-modal': 'true', tabindex: '-1', 'aria-label': `Detalhe de ${txt(p.titulo, `conversa #${txt(p.sessao)}`)}` },
       h('div.n3b-cartao-cab',
         h('strong', txt(p.titulo, `conversa #${txt(p.sessao)}`)),
-        botao('Fechar', { classe: 'pequeno fantasma' }, fechar)),
+        botao('Fechar', { classe: 'pequeno fantasma', 'data-acao': 'fechar-gaveta' }, fechar)),
       h('div.n3b-meta',
         comSimbolo(txt(p.agente), rotuloCurto(p.agente, p.modelo)),
         p.origem ? h('span.selo', rotuloOrigem(p.origem)) : null,
@@ -935,16 +928,58 @@ export class VistaConsumo {
       h('div.n3b-barra',
         botao('Abrir no chat', { classe: 'pequeno' }, () => { fechar(); abrirConversa(p.sessao); }),
         botao('Fechar', { classe: 'pequeno fantasma' }, fechar)));
+    const focaveis = () => {
+      const saida = [];
+      for (const tag of ['button', 'a', 'input', 'select', 'textarea', '[tabindex]']) {
+        for (const el of painel.querySelectorAll(tag)) {
+          if (el.disabled || el.hidden || el.getAttribute('tabindex') === '-1') continue;
+          if (tag === 'a' && !el.hasAttribute('href')) continue;
+          if (!saida.includes(el)) saida.push(el);
+        }
+      }
+      return saida;
+    };
+    const onKey = (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        fechar();
+        return;
+      }
+      if (ev.key !== 'Tab') return;
+      const lista = focaveis();
+      if (!lista.length) {
+        ev.preventDefault();
+        if (typeof painel.focus === 'function') painel.focus();
+        return;
+      }
+      const primeiro = lista[0];
+      const ultimo = lista[lista.length - 1];
+      const ativo = typeof document !== 'undefined' ? document.activeElement : null;
+      if (ev.shiftKey) {
+        if (ativo === primeiro || !painel.contains(ativo)) {
+          ev.preventDefault();
+          ultimo.focus();
+        }
+      } else if (ativo === ultimo || !painel.contains(ativo)) {
+        ev.preventDefault();
+        primeiro.focus();
+      }
+    };
+    if (typeof addEventListener === 'function') addEventListener('keydown', onKey);
     fundo.append(painel);
     this.raiz.append(fundo);
-    this._gaveta = { fundo, onKey };
+    this._gaveta = { fundo, onKey, origem };
+    const ini = focaveis()[0] || painel;
+    if (ini && typeof ini.focus === 'function') ini.focus();
   }
 
   fecharGavetaConversa() {
     if (!this._gaveta) return;
-    if (typeof removeEventListener === 'function') removeEventListener('keydown', this._gaveta.onKey);
-    if (this._gaveta.fundo && this._gaveta.fundo.parentNode) this._gaveta.fundo.remove();
+    const { fundo, onKey, origem } = this._gaveta;
+    if (typeof removeEventListener === 'function') removeEventListener('keydown', onKey);
+    if (fundo && fundo.parentNode) fundo.remove();
     this._gaveta = null;
+    if (origem && origem.isConnected && typeof origem.focus === 'function') origem.focus();
   }
 
   renderConversas(d) {
@@ -974,23 +1009,9 @@ export class VistaConsumo {
       usarUsd: usarUsdMod,
     }) : null;
 
-    // Ranking visual clicável (top 8 conversas que mais gastaram)
-    const top8 = pedidos.slice(0, 8);
-    const usarUsdTop = top8.some((p) => (custoLinhaUsd(p.gasto) || 0) > 0);
-    const maxTop = Math.max(1, ...top8.map((p) => (usarUsdTop ? (custoLinhaUsd(p.gasto) || 0) : somaTok(p.gasto))));
-    const cardTopConv = top8.length ? h('div.cartao.n3b-cartao.n3b-cons-card-graf', { 'data-grafico': 'top-conversas' },
-      h('div.n3b-cartao-cab', h('strong', 'Top conversas por gasto'), h('span.apoio', 'clique para inspecionar')),
-      h('div.n3b-rank-lista', top8.map((p, idx) => {
-        const val = usarUsdTop ? (custoLinhaUsd(p.gasto) || 0) : somaTok(p.gasto);
-        const pct = (val * 100) / maxTop;
-        const bt = h('button.n3b-rank-item', { type: 'button', 'data-rank-sessao': txt(p.sessao) },
-          h('div.n3b-rank-topo',
-            h('span.n3b-rank-tit', txt(p.titulo, `conversa #${txt(p.sessao)}`)),
-            h('span.n3b-rank-val.num', textoGastoCurto(semRegua(p.gasto)) || '—')),
-          barraRankSvg(pct, `n3b-cor-${idx % 6}`));
-        bt.addEventListener('click', () => this.abrirGavetaConversa(p, base));
-        return bt;
-      }))) : null;
+    // Ranking unificado clicável (sem duplicar top 8 e tabela abaixo)
+    const usarUsdConv = pedidos.some((p) => (custoLinhaUsd(p.gasto) || 0) > 0);
+    const maxConv = Math.max(1, ...pedidos.map((p) => (usarUsdConv ? (custoLinhaUsd(p.gasto) || 0) : somaTok(p.gasto))));
 
     // Ranking visual de tarefas (quando a API trouxer por_tarefa)
     const usarUsdTar = tarefas.some((t) => (custoLinhaUsd(t.gasto) || 0) > 0);
@@ -1014,20 +1035,25 @@ export class VistaConsumo {
         blocoSemana20x(pctSemanaDe(d.total, d.semanal_20x || (d.total && d.total.semanal_20x))),
         todosPedidos.length ? h('div.n3b-num.n3b-cons-kpi', h('strong.num', String(todosPedidos.length)), h('span.apoio', 'conversas')) : null,
         hitArea != null ? h('div.n3b-num.n3b-cons-kpi', h('strong.num', `${hitArea}%`), h('span.apoio', 'cache hit')) : null),
-      (cardTopConv || cardModelos) ? h('div.n3b-cons-graficos', cardTopConv, cardModelos) : null,
-      cardTarefas,
-      h('section.n3b-sec', h('h2', 'Conversas que mais gastaram'),
-        pedidos.length ? h('div.n3b-tabela-wrap', h('table.n3b-tabela',
+      (cardModelos || cardTarefas) ? h('div.n3b-cons-graficos', cardModelos, cardTarefas) : null,
+      h('section.n3b-sec', { 'data-grafico': 'top-conversas' },
+        h('div.n3b-cartao-cab', h('h2', 'Conversas que mais gastaram'), h('span.apoio', 'clique para inspecionar')),
+        pedidos.length ? h('div.n3b-tabela-wrap.n3b-cons-tab-wrap', h('table.n3b-tabela.n3b-cons-tab-cards',
           h('thead', h('tr', h('th', 'Conversa'), h('th.n3b-col-autor', 'Agente'), h('th.num', 'Gasto'),
             temBase ? h('th.num', { title: 'Custo ÷ semana de uma conta Claude Max 20x (equivalente, mesma régua para qualquer conta)' }, 'Semana 20x') : null)),
-          h('tbody', pedidos.map((p) => {
-            const btn = h('button.n3b-link-conv', { type: 'button', 'data-abrir-gaveta': txt(p.sessao) }, txt(p.titulo, `conversa #${txt(p.sessao)}`));
+          h('tbody', pedidos.map((p, idx) => {
+            const val = usarUsdConv ? (custoLinhaUsd(p.gasto) || 0) : somaTok(p.gasto);
+            const pct = (val * 100) / maxConv;
+            const btn = h('button.n3b-link-conv', { type: 'button', 'data-abrir-gaveta': txt(p.sessao), 'data-rank-sessao': txt(p.sessao) }, txt(p.titulo, `conversa #${txt(p.sessao)}`));
             btn.addEventListener('click', () => this.abrirGavetaConversa(p, base));
             return h('tr', { 'data-sessao': txt(p.sessao) },
-              h('td', btn, p.origem && p.origem !== 'chat' ? h('span.selo.n3b-cons-orig', rotuloOrigem(p.origem)) : null),
-              h('td.n3b-col-autor', comSimbolo(txt(p.agente), rotuloCurto(p.agente, p.modelo))),
-              h('td.num', textoGastoCurto(semRegua(p.gasto)) || '—'),
-              temBase ? h('td.num', { 'data-semana-20x': '1' }, pctSemanaDe(p.gasto, base) || '—') : null);
+              h('td.n3b-td-princ', { 'data-label': 'Conversa' },
+                h('div.n3b-cons-conv-cel',
+                  h('div.n3b-cons-conv-tit', btn, p.origem && p.origem !== 'chat' ? h('span.selo.n3b-cons-orig', rotuloOrigem(p.origem)) : null),
+                  barraRankSvg(pct, `n3b-cor-${idx % 6}`))),
+              h('td.n3b-col-autor', { 'data-label': 'Agente' }, comSimbolo(txt(p.agente), rotuloCurto(p.agente, p.modelo))),
+              h('td.num', { 'data-label': 'Gasto' }, textoGastoCurto(semRegua(p.gasto)) || '—'),
+              temBase ? h('td.num', { 'data-label': 'Semana 20x', 'data-semana-20x': '1' }, pctSemanaDe(p.gasto, base) || '—') : null);
           })))) : h('p.apoio', 'Nenhuma conversa com gasto registrado nesta área.')));
   }
 }
