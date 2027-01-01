@@ -944,51 +944,342 @@ fn normalizar_esforcos_json(v: Option<&Value>) -> (Vec<String>, Option<String>) 
     (lista, padrao)
 }
 
+fn eh_opcao_modelo(item: &Value) -> bool {
+    item.get("categoria")
+        .or_else(|| item.get("category"))
+        .and_then(Value::as_str)
+        .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+        || item
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id.eq_ignore_ascii_case("model"))
+}
+
+fn eh_opcao_esforco(item: &Value) -> bool {
+    let bate = |s: &str| {
+        s.eq_ignore_ascii_case("thought_level")
+            || s.eq_ignore_ascii_case("effort")
+            || s.eq_ignore_ascii_case("reasoning_effort")
+    };
+    item.get("categoria")
+        .or_else(|| item.get("category"))
+        .and_then(Value::as_str)
+        .is_some_and(bate)
+        || item.get("id").and_then(Value::as_str).is_some_and(bate)
+}
+
+fn inserir_esforco_unico(lista: &mut Vec<String>, val: &str) {
+    let t = val.trim();
+    if !t.is_empty() && !lista.iter().any(|x| x == t) {
+        lista.push(t.to_owned());
+    }
+}
+
+fn extrair_esforcos_de_opcoes(op_val: &Value) -> (Vec<String>, Option<String>) {
+    let mut lista: Vec<String> = Vec::new();
+    let mut padrao: Option<String> = None;
+
+    if let Some(arr) = op_val.get("opcoes").and_then(Value::as_array) {
+        for item in arr.iter().filter(|i| eh_opcao_esforco(i)) {
+            if let Some(valores) = item.get("valores").and_then(Value::as_array) {
+                for v in valores {
+                    if let Some(s) = v
+                        .as_str()
+                        .or_else(|| v.get("valor").and_then(Value::as_str))
+                        .or_else(|| v.get("value").and_then(Value::as_str))
+                        .or_else(|| v.get("id").and_then(Value::as_str))
+                    {
+                        inserir_esforco_unico(&mut lista, s);
+                    }
+                }
+            }
+            if padrao.is_none()
+                && let Some(atual) = item
+                    .get("atual")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                inserir_esforco_unico(&mut lista, atual);
+                padrao = Some(atual.to_owned());
+            }
+        }
+    }
+
+    if lista.is_empty()
+        && let Some(arr) = op_val
+            .get("config")
+            .and_then(Value::as_array)
+            .or_else(|| op_val.get("opcoes_config").and_then(Value::as_array))
+    {
+        for item in arr.iter().filter(|i| eh_opcao_esforco(i)) {
+            if let Some(opts) = item.get("options").and_then(Value::as_array) {
+                for opt in opts {
+                    if let Some(sub) = opt.get("options").and_then(Value::as_array) {
+                        for so in sub {
+                            if let Some(s) = so
+                                .as_str()
+                                .or_else(|| so.get("value").and_then(Value::as_str))
+                                .or_else(|| so.get("valor").and_then(Value::as_str))
+                                .or_else(|| so.get("id").and_then(Value::as_str))
+                            {
+                                inserir_esforco_unico(&mut lista, s);
+                            }
+                        }
+                    } else if let Some(s) = opt
+                        .as_str()
+                        .or_else(|| opt.get("value").and_then(Value::as_str))
+                        .or_else(|| opt.get("valor").and_then(Value::as_str))
+                        .or_else(|| opt.get("id").and_then(Value::as_str))
+                    {
+                        inserir_esforco_unico(&mut lista, s);
+                    }
+                }
+            }
+            if padrao.is_none()
+                && let Some(atual) = item
+                    .get("currentValue")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                inserir_esforco_unico(&mut lista, atual);
+                padrao = Some(atual.to_owned());
+            }
+        }
+    }
+
+    if lista.is_empty() {
+        return normalizar_esforcos_json(op_val.get("esforcos"));
+    }
+    if padrao.is_none() {
+        padrao = lista.first().cloned();
+    }
+    (lista, padrao)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inserir_modelo_unico(
+    out: &mut Vec<Value>,
+    vistos: &mut HashSet<String>,
+    esforcos_globais: &[String],
+    esforco_padrao_global: Option<&str>,
+    valor_raw: &str,
+    nome_raw: Option<&str>,
+    esf_item: Option<&Value>,
+    pad_item: Option<&str>,
+) {
+    let valor = valor_raw.trim();
+    if valor.is_empty() || !vistos.insert(valor.to_owned()) {
+        return;
+    }
+    let nome = nome_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(valor);
+    let (esf_m, pad_m) = normalizar_esforcos_json(esf_item);
+    let esforcos = if esf_m.is_empty() {
+        esforcos_globais.to_vec()
+    } else {
+        esf_m
+    };
+    let esforco_padrao = pad_item
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(pad_m)
+        .or_else(|| esforco_padrao_global.map(str::to_owned));
+    out.push(json!({
+        "valor": valor,
+        "nome": nome,
+        "esforcos": esforcos,
+        "esforco_padrao": esforco_padrao,
+    }));
+}
+
 fn parsear_modelos_de_opcoes(op_val: &Value) -> Vec<Value> {
-    let (esforcos_globais, esforco_padrao_global) =
-        normalizar_esforcos_json(op_val.get("esforcos"));
+    let (esforcos_globais, esforco_padrao_global) = extrair_esforcos_de_opcoes(op_val);
     let mut out = Vec::new();
     let mut vistos = HashSet::new();
-    let arr_opt = op_val["modelos"]
+    let pad_global = esforco_padrao_global.as_deref();
+
+    // 1. Formato ACP normalizado pelo motor (`agentes_contas_perfis.opcoes_json` e `sess["anuncio"]`):
+    //    `opcoes: [{ id/categoria: "model", atual, valores: [{ valor, nome }] }]`.
+    if let Some(arr) = op_val.get("opcoes").and_then(Value::as_array) {
+        for item in arr.iter().filter(|i| eh_opcao_modelo(i)) {
+            if let Some(valores) = item.get("valores").and_then(Value::as_array) {
+                for v in valores {
+                    let valor = v
+                        .as_str()
+                        .or_else(|| v.get("valor").and_then(Value::as_str))
+                        .or_else(|| v.get("value").and_then(Value::as_str))
+                        .or_else(|| v.get("id").and_then(Value::as_str))
+                        .unwrap_or_default();
+                    let nome = v
+                        .get("nome")
+                        .and_then(Value::as_str)
+                        .or_else(|| v.get("name").and_then(Value::as_str));
+                    inserir_modelo_unico(
+                        &mut out,
+                        &mut vistos,
+                        &esforcos_globais,
+                        pad_global,
+                        valor,
+                        nome,
+                        v.get("esforcos"),
+                        v.get("esforco_padrao").and_then(Value::as_str),
+                    );
+                }
+            }
+            if let Some(atual) = item.get("atual").and_then(Value::as_str) {
+                inserir_modelo_unico(
+                    &mut out,
+                    &mut vistos,
+                    &esforcos_globais,
+                    pad_global,
+                    atual,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
+    // 2. Formato ACP bruto (`config` / `opcoes_config`), somente quando `opcoes` não trouxe modelos
+    //    (evita duplicar valores crus tipo JSON-array do DeepSeek quando `opcoes` já normalizou).
+    if out.is_empty()
+        && let Some(arr) = op_val
+            .get("config")
+            .and_then(Value::as_array)
+            .or_else(|| op_val.get("opcoes_config").and_then(Value::as_array))
+    {
+        for item in arr.iter().filter(|i| eh_opcao_modelo(i)) {
+            if let Some(opts) = item.get("options").and_then(Value::as_array) {
+                for opt in opts {
+                    if let Some(sub) = opt.get("options").and_then(Value::as_array) {
+                        for so in sub {
+                            let valor = so
+                                .as_str()
+                                .or_else(|| so.get("value").and_then(Value::as_str))
+                                .or_else(|| so.get("valor").and_then(Value::as_str))
+                                .or_else(|| so.get("id").and_then(Value::as_str))
+                                .unwrap_or_default();
+                            let nome = so
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .or_else(|| so.get("nome").and_then(Value::as_str));
+                            inserir_modelo_unico(
+                                &mut out,
+                                &mut vistos,
+                                &esforcos_globais,
+                                pad_global,
+                                valor,
+                                nome,
+                                None,
+                                None,
+                            );
+                        }
+                    } else {
+                        let valor = opt
+                            .as_str()
+                            .or_else(|| opt.get("value").and_then(Value::as_str))
+                            .or_else(|| opt.get("valor").and_then(Value::as_str))
+                            .or_else(|| opt.get("id").and_then(Value::as_str))
+                            .unwrap_or_default();
+                        let nome = opt
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .or_else(|| opt.get("nome").and_then(Value::as_str));
+                        inserir_modelo_unico(
+                            &mut out,
+                            &mut vistos,
+                            &esforcos_globais,
+                            pad_global,
+                            valor,
+                            nome,
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+            if let Some(atual) = item.get("currentValue").and_then(Value::as_str) {
+                inserir_modelo_unico(
+                    &mut out,
+                    &mut vistos,
+                    &esforcos_globais,
+                    pad_global,
+                    atual,
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
+    // 3. Formato legado / fixtures (`modelos: [...]` ou `opcoes.modelos: [...]`).
+    let arr_legado = op_val["modelos"]
         .as_array()
         .or_else(|| op_val["opcoes"]["modelos"].as_array());
-    let Some(arr) = arr_opt else {
-        return out;
-    };
-    for item in arr {
-        let valor = item["id"]
-            .as_str()
-            .or_else(|| item["valor"].as_str())
-            .or_else(|| item.as_str())
-            .map(str::trim)
-            .unwrap_or_default();
-        if valor.is_empty() || !vistos.insert(valor.to_owned()) {
-            continue;
+    if let Some(arr) = arr_legado {
+        for item in arr {
+            let valor = item["id"]
+                .as_str()
+                .or_else(|| item["valor"].as_str())
+                .or_else(|| item["modelo"].as_str())
+                .or_else(|| item.as_str())
+                .unwrap_or_default();
+            let nome = item["nome"]
+                .as_str()
+                .or_else(|| item["name"].as_str());
+            inserir_modelo_unico(
+                &mut out,
+                &mut vistos,
+                &esforcos_globais,
+                pad_global,
+                valor,
+                nome,
+                item.get("esforcos"),
+                item["esforco_padrao"].as_str(),
+            );
         }
-        let nome = item["nome"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(valor);
-        let (esf_m, pad_m) = normalizar_esforcos_json(item.get("esforcos"));
-        let esforcos = if esf_m.is_empty() {
-            esforcos_globais.clone()
-        } else {
-            esf_m
-        };
-        let esforco_padrao = item["esforco_padrao"]
-            .as_str()
-            .map(str::to_owned)
-            .or(pad_m)
-            .or_else(|| esforco_padrao_global.clone());
-        out.push(json!({
-            "valor": valor,
-            "nome": nome,
-            "esforcos": esforcos,
-            "esforco_padrao": esforco_padrao,
-        }));
     }
     out
+}
+
+async fn buscar_conta_por_id_no_no(
+    pool: &SqlitePool,
+    no_id: &str,
+    conta_id: &str,
+    provedor: &str,
+) -> Option<(String, String, Value)> {
+    let cid = conta_id.trim();
+    if cid.is_empty() {
+        return None;
+    }
+    let row = sqlx::query(
+        "SELECT c.conta_id, c.apelido, COALESCE(f.opcoes_json, '{}') AS opcoes_json \
+           FROM agentes_contas c \
+           JOIN agentes_contas_perfis f ON f.conta_id = c.conta_id AND f.no_id = ?2 \
+          WHERE c.conta_id = ?1 AND c.provedor = ?3 \
+            AND c.estado_conta = 'ativa' AND c.pausada = 0 AND c.ciclo = 'vigente' \
+            AND f.estado_local = 'pronto' \
+          LIMIT 1",
+    )
+    .bind(cid)
+    .bind(no_id)
+    .bind(provedor)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()?;
+
+    let apelido: String = row.try_get("apelido").unwrap_or_default();
+    let op_str: String = row.try_get("opcoes_json").unwrap_or_default();
+    let op_val: Value = serde_json::from_str(&op_str).unwrap_or_else(|_| json!({}));
+    Some((cid.to_owned(), apelido, op_val))
 }
 
 async fn buscar_conta_padrao_no_no(
@@ -1114,6 +1405,7 @@ async fn listar_agentes_sessao_impl(
         .map(troca_pendente_para_json);
 
     let serve_rotina = sessao_serve_rotina(pool, &sessao_ativa_id, &sess).await;
+    let conta_atual_sessao = ler_conta_da_sessao(pool, &sessao_ativa_id).await;
     let (tem_lista_agentes_no, agentes_no) = extrair_agentes_no(no_reg.as_ref());
     let cat = CatalogoAgentes::global();
 
@@ -1162,7 +1454,14 @@ async fn listar_agentes_sessao_impl(
         let mod_contas = modulo_contas_ativo_para_provedor(pool, &ag_id)
             .await
             .unwrap_or(false);
-        let conta_info = buscar_conta_padrao_no_no(pool, &ator.pessoa, &no_id, &ag_id).await;
+        let conta_info = if ag_id == agente_atual && !conta_atual_sessao.is_empty() {
+            match buscar_conta_por_id_no_no(pool, &no_id, &conta_atual_sessao, &ag_id).await {
+                Some(info) => Some(info),
+                None => buscar_conta_padrao_no_no(pool, &ator.pessoa, &no_id, &ag_id).await,
+            }
+        } else {
+            buscar_conta_padrao_no_no(pool, &ator.pessoa, &no_id, &ag_id).await
+        };
         let (conta_padrao_id, conta_apelido, mut modelos) = match conta_info {
             Some((cid, ap, op_val)) => {
                 let ms = parsear_modelos_de_opcoes(&op_val);
@@ -1175,6 +1474,12 @@ async fn listar_agentes_sessao_impl(
             && let Some(ino) = info_no
         {
             modelos = parsear_modelos_de_opcoes(ino);
+        }
+        if modelos.is_empty()
+            && ag_id == agente_atual
+            && let Some(anuncio) = sess.get("anuncio")
+        {
+            modelos = parsear_modelos_de_opcoes(anuncio);
         }
 
         // Busca sessão hibernada compatível e elegível para retomada (Fase 2).
@@ -1384,49 +1689,108 @@ async fn trocar_agente_impl(
         .is_none_or(|c| c == conta_atual.as_str());
 
     // Mesmo agente (e mesma conta): delega para `sessao.definir` (modelo/esforço).
+    // Se nem modelo nem esforço foram pedidos (ex.: provedor sem catálogo de modelos clicado
+    // de novo), devolve no-op idempotente sem enviar `sessao.definir` vazio ao motor (que
+    // recusaria com `contrato.campo_invalido` em `/modo`).
     if agente_alvo == agente_atual && mesma_conta {
-        let mut dados_def = json!({ "sessao": s_ativa });
-        if let Some(ref m) = modelo_req {
-            dados_def["modelo"] = json!(m);
-        }
-        if let Some(ref ef) = esforco_req {
-            dados_def["esforco"] = json!(ef);
-        }
-        let res = encaminhar_no(
-            srv,
-            &no_id,
-            "sessao.definir",
-            dados_def,
-            Duration::from_secs(srv.cfg.prazo_comando_s.min(20)),
-        )
-        .await?;
-        let (mod_res, esf_res) = match res {
-            CmdRes::Resposta(v) => {
-                if v["ok"] != true {
-                    let cod = v["erro"]["codigo"].as_str().unwrap_or("motor.recusou");
-                    let msg = v["erro"]["mensagem"]
-                        .as_str()
-                        .unwrap_or("Falha ao atualizar modelo/esforço.");
-                    return Err(ErroApi::novo(409, cod, msg, false));
-                }
-                let r = &v["resultado"];
-                (
-                    r["modelo"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .or(modelo_req.clone())
-                        .or_else(|| sess["modelo"].as_str().map(str::to_owned)),
-                    r["esforco"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .or(esforco_req.clone())
-                        .or_else(|| sess["esforco"].as_str().map(str::to_owned)),
-                )
+        let esforco_norm = normalizar_esforco_destino(&agente_atual, esforco_req.as_deref());
+        let (mod_res, esf_res) = if modelo_req.is_none() && esforco_norm.is_none() {
+            (
+                sess["modelo"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                sess["esforco"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            )
+        } else {
+            let mut dados_def = json!({ "sessao": s_ativa });
+            if let Some(ref m) = modelo_req {
+                dados_def["modelo"] = json!(m);
             }
-            CmdRes::EmAndamento { .. } => (
-                modelo_req.or_else(|| sess["modelo"].as_str().map(str::to_owned)),
-                esforco_req.or_else(|| sess["esforco"].as_str().map(str::to_owned)),
-            ),
+            if let Some(ref ef) = esforco_norm {
+                dados_def["esforco"] = json!(ef);
+            }
+            let mut res = encaminhar_no(
+                srv,
+                &no_id,
+                "sessao.definir",
+                dados_def,
+                Duration::from_secs(srv.cfg.prazo_comando_s.min(20)),
+            )
+            .await?;
+            // Se o esforço padrão não existe nesse modelo/agente mas o modelo foi pedido,
+            // tenta aplicar somente o modelo para não travar a troca.
+            let mut esforco_efetivo = esforco_norm.clone();
+            if let CmdRes::Resposta(ref v) = res
+                && v["ok"] != true
+                && v["erro"]["codigo"].as_str() == Some("agente.opcao_indisponivel")
+                && modelo_req.is_some()
+                && esforco_efetivo.is_some()
+            {
+                let d_retry = json!({
+                    "sessao": s_ativa,
+                    "modelo": modelo_req.as_deref().unwrap_or_default(),
+                });
+                esforco_efetivo = None;
+                res = encaminhar_no(
+                    srv,
+                    &no_id,
+                    "sessao.definir",
+                    d_retry,
+                    Duration::from_secs(srv.cfg.prazo_comando_s.min(20)),
+                )
+                .await?;
+            }
+            let (mod_r, esf_r) = match res {
+                CmdRes::Resposta(v) => {
+                    if v["ok"] != true {
+                        let cod = v["erro"]["codigo"].as_str().unwrap_or("motor.recusou");
+                        let msg = v["erro"]["mensagem"]
+                            .as_str()
+                            .unwrap_or("Falha ao atualizar modelo/esforço.");
+                        return Err(ErroApi::novo(409, cod, msg, false));
+                    }
+                    let r = &v["resultado"];
+                    (
+                        r["modelo"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or(modelo_req.clone())
+                            .or_else(|| sess["modelo"].as_str().map(str::to_owned)),
+                        r["esforco"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or(esforco_efetivo)
+                            .or_else(|| sess["esforco"].as_str().map(str::to_owned)),
+                    )
+                }
+                CmdRes::EmAndamento { .. } => (
+                    modelo_req.or_else(|| sess["modelo"].as_str().map(str::to_owned)),
+                    esforco_efetivo.or_else(|| sess["esforco"].as_str().map(str::to_owned)),
+                ),
+            };
+            // Atualiza o retrato `SESSOES` imediatamente após `sessao.definir` aceito.
+            let sid_up = s_ativa.clone();
+            let mod_up = mod_r.clone();
+            let esf_up = esf_r.clone();
+            let _ = srv.banco.transacao(move |tx| {
+                if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &sid_up)? {
+                    if let Some(ref m) = mod_up {
+                        s["modelo"] = json!(m);
+                    }
+                    if let Some(ref ef) = esf_up {
+                        s["esforco"] = json!(ef);
+                    }
+                    banco::gravar(tx, SESSOES, &sid_up, &s)?;
+                }
+                Ok(())
+            });
+            (mod_r, esf_r)
         };
 
         let th_opt = ler_thread_da_sessao(pool, &s_ativa).await;

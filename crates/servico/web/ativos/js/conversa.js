@@ -683,6 +683,10 @@ export class Conversa {
     if (!podeEscrever()) return; // C-F6
     const anterior = sel.getAttribute('data-atual') || '';
     const valor = sel.value;
+    if (!valor) {
+      sel.value = anterior;
+      return;
+    }
     const corpo = campo === 'modo' ? { modo: { id: valor } } : { [campo]: valor };
     sel.disabled = true;
     try {

@@ -580,3 +580,94 @@ test('revisão #2738: retorno sem ultimo_evento_id preserva cursor SSE, paginaç
     limparDom();
   }
 });
+
+test('fix /modo: provedor atual sem modelos fica marcado atual (não envia POST vazio) e troca no mesmo agente preserva esforço', async () => {
+  const limparDom = instalarDomFalso();
+  const posts = [];
+  const cat = clonar(CATALOGO_BASE);
+  cat.agente_atual = 'antigravity';
+  cat.modelo_atual = 'gemini-helium';
+  cat.esforco_atual = 'xhigh';
+  // Simula provedor sem modelos descobertos (`modelos: []`) sendo o agente atual
+  const catVazio = clonar(cat);
+  catVazio.provedores.find((p) => p.agente === 'antigravity').modelos = [];
+
+  const { c: cVazio, restaurar: restVazio } = await montarConversa((url, init) => {
+    if (init.method === 'POST' && url.includes('/trocar-agente')) {
+      posts.push(JSON.parse(init.body));
+      return respostaJson(200, { ok: true, resultado: { situacao: 'trocada' } });
+    }
+    if (url.endsWith('/agentes')) return respostaJson(200, catVazio);
+    return respostaJson(200, { ok: true, eventos: [] });
+  }, { sessao: 's-ag-vazio', agente: 'antigravity', modelo: 'gemini-helium', esforco: 'xhigh' });
+
+  try {
+    cVazio.n3aTroca.btSeletor.dispatch('click');
+    const btAgy = cVazio.n3aTroca.pop.querySelector('.n3a-troca-op[data-agente="antigravity"]');
+    assert.ok(btAgy, 'opção genérica renderizada');
+    assert.equal(btAgy.getAttribute('aria-selected'), 'true', 'provedor atual sem modelos deve vir marcado como atual');
+    btAgy.dispatch('click');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(posts.length, 0, 'clicar no provedor atual sem modelos só fecha o popover e não envia POST vazio');
+    assert.equal(cVazio.n3aTroca.aberto, false);
+  } finally {
+    restVazio();
+    limparDom();
+  }
+
+  // Troca de modelo no mesmo agente preserva esforço atual suportado (`xhigh`), sem rebaixar para `esforco_padrao`
+  const limparDom2 = instalarDomFalso();
+  const postsMesmo = [];
+  const catMesmo = clonar(cat);
+  catMesmo.provedores.find((p) => p.agente === 'antigravity').modelos = [
+    { valor: 'gemini-helium', nome: 'Gemini Helium', esforcos: ['low', 'medium', 'high', 'xhigh'], esforco_padrao: 'high' },
+    { valor: 'gemini-4-neon', nome: 'Gemini Neon', esforcos: ['low', 'medium', 'high', 'xhigh'], esforco_padrao: 'high' },
+  ];
+  const { c: cMesmo, restaurar: restMesmo } = await montarConversa((url, init) => {
+    if (init.method === 'POST' && url.includes('/trocar-agente')) {
+      const body = JSON.parse(init.body);
+      postsMesmo.push(body);
+      return respostaJson(200, {
+        ok: true,
+        resultado: {
+          situacao: 'trocada',
+          sessao_anterior: 's-ag-1',
+          sessao_ativa: 's-ag-1',
+          agente: 'antigravity',
+          modelo: body.modelo,
+          esforco: body.esforco || 'xhigh',
+        },
+      });
+    }
+    if (url.endsWith('/agentes')) return respostaJson(200, catMesmo);
+    return respostaJson(200, { ok: true, eventos: [] });
+  }, { sessao: 's-ag-1', agente: 'antigravity', modelo: 'gemini-helium', esforco: 'xhigh' });
+
+  try {
+    cMesmo.n3aTroca.btSeletor.dispatch('click');
+    const btNeon = cMesmo.n3aTroca.pop.querySelector('.n3a-troca-op[data-modelo="gemini-4-neon"]');
+    assert.ok(btNeon);
+    btNeon.dispatch('click');
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(postsMesmo.length, 1);
+    assert.equal(postsMesmo[0].modelo, 'gemini-4-neon');
+    assert.equal(postsMesmo[0].esforco, undefined, 'não sobrescreve esforço xhigh ao trocar modelo no mesmo agente');
+
+    // conversa.js definir() ignora valor vazio "" do placeholder sem disparar PATCH
+    const patches = [];
+    const fetchAntes = globalThis.fetch;
+    globalThis.fetch = async (u, init = {}) => {
+      if (init.method === 'PATCH') patches.push({ u, body: init.body });
+      return fetchAntes(u, init);
+    };
+    cMesmo.selModo.setAttribute('data-atual', 'default');
+    cMesmo.selModo.value = '';
+    await cMesmo.definir('modo', cMesmo.selModo);
+    globalThis.fetch = fetchAntes;
+    assert.equal(patches.length, 0, 'definir() com valor vazio não dispara PATCH');
+    assert.equal(cMesmo.selModo.value, 'default', 'reverte para valor anterior');
+  } finally {
+    restMesmo();
+    limparDom2();
+  }
+});
