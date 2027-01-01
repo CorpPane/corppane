@@ -12,11 +12,11 @@
   position: absolute;
   top: -4px;
   right: -4px;
-  min-width: 18px;
-  height: 18px;
+  min-width: 20px;
+  height: 20px;
   padding: 0 5px;
-  font-size: 11px;
-  line-height: 18px;
+  font-size: 13px;
+  line-height: 20px;
   text-align: center;
   pointer-events: none;
 }
@@ -31,7 +31,7 @@
 .mc-overlay {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  z-index: 68;
   background: var(--fundo);
   color: var(--texto);
   display: flex;
@@ -164,7 +164,7 @@
 }
 
 .mc-vol-pct {
-  font-size: 12px;
+  font-size: var(--t-apoio);
   color: var(--texto-2);
   min-width: 34px;
   text-align: right;
@@ -190,7 +190,7 @@
 }
 
 .mc-3d-selo {
-  font-size: 12px;
+  font-size: var(--t-apoio);
   font-weight: 700;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -238,7 +238,7 @@
 }
 
 .mc-3d-legenda {
-  font-size: 12px;
+  font-size: var(--t-apoio);
   color: var(--texto-2);
   line-height: 1.35;
 }
@@ -312,7 +312,7 @@
 }
 
 .mc-item-slug {
-  font-size: 12px;
+  font-size: var(--t-apoio);
   color: var(--marca-texto);
   background: var(--marca-suave);
   border: 1px solid var(--marca-linha);

@@ -1,7 +1,5 @@
 /* "Limpar chats antigos": botão nos cabeçalhos (n3a-porti.js) e prévia em grupos no diálogo (orq-conversas.js). */
 @media (max-width: 480px) {
-  /* em Conversas ele empurraria "Nova conversa" para outra linha: no celular a ação fica só em Por ti */
-  #vista-conversas [data-acao="limpar-chats"] { display: none; }
   /* em Por ti o rótulo quebra em duas linhas quando o "Atualizar" ganha o número: o cabeçalho não muda de altura */
   #vista-porti [data-acao="limpar-chats"] { flex: 99 1 100px; max-width: max-content; white-space: normal; line-height: 1.2; }
 }
@@ -134,7 +132,7 @@ dialog.limpeza-dlg[open], .limpeza-dlg > .dlg { display: flex; flex-direction: c
   word-break: break-word;
   border: 1px solid var(--linha);
   border-radius: var(--raio-1);
-  background: var(--superficie);
+  background: var(--painel);
   font-family: var(--f-mono);
   font-size: var(--t-apoio);
 }

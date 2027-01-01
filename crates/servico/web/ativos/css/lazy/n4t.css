@@ -102,7 +102,7 @@
 /* ---------- Cartões e itens ---------- */
 .n4t-conta, .n4t-app, .n4t-pub, .n4t-hab, .n4t-int, .n4t-chave, .n4t-login { display: grid; gap: 10px; min-width: 0; max-width: 100%; box-sizing: border-box; }
 .n4t-login { padding: 16px 18px; gap: 14px; border-left: 3px solid var(--marca); overflow: hidden; }
-.n4t-login[data-tom="ok"] { border-left-color: var(--ok-led); }
+.n4t-login[data-tom="ok"] { border-left-color: var(--ok); }
 .n4t-login[data-tom="erro"] { border-left-color: var(--erro); }
 .n4t-login-cab { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; min-width: 0; }
 .n4t-login-tit { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
@@ -112,7 +112,7 @@
 .n4t-login-passos { display: grid; gap: 12px; min-width: 0; }
 .n4t-login-passo { display: grid; gap: 8px; padding: 12px 14px; border-radius: var(--raio-2); background: var(--realce); border: 1px solid var(--linha); min-width: 0; box-sizing: border-box; }
 .n4t-login-passo-cab { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
-.n4t-login-num { flex: none; width: 22px; height: 22px; border-radius: 50%; display: inline-grid; place-items: center; background: var(--marca-suave); color: var(--marca-texto); border: 1px solid var(--marca-linha); font-size: 12px; font-weight: 700; margin-top: 1px; }
+.n4t-login-num { flex: none; width: 22px; height: 22px; border-radius: 50%; display: inline-grid; place-items: center; background: var(--marca-suave); color: var(--marca-texto); border: 1px solid var(--marca-linha); font-size: 13px; font-weight: 700; margin-top: 1px; }
 .n4t-login-passo-txt { display: grid; gap: 2px; min-width: 0; }
 .n4t-login-passo-txt strong { font-size: var(--t-apoio); }
 .n4t-login-passo-txt p { margin: 0; font-size: var(--t-apoio); }
@@ -135,8 +135,7 @@
 .n4t-conta-renomear { opacity: 0; transition: opacity var(--dur) var(--desliza); }
 .n4t-conta-nome:hover .n4t-conta-renomear, .n4t-conta-renomear:focus-visible { opacity: 1; }
 .n4t-grupo-tit .n4t-conta-conferir { margin-left: auto; }
-.n4t-conta-conferir[aria-busy="true"] svg { animation: n4tGirar .9s linear infinite; }
-@keyframes n4tGirar { to { transform: rotate(360deg); } }
+.n4t-conta-conferir[aria-busy="true"] svg { animation: cp-gira .9s linear infinite; }
 @media (hover: none), (pointer: coarse) {
   .n4t-conta-renomear { opacity: 1; }
 }
@@ -194,10 +193,14 @@ img.n4t-app-ic { object-fit: cover; border: 0; background: transparent; }
 .n4t-faixa-login-cli strong { color: var(--vez-texto); }
 .n4t-faixa-login-cli-linha { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-width: 0; }
 .n4t-faixa-login-cli .botao { min-height: 36px; }
-/* No desktop a casca é grade de uma linha: a faixa visível ganha linha própria em toda a largura. */
+/* No desktop a casca é grade de uma linha: toda faixa global visível ganha linha própria em toda a largura. */
 @media (min-width: 1024px) {
-  .casca > .n4t-faixa-login-cli { grid-column: 1 / -1; }
-  .casca:has(> .n4t-faixa-login-cli:not([hidden])) { grid-template-rows: auto minmax(0, 1fr); }
+  .casca > .n4t-faixa-rede,
+  .casca > .n4t-faixa-cota,
+  .casca > .n4t-faixa-login-cli,
+  #n4t-faixa-rede,
+  #n4t-faixa-cota { grid-column: 1 / -1; }
+  .casca:has(> :is(.n4t-faixa-rede, .n4t-faixa-cota, .n4t-faixa-login-cli, #n4t-faixa-rede, #n4t-faixa-cota):not([hidden])) { grid-template-rows: auto minmax(0, 1fr); }
 }
 .n4t-guia-github { margin: 0 0 8px; padding-left: 1.2em; }
 .n4t-cli-destaque { border-color: var(--marca); box-shadow: 0 0 0 2px var(--marca-suave); }
@@ -205,7 +208,7 @@ img.n4t-app-ic { object-fit: cover; border: 0; background: transparent; }
 .n4t-cli-cofre-estado { margin: 0 0 8px; }
 .n4t-cli-acoes-no { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .n4t-cli-terminal { margin-top: 10px; border-top: 1px solid var(--linha); padding-top: 8px; }
-.n4t-cli-terminal > summary { cursor: pointer; font-size: var(--t-p); color: var(--texto-2); }
+.n4t-cli-terminal > summary { cursor: pointer; font-size: var(--t-apoio); color: var(--texto-2); }
 .n4t-cli-terminal[open] > summary { margin-bottom: 6px; }
 .n4t-cli-check { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
 
@@ -330,11 +333,11 @@ dialog.n4t-dlg .acoes { flex-wrap: wrap; }
 
 /* ---------- Filtros de revisão (SSH, conectores e sessões) ---------- */
 .n4t-filtros-lista { display: grid; gap: 10px; margin-top: 10px; min-width: 0; }
-.n4t-filtro-item { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--superficie-2, var(--superficie)); min-width: 0; }
+.n4t-filtro-item { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--campo); min-width: 0; }
 .n4t-filtro-item[data-ativa="0"] { opacity: .65; }
 .n4t-filtro-topo { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 12px; min-width: 0; }
 .n4t-filtro-ident { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 200px; }
-.n4t-filtro-padrao { display: inline-block; align-self: flex-start; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; padding: 3px 7px; border-radius: var(--raio-1, 4px); background: var(--realce); font-family: var(--fonte-mono, monospace); font-size: .88em; }
+.n4t-filtro-padrao { display: inline-block; align-self: flex-start; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; padding: 3px 7px; border-radius: var(--raio-1, 4px); background: var(--realce); font-family: var(--f-mono); font-size: .88em; }
 .n4t-filtro-selos { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .n4t-filtro-ops { border: 1px solid var(--linha); border-radius: var(--raio-2); padding: 10px 12px; margin: 0; min-width: 0; }
 .n4t-filtro-ops legend { padding: 0 4px; font-size: var(--t-apoio); color: var(--texto-2); }

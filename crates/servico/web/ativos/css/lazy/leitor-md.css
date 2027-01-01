@@ -16,7 +16,7 @@
 
 .cod-md-formatado .md-doc {
   max-width: 100%;
-  font-size: var(--tam-texto, 14px);
+  font-size: var(--t-corpo);
   line-height: 1.62;
 }
 
@@ -54,8 +54,8 @@
   padding: 6px 12px;
   border-left: 3px solid var(--marca-linha);
   background: var(--campo);
-  color: var(--texto-fraco);
-  border-radius: 0 var(--raio-p, 6px) var(--raio-p, 6px) 0;
+  color: var(--texto-2);
+  border-radius: 0 var(--raio-1) var(--raio-1) 0;
 }
 
 .cod-md-formatado .md-doc code {
@@ -64,14 +64,14 @@
   padding: 1px 5px;
   border-radius: 4px;
   background: var(--campo);
-  border: 1px solid var(--borda);
+  border: 1px solid var(--linha);
 }
 
 .cod-md-formatado .md-doc pre {
   padding: 10px 12px;
-  border-radius: var(--raio-p, 6px);
+  border-radius: var(--raio-1);
   background: var(--campo);
-  border: 1px solid var(--borda);
+  border: 1px solid var(--linha);
   overflow-x: auto;
 }
 
@@ -90,7 +90,7 @@
 
 .cod-md-formatado .md-doc th,
 .cod-md-formatado .md-doc td {
-  border: 1px solid var(--borda);
+  border: 1px solid var(--linha);
   padding: 6px 10px;
   text-align: left;
 }
@@ -110,8 +110,8 @@
 .cod-bloco-seg {
   display: inline-flex;
   align-items: center;
-  border: 1px solid var(--borda);
-  border-radius: var(--raio-p, 6px);
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-1);
   overflow: hidden;
   background: var(--campo);
 }
@@ -130,8 +130,8 @@
 .leitor-md-fundo {
   position: fixed;
   inset: 0;
-  z-index: 60;
-  background: var(--veu, var(--fundo-veu));
+  z-index: 76;
+  background: var(--veu);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -146,10 +146,10 @@
   flex-direction: column;
   background: var(--painel);
   color: var(--texto);
-  border: 1px solid var(--borda);
-  border-radius: var(--raio-m, 10px);
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-2);
   overflow: hidden;
-  box-shadow: var(--sombra-g, 0 18px 48px var(--borda));
+  box-shadow: var(--sombra-flutua);
 }
 
 .leitor-md-cab {
@@ -159,7 +159,7 @@
   gap: 10px;
   flex-wrap: wrap;
   padding: 10px 14px;
-  border-bottom: 1px solid var(--borda);
+  border-bottom: 1px solid var(--linha);
   background: var(--campo);
 }
 
@@ -217,7 +217,7 @@
   vertical-align: baseline;
   padding: 1px 6px;
   margin: 0 1px;
-  border-radius: var(--raio-p, 6px);
+  border-radius: var(--raio-1);
   border: 1px solid var(--linha);
   background: var(--campo);
   color: var(--texto);
@@ -250,7 +250,7 @@
 .n3a-arq-bt-copiar {
   justify-content: center;
   padding: 2px 3px;
-  color: var(--texto-2, var(--texto));
+  color: var(--texto-2);
 }
 
 .n3a-arq-bt-baixar .icone-svg,
@@ -284,7 +284,7 @@
 }
 
 .n3a-arq-selo {
-  font-size: 0.78em;
+  font-size: var(--t-apoio);
   padding: 0 5px;
   border-radius: 4px;
   background: var(--painel);
@@ -305,7 +305,7 @@
   display: block;
   padding: 0;
   border: 1px solid var(--linha);
-  border-radius: var(--raio-1, 8px);
+  border-radius: var(--raio-1);
   background: var(--campo);
   overflow: hidden;
   cursor: pointer;

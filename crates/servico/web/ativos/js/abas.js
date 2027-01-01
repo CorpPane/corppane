@@ -1184,11 +1184,15 @@ export class GerenciadorAbas {
     if (p.recolhido && this.paineis.length > 1) {
       return h('section.painel-aba.recolhido', { 'data-painel': p.id, 'aria-label': `Painel ${p.id} recolhido` },
         botao('', { classe: 'fantasma pequeno icone', icone: 'chevron', rotuloAria: 'Expandir painel recolhido' }, () => this.alternarRecolherPainel(p.id)),
-        h('div.recolhido-abas', p.abas.map((a) => botao('', {
-          classe: 'fantasma pequeno icone',
-          rotuloAria: a.titulo,
-          title: a.titulo,
-        }, () => this.ativar(a.id, p.id, true)))),
+        h('div.recolhido-abas', p.abas.map((a) => {
+          const bt = botao('', {
+            classe: 'fantasma pequeno icone',
+            rotuloAria: a.titulo,
+            title: a.titulo,
+          }, () => this.ativar(a.id, p.id, true));
+          bt.append(this.iconeDaAba(a));
+          return bt;
+        })),
       );
     }
     const corpo = h('div.aba-palco-corpo', this.montarCorpoAba(ativa));

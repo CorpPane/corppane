@@ -238,7 +238,7 @@
   border-radius: var(--raio-1);
   border: 1px solid var(--linha);
   background: var(--campo);
-  font-family: var(--mono);
+  font-family: var(--f-mono);
   font-size: var(--t-apoio);
   overflow-x: auto;
   white-space: pre-wrap;

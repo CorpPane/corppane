@@ -634,7 +634,7 @@ button.ma-cab-badge.vez {
   padding: 10px 12px;
   border: 1px solid var(--linha);
   border-radius: var(--raio-1);
-  background: var(--superficie);
+  background: var(--painel);
   min-width: 0;
 }
 .n3a-duv-perm[data-duvida-perm-estado="executado"] {
@@ -741,7 +741,7 @@ button.ma-cab-badge.vez {
   border-color: var(--vez-linha);
 }
 .n3a-op-exec-tag {
-  font-size: var(--t-micro, 11px);
+  font-size: var(--t-apoio);
   opacity: .9;
   font-weight: 600;
 }

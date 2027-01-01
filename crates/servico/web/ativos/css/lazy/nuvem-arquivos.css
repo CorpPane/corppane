@@ -6,7 +6,7 @@
   display: inline-flex;
   align-items: center;
   gap: 0.25rem;
-  font-size: 0.72rem;
+  font-size: var(--t-apoio);
   line-height: 1.25;
   padding: 0.1rem 0.45rem;
   border-radius: 999px;
@@ -164,7 +164,7 @@
   flex-shrink: 0;
 }
 
-@media (max-width: 640px) {
+@media (max-width: 720px), (pointer: coarse) {
   .nuvem-faixa-vis {
     margin: 0.45rem 0.5rem;
     padding: 0.6rem 0.7rem;
@@ -178,6 +178,6 @@
   .nuvem-faixa-acoes .botao.pequeno,
   .nuvem-acoes-cel button,
   .nuvem-filtros button {
-    min-height: 40px;
+    min-height: 44px;
   }
 }

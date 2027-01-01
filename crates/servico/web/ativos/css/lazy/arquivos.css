@@ -87,7 +87,7 @@
 .arq-ver-prov-ctx { display: grid; gap: 5px; min-width: 0; }
 .arq-ver-prov-tit { margin: 0; font-size: var(--t-apoio); font-weight: 600; color: var(--texto); overflow-wrap: anywhere; }
 .arq-ver-prov-bloco { display: grid; gap: 2px; padding-left: 8px; border-left: 2px solid var(--linha-campo); min-width: 0; }
-.arq-ver-prov-rot { font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.03em; color: var(--apagado); }
+.arq-ver-prov-rot { font-size: var(--t-apoio); font-weight: 650; text-transform: uppercase; letter-spacing: 0.03em; color: var(--apagado); }
 .arq-ver-prov-txt { margin: 0; font-size: var(--t-apoio); color: var(--texto-2); overflow-wrap: anywhere; }
 .arq-ver-ctx-extra summary { cursor: pointer; display: flex; align-items: center; gap: 4px; list-style: none; font-size: var(--t-apoio); color: var(--texto-2); font-weight: 600; }
 .arq-ver-ctx-extra .arq-ver-prov-txt { margin-top: 4px; padding-left: 8px; border-left: 2px solid var(--linha-campo); }
@@ -223,13 +223,20 @@
   .vis-toc { position: static; order: -1; max-height: 220px; }
 }
 @media (max-width: 720px), (pointer: coarse) {
-  .arvore-item, .arq-seg-bt, .arq-migalha-bt, .arq-ver-item, .arq-ver-det-acoes .botao, .arq-versoes-cab-acoes .botao, .arq-ver-prov-acoes .botao { min-height: 40px; }
+  .arvore-item, .arq-seg-bt, .arq-migalha-bt, .arq-ver-item, .arq-ver-det-acoes .botao, .arq-versoes-cab-acoes .botao, .arq-ver-prov-acoes .botao { min-height: 44px; }
   .arq-ver-detalhe { padding: 8px; gap: 6px; }
   .arq-ver-branch { display: none; }
   .vis-md-grade { padding: 12px; }
   .arq-cab { padding: 8px 10px; }
-  .vis-cod-num { min-width: 44px; min-height: 28px; }
+  .vis-cod-num { min-width: 44px; min-height: 40px; }
 }
 @media (max-width: 720px) {
   .arvore-busca, .vis-vel, .vis-pdf-zoom, .vis-pdf-pag-input, .arq-editor { font-size: 16px; }
+  .arvore :is([data-nivel="5"], [data-nivel="6"], [data-nivel="7"], [data-nivel="8"], [data-nivel="9"], [data-nivel="10"], [data-nivel="11"], [data-nivel="12"], [data-nivel="12+"]) > .arvore-linha > .arvore-item { padding-left: 56px; }
+}
+@media (max-width: 430px) {
+  .vis-cod-num { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .arvore-seta { transition: none; }
 }

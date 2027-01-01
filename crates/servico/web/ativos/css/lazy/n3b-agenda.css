@@ -52,7 +52,7 @@ dialog.n3b-dlg-tarefa .dlg, dialog.n3b-dlg-log .dlg { width: min(720px, calc(100
 .n3b-paginacao .acoes { flex-wrap: wrap; gap: 6px; }
 .n3b-pag-ext { min-width: 34px; padding-inline: 8px; }
 .n3b-pag-compacta { flex-direction: column; align-items: stretch; gap: 6px; margin-top: 4px; padding-top: 8px; }
-.n3b-pag-compacta > span { font-size: 12.5px; text-align: center; }
+.n3b-pag-compacta > span { font-size: 13px; text-align: center; }
 .n3b-pag-compacta .acoes { justify-content: space-between; }
 
 @container coluna (max-width: 720px) {
