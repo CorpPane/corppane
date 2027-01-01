@@ -371,21 +371,60 @@ function acoesTarefa(v, t, col) {
     ['Abrir', () => abrirDetalheTarefa(v, t)],
     col === 'prontas' ? null : ['Tocar', async () => { try { await acaoOrq(t.id, { acao: 'fazer' }); avisar('Pedido mandado pra Caixa.'); await rec(); } catch (e) { avisar(e.message, true); } }],
     ['Mudar o dono', async () => {
-      const novo = await pedirTexto('Mudar o dono', 'Identificador do funcionário (@slug)');
-      if (novo) await v1('dono', { dono: novo.replace(/^@/, '') })();
+      const donosSet = new Set();
+      const tarDados = v && v.dados && v.dados.tarefas;
+      for (const it of [...listaDe(tarDados, 'tarefas'), ...listaDe(tarDados, 'concluidas')]) {
+        const sl = dono(it);
+        if (sl) donosSet.add(sl);
+      }
+      const eqFuncs = (estado.orqEstado && Array.isArray(estado.orqEstado.funcionarios)) ? estado.orqEstado.funcionarios : [];
+      for (const f of eqFuncs) {
+        const sl = txt(ler(f, 'slug', 'identificador')).replace(/^@/, '');
+        if (sl) donosSet.add(sl);
+      }
+      const atual = dono(t);
+      if (atual) donosSet.add(atual);
+      const opcoes = [['', 'Sem dono'], ...[...donosSet].sort().map((s) => [s, `@${s}`])];
+      const novo = await pedirOpcao('Mudar o dono', 'Funcionário responsável', opcoes, atual);
+      if (novo !== null) await v1('dono', { dono: novo.replace(/^@/, '') })();
     }],
     col === 'bloqueadas' ? null : ['Bloquear', async () => {
       const motivo = await pedirTexto('Bloquear a tarefa', 'Motivo do bloqueio');
       if (motivo) await v1('bloquear', { motivo })();
     }],
     ['Mover pra…', async () => {
-      const dest = await pedirTexto('Mover a tarefa', 'Coluna de destino: prontas, bloqueadas ou concluidas');
-      if (dest) await v1('mover', { para: dest.trim().toLowerCase() })();
+      const dest = await pedirOpcao('Mover a tarefa', 'Coluna de destino', [
+        ['prontas', 'Prontas'],
+        ['espera', 'Esperando por ti'],
+        ['andando', 'Em andamento'],
+        ['bloqueadas', 'Bloqueadas'],
+        ['concluidas', 'Concluídas'],
+      ], col);
+      if (dest) await v1('mover', { para: dest })();
     }],
     ['Copiar id', () => copiar(txt(t.id), 'Id copiado.')],
     t.caminho ? ['Ver arquivo da tarefa', () => irPara('arquivos', txt(t.caminho))] : null,
   ]);
   return h('div.acoes.n3b-tarefa-acoes', ...prim, menu);
+}
+
+/** Pede escolha em <select> num diálogo; resolve null se cancelar. */
+export function pedirOpcao(titulo, rotulo, opcoes, valor = '') {
+  return new Promise((resolver) => {
+    let feito = false;
+    const sel = seletor(opcoes, valor, { 'aria-label': rotulo });
+    const dlg = abrirDialogo({
+      titulo,
+      rotulo: titulo,
+      corpo: [rotulado(rotulo, sel)],
+      rodape: [
+        botao('Cancelar', { classe: 'fantasma' }, () => dlg.close()),
+        botao('Confirmar', { classe: 'primario' }, () => { feito = true; resolver(sel.value); dlg.close(); }),
+      ],
+      aoFechar: () => { if (!feito) resolver(null); },
+    });
+    try { sel.focus(); } catch { /* sem foco */ }
+  });
 }
 
 /** Pede um texto curto num diálogo; resolve null se cancelar. */
@@ -1682,7 +1721,25 @@ function comandoResumoC6(sc) {
   return [sc.executavel, ...(sc.args || [])].filter(Boolean).join(' ');
 }
 
-function cartaoItemC6(v, it, podeN3) {
+function atualizarBarraLoteC6(u, itens, barraLote, btLimpar, btAprovLote, btDonoLote) {
+  if (!barraLote) return;
+  const qtdSel = u.c6Sel.size;
+  const qtdAprovSel = itens.filter((it) => u.c6Sel.has(it.id) && aprovavelEmLoteC6(it)).length;
+  barraLote.hidden = qtdSel === 0;
+  if (btLimpar) btLimpar.hidden = qtdSel === 0;
+  if (btAprovLote) {
+    btAprovLote.textContent = qtdAprovSel > 0 ? `Aprovar selecionados (Passkey) · ${qtdAprovSel}` : 'Aprovar selecionados (Passkey)';
+    btAprovLote.disabled = qtdAprovSel === 0 || qtdAprovSel > APROVAR_LOTE_MAX_ITENS || Boolean(u.c6AprovandoId);
+    if (qtdAprovSel > APROVAR_LOTE_MAX_ITENS) btAprovLote.title = `No máximo ${APROVAR_LOTE_MAX_ITENS} por aprovação.`;
+    else btAprovLote.removeAttribute('title');
+  }
+  if (btDonoLote) {
+    btDonoLote.textContent = qtdSel > 0 ? `Virar lote (Passkey) · ${qtdSel}` : 'Virar lote (Passkey)';
+    btDonoLote.disabled = qtdSel === 0 || Boolean(u.c6AprovandoId);
+  }
+}
+
+function cartaoItemC6(v, it, podeN3, aoMudarSelecao = null) {
   const u = ui(v);
   const marcado = u.c6Sel.has(it.id);
   const chk = podeN3 ? h('input', {
@@ -1695,7 +1752,7 @@ function cartaoItemC6(v, it, podeN3) {
     chk.addEventListener('change', () => {
       if (chk.checked) u.c6Sel.add(it.id);
       else u.c6Sel.delete(it.id);
-      v.render();
+      if (aoMudarSelecao) aoMudarSelecao();
     });
   }
 
@@ -1820,7 +1877,7 @@ function cartaoItemC6(v, it, podeN3) {
 }
 
 /** Subseção unificada C6 ("Scripts & Rotinas do núcleo") com aprovação N3, edição de chaves_refs e dono-lote. */
-export function secaoNucleoC6(v) {
+export function secaoNucleoC6(v, { tipoFiltro = null } = {}) {
   garantirCss('agenda');
   const stS = v.stChave && v.stChave.c6Scripts;
   const stR = v.stChave && v.stChave.c6Rotinas;
@@ -1833,14 +1890,15 @@ export function secaoNucleoC6(v) {
   if (algumErro && !algumOk && !v.dados.c6Scripts && !v.dados.c6Rotinas) {
     const err = (v.erroChave && (v.erroChave.c6Scripts || v.erroChave.c6Rotinas)) || new Error('Não deu pra ler os itens do núcleo.');
     return h('section.cartao.n3b-cartao', { 'data-secao-c6': '1', 'aria-label': 'Scripts e Rotinas do núcleo' },
-      h('div.n3b-sec-cab', h('h2', 'Scripts & Rotinas do núcleo')),
+      h('div.n3b-sec-cab', h('h2', tipoFiltro === 'script' ? 'Scripts do núcleo' : tipoFiltro === 'rotina_agente' ? 'Rotinas do núcleo' : 'Scripts & Rotinas do núcleo')),
       blocoErroN3b(err, recarregar, 'carregar Scripts e Rotinas do núcleo'),
     );
   }
 
-  const itens = unificarItensC6(v.dados.c6Scripts, v.dados.c6Rotinas);
+  const todosItens = unificarItensC6(v.dados.c6Scripts, v.dados.c6Rotinas);
+  const itens = tipoFiltro ? todosItens.filter((it) => it.tipo === tipoFiltro) : todosItens;
   // Remove seleções obsoletas de itens que sumiram após recarga.
-  const idsVivos = new Set(itens.map((x) => x.id));
+  const idsVivos = new Set(todosItens.map((x) => x.id));
   for (const id of [...u.c6Sel]) if (!idsVivos.has(id)) u.c6Sel.delete(id);
 
   const podeN3 = podeNivel3C6();
@@ -1875,55 +1933,76 @@ export function secaoNucleoC6(v) {
       ))
     : null;
 
+  const btSelAntigo = podeN3 && itens.length
+    ? botao(`Selecionar todos em antigo (${c.antigo})`, {
+      classe: 'pequeno',
+      disabled: c.antigo === 0,
+      'data-acao': 'c6-sel-antigo',
+    }, () => {
+      u.c6Sel.clear();
+      for (const it of itens) if (it.dono_motor === 'antigo') u.c6Sel.add(it.id);
+      for (const inp of secEl.querySelectorAll('input[data-c6-check]')) {
+        inp.checked = u.c6Sel.has(inp.getAttribute('data-c6-check'));
+      }
+      atualizarBarraLote();
+    })
+    : null;
+  const btLimpar = podeN3 && itens.length
+    ? botao('Limpar seleção', { classe: 'fantasma pequeno', 'data-acao': 'c6-sel-limpar', hidden: qtdSel === 0 }, () => {
+      u.c6Sel.clear();
+      for (const inp of secEl.querySelectorAll('input[data-c6-check]')) inp.checked = false;
+      atualizarBarraLote();
+    })
+    : null;
+  const btAprovLote = podeN3 && itens.length
+    ? botao(qtdAprovSel > 0 ? `Aprovar selecionados (Passkey) · ${qtdAprovSel}` : 'Aprovar selecionados (Passkey)', {
+      classe: 'pequeno',
+      disabled: qtdAprovSel === 0 || qtdAprovSel > APROVAR_LOTE_MAX_ITENS || Boolean(u.c6AprovandoId),
+      title: qtdAprovSel > APROVAR_LOTE_MAX_ITENS ? `No máximo ${APROVAR_LOTE_MAX_ITENS} por aprovação.` : undefined,
+      'data-acao': 'c6-aprovar-lote',
+    }, () => abrirAprovarLoteC6(v, itens))
+    : null;
+  const btDonoLote = podeN3 && itens.length
+    ? botao(qtdSel > 0 ? `Virar lote (Passkey) · ${qtdSel}` : 'Virar lote (Passkey)', {
+      classe: 'primario pequeno',
+      disabled: qtdSel === 0 || Boolean(u.c6AprovandoId),
+      'data-acao': 'c6-dono-lote',
+    }, () => abrirVirarLoteC6(v, itens))
+    : null;
   const barraLote = podeN3 && itens.length
-    ? h('div.acoes', { 'data-c6-barra-lote': '1' },
-      botao(`Selecionar todos em antigo (${c.antigo})`, {
-        classe: 'pequeno',
-        disabled: c.antigo === 0,
-        'data-acao': 'c6-sel-antigo',
-      }, () => {
-        u.c6Sel.clear();
-        for (const it of itens) if (it.dono_motor === 'antigo') u.c6Sel.add(it.id);
-        v.render();
-      }),
-      qtdSel > 0 ? botao('Limpar seleção', { classe: 'fantasma pequeno', 'data-acao': 'c6-sel-limpar' }, () => {
-        u.c6Sel.clear();
-        v.render();
-      }) : null,
-      botao(qtdAprovSel > 0 ? `Aprovar selecionados (Passkey) · ${qtdAprovSel}` : 'Aprovar selecionados (Passkey)', {
-        classe: 'pequeno',
-        disabled: qtdAprovSel === 0 || qtdAprovSel > APROVAR_LOTE_MAX_ITENS || Boolean(u.c6AprovandoId),
-        title: qtdAprovSel > APROVAR_LOTE_MAX_ITENS ? `No máximo ${APROVAR_LOTE_MAX_ITENS} por aprovação.` : undefined,
-        'data-acao': 'c6-aprovar-lote',
-      }, () => abrirAprovarLoteC6(v, itens)),
-      botao(qtdSel > 0 ? `Virar lote (Passkey) · ${qtdSel}` : 'Virar lote (Passkey)', {
-        classe: 'primario pequeno',
-        disabled: qtdSel === 0 || Boolean(u.c6AprovandoId),
-        'data-acao': 'c6-dono-lote',
-      }, () => abrirVirarLoteC6(v, itens)),
+    ? h('div.acoes.n3b-lote-flutuante', { 'data-c6-barra-lote': '1', role: 'region', 'aria-label': 'Ações em lote', hidden: qtdSel === 0 },
+      btLimpar,
+      btAprovLote,
+      btDonoLote,
     )
     : null;
+  const atualizarBarraLote = () => atualizarBarraLoteC6(u, itens, barraLote, btLimpar, btAprovLote, btDonoLote);
 
+  const filtrosOpcoes = tipoFiltro
+    ? FILTROS_C6.filter(([id]) => id !== (tipoFiltro === 'script' ? 'rotina_agente' : 'script') && id !== tipoFiltro)
+    : FILTROS_C6;
   const filtros = itens.length
     ? segmentado(
       'Filtrar itens do núcleo',
-      FILTROS_C6.map(([id, rot]) => [id, rot, c[id]]),
+      filtrosOpcoes.map(([id, rot]) => [id, rot, c[id]]),
       u.c6Filtro,
       (f) => { u.c6Filtro = f; v.render(); },
     )
     : null;
 
-  const pagC6 = paginarLista(v, 'c6', visiveis, {
+  const pagC6 = paginarLista(v, tipoFiltro ? `c6-${tipoFiltro}` : 'c6', visiveis, {
     porPagina: POR_PAGINA_C6,
     rotulo: 'itens do núcleo',
     assinatura: u.c6Filtro,
   });
 
-  return h('section.cartao.n3b-cartao', { 'data-secao-c6': '1', 'aria-label': 'Scripts e Rotinas do núcleo' },
+  const titSec = tipoFiltro === 'script' ? 'Scripts do núcleo' : tipoFiltro === 'rotina_agente' ? 'Rotinas do núcleo' : 'Scripts & Rotinas do núcleo';
+  const secEl = h('section.cartao.n3b-cartao', { 'data-secao-c6': '1', 'data-c6-escopo': tipoFiltro || 'todos', 'aria-label': titSec },
     h('div.n3b-sec-cab',
-      h('h2', 'Scripts & Rotinas do núcleo'),
+      h('h2', titSec),
       h('span.selo', `${c.todos} ite${c.todos === 1 ? 'm' : 'ns'}`),
       c.pendente_n3 ? h('span.selo.vez', `${c.pendente_n3} pendente${c.pendente_n3 > 1 ? 's' : ''} N3`) : null,
+      btSelAntigo,
       podeN3 ? botao('Passkeys', { classe: 'fantasma pequeno', 'data-acao': 'c6-ir-passkeys' }, () => irPara('config', 'conta')) : null,
     ),
     h('p.apoio.n3b-intro', 'Itens do agendador C6. Aprovar scripts/gates, editar chaves_refs e virar o motor em lote exigem confirmação Nível 3 com Passkey.'),
@@ -1931,15 +2010,16 @@ export function secaoNucleoC6(v) {
     avisoParcial,
     avisoErroAcao,
     filtros,
-    barraLote,
     itens.length
       ? (visiveis.length
-        ? [h('div.lista', { 'data-c6-lista': '1' }, pagC6.fatia.map((it) => cartaoItemC6(v, it, podeN3))), pagC6.barra]
+        ? [h('div.lista', { 'data-c6-lista': '1' }, pagC6.fatia.map((it) => cartaoItemC6(v, it, podeN3, atualizarBarraLote))), pagC6.barra]
         : h('div.n3b-vazio', { role: 'status', 'data-estado': 'vazio-filtro' },
           h('p.apoio', 'Nenhum item do núcleo com esse filtro.'),
           botao('Mostrar todos', { classe: 'pequeno' }, () => { u.c6Filtro = 'todos'; v.render(); })))
-      : h('p.apoio', { 'data-c6-vazio': '1' }, 'Nenhum script ou rotina cadastrado no núcleo (C6) ainda.'),
+      : h('p.apoio', { 'data-c6-vazio': '1' }, tipoFiltro === 'script' ? 'Nenhum script cadastrado no núcleo (C6) ainda.' : tipoFiltro === 'rotina_agente' ? 'Nenhuma rotina cadastrada no núcleo (C6) ainda.' : 'Nenhum script ou rotina cadastrado no núcleo (C6) ainda.'),
+    barraLote,
   );
+  return secEl;
 }
 
 export { confirmar, pedidoNaCaixa };

@@ -15,6 +15,7 @@ import { txt, tempoRelativo } from '../util.js';
 import { pedirPraIa, textoLimpoParaPedido } from './pedir-ia.js';
 import { protegerSegredos, paraIsoNoFuso } from './n3a-compositor.js';
 import { fraseCron } from './n3b-agenda.js';
+import { animarSaida, reduzido } from './motion.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -403,16 +404,44 @@ async function copiarTexto(texto, msg = 'Prompt copiado.') {
   return false;
 }
 
-function avisarComBotao(mensagem, rotuloBt, aoClicar, erro = false) {
+function avisarComBotao(mensagem, rotuloBt, aoClicar, erro = false, duracaoMs = 8000) {
   const caixa = typeof document !== 'undefined' ? document.getElementById('avisos') : null;
   if (!caixa) return avisar(mensagem, erro);
+  let fechado = false;
+  const remover = () => {
+    if (fechado) return;
+    fechado = true;
+    item.classList.add('saindo');
+    if (typeof item.animate === 'function' && !reduzido()) {
+      animarSaida(item, true, { duracao: 140 });
+    } else {
+      item.remove();
+    }
+  };
+  const tmr = setTimeout(remover, duracaoMs);
   const bt = botao(rotuloBt, { classe: 'fantasma pequeno aviso-bt' }, () => {
-    item.remove();
+    clearTimeout(tmr);
+    remover();
     aoClicar();
   });
   const item = h(`div.aviso-flutua${erro ? '.erro' : ''}`, { role: 'status' }, `${mensagem} `, bt);
   caixa.append(item);
-  setTimeout(() => item.remove(), 8000);
+}
+
+function fecharDialogoSuave(dlg) {
+  if (!dlg || (!dlg.open && !dlg.hasAttribute('open'))) return;
+  if (dlg.dataset && dlg.dataset.fechando === '1') return;
+  if (typeof dlg.animate !== 'function' || reduzido()) {
+    dlg.close();
+    return;
+  }
+  if (dlg.dataset) dlg.dataset.fechando = '1';
+  dlg.classList.add('saindo');
+  animarSaida(dlg, () => {
+    dlg.classList.remove('saindo');
+    if (dlg.dataset) delete dlg.dataset.fechando;
+    if (dlg.open || dlg.hasAttribute('open')) dlg.close();
+  }, { duracao: 150, escala: 0.99 });
 }
 
 // ---------- Vista principal ----------
@@ -425,6 +454,7 @@ export class VistaIdeias {
     this.subvista = 'empresa';
     this.subvistaEscolhidaManual = false;
     this.filtroTipo = 'todos';
+    this.filtroCategoria = '';
     this.busca = '';
     this.mostrarDispensadas = false;
     this.gerDados = estado.geracaoArea;
@@ -512,6 +542,7 @@ export class VistaIdeias {
     );
 
     this.elBanner = h('div');
+    this.elCatChips = h('div');
     this.elBarraInfo = h('div');
     this.elCorpo = h('div');
 
@@ -524,6 +555,7 @@ export class VistaIdeias {
         barraAbas,
         this.elBanner,
         h('div.id-filtros', this.campoBusca, seg),
+        this.elCatChips,
         this.elBarraInfo,
         this.elCorpo,
       ),
@@ -593,6 +625,7 @@ export class VistaIdeias {
     if (limparFiltros) {
       this.busca = '';
       this.filtroTipo = 'todos';
+      this.filtroCategoria = '';
       this.mostrarDispensadas = false;
       this.subvistaEscolhidaManual = false;
       if (this.campoBusca) this.campoBusca.value = '';
@@ -606,6 +639,7 @@ export class VistaIdeias {
       }
     }
     limpar(this.elBanner);
+    limpar(this.elCatChips);
     limpar(this.elBarraInfo);
     limpar(this.elCorpo);
   }
@@ -614,6 +648,7 @@ export class VistaIdeias {
     const normal = sub === 'para_voce' ? 'para-voce' : sub;
     const alvo = ABAS_IDEIAS.some((x) => x[0] === normal) ? normal : 'empresa';
     if (!automatica) this.subvistaEscolhidaManual = true;
+    if (this.subvista !== alvo) this.filtroCategoria = '';
     this.subvista = alvo;
     estado.subvista.ideias = alvo;
     for (const [k, o] of this.abasMap) {
@@ -832,20 +867,7 @@ export class VistaIdeias {
     }
 
     if (naParaVoce && paraVoceItens.length) {
-      const qd = this.ultimaRodada && this.ultimaRodada.atualizado_em ? tempoRelativo(this.ultimaRodada.atualizado_em) : '';
-      const btAtu = botao('Fazer brainstorming pra mim', {
-        classe: 'pequeno',
-        'data-acao': 'brainstorming-atualizar',
-        disabled: !podeBrain || undefined,
-        title: !podeBrain ? NOTA_CB3 : undefined,
-      }, () => this.abrirDialogoBrainstorming());
-      limpar(this.elBanner, h('section.id-banner.compacto', { 'aria-label': 'Resumo do brainstorming' },
-        h('div.id-banner-txt',
-          h('p.id-banner-desc', qd ? `Sugestões geradas sob medida (${qd}). Clique em qualquer ideia para ver o que entra e como funciona.` : 'Sugestões personalizadas para o seu contexto. Clique em qualquer ideia para revisar antes de usar ou instalar.'),
-          podeNaAba && !podeBrain ? h('p.id-det-s24', { 'data-fronteira': 'C-B3' }, NOTA_CB3) : null,
-        ),
-        podeNaAba ? h('div.id-banner-acoes', btAtu) : null,
-      ));
+      limpar(this.elBanner);
       return;
     }
 
@@ -857,11 +879,13 @@ export class VistaIdeias {
     this.renderBanner();
 
     if (this.situacao === 'carregando') {
+      limpar(this.elCatChips);
       limpar(this.elBarraInfo);
       limpar(this.elCorpo, esqueleto(4));
       return;
     }
     if (this.situacao === 'indisponivel') {
+      limpar(this.elCatChips);
       limpar(this.elBarraInfo);
       limpar(this.elCorpo, h('div.id-vazio', { role: 'status' },
         h('h2', 'Ideias aguardando integração'),
@@ -871,6 +895,7 @@ export class VistaIdeias {
       return;
     }
     if (this.situacao === 'erro') {
+      limpar(this.elCatChips);
       limpar(this.elBarraInfo);
       limpar(this.elCorpo, h('div.id-faixa.erro', { role: 'alert' },
         h('span', `Não deu pra carregar as ideias: ${mensagemAmigavel(this.erro)}`),
@@ -880,22 +905,73 @@ export class VistaIdeias {
     }
 
     const baseAba = this.itensDaAba(this.subvista);
+    const baseTipo = baseAba.filter((it) => this.passaFiltroTipo(it));
+    const catsDisponiveis = [];
+    const contagemCat = new Map();
+    for (const it of baseTipo) {
+      const cid = txt(it.categoria, 'outros');
+      contagemCat.set(cid, (contagemCat.get(cid) || 0) + 1);
+    }
+    const catsOrdenadasBase = [...this.categorias].sort((a, b) => (a.ordem || 99) - (b.ordem || 99));
+    for (const c of catsOrdenadasBase) {
+      if (contagemCat.has(c.id)) catsDisponiveis.push(c);
+    }
+    for (const cid of contagemCat.keys()) {
+      if (!catsDisponiveis.some((c) => c.id === cid)) catsDisponiveis.push({ id: cid, nome: cid });
+    }
+    if (this.filtroCategoria && !contagemCat.has(this.filtroCategoria)) this.filtroCategoria = '';
+    if (!this.busca && catsDisponiveis.length >= 2) {
+      const chip = (id, rot, qtd) => {
+        const ativo = this.filtroCategoria === id;
+        const bt = h('button.id-cat-chip', {
+          type: 'button',
+          'data-filtro-categoria': id,
+          'aria-pressed': ativo ? 'true' : 'false',
+        }, rot, h('span.id-seg-n.num', String(qtd)));
+        bt.addEventListener('click', () => {
+          this.filtroCategoria = this.filtroCategoria === id ? '' : id;
+          this.renderConteudo();
+        });
+        return bt;
+      };
+      limpar(this.elCatChips, h('div.id-cat-chips', { role: 'group', 'aria-label': 'Filtrar por categoria' },
+        chip('', 'Todas', baseTipo.length),
+        catsDisponiveis.map((c) => chip(c.id, c.nome, contagemCat.get(c.id) || 0)),
+      ));
+    } else {
+      limpar(this.elCatChips);
+    }
+
     const dispensadasQtd = this.itens.filter((it) => {
       if (!it || it.estado_efetivo !== 'dispensada') return false;
       if (this.subvista === 'para-voce') return it.origem === 'brainstorming';
       if (this.subvista === 'empresa') return it.esfera === 'empresa' && it.origem !== 'brainstorming';
       return it.esfera === 'pessoal' && it.origem !== 'brainstorming';
     }).length;
-    const visiveis = baseAba.filter((it) => this.passaFiltroTipo(it) && this.passaBusca(it));
-    const filtrado = Boolean(this.busca || this.filtroTipo !== 'todos');
+    const visiveis = baseTipo.filter((it) => (!this.filtroCategoria || txt(it.categoria, 'outros') === this.filtroCategoria) && this.passaBusca(it));
+    const filtrado = Boolean(this.busca || this.filtroTipo !== 'todos' || this.filtroCategoria);
+    const paraVoceAtivos = this.subvista === 'para-voce'
+      ? this.itens.filter((x) => x && x.origem === 'brainstorming' && x.estado_efetivo !== 'dispensada')
+      : [];
+    const rodadaAtiva = Boolean(this.ultimaRodada && ['em_andamento', 'aberta', 'rodando'].includes(txt(this.ultimaRodada.estado)));
+    const podeBrain = Boolean(areaEditavelParaAcao());
+    const podeNaAba = podeEscreverEmpresa() || podeEscreverPessoal();
+    const mostrarAtuBrain = this.subvista === 'para-voce' && paraVoceAtivos.length > 0 && !rodadaAtiva && podeNaAba;
 
-    if (filtrado || dispensadasQtd > 0) {
+    if (filtrado || dispensadasQtd > 0 || mostrarAtuBrain) {
+      const qd = mostrarAtuBrain && this.ultimaRodada && this.ultimaRodada.atualizado_em ? tempoRelativo(this.ultimaRodada.atualizado_em) : '';
+      const infoTxt = filtrado
+        ? `Mostrando ${visiveis.length} de ${baseAba.length} ideias`
+        : (mostrarAtuBrain
+          ? (qd ? `${visiveis.length} sugestão(ões) · atualizadas ${qd}` : `${visiveis.length} sugestão(ões) personalizadas`)
+          : `${visiveis.length} ideias`);
       limpar(this.elBarraInfo, h('div.id-barra-info',
-        h('span', filtrado ? `Mostrando ${visiveis.length} de ${baseAba.length} ideias` : `${visiveis.length} ideias`),
+        h('span', infoTxt),
         h('div.id-cab-acoes',
           filtrado ? botao('Limpar filtros', { classe: 'fantasma pequeno' }, () => {
             this.busca = '';
             this.filtroTipo = 'todos';
+            this.filtroCategoria = '';
             this.campoBusca.value = '';
             for (const [k, o] of this.segMap) o.bt.setAttribute('aria-checked', k === 'todos' ? 'true' : 'false');
             this.renderConteudo();
@@ -904,6 +980,12 @@ export class VistaIdeias {
             this.mostrarDispensadas = !this.mostrarDispensadas;
             this.renderConteudo();
           }) : null,
+          mostrarAtuBrain ? botao('Atualizar sugestões', {
+            classe: 'pequeno',
+            'data-acao': 'brainstorming-atualizar',
+            disabled: !podeBrain || undefined,
+            title: !podeBrain ? NOTA_CB3 : undefined,
+          }, () => this.abrirDialogoBrainstorming()) : null,
         ),
       ));
     } else {
@@ -918,6 +1000,7 @@ export class VistaIdeias {
           botao('Limpar filtros', { classe: 'pequeno' }, () => {
             this.busca = '';
             this.filtroTipo = 'todos';
+            this.filtroCategoria = '';
             this.campoBusca.value = '';
             for (const [k, o] of this.segMap) o.bt.setAttribute('aria-checked', k === 'todos' ? 'true' : 'false');
             this.renderConteudo();
@@ -1025,6 +1108,25 @@ export class VistaIdeias {
         else this.abrirDetalhe(it);
       });
 
+    const podeDispensarRapido = this.subvista === 'para-voce'
+      && !dispensada
+      && podeEscreverItem(it)
+      && !(it.acoes_permitidas && it.acoes_permitidas.dispensar === false);
+    const btDispRapido = podeDispensarRapido
+      ? h('button.botao.fantasma.pequeno.id-dispensar-rapida', {
+        type: 'button',
+        'data-acao': 'dispensar-rapida',
+        'aria-label': `Dispensar ${txt(it.titulo, 'ideia')}`,
+        title: 'Dispensar',
+      }, icone('fechar'))
+      : null;
+    if (btDispRapido) {
+      btDispRapido.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.dispensarIdeia(it);
+      });
+    }
+
     const menu = criarMenuDetalhes(`Mais ações para ${txt(it.titulo)}`, this.itensMenuDaIdeia(it));
 
     return h('li.id-linha', {
@@ -1034,7 +1136,7 @@ export class VistaIdeias {
     },
       h(`span.id-ic.id-tom-${tom}`, criarIconeIdeia(txt(it.icone, 'centelha'))),
       corpo,
-      h('div.id-acoes', acaoRapida, menu),
+      h('div.id-acoes', acaoRapida, btDispRapido, menu),
     );
   }
 
@@ -1189,6 +1291,25 @@ export class VistaIdeias {
       h2.replaceChildren();
       revelarEm(h2, txt(atual.titulo, 'Detalhes da ideia'));
     }
+    const btFecharDlg = dlg.querySelector('.dlg-cab .botao.icone');
+    if (btFecharDlg) {
+      btFecharDlg.addEventListener('click', (e) => {
+        if (typeof dlg.animate === 'function' && !reduzido()) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          fecharDialogoSuave(dlg);
+        }
+      }, true);
+    }
+    dlg.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && (dlg.open || dlg.hasAttribute('open'))) {
+        if (typeof dlg.animate === 'function' && !reduzido()) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          fecharDialogoSuave(dlg);
+        }
+      }
+    }, true);
     // Reconecta os itens do menu para fecharem o diálogo quando acionados.
     menuRodape.replaceWith(criarMenuDetalhes('Mais opções da ideia', this.itensMenuDaIdeia(atual, dlg), 'id-det-menu'));
   }
@@ -1347,6 +1468,7 @@ export class VistaIdeias {
       if (!textoPrompt) {
         erro.hidden = false;
         erro.textContent = 'Escreva o prompt que vai rodar no horário combinado.';
+        if (avancadoDet) avancadoDet.open = true;
         campoPrompt.focus();
         return;
       }
@@ -1543,6 +1665,20 @@ export class VistaIdeias {
       });
     }
 
+    const avancadoDet = h('details.id-avancado',
+      h('summary', 'Ajustes avançados'),
+      h('div.id-avancado-corpo',
+        ehRotina
+          ? h('div.id-form-2',
+            h('label.id-campo', h('span', 'Modelo (opcional)'), selModelo),
+            h('label.id-campo', h('span', 'Esforço (opcional)'), selEsforco),
+          )
+          : null,
+        ehRotina ? linhaLigada : null,
+        h('label.id-campo', h('span', 'Prompt editável'), campoPrompt),
+      ),
+    );
+
     const dlg = abrirDialogo({
       titulo: ehRotina ? 'Confirmar rotina na Agenda' : 'Confirmar agendamento',
       corpo: [
@@ -1560,15 +1696,8 @@ export class VistaIdeias {
               h('label.id-campo', h('span', `Data e hora (${fuso})`), inpQuando),
               h('label.id-campo', h('span', 'Repetição'), selRep),
             ),
-          ehRotina
-            ? h('div.id-form-2',
-              h('label.id-campo', h('span', 'Modelo (opcional)'), selModelo),
-              h('label.id-campo', h('span', 'Esforço (opcional)'), selEsforco),
-            )
-            : null,
-          ehRotina ? linhaLigada : null,
           ...camposVars,
-          h('label.id-campo', h('span', 'Prompt editável'), campoPrompt),
+          avancadoDet,
           erro,
         ),
       ],
@@ -1629,21 +1758,33 @@ export class VistaIdeias {
 
   async dispensarIdeia(it, dlgAtual = null) {
     if (!podeEscreverItem(it)) return;
+    const alvo = this.itens.find((x) => x && x.id === it.id) || it;
+    const anterior = { ...alvo };
+    const li = this.raiz.querySelector(`li.id-linha[data-ideia-id="${txt(it.id).replace(/"/g, '')}"]`);
+    alvo.estado_efetivo = 'dispensada';
+    if (dlgAtual && dlgAtual.open) fecharDialogoSuave(dlgAtual);
+    if (li && !this.mostrarDispensadas && typeof li.animate === 'function' && !reduzido()) {
+      await animarSaida(li, false, { duracao: 140 });
+    }
+    this.renderConteudo();
+    let itemServidor = null;
     try {
       const corpo = {};
       const area = areaParaItem(it);
       if (area) corpo.area = area;
-      if (it.etag) corpo.etag_base = it.etag;
+      if (anterior.etag) corpo.etag_base = anterior.etag;
       const { dados } = await chamar(`/api/v1/ideias/${enc(it.id)}/dispensar`, {
         metodo: 'POST',
         chave: novaChave(),
         corpo,
       });
-      if (dados && dados.item) this.mesclarItem(dados.item);
-      else await this.carregar(true, { silencioso: true });
-      if (dlgAtual && dlgAtual.open) dlgAtual.close();
-      avisarComBotao('Ideia dispensada.', 'Desfazer', () => this.restaurarIdeia(dados && dados.item ? dados.item : it));
+      itemServidor = dados && dados.item ? dados.item : null;
+      if (itemServidor) this.mesclarItem(itemServidor);
+      avisarComBotao('Ideia dispensada.', 'Desfazer', () => this.restaurarIdeia(itemServidor || alvo), false, 5000);
     } catch (e) {
+      const i = this.itens.findIndex((x) => x && x.id === it.id);
+      if (i >= 0) this.itens[i] = anterior;
+      this.renderConteudo();
       avisar(mensagemAmigavel(e), true);
     }
   }

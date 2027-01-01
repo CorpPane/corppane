@@ -1,22 +1,20 @@
 // Vista Drive & Wiki (Conhecimento): Drive versionado, LLM Wiki e Mídia.
 
 import { h, botao, limpar } from '../dom.js';
-import { estado, ouvir, sinalAreaAtual, logado, aindaValido, vistaVisivel, podeEscrever, horaIso } from '../estado.js';
+import { estado, ouvir, sinalAreaAtual, logado, aindaValido, vistaVisivel, podeEscrever } from '../estado.js';
 import { api, ehIndisponivel, mensagemAmigavel } from '../api.js';
 import { avisar } from '../dialogos.js';
-import { revelarEm } from '../revelar.js';
 import { esqueleto, estadoVazio } from '../vistas.js';
-import { txt, bytes, tempoRelativo } from '../util.js';
+import { txt } from '../util.js';
 import * as N3 from './n3b-arquivos.js';
 import { garantirCss, segmentado, seletor, pegar, qs } from './n3b-base.js';
+import { esquecerContainer } from './dom-patch.js';
 
 const SUBVISTAS = [
   ['drive', 'Drive'],
   ['wiki', 'Wiki'],
   ['midia', 'Mídia'],
 ];
-
-const EXT_MIDIA = /\.(png|jpe?g|webp|gif|svg|mp4|webm|mp3|wav|ogg|pdf)$/i;
 
 /**
  * M-4 / A-04: `GET /api/orq/drive` devolve `ListaDrive { pastas, arquivos }` (drive.rs).
@@ -50,12 +48,6 @@ export function pastaMae(caminho) {
   return partes.join('/');
 }
 
-function textoSeguro(valor, fallback = '') {
-  const sp = h('span');
-  revelarEm(sp, txt(valor, fallback));
-  return sp;
-}
-
 let linkInicialLido = false;
 
 export class VistaConhecimento {
@@ -67,9 +59,14 @@ export class VistaConhecimento {
     this.driveItens = [];
     this.wikiProjetos = [];
     this.wikiPaginas = [];
+    this.wikiIndice = [];
     this.projetoAtivo = '';
     this.buscaWiki = '';
     this.buscaDrive = '';
+    this.tmrBuscaDrive = null;
+    this._driveCasca = null;
+    this._buscaDriveWrap = null;
+    this._midiaCasca = null;
     this.driveDados = null;
     this.wikiParte = 'paginas';
     this.wikiTipo = '';
@@ -118,10 +115,17 @@ export class VistaConhecimento {
   }
 
   _zerar() {
+    clearTimeout(this.tmrBuscaDrive);
+    this.tmrBuscaDrive = null;
+    if (this._midiaCasca && this._midiaCasca.grade) esquecerContainer(this._midiaCasca.grade);
+    this._driveCasca = null;
+    this._buscaDriveWrap = null;
+    this._midiaCasca = null;
     this.pastaDrive = '';
     this.driveItens = [];
     this.wikiProjetos = [];
     this.wikiPaginas = [];
+    this.wikiIndice = [];
     this.projetoAtivo = '';
     this.buscaWiki = '';
     this.buscaDrive = '';
@@ -208,6 +212,8 @@ export class VistaConhecimento {
         if (!valido()) return;
         this.wikiProjetos = Array.isArray(dp.projetos) ? dp.projetos : Array.isArray(dp) ? dp : [];
         this.wikiPaginas = paginasDaWiki(dg);
+        if (!this.buscaWiki && !this.projetoAtivo) this.wikiIndice = this.wikiPaginas.slice();
+        else if (!this.wikiIndice.length) this.garantirIndiceWiki(sinal, ger, area);
         if (!this.wikiExtra.st_revisao) this.wikiExtra.revisoes = Array.isArray(dr.revisoes) ? dr.revisoes : [];
         this.situacao.wiki = 'ok';
       }
@@ -220,37 +226,128 @@ export class VistaConhecimento {
     if (id === 'wiki') this.abrirPaginaPendente();
   }
 
-  renderDrive(apenasMidia) {
-    if (this.situacao.drive === 'carregando') return esqueleto(2);
+  async garantirIndiceWiki(sinal, ger = estado.geracaoArea, area = estado.areaAtiva) {
+    if (this.wikiIndice.length) return this.wikiIndice;
+    try {
+      const { dados } = await api.orqWikiPaginas('', '', sinal);
+      if (!aindaValido(ger, area)) return this.wikiIndice;
+      const pags = paginasDaWiki(dados);
+      if (pags.length) this.wikiIndice = pags;
+    } catch { /* fallback continua usando wikiPaginas */ }
+    return this.wikiIndice;
+  }
+
+  _garantirBuscaDrive() {
+    if (this._buscaDriveWrap) return this._buscaDriveWrap;
+    const inp = h('input.campo', {
+      type: 'search',
+      placeholder: 'Buscar em todo o Drive…',
+      'aria-label': 'Buscar no Drive',
+      autocomplete: 'off',
+      value: this.buscaDrive,
+    });
+    const btLimpar = botao('Limpar', {
+      classe: 'pequeno fantasma',
+      'data-acao': 'drive-limpar-busca',
+      hidden: !this.buscaDrive,
+    }, () => {
+      clearTimeout(this.tmrBuscaDrive);
+      this.tmrBuscaDrive = null;
+      inp.value = '';
+      btLimpar.hidden = true;
+      if (this.buscaDrive) {
+        this.buscaDrive = '';
+        this.carregar('drive', true);
+      } else {
+        inp.focus?.();
+      }
+    });
+    const disparar = () => {
+      clearTimeout(this.tmrBuscaDrive);
+      this.tmrBuscaDrive = null;
+      const prox = inp.value.trim();
+      btLimpar.hidden = !prox;
+      if (prox === this.buscaDrive) return;
+      this.buscaDrive = prox;
+      this.carregar('drive', true);
+    };
+    inp.addEventListener('input', () => {
+      btLimpar.hidden = !inp.value.trim();
+      clearTimeout(this.tmrBuscaDrive);
+      this.tmrBuscaDrive = setTimeout(disparar, 200);
+    });
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        disparar();
+      }
+    });
+    this._buscaDriveWrap = { wrap: h('div.n3b-drive-busca-wrap', inp, btLimpar), inp, btLimpar };
+    return this._buscaDriveWrap;
+  }
+
+  _garantirCascaDrive() {
+    if (this._driveCasca) return this._driveCasca;
+    const cabSlot = h('div.n3b-drive-cab-slot');
+    const barraSlot = h('div.n3b-barra');
+    const avisoBuscaSlot = h('div.n3b-drive-aviso-busca');
+    const formSlot = h('div.n3b-drive-form-slot');
+    const resSlot = h('div.n3b-drive-res-slot');
+    const raiz = h('div.lista', cabSlot, barraSlot, avisoBuscaSlot, formSlot, resSlot);
+    const zona = N3.zonaDropDrive(this, raiz);
+    this._driveCasca = { raiz: zona, cabSlot, barraSlot, avisoBuscaSlot, formSlot, resSlot, pastaForm: null };
+    return this._driveCasca;
+  }
+
+  renderDrive() {
     if (this.situacao.drive === 'indisponivel') {
       return h('div.nota', 'Drive da empresa (/api/orq/drive) aguardando integração neste servidor.');
     }
-    const itens = apenasMidia
-      ? this.driveItens.filter((it) => !it.eh_pasta && EXT_MIDIA.test(txt(it.nome || it.caminho)))
-      : this.driveItens;
+    if (!this.driveDados && this.situacao.drive === 'carregando') return esqueleto(2);
 
     garantirCss('arquivos');
-    if (apenasMidia) return N3.gradeMidia(this, this.driveItens);
-    const partes = [];
-    if (!apenasMidia) {
-      const dd = this.driveDados || {};
-      const nLix = Number(dd.lixeira) || 0;
-      const busca = h('input.campo', { type: 'search', placeholder: 'Buscar em todo o Drive…', 'aria-label': 'Buscar no Drive', autocomplete: 'off', value: this.buscaDrive });
-      busca.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') { e.preventDefault(); this.buscaDrive = busca.value.trim(); this.carregar('drive', true); }
-      });
-      partes.push(h('div.n3b-drive-cab',
-        N3.migalhas(this.pastaDrive, (c) => this.abrirPasta(c)),
-        N3.barraCota(dd.uso)));
-      partes.push(h('div.n3b-barra',
-        busca,
-        this.pastaDrive ? botao('Subir um nível', { classe: 'pequeno fantasma', 'data-acao': 'drive-subir' }, () => this.abrirPasta(pastaMae(this.pastaDrive))) : null,
-        N3.botaoEnviar(this),
-        botao(nLix ? `Lixeira (${nLix})` : 'Lixeira', { classe: 'pequeno fantasma', icone: 'lixeira', 'data-acao': 'drive-lixeira' }, () => N3.abrirLixeira(this)),
-      ));
-      if (this.buscaDrive) partes.push(h('p.apoio', `Resultados de "${this.buscaDrive}" em todas as pastas. `, botao('Limpar busca', { classe: 'fantasma pequeno' }, () => { this.buscaDrive = ''; this.carregar('drive', true); })));
-      // C-F6: `somente_leitura` na área ativa não cria pasta (o Drive é da empresa; o servidor decide de novo).
-      if (podeEscrever()) {
+    const casca = this._garantirCascaDrive();
+    const buscaObj = this._garantirBuscaDrive();
+    if (typeof document === 'undefined' || document.activeElement !== buscaObj.inp) {
+      buscaObj.inp.value = this.buscaDrive;
+    }
+    buscaObj.btLimpar.hidden = !buscaObj.inp.value.trim() && !this.buscaDrive;
+
+    const dd = this.driveDados || {};
+    const nLix = Number(dd.lixeira) || 0;
+    limpar(casca.cabSlot, h('div.n3b-drive-cab',
+      N3.migalhas(this.pastaDrive, (c) => this.abrirPasta(c)),
+      N3.barraCota(dd.uso)));
+
+    // Monta a barra mantendo o mesmo wrapper de busca (preserva foco durante debounce/reload).
+    const extrasBarra = [
+      this.pastaDrive ? botao('Subir um nível', { classe: 'pequeno fantasma', 'data-acao': 'drive-subir' }, () => this.abrirPasta(pastaMae(this.pastaDrive))) : null,
+      N3.botaoEnviar(this),
+      botao(nLix ? `Lixeira (${nLix})` : 'Lixeira', { classe: 'pequeno fantasma', icone: 'lixeira', 'data-acao': 'drive-lixeira' }, () => N3.abrirLixeira(this)),
+    ].filter(Boolean);
+    if (!casca.barraSlot.contains(buscaObj.wrap)) {
+      limpar(casca.barraSlot, buscaObj.wrap, ...extrasBarra);
+    } else {
+      for (const c of [...casca.barraSlot.childNodes]) {
+        if (c !== buscaObj.wrap) c.remove();
+      }
+      casca.barraSlot.append(...extrasBarra);
+    }
+
+    limpar(casca.avisoBuscaSlot, this.buscaDrive
+      ? h('p.apoio', `Resultados de "${this.buscaDrive}" em todas as pastas. `, botao('Limpar busca', { classe: 'fantasma pequeno' }, () => {
+        clearTimeout(this.tmrBuscaDrive);
+        this.tmrBuscaDrive = null;
+        this.buscaDrive = '';
+        buscaObj.inp.value = '';
+        buscaObj.btLimpar.hidden = true;
+        this.carregar('drive', true);
+      }))
+      : null);
+
+    // C-F6: `somente_leitura` na área ativa não cria pasta (o Drive é da empresa; o servidor decide de novo).
+    if (podeEscrever()) {
+      if (!casca.pastaForm) {
         const inpPasta = h('input.campo', { type: 'text', placeholder: 'Nova pasta no Drive…', 'aria-label': 'Nome da nova pasta', autocomplete: 'off', maxlength: '120' });
         const btNova = botao('Criar pasta', { classe: 'pequeno', tipo: 'submit' });
         const form = h('form.comp-linha', { 'aria-label': 'Criar pasta no Drive' }, inpPasta, btNova);
@@ -262,11 +359,12 @@ export class VistaConhecimento {
           const ger = estado.geracaoArea;
           btNova.disabled = true;
           try {
-            // M-4: o backend lê `{ caminho }` (CorpoDrivePasta); caminho relativo à raiz do Drive.
             const caminho = this.pastaDrive ? `${this.pastaDrive}/${nome}` : nome;
             await api.orqDrivePasta({ caminho });
             if (!aindaValido(ger, area)) return;
             inpPasta.value = '';
+            casca.pastaForm.open = false;
+            casca.pastaForm.removeAttribute?.('open');
             avisar('Pasta criada no Drive.');
             await this.carregar('drive', true);
           } catch (err) {
@@ -275,40 +373,35 @@ export class VistaConhecimento {
             btNova.disabled = false;
           }
         });
-        partes.push(form);
+        casca.pastaForm = h('details.n3b-nova-pasta-det', h('summary', '+ Nova pasta'), form);
       }
+      if (!casca.formSlot.contains(casca.pastaForm)) limpar(casca.formSlot, casca.pastaForm);
+    } else {
+      limpar(casca.formSlot);
+      casca.pastaForm = null;
     }
 
-    if (!itens.length) {
-      partes.push(estadoVazio(
-        apenasMidia ? 'midia-vazio' : 'drive-vazio',
-        apenasMidia ? 'Nenhuma mídia encontrada' : 'Pasta vazia no Drive',
-        apenasMidia ? 'Imagens, PDFs, áudios e vídeos versionados no Drive aparecem aqui.' : 'Arquivos salvos pelo time ou agentes no Drive aparecem aqui com histórico de versões.',
+    if (this.situacao.drive === 'carregando') {
+      limpar(casca.resSlot, esqueleto(2));
+    } else if (!this.driveItens.length) {
+      limpar(casca.resSlot, estadoVazio(
+        'drive-vazio',
+        this.buscaDrive ? 'Nada encontrado no Drive' : 'Pasta vazia no Drive',
+        this.buscaDrive ? 'Nenhum arquivo combina com a busca.' : 'Arquivos salvos pelo time ou agentes no Drive aparecem aqui com histórico de versões.',
       ));
-    } else if (!apenasMidia) {
-      partes.push(N3.tabelaDrive(this, itens));
     } else {
-      partes.push(h('div.lista', ...itens.map((it) => {
-        const ehPasta = it.eh_pasta === true;
-        const quando = tempoRelativo(horaIso(it.atualizado_em));
-        return h('article.cartao.orq-card', { 'data-drive-item': ehPasta ? 'pasta' : 'arquivo' },
-          h('div.orq-card-cab',
-            ehPasta
-              ? botao(txt(it.nome || it.caminho), { classe: 'fantasma pequeno', icone: 'pasta', 'data-acao': 'drive-entrar', 'data-caminho': txt(it.caminho || it.nome) }, () => {
-                this.abrirPasta(txt(it.caminho || it.nome));
-              })
-              : h('strong', textoSeguro(it.nome || it.caminho)),
-            !ehPasta && it.versao ? h('span.selo', `v${txt(it.versao)}`) : null,
-          ),
-          h('div.orq-card-meta',
-            ehPasta && Number.isFinite(Number(it.itens)) ? h('span.num', `${Number(it.itens)} ${Number(it.itens) === 1 ? 'item' : 'itens'}`) : null,
-            !ehPasta && Number.isFinite(Number(it.tamanho)) ? h('span.num', bytes(Number(it.tamanho))) : null,
-            quando ? h('span', quando) : null,
-          ),
-        );
-      })));
+      limpar(casca.resSlot, N3.tabelaDrive(this, this.driveItens));
     }
-    return h('div.lista', ...partes);
+    return casca.raiz;
+  }
+
+  renderMidia() {
+    if (this.situacao.midia === 'carregando' || this.situacao.drive === 'carregando') return esqueleto(2);
+    if (this.situacao.drive === 'indisponivel' || this.situacao.midia === 'indisponivel') {
+      return h('div.nota', 'Drive da empresa (/api/orq/drive) aguardando integração neste servidor.');
+    }
+    garantirCss('arquivos');
+    return N3.gradeMidia(this, this.driveItens);
   }
 
   /** Entra numa pasta do Drive (ou volta) e recarrega a lista dela. */
@@ -418,8 +511,14 @@ export class VistaConhecimento {
       this.carregar(this.subvista, false);
       return;
     }
-    if (this.subvista === 'drive') limpar(this.corpo, this.renderDrive(false));
-    else if (this.subvista === 'midia') limpar(this.corpo, this.renderDrive(true));
-    else limpar(this.corpo, this.renderWiki());
+    if (this.subvista === 'drive') {
+      const no = this.renderDrive();
+      if (this.corpo.firstChild !== no || this.corpo.childNodes.length !== 1) limpar(this.corpo, no);
+    } else if (this.subvista === 'midia') {
+      const no = this.renderMidia();
+      if (this.corpo.firstChild !== no || this.corpo.childNodes.length !== 1) limpar(this.corpo, no);
+    } else {
+      limpar(this.corpo, this.renderWiki());
+    }
   }
 }
