@@ -1389,6 +1389,35 @@ pub(crate) async fn aprovar_script_com_prova(
     Ok(aprovado)
 }
 
+/// Variante de [`aprovar_script_com_prova`] para reaprovacões de configuração (`operador_local
+/// scripts env` / `scripts chaves`): grava o selo HMAC sem alterar `agenda_itens.ligada` nem
+/// `suspensa_por`.
+pub(crate) async fn aprovar_script_com_prova_preservando_pausa(
+    srv: &Srv,
+    nucleo: &NucleoDominio,
+    item_id: &str,
+    aprovador: &str,
+    prova: &crate::i2_comum::ProvaUsada,
+    hash: &str,
+) -> Result<ScriptAgendaRegistro, ErroApi> {
+    let aprovado = nucleo
+        .c6
+        .aprovar_script_nivel3_com_prova_preservando_pausa(
+            item_id,
+            aprovador,
+            &prova.desafio_id,
+            &prova.acao_hash,
+            hash,
+            &nucleo.chave_aprovacao,
+            agora_ms() / 1000,
+            &RedatorSegredos::novo(),
+        )
+        .await
+        .map_err(erro_c6)?;
+    crate::i2_manutencao::cutucar_dreno(srv);
+    Ok(aprovado)
+}
+
 /// Visão de um script aprovado, para respostas fora deste módulo (operador local).
 pub(crate) fn visao_script_publica(s: &ScriptAgendaRegistro) -> Value {
     visao_script(s)

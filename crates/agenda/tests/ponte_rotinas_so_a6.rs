@@ -670,3 +670,151 @@ async fn editar_metadados_preserva_selo_n3_e_editar_gate_rebaixa_para_pendente_n
     bancos.fechar().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn aprovar_script_em_rotina_pausada_preserva_ligada_0_e_suspensa_manual() -> Res {
+    let (_tmp, bancos, repo, svc) = setup("ponte-a6-pausada").await?;
+    let pool = &bancos.nucleo.pool;
+    let leo = pessoa_tela();
+
+    let (rid, _, _, _) = svc
+        .criar(
+            &leo,
+            &EntradaCriarRotina {
+                slug: Some("so-melhores-tech-pausada".to_owned()),
+                nome: "Melhores Tech".to_owned(),
+                modo: "script".to_owned(),
+                cron: "7 12 * * *".to_owned(),
+                ligada: Some(true),
+                cwd: String::new(),
+                comando: "node scripts/melhores-tech.mjs".to_owned(),
+                executar_em: Some("vps".to_owned()),
+                area_trabalho: Some("trabalho".to_owned()),
+                ..Default::default()
+            },
+            "trabalho",
+            T0_MS,
+        )
+        .await?;
+
+    let (item_id, hash_v1): (String, String) = sqlx::query_as(
+        "SELECT i.id, s.hash_exec_sha256 \
+           FROM agenda_itens i \
+           JOIN agenda_scripts s ON s.item_id = i.id \
+          WHERE i.rotina_so_id = ?1",
+    )
+    .bind(rid)
+    .fetch_one(pool)
+    .await?;
+
+    let chave = ChaveAprovacao::de_bytes([0x42u8; 32]);
+    let red = RedatorSegredos::novo();
+
+    // 1) Aprovação inicial com rotina ligada (`rotinas_so.ligada = 1`) liga `agenda_itens`.
+    const D1: &str = "desafio-pausa-d1-0123456789abcdef0123456789";
+    criar_desafio_n3(pool, D1, "agenda.script.aprovar", HASH_C3).await?;
+    let _ = repo
+        .aprovar_script_nivel3_com_prova(
+            &item_id,
+            PESSOA,
+            D1,
+            HASH_C3,
+            &hash_v1,
+            &chave,
+            T0_S + 10,
+            &red,
+        )
+        .await?;
+    let (lig1, susp1): (i64, String) =
+        sqlx::query_as("SELECT ligada, suspensa_por FROM agenda_itens WHERE id = ?1")
+            .bind(&item_id)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!((lig1, susp1.as_str()), (1, ""));
+
+    // 2) Pausar manualmente via `rotinas_so.alternar(false)`: desliga ambos (`ligada=0`, `manual`).
+    let _ = svc
+        .alternar(&leo, rid, Some(false), T0_MS + 20_000)
+        .await?;
+    let rot_lig: i64 = sqlx::query_scalar("SELECT ligada FROM rotinas_so WHERE id = ?1")
+        .bind(rid)
+        .fetch_one(pool)
+        .await?;
+    let (lig_p, susp_p): (i64, String) =
+        sqlx::query_as("SELECT ligada, suspensa_por FROM agenda_itens WHERE id = ?1")
+            .bind(&item_id)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(rot_lig, 0);
+    assert_eq!((lig_p, susp_p.as_str()), (0, "manual"));
+
+    // 3) Regravar proposta e reaprovar com `aprovar_script_nivel3_com_prova` e `aprovar_script_nivel3`:
+    //    `rotinas_so.ligada == 0`, então `agenda_itens` DEVE continuar pausado (`0, 'manual'`).
+    let script_atual = repo.obter_script(&item_id).await?.unwrap();
+    let mut spec = nucleo_agenda::c6::repositorio::NovoScriptC6 {
+        item_id: item_id.clone(),
+        modo_exec: script_atual.modo_exec,
+        executavel: script_atual.executavel,
+        args: script_atual.args,
+        comando_shell: script_atual.comando_shell,
+        cwd_rel: script_atual.cwd_rel,
+        env_nao_secreto: script_atual.env_nao_secreto,
+        chaves_refs: script_atual.chaves_refs,
+        codigo_vazia: script_atual.codigo_vazia,
+    };
+    spec.env_nao_secreto
+        .insert("CORPPANE_AREA_V2".to_owned(), "1".to_owned());
+    let prop2 = repo.salvar_proposta_script(&spec, T0_S + 30).await?;
+    const D2: &str = "desafio-pausa-d2-0123456789abcdef0123456789";
+    criar_desafio_n3(pool, D2, "agenda.script.aprovar", HASH_C3).await?;
+    let ap2 = repo
+        .aprovar_script_nivel3_com_prova(
+            &item_id,
+            PESSOA,
+            D2,
+            HASH_C3,
+            &prop2.hash_exec_sha256,
+            &chave,
+            T0_S + 31,
+            &red,
+        )
+        .await?;
+    assert_eq!(ap2.estado_aprovacao, EstadoAprovacaoScript::Aprovado);
+    let (lig2, susp2): (i64, String) =
+        sqlx::query_as("SELECT ligada, suspensa_por FROM agenda_itens WHERE id = ?1")
+            .bind(&item_id)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(
+        (lig2, susp2.as_str()),
+        (0, "manual"),
+        "aprovar_script_nivel3_com_prova não pode religar rotina pausada"
+    );
+
+    // 4) Remover env e reaprovar via `aprovar_script_nivel3`: segue pausada (`0, 'manual'`).
+    spec.env_nao_secreto.remove("CORPPANE_AREA_V2");
+    let prop3 = repo.salvar_proposta_script(&spec, T0_S + 40).await?;
+    const D3: &str = "desafio-pausa-d3-0123456789abcdef0123456789";
+    criar_desafio_n3(pool, D3, "agenda.script.aprovar", &prop3.hash_exec_sha256).await?;
+    let ap3 = repo
+        .aprovar_script_nivel3(&item_id, PESSOA, D3, &chave, T0_S + 41, &red)
+        .await?;
+    assert_eq!(ap3.estado_aprovacao, EstadoAprovacaoScript::Aprovado);
+    let (lig3, susp3): (i64, String) =
+        sqlx::query_as("SELECT ligada, suspensa_por FROM agenda_itens WHERE id = ?1")
+            .bind(&item_id)
+            .fetch_one(pool)
+            .await?;
+    let rot_lig3: i64 = sqlx::query_scalar("SELECT ligada FROM rotinas_so WHERE id = ?1")
+        .bind(rid)
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(
+        (lig3, susp3.as_str(), rot_lig3),
+        (0, "manual", 0),
+        "aprovar_script_nivel3 não pode religar rotina pausada"
+    );
+
+    bancos.fechar().await;
+    Ok(())
+}

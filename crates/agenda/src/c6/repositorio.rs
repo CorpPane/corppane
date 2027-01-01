@@ -7051,79 +7051,18 @@ impl RepositorioC6 {
             };
 
             let selo = selo_hmac_c6(chave, &hash_atual)?;
-
-            let row: ScriptAgendaRow = sqlx::query_as(
-                "UPDATE agenda_scripts \
-                    SET estado_aprovacao = 'aprovado', \
-                        hash_exec_sha256 = ?1, \
-                        aprov_selo_hmac = ?2, \
-                        aprovado_por = ?3, \
-                        desafio_n3_id = ?4, \
-                        desafio_n3_hash = ?5, \
-                        aprovado_em = ?6, \
-                        atualizado_em = ?6 \
-                  WHERE item_id = ?7 \
-                 RETURNING item_id, modo_exec, executavel, args_json, comando_shell, cwd_rel, \
-                    env_nao_secreto_json, chaves_refs_json, codigo_vazia, \
-                    estado_aprovacao, hash_exec_sha256, aprov_selo_hmac, aprovado_por, \
-                    desafio_n3_id, desafio_n3_hash, aprovado_em, atualizado_em",
+            let row = gravar_aprovacao_script_tx(
+                &mut *conn,
+                &item,
+                &hash_atual,
+                &selo,
+                aprovador,
+                desafio_n3_id,
+                &desafio_n3_hash,
+                agora_s,
+                false,
             )
-            .bind(&hash_atual)
-            .bind(&selo)
-            .bind(aprovador)
-            .bind(desafio_n3_id)
-            .bind(&desafio_n3_hash)
-            .bind(agora_s)
-            .bind(item_id)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(mapear_erro_sqlx)?;
-
-            // Uso único estrito: queima o desafio `admin_nivel3` na mesma transação atômica após
-            // gravar a aprovação (impede replay após edição H1 -> H2 -> H1 ou revogação).
-            sqlx::query(
-                "UPDATE auth_desafios SET estado = 'queimado' \
-                  WHERE id = ?1 AND estado = 'consumido'",
-            )
-            .bind(desafio_n3_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(mapear_erro_sqlx)?;
-
-            // Se o item estava suspenso por `'manual'` ou `'freio'`, restaura-o para elegível
-            // zerando falhas e recalculando `proxima_em`.
-            if matches!(
-                item.suspensa_por,
-                MotivoSuspensaoItem::Manual | MotivoSuspensaoItem::Freio
-            ) {
-                let era_freio = item.suspensa_por == MotivoSuspensaoItem::Freio;
-                let nova_proxima = if era_freio || item.proxima_em.is_none_or(|p| p < agora_s) {
-                    recalcular_proxima_em_restauracao(
-                        &item.cron_expr,
-                        &item.fuso,
-                        item.politica_misfire,
-                        agora_s,
-                        if era_freio { None } else { item.proxima_em },
-                    )
-                } else {
-                    item.proxima_em
-                };
-                sqlx::query(
-                    "UPDATE agenda_itens \
-                        SET ligada = 1, suspensa_por = '', falhas_seguidas = 0, \
-                            proxima_em = ?1, atualizado_em = ?2 \
-                      WHERE id = ?3 AND suspensa_por IN ('manual', 'freio')",
-                )
-                .bind(nova_proxima)
-                .bind(agora_s)
-                .bind(item_id)
-                .execute(&mut *conn)
-                .await
-                .map_err(mapear_erro_sqlx)?;
-                if era_freio {
-                    fechar_avisos_freio_tx(&mut *conn, &item.pessoa, &item.id, agora_s).await?;
-                }
-            }
+            .await?;
 
             ScriptAgendaRegistro::try_from(row)
         })?;
@@ -7168,8 +7107,10 @@ impl RepositorioC6 {
     /// `409 script.hash_divergente`, `409 script.desafio_n3_ja_utilizado`,
     /// `403 script.aprovacao_nivel3_obrigatoria` (desafio não é `admin_nivel3` consumido da pessoa
     /// com esse hash, ação fora de [`ACOES_APROVACAO_SCRIPT_N3`], ou aprovador não é administrador
-    /// completo ativo). Grava o selo, queima o desafio no `auth_desafios` e religa item suspenso
-    /// por `manual`, como a função antiga; audita `script.aprovado` com `desafio_id` e `acao_hash`.
+    /// completo ativo). Grava o selo, queima o desafio no `auth_desafios` e restaura item suspenso
+    /// apenas quando aguardava aprovação N3 ou em `freio` (preservando `ligada = 0` e
+    /// `suspensa_por = 'manual'` quando o item foi pausado manualmente); audita `script.aprovado`
+    /// com `desafio_id` e `acao_hash`.
     #[allow(clippy::too_many_arguments)]
     pub async fn aprovar_script_nivel3_com_prova(
         &self,
@@ -7181,6 +7122,63 @@ impl RepositorioC6 {
         chave: &ChaveAprovacao,
         agora_s: i64,
         redator: &RedatorSegredos,
+    ) -> Result<ScriptAgendaRegistro, ErroRepositorioC6> {
+        self.aprovar_script_nivel3_com_prova_interno(
+            item_id,
+            aprovador,
+            desafio_id,
+            acao_hash_desafio,
+            hash_exec_esperado,
+            chave,
+            agora_s,
+            redator,
+            false,
+        )
+        .await
+    }
+
+    /// Variante de [`Self::aprovar_script_nivel3_com_prova`] para reaprovacões após edição de
+    /// configuração (`operador_local scripts env` / `scripts chaves`): grava o selo HMAC e queima
+    /// o desafio preservando intactos `agenda_itens.ligada`, `suspensa_por`, `falhas_seguidas` e
+    /// `proxima_em` (nunca religa item pausado manualmente nem limpa `freio`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn aprovar_script_nivel3_com_prova_preservando_pausa(
+        &self,
+        item_id: &str,
+        aprovador: &str,
+        desafio_id: &str,
+        acao_hash_desafio: &str,
+        hash_exec_esperado: &str,
+        chave: &ChaveAprovacao,
+        agora_s: i64,
+        redator: &RedatorSegredos,
+    ) -> Result<ScriptAgendaRegistro, ErroRepositorioC6> {
+        self.aprovar_script_nivel3_com_prova_interno(
+            item_id,
+            aprovador,
+            desafio_id,
+            acao_hash_desafio,
+            hash_exec_esperado,
+            chave,
+            agora_s,
+            redator,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn aprovar_script_nivel3_com_prova_interno(
+        &self,
+        item_id: &str,
+        aprovador: &str,
+        desafio_id: &str,
+        acao_hash_desafio: &str,
+        hash_exec_esperado: &str,
+        chave: &ChaveAprovacao,
+        agora_s: i64,
+        redator: &RedatorSegredos,
+        preservar_pausa: bool,
     ) -> Result<ScriptAgendaRegistro, ErroRepositorioC6> {
         validar_timestamp(agora_s, "agora_s")?;
         let desafio_id = desafio_id.trim();
@@ -7278,6 +7276,7 @@ impl RepositorioC6 {
                 desafio_id,
                 &acao_hash_desafio,
                 agora_s,
+                preservar_pausa,
             )
             .await?;
             ScriptAgendaRegistro::try_from(row)
@@ -7457,6 +7456,7 @@ impl RepositorioC6 {
                     desafio_id,
                     &acao_hash_desafio,
                     agora_s,
+                    false,
                 )
                 .await?;
                 gravados.push(ScriptAgendaRegistro::try_from(row)?);
@@ -8297,7 +8297,8 @@ async fn desligar_rotina_so_tx(
 }
 
 /// Parte comum da aprovação Nível 3 de script dentro da transação (`C6-09.3`): grava selo e
-/// prova, queima o desafio `admin_nivel3` (uso único) e religa o item suspenso por `manual`.
+/// prova, queima o desafio `admin_nivel3` (uso único) e, quando aplicável, restaura o item em
+/// `agenda_itens` preservando pausas manuais.
 #[allow(clippy::too_many_arguments)]
 async fn gravar_aprovacao_script_tx(
     conn: &mut SqliteConnection,
@@ -8308,6 +8309,7 @@ async fn gravar_aprovacao_script_tx(
     desafio_id: &str,
     desafio_hash: &str,
     agora_s: i64,
+    preservar_pausa: bool,
 ) -> Result<ScriptAgendaRow, ErroRepositorioC6> {
     let row = gravar_selo_script_tx(
         &mut *conn,
@@ -8318,6 +8320,7 @@ async fn gravar_aprovacao_script_tx(
         desafio_id,
         desafio_hash,
         agora_s,
+        preservar_pausa,
     )
     .await?;
     queimar_desafio_aprovacao_tx(&mut *conn, desafio_id).await?;
@@ -8340,9 +8343,100 @@ async fn queimar_desafio_aprovacao_tx(
     Ok(())
 }
 
-/// Grava selo e prova de um script e religa o item suspenso por `manual`, **sem** queimar o
-/// desafio: os gatilhos `trg_agenda_scripts_aprovador_admin_*` exigem o desafio ainda
-/// `consumido`, então a aprovação em lote grava todos os itens e só queima no fim.
+/// Decide se a aprovação Nível 3 de um script deve restaurar `agenda_itens` para `ligada = 1,
+/// suspensa_por = ''` ou preservar a pausa existente.
+///
+/// - `preservar_pausa = true` (`operador_local scripts env` / `scripts chaves`): nunca altera
+///   `agenda_itens.ligada`, `suspensa_por`, `falhas_seguidas` ou `proxima_em`.
+/// - Item vinculado a `rotinas_so`: só restaura se `rotinas_so.ligada != 0`; quando a rotina está
+///   pausada (`rotinas_so.ligada = 0`), preserva `agenda_itens.ligada = 0, suspensa_por = 'manual'`.
+/// - Item autônomo (`rotina_so_id IS NULL`): preserva pausa manual (`pausar_ou_ligar_item`,
+///   `suspender_app_timers`, `app publicar --tarefas desligadas`, teto 24 h) e restaura apenas
+///   `freio` ou suspensão automática de bloqueio sem aprovação (`sem_aprovacao` / exit 126).
+async fn deve_religar_apos_aprovacao_tx(
+    conn: &mut SqliteConnection,
+    item: &ItemAgendaRegistro,
+    preservar_pausa: bool,
+) -> Result<bool, ErroRepositorioC6> {
+    if preservar_pausa {
+        return Ok(false);
+    }
+    match item.suspensa_por {
+        MotivoSuspensaoItem::Freio => {
+            if let Some(rotina_so_id) = item.rotina_so_id {
+                let rot_ligada: Option<i64> =
+                    sqlx::query_scalar("SELECT ligada FROM rotinas_so WHERE id = ?1")
+                        .bind(rotina_so_id)
+                        .fetch_optional(&mut *conn)
+                        .await
+                        .map_err(mapear_erro_sqlx)?;
+                if rot_ligada == Some(0) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        MotivoSuspensaoItem::Manual => {
+            if let Some(rotina_so_id) = item.rotina_so_id {
+                let rot_ligada: Option<i64> =
+                    sqlx::query_scalar("SELECT ligada FROM rotinas_so WHERE id = ?1")
+                        .bind(rotina_so_id)
+                        .fetch_optional(&mut *conn)
+                        .await
+                        .map_err(mapear_erro_sqlx)?;
+                return Ok(rot_ligada.is_some_and(|v| v != 0));
+            }
+            if item.ligada {
+                return Ok(false);
+            }
+            let etag_pausa_manual = calcular_etag_item(
+                &item.id,
+                &item.pessoa,
+                item.area_id.as_deref(),
+                item.no_id.as_deref(),
+                &item.nome,
+                &item.descricao,
+                &item.cron_expr,
+                &item.fuso,
+                false,
+                MotivoSuspensaoItem::Manual.as_str_sql(),
+                item.teto_min,
+                item.politica_misfire,
+                item.concorrencia,
+                item.politica_aviso,
+                item.proxima_em,
+                item.dono_motor,
+                item.atualizado_em,
+            );
+            if item.etag == etag_pausa_manual {
+                return Ok(false);
+            }
+            let ultimo_hist: Option<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+                "SELECT estado, codigo_saida, fim_em \
+                   FROM agenda_execucoes_hist \
+                  WHERE item_id = ?1 \
+                  ORDER BY rowid DESC \
+                  LIMIT 1",
+            )
+            .bind(&item.id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(mapear_erro_sqlx)?;
+            let foi_bloqueio_126 = ultimo_hist.is_some_and(|(estado, cod, fim_em)| {
+                estado == "sem_aprovacao"
+                    && cod == Some(i64::from(CODIGO_SAIDA_SEM_APROVACAO))
+                    && fim_em == Some(item.atualizado_em)
+            });
+            Ok(foi_bloqueio_126)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Grava selo e prova de um script e, quando permitido por [`deve_religar_apos_aprovacao_tx`],
+/// restaura o item suspenso, **sem** queimar o desafio: os gatilhos
+/// `trg_agenda_scripts_aprovador_admin_*` exigem o desafio ainda `consumido`, então a aprovação em
+/// lote grava todos os itens e só queima no fim.
 #[allow(clippy::too_many_arguments)]
 async fn gravar_selo_script_tx(
     conn: &mut SqliteConnection,
@@ -8353,6 +8447,7 @@ async fn gravar_selo_script_tx(
     desafio_id: &str,
     desafio_hash: &str,
     agora_s: i64,
+    preservar_pausa: bool,
 ) -> Result<ScriptAgendaRow, ErroRepositorioC6> {
     let row: ScriptAgendaRow = sqlx::query_as(
         "UPDATE agenda_scripts \
@@ -8381,10 +8476,7 @@ async fn gravar_selo_script_tx(
     .await
     .map_err(mapear_erro_sqlx)?;
 
-    if matches!(
-        item.suspensa_por,
-        MotivoSuspensaoItem::Manual | MotivoSuspensaoItem::Freio
-    ) {
+    if deve_religar_apos_aprovacao_tx(&mut *conn, item, preservar_pausa).await? {
         let era_freio = item.suspensa_por == MotivoSuspensaoItem::Freio;
         let nova_proxima = if era_freio || item.proxima_em.is_none_or(|p| p < agora_s) {
             recalcular_proxima_em_restauracao(
