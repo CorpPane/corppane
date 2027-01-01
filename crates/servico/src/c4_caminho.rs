@@ -15,6 +15,7 @@
 //! - `/<nome>/_nucleo/entrar` → troca do bilhete por sessão `__Secure-{app,pub}_<nome>` com
 //!   `Path=/<nome>/` (`c4_ponte::entrar_por_caminho`); `/<nome>/_nucleo/publicado/mensagem` →
 //!   mensagem de ajuste autenticada para publicados `time` (`c4_ponte::publicado_mensagem_por_caminho`);
+//!   `/<nome>/_nucleo/publicado/ajuste.js` → ajudante leve de envio direto para publicados `time`;
 //!   qualquer outro `/<nome>/_nucleo/*` → `404` (nunca chega ao app nem ao publicado);
 //! - `/<nome>/…` de publicado → servidor estático (`c4_estatico::servir`) com a URI sem o prefixo;
 //!   de app hospedado → proxy reverso (`c4_proxy_caminho::atender_app`) com a URI inteira.
@@ -211,6 +212,21 @@ pub(crate) async fn atender(srv: &Arc<Srv>, ip: IpAddr, alvo: AlvoCaminho, req: 
         RotaCaminho::Dentro { nome, resto }
             if resto == "/_nucleo" || resto.starts_with("/_nucleo/") =>
         {
+            if resto == "/_nucleo/publicado/ajuste.js" {
+                match dono_do_nome(srv, nome).await {
+                    Ok(Some(Dono::Publicado)) => {}
+                    Ok(_) => return fechada(nao_encontrado().into_response()),
+                    Err(e) => return fechada(e.into_response()),
+                }
+                return match crate::c4_ponte::publicado_ajuste_js_por_caminho(
+                    srv, &alvo, nome, metodo, uri,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e) => fechada(e.into_response()),
+                };
+            }
             if resto == "/_nucleo/publicado/mensagem" {
                 match dono_do_nome(srv, nome).await {
                     Ok(Some(Dono::Publicado)) => {}
