@@ -141,7 +141,7 @@ describe('Credencial inline dentro do cartão da Dúvida', () => {
     try {
       limparEstado();
       estado.areaAtiva = 'trabalho';
-      estado.areas = [{ id: 'trabalho', nome: 'Trabalho', caminho: '/srv/ratoeira/areas/trabalho' }];
+      estado.areas = [{ id: 'trabalho', nome: 'Trabalho', caminho: '/srv/corppane/areas/trabalho' }];
 
       const abertos = [];
       const desligar = ouvir('arquivo:abrir', (ev) => abertos.push(ev));

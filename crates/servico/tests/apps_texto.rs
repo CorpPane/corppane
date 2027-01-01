@@ -1,4 +1,4 @@
-//! Testes de integração de `POST /api/v1/apps/{app}/texto` e `POST /_ratoeira/texto`:
+//! Testes de integração de `POST /api/v1/apps/{app}/texto`:
 //! inferência sem ferramenta para apps hospedados (ex.: ARTEX), sob a mesma governança em 3 etapas
 //! (`manifesto -> admin -> pessoa`), autenticação HMAC, anti-replay, limite de corpo e failover.
 
@@ -9,10 +9,8 @@ mod i2_comum;
 
 use std::sync::{Arc, Mutex};
 
-use base64::Engine as _;
-use hmac::{Hmac, KeyInit, Mac as _};
 use i2_comum::{
-    Ambiente, Resp, TOK_ADM, TOK_ANA, acao, bearer, origem, pedir, pedir_proxy, subir,
+    Ambiente, Resp, TOK_ADM, TOK_ANA, acao, bearer, origem, pedir, subir,
 };
 use nucleo_subir::c4::ciclo_vida_e_ponte::{assinar_aviso_app, escopo_cofre_app};
 use nucleo_subir::c4::manifesto_e_acesso::{
@@ -29,7 +27,6 @@ use servico::c4_plugins::revisao::{
     RespostaMotorRevisor, registrar_motor_revisor,
 };
 use servico::util;
-use sha2::Sha256;
 
 const APP: &str = "artex";
 const SEGREDO_APP: &str = "segredo-hmac-teste-artex-texto-0123456789abcdef";
@@ -276,12 +273,6 @@ async fn chamar_texto_ok(amb: &Ambiente, payload: &Value) -> Resp {
     chamar_texto_hmac(amb, &corpo, &sig).await
 }
 
-fn assinar_ratoeira(segredo: &str, corpo: &str) -> String {
-    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(segredo.as_bytes()).unwrap();
-    mac.update(corpo.as_bytes());
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
-}
-
 async fn aprovar_e_consentir(amb: &Ambiente) {
     let r_adm = pedir(
         amb.porta,
@@ -430,64 +421,11 @@ async fn apps_texto_governanca_hmac_replay_e_caminho_feliz() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn apps_texto_laco_ratoeira_e_erros_de_motor() {
+async fn apps_texto_erros_de_motor() {
     let amb = subir().await;
     preparar_app_e_contas(&amb).await;
     aprovar_e_consentir(&amb).await;
     ligar_motor(&amb, Modo::Serve);
-
-    // Loopback /_ratoeira/texto com x-ratoeira-app + x-ratoeira-assinatura + em → 200 OK.
-    let corpo = json!({
-        "pessoa": "ana",
-        "pedido": "via ratoeira",
-        "agente": "antigravity",
-        "modelo": "gemini-4-neon",
-        "em": util::agora_unix()
-    })
-    .to_string();
-    let sig = assinar_ratoeira(SEGREDO_APP, &corpo);
-    let r = pedir(
-        amb.porta,
-        "POST",
-        "/_ratoeira/texto",
-        &[
-            ("x-ratoeira-app", APP.to_owned()),
-            ("x-ratoeira-assinatura", sig.clone()),
-        ],
-        Some(&corpo),
-    )
-    .await;
-    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.corpo));
-    assert_eq!(r.h("cache-control"), Some("no-store"));
-    assert_eq!(r.json()["texto"], "eco: via ratoeira");
-
-    // Replay no laço → 409.
-    let r_rep = pedir(
-        amb.porta,
-        "POST",
-        "/_ratoeira/texto",
-        &[
-            ("x-ratoeira-app", APP.to_owned()),
-            ("x-ratoeira-assinatura", sig.clone()),
-        ],
-        Some(&corpo),
-    )
-    .await;
-    assert_eq!(r_rep.status, 409, "{}", String::from_utf8_lossy(&r_rep.corpo));
-
-    // Pelo soquete de proxy (borda) → 404 (nunca responde fora do laço).
-    let r_borda = pedir_proxy(
-        &amb,
-        "POST",
-        "/_ratoeira/texto",
-        &[
-            ("x-ratoeira-app", APP.to_owned()),
-            ("x-ratoeira-assinatura", sig),
-        ],
-        Some(&corpo),
-    )
-    .await;
-    assert_eq!(r_borda.status, 404);
 
     // Teto de custo → 422 texto.teto_custo.
     ligar_motor(&amb, Modo::TetoCusto);

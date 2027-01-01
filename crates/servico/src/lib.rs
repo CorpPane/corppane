@@ -78,7 +78,6 @@ pub mod c4_estatico;
 pub mod c4_plugins;
 pub mod c4_plugins_n3;
 pub mod c4_ponte;
-pub mod c4_ponte_ratoeira;
 pub mod c4_proxy_caminho;
 pub mod c4_roteador;
 pub mod c5_cofres;

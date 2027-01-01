@@ -142,7 +142,7 @@ function ehSlugRotinaValido(raw) {
   if (!s || s.length < 4 || s.length > 64) return false;
   if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/.test(s)) return false;
   if (SLUGS_NAO_ROTINA.has(s)) return false;
-  if (s.startsWith('corppane-ops-') || s.startsWith('ratoeira-app-')) return false;
+  if (s.startsWith('corppane-ops-') || s.startsWith('corppane-app-')) return false;
   if (/^\d{4}-\d{2}-\d{2}-/.test(s) || /^20\d{6}-/.test(s)) return false;
   return true;
 }

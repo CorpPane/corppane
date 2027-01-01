@@ -88,7 +88,7 @@ async function carregarPlaywright() {
     } catch { /* tenta o próximo */ }
   }
   const req = createRequire(import.meta.url);
-  for (const nome of [process.env.PLAYWRIGHT_MODULE, 'playwright', 'playwright-core', '/opt/ratoeira/playwright/node_modules/playwright'].filter(Boolean)) {
+  for (const nome of [process.env.PLAYWRIGHT_MODULE, 'playwright', 'playwright-core', '/opt/corppane/playwright/node_modules/playwright'].filter(Boolean)) {
     try {
       const m = req(nome);
       if (m && m.chromium) return m;
@@ -107,7 +107,7 @@ function historico() {
     + 'o login, o 2FA e a troca de conta ficam no mesmo lugar, e a próxima rodada já sai com o ajuste.';
   for (let t = 1; t <= 6; t++) {
     turno = `t${t}`;
-    ev('turno.inicio', { turno, origem: 'pessoa', pedido: { texto: `Pedido ${t}: confere a segurança do CorpPane contra a Ratoeira e me diz o que falta.` } });
+    ev('turno.inicio', { turno, origem: 'pessoa', pedido: { texto: `Pedido ${t}: confere a segurança do CorpPane e me diz o que falta.` } });
     ev('mensagem.pedaco', {
       de: 'agente',
       mensagem: `m${t}`,
