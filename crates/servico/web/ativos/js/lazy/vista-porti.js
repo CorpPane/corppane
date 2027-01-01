@@ -1,4 +1,7 @@
 // Vista Por ti (carregada sob demanda em Faixa 2, C-33 / PS-C4).
+// 4 grupos primários em 1 linha rolável no mobile: Ações, Paradas, Avisos, Histórico.
+// Subfiltros em chips dentro de Ações (Permissões/Dúvidas/Esperando ok/Entregáveis) e Histórico (Respondidas/Envios).
+// Atalhos de teclado: j/k (navegar), a (permitir 1x com confirmação se fora_da_pasta), n (negar), d (descartar/lido), o (abrir chat).
 
 import { h, botao, limpar } from '../dom.js';
 import { criarAvatar } from '../avatar.js';
@@ -8,22 +11,42 @@ import {
 import { api, chamar, enc, novaChave, mensagemAmigavel } from '../api.js';
 import { criarCartaoPermissao } from '../permissao.js';
 import { blocoErro } from '../conversa.js';
-import { avisar } from '../dialogos.js';
+import { avisar, confirmar } from '../dialogos.js';
 import { revelarEm } from '../revelar.js';
 import { ROTULO_ESTADO, txt, tempoRelativo, resumoPasta, textoGastoCurto, dicaGasto } from '../util.js';
 import {
   esqueleto, estadoVazio, ordenarSessoes, rascunhosDuvida, duvidasDescartadas, descartarDuvidaOtimista, opcoesDaDuvida,
 } from '../vistas.js';
-import { animarEntrada } from './motion.js';
+import { animarEntrada, animarSaida } from './motion.js';
 
-const SUBVISTAS_PORTI = [
+const GRUPOS_PORTI = [
+  ['tudo', 'Ações', '/por-ti'],
+  ['paradas', 'Paradas', '/por-ti/paradas'],
+  ['avisos', 'Avisos', '/por-ti/avisos'],
+  ['respondidas', 'Histórico', '/por-ti/respondidas'],
+];
+
+const CHIPS_ACOES = [
   ['tudo', 'Tudo'],
   ['permissoes', 'Permissões'],
   ['duvidas', 'Dúvidas'],
-  ['paradas', 'Paradas'],
-  ['avisos', 'Avisos'],
-  ['respondidas', 'Respondidas'],
+  ['esperando_ok', 'Esperando ok'],
+  ['entregaveis', 'Entregáveis'],
 ];
+
+const CHIPS_HISTORICO = [
+  ['respondidas', 'Respondidas'],
+  ['envios', 'Envios'],
+];
+
+const SUBVISTAS_VALIDAS = new Set(['tudo', 'permissoes', 'duvidas', 'esperando_ok', 'entregaveis', 'paradas', 'avisos', 'respondidas', 'envios']);
+
+export function grupoDaSubvistaPorti(id) {
+  if (id === 'paradas') return 'paradas';
+  if (id === 'avisos') return 'avisos';
+  if (id === 'respondidas' || id === 'envios') return 'respondidas';
+  return 'tudo';
+}
 
 let duvMod = null;
 
@@ -32,24 +55,27 @@ export class VistaPorTi {
     this.raiz = raiz;
     this.aoRecarregar = aoRecarregar;
     this.subvista = 'tudo';
+    this.focoIdx = -1;
     this.cartoes = new Map();
     this.duvEls = new Map();
     this.corpo = h('div');
+    this.barraChips = h('div.porti-subfiltros', { role: 'tablist', 'aria-label': 'Filtros de Por ti', hidden: true });
+    this.chipsEls = new Map();
     this.lista = h('ul.lista', { 'aria-label': 'Itens esperando por ti' });
 
     this.abas = new Map();
-    const barraAbas = h('div.sub-abas', { role: 'tablist', 'aria-label': 'Sub-vistas de Por ti' },
-      SUBVISTAS_PORTI.map(([id, rot]) => {
+    const barraAbas = h('div.sub-abas.porti-abas', { role: 'tablist', 'aria-label': 'Grupos de Por ti' },
+      GRUPOS_PORTI.map(([id, rot, href]) => {
         const cont = h('span.sub-cont', '0');
         const b = h('a.sub-aba', {
-          href: id === 'tudo' ? '/por-ti' : `/por-ti/${id}`,
+          href,
           role: 'tab',
           'aria-selected': id === this.subvista ? 'true' : 'false',
           'data-subvista': id,
         }, rot, ' ', cont);
         b.addEventListener('click', (e) => {
-          if (e && (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey)) return;
-          if (e) e.preventDefault();
+          if (e && ((e.button != null && e.button !== 0) || e.metaKey || e.ctrlKey || e.shiftKey)) return;
+          if (e && typeof e.preventDefault === 'function') e.preventDefault();
           this.definirSubvista(id);
         });
         this.abas.set(id, { bt: b, cont });
@@ -57,10 +83,13 @@ export class VistaPorTi {
       }),
     );
 
-    limpar(raiz, h('div.vista-cab', h('h1', 'Por ti')), barraAbas, this.corpo);
+    limpar(raiz, h('div.vista-cab', h('h1', 'Por ti')), barraAbas, this.barraChips, this.corpo);
+    this._renderChips(null);
+    this._ligarTeclado();
     ouvir('estado-limpo', () => {
       clearTimeout(this.ag);
       this.ag = null;
+      this.focoIdx = -1;
       this.cartoes.clear();
       this.duvEls.clear();
       rascunhosDuvida.clear();
@@ -68,8 +97,10 @@ export class VistaPorTi {
       this.lista.replaceChildren();
       limpar(this.corpo);
       for (const [, o] of this.abas) o.cont.textContent = '0';
+      for (const [, o] of this.chipsEls) o.cont.textContent = '0';
     });
     ouvir('area-trocada', () => {
+      this.focoIdx = -1;
       this.cartoes.clear();
       this.duvEls.clear();
       this.lista.replaceChildren();
@@ -82,6 +113,71 @@ export class VistaPorTi {
     ouvir('sessao', () => this.agendar());
   }
 
+  _ligarTeclado() {
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+    this._aoTeclaPorti = (e) => {
+      if (!e || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+      if (estado.vista !== 'porti') return;
+      if (this.raiz && this.raiz.hidden) return;
+      const doc = document;
+      if (doc.querySelector && doc.querySelector('dialog[open]')) return;
+      const tgt = e.target;
+      if (tgt && (tgt.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(String(tgt.tagName || '').toUpperCase()))) return;
+      const k = String(e.key || '').toLowerCase();
+      if (!['j', 'k', 'a', 'n', 'd', 'o'].includes(k)) return;
+      const itens = [...this.corpo.querySelectorAll('.porti-item')];
+      if (!itens.length) return;
+      if (k === 'j' || k === 'k') {
+        e.preventDefault();
+        const delta = k === 'j' ? 1 : -1;
+        this.focoIdx = this.focoIdx < 0 ? (k === 'j' ? 0 : itens.length - 1) : (this.focoIdx + delta + itens.length) % itens.length;
+        this._marcarFoco(itens);
+        return;
+      }
+      const alvo = itens[this.focoIdx] || itens[0];
+      if (!alvo) return;
+      if (k === 'o') {
+        const bt = alvo.querySelector('[data-abrir-sessao]');
+        if (bt) { e.preventDefault(); bt.click(); }
+      } else if (k === 'a') {
+        const bt = alvo.querySelector('button[data-tipo="permitir_uma_vez"]:not(:disabled)');
+        if (!bt) return;
+        e.preventDefault();
+        const permEl = alvo.querySelector('article.permissao[data-pedido]');
+        const pedId = permEl && permEl.getAttribute('data-pedido');
+        const reg = pedId ? estado.permissoes.get(pedId) : null;
+        if (reg && reg.p && reg.p.fora_da_pasta === true) {
+          confirmar({
+            titulo: 'Permitir ação fora da pasta?',
+            texto: 'Este comando atua fora da pasta da sessão. Confirma permitir uma vez?',
+            rotuloOk: 'Permitir uma vez',
+            perigo: true,
+          }).then((ok) => { if (ok && bt.isConnected) bt.click(); });
+        } else {
+          bt.click();
+        }
+      } else if (k === 'n') {
+        const bt = alvo.querySelector('button[data-tipo="negar_uma_vez"]:not(:disabled), button[data-tipo="negar_sempre"]:not(:disabled)');
+        if (bt) { e.preventDefault(); bt.click(); }
+      } else if (k === 'd') {
+        const bt = alvo.querySelector('[data-acao="aviso-lido"], [data-acao="duvida-descartar"]');
+        if (bt) { e.preventDefault(); bt.click(); }
+      }
+    };
+    document.addEventListener('keydown', this._aoTeclaPorti);
+  }
+
+  _marcarFoco(itens) {
+    for (let i = 0; i < itens.length; i++) {
+      if (i === this.focoIdx) {
+        itens[i].setAttribute('data-porti-foco', '1');
+        if (typeof itens[i].scrollIntoView === 'function') itens[i].scrollIntoView({ block: 'nearest' });
+      } else {
+        itens[i].removeAttribute('data-porti-foco');
+      }
+    }
+  }
+
   fora() {
     this.render();
   }
@@ -90,11 +186,46 @@ export class VistaPorTi {
     return this.aoRecarregar();
   }
 
+  _renderChips(conts = null) {
+    const grupo = grupoDaSubvistaPorti(this.subvista);
+    const defs = grupo === 'tudo' ? CHIPS_ACOES : grupo === 'respondidas' ? CHIPS_HISTORICO : null;
+    if (!defs) {
+      this.barraChips.hidden = true;
+      this.barraChips.replaceChildren();
+      this.chipsEls.clear();
+      return;
+    }
+    this.barraChips.hidden = false;
+    if (this._grupoChips !== grupo) {
+      this._grupoChips = grupo;
+      this.chipsEls.clear();
+      limpar(this.barraChips, defs.map(([id, rot]) => {
+        const cont = h('span.sub-cont', '0');
+        const bt = h('button.chip.porti-chip', {
+          type: 'button',
+          role: 'tab',
+          'data-subvista-chip': id,
+          'aria-selected': this.subvista === id ? 'true' : 'false',
+        }, rot, ' ', cont);
+        bt.addEventListener('click', () => this.definirSubvista(id));
+        this.chipsEls.set(id, { bt, cont });
+        return bt;
+      }));
+    }
+    for (const [id, obj] of this.chipsEls) {
+      obj.bt.setAttribute('aria-selected', this.subvista === id ? 'true' : 'false');
+      if (conts && id in conts) obj.cont.textContent = String(conts[id] || 0);
+    }
+  }
+
   definirSubvista(id) {
-    if (!SUBVISTAS_PORTI.some((x) => x[0] === id)) id = 'tudo';
+    if (!SUBVISTAS_VALIDAS.has(id)) id = 'tudo';
     this.subvista = id;
+    this.focoIdx = -1;
     estado.subvista.porti = id;
-    for (const [k, obj] of this.abas) obj.bt.setAttribute('aria-selected', k === id ? 'true' : 'false');
+    const grp = grupoDaSubvistaPorti(id);
+    for (const [k, obj] of this.abas) obj.bt.setAttribute('aria-selected', k === grp ? 'true' : 'false');
+    this._renderChips(this._ultConts || null);
     this.render();
   }
 
@@ -131,7 +262,11 @@ export class VistaPorTi {
       await (duvMod = m).responderDuvidaNaTela(d, String(t ?? campo.value).trim(), () => this.render(), { executarAcao: acao });
       if (d.respondida) { rascunhosDuvida.delete(k); this.duvEls.delete(k); }
     });
-    const btDesc = botao(antiga ? 'Apagar' : 'Descartar', { classe: 'fantasma pequeno', 'data-acao': 'duvida-descartar' }, () => descartarDuvidaOtimista(d, { aoMudar: () => { this.duvEls.delete(k); this.render(); } }));
+    const btDesc = botao(antiga ? 'Apagar' : 'Descartar', { classe: 'fantasma pequeno', 'data-acao': 'duvida-descartar' }, () => {
+      const done = () => descartarDuvidaOtimista(d, { aoMudar: () => { this.duvEls.delete(k); this.render(); } });
+      if (li && li.isConnected) animarSaida(li, () => done(), { duracao: 140 });
+      else done();
+    });
     const li = h('li.porti-item', h('article.cartao.permissao.duvida', { 'data-duvida': k },
       h('div.perm-cab', criarAvatar(txt(d.agente || d.funcionario, 'coordenador'), 'esperando_permissao', 'm', undefined, { animar: false }),
         h('div.perm-id', h('div.perm-titulo', `Dúvida #${id}`),
@@ -234,11 +369,20 @@ export class VistaPorTi {
       tudo: soPendentes.length + paradas.length + duvidas.length,
       permissoes: soPendentes.length,
       duvidas: duvidas.length,
+      esperando_ok: 0,
+      entregaveis: 0,
       paradas: paradas.length,
       avisos: avisos.filter((x) => x && !x.lido).length,
       respondidas: respondidas.length,
+      envios: 0,
     };
-    for (const [k, obj] of this.abas) obj.cont.textContent = String(conts[k] || 0);
+    this._ultConts = conts;
+    const grp = grupoDaSubvistaPorti(this.subvista);
+    for (const [k, obj] of this.abas) {
+      obj.cont.textContent = String(conts[k] || 0);
+      obj.bt.setAttribute('aria-selected', k === grp ? 'true' : 'false');
+    }
+    this._renderChips(conts);
 
     if (estado.permissoesSituacao === 'carregando' && !estado.permissoes.size) {
       limpar(this.corpo, esqueleto(2, true));
@@ -254,6 +398,10 @@ export class VistaPorTi {
     if (this.subvista === 'avisos') return avisos.length ? limpar(this.corpo, h('ul.lista', { 'aria-label': 'Avisos do sistema' }, avisos.map((a) => { const sp = h('strong'); revelarEm(sp, txt(a.titulo || a.mensagem, 'Aviso')); return h('li.porti-item', h('article.cartao', sp, a.detalhe ? h('p.apoio', txt(a.detalhe)) : null)); }))) : vazio('porti-avisos', 'Nenhum aviso novo', 'Alertas operacionais, falhas de rotina e avisos de outras áreas aparecem aqui.');
     if (this.subvista === 'paradas') return paradas.length ? limpar(this.corpo, h('ul.lista', { 'aria-label': 'Conversas paradas' }, paradas.map((s) => this.cartaoParada(s)))) : vazio('porti-paradas', 'Nenhuma conversa parada', 'Conversas com erro, interrompidas ou paradas no limite aparecem aqui.');
     if (this.subvista === 'respondidas') return respondidas.length ? limpar(this.corpo, h('ul.lista', { 'aria-label': 'Permissões respondidas' }, respondidas.map((r) => h('li.porti-item', criarCartaoPermissao(r, 'porti'))))) : vazio('porti-resp', 'Nenhuma decisão registrada ainda', 'As permissões decididas nesta sessão aparecem aqui para consulta rápida.');
+    if (this.subvista === 'esperando_ok' || this.subvista === 'entregaveis' || this.subvista === 'envios') {
+      limpar(this.corpo);
+      return;
+    }
 
     const mostrarExtras = this.subvista === 'tudo';
     const temPendente = pendentes.some(pendente);

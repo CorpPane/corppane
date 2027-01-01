@@ -120,7 +120,7 @@ describe('Por ti › Envios · propostas de rotinas', () => {
     v.definirSubvista('envios');
     await esperar(80);
     try {
-      assert.equal(v.abas.get('envios').cont.textContent, '2');
+      assert.equal(v.chipsEls.get('envios').cont.textContent, '2');
       assert.equal(estado.n3aPorTi.envios, 2);
       const faixa = raiz.querySelector('.n3a-rotinas-faixa');
       assert.ok(faixa, 'faixa de teto deve aparecer');
@@ -183,7 +183,7 @@ describe('Por ti › Envios · propostas de rotinas', () => {
         esperado_atualizado_em: 1798604481205,
       });
       assert.equal(raiz.querySelector('[data-rotina-pendente="155"]'), null);
-      assert.equal(v.abas.get('envios').cont.textContent, '1');
+      assert.equal(v.chipsEls.get('envios').cont.textContent, '1');
 
       const c158 = raiz.querySelector('[data-rotina-pendente="158"]');
       const btRecusar = c158 && c158.querySelector('[data-acao="porti-recusar-rotina"]');
@@ -197,7 +197,7 @@ describe('Por ti › Envios · propostas de rotinas', () => {
         esperado_atualizado_em: 1798604481205,
       });
       assert.equal(raiz.querySelector('[data-rotina-pendente="158"]'), null);
-      assert.equal(v.abas.get('envios').cont.textContent, '0');
+      assert.equal(v.chipsEls.get('envios').cont.textContent, '0');
     } finally {
       raiz.remove();
     }

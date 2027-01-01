@@ -67,6 +67,7 @@ export class Sidebar {
     this.aoBusca = opcoes.aoBusca || (() => {});
     this.aoTema = opcoes.aoTema || (() => {});
     this.aoAbrirAbasMobile = opcoes.aoAbrirAbasMobile || (() => {});
+    this.aoMaisMobile = opcoes.aoMaisMobile || null;
     this.aoNovaAba = opcoes.aoNovaAba || (() => {});
 
     this.casca = $('casca');
@@ -93,6 +94,7 @@ export class Sidebar {
     this.btMobNova = $('bt-mob-nova');
 
     this.gavetaAberta = false;
+    this._vivoManual = false;
     this.ultimoPainelLatModo = 'fechado';
     this.estadoRail = validarLista(lerPref('nucleo.rail'), ESTADOS_RAIL, 'aberta');
     this._vivoNos = new Map();
@@ -149,7 +151,7 @@ export class Sidebar {
       ['mob-nav-caixa', () => this.aoNavegar('caixa'), true],
       ['mob-nav-porti', () => this.aoNavegar('porti'), true],
       ['mob-nav-conversas', () => this.aoNavegar('conversas'), true],
-      ['mob-nav-mesa', () => this.aoAlternarPainelLat('arquivos'), false],
+      ['mob-nav-mesa', () => (this.aoMaisMobile ? this.aoMaisMobile() : this.aoAlternarPainelLat('arquivos')), false],
     ];
     for (const [id, fn, ehLink] of mobMapa) {
       const el = $(id);
@@ -159,6 +161,42 @@ export class Sidebar {
         this.fecharGaveta();
         fn();
       });
+    }
+    if (this.vivoSec) {
+      const cabVivo = this.vivoSec.querySelector ? this.vivoSec.querySelector('.rail-grp-cab') : null;
+      if (cabVivo) {
+        cabVivo.addEventListener('click', () => {
+          if (this.vivoSec.getAttribute('data-recolhida') === '1') {
+            this._vivoManual = true;
+            this.vivoSec.removeAttribute('data-recolhida');
+          } else {
+            this._vivoManual = false;
+            this.vivoSec.setAttribute('data-recolhida', '1');
+          }
+        });
+      }
+    }
+    if (this.rail && typeof this.rail.addEventListener === 'function') {
+      let sx = 0, sy = 0, rastreando = false;
+      this.rail.addEventListener('pointerdown', (e) => {
+        if (!this.gavetaAberta) return;
+        sx = e.clientX || 0; sy = e.clientY || 0; rastreando = true;
+      });
+      this.rail.addEventListener('pointermove', (e) => {
+        if (!rastreando || !this.gavetaAberta) return;
+        const dx = (e.clientX || 0) - sx;
+        const dy = (e.clientY || 0) - sy;
+        if (dx < -60 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+          rastreando = false;
+          if (typeof this.rail.animate === 'function') {
+            try { this.rail.animate([{ transform: 'translateX(0)' }, { transform: 'translateX(-105%)' }], { duration: 160, easing: 'cubic-bezier(0.32, 0.72, 0, 1)' }); } catch {}
+          }
+          this.fecharGaveta(true);
+        }
+      });
+      const pararSwipe = () => { rastreando = false; };
+      this.rail.addEventListener('pointerup', pararSwipe);
+      this.rail.addEventListener('pointercancel', pararSwipe);
     }
 
     document.addEventListener('pointerdown', (e) => {
@@ -501,6 +539,10 @@ export class Sidebar {
 
   marcarAtiva(vista, painelLatModo = 'fechado') {
     this.ultimoPainelLatModo = painelLatModo;
+    if (this.vivoSec) {
+      if (vista === 'caixa' && !this._vivoManual) this.vivoSec.setAttribute('data-recolhida', '1');
+      else if (vista !== 'caixa') { this._vivoManual = false; this.vivoSec.removeAttribute('data-recolhida'); }
+    }
     if (!this.rail) return;
     const sub = estado.subvista && estado.subvista[vista];
     for (const bt of this.rail.querySelectorAll('.rail-item[data-vista]')) {
@@ -568,7 +610,7 @@ export class Sidebar {
     }
     const btSino = $('bt-sino');
     if (btSino) {
-      const rotulo = nAvisos ? `Avisos (${nAvisos})` : 'Avisos';
+      const rotulo = nAvisos ? `Avisos do sistema (${nAvisos})` : 'Avisos do sistema';
       btSino.title = rotulo;
       btSino.setAttribute('aria-label', rotulo);
     }

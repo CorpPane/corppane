@@ -402,6 +402,7 @@ describe('P0-1 · Cartão de Avisos / Sino (n3a-porti.js)', () => {
     };
 
     const v = criarVistaPorTiFalsa();
+    v.n3aAvisoDesfazerMs = 0;
     try {
       porti.ligar(v);
       await porti.carregar(v, true);
@@ -479,6 +480,7 @@ describe('P0-1 · Cartão de Avisos / Sino (n3a-porti.js)', () => {
   test('Carregar mais não fica preso quando uma recarga chega no meio: ela espera a página e roda depois', async () => {
     const srv = servidorDeDuasPaginas();
     const v = criarVistaPorTiFalsa();
+    v.n3aAvisoDesfazerMs = 0;
     try {
       porti.ligar(v);
       await porti.carregar(v, true);
@@ -521,6 +523,7 @@ describe('P0-1 · Cartão de Avisos / Sino (n3a-porti.js)', () => {
   test('Trocar de filtro com a página seguinte em voo descarta a página velha e solta o botão', async () => {
     const srv = servidorDeDuasPaginas();
     const v = criarVistaPorTiFalsa();
+    v.n3aAvisoDesfazerMs = 0;
     try {
       porti.ligar(v);
       await porti.carregar(v, true);
@@ -580,6 +583,7 @@ describe('P0-1 · Cartão de Avisos / Sino (n3a-porti.js)', () => {
       });
     };
     const v = criarVistaPorTiFalsa();
+    v.n3aAvisoDesfazerMs = 0;
     let v2 = null;
     try {
       E.estado.orqAvisos = [];
@@ -606,6 +610,7 @@ describe('P0-1 · Cartão de Avisos / Sino (n3a-porti.js)', () => {
       // servidor sem contador: a lista carregada segue indo para o sino, com dedupe por id contra orqAvisos
       comContador = false;
       v2 = criarVistaPorTiFalsa();
+      v2.n3aAvisoDesfazerMs = 0;
       porti.ligar(v2);
       await porti.carregar(v2, true);
       await assentar();
@@ -644,6 +649,7 @@ describe('P0-1 · Cartão de Avisos / Sino (n3a-porti.js)', () => {
       });
     };
     const v = criarVistaPorTiFalsa();
+    v.n3aAvisoDesfazerMs = 0;
     try {
       porti.ligar(v);
       await porti.carregar(v, true);
@@ -726,6 +732,7 @@ describe('P0-1 · Cartão de Avisos / Sino (n3a-porti.js)', () => {
     const base = await sim.escutar(0, '127.0.0.1');
     const tok = sim.credenciais.token;
     const v = criarVistaPorTiFalsa();
+    v.n3aAvisoDesfazerMs = 0;
     try {
       const agoraS = Math.floor(Date.now() / 1000);
       const seed = [];

@@ -15,9 +15,8 @@
 }
 
 @container conversa (max-width: 620px) {
-  /* ---------- linha 1: voltar, avatar, título com estado e ações, sem quebrar ---------- */
+  /* ---------- linha 1: voltar, avatar, título com estado e ações, sem quebrar (ordem natural do DOM) ---------- */
   .conv-topo > .conv-linha {
-    order: -2;
     flex-wrap: nowrap;
     height: auto;
     min-height: 48px;
@@ -35,10 +34,6 @@
   /* o custo vai para a gaveta (pílula na faixa de identidade) */
   .conv-topo .conv-acoes > .uso-botao {
     display: none;
-  }
-  /* linha 2: as abas logo abaixo do título; o resto do topo vem depois delas, na gaveta */
-  .conv-topo > .cvp-vistas {
-    order: -1;
   }
 
   .n3a-cel-mais:not([hidden]) {
@@ -78,21 +73,15 @@
   }
 
   /* ---------- gaveta recolhida: o que sai do topo ---------- */
-  .painel-conversa:not([data-n3a-gaveta="aberta"]) :is(.n3a-cab-ident-bar, .n3a-topo-acesso-mob, .plano-faixa, .conv-mae-slot) {
+  .painel-conversa:not([data-n3a-gaveta="aberta"]) :is(.n3a-topo-bar, .n3a-topo-acesso-mob, .conv-mae-slot) {
     display: none;
   }
   /* política gerenciada (a faixa de reconexão e a de erro continuam à vista) */
   .painel-conversa:not([data-n3a-gaveta="aberta"]) .conv-faixas > .faixa.marca {
     display: none;
   }
-  .painel-conversa:not([data-n3a-gaveta="aberta"]) .conv-faixas:not(:has(> :not([hidden]):not(.faixa.marca))) {
-    display: none;
-  }
   /* contexto e cache (limite da conta e 2º plano continuam à vista) */
   .painel-conversa:not([data-n3a-gaveta="aberta"]) .n3a-barra > :is(.n3a-ctx, .n3a-cache) {
-    display: none;
-  }
-  .painel-conversa:not([data-n3a-gaveta="aberta"]) .n3a-barra:not(:has(> :not(.n3a-ctx, .n3a-cache))) {
     display: none;
   }
 

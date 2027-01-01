@@ -156,12 +156,21 @@ function montar(el, reg) {
     partes.push(h('div', h('div.apoio', 'Caminhos envolvidos'), listaCaminhos(caminhos)));
   }
 
+  const n = contarRevelados(p);
+  const textoCru = txt(p.conteudo_cru);
+  const abrirCru = p.fora_da_pasta === true || n > 0;
+  const prePreview = h('pre.cru-preview');
+  revelarEm(prePreview, textoCru.split('\n').slice(0, 2).join('\n'));
   const pre = h('pre');
-  revelarEm(pre, txt(p.conteudo_cru));
-  partes.push(h('section.cru', { 'aria-label': 'Conteúdo cru do agente' }, h('div.cru-cab', 'Conteúdo cru do agente'), pre));
+  revelarEm(pre, textoCru);
+  const detCru = h('details.cru-det', abrirCru ? { open: true } : {},
+    h('summary', 'Ver comando completo'),
+    pre,
+  );
+  if (abrirCru) detCru.open = true;
+  partes.push(h('section.cru', { 'aria-label': 'Conteúdo cru do agente' }, h('div.cru-cab', 'Conteúdo cru do agente'), prePreview, detCru));
 
   const notas = h('div.perm-notas');
-  const n = contarRevelados(p);
   if (n > 0) notas.append(h('div.perm-nota.alerta', `${n} ${n === 1 ? 'caractere invisível revelado' : 'caracteres invisíveis revelados'} (marcados como U+XXXX).`));
   for (const s of Array.isArray(p.sinais_texto) ? p.sinais_texto : []) {
     if (!s || typeof s.campo !== 'string') continue;

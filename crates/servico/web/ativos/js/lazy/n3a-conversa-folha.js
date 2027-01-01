@@ -13,6 +13,7 @@ import { revelarEm } from '../revelar.js';
 import { txt } from '../util.js';
 import { criarSeloAcessoTotal } from './n3a-topo-conversa.js';
 import { simboloAgente, garantirCssSimbolos } from './simbolos-agentes.js';
+import { animarSaida } from './motion.js';
 
 const LIMITE_VISIVEL = 4;
 
@@ -371,12 +372,47 @@ export function abrirFolhaFilha({ sessao, mae, delegado = null, origem = null, e
   }, cab, corpo);
 
   const aoTecla = (e) => {
-    if (e.key !== 'Escape' || !folhaAtual) return;
+    if (!folhaAtual) return;
+    if (e.key === 'Tab') {
+      const focaveis = [...el.querySelectorAll('a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])')]
+        .filter((n) => n && !n.hidden && (!n.closest || !n.closest('[hidden]')));
+      if (!focaveis.length) return;
+      const prim = focaveis[0];
+      const ult = focaveis[focaveis.length - 1];
+      const ativo = typeof document !== 'undefined' ? document.activeElement : null;
+      if (e.shiftKey && (ativo === prim || !el.contains(ativo))) {
+        e.preventDefault();
+        if (typeof ult.focus === 'function') ult.focus();
+      } else if (!e.shiftKey && (ativo === ult || !el.contains(ativo))) {
+        e.preventDefault();
+        if (typeof prim.focus === 'function') prim.focus();
+      }
+      return;
+    }
+    if (e.key !== 'Escape') return;
     if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) return;
     e.preventDefault();
     e.stopImmediatePropagation();
     fecharFolhaFilha({ restaurarFoco: true });
   };
+  if (typeof cab.addEventListener === 'function') {
+    let sy = 0; let sx = 0; let swiping = false;
+    cab.addEventListener('pointerdown', (e) => {
+      sx = e.clientX || 0; sy = e.clientY || 0; swiping = true;
+    });
+    cab.addEventListener('pointermove', (e) => {
+      if (!swiping || !folhaAtual) return;
+      const dy = (e.clientY || 0) - sy;
+      const dx = (e.clientX || 0) - sx;
+      if (dy > 70 && dy > Math.abs(dx) * 1.4) {
+        swiping = false;
+        animarSaida(el, () => fecharFolhaFilha({ restaurarFoco: true }), { duracao: 150 });
+      }
+    });
+    const fimSwipe = () => { swiping = false; };
+    cab.addEventListener('pointerup', fimSwipe);
+    cab.addEventListener('pointercancel', fimSwipe);
+  }
   if (typeof document !== 'undefined') {
     document.addEventListener('keydown', aoTecla, true);
     document.body.append(veu, el);

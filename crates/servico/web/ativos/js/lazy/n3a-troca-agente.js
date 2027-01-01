@@ -255,6 +255,49 @@ export function ligarTrocaAgente(c) {
   const ajustes = c.selModelo.parentNode || c.compositor.querySelector('.comp-ajustes');
   if (!ajustes) return false;
 
+  // Popover único que agrupa Modo, Modelo, Esforço e Trocar agente atrás de um gatilho compacto.
+  let btGrupo = ajustes.querySelector ? ajustes.querySelector('[data-acao="comp-modelo-modo"]') : null;
+  if (!btGrupo) {
+    btGrupo = h('button.n3a-ajuste-gatilho', {
+      type: 'button',
+      'data-acao': 'comp-modelo-modo',
+      'aria-expanded': 'false',
+    }, 'Modelo · Modo ▾');
+    const painelAj = h('div.n3a-ajustes-pop', { hidden: true, 'data-ajustes-pop': '1' });
+    for (const ch of [...ajustes.childNodes]) painelAj.append(ch);
+    const atualizarRotGrupo = () => {
+      const modTxt = (c.selModelo && c.selModelo.value) || txt(c.info && c.info.modelo) || 'Modelo';
+      const modoTxt = (c.selModo && c.selModo.value) ? rotuloModo(c.selModo.value) : (c.info && c.info.modo && c.info.modo.classe ? rotuloModo(c.info.modo.classe) : 'Modo');
+      btGrupo.textContent = `${modTxt} · ${modoTxt} ▾`;
+    };
+    btGrupo.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const abrir = painelAj.hidden;
+      painelAj.hidden = !abrir;
+      btGrupo.setAttribute('aria-expanded', abrir ? 'true' : 'false');
+      ajustes.setAttribute('data-ajustes-abertos', abrir ? '1' : '0');
+      if (abrir) atualizarRotGrupo();
+    });
+    for (const sel of [c.selModo, c.selModelo, c.selEsforco]) {
+      if (sel && typeof sel.addEventListener === 'function') sel.addEventListener('change', atualizarRotGrupo);
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      const fecharGrupoFora = (e) => {
+        if (c.destruida) { document.removeEventListener('pointerdown', fecharGrupoFora); return; }
+        if (!painelAj.hidden && e.target && !ajustes.contains(e.target)) {
+          painelAj.hidden = true;
+          btGrupo.setAttribute('aria-expanded', 'false');
+          ajustes.setAttribute('data-ajustes-abertos', '0');
+        }
+      };
+      document.addEventListener('pointerdown', fecharGrupoFora);
+    }
+    ajustes.append(btGrupo, painelAj);
+    atualizarRotGrupo();
+    c._n3aPainelAjustes = painelAj;
+  }
+  const alvoPainel = c._n3aPainelAjustes || ajustes;
+
   const btSeletor = h('button.n3a-troca-bt', {
     type: 'button',
     hidden: true,
@@ -266,11 +309,11 @@ export function ligarTrocaAgente(c) {
 
   const notaModo = h('span.n3a-troca-modo-nota', { hidden: true, 'data-n3a-modo-nota': '1' });
 
-  inserirAntes(ajustes, btSeletor, c.selModelo);
-  if (c.selModo && c.selModo.parentNode === ajustes && typeof c.selModo.after === 'function') {
+  inserirAntes(alvoPainel, btSeletor, c.selModelo);
+  if (c.selModo && c.selModo.parentNode === alvoPainel && typeof c.selModo.after === 'function') {
     c.selModo.after(notaModo);
   } else {
-    inserirAntes(ajustes, notaModo, btSeletor);
+    inserirAntes(alvoPainel, notaModo, btSeletor);
   }
 
   const faixaPendente = h('div.n3a-troca-faixa', {

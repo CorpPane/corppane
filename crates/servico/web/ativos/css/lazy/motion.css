@@ -161,3 +161,157 @@ dialog[open] {
     animation: none;
   }
 }
+
+/* ---------- Folha de atalhos (?) e sheet "Mais" mobile ---------- */
+.atalhos-lista {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+}
+
+.atalhos-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--linha);
+  font-size: var(--t-apoio);
+}
+
+.atalhos-item:last-child {
+  border-bottom: 0;
+}
+
+.atalhos-item dt {
+  margin: 0;
+  flex: none;
+}
+
+.atalhos-item dd {
+  margin: 0;
+  color: var(--texto-2);
+  text-align: right;
+}
+
+.atalho-kbd {
+  display: inline-block;
+  min-width: 24px;
+  padding: 2px 7px;
+  border: 1px solid var(--linha-botao);
+  border-radius: 6px;
+  background: var(--campo);
+  color: var(--texto);
+  font-family: var(--f-mono);
+  font-size: 13px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.mais-alca {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--linha-botao);
+  margin: -4px auto 0;
+}
+
+.mais-grade {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.mais-item {
+  justify-content: flex-start;
+  gap: 10px;
+  min-height: 48px;
+  padding: 0 12px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-2);
+  background: var(--campo);
+  font-size: var(--t-corpo);
+  font-weight: 600;
+}
+
+.mais-item:hover {
+  background: var(--realce);
+}
+
+/* ---------- Nova conversa (Opções avançadas) e VistaConversas (Lista | Grade) ---------- */
+.ns-avancadas {
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-1);
+  background: var(--campo);
+  padding: 4px 10px;
+}
+
+.ns-avancadas > summary {
+  cursor: pointer;
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  font-size: var(--t-apoio);
+  font-weight: 600;
+  color: var(--texto-2);
+}
+
+.ns-avancadas-corpo {
+  display: grid;
+  gap: 10px;
+  padding: 8px 0 6px;
+}
+
+.conv-modo-toggle {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-1);
+  background: var(--campo);
+}
+
+.conv-modo-toggle > .sub-aba[aria-pressed="true"] {
+  background: var(--painel);
+  color: var(--texto);
+  box-shadow: var(--sombra-cartao);
+}
+
+.conv-lista-densa {
+  display: grid;
+  gap: 4px;
+}
+
+.conv-lista-densa .cartao-sessao {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 7px 10px;
+  min-height: 42px;
+}
+
+.conv-lista-densa .cs-meta {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  font-size: 13px;
+}
+
+@media (min-width: 721px) {
+  .conv-lista-densa .cartao-sessao {
+    grid-template-columns: auto minmax(0, 1.6fr) minmax(0, 1.2fr) auto;
+  }
+
+  .conv-lista-densa .cs-meta {
+    grid-column: 3;
+    flex-wrap: nowrap;
+    overflow: hidden;
+  }
+
+  .conv-lista-densa .cs-hora {
+    grid-column: 4;
+  }
+}

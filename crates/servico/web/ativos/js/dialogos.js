@@ -56,13 +56,70 @@ export function confirmar({ titulo, texto, rotuloOk = 'Confirmar', perigo = fals
   });
 }
 
-/** Aviso flutuante curto (role=status no contêiner #avisos). */
-export function avisar(texto, erro = false) {
+const MAX_TOASTS = 3;
+const SAIDA_TOAST_MS = 160;
+
+function removerToastSuave(el) {
+  if (!el || el._saindo) return;
+  el._saindo = true;
+  if (el._timerToast) { clearTimeout(el._timerToast); el._timerToast = null; }
+  el.classList.add('saindo');
+  const tm = setTimeout(() => el.remove(), SAIDA_TOAST_MS);
+  if (tm && typeof tm.unref === 'function') tm.unref();
+}
+
+/** Aviso flutuante curto (role=status no contêiner #avisos). Máx. 3 empilhados, fechar, pausa no hover e saída suave. */
+export function avisar(texto, erroOuOpcoes = false, extra = null) {
   const caixa = document.getElementById('avisos');
-  if (!caixa) return;
-  const el = h(`div.aviso-flutua${erro ? '.erro' : ''}`, texto);
+  if (!caixa) return null;
+  const opc = erroOuOpcoes && typeof erroOuOpcoes === 'object'
+    ? erroOuOpcoes
+    : (extra && typeof extra === 'object' ? { ...extra, erro: erroOuOpcoes } : { erro: erroOuOpcoes });
+  const erro = Boolean(opc.erro);
+  const duracao = Number.isFinite(opc.duracaoMs) && opc.duracaoMs > 0 ? opc.duracaoMs : (erro ? 7000 : 4000);
+
+  while (caixa.children.length >= MAX_TOASTS && caixa.children[0]) {
+    caixa.children[0].remove();
+  }
+
+  let el = null;
+  const filhos = [h('span.aviso-txt', texto)];
+  if (opc.acaoRotulo && typeof opc.aoAcao === 'function') {
+    filhos.push(botao(opc.acaoRotulo, { classe: 'fantasma pequeno aviso-bt', 'data-acao': 'aviso-acao' }, () => {
+      try { opc.aoAcao(); } finally { removerToastSuave(el); }
+    }));
+  }
+  filhos.push(botao('', { classe: 'fantasma pequeno icone aviso-fechar', icone: 'fechar', rotuloAria: 'Fechar aviso', 'data-acao': 'fechar-aviso' }, () => removerToastSuave(el)));
+  el = h(`div.aviso-flutua${erro ? '.erro' : ''}`, filhos);
   caixa.append(el);
-  setTimeout(() => el.remove(), erro ? 7000 : 4000);
+
+  let restante = duracao;
+  let inicio = Date.now();
+  let pausado = false;
+  const agendar = () => {
+    if (el._saindo || pausado) return;
+    if (el._timerToast) clearTimeout(el._timerToast);
+    inicio = Date.now();
+    el._timerToast = setTimeout(() => removerToastSuave(el), Math.max(200, restante));
+    if (el._timerToast && typeof el._timerToast.unref === 'function') el._timerToast.unref();
+  };
+  const pausar = () => {
+    if (el._saindo || pausado) return;
+    pausado = true;
+    restante = Math.max(200, restante - (Date.now() - inicio));
+    if (el._timerToast) { clearTimeout(el._timerToast); el._timerToast = null; }
+  };
+  const retomar = () => {
+    if (el._saindo || !pausado) return;
+    pausado = false;
+    agendar();
+  };
+  el.addEventListener('pointerenter', pausar);
+  el.addEventListener('pointerleave', retomar);
+  el.addEventListener('focusin', pausar);
+  el.addEventListener('focusout', retomar);
+  agendar();
+  return el;
 }
 
 export { icone };

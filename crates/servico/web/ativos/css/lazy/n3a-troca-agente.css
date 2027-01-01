@@ -452,3 +452,58 @@
     transition: none;
   }
 }
+
+/* ---------- Popover único de Modelo · Modo · Esforço · Trocar agente ---------- */
+.comp-ajustes {
+  position: relative;
+}
+
+.n3a-ajuste-gatilho {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--linha-botao);
+  border-radius: 999px;
+  background: var(--campo);
+  color: var(--texto);
+  font-family: var(--f-texto);
+  font-size: var(--t-apoio);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.n3a-ajuste-gatilho:hover,
+.n3a-ajuste-gatilho[aria-expanded="true"] {
+  background: var(--realce);
+  border-color: var(--foco);
+}
+
+.n3a-ajustes-pop {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 64;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: min(320px, calc(100vw - 24px));
+  padding: 8px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-2);
+  background: var(--painel);
+  box-shadow: var(--sombra-flutua);
+}
+
+.n3a-ajustes-pop[hidden] {
+  display: none;
+}
+
+@media (max-width: 720px), (pointer: coarse) {
+  .n3a-ajuste-gatilho {
+    min-height: 44px;
+  }
+}

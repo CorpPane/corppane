@@ -1,10 +1,12 @@
 // Vista Conversas (carregada sob demanda em Faixa 2, C-33 / PS-C4).
+// Rótulos de filtro unificados com a Caixa + modo lista densa 1-linha por padrão com toggle Lista | Grade.
 
 import { h, botao, limpar } from '../dom.js';
 import { criarAvatar, definirEstadoAvatar, reviverAvataresEm } from '../avatar.js';
 import { normalizarEquipe, temEquipe, assinaturaEquipe, criarFaixaConversaCard, substituirPreservandoFoco } from '../multiAgente.js';
 import {
-  estado, ouvir, emitir, pendentesDaSessao, sessaoParada, sessaoFixada, sessaoNaoLida, podeEscrever, nomeMaquina, rotuloNo,
+  estado, ouvir, emitir, pendentesDaSessao, sessaoParada, sessaoFixada, sessaoNaoLida, podeEscrever,
+  nomeMaquina, rotuloNo, lerPref, salvarPref,
 } from '../estado.js';
 import { blocoErro } from '../conversa.js';
 import { ROTULO_ESTADO, txt, tempoRelativo, resumoPasta, textoGastoCurto, dicaGasto } from '../util.js';
@@ -12,16 +14,28 @@ import { esqueleto, estadoVazio, textoBusca, ordenarSessoes, mesmosFilhos, rotul
 import { sincronizarSelect } from './dom-patch.js';
 
 const FILTROS_CONVERSAS = [
-  ['ativas', 'Ativas', (s) => ['rodando', 'livre', 'esperando_permissao', 'dormindo'].includes(s.estado)],
-  ['paradas', 'Paradas', (s) => sessaoParada(s)],
-  ['concluidas', 'Concluídas', (s) => s.estado === 'fechada'],
-  ['todas', 'Todas', () => true],
+  ['todos', 'Todos', () => true],
+  ['aberto', 'Em aberto', (s) => ['rodando', 'livre', 'esperando_permissao', 'dormindo'].includes(s.estado)],
+  ['rodando', 'Rodando', (s) => s.estado === 'rodando'],
+  ['porti', 'Por ti', (s) => s.estado === 'esperando_permissao' || pendentesDaSessao(s.sessao).length > 0],
+  ['parou', 'Parou ou erro', (s) => sessaoParada(s)],
+  ['concluidos', 'Concluídos', (s) => s.estado === 'fechada'],
 ];
+
+const ALIAS_FILTRO = {
+  todas: 'todos',
+  ativas: 'aberto',
+  paradas: 'parou',
+  concluidas: 'concluidos',
+};
+
+const CHAVE_MODO_CONVERSAS = 'portal.conversasModo';
 
 export class VistaConversas {
   constructor(raiz, { aoRecarregar, aoNova }) {
     this.raiz = raiz;
-    this.filtro = 'todas';
+    this.filtro = 'todos';
+    this.modoLista = lerPref(CHAVE_MODO_CONVERSAS) === 'grade' ? 'grade' : 'lista';
     this.no = '';
     this.agente = '';
     this.busca = '';
@@ -61,11 +75,19 @@ export class VistaConversas {
       }),
     );
 
-    this.lista = h('ul.lista.grade', { 'aria-label': 'Conversas' });
+    this.btModoLista = h('button.sub-aba', { type: 'button', 'aria-pressed': this.modoLista === 'lista' ? 'true' : 'false', 'data-acao': 'conversas-modo', 'data-modo': 'lista' }, 'Lista');
+    this.btModoGrade = h('button.sub-aba', { type: 'button', 'aria-pressed': this.modoLista === 'grade' ? 'true' : 'false', 'data-acao': 'conversas-modo', 'data-modo': 'grade' }, 'Grade');
+    this.btModoLista.addEventListener('click', () => this.definirModoLista('lista'));
+    this.btModoGrade.addEventListener('click', () => this.definirModoLista('grade'));
+    const toggleModo = h('div.conv-modo-toggle', { role: 'group', 'aria-label': 'Exibição da lista' }, this.btModoLista, this.btModoGrade);
+
+    this.lista = h(`ul.lista${this.modoLista === 'grade' ? '.grade' : '.conv-lista-densa'}`, {
+      'aria-label': 'Conversas',
+      'data-modo-conversas': this.modoLista,
+    });
     this.corpo = h('div');
     this.btNova = botao('Nova conversa', { classe: 'primario', icone: 'novo', 'data-acao': 'nova-sessao' }, (e) => this.aoNova(e.currentTarget));
-    const cab = h('div.vista-cab', h('h1', 'Conversas'), this.btNova);
-    // Se n3a-porti já ligou "Limpar chats antigos" antes desta vista lazy montar, garante o botão aqui também.
+    const cab = h('div.vista-cab', h('h1', 'Conversas'), toggleModo, this.btNova);
     const portiRaiz = typeof document !== 'undefined' ? document.getElementById('vista-porti') : null;
     if (portiRaiz && portiRaiz.querySelector && portiRaiz.querySelector('[data-acao="limpar-chats"]')) {
       const btLimpar = botao('Limpar chats antigos', { classe: 'fantasma pequeno', 'data-acao': 'limpar-chats' }, async () => {
@@ -109,6 +131,17 @@ export class VistaConversas {
     });
   }
 
+  definirModoLista(modo) {
+    const m = modo === 'grade' ? 'grade' : 'lista';
+    this.modoLista = m;
+    salvarPref(CHAVE_MODO_CONVERSAS, m);
+    this.lista.classList.toggle('grade', m === 'grade');
+    this.lista.classList.toggle('conv-lista-densa', m === 'lista');
+    this.lista.setAttribute('data-modo-conversas', m);
+    this.btModoLista.setAttribute('aria-pressed', m === 'lista' ? 'true' : 'false');
+    this.btModoGrade.setAttribute('aria-pressed', m === 'grade' ? 'true' : 'false');
+  }
+
   agendar() {
     if (this.ag) return;
     this.ag = setTimeout(() => {
@@ -118,10 +151,10 @@ export class VistaConversas {
   }
 
   definirSubvista(id) {
-    if (!this.chips.has(id)) id = 'todas';
-    this.filtro = id;
-    estado.subvista.conversas = id;
-    for (const [k, obj] of this.chips) obj.bt.setAttribute('aria-selected', k === id ? 'true' : 'false');
+    const norm = ALIAS_FILTRO[id] || id;
+    this.filtro = this.chips.has(norm) ? norm : 'todos';
+    estado.subvista.conversas = this.filtro;
+    for (const [k, obj] of this.chips) obj.bt.setAttribute('aria-selected', k === this.filtro ? 'true' : 'false');
     this.render();
   }
 
@@ -162,8 +195,9 @@ export class VistaConversas {
     const ordenar = typeof this._ordenarSessoes === 'function' ? this._ordenarSessoes : ordenarSessoes;
     const predMapa = this._predicadosConversas || null;
     const todas = ordenar([...estado.sessoes.values()]);
+    const mapaPred = (id, fnBase) => (predMapa && (predMapa[id] || predMapa[Object.keys(ALIAS_FILTRO).find((k) => ALIAS_FILTRO[k] === id)])) || fnBase;
     for (const [id, , fnBase] of FILTROS_CONVERSAS) {
-      const fn = (predMapa && predMapa[id]) || fnBase;
+      const fn = mapaPred(id, fnBase);
       const obj = this.chips.get(id);
       if (obj) obj.cont.textContent = String(todas.filter(fn).length);
     }
@@ -181,8 +215,9 @@ export class VistaConversas {
         podeEscrever() ? botao('Nova conversa', { classe: 'primario', icone: 'novo' }, (e) => this.aoNova(e.currentTarget)) : null));
       return;
     }
-    const fBase = FILTROS_CONVERSAS.find((x) => x[0] === this.filtro)[2];
-    const f = (predMapa && predMapa[this.filtro]) || fBase;
+    const filtroNorm = ALIAS_FILTRO[this.filtro] || this.filtro;
+    const fBase = (FILTROS_CONVERSAS.find((x) => x[0] === filtroNorm) || FILTROS_CONVERSAS[0])[2];
+    const f = mapaPred(filtroNorm, fBase);
     const vis = todas.filter((s) => f(s) && (!this.no || s.no === this.no) && (!this.agente || txt(s.agente) === this.agente) && (!this.busca || textoBusca(s).includes(this.busca)));
     if (!vis.length) {
       limpar(this.corpo, h('div.vazio', h('h2', 'Nada encontrado'), h('p', 'Nenhuma conversa combina com esses filtros.')));
@@ -221,7 +256,7 @@ export class VistaConversas {
       this.cartoes.set(s.sessao, c);
     }
     const st = s.estado || 'livre';
-    const animar = st === 'rodando' && this.filtro !== 'concluidas';
+    const animar = st === 'rodando' && this.filtro !== 'concluidos';
     c.tit.textContent = txt(s.titulo) || resumoPasta(s.pasta) || s.sessao;
     c.hora.textContent = tempoRelativo(s.ultima_atividade);
     if (s.ultima_atividade) c.hora.setAttribute('datetime', s.ultima_atividade);

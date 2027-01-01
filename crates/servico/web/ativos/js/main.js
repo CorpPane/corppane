@@ -1313,6 +1313,23 @@ function tratarMenuContextoCasca(e, alvoExplicito = null) {
 }
 
 let buscaMod = null;
+let atalhosMod = null;
+async function garantirAtalhosMod() { return (atalhosMod ||= await imp(import('./lazy/atalhos-folha.js'))); }
+async function abrirAtalhos() {
+  if (document.querySelector('dialog[open]')) return;
+  fecharMenuContexto(false);
+  if (sidebar) sidebar.fecharGaveta();
+  (await garantirAtalhosMod())?.abrirFolhaAtalhos();
+}
+async function abrirMaisMobile() {
+  const m = await garantirAtalhosMod();
+  if (!m) return;
+  m.abrirFolhaMaisMobile({
+    aoNavegar: (v, sub) => { if (conversa && !largo()) fecharSessao(false); navegar(v, true, sub || null); },
+    aoAlternarPainelLat: (modo) => painelLat && painelLat.alternar(modo),
+    aoAtalhos: () => abrirAtalhos(),
+  });
+}
 async function abrirBusca(tudo) {
   if (document.querySelector('dialog[open]')) return;
   fecharMenuContexto(false);
@@ -1455,6 +1472,7 @@ function prepararCasca() {
     aoBusca: () => abrirBusca(),
     aoTema: () => alternarTemaClaroEscuro(),
     aoAbrirAbasMobile: () => abas && abas.abrirFolhaMobile(),
+    aoMaisMobile: () => abrirMaisMobile(),
     aoNovaAba: () => abas && abas.abrir({ tipo: 'nova', titulo: 'Nova aba' }),
   });
 
@@ -1607,9 +1625,11 @@ function prepararCasca() {
       if (/^[1-9]$/.test(km)) { e.preventDefault(); abas.navegarIndice(Number(km)); return; }
     }
 
+    if (!emCampo && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === '?') { e.preventDefault(); abrirAtalhos(); return; }
     if (e.key !== 'Escape' || e.defaultPrevented) return;
     if (menuContextoAberto()) { fecharMenuContexto(true); return; }
     if (document.querySelector('dialog[open]')) return;
+    if (atalhosMod && atalhosMod.folhaMaisAberta()) { atalhosMod.fecharFolhaMaisMobile(true); return; }
     if (abas && abas.folha && !abas.folha.hidden) { abas.fecharFolhaMobile(true); return; }
     if (abas && abas.popListaAberto) { abas.fecharPopLista(); return; }
     if (sidebar && sidebar.menuArea && !sidebar.menuArea.hidden) { sidebar.fecharMenuArea(true); return; }
@@ -1654,6 +1674,29 @@ function prepararCasca() {
     if (mq.addEventListener) mq.addEventListener('change', ajustar);
   }
 
+  const folhaAbas = $('folha-abas');
+  if (folhaAbas && typeof folhaAbas.addEventListener === 'function') {
+    let sy = 0, sx = 0, ativo = false;
+    folhaAbas.addEventListener('pointerdown', (e) => {
+      if (folhaAbas.hidden) return;
+      sx = e.clientX || 0; sy = e.clientY || 0; ativo = true;
+    });
+    folhaAbas.addEventListener('pointermove', (e) => {
+      if (!ativo || folhaAbas.hidden) return;
+      const dy = (e.clientY || 0) - sy;
+      const dx = (e.clientX || 0) - sx;
+      if (dy > 70 && dy > Math.abs(dx) * 1.4 && (folhaAbas.scrollTop || 0) <= 0) {
+        ativo = false;
+        if (typeof folhaAbas.animate === 'function') {
+          try { folhaAbas.animate([{ transform: 'translateY(0)' }, { transform: 'translateY(40px)', opacity: 0.4 }], { duration: 150, easing: 'cubic-bezier(0.32, 0.72, 0, 1)' }); } catch {}
+        }
+        if (abas) abas.fecharFolhaMobile(true);
+      }
+    });
+    const fim = () => { ativo = false; };
+    folhaAbas.addEventListener('pointerup', fim);
+    folhaAbas.addEventListener('pointercancel', fim);
+  }
   ouvir('abrir-sessao', ({ sessao, filha, origem, emAba, dividir }) => (emAba ? abrirConversaEmAba(sessao, { dividir }) : abrirSessao(sessao, origem, true, { filha })));
   ouvir('contador', () => { if (sidebar) sidebar.atualizarBadges(); });
   ouvir('nos-lista', atualizarIndicadorNos);

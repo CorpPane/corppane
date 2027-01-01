@@ -168,6 +168,8 @@ export class Conversa {
       }
     });
     this.subAbas = new Map();
+    this.elPlano = botao('', { classe: 'plano-faixa', hidden: true, 'aria-label': 'Ver plano' }, () => this.dialogoPlano());
+    this.elVistasExtra = h('div.cvp-vistas-extra', this.elPlano);
     const barraSub = h('div.cvp-vistas', { role: 'tablist', 'aria-label': 'Sub-vistas da conversa' },
       [['conversa', 'Conversa'], ['mudancas', 'Mudanças'], ['pasta', 'Pasta'], ['terminal', 'Terminal']].map(([id, rot]) => {
         const b = h('button.cvp-aba', {
@@ -180,6 +182,7 @@ export class Conversa {
         this.subAbas.set(id, b);
         return b;
       }),
+      this.elVistasExtra,
     );
     this.btVoltar = botao('', { classe: 'fantasma icone so-estreito', icone: 'voltar', rotuloAria: 'Voltar', 'data-acao': 'voltar' }, () => this.o.aoFechar && this.o.aoFechar());
     this.btFechar = botao('', { classe: 'fantasma icone so-largo', icone: 'fechar', rotuloAria: 'Fechar conversa', 'data-acao': 'fechar' }, () => this.o.aoFechar && this.o.aoFechar());
@@ -200,7 +203,6 @@ export class Conversa {
         ),
       ),
       barraSub,
-      this.elPlano = botao('', { classe: 'plano-faixa', hidden: true, 'aria-label': 'Ver plano' }, () => this.dialogoPlano()),
     );
     this.elChipMae = h('div.conv-mae-slot', { hidden: true });
     this.elFaixaEquipe = h('div.conv-equipe-slot', { hidden: true });

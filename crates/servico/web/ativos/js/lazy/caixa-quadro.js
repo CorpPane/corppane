@@ -645,6 +645,7 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
   garantirCssCaixaQuadro();
 
   let modo = 'lista';
+  let raiaAtiva = 'rodando';
   let filtrosAbertos = false;
   const continuando = new Set();
   const parando = new Set();
@@ -1019,46 +1020,63 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
     }
   }
 
+  function criarBarraProgressoFina(etapas) {
+    return h('div.quadro-prog', { role: 'img', 'aria-label': `Progresso: ${etapas.filter((e) => e.estado === 'ok').length} de ${etapas.length} passos` },
+      etapas.map((p) => h(`span.quadro-prog-seg.est-${p.estado}`, { title: p.rotulo, 'aria-hidden': 'true' })),
+    );
+  }
+
   function cartaoQuadroSessao(s) {
     const g = resumoGrupoSessao(s, estado.sessoes, (id) => pendentesDaSessao(id).length);
     const st = g.ativo ? g.estado : (s.estado || 'livre');
-    const slug = chaveAvatarSessao(s);
-    const espEl = h('span.esp-id');
-    const esp = rotularEspecialista(espEl, s);
-    const agEl = rotularAgente(h('span.agente-nome'), s);
-    const gastoTxt = textoGastoCurto(s.gasto);
-    const np = g.pendentes;
+    const eq = normalizarEquipe(s.equipe);
+    const orq = v.caixaOrq && v.caixaOrq.orqEstado ? v.caixaOrq.orqEstado() : estado.orqEstado;
+    const etapas = calcularEtapasPedido(s, eq, orq, g.pendentes);
+    const quem = quemPrincipalDe(s);
+    const tempo = s.ultima_atividade ? tempoRelativo(s.ultima_atividade) : '';
     const tit = txt(s.titulo) || resumoPasta(s.pasta) || s.sessao;
+    const podeCont = podeEscrever() && sessaoPodeContinuar(s);
+    const podeParar = podeEscrever() && st === 'rodando';
     const abrirBt = h('button.quadro-card-corpo', {
       type: 'button',
       'data-abrir-sessao': s.sessao,
-      'aria-label': `${tit}${esp ? ` · ${esp}` : ''}${g.totalAgentes > 1 ? ` · ${g.totalAgentes} agentes` : ''} · ${ROTULO_ESTADO[st] || st}`,
+      'aria-label': `${tit} · ${quem} · ${ROTULO_ESTADO[st] || st}`,
     },
-      h('div.quadro-card-topo',
-        criarAvatar(slug, st, 'p', undefined, { animar: g.rodando }),
-        h('div.quadro-card-id',
-          esp ? espEl : agEl,
-          esp ? agEl : null,
-        ),
-        np ? h('span.selo.vez', `Por ti (${np})`) : h('span', { classe: `selo${st === 'erro' ? ' erro' : st === 'esperando_permissao' || st === 'parada_no_limite' ? ' vez' : st === 'rodando' ? ' ok' : ''}` }, ROTULO_ESTADO[st] || txt(st)),
-      ),
       h('div.quadro-card-tit', tit),
       h('div.quadro-card-meta',
-        g.totalAgentes > 1 ? h('span.agora-ag-cont', `${g.totalAgentes} agentes`) : null,
-        s.no ? h('span', nomeMaquina(s.no)) : null,
-        s.pasta ? h('span.mono', resumoPasta(s.pasta)) : null,
-        gastoTxt ? h('span.gasto-chip.mono.num', { title: dicaGasto(s.gasto) }, gastoTxt) : null,
-        s.ultima_atividade ? h('span.apoio', tempoRelativo(s.ultima_atividade)) : null,
+        h('span.quadro-card-quem.mono', quem),
+        tempo ? h('time.apoio', tempo) : null,
       ),
+      criarBarraProgressoFina(etapas),
     );
     abrirBt.addEventListener('click', () => emitir('abrir-sessao', { sessao: s.sessao, origem: abrirBt }));
-    const acoes = podeEscrever() && sessaoPodeContinuar(s)
-      ? h('div.quadro-card-acoes', criarBotaoContinuar(s))
-      : null;
+
+    const prim = podeCont
+      ? criarBotaoContinuar(s)
+      : botao('Abrir', { classe: 'fantasma pequeno cx-btn-fino', 'data-acao': 'abrir-conversa', 'data-abrir-sessao': s.sessao }, (e) => {
+        e.stopPropagation();
+        emitir('abrir-sessao', { sessao: s.sessao, origem: e.currentTarget });
+      });
+    const menuMais = h('div.quadro-card-menu', { hidden: true },
+      botao('Ao lado', { classe: 'fantasma pequeno', 'data-acao': 'abrir-ao-lado' }, (e) => {
+        e.stopPropagation();
+        emitir('abrir-sessao', { sessao: s.sessao, origem: e.currentTarget, emAba: true, dividir: true });
+      }),
+      podeParar ? botao('Parar', { classe: 'fantasma pequeno', 'data-acao': 'parar-pedido' }, (e) => {
+        e.stopPropagation();
+        pararSessao(s, e.currentTarget);
+      }) : null,
+    );
+    const btMais = botao('⋯', { classe: 'fantasma pequeno icone quadro-card-mais', rotuloAria: 'Mais ações', 'aria-expanded': 'false', 'data-acao': 'quadro-mais' }, (e) => {
+      e.stopPropagation();
+      const abrir = menuMais.hidden;
+      menuMais.hidden = !abrir;
+      btMais.setAttribute('aria-expanded', abrir ? 'true' : 'false');
+    });
     return h('article.cartao.quadro-card', {
       'data-sessao': s.sessao,
       'data-estado': st,
-    }, abrirBt, acoes);
+    }, abrirBt, h('div.quadro-card-acoes', prim, btMais), menuMais);
   }
 
   function cartaoQuadroItem(it) {
@@ -1120,25 +1138,56 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
     const colunas = agruparQuadro(estado.sessoes, orq, { quem: v.quem, busca: v.busca });
     if (!quadroCasca) {
       const raias = new Map();
-      const raiz = h('div.caixa-quadro', { 'aria-label': 'Quadro Kanban de pedidos' },
+      const abasRaia = new Map();
+      const aplicarRaiaAtiva = (nova) => {
+        raiaAtiva = nova;
+        raiz.setAttribute('data-raia-ativa', nova);
+        for (const [rid, { sec }] of raias) {
+          if (rid === nova) sec.setAttribute('data-ativa', '1');
+          else sec.removeAttribute('data-ativa');
+        }
+        for (const [rid, { bt }] of abasRaia) {
+          bt.setAttribute('aria-selected', rid === nova ? 'true' : 'false');
+        }
+      };
+      const barraRaias = h('div.quadro-raias-abas', { role: 'tablist', 'aria-label': 'Raias do quadro' },
+        RAIAS_QUADRO.map(([id, rot]) => {
+          const contAba = h('span.sub-cont', '0');
+          const bt = h('button.sub-aba', {
+            type: 'button',
+            role: 'tab',
+            'data-raia-aba': id,
+            'aria-selected': id === raiaAtiva ? 'true' : 'false',
+          }, rot, ' ', contAba);
+          bt.addEventListener('click', () => aplicarRaiaAtiva(id));
+          abasRaia.set(id, { bt, cont: contAba });
+          return bt;
+        }),
+      );
+      const grade = h('div.caixa-quadro', { 'aria-label': 'Quadro Kanban de pedidos' },
         RAIAS_QUADRO.map(([id, rot]) => {
           const cont = h('span.quadro-cont', '0');
           const box = h('div.quadro-cards');
-          raias.set(id, { cont, box });
-          return h('section.quadro-raia', { 'data-raia': id, 'aria-label': rot },
+          const sec = h('section.quadro-raia', { 'data-raia': id, 'aria-label': rot },
             h('header.quadro-raia-cab', h('h3', rot), cont),
             box,
           );
+          raias.set(id, { sec, cont, box });
+          return sec;
         }),
       );
-      quadroCasca = { raiz, raias };
+      const raiz = h('div.caixa-quadro-wrap', { 'data-raia-ativa': raiaAtiva }, barraRaias, grade);
+      aplicarRaiaAtiva(raiaAtiva);
+      quadroCasca = { raiz, grade, raias, abasRaia, aplicarRaiaAtiva };
     }
     if (quadroCasca.raiz.parentNode !== v.corpoLista) limpar(v.corpoLista, quadroCasca.raiz);
     for (const [id] of RAIAS_QUADRO) {
       const { cont, box } = quadroCasca.raias.get(id);
+      const abaObj = quadroCasca.abasRaia.get(id);
       const cards = colunas.get(id) || [];
       const nTxt = String(cards.length);
       if (cont.textContent !== nTxt) cont.textContent = nTxt;
+      if (abaObj && abaObj.cont.textContent !== nTxt) abaObj.cont.textContent = nTxt;
       if (!cards.length) {
         esquecerContainer(box);
         if (!box.querySelector('.quadro-vazio')) limpar(box, h('p.quadro-vazio', 'Sem pedidos nesta raia.'));
@@ -1217,7 +1266,8 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
   function renderEnviados() {
     const orq = v.caixaOrq && v.caixaOrq.orqEstado ? v.caixaOrq.orqEstado() : estado.orqEstado;
     const funcs = v.caixaOrq && typeof v.caixaOrq.funcionarios === 'function' ? v.caixaOrq.funcionarios() : [];
-    const entradas = montarListaEnviados(orq, estado.sessoes, funcs, { quem: v.quem, busca: v.busca });
+    const entradas = montarListaEnviados(orq, estado.sessoes, funcs, { quem: v.quem, busca: v.busca })
+      .filter((e) => e.itemId == null || !v.caixaOrq || typeof v.caixaOrq.emDesfazer !== 'function' || !v.caixaOrq.emDesfazer(e.itemId));
     if (!entradas.length) {
       if (enviadosListaEl) esquecerContainer(enviadosListaEl);
       limpar(v.corpoLista, h('div.vazio',
