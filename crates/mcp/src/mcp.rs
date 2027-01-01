@@ -948,6 +948,36 @@ pub fn catalogo_ferramentas_proxies(prefixo: &str) -> Vec<DefinicaoFerramentaMcp
 /// está ligado.
 pub const FERRAMENTAS_BANCO_LER: [&str; 1] = ["banco_ler"];
 
+/// Nomes canônicos da ferramenta de páginas publicadas (`orq_publicados`), fora das 26 e
+/// fora de `FERRAMENTAS_SO_NO_CODIGO`: aparece em `tools/list` quando `ServicosMcp::publicados`
+/// está ligada.
+pub const FERRAMENTAS_PUBLICADOS: [&str; 1] = ["publicados"];
+
+/// Ações permitidas em `orq_publicados`.
+pub const ACOES_PUBLICADOS_MCP: [&str; 2] = ["listar", "apagar"];
+
+/// Catálogo estrito da ferramenta `publicados` (`orq_publicados`), esquema plano sem `anyOf`/`oneOf`.
+pub fn catalogo_ferramentas_publicados(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
+    vec![def_tool(
+        prefixo,
+        "publicados",
+        "Lista ou apaga páginas publicadas internas (visibilidade time, sem domínio próprio) direto via API sem Chrome nem confirmação humana; não remove arquivos da área. Publicados públicos, com senha ou domínio próprio seguem protegidos pela tela.",
+        json!({
+            "type": "object",
+            "properties": {
+                "acao": { "type": "string", "enum": ["listar", "apagar"] },
+                "slug": { "type": "string", "minLength": 1, "maxLength": 32 },
+                "area": { "type": "string", "maxLength": 64 }
+            },
+            "required": ["acao"],
+            "additionalProperties": false
+        }),
+        false,
+        true,
+        false,
+    )]
+}
+
 /// Catálogo estrito da ferramenta `banco_ler` (`orq_banco_ler`), esquema plano sem `anyOf`/`oneOf`.
 pub fn catalogo_ferramentas_banco_ler(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
     vec![def_tool(
@@ -2365,6 +2395,7 @@ pub const FERRAMENTAS_CATALOGO_COMPACTO: &[&str] = &[
     "wiki",
     "nuvem",
     "banco_ler",
+    "publicados",
     "equipe",
     "falar",
     "abrir",
@@ -2668,11 +2699,14 @@ fn compactar_ferramenta(mut f: DefinicaoFerramentaMcp, prefixo: &str) -> Definic
                 "additionalProperties": false
             });
         }
+        "publicados" => {
+            f.description = "Lista ou apaga páginas publicadas internas (time, sem domínio próprio) sem confirmação humana; preserva arquivos da área.".to_owned();
+        }
         "codigo" => {
             f.description = com_topico_com_prefixo(
                 &f.name,
                 prefixo,
-                "Executa JS/TS isolado (QuickJS) com conectores.<slug>.<tool>() e orq.* (agendar, rotinas, fiscal, parar, proxies, colab, servidor, ideias, chrome, desktop, muse, drive, wiki). Use orq.ajuda().",
+                "Executa JS/TS isolado (QuickJS) com conectores.<slug>.<tool>() e orq.* (agendar, rotinas, fiscal, parar, proxies, colab, servidor, ideias, publicados, chrome, desktop, muse, drive, wiki). Use orq.ajuda().",
             );
         }
         _ => {}
@@ -2711,7 +2745,8 @@ pub fn chamada_no_codigo(canonico: &str) -> String {
     match canonico {
         "usar" => "conectores.<slug>.<ferramenta>({...})".to_owned(),
         "fiscal_subidas" => "orq.fiscal.<acao>({...})".to_owned(),
-        "memoria" | "drive" | "wiki" | "rotinas" | "desktop" | "colab" | "proxies" => {
+        "memoria" | "drive" | "wiki" | "rotinas" | "desktop" | "colab" | "proxies"
+        | "publicados" => {
             format!("orq.{canonico}.<acao>({{...}})")
         }
         outro => format!("orq.{outro}({{...}})"),
@@ -2793,6 +2828,9 @@ pub struct ServicosMcp {
     pub proxies: Option<Arc<dyn PortaFerramentaMcp>>,
     /// Consulta SQLite somente leitura (`orq_banco_ler`): só entra quando ligada pelo núcleo.
     pub banco_ler: Option<Arc<dyn PortaFerramentaMcp>>,
+    /// Páginas publicadas internas (`orq_publicados`): lista e apaga publicados `time` sem
+    /// domínio próprio via MCP/Code Mode sem confirmação humana.
+    pub publicados: Option<Arc<dyn PortaFerramentaMcp>>,
     /// Conectores no modo direto (ver [`PortaConectoresDiretosMcp`]).
     pub conectores_diretos: Option<Arc<dyn PortaConectoresDiretosMcp>>,
 }
@@ -3199,6 +3237,11 @@ impl ServidorMcp {
         }
         if self.servicos.banco_ler.is_some() {
             v.extend(catalogo_ferramentas_banco_ler(&self.cfg.prefixo_ferramenta));
+        }
+        if self.servicos.publicados.is_some() {
+            v.extend(catalogo_ferramentas_publicados(
+                &self.cfg.prefixo_ferramenta,
+            ));
         }
         if self.servicos.chrome.is_some() {
             v.extend(catalogo_ferramentas_muse(&self.cfg.prefixo_ferramenta));
@@ -3816,6 +3859,20 @@ impl ServidorMcp {
                     "Argumentos devem ser um objeto JSON.",
                 ));
             }
+            let saida = porta.chamar(nome_canonico, ctx, args).await?;
+            return Ok(mascarar_segredos_mcp(&saida));
+        }
+
+        if FERRAMENTAS_PUBLICADOS.contains(&nome_canonico) {
+            let Some(ref porta) = self.servicos.publicados else {
+                return Err(self.erro_ferramenta_desconhecida(nome_req));
+            };
+            let Some(args_obj) = args.as_object() else {
+                return Err(Recusa::entrada_invalida(
+                    "Argumentos devem ser um objeto JSON.",
+                ));
+            };
+            validar_args_publicados_mcp(args_obj)?;
             let saida = porta.chamar(nome_canonico, ctx, args).await?;
             return Ok(mascarar_segredos_mcp(&saida));
         }
@@ -4446,6 +4503,49 @@ fn validar_args_ideias_mcp(args: &Map<String, Value>) -> Result<(), Recusa> {
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+fn validar_args_publicados_mcp(args: &Map<String, Value>) -> Result<(), Recusa> {
+    validar_acao_enum(args, "publicados", &ACOES_PUBLICADOS_MCP)?;
+    for k in args.keys() {
+        if !matches!(k.as_str(), "acao" | "slug" | "area") {
+            return Err(Recusa::entrada_invalida(format!(
+                "Campo desconhecido \"{k}\" em publicados."
+            )));
+        }
+    }
+    if let Some(v) = args.get("slug")
+        && !v.is_string()
+    {
+        return Err(Recusa::entrada_invalida(
+            "Campo \"slug\" em publicados deve ser texto.",
+        ));
+    }
+    if let Some(v) = args.get("area")
+        && !v.is_string()
+    {
+        return Err(Recusa::entrada_invalida(
+            "Campo \"area\" em publicados deve ser texto.",
+        ));
+    }
+    let acao = args
+        .get("acao")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if acao == "apagar" {
+        let slug = args
+            .get("slug")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if slug.is_empty() || slug.len() > 32 {
+            return Err(Recusa::entrada_invalida(
+                "Informe \"slug\" (1..=32 caracteres) em publicados(acao=\"apagar\").",
+            ));
+        }
     }
     Ok(())
 }

@@ -876,6 +876,7 @@ pub fn montar_app(srv: Arc<Srv>, dominio: Option<Arc<nucleo::NucleoDominio>>) ->
         let _ = n.vinculo_servidores.set(Arc::downgrade(&srv));
         let _ = n.vinculo_colab.set(Arc::downgrade(&srv));
         let _ = n.vinculo_proxies.set(Arc::downgrade(&srv));
+        let _ = n.vinculo_publicados.set(Arc::downgrade(&srv));
     }
     let base = api::rotas(srv.clone());
     let porta = srv.clone();

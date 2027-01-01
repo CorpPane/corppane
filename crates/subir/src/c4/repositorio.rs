@@ -7352,6 +7352,19 @@ impl RepositorioC4 {
         ator_pessoa: &str,
         agora_unix_s: i64,
     ) -> Result<bool, ErroC4> {
+        self.remover_publicado_com_detalhe(slug, ator_pessoa, None, agora_unix_s)
+            .await
+    }
+
+    /// Igual a [`Self::remover_publicado`], anexando um sufixo opcional no detalhe da auditoria
+    /// (`c4.publicado` / `publicado.remover`), ex.: `via=mcp conversa=123` ou `via=operador_local`.
+    pub async fn remover_publicado_com_detalhe(
+        &self,
+        slug: &str,
+        ator_pessoa: &str,
+        detalhe_extra: Option<&str>,
+        agora_unix_s: i64,
+    ) -> Result<bool, ErroC4> {
         if !slug_formato_basico(slug, MAX_SLUG_PUBLICADO) {
             return Err(ErroC4::entrada_invalida(
                 ERRO_PUBLICADO_SLUG_INVALIDO,
@@ -7416,12 +7429,16 @@ impl RepositorioC4 {
         let Some(modo) = removido else {
             return Ok(false);
         };
+        let detalhe = match detalhe_extra.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(extra) => format!("modo={modo} {extra}"),
+            None => format!("modo={modo}"),
+        };
         self.registrar_auditoria(
             ator_pessoa,
             "c4.publicado",
             "publicado.remover",
             slug,
-            &format!("modo={modo}"),
+            &detalhe,
             agora_unix_s,
         )
         .await?;
