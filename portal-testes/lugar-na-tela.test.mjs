@@ -292,7 +292,7 @@ test('#105383: título repetido igual não remonta; título novo remonta', async
 test('#105383: Por ti troca a lista e o corpo no lugar; o cartão em que a pessoa escreve não sai da página', async () => {
   const des = instalarDomFalso();
   const E = await import(join(JS, 'estado.js'));
-  const V = await import(join(JS, 'vistas.js'));
+  const V = await import(join(JS, 'lazy', 'vista-porti.js'));
   const L = await import(MOD);
   try {
     E.limparEstado();

@@ -13,7 +13,10 @@ import { criarSimuladoServidoresN3 } from './servidor-simulado/servidores-n3.mjs
 const desfazerDom = instalarDomFalso();
 const domMod = await import(new URL('../crates/servico/web/ativos/js/dom.js', import.meta.url));
 const estadoMod = await import(new URL('../crates/servico/web/ativos/js/estado.js', import.meta.url));
-const vistasMod = await import(new URL('../crates/servico/web/ativos/js/vistas.js', import.meta.url));
+const vistasMod = {
+  ...(await import(new URL('../crates/servico/web/ativos/js/vistas.js', import.meta.url))),
+  ...(await import(new URL('../crates/servico/web/ativos/js/lazy/vista-porti.js', import.meta.url))),
+};
 const portiMod = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-porti.js', import.meta.url));
 const duvPermMod = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-duvida-permissoes.js', import.meta.url));
 const srvApiMod = await import(new URL('../crates/servico/web/ativos/js/lazy/servidores-api.js', import.meta.url));

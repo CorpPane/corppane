@@ -14,7 +14,7 @@ import { medirModulosLazy, auditar, ORCAMENTO_LAZY_KIB } from './medir.mjs';
 
 const WEB = fileURLToPath(new URL('../crates/servico/web/', import.meta.url));
 const estadoMod = await import(new URL('../crates/servico/web/ativos/js/estado.js', import.meta.url));
-const vistasMod = await import(new URL('../crates/servico/web/ativos/js/vistas.js', import.meta.url));
+const vistasMod = await import(new URL('../crates/servico/web/ativos/js/lazy/vista-porti.js', import.meta.url));
 const portiN3a = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-porti.js', import.meta.url));
 const lembMod = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-lembrete.js', import.meta.url));
 const sidebarMod = await import(new URL('../crates/servico/web/ativos/js/sidebar.js', import.meta.url));

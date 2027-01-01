@@ -9,7 +9,7 @@ import {
 import { api, chamar, enc, ErroApi, mensagemAmigavel } from '../api.js';
 import { revelarEm, contarOcultos } from '../revelar.js';
 import { abrirDialogo, confirmar, avisar } from '../dialogos.js';
-import { blocoMudanca } from '../ferramenta.js';
+import { blocoMudanca } from './ferramenta.js';
 import { txt, bytes, dataHora } from '../util.js';
 import { renderizarMarkdown, urlComVersao } from './markdown-doc.js';
 import { resolverIdSessao } from './sessao-id.js';

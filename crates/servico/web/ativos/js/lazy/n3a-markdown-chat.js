@@ -21,7 +21,7 @@
 // texto é interpretado (só `<br>` vira quebra), nenhum estilo inline e nenhuma imagem externa
 // carregada (CT-3): imagem http(s) vira link.
 
-import { blocoCodigo, urlSegura } from '../formatar.js';
+import { blocoCodigo, urlSegura } from './formatar.js';
 import { caixaTabela } from './n3a-tabela-chat.js';
 
 /** Aninhamento máximo (citação, lista, ênfase): passou disso, vira texto. */

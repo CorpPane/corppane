@@ -17,35 +17,79 @@ const cartoes = new Map(); // pedido → Set<elemento>
 const intencoes = new Map(); // `${pedido}|${opcao}` → Intencao
 
 let relogio = null;
+
+function pararRelogio() {
+  if (relogio) clearInterval(relogio);
+  relogio = null;
+}
+
+function podarEContarPendentes() {
+  let ativos = 0;
+  for (const [id, set] of cartoes) {
+    for (const el of [...set]) {
+      if (el.isConnected) el._conectadoJa = true;
+      if (el._conectadoJa && !el.isConnected) {
+        set.delete(el);
+        continue;
+      }
+      if (el._reg && pendente(el._reg)) ativos++;
+    }
+    if (!set.size) cartoes.delete(id);
+  }
+  return ativos;
+}
+
 function garantirRelogio() {
+  if (!podarEContarPendentes()) {
+    pararRelogio();
+    return;
+  }
   if (relogio) return;
   relogio = setInterval(() => {
-    for (const [, set] of cartoes) {
-      for (const el of set) {
-        const p = el.querySelector('.perm-prazo-txt');
-        if (p && el._reg && pendente(el._reg)) p.textContent = prazo(el._reg.p.vence_em);
+    let ativos = 0;
+    for (const [id, set] of cartoes) {
+      for (const el of [...set]) {
+        if (el.isConnected) el._conectadoJa = true;
+        if (el._conectadoJa && !el.isConnected) {
+          set.delete(el);
+          continue;
+        }
+        if (el._reg && pendente(el._reg)) {
+          ativos++;
+          const p = el.querySelector('.perm-prazo-txt');
+          if (p) p.textContent = prazo(el._reg.p.vence_em);
+        }
       }
+      if (!set.size) cartoes.delete(id);
     }
+    if (!ativos) pararRelogio();
   }, 1000);
+  if (relogio && typeof relogio.unref === 'function') relogio.unref();
 }
+
+export const relogioPermissaoAtivo = () => relogio !== null;
 
 ouvir('estado-limpo', () => {
   cartoes.clear();
   intencoes.clear();
-  if (relogio) clearInterval(relogio);
-  relogio = null;
+  pararRelogio();
 });
 
 ouvir('permissao', (reg) => {
   const set = cartoes.get(reg.p.pedido);
-  if (!set) return;
-  for (const el of [...set]) {
-    if (!el.isConnected && el._montado) {
-      set.delete(el);
-      continue;
+  if (set) {
+    for (const el of [...set]) {
+      if (el.isConnected) el._conectadoJa = true;
+      if (!el.isConnected && el._conectadoJa) {
+        set.delete(el);
+        continue;
+      }
+      montar(el, reg);
     }
-    montar(el, reg);
+    if (!set.size) cartoes.delete(reg.p.pedido);
   }
+  if (!podarEContarPendentes()) pararRelogio();
+  else garantirRelogio();
 });
 
 export function opcoesValidas(opcoes) {
@@ -62,10 +106,11 @@ export function contarRevelados(p) {
 export function criarCartaoPermissao(reg, contexto = 'conversa') {
   const el = h('article.permissao', { 'aria-live': 'polite', 'data-pedido': reg.p.pedido });
   el._contexto = contexto;
+  el._conectadoJa = false;
   if (!cartoes.has(reg.p.pedido)) cartoes.set(reg.p.pedido, new Set());
   cartoes.get(reg.p.pedido).add(el);
-  garantirRelogio();
   montar(el, reg);
+  if (pendente(reg)) garantirRelogio();
   return el;
 }
 

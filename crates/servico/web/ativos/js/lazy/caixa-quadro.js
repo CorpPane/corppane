@@ -19,6 +19,9 @@ import {
   ROTULO_ESTADO, txt, nomeAgente, modeloCurto, tempoRelativo, resumoPasta, textoGastoCurto, dicaGasto, FMT_DATA_HORA,
 } from '../util.js';
 import { simboloAgente, garantirCssSimbolos } from './simbolos-agentes.js';
+import {
+  reconciliarLista, atualizarSlot, capturarDetalhesAbertos, restaurarDetalhesAbertos, esquecerContainer,
+} from './dom-patch.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -562,7 +565,7 @@ function criarItemColega(d, animar, aoAbrir) {
   const retorno = txt(d.agora_faz).trim();
   const mostrarRetorno = Boolean(retorno && retorno !== assunto && (d.estado === 'concluido' || d.parecer || d.estado === 'erro' || d.estado === 'esperando'));
   const detalhes = mostrarRetorno
-    ? h('details.cx-colega-resp',
+    ? h('details.cx-colega-resp', { 'data-colega-resp': txt(d.sessao || d.slug || d.nome || quem) },
       h('summary', `Ver retorno de ${quem}`),
       h('p.cx-colega-resp-txt', retorno),
     )
@@ -646,6 +649,8 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
   const continuando = new Set();
   const parando = new Set();
   const cardsDecorados = new WeakMap();
+  let quadroCasca = null;
+  let enviadosListaEl = null;
 
   const barra = v.raiz.querySelector('.caixa-barra');
   const barraAbas = barra && barra.querySelector('.sub-abas');
@@ -907,7 +912,8 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
     }
 
     const etapas = calcularEtapasPedido(s, eq, orq, np);
-    limpar(rec.stepperSlot, criarStepperDom(etapas));
+    const assinStepper = etapas.map((p) => `${p.id}:${p.estado}:${p.rotulo}`).join('|');
+    atualizarSlot(rec.stepperSlot, assinStepper, () => limpar(rec.stepperSlot, criarStepperDom(etapas)));
 
     if (faixaSlot && temEquipe(eq)) {
       const expandido = Boolean(v.equipesExpandidas && v.equipesExpandidas.has(s.sessao));
@@ -915,6 +921,7 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
       const jaNosso = Boolean(faixaSlot.querySelector('.cx-colegas-card'));
       if (!jaNosso || rec.eqAssin !== eqAssin) {
         rec.eqAssin = eqAssin;
+        const abertos = capturarDetalhesAbertos(faixaSlot);
         const cardCol = criarCardColegas(eq, {
           expandido,
           animar,
@@ -928,6 +935,7 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
           aoAbrir: (id, origem) => emitir('abrir-sessao', id === s.sessao ? { sessao: s.sessao, origem } : { sessao: s.sessao, filha: id, origem }),
         });
         substituirPreservandoFoco(faixaSlot, cardCol, btCard);
+        restaurarDetalhesAbertos(faixaSlot, abertos);
       } else {
         reviverAvataresEm(faixaSlot);
       }
@@ -937,60 +945,65 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
       faixaSlot.hidden = true;
     }
 
-    limpar(rec.rotaSlot, criarLinhaRota(s, eq, np));
+    const assinRota = `${st}\0${quemPrincipalDe(s)}\0${txt(s.titulo)}\0${resumoPasta(s.pasta)}\0${s.interrompida ? 1 : 0}\0${np}\0${eq.resumo.trabalhando}\0${nomeMaquina(s.no)}\0${textoGastoCurto(s.gasto)}`;
+    atualizarSlot(rec.rotaSlot, assinRota, () => limpar(rec.rotaSlot, criarLinhaRota(s, eq, np)));
 
     rec.acoes.classList.toggle('vez', vez);
     rec.acoes.classList.toggle('erro', err);
     rec.acoes.classList.toggle('aberta', aberta);
     rec.acoes.hidden = false;
 
-    const bts = [
-      botao('Abrir conversa', {
-        classe: 'fantasma pequeno cx-btn-fino',
-        'data-acao': 'abrir-conversa',
-        'data-abrir-sessao': s.sessao,
-      }, (ev) => {
-        ev.stopPropagation();
-        emitir('abrir-sessao', { sessao: s.sessao, origem: ev.currentTarget });
-      }),
-      botao('Ao lado', {
-        classe: 'fantasma pequeno cx-btn-fino',
-        'data-acao': 'abrir-ao-lado',
-        'data-abrir-sessao': s.sessao,
-      }, (ev) => {
-        ev.stopPropagation();
-        emitir('abrir-sessao', { sessao: s.sessao, origem: ev.currentTarget, emAba: true, dividir: true });
-      }),
-    ];
-    if (podeParar) {
-      const emParada = parando.has(s.sessao);
-      bts.push(botao(emParada ? 'Parando…' : 'Parar pedido', {
-        classe: 'fantasma pequeno cx-btn-fino',
-        disabled: emParada,
-        'data-acao': 'parar-pedido',
-        'data-sessao': s.sessao,
-      }, (ev) => {
-        ev.stopPropagation();
-        pararSessao(s, ev.currentTarget);
-      }));
-    }
-    if (podeCont) {
-      bts.push(criarBotaoContinuar(s));
-    }
-    limpar(rec.acoes, bts);
+    const emParada = parando.has(s.sessao);
+    const emCont = continuando.has(s.sessao);
+    const assinAcoes = `${s.sessao}|${podeParar ? 1 : 0}|${emParada ? 1 : 0}|${podeCont ? 1 : 0}|${emCont ? 1 : 0}`;
+    atualizarSlot(rec.acoes, assinAcoes, () => {
+      const bts = [
+        botao('Abrir conversa', {
+          classe: 'fantasma pequeno cx-btn-fino',
+          'data-acao': 'abrir-conversa',
+          'data-abrir-sessao': s.sessao,
+        }, (ev) => {
+          ev.stopPropagation();
+          emitir('abrir-sessao', { sessao: s.sessao, origem: ev.currentTarget });
+        }),
+        botao('Ao lado', {
+          classe: 'fantasma pequeno cx-btn-fino',
+          'data-acao': 'abrir-ao-lado',
+          'data-abrir-sessao': s.sessao,
+        }, (ev) => {
+          ev.stopPropagation();
+          emitir('abrir-sessao', { sessao: s.sessao, origem: ev.currentTarget, emAba: true, dividir: true });
+        }),
+      ];
+      if (podeParar) {
+        bts.push(botao(emParada ? 'Parando…' : 'Parar pedido', {
+          classe: 'fantasma pequeno cx-btn-fino',
+          disabled: emParada,
+          'data-acao': 'parar-pedido',
+          'data-sessao': s.sessao,
+        }, (ev) => {
+          ev.stopPropagation();
+          pararSessao(s, ev.currentTarget);
+        }));
+      }
+      if (podeCont) {
+        bts.push(criarBotaoContinuar(s));
+      }
+      limpar(rec.acoes, bts);
+    });
 
     const fraseVivo = rodapeVivoTexto(s, eq);
     if (fraseVivo) {
       rec.rodape.hidden = false;
       const quando = tempoRelativo(s.ultima_atividade);
-      limpar(rec.rodape,
+      atualizarSlot(rec.rodape, `${fraseVivo}\0${quando}`, () => limpar(rec.rodape,
         h('span.cx-gira', { 'aria-hidden': 'true' }),
         h('span.cx-ativ-txt', fraseVivo),
         quando ? h('span.cx-ativ-tempo', quando) : null,
-      );
+      ));
     } else {
       rec.rodape.hidden = true;
-      rec.rodape.replaceChildren();
+      atualizarSlot(rec.rodape, '', () => rec.rodape.replaceChildren());
     }
   }
 
@@ -1090,24 +1103,115 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
     quadroContEl.hidden = total === 0;
   }
 
+  function assinaturaQuadroCard(c) {
+    if (c.tipo === 'sessao') {
+      const s = c.sessao;
+      const g = resumoGrupoSessao(s, estado.sessoes, (id) => pendentesDaSessao(id).length);
+      return `s:${s.sessao}|${g.estado}|${s.estado}|${g.pendentes}|${g.totalAgentes}|${txt(s.titulo)}|${txt(s.no)}|${txt(s.pasta)}|${textoGastoCurto(s.gasto)}|${tempoRelativo(s.ultima_atividade)}|${continuando.has(s.sessao) ? 1 : 0}|${sessaoPodeContinuar(s) ? 1 : 0}`;
+    }
+    const it = c.item;
+    const emVoo = Boolean(v.caixaOrq && typeof v.caixaOrq.emVooRotear === 'function' && v.caixaOrq.emVooRotear(it.id));
+    const desc = Boolean(v.caixaOrq && typeof v.caixaOrq.emVooDescartar === 'function' && v.caixaOrq.emVooDescartar(it.id));
+    return `i:${it.id}|${txt(it.estado)}|${txt(it.texto)}|${txt(it.erro)}|${txt(it.conversa_id)}|${emVoo ? 1 : 0}|${desc ? 1 : 0}`;
+  }
+
   function renderQuadro() {
     const orq = v.caixaOrq && v.caixaOrq.orqEstado ? v.caixaOrq.orqEstado() : estado.orqEstado;
     const colunas = agruparQuadro(estado.sessoes, orq, { quem: v.quem, busca: v.busca });
-    const quadro = h('div.caixa-quadro', { 'aria-label': 'Quadro Kanban de pedidos' },
-      RAIAS_QUADRO.map(([id, rot]) => {
-        const cards = colunas.get(id) || [];
-        return h('section.quadro-raia', { 'data-raia': id, 'aria-label': rot },
-          h('header.quadro-raia-cab',
-            h('h3', rot),
-            h('span.quadro-cont', String(cards.length)),
-          ),
-          h('div.quadro-cards', cards.length
-            ? cards.map((c) => (c.tipo === 'sessao' ? cartaoQuadroSessao(c.sessao) : cartaoQuadroItem(c.item)))
-            : h('p.quadro-vazio', 'Sem pedidos nesta raia.')),
-        );
-      }),
+    if (!quadroCasca) {
+      const raias = new Map();
+      const raiz = h('div.caixa-quadro', { 'aria-label': 'Quadro Kanban de pedidos' },
+        RAIAS_QUADRO.map(([id, rot]) => {
+          const cont = h('span.quadro-cont', '0');
+          const box = h('div.quadro-cards');
+          raias.set(id, { cont, box });
+          return h('section.quadro-raia', { 'data-raia': id, 'aria-label': rot },
+            h('header.quadro-raia-cab', h('h3', rot), cont),
+            box,
+          );
+        }),
+      );
+      quadroCasca = { raiz, raias };
+    }
+    if (quadroCasca.raiz.parentNode !== v.corpoLista) limpar(v.corpoLista, quadroCasca.raiz);
+    for (const [id] of RAIAS_QUADRO) {
+      const { cont, box } = quadroCasca.raias.get(id);
+      const cards = colunas.get(id) || [];
+      const nTxt = String(cards.length);
+      if (cont.textContent !== nTxt) cont.textContent = nTxt;
+      if (!cards.length) {
+        esquecerContainer(box);
+        if (!box.querySelector('.quadro-vazio')) limpar(box, h('p.quadro-vazio', 'Sem pedidos nesta raia.'));
+        continue;
+      }
+      reconciliarLista(
+        box,
+        cards,
+        (c) => (c.tipo === 'sessao' ? `s:${c.sessao.sessao}` : `i:${c.item.id}`),
+        (c) => {
+          const el = c.tipo === 'sessao' ? cartaoQuadroSessao(c.sessao) : cartaoQuadroItem(c.item);
+          el._assinQuadro = assinaturaQuadroCard(c);
+          return el;
+        },
+        (el, c) => {
+          const assin = assinaturaQuadroCard(c);
+          if (el._assinQuadro === assin) return el;
+          const novo = c.tipo === 'sessao' ? cartaoQuadroSessao(c.sessao) : cartaoQuadroItem(c.item);
+          novo._assinQuadro = assin;
+          if (typeof el.replaceWith === 'function') el.replaceWith(novo);
+          return novo;
+        },
+      );
+    }
+  }
+
+  function criarItemEnviado(e) {
+    const seloCls = e.estado === 'erro' ? 'selo erro'
+      : (e.estado === 'entregue' || e.estado === 'rodando' || e.estado === 'fechada') ? 'selo ok'
+      : 'selo vez';
+    const acoes = [];
+    if (e.sessaoId || e.conversaId != null) {
+      acoes.push(botao('Abrir conversa', {
+        classe: 'fantasma pequeno cx-btn-fino',
+        'data-acao': 'abrir-conversa',
+      }, (ev) => {
+        if (e.sessaoId) emitir('abrir-sessao', { sessao: e.sessaoId, origem: ev.currentTarget });
+        else emitir('navegar', { vista: 'conversas' });
+      }));
+    }
+    const emVoo = e.itemId != null && Boolean(v.caixaOrq && typeof v.caixaOrq.emVooRotear === 'function' && v.caixaOrq.emVooRotear(e.itemId));
+    const descartando = e.itemId != null && Boolean(v.caixaOrq && typeof v.caixaOrq.emVooDescartar === 'function' && v.caixaOrq.emVooDescartar(e.itemId));
+    const travado = emVoo || descartando;
+    if (e.itemId != null && podeEscrever() && e.podeRotear && v.caixaOrq && typeof v.caixaOrq.rotearDeNovo === 'function') {
+      acoes.push(botao(emVoo ? 'Roteando…' : 'Rotear de novo', {
+        classe: 'pequeno cx-btn-fino',
+        disabled: travado,
+        'data-acao': 'rotear-de-novo',
+        'data-item': String(e.itemId),
+      }, () => v.caixaOrq.rotearDeNovo(e.itemId)));
+    }
+    if (e.itemId != null && podeEscrever() && e.podeDescartar && v.caixaOrq && typeof v.caixaOrq.descartarItem === 'function') {
+      acoes.push(botao(descartando ? 'Descartando…' : 'Descartar', {
+        classe: 'fantasma pequeno cx-btn-fino',
+        disabled: travado,
+        'data-acao': 'descartar-item',
+        'data-item': String(e.itemId),
+      }, () => v.caixaOrq.descartarItem(e.itemId)));
+    }
+    return h('li.cartao.caixa-enviado', {
+      'data-enviado': e.chave,
+      'data-estado': e.estado,
+    },
+      h('div.caixa-enviado-topo',
+        h('span', { classe: seloCls }, e.estadoRotulo),
+        e.especialistaNome ? h('span.caixa-enviado-esp', e.especialistaNome) : null,
+        e.conversaTitulo ? h('span.apoio.caixa-enviado-conv', e.conversaTitulo) : null,
+        e.horarioTexto ? h('time.apoio.caixa-enviado-hora', e.horarioTexto) : null,
+      ),
+      h('p.caixa-enviado-texto', e.texto.slice(0, 320)),
+      e.erro ? h('p.caixa-item-erro', e.erro) : null,
+      acoes.length ? h('div.caixa-enviado-acoes', acoes) : null,
     );
-    limpar(v.corpoLista, quadro);
   }
 
   function renderEnviados() {
@@ -1115,63 +1219,37 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
     const funcs = v.caixaOrq && typeof v.caixaOrq.funcionarios === 'function' ? v.caixaOrq.funcionarios() : [];
     const entradas = montarListaEnviados(orq, estado.sessoes, funcs, { quem: v.quem, busca: v.busca });
     if (!entradas.length) {
+      if (enviadosListaEl) esquecerContainer(enviadosListaEl);
       limpar(v.corpoLista, h('div.vazio',
         h('h2', 'Nenhum pedido enviado'),
         h('p', 'Os pedidos enviados pela Caixa aparecem aqui em ordem cronológica.'),
       ));
       return;
     }
-    const lista = h('ul.lista.caixa-enviados-lista', { 'aria-label': 'Pedidos enviados pela Caixa' },
-      entradas.map((e) => {
-        const seloCls = e.estado === 'erro' ? 'selo erro'
-          : (e.estado === 'entregue' || e.estado === 'rodando' || e.estado === 'fechada') ? 'selo ok'
-          : 'selo vez';
-        const acoes = [];
-        if (e.sessaoId || e.conversaId != null) {
-          acoes.push(botao('Abrir conversa', {
-            classe: 'fantasma pequeno cx-btn-fino',
-            'data-acao': 'abrir-conversa',
-          }, (ev) => {
-            if (e.sessaoId) emitir('abrir-sessao', { sessao: e.sessaoId, origem: ev.currentTarget });
-            else emitir('navegar', { vista: 'conversas' });
-          }));
-        }
+    if (!enviadosListaEl) {
+      enviadosListaEl = h('ul.lista.caixa-enviados-lista', { 'aria-label': 'Pedidos enviados pela Caixa' });
+    }
+    if (enviadosListaEl.parentNode !== v.corpoLista) limpar(v.corpoLista, enviadosListaEl);
+    reconciliarLista(
+      enviadosListaEl,
+      entradas,
+      (e) => e.chave,
+      (e) => {
+        const el = criarItemEnviado(e);
+        el._assinEnv = `${e.estado}|${e.estadoRotulo}|${e.especialistaNome}|${e.conversaTitulo}|${e.horarioTexto}|${e.texto}|${e.erro}|${e.podeRotear}|${e.podeDescartar}`;
+        return el;
+      },
+      (el, e) => {
         const emVoo = e.itemId != null && Boolean(v.caixaOrq && typeof v.caixaOrq.emVooRotear === 'function' && v.caixaOrq.emVooRotear(e.itemId));
-        const descartando = e.itemId != null && Boolean(v.caixaOrq && typeof v.caixaOrq.emVooDescartar === 'function' && v.caixaOrq.emVooDescartar(e.itemId));
-        const travado = emVoo || descartando;
-        if (e.itemId != null && podeEscrever() && e.podeRotear && v.caixaOrq && typeof v.caixaOrq.rotearDeNovo === 'function') {
-          acoes.push(botao(emVoo ? 'Roteando…' : 'Rotear de novo', {
-            classe: 'pequeno cx-btn-fino',
-            disabled: travado,
-            'data-acao': 'rotear-de-novo',
-            'data-item': String(e.itemId),
-          }, () => v.caixaOrq.rotearDeNovo(e.itemId)));
-        }
-        if (e.itemId != null && podeEscrever() && e.podeDescartar && v.caixaOrq && typeof v.caixaOrq.descartarItem === 'function') {
-          acoes.push(botao(descartando ? 'Descartando…' : 'Descartar', {
-            classe: 'fantasma pequeno cx-btn-fino',
-            disabled: travado,
-            'data-acao': 'descartar-item',
-            'data-item': String(e.itemId),
-          }, () => v.caixaOrq.descartarItem(e.itemId)));
-        }
-        return h('li.cartao.caixa-enviado', {
-          'data-enviado': e.chave,
-          'data-estado': e.estado,
-        },
-          h('div.caixa-enviado-topo',
-            h('span', { classe: seloCls }, e.estadoRotulo),
-            e.especialistaNome ? h('span.caixa-enviado-esp', e.especialistaNome) : null,
-            e.conversaTitulo ? h('span.apoio.caixa-enviado-conv', e.conversaTitulo) : null,
-            e.horarioTexto ? h('time.apoio.caixa-enviado-hora', e.horarioTexto) : null,
-          ),
-          h('p.caixa-enviado-texto', e.texto.slice(0, 320)),
-          e.erro ? h('p.caixa-item-erro', e.erro) : null,
-          acoes.length ? h('div.caixa-enviado-acoes', acoes) : null,
-        );
-      }),
+        const desc = e.itemId != null && Boolean(v.caixaOrq && typeof v.caixaOrq.emVooDescartar === 'function' && v.caixaOrq.emVooDescartar(e.itemId));
+        const assin = `${e.estado}|${e.estadoRotulo}|${e.especialistaNome}|${e.conversaTitulo}|${e.horarioTexto}|${e.texto}|${e.erro}|${e.podeRotear}|${e.podeDescartar}|${emVoo ? 1 : 0}|${desc ? 1 : 0}`;
+        if (el._assinEnv === assin) return el;
+        const novo = criarItemEnviado(e);
+        novo._assinEnv = assin;
+        if (typeof el.replaceWith === 'function') el.replaceWith(novo);
+        return novo;
+      },
     );
-    limpar(v.corpoLista, lista);
   }
 
   function atualizarAbas() {
@@ -1204,6 +1282,14 @@ export function ligarCaixaQuadro(v, { aoMudar } = {}) {
     filtrosAbertos = false;
     continuando.clear();
     parando.clear();
+    if (quadroCasca) {
+      for (const { box } of quadroCasca.raias.values()) esquecerContainer(box);
+      quadroCasca = null;
+    }
+    if (enviadosListaEl) {
+      esquecerContainer(enviadosListaEl);
+      enviadosListaEl = null;
+    }
     atualizarAbas();
     atualizarFiltros();
   }

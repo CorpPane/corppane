@@ -14,8 +14,9 @@ import {
 } from '../estado.js';
 import { criarAvatar } from '../avatar.js';
 import { ehFilhaAgrupada, resumoGrupoSessao, filhasDoGrupo, casaGrupo } from '../multiAgente.js';
-import { PainelLateral } from '../painelLateral.js';
-import { VistaConversas, textoBusca, mesmosFilhos } from '../vistas.js';
+import { PainelLateral } from './painelLateral.js';
+import { VistaConversas } from './vista-conversas.js';
+import { textoBusca, mesmosFilhos } from '../vistas.js';
 import { VistaCaixa } from '../caixa.js';
 import { Sidebar } from '../sidebar.js';
 import { Conversa } from '../conversa.js';

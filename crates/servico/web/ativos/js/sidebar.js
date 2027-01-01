@@ -12,7 +12,7 @@ import { revelarEm, segmentar } from './revelar.js';
 import { txt, resumoPasta } from './util.js';
 
 const $ = (id) => document.getElementById(id);
-const linkMod = (e) => !!(e && (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey));
+const linkMod = (e) => !!(e && ((e.button != null && e.button !== 0) || e.metaKey || e.ctrlKey || e.shiftKey));
 
 const TONS_APP = ['t0', 't1', 't2', 't3', 't4', 't5'];
 const ICONES_SEM = new Set();
@@ -95,6 +95,9 @@ export class Sidebar {
     this.gavetaAberta = false;
     this.ultimoPainelLatModo = 'fechado';
     this.estadoRail = validarLista(lerPref('nucleo.rail'), ESTADOS_RAIL, 'aberta');
+    this._vivoNos = new Map();
+    this._vivoMais = null;
+    this._tVivo = null;
     this.preparar();
   }
 
@@ -168,7 +171,7 @@ export class Sidebar {
     ouvir('area-trocada', () => { this.renderArea(); this.renderVivo(); });
     ouvir('orq-estado', () => this.atualizarBadges());
     ouvir('contador', () => this.atualizarBadges());
-    ouvir('sessao', () => this.renderVivo());
+    ouvir('sessao', () => this.agendarRenderVivo());
     ouvir('sessoes-lista', () => { this.atualizarBadges(); this.renderVivo(); });
     ouvir('apps-lista', () => this.renderApps());
     ouvir('apps-subvista', () => this.marcarAtiva(estado.vista, this.ultimoPainelLatModo));
@@ -176,6 +179,12 @@ export class Sidebar {
   }
 
   zerar() {
+    if (this._tVivo) {
+      clearTimeout(this._tVivo);
+      this._tVivo = null;
+    }
+    this._vivoNos.clear();
+    this._vivoMais = null;
     this.fecharMenuArea();
     this.fecharGaveta();
     if (this.menuArea) this.menuArea.replaceChildren();
@@ -342,61 +351,118 @@ export class Sidebar {
     );
   }
 
+  agendarRenderVivo() {
+    if (this._tVivo) return;
+    this._tVivo = setTimeout(() => {
+      this._tVivo = null;
+      this.renderVivo();
+    }, 60);
+  }
+
   renderVivo() {
     if (!this.vivoSec || !this.vivoLista) return;
     const ativas = ativasPorRaiz(estado.sessoes);
     if (!ativas.length) {
       this.vivoSec.hidden = true;
-      limpar(this.vivoLista);
-      if (this.vivoCont) this.vivoCont.textContent = '0';
+      if (this.vivoLista.childNodes.length) limpar(this.vivoLista);
+      this._vivoNos.clear();
+      this._vivoMais = null;
+      if (this.vivoCont && this.vivoCont.textContent !== '0') this.vivoCont.textContent = '0';
       return;
     }
     this.vivoSec.hidden = false;
-    if (this.vivoCont) this.vivoCont.textContent = String(ativas.length);
-    const vis = ativas.slice(0, 4).map(([s, g]) => {
+    const contTxt = String(ativas.length);
+    if (this.vivoCont && this.vivoCont.textContent !== contTxt) this.vivoCont.textContent = contTxt;
+
+    const desejados = [];
+    const vistos = new Set();
+    for (const [s, g] of ativas.slice(0, 4)) {
+      const sid = txt(s.sessao);
+      vistos.add(sid);
       const f = s.funcionario;
       const sl = f ? txt(f.slug || f).trim().replace(/^@+/, '') : '';
       const quem = (f && txt(f.nome).trim()) || (sl ? `@${sl}` : '') || txt(s.agente, 'Agente');
-      const oque = txt(s.titulo) || resumoPasta(s.pasta) || txt(s.sessao);
+      const oque = txt(s.titulo) || resumoPasta(s.pasta) || sid;
       const esp = g.esperandoPermissao;
       const extras = g.totalAgentes > 1 ? `+${g.totalAgentes - 1}` : '';
-      const quemEl = h('span.rail-vivo-quem',
-        textoComM73('', quem),
-        extras ? h('span.rail-vivo-tag', extras) : null,
-        esp ? h('span.rail-vivo-tag', 'aguardando') : null,
-      );
-      const oqueEl = textoComM73('rail-vivo-oque', oque);
+      const estLed = `led estado-${txt(g.estado, 'rodando')} rail-vivo-led`;
       const rot = `${textoLimpoM73(quem)}${extras ? ` (${extras})` : ''}${esp ? ' (aguardando)' : ''} · ${textoLimpoM73(oque)}`;
-      const b = h('a.rail-item.rail-vivo-item', {
-        href: `/sessoes/${encodeURIComponent(txt(s.sessao))}`,
-        'data-sessao': txt(s.sessao),
-        'data-vivo-sessao': txt(s.sessao),
-        title: rot,
-        'aria-label': rot,
-      },
-        h(`span.led.estado-${txt(g.estado, 'rodando')}.rail-vivo-led`, { 'aria-hidden': 'true' }),
-        h('span.rail-vivo-info.rail-txt', quemEl, oqueEl),
-      );
-      b.addEventListener('click', (e) => {
-        if (linkMod(e)) return;
-        e.preventDefault();
-        this.fecharGaveta();
-        emitir('abrir-sessao', { sessao: s.sessao, origem: b });
-      });
-      return b;
-    });
-    const resto = ativas.length - vis.length;
-    if (resto > 0) {
-      const btMais = h('a.rail-item.rail-mais-apps', { href: '/conversas' }, `+${resto} em curso`);
-      btMais.addEventListener('click', (e) => {
-        if (linkMod(e)) return;
-        e.preventDefault();
-        this.fecharGaveta();
-        this.aoNavegar('conversas', 'ativas');
-      });
-      vis.push(btMais);
+      const assin = `${estLed}\u0000${quem}\u0000${extras}\u0000${esp ? 1 : 0}\u0000${oque}\u0000${rot}`;
+
+      let rec = this._vivoNos.get(sid);
+      if (!rec) {
+        const led = h(`span.${estLed.split(' ').join('.')}`, { 'aria-hidden': 'true' });
+        const quemEl = h('span.rail-vivo-quem');
+        const oqueEl = h('span.rail-vivo-oque');
+        const b = h('a.rail-item.rail-vivo-item', {
+          href: `/sessoes/${encodeURIComponent(sid)}`,
+          'data-sessao': sid,
+          'data-vivo-sessao': sid,
+          title: rot,
+          'aria-label': rot,
+        },
+          led,
+          h('span.rail-vivo-info.rail-txt', quemEl, oqueEl),
+        );
+        b.addEventListener('click', (e) => {
+          if (linkMod(e)) return;
+          e.preventDefault();
+          this.fecharGaveta();
+          emitir('abrir-sessao', { sessao: sid, origem: b });
+        });
+        rec = { b, led, quemEl, oqueEl, assin: '' };
+        this._vivoNos.set(sid, rec);
+      }
+      if (rec.assin !== assin) {
+        rec.assin = assin;
+        if (rec.led.className !== estLed) rec.led.className = estLed;
+        rec.b.setAttribute('title', rot);
+        rec.b.setAttribute('aria-label', rot);
+        limpar(rec.quemEl,
+          textoComM73('', quem),
+          extras ? h('span.rail-vivo-tag', extras) : null,
+          esp ? h('span.rail-vivo-tag', 'aguardando') : null,
+        );
+        rec.oqueEl.replaceChildren();
+        revelarEm(rec.oqueEl, oque);
+      }
+      desejados.push(rec.b);
     }
-    limpar(this.vivoLista, vis);
+    for (const [k] of this._vivoNos) if (!vistos.has(k)) this._vivoNos.delete(k);
+
+    const resto = ativas.length - desejados.length;
+    if (resto > 0) {
+      const txtMais = `+${resto} em curso`;
+      if (!this._vivoMais) {
+        const btMais = h('a.rail-item.rail-mais-apps', { href: '/conversas' }, txtMais);
+        btMais.addEventListener('click', (e) => {
+          if (linkMod(e)) return;
+          e.preventDefault();
+          this.fecharGaveta();
+          this.aoNavegar('conversas', 'ativas');
+        });
+        this._vivoMais = btMais;
+      } else if (this._vivoMais.textContent !== txtMais) {
+        this._vivoMais.textContent = txtMais;
+      }
+      desejados.push(this._vivoMais);
+    } else {
+      this._vivoMais = null;
+    }
+
+    const pai = this.vivoLista;
+    const desejadoSet = new Set(desejados);
+    for (const f of [...pai.childNodes]) if (!desejadoSet.has(f)) f.remove();
+    if (typeof pai.insertBefore === 'function') {
+      let cursor = pai.firstChild;
+      for (const no of desejados) {
+        if (no === cursor) cursor = cursor.nextSibling;
+        else pai.insertBefore(no, cursor);
+      }
+    } else {
+      const iguais = pai.childNodes.length === desejados.length && desejados.every((n, i) => pai.childNodes[i] === n);
+      if (!iguais) limpar(pai, desejados);
+    }
   }
 
   renderApps() {

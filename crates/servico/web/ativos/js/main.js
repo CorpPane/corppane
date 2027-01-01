@@ -16,10 +16,9 @@ import { recarregarPendentes } from './permissao.js';
 import { Conversa, blocoErro } from './conversa.js';
 import { resolverRaizSessaoId } from './multiAgente.js';
 import { VistaCaixa } from './caixa.js';
-import { VistaConversas, VistaPorTi, cartaoDaOrigem, camposConta } from './vistas.js';
+import { cartaoDaOrigem, camposConta } from './vistas.js';
 import { Sidebar } from './sidebar.js';
 import { GerenciadorAbas, ROTULOS_VISTAS, validarOrigemAppIsolado } from './abas.js';
-import { PainelLateral } from './painelLateral.js';
 import { confirmar, avisar } from './dialogos.js';
 let menuCtxMod = null;
 const garantirMenuContexto = async () => (menuCtxMod ||= await imp(import('./lazy/menuContexto.js')));
@@ -409,15 +408,20 @@ async function carregarOrqEstado() {
   if (orqVoo === ger) return void (orqP = 1);
   clearTimeout(orqAg); orqVoo = ger; orqP = 0;
   try {
-    const { dados } = await api.orqEstado(area, '', '', sinalAreaAtual());
+    const r = await api.orqEstado(area, '', '', sinalAreaAtual());
+    const { dados } = r;
     if (!aindaValido(ger, area)) return;
 
     if (dados === estado.orqEstado && dados.duvidas === estado.orqDuvidas && estado.orqDisponivel) return;
+    const mudou = r.mudou instanceof Set ? r.mudou : new Set(Object.keys(dados || {}));
+    try { Object.defineProperty(dados, 'mudou', { value: mudou, configurable: true, enumerable: false }); } catch {}
     estado.orqEstado = dados;
+    estado.orqMudou = mudou;
     estado.orqDisponivel = true;
     estado.orqDuvidas = Array.isArray(dados.duvidas) ? dados.duvidas : [];
     estado.orqAvisos = Array.isArray(dados.avisos) ? dados.avisos : [];
     emitir('orq-estado', dados);
+    emitir('orq-delta', { dados, mudou });
     emitir('contador', contarPendentes());
   } catch (e) {
     if (e?.name === 'AbortError' || !aindaValido(ger, area)) return;
@@ -747,6 +751,8 @@ async function garantirVistaLazy(chave) {
       aoAbrirApp: abrirApp,
       aoNovoPedido: (texto) => abrirPedidoNaCaixa(texto),
       aoNovaSessao: (_el, no) => abrirDialogoNovaSessao(no),
+      aoRecarregarSessoes: () => carregarSessoes(),
+      aoRecarregarPorTi: () => Promise.allSettled([recarregarPendentes(), carregarOrqEstado()]),
       obterAbas: () => abas,
       aoSair: () => sair(),
       aoMudarTema: (pref) => definirPreferenciaTema(pref),
@@ -1004,16 +1010,18 @@ async function ativarVistaNaAba(aba, _painel = null, push = true) {
   }
 
   if (v === 'caixa' && vistas && vistas.caixa) vistas.caixa.render();
-  else if (v === 'porti' && vistas && vistas.porti) vistas.porti.definirSubvista(aba.subvista || vistas.porti.subvista);
-  else if (v === 'conversas' && vistas && vistas.conversas) {
-    if (aba.subvista) {
-      vistas.conversas.definirSubvista(aba.subvista);
-      aba.subvista = null;
-    } else vistas.conversas.render();
-  } else {
+  else {
     const inst = await garantirVistaLazy(v);
     if (inst) {
-      if (v === 'arquivos' && typeof inst.carregarPasta === 'function' && inst.estadoRaiz === 'ocioso') inst.carregarPasta('', false);
+      if (v === 'porti') {
+        if (porTiN3a && !inst.n3a) await import('./lazy/n3a-porti.js').then((m) => m.ligar(inst), () => {});
+        inst.definirSubvista(aba.subvista || inst.subvista);
+      } else if (v === 'conversas') {
+        if (aba.subvista) {
+          inst.definirSubvista(aba.subvista);
+          aba.subvista = null;
+        } else inst.render();
+      } else if (v === 'arquivos' && typeof inst.carregarPasta === 'function' && inst.estadoRaiz === 'ocioso') inst.carregarPasta('', false);
       else if (aba.subvista && typeof inst.definirSubvista === 'function') inst.definirSubvista(aba.subvista);
       else if (aba.subvista && typeof inst.definirSecao === 'function') inst.definirSecao(aba.subvista);
       else if (typeof inst.render === 'function') inst.render();
@@ -1194,7 +1202,10 @@ async function encerrarSessaoPorId(sessaoId) {
 
 function recarregarVista(vista) {
   if (vista === 'caixa' || vista === 'conversas') carregarSessoes();
-  else if (vista === 'porti' && vistas) vistas.porti.atualizar();
+  else if (vista === 'porti') {
+    if (vistas && vistas.porti) vistas.porti.atualizar();
+    else Promise.allSettled([recarregarPendentes(), carregarOrqEstado()]);
+  }
   else if (vista === 'conexoes') carregarNos();
   else if (vista === 'apps') carregarApps();
   else if (['subir', 'equipe', 'agenda', 'conhecimento'].includes(vista)) carregarOrqEstado();
@@ -1381,7 +1392,30 @@ function atualizarIndicadorNos() {
 let porTiN3a = false;
 function ligarPorTiN3a() {
   porTiN3a = true;
-  if (vistas) import('./lazy/n3a-porti.js').then((m) => vistas && m.ligar(vistas.porti), () => {});
+  if (!vistas) return;
+  Promise.all([garantirVistaLazy('porti'), import('./lazy/n3a-porti.js')]).then(([v, m]) => {
+    if (v && m) m.ligar(v);
+  }, () => {});
+}
+
+let painelLatInst = null;
+let promPainelLat = null;
+function garantirPainelLat() {
+  if (painelLatInst) return Promise.resolve(painelLatInst);
+  if (promPainelLat) return promPainelLat;
+  promPainelLat = imp(import('./lazy/painelLateral.js')).then((m) => {
+    if (!m) return null;
+    const p = (painelLatInst = new m.PainelLateral({
+      aoAbrirSessao: (s, orig) => abrirSessao(s, orig),
+      aoAbrirArquivo: (it, opc) => abrirArquivoVps(it, opc),
+      aoCitarArquivo: (cam) => citarArquivoNaConversa(cam),
+      aoMudarModo: (md) => { if (sidebar) sidebar.marcarAtiva(estado.vista, md); },
+    }));
+    if (p.modo === 'arquivos' && p.arvoreEstado === 'ocioso' && logado()) p.carregarArvore();
+    else if (p.modo !== 'fechado') p.render();
+    return p;
+  }).finally(() => { promPainelLat = null; });
+  return promPainelLat;
 }
 
 function montarVistasBase() {
@@ -1392,10 +1426,8 @@ function montarVistasBase() {
       aoParear: () => iniciarPareamento(),
       aoVerConversas: () => navegar('conversas'),
     }),
-    porti: new VistaPorTi($('vista-porti'), { aoRecarregar: () => Promise.allSettled([recarregarPendentes(), carregarOrqEstado()]) }),
-    conversas: new VistaConversas($('vista-conversas'), { aoRecarregar: () => carregarSessoes(), aoNova: () => abrirDialogoNovaSessao() }),
   };
-  for (const v of Object.values(vistas)) v.render();
+  vistas.caixa.render();
 }
 
 function prepararCasca() {
@@ -1426,12 +1458,30 @@ function prepararCasca() {
     aoNovaAba: () => abas && abas.abrir({ tipo: 'nova', titulo: 'Nova aba' }),
   });
 
-  painelLat = new PainelLateral({
-    aoAbrirSessao: (s, orig) => abrirSessao(s, orig),
-    aoAbrirArquivo: (it, opc) => abrirArquivoVps(it, opc),
-    aoCitarArquivo: (cam) => citarArquivoNaConversa(cam),
-    aoMudarModo: (m) => { if (sidebar) sidebar.marcarAtiva(estado.vista, m); },
-  });
+  const prefLat = lerPref('nucleo.lat');
+  let modoLatPendente = prefLat === 'arquivos' || prefLat === 'conversas' ? prefLat : 'fechado';
+  painelLat = {
+    get modo() { return painelLatInst ? painelLatInst.modo : modoLatPendente; },
+    definirModo(m) {
+      modoLatPendente = m;
+      if (painelLatInst) return painelLatInst.definirModo(m);
+      if (m === 'fechado') return;
+      garantirPainelLat().then((p) => p && p.definirModo(modoLatPendente));
+    },
+    alternar(preferido = 'conversas') {
+      if (painelLatInst) return painelLatInst.alternar(preferido);
+      const prox = modoLatPendente === 'fechado' ? preferido : 'fechado';
+      modoLatPendente = prox;
+      garantirPainelLat().then((p) => {
+        if (!p) return;
+        p.definirModo(modoLatPendente);
+        if (sidebar) sidebar.marcarAtiva(estado.vista, p.modo);
+      });
+    },
+    expandirPasta(c) { garantirPainelLat().then((p) => p && p.expandirPasta(c)); },
+    carregarArvore(c = '') { garantirPainelLat().then((p) => p && p.carregarArvore(c)); },
+  };
+  if (modoLatPendente !== 'fechado') garantirPainelLat();
 
   abas = new GerenciadorAbas({
     aoAtivar: (aba, painel, push) => ativarVistaNaAba(aba, painel, push),

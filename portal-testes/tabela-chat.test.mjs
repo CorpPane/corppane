@@ -15,7 +15,7 @@ let T;
 
 before(async () => {
   desinstalar = instalarDomFalso();
-  F = await import(js('formatar.js'));
+  F = await import(js('lazy/formatar.js'));
   T = await import(js('lazy/n3a-tabela-chat.js'));
 });
 
@@ -252,7 +252,7 @@ describe('#105381 · onde a tabela entra', () => {
     assert.doesNotMatch(conv, /return frag\.textContent;/, 'a cópia não gruda mais o trecho numa linha só');
     const css = readFileSync(js('../css/lazy/n3a.css'), 'utf8');
     assert.match(css, /\.md-tabela-chat \.md-tabela \{ display: table; width: 100%;/, 'vence o `.prosa table { display: block }` do config.css');
-    const formatar = readFileSync(js('formatar.js'), 'utf8');
+    const formatar = readFileSync(js('lazy/formatar.js'), 'utf8');
     assert.doesNotMatch(formatar, /tabela|<table|'table'/i, 'nada no pacote inicial (orçamento C-33)');
   });
 });

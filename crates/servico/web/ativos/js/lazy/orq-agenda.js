@@ -19,6 +19,7 @@ import {
 import { abrirDialogoGastoTarefaModal } from './gasto-dialogo.js';
 import * as N3 from './n3b-agenda.js';
 import { garantirCss } from './n3b-base.js';
+import { capturarDetalhesAbertos, restaurarDetalhesAbertos } from './dom-patch.js';
 
 export const SUBVISTAS_AGENDA = [
   ['tarefas', 'Tarefas'],
@@ -1389,6 +1390,7 @@ export class VistaAgenda {
       return;
     }
     const foco = this._capturarFoco();
+    const abertos = capturarDetalhesAbertos(this.corpo);
     let conteudo;
     if (this.subvista === 'tarefas') conteudo = this.renderTarefas();
     else if (this.subvista === 'agendados') conteudo = this.renderAgendados();
@@ -1396,6 +1398,7 @@ export class VistaAgenda {
     else if (this.subvista === 'scripts') conteudo = this.renderRotinasOuScripts(true);
     else conteudo = this.renderGatilhos();
     limpar(this.corpo, conteudo);
+    restaurarDetalhesAbertos(this.corpo, abertos);
     this._restaurarFoco(foco);
   }
 }

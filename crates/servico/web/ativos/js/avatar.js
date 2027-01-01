@@ -442,17 +442,30 @@ function observador() {
       }
       visiveis.add(av);
 
-      if (av.geracao !== geracao) pintar(av, av.estatico ? 0 : quadroAtual());
+      if (av.geracao !== geracao) pintar(av, precisaAnimar(av) ? quadroAtual() : 0);
     }
     if (temAnimadoVisivel()) garantirLoop();
-    else if (!visiveis.size) pararLoop();
+    else pararLoop();
   });
   return io;
 }
 
-function temAnimadoVisivel() {
+const precisaAnimar = (av) => !av.estatico && av.estado === 'trabalhando';
+
+function podarVisiveis() {
   for (const av of visiveis) {
-    if (!av.estatico && av.canvas.isConnected && !oculto(av.canvas)) return true;
+    if (av.canvas.isConnected) av.conectadoJa = true;
+    else if (av.conectadoJa) {
+      visiveis.delete(av);
+      av.visivel = false;
+    }
+  }
+}
+
+function temAnimadoVisivel() {
+  podarVisiveis();
+  for (const av of visiveis) {
+    if (precisaAnimar(av) && !oculto(av.canvas)) return true;
   }
   return false;
 }
@@ -493,7 +506,7 @@ function tique() {
       av.visivel = false;
       continue;
     }
-    if (av.estatico || oculto(av.canvas)) continue; // estático ou sob [hidden]: 0 repaint
+    if (!precisaAnimar(av) || oculto(av.canvas)) continue; // parado, estático ou sob [hidden]: 0 repaint
     pintar(av, quadro);
     pintados++;
   }
@@ -505,6 +518,7 @@ function tique() {
 function garantirLoop() {
   if (timer || movimentoReduzido() || documentoOculto() || !temAnimadoVisivel()) return;
   timer = setInterval(tique, 84);
+  if (timer && typeof timer.unref === 'function') timer.unref();
 }
 function pararLoop() {
   if (timer) clearInterval(timer);
@@ -514,14 +528,15 @@ function pararLoop() {
 export function repintarTodos() {
   geracao++;
   const q = quadroAtual();
-  for (const av of io ? visiveis : vivos) pintar(av, av.estatico ? 0 : q);
+  for (const av of io ? visiveis : vivos) pintar(av, precisaAnimar(av) ? q : 0);
   if (movimentoReduzido() || documentoOculto() || !temAnimadoVisivel()) pararLoop();
   else garantirLoop();
 }
 
 export function estatisticasAvatares() {
+  podarVisiveis();
   let animadosVisiveis = 0;
-  for (const av of visiveis) if (!av.estatico && av.canvas.isConnected && !oculto(av.canvas)) animadosVisiveis++;
+  for (const av of visiveis) if (precisaAnimar(av) && !oculto(av.canvas)) animadosVisiveis++;
   return { vivos: vivos.size, visiveis: visiveis.size, animadosVisiveis, loop: !!timer, quadro, observador: !!io, mestres: mestres.size, desenhosMestre, pausado: Date.now() < pausaAte };
 }
 
@@ -570,14 +585,14 @@ export function criarAvatar(id, estadoSessao, tamanho = 'm', rotulo, opcoes = {}
   if (ctx) ctx.imageSmoothingEnabled = false;
   const estatico = !!(opcoes && opcoes.animar === false);
   const semSelo = !!(opcoes && opcoes.semSelo === true);
-  const av = { canvas, ctx, ap, tamanho: tam, dim, estado: 'pronto', estatico, semSelo, visivel: false, criadoEm: Date.now(), quadro: -1, geracao: -1 };
+  const av = { canvas, ctx, ap, tamanho: tam, dim, estado: 'pronto', estatico, semSelo, visivel: false, conectadoJa: false, criadoEm: Date.now(), quadro: -1, geracao: -1 };
   if (typeof canvas.addEventListener === 'function') {
-    canvas.addEventListener('contextrestored', () => pintar(av, av.estatico ? 0 : quadroAtual()));
+    canvas.addEventListener('contextrestored', () => pintar(av, precisaAnimar(av) ? quadroAtual() : 0));
   }
   casulo._av = av;
   registrar(av);
   definirEstadoAvatar(casulo, estadoSessao, opcoes);
-  if (!av.estatico) garantirLoop();
+  if (precisaAnimar(av)) garantirLoop();
   return casulo;
 }
 
@@ -616,9 +631,14 @@ export function definirEstadoAvatar(casulo, estadoSessao, opcoes) {
     }
     pres.className = `ag-presenca est-${av.estado}`;
   }
-  pintar(av, av.estatico ? 0 : quadroAtual());
-  if (!av.estatico && av.visivel) garantirLoop();
-  else if (av.estatico && !temAnimadoVisivel()) pararLoop();
+  if (!io && av.canvas.isConnected) {
+    av.conectadoJa = true;
+    av.visivel = true;
+    visiveis.add(av);
+  }
+  pintar(av, precisaAnimar(av) ? quadroAtual() : 0);
+  if (precisaAnimar(av) && av.visivel) garantirLoop();
+  else if (!temAnimadoVisivel()) pararLoop();
 }
 
 export function reviverAvataresEm(raiz) {
@@ -632,8 +652,8 @@ export function reviverAvataresEm(raiz) {
         av.criadoEm = Date.now();
         registrar(av);
       }
-      pintar(av, av.estatico ? 0 : quadroAtual());
-      if (!av.estatico && av.visivel) garantirLoop();
+      pintar(av, precisaAnimar(av) ? quadroAtual() : 0);
+      if (precisaAnimar(av) && av.visivel) garantirLoop();
     }
   }
 }

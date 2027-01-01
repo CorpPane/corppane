@@ -20,7 +20,7 @@ let E;
 
 before(async () => {
   desinstalar = instalarDomFalso();
-  F = await import(js('formatar.js'));
+  F = await import(js('lazy/formatar.js'));
   M = await import(js('lazy/n3a-markdown-chat.js'));
   C = await import(js('lazy/n3a-conversa.js'));
   E = await import(js('estado.js'));
@@ -300,7 +300,7 @@ describe('#105544 · ligado na Conversa', () => {
     const iMd = src.indexOf('ligarMarkdownChat(c);');
     const iCam = src.indexOf('ligarCaminhosCurtos(c);');
     assert.ok(iMd > 0 && iCam > iMd, 'ligarMarkdownChat(c) antes de ligarCaminhosCurtos(c)');
-    const formatar = readFileSync(js('formatar.js'), 'utf8');
+    const formatar = readFileSync(js('lazy/formatar.js'), 'utf8');
     assert.ok(!formatar.includes('n3a-markdown-chat'), 'Faixa 1 intacta');
   });
 });
