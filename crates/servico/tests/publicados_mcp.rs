@@ -216,24 +216,29 @@ async fn mcp_publicados_lista_e_apaga_time_sem_confirmacao_e_preserva_area() {
 
     // 2. Insere sessão e bilhete ativos em estudo-aovivo para provar revogação ao apagar.
     let agora = servico::util::agora_unix();
+    let sess_hash = "a".repeat(64);
+    let bilh_hash = "b".repeat(64);
     sqlx::query(
-        "INSERT INTO apps_sessoes (id, tipo_alvo, alvo_slug, pessoa, origem_tipo, sessao_origem_ref, \
-         token_hash, epoca_seguranca, criado_em, expira_em) \
-         VALUES ('sess-pub-1', 'publicado', 'estudo-aovivo', 'ana', 'web', 'h-web', \
-         'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, ?1, ?2)",
+        "INSERT INTO apps_sessoes (sessao_hash, tipo_alvo, alvo_slug, host_exato, pessoa, \
+         origem_tipo, sessao_origem_ref, modo_embutido, versao_seguranca, criado_em, \
+         ultimo_uso_em, expira_em) \
+         VALUES (?1, 'publicado', 'estudo-aovivo', 'estudo-aovivo.pub.exemplo-pub.invalid', \
+         'ana', 'web', 'sessao-web-origem-0001', 0, 1, ?2, ?2, ?3)",
     )
+    .bind(&sess_hash)
     .bind(agora)
     .bind(agora + 3600)
     .execute(a.nucleo.pool_nucleo())
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO bilhetes_app (id, tipo_alvo, alvo_slug, host_exato_destino, caminho_relativo, \
-         pessoa, origem_tipo, sessao_origem_ref, modo_embutido, origem_fragmento, \
-         epoca_seguranca, emitido_em, expira_em) \
-         VALUES ('bilh-pub-1', 'publicado', 'estudo-aovivo', 'estudo-aovivo.pub.exemplo-pub.invalid', '/', \
-         'ana', 'web', 'h-web', 0, 0, 1, ?1, ?2)",
+        "INSERT INTO bilhetes_app (bilhete_hash, tipo_alvo, alvo_slug, host_exato_destino, \
+         caminho_relativo, pessoa, origem_tipo, sessao_origem_ref, modo_embutido, \
+         origem_fragmento, versao_seguranca, criado_em, expira_em) \
+         VALUES (?1, 'publicado', 'estudo-aovivo', 'estudo-aovivo.pub.exemplo-pub.invalid', '/', \
+         'ana', 'web', 'sessao-web-origem-0001', 0, 0, 1, ?2, ?3)",
     )
+    .bind(&bilh_hash)
     .bind(agora)
     .bind(agora + 60)
     .execute(a.nucleo.pool_nucleo())
@@ -282,15 +287,17 @@ async fn mcp_publicados_lista_e_apaga_time_sem_confirmacao_e_preserva_area() {
     );
     // Sessão e bilhete revogados.
     let sess_rev: Option<i64> = sqlx::query_scalar(
-        "SELECT revogada_em FROM apps_sessoes WHERE id = 'sess-pub-1'",
+        "SELECT revogada_em FROM apps_sessoes WHERE sessao_hash = ?1",
     )
+    .bind(&sess_hash)
     .fetch_one(a.nucleo.pool_nucleo())
     .await
     .unwrap();
     assert!(sess_rev.is_some());
     let bilh_rev: Option<i64> = sqlx::query_scalar(
-        "SELECT revogado_em FROM bilhetes_app WHERE id = 'bilh-pub-1'",
+        "SELECT revogado_em FROM bilhetes_app WHERE bilhete_hash = ?1",
     )
+    .bind(&bilh_hash)
     .fetch_one(a.nucleo.pool_nucleo())
     .await
     .unwrap();
