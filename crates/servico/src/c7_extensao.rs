@@ -509,15 +509,6 @@ pub(crate) async fn manutencao(
     nucleo: &NucleoDominio,
     agora_ms: i64,
 ) -> Vec<(String, u64)> {
-    if let Some(limpa_em) = c.ajuda_limpa_em
-        && limpa_em > 0
-    {
-        let _ = x
-            .nucleo
-            .chrome
-            .confirmar_ajuda_pronta_pela_extensao(x.sessao.id, limpa_em)
-            .await;
-    }
     let cfg = &srv.cfg.cadernos.c7_extensao;
     let agora = agora_ms / 1000;
     let mut contas: Vec<(String, u64)> = Vec::new();
@@ -1994,15 +1985,6 @@ async fn responder_comando(
 ) -> Res {
     let x = extensao(&srv, &uri, &cab).await?;
     let id = id_numerico(&id, "id")?;
-    if let Some(limpa_em) = c.ajuda_limpa_em
-        && limpa_em > 0
-    {
-        let _ = x
-            .nucleo
-            .chrome
-            .confirmar_ajuda_pronta_pela_extensao(x.sessao.id, limpa_em)
-            .await;
-    }
     let cfg = &srv.cfg.cadernos.c7_extensao;
     if corpo.len() > cfg.resposta_max_bytes {
         return Err(grande_demais("Resposta do comando acima do limite."));
