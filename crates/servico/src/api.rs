@@ -3320,6 +3320,11 @@ async fn enviar_na_sessao_com(
     // M11 (revisão R1) / C10-24.2 / C6-20.2: se `retornar_a_primaria = 1` e a conversa
     // estava em `contingencia`, tenta devolver à conta primária antes de enviar (sob `_trava_sessao`).
     crate::agentes_limites::tentar_retornar_a_primaria_antes_de_enviar(srv, s, &a.pessoa).await;
+    // Se uma troca de conta (preventiva, retorno à primária ou manual) renovou a sessão ACP,
+    // anexa o histórico recente da conversa ao primeiro envio para evitar amnésia.
+    let injetou_continuidade =
+        crate::agentes_limites::aplicar_continuidade_pendente_no_envio(srv, s, &no, &mut dados)
+            .await;
     let mut criados_no_no: Vec<String> = Vec::new();
     // Anexos por referência (`anexos_ids`, ids de upload concluído): só de pessoa e só mídia
     // dela. O arquivo é entregue ao nó (`sessao.anexo_gravar`) e entra no pedido como
@@ -3390,6 +3395,9 @@ async fn enviar_na_sessao_com(
             return Err(r);
         }
     };
+    if injetou_continuidade {
+        crate::agentes_limites::limpar_continuidade_pendente_sessao(srv, s);
+    }
     if mudou_modo {
         registrar_troca_modo_efetivada(
             srv,
@@ -3643,6 +3651,7 @@ pub(crate) async fn comando_fila(
                 &srv, &s, &a.pessoa,
             )
             .await;
+            crate::agentes_limites::injetar_continuidade_antes_de_soltar_fila(&srv, &s, &no).await;
         }
     }
     let mut dados = json!({"sessao": s});
@@ -3769,6 +3778,7 @@ pub(crate) async fn soltar_fila_pelo_operador(
     } else {
         let _ = crate::agentes_limites::assegurar_conta_saudavel_antes_de_enviar(srv, s, &a.pessoa)
             .await;
+        crate::agentes_limites::injetar_continuidade_antes_de_soltar_fila(srv, s, &no).await;
     }
     let dados = json!({ "sessao": s });
     let cab = HeaderMap::new();
