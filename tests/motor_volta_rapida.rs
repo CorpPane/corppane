@@ -87,6 +87,8 @@ fn config_teste() -> Config {
     cfg.degrau1_bytes = u64::MAX / 4;
     cfg.degrau2_bytes = u64::MAX / 2;
     cfg.teto_registro_bytes = u64::MAX / 2;
+    cfg.teto_confirmados_bytes = u64::MAX / 2;
+    cfg.teto_saidas_bytes = u64::MAX / 2;
     cfg.reserva_disco_bytes = 0;
     cfg
 }
