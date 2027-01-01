@@ -7403,61 +7403,67 @@ impl ServicoRegras {
         let n_emails = emails_ordenados.len();
 
         // BF-25: filtrar pessoa/área no SQL ANTES do LIMIT em conversas, itens, dúvidas e agendados.
-        // Conversas da área (janela 400)
-        let sql_convs = format!(
-            "SELECT c.* FROM conversas c \
-              WHERE c.email IN ({}) \
+        // Conversas da área (janela 400). Consulta por igualdade (`c.email = ?1`) por pessoa
+        // permite ao SQLite usar `idx_conversas_email_ativ` sem `USE TEMP B-TREE FOR ORDER BY`
+        // mesmo em área compartilhada com 2+ e-mails.
+        let sql_convs = "SELECT c.* FROM conversas c \
+              WHERE c.email = ?1 \
                 AND NOT EXISTS ( \
                     SELECT 1 FROM conversas_origem_app coa \
                      WHERE coa.conversa_id = c.id AND coa.oculta != 0 \
                 ) \
-                AND (CASE WHEN c.area_trabalho = '' THEN ?{} ELSE c.area_trabalho END) = ?{} \
-                AND (c.email = ?{} OR (c.orquestrada != 0 AND c.estado != 'arquivada')) \
-              ORDER BY coalesce(c.ultima_atividade, c.criado_em) DESC LIMIT 400",
-            in_emails(1),
-            n_emails + 1,
-            n_emails + 2,
-            n_emails + 3,
-        );
-        let mut q_convs = sqlx::query(&sql_convs);
+                AND (CASE WHEN c.area_trabalho = '' THEN ?2 ELSE c.area_trabalho END) = ?3 \
+                AND (c.email = ?4 OR (c.orquestrada != 0 AND c.estado != 'arquivada')) \
+              ORDER BY coalesce(c.ultima_atividade, c.criado_em) DESC LIMIT 400";
+        let mut candidatas_convs: Vec<(ConversaDados, Option<i64>)> = Vec::new();
         for em in &emails_ordenados {
-            q_convs = q_convs.bind(*em);
+            let conv_rows = sqlx::query(sql_convs)
+                .bind(*em)
+                .bind(&self.cfg.area_casa)
+                .bind(&area)
+                .bind(&email)
+                .fetch_all(&self.nucleo)
+                .await
+                .map_err(|e| Recusa::erro_interno(format!("Falha ao carregar conversas: {e}")))?;
+            for r in conv_rows {
+                let c = mapear_conversa(&r)?;
+                if !emails_permitidos.contains(&c.email) {
+                    continue;
+                }
+                if self.area_efetiva(&c.area_trabalho) != area {
+                    continue;
+                }
+                if c.email != email && (!c.orquestrada || c.estado == "arquivada") {
+                    continue;
+                }
+                let rid = col_req::<String>(&r, "ultimo_checkpoint")
+                    .ok()
+                    .as_deref()
+                    .and_then(ler_checkpoint_bastao)
+                    .and_then(|cp| cp.recuperada_de_id);
+                candidatas_convs.push((c, rid));
+            }
         }
-        let conv_rows = q_convs
-            .bind(&self.cfg.area_casa)
-            .bind(&area)
-            .bind(&email)
-            .fetch_all(&self.nucleo)
-            .await
-            .map_err(|e| Recusa::erro_interno(format!("Falha ao carregar conversas: {e}")))?;
-        let mut convs = Vec::new();
-        let mut por_id: HashMap<i64, ConversaDados> = HashMap::new();
+        if emails_ordenados.len() > 1 {
+            candidatas_convs.sort_by_key(|(c, _)| {
+                (
+                    std::cmp::Reverse(c.ultima_atividade.unwrap_or(c.criado_em)),
+                    std::cmp::Reverse(c.id),
+                )
+            });
+        }
+        candidatas_convs.truncate(400);
+        let mut convs = Vec::with_capacity(candidatas_convs.len());
+        let mut por_id: HashMap<i64, ConversaDados> =
+            HashMap::with_capacity(candidatas_convs.len());
         // Fatia R: de qual conversa cada uma recebeu o bastão (`ultimo_checkpoint`).
         let mut recuperada_de: HashMap<i64, i64> = HashMap::new();
-        for r in conv_rows {
-            let c = mapear_conversa(&r)?;
-            if let Some(rid) = col_req::<String>(&r, "ultimo_checkpoint")
-                .ok()
-                .as_deref()
-                .and_then(ler_checkpoint_bastao)
-                .and_then(|cp| cp.recuperada_de_id)
-            {
+        for (c, rid) in candidatas_convs {
+            if let Some(rid) = rid {
                 recuperada_de.insert(c.id, rid);
-            }
-            if !emails_permitidos.contains(&c.email) {
-                continue;
-            }
-            if self.area_efetiva(&c.area_trabalho) != area {
-                continue;
-            }
-            if c.email != email && (!c.orquestrada || c.estado == "arquivada") {
-                continue;
             }
             por_id.insert(c.id, c.clone());
             convs.push(c);
-            if convs.len() >= 400 {
-                break;
-            }
         }
 
         // Itens manuais e de app com chat visível (até 200); chats ocultos de app ficam fora da Caixa
@@ -7524,8 +7530,9 @@ impl ServicoRegras {
         // Dúvidas (até 60). Leo: a aberta ou respondida sempre entra, mesmo antiga; as já
         // entregues ou descartadas só completam o resto (até 12), para não empurrarem para fora
         // da tela a dúvida que ainda espera a pessoa (nem inflar `/api/orq/estado` com histórico).
-        // Duas consultas indexadas (`idx_duvidas_email_estado_id` e `idx_duvidas_email_id`) evitam
-        // `USE TEMP B-TREE FOR ORDER BY` sobre todas as dúvidas históricas da pessoa.
+        // Consultas por igualdade (`d.email = ?` e `d.estado = ?`) usam `idx_duvidas_email_estado_id`
+        // e `idx_duvidas_email_id` sem `USE TEMP B-TREE FOR ORDER BY` (inclusive com 2+ e-mails) e
+        // sem varrer dúvidas encerradas ao buscar ativas.
         let filtro_area_duv = format!(
             "( \
                 (d.origem != '' AND (CASE WHEN d.area_trabalho = '' THEN ?{casa} ELSE d.area_trabalho END) = ?{area}) \
@@ -7544,89 +7551,108 @@ impl ServicoRegras {
         );
         let sql_duv_ativas = format!(
             "SELECT d.* FROM duvidas d \
-              WHERE d.email IN ({emails}) \
-                AND d.estado IN ('aberta', 'respondida') \
+              WHERE d.email = ?{p_em} \
+                AND d.estado = ?{p_est} \
                 AND {filtro_area_duv} \
               ORDER BY d.id DESC \
               LIMIT 300",
-            emails = in_emails(1),
+            p_em = n_emails + 4,
+            p_est = n_emails + 5,
         );
-        let mut q_duv_ativas = sqlx::query(&sql_duv_ativas);
-        for em in &emails_ordenados {
-            q_duv_ativas = q_duv_ativas.bind(*em);
-        }
-        let duv_ativas_rows = q_duv_ativas
-            .bind(&self.cfg.area_casa)
-            .bind(&area)
-            .bind(&email)
-            .fetch_all(&self.nucleo)
-            .await
-            .map_err(|e| Recusa::erro_interno(format!("Falha ao carregar dúvidas ativas: {e}")))?;
 
         let mut duvs = Vec::new();
-        for r in duv_ativas_rows {
-            let d = mapear_duvida(&r)?;
-            if !emails_permitidos.contains(&d.email) {
-                continue;
-            }
-            let ok_area = if !d.origem.is_empty() {
-                self.area_efetiva(&d.area_trabalho) == area
-            } else {
-                por_id.contains_key(&d.conversa_id)
-            };
-            if ok_area {
-                duvs.push(d);
-                if duvs.len() >= 60 {
-                    break;
+        for em in &emails_ordenados {
+            for estado_ativo in ["aberta", "respondida"] {
+                let mut q_duv_ativas = sqlx::query(&sql_duv_ativas);
+                for ep in &emails_ordenados {
+                    q_duv_ativas = q_duv_ativas.bind(*ep);
+                }
+                let duv_ativas_rows = q_duv_ativas
+                    .bind(&self.cfg.area_casa)
+                    .bind(&area)
+                    .bind(&email)
+                    .bind(*em)
+                    .bind(estado_ativo)
+                    .fetch_all(&self.nucleo)
+                    .await
+                    .map_err(|e| {
+                        Recusa::erro_interno(format!("Falha ao carregar dúvidas ativas: {e}"))
+                    })?;
+                let mut coletadas = 0usize;
+                for r in duv_ativas_rows {
+                    let d = mapear_duvida(&r)?;
+                    if !emails_permitidos.contains(&d.email) {
+                        continue;
+                    }
+                    let ok_area = if !d.origem.is_empty() {
+                        self.area_efetiva(&d.area_trabalho) == area
+                    } else {
+                        por_id.contains_key(&d.conversa_id)
+                    };
+                    if ok_area {
+                        duvs.push(d);
+                        coletadas += 1;
+                        if coletadas >= 60 {
+                            break;
+                        }
+                    }
                 }
             }
         }
+        duvs.sort_by_key(|d| std::cmp::Reverse(d.id));
+        duvs.truncate(60);
 
         if duvs.len() < 60 {
             let sql_duv_enc = format!(
                 "SELECT d.* FROM duvidas d \
-                  WHERE d.email IN ({emails}) \
+                  WHERE d.email = ?{p_em} \
                     AND d.estado NOT IN ('aberta', 'respondida') \
                     AND {filtro_area_duv} \
                   ORDER BY d.id DESC \
                   LIMIT 120",
-                emails = in_emails(1),
+                p_em = n_emails + 4,
             );
-            let mut q_duv_enc = sqlx::query(&sql_duv_enc);
+            let mut encerradas = Vec::new();
             for em in &emails_ordenados {
-                q_duv_enc = q_duv_enc.bind(*em);
-            }
-            let duv_enc_rows = q_duv_enc
-                .bind(&self.cfg.area_casa)
-                .bind(&area)
-                .bind(&email)
-                .fetch_all(&self.nucleo)
-                .await
-                .map_err(|e| {
-                    Recusa::erro_interno(format!("Falha ao carregar dúvidas encerradas: {e}"))
-                })?;
-            let mut encerradas_qtd = 0usize;
-            for r in duv_enc_rows {
-                let d = mapear_duvida(&r)?;
-                if !emails_permitidos.contains(&d.email) {
-                    continue;
+                let mut q_duv_enc = sqlx::query(&sql_duv_enc);
+                for ep in &emails_ordenados {
+                    q_duv_enc = q_duv_enc.bind(*ep);
                 }
-                let ok_area = if !d.origem.is_empty() {
-                    self.area_efetiva(&d.area_trabalho) == area
-                } else {
-                    por_id.contains_key(&d.conversa_id)
-                };
-                if ok_area {
-                    if encerradas_qtd >= 12 {
-                        break;
+                let duv_enc_rows = q_duv_enc
+                    .bind(&self.cfg.area_casa)
+                    .bind(&area)
+                    .bind(&email)
+                    .bind(*em)
+                    .fetch_all(&self.nucleo)
+                    .await
+                    .map_err(|e| {
+                        Recusa::erro_interno(format!("Falha ao carregar dúvidas encerradas: {e}"))
+                    })?;
+                let mut encerradas_em = 0usize;
+                for r in duv_enc_rows {
+                    let d = mapear_duvida(&r)?;
+                    if !emails_permitidos.contains(&d.email) {
+                        continue;
                     }
-                    encerradas_qtd += 1;
-                    duvs.push(d);
-                    if duvs.len() >= 60 {
-                        break;
+                    let ok_area = if !d.origem.is_empty() {
+                        self.area_efetiva(&d.area_trabalho) == area
+                    } else {
+                        por_id.contains_key(&d.conversa_id)
+                    };
+                    if ok_area {
+                        encerradas.push(d);
+                        encerradas_em += 1;
+                        if encerradas_em >= 12 {
+                            break;
+                        }
                     }
                 }
             }
+            if emails_ordenados.len() > 1 {
+                encerradas.sort_by_key(|d| std::cmp::Reverse(d.id));
+            }
+            let limite_enc = 12usize.min(60usize.saturating_sub(duvs.len()));
+            duvs.extend(encerradas.into_iter().take(limite_enc));
         }
         // A ordem de sempre na saída: da mais nova para a mais antiga.
         duvs.sort_by_key(|d| std::cmp::Reverse(d.id));

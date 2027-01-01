@@ -1191,6 +1191,15 @@ async fn t03_orq_estado_coalescing_enriquecimento_subarvore_e_read_after_write()
     )
     .execute(pool)
     .await?;
+    sqlx::query(
+        "INSERT INTO servico_meta (chave, valor_json, atualizado_em) \
+         VALUES ('ultimo_evento_id', '9001', ?1), \
+                ('eventos_registro_cursor', '{\"ultimo_id\":9001}', ?1) \
+         ON CONFLICT(chave) DO UPDATE SET valor_json = excluded.valor_json, atualizado_em = excluded.atualizado_em",
+    )
+    .bind(agora / 1000 + 2)
+    .execute(pool)
+    .await?;
 
     let r_304_ruido = http_req(
         amb.porta,

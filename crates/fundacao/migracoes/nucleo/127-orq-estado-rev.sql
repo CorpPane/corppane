@@ -284,13 +284,23 @@ CREATE TRIGGER IF NOT EXISTS trg_orq_rev_benchmarks_del AFTER DELETE ON benchmar
     UPDATE orq_estado_rev SET rev = rev + 1 WHERE escopo = 'gasto';
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_orq_rev_servico_meta_ins AFTER INSERT ON servico_meta BEGIN
+-- `servico_meta` recebe escritas frequentes de cursores operacionais (`ultimo_evento_id`,
+-- `eventos_registro_cursor`); apenas as chaves de calibração de gasto semanal afetam `/api/orq/estado`.
+CREATE TRIGGER IF NOT EXISTS trg_orq_rev_servico_meta_ins AFTER INSERT ON servico_meta
+WHEN NEW.chave IN ('gasto_semanal_20x', 'gasto_turno_fim_em_desde')
+BEGIN
     UPDATE orq_estado_rev SET rev = rev + 1 WHERE escopo = 'gasto';
 END;
-CREATE TRIGGER IF NOT EXISTS trg_orq_rev_servico_meta_upd AFTER UPDATE ON servico_meta BEGIN
+CREATE TRIGGER IF NOT EXISTS trg_orq_rev_servico_meta_upd AFTER UPDATE ON servico_meta
+WHEN (NEW.chave IN ('gasto_semanal_20x', 'gasto_turno_fim_em_desde')
+      OR OLD.chave IN ('gasto_semanal_20x', 'gasto_turno_fim_em_desde'))
+  AND (NEW.chave != OLD.chave OR NEW.valor_json != OLD.valor_json)
+BEGIN
     UPDATE orq_estado_rev SET rev = rev + 1 WHERE escopo = 'gasto';
 END;
-CREATE TRIGGER IF NOT EXISTS trg_orq_rev_servico_meta_del AFTER DELETE ON servico_meta BEGIN
+CREATE TRIGGER IF NOT EXISTS trg_orq_rev_servico_meta_del AFTER DELETE ON servico_meta
+WHEN OLD.chave IN ('gasto_semanal_20x', 'gasto_turno_fim_em_desde')
+BEGIN
     UPDATE orq_estado_rev SET rev = rev + 1 WHERE escopo = 'gasto';
 END;
 

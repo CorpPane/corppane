@@ -8963,6 +8963,15 @@ mod testes_estado_orq_incremental {
         )
         .execute(dom.pool_nucleo())
         .await?;
+        sqlx::query(
+            "INSERT INTO servico_meta (chave, valor_json, atualizado_em) \
+             VALUES ('ultimo_evento_id', '500', ?1), \
+                    ('eventos_registro_cursor', '{\"ultimo_id\":500}', ?1) \
+             ON CONFLICT(chave) DO UPDATE SET valor_json = excluded.valor_json, atualizado_em = excluded.atualizado_em",
+        )
+        .bind(t0 / 1000)
+        .execute(dom.pool_nucleo())
+        .await?;
 
         // 3) `If-None-Match` continua devolvendo 304 SEM recomputar (`execucoes == 1`).
         let d2 = Arc::clone(&dom);

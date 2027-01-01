@@ -249,12 +249,19 @@ async fn migracao_127_orq_estado_rev_triggers_e_planos_sem_temp_btree() -> Res {
         .ok_or("sentinela 127 ausente")?;
     assert!(sentinela_presente(pool, sent).await?);
 
-    // 1) Planos de consulta sem B-tree temporária em `conversas` e `duvidas`.
+    // 1) Planos de consulta reais de `regras.rs` (inclusive com 2 e-mails no filtro de área)
+    //    sem B-tree temporária em `conversas` e `duvidas`.
     let pl_conv = detalhes(
         sqlx::query(
             "EXPLAIN QUERY PLAN \
-             SELECT c.id FROM conversas c \
+             SELECT c.* FROM conversas c \
              WHERE c.email = 'leo@exemplo.test' \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM conversas_origem_app coa \
+                    WHERE coa.conversa_id = c.id AND coa.oculta != 0 \
+               ) \
+               AND (CASE WHEN c.area_trabalho = '' THEN 'trabalho' ELSE c.area_trabalho END) = 'trabalho' \
+               AND (c.email = 'leo@exemplo.test' OR (c.orquestrada != 0 AND c.estado != 'arquivada')) \
              ORDER BY coalesce(c.ultima_atividade, c.criado_em) DESC LIMIT 400",
         )
         .fetch_all(pool)
@@ -272,9 +279,19 @@ async fn migracao_127_orq_estado_rev_triggers_e_planos_sem_temp_btree() -> Res {
     let pl_duv_at = detalhes(
         sqlx::query(
             "EXPLAIN QUERY PLAN \
-             SELECT d.id FROM duvidas d \
+             SELECT d.* FROM duvidas d \
              WHERE d.email = 'leo@exemplo.test' AND d.estado = 'aberta' \
-             ORDER BY d.id DESC LIMIT 60",
+               AND ( \
+                   (d.origem != '' AND (CASE WHEN d.area_trabalho = '' THEN 'trabalho' ELSE d.area_trabalho END) = 'trabalho') \
+                   OR (d.origem = '' AND EXISTS ( \
+                       SELECT 1 FROM conversas c \
+                        WHERE c.id = d.conversa_id \
+                          AND c.email IN ('leo@exemplo.test', 'bia@exemplo.test') \
+                          AND (CASE WHEN c.area_trabalho = '' THEN 'trabalho' ELSE c.area_trabalho END) = 'trabalho' \
+                          AND (c.email = 'leo@exemplo.test' OR (c.orquestrada != 0 AND c.estado != 'arquivada')) \
+                   )) \
+               ) \
+             ORDER BY d.id DESC LIMIT 300",
         )
         .fetch_all(pool)
         .await?,
@@ -291,8 +308,18 @@ async fn migracao_127_orq_estado_rev_triggers_e_planos_sem_temp_btree() -> Res {
     let pl_duv_enc = detalhes(
         sqlx::query(
             "EXPLAIN QUERY PLAN \
-             SELECT d.id FROM duvidas d \
+             SELECT d.* FROM duvidas d \
              WHERE d.email = 'leo@exemplo.test' AND d.estado NOT IN ('aberta', 'respondida') \
+               AND ( \
+                   (d.origem != '' AND (CASE WHEN d.area_trabalho = '' THEN 'trabalho' ELSE d.area_trabalho END) = 'trabalho') \
+                   OR (d.origem = '' AND EXISTS ( \
+                       SELECT 1 FROM conversas c \
+                        WHERE c.id = d.conversa_id \
+                          AND c.email IN ('leo@exemplo.test', 'bia@exemplo.test') \
+                          AND (CASE WHEN c.area_trabalho = '' THEN 'trabalho' ELSE c.area_trabalho END) = 'trabalho' \
+                          AND (c.email = 'leo@exemplo.test' OR (c.orquestrada != 0 AND c.estado != 'arquivada')) \
+                   )) \
+               ) \
              ORDER BY d.id DESC LIMIT 120",
         )
         .fetch_all(pool)
@@ -322,7 +349,8 @@ async fn migracao_127_orq_estado_rev_triggers_e_planos_sem_temp_btree() -> Res {
     let (orq0, gasto0) = ler_revs().await?;
     assert!(orq0 >= 1 && gasto0 >= 1);
 
-    // Ruído em `nos_metricas` e `servico_ferramentas_credenciais` NÃO mexe em `orq_estado_rev`.
+    // Ruído em `nos_metricas`, `servico_ferramentas_credenciais` e cursores de `servico_meta`
+    // (`ultimo_evento_id`, `eventos_registro_cursor`) NÃO mexe em `orq_estado_rev`.
     sqlx::query(
         "INSERT INTO nos_metricas (no_id, em, cpu_pct, ram_pct, disco_pct, rede_rx_bps, rede_tx_bps) \
          VALUES ('no-1', 1000, 10.0, 20.0, 30.0, 100, 200)",
@@ -335,7 +363,49 @@ async fn migracao_127_orq_estado_rev_triggers_e_planos_sem_temp_btree() -> Res {
     )
     .execute(pool)
     .await?;
-    assert_eq!(ler_revs().await?, (orq0, gasto0));
+    sqlx::query(
+        "INSERT INTO servico_meta (chave, valor_json, atualizado_em) \
+         VALUES ('ultimo_evento_id', '42', 1000), ('eventos_registro_cursor', '{\"ultimo_id\":99}', 1000) \
+         ON CONFLICT(chave) DO UPDATE SET valor_json = excluded.valor_json, atualizado_em = excluded.atualizado_em",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE servico_meta SET valor_json = '43', atualizado_em = 1001 WHERE chave = 'ultimo_evento_id'",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE servico_meta SET valor_json = '{\"ultimo_id\":100}', atualizado_em = 1001 WHERE chave = 'eventos_registro_cursor'",
+    )
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        ler_revs().await?,
+        (orq0, gasto0),
+        "cursores operacionais em servico_meta não podem invalidar orq_estado_rev"
+    );
+
+    // Calibração de gasto em `servico_meta` (`gasto_semanal_20x`) DEVE incrementar `gasto`.
+    sqlx::query(
+        "INSERT INTO servico_meta (chave, valor_json, atualizado_em) \
+         VALUES ('gasto_semanal_20x', '{\"semanal_usd\":2100.0}', 1002) \
+         ON CONFLICT(chave) DO UPDATE SET valor_json = excluded.valor_json, atualizado_em = excluded.atualizado_em",
+    )
+    .execute(pool)
+    .await?;
+    let (orq0b, gasto0b) = ler_revs().await?;
+    assert_eq!(orq0b, orq0);
+    assert!(
+        gasto0b > gasto0,
+        "escrita em servico_meta['gasto_semanal_20x'] deve incrementar rev_gasto"
+    );
+    // UPDATE no-op no mesmo `valor_json` de `gasto_semanal_20x` não dispara invalidação à toa.
+    sqlx::query("UPDATE servico_meta SET atualizado_em = 1003 WHERE chave = 'gasto_semanal_20x'")
+        .execute(pool)
+        .await?;
+    assert_eq!(ler_revs().await?, (orq0b, gasto0b));
+    let gasto0 = gasto0b;
 
     // Heartbeat em `servico_nos` (mesmo `dono` e mesmos `autorizados`) NÃO mexe em `orq_estado_rev`.
     sqlx::query(
