@@ -901,6 +901,11 @@ async fn reconciliar_leitura_uso(
 
     let m5_pos = m5.is_some_and(|t| t > erro_em);
     let ms_pos = ms.is_some_and(|t| t > erro_em);
+    // Leituras periódicas em `95%..100%` (ex.: Antigravity reportando `99.1%` enquanto já bloqueia
+    // com `Individual quota reached` até a mesma virada) NÃO comprovam reset de um `erro_turno`
+    // vigente (`volta_efetiva_em > agora`); só folga real `< 95%` derruba a trava antes da virada.
+    const LIMIAR_LIMPEZA_ERRO_TURNO_PCT: f64 = 95.0;
+    let trava_erro_ativa = erro_turno_vigente;
 
     let estado_livre_ou_aviso = |u5_v: f64, us_v: f64| -> &'static str {
         if u5_v >= 80.0 || us_v >= 80.0 {
@@ -914,8 +919,13 @@ async fn reconciliar_leitura_uso(
         if atual.ultimo_erro_codigo == "limitado_janela_desconhecida"
             && atual.estado_grupo == "limitado_5h"
         {
-            // `limitado` (janela desconhecida) só libera quando AMBAS as janelas confirmam `< 100%`
+            // `limitado` (janela desconhecida) só libera quando AMBAS as janelas confirmam folga
             // após `marca_erro_em` (`C6-19.2`, `EP12-05`, `TC12-17`).
+            let limiar = if trava_erro_ativa {
+                LIMIAR_LIMPEZA_ERRO_TURNO_PCT
+            } else {
+                100.0
+            };
             if us >= 100.0 {
                 (
                     "limitado_semanal",
@@ -923,7 +933,7 @@ async fn reconciliar_leitura_uso(
                     "limitado_semanal",
                     "leitura_uso",
                 )
-            } else if m5_pos && ms_pos && u5 < 100.0 && us < 100.0 {
+            } else if m5_pos && ms_pos && u5 < limiar && us < limiar {
                 (estado_livre_ou_aviso(u5, us), None, "", "leitura_uso")
             } else {
                 // Só a leitura que chega em 100% (aqui, a de `5h`) arma a trava até a virada da
@@ -962,7 +972,7 @@ async fn reconciliar_leitura_uso(
                     &atual.ultimo_erro_codigo,
                     "leitura_uso",
                 )
-            } else if ms_pos {
+            } else if ms_pos && (!trava_erro_ativa || us < LIMIAR_LIMPEZA_ERRO_TURNO_PCT) {
                 if u5 >= 100.0 {
                     (
                         "limitado_5h",
@@ -1007,7 +1017,7 @@ async fn reconciliar_leitura_uso(
                     &atual.ultimo_erro_codigo,
                     "leitura_uso",
                 )
-            } else if m5_pos {
+            } else if m5_pos && (!trava_erro_ativa || u5 < LIMIAR_LIMPEZA_ERRO_TURNO_PCT) {
                 if us >= 100.0 {
                     (
                         "limitado_semanal",

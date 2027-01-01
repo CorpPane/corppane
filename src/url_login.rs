@@ -46,7 +46,23 @@ pub struct UrlValidada {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErroUrlLogin {
     pub host: Option<String>,
+    pub host_retorno: Option<String>,
     pub motivo: &'static str,
+}
+
+#[derive(Debug)]
+struct ErroParametro {
+    motivo: &'static str,
+    host_retorno: Option<String>,
+}
+
+impl From<&'static str> for ErroParametro {
+    fn from(motivo: &'static str) -> Self {
+        Self {
+            motivo,
+            host_retorno: None,
+        }
+    }
 }
 
 const TETO_URL_BYTES: usize = 2048;
@@ -91,18 +107,21 @@ pub fn validar_url_login(
     if url.is_empty() || url.len() > TETO_URL_BYTES {
         return Err(ErroUrlLogin {
             host: None,
+            host_retorno: None,
             motivo: "comprimento_invalido",
         });
     }
     if contem_char_proibido_m73(url) || url.chars().any(char::is_whitespace) {
         return Err(ErroUrlLogin {
             host: None,
+            host_retorno: None,
             motivo: "caractere_proibido",
         });
     }
     let Some(resto) = url.strip_prefix("https://") else {
         return Err(ErroUrlLogin {
             host: extrair_host_diagnostico(url),
+            host_retorno: None,
             motivo: "esquema_invalido",
         });
     };
@@ -114,11 +133,13 @@ pub fn validar_url_login(
     {
         return Err(ErroUrlLogin {
             host: extrair_host_diagnostico(url),
+            host_retorno: None,
             motivo: "autoridade_invalida",
         });
     }
     let (host_bruto, porta) = separar_host_porta(autoridade).ok_or(ErroUrlLogin {
         host: None,
+        host_retorno: None,
         motivo: "autoridade_invalida",
     })?;
     if let Some(p) = porta
@@ -126,16 +147,19 @@ pub fn validar_url_login(
     {
         return Err(ErroUrlLogin {
             host: normalizar_host_ascii(host_bruto),
+            host_retorno: None,
             motivo: "porta_invalida",
         });
     }
     let host = normalizar_host_ascii(host_bruto).ok_or(ErroUrlLogin {
         host: None,
+        host_retorno: None,
         motivo: "host_invalido",
     })?;
     if !host_na_lista(&host, dominios) {
         return Err(ErroUrlLogin {
             host: Some(host),
+            host_retorno: None,
             motivo: "dominio_nao_permitido",
         });
     }
@@ -152,6 +176,7 @@ pub fn validar_url_login(
     if caminho.contains('\\') {
         return Err(ErroUrlLogin {
             host: Some(host),
+            host_retorno: None,
             motivo: "caminho_invalido",
         });
     }
@@ -160,10 +185,11 @@ pub fn validar_url_login(
     if let Some(q) = query
         && !q.is_empty()
     {
-        validar_parametros(q, dominios, retornos, &mut retornos_vistos).map_err(|motivo| {
+        validar_parametros(q, dominios, retornos, &mut retornos_vistos).map_err(|err| {
             ErroUrlLogin {
                 host: Some(host.clone()),
-                motivo,
+                host_retorno: err.host_retorno,
+                motivo: err.motivo,
             }
         })?;
     }
@@ -177,9 +203,10 @@ pub fn validar_url_login(
         };
         if trecho.contains('=') {
             validar_parametros(trecho, dominios, retornos, &mut retornos_vistos).map_err(
-                |motivo| ErroUrlLogin {
+                |err| ErroUrlLogin {
                     host: Some(host.clone()),
-                    motivo,
+                    host_retorno: err.host_retorno,
+                    motivo: err.motivo,
                 },
             )?;
         }
@@ -256,7 +283,7 @@ fn validar_parametros(
     dominios: &[DominioLogin],
     retornos: &[DominioLogin],
     vistos: &mut HashSet<String>,
-) -> Result<(), &'static str> {
+) -> Result<(), ErroParametro> {
     for par in trecho.split('&') {
         if par.is_empty() {
             continue;
@@ -275,20 +302,20 @@ fn validar_parametros(
         if nomeado {
             let v = v_dec.ok_or("retorno_malformado")?;
             if contem_char_proibido_m73(&v) {
-                return Err("retorno_caractere_proibido");
+                return Err("retorno_caractere_proibido".into());
             }
             if !vistos.insert(k) {
-                return Err("retorno_duplicado");
+                return Err("retorno_duplicado".into());
             }
             validar_valor_retorno(&v, true, dominios, retornos)?;
         } else if let Some(v) = v_dec
             && parece_endereco_retorno(&v)
         {
             if contem_char_proibido_m73(&v) {
-                return Err("retorno_caractere_proibido");
+                return Err("retorno_caractere_proibido".into());
             }
             if !vistos.insert(k) {
-                return Err("retorno_duplicado");
+                return Err("retorno_duplicado".into());
             }
             validar_valor_retorno(&v, false, dominios, retornos)?;
         }
@@ -320,61 +347,73 @@ fn validar_valor_retorno(
     aceita_relativo: bool,
     dominios: &[DominioLogin],
     retornos: &[DominioLogin],
-) -> Result<(), &'static str> {
+) -> Result<(), ErroParametro> {
     if v.is_empty() || v.len() > TETO_URL_BYTES || v.chars().any(char::is_whitespace) {
-        return Err("retorno_invalido");
+        return Err("retorno_invalido".into());
     }
     if v.starts_with("//") || v.starts_with("\\\\") {
-        return Err("retorno_relativo_protocolo");
+        return Err("retorno_relativo_protocolo".into());
     }
     if aceita_relativo && v.starts_with('/') {
         if v.starts_with("/\\") || v.contains('\\') {
-            return Err("retorno_caminho_invalido");
+            return Err("retorno_caminho_invalido".into());
         }
         return Ok(());
     }
     if let Some(resto) = v.strip_prefix("https://") {
         let (aut, sufixo) = separar_autoridade(resto);
         if aut.is_empty() || aut.contains('@') || aut.contains('\\') || aut.contains('%') {
-            return Err("retorno_autoridade_invalida");
+            return Err("retorno_autoridade_invalida".into());
         }
         if sufixo.contains('\\') {
-            return Err("retorno_caminho_invalido");
+            return Err("retorno_caminho_invalido".into());
         }
         let (h_bruto, porta) = separar_host_porta(aut).ok_or("retorno_autoridade_invalida")?;
         if let Some(p) = porta
             && p != "443"
         {
-            return Err("retorno_porta_invalida");
+            return Err(ErroParametro {
+                motivo: "retorno_porta_invalida",
+                host_retorno: normalizar_host_ascii(h_bruto),
+            });
         }
         let host = normalizar_host_ascii(h_bruto).ok_or("retorno_host_invalido")?;
         if host_na_lista(&host, dominios) || host_na_lista(&host, retornos) {
             return Ok(());
         }
-        return Err("retorno_fora_da_lista");
+        return Err(ErroParametro {
+            motivo: "retorno_fora_da_lista",
+            host_retorno: Some(host),
+        });
     }
     if let Some(resto) = v.strip_prefix("http://") {
         let (aut, sufixo) = separar_autoridade(resto);
         if aut.is_empty() || aut.contains('@') || aut.contains('\\') || aut.contains('%') {
-            return Err("retorno_autoridade_invalida");
+            return Err("retorno_autoridade_invalida".into());
         }
         if sufixo.contains('\\') {
-            return Err("retorno_caminho_invalido");
+            return Err("retorno_caminho_invalido".into());
         }
         let (h_bruto, porta) = separar_host_porta(aut).ok_or("retorno_autoridade_invalida")?;
         if let Some(p) = porta {
             let num: u16 = p.parse().map_err(|_| "retorno_porta_invalida")?;
             if num == 0 {
-                return Err("retorno_porta_invalida");
+                return Err(ErroParametro {
+                    motivo: "retorno_porta_invalida",
+                    host_retorno: normalizar_host_ascii(h_bruto),
+                });
             }
         }
         let h_low = h_bruto.to_ascii_lowercase();
         if h_low == "127.0.0.1" || h_low == "[::1]" || h_low == "localhost" {
             return Ok(());
         }
-        return Err("retorno_http_nao_local");
+        return Err(ErroParametro {
+            motivo: "retorno_http_nao_local",
+            host_retorno: normalizar_host_ascii(h_bruto),
+        });
     }
-    Err("retorno_esquema_invalido")
+    Err("retorno_esquema_invalido".into())
 }
 
 fn decodificar_ate_duas_vezes(s: &str) -> Option<String> {
@@ -693,6 +732,59 @@ mod testes {
             }
             let _ = validar_url_login(&s, &dom, &[]);
             let _ = normalizar_host_ascii(&s);
+        }
+    }
+
+    #[test]
+    fn antigravity_aceita_validation_url_cloud_code_assist_e_recusa_host_fora_da_lista() {
+        let tab = crate::agentes::Tabela::embutida();
+        let ent = tab.entrada("antigravity", "1.5.17");
+        assert!(ent.is_some(), "antigravity 1.5.17 na tabela embutida");
+        if let Some(ent) = ent {
+            let doms = &ent.credenciais.login_dominios;
+            let rets = &ent.credenciais.login_retornos;
+
+            for url_ok in [
+                "https://accounts.google.com/v3/signin/continue?plt=TOKENFALSO&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser",
+                "https://accounts.google.com/v3/signin/continue?plt=TOKENFALSO&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser",
+                "https://accounts.google.com/v3/signin/continue?plt=TOKENFALSO&continue=https%3A%2F%2Fcodeassist.google.com%2Fauth%2Fdone",
+                "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Fcb",
+            ] {
+                let res = validar_url_login(url_ok, doms, rets);
+                assert!(
+                    res.is_ok(),
+                    "validation_url válida recusada ({url_ok}): {res:?}"
+                );
+                if let Ok(val) = res {
+                    assert_eq!(val.host, "accounts.google.com");
+                }
+            }
+
+            for (url_ruim, host_ret_esperado) in [
+                (
+                    "https://accounts.google.com/v3/signin/continue?continue=https%3A%2F%2Fevil.invalid%2Fx",
+                    "evil.invalid",
+                ),
+                (
+                    "https://accounts.google.com/v3/signin/continue?continue=https%3A%2F%2Fsub.developers.google.com%2Fx",
+                    "sub.developers.google.com",
+                ),
+                (
+                    "https://accounts.google.com/v3/signin/continue?continue=https%3A%2F%2Fdevelopers.google.com.evil.invalid%2Fx",
+                    "developers.google.com.evil.invalid",
+                ),
+            ] {
+                let res = validar_url_login(url_ruim, doms, rets);
+                assert_eq!(
+                    res,
+                    Err(ErroUrlLogin {
+                        host: Some("accounts.google.com".into()),
+                        host_retorno: Some(host_ret_esperado.into()),
+                        motivo: "retorno_fora_da_lista",
+                    }),
+                    "endereço hostil deveria falhar com host_retorno: {url_ruim}"
+                );
+            }
         }
     }
 }

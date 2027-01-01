@@ -874,12 +874,36 @@ async fn get_por_ti_resumo(
         }
     }
 
+    // 7) Propostas e pendências de aprovação de rotinas (`rotinas_so`).
+    let mut rotinas_pendentes = 0usize;
+    if let Ok(res_rot) = st
+        .nucleo
+        .rotinas_so
+        .resumo(&ch.como_pessoa_agenda(), agora_ms())
+        .await
+    {
+        for r in res_rot.pendentes_aprovacao {
+            let aid = if r.area_trabalho.trim().is_empty() {
+                padrao.clone()
+            } else {
+                r.area_trabalho
+            };
+            if visivel(&aid) {
+                *por_area.entry(aid.clone()).or_insert(0) += 1;
+                if area_filtro.as_deref().is_none_or(|f| f == aid) {
+                    rotinas_pendentes += 1;
+                }
+            }
+        }
+    }
+
     let total = duvidas_total
         + permissoes_acp
         + memorias_disputa
         + pedidos_conector
         + pedidos_admin_chat
-        + pedidos_servidor_s24;
+        + pedidos_servidor_s24
+        + rotinas_pendentes;
     ok_json(json!({
         "ok": true,
         "area": area_filtro,
@@ -890,6 +914,7 @@ async fn get_por_ti_resumo(
         "pedidos_conector": pedidos_conector + pedidos_admin_chat + pedidos_servidor_s24,
         "pedidos_admin_chat": pedidos_admin_chat,
         "pedidos_servidor_s24": pedidos_servidor_s24,
+        "rotinas_pendentes": rotinas_pendentes,
         "por_area": por_area,
     }))
 }
@@ -2650,6 +2675,22 @@ async fn post_aprovar_rotina_so(
         .aprovar_proposta(&p, id, &ent, agora_ms())
         .await
         .map_err(recusa_para_erro)?;
+    let area_rot = if lida.area_trabalho.trim().is_empty() {
+        st.nucleo.areas_srv.area_padrao().to_owned()
+    } else {
+        lida.area_trabalho.clone()
+    };
+    st.nucleo.emitir_aviso_orq(
+        "rotina.aprovada",
+        &area_rot,
+        Some(ch.email.clone()),
+        json!({ "id": id, "slug": lida.slug, "ligada": ligada }),
+    );
+    st.srv.avisar(
+        "por_ti.envio",
+        json!({ "tipo": "rotina_aprovada", "id": id.to_string() }),
+        Publico::Pessoa(ch.pessoa_casca.clone()),
+    );
     ok_json(json!({ "ok": true, "ligada": ligada, "proxima_em": proxima }))
 }
 
@@ -2664,6 +2705,9 @@ async fn post_recusar_rotina_so(
 ) -> ResOrq {
     let ch = autenticar_humano_resolvido(&st, &headers, uri.query(), &metodo, &par).await?;
     ch.exigir_tela_com_login("Recusar proposta de rotina")?;
+    let area_rot = area_do_objeto(&st, &ch, ObjetoOrq::Rotina, id)
+        .await?
+        .unwrap_or_else(|| st.nucleo.areas_srv.area_padrao().to_owned());
     autorizar_objeto(&st, &ch, ObjetoOrq::Rotina, id, true).await?;
     let ent: EntradaRecusarProposta = parsear_json(&corpo)?;
     let acao = st
@@ -2672,6 +2716,17 @@ async fn post_recusar_rotina_so(
         .recusar_proposta(&ch.como_pessoa_agenda(), id, &ent, agora_ms())
         .await
         .map_err(recusa_para_erro)?;
+    st.nucleo.emitir_aviso_orq(
+        "rotina.recusada",
+        &area_rot,
+        Some(ch.email.clone()),
+        json!({ "id": id, "acao": acao }),
+    );
+    st.srv.avisar(
+        "por_ti.envio",
+        json!({ "tipo": "rotina_recusada", "id": id.to_string() }),
+        Publico::Pessoa(ch.pessoa_casca.clone()),
+    );
     ok_json(json!({ "ok": true, "acao": acao }))
 }
 

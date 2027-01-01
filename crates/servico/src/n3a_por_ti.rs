@@ -2443,7 +2443,8 @@ fn previa_envio(argumentos: &str) -> String {
     }
 }
 
-/// `GET /api/v1/por-ti/envios`: as ações externas pendentes da pessoa, nas áreas que ela vê.
+/// `GET /api/v1/por-ti/envios`: as ações externas e propostas de rotinas pendentes da pessoa,
+/// nas áreas que ela vê.
 async fn listar_envios(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
@@ -2453,10 +2454,17 @@ async fn listar_envios(
     ident.ator()?;
     let q = quem(&srv, &ident, &cred).await?;
     let filtro_area = area_da_consulta(&consulta)?;
+    let rotinas_teto = nucleo_agenda::rotinas_so::MAX_PROPOSTAS_PENDENTES;
     if !q.completo() {
         return Ok(resposta_privada(
             StatusCode::OK,
-            json!({ "ok": true, "envios": [] }),
+            json!({
+                "ok": true,
+                "envios": [],
+                "rotinas": [],
+                "rotinas_teto": rotinas_teto,
+                "rotinas_total_pendentes": 0,
+            }),
         ));
     }
     let areas = areas_da_pessoa(&q).await?;
@@ -2535,9 +2543,54 @@ async fn listar_envios(
         let ta = a.get("criado_em").and_then(Value::as_i64).unwrap_or(0);
         tb.cmp(&ta)
     });
+
+    // Propostas e pendências de aprovação de rotinas (`rotinas_so`) nas áreas visíveis.
+    let pessoa_agenda = PessoaAgenda {
+        email: q.email.clone(),
+        nome: q.ator.nome.clone(),
+        via: "tela".to_owned(),
+        usuario: q.usuario.clone(),
+        eh_ponte: false,
+    };
+    let eh_admin = matches!(q.ator.papel, crate::config::Papel::Administrador);
+    let mut rotinas = Vec::new();
+    let mut rotinas_total_pendentes = 0usize;
+    if let Ok(res_rot) = q.nucleo.rotinas_so.resumo(&pessoa_agenda, agora_ms()).await {
+        for r in res_rot.pendentes_aprovacao {
+            let area = area_efetiva(q.nucleo, &r.area_trabalho);
+            let Some(&escreve) = areas.get(&area) else {
+                continue;
+            };
+            rotinas_total_pendentes += 1;
+            if filtro_area.as_deref().is_some_and(|f| f != area) {
+                continue;
+            }
+            let exige_admin = r.modo.trim().eq_ignore_ascii_case("script")
+                || !r.comando.trim().is_empty()
+                || !r.gate_cmd.trim().is_empty();
+            let pode_escrever = escreve && !q.aparelho_leitura;
+            let pode_responder = pode_escrever && (!exige_admin || eh_admin);
+            if let Ok(mut v) = serde_json::to_value(&r)
+                && let Some(obj) = v.as_object_mut()
+            {
+                obj.insert("area".to_owned(), json!(area));
+                obj.insert("pode_escrever".to_owned(), json!(pode_escrever));
+                obj.insert("exige_admin".to_owned(), json!(exige_admin));
+                obj.insert("pode_responder".to_owned(), json!(pode_responder));
+                rotinas.push(v);
+            }
+        }
+    }
+
     Ok(resposta_privada(
         StatusCode::OK,
-        json!({ "ok": true, "envios": envios }),
+        json!({
+            "ok": true,
+            "envios": envios,
+            "rotinas": rotinas,
+            "rotinas_teto": rotinas_teto,
+            "rotinas_total_pendentes": rotinas_total_pendentes,
+        }),
     ))
 }
 

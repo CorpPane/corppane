@@ -1357,10 +1357,19 @@ pub async fn emitir_aviso_dedup(
         return;
     }
 
+    let titulo_seguro: String = redigir_detalhe_auditoria(titulo)
+        .chars()
+        .take(140)
+        .collect();
+    let detalhe_seguro: String = redigir_detalhe_auditoria(detalhe)
+        .chars()
+        .take(300)
+        .collect();
+
     let agora = util::agora_unix();
     let corte = agora.saturating_sub(janela_s.max(1));
-    let existente: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM avisos_central \
+    let existente: Option<(String, String)> = sqlx::query_as(
+        "SELECT id, detalhe FROM avisos_central \
          WHERE destinatario = ?1 AND origem_tipo = ?2 AND origem_id = ?3 \
            AND chave_dedupe = ?4 AND criado_em >= ?5 \
          ORDER BY criado_em DESC LIMIT 1",
@@ -1375,14 +1384,31 @@ pub async fn emitir_aviso_dedup(
     .ok()
     .flatten();
 
-    if let Some(aviso_id) = existente {
-        let _ = sqlx::query(
-            "UPDATE avisos_central SET ocorrencias = ocorrencias + 1, atualizado_em = ?1 WHERE id = ?2",
-        )
-        .bind(agora)
-        .bind(&aviso_id)
-        .execute(pool)
-        .await;
+    if let Some((aviso_id, detalhe_atual)) = existente {
+        let atualizar_detalhe = !detalhe_seguro.is_empty()
+            && (detalhe_atual.contains("()")
+                || detalhe_atual.is_empty()
+                || !(detalhe_atual.contains('(') && !detalhe_seguro.contains('(')));
+        if atualizar_detalhe {
+            let _ = sqlx::query(
+                "UPDATE avisos_central \
+                    SET ocorrencias = ocorrencias + 1, atualizado_em = ?1, detalhe = ?2 \
+                  WHERE id = ?3",
+            )
+            .bind(agora)
+            .bind(&detalhe_seguro)
+            .bind(&aviso_id)
+            .execute(pool)
+            .await;
+        } else {
+            let _ = sqlx::query(
+                "UPDATE avisos_central SET ocorrencias = ocorrencias + 1, atualizado_em = ?1 WHERE id = ?2",
+            )
+            .bind(agora)
+            .bind(&aviso_id)
+            .execute(pool)
+            .await;
+        }
         return;
     }
 
@@ -1395,14 +1421,6 @@ pub async fn emitir_aviso_dedup(
         use std::fmt::Write as _;
         let _ = write!(&mut ref_push, "{b:02x}");
     }
-    let titulo_seguro: String = redigir_detalhe_auditoria(titulo)
-        .chars()
-        .take(140)
-        .collect();
-    let detalhe_seguro: String = redigir_detalhe_auditoria(detalhe)
-        .chars()
-        .take(300)
-        .collect();
     let rota_segura = if rota_destino.starts_with('/')
         && !rota_destino.starts_with("//")
         && !rota_destino.contains('\\')
@@ -5118,6 +5136,11 @@ async fn processar_conta_estado(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
         )
         .await;
         // Aviso 1/24h sem URL completa (TC10-24 / EP12-04).
+        let detalhe_aviso = if host_v.is_empty() {
+            format!("Provedor {provedor} pediu verificação. Abra Contas para conferir.")
+        } else {
+            format!("Provedor {provedor} pediu verificação ({host_v}). Abra Contas para conferir.")
+        };
         let dests = destinatarios_aviso_conta(pool, &escopo, dono_opt.as_deref()).await;
         for d in dests {
             emitir_aviso_dedup(
@@ -5128,9 +5151,7 @@ async fn processar_conta_estado(srv: &Arc<Srv>, no_id: &str, ev: &Value) {
                 &format!("verif:{conta_id}"),
                 "atencao",
                 "Conta aguardando verificação no fornecedor",
-                &format!(
-                    "Provedor {provedor} pediu verificação ({host_v}). Abra Contas para conferir."
-                ),
+                &detalhe_aviso,
                 "/config/agentes",
                 JANELA_AVISO_DEDUP_S,
             )
@@ -6919,6 +6940,10 @@ pub async fn validar_url_verificacao_servidor(
         Ok(val) => Ok((val.host, val.url)),
         Err(err) => {
             let host_diag = err.host.unwrap_or_default();
+            let det_aud = match err.host_retorno.as_deref() {
+                Some(hr) => format!("host={host_diag} host_retorno={hr}"),
+                None => format!("host={host_diag}"),
+            };
             auditar_agentes(
                 srv,
                 pessoa,
@@ -6930,15 +6955,19 @@ pub async fn validar_url_verificacao_servidor(
                 "",
                 "negado",
                 err.motivo,
-                &format!("host={host_diag}"),
+                &det_aud,
             )
             .await;
+            let mut det_err = json!({ "motivo": err.motivo, "host": host_diag });
+            if let Some(hr) = err.host_retorno {
+                det_err["host_retorno"] = json!(hr);
+            }
             Err(erro_com_detalhes(
                 422,
                 "login.endereco_fora_da_lista",
                 "O endereço de verificação devolvido pelo nó foi recusado pela lista de domínios permitidos.",
                 false,
-                json!({ "motivo": err.motivo, "host": host_diag }),
+                det_err,
             ))
         }
     }

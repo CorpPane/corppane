@@ -6826,7 +6826,7 @@ pub async fn consultar_verificacao(
         resumo
     };
 
-    let (no_alvo, perfil_nome) = if let Some(nid) = no_informado {
+    let candidatos_conectados: Vec<(String, String)> = if let Some(nid) = no_informado {
         let perf: Option<(String, String)> = sqlx::query_as(
             "SELECT perfil_nome, estado_local FROM agentes_contas_perfis WHERE conta_id = ?1 AND no_id = ?2",
         )
@@ -6854,7 +6854,7 @@ pub async fn consultar_verificacao(
         if !srv.conectado(&nid) {
             return Err(comandos::desconectado());
         }
-        (nid, pnome)
+        vec![(nid, pnome)]
     } else {
         let candidatos: Vec<(String, String)> = sqlx::query_as(
             "SELECT no_id, perfil_nome FROM agentes_contas_perfis \
@@ -6873,14 +6873,34 @@ pub async fn consultar_verificacao(
                 false,
             ));
         }
-        let Some((nid, pnome)) = candidatos.into_iter().find(|(nid, _)| srv.conectado(nid)) else {
+        let conectados: Vec<(String, String)> = candidatos
+            .into_iter()
+            .filter(|(nid, _)| srv.conectado(nid))
+            .collect();
+        if conectados.is_empty() {
             return Err(comandos::desconectado());
-        };
-        (nid, pnome)
+        }
+        conectados
     };
 
     // A8 (revisão R1): bloqueia nó revogado ou provedor desligado no nó antes de consultar verificação.
-    verificar_no_ativo_e_provedor_ligado(pool, &no_alvo, &provedor).await?;
+    // Em conta multi-nó sem `no_id` fixado, preserva os nós elegíveis para fallback caso o mais recente
+    // (ex.: binário mais antigo) não devolva `url_verificacao`.
+    let mut elegiveis: Vec<(String, String)> = Vec::with_capacity(candidatos_conectados.len());
+    let mut primeiro_erro_eleg: Option<ErroApi> = None;
+    for (nid, pnome) in candidatos_conectados {
+        match verificar_no_ativo_e_provedor_ligado(pool, &nid, &provedor).await {
+            Ok(()) => elegiveis.push((nid, pnome)),
+            Err(e) => {
+                if primeiro_erro_eleg.is_none() {
+                    primeiro_erro_eleg = Some(e);
+                }
+            }
+        }
+    }
+    if elegiveis.is_empty() {
+        return Err(primeiro_erro_eleg.unwrap_or_else(comandos::desconectado));
+    }
 
     // Z14: perfil, nó conectado, nó ativo e provedor ligado (recusas baratas) vêm antes da prova;
     // a taxa fica depois (contar antes gastaria a vaga no pedido sem prova que só descobre o 403).
@@ -6897,86 +6917,102 @@ pub async fn consultar_verificacao(
         .await?;
     }
 
-    if let Err(retry_s) = srv.agentes.contar_taxa_verificacao(&conta_id, &no_alvo) {
-        return Ok(erro_429_retry(
-            "perfil.sonda_frequente",
-            "Aguarde alguns segundos antes de consultar o endereço de verificação novamente.",
-            retry_s,
-        ));
-    }
+    let mut primeiro_sem_url: Option<(String, Option<String>)> = None;
+    let mut primeiro_erro_exec: Option<ErroApi> = None;
+    let mut primeiro_retry_s: Option<u64> = None;
+    let mut vencedor: Option<(
+        String,
+        Option<String>,
+        Option<crate::agentes_url::UrlVolatil>,
+    )> = None;
 
-    let trava_p = srv.agentes.trava_perfil(&no_alvo, &perfil_nome);
-    let _guarda_perfil = trava_p.lock().await;
-    let _guarda_conf = GuardaConferenciaEmVoo::entrar(srv.agentes.clone(), &no_alvo, &perfil_nome);
-    let r = encaminhar_no(
-        &srv,
-        &no_alvo,
-        "perfil.conferir",
-        json!({ "perfil": perfil_nome, "ler_url_verificacao": true }),
-        Duration::from_secs(20),
-    )
-    .await?;
-    drop(_guarda_conf);
-    drop(_guarda_perfil);
+    for (no_alvo, perfil_nome) in elegiveis {
+        if let Err(retry_s) = srv.agentes.contar_taxa_verificacao(&conta_id, &no_alvo) {
+            if primeiro_retry_s.is_none() {
+                primeiro_retry_s = Some(retry_s);
+            }
+            if primeiro_sem_url.is_some() {
+                break;
+            }
+            continue;
+        }
 
-    let comandos::Resultado::Resposta(v) = r else {
-        return Err(ErroApi::novo(
-            503,
-            "no.indisponivel",
-            "Consulta de verificação não concluiu a tempo.",
-            true,
-        ));
-    };
-    if v["ok"] != true {
-        return Err(crate::api::ErroApi::do_no_pub(&v["erro"]));
-    }
-
-    let res = &v["resultado"];
-    // H4: se `perfil.conferir` reportar `isolamento == "reprovado"`, desliga o provedor no nó,
-    // marca perfil `'erro'`, recomputa a conta e recusa SEM entregar `url_verificacao`.
-    if avaliar_isolamento_conferencia(res) == ResultadoIsolamento::Reprovado {
-        let agora = util::agora_unix();
-        marcar_provedor_desligado_no_no(&srv, &no_alvo, &provedor, "isolamento_reprovado", agora)
-            .await;
-        let _ = sqlx::query(
-            "UPDATE agentes_contas_perfis \
-                SET estado_local = 'erro', motivo_local = 'isolamento_reprovado', \
-                    conferido_em = ?1, atualizado_em = ?1 \
-              WHERE conta_id = ?2 AND no_id = ?3 AND estado_local != 'removendo'",
-        )
-        .bind(agora)
-        .bind(&conta_id)
-        .bind(&no_alvo)
-        .execute(pool)
-        .await;
-        let _ = recomputar_estado_conta(&srv, &conta_id).await;
-        agendar_dreno_filas_perfil_bloqueado(
+        let trava_p = srv.agentes.trava_perfil(&no_alvo, &perfil_nome);
+        let _guarda_perfil = trava_p.lock().await;
+        let _guarda_conf =
+            GuardaConferenciaEmVoo::entrar(srv.agentes.clone(), &no_alvo, &perfil_nome);
+        let r = match encaminhar_no(
             &srv,
             &no_alvo,
-            &conta_id,
-            &provedor,
-            "isolamento_reprovado",
-        );
-        return Err(ErroApi::novo(
-            422,
-            "conta.isolamento_reprovado",
-            "A conferência acusou isolamento reprovado; provedor desligado neste nó.",
-            false,
-        ));
-    }
-    match aplicar_identidade_conferencia(&srv, &conta_id, &no_alvo, &provedor, res).await? {
-        ResultadoConferenciaBanco::Ok => {}
-        ResultadoConferenciaBanco::IdentidadeDivergente
-        | ResultadoConferenciaBanco::IdentidadeDivergenteJaBloqueada => {
-            return Err(ErroApi::novo(
-                422,
-                "conta.identidade_divergente",
-                "A conferência acusou identidade diferente da conta registrada.",
-                false,
-            ));
+            "perfil.conferir",
+            json!({ "perfil": perfil_nome, "ler_url_verificacao": true }),
+            Duration::from_secs(20),
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(e) => {
+                drop(_guarda_conf);
+                drop(_guarda_perfil);
+                if primeiro_erro_exec.is_none() {
+                    primeiro_erro_exec = Some(e);
+                }
+                continue;
+            }
+        };
+        drop(_guarda_conf);
+        drop(_guarda_perfil);
+
+        let comandos::Resultado::Resposta(v) = r else {
+            if primeiro_erro_exec.is_none() {
+                primeiro_erro_exec = Some(ErroApi::novo(
+                    503,
+                    "no.indisponivel",
+                    "Consulta de verificação não concluiu a tempo.",
+                    true,
+                ));
+            }
+            continue;
+        };
+        if v["ok"] != true {
+            if primeiro_erro_exec.is_none() {
+                primeiro_erro_exec = Some(crate::api::ErroApi::do_no_pub(&v["erro"]));
+            }
+            continue;
         }
-        ResultadoConferenciaBanco::IsolamentoReprovado
-        | ResultadoConferenciaBanco::IsolamentoReprovadoJaBloqueado => {
+
+        let res = &v["resultado"];
+        // H4: se `perfil.conferir` reportar `isolamento == "reprovado"`, desliga o provedor no nó,
+        // marca perfil `'erro'`, recomputa a conta e recusa SEM entregar `url_verificacao`.
+        if avaliar_isolamento_conferencia(res) == ResultadoIsolamento::Reprovado {
+            let agora = util::agora_unix();
+            marcar_provedor_desligado_no_no(
+                &srv,
+                &no_alvo,
+                &provedor,
+                "isolamento_reprovado",
+                agora,
+            )
+            .await;
+            let _ = sqlx::query(
+                "UPDATE agentes_contas_perfis \
+                    SET estado_local = 'erro', motivo_local = 'isolamento_reprovado', \
+                        conferido_em = ?1, atualizado_em = ?1 \
+                  WHERE conta_id = ?2 AND no_id = ?3 AND estado_local != 'removendo'",
+            )
+            .bind(agora)
+            .bind(&conta_id)
+            .bind(&no_alvo)
+            .execute(pool)
+            .await;
+            let _ = recomputar_estado_conta(&srv, &conta_id).await;
+            agendar_dreno_filas_perfil_bloqueado(
+                &srv,
+                &no_alvo,
+                &conta_id,
+                &provedor,
+                "isolamento_reprovado",
+            );
             return Err(ErroApi::novo(
                 422,
                 "conta.isolamento_reprovado",
@@ -6984,27 +7020,72 @@ pub async fn consultar_verificacao(
                 false,
             ));
         }
+        match aplicar_identidade_conferencia(&srv, &conta_id, &no_alvo, &provedor, res).await? {
+            ResultadoConferenciaBanco::Ok => {}
+            ResultadoConferenciaBanco::IdentidadeDivergente
+            | ResultadoConferenciaBanco::IdentidadeDivergenteJaBloqueada => {
+                return Err(ErroApi::novo(
+                    422,
+                    "conta.identidade_divergente",
+                    "A conferência acusou identidade diferente da conta registrada.",
+                    false,
+                ));
+            }
+            ResultadoConferenciaBanco::IsolamentoReprovado
+            | ResultadoConferenciaBanco::IsolamentoReprovadoJaBloqueado => {
+                return Err(ErroApi::novo(
+                    422,
+                    "conta.isolamento_reprovado",
+                    "A conferência acusou isolamento reprovado; provedor desligado neste nó.",
+                    false,
+                ));
+            }
+        }
+        let (host_verif, url_validada) =
+            match res["url_verificacao"].as_str().filter(|s| !s.is_empty()) {
+                Some(url_crua) => {
+                    let (host, url_vol) = validar_url_verificacao_servidor(
+                        &srv,
+                        &ctx.pessoa,
+                        &conta_id,
+                        &provedor,
+                        &no_alvo,
+                        url_crua,
+                    )
+                    .await?;
+                    (Some(host), Some(url_vol))
+                }
+                None => {
+                    let h = res["host_verificacao"]
+                        .as_str()
+                        .and_then(extrair_host_seguro);
+                    (h, None)
+                }
+            };
+
+        if url_validada.is_some() {
+            vencedor = Some((no_alvo, host_verif, url_validada));
+            break;
+        }
+        if primeiro_sem_url.is_none() {
+            primeiro_sem_url = Some((no_alvo, host_verif));
+        }
     }
-    let (host_verif, url_validada) = match res["url_verificacao"].as_str().filter(|s| !s.is_empty())
-    {
-        Some(url_crua) => {
-            let (host, url_vol) = validar_url_verificacao_servidor(
-                &srv,
-                &ctx.pessoa,
-                &conta_id,
-                &provedor,
-                &no_alvo,
-                url_crua,
-            )
-            .await?;
-            (Some(host), Some(url_vol))
-        }
-        None => {
-            let h = res["host_verificacao"]
-                .as_str()
-                .and_then(extrair_host_seguro);
-            (h, None)
-        }
+
+    let (no_alvo, host_verif, url_validada) = if let Some(v) = vencedor {
+        v
+    } else if let Some((no_fallback, host_fallback)) = primeiro_sem_url {
+        (no_fallback, host_fallback, None)
+    } else if let Some(e) = primeiro_erro_exec {
+        return Err(e);
+    } else if let Some(retry_s) = primeiro_retry_s {
+        return Ok(erro_429_retry(
+            "perfil.sonda_frequente",
+            "Aguarde alguns segundos antes de consultar o endereço de verificação novamente.",
+            retry_s,
+        ));
+    } else {
+        return Err(comandos::desconectado());
     };
 
     // Auditoria leva APENAS o hostname (NUNCA a URL com `://`, `TC10-01` / `TC12-03`).

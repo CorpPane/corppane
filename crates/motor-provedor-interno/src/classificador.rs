@@ -89,14 +89,24 @@ pub fn classificar_em(
         return classificar_com_erro_rpc(entrada, agora_utc);
     }
 
-    // Sem erro estruturado JSON-RPC: somente mensagem canônica isolada sem progresso
-    // normal de ferramentas no turno (`C12-13.5`, `TC12-08`).
-    if entrada.ferramentas_concluidas_turno > 0 {
-        return ClassificacaoTurno::Nenhuma;
-    }
-
-    let Some(canonica) = mensagem_canonica_isolada(entrada.texto_turno) else {
-        return ClassificacaoTurno::Nenhuma;
+    // Sem erro estruturado JSON-RPC: sem ferramentas, aceita mensagem canônica isolada da CLI;
+    // após ferramentas concluídas, exige aviso com marcador `⚠` e qualificador concreto do
+    // provedor (ex.: `Resets in ...`, `Please upgrade your subscription` ou erro no log do turno),
+    // mantendo zero falso positivo em prosa (`C12-13.5`, `TC12-08`).
+    let canonica = if entrada.ferramentas_concluidas_turno > 0 {
+        let Some(c) = mensagem_canonica_apos_ferramentas(
+            entrada.texto_turno,
+            entrada.fatia_log_turno,
+            agora_utc,
+        ) else {
+            return ClassificacaoTurno::Nenhuma;
+        };
+        c
+    } else {
+        let Some(c) = mensagem_canonica_isolada(entrada.texto_turno) else {
+            return ClassificacaoTurno::Nenhuma;
+        };
+        c
     };
     let low = canonica.to_ascii_lowercase();
     let log_low = entrada.fatia_log_turno.to_ascii_lowercase();
@@ -129,8 +139,10 @@ pub fn classificar_em(
 
     if contem_limite_grupo(&low) {
         let combinado = format!("{low}\n{log_low}");
-        let (tipo, janela) = detectar_janela_limite(&combinado, None);
         let volta_em = extrair_volta_em(None, Some(canonica), entrada.fatia_log_turno, agora_utc);
+        let (tipo_bruto, janela_bruta) = detectar_janela_limite(&combinado, None);
+        let (tipo, janela) =
+            inferir_janela_com_volta(tipo_bruto, janela_bruta, volta_em.as_deref(), agora_utc);
         return ClassificacaoTurno::LimiteGrupo {
             tipo,
             janela,
@@ -310,13 +322,15 @@ fn classificar_com_erro_rpc(
         || (combinado_rpc.contains("resource_exhausted"))
     {
         let tudo_low = format!("{combinado_rpc}\n{log_low}");
-        let (tipo, janela) = detectar_janela_limite(&tudo_low, entrada.erro_rpc_dados);
         let volta_em = extrair_volta_em(
             entrada.erro_rpc_dados,
             entrada.erro_rpc_mensagem,
             entrada.fatia_log_turno,
             agora_utc,
         );
+        let (tipo_bruto, janela_bruta) = detectar_janela_limite(&tudo_low, entrada.erro_rpc_dados);
+        let (tipo, janela) =
+            inferir_janela_com_volta(tipo_bruto, janela_bruta, volta_em.as_deref(), agora_utc);
         return ClassificacaoTurno::LimiteGrupo {
             tipo,
             janela,
@@ -327,6 +341,70 @@ fn classificar_com_erro_rpc(
     }
 
     ClassificacaoTurno::Nenhuma
+}
+
+/// Versão restrita de [`mensagem_canonica_isolada`] para turnos que já concluíram ferramentas:
+/// a CLI do Antigravity pode bater na cota no meio de um turno (após 1+ chamadas de ferramenta)
+/// e encerrar sem erro JSON-RPC emitindo um único pedaço `⚠ Individual quota reached. Please
+/// upgrade your subscription to increase your limits. Resets in 134h59m19s.`.
+/// Para evitar qualquer falso positivo em prosa ou eco curto de teste (`TC12-08`), exige:
+/// 1. mensagem curta isolada iniciada por `⚠`; e
+/// 2. prova concreta do provedor (tempo de reset explícito, instrução canônica do provedor ou
+///    corroboração na fatia do turno no log privado).
+fn mensagem_canonica_apos_ferramentas<'a>(
+    texto: &'a str,
+    fatia_log: &str,
+    agora_utc: OffsetDateTime,
+) -> Option<&'a str> {
+    let limpo = mensagem_canonica_isolada(texto)?;
+    if !limpo.starts_with('⚠') {
+        return None;
+    }
+    let low = limpo.to_ascii_lowercase();
+    let tem_reset = procurar_reset_relativo_em_texto(limpo, agora_utc).is_some()
+        || procurar_rfc3339_em_texto(limpo).is_some()
+        || procurar_reset_claude_em_texto(limpo, agora_utc).is_some();
+    let tem_instrucao_provedor = low.contains("please upgrade your subscription")
+        || low.contains("switch to gemini models")
+        || low.contains("switch to another model")
+        || low.contains("verify your account to continue")
+        || contem_sem_licenca(&low);
+    let tem_corroboracao_log = !fatia_log.trim().is_empty() && {
+        let log_low = fatia_log.to_ascii_lowercase();
+        log_low.contains("resource_exhausted")
+            || log_low.contains("validation_required")
+            || log_low.contains("subscription_required")
+            || log_low.contains("quota_exceeded")
+    };
+    if tem_reset || tem_instrucao_provedor || tem_corroboracao_log {
+        Some(limpo)
+    } else {
+        None
+    }
+}
+
+/// Quando o texto do erro não nomeia a janela (`"5-hour"` vs `"weekly"`), mas traz um `volta_em`
+/// além de 6 horas no futuro (ex.: `Resets in 134h59m19s.`), a trava é semanal — jamais 5h.
+fn inferir_janela_com_volta(
+    tipo: &'static str,
+    janela: Option<&'static str>,
+    volta_em: Option<&str>,
+    agora_utc: OffsetDateTime,
+) -> (&'static str, Option<&'static str>) {
+    if janela.is_some() || tipo != "limitado" {
+        return (tipo, janela);
+    }
+    let Some(v) = volta_em else {
+        return (tipo, janela);
+    };
+    let Ok(dt) = OffsetDateTime::parse(v, &Rfc3339) else {
+        return (tipo, janela);
+    };
+    if dt.unix_timestamp() - agora_utc.unix_timestamp() > 6 * 3_600 {
+        ("limitado_semanal", Some("semanal"))
+    } else {
+        (tipo, janela)
+    }
 }
 
 /// Reconhece apenas mensagens canônicas isoladas de sistema da CLI (não prosa conversacional).
@@ -1314,5 +1392,75 @@ mod testes {
             }
             outro => panic!("esperado LimiteModelo, veio {outro:?}"),
         }
+    }
+
+    #[test]
+    fn classifica_individual_quota_reached_apos_ferramentas_com_reset_semanal() {
+        let agora = OffsetDateTime::parse("2026-12-31T15:27:00Z", &Rfc3339).unwrap();
+
+        // Caso real de produção (#105739, 31/12/2026): após 2 ferramentas concluídas no mesmo turno,
+        // Antigravity emitiu aviso de cota semanal sem erro JSON-RPC e encerrou o turno.
+        let r = classificar_em(
+            &EntradaClassificacao {
+                em_replay: false,
+                erro_rpc_codigo: None,
+                erro_rpc_mensagem: None,
+                erro_rpc_dados: None,
+                texto_turno: "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 134h59m19s.\n",
+                fatia_log_turno: "",
+                ferramentas_concluidas_turno: 2,
+            },
+            agora,
+        );
+        assert_eq!(
+            r,
+            ClassificacaoTurno::LimiteGrupo {
+                tipo: "limitado_semanal",
+                janela: Some("semanal"),
+                volta_em: Some("2027-01-06T06:26:19Z".into()),
+                modelo_do_erro: None,
+                grupo_nativo: None,
+            }
+        );
+
+        // Reset curto (<= 6h) após ferramentas continua com janela desconhecida ("limitado"),
+        // sem promover falsamente para semanal.
+        let r_curto = classificar_em(
+            &EntradaClassificacao {
+                em_replay: false,
+                erro_rpc_codigo: None,
+                erro_rpc_mensagem: None,
+                erro_rpc_dados: None,
+                texto_turno: "⚠ Individual quota reached. Resets in 2h30m.",
+                fatia_log_turno: "",
+                ferramentas_concluidas_turno: 1,
+            },
+            agora,
+        );
+        assert_eq!(
+            r_curto,
+            ClassificacaoTurno::LimiteGrupo {
+                tipo: "limitado",
+                janela: None,
+                volta_em: Some("2026-12-31T17:57:00Z".into()),
+                modelo_do_erro: None,
+                grupo_nativo: None,
+            }
+        );
+
+        // Prosa do modelo citando o texto inteiro após ferramentas NÃO pode disparar falso positivo.
+        let r_prosa = classificar_em(
+            &EntradaClassificacao {
+                em_replay: false,
+                erro_rpc_codigo: None,
+                erro_rpc_mensagem: None,
+                erro_rpc_dados: None,
+                texto_turno: "Encontrei a mensagem \"⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 134h59m19s.\" nos logs.",
+                fatia_log_turno: "",
+                ferramentas_concluidas_turno: 2,
+            },
+            agora,
+        );
+        assert_eq!(r_prosa, ClassificacaoTurno::Nenhuma);
     }
 }
