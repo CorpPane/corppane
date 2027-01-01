@@ -1681,12 +1681,12 @@ impl ServicoRegras {
                LEFT JOIN itens_origem_app ioa ON ioa.item_id = i.id \
               WHERE i.id = ? AND i.email = ?",
         )
-            .bind(id)
-            .bind(email)
-            .fetch_optional(&self.nucleo)
-            .await
-            .map_err(|e| Recusa::erro_interno(format!("Falha ao buscar item: {e}")))?
-            .ok_or_else(|| Recusa::nao_encontrado("Item não encontrado."))?;
+        .bind(id)
+        .bind(email)
+        .fetch_optional(&self.nucleo)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao buscar item: {e}")))?
+        .ok_or_else(|| Recusa::nao_encontrado("Item não encontrado."))?;
         mapear_item(&row)
     }
 
@@ -1787,7 +1787,8 @@ impl ServicoRegras {
         // Rotinas, tarefas, respostas de dúvida e itens do sistema sem modelo explícito NUNCA
         // herdam `pes.modelo_tarefa`/`pes.esforco_tarefa` (escolha temporária da caixa manual,
         // #103259); seguem a regra do funcionário/equipe.
-        let herda_padrao_caixa = matches!(entrada.origem.as_deref(), None | Some("") | Some("manual"));
+        let herda_padrao_caixa =
+            matches!(entrada.origem.as_deref(), None | Some("") | Some("manual"));
         let mod_ped = match &entrada.modelo_tarefa {
             Some(v) => validar_modelo_tarefa(v).map_err(Recusa::entrada_invalida)?,
             None if !herda_padrao_caixa => String::new(),
@@ -2137,7 +2138,10 @@ impl ServicoRegras {
                     } else {
                         "geral/manual".to_owned()
                     },
-                    titulo: corta(&texto_final.split_whitespace().collect::<Vec<_>>().join(" "), 58),
+                    titulo: corta(
+                        &texto_final.split_whitespace().collect::<Vec<_>>().join(" "),
+                        58,
+                    ),
                     motivo,
                     funcionario_id: None,
                     startup_id: None,
@@ -2202,7 +2206,9 @@ impl ServicoRegras {
                         .fetch_optional(&self.nucleo)
                         .await
                         .map_err(|e| {
-                            Recusa::erro_interno(format!("Falha ao conferir origem da conversa: {e}"))
+                            Recusa::erro_interno(format!(
+                                "Falha ao conferir origem da conversa: {e}"
+                            ))
                         })?;
                         let (conv_app, conv_oculta) = meta.unwrap_or_default();
                         if conv_app != app_slug {
@@ -2311,10 +2317,9 @@ impl ServicoRegras {
             .map(|f| f.4.clone())
             .unwrap_or_default();
 
-        let mut tx =
-            self.nucleo.begin().await.map_err(|e| {
-                Recusa::erro_interno(format!("Falha ao abrir transação do item do app: {e}"))
-            })?;
+        let mut tx = self.nucleo.begin().await.map_err(|e| {
+            Recusa::erro_interno(format!("Falha ao abrir transação do item do app: {e}"))
+        })?;
         let res_ins = sqlx::query(
             "INSERT INTO itens \
              (email, texto, area_trabalho, modelo, esforco, anexos, modelo_tarefa, esforco_tarefa, \
@@ -2362,9 +2367,9 @@ impl ServicoRegras {
         .execute(&mut *tx)
         .await
         .map_err(|e| Recusa::erro_interno(format!("Falha ao gravar opções do item do app: {e}")))?;
-        tx.commit().await.map_err(|e| {
-            Recusa::erro_interno(format!("Falha ao commitar item do app: {e}"))
-        })?;
+        tx.commit()
+            .await
+            .map_err(|e| Recusa::erro_interno(format!("Falha ao commitar item do app: {e}")))?;
 
         let item = self.um_item(&pes.email, item_id).await?;
         let forcou = entrada.forcar_modelo
@@ -2399,7 +2404,9 @@ impl ServicoRegras {
                             .bind(sid)
                             .fetch_optional(&self.nucleo)
                             .await
-                            .map_err(|e| Recusa::erro_interno(format!("Falha ao ler startup: {e}")))?
+                            .map_err(|e| {
+                                Recusa::erro_interno(format!("Falha ao ler startup: {e}"))
+                            })?
                             .map(|r| col_req::<String>(&r, "slug"))
                             .transpose()?
                             .unwrap_or_else(|| "empresa".to_owned())
@@ -2472,8 +2479,15 @@ impl ServicoRegras {
             "app={app_slug} visivel={} nova={}",
             entrada.chat_visivel, entrada.nova_conversa
         );
-        self.anotar(&pes.email, &p.via, "item_app", &item_id.to_string(), &det, t)
-            .await?;
+        self.anotar(
+            &pes.email,
+            &p.via,
+            "item_app",
+            &item_id.to_string(),
+            &det,
+            t,
+        )
+        .await?;
         Ok(ResultadoCriarItem {
             id: item_id,
             area: area_trabalho,
@@ -2514,9 +2528,12 @@ impl ServicoRegras {
             .bind(&pes.email)
             .fetch_optional(&self.nucleo)
             .await
-            .map_err(|e| Recusa::erro_interno(format!("Falha ao conferir visibilidade da conversa: {e}")))?;
-            let compat = meta
-                .is_some_and(|(oapp, oc)| oc != 0 && !item.origem_app.is_empty() && oapp == item.origem_app);
+            .map_err(|e| {
+                Recusa::erro_interno(format!("Falha ao conferir visibilidade da conversa: {e}"))
+            })?;
+            let compat = meta.is_some_and(|(oapp, oc)| {
+                oc != 0 && !item.origem_app.is_empty() && oapp == item.origem_app
+            });
             if !compat {
                 conv = None;
             }
@@ -2816,8 +2833,8 @@ impl ServicoRegras {
         if item.estado == "cancelado" {
             return Ok(());
         }
-        let descartavel = item.estado == "erro"
-            || (item.estado == "decidido" && !item.erro.trim().is_empty());
+        let descartavel =
+            item.estado == "erro" || (item.estado == "decidido" && !item.erro.trim().is_empty());
         if !descartavel {
             return Err(Recusa::conflito(
                 "Só dá pra descartar mensagem que está com erro.",
@@ -6331,10 +6348,7 @@ impl ServicoRegras {
             .avisar(AvisoSino {
                 email,
                 texto: format!("Resposta à dúvida #{id} não chegou"),
-                detalhe: format!(
-                    "{detalhe} (conversa #{}: «{perg_curta}»)",
-                    duv.conversa_id
-                ),
+                detalhe: format!("{detalhe} (conversa #{}: «{perg_curta}»)", duv.conversa_id),
                 grave: true,
                 caminho: "/#duvidas".to_owned(),
                 chave: format!("duvida-{id}-nao-entregue-{t}"),
@@ -7508,45 +7522,49 @@ impl ServicoRegras {
         }
 
         // Dúvidas (até 60). Leo: a aberta ou respondida sempre entra, mesmo antiga; as já
-        // entregues ou descartadas só completam o resto, para não empurrarem para fora da tela a
-        // dúvida que ainda espera a pessoa (a sessão ficava "esperando ok" sem nada para responder).
-        let sql_duv = format!(
-            "SELECT d.* FROM duvidas d \
-              WHERE d.email IN ({emails}) \
-                AND ( \
-                    (d.origem != '' AND (CASE WHEN d.area_trabalho = '' THEN ?{casa} ELSE d.area_trabalho END) = ?{area}) \
-                    OR (d.origem = '' AND EXISTS ( \
-                        SELECT 1 FROM conversas c \
-                         WHERE c.id = d.conversa_id \
-                           AND c.email IN ({emails}) \
-                           AND (CASE WHEN c.area_trabalho = '' THEN ?{casa} ELSE c.area_trabalho END) = ?{area} \
-                           AND (c.email = ?{eu} OR (c.orquestrada != 0 AND c.estado != 'arquivada')) \
-                    )) \
-                ) \
-              ORDER BY CASE WHEN d.estado IN ('aberta', 'respondida') THEN 0 ELSE 1 END, d.id DESC \
-              LIMIT 300",
+        // entregues ou descartadas só completam o resto (até 12), para não empurrarem para fora
+        // da tela a dúvida que ainda espera a pessoa (nem inflar `/api/orq/estado` com histórico).
+        // Duas consultas indexadas (`idx_duvidas_email_estado_id` e `idx_duvidas_email_id`) evitam
+        // `USE TEMP B-TREE FOR ORDER BY` sobre todas as dúvidas históricas da pessoa.
+        let filtro_area_duv = format!(
+            "( \
+                (d.origem != '' AND (CASE WHEN d.area_trabalho = '' THEN ?{casa} ELSE d.area_trabalho END) = ?{area}) \
+                OR (d.origem = '' AND EXISTS ( \
+                    SELECT 1 FROM conversas c \
+                     WHERE c.id = d.conversa_id \
+                       AND c.email IN ({emails}) \
+                       AND (CASE WHEN c.area_trabalho = '' THEN ?{casa} ELSE c.area_trabalho END) = ?{area} \
+                       AND (c.email = ?{eu} OR (c.orquestrada != 0 AND c.estado != 'arquivada')) \
+                )) \
+            )",
             emails = in_emails(1),
             casa = n_emails + 1,
             area = n_emails + 2,
             eu = n_emails + 3,
         );
-        let mut q_duv = sqlx::query(&sql_duv);
+        let sql_duv_ativas = format!(
+            "SELECT d.* FROM duvidas d \
+              WHERE d.email IN ({emails}) \
+                AND d.estado IN ('aberta', 'respondida') \
+                AND {filtro_area_duv} \
+              ORDER BY d.id DESC \
+              LIMIT 300",
+            emails = in_emails(1),
+        );
+        let mut q_duv_ativas = sqlx::query(&sql_duv_ativas);
         for em in &emails_ordenados {
-            q_duv = q_duv.bind(*em);
+            q_duv_ativas = q_duv_ativas.bind(*em);
         }
-        let duv_rows = q_duv
+        let duv_ativas_rows = q_duv_ativas
             .bind(&self.cfg.area_casa)
             .bind(&area)
             .bind(&email)
             .fetch_all(&self.nucleo)
             .await
-            .map_err(|e| Recusa::erro_interno(format!("Falha ao carregar dúvidas: {e}")))?;
+            .map_err(|e| Recusa::erro_interno(format!("Falha ao carregar dúvidas ativas: {e}")))?;
+
         let mut duvs = Vec::new();
-        // Todas as dúvidas abertas/respondidas sempre entram (até 60); dúvidas já encerradas
-        // (`entregue`/`descartada`) ficam limitadas a 12 para não inflar `/api/orq/estado` com
-        // >100 KB de histórico morto a cada atualização.
-        let mut encerradas_qtd = 0usize;
-        for r in duv_rows {
+        for r in duv_ativas_rows {
             let d = mapear_duvida(&r)?;
             if !emails_permitidos.contains(&d.email) {
                 continue;
@@ -7557,16 +7575,56 @@ impl ServicoRegras {
                 por_id.contains_key(&d.conversa_id)
             };
             if ok_area {
-                let eh_ativa = matches!(d.estado.as_str(), "aberta" | "respondida");
-                if !eh_ativa {
-                    if encerradas_qtd >= 12 {
-                        continue;
-                    }
-                    encerradas_qtd += 1;
-                }
                 duvs.push(d);
                 if duvs.len() >= 60 {
                     break;
+                }
+            }
+        }
+
+        if duvs.len() < 60 {
+            let sql_duv_enc = format!(
+                "SELECT d.* FROM duvidas d \
+                  WHERE d.email IN ({emails}) \
+                    AND d.estado NOT IN ('aberta', 'respondida') \
+                    AND {filtro_area_duv} \
+                  ORDER BY d.id DESC \
+                  LIMIT 120",
+                emails = in_emails(1),
+            );
+            let mut q_duv_enc = sqlx::query(&sql_duv_enc);
+            for em in &emails_ordenados {
+                q_duv_enc = q_duv_enc.bind(*em);
+            }
+            let duv_enc_rows = q_duv_enc
+                .bind(&self.cfg.area_casa)
+                .bind(&area)
+                .bind(&email)
+                .fetch_all(&self.nucleo)
+                .await
+                .map_err(|e| {
+                    Recusa::erro_interno(format!("Falha ao carregar dúvidas encerradas: {e}"))
+                })?;
+            let mut encerradas_qtd = 0usize;
+            for r in duv_enc_rows {
+                let d = mapear_duvida(&r)?;
+                if !emails_permitidos.contains(&d.email) {
+                    continue;
+                }
+                let ok_area = if !d.origem.is_empty() {
+                    self.area_efetiva(&d.area_trabalho) == area
+                } else {
+                    por_id.contains_key(&d.conversa_id)
+                };
+                if ok_area {
+                    if encerradas_qtd >= 12 {
+                        break;
+                    }
+                    encerradas_qtd += 1;
+                    duvs.push(d);
+                    if duvs.len() >= 60 {
+                        break;
+                    }
                 }
             }
         }
@@ -7776,7 +7834,8 @@ impl ServicoRegras {
             if let Ok(cid) = alvo.parse::<i64>()
                 && cid > 0
             {
-                if let std::collections::hash_map::Entry::Vacant(e) = aviso_concluida_em.entry(cid) {
+                if let std::collections::hash_map::Entry::Vacant(e) = aviso_concluida_em.entry(cid)
+                {
                     e.insert(em);
                     if !detalhe.trim().is_empty() {
                         aviso_concluida_detalhe.insert(cid, detalhe);
@@ -9348,13 +9407,17 @@ mod testes_rotina_sem_harness_de_rotina {
                 t0 + 200,
             )
             .await?;
-        assert_ne!(conv_id, 1, "item oculto de app não pode acoplar em conversa visível da pessoa");
+        assert_ne!(
+            conv_id, 1,
+            "item oculto de app não pode acoplar em conversa visível da pessoa"
+        );
 
-        let (oculta, origem_app): (i64, String) =
-            sqlx::query_as("SELECT oculta, origem_app FROM conversas_origem_app WHERE conversa_id = ?1")
-                .bind(conv_id)
-                .fetch_one(&bancos.nucleo.pool)
-                .await?;
+        let (oculta, origem_app): (i64, String) = sqlx::query_as(
+            "SELECT oculta, origem_app FROM conversas_origem_app WHERE conversa_id = ?1",
+        )
+        .bind(conv_id)
+        .fetch_one(&bancos.nucleo.pool)
+        .await?;
         assert_eq!(oculta, 1);
         assert_eq!(origem_app, "crm");
 
@@ -9374,12 +9437,19 @@ mod testes_rotina_sem_harness_de_rotina {
         .execute(&bancos.nucleo.pool)
         .await?;
 
-        let est = svc
-            .estado(&leo, &OpcoesEstado::default(), t0 + 500)
-            .await?;
-        assert!(est.conversas.iter().all(|c| c.id != conv_id), "conversa oculta fora da lista padrão");
-        assert!(est.itens.iter().all(|i| i.id != criado.id), "item oculto fora da Caixa padrão");
-        assert!(est.duvidas.iter().any(|d| d.id == 50), "dúvida de chat oculto aparece em Por ti");
+        let est = svc.estado(&leo, &OpcoesEstado::default(), t0 + 500).await?;
+        assert!(
+            est.conversas.iter().all(|c| c.id != conv_id),
+            "conversa oculta fora da lista padrão"
+        );
+        assert!(
+            est.itens.iter().all(|i| i.id != criado.id),
+            "item oculto fora da Caixa padrão"
+        );
+        assert!(
+            est.duvidas.iter().any(|d| d.id == 50),
+            "dúvida de chat oculto aparece em Por ti"
+        );
 
         bancos.fechar().await;
         Ok(())
@@ -9496,7 +9566,8 @@ mod testes_rotina_sem_harness_de_rotina {
     }
 
     #[tokio::test]
-    async fn rotina_tarefa_e_duvida_nao_herdam_modelo_da_caixa_manual() -> Result<(), Box<dyn std::error::Error>> {
+    async fn rotina_tarefa_e_duvida_nao_herdam_modelo_da_caixa_manual()
+    -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let bancos = abrir_conjunto_bancos(dir.path()).await?;
         let t0 = 1_760_000_000_000_i64;
@@ -9602,13 +9673,8 @@ mod testes_rotina_sem_harness_de_rotina {
             }],
             ..ConfigRegras::default()
         };
-        let svc = ServicoRegras::novo(
-            pool.clone(),
-            bancos.eventos.pool.clone(),
-            cfg,
-            None,
-        )
-        .com_harness_rotinas(vec!["claude".to_owned(), "antigravity".to_owned()]);
+        let svc = ServicoRegras::novo(pool.clone(), bancos.eventos.pool.clone(), cfg, None)
+            .com_harness_rotinas(vec!["claude".to_owned(), "antigravity".to_owned()]);
         let leo = PessoaAgenda {
             email: "leo@ex.com".to_owned(),
             nome: "Leo".to_owned(),

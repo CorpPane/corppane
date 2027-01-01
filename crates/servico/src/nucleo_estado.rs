@@ -806,6 +806,26 @@ struct ColecaoEstadoSnap {
     por_id: HashMap<i64, Arc<ItemEstadoSnap>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarcaDbEstadoOrq {
+    /// Marca semântica (migração 127): revisões de domínio em `nucleo.db` (`orq_estado_rev`)
+    /// + assinatura indexada de `registro(acao = 'aviso-concluida')` em `eventos.db`.
+    /// Imune a tabelas ruidosas (`nos_metricas`, `servico_ferramentas_credenciais`,
+    /// heartbeats de `servico_nos`, `credencial.*` em `registro`, `eventos_consumo`, etc.).
+    Semantica {
+        rev_orq: i64,
+        rev_gasto: i64,
+        aviso_qtd: i64,
+        aviso_max_id: i64,
+        aviso_max_em: i64,
+        aviso_len_det: i64,
+    },
+    /// Fallback legado por `PRAGMA data_version` quando a tabela `orq_estado_rev` não existe.
+    DataVersion(u64, i64, i64),
+}
+
+const JANELA_AVISO_CONCLUIDA_MS: i64 = 7 * 86_400_000;
+
 #[derive(Clone)]
 struct SnapshotEstadoOrq {
     versao: String,
@@ -815,7 +835,7 @@ struct SnapshotEstadoOrq {
     colecoes: BTreeMap<String, ColecaoEstadoSnap>,
     /// Serialização JSON completa (com `"versao"`), mantida apenas no snapshot mais recente da chave.
     bytes_completo: Option<axum::body::Bytes>,
-    marca_db: Option<(u64, i64, i64)>,
+    marca_db: Option<MarcaDbEstadoOrq>,
     roteador_info: (bool, String),
     calculado_em: i64,
 }
@@ -870,10 +890,16 @@ struct VooSnapshotEstadoOrq {
     rx: tokio::sync::watch::Receiver<Option<ResultadoSnapshotVoo>>,
 }
 
-/// Observador SQLite somente-leitura dedicado para consultar `PRAGMA data_version` em ~0,05 ms.
-/// Como usa conexões próprias que nunca escrevem, qualquer commit em `pool_nucleo()` ou
-/// `pool_eventos()` (inclusive `UPDATE` direto em testes) incrementa `data_version` imediatamente.
+/// Observador de mudanças de banco para o cache de `GET /api/orq/estado`.
+///
+/// Usa primariamente a revisão semântica (`orq_estado_rev` em `nucleo.db` + consulta indexada
+/// de `aviso-concluida` em `eventos.db`), desacoplando o cache 304/delta do `PRAGMA data_version`
+/// global que muda a cada ~1 s por ruído (`credencial.*`, `nos_metricas`, `eventos_consumo`,
+/// heartbeats de nós e streaming). Mantém fallback para `PRAGMA data_version` em conexões RO
+/// dedicadas caso `orq_estado_rev` não exista no banco.
 struct ObservadorDbEstadoOrq {
+    pool_nucleo: SqlitePool,
+    pool_eventos: SqlitePool,
     caminho_nucleo: Option<PathBuf>,
     caminho_eventos: Option<PathBuf>,
     con_nucleo: tokio::sync::Mutex<Option<sqlx::SqliteConnection>>,
@@ -883,7 +909,10 @@ struct ObservadorDbEstadoOrq {
 
 impl ObservadorDbEstadoOrq {
     async fn caminho_arquivo_pool(pool: &SqlitePool) -> Option<PathBuf> {
-        let rows = sqlx::query("PRAGMA database_list").fetch_all(pool).await.ok()?;
+        let rows = sqlx::query("PRAGMA database_list")
+            .fetch_all(pool)
+            .await
+            .ok()?;
         for r in rows {
             let nome: String = r.try_get("name").ok()?;
             if nome == "main" {
@@ -919,6 +948,8 @@ impl ObservadorDbEstadoOrq {
             None => None,
         };
         Self {
+            pool_nucleo: pool_nucleo.clone(),
+            pool_eventos: pool_eventos.clone(),
             caminho_nucleo,
             caminho_eventos,
             con_nucleo: tokio::sync::Mutex::new(con_nucleo),
@@ -953,7 +984,7 @@ impl ObservadorDbEstadoOrq {
         Some(v)
     }
 
-    async fn marca(&self) -> Option<(u64, i64, i64)> {
+    async fn marca_data_version(&self) -> Option<(u64, i64, i64)> {
         let dv_n = Self::ler_data_version(
             self.caminho_nucleo.as_deref(),
             &self.con_nucleo,
@@ -968,23 +999,84 @@ impl ObservadorDbEstadoOrq {
         .await?;
         Some((self.epoca.load(Ordering::Acquire), dv_n, dv_e))
     }
+
+    async fn marca_semantica(&self, email: &str, agora_ms: i64) -> Option<MarcaDbEstadoOrq> {
+        let row_n = sqlx::query(
+            "SELECT \
+               COALESCE(MAX(CASE WHEN escopo = 'orq' THEN rev END), -1) AS rev_orq, \
+               COALESCE(MAX(CASE WHEN escopo = 'gasto' THEN rev END), -1) AS rev_gasto \
+             FROM orq_estado_rev \
+             WHERE escopo IN ('orq', 'gasto')",
+        )
+        .fetch_one(&self.pool_nucleo)
+        .await
+        .ok()?;
+        let rev_orq: i64 = row_n.try_get("rev_orq").ok()?;
+        let rev_gasto: i64 = row_n.try_get("rev_gasto").ok()?;
+        if rev_orq < 0 || rev_gasto < 0 {
+            return None;
+        }
+        let email_norm = email.trim().to_ascii_lowercase();
+        let corte = agora_ms.saturating_sub(JANELA_AVISO_CONCLUIDA_MS);
+        let row_e = sqlx::query(
+            "SELECT COUNT(*) AS qtd, \
+                    COALESCE(MAX(id), 0) AS max_id, \
+                    COALESCE(MAX(em), 0) AS max_em, \
+                    COALESCE(SUM(LENGTH(COALESCE(detalhe, ''))), 0) AS len_det \
+             FROM registro \
+             WHERE email = ?1 AND acao = 'aviso-concluida' AND em >= ?2",
+        )
+        .bind(&email_norm)
+        .bind(corte)
+        .fetch_one(&self.pool_eventos)
+        .await
+        .ok()?;
+        Some(MarcaDbEstadoOrq::Semantica {
+            rev_orq,
+            rev_gasto,
+            aviso_qtd: row_e.try_get("qtd").unwrap_or(0),
+            aviso_max_id: row_e.try_get("max_id").unwrap_or(0),
+            aviso_max_em: row_e.try_get("max_em").unwrap_or(0),
+            aviso_len_det: row_e.try_get("len_det").unwrap_or(0),
+        })
+    }
+
+    async fn marca_para(&self, email: &str, agora_ms: i64) -> Option<MarcaDbEstadoOrq> {
+        if let Some(m) = self.marca_semantica(email, agora_ms).await {
+            return Some(m);
+        }
+        self.marca_data_version()
+            .await
+            .map(|(e, n, ev)| MarcaDbEstadoOrq::DataVersion(e, n, ev))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct MarcaGastoEstado {
-    ses_qtd: i64,
-    ses_max_atu: i64,
-    ses_sum_atu: i64,
-    filhas_qtd: i64,
-    conv_filhas_qtd: i64,
-    conv_filhas_sum: i64,
-    nos_qtd: i64,
-    nos_max_atu: i64,
-    bm_qtd: i64,
-    bm_max_atu: i64,
-    meta_atu: i64,
-    meta_len: i64,
-    cids_hash: [u8; 32],
+enum MarcaGastoEstado {
+    /// Marca leve via `orq_estado_rev('gasto')` (migração 127): sem varrer `servico_sessoes`
+    /// e imune a heartbeats em `servico_nos` e streaming sem mudança de gasto.
+    Rev {
+        rev_gasto: i64,
+        conv_filhas_qtd: i64,
+        conv_filhas_sum: i64,
+        cids_hash: [u8; 32],
+    },
+    /// Fallback legado para bancos sem tabela `orq_estado_rev`.
+    Legado {
+        ses_qtd: i64,
+        ses_max_atu: i64,
+        ses_sum_atu: i64,
+        filhas_qtd: i64,
+        conv_filhas_qtd: i64,
+        conv_filhas_sum: i64,
+        nos_qtd: i64,
+        nos_max_atu: i64,
+        bm_qtd: i64,
+        bm_max_atu: i64,
+        meta_atu: i64,
+        meta_len: i64,
+        cids_hash: [u8; 32],
+    },
 }
 
 #[derive(Clone)]
@@ -1050,7 +1142,7 @@ fn construir_snapshot_estado_orq(
     mut val: Value,
     agora: i64,
     anterior: Option<&SnapshotEstadoOrq>,
-    marca_db: Option<(u64, i64, i64)>,
+    marca_db: Option<MarcaDbEstadoOrq>,
     roteador_info: (bool, String),
 ) -> Result<Arc<SnapshotEstadoOrq>, ErroEstadoOrqVoo> {
     let Some(obj) = val.as_object_mut() else {
@@ -1145,9 +1237,7 @@ fn serializar_snapshot_completo(
     agora: i64,
     marcar_completo: bool,
 ) -> Result<axum::body::Bytes, ErroEstadoOrqVoo> {
-    if !marcar_completo
-        && let Some(b) = snap.bytes_completo.as_ref()
-    {
+    if !marcar_completo && let Some(b) = snap.bytes_completo.as_ref() {
         return Ok(b.clone());
     }
     let mut obj = serde_json::Map::new();
@@ -1291,7 +1381,10 @@ fn montar_delta_estado_orq(
         payload.insert("secoes".to_owned(), Value::Object(secoes_diff));
     }
     if !secoes_removidas.is_empty() {
-        payload.insert("secoes_removidas".to_owned(), Value::Array(secoes_removidas));
+        payload.insert(
+            "secoes_removidas".to_owned(),
+            Value::Array(secoes_removidas),
+        );
     }
     if !colecoes_diff.is_empty() {
         payload.insert("colecoes".to_owned(), Value::Object(colecoes_diff));
@@ -1507,6 +1600,7 @@ pub struct NucleoDominio {
     estado_orq_snap_em_voo: Arc<Mutex<HashMap<ChaveEstadoOrq, VooSnapshotEstadoOrq>>>,
     estado_orq_obs_db: Arc<ObservadorDbEstadoOrq>,
     estado_orq_cache_gasto: Mutex<HashMap<(String, String, String), EntradaCacheGastoEstado>>,
+    estado_orq_cache_sessoes_gasto: crate::gasto::CacheGastoSessoes,
     orcamento_roteamento_ms: AtomicU64,
     max_paralelo_roteamento: AtomicUsize,
 }
@@ -2602,6 +2696,7 @@ impl NucleoDominio {
             estado_orq_snap_em_voo: Arc::new(Mutex::new(HashMap::new())),
             estado_orq_obs_db,
             estado_orq_cache_gasto: Mutex::new(HashMap::new()),
+            estado_orq_cache_sessoes_gasto: crate::gasto::CacheGastoSessoes::novo(),
             orcamento_roteamento_ms: AtomicU64::new(ORCAMENTO_ROTEAMENTO_CAIXA_MS),
             max_paralelo_roteamento: AtomicUsize::new(MAX_ROTEAMENTO_PARALELO_CAIXA),
         }))
@@ -3014,15 +3109,18 @@ impl NucleoDominio {
         }
     }
 
-    /// Marca leve do estado dos bancos (`PRAGMA data_version` em conexões RO dedicadas).
-    /// Qualquer escrita em `nucleo.db` ou `eventos.db` altera a marca imediatamente.
-    pub async fn marca_db_estado_orq(&self) -> Option<(u64, i64, i64)> {
-        self.estado_orq_obs_db.marca().await
+    /// Marca leve do estado dos bancos para `GET /api/orq/estado` (revisão semântica em
+    /// `orq_estado_rev` + `aviso-concluida` indexada em `eventos.db`, com fallback `data_version`).
+    pub async fn marca_db_estado_orq_para(
+        &self,
+        email: &str,
+        agora_ms: i64,
+    ) -> Option<MarcaDbEstadoOrq> {
+        self.estado_orq_obs_db.marca_para(email, agora_ms).await
     }
 
-    /// Enriquece `val` com `gasto` reutilizando cache leve quando `servico_sessoes`,
-    /// `servico_sessoes_filhas`, `servico_nos`, `benchmarks`, `servico_meta` e os vínculos
-    /// `(conversa_id, sessao, mae_id)` não mudaram (com guarda anti-colisão no mesmo segundo).
+    /// Enriquece `val` com `gasto` reutilizando cache agregado por `(rev_gasto, cids_hash)` e
+    /// cache em memória por sessão (`CacheGastoSessoes`) para nunca reler ~20–30 MB de `dados_json`.
     pub async fn enriquecer_gasto_estado_orq_cacheado(
         &self,
         srv: &crate::Srv,
@@ -3033,7 +3131,13 @@ impl NucleoDominio {
     ) {
         let mut cids = BTreeSet::new();
         let mut h_cids = Sha256::new();
-        for chave in ["conversas", "andamento", "esperando", "concluidas", "paradas"] {
+        for chave in [
+            "conversas",
+            "andamento",
+            "esperando",
+            "concluidas",
+            "paradas",
+        ] {
             if let Some(arr) = val.get(chave).and_then(Value::as_array) {
                 h_cids.update(chave.as_bytes());
                 h_cids.update(b":");
@@ -3078,45 +3182,6 @@ impl NucleoDominio {
         let cids_hash: [u8; 32] = h_cids.finalize().into();
 
         let pool = self.pool_nucleo();
-        // Usa apenas colunas inteiras/indexadas (sem `LENGTH(dados_json)` para nunca varrer
-        // páginas overflow de `servico_sessoes` em produção).
-        let marca_res = sqlx::query(
-            "SELECT \
-               (SELECT COUNT(*) FROM servico_sessoes WHERE dono_sessao = ?1) AS ses_qtd, \
-               (SELECT COALESCE(MAX(atualizado_em), 0) FROM servico_sessoes WHERE dono_sessao = ?1) AS ses_max_atu, \
-               (SELECT COALESCE(SUM(atualizado_em), 0) FROM servico_sessoes WHERE dono_sessao = ?1) AS ses_sum_atu, \
-               (SELECT COUNT(*) FROM servico_sessoes_filhas) AS filhas_qtd, \
-               (SELECT COUNT(*) FROM conversas WHERE email = ?3 AND mae_id IS NOT NULL) AS conv_filhas_qtd, \
-               (SELECT COALESCE(SUM(mae_id), 0) FROM conversas WHERE email = ?3 AND mae_id IS NOT NULL) AS conv_filhas_sum, \
-               (SELECT COUNT(*) FROM servico_nos) AS nos_qtd, \
-               (SELECT COALESCE(MAX(atualizado_em), 0) FROM servico_nos) AS nos_max_atu, \
-               (SELECT COUNT(*) FROM benchmarks) AS bm_qtd, \
-               (SELECT COALESCE(MAX(atualizado_em), 0) FROM benchmarks) AS bm_max_atu, \
-               (SELECT COALESCE(MAX(atualizado_em), 0) FROM servico_meta WHERE chave = ?2) AS meta_atu, \
-               (SELECT COALESCE(SUM(LENGTH(valor_json)), 0) FROM servico_meta WHERE chave = ?2) AS meta_len",
-        )
-        .bind(pessoa_casca)
-        .bind(crate::gasto_semanal::CHAVE_META_CALIBRACAO)
-        .bind(email)
-        .fetch_one(pool)
-        .await;
-
-        let marca = marca_res.ok().map(|r| MarcaGastoEstado {
-            ses_qtd: r.try_get("ses_qtd").unwrap_or(0),
-            ses_max_atu: r.try_get("ses_max_atu").unwrap_or(0),
-            ses_sum_atu: r.try_get("ses_sum_atu").unwrap_or(0),
-            filhas_qtd: r.try_get("filhas_qtd").unwrap_or(0),
-            conv_filhas_qtd: r.try_get("conv_filhas_qtd").unwrap_or(0),
-            conv_filhas_sum: r.try_get("conv_filhas_sum").unwrap_or(0),
-            nos_qtd: r.try_get("nos_qtd").unwrap_or(0),
-            nos_max_atu: r.try_get("nos_max_atu").unwrap_or(0),
-            bm_qtd: r.try_get("bm_qtd").unwrap_or(0),
-            bm_max_atu: r.try_get("bm_max_atu").unwrap_or(0),
-            meta_atu: r.try_get("meta_atu").unwrap_or(0),
-            meta_len: r.try_get("meta_len").unwrap_or(0),
-            cids_hash,
-        });
-
         let agora = agora_ms();
         let agora_s = crate::util::agora_unix();
         let chave_cache = (
@@ -3125,18 +3190,97 @@ impl NucleoDominio {
             area_id.to_owned(),
         );
 
-        // Guarda racy-clean: como `servico_sessoes.atualizado_em` tem resolução de 1 s, só
-        // reutiliza o cache quando a última escrita de sessão/nó/meta ocorreu há > 1 s.
-        let quente = marca.as_ref().is_none_or(|m| {
-            m.ses_max_atu >= agora_s - 1
-                || m.nos_max_atu >= agora_s - 1
-                || m.meta_atu >= agora_s - 1
-                || m.bm_max_atu >= agora - 1_000
-        });
+        // Caminho rápido (migração 127): consulta apenas `orq_estado_rev('gasto')` e a contagem
+        // de sub-conversas via `idx_conversas_mae_id` (zero scan em `servico_sessoes` e imune a
+        // heartbeats em `servico_nos` ou streaming sem mudança de gasto).
+        let marca_rev_res = sqlx::query(
+            "SELECT \
+               (SELECT rev FROM orq_estado_rev WHERE escopo = 'gasto') AS rev_gasto, \
+               (SELECT COUNT(*) FROM conversas WHERE email = ?1 AND mae_id IS NOT NULL) AS conv_filhas_qtd, \
+               (SELECT COALESCE(SUM(mae_id), 0) FROM conversas WHERE email = ?1 AND mae_id IS NOT NULL) AS conv_filhas_sum",
+        )
+        .bind(email)
+        .fetch_one(pool)
+        .await;
 
-        if !quente
-            && let Some(ref m_atual) = marca
-        {
+        let (marca, quente) = match marca_rev_res {
+            Ok(r)
+                if r.try_get::<Option<i64>, _>("rev_gasto")
+                    .ok()
+                    .flatten()
+                    .is_some() =>
+            {
+                let rev_gasto = r.try_get::<i64, _>("rev_gasto").unwrap_or(0);
+                let conv_filhas_qtd: i64 = r.try_get("conv_filhas_qtd").unwrap_or(0);
+                let conv_filhas_sum: i64 = r.try_get("conv_filhas_sum").unwrap_or(0);
+                (
+                    Some(MarcaGastoEstado::Rev {
+                        rev_gasto,
+                        conv_filhas_qtd,
+                        conv_filhas_sum,
+                        cids_hash,
+                    }),
+                    false,
+                )
+            }
+            _ => {
+                // Fallback legado para bancos sem `orq_estado_rev`.
+                let marca_res = sqlx::query(
+                    "SELECT \
+                       (SELECT COUNT(*) FROM servico_sessoes WHERE dono_sessao = ?1) AS ses_qtd, \
+                       (SELECT COALESCE(MAX(atualizado_em), 0) FROM servico_sessoes WHERE dono_sessao = ?1) AS ses_max_atu, \
+                       (SELECT COALESCE(SUM(atualizado_em), 0) FROM servico_sessoes WHERE dono_sessao = ?1) AS ses_sum_atu, \
+                       (SELECT COUNT(*) FROM servico_sessoes_filhas) AS filhas_qtd, \
+                       (SELECT COUNT(*) FROM conversas WHERE email = ?3 AND mae_id IS NOT NULL) AS conv_filhas_qtd, \
+                       (SELECT COALESCE(SUM(mae_id), 0) FROM conversas WHERE email = ?3 AND mae_id IS NOT NULL) AS conv_filhas_sum, \
+                       (SELECT COUNT(*) FROM servico_nos) AS nos_qtd, \
+                       (SELECT COALESCE(MAX(atualizado_em), 0) FROM servico_nos) AS nos_max_atu, \
+                       (SELECT COUNT(*) FROM benchmarks) AS bm_qtd, \
+                       (SELECT COALESCE(MAX(atualizado_em), 0) FROM benchmarks) AS bm_max_atu, \
+                       (SELECT COALESCE(MAX(atualizado_em), 0) FROM servico_meta WHERE chave = ?2) AS meta_atu, \
+                       (SELECT COALESCE(SUM(LENGTH(valor_json)), 0) FROM servico_meta WHERE chave = ?2) AS meta_len",
+                )
+                .bind(pessoa_casca)
+                .bind(crate::gasto_semanal::CHAVE_META_CALIBRACAO)
+                .bind(email)
+                .fetch_one(pool)
+                .await;
+
+                let m_leg = marca_res.ok().map(|r| MarcaGastoEstado::Legado {
+                    ses_qtd: r.try_get("ses_qtd").unwrap_or(0),
+                    ses_max_atu: r.try_get("ses_max_atu").unwrap_or(0),
+                    ses_sum_atu: r.try_get("ses_sum_atu").unwrap_or(0),
+                    filhas_qtd: r.try_get("filhas_qtd").unwrap_or(0),
+                    conv_filhas_qtd: r.try_get("conv_filhas_qtd").unwrap_or(0),
+                    conv_filhas_sum: r.try_get("conv_filhas_sum").unwrap_or(0),
+                    nos_qtd: r.try_get("nos_qtd").unwrap_or(0),
+                    nos_max_atu: r.try_get("nos_max_atu").unwrap_or(0),
+                    bm_qtd: r.try_get("bm_qtd").unwrap_or(0),
+                    bm_max_atu: r.try_get("bm_max_atu").unwrap_or(0),
+                    meta_atu: r.try_get("meta_atu").unwrap_or(0),
+                    meta_len: r.try_get("meta_len").unwrap_or(0),
+                    cids_hash,
+                });
+                let q = m_leg.as_ref().is_none_or(|m| match m {
+                    MarcaGastoEstado::Legado {
+                        ses_max_atu,
+                        nos_max_atu,
+                        meta_atu,
+                        bm_max_atu,
+                        ..
+                    } => {
+                        *ses_max_atu >= agora_s - 1
+                            || *nos_max_atu >= agora_s - 1
+                            || *meta_atu >= agora_s - 1
+                            || *bm_max_atu >= agora - 1_000
+                    }
+                    MarcaGastoEstado::Rev { .. } => false,
+                });
+                (m_leg, q)
+            }
+        };
+
+        if !quente && let Some(ref m_atual) = marca {
             let hit = {
                 let cache = self
                     .estado_orq_cache_gasto
@@ -3158,12 +3302,26 @@ impl NucleoDominio {
             }
         }
 
-        crate::gasto::enriquecer_estado_orq_json(srv, pool, pessoa_casca, email, area_id, val)
-            .await;
+        crate::gasto::enriquecer_estado_orq_json_com_cache(
+            srv,
+            pool,
+            pessoa_casca,
+            email,
+            area_id,
+            val,
+            Some(&self.estado_orq_cache_sessoes_gasto),
+        )
+        .await;
 
         if let Some(m_atual) = marca {
             let mut gasto_por_conversa = HashMap::new();
-            for chave in ["conversas", "andamento", "esperando", "concluidas", "paradas"] {
+            for chave in [
+                "conversas",
+                "andamento",
+                "esperando",
+                "concluidas",
+                "paradas",
+            ] {
                 if let Some(arr) = val.get(chave).and_then(Value::as_array) {
                     for c in arr {
                         let cid = c.get("id").and_then(Value::as_i64).unwrap_or(0);
@@ -3219,7 +3377,13 @@ impl NucleoDominio {
         if gasto_por_conversa.is_empty() {
             return;
         }
-        for chave in ["conversas", "andamento", "esperando", "concluidas", "paradas"] {
+        for chave in [
+            "conversas",
+            "andamento",
+            "esperando",
+            "concluidas",
+            "paradas",
+        ] {
             if let Some(arr) = val.get_mut(chave).and_then(Value::as_array_mut) {
                 for c in arr {
                     let cid = c.get("id").and_then(Value::as_i64).unwrap_or(0);
@@ -3269,9 +3433,10 @@ impl NucleoDominio {
     {
         let agora = agora_ms();
         let roteador_info = self.estado_roteador_info(agora);
-        let marca_db = self.marca_db_estado_orq().await;
+        let marca_db = self.marca_db_estado_orq_para(&chave.email, agora).await;
 
-        // 1) Camada 1: hit instantâneo quando nenhum commit ocorreu em `nucleo.db` ou `eventos.db`
+        // 1) Camada 1: hit instantâneo quando nenhuma tabela do domínio `/api/orq/estado` mudou
+        //    (imune a `nos_metricas`, `credencial.*`, `eventos_consumo`, heartbeats e streaming)
         //    e o estado em memória do roteador não mudou dentro da janela de segurança.
         let cached_hit = if marca_db.is_some() {
             let mut snaps = self
@@ -3297,7 +3462,12 @@ impl NucleoDominio {
             (snap, true)
         } else {
             let snap = self
-                .obter_ou_calcular_snapshot_estado_orq(chave.clone(), agora, roteador_info, calcular)
+                .obter_ou_calcular_snapshot_estado_orq(
+                    chave.clone(),
+                    agora,
+                    roteador_info,
+                    calcular,
+                )
                 .await?;
             (snap, false)
         };
@@ -3451,12 +3621,13 @@ impl NucleoDominio {
                         id,
                         limpo: false,
                     };
-                    // Lê a marca do banco ANTES de calcular: se alguma escrita ocorrer durante o
-                    // cálculo, a marca posterior será diferente e a próxima chamada recalcula.
-                    let marca_antes = obs_db.marca().await;
+                    // Lê a marca semântica ANTES de calcular: só invalida se alguma tabela do
+                    // domínio `/api/orq/estado` mudar durante o cálculo (ruído em `eventos.db`
+                    // ou `nos_metricas`/`credenciais` não quebra a estabilidade da marca).
+                    let marca_antes = obs_db.marca_para(&chave_t.email, agora).await;
                     let res = match calcular(agora, roteador_info.clone()).await {
                         Ok(val) => {
-                            let marca_depois = obs_db.marca().await;
+                            let marca_depois = obs_db.marca_para(&chave_t.email, agora).await;
                             let marca_estavel =
                                 if marca_antes.is_some() && marca_antes == marca_depois {
                                     marca_depois
@@ -3465,7 +3636,9 @@ impl NucleoDominio {
                                 };
                             let ant = {
                                 let snaps = snaps_arc.lock().unwrap_or_else(|e| e.into_inner());
-                                snaps.get(&chave_t).and_then(HistoricoChaveEstadoOrq::recente)
+                                snaps
+                                    .get(&chave_t)
+                                    .and_then(HistoricoChaveEstadoOrq::recente)
                             };
                             match construir_snapshot_estado_orq(
                                 val,
@@ -5085,36 +5258,28 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                                 .get("slug")
                                 .and_then(Value::as_str)
                                 .or_else(|| {
-                                    campos
-                                        .and_then(|c| c.get("slug"))
-                                        .and_then(Value::as_str)
+                                    campos.and_then(|c| c.get("slug")).and_then(Value::as_str)
                                 })
                                 .unwrap_or_default();
                             let res = if acao == "pausar" || acao == "retomar" {
                                 self.rotinas_so
-                                    .alternar_pelo_chat(&pessoa, slug, Some(area), acao == "retomar", t)
+                                    .alternar_pelo_chat(
+                                        &pessoa,
+                                        slug,
+                                        Some(area),
+                                        acao == "retomar",
+                                        t,
+                                    )
                                     .await?
                             } else {
-                                let cron = args
-                                    .get("cron")
-                                    .and_then(Value::as_str)
-                                    .or_else(|| {
-                                        campos
-                                            .and_then(|c| c.get("cron"))
-                                            .and_then(Value::as_str)
-                                    });
-                                let fuso = args
-                                    .get("fuso")
-                                    .and_then(Value::as_str)
-                                    .or_else(|| {
-                                        campos
-                                            .and_then(|c| c.get("fuso"))
-                                            .and_then(Value::as_str)
-                                    });
-                                let teto_min = args
-                                    .get("teto_min")
-                                    .and_then(Value::as_i64)
-                                    .or_else(|| {
+                                let cron = args.get("cron").and_then(Value::as_str).or_else(|| {
+                                    campos.and_then(|c| c.get("cron")).and_then(Value::as_str)
+                                });
+                                let fuso = args.get("fuso").and_then(Value::as_str).or_else(|| {
+                                    campos.and_then(|c| c.get("fuso")).and_then(Value::as_str)
+                                });
+                                let teto_min =
+                                    args.get("teto_min").and_then(Value::as_i64).or_else(|| {
                                         campos
                                             .and_then(|c| c.get("teto_min"))
                                             .and_then(Value::as_i64)
@@ -5820,10 +5985,10 @@ impl HostRotinasSo for HostAgendaReal {
             let Some(nucleo) = srv.nucleo().cloned() else {
                 return Ok(ResultadoDisparoMotorNovo::Indisponivel);
             };
-            Ok(crate::c6_executor::disparar_webhook_a6(
-                srv, nucleo, &item_id, &gatilho, agora_ms,
+            Ok(
+                crate::c6_executor::disparar_webhook_a6(srv, nucleo, &item_id, &gatilho, agora_ms)
+                    .await,
             )
-            .await)
         })
     }
 
@@ -8015,7 +8180,8 @@ mod testes_estado_orq_incremental {
     use super::*;
     use nucleo_regras::regras::OpcoesEstado;
 
-    async fn abrir_nucleo_teste() -> Result<(tempfile::TempDir, Arc<NucleoDominio>), Box<dyn std::error::Error>> {
+    async fn abrir_nucleo_teste()
+    -> Result<(tempfile::TempDir, Arc<NucleoDominio>), Box<dyn std::error::Error>> {
         let tmp = tempfile::tempdir()?;
         fs::create_dir_all(tmp.path().join("areas").join("trabalho"))?;
         let cfg = ConfigNucleoDominio::padrao(tmp.path().to_path_buf());
@@ -8080,7 +8246,10 @@ mod testes_estado_orq_incremental {
         })
     }
 
-    async fn semear_massa(dom: &NucleoDominio, t0: i64) -> Result<(i64, i64), Box<dyn std::error::Error>> {
+    async fn semear_massa(
+        dom: &NucleoDominio,
+        t0: i64,
+    ) -> Result<(i64, i64), Box<dyn std::error::Error>> {
         let pool = dom.pool_nucleo();
         sqlx::query(
             "INSERT INTO pessoas (email, nome, usuario, modelo, esforco, criado_em, visto_em, area_trabalho) \
@@ -8142,7 +8311,9 @@ mod testes_estado_orq_incremental {
                  VALUES ('ana@exemplo.com', 'caixa', ?1, 'entregue', 'conversa', ?2, 'corppane', \
                  'trabalho', ?3)",
             )
-            .bind(format!("Pedido #{i:02} na caixa com texto representativo de uso diário."))
+            .bind(format!(
+                "Pedido #{i:02} na caixa com texto representativo de uso diário."
+            ))
             .bind(cid_item)
             .bind(t0 - i * 1_000)
             .execute(pool)
@@ -8193,7 +8364,11 @@ mod testes_estado_orq_incremental {
         };
         assert!(versao1.starts_with(VERSAO_ESTADO_ORQ_PREFIXO));
         assert!(etag1.starts_with("W/\"e1:"));
-        assert!(bytes1.len() > 10_000, "massa inicial deve passar de 10 KB, veio {}", bytes1.len());
+        assert!(
+            bytes1.len() > 10_000,
+            "massa inicial deve passar de 10 KB, veio {}",
+            bytes1.len()
+        );
         let j1: Value = serde_json::from_slice(&bytes1)?;
         assert_eq!(j1["versao"].as_str(), Some(versao1.as_str()));
         assert_eq!(dom.total_execucoes_estado_orq(), 1);
@@ -8272,7 +8447,8 @@ mod testes_estado_orq_incremental {
     }
 
     #[tokio::test]
-    async fn estado_orq_mudanca_chega_inteira_conversa_e_entrega() -> Result<(), Box<dyn std::error::Error>> {
+    async fn estado_orq_mudanca_chega_inteira_conversa_e_entrega()
+    -> Result<(), Box<dyn std::error::Error>> {
         let (_tmp, dom) = abrir_nucleo_teste().await?;
         let t0 = agora_ms();
         let (conv_alvo, entrega_alvo) = semear_massa(&dom, t0).await?;
@@ -8330,7 +8506,10 @@ mod testes_estado_orq_incremental {
             } => {
                 assert!(eh_delta, "deveria devolver delta incremental");
                 assert!(!sem_mudancas);
-                assert!(!do_cache, "mutação no SQLite deve invalidar cache imediatamente");
+                assert!(
+                    !do_cache,
+                    "mutação no SQLite deve invalidar cache imediatamente"
+                );
                 (bytes, versao)
             }
             _ => panic!("esperava corpo delta"),
@@ -8380,8 +8559,13 @@ mod testes_estado_orq_incremental {
             .await
             .map_err(|e| e.mensagem)?;
         let bytes_completo2 = match s3 {
-            SaidaEstadoOrq::Corpo { bytes, do_cache, .. } => {
-                assert!(do_cache, "leitura completa logo após delta deve vir do cache");
+            SaidaEstadoOrq::Corpo {
+                bytes, do_cache, ..
+            } => {
+                assert!(
+                    do_cache,
+                    "leitura completa logo após delta deve vir do cache"
+                );
                 bytes
             }
             _ => panic!("esperava completo"),
@@ -8454,7 +8638,9 @@ mod testes_estado_orq_incremental {
             .await
             .map_err(|e| e.mensagem)?;
         let delta: Value = match s2 {
-            SaidaEstadoOrq::Corpo { bytes, eh_delta, .. } => {
+            SaidaEstadoOrq::Corpo {
+                bytes, eh_delta, ..
+            } => {
                 assert!(eh_delta);
                 serde_json::from_slice(&bytes)?
             }
@@ -8577,7 +8763,9 @@ mod testes_estado_orq_incremental {
                  VALUES ('ana@exemplo.com', 'caixa', ?1, 'entregue', 'conversa', ?2, 'corppane', \
                  'trabalho', ?3)",
             )
-            .bind(format!("Pedido #{i:03} na caixa com contexto operacional completo."))
+            .bind(format!(
+                "Pedido #{i:03} na caixa com contexto operacional completo."
+            ))
             .bind(conv_alvo)
             .bind(t0 - i * 1_000)
             .execute(pool)
@@ -8687,12 +8875,32 @@ mod testes_estado_orq_incremental {
             _ => panic!("esperava delta"),
         };
 
-        assert!(b_full.len() > 150_000, "massa de escala esperada >150 KB, veio {}", b_full.len());
+        assert!(
+            b_full.len() > 150_000,
+            "massa de escala esperada >150 KB, veio {}",
+            b_full.len()
+        );
         assert!(b_vazio.len() < 256);
-        assert!(b_delta.len() < 4_096, "delta esperado <4 KB, veio {}", b_delta.len());
-        assert!(dt_304 < Duration::from_millis(50), "hit 304 levou {:?}", dt_304);
-        assert!(dt_vazio < Duration::from_millis(50), "hit delta vazio levou {:?}", dt_vazio);
-        assert!(dt_delta < Duration::from_millis(300), "recomputo delta levou {:?}", dt_delta);
+        assert!(
+            b_delta.len() < 4_096,
+            "delta esperado <4 KB, veio {}",
+            b_delta.len()
+        );
+        assert!(
+            dt_304 < Duration::from_millis(50),
+            "hit 304 levou {:?}",
+            dt_304
+        );
+        assert!(
+            dt_vazio < Duration::from_millis(50),
+            "hit delta vazio levou {:?}",
+            dt_vazio
+        );
+        assert!(
+            dt_delta < Duration::from_millis(300),
+            "recomputo delta levou {:?}",
+            dt_delta
+        );
 
         eprintln!(
             "[METRICA TAREFA 8 - ESCALA ~200 KB] full={} B ({:.2} ms), 304=0 B ({:.2} ms), delta_vazio={} B ({:.2} ms), delta_2_itens={} B ({:.2} ms, -{:.2}%)",
@@ -8705,6 +8913,133 @@ mod testes_estado_orq_incremental {
             dt_delta.as_secs_f64() * 1000.0,
             100.0 * (1.0 - (b_delta.len() as f64 / b_full.len() as f64))
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn estado_orq_cache_304_resiste_a_ruido_de_credenciais_metricas_e_consumo()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_tmp, dom) = abrir_nucleo_teste().await?;
+        let t0 = agora_ms();
+        semear_massa(&dom, t0).await?;
+
+        // 1) Carrega snapshot inicial.
+        let d1 = Arc::clone(&dom);
+        let s1 = dom
+            .resolver_estado_orq_incremental(
+                chave_ana(),
+                PedidoEstadoOrqIncremental::default(),
+                move |ag, rot| async move { calcular_estado_real(&d1, ag, rot).await },
+            )
+            .await
+            .map_err(|e| e.mensagem)?;
+        let (v1, etag1) = match s1 {
+            SaidaEstadoOrq::Corpo { versao, etag, .. } => (versao, etag),
+            _ => panic!("esperava completo"),
+        };
+        assert_eq!(dom.total_execucoes_estado_orq(), 1);
+
+        // 2) Injeta chuva de escritas ruidosas que em produção mudavam `PRAGMA data_version`
+        //    a cada ~1 s: `credencial.emitida`/`revogada` em `eventos.db`, `nos_metricas` e
+        //    `servico_ferramentas_credenciais` em `nucleo.db`, e heartbeat de `servico_nos`.
+        sqlx::query(
+            "INSERT INTO registro (email, via, acao, alvo, detalhe, em) \
+             VALUES ('ana@exemplo.com', 'servidor', 'credencial.emitida', 'no-1', '{}', ?1), \
+                    ('ana@exemplo.com', 'servidor', 'credencial.revogada', 'no-1', '{}', ?1)",
+        )
+        .bind(t0 + 100)
+        .execute(dom.pool_eventos())
+        .await?;
+        sqlx::query(
+            "INSERT INTO nos_metricas (no_id, em, cpu_pct, ram_pct, disco_pct, rede_rx_bps, rede_tx_bps) \
+             VALUES ('no-1', ?1, 25.0, 40.0, 70.0, 1000, 2000)",
+        )
+        .bind(t0 + 100)
+        .execute(dom.pool_nucleo())
+        .await?;
+        sqlx::query(
+            "INSERT INTO servico_ferramentas_credenciais (resumo_hash, sessao_id, expira_unix, dados_json, atualizado_em) \
+             VALUES ('hash-cred-ruido', 's-qualquer', 9999999999, '{}', ?1)",
+        )
+        .bind(t0 / 1000)
+        .execute(dom.pool_nucleo())
+        .await?;
+
+        // 3) `If-None-Match` continua devolvendo 304 SEM recomputar (`execucoes == 1`).
+        let d2 = Arc::clone(&dom);
+        let s2 = dom
+            .resolver_estado_orq_incremental(
+                chave_ana(),
+                PedidoEstadoOrqIncremental {
+                    versao_base: None,
+                    modo_delta: false,
+                    if_none_match: Some(etag1.clone()),
+                },
+                move |ag, rot| async move { calcular_estado_real(&d2, ag, rot).await },
+            )
+            .await
+            .map_err(|e| e.mensagem)?;
+        assert!(matches!(s2, SaidaEstadoOrq::NaoModificado { .. }));
+        assert_eq!(
+            dom.total_execucoes_estado_orq(),
+            1,
+            "ruído em registro/nos_metricas/credenciais não pode invalidar 304"
+        );
+
+        // 4) `?versao=` também acerta o cache sem recomputar.
+        let d3 = Arc::clone(&dom);
+        let s3 = dom
+            .resolver_estado_orq_incremental(
+                chave_ana(),
+                PedidoEstadoOrqIncremental {
+                    versao_base: Some(v1),
+                    modo_delta: true,
+                    if_none_match: None,
+                },
+                move |ag, rot| async move { calcular_estado_real(&d3, ag, rot).await },
+            )
+            .await
+            .map_err(|e| e.mensagem)?;
+        match s3 {
+            SaidaEstadoOrq::Corpo {
+                sem_mudancas,
+                do_cache,
+                ..
+            } => {
+                assert!(sem_mudancas);
+                assert!(do_cache);
+            }
+            _ => panic!("esperava delta vazio do cache"),
+        }
+        assert_eq!(dom.total_execucoes_estado_orq(), 1);
+
+        // 5) Novo `aviso-concluida` em `eventos.db` DEVE invalidar o cache imediatamente!
+        sqlx::query(
+            "INSERT INTO registro (email, via, acao, alvo, detalhe, em) \
+             VALUES ('ana@exemplo.com', 'chat', 'aviso-concluida', '999', 'Resumo concluído', ?1)",
+        )
+        .bind(t0 + 200)
+        .execute(dom.pool_eventos())
+        .await?;
+        let d4 = Arc::clone(&dom);
+        let s4 = dom
+            .resolver_estado_orq_incremental(
+                chave_ana(),
+                PedidoEstadoOrqIncremental {
+                    versao_base: None,
+                    modo_delta: false,
+                    if_none_match: Some(etag1),
+                },
+                move |ag, rot| async move { calcular_estado_real(&d4, ag, rot).await },
+            )
+            .await
+            .map_err(|e| e.mensagem)?;
+        assert_eq!(
+            dom.total_execucoes_estado_orq(),
+            2,
+            "aviso-concluida em eventos.db deve invalidar cache imediatamente"
+        );
+        let _ = s4;
         Ok(())
     }
 }
