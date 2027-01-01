@@ -5066,7 +5066,7 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                             };
                             self.rotinas_so.chamar_pelo_chat(&pessoa, &ent, t).await
                         }
-                        "pausar" | "retomar" | "agenda" | "editar" => {
+                        "pausar" | "retomar" | "ligar" | "agenda" | "editar" => {
                             if ctx.externo.is_some() {
                                 return Err(Recusa::proibido(
                                     "Alterar ou pausar rotina pelo chat exige conversa interna autenticada.",
@@ -5096,9 +5096,9 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                                         .and_then(Value::as_str)
                                 })
                                 .unwrap_or_default();
-                            let res = if acao == "pausar" || acao == "retomar" {
+                            let res = if matches!(acao, "pausar" | "retomar" | "ligar") {
                                 self.rotinas_so
-                                    .alternar_pelo_chat(&pessoa, slug, Some(area), acao == "retomar", t)
+                                    .alternar_pelo_chat(&pessoa, slug, Some(area), acao != "pausar", t)
                                     .await?
                             } else {
                                 let cron = args

@@ -1010,6 +1010,65 @@ async fn drive_acoes_nuvem_do_schema_chegam_ao_servico() {
 }
 
 #[tokio::test]
+async fn rotinas_acoes_do_schema_e_alias_ligar_chegam_ao_servico() {
+    let chamadas = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let srv = ServidorMcp::novo(
+        ConfigMcp::default(),
+        ServicosMcp {
+            validador_conversa: Some(Arc::new(ValidadorDonoFixo {
+                dono: "ana@example.com".to_owned(),
+                conversa_ok: 10,
+            })),
+            porta_generica: Some(Arc::new(PortaContadora {
+                chamadas: Arc::clone(&chamadas),
+            })),
+            ..Default::default()
+        },
+    );
+    let ctx = ContextoChamadaMcp {
+        email: "ana@example.com".to_owned(),
+        nome: "Ana".to_owned(),
+        usuario: "ana".to_owned(),
+        conversa_id: 10,
+        funcionario_id: 1,
+        externo: None,
+        ferramentas_permitidas: None,
+    };
+    let acoes = [
+        "listar",
+        "propor",
+        "historico",
+        "pausar",
+        "retomar",
+        "ligar",
+        "agenda",
+        "editar",
+    ];
+    for (i, acao) in acoes.iter().enumerate() {
+        let r = srv
+            .atender(
+                &ctx,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": i,
+                    "method": "tools/call",
+                    "params": { "name": "rotinas", "arguments": { "acao": acao } }
+                }),
+            )
+            .await;
+        let corpo = r.corpo.unwrap();
+        assert!(
+            corpo["result"].get("isError").is_none(),
+            "rotinas {acao} foi recusado: {corpo}"
+        );
+    }
+    assert_eq!(
+        chamadas.load(std::sync::atomic::Ordering::SeqCst),
+        acoes.len()
+    );
+}
+
+#[tokio::test]
 async fn bloco3_redacao_segredos_ampliada_jev_erro_http_e_teto_finito() {
     let amostra = concat!(
         "Bearer   tok_multi_espaco_99 | Bearer\t\ttok_tab_88 | ",

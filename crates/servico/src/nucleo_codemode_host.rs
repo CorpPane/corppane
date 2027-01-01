@@ -76,7 +76,10 @@ pub fn ferramenta_do_modulo(
             args = com_acao(args);
             "wiki"
         }
-        ("rotinas", _) => {
+        ("rotinas", m) => {
+            if m == "ligar" {
+                args.insert("acao".to_owned(), Value::String("retomar".to_owned()));
+            }
             args = com_acao(args);
             "rotinas"
         }
@@ -417,5 +420,12 @@ mod testes {
         let (ferr, args) = ferramenta_do_modulo("wiki", "listar", Map::new()).unwrap();
         assert_eq!(ferr, "wiki");
         assert_eq!(args.get("acao").and_then(Value::as_str), Some("projetos"));
+    }
+
+    #[test]
+    fn ferramenta_rotinas_ligar_mapeia_para_retomar() {
+        let (ferr, args) = ferramenta_do_modulo("rotinas", "ligar", Map::new()).unwrap();
+        assert_eq!(ferr, "rotinas");
+        assert_eq!(args.get("acao").and_then(Value::as_str), Some("retomar"));
     }
 }

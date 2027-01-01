@@ -16431,50 +16431,6 @@ pub(crate) async fn sincronizar_rotina_so_shell_tx(
         return Ok(None);
     }
 
-    let mut area_id: Option<String> = None;
-    let mut raiz_rel: Option<String> = None;
-    let mut raizes_abs: Vec<String> = Vec::new();
-    if !area_raiz_hint.trim().is_empty() {
-        raizes_abs.push(area_raiz_hint.trim().to_owned());
-    }
-    let area_bruta = r.area_trabalho.trim();
-    if !area_bruta.is_empty() {
-        let tem_areas: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'areas'",
-        )
-        .fetch_one(&mut *conn)
-        .await?;
-        if tem_areas > 0
-            && let Some((aid, rrel)) = sqlx::query_as::<_, (String, String)>(
-                "SELECT id, COALESCE(raiz_rel, '') FROM areas WHERE id = ?1 LIMIT 1",
-            )
-            .bind(area_bruta)
-            .fetch_optional(&mut *conn)
-            .await?
-        {
-            raizes_abs.push(format!("/srv/corppane/areas/{aid}"));
-            let tem_nos_areas: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'nos_areas'",
-            )
-            .fetch_one(&mut *conn)
-            .await?;
-            if tem_nos_areas > 0 {
-                let raizes_nos: Vec<String> = sqlx::query_scalar(
-                    "SELECT raiz_no FROM nos_areas \
-                      WHERE area_id = ?1 AND trim(raiz_no) != '' \
-                      ORDER BY no_id ASC",
-                )
-                .bind(&aid)
-                .fetch_all(&mut *conn)
-                .await?;
-                raizes_abs.extend(raizes_nos);
-            }
-            area_id = Some(aid);
-            raiz_rel = (!rrel.trim().is_empty()).then_some(rrel);
-        }
-    }
-
-    let cwd_rel = normalizar_cwd_rel_ponte(&r.cwd, raiz_rel.as_deref(), &raizes_abs);
     let (tipo_str, comando_shell, codigo_vazia, politica_aviso) = if modo == "script" {
         ("script", comando_trim.to_owned(), None, PoliticaAviso::SoErro)
     } else {
@@ -16521,6 +16477,62 @@ pub(crate) async fn sincronizar_rotina_so_shell_tx(
         .await?,
     };
 
+    let mut area_id: Option<String> = None;
+    let mut raiz_rel: Option<String> = None;
+    let mut raizes_abs: Vec<String> = Vec::new();
+    if !area_raiz_hint.trim().is_empty() {
+        raizes_abs.push(area_raiz_hint.trim().to_owned());
+    }
+    let area_bruta = {
+        let da_rotina = r.area_trabalho.trim();
+        if !da_rotina.is_empty() {
+            da_rotina
+        } else {
+            item_prev
+                .as_ref()
+                .and_then(|p| p.area_id.as_deref())
+                .map(str::trim)
+                .unwrap_or("")
+        }
+    };
+    if !area_bruta.is_empty() {
+        let tem_areas: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'areas'",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if tem_areas > 0
+            && let Some((aid, rrel)) = sqlx::query_as::<_, (String, String)>(
+                "SELECT id, COALESCE(raiz_rel, '') FROM areas WHERE id = ?1 LIMIT 1",
+            )
+            .bind(area_bruta)
+            .fetch_optional(&mut *conn)
+            .await?
+        {
+            raizes_abs.push(format!("/srv/corppane/areas/{aid}"));
+            let tem_nos_areas: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'nos_areas'",
+            )
+            .fetch_one(&mut *conn)
+            .await?;
+            if tem_nos_areas > 0 {
+                let raizes_nos: Vec<String> = sqlx::query_scalar(
+                    "SELECT raiz_no FROM nos_areas \
+                      WHERE area_id = ?1 AND trim(raiz_no) != '' \
+                      ORDER BY no_id ASC",
+                )
+                .bind(&aid)
+                .fetch_all(&mut *conn)
+                .await?;
+                raizes_abs.extend(raizes_nos);
+            }
+            area_id = Some(aid);
+            raiz_rel = (!rrel.trim().is_empty()).then_some(rrel);
+        }
+    }
+
+    let cwd_rel = normalizar_cwd_rel_ponte(&r.cwd, raiz_rel.as_deref(), &raizes_abs);
+
     let slug_final = resolver_slug_disponivel_tx(
         &mut *conn,
         &pessoa,
@@ -16537,6 +16549,32 @@ pub(crate) async fn sincronizar_rotina_so_shell_tx(
     };
     let no_id_prev = item_prev.as_ref().and_then(|p| p.no_id.clone());
 
+    let script_prev: Option<(String, String, Option<i64>, String, String)> = if item_prev.is_some() {
+        sqlx::query_as(
+            "SELECT estado_aprovacao, hash_exec_sha256, codigo_vazia, \
+                    env_nao_secreto_json, chaves_refs_json \
+               FROM agenda_scripts WHERE item_id = ?1",
+        )
+        .bind(&alvo_id)
+        .fetch_optional(&mut *conn)
+        .await?
+    } else {
+        None
+    };
+
+    let env_nao_secreto: BTreeMap<String, String> = script_prev
+        .as_ref()
+        .and_then(|(_, _, _, env_json, _)| serde_json::from_str(env_json).ok())
+        .unwrap_or_default();
+    let chaves_refs: Vec<String> = script_prev
+        .as_ref()
+        .and_then(|(_, _, _, _, chaves_json)| serde_json::from_str(chaves_json).ok())
+        .unwrap_or_default();
+    let env_json_gravar =
+        serde_json::to_string(&env_nao_secreto).unwrap_or_else(|_| "{}".to_owned());
+    let chaves_json_gravar =
+        serde_json::to_string(&chaves_refs).unwrap_or_else(|_| "[]".to_owned());
+
     let entrada_script = EntradaScriptC6 {
         item_id: alvo_id.clone(),
         pessoa: pessoa.clone(),
@@ -16547,35 +16585,23 @@ pub(crate) async fn sincronizar_rotina_so_shell_tx(
         args: Vec::new(),
         comando_shell: comando_shell.clone(),
         cwd_rel: cwd_rel.clone(),
-        env_nao_secreto: BTreeMap::new(),
-        chaves_refs: Vec::new(),
+        env_nao_secreto,
+        chaves_refs,
     };
     if entrada_script.validar().is_err() {
         return Ok(None);
     }
     let hash_exec = hash_exec_sha256_c6(&entrada_script);
 
-    let script_prev: Option<(String, String, Option<i64>)> = if item_prev.is_some() {
-        sqlx::query_as(
-            "SELECT estado_aprovacao, hash_exec_sha256, codigo_vazia \
-               FROM agenda_scripts WHERE item_id = ?1",
-        )
-        .bind(&alvo_id)
-        .fetch_optional(&mut *conn)
-        .await?
-    } else {
-        None
-    };
-
     let era_aprovado = script_prev
         .as_ref()
-        .is_some_and(|(est, _, _)| est == "aprovado");
+        .is_some_and(|(est, _, _, _, _)| est == "aprovado");
     let mesmo_escopo = item_prev
         .as_ref()
         .is_some_and(|p| p.pessoa == pessoa && p.tipo == tipo_str && p.area_id == area_id);
     let preservar_aprovacao = era_aprovado
         && mesmo_escopo
-        && script_prev.as_ref().is_some_and(|(_, h, cv)| {
+        && script_prev.as_ref().is_some_and(|(_, h, cv, _, _)| {
             h == &hash_exec && *cv == codigo_vazia.map(i64::from)
         });
 
@@ -16777,7 +16803,7 @@ pub(crate) async fn sincronizar_rotina_so_shell_tx(
             env_nao_secreto_json, chaves_refs_json, codigo_vazia, \
             estado_aprovacao, hash_exec_sha256, atualizado_em \
          ) VALUES ( \
-            ?1, 'shell', '', '[]', ?2, ?3, '{}', '[]', ?4, 'pendente_n3', ?5, ?6 \
+            ?1, 'shell', '', '[]', ?2, ?3, ?4, ?5, ?6, 'pendente_n3', ?7, ?8 \
          ) \
          ON CONFLICT(item_id) DO UPDATE SET \
             modo_exec = 'shell', \
@@ -16785,8 +16811,8 @@ pub(crate) async fn sincronizar_rotina_so_shell_tx(
             args_json = '[]', \
             comando_shell = excluded.comando_shell, \
             cwd_rel = excluded.cwd_rel, \
-            env_nao_secreto_json = '{}', \
-            chaves_refs_json = '[]', \
+            env_nao_secreto_json = excluded.env_nao_secreto_json, \
+            chaves_refs_json = excluded.chaves_refs_json, \
             codigo_vazia = excluded.codigo_vazia, \
             estado_aprovacao = 'pendente_n3', \
             hash_exec_sha256 = excluded.hash_exec_sha256, \
@@ -16800,6 +16826,8 @@ pub(crate) async fn sincronizar_rotina_so_shell_tx(
     .bind(&alvo_id)
     .bind(&comando_shell)
     .bind(&cwd_rel)
+    .bind(&env_json_gravar)
+    .bind(&chaves_json_gravar)
     .bind(codigo_vazia.map(i64::from))
     .bind(&hash_exec)
     .bind(agora_s)
