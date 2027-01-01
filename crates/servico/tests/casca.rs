@@ -3066,6 +3066,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
         "e6080cf45fe83458668a1acf6adba20dc6d8387c74f6f0cbe8a1dade0ebad353",
     ),
     (
+        "ativos/css/lazy/n3a-ssh-limpar.css",
+        "dd65b13811e1e67380066ef10c6fd1e56eb70abe140e31223c4a48aefa4805fd",
+    ),
+    (
         "ativos/css/lazy/n3a-topo.css",
         "0b4eba59bae28eb69433128708f40794f1b415958fbf2b9d8ad39585890d45e9",
     ),
@@ -3451,7 +3455,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "4c1c5aed6b053b094b582ce4e57dbec6f564cb317b68af821905b22a4f6e3735",
+        "9f6baf42111a638b16d8fd2a182c43450a6aae3867940639d0bbfa7a0ac67000",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
@@ -3460,6 +3464,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     (
         "ativos/js/lazy/n3a-sessao-filhas.js",
         "ceb1343fbb364b1c76ff7212e3f67180e2a54e2b1aeb50f00f778d5cf084e18a",
+    ),
+    (
+        "ativos/js/lazy/n3a-ssh-limpar.js",
+        "d7b6bd38cc56b39485adf19fe1a7aac2b8ba31ff29b6612b87046a6523850e0b",
     ),
     (
         "ativos/js/lazy/n3a-subir-ok.js",
