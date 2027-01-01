@@ -3336,3 +3336,192 @@ async fn s24_tunel_sem_uid_so_falha_antes_de_pedir_aprovacao() {
         "não pode criar pedido S-24 fadado ao erro servidor.tunel_uds_indisponivel"
     );
 }
+
+/// Regressão: servidor marcado com `acesso-livre-agentes` deve aceitar `POST /api/v1/permissoes/{id}/responder`
+/// (`permitir`, tanto ativo quanto expirado com `reemitir_se_expirado`) para funcionário sem linha
+/// explícita em `servidores_ssh_permissoes`, preservando bloqueio explícito (`nenhum`) e fail-closed
+/// ao remover a tag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s24_aprovar_e_reautorizar_em_servidor_acesso_livre_sem_regra_explicita() {
+    use nucleo_servidores::dominio::modelo::{NivelAcao, OperacaoS24};
+    use nucleo_servidores::dominio::repositorio::{NovoPedidoS24Input, RepositorioServidoresSsh};
+
+    let amb = subir().await;
+    let p = amb.porta;
+    let (pendente_base, _) = semear_s24(&amb.srv).await;
+    let pool = amb.srv.banco.pool_nucleo();
+    let repo = RepositorioServidoresSsh::novo(pool.clone(), amb.srv.banco.pool_eventos().clone());
+    let agora = servico::util::agora_unix();
+    let sid = "srv_0123456789abcdef0123456a";
+
+    // Garante 1 evento global para que `g1:1` seja um cursor válido.
+    amb.srv.avisar_persistido(
+        "permissao.pedida",
+        json!({"pedido": &pendente_base}),
+        "ana@exemplo.com",
+        "",
+    );
+    amb.srv.registrar_seq_entregue("ana@exemplo.com", 1);
+
+    // Marca o servidor `web-1` como `acesso-livre-agentes`.
+    sqlx::query("UPDATE servidores_ssh SET tags_json = '[\"acesso-livre-agentes\"]' WHERE id = ?1")
+        .bind(sid)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    // Semeia dois funcionários: `fid_livre` (sem linha em servidores_ssh_permissoes) e
+    // `fid_bloq` (com bloqueio explícito `nenhum`).
+    let fid_livre: i64 = sqlx::query_scalar(
+        "INSERT INTO funcionarios (slug, nome, ativo, criado_em, atualizado_em) \
+         VALUES ('dev-feed-livre', 'Dev Feed', 1, ?1, ?1) RETURNING id",
+    )
+    .bind(agora * 1000)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let fid_bloq: i64 = sqlx::query_scalar(
+        "INSERT INTO funcionarios (slug, nome, ativo, criado_em, atualizado_em) \
+         VALUES ('dev-feed-bloq', 'Dev Bloq', 1, ?1, ?1) RETURNING id",
+    )
+    .bind(agora * 1000)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO servidores_ssh_permissoes \
+            (servidor_id, funcionario_id, nivel_permissao, pastas_permitidas_json, \
+             comandos_negados_extra_json, atualizado_por, atualizado_em) \
+         VALUES (?1, ?2, 'nenhum', '[]', '[]', 'ana@exemplo.com', ?3)",
+    )
+    .bind(sid)
+    .bind(fid_bloq)
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let criar_pedido = |id: &str, fid: i64, criado_em: i64| {
+        let id = id.to_owned();
+        let repo_ref = &repo;
+        async move {
+            repo_ref
+                .criar_pedido_s24(
+                    &NovoPedidoS24Input {
+                        pedido_id: id,
+                        servidor_id: sid.to_owned(),
+                        dono_sessao: "ana@exemplo.com".to_owned(),
+                        sessao_id: "conversa:105195".to_owned(),
+                        turno_id: String::new(),
+                        funcionario_id: Some(fid),
+                        rotina_id: String::new(),
+                        operacao: OperacaoS24::TunelFechar,
+                        carga_canonica_json: "{\"tunel_id\":\"tnl_livre_ok_01\"}".to_owned(),
+                        conteudo_cru: "tnl_livre_ok_01".to_owned(),
+                        caminhos: Vec::new(),
+                        conteudo_sha256: String::new(),
+                        snapshot_local_rel: String::new(),
+                        tamanho_payload_sftp_bytes: None,
+                        motivos: vec!["contaminado_a4".to_owned()],
+                        nivel_acao: NivelAcao::Nivel2,
+                        contaminado_a4: true,
+                        resumo_hmac: RESUMO_64.to_owned(),
+                        sinais_texto_json: "[]".to_owned(),
+                        mascarado: false,
+                        ttl_s: 600,
+                    },
+                    criado_em,
+                )
+                .await
+                .unwrap();
+        }
+    };
+
+    criar_pedido("sp24_acesso_livre_ativo01", fid_livre, agora).await;
+    criar_pedido("sp24_acesso_livre_exp01", fid_livre, agora - 3_600).await;
+    criar_pedido("sp24_acesso_livre_bloq01", fid_bloq, agora).await;
+    criar_pedido("sp24_acesso_livre_rev01", fid_livre, agora).await;
+
+    let responder_ana = |pedido_id: &str, corpo: Value| {
+        let auth = bearer(TOKEN_ANA);
+        let rota = format!("/api/v1/permissoes/{pedido_id}/responder");
+        async move {
+            req(
+                p,
+                "POST",
+                &rota,
+                &[
+                    ("Authorization", auth.as_str()),
+                    ("Origin", ORIGEM_OK),
+                    ("X-Nucleo-Acao", "1"),
+                    ("Idempotency-Key", chave_nova().as_str()),
+                ],
+                &corpo.to_string(),
+            )
+            .await
+        }
+    };
+
+    // 1) Pedido ativo em servidor acesso-livre-agentes sem linha explícita -> 200 aplicada.
+    let r_ativo = responder_ana(
+        "sp24_acesso_livre_ativo01",
+        json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1"
+        }),
+    )
+    .await;
+    assert_eq!(r_ativo.status, 200, "{:?}", r_ativo.json());
+    assert_eq!(r_ativo.json()["situacao"], "aplicada");
+
+    // 2) Pedido expirado em servidor acesso-livre-agentes com reemitir_se_expirado -> 200 aplicada.
+    let r_exp = responder_ana(
+        "sp24_acesso_livre_exp01",
+        json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1",
+            "reemitir_se_expirado": true
+        }),
+    )
+    .await;
+    assert_eq!(r_exp.status, 200, "{:?}", r_exp.json());
+    assert_eq!(r_exp.json()["situacao"], "aplicada");
+    assert_eq!(r_exp.json()["reemitido"], true);
+
+    // 3) Funcionário com restrição explícita `nenhum` continua bloqueado com 403 servidor.sem_permissao.
+    let r_bloq = responder_ana(
+        "sp24_acesso_livre_bloq01",
+        json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1"
+        }),
+    )
+    .await;
+    assert_eq!(r_bloq.status, 403, "{:?}", r_bloq.json());
+    assert_eq!(r_bloq.codigo(), "servidor.sem_permissao");
+
+    // 4) Removendo a tag `acesso-livre-agentes`, aprovar pedido de funcionário sem linha -> 403.
+    sqlx::query("UPDATE servidores_ssh SET tags_json = '[]' WHERE id = ?1")
+        .bind(sid)
+        .execute(pool)
+        .await
+        .unwrap();
+    let r_rev = responder_ana(
+        "sp24_acesso_livre_rev01",
+        json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1"
+        }),
+    )
+    .await;
+    assert_eq!(r_rev.status, 403, "{:?}", r_rev.json());
+    assert_eq!(r_rev.codigo(), "servidor.sem_permissao");
+}

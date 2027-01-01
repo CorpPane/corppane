@@ -12,12 +12,12 @@ use super::modelo::{
     MAX_SFTP_ESCREVER_BYTES, MAX_TTL_PEDIDO_S24_S, ModoInstalacao, ModoTransporte, NivelAcao,
     OperacaoS24, OrigemChave, PapelConta, PedidoS24Ssh, PerfilAcesso, PermissaoFuncionario,
     PermissaoPessoa, RegistroAuditoriaSsh, RegistroSondaSsh, ServidorSsh, TarefaSsh, TerminalSsh,
-    TipoBind, TunelSsh, VisibilidadePessoas, comparar_tempo_constante, eh_hex_64, sha256_hex,
-    validar_algoritmo_host_key, validar_cadastro_servidor, validar_chave_publica_openssh,
-    validar_coerencia_transporte, validar_dimensoes_terminal, validar_host_key_sha256,
-    validar_host_sintaxe, validar_id_prefixado, validar_intervalo_sonda, validar_nome,
-    validar_pasta_absoluta, validar_porta, validar_snapshot_local_rel, validar_ttl_tunel,
-    validar_usuario_remoto,
+    TipoBind, TunelSsh, VisibilidadePessoas, comparar_tempo_constante, contem_tag_acesso_livre,
+    eh_hex_64, sha256_hex, validar_algoritmo_host_key, validar_cadastro_servidor,
+    validar_chave_publica_openssh, validar_coerencia_transporte, validar_dimensoes_terminal,
+    validar_host_key_sha256, validar_host_sintaxe, validar_id_prefixado, validar_intervalo_sonda,
+    validar_nome, validar_pasta_absoluta, validar_porta, validar_snapshot_local_rel,
+    validar_ttl_tunel, validar_usuario_remoto,
 };
 use super::redator::redigir_segredos;
 use super::sftp_e_tuneis::{
@@ -1768,54 +1768,7 @@ impl RepositorioServidoresSsh {
         }
 
         if aprovar {
-            // Achado #6 (C13-27.3): revalida conta ativa, escopo_acesso='completo' e interseção
-            // mínima min(nivel_pessoa, nivel_funcionario) dentro da mesma transação BEGIN IMMEDIATE.
-            let row_conta = sqlx::query(
-                "SELECT papel, escopo_acesso, estado FROM auth_contas WHERE pessoa = ?1",
-            )
-            .bind(respondente)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(mapear_erro_sql)?;
-            let Some(rc) = row_conta else {
-                return Err(Recusa::proibido("servidor.sem_permissao"));
-            };
-            let estado_conta = col_string(&rc, "estado")?;
-            if estado_conta != "ativa" {
-                return Err(Recusa::proibido("servidor.sem_permissao"));
-            }
-            let papel = match col_string(&rc, "papel")?.as_str() {
-                "administrador" => PapelConta::Administrador,
-                "usuario" => PapelConta::Usuario,
-                _ => return Err(Recusa::proibido("servidor.sem_permissao")),
-            };
-            let escopo = match col_string(&rc, "escopo_acesso")?.as_str() {
-                "completo" => EscopoAcesso::Completo,
-                "so_apps" => EscopoAcesso::SoApps,
-                _ => return Err(Recusa::proibido("servidor.sem_permissao")),
-            };
-            let nivel_atual = nivel_efetivo_em_conn(
-                conn,
-                &pedido.servidor_id,
-                respondente,
-                papel,
-                escopo,
-                pedido.funcionario_id,
-            )
-            .await?;
-            if nivel_atual < PerfilAcesso::OperarComAprovacao {
-                return Err(Recusa::proibido("servidor.sem_permissao"));
-            }
-
-            let row_srv = sqlx::query("SELECT estado_conexao FROM servidores_ssh WHERE id = ?1")
-                .bind(&pedido.servidor_id)
-                .fetch_one(&mut *conn)
-                .await
-                .map_err(mapear_erro_sql)?;
-            let estado_srv = EstadoServidor::parsear(&col_string(&row_srv, "estado_conexao")?)?;
-            if estado_srv.bloqueado_para_operacao() {
-                return Err(Recusa::conflito("servidor.indisponivel_para_operacao"));
-            }
+            Self::revalidar_aprovacao_s24_em_conn(conn, &pedido, respondente).await?;
         }
 
         let novo_estado = if aprovar {
@@ -2352,6 +2305,22 @@ async fn obter_servidor_em_conn(
     }
 }
 
+async fn servidor_tem_acesso_livre_em_conn(
+    conn: &mut SqliteConnection,
+    servidor_id: &str,
+) -> Result<bool, Recusa> {
+    let row = sqlx::query("SELECT tags_json FROM servidores_ssh WHERE id = ?1")
+        .bind(servidor_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(mapear_erro_sql)?;
+    let Some(r) = row else {
+        return Ok(false);
+    };
+    let tags = desserializar_lista_json(&col_string(&r, "tags_json")?)?;
+    Ok(contem_tag_acesso_livre(&tags))
+}
+
 async fn nivel_efetivo_em_conn(
     conn: &mut SqliteConnection,
     servidor_id: &str,
@@ -2395,7 +2364,18 @@ async fn nivel_efetivo_em_conn(
     .map_err(mapear_erro_sql)?;
     let nivel_func = match row_f {
         Some(r) => PerfilAcesso::parsear(&col_string(&r, "nivel_permissao")?)?,
-        None => PerfilAcesso::Nenhum,
+        None => {
+            // Sem regra explícita em `servidores_ssh_permissoes`: se o servidor tem a tag
+            // `acesso-livre-agentes` e a conta é administradora, concede `operar` por padrão.
+            // Qualquer linha explícita (inclusive `nenhum`) preserva precedência acima.
+            if matches!(papel, PapelConta::Administrador)
+                && servidor_tem_acesso_livre_em_conn(conn, servidor_id).await?
+            {
+                PerfilAcesso::Operar
+            } else {
+                PerfilAcesso::Nenhum
+            }
+        }
     };
     Ok(PerfilAcesso::intersecao_minima(nivel_pessoa, nivel_func))
 }
