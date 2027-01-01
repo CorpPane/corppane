@@ -740,7 +740,8 @@ describe('Onda 3 · Config do projeto no Roteador e nível sem especialista nos 
       const swProj = raiz.querySelector('[data-switch="config-projeto"]');
       assert.ok(swProj, 'interruptor config-projeto presente no cartão Roteador');
       assert.equal(swProj.getAttribute('aria-checked'), 'false', 'começa desligado por padrão');
-      assert.match(raiz.textContent, /M-55/);
+      assert.match(raiz.textContent, /Por segurança, começa desligado/);
+      assert.ok(!raiz.textContent.includes('M-55'), 'sem jargão técnico M-55 exposto');
       assert.match(raiz.textContent, /pastas confiáveis/);
 
       clicar(raiz.querySelector('[data-acao="salvar-roteador"]'));

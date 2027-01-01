@@ -3903,8 +3903,11 @@ describe('Entrega Tela-3 · Casca N1b do Orquestrador (W-30..W-42)', () => {
       vc.render();
       assert.match(rc.textContent, /Ana Silva/);
       assert.match(rc.textContent, /administrador/);
+      assert.equal(rc.querySelector('[data-tema-config]'), null, 'tema consolidado em Aparência');
+      clicar(rc.querySelector('[data-acao="ir-aparencia"]'));
       clicar(rc.querySelector('[data-tema-config="escuro"]'));
       assert.equal(temaEscolhido, 'escuro');
+      vc.definirSecao('conta');
       clicar(rc.querySelector('[data-acao="sair-conta"]'));
       assert.equal(saiu, true);
       rc.remove();
