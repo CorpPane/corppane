@@ -2213,52 +2213,94 @@ function cartaoRotinaPendente(v, r) {
     ? criarBotaoAbrirChat(resolverSessaoPorConversaId(conversaId) || String(conversaId))
     : null;
   const btAgenda = botao('Ver na Agenda', {
-    classe: 'fantasma pequeno',
+    classe: 'pequeno n3a-rotina-bt-sec',
     'data-acao': 'porti-rotina-agenda',
   }, () => emitir('navegar', { vista: 'agenda', subvista: modo === 'script' ? 'scripts' : 'rotinas' }));
 
+  const modoRotulo = modo.toLowerCase() === 'agente'
+    ? 'Agente'
+    : modo.toLowerCase() === 'script'
+      ? 'Script'
+      : modo;
+
   const metaItens = [];
-  if (slug && slug !== nome) metaItens.push(h('code.mono', slug));
-  if (legendaCron) metaItens.push(h('span', legendaCron));
-  if (grupo) metaItens.push(revelado('span', grupo));
-  if (dono) metaItens.push(h('span', `@${dono}`));
-  if (Number.isFinite(tetoMin) && tetoMin > 0) metaItens.push(h('span', `teto ${tetoMin} min`));
-  if (modelo) metaItens.push(h('span.mono', esforco ? `${modelo} · ${esforco}` : modelo));
+  if (slug && slug !== nome) metaItens.push(h('span.n3a-rotina-meta-item', h('code.mono.n3a-rotina-slug', slug)));
+  const quandoTxt = legendaCron || cron;
+  if (quandoTxt) {
+    metaItens.push(h('span.n3a-rotina-meta-item', cron && legendaCron ? { title: `Cron: ${cron}` } : null, quandoTxt));
+  }
+  if (dono) metaItens.push(h('span.n3a-rotina-meta-item.n3a-rotina-dono', `@${dono}`));
+  if (grupo) metaItens.push(h('span.n3a-rotina-meta-item', revelado('span', grupo)));
+  if (Number.isFinite(tetoMin) && tetoMin > 0) metaItens.push(h('span.n3a-rotina-meta-item', `teto ${tetoMin} min`));
+  if (modelo) metaItens.push(h('span.n3a-rotina-meta-item.mono', esforco ? `${modelo} · ${esforco}` : modelo));
+
+  const rotuloPendencia = (item) => {
+    const k = txt(item).toLowerCase();
+    if (k === 'execucao') return 'execução';
+    if (k === 'proposta:criar') return 'nova proposta';
+    if (k === 'proposta:atualizar') return 'alteração';
+    return txt(item);
+  };
+  const pendVisiveis = pend
+    .filter((item) => {
+      const k = txt(item).toLowerCase();
+      if (tipoProp === 'criar' && k === 'proposta:criar') return false;
+      if (tipoProp === 'atualizar' && k === 'proposta:atualizar') return false;
+      return true;
+    })
+    .map(rotuloPendencia);
 
   const linhasDet = [];
-  if (cwd) linhasDet.push(h('div.n3a-rotina-det-linha', h('span.apoio', 'Pasta: '), revelado('code.mono', cwd)));
-  if (comando) linhasDet.push(h('div.n3a-rotina-det-linha', h('span.apoio', 'Comando: '), revelado('code.mono', comando)));
-  if (gateCmd) linhasDet.push(h('div.n3a-rotina-det-linha', h('span.apoio', 'Gate: '), revelado('code.mono', gateCmd)));
+  if (cron) linhasDet.push(h('div.n3a-rotina-det-linha', h('span.n3a-rotina-det-rot', 'Cron'), h('code.mono', cron)));
+  if (cwd) linhasDet.push(h('div.n3a-rotina-det-linha', h('span.n3a-rotina-det-rot', 'Pasta'), revelado('code.mono', cwd)));
+  if (comando) linhasDet.push(h('div.n3a-rotina-det-linha', h('span.n3a-rotina-det-rot', 'Comando'), revelado('code.mono', comando)));
+  if (gateCmd) linhasDet.push(h('div.n3a-rotina-det-linha', h('span.n3a-rotina-det-rot', 'Gate'), revelado('code.mono', gateCmd)));
   if (prompt) {
     const pre = h('pre.n3a-rotina-pre');
     revelarEm(pre, prompt.length > 4000 ? `${prompt.slice(0, 3999)}…` : prompt);
-    linhasDet.push(h('div.n3a-rotina-det-bloco', h('span.apoio', 'Prompt:'), pre));
+    linhasDet.push(h('div.n3a-rotina-det-bloco', h('span.n3a-rotina-det-rot', 'Prompt'), pre));
   }
   const detalhes = linhasDet.length
-    ? h('details.n3a-rotina-det', h('summary', 'Ver detalhes técnicos'), h('div.n3a-rotina-det-corpo', linhasDet))
+    ? h('details.n3a-rotina-det', h('summary', 'Detalhes técnicos'), h('div.n3a-rotina-det-corpo', linhasDet))
     : null;
 
   const notaAdmin = podeEscreverItem && !podeAprovar && r.exige_admin
-    ? h('p.apoio', 'Aprovar rotina com script ou comando exige perfil de administrador.')
+    ? h('p.n3a-rotina-admin-nota', 'Aprovar rotina com script ou comando exige perfil de administrador.')
     : null;
 
-  return h('article.cartao.perm.n3a-envio.n3a-rotina-card', {
+  const acoesPrim = [btAprovar, btRecusar].filter(Boolean);
+  const acoesSec = [btChat, btAgenda].filter(Boolean);
+
+  return h('article.cartao.n3a-envio.n3a-rotina-card', {
     'data-rotina-pendente': String(r.id),
     'data-rotina-slug': slug,
   },
     h('div.perm-cab.n3a-rotina-cab',
-      revelado('span.perm-titulo', nome),
-      h('span.selo.vez', seloTipo),
-      modo ? h('span.selo', modo) : null,
-      cron ? h('span.selo.mono', cron) : null),
-    metaItens.length ? h('div.n3a-rotina-meta.apoio', metaItens) : null,
+      h('div.n3a-rotina-cab-id',
+        revelado('h3.perm-titulo.n3a-rotina-titulo', nome),
+        metaItens.length ? h('div.n3a-rotina-meta', metaItens) : null),
+      h('div.n3a-rotina-selos',
+        h('span.selo.vez', seloTipo),
+        modoRotulo ? h('span.selo.n3a-rotina-modo', modoRotulo) : null)),
     notaProp ? revelado('p.n3a-rotina-nota', notaProp) : null,
-    resumo && resumo !== notaProp ? revelado('p.perm-desc', resumo) : null,
-    mudancas.length ? revelado('p.apoio.n3a-rotina-mudancas', `Alterações: ${mudancas.join(' · ')}`) : null,
-    pend.length ? revelado('p.apoio', `Pendências: ${pend.join(' · ')}`) : null,
+    resumo && resumo !== notaProp
+      ? revelado(notaProp ? 'p.perm-desc.n3a-rotina-desc.secundaria' : 'p.perm-desc.n3a-rotina-desc', resumo)
+      : null,
+    mudancas.length
+      ? h('div.n3a-rotina-tags.n3a-rotina-mudancas',
+        h('span.n3a-rotina-tags-rot', 'Alterações: '),
+        revelado('span.n3a-rotina-mudancas-val', mudancas.join(' · ')))
+      : null,
+    pendVisiveis.length
+      ? h('div.n3a-rotina-tags.n3a-rotina-pend',
+        h('span.n3a-rotina-tags-rot', 'Requer aprovação:'),
+        ...pendVisiveis.map((item) => h('span.n3a-rotina-pend-tag', item)))
+      : null,
     detalhes,
     notaAdmin,
-    h('div.acoes.n3a-rotina-acoes', btAprovar, btRecusar, btChat, btAgenda),
+    h('div.acoes.n3a-rotina-acoes',
+      acoesPrim.length ? h('div.n3a-rotina-acoes-prim', acoesPrim) : null,
+      acoesSec.length ? h('div.n3a-rotina-acoes-sec', acoesSec) : null),
     erro);
 }
 

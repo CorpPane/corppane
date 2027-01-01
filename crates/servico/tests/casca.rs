@@ -3059,7 +3059,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/n3a-porti.css",
-        "9017bb2e917b333acd5907bb2782362c18f275c781c576eb8095cb7982d9477f",
+        "3be04aa6a681385c099636c4a638c4ddb579dc4dfcdc61274e61a652754d8d01",
     ),
     (
         "ativos/css/lazy/n3a-sessao-filhas.css",
@@ -3451,7 +3451,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-porti.js",
-        "bdc06b2e634dee3b38bc8a1f018a1c9a054dbc66064ebcd55f0d102764b6a2f2",
+        "185f344e1806273876618b12d02ad1a3c5d27be597ca1c6933bb7786900d846a",
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
