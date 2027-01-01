@@ -3046,6 +3046,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
         "c33e2edb61ef93d23a5da8fdc5158b113f8feaa712bae1b7edaaf0d42e98fbef",
     ),
     (
+        "ativos/css/lazy/n3a-eventos-turno.css",
+        "848730dee10a8b19858517bce1fadc939cf899ccaf73a0246416a51cd7fd182c",
+    ),
+    (
         "ativos/css/lazy/n3a-lembrete.css",
         "bae2dae9b07bf10008c1e0c5f473bfef387dea520ba1fc873c2fdb81c4757c2d",
     ),
@@ -3231,7 +3235,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/conversa.js",
-        "8471205202588920083b103e7b59291de6942b2908f82a2fba3a012045c76bba",
+        "052ab3ba08d90676f74617028be183963236f22623cef50fb44508c97e0bc25d",
     ),
     (
         "ativos/js/dialogos.js",
@@ -3391,7 +3395,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-conversa.js",
-        "7246656c2e86821c9c5f41460ebaa2c9229ac6a63b61d7474f191592fc91ecb8",
+        "861e2d94365d814b4cfee3514b7376b3771de94705b8d2e85bd43f2728c481b8",
     ),
     (
         "ativos/js/lazy/n3a-coordenacao.js",
@@ -3420,6 +3424,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     (
         "ativos/js/lazy/n3a-espacos.js",
         "3411690f2ecb397463f5bb74e2483f1b83fcfa452d2a5a593b274fb7dd6588cd",
+    ),
+    (
+        "ativos/js/lazy/n3a-eventos-turno.js",
+        "0f1d29bdeade15a788692299d94552692c51fd0cc9d38319f8ae9e403650e5d2",
     ),
     (
         "ativos/js/lazy/n3a-identidade-conversa.js",
