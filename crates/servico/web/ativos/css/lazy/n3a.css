@@ -5,6 +5,17 @@
 /* ---------- compositor ---------- */
 .n3a-comp-ferr { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
 .n3a-comp-ferr .botao.icone { width: var(--alt-p); min-height: var(--alt-p); }
+/* A partir de 500 px no painel da conversa, junta ícones (microfone/agendar/segredo) e seletores
+   (modo/modelo/esforço) na mesma linha horizontal, liberando ~44 px verticais para leitura da IA. */
+@container conversa (min-width: 500px) {
+  .rodape { gap: 4px; padding: 6px 10px calc(6px + env(safe-area-inset-bottom)); }
+  .compositor { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 4px 8px; }
+  .compositor > :not(.n3a-comp-ferr):not(.comp-ajustes) { grid-column: 1 / -1; }
+  .compositor > .n3a-comp-ferr { grid-column: 1; flex-wrap: nowrap; padding-right: 8px; border-right: 1px solid var(--linha); }
+  .compositor > .comp-ajustes { grid-column: 2; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; gap: 2px 6px; }
+  .compositor > .comp-ajustes::-webkit-scrollbar { display: none; }
+  .compositor > .comp-ajustes > * { flex: 0 0 auto; }
+}
 .n3a-estrategia[aria-pressed="true"] { background: var(--marca-suave); border-color: var(--marca-linha); color: var(--marca-texto); }
 .botao.primario[data-estrategia="entrar_ja"] { box-shadow: 0 0 0 2px var(--marca-linha); }
 .n3a-ditar[aria-pressed="true"] { background: var(--erro-suave); border-color: var(--erro-linha); color: var(--erro-texto); }
@@ -36,9 +47,10 @@
 .n3a-seg-previa { font-size: var(--t-apoio); word-break: break-all; }
 
 /* ---------- barra técnica, limite, 2º plano ---------- */
-.n3a-barra { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--linha); font-size: var(--t-apoio); min-width: 0; }
-.n3a-ctx { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
-.n3a-ctx progress { width: 120px; height: 6px; accent-color: var(--marca); }
+.n3a-barra { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 3px 12px; border-bottom: 1px solid var(--linha); font-size: 12px; min-width: 0; }
+.n3a-barra .selo { padding: 1px 6px; font-size: 11.5px; }
+.n3a-ctx { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.n3a-ctx progress { width: 96px; height: 5px; accent-color: var(--marca); }
 .n3a-ctx.alerta progress { accent-color: var(--vez); }
 .n3a-ctx.alerta .num { color: var(--vez-texto); font-weight: 650; }
 .n3a-limite { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
