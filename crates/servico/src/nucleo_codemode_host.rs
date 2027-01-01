@@ -121,6 +121,10 @@ pub fn ferramenta_do_modulo(
             args = com_acao(args);
             "ideias"
         }
+        ("publicados", _) => {
+            args = com_acao(args);
+            "publicados"
+        }
         _ => return None,
     };
     Some((canonica, args))

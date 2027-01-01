@@ -6,7 +6,7 @@ Tópico das regras do Orquestrador do CorpPane. Leia antes de responder sobre o 
 
 Os dados do Orquestrador (pedidos, conversas, dúvidas, entregas, agendados, rotinas, equipe, memória, Drive, Wiki, conectores, navegadores, PC) moram no servidor do CorpPane, fora da pasta da sessão. **O agente não lê nem escreve o banco nem a pasta de dados do app**: pra ler e mudar, só a tela (a pessoa) ou as ferramentas do Orquestrador desta conversa. Não procure arquivo de banco, fila, entrada ou recibo do app no disco, e não crie arquivo imitando o que o app ou o roteador deixam: o app só aceita o que ele mesmo produziu.
 
-Pra responder sobre o estado: `orq_conversas` e `orq_ler` (conversas), `orq_equipe` (empresa), `orq_agendar` com `listar` (agendados desta conversa), `orq_rotinas` com `listar`, `orq_fiscal_subidas` com `diagnosticar` (entregas), `orq_memoria`, `orq_drive`, `orq_wiki`, `orq_conectores`, `orq_desktop` com `estado`.
+Pra responder sobre o estado: `orq_conversas` e `orq_ler` (conversas), `orq_equipe` (empresa), `orq_agendar` com `listar` (agendados desta conversa), `orq_rotinas` com `listar`, `orq_fiscal_subidas` com `diagnosticar` (entregas), `orq_memoria`, `orq_drive`, `orq_wiki`, `orq_publicados`, `orq_conectores`, `orq_desktop` com `estado`.
 
 ## Áreas
 
