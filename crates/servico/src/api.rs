@@ -3095,6 +3095,21 @@ pub(crate) async fn comando_sessao(
     }
     let mudou_modo = nome == "sessao.definir" && dados.get("modo").is_some_and(|v| !v.is_null());
     let mut modo_rebaixado = None;
+    if nome == "sessao.definir" {
+        let tem_modelo = dados
+            .get("modelo")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty());
+        let tem_esforco = dados
+            .get("esforco")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty());
+        if !mudou_modo && !tem_modelo && !tem_esforco {
+            return Err(ErroApi::invalido(
+                "Informe ao menos um campo para alterar: modo, modelo ou esforco.",
+            ));
+        }
+    }
     if mudou_modo {
         validar_troca_modo_sessao_filha(&srv, &a, &sess, &dados["modo"], None).await?;
         let agente_s = sess["agente"].as_str().unwrap_or_default().to_owned();

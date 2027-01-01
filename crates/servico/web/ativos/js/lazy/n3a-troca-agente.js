@@ -218,8 +218,9 @@ function normalizarOpcoesProvedores(provedores) {
           nome: txt(m.nome).trim() || txt(m.valor).trim(),
           esforcos: Array.isArray(m.esforcos) ? m.esforcos.map((x) => txt(x).trim()).filter(Boolean) : [],
           esforco_padrao: txt(m.esforco_padrao).trim(),
+          generico: false,
         }))
-      : (disponivel ? [{ valor: '', nome: txt(p.nome).trim() || nomeDoAgente(agente), esforcos: [], esforco_padrao: '' }] : []);
+      : (disponivel ? [{ valor: '', nome: txt(p.nome).trim() || nomeDoAgente(agente), esforcos: [], esforco_padrao: '', generico: true }] : []);
     totalOpcoes += modelos.length;
     return {
       agente,
@@ -748,7 +749,7 @@ function renderPopover(c) {
         ...metaGrupo));
 
       for (const m of modsVisiveis) {
-        const ativo = g.agente === agenteAtual && (m.valor === modeloAtual || (!m.valor && !modeloAtual));
+        const ativo = g.agente === agenteAtual && (m.generico || m.valor === modeloAtual || (!m.valor && !modeloAtual));
         const bloqueado = !g.disponivel || compat.situacao === 'bloqueado';
         const nomeEl = h('span.n3a-troca-op-nome');
         revelarEm(nomeEl, m.nome);
@@ -781,10 +782,17 @@ function renderPopover(c) {
             fecharPopover(c, true);
             return;
           }
+          const mesmoAgente = g.agente === agenteAtual;
+          const esforcoAtual = txt(c.info.esforco || (st.dados && st.dados.esforco_atual)).trim();
+          const esforcoEnvio = mesmoAgente
+            ? (esforcoAtual && (!m.esforcos.length || m.esforcos.includes(esforcoAtual))
+              ? undefined
+              : (m.esforco_padrao || undefined))
+            : (m.esforco_padrao || undefined);
           executarTroca(c, {
             agente: g.agente,
             modelo: m.valor || undefined,
-            esforco: m.esforco_padrao || undefined,
+            esforco: esforcoEnvio,
             conta_id: g.conta_padrao_id || undefined,
           });
         });

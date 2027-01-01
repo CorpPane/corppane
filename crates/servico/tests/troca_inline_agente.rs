@@ -388,7 +388,18 @@ impl Ambiente {
             "criada_em": util::agora(),
             "ultima_atividade": util::agora(),
         });
-        self.srv.banco.gravar(SESSOES, sessao_id, &s).unwrap();
+        let mut ultimo_err = None;
+        for _ in 0..10 {
+            match self.srv.banco.gravar(SESSOES, sessao_id, &s) {
+                Ok(()) => return,
+                Err(e) if e.contains("database is locked") => {
+                    ultimo_err = Some(e);
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                Err(e) => panic!("semear_sessao falhou: {e}"),
+            }
+        }
+        panic!("semear_sessao falhou após retentativas: {ultimo_err:?}");
     }
 }
 
@@ -1718,4 +1729,425 @@ async fn busca_v1_oculta_sessao_hibernada_sem_duplicar_conversa() {
         "busca não deve duplicar conversa com sessão hibernada: {convs:?}"
     );
     assert_eq!(convs[0]["id"], "s-busca-codex");
+}
+
+#[tokio::test]
+async fn catalogo_agentes_le_opcoes_json_acp_real_conta_ativa_e_anuncio() {
+    let amb = Ambiente::novo().await;
+    // Em produção, `ultimo_no_estado.agentes` só traz `{ agente, instalado }` sem `modelos`.
+    let agentes_prod_real = json!([
+        { "agente": "antigravity", "instalado": true },
+        { "agente": "claude", "instalado": true },
+        { "agente": "deepseek", "instalado": true },
+        { "agente": "opencode", "instalado": true }
+    ]);
+    let _log = amb
+        .registrar_no("no-ti-acp", agentes_prod_real, |_, _| json!({}))
+        .await;
+
+    let pool = amb.srv.banco.pool_nucleo();
+    let agora = 1_798_776_000i64;
+    sqlx::query("UPDATE auth_contas SET papel = 'administrador' WHERE pessoa = 'ana@exemplo.com'")
+        .execute(pool)
+        .await
+        .expect("promover ana admin");
+    for prov in ["antigravity", "deepseek", "claude", "opencode"] {
+        sqlx::query(
+            "INSERT INTO agentes_contas_regras \
+             (pessoa, provedor, regra, definida_por, desafio_n3_hash, atualizado_em) \
+             VALUES ('ana@exemplo.com', ?1, 'sempre_time', 'ana@exemplo.com', ?2, ?3)",
+        )
+        .bind(prov)
+        .bind(sha256_hex(&format!("regra:ana:{prov}")))
+        .bind(agora)
+        .execute(pool)
+        .await
+        .expect("inserir regra");
+    }
+
+    let opcoes_agy_pro = json!({
+        "opcoes": [
+            {
+                "id": "model",
+                "categoria": "model",
+                "atual": "gemini-4-hydrogen",
+                "valores": [
+                    { "valor": "gemini-4-hydrogen", "nome": "Gemini Hydrogen" }
+                ]
+            }
+        ]
+    })
+    .to_string();
+    let opcoes_agy_ultra = json!({
+        "modos": [{ "id": "default", "nome": "Default" }],
+        "opcoes": [
+            {
+                "id": "model",
+                "categoria": "model",
+                "atual": "gemini-4-neon",
+                "valores": [
+                    { "valor": "gemini-4-neon", "nome": "Gemini Neon", "grupo_cota": "gemini" },
+                    { "valor": "gemini-helium", "nome": "Gemini Helium", "grupo_cota": "gemini" },
+                    { "valor": "claude-opus-5-5", "nome": "Claude Opus 5.5", "grupo_cota": "claude_gpt" }
+                ]
+            },
+            {
+                "id": "thought_level",
+                "categoria": "thought_level",
+                "atual": "high",
+                "valores": [
+                    { "valor": "low", "nome": "Low" },
+                    { "valor": "medium", "nome": "Medium" },
+                    { "valor": "high", "nome": "High" },
+                    { "valor": "xhigh", "nome": "Extra" }
+                ]
+            }
+        ]
+    })
+    .to_string();
+    let opcoes_deepseek = json!({
+        "config": [
+            {
+                "id": "model",
+                "category": "model",
+                "options": [
+                    {
+                        "group": "deepseek-official",
+                        "options": [{ "value": "[\"deepseek-official\",\"deepseek-v4-flash\"]", "name": "deepseek-v4-flash" }]
+                    }
+                ]
+            }
+        ],
+        "opcoes": [
+            {
+                "id": "model",
+                "categoria": "model",
+                "atual": "deepseek-official:deepseek-v4-flash",
+                "valores": [
+                    { "valor": "deepseek-official:deepseek-v4-flash", "nome": "deepseek-v4-flash" },
+                    { "valor": "lyber:deepseek-v4.1-flash-1214-abliterated", "nome": "DeepSeek V4.1 Flash" }
+                ]
+            },
+            {
+                "id": "reasoning_effort",
+                "categoria": "thought_level",
+                "atual": "high",
+                "valores": [
+                    { "valor": "off", "nome": "Off" },
+                    { "valor": "low", "nome": "Low" },
+                    { "valor": "high", "nome": "High" }
+                ]
+            }
+        ]
+    })
+    .to_string();
+    let opcoes_claude_config_cru = json!({
+        "config": [
+            {
+                "id": "model",
+                "category": "model",
+                "currentValue": "sonnet",
+                "options": [
+                    { "value": "opus", "name": "Opus" },
+                    { "value": "sonnet", "name": "Sonnet" }
+                ]
+            }
+        ]
+    })
+    .to_string();
+
+    for (cid, prov, apelido, prio, opc_json) in [
+        ("ct_agy_pro", "antigravity", "agy-pro", 1i64, &opcoes_agy_pro),
+        ("ct_agy_ultra", "antigravity", "agy-ultra", 2i64, &opcoes_agy_ultra),
+        ("ct_ds_0001", "deepseek", "deepseek 1", 1i64, &opcoes_deepseek),
+        ("ct_cl_0001", "claude", "claude 1", 1i64, &opcoes_claude_config_cru),
+        ("ct_oc_0001", "opencode", "Uso sem conta", 1i64, &"{}".to_owned()),
+    ] {
+        let hash = sha256_hex(&format!("h:{cid}"));
+        sqlx::query(
+            "INSERT INTO agentes_contas \
+             (conta_id, escopo_conta, dono_pessoa, provedor, tipo, apelido, quem_usa, \
+              prioridade, estado_tecnico, pausada, estado_conta, motivo_estado, ciclo, \
+              risco_aceito_por, risco_aceito_em, risco_aviso_versao, \
+              identificacao_mascarada, criada_por, desafio_tipo, desafio_hash, etag, \
+              criada_em, conectada_em, atualizada_em) \
+             VALUES (?1, 'time', NULL, ?2, 'login_assinatura', ?3, 'todos', \
+                     ?4, 'ativa', 0, 'ativa', '', 'vigente', 'ana@exemplo.com', ?6, 'v1', \
+                     'x•••', 'ana@exemplo.com', 'admin_nivel3', ?5, 'etag-acp-01', ?6, ?6, ?6)",
+        )
+        .bind(cid)
+        .bind(prov)
+        .bind(apelido)
+        .bind(prio)
+        .bind(&hash)
+        .bind(agora)
+        .execute(pool)
+        .await
+        .expect("inserir conta");
+        sqlx::query(
+            "INSERT INTO agentes_contas_perfis \
+             (conta_id, no_id, perfil_nome, origem, estado_local, opcoes_json, conferido_em, conduzido_por, criado_em, atualizado_em) \
+             VALUES (?1, 'no-ti-acp', ?2, 'login_conduzido', 'pronto', ?3, ?4, 'servidor', ?4, ?4)",
+        )
+        .bind(cid)
+        .bind(format!("c10-{cid}"))
+        .bind(opc_json)
+        .bind(agora)
+        .execute(pool)
+        .await
+        .expect("inserir perfil");
+    }
+
+    // Sessão ativa está na conta prio 2 (`ct_agy_ultra`), NÃO na prio 1 (`ct_agy_pro`).
+    amb.semear_sessao("s-acp-agy", "no-ti-acp", "antigravity", "sem_permissao");
+    sqlx::query(
+        "INSERT INTO agentes_contas_conversas \
+         (sessao_id, pessoa, no_id, provedor, conta_id, escolha, conta_anterior, trocas_qtd, etag, criado_em, atualizado_em) \
+         VALUES ('s-acp-agy', 'ana@exemplo.com', 'no-ti-acp', 'antigravity', 'ct_agy_ultra', 'regra', 'ct_agy_ultra', 0, 'etag-conv-1', ?1, ?1)",
+    )
+    .bind(agora)
+    .execute(pool)
+    .await
+    .expect("vincular conta");
+
+    let r = req_raw(
+        amb.porta,
+        "GET",
+        "/api/v1/sessoes/s-acp-agy/agentes",
+        TOK_ANA,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.corpo));
+    let j = r.json();
+    let provs = j["provedores"].as_array().unwrap();
+
+    // 1. Antigravity usa a conta ativa da sessão (`ct_agy_ultra`) e lê todos os modelos + esforços ACP.
+    let p_agy = provs.iter().find(|p| p["agente"] == "antigravity").unwrap();
+    assert_eq!(p_agy["conta_padrao_id"], "ct_agy_ultra");
+    assert_eq!(p_agy["conta_apelido"], "agy-ultra");
+    let agy_mods: Vec<&str> = p_agy["modelos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["valor"].as_str())
+        .collect();
+    assert_eq!(
+        agy_mods,
+        vec!["gemini-4-neon", "gemini-helium", "claude-opus-5-5"]
+    );
+    assert_eq!(p_agy["modelos"][0]["nome"], "Gemini Neon");
+    assert_eq!(p_agy["modelos"][0]["esforco_padrao"], "high");
+    assert_eq!(
+        p_agy["modelos"][0]["esforcos"],
+        json!(["low", "medium", "high", "xhigh"])
+    );
+
+    // 2. DeepSeek lê os IDs normalizados de `opcoes` (não o JSON cru de `config`) + `reasoning_effort`.
+    let p_ds = provs.iter().find(|p| p["agente"] == "deepseek").unwrap();
+    let ds_mods: Vec<&str> = p_ds["modelos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["valor"].as_str())
+        .collect();
+    assert_eq!(
+        ds_mods,
+        vec![
+            "deepseek-official:deepseek-v4-flash",
+            "lyber:deepseek-v4.1-flash-1214-abliterated"
+        ]
+    );
+    assert_eq!(p_ds["modelos"][0]["esforco_padrao"], "high");
+
+    // 3. Claude com apenas `config` cru ainda expõe os modelos.
+    let p_cl = provs.iter().find(|p| p["agente"] == "claude").unwrap();
+    let cl_mods: Vec<&str> = p_cl["modelos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["valor"].as_str())
+        .collect();
+    assert_eq!(cl_mods, vec!["opus", "sonnet"]);
+
+    // 4. Sessão cujo `opcoes_json` é `{}` cai no fallback de `sess["anuncio"]["opcoes"]`.
+    amb.semear_sessao("s-acp-oc", "no-ti-acp", "opencode", "aceita_edicoes");
+    let mut s_oc = amb
+        .srv
+        .banco
+        .ler::<Value>(SESSOES, "s-acp-oc")
+        .unwrap()
+        .unwrap();
+    s_oc["anuncio"] = json!({
+        "opcoes": [{
+            "id": "model",
+            "categoria": "model",
+            "atual": "glm-5",
+            "valores": [{ "valor": "glm-5", "nome": "GLM 5" }]
+        }]
+    });
+    amb.srv.banco.gravar(SESSOES, "s-acp-oc", &s_oc).unwrap();
+
+    let r_oc = req_raw(
+        amb.porta,
+        "GET",
+        "/api/v1/sessoes/s-acp-oc/agentes",
+        TOK_ANA,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(r_oc.status, 200);
+    let j_oc = r_oc.json();
+    let p_oc = j_oc["provedores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["agente"] == "opencode")
+        .unwrap();
+    assert_eq!(p_oc["modelos"][0]["valor"], "glm-5");
+}
+
+#[tokio::test]
+async fn mesmo_agente_sem_modelo_e_noop_e_patch_definir_valida_modo() {
+    let amb = Ambiente::novo().await;
+    let tentar_esforco_err = Arc::new(AtomicUsize::new(0));
+    let te_c = tentar_esforco_err.clone();
+    let log = amb
+        .registrar_no("no-ti-modo", agentes_no_padrao(), move |nome, dados| match nome {
+            // Espelha a validação real do motor (`src/sessao.rs:6736`):
+            // `sessao.definir` sem modo/modelo/esforco devolve `contrato.campo_invalido` em `/modo`.
+            "sessao.definir" => {
+                let tem_modo = dados.get("modo").is_some_and(|v| !v.is_null());
+                let tem_modelo = dados
+                    .get("modelo")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                let tem_esforco = dados
+                    .get("esforco")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty());
+                if !tem_modo && !tem_modelo && !tem_esforco {
+                    return json!({
+                        "__erro__": {
+                            "codigo": "contrato.campo_invalido",
+                            "mensagem": "Campo ausente ou inválido: /modo.",
+                            "pode_repetir": false
+                        }
+                    });
+                }
+                if tem_modo && !dados["modo"].is_object() {
+                    return json!({
+                        "__erro__": {
+                            "codigo": "contrato.campo_invalido",
+                            "mensagem": "Campo ausente ou inválido: /modo.",
+                            "pode_repetir": false
+                        }
+                    });
+                }
+                if dados.get("esforco").and_then(Value::as_str) == Some("incompativel") {
+                    te_c.fetch_add(1, Ordering::SeqCst);
+                    return json!({
+                        "__erro__": {
+                            "codigo": "agente.opcao_indisponivel",
+                            "mensagem": "O agente não oferece o esforço pedido.",
+                            "pode_repetir": false
+                        }
+                    });
+                }
+                json!({
+                    "sessao": dados["sessao"],
+                    "modo": dados.get("modo").cloned().unwrap_or_else(|| json!({ "classe": "aceita_edicoes", "id": "acceptEdits" })),
+                    "modelo": dados.get("modelo").cloned().unwrap_or(Value::Null),
+                    "esforco": dados.get("esforco").cloned().unwrap_or(Value::Null),
+                })
+            }
+            _ => json!({}),
+        })
+        .await;
+
+    amb.semear_sessao("s-modo-1", "no-ti-modo", "claude", "aceita_edicoes");
+
+    // 1. POST /trocar-agente no mesmo agente SEM modelo e SEM esforço: no-op 200 sem chamar `sessao.definir`!
+    let r_noop = req_acao(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-modo-1/trocar-agente",
+        Some(&json!({ "agente": "claude" })),
+    )
+    .await;
+    assert_eq!(
+        r_noop.status,
+        200,
+        "não deve falhar com /modo: {}",
+        String::from_utf8_lossy(&r_noop.corpo)
+    );
+    let j_noop = r_noop.json();
+    assert_eq!(j_noop["resultado"]["situacao"], "trocada");
+    assert_eq!(j_noop["resultado"]["modelo"], "claude-sonnet-4-6");
+    assert_eq!(
+        log.lock().unwrap().len(),
+        0,
+        "no-op não deve enviar sessao.definir vazio ao motor"
+    );
+
+    // 2. Troca de modelo no mesmo agente com esforço incompatível faz fallback para só `modelo` e atualiza SESSOES.
+    let r_mod = req_acao(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-modo-1/trocar-agente",
+        Some(&json!({
+            "agente": "claude",
+            "modelo": "claude-opus-4-6",
+            "esforco": "incompativel"
+        })),
+    )
+    .await;
+    assert_eq!(r_mod.status, 200, "{}", String::from_utf8_lossy(&r_mod.corpo));
+    assert_eq!(tentar_esforco_err.load(Ordering::SeqCst), 1);
+    let s_pos = amb
+        .srv
+        .banco
+        .ler::<Value>(SESSOES, "s-modo-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        s_pos["modelo"], "claude-opus-4-6",
+        "SESSOES deve refletir o modelo novo logo após sessao.definir"
+    );
+
+    // 3. PATCH /api/v1/sessoes/{s} vazio devolve 400 limpo antes de ir ao motor.
+    let antes_log = log.lock().unwrap().len();
+    let r_vazio = req_acao(
+        amb.porta,
+        "PATCH",
+        "/api/v1/sessoes/s-modo-1",
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(r_vazio.status, 400);
+    assert_eq!(r_vazio.codigo(), "pedido.invalido");
+    assert_eq!(
+        log.lock().unwrap().len(),
+        antes_log,
+        "PATCH vazio não deve ir ao motor"
+    );
+
+    // 4. PATCH /api/v1/sessoes/{s} com `modo` string crua normaliza para `{ classe: ... }`.
+    let r_str = req_acao(
+        amb.porta,
+        "PATCH",
+        "/api/v1/sessoes/s-modo-1",
+        Some(&json!({ "modo": "aceita_edicoes" })),
+    )
+    .await;
+    assert_eq!(
+        r_str.status,
+        200,
+        "modo em string deve ser normalizado para objeto pedido_modo: {}",
+        String::from_utf8_lossy(&r_str.corpo)
+    );
+    let ult = log.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(ult["dados"]["modo"], json!({ "classe": "aceita_edicoes" }));
 }
