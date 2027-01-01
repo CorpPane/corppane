@@ -118,7 +118,8 @@ describe('Paridade Caixa · funções puras', () => {
       roteador: { ligado: true },
     }, ops);
     assert.equal(r1.ligado, true);
-    assert.match(r1.texto, /^Roteador · JEV · só as do orquestrador · entrega sem a janela · permissões Automático$/);
+    assert.equal(r1.texto, 'Roteador: JEV · Auto');
+    assert.match(r1.detalhe, /^Roteador · JEV · só as do orquestrador · entrega sem a janela · permissões Automático$/);
 
     const r2 = resumoAjustesRoteador({
       eu: { modelo: 'sonnet', esforco: 'high', considerar_abertas: true, entrega_servidor: false, permissao: 'manual' },
@@ -126,7 +127,8 @@ describe('Paridade Caixa · funções puras', () => {
     }, ops);
     assert.equal(r2.ligado, false);
     assert.equal(r2.motivo, 'serviço reiniciando');
-    assert.match(r2.texto, /^Roteador parado · JEV, na dúvida Claude Sonnet · Alto · todas as conversas · entrega desligada · permissões Perguntar sempre$/);
+    assert.match(r2.texto, /^Roteador parado: JEV\/Sonnet · /);
+    assert.match(r2.detalhe, /^Roteador parado · JEV, na dúvida Claude Sonnet · Alto · todas as conversas · entrega desligada · permissões Perguntar sempre$/);
   });
 
   test('estadoEntregaServidor trava o interruptor ligado e, desligado, avisa e só deixa ligar', () => {
@@ -339,6 +341,7 @@ describe('Paridade Caixa · integração VistaCaixa + caixa-orq', () => {
       const raiz = document.createElement('div');
       document.body.append(raiz);
       const vc = new VistaCaixa(raiz, { aoRecarregar() {}, aoIrMaquinas() {}, aoParear() {}, aoVerConversas() {} });
+      vc.caixaDesfazerMs = 0;
       vc.render();
       await vc.n3aP;
       // aguarda microtasks do carregamento inicial
@@ -572,6 +575,7 @@ describe('Paridade Caixa · integração VistaCaixa + caixa-orq', () => {
       const raiz = document.createElement('div');
       document.body.append(raiz);
       const vc = new VistaCaixa(raiz, { aoRecarregar() {}, aoIrMaquinas() {}, aoParear() {}, aoVerConversas() {} });
+      vc.caixaDesfazerMs = 0;
       vc.render();
       await vc.n3aP;
       await new Promise((r) => setTimeout(r, 25));
@@ -681,6 +685,7 @@ describe('Paridade Caixa · integração VistaCaixa + caixa-orq', () => {
       const raiz = document.createElement('div');
       document.body.append(raiz);
       const vc = new VistaCaixa(raiz, { aoRecarregar() {}, aoIrMaquinas() {}, aoParear() {}, aoVerConversas() {} });
+      vc.caixaDesfazerMs = 0;
       vc.render();
       await vc.n3aP;
       await new Promise((r) => setTimeout(r, 25));
@@ -763,6 +768,7 @@ describe('Paridade Caixa · integração VistaCaixa + caixa-orq', () => {
       const raiz = document.createElement('div');
       document.body.append(raiz);
       const vc = new VistaCaixa(raiz, { aoRecarregar() {}, aoIrMaquinas() {}, aoParear() {}, aoVerConversas() {} });
+      vc.caixaDesfazerMs = 0;
       vc.render();
       await vc.n3aP;
       await new Promise((r) => setTimeout(r, 25));
@@ -777,7 +783,8 @@ describe('Paridade Caixa · integração VistaCaixa + caixa-orq', () => {
       assert.match(el.notaEntrega.textContent, /^Entrega pelo servidor desligada/);
       assert.equal(el.notaEntrega.getAttribute('data-nota'), 'entrega');
       assert.equal(el.chkAutoRetomar.disabled, true, 'desligada: auto_retomar fica sem efeito');
-      assert.match(el.elAjustes.querySelector('.caixa-ajustes-resumo').textContent, /· entrega desligada ·/);
+      assert.match(el.elAjustes.querySelector('.caixa-ajustes-resumo').textContent, /^Roteador: JEV · /);
+      assert.match(el.elAjustes.querySelector('.caixa-ajustes-detalhe').textContent, /· entrega desligada ·/);
 
       // Ligar com o salvar falhando: desfaz (desmarcado e liberado), mostra o erro e devolve o foco ao interruptor
       el.chkEntrega.focus();
@@ -807,7 +814,7 @@ describe('Paridade Caixa · integração VistaCaixa + caixa-orq', () => {
       assert.equal(el.notaEntrega.hidden, true);
       assert.equal(el.notaEntrega.textContent, '');
       assert.equal(el.chkAutoRetomar.disabled, false);
-      assert.match(el.elAjustes.querySelector('.caixa-ajustes-resumo').textContent, /· entrega sem a janela ·/);
+      assert.match(el.elAjustes.querySelector('.caixa-ajustes-detalhe').textContent, /· entrega sem a janela ·/);
 
       // Evento forçado de desmarcar (o disabled nativo já barra o clique): a tela não manda entrega_servidor = false
       el.chkEntrega.checked = false;
@@ -870,6 +877,7 @@ describe('Paridade Caixa · integração VistaCaixa + caixa-orq', () => {
       const raiz = document.createElement('div');
       document.body.append(raiz);
       const vc = new VistaCaixa(raiz, { aoRecarregar() {}, aoIrMaquinas() {}, aoParear() {}, aoVerConversas() {} });
+      vc.caixaDesfazerMs = 0;
       vc.render();
       await vc.n3aP;
       await new Promise((r) => setTimeout(r, 25));
@@ -952,6 +960,7 @@ describe('Paridade Caixa · integração VistaCaixa + caixa-orq', () => {
       const raiz = document.createElement('div');
       document.body.append(raiz);
       const vc = new VistaCaixa(raiz, { aoRecarregar() {}, aoIrMaquinas() {}, aoParear() {}, aoVerConversas() {} });
+      vc.caixaDesfazerMs = 0;
       vc.render();
       await vc.n3aP;
       await new Promise((r) => setTimeout(r, 25));
@@ -1065,6 +1074,7 @@ describe('Paridade Caixa · integração VistaCaixa + caixa-orq', () => {
       const raiz = document.createElement('div');
       document.body.append(raiz);
       const vc = new VistaCaixa(raiz, { aoRecarregar() {}, aoIrMaquinas() {}, aoParear() {}, aoVerConversas() {} });
+      vc.caixaDesfazerMs = 0;
       vc.render();
       await vc.n3aP;
       await new Promise((r) => setTimeout(r, 25));
@@ -1129,7 +1139,7 @@ describe('Auditoria estática · caixa-orq (C-8, orçamento lazy, mobile)', () =
   test('caixa-orq.css: sem transition: all; mobile 16px e toque >= 40px; <= 60 KiB gzip', () => {
     assert.doesNotMatch(css, /transition:\s*all/);
     assert.match(css, /font-size:\s*16px/);
-    assert.match(css, /min-height:\s*40px/);
+    assert.match(css, /min-height:\s*4[04]px/);
     assert.match(css, /prefers-reduced-motion:\s*reduce/);
     assert.ok(gzipSync(css).length <= 60 * 1024);
   });

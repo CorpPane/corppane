@@ -558,6 +558,10 @@ export class VistaCaixa {
     this.agoraCont.textContent = filtroAtivo && ativas.length !== ativasBase.length
       ? `${ativas.length}/${ativasBase.length}`
       : String(ativas.length);
+    if (this.secAgora) {
+      if (!ativas.length) this.secAgora.setAttribute('data-vazia', '1');
+      else this.secAgora.removeAttribute('data-vazia');
+    }
     if (!ativas.length) {
       const msgVazioAgora = filtroAtivo && ativasBase.length
         ? 'Nenhuma conversa ativa combina com a busca.'

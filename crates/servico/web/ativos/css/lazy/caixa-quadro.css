@@ -884,6 +884,84 @@
   border-radius: 0 0 var(--raio-2) var(--raio-2);
 }
 
+.caixa-quadro-wrap {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.quadro-raias-abas {
+  display: none;
+  flex-wrap: nowrap;
+  gap: 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.quadro-raias-abas::-webkit-scrollbar {
+  display: none;
+}
+
+.quadro-raias-abas > .sub-aba {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.quadro-prog {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 3px;
+  width: 100%;
+  margin-top: 2px;
+}
+
+.quadro-prog-seg {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--linha-botao);
+}
+
+.quadro-prog-seg.est-ok {
+  background: var(--ok);
+}
+
+.quadro-prog-seg.est-ativo {
+  background: var(--cx-trab);
+}
+
+.quadro-prog-seg.est-erro {
+  background: var(--erro);
+}
+
+.quadro-card-tit {
+  font-size: var(--t-apoio);
+  font-weight: 600;
+  color: var(--texto);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.quadro-card-menu {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 10px 8px;
+}
+
+.quadro-card-menu[hidden] {
+  display: none;
+}
+
+.quadro-card-mais {
+  min-width: 36px;
+  margin-left: auto;
+}
+
 /* ---------- Quadro Kanban (5 raias) ---------- */
 .caixa-quadro {
   display: grid;
@@ -1073,6 +1151,26 @@
 @media (max-width: 900px) {
   .caixa-quadro {
     grid-template-columns: repeat(5, minmax(240px, 84vw));
+  }
+}
+
+@media (max-width: 430px) {
+  .quadro-raias-abas {
+    display: flex;
+  }
+
+  .quadro-raias-abas > .sub-aba {
+    min-height: 44px;
+    padding: 0 10px;
+  }
+
+  .caixa-quadro {
+    grid-template-columns: minmax(0, 1fr);
+    overflow-x: visible;
+  }
+
+  .caixa-quadro .quadro-raia:not([data-ativa="1"]) {
+    display: none;
   }
 }
 

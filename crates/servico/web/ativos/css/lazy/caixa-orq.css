@@ -446,6 +446,30 @@
   display: none;
 }
 
+.compor [data-acao="compor-opcoes"][data-auto-chip="1"] {
+  border-radius: 999px;
+  background: var(--campo);
+  border: 1px solid var(--linha-botao);
+  color: var(--texto);
+  font-family: var(--f-mono);
+  font-weight: 600;
+  padding: 0 10px;
+}
+
+.caixa-ajustes-detalhe {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.agora-sec[data-vazia="1"] .agora-faixa {
+  padding: 6px 10px;
+}
+
+.agora-sec[data-vazia="1"] .agora-vazio {
+  margin: 0;
+  font-size: var(--t-apoio);
+}
+
 /* ---------- celular (360-430 px) e coluna estreita ---------- */
 @media (max-width: 720px) {
   #vista-caixa {
@@ -494,10 +518,10 @@
 
   .compor.caixa-modo-roteado .compor-controles > .botao:is([data-acao="anexar"], [data-acao="ditar"], [data-acao="inserir-segredo"], [data-acao="abrir-ideias"], [data-acao="agendar"]) {
     flex: none;
-    width: 34px;
-    min-width: 34px;
-    min-height: 36px;
-    height: 36px;
+    width: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    height: 44px;
     padding: 0;
     gap: 0;
     font-size: 0;
@@ -505,10 +529,10 @@
 
   .compor.caixa-modo-roteado .compor-controles > .botao[data-acao="compor-opcoes"] {
     flex: none;
-    min-width: 0;
-    min-height: 36px;
-    height: 36px;
-    padding: 0 7px;
+    min-width: 44px;
+    min-height: 44px;
+    height: 44px;
+    padding: 0 10px;
     font-size: var(--t-apoio);
     white-space: nowrap;
   }
@@ -558,8 +582,9 @@
 
   .compor.caixa-modo-roteado .compor-controles > .botao:is([data-acao="anexar"], [data-acao="ditar"], [data-acao="inserir-segredo"], [data-acao="abrir-ideias"], [data-acao="agendar"]) {
     flex: none;
-    width: 32px;
-    min-width: 32px;
+    width: 44px;
+    min-width: 44px;
+    min-height: 44px;
     padding: 0;
     gap: 0;
     font-size: 0;

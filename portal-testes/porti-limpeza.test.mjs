@@ -318,7 +318,8 @@ describe('Rajada de sessao.situacao', () => {
     assert.equal(desenhos, 1, 'um na hora');
     await new Promise((r) => setTimeout(r, 130));
     assert.ok(desenhos <= 3, `${desenhos} desenhos: na hora, o que a própria lista agenda (vistas.js) e o do fim`);
-    assert.equal(naTela(), 100);
+    assert.equal(naTela(), 24, 'primeira página paginada em 24 cartões');
+    assert.equal(v.chips.get('concluidos').cont.textContent, '100', 'os 100 itens chegaram no contador');
   });
 
   test('concluída que a lista não carregou não vira cartão só com o código; a que espera ok continua entrando', () => {

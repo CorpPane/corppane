@@ -20,6 +20,7 @@ import {
   criarControlesQuando, protegerSegredos, formatarHoraAgendada, rotuloRepetir, avisarComLink,
   fusoPadrao, garantirFusoEmpresa, inserirAntes, LIMITE_TEXTO_AGENDADO,
 } from './n3a-compositor.js';
+import { animarSaida } from './motion.js';
 
 const PLACEHOLDER_DIRETO = 'Manda qualquer coisa...';
 const PLACEHOLDER_ROTEADO = 'Manda qualquer coisa, de qualquer projeto. O roteador acha a conversa certa ou abre uma nova.';
@@ -220,7 +221,15 @@ export function rotuloPadraoEsforco({ modeloAtual, funcionario, temEquipe, modoD
   return temEquipe ? 'Da função (equipe)' : 'Padrão';
 }
 
-/** Linha de resumo do painel recolhível Ajustes do roteador. */
+const PERM_CURTA = {
+  auto: 'Auto',
+  manual: 'Manual',
+  edicoes: 'Edições',
+  plano: 'Leitura',
+  bypass: 'Sem conf.',
+};
+
+/** Linha de resumo do painel recolhível Ajustes do roteador (curta + detalhe completo no corpo). */
 export function resumoAjustesRoteador(orqEstado, opcoes) {
   const eu = (orqEstado && orqEstado.eu) || {};
   const rot = (orqEstado && orqEstado.roteador) || null;
@@ -232,14 +241,17 @@ export function resumoAjustesRoteador(orqEstado, opcoes) {
   const descMod = mod === 'jev'
     ? 'JEV'
     : `JEV, na dúvida ${nomeMod}${mod.includes('/') ? '' : ` · ${nomeEsf}`}`;
+  const modCurto = mod === 'jev' ? 'JEV' : `JEV/${nomeMod.replace(/^Claude\s+/i, '')}`;
   const convs = eu.considerar_abertas ? 'todas as conversas' : 'só as do orquestrador';
   const entrega = estadoEntregaServidor(eu).ligada ? 'entrega sem a janela' : 'entrega desligada';
   const perm = txt(eu.permissao, 'auto');
   const nomePerm = (opcoes.permissoes.find((x) => x.valor === perm) || { nome: perm }).nome;
+  const permCurta = PERM_CURTA[perm] || nomePerm;
   const prefixo = ligado ? 'Roteador' : 'Roteador parado';
   return {
     ligado,
-    texto: `${prefixo} · ${descMod} · ${convs} · ${entrega} · permissões ${nomePerm}`,
+    texto: `${prefixo}: ${modCurto} · ${permCurta}`,
+    detalhe: `${prefixo} · ${descMod} · ${convs} · ${entrega} · permissões ${nomePerm}`,
     motivo: rot && rot.motivo ? txt(rot.motivo) : '',
   };
 }
@@ -430,6 +442,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     ultimoSlugAvatar: '',
     roteandoIds: new Set(),
     descartandoIds: new Set(),
+    desfazerPendentes: new Map(),
     descartandoLote: false,
   };
 
@@ -551,11 +564,13 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
   const chkGancho = h('input', { type: 'checkbox', name: 'gancho_turno' });
   const selPermissao = h('select.campo', { name: 'permissao', 'aria-label': 'Modo de permissões das conversas novas' });
   const notaPermissao = h('p.caixa-ajustes-nota', { hidden: true });
+  const detalheAjustes = h('p.caixa-ajustes-detalhe.apoio', { hidden: true });
   const erroAjustes = h('div.alerta', { role: 'alert', hidden: true });
 
   const elAjustes = h('details.caixa-ajustes', { hidden: true, 'data-roteador': 'ligado' },
     h('summary', indRot, resumoRot, h('span.caixa-ajustes-seta', icone('chevronBaixo'))),
     h('div.caixa-ajustes-corpo',
+      detalheAjustes,
       h('div.caixa-ajustes-linha',
         h('label.caixa-ajustes-campo', h('span.compor-lbl', 'Roteador'), selRotModelo),
         h('label.caixa-ajustes-campo', h('span.compor-lbl', 'Esforço do roteador'), selRotEsforco),
@@ -687,7 +702,17 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     if (selConta.value) qtd++;
     if (String(campoPastaRoteada.value || '').trim()) qtd++;
     if (v.selModo && v.selModo.value && v.selModo.value !== 'pergunta_sempre') qtd++;
-    definirRotuloBotao(v.btOpcoes, qtd ? `Opções (${qtd})` : 'Opções');
+    if (emModoRoteado()) {
+      const f = funcionarioAlvo();
+      const base = f ? `@${f.slug}` : '@auto';
+      const extras = f ? Math.max(0, qtd - (selFunc.value ? 1 : 0)) : qtd;
+      definirRotuloBotao(v.btOpcoes, extras ? `${base} · ${extras}` : base);
+      v.btOpcoes.setAttribute('data-auto-chip', '1');
+      v.btOpcoes.setAttribute('title', 'Destino, onde executar, modelo, esforço, forçar e conta');
+    } else {
+      definirRotuloBotao(v.btOpcoes, qtd ? `Opções (${qtd})` : 'Opções');
+      v.btOpcoes.removeAttribute('data-auto-chip');
+    }
     v.btOpcoes.setAttribute('data-tem-opcoes', qtd ? '1' : '0');
   }
 
@@ -784,6 +809,8 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
       elAjustes.open = false;
       resumoRot.textContent = 'Roteador';
       resumoRot.title = '';
+      detalheAjustes.hidden = true;
+      detalheAjustes.textContent = '';
       notaPermissao.hidden = true;
       notaPermissao.textContent = '';
       notaPermissao.className = 'caixa-ajustes-nota';
@@ -802,7 +829,9 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     const res = resumoAjustesRoteador(st.orqEstado, opcoes);
     elAjustes.setAttribute('data-roteador', res.ligado ? 'ligado' : 'parado');
     resumoRot.textContent = res.texto;
-    resumoRot.title = res.motivo || '';
+    resumoRot.title = res.motivo ? `${res.detalhe} · ${res.motivo}` : res.detalhe;
+    detalheAjustes.hidden = !res.detalhe;
+    detalheAjustes.textContent = res.motivo ? `${res.detalhe} (${res.motivo})` : res.detalhe;
 
     const modRot = txt(eu.modelo, 'jev');
     preencherSelect(selRotModelo, opcoes.modelosRoteador, modRot, opts);
@@ -882,7 +911,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
 
   function atualizarItensRoteados() {
     const brutos = st.orqEstado && Array.isArray(st.orqEstado.itens) ? st.orqEstado.itens : [];
-    const ativos = brutos.filter((it) => it && ['pendente', 'roteando', 'decidido', 'entregando', 'erro'].includes(txt(it.estado)));
+    const ativos = brutos.filter((it) => it && !st.desfazerPendentes.has(String(it.id)) && ['pendente', 'roteando', 'decidido', 'entregando', 'erro'].includes(txt(it.estado)));
     const filtrando = Boolean(txt(v.busca).trim() || txt(v.quem).trim());
     const visiveis = filtrando ? ativos.filter(itemCombinaFiltro) : ativos;
     ultimoTotalItensVisiveis = visiveis.length;
@@ -1150,15 +1179,11 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     }
   }
 
-  async function descartarItem(itemId) {
+  async function efetivarDescarte(itemId, ger, area) {
     const chave = String(itemId);
-    if (!podeEscrever() || st.descartandoIds.has(chave) || st.roteandoIds.has(chave) || st.descartandoLote) return;
-    v.erroComp('');
     st.descartandoIds.add(chave);
     atualizarItensRoteados();
     if (v.caixaQuadro) v.caixaQuadro.render();
-    const ger = estado.geracaoArea;
-    const area = estado.areaAtiva;
     try {
       await chamar(`/api/orq/itens/${enc(itemId)}/descartar`, { metodo: 'POST', corpo: {} });
       if (!aindaValido(ger, area)) return;
@@ -1178,6 +1203,68 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
         if (v.caixaQuadro) v.caixaQuadro.render();
       }
     }
+  }
+
+  function confirmarDesfazeresCaixa() {
+    for (const [, p] of [...st.desfazerPendentes]) p.confirmar();
+    st.desfazerPendentes.clear();
+  }
+
+  function cancelarDesfazeresCaixa() {
+    for (const [, p] of [...st.desfazerPendentes]) p.cancelar(false);
+    st.desfazerPendentes.clear();
+  }
+
+  async function descartarItem(itemId, opc = {}) {
+    const chave = String(itemId);
+    if (!podeEscrever() || st.descartandoIds.has(chave) || st.roteandoIds.has(chave) || st.descartandoLote || st.desfazerPendentes.has(chave)) return;
+    v.erroComp('');
+    const ger = estado.geracaoArea;
+    const area = estado.areaAtiva;
+    const atraso = Number.isFinite(opc.desfazerMs)
+      ? opc.desfazerMs
+      : (Number.isFinite(v.caixaDesfazerMs) ? v.caixaDesfazerMs : 5000);
+    if (atraso <= 0) {
+      return efetivarDescarte(itemId, ger, area);
+    }
+    const cardEl = (listaItens && listaItens.querySelector && listaItens.querySelector(`[data-orq-item="${chave}"]`)) || null;
+    const registro = { timer: null, feito: false, confirmar: null, cancelar: null };
+    registro.confirmar = () => {
+      if (registro.feito) return;
+      registro.feito = true;
+      if (registro.timer) clearTimeout(registro.timer);
+      st.desfazerPendentes.delete(chave);
+      efetivarDescarte(itemId, ger, area);
+    };
+    registro.cancelar = (redesenhar = true) => {
+      if (registro.feito) return;
+      registro.feito = true;
+      if (registro.timer) clearTimeout(registro.timer);
+      st.desfazerPendentes.delete(chave);
+      if (redesenhar && aindaValido(ger, area)) {
+        atualizarItensRoteados();
+        if (v.caixaQuadro) v.caixaQuadro.render();
+      }
+    };
+    st.desfazerPendentes.set(chave, registro);
+    const aplicarSaida = () => {
+      if (registro.feito) return;
+      atualizarItensRoteados();
+      if (v.caixaQuadro) v.caixaQuadro.render();
+    };
+    if (cardEl) {
+      cardEl.setAttribute('data-saindo', '1');
+      animarSaida(cardEl, () => aplicarSaida(), { duracao: 160 });
+    } else {
+      aplicarSaida();
+    }
+    registro.timer = setTimeout(() => registro.confirmar(), atraso);
+    if (registro.timer && typeof registro.timer.unref === 'function') registro.timer.unref();
+    avisar('Pedido descartado.', {
+      duracaoMs: atraso,
+      acaoRotulo: 'Desfazer',
+      aoAcao: () => registro.cancelar(true),
+    });
   }
 
   async function descartarTodosComErro() {
@@ -1657,6 +1744,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
   });
 
   ouvir('area-trocada', () => {
+    confirmarDesfazeresCaixa();
     st.chaveCarga = '';
     st.museChecadoChave = '';
     st.museDisp = null;
@@ -1669,6 +1757,7 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
   });
 
   function zerar() {
+    cancelarDesfazeresCaixa();
     st.orqEstado = null;
     st.funcionarios = [];
     st.desktopNos = [];
@@ -1736,8 +1825,10 @@ export function ligarCaixaOrq(v, { prepararBase, enviadoBase }) {
     atualizarBotao,
     rotearDeNovo,
     descartarItem,
+    confirmarDesfazeres: confirmarDesfazeresCaixa,
     emVooRotear: (id) => st.roteandoIds.has(String(id)),
     emVooDescartar: (id) => st.descartandoIds.has(String(id)) || st.descartandoLote,
+    emDesfazer: (id) => st.desfazerPendentes.has(String(id)),
     atualizarItensRoteados,
     temItensVisiveis: () => ultimoTotalItensVisiveis > 0,
     orqEstado: () => st.orqEstado,

@@ -149,3 +149,95 @@ dialog.limpeza-dlg[open], .limpeza-dlg > .dlg { display: flex; flex-direction: c
     min-height: 44px;
   }
 }
+
+/* ---------- 4 grupos em 1 linha rolável + subfiltros + lote flutuante + foco j/k ---------- */
+#vista-porti .sub-abas.porti-abas {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+#vista-porti .sub-abas.porti-abas::-webkit-scrollbar {
+  display: none;
+}
+
+#vista-porti .sub-abas.porti-abas > .sub-aba {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.porti-subfiltros {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  padding: 2px 0;
+}
+
+.porti-subfiltros::-webkit-scrollbar {
+  display: none;
+}
+
+.porti-subfiltros[hidden] {
+  display: none;
+}
+
+.porti-chip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--linha-botao);
+  border-radius: 999px;
+  background: var(--painel);
+  color: var(--texto-2);
+  font-size: var(--t-apoio);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.porti-chip[aria-selected="true"] {
+  background: var(--marca-suave);
+  border-color: var(--marca-linha);
+  color: var(--marca-texto);
+}
+
+.porti-lote-barra {
+  position: sticky;
+  bottom: 8px;
+  z-index: 12;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--marca-linha);
+  border-radius: var(--raio-2);
+  background: var(--painel);
+  box-shadow: var(--sombra-flutua);
+  font-size: var(--t-apoio);
+}
+
+#vista-porti .porti-item[data-porti-foco="1"] > .cartao {
+  outline: 2px solid var(--foco);
+  outline-offset: 2px;
+}
+
+@media (max-width: 720px), (pointer: coarse) {
+  #vista-porti .sub-abas.porti-abas > .sub-aba,
+  .porti-chip {
+    min-height: 44px;
+  }
+}

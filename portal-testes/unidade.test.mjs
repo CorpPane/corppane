@@ -3869,10 +3869,10 @@ describe('Entrega Tela-3 · Casca N1b do Orquestrador (W-30..W-42)', () => {
       document.body.append(rPt);
       const vp = new VistaPorTi(rPt, { aoRecarregar() {} });
       vp.render();
-      assert.equal(vp.abas.size, 6, 'Por ti com 6 sub-vistas');
+      assert.equal(vp.abas.size, 4, 'Por ti com 4 grupos primários');
       assert.equal(vp.abas.get('paradas').cont.textContent, '1');
-      assert.equal(vp.abas.get('duvidas').cont.textContent, '1');
-      clicar(vp.abas.get('duvidas').bt);
+      assert.equal(vp.chipsEls.get('duvidas').cont.textContent, '1');
+      clicar(vp.chipsEls.get('duvidas').bt);
       assert.match(rPt.textContent, /Aprovar ajuste de orçamento/);
       assert.doesNotMatch(rPt.textContent, /já entregue|descartada\?|respondida\?/, '#5825: só a aberta aparece');
       clicar(vp.abas.get('avisos').bt);
