@@ -6579,9 +6579,10 @@ const CHAVE_MIGRACAO_CALIBRACAO_HELIUM_ELO: &str = "migracao_calibracao_helium_e
 /// 2) ordenação antiga por Elo bruto em `frontend_ui` e `pesquisa` somada à média de Elos
 ///    entre arenas de escalas incompatíveis.
 ///
-/// Recalibra entradas de `gemini-helium`, reordena cada especialidade por `score` (preservando
-/// `fixado`), limpa propostas obsoletas e recua `atualizado_em` nas linhas `kaggle`/`lmarena`
-/// afetadas para disparar resync imediato no próximo ciclo de `benchmarks_sync`.
+/// Recalibra entradas de `gemini-helium`, reordena cada especialidade afetada por `score`
+/// (preservando `fixado`), limpa propostas obsoletas e recua `atualizado_em` em todas as linhas
+/// `kaggle`/`lmarena` recentes (fora `sem_censura`) para que `ultimo_sync_benchmarks_kaggle_ms`
+/// (`MAX(atualizado_em)`) dispare resync imediato no próximo ciclo de `benchmarks_sync`.
 pub async fn garantir_migracao_calibracao_helium_elo(
     pool: &SqlitePool,
     agora_ms: i64,
@@ -6661,52 +6662,59 @@ pub async fn garantir_migracao_calibracao_helium_elo(
                     let proposta_raw: String = row
                         .try_get("proposta")
                         .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    let atualizado_em_atual: i64 = row
+                        .try_get("atualizado_em")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    let fonte_lower = fonte_atual.to_ascii_lowercase();
+                    let eh_externo =
+                        fonte_lower.contains("kaggle") || fonte_lower.contains("lmarena");
+                    let teto_resync = agora_ms.saturating_sub(INTERVALO_RESYNC_KAGGLE_MS).max(1);
                     let ranking: Vec<EntradaRanking> =
                         serde_json::from_str(&ranking_raw).unwrap_or_default();
-                    if ranking.is_empty() {
-                        continue;
-                    }
-
-                    let eh_externo =
-                        fonte_atual.contains("kaggle") || fonte_atual.contains("lmarena");
                     let mut novo = ranking.clone();
                     let mut recalibrou_helium = false;
 
-                    for item in &mut novo {
-                        if let Some((base, resto)) = item.motivo.split_once(" + interno 30d")
-                            && resto.contains(" + interno 30d")
-                        {
-                            let ultimo = item
-                                .motivo
-                                .rsplit_once(" + interno 30d")
-                                .map(|(_, r)| r)
-                                .unwrap_or(resto);
-                            item.motivo =
-                                format!("{} + interno 30d{}", base.trim_end_matches('.'), ultimo);
-                        }
-                        if item.harness == "antigravity" && item.modelo == "gemini-helium" {
-                            let preco_antigo = item.preco_in == Some(3.0)
-                                || item.preco_out == Some(15.0)
-                                || (item.preco_in.is_none() && item.score > 55.0);
-                            if preco_antigo {
-                                let novo_score = if eh_externo {
-                                    // Desconta metade da diferença AA curada (55.0 - 62.0 = -7.0 -> -3.5)
-                                    (((item.score - 3.5).clamp(1.0, 100.0)) * 10.0).round() / 10.0
-                                } else {
-                                    55.0
-                                };
-                                item.score = novo_score;
-                                item.preco_in = Some(1.5);
-                                item.preco_out = Some(7.5);
-                                recalibrou_helium = true;
+                    if !novo.is_empty() {
+                        for item in &mut novo {
+                            if let Some((base, resto)) = item.motivo.split_once(" + interno 30d")
+                                && resto.contains(" + interno 30d")
+                            {
+                                let ultimo = item
+                                    .motivo
+                                    .rsplit_once(" + interno 30d")
+                                    .map(|(_, r)| r)
+                                    .unwrap_or(resto);
+                                item.motivo = format!(
+                                    "{} + interno 30d{}",
+                                    base.trim_end_matches('.'),
+                                    ultimo
+                                );
+                            }
+                            if item.harness == "antigravity" && item.modelo == "gemini-helium" {
+                                let preco_antigo = item.preco_in == Some(3.0)
+                                    || item.preco_out == Some(15.0)
+                                    || (item.preco_in.is_none() && item.score > 55.0);
+                                if preco_antigo {
+                                    let novo_score = if eh_externo {
+                                        // Desconta metade da diferença AA curada (55.0 - 62.0 = -7.0 -> -3.5)
+                                        (((item.score - 3.5).clamp(1.0, 100.0)) * 10.0).round()
+                                            / 10.0
+                                    } else {
+                                        55.0
+                                    };
+                                    item.score = novo_score;
+                                    item.preco_in = Some(1.5);
+                                    item.preco_out = Some(7.5);
+                                    recalibrou_helium = true;
+                                }
                             }
                         }
-                    }
 
-                    // Reordena (preservando fixado) apenas linhas afetadas pela recalibração do
-                    // Helium ou pela antiga ordenação por Elo bruto (`frontend_ui` / `pesquisa`).
-                    if recalibrou_helium || matches!(esp.as_str(), "frontend_ui" | "pesquisa") {
-                        ordenar_preservando_fixados(&esp, &mut novo);
+                        // Reordena (preservando fixado) apenas linhas afetadas pela recalibração do
+                        // Helium ou pela antiga ordenação por Elo bruto (`frontend_ui` / `pesquisa`).
+                        if recalibrou_helium || matches!(esp.as_str(), "frontend_ui" | "pesquisa") {
+                            ordenar_preservando_fixados(&esp, &mut novo);
+                        }
                     }
 
                     let mut nova_proposta = proposta_raw.clone();
@@ -6721,29 +6729,40 @@ pub async fn garantir_migracao_calibracao_helium_elo(
                     }
 
                     let mudou_linha = novo != ranking || nova_proposta != proposta_raw;
-                    let precisa_resync = eh_externo
-                        && (mudou_linha
-                            || recalibrou_helium
-                            || matches!(esp.as_str(), "frontend_ui" | "copy_conteudo" | "pesquisa"));
-                    if mudou_linha || precisa_resync {
-                        let novo_ranking_json = serde_json::to_string(&novo)
-                            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-                        let novo_atualizado_em = if precisa_resync {
-                            agora_ms.saturating_sub(INTERVALO_RESYNC_KAGGLE_MS).max(1)
+                    // Recua `atualizado_em` em toda linha externa recente para que
+                    // `ultimo_sync_benchmarks_kaggle_ms` (`MAX(atualizado_em)`) não adie o resync
+                    // pós-boot quando outra especialidade Kaggle não precisou mudar ranking.
+                    let precisa_recuar_sync = eh_externo && atualizado_em_atual > teto_resync;
+                    if mudou_linha || precisa_recuar_sync {
+                        let novo_atualizado_em = if eh_externo {
+                            atualizado_em_atual.min(teto_resync)
                         } else {
                             agora_ms
                         };
-                        sqlx::query(
-                            "UPDATE benchmarks SET ranking = ?, proposta = ?, atualizado_em = ? \
-                             WHERE especialidade = ?",
-                        )
-                        .bind(&novo_ranking_json)
-                        .bind(&nova_proposta)
-                        .bind(novo_atualizado_em)
-                        .bind(&esp)
-                        .execute(&mut *tx)
-                        .await
-                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                        if mudou_linha {
+                            let novo_ranking_json = serde_json::to_string(&novo)
+                                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                            sqlx::query(
+                                "UPDATE benchmarks SET ranking = ?, proposta = ?, atualizado_em = ? \
+                                 WHERE especialidade = ?",
+                            )
+                            .bind(&novo_ranking_json)
+                            .bind(&nova_proposta)
+                            .bind(novo_atualizado_em)
+                            .bind(&esp)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                        } else {
+                            sqlx::query(
+                                "UPDATE benchmarks SET atualizado_em = ? WHERE especialidade = ?",
+                            )
+                            .bind(novo_atualizado_em)
+                            .bind(&esp)
+                            .execute(&mut *tx)
+                            .await
+                            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                        }
                         n_benchmarks += 1;
                     }
                 }
@@ -8728,6 +8747,16 @@ mod testes_limitados_das_contas {
             {"harness":"claude","modelo":"fable","esforco":"max","esforcoEconomico":"high","nome":"Claude Fable 5.2","score":73.1,"precoIn":8.0,"precoOut":40.0,"motivo":"Fable"}
         ])
         .to_string();
+        // Caso da revisão: especialidade Kaggle recente (1h atrás) sem Helium 3.0/15.0 nem
+        // motivo duplicado não deve manter MAX(atualizado_em) recente e travar resync pós-boot.
+        let triagem_recente = serde_json::json!([
+            {"harness":"antigravity","modelo":"gemini-helium","esforco":"medium","esforcoEconomico":"low","nome":"Gemini Helium","score":55.0,"precoIn":1.5,"precoOut":7.5,"motivo":"LMArena Text Arena: score 55."}
+        ])
+        .to_string();
+        let geral_antigo = serde_json::json!([
+            {"harness":"claude","modelo":"opus","esforco":"max","esforcoEconomico":"medium","nome":"Claude Opus 5.6","score":64.8,"precoIn":4.0,"precoOut":20.0,"motivo":"LMArena"}
+        ])
+        .to_string();
         let prop_helium = serde_json::json!({
             "especialidade": "copy_conteudo",
             "atual": {"harness":"claude","modelo":"opus","esforco":"max","nome":"Claude Opus 5.6","score":64.5,"motivo":""},
@@ -8738,16 +8767,32 @@ mod testes_limitados_das_contas {
         })
         .to_string();
 
-        for (esp, fonte, rk, prop) in [
-            ("frontend_ui", "kaggle+lmarena+interno", &front_corrompido, ""),
+        let ts_geral_antigo = t0 - 2 * INTERVALO_RESYNC_KAGGLE_MS;
+        for (esp, fonte, rk, prop, upd) in [
+            ("frontend_ui", "kaggle+lmarena+interno", &front_corrompido, "", t0),
             (
                 "copy_conteudo",
                 "kaggle+lmarena+interno",
                 &copy_corrompido,
                 prop_helium.as_str(),
+                t0,
             ),
-            ("pesquisa", "kaggle+lmarena+interno", &pesquisa_corrompido, ""),
-            ("arquitetura", "manual+kaggle+lmarena", &arq_fixado, ""),
+            ("pesquisa", "kaggle+lmarena+interno", &pesquisa_corrompido, "", t0),
+            ("arquitetura", "manual+kaggle+lmarena", &arq_fixado, "", t0),
+            (
+                "triagem",
+                "kaggle+lmarena+interno",
+                &triagem_recente,
+                "",
+                t0 - 3_600_000,
+            ),
+            (
+                "geral",
+                "kaggle+lmarena",
+                &geral_antigo,
+                "",
+                ts_geral_antigo,
+            ),
         ] {
             sqlx::query(
                 "INSERT INTO benchmarks (especialidade, fonte, ranking, proposta, atualizado_em) \
@@ -8757,7 +8802,7 @@ mod testes_limitados_das_contas {
             .bind(fonte)
             .bind(rk)
             .bind(prop)
-            .bind(t0)
+            .bind(upd)
             .execute(&pool)
             .await
             .unwrap();
@@ -8775,21 +8820,46 @@ mod testes_limitados_das_contas {
         for h in handles {
             let r = h.await.unwrap().unwrap();
             if r.mudou {
-                assert_eq!(r.benchmarks, 3);
+                // frontend_ui, copy_conteudo, pesquisa (alterados) + arquitetura, triagem (recuo de sync);
+                // geral já tinha atualizado_em < teto_resync e não precisou de UPDATE.
+                assert_eq!(r.benchmarks, 5);
                 mudaram += 1;
             }
         }
         assert_eq!(mudaram, 1);
 
-        let front_upd_direto: i64 = sqlx::query_scalar(
-            "SELECT atualizado_em FROM benchmarks WHERE especialidade = 'frontend_ui'",
+        let ultimo_kaggle = ultimo_sync_benchmarks_kaggle_ms(&pool)
+            .await
+            .unwrap()
+            .expect("deve haver timestamp Kaggle");
+        assert!(
+            ultimo_kaggle <= t0 + 200 - INTERVALO_RESYNC_KAGGLE_MS,
+            "MAX(atualizado_em) Kaggle deve ficar recuado >= 6h para disparar resync imediato no boot: {ultimo_kaggle}"
+        );
+        let geral_upd_direto: i64 = sqlx::query_scalar(
+            "SELECT atualizado_em FROM benchmarks WHERE especialidade = 'geral'",
         )
         .fetch_one(&pool)
         .await
         .unwrap();
+        assert_eq!(
+            geral_upd_direto, ts_geral_antigo,
+            "linha Kaggle já antiga não deve ser adiantada"
+        );
+
+        let (tri_rk_direto, tri_upd_direto): (String, i64) = sqlx::query_as(
+            "SELECT ranking, atualizado_em FROM benchmarks WHERE especialidade = 'triagem'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            tri_rk_direto, triagem_recente,
+            "triagem sem Helium legado não deve ter ranking reescrito"
+        );
         assert!(
-            front_upd_direto <= t0 + 200 - INTERVALO_RESYNC_KAGGLE_MS,
-            "migração deve recuar atualizado_em 6h para disparar resync: {front_upd_direto}"
+            tri_upd_direto <= t0 + 200 - INTERVALO_RESYNC_KAGGLE_MS,
+            "triagem recente deve ter atualizado_em recuado >= 6h: {tri_upd_direto}"
         );
 
         let pesq_rk_direto: String = sqlx::query_scalar(
@@ -8832,10 +8902,21 @@ mod testes_limitados_das_contas {
         assert_eq!(pesq.ranking[1].modelo, "gemini-4-neon");
         assert_eq!(pesq.ranking[2].modelo, "gemini-4-hydrogen");
 
-        // arquitetura: mantém fixado manual intocado
+        // arquitetura: mantém fixado manual intocado, com atualizado_em recuado para resync
         let arq = linhas.iter().find(|b| b.especialidade == "arquitetura").unwrap();
         assert_eq!(arq.ranking[0].modelo, "sonnet");
         assert_eq!(arq.ranking[0].fixado, Some(true));
+        assert!(arq.atualizado_em <= t0 + 500 - INTERVALO_RESYNC_KAGGLE_MS);
+
+        // triagem: Helium preservado em 55.0 e atualizado_em recuado para não travar resync
+        let tri = linhas.iter().find(|b| b.especialidade == "triagem").unwrap();
+        let hel_tri = tri
+            .ranking
+            .iter()
+            .find(|x| x.harness == "antigravity" && x.modelo == "gemini-helium")
+            .unwrap();
+        assert_eq!(hel_tri.score, 55.0);
+        assert!(tri.atualizado_em <= t0 + 500 - INTERVALO_RESYNC_KAGGLE_MS);
 
         // 2ª chamada é no-op
         let seg = garantir_migracao_calibracao_helium_elo(&pool, t0 + 900)
