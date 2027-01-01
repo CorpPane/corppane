@@ -1,0 +1,138 @@
+/* Faixa e diálogo "Limpar SSH antigos" em Por ti › Permissões / Envios (CSP C-8, sem estilos inline). */
+.n3a-ssh-faixa {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 12px 16px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-2);
+  background: var(--painel);
+  box-shadow: var(--sombra-cartao);
+  font-size: var(--t-apoio);
+  min-width: 0;
+}
+.n3a-ssh-faixa.com-antigos {
+  border-color: var(--vez-linha);
+  border-left: 3px solid var(--vez-led);
+  background: var(--vez-suave);
+  color: var(--vez-texto);
+}
+.n3a-ssh-faixa-txt {
+  flex: 1 1 240px;
+  min-width: 0;
+  font-weight: 600;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.n3a-ssh-faixa .botao {
+  flex: none;
+  border-color: var(--linha-botao);
+  background: var(--painel);
+  color: var(--texto);
+}
+.n3a-ssh-faixa .botao:hover:not(:disabled) {
+  background: var(--realce);
+}
+.n3a-ssh-antigo {
+  background: var(--campo);
+  border-color: var(--vez-linha);
+  color: var(--vez-texto);
+  font-weight: 600;
+}
+
+dialog.limpeza-ssh-dlg[open],
+.limpeza-ssh-dlg > .dlg {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.limpeza-ssh {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  overflow-y: auto;
+}
+.limpeza-ssh p {
+  margin: 0;
+}
+.limpeza-ssh-opcoes {
+  display: grid;
+  gap: 8px;
+}
+.limpeza-ssh-op {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-1);
+  background: var(--campo);
+  cursor: pointer;
+}
+.limpeza-ssh-op:has(input:checked) {
+  border-color: var(--marca-linha);
+  background: var(--painel);
+}
+.limpeza-ssh-op input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  min-height: 0;
+  margin: 0;
+  accent-color: var(--marca);
+}
+.limpeza-ssh-op-txt {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.limpeza-ssh-op-tit {
+  font-weight: 650;
+  color: var(--texto);
+}
+.limpeza-ssh-op-sub {
+  font-size: var(--t-apoio);
+  color: var(--apagado);
+}
+.limpeza-ssh-srvs {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 10px 12px;
+  list-style: none;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-1);
+  background: var(--campo);
+  font-size: var(--t-apoio);
+}
+.limpeza-ssh-srvs li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+.limpeza-ssh-srvs code {
+  color: var(--texto);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .n3a-ssh-faixa {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 12px 14px;
+  }
+  .n3a-ssh-faixa-txt {
+    flex: 0 0 auto;
+  }
+  .n3a-ssh-faixa .botao {
+    width: 100%;
+    min-height: 44px;
+  }
+}

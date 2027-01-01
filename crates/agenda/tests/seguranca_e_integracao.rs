@@ -1,7 +1,7 @@
 //! Suíte de segurança e integração da Onda 5 (`nucleo-agenda`):
 //! - Anti-IDOR (`403`) e não-tela (`403`) em leitura/edição/cancelamento/mudança/`apagar` de
 //!   `agendados` e `rotinas_so` (fechando a brecha de autorização da Entrega B em `apagar`);
-//! - Teto de 25 propostas pendentes (`26ª` -> `429`), `aprovar_proposta`, `recusar_proposta`,
+//! - Propostas pendentes sem teto (>25 entram sem `429`), `aprovar_proposta`, `recusar_proposta`,
 //!   `aprovar_todas` e redação de campos sensíveis em `listar_da_tela`;
 //! - CAS concorrente (`409` sem sobrescrever) em `aprovar_proposta`, `editar` e `recusar_proposta`;
 //! - Anti-duplo-disparo concorrente + guarda RAII `Drop` + recuperação de rotinas presas em
@@ -25,8 +25,8 @@ use nucleo_agenda::rotina_aprovacao::{OpcoesChaveAprovacao, abrir_chave_de_aprov
 use nucleo_agenda::rotinas_so::{
     EntradaAprovarRotina, EntradaCriarRotina, EntradaEditarRotina, EntradaImportarLote,
     EntradaRecusarProposta, EntradaRotinasChat, Gatilho, HostRotinasSo, InfoExecucaoExterna,
-    ItemCatalogoRotina, MAX_AVISADAS_RAM, MAX_EXECUCOES_POR_ROTINA, MAX_PROPOSTAS_PENDENTES,
-    PedidoExecucaoPc, RetornoDespachoPc, ServicoRotinasSo, texto_para_agente,
+    ItemCatalogoRotina, MAX_AVISADAS_RAM, MAX_EXECUCOES_POR_ROTINA, PedidoExecucaoPc,
+    RetornoDespachoPc, ServicoRotinasSo, texto_para_agente,
 };
 use nucleo_arquivos_eventos::eventos::ServicoEventos;
 use nucleo_fundacao::esquema::{ConjuntoBancos, abrir_conjunto_bancos};
@@ -449,10 +449,10 @@ async fn anti_idor_e_nao_tela_em_agendados_e_rotinas_so_inclusive_apagar() -> Re
     Ok(())
 }
 
-// ── 2. Teto 25 propostas (26ª -> 429), aprovar, recusar, aprovar_todas e redação ────────────
+// ── 2. Propostas sem teto (>25 entram sem 429), aprovar, recusar, aprovar_todas e redação ───
 
 #[tokio::test]
-async fn propostas_teto_25_aprovar_recusar_e_redacao_tela() -> Res {
+async fn propostas_sem_teto_aprovar_recusar_e_redacao_tela() -> Res {
     let (tmp, bancos, host) = setup("sec-propostas").await?;
     seed_pessoas(&bancos).await?;
     let alice = tela("alice@exemplo.com", "Alice", "alice");
@@ -470,8 +470,9 @@ async fn propostas_teto_25_aprovar_recusar_e_redacao_tela() -> Res {
         host.clone(),
     );
 
-    // 25 propostas pendentes entram sem erro
-    for i in 1..=MAX_PROPOSTAS_PENDENTES {
+    // 30 propostas pendentes (acima do antigo teto de 25) entram sem erro nem 429
+    const QTD_PROPOSTAS: usize = 30;
+    for i in 1..=QTD_PROPOSTAS {
         let r = svc
             .chamar_pelo_chat(
                 &alice,
@@ -492,28 +493,7 @@ async fn propostas_teto_25_aprovar_recusar_e_redacao_tela() -> Res {
         assert!(r.contains("Proposta"));
     }
 
-    // 26ª proposta distinta falha com 429
-    let err_26 = svc
-        .chamar_pelo_chat(
-            &alice,
-            &EntradaRotinasChat {
-                acao: "propor".to_owned(),
-                slug: Some("so-prop-26".to_owned()),
-                nome: Some("Proposta 26".to_owned()),
-                modo: Some("script".to_owned()),
-                cron: Some("0 10 * * *".to_owned()),
-                comando: Some("echo 26".to_owned()),
-                conversa_id: Some(10),
-                ..Default::default()
-            },
-            t0 + 5_000,
-        )
-        .await
-        .err()
-        .ok_or("esperava 429 na 26ª proposta pendente")?;
-    assert_eq!(err_26.status, 429);
-
-    // Re-propor sobre uma já pendente (so-prop-01) atualiza o rascunho sem estourar o teto
+    // Re-propor sobre uma já pendente (so-prop-01) atualiza o rascunho in-place
     let r_upd = svc
         .chamar_pelo_chat(
             &alice,
@@ -534,7 +514,7 @@ async fn propostas_teto_25_aprovar_recusar_e_redacao_tela() -> Res {
 
     // Conferir resumo().pendentes_aprovacao e aprovar so-prop-01 com hash_revisao
     let resumo = svc.resumo(&alice, t0 + 7_000).await?;
-    assert_eq!(resumo.pendentes_aprovacao.len(), MAX_PROPOSTAS_PENDENTES);
+    assert_eq!(resumo.pendentes_aprovacao.len(), QTD_PROPOSTAS);
     let p1 = resumo
         .pendentes_aprovacao
         .iter()

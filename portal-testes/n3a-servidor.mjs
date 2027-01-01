@@ -74,7 +74,7 @@ export function criarServidorN3a(opcoes = {}) {
       { id: 'e1', titulo: 'Responder e-mail do fornecedor', canal: 'email', destino: 'fornecedor@exemplo.invalid', previa: 'Olá! Confirmamos o pedido 1234 para sexta.', situacao: 'pendente', criado_em: new Date().toISOString() },
     ],
     rotinasPendentes: [],
-    rotinasTeto: 25,
+    rotinasTeto: null,
     rotinasTotalPendentes: null,
     espacos: [],
     inscricoes: [],
@@ -437,8 +437,46 @@ export function criarServidorN3a(opcoes = {}) {
       ok: true,
       envios: estado.envios,
       rotinas,
-      rotinas_teto: estado.rotinasTeto || 25,
+      rotinas_teto: estado.rotinasTeto ?? null,
       rotinas_total_pendentes: total,
+    });
+  });
+  rota('POST', '/api/v1/servidores/pedidos/limpar-antigos', async (req, res, _m, corpo) => {
+    const b = lerJson(corpo) || {};
+    const dryRun = Boolean(b.dry_run);
+    const todos = Boolean(b.todos);
+    const horas = todos ? 0 : (Number.isFinite(Number(b.min_idade_horas)) ? Number(b.min_idade_horas) : 24);
+    const agoraS = Math.floor(Date.now() / 1000);
+    const corteS = todos ? null : agoraS - horas * 3600;
+    const sshPend = (estado.envios || []).filter((e) => e && e.canal === 'servidor_ssh' && (!e.situacao || e.situacao === 'pendente'));
+    const filtradosArea = b.area ? sshPend.filter((e) => !e.area || e.area === b.area) : sshPend;
+    const alvos = filtradosArea.filter((e) => {
+      if (b.servidor_id && e.servidor_id !== b.servidor_id) return false;
+      if (corteS === null) return true;
+      const cr = Number(e.criado_em) || 0;
+      const crS = cr > 1e11 ? Math.floor(cr / 1000) : cr;
+      return crS <= corteS;
+    });
+    const porSrv = new Map();
+    for (const e of alvos) {
+      const k = e.servidor_id || e.destino || 'srv';
+      const cur = porSrv.get(k) || { servidor_id: k, slug: e.servidor_slug || e.destino || k, quantidade: 0 };
+      cur.quantidade += 1;
+      porSrv.set(k, cur);
+    }
+    if (!dryRun && alvos.length) {
+      const ids = new Set(alvos.map((e) => String(e.id)));
+      estado.envios = (estado.envios || []).filter((e) => !ids.has(String(e.id)));
+    }
+    return json(res, 200, {
+      ok: true,
+      dry_run: dryRun,
+      removidos: alvos.length,
+      expirados_saneados: 0,
+      total_pendentes_antes: filtradosArea.length,
+      min_idade_horas: horas,
+      todos,
+      por_servidor: [...porSrv.values()],
     });
   });
   rota('POST', '/api/orq/rotinas-so/([^/]+)/(aprovar|recusar)', async (req, res, [id, acao], corpo) => {
@@ -951,7 +989,7 @@ export function criarServidorN3a(opcoes = {}) {
     if (caminho === '/_n3a/rotinas-pendentes' && req.method === 'POST') {
       const b = JSON.parse((await lerCorpo(req)).toString() || '{}');
       estado.rotinasPendentes = Array.isArray(b.rotinas) ? b.rotinas : [];
-      if (Number.isFinite(b.teto) && b.teto > 0) estado.rotinasTeto = b.teto;
+      estado.rotinasTeto = Number.isFinite(b.teto) && b.teto > 0 ? b.teto : null;
       estado.rotinasTotalPendentes = Number.isFinite(b.total) ? b.total : estado.rotinasPendentes.length;
       if (Array.isArray(b.envios)) estado.envios = b.envios;
       return json(res, 200, { ok: true, rotinas: estado.rotinasPendentes.length, total: estado.rotinasTotalPendentes });

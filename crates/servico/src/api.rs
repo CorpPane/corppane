@@ -3038,7 +3038,8 @@ pub(crate) async fn historico(
     // MESMO snapshot WAL de `eventos_da_sessao_com_cursor`, nunca um `MAX(seq_global)` posterior.
     let max_seq = ev.iter().map(|(sg, _, _)| *sg).max().unwrap_or(seq_snap);
     srv.registrar_seq_entregue(&a.pessoa, max_seq);
-    let eventos: Vec<Value> = ev.into_iter().map(|(_, _, e)| e).collect();
+    let mut eventos: Vec<Value> = ev.into_iter().map(|(_, _, e)| e).collect();
+    enriquecer_eventos_perfil_trocado(&srv, &mut eventos).await;
     ok(json!({
         "ok": true,
         "eventos": eventos,
@@ -3095,6 +3096,21 @@ pub(crate) async fn comando_sessao(
     }
     let mudou_modo = nome == "sessao.definir" && dados.get("modo").is_some_and(|v| !v.is_null());
     let mut modo_rebaixado = None;
+    if nome == "sessao.definir" {
+        let tem_modelo = dados
+            .get("modelo")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty());
+        let tem_esforco = dados
+            .get("esforco")
+            .and_then(Value::as_str)
+            .is_some_and(|v| !v.trim().is_empty());
+        if !mudou_modo && !tem_modelo && !tem_esforco {
+            return Err(ErroApi::invalido(
+                "Informe ao menos um campo para alterar: modo, modelo ou esforco.",
+            ));
+        }
+    }
     if mudou_modo {
         validar_troca_modo_sessao_filha(&srv, &a, &sess, &dados["modo"], None).await?;
         let agente_s = sess["agente"].as_str().unwrap_or_default().to_owned();
@@ -3305,6 +3321,11 @@ async fn enviar_na_sessao_com(
     // M11 (revisão R1) / C10-24.2 / C6-20.2: se `retornar_a_primaria = 1` e a conversa
     // estava em `contingencia`, tenta devolver à conta primária antes de enviar (sob `_trava_sessao`).
     crate::agentes_limites::tentar_retornar_a_primaria_antes_de_enviar(srv, s, &a.pessoa).await;
+    // Se uma troca de conta (preventiva, retorno à primária ou manual) renovou a sessão ACP,
+    // anexa o histórico recente da conversa ao primeiro envio para evitar amnésia.
+    let injetou_continuidade =
+        crate::agentes_limites::aplicar_continuidade_pendente_no_envio(srv, s, &no, &mut dados)
+            .await;
     let mut criados_no_no: Vec<String> = Vec::new();
     // Anexos por referência (`anexos_ids`, ids de upload concluído): só de pessoa e só mídia
     // dela. O arquivo é entregue ao nó (`sessao.anexo_gravar`) e entra no pedido como
@@ -3375,6 +3396,9 @@ async fn enviar_na_sessao_com(
             return Err(r);
         }
     };
+    if injetou_continuidade {
+        crate::agentes_limites::limpar_continuidade_pendente_sessao(srv, s);
+    }
     if mudou_modo {
         registrar_troca_modo_efetivada(
             srv,
@@ -3389,6 +3413,10 @@ async fn enviar_na_sessao_com(
     // M12 (revisão R1) / C6-21.4 / TC6-26: só cancela espera ativa após o nó aceitar o envio humano!
     if a.humano() {
         let _ = crate::agentes_limites::cancelar_esperas_da_sessao(srv, s).await;
+        if envio == Envio::Comum {
+            let dono_s = sess["dono_sessao"].as_str().unwrap_or(&a.pessoa);
+            crate::nucleo::situacao::ao_pessoa_enviar_na_sessao(srv, dono_s, s).await;
+        }
     }
     Ok(v)
 }
@@ -3624,6 +3652,7 @@ pub(crate) async fn comando_fila(
                 &srv, &s, &a.pessoa,
             )
             .await;
+            crate::agentes_limites::injetar_continuidade_antes_de_soltar_fila(&srv, &s, &no).await;
         }
     }
     let mut dados = json!({"sessao": s});
@@ -3750,6 +3779,7 @@ pub(crate) async fn soltar_fila_pelo_operador(
     } else {
         let _ = crate::agentes_limites::assegurar_conta_saudavel_antes_de_enviar(srv, s, &a.pessoa)
             .await;
+        crate::agentes_limites::injetar_continuidade_antes_de_soltar_fila(srv, s, &no).await;
     }
     let dados = json!({ "sessao": s });
     let cab = HeaderMap::new();
@@ -5121,15 +5151,170 @@ async fn montar_modo_herdado_de(
     }
 }
 
+/// Enriquece eventos `sessao.perfil_trocado` no histórico com o apelido amigável das contas
+/// (`perfil_anterior_rotulo`, `perfil_novo_rotulo`) e metadados da sessão (`agente`, `modelo`)
+/// para exibição legível na linha do tempo sem expor IDs crus (`c10-ct_...`).
+async fn enriquecer_eventos_perfil_trocado(srv: &Srv, eventos: &mut [Value]) {
+    let indices: Vec<usize> = eventos
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| (e["nome"].as_str() == Some("sessao.perfil_trocado")).then_some(i))
+        .collect();
+    if indices.is_empty() {
+        return;
+    }
+
+    let pool = srv.banco.pool_nucleo();
+    let mut cache_rotulo: std::collections::HashMap<(String, String), Option<String>> =
+        std::collections::HashMap::new();
+    let mut cache_sessao: std::collections::HashMap<String, Option<(String, String)>> =
+        std::collections::HashMap::new();
+
+    for idx in indices {
+        let no_id = eventos[idx]["no"].as_str().unwrap_or_default().to_owned();
+        let sid = eventos[idx]["sessao"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let (sess_agente, sess_modelo) = if sid.is_empty() {
+            (String::new(), String::new())
+        } else {
+            cache_sessao
+                .entry(sid.clone())
+                .or_insert_with(|| {
+                    srv.banco.ler::<Value>(SESSOES, &sid).ok().flatten().map(|s| {
+                        (
+                            s["agente"].as_str().unwrap_or_default().to_owned(),
+                            s["modelo"].as_str().unwrap_or_default().to_owned(),
+                        )
+                    })
+                })
+                .clone()
+                .unwrap_or_default()
+        };
+
+        let perfis: [(&str, &str); 2] = [
+            ("perfil_anterior", "perfil_anterior_rotulo"),
+            ("perfil_novo", "perfil_novo_rotulo"),
+        ];
+        let mut resolvidos: [Option<String>; 2] = [None, None];
+        for (pos, (campo_perfil, campo_rotulo)) in perfis.iter().enumerate() {
+            let ja_tem = eventos[idx]["dados"][*campo_rotulo]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty());
+            if ja_tem {
+                continue;
+            }
+            let Some(perfil) = eventos[idx]["dados"][*campo_perfil]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let chave = (no_id.clone(), perfil.clone());
+            if let Some(rot) = cache_rotulo.get(&chave) {
+                resolvidos[pos] = rot.clone();
+                continue;
+            }
+            let apelido = resolver_apelido_perfil(pool, &no_id, &perfil).await;
+            cache_rotulo.insert(chave, apelido.clone());
+            resolvidos[pos] = apelido;
+        }
+
+        if !eventos[idx]["dados"].is_object() {
+            eventos[idx]["dados"] = json!({});
+        }
+        let d = &mut eventos[idx]["dados"];
+        if let Some(rot) = resolvidos[0].take() {
+            d["perfil_anterior_rotulo"] = json!(rot);
+        }
+        if let Some(rot) = resolvidos[1].take() {
+            d["perfil_novo_rotulo"] = json!(rot);
+        }
+        if d["agente"].as_str().is_none_or(|s| s.trim().is_empty()) && !sess_agente.is_empty() {
+            d["agente"] = json!(sess_agente);
+        }
+        if d["modelo"].as_str().is_none_or(|s| s.trim().is_empty()) && !sess_modelo.is_empty() {
+            d["modelo"] = json!(sess_modelo);
+        }
+    }
+}
+
+async fn resolver_apelido_perfil(
+    pool: &sqlx::SqlitePool,
+    no_id: &str,
+    perfil: &str,
+) -> Option<String> {
+    if !no_id.is_empty()
+        && let Ok(Some(ap)) = sqlx::query_scalar::<_, String>(
+            "SELECT c.apelido FROM agentes_contas_perfis p \
+             JOIN agentes_contas c ON c.conta_id = p.conta_id \
+             WHERE p.no_id = ?1 AND p.perfil_nome = ?2 \
+             LIMIT 1",
+        )
+        .bind(no_id)
+        .bind(perfil)
+        .fetch_optional(pool)
+        .await
+        && !ap.trim().is_empty()
+    {
+        return Some(ap.trim().to_owned());
+    }
+    let conta_id = perfil.strip_prefix("c10-").unwrap_or(perfil);
+    if !conta_id.is_empty()
+        && let Ok(Some(ap)) = sqlx::query_scalar::<_, String>(
+            "SELECT apelido FROM agentes_contas WHERE conta_id = ?1 LIMIT 1",
+        )
+        .bind(conta_id)
+        .fetch_optional(pool)
+        .await
+        && !ap.trim().is_empty()
+    {
+        return Some(ap.trim().to_owned());
+    }
+    None
+}
+
 /// Garante `dados.modo.classe` e o campo opcional `dados.modo_herdado_de` em eventos SSE
-/// `sessao.estado` e `sessao.aberta` (e normaliza `dados.modo` em `sessao.info`).
+/// `sessao.estado` e `sessao.aberta` (e normaliza `dados.modo` em `sessao.info`), além de
+/// anexar `agente` e `modelo` da sessão em `sessao.perfil_trocado`.
 fn enriquecer_evento_modo(srv: &Srv, e: &Value) -> Option<Value> {
     let nome = e["nome"].as_str()?;
-    if !matches!(nome, "sessao.estado" | "sessao.aberta" | "sessao.info") {
+    if !matches!(
+        nome,
+        "sessao.estado" | "sessao.aberta" | "sessao.info" | "sessao.perfil_trocado"
+    ) {
         return None;
     }
     let sid = e["sessao"].as_str().filter(|s| !s.is_empty())?;
     let sess = srv.banco.ler::<Value>(SESSOES, sid).ok().flatten();
+    if nome == "sessao.perfil_trocado" {
+        let s = sess.as_ref()?;
+        let mut out = e.clone();
+        let mut mudou = false;
+        if !out["dados"].is_object() {
+            out["dados"] = json!({});
+        }
+        if out["dados"]["agente"]
+            .as_str()
+            .is_none_or(|v| v.trim().is_empty())
+            && let Some(ag) = s["agente"].as_str().filter(|v| !v.trim().is_empty())
+        {
+            out["dados"]["agente"] = json!(ag);
+            mudou = true;
+        }
+        if out["dados"]["modelo"]
+            .as_str()
+            .is_none_or(|v| v.trim().is_empty())
+            && let Some(m) = s["modelo"].as_str().filter(|v| !v.trim().is_empty())
+        {
+            out["dados"]["modelo"] = json!(m);
+            mudou = true;
+        }
+        return mudou.then_some(out);
+    }
     let agente = e["dados"]["agente"]
         .as_str()
         .or_else(|| sess.as_ref().and_then(|s| s["agente"].as_str()))

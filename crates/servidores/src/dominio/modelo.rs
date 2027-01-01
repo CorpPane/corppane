@@ -36,6 +36,17 @@ pub const MIN_TTL_TUNEL_S: i64 = 60;
 pub const MAX_TTL_TUNEL_S: i64 = 3_600;
 /// Piso opt-in da sonda periódica em segundos (`0` significa desligada por padrão — §14.1 #5).
 pub const MIN_INTERVALO_SONDA_OPTIN_S: i64 = 120;
+/// Tag reservada que concede `operar` padrão a funcionários de conta administradora sem regra
+/// explícita em `servidores_ssh_permissoes` (só alterada pela pessoa em Nível 3).
+pub const TAG_ACESSO_LIVRE_AGENTES: &str = "acesso-livre-agentes";
+
+pub fn eh_tag_acesso_livre(tag: &str) -> bool {
+    tag.trim().eq_ignore_ascii_case(TAG_ACESSO_LIVRE_AGENTES)
+}
+
+pub fn contem_tag_acesso_livre(tags: &[String]) -> bool {
+    tags.iter().any(|t| eh_tag_acesso_livre(t))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

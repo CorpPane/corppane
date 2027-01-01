@@ -2271,6 +2271,7 @@ async fn post_aprovar_entrega(
         .aprovar_entrega(&ch.como_pessoa_agenda(), id, false, agora_ms())
         .await
         .map_err(recusa_para_erro)?;
+    emitir_situacao_por_entregas(&st, &ch.email, &[id]).await;
     let area_ativa = area_do_evento(&st, &ch).await;
     st.nucleo.emitir_aviso_orq(
         "entrega.aprovada",
@@ -2279,6 +2280,44 @@ async fn post_aprovar_entrega(
         json!({ "entrega_id": id, "auto": false }),
     );
     ok_json(json!({ "ok": true, "id": id, "estado": "aprovada" }))
+}
+
+async fn emitir_situacao_por_entregas(st: &EstadoOrq, email: &str, entrega_ids: &[i64]) {
+    if entrega_ids.is_empty() {
+        return;
+    }
+    let ids_json = json!(entrega_ids).to_string();
+    let Ok(convs) = sqlx::query_scalar::<_, i64>(
+        "SELECT DISTINCT conversa_id FROM entregas \
+         WHERE email = ?1 AND id IN (SELECT value FROM json_each(?2)) AND conversa_id > 0",
+    )
+    .bind(email)
+    .bind(&ids_json)
+    .fetch_all(st.nucleo.pool_nucleo())
+    .await
+    else {
+        return;
+    };
+    for cid in convs {
+        st.nucleo.situacao.emitir_da_conversa(cid).await;
+    }
+}
+
+async fn emitir_situacao_por_lote(st: &EstadoOrq, email: &str, lote_id: i64) {
+    let Ok(convs) = sqlx::query_scalar::<_, i64>(
+        "SELECT DISTINCT conversa_id FROM entregas \
+         WHERE email = ?1 AND lote = ?2 AND conversa_id > 0",
+    )
+    .bind(email)
+    .bind(lote_id)
+    .fetch_all(st.nucleo.pool_nucleo())
+    .await
+    else {
+        return;
+    };
+    for cid in convs {
+        st.nucleo.situacao.emitir_da_conversa(cid).await;
+    }
 }
 
 async fn post_subida_entrega_retirar(
@@ -2302,6 +2341,7 @@ async fn post_subida_entrega_retirar(
         )
         .await
         .map_err(recusa_para_erro)?;
+    emitir_situacao_por_entregas(&st, &ch.email, &[id]).await;
     let area_ativa = area_do_evento(&st, &ch).await;
     st.nucleo.emitir_aviso_orq(
         "entrega.retirada",
@@ -2332,6 +2372,14 @@ async fn post_aprovar_lote(
         .aprovar_lote(&ch.como_pessoa_agenda(), &ent, agora_ms())
         .await
         .map_err(recusa_para_erro)?;
+    emitir_situacao_por_entregas(&st, &ch.email, &ent.entregas).await;
+    let area_ativa = area_do_evento(&st, &ch).await;
+    st.nucleo.emitir_aviso_orq(
+        "entrega.aprovada",
+        &area_ativa,
+        Some(ch.email.clone()),
+        json!({ "lote_id": lote_id, "entregas": ent.entregas }),
+    );
     criado_json(json!({ "ok": true, "lote_id": lote_id }))
 }
 
@@ -2352,6 +2400,14 @@ async fn post_mandar_lote(
         .mandar_lote(&ch.como_pessoa_agenda(), id, false, agora_ms())
         .await
         .map_err(recusa_para_erro)?;
+    emitir_situacao_por_lote(&st, &ch.email, id).await;
+    let area_ativa = area_do_evento(&st, &ch).await;
+    st.nucleo.emitir_aviso_orq(
+        "entrega.subindo",
+        &area_ativa,
+        Some(ch.email.clone()),
+        json!({ "lote_id": id }),
+    );
     ok_json(ordem)
 }
 
@@ -2450,6 +2506,7 @@ async fn post_fiscal_executar(
         .executar_acao_fiscal(&ch.como_pessoa_agenda(), &ent, agora_ms())
         .await
         .map_err(recusa_para_erro)?;
+    emitir_situacao_por_entregas(&st, &ch.email, &ent.entregas).await;
     ok_json(res)
 }
 

@@ -1,6 +1,4 @@
-// Diálogos modais acessíveis com <dialog> (Escape fecha e o foco volta à origem, TW-14).
-// O fechamento por Escape é tratado aqui (keydown) e não só pelo `cancel`
-// nativo, que alguns campos (ex.: type="search" preenchido) consomem.
+// Diálogos modais acessíveis (<dialog>, TW-14).
 
 import { h, botao, icone } from './dom.js';
 
@@ -15,10 +13,7 @@ export function abrirDialogo({ titulo, corpo = [], rodape = [], rotulo, aoFechar
       rodape.length ? h('div.dlg-rodape', ...rodape) : null,
     ),
   );
-  // Escape fecha já, mesmo com foco num <input type="search"> preenchido: no
-  // Chromium o campo consome o Escape (limpa o valor) e o <dialog> não recebe
-  // `cancel`. Um componente interno que trate o próprio Escape (menu, lista)
-  // chama preventDefault()/stopPropagation() e é respeitado (TW-14, W-5).
+  // Escape fecha mesmo com foco em input[type=search]; componentes internos com preventDefault são respeitados (TW-14, W-5).
   dlg.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
     if (!dlg.open && !dlg.hasAttribute('open')) return;
@@ -68,7 +63,7 @@ function removerToastSuave(el) {
   if (tm && typeof tm.unref === 'function') tm.unref();
 }
 
-/** Aviso flutuante curto (role=status no contêiner #avisos). Máx. 3 empilhados, fechar, pausa no hover e saída suave. */
+/** Aviso flutuante curto (máx. 3, pausa no hover, saída suave). */
 export function avisar(texto, erroOuOpcoes = false, extra = null) {
   const caixa = document.getElementById('avisos');
   if (!caixa) return null;

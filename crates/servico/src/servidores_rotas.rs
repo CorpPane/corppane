@@ -54,7 +54,10 @@ use nucleo_servidores::dominio::modelo::{
     NivelAcao, OperacaoS24, OrigemChave, PapelConta, PedidoS24Ssh, PerfilAcesso,
     PermissaoFuncionario, PermissaoPessoa, RegistroAuditoriaSsh, RegistroSondaSsh,
     ResultadoAuditoria, ServidorSsh, TipoAtor as TipoAtorSsh, TipoBind, VisibilidadePessoas,
-    validar_cadastro_servidor,
+    contem_tag_acesso_livre, validar_cadastro_servidor,
+};
+pub(crate) use nucleo_servidores::dominio::modelo::{
+    TAG_ACESSO_LIVRE_AGENTES, eh_tag_acesso_livre,
 };
 use nucleo_servidores::dominio::politica_comandos::{
     classificar_operacao_comando, validar_comando_somente_leitura,
@@ -773,16 +776,6 @@ async fn exigir_nivel3(
 }
 
 /// Campos aceitos no `PATCH /api/v1/servidores/{id}` (espelho de `AtualizacaoServidorInput`).
-pub(crate) const TAG_ACESSO_LIVRE_AGENTES: &str = "acesso-livre-agentes";
-
-pub(crate) fn eh_tag_acesso_livre(tag: &str) -> bool {
-    tag.trim().eq_ignore_ascii_case(TAG_ACESSO_LIVRE_AGENTES)
-}
-
-fn contem_tag_acesso_livre(tags: &[String]) -> bool {
-    tags.iter().any(|t| eh_tag_acesso_livre(t))
-}
-
 fn servidor_acesso_livre(s: &ServidorSsh) -> bool {
     contem_tag_acesso_livre(&s.tags)
 }
@@ -1408,6 +1401,10 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
             post(importar_config_local),
         )
         .route(
+            "/api/v1/servidores/pedidos/limpar-antigos",
+            post(limpar_pedidos_s24_antigos),
+        )
+        .route(
             "/api/v1/servidores/{id}",
             get(detalhe).patch(editar).delete(remover),
         )
@@ -1475,6 +1472,7 @@ pub const ROTAS_SERVIDORES: &[(&str, &str)] = &[
     ("POST", "/api/v1/servidores"),
     ("POST", "/api/v1/servidores/testar-chave"),
     ("POST", "/api/v1/servidores/importar-config-local"),
+    ("POST", "/api/v1/servidores/pedidos/limpar-antigos"),
     ("GET", "/api/v1/servidores/{id}"),
     ("PATCH", "/api/v1/servidores/{id}"),
     ("DELETE", "/api/v1/servidores/{id}"),
@@ -5027,8 +5025,7 @@ async fn nivel_efetivo_agente(
     conta: &ContaAgente,
     funcionario_id: Option<i64>,
 ) -> Result<PerfilAcesso, ErroApi> {
-    let mut perfil = est
-        .repo
+    est.repo
         .nivel_efetivo(
             &s.id,
             &conta.pessoa,
@@ -5037,31 +5034,7 @@ async fn nivel_efetivo_agente(
             funcionario_id,
         )
         .await
-        .map_err(erro_recusa)?;
-    if servidor_acesso_livre(s)
-        && perfil == PerfilAcesso::Nenhum
-        && conta.papel == PapelConta::Administrador
-    {
-        // Se o servidor está marcado em acesso livre para agentes, concede `operar` por padrão
-        // salvo quando há restrição explícita para este funcionário em `servidores_ssh_permissoes`.
-        let tem_regra_explicita: bool = if let Some(fid) = funcionario_id {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT 1 FROM servidores_ssh_permissoes WHERE servidor_id = ?1 AND funcionario_id = ?2 LIMIT 1",
-            )
-            .bind(&s.id)
-            .bind(fid)
-            .fetch_optional(est.repo.nucleo())
-            .await
-            .map_err(erro_sql)?
-            .is_some()
-        } else {
-            false
-        };
-        if !tem_regra_explicita {
-            perfil = PerfilAcesso::Operar;
-        }
-    }
-    Ok(perfil)
+        .map_err(erro_recusa)
 }
 
 async fn alvo_agente(
@@ -6609,7 +6582,7 @@ async fn carregar_areas_conversas_s24(
     nucleo: &crate::nucleo::NucleoDominio,
     email: &str,
     cids: &[i64],
-) -> HashMap<i64, (String, String, Option<String>)> {
+) -> HashMap<i64, (String, String, Option<String>, String)> {
     let mut mapa = HashMap::new();
     for &cid in cids {
         if cid <= 0 || mapa.contains_key(&cid) {
@@ -6617,7 +6590,8 @@ async fn carregar_areas_conversas_s24(
         }
         let row = sqlx::query(
             "SELECT COALESCE(NULLIF(c.area_trabalho, ''), mae.area_trabalho, '') AS area, \
-                    COALESCE(c.agente, '') AS agente, c.sessao \
+                    COALESCE(c.agente, '') AS agente, c.sessao, \
+                    COALESCE(c.estado, 'ativa') AS estado \
                FROM conversas c LEFT JOIN conversas mae ON mae.id = c.mae_id \
               WHERE c.id = ?1 AND c.email = ?2 LIMIT 1",
         )
@@ -6636,7 +6610,8 @@ async fn carregar_areas_conversas_s24(
             };
             let agente: String = r.try_get("agente").unwrap_or_default();
             let sessao: Option<String> = r.try_get("sessao").ok().flatten();
-            mapa.insert(cid, (area, agente, sessao));
+            let estado: String = r.try_get("estado").unwrap_or_else(|_| "ativa".to_owned());
+            mapa.insert(cid, (area, agente, sessao, estado));
         }
     }
     mapa
@@ -6683,9 +6658,19 @@ pub(crate) async fn listar_envios_s24(
     for r in rows {
         let sessao_id: String = r.try_get("sessao_id").unwrap_or_default();
         let cid = conversa_id_de_sessao_s24(&sessao_id);
-        let (area, agente, sessao_uuid) = cid
+        let (area, agente, sessao_uuid, estado_conv) = cid
             .and_then(|id| conv_info.get(&id).cloned())
-            .unwrap_or_else(|| (nucleo.area_casa.clone(), String::new(), None));
+            .unwrap_or_else(|| {
+                (
+                    nucleo.area_casa.clone(),
+                    String::new(),
+                    None,
+                    "ativa".to_owned(),
+                )
+            });
+        if estado_conv != "ativa" {
+            continue;
+        }
         let Some(&escreve) = areas.get(&area) else {
             continue;
         };
@@ -6779,12 +6764,196 @@ pub(crate) async fn contar_pendentes_s24_por_area(
     let mut por_area: HashMap<String, usize> = HashMap::new();
     for r in rows {
         let sid: String = r.try_get("sessao_id").unwrap_or_default();
-        let area = conversa_id_de_sessao_s24(&sid)
-            .and_then(|cid| conv_info.get(&cid).map(|(a, _, _)| a.clone()))
+        let info = conversa_id_de_sessao_s24(&sid).and_then(|cid| conv_info.get(&cid));
+        if info.is_some_and(|(_, _, _, est)| est != "ativa") {
+            continue;
+        }
+        let area = info
+            .map(|(a, _, _, _)| a.clone())
             .unwrap_or_else(|| nucleo.area_casa.clone());
         *por_area.entry(area).or_insert(0) += 1;
     }
     Ok(por_area.into_iter().collect())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpoLimparPedidosS24 {
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    todos: bool,
+    min_idade_horas: Option<i64>,
+    servidor_id: Option<String>,
+    area: Option<String>,
+}
+
+/// `POST /api/v1/servidores/pedidos/limpar-antigos`: prévia (`dry_run: true`) ou limpeza em lote
+/// de pedidos S-24 SSH antigos (ou todos os pendentes da própria pessoa), marcando-os como
+/// `negado` com auditoria em `servidores_ssh_auditoria` — sem executar nada nos servidores.
+async fn limpar_pedidos_s24_antigos(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    cab: HeaderMap,
+    corpo: Bytes,
+) -> Res {
+    let ch = chamador(&srv, &ident, Some(&cred), &cab, true).await?;
+    let est = estado(&srv)?;
+    let c: CorpoLimparPedidosS24 = json_corpo(&corpo)?;
+    let min_idade_horas = if c.todos {
+        0
+    } else {
+        c.min_idade_horas.unwrap_or(24).clamp(0, 8_760)
+    };
+    let servidor_filtro = c
+        .servidor_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let area_filtro = c
+        .area
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let executar = || async {
+        let agora = util::agora_unix();
+        let corte_criado_em = if c.todos {
+            None
+        } else {
+            Some(agora.saturating_sub(min_idade_horas.saturating_mul(3_600)))
+        };
+
+        let ids_permitidos: Option<Vec<String>> = if let Some(ref area_alvo) = area_filtro {
+            if let Some(nucleo) = srv.nucleo() {
+                let email = nucleo
+                    .areas_srv
+                    .resolver_identidade_sync(&ch.pessoa)
+                    .map(|i| i.email)
+                    .unwrap_or_else(|_| ch.pessoa.clone());
+                let rows = sqlx::query(
+                    "SELECT pedido_id, sessao_id FROM servidores_ssh_pedidos_s24 \
+                      WHERE lower(dono_sessao) = lower(?1) AND estado = 'pendente' AND vence_em > ?2 \
+                      LIMIT 500",
+                )
+                .bind(&ch.pessoa)
+                .bind(agora)
+                .fetch_all(nucleo.pool_nucleo())
+                .await
+                .map_err(erro_sql)?;
+                let cids: Vec<i64> = rows
+                    .iter()
+                    .filter_map(|r| {
+                        let sid: String = r.try_get("sessao_id").unwrap_or_default();
+                        conversa_id_de_sessao_s24(&sid)
+                    })
+                    .collect();
+                let conv_info = carregar_areas_conversas_s24(nucleo, &email, &cids).await;
+                let mut permitidos = Vec::new();
+                for r in rows {
+                    let pid: String = r.try_get("pedido_id").unwrap_or_default();
+                    let sid: String = r.try_get("sessao_id").unwrap_or_default();
+                    let info = conversa_id_de_sessao_s24(&sid).and_then(|cid| conv_info.get(&cid));
+                    let area = info
+                        .map(|(a, _, _, _)| a.as_str())
+                        .unwrap_or(nucleo.area_casa.as_str());
+                    if area == area_alvo.as_str() {
+                        permitidos.push(pid);
+                    }
+                }
+                Some(permitidos)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let res = est
+            .repo
+            .limpar_pedidos_s24_antigos(
+                &ch.pessoa,
+                corte_criado_em,
+                servidor_filtro.as_deref(),
+                ids_permitidos.as_deref(),
+                c.dry_run,
+                agora,
+            )
+            .await
+            .map_err(erro_recusa)?;
+
+        let mut por_servidor = Vec::with_capacity(res.por_servidor.len());
+        for (sid, qtd) in &res.por_servidor {
+            let slug = buscar_servidor(&est, sid)
+                .await
+                .map(|s| if s.slug.is_empty() { s.nome } else { s.slug })
+                .unwrap_or_else(|_| sid.clone());
+            por_servidor.push(json!({
+                "servidor_id": sid,
+                "slug": slug,
+                "quantidade": qtd,
+            }));
+        }
+
+        if !c.dry_run {
+            {
+                let mut seq = travar(&est.seq_pedidos);
+                for pid in &res.pedidos_ids {
+                    seq.remove(pid);
+                }
+            }
+            for (sid, qtd) in &res.por_servidor {
+                auditar(
+                    &est,
+                    Auditoria::nova(sid, &ch.pessoa, "pedido_s24_decidido")
+                        .s24(true)
+                        .resultado(ResultadoAuditoria::Negado)
+                        .detalhe(&format!(
+                            "limpeza_antigos:qtd={qtd};todos={};horas={min_idade_horas}",
+                            c.todos
+                        )),
+                )
+                .await;
+            }
+            if res.removidos > 0 || res.expirados_saneados > 0 {
+                srv.avisar(
+                    "por_ti.envio",
+                    json!({ "tipo": "cancelado", "id": "limpeza_ssh", "removidos": res.removidos }),
+                    crate::Publico::Pessoa(ch.ator.pessoa.clone()),
+                );
+                crate::i2_manutencao::cutucar_dreno(&srv);
+            }
+        }
+
+        Ok(resposta(
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "dry_run": c.dry_run,
+                "removidos": res.removidos,
+                "expirados_saneados": res.expirados_saneados,
+                "total_pendentes_antes": res.total_pendentes_antes,
+                "min_idade_horas": min_idade_horas,
+                "todos": c.todos,
+                "por_servidor": por_servidor,
+            }),
+        ))
+    };
+
+    if c.dry_run {
+        executar().await
+    } else {
+        let idem = Idem::obrigatoria(
+            &cab,
+            "/api/v1/servidores/pedidos/limpar-antigos".to_owned(),
+            &corpo,
+        )?;
+        idem.rodar(Arc::clone(&srv), ch.pessoa.clone(), "POST", executar)
+            .await
+    }
 }
 
 /// Resolve pedidos `sp24_*` vinculados a cada dúvida (mencionados no texto/opções OU da mesma conversa).

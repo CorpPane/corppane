@@ -332,7 +332,7 @@ function renderModelos(v) {
       const metricStr = camp
         ? (perfil === 'economia'
           ? `Efic. ${fmtNota(val)} · Score ${fmtNota(ler(camp, 'score'))}`
-          : (elo > 0 ? `Elo ${Math.round(elo)} · Score ${fmtNota(val)}` : `Score ${fmtNota(val)}`))
+          : (elo > 0 ? `Score ${fmtNota(val)} · Elo ${Math.round(elo)}` : `Score ${fmtNota(val)}`))
         : '—';
       const aberta = espAberta === esp;
       const cardBtn = h('button.mod-camp', {
@@ -404,15 +404,11 @@ function renderModelos(v) {
         btSoltar.addEventListener('click', acaoIdem(btSoltar, (k) => mandar('PUT', `/api/v1/equipe/modelos/${enc(esp)}`, { soltar: true }, k).then(() => v.carregarEquipe(true, true)), { ok: 'Modelo solto: volta a seguir a medição.' }));
       }
       const candMed = resto[0] || null;
-      const usaElo = esp === 'frontend_ui' || esp === 'pesquisa';
-      const candElo = candMed ? num(ler(candMed, 'elo'), 0) : 0;
       const candScore = candMed ? num(ler(candMed, 'score', 'pontuacao')) : 0;
       const candVal = candMed ? metricaValor(candMed, perfil) : 0;
       const candSupera = !!(candMed && (perfil === 'economia'
         ? candVal > val + 0.05
-        : (usaElo
-          ? (candElo > elo || (candElo === elo && candScore > score + 0.05))
-          : candScore > score + 0.05)));
+        : candScore > score + 0.05));
       const avisoFixado = fixado && trocaAuto && candSupera
         ? h('p.apoio.mod-motivo', { 'data-aviso-fixado': esp },
           'Fixado na mão: pela medição, o 1º é ',
@@ -420,7 +416,7 @@ function renderModelos(v) {
           ' (',
           perfil === 'economia'
             ? `Efic. ${fmtNota(candVal)}`
-            : (usaElo && candElo > 0 ? `Elo ${Math.round(candElo)} · Score ${fmtNota(candScore)}` : `Score ${fmtNota(candScore)}`),
+            : `Score ${fmtNota(candScore)}`,
           '). Solte para voltar à troca automática.')
         : null;
       const rotuloPos = fixado

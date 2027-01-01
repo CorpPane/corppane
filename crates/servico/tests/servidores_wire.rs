@@ -75,7 +75,7 @@ fn migracoes_055_e_008_iguais_as_constantes_do_dominio() {
 #[test]
 fn rotas_de_servidores_no_contrato_e_no_esquema() {
     use servico::servidores_rotas::ROTAS_SERVIDORES;
-    assert_eq!(ROTAS_SERVIDORES.len(), 27, "C13-32 lista 27 rotas");
+    assert_eq!(ROTAS_SERVIDORES.len(), 28, "C13-32 lista 28 rotas");
     for r in ROTAS_SERVIDORES {
         assert!(
             servico::api_v1::ROTAS.contains(r),
@@ -3335,4 +3335,355 @@ async fn s24_tunel_sem_uid_so_falha_antes_de_pedir_aprovacao() {
         depois_s24, antes_s24,
         "não pode criar pedido S-24 fadado ao erro servidor.tunel_uds_indisponivel"
     );
+}
+
+/// Regressão: servidor marcado com `acesso-livre-agentes` deve aceitar `POST /api/v1/permissoes/{id}/responder`
+/// (`permitir`, tanto ativo quanto expirado com `reemitir_se_expirado`) para funcionário sem linha
+/// explícita em `servidores_ssh_permissoes`, preservando bloqueio explícito (`nenhum`) e fail-closed
+/// ao remover a tag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s24_aprovar_e_reautorizar_em_servidor_acesso_livre_sem_regra_explicita() {
+    use nucleo_servidores::dominio::modelo::{NivelAcao, OperacaoS24};
+    use nucleo_servidores::dominio::repositorio::{NovoPedidoS24Input, RepositorioServidoresSsh};
+
+    let amb = subir().await;
+    let p = amb.porta;
+    let (pendente_base, _) = semear_s24(&amb.srv).await;
+    let pool = amb.srv.banco.pool_nucleo();
+    let repo = RepositorioServidoresSsh::novo(pool.clone(), amb.srv.banco.pool_eventos().clone());
+    let agora = servico::util::agora_unix();
+    let sid = "srv_0123456789abcdef0123456a";
+
+    // Garante 1 evento global para que `g1:1` seja um cursor válido.
+    amb.srv.avisar_persistido(
+        "permissao.pedida",
+        json!({"pedido": &pendente_base}),
+        "ana@exemplo.com",
+        "",
+    );
+    amb.srv.registrar_seq_entregue("ana@exemplo.com", 1);
+
+    // Marca o servidor `web-1` como `acesso-livre-agentes`.
+    sqlx::query("UPDATE servidores_ssh SET tags_json = '[\"acesso-livre-agentes\"]' WHERE id = ?1")
+        .bind(sid)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    // Semeia dois funcionários: `fid_livre` (sem linha em servidores_ssh_permissoes) e
+    // `fid_bloq` (com bloqueio explícito `nenhum`).
+    let fid_livre: i64 = sqlx::query_scalar(
+        "INSERT INTO funcionarios (slug, nome, ativo, criado_em, atualizado_em) \
+         VALUES ('dev-feed-livre', 'Dev Feed', 1, ?1, ?1) RETURNING id",
+    )
+    .bind(agora * 1000)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let fid_bloq: i64 = sqlx::query_scalar(
+        "INSERT INTO funcionarios (slug, nome, ativo, criado_em, atualizado_em) \
+         VALUES ('dev-feed-bloq', 'Dev Bloq', 1, ?1, ?1) RETURNING id",
+    )
+    .bind(agora * 1000)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO servidores_ssh_permissoes \
+            (servidor_id, funcionario_id, nivel_permissao, pastas_permitidas_json, \
+             comandos_negados_extra_json, atualizado_por, atualizado_em) \
+         VALUES (?1, ?2, 'nenhum', '[]', '[]', 'ana@exemplo.com', ?3)",
+    )
+    .bind(sid)
+    .bind(fid_bloq)
+    .bind(agora)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let criar_pedido = |id: &str, fid: i64, criado_em: i64| {
+        let id = id.to_owned();
+        let repo_ref = &repo;
+        async move {
+            repo_ref
+                .criar_pedido_s24(
+                    &NovoPedidoS24Input {
+                        pedido_id: id,
+                        servidor_id: sid.to_owned(),
+                        dono_sessao: "ana@exemplo.com".to_owned(),
+                        sessao_id: "conversa:105195".to_owned(),
+                        turno_id: String::new(),
+                        funcionario_id: Some(fid),
+                        rotina_id: String::new(),
+                        operacao: OperacaoS24::TunelFechar,
+                        carga_canonica_json: "{\"tunel_id\":\"tnl_livre_ok_01\"}".to_owned(),
+                        conteudo_cru: "tnl_livre_ok_01".to_owned(),
+                        caminhos: Vec::new(),
+                        conteudo_sha256: String::new(),
+                        snapshot_local_rel: String::new(),
+                        tamanho_payload_sftp_bytes: None,
+                        motivos: vec!["contaminado_a4".to_owned()],
+                        nivel_acao: NivelAcao::Nivel2,
+                        contaminado_a4: true,
+                        resumo_hmac: RESUMO_64.to_owned(),
+                        sinais_texto_json: "[]".to_owned(),
+                        mascarado: false,
+                        ttl_s: 600,
+                    },
+                    criado_em,
+                )
+                .await
+                .unwrap();
+        }
+    };
+
+    criar_pedido("sp24_acesso_livre_ativo01", fid_livre, agora).await;
+    criar_pedido("sp24_acesso_livre_exp01", fid_livre, agora - 3_600).await;
+    criar_pedido("sp24_acesso_livre_bloq01", fid_bloq, agora).await;
+    criar_pedido("sp24_acesso_livre_rev01", fid_livre, agora).await;
+
+    let responder_ana = |pedido_id: &str, corpo: Value| {
+        let auth = bearer(TOKEN_ANA);
+        let rota = format!("/api/v1/permissoes/{pedido_id}/responder");
+        async move {
+            req(
+                p,
+                "POST",
+                &rota,
+                &[
+                    ("Authorization", auth.as_str()),
+                    ("Origin", ORIGEM_OK),
+                    ("X-Nucleo-Acao", "1"),
+                    ("Idempotency-Key", chave_nova().as_str()),
+                ],
+                &corpo.to_string(),
+            )
+            .await
+        }
+    };
+
+    // 1) Pedido ativo em servidor acesso-livre-agentes sem linha explícita -> 200 aplicada.
+    let r_ativo = responder_ana(
+        "sp24_acesso_livre_ativo01",
+        json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1"
+        }),
+    )
+    .await;
+    assert_eq!(r_ativo.status, 200, "{:?}", r_ativo.json());
+    assert_eq!(r_ativo.json()["situacao"], "aplicada");
+
+    // 2) Pedido expirado em servidor acesso-livre-agentes com reemitir_se_expirado -> 200 aplicada.
+    let r_exp = responder_ana(
+        "sp24_acesso_livre_exp01",
+        json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1",
+            "reemitir_se_expirado": true
+        }),
+    )
+    .await;
+    assert_eq!(r_exp.status, 200, "{:?}", r_exp.json());
+    assert_eq!(r_exp.json()["situacao"], "aplicada");
+    assert_eq!(r_exp.json()["reemitido"], true);
+
+    // 3) Funcionário com restrição explícita `nenhum` continua bloqueado com 403 servidor.sem_permissao.
+    let r_bloq = responder_ana(
+        "sp24_acesso_livre_bloq01",
+        json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1"
+        }),
+    )
+    .await;
+    assert_eq!(r_bloq.status, 403, "{:?}", r_bloq.json());
+    assert_eq!(r_bloq.codigo(), "servidor.sem_permissao");
+
+    // 4) Removendo a tag `acesso-livre-agentes`, aprovar pedido de funcionário sem linha -> 403.
+    sqlx::query("UPDATE servidores_ssh SET tags_json = '[]' WHERE id = ?1")
+        .bind(sid)
+        .execute(pool)
+        .await
+        .unwrap();
+    let r_rev = responder_ana(
+        "sp24_acesso_livre_rev01",
+        json!({
+            "opcao": "permitir",
+            "resumo": RESUMO_64,
+            "origem_entrada": "app",
+            "visto_ate_evento_id": "g1:1"
+        }),
+    )
+    .await;
+    assert_eq!(r_rev.status, 403, "{:?}", r_rev.json());
+    assert_eq!(r_rev.codigo(), "servidor.sem_permissao");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn limpar_pedidos_s24_antigos_preview_limpa_audita_e_isola_dono() {
+    use nucleo_servidores::dominio::modelo::{NivelAcao, OperacaoS24};
+    use nucleo_servidores::dominio::repositorio::{NovoPedidoS24Input, RepositorioServidoresSsh};
+
+    let amb = subir().await;
+    let (pid_novo, _) = semear_s24(&amb.srv).await;
+    let pool = amb.srv.banco.pool_nucleo();
+    sqlx::query(
+        "INSERT OR IGNORE INTO auth_contas (pessoa, email, nome, papel, escopo_acesso, estado, \
+           origem_auth, senha_hash, criado_em, atualizado_em) VALUES \
+         ('bob@exemplo.com', 'bob@exemplo.com', 'Bob', 'usuario', 'completo', 'ativa', \
+           'local', '$argon2id$v=19$m=65536,t=3,p=1$salt$h2', 1700000000, 1700000000)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let repo = RepositorioServidoresSsh::novo(pool.clone(), amb.srv.banco.pool_eventos().clone());
+    let agora = servico::util::agora_unix();
+    let srv_id = "srv_0123456789abcdef0123456a";
+
+    let inserir = |pid: &str, dono: &str, sess: &str, criado: i64, ttl_s: i64| {
+        let repo = &repo;
+        let pid = pid.to_owned();
+        let dono = dono.to_owned();
+        let sess = sess.to_owned();
+        async move {
+            repo.criar_pedido_s24(
+                &NovoPedidoS24Input {
+                    pedido_id: pid.clone(),
+                    servidor_id: srv_id.to_owned(),
+                    dono_sessao: dono,
+                    sessao_id: sess,
+                    turno_id: String::new(),
+                    funcionario_id: None,
+                    rotina_id: String::new(),
+                    operacao: OperacaoS24::Executar,
+                    carga_canonica_json: r#"{"operacao":"executar","comando":"hostname"}"#
+                        .to_owned(),
+                    conteudo_cru: "hostname".to_owned(),
+                    caminhos: Vec::new(),
+                    conteudo_sha256: "0".repeat(64),
+                    snapshot_local_rel: String::new(),
+                    tamanho_payload_sftp_bytes: None,
+                    motivos: vec!["comando_desconhecido".to_owned()],
+                    nivel_acao: NivelAcao::Nivel3,
+                    contaminado_a4: false,
+                    resumo_hmac: sha256_hex(&pid),
+                    sinais_texto_json: "[]".to_owned(),
+                    mascarado: false,
+                    ttl_s,
+                },
+                criado,
+            )
+            .await
+            .unwrap();
+        }
+    };
+
+    // 1) Pedido antigo de Ana (48 h), pedido já vencido de Ana (10 d) e pedido antigo de Bob (48 h).
+    let pid_antigo = "sp24_antigo_ana_0123456789ab";
+    let pid_vencido = "sp24_vencido_ana_0123456789a";
+    let pid_bob = "sp24_antigo_bob_0123456789ab";
+    inserir(pid_antigo, "ana@exemplo.com", "conversa:901", agora - 48 * 3600, 10 * 365 * 86_400).await;
+    inserir(pid_vencido, "ana@exemplo.com", "conversa:902", agora - 10 * 86_400, 600).await;
+    inserir(pid_bob, "bob@exemplo.com", "conversa:903", agora - 48 * 3600, 10 * 365 * 86_400).await;
+
+    // Credencial de serviço é recusada com 403.
+    let r_svc = req(
+        amb.porta,
+        "POST",
+        "/api/v1/servidores/pedidos/limpar-antigos",
+        &[
+            ("Authorization", &format!("Bearer {TOKEN_SVC}")),
+            ("X-Nucleo-Acao", "1"),
+        ],
+        r#"{"dry_run":true,"min_idade_horas":24}"#,
+    )
+    .await;
+    assert_eq!(r_svc.status, 403, "serviço não pode limpar pedidos S-24");
+
+    // Prévia (dry_run: true) conta só o antigo (>24h) de Ana, preserva o novo e aponta 1 vencido.
+    let r_prev = req(
+        amb.porta,
+        "POST",
+        "/api/v1/servidores/pedidos/limpar-antigos",
+        &[
+            ("Authorization", &format!("Bearer {TOKEN_ANA}")),
+            ("X-Nucleo-Acao", "1"),
+        ],
+        r#"{"dry_run":true,"min_idade_horas":24}"#,
+    )
+    .await;
+    assert_eq!(r_prev.status, 200, "{}", String::from_utf8_lossy(&r_prev.corpo));
+    let jp = r_prev.json();
+    assert_eq!(jp["dry_run"], true);
+    assert_eq!(jp["removidos"], 1);
+    assert_eq!(jp["expirados_saneados"], 2);
+    assert_eq!(jp["total_pendentes_antes"], 2);
+    assert_eq!(jp["por_servidor"][0]["slug"], "web-1");
+
+    // Execução real remove somente o antigo de Ana (>24h) e marca os vencidos como expirado.
+    let r_exec = req(
+        amb.porta,
+        "POST",
+        "/api/v1/servidores/pedidos/limpar-antigos",
+        &[
+            ("Authorization", &format!("Bearer {TOKEN_ANA}")),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "limpar-ssh-antigos-1"),
+        ],
+        r#"{"dry_run":false,"min_idade_horas":24}"#,
+    )
+    .await;
+    assert_eq!(r_exec.status, 200, "{}", String::from_utf8_lossy(&r_exec.corpo));
+    let je = r_exec.json();
+    assert_eq!(je["removidos"], 1);
+    assert_eq!(je["expirados_saneados"], 2);
+
+    let est_de = |pid: String| async move {
+        sqlx::query_scalar::<_, String>(
+            "SELECT estado FROM servidores_ssh_pedidos_s24 WHERE pedido_id = ?1",
+        )
+        .bind(pid)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(est_de(pid_antigo.to_owned()).await, "negado");
+    assert_eq!(est_de(pid_vencido.to_owned()).await, "expirado");
+    assert_eq!(est_de(pid_novo.clone()).await, "pendente", "pedido recente fica");
+    assert_eq!(est_de(pid_bob.to_owned()).await, "pendente", "pedido de Bob fica intacto");
+
+    // Auditoria registrada em eventos.db.
+    let aud_n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM servidores_ssh_auditoria \
+          WHERE operacao = 'pedido_s24_decidido' AND detalhe_sanitizado LIKE 'limpeza_antigos:%'",
+    )
+    .fetch_one(amb.srv.banco.pool_eventos())
+    .await
+    .unwrap();
+    assert_eq!(aud_n, 1);
+
+    // Modo `todos: true` remove o pedido recente restante de Ana sem tocar no de Bob.
+    let r_todos = req(
+        amb.porta,
+        "POST",
+        "/api/v1/servidores/pedidos/limpar-antigos",
+        &[
+            ("Authorization", &format!("Bearer {TOKEN_ANA}")),
+            ("X-Nucleo-Acao", "1"),
+            ("Idempotency-Key", "limpar-ssh-todos-1"),
+        ],
+        r#"{"dry_run":false,"todos":true}"#,
+    )
+    .await;
+    assert_eq!(r_todos.status, 200, "{}", String::from_utf8_lossy(&r_todos.corpo));
+    assert_eq!(r_todos.json()["removidos"], 1);
+    assert_eq!(est_de(pid_novo).await, "negado");
+    assert_eq!(est_de(pid_bob.to_owned()).await, "pendente");
 }

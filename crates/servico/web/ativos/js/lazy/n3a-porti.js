@@ -78,7 +78,7 @@ function novoEstado() {
   return {
     dados: { duvidas: [], avisos: [], envios: [], rotinas: [] },
     situacao: { duvidas: 'nunca', avisos: 'nunca', envios: 'nunca' }, // nunca | carregando | ok | erro | ausente
-    rotinasTeto: 25,
+    rotinasTeto: null,
     rotinasTotalPendentes: 0,
     erro: {},
     em: 0,
@@ -975,9 +975,8 @@ export async function carregar(v, forcar = false, { daPessoa = false } = {}) {
       st.dados[k] = Array.isArray(dados[k]) ? dados[k] : Array.isArray(dados.itens) ? dados.itens : [];
       if (k === 'envios') {
         st.dados.rotinas = Array.isArray(dados.rotinas) ? dados.rotinas : [];
-        if (Number.isFinite(Number(dados.rotinas_teto)) && Number(dados.rotinas_teto) > 0) {
-          st.rotinasTeto = Number(dados.rotinas_teto);
-        }
+        const tetoNum = dados.rotinas_teto == null ? null : Number(dados.rotinas_teto);
+        st.rotinasTeto = tetoNum != null && Number.isFinite(tetoNum) && tetoNum > 0 ? tetoNum : null;
         st.rotinasTotalPendentes = Number.isFinite(Number(dados.rotinas_total_pendentes))
           ? Math.max(0, Number(dados.rotinas_total_pendentes))
           : st.dados.rotinas.length;

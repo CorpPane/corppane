@@ -13,6 +13,10 @@ import {
   resolverIdentidadeConversa, criarBotaoCopiarId, criarSeloAgenteIdent, preencherSlot,
 } from './n3a-identidade-conversa.js';
 import { ligarCelular, atualizarCelular } from './n3a-celular.js';
+import { inserirAntes } from './n3a-compositor.js';
+import { podeAprovarSubidaOk, entregasParaAprovarSessao, aprovarSubidaOk } from './n3a-subir-ok.js';
+import { chamar, enc, novaChave, mensagemAmigavel } from '../api.js';
+import { avisar } from '../dialogos.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -285,9 +289,14 @@ export function ligarTopoConversa(c) {
   }
   // Leo: a dúvida aberta da conversa, com as opções, logo acima do campo de mensagem.
   const duvida = h('div.n3a-duvida-conv', { hidden: true, 'data-n3a-duvida': '1', 'aria-label': 'Dúvida esperando tua resposta' });
+  // Leo: faixa direta de aprovação quando a conversa está "Esperando ok · Subir" (sem dúvida aberta).
+  const subirOk = h('div.n3a-subir-conv', { hidden: true, 'data-n3a-subir-ok': '1', 'aria-label': 'Aprovação de subida pendente' });
   const antesDe = (c.elFila && c.elFila.parentNode) ? c.elFila : c.compositor;
-  if (antesDe && antesDe.parentNode && typeof antesDe.before === 'function') antesDe.before(duvida);
-  c.n3aTopo = { bar, mobAcesso, duvida, assin: '', identAssin: '' };
+  if (antesDe && antesDe.parentNode) {
+    inserirAntes(antesDe.parentNode, duvida, antesDe);
+    inserirAntes(antesDe.parentNode, subirOk, antesDe);
+  }
+  c.n3aTopo = { bar, mobAcesso, duvida, subirOk, assin: '', identAssin: '', subirAssin: '' };
   if (c.texto && typeof c.texto.addEventListener === 'function') {
     c.texto.addEventListener('focus', () => {
       if (!duvida.hidden && duvida.getAttribute('data-expandida-manual') !== '1') {
@@ -307,9 +316,94 @@ export function ligarTopoConversa(c) {
     if (c.destruida) { sairSes(); return; }
     if (ses && (ses.sessao === c.sessao || (c.info && c.info.equipe))) atualizarTopoConversa(c);
   });
-  if (Array.isArray(c.desligar)) c.desligar.push(sairOrq, sairSes);
+  const sairSit = ouvir('n3a-situacao', (ev) => {
+    if (c.destruida) { sairSit(); return; }
+    if (ev && ev.sessao === c.sessao) atualizarTopoConversa(c);
+  });
+  if (Array.isArray(c.desligar)) c.desligar.push(sairOrq, sairSes, sairSit);
   atualizarTopoConversa(c);
   return true;
+}
+
+function atualizarFaixaSubirConversa(c, info) {
+  const el = c && c.n3aTopo && c.n3aTopo.subirOk;
+  if (!el) return;
+  const duvVisivel = Boolean(c.n3aTopo.duvida && !c.n3aTopo.duvida.hidden);
+  const orq = info && info.orq && typeof info.orq === 'object' ? info.orq : {};
+  const ents = entregasParaAprovarSessao({ ...info, sessao: c.sessao, orq }, estado.orqEstado);
+  const espOk = typeof orq.esperando_ok === 'boolean' ? orq.esperando_ok : orq.situacao === 'esperando';
+  const ehSubir = ents.length > 0 || (espOk && txt(orq.motivo_espera).trim() === 'subir');
+  const mostrar = !duvVisivel && ehSubir;
+  if (!mostrar) {
+    if (!el.hidden) {
+      el.hidden = true;
+      limpar(el);
+      c.n3aTopo.subirAssin = '';
+    }
+    return;
+  }
+  const ent0 = ents[0] || null;
+  const podeAprovar = podeAprovarSubidaOk();
+  const resumoEnt = ent0
+    ? `${txt(ent0.produto || ent0.repo, 'Entrega')} #${ent0.id}${ent0.branch ? ` · ${txt(ent0.branch)}` : ''}${ent0.sha ? ` · ${txt(ent0.sha).slice(0, 10)}` : ''}`
+    : '';
+  const detalhe = resumoEnt || txt(orq.espera).trim() || 'Aguardando teu ok para subir.';
+  const assin = JSON.stringify([podeAprovar, detalhe, ents.map((x) => `${x.id}:${x.sha || ''}`), orq.conversa_id || 0]);
+  if (assin === c.n3aTopo.subirAssin && !el.hidden) return;
+  c.n3aTopo.subirAssin = assin;
+
+  const acoes = [];
+  if (podeAprovar) {
+    acoes.push(botao('Aprovar subida', {
+      classe: 'primario pequeno',
+      'data-acao': 'conv-topo-aprovar-subida',
+    }, () => aprovarSubidaOk({
+      sessaoObj: { ...info, sessao: c.sessao, orq },
+      sessao: c.sessao,
+      entrega: ent0,
+      titulo: txt(info.titulo || c.sessao),
+      espera: txt(orq.espera),
+    })));
+  }
+  acoes.push(botao('Ver em Subir', {
+    classe: podeAprovar ? 'pequeno' : 'primario pequeno',
+    'data-acao': 'conv-topo-ver-subir',
+  }, () => emitir('navegar', { vista: 'subir' })));
+  const cid = orq.conversa_id !== undefined && orq.conversa_id !== null ? String(orq.conversa_id).trim() : '';
+  const urlConcluir = /^\d+$/.test(cid) && cid !== '0'
+    ? `/api/orq/conversas/${enc(cid)}/concluir`
+    : (c.sessao ? `/api/v1/sessoes/${enc(c.sessao)}/concluir` : '');
+  if (urlConcluir && podeAprovar) {
+    acoes.push(botao('Concluir', {
+      classe: 'fantasma pequeno',
+      'data-acao': 'conv-topo-concluir',
+    }, async () => {
+      try {
+        await chamar(urlConcluir, { metodo: 'POST', corpo: {}, chave: novaChave() });
+        const novoOrq = { ...orq, situacao: 'concluida', espera: '', esperando_ok: false, motivo_espera: null };
+        if (c.info) c.info.orq = novoOrq;
+        emitir('n3a-situacao', { sessao: c.sessao, orq: novoOrq });
+        emitir('orq-estado');
+        emitir('contador');
+        avisar('Conversa concluída.');
+      } catch (e) {
+        avisar(mensagemAmigavel(e), true);
+      }
+    }));
+  }
+
+  const detEl = h('p.n3a-subir-conv-det');
+  revelarEm(detEl, detalhe.slice(0, 260));
+  el.hidden = false;
+  limpar(el,
+    h('div.cartao.n3a-subir-conv-card',
+      h('div.n3a-subir-conv-cab',
+        h('span.selo.vez', 'Esperando ok · Subir'),
+        detEl,
+      ),
+      h('div.n3a-subir-conv-acoes', acoes),
+    ),
+  );
 }
 
 /** Id da conversa do orquestrador ligada à sessão aberta em `c` (ou ''). */
@@ -346,6 +440,7 @@ export function atualizarTopoConversa(c) {
     : '';
 
   if (c.n3aTopo.duvida) atualizarDuvidaConversa(c.n3aTopo.duvida, info.orq.conversa_id ?? '');
+  atualizarFaixaSubirConversa(c, info);
 
   // Identidade clara (especialista + @slug + ícone/modelo + botão copiar #ID).
   // A faixa "Trabalhando junto" foi removida do cabeçalho: a barra Equipe logo abaixo das sub-abas

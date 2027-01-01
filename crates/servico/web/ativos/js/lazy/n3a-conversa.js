@@ -21,6 +21,7 @@ import { tabelasNaProsa, copiaDoFragmento } from './n3a-tabela-chat.js';
 import { ligarMarkdownChat } from './n3a-markdown-chat.js';
 import { ligarSimbolos } from './simbolos-agentes.js';
 import { ligarTopoConversa, atualizarTopoConversa } from './n3a-topo-conversa.js';
+import { limparEsperaLocalAoEnviar } from './n3a-subir-ok.js';
 import { resolverIdentidadeConversa, copiarTextoSeguro } from './n3a-identidade-conversa.js';
 import { ligarNarrador } from './n3a-narrador.js';
 import { atualizarBadgeEquipeEsperando } from './n3a-conversa-folha.js';
@@ -29,6 +30,7 @@ import { iniciarTextoChat } from './n3a-texto-chat.js';
 import { ligarCasca } from './n3a-lembrete.js';
 import { ehFerramentaNavegador, renderCartaoBrowser } from './browser-cartao.js';
 import { ligarTrocaAgente, atualizarTrocaAgente, renderItemTroca } from './n3a-troca-agente.js';
+import { renderPerfilTrocado, renderDivisorTurnoEspecial } from './n3a-eventos-turno.js';
 
 export const ESTRATEGIAS = ['entrar_ja', 'enfileirar'];
 export const MAX_FILA = 20;
@@ -445,6 +447,7 @@ function enviado(c) {
   c.estrategiaUmaVez = null;
   if (c.n3aAnexos) c.renderAnexos();
   if (c.n3aAlertaSegredo) c.n3aAlertaSegredo.atualizar();
+  limparEsperaLocalAoEnviar(c);
 }
 
 /** Monta o corpo final do envio (W-76, W-79, W-80, EM-T5). null = não envia. */
@@ -734,12 +737,8 @@ export function item(c, it) {
   switch (it.nome) {
     case 'pergunta.pedida':
       return cartaoPergunta(c, it);
-    case 'sessao.perfil_trocado': {
-      limpar(it.el, h('div.nota-inline.n3a-troca', { role: 'note' },
-        `Conta da conversa trocada: de ${txt(d.perfil_anterior, '—')} para ${txt(d.perfil_novo, '—')}`,
-        d.reiniciou_processo ? ' · o agente reiniciou; o histórico continua aqui' : ''));
-      return;
-    }
+    case 'sessao.perfil_trocado':
+      return renderPerfilTrocado(c, it);
     case 'perfil.login': {
       const rot = { aguardando_pessoa: 'esperando tua ação', verificando: 'verificando', conferindo: 'conferindo', terminou_ok: 'concluído', terminou_erro: 'falhou' }[d.estado] || txt(d.estado);
       limpar(it.el, h('div.nota-inline', { role: 'note' }, `Login do perfil ${txt(d.perfil)}: ${rot}${d.motivo ? ` · ${txt(d.motivo)}` : ''}`));
@@ -752,6 +751,10 @@ export function item(c, it) {
     default:
       limpar(it.el);
   }
+}
+
+export function divisorTurno(c, it) {
+  return renderDivisorTurnoEspecial(c, it);
 }
 
 // ---------------------------------------------------------------------------

@@ -5,7 +5,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 12px;
+  padding: 4px 10px;
   border-bottom: 1px solid var(--linha);
   background: var(--fundo);
   overflow-x: auto;
@@ -30,9 +30,9 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 32px;
+  min-height: 28px;
   max-width: 240px;
-  padding: 4px 10px;
+  padding: 3px 9px;
   border: 1px solid var(--linha);
   border-radius: 999px;
   background: var(--painel);
@@ -139,15 +139,42 @@
   color: var(--erro-texto);
 }
 
-/* Quando uma sub-aba filha está selecionada, o cabeçalho da raiz mantém só a linha principal e a barra de abas,
- * escondendo as sub-vistas/meta/plano da raiz para dar todo o palco à filha ativa. */
+/* Quando uma sub-aba filha está selecionada, o cabeçalho da raiz fica numa faixa fina de contexto
+ * (título + controles de janela), ocultando sub-vistas, meta, faixa Equipe (que vazava em eventos SSE),
+ * faixas e barra técnica da raiz para maximizar a área de leitura da filha ativa. */
 [data-subaba-filha] > .conv-topo > .cvp-vistas,
 [data-subaba-filha] > .conv-topo > .plano-faixa,
 [data-subaba-filha] > .conv-topo > .n3a-topo-bar,
 [data-subaba-filha] > .conv-topo > .n3a-topo-acesso-mob,
 [data-subaba-filha] > .conv-topo > .n3a-topo-ident-bar,
+[data-subaba-filha] > .conv-topo > .n3a-cab-ident-bar,
+[data-subaba-filha] > .conv-equipe-slot,
+[data-subaba-filha] > .conv-mae-slot,
+[data-subaba-filha] > .conv-faixas,
 [data-subaba-filha] > .n3a-barra {
   display: none;
+}
+
+[data-subaba-filha] > .conv-topo > .conv-linha {
+  flex-wrap: nowrap;
+  min-height: 36px;
+  height: 36px;
+  padding: 2px 10px;
+  gap: 6px;
+}
+
+[data-subaba-filha] > .conv-topo > .conv-linha > .av-casulo,
+[data-subaba-filha] > .conv-topo > .conv-linha .conv-sub,
+[data-subaba-filha] > .conv-topo > .conv-linha .uso-botao,
+[data-subaba-filha] > .conv-topo > .conv-linha .n3a-vista-bt,
+[data-subaba-filha] > .conv-topo > .conv-linha [data-acao="detalhes-conversa"],
+[data-subaba-filha] > .conv-topo > .conv-linha [data-acao="menu"] {
+  display: none;
+}
+
+[data-subaba-filha] > .conv-topo > .conv-linha .conv-titulo {
+  font-size: 14px;
+  line-height: 1.2;
 }
 
 .n3a-filha-palco {
@@ -168,13 +195,20 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 5px 12px;
+  gap: 6px;
+  padding: 3px 10px;
+  min-height: 28px;
   border-bottom: 1px solid var(--linha);
   background: var(--campo);
   font-size: var(--t-apoio);
   flex: 0 0 auto;
   min-width: 0;
+}
+
+.n3a-filha-subcab .botao.pequeno {
+  min-height: 24px;
+  padding: 2px 8px;
+  font-size: 12px;
 }
 
 .n3a-filha-subcab-info {
@@ -229,9 +263,27 @@
 }
 
 .n3a-filha-corpo > .conv-topo .conv-linha {
+  flex-wrap: nowrap;
   min-height: 40px;
-  padding-top: 4px;
-  padding-bottom: 4px;
+  height: 40px;
+  padding: 3px 10px;
+  gap: 6px;
+}
+
+.n3a-filha-corpo > .conv-topo .conv-titulo {
+  font-size: 15px;
+  line-height: 1.2;
+}
+
+.n3a-filha-corpo > .conv-topo > .cvp-vistas .cvp-aba {
+  min-height: 30px;
+  padding: 0 9px;
+}
+
+/* Na sub-aba filha, o uso de contexto já aparece em `.uso-botao` no cabeçalho: oculta `.n3a-barra`
+ * quando não há alerta (>=80%), limite da conta nem processos em 2º plano para liberar leitura da IA. */
+.n3a-filha-corpo > .n3a-barra:not(:has(.n3a-ctx.alerta, .n3a-limite, .n3a-2plano)) {
+  display: none;
 }
 
 @media (max-width: 720px), (pointer: coarse) {
@@ -261,6 +313,10 @@
     min-width: 44px;
     padding-left: 10px;
     padding-right: 10px;
+  }
+
+  .n3a-filha-corpo > .conv-topo > .cvp-vistas .cvp-aba {
+    min-height: 40px;
   }
 }
 

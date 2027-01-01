@@ -4221,8 +4221,13 @@ pub async fn trocar_conta_sessao(
     .await?;
     drop(_guarda_chave);
 
-    match r {
-        comandos::Resultado::Resposta(v) if v["ok"] == true => {}
+    let (renovou_acp, perfil_ant_resp) = match r {
+        comandos::Resultado::Resposta(v) if v["ok"] == true => (
+            crate::agentes_limites::resultado_troca_renovou_acp(&v),
+            v["resultado"]["perfil_anterior"]
+                .as_str()
+                .map(str::to_owned),
+        ),
         comandos::Resultado::Resposta(v) => {
             let cod = v["erro"]["codigo"].as_str().unwrap_or("");
             if cod == "sessao.em_turno" {
@@ -4259,7 +4264,7 @@ pub async fn trocar_conta_sessao(
                 true,
             ));
         }
-    }
+    };
 
     let agora = util::agora_unix();
     let novo_et = novo_etag()?;
@@ -4340,11 +4345,22 @@ pub async fn trocar_conta_sessao(
         return Err(err_db);
     }
 
-    // Atualiza projeção de perfil em `servico_sessoes`.
+    // Atualiza projeção de perfil em `servico_sessoes` e marca continuidade se a sessão ACP
+    // foi renovada na troca manual (evita amnésia na próxima mensagem).
     let sid_tx = sessao_id.clone();
     let perf_tx = perfil_alvo.clone();
+    let prov_tx = prov_alvo.clone();
     let _ = srv.banco.transacao(move |tx| {
         if let Some(mut s) = banco::ler::<Value>(tx, SESSOES, &sid_tx)? {
+            if renovou_acp {
+                crate::agentes_limites::marcar_continuidade_pendente_em_sessao(
+                    &mut s,
+                    &prov_tx,
+                    perfil_ant_resp.as_deref(),
+                    &perf_tx,
+                    "troca_manual_conta",
+                );
+            }
             s["perfil"] = json!(perf_tx);
             banco::gravar(tx, SESSOES, &sid_tx, &s)?;
         }
