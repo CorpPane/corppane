@@ -74,7 +74,7 @@ export function criarServidorN3a(opcoes = {}) {
       { id: 'e1', titulo: 'Responder e-mail do fornecedor', canal: 'email', destino: 'fornecedor@exemplo.invalid', previa: 'Olá! Confirmamos o pedido 1234 para sexta.', situacao: 'pendente', criado_em: new Date().toISOString() },
     ],
     rotinasPendentes: [],
-    rotinasTeto: 25,
+    rotinasTeto: null,
     rotinasTotalPendentes: null,
     espacos: [],
     inscricoes: [],
@@ -437,7 +437,7 @@ export function criarServidorN3a(opcoes = {}) {
       ok: true,
       envios: estado.envios,
       rotinas,
-      rotinas_teto: estado.rotinasTeto || 25,
+      rotinas_teto: estado.rotinasTeto ?? null,
       rotinas_total_pendentes: total,
     });
   });
@@ -951,7 +951,7 @@ export function criarServidorN3a(opcoes = {}) {
     if (caminho === '/_n3a/rotinas-pendentes' && req.method === 'POST') {
       const b = JSON.parse((await lerCorpo(req)).toString() || '{}');
       estado.rotinasPendentes = Array.isArray(b.rotinas) ? b.rotinas : [];
-      if (Number.isFinite(b.teto) && b.teto > 0) estado.rotinasTeto = b.teto;
+      estado.rotinasTeto = Number.isFinite(b.teto) && b.teto > 0 ? b.teto : null;
       estado.rotinasTotalPendentes = Number.isFinite(b.total) ? b.total : estado.rotinasPendentes.length;
       if (Array.isArray(b.envios)) estado.envios = b.envios;
       return json(res, 200, { ok: true, rotinas: estado.rotinasPendentes.length, total: estado.rotinasTotalPendentes });

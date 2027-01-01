@@ -83,7 +83,7 @@ beforeEach(() => {
 });
 
 describe('Por ti › Envios · propostas de rotinas', () => {
-  test('carrega propostas de /api/v1/por-ti/envios, exibe faixa de teto 25/25 e atualiza contadores', async () => {
+  test('carrega propostas de /api/v1/por-ti/envios sem teto (mesmo com >25 pendentes) e atualiza contadores', async () => {
     const rot1 = rotinaMock(155, {
       slug: 'so-bot-mensagens-barradas',
       nome: 'Bot · Triagem de mensagens barradas',
@@ -106,8 +106,8 @@ describe('Por ti › Envios · propostas de rotinas', () => {
           ok: true,
           envios: [],
           rotinas: [rot1, rot2],
-          rotinas_teto: 25,
-          rotinas_total_pendentes: 25,
+          rotinas_teto: null,
+          rotinas_total_pendentes: 26,
         });
       }
       return json({ ok: true });
@@ -123,9 +123,11 @@ describe('Por ti › Envios · propostas de rotinas', () => {
       assert.equal(v.abas.get('envios').cont.textContent, '2');
       assert.equal(estado.n3aPorTi.envios, 2);
       const faixa = raiz.querySelector('.n3a-rotinas-faixa');
-      assert.ok(faixa, 'faixa de teto deve aparecer');
-      assert.equal(faixa.getAttribute('data-rotinas-resumo'), '25/25');
-      assert.match(faixa.textContent, /25\/25.*teto atingido/);
+      assert.ok(faixa, 'faixa de resumo deve aparecer');
+      assert.equal(faixa.classList.contains('teto'), false, 'sem limite não deve marcar classe .teto');
+      assert.equal(faixa.getAttribute('data-rotinas-resumo'), '26');
+      assert.match(faixa.textContent, /2 rotinas aguardando aprovação \(26 no total\)/);
+      assert.doesNotMatch(faixa.textContent, /teto atingido|\/25/);
 
       const c1 = raiz.querySelector('[data-rotina-pendente="155"]');
       const c2 = raiz.querySelector('[data-rotina-pendente="80"]');
@@ -158,7 +160,7 @@ describe('Por ti › Envios · propostas de rotinas', () => {
       if (u.pathname === '/api/v1/por-ti/duvidas') return json({ ok: true, duvidas: [] });
       if (u.pathname === '/api/v1/por-ti/avisos') return json({ ok: true, itens: [], contadores: { nao_lidos_total: 0 } });
       if (u.pathname === '/api/v1/por-ti/envios') {
-        return json({ ok: true, envios: [], rotinas, rotinas_teto: 25, rotinas_total_pendentes: rotinas.length });
+        return json({ ok: true, envios: [], rotinas, rotinas_teto: null, rotinas_total_pendentes: rotinas.length });
       }
       return json({ ok: true });
     };
@@ -219,7 +221,7 @@ describe('Por ti › Envios · propostas de rotinas', () => {
       if (u.pathname === '/api/v1/por-ti/duvidas') return json({ ok: true, duvidas: [] });
       if (u.pathname === '/api/v1/por-ti/avisos') return json({ ok: true, itens: [], contadores: { nao_lidos_total: 0 } });
       if (u.pathname === '/api/v1/por-ti/envios') {
-        return json({ ok: true, envios: [], rotinas: [rotScript], rotinas_teto: 25, rotinas_total_pendentes: 1 });
+        return json({ ok: true, envios: [], rotinas: [rotScript], rotinas_teto: null, rotinas_total_pendentes: 1 });
       }
       return json({ ok: true });
     };
