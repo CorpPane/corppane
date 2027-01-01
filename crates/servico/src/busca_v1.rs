@@ -262,6 +262,9 @@ async fn buscar_conversas(
     let Ok(todas) = srv.banco.listar::<Value>(SESSOES) else {
         return Vec::new();
     };
+    let hibernadas_set =
+        crate::troca_agente::sessoes_hibernadas_da_pessoa(srv.banco.pool_nucleo(), &ator.pessoa)
+            .await;
     let mut nos_ok: HashMap<String, bool> = HashMap::new();
     let mut visiveis: Vec<(String, Value)> = Vec::new();
     for (chave, s) in todas {
@@ -269,6 +272,18 @@ async fn buscar_conversas(
             continue;
         }
         if sessao_substituida_por_failover(&s) {
+            continue;
+        }
+        let sid_check = s
+            .get("sessao")
+            .and_then(Value::as_str)
+            .filter(|x| !x.is_empty())
+            .unwrap_or(&chave);
+        if hibernadas_set.contains(sid_check)
+            || s.get("hibernada_em_thread")
+                .and_then(Value::as_str)
+                .is_some_and(|x| !x.trim().is_empty())
+        {
             continue;
         }
         let no_id = s.get("no").and_then(Value::as_str).unwrap_or_default();

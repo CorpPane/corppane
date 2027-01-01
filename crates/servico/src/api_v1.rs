@@ -165,6 +165,10 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/config/agentes/consumo"),
     ("GET", "/api/v1/sessoes/{sessao}/conta"),
     ("PUT", "/api/v1/sessoes/{sessao}/conta"),
+    // Troca inline de agente/modelo com 1 thread -> N sessões (`troca_agente.rs`).
+    ("GET", "/api/v1/sessoes/{sessao}/agentes"),
+    ("POST", "/api/v1/sessoes/{sessao}/trocar-agente"),
+    ("DELETE", "/api/v1/sessoes/{sessao}/trocar-agente"),
     // CADERNO-6 v1.5 (`C6-22`, `C6-24`): limites consolidados por grupo_cota e esperas por limite.
     ("GET", "/api/v1/agentes/limites"),
     ("GET", "/api/v1/agenda/esperas/limite"),
@@ -1096,6 +1100,16 @@ pub fn rotas() -> Router<Arc<Srv>> {
             get(crate::agentes_rotas_extra::obter_conta_sessao)
                 .put(crate::agentes_rotas_extra::trocar_conta_sessao),
         )
+        // Troca inline de agente/modelo com 1 thread -> N sessões (`troca_agente.rs`).
+        .route(
+            "/api/v1/sessoes/{sessao}/agentes",
+            get(crate::troca_agente::listar_agentes_sessao),
+        )
+        .route(
+            "/api/v1/sessoes/{sessao}/trocar-agente",
+            post(crate::troca_agente::trocar_agente_rota)
+                .delete(crate::troca_agente::cancelar_troca_pendente_rota),
+        )
         // CADERNO-6 v1.5 (`C6-22`, `C6-24`): limites consolidados e esperas por limite.
         .route(
             "/api/v1/agentes/limites",
@@ -1711,8 +1725,12 @@ async fn sessoes(State(srv): State<Arc<Srv>>, uri: Uri, ident: Extension<Identid
     let filtro_origem_app = api::param(&q, "origem_app")
         .map(|v| v.trim().to_ascii_lowercase())
         .filter(|v| !v.is_empty());
-    // Sessões fechadas automaticamente por troca cross-motor (`substituida_por`) continuam acessíveis
-    // por ID direto (`GET /api/v1/sessoes/{s}`), mas não poluem a Caixa nem a barra lateral nem comem página.
+    // Sessões fechadas automaticamente por troca cross-motor (`substituida_por`) ou hibernadas
+    // em thread ativa (`thread_sessoes.estado = 'hibernada'`) continuam acessíveis por ID direto
+    // (`GET /api/v1/sessoes/{s}`), mas não poluem a Caixa nem a barra lateral nem comem página.
+    let hibernadas_set =
+        crate::troca_agente::sessoes_hibernadas_da_pessoa(srv.banco.pool_nucleo(), &ator.pessoa)
+            .await;
     let mut lista_bruta: Vec<Value> = lote
         .sessoes()
         .filter(|s| filtro.aceita(&srv, &ator, s))
@@ -1721,6 +1739,13 @@ async fn sessoes(State(srv): State<Arc<Srv>>, uri: Uri, ident: Extension<Identid
                 && s["substituida_por"]
                     .as_str()
                     .is_some_and(|x| !x.trim().is_empty()))
+        })
+        .filter(|s| {
+            let sid = s["sessao"].as_str().unwrap_or_default();
+            !hibernadas_set.contains(sid)
+                && s.get("hibernada_em_thread")
+                    .and_then(Value::as_str)
+                    .is_none_or(|x| x.trim().is_empty())
         })
         .cloned()
         .map(|mut s| {
@@ -1980,6 +2005,7 @@ async fn sessao(
     // : as conversas com que esta trocou fala (para o link de `de_conversa`).
     sess["conversas_ligadas"] =
         crate::nucleo::situacao::conversas_ligadas(&srv, &ator.pessoa, &s).await;
+    crate::troca_agente::enriquecer_detalhe_sessao(&srv, &s, sess).await;
     if sess.get("ultimo_evento_id").is_none() {
         sess["ultimo_evento_id"] = json!(0);
     }

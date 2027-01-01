@@ -3572,6 +3572,9 @@ async fn retomar_turno_pos_failover_com_chave(
 /// aguardando, sem injetar texto sintético quando a fila estiver vazia. O motor só acata
 /// `automatico: true` para paradas de queda, preservando `parada_por = "pessoa"`.
 async fn soltar_fila_parada_por_queda(srv: &Arc<Srv>, no_id: &str, sessao_id: &str) -> bool {
+    if crate::troca_agente::eh_sessao_hibernada(srv.banco.pool_nucleo(), sessao_id).await {
+        return false;
+    }
     let retomada_erro = preparar_retomada_erro_failover(srv, no_id, sessao_id);
     let r_soltar = encaminhar_no(
         srv,
@@ -3824,10 +3827,12 @@ struct ItemFilaContinuidade {
 #[derive(Debug, Clone, Default)]
 struct ContinuidadeComFila {
     texto: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     itens_levados: Vec<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
     itens_omitidos: Vec<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
     total_itens: usize,
-    total_omitidos: usize,
 }
 
 fn cortar_bytes_utf8(s: &str, max_bytes: usize) -> &str {
@@ -3972,7 +3977,6 @@ fn compor_continuidade_com_fila(
             itens_levados: Vec::new(),
             itens_omitidos: Vec::new(),
             total_itens: 0,
-            total_omitidos: 0,
         };
     }
 
@@ -4159,7 +4163,6 @@ fn compor_continuidade_com_fila(
         itens_levados,
         itens_omitidos,
         total_itens: total,
-        total_omitidos: omitidos.len(),
     }
 }
 
@@ -4386,13 +4389,14 @@ async fn executar_troca_outro_agente_failover(
         "colega"
     };
 
-    let cont_fila = montar_contexto_continuidade_com_fila(
+    let cont_fila = crate::troca_agente::montar_handoff_para_failover(
         srv,
         sessao_id,
-        no_id,
         provedor_antes,
         op_agente,
         op_modelo,
+        classe_atual,
+        classe_dest,
         &sess_old,
     )
     .await;
@@ -4761,6 +4765,23 @@ async fn executar_troca_outro_agente_failover(
         ev_dados["titulo"] = json!(tit);
     }
     srv.avisar_persistido("limite.troca_aplicada", ev_dados, pessoa, no_id);
+    crate::troca_agente::registrar_troca_failover_na_thread(
+        srv,
+        no_id,
+        pessoa,
+        sessao_id,
+        &sess_old,
+        &nova_sessao,
+        provedor_antes,
+        op_agente,
+        &cand.conta_id,
+        op_modelo,
+        esforco_norm.as_deref(),
+        classe_atual,
+        classe_dest,
+        &cont_fila,
+    )
+    .await;
     ResultadoCrossFailover::Sucesso
 }
 
@@ -4987,6 +5008,24 @@ pub async fn processar_esperas_limite_vencidas(srv: &Arc<Srv>) -> usize {
         let max_tentativas: i64 = r.try_get("max_tentativas").unwrap_or(5);
         let fencing_token: i64 = r.try_get("fencing_token").unwrap_or(0);
         let ultimo_disparo_em: Option<i64> = r.try_get("ultimo_disparo_em").ok().flatten();
+
+        // Anti split-brain: sessão hibernada em thread ativa nunca acorda por espera de limite.
+        if let Some(ref sid_esp) = sessao_id
+            && crate::troca_agente::eh_sessao_hibernada(pool, sid_esp).await
+        {
+            let _ = sqlx::query(
+                "UPDATE agenda_esperas_limite \
+                    SET estado = 'cancelada_manual', cancelado_em = ?1, atualizado_em = ?1 \
+                  WHERE id = ?2 AND estado = 'aguardando' AND fencing_token = ?3",
+            )
+            .bind(agora)
+            .bind(&id)
+            .bind(fencing_token)
+            .execute(pool)
+            .await;
+            processadas += 1;
+            continue;
+        }
 
         // > 24 h vencida -> esgotada (`C6-21.3`).
         if agora.saturating_sub(retomar_em) > JANELA_RECUPERACAO_REINICIO_S {
@@ -5251,6 +5290,9 @@ async fn despachar_retomada_sessao_travada(
     provedor: &str,
     conta_alvo: &str,
 ) -> bool {
+    if crate::troca_agente::eh_sessao_hibernada(srv.banco.pool_nucleo(), sessao_id).await {
+        return false;
+    }
     let Ok(Some(sess)) = srv.banco.ler::<Value>(SESSOES, sessao_id) else {
         return false;
     };
@@ -6042,6 +6084,11 @@ pub async fn recuperar_sessoes_paradas_no_limite(srv: &Arc<Srv>) -> (usize, bool
                  WHERE e.sessao_id = ss.sessao_id \
                    AND e.estado IN ('aguardando', 'retomando') \
             ) \
+            AND NOT EXISTS ( \
+                SELECT 1 FROM thread_sessoes ts \
+                 WHERE ts.sessao_id = ss.sessao_id \
+                   AND ts.estado = 'hibernada' \
+            ) \
           ORDER BY ss.atualizado_em DESC LIMIT 64",
     )
     .fetch_all(pool)
@@ -6057,6 +6104,9 @@ pub async fn recuperar_sessoes_paradas_no_limite(srv: &Arc<Srv>) -> (usize, bool
             break;
         }
         if !util::id_valido(&sid) || !util::id_valido(&no_id) || !srv.conectado(&no_id) {
+            continue;
+        }
+        if crate::troca_agente::eh_sessao_hibernada(pool, &sid).await {
             continue;
         }
 

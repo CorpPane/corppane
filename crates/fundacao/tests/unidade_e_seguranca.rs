@@ -1905,7 +1905,7 @@ async fn migracao_somente_nucleo_nao_confere_eventos_no_boot_mas_confere_nucleo(
     .await?;
     conn_ev.close().await?;
 
-    // 3. Regride apenas `nucleo.db` da última versão (125 -> 124) para forçar migração só em `nucleo.db`.
+    // 3. Regride apenas `nucleo.db` da última versão (126 -> 125) para forçar migração só em `nucleo.db`.
     let mut conn_n = SqliteConnection::connect_with(
         &SqliteConnectOptions::new()
             .filename(dir.join("nucleo.db"))
@@ -1915,9 +1915,9 @@ async fn migracao_somente_nucleo_nao_confere_eventos_no_boot_mas_confere_nucleo(
     sqlx::Executor::execute(
         &mut conn_n,
         sqlx::raw_sql(
-            "DROP TABLE IF EXISTS proxies_provedor_itens;
-             DROP TABLE IF EXISTS proxies_provedores;
-             PRAGMA user_version = 124;",
+            "DROP TABLE IF EXISTS thread_sessoes;
+             DROP TABLE IF EXISTS thread_estado;
+             PRAGMA user_version = 125;",
         ),
     )
     .await?;
@@ -1928,7 +1928,7 @@ async fn migracao_somente_nucleo_nao_confere_eventos_no_boot_mas_confere_nucleo(
     let conj_mig = abrir_conjunto_bancos_com_raiz_e_integridade(&dir, None, false).await?;
     assert!(
         !conj_mig.nucleo.snapshots.is_empty(),
-        "nucleo.db deve ter migrado (124 -> 125) com snapshot"
+        "nucleo.db deve ter migrado (125 -> 126) com snapshot"
     );
     assert!(
         conj_mig.eventos.snapshots.is_empty(),
@@ -1966,9 +1966,9 @@ async fn migracao_somente_nucleo_nao_confere_eventos_no_boot_mas_confere_nucleo(
             "CREATE TABLE _teste_fk_pai_n (id INTEGER PRIMARY KEY);
              CREATE TABLE _teste_fk_filho_n (id INTEGER PRIMARY KEY, pai_id INTEGER NOT NULL REFERENCES _teste_fk_pai_n(id));
              INSERT INTO _teste_fk_filho_n (id, pai_id) VALUES (1, 999);
-             DROP TABLE IF EXISTS proxies_provedor_itens;
-             DROP TABLE IF EXISTS proxies_provedores;
-             PRAGMA user_version = 124;",
+             DROP TABLE IF EXISTS thread_sessoes;
+             DROP TABLE IF EXISTS thread_estado;
+             PRAGMA user_version = 125;",
         ),
     )
     .await?;

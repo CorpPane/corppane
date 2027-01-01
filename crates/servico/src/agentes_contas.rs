@@ -4233,6 +4233,7 @@ pub async fn processar_eventos_lote_no(srv: &Arc<Srv>, no: &str, aceitos: &[Valu
             }
             Some("turno.fim") => {
                 processar_turno_fim(srv, no, ev).await;
+                crate::troca_agente::ao_turno_fim_executar_troca_pendente(srv, no, ev).await;
                 // : conclusão automática da conversa ligada à sessão.
                 crate::nucleo::situacao::ao_turno_fim(srv, no, ev).await;
                 // P1: auto-conclusão de filha sem pendências + entrega não-bloqueante à principal.

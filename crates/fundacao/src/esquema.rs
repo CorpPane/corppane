@@ -1102,7 +1102,21 @@ pub const SQL_NUCLEO_PROXIES_PROVEDORES: &str = include_str!(concat!(
     arquivo_migracao_proxies_provedores_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_PROXIES_PROVEDORES_NUCLEO;
+// Troca inline de agente/modelo com 1 thread canônica -> N sessões de provedor (`thread_estado`, `thread_sessoes`).
+macro_rules! arquivo_migracao_troca_inline_nucleo {
+    () => {
+        "126-troca-inline-agente.sql"
+    };
+}
+/// Versão (`user_version`) das tabelas `thread_estado` e `thread_sessoes` em `nucleo.db`.
+pub const VERSAO_MIGRACAO_TROCA_INLINE_NUCLEO: u32 = 126;
+pub const NOME_MIGRACAO_TROCA_INLINE_NUCLEO: &str = arquivo_migracao_troca_inline_nucleo!();
+pub const SQL_NUCLEO_TROCA_INLINE: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_troca_inline_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_TROCA_INLINE_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -1172,6 +1186,7 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_APPS_ROTEADOR_NUCLEO,
     NOME_MIGRACAO_CHAVES_CAMPOS_NUCLEO,
     NOME_MIGRACAO_PROXIES_PROVEDORES_NUCLEO,
+    NOME_MIGRACAO_TROCA_INLINE_NUCLEO,
     NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS,
     NOME_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS,
 ];
@@ -1495,6 +1510,11 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_PROXIES_PROVEDORES_NUCLEO,
         nome: NOME_MIGRACAO_PROXIES_PROVEDORES_NUCLEO,
         sql: SQL_NUCLEO_PROXIES_PROVEDORES,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_TROCA_INLINE_NUCLEO,
+        nome: NOME_MIGRACAO_TROCA_INLINE_NUCLEO,
+        sql: SQL_NUCLEO_TROCA_INLINE,
     },
 ];
 
@@ -1949,6 +1969,12 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         VERSAO_MIGRACAO_PROXIES_PROVEDORES_NUCLEO,
         "table",
         "proxies_provedores",
+    ),
+    // Troca inline de agente/modelo com 1 thread -> N sessões (126).
+    sentinela(
+        VERSAO_MIGRACAO_TROCA_INLINE_NUCLEO,
+        "table",
+        "thread_sessoes",
     ),
 ];
 
