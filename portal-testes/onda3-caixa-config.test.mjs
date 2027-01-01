@@ -344,6 +344,7 @@ describe('Onda 3 · Integração Caixa (áudio único, Opções, Escritório ao 
 
       const btDescartar = raiz.querySelector('.caixa-enviado').querySelector('[data-acao="descartar-item"]');
       assert.ok(btDescartar);
+      vc.caixaDesfazerMs = 0;
       clicar(btDescartar);
       await assentar(25);
       assert.ok(chamadas.some((c) => c.metodo === 'POST' && c.url === '/api/orq/itens/90/descartar'));
@@ -950,13 +951,13 @@ describe('Onda 3 · N-F07: +N em curso abre Conversas com filtro ativas', () => 
       document.body.append(rConv);
       const vc = new VistaConversas(rConv, { aoRecarregar() {}, aoNova() {} });
       vc.definirSubvista('ativas');
-      assert.equal(vc.filtro, 'ativas');
-      assert.equal(estado.subvista.conversas, 'ativas');
-      assert.equal(rConv.querySelector('[data-filtro="ativas"]').getAttribute('aria-selected'), 'true');
-      assert.equal(rConv.querySelector('[data-filtro="todas"]').getAttribute('aria-selected'), 'false');
+      assert.equal(vc.filtro, 'aberto');
+      assert.equal(estado.subvista.conversas, 'aberto');
+      assert.equal(rConv.querySelector('[data-filtro="aberto"]').getAttribute('aria-selected'), 'true');
+      assert.equal(rConv.querySelector('[data-filtro="todos"]').getAttribute('aria-selected'), 'false');
 
       vc.definirSubvista('desconhecida');
-      assert.equal(vc.filtro, 'todas', 'fallback seguro para todas');
+      assert.equal(vc.filtro, 'todos', 'fallback seguro para todos');
 
       const mainSrc = readFileSync(join(WEB, 'ativos', 'js', 'main.js'), 'utf8');
       assert.match(mainSrc, /inst\.definirSubvista\(aba\.subvista\);\s*aba\.subvista = null;/);

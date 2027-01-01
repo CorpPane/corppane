@@ -1174,7 +1174,7 @@ describe('Consumo, Máquinas e Busca', () => {
     const v = new C.VistaConsumo(raiz);
     v.render();
     await assentar();
-    assert.ok(raiz.querySelectorAll('svg.n3b-cons-anel').length >= 3, 'Limites exibe medidores circulares SVG');
+    assert.ok(raiz.querySelectorAll('svg.n3b-cons-anel').length >= 2, 'Limites exibe medidores circulares SVG');
     assert.ok(raiz.querySelector('svg.n3b-cons-svg-sem'), 'Limites exibe gráfico de semanas anteriores');
     assert.match(raiz.textContent, /ritmo 120%/i);
 

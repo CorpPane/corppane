@@ -722,7 +722,7 @@ export class VistaAgenda {
     const resumo = this.dados.tarefas && this.dados.tarefas.gasto_resumo;
     const totResumo = resumo && gastoEfetivo(resumo.total);
     const semTarefas = totResumo ? pctSemanaDe(resumo.total, resumo.semanal_20x || resumo.total.semanal_20x) : '';
-    const barraGasto = totResumo ? h('span.gasto-chip.n3b-gasto-pill.mono.num', {
+    const barraGasto = totResumo ? h('span.gasto-resumo-barra.gasto-chip.n3b-gasto-pill.mono.num', {
       'aria-label': 'Resumo de gasto das tarefas',
       title: `${milhar(Number(resumo.tarefas_com_gasto) || 0)} com consumo · ${milhar(Number(resumo.sessoes) || 0)} sessões · ${dicaGasto(totResumo)}`,
     },
@@ -730,7 +730,8 @@ export class VistaAgenda {
       totResumo.origem_custo === 'indisponivel'
         ? 'sem preço'
         : dolar(Number(totResumo.custo_usd), { aproximado: custoAproximado(totResumo.origem_custo) }) || 'US$ 0,00',
-      semTarefas ? h('span', { 'data-semana-20x': '1' }, ` · ${semTarefas}`) : null,
+      semTarefas ? ' · ' : null,
+      semTarefas ? h('span', { 'data-semana-20x': '1' }, `${semTarefas} da semana (20x)`) : null,
     ) : null;
 
     const inpTit = this.campo('tarefa.titulo', 'input.campo', { type: 'text', placeholder: 'Nova tarefa…', title: 'Título da nova tarefa nesta área', 'aria-label': 'Título da nova tarefa', autocomplete: 'off', maxlength: '200' });

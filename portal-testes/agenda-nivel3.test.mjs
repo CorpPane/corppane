@@ -766,7 +766,7 @@ describe('Agenda Nível 3 (C6) — fluxos completos de UI com n4t-desafio.js e P
 
     const sec = raiz.querySelector('[data-secao-c6="1"]');
     assert.ok(sec, 'seção C6 renderizada');
-    assert.equal(sec.querySelectorAll('article[data-c6-item-id]').length, 4);
+    assert.equal(sec.querySelectorAll('article[data-c6-item-id]').length, 2, 'sub-vista scripts exibe só scripts C6');
 
     const cardA = sec.querySelector('article[data-c6-item-id="script-so-actions-cota"]');
     assert.ok(cardA.querySelector('.u-oculto'), 'M-73 revela bidi oculto no nome do script');
@@ -783,19 +783,31 @@ describe('Agenda Nível 3 (C6) — fluxos completos de UI com n4t-desafio.js e P
     assert.ok(cardA.querySelector('[data-acao="c6-aprovar"]'), 'botão Aprovar (Passkey) em script pendente_n3');
     assert.ok(cardA.querySelector('[data-acao="c6-chaves"]'), 'botão Chaves em script');
 
-    const cardRotGate = sec.querySelector('article[data-c6-item-id="rotina-vigia-gate"]');
+    // Filtro Pendentes N3 em scripts
+    clicar(sec.querySelector('button[data-valor="pendente_n3"]'));
+    assert.equal(raiz.querySelector('[data-secao-c6="1"]').querySelectorAll('article[data-c6-item-id]').length, 1);
+
+    // Sub-vista rotinas exibe as 2 rotinas C6
+    vista.definirSubvista('rotinas');
+    await assentar();
+    const secRot = raiz.querySelector('[data-secao-c6="1"]');
+    clicar(secRot.querySelector('button[data-valor="todos"]'));
+    const secRotTodos = raiz.querySelector('[data-secao-c6="1"]');
+    assert.equal(secRotTodos.querySelectorAll('article[data-c6-item-id]').length, 2, 'sub-vista rotinas exibe só rotinas C6');
+
+    const cardRotGate = secRotTodos.querySelector('article[data-c6-item-id="rotina-vigia-gate"]');
     assert.equal(cardRotGate.querySelector('[data-c6-badge="tipo"]').textContent, 'rotina_agente');
     assert.equal(cardRotGate.querySelector('[data-c6-badge="aprovacao"]').textContent, 'pendente_n3');
     assert.ok(cardRotGate.querySelector('[data-acao="c6-aprovar"]'), 'botão Aprovar (Passkey) em rotina com gate pendente');
     assert.equal(cardRotGate.querySelector('[data-acao="c6-chaves"]'), null, 'botão Chaves só em script');
 
-    const cardPura = sec.querySelector('article[data-c6-item-id="rotina-pura-sem-gate"]');
+    const cardPura = secRotTodos.querySelector('article[data-c6-item-id="rotina-pura-sem-gate"]');
     assert.equal(cardPura.querySelector('[data-c6-badge="aprovacao"]').textContent, 'sem gate');
     assert.equal(cardPura.querySelector('[data-acao="c6-aprovar"]'), null, 'rotina sem gate não exibe Aprovar');
 
-    // Filtro Pendentes N3
-    clicar(sec.querySelector('button[data-valor="pendente_n3"]'));
-    assert.equal(raiz.querySelector('[data-secao-c6="1"]').querySelectorAll('article[data-c6-item-id]').length, 2);
+    // Filtro Pendentes N3 em rotinas
+    clicar(secRotTodos.querySelector('button[data-valor="pendente_n3"]'));
+    assert.equal(raiz.querySelector('[data-secao-c6="1"]').querySelectorAll('article[data-c6-item-id]').length, 1);
 
     // Usuário não-admin não pede todas=1 e não vê ações N3
     prepararDom('usuario');
@@ -848,7 +860,9 @@ describe('Agenda Nível 3 (C6) — fluxos completos de UI com n4t-desafio.js e P
       assert.equal(cardScDepois.querySelector('[data-c6-badge="aprovacao"]').textContent, 'aprovado');
       assert.equal(cardScDepois.querySelector('[data-acao="c6-aprovar"]'), null);
 
-      // 2. Aprovar rotina com gate
+      // 2. Aprovar rotina com gate (sub-vista rotinas)
+      vista.definirSubvista('rotinas');
+      await assentar();
       clicar(raiz.querySelector('article[data-c6-item-id="rotina-vigia-gate"]').querySelector('[data-acao="c6-aprovar"]'));
       await assentar();
       const dlgRot = document.querySelector('dialog.n4t-dlg');
@@ -949,18 +963,18 @@ describe('Agenda Nível 3 (C6) — fluxos completos de UI com n4t-desafio.js e P
       const btVirar = () => raiz.querySelector('[data-acao="c6-dono-lote"]');
       assert.equal(btVirar().disabled, true, 'botão Virar lote desabilitado sem seleção');
 
-      // Atalho "Selecionar todos em antigo"
+      // Atalho "Selecionar todos em antigo" na sub-vista rotinas (2 rotinas em antigo)
       clicar(raiz.querySelector('[data-acao="c6-sel-antigo"]'));
       assert.equal(Boolean(btVirar().disabled), false);
-      assert.match(btVirar().textContent, /4/);
+      assert.match(btVirar().textContent, /2/);
 
-      // 1. Ida: antigo → novo
+      // 1. Ida: antigo → novo (rotinas)
       clicar(btVirar());
       await assentar();
       const dlgLote1 = document.querySelector('dialog.n3b-dlg-tarefa');
       assert.ok(dlgLote1);
       assert.equal(dlgLote1.querySelector('[data-c6-direcao="1"]').value, 'antigo->novo');
-      assert.equal(dlgLote1.querySelector('[data-c6-lote-itens="1"]').querySelectorAll('li').length, 4);
+      assert.equal(dlgLote1.querySelector('[data-c6-lote-itens="1"]').querySelectorAll('li').length, 2);
       clicar(dlgLote1.querySelector('[data-acao="c6-dono-lote-confirmar"]'));
       await assentar();
       clicar(document.querySelector('dialog.n4t-dlg').querySelector('[data-acao="desafio-passkey"]'));
@@ -973,21 +987,19 @@ describe('Agenda Nível 3 (C6) — fluxos completos de UI com n4t-desafio.js e P
       assert.deepEqual(postIda.corpo.item_ids, [
         'rotina-pura-sem-gate',
         'rotina-vigia-gate',
-        'script-backup-diario',
-        'script-so-actions-cota',
       ], 'item_ids ordenados em ordem ASCII');
       assert.equal(postIda.corpo.de, 'antigo');
       assert.equal(postIda.corpo.para, 'novo');
       assert.ok(postIda.corpo.desafio_id);
 
-      // Todos os 4 agora em "novo" e seleção limpa
+      // As 2 rotinas agora em "novo" e seleção limpa
       for (const art of raiz.querySelectorAll('article[data-c6-item-id]')) {
         assert.equal(art.getAttribute('data-c6-dono'), 'novo');
       }
       assert.equal(btVirar().disabled, true);
 
-      // 2. Volta: selecionar 2 itens em "novo" → diálogo sugere novo→antigo
-      for (const id of ['script-so-actions-cota', 'rotina-vigia-gate']) {
+      // 2. Volta: selecionar as 2 rotinas em "novo" → diálogo sugere novo→antigo
+      for (const id of ['rotina-pura-sem-gate', 'rotina-vigia-gate']) {
         const chk = raiz.querySelector(`input[data-c6-check="${id}"]`);
         chk.checked = true;
         chk.dispatch('change');
@@ -1003,13 +1015,15 @@ describe('Agenda Nível 3 (C6) — fluxos completos de UI com n4t-desafio.js e P
 
       const postsLote = mundo.chamadas.filter((c) => c.metodo === 'POST' && c.caminho === '/api/v1/agenda/dono-lote');
       assert.equal(postsLote.length, 2);
-      assert.deepEqual(postsLote[1].corpo.item_ids, ['rotina-vigia-gate', 'script-so-actions-cota']);
+      assert.deepEqual(postsLote[1].corpo.item_ids, ['rotina-pura-sem-gate', 'rotina-vigia-gate']);
       assert.equal(postsLote[1].corpo.de, 'novo');
       assert.equal(postsLote[1].corpo.para, 'antigo');
-      assert.equal(raiz.querySelector('article[data-c6-item-id="script-so-actions-cota"]').getAttribute('data-c6-dono'), 'antigo');
+      assert.equal(raiz.querySelector('article[data-c6-item-id="rotina-pura-sem-gate"]').getAttribute('data-c6-dono'), 'antigo');
       assert.equal(raiz.querySelector('article[data-c6-item-id="rotina-vigia-gate"]').getAttribute('data-c6-dono'), 'antigo');
 
-      // 3. Direção pausado: selecionar 1 item em antigo → escolher antigo->pausado
+      // 3. Direção pausado: na sub-vista scripts, selecionar 1 script em antigo → escolher antigo->pausado
+      vista.definirSubvista('scripts');
+      await assentar();
       const chk3 = raiz.querySelector('input[data-c6-check="script-so-actions-cota"]');
       chk3.checked = true;
       chk3.dispatch('change');
@@ -1346,7 +1360,7 @@ describe('Agenda Nível 3 (C6) — fluxos completos de UI com n4t-desafio.js e P
     await vista.carregarSubvista('scripts', true);
     await assentar();
     const secCache = raiz.querySelector('[data-secao-c6="1"]');
-    assert.equal(secCache.querySelectorAll('article[data-c6-item-id]').length, 4, 'mantém itens em cache');
+    assert.equal(secCache.querySelectorAll('article[data-c6-item-id]').length, 2, 'mantém itens em cache na sub-vista scripts');
     assert.match(secCache.textContent, /Não foi possível atualizar scripts e rotinas do núcleo agora/);
   });
 
@@ -1356,7 +1370,7 @@ describe('Agenda Nível 3 (C6) — fluxos completos de UI com n4t-desafio.js e P
     const raiz = document.createElement('section');
     document.body.append(raiz);
     const vista = new OrqAgenda.VistaAgenda(raiz);
-    vista.definirSubvista('rotinas');
+    vista.definirSubvista('scripts');
     await assentar();
 
     const card = () => raiz.querySelector('article[data-c6-item-id="rotina-pura-sem-gate"]');
@@ -1371,6 +1385,8 @@ describe('Agenda Nível 3 (C6) — fluxos completos de UI com n4t-desafio.js e P
     await assentar();
     assert.ok(mundo.chamadas.find((c) => c.metodo === 'POST' && c.caminho === '/api/v1/agenda/scripts/script-so-actions-cota/ligar'), 'chamou POST /agenda/scripts/.../ligar');
     assert.ok(cardScr().querySelector('[data-acao="c6-pausar"]'));
+    vista.definirSubvista('rotinas');
+    await assentar();
     clicar(card().querySelector('[data-acao="c6-pausar"]'));
     await assentar();
     const post = mundo.chamadas.find((c) => c.metodo === 'POST' && c.caminho === '/api/v1/agenda/rotinas/rotina-pura-sem-gate/pausar');
@@ -1403,8 +1419,6 @@ describe('Agenda Nível 3 (C6) — fluxos completos de UI com n4t-desafio.js e P
     await assentar();
 
     // 1. Pendentes N3 não exibem Rodar agora.
-    const cardPend = raiz.querySelector('article[data-c6-item-id="script-so-actions-cota"]');
-    assert.equal(cardPend.querySelector('[data-acao="c6-rodar"]'), null, 'script pendente N3 não exibe Rodar agora');
     const cardRotGate = raiz.querySelector('article[data-c6-item-id="rotina-vigia-gate"]');
     assert.equal(cardRotGate.querySelector('[data-acao="c6-rodar"]'), null, 'rotina com gate pendente não exibe Rodar agora');
 
@@ -1424,7 +1438,11 @@ describe('Agenda Nível 3 (C6) — fluxos completos de UI com n4t-desafio.js e P
     assert.match(cardRot().querySelector('[data-c6-ultima="ok"]')?.textContent || '', /última: ok/);
     assert.deepEqual(respostaNoEsquema('POST', '/api/v1/agenda/rotinas/{id}/rodar', 202, { ok: true, execucao_id: 'agexec_manual_1' }), []);
 
-    // 3. Script aprovado em dono_motor=novo dispara POST /api/v1/agenda/scripts/{id}/rodar com trava anti-duplo-clique.
+    // 3. Script aprovado em dono_motor=novo (sub-vista scripts) dispara POST /api/v1/agenda/scripts/{id}/rodar com trava anti-duplo-clique.
+    vista.definirSubvista('scripts');
+    await assentar();
+    const cardPend = raiz.querySelector('article[data-c6-item-id="script-so-actions-cota"]');
+    assert.equal(cardPend.querySelector('[data-acao="c6-rodar"]'), null, 'script pendente N3 não exibe Rodar agora');
     let liberarRodar;
     const pAtraso = new Promise((r) => { liberarRodar = r; });
     mundo.atrasoRodar = () => pAtraso;
@@ -1444,6 +1462,10 @@ describe('Agenda Nível 3 (C6) — fluxos completos de UI com n4t-desafio.js e P
     assert.equal(postsScr.length, 1, 'duplo clique em voo envia apenas 1 POST');
     assert.match(avisosEl.textContent, /Script disparado agora/i);
     assert.deepEqual(respostaNoEsquema('POST', '/api/v1/agenda/scripts/{id}/rodar', 202, { ok: true, execucao_id: 'agexec_manual_2' }), []);
+
+    // Volta para sub-vista rotinas para passos 4–6
+    vista.definirSubvista('rotinas');
+    await assentar();
 
     // 4. Resposta 202 enfileirado=true avisa enfileiramento.
     mundo.enfileirarProximoRodar = true;

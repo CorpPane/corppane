@@ -1164,19 +1164,7 @@ animation: orbitPasso 880ms steps(1, end) infinite;
 .pal-azul { --ag-cor: #2563eb; }
 .pal-lavanda { --ag-cor: #7c3aed; }
 .pal-marca { --ag-cor: var(--marca); }
-.pal-ouro > i { background: #f59e0b; }
-.pal-magenta > i { background: #ec4899; }
-.pal-esmeralda > i { background: #10b981; }
-.pal-roxo > i { background: #8b5cf6; }
-.pal-ciano > i { background: #0ea5e9; }
-.pal-menta > i { background: #14b8a6; }
-.pal-laranja > i { background: #f97316; }
-.pal-violeta > i { background: #a855f7; }
-.pal-ardosia > i { background: #64748b; }
-.pal-coral > i { background: #f43f5e; }
-.pal-azul > i { background: #2563eb; }
-.pal-lavanda > i { background: #7c3aed; }
-.pal-marca > i { background: var(--marca); }
+:is(.pal-ouro, .pal-magenta, .pal-esmeralda, .pal-roxo, .pal-ciano, .pal-menta, .pal-laranja, .pal-violeta, .pal-ardosia, .pal-coral, .pal-azul, .pal-lavanda, .pal-marca) > i { background: var(--ag-cor); }
 
 .conv-topo {
 display: flex; flex-direction: column; flex: none;

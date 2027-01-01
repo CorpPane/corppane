@@ -297,19 +297,11 @@ export class GerenciadorAbas {
     if (!p) return;
     const aba = p.abas.find((a) => a.id === abaId);
     if (!aba) return;
-    if (aba.tipo === 'conversa' && aba.sessao) {
-      const acoplada = this.conversaAcoplada(aba.sessao);
-      const temOutra = p.abas.some((x) => x.id !== aba.id && x.tipo !== 'conversa');
-      if (acoplada || temOutra) {
-        p.recolhido = false;
-        this.painelFoco = p.id;
-        if (acoplada) this.focarPainelConversa(aba.sessao);
-        else {
-          this.aoAtivar(aba, p, push);
-          this.focarPainelConversa(aba.sessao);
-        }
-        return;
-      }
+    if (aba.tipo === 'conversa' && aba.sessao && this.conversaAcoplada(aba.sessao)) {
+      p.recolhido = false;
+      this.painelFoco = p.id;
+      this.focarPainelConversa(aba.sessao);
+      return;
     }
     p.ativaId = aba.id;
     p.recolhido = false;
