@@ -277,6 +277,60 @@ button.n3a-acesso-selo:focus-visible {
   }
 }
 
+/* ---------- Leo: faixa direta de aprovação quando conversa espera ok pra subir ---------- */
+.n3a-subir-conv {
+  margin: 0 0 8px;
+}
+.n3a-subir-conv[hidden] {
+  display: none;
+}
+.n3a-subir-conv-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border-color: var(--vez-linha);
+  border-left-width: 3px;
+  background: var(--vez-suave);
+  min-width: 0;
+}
+.n3a-subir-conv-cab {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.n3a-subir-conv-det {
+  margin: 0;
+  font-size: var(--t-apoio);
+  color: var(--texto);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.n3a-subir-conv-acoes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.n3a-subir-conv-acoes .botao {
+  min-height: 40px;
+}
+@media (max-width: 620px) {
+  .n3a-subir-conv-acoes {
+    width: 100%;
+  }
+  .n3a-subir-conv-acoes .botao {
+    flex: 1 1 auto;
+    min-height: 44px;
+  }
+}
+
 /* ---------- Identidade clara (#ID copiável + especialista/modelo + colaboradores) ---------- */
 .n3a-cab-id-slot {
   display: inline-flex;

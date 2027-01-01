@@ -5300,6 +5300,9 @@ impl PortaFerramentaMcp for PortaFerramentaMcpReal {
                         .subida_pelo_chat(&pessoa, sessao, &ent, t)
                         .await?;
                     self.situacao.emitir_da_conversa(ctx.conversa_id).await;
+                    if res.conversa_dona > 0 && res.conversa_dona != ctx.conversa_id {
+                        self.situacao.emitir_da_conversa(res.conversa_dona).await;
+                    }
                     Ok(serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned()))
                 }
                 "revisar" => {

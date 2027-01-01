@@ -3389,6 +3389,10 @@ async fn enviar_na_sessao_com(
     // M12 (revisão R1) / C6-21.4 / TC6-26: só cancela espera ativa após o nó aceitar o envio humano!
     if a.humano() {
         let _ = crate::agentes_limites::cancelar_esperas_da_sessao(srv, s).await;
+        if envio == Envio::Comum {
+            let dono_s = sess["dono_sessao"].as_str().unwrap_or(&a.pessoa);
+            crate::nucleo::situacao::ao_pessoa_enviar_na_sessao(srv, dono_s, s).await;
+        }
     }
     Ok(v)
 }
