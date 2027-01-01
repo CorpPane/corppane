@@ -33,6 +33,7 @@ const EVENTOS_CONHECIDOS = new Set([
 const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (fn) => setTimeout(fn, 16);
 export const PAUSA_AVATARES_ROLAGEM_MS = 180;
 export const FLUXO_RESERVA_MS = 500;
+const DIVISOR_ESPECIAL = new Set(['recusa', 'limite_de_tokens', 'limite_de_passos']);
 
 export function textoDivisor(motivo, tokens, custoTurno = null) {
   const rotulo = (typeof motivo === 'string' && Object.hasOwn(ROTULO_FIM, motivo) && ROTULO_FIM[motivo]) || 'Fim do turno';
@@ -882,9 +883,13 @@ export class Conversa {
 
   atualizarDivisoresGasto() {
     const mapa = this.info.gasto && this.info.gasto.por_turno;
-    if (!mapa || typeof mapa !== 'object') return;
     for (const it of this.itens) {
-      if (it && it.tipo === 'divisor' && it.el && it.turno && Object.hasOwn(mapa, it.turno)) {
+      if (!it || it.tipo !== 'divisor' || !it.el) continue;
+      if (DIVISOR_ESPECIAL.has(it.motivo)) {
+        this.n3aFaz((m) => m.divisorTurno && m.divisorTurno(this, it));
+        continue;
+      }
+      if (mapa && typeof mapa === 'object' && it.turno && Object.hasOwn(mapa, it.turno)) {
         it.el.textContent = textoDivisor(it.motivo, it.tokens, mapa[it.turno]);
       }
     }
@@ -1296,6 +1301,16 @@ export class Conversa {
       case 'divisor': {
         const mapa = this.info.gasto && this.info.gasto.por_turno;
         const custoTurno = it.turno && mapa && Object.hasOwn(mapa, it.turno) ? mapa[it.turno] : null;
+        if (DIVISOR_ESPECIAL.has(it.motivo)) {
+          el = h(
+            'div.divisor-turno.divisor-cartao',
+            { role: it.motivo === 'recusa' ? 'alert' : 'status', 'data-motivo': it.motivo },
+            textoDivisor(it.motivo, it.tokens, custoTurno),
+          );
+          it.el = el;
+          this.n3aFaz((m) => m.divisorTurno && m.divisorTurno(this, it));
+          return el;
+        }
         el = h('div.divisor-turno', { role: 'separator' }, textoDivisor(it.motivo, it.tokens, custoTurno));
         break;
       }
