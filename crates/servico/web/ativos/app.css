@@ -1512,8 +1512,19 @@ dialog { width: 100vw; max-width: 100vw; margin: auto 0 0; border-radius: var(--
 .acesso { min-height: 100dvh; display: grid; place-items: center; padding: 24px 16px; }
 .acesso-caixa { width: min(420px, 100%); display: grid; gap: 16px; padding: 24px; }
 .acesso-caixa .marca { justify-self: start; }
+.acesso-senha { display: grid; gap: 4px; }
+.acesso-campo-senha { display: flex; align-items: center; gap: 6px; }
+.acesso-campo-senha > .campo { flex: 1 1 auto; min-width: 0; }
+.acesso-olho { flex: none; min-width: var(--alt-p); min-height: var(--alt-p); }
+.acesso-olho[aria-pressed="true"] { color: var(--marca-texto); background: var(--marca-suave); }
 .acesso details > summary { font-size: var(--t-apoio); color: var(--texto-2); cursor: pointer; display: flex; align-items: center; min-height: var(--alt-p); }
-.inicial { min-height: 60dvh; display: grid; place-items: center; }
+.acesso-tec > summary { color: var(--apagado); }
+@keyframes cp-brilho { from { opacity: 0.52; } to { opacity: 1; } }
+@keyframes cp-txt-tarde { from { opacity: 0; } to { opacity: 1; } }
+.inicial { min-height: 100dvh; display: grid; place-items: center; align-content: center; gap: 10px; }
+.inicial-miolo { display: grid; justify-items: center; gap: 10px; }
+.inicial .marca-simbolo { animation: cp-brilho 1.6s var(--curva-sai) infinite alternate; }
+.inicial-txt { font-size: var(--t-apoio); color: var(--texto-2); opacity: 0; animation: cp-txt-tarde var(--dur-base) var(--curva-sai) 1.5s forwards; }
 .av-casulo.av-estatico.est-trabalhando::after, .av-casulo.ma-estatico::after { animation: none; opacity: 0; }
 .ag-ativo.ma-estatico > i { animation: none; opacity: 0.32; }
 .ag-ativo.ma-estatico > i:nth-child(1) { opacity: 1; }
@@ -1768,6 +1779,7 @@ animation: none !important;
 opacity: 0.32;
 }
 .rail-vivo-led.estado-rodando { animation: none !important; }
+.inicial .marca-simbolo, .inicial-txt { animation: none !important; opacity: 1; }
 .ag-ativo > i:nth-child(1) { opacity: 1; }
 .ag-ativo > i:nth-child(2) { opacity: 0.62; }
 .divisor-chat:hover::after,

@@ -95,10 +95,23 @@ function aplicarTema(pref) {
   repintarTodos();
 }
 
+function trocarVistaSuave(fn) {
+  const reduz = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (!reduz && typeof document !== 'undefined' && typeof document.startViewTransition === 'function') {
+    let rodou = false;
+    try {
+      return document.startViewTransition(() => { rodou = true; fn(); });
+    } catch {
+      if (rodou) return undefined;
+    }
+  }
+  return fn();
+}
+
 function definirPreferenciaTema(pref) {
   if (pref === 'claro' || pref === 'escuro') salvarPref('portal.tema', pref);
   else removerPref('portal.tema');
-  aplicarTema(pref);
+  trocarVistaSuave(() => aplicarTema(pref));
 }
 
 function alternarTemaClaroEscuro() {
@@ -150,15 +163,40 @@ function mostrarAcesso(mensagem) {
   const caixa = abrirTelaAcesso();
   const alerta = h('div.alerta', { role: 'alert', hidden: !mensagem }, mensagem || '');
   const { pessoa, senha } = camposConta();
+  senha.id = 'acesso-senha';
+  const btOlho = botao('', {
+    classe: 'fantasma pequeno icone acesso-olho',
+    icone: 'olho',
+    rotuloAria: 'Mostrar senha',
+    'aria-pressed': 'false',
+    title: 'Mostrar senha',
+    'data-acao': 'acesso-olho',
+  }, () => {
+    const ver = (senha.type || senha.getAttribute('type')) === 'password';
+    const tipo = ver ? 'text' : 'password';
+    senha.type = tipo;
+    senha.setAttribute('type', tipo);
+    btOlho.setAttribute('aria-pressed', ver ? 'true' : 'false');
+    btOlho.setAttribute('aria-label', ver ? 'Ocultar senha' : 'Mostrar senha');
+    btOlho.setAttribute('title', ver ? 'Ocultar senha' : 'Mostrar senha');
+  });
   const btEntrar = botao('Entrar', { classe: 'primario', tipo: 'submit' });
   const form = h('form.form-grade', { 'aria-label': 'Entrar com conta' },
     h('label.rotulo', 'Pessoa', pessoa),
-    h('label.rotulo', 'Senha', senha),
+    h('div.acesso-senha', h('label.rotulo', { for: 'acesso-senha' }, 'Senha'), h('div.acesso-campo-senha', senha, btOlho)),
     btEntrar,
   );
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    (await imp(import('./lazy/login-dois-passos.js')))?.entrar(form, alerta, pessoa, senha, btEntrar, iniciarSessaoWeb);
+    btEntrar.setAttribute('aria-busy', 'true');
+    btEntrar.disabled = true;
+    try {
+      const m = await imp(import('./lazy/login-dois-passos.js'));
+      if (m) await m.entrar(form, alerta, pessoa, senha, btEntrar, iniciarSessaoWeb);
+    } finally {
+      btEntrar.removeAttribute('aria-busy');
+      btEntrar.disabled = false;
+    }
   });
   const token = h('input.campo', { name: 'token', type: 'password', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Token de acesso' });
   const btToken = botao('Usar token', { tipo: 'submit' });
@@ -184,11 +222,11 @@ function mostrarAcesso(mensagem) {
   });
   limpar(caixa, h('section.cartao.acesso-caixa', { 'aria-labelledby': 'acesso-tit' },
     h('span.marca', h('img.marca-simbolo', { src: ICONE, alt: '', width: '30', height: '30' }), h('span.marca-nome', PRODUTO)),
-    h('h1', { id: 'acesso-tit' }, 'Acesso requerido'),
-    h('p.texto-2', 'Entre com sua conta para acompanhar seus pedidos, permissões e máquinas.'),
+    h('h1', { id: 'acesso-tit' }, `Entrar no ${PRODUTO}`),
+    h('p.texto-2', 'Entre para acompanhar pedidos, permissões e máquinas.'),
     alerta,
     form,
-    h('details', h('summary', 'Entrar com token de acesso (desenvolvimento)'), formToken),
+    h('details.acesso-tec', h('summary', 'Acesso técnico'), formToken),
   ));
   pessoa.focus();
 }

@@ -134,6 +134,7 @@ const iconeTopoFila = (tam = 16) => criarSvg(['M12 20V9', 'M7 14l5-5 5 5', 'M5 4
 const iconeVolume = (tam = 16) => criarSvg(['M11 5L6 9H2v6h4l5 4V5z', 'M15.5 8.5a5 5 0 0 1 0 7', 'M18.5 5.5a9 9 0 0 1 0 13'], tam);
 const iconeMudo = (tam = 16) => criarSvg(['M11 5L6 9H2v6h4l5 4V5z', 'M23 9l-6 6', 'M17 9l6 6'], tam);
 const iconeFechar = (tam = 18) => criarSvg(['M6 6l12 12', 'M18 6L6 18'], tam);
+const iconeMais = (tam = 16) => criarSvg(['M5 12h.01', 'M12 12h.01', 'M19 12h.01'], tam);
 const iconeCaixa = (tam = 16) => criarSvg(['M4 4h16v16H4z', 'M4 13h5l2 3h2l2-3h5'], tam);
 const iconeLixeira = (tam = 15) => criarSvg(['M3 6h18', 'M8 6V4h8v2', 'M6 6l1 14h10l1-14'], tam);
 
@@ -252,6 +253,8 @@ export class ControladorMesaChefe {
     this.elVolSlider = null;
     this.elVolPct = null;
     this.elBtMudo = null;
+    this.ajustesAbertos = false;
+    this.menuFilaAberto = '';
     this.onKeyDown = (e) => this.tratarTecla(e);
     this.unsubs = [];
   }
@@ -350,6 +353,13 @@ export class ControladorMesaChefe {
       'data-mc-fase': this.fase,
     });
     this.elRaiz = raiz;
+    raiz.addEventListener('click', (e) => {
+      if (!this.menuFilaAberto) return;
+      const t = e && e.target;
+      if (t && typeof t.closest === 'function' && t.closest('.mc-fila-menu-wrap')) return;
+      this.menuFilaAberto = '';
+      this.render();
+    });
     this.doc.body.append(raiz);
     if (this.doc.documentElement) this.doc.documentElement.classList.add('trava-rolagem');
     this.doc.addEventListener('keydown', this.onKeyDown);
@@ -390,6 +400,8 @@ export class ControladorMesaChefe {
       this.palco3d = null;
     }
     this.carregando3d = false;
+    this.ajustesAbertos = false;
+    this.menuFilaAberto = '';
     if (!silencioso && this.ultimoFoco && this.ultimoFoco.isConnected && typeof this.ultimoFoco.focus === 'function') {
       try { this.ultimoFoco.focus(); } catch { /* ignora */ }
     }
@@ -416,6 +428,17 @@ export class ControladorMesaChefe {
       e.preventDefault();
       if (this.confirmacao) {
         this.cancelarConfirmacao();
+      } else if (this.menuFilaAberto) {
+        const chave = this.menuFilaAberto;
+        this.menuFilaAberto = '';
+        this.render();
+        const btMais = this.elRaiz && this.elRaiz.querySelectorAll('[data-acao="mc-item-mais"]').find((b) => b.getAttribute('data-fila-alvo') === chave);
+        if (btMais && typeof btMais.focus === 'function') btMais.focus();
+      } else if (this.ajustesAbertos) {
+        this.ajustesAbertos = false;
+        this.render();
+        const btAj = this.elRaiz && this.elRaiz.querySelector('[data-acao="mc-ajustes"]');
+        if (btAj && typeof btAj.focus === 'function') btAj.focus();
       } else {
         this.fechar();
       }
@@ -1489,13 +1512,26 @@ export class ControladorMesaChefe {
       disabled: this.fase === 'carregando',
     }, () => this.carregarFila({ iniciar: false }));
 
+    const btAjustes = botao('Ajustes', {
+      classe: 'fantasma pequeno mc-bt-ajustes',
+      'data-acao': 'mc-ajustes',
+      'aria-expanded': this.ajustesAbertos ? 'true' : 'false',
+      'aria-controls': 'mc-ajustes-painel',
+      rotuloAria: 'Abrir ou recolher ajustes de áudio e modo 3D',
+    }, () => {
+      this.ajustesAbertos = !this.ajustesAbertos;
+      this.render();
+      const el = this.elRaiz && this.elRaiz.querySelector('[data-acao="mc-ajustes"]');
+      if (el && typeof el.focus === 'function') el.focus();
+    });
+
     const btFechar = botao('', {
       classe: 'fantasma pequeno mc-bt-fechar',
       'data-acao': 'mc-fechar',
-      rotuloAria: 'Sair da Mesa do Chefe (Esc)',
-      title: 'Sair da Mesa do Chefe (Esc)',
+      rotuloAria: 'Fechar Mesa do Chefe (Esc)',
+      title: 'Fechar Mesa do Chefe (Esc)',
     }, () => this.fechar());
-    btFechar.append(iconeFechar(17), h('span', 'Sair'));
+    btFechar.append(iconeFechar(17), h('span', 'Fechar'));
 
     const cab = h('header.mc-cab',
       h('div.mc-cab-esq',
@@ -1505,7 +1541,11 @@ export class ControladorMesaChefe {
           h('span.mc-status', { 'data-fase': this.fase, role: 'status', 'aria-live': 'polite' }, this.rotuloFase()),
         ),
       ),
-      h('div.mc-cab-acoes', grupoVol, btVel, bt3d, btModo, btAtualizar, btFechar),
+      h('div.mc-cab-acoes', {
+        id: 'mc-ajustes-painel',
+        'data-aberto': this.ajustesAbertos ? '1' : '0',
+      }, grupoVol, btVel, bt3d, btModo, btAtualizar),
+      h('div.mc-cab-fixos', btAjustes, btFechar),
     );
 
     const alerta = this.mensagemErro
@@ -2003,8 +2043,10 @@ export class ControladorMesaChefe {
         bt.addEventListener('click', () => this.selecionarItem(it.chave, { falar: true }));
 
         const acoesItem = [];
+        const itensMenu = [];
         if (this.itens.length > 1) {
           if (!ehPrimeiro) {
+            const acaoTopo = () => this.moverParaTopoDaFila(it.chave, { falar: false });
             const btTopo = h('button.botao.fantasma.pequeno.icone.mc-fila-acao', {
               type: 'button',
               'data-acao': 'mc-item-topo',
@@ -2014,27 +2056,80 @@ export class ControladorMesaChefe {
             }, iconeTopoFila(14));
             btTopo.addEventListener('click', (e) => {
               e.stopPropagation();
-              this.moverParaTopoDaFila(it.chave, { falar: false });
+              acaoTopo();
             });
             acoesItem.push(btTopo);
+            itensMenu.push(['mc-menu-topo', 'Mover para o topo', acaoTopo, false]);
           }
           if (!ehUltimo || !it.adiado) {
+            const acaoAdiar = () => this.moverParaFinalDaFila(it.chave, { falarProximo: ativo });
             const btFinal = h('button.botao.fantasma.pequeno.icone.mc-fila-acao', {
               type: 'button',
               'data-acao': 'mc-item-final-fila',
               'data-fila-alvo': it.chave,
-              title: `Mover ${quem} para o final da fila`,
-              'aria-label': `Mover ${quem} para o final da fila`,
+              title: `Adiar ${quem} para o final da fila`,
+              'aria-label': `Adiar ${quem} para o final da fila`,
             }, iconeFinalFila(14));
             btFinal.addEventListener('click', (e) => {
               e.stopPropagation();
-              this.moverParaFinalDaFila(it.chave, { falarProximo: ativo });
+              acaoAdiar();
             });
             acoesItem.push(btFinal);
+            itensMenu.push(['mc-menu-adiar', 'Adiar (final da fila)', acaoAdiar, false]);
           }
         }
+        if (it.tipo === 'duvida') {
+          itensMenu.push(['mc-menu-descartar', 'Descartar dúvida', () => {
+            this.abrirConfirmacao({
+              acao: 'descartar_duvida',
+              texto: 'Descartar dúvida',
+              rotuloDestino: `Descartar dúvida de ${quem}`,
+            }, it);
+          }, true]);
+        }
 
-        return h('li.mc-fila-linha', bt, acoesItem.length ? h('div.mc-fila-acoes', acoesItem) : null);
+        const menuAberto = this.menuFilaAberto === it.chave;
+        const menuWrap = itensMenu.length ? h('div.mc-fila-menu-wrap',
+          (() => {
+            const btMais = h('button.botao.fantasma.pequeno.icone.mc-fila-mais', {
+              type: 'button',
+              'data-acao': 'mc-item-mais',
+              'data-fila-alvo': it.chave,
+              'aria-haspopup': 'menu',
+              'aria-expanded': menuAberto ? 'true' : 'false',
+              'aria-label': `Mais ações para ${quem}`,
+              title: `Mais ações para ${quem}`,
+            }, iconeMais(16));
+            btMais.addEventListener('click', (e) => {
+              e.stopPropagation();
+              this.menuFilaAberto = menuAberto ? '' : it.chave;
+              this.render();
+              if (!menuAberto) {
+                const primeiro = this.elRaiz && this.elRaiz.querySelector('.mc-fila-menu-bt');
+                if (primeiro && typeof primeiro.focus === 'function') primeiro.focus();
+              }
+            });
+            return btMais;
+          })(),
+          menuAberto ? h(`div.mc-fila-menu${ehUltimo && this.itens.length > 1 ? '.mc-fila-menu-cima' : ''}`, { role: 'menu', 'aria-label': `Ações de ${quem}` },
+            itensMenu.map(([acaoId, rot, fn, perigo]) => {
+              const itemBt = h(`button.botao.fantasma.pequeno.mc-fila-menu-bt${perigo ? '.perigo' : ''}`, {
+                type: 'button',
+                role: 'menuitem',
+                'data-acao': acaoId,
+                'data-fila-alvo': it.chave,
+              }, rot);
+              itemBt.addEventListener('click', (e) => {
+                e.stopPropagation();
+                this.menuFilaAberto = '';
+                fn();
+              });
+              return itemBt;
+            }),
+          ) : null,
+        ) : null;
+
+        return h('li.mc-fila-linha', bt, acoesItem.length ? h('div.mc-fila-acoes', acoesItem) : null, menuWrap);
       }))
       : h('p.texto-2.mc-fila-vazia', totalTodos > 0 ? 'Nenhum item neste filtro.' : 'Nenhum agente esperando na fila.');
 
