@@ -27340,10 +27340,15 @@
                     "type": "string"
                   },
                   "titulo": {
-                    "type": "string"
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80,
+                    "description": "Aparado nas pontas; sem controle nem invisível (M-73)."
                   },
                   "descricao": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 300,
+                    "description": "Aparada nas pontas; sem controle nem invisível (M-73)."
                   },
                   "modo": {
                     "enum": [
@@ -54963,20 +54968,38 @@
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                  "dry_run": { "type": "boolean" },
-                  "todos": { "type": "boolean" },
-                  "min_idade_horas": { "type": "integer", "minimum": 0, "maximum": 8760 },
-                  "servidor_id": { "type": "string" },
-                  "area": { "type": "string" }
+                  "dry_run": {
+                    "type": "boolean"
+                  },
+                  "todos": {
+                    "type": "boolean"
+                  },
+                  "min_idade_horas": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 8760
+                  },
+                  "servidor_id": {
+                    "type": "string"
+                  },
+                  "area": {
+                    "type": "string"
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "200": { "description": "Prévia ou resultado da limpeza em lote" },
-          "400": { "description": "Corpo inválido" },
-          "403": { "description": "Credencial sem permissão humana ou somente leitura" }
+          "200": {
+            "description": "Prévia ou resultado da limpeza em lote"
+          },
+          "400": {
+            "description": "Corpo inválido"
+          },
+          "403": {
+            "description": "Credencial sem permissão humana ou somente leitura"
+          }
         }
       }
     },

@@ -1308,7 +1308,12 @@ export class MundoN4 {
       if (!Array.isArray(perm) || perm.some((x) => typeof x !== 'string')) return erro(400, 'pedido.invalido', 'arquivos_permitidos é uma lista de textos.');
       if (perm.includes('*') && perm.length > 1) return erro(400, 'publicado.origem_invalida', 'Em arquivos_permitidos, "*" (pasta inteira) vale sozinho.');
       if (perm.some((x) => x !== '*' && (!x || x.startsWith('/') || x.split('/').some((y) => !y || y === '..' || y.startsWith('.'))))) return erro(400, 'publicado.origem_invalida', 'Entrada inválida ou oculta em arquivos_permitidos.');
-      const p = novoPub({ slug, titulo: String(b.titulo).trim(), descricao: b.descricao || '', area_id: b.area_id, origem_rel: origem, arquivos_permitidos: [...perm], visibilidade: vis, criado_por: this.eu.pessoa, etag: `p${this.seq++}`, n: this.seq++ });
+      const textoRuim = (v) => /[\p{Cc}\p{Cf}\u2028\u2029\u034F\u115F\u1160\u3164\uFFA0]/u.test(v);
+      const titulo = String(b.titulo).trim();
+      const descricao = String(b.descricao || '').trim();
+      if (!titulo || [...titulo].length > 80 || textoRuim(titulo)) return erro(400, 'publicado.texto_invalido', 'titulo deve ter de 1 a 80 caracteres, sem caractere de controle ou invisível.');
+      if ([...descricao].length > 300 || textoRuim(descricao)) return erro(400, 'publicado.texto_invalido', 'descricao deve ter até 300 caracteres, sem caractere de controle ou invisível.');
+      const p = novoPub({ slug, titulo, descricao, area_id: b.area_id, origem_rel: origem, arquivos_permitidos: [...perm], visibilidade: vis, criado_por: this.eu.pessoa, etag: `p${this.seq++}`, n: this.seq++ });
       p._senha = b.senha !== undefined;
       this.publicados.unshift(p);
       this.criadosPub.push(b);
