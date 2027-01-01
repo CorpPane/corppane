@@ -5,7 +5,7 @@ import { h, botao, icone } from '../dom.js';
 import { estado, podeEscrever } from '../estado.js';
 import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
-import { urlSegura } from '../formatar.js';
+import { urlSegura } from './formatar.js';
 import {
   carregarCssN4, lista, obj, enc, ler, mudar, textoErro, interruptor, seletor, campoSegredo, cabSecao,
 } from './n4t-comum.js';

@@ -2991,7 +2991,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
     const portiFonte = readFileSync(js('lazy/n3a-porti.js'), 'utf8');
     assert.ok(portiFonte.includes('ligarAudioNoCampo'), 'dúvida de Por ti inclui áudio');
     assert.ok(portiFonte.includes('ouvirTexto'), 'dúvida de Por ti inclui botão Ouvir');
-    const vistasFonte = readFileSync(js('vistas.js'), 'utf8');
+    const vistasFonte = readFileSync(js('lazy/vista-porti.js'), 'utf8');
     assert.ok(vistasFonte.includes('duvida-audio') && vistasFonte.includes('duvida-audio-arquivo'), 'cartão de dúvida base inclui microfone e envio de áudio');
   });
 

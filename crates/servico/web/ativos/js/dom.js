@@ -69,7 +69,6 @@ export function $(sel, raiz = document) {
 // Ícones estáticos do próprio código (nunca SVG vindo de dados, C-27).
 const ICONES = {
   lupa: ['M11 4a7 7 0 1 0 0 14a7 7 0 0 0 0-14z', 'M20 20l-4-4'],
-  sol: ['M12 8a4 4 0 1 0 0 8a4 4 0 0 0 0-8z', 'M12 2v2', 'M12 20v2', 'M4.9 4.9l1.4 1.4', 'M17.7 17.7l1.4 1.4', 'M2 12h2', 'M20 12h2', 'M4.9 19.1l1.4-1.4', 'M17.7 6.3l1.4-1.4'],
   lua: ['M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z'],
   voltar: ['M15 5l-7 7l7 7'],
   fechar: ['M6 6l12 12', 'M18 6L6 18'],

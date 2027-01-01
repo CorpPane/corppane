@@ -103,6 +103,9 @@ export class VistaNos {
     this.subvista = 'maquinas';
     this.resultados = new Map(); // no → resultado de sondar
     this.errosTentativa = new Map();
+    this.histEls = new Map(); // no → <details.n3b-hist7> preservado entre SSE
+    this.tiqueId = null;
+    this.desligar = [];
     this.corpo = h('div.lista');
     this.btParear = botao('Parear máquina', { classe: 'primario', icone: 'novo', 'data-acao': 'parear' }, () => this.parear());
     this.abas = new Map();
@@ -129,15 +132,47 @@ export class VistaNos {
         this.corpo,
       );
     }
-    ouvir('nos-lista', () => this.render());
+    this.desligar.push(ouvir('nos-lista', () => this.render()));
     // W-95: sair / 401 apaga sondagens e erros de pareamento da pessoa anterior.
-    ouvir('estado-limpo', () => {
+    this.desligar.push(ouvir('estado-limpo', () => {
+      this.pararTique();
       this.resultados.clear();
       this.errosTentativa.clear();
+      this.histEls.clear();
       limpar(this.corpo);
-    });
-    const tiqueId = setInterval(() => this.tique(), 1000);
-    if (tiqueId && typeof tiqueId.unref === 'function') tiqueId.unref();
+    }));
+  }
+
+  garantirTique() {
+    const c = estado.codigoPareamento;
+    if (!c || !c.codigo) {
+      this.pararTique();
+      return;
+    }
+    const s = Math.floor((Date.parse(c.expira_em) - Date.now()) / 1000);
+    if (s <= 0) {
+      this.pararTique();
+      return;
+    }
+    if (this.tiqueId) return;
+    this.tiqueId = setInterval(() => this.tique(), 1000);
+    if (this.tiqueId && typeof this.tiqueId.unref === 'function') this.tiqueId.unref();
+  }
+
+  pararTique() {
+    if (this.tiqueId) clearInterval(this.tiqueId);
+    this.tiqueId = null;
+  }
+
+  ocultar() {
+    this.pararTique();
+  }
+
+  destruir() {
+    this.pararTique();
+    for (const d of this.desligar) d();
+    this.desligar = [];
+    this.histEls.clear();
   }
 
   definirSubvista(id) {
@@ -151,10 +186,14 @@ export class VistaNos {
 
   tique() {
     const c = estado.codigoPareamento;
-    if (!c || !this.elValidade) return;
+    if (!c || !c.codigo || !this.elValidade || (this.raiz && this.raiz.isConnected === false)) {
+      this.pararTique();
+      return;
+    }
     const s = Math.floor((Date.parse(c.expira_em) - Date.now()) / 1000);
     if (s <= 0) {
       this.elValidade.textContent = 'Código vencido. Gere outro.';
+      this.pararTique();
       return;
     }
     this.elValidade.textContent = `Válido por ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
@@ -218,12 +257,18 @@ export class VistaNos {
         h('p.apoio', 'O código é de uso único. Quando a máquina se conectar, a impressão digital aparece aqui para você conferir.'),
       ));
       this.tique();
+      this.garantirTique();
+    } else {
+      this.elValidade = null;
+      this.pararTique();
     }
     for (const t of estado.pareamentos) partes.push(this.cartaoTentativa(t));
     if (!estado.nos.length) {
       partes.push(estadoVazio('nos-vazio', 'Nenhuma máquina pareada', 'Pareie a máquina onde o motor roda para abrir conversas nela.',
         botao('Parear máquina', { classe: 'primario' }, () => this.parear())));
     }
+    const ativosIds = new Set(estado.nos.map((n) => n && n.no).filter(Boolean));
+    for (const k of this.histEls.keys()) if (!ativosIds.has(k)) this.histEls.delete(k);
     for (const no of estado.nos) partes.push(this.cartaoNo(no));
     limpar(this.corpo, ...partes);
   }
@@ -307,7 +352,12 @@ export class VistaNos {
         botao('Atualizar estado', { classe: 'pequeno', disabled: !conectado }, (ev) => this.estadoAoVivo(no, ev.currentTarget)),
       ));
       if (res) partes.push(res);
-      partes.push(historico7d(no));
+      let hist = this.histEls ? this.histEls.get(no.no) : null;
+      if (!hist) {
+        hist = historico7d(no);
+        if (this.histEls) this.histEls.set(no.no, hist);
+      }
+      partes.push(hist);
     } else {
       partes.push(h('div.nota', { role: 'note' }, `Você não é dono desta máquina nem consta em autorizados. Detalhes, sondagem de agentes e abertura de conversas ficam indisponíveis${souAdmin() ? ', mesmo para administrador' : ''} (S-22).`));
     }

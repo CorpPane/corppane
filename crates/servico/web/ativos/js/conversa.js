@@ -1,7 +1,6 @@
 // Conversa ao vivo (W-20..W-24, C-29, C-30).
 
 import { h, botao, limpar, icone } from './dom.js';
-import { renderizar } from './formatar.js';
 import { criarAvatar, definirEstadoAvatar, pausarAvataresPor } from './avatar.js';
 import {
   normalizarEquipe, indicadorCabecalhoEquipe, assinaturaEquipe, criarChipMae, criarFaixaEquipePainel,
@@ -14,8 +13,34 @@ import {
   podeEscrever, nomeMaquina,
 } from './estado.js';
 import { criarCartaoPermissao } from './permissao.js';
-import { renderFerramenta } from './ferramenta.js';
 import { confirmar, avisar, abrirDialogo } from './dialogos.js';
+
+let ferMod = null;
+let promFer = null;
+function garantirFer() {
+  if (ferMod) return Promise.resolve(ferMod);
+  if (!promFer) {
+    promFer = import('./lazy/ferramenta.js').then((m) => (ferMod = m), (e) => {
+      promFer = null;
+      throw e;
+    });
+  }
+  return promFer;
+}
+const renderFerramenta = (el, it, op) => (ferMod ? ferMod.renderFerramenta(el, it, op) : null);
+
+let fmtMod = null;
+let promFmt = null;
+function garantirFmt() {
+  if (fmtMod) return Promise.resolve(fmtMod);
+  if (!promFmt) {
+    promFmt = import('./lazy/formatar.js').then((m) => (fmtMod = m), (e) => {
+      promFmt = null;
+      throw e;
+    });
+  }
+  return promFmt;
+}
 import {
   ROTULO_ESTADO, ROTULO_FIM, ROTULO_CLASSE_MODO, txt, horaCurta, dataHora, milhar, tokensCurto, bytesUtf8,
   LIMITE_TEXTO, LIMITE_CORPO, resumoPasta, dolar, dolarTurno, tokensResumo, pctSemana, custoAproximado, gastoEfetivo, textoGastoCurto, dicaGasto,
@@ -96,6 +121,12 @@ export class Conversa {
     this.subvista = 'conversa';
     this.subvistaTipo = '';
     this.subvistaCtl = null;
+    this._mudAssin = '';
+    this._mudLista = null;
+    this._mudNos = new Map();
+    this._assinPlano = '';
+    this.usoSujo = false;
+    this.planoSujo = false;
     this.modoEquipe = estado.modoEquipeSessao.get(sessao) || 'recolhida';
     this.equipeAssin = '';
     this.equipeModoDesenhado = '';
@@ -237,18 +268,65 @@ export class Conversa {
     if (this.subvistaCtl && typeof this.subvistaCtl.destruir === 'function') this.subvistaCtl.destruir();
     this.subvistaCtl = null;
     this.subvistaTipo = '';
+    this._mudAssin = '';
+    this._mudLista = null;
+    this._mudNos.clear();
   }
 
   renderSubvista() {
     const fers = this.itens.filter((it) => it && it.tipo === 'ferramenta' && it.dados);
     if (this.subvista === 'mudancas') {
-      this.desmontarSubvista();
+      if (this.subvistaCtl) this.desmontarSubvista();
       const mud = fers.filter((it) => it.dados.tipo === 'editar' || (Array.isArray(it.dados.conteudo) && it.dados.conteudo.some((c) => c && (c.tipo === 'mudanca' || c.tipo === 'dif'))));
       if (!mud.length) {
-        limpar(this.painelSub, h('div.em-breve.cartao', h('h2', 'Nenhuma mudança registrada'), h('p', 'Edições e diffs executados nesta conversa aparecem aqui conforme o agente altera arquivos.')));
+        if (this._mudAssin !== 'vazio') {
+          this._mudAssin = 'vazio';
+          this._mudLista = null;
+          this._mudNos.clear();
+          limpar(this.painelSub, h('div.em-breve.cartao', h('h2', 'Nenhuma mudança registrada'), h('p', 'Edições e diffs executados nesta conversa aparecem aqui conforme o agente altera arquivos.')));
+        }
         return;
       }
-      limpar(this.painelSub, h('div.lista', mud.map((it) => renderFerramenta(null, it, { sessao: this.sessao }))));
+      if (!ferMod) {
+        garantirFer().then(() => { if (!this.destruida && this.subvista === 'mudancas') this.renderSubvista(); }, () => {});
+        return;
+      }
+      const assin = mud.map((it) => `${it.chave || it.dados.chamada}:${it.dados.estado || ''}:${(it.dados.conteudo || []).length}`).join('|');
+      if (this._mudAssin === assin && this._mudLista && this._mudLista.parentNode === this.painelSub) return;
+      this._mudAssin = assin;
+      if (!this._mudLista || this._mudLista.parentNode !== this.painelSub) {
+        this._mudLista = h('div.lista');
+        this._mudNos.clear();
+        limpar(this.painelSub, this._mudLista);
+      }
+      const desejados = [];
+      const vistos = new Set();
+      for (const it of mud) {
+        const k = it.chave || it.dados.chamada;
+        vistos.add(k);
+        const ant = this._mudNos.get(k) || null;
+        const no = ant ? renderFerramenta(ant, it, { sessao: this.sessao }) : renderFerramenta(null, it, { sessao: this.sessao });
+        if (ant && no !== ant && typeof ant.replaceWith === 'function') ant.replaceWith(no);
+        this._mudNos.set(k, no);
+        desejados.push(no);
+      }
+      for (const [k, no] of this._mudNos) {
+        if (!vistos.has(k)) {
+          no.remove();
+          this._mudNos.delete(k);
+        }
+      }
+      const pai = this._mudLista;
+      if (typeof pai.insertBefore === 'function') {
+        let cur = pai.firstChild;
+        for (const no of desejados) {
+          if (no === cur) cur = cur.nextSibling;
+          else pai.insertBefore(no, cur);
+        }
+      } else {
+        const iguais = pai.childNodes.length === desejados.length && desejados.every((n, i) => pai.childNodes[i] === n);
+        if (!iguais) limpar(pai, desejados);
+      }
       return;
     }
     if (this.subvista === 'terminal' || this.subvista === 'pasta') {
@@ -426,15 +504,19 @@ export class Conversa {
   atualizarPlano() {
     const passos = this.plano && Array.isArray(this.plano.passos) ? this.plano.passos : [];
     if (!passos.length) {
+      this._assinPlano = '';
       this.elPlano.hidden = true;
       return;
     }
     const iAtual = passos.findIndex((p) => p.estado === 'em_andamento');
     const feitos = passos.filter((p) => p.estado === 'concluido').length;
     const n = iAtual >= 0 ? iAtual + 1 : Math.min(passos.length, feitos + 1);
+    const atual = passos[iAtual >= 0 ? iAtual : Math.min(passos.length - 1, feitos)];
+    const assin = `${n}/${passos.length}:${txt(atual && atual.conteudo)}:${passos.map((p) => p.estado).join(',')}`;
+    if (this._assinPlano === assin && !this.elPlano.hidden) return;
+    this._assinPlano = assin;
     const blocos = h('span.plano-blocos', { 'aria-hidden': 'true' },
       passos.map((p) => h(`i${p.estado === 'concluido' ? '.feito' : p.estado === 'em_andamento' ? '.agora' : ''}`)));
-    const atual = passos[iAtual >= 0 ? iAtual : Math.min(passos.length - 1, feitos)];
     limpar(this.elPlano, blocos, h('span.num', `passo ${n} de ${passos.length}`), h('span.plano-passo-atual', txt(atual && atual.conteudo)));
     this.elPlano.setAttribute('aria-label', `Plano: passo ${n} de ${passos.length}. Ver plano inteiro`);
     this.elPlano.hidden = false;
@@ -824,6 +906,8 @@ export class Conversa {
       const [ret, pag] = await Promise.all([
         api.sessao(this.sessao),
         api.eventos(this.sessao, 0, LIMITE_PAGINA).catch((erro) => ({ erro })),
+        garantirFer().catch(() => null),
+        garantirFmt().catch(() => null),
       ]);
       if (this.destruida) return;
       if (pag.erro) throw pag.erro;
@@ -1080,11 +1164,17 @@ export class Conversa {
       }
       case 'plano':
         this.plano = { passos: Array.isArray(d.passos) ? d.passos : [] };
-        this.cabecalhoSujo(aoVivo);
+        if (aoVivo) {
+          this.planoSujo = true;
+          this.agendar();
+        }
         break;
       case 'uso':
         this.uso = d;
-        this.cabecalhoSujo(aoVivo);
+        if (aoVivo) {
+          this.usoSujo = true;
+          this.agendar();
+        }
         break;
       case 'permissao.pedida': {
         const reg = registrarPermissao(permissaoDeEvento({ ...env, sessao: this.sessao }));
@@ -1225,7 +1315,18 @@ export class Conversa {
     this.sujos.clear();
     if (this.cabSujo) {
       this.cabSujo = false;
+      this.usoSujo = false;
+      this.planoSujo = false;
       this.atualizarCabecalho();
+    } else {
+      if (this.usoSujo) {
+        this.usoSujo = false;
+        this.atualizarUso();
+      }
+      if (this.planoSujo) {
+        this.planoSujo = false;
+        this.atualizarPlano();
+      }
     }
     if (this.filaSuja) {
       this.filaSuja = false;
@@ -1284,9 +1385,17 @@ export class Conversa {
         it.elTexto = h('div.raciocinio-texto');
         el = h('details.raciocinio', h('summary', 'Raciocínio'), it.elTexto);
         break;
-      case 'ferramenta':
-        it.el = renderFerramenta(null, it, { sessao: this.sessao });
-        return it.el;
+      case 'ferramenta': {
+        const pronto = renderFerramenta(null, it, { sessao: this.sessao });
+        if (pronto) {
+          it.el = pronto;
+          return pronto;
+        }
+        el = h('details.trilha.trilha-carregando', { 'data-chamada': txt(it.dados && it.dados.chamada) });
+        it.el = el;
+        garantirFer().then(() => { if (!this.destruida && it.el === el) this.atualizarItem(it); }, () => {});
+        return el;
+      }
       case 'permissao': {
         const reg = estado.permissoes.get(it.pedido);
         el = reg ? criarCartaoPermissao(reg, 'conversa') : h('div');
@@ -1341,7 +1450,11 @@ export class Conversa {
       if (it.hora) meta.append(h('time', { datetime: it.hora }, horaCurta(it.hora)));
       limpar(el, it.texto, meta);
     } else if (it.tipo === 'prosa') {
-      renderizar(it.elProsa, it.texto);
+      if (fmtMod) fmtMod.renderizar(it.elProsa, it.texto);
+      else {
+        limpar(it.elProsa, h('p', it.texto));
+        garantirFmt().then((m) => { if (!this.destruida && it.elProsa) m.renderizar(it.elProsa, it.texto); }, () => {});
+      }
       it.elProsa.classList.toggle('ativa', !!it.ativo);
       const av = el.querySelector('.av-casulo');
       if (av) definirEstadoAvatar(av, it.ativo ? 'rodando' : 'livre', { animar: Boolean(it.ativo) });
@@ -1351,9 +1464,11 @@ export class Conversa {
       this.n3aFaz((m) => m.item(this, it));
     } else if (it.tipo === 'ferramenta') {
       const novo = renderFerramenta(el, it, { sessao: this.sessao });
-      if (novo !== el) {
+      if (novo && novo !== el) {
         el.replaceWith(novo);
         it.el = novo;
+      } else if (!novo) {
+        garantirFer().then(() => { if (!this.destruida && it.el === el) this.atualizarItem(it); }, () => {});
       }
     }
   }
@@ -1466,7 +1581,10 @@ function ponteiroFino() {
 function preencherSelect(sel, opcoes, atual, rotulo) {
   if (!opcoes.length) {
     sel.hidden = true;
-    sel.replaceChildren();
+    if (sel._assinOpcoes !== '') {
+      sel._assinOpcoes = '';
+      sel.replaceChildren();
+    }
     return;
   }
   sel.hidden = false;
@@ -1474,9 +1592,14 @@ function preencherSelect(sel, opcoes, atual, rotulo) {
   const lista = [...opcoes];
   if (atual && !valores.includes(atual)) lista.unshift({ valor: atual, nome: atual });
   if (!atual) lista.unshift({ valor: '', nome: `${rotulo}: padrão` });
-  limpar(sel, lista.map((o) => h('option', { value: o.valor }, o.nome)));
-  sel.value = atual || '';
-  sel.setAttribute('data-atual', atual || '');
+  const assin = lista.map((o) => `${o.valor}\u0001${o.nome}`).join('\u0002');
+  if (sel._assinOpcoes !== assin) {
+    sel._assinOpcoes = assin;
+    limpar(sel, lista.map((o) => h('option', { value: o.valor }, o.nome)));
+  }
+  const alvo = atual || '';
+  if (sel.value !== alvo) sel.value = alvo;
+  sel.setAttribute('data-atual', alvo);
 }
 
 export function blocoErro(e, repetir) {

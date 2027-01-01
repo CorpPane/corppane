@@ -157,8 +157,8 @@ describe('segurança M-73, busca, DOM seguro e integrações', () => {
   });
 
   test('realcarBlocosNaConversa: realça .codigo-bloco (0 B Faixa 1) e .bloco-fer .dif-tabela', async () => {
-    const { renderizar } = await import(js('formatar.js'));
-    const { blocoMudanca } = await import(js('ferramenta.js'));
+    const { renderizar } = await import(js('lazy/formatar.js'));
+    const { blocoMudanca } = await import(js('lazy/ferramenta.js'));
     const host = document.createElement('div');
     const prosa = document.createElement('div');
     prosa.className = 'prosa';

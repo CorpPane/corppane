@@ -24,7 +24,11 @@ before(async () => {
   fetchOrig = globalThis.fetch;
   E = await import(js('estado.js'));
   api = await import(js('api.js'));
-  vistas = await import(js('vistas.js'));
+  vistas = {
+    ...(await import(js('vistas.js'))),
+    ...(await import(js('lazy/vista-porti.js'))),
+    ...(await import(js('lazy/vista-conversas.js'))),
+  };
   lemb = await import(js('lazy/n3a-lembrete.js'));
   chats = await import(js('lazy/orq-conversas.js'));
   porti = await import(js('lazy/n3a-porti.js'));

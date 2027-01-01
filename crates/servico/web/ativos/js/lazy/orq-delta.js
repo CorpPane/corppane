@@ -57,33 +57,43 @@ export function aplicarDelta(base, d) {
 
 /** O que guardar depois da resposta; null = ela não serve com o que há aqui (buscar inteiro). */
 function receber(g, { status, dados, etag }) {
-  if (status === 304) return g;
+  if (status === 304) {
+    if (g) g.mudou = new Set();
+    return g;
+  }
   if (dados.delta !== true || dados.completo === true) {
     delete dados.completo;
     const versao = typeof dados.versao === 'string' ? dados.versao : '';
-    return { versao, etag: versao ? `W/"${versao}"` : etag, base: dados, vista: vistaDe(dados) };
+    const mudou = new Set(Object.keys(dados).filter((k) => k !== 'versao' && k !== 'agora' && k !== 'delta' && k !== 'completo'));
+    return { versao, etag: versao ? `W/"${versao}"` : etag, base: dados, vista: vistaDe(dados), mudou };
   }
   if (!g || !g.versao || dados.base_versao !== g.versao || typeof dados.versao !== 'string') return null;
   if (dados.sem_mudancas === true && dados.versao === g.versao) {
     g.base = { ...g.base, agora: dados.agora };
     g.vista.agora = dados.agora;
+    g.mudou = new Set();
     return g;
   }
   let base = null;
   try { base = aplicarDelta(g.base, dados); } catch { /* corpo torto: vale como dessincronia */ }
-  return base && { versao: base.versao, etag: `W/"${base.versao}"`, base, vista: vistaDe(base) };
+  if (!base) return null;
+  const mudou = new Set();
+  for (const k of Object.keys(dados.secoes || {})) mudou.add(k);
+  for (const k of dados.secoes_removidas || []) mudou.add(k);
+  for (const k of Object.keys(dados.colecoes || {})) mudou.add(k);
+  return { versao: base.versao, etag: `W/"${base.versao}"`, base, vista: vistaDe(base), mudou };
 }
 
 /** Guarda e entrega. Resposta que chega depois de outra pedida mais tarde não desfaz a mais nova. */
 function entregar(url, novo, pedido, ger) {
   const atual = guardados.get(url);
-  if (ger !== geracao) return { status: 200, dados: novo.vista };
-  if (atual && atual.pedido > pedido) return { status: 200, dados: atual.vista };
+  if (ger !== geracao) return { status: 200, dados: novo.vista, mudou: novo.mudou || new Set() };
+  if (atual && atual.pedido > pedido) return { status: 200, dados: atual.vista, mudou: atual.mudou || new Set() };
   novo.pedido = pedido;
   guardados.delete(url);
   guardados.set(url, novo);
   if (guardados.size > MAX_COMBINACOES) guardados.delete(guardados.keys().next().value);
-  return { status: 200, dados: novo.vista };
+  return { status: 200, dados: novo.vista, mudou: novo.mudou || new Set() };
 }
 
 const semBase = () => new ErroApi(0, { codigo: 'estado.delta_sem_base', mensagem: 'O servidor respondeu só a diferença de um estado que não foi pedido.' });

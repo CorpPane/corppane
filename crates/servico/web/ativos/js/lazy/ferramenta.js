@@ -1,11 +1,12 @@
-// Renderização do evento `ferramenta` (W-22, M-35, M-36, C-29).
+// Renderização do evento `ferramenta` (W-22, M-35, M-36, C-29) — módulo lazy (Faixa 2).
 // Campos de ferramenta passam pela revelação U+XXXX (W-15 item 4); sinais_texto
 // do envelope geram alerta visível.
+// Atualização incremental de <details.trilha> preserva <summary> (foco) e conteúdo expandido (seleção).
 
-import { h, botao, limpar } from './dom.js';
-import { revelarEm, segmentar, contarOcultos, textoDeTerminal, ROTULO_TIPO } from './revelar.js';
-import { ROTULO_FERRAMENTA, txt, bytes } from './util.js';
-import { api, ErroApi, mensagemAmigavel } from './api.js';
+import { h, botao, limpar } from '../dom.js';
+import { revelarEm, segmentar, contarOcultos, textoDeTerminal, ROTULO_TIPO } from '../revelar.js';
+import { ROTULO_FERRAMENTA, txt, bytes } from '../util.js';
+import { api, ErroApi, mensagemAmigavel } from '../api.js';
 
 const TIPOS_TRILHA = ['ler', 'buscar', 'pensar', 'baixar', 'mover', 'apagar', 'trocar_modo', 'outro'];
 
@@ -26,6 +27,21 @@ function revelado(sel, texto, conta) {
 function estadoFer(estado) {
   const classeLed = { pendente: 'estado-dormindo', rodando: 'estado-rodando', concluida: 'estado-livre', falhou: 'estado-erro' }[estado] || 'estado-dormindo';
   return h(`span.fer-estado.${estado || 'pendente'}`, h(`span.led.${classeLed}`, { 'aria-hidden': 'true' }), ROTULO_FERRAMENTA[estado] || txt(estado, 'Pendente'));
+}
+
+function atualizarEstadoFer(el, estado) {
+  const est = estado || 'pendente';
+  const classeLed = { pendente: 'estado-dormindo', rodando: 'estado-rodando', concluida: 'estado-livre', falhou: 'estado-erro' }[est] || 'estado-dormindo';
+  el.className = `fer-estado ${est}`;
+  const led = el.firstChild;
+  if (led && led.nodeType === 1) led.className = `led ${classeLed}`;
+  const rot = ROTULO_FERRAMENTA[est] || txt(est, 'Pendente');
+  const txtNo = el.lastChild;
+  if (txtNo && txtNo.nodeType === 3) {
+    if (txtNo.data !== rot) txtNo.data = rot;
+  } else {
+    limpar(el, h(`span.led.${classeLed}`, { 'aria-hidden': 'true' }), rot);
+  }
 }
 
 /**
@@ -67,36 +83,88 @@ function listaLocais(locais, conta) {
   return ul;
 }
 
-/** Monta (ou remonta) o elemento de uma chamada de ferramenta. */
+function assinaturaCorpoTrilha(d, env) {
+  return JSON.stringify([d.locais || null, d.conteudo || null, env.sinais_texto || null, !!env.mascarado, d.titulo || '']);
+}
+
+/** Monta (ou atualiza in-place) o elemento de uma chamada de ferramenta. */
 export function renderFerramenta(el, item, ctx) {
   const d = item.dados;
   const env = item.env || {};
   const conta = { n: 0 };
   const visual = tipoVisual(d);
   const blocos = Array.isArray(d.conteudo) ? d.conteudo : [];
-  let corpo;
+
   if (visual === 'trilha') {
-    // 1ª montagem chega com el === null (conversa.montarItem): cria o <details>
     const det = el && el.tagName === 'DETAILS' ? el : null;
     const aberto = det ? det.open : false;
-    const filhos = [
-      h('summary', estadoFer(d.estado), revelado('span.trilha-titulo', d.titulo, conta)),
+    const titStr = txt(d.titulo);
+    const estStr = txt(d.estado, 'pendente');
+    const assinCorpo = assinaturaCorpoTrilha(d, env);
+
+    if (det && det._sum && det._sum.parentNode === det) {
+      // Preserva <summary> intacto (nunca destrói foco/seleção dentro de <summary>)
+      if (det._estStr !== estStr) {
+        det._estStr = estStr;
+        atualizarEstadoFer(det._estEl, estStr);
+      }
+      if (det._titStr !== titStr) {
+        det._titStr = titStr;
+        det._titEl.replaceChildren();
+        det._titOcultos = revelarEm(det._titEl, titStr);
+      }
+      conta.n += det._titOcultos || 0;
+      // Só atualiza o corpo expandido se os dados realmente mudaram (preserva seleção interna)
+      if (det._assinCorpo !== assinCorpo) {
+        det._assinCorpo = assinCorpo;
+        const corpoNos = [
+          listaLocais(d.locais, conta),
+          ...blocos.filter((b) => b && b.tipo === 'texto').map((b) => revelado('div.raciocinio-texto.apoio', b.texto, conta)),
+          ...blocos.filter((b) => b && b.tipo === 'imagem').map((b) => h('div.apoio', `Imagem ${txt(b.mime)}${Number.isFinite(b.tamanho) ? ' · ' + bytes(b.tamanho) : ''}`)),
+          ...blocos.filter((b) => b && b.tipo === 'outro').map(() => h('div.apoio', 'Conteúdo de tipo não traduzido pelo motor.')),
+        ].filter(Boolean);
+        const notas = notasSinais(env, conta, d);
+        if (notas) corpoNos.push(notas);
+        for (const c of [...det.childNodes]) {
+          if (c !== det._sum) c.remove();
+        }
+        if (corpoNos.length) det.append(...corpoNos);
+      }
+      det.open = aberto;
+      return det;
+    }
+
+    const estEl = estadoFer(estStr);
+    const titEl = h('span.trilha-titulo');
+    const titOcultos = revelarEm(titEl, titStr);
+    conta.n += titOcultos;
+    const sum = h('summary', estEl, titEl);
+    const corpoNos = [
       listaLocais(d.locais, conta),
       ...blocos.filter((b) => b && b.tipo === 'texto').map((b) => revelado('div.raciocinio-texto.apoio', b.texto, conta)),
       ...blocos.filter((b) => b && b.tipo === 'imagem').map((b) => h('div.apoio', `Imagem ${txt(b.mime)}${Number.isFinite(b.tamanho) ? ' · ' + bytes(b.tamanho) : ''}`)),
       ...blocos.filter((b) => b && b.tipo === 'outro').map(() => h('div.apoio', 'Conteúdo de tipo não traduzido pelo motor.')),
-    ];
+    ].filter(Boolean);
     const notas = notasSinais(env, conta, d);
-    if (notas) filhos.push(notas);
-    if (!det) {
-      const novo = h('details.trilha', { 'data-chamada': d.chamada });
-      novo.append(...filhos.filter(Boolean));
-      return novo;
+    if (notas) corpoNos.push(notas);
+    const novo = det || h('details.trilha', { 'data-chamada': d.chamada });
+    novo._sum = sum;
+    novo._estEl = estEl;
+    novo._titEl = titEl;
+    novo._estStr = estStr;
+    novo._titStr = titStr;
+    novo._titOcultos = titOcultos;
+    novo._assinCorpo = assinCorpo;
+    if (det) {
+      det.open = aberto;
+      limpar(det, sum, ...corpoNos);
+      return det;
     }
-    det.open = aberto;
-    limpar(det, ...filhos);
-    return det;
+    novo.append(sum, ...corpoNos);
+    return novo;
   }
+
+  let corpo;
   if (visual === 'diff') {
     corpo = [
       h('div.bloco-fer-cab', estadoFer(d.estado), revelado('span.trilha-titulo', d.titulo, conta)),
@@ -112,6 +180,9 @@ export function renderFerramenta(el, item, ctx) {
   }
   const notas = notasSinais(env, conta, d);
   const alvo = el && el.tagName === 'DIV' ? el : h(`div.bloco-fer${visual === 'terminal' ? '.terminal' : ''}`, { 'data-chamada': d.chamada });
+  const assinBloco = JSON.stringify([visual, d.estado, d.titulo, d.locais || null, d.conteudo || null, env.sinais_texto || null, !!env.mascarado]);
+  if (alvo === el && alvo._assinBloco === assinBloco) return alvo;
+  alvo._assinBloco = assinBloco;
   limpar(alvo, ...corpo, notas ? h('div.dif-aviso', notas) : null);
   return alvo;
 }

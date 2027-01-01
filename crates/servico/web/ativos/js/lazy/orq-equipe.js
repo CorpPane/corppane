@@ -18,8 +18,16 @@ import {
 } from './muse-sugestao.js';
 import {
   garantirCss, ler, listaDe, num, T, subAbas, segmentado, avatarDe, linkConversa, vazioN3b,
-  blocoErroN3b, pode, trocarUrl, seletor, avisarOcultos, paletaDoAvatar,
+  blocoErroN3b, pode, trocarUrl, seletor, avisarOcultos, faixaOcultos, paletaDoAvatar,
 } from './n3b-base.js';
+import {
+  reconciliarLista, sincronizarSelect, atualizarSlot, capturarDetalhesAbertos, restaurarDetalhesAbertos, esquecerContainer,
+} from './dom-patch.js';
+
+const EQUIPE_CHAVES_DELTA = new Set([
+  'funcionarios', 'setores', 'startups', 'projetos', 'trocas', 'memorias', 'disputas',
+  'benchmarks', 'modelos', 'equipe', 'conversas',
+]);
 
 export const SUBVISTAS_EQUIPE = [
   ['funcionarios', 'Funcionários'],
@@ -158,6 +166,7 @@ export class VistaEquipe {
     this.filtros = { busca: '', setor: '', projeto: '', situacao: 'todos' };
     this.agrupar = 'setor';
     this.mais = null; // módulo n3b-equipe-mais.js (Modelos, Trocas, Memória)
+    this._funcCasca = null;
     this.corpo = h('div.n3b-corpo');
     this.abas = subAbas('Sub-vistas de Equipe', SUBVISTAS_EQUIPE, this.subvista, (id) => this.definirSubvista(id));
 
@@ -179,6 +188,7 @@ export class VistaEquipe {
       this.museBuscando = false;
       this.memorias = [];
       this.memoriasSituacao = 'inicial';
+      this._resetarCascaFunc();
       if (vistaVisivel(this.raiz)) this.render();
       else limpar(this.corpo);
     });
@@ -190,12 +200,23 @@ export class VistaEquipe {
       this.memorias = [];
       this.memoriasSituacao = 'inicial';
       this.filtroMem = '';
+      this._resetarCascaFunc();
       limpar(this.corpo);
     });
     // L-01: escondida, a vista não redesenha; volta a redesenhar quando a lista de máquinas,
     // conversas, áreas ou o estado do orquestrador mudam (a reserva das máquinas depende disso).
     const seVisivel = () => { if (vistaVisivel(this.raiz)) this.agendarRender(); };
-    for (const ev of ['nos-lista', 'sessoes-lista', 'areas-lista', 'orq-estado']) ouvir(ev, seVisivel);
+    for (const ev of ['nos-lista', 'sessoes-lista', 'areas-lista']) ouvir(ev, seVisivel);
+    ouvir('orq-estado', (dados) => {
+      if (!vistaVisivel(this.raiz)) return;
+      if (dados && dados.mudou instanceof Set) {
+        if (!dados.mudou.size) return;
+        let relevante = false;
+        for (const k of dados.mudou) if (EQUIPE_CHAVES_DELTA.has(k)) { relevante = true; break; }
+        if (!relevante) return;
+      }
+      this.agendarRender();
+    });
     // Estado ao vivo das sessões (LED .ag-ativo) sem refazer pedido.
     ouvir('sessao', () => { if (vistaVisivel(this.raiz) && ['funcionarios', 'organograma'].includes(this.subvista)) this.agendarRender(); });
   }
@@ -297,11 +318,21 @@ export class VistaEquipe {
       this.renderMais(sv);
       return;
     }
+    if (sv === 'funcionarios' && !(this.equipeSituacao === 'carregando' && !this.equipe) && this.equipeSituacao !== 'indisponivel' && !(this.equipeSituacao === 'erro' && !this.equipe)) {
+      this.renderFuncionarios();
+      return;
+    }
     limpar(this.corpo, this.estadoOuConteudo(() => {
       if (sv === 'organograma') return this.renderOrganograma();
       if (sv === 'setores') return this.renderSetores();
       return this.renderFuncionarios();
     }));
+  }
+
+  _resetarCascaFunc() {
+    if (this._funcCasca && this._funcCasca.gradeEl) esquecerContainer(this._funcCasca.gradeEl);
+    this._funcCasca = null;
+    this.gradeEl = null;
   }
 
   estadoOuConteudo(montar) {
@@ -312,15 +343,22 @@ export class VistaEquipe {
   }
 
   renderMais(sv) {
+    const abertos = capturarDetalhesAbertos(this.corpo);
     if (this.mais) {
       limpar(this.corpo, this.mais.renderSub(this, sv));
+      restaurarDetalhesAbertos(this.corpo, abertos);
       return;
     }
     // Memória lida aqui mesmo enquanto o módulo chega (o teste C-F6 lê o texto sem esperar import).
     limpar(this.corpo, sv === 'memoria' ? this.renderMemoriaSimples() : esqueleto(3));
+    restaurarDetalhesAbertos(this.corpo, abertos);
     import('./n3b-equipe-mais.js').then((m) => {
       this.mais = m;
-      if (this.subvista === sv && vistaVisivel(this.raiz)) limpar(this.corpo, m.renderSub(this, sv));
+      if (this.subvista === sv && vistaVisivel(this.raiz)) {
+        const ab = capturarDetalhesAbertos(this.corpo);
+        limpar(this.corpo, m.renderSub(this, sv));
+        restaurarDetalhesAbertos(this.corpo, ab);
+      }
     }).catch((e) => avisar(mensagemAmigavel(e), true));
   }
 
@@ -362,8 +400,31 @@ export class VistaEquipe {
 
   // ---------- Funcionários (W-43) ----------
 
+  _garantirCascaFunc() {
+    if (this._funcCasca) return this._funcCasca;
+    const busca = h('input.campo.func-busca', { type: 'search', placeholder: 'Nome, @, cargo, setor ou projeto', 'aria-label': 'Buscar funcionário', value: this.filtros.busca, autocomplete: 'off' });
+    busca.addEventListener('input', () => { this.filtros.busca = busca.value; this.refazerGrade(); });
+    const selSetor = seletor([['', 'Todos os setores']], this.filtros.setor, { 'aria-label': 'Filtrar por setor' });
+    selSetor.addEventListener('change', () => { this.filtros.setor = selSetor.value; this.render(); });
+    const selProj = seletor([['', 'Todos os projetos']], this.filtros.projeto, { 'aria-label': 'Filtrar por projeto' });
+    selProj.addEventListener('change', () => { this.filtros.projeto = selProj.value; this.render(); });
+    const segSlot = h('div.func-seg');
+    const btModelos = botao('Modelos prontos', { classe: 'pequeno', 'data-acao': 'modelos-prontos' }, () => this.abrirNovo({ modelos: true }));
+    const btNovo = botao('Novo funcionário', { classe: 'primario pequeno', icone: 'novo', 'data-acao': 'novo-funcionario' }, () => this.abrirNovo());
+    const barra = h('div.n3b-barra.func-barra', busca, selSetor, selProj, segSlot, btModelos, btNovo);
+    const ocultosSlot = h('div.func-ocultos-slot', { hidden: true });
+    const bannerSlot = h('div.func-banner-slot', { hidden: true });
+    const resumo = h('p.n3b-resumo', { 'aria-live': 'polite' });
+    const gradeEl = h('div.func-grade', { role: 'list' });
+    const sec = h('div.n3b-sec', ocultosSlot, barra, bannerSlot, resumo, gradeEl);
+    this._funcCasca = { sec, ocultosSlot, busca, selSetor, selProj, segSlot, btModelos, btNovo, bannerSlot, resumo, gradeEl };
+    return this._funcCasca;
+  }
+
   renderFuncionarios() {
     const eq = this.equipe || normalizarEquipe({});
+    const casca = this._garantirCascaFunc();
+    this.gradeEl = casca.gradeEl;
     const nomes = { setor: (id) => this.nomeSetor(id), projeto: (id) => this.nomeProjeto(id) };
     const reserva = !eq.funcionarios.length;
     const todos = this.funcionarios();
@@ -372,31 +433,40 @@ export class VistaEquipe {
     const trab = todos.filter((f) => estadoDoFuncionario(f.bruto).estado === 'rodando').length;
     const porTi = todos.filter((f) => estadoDoFuncionario(f.bruto).estado === 'esperando_permissao').length;
 
-    const busca = h('input.campo.func-busca', { type: 'search', placeholder: 'Nome, @, cargo, setor ou projeto', 'aria-label': 'Buscar funcionário', value: this.filtros.busca, autocomplete: 'off' });
-    busca.addEventListener('input', () => { this.filtros.busca = busca.value; this.refazerGrade(); });
-    const selSetor = seletor([['', 'Todos os setores'], ...eq.setores.map((s) => [String(s.id), s.nome])], this.filtros.setor, { 'aria-label': 'Filtrar por setor' });
-    selSetor.addEventListener('change', () => { this.filtros.setor = selSetor.value; this.render(); });
-    const selProj = seletor([['', 'Todos os projetos'], ...eq.projetos.map((p) => [String(p.id), p.nome])], this.filtros.projeto, { 'aria-label': 'Filtrar por projeto' });
-    selProj.addEventListener('change', () => { this.filtros.projeto = selProj.value; this.render(); });
-    const seg = segmentado('Situação', SITUACOES.map(([id, rot]) => [id, rot, contar(id)]), this.filtros.situacao, (id) => { this.filtros.situacao = id; this.render(); });
+    const focadoBusca = typeof document !== 'undefined' && document.activeElement === casca.busca;
+    if (!focadoBusca && casca.busca.value !== this.filtros.busca) casca.busca.value = this.filtros.busca;
+
+    sincronizarSelect(casca.selSetor, [['', 'Todos os setores'], ...eq.setores.map((s) => [String(s.id), s.nome])], this.filtros.setor);
+    sincronizarSelect(casca.selProj, [['', 'Todos os projetos'], ...eq.projetos.map((p) => [String(p.id), p.nome])], this.filtros.projeto);
+
+    const contsSeg = SITUACOES.map(([id, rot]) => [id, rot, contar(id)]);
+    const assinSeg = `${this.filtros.situacao}|${contsSeg.map(([, , n]) => n).join(',')}`;
+    atualizarSlot(casca.segSlot, assinSeg, () => {
+      limpar(casca.segSlot, segmentado('Situação', contsSeg, this.filtros.situacao, (id) => { this.filtros.situacao = id; this.render(); }));
+    });
 
     const podeCriar = pode('equipe_editar');
-    const barra = h('div.n3b-barra.func-barra', busca, selSetor, selProj, h('div.func-seg', seg),
-      podeCriar ? botao('Modelos prontos', { classe: 'pequeno', 'data-acao': 'modelos-prontos' }, () => this.abrirNovo({ modelos: true })) : null,
-      podeCriar ? botao('Novo funcionário', { classe: 'primario pequeno', icone: 'novo', 'data-acao': 'novo-funcionario' }, () => this.abrirNovo()) : null,
-    );
-    const resumo = h('p.n3b-resumo', { 'aria-live': 'polite' }, reserva && todos.length
+    casca.btModelos.hidden = !podeCriar;
+    casca.btNovo.hidden = !podeCriar;
+
+    const resumoTxt = reserva && todos.length
       ? `Nenhum funcionário cadastrado: ${todos.length} agente${todos.length === 1 ? '' : 's'} visto${todos.length === 1 ? '' : 's'} nas máquinas e conversas · ${trab} trabalhando`
-      : `${todos.length} funcionário${todos.length === 1 ? '' : 's'} · ${trab} trabalhando · ${porTi} esperando por ti`);
-    this.gradeEl = h('div.func-grade', { role: 'list' });
-    this.preencherGrade(vis);
-    const bannerMuse = deveSugerirAgenteMuse({
+      : `${todos.length} funcionário${todos.length === 1 ? '' : 's'} · ${trab} trabalhando · ${porTi} esperando por ti`;
+    if (casca.resumo.textContent !== resumoTxt) casca.resumo.textContent = resumoTxt;
+
+    const mostrarMuse = deveSugerirAgenteMuse({
       museDetectado: Boolean(this.museDisp && this.museDisp.museDetectado),
       temMuse: temAgenteMuse(eq.funcionarios),
       dispensado: sugestaoMuseDispensada(),
       podeCriar,
-    })
-      ? renderBannerSugestaoMuse({
+    });
+    casca.bannerSlot.hidden = !mostrarMuse;
+    atualizarSlot(casca.bannerSlot, mostrarMuse ? '1' : '0', () => {
+      if (!mostrarMuse) {
+        limpar(casca.bannerSlot);
+        return;
+      }
+      limpar(casca.bannerSlot, renderBannerSugestaoMuse({
         contexto: 'equipe',
         aoCriar: async ({ chave, renovarChave }) => {
           try {
@@ -409,10 +479,20 @@ export class VistaEquipe {
           }
         },
         aoDispensar: () => this.render(),
-      })
-      : null;
-    const cont = h('div.n3b-sec', barra, bannerMuse, resumo, this.gradeEl);
-    return avisarOcultos(cont, 'nos nomes ou cargos');
+      }));
+    });
+
+    this.preencherGrade(vis);
+
+    const faixaOc = faixaOcultos(casca.gradeEl, 'nos nomes ou cargos');
+    const assinOc = faixaOc ? faixaOc.textContent : '';
+    casca.ocultosSlot.hidden = !faixaOc;
+    atualizarSlot(casca.ocultosSlot, assinOc, () => limpar(casca.ocultosSlot, faixaOc));
+
+    if (casca.sec.parentNode !== this.corpo) {
+      limpar(this.corpo, casca.sec);
+    }
+    return casca.sec;
   }
 
   /** Cadastrados; se /api/orq/equipe vier vazio, a reserva com os agentes das máquinas e conversas. */
@@ -424,12 +504,32 @@ export class VistaEquipe {
   refazerGrade() {
     if (!this.gradeEl || !this.equipe) return;
     const nomes = { setor: (id) => this.nomeSetor(id), projeto: (id) => this.nomeProjeto(id) };
-    this.preencherGrade(filtrarFuncionarios(this.funcionarios(), this.filtros, nomes));
+    const todos = this.funcionarios();
+    const vis = filtrarFuncionarios(todos, this.filtros, nomes);
+    this.preencherGrade(vis);
+    if (this._funcCasca) {
+      const contar = (sit) => filtrarFuncionarios(todos, { ...this.filtros, situacao: sit }, nomes).length;
+      const contsSeg = SITUACOES.map(([id, rot]) => [id, rot, contar(id)]);
+      const assinSeg = `${this.filtros.situacao}|${contsSeg.map(([, , n]) => n).join(',')}`;
+      atualizarSlot(this._funcCasca.segSlot, assinSeg, () => {
+        limpar(this._funcCasca.segSlot, segmentado('Situação', contsSeg, this.filtros.situacao, (id) => { this.filtros.situacao = id; this.render(); }));
+      });
+    }
+  }
+
+  _assinaturaFunc(f) {
+    const vivo = estadoDoFuncionario(f.bruto);
+    const onde = [this.nomeSetor(f.setorId), this.nomeProjeto(f.projetoId)].filter(Boolean).join(' · ');
+    const pal = (f.aparencia && f.aparencia.paleta) || '';
+    const olh = (f.aparencia && f.aparencia.olhos) || '';
+    const acc = (f.aparencia && f.aparencia.acessorio) || '';
+    return `${f.nome}\0${f.cargo}\0${onde}\0${vivo.estado}\0${vivo.conversa}\0${f.motor}\0${f.modelo}\0${f.conversas}\0${pal}\0${olh}\0${acc}`;
   }
 
   preencherGrade(vis) {
     const filtrado = !!(this.filtros.busca || this.filtros.setor || this.filtros.projeto || this.filtros.situacao !== 'todos');
     if (!vis.length) {
+      esquecerContainer(this.gradeEl);
       limpar(this.gradeEl, vazioN3b(
         filtrado ? 'Ninguém com esse filtro' : 'Nenhum funcionário ainda',
         filtrado ? 'Mude a busca, o setor, o projeto ou a situação.' : 'Funcionários são agentes com cargo, setor e regras próprias. Comece por um modelo pronto.',
@@ -439,7 +539,24 @@ export class VistaEquipe {
       ));
       return;
     }
-    limpar(this.gradeEl, vis.map((f) => this.cartaoFuncionario(f)));
+    reconciliarLista(
+      this.gradeEl,
+      vis,
+      (f) => f.slug,
+      (f) => {
+        const card = this.cartaoFuncionario(f);
+        card._assinFunc = this._assinaturaFunc(f);
+        return card;
+      },
+      (card, f) => {
+        const assin = this._assinaturaFunc(f);
+        if (card._assinFunc === assin) return card;
+        const novo = this.cartaoFuncionario(f);
+        novo._assinFunc = assin;
+        if (typeof card.replaceWith === 'function') card.replaceWith(novo);
+        return novo;
+      },
+    );
   }
 
   cartaoFuncionario(f) {
