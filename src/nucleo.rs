@@ -705,9 +705,45 @@ impl Motor {
     /// (ADR-001); o agente direto quem encerra é a saída (M-53).
     pub fn sair(&self) {
         self.saindo.store(true, Ordering::SeqCst);
+        self.remover_estado_vivo();
         self.arm.lote_aberto.notify_waiters();
         self.arm.fechar_ja.notify_waiters();
         self.arm.aviso_cheio.notify_waiters();
+    }
+
+    /// Grava retrato leve e atômico (`0600`, sem segredos) em `estado-vivo.json`
+    /// na pasta de execução do motor, permitindo que vigias externos saibam se
+    /// há turnos ativos (`sessoes_rodando > 0`) antes de reiniciar o nó/container.
+    pub fn gravar_estado_vivo(&self) {
+        let sessoes = self.arm.sessoes().unwrap_or_default();
+        let abertas = sessoes.iter().filter(|s| s["estado"] != "fechada").count();
+        let rodando = sessoes
+            .iter()
+            .filter(|s| s["estado"] == "rodando" || s["estado"] == "esperando_permissao")
+            .count();
+        let acordadas = self.vivas();
+        self.gravar_estado_vivo_contadores(abertas, rodando, acordadas);
+    }
+
+    fn gravar_estado_vivo_contadores(&self, abertas: usize, rodando: usize, acordadas: usize) {
+        if self.saindo() {
+            return;
+        }
+        let corpo = json!({
+            "pid": std::process::id(),
+            "sessoes_abertas": abertas,
+            "sessoes_rodando": rodando,
+            "sessoes_acordadas": acordadas,
+            "atualizado_em": crate::armazenamento::hora_agora(),
+        });
+        if let Ok(bytes) = serde_json::to_vec(&corpo) {
+            let _ = crate::caminhos::gravar_privado(&self.pastas.estado_vivo(), &bytes);
+        }
+    }
+
+    /// Remove `estado-vivo.json` na saída limpa do motor.
+    pub fn remover_estado_vivo(&self) {
+        let _ = std::fs::remove_file(self.pastas.estado_vivo());
     }
 
     pub fn saindo(&self) -> bool {
@@ -1989,6 +2025,7 @@ impl Motor {
             .filter(|s| s["estado"] == "rodando" || s["estado"] == "esperando_permissao")
             .count();
         let acordadas = self.vivas();
+        self.gravar_estado_vivo_contadores(abertas, rodando, acordadas);
         let mut mem = processo::rss(std::process::id() as i32);
         for s in sessoes.iter() {
             let pid_ag = s["pid"].as_i64().map(|p| p as i32);
@@ -2421,6 +2458,77 @@ mod testes {
         assert!(
             pasta_anf.join("keep.txt").exists(),
             "pasta da sessão com host_ns deve ser preservada"
+        );
+        let _ = std::fs::remove_dir_all(raiz);
+    }
+
+    #[test]
+    fn gravar_estado_vivo_reflete_turnos_ativos_com_modo_0600_e_remove_na_saida() {
+        let (raiz, m) = motor_de_teste("estado-vivo");
+        let arq = m.pastas.estado_vivo();
+
+        // Sem sessões rodando: grava 0/0/0 com permissão 0600 e timestamp RFC3339.
+        m.gravar_estado_vivo();
+        let texto = std::fs::read_to_string(&arq).expect("estado-vivo.json deve existir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let modo = std::fs::metadata(&arq).unwrap().permissions().mode() & 0o777;
+            assert_eq!(modo, 0o600);
+        }
+        let v0: Value = serde_json::from_str(&texto).unwrap();
+        assert_eq!(v0["pid"], json!(std::process::id()));
+        assert_eq!(v0["sessoes_abertas"], json!(0));
+        assert_eq!(v0["sessoes_rodando"], json!(0));
+        assert_eq!(v0["sessoes_acordadas"], json!(0));
+        assert!(v0["atualizado_em"].as_str().unwrap_or("").ends_with('Z'));
+
+        // Com 1 sessão rodando, 1 esperando_permissao, 1 livre e 1 fechada:
+        // abertas = 3, rodando = 2 (P-16), acordadas = 1.
+        m.arm
+            .escrever(|t| {
+                t.sessao("s-rod", &json!({"sessao": "s-rod", "estado": "rodando"}))?;
+                t.sessao(
+                    "s-perm",
+                    &json!({"sessao": "s-perm", "estado": "esperando_permissao"}),
+                )?;
+                t.sessao("s-liv", &json!({"sessao": "s-liv", "estado": "livre"}))?;
+                t.sessao("s-fech", &json!({"sessao": "s-fech", "estado": "fechada"}))?;
+                Ok(())
+            })
+            .unwrap();
+        m.marcar_viva("s-rod", true);
+        let _ = m.no_estado(false);
+
+        let v1: Value = serde_json::from_str(&std::fs::read_to_string(&arq).unwrap()).unwrap();
+        assert_eq!(v1["sessoes_abertas"], json!(3));
+        assert_eq!(v1["sessoes_rodando"], json!(2));
+        assert_eq!(v1["sessoes_acordadas"], json!(1));
+
+        // Após encerrar os turnos (livres/dormindo), sessoes_rodando volta a 0.
+        m.arm
+            .escrever(|t| {
+                t.sessao("s-rod", &json!({"sessao": "s-rod", "estado": "livre"}))?;
+                t.sessao("s-perm", &json!({"sessao": "s-perm", "estado": "dormindo"}))?;
+                Ok(())
+            })
+            .unwrap();
+        m.gravar_estado_vivo();
+        let v2: Value = serde_json::from_str(&std::fs::read_to_string(&arq).unwrap()).unwrap();
+        assert_eq!(v2["sessoes_abertas"], json!(3));
+        assert_eq!(v2["sessoes_rodando"], json!(0));
+        assert_eq!(v2["sessoes_acordadas"], json!(1));
+
+        // Saída limpa remove o arquivo e impede recriação tardia.
+        m.sair();
+        assert!(
+            !arq.exists(),
+            "estado-vivo.json deve ser removido em sair()"
+        );
+        m.gravar_estado_vivo();
+        assert!(
+            !arq.exists(),
+            "gravar_estado_vivo nao deve recriar arquivo apos sair()"
         );
         let _ = std::fs::remove_dir_all(raiz);
     }
