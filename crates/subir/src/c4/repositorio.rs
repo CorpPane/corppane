@@ -116,6 +116,20 @@ macro_rules! impl_from_row_sqlite {
 /// Código de erro interno para falhas de persistência SQLite no repositório C4.
 pub const ERRO_REPOSITORIO_SQLITE: &str = "hospedagem.erro_persistencia";
 
+/// Restrições conferidas atomicamente dentro da transação `BEGIN IMMEDIATE` ao remover um publicado.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RestricaoRemocaoPublicado<'a> {
+    /// Quando `true`, exige publicado interno (`visibilidade == "time"`, sem `dominio_proprio`,
+    /// modos `foto`/`aovivo`) dentro da própria transação (elimina TOCTOU contra promoção
+    /// concorrente para `publico`/`senha`/domínio próprio).
+    pub somente_interno_time: bool,
+    /// Quando `Some(pessoa)`, exige `criado_por == pessoa` dentro da transação (não-admin).
+    pub criado_por: Option<&'a str>,
+}
+
+/// Código de erro canônico (`403`) quando remoção sem tela tenta apagar publicado externo/protegido.
+pub const ERRO_PUBLICADO_EXIGE_CONFIRMACAO_HUMANA: &str = "publicado.exige_confirmacao_humana";
+
 /// Código de erro canônico (`409`) para conflito otimista de ETag (`etag_base`) em `publicados`.
 pub const ERRO_PUBLICADO_ETAG_CONFLITO: &str = "publicado.etag_conflito";
 
@@ -7365,6 +7379,29 @@ impl RepositorioC4 {
         detalhe_extra: Option<&str>,
         agora_unix_s: i64,
     ) -> Result<bool, ErroC4> {
+        Ok(self
+            .remover_publicado_com_restricao(
+                slug,
+                ator_pessoa,
+                &RestricaoRemocaoPublicado::default(),
+                detalhe_extra,
+                agora_unix_s,
+            )
+            .await?
+            .is_some())
+    }
+
+    /// Igual a [`Self::remover_publicado_com_detalhe`], mas confere [`RestricaoRemocaoPublicado`]
+    /// atomicamente dentro da transação `BEGIN IMMEDIATE` (evitando TOCTOU) e devolve o `modo`
+    /// real do publicado removido (`Some(modo)` se removeu, `None` se o slug não existia).
+    pub async fn remover_publicado_com_restricao(
+        &self,
+        slug: &str,
+        ator_pessoa: &str,
+        restricao: &RestricaoRemocaoPublicado<'_>,
+        detalhe_extra: Option<&str>,
+        agora_unix_s: i64,
+    ) -> Result<Option<String>, ErroC4> {
         if !slug_formato_basico(slug, MAX_SLUG_PUBLICADO) {
             return Err(ErroC4::entrada_invalida(
                 ERRO_PUBLICADO_SLUG_INVALIDO,
@@ -7374,12 +7411,39 @@ impl RepositorioC4 {
         }
         let slug_tx = slug.to_owned();
         let ator = ator_pessoa.to_owned();
+        let somente_interno_time = restricao.somente_interno_time;
+        let criado_por_tx = restricao.criado_por.map(str::to_owned);
 
         let removido = em_transacao_imediata(&self.nucleo, move |conn| {
             Box::pin(async move {
                 let Some(mut linha) = obter_publicado_conn(&mut *conn, &slug_tx).await? else {
                     return Ok(None);
                 };
+                if let Some(ref dono) = criado_por_tx
+                    && linha.criado_por != *dono
+                {
+                    return Err(ErroC4::proibido(
+                        "acesso.proibido",
+                        "Só quem criou ou quem administra altera este publicado.",
+                    ));
+                }
+                if somente_interno_time {
+                    if matches!(linha.modo.as_str(), "docker" | "porta") {
+                        return Err(ErroC4::nao_implementado(
+                            "recurso.nao_ligado",
+                            "Remover publicado docker ou porta (desligar o processo pelo ajudante) ainda não está ligado.",
+                        ));
+                    }
+                    if !matches!(linha.modo.as_str(), "foto" | "aovivo")
+                        || linha.visibilidade != "time"
+                        || linha.dominio_proprio.is_some()
+                    {
+                        return Err(ErroC4::proibido(
+                            ERRO_PUBLICADO_EXIGE_CONFIRMACAO_HUMANA,
+                            "Publicados públicos, com senha ou com domínio próprio exigem confirmação humana (Nível 3) pela tela.",
+                        ));
+                    }
+                }
 
                 sqlx::query(
                     "UPDATE apps_sessoes SET revogada_em = ?1 \
@@ -7427,7 +7491,7 @@ impl RepositorioC4 {
         .await?;
 
         let Some(modo) = removido else {
-            return Ok(false);
+            return Ok(None);
         };
         let detalhe = match detalhe_extra.map(str::trim).filter(|s| !s.is_empty()) {
             Some(extra) => format!("modo={modo} {extra}"),
@@ -7442,7 +7506,7 @@ impl RepositorioC4 {
             agora_unix_s,
         )
         .await?;
-        Ok(true)
+        Ok(Some(modo))
     }
 
     /// Liga (`ativo`) ou desliga (`desligado`) um publicado de cópia (`POST

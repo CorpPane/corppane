@@ -194,9 +194,10 @@ use nucleo_subir::c4::publicados::{
 };
 use nucleo_subir::c4::repositorio::{
     AlteracaoPublicado, AppHospedadoLinha, AppManualLinha, AtalhoAppLinha,
-    ERRO_PUBLICADO_ETAG_CONFLITO, EntradaAppHospedado, EntradaCriarPublicado, EntradaEmitirBilhete,
-    EntradaHospedagemConfig, EntradaIniciarPublicacaoApp, HospedagemConfigLinha, OrigemBilhete,
-    PublicacaoAppLinha, PublicadoLinha,
+    ERRO_PUBLICADO_ETAG_CONFLITO, ERRO_PUBLICADO_EXIGE_CONFIRMACAO_HUMANA, EntradaAppHospedado,
+    EntradaCriarPublicado, EntradaEmitirBilhete, EntradaHospedagemConfig,
+    EntradaIniciarPublicacaoApp, HospedagemConfigLinha, OrigemBilhete, PublicacaoAppLinha,
+    PublicadoLinha, RestricaoRemocaoPublicado,
 };
 use nucleo_subir::c4::{ERRO_ACESSO_SOMENTE_APPS, ERRO_PUBLICADO_REPUBLICAR_SO_FOTO};
 #[cfg(unix)]
@@ -5819,7 +5820,15 @@ async fn efeito_remover_publicado(
         )
         .await?;
     }
-    efetivar_remocao_publicado(srv, nucleo, ator, atual, None).await?;
+    efetivar_remocao_publicado(
+        srv,
+        nucleo,
+        ator,
+        atual,
+        &RestricaoRemocaoPublicado::default(),
+        None,
+    )
+    .await?;
     Ok(json_resp(
         StatusCode::OK,
         json!({ "ok": true, "slug": atual.slug, "removido": true }),
@@ -5836,25 +5845,32 @@ async fn efetivar_remocao_publicado(
     nucleo: &NucleoDominio,
     ator: &Ator,
     atual: &PublicadoLinha,
+    restricao: &RestricaoRemocaoPublicado<'_>,
     origem_auditoria: Option<&str>,
 ) -> Result<(), ErroApi> {
     let agora = agora_s();
-    let removido = match nucleo
+    let modo_removido = match nucleo
         .c4
-        .remover_publicado_com_detalhe(&atual.slug, &ator.pessoa, origem_auditoria, agora)
+        .remover_publicado_com_restricao(&atual.slug, &ator.pessoa, restricao, origem_auditoria, agora)
         .await
     {
-        Ok(r) => r,
+        Ok(Some(modo)) => modo,
+        Ok(None) => return Err(ErroApi::nao_encontrado("Publicado não encontrado.")),
+        Err(e) if matches!(e.status, 400 | 403 | 404 | 409 | 422 | 501) => {
+            return Err(erro_c4(e));
+        }
         Err(e) => {
-            auditoria_pos_commit(srv, nucleo, ator, atual, origem_auditoria, agora, e).await?
+            let ok = auditoria_pos_commit(srv, nucleo, ator, atual, origem_auditoria, agora, e)
+                .await?;
+            if !ok {
+                return Err(ErroApi::nao_encontrado("Publicado não encontrado."));
+            }
+            atual.modo.clone()
         }
     };
-    if !removido {
-        return Err(ErroApi::nao_encontrado("Publicado não encontrado."));
-    }
     crate::i2_manutencao::cutucar_dreno(srv);
     crate::c4_ponte::invalidar_dominios();
-    if atual.modo == "foto" {
+    if modo_removido == "foto" {
         // PUB-07: tira a cópia privada (nunca a origem na área).
         crate::c4_estatico::apagar_fotos(srv, &atual.slug).await;
     }
@@ -5870,15 +5886,19 @@ fn exigir_publicado_removivel_sem_tela(atual: &PublicadoLinha) -> Result<(), Err
             "Remover publicado docker ou porta (desligar o processo pelo ajudante)",
         ));
     }
-    if atual.visibilidade != "time" || atual.dominio_proprio.is_some() {
+    if !matches!(atual.modo.as_str(), "foto" | "aovivo")
+        || atual.visibilidade != "time"
+        || atual.dominio_proprio.is_some()
+    {
         return Err(ErroApi::novo(
             403,
-            "publicado.exige_confirmacao_humana",
+            ERRO_PUBLICADO_EXIGE_CONFIRMACAO_HUMANA,
             "Publicados públicos, com senha ou com domínio próprio exigem confirmação humana (Nível 3) pela tela.",
             false,
         )
         .com_detalhes(json!({
             "slug": atual.slug,
+            "modo": atual.modo,
             "visibilidade": atual.visibilidade,
             "dominio_proprio": atual.dominio_proprio,
         })));
@@ -5908,11 +5928,16 @@ pub(crate) async fn remover_publicado_pelo_operador(
             "arquivos_area_preservados": true,
         }));
     }
+    let restricao = RestricaoRemocaoPublicado {
+        somente_interno_time: true,
+        criado_por: None,
+    };
     efetivar_remocao_publicado(
         srv,
         nucleo,
         ator,
         &atual,
+        &restricao,
         Some(&format!("via={}", crate::operador_local::ORIGEM)),
     )
     .await?;
@@ -6760,6 +6785,16 @@ impl nucleo_mcp::mcp::PortaFerramentaMcp for PortaPublicadosMcp {
                     .to_string())
                 }
                 "apagar" => {
+                    let agora_ms = crate::nucleo::agora_ms();
+                    if nucleo
+                        .codemode
+                        .conversa_contaminada_agora(ctx.conversa_id, agora_ms)
+                        .await
+                    {
+                        return Err(Recusa::proibido(
+                            "publicado.conversa_contaminada: A conversa leu dado externo recentemente; apagar publicado via orq_publicados foi bloqueado (trava A4).",
+                        ));
+                    }
                     let slug_raw = obj
                         .get("slug")
                         .and_then(Value::as_str)
@@ -6774,10 +6809,21 @@ impl nucleo_mcp::mcp::PortaFerramentaMcp for PortaPublicadosMcp {
                         .map_err(erro_api_publicado_para_recusa)?;
                     exigir_publicado_removivel_sem_tela(&atual)
                         .map_err(erro_api_publicado_para_recusa)?;
+                    let restricao = RestricaoRemocaoPublicado {
+                        somente_interno_time: true,
+                        criado_por: (!ator.admin()).then_some(ator.pessoa.as_str()),
+                    };
                     let origem = format!("via=mcp conversa={}", ctx.conversa_id);
-                    efetivar_remocao_publicado(&srv, nucleo, &ator, &atual, Some(&origem))
-                        .await
-                        .map_err(erro_api_publicado_para_recusa)?;
+                    efetivar_remocao_publicado(
+                        &srv,
+                        nucleo,
+                        &ator,
+                        &atual,
+                        &restricao,
+                        Some(&origem),
+                    )
+                    .await
+                    .map_err(erro_api_publicado_para_recusa)?;
                     Ok(json!({
                         "ok": true,
                         "slug": atual.slug,

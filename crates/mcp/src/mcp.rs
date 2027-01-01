@@ -4516,19 +4516,30 @@ fn validar_args_publicados_mcp(args: &Map<String, Value>) -> Result<(), Recusa> 
             )));
         }
     }
-    if let Some(v) = args.get("slug")
-        && !v.is_string()
-    {
-        return Err(Recusa::entrada_invalida(
-            "Campo \"slug\" em publicados deve ser texto.",
-        ));
+    if let Some(v) = args.get("slug") {
+        let Some(s) = v.as_str() else {
+            return Err(Recusa::entrada_invalida(
+                "Campo \"slug\" em publicados deve ser texto.",
+            ));
+        };
+        let t = s.trim();
+        if t.is_empty() || t.len() > 32 {
+            return Err(Recusa::entrada_invalida(
+                "Campo \"slug\" em publicados deve ter de 1 a 32 caracteres.",
+            ));
+        }
     }
-    if let Some(v) = args.get("area")
-        && !v.is_string()
-    {
-        return Err(Recusa::entrada_invalida(
-            "Campo \"area\" em publicados deve ser texto.",
-        ));
+    if let Some(v) = args.get("area") {
+        let Some(s) = v.as_str() else {
+            return Err(Recusa::entrada_invalida(
+                "Campo \"area\" em publicados deve ser texto.",
+            ));
+        };
+        if s.trim().len() > 64 {
+            return Err(Recusa::entrada_invalida(
+                "Campo \"area\" em publicados deve ter no máximo 64 caracteres.",
+            ));
+        }
     }
     let acao = args
         .get("acao")

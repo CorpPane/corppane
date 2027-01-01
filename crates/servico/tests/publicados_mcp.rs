@@ -19,7 +19,7 @@
 mod i2_comum;
 
 use i2_comum::{Ambiente, DOMINIO_APPS, TOK_ANA, acao, bearer, origem, pedir, subir};
-use nucleo_subir::c4::repositorio::EntradaHospedagemConfig;
+use nucleo_subir::c4::repositorio::{EntradaHospedagemConfig, RestricaoRemocaoPublicado};
 use serde_json::{Value, json};
 use servico::nucleo::estado::RegistroTokenMcp;
 use servico::operador_local as cli;
@@ -381,6 +381,72 @@ async fn mcp_publicados_lista_e_apaga_time_sem_confirmacao_e_preserva_area() {
     assert!(erro, "publicado com dominio_proprio deveria ser recusado: {txt}");
     assert!(txt.contains("publicado.exige_confirmacao_humana"), "{txt}");
     assert!(a.nucleo.c4.obter_publicado("com-dominio").await.unwrap().is_some());
+
+    // 8. Conversa contaminada por dado externo (trava A4) bloqueia apagar direto via MCP, mantendo listar.
+    criar_publicado_ana(&a, "barrado-a4", "aovivo", "time").await;
+    let agora_ms = servico::nucleo::agora_ms();
+    a.nucleo
+        .codemode
+        .registrar_contaminacao_externa("ana@exemplo.invalid", conv_ana, "proxies:requisitar", agora_ms)
+        .await;
+    let (erro_ls, txt_ls) = chamar_mcp_tool(
+        &a,
+        tok_ana,
+        "orq_publicados",
+        json!({ "acao": "listar", "slug": "barrado-a4" }),
+    )
+    .await;
+    assert!(!erro_ls, "listar deveria seguir permitido após contaminação: {txt_ls}");
+    let (erro_a4, txt_a4) = chamar_mcp_tool(
+        &a,
+        tok_ana,
+        "orq_publicados",
+        json!({ "acao": "apagar", "slug": "barrado-a4" }),
+    )
+    .await;
+    assert!(erro_a4, "apagar direto via MCP deveria ser bloqueado na conversa contaminada: {txt_a4}");
+    assert!(txt_a4.contains("publicado.conversa_contaminada"), "{txt_a4}");
+    assert!(a.nucleo.c4.obter_publicado("barrado-a4").await.unwrap().is_some());
+
+    // 9. Proteção atômica contra TOCTOU dentro de BEGIN IMMEDIATE no RepositorioC4:
+    // mesmo pulando a pré-checagem da rota, `remover_publicado_com_restricao` recusa publico/senha/domínio
+    // e dono divergente sem apagar a linha.
+    let err_toctou_pub = a
+        .nucleo
+        .c4
+        .remover_publicado_com_restricao(
+            "pagina-publica",
+            "adm",
+            &RestricaoRemocaoPublicado {
+                somente_interno_time: true,
+                criado_por: None,
+            },
+            Some("via=teste-toctou"),
+            agora,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_toctou_pub.status, 403);
+    assert_eq!(err_toctou_pub.codigo, "publicado.exige_confirmacao_humana");
+    assert!(a.nucleo.c4.obter_publicado("pagina-publica").await.unwrap().is_some());
+
+    let err_toctou_dono = a
+        .nucleo
+        .c4
+        .remover_publicado_com_restricao(
+            "barrado-a4",
+            "bob",
+            &RestricaoRemocaoPublicado {
+                somente_interno_time: true,
+                criado_por: Some("bob"),
+            },
+            Some("via=teste-toctou"),
+            agora,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_toctou_dono.status, 403);
+    assert!(a.nucleo.c4.obter_publicado("barrado-a4").await.unwrap().is_some());
 }
 
 #[tokio::test]
@@ -457,6 +523,15 @@ async fn codemode_e_operador_local_apagam_publicado_interno() {
     assert_eq!(real["ok"], true, "{real}");
     assert_eq!(real["resultado"]["removido"], true);
     assert!(a.nucleo.c4.obter_publicado("via-operador").await.unwrap().is_none());
+    let aud_op: String = sqlx::query_scalar(
+        "SELECT detalhe FROM registro \
+          WHERE via = 'c4.publicado' AND acao = 'publicado.remover' AND alvo = 'via-operador' \
+          ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&a.nucleo.bancos.eventos.pool)
+    .await
+    .unwrap();
+    assert!(aud_op.contains("via=operador_local"), "{aud_op}");
 
     let recusa_pub = cli::pedir(
         &soquete,

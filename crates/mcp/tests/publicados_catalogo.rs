@@ -128,6 +128,31 @@ async fn validacao_de_argumentos_e_despacho_de_orq_publicados() {
         .await
         .unwrap_err();
     assert_eq!(err.status, 400);
+
+    // Slug vazio ou >32 chars e area >64 chars -> erro 400 antes da porta.
+    let err = srv
+        .chamar_ferramenta(&c, "publicados", json!({ "acao": "listar", "slug": "" }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 400);
+    let err = srv
+        .chamar_ferramenta(
+            &c,
+            "publicados",
+            json!({ "acao": "listar", "slug": "a".repeat(33) }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 400);
+    let err = srv
+        .chamar_ferramenta(
+            &c,
+            "publicados",
+            json!({ "acao": "listar", "area": "a".repeat(65) }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.status, 400);
     assert!(porta.chamadas.lock().unwrap().is_empty());
 
     // Listar e apagar válidos passam para a porta.
