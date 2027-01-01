@@ -475,6 +475,110 @@ test('Playwright: content-overlay.js (Achado 1: Shadow DOM closed, só isTrusted
   const msgsAposRetomar = await page.evaluate(() => [...window.__ORQ_OVERLAY_MSGS__]);
   assert.deepEqual(msgsAposRetomar.map((m) => m.tipo), ['ORQ_PAUSAR']);
 
+  // 5. Estado ajuda (v0.5.7): auto-expande mesmo se estava recolhido, exibe texto completo sem ellipsis,
+  // mostra botão "Já fiz" (exigindo isTrusted) e mantém 0 overflow horizontal em 390 px
+  const faseAjuda = await page.evaluate(() => {
+    window.__ORQ_OVERLAY_MSGS__.length = 0;
+    const sr = window.__ORQ_SHADOW_TESTE__;
+    const dock = sr.querySelector('.dock');
+    // Simula que a pessoa tinha recolhido antes
+    const btnOcultar = [...sr.querySelectorAll('button')].find((b) => b.textContent === 'Ocultar');
+    dock.setAttribute('data-recolhido', '1');
+    const instrucaoLonga =
+      'Faça login no portal com gov.br (certificado digital A1), selecione o perfil de Procuração e clique em Continuar para prosseguir.';
+    for (const fn of window.__ORQ_OUVINTES__) {
+      fn(
+        {
+          tipo: 'ORQ_OVERLAY_ATUALIZAR',
+          estado: 'ajuda',
+          acao: 'ajuda',
+          titulo: 'Sua ação é necessária nesta aba',
+          contexto: instrucaoLonga,
+          detalhe: 'Quando terminar, clique em "Já fiz" aqui ou no painel lateral.',
+        },
+        {},
+        () => {},
+      );
+    }
+    const sub = sr.querySelector('.subtitulo');
+    const btnJaFiz = sr.querySelector('button.confirmar');
+    // Clique sintético deve ser ignorado
+    btnJaFiz.click();
+    const msgsSintetico = [...window.__ORQ_OVERLAY_MSGS__];
+    const rJaFiz = btnJaFiz.getBoundingClientRect();
+    return {
+      recolhidoDepois: dock.getAttribute('data-recolhido'),
+      estadoDock: dock.getAttribute('data-estado'),
+      textoSubtitulo: sub.textContent,
+      jaFizVisivel: !btnJaFiz.hidden && rJaFiz.width > 0 && rJaFiz.height >= 36,
+      msgsSintetico,
+      overflowX: document.documentElement.scrollWidth - window.innerWidth,
+      posJaFiz: { x: rJaFiz.left + rJaFiz.width / 2, y: rJaFiz.top + rJaFiz.height / 2 },
+      btnOcultarExiste: Boolean(btnOcultar),
+    };
+  });
+  assert.equal(faseAjuda.estadoDock, 'ajuda');
+  assert.match(faseAjuda.textoSubtitulo, /certificado digital A1.*Continuar para prosseguir/);
+  assert.equal(faseAjuda.jaFizVisivel, true, 'Botão Já fiz deve aparecer visível no modo ajuda');
+  assert.deepEqual(faseAjuda.msgsSintetico, [], 'Clique sintético em Já fiz deve ser ignorado');
+  assert.equal(faseAjuda.overflowX, 0, 'Overlay em ajuda não pode causar overflow em 390 px');
+
+  await page.mouse.click(faseAjuda.posJaFiz.x, faseAjuda.posJaFiz.y);
+  const msgsJaFiz = await page.evaluate(() => [...window.__ORQ_OVERLAY_MSGS__]);
+  assert.deepEqual(msgsJaFiz.map((m) => m.tipo), ['ORQ_LIMPAR_AJUDA']);
+
+  // 6. Estado aprovação: NÃO exibe botão "Já fiz" (aprovação continua exclusiva do Side Panel)
+  const faseAprov = await page.evaluate(() => {
+    for (const fn of window.__ORQ_OUVINTES__) {
+      fn(
+        {
+          tipo: 'ORQ_OVERLAY_ATUALIZAR',
+          estado: 'ajuda',
+          acao: 'aprovacao',
+          titulo: 'Aprovação necessária',
+          contexto: 'Aprovação pendente (web.whatsapp.com): Clicando em "Enviar" — clique no ícone CorpPane para aprovar.',
+        },
+        {},
+        () => {},
+      );
+    }
+    const sr = window.__ORQ_SHADOW_TESTE__;
+    return {
+      jaFizHidden: sr.querySelector('button.confirmar').hidden,
+      selo: sr.querySelector('.selo').textContent,
+    };
+  });
+  assert.equal(faseAprov.jaFizHidden, true, 'Modo aprovação nunca pode exibir botão Já fiz na aba');
+  assert.equal(faseAprov.selo, 'Aprovação');
+
+  // 7. Trilha de passos em executando/concluido sem overflow
+  const faseTrilha = await page.evaluate(() => {
+    for (const fn of window.__ORQ_OUVINTES__) {
+      fn(
+        {
+          tipo: 'ORQ_OVERLAY_ATUALIZAR',
+          estado: 'concluido',
+          acao: 'clicar',
+          titulo: 'CorpPane pronto',
+          contexto: 'Clique em "Gerar DARF" concluído',
+          passos: ['Página carregada', 'Conteúdo lido', 'Clique em "Gerar DARF"'],
+        },
+        {},
+        () => {},
+      );
+    }
+    const sr = window.__ORQ_SHADOW_TESTE__;
+    const trilha = sr.querySelector('.trilha');
+    return {
+      trilhaVisivel: !trilha.hidden,
+      trilhaTexto: trilha.textContent,
+      overflowX: document.documentElement.scrollWidth - window.innerWidth,
+    };
+  });
+  assert.equal(faseTrilha.trilhaVisivel, true);
+  assert.match(faseTrilha.trilhaTexto, /Feito:.*Página carregada → Conteúdo lido → Clique em "Gerar DARF"/);
+  assert.equal(faseTrilha.overflowX, 0);
+
   assert.deepEqual(erros, []);
   await ctx.close();
 });

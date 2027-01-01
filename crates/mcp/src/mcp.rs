@@ -2056,6 +2056,7 @@ pub fn catalogo_26_ferramentas(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
                     }),
                     json!({
                         "motivo": { "type": "string", "maxLength": 500 },
+                        "contexto": { "type": "string", "maxLength": 240 },
                         "dominios": { "type": "array", "maxItems": 10, "items": { "type": "string", "maxLength": 120 } },
                         "codigo": { "type": "string", "maxLength": 8000 },
                         "operacao": { "type": "string", "enum": OPERACOES_MUSE },
@@ -3906,6 +3907,11 @@ impl ServidorMcp {
                 if let Some(ref chr) = self.servicos.chrome {
                     let pessoa = ctx.pessoa_chat();
                     let sessao_alvo = args_obj.get("sessao").and_then(Value::as_str);
+                    let contexto_acao = args_obj
+                        .get("contexto")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
                     if acao == "preencher_cofre" {
                         if args_obj.contains_key("valor_cofre")
                             || args_obj.contains_key("campos_cofre")
@@ -3963,7 +3969,7 @@ impl ServidorMcp {
                                 &pessoa,
                                 sessao_alvo,
                                 Some(ctx.conversa_id),
-                                None,
+                                contexto_acao,
                                 &resolvida.chave,
                                 resolvida.campos,
                                 campo,
@@ -3988,7 +3994,7 @@ impl ServidorMcp {
                             args.clone(),
                             sessao_alvo,
                             Some(ctx.conversa_id),
-                            None,
+                            contexto_acao,
                         )
                         .await?;
                     if let Some(cercado) = resp.texto_cercado {
