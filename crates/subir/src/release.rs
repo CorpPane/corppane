@@ -20,6 +20,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use nucleo_agenda::agendados::{AvisoSinoAgenda, PessoaAgenda, corta_utf8};
+use nucleo_arquivos_eventos::texto::sem_acento_minusculo;
 use nucleo_fundacao::Recusa;
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
@@ -38,6 +39,15 @@ pub const ENTREGA_OCUPA: &[&str] = &["aprovada", "subindo"];
 
 pub const SO_PELO_SERVIDOR: &str =
     "Aprovada fora da tela autenticada: só sai pelo servidor, nunca como ordem direta da pessoa.";
+
+fn espera_cita_subida(espera: &str) -> bool {
+    let norm = sem_acento_minusculo(espera);
+    norm.contains("subir")
+        || norm.contains("suba")
+        || norm.contains("subida")
+        || norm.contains("deploy")
+        || norm.contains("entrega")
+}
 
 pub const TEXTO_DECLARAR: &str = "Declare esta entrega na fila de subidas informando produto, repo, branch, sha, muda, alvo e sobe.";
 
@@ -194,6 +204,8 @@ pub struct ResultadoSubidaChat {
     pub entrega: i64,
     pub estado: String,
     pub devolver: Option<PedidoDevolucaoPendente>,
+    #[serde(skip_serializing, default)]
+    pub conversa_dona: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1658,6 +1670,8 @@ impl ServicoSubida {
                 agora_ms,
             )
             .await;
+            self.sincronizar_conversa_dona_apos_entrega(&p.email, e.conversa_id, true, agora_ms)
+                .await;
         }
 
         if situacao == "no_ar" {
@@ -1697,6 +1711,7 @@ impl ServicoSubida {
             entrega: e.id,
             estado: situacao.to_owned(),
             devolver,
+            conversa_dona: e.conversa_id,
         })
     }
 
@@ -1828,6 +1843,8 @@ impl ServicoSubida {
             agora_ms,
         )
         .await?;
+        self.sincronizar_conversa_dona_apos_entrega(&p.email, e.conversa_id, false, agora_ms)
+            .await;
         Ok(())
     }
 
@@ -1898,7 +1915,7 @@ impl ServicoSubida {
 
         sqlx::query(
             "UPDATE conversas SET situacao = 'trabalhando', situacao_em = ?, situacao_de = 'app', \
-             espera = '', ultima_atividade = ?, atualizado_em = ? WHERE id = ?",
+             espera = '', pede_subir = '', ultima_atividade = ?, atualizado_em = ? WHERE id = ?",
         )
         .bind(agora_ms)
         .bind(agora_ms)
@@ -2249,6 +2266,7 @@ impl ServicoSubida {
             agora_ms,
         )
         .await?;
+        let mut convs_vistas = HashSet::new();
         for e in &lista {
             self.anotar(
                 &p.email,
@@ -2266,6 +2284,15 @@ impl ServicoSubida {
                 agora_ms,
             )
             .await?;
+            if convs_vistas.insert(e.conversa_id) {
+                self.sincronizar_conversa_dona_apos_entrega(
+                    &p.email,
+                    e.conversa_id,
+                    false,
+                    agora_ms,
+                )
+                .await;
+            }
         }
         Ok(lote_id)
     }
@@ -2354,18 +2381,27 @@ impl ServicoSubida {
         let mut pegas = Vec::with_capacity(pegas_rows.len());
         let mut todas_auto = true;
         let mut primeira_conv_id = 0_i64;
+        let mut convs_dona = HashSet::new();
         for (idx, r) in pegas_rows.iter().enumerate() {
             let id: i64 = r.try_get("id").unwrap_or(0);
             let branch: String = r.try_get("branch").unwrap_or_default();
             let sha: String = r.try_get("sha").unwrap_or_default();
             let estado_de: String = r.try_get("estado_de").unwrap_or_default();
+            let cid: i64 = r.try_get("conversa_id").unwrap_or(0);
             if idx == 0 {
-                primeira_conv_id = r.try_get("conversa_id").unwrap_or(0);
+                primeira_conv_id = cid;
+            }
+            if cid > 0 {
+                convs_dona.insert(cid);
             }
             if estado_de != "auto" {
                 todas_auto = false;
             }
             pegas.push((id, branch, sha));
+        }
+        for cid in convs_dona {
+            self.sincronizar_conversa_dona_apos_entrega(&p.email, cid, false, agora_ms)
+                .await;
         }
 
         let ids_str: Vec<String> = pegas.iter().map(|(id, _, _)| id.to_string()).collect();
@@ -2847,25 +2883,145 @@ impl ServicoSubida {
             agora_ms,
         )
         .await?;
-        if fechar_fiscais && matches!(acao, AcaoMudarEntrega::NoAr | AcaoMudarEntrega::Dispensar) {
-            let novo_est = if acao == AcaoMudarEntrega::NoAr {
-                "no_ar"
-            } else {
-                "retirada"
-            };
-            let resp_txt = format!("Entrega #{id} encerrada ({novo_est}).");
-            let _ = crate::fiscal_subidas::fechar_duvidas_fiscais_obsoletas(
-                &self.db,
-                &p.email,
-                &[id],
-                &resp_txt,
-                p.via_efetiva(),
-                &resp_txt,
-                agora_ms,
-            )
-            .await;
+        if matches!(acao, AcaoMudarEntrega::NoAr | AcaoMudarEntrega::Dispensar) {
+            if fechar_fiscais {
+                let novo_est = if acao == AcaoMudarEntrega::NoAr {
+                    "no_ar"
+                } else {
+                    "retirada"
+                };
+                let resp_txt = format!("Entrega #{id} encerrada ({novo_est}).");
+                let _ = crate::fiscal_subidas::fechar_duvidas_fiscais_obsoletas(
+                    &self.db,
+                    &p.email,
+                    &[id],
+                    &resp_txt,
+                    p.via_efetiva(),
+                    &resp_txt,
+                    agora_ms,
+                )
+                .await;
+            }
+            self.sincronizar_conversa_dona_apos_entrega(&p.email, e.conversa_id, true, agora_ms)
+                .await;
         }
         Ok(())
+    }
+
+    /// Atualiza a conversa dona quando suas entregas saem de `pronta` (aprovada/subindo) ou
+    /// encerram (`no_ar`/`retirada`), impedindo que a conversa continue presa em "Esperando teu ok"
+    /// depois que a pessoa aprovou ou a entrega já subiu.
+    async fn sincronizar_conversa_dona_apos_entrega(
+        &self,
+        email: &str,
+        conversa_id: i64,
+        encerrada: bool,
+        agora_ms: i64,
+    ) {
+        if conversa_id <= 0 {
+            return;
+        }
+        let Ok(Some(row)) = sqlx::query(
+            "SELECT estado, situacao, situacao_de, espera, pede_subir, rodando, \
+                    EXISTS (SELECT 1 FROM duvidas d WHERE d.email = conversas.email \
+                            AND d.conversa_id = conversas.id AND d.estado = 'aberta') AS tem_duv, \
+                    EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = conversas.id \
+                            AND e.estado = 'pronta') AS tem_pronta, \
+                    EXISTS (SELECT 1 FROM entregas e WHERE e.conversa_id = conversas.id \
+                            AND e.estado IN ('pronta', 'aprovada', 'subindo', 'falhou')) AS tem_aberta, \
+                    EXISTS (SELECT 1 FROM conversas f WHERE f.email = conversas.email \
+                            AND f.mae_id = conversas.id AND f.estado = 'ativa' \
+                            AND f.situacao NOT IN ('concluida', 'parada', 'parou')) AS tem_filha \
+             FROM conversas WHERE id = ?1 AND email = ?2",
+        )
+        .bind(conversa_id)
+        .bind(email)
+        .fetch_optional(&self.db)
+        .await
+        else {
+            return;
+        };
+
+        let estado: String = row.try_get("estado").unwrap_or_default();
+        if estado != "ativa" {
+            return;
+        }
+        let situacao: String = row.try_get("situacao").unwrap_or_default();
+        let situacao_de: String = row.try_get("situacao_de").unwrap_or_default();
+        let espera: String = row.try_get("espera").unwrap_or_default();
+        let pede_subir: String = row.try_get("pede_subir").unwrap_or_default();
+        let rodando: i64 = row.try_get("rodando").unwrap_or(0);
+        let tem_duv: bool = row.try_get::<i64, _>("tem_duv").unwrap_or(0) > 0;
+        let tem_pronta: bool = row.try_get::<i64, _>("tem_pronta").unwrap_or(0) > 0;
+        let tem_aberta: bool = row.try_get::<i64, _>("tem_aberta").unwrap_or(0) > 0;
+        let tem_filha: bool = row.try_get::<i64, _>("tem_filha").unwrap_or(0) > 0;
+        let cita_subida = !pede_subir.trim().is_empty() || espera_cita_subida(&espera);
+
+        if encerrada {
+            if tem_aberta {
+                return;
+            }
+            if tem_duv {
+                if !pede_subir.trim().is_empty() {
+                    let _ = sqlx::query(
+                        "UPDATE conversas SET pede_subir = '', atualizado_em = ?1 \
+                         WHERE id = ?2 AND email = ?3",
+                    )
+                    .bind(agora_ms)
+                    .bind(conversa_id)
+                    .bind(email)
+                    .execute(&self.db)
+                    .await;
+                }
+                return;
+            }
+            let deve_concluir = (situacao == "esperando" && cita_subida)
+                || (situacao == "trabalhando"
+                    && situacao_de == "app"
+                    && espera.trim().is_empty()
+                    && rodando == 0
+                    && !tem_filha);
+            if deve_concluir {
+                let _ = sqlx::query(
+                    "UPDATE conversas SET situacao = 'concluida', situacao_em = ?1, \
+                     situacao_de = 'app', espera = '', pede_subir = '', escopo = '', \
+                     atualizado_em = ?1 WHERE id = ?2 AND email = ?3",
+                )
+                .bind(agora_ms)
+                .bind(conversa_id)
+                .bind(email)
+                .execute(&self.db)
+                .await;
+            } else if !pede_subir.trim().is_empty() {
+                let _ = sqlx::query(
+                    "UPDATE conversas SET pede_subir = '', atualizado_em = ?1 \
+                     WHERE id = ?2 AND email = ?3",
+                )
+                .bind(agora_ms)
+                .bind(conversa_id)
+                .bind(email)
+                .execute(&self.db)
+                .await;
+            }
+            return;
+        }
+
+        // Entrega foi aprovada / entrou em lote / está subindo: não espera mais ok da pessoa.
+        if tem_pronta || tem_duv {
+            return;
+        }
+        if situacao == "esperando" && cita_subida {
+            let _ = sqlx::query(
+                "UPDATE conversas SET situacao = 'trabalhando', situacao_em = ?1, \
+                 situacao_de = 'app', espera = '', pede_subir = '', atualizado_em = ?1 \
+                 WHERE id = ?2 AND email = ?3",
+            )
+            .bind(agora_ms)
+            .bind(conversa_id)
+            .bind(email)
+            .execute(&self.db)
+            .await;
+        }
     }
 
     /// Pede pela aba Subir que uma conversa declare a entrega (exige `tela_com_login` + cooldown CAS).

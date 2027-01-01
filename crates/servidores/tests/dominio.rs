@@ -4000,3 +4000,289 @@ async fn teste_cf_access_token_persistencia_triggers_teardown_e_retrocompat() ->
 
     Ok(())
 }
+
+#[tokio::test]
+async fn teste_acesso_livre_agentes_nivel_efetivo_e_aprovacao_s24() -> Res {
+    let amb = criar_ambiente_ssh().await?;
+
+    sqlx::query(
+        "INSERT INTO funcionarios (id, slug, nome, papel, criado_em, atualizado_em) \
+         VALUES (11, 'dev-feed', 'Dev Feed', 'engenheiro', 1700000000, 1700000000)",
+    )
+    .execute(&amb.bancos.nucleo.pool)
+    .await?;
+
+    let mut srv_in = input_servidor_padrao("srv_livre01", "gcp-vps-us1", Ambiente::Producao);
+    srv_in.tags = vec!["acesso-livre-agentes".to_owned()];
+    let criado = amb
+        .repo
+        .criar_servidor(&srv_in, "usr_admin", 1_700_000_001, false)
+        .await?;
+    let online = amb
+        .repo
+        .confirmar_chave(
+            &criado.id,
+            FP_VALIDA,
+            FP_VALIDA,
+            "ssh-ed25519",
+            PUBKEY_TESTE,
+            "usr_admin",
+            false,
+            false,
+            1_700_000_002,
+        )
+        .await?;
+    assert_eq!(online.estado_conexao, EstadoServidor::Online);
+
+    // 1. Admin + escopo completo + funcionário sem linha em servidores_ssh_permissoes -> Operar.
+    assert_eq!(
+        amb.repo
+            .nivel_efetivo(
+                &criado.id,
+                "usr_admin",
+                PapelConta::Administrador,
+                EscopoAcesso::Completo,
+                Some(10),
+            )
+            .await?,
+        PerfilAcesso::Operar
+    );
+
+    // 2. Escopo SoApps continua bloqueado mesmo em servidor acesso-livre-agentes.
+    assert_eq!(
+        amb.repo
+            .nivel_efetivo(
+                &criado.id,
+                "usr_admin",
+                PapelConta::Administrador,
+                EscopoAcesso::SoApps,
+                Some(10),
+            )
+            .await?,
+        PerfilAcesso::Nenhum
+    );
+
+    // 3. Conta não administradora não recebe acesso implícito via acesso-livre-agentes.
+    amb.repo
+        .definir_permissao_pessoa(
+            &criado.id,
+            &PermissaoPessoa {
+                pessoa: "usr_op".to_owned(),
+                nivel_permissao: PerfilAcesso::Operar,
+            },
+            "usr_admin",
+            1_700_000_003,
+        )
+        .await?;
+    assert_eq!(
+        amb.repo
+            .nivel_efetivo(
+                &criado.id,
+                "usr_op",
+                PapelConta::Usuario,
+                EscopoAcesso::Completo,
+                Some(10),
+            )
+            .await?,
+        PerfilAcesso::Nenhum
+    );
+
+    let novo_pedido = |id: &str, fid: i64| NovoPedidoS24Input {
+        pedido_id: id.to_owned(),
+        servidor_id: criado.id.clone(),
+        dono_sessao: "usr_admin".to_owned(),
+        sessao_id: "conversa:105100".to_owned(),
+        turno_id: String::new(),
+        funcionario_id: Some(fid),
+        rotina_id: String::new(),
+        operacao: OperacaoS24::Executar,
+        carga_canonica_json: r#"{"comando":"ls -la /srv/app"}"#.to_owned(),
+        conteudo_cru: "ls -la /srv/app".to_owned(),
+        caminhos: vec!["/srv/app".to_owned()],
+        conteudo_sha256: String::new(),
+        snapshot_local_rel: String::new(),
+        tamanho_payload_sftp_bytes: None,
+        motivos: vec!["ambiente_producao_banco".to_owned()],
+        nivel_acao: NivelAcao::Nivel3,
+        contaminado_a4: true,
+        resumo_hmac: HASH_64.to_owned(),
+        sinais_texto_json: "[]".to_owned(),
+        mascarado: false,
+        ttl_s: 600,
+    };
+
+    // 4. Aprovar pedido S-24 ativo sem linha em servidores_ssh_permissoes funciona.
+    amb.repo
+        .criar_pedido_s24(&novo_pedido("sp24_livre_ativo01", 10), 1_700_000_100)
+        .await?;
+    let resp_ativo = amb
+        .repo
+        .responder_pedido_s24(
+            "sp24_livre_ativo01",
+            "usr_admin",
+            HASH_64,
+            true,
+            true,
+            1_700_000_110,
+        )
+        .await?;
+    assert!(matches!(resp_ativo, DesfechoRespostaS24::Aprovado(_)));
+
+    // 5. Reautorizar pedido S-24 expirado sem linha em servidores_ssh_permissoes também funciona.
+    amb.repo
+        .criar_pedido_s24(&novo_pedido("sp24_livre_exp01", 10), 1_700_000_200)
+        .await?;
+    let resp_reem = amb
+        .repo
+        .reemitir_e_aprovar_pedido_s24(
+            "sp24_livre_exp01",
+            "sp24_livre_reem01",
+            HASH_64,
+            "usr_admin",
+            HASH_64,
+            true,
+            600,
+            1_700_002_000,
+        )
+        .await?;
+    assert!(matches!(resp_reem, DesfechoRespostaS24::Aprovado(_)));
+
+    // 6. Restrição explícita em servidores_ssh_permissoes (nenhum / somente_leitura) prevalece.
+    amb.repo
+        .criar_pedido_s24(&novo_pedido("sp24_livre_bloq01", 11), 1_700_002_100)
+        .await?;
+    amb.repo
+        .definir_permissoes_funcionarios(
+            &criado.id,
+            &[PermissaoFuncionario {
+                funcionario_id: 11,
+                nivel_permissao: PerfilAcesso::Nenhum,
+                pastas_permitidas: Vec::new(),
+                comandos_negados_extra: Vec::new(),
+            }],
+            "usr_admin",
+            1_700_002_105,
+        )
+        .await?;
+    assert_eq!(
+        amb.repo
+            .nivel_efetivo(
+                &criado.id,
+                "usr_admin",
+                PapelConta::Administrador,
+                EscopoAcesso::Completo,
+                Some(11),
+            )
+            .await?,
+        PerfilAcesso::Nenhum
+    );
+    let err_bloq = amb
+        .repo
+        .reemitir_e_aprovar_pedido_s24(
+            "sp24_livre_bloq01",
+            "sp24_livre_bloq02",
+            HASH_64,
+            "usr_admin",
+            HASH_64,
+            true,
+            600,
+            1_700_002_200,
+        )
+        .await;
+    assert_eq!(
+        err_bloq.err().map(|e| (e.status, e.mensagem)),
+        Some((403, "servidor.sem_permissao".to_owned()))
+    );
+
+    amb.repo
+        .definir_permissoes_funcionarios(
+            &criado.id,
+            &[PermissaoFuncionario {
+                funcionario_id: 11,
+                nivel_permissao: PerfilAcesso::SomenteLeitura,
+                pastas_permitidas: Vec::new(),
+                comandos_negados_extra: Vec::new(),
+            }],
+            "usr_admin",
+            1_700_002_210,
+        )
+        .await?;
+    assert_eq!(
+        amb.repo
+            .nivel_efetivo(
+                &criado.id,
+                "usr_admin",
+                PapelConta::Administrador,
+                EscopoAcesso::Completo,
+                Some(11),
+            )
+            .await?,
+        PerfilAcesso::SomenteLeitura
+    );
+    amb.repo
+        .criar_pedido_s24(&novo_pedido("sp24_livre_ro01", 11), 1_700_002_220)
+        .await?;
+    let err_ro = amb
+        .repo
+        .responder_pedido_s24(
+            "sp24_livre_ro01",
+            "usr_admin",
+            HASH_64,
+            true,
+            true,
+            1_700_002_225,
+        )
+        .await;
+    assert_eq!(
+        err_ro.err().map(|e| (e.status, e.mensagem)),
+        Some((403, "servidor.sem_permissao".to_owned()))
+    );
+
+    // 7. Remover a tag acesso-livre-agentes revoga o acesso implícito fail-closed.
+    amb.repo
+        .criar_pedido_s24(&novo_pedido("sp24_livre_rev01", 10), 1_700_002_300)
+        .await?;
+    let (sem_tag, _) = amb
+        .repo
+        .atualizar_servidor(
+            &criado.id,
+            &AtualizacaoServidorInput {
+                etag: online.etag.clone(),
+                tags: Some(Vec::new()),
+                ..AtualizacaoServidorInput::default()
+            },
+            1_700_002_310,
+            false,
+        )
+        .await?;
+    assert!(sem_tag.tags.is_empty());
+    assert_eq!(
+        amb.repo
+            .nivel_efetivo(
+                &criado.id,
+                "usr_admin",
+                PapelConta::Administrador,
+                EscopoAcesso::Completo,
+                Some(10),
+            )
+            .await?,
+        PerfilAcesso::Nenhum
+    );
+    let err_rev = amb
+        .repo
+        .responder_pedido_s24(
+            "sp24_livre_rev01",
+            "usr_admin",
+            HASH_64,
+            true,
+            true,
+            1_700_002_320,
+        )
+        .await;
+    assert_eq!(
+        err_rev.err().map(|e| (e.status, e.mensagem)),
+        Some((403, "servidor.sem_permissao".to_owned()))
+    );
+
+    Ok(())
+}

@@ -253,10 +253,16 @@ pub fn classe_modo_da_sessao(sess: &Value) -> Option<ClasseModo> {
 }
 
 /// Garante `modo.classe` preenchida num objeto `modo` quando a classe puder ser determinada.
+/// Se vier como string de classe válida (ex.: `"sem_permissao"`), converte para o objeto
+/// `pedido_modo` (`{"classe": ...}`) exigido pelo contrato do motor.
 pub fn normalizar_modo_valor(modo: &mut Value, agente: &str) -> bool {
     let Some(cls) = classe_do_modo_valor(modo, agente) else {
         return false;
     };
+    if modo.is_string() {
+        *modo = json!({ "classe": cls.as_str() });
+        return true;
+    }
     if let Some(obj) = modo.as_object_mut() {
         let precisa = obj
             .get("classe")
@@ -417,8 +423,12 @@ pub fn encaixar_modo_valor_no_agente(modo: &mut Value, agente: &str) -> EncaixeM
     let Some(pedida) = classe_do_modo_valor(modo, agente) else {
         return EncaixeModoValor::SemMudanca;
     };
+    let era_string = modo.is_string();
     let ag = agente.trim().to_ascii_lowercase();
     let Some(modos_ag) = catalogo_modos_agentes().get(&ag) else {
+        if era_string {
+            *modo = json!({ "classe": pedida.as_str() });
+        }
         return EncaixeModoValor::SemMudanca;
     };
     match encaixar_classe_no_agente(pedida, &ag) {
@@ -429,7 +439,7 @@ pub fn encaixar_modo_valor_no_agente(modo: &mut Value, agente: &str) -> EncaixeM
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
                 .is_some_and(|id| modos_ag.get(id) != Some(&c));
-            if id_estranho {
+            if era_string || id_estranho {
                 *modo = json!({ "classe": c.as_str() });
             }
             EncaixeModoValor::SemMudanca

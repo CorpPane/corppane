@@ -12,12 +12,12 @@ use super::modelo::{
     MAX_SFTP_ESCREVER_BYTES, MAX_TTL_PEDIDO_S24_S, ModoInstalacao, ModoTransporte, NivelAcao,
     OperacaoS24, OrigemChave, PapelConta, PedidoS24Ssh, PerfilAcesso, PermissaoFuncionario,
     PermissaoPessoa, RegistroAuditoriaSsh, RegistroSondaSsh, ServidorSsh, TarefaSsh, TerminalSsh,
-    TipoBind, TunelSsh, VisibilidadePessoas, comparar_tempo_constante, eh_hex_64, sha256_hex,
-    validar_algoritmo_host_key, validar_cadastro_servidor, validar_chave_publica_openssh,
-    validar_coerencia_transporte, validar_dimensoes_terminal, validar_host_key_sha256,
-    validar_host_sintaxe, validar_id_prefixado, validar_intervalo_sonda, validar_nome,
-    validar_pasta_absoluta, validar_porta, validar_snapshot_local_rel, validar_ttl_tunel,
-    validar_usuario_remoto,
+    TipoBind, TunelSsh, VisibilidadePessoas, comparar_tempo_constante, contem_tag_acesso_livre,
+    eh_hex_64, sha256_hex, validar_algoritmo_host_key, validar_cadastro_servidor,
+    validar_chave_publica_openssh, validar_coerencia_transporte, validar_dimensoes_terminal,
+    validar_host_key_sha256, validar_host_sintaxe, validar_id_prefixado, validar_intervalo_sonda,
+    validar_nome, validar_pasta_absoluta, validar_porta, validar_snapshot_local_rel,
+    validar_ttl_tunel, validar_usuario_remoto,
 };
 use super::redator::redigir_segredos;
 use super::sftp_e_tuneis::{
@@ -31,6 +31,15 @@ pub struct ResumoTeardown {
     pub terminais_encerrados: u64,
     pub tuneis_encerrados: u64,
     pub pedidos_s24_expirados: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResultadoLimpezaPedidosS24 {
+    pub removidos: usize,
+    pub expirados_saneados: usize,
+    pub total_pendentes_antes: usize,
+    pub por_servidor: Vec<(String, usize)>,
+    pub pedidos_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1768,54 +1777,7 @@ impl RepositorioServidoresSsh {
         }
 
         if aprovar {
-            // Achado #6 (C13-27.3): revalida conta ativa, escopo_acesso='completo' e interseção
-            // mínima min(nivel_pessoa, nivel_funcionario) dentro da mesma transação BEGIN IMMEDIATE.
-            let row_conta = sqlx::query(
-                "SELECT papel, escopo_acesso, estado FROM auth_contas WHERE pessoa = ?1",
-            )
-            .bind(respondente)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(mapear_erro_sql)?;
-            let Some(rc) = row_conta else {
-                return Err(Recusa::proibido("servidor.sem_permissao"));
-            };
-            let estado_conta = col_string(&rc, "estado")?;
-            if estado_conta != "ativa" {
-                return Err(Recusa::proibido("servidor.sem_permissao"));
-            }
-            let papel = match col_string(&rc, "papel")?.as_str() {
-                "administrador" => PapelConta::Administrador,
-                "usuario" => PapelConta::Usuario,
-                _ => return Err(Recusa::proibido("servidor.sem_permissao")),
-            };
-            let escopo = match col_string(&rc, "escopo_acesso")?.as_str() {
-                "completo" => EscopoAcesso::Completo,
-                "so_apps" => EscopoAcesso::SoApps,
-                _ => return Err(Recusa::proibido("servidor.sem_permissao")),
-            };
-            let nivel_atual = nivel_efetivo_em_conn(
-                conn,
-                &pedido.servidor_id,
-                respondente,
-                papel,
-                escopo,
-                pedido.funcionario_id,
-            )
-            .await?;
-            if nivel_atual < PerfilAcesso::OperarComAprovacao {
-                return Err(Recusa::proibido("servidor.sem_permissao"));
-            }
-
-            let row_srv = sqlx::query("SELECT estado_conexao FROM servidores_ssh WHERE id = ?1")
-                .bind(&pedido.servidor_id)
-                .fetch_one(&mut *conn)
-                .await
-                .map_err(mapear_erro_sql)?;
-            let estado_srv = EstadoServidor::parsear(&col_string(&row_srv, "estado_conexao")?)?;
-            if estado_srv.bloqueado_para_operacao() {
-                return Err(Recusa::conflito("servidor.indisponivel_para_operacao"));
-            }
+            Self::revalidar_aprovacao_s24_em_conn(conn, &pedido, respondente).await?;
         }
 
         let novo_estado = if aprovar {
@@ -2269,6 +2231,157 @@ impl RepositorioServidoresSsh {
         mapear_pedido_s24_row(&row)
     }
 
+    /// Prévia (`dry_run: true`) ou remoção em lote (`estado = 'negado'`) de pedidos S-24
+    /// pendentes da própria pessoa (ex.: antigos `> 24 h` ou todos), além de marcar como
+    /// `expirado` os pendentes já vencidos (`vence_em <= agora`).
+    pub async fn limpar_pedidos_s24_antigos(
+        &self,
+        dono_sessao: &str,
+        corte_criado_em: Option<i64>,
+        servidor_id: Option<&str>,
+        ids_permitidos: Option<&[String]>,
+        dry_run: bool,
+        agora: i64,
+    ) -> Result<ResultadoLimpezaPedidosS24, Recusa> {
+        let mut conn = self.nucleo.acquire().await.map_err(mapear_erro_sql)?;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *conn)
+            .await
+            .map_err(mapear_erro_sql)?;
+
+        let resultado = self
+            .limpar_pedidos_s24_antigos_interno(
+                &mut conn,
+                dono_sessao,
+                corte_criado_em,
+                servidor_id,
+                ids_permitidos,
+                dry_run,
+                agora,
+            )
+            .await;
+
+        match resultado {
+            Ok(res) => {
+                sqlx::query("COMMIT")
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(mapear_erro_sql)?;
+                Ok(res)
+            }
+            Err(e) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn limpar_pedidos_s24_antigos_interno(
+        &self,
+        conn: &mut SqliteConnection,
+        dono_sessao: &str,
+        corte_criado_em: Option<i64>,
+        servidor_id: Option<&str>,
+        ids_permitidos: Option<&[String]>,
+        dry_run: bool,
+        agora: i64,
+    ) -> Result<ResultadoLimpezaPedidosS24, Recusa> {
+        let rows_exp = sqlx::query(
+            "SELECT pedido_id FROM servidores_ssh_pedidos_s24
+              WHERE lower(dono_sessao) = lower(?1) AND estado = 'pendente' AND vence_em <= ?2
+              LIMIT 500",
+        )
+        .bind(dono_sessao)
+        .bind(agora)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(mapear_erro_sql)?;
+        let expirados_saneados = rows_exp.len();
+        if !dry_run && expirados_saneados > 0 {
+            sqlx::query(
+                "UPDATE servidores_ssh_pedidos_s24
+                    SET estado = 'expirado', decidido_em = ?1
+                  WHERE lower(dono_sessao) = lower(?2) AND estado = 'pendente' AND vence_em <= ?1",
+            )
+            .bind(agora)
+            .bind(dono_sessao)
+            .execute(&mut *conn)
+            .await
+            .map_err(mapear_erro_sql)?;
+        }
+
+        let rows = sqlx::query(
+            "SELECT pedido_id, servidor_id, criado_em
+               FROM servidores_ssh_pedidos_s24
+              WHERE lower(dono_sessao) = lower(?1) AND estado = 'pendente' AND vence_em > ?2
+              ORDER BY criado_em DESC
+              LIMIT 500",
+        )
+        .bind(dono_sessao)
+        .bind(agora)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(mapear_erro_sql)?;
+
+        let mut total_pendentes_antes = 0usize;
+        let mut pedidos_ids = Vec::new();
+        let mut mapa_srv: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+
+        for r in &rows {
+            let pid = col_string(r, "pedido_id")?;
+            let sid = col_string(r, "servidor_id")?;
+            let criado_em = col_i64(r, "criado_em")?;
+            if let Some(permitidos) = ids_permitidos
+                && !permitidos.iter().any(|x| x == &pid)
+            {
+                continue;
+            }
+            if let Some(srv_f) = servidor_id
+                && sid != srv_f
+            {
+                continue;
+            }
+            total_pendentes_antes += 1;
+            if let Some(corte) = corte_criado_em
+                && criado_em > corte
+            {
+                continue;
+            }
+            pedidos_ids.push(pid);
+            *mapa_srv.entry(sid).or_insert(0) += 1;
+        }
+
+        let removidos = pedidos_ids.len();
+        if !dry_run && removidos > 0 {
+            const RESUMO_LIMPEZA: &str = r#"{"ok":false,"codigo":"servidor.limpeza_antigos","mensagem":"Removido em limpeza de pedidos SSH antigos."}"#;
+            for pid in &pedidos_ids {
+                sqlx::query(
+                    "UPDATE servidores_ssh_pedidos_s24
+                        SET estado = 'negado', decidido_por = ?1, decidido_em = ?2,
+                            resultado_resumo_json = ?3
+                      WHERE pedido_id = ?4 AND estado = 'pendente'",
+                )
+                .bind(dono_sessao)
+                .bind(agora)
+                .bind(RESUMO_LIMPEZA)
+                .bind(pid)
+                .execute(&mut *conn)
+                .await
+                .map_err(mapear_erro_sql)?;
+            }
+        }
+
+        Ok(ResultadoLimpezaPedidosS24 {
+            removidos,
+            expirados_saneados,
+            total_pendentes_antes,
+            por_servidor: mapa_srv.into_iter().collect(),
+            pedidos_ids,
+        })
+    }
+
     pub async fn registrar_auditoria(&self, reg: &RegistroAuditoriaSsh) -> Result<i64, Recusa> {
         let row = sqlx::query(
             "INSERT INTO servidores_ssh_auditoria (
@@ -2352,6 +2465,22 @@ async fn obter_servidor_em_conn(
     }
 }
 
+async fn servidor_tem_acesso_livre_em_conn(
+    conn: &mut SqliteConnection,
+    servidor_id: &str,
+) -> Result<bool, Recusa> {
+    let row = sqlx::query("SELECT tags_json FROM servidores_ssh WHERE id = ?1")
+        .bind(servidor_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(mapear_erro_sql)?;
+    let Some(r) = row else {
+        return Ok(false);
+    };
+    let tags = desserializar_lista_json(&col_string(&r, "tags_json")?)?;
+    Ok(contem_tag_acesso_livre(&tags))
+}
+
 async fn nivel_efetivo_em_conn(
     conn: &mut SqliteConnection,
     servidor_id: &str,
@@ -2395,7 +2524,18 @@ async fn nivel_efetivo_em_conn(
     .map_err(mapear_erro_sql)?;
     let nivel_func = match row_f {
         Some(r) => PerfilAcesso::parsear(&col_string(&r, "nivel_permissao")?)?,
-        None => PerfilAcesso::Nenhum,
+        None => {
+            // Sem regra explícita em `servidores_ssh_permissoes`: se o servidor tem a tag
+            // `acesso-livre-agentes` e a conta é administradora, concede `operar` por padrão.
+            // Qualquer linha explícita (inclusive `nenhum`) preserva precedência acima.
+            if matches!(papel, PapelConta::Administrador)
+                && servidor_tem_acesso_livre_em_conn(conn, servidor_id).await?
+            {
+                PerfilAcesso::Operar
+            } else {
+                PerfilAcesso::Nenhum
+            }
+        }
     };
     Ok(PerfilAcesso::intersecao_minima(nivel_pessoa, nivel_func))
 }

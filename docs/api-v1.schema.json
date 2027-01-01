@@ -54932,6 +54932,54 @@
         }
       }
     },
+    "/api/v1/servidores/pedidos/limpar-antigos": {
+      "post": {
+        "summary": "Prévia (dry_run) ou limpeza em lote de pedidos S-24 SSH antigos/pendentes da própria pessoa",
+        "parameters": [
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "description": "Cabeçalho explícito de intenção humana (\"1\") obrigatório em mutações.",
+            "schema": {
+              "const": "1"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "Obrigatória quando dry_run=false.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "dry_run": { "type": "boolean" },
+                  "todos": { "type": "boolean" },
+                  "min_idade_horas": { "type": "integer", "minimum": 0, "maximum": 8760 },
+                  "servidor_id": { "type": "string" },
+                  "area": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Prévia ou resultado da limpeza em lote" },
+          "400": { "description": "Corpo inválido" },
+          "403": { "description": "Credencial sem permissão humana ou somente leitura" }
+        }
+      }
+    },
     "/api/v1/servidores/importar-config-local": {
       "post": {
         "summary": "C13-15: rascunho saneado de ~/.ssh/config (Nível 3; 501 sem leitura local)",

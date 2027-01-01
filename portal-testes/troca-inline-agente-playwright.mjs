@@ -28,7 +28,10 @@ const TIPOS = {
   '.woff2': 'font/woff2',
 };
 
-const CHROME_SISTEMA = '/usr/bin/google-chrome';
+const CHROME_SISTEMA = process.env.CHROME_PATH
+  || (process.platform === 'win32'
+    ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
+    : '/usr/bin/google-chrome');
 
 async function carregarPlaywright() {
   for (const nome of [process.env.PLAYWRIGHT_MODULE, 'playwright', 'playwright-core'].filter(Boolean)) {

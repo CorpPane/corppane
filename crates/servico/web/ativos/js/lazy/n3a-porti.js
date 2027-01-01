@@ -22,6 +22,7 @@ import { ligarSimbolos } from './simbolos-agentes.js';
 import {
   motivoEsperaSessao, rotuloEsperandoOk, entregaLigaSessao, orqEsperandoOk, garantirCssLembrete, ligarCasca,
 } from './n3a-lembrete.js';
+import { podeAprovarSubidaOk, entregasParaAprovarSessao, aprovarSubidaOk } from './n3a-subir-ok.js';
 import { iniciarTextoChat } from './n3a-texto-chat.js';
 import { renderizarMarkdown } from './markdown-doc.js';
 import { ligarAudioNoCampo } from './n3a-ditado.js';
@@ -45,6 +46,7 @@ import {
   sincronizarAcoesNaDuvida,
 } from './n3a-duvida-acoes.js';
 import { sincronizarChavesNaDuvida } from './n3a-duvida-chaves.js';
+import { pedidoSshAntigo, criarFaixaLimparSsh } from './n3a-ssh-limpar.js';
 
 const okConcluidos = new Set();
 const entregaveisConferidos = new Set();
@@ -869,7 +871,7 @@ function novoEstado() {
   return {
     dados: { duvidas: [], avisos: [], envios: [], rotinas: [] },
     situacao: { duvidas: 'nunca', avisos: 'nunca', envios: 'nunca' }, // nunca | carregando | ok | erro | ausente
-    rotinasTeto: 25,
+    rotinasTeto: null,
     rotinasTotalPendentes: 0,
     erro: {},
     em: 0,
@@ -1780,10 +1782,11 @@ function secaoPermissoesNucleo(v) {
     itens.push(h('li.porti-item', cartaoEnvio(v, e)));
   }
   if (!itens.length) return null;
+  const faixaSsh = criarFaixaLimparSsh(v, pe.enviosSsh);
   return h('section.n3a-porti-sec', {
     'aria-label': 'Permissões pendentes em dúvidas e servidores',
     'data-secao-porti': 'permissoes',
-  }, h('ul.lista', itens));
+  }, faixaSsh, h('ul.lista', itens));
 }
 
 /**
@@ -1850,16 +1853,23 @@ export function coletarEsperandoOk({
 
     const motivo = motivoEsperaSessao(s, orqEstado);
     const maeTit = txt(o.mae_titulo).trim();
+    const esperaTxt = txt(o.espera).trim();
+    const entsVinc = motivo === 'subir' ? entregasParaAprovarSessao(s, orqEstado) : [];
+    const detalhe = maeTit && esperaTxt
+      ? `Conversa filha de ${maeTit} · ${esperaTxt}`
+      : (esperaTxt || (maeTit ? `Conversa filha de ${maeTit}` : ''));
     itens.push({
       tipo: 'sessao',
       chave: `ses:${sid}`,
       sessaoObj: s,
       sessao: sid,
+      entrega: entsVinc[0] || null,
       motivo,
+      espera: esperaTxt,
       tom: 'vez',
       selo: rotuloEsperandoOk(motivo),
       titulo: txt(s.titulo) || sid,
-      detalhe: maeTit ? `Conversa filha de ${maeTit}` : '',
+      detalhe,
       agente: txt(s.agente),
       quando: s.ultima_atividade || null,
     });
@@ -1875,20 +1885,42 @@ function secaoEsperandoOk(v) {
     enviosPendentes: v.n3a.dados.envios.filter(pendenteEnvio),
   }).filter((it) => !okConcluidos.has(it.chave));
   if (!itens.length) return null;
+  const podeAprovarSub = podeAprovarSubidaOk();
   return h('section.n3a-porti-sec.n3a-ok-sec', { 'aria-label': 'Esperando teu ok', 'data-secao-porti': 'esperando-ok' },
     h('h2', 'Esperando teu ok'),
     h('ul.lista', itens.map((it) => {
       const acoes = [];
+      const ehSubir = it.tipo === 'entrega' || it.motivo === 'subir';
+      const temAprovarSub = ehSubir && podeAprovarSub && (Boolean(it.entrega) || Boolean(it.sessao));
+      if (temAprovarSub) {
+        acoes.push(botao('Aprovar subida', {
+          classe: 'primario pequeno',
+          'data-acao': 'ok-aprovar-subida',
+        }, async () => {
+          const ok = await aprovarSubidaOk({
+            sessaoObj: it.sessaoObj || (it.sessao ? estado.sessoes.get(it.sessao) : null),
+            sessao: it.sessao || '',
+            entrega: it.entrega || null,
+            titulo: it.titulo,
+            espera: it.espera || it.detalhe || '',
+          });
+          if (ok) {
+            okConcluidos.add(it.chave);
+            v.render();
+            emitir('contador');
+          }
+        }));
+      }
       if (it.sessao) {
         acoes.push(botao('Abrir conversa', {
-          classe: 'primario pequeno',
+          classe: temAprovarSub ? 'pequeno' : 'primario pequeno',
           'data-acao': 'ok-abrir-conversa',
           'data-abrir-sessao': it.sessao,
         }, (e) => emitir('abrir-sessao', { sessao: it.sessao, origem: e.currentTarget })));
       }
-      if (it.tipo === 'entrega' || it.motivo === 'subir') {
+      if (ehSubir) {
         acoes.push(botao('Ver em Subir', {
-          classe: it.sessao ? 'pequeno' : 'primario pequeno',
+          classe: (temAprovarSub || it.sessao) ? 'fantasma pequeno' : 'primario pequeno',
           'data-acao': 'ok-ver-subir',
         }, () => emitir('navegar', { vista: 'subir' })));
       }
@@ -2213,52 +2245,94 @@ function cartaoRotinaPendente(v, r) {
     ? criarBotaoAbrirChat(resolverSessaoPorConversaId(conversaId) || String(conversaId))
     : null;
   const btAgenda = botao('Ver na Agenda', {
-    classe: 'fantasma pequeno',
+    classe: 'pequeno n3a-rotina-bt-sec',
     'data-acao': 'porti-rotina-agenda',
   }, () => emitir('navegar', { vista: 'agenda', subvista: modo === 'script' ? 'scripts' : 'rotinas' }));
 
+  const modoRotulo = modo.toLowerCase() === 'agente'
+    ? 'Agente'
+    : modo.toLowerCase() === 'script'
+      ? 'Script'
+      : modo;
+
   const metaItens = [];
-  if (slug && slug !== nome) metaItens.push(h('code.mono', slug));
-  if (legendaCron) metaItens.push(h('span', legendaCron));
-  if (grupo) metaItens.push(revelado('span', grupo));
-  if (dono) metaItens.push(h('span', `@${dono}`));
-  if (Number.isFinite(tetoMin) && tetoMin > 0) metaItens.push(h('span', `teto ${tetoMin} min`));
-  if (modelo) metaItens.push(h('span.mono', esforco ? `${modelo} · ${esforco}` : modelo));
+  if (slug && slug !== nome) metaItens.push(h('span.n3a-rotina-meta-item', h('code.mono.n3a-rotina-slug', slug)));
+  const quandoTxt = legendaCron || cron;
+  if (quandoTxt) {
+    metaItens.push(h('span.n3a-rotina-meta-item', cron && legendaCron ? { title: `Cron: ${cron}` } : null, quandoTxt));
+  }
+  if (dono) metaItens.push(h('span.n3a-rotina-meta-item.n3a-rotina-dono', `@${dono}`));
+  if (grupo) metaItens.push(h('span.n3a-rotina-meta-item', revelado('span', grupo)));
+  if (Number.isFinite(tetoMin) && tetoMin > 0) metaItens.push(h('span.n3a-rotina-meta-item', `teto ${tetoMin} min`));
+  if (modelo) metaItens.push(h('span.n3a-rotina-meta-item.mono', esforco ? `${modelo} · ${esforco}` : modelo));
+
+  const rotuloPendencia = (item) => {
+    const k = txt(item).toLowerCase();
+    if (k === 'execucao') return 'execução';
+    if (k === 'proposta:criar') return 'nova proposta';
+    if (k === 'proposta:atualizar') return 'alteração';
+    return txt(item);
+  };
+  const pendVisiveis = pend
+    .filter((item) => {
+      const k = txt(item).toLowerCase();
+      if (tipoProp === 'criar' && k === 'proposta:criar') return false;
+      if (tipoProp === 'atualizar' && k === 'proposta:atualizar') return false;
+      return true;
+    })
+    .map(rotuloPendencia);
 
   const linhasDet = [];
-  if (cwd) linhasDet.push(h('div.n3a-rotina-det-linha', h('span.apoio', 'Pasta: '), revelado('code.mono', cwd)));
-  if (comando) linhasDet.push(h('div.n3a-rotina-det-linha', h('span.apoio', 'Comando: '), revelado('code.mono', comando)));
-  if (gateCmd) linhasDet.push(h('div.n3a-rotina-det-linha', h('span.apoio', 'Gate: '), revelado('code.mono', gateCmd)));
+  if (cron) linhasDet.push(h('div.n3a-rotina-det-linha', h('span.n3a-rotina-det-rot', 'Cron'), h('code.mono', cron)));
+  if (cwd) linhasDet.push(h('div.n3a-rotina-det-linha', h('span.n3a-rotina-det-rot', 'Pasta'), revelado('code.mono', cwd)));
+  if (comando) linhasDet.push(h('div.n3a-rotina-det-linha', h('span.n3a-rotina-det-rot', 'Comando'), revelado('code.mono', comando)));
+  if (gateCmd) linhasDet.push(h('div.n3a-rotina-det-linha', h('span.n3a-rotina-det-rot', 'Gate'), revelado('code.mono', gateCmd)));
   if (prompt) {
     const pre = h('pre.n3a-rotina-pre');
     revelarEm(pre, prompt.length > 4000 ? `${prompt.slice(0, 3999)}…` : prompt);
-    linhasDet.push(h('div.n3a-rotina-det-bloco', h('span.apoio', 'Prompt:'), pre));
+    linhasDet.push(h('div.n3a-rotina-det-bloco', h('span.n3a-rotina-det-rot', 'Prompt'), pre));
   }
   const detalhes = linhasDet.length
-    ? h('details.n3a-rotina-det', h('summary', 'Ver detalhes técnicos'), h('div.n3a-rotina-det-corpo', linhasDet))
+    ? h('details.n3a-rotina-det', h('summary', 'Detalhes técnicos'), h('div.n3a-rotina-det-corpo', linhasDet))
     : null;
 
   const notaAdmin = podeEscreverItem && !podeAprovar && r.exige_admin
-    ? h('p.apoio', 'Aprovar rotina com script ou comando exige perfil de administrador.')
+    ? h('p.n3a-rotina-admin-nota', 'Aprovar rotina com script ou comando exige perfil de administrador.')
     : null;
 
-  return h('article.cartao.perm.n3a-envio.n3a-rotina-card', {
+  const acoesPrim = [btAprovar, btRecusar].filter(Boolean);
+  const acoesSec = [btChat, btAgenda].filter(Boolean);
+
+  return h('article.cartao.n3a-envio.n3a-rotina-card', {
     'data-rotina-pendente': String(r.id),
     'data-rotina-slug': slug,
   },
     h('div.perm-cab.n3a-rotina-cab',
-      revelado('span.perm-titulo', nome),
-      h('span.selo.vez', seloTipo),
-      modo ? h('span.selo', modo) : null,
-      cron ? h('span.selo.mono', cron) : null),
-    metaItens.length ? h('div.n3a-rotina-meta.apoio', metaItens) : null,
+      h('div.n3a-rotina-cab-id',
+        revelado('h3.perm-titulo.n3a-rotina-titulo', nome),
+        metaItens.length ? h('div.n3a-rotina-meta', metaItens) : null),
+      h('div.n3a-rotina-selos',
+        h('span.selo.vez', seloTipo),
+        modoRotulo ? h('span.selo.n3a-rotina-modo', modoRotulo) : null)),
     notaProp ? revelado('p.n3a-rotina-nota', notaProp) : null,
-    resumo && resumo !== notaProp ? revelado('p.perm-desc', resumo) : null,
-    mudancas.length ? revelado('p.apoio.n3a-rotina-mudancas', `Alterações: ${mudancas.join(' · ')}`) : null,
-    pend.length ? revelado('p.apoio', `Pendências: ${pend.join(' · ')}`) : null,
+    resumo && resumo !== notaProp
+      ? revelado(notaProp ? 'p.perm-desc.n3a-rotina-desc.secundaria' : 'p.perm-desc.n3a-rotina-desc', resumo)
+      : null,
+    mudancas.length
+      ? h('div.n3a-rotina-tags.n3a-rotina-mudancas',
+        h('span.n3a-rotina-tags-rot', 'Alterações: '),
+        revelado('span.n3a-rotina-mudancas-val', mudancas.join(' · ')))
+      : null,
+    pendVisiveis.length
+      ? h('div.n3a-rotina-tags.n3a-rotina-pend',
+        h('span.n3a-rotina-tags-rot', 'Requer aprovação:'),
+        ...pendVisiveis.map((item) => h('span.n3a-rotina-pend-tag', item)))
+      : null,
     detalhes,
     notaAdmin,
-    h('div.acoes.n3a-rotina-acoes', btAprovar, btRecusar, btChat, btAgenda),
+    h('div.acoes.n3a-rotina-acoes',
+      acoesPrim.length ? h('div.n3a-rotina-acoes-prim', acoesPrim) : null,
+      acoesSec.length ? h('div.n3a-rotina-acoes-sec', acoesSec) : null),
     erro);
 }
 
@@ -2409,9 +2483,8 @@ export async function carregar(v, forcar = false, { daPessoa = false } = {}) {
       st.dados[k] = Array.isArray(dados[k]) ? dados[k] : Array.isArray(dados.itens) ? dados.itens : [];
       if (k === 'envios') {
         st.dados.rotinas = Array.isArray(dados.rotinas) ? dados.rotinas : [];
-        if (Number.isFinite(Number(dados.rotinas_teto)) && Number(dados.rotinas_teto) > 0) {
-          st.rotinasTeto = Number(dados.rotinas_teto);
-        }
+        const tetoNum = dados.rotinas_teto == null ? null : Number(dados.rotinas_teto);
+        st.rotinasTeto = tetoNum != null && Number.isFinite(tetoNum) && tetoNum > 0 ? tetoNum : null;
         st.rotinasTotalPendentes = Number.isFinite(Number(dados.rotinas_total_pendentes))
           ? Math.max(0, Number(dados.rotinas_total_pendentes))
           : st.dados.rotinas.length;
@@ -3400,19 +3473,27 @@ function secaoEnvios(v, compacta = false) {
     }
     return estadoCarga(v, 'envios', 'Nenhum envio esperando', 'Ações externas preparadas por agentes ou apps (e-mail, mensagem, publicação) e rotinas aguardando aprovação esperam aqui a tua confirmação.');
   }
-  const teto = Number.isFinite(st.rotinasTeto) && st.rotinasTeto > 0 ? st.rotinasTeto : 25;
+  const teto = Number.isFinite(st.rotinasTeto) && st.rotinasTeto > 0 ? st.rotinasTeto : null;
   const totalPend = Math.max(Number(st.rotinasTotalPendentes) || 0, rotinas.length);
-  const noTeto = rotinas.length > 0 && totalPend >= teto;
+  const noTeto = Boolean(teto && rotinas.length > 0 && totalPend >= teto);
+  const rotuloPend = rotinas.length === 1 ? 'rotina aguardando aprovação' : 'rotinas aguardando aprovação';
+  const textoFaixa = noTeto
+    ? `Rotinas aguardando aprovação: ${totalPend}/${teto} (teto atingido — aprove ou recuse ao menos uma para liberar novas propostas).`
+    : teto
+      ? `${rotinas.length} ${rotuloPend} (${totalPend}/${teto} do teto).`
+      : totalPend > rotinas.length
+        ? `${rotinas.length} ${rotuloPend} (${totalPend} no total).`
+        : `${rotinas.length} ${rotuloPend}.`;
   const faixaRotinas = rotinas.length ? h(`div.n3a-rotinas-faixa${noTeto ? '.teto' : ''}`, {
-    'data-rotinas-resumo': `${totalPend}/${teto}`,
+    'data-rotinas-resumo': teto ? `${totalPend}/${teto}` : String(totalPend),
     role: noTeto ? 'status' : undefined,
   },
-    h('span.n3a-rotinas-faixa-txt', noTeto
-      ? `Rotinas aguardando aprovação: ${totalPend}/${teto} (teto atingido — aprove ou recuse ao menos uma para liberar novas propostas).`
-      : `${rotinas.length} ${rotinas.length === 1 ? 'rotina aguardando aprovação' : 'rotinas aguardando aprovação'} (${totalPend}/${teto} do teto).`),
+    h('span.n3a-rotinas-faixa-txt', textoFaixa),
     botao('Ver na Agenda', { classe: 'fantasma pequeno', 'data-acao': 'porti-rotinas-agenda' }, () => emitir('navegar', { vista: 'agenda', subvista: 'rotinas' }))) : null;
+  const faixaSsh = criarFaixaLimparSsh(v, lista.filter((e) => e && e.canal === 'servidor_ssh'));
   return h('section.n3a-porti-sec', { 'aria-label': 'Envios e rotinas esperando confirmação' },
     faixaRotinas,
+    faixaSsh,
     h('ul.lista', [
       ...rotinas.map((r) => h('li.porti-item', cartaoRotinaPendente(v, r))),
       ...lista.map((e) => h('li.porti-item', cartaoEnvio(v, e))),
@@ -3567,6 +3648,7 @@ function cartaoEnvio(v, e) {
         h('div.perm-sessao',
           ehServidorS24 ? h('span.selo.vez', 'Operação SSH') : (e.agente ? h('span.agente-nome', `@${txt(e.agente)}`) : null),
           ehServidorS24 && Number(e.nivel_acao) >= 3 ? h('span.selo.erro', 'Nível 3') : null,
+          ehServidorS24 && pedidoSshAntigo(e) ? h('span.selo.n3a-ssh-antigo', 'Antigo') : null,
           ehServidorS24 && e.destinatario ? h('span.selo', txt(e.destinatario)) : null,
           !ehServidorS24 && e.app ? h('span.selo', txt(e.app)) : null,
           e.criado_em ? h('span.apoio', formatarHoraAviso(e.criado_em)) : null)),

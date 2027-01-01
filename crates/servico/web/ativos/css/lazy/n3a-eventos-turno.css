@@ -1,0 +1,238 @@
+/* Cartões de eventos do turno (recusa, limite) e troca de conta na linha do tempo.
+   Tokens da paleta (claro, escuro e paletas extras), zero estilo inline, CSP C-8 estrita. */
+
+.divisor-turno.divisor-cartao {
+  display: flex;
+  justify-content: center;
+  margin: 10px 0;
+  color: var(--texto);
+}
+.divisor-turno.divisor-cartao::before,
+.divisor-turno.divisor-cartao::after {
+  display: none;
+  content: none;
+}
+
+.n3a-ev-cartao {
+  width: 100%;
+  max-width: 640px;
+  margin: 6px auto;
+  padding: 10px 13px;
+  border-radius: var(--raio-2, 12px);
+  border: 1px solid var(--linha);
+  background: var(--painel);
+  color: var(--texto);
+  box-shadow: var(--sombra-cartao);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  box-sizing: border-box;
+  font-size: var(--t-apoio, 13px);
+  line-height: 1.45;
+  text-align: left;
+}
+
+/* ---------- Variantes semânticas ---------- */
+.n3a-ev-recusa {
+  border-color: var(--erro-linha);
+  background: color-mix(in srgb, var(--erro-suave) 52%, var(--painel));
+}
+
+.n3a-ev-limite {
+  border-color: var(--vez-linha);
+  background: color-mix(in srgb, var(--vez-suave) 52%, var(--painel));
+}
+
+.n3a-ev-troca-conta {
+  border-color: var(--linha);
+  background: color-mix(in srgb, var(--campo) 58%, var(--painel));
+}
+
+/* ---------- Cabeçalho: ícone + título + badge de modelo + hora ---------- */
+.n3a-ev-cab {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.n3a-ev-ico {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.n3a-ev-ico > .sim-ag,
+.n3a-ev-ico > .n3a-ev-svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.n3a-ev-ico-recusa {
+  background: var(--erro-suave);
+  border: 1px solid var(--erro-linha);
+  color: var(--erro-texto);
+}
+
+.n3a-ev-ico-limite {
+  background: var(--vez-suave);
+  border: 1px solid var(--vez-linha);
+  color: var(--vez-texto);
+}
+
+.n3a-ev-ico-troca {
+  background: var(--marca-suave);
+  border: 1px solid var(--marca-linha);
+  color: var(--marca-texto);
+}
+
+.n3a-ev-tit {
+  font-weight: 650;
+  color: var(--texto);
+  letter-spacing: -0.01em;
+}
+
+.n3a-ev-recusa .n3a-ev-tit {
+  color: var(--erro-texto);
+}
+
+.n3a-ev-limite .n3a-ev-tit {
+  color: var(--vez-texto);
+}
+
+.n3a-ev-mod-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--linha);
+  background: var(--painel);
+  color: var(--texto-2);
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 1.35;
+  min-width: 0;
+}
+
+.n3a-ev-mod-pill > .sim-ag {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--texto);
+}
+
+.n3a-ev-mod-txt {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.n3a-ev-hora {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--apagado);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ---------- Subtítulo do aviso (recusa / limite) ---------- */
+.n3a-ev-sub {
+  margin: 0;
+  color: var(--texto-2);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Fluxo de troca de conta (de -> para) ---------- */
+.n3a-ev-fluxo {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.n3a-ev-conta {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 3px 9px;
+  border-radius: var(--raio-1, 7px);
+  font-size: 12px;
+  line-height: 1.35;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.n3a-ev-conta-de {
+  background: var(--campo);
+  border: 1px solid var(--linha);
+  color: var(--texto-2);
+}
+
+.n3a-ev-conta-para {
+  background: var(--marca-suave);
+  border: 1px solid var(--marca-linha);
+  color: var(--marca-texto);
+  font-weight: 600;
+}
+
+.n3a-ev-seta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--apagado);
+  flex: none;
+}
+
+/* ---------- Rodapé (status / tokens / custo) ---------- */
+.n3a-ev-rodape {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 2px;
+  font-size: 12px;
+  color: var(--apagado);
+  min-width: 0;
+}
+
+.n3a-ev-ponto {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ok);
+  flex: none;
+}
+
+.n3a-ev-nota,
+.n3a-ev-meta {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Responsivo 390px ---------- */
+@media (max-width: 520px) {
+  .n3a-ev-cartao {
+    padding: 9px 11px;
+    gap: 6px;
+  }
+  .n3a-ev-hora {
+    margin-left: 0;
+  }
+  .n3a-ev-fluxo {
+    gap: 5px;
+  }
+}

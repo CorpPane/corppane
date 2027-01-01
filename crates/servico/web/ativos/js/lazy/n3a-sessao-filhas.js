@@ -16,7 +16,6 @@ import { txt } from '../util.js';
 import {
   salvarRascunhoFolha, lerRascunhoFolha, delegadoPrecisaDecisao, proximaFilhaQuePede,
 } from './n3a-conversa-folha.js';
-import { criarSeloAcessoTotal } from './n3a-topo-conversa.js';
 
 export function garantirCssSubAbasSessao() {
   if (typeof document === 'undefined' || document.getElementById('css-lazy-n3a-sessao-filhas')) return;
@@ -173,11 +172,8 @@ function desenharSubcabFilha(c, childId, itens) {
   const assEl = h('span.n3a-filha-subcab-assunto');
   revelarEm(assEl, assunto);
 
-  const modoClasse = (item && item.modo_classe) || (viva && viva.modo && viva.modo.classe) || '';
-  const seloAcesso = modoClasse === 'sem_permissao'
-    ? criarSeloAcessoTotal({ modoClasse, mini: true })
-    : null;
-
+  // O selo "Acesso total" já aparece na barra de identidade da própria conversa filha:
+  // não duplicá-lo aqui economiza largura e evita repetição visual no topo.
   const { proxima, total } = proximaFilhaQuePede(itens, childId);
   const btProx = proxima
     ? botao(`Próxima (${total})`, {
@@ -202,7 +198,6 @@ function desenharSubcabFilha(c, childId, itens) {
     h('div.n3a-filha-subcab-info',
       h('span.n3a-filha-subcab-papel', papel),
       assEl,
-      seloAcesso,
     ),
     h('div.n3a-filha-subcab-acoes', btProx, btAba),
   );
