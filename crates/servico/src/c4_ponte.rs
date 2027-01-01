@@ -46,6 +46,7 @@
 //! | GET | `/_nucleo/pub-senha` | ligada (E1: formulário sem script, só publicado `senha` liberado) |
 //! | POST | `/_nucleo/pub-senha` | ligada (IP do cliente pelo filtro, Z1/Z7) |
 //! | POST | `/_nucleo/publicado/mensagem` | ligada (só publicado `time` ativo, mesma origem, sessão `__Host-pub_<slug>` / `__Secure-pub_<slug>`, entrega `origem_entrada=publicado_ajuste` sem Nível 3/A4) |
+//! | GET | `/_nucleo/publicado/ajuste.js` | ligada (ajudante leve de envio direto para publicados `time` ativos, com `BASE`, `SLUG` e `PORTAL` injetados pelo servidor) |
 //! | PUT | `/_nucleo/previa/estado` | ligada |
 //! | GET | `/apps/{app}/abrir`, `/publicados/{slug}/abrir` | ligadas (bilhete pela sessão do portal; `#b=` nunca é lido; publicado desde a E1) |
 //! | GET | `/previas/{rotulo}/abrir` | checagens e depois `501` (decisão Q6 do PLANO-Z) |
@@ -173,6 +174,7 @@ pub const ROTAS_FORA_V1: &[(&str, &str)] = &[
     ("GET", "/_nucleo/pub-senha"),
     ("POST", "/_nucleo/pub-senha"),
     ("POST", "/_nucleo/publicado/mensagem"),
+    ("GET", "/_nucleo/publicado/ajuste.js"),
     ("PUT", "/_nucleo/previa/estado"),
     ("GET", "/apps/{app}/abrir"),
     ("GET", "/publicados/{slug}/abrir"),
@@ -199,6 +201,7 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
         .route("/_nucleo/ponte/conversas", post(ponte_conversas))
         .route("/_nucleo/pub-senha", get(pub_senha_pagina).post(pub_senha))
         .route("/_nucleo/publicado/mensagem", post(publicado_mensagem))
+        .route("/_nucleo/publicado/ajuste.js", get(publicado_ajuste_js))
         .route("/_nucleo/previa/estado", put(previa_estado))
         .route("/apps/{app}/abrir", get(lancador_app))
         .route("/publicados/{slug}/abrir", get(lancador_publicado))
@@ -2320,10 +2323,12 @@ static LIMITE_PUBLICADO_MENSAGEM: OnceLock<Mutex<LimitadorJanelaLru<(String, Str
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CorpoPublicadoMensagem {
-    sessao_id: String,
+    #[serde(default)]
+    sessao_id: Option<String>,
     #[serde(default)]
     conversa_id: Option<i64>,
-    slug: String,
+    #[serde(default)]
+    slug: Option<String>,
     #[serde(default)]
     secao: Option<String>,
     texto: String,
@@ -2640,22 +2645,39 @@ async fn processar_publicado_mensagem(
     }
 
     let req: CorpoPublicadoMensagem = json_corpo(corpo)?;
-    if req.slug.trim() != slug {
-        return Err(ErroApi::novo(
-            403,
-            "acesso.negado",
-            "O slug informado não corresponde a esta página publicada.",
-            false,
-        ));
+    if let Some(ref req_slug) = req.slug {
+        let limpo = req_slug.trim();
+        if !limpo.is_empty() && limpo != slug {
+            return Err(ErroApi::novo(
+                403,
+                "acesso.negado",
+                "O slug informado não corresponde a esta página publicada.",
+                false,
+            ));
+        }
     }
-    let Some(sessao_id) = uuid_canonico(&req.sessao_id) else {
-        return Err(ErroApi::invalido("Campo sessao_id deve ser um UUID válido."));
+    let sessao_id_req = match req
+        .sessao_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match uuid_canonico(raw) {
+            Some(u) => Some(u),
+            None => return Err(ErroApi::invalido("Campo sessao_id deve ser um UUID válido.")),
+        },
+        None => None,
     };
     let conversa_id_esperada = match req.conversa_id {
         None | Some(0) => None,
         Some(n) if n > 0 => Some(n),
         Some(_) => return Err(ErroApi::invalido("Campo conversa_id inválido.")),
     };
+    if sessao_id_req.is_none() && conversa_id_esperada.is_none() {
+        return Err(ErroApi::invalido(
+            "Informe sessao_id (UUID) ou conversa_id válido.",
+        ));
+    }
     let secao = validar_secao_publicado(req.secao.as_deref())?;
     let texto_valido = validar_texto_publicado(&req.texto)?;
 
@@ -2663,73 +2685,18 @@ async fn processar_publicado_mensagem(
         .areas_srv
         .resolver_identidade_sync(&pessoa)
         .map_err(|_| nao_encontrado())?;
-    let sess: Value = srv
-        .banco
-        .ler(SESSOES, &sessao_id)
-        .map_err(|_| {
-            ErroApi::novo(
-                503,
-                "servico.indisponivel",
-                "Serviço temporariamente ocupado; tente novamente.",
-                true,
-            )
-        })?
-        .ok_or_else(nao_encontrado)?;
-    if sess["dono_sessao"].as_str() != Some(ident.pessoa_casca.as_str()) {
-        return Err(nao_encontrado());
-    }
-    if nucleo.areas_srv.area_da_sessao_sync(&sess) != p.area_id {
-        return Err(nao_encontrado());
-    }
-
     let email = ident.email.trim().to_ascii_lowercase();
-    let linha_conv: Option<(i64, String, String, String)> = sqlx::query_as(
-        "SELECT c.id, c.email, c.estado, COALESCE(NULLIF(c.area_trabalho, ''), mae.area_trabalho, '') \
-           FROM conversas c \
-           LEFT JOIN conversas mae ON mae.id = c.mae_id \
-          WHERE c.sessao = ?1 \
-          ORDER BY c.id DESC \
-          LIMIT 1",
+
+    let (sessao_id, sess, conv_id) = resolver_destino_publicado_mensagem(
+        srv,
+        &nucleo,
+        &ident.pessoa_casca,
+        &email,
+        &p.area_id,
+        sessao_id_req.as_deref(),
+        conversa_id_esperada,
     )
-    .bind(&sessao_id)
-    .fetch_optional(nucleo.pool_nucleo())
-    .await
-    .map_err(|_| {
-        ErroApi::novo(
-            503,
-            "servico.indisponivel",
-            "Serviço temporariamente ocupado; tente novamente.",
-            true,
-        )
-    })?;
-    let conv_id: Option<i64> = match linha_conv {
-        Some((id, conv_email, estado, area_trabalho)) => {
-            if !conv_email.trim().eq_ignore_ascii_case(&email) || estado == "arquivada" {
-                return Err(nao_encontrado());
-            }
-            if conversa_id_esperada.is_some_and(|esperada| esperada != id) {
-                return Err(nao_encontrado());
-            }
-            let area_conv = if area_trabalho.trim().is_empty() {
-                nucleo.area_casa.as_str()
-            } else {
-                area_trabalho.trim()
-            };
-            if area_conv != p.area_id {
-                return Err(nao_encontrado());
-            }
-            Some(id)
-        }
-        None => {
-            // Sessão direta aberta por `POST /api/v1/sessoes` (sem linha em `conversas`):
-            // posse e área já foram validadas em `SESSOES`; só é aceita quando `conversa_id`
-            // foi omitido ou 0 (se um `conversa_id > 0` foi exigido, recusa com o mesmo 404).
-            if conversa_id_esperada.is_some() {
-                return Err(nao_encontrado());
-            }
-            None
-        }
-    };
+    .await?;
     if sess["estado"].as_str() == Some("fechada") {
         return Err(ErroApi::novo(
             409,
@@ -2800,6 +2767,273 @@ async fn processar_publicado_mensagem(
         }
         Err(resp) => cabecalhos_publicado_mensagem(srv, *resp),
     }
+}
+
+fn erro_servico_ocupado() -> ErroApi {
+    ErroApi::novo(
+        503,
+        "servico.indisponivel",
+        "Serviço temporariamente ocupado; tente novamente.",
+        true,
+    )
+}
+
+fn sessao_em_sessoes_antes(sessoes_antes_json: &str, sid: &str) -> bool {
+    serde_json::from_str::<Vec<String>>(sessoes_antes_json)
+        .ok()
+        .is_some_and(|lista| {
+            lista
+                .iter()
+                .any(|item| uuid_canonico(item).as_deref() == Some(sid))
+        })
+}
+
+async fn resolver_conversa_por_id(
+    srv: &Srv,
+    nucleo: &NucleoDominio,
+    pessoa_casca: &str,
+    email: &str,
+    area_pub: &str,
+    cid: i64,
+) -> Result<(String, Value, i64, String), ErroApi> {
+    let linha: Option<(i64, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT c.id, c.sessao, c.email, c.estado, \
+                COALESCE(NULLIF(c.area_trabalho, ''), mae.area_trabalho, ''), \
+                COALESCE(c.sessoes_antes, '[]') \
+           FROM conversas c \
+           LEFT JOIN conversas mae ON mae.id = c.mae_id \
+          WHERE c.id = ?1 \
+          LIMIT 1",
+    )
+    .bind(cid)
+    .fetch_optional(nucleo.pool_nucleo())
+    .await
+    .map_err(|_| erro_servico_ocupado())?;
+    let Some((id, sess_atual_raw, conv_email, estado, area_trabalho, sessoes_antes)) = linha else {
+        return Err(nao_encontrado());
+    };
+    if !conv_email.trim().eq_ignore_ascii_case(email) || estado == "arquivada" {
+        return Err(nao_encontrado());
+    }
+    let area_conv = if area_trabalho.trim().is_empty() {
+        nucleo.area_casa.as_str()
+    } else {
+        area_trabalho.trim()
+    };
+    if area_conv != area_pub {
+        return Err(nao_encontrado());
+    }
+    let Some(sess_atual) = uuid_canonico(&sess_atual_raw) else {
+        return Err(nao_encontrado());
+    };
+    let sess: Value = srv
+        .banco
+        .ler(SESSOES, &sess_atual)
+        .map_err(|_| erro_servico_ocupado())?
+        .ok_or_else(nao_encontrado)?;
+    if sess["dono_sessao"].as_str() != Some(pessoa_casca)
+        || nucleo.areas_srv.area_da_sessao_sync(&sess) != area_pub
+    {
+        return Err(nao_encontrado());
+    }
+    Ok((sess_atual, sess, id, sessoes_antes))
+}
+
+/// Resolve a sessão e conversa de destino sem oráculo (`404` uniforme em qualquer erro de posse,
+/// área, arquivamento ou divergência):
+/// - `sessao_id` presente e ativa em `SESSOES`: caminho padrão (confere posse, área e coerência com
+///   `conversa_id` quando informada; se foi substituída em `conversas.sessoes_antes` da mesma
+///   `conversa_id`, encaminha à sessão atual da conversa).
+/// - `sessao_id` ausente ou inexistente em `SESSOES` (ex.: sessão rotacionada ou UUID antigo) com
+///   `conversa_id > 0`: resolve pela conversa da mesma pessoa e área.
+async fn resolver_destino_publicado_mensagem(
+    srv: &Srv,
+    nucleo: &NucleoDominio,
+    pessoa_casca: &str,
+    email: &str,
+    area_pub: &str,
+    sessao_id_req: Option<&str>,
+    conversa_id_esperada: Option<i64>,
+) -> Result<(String, Value, Option<i64>), ErroApi> {
+    let Some(sid) = sessao_id_req else {
+        let Some(cid) = conversa_id_esperada else {
+            return Err(nao_encontrado());
+        };
+        let (sess_atual, sess, id, _) =
+            resolver_conversa_por_id(srv, nucleo, pessoa_casca, email, area_pub, cid).await?;
+        return Ok((sess_atual, sess, Some(id)));
+    };
+
+    let sess_opt: Option<Value> = srv
+        .banco
+        .ler(SESSOES, sid)
+        .map_err(|_| erro_servico_ocupado())?;
+    let Some(sess) = sess_opt else {
+        if let Some(cid) = conversa_id_esperada {
+            let (sess_atual, sess_nova, id, _) =
+                resolver_conversa_por_id(srv, nucleo, pessoa_casca, email, area_pub, cid).await?;
+            return Ok((sess_atual, sess_nova, Some(id)));
+        }
+        return Err(nao_encontrado());
+    };
+    if sess["dono_sessao"].as_str() != Some(pessoa_casca)
+        || nucleo.areas_srv.area_da_sessao_sync(&sess) != area_pub
+    {
+        return Err(nao_encontrado());
+    }
+
+    let linha_conv: Option<(i64, String, String, String)> = sqlx::query_as(
+        "SELECT c.id, c.email, c.estado, COALESCE(NULLIF(c.area_trabalho, ''), mae.area_trabalho, '') \
+           FROM conversas c \
+           LEFT JOIN conversas mae ON mae.id = c.mae_id \
+          WHERE c.sessao = ?1 \
+          ORDER BY c.id DESC \
+          LIMIT 1",
+    )
+    .bind(sid)
+    .fetch_optional(nucleo.pool_nucleo())
+    .await
+    .map_err(|_| erro_servico_ocupado())?;
+
+    match linha_conv {
+        Some((id, conv_email, estado, area_trabalho)) => {
+            if !conv_email.trim().eq_ignore_ascii_case(email) || estado == "arquivada" {
+                return Err(nao_encontrado());
+            }
+            if conversa_id_esperada.is_some_and(|esperada| esperada != id) {
+                return Err(nao_encontrado());
+            }
+            let area_conv = if area_trabalho.trim().is_empty() {
+                nucleo.area_casa.as_str()
+            } else {
+                area_trabalho.trim()
+            };
+            if area_conv != area_pub {
+                return Err(nao_encontrado());
+            }
+            Ok((sid.to_owned(), sess, Some(id)))
+        }
+        None => {
+            if let Some(cid) = conversa_id_esperada {
+                let (sess_atual, sess_nova, id, sessoes_antes) =
+                    resolver_conversa_por_id(srv, nucleo, pessoa_casca, email, area_pub, cid)
+                        .await?;
+                if sessao_em_sessoes_antes(&sessoes_antes, sid) {
+                    return Ok((sess_atual, sess_nova, Some(id)));
+                }
+                return Err(nao_encontrado());
+            }
+            Ok((sid.to_owned(), sess, None))
+        }
+    }
+}
+
+// ------------------------------------------------------------ GET /_nucleo/publicado/ajuste.js
+
+/// Ajudante oficial de envio direto de ajustes em páginas internas (`visibilidade = 'time'`).
+/// Sem `innerHTML`/`eval`; usa `BASE`, `SLUG` e `PORTAL` injetados pelo servidor para acertar
+/// sempre tanto a hospedagem por caminho (`/<slug>/_nucleo/publicado/mensagem`) quanto a isolada
+/// (`/_nucleo/publicado/mensagem`).
+const PUBLICADO_AJUSTE_JS: &str = r##"(function(){"use strict";var BASE=__BASE__;var SLUG=__SLUG__;var PORTAL=__PORTAL__;var ENDPOINT=BASE+"/_nucleo/publicado/mensagem";var REAUTH=PORTAL?PORTAL+"/publicados/"+encodeURIComponent(SLUG)+"/abrir":"";var CHAVE_RASC="cp_pub_adj_"+SLUG;function gerarChave(){return "aj-"+Date.now().toString(36)+"-"+Math.random().toString(36).slice(2,10);}function copiarTexto(s){if(navigator.clipboard&&navigator.clipboard.writeText){return navigator.clipboard.writeText(s).then(function(){return true;},function(){return false;});}try{var ta=document.createElement("textarea");ta.value=s;ta.style.position="fixed";ta.style.opacity="0";document.body.appendChild(ta);ta.select();var ok=document.execCommand("copy");ta.remove();return Promise.resolve(Boolean(ok));}catch(_e){return Promise.resolve(false);}}function enviar(opts){var o=opts||{};var texto=String(o.texto||"").trim();if(!texto){return Promise.resolve({ok:false,status:400,codigo:"pedido.invalido",mensagem:"Escreva o ajuste antes de enviar."});}var body={slug:SLUG,texto:texto};var sid=String(o.sessao_id||o.sessaoId||"").trim();if(sid){body.sessao_id=sid;}var cid=Number(o.conversa_id!=null?o.conversa_id:o.conversaId||0);if(Number.isInteger(cid)&&cid>0){body.conversa_id=cid;}var sec=String(o.secao||"").trim();if(sec){body.secao=sec.slice(0,160);}var chave=String(o.idempotency_key||o.idempotencyKey||gerarChave()).trim();return fetch(ENDPOINT,{method:"POST",credentials:"same-origin",redirect:"manual",headers:{"Content-Type":"application/json","Idempotency-Key":chave},body:JSON.stringify(body)}).then(function(r){if(r.type==="opaqueredirect"||r.status===401||r.status===302||r.status===303){return {ok:false,sessaoExpirada:true,status:r.status||401,codigo:"acesso.nao_autenticado",mensagem:"Sess\u00e3o desta p\u00e1gina expirou. Reautentique para enviar direto.",reautenticarUrl:REAUTH};}return r.json().catch(function(){return {};}).then(function(d){return {ok:r.ok,status:r.status,codigo:d.codigo||"",mensagem:d.mensagem||(r.ok?"Ajuste enviado direto para a conversa.":"Falha ao enviar (HTTP "+r.status+")."),conversa_id:d.conversa_id!=null?d.conversa_id:(cid||null),sessao_id:d.sessao_id||sid,entrega:d.entrega||"enviada",origem_entrada:d.origem_entrada||""};});}).catch(function(){return {ok:false,erroRede:true,status:0,codigo:"rede.erro",mensagem:"Sem resposta do CorpPane. Verifique sua conex\u00e3o ou reautentique a p\u00e1gina.",reautenticarUrl:REAUTH};});}function montarBotao(opts){var o=opts||{};var sid=String(o.sessao_id||o.sessaoId||"").trim();var cid=Number(o.conversa_id!=null?o.conversa_id:o.conversaId||0);var secoes=Array.isArray(o.secoes)&&o.secoes.length?o.secoes:["Geral"];var style=document.createElement("style");style.textContent=".cp-adj-fab{position:fixed;right:20px;bottom:20px;z-index:9998;border:0;border-radius:999px;background:#1d71b8;color:#fff;font:600 14px/1 system-ui,-apple-system,sans-serif;padding:12px 18px;cursor:pointer;box-shadow:0 10px 28px rgba(0,0,0,.28)}.cp-adj-fab:hover{background:#165a94}.cp-adj-dlg{border:1px solid rgba(128,128,128,.35);border-radius:14px;padding:18px;max-width:460px;width:calc(100vw - 32px);background:#121722;color:#f3f6fb;font:14px/1.45 system-ui,-apple-system,sans-serif;box-shadow:0 18px 48px rgba(0,0,0,.45)}.cp-adj-dlg::backdrop{background:rgba(0,0,0,.55)}.cp-adj-dlg h3{margin:0 0 10px;font-size:16px}.cp-adj-dlg label{display:block;font-size:12px;opacity:.85;margin:10px 0 4px}.cp-adj-dlg select,.cp-adj-dlg textarea{width:100%;box-sizing:border-box;border:1px solid rgba(255,255,255,.18);border-radius:8px;background:#0b0f17;color:#f3f6fb;padding:9px 10px;font:inherit}.cp-adj-dlg textarea{min-height:96px;resize:vertical}.cp-adj-acoes{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;margin-top:12px}.cp-adj-btn{border:1px solid rgba(255,255,255,.2);border-radius:8px;padding:8px 14px;font:600 13px/1.2 inherit;cursor:pointer;background:transparent;color:#f3f6fb}.cp-adj-btn-pri{background:#1d71b8;border-color:#1d71b8;color:#fff}.cp-adj-btn-pri:disabled{opacity:.6;cursor:wait}.cp-adj-st{min-height:20px;margin-top:10px;font-size:13px}.cp-adj-st a{color:#7cc4ff}";document.head.appendChild(style);var fab=document.createElement("button");fab.type="button";fab.className="cp-adj-fab";fab.textContent=o.rotulo||"Pedir ajuste";var dlg=document.createElement("dialog");dlg.className="cp-adj-dlg";var h3=document.createElement("h3");h3.textContent=o.titulo||(cid?"Pedir ajuste \u00b7 conversa #"+cid:"Pedir ajuste");var lSec=document.createElement("label");lSec.textContent="Se\u00e7\u00e3o";var sel=document.createElement("select");secoes.forEach(function(s){var opt=document.createElement("option");opt.value=String(s);opt.textContent=String(s);sel.appendChild(opt);});var lTxt=document.createElement("label");lTxt.textContent="O que ajustar (Ctrl+Enter envia direto)";var ta=document.createElement("textarea");ta.placeholder="Descreva o ajuste para enviar direto na conversa...";try{var salvo=sessionStorage.getItem(CHAVE_RASC);if(salvo){ta.value=salvo;}}catch(_e){}var st=document.createElement("div");st.className="cp-adj-st";st.setAttribute("role","status");var acoes=document.createElement("div");acoes.className="cp-adj-acoes";var btFechar=document.createElement("button");btFechar.type="button";btFechar.className="cp-adj-btn";btFechar.textContent="Fechar";var btCopiar=document.createElement("button");btCopiar.type="button";btCopiar.className="cp-adj-btn";btCopiar.textContent="Copiar";var btEnviar=document.createElement("button");btEnviar.type="button";btEnviar.className="cp-adj-btn cp-adj-btn-pri";btEnviar.textContent="Enviar direto";acoes.appendChild(btFechar);acoes.appendChild(btCopiar);acoes.appendChild(btEnviar);dlg.appendChild(h3);dlg.appendChild(lSec);dlg.appendChild(sel);dlg.appendChild(lTxt);dlg.appendChild(ta);dlg.appendChild(st);dlg.appendChild(acoes);document.body.appendChild(fab);document.body.appendChild(dlg);function limparSt(){while(st.firstChild){st.removeChild(st.firstChild);}}function mostrarSt(msg,cor,linkUrl,linkTxt){limparSt();st.style.color=cor||"#cbd5e1";st.appendChild(document.createTextNode(msg));if(linkUrl&&linkTxt){st.appendChild(document.createTextNode(" "));var a=document.createElement("a");a.href=linkUrl;if(linkUrl.indexOf("/abrir")<0){a.target="_blank";a.rel="noopener noreferrer";}a.textContent=linkTxt;st.appendChild(a);}}fab.addEventListener("click",function(){limparSt();if(dlg.showModal){dlg.showModal();}else{dlg.setAttribute("open","");}ta.focus();});btFechar.addEventListener("click",function(){if(dlg.close){dlg.close();}else{dlg.removeAttribute("open");}});dlg.addEventListener("click",function(e){if(e.target===dlg&&dlg.close){dlg.close();}});btCopiar.addEventListener("click",function(){var corpo=ta.value.trim();if(!corpo){mostrarSt("Escreva o ajuste antes de copiar.","#fbbf24");return;}var fmt="[Ajuste \u00b7 "+SLUG+" \u00b7 "+sel.value+"]\n"+corpo;copiarTexto(fmt).then(function(ok){mostrarSt(ok?"Texto copiado.":"N\u00e3o foi poss\u00edvel copiar.",ok?"#4ade80":"#fbbf24");});});function acaoEnviar(){var corpo=ta.value.trim();if(!corpo){mostrarSt("Escreva o ajuste antes de enviar.","#fbbf24");ta.focus();return;}btEnviar.disabled=true;btEnviar.textContent="Enviando...";mostrarSt("Enviando direto para a conversa...","#93c5fd");enviar({sessao_id:sid,conversa_id:cid,secao:sel.value,texto:corpo}).then(function(res){if(res.ok){ta.value="";try{sessionStorage.removeItem(CHAVE_RASC);}catch(_e){}var alvoCid=res.conversa_id||cid;var alvoSid=res.sessao_id||sid;var urlConv=(PORTAL&&alvoSid)?PORTAL+"/sessoes/"+encodeURIComponent(alvoSid):"";mostrarSt("Enviado direto para a conversa"+(alvoCid?" #"+alvoCid:"")+"!","#4ade80",urlConv,urlConv?"Abrir conversa \u2197":"");}else if(res.sessaoExpirada){try{sessionStorage.setItem(CHAVE_RASC,corpo);}catch(_e){}mostrarSt(res.mensagem,"#fbbf24",res.reautenticarUrl,"Reautenticar p\u00e1gina");}else{mostrarSt(res.mensagem,"#f87171");}}).finally(function(){btEnviar.disabled=false;btEnviar.textContent="Enviar direto";});}btEnviar.addEventListener("click",acaoEnviar);ta.addEventListener("keydown",function(e){if((e.ctrlKey||e.metaKey)&&e.key==="Enter"){e.preventDefault();acaoEnviar();}});return {abrir:function(){fab.click();},fechar:function(){btFechar.click();}};}window.corppaneAjuste=Object.freeze({slug:SLUG,endpoint:ENDPOINT,portal:PORTAL,reautenticarUrl:REAUTH,enviar:enviar,montarBotao:montarBotao});})();"##;
+
+/// `GET /_nucleo/publicado/ajuste.js` no host isolado: serve o ajudante de envio direto de ajustes
+/// somente para publicados ativos com `visibilidade = 'time'`.
+async fn publicado_ajuste_js(
+    State(srv): State<Arc<Srv>>,
+    uri: Uri,
+    cab: HeaderMap,
+) -> Result<Response, ErroApi> {
+    let ped = pedido_isolado(&srv, &cab).await?;
+    let HostIsolado::Publicado(slug) = &ped.tipo else {
+        return Err(nao_encontrado());
+    };
+    let portal = origem_portal(&ped.dom).ok();
+    processar_publicado_ajuste_js(
+        &srv,
+        &ped.host,
+        portal.as_deref(),
+        slug,
+        false,
+        &Method::GET,
+        &uri,
+    )
+    .await
+}
+
+/// `GET /<slug>/_nucleo/publicado/ajuste.js` na hospedagem por caminho (`BASE="/<slug>"`).
+pub(crate) async fn publicado_ajuste_js_por_caminho(
+    srv: &Arc<Srv>,
+    alvo: &AlvoCaminho,
+    slug: &str,
+    metodo: &Method,
+    uri: &Uri,
+) -> Result<Response, ErroApi> {
+    let portal = alvo.portal.as_deref().map(|p| format!("https://{p}"));
+    processar_publicado_ajuste_js(srv, &alvo.host, portal.as_deref(), slug, true, metodo, uri).await
+}
+
+async fn processar_publicado_ajuste_js(
+    srv: &Arc<Srv>,
+    host: &str,
+    portal: Option<&str>,
+    slug: &str,
+    por_caminho: bool,
+    metodo: &Method,
+    uri: &Uri,
+) -> Result<Response, ErroApi> {
+    if !slug_publicado_ok(slug) {
+        return Err(nao_encontrado());
+    }
+    let nucleo = nucleo_arc(srv)?;
+    let p = match nucleo.c4.obter_publicado(slug).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return Err(nao_encontrado()),
+        Err(e) if e.status >= 500 => return Err(erro_servico_ocupado()),
+        Err(_) => return Err(nao_encontrado()),
+    };
+    let exp = crate::c4_estatico::exposicao(&p);
+    if p.estado != "ativo"
+        || p.visibilidade != "time"
+        || exp.visibilidade_efetiva != VisibilidadePublicado::Time
+    {
+        return Err(nao_encontrado());
+    }
+    if p.dominio_proprio.as_deref() == Some(host)
+        && crate::c4_estatico::dominio_proprio_servido(&p, &exp).as_deref() != Some(host)
+    {
+        return Err(nao_encontrado());
+    }
+    if !matches!(*metodo, Method::GET | Method::HEAD) {
+        let mut r = ErroApi::novo(
+            405,
+            "pedido.metodo_nao_permitido",
+            "Esta rota aceita exclusivamente GET e HEAD.",
+            false,
+        )
+        .into_response();
+        r.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        return cabecalhos_ativo(r);
+    }
+    sem_parametros(uri)?;
+    let base_lit = if por_caminho {
+        serde_json::to_string(&format!("/{slug}")).map_err(|_| ErroApi::interno("base"))?
+    } else {
+        "\"\"".to_owned()
+    };
+    let slug_lit = serde_json::to_string(slug).map_err(|_| ErroApi::interno("slug"))?;
+    let portal_lit =
+        serde_json::to_string(portal.unwrap_or_default()).map_err(|_| ErroApi::interno("portal"))?;
+    let js = PUBLICADO_AJUSTE_JS
+        .replacen("__BASE__", &base_lit, 1)
+        .replacen("__SLUG__", &slug_lit, 1)
+        .replacen("__PORTAL__", &portal_lit, 1);
+    let bytes = if *metodo == Method::HEAD {
+        Vec::new()
+    } else {
+        js.into_bytes()
+    };
+    cabecalhos_ativo(resposta("text/javascript; charset=utf-8", bytes))
 }
 
 // ------------------------------------------------------------ PUT /_nucleo/previa/estado

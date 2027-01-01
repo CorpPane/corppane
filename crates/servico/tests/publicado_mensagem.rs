@@ -1477,3 +1477,256 @@ async fn g_sessao_direta_sem_linha_em_conversas_entrega_com_conversa_id_ausente_
     assert_eq!(r_fech.codigo(), "sessao.fechada");
     assert_eq!(no.enviados().len(), 2);
 }
+
+// ------------------------------------------------------------ h. slug opcional, fallback seguro por conversa_id e ajuste.js
+
+#[tokio::test]
+async fn h_slug_opcional_e_resolucao_resiliente_por_conversa_id_sem_oraculo() {
+    let amb = subir().await;
+    hospedagem(&amb, Some(HOST_CAMINHO)).await;
+    let slug = "estudo-resiliente-h";
+    let orig_cam = format!("https://{HOST_CAMINHO}");
+    criar_publicado_aovivo(&amb, slug, "h-cria").await;
+    let no_ana = ligar_no(&amb, "no-ana-h", "ana").await;
+    let _no_bob = ligar_no(&amb, "no-bob-h", "bob").await;
+
+    let conv_ana = registrar_conversa_e_sessao(
+        &amb,
+        "no-ana-h",
+        "ana",
+        SESSAO_ANA_1,
+        "trabalho",
+        "ativa",
+        "livre",
+    )
+    .await;
+    let conv_bob = registrar_conversa_e_sessao(
+        &amb,
+        "no-bob-h",
+        "bob",
+        SESSAO_BOB_1,
+        "trabalho",
+        "ativa",
+        "livre",
+    )
+    .await;
+    // Simula rotação de sessão: SESSAO_ANA_2 registrada em `sessoes_antes` de `conv_ana`,
+    // ainda presente em SESSOES (dormindo/antiga) enquanto a sessão atual é SESSAO_ANA_1.
+    registrar_sessao_direta(&amb, "no-ana-h", "ana", SESSAO_ANA_2, "trabalho", "dormindo");
+    sqlx::query("UPDATE conversas SET sessoes_antes = ?1 WHERE id = ?2")
+        .bind(json!([SESSAO_ANA_2]).to_string())
+        .bind(conv_ana)
+        .execute(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+
+    let cookie_ana =
+        obter_cookie_publicado(&amb, TOK_ANA, slug, Some(HOST_CAMINHO), "h-bilh-ana").await;
+    let cab_ana = vec![
+        par("Origin", &orig_cam),
+        par("Sec-Fetch-Site", "same-origin"),
+        par("Cookie", &cookie_ana),
+    ];
+
+    // 1. Sem `slug` e sem `sessao_id`, só com `conversa_id` da própria pessoa -> 200 na sessão atual.
+    let r1 = pedir_host(
+        amb.porta,
+        "POST",
+        &format!("/{slug}/_nucleo/publicado/mensagem"),
+        HOST_CAMINHO,
+        &cab_ana,
+        Some(JSON_CT),
+        &json!({
+            "conversa_id": conv_ana,
+            "secao": "CTA",
+            "texto": "Deixar texto branco no botão verde.",
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(r1.status, 200, "{}", texto(&r1));
+    let j1 = r1.json();
+    assert_eq!(j1["ok"], true);
+    assert_eq!(j1["conversa_id"], conv_ana);
+    assert_eq!(j1["sessao_id"], SESSAO_ANA_1);
+
+    // 2. `sessao_id` obsoleto (não existe em SESSOES, ex.: UUID antigo do CLI) + `conversa_id` válida -> 200 na sessão atual.
+    let r2 = pedir_host(
+        amb.porta,
+        "POST",
+        &format!("/{slug}/_nucleo/publicado/mensagem"),
+        HOST_CAMINHO,
+        &cab_ana,
+        Some(JSON_CT),
+        &json!({
+            "sessao_id": SESSAO_INEXISTENTE,
+            "conversa_id": conv_ana,
+            "slug": "",
+            "texto": "Ajuste com UUID antigo do CLI.",
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(r2.status, 200, "{}", texto(&r2));
+    assert_eq!(r2.json()["sessao_id"], SESSAO_ANA_1);
+
+    // 3. `sessao_id` rotacionada (consta em `conversas.sessoes_antes`) + `conversa_id` -> 200 na sessão atual.
+    let r3 = pedir_host(
+        amb.porta,
+        "POST",
+        &format!("/{slug}/_nucleo/publicado/mensagem"),
+        HOST_CAMINHO,
+        &cab_ana,
+        Some(JSON_CT),
+        &json!({
+            "sessao_id": SESSAO_ANA_2,
+            "conversa_id": conv_ana,
+            "texto": "Ajuste após rotação de sessão.",
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(r3.status, 200, "{}", texto(&r3));
+    assert_eq!(r3.json()["sessao_id"], SESSAO_ANA_1);
+    assert_eq!(no_ana.enviados().len(), 3);
+
+    // 4. Sem `sessao_id` e sem `conversa_id` -> 400.
+    let r400 = pedir_host(
+        amb.porta,
+        "POST",
+        &format!("/{slug}/_nucleo/publicado/mensagem"),
+        HOST_CAMINHO,
+        &cab_ana,
+        Some(JSON_CT),
+        &json!({ "texto": "sem destino" }).to_string(),
+    )
+    .await;
+    assert_eq!(r400.status, 400, "{}", texto(&r400));
+
+    // 5. `conversa_id` de outra pessoa (bob) ou inexistente -> 404 uniforme sem oráculo.
+    let mut ref_404: Option<Vec<u8>> = None;
+    for payload in [
+        json!({ "conversa_id": conv_bob, "texto": "tentativa bob" }),
+        json!({ "sessao_id": SESSAO_INEXISTENTE, "conversa_id": conv_bob, "texto": "tentativa bob 2" }),
+        json!({ "conversa_id": 999_999, "texto": "inexistente" }),
+    ] {
+        let r = pedir_host(
+            amb.porta,
+            "POST",
+            &format!("/{slug}/_nucleo/publicado/mensagem"),
+            HOST_CAMINHO,
+            &cab_ana,
+            Some(JSON_CT),
+            &payload.to_string(),
+        )
+        .await;
+        assert_eq!(r.status, 404, "payload={payload} resp={}", texto(&r));
+        match &ref_404 {
+            None => ref_404 = Some(r.corpo),
+            Some(esp) => assert_eq!(&r.corpo, esp, "oráculo em {payload}"),
+        }
+    }
+    assert_eq!(no_ana.enviados().len(), 3);
+}
+
+#[tokio::test]
+async fn i_ajuste_js_serve_so_em_publicado_time_ativo_por_caminho_e_isolado() {
+    let amb = subir().await;
+    hospedagem(&amb, Some(HOST_CAMINHO)).await;
+    let slug = "estudo-js-i";
+    criar_publicado_aovivo(&amb, slug, "i-cria").await;
+    criar_app_no_ar(&amb, "app-i").await;
+
+    // 1. Por caminho: GET /<slug>/_nucleo/publicado/ajuste.js -> 200 JS com BASE="/<slug>" e SLUG.
+    let r_cam = pedir_host(
+        amb.porta,
+        "GET",
+        &format!("/{slug}/_nucleo/publicado/ajuste.js"),
+        HOST_CAMINHO,
+        &[],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r_cam.status, 200, "{}", texto(&r_cam));
+    let js_cam = texto(&r_cam);
+    assert!(js_cam.contains(&format!("var BASE=\"/{slug}\";")), "{js_cam}");
+    assert!(js_cam.contains(&format!("var SLUG=\"{slug}\";")), "{js_cam}");
+    assert!(js_cam.contains("window.corppaneAjuste=Object.freeze("));
+    assert_eq!(r_cam.h("x-content-type-options"), Some("nosniff"));
+    assert!(r_cam.h("access-control-allow-origin").is_none());
+
+    // 2. POST em ajuste.js -> 405 com Allow: GET, HEAD.
+    let r_405 = pedir_host(
+        amb.porta,
+        "POST",
+        &format!("/{slug}/_nucleo/publicado/ajuste.js"),
+        HOST_CAMINHO,
+        &[],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r_405.status, 405, "{}", texto(&r_405));
+    assert_eq!(r_405.h("allow"), Some("GET, HEAD"));
+
+    // 3. App ou raiz no host por caminho -> 404.
+    let r_app = pedir_host(
+        amb.porta,
+        "GET",
+        "/app-i/_nucleo/publicado/ajuste.js",
+        HOST_CAMINHO,
+        &[],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r_app.status, 404, "{}", texto(&r_app));
+    let r_raiz = pedir_host(
+        amb.porta,
+        "GET",
+        "/_nucleo/publicado/ajuste.js",
+        HOST_CAMINHO,
+        &[],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r_raiz.status, 404, "{}", texto(&r_raiz));
+
+    // 4. Modo isolado: GET /_nucleo/publicado/ajuste.js -> 200 com BASE="".
+    hospedagem(&amb, None).await;
+    let host_iso = format!("{slug}.{DOMINIO_PUB}");
+    let r_iso = pedir_host(
+        amb.porta,
+        "GET",
+        "/_nucleo/publicado/ajuste.js",
+        &host_iso,
+        &[],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r_iso.status, 200, "{}", texto(&r_iso));
+    let js_iso = texto(&r_iso);
+    assert!(js_iso.contains("var BASE=\"\";"), "{js_iso}");
+    assert!(js_iso.contains(&format!("var SLUG=\"{slug}\";")), "{js_iso}");
+
+    // 5. Publicado não-time (publico) -> 404.
+    sqlx::query("UPDATE publicados SET visibilidade = 'publico' WHERE slug = ?1")
+        .bind(slug)
+        .execute(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+    let r_pub = pedir_host(
+        amb.porta,
+        "GET",
+        "/_nucleo/publicado/ajuste.js",
+        &host_iso,
+        &[],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r_pub.status, 404, "{}", texto(&r_pub));
+}
