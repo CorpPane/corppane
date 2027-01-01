@@ -19,7 +19,12 @@ import {
 } from './pedir-ia.js';
 import {
   garantirCssCodigo, detectarLinguagem, tokenizarLinhas, emitirTokens, montarDiffUnificado, realcarBlocosNaConversa, MAX_CHARS_LINHA,
+  LIMIAR_VIRTUAL_LINHAS, JANELA_VIRTUAL_LINHAS, calcularJanelaVirtual,
 } from './realce-codigo.js';
+
+function comportamentoRolagem() {
+  return (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches) ? 'auto' : 'smooth';
+}
 import { seloNuvem, faixaSomenteNuvem, executarTrazerDisco } from './nuvem-arquivos.js';
 garantirCssArquivos();
 
@@ -426,6 +431,18 @@ export class VisualizadorArquivo {
     this.ctlDiff = null;
 
     this.menuAberto = false;
+    this.janelaIni = 0;
+    this.mostrarTodasLinhas = false;
+    this._chaveCorpo = null;
+    this._chaveVersoes = null;
+    this._ocultosConteudo = 0;
+    this._ocultosVersoes = 0;
+    this._cascaMontada = false;
+    this._codCtx = null;
+    this._imgCtx = null;
+    this._mdCtx = null;
+    this._menuWrap = null;
+    this._btMenu = null;
     this.geracaoLocal = 1;
     this.revisaoMidia = 0;
     this.ctlLocal = null;
@@ -470,14 +487,12 @@ export class VisualizadorArquivo {
         }
       }
       if (e.key === 'Escape' && this.menuAberto) {
-        this.menuAberto = false;
-        this.render();
+        this.fecharMenu(true);
       }
     };
     const aoPointer = (e) => {
       if (this.menuAberto && !e.target.closest('.arq-menu-wrap')) {
-        this.menuAberto = false;
-        this.render();
+        this.fecharMenu(false);
       }
     };
     document.addEventListener('keydown', aoTecla);
@@ -544,7 +559,23 @@ export class VisualizadorArquivo {
 
   irParaLinha(linha) {
     this.faixaLinha = parseFaixaLinha(linha);
+    if (this.faixaLinha && this.faixaLinha.inicio > 0) {
+      const targetIdx = this.faixaLinha.inicio - 1;
+      if (this._codCtx && this._codCtx.virtual) {
+        if (targetIdx < this._codCtx.ini || targetIdx >= this._codCtx.fim) {
+          this.janelaIni = Math.max(0, targetIdx - Math.floor(JANELA_VIRTUAL_LINHAS / 2));
+          this._codCtx.repintarJanela(false);
+        }
+      } else {
+        this.janelaIni = Math.max(0, targetIdx - Math.floor(JANELA_VIRTUAL_LINHAS / 2));
+      }
+    }
     if (this.tipo === 'markdown' || this.tipo === 'html' || this.tipo === 'csv') this.modo = 'codigo';
+    if (this._codCtx && this.modo === 'codigo') {
+      this._codCtx.atualizarFaixa();
+      this.rolarLinhaDestaque();
+      return;
+    }
     this.render();
     this.rolarLinhaDestaque();
   }
@@ -565,6 +596,7 @@ export class VisualizadorArquivo {
     const sinal = this.novoSinal();
     this.erro = null;
     this.conflito409 = null;
+    this._chaveCorpo = null;
 
     if (this.tipo === 'video' || this.tipo === 'audio' || this.tipo === 'imagem' || this.tipo === 'binario') {
       this.carregando = false;
@@ -982,40 +1014,8 @@ export class VisualizadorArquivo {
       }, () => this.salvar())
       : null;
 
-    const menuWrap = h('div.arq-menu-wrap',
-      botao('', {
-        classe: 'fantasma pequeno icone',
-        icone: 'mais',
-        rotuloAria: 'Mais ações do arquivo',
-        'aria-expanded': this.menuAberto ? 'true' : 'false',
-        'data-acao': 'arq-menu',
-      }, () => {
-        this.menuAberto = !this.menuAberto;
-        this.render();
-      }),
-      this.menuAberto ? h('div.menu.arq-menu', { role: 'menu' },
-        botao('Abrir ao lado', { classe: 'fantasma pequeno', icone: 'dividir', role: 'menuitem' }, () => {
-          this.menuAberto = false;
-          this.aoAbrirArquivo({ caminho: this.caminho, nome: this.nome }, { dividir: true, ...(this.no ? { no: this.no } : {}) });
-          this.render();
-        }),
-        botao('Copiar caminho', { classe: 'fantasma pequeno', icone: 'copiar', role: 'menuitem' }, async () => {
-          this.menuAberto = false;
-          try {
-            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-              await navigator.clipboard.writeText(this.caminho);
-              avisar(`Caminho copiado: ${this.caminho}`);
-            }
-          } catch { /* ignora */ }
-          this.render();
-        }),
-        botao('Citar na conversa', { classe: 'fantasma pequeno', icone: 'conversas', role: 'menuitem' }, () => {
-          this.menuAberto = false;
-          this.aoCitar(this.caminho);
-          this.render();
-        }),
-      ) : null,
-    );
+    this.menuWrap = this._montarMenuWrap();
+    const menuWrap = this.menuWrap;
 
     return h('header.arq-cab',
       h('div.arq-cab-esq',
@@ -1044,6 +1044,99 @@ export class VisualizadorArquivo {
         menuWrap,
       ),
     );
+  }
+
+  _montarMenuWrap() {
+    this._btMenu = botao('', {
+      classe: 'fantasma pequeno icone',
+      icone: 'mais',
+      rotuloAria: 'Mais ações do arquivo',
+      'aria-expanded': this.menuAberto ? 'true' : 'false',
+      'data-acao': 'arq-menu',
+    }, () => this.alternarMenu());
+    this._menuWrap = h('div.arq-menu-wrap', this._btMenu);
+    if (this.menuAberto) this._menuWrap.append(this._criarPopupMenu());
+    return this._menuWrap;
+  }
+
+  _criarPopupMenu() {
+    const menu = h('div.menu.arq-menu', {
+      role: 'menu',
+      on: {
+        keydown: (e) => {
+          const bts = [...menu.querySelectorAll('button')];
+          if (!bts.length) return;
+          const idx = bts.indexOf(document.activeElement);
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            e.stopPropagation();
+            const p = bts[(idx + 1 + bts.length) % bts.length];
+            if (p && typeof p.focus === 'function') p.focus();
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            e.stopPropagation();
+            const a = bts[(idx - 1 + bts.length) % bts.length];
+            if (a && typeof a.focus === 'function') a.focus();
+          } else if (e.key === 'Home') {
+            e.preventDefault();
+            if (bts[0] && typeof bts[0].focus === 'function') bts[0].focus();
+          } else if (e.key === 'End') {
+            e.preventDefault();
+            const u = bts[bts.length - 1];
+            if (u && typeof u.focus === 'function') u.focus();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            this.fecharMenu(true);
+          }
+        },
+      },
+    },
+      botao('Abrir ao lado', { classe: 'fantasma pequeno', icone: 'dividir', role: 'menuitem' }, () => {
+        this.fecharMenu(false);
+        this.aoAbrirArquivo({ caminho: this.caminho, nome: this.nome }, { dividir: true, ...(this.no ? { no: this.no } : {}) });
+      }),
+      botao('Copiar caminho', { classe: 'fantasma pequeno', icone: 'copiar', role: 'menuitem' }, async () => {
+        this.fecharMenu(false);
+        try {
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(this.caminho);
+            avisar(`Caminho copiado: ${this.caminho}`);
+          }
+        } catch { /* ignora */ }
+      }),
+      botao('Citar na conversa', { classe: 'fantasma pequeno', icone: 'conversas', role: 'menuitem' }, () => {
+        this.fecharMenu(false);
+        this.aoCitar(this.caminho);
+      }),
+    );
+    return menu;
+  }
+
+  alternarMenu() {
+    this.menuAberto = !this.menuAberto;
+    this._sincronizarMenu();
+    if (this.menuAberto && this._menuWrap) {
+      const first = this._menuWrap.querySelector('.arq-menu')?.querySelector('button');
+      if (first && typeof first.focus === 'function') first.focus();
+    }
+  }
+
+  fecharMenu(devolverFoco = false) {
+    this.menuAberto = false;
+    this._sincronizarMenu();
+    if (devolverFoco && this._btMenu && typeof this._btMenu.focus === 'function') this._btMenu.focus();
+  }
+
+  _sincronizarMenu() {
+    if (!this._menuWrap || !this._btMenu) return;
+    this._btMenu.setAttribute('aria-expanded', this.menuAberto ? 'true' : 'false');
+    const atual = this._menuWrap.querySelector('.arq-menu');
+    if (this.menuAberto && !atual) {
+      this._menuWrap.append(this._criarPopupMenu());
+    } else if (!this.menuAberto && atual) {
+      atual.remove();
+    }
   }
 
   montarSeletorVelocidade(midiaEl) {
@@ -1144,7 +1237,7 @@ export class VisualizadorArquivo {
         },
         click: () => {
           this.zoom = this.zoom === 'ajustar' ? '100' : 'ajustar';
-          this.render();
+          this._sincronizarImgEstado();
         },
       },
     });
@@ -1155,28 +1248,54 @@ export class VisualizadorArquivo {
       const base = idxAtual <= 0 ? 3 : idxAtual; // 'ajustar' parte de '100'
       const prox = Math.min(ZOOMS_VALIDOS.length - 1, Math.max(1, base + delta));
       this.zoom = ZOOMS_VALIDOS[prox];
-      this.render();
+      this._sincronizarImgEstado();
     };
+
+    const valEl = h('span.apoio.num.vis-zoom-val', this.zoom === 'ajustar' ? 'Ajustar' : `${this.zoom}%`);
+    const btAjustar = botao('Ajustar', { classe: `fantasma pequeno${this.zoom === 'ajustar' ? ' ativa' : ''}`, 'data-acao': 'zoom-ajustar' }, () => { this.zoom = 'ajustar'; this._sincronizarImgEstado(); });
+    const bt100 = botao('1:1', { classe: `fantasma pequeno${this.zoom === '100' ? ' ativa' : ''}`, 'data-acao': 'zoom-100' }, () => { this.zoom = '100'; this._sincronizarImgEstado(); });
+    const btsFundo = FUNDOS_IMG.map((f) => botao(f === 'xadrez' ? 'Xadrez' : f === 'claro' ? 'Claro' : 'Escuro', {
+      classe: `fantasma pequeno${this.fundoImg === f ? ' ativa' : ''}`,
+      'aria-pressed': this.fundoImg === f ? 'true' : 'false',
+      'data-fundo-op': f,
+    }, () => { this.fundoImg = validarFundoImg(f); this._sincronizarImgEstado(); }));
+
+    this._imgCtx = { palco, img, urlOriginal, valEl, btAjustar, bt100, btsFundo };
 
     const barra = h('div.vis-barra-sec',
       h('div.vis-zoom-grupo', { role: 'group', 'aria-label': 'Zoom da imagem' },
         botao('−', { classe: 'fantasma pequeno', rotuloAria: 'Diminuir zoom', 'data-acao': 'zoom-menos' }, () => ajustarDegrau(-1)),
-        h('span.apoio.num.vis-zoom-val', this.zoom === 'ajustar' ? 'Ajustar' : `${this.zoom}%`),
+        valEl,
         botao('+', { classe: 'fantasma pequeno', rotuloAria: 'Aumentar zoom', 'data-acao': 'zoom-mais' }, () => ajustarDegrau(1)),
-        botao('Ajustar', { classe: `fantasma pequeno${this.zoom === 'ajustar' ? ' ativa' : ''}`, 'data-acao': 'zoom-ajustar' }, () => { this.zoom = 'ajustar'; this.render(); }),
-        botao('1:1', { classe: `fantasma pequeno${this.zoom === '100' ? ' ativa' : ''}`, 'data-acao': 'zoom-100' }, () => { this.zoom = '100'; this.render(); }),
+        btAjustar,
+        bt100,
         this.imgOriginal ? null : botao('Ver original', { classe: 'fantasma pequeno', 'data-acao': 'img-original' }, () => { this.imgOriginal = true; this.render(); }),
       ),
-      h('div.vis-fundo-grupo', { role: 'group', 'aria-label': 'Fundo da imagem' },
-        FUNDOS_IMG.map((f) => botao(f === 'xadrez' ? 'Xadrez' : f === 'claro' ? 'Claro' : 'Escuro', {
-          classe: `fantasma pequeno${this.fundoImg === f ? ' ativa' : ''}`,
-          'aria-pressed': this.fundoImg === f ? 'true' : 'false',
-          'data-fundo-op': f,
-        }, () => { this.fundoImg = validarFundoImg(f); this.render(); })),
-      ),
+      h('div.vis-fundo-grupo', { role: 'group', 'aria-label': 'Fundo da imagem' }, ...btsFundo),
       dimEl,
     );
     return h('div.vis-midia-wrap', barra, palco);
+  }
+
+  _sincronizarImgEstado() {
+    if (!this._imgCtx) return;
+    const z = validarZoom(this.zoom);
+    const f = validarFundoImg(this.fundoImg);
+    const { palco, img, urlOriginal, valEl, btAjustar, bt100, btsFundo } = this._imgCtx;
+    if (z !== 'ajustar' && !this.imgOriginal) {
+      this.imgOriginal = true;
+      img.setAttribute('src', urlOriginal);
+    }
+    palco.setAttribute('data-zoom', z);
+    palco.setAttribute('data-fundo-img', f);
+    valEl.textContent = z === 'ajustar' ? 'Ajustar' : `${z}%`;
+    btAjustar.classList.toggle('ativa', z === 'ajustar');
+    bt100.classList.toggle('ativa', z === '100');
+    btsFundo.forEach((b, i) => {
+      const ativo = FUNDOS_IMG[i] === f;
+      b.classList.toggle('ativa', ativo);
+      b.setAttribute('aria-pressed', ativo ? 'true' : 'false');
+    });
   }
 
   // 3. Áudio
@@ -1237,29 +1356,43 @@ export class VisualizadorArquivo {
           on: {
             click: (e) => {
               e.preventDefault();
-              if (t.el && typeof t.el.scrollIntoView === 'function') t.el.scrollIntoView({ behavior: 'smooth' });
+              if (t.el && typeof t.el.scrollIntoView === 'function') t.el.scrollIntoView({ behavior: comportamentoRolagem() });
             },
           },
         });
         ocultosToc += revelarEm(link, t.texto);
         return h('li', { 'data-nivel-toc': String(Math.min(6, Math.max(1, t.nivel))) }, link);
       }));
+      const btToc = botao(this.tocAberto ? 'Ocultar' : 'Mostrar', { classe: 'fantasma pequeno', 'data-acao': 'toc-alternar' }, () => {
+        this.tocAberto = !this.tocAberto;
+        if (this._mdCtx) this._mdCtx.sincronizar();
+      });
       tocEl = h('aside.vis-toc', { 'aria-label': 'Sumário do documento', classe: this.tocAberto ? 'aberto' : 'fechado' },
         h('div.vis-toc-cab',
           h('span.vis-toc-tit', h('strong', 'Sumário'), h('span.apoio', ` (${res.titulos.length})`)),
-          botao(this.tocAberto ? 'Ocultar' : 'Mostrar', { classe: 'fantasma pequeno', 'data-acao': 'toc-alternar' }, () => {
-            this.tocAberto = !this.tocAberto;
-            this.render();
-          }),
+          btToc,
         ),
-        this.tocAberto ? lista : null,
+        lista,
       );
-    }
-    const clsGrade = temToc ? (this.tocAberto ? 'com-toc' : 'com-toc toc-fechado') : '';
-    return {
-      el: h('div.vis-md-grade', { classe: clsGrade },
+      lista.hidden = !this.tocAberto;
+      const gradeEl = h('div.vis-md-grade', { classe: this.tocAberto ? 'com-toc' : 'com-toc toc-fechado' },
         h('div.vis-md-corpo', res.el),
         tocEl,
+      );
+      this._mdCtx = {
+        sincronizar: () => {
+          lista.hidden = !this.tocAberto;
+          btToc.textContent = this.tocAberto ? 'Ocultar' : 'Mostrar';
+          tocEl.className = `vis-toc ${this.tocAberto ? 'aberto' : 'fechado'}`;
+          gradeEl.className = `vis-md-grade ${this.tocAberto ? 'com-toc' : 'com-toc toc-fechado'}`;
+        },
+      };
+      return { el: gradeEl, ocultos: res.ocultos + ocultosToc };
+    }
+    this._mdCtx = null;
+    return {
+      el: h('div.vis-md-grade',
+        h('div.vis-md-corpo', res.el),
       ),
       ocultos: res.ocultos + ocultosToc,
     };
@@ -1303,7 +1436,7 @@ export class VisualizadorArquivo {
           this.paginaPdf = n;
           this.render();
           const fig = this.raiz && this.raiz.querySelector(`.vis-pdf-pag[data-pagina="${n}"]`);
-          if (fig && typeof fig.scrollIntoView === 'function') fig.scrollIntoView({ behavior: 'smooth' });
+          if (fig && typeof fig.scrollIntoView === 'function') fig.scrollIntoView({ behavior: comportamentoRolagem() });
         },
       },
     });
@@ -1439,24 +1572,74 @@ export class VisualizadorArquivo {
     };
   }
 
-  // 7b. Código / Texto: leitor de código com realce léxico, busca inline, quebra de linha, Shift+clique e M-73
+  // 7b. Código / Texto: leitor de código com realce léxico, janela virtual > 600 linhas, busca inline e patch incremental de faixa
   montarCodigo() {
     garantirCssCodigo();
     const lang = detectarLinguagem(this.caminho, this.conteudoDisco);
     const linhasTok = tokenizarLinhas(this.conteudoDisco, lang.id);
     const totalLinhas = linhasTok.length;
+    const ocultosTotais = contarOcultos(this.conteudoDisco);
     const digitos = String(Math.min(5, Math.max(2, String(totalLinhas).length)));
     const tam = Number.isFinite(this.metaTexto && this.metaTexto.tamanho)
       ? bytes(this.metaTexto.tamanho)
       : Number.isFinite(this.metaInicial.tamanho) ? bytes(this.metaInicial.tamanho) : '';
 
+    const usaVirtual = totalLinhas > LIMIAR_VIRTUAL_LINHAS && !this.mostrarTodasLinhas && !this.quebraCodigo;
     const grade = h('div.vis-cod-grade', { role: 'region', 'aria-label': `Conteúdo de ${this.nome}` });
     const wrap = h('div.vis-cod-wrap', {
       'data-lang': lang.id,
       'data-digitos': digitos,
       'data-tab': String(lang.tabSize || 2),
+      'data-total-linhas': String(totalLinhas),
+      ...(usaVirtual ? { 'data-virtual': '1' } : {}),
       ...(this.quebraCodigo ? { 'data-quebra': '1' } : {}),
     }, grade);
+
+    const barraJanela = h('div.vis-cod-janela-bar', { hidden: true, 'data-cod-janela': '1' });
+    const infoJanela = h('span');
+    const btJanAnt = botao('↑ Anteriores', { classe: 'fantasma pequeno', 'data-acao': 'cod-jan-ant' }, () => {
+      this.janelaIni = Math.max(0, this.janelaIni - JANELA_VIRTUAL_LINHAS);
+      pintarGrade(false);
+    });
+    const btJanProx = botao('↓ Próximas', { classe: 'fantasma pequeno', 'data-acao': 'cod-jan-prox' }, () => {
+      this.janelaIni = Math.min(Math.max(0, totalLinhas - JANELA_VIRTUAL_LINHAS), this.janelaIni + JANELA_VIRTUAL_LINHAS);
+      pintarGrade(false);
+    });
+    const btJanTudo = botao(`Mostrar todas (${totalLinhas})`, { classe: 'fantasma pequeno', 'data-acao': 'cod-jan-tudo' }, () => {
+      this.mostrarTodasLinhas = true;
+      this.render();
+    });
+    barraJanela.append(infoJanela, h('div.acoes', btJanAnt, btJanProx, btJanTudo));
+
+    const faixaHost = h('span.cod-faixa-host');
+    const atualizarFaixaDom = () => {
+      if (!this.faixaLinha) {
+        limpar(faixaHost);
+      } else {
+        const refTxt = this.faixaLinha.fim > this.faixaLinha.inicio
+          ? `L${this.faixaLinha.inicio}–L${this.faixaLinha.fim}`
+          : `L${this.faixaLinha.inicio}`;
+        limpar(faixaHost, h('span.cod-faixa-ref',
+          refTxt,
+          botao('Copiar ref.', { classe: 'fantasma pequeno', 'data-acao': 'cod-copiar-ref' }, async () => {
+            const sufixo = this.faixaLinha.fim > this.faixaLinha.inicio
+              ? `#L${this.faixaLinha.inicio}-L${this.faixaLinha.fim}`
+              : `#L${this.faixaLinha.inicio}`;
+            try {
+              if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                await navigator.clipboard.writeText(`${this.caminho}${sufixo}`);
+                avisar(`Referência copiada: ${this.nome}${sufixo}`);
+              }
+            } catch { /* ignora */ }
+          }),
+        ));
+      }
+      for (const row of grade.querySelectorAll('.vis-cod-linha')) {
+        const n = Number(row.getAttribute('data-linha'));
+        const destaque = !!(this.faixaLinha && n >= this.faixaLinha.inicio && n <= this.faixaLinha.fim);
+        row.classList.toggle('linha-destaque', destaque);
+      }
+    };
 
     const contBusca = h('span.cod-busca-cont.num', { 'aria-live': 'polite' });
     const btAnt = botao('↑', { classe: 'fantasma pequeno', rotuloAria: 'Ocorrência anterior', 'data-acao': 'cod-busca-ant', disabled: true }, () => navegarBusca(-1));
@@ -1487,13 +1670,45 @@ export class VisualizadorArquivo {
       },
     });
 
+    const linhasBrutas = usaVirtual ? this.conteudoDisco.replace(/\r\n?/g, '\n').split('\n') : null;
+    const coletarOcorrencias = (termo) => {
+      if (!termo || !linhasBrutas) return null;
+      const agulha = termo.toLowerCase();
+      const hits = [];
+      for (let i = 0; i < totalLinhas; i++) {
+        const l = (linhasBrutas[i] || '').toLowerCase();
+        let pos = 0;
+        while ((pos = l.indexOf(agulha, pos)) >= 0) {
+          hits.push(i);
+          pos += agulha.length || 1;
+        }
+      }
+      return hits;
+    };
+
     const pintarGrade = (rolarBusca = false) => {
       const termo = this.buscaCodigo.trim();
-      const buscaRef = termo ? { total: 0, ativoIdx: this.buscaIdx } : null;
+      const hits = usaVirtual ? coletarOcorrencias(termo) : null;
+      if (hits && hits.length > 0 && this.buscaIdx >= hits.length) this.buscaIdx = 0;
+      if (rolarBusca && hits && hits.length > 0) {
+        const linhaAlvo = hits[this.buscaIdx];
+        if (linhaAlvo < this.janelaIni || linhaAlvo >= this.janelaIni + JANELA_VIRTUAL_LINHAS) {
+          this.janelaIni = Math.max(0, Math.min(totalLinhas - JANELA_VIRTUAL_LINHAS, linhaAlvo - Math.floor(JANELA_VIRTUAL_LINHAS / 2)));
+        }
+      }
+      const jan = usaVirtual
+        ? calcularJanelaVirtual(this.janelaIni, totalLinhas, JANELA_VIRTUAL_LINHAS)
+        : { virtual: false, ini: 0, fim: totalLinhas, total: totalLinhas };
+      this.janelaIni = jan.ini;
+      let offsetAntes = 0;
+      if (hits && jan.ini > 0) {
+        for (const lIdx of hits) if (lIdx < jan.ini) offsetAntes++;
+      }
+      const buscaRef = termo ? { total: offsetAntes, ativoIdx: this.buscaIdx } : null;
       let ocultosLocal = 0;
       const frag = document.createDocumentFragment();
 
-      for (let i = 0; i < totalLinhas; i++) {
+      for (let i = jan.ini; i < jan.fim; i++) {
         const num = i + 1;
         const destaque = !!(this.faixaLinha && num >= this.faixaLinha.inicio && num <= this.faixaLinha.fim);
         const elTxt = h('span.vis-cod-txt');
@@ -1519,7 +1734,7 @@ export class VisualizadorArquivo {
                   } else {
                     this.faixaLinha = { inicio: num, fim: num };
                   }
-                  this.render();
+                  atualizarFaixaDom();
                 },
               },
             }, String(num)),
@@ -1529,9 +1744,24 @@ export class VisualizadorArquivo {
       }
 
       grade.replaceChildren(frag);
-      this.buscaTotal = buscaRef ? buscaRef.total : 0;
+      if (this._codCtx) {
+        this._codCtx.ini = jan.ini;
+        this._codCtx.fim = jan.fim;
+      }
+      if (jan.virtual) {
+        wrap.setAttribute('data-virtual', '1');
+        wrap.setAttribute('data-janela-ini', String(jan.ini + 1));
+        wrap.setAttribute('data-janela-fim', String(jan.fim));
+        barraJanela.hidden = false;
+        infoJanela.textContent = `Mostrando linhas ${jan.ini + 1}–${jan.fim} de ${totalLinhas}`;
+        btJanAnt.disabled = jan.ini <= 0;
+        btJanProx.disabled = jan.fim >= totalLinhas;
+      } else {
+        barraJanela.hidden = true;
+      }
+      this.buscaTotal = hits ? hits.length : (buscaRef ? buscaRef.total : 0);
       if (termo) {
-        if (this.buscaTotal > 0 && this.buscaIdx >= this.buscaTotal) {
+        if (!hits && this.buscaTotal > 0 && this.buscaIdx >= this.buscaTotal) {
           this.buscaIdx = 0;
           return pintarGrade(rolarBusca);
         }
@@ -1549,7 +1779,7 @@ export class VisualizadorArquivo {
         btAnt.disabled = true;
         btProx.disabled = true;
       }
-      return ocultosLocal;
+      return Math.max(ocultosLocal, ocultosTotais);
     };
 
     const navegarBusca = (delta) => {
@@ -1558,26 +1788,16 @@ export class VisualizadorArquivo {
       pintarGrade(true);
     };
 
-    const ocultos = pintarGrade(false);
+    this._codCtx = {
+      virtual: usaVirtual,
+      ini: 0,
+      fim: totalLinhas,
+      atualizarFaixa: atualizarFaixaDom,
+      repintarJanela: pintarGrade,
+    };
 
-    const faixaRef = this.faixaLinha
-      ? h('span.cod-faixa-ref',
-        this.faixaLinha.fim > this.faixaLinha.inicio
-          ? `L${this.faixaLinha.inicio}–L${this.faixaLinha.fim}`
-          : `L${this.faixaLinha.inicio}`,
-        botao('Copiar ref.', { classe: 'fantasma pequeno', 'data-acao': 'cod-copiar-ref' }, async () => {
-          const sufixo = this.faixaLinha.fim > this.faixaLinha.inicio
-            ? `#L${this.faixaLinha.inicio}-L${this.faixaLinha.fim}`
-            : `#L${this.faixaLinha.inicio}`;
-          try {
-            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-              await navigator.clipboard.writeText(`${this.caminho}${sufixo}`);
-              avisar(`Referência copiada: ${this.nome}${sufixo}`);
-            }
-          } catch { /* ignora */ }
-        }),
-      )
-      : null;
+    const ocultos = pintarGrade(false);
+    atualizarFaixaDom();
 
     const btQuebra = botao('Quebrar', {
       classe: 'fantasma pequeno',
@@ -1601,7 +1821,8 @@ export class VisualizadorArquivo {
         if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
           await navigator.clipboard.writeText(this.conteudoDisco);
           btCopiar.textContent = 'Copiado';
-          setTimeout(() => { btCopiar.textContent = 'Copiar'; }, 1500);
+          const t = setTimeout(() => { btCopiar.textContent = 'Copiar'; }, 1500);
+          if (t && typeof t.unref === 'function') t.unref();
         }
       } catch { /* ignora */ }
     });
@@ -1613,7 +1834,7 @@ export class VisualizadorArquivo {
           `${totalLinhas} ${totalLinhas === 1 ? 'linha' : 'linhas'}`,
           tam,
         ].filter(Boolean).join(' · ')),
-        faixaRef,
+        faixaHost,
       ),
       h('div.cod-barra-dir',
         h('div.cod-busca-grupo', inpBusca, contBusca, btAnt, btProx),
@@ -1622,12 +1843,24 @@ export class VisualizadorArquivo {
       ),
     );
 
-    return { el: h('div.vis-cod-shell', barra, wrap), ocultos };
+    return { el: h('div.vis-cod-shell', barra, barraJanela, wrap), ocultos };
   }
 
-  // 7c. Editor <textarea> + Ctrl+S + resolução 409 Conflict
+  // 7c. Editor <textarea> + L:C + Tab + Ctrl+S + resolução 409 Conflict
   montarEditor() {
     const somLeit = !this.podeEditarArquivo();
+    const langEdit = detectarLinguagem(this.caminho, this.rascunho);
+    const indentStr = ' '.repeat(langEdit.tabSize || 2);
+    const posEl = h('span.arq-editor-pos', { 'data-editor-pos': '1' }, 'L1:C1');
+    const atualizarPos = () => {
+      const val = String(ta.value || '');
+      const sel = Number.isFinite(ta.selectionStart) ? ta.selectionStart : 0;
+      const antes = val.slice(0, sel);
+      const ultNl = antes.lastIndexOf('\n');
+      const lin = antes.split('\n').length;
+      const col = sel - ultNl;
+      posEl.textContent = `L${lin}:C${col}`;
+    };
     const ta = h('textarea.campo.arq-editor.mono', {
       value: this.rascunho,
       disabled: somLeit,
@@ -1639,9 +1872,44 @@ export class VisualizadorArquivo {
           this.definirSuja(this.rascunho !== this.conteudoDisco);
           const bt = this.raiz && this.raiz.querySelector('[data-acao="arq-salvar"]');
           if (bt) bt.disabled = this.salvando || !this.suja;
+          atualizarPos();
+        },
+        keyup: atualizarPos,
+        click: atualizarPos,
+        keydown: (e) => {
+          if (e.key === 'Tab' && !somLeit) {
+            e.preventDefault();
+            const start = Number.isFinite(ta.selectionStart) ? ta.selectionStart : 0;
+            const end = Number.isFinite(ta.selectionEnd) ? ta.selectionEnd : start;
+            const val = String(ta.value || '');
+            if (e.shiftKey) {
+              const iniLinha = val.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+              const prefixo = val.slice(iniLinha, iniLinha + indentStr.length);
+              if (prefixo === indentStr || prefixo.startsWith(' ')) {
+                const cortar = prefixo === indentStr ? indentStr.length : 1;
+                ta.value = val.slice(0, iniLinha) + val.slice(iniLinha + cortar);
+                if (typeof ta.setSelectionRange === 'function') {
+                  ta.setSelectionRange(Math.max(iniLinha, start - cortar), Math.max(iniLinha, end - cortar));
+                }
+              }
+            } else {
+              ta.value = val.slice(0, start) + indentStr + val.slice(end);
+              if (typeof ta.setSelectionRange === 'function') {
+                ta.setSelectionRange(start + indentStr.length, start + indentStr.length);
+              }
+            }
+            this.rascunho = ta.value;
+            this.definirSuja(this.rascunho !== this.conteudoDisco);
+            const bt = this.raiz && this.raiz.querySelector('[data-acao="arq-salvar"]');
+            if (bt) bt.disabled = this.salvando || !this.suja;
+            atualizarPos();
+          }
         },
       },
     });
+    const barraEdit = h('div.arq-editor-barra',
+      posEl,
+      h('span.apoio', 'Tab indenta · Shift+Tab recua · Ctrl+S salva'));
 
     let blocoConflito = null;
     if (this.conflito409) {
@@ -1687,7 +1955,7 @@ export class VisualizadorArquivo {
       ? h('div.faixa.vez', h('span.faixa-tit', 'Arquivo de execução automática (PS-A7).'), h('span', 'Salvar exige conta administrador e confirmação explícita.'))
       : null;
 
-    return h('div.vis-editor-wrap', avisoExec, blocoConflito, ta);
+    return h('div.vis-editor-wrap', avisoExec, blocoConflito, barraEdit, ta);
   }
 
   // 8. Binários / Escritório
@@ -2049,66 +2317,153 @@ export class VisualizadorArquivo {
     return { el, ocultos };
   }
 
+  _calcularChaveCorpo() {
+    if (this.versaoDiffExpandido && this.versaoDiff && this.versoesAberto) {
+      const d = this.versaoDiff;
+      return `diff:${d.sha || ''}:${d.carregando ? 1 : 0}:${d.estado || ''}:${d.semAlteracao ? 1 : 0}:${d.mudanca ? 1 : 0}:${d.erro || ''}:${(d.diff || '').length}`;
+    }
+    if (this.carregando) return 'carregando';
+    if (this.erro) return `erro:${this.erro.status || ''}:${this.erro.codigo || ''}:${this.tipo}`;
+    if (this.modo === 'editar') {
+      const c = this.conflito409;
+      return `editar:${this.area}:${this.caminho}:${this.revisaoMidia}:${this.podeEditarArquivo() ? 1 : 0}:${c ? `${c.etagAtual}:${c.mostrarDiff ? 1 : 0}:${(c.conteudoRemoto || '').length}` : ''}`;
+    }
+    if (this.tipo === 'video' || this.tipo === 'audio' || this.tipo === 'binario') {
+      return `${this.tipo}:${this.area}:${this.caminho}:${this.no}:${this.revisaoMidia}`;
+    }
+    if (this.tipo === 'imagem' || (this.tipo === 'svg' && this.modo === 'previa')) {
+      return `img:${this.area}:${this.caminho}:${this.no}:${this.revisaoMidia}:${this.imgOriginal ? 1 : 0}`;
+    }
+    if ((this.tipo === 'markdown' || this.tipo === 'texto') && this.modo === 'previa') {
+      return `md:${this.area}:${this.caminho}:${this.revisaoMidia}:${this.conteudoDisco.length}`;
+    }
+    if (this.tipo === 'html' && this.modo === 'previa') {
+      return `html:${this.area}:${this.caminho}:${this.no}:${this.revisaoMidia}`;
+    }
+    if (this.tipo === 'pdf') {
+      return `pdf:${this.area}:${this.caminho}:${this.paginaPdf}:${this.zoom}:${this.metaPdf ? this.metaPdf.paginas : 0}`;
+    }
+    if (this.tipo === 'csv' && this.modo === 'tabela') {
+      return `csv:${this.area}:${this.caminho}:${this.paginaCsv}:${this.revisaoMidia}:${this.conteudoDisco.length}`;
+    }
+    return `cod:${this.area}:${this.caminho}:${this.no}:${this.revisaoMidia}:${this.conteudoDisco.length}:${this.mostrarTodasLinhas ? 1 : 0}`;
+  }
+
+  _calcularChaveVersoes() {
+    if (!this.versoesAberto) return 'fechada';
+    const d = this.versaoDiff;
+    return `aberta:${this.versoesEstado}:${this.versoesErroMsg}:${this.versoesLista.length}:${this.versaoSel || ''}:${this.versaoDiffExpandido ? 1 : 0}:${d ? `${d.sha || ''}:${d.carregando ? 1 : 0}:${d.estado || ''}:${d.semAlteracao ? 1 : 0}:${d.mudanca ? 1 : 0}:${d.erro || ''}:${(d.diff || '').length}` : ''}`;
+  }
+
+  _garantirCasca() {
+    if (this._cascaMontada && this._section && this._section.parentNode === this.raiz) return;
+    this._cabHost = h('div.arq-cab-host');
+    this._faixaNuvemHost = h('div.arq-faixa-nuvem-host');
+    this._faixaM73Host = h('div.arq-faixa-m73-host');
+    this._conteudoHost = h('div.arq-conteudo-host');
+    this._versoesHost = h('div.arq-versoes-host');
+    this._principal = h('div.arq-principal', this._faixaNuvemHost, this._faixaM73Host, this._conteudoHost);
+    this._corpo = h('div.arq-corpo', this._principal);
+    this._section = h('section.arq-vis', { 'data-arq-tipo': this.tipo, 'data-arq-caminho': this.caminho }, this._cabHost, this._corpo);
+    limpar(this.raiz, this._section);
+    this._cascaMontada = true;
+    this._chaveCorpo = null;
+    this._chaveVersoes = null;
+  }
+
   render() {
     if (this.destruido || !this.raiz) return;
-    limparMidiaEFrames(this.raiz);
+    this._garantirCasca();
+    this._section.setAttribute('data-arq-tipo', this.tipo);
+    this._section.setAttribute('data-arq-caminho', this.caminho);
 
-    let ocultos = contarOcultos(this.caminho);
-    if (this.metaTexto && this.metaTexto.anomalia_unicode === true && ocultos === 0) ocultos = 1;
-
-    let conteudoEl;
-    if (this.versaoDiffExpandido && this.versaoDiff && this.versoesAberto) {
-      const rExp = this.montarDetalheVersao({ expandido: true });
-      conteudoEl = rExp.el;
-      ocultos += rExp.ocultos;
-    } else if (this.carregando) {
-      conteudoEl = h('div.vazio', h('p.apoio', `Carregando ${this.nome}…`));
-    } else if (this.erro) {
-      const msg = this.tipo === 'pdf'
-        ? 'Não deu pra mostrar. Baixar?'
-        : mensagemAmigavel(this.erro);
-      conteudoEl = h('div.vis-bin-wrap',
-        h('div.cartao.vis-fallback',
-          h('h3', msg),
-          h('div.acoes',
-            botao('Tentar novamente', { classe: 'pequeno' }, () => this.carregar()),
-            this.erro.status !== 403
-              ? botao('Baixar', { classe: 'primario pequeno', icone: 'baixar' }, () => dispararDownload(api.urlArquivoConteudo(this.area, this.caminho, this.no), this.nome))
-              : null,
+    // 1. Conteúdo principal: só recria (e só limpa mídia/iframe) quando a chave de conteúdo muda!
+    const chaveCorpo = this._calcularChaveCorpo();
+    if (chaveCorpo !== this._chaveCorpo) {
+      limparMidiaEFrames(this._conteudoHost);
+      this._codCtx = null;
+      this._imgCtx = null;
+      this._mdCtx = null;
+      let ocultosC = 0;
+      let conteudoEl;
+      if (this.versaoDiffExpandido && this.versaoDiff && this.versoesAberto) {
+        const rExp = this.montarDetalheVersao({ expandido: true });
+        conteudoEl = rExp.el;
+        ocultosC += rExp.ocultos;
+      } else if (this.carregando) {
+        conteudoEl = h('div.vazio', h('p.apoio', `Carregando ${this.nome}…`));
+      } else if (this.erro) {
+        const msg = this.tipo === 'pdf'
+          ? 'Não deu pra mostrar. Baixar?'
+          : mensagemAmigavel(this.erro);
+        conteudoEl = h('div.vis-bin-wrap',
+          h('div.cartao.vis-fallback',
+            h('h3', msg),
+            h('div.acoes',
+              botao('Tentar novamente', { classe: 'pequeno' }, () => this.carregar()),
+              this.erro.status !== 403
+                ? botao('Baixar', { classe: 'primario pequeno', icone: 'baixar' }, () => dispararDownload(api.urlArquivoConteudo(this.area, this.caminho, this.no), this.nome))
+                : null,
+            ),
           ),
-        ),
-      );
-    } else if (this.modo === 'editar') {
-      conteudoEl = this.montarEditor();
-    } else if (this.tipo === 'video') {
-      conteudoEl = this.montarVideo();
-    } else if (this.tipo === 'imagem' || (this.tipo === 'svg' && this.modo === 'previa')) {
-      conteudoEl = this.montarImagem();
-    } else if (this.tipo === 'audio') {
-      conteudoEl = this.montarAudio();
-    } else if ((this.tipo === 'markdown' || this.tipo === 'texto') && this.modo === 'previa') {
-      const r = this.montarMarkdown();
-      conteudoEl = r.el;
-      ocultos += r.ocultos;
-    } else if (this.tipo === 'html' && this.modo === 'previa') {
-      conteudoEl = this.montarHtmlPrevia();
-    } else if (this.tipo === 'pdf') {
-      conteudoEl = this.montarPdf();
-    } else if (this.tipo === 'csv' && this.modo === 'tabela') {
-      const r = this.montarCsvTabela();
-      conteudoEl = r.el;
-      ocultos += r.ocultos;
-    } else if (this.tipo === 'binario') {
-      conteudoEl = this.montarBinario();
+        );
+      } else if (this.modo === 'editar') {
+        conteudoEl = this.montarEditor();
+      } else if (this.tipo === 'video') {
+        conteudoEl = this.montarVideo();
+      } else if (this.tipo === 'imagem' || (this.tipo === 'svg' && this.modo === 'previa')) {
+        conteudoEl = this.montarImagem();
+      } else if (this.tipo === 'audio') {
+        conteudoEl = this.montarAudio();
+      } else if ((this.tipo === 'markdown' || this.tipo === 'texto') && this.modo === 'previa') {
+        const r = this.montarMarkdown();
+        conteudoEl = r.el;
+        ocultosC += r.ocultos;
+      } else if (this.tipo === 'html' && this.modo === 'previa') {
+        conteudoEl = this.montarHtmlPrevia();
+      } else if (this.tipo === 'pdf') {
+        conteudoEl = this.montarPdf();
+      } else if (this.tipo === 'csv' && this.modo === 'tabela') {
+        const r = this.montarCsvTabela();
+        conteudoEl = r.el;
+        ocultosC += r.ocultos;
+      } else if (this.tipo === 'binario') {
+        conteudoEl = this.montarBinario();
+      } else {
+        const r = this.montarCodigo();
+        conteudoEl = r.el;
+        ocultosC += r.ocultos;
+      }
+      this._ocultosConteudo = ocultosC;
+      this._chaveCorpo = chaveCorpo;
+      limpar(this._conteudoHost, conteudoEl);
     } else {
-      const r = this.montarCodigo();
-      conteudoEl = r.el;
-      ocultos += r.ocultos;
+      if (this._codCtx) this._codCtx.atualizarFaixa();
+      if (this._imgCtx) this._sincronizarImgEstado();
+      if (this._mdCtx) this._mdCtx.sincronizar();
     }
 
-    const rVersoes = this.montarColunaVersoes();
-    const versoes = rVersoes.el;
-    ocultos += rVersoes.ocultos;
+    // 2. Painel de versões: atualiza apenas quando o estado das versões muda.
+    const chaveVersoes = this._calcularChaveVersoes();
+    if (chaveVersoes !== this._chaveVersoes) {
+      const rVersoes = this.montarColunaVersoes();
+      this._ocultosVersoes = rVersoes.ocultos;
+      this._chaveVersoes = chaveVersoes;
+      const temDiffLateral = Boolean(rVersoes.el && this.versaoDiff && !this.versaoDiffExpandido);
+      this._corpo.className = rVersoes.el ? (temDiffLateral ? 'arq-corpo com-versoes com-diff' : 'arq-corpo com-versoes') : 'arq-corpo';
+      if (rVersoes.el) {
+        limpar(this._versoesHost, rVersoes.el);
+        if (this._versoesHost.parentNode !== this._corpo) this._corpo.append(this._versoesHost);
+      } else if (this._versoesHost.parentNode === this._corpo) {
+        this._versoesHost.remove();
+        limpar(this._versoesHost);
+      }
+    }
+
+    // 3. Faixas e cabeçalho (sem destruir _conteudoHost)
+    let ocultos = contarOcultos(this.caminho);
+    if (this.metaTexto && this.metaTexto.anomalia_unicode === true && ocultos === 0) ocultos = 1;
+    ocultos += this._ocultosConteudo + this._ocultosVersoes;
 
     const alertaM73 = ocultos > 0
       ? h('div.faixa.erro.arq-m73',
@@ -2120,6 +2475,7 @@ export class VisualizadorArquivo {
         ),
       )
       : null;
+    limpar(this._faixaM73Host, alertaM73);
 
     const faixaNuvem = this.somenteNuvem
       ? faixaSomenteNuvem({
@@ -2148,14 +2504,9 @@ export class VisualizadorArquivo {
           : null,
       })
       : null;
+    limpar(this._faixaNuvemHost, faixaNuvem);
 
-    const cab = this.montarCabecalho(ocultos);
-    const areaPrincipal = h('div.arq-principal', faixaNuvem, alertaM73, conteudoEl);
-    const temDiffLateral = Boolean(versoes && this.versaoDiff && !this.versaoDiffExpandido);
-    const classeCorpo = versoes ? (temDiffLateral ? 'com-versoes com-diff' : 'com-versoes') : '';
-    const corpo = h('div.arq-corpo', { classe: classeCorpo }, areaPrincipal, versoes);
-
-    limpar(this.raiz, h('section.arq-vis', { 'data-arq-tipo': this.tipo, 'data-arq-caminho': this.caminho }, cab, corpo));
+    limpar(this._cabHost, this.montarCabecalho(ocultos));
   }
 }
 

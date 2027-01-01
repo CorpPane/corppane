@@ -1056,7 +1056,9 @@ export function montarPainelProxies(raiz) {
             botao('Remover', { classe: 'perigo pequeno', 'data-acao': 'remover-provedor' },
               () => removerProvedor(prov))));
       })),
-      blocoIndicacaoProxySeller(infoInd, { compacto: true, mostrarConectar: false }));
+      infoInd ? h('details.px-detalhes',
+        h('summary', `Contratar mais proxies (${txt(infoInd.rotulo, 'Proxy-Seller')})`),
+        blocoIndicacaoProxySeller(infoInd, { compacto: true, mostrarConectar: false })) : null);
   }
 
   function cartaoProxy(p, admin) {
@@ -1070,6 +1072,30 @@ export function montarPainelProxies(raiz) {
     const portasExtras = pmeta && pmeta.porta_http && pmeta.porta_socks && pmeta.porta_http !== pmeta.porta_socks
       ? `HTTP :${txt(pmeta.porta_http)} · SOCKS :${txt(pmeta.porta_socks)}`
       : '';
+    const resumoLinha = [
+      txt(p.ultimo_ip_saida, ''),
+      p.ultima_latencia_ms !== null && p.ultima_latencia_ms !== undefined ? `${num(p.ultima_latencia_ms)} ms` : '',
+      loc !== '—' ? loc : '',
+    ].filter(Boolean).join(' · ');
+
+    const acoesMais = admin ? [
+      !p.padrao && ligado
+        ? botao('Definir padrão', { classe: 'fantasma pequeno', 'data-acao': 'padrao-proxy' },
+          () => patchProxy(p, { padrao: true }, `${slug} definido como padrão.`))
+        : null,
+      botao('Editar', { classe: 'fantasma pequeno', icone: 'editar', 'data-acao': 'editar-proxy' },
+        () => abrirModalProxy(p)),
+      botao(ligado ? 'Desligar' : 'Ligar', {
+        classe: 'fantasma pequeno', 'data-acao': 'alternar-proxy',
+      }, () => patchProxy(p, { habilitado: !ligado }, ligado ? 'Proxy desligado.' : 'Proxy ligado.')),
+      botao('Usar como nó', {
+        classe: 'fantasma pequeno', 'data-acao': 'usar-como-no',
+      }, () => abrirModalUsarComoNo(p)),
+      botao('Remover', {
+        classe: 'perigo pequeno', 'data-acao': 'remover-proxy',
+      }, () => removerProxy(p)),
+    ].filter(Boolean) : [];
+
     return h('article.cartao.orq-card.px-card', { 'data-proxy': id, 'data-proxy-slug': slug },
       h('div.px-card-cab',
         h('div.px-card-tit',
@@ -1084,6 +1110,7 @@ export function montarPainelProxies(raiz) {
       h('div.px-end-linha',
         h('div.px-end-txt',
           h('div.px-end', seguro(end)),
+          resumoLinha ? h('span.px-resumo-linha', seguro(resumoLinha)) : null,
           portasExtras ? h('span.px-portas-extra', seguro(portasExtras)) : null),
         admin && p.host
           ? botao('Copiar', {
@@ -1091,42 +1118,45 @@ export function montarPainelProxies(raiz) {
             icone: 'copiar',
             'aria-label': `Copiar endereço ${end}`,
             'data-acao': 'copiar-endpoint-proxy',
-          }, () => copiarTexto(end, (m, err) => avisar(err ? m : `${end} copiado.`, err)))
+          }, (ev) => {
+            const bt = ev && ev.currentTarget;
+            copiarTexto(end, (m, err) => {
+              avisar(err ? m : `${end} copiado.`, err);
+              if (bt && !err) {
+                bt.textContent = 'Copiado ✓';
+                bt.setAttribute('data-copiado', '1');
+                const t = setTimeout(() => { bt.textContent = 'Copiar'; bt.removeAttribute('data-copiado'); }, 1500);
+                if (t && typeof t.unref === 'function') t.unref();
+              }
+            });
+          })
           : null),
-      h('dl.n4t-meta',
-        h('div', h('dt', 'IP de saída'), h('dd.mono', seguro(txt(p.ultimo_ip_saida, '—')))),
-        h('div', h('dt', 'Latência'), h('dd.num', p.ultima_latencia_ms !== null && p.ultima_latencia_ms !== undefined ? `${num(p.ultima_latencia_ms)} ms` : '—')),
-        h('div', h('dt', 'Região'), h('dd', seguro(loc))),
-        admin && p.usuario ? h('div', h('dt', 'Usuário'), h('dd.mono', seguro(p.usuario))) : null,
-        pmeta && pmeta.vence_texto ? h('div', h('dt', 'Validade'), h('dd', seguro(pmeta.vence_texto))) : null,
-        h('div', h('dt', 'Agentes'), h('dd', ligado && p.permitir_agentes !== false ? 'Liberado (orq_proxies)' : 'Bloqueado')),
-        h('div', h('dt', 'Sonda / Usos'), h('dd', `${quando(p.ultima_sonda_em)} · ${num(p.total_usos || 0)} uso(s)`))),
       p.ultimo_erro ? h('p.px-erro', { role: 'note' }, 'Último erro: ', seguro(p.ultimo_erro)) : null,
-      p.notas ? h('p.apoio.n4t-quebra', seguro(p.notas)) : null,
       admin
         ? h('div.acoes',
           botao('Conexão', {
-            classe: 'pequeno', icone: 'copiar', 'data-acao': 'ver-conexao-proxy',
+            classe: 'primario pequeno', icone: 'copiar', 'data-acao': 'ver-conexao-proxy',
           }, () => abrirModalConexao(p)),
           botao(emTeste ? 'Testando…' : 'Testar', {
             classe: 'pequeno', disabled: emTeste ? true : undefined, 'data-acao': 'testar-proxy',
           }, () => testarUm(p)),
-          !p.padrao && ligado
-            ? botao('Definir padrão', { classe: 'pequeno', 'data-acao': 'padrao-proxy' },
-              () => patchProxy(p, { padrao: true }, `${slug} definido como padrão.`))
-            : null,
-          botao('Editar', { classe: 'pequeno', icone: 'editar', 'data-acao': 'editar-proxy' },
-            () => abrirModalProxy(p)),
-          botao(ligado ? 'Desligar' : 'Ligar', {
-            classe: 'pequeno', 'data-acao': 'alternar-proxy',
-          }, () => patchProxy(p, { habilitado: !ligado }, ligado ? 'Proxy desligado.' : 'Proxy ligado.')),
-          botao('Usar como nó', {
-            classe: 'pequeno', 'data-acao': 'usar-como-no',
-          }, () => abrirModalUsarComoNo(p)),
-          botao('Remover', {
-            classe: 'perigo pequeno', 'data-acao': 'remover-proxy',
-          }, () => removerProxy(p)))
-        : null);
+          acoesMais.length
+            ? h('details.px-mais-menu',
+              h('summary', { 'aria-label': `Mais ações para ${p.nome}` }, '⋯'),
+              h('div.px-mais-corpo', ...acoesMais))
+            : null)
+        : null,
+      h('details.px-detalhes',
+        h('summary', 'Detalhes'),
+        h('dl.n4t-meta',
+          h('div', h('dt', 'IP de saída'), h('dd.mono', seguro(txt(p.ultimo_ip_saida, '—')))),
+          h('div', h('dt', 'Latência'), h('dd.num', p.ultima_latencia_ms !== null && p.ultima_latencia_ms !== undefined ? `${num(p.ultima_latencia_ms)} ms` : '—')),
+          h('div', h('dt', 'Região'), h('dd', seguro(loc))),
+          admin && p.usuario ? h('div', h('dt', 'Usuário'), h('dd.mono', seguro(p.usuario))) : null,
+          pmeta && pmeta.vence_texto ? h('div', h('dt', 'Validade'), h('dd', seguro(pmeta.vence_texto))) : null,
+          h('div', h('dt', 'Agentes'), h('dd', ligado && p.permitir_agentes !== false ? 'Liberado (orq_proxies)' : 'Bloqueado')),
+          h('div', h('dt', 'Sonda / Usos'), h('dd', `${quando(p.ultima_sonda_em)} · ${num(p.total_usos || 0)} uso(s)`))),
+        p.notas ? h('p.apoio.n4t-quebra', seguro(p.notas)) : null));
   }
 
   function blocoNativas(d) {
@@ -1174,15 +1204,16 @@ export function montarPainelProxies(raiz) {
     const usos = lista(d.usos_recentes);
     if (!usos.length) return null;
     return h('section.px-subsec', { 'aria-label': 'Últimos usos e sondas' },
-      h('h3.n4t-sub', 'Últimos usos e sondas'),
-      tabela('Histórico recente de proxies', ['Horário', 'Proxy', 'Ação', 'Destino / Ator', 'Latência', 'Estado'],
-        usos.slice(0, 25).map((u) => h('tr',
-          h('td', quando(u.em)),
-          h('td.mono', seguro(u.proxy_slug)),
-          h('td', seguro(u.acao)),
-          h('td', seguro(txt(u.destino_host, txt(u.ator)))),
-          h('td.num', u.latencia_ms !== null && u.latencia_ms !== undefined ? `${num(u.latencia_ms)} ms` : '—'),
-          h('td', u.ok ? seloEstado('ok') : seloEstado('erro'))))));
+      h('details.px-detalhes',
+        h('summary', `Últimos usos e sondas (${Math.min(usos.length, 25)})`),
+        tabela('Histórico recente de proxies', ['Horário', 'Proxy', 'Ação', 'Destino / Ator', 'Latência', 'Estado'],
+          usos.slice(0, 25).map((u) => h('tr',
+            h('td', quando(u.em)),
+            h('td.mono', seguro(u.proxy_slug)),
+            h('td', seguro(u.acao)),
+            h('td', seguro(txt(u.destino_host, txt(u.ator)))),
+            h('td.num', u.latencia_ms !== null && u.latencia_ms !== undefined ? `${num(u.latencia_ms)} ms` : '—'),
+            h('td', u.ok ? seloEstado('ok') : seloEstado('erro')))))));
   }
 
   function desenhar() {
@@ -1266,7 +1297,7 @@ export function montarPainelProxies(raiz) {
     };
 
     let barraFiltro = null;
-    if (proxies.length > 6) {
+    if (proxies.length >= 2) {
       const buscaInp = h('input.campo.px-filtro-busca', {
         type: 'search',
         value: filtroTexto,
