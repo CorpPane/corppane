@@ -1,4 +1,4 @@
-// Overlay discreto injetado nas abas controladas pelo Orquestrador (C7-20.3 / C7-29.4 / v0.5.7).
+// Overlay discreto injetado nas abas controladas pelo Orquestrador (C7-20.3 / C7-29.4 / v0.5.8).
 // - Shadow DOM fechado (`mode: 'closed'`) com fonte sans-serif explícita em .dock (evita armadilha all:initial no Chromium).
 // - Construção 100% segura por createElement/textContent e classes/atributos CSS (zero sinks DOM/JS).
 // - Pausar e Parar sempre disponíveis na aba (exigindo event.isTrusted === true); Retomar existe somente no Side Panel.

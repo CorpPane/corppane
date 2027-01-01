@@ -1,4 +1,4 @@
-// Descrições humanas e seguras das ações da extensão para o overlay na aba (v0.5.7).
+// Descrições humanas e seguras das ações da extensão para o overlay na aba (v0.5.8).
 // - Zero vazamento de valores sensíveis: nunca expõe senhas, tokens, texto digitado ou valores preenchidos.
 // - Produz texto claro em PT-BR para mostrar embaixo da aba o que a extensão está fazendo
 //   e, quando precisa da pessoa, exatamente o que ela precisa fazer.

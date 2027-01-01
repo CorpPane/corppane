@@ -475,7 +475,7 @@ test('Playwright: content-overlay.js (Achado 1: Shadow DOM closed, só isTrusted
   const msgsAposRetomar = await page.evaluate(() => [...window.__ORQ_OVERLAY_MSGS__]);
   assert.deepEqual(msgsAposRetomar.map((m) => m.tipo), ['ORQ_PAUSAR']);
 
-  // 5. Estado ajuda (v0.5.7): auto-expande mesmo se estava recolhido, exibe texto completo sem ellipsis,
+  // 5. Estado ajuda (v0.5.8): auto-expande mesmo se estava recolhido, exibe texto completo sem ellipsis,
   // mostra botão "Já fiz" (exigindo isTrusted) e mantém 0 overflow horizontal em 390 px
   const faseAjuda = await page.evaluate(() => {
     window.__ORQ_OVERLAY_MSGS__.length = 0;

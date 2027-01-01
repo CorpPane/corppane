@@ -437,7 +437,7 @@ async function iniciarServidorMock() {
         return responderJson(200, {
           comandos: cmds,
           substituido: false,
-          versao_disponivel: '0.5.7',
+          versao_disponivel: '0.5.8',
           atualizar: false,
           ajuda: estado.ajudaServidor || null,
         });
@@ -965,7 +965,7 @@ test('todas as 25 ações ACOES_CHROME, tabGroups roxo, overlay em print, cookie
   // 1. estado
   const rEstado = await rodar('estado');
   assert.equal(rEstado.ok, true);
-  assert.equal(rEstado.dados.versao, '0.5.7');
+  assert.equal(rEstado.dados.versao, '0.5.8');
   assert.equal(rEstado.dados.muse_aprovacao, 'perguntar');
   assert.deepEqual(rEstado.dados.allowlist_transfer, []);
 
@@ -2918,7 +2918,7 @@ test('v0.5.1: modo acesso_total libera domínios novos, mensageiros, pendências
   assert.equal(stDepois.aprovacoes_pendentes.length, 0);
 });
 
-test('v0.5.7: overlay exibe instrução exata de ajuda do servidor, preserva durante ativar_aba/ler, limpa via Já fiz e descreve ações sem vazar segredos', async (t) => {
+test('v0.5.8: overlay exibe instrução exata de ajuda do servidor, preserva durante ativar_aba/ler, limpa via Já fiz e descreve ações sem vazar segredos', async (t) => {
   // 1) Descrições humanas e privacidade de descreverAcaoOverlay
   const dClicar = descreverAcaoOverlay({ acao: 'clicar', params: { texto: 'Gerar DARF' }, fase: 'executando' });
   assert.match(dClicar.subtitulo, /Clicando em "Gerar DARF"/);
@@ -2961,7 +2961,7 @@ test('v0.5.7: overlay exibe instrução exata de ajuda do servidor, preserva dur
     fetchImpl: fetchTesteComMockExemplo,
     autoPoll: false,
   });
-  await ctrl.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'Overlay v0.5.7' });
+  await ctrl.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'Overlay v0.5.8' });
   await ctrl.atualizarConfig({ perguntar_dominio_novo: false });
 
   // Sem ajuda ativa, ORQ_LIMPAR_AJUDA vindo de aba web é recusado

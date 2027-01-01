@@ -5319,7 +5319,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(extensao_dir.join("manifest.json")).unwrap())
                 .unwrap();
         assert_eq!(manifest["manifest_version"], json!(3));
-        assert_eq!(manifest["version"], json!("0.5.7"));
+        assert_eq!(manifest["version"], json!("0.5.8"));
 
         let dir = TempDir::new().unwrap();
         let bancos = abrir_conjunto_bancos(dir.path()).await.unwrap();
@@ -5334,8 +5334,8 @@ mod tests {
         );
 
         let pacote = srv.pacote_extensao().unwrap();
-        assert_eq!(pacote.versao, "0.5.7");
-        assert_eq!(pacote.nome_arquivo, "orquestrador-chrome-v0.5.7.zip");
+        assert_eq!(pacote.versao, "0.5.8");
+        assert_eq!(pacote.nome_arquivo, "orquestrador-chrome-v0.5.8.zip");
         assert!(pacote.bytes.starts_with(b"PK\x03\x04"));
         assert!((pacote.bytes.len() as u64) <= MAX_ARQ_EXTENSAO_BYTES);
 
@@ -6047,7 +6047,7 @@ mod tests {
             .await
             .unwrap();
         let par = srv
-            .concluir_pareamento("203.0.113.23", &c1.codigo, None, Some("0.5.7"), None)
+            .concluir_pareamento("203.0.113.23", &c1.codigo, None, Some("0.5.8"), None)
             .await
             .unwrap();
 
@@ -6091,7 +6091,10 @@ mod tests {
             inicio.elapsed()
         );
 
-        let s_com_ajuda = srv.ler_sessao_dono(&ana.email, par.sessao.id).await.unwrap();
+        let s_com_ajuda = srv
+            .ler_sessao_dono(&ana.email, par.sessao.id)
+            .await
+            .unwrap();
         let ajuda_em = s_com_ajuda.ajuda_em.expect("ajuda_em gravado");
         assert_eq!(
             s_com_ajuda.ajuda_motivo.as_deref(),
@@ -6119,7 +6122,10 @@ mod tests {
             .await
             .unwrap();
         assert!(limpou);
-        let s_limpa = srv.ler_sessao_dono(&ana.email, par.sessao.id).await.unwrap();
+        let s_limpa = srv
+            .ler_sessao_dono(&ana.email, par.sessao.id)
+            .await
+            .unwrap();
         assert!(s_limpa.ajuda_motivo.is_none());
         assert!(s_limpa.ajuda_tab_id.is_none());
         assert!(s_limpa.ajuda_em.is_none());
