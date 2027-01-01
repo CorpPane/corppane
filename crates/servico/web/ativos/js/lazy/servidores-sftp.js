@@ -283,22 +283,27 @@ export function montarNavegadorSftp(el, deps = {}) {
           ehLink && it.destino_link ? h('span.mono.apoio', '→ ', revelarSpan('', it.destino_link)) : null,
         );
 
-      const acoes = h('div.srv-card-acoes',
-        !ehPasta && ehMidiaRemota(it.nome) ? botao('Ver', { classe: 'fantasma pequeno', 'data-acao': 'sftp-ver' }, () => ver(filtrados, it)) : null,
-        !ehPasta ? botao('Ler', { classe: 'fantasma pequeno' }, () => ler(it)) : null,
+      const sec = [
+        !ehPasta && ehMidiaRemota(it.nome) ? botao('Ler', { classe: 'fantasma pequeno' }, () => ler(it)) : null,
         !ehPasta ? botao('Baixar', { classe: 'fantasma pequeno', icone: 'baixar' }, () => baixar(cam, it.nome)) : null,
         botao('Copiar caminho', { classe: 'fantasma pequeno', icone: 'copiar' }, async () => {
           const ok = await copiarTextoSeguro(cam);
           avisar(ok ? 'Caminho remoto copiado.' : 'Não foi possível copiar.', !ok);
         }),
+      ].filter(Boolean);
+      const acoes = h('div.srv-card-acoes',
+        !ehPasta ? (ehMidiaRemota(it.nome)
+          ? botao('Ver', { classe: 'fantasma pequeno', 'data-acao': 'sftp-ver' }, () => ver(filtrados, it))
+          : botao('Ler', { classe: 'fantasma pequeno' }, () => ler(it))) : null,
+        sec.length ? h('details.srv-mais', h('summary', { 'aria-label': 'Mais ações' }, '⋯'), h('div.srv-mais-pop', ...sec)) : null,
       );
 
       return h('tr',
-        h('td', celNome),
-        h('td.mono', txt(it.permissoes, '—')),
-        h('td.num', ehPasta ? '—' : bytes(Number(it.tamanho || 0))),
-        h('td.num', it.modificado_em ? dataHora(it.modificado_em) : '—'),
-        h('td', acoes),
+        h('td', { 'data-col': 'nome' }, celNome),
+        h('td.mono', { 'data-col': 'perm' }, txt(it.permissoes, '—')),
+        h('td.num', { 'data-col': 'tam' }, ehPasta ? '—' : bytes(Number(it.tamanho || 0))),
+        h('td.num', { 'data-col': 'mod' }, it.modificado_em ? dataHora(it.modificado_em) : '—'),
+        h('td', { 'data-col': 'acoes' }, acoes),
       );
     });
 

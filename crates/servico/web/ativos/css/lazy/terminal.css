@@ -112,7 +112,52 @@
   border-bottom: 0;
   border-top: 1px solid var(--linha);
   background: var(--campo);
-  justify-content: space-between;
+  justify-content: flex-start;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.term-mob-barra::-webkit-scrollbar {
+  display: none;
+}
+
+.term-mob-barra .botao {
+  flex: 0 0 auto;
+}
+
+.term-mob-barra .botao[aria-pressed="true"] {
+  background: var(--marca);
+  color: var(--marca-sobre);
+  border-color: var(--marca);
+}
+
+.term-medida-celula {
+  position: absolute;
+  visibility: hidden;
+  pointer-events: none;
+  white-space: pre;
+  font-family: var(--f-mono);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.term-ir-fim {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 4;
+  box-shadow: var(--sombra-flutua);
+}
+
+.term-s24-cru {
+  background: var(--campo);
+  border: 1px solid var(--linha-botao);
+  border-radius: var(--raio-1);
+  padding: 10px;
+  overflow: auto;
+  max-height: 220px;
+  margin: 0;
 }
 
 .term-estado-faixa {

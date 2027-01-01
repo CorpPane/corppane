@@ -1023,11 +1023,33 @@ export function montarPainelColab(el, deps = {}) {
     const medidoEm = c.cu_medido_em ? tempoRelativo(new Date(paraMs(c.cu_medido_em)).toISOString()) : '';
     const limitesTxt = `Teto ${Number(c.teto_padrao_min) || 30} min · Ocioso ${Number(c.timeout_ocioso_padrao_s) || 120} s · Máx. ${Number(c.max_sessoes_simultaneas) || 2} sessões`;
 
+    const resumoLinha = [
+      formatarCUs(c.cu_saldo, c.cu_taxa_hora),
+      nomeArea(c.area_id),
+    ].filter(Boolean).join(' · ');
+
+    const acoesSec = [
+      !ehVencida
+        ? botao(emConferencia ? 'Conferindo…' : 'Conferir', {
+          classe: 'fantasma pequeno', icone: 'recarregar', 'data-acao': 'colab-conferir',
+          disabled: emConferencia ? true : undefined,
+        }, () => acionarConferir(c))
+        : null,
+      botao('Definir padrão da área', { classe: 'fantasma pequeno', 'data-acao': 'colab-padrao' }, () => abrirModalPadrao(c)),
+      botao('Editar tetos', { classe: 'fantasma pequeno', icone: 'editar', 'data-acao': 'colab-editar' }, () => abrirModalEditar(c)),
+      !ehVencida
+        ? botao('Reautenticar', { classe: 'fantasma pequeno', 'data-acao': 'colab-reautenticar' }, () => acionarReautenticar(c))
+        : null,
+      botao(ehPausada ? 'Retomar' : 'Pausar', { classe: 'fantasma pequeno', 'data-acao': 'colab-pausar' }, () => acionarPausar(c)),
+      botao('Remover', { classe: 'perigo pequeno', icone: 'lixeira', 'data-acao': 'colab-remover' }, () => acionarRemover(c)),
+    ].filter(Boolean);
+
     return h('article.clb-conta', { 'data-colab-conta': id, 'data-estado-conta': est },
       h('div.clb-conta-cab',
         h('div.clb-conta-id',
           textoSeguro(c.apelido, id, 'strong', 'clb-conta-nome'),
-          h('span.clb-conta-slug', textoSeguro(c.perfil_slug, id))),
+          h('span.clb-conta-slug', textoSeguro(c.perfil_slug, id)),
+          h('span.clb-conta-resumo', resumoLinha)),
         h('div.clb-conta-selos',
           seloConta(est),
           ...padroes.map((p) => h('span.selo.marca', { 'data-padrao-area': txt(p.area_id) },
@@ -1039,36 +1061,33 @@ export function montarPainelColab(el, deps = {}) {
       c.motivo_estado
         ? h('p.clb-conta-erro', 'Motivo: ', textoSeguro(c.motivo_estado))
         : null,
-      h('dl.clb-meta',
-        h('div.clb-meta-par',
-          h('dt', 'Conta Google'),
-          h('dd.mono', textoSeguro(c.identificacao_mascarada, 'Não identificada'))),
-        h('div.clb-meta-par',
-          h('dt', 'Compute Units'),
-          h('dd',
-            h('span.clb-cu-val', formatarCUs(c.cu_saldo, c.cu_taxa_hora)),
-            medidoEm ? h('span.apoio', ` (${medidoEm})`) : null)),
-        h('div.clb-meta-par',
-          h('dt', 'Área vinculada'),
-          h('dd', textoSeguro(nomeArea(c.area_id)))),
-        h('div.clb-meta-par',
-          h('dt', 'Limites e API'),
-          h('dd', limitesTxt, c.usar_public_api ? ' · Public API' : ''))),
       h('div.clb-acoes',
         ehVencida
           ? botao('Reautenticar', { classe: 'primario pequeno', 'data-acao': 'colab-reautenticar' }, () => acionarReautenticar(c))
-          : null,
-        botao(emConferencia ? 'Conferindo…' : 'Conferir', {
-          classe: 'pequeno', icone: 'recarregar', 'data-acao': 'colab-conferir',
-          disabled: emConferencia ? true : undefined,
-        }, () => acionarConferir(c)),
-        botao('Definir padrão da área', { classe: 'pequeno', 'data-acao': 'colab-padrao' }, () => abrirModalPadrao(c)),
-        botao('Editar tetos', { classe: 'pequeno', icone: 'editar', 'data-acao': 'colab-editar' }, () => abrirModalEditar(c)),
-        !ehVencida
-          ? botao('Reautenticar', { classe: 'pequeno', 'data-acao': 'colab-reautenticar' }, () => acionarReautenticar(c))
-          : null,
-        botao(ehPausada ? 'Retomar' : 'Pausar', { classe: 'pequeno', 'data-acao': 'colab-pausar' }, () => acionarPausar(c)),
-        botao('Remover', { classe: 'perigo pequeno', icone: 'lixeira', 'data-acao': 'colab-remover' }, () => acionarRemover(c))));
+          : botao(emConferencia ? 'Conferindo…' : 'Conferir', {
+            classe: 'primario pequeno', icone: 'recarregar', 'data-acao': 'colab-conferir',
+            disabled: emConferencia ? true : undefined,
+          }, () => acionarConferir(c)),
+        h('details.clb-mais-menu',
+          h('summary', { 'aria-label': `Mais ações para ${c.apelido || id}` }, '⋯'),
+          h('div.clb-mais-corpo', ...acoesSec.filter((b) => ehVencida || b.getAttribute('data-acao') !== 'colab-conferir')))),
+      h('details.clb-detalhes',
+        h('summary', 'Detalhes'),
+        h('dl.clb-meta',
+          h('div.clb-meta-par',
+            h('dt', 'Conta Google'),
+            h('dd.mono', textoSeguro(c.identificacao_mascarada, 'Não identificada'))),
+          h('div.clb-meta-par',
+            h('dt', 'Compute Units'),
+            h('dd',
+              h('span.clb-cu-val', formatarCUs(c.cu_saldo, c.cu_taxa_hora)),
+              medidoEm ? h('span.apoio', ` (${medidoEm})`) : null)),
+          h('div.clb-meta-par',
+            h('dt', 'Área vinculada'),
+            h('dd', textoSeguro(nomeArea(c.area_id)))),
+          h('div.clb-meta-par',
+            h('dt', 'Limites e API'),
+            h('dd', limitesTxt, c.usar_public_api ? ' · Public API' : '')))));
   }
 
   function blocoContas() {
@@ -1119,13 +1138,31 @@ export function montarPainelColab(el, deps = {}) {
         : h('p.clb-vazio-inline', { 'data-estado': 'vazio' }, 'Nenhuma sessão ativa reportada agora.'));
   }
 
+  let filtroExec = 'todas'; // todas | ativas | erros
+
   function blocoExecucoes() {
+    const execs = st.execucoes_recentes.filter((ex) => {
+      const est = txt(ex && ex.estado);
+      if (filtroExec === 'ativas') return ESTADOS_EXEC_ATIVOS.includes(est);
+      if (filtroExec === 'erros') return est === 'erro' || est === 'falhou' || est === 'orfa_encerrada' || Boolean(ex && ex.motivo_erro);
+      return true;
+    });
+    const chipsFiltro = st.execucoes_recentes.length
+      ? h('div.clb-exec-filtros', { role: 'group', 'aria-label': 'Filtrar execuções' },
+        [['todas', 'Todas'], ['ativas', 'Ativas'], ['erros', 'Erros']].map(([v, r]) => botao(r, {
+          classe: filtroExec === v ? 'primario pequeno' : 'fantasma pequeno',
+          'aria-pressed': filtroExec === v ? 'true' : 'false',
+          'data-acao': `colab-filtro-${v}`,
+        }, () => { filtroExec = v; desenhar(); })))
+      : null;
+
     return h('section.clb-secao', { 'aria-label': 'Execuções recentes', 'data-bloco': 'execucoes' },
       h('div.clb-secao-cab',
         h('h3', 'Execuções recentes'),
-        h('span.apoio', 'Últimas 30 execuções · saída redigida e protegida contra caracteres ocultos.')),
-      st.execucoes_recentes.length
-        ? h('div.clb-lista', ...st.execucoes_recentes.map((ex) => {
+        h('span.apoio', 'Últimas 30 execuções · saída redigida e protegida contra caracteres ocultos.'),
+        chipsFiltro),
+      execs.length
+        ? h('div.clb-lista', ...execs.map((ex) => {
           const id = txt(ex.id);
           const est = txt(ex.estado);
           const ativa = ESTADOS_EXEC_ATIVOS.includes(est);
@@ -1186,7 +1223,8 @@ export function montarPainelColab(el, deps = {}) {
             ex.motivo_erro ? h('p.clb-conta-erro', 'Erro: ', textoSeguro(ex.motivo_erro)) : null,
             detalhe);
         }))
-        : h('p.clb-vazio-inline', { 'data-estado': 'vazio' }, 'Nenhuma execução recente registrada.'));
+        : h('p.clb-vazio-inline', { 'data-estado': 'vazio' },
+          st.execucoes_recentes.length ? 'Nenhuma execução neste filtro.' : 'Nenhuma execução recente registrada.'));
   }
 
   function desenhar() {

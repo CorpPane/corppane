@@ -176,6 +176,117 @@ function linhaMeta(rotulo, valor) {
   return h('div', h('dt', rotulo), h('dd', valor));
 }
 
+export async function baixarPacoteExtensao({ signal, estaVivo = () => true } = {}) {
+  try {
+    const r = await fetch(`${BASE_EXTENSAO}/pacote.zip`, {
+      headers: cabecalhosAuth({}),
+      credentials: 'same-origin',
+      cache: 'no-store',
+      ...(signal ? { signal } : {}),
+    });
+    if (!estaVivo()) return;
+    if (r.status === 404) {
+      avisar('Este servidor ainda não tem a pasta da extensão configurada.', true);
+      return;
+    }
+    if (!r.ok) {
+      avisar(`Não deu para baixar a extensão (HTTP ${r.status}).`, true);
+      return;
+    }
+    const disp = r.headers.get('content-disposition') || '';
+    const nome = /filename="?([^";]+)"?/.exec(disp)?.[1] || 'corppane-chrome.zip';
+    const blob = await r.blob();
+    if (!estaVivo()) return;
+    const url = URL.createObjectURL(blob);
+    const a = h('a', { href: url, download: nome, hidden: true });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    const t = setTimeout(() => URL.revokeObjectURL(url), 30000);
+    if (t && typeof t.unref === 'function') t.unref();
+  } catch (e) {
+    if (!estaVivo() || (e && e.name === 'AbortError')) return;
+    avisar(textoErro(e), true);
+  }
+}
+
+export async function abrirPareamentoExtensao({ estaVivo = () => true, aoConcluir } = {}) {
+  let dados;
+  try {
+    ({ dados } = await mudar('POST', `${BASE_EXTENSAO}/pareamentos`, {}));
+  } catch (e) {
+    if (estaVivo()) avisar(textoErro(e), true);
+    return;
+  }
+  if (!estaVivo()) return;
+  const d = obj(dados);
+  const codigo = txt(d.codigo);
+  const convite = txt(d.convite);
+  const link = txt(d.link_conexao);
+  const principal = link || convite || codigo;
+  const chaveSrv = txt(d.chave_servidor);
+  if (!principal) {
+    avisar('O servidor não devolveu o código de pareamento.', true);
+    return;
+  }
+  const ehCripto = Boolean(link || convite);
+  const statusCopia = h('p.apoio', { role: 'status', 'aria-live': 'polite', 'data-copia-feedback': '', hidden: true });
+  const informarCopia = (msg, err) => {
+    statusCopia.hidden = false;
+    statusCopia.textContent = msg;
+    avisar(msg, err);
+  };
+  const conectarUmClique = async () => {
+    if (!convite || typeof window === 'undefined') return;
+    const hashAntigo = window.location.hash;
+    const hashConvite = `#${convite}`;
+    informarCopia('Conectando à extensão CorpPane Chrome…', false);
+    let resolvido = false;
+    const concluir = (msg, err) => {
+      if (resolvido) return;
+      resolvido = true;
+      window.removeEventListener('corppane-extensao-conectada', aoEvento);
+      informarCopia(msg, err);
+      if (!err && typeof aoConcluir === 'function') aoConcluir();
+    };
+    const aoEvento = (ev) => {
+      const det = obj(ev?.detail);
+      if (det.ok) concluir('Chrome conectado com sucesso!', false);
+      else concluir(txt(det.erro, 'Não foi possível conectar pela extensão.'), true);
+    };
+    window.addEventListener('corppane-extensao-conectada', aoEvento);
+    window.location.hash = hashConvite;
+    const t = setTimeout(() => {
+      if (resolvido) return;
+      if (window.location.hash === hashConvite && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+        history.replaceState(null, '', window.location.pathname + window.location.search + hashAntigo);
+      }
+      concluir('Extensão não detectada neste Chrome. Recarregue a extensão ou copie o link abaixo.', true);
+    }, 6000);
+    if (t && typeof t.unref === 'function') t.unref();
+  };
+  dialogoForm({
+    titulo: 'Parear a extensão do Chrome',
+    rotuloOk: 'Pronto',
+    corpo: [
+      h('p', ehCripto
+        ? 'Clique em "Conectar este Chrome" para parear em 1 clique — ou copie o link abaixo para conectar outro Chrome. Já inclui servidor, segredo de 256 bits e assinatura Ed25519 (uso único).'
+        : 'Na extensão do Chrome, abra Parear e digite este código. Ele vale para um único pareamento.'),
+      h('p.apoio', 'Ainda sem a extensão? Baixe o .zip, descompacte e carregue em chrome://extensions com o Modo do desenvolvedor ligado.'),
+      h('p.n4t-codigo.mono', { 'data-codigo-pareamento': '', 'data-convite-pareamento': ehCripto ? '1' : '' }, principal),
+      chaveSrv ? h('p.apoio.mono', `Chave Ed25519 do servidor: ${chaveSrv.slice(0, 12)}…`) : null,
+      h('p.apoio', 'Vale até ', quando(d.expira_em), '.'),
+      h('div.acoes',
+        ehCripto && convite ? botao('Conectar este Chrome (1 clique)', { classe: 'primario pequeno', 'data-acao': 'conectar-extensao-1clique' }, conectarUmClique) : null,
+        botao(ehCripto ? 'Copiar link de conexão' : 'Copiar código', { classe: ehCripto && convite ? 'pequeno fantasma' : 'pequeno', 'data-acao': 'copiar-codigo' }, () => copiarTexto(principal, informarCopia)),
+        convite && link ? botao('Copiar só a chave', { classe: 'pequeno fantasma', 'data-acao': 'copiar-chave-convite' }, () => copiarTexto(convite, informarCopia)) : null,
+      ),
+      statusCopia,
+    ],
+    enviar: async () => { if (typeof aoConcluir === 'function') aoConcluir(); return true; },
+  });
+}
+
 export class PainelComputadores {
   constructor({ aoMudar, aoIrNavegadores } = {}) {
     carregarCssN4();
@@ -215,85 +326,18 @@ export class PainelComputadores {
   async baixarExtensao() {
     if (!this.ativo) return;
     const ger = this.geracao;
-    try {
-      const r = await fetch(`${BASE_EXTENSAO}/pacote.zip`, {
-        headers: cabecalhosAuth({}),
-        credentials: 'same-origin',
-        cache: 'no-store',
-        signal: this.ctrlAcoes?.signal,
-      });
-      if (!this.estaVivo(ger)) return;
-      if (r.status === 404) {
-        avisar('Este servidor ainda não tem a pasta da extensão configurada.', true);
-        return;
-      }
-      if (!r.ok) {
-        avisar(`Não deu para baixar a extensão (HTTP ${r.status}).`, true);
-        return;
-      }
-      const disp = r.headers.get('content-disposition') || '';
-      const nome = /filename="?([^";]+)"?/.exec(disp)?.[1] || 'corppane-chrome.zip';
-      const blob = await r.blob();
-      if (!this.estaVivo(ger)) return;
-      const url = URL.createObjectURL(blob);
-      const a = h('a', { href: url, download: nome, hidden: true });
-      document.body.append(a);
-      a.click();
-      a.remove();
-      const t = setTimeout(() => URL.revokeObjectURL(url), 30000);
-      if (t && typeof t.unref === 'function') t.unref();
-    } catch (e) {
-      if (!this.estaVivo(ger) || (e && e.name === 'AbortError')) return;
-      avisar(textoErro(e), true);
-    }
+    return baixarPacoteExtensao({
+      signal: this.ctrlAcoes?.signal,
+      estaVivo: () => this.estaVivo(ger),
+    });
   }
 
   async parearExtensao() {
     if (!this.ativo) return;
     const ger = this.geracao;
-    let dados;
-    try {
-      ({ dados } = await mudar('POST', `${BASE_EXTENSAO}/pareamentos`, {}));
-    } catch (e) {
-      if (this.estaVivo(ger)) avisar(textoErro(e), true);
-      return;
-    }
-    if (!this.estaVivo(ger)) return;
-    const d = obj(dados);
-    const codigo = txt(d.codigo);
-    const convite = txt(d.convite);
-    const link = txt(d.link_conexao);
-    const principal = link || convite || codigo;
-    const chaveSrv = txt(d.chave_servidor);
-    if (!principal) {
-      avisar('O servidor não devolveu o código de pareamento.', true);
-      return;
-    }
-    const ehCripto = Boolean(link || convite);
-    const statusCopia = h('p.apoio', { role: 'status', 'aria-live': 'polite', 'data-copia-feedback': '', hidden: true });
-    const informarCopia = (msg, err) => {
-      statusCopia.hidden = false;
-      statusCopia.textContent = msg;
-      avisar(msg, err);
-    };
-    dialogoForm({
-      titulo: 'Parear a extensão do Chrome',
-      rotuloOk: 'Pronto',
-      corpo: [
-        h('p', ehCripto
-          ? 'Na extensão CorpPane Chrome, cole o link ou chave de conexão abaixo. Já inclui endereço do servidor, segredo de 256 bits e assinatura Ed25519. Uso único.'
-          : 'Na extensão do Chrome, abra Parear e digite este código. Ele vale para um único pareamento.'),
-        h('p.apoio', 'Ainda sem a extensão? Baixe o .zip, descompacte e carregue em chrome://extensions com o Modo do desenvolvedor ligado.'),
-        h('p.n4t-codigo.mono', { 'data-codigo-pareamento': '', 'data-convite-pareamento': ehCripto ? '1' : '' }, principal),
-        chaveSrv ? h('p.apoio.mono', `Chave Ed25519 do servidor: ${chaveSrv.slice(0, 12)}…`) : null,
-        h('p.apoio', 'Vale até ', quando(d.expira_em), '.'),
-        h('div.acoes',
-          botao(ehCripto ? 'Copiar link de conexão' : 'Copiar código', { classe: 'pequeno', 'data-acao': 'copiar-codigo' }, () => copiarTexto(principal, informarCopia)),
-          convite && link ? botao('Copiar só a chave', { classe: 'pequeno fantasma', 'data-acao': 'copiar-chave-convite' }, () => copiarTexto(convite, informarCopia)) : null,
-        ),
-        statusCopia,
-      ],
-      enviar: async () => true,
+    return abrirPareamentoExtensao({
+      estaVivo: () => this.estaVivo(ger),
+      aoConcluir: () => { if (this.estaVivo(ger)) this.rec.carregar(true); },
     });
   }
 
@@ -404,6 +448,12 @@ export class PainelComputadores {
 
     const seloProc = seloProcessadorIa(procIa, caps);
 
+    const resumoBits = [
+      formatarSo(no),
+      Number.isFinite(Number(caps.cpusLogicos)) && Number(caps.cpusLogicos) > 0 ? `${num(caps.cpusLogicos)} vCPUs` : '',
+      `${num(no.total_execucoes || 0)} exec.`,
+    ].filter((x) => x && x !== '—');
+
     return h('article.cartao.orq-card.n4t-comp-card', {
       'data-computador': txt(no.id),
       'data-slug': slug,
@@ -412,11 +462,14 @@ export class PainelComputadores {
       h('div.n4t-comp-nome',
         h('h3', seguro(nome)),
         slug ? h('span.n4t-comp-slug', seguro(`@${slug}`)) : null,
+        resumoBits.length ? h('span.n4t-comp-resumo', resumoBits.join(' · ')) : null,
       ),
       h('div.acoes', seloProc, seloNoDesktop(no, agoraMs)),
     ),
     acesso?.vencido ? this.blocoReconectar(no) : null,
-    h('dl.n4t-meta', ...metas));
+    h('details.n4t-comp-detalhes',
+      h('summary', 'Detalhes'),
+      h('dl.n4t-meta', ...metas)));
   }
 
   secaoComputadores(resumo, agoraMs) {
@@ -471,7 +524,7 @@ export class PainelComputadores {
       corpo);
   }
 
-  secaoGuia() {
+  secaoGuia(recolher = false) {
     const cardDesktop = h('article.cartao.orq-card.n4t-comp-card', { 'data-guia': 'pc-desktop' },
       h('h3', 'Conectar PC Windows ou Linux'),
       h('p.apoio', 'O vínculo de computador funciona pelo aplicativo CorpPane Desktop instalado na sua máquina.'),
@@ -491,21 +544,16 @@ export class PainelComputadores {
     );
 
     const cardExtensao = h('article.cartao.orq-card.n4t-comp-card', { 'data-guia': 'extensao-chrome' },
-      h('h3', 'Extensão do Chrome (navegador do seu PC)'),
-      h('p.apoio', 'Use a extensão no Chrome do seu computador para que os agentes trabalhem com as suas sessões abertas.'),
-      h('ol.n4t-comp-passos',
-        h('li', 'Clique em ', h('strong', 'Baixar extensão (.zip)'), ' e descompacte a pasta no computador.'),
-        h('li', 'Abra ', h('code', 'chrome://extensions'), ', ative o ', h('strong', 'Modo do desenvolvedor'), ' e escolha ', h('strong', 'Carregar sem compactação'), '.'),
-        h('li', 'Clique em ', h('strong', 'Gerar link de conexão'), ' e cole o link criptografado (ou código manual) na extensão.'),
-      ),
+      h('h3', 'Extensão do Chrome (fonte única em Navegadores)'),
+      h('p.apoio', 'Usa o mesmo fluxo de pareamento em 1 clique da aba Navegadores para operar com suas sessões abertas.'),
       h('div.acoes',
         botao('Baixar extensão (.zip)', {
-          classe: 'primario pequeno',
+          classe: 'pequeno',
           icone: 'baixar',
           'data-acao': 'comp-baixar-extensao',
         }, () => this.baixarExtensao()),
         botao('Gerar link de conexão', {
-          classe: 'pequeno',
+          classe: 'primario pequeno',
           icone: 'chave',
           'data-acao': 'comp-parear-extensao',
         }, () => this.parearExtensao()),
@@ -516,9 +564,13 @@ export class PainelComputadores {
       ),
     );
 
+    const grade = h('div.n4t-grade', cardDesktop, cardExtensao);
     return h('section.n4t-comp-secao', { 'aria-label': 'Como conectar seu PC e a extensão do Chrome', 'data-secao': 'computadores-guia' },
-      h('h3.n4t-sub', 'Como conectar seu PC e a extensão do Chrome'),
-      h('div.n4t-grade', cardDesktop, cardExtensao));
+      recolher
+        ? h('details.n4t-comp-guia-det', { 'data-guia-recolhido': '1' },
+          h('summary.n4t-comp-guia-sum', 'Como conectar seu PC e a extensão do Chrome'),
+          grade)
+        : [h('h3.n4t-sub', 'Como conectar seu PC e a extensão do Chrome'), grade]);
   }
 
   render() {
@@ -555,7 +607,7 @@ export class PainelComputadores {
         ]),
         this.secaoComputadores(resumo, agoraMs),
         this.secaoTarefas(resumo),
-        this.secaoGuia(),
+        this.secaoGuia(nos.length > 0),
       ];
     });
   }

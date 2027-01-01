@@ -162,7 +162,35 @@
 .srv-subpainel { border-top: 1px solid var(--linha); padding-top: 10px; display: flex; flex-direction: column; gap: 8px; }
 .srv-linha-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px; border: 1px solid var(--linha); border-radius: var(--raio-1); }
 .srv-segredo-oculto { -webkit-text-security: disc; }
+.srv-mais { position: relative; display: inline-block; }
+.srv-mais > summary, .srv-det > summary {
+  list-style: none; display: inline-flex; align-items: center; gap: 4px;
+  min-height: 30px; padding: 2px 8px; border-radius: var(--raio-1);
+  color: var(--texto-2); font-size: var(--t-apoio); font-weight: 600; cursor: pointer;
+}
+.srv-mais > summary { border: 1px solid var(--linha-botao); background: var(--painel); min-width: 34px; justify-content: center; }
+.srv-mais > summary::-webkit-details-marker, .srv-det > summary::-webkit-details-marker { display: none; }
+.srv-mais-pop {
+  position: absolute; right: 0; top: calc(100% + 4px); z-index: 62; min-width: 190px;
+  padding: 6px; display: grid; gap: 4px; border: 1px solid var(--linha-botao);
+  border-radius: var(--raio-2); background: var(--painel); box-shadow: var(--sombra-flutua);
+}
+.srv-mais-pop .botao { width: 100%; justify-content: flex-start; }
+.srv-det { border-top: 1px solid var(--linha); padding-top: 4px; display: grid; gap: 8px; }
 
+@media (max-width: 720px) {
+  .srv-sftp-tabela thead, .srv-sftp-tabela td[data-col="perm"] { display: none; }
+  .srv-sftp-tabela, .srv-sftp-tabela tbody { display: grid; gap: 8px; }
+  .srv-sftp-tabela tr {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px;
+    padding: 8px 10px; border: 1px solid var(--linha); border-radius: var(--raio-1); background: var(--painel);
+  }
+  .srv-sftp-tabela td { border: 0; padding: 2px 0; }
+  .srv-sftp-tabela td[data-col="nome"] { grid-column: 1; font-weight: 600; overflow-wrap: anywhere; }
+  .srv-sftp-tabela td[data-col="tam"], .srv-sftp-tabela td[data-col="mod"] { grid-column: 1; color: var(--apagado); font-size: var(--t-apoio); }
+  .srv-sftp-tabela td[data-col="acoes"] { grid-column: 2; grid-row: 1 / span 3; align-self: center; }
+  .srv-mais-pop { position: fixed; left: 12px; right: 12px; top: auto; bottom: 12px; min-width: 0; }
+}
 @media (max-width: 720px), (pointer: coarse) {
   .term-teclas-mob { display: flex; }
   .srv-wrap input, .srv-wrap select, .srv-wrap textarea,
@@ -170,7 +198,7 @@
   dialog:has([class*="srv-"]) input, dialog:has([class*="srv-"]) select, dialog:has([class*="srv-"]) textarea {
     font-size: 16px;
   }
-  .srv-no-linha, .srv-card-acoes .botao, .srv-s24-acoes .botao, .srv-sftp-cab .botao, .term-tecla { min-height: 44px; min-width: 44px; }
+  .srv-no-linha, .srv-card-acoes .botao, .srv-s24-acoes .botao, .srv-sftp-cab .botao, .srv-mais > summary, .srv-det > summary, .term-tecla { min-height: 44px; min-width: 44px; }
   .srv-s24-acoes { flex-direction: column; align-items: stretch; }
   .srv-s24-acoes .botao { width: 100%; min-height: 44px; }
 }
