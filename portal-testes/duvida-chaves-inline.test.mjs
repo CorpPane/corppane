@@ -172,6 +172,23 @@ describe('Credencial inline dentro do cartão da Dúvida', () => {
       assert.equal(abertos.length, 2);
       assert.equal(abertos[1].caminho, 'conteudo/anuncios/capacete-asx-20261227/folha.jpg');
 
+      // #103545: vídeo .mp4 (relativo e caminho Windows de nó pareado) renderiza player <video> inline
+      estado.areas = [{
+        id: 'trabalho',
+        nome: 'Trabalho',
+        caminho: '/srv/corppane/areas/trabalho',
+        raizes_nos: ['/workspaces/Nerd-ofertas-SO'],
+      }];
+      const el103545 = h('div.duv-pergunta',
+        h('p', 'MP4: E:\\Nerd-ofertas-SO\\conteudo\\videos\\nerd-mcp-falando\\nerd-mcp-falando-9x16.mp4 e prévia E:\\Nerd-ofertas-SO\\playground\\mcp-nerd-falando-previa\\index.html (ignora C:\\Windows\\System32\\cmd.exe)'));
+      const n3 = vincularArquivosNaDuvida(el103545);
+      assert.equal(n3, 2, 'MP4 e index.html da área viram mídia/chip; C:\\Windows fica fora');
+      const vidWrap = el103545.querySelector('.n3a-vid-chat');
+      const vid = el103545.querySelector('video.n3a-vid-arq');
+      assert.ok(vidWrap && vid, 'MP4 renderiza <video controls> inline dentro da dúvida');
+      assert.match(vid.getAttribute('src') || '', /conteudo%2Fvideos%2Fnerd-mcp-falando%2Fnerd-mcp-falando-9x16\.mp4/);
+      assert.equal(el103545.querySelectorAll('.n3a-arq-chip').length, 2);
+
       desligar();
     } finally {
       limparEstado();
