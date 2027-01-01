@@ -81123,6 +81123,16 @@
               }
             }
           },
+          "413": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Erro no formato único S-44",
             "content": {

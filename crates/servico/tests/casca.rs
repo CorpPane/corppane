@@ -3399,7 +3399,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-duvida-acoes.js",
-        "806894f8b18e5a3db67f38d5fd39a0d2d3bb4b8e542ffdac955b2f1854ac4e69",
+        "bd718d1a948a612a3df86800c0b11119fae93ee214389e899a6b6623a25158ee",
     ),
     (
         "ativos/js/lazy/n3a-duvida-chaves.js",
