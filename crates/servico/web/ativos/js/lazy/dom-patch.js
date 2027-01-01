@@ -1,5 +1,5 @@
 // Reconciliação incremental de DOM (keyed) 100% compatível com CSP C-8 / Trusted Types (PS-C4)
-// e com dom-falso.mjs (sem depender de innerHTML nem de style inline).
+// e com dom-falso.mjs (sem depender de HTML cru nem de style inline).
 
 const mapasLista = new WeakMap();
 const assinSelect = new WeakMap();

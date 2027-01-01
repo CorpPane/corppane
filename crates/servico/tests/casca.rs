@@ -3279,7 +3279,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/auto-erro.js",
-        "7dcb3dac9a9f67d4adb6af647a160dc13871f4e924ab342c9385aaf8a98d573c",
+        "d8c8c6601a7107f8f14ab526db67cb62b96664113955a635d27a88aaa17d3aac",
     ),
     (
         "ativos/js/lazy/browser-cartao.js",
@@ -3323,7 +3323,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/dom-patch.js",
-        "bb0333284e70e7182ffbadbccd7c328ac652da9e07fba5e13aaf7f9ab781c8a8",
+        "90ff72ab9f5e781516110e98a91838085efc0abe5739e8424673d05ebb2b671d",
     ),
     (
         "ativos/js/lazy/ferramenta.js",
@@ -3479,7 +3479,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
-        "883a01c05fa56c2d437667cbead25a7d62440a38e2c431ff0a683f294ad02ff1",
+        "ceda95061b59292307b2896e0ff996e1518abb21a24f57210d54a60510ae5ae5",
     ),
     (
         "ativos/js/lazy/n3a-sessao-filhas.js",
@@ -3523,7 +3523,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3b-consumo.js",
-        "02690e12deb5243e5fe1dbb5ff72457a93034769fe214f15d60a2b09d69a6640",
+        "e2e9cd39ce613e785e8a5238276ffd8fe9fb76f9dc5a4195a14e5a187e3aaf40",
     ),
     (
         "ativos/js/lazy/n3b-equipe-ficha.js",

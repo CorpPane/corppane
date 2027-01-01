@@ -4,7 +4,7 @@
 // 7/30/90 dias com evolução diária interativa, rosca de distribuição e composição de cache,
 // conversas/tarefas que mais gastaram e aba Time (escopo instalação, só admin).
 // Rotas existentes: GET /api/v1/agentes/limites, GET /api/v1/config/agentes/consumo e
-// GET /api/orq/gasto. Zero segredos, zero innerHTML, zero element.style (CSP C-8 / Trusted Types).
+// GET /api/orq/gasto. Zero segredos, zero HTML cru, zero element.style (CSP C-8 / Trusted Types).
 
 import { estado, ouvir, sinalAreaAtual, vistaVisivel, souAdmin } from '../estado.js';
 import { textoGastoCurto, tokensCurto, dolar, rotuloAgenteModelo, pctSemana, pctSemanaDe } from '../util.js';

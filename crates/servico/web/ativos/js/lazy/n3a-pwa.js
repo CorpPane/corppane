@@ -226,7 +226,7 @@ export async function verificarVersaoAtual({
 }
 
 /**
- * Quando um `import()` dinâmico de módulo lazy falha (ex.: 404 em `/ativos/<hash-antigo>/js/lazy/...`
+ * Quando um `import()` dinâmico de módulo lazy falha (ex.: 404 em `ativos/<hash-antigo>/js/lazy/...`
  * após deploy), verifica se o servidor já está em versão nova e reexibe o banner de atualização
  * mesmo que a pessoa tenha clicado em "Depois" antes.
  */
