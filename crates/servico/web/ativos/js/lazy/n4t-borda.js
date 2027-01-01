@@ -131,7 +131,7 @@ export function painelBorda(d, { recarregar }) {
   const recusadosAcc = Number(accCont.recusados) || 0;
   const detalheAcesso = acesso.configurado
     ? (aceitosAcc || recusadosAcc ? `JWT ok: ${aceitosAcc} · recusados: ${recusadosAcc}` : 'Equipe e AUD configurados')
-    : 'Não configurado em servico.toml';
+    : 'Não configurado';
 
   const resumo = h('div.n4t-rede-resumo', { 'aria-label': 'Resumo da borda' },
     itemResumo('Borda atual', h('strong', txt(tipoObj.rotulo, tipoAtual)), c.host ? txt(c.host) : 'Sem host público'),
@@ -147,6 +147,11 @@ export function painelBorda(d, { recarregar }) {
     )
     : null;
 
+  const diagTemProblema = diag.pior === 'erro' || diag.pior === 'aviso';
+  const abrirDiag = diagTemProblema || tipoAtual !== 'nenhuma';
+  const abrirPlano = plano.length > 0 && tipoAtual !== 'nenhuma';
+  const abrirMud = mudancas.length > 0 && tipoAtual !== 'nenhuma';
+
   return [
     resumo,
     h('section.cartao.cfg-bloco', { 'aria-label': 'Tipo de borda' },
@@ -160,24 +165,28 @@ export function painelBorda(d, { recarregar }) {
       erroBox,
       h('div.acoes', gravar),
     ),
-    h('section.cartao.cfg-bloco', { 'aria-label': 'Diagnóstico da borda', 'data-pior': txt(diag.pior) },
-      cabSecao('Diagnóstico', `${itens.length} verificação(ões) do servidor e da exposição.`),
-      tabela('Itens do diagnóstico', ['Situação', 'O que se viu', 'O que fazer', ''], itens.map((i) => h('tr', { 'data-item': txt(i.codigo) },
-        h('td', selo(i.nivel)),
-        h('td', seguro(i.texto)),
-        h('td', seguro(i.fazer, '—')),
-        h('td', txt(i.nivel) !== 'ok' ? botaoPedirIa(() => pedidoCorrigirBorda({ codigo: i.codigo, texto: i.texto, fazer: i.fazer, tipo: tipoAtual, host: c.host }), { origem: 'borda-diag' }) : null)))),
+    h('details.cartao.cfg-bloco.n4t-detalhe-tecnico', { 'aria-label': 'Diagnóstico da borda', 'data-pior': txt(diag.pior), open: abrirDiag ? true : undefined },
+      h('summary', `Diagnóstico (${itens.length} verificação${itens.length === 1 ? '' : 'ões'})`),
+      h('div.n4t-detalhe-corpo',
+        tabela('Itens do diagnóstico', ['Situação', 'O que se viu', 'O que fazer', ''], itens.map((i) => h('tr', { 'data-item': txt(i.codigo) },
+          h('td', selo(i.nivel)),
+          h('td', seguro(i.texto)),
+          h('td', seguro(i.fazer, '—')),
+          h('td', txt(i.nivel) !== 'ok' ? botaoPedirIa(() => pedidoCorrigirBorda({ codigo: i.codigo, texto: i.texto, fazer: i.fazer, tipo: tipoAtual, host: c.host }), { origem: 'borda-diag' }) : null))))),
     ),
-    h('section.cartao.cfg-bloco', { 'aria-label': 'Plano da borda' },
-      cabSecao('Plano', plano.length ? `${plano.length} passo(s) recomendados para esta borda.` : 'Tudo alinhado com o tipo escolhido.'),
-      plano.length
-        ? h('ol.n4t-plano', plano.map((p) => h('li', { 'data-onde': txt(p.onde) },
-          h('span.selo', ROTULO_ONDE[txt(p.onde)] || txt(p.onde)), ' ', seguro(p.texto), p.pela_api ? h('span.selo.marca', ' pela API') : null)))
-        : h('p.apoio', 'Nada a fazer.'),
+    h('details.cartao.cfg-bloco.n4t-detalhe-tecnico', { 'aria-label': 'Plano da borda', open: abrirPlano ? true : undefined },
+      h('summary', plano.length ? `Plano (${plano.length} passo${plano.length === 1 ? '' : 's'})` : 'Plano (nada pendente)'),
+      h('div.n4t-detalhe-corpo',
+        plano.length
+          ? h('ol.n4t-plano', plano.map((p) => h('li', { 'data-onde': txt(p.onde) },
+            h('span.selo', ROTULO_ONDE[txt(p.onde)] || txt(p.onde)), ' ', seguro(p.texto), p.pela_api ? h('span.selo.marca', ' pela API') : null)))
+          : h('p.apoio', 'Borda alinhada — nada pendente.')),
     ),
-    h('section.cartao.cfg-bloco', { 'aria-label': 'Mudanças na borda' },
-      cabSecao('Mudanças feitas fora', 'O que um plano aplicado fez na Cloudflare, e se dá para desfazer.'),
-      tabela('Mudanças na borda', ['Quando', 'O que', 'Quem', 'Estado'], mudancas.slice(0, 50).map((m) => h('tr', { 'data-mudanca': txt(m.id) },
-        h('td', quando(m.criado_em)), h('td', seguro(m.descricao)), h('td', seguro(m.quem)), h('td', txt(m.estado)))))),
+    h('details.cartao.cfg-bloco.n4t-detalhe-tecnico', { 'aria-label': 'Mudanças na borda', open: abrirMud ? true : undefined },
+      h('summary', `Mudanças feitas fora (${mudancas.length})`),
+      h('div.n4t-detalhe-corpo',
+        tabela('Mudanças na borda', ['Quando', 'O que', 'Quem', 'Estado'], mudancas.slice(0, 50).map((m) => h('tr', { 'data-mudanca': txt(m.id) },
+          h('td', quando(m.criado_em)), h('td', seguro(m.descricao)), h('td', seguro(m.quem)), h('td', txt(m.estado)))))),
+    ),
   ];
 }

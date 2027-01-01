@@ -257,3 +257,14 @@
     min-width: 44px;
   }
 }
+
+.n4t-voz-resumo .n4t-resumo-item {
+  min-width: 112px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .n4t-voz-card,
+  .n4t-voz-no-card {
+    transition: none;
+  }
+}

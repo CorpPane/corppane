@@ -211,6 +211,21 @@
   min-width: 0;
 }
 
+.espacos-vazio {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px dashed var(--linha-botao);
+  border-radius: var(--raio-1);
+  background: var(--campo);
+}
+
+.espacos-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 @media (max-width: 720px), (pointer: coarse) {
   .tela-chip-bt,
   .espacos-form .botao,

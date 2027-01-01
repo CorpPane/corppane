@@ -152,7 +152,7 @@ function registrarTelaApp(ctx) {
   emitir('app-tela-atualizada', ctx);
 }
 
-function criarFallbackAbaPropria(slug, nome, urlDestino, motivo, { aoPedirNaCaixa, ehCartao = false } = {}) {
+function criarFallbackAbaPropria(slug, nome, urlDestino, motivo, { aoPedirNaCaixa, aoTentarPalco, ehCartao = false } = {}) {
   const href = urlDestino && (/^https?:\/\//.test(urlDestino) || /^\/(?!\/)/.test(urlDestino))
     ? urlDestino
     : `/apps/${enc(slug)}/abrir`;
@@ -176,6 +176,7 @@ function criarFallbackAbaPropria(slug, nome, urlDestino, motivo, { aoPedirNaCaix
       h('p', texto),
       h('div.acoes',
         link,
+        aoTentarPalco ? botao('Tentar no palco de novo', { classe: 'pequeno', 'data-acao': 'tentar-palco-novo' }, () => aoTentarPalco()) : null,
         aoPedirNaCaixa ? botao('Conversar sobre o app', { classe: 'pequeno', icone: 'conversas' }, () => aoPedirNaCaixa()) : null,
       ),
     ),
@@ -194,8 +195,11 @@ function acionarFallbackSemLaco(entry, motivo) {
     entry.iframe = null;
   }
   if (entry.elEstado) entry.elEstado.hidden = true;
+  if (entry.elSeloCab) entry.elSeloCab.hidden = true;
+  if (entry.elLinkCab) entry.elLinkCab.hidden = true;
   const fb = criarFallbackAbaPropria(entry.slug, entry.nome, entry.urlDestino, motivo, {
     aoPedirNaCaixa: entry.aoPedirNaCaixa,
+    aoTentarPalco: entry.aoTentarPalco,
     ehCartao: entry.tipo === 'cartao',
   });
   if (entry.areaCorpo) limpar(entry.areaCorpo, fb);
@@ -389,13 +393,21 @@ export function montarAppNoPalco(aba, box, opcoes = {}) {
   const jaFalhou = falhasNestaCarga.has(chaveFalha);
 
   const linkExterno = urlValidada || urlMesmaOrigem || `/apps/${enc(info.slug)}/abrir`;
+  const emFallback = !urlSegura || !largo || jaFalhou;
+  const elSeloCab = h('span.selo', { hidden: emFallback ? true : undefined }, urlValidada ? 'Palco isolado' : 'No palco');
+  const elLinkCab = h('a.botao.pequeno', {
+    href: linkExterno,
+    target: '_blank',
+    rel: 'noopener noreferrer',
+    hidden: emFallback ? true : undefined,
+  }, 'Abrir fora ↗');
 
   const cab = h('div.app-aba-cab',
     h('strong', info.nome),
-    h('span.selo', urlSegura && largo && !jaFalhou ? (urlValidada ? 'Palco isolado' : 'No palco') : 'Aba própria'),
+    elSeloCab,
     h('div.acoes',
       opcoes.aoPedirNaCaixa ? botao('Conversar sobre o app', { classe: 'pequeno', icone: 'conversas' }, () => opcoes.aoPedirNaCaixa(aba)) : null,
-      h('a.botao.pequeno', { href: linkExterno, target: '_blank', rel: 'noopener noreferrer' }, 'Abrir fora ↗'),
+      elLinkCab,
     ),
   );
 
@@ -403,14 +415,20 @@ export function montarAppNoPalco(aba, box, opcoes = {}) {
   const wrap = h('div.app-aba-wrap', cab, areaCorpo);
   limpar(box, wrap);
 
-  if (!urlSegura || !largo || jaFalhou) {
+  const tentarDeNovo = () => {
+    falhasNestaCarga.delete(chaveFalha);
+    montarAppNoPalco(aba, box, opcoes);
+  };
+
+  if (emFallback) {
     const motivo = jaFalhou
-      ? 'O modo embutido falhou nesta sessão. Use o botão abaixo para abrir em aba própria.'
+      ? 'O modo embutido falhou nesta sessão. Use o botão abaixo para abrir em aba própria ou tentar novamente.'
       : !largo
         ? 'No celular ou em janelas estreitas (< 1280 px), apps abrem em aba própria do navegador.'
         : 'Este app não está liberado para o palco isolado e abre em aba própria para proteger sua sessão.';
     limpar(areaCorpo, criarFallbackAbaPropria(info.slug, info.nome, linkExterno, motivo, {
       aoPedirNaCaixa: opcoes.aoPedirNaCaixa ? () => opcoes.aoPedirNaCaixa(aba) : null,
+      aoTentarPalco: jaFalhou && urlSegura && largo ? tentarDeNovo : null,
     }));
     return null;
   }
@@ -437,6 +455,8 @@ export function montarAppNoPalco(aba, box, opcoes = {}) {
     box,
     areaCorpo,
     elEstado,
+    elSeloCab,
+    elLinkCab,
     pronto: false,
     bilheteEnviado: false,
     autenticado: false,
@@ -444,6 +464,7 @@ export function montarAppNoPalco(aba, box, opcoes = {}) {
     ctl,
     sinal: () => (ctl ? ctl.signal : sinalAreaAtual()),
     aoPedirNaCaixa: opcoes.aoPedirNaCaixa ? () => opcoes.aoPedirNaCaixa(aba) : null,
+    aoTentarPalco: tentarDeNovo,
     aoAplicarRascunho: opcoes.aoAplicarRascunho || aoAplicarRascunhoGlobal,
     timer: null,
     timerConf: null,
@@ -508,7 +529,7 @@ export function montarCartaoApp34(box, { id, slug, nome, urlIsolada, sessaoId, t
   const tMs = Number.isFinite(Number(timeoutMs)) ? Number(timeoutMs) : TIMEOUT_EMBUTIR_MS;
   const elEstado = h('div.app-palco-estado', { role: 'status' }, h('span', 'Carregando cartão…'));
   const card = h('div.cartao-app34', { 'data-cartao-app34': s },
-    h('div.cartao-app34-cab', h('strong', tit), h('span.selo', 'Cartão APP-34')),
+    h('div.cartao-app34-cab', h('strong', tit), h('span.selo', 'Cartão do app')),
     elEstado,
     iframe,
   );
@@ -646,7 +667,7 @@ export async function carregarTelasApps() {
   }
 }
 
-/** Monta a faixa visual de rascunho vindo de app com alertas M-73 (CM-22.4). */
+/** Monta a faixa visual de rascunho vindo de app com alertas de caracteres ocultos. */
 export function renderFaixaRascunhoApp(el, rasc, aoDescartar) {
   if (!el) return;
   if (!rasc) {
@@ -656,7 +677,7 @@ export function renderFaixaRascunhoApp(el, rasc, aoDescartar) {
   }
   const oc = contarOcultos(rasc.texto || '');
   const avisoM73 = oc > 0
-    ? h('span.selo.vez', { 'data-m73-alerta': String(oc) }, `Alerta M-73: ${oc} caractere(s) oculto(s)`)
+    ? h('span.selo.vez', { 'data-m73-alerta': String(oc) }, `${oc} caractere(s) oculto(s)`)
     : null;
   const preM73 = oc > 0 ? h('div.apoio.mono') : null;
   if (preM73) revelarEm(preM73, rasc.texto || '');
@@ -673,7 +694,7 @@ export function renderFaixaRascunhoApp(el, rasc, aoDescartar) {
   const btIaM73 = oc > 0
     ? botaoPedirIa(
       () => pedidoInvestigarM73({ origem: `no rascunho vindo ${origemTxt}`, quantidade: oc }),
-      { classe: 'fantasma pequeno', origem: 'app-rascunho-m73', rotuloAria: rasc.extensao_chrome ? 'Pedir pra IA investigar alerta M-73 no rascunho da extensão do Chrome' : 'Pedir pra IA investigar alerta M-73 no rascunho do app' },
+      { classe: 'fantasma pequeno', origem: 'app-rascunho-m73', rotuloAria: rasc.extensao_chrome ? 'Pedir pra IA investigar caracteres ocultos no rascunho da extensão do Chrome' : 'Pedir pra IA investigar caracteres ocultos no rascunho do app' },
     )
     : null;
   limpar(el,
@@ -711,7 +732,7 @@ export function renderChipsContextoTela(el, anexadoSlug, aoAlternar) {
     },
       h('span', ativo ? '✓ Tela:' : '+ Anexar tela:'),
       spanTxt,
-      oc > 0 ? h('span.selo.vez', `M-73 (${oc})`) : null,
+      oc > 0 ? h('span.selo.vez', { 'data-m73-alerta': String(oc) }, `${oc} oculto(s)`) : null,
     );
     return bt;
   });
@@ -809,7 +830,17 @@ export function abrirDialogoEspacos({ abas } = {}) {
   const desenhar = () => {
     const itens = listarEspacosSalvos(estado.areaAtiva);
     if (!itens.length) {
-      limpar(ul, h('li.apoio', 'Nenhum espaço salvo nesta área ainda.'));
+      const presets = ['Revisão + Terminal', 'Código + Prévia', 'Gestão + Caixa'];
+      limpar(ul, h('li.espacos-vazio',
+        h('span.apoio', 'Nenhum espaço salvo nesta área. Use um nome rápido ou digite acima:'),
+        h('div.espacos-presets', presets.map((nomePre) => botao(nomePre, {
+          classe: 'pequeno',
+          'data-espaco-preset': nomePre,
+        }, () => {
+          campoNome.value = nomePre;
+          campoNome.focus();
+        }))),
+      ));
       return;
     }
     limpar(ul, itens.map((esp) => {

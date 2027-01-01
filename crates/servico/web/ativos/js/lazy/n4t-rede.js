@@ -18,6 +18,7 @@ import { registrarAlteracao } from './n4t-faixa-rede.js';
 import { lerFluxo } from './n4t-conexoes.js';
 import { botaoPedirIa, pedidoLigarRecurso, pedidoFecharExposicao } from './pedir-ia.js';
 import { painelBorda, ROTA_BORDA } from './n4t-borda.js';
+import { criarBarraSalvar } from './n4t-config-a.js';
 
 const PAGINA_REDE = 25;
 const ROTULO_ORIGEM_BLQ = { manual: 'Manual', auto_l7: 'Escudo L7', auto_l4: 'Escudo L4' };
@@ -514,6 +515,20 @@ export class PainelRedeAdmin {
       'data-campo': 'prazo_reversao_s',
     });
 
+    const salvarPrazo = async () => {
+      const p = Number(prazo.value);
+      if (!Number.isInteger(p) || p < 30 || p > 180) { avisar('Prazo deve estar entre 30 e 180 segundos.', true); return false; }
+      const r = await this.mutar('PUT', '/api/v1/config/rede', { prazo_reversao_s: p, etag_base: txt(c.etag) }, null);
+      return r !== null;
+    };
+    const barraFw = criarBarraSalvar({
+      rotuloSalvar: 'Salvar prazo',
+      dataAcao: 'salvar-prazo',
+      aoSalvar: async () => { if (await salvarPrazo()) barraFw.marcarSalvo(); },
+      aoDescartar: () => this.recarregar(),
+    });
+    prazo.addEventListener('input', () => barraFw.marcarSujo(true));
+
     const segGestao = segmentos('Modo de gestão do firewall', [['somente_leitura', 'Só leitura'], ['ufw', 'Pelo UFW'], ['nft_proprio', 'Tabela própria']], gestaoAtual,
       (v) => {
         if (!ajudante && v !== 'somente_leitura') {
@@ -522,6 +537,22 @@ export class PainelRedeAdmin {
         }
         return this.mutar('PUT', '/api/v1/config/rede', { gestao_firewall: v, etag_base: txt(c.etag) }, 'rede_gestao');
       }, 'gestao-firewall');
+
+    const regrasNossasSec = h('section.cartao.cfg-bloco', { 'aria-label': 'Regras nossas' },
+      cabSecao('Regras nossas', 'Regras que o núcleo gere, marcadas orq:<id>.',
+        !somenteLeitura ? botaoForaDeOnda('Abrir porta', { classe: 'primario pequeno', icone: 'novo', acao: 'abrir-porta', nome: 'rede_porta_abrir', motivo: MOTIVO_AJUDANTE }) : null),
+      tabela('Regras nossas', ['Regra', 'Ação', 'Porta', 'Origens', 'Comentário', ''], nossas.map((r) => h('tr', { 'data-regra': txt(r.id) },
+        h('td.mono', `orq:${txt(r.id)}`), h('td', txt(r.acao)), h('td.mono', `${txt(r.proto)} ${txt(r.porta_inicio)}${r.porta_fim ? '–' + txt(r.porta_fim) : ''}`),
+        h('td.mono', lista(r.origens).map((x) => txt(x)).join(', ') || 'qualquer'), h('td', seguro(r.comentario)),
+        h('td', !somenteLeitura ? botaoForaDeOnda('Remover', { classe: 'perigo pequeno', acao: 'remover-regra', nome: 'rede_porta_remover', motivo: MOTIVO_AJUDANTE }) : null)))),
+      somenteLeitura ? h('p.apoio', 'Modo só leitura: o núcleo não mexe no firewall.') : null,
+    );
+
+    const regrasForaSec = h('section.cartao.cfg-bloco', { 'aria-label': 'Regras de fora' },
+      h('h2', 'Regras de fora'),
+      h('p.apoio', 'De outro gestor, de contêiner ou do provedor. Só leitura: o núcleo nunca apaga nem reordena.'),
+      deFora.length ? h('ul.lista.n4t-mono-lista', deFora.map((r) => h('li.mono', seguro(typeof r === 'string' ? r : r.texto)))) : h('p.apoio', 'Nenhuma.'),
+    );
 
     return [
       h('div.n4t-rede-grid',
@@ -557,28 +588,15 @@ export class PainelRedeAdmin {
             ? botao('Alterar porta de emergência', { classe: 'pequeno', 'data-acao': 'alterar-emergencia' }, () => this.emergencia(c))
             : botaoForaDeOnda('Alterar porta de emergência', { classe: 'pequeno', acao: 'alterar-emergencia', nome: 'rede_emergencia', motivo: MOTIVO_AJUDANTE })),
           h('label.rotulo', 'Prazo para confirmar alterações (30–180 s)', prazo),
-          h('div.acoes', botao('Salvar prazo', { classe: 'pequeno', 'data-acao': 'salvar-prazo' }, async () => {
-            const p = Number(prazo.value);
-            if (!Number.isInteger(p) || p < 30 || p > 180) { avisar('Prazo deve estar entre 30 e 180 segundos.', true); return; }
-            await this.mutar('PUT', '/api/v1/config/rede', { prazo_reversao_s: p, etag_base: txt(c.etag) }, null);
-          })),
         ),
       ),
-      h('section.cartao.cfg-bloco', { 'aria-label': 'Regras nossas' },
-        cabSecao('Regras nossas', 'Regras que o núcleo gere, marcadas orq:<id>.',
-          !somenteLeitura ? botaoForaDeOnda('Abrir porta', { classe: 'primario pequeno', icone: 'novo', acao: 'abrir-porta', nome: 'rede_porta_abrir', motivo: MOTIVO_AJUDANTE }) : null),
-        tabela('Regras nossas', ['Regra', 'Ação', 'Porta', 'Origens', 'Comentário', ''], nossas.map((r) => h('tr', { 'data-regra': txt(r.id) },
-          h('td.mono', `orq:${txt(r.id)}`), h('td', txt(r.acao)), h('td.mono', `${txt(r.proto)} ${txt(r.porta_inicio)}${r.porta_fim ? '–' + txt(r.porta_fim) : ''}`),
-          h('td.mono', lista(r.origens).map((x) => txt(x)).join(', ') || 'qualquer'), h('td', seguro(r.comentario)),
-          h('td', !somenteLeitura ? botaoForaDeOnda('Remover', { classe: 'perigo pequeno', acao: 'remover-regra', nome: 'rede_porta_remover', motivo: MOTIVO_AJUDANTE }) : null)))),
-        somenteLeitura ? h('p.apoio', 'Modo só leitura: o núcleo não mexe no firewall.') : null,
-      ),
-      h('section.cartao.cfg-bloco', { 'aria-label': 'Regras de fora' },
-        h('h2', 'Regras de fora'),
-        h('p.apoio', 'De outro gestor, de contêiner ou do provedor. Só leitura: o núcleo nunca apaga nem reordena.'),
-        deFora.length ? h('ul.lista.n4t-mono-lista', deFora.map((r) => h('li.mono', seguro(typeof r === 'string' ? r : r.texto)))) : h('p.apoio', 'Nenhuma.'),
-      ),
-    ];
+      !ajudante && somenteLeitura
+        ? h('details.cartao.cfg-bloco.n4t-detalhe-tecnico', { 'data-detalhe': 'regras-firewall' },
+          h('summary', `Regras de firewall (${nossas.length} nossas · ${deFora.length} externas)`),
+          h('div.n4t-detalhe-corpo', regrasNossasSec, regrasForaSec))
+        : [regrasNossasSec, regrasForaSec],
+      barraFw.el,
+    ].flat();
   }
 
   // ---------- Tráfego e cota ----------
@@ -606,6 +624,64 @@ export class PainelRedeAdmin {
     const cotaAcao = seletor('Ao atingir a cota', [['avisar', 'Só avisar'], ['limitar_pesado', 'Limitar tráfego pesado (requer ajudante)']], cotaAcaoAtual, { 'data-campo': 'cota_acao' });
     const cotaLim = h('input.campo.num', { type: 'number', min: '1000', max: '100000000', value: String(Math.max(1000, Number(c.cota_limitar_kbit) || 10000)), 'aria-label': 'Velocidade após atingir a cota (kbit/s)', 'data-campo': 'cota_limitar_kbit' });
 
+    const salvarColetor = async () => {
+      const iv = Number(intervalo.value);
+      const pp = Number(picoPiso.value);
+      if (!Number.isInteger(iv) || iv < 5 || iv > 60) { avisar('Intervalo de coleta deve ser inteiro entre 5 e 60 s.', true); return false; }
+      if (!Number.isInteger(pp) || pp < 1000 || pp > 100000000) { avisar('Piso de pico deve ser entre 1.000 e 100.000.000 kbit/s.', true); return false; }
+      const r = await this.mutar('PUT', '/api/v1/config/rede', {
+        contagem_ligada: contagemLigada,
+        interface_wan: selWan.value,
+        intervalo_coleta_s: iv,
+        pico_piso_kbit: pp,
+        etag_base: txt(c.etag),
+      }, null);
+      return r !== null;
+    };
+    const salvarCota = async () => {
+      const rawG = cotaGib.value.trim();
+      let bytes = null;
+      if (rawG !== '') {
+        const b = Math.round(Number(rawG) * 1024 ** 3);
+        if (!Number.isFinite(b) || b < 1073741824) { avisar('Cota mensal deve ser no mínimo 1 GiB (ou vazia).', true); return false; }
+        bytes = b;
+      }
+      const dia = Number(cotaDia.value);
+      if (!Number.isInteger(dia) || dia < 1 || dia > 28) { avisar('Dia de virada deve estar entre 1 e 28.', true); return false; }
+      const lim = Number(cotaLim.value);
+      if (cotaAcao.value === 'limitar_pesado' && (!bytes || !Number.isInteger(lim) || lim < 1000 || lim > KBIT_MAX)) {
+        avisar('Para limitar após a cota, informe limite mensal (>= 1 GiB) e velocidade entre 1.000 e 100.000.000 kbit/s.', true);
+        return false;
+      }
+      const corpoCota = {
+        cota_mensal_bytes: bytes,
+        cota_direcao: cotaDir.value,
+        cota_dia_inicio: dia,
+        cota_fuso: cotaFuso.value.trim() || 'UTC',
+        cota_acao: cotaAcao.value,
+        etag_base: txt(c.etag),
+      };
+      if (cotaAcao.value === 'limitar_pesado') corpoCota.cota_limitar_kbit = lim;
+      const r = await this.mutar('PUT', '/api/v1/config/rede', corpoCota, null);
+      return r !== null;
+    };
+    let sujoColetor = false;
+    let sujoCota = false;
+    const barraTraf = criarBarraSalvar({
+      rotuloSalvar: 'Salvar alterações',
+      dataAcao: 'salvar-trafego',
+      aoSalvar: async () => {
+        const ok1 = !sujoColetor || (await salvarColetor());
+        const ok2 = !sujoCota || (await salvarCota());
+        if (ok1 && ok2) { sujoColetor = false; sujoCota = false; barraTraf.marcarSalvo(); }
+      },
+      aoDescartar: () => { sujoColetor = false; sujoCota = false; this.recarregar(); },
+    });
+    const marcarCol = () => { sujoColetor = true; barraTraf.marcarSujo(true); };
+    const marcarCota = () => { sujoCota = true; barraTraf.marcarSujo(true); };
+    for (const el of [selWan, intervalo, picoPiso]) el.addEventListener('change', marcarCol);
+    for (const el of [cotaGib, cotaDir, cotaDia, cotaFuso, cotaAcao, cotaLim]) el.addEventListener('change', marcarCota);
+
     return [
       ...[].concat(this.usoPainel.render()),
       h('div.n4t-rede-grid',
@@ -614,6 +690,7 @@ export class PainelRedeAdmin {
             h('div.n4t-cab-txt', h('h2', 'Coletor de tráfego'), h('p.apoio', 'Lê /proc/net/dev sem privilégio de root e registra baldes por minuto.')),
             interruptor('Contagem de tráfego ativa', contagemLigada, async (v) => {
               contagemLigada = v;
+              marcarCol();
               return true;
             }, { id: 'contagem-ligada' }),
           ),
@@ -622,19 +699,7 @@ export class PainelRedeAdmin {
             h('label.rotulo', 'Intervalo de coleta (5–60 s)', intervalo),
             h('label.rotulo', 'Piso de alerta de pico (kbit/s)', picoPiso),
           ),
-          h('div.acoes', botao('Salvar coletor', { classe: 'primario pequeno', 'data-acao': 'salvar-coletor' }, async () => {
-            const iv = Number(intervalo.value);
-            const pp = Number(picoPiso.value);
-            if (!Number.isInteger(iv) || iv < 5 || iv > 60) { avisar('Intervalo de coleta deve ser inteiro entre 5 e 60 s.', true); return; }
-            if (!Number.isInteger(pp) || pp < 1000 || pp > 100000000) { avisar('Piso de pico deve ser entre 1.000 e 100.000.000 kbit/s.', true); return; }
-            await this.mutar('PUT', '/api/v1/config/rede', {
-              contagem_ligada: contagemLigada,
-              interface_wan: selWan.value,
-              intervalo_coleta_s: iv,
-              pico_piso_kbit: pp,
-              etag_base: txt(c.etag),
-            }, null);
-          })),
+          h('div.acoes', botao('Salvar coletor', { classe: 'primario pequeno', 'data-acao': 'salvar-coletor' }, async () => { if (await salvarColetor()) { sujoColetor = false; barraTraf.marcarSalvo(); } })),
         ),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Cota mensal da base' },
           h('h2', 'Cota mensal da base'),
@@ -647,34 +712,7 @@ export class PainelRedeAdmin {
             h('label.rotulo', 'Ao atingir a cota', cotaAcao),
             h('label.rotulo', 'Velocidade após cota (kbit/s)', cotaLim),
           ),
-          h('div.acoes', botao('Salvar cota', { classe: 'primario pequeno', 'data-acao': 'salvar-cota' }, async () => {
-            const rawG = cotaGib.value.trim();
-            let bytes = null;
-            if (rawG !== '') {
-              const b = Math.round(Number(rawG) * 1024 ** 3);
-              if (!Number.isFinite(b) || b < 1073741824) { avisar('Cota mensal deve ser no mínimo 1 GiB (ou vazia).', true); return; }
-              bytes = b;
-            }
-            const dia = Number(cotaDia.value);
-            if (!Number.isInteger(dia) || dia < 1 || dia > 28) { avisar('Dia de virada deve estar entre 1 e 28.', true); return; }
-            const lim = Number(cotaLim.value);
-            if (cotaAcao.value === 'limitar_pesado' && (!bytes || !Number.isInteger(lim) || lim < 1000 || lim > KBIT_MAX)) {
-              avisar('Para limitar após a cota, informe limite mensal (>= 1 GiB) e velocidade entre 1.000 e 100.000.000 kbit/s.', true);
-              return;
-            }
-            const corpoCota = {
-              cota_mensal_bytes: bytes,
-              cota_direcao: cotaDir.value,
-              cota_dia_inicio: dia,
-              cota_fuso: cotaFuso.value.trim() || 'UTC',
-              cota_acao: cotaAcao.value,
-              etag_base: txt(c.etag),
-            };
-            if (cotaAcao.value === 'limitar_pesado') {
-              corpoCota.cota_limitar_kbit = lim;
-            }
-            await this.mutar('PUT', '/api/v1/config/rede', corpoCota, null);
-          })),
+          h('div.acoes', botao('Salvar cota', { classe: 'primario pequeno', 'data-acao': 'salvar-cota' }, async () => { if (await salvarCota()) { sujoCota = false; barraTraf.marcarSalvo(); } })),
         ),
       ),
       h('section.cartao.cfg-bloco', { 'aria-label': 'Unidades monitoradas' },
@@ -686,6 +724,7 @@ export class PainelRedeAdmin {
           h('td', txt(u.classe, '—')),
           h('td', h(`span.selo${u.contagem_ligada ? '.ok' : ''}`, u.contagem_ligada ? 'ligada' : 'desligada'))))),
       ),
+      barraTraf.el,
     ];
   }
 
@@ -732,13 +771,23 @@ export class PainelRedeAdmin {
       const ini = (this.paginaBloqueios - 1) * PAGINA_REDE;
       const fim = Math.min(filtrados.length, ini + PAGINA_REDE);
       const fatia = filtrados.slice(ini, fim);
-      const tab = tabela('Bloqueios ativos', ['Endereço', 'Camada', 'Origem', 'Motivo', 'Até', ''], fatia.map((b) => h('tr', { 'data-bloqueio': txt(b.id) },
-        h('td.mono', seguro(b.cidr)), h('td', h('span.selo', txt(b.camada))), h('td', ROTULO_ORIGEM_BLQ[txt(b.origem)] || txt(b.origem)), h('td', seguro(b.motivo)), h('td', b.expira_em ? quando(b.expira_em) : 'permanente'),
-        h('td', botao('Desbloquear', { classe: 'pequeno', 'data-acao': 'desbloquear' }, () => {
-          const p = prefixo(b.cidr);
-          const amplo = !!p && (p.v6 ? p.bits < 48 : p.bits < 24);
-          return this.mutar('DELETE', `/api/v1/config/rede/bloqueios/${enc(b.id)}`, {}, amplo ? 'rede_desbloquear_amplo' : null);
-        })))));
+      const tab = !filtrados.length && (q || this.filtroCamada !== 'todas')
+        ? h('div.n4t-vazio-cta',
+          h('p.apoio', 'Nenhum bloqueio encontrado neste filtro.'),
+          botao('Limpar filtro', { classe: 'pequeno', 'data-acao': 'limpar-filtro-blq' }, () => {
+            this.filtroBloqueio = '';
+            this.filtroCamada = 'todas';
+            buscaBlq.value = '';
+            this.paginaBloqueios = 1;
+            limpar(tabelaBlqBox, ...renderTabelaBlq());
+          }))
+        : tabela('Bloqueios ativos', ['Endereço', 'Camada', 'Origem', 'Motivo', 'Até', ''], fatia.map((b) => h('tr', { 'data-bloqueio': txt(b.id) },
+          h('td.mono', seguro(b.cidr)), h('td', h('span.selo', txt(b.camada))), h('td', ROTULO_ORIGEM_BLQ[txt(b.origem)] || txt(b.origem)), h('td', seguro(b.motivo)), h('td', b.expira_em ? quando(b.expira_em) : 'permanente'),
+          h('td', botao('Desbloquear', { classe: 'pequeno', 'data-acao': 'desbloquear' }, () => {
+            const p = prefixo(b.cidr);
+            const amplo = !!p && (p.v6 ? p.bits < 48 : p.bits < 24);
+            return this.mutar('DELETE', `/api/v1/config/rede/bloqueios/${enc(b.id)}`, {}, amplo ? 'rede_desbloquear_amplo' : null);
+          })))));
       return [
         tab,
         barraPaginacaoRede(this.paginaBloqueios, totalPag, filtrados.length, ini, fim, (np) => {
@@ -761,6 +810,30 @@ export class PainelRedeAdmin {
     const l7Min = h('input.campo.num', { type: 'number', min: '60', max: '60000', value: String(l7MinAtual), 'aria-label': 'Escudo L7 máximo por minuto por IP', 'data-campo': 'escudo_l7_por_min' });
     const l7Hora = h('input.campo.num', { type: 'number', min: '600', max: '1000000', value: String(l7HoraAtual), 'aria-label': 'Escudo L7 máximo por hora por IP', 'data-campo': 'escudo_l7_por_hora' });
     const l4Min = h('input.campo.num', { type: 'number', min: '5', max: '6000', value: String(l4MinAtual), 'aria-label': 'Escudo L4 novas conexões por minuto por IP', 'data-campo': 'escudo_l4_novas_por_min' });
+
+    const salvarEscudos = async () => {
+      const m7 = Number(l7Min.value);
+      const h7 = Number(l7Hora.value);
+      const m4 = Number(l4Min.value);
+      if (!Number.isInteger(m7) || m7 < 60 || m7 > 60000) { avisar('L7 req/min deve ser entre 60 e 60.000.', true); return false; }
+      if (!Number.isInteger(h7) || h7 < 600 || h7 > 1000000 || h7 < m7) { avisar('L7 req/hora deve ser entre 600 e 1.000.000 e >= req/min.', true); return false; }
+      if (!Number.isInteger(m4) || m4 < 5 || m4 > 6000) { avisar('L4 conexões/min deve ser entre 5 e 6.000.', true); return false; }
+      const corpoEsc = {
+        escudo_l7_por_min: m7,
+        escudo_l7_por_hora: h7,
+        etag_base: txt(c.etag),
+      };
+      if (m4 !== l4MinAtual) corpoEsc.escudo_l4_novas_por_min = m4;
+      const r = await this.mutar('PUT', '/api/v1/config/rede', corpoEsc, null);
+      return r !== null;
+    };
+    const barraEsc = criarBarraSalvar({
+      rotuloSalvar: 'Salvar limiares',
+      dataAcao: 'salvar-escudos',
+      aoSalvar: async () => { if (await salvarEscudos()) barraEsc.marcarSalvo(); },
+      aoDescartar: () => this.recarregar(),
+    });
+    for (const el of [l7Min, l7Hora, l4Min]) el.addEventListener('input', () => barraEsc.marcarSujo(true));
 
     return [
       h('div.n4t-rede-resumo', { 'aria-label': 'Contadores de bloqueios e escudos' },
@@ -797,22 +870,8 @@ export class PainelRedeAdmin {
           h('label.rotulo', 'L7 · req/hora por IP (600–1.000.000)', l7Hora),
           h('label.rotulo', 'L4 · novas conexões/min (5–6.000)', l4Min),
         ),
-        h('div.acoes', botao('Salvar limiares', { classe: 'primario pequeno', 'data-acao': 'salvar-escudos' }, async () => {
-          const m7 = Number(l7Min.value);
-          const h7 = Number(l7Hora.value);
-          const m4 = Number(l4Min.value);
-          if (!Number.isInteger(m7) || m7 < 60 || m7 > 60000) { avisar('L7 req/min deve ser entre 60 e 60.000.', true); return; }
-          if (!Number.isInteger(h7) || h7 < 600 || h7 > 1000000 || h7 < m7) { avisar('L7 req/hora deve ser entre 600 e 1.000.000 e >= req/min.', true); return; }
-          if (!Number.isInteger(m4) || m4 < 5 || m4 > 6000) { avisar('L4 conexões/min deve ser entre 5 e 6.000.', true); return; }
-          const corpoEsc = {
-            escudo_l7_por_min: m7,
-            escudo_l7_por_hora: h7,
-            etag_base: txt(c.etag),
-          };
-          if (m4 !== l4MinAtual) corpoEsc.escudo_l4_novas_por_min = m4;
-          await this.mutar('PUT', '/api/v1/config/rede', corpoEsc, null);
-        })),
       ),
+      barraEsc.el,
     ];
   }
 
@@ -993,7 +1052,17 @@ export class PainelRedeAdmin {
         }
         return true;
       });
-      if (!conFiltradas.length) return [h('p.apoio', 'Nenhuma conexão ativa encontrada neste filtro.')];
+      if (!conFiltradas.length) {
+        return [h('div.n4t-vazio-cta',
+          h('p.apoio', 'Nenhuma conexão ativa encontrada neste filtro.'),
+          botao('Limpar filtro', { classe: 'pequeno', 'data-acao': 'limpar-filtro-con' }, () => {
+            this.filtroConexao = '';
+            this.filtroEstadoConexao = 'todos';
+            buscaCon.value = '';
+            this.paginaConexoes = 1;
+            limpar(tabelaConBox, ...renderTabelaCon());
+          }))];
+      }
       const totalPag = Math.max(1, Math.ceil(conFiltradas.length / PAGINA_REDE));
       if (this.paginaConexoes > totalPag) this.paginaConexoes = totalPag;
       const ini = (this.paginaConexoes - 1) * PAGINA_REDE;

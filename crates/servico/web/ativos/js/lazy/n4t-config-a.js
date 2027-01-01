@@ -14,6 +14,60 @@ import {
 } from './n4t-comum.js';
 import { obterDesafio } from './n4t-desafio.js';
 
+/** Barra fixa de salvar ("Alterações não salvas" + Descartar + Salvar), sempre mantendo o botão Salvar acessível. */
+export function criarBarraSalvar({
+  rotuloSalvar = 'Salvar',
+  dataAcao = 'salvar',
+  rotuloDescartar = 'Descartar',
+  aoSalvar,
+  aoDescartar,
+  disabled = false,
+} = {}) {
+  let sujo = false;
+  let tmSalvo = null;
+  const msg = h('span.n4t-barra-salvar-msg', { role: 'status', 'aria-live': 'polite' }, 'Tudo salvo.');
+  const btDescartar = botao(rotuloDescartar, {
+    classe: 'fantasma pequeno',
+    'data-acao': `${dataAcao}-descartar`,
+    hidden: true,
+  }, () => {
+    marcarSujo(false);
+    if (aoDescartar) aoDescartar();
+  });
+  const btSalvar = botao(rotuloSalvar, {
+    classe: 'primario',
+    'data-acao': dataAcao,
+    disabled: disabled ? true : undefined,
+  }, async () => {
+    if (aoSalvar) await aoSalvar();
+  });
+  const el = h('div.n4t-barra-salvar', { 'data-barra-salvar': dataAcao, 'data-sujo': '0' },
+    msg,
+    h('div.acoes', btDescartar, btSalvar),
+  );
+  const marcarSujo = (valor = true) => {
+    sujo = Boolean(valor);
+    clearTimeout(tmSalvo);
+    el.removeAttribute('data-salvo');
+    el.setAttribute('data-sujo', sujo ? '1' : '0');
+    msg.textContent = sujo ? 'Alterações não salvas' : 'Tudo salvo.';
+    btDescartar.hidden = !sujo;
+  };
+  const marcarSalvo = (texto = 'Salvo ✓') => {
+    sujo = false;
+    el.setAttribute('data-sujo', '0');
+    el.setAttribute('data-salvo', '1');
+    msg.textContent = texto;
+    btDescartar.hidden = true;
+    clearTimeout(tmSalvo);
+    tmSalvo = setTimeout(() => {
+      el.removeAttribute('data-salvo');
+      if (!sujo) msg.textContent = 'Tudo salvo.';
+    }, 2000);
+  };
+  return { el, btSalvar, btDescartar, marcarSujo, marcarSalvo, ehSujo: () => sujo };
+}
+
 const iconeSeguro = (nome, reserva = 'audio') => (icone(nome).childNodes.length > 0 ? nome : reserva);
 
 /**
@@ -280,7 +334,7 @@ export function serializarRegistroPasskey(cred) {
 export function erroPasskey(e, { acao = 'registrar', doisPassosAtivo = true, temPasskey = false } = {}) {
   if (typeof e === 'string') return e;
   if (e && (e.status === 501 || e.codigo === 'servidor.nao_ligado')) {
-    return 'Passkeys não estão habilitadas neste servidor ([cadernos.c3_conta.webauthn]).';
+    return 'Passkeys não estão habilitadas neste servidor.';
   }
   if (e && e.name === 'NotAllowedError') {
     return acao === 'registrar' ? 'Cadastro da Passkey cancelado ou fora do prazo.' : 'Confirmação da Passkey cancelada ou fora do prazo.';
@@ -388,7 +442,10 @@ export class PainelContaExtra {
                 'data-passkey-id': txt(pk.id),
               }, () => this.removerPasskey(pk, d))));
           }))
-          : h('p.apoio', { 'data-estado': 'vazio' }, 'Nenhuma Passkey cadastrada ainda.'),
+          : h('div.n4t-vazio-cta',
+            h('p.apoio', { 'data-estado': 'vazio' }, 'Nenhuma Passkey cadastrada ainda.'),
+            botao('Cadastrar primeira Passkey', { classe: 'pequeno', 'data-acao': 'cadastrar-passkey-vazio' }, () => this.cadastrarPasskey(d)),
+          ),
     );
   }
 
@@ -872,19 +929,33 @@ export class PainelAvisos {
         silencio: { ligado: false, inicio: '22:00', fim: '07:00', excecoes_criticas: true, ...obj(d.silencio) },
         som: { ligado: true, timbre: 'sino', ...obj(d.som) },
       };
+      const barraSalvar = criarBarraSalvar({
+        rotuloSalvar: 'Salvar avisos',
+        dataAcao: 'salvar-avisos',
+        aoSalvar: async () => {
+          const ok = await salvar();
+          if (ok) barraSalvar.marcarSalvo();
+        },
+        aoDescartar: () => this.rec.carregar(true),
+      });
       const salvar = async () => {
-        try { await mudar('PUT', `${C}/avisos`, { ...cfg, etag_base: txt(d.etag) }); avisar('Avisos salvos.'); this.rec.carregar(true); } catch (e) { avisar(textoErro(e), true); }
+        try {
+          await mudar('PUT', `${C}/avisos`, { ...cfg, etag_base: txt(d.etag) });
+          avisar('Avisos salvos.');
+          this.rec.carregar(true);
+          return true;
+        } catch (e) { avisar(textoErro(e), true); return false; }
       };
       const permNav = typeof Notification === 'function' ? Notification.permission : 'indisponivel';
       const ini = h('input.campo', { type: 'time', value: txt(cfg.silencio.inicio), 'aria-label': 'Início do silêncio' });
       const fim = h('input.campo', { type: 'time', value: txt(cfg.silencio.fim), 'aria-label': 'Fim do silêncio' });
-      ini.addEventListener('change', () => { cfg.silencio.inicio = ini.value; });
-      fim.addEventListener('change', () => { cfg.silencio.fim = fim.value; });
+      ini.addEventListener('change', () => { cfg.silencio.inicio = ini.value; barraSalvar.marcarSujo(true); });
+      fim.addEventListener('change', () => { cfg.silencio.fim = fim.value; barraSalvar.marcarSujo(true); });
       const selTimbre = seletor('Timbre', TIMBRES, cfg.som.timbre);
-      selTimbre.addEventListener('change', () => { cfg.som.timbre = selTimbre.value; });
+      selTimbre.addEventListener('change', () => { cfg.som.timbre = selTimbre.value; barraSalvar.marcarSujo(true); });
       const cel = (g, canal) => {
         const cb = h('input', { type: 'checkbox', checked: obj(cfg.gatilhos[g])[canal] ? true : undefined, 'aria-label': `${g} por ${canal}`, 'data-gatilho': `${g}:${canal}` });
-        cb.addEventListener('change', () => { cfg.gatilhos[g] = { ...obj(cfg.gatilhos[g]), [canal]: cb.checked }; });
+        cb.addEventListener('change', () => { cfg.gatilhos[g] = { ...obj(cfg.gatilhos[g]), [canal]: cb.checked }; barraSalvar.marcarSujo(true); });
         return h('td', cb);
       };
       return [
@@ -896,10 +967,11 @@ export class PainelAvisos {
               if (r !== 'granted') { avisar('O navegador não deu permissão.', true); return false; }
             }
             cfg.navegador = v;
+            barraSalvar.marcarSujo(true);
             return true;
           }, { id: 'navegador' })),
           h('p.apoio', `Permissão do navegador: ${permNav === 'granted' ? 'concedida' : permNav === 'denied' ? 'negada' : permNav === 'default' ? 'não pedida' : 'indisponível'}.`),
-          h('label.rotulo', 'Resumo por e-mail', segmentos('Resumo por e-mail', [['nunca', 'Nunca'], ['diario', 'Diário'], ['semanal', 'Semanal']], cfg.resumo_email, (v) => { cfg.resumo_email = v; }, 'resumo-email')),
+          h('label.rotulo', 'Resumo por e-mail', segmentos('Resumo por e-mail', [['nunca', 'Nunca'], ['diario', 'Diário'], ['semanal', 'Semanal']], cfg.resumo_email, (v) => { cfg.resumo_email = v; barraSalvar.marcarSujo(true); }, 'resumo-email')),
         ),
         this.blocoAparelhos(d.aparelhos),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Gatilhos' },
@@ -907,16 +979,16 @@ export class PainelAvisos {
           tabela('Gatilhos notificáveis', ['Gatilho', 'Aparelhos e navegador', 'E-mail'], GATILHOS.map(([g, rot]) => h('tr', { 'data-gatilho-linha': g }, h('td', rot), cel(g, 'push'), cel(g, 'email'))))),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Não perturbe' },
           h('h2', 'Não perturbe'),
-          h('div.n4t-linha', h('span', 'Janela de silêncio'), interruptor('Janela de silêncio', cfg.silencio.ligado, (v) => { cfg.silencio.ligado = v; }, { id: 'silencio' })),
+          h('div.n4t-linha', h('span', 'Janela de silêncio'), interruptor('Janela de silêncio', cfg.silencio.ligado, (v) => { cfg.silencio.ligado = v; barraSalvar.marcarSujo(true); }, { id: 'silencio' })),
           h('div.n4t-filtros', h('label.rotulo', 'Das', ini), h('label.rotulo', 'Até', fim)),
           h('p.apoio', 'No fuso da empresa.'),
-          h('div.n4t-linha', h('span', 'Permissões e falhas críticas de subida avisam mesmo assim'), interruptor('Exceção para críticos', cfg.silencio.excecoes_criticas, (v) => { cfg.silencio.excecoes_criticas = v; }, { id: 'excecoes' })),
+          h('div.n4t-linha', h('span', 'Permissões e falhas críticas de subida avisam mesmo assim'), interruptor('Exceção para críticos', cfg.silencio.excecoes_criticas, (v) => { cfg.silencio.excecoes_criticas = v; barraSalvar.marcarSujo(true); }, { id: 'excecoes' })),
         ),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Som' },
           h('h2', 'Som'),
-          h('div.n4t-linha', h('span', 'Alerta sonoro'), interruptor('Alerta sonoro', cfg.som.ligado, (v) => { cfg.som.ligado = v; }, { id: 'som' })),
+          h('div.n4t-linha', h('span', 'Alerta sonoro'), interruptor('Alerta sonoro', cfg.som.ligado, (v) => { cfg.som.ligado = v; barraSalvar.marcarSujo(true); }, { id: 'som' })),
           h('div.n4t-filtros', h('label.rotulo', 'Timbre', selTimbre), botao('Ouvir', { classe: 'pequeno', 'data-acao': 'testar-som' }, () => tocar(cfg.som.timbre)))),
-        h('div.acoes', botao('Salvar avisos', { classe: 'primario', 'data-acao': 'salvar-avisos' }, salvar)),
+        barraSalvar.el,
       ];
     });
   }
@@ -937,7 +1009,10 @@ export class PainelAvisos {
               if (!ok) return;
               try { await mudar('POST', `/api/v1/aparelhos/${enc(a.id)}/revogar`, {}); this.rec.carregar(true); } catch (e) { avisar(textoErro(e), true); }
             }))))))
-        : h('p.apoio', { 'data-estado': 'vazio' }, 'Nenhum aparelho pareado.'));
+        : h('div.n4t-vazio-cta',
+          h('p.apoio', { 'data-estado': 'vazio' }, 'Nenhum aparelho pareado ainda.'),
+          botao('Parear primeiro aparelho', { classe: 'pequeno', 'data-acao': 'parear-aparelho-vazio' }, () => this.parear()),
+        ));
   }
 
   async parear() {
@@ -1150,18 +1225,33 @@ export class PainelTrabalho {
       let modo = MODOS.some((m) => m[0] === d.classe_modo) ? d.classe_modo : 'pergunta_sempre';
       const limites = lista(d.limites_maquina).map((l) => ({ ...l, max_sessoes: Number(l.max_sessoes) || 1 }));
       const travado = !admin;
+      const barraSalvar = travado ? null : criarBarraSalvar({
+        rotuloSalvar: 'Salvar',
+        dataAcao: 'salvar-roteador',
+        aoSalvar: async () => {
+          try {
+            await mudar('PUT', `${C}/roteador`, { roteador: { modelo: r.modelo, incluir_fora_caixa: r.incluir_fora_caixa, segundo_plano: r.segundo_plano, carregar_config_do_projeto: !!r.carregar_config_do_projeto, admin_chat_direto: !!r.admin_chat_direto }, classe_modo: modo, recuperacao: rec, limites_maquina: limites.map((l) => ({ no_id: l.no_id, max_sessoes: l.max_sessoes })), etag_base: txt(d.etag) });
+            barraSalvar.marcarSalvo();
+            avisar('Salvo.');
+            this.rec.carregar(true);
+          } catch (e) { avisar(textoErro(e), true); if (e && e.status === 409) this.rec.carregar(true); }
+        },
+        aoDescartar: () => this.rec.carregar(true),
+      });
+      const marcarSujo = () => { if (barraSalvar) barraSalvar.marcarSujo(true); };
       const opcoesModelo = coletarModelosRoteador(r, estado.orqEstado, estado.nos);
       const selModelo = seletor('Modelo de triagem', opcoesModelo, txt(r.modelo), { disabled: travado ? true : undefined });
-      selModelo.addEventListener('change', () => { r.modelo = selModelo.value; });
-      const sw = (rot, alvo, chave, id) => h('div.n4t-linha', h('span', rot), interruptor(rot, !!alvo[chave], (v) => { alvo[chave] = v; }, { id, desligado: travado }));
+      selModelo.addEventListener('change', () => { r.modelo = selModelo.value; marcarSujo(); });
+      const sw = (rot, alvo, chave, id) => h('div.n4t-linha', h('span', rot), interruptor(rot, !!alvo[chave], (v) => { alvo[chave] = v; marcarSujo(); }, { id, desligado: travado }));
       const retomar = h('input.campo.num', { type: 'number', min: '5', max: '1440', value: String(rec.retomar_apos_min), 'aria-label': 'Retomar após (minutos)', disabled: travado ? true : undefined });
-      retomar.addEventListener('change', () => { rec.retomar_apos_min = Math.max(5, Math.min(1440, Number(retomar.value) || 30)); });
+      retomar.addEventListener('change', () => { rec.retomar_apos_min = Math.max(5, Math.min(1440, Number(retomar.value) || 30)); marcarSujo(); });
       const grupoModo = segmentos('Permissão padrão de novas conversas', MODOS, modo, async (v) => {
         if (v === 'sem_permissao') {
           const ok = await confirmarDestrutivo({ titulo: 'Conversas novas sem pedir permissão?', texto: 'O agente age sem perguntar no dia a dia. Subir para produção, gastar, enviar para fora, apagar dados e mudar conta ou sistema continuam pedindo confirmação.', rotuloOk: 'Entendi, usar assim' });
           if (!ok) return false;
         }
         modo = v;
+        marcarSujo();
         return true;
       }, 'classe-modo');
       if (travado) for (const b of grupoModo.querySelectorAll('button')) b.disabled = true;
@@ -1173,7 +1263,7 @@ export class PainelTrabalho {
           sw('Incluir conversas criadas fora da Caixa', r, 'incluir_fora_caixa', 'fora-caixa'),
           sw('Entregar em segundo plano, sem janela aberta', r, 'segundo_plano', 'segundo-plano'),
           sw('Carregar CLAUDE.md, AGENTS.md e .mcp.json das pastas de projeto (áreas confiáveis)', r, 'carregar_config_do_projeto', 'config-projeto'),
-          h('p.apoio', { role: 'note' }, 'Por segurança (M-55), começa desligado e deve ser ligado só em pastas confiáveis.'),
+          h('p.apoio', { role: 'note' }, 'Por segurança, começa desligado e deve ser ligado só em pastas confiáveis.'),
           h('div.n4t-linha',
             h('span', 'Permitir alterações administrativas diretas pelo chat/Caixa (sem aprovação em Por ti)'),
             interruptor('Permitir alterações administrativas diretas pelo chat/Caixa', !!r.admin_chat_direto, async (v) => {
@@ -1190,6 +1280,7 @@ export class PainelTrabalho {
                 }
               }
               r.admin_chat_direto = !!v;
+              marcarSujo();
               return true;
             }, { id: 'admin-chat-direto', desligado: travado })),
           h('p.apoio', { role: 'note' }, 'Desligado (padrão): toda alteração administrativa pedida no chat gera confirmação em 1 clique em Por ti › Envios.')),
@@ -1205,22 +1296,22 @@ export class PainelTrabalho {
           sw('Seguir em outra conta quando a cota acabar', rec, 'contingencia_cota', 'contingencia')),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Limites por máquina' },
           h('h2', 'Conversas ao mesmo tempo por máquina'),
-          limites.length ? h('ul.lista', limites.map((l) => this.linhaLimite(l, travado))) : h('p.apoio', 'Nenhuma máquina conectada.')),
-        travado ? null : h('div.acoes', botao('Salvar', { classe: 'primario', 'data-acao': 'salvar-roteador' }, async () => {
-          try {
-            await mudar('PUT', `${C}/roteador`, { roteador: { modelo: r.modelo, incluir_fora_caixa: r.incluir_fora_caixa, segundo_plano: r.segundo_plano, carregar_config_do_projeto: !!r.carregar_config_do_projeto, admin_chat_direto: !!r.admin_chat_direto }, classe_modo: modo, recuperacao: rec, limites_maquina: limites.map((l) => ({ no_id: l.no_id, max_sessoes: l.max_sessoes })), etag_base: txt(d.etag) });
-            avisar('Salvo.');
-            this.rec.carregar(true);
-          } catch (e) { avisar(textoErro(e), true); if (e && e.status === 409) this.rec.carregar(true); }
-        })),
+          limites.length
+            ? h('ul.lista', limites.map((l) => this.linhaLimite(l, travado, marcarSujo)))
+            : h('div.n4t-vazio-cta',
+              h('p.apoio', 'Nenhuma máquina conectada.'),
+              h('a.botao.pequeno', { href: '/conexoes/servidores/parear', 'data-acao': 'parear-maquina-limites' }, 'Parear máquina'),
+            )),
+        barraSalvar ? barraSalvar.el : null,
       ];
     });
   }
 
-  linhaLimite(l, travado) {
+  linhaLimite(l, travado, aoMudar) {
     const min = Number(l.min) || 1;
     const max = Number(l.max) || 16;
     const valor = h('output.num.n4t-valor', { 'aria-live': 'polite' }, String(l.max_sessoes));
+    const seloAlterado = h('span.n4t-inline-salvo', { hidden: true, 'data-limite-alterado': txt(l.no_id) }, 'Alterado');
     const nomeMaq = rotuloNo(estado.nos.find((n) => n && n.no === l.no_id)) || l.maquina; // Leo
     const menos = botao('−', { classe: 'pequeno', rotuloAria: `Menos uma conversa em ${txt(nomeMaq, l.no_id)}`, 'data-acao': 'limite-menos', disabled: travado || l.max_sessoes <= min ? true : undefined });
     const mais = botao('+', { classe: 'pequeno', rotuloAria: `Mais uma conversa em ${txt(nomeMaq, l.no_id)}`, 'data-acao': 'limite-mais', disabled: travado || l.max_sessoes >= max ? true : undefined });
@@ -1229,10 +1320,12 @@ export class PainelTrabalho {
       valor.textContent = String(l.max_sessoes);
       menos.disabled = l.max_sessoes <= min;
       mais.disabled = l.max_sessoes >= max;
+      seloAlterado.hidden = false;
+      if (aoMudar) aoMudar();
     };
     menos.addEventListener('click', () => passo(-1));
     mais.addEventListener('click', () => passo(1));
-    return h('li.n4t-linha', { 'data-limite-no': txt(l.no_id) }, h('span', seguro(nomeMaq, l.no_id), h('span.apoio', ` (${min}–${max})`)), h('span.n4t-passo', menos, valor, mais));
+    return h('li.n4t-linha', { 'data-limite-no': txt(l.no_id) }, h('span', seguro(nomeMaq, l.no_id), h('span.apoio', ` (${min}–${max})`), ' ', seloAlterado), h('span.n4t-passo', menos, valor, mais));
   }
 }
 
@@ -1405,38 +1498,10 @@ export class PainelDitado {
             : (cfg.tts.provedor === cfg.stt.provedor && sttSrv.chave_configurada ? 'Se deixar vazio, usa a chave do mesmo provedor configurada acima.' : 'Informe a chave do provedor de voz.')),
         this.segTts.el) : null;
 
-      return [
-        cabSecao('Voz', 'Entrada por áudio (microfone ou arquivo) e leitura em voz alta das respostas.'),
-        h('section.cartao.cfg-bloco', { 'aria-label': 'Transcrição (áudio para texto)' },
-          h('h2', 'Transcrição (falar e enviar áudio)'),
-          segmentos('Modo de transcrição', MODOS_STT, cfg.stt.modo, (v) => { cfg.stt.modo = v; this.aoMudar(); }, 'stt-modo'),
-          h('label.rotulo', 'Provedor', selProvStt),
-          precisaChaveStt ? h('label.rotulo', 'Modelo (opcional)', modStt) : null,
-          chaveSttBloco),
-        h('section.cartao.cfg-bloco', { 'aria-label': 'Leitura em voz alta (texto para áudio)' },
-          h('h2', 'Leitura em voz alta (ouvir textos)'),
-          segmentos('Modo de leitura', MODOS_TTS, cfg.tts.modo, (v) => { cfg.tts.modo = v; this.aoMudar(); }, 'tts-modo'),
-          cfg.tts.modo !== 'desligado' ? h('label.rotulo', 'Provedor de voz', selProvTts) : null,
-          cfg.tts.modo === 'api' ? [
-            h('label.rotulo', 'Modelo', modTts),
-            h('label.rotulo', 'Voz (voice_id ou nome)', idVoz),
-            chaveTtsBloco,
-          ] : null,
-          cfg.tts.modo !== 'desligado' ? [
-            h('label.rotulo', 'Velocidade', selVel),
-            h('div.acoes', btTestarVoz),
-          ] : null),
-        h('section.cartao.cfg-bloco', { 'aria-label': 'Ajustes de voz' },
-          h('label.rotulo', 'Idioma principal', selIdioma),
-          h('div.n4t-linha', h('span', 'Pontuação automática'), interruptor('Pontuação automática', cfg.pontuacao, (v) => { cfg.pontuacao = v; }, { id: 'pontuacao' })),
-          h('div.n4t-linha', h('span', 'Aprender nomes dos projetos e do time'), interruptor('Vocabulário', cfg.vocabulario, (v) => { cfg.vocabulario = v; }, { id: 'vocabulario' })),
-          h('div.n4t-linha', h('span', 'Ler respostas novas automaticamente'), interruptor('Auto-ler respostas', cfg.auto_ler_respostas, (v) => { cfg.auto_ler_respostas = v; }, { id: 'auto-ler' })),
-          h('label.rotulo', 'Atalho para falar', atalho)),
-        h('section.cartao.cfg-bloco', { 'aria-label': 'Microfone' },
-          h('h2', 'Microfone'),
-          h('p.apoio', 'O teste fica só neste navegador e ajuda a conferir o nível de entrada.'),
-          canvas, h('div.acoes', btMic)),
-        h('div.acoes', botao('Salvar', { classe: 'primario', 'data-acao': 'salvar-ditado' }, async () => {
+      const barraDitado = criarBarraSalvar({
+        rotuloSalvar: 'Salvar',
+        dataAcao: 'salvar-ditado',
+        aoSalvar: async () => {
           const kStt = this.segStt ? this.segStt.lerEZerar() : '';
           const kTts = this.segTts ? this.segTts.lerEZerar() : '';
           const corpo = {
@@ -1467,11 +1532,47 @@ export class PainelDitado {
             const r = await mudar('PUT', `${C}/voz`, corpo);
             const res = r && r.dados ? r.dados : null;
             import('./n3a-narrador.js').then((m) => m.invalCacheVoz && m.invalCacheVoz(res)).catch(() => {});
+            barraDitado.marcarSalvo();
             avisar('Configurações de voz salvas.');
             this.rascunho = null;
             this.rec.carregar(true);
           } catch (e) { avisar(textoErro(e), true); }
-        })),
+        },
+        aoDescartar: () => { this.rascunho = null; this.rec.carregar(true); },
+      });
+
+      return [
+        cabSecao('Voz', 'Entrada por áudio (microfone ou arquivo) e leitura em voz alta das respostas.'),
+        h('section.cartao.cfg-bloco', { 'aria-label': 'Transcrição (áudio para texto)' },
+          h('h2', 'Transcrição (falar e enviar áudio)'),
+          segmentos('Modo de transcrição', MODOS_STT, cfg.stt.modo, (v) => { cfg.stt.modo = v; this.aoMudar(); }, 'stt-modo'),
+          h('label.rotulo', 'Provedor', selProvStt),
+          precisaChaveStt ? h('label.rotulo', 'Modelo (opcional)', modStt) : null,
+          chaveSttBloco),
+        h('section.cartao.cfg-bloco', { 'aria-label': 'Leitura em voz alta (texto para áudio)' },
+          h('h2', 'Leitura em voz alta (ouvir textos)'),
+          segmentos('Modo de leitura', MODOS_TTS, cfg.tts.modo, (v) => { cfg.tts.modo = v; this.aoMudar(); }, 'tts-modo'),
+          cfg.tts.modo !== 'desligado' ? h('label.rotulo', 'Provedor de voz', selProvTts) : null,
+          cfg.tts.modo === 'api' ? [
+            h('label.rotulo', 'Modelo', modTts),
+            h('label.rotulo', 'Voz (voice_id ou nome)', idVoz),
+            chaveTtsBloco,
+          ] : null,
+          cfg.tts.modo !== 'desligado' ? [
+            h('label.rotulo', 'Velocidade', selVel),
+            h('div.acoes', btTestarVoz),
+          ] : null),
+        h('section.cartao.cfg-bloco', { 'aria-label': 'Ajustes de voz' },
+          h('label.rotulo', 'Idioma principal', selIdioma),
+          h('div.n4t-linha', h('span', 'Pontuação automática'), interruptor('Pontuação automática', cfg.pontuacao, (v) => { cfg.pontuacao = v; barraDitado.marcarSujo(true); }, { id: 'pontuacao' })),
+          h('div.n4t-linha', h('span', 'Aprender nomes dos projetos e do time'), interruptor('Vocabulário', cfg.vocabulario, (v) => { cfg.vocabulario = v; barraDitado.marcarSujo(true); }, { id: 'vocabulario' })),
+          h('div.n4t-linha', h('span', 'Ler respostas novas automaticamente'), interruptor('Auto-ler respostas', cfg.auto_ler_respostas, (v) => { cfg.auto_ler_respostas = v; barraDitado.marcarSujo(true); }, { id: 'auto-ler' })),
+          h('label.rotulo', 'Atalho para falar', atalho)),
+        h('section.cartao.cfg-bloco', { 'aria-label': 'Microfone' },
+          h('h2', 'Microfone'),
+          h('p.apoio', 'O teste fica só neste navegador e ajuda a conferir o nível de entrada.'),
+          canvas, h('div.acoes', btMic)),
+        barraDitado.el,
       ];
     });
   }
