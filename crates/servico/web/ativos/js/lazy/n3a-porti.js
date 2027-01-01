@@ -869,7 +869,7 @@ function novoEstado() {
   return {
     dados: { duvidas: [], avisos: [], envios: [], rotinas: [] },
     situacao: { duvidas: 'nunca', avisos: 'nunca', envios: 'nunca' }, // nunca | carregando | ok | erro | ausente
-    rotinasTeto: 25,
+    rotinasTeto: null,
     rotinasTotalPendentes: 0,
     erro: {},
     em: 0,
@@ -2409,9 +2409,8 @@ export async function carregar(v, forcar = false, { daPessoa = false } = {}) {
       st.dados[k] = Array.isArray(dados[k]) ? dados[k] : Array.isArray(dados.itens) ? dados.itens : [];
       if (k === 'envios') {
         st.dados.rotinas = Array.isArray(dados.rotinas) ? dados.rotinas : [];
-        if (Number.isFinite(Number(dados.rotinas_teto)) && Number(dados.rotinas_teto) > 0) {
-          st.rotinasTeto = Number(dados.rotinas_teto);
-        }
+        const tetoNum = dados.rotinas_teto == null ? null : Number(dados.rotinas_teto);
+        st.rotinasTeto = tetoNum != null && Number.isFinite(tetoNum) && tetoNum > 0 ? tetoNum : null;
         st.rotinasTotalPendentes = Number.isFinite(Number(dados.rotinas_total_pendentes))
           ? Math.max(0, Number(dados.rotinas_total_pendentes))
           : st.dados.rotinas.length;
@@ -3400,16 +3399,22 @@ function secaoEnvios(v, compacta = false) {
     }
     return estadoCarga(v, 'envios', 'Nenhum envio esperando', 'Ações externas preparadas por agentes ou apps (e-mail, mensagem, publicação) e rotinas aguardando aprovação esperam aqui a tua confirmação.');
   }
-  const teto = Number.isFinite(st.rotinasTeto) && st.rotinasTeto > 0 ? st.rotinasTeto : 25;
+  const teto = Number.isFinite(st.rotinasTeto) && st.rotinasTeto > 0 ? st.rotinasTeto : null;
   const totalPend = Math.max(Number(st.rotinasTotalPendentes) || 0, rotinas.length);
-  const noTeto = rotinas.length > 0 && totalPend >= teto;
+  const noTeto = Boolean(teto && rotinas.length > 0 && totalPend >= teto);
+  const rotuloPend = rotinas.length === 1 ? 'rotina aguardando aprovação' : 'rotinas aguardando aprovação';
+  const textoFaixa = noTeto
+    ? `Rotinas aguardando aprovação: ${totalPend}/${teto} (teto atingido — aprove ou recuse ao menos uma para liberar novas propostas).`
+    : teto
+      ? `${rotinas.length} ${rotuloPend} (${totalPend}/${teto} do teto).`
+      : totalPend > rotinas.length
+        ? `${rotinas.length} ${rotuloPend} (${totalPend} no total).`
+        : `${rotinas.length} ${rotuloPend}.`;
   const faixaRotinas = rotinas.length ? h(`div.n3a-rotinas-faixa${noTeto ? '.teto' : ''}`, {
-    'data-rotinas-resumo': `${totalPend}/${teto}`,
+    'data-rotinas-resumo': teto ? `${totalPend}/${teto}` : String(totalPend),
     role: noTeto ? 'status' : undefined,
   },
-    h('span.n3a-rotinas-faixa-txt', noTeto
-      ? `Rotinas aguardando aprovação: ${totalPend}/${teto} (teto atingido — aprove ou recuse ao menos uma para liberar novas propostas).`
-      : `${rotinas.length} ${rotinas.length === 1 ? 'rotina aguardando aprovação' : 'rotinas aguardando aprovação'} (${totalPend}/${teto} do teto).`),
+    h('span.n3a-rotinas-faixa-txt', textoFaixa),
     botao('Ver na Agenda', { classe: 'fantasma pequeno', 'data-acao': 'porti-rotinas-agenda' }, () => emitir('navegar', { vista: 'agenda', subvista: 'rotinas' }))) : null;
   return h('section.n3a-porti-sec', { 'aria-label': 'Envios e rotinas esperando confirmação' },
     faixaRotinas,
