@@ -199,8 +199,29 @@ export class GerenciadorAbas {
   }
 
   
+  conversaAcoplada(sessaoId) {
+    const el = $('conversa');
+    return Boolean(sessaoId && el && !el.hidden && estado.sessaoAberta === sessaoId);
+  }
+
+  focarPainelConversa(sessaoId) {
+    const el = $('conversa');
+    if (!el || el.hidden || (sessaoId && estado.sessaoAberta !== sessaoId)) {
+      if (sessaoId) this.aoAbrirConversa(sessaoId);
+      return false;
+    }
+    const alvo = el.querySelector('textarea') || el.querySelector('[data-acao="voltar"]') || el.querySelector('button') || el;
+    if (alvo && typeof alvo.focus === 'function') alvo.focus();
+    return true;
+  }
+
   abrir(def, { dividir = false, focar = true, persistir = true, push = persistir } = {}) {
     if (!def || !TIPOS_ABA.has(def.tipo)) return null;
+    if (def.tipo === 'conversa' && def.sessao && !dividir && this.conversaAcoplada(def.sessao)) {
+      if (focar) this.focarPainelConversa(def.sessao);
+      const ja = this.encontrarPorChave(def.chave || `conversa:${def.sessao}`);
+      return ja ? ja.aba : null;
+    }
     const chave = def.chave || `${def.tipo}:${def.vista || def.sessao || def.caminho || def.slug || this.uid++}`;
     const existe = this.encontrarPorChave(chave);
     if (existe && !dividir) {
@@ -276,6 +297,20 @@ export class GerenciadorAbas {
     if (!p) return;
     const aba = p.abas.find((a) => a.id === abaId);
     if (!aba) return;
+    if (aba.tipo === 'conversa' && aba.sessao) {
+      const acoplada = this.conversaAcoplada(aba.sessao);
+      const temOutra = p.abas.some((x) => x.id !== aba.id && x.tipo !== 'conversa');
+      if (acoplada || temOutra) {
+        p.recolhido = false;
+        this.painelFoco = p.id;
+        if (acoplada) this.focarPainelConversa(aba.sessao);
+        else {
+          this.aoAtivar(aba, p, push);
+          this.focarPainelConversa(aba.sessao);
+        }
+        return;
+      }
+    }
     p.ativaId = aba.id;
     p.recolhido = false;
     this.painelFoco = p.id;
@@ -1084,11 +1119,19 @@ export class GerenciadorAbas {
     }
 
     if (aba.tipo === 'conversa' && aba.sessao) {
+      if (this.conversaAcoplada(aba.sessao)) {
+        const alt = this.painel().abas.find((a) => a.tipo !== 'conversa' && a.vista);
+        const elAlt = alt ? this.obterElementoVista(alt.vista) : this.obterElementoVista('caixa');
+        if (elAlt && (elAlt.hidden || (elAlt.parentNode && elAlt.parentNode.id === 'vistas-deposito'))) {
+          elAlt.hidden = false;
+          return elAlt;
+        }
+        return h('div.vista', { 'data-conversa-acoplada': aba.sessao, hidden: true });
+      }
       return h('div.vista',
-        h('div.cartao.em-breve',
+        h('div.cartao',
           h('h2', aba.titulo),
-          h('p', 'Conversa aberta no painel lateral acoplado.'),
-          botao('Focar conversa', { classe: 'primario' }, () => this.aoAbrirConversa(aba.sessao)),
+          botao('Abrir conversa', { classe: 'primario' }, () => this.focarPainelConversa(aba.sessao)),
         ),
       );
     }

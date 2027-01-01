@@ -1187,7 +1187,7 @@ export async function executar(opcoes = {}) {
       // (que pode chegar depois da casca visível) gastava a falha antes do reload e a casca voltava.
       await simPost('falha', { status: 401, rota: '^/api/v1/permissoes$', codigo: 'acesso.requerido', mensagem: 'Acesso requerido.', vezes: 1e6 });
       await a.page.reload();
-      await a.page.locator('#acesso:not([hidden]) h1').filter({ hasText: 'Acesso requerido' }).waitFor({ timeout: 5000 });
+      await a.page.locator('#acesso:not([hidden]) h1').filter({ hasText: 'Entrar no CorpPane' }).waitFor({ timeout: 5000 });
       v.ok(await a.page.locator('#casca').isHidden(), `${rot}: 401 limpa a casca`);
       await simPost('limpar-falhas');
       await a.page.locator('#acesso input[name="pessoa"]').fill(cred.pessoa);
