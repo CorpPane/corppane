@@ -8958,10 +8958,9 @@ mod testes_estado_orq_incremental {
         .execute(dom.pool_nucleo())
         .await?;
         sqlx::query(
-            "INSERT INTO servico_ferramentas_credenciais (resumo_hash, sessao_id, expira_unix, dados_json, atualizado_em) \
-             VALUES ('hash-cred-ruido', 's-qualquer', 9999999999, '{}', ?1)",
+            "INSERT INTO servico_ferramentas_credenciais (resumo, sessao_id, expira_unix, dados_json) \
+             VALUES ('hash-cred-ruido', 's-qualquer', 9999999999, '{}')",
         )
-        .bind(t0 / 1000)
         .execute(dom.pool_nucleo())
         .await?;
 

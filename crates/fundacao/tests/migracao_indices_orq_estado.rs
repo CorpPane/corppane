@@ -330,8 +330,8 @@ async fn migracao_127_orq_estado_rev_triggers_e_planos_sem_temp_btree() -> Res {
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO servico_ferramentas_credenciais (resumo_hash, sessao_id, expira_unix, dados_json, atualizado_em) \
-         VALUES ('hash-ruido-1', 'ses-1', 9999999999, '{}', 1000)",
+        "INSERT INTO servico_ferramentas_credenciais (resumo, sessao_id, expira_unix, dados_json) \
+         VALUES ('hash-ruido-1', 'ses-1', 9999999999, '{}')",
     )
     .execute(pool)
     .await?;
