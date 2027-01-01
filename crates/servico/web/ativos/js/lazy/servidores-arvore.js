@@ -482,17 +482,77 @@ export function montarArvoreServidores(el, deps = {}) {
 /** Entradas da paleta Ctrl+K (W-142 #4). */
 export function itensPaletaServidores(store = storeServidores, deps = {}) {
   if (ehSoApps()) return [];
+  const st = store && store.estado ? store.estado : { servidores_ssh: [], nos: [] };
   const itens = [
-    { grupo: 'Ir para', rotulo: 'Ir para Servidores', acao: () => deps.aoAbrirPainel && deps.aoAbrirPainel() },
+    {
+      id: 'srv-ir-painel',
+      grupo: 'Ir para',
+      tipo: 'ir',
+      rotulo: 'Ir para Servidores',
+      apoio: 'Conexões › Servidores',
+      termos: 'servidores ssh conexoes infraestrutura maquinas',
+      acao: () => deps.aoAbrirPainel && deps.aoAbrirPainel(),
+    },
   ];
   if (ehPessoa()) {
-    itens.push({ grupo: 'Ações', rotulo: 'Conectar servidor', acao: () => deps.aoAbrirModal && deps.aoAbrirModal('conectar') });
-  }
-  for (const s of store.estado.servidores_ssh || []) {
     itens.push({
+      id: 'srv-acao-conectar',
+      grupo: 'Ações',
+      tipo: 'acao',
+      rotulo: 'Conectar servidor',
+      apoio: 'Novo servidor SSH',
+      termos: 'conectar servidor ssh novo adicionar cadastrar',
+      acao: () => deps.aoAbrirModal && deps.aoAbrirModal('conectar'),
+    });
+  }
+  for (const s of st.servidores_ssh || []) {
+    if (!s) continue;
+    const est = txt(s.estado_conexao, 'offline');
+    const online = est === 'online' || est === 'conectado' || est === 'degradado';
+    const rtt = Number.isFinite(Number(s.rtt_ms)) && online ? ` · ${Math.round(Number(s.rtt_ms))} ms` : '';
+    const amb = SIGLA_AMBIENTE[s.ambiente] ? ` · ${SIGLA_AMBIENTE[s.ambiente]}` : '';
+    const hostTxt = txt(s.host);
+    const termOk = podeTerminal(s).ok;
+    const arqOk = podeArquivos(s, false).ok;
+    itens.push({
+      id: `srv-ssh-${txt(s.id || s.slug || s.nome)}`,
       grupo: 'Servidores',
+      tipo: 'servidor',
+      servidor: s,
+      ehNo: false,
+      host: hostTxt,
+      estado: est,
       rotulo: `${revelarTexto(s.nome, s.id)} (${revelarTexto(s.host)})`,
+      apoio: `${ROTULO_ESTADO_SRV[est] || est}${amb}${rtt}`,
+      termos: [s.id, s.nome, s.slug, s.host, s.ambiente, s.transporte, est, ...(Array.isArray(s.tags) ? s.tags : [])].filter(Boolean).join(' '),
+      podeTerminal: termOk,
+      podeArquivos: arqOk,
       acao: () => (deps.aoAbrirDetalhe ? deps.aoAbrirDetalhe(s, { ehNo: false }) : deps.aoAbrirPainel && deps.aoAbrirPainel()),
+      acaoTerminal: termOk && deps.aoAbrirTerminal ? () => deps.aoAbrirTerminal(s, { split: false }) : null,
+      acaoArquivos: arqOk && deps.aoAbrirSftp ? () => deps.aoAbrirSftp(s, { ehNo: false }) : null,
+    });
+  }
+  for (const n of st.nos || []) {
+    if (!n) continue;
+    const idNo = txt(n.no || n.id || n.nome);
+    const est = txt(n.estado_conexao || n.estado, 'offline');
+    const arqOk = podeArquivos(n, true).ok;
+    itens.push({
+      id: `srv-no-${idNo}`,
+      grupo: 'Servidores',
+      tipo: 'servidor',
+      servidor: n,
+      ehNo: true,
+      host: txt(n.maquina || n.host),
+      estado: est,
+      rotulo: `${revelarTexto(n.nome || n.maquina || n.no, idNo)} (Nó)`,
+      apoio: `${ROTULO_ESTADO_SRV[est] || est} · Nó do Núcleo`,
+      termos: [idNo, n.nome, n.maquina, n.host, 'no', 'maquina', 'computador', est].filter(Boolean).join(' '),
+      podeTerminal: false,
+      podeArquivos: arqOk,
+      acao: () => (deps.aoAbrirDetalhe ? deps.aoAbrirDetalhe(n, { ehNo: true }) : deps.aoAbrirPainel && deps.aoAbrirPainel()),
+      acaoTerminal: null,
+      acaoArquivos: arqOk && deps.aoAbrirSftp ? () => deps.aoAbrirSftp(n, { ehNo: true }) : null,
     });
   }
   return itens;
