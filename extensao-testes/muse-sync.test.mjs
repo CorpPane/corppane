@@ -642,6 +642,7 @@ test('sidepanel.html + sidepanel.js: botão Sincronizar agora, carregamento, atu
   const contexto = vm.createContext({
     ...winMock,
     PRODUTO: 'CorpPane',
+    PALETAS_PAINEL: ['grade', 'oldschool', 'matrix', 'ambar', 'contraste', 'neutro', 'noturno', 'solar', 'sepia', 'lavanda'],
     h: () => docMock.createElement('div'),
     icone: () => docMock.createElement('span'),
     limpar: () => {},

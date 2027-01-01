@@ -1164,7 +1164,19 @@ animation: orbitPasso 880ms steps(1, end) infinite;
 .pal-azul { --ag-cor: #2563eb; }
 .pal-lavanda { --ag-cor: #7c3aed; }
 .pal-marca { --ag-cor: var(--marca); }
-.pal-magenta > i, .pal-esmeralda > i, .pal-roxo > i, .pal-ciano > i, .pal-menta > i, .pal-laranja > i, .pal-violeta > i, .pal-ardosia > i, .pal-coral > i, .pal-azul > i, .pal-lavanda > i, .pal-marca > i, .pal-ouro > i { background: var(--ag-cor); }
+.pal-ouro > i { background: var(--ag-cor); }
+.pal-magenta > i { background: var(--ag-cor); }
+.pal-esmeralda > i { background: var(--ag-cor); }
+.pal-roxo > i { background: var(--ag-cor); }
+.pal-ciano > i { background: var(--ag-cor); }
+.pal-menta > i { background: var(--ag-cor); }
+.pal-laranja > i { background: var(--ag-cor); }
+.pal-violeta > i { background: var(--ag-cor); }
+.pal-ardosia > i { background: var(--ag-cor); }
+.pal-coral > i { background: var(--ag-cor); }
+.pal-azul > i { background: var(--ag-cor); }
+.pal-lavanda > i { background: var(--ag-cor); }
+.pal-marca > i { background: var(--ag-cor); }
 
 .conv-topo {
 display: flex; flex-direction: column; flex: none;

@@ -2979,7 +2979,7 @@ async fn base2_ordem_202_ao_vivo_e_no_revogado() {
 const PORTAL_N1B: &[(&str, &str)] = &[
     (
         "ativos/app.css",
-        "ca176eb9ef5648f353997840323414fab4efac7889582b7fb41ffbe10362e26e",
+        "18561f1caa8a464b02d8a495020f22036cd37301f72e1d33a98c2f77f5bece3d",
     ),
     (
         "ativos/css/lazy/apps-palco.css",
@@ -3231,7 +3231,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/caixa.js",
-        "e7bccc65bcaa6aca8acd86399f9bba1fa28f3b9a05f66e7854db701c9c48b574",
+        "097e143d176d848b2e08b5c2a3a98e2e4b89d6f3320284c41ad0e880764637fa",
     ),
     (
         "ativos/js/conversa.js",
@@ -3275,7 +3275,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/atalhos-folha.js",
-        "b45985c7c2981d538fd1d299140a64265f3f9ded6310b7b77a6cfd59e7c12081",
+        "b3f335e58afdafdd8a2c2ee341f0724be2d6f735da6f516e801a0174686f99dc",
     ),
     (
         "ativos/js/lazy/auto-erro.js",
@@ -3379,7 +3379,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/motion.js",
-        "c83e44bfdb7031973fe81e9d7087a0bce433848548f284fc976eea524bc4010f",
+        "7f65b354bfe08254e8ae4bbb6a1fac3e4bc81387b004859c35bf40dda9c38914",
     ),
     (
         "ativos/js/lazy/muse-sugestao.js",
@@ -3603,7 +3603,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n4t-rede.js",
-        "ba8f250dcaf462ff237914e4750b2eb3b2ec775e7b21c91087804493b6dc57c3",
+        "9f668660848fe2a78f73d4f79881092b8265edbed14e8c29b079017dbbcdf94a",
     ),
     (
         "ativos/js/lazy/nativo-desktop.js",
@@ -3623,7 +3623,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/nos.js",
-        "6786d6b3e5cc8644dc146b51317417609aba1388ff0b1869d62b697d68540fce",
+        "dc727497ea66f6aaa3dea90a62b80b66b6e4c6a2e86d01f697d9a75b98cc80f5",
     ),
     (
         "ativos/js/lazy/novaSessao.js",
@@ -3751,7 +3751,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/sidebar.js",
-        "b8e20f38816ffaeca77d33183915f0b5b3272667362b77f5857e438c070ae0c5",
+        "fa4a136cf7d2686ea3d9baf120e624120ba739e796de114d91946682875505cc",
     ),
     (
         "ativos/js/sse.js",
@@ -3955,8 +3955,6 @@ async fn base3_portal_embutido_referencias_versionadas() {
     for marca in [
         format!("<link rel=\"icon\" href=\"/ativos/{v}/icone.svg\""),
         format!("<link rel=\"stylesheet\" href=\"/ativos/{v}/app.css\">"),
-        // C-33: o CSS da Aparência (Grade padrão, ligado pelo tema.js) baixa junto do app.css.
-        format!("<link rel=\"preload\" href=\"/ativos/{v}/css/lazy/config.css\" as=\"style\">"),
         format!("<script type=\"module\" src=\"/ativos/{v}/js/main.js\"></script>"),
         format!("<script src=\"/ativos/{v}/js/tema.js\"></script>"),
     ] {

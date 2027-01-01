@@ -624,34 +624,32 @@ export class PainelRedeAdmin {
     const cotaAcao = seletor('Ao atingir a cota', [['avisar', 'Só avisar'], ['limitar_pesado', 'Limitar tráfego pesado (requer ajudante)']], cotaAcaoAtual, { 'data-campo': 'cota_acao' });
     const cotaLim = h('input.campo.num', { type: 'number', min: '1000', max: '100000000', value: String(Math.max(1000, Number(c.cota_limitar_kbit) || 10000)), 'aria-label': 'Velocidade após atingir a cota (kbit/s)', 'data-campo': 'cota_limitar_kbit' });
 
-    const salvarColetor = async () => {
+    const montarColetor = () => {
       const iv = Number(intervalo.value);
       const pp = Number(picoPiso.value);
-      if (!Number.isInteger(iv) || iv < 5 || iv > 60) { avisar('Intervalo de coleta deve ser inteiro entre 5 e 60 s.', true); return false; }
-      if (!Number.isInteger(pp) || pp < 1000 || pp > 100000000) { avisar('Piso de pico deve ser entre 1.000 e 100.000.000 kbit/s.', true); return false; }
-      const r = await this.mutar('PUT', '/api/v1/config/rede', {
+      if (!Number.isInteger(iv) || iv < 5 || iv > 60) { avisar('Intervalo de coleta deve ser inteiro entre 5 e 60 s.', true); return null; }
+      if (!Number.isInteger(pp) || pp < 1000 || pp > 100000000) { avisar('Piso de pico deve ser entre 1.000 e 100.000.000 kbit/s.', true); return null; }
+      return {
         contagem_ligada: contagemLigada,
         interface_wan: selWan.value,
         intervalo_coleta_s: iv,
         pico_piso_kbit: pp,
-        etag_base: txt(c.etag),
-      }, null);
-      return r !== null;
+      };
     };
-    const salvarCota = async () => {
+    const montarCota = () => {
       const rawG = cotaGib.value.trim();
       let bytes = null;
       if (rawG !== '') {
         const b = Math.round(Number(rawG) * 1024 ** 3);
-        if (!Number.isFinite(b) || b < 1073741824) { avisar('Cota mensal deve ser no mínimo 1 GiB (ou vazia).', true); return false; }
+        if (!Number.isFinite(b) || b < 1073741824) { avisar('Cota mensal deve ser no mínimo 1 GiB (ou vazia).', true); return null; }
         bytes = b;
       }
       const dia = Number(cotaDia.value);
-      if (!Number.isInteger(dia) || dia < 1 || dia > 28) { avisar('Dia de virada deve estar entre 1 e 28.', true); return false; }
+      if (!Number.isInteger(dia) || dia < 1 || dia > 28) { avisar('Dia de virada deve estar entre 1 e 28.', true); return null; }
       const lim = Number(cotaLim.value);
       if (cotaAcao.value === 'limitar_pesado' && (!bytes || !Number.isInteger(lim) || lim < 1000 || lim > KBIT_MAX)) {
         avisar('Para limitar após a cota, informe limite mensal (>= 1 GiB) e velocidade entre 1.000 e 100.000.000 kbit/s.', true);
-        return false;
+        return null;
       }
       const corpoCota = {
         cota_mensal_bytes: bytes,
@@ -659,11 +657,19 @@ export class PainelRedeAdmin {
         cota_dia_inicio: dia,
         cota_fuso: cotaFuso.value.trim() || 'UTC',
         cota_acao: cotaAcao.value,
-        etag_base: txt(c.etag),
       };
       if (cotaAcao.value === 'limitar_pesado') corpoCota.cota_limitar_kbit = lim;
-      const r = await this.mutar('PUT', '/api/v1/config/rede', corpoCota, null);
-      return r !== null;
+      return corpoCota;
+    };
+    const salvarColetor = async () => {
+      const p = montarColetor();
+      if (!p) return false;
+      return (await this.mutar('PUT', '/api/v1/config/rede', { ...p, etag_base: txt(c.etag) }, null)) !== null;
+    };
+    const salvarCota = async () => {
+      const p = montarCota();
+      if (!p) return false;
+      return (await this.mutar('PUT', '/api/v1/config/rede', { ...p, etag_base: txt(c.etag) }, null)) !== null;
     };
     let sujoColetor = false;
     let sujoCota = false;
@@ -671,9 +677,13 @@ export class PainelRedeAdmin {
       rotuloSalvar: 'Salvar alterações',
       dataAcao: 'salvar-trafego',
       aoSalvar: async () => {
-        const ok1 = !sujoColetor || (await salvarColetor());
-        const ok2 = !sujoCota || (await salvarCota());
-        if (ok1 && ok2) { sujoColetor = false; sujoCota = false; barraTraf.marcarSalvo(); }
+        if (!sujoColetor && !sujoCota) return;
+        const pCol = sujoColetor ? montarColetor() : {};
+        if (!pCol) return;
+        const pCota = sujoCota ? montarCota() : {};
+        if (!pCota) return;
+        const r = await this.mutar('PUT', '/api/v1/config/rede', { ...pCol, ...pCota, etag_base: txt(c.etag) }, null);
+        if (r !== null) { sujoColetor = false; sujoCota = false; barraTraf.marcarSalvo(); }
       },
       aoDescartar: () => { sujoColetor = false; sujoCota = false; this.recarregar(); },
     });

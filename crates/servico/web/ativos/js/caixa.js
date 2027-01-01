@@ -331,12 +331,18 @@ export class VistaCaixa {
     this.renderLista();
   }
 
+  destruir() {
+    clearTimeout(this.ag);
+    this.ag = null;
+  }
+
   agendar() {
     if (this.ag) return;
     this.ag = setTimeout(() => {
       this.ag = null;
-      this.renderLista();
+      if (this.raiz && this.raiz.isConnected) this.renderLista();
     }, 50);
+    if (this.ag && typeof this.ag.unref === 'function') this.ag.unref();
   }
 
   nosAutorizados() {

@@ -377,6 +377,13 @@ export class VistaNos {
     if (st === 'versao_incompativel') {
       partes.push(h('div.faixa.erro', { role: 'status' }, h('span.faixa-tit', 'Versão incompatível'), h('span', 'A máquina e o servidor não têm versão do contrato em comum. Nenhum comando é enviado até ela reconectar com versão compatível.')));
     }
+    const metaNo = h('div.no-meta',
+      h('span.mono', txt(no.no)),
+      no.nome && no.maquina ? h('span', { 'data-hostname': '' }, `hostname ${txt(no.maquina)}`) : null,
+      no.versao_motor ? h('span', `motor ${txt(no.versao_motor)}`) : null,
+      no.ultimo_sinal_em ? h('span', `último sinal ${tempoRelativo(no.ultimo_sinal_em)}`) : null,
+      h('span', `dono: ${txt(no.dono, '—')}`),
+      linhaAutorizados(no));
     if (meu) {
       const res = this.resultados.get(no.no);
       if (res) partes.push(res);
@@ -388,16 +395,11 @@ export class VistaNos {
       partes.push(h('details.cx-detalhes', { 'data-detalhe-chave': `no-det:${no.no}` },
         h('summary', 'Detalhes'),
         h('div.cx-detalhes-corpo',
-          h('div.no-meta',
-            h('span.mono', txt(no.no)),
-            no.nome && no.maquina ? h('span', { 'data-hostname': '' }, `hostname ${txt(no.maquina)}`) : null,
-            no.versao_motor ? h('span', `motor ${txt(no.versao_motor)}`) : null,
-            no.ultimo_sinal_em ? h('span', `último sinal ${tempoRelativo(no.ultimo_sinal_em)}`) : null,
-            h('span', `dono: ${txt(no.dono, '—')}`),
-            linhaAutorizados(no)),
+          metaNo,
           e ? detalheEstado(e) : h('p.apoio', 'Sem retrato de estado ainda.'),
           hist)));
     } else {
+      partes.push(metaNo);
       partes.push(h('div.nota', { role: 'note' }, `Você não é dono desta máquina nem consta em autorizados. Detalhes, sondagem de agentes e abertura de conversas ficam indisponíveis${souAdmin() ? ', mesmo para administrador' : ''} (S-22).`));
     }
     return h('article.cartao.cartao-no.cx-maq', { 'data-no': no.no, 'aria-label': `Máquina ${nomeDoNo(no)}` }, ...partes);

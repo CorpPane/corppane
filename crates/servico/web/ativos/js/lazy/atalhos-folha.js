@@ -3,7 +3,7 @@
 
 import { h, botao, limpar, icone } from '../dom.js';
 import { abrirDialogo } from '../dialogos.js';
-import { animarSaida } from './motion.js';
+import { animarEntrada, animarSaida, cancelarAnimacao } from './motion.js';
 
 export const ATALHOS_CATALOGO = Object.freeze([
   ['Ctrl+K', 'Busca rápida unificada (comandos, conversas, páginas)'],
@@ -129,8 +129,10 @@ export function abrirFolhaMaisMobile({ aoNavegar, aoAlternarPainelLat, aoAtalhos
     h('div.mais-cab', h('strong', 'Mais'), fechar),
     grade,
   );
+  cancelarAnimacao(f);
   f.hidden = false;
   f.classList.remove('saindo');
+  animarEntrada(f, { duracao: 180, deslocamentoY: 12 });
   if (v) {
     v.hidden = false;
     v.onclick = () => fecharFolhaMaisMobile(true);

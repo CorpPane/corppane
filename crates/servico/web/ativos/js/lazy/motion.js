@@ -43,6 +43,10 @@ function rodarWaapi(el, quadros, opcoes) {
   return anim;
 }
 
+export function cancelarAnimacao(el) {
+  cancelarAnterior(el);
+}
+
 /** Anima entrada leve GPU-only (opacity + translateY) sem bloquear pointer-events. */
 export function animarEntrada(el, opcoes = {}) {
   const { duracao = 180, deslocamentoY = 6, curva = CURVA_DESLIZA } = opcoes;
@@ -80,7 +84,11 @@ export function animarSaida(el, remover = true, opcoes = {}) {
     return Promise.resolve(finalizar());
   }
   return anim.finished.then(
-    () => finalizar(),
+    () => {
+      const r = finalizar();
+      try { anim.cancel(); } catch { /* noop */ }
+      return r;
+    },
     () => false,
   );
 }
