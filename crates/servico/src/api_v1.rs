@@ -688,6 +688,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("POST", "/api/v1/servidores"),
     ("POST", "/api/v1/servidores/testar-chave"),
     ("POST", "/api/v1/servidores/importar-config-local"),
+    ("POST", "/api/v1/servidores/pedidos/limpar-antigos"),
     ("GET", "/api/v1/servidores/{id}"),
     ("PATCH", "/api/v1/servidores/{id}"),
     ("DELETE", "/api/v1/servidores/{id}"),

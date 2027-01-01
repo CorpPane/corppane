@@ -45,6 +45,7 @@ import {
   sincronizarAcoesNaDuvida,
 } from './n3a-duvida-acoes.js';
 import { sincronizarChavesNaDuvida } from './n3a-duvida-chaves.js';
+import { pedidoSshAntigo, criarFaixaLimparSsh } from './n3a-ssh-limpar.js';
 
 const okConcluidos = new Set();
 const entregaveisConferidos = new Set();
@@ -1780,10 +1781,11 @@ function secaoPermissoesNucleo(v) {
     itens.push(h('li.porti-item', cartaoEnvio(v, e)));
   }
   if (!itens.length) return null;
+  const faixaSsh = criarFaixaLimparSsh(v, pe.enviosSsh);
   return h('section.n3a-porti-sec', {
     'aria-label': 'Permissões pendentes em dúvidas e servidores',
     'data-secao-porti': 'permissoes',
-  }, h('ul.lista', itens));
+  }, faixaSsh, h('ul.lista', itens));
 }
 
 /**
@@ -3411,8 +3413,10 @@ function secaoEnvios(v, compacta = false) {
       ? `Rotinas aguardando aprovação: ${totalPend}/${teto} (teto atingido — aprove ou recuse ao menos uma para liberar novas propostas).`
       : `${rotinas.length} ${rotinas.length === 1 ? 'rotina aguardando aprovação' : 'rotinas aguardando aprovação'} (${totalPend}/${teto} do teto).`),
     botao('Ver na Agenda', { classe: 'fantasma pequeno', 'data-acao': 'porti-rotinas-agenda' }, () => emitir('navegar', { vista: 'agenda', subvista: 'rotinas' }))) : null;
+  const faixaSsh = criarFaixaLimparSsh(v, lista.filter((e) => e && e.canal === 'servidor_ssh'));
   return h('section.n3a-porti-sec', { 'aria-label': 'Envios e rotinas esperando confirmação' },
     faixaRotinas,
+    faixaSsh,
     h('ul.lista', [
       ...rotinas.map((r) => h('li.porti-item', cartaoRotinaPendente(v, r))),
       ...lista.map((e) => h('li.porti-item', cartaoEnvio(v, e))),
@@ -3567,6 +3571,7 @@ function cartaoEnvio(v, e) {
         h('div.perm-sessao',
           ehServidorS24 ? h('span.selo.vez', 'Operação SSH') : (e.agente ? h('span.agente-nome', `@${txt(e.agente)}`) : null),
           ehServidorS24 && Number(e.nivel_acao) >= 3 ? h('span.selo.erro', 'Nível 3') : null,
+          ehServidorS24 && pedidoSshAntigo(e) ? h('span.selo.n3a-ssh-antigo', 'Antigo') : null,
           ehServidorS24 && e.destinatario ? h('span.selo', txt(e.destinatario)) : null,
           !ehServidorS24 && e.app ? h('span.selo', txt(e.app)) : null,
           e.criado_em ? h('span.apoio', formatarHoraAviso(e.criado_em)) : null)),

@@ -33,6 +33,15 @@ pub struct ResumoTeardown {
     pub pedidos_s24_expirados: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResultadoLimpezaPedidosS24 {
+    pub removidos: usize,
+    pub expirados_saneados: usize,
+    pub total_pendentes_antes: usize,
+    pub por_servidor: Vec<(String, usize)>,
+    pub pedidos_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct NovaTarefaInput {
     pub tarefa_id: String,
@@ -2267,6 +2276,157 @@ impl RepositorioServidoresSsh {
             .await
             .map_err(mapear_erro_sql)?;
         mapear_pedido_s24_row(&row)
+    }
+
+    /// Prévia (`dry_run: true`) ou remoção em lote (`estado = 'negado'`) de pedidos S-24
+    /// pendentes da própria pessoa (ex.: antigos `> 24 h` ou todos), além de marcar como
+    /// `expirado` os pendentes já vencidos (`vence_em <= agora`).
+    pub async fn limpar_pedidos_s24_antigos(
+        &self,
+        dono_sessao: &str,
+        corte_criado_em: Option<i64>,
+        servidor_id: Option<&str>,
+        ids_permitidos: Option<&[String]>,
+        dry_run: bool,
+        agora: i64,
+    ) -> Result<ResultadoLimpezaPedidosS24, Recusa> {
+        let mut conn = self.nucleo.acquire().await.map_err(mapear_erro_sql)?;
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut *conn)
+            .await
+            .map_err(mapear_erro_sql)?;
+
+        let resultado = self
+            .limpar_pedidos_s24_antigos_interno(
+                &mut conn,
+                dono_sessao,
+                corte_criado_em,
+                servidor_id,
+                ids_permitidos,
+                dry_run,
+                agora,
+            )
+            .await;
+
+        match resultado {
+            Ok(res) => {
+                sqlx::query("COMMIT")
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(mapear_erro_sql)?;
+                Ok(res)
+            }
+            Err(e) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(e)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn limpar_pedidos_s24_antigos_interno(
+        &self,
+        conn: &mut SqliteConnection,
+        dono_sessao: &str,
+        corte_criado_em: Option<i64>,
+        servidor_id: Option<&str>,
+        ids_permitidos: Option<&[String]>,
+        dry_run: bool,
+        agora: i64,
+    ) -> Result<ResultadoLimpezaPedidosS24, Recusa> {
+        let rows_exp = sqlx::query(
+            "SELECT pedido_id FROM servidores_ssh_pedidos_s24
+              WHERE lower(dono_sessao) = lower(?1) AND estado = 'pendente' AND vence_em <= ?2
+              LIMIT 500",
+        )
+        .bind(dono_sessao)
+        .bind(agora)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(mapear_erro_sql)?;
+        let expirados_saneados = rows_exp.len();
+        if !dry_run && expirados_saneados > 0 {
+            sqlx::query(
+                "UPDATE servidores_ssh_pedidos_s24
+                    SET estado = 'expirado', decidido_em = ?1
+                  WHERE lower(dono_sessao) = lower(?2) AND estado = 'pendente' AND vence_em <= ?1",
+            )
+            .bind(agora)
+            .bind(dono_sessao)
+            .execute(&mut *conn)
+            .await
+            .map_err(mapear_erro_sql)?;
+        }
+
+        let rows = sqlx::query(
+            "SELECT pedido_id, servidor_id, criado_em
+               FROM servidores_ssh_pedidos_s24
+              WHERE lower(dono_sessao) = lower(?1) AND estado = 'pendente' AND vence_em > ?2
+              ORDER BY criado_em DESC
+              LIMIT 500",
+        )
+        .bind(dono_sessao)
+        .bind(agora)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(mapear_erro_sql)?;
+
+        let mut total_pendentes_antes = 0usize;
+        let mut pedidos_ids = Vec::new();
+        let mut mapa_srv: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+
+        for r in &rows {
+            let pid = col_string(r, "pedido_id")?;
+            let sid = col_string(r, "servidor_id")?;
+            let criado_em = col_i64(r, "criado_em")?;
+            if let Some(permitidos) = ids_permitidos
+                && !permitidos.iter().any(|x| x == &pid)
+            {
+                continue;
+            }
+            if let Some(srv_f) = servidor_id
+                && sid != srv_f
+            {
+                continue;
+            }
+            total_pendentes_antes += 1;
+            if let Some(corte) = corte_criado_em
+                && criado_em > corte
+            {
+                continue;
+            }
+            pedidos_ids.push(pid);
+            *mapa_srv.entry(sid).or_insert(0) += 1;
+        }
+
+        let removidos = pedidos_ids.len();
+        if !dry_run && removidos > 0 {
+            const RESUMO_LIMPEZA: &str = r#"{"ok":false,"codigo":"servidor.limpeza_antigos","mensagem":"Removido em limpeza de pedidos SSH antigos."}"#;
+            for pid in &pedidos_ids {
+                sqlx::query(
+                    "UPDATE servidores_ssh_pedidos_s24
+                        SET estado = 'negado', decidido_por = ?1, decidido_em = ?2,
+                            resultado_resumo_json = ?3
+                      WHERE pedido_id = ?4 AND estado = 'pendente'",
+                )
+                .bind(dono_sessao)
+                .bind(agora)
+                .bind(RESUMO_LIMPEZA)
+                .bind(pid)
+                .execute(&mut *conn)
+                .await
+                .map_err(mapear_erro_sql)?;
+            }
+        }
+
+        Ok(ResultadoLimpezaPedidosS24 {
+            removidos,
+            expirados_saneados,
+            total_pendentes_antes,
+            por_servidor: mapa_srv.into_iter().collect(),
+            pedidos_ids,
+        })
     }
 
     pub async fn registrar_auditoria(&self, reg: &RegistroAuditoriaSsh) -> Result<i64, Recusa> {
