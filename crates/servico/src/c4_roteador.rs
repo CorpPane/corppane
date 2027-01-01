@@ -2295,6 +2295,14 @@ mod testes {
             PreferenciaAgenteTexto::parsear(Some("CLAUDE")).ok(),
             Some(PreferenciaAgenteTexto::Claude)
         );
+        assert_eq!(
+            PreferenciaAgenteTexto::parsear(Some("deepseek")).ok(),
+            Some(PreferenciaAgenteTexto::Deepseek)
+        );
+        assert_eq!(
+            PreferenciaAgenteTexto::parsear(Some("LYBER")).ok(),
+            Some(PreferenciaAgenteTexto::Deepseek)
+        );
         assert!(PreferenciaAgenteTexto::parsear(Some("openai")).is_err());
 
         assert_eq!(validar_modelo_seguro_app(None).ok(), Some(None));
@@ -2306,6 +2314,18 @@ mod testes {
         assert_eq!(
             validar_modelo_seguro_app(Some("claude-opus-5-5")).ok(),
             Some(Some("claude-opus-5-5"))
+        );
+        assert_eq!(
+            validar_modelo_seguro_app(Some("claude-sonnet-5-5")).ok(),
+            Some(Some("claude-sonnet-5-5"))
+        );
+        assert_eq!(
+            validar_modelo_seguro_app(Some("lyber:cyberseek-1214")).ok(),
+            Some(Some("lyber:cyberseek-1214"))
+        );
+        assert_eq!(
+            validar_modelo_seguro_app(Some("deepseek-official:deepseek-v4-flash")).ok(),
+            Some(Some("deepseek-official:deepseek-v4-flash"))
         );
         assert!(validar_modelo_seguro_app(Some("gpt-5")).is_err());
     }
