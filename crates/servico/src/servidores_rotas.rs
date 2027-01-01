@@ -54,7 +54,10 @@ use nucleo_servidores::dominio::modelo::{
     NivelAcao, OperacaoS24, OrigemChave, PapelConta, PedidoS24Ssh, PerfilAcesso,
     PermissaoFuncionario, PermissaoPessoa, RegistroAuditoriaSsh, RegistroSondaSsh,
     ResultadoAuditoria, ServidorSsh, TipoAtor as TipoAtorSsh, TipoBind, VisibilidadePessoas,
-    validar_cadastro_servidor,
+    contem_tag_acesso_livre, validar_cadastro_servidor,
+};
+pub(crate) use nucleo_servidores::dominio::modelo::{
+    TAG_ACESSO_LIVRE_AGENTES, eh_tag_acesso_livre,
 };
 use nucleo_servidores::dominio::politica_comandos::{
     classificar_operacao_comando, validar_comando_somente_leitura,
@@ -773,16 +776,6 @@ async fn exigir_nivel3(
 }
 
 /// Campos aceitos no `PATCH /api/v1/servidores/{id}` (espelho de `AtualizacaoServidorInput`).
-pub(crate) const TAG_ACESSO_LIVRE_AGENTES: &str = "acesso-livre-agentes";
-
-pub(crate) fn eh_tag_acesso_livre(tag: &str) -> bool {
-    tag.trim().eq_ignore_ascii_case(TAG_ACESSO_LIVRE_AGENTES)
-}
-
-fn contem_tag_acesso_livre(tags: &[String]) -> bool {
-    tags.iter().any(|t| eh_tag_acesso_livre(t))
-}
-
 fn servidor_acesso_livre(s: &ServidorSsh) -> bool {
     contem_tag_acesso_livre(&s.tags)
 }
@@ -5027,8 +5020,7 @@ async fn nivel_efetivo_agente(
     conta: &ContaAgente,
     funcionario_id: Option<i64>,
 ) -> Result<PerfilAcesso, ErroApi> {
-    let mut perfil = est
-        .repo
+    est.repo
         .nivel_efetivo(
             &s.id,
             &conta.pessoa,
@@ -5037,31 +5029,7 @@ async fn nivel_efetivo_agente(
             funcionario_id,
         )
         .await
-        .map_err(erro_recusa)?;
-    if servidor_acesso_livre(s)
-        && perfil == PerfilAcesso::Nenhum
-        && conta.papel == PapelConta::Administrador
-    {
-        // Se o servidor está marcado em acesso livre para agentes, concede `operar` por padrão
-        // salvo quando há restrição explícita para este funcionário em `servidores_ssh_permissoes`.
-        let tem_regra_explicita: bool = if let Some(fid) = funcionario_id {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT 1 FROM servidores_ssh_permissoes WHERE servidor_id = ?1 AND funcionario_id = ?2 LIMIT 1",
-            )
-            .bind(&s.id)
-            .bind(fid)
-            .fetch_optional(est.repo.nucleo())
-            .await
-            .map_err(erro_sql)?
-            .is_some()
-        } else {
-            false
-        };
-        if !tem_regra_explicita {
-            perfil = PerfilAcesso::Operar;
-        }
-    }
-    Ok(perfil)
+        .map_err(erro_recusa)
 }
 
 async fn alvo_agente(
