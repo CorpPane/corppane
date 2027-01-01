@@ -388,7 +388,7 @@ pub(crate) fn normalizar_lista_modelos_lyber(payload: &Value, agora: i64) -> Vec
     out
 }
 
-fn abrir_valor_cofre_candidatos(
+pub(crate) fn abrir_valor_cofre_candidatos(
     srv: &Srv,
     valor_enc: &str,
     candidatos: &[EscopoCofre],
@@ -407,7 +407,7 @@ fn abrir_valor_cofre_candidatos(
     None
 }
 
-fn candidatos_escopo_chave(
+pub(crate) fn candidatos_escopo_chave(
     escopo: &str,
     dono_ou_app_id: &str,
     cofre_id: &str,

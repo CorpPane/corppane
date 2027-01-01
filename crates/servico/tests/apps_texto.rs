@@ -501,3 +501,349 @@ async fn apps_texto_laco_ratoeira_e_erros_de_motor() {
     assert_eq!(r_503.status, 503, "{}", String::from_utf8_lossy(&r_503.corpo));
     assert_eq!(r_503.codigo(), "texto.sem_conta");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apps_texto_antigravity_claude_resposta_vazia_e_conteudo_bloqueado() {
+    use servico::banco::NOS;
+    use servico::{Conexao, Saida, Srv, travar};
+    use tokio::sync::{mpsc, watch};
+
+    async fn ligar_no(
+        srv: &Arc<Srv>,
+        no_id: &str,
+        handler: impl Fn(&str, &Value) -> Value + Send + Sync + 'static,
+    ) -> Arc<Mutex<Vec<Value>>> {
+        let reg = json!({
+            "no": no_id,
+            "chave_publica": format!("kpub-{no_id}"),
+            "impressao_digital": util::sha256_hex(no_id.as_bytes()),
+            "dono": "ana",
+            "autorizados": [],
+            "estado": "ativo",
+            "maquina": format!("maq-{no_id}"),
+            "usuario": "ana",
+            "criado_em": util::agora(),
+        });
+        srv.banco.gravar(NOS, no_id, &reg).unwrap();
+        servico::agentes_contas::garantir_no_em_nos_usuarios_so(srv, no_id)
+            .await
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (ftx, frx) = watch::channel(false);
+        let con = Arc::new(Conexao {
+            no: no_id.to_owned(),
+            geracao: 1,
+            saida: tx,
+            pendentes: Default::default(),
+            fechada: frx,
+            compativel: true,
+        });
+        travar(&srv.conexoes).insert(no_id.to_owned(), con.clone());
+        let pedidos = Arc::new(Mutex::new(Vec::new()));
+        let pedidos_c = pedidos.clone();
+        tokio::spawn(async move {
+            let _manter = ftx;
+            while let Some(msg) = rx.recv().await {
+                let Saida::Texto(txt) = msg else { continue };
+                let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                pedidos_c.lock().unwrap().push(v["dados"].clone());
+                let id = v["id"].as_str().unwrap_or_default().to_owned();
+                let nome = v["nome"].as_str().unwrap_or_default();
+                let mut resp = handler(nome, &v["dados"]);
+                resp["id"] = json!(id);
+                if let Some(p) = travar(&con.pendentes).remove(&id) {
+                    let _ = p.resposta.send(resp);
+                }
+            }
+        });
+        pedidos
+    }
+
+    let amb = subir().await;
+    preparar_app_e_contas(&amb).await;
+    aprovar_e_consentir(&amb).await;
+    ligar_motor(&amb, Modo::SemConta);
+
+    let agora = util::agora_unix();
+    let opcoes_agy = json!({
+        "opcoes": [{
+            "id": "model",
+            "categoria": "model",
+            "atual": "gemini-4-neon",
+            "valores": [
+                {"valor": "gemini-4-neon", "nome": "Gemini 4 Neon", "grupo_cota": "gemini"},
+                {"valor": "claude-sonnet-5-5", "nome": "Claude Sonnet 5.5", "grupo_cota": "claude_gpt"},
+                {"valor": "claude-opus-5-5", "nome": "Claude Opus 5.5", "grupo_cota": "claude_gpt"}
+            ]
+        }]
+    })
+    .to_string();
+
+    let modo_no = Arc::new(Mutex::new("vazia_depois_ok"));
+    let modo_no_c = modo_no.clone();
+    let contador = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let contador_c = contador.clone();
+    let recebidos = ligar_no(&amb.srv, "no-agy-artex", move |_nome, _dados| {
+        let n = contador_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match *modo_no_c.lock().unwrap() {
+            "vazia_depois_ok" if n == 0 => json!({
+                "tipo": "resposta", "v": 1, "ok": true,
+                "resultado": { "texto": "   ", "tokens_entrada": 0, "tokens_saida": 0, "versao": "1.5.25" }
+            }),
+            "vazia_depois_ok" => json!({
+                "tipo": "resposta", "v": 1, "ok": true,
+                "resultado": { "texto": "{\"content\":\"ok\",\"tool_calls\":[]}", "tokens_entrada": 500, "tokens_saida": 40, "versao": "1.5.25" }
+            }),
+            _ => json!({
+                "tipo": "resposta", "v": 1, "ok": false,
+                "erro": {
+                    "codigo": "agente.morreu",
+                    "mensagem": "A CLI do revisor terminou com erro.",
+                    "detalhes": { "motivo": "conteudo_bloqueado" }
+                }
+            }),
+        }
+    })
+    .await;
+
+    for (cid, apelido, pf) in [
+        ("ct_ana_agy_artex_1", "Agy 1", "pf-agy-1"),
+        ("ct_ana_agy_artex_2", "Agy 2", "pf-agy-2"),
+    ] {
+        let hash = util::sha256_hex(format!("teste.conta\0{cid}").as_bytes());
+        sqlx::query(
+            "INSERT INTO agentes_contas \
+             (conta_id, escopo_conta, dono_pessoa, provedor, tipo, apelido, quem_usa, \
+              estado_tecnico, pausada, estado_conta, motivo_estado, ciclo, \
+              risco_aceito_por, risco_aceito_em, risco_aviso_versao, \
+              identificacao_mascarada, criada_por, desafio_tipo, desafio_hash, etag, \
+              criada_em, conectada_em, atualizada_em) \
+             VALUES (?1, 'pessoal', 'ana', 'antigravity', 'login_assinatura', ?2, 'dono', \
+                     'ativa', 0, 'ativa', '', 'vigente', NULL, NULL, '', 'a•••@exemplo.com', 'adm', \
+                     'admin_nivel3', ?3, ?4, ?5, ?5, ?5)",
+        )
+        .bind(cid)
+        .bind(apelido)
+        .bind(&hash)
+        .bind(format!("etag-{cid}"))
+        .bind(agora)
+        .execute(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO agentes_contas_perfis \
+             (conta_id, no_id, perfil_nome, origem, estado_local, opcoes_json, opcoes_versao_cli, \
+              conduzido_por, conferido_em, criado_em, atualizado_em) \
+             VALUES (?1, 'no-agy-artex', ?2, 'login_conduzido', 'pronto', ?3, '1.5.25', 'ana', ?4, ?4, ?4)",
+        )
+        .bind(cid)
+        .bind(pf)
+        .bind(&opcoes_agy)
+        .bind(agora)
+        .execute(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+    }
+
+    // 1. Antigravity + claude-sonnet-5-5: primeira conta retorna vazia (0 tokens) -> faz failover para 2a conta.
+    let r_ok = chamar_texto_ok(
+        &amb,
+        &json!({
+            "pessoa": "ana",
+            "pedido": "verificar cabeçalhos",
+            "agente": "antigravity",
+            "modelo": "claude-sonnet-5-5"
+        }),
+    )
+    .await;
+    assert_eq!(r_ok.status, 200, "{}", String::from_utf8_lossy(&r_ok.corpo));
+    let v = r_ok.json();
+    assert_eq!(v["agente"], "antigravity");
+    assert_eq!(v["modelo"], "claude-sonnet-5-5");
+    assert_eq!(v["texto"], "{\"content\":\"ok\",\"tool_calls\":[]}");
+    {
+        let peds = recebidos.lock().unwrap();
+        assert_eq!(peds.len(), 2, "deve tentar 2 contas após resposta vazia");
+        assert_eq!(peds[0]["modelo"], "claude-sonnet-5-5");
+        assert_eq!(peds[1]["modelo"], "claude-sonnet-5-5");
+    }
+
+    // 2. Bloqueio de conteúdo no provedor: interrompe imediatamente sem martelar demais contas e devolve 422.
+    recebidos.lock().unwrap().clear();
+    *modo_no.lock().unwrap() = "bloqueado";
+    let r_bloq = chamar_texto_ok(
+        &amb,
+        &json!({
+            "pessoa": "ana",
+            "pedido": "prompt bloqueado pelo filtro",
+            "agente": "antigravity",
+            "modelo": "gemini-4-neon"
+        }),
+    )
+    .await;
+    assert_eq!(
+        r_bloq.status,
+        422,
+        "{}",
+        String::from_utf8_lossy(&r_bloq.corpo)
+    );
+    assert_eq!(r_bloq.codigo(), "texto.conteudo_bloqueado");
+    assert_eq!(
+        recebidos.lock().unwrap().len(),
+        1,
+        "bloqueio de conteúdo não deve repetir nas outras contas do mesmo modelo"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apps_texto_deepseek_lyber_opt_in_e_failover_resposta_vazia() {
+    use servico::script_texto::{
+        ExecutorHttpTexto, FuturoHttpTexto, PedidoHttpTexto, RespostaHttpTexto,
+        registrar_executor_http_texto,
+    };
+
+    struct MockHttp {
+        chamadas: Arc<Mutex<Vec<PedidoHttpTexto>>>,
+    }
+
+    impl ExecutorHttpTexto for MockHttp {
+        fn chamar(&self, pedido: PedidoHttpTexto) -> FuturoHttpTexto {
+            let idx = {
+                let mut g = self.chamadas.lock().unwrap();
+                let i = g.len();
+                g.push(pedido);
+                i
+            };
+            Box::pin(async move {
+                if idx == 0 {
+                    Ok(RespostaHttpTexto {
+                        status: 200,
+                        corpo: br#"{"choices":[{"message":{"content":"   "}}],"usage":{"prompt_tokens":0,"completion_tokens":0}}"#.to_vec(),
+                    })
+                } else {
+                    Ok(RespostaHttpTexto {
+                        status: 200,
+                        corpo: br#"{"choices":[{"message":{"content":"{\"content\":\"ok-cyber\",\"tool_calls\":[]}"}}],"usage":{"prompt_tokens":800,"completion_tokens":120}}"#.to_vec(),
+                    })
+                }
+            })
+        }
+    }
+
+    let amb = subir().await;
+    preparar_app_e_contas(&amb).await;
+    aprovar_e_consentir(&amb).await;
+    ligar_motor(&amb, Modo::SemConta);
+
+    let agora = util::agora_unix();
+    let chamadas = Arc::new(Mutex::new(Vec::new()));
+    registrar_executor_http_texto(
+        &amb.nucleo.pasta_dados,
+        Arc::new(MockHttp {
+            chamadas: chamadas.clone(),
+        }),
+    );
+
+    let cofre_ana = servico::agentes_contas::garantir_cofre_local(
+        amb.nucleo.pool_nucleo(),
+        "pessoal",
+        Some("ana"),
+        "ana",
+    )
+    .await
+    .unwrap();
+
+    for (cid, apelido, chv_id, segredo) in [
+        ("ct_ana_lyber_1", "Lyber 1", "chv_ana_lyber_1", "sk-lyber-teste-1"),
+        ("ct_ana_lyber_2", "Lyber 2", "chv_ana_lyber_2", "sk-lyber-teste-2"),
+    ] {
+        let esc = servico::agentes_contas::escopo_cofre_conta("pessoal", Some("ana"));
+        let valor_enc = amb
+            .srv
+            .agentes
+            .cofre
+            .cifrar_no_escopo(&esc, segredo)
+            .expect("cifrar chave lyber");
+        sqlx::query(
+            "INSERT INTO chaves_cofre \
+             (id, nome, escopo, dono_ou_app_id, cofre_id, tipo_valor, valor_enc, \
+              sufixo_mascarado, servico, finalidade, expira_em, criado_por, \
+              criado_em, rotacionado_em, etag) \
+             VALUES (?1, ?2, 'pessoal', 'ana', ?6, 'secreto_local', ?3, \
+                     '••••1234', 'lyber', 'agente', NULL, 'ana', ?4, ?4, ?5)",
+        )
+        .bind(chv_id)
+        .bind(format!("LYBER_KEY_{cid}"))
+        .bind(&valor_enc)
+        .bind(agora)
+        .bind(format!("etag-{chv_id}"))
+        .bind(&cofre_ana)
+        .execute(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+
+        let hash = util::sha256_hex(format!("teste.conta\0{cid}").as_bytes());
+        sqlx::query(
+            "INSERT INTO agentes_contas \
+             (conta_id, escopo_conta, dono_pessoa, provedor, variante, tipo, apelido, quem_usa, \
+              estado_tecnico, pausada, estado_conta, motivo_estado, ciclo, chave_cofre_id, \
+              cobranca_confirmada_por, cobranca_confirmada_em, cobranca_aviso_versao, \
+              risco_aceito_por, risco_aceito_em, risco_aviso_versao, \
+              identificacao_mascarada, criada_por, desafio_tipo, desafio_hash, etag, \
+              criada_em, conectada_em, atualizada_em) \
+             VALUES (?1, 'pessoal', 'ana', 'deepseek', 'lyber', 'chave_api', ?2, 'dono', \
+                     'ativa', 0, 'ativa', '', 'vigente', ?3, \
+                     'ana', ?4, 'v1', NULL, NULL, '', \
+                     'sk-•••1234', 'ana', 'admin_nivel3', ?5, ?6, ?4, ?4, ?4)",
+        )
+        .bind(cid)
+        .bind(apelido)
+        .bind(chv_id)
+        .bind(agora)
+        .bind(&hash)
+        .bind(format!("etag-{cid}"))
+        .execute(amb.nucleo.pool_nucleo())
+        .await
+        .unwrap();
+    }
+
+    // 1. agente=auto NUNCA gasta chave de API paga (deepseek/lyber) → 503 texto.sem_conta.
+    let r_auto = chamar_texto_ok(
+        &amb,
+        &json!({ "pessoa": "ana", "pedido": "teste auto", "agente": "auto" }),
+    )
+    .await;
+    assert_eq!(r_auto.status, 503, "{}", String::from_utf8_lossy(&r_auto.corpo));
+    assert_eq!(r_auto.codigo(), "texto.sem_conta");
+    assert!(chamadas.lock().unwrap().is_empty());
+
+    // 2. Opt-in explícito: deepseek + lyber:cyberseek-1214 → failover na 1a vazia e 200 na 2a.
+    let r_ok = chamar_texto_ok(
+        &amb,
+        &json!({
+            "pessoa": "ana",
+            "pedido": "analise os cabeçalhos HTTP",
+            "agente": "deepseek",
+            "modelo": "lyber:cyberseek-1214"
+        }),
+    )
+    .await;
+    assert_eq!(r_ok.status, 200, "{}", String::from_utf8_lossy(&r_ok.corpo));
+    let v = r_ok.json();
+    assert_eq!(v["agente"], "deepseek");
+    assert_eq!(v["modelo"], "lyber:cyberseek-1214");
+    assert_eq!(v["texto"], "{\"content\":\"ok-cyber\",\"tool_calls\":[]}");
+    assert_eq!(v["tokens_entrada"], 800);
+    assert_eq!(v["tokens_saida"], 120);
+
+    let g = chamadas.lock().unwrap();
+    assert_eq!(g.len(), 2, "deve tentar a 2a conta Lyber após 1a resposta vazia");
+    assert_eq!(g[0].url, "https://api.lyber.ai/v1/chat/completions");
+    assert_eq!(g[0].modelo_api, "cyberseek-1214");
+    assert_ne!(g[0].chave_api.as_str(), g[1].chave_api.as_str());
+    assert!(g[0].chave_api.as_str().starts_with("sk-lyber-teste-"));
+    assert!(g[1].chave_api.as_str().starts_with("sk-lyber-teste-"));
+}
