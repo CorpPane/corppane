@@ -4136,9 +4136,10 @@ describe('Redimensionamento do painel de chat (#1570) · divisor arrastável, te
     assert.match(html, /id="divisor-chat"[^>]*tabindex="0"/);
     assert.match(html, /id="divisor-chat"[^>]*\bhidden\b/);
 
+    const CSS_DIVISOR = readFileSync(new URL('../crates/servico/web/ativos/css/lazy/divisor-chat.css', import.meta.url), 'utf8');
     for (let pct = 25; pct <= 90; pct++) {
       assert.match(
-        CSS,
+        CSS_DIVISOR,
         new RegExp(`\\.palco\\.com-conversa\\[data-chat-larg="${pct}"\\]\\s*\\{\\s*grid-template-columns:\\s*minmax\\(260px, 1fr\\) 8px clamp\\(340px, ${pct}%, calc\\(100% - 268px\\)\\);\\s*\\}`),
         `regra CSS para data-chat-larg="${pct}"`,
       );
