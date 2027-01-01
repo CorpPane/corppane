@@ -80944,6 +80944,34 @@
                           "type": "integer",
                           "minimum": 0
                         },
+                        "handoff": {
+                          "type": [
+                            "object",
+                            "null"
+                          ],
+                          "properties": {
+                            "tipo": {
+                              "type": "string"
+                            },
+                            "tokens": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "resumo_curto": {
+                              "type": "string"
+                            },
+                            "camadas": {
+                              "type": "array",
+                              "items": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        },
+                        "ultimo_evento_id": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
                         "epoca_troca": {
                           "type": "integer",
                           "minimum": 0
@@ -80963,6 +80991,8 @@
                         "retomou_sessao",
                         "motivo_fallback",
                         "handoff_tokens",
+                        "handoff",
+                        "ultimo_evento_id",
                         "epoca_troca"
                       ]
                     }

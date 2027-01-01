@@ -72,6 +72,10 @@ pub struct ThreadSessaoRow {
     pub ultima_vez_em: i64,
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
 /// Troca enfileirada para o fim do turno corrente (`thread_estado.troca_pendente_json`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrocaPendente {
@@ -86,6 +90,8 @@ pub struct TrocaPendente {
     pub criada_em: i64,
     #[serde(default)]
     pub motivo: String,
+    #[serde(default = "default_true_bool")]
+    pub ator_humano: bool,
 }
 
 /// Estado agregado da thread.
@@ -836,6 +842,8 @@ pub(crate) async fn registrar_troca_failover_na_thread(
     }
 
     let area_id = sess_old["area"].as_str().unwrap_or_default();
+    let ultimo_ev_conhecido =
+        ult_ev.max(srv.banco.ultimo_evento_da_sessao(nova_sessao).unwrap_or(0));
     let dados = json!({
         "thread_id": th.thread_id,
         "de": {
@@ -857,6 +865,7 @@ pub(crate) async fn registrar_troca_failover_na_thread(
         "modo_efetivo": modo_efetivo.as_str(),
         "rebaixou_modo": modo_efetivo != modo_canonico,
         "epoca_troca": th.epoca_troca + 1,
+        "ultimo_evento_id": ultimo_ev_conhecido,
         "handoff": {
             "tipo": handoff_res.tipo.as_str(),
             "tokens": handoff_res.tokens,
@@ -1168,7 +1177,7 @@ async fn listar_agentes_sessao_impl(
             modelos = parsear_modelos_de_opcoes(ino);
         }
 
-        // Busca sessão hibernada compatível para retomada (Fase 2).
+        // Busca sessão hibernada compatível e elegível para retomada (Fase 2).
         let sessao_hibernada = th_opt.as_ref().and_then(|th| {
             th.sessoes
                 .iter()
@@ -1180,6 +1189,7 @@ async fn listar_agentes_sessao_impl(
                             Some(cid) => r.conta_id == cid || r.conta_id.is_empty(),
                             None => true,
                         }
+                        && sessao_hibernada_elegivel(srv, &r.sessao_id, &no_id).is_ok()
                 })
                 .map(|r| r.sessao_id.clone())
         });
@@ -1447,6 +1457,11 @@ async fn trocar_agente_impl(
             .map(|t| t.thread_id.clone())
             .unwrap_or_else(|| format!("ses:{s_ativa}"));
         let epoca = th_opt.as_ref().map_or(0, |t| t.epoca_troca);
+        let ultimo_ev_s = srv
+            .banco
+            .ultimo_evento_da_sessao(&s_ativa)
+            .unwrap_or(0)
+            .max(sess["ultimo_evento_id"].as_u64().unwrap_or(0));
 
         return Ok(json_resp(
             StatusCode::OK,
@@ -1466,6 +1481,8 @@ async fn trocar_agente_impl(
                     "retomou_sessao": true,
                     "motivo_fallback": Value::Null,
                     "handoff_tokens": 0,
+                    "handoff": Value::Null,
+                    "ultimo_evento_id": ultimo_ev_s,
                     "epoca_troca": epoca,
                 }
             }),
@@ -1546,6 +1563,7 @@ async fn trocar_agente_impl(
             epoca_base: th.epoca_troca,
             criada_em: util::agora_unix(),
             motivo: "manual".to_owned(),
+            ator_humano: ator.humano(),
         };
         gravar_troca_pendente(srv, &th.thread_id, &s_ativa, &sess, &ator.pessoa, &pend).await?;
         return Ok(json_resp(
@@ -1577,6 +1595,7 @@ async fn trocar_agente_impl(
                 epoca_base: th.epoca_troca,
                 criada_em: util::agora_unix(),
                 motivo: "interrompido".to_owned(),
+                ator_humano: ator.humano(),
             };
             gravar_troca_pendente(srv, &th.thread_id, &s_ativa, &sess_pos, &ator.pessoa, &pend)
                 .await?;
@@ -1816,7 +1835,11 @@ pub async fn ao_turno_fim_executar_troca_pendente(srv: &Arc<Srv>, no_id: &str, e
         pessoa: pessoa.clone(),
         nome: String::new(),
         papel: crate::config::Papel::Usuario,
-        tipo_ator: crate::config::TipoAtor::Pessoa,
+        tipo_ator: if pend.ator_humano {
+            crate::config::TipoAtor::Pessoa
+        } else {
+            crate::config::TipoAtor::Servico
+        },
         escopos: Vec::new(),
     };
     let modo_canonico = ClasseModo::parse_str(&th.modo_canonico)
@@ -1984,123 +2007,194 @@ async fn executar_troca_imediata_travada(
     let mut handoff_usado: Option<ResultadoHandoff> = None;
     let mut modelo_efetivo_final = modelo_req.map(str::to_owned);
     let mut esforco_efetivo_final = esforco_norm.clone();
+    let mut modo_efetivo_final = modo_efetivo;
+    let mut rebaixou_modo_final = rebaixou_modo;
+    let mut modo_rebaixado_no: Option<Value> = None;
 
     if let Some((sid_hib, ult_ev_hib)) = cand_hib {
-        let hib_sess_ok = srv
-            .banco
-            .ler::<Value>(SESSOES, &sid_hib)
-            .ok()
-            .flatten()
-            .is_some_and(|s| {
-                s["no"].as_str() == Some(no_id.as_str()) && s["estado"].as_str() != Some("fechada")
-            });
+        match sessao_hibernada_elegivel(srv, &sid_hib, &no_id) {
+            Ok(s_hib) => {
+                // Se a sessão hibernou em `estado == "erro"`, transiciona para `"livre"` antes de
+                // reabrir no nó para não barrar `credencial.emitir` (`ferramentas.rs:313-315`).
+                let retomada_erro = if s_hib["estado"].as_str() == Some("erro") {
+                    preparar_retomada_erro_hibernada(srv, &no_id, &ator.pessoa, &sid_hib)
+                } else {
+                    None
+                };
 
-        if hib_sess_ok {
-            // Aplica modo canônico/efetivo + modelo/esforço na sessão hibernada antes do delta.
-            let mut d_def = json!({
-                "sessao": sid_hib,
-                "modo": { "classe": modo_efetivo.as_str() },
-            });
-            if let Some(m) = modelo_req {
-                d_def["modelo"] = json!(m);
-            }
-            if let Some(ref ef) = esforco_norm {
-                d_def["esforco"] = json!(ef);
-            }
-            let def_ok = match encaminhar_no(
-                srv,
-                &no_id,
-                "sessao.definir",
-                d_def,
-                Duration::from_secs(srv.cfg.prazo_comando_s.min(15)),
-            )
-            .await
-            {
-                Ok(CmdRes::Resposta(v)) if v["ok"] == true => {
-                    if modelo_efetivo_final.is_none() {
-                        modelo_efetivo_final = v["resultado"]["modelo"].as_str().map(str::to_owned);
-                    }
-                    if esforco_efetivo_final.is_none() {
-                        esforco_efetivo_final =
-                            v["resultado"]["esforco"].as_str().map(str::to_owned);
-                    }
-                    Ok(())
-                }
-                Ok(CmdRes::EmAndamento { .. }) => Ok(()),
-                Ok(CmdRes::Resposta(v)) => Err(v["erro"]["codigo"]
-                    .as_str()
-                    .unwrap_or("sessao.resume_recusado")
-                    .to_owned()),
-                Err(e) => Err(e.codigo),
-            };
-
-            match def_ok {
-                Ok(()) => {
-                    let ent_delta = EntradaHandoff {
-                        tipo: TipoHandoff::Delta,
-                        agente_origem: provedor_antes.clone(),
-                        modelo_origem: sess_old["modelo"].as_str().map(str::to_owned),
-                        agente_destino: agente_destino.to_owned(),
-                        modelo_destino: modelo_efetivo_final.clone(),
-                        motivo: motivo.to_owned(),
-                        pasta: sess_old["pasta"].as_str().map(str::to_owned),
-                        branch: sess_old["branch"].as_str().map(str::to_owned),
-                        modo_canonico: modo_canonico.as_str().to_owned(),
-                        modo_efetivo: modo_efetivo.as_str().to_owned(),
-                        rebaixou_modo,
-                        orcamento_tokens: orcamento,
-                        max_bytes: srv.cfg.limites.texto_bytes,
-                        ultimo_evento_id_destino: ult_ev_hib.max(0) as u64,
-                        pedido_inicial_fallback: None,
-                        fila_pendente: fila_pendente.clone(),
-                    };
-                    let res_delta = handoff::montar_handoff(&ent_delta, &eventos);
-                    let d_env = json!({
-                        "sessao": sid_hib,
-                        "texto": res_delta.texto,
-                        "origem": origem_handoff,
-                    });
+                // Se a sessão hibernada estava com fila parada, tenta soltar via `fila.soltar`
+                // antes de enviar delta (`agentes_limites.rs:5439-5442`). Se a fila seguir parada
+                // ou `fila.soltar` falhar, cai no fallback limpo para sessão nova.
+                let fila_ok = if s_hib["fila"]["parada"].as_bool() == Some(true) {
                     match encaminhar_no(
                         srv,
                         &no_id,
-                        "sessao.enviar",
-                        d_env,
-                        Duration::from_secs(srv.cfg.prazo_comando_s.min(20)),
+                        "fila.soltar",
+                        json!({ "sessao": sid_hib, "automatico": true }),
+                        Duration::from_secs(srv.cfg.prazo_comando_s.min(10)),
                     )
                     .await
                     {
-                        Ok(CmdRes::Resposta(v)) if v["ok"] == true => {
-                            retomou_sessao = true;
-                            nova_sessao = sid_hib;
-                            handoff_usado = Some(res_delta);
+                        Ok(CmdRes::Resposta(ref v))
+                            if v["ok"] == true
+                                && !crate::agentes_limites::fila_seguiu_parada(&v["resultado"]) =>
+                        {
+                            Ok(())
                         }
-                        Ok(CmdRes::EmAndamento { .. }) => {
-                            retomou_sessao = true;
-                            nova_sessao = sid_hib;
-                            handoff_usado = Some(res_delta);
+                        Ok(CmdRes::EmAndamento { .. }) => Ok(()),
+                        _ => Err("sessao_hibernada_fila_parada".to_owned()),
+                    }
+                } else {
+                    Ok(())
+                };
+
+                let def_ok = match fila_ok {
+                    Ok(()) => {
+                        // Aplica modo canônico/efetivo + modelo/esforço na sessão hibernada antes do delta.
+                        let mut d_def = json!({
+                            "sessao": sid_hib,
+                            "modo": { "classe": modo_efetivo.as_str() },
+                        });
+                        if let Some(m) = modelo_req {
+                            d_def["modelo"] = json!(m);
                         }
-                        Ok(CmdRes::Resposta(v)) => {
-                            let cod = v["erro"]["codigo"]
+                        if let Some(ref ef) = esforco_norm {
+                            d_def["esforco"] = json!(ef);
+                        }
+                        match encaminhar_no(
+                            srv,
+                            &no_id,
+                            "sessao.definir",
+                            d_def,
+                            Duration::from_secs(srv.cfg.prazo_comando_s.min(15)),
+                        )
+                        .await
+                        {
+                            Ok(CmdRes::Resposta(v)) if v["ok"] == true => {
+                                if modelo_efetivo_final.is_none() {
+                                    modelo_efetivo_final =
+                                        v["resultado"]["modelo"].as_str().map(str::to_owned);
+                                }
+                                if esforco_efetivo_final.is_none() {
+                                    esforco_efetivo_final =
+                                        v["resultado"]["esforco"].as_str().map(str::to_owned);
+                                }
+                                if let Some(m_real) = v["resultado"].get("modo").and_then(|m| {
+                                    crate::nucleo::despachante::classe_do_modo_valor(
+                                        m,
+                                        agente_destino,
+                                    )
+                                }) {
+                                    modo_efetivo_final = m_real;
+                                    rebaixou_modo_final = modo_efetivo_final != modo_canonico;
+                                }
+                                Ok(())
+                            }
+                            Ok(CmdRes::EmAndamento { .. }) => Ok(()),
+                            Ok(CmdRes::Resposta(v)) => Err(v["erro"]["codigo"]
                                 .as_str()
-                                .unwrap_or("sessao.resume_falhou")
-                                .to_owned();
-                            motivo_fallback = Some(cod);
-                            marcar_sessao_thread_fechada(pool, &th.thread_id, &sid_hib).await;
-                        }
-                        Err(e) => {
-                            motivo_fallback = Some(e.codigo);
-                            marcar_sessao_thread_fechada(pool, &th.thread_id, &sid_hib).await;
+                                .unwrap_or("sessao.resume_recusado")
+                                .to_owned()),
+                            Err(e) => Err(e.codigo),
                         }
                     }
-                }
-                Err(cod) => {
-                    motivo_fallback = Some(cod);
-                    marcar_sessao_thread_fechada(pool, &th.thread_id, &sid_hib).await;
+                    Err(cod) => Err(cod),
+                };
+
+                match def_ok {
+                    Ok(()) => {
+                        let ent_delta = EntradaHandoff {
+                            tipo: TipoHandoff::Delta,
+                            agente_origem: provedor_antes.clone(),
+                            modelo_origem: sess_old["modelo"].as_str().map(str::to_owned),
+                            agente_destino: agente_destino.to_owned(),
+                            modelo_destino: modelo_efetivo_final.clone(),
+                            motivo: motivo.to_owned(),
+                            pasta: sess_old["pasta"].as_str().map(str::to_owned),
+                            branch: sess_old["branch"].as_str().map(str::to_owned),
+                            modo_canonico: modo_canonico.as_str().to_owned(),
+                            modo_efetivo: modo_efetivo_final.as_str().to_owned(),
+                            rebaixou_modo: rebaixou_modo_final,
+                            orcamento_tokens: orcamento,
+                            max_bytes: srv.cfg.limites.texto_bytes,
+                            ultimo_evento_id_destino: ult_ev_hib.max(0) as u64,
+                            pedido_inicial_fallback: None,
+                            fila_pendente: fila_pendente.clone(),
+                        };
+                        let res_delta = handoff::montar_handoff(&ent_delta, &eventos);
+                        let d_env = json!({
+                            "sessao": sid_hib,
+                            "texto": res_delta.texto,
+                            "origem": origem_handoff,
+                        });
+                        match encaminhar_no(
+                            srv,
+                            &no_id,
+                            "sessao.enviar",
+                            d_env,
+                            Duration::from_secs(srv.cfg.prazo_comando_s.min(20)),
+                        )
+                        .await
+                        {
+                            Ok(CmdRes::Resposta(v)) if v["ok"] == true => {
+                                if api::guardado_em_fila_parada(&v) {
+                                    if let Some(ult_antes) = retomada_erro {
+                                        reverter_retomada_erro_hibernada(
+                                            srv, &no_id, &sid_hib, ult_antes,
+                                        );
+                                    }
+                                    motivo_fallback =
+                                        Some("sessao_hibernada_fila_parada".to_owned());
+                                    marcar_sessao_thread_fechada(pool, &th.thread_id, &sid_hib)
+                                        .await;
+                                } else {
+                                    retomou_sessao = true;
+                                    nova_sessao = sid_hib;
+                                    handoff_usado = Some(res_delta);
+                                }
+                            }
+                            Ok(CmdRes::EmAndamento { .. }) => {
+                                retomou_sessao = true;
+                                nova_sessao = sid_hib;
+                                handoff_usado = Some(res_delta);
+                            }
+                            Ok(CmdRes::Resposta(v)) => {
+                                if let Some(ult_antes) = retomada_erro {
+                                    reverter_retomada_erro_hibernada(
+                                        srv, &no_id, &sid_hib, ult_antes,
+                                    );
+                                }
+                                let cod = v["erro"]["codigo"]
+                                    .as_str()
+                                    .unwrap_or("sessao.resume_falhou")
+                                    .to_owned();
+                                motivo_fallback = Some(cod);
+                                marcar_sessao_thread_fechada(pool, &th.thread_id, &sid_hib).await;
+                            }
+                            Err(e) => {
+                                if let Some(ult_antes) = retomada_erro {
+                                    reverter_retomada_erro_hibernada(
+                                        srv, &no_id, &sid_hib, ult_antes,
+                                    );
+                                }
+                                motivo_fallback = Some(e.codigo);
+                                marcar_sessao_thread_fechada(pool, &th.thread_id, &sid_hib).await;
+                            }
+                        }
+                    }
+                    Err(cod) => {
+                        if let Some(ult_antes) = retomada_erro {
+                            reverter_retomada_erro_hibernada(srv, &no_id, &sid_hib, ult_antes);
+                        }
+                        motivo_fallback = Some(cod);
+                        marcar_sessao_thread_fechada(pool, &th.thread_id, &sid_hib).await;
+                    }
                 }
             }
-        } else {
-            motivo_fallback = Some("sessao_hibernada_indisponivel".to_owned());
-            marcar_sessao_thread_fechada(pool, &th.thread_id, &sid_hib).await;
+            Err(motivo_recusa) => {
+                motivo_fallback = Some(motivo_recusa.to_owned());
+                marcar_sessao_thread_fechada(pool, &th.thread_id, &sid_hib).await;
+            }
         }
     }
 
@@ -2108,6 +2202,10 @@ async fn executar_troca_imediata_travada(
     let handoff_final = if let Some(h) = handoff_usado {
         h
     } else {
+        modo_efetivo_final = modo_efetivo;
+        rebaixou_modo_final = rebaixou_modo;
+        modo_rebaixado_no = None;
+
         let ent_nova = EntradaHandoff {
             tipo: TipoHandoff::Nova,
             agente_origem: provedor_antes.clone(),
@@ -2128,12 +2226,22 @@ async fn executar_troca_imediata_travada(
         };
         let res_nova = handoff::montar_handoff(&ent_nova, &eventos);
 
+        // Em troca iniciada por pessoa dona (não rotina), preserva o `Ator` humano real e
+        // `origem: "pessoa"` para não acionar falsos bloqueios de serviço/Trava 3 em sessões
+        // filhas (`sessao_mae`) elevadas explicitamente pela pessoa dona.
+        let troca_humana = ator.humano() && !serve_rotina;
+        let origem_abertura = if troca_humana {
+            "pessoa"
+        } else {
+            origem_handoff
+        };
+
         let mut d_abrir = json!({
             "agente": agente_destino,
             "modo": { "classe": modo_efetivo.as_str() },
             "primeiro_pedido": {
                 "texto": res_nova.texto,
-                "origem": origem_handoff,
+                "origem": origem_abertura,
             },
         });
         if let Some(m) = modelo_req {
@@ -2177,15 +2285,29 @@ async fn executar_troca_imediata_travada(
             h_abrir.insert("idempotency-key", hv);
         }
 
-        let resp = api::abrir_sessao_interna_servidor(
-            Arc::clone(srv),
-            &ator.pessoa,
-            h_abrir,
-            no_id.clone(),
-            d_abrir,
-            conta_destino.as_deref(),
-        )
-        .await?;
+        let resp = if troca_humana {
+            if let Some(ref cid) = conta_destino {
+                d_abrir["conta_id"] = json!(cid);
+            }
+            api::abrir_sessao_com(
+                Arc::clone(srv),
+                ator.clone(),
+                h_abrir,
+                no_id.clone(),
+                d_abrir,
+            )
+            .await?
+        } else {
+            api::abrir_sessao_interna_servidor(
+                Arc::clone(srv),
+                &ator.pessoa,
+                h_abrir,
+                no_id.clone(),
+                d_abrir,
+                conta_destino.as_deref(),
+            )
+            .await?
+        };
 
         let status_r = resp.status();
         let corpo_bytes = axum::body::to_bytes(resp.into_body(), 131_072)
@@ -2216,6 +2338,29 @@ async fn executar_troca_imediata_travada(
         if esforco_efetivo_final.is_none() {
             esforco_efetivo_final = val_r["resultado"]["esforco"].as_str().map(str::to_owned);
         }
+
+        // Consistência estrita: adota o modo efetivo realmente aplicado na abertura pelo nó/travas
+        // (evita gravar `modo_efetivo` otimista caso Trava 2/3 ou política tenha rebaixado).
+        let sess_nova_gravada = srv.banco.ler::<Value>(SESSOES, &sid_nova).ok().flatten();
+        let modo_aplicado_no = val_r["resultado"]
+            .get("modo")
+            .and_then(|m| crate::nucleo::despachante::classe_do_modo_valor(m, agente_destino))
+            .or_else(|| sess_nova_gravada.as_ref().and_then(classe_modo_da_sessao));
+        if let Some(m_real) = modo_aplicado_no {
+            modo_efetivo_final = m_real;
+            rebaixou_modo_final = modo_efetivo_final != modo_canonico;
+        }
+        modo_rebaixado_no = val_r["resultado"]
+            .get("modo_rebaixado")
+            .filter(|v| v.is_object())
+            .cloned()
+            .or_else(|| {
+                sess_nova_gravada
+                    .as_ref()
+                    .and_then(|s| s.get("modo_rebaixado"))
+                    .filter(|v| v.is_object())
+                    .cloned()
+            });
 
         if let Some(ref cid) = conta_destino {
             let _ = registrar_conta_da_conversa(
@@ -2311,18 +2456,20 @@ async fn executar_troca_imediata_travada(
         .filter(|m| !m.is_empty() && *m != nova_sessao.as_str())
         .map(ToOwned::to_owned);
     let del_herdada: Option<Value> = sess_old.get("delegacao").filter(|v| v.is_object()).cloned();
-    let modo_reb_reg = if rebaixou_modo {
-        registro_rebaixamento(modo_canonico, modo_efetivo, agente_destino)
-    } else {
-        None
-    };
+    let modo_reb_reg = modo_rebaixado_no.or_else(|| {
+        if rebaixou_modo_final {
+            registro_rebaixamento(modo_canonico, modo_efetivo_final, agente_destino)
+        } else {
+            None
+        }
+    });
 
     {
         let sid_old = sessao_anterior.to_owned();
         let sid_new = nova_sessao.clone();
         let tid = th.thread_id.clone();
         let modo_can_s = modo_canonico.as_str().to_owned();
-        let modo_ef_s = modo_efetivo.as_str().to_owned();
+        let modo_ef_s = modo_efetivo_final.as_str().to_owned();
         let mod_final = modelo_efetivo_final.clone();
         let esf_final = esforco_efetivo_final.clone();
         let fila_toda = handoff_final.total_omitidos == 0;
@@ -2411,6 +2558,16 @@ async fn executar_troca_imediata_travada(
     crate::equipe::notificar_atualizacao(srv, &ator.pessoa, &nova_sessao);
 
     // 8. Emite evento sintético `thread.troca_aplicada` (persistido + SSE ao vivo).
+    let handoff_obj = json!({
+        "tipo": handoff_final.tipo.as_str(),
+        "tokens": handoff_final.tokens,
+        "resumo_curto": handoff_final.resumo_curto,
+        "camadas": handoff_final.camadas,
+    });
+    let ultimo_ev_nova = srv.banco.ultimo_evento_da_sessao(&nova_sessao).unwrap_or(0);
+    let ultimo_ev_eventos = eventos.iter().map(|e| e.evento_id).max().unwrap_or(0);
+    let ultimo_ev_conhecido = ultimo_ev_ant.max(ultimo_ev_nova).max(ultimo_ev_eventos);
+
     let dados_ev = json!({
         "thread_id": th.thread_id,
         "de": {
@@ -2429,17 +2586,13 @@ async fn executar_troca_imediata_travada(
         "retomou_sessao": retomou_sessao,
         "motivo_fallback": motivo_fallback,
         "modo_canonico": modo_canonico.as_str(),
-        "modo_efetivo": modo_efetivo.as_str(),
-        "rebaixou_modo": rebaixou_modo,
+        "modo_efetivo": modo_efetivo_final.as_str(),
+        "rebaixou_modo": rebaixou_modo_final,
         "epoca_troca": nova_epoca,
-        "handoff": {
-            "tipo": handoff_final.tipo.as_str(),
-            "tokens": handoff_final.tokens,
-            "resumo_curto": handoff_final.resumo_curto,
-            "camadas": handoff_final.camadas,
-        },
+        "ultimo_evento_id": ultimo_ev_conhecido,
+        "handoff": handoff_obj.clone(),
     });
-    let _ = emitir_evento_thread(
+    let ev_troca_id = emitir_evento_thread(
         srv,
         &nova_sessao,
         &no_id,
@@ -2448,6 +2601,7 @@ async fn executar_troca_imediata_travada(
         "thread.troca_aplicada",
         dados_ev,
     );
+    let ultimo_ev_final = ev_troca_id.unwrap_or(0).max(ultimo_ev_conhecido);
 
     Ok(json!({
         "situacao": "trocada",
@@ -2458,13 +2612,82 @@ async fn executar_troca_imediata_travada(
         "modelo": modelo_efetivo_final,
         "esforco": esforco_efetivo_final,
         "modo_canonico": modo_canonico.as_str(),
-        "modo_efetivo": modo_efetivo.as_str(),
-        "rebaixou_modo": rebaixou_modo,
+        "modo_efetivo": modo_efetivo_final.as_str(),
+        "rebaixou_modo": rebaixou_modo_final,
         "retomou_sessao": retomou_sessao,
         "motivo_fallback": motivo_fallback,
         "handoff_tokens": handoff_final.tokens,
+        "handoff": handoff_obj,
+        "ultimo_evento_id": ultimo_ev_final,
         "epoca_troca": nova_epoca,
     }))
+}
+
+fn sessao_hibernada_elegivel(srv: &Srv, sid: &str, no_id: &str) -> Result<Value, &'static str> {
+    let Some(s) = srv.banco.ler::<Value>(SESSOES, sid).ok().flatten() else {
+        return Err("sessao_hibernada_indisponivel");
+    };
+    if s["no"].as_str() != Some(no_id) || s["estado"].as_str() == Some("fechada") {
+        return Err("sessao_hibernada_indisponivel");
+    }
+    if s["estado"].as_str() == Some("parada_no_limite") {
+        return Err("sessao_hibernada_parada_no_limite");
+    }
+    Ok(s)
+}
+
+/// Limpa `estado = "erro"` para `"livre"` antes de retomar uma sessão hibernada, permitindo que
+/// `ferramentas::emitir` (`credencial.emitir`) aceite reemissão MCP durante a reabertura.
+fn preparar_retomada_erro_hibernada(
+    srv: &Srv,
+    no_id: &str,
+    pessoa: &str,
+    sid: &str,
+) -> Option<Option<Value>> {
+    let s_tx = sid.to_owned();
+    let no_tx = no_id.to_owned();
+    let dono_tx = pessoa.to_owned();
+    srv.banco
+        .transacao(move |tx| {
+            let Some(mut cur) = banco::ler::<Value>(tx, SESSOES, &s_tx)? else {
+                return Ok(None);
+            };
+            if cur["no"].as_str() != Some(no_tx.as_str())
+                || cur["dono_sessao"].as_str() != Some(dono_tx.as_str())
+                || cur["estado"].as_str() != Some("erro")
+            {
+                return Ok(None);
+            }
+            let ultimo_evento_antes = cur.get("ultimo_evento_id").cloned();
+            cur["estado"] = json!("livre");
+            banco::gravar(tx, SESSOES, &s_tx, &cur)?;
+            Ok(Some(ultimo_evento_antes))
+        })
+        .ok()
+        .flatten()
+}
+
+fn reverter_retomada_erro_hibernada(
+    srv: &Srv,
+    no_id: &str,
+    sid: &str,
+    ultimo_evento_antes: Option<Value>,
+) {
+    let s_tx = sid.to_owned();
+    let no_tx = no_id.to_owned();
+    let _ = srv.banco.transacao(move |tx| {
+        let Some(mut cur) = banco::ler::<Value>(tx, SESSOES, &s_tx)? else {
+            return Ok(());
+        };
+        if cur["no"].as_str() == Some(no_tx.as_str())
+            && cur["estado"].as_str() == Some("livre")
+            && cur.get("ultimo_evento_id") == ultimo_evento_antes.as_ref()
+        {
+            cur["estado"] = json!("erro");
+            banco::gravar(tx, SESSOES, &s_tx, &cur)?;
+        }
+        Ok(())
+    });
 }
 
 async fn marcar_sessao_thread_fechada(pool: &SqlitePool, thread_id: &str, sessao_id: &str) {

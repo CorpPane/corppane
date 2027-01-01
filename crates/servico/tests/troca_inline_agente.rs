@@ -38,6 +38,7 @@ use z14_comum::abrir_dominio;
 
 const ORIGEM_OK: &str = "https://tela.exemplo";
 const TOK_ANA: &str = "tok-ti-ana-0123456789abcdef";
+const TOK_SRV: &str = "tok-ti-srv-0123456789abcdef";
 const HASH_SENHA_DEMO: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g";
 
 struct Resp {
@@ -122,13 +123,23 @@ async fn req_raw(
     Resp { status, corpo }
 }
 
-async fn req_acao(porta: u16, metodo: &str, caminho: &str, corpo: Option<&Value>) -> Resp {
+async fn req_acao_com(
+    porta: u16,
+    metodo: &str,
+    caminho: &str,
+    tok: &str,
+    corpo: Option<&Value>,
+) -> Resp {
     let idem = util::novo_id("idk").unwrap();
     let mut hdrs = vec![("X-Nucleo-Acao", "1")];
     if metodo != "GET" {
         hdrs.push(("Idempotency-Key", idem.as_str()));
     }
-    req_raw(porta, metodo, caminho, TOK_ANA, &hdrs, corpo).await
+    req_raw(porta, metodo, caminho, tok, &hdrs, corpo).await
+}
+
+async fn req_acao(porta: u16, metodo: &str, caminho: &str, corpo: Option<&Value>) -> Resp {
+    req_acao_com(porta, metodo, caminho, TOK_ANA, corpo).await
 }
 
 struct Ambiente {
@@ -167,14 +178,24 @@ impl Ambiente {
             validade_codigo_s: 600,
             prazo_comando_s: 15,
             prazo_abrir_s: 30,
-            token: vec![Token {
-                resumo: format!("sha256:{}", sha256_hex(TOK_ANA)),
-                pessoa: "ana@exemplo.com".to_owned(),
-                nome: "Ana".to_owned(),
-                papel: Papel::Usuario,
-                tipo_ator: TipoAtor::Pessoa,
-                escopos: Vec::new(),
-            }],
+            token: vec![
+                Token {
+                    resumo: format!("sha256:{}", sha256_hex(TOK_ANA)),
+                    pessoa: "ana@exemplo.com".to_owned(),
+                    nome: "Ana".to_owned(),
+                    papel: Papel::Usuario,
+                    tipo_ator: TipoAtor::Pessoa,
+                    escopos: Vec::new(),
+                },
+                Token {
+                    resumo: format!("sha256:{}", sha256_hex(TOK_SRV)),
+                    pessoa: "ana@exemplo.com".to_owned(),
+                    nome: "Servico Ana".to_owned(),
+                    papel: Papel::Usuario,
+                    tipo_ator: TipoAtor::Servico,
+                    escopos: Vec::new(),
+                },
+            ],
             origens_permitidas: vec![ORIGEM_OK.to_owned()],
             limites: Limites {
                 escritas_por_minuto: 500,
@@ -1084,4 +1105,617 @@ async fn anti_split_brain_hibernada_nunca_acorda_e_envio_roteia_para_ativa() {
             .any(|c| c["nome"] == "sessao.enviar" && c["dados"]["sessao"] == "s-asb-cl"),
         "nunca deve enviar para sessão hibernada: {cmds:?}"
     );
+}
+
+#[tokio::test]
+async fn contrato_sse_http_expoe_ultimo_evento_id_e_handoff() {
+    let amb = Ambiente::novo().await;
+    let _log = amb
+        .registrar_no("no-ti-7", agentes_no_padrao(), |nome, dados| match nome {
+            "sessao.abrir" => json!({
+                "sessao": "s-c1-codex",
+                "agente": dados["agente"],
+                "modelo": dados.get("modelo").cloned().unwrap_or(json!("gpt-5.4")),
+                "esforco": dados.get("esforco").cloned().unwrap_or(json!("medium")),
+            }),
+            "sessao.definir" => json!({
+                "sessao": dados["sessao"],
+                "modelo": dados.get("modelo").cloned().unwrap_or(json!("claude-sonnet-4-6")),
+                "esforco": dados.get("esforco").cloned().unwrap_or(json!("high")),
+            }),
+            "sessao.enviar" => json!({ "sessao": dados["sessao"], "aceito": true }),
+            _ => json!({}),
+        })
+        .await;
+
+    amb.semear_sessao("s-c1-cl", "no-ti-7", "claude", "aceita_edicoes");
+    amb.emitir_evento(
+        "no-ti-7",
+        json!({
+            "sessao": "s-c1-cl",
+            "nome": "turno.inicio",
+            "dados": { "turno": "t1", "origem": "pessoa", "pedido": { "texto": "PEDIDO_CONTRATO_SSE" } }
+        }),
+    )
+    .await;
+    amb.emitir_evento(
+        "no-ti-7",
+        json!({
+            "sessao": "s-c1-cl",
+            "nome": "turno.fim",
+            "dados": { "turno": "t1", "motivo": "fim" }
+        }),
+    )
+    .await;
+
+    // 1. Troca para nova sessão: HTTP 200 e `thread.troca_aplicada` trazem `ultimo_evento_id` e `handoff`.
+    let r1 = req_acao(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-c1-cl/trocar-agente",
+        Some(&json!({ "agente": "codex", "modelo": "gpt-5.4" })),
+    )
+    .await;
+    assert_eq!(r1.status, 200, "{}", String::from_utf8_lossy(&r1.corpo));
+    let res1 = r1.json()["resultado"].clone();
+    let ult1 = res1["ultimo_evento_id"].as_u64().unwrap_or(0);
+    assert!(
+        ult1 > 0,
+        "HTTP 200 deve retornar ultimo_evento_id > 0: {res1}"
+    );
+    assert_eq!(res1["handoff"]["tipo"], "nova");
+    assert_eq!(res1["handoff"]["tokens"], res1["handoff_tokens"]);
+    assert!(
+        res1["handoff"]["resumo_curto"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        res1["handoff"]["camadas"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+
+    let r_ev1 = req_raw(
+        amb.porta,
+        "GET",
+        "/api/v1/sessoes/s-c1-codex/eventos",
+        TOK_ANA,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(r_ev1.status, 200);
+    let evs1 = r_ev1.json()["eventos"].as_array().unwrap().clone();
+    let ev_t1 = evs1
+        .iter()
+        .find(|e| e["nome"] == "thread.troca_aplicada")
+        .expect("evento thread.troca_aplicada deve existir");
+    assert_eq!(
+        ev_t1["evento_id"].as_u64(),
+        Some(ult1),
+        "ultimo_evento_id HTTP 200 deve refletir ev_id monotônico de thread.troca_aplicada"
+    );
+    assert!(
+        ev_t1["dados"]["ultimo_evento_id"].as_u64().unwrap_or(0) > 0,
+        "dados de thread.troca_aplicada deve incluir ultimo_evento_id: {ev_t1}"
+    );
+    assert_eq!(ev_t1["dados"]["handoff"], res1["handoff"]);
+
+    // 2. Emite evento no codex e volta para claude (retomada delta): cursor avança monotonicamente.
+    amb.emitir_evento(
+        "no-ti-7",
+        json!({
+            "sessao": "s-c1-codex",
+            "nome": "turno.inicio",
+            "dados": { "turno": "t2", "origem": "pessoa", "pedido": { "texto": "DELTA_CONTRATO_2" } }
+        }),
+    )
+    .await;
+    amb.emitir_evento(
+        "no-ti-7",
+        json!({
+            "sessao": "s-c1-codex",
+            "nome": "turno.fim",
+            "dados": { "turno": "t2", "motivo": "fim" }
+        }),
+    )
+    .await;
+
+    let r2 = req_acao(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-c1-codex/trocar-agente",
+        Some(&json!({ "agente": "claude", "modelo": "claude-sonnet-4-6" })),
+    )
+    .await;
+    assert_eq!(r2.status, 200, "{}", String::from_utf8_lossy(&r2.corpo));
+    let res2 = r2.json()["resultado"].clone();
+    let ult2 = res2["ultimo_evento_id"].as_u64().unwrap_or(0);
+    assert!(
+        ult2 > ult1,
+        "cursor ultimo_evento_id deve avançar: {ult2} > {ult1}"
+    );
+    assert_eq!(res2["retomou_sessao"], true);
+    assert_eq!(res2["handoff"]["tipo"], "delta");
+    assert_eq!(res2["handoff"]["tokens"], res2["handoff_tokens"]);
+}
+
+#[tokio::test]
+async fn retomada_hibernada_trata_parada_no_limite_fila_parada_e_erro() {
+    let amb = Ambiente::novo().await;
+    let contador = Arc::new(AtomicUsize::new(0));
+    let cont_c = contador.clone();
+    let srv_ref = Arc::clone(&amb.srv);
+    let estado_durante_envio_erro = Arc::new(Mutex::new(Option::<String>::None));
+    let estado_durante_c = estado_durante_envio_erro.clone();
+
+    let log = amb
+        .registrar_no(
+            "no-ti-8",
+            agentes_no_padrao(),
+            move |nome, dados| match nome {
+                "sessao.abrir" => {
+                    let n = cont_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    json!({
+                        "sessao": format!("s-r8-{}-{n}", dados["agente"].as_str().unwrap_or("ag")),
+                        "agente": dados["agente"],
+                    })
+                }
+                "fila.soltar" => json!({ "retomou": true }),
+                "sessao.definir" => json!({ "sessao": dados["sessao"] }),
+                "sessao.enviar" => {
+                    let sid = dados["sessao"].as_str().unwrap_or_default();
+                    if sid == "s-r8-fila-cl" {
+                        // Nó manteve o delta retido em fila parada -> deve acionar fallback.
+                        json!({ "situacao": "na_fila", "motivo_espera": "parada" })
+                    } else if sid == "s-r8-err-cl" {
+                        // Confere que `estado = "erro"` já foi transicionado para `"livre"` antes do
+                        // envio ao nó (permitindo `credencial.emitir` em `ferramentas.rs:313-315`).
+                        let est = srv_ref
+                            .banco
+                            .ler::<Value>(SESSOES, sid)
+                            .ok()
+                            .flatten()
+                            .and_then(|s| s["estado"].as_str().map(str::to_owned));
+                        *estado_durante_c.lock().unwrap() = est;
+                        json!({ "sessao": sid, "aceito": true })
+                    } else if sid == "s-r8-err-park-cl" {
+                        json!({ "situacao": "na_fila", "motivo_espera": "parada" })
+                    } else {
+                        json!({ "sessao": sid, "aceito": true })
+                    }
+                }
+                _ => json!({}),
+            },
+        )
+        .await;
+
+    // --- Cenário A: hibernada em `parada_no_limite` não é retomada e cai no fallback limpo ---
+    amb.semear_sessao("s-r8-lim-cl", "no-ti-8", "claude", "aceita_edicoes");
+    let r_a1 = req_acao(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-r8-lim-cl/trocar-agente",
+        Some(&json!({ "agente": "codex" })),
+    )
+    .await;
+    assert_eq!(r_a1.status, 200);
+    let sid_a_cx = r_a1.json()["resultado"]["sessao_ativa"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut s_lim = amb
+        .srv
+        .banco
+        .ler::<Value>(SESSOES, "s-r8-lim-cl")
+        .unwrap()
+        .unwrap();
+    s_lim["estado"] = json!("parada_no_limite");
+    amb.srv
+        .banco
+        .gravar(SESSOES, "s-r8-lim-cl", &s_lim)
+        .unwrap();
+
+    // Catálogo não anuncia retomada para hibernada em `parada_no_limite`.
+    let r_cat = req_raw(
+        amb.porta,
+        "GET",
+        &format!("/api/v1/sessoes/{sid_a_cx}/agentes"),
+        TOK_ANA,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(r_cat.status, 200);
+    let p_cl = r_cat.json()["provedores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["agente"] == "claude")
+        .unwrap()
+        .clone();
+    assert_eq!(p_cl["retoma_sessao"], false);
+
+    log.lock().unwrap().clear();
+    let r_a2 = req_acao(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/sessoes/{sid_a_cx}/trocar-agente"),
+        Some(&json!({ "agente": "claude" })),
+    )
+    .await;
+    assert_eq!(r_a2.status, 200, "{}", String::from_utf8_lossy(&r_a2.corpo));
+    let res_a2 = r_a2.json()["resultado"].clone();
+    assert_eq!(res_a2["retomou_sessao"], false);
+    assert_eq!(
+        res_a2["motivo_fallback"],
+        "sessao_hibernada_parada_no_limite"
+    );
+    assert_ne!(res_a2["sessao_ativa"], "s-r8-lim-cl");
+    assert!(
+        !log.lock()
+            .unwrap()
+            .iter()
+            .any(|c| c["nome"] == "sessao.enviar" && c["dados"]["sessao"] == "s-r8-lim-cl"),
+        "não deve enviar delta para hibernada parada_no_limite"
+    );
+
+    // --- Cenário B: hibernada com `fila.parada=true` chama `fila.soltar` e detecta `guardado_em_fila_parada` ---
+    amb.semear_sessao("s-r8-fila-cl", "no-ti-8", "claude", "aceita_edicoes");
+    let r_b1 = req_acao(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-r8-fila-cl/trocar-agente",
+        Some(&json!({ "agente": "codex" })),
+    )
+    .await;
+    assert_eq!(r_b1.status, 200);
+    let sid_b_cx = r_b1.json()["resultado"]["sessao_ativa"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut s_fila = amb
+        .srv
+        .banco
+        .ler::<Value>(SESSOES, "s-r8-fila-cl")
+        .unwrap()
+        .unwrap();
+    s_fila["fila"] = json!({ "parada": true, "parada_por": "queda", "itens": [] });
+    amb.srv
+        .banco
+        .gravar(SESSOES, "s-r8-fila-cl", &s_fila)
+        .unwrap();
+
+    log.lock().unwrap().clear();
+    let r_b2 = req_acao(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/sessoes/{sid_b_cx}/trocar-agente"),
+        Some(&json!({ "agente": "claude" })),
+    )
+    .await;
+    assert_eq!(r_b2.status, 200, "{}", String::from_utf8_lossy(&r_b2.corpo));
+    let res_b2 = r_b2.json()["resultado"].clone();
+    assert_eq!(res_b2["retomou_sessao"], false);
+    assert_eq!(res_b2["motivo_fallback"], "sessao_hibernada_fila_parada");
+    assert_ne!(res_b2["sessao_ativa"], "s-r8-fila-cl");
+    assert!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .any(|c| c["nome"] == "fila.soltar" && c["dados"]["sessao"] == "s-r8-fila-cl"),
+        "deve chamar fila.soltar antes de enviar delta para hibernada com fila parada"
+    );
+
+    // --- Cenário C: hibernada em `estado == "erro"` limpa para `"livre"` antes de `sessao.enviar` ---
+    amb.semear_sessao("s-r8-err-cl", "no-ti-8", "claude", "aceita_edicoes");
+    let r_c1 = req_acao(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-r8-err-cl/trocar-agente",
+        Some(&json!({ "agente": "codex" })),
+    )
+    .await;
+    assert_eq!(r_c1.status, 200);
+    let sid_c_cx = r_c1.json()["resultado"]["sessao_ativa"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut s_err = amb
+        .srv
+        .banco
+        .ler::<Value>(SESSOES, "s-r8-err-cl")
+        .unwrap()
+        .unwrap();
+    s_err["estado"] = json!("erro");
+    amb.srv
+        .banco
+        .gravar(SESSOES, "s-r8-err-cl", &s_err)
+        .unwrap();
+
+    let r_c2 = req_acao(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/sessoes/{sid_c_cx}/trocar-agente"),
+        Some(&json!({ "agente": "claude" })),
+    )
+    .await;
+    assert_eq!(r_c2.status, 200, "{}", String::from_utf8_lossy(&r_c2.corpo));
+    let res_c2 = r_c2.json()["resultado"].clone();
+    assert_eq!(res_c2["retomou_sessao"], true);
+    assert_eq!(res_c2["sessao_ativa"], "s-r8-err-cl");
+    assert_eq!(
+        estado_durante_envio_erro.lock().unwrap().as_deref(),
+        Some("livre"),
+        "SESSOES[sid].estado deve ser transicionado para livre antes de sessao.enviar para liberar credencial.emitir"
+    );
+
+    // --- Cenário D: se a retomada de hibernada em `erro` cair em `guardado_em_fila_parada`, reverte `estado` para `"erro"` ---
+    amb.semear_sessao("s-r8-err-park-cl", "no-ti-8", "claude", "aceita_edicoes");
+    let r_d1 = req_acao(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-r8-err-park-cl/trocar-agente",
+        Some(&json!({ "agente": "codex" })),
+    )
+    .await;
+    assert_eq!(r_d1.status, 200);
+    let sid_d_cx = r_d1.json()["resultado"]["sessao_ativa"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut s_err_p = amb
+        .srv
+        .banco
+        .ler::<Value>(SESSOES, "s-r8-err-park-cl")
+        .unwrap()
+        .unwrap();
+    s_err_p["estado"] = json!("erro");
+    amb.srv
+        .banco
+        .gravar(SESSOES, "s-r8-err-park-cl", &s_err_p)
+        .unwrap();
+
+    let r_d2 = req_acao(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/sessoes/{sid_d_cx}/trocar-agente"),
+        Some(&json!({ "agente": "claude" })),
+    )
+    .await;
+    assert_eq!(r_d2.status, 200);
+    assert_eq!(r_d2.json()["resultado"]["retomou_sessao"], false);
+    assert_eq!(
+        r_d2.json()["resultado"]["motivo_fallback"],
+        "sessao_hibernada_fila_parada"
+    );
+    let s_pos = amb
+        .srv
+        .banco
+        .ler::<Value>(SESSOES, "s-r8-err-park-cl")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        s_pos["estado"], "erro",
+        "estado da hibernada deve ser revertido para erro se retomada cair em fila parada"
+    );
+}
+
+#[tokio::test]
+async fn troca_humana_sessao_filha_preserva_ator_e_consistencia_de_modo() {
+    let amb = Ambiente::novo().await;
+    let contador = Arc::new(AtomicUsize::new(0));
+    let cont_c = contador.clone();
+    let log = amb
+        .registrar_no(
+            "no-ti-9",
+            agentes_no_padrao(),
+            move |nome, dados| match nome {
+                "sessao.abrir" => {
+                    let n = cont_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    json!({
+                        "sessao": format!("s-filha-nova-{n}"),
+                        "agente": dados["agente"],
+                        "modo": dados.get("modo").cloned().unwrap_or(Value::Null),
+                    })
+                }
+                _ => json!({}),
+            },
+        )
+        .await;
+
+    // Mãe M em `pergunta_sempre`.
+    amb.semear_sessao("s-mae-9", "no-ti-9", "claude", "pergunta_sempre");
+
+    // Filha F1 com `sessao_mae = s-mae-9` + `origem_bloqueada = true`, elevada pela pessoa dona
+    // para `aceita_edicoes`. Troca HUMANA não pode levar 403 nem sofrer rebaixamento silencioso da Trava 3.
+    amb.semear_sessao("s-filha-hum-9", "no-ti-9", "claude", "aceita_edicoes");
+    let mut s_f1 = amb
+        .srv
+        .banco
+        .ler::<Value>(SESSOES, "s-filha-hum-9")
+        .unwrap()
+        .unwrap();
+    s_f1["sessao_mae"] = json!("s-mae-9");
+    s_f1["origem_bloqueada"] = json!(true);
+    s_f1["primeiro_pedido"] = json!({ "origem": "aplicativo", "texto": "abertura inicial" });
+    amb.srv
+        .banco
+        .gravar(SESSOES, "s-filha-hum-9", &s_f1)
+        .unwrap();
+
+    let r_hum = req_acao_com(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-filha-hum-9/trocar-agente",
+        TOK_ANA,
+        Some(&json!({ "agente": "codex" })),
+    )
+    .await;
+    assert_eq!(
+        r_hum.status,
+        200,
+        "troca humana em sessão filha elevada não deve receber 403: {}",
+        String::from_utf8_lossy(&r_hum.corpo)
+    );
+    let res_hum = r_hum.json()["resultado"].clone();
+    assert_eq!(res_hum["modo_canonico"], "aceita_edicoes");
+    assert_eq!(res_hum["modo_efetivo"], "aceita_edicoes");
+    assert_eq!(res_hum["rebaixou_modo"], false);
+    let sid_hum_nova = res_hum["sessao_ativa"].as_str().unwrap().to_owned();
+    {
+        let cmds = log.lock().unwrap();
+        let ab = cmds
+            .iter()
+            .find(|c| c["nome"] == "sessao.abrir" && c["dados"]["agente"] == "codex")
+            .expect("deve abrir nova sessão codex");
+        assert_eq!(ab["dados"]["modo"]["classe"], "aceita_edicoes");
+        assert_eq!(ab["dados"]["primeiro_pedido"]["origem"], "pessoa");
+    }
+    let s_grav_hum = amb
+        .srv
+        .banco
+        .ler::<Value>(SESSOES, &sid_hum_nova)
+        .unwrap()
+        .unwrap();
+    assert_eq!(s_grav_hum["modo"]["classe"], "aceita_edicoes");
+
+    // Filha F2 com `sessao_mae = s-mae-9` + `origem_bloqueada = true`, trocada por ator de SERVIÇO:
+    // Trava 3 rebaixa no nó para `pergunta_sempre`, e HTTP/SESSOES/evento devem refletir `pergunta_sempre`
+    // (nunca mentir `aceita_edicoes`).
+    log.lock().unwrap().clear();
+    amb.semear_sessao("s-filha-srv-9", "no-ti-9", "claude", "aceita_edicoes");
+    let mut s_f2 = amb
+        .srv
+        .banco
+        .ler::<Value>(SESSOES, "s-filha-srv-9")
+        .unwrap()
+        .unwrap();
+    s_f2["sessao_mae"] = json!("s-mae-9");
+    s_f2["origem_bloqueada"] = json!(true);
+    s_f2["primeiro_pedido"] = json!({ "origem": "aplicativo", "texto": "abertura app" });
+    amb.srv
+        .banco
+        .gravar(SESSOES, "s-filha-srv-9", &s_f2)
+        .unwrap();
+
+    let r_srv = req_acao_com(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-filha-srv-9/trocar-agente",
+        TOK_SRV,
+        Some(&json!({ "agente": "codex" })),
+    )
+    .await;
+    assert_eq!(
+        r_srv.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&r_srv.corpo)
+    );
+    let res_srv = r_srv.json()["resultado"].clone();
+    assert_eq!(res_srv["modo_canonico"], "aceita_edicoes");
+    assert_eq!(
+        res_srv["modo_efetivo"], "pergunta_sempre",
+        "modo_efetivo deve espelhar o rebaixamento real aplicado pela Trava 3 no nó"
+    );
+    assert_eq!(res_srv["rebaixou_modo"], true);
+    let sid_srv_nova = res_srv["sessao_ativa"].as_str().unwrap().to_owned();
+    let s_grav_srv = amb
+        .srv
+        .banco
+        .ler::<Value>(SESSOES, &sid_srv_nova)
+        .unwrap()
+        .unwrap();
+    assert_eq!(s_grav_srv["modo"]["classe"], "pergunta_sempre");
+
+    // Filha F3 sem `origem_bloqueada`, elevada acima da mãe, trocada por ator de SERVIÇO:
+    // Trava 1 continua barrando com 403 `acesso.escalada_modo`.
+    amb.semear_sessao("s-filha-esc-9", "no-ti-9", "claude", "aceita_edicoes");
+    let mut s_f3 = amb
+        .srv
+        .banco
+        .ler::<Value>(SESSOES, "s-filha-esc-9")
+        .unwrap()
+        .unwrap();
+    s_f3["sessao_mae"] = json!("s-mae-9");
+    amb.srv
+        .banco
+        .gravar(SESSOES, "s-filha-esc-9", &s_f3)
+        .unwrap();
+
+    let r_esc = req_acao_com(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-filha-esc-9/trocar-agente",
+        TOK_SRV,
+        Some(&json!({ "agente": "codex" })),
+    )
+    .await;
+    assert_eq!(r_esc.status, 403);
+    assert_eq!(r_esc.codigo(), "acesso.escalada_modo");
+}
+
+#[tokio::test]
+async fn busca_v1_oculta_sessao_hibernada_sem_duplicar_conversa() {
+    let amb = Ambiente::novo().await;
+    let _log = amb
+        .registrar_no("no-ti-10", agentes_no_padrao(), |nome, dados| match nome {
+            "sessao.abrir" => json!({ "sessao": "s-busca-codex", "agente": dados["agente"] }),
+            _ => json!({}),
+        })
+        .await;
+
+    amb.semear_sessao("s-busca-cl", "no-ti-10", "claude", "aceita_edicoes");
+    let mut s_b = amb
+        .srv
+        .banco
+        .ler::<Value>(SESSOES, "s-busca-cl")
+        .unwrap()
+        .unwrap();
+    s_b["titulo"] = json!("Relatorio Exclusivo Hibernado Alpha");
+    amb.srv.banco.gravar(SESSOES, "s-busca-cl", &s_b).unwrap();
+
+    let r_tr = req_acao(
+        amb.porta,
+        "POST",
+        "/api/v1/sessoes/s-busca-cl/trocar-agente",
+        Some(&json!({ "agente": "codex" })),
+    )
+    .await;
+    assert_eq!(r_tr.status, 200, "{}", String::from_utf8_lossy(&r_tr.corpo));
+
+    let r_busca = req_raw(
+        amb.porta,
+        "GET",
+        "/api/v1/busca?q=Hibernado+Alpha",
+        TOK_ANA,
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(
+        r_busca.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&r_busca.corpo)
+    );
+    let body = r_busca.json();
+    let convs: Vec<&Value> = body["resultados"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|it| it["tipo"] == "conversa")
+        .collect();
+    assert_eq!(
+        convs.len(),
+        1,
+        "busca não deve duplicar conversa com sessão hibernada: {convs:?}"
+    );
+    assert_eq!(convs[0]["id"], "s-busca-codex");
 }
