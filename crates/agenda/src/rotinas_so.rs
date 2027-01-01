@@ -45,7 +45,6 @@ use crate::rotina_aprovacao::{
 const MIN_MS: i64 = 60_000;
 
 pub const MAX_EXECUCOES_POR_ROTINA: usize = 25;
-pub const MAX_PROPOSTAS_PENDENTES: usize = 25;
 pub const WEBHOOK_MAX_CORPO: usize = 16_000;
 pub const WEBHOOK_TETO_HORA: usize = 120;
 pub const MAX_AVISADAS_RAM: usize = 512;
@@ -7252,33 +7251,16 @@ impl ServicoRotinasSo {
         };
         let catalogo_exato = item_cat.is_some();
 
-        // Teto MAX_PROPOSTAS_PENDENTES = 25 por pessoa (atualizar proposta já pendente não conta)
-        let prop_ex = ex_opt.as_ref().and_then(|e| ler_proposta(&e.proposta));
-        let ja_era_pendente = ex_opt
+        // Sem teto de propostas pendentes por pessoa (Leo, 01/01/2027, #106733)
+        let _ = ex_opt
             .as_ref()
-            .is_some_and(|e| prop_ex.is_some() || eh_rascunho_nunca_aprovado(e));
-        if !ja_era_pendente {
-            let todas = sqlx::query("SELECT * FROM rotinas_so WHERE email = ?")
-                .bind(&p.email)
-                .fetch_all(&self.pool_nucleo)
-                .await
-                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
-            let mut qtd_pend = 0usize;
-            for row in &todas {
-                let x = Self::mapear_rotina(row)?;
-                if ler_proposta(&x.proposta).is_some() || eh_rascunho_nunca_aprovado(&x) {
-                    qtd_pend += 1;
-                }
-            }
-            if qtd_pend >= MAX_PROPOSTAS_PENDENTES {
-                return Err(Recusa::nova(
-                    429,
-                    format!(
-                        "Já existem {qtd_pend} propostas de rotina esperando aprovação em \"Por ti\". Aprove ou recuse antes de propor novas."
-                    ),
-                ));
-            }
-        }
+            .and_then(|e| ler_proposta(&e.proposta))
+            .or_else(|| {
+                ex_opt
+                    .as_ref()
+                    .filter(|e| eh_rascunho_nunca_aprovado(e))
+                    .and(None)
+            });
 
         let (rotina_id, tipo_prop, pendencias, mudancas) = match ex_opt {
             None => {

@@ -2454,7 +2454,7 @@ async fn listar_envios(
     ident.ator()?;
     let q = quem(&srv, &ident, &cred).await?;
     let filtro_area = area_da_consulta(&consulta)?;
-    let rotinas_teto = nucleo_agenda::rotinas_so::MAX_PROPOSTAS_PENDENTES;
+    let rotinas_teto: Option<usize> = None;
     if !q.completo() {
         return Ok(resposta_privada(
             StatusCode::OK,

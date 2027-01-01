@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use nucleo_agenda::agendados::PessoaAgenda;
-use nucleo_agenda::rotinas_so::{EntradaRotinasChat, MAX_PROPOSTAS_PENDENTES};
+use nucleo_agenda::rotinas_so::EntradaRotinasChat;
 use serde_json::{Value, json};
 use servico::config::{AreaConfig, Config, Limites, Papel, TipoAtor, Token};
 use servico::nucleo::estado::{ConfigNucleoDominio, NucleoDominio};
@@ -283,7 +283,7 @@ async fn por_ti_envios_e_resumo_exibem_e_decidem_propostas_de_rotinas() {
         .await
         .expect("propor rotina script");
 
-    // 2) GET /api/v1/por-ti/envios retorna as duas propostas + teto 25.
+    // 2) GET /api/v1/por-ti/envios retorna as duas propostas + rotinas_teto null (sem teto).
     let r_env = http_req(
         amb.porta,
         "GET",
@@ -293,9 +293,10 @@ async fn por_ti_envios_e_resumo_exibem_e_decidem_propostas_de_rotinas() {
     )
     .await;
     assert_eq!(r_env.status, 200, "{}", r_env.bruto);
-    assert_eq!(
-        r_env.json["rotinas_teto"].as_u64(),
-        Some(MAX_PROPOSTAS_PENDENTES as u64)
+    assert!(
+        r_env.json["rotinas_teto"].is_null(),
+        "esperava rotinas_teto null, veio {}",
+        r_env.json["rotinas_teto"]
     );
     assert_eq!(r_env.json["rotinas_total_pendentes"].as_u64(), Some(2));
     let rotinas = r_env.json["rotinas"].as_array().unwrap();

@@ -25,7 +25,7 @@ use nucleo_agenda::rotina_aprovacao::{OpcoesChaveAprovacao, abrir_chave_de_aprov
 use nucleo_agenda::rotinas_so::{
     EntradaAprovarRotina, EntradaCriarRotina, EntradaEditarRotina, EntradaImportarLote,
     EntradaRecusarProposta, EntradaRotinasChat, Gatilho, HostRotinasSo, InfoExecucaoExterna,
-    ItemCatalogoRotina, MAX_AVISADAS_RAM, MAX_EXECUCOES_POR_ROTINA, MAX_PROPOSTAS_PENDENTES,
+    ItemCatalogoRotina, MAX_AVISADAS_RAM, MAX_EXECUCOES_POR_ROTINA,
     PedidoExecucaoPc, RetornoDespachoPc, ServicoRotinasSo, texto_para_agente,
 };
 use nucleo_arquivos_eventos::eventos::ServicoEventos;
@@ -470,8 +470,8 @@ async fn propostas_teto_25_aprovar_recusar_e_redacao_tela() -> Res {
         host.clone(),
     );
 
-    // 25 propostas pendentes entram sem erro
-    for i in 1..=MAX_PROPOSTAS_PENDENTES {
+    // 26 propostas pendentes entram sem erro (sem teto de 25)
+    for i in 1..=26usize {
         let r = svc
             .chamar_pelo_chat(
                 &alice,
@@ -492,28 +492,7 @@ async fn propostas_teto_25_aprovar_recusar_e_redacao_tela() -> Res {
         assert!(r.contains("Proposta"));
     }
 
-    // 26ª proposta distinta falha com 429
-    let err_26 = svc
-        .chamar_pelo_chat(
-            &alice,
-            &EntradaRotinasChat {
-                acao: "propor".to_owned(),
-                slug: Some("so-prop-26".to_owned()),
-                nome: Some("Proposta 26".to_owned()),
-                modo: Some("script".to_owned()),
-                cron: Some("0 10 * * *".to_owned()),
-                comando: Some("echo 26".to_owned()),
-                conversa_id: Some(10),
-                ..Default::default()
-            },
-            t0 + 5_000,
-        )
-        .await
-        .err()
-        .ok_or("esperava 429 na 26ª proposta pendente")?;
-    assert_eq!(err_26.status, 429);
-
-    // Re-propor sobre uma já pendente (so-prop-01) atualiza o rascunho sem estourar o teto
+    // Re-propor sobre uma já pendente (so-prop-01) atualiza o rascunho normalmente
     let r_upd = svc
         .chamar_pelo_chat(
             &alice,
@@ -534,7 +513,7 @@ async fn propostas_teto_25_aprovar_recusar_e_redacao_tela() -> Res {
 
     // Conferir resumo().pendentes_aprovacao e aprovar so-prop-01 com hash_revisao
     let resumo = svc.resumo(&alice, t0 + 7_000).await?;
-    assert_eq!(resumo.pendentes_aprovacao.len(), MAX_PROPOSTAS_PENDENTES);
+    assert_eq!(resumo.pendentes_aprovacao.len(), 26);
     let p1 = resumo
         .pendentes_aprovacao
         .iter()

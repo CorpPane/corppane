@@ -106,8 +106,8 @@ describe('Por ti › Envios · propostas de rotinas', () => {
           ok: true,
           envios: [],
           rotinas: [rot1, rot2],
-          rotinas_teto: 25,
-          rotinas_total_pendentes: 25,
+          rotinas_teto: null,
+          rotinas_total_pendentes: 26,
         });
       }
       return json({ ok: true });
@@ -123,9 +123,10 @@ describe('Por ti › Envios · propostas de rotinas', () => {
       assert.equal(v.abas.get('envios').cont.textContent, '2');
       assert.equal(estado.n3aPorTi.envios, 2);
       const faixa = raiz.querySelector('.n3a-rotinas-faixa');
-      assert.ok(faixa, 'faixa de teto deve aparecer');
-      assert.equal(faixa.getAttribute('data-rotinas-resumo'), '25/25');
-      assert.match(faixa.textContent, /25\/25.*teto atingido/);
+      assert.ok(faixa, 'faixa de rotinas deve aparecer');
+      assert.equal(faixa.getAttribute('data-rotinas-resumo'), '26');
+      assert.match(faixa.textContent, /26 rotinas aguardando aprovação/);
+      assert.doesNotMatch(faixa.textContent, /teto atingido/);
 
       const c1 = raiz.querySelector('[data-rotina-pendente="155"]');
       const c2 = raiz.querySelector('[data-rotina-pendente="80"]');
