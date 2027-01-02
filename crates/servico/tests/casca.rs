@@ -3015,7 +3015,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/css/lazy/config.css",
-        "d75832dafb407f7c786e6de2ae62291eb0d0240c29d24e78177e1d115787cdd2",
+        "624a5ffe5513f233f028a1084956878d81ef705982979689f29538962b81209d",
     ),
     (
         "ativos/css/lazy/conversa-simples.css",
@@ -3315,7 +3315,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/config.js",
-        "3ddd386c493d72db116db713966bbed97f010b22aaef198d86e335717489cc5a",
+        "bb5fa7d2977b99cc3bf91e91f681aa554d9f4f2f586e8fa00593175aec9a2773",
     ),
     (
         "ativos/js/lazy/conversa-simples.js",
@@ -3491,7 +3491,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3a-pwa.js",
-        "ceda95061b59292307b2896e0ff996e1518abb21a24f57210d54a60510ae5ae5",
+        "f92f5dca17a3c23b0667d198f6ea61044a1f54dc402807996fc982746e600402",
     ),
     (
         "ativos/js/lazy/n3a-sessao-filhas.js",
@@ -3734,6 +3734,10 @@ const PORTAL_N1B: &[(&str, &str)] = &[
         "1e1ecfaf166e793ceb0c6b2ff804cdbf534b23c05bc7cc22d85256d5350b7db8",
     ),
     (
+        "ativos/js/lazy/topo-mais.js",
+        "87b3bac93e65fd4481189ccf50417dec2e8775b117a786be75cabdb9659020a8",
+    ),
+    (
         "ativos/js/lazy/tt-nucleo.js",
         "ea362b27d3e0ce9b9e21822b641100e0bf9bd776cef48e3a4ebf3208aa3b969b",
     ),
@@ -3755,7 +3759,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/main.js",
-        "34d5859b719c76a5083b4f8b103876600b8c61c8cd80aa1252728d429efaad50",
+        "8690e7a0523654fa6117bb260b7b40cf58d8c86e72cb85287b0e50ff8259451b",
     ),
     (
         "ativos/js/multiAgente.js",
@@ -3779,7 +3783,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/tema.js",
-        "5226a6e8ec5a7cc23e2a8b60998c286a904cb74595f450cdb6b623f7c4311889",
+        "74d1df21f2c2eda690575ea90cf82427d1ea2d7489fe25c20505370ee7d2e61c",
     ),
     (
         "ativos/js/util.js",

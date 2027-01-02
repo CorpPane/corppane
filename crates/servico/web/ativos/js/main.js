@@ -1742,6 +1742,7 @@ function prepararCasca() {
   ouvir('espacos', () => imp(import('./lazy/n3a-espacos.js')).then((m) => m?.abrir(abas)));
   ouvir('arquivo:abrir', (x) => abrirArquivoVps(x.caminho, x));
   aoReceber401(() => naoAutenticado());
+  import('./lazy/topo-mais.js').then((m) => m.ligarTopoMais(), () => {});
   setTimeout(() => {
     ligarPorTiN3a();
     import('./lazy/n3a-pwa.js').then((m) => m.iniciarPwa(), () => {});
