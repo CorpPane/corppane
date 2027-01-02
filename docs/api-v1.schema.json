@@ -49190,6 +49190,12 @@
                   },
                   "espera_ms": {
                     "type": "integer"
+                  },
+                  "muse_detectado": {
+                    "type": "boolean"
+                  },
+                  "ajuda_limpa_em": {
+                    "type": "integer"
                   }
                 },
                 "additionalProperties": false

@@ -5349,6 +5349,7 @@ impl Sessao {
                 }
                 self.regravar_em = None;
                 self.regravar_espera = padroes::INTERVALO_DISCO_CHEIO;
+                self.m.gravar_estado_vivo();
                 Ok(())
             }
             Err(e) => {

@@ -2800,7 +2800,35 @@ impl ServicoChrome {
         if res.rows_affected() != 1 {
             return Err(recusa_sessao_revogada());
         }
+        self.notificar_config_sessao(sessao_id);
         self.ler_sessao_dono(&pessoa.email, sessao_id).await
+    }
+
+    /// Encerra a ajuda ativa de uma sessão Chrome a partir da própria extensão autenticada,
+    /// condicionando ao timestamp `ajuda_em <= limpa_em` para nunca apagar um pedido mais novo.
+    pub async fn confirmar_ajuda_pronta_pela_extensao(
+        &self,
+        sessao_id: i64,
+        limpa_em: i64,
+    ) -> Result<bool, Recusa> {
+        if limpa_em <= 0 {
+            return Ok(false);
+        }
+        let agora = agora_ms();
+        let res = sqlx::query(
+            "UPDATE chrome_sessoes \
+             SET ajuda_motivo = NULL, ajuda_conversa_id = NULL, ajuda_tab_id = NULL, \
+                 ajuda_em = NULL, atualizado_em = ? \
+             WHERE id = ? AND estado != 'revogado' \
+               AND ajuda_motivo IS NOT NULL AND COALESCE(ajuda_em, 0) <= ?",
+        )
+        .bind(agora)
+        .bind(sessao_id)
+        .bind(limpa_em)
+        .execute(&self.nucleo)
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("Falha ao limpar ajuda pela extensão: {e}")))?;
+        Ok(res.rows_affected() > 0)
     }
 
     // ── C06: Long-poll e fila de comandos ───────────────────────────────────────────────────
@@ -3583,6 +3611,9 @@ impl ServicoChrome {
                     &motivo_limpo,
                 )
                 .await;
+
+            // Acorda o long-poll ativo da extensão imediatamente para exibir a instrução na aba.
+            self.notificar_config_sessao(sessao.id);
 
             return Ok(RespostaAcaoChrome {
                 comando_id: 0,
@@ -5279,16 +5310,16 @@ mod tests {
             extensao_dir.display()
         );
 
-        // Confere integridade do diretório real: 29 arquivos (lib/produto.js com o nome CorpPane, content-citar.js/lib/citar.js, convite.js e bridge/UI Muse), 0 symlinks, 0 dotfiles, sem extensao-testes/
+        // Confere integridade do diretório real: 30 arquivos (lib/produto.js com o nome CorpPane, lib/overlay-texto.js, content-citar.js/lib/citar.js, convite.js e bridge/UI Muse), 0 symlinks, 0 dotfiles, sem extensao-testes/
         let mut total_disco = 0usize;
         inspecionar_pasta_sem_symlink_nem_dotfile(&extensao_dir, &mut total_disco);
-        assert_eq!(total_disco, 29);
+        assert_eq!(total_disco, 30);
 
         let manifest: Value =
             serde_json::from_str(&fs::read_to_string(extensao_dir.join("manifest.json")).unwrap())
                 .unwrap();
         assert_eq!(manifest["manifest_version"], json!(3));
-        assert_eq!(manifest["version"], json!("0.5.6"));
+        assert_eq!(manifest["version"], json!("0.5.8"));
 
         let dir = TempDir::new().unwrap();
         let bancos = abrir_conjunto_bancos(dir.path()).await.unwrap();
@@ -5303,19 +5334,20 @@ mod tests {
         );
 
         let pacote = srv.pacote_extensao().unwrap();
-        assert_eq!(pacote.versao, "0.5.6");
-        assert_eq!(pacote.nome_arquivo, "orquestrador-chrome-v0.5.6.zip");
+        assert_eq!(pacote.versao, "0.5.8");
+        assert_eq!(pacote.nome_arquivo, "orquestrador-chrome-v0.5.8.zip");
         assert!(pacote.bytes.starts_with(b"PK\x03\x04"));
         assert!((pacote.bytes.len() as u64) <= MAX_ARQ_EXTENSAO_BYTES);
 
-        // Segunda chamada usa cache da versão 0.4.7 com bytes idênticos
+        // Segunda chamada usa cache com bytes idênticos
         let pacote_cache = srv.pacote_extensao().unwrap();
         assert_eq!(pacote.bytes, pacote_cache.bytes);
 
         let entradas = ler_entradas_zip(&pacote.bytes);
-        assert_eq!(entradas.len(), 29);
+        assert_eq!(entradas.len(), 30);
         assert!(entradas.len() <= MAX_ARQS_EXTENSAO);
         for esperado in [
+            "orquestrador-chrome/lib/overlay-texto.js",
             "orquestrador-chrome/lib/muse.js",
             "orquestrador-chrome/lib/convite.js",
             "orquestrador-chrome/content-muse.js",
@@ -5994,6 +6026,109 @@ mod tests {
             .unwrap_err();
         assert_eq!(e_conf.status, 409);
         assert!(e_conf.mensagem.contains(ERRO_SESSAO_REVOGADA));
+    }
+
+    #[tokio::test]
+    async fn ajuda_acorda_long_poll_e_limpeza_pela_extensao_respeita_timestamp() {
+        let dir = TempDir::new().unwrap();
+        let bancos = abrir_conjunto_bancos(dir.path()).await.unwrap();
+        let uploads = dir.path().join("uploads");
+        fs::create_dir_all(&uploads).unwrap();
+
+        let srv = Arc::new(ServicoChrome::novo(
+            bancos.nucleo.pool.clone(),
+            bancos.eventos.pool.clone(),
+            ConfigChrome::novo(uploads, None),
+            Arc::new(HostChromeNulo),
+        ));
+        let ana = pessoa_tela_teste("ana@example.com");
+        let c1 = srv
+            .criar_codigo_pareamento(&ana, Some("Chrome Poll Ajuda"), None)
+            .await
+            .unwrap();
+        let par = srv
+            .concluir_pareamento("203.0.113.23", &c1.codigo, None, Some("0.5.8"), None)
+            .await
+            .unwrap();
+
+        // Abre long-poll longo (5s) em paralelo
+        let srv_poll = Arc::clone(&srv);
+        let tok_poll = par.token.clone();
+        let inicio = std::time::Instant::now();
+        let h_poll = tokio::spawn(async move {
+            srv_poll
+                .esperar_long_poll(
+                    &tok_poll,
+                    PulsoExtensao {
+                        espera_ms: Some(5_000),
+                        ..Default::default()
+                    },
+                )
+                .await
+        });
+
+        // Aguarda poll entrar em espera
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(srv.sessao_poll_ativo(par.sessao.id));
+
+        // Chama ajuda -> deve acordar o poll imediatamente (< 2s)
+        srv.chamar_acao(
+            &ana,
+            "ajuda",
+            json!({ "motivo": "Faça login no e-CAC com certificado digital", "tabId": 15 }),
+            Some(&par.sessao.id.to_string()),
+            Some(99),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let resp_poll = h_poll.await.unwrap().unwrap();
+        assert!(!resp_poll.substituido);
+        assert!(
+            inicio.elapsed() < Duration::from_millis(2_000),
+            "ajuda deveria acordar long-poll imediatamente, levou {:?}",
+            inicio.elapsed()
+        );
+
+        let s_com_ajuda = srv
+            .ler_sessao_dono(&ana.email, par.sessao.id)
+            .await
+            .unwrap();
+        let ajuda_em = s_com_ajuda.ajuda_em.expect("ajuda_em gravado");
+        assert_eq!(
+            s_com_ajuda.ajuda_motivo.as_deref(),
+            Some("Faça login no e-CAC com certificado digital")
+        );
+        assert_eq!(s_com_ajuda.ajuda_tab_id, Some(15));
+
+        // Limpeza com timestamp antigo (menor que ajuda_em) NÃO apaga ajuda mais nova
+        let limpou_antigo = srv
+            .confirmar_ajuda_pronta_pela_extensao(par.sessao.id, ajuda_em - 1)
+            .await
+            .unwrap();
+        assert!(!limpou_antigo);
+        assert!(
+            srv.ler_sessao_dono(&ana.email, par.sessao.id)
+                .await
+                .unwrap()
+                .ajuda_motivo
+                .is_some()
+        );
+
+        // Limpeza com timestamp exato limpa a ajuda
+        let limpou = srv
+            .confirmar_ajuda_pronta_pela_extensao(par.sessao.id, ajuda_em)
+            .await
+            .unwrap();
+        assert!(limpou);
+        let s_limpa = srv
+            .ler_sessao_dono(&ana.email, par.sessao.id)
+            .await
+            .unwrap();
+        assert!(s_limpa.ajuda_motivo.is_none());
+        assert!(s_limpa.ajuda_tab_id.is_none());
+        assert!(s_limpa.ajuda_em.is_none());
     }
 
     #[tokio::test]
