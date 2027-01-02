@@ -148,7 +148,7 @@ async fn setup(
     .await?;
 
     let host = Arc::new(HostMinimo {
-        raiz_area: "/srv/ratoeira/areas/trabalho".to_owned(),
+        raiz_area: "/srv/corppane/areas/trabalho".to_owned(),
     });
     let eventos = Arc::new(ServicoEventos::novo(
         pool.clone(),
@@ -201,7 +201,7 @@ async fn criar_rotina_shell_e_gate_materializa_a6_pendente_n3_e_ignora_sem_shell
                 fuso: Some("America/Sao_Paulo".to_owned()),
                 ligada: Some(true),
                 teto_min: Some(45),
-                cwd: "/srv/ratoeira/areas/trabalho".to_owned(),
+                cwd: "/srv/corppane/areas/trabalho".to_owned(),
                 gate_cmd: "bash scripts/orquestrador-gate.sh vigia-corppane".to_owned(),
                 prompt: "Revisar commits".to_owned(),
                 area_trabalho: Some("trabalho".to_owned()),
@@ -261,7 +261,7 @@ async fn criar_rotina_shell_e_gate_materializa_a6_pendente_n3_e_ignora_sem_shell
                 cron: "*/15 * * * *".to_owned(),
                 ligada: Some(true),
                 teto_min: Some(300),
-                cwd: "/srv/ratoeira/areas/trabalho/scripts".to_owned(),
+                cwd: "/srv/corppane/areas/trabalho/scripts".to_owned(),
                 comando: "node puxador.mjs".to_owned(),
                 executar_em: Some("vps".to_owned()),
                 area_trabalho: Some("trabalho".to_owned()),
@@ -354,7 +354,7 @@ async fn reconciliacao_na_partida_resgata_ativa_limpa_rodando_e_ignora_legado_e_
           gate_cmd, prompt, executar_em, no_desktop_slug, area_trabalho, rodando_desde, execucao_atual, \
           aprov_por, criado_em, atualizado_em) \
          VALUES (?1, 'so-vigia-corppane', 'Vigia CorpPane', 'Vigia', '', 'agente', '0 * * * *', \
-                 'America/Sao_Paulo', 1, 45, '/srv/ratoeira/areas/trabalho', '', \
+                 'America/Sao_Paulo', 1, 45, '/srv/corppane/areas/trabalho', '', \
                  'bash scripts/orquestrador-gate.sh vigia-corppane', 'Checar', 'vps', '', \
                  'trabalho', ?2, '137xpreso', ?1, ?2, ?2) \
          RETURNING id",
@@ -381,7 +381,7 @@ async fn reconciliacao_na_partida_resgata_ativa_limpa_rodando_e_ignora_legado_e_
          (email, slug, nome, descricao, grupo, modo, cron, fuso, ligada, teto_min, cwd, comando, \
           gate_cmd, prompt, executar_em, no_desktop_slug, area_trabalho, proposta, criado_em, atualizado_em) \
          VALUES (?1, 'so-p0-proposta', 'P0', '', '', 'agente', '0 * * * *', 'UTC', 0, 30, \
-                 '/srv/ratoeira/areas/trabalho', '', 'bash scripts/gate.sh p0', 'P0', 'vps', '', \
+                 '/srv/corppane/areas/trabalho', '', 'bash scripts/gate.sh p0', 'P0', 'vps', '', \
                  'trabalho', '{\"tipo\":\"criar\",\"nota\":\"P0\",\"por\":\"leo\",\"em\":1}', ?2, ?2) \
          RETURNING id",
     )
@@ -396,7 +396,7 @@ async fn reconciliacao_na_partida_resgata_ativa_limpa_rodando_e_ignora_legado_e_
          (email, slug, nome, descricao, grupo, modo, cron, fuso, ligada, teto_min, cwd, comando, \
           gate_cmd, prompt, executar_em, no_desktop_slug, area_trabalho, criado_em, atualizado_em) \
          VALUES (?1, 'legado-morto', 'Legado', '', '', 'script', '0 3 * * *', 'UTC', 0, 30, \
-                 '/srv/ratoeira/areas/trabalho', 'echo legado', '', '', 'vps', '', 'trabalho', ?2, ?2) \
+                 '/srv/corppane/areas/trabalho', 'echo legado', '', '', 'vps', '', 'trabalho', ?2, ?2) \
          RETURNING id",
     )
     .bind(EMAIL)
@@ -462,7 +462,7 @@ async fn proposta_entra_no_a6_ao_aprovar_espelho_nao_fura_n3_e_bloqueia_via_rote
                 nome: Some("Saúde clientes".to_owned()),
                 modo: Some("agente".to_owned()),
                 cron: Some("0 */6 * * *".to_owned()),
-                cwd: Some("/srv/ratoeira/areas/trabalho".to_owned()),
+                cwd: Some("/srv/corppane/areas/trabalho".to_owned()),
                 gate_cmd: Some("bash scripts/orquestrador-gate.sh bot-clientes-saude".to_owned()),
                 prompt: Some("Analisar saúde".to_owned()),
                 area_trabalho: Some("trabalho".to_owned()),
@@ -554,7 +554,7 @@ async fn editar_metadados_preserva_selo_n3_e_editar_gate_rebaixa_para_pendente_n
                 modo: "agente".to_owned(),
                 cron: "0 * * * *".to_owned(),
                 ligada: Some(true),
-                cwd: "/srv/ratoeira/areas/trabalho".to_owned(),
+                cwd: "/srv/corppane/areas/trabalho".to_owned(),
                 gate_cmd: "bash scripts/orquestrador-gate.sh vigia-v1".to_owned(),
                 prompt: "Rodar v1".to_owned(),
                 area_trabalho: Some("trabalho".to_owned()),

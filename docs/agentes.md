@@ -144,7 +144,7 @@ OpenAI em `https://api.lyber.ai/v1`; o primeiro é o `@buscador-bugs`). Troca a 
   - aperto de mão: ACP v1, sem `agentInfo` (versão em `_meta.agentVersion`), `loadSession`, `resume`, `close`, `list`, login `grok.com`;
   - sem login, o `session/new` responde `-32000`;
   - com a conta da máquina, o `session/new` não traz `modes` nem opção de modo: só `model` e `reasoning_effort`;
-  - CLI `grok 1.0.104` instalada na `ratoeira` expõe `grok login --device-auth` (sem `--oauth`, respeitando C10-06.5).
+  - CLI `grok 1.0.104` instalada no servidor expõe `grok login --device-auth` (sem `--oauth`, respeitando C10-06.5).
 - **Como ficou habilitado:**
   - `desligada` removida em `dados/agentes.toml` (faixa `[1.0.92, 1.2.0)`);
   - `chave_api` (`XAI_API_KEY`, prefixo `xai-`, com `[repasse_destinos.grok]`) liberada direto;
@@ -325,7 +325,7 @@ escolha por ele nunca chegava a um agente.
   vai dentro do executável do CorpPane (a política M-62 de `THIRD-PARTY-NOTICES.md` é sobre o `Cargo.lock`); as dependências de
   fora do escopo `@deepseek-ai` não foram auditadas.
 
-  **Sem baixar nada:** a máquina já tem o 0.2.2-rc.1 (`/opt/deepseek-harness/runtime`, do tempo do Ratoeira, com o Node 24.22.3 ao
+  **Sem baixar nada:** a máquina já tem o 0.2.2-rc.1 (`/opt/deepseek-harness/runtime`, instalação legada com o Node 24.22.3 ao
   lado). Medido com o mesmo lançador e o mesmo Lyber falso: dá o mesmo `agentInfo` e fecha o mesmo turno completo; a diferença
   que apareceu é que a lista de esforços ganha uma opção vazia (`""`, o valor atual até o motor escolher). Serve para o primeiro
   teste, ligando por link em vez de instalar (fica preso ao `/opt/deepseek-harness`, que é legado):

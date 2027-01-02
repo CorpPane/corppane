@@ -1557,7 +1557,7 @@ async fn scripts_env_grava_reaprova_e_recusa_segredo() {
     // Nome reservado, inválido, repetido, nos dois lados, ou sem nada: 400.
     for extra in [
         &["--env", "NUCLEO_DADOS_DIR=/tmp"][..],
-        &["--env", "ORQ_RUNTIME=ratoeira"][..],
+        &["--env", "ORQ_RUNTIME=corppane"][..],
         &["--env", "PATH=/bin"][..],
         &["--env", "minusculo=1"][..],
         &["--env", "A=1,A=2"][..],
@@ -3367,7 +3367,7 @@ const HOSPEDAGEM_IRMA: &[&str] = &[
     "--portal",
     "corppane.exemplo.com",
     "--apps",
-    "ratoeira.exemplo.com",
+    "painel.exemplo.com",
     "--publicados",
     "apps.exemplo.com",
 ];
@@ -3440,7 +3440,7 @@ async fn hospedagem_mesmo_site_aceito_so_com_a_opcao_e_so_irmaos() {
         hospedagem_gravada(&amb).await,
         Some((
             "corppane.exemplo.com".to_owned(),
-            "ratoeira.exemplo.com".to_owned(),
+            "painel.exemplo.com".to_owned(),
             "apps.exemplo.com".to_owned(),
             45
         ))
@@ -3464,7 +3464,7 @@ async fn hospedagem_mesmo_site_aceito_so_com_a_opcao_e_so_irmaos() {
         // `pub.apps` é filho de `apps.exemplo.com` e não é irmão dos outros dois.
         (
             "corppane.exemplo.com",
-            "ratoeira.exemplo.com",
+            "painel.exemplo.com",
             "pub.apps.exemplo.com",
         ),
         (
@@ -3474,13 +3474,13 @@ async fn hospedagem_mesmo_site_aceito_so_com_a_opcao_e_so_irmaos() {
         ),
         (
             "corppane.exemplo.com",
-            "ratoeira.corppane.exemplo.com",
+            "painel.corppane.exemplo.com",
             "apps.exemplo.com",
         ),
-        ("exemplo.com", "ratoeira.exemplo.com", "apps.exemplo.com"),
+        ("exemplo.com", "painel.exemplo.com", "apps.exemplo.com"),
         (
             "corppane.exemplo.com",
-            "ratoeira.exemplo.com",
+            "painel.exemplo.com",
             "corppane.exemplo.com",
         ),
     ] {
@@ -3515,7 +3515,7 @@ async fn hospedagem_mesmo_site_aceito_so_com_a_opcao_e_so_irmaos() {
     let area = std::fs::canonicalize(amb._dir.path().join("areas/trabalho")).unwrap();
     escrever(&area.join("playground/irma/index.html"), "<h1>i</h1>");
     escrever(
-        &area.join("playground/irma/ratoeira-play.json"),
+        &area.join("playground/irma/nucleo-play.json"),
         &play("irma", "pagina", ",\"entrada\":\"index.html\""),
     );
     let r = operar(
@@ -3527,8 +3527,8 @@ async fn hospedagem_mesmo_site_aceito_so_com_a_opcao_e_so_irmaos() {
             &[
                 "--area",
                 "trabalho",
-                "--de-ratoeira",
-                "playground/irma/ratoeira-play.json",
+                "--de-manifesto",
+                "playground/irma/nucleo-play.json",
                 "--visibilidade",
                 "time",
             ],
@@ -3737,13 +3737,13 @@ async fn publicado(amb: &Ambiente, slug: &str) -> Option<(String, String, String
         .unwrap()
 }
 
-/// `publicado criar`: `--de-ratoeira` (esquema estrito, confinado à área, sem link) e pelas
+/// `publicado criar`: `--de-manifesto` (esquema estrito, confinado à área, sem link) e pelas
 /// opções; ensaio não grava nem copia; a foto (`modo: "foto"`) leva o principal e a pasta dele;
 /// página sem `modo` vira `aovivo` da pasta inteira (`["*"]`) e `modo: "aovivo"` leva o `junto`;
 /// `--modo aovivo` pelas opções (pasta inteira ou `--junto`); só `time`; `programa` vira porta e
 /// responde `501` como a rota.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
+async fn publicado_criar_de_manifesto_e_pelas_opcoes() {
     let amb = ambiente().await;
     let r = operar(
         &amb,
@@ -3762,7 +3762,7 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
     escrever(&area.join("playground/pag-a/img/logo.svg"), "<svg/>");
     escrever(&area.join("playground/pag-a/.oculto"), "x");
     escrever(
-        &area.join("playground/pag-a/ratoeira-play.json"),
+        &area.join("playground/pag-a/nucleo-play.json"),
         &play(
             "pag-a",
             "pagina",
@@ -3773,7 +3773,7 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
     escrever(&area.join("conteudo/pag-b-pagina/index.html"), "<h1>b</h1>");
     escrever(&area.join("conteudo/pag-b-pagina/estilo.css"), "h1{}");
     escrever(
-        &area.join("playground/pag-b/ratoeira-play.json"),
+        &area.join("playground/pag-b/nucleo-play.json"),
         &play(
             "pag-b",
             "pagina",
@@ -3785,7 +3785,7 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
     escrever(&area.join("conteudo/pag-e/index.html"), "<h1>e</h1>");
     escrever(&area.join("conteudo/pag-e/midia/v.mp4"), "mp4");
     escrever(
-        &area.join("playground/pag-e/ratoeira-play.json"),
+        &area.join("playground/pag-e/nucleo-play.json"),
         &play(
             "pag-e",
             "pagina",
@@ -3793,7 +3793,7 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
         ),
     );
     escrever(
-        &area.join("playground/pag-f/ratoeira-play.json"),
+        &area.join("playground/pag-f/nucleo-play.json"),
         &play(
             "pag-f",
             "pagina",
@@ -3801,7 +3801,7 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
         ),
     );
     escrever(
-        &area.join("playground/pag-g/ratoeira-play.json"),
+        &area.join("playground/pag-g/nucleo-play.json"),
         &play(
             "pag-g",
             "pagina",
@@ -3810,20 +3810,20 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
     );
     // Programa, campo desconhecido, acesso público e link simbólico.
     escrever(
-        &area.join("playground/prog/ratoeira-play.json"),
+        &area.join("playground/prog/nucleo-play.json"),
         &play("prog", "programa", ",\"dominio\":\"prog.exemplo.com\""),
     );
     escrever(
-        &area.join("playground/ruim/ratoeira-play.json"),
+        &area.join("playground/ruim/nucleo-play.json"),
         &play("ruim", "pagina", ",\"comando\":\"rm -rf /\""),
     );
     escrever(
-        &area.join("playground/aberta/ratoeira-play.json"),
+        &area.join("playground/aberta/nucleo-play.json"),
         &play("aberta", "pagina", "").replace("\"time\"", "\"publico\""),
     );
     std::os::unix::fs::symlink(area.join("playground/pag-a"), area.join("playground/link"))
         .unwrap();
-    let fora = amb._dir.path().join("fora/ratoeira-play.json");
+    let fora = amb._dir.path().join("fora/nucleo-play.json");
     escrever(&fora, &play("fora", "pagina", ""));
 
     let criar = |campos: Vec<String>| {
@@ -3842,8 +3842,8 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
     let r = operar(
         &amb,
         &rodar(s(&[
-            "--de-ratoeira",
-            "playground/pag-a/ratoeira-play.json",
+            "--de-manifesto",
+            "playground/pag-a/nucleo-play.json",
             "--visibilidade",
             "time",
             "--ensaiar",
@@ -3861,11 +3861,11 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
     assert!(publicado(&amb, "pag-a").await.is_none(), "ensaio não grava");
 
     // De verdade, com caminho absoluto dentro da área.
-    let abs = area.join("playground/pag-a/ratoeira-play.json");
+    let abs = area.join("playground/pag-a/nucleo-play.json");
     let r = operar(
         &amb,
         &rodar(vec![
-            "--de-ratoeira".to_owned(),
+            "--de-manifesto".to_owned(),
             abs.to_str().unwrap().to_owned(),
             "--visibilidade".to_owned(),
             "time".to_owned(),
@@ -3885,7 +3885,7 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
     // Repetir o slug: o C4 recusa.
     let r = operar(
         &amb,
-        &rodar(s(&["--de-ratoeira", "playground/pag-a/ratoeira-play.json"])),
+        &rodar(s(&["--de-manifesto", "playground/pag-a/nucleo-play.json"])),
     )
     .await;
     assert_eq!(r["ok"], false, "{r}");
@@ -3895,8 +3895,8 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
     let r = operar(
         &amb,
         &rodar(s(&[
-            "--de-ratoeira",
-            "playground/pag-b/ratoeira-play.json",
+            "--de-manifesto",
+            "playground/pag-b/nucleo-play.json",
             "--ensaiar",
         ])),
     )
@@ -3910,7 +3910,7 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
     assert_eq!(e["criaria"], true, "{r}");
     let r = operar(
         &amb,
-        &rodar(s(&["--de-ratoeira", "playground/pag-b/ratoeira-play.json"])),
+        &rodar(s(&["--de-manifesto", "playground/pag-b/nucleo-play.json"])),
     )
     .await;
     assert_eq!(r["ok"], true, "{r}");
@@ -3927,7 +3927,7 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
     // `modo: "aovivo"` com `junto`: a entrada mais os nomes dados.
     let r = operar(
         &amb,
-        &rodar(s(&["--de-ratoeira", "playground/pag-e/ratoeira-play.json"])),
+        &rodar(s(&["--de-manifesto", "playground/pag-e/nucleo-play.json"])),
     )
     .await;
     assert_eq!(r["ok"], true, "{r}");
@@ -4007,40 +4007,40 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
     // Recusas.
     let casos: Vec<(Vec<String>, &str)> = vec![
         (
-            s(&["--de-ratoeira", "playground/prog/ratoeira-play.json"]),
+            s(&["--de-manifesto", "playground/prog/nucleo-play.json"]),
             "501",
         ),
         (
-            s(&["--de-ratoeira", "playground/ruim/ratoeira-play.json"]),
-            "publicado.ratoeira_invalido",
+            s(&["--de-manifesto", "playground/ruim/nucleo-play.json"]),
+            "publicado.manifesto_invalido",
         ),
         (
-            s(&["--de-ratoeira", "playground/aberta/ratoeira-play.json"]),
+            s(&["--de-manifesto", "playground/aberta/nucleo-play.json"]),
             "publicado.visibilidade_so_time",
         ),
         (
-            s(&["--de-ratoeira", "playground/link/ratoeira-play.json"]),
-            "publicado.ratoeira_symlink_proibido",
+            s(&["--de-manifesto", "playground/link/nucleo-play.json"]),
+            "publicado.manifesto_symlink_proibido",
         ),
         (
             vec![
-                "--de-ratoeira".to_owned(),
+                "--de-manifesto".to_owned(),
                 fora.to_str().unwrap().to_owned(),
             ],
-            "publicado.ratoeira_fora_da_area",
+            "publicado.manifesto_fora_da_area",
         ),
         (
-            s(&["--de-ratoeira", "playground/../fora/ratoeira-play.json"]),
-            "publicado.ratoeira_fora_da_area",
+            s(&["--de-manifesto", "playground/../fora/nucleo-play.json"]),
+            "publicado.manifesto_fora_da_area",
         ),
         (
-            s(&["--de-ratoeira", "playground/pag-a/index.html"]),
-            "publicado.ratoeira_invalido",
+            s(&["--de-manifesto", "playground/pag-a/index.html"]),
+            "publicado.manifesto_invalido",
         ),
         (
             s(&[
-                "--de-ratoeira",
-                "playground/pag-a/ratoeira-play.json",
+                "--de-manifesto",
+                "playground/pag-a/nucleo-play.json",
                 "--visibilidade",
                 "publico",
             ]),
@@ -4048,8 +4048,8 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
         ),
         (
             s(&[
-                "--de-ratoeira",
-                "playground/pag-a/ratoeira-play.json",
+                "--de-manifesto",
+                "playground/pag-a/nucleo-play.json",
                 "--slug",
                 "outro",
             ]),
@@ -4069,17 +4069,17 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
             "publicado.origem_invalida",
         ),
         (
-            s(&["--de-ratoeira", "playground/pag-f/ratoeira-play.json"]),
+            s(&["--de-manifesto", "playground/pag-f/nucleo-play.json"]),
             "publicado.origem_invalida",
         ),
         (
-            s(&["--de-ratoeira", "playground/pag-g/ratoeira-play.json"]),
+            s(&["--de-manifesto", "playground/pag-g/nucleo-play.json"]),
             "publicado.origem_invalida",
         ),
         (
             s(&[
-                "--de-ratoeira",
-                "playground/pag-e/ratoeira-play.json",
+                "--de-manifesto",
+                "playground/pag-e/nucleo-play.json",
                 "--junto",
                 "x",
             ]),
@@ -4129,15 +4129,15 @@ async fn publicado_criar_de_ratoeira_e_pelas_opcoes() {
     assert!(publicado(&amb, "ruim").await.is_none());
 }
 
-/// Ensaio do `publicado criar --de-ratoeira` dos `playground/*/ratoeira-play.json` reais
+/// Ensaio do `publicado criar --de-manifesto` dos `playground/*/nucleo-play.json` reais
 /// contra o banco de teste, com a área `trabalho` apontando para a área real (só leitura):
-/// `NUCLEO_RATOEIRA_AREA=/srv/exemplo/areas/trabalho cargo test -p servico --test
-/// operador_local ensaio_dos_play_da_ratoeira -- --nocapture`. Sem a variável, não faz nada.
+/// `NUCLEO_PLAY_AREA=/srv/exemplo/areas/trabalho cargo test -p servico --test
+/// operador_local ensaio_dos_play_de_manifesto -- --nocapture`. Sem a variável, não faz nada.
 /// Imprime uma linha por arquivo; não falha por página recusada (o resultado é o relatório).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ensaio_dos_play_da_ratoeira() {
-    let Ok(area) = std::env::var("NUCLEO_RATOEIRA_AREA") else {
-        eprintln!("NUCLEO_RATOEIRA_AREA ausente: ensaio dos ratoeira-play.json pulado");
+async fn ensaio_dos_play_de_manifesto() {
+    let Ok(area) = std::env::var("NUCLEO_PLAY_AREA") else {
+        eprintln!("NUCLEO_PLAY_AREA ausente: ensaio dos nucleo-play.json pulado");
         return;
     };
     let amb = ambiente_cfg(false, Some(std::path::PathBuf::from(&area))).await;
@@ -4155,20 +4155,20 @@ async fn ensaio_dos_play_da_ratoeira() {
     let mut nomes: Vec<String> = std::fs::read_dir(std::path::Path::new(&area).join("playground"))
         .unwrap()
         .flatten()
-        .filter(|e| e.path().join("ratoeira-play.json").is_file())
+        .filter(|e| e.path().join("nucleo-play.json").is_file())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     nomes.sort();
     let (mut criaria, mut nao) = (0, 0);
     for n in &nomes {
-        let rel = format!("playground/{n}/ratoeira-play.json");
+        let rel = format!("playground/{n}/nucleo-play.json");
         let r = operar(
             &amb,
             &opcoes(
                 &amb,
                 &["publicado", "criar"],
                 "adm@exemplo.com",
-                &["--area", "trabalho", "--de-ratoeira", &rel, "--ensaiar"],
+                &["--area", "trabalho", "--de-manifesto", &rel, "--ensaiar"],
             ),
         )
         .await;
@@ -4348,11 +4348,11 @@ async fn hospedagem_por_caminho_ensaio_e_gravacao() {
     );
 }
 
-/// `publicado criar --de-ratoeira` no modo caminho: o ensaio não acusa falta de domínio de
+/// `publicado criar --de-manifesto` no modo caminho: o ensaio não acusa falta de domínio de
 /// publicados, e o criado (ao vivo: o manifesto não traz `modo`) sai com `endereco` em
 /// `https://app.exemplo.com/<slug>/`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn publicado_criar_de_ratoeira_no_modo_caminho() {
+async fn publicado_criar_de_manifesto_no_modo_caminho() {
     let amb = ambiente_hooks(&[HOOKS_PROD]).await;
     let r = configurar(
         &amb,
@@ -4371,14 +4371,14 @@ async fn publicado_criar_de_ratoeira_no_modo_caminho() {
     let area = std::fs::canonicalize(amb._dir.path().join("areas/trabalho")).unwrap();
     escrever(&area.join("playground/pag-c/index.html"), "<h1>c</h1>");
     escrever(
-        &area.join("playground/pag-c/ratoeira-play.json"),
+        &area.join("playground/pag-c/nucleo-play.json"),
         &play("pag-c", "pagina", ",\"entrada\":\"index.html\""),
     );
     let campos = [
         "--area",
         "trabalho",
-        "--de-ratoeira",
-        "playground/pag-c/ratoeira-play.json",
+        "--de-manifesto",
+        "playground/pag-c/nucleo-play.json",
     ];
     let mut ensaio = campos.to_vec();
     ensaio.push("--ensaiar");
@@ -4405,7 +4405,7 @@ async fn publicado_criar_de_ratoeira_no_modo_caminho() {
         r["resultado"]["endereco"], "https://app.exemplo.com/pag-c/",
         "{r}"
     );
-    // Página sem `modo`: ao vivo da pasta (o que a Ratoeira serve hoje).
+    // Página sem `modo`: ao vivo da pasta.
     let (modo, vis, origem) = publicado(&amb, "pag-c").await.expect("criado");
     assert_eq!(
         (modo.as_str(), vis.as_str(), origem.as_str()),

@@ -1512,11 +1512,6 @@ pub async fn filtro(
             Err(e) => crate::c4_estatico::emoldurar_fechada(&srv, e.into_response()),
         };
     }
-    // : `/_ratoeira/*` fora do host por caminho é só o aviso dos apps no contrato da
-    // Ratoeira, e só no laço local (`c4_ponte_ratoeira::atender_laco`); o resto, `404`.
-    if caminho == "/_ratoeira" || caminho.starts_with("/_ratoeira/") {
-        return crate::c4_ponte_ratoeira::atender_laco(&srv, &par, req).await;
-    }
     // F1 da frente de plugins: `plugins.<dominio_apps>` serve só as vistas de plugin
     // (`c4_plugins::servir_vista`), antes de autenticar e sem ler cookie nenhum.
     if !rota_do_host_isolado(&caminho)

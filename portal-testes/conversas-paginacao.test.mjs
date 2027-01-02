@@ -91,7 +91,7 @@ describe('Paginação de VistaConversas (/conversas)', () => {
 
   test('arquivos e imagens em dúvidas resolvem para área de trabalho mesmo quando d.area é slug de time (ex. nerd-ofertas/ads-meta)', async () => {
     estMod.limparEstado();
-    estMod.estado.areas = [{ id: 'trabalho', nome: 'Trabalho', caminho: '/srv/ratoeira/areas/trabalho' }];
+    estMod.estado.areas = [{ id: 'trabalho', nome: 'Trabalho', caminho: '/srv/corppane/areas/trabalho' }];
     estMod.estado.areaAtiva = 'trabalho';
     const porti = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-porti.js', import.meta.url));
     const el = domMod.h('div');

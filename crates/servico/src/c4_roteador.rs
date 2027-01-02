@@ -2,7 +2,7 @@
 //!
 //! ## Cadeia de governança (manifesto → admin → pessoa)
 //!
-//! 1. **Manifesto** (`apps_roteador_manifesto`, sincronizado de `nucleo-app.json` / `ratoeira-app.json`):
+//! 1. **Manifesto** (`apps_roteador_manifesto`, sincronizado de `nucleo-app.json`):
 //!    o app declara motivo, modo máximo pedido, visibilidade (`visivel | oculto | escolha`) e limite
 //!    de chats simultâneos (`1..=12`).
 //! 2. **Aprovação do administrador** (`apps_roteador_aprovacoes`): liga/desliga o roteador para o app
@@ -391,7 +391,7 @@ pub(crate) async fn sincronizar_manifesto_roteador(
     Ok(())
 }
 
-/// Tenta ler `nucleo-app.json` ou `ratoeira-app.json` da pasta do app no disco (confinado à área)
+/// Tenta ler `nucleo-app.json` da pasta do app no disco (confinado à área)
 /// e sincronizar o bloco `roteador` / `conversas` em `apps_roteador_manifesto`.
 async fn sincronizar_manifesto_do_disco(
     nucleo: &NucleoDominio,
@@ -437,7 +437,7 @@ fn ler_roteador_de_pasta(raiz: &Path, pasta_rel: &str) -> Option<RoteadorApp> {
     if !pasta_app.starts_with(&raiz_real) {
         return None;
     }
-    for arq in ["nucleo-app.json", "ratoeira-app.json"] {
+    for arq in ["nucleo-app.json"] {
         let caminho = pasta_app.join(arq);
         let Ok(real) = std::fs::canonicalize(&caminho) else {
             continue;
@@ -457,7 +457,7 @@ fn ler_roteador_de_pasta(raiz: &Path, pasta_rel: &str) -> Option<RoteadorApp> {
         {
             return Some(r);
         }
-        // Compatibilidade com `ratoeira-app.json` que traz o objeto `roteador` ou `conversas`.
+        // Compatibilidade com `nucleo-app.json` que traz o objeto `roteador` ou `conversas`.
         if let Ok(v) = serde_json::from_slice::<Value>(&bytes)
             && let Some(sub) = v.get("roteador").or_else(|| v.get("conversas"))
             && let Ok(r) = serde_json::from_value::<RoteadorApp>(sub.clone())
@@ -1029,7 +1029,8 @@ pub(crate) struct EntradaRotearApp {
     pub titulo: Option<String>,
     #[serde(default)]
     pub esperar_segundos: Option<u64>,
-    /// Carimbo unix (usado pela compatibilidade `/_ratoeira/rotear`).
+    /// Carimbo unix opcional do cliente.
+    #[allow(dead_code)]
     #[serde(default)]
     pub em: Option<i64>,
 }
@@ -1165,7 +1166,7 @@ async fn validar_governanca_para_acao(
     Ok((app, pol))
 }
 
-/// Executa o envio de um pedido ao roteador em nome de um app (usado por HMAC, ponte browser e Ratoeira).
+/// Executa o envio de um pedido ao roteador em nome de um app (usado por HMAC e ponte browser).
 pub(crate) async fn executar_rotear_app(
     srv: &Arc<Srv>,
     nucleo: &NucleoDominio,
@@ -1431,6 +1432,7 @@ pub(crate) struct EntradaConversasApp {
     pub limite: Option<i64>,
     #[serde(default)]
     pub esperar_segundos: Option<u64>,
+    #[allow(dead_code)]
     #[serde(default)]
     pub em: Option<i64>,
 }
@@ -2017,7 +2019,8 @@ pub(crate) struct EntradaTextoApp {
     pub agente: Option<String>,
     #[serde(default)]
     pub modelo: Option<String>,
-    /// Carimbo unix (usado pela compatibilidade `/_ratoeira/texto`).
+    /// Carimbo unix opcional do cliente.
+    #[allow(dead_code)]
     #[serde(default)]
     pub em: Option<i64>,
 }

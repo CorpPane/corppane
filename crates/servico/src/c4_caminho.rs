@@ -10,10 +10,9 @@
 //! - primeiro segmento reservado (`_nucleo`, `_corppane`, `api`, `.well-known`, `favicon.ico`,
 //!   `robots.txt`) ou que não é app nem publicado → `404`;
 //! - `/<nome>` → `308` para `/<nome>/` (a query vai junto);
-//! - `/_ratoeira/*` → ponte dos apps da Ratoeira (`c4_ponte_ratoeira`: `app.js`; as rotas que
-//!   dependem do portal da Ratoeira dão `501`);
 //! - `/<nome>/_nucleo/entrar` → troca do bilhete por sessão `__Secure-{app,pub}_<nome>` com
-//!   `Path=/<nome>/` (`c4_ponte::entrar_por_caminho`); `/<nome>/_nucleo/publicado/mensagem` →
+//!   `Path=/<nome>/` (`c4_ponte::entrar_por_caminho`); `/<nome>/_nucleo/app.js` e `/<nome>/_nucleo/tema.css`
+//!   → ativos da ponte do núcleo; `/<nome>/_nucleo/publicado/mensagem` →
 //!   mensagem de ajuste autenticada para publicados `time` (`c4_ponte::publicado_mensagem_por_caminho`);
 //!   `/<nome>/_nucleo/publicado/ajuste.js` → ajudante leve de envio direto para publicados `time`;
 //!   qualquer outro `/<nome>/_nucleo/*` → `404` (nunca chega ao app nem ao publicado);
@@ -43,7 +42,6 @@ const LIMITE_CORPO_PUBLICADO_MENSAGEM: usize = 16 * 1024;
 pub(crate) const NOMES_RESERVADOS_CAMINHO: &[&str] = &[
     "_nucleo",
     "_corppane",
-    "_ratoeira",
     "api",
     ".well-known",
     "favicon.ico",
@@ -63,8 +61,6 @@ pub(crate) enum RotaCaminho<'a> {
     Invalido,
     /// Nome reservado ou que não pode ser slug: `404` sem ir ao banco.
     NaoEncontrado,
-    /// `/_ratoeira<resto>`: a ponte dos apps da Ratoeira (`c4_ponte_ratoeira`).
-    PonteRatoeira(&'a str),
 }
 
 /// Lê o caminho cru (ainda codificado) do pedido. Ver o cabeçalho do módulo.
@@ -91,9 +87,6 @@ pub(crate) fn rotear(caminho: &str) -> RotaCaminho<'_> {
     };
     if nome.bytes().any(|b| b.is_ascii_uppercase()) {
         return RotaCaminho::Invalido;
-    }
-    if nome == "_ratoeira" {
-        return RotaCaminho::PonteRatoeira(resto);
     }
     if NOMES_RESERVADOS_CAMINHO.contains(&nome) || !nome_pode_ser_slug(nome) {
         return RotaCaminho::NaoEncontrado;
@@ -180,14 +173,6 @@ pub(crate) async fn atender(srv: &Arc<Srv>, ip: IpAddr, alvo: AlvoCaminho, req: 
                 .into_response(),
         ),
         RotaCaminho::NaoEncontrado => fechada(nao_encontrado().into_response()),
-        RotaCaminho::PonteRatoeira(resto) => {
-            match crate::c4_ponte_ratoeira::atender(metodo, resto, alvo.portal.as_deref()) {
-                // O `app.js` sai com os cabeçalhos de ativo da ponte, não a moldura de página.
-                Ok(r) if r.status().is_success() => r,
-                Ok(r) => fechada(r),
-                Err(e) => fechada(e.into_response()),
-            }
-        }
         RotaCaminho::Raiz => match alvo.portal.as_deref() {
             Some(portal) => fechada(redirecionar(
                 StatusCode::FOUND,
@@ -261,6 +246,17 @@ pub(crate) async fn atender(srv: &Arc<Srv>, ip: IpAddr, alvo: AlvoCaminho, req: 
                     Err(e) => return fechada(e.into_response()),
                 }
                 return match crate::c4_ponte::app_js_por_caminho(&alvo, nome, metodo) {
+                    Ok(r) => r,
+                    Err(e) => fechada(e.into_response()),
+                };
+            }
+            if resto == "/_nucleo/tema.css" {
+                match dono_do_nome(srv, nome).await {
+                    Ok(Some(Dono::App)) => {}
+                    Ok(_) => return fechada(nao_encontrado().into_response()),
+                    Err(e) => return fechada(e.into_response()),
+                }
+                return match crate::c4_ponte::tema_css_por_caminho(metodo) {
                     Ok(r) => r,
                     Err(e) => fechada(e.into_response()),
                 };
@@ -396,21 +392,13 @@ mod testes {
                 resto: "/a/B.css"
             }
         );
-        for reservado in NOMES_RESERVADOS_CAMINHO
-            .iter()
-            .filter(|n| **n != "_ratoeira")
-        {
+        for reservado in NOMES_RESERVADOS_CAMINHO {
             assert_eq!(
                 rotear(&format!("/{reservado}/x")),
                 RotaCaminho::NaoEncontrado,
                 "{reservado}"
             );
         }
-        assert_eq!(
-            rotear("/_ratoeira/app.js"),
-            RotaCaminho::PonteRatoeira("/app.js")
-        );
-        assert_eq!(rotear("/_ratoeira"), RotaCaminho::PonteRatoeira(""));
         assert_eq!(rotear("/_nucleo"), RotaCaminho::NaoEncontrado);
         assert_eq!(rotear("/saude"), RotaCaminho::SemBarra("saude"));
     }
