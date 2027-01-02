@@ -165,6 +165,14 @@ function ehSlugRotinaValido(raw) {
   return true;
 }
 
+const RE_PREFIXO_SLUG_NAO_ROTINA = /\b(?:branch|branches|repo|repositorio|worker|workers|bot|bots|servidor|servidores|host|hosts|container|containers|app|apps|timer|timers|service|unit|arquivo|arquivos|pasta|pastas|diretorio|tag|tags|pacote|pacotes)\s*[`"'«(]*\s*$/;
+
+function slugPrecedidoPorNaoRotina(texto, indice) {
+  if (!Number.isInteger(indice) || indice <= 0) return false;
+  const antes = normalizarAscii(txt(texto).slice(Math.max(0, indice - 40), indice));
+  return RE_PREFIXO_SLUG_NAO_ROTINA.test(antes);
+}
+
 function extrairSlugsCandidatosTexto(texto) {
   const vistos = new Set();
   const lista = [];
@@ -175,6 +183,15 @@ function extrairSlugsCandidatosTexto(texto) {
     lista.push(k);
   };
   const t = txt(texto);
+
+  // 0. Loop explícito de `servico operar rotina pausar|ligar` (ex.: `for s in a b c; do ... rotina pausar ...`)
+  const mLoop = /\bfor\s+\w+\s+in\s+([^\n;]{4,400});\s*do\b[^\n]*\brotina\s+(?:pausar|ligar)\b/i.exec(t);
+  if (mLoop) {
+    for (const tok of mLoop[1].matchAll(/(?<![./\\\w-])([a-z][a-z0-9]*(?:-[a-z0-9]+)+)(?![./\\\w-])/gi)) {
+      adicionar(tok[1]);
+    }
+    if (lista.length) return lista;
+  }
 
   // 1. Itens numerados ou em bullet (ex.: "1. **`backup-postgres-cruzado`** — ..." ou "backup-postgres-cruzado — ...")
   const linhas = t.split(/\r?\n/);
@@ -191,17 +208,21 @@ function extrairSlugsCandidatosTexto(texto) {
   }
   if (listados.length) return listados;
 
-  // 2. Slugs explícitos `so-*` em qualquer posição (fora de caminhos/arquivos)
+  // 2. Slugs explícitos `so-*` em qualquer posição (fora de caminhos/arquivos e fora de `branch so-...`)
   for (const m of t.matchAll(/(?<![./\\\w-])(so-[a-z0-9][a-z0-9_-]{2,60})(?![./\\\w-])/gi)) {
+    if (slugPrecedidoPorNaoRotina(t, m.index)) continue;
     adicionar(m[1]);
   }
-  // 3. Slugs em backticks que não são arquivos/paths/comandos
+  // 3. Slugs em backticks que não são arquivos/paths/comandos nem nomes de branch/recurso externo
   for (const m of t.matchAll(/`([a-z][a-z0-9]*(?:-[a-z0-9]+)+)`/gi)) {
+    if (slugPrecedidoPorNaoRotina(t, m.index)) continue;
     adicionar(m[1]);
   }
   // 4. Slugs entre parênteses (ex.: "(backup-postgres-cruzado e securo-backup)")
   for (const m of t.matchAll(/\(([^()\n]{3,140})\)/g)) {
+    const baseIdx = (m.index || 0) + 1;
     for (const tok of m[1].matchAll(/(?<![./\\\w-])([a-z][a-z0-9]*(?:-[a-z0-9]+)+)(?![./\\\w-])/gi)) {
+      if (slugPrecedidoPorNaoRotina(t, baseIdx + (tok.index || 0))) continue;
       adicionar(tok[1]);
     }
   }
@@ -217,7 +238,9 @@ function extrairRefsRotinasDe(pergunta, opTexto) {
   const slugsOp = [];
   const slugsDesconhecidosOp = [];
   const vistosOp = new Set();
-  for (const m of txt(opTexto).matchAll(/(?<![./\\\w-])([a-z][a-z0-9]*(?:-[a-z0-9]+)+)(?![./\\\w-])/gi)) {
+  const opStr = txt(opTexto);
+  for (const m of opStr.matchAll(/(?<![./\\\w-])([a-z][a-z0-9]*(?:-[a-z0-9]+)+)(?![./\\\w-])/gi)) {
+    if (slugPrecedidoPorNaoRotina(opStr, m.index)) continue;
     const k = m[1].toLowerCase();
     if (!ehSlugRotinaValido(k) || vistosOp.has(k)) continue;
     // Se a pergunta lista slugs, aceita da opção os que estão na pergunta ou começam com `so-`

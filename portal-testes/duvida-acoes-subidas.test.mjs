@@ -410,4 +410,34 @@ describe('Ações executáveis inline nas dúvidas (subidas e lotes)', () => {
     assert.equal(pCronValido.itens[0].cron, '*/30 * * * *');
     limparEstado();
   });
+
+  test('#103630: "(branch so-infra)" não vira slug de rotina e pausa todas as 5 rotinas do loop', () => {
+    limparEstado();
+    estado.eu = { pessoa: 'leo', papel: 'administrador', tipo_ator: 'pessoa' };
+    const duv103630 = {
+      id: 103630,
+      pergunta: [
+        'Duplicado na Agenda: envio-github foi reativado. Outros 4 scripts (backup-postgres-cruzado, securo-backup, so-walg-painel-ensaio, vigia-index-lock) voltaram ligada=1.',
+        'for s in envio-github backup-postgres-cruzado securo-backup so-walg-painel-ensaio vigia-index-lock; do sudo -u corppane-prod /opt/corppane/atual/servico operar rotina pausar --slug "$s"; done',
+        'Posso pôr .secrets/nb-4070-hp-leitura.env no .gitignore em branch so-infra?',
+      ].join('\n'),
+      opcoes: [
+        'Pausei os 5 duplicados na Agenda + pode pôr .secrets/nb-4070-hp-leitura.env no .gitignore (branch so-infra)',
+        'Pausei os 5 duplicados na Agenda + liberar chmod g+r em .secrets/nb-4070-hp-leitura.env',
+      ],
+    };
+
+    const p1 = resolverPlanoOpcaoDuvida(duv103630, duv103630.opcoes[0]);
+    assert.ok(p1, 'opção 1 deve resolver rotina_pausar das 5 rotinas reais');
+    assert.equal(p1.acao, 'rotina_pausar');
+    assert.deepEqual(p1.itens.map((x) => x.slug), [
+      'envio-github',
+      'backup-postgres-cruzado',
+      'securo-backup',
+      'so-walg-painel-ensaio',
+      'vigia-index-lock',
+    ]);
+    assert.ok(!p1.itens.some((x) => x.slug === 'so-infra'), 'branch so-infra nunca pode virar rotina');
+    limparEstado();
+  });
 });
