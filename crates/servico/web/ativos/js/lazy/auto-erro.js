@@ -67,7 +67,7 @@ let canal = null;
 
 const normVersao = (v) => (typeof v === 'string' ? v.trim().replace(/^v/i, '').toLowerCase() : '');
 
-/** Extrai o segmento `<versao>` de `/ativos/<versao>/...` (vazio em casca nativa/file://). */
+/** Extrai o segmento `<versao>` de `ativos/<versao>/...` (vazio em casca nativa/file://). */
 export function versaoAtivosDaAba(url = import.meta.url) {
   const m = /\/ativos\/v?([0-9a-f]{6,64})\//i.exec(String(url || ''));
   return m ? m[1].toLowerCase() : '';

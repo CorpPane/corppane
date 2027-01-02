@@ -174,8 +174,8 @@ button.n3a-acesso-selo:focus-visible {
     flex: none;
   }
 
-  /* Oculta o .conv-mae-slot duplicado quando o topo compacto está ativo no desktop */
-  .painel-conversa:has(.n3a-topo-bar:not([hidden])) .conv-mae-slot {
+  /* Oculta o .conv-mae-slot duplicado quando o topo compacto está ativo no desktop (sem :has frágil) */
+  .painel-conversa[data-tem-topo="1"] .conv-mae-slot {
     display: none;
   }
 
@@ -197,8 +197,59 @@ button.n3a-acesso-selo:focus-visible {
 }
 
 /* Evita duplicar provedor/modelo e pasta: quando a barra resumida já exibe identidade, oculta .conv-meta e o símbolo irmão */
-.painel-conversa:has(:is(.n3a-topo-bar, .n3a-cab-ident-bar)[data-tem-ident="1"]:not([hidden])) .conv-sub > :is(.conv-meta, [data-sim-de]) {
+.painel-conversa[data-tem-ident="1"] .conv-sub > :is(.conv-meta, [data-sim-de]) {
   display: none;
+}
+
+.cvp-vistas-extra {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: none;
+}
+
+.cvp-vistas-extra .plano-faixa {
+  margin: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--linha);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.n3a-duvida-pilula {
+  display: none;
+  width: 100%;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 12px;
+  border: 1px solid var(--vez-linha);
+  border-left: 3px solid var(--vez-led);
+  border-radius: var(--raio-1);
+  background: var(--vez-suave);
+  color: var(--vez-texto);
+  font-size: var(--t-apoio);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.n3a-duvida-conv[data-pilula="1"] > .n3a-duvida-pilula {
+  display: flex;
+}
+
+.n3a-duvida-conv[data-pilula="1"] > .permissao.duvida {
+  display: none;
+}
+
+.n3a-id-copiar[data-copiado="1"] {
+  border-color: var(--ok);
+  color: var(--ok-texto);
 }
 
 @container conversa (max-width: 620px) {
@@ -206,8 +257,14 @@ button.n3a-acesso-selo:focus-visible {
     display: none;
   }
 
-  .n3a-cab-ident-bar:not([hidden]) {
+  .painel-conversa[data-n3a-gaveta="aberta"] .n3a-topo-bar:not([hidden]) {
     display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+    padding: 4px 10px 6px;
+    border-top: 1px solid var(--linha);
+    background: var(--painel);
   }
 
   .n3a-topo-acesso-mob:not([hidden]) {
@@ -382,7 +439,7 @@ button.n3a-acesso-selo:focus-visible {
   background: var(--campo);
   color: var(--texto-2);
   font-family: inherit;
-  font-size: 12px;
+  font-size: var(--t-apoio);
   font-weight: 600;
   line-height: 1.2;
   white-space: nowrap;
@@ -402,8 +459,8 @@ button.n3a-acesso-selo:focus-visible {
   color: var(--texto);
 }
 .n3a-id-copiar.copiado {
-  border-color: var(--ok, #16a34a);
-  color: var(--ok, #16a34a);
+  border-color: var(--ok);
+  color: var(--ok-texto);
 }
 
 .n3a-cab-ident-slot {
@@ -420,7 +477,7 @@ button.n3a-acesso-selo:focus-visible {
   flex-wrap: wrap;
   gap: 5px;
   min-width: 0;
-  font-size: 12.5px;
+  font-size: var(--t-apoio);
   line-height: 1.25;
   color: var(--texto-2);
 }
@@ -443,7 +500,7 @@ button.n3a-acesso-selo:focus-visible {
   white-space: nowrap;
 }
 .n3a-ident-slug {
-  font-size: 12px;
+  font-size: var(--t-apoio);
   color: var(--texto-2);
 }
 .n3a-ident-mod {
@@ -452,7 +509,7 @@ button.n3a-acesso-selo:focus-visible {
   border: 1px solid var(--linha);
   background: var(--campo);
   color: var(--texto-2);
-  font-size: 11.5px;
+  font-size: var(--t-apoio);
   white-space: nowrap;
 }
 
@@ -474,7 +531,7 @@ button.n3a-acesso-selo:focus-visible {
   width: 100%;
 }
 .n3a-colabs-rot {
-  font-size: 11.5px;
+  font-size: var(--t-apoio);
   font-weight: 600;
   color: var(--texto-2);
   white-space: nowrap;
@@ -501,7 +558,7 @@ button.n3a-acesso-selo:focus-visible {
   background: var(--campo);
   color: var(--texto);
   font-family: inherit;
-  font-size: 12px;
+  font-size: var(--t-apoio);
   line-height: 1.2;
   white-space: nowrap;
 }
@@ -555,7 +612,7 @@ button.n3a-colab-chip:focus-visible {
 }
 .n3a-colab-est {
   color: var(--texto-2);
-  font-size: 11.5px;
+  font-size: var(--t-apoio);
 }
 
 .n3a-porti-ident {
@@ -571,9 +628,11 @@ button.n3a-colab-chip:focus-visible {
 
 @media (max-width: 720px), (pointer: coarse) {
   .n3a-id-copiar,
-  button.n3a-colab-chip {
-    min-height: 32px;
-    padding: 4px 10px;
+  button.n3a-colab-chip,
+  .n3a-topo-acesso-mob .n3a-acesso-selo,
+  button.n3a-acesso-selo {
+    min-height: 44px;
+    padding: 6px 12px;
   }
   .n3a-colab-nome {
     max-width: 185px;

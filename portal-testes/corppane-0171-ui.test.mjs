@@ -19,9 +19,12 @@ const CSS_LAZY = join(WEB, 'ativos', 'css', 'lazy');
 
 const estadoMod = await import(new URL('../crates/servico/web/ativos/js/estado.js', import.meta.url));
 const convMod = await import(new URL('../crates/servico/web/ativos/js/conversa.js', import.meta.url));
-const vistasMod = await import(new URL('../crates/servico/web/ativos/js/vistas.js', import.meta.url));
+const vistasBase = await import(new URL('../crates/servico/web/ativos/js/vistas.js', import.meta.url));
+const vistaPortiMod = await import(new URL('../crates/servico/web/ativos/js/lazy/vista-porti.js', import.meta.url));
+const vistaConvMod = await import(new URL('../crates/servico/web/ativos/js/lazy/vista-conversas.js', import.meta.url));
+const vistasMod = { ...vistasBase, ...vistaPortiMod, ...vistaConvMod };
 const caixaMod = await import(new URL('../crates/servico/web/ativos/js/caixa.js', import.meta.url));
-const panelLatMod = await import(new URL('../crates/servico/web/ativos/js/painelLateral.js', import.meta.url));
+const panelLatMod = await import(new URL('../crates/servico/web/ativos/js/lazy/painelLateral.js', import.meta.url));
 const sidebarMod = await import(new URL('../crates/servico/web/ativos/js/sidebar.js', import.meta.url));
 const sseMod = await import(new URL('../crates/servico/web/ativos/js/sse.js', import.meta.url));
 

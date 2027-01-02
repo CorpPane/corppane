@@ -42,16 +42,22 @@ export function abrirNovaSessao(noPreferido) {
   let intencao = new Intencao();
   let assinatura = '';
 
+  const avancadas = h('details.ns-avancadas', { ...(nos.length ? {} : { open: true }) },
+    h('summary', 'Opções avançadas'),
+    h('div.ns-avancadas-corpo',
+      h('label.rotulo', 'Máquina de destino', selNo, ajudaNo),
+      h('label.rotulo', 'Perfil de credencial', selPerfil, h('span.ajuda', `Perfis criados na máquina. O ${PRODUTO} nunca vê segredos.`)),
+      h('label.rotulo', 'Modo de permissão', selModo),
+      h('label.rotulo', 'Modelo (opcional)', selModelo),
+      h('label.rotulo', 'Esforço (opcional)', selEsforco),
+    ),
+  );
   const form = h('form.form-grade', { novalidate: true },
-    h('label.rotulo', 'Máquina de destino', selNo, ajudaNo),
-    h('label.rotulo', 'Agente', selAgente),
-    h('label.rotulo', 'Perfil de credencial', selPerfil, h('span.ajuda', `Perfis criados na máquina. O ${PRODUTO} nunca vê segredos.`)),
     h('label.rotulo', 'Pasta de trabalho', campoPasta, listaPastas),
     sugestoes,
-    h('label.rotulo', 'Modo de permissão', selModo),
-    h('label.rotulo', 'Modelo (opcional)', selModelo),
-    h('label.rotulo', 'Esforço (opcional)', selEsforco),
+    h('label.rotulo', 'Agente', selAgente),
     h('label.rotulo', 'Primeiro pedido (opcional)', campoPedido),
+    avancadas,
     alerta,
   );
 
@@ -182,7 +188,10 @@ export function abrirNovaSessao(noPreferido) {
       return;
     }
     const c = corpoPedido();
-    if (!c.no || !c.agente || !c.perfil) return erro('Escolha máquina, agente e perfil.');
+    if (!c.no || !c.agente || !c.perfil) {
+      avancadas.open = true;
+      return erro('Escolha máquina, agente e perfil.');
+    }
     if (!/^(\/|[A-Za-z]:[\\/])/.test(c.pasta)) return erro('Informe o caminho absoluto da pasta de trabalho.');
     if (c.primeiro_pedido && bytesUtf8(c.primeiro_pedido.texto) > LIMITE_TEXTO) return erro('O primeiro pedido passa de 200.000 bytes.');
     const ass = JSON.stringify(c);

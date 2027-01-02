@@ -8,6 +8,15 @@
   background: var(--painel);
 }
 
+.nav-aba {
+  position: relative;
+}
+
+.nav-menu-mais-bt {
+  display: none;
+  flex: none;
+}
+
 .nav-barra, .nav-controles, .nav-subabas, .nav-faixa-controle, .nav-faixa-ajuda, .nav-mob-barra {
   display: flex;
   flex-wrap: wrap;
@@ -214,6 +223,16 @@
   cursor: crosshair;
 }
 
+.nav-tela[data-clique-dir="1"] {
+  outline: 2px dashed var(--vez-led);
+  outline-offset: -3px;
+}
+
+.nav-tela.nav-longpress {
+  outline: 3px solid var(--marca);
+  outline-offset: -3px;
+}
+
 .nav-aba[data-nav-modo="observar"] .nav-tela {
   cursor: default;
 }
@@ -316,6 +335,65 @@
   object-fit: contain;
 }
 
+@media (max-width: 720px) {
+  .nav-menu-mais-bt {
+    display: inline-flex;
+  }
+
+  .nav-barra {
+    flex-wrap: nowrap;
+    padding: 4px 6px;
+    gap: 4px;
+  }
+
+  .nav-barra [data-nav-acao="avancar"],
+  .nav-barra [data-nav-acao="recarregar"],
+  .nav-barra [data-nav-acao="ir"] {
+    display: none;
+  }
+
+  .nav-aba[data-nav-menu-aberto="0"] .nav-controles {
+    display: none;
+  }
+
+  .nav-aba[data-nav-menu-aberto="1"] .nav-controles {
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    top: 54px;
+    z-index: 25;
+    border: 1px solid var(--linha-botao);
+    border-radius: var(--raio-2);
+    box-shadow: var(--sombra-flutua);
+    background: var(--painel);
+  }
+
+  .nav-mob-barra {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding: 4px 6px;
+    gap: 4px;
+    scrollbar-width: none;
+  }
+
+  .nav-mob-barra::-webkit-scrollbar {
+    display: none;
+  }
+
+  .nav-mob-tec-wrap {
+    position: fixed;
+    left: 6px;
+    right: 6px;
+    bottom: 58px;
+    z-index: 26;
+    background: var(--painel);
+    padding: 6px;
+    border: 1px solid var(--linha-botao);
+    border-radius: var(--raio-2);
+    box-shadow: var(--sombra-flutua);
+  }
+}
+
 @media (max-width: 720px), (pointer: coarse) {
   .nav-mob-barra {
     display: flex;
@@ -323,21 +401,28 @@
 
   .nav-barra .botao,
   .nav-controles .botao,
+  .nav-subabas .botao,
   .nav-mob-barra .botao,
   .nav-seg-bt {
-    min-height: 40px;
-    min-width: 40px;
+    min-height: 44px;
+    min-width: 44px;
   }
 
   .nav-url,
   .nav-perfil,
   .nav-mob-tec-input {
     font-size: 16px;
-    min-height: 40px;
+    min-height: 44px;
   }
 
   .nav-perfil {
     max-width: 100%;
     flex: 1 1 160px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nav-seg-bt {
+    transition: none;
   }
 }

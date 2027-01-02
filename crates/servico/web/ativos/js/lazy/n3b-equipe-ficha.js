@@ -148,22 +148,74 @@ export async function abrirFicha(v, f, opcoes = {}) {
       f ? h('div.n3b-meta', seloEstado(vivo.estado === 'rodando' ? 'trabalhando' : vivo.estado === 'esperando_permissao' ? 'espera' : 'livre', vivo.estado === 'rodando' ? 'trabalhando' : vivo.estado === 'esperando_permissao' ? 'esperando por ti' : 'livre')) : null,
     ),
   );
-  const corpo = h('div.n3b-dlg-corpo.ficha',
-    faixaConflito,
-    faixaModelo,
+  const abaGeral = h('div.ficha-aba-painel', { role: 'tabpanel', 'data-ficha-painel': 'geral' },
     topo,
     h('section.ficha-sec', { 'aria-label': 'Lugar na equipe' },
       h('div.n3b-form-2', rotulado('Setor', selSetor), rotulado('Projeto', selProj)),
       so ? h('div', h('span.n3b-campo-rot', 'Cargo'), h('p', T(base.cargo, '—'))) : rotulado('Cargo e papel', cargo),
     ),
-    apSec,
+  );
+  const abaModelo = h('div.ficha-aba-painel', { role: 'tabpanel', 'data-ficha-painel': 'modelo', hidden: true },
     h('section.ficha-sec', { 'aria-label': 'Comportamento e regras' },
-      h('h3', 'Comportamento'),
+      h('h3', 'Modelo e limites'),
       h('div.n3b-form-2', rotulado('Motor e modelo preferido', selModelo), rotulado('Esforço', selEsforco)),
       rotulado('Modo padrão das conversas', selModo, 'Subir, gastar, mandar pra fora e apagar sempre pedem o teu ok, em qualquer modo.'),
       so ? h('div', h('span.n3b-campo-rot', 'Instruções próprias'), h('pre.n3b-pre', { tabindex: '0' }, T(base.instrucoes, '—'))) : rotulado('Instruções próprias', instr, 'Entram no contexto de toda conversa deste funcionário.'),
     ),
+  );
+  const abaAvancado = h('div.ficha-aba-painel', { role: 'tabpanel', 'data-ficha-painel': 'avancado', hidden: true },
+    apSec,
     secConv,
+    !apSec && !secConv ? h('p.apoio', 'Nenhum detalhe adicional disponível.') : null,
+  );
+  const ABAS_FICHA = [
+    ['geral', 'Geral', abaGeral],
+    ['modelo', 'Modelo & Limites', abaModelo],
+    ['avancado', 'Memória & Avançado', abaAvancado],
+  ];
+  const abasBts = new Map();
+  const ativarAbaFicha = (id) => {
+    for (const [k, , painel] of ABAS_FICHA) {
+      const ativo = k === id;
+      painel.hidden = !ativo;
+      const bt = abasBts.get(k);
+      if (bt) {
+        bt.setAttribute('aria-selected', ativo ? 'true' : 'false');
+        bt.setAttribute('tabindex', ativo ? '0' : '-1');
+      }
+    }
+  };
+  const barraAbasFicha = h('div.sub-abas.ficha-abas', { role: 'tablist', 'aria-label': 'Seções da ficha' },
+    ABAS_FICHA.map(([id, rot]) => {
+      const bt = h('button.sub-aba', {
+        type: 'button',
+        role: 'tab',
+        'data-ficha-aba': id,
+        'aria-selected': id === 'geral' ? 'true' : 'false',
+        tabindex: id === 'geral' ? '0' : '-1',
+      }, rot);
+      bt.addEventListener('click', () => ativarAbaFicha(id));
+      bt.addEventListener('keydown', (e) => {
+        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+        e.preventDefault();
+        const ids = ABAS_FICHA.map((x) => x[0]);
+        const idx = ids.indexOf(id);
+        const prox = ids[(idx + (e.key === 'ArrowRight' ? 1 : ids.length - 1)) % ids.length];
+        ativarAbaFicha(prox);
+        const alvo = abasBts.get(prox);
+        if (alvo) alvo.focus();
+      });
+      abasBts.set(id, bt);
+      return bt;
+    }),
+  );
+  const corpo = h('div.n3b-dlg-corpo.ficha',
+    faixaConflito,
+    faixaModelo,
+    barraAbasFicha,
+    abaGeral,
+    abaModelo,
+    abaAvancado,
   );
   if (so) avisarOcultos(corpo, 'na ficha');
 
@@ -185,10 +237,38 @@ export async function abrirFicha(v, f, opcoes = {}) {
     };
   };
 
+  const renderDiffConflito = (servidor, local) => {
+    if (!servidor || typeof servidor !== 'object') return null;
+    const campos = [
+      ['nome', 'Nome'],
+      ['cargo', 'Cargo'],
+      ['setor_id', 'Setor'],
+      ['projeto_id', 'Projeto'],
+      ['harness', 'Motor'],
+      ['modelo', 'Modelo'],
+      ['esforco', 'Esforço'],
+      ['modo_padrao', 'Modo padrão'],
+      ['instrucoes', 'Instruções'],
+    ];
+    const mudados = campos.filter(([k]) => {
+      const a = servidor[k] === undefined || servidor[k] === null ? '' : String(servidor[k]);
+      const b = local[k] === undefined || local[k] === null ? '' : String(local[k]);
+      return a !== b;
+    });
+    if (!mudados.length) return h('p.apoio', 'Nenhum campo de texto difere da versão do servidor.');
+    return h('div.ficha-diff', { 'data-diff-409': String(mudados.length) },
+      mudados.map(([k, rot]) => h('div.ficha-diff-linha',
+        h('strong', rot),
+        h('span.ficha-diff-srv', 'Servidor: ', T(servidor[k], '—')),
+        h('span.ficha-diff-loc', 'Tua versão: ', T(local[k], '—')),
+      )),
+    );
+  };
+
   const salvar = async () => {
     const corpoReq = coletar();
-    if (!corpoReq.nome) { avisar('O nome é obrigatório.', true); nome.focus(); return; }
-    if (novo && !RE_SLUG.test(slug.value.trim())) { avisar('Identificador inválido: use a-z, 0-9 e hífen.', true); slug.focus(); return; }
+    if (!corpoReq.nome) { ativarAbaFicha('geral'); avisar('O nome é obrigatório.', true); nome.focus(); return; }
+    if (novo && !RE_SLUG.test(slug.value.trim())) { ativarAbaFicha('geral'); avisar('Identificador inválido: use a-z, 0-9 e hífen.', true); slug.focus(); return; }
     btSalvar.setAttribute('aria-busy', 'true');
     try {
       if (novo) await mandar('POST', '/api/v1/equipe/funcionarios', { ...corpoReq, identificador: slug.value.trim(), ...(modeloCatalogoId ? { modelo_catalogo_id: modeloCatalogoId } : {}) }, chave);
@@ -201,6 +281,7 @@ export async function abrirFicha(v, f, opcoes = {}) {
       if (!(e instanceof ErroApi && e.rede)) chave = novaChave();
       if (e instanceof ErroApi && e.status === 400 && /esfor/i.test(String(e.message || ''))) {
         // esforço fora da lista do servidor (low..max, persistent): marca o campo e diz o que o servidor disse
+        ativarAbaFicha('modelo');
         selEsforco.setAttribute('aria-invalid', 'true');
         selEsforco.focus();
         avisar(mensagemAmigavel(e), true);
@@ -208,9 +289,11 @@ export async function abrirFicha(v, f, opcoes = {}) {
         // 409: a ficha mudou no servidor. Nada do que se digitou some (S-44 / TW-23).
         const atual = e.detalhes && (e.detalhes.atual || e.detalhes.servidor);
         limpar(faixaConflito, icone('dif'),
-          h('span', 'Outra pessoa ou agente salvou esta ficha depois que tu abriste. As tuas mudanças continuam aqui. ',
-            atual ? 'A versão do servidor está abaixo; salvar de novo sobrescreve com a tua.' : 'Salvar de novo sobrescreve com a tua.'),
-          atual ? h('pre.n3b-pre', { tabindex: '0' }, T(JSON.stringify(atual, null, 2))) : null,
+          h('div.ficha-conflito-corpo',
+            h('span', 'Outra pessoa ou agente salvou esta ficha depois que tu abriste. As tuas mudanças continuam aqui. ',
+              atual ? 'Compare abaixo; salvar de novo sobrescreve com a tua.' : 'Salvar de novo sobrescreve com a tua.'),
+            atual ? renderDiffConflito(atual, corpoReq) : null,
+          ),
         );
         faixaConflito.hidden = false;
         const nv = e.detalhes && (e.detalhes.versao_atual || e.detalhes.etag);

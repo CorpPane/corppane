@@ -99,10 +99,16 @@ export function textoErroDesafio(e) {
   return typeof e === 'string' ? e : textoErro(e);
 }
 
+/** Interpreta `resumo_canonico` (JSON ou texto livre) em objeto/string. */
+function parsearResumo(resumo) {
+  if (typeof resumo !== 'string') return resumo;
+  try { return JSON.parse(resumo); } catch { return resumo; }
+}
+
 /** `resumo_canonico` vem como texto JSON (`{"acao":…,"alvo":{…}}`); vira linhas chave → valor. */
 function linhasResumo(resumo, prefixo = '', saida = []) {
-  let r = resumo;
-  if (typeof r === 'string') { try { r = JSON.parse(r); } catch { return [[prefixo || 'resumo', r]]; } }
+  const r = parsearResumo(resumo);
+  if (typeof r === 'string') return [[prefixo || 'resumo', r]];
   for (const [k, v] of Object.entries(obj(r))) {
     const nome = prefixo ? `${prefixo} ${k}` : k;
     if (v === null || v === undefined) continue;
@@ -111,6 +117,31 @@ function linhasResumo(resumo, prefixo = '', saida = []) {
     else saida.push([nome, String(v)]);
   }
   return saida;
+}
+
+/** Resumo humano curto (1–2 linhas) exibido acima dos detalhes técnicos recolhíveis. */
+function resumoHumano(acaoCodigo, resumo) {
+  const r = parsearResumo(resumo);
+  if (typeof r === 'string' && r.trim()) {
+    const txt = r.trim();
+    return seguro(txt.length > 160 ? `${txt.slice(0, 159)}…` : txt);
+  }
+  const o = obj(r);
+  const acao = String(o.acao || acaoCodigo || '').trim();
+  const alvoObj = obj(o.alvo);
+  const partesAlvo = [];
+  for (const [k, v] of Object.entries(alvoObj)) {
+    if (v === null || v === undefined || v === '') continue;
+    if (k === 'operacao' && String(v) === acao) continue;
+    const val = Array.isArray(v)
+      ? (v.length > 3 ? `${v.length} itens` : v.map((x) => (typeof x === 'object' ? JSON.stringify(x) : String(x))).join(', '))
+      : typeof v === 'object' ? JSON.stringify(v) : String(v);
+    partesAlvo.push(`${k.replace(/_/g, ' ')}: ${val}`);
+    if (partesAlvo.length >= 2) break;
+  }
+  const linha = [acao ? `Ação: ${acao}` : '', ...partesAlvo].filter(Boolean).join(' · ');
+  if (!linha) return 'Confira os detalhes técnicos abaixo antes de confirmar.';
+  return seguro(linha.length > 160 ? `${linha.slice(0, 159)}…` : linha);
 }
 
 /** Lista legível do resumo canônico (chaves e valores do servidor, todos revelados). */
@@ -161,36 +192,58 @@ export async function obterDesafio(tipo, acao) {
     const concluir = () => { feito = id; dlg.close(); };
 
     // Ação liberada sem Passkey: só o botão comum, que manda {metodo:"sessao"}.
-    const btSessao = soSessao ? botao(rotuloSessao(acaoCodigo), { classe: 'primario', 'data-acao': 'desafio-sessao' }, async () => {
+    const rotSessao = rotuloSessao(acaoCodigo);
+    const btSessao = soSessao ? botao(rotSessao, { classe: 'primario', 'data-acao': 'desafio-sessao' }, async () => {
       erro.hidden = true;
       btSessao.disabled = true;
-      try { await enviar({ metodo: 'sessao' }); concluir(); } catch (e) { mostrarErro(e); } finally { btSessao.disabled = false; }
+      btSessao.setAttribute('aria-busy', 'true');
+      btSessao.textContent = 'Verificando…';
+      try { await enviar({ metodo: 'sessao' }); concluir(); } catch (e) { mostrarErro(e); } finally {
+        btSessao.disabled = false;
+        btSessao.removeAttribute('aria-busy');
+        btSessao.textContent = rotSessao;
+      }
     }) : null;
 
-    const btPasskey = soSessao || !metodos.passkey ? null : botao('Confirmar com Passkey', { classe: 'primario', 'data-acao': 'desafio-passkey' }, async () => {
+    const rotPasskey = 'Confirmar com Passkey';
+    const btPasskey = soSessao || !metodos.passkey ? null : botao(rotPasskey, { classe: 'primario', 'data-acao': 'desafio-passkey' }, async () => {
       erro.hidden = true;
       btPasskey.disabled = true;
+      btPasskey.setAttribute('aria-busy', 'true');
+      btPasskey.textContent = 'Verificando…';
       try {
         // Etapa 1: o servidor devolve as opções da cerimônia vinculadas a este desafio.
         const { dados: e1 } = await enviar({ metodo: 'passkey' });
         if (!e1 || !e1.opcoes_webauthn) throw 'O servidor não devolveu as opções da Passkey.';
         // Etapa 2: a asserção, uso único.
-        await enviar({ metodo: 'passkey', resposta_webauthn: await assinarPasskey(e1.opcoes_webauthn) });
+        btPasskey.textContent = 'Aguardando Passkey…';
+        const resposta_webauthn = await assinarPasskey(e1.opcoes_webauthn);
+        btPasskey.textContent = 'Verificando…';
+        await enviar({ metodo: 'passkey', resposta_webauthn });
         concluir();
       } catch (e) {
         mostrarErro(e);
       } finally {
         btPasskey.disabled = false;
+        btPasskey.removeAttribute('aria-busy');
+        btPasskey.textContent = rotPasskey;
       }
     });
 
-    const btSenha = temSenha ? botao('Confirmar com senha e código', { 'data-acao': 'desafio-senha' }, async () => {
+    const rotSenha = 'Confirmar com senha e código';
+    const btSenha = temSenha ? botao(rotSenha, { 'data-acao': 'desafio-senha' }, async () => {
       erro.hidden = true;
       const corpo = { metodo: 'senha_totp', senha: senha.value, codigo_totp: totp.value.trim() };
       senha.value = '';
       totp.value = '';
       btSenha.disabled = true;
-      try { await enviar(corpo); concluir(); } catch (e) { mostrarErro(e); } finally { btSenha.disabled = false; }
+      btSenha.setAttribute('aria-busy', 'true');
+      btSenha.textContent = 'Verificando…';
+      try { await enviar(corpo); concluir(); } catch (e) { mostrarErro(e); } finally {
+        btSenha.disabled = false;
+        btSenha.removeAttribute('aria-busy');
+        btSenha.textContent = rotSenha;
+      }
     }) : null;
 
     const dlg = abrirDialogo({
@@ -203,7 +256,8 @@ export async function obterDesafio(tipo, acao) {
           ? 'Ação de Nível 3: confira o resumo que o servidor montou e confirme com a tua Passkey. Código do autenticador sozinho não vale aqui.'
           : temSenha ? 'Confira o resumo e confirme com a tua Passkey ou, se ainda não tem uma, com a senha atual e o código do autenticador.'
             : 'Confira o resumo e confirme com a tua Passkey.'),
-        blocoResumo(resumo),
+        h('p.n4t-des-resumo', resumoHumano(acaoCodigo, resumo)),
+        h('details.n4t-des-tec', h('summary', 'Ver resumo técnico'), blocoResumo(resumo)),
         metodos.aparelho && !soSessao ? h('p.apoio', { 'data-metodo': 'aparelho' }, 'Também dá para confirmar no aparelho pareado, pelo app.') : null,
         !soSessao && !metodos.passkey && !temSenha ? h('p.alerta', 'Nenhum método de confirmação disponível neste navegador.') : null,
         expiraEm ? h('p.apoio', 'Vale por mais ', contagem(expiraEm, () => { erro.hidden = false; erro.textContent = 'O desafio venceu. Feche e tente de novo.'; }), '.') : null,
@@ -216,5 +270,7 @@ export async function obterDesafio(tipo, acao) {
     // Métodos oferecidos, para o teste e para quem inspeciona a tela.
     dlg.setAttribute('data-metodos', soSessao ? 'sessao'
       : [metodos.passkey && 'passkey', temSenha && 'senha_totp', metodos.aparelho && 'aparelho'].filter(Boolean).join(' '));
+    const btPrimario = btSessao || btPasskey || btSenha;
+    if (btPrimario && typeof btPrimario.focus === 'function') btPrimario.focus();
   });
 }

@@ -18,6 +18,7 @@ import { PainelMcpExterno } from './mcp-externo.js';
 import {
   criarAgenteMuse, renderBannerSugestaoMuse, sessaoDetectaMuse, sugestaoMuseDispensada, temAgenteMuse,
 } from './muse-sugestao.js';
+import { baixarPacoteExtensao, abrirPareamentoExtensao } from './n4t-computadores.js';
 
 const souPessoa = () => !!estado.eu && estado.eu.tipo_ator === 'pessoa';
 /** c5_cofres.rs MOTIVO_COFRE_EXTERNO: a troca é no provedor (501). */
@@ -709,11 +710,15 @@ export class PainelIntegracoes {
       h('div.acoes',
         botao('Ferramentas', { classe: 'pequeno', 'data-acao': 'ferramentas-int' }, () => this.ferramentas(i)),
         botao('Ver chave no cofre', { classe: 'pequeno', icone: 'cadeado', 'data-acao': 'ver-chave-int' }, () => this.aoIrChaves(txt(i.chave_nome))),
-        botaoForaDeOnda('Reconectar', { acao: 'reconectar-int', nome: 'integracao_reconectar', motivo: MOTIVO_SEM_ROTA }),
-        botaoForaDeOnda('Editar', { icone: 'editar', acao: 'editar-int', nome: 'integracao_editar', motivo: MOTIVO_SEM_ROTA }),
-        botaoForaDeOnda('Remover', { classe: 'perigo pequeno', acao: 'remover-int', nome: 'integracao_remover', motivo: MOTIVO_SEM_ROTA }),
       ),
-      h('p.apoio', 'Ligar, desligar e mudar o escopo: ', MOTIVO_SEM_ROTA),
+      h('details.n4t-fora-det',
+        h('summary', 'Indisponíveis neste servidor (3)'),
+        h('div.n4t-fora-det-corpo',
+          botaoForaDeOnda('Reconectar', { acao: 'reconectar-int', nome: 'integracao_reconectar', motivo: MOTIVO_SEM_ROTA }),
+          botaoForaDeOnda('Editar', { icone: 'editar', acao: 'editar-int', nome: 'integracao_editar', motivo: MOTIVO_SEM_ROTA }),
+          botaoForaDeOnda('Remover', { classe: 'perigo pequeno', acao: 'remover-int', nome: 'integracao_remover', motivo: MOTIVO_SEM_ROTA }),
+          h('p.apoio', 'Ligar, desligar e mudar o escopo: ', MOTIVO_SEM_ROTA),
+        )),
     );
   }
 
@@ -858,18 +863,25 @@ export class PainelNavegadores {
       h('div.orq-card-meta', h('span', `${abas} de ${Number(n.max_abas) || 0} abas`), h('span', 'Último uso ', quando(n.ultimo_uso_em))),
       n.no_id ? h('div.apoio', 'Na máquina ', h('span.mono', seguro(n.no_id))) : null,
       sessao ? h('p.apoio', { 'data-sessao-ao-vivo': txt(sessao.id) }, sessao.modo_controle === 'assumido' ? 'Alguém está no controle desta tela.' : 'Tela ao vivo aberta só para ver.') : null,
-      souPessoa() ? h('div.acoes',
-        botaoForaDeOnda('Ver ao vivo', { icone: 'olho', acao: 'ver-ao-vivo', nome: 'navegador_ver', motivo: MOTIVO_PONTE }),
-        botaoForaDeOnda('Assumir', { acao: 'assumir-nav', nome: 'navegador_assumir', motivo: MOTIVO_PONTE }),
-        botaoForaDeOnda(n.estado === 'desligado' ? 'Ligar' : 'Desligar', { acao: 'ligar-nav', nome: 'navegador_ligar', motivo: MOTIVO_SEM_ROTA }),
-        n.tipo === 'efemero' ? null : botaoForaDeOnda('Importar cookies', { acao: 'importar-cookies', nome: 'navegador_importar_cookies', motivo: MOTIVO_PONTE }),
-        botaoForaDeOnda('Limpar logins', { classe: 'perigo pequeno', acao: 'limpar-logins', nome: 'navegador_limpar_logins', motivo: MOTIVO_SEM_ROTA }),
-        botao('Apagar', { classe: 'perigo pequeno', 'data-acao': 'apagar-navegador' }, async () => {
-          const ok = await confirmarDestrutivo({ titulo: `Apagar ${txt(n.nome, 'este navegador')}?`, texto: 'A tela ao vivo aberta fecha e o navegador sai da lista.', rotuloOk: 'Apagar' });
-          if (!ok) return;
-          try { await mudar('DELETE', `/api/v1/conexoes/navegadores/perfis/${enc(id)}`, {}); this.rec.carregar(true); } catch (e) { avisar(textoErro(e), true); }
-        }),
-      ) : null,
+      souPessoa() ? (() => {
+        const indisps = [
+          botaoForaDeOnda('Ver ao vivo', { icone: 'olho', acao: 'ver-ao-vivo', nome: 'navegador_ver', motivo: MOTIVO_PONTE }),
+          botaoForaDeOnda('Assumir', { acao: 'assumir-nav', nome: 'navegador_assumir', motivo: MOTIVO_PONTE }),
+          botaoForaDeOnda(n.estado === 'desligado' ? 'Ligar' : 'Desligar', { acao: 'ligar-nav', nome: 'navegador_ligar', motivo: MOTIVO_SEM_ROTA }),
+          n.tipo === 'efemero' ? null : botaoForaDeOnda('Importar cookies', { acao: 'importar-cookies', nome: 'navegador_importar_cookies', motivo: MOTIVO_PONTE }),
+          botaoForaDeOnda('Limpar logins', { classe: 'perigo pequeno', acao: 'limpar-logins', nome: 'navegador_limpar_logins', motivo: MOTIVO_SEM_ROTA }),
+        ].filter(Boolean);
+        return h('div.acoes',
+          botao('Apagar', { classe: 'perigo pequeno', 'data-acao': 'apagar-navegador' }, async () => {
+            const ok = await confirmarDestrutivo({ titulo: `Apagar ${txt(n.nome, 'este navegador')}?`, texto: 'A tela ao vivo aberta fecha e o navegador sai da lista.', rotuloOk: 'Apagar' });
+            if (!ok) return;
+            try { await mudar('DELETE', `/api/v1/conexoes/navegadores/perfis/${enc(id)}`, {}); this.rec.carregar(true); } catch (e) { avisar(textoErro(e), true); }
+          }),
+          h('details.n4t-fora-det',
+            h('summary', `Indisponíveis neste servidor (${indisps.length})`),
+            h('div.n4t-fora-det-corpo', ...indisps)),
+        );
+      })() : null,
     );
   }
 
@@ -1000,91 +1012,14 @@ export class PainelNavegadores {
     }
   }
 
-  /**
-   * `GET …/extensao/pacote.zip` (Leo): o.zip limpo da extensão, pelo login da sessão (Bearer em
-   * memória ou cookie), sem token na URL. `404` = o servidor não tem `[cadernos.c7_extensao] pasta_extensao`.
-   */
-  async baixarExtensao() {
-    try {
-      const r = await fetch(`${BASE_EXTENSAO}/pacote.zip`, { headers: cabecalhosAuth({}), credentials: 'same-origin', cache: 'no-store' });
-      if (r.status === 404) { avisar('Este servidor ainda não tem a pasta da extensão configurada.', true); return; }
-      if (!r.ok) { avisar(`Não deu para baixar a extensão (HTTP ${r.status}).`, true); return; }
-      const nome = /filename="?([^";]+)"?/.exec(r.headers.get('content-disposition') || '')?.[1] || 'corppane-chrome.zip';
-      const url = URL.createObjectURL(await r.blob());
-      const a = h('a', { href: url, download: nome, hidden: true });
-      document.body.append(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 30000);
-    } catch (e) { avisar(textoErro(e), true); }
+  /** Reúsa o helper único de download da extensão (`n4t-computadores.js`). */
+  baixarExtensao() {
+    return baixarPacoteExtensao();
   }
 
-  /** `POST …/extensao/pareamentos` (`CorpoPareamento`): link/chave criptográfica (ou código legado) só volta nesta resposta. */
-  async parear() {
-    let dados;
-    try { ({ dados } = await mudar('POST', `${BASE_EXTENSAO}/pareamentos`, {})); } catch (e) { avisar(textoErro(e), true); return; }
-    const d = obj(dados);
-    const codigo = txt(d.codigo);
-    const convite = txt(d.convite);
-    const link = txt(d.link_conexao);
-    const principal = link || convite || codigo;
-    const chaveSrv = txt(d.chave_servidor);
-    if (!principal) { avisar('O servidor não devolveu o código.', true); return; }
-    const ehCripto = Boolean(link || convite);
-    const statusCopia = h('p.apoio', { role: 'status', 'aria-live': 'polite', 'data-copia-feedback': '', hidden: true });
-    const informarCopia = (msg, err) => {
-      statusCopia.hidden = false;
-      statusCopia.textContent = msg;
-      avisar(msg, err);
-    };
-    const conectarUmClique = async () => {
-      if (!convite || typeof window === 'undefined') return;
-      const hashAntigo = window.location.hash;
-      const hashConvite = `#${convite}`;
-      informarCopia('Conectando à extensão CorpPane Chrome…', false);
-      let resolvido = false;
-      const concluir = (msg, err) => {
-        if (resolvido) return;
-        resolvido = true;
-        window.removeEventListener('corppane-extensao-conectada', aoEvento);
-        informarCopia(msg, err);
-        if (!err) this.rec.carregar(true);
-      };
-      const aoEvento = (ev) => {
-        const det = obj(ev?.detail);
-        if (det.ok) concluir('Chrome conectado com sucesso!', false);
-        else concluir(txt(det.erro, 'Não foi possível conectar pela extensão.'), true);
-      };
-      window.addEventListener('corppane-extensao-conectada', aoEvento);
-      window.location.hash = hashConvite;
-      setTimeout(() => {
-        if (resolvido) return;
-        if (window.location.hash === hashConvite && typeof history !== 'undefined' && typeof history.replaceState === 'function') {
-          history.replaceState(null, '', window.location.pathname + window.location.search + hashAntigo);
-        }
-        concluir('Extensão v0.4.8 não detectada neste Chrome. Recarregue a extensão ou copie o link abaixo.', true);
-      }, 6000);
-    };
-    dialogoForm({
-      titulo: 'Parear a extensão do Chrome',
-      rotuloOk: 'Pronto',
-      corpo: [
-        h('p', ehCripto
-          ? 'Clique em "Conectar este Chrome" para parear em 1 clique — ou copie o link abaixo para conectar outro Chrome. Já inclui servidor, segredo de 256 bits e assinatura Ed25519 (uso único).'
-          : 'Na extensão, abra Parear e digite este código. Ele serve uma vez só.'),
-        h('p.apoio', 'Ainda sem a extensão? Use Baixar extensão, descompacte o .zip e, em chrome://extensions com o Modo do desenvolvedor ligado, clique em Carregar sem compactação.'),
-        h('p.n4t-codigo.mono', { 'data-codigo-pareamento': '', 'data-convite-pareamento': ehCripto ? '1' : '' }, principal),
-        chaveSrv ? h('p.apoio.mono', `Chave Ed25519 do servidor: ${chaveSrv.slice(0, 12)}…`) : null,
-        h('p.apoio', 'Vale até ', quando(d.expira_em), '.'),
-        h('div.acoes',
-          ehCripto && convite ? botao('Conectar este Chrome (1 clique)', { classe: 'primario pequeno', 'data-acao': 'conectar-extensao-1clique' }, conectarUmClique) : null,
-          botao(ehCripto ? 'Copiar link de conexão' : 'Copiar código', { classe: ehCripto && convite ? 'pequeno fantasma' : 'pequeno', 'data-acao': 'copiar-codigo' }, () => copiarTexto(principal, informarCopia)),
-          convite && link ? botao('Copiar só a chave', { classe: 'pequeno fantasma', 'data-acao': 'copiar-chave-convite' }, () => copiarTexto(convite, informarCopia)) : null,
-        ),
-        statusCopia,
-      ],
-      enviar: async () => { this.rec.carregar(true); return true; },
-    });
+  /** Reúsa o diálogo único de pareamento da extensão (`n4t-computadores.js`, 1 clique). */
+  parear() {
+    return abrirPareamentoExtensao({ aoConcluir: () => this.rec.carregar(true) });
   }
 
 }

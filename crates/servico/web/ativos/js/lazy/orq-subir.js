@@ -11,6 +11,7 @@ import { revelarEm } from '../revelar.js';
 import { esqueleto, estadoVazio } from '../vistas.js';
 import { txt, tempoRelativo } from '../util.js';
 import * as N3 from './n3b-subir.js';
+import { reconciliarLista, capturarDetalhesAbertos, restaurarDetalhesAbertos } from './dom-patch.js';
 
 const SUBVISTAS = [
   ['esperando', 'Esperando'],
@@ -78,6 +79,8 @@ export class VistaSubir {
     this.startups = [];
     this.startupsSit = 'inicial';
     this.startupFiltro = '';
+    this.noArLimite = 20;
+    this.noArFiltro = 'todas';
     this.corpo = h('div.lista');
     this.abas = new Map();
 
@@ -138,6 +141,8 @@ export class VistaSubir {
     this.startups = [];
     this.startupsSit = 'inicial';
     this.startupFiltro = '';
+    this.noArLimite = 20;
+    this.noArFiltro = 'todas';
     // W-95 / PS-C2: política, "Sem entrega declarada", o corpo de Como sobe e o que voava somem; a próxima
     // pessoa ou área lê e desenha do zero.
     this.n3b = null;
@@ -176,7 +181,7 @@ export class VistaSubir {
   }
 
   async carregarStartups() {
-    if (!logado()) return;
+    if (!logado() || !vistaVisivel(this.raiz)) return;
     const area = estado.areaAtiva;
     const ger = estado.geracaoArea;
     this.startupsSit = 'carregando';
@@ -300,20 +305,24 @@ export class VistaSubir {
   cartaoEntrega(e, permitirAprovar) {
     const revisao = txt(e.revisao_estado);
     const quando = tempoRelativo(horaIso(e.fim_em || e.atualizado_em || e.criado_em));
+    const mudaTxt = txt(e.muda);
+    const tituloTxt = (permitirAprovar && mudaTxt) ? mudaTxt : txt(e.produto || e.repo, 'Entrega');
+    const branchTxt = txt(e.branch);
+    const sha10 = txt(e.sha).slice(0, 10);
+    const refCompacta = branchTxt && sha10 ? `${branchTxt}@${sha10}` : (branchTxt || sha10);
     return h('article.cartao.orq-card', { 'data-entrega': String(e.id || ''), 'data-estado': txt(e.estado) },
       h('div.orq-card-cab',
-        h('strong', textoSeguro(e.produto || e.repo, 'Entrega')),
+        h('strong', textoSeguro(tituloTxt, 'Entrega')),
         seloSituacao(e.estado || 'pronta'),
         revisao ? seloSituacao(revisao) : null,
       ),
       h('div.orq-card-meta',
-        e.branch ? h('span.mono', txt(e.branch)) : null,
-        e.sha ? h('span.mono', txt(e.sha).slice(0, 10)) : null,
+        refCompacta ? h('span.mono.n3b-ref-chip', refCompacta) : null,
         e.lote ? h('span', `lote #${txt(e.lote)}`) : null,
         e.sobe ? h('span', `via ${txt(e.sobe)}`) : null,
         quando ? h('span', quando) : null,
       ),
-      e.muda ? h('p.orq-card-texto', textoSeguro(e.muda)) : null,
+      !permitirAprovar && mudaTxt ? h('p.orq-card-texto', textoSeguro(mudaTxt)) : null,
       e.resultado && txt(e.estado) !== 'pronta' ? h('p.apoio', textoSeguro(e.resultado)) : null,
       permitirAprovar && podeEscrever() && N3.podeDecidir('subir_aprovar') ? h('div.acoes',
         botao('Subir', { classe: 'primario pequeno', 'data-acao': 'aprovar-entrega', title: 'Aprovar: o segundo clique confirma o commit' }, () => this.aprovarEntrega(e)),
@@ -355,17 +364,34 @@ export class VistaSubir {
     if (!this.fiscal) return null;
     const f = this.fiscal;
     const itens = Array.isArray(f.verificacoes) ? f.verificacoes : Array.isArray(f.itens) ? f.itens : [];
-    return h('section.cartao.orq-card', { 'aria-label': 'Fiscal de subida' },
-      h('div.orq-card-cab',
-        h('h2', 'Fiscal de subida'),
+    const estF = txt(f.estado || f.situacao || 'ativo').toLowerCase();
+    const dec = Number(f.decorrido_s ?? f.duracao_s);
+    const med = Number(f.mediana_s ?? f.mediana_projeto_s);
+    const lento = Number.isFinite(dec) && Number.isFinite(med) && med > 0 && (dec / med) >= 1.3;
+    const temAlerta = /erro|falh|atras|crit|alert|reprov|bloque/.test(estF)
+      || lento
+      || itens.some((it) => /erro|falh|atras|crit|alert|reprov|bloque/.test(txt(it && (it.situacao || it.status)).toLowerCase()));
+    const det = h('details.cartao.orq-card.n3b-fiscal-det', {
+      'aria-label': 'Fiscal de subida',
+      'data-detalhe-chave': 'fiscal-subida',
+      'data-fiscal-alerta': temAlerta ? '1' : '0',
+      open: temAlerta,
+    },
+      h('summary.n3b-fiscal-sum',
+        h(`span.n3b-led.${temAlerta ? 'erro' : 'ok'}`),
+        h('strong', 'Fiscal de subida'),
         seloSituacao(f.estado || f.situacao || 'ativo'),
+        h('span.apoio', temAlerta ? 'há alertas para conferir' : (itens.length ? `${itens.length} verificação(ões) ok` : 'tudo certo')),
       ),
-      f.resumo ? h('p.orq-card-texto', textoSeguro(f.resumo)) : h('p.apoio', 'Acompanha lotes em subida, preflight e janela de conferência.'),
-      N3.fiscalMediana(f),
-      itens.length
-        ? h('ul.orq-mini-lista', itens.map((it) => h('li', textoSeguro(it.nome || it.produto || it.titulo), ' ', seloSituacao(it.situacao || it.status))))
-        : null,
+      h('div.n3b-fiscal-corpo',
+        f.resumo ? h('p.orq-card-texto', textoSeguro(f.resumo)) : h('p.apoio', 'Acompanha lotes em subida, preflight e janela de conferência.'),
+        N3.fiscalMediana(f),
+        itens.length
+          ? h('ul.orq-mini-lista', itens.map((it) => h('li', textoSeguro(it.nome || it.produto || it.titulo), ' ', seloSituacao(it.situacao || it.status))))
+          : null,
+      ),
     );
+    return det;
   }
 
   render() {
@@ -414,9 +440,12 @@ export class VistaSubir {
       || (this.startupFiltro === '_outros' ? !contagens.get('_outros') : !startups.some((s) => s.slug === this.startupFiltro)))) {
       this.startupFiltro = '';
     }
+    const abertosDet = capturarDetalhesAbertos(this.corpo);
+    const restaurar = () => restaurarDetalhesAbertos(this.corpo, abertosDet);
     const filtroBar = temStartups
       ? N3.barraFiltroStartups(startups, contagens, totalFiltro, this.startupFiltro, (slug) => {
         this.startupFiltro = this.startupFiltro === slug ? '' : slug;
+        this.noArLimite = 20;
         this.render();
       })
       : null;
@@ -431,22 +460,35 @@ export class VistaSubir {
       if (!esperandoFilt.length) {
         partes.push(estadoVazio('subir-vazio', 'Nenhuma entrega esperando', this.startupFiltro ? 'Nenhuma entrega esperando nesta startup.' : 'Branches prontos e revisados declarados pelos funcionários aparecem aqui para aprovação.'));
       } else if (temStartups) {
-        for (const gs of N3.agruparPorStartup(esperandoFilt, subindo, startups)) {
-          partes.push(h('section.n3b-startup', { 'data-startup': gs.slug },
-            N3.cabecalhoStartup(gs),
+        const gsLista = N3.agruparPorStartup(esperandoFilt, subindo, startups);
+        const listaWrap = h('div.lista', { 'data-lista-subir': 'esperando-startups' });
+        reconciliarLista(
+          listaWrap,
+          gsLista,
+          (gs) => `${gs.slug}:${gs.total}`,
+          (gs) => h('section.n3b-startup', { 'data-startup': gs.slug },
+            gsLista.length > 1 || gs.total > 1 ? N3.cabecalhoStartup(gs) : null,
             ...gs.projetos.map((gp) => h('section.n3b-proj', { 'data-projeto': gp.projeto },
-              N3.cabecalhoProjeto(gp),
-              ...gp.entregas.map((e) => N3.enriquecerEntrega(this, e, this.cartaoEntrega(e, true), { esperando: true, emCurso: gp.emCurso }))))));
-        }
+              gp.entregas.length > 1 ? N3.cabecalhoProjeto(gp) : null,
+              ...gp.entregas.map((e) => N3.enriquecerEntrega(this, e, this.cartaoEntrega(e, true), { esperando: true, emCurso: gp.emCurso, compacto: gp.entregas.length === 1 }))))),
+        );
+        partes.push(listaWrap);
       } else {
-        for (const g of N3.agruparPorProjeto(esperandoFilt, subindo)) {
-          partes.push(h('section.n3b-proj', { 'data-projeto': g.projeto },
-            N3.cabecalhoProjeto(g),
-            ...g.entregas.map((e) => N3.enriquecerEntrega(this, e, this.cartaoEntrega(e, true), { esperando: true, emCurso: g.emCurso }))));
-        }
+        const gLista = N3.agruparPorProjeto(esperandoFilt, subindo);
+        const listaWrap = h('div.lista', { 'data-lista-subir': 'esperando-projetos' });
+        reconciliarLista(
+          listaWrap,
+          gLista,
+          (g) => `${g.projeto}:${g.entregas.length}`,
+          (g) => h('section.n3b-proj', { 'data-projeto': g.projeto },
+            g.entregas.length > 1 ? N3.cabecalhoProjeto(g) : null,
+            ...g.entregas.map((e) => N3.enriquecerEntrega(this, e, this.cartaoEntrega(e, true), { esperando: true, emCurso: g.emCurso, compacto: g.entregas.length === 1 }))),
+        );
+        partes.push(listaWrap);
       }
       partes.push(N3.blocoSemDeclaracao(this, { startups, startupFiltro: this.startupFiltro }));
       limpar(this.corpo, ...partes);
+      restaurar();
       return;
     }
 
@@ -458,35 +500,88 @@ export class VistaSubir {
       if (!lotesFilt.length) {
         partes.push(estadoVazio('lotes-vazio', 'Nenhum lote em subida', this.startupFiltro ? 'Nenhum lote em subida nesta startup.' : 'Quando você aprovar entregas em Esperando, o lote aparece aqui com o estado do Fiscal.'));
       } else if (temStartups) {
-        for (const gs of N3.agruparLotesPorStartup(lotesFilt, startups)) {
-          partes.push(h('section.n3b-startup', { 'data-startup': gs.slug },
-            N3.cabecalhoStartup({ ...gs, total: gs.lotes.length, emCurso: true }),
-            ...gs.lotes.map((l) => this.cartaoLote(l))));
-        }
+        const gsLista = N3.agruparLotesPorStartup(lotesFilt, startups);
+        const listaWrap = h('div.lista', { 'data-lista-subir': 'subindo-startups' });
+        reconciliarLista(
+          listaWrap,
+          gsLista,
+          (gs) => gs.slug,
+          (gs) => h('section.n3b-startup', { 'data-startup': gs.slug },
+            gsLista.length > 1 || gs.lotes.length > 1 ? N3.cabecalhoStartup({ ...gs, total: gs.lotes.length, emCurso: true }) : null,
+            ...gs.lotes.map((l) => this.cartaoLote(l))),
+        );
+        partes.push(listaWrap);
       } else {
-        for (const l of lotesFilt) partes.push(this.cartaoLote(l));
+        const listaWrap = h('div.lista', { 'data-lista-subir': 'subindo-lotes' });
+        reconciliarLista(listaWrap, lotesFilt, (l) => String(l.id || 'sem-lote'), (l) => this.cartaoLote(l));
+        partes.push(listaWrap);
       }
       limpar(this.corpo, ...partes);
+      restaurar();
       return;
     }
 
     if (this.subvista === 'no-ar') {
-      const noArFilt = (temStartups && this.startupFiltro)
+      const passaFiltroNoAr = (e) => {
+        if (this.noArFiltro === 'retirada') return txt(e.estado) === 'retirada';
+        const lat = e.latencia && typeof e.latencia === 'object' ? e.latencia : {};
+        const vals = ['10m', '75m', '24h'].map((k) => txt(lat[k] ?? lat[`l${k}`]).toLowerCase());
+        if (this.noArFiltro === 'reprovada') return vals.some((v) => /reprov|falh/.test(v));
+        if (this.noArFiltro === 'pendente') return txt(e.estado) === 'no_ar' && vals.some((v) => !v || /pend/.test(v));
+        return true;
+      };
+      const noArStartup = (temStartups && this.startupFiltro)
         ? noAr.filter((e) => slugItem(e) === this.startupFiltro)
         : noAr;
-      if (!noArFilt.length) {
-        limpar(this.corpo, filtroBar, estadoVazio('noar-vazio', 'Nenhuma subida concluída nesta janela', this.startupFiltro ? 'Nenhuma subida concluída nesta startup.' : 'Publicações confirmadas no ar ficam registradas aqui com SHA e produto.'));
+      const barraNoAr = h('div.n3b-noar-filtros', { role: 'group', 'aria-label': 'Filtrar entregas no ar' },
+        [['todas', 'Todas'], ['pendente', 'Latência pendente'], ['reprovada', 'Reprovada'], ['retirada', 'Retirada']].map(([id, rot]) => {
+          const bt = h('button.n3b-startup-chip', {
+            type: 'button',
+            'data-filtro-noar': id,
+            'aria-pressed': this.noArFiltro === id ? 'true' : 'false',
+          }, rot);
+          bt.addEventListener('click', () => {
+            this.noArFiltro = id;
+            this.noArLimite = 20;
+            this.render();
+          });
+          return bt;
+        }),
+      );
+      const noArOrdenado = [...noArStartup]
+        .filter(passaFiltroNoAr)
+        .sort((a, b) => Number(b.fim_em || b.atualizado_em || 0) - Number(a.fim_em || a.atualizado_em || 0));
+      if (!noArOrdenado.length) {
+        limpar(this.corpo, filtroBar, barraNoAr, estadoVazio('noar-vazio', 'Nenhuma subida concluída nesta janela', this.startupFiltro || this.noArFiltro !== 'todas' ? 'Nenhuma subida corresponde ao filtro.' : 'Publicações confirmadas no ar ficam registradas aqui com SHA e produto.'));
         return;
       }
+      const visiveis = noArOrdenado.slice(0, this.noArLimite);
+      const restantes = Math.max(0, noArOrdenado.length - visiveis.length);
+      const btMais = restantes > 0
+        ? h('div.n3b-pag-mais', botao(`Carregar mais (${restantes})`, { classe: 'pequeno', 'data-acao': 'noar-carregar-mais' }, () => {
+          this.noArLimite += 20;
+          this.render();
+        }))
+        : null;
       if (temStartups) {
-        const grupos = N3.agruparPorStartupNoAr(noArFilt, startups);
-        limpar(this.corpo, filtroBar, ...grupos.map((gs) => h('section.n3b-startup', { 'data-startup': gs.slug },
-          N3.cabecalhoStartup(gs),
-          ...gs.entregas.map((e) => N3.enriquecerNoAr(this, e, this.cartaoEntrega(e, false))))));
+        const grupos = N3.agruparPorStartupNoAr(visiveis, startups);
+        const listaWrap = h('div.lista', { 'data-lista-subir': 'noar-startups' });
+        reconciliarLista(
+          listaWrap,
+          grupos,
+          (gs) => gs.slug,
+          (gs) => h('section.n3b-startup', { 'data-startup': gs.slug },
+            N3.cabecalhoStartup(gs),
+            ...gs.entregas.map((e) => N3.itemNoArCompacto(this, e))),
+        );
+        limpar(this.corpo, filtroBar, barraNoAr, listaWrap, btMais);
+        restaurar();
         return;
       }
-      const ordem = [...noArFilt].sort((a, b) => Number(b.fim_em || b.atualizado_em || 0) - Number(a.fim_em || a.atualizado_em || 0));
-      limpar(this.corpo, ...ordem.map((e) => N3.enriquecerNoAr(this, e, this.cartaoEntrega(e, false))));
+      const listaWrap = h('div.lista', { 'data-lista-subir': 'noar-itens' });
+      reconciliarLista(listaWrap, visiveis, (e) => String(e.id || ''), (e) => N3.itemNoArCompacto(this, e));
+      limpar(this.corpo, filtroBar, barraNoAr, listaWrap, btMais);
+      restaurar();
       return;
     }
 

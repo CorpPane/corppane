@@ -218,6 +218,18 @@ fn contar_chamada_hora(token_id: &str, teto: u32) -> Result<(), ErroApi> {
     Ok(())
 }
 
+/// Adquire a vaga de concorrência antes de consumir a cota por hora: recusas de concorrência
+/// não queimam a cota horária e, se o limite por hora recusar, o `Drop` libera a vaga.
+fn reservar_execucao(
+    token_id: &str,
+    max_concorrencia: u8,
+    max_chamadas_hora: u32,
+) -> Result<GuardaEmVoo, ErroApi> {
+    let guarda = GuardaEmVoo::adquirir(token_id, max_concorrencia)?;
+    contar_chamada_hora(token_id, max_chamadas_hora)?;
+    Ok(guarda)
+}
+
 fn resposta_privada(st: StatusCode, corpo: Value) -> Response {
     let mut r = (st, axum::Json(corpo)).into_response();
     r.headers_mut().insert(
@@ -770,7 +782,7 @@ async fn texto_externo_rota(
 ) -> Response {
     if let Err(espera) =
         srv.taxa
-            .contar_com_espera(&chave_ip(ip), "roteador_ext_ip", TENTATIVAS_POR_IP_MINUTO)
+            .contar_anonimo(&chave_ip(ip), "roteador_ext_ip", TENTATIVAS_POR_IP_MINUTO)
     {
         return muitos_em(
             "Muitas chamadas ao roteador externo deste endereço; aguarde.",
@@ -836,8 +848,7 @@ async fn texto_externo_rota(
         let modelo_preferido =
             crate::script_texto::validar_modelo_seguro_app(entrada.modelo.as_deref())?;
 
-        contar_chamada_hora(&tok.id, tok.max_chamadas_hora)?;
-        let _guarda = GuardaEmVoo::adquirir(&tok.id, tok.max_concorrencia)?;
+        let _guarda = reservar_execucao(&tok.id, tok.max_concorrencia, tok.max_chamadas_hora)?;
 
         let origem_log = format!("roteador-externo/{}", tok.nome);
         let resp = crate::script_texto::executar_texto_sem_ferramenta(
@@ -874,10 +885,13 @@ async fn texto_externo_rota(
     }
     .await;
 
-    match res {
+    let mut resp = match res {
         Ok(r) => r,
         Err(e) => e.into_response(),
-    }
+    };
+    resp.extensions_mut()
+        .insert(crate::seguranca::AutenticadoEscudoL7);
+    resp
 }
 
 // =========================================================================
@@ -1026,4 +1040,46 @@ pub(crate) async fn revogar_token_pelo_operador(
         }));
     }
     revogar_token_interno(srv, nucleo, pessoa, true, id, crate::operador_local::ORIGEM).await
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn concorrencia_recusada_nao_consome_cota_hora_e_limite_hora_libera_voo() {
+        let tid = "tok_teste_ordem_voo_hora_r2";
+        if let Ok(mut m) = EM_VOO.lock() {
+            m.remove(tid);
+        }
+        if let Ok(mut m) = CHAMADAS_HORA.lock() {
+            m.remove(tid);
+        }
+
+        let g1 = GuardaEmVoo::adquirir(tid, 1).expect("primeira vaga");
+        for _ in 0..5 {
+            let err = reservar_execucao(tid, 1, 1).err().expect("recusa concorrencia");
+            assert_eq!(err.status, 429);
+            assert_eq!(err.codigo, "roteador.limite_concorrencia");
+        }
+        drop(g1);
+
+        let g2 = reservar_execucao(tid, 1, 1).expect("cota horaria intacta");
+        drop(g2);
+
+        let err = reservar_execucao(tid, 1, 1).err().expect("recusa limite hora");
+        assert_eq!(err.status, 429);
+        assert_eq!(err.codigo, "roteador.limite_hora");
+        assert_eq!(EM_VOO.lock().unwrap().get(tid).copied().unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn taxa_pre_auth_ip_usa_mapa_anonimo_sem_afetar_janelas_autenticadas() {
+        let taxa = crate::seguranca::Taxa::default();
+        assert!(taxa.contar_anonimo("ip:203.0.113.10", "roteador_ext_ip", 2).is_ok());
+        assert!(taxa.contar_anonimo("ip:203.0.113.10", "roteador_ext_ip", 2).is_ok());
+        assert!(taxa.contar_anonimo("ip:203.0.113.10", "roteador_ext_ip", 2).is_err());
+        assert!(taxa.contar_com_espera("ip:203.0.113.10", "roteador_ext_ip", 2).is_ok());
+    }
 }

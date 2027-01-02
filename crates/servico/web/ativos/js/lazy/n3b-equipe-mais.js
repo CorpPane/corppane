@@ -3,7 +3,6 @@
 // seguem o contrato do caderno (/api/v1/equipe/modelos*). Decisão de disputa: só pessoa (S-8/S-24).
 
 import { estado, podeEscrever } from '../estado.js';
-import { api } from '../api.js';
 import { abrirDialogo, confirmar } from '../dialogos.js';
 import {
   h, botao, limpar, icone, txt, avisar, ler, listaDe, num, T, segmentado, avatarDe, linkConversa, vazioN3b, blocoErroN3b,
@@ -308,10 +307,15 @@ function renderModelos(v) {
 
   if (!bms.length) return h('div.n3b-corpo', blocoVersoes, topo, vazioN3b('Sem medições ainda', 'Cada especialidade ganha um ranking de modelos quando houver medição.'));
 
+  const espUnica = bms.length === 1 ? txt(ler(bms[0], 'especialidade')) : '';
+  const espAberta = v._espAberta && bms.some((b) => txt(ler(b, 'especialidade')) === v._espAberta)
+    ? v._espAberta
+    : espUnica;
+
   const campeoes = h('section.mod-campeoes-sec', { 'aria-label': 'Melhores modelos agora' },
     h('div.mod-campeoes-cab',
       h('h2', perfil === 'economia' ? 'Melhores agora (Economia)' : 'Melhores agora (Desempenho)'),
-      h('span.apoio', `${bms.length} especialidades · clique para ver o ranking completo`),
+      h('span.apoio', `${bms.length} especialidade${bms.length === 1 ? '' : 's'} · clique para expandir o ranking`),
     ),
     h('div.mod-campeoes', bms.map((b) => {
       const esp = txt(ler(b, 'especialidade'));
@@ -330,7 +334,12 @@ function renderModelos(v) {
           ? `Efic. ${fmtNota(val)} · Score ${fmtNota(ler(camp, 'score'))}`
           : (elo > 0 ? `Score ${fmtNota(val)} · Elo ${Math.round(elo)}` : `Score ${fmtNota(val)}`))
         : '—';
-      const cardBtn = h('button.mod-camp', { type: 'button', 'data-campeao-esp': esp },
+      const aberta = espAberta === esp;
+      const cardBtn = h('button.mod-camp', {
+        type: 'button',
+        'data-campeao-esp': esp,
+        'aria-expanded': aberta ? 'true' : 'false',
+      },
         h('span.mod-camp-esp', T(rotulo)),
         h('span.mod-camp-mod', camp ? comSimbolo(harness, h('strong', T(nomeMod))) : h('span.apoio', 'Sem medição')),
         h('span.mod-camp-meta',
@@ -340,17 +349,11 @@ function renderModelos(v) {
         ),
       );
       cardBtn.addEventListener('click', () => {
-        const alvo = typeof document !== 'undefined' && document.getElementById(`mod-esp-${esp}`);
-        if (alvo && typeof alvo.scrollIntoView === 'function') alvo.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        v._espAberta = aberta ? null : esp;
+        if (typeof v.render === 'function') v.render();
       });
       return cardBtn;
     })),
-  );
-
-  const acaoFixar = (esp, harness, modelo, fixado) => mandar(
-    'PUT',
-    `/api/v1/equipe/modelos/${enc(esp)}`,
-    fixado ? { soltar: true } : { fixar: { harness, modelo } },
   );
 
   const cards = bms.map((b) => {
@@ -363,6 +366,23 @@ function renderModelos(v) {
     const gente = v.equipe.funcionarios.filter((f) => f.especialidade === esp);
     const proposta = txt(ler(b, 'proposta_modelo', 'proposta'));
     const propostaMotivo = txt(ler(b, 'proposta_motivo'));
+    const expandida = espAberta === esp;
+    const btFixarOutro = admin ? botao('Fixar outro modelo', { classe: 'pequeno', icone: 'fixar', 'data-acao': 'fixar-outro-modelo' }, () => abrirFixarModelo(v, { esp, rotulo, ranking })) : null;
+    if (!expandida) {
+      const btExpandir = botao('Ver ranking', { classe: 'fantasma pequeno', 'aria-expanded': 'false', 'data-acao': 'expandir-ranking' }, () => {
+        v._espAberta = esp;
+        if (typeof v.render === 'function') v.render();
+      });
+      return h('article.cartao.n3b-cartao.mod-card.mod-card-fechado', { id: `mod-esp-${esp}`, 'data-especialidade': esp },
+        h('div.n3b-cartao-cab',
+          h('div.mod-card-tit',
+            h('h3', T(rotulo)),
+            atualizadoEm ? h('span.apoio', quando(atualizadoEm)) : null,
+          ),
+          h('div.acoes', btExpandir, btFixarOutro),
+        ),
+      );
+    }
     const maxMet = Math.max(100, ...ranking.map((e) => metricaValor(e, perfil)));
     const lider = ranking[0] || null;
     const liderMet = lider ? metricaValor(lider, perfil) : 0;
@@ -477,7 +497,6 @@ function renderModelos(v) {
       : (fonte ? h('p.apoio.mod-fonte-simples', `Fonte: ${rotuloFonte(fonte)}`) : null);
 
     const decidir = (decisao) => acaoIdem(null, (k) => mandar('POST', `/api/v1/equipe/modelos/${enc(esp)}/proposta`, { decisao }, k).then(() => v.carregarEquipe(true, true)), { ok: decisao === 'aplicar' ? 'Proposta aplicada.' : 'Proposta ignorada.' });
-    void acaoFixar;
     return h('article.cartao.n3b-cartao.mod-card', { id: `mod-esp-${esp}`, 'data-especialidade': esp },
       h('div.n3b-cartao-cab',
         h('div.mod-card-tit',
@@ -498,7 +517,7 @@ function renderModelos(v) {
       admin ? h('div.n3b-barra', botao('Fixar outro modelo', { classe: 'pequeno', icone: 'fixar', 'data-acao': 'fixar-outro-modelo' }, () => abrirFixarModelo(v, { esp, rotulo, ranking }))) : null,
     );
   });
-  return h('div.n3b-corpo', blocoVersoes, topo, campeoes, h('div.n3b-lista', cards));
+  return h('div.n3b-corpo', blocoVersoes, topo, campeoes, cards.length ? h('div.n3b-lista', cards) : h('p.apoio.mod-dica-ranking', 'Clique em uma especialidade acima para expandir o ranking completo.'));
 }
 
 // ---------- Trocas (W-47) ----------
@@ -703,13 +722,13 @@ function dialogoMemoria(v, m) {
     rodape: [botao('Cancelar', {}, () => dlg.close()), botao(m ? 'Salvar' : 'Criar memória', { classe: 'primario', 'data-acao': 'salvar-memoria' }, () => form.requestSubmit ? form.requestSubmit() : form.dispatchEvent(new Event('submit')))],
   });
   form.addEventListener('submit', acaoIdem(null, async (k) => {
-    chave = chave || k;
+    const chaveIdem = chave || (chave = k);
     const titulo = tit.value.trim();
     const conteudo = cont.value.trim();
     if (!titulo || !conteudo) { avisar('Título e conteúdo são obrigatórios.', true); return false; }
-    if (m) return mandar('PATCH', `/api/orq/memorias/${enc(ler(m, 'id'))}`, { titulo, conteudo, tipo: tipo.value }, k);
+    if (m) return mandar('PATCH', `/api/orq/memorias/${enc(ler(m, 'id'))}`, { titulo, conteudo, tipo: tipo.value }, chaveIdem);
     const [escopo, escopoId] = esc.value.split('|');
-    return api.orqSalvarMemoria({ titulo, conteudo, tipo: tipo.value, escopo, escopo_id: escopoId || '', confianca: 'verificada', quote_humano: '' });
+    return mandar('POST', '/api/orq/memorias', { titulo, conteudo, tipo: tipo.value, escopo, escopo_id: escopoId || '', confianca: 'verificada', quote_humano: '' }, chaveIdem);
   }, { ok: m ? 'Memória salva.' : 'Memória criada (verificada).', depois: () => { dlg.close(); return v.carregarMemorias(true); } }));
 }
 

@@ -6,7 +6,7 @@
   align-items: center;
   gap: 6px;
   padding: 4px 10px;
-  border-bottom: 1px solid var(--borda);
+  border-bottom: 1px solid var(--linha);
   background: var(--fundo);
   overflow-x: auto;
   overflow-y: hidden;
@@ -33,12 +33,12 @@
   min-height: 28px;
   max-width: 240px;
   padding: 3px 9px;
-  border: 1px solid var(--borda);
+  border: 1px solid var(--linha);
   border-radius: 999px;
-  background: var(--superficie);
-  color: var(--tinta-suave);
+  background: var(--painel);
+  color: var(--texto-2);
   font: inherit;
-  font-size: 12.5px;
+  font-size: var(--t-apoio);
   font-weight: 500;
   line-height: 1.2;
   white-space: nowrap;
@@ -48,20 +48,20 @@
 }
 
 .n3a-filha-aba:hover:not(:disabled) {
-  color: var(--tinta);
-  border-color: var(--borda-forte, var(--borda));
-  background: var(--superficie-2, var(--superficie));
+  color: var(--texto);
+  border-color: var(--linha-campo);
+  background: var(--realce);
 }
 
 .n3a-filha-aba:focus-visible {
-  outline: 2px solid var(--marca);
+  outline: 2px solid var(--foco);
   outline-offset: 1px;
 }
 
 .n3a-filha-aba[aria-selected="true"] {
-  background: var(--marca-suave, color-mix(in srgb, var(--marca) 14%, var(--superficie)));
+  background: var(--marca-suave);
   border-color: var(--marca);
-  color: var(--tinta);
+  color: var(--texto);
   font-weight: 600;
 }
 
@@ -71,12 +71,12 @@
 }
 
 .n3a-filha-aba[data-filha-alerta="1"]:not([aria-selected="true"]) {
-  border-color: var(--vez, #d97706);
+  border-color: var(--vez-led);
 }
 
 .n3a-filha-aba[data-filha-estado="erro"]:not([aria-selected="true"]),
 .n3a-filha-aba[data-filha-estado="travada"]:not([aria-selected="true"]) {
-  border-color: var(--erro, #dc2626);
+  border-color: var(--erro);
 }
 
 .n3a-filha-dot {
@@ -84,31 +84,31 @@
   height: 7px;
   border-radius: 50%;
   flex: 0 0 auto;
-  background: var(--tinta-suave);
+  background: var(--apagado);
 }
 
 .n3a-filha-dot[data-est="trabalhando"],
 .n3a-filha-dot[data-est="rodando"] {
-  background: var(--ok, #16a34a);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok, #16a34a) 25%, transparent);
+  background: var(--ok);
+  box-shadow: 0 0 0 2px var(--ok-suave);
 }
 
 .n3a-filha-dot[data-est="esperando"],
 .n3a-filha-dot[data-est="esperando_permissao"],
 .n3a-filha-dot[data-est="enfileirado"] {
-  background: var(--vez, #d97706);
+  background: var(--vez-led);
 }
 
 .n3a-filha-dot[data-est="erro"],
 .n3a-filha-dot[data-est="travada"] {
-  background: var(--erro, #dc2626);
+  background: var(--erro);
 }
 
 .n3a-filha-dot[data-est="concluido"],
 .n3a-filha-dot[data-est="livre"],
 .n3a-filha-dot[data-est="fechada"],
 .n3a-filha-dot[data-est="dormindo"] {
-  background: var(--tinta-suave);
+  background: var(--apagado);
   opacity: 0.65;
 }
 
@@ -120,23 +120,23 @@
 }
 
 .n3a-filha-tag {
-  font-size: 10.5px;
+  font-size: var(--t-apoio);
   font-weight: 600;
-  padding: 1px 5px;
+  padding: 1px 6px;
   border-radius: 999px;
-  background: var(--fundo);
-  color: var(--tinta-suave);
+  background: var(--campo);
+  color: var(--texto-2);
   flex: 0 0 auto;
 }
 
 .n3a-filha-tag.vez {
-  background: color-mix(in srgb, var(--vez, #d97706) 18%, transparent);
-  color: var(--vez, #b45309);
+  background: var(--vez-suave);
+  color: var(--vez-texto);
 }
 
 .n3a-filha-tag.erro {
-  background: color-mix(in srgb, var(--erro, #dc2626) 16%, transparent);
-  color: var(--erro, #dc2626);
+  background: var(--erro-suave);
+  color: var(--erro-texto);
 }
 
 /* Quando uma sub-aba filha está selecionada, o cabeçalho da raiz fica numa faixa fina de contexto
@@ -184,7 +184,7 @@
   min-height: 0;
   min-width: 0;
   overflow: hidden;
-  background: var(--superficie);
+  background: var(--painel);
 }
 
 .n3a-filha-palco[hidden] {
@@ -198,9 +198,9 @@
   gap: 6px;
   padding: 3px 10px;
   min-height: 28px;
-  border-bottom: 1px solid var(--borda);
-  background: var(--superficie-2, var(--fundo));
-  font-size: 12px;
+  border-bottom: 1px solid var(--linha);
+  background: var(--campo);
+  font-size: var(--t-apoio);
   flex: 0 0 auto;
   min-width: 0;
 }
@@ -221,13 +221,13 @@
 
 .n3a-filha-subcab-papel {
   font-weight: 600;
-  color: var(--tinta-suave);
+  color: var(--texto-2);
   white-space: nowrap;
   flex: 0 0 auto;
 }
 
 .n3a-filha-subcab-assunto {
-  color: var(--tinta);
+  color: var(--texto);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -293,7 +293,7 @@
   }
 
   .n3a-filha-aba {
-    min-height: 40px;
+    min-height: 44px;
     padding: 6px 12px;
     font-size: 13px;
     max-width: 210px;
@@ -309,12 +309,19 @@
   }
 
   .n3a-filha-subcab-acoes button {
-    min-height: 36px;
+    min-height: 44px;
+    min-width: 44px;
     padding-left: 10px;
     padding-right: 10px;
   }
 
   .n3a-filha-corpo > .conv-topo > .cvp-vistas .cvp-aba {
     min-height: 40px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .n3a-filha-aba {
+    transition: none;
   }
 }

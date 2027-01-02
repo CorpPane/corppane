@@ -353,6 +353,35 @@ export function atualizarDuvidaConversa(alvo, conversaId) {
       if (!abertasSet.has(rid)) duvidasRecolhidas.delete(rid);
     }
   }
-  limpar(alvo, ...lista.map((d) => cartaoDuvidaConversa(d, refazer)));
+  const rotPilula = lista.length === 1
+    ? '1 dúvida esperando resposta — Abrir'
+    : `${lista.length} dúvidas esperando resposta — Abrir`;
+  const pilula = lista.length
+    ? h('button.n3a-duvida-pilula', {
+      type: 'button',
+      'data-acao': 'abrir-duvida-pilula',
+      'aria-expanded': 'false',
+    }, h('span', rotPilula))
+    : null;
+  if (pilula) {
+    pilula.addEventListener('click', () => {
+      alvo.removeAttribute('data-pilula');
+      alvo.setAttribute('data-expandida-manual', '1');
+      pilula.setAttribute('aria-expanded', 'true');
+    });
+  }
+  limpar(alvo, pilula, ...lista.map((d) => cartaoDuvidaConversa(d, refazer)));
+  if (lista.length && alvo.getAttribute('data-expandida-manual') !== '1') {
+    const alto = typeof alvo.getBoundingClientRect === 'function' ? alvo.getBoundingClientRect().height : 0;
+    if (lista.length > 1 || alto > 180) {
+      alvo.setAttribute('data-pilula', '1');
+      if (pilula) pilula.setAttribute('aria-expanded', 'false');
+    } else {
+      alvo.removeAttribute('data-pilula');
+    }
+  } else if (!lista.length) {
+    alvo.removeAttribute('data-pilula');
+    alvo.removeAttribute('data-expandida-manual');
+  }
   return lista.length;
 }

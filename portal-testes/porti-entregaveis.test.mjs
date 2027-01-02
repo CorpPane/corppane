@@ -14,7 +14,7 @@ import { medirModulosLazy, auditar, ORCAMENTO_LAZY_KIB } from './medir.mjs';
 
 const WEB = fileURLToPath(new URL('../crates/servico/web/', import.meta.url));
 const estadoMod = await import(new URL('../crates/servico/web/ativos/js/estado.js', import.meta.url));
-const vistasMod = await import(new URL('../crates/servico/web/ativos/js/vistas.js', import.meta.url));
+const vistasMod = await import(new URL('../crates/servico/web/ativos/js/lazy/vista-porti.js', import.meta.url));
 const portiN3a = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-porti.js', import.meta.url));
 const lembMod = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-lembrete.js', import.meta.url));
 const sidebarMod = await import(new URL('../crates/servico/web/ativos/js/sidebar.js', import.meta.url));
@@ -110,9 +110,9 @@ describe('Por ti › Entregáveis (sessões concluídas sem subida)', () => {
       v.render();
       await esperarTicks();
 
-      // Sub-aba Entregáveis existe e conta 2; Tudo também soma os 2
-      const abaEnt = v.abas.get('entregaveis');
-      assert.ok(abaEnt, 'sub-aba entregaveis criada');
+      // Sub-aba Entregáveis vira chip em Ações e conta 2; Tudo (Ações) também soma os 2
+      const abaEnt = v.chipsEls.get('entregaveis');
+      assert.ok(abaEnt, 'chip entregaveis criado');
       assert.equal(abaEnt.cont.textContent, '2');
       assert.equal(v.abas.get('tudo').cont.textContent, '2');
       assert.equal(estado.n3aPorTi.entregaveis, 2);
@@ -148,7 +148,7 @@ describe('Por ti › Entregáveis (sessões concluídas sem subida)', () => {
       assert.equal(post1.headers['X-Nucleo-Acao'], '1');
       assert.deepEqual(post1.corpo, { ids: [10] });
       assert.equal(raiz.querySelectorAll('article[data-entregavel-conversa]').length, 1);
-      assert.equal(v.abas.get('entregaveis').cont.textContent, '1');
+      assert.equal(v.chipsEls.get('entregaveis').cont.textContent, '1');
       assert.equal(estado.n3aPorTi.entregaveis, 1);
 
       // Recolocar mais 1 e testar Conferir todos
@@ -161,7 +161,7 @@ describe('Por ti › Entregáveis (sessões concluídas sem subida)', () => {
       assert.deepEqual(postLote.corpo.ids.sort((a, b) => a - b), [11, 12]);
       assert.equal(raiz.querySelectorAll('article[data-entregavel-conversa]').length, 0);
       assert.ok(raiz.querySelector('[data-vazio="n3a-entregaveis"]'), 'estado vazio da sub-aba Entregáveis');
-      assert.equal(v.abas.get('entregaveis').cont.textContent, '0');
+      assert.equal(v.chipsEls.get('entregaveis').cont.textContent, '0');
     } finally {
       await esperarTicks();
       desfazerFetch();
@@ -195,7 +195,7 @@ describe('Por ti › Entregáveis (sessões concluídas sem subida)', () => {
       await esperarTicks();
 
       assert.equal(raiz.querySelectorAll('article[data-entregavel-conversa]').length, 1, 'cartão restaurado após erro 500');
-      assert.equal(v.abas.get('entregaveis').cont.textContent, '1');
+      assert.equal(v.chipsEls.get('entregaveis').cont.textContent, '1');
       assert.equal(estado.orqEstado.conversas[0].conferir, true);
     } finally {
       await esperarTicks();

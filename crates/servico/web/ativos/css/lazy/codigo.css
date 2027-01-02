@@ -270,6 +270,24 @@ mark.cod-acha.atual {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.vis-cod-janela-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--linha);
+  background: var(--campo);
+  font-size: var(--t-apoio);
+  color: var(--texto-2);
+  font-variant-numeric: tabular-nums;
+}
+.vis-cod-janela-bar .acoes {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
 
 /* Bloco de código unificado (chat .codigo-bloco, Markdown .md-bloco-cod, Drive, Wiki, SFTP, Visualizador) */
 .cod-bloco {

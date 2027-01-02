@@ -55,6 +55,11 @@ pub const DEGRAU2_EVENTOS: u64 = 250_000;
 pub const DEGRAU2_BYTES: u64 = 256 * MIB;
 /// M-34: teto do registro de eventos em disco (confirmados e não).
 pub const TETO_REGISTRO_EVENTOS_BYTES: u64 = 1024 * MIB;
+/// M-34: teto de eventos **já confirmados** retidos em disco (mantém histórico local
+/// recente sem deixar o arquivo redb crescer até 1 GiB em operação normal conectada).
+pub const TETO_REGISTRO_CONFIRMADOS_BYTES: u64 = 64 * MIB;
+/// M-36: teto total acumulado na tabela `saidas` (FIFO com histerese de 75%).
+pub const TETO_SAIDAS_TOTAL_BYTES: u64 = 64 * MIB;
 /// M-72: espaço livre mínimo no disco; abaixo disso vale o degrau 2.
 pub const RESERVA_DISCO_BYTES: u64 = 256 * MIB;
 

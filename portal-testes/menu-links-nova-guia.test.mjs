@@ -9,7 +9,7 @@ import { instalarDomFalso } from './dom-falso.mjs';
 import { WEB } from './medir.mjs';
 import { estado, chaveAbasArea, salvarPref } from '../crates/servico/web/ativos/js/estado.js';
 import { GerenciadorAbas } from '../crates/servico/web/ativos/js/abas.js';
-import { VistaPorTi } from '../crates/servico/web/ativos/js/vistas.js';
+import { VistaPorTi } from '../crates/servico/web/ativos/js/lazy/vista-porti.js';
 import { VistaConexoes } from '../crates/servico/web/ativos/js/lazy/conexoes.js';
 import { VistaConfig } from '../crates/servico/web/ativos/js/lazy/config.js';
 import { VistaApps } from '../crates/servico/web/ativos/js/lazy/apps-ext.js';

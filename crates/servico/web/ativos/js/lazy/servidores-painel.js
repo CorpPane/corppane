@@ -644,65 +644,30 @@ export function montarPainelServidores(el, deps = {}) {
     const podeConv = ehPessoa() && online && !bloqueado;
     const podeSondar = !sondando.has(id) && !bloqueado && (ehNo ? online : niv !== 'nenhum');
 
+    const acoesSec = [
+      botao('Nova conversa', { classe: 'fantasma pequeno', icone: 'conversas', disabled: !podeConv }, () => { if (deps.aoNovaConversa) deps.aoNovaConversa(item, { ehNo }); }),
+      !ehNo ? botao('Sondar', { classe: 'fantasma pequeno', icone: 'recarregar', disabled: !podeSondar }, () => acionarSonda(item, ehNo)) : null,
+      ehNo && item.tem_ajudante_rede === true ? botao('Rede', { classe: 'fantasma pequeno', icone: 'globo' }, () => { if (deps.aoAbrirRede) deps.aoAbrirRede(item); }) : null,
+      ehNo && deps.aoDetalheNo ? botao('Detalhe', { classe: 'fantasma pequeno', 'data-acao': 'detalhe-no' }, () => deps.aoDetalheNo(item)) : null,
+      !ehNo && deps.aoAbrirModal ? botao('Permissões', { classe: 'fantasma pequeno', icone: 'equipe' }, () => deps.aoAbrirModal('permissoes', item)) : null,
+      deps.aoAbrirModal ? botao('Chave & Host Key', { classe: est === 'chave_alterada' ? 'perigo pequeno' : 'fantasma pequeno', icone: 'cadeado' }, () => deps.aoAbrirModal(est === 'chave_alterada' ? 'chave_alterada' : 'chave', item, { ehNo })) : null,
+      !ehNo && admin && deps.aoAbrirModal ? botao('Editar', { classe: 'fantasma pequeno', icone: 'editar' }, () => deps.aoAbrirModal('editar', item)) : null,
+      !ehNo && admin ? botao(est === 'pausado' ? 'Retomar' : 'Pausar', { classe: 'fantasma pequeno' }, () => acionarPausar(item)) : null,
+      admin || (ehNo && souDonoOuAutorizado(item)) ? botao('Remover', { classe: 'perigo pequeno', icone: 'lixeira' }, () => acionarRemover(item, ehNo)) : null,
+    ].filter(Boolean);
+
     const acoes = h('div.srv-card-acoes',
-      !ehNo ? botao('Terminal', {
-        classe: 'primario pequeno',
-        icone: 'terminal',
-        disabled: !podeTerm,
-        title: podeTerm ? 'Abrir terminal SSH (Alt+Clique abre dividido)' : (critico && !admin ? 'Exige administrador + Nível 3 em produção/banco.' : 'Terminal indisponível neste estado.'),
-      }, (e) => { if (deps.aoAbrirTerminal) deps.aoAbrirTerminal(item, { split: !!e.altKey }); }) : null,
-      botao('Arquivos', {
-        classe: 'fantasma pequeno',
-        icone: 'pasta',
-        disabled: !podeArq,
-      }, () => { if (deps.aoAbrirSftp) deps.aoAbrirSftp(item, { ehNo }); }),
-      botao('Nova conversa', {
-        classe: 'fantasma pequeno',
-        icone: 'conversas',
-        disabled: !podeConv,
-      }, () => { if (deps.aoNovaConversa) deps.aoNovaConversa(item, { ehNo }); }),
-      botao('Sondar', {
-        classe: 'fantasma pequeno',
-        icone: 'recarregar',
-        disabled: !podeSondar,
-        title: ehNo && !online ? 'Indisponível enquanto o nó estiver desconectado.' : undefined,
-      }, () => acionarSonda(item, ehNo)),
-      // Ação #5: Rede EXCLUSIVAMENTE para Nó do Núcleo com tem_ajudante_rede === true
-      ehNo && item.tem_ajudante_rede === true
-        ? botao('Rede', { classe: 'fantasma pequeno', icone: 'globo' }, () => { if (deps.aoAbrirRede) deps.aoAbrirRede(item); })
-        : null,
-      // : detalhe do nó (sessões, autorizados, revogar, versão) na tela de pareamento
-      ehNo && deps.aoDetalheNo
-        ? botao('Detalhe', { classe: 'fantasma pequeno', 'data-acao': 'detalhe-no' }, () => deps.aoDetalheNo(item))
-        : null,
-      // Ação #6: Permissões
-      !ehNo && deps.aoAbrirModal
-        ? botao('Permissões', { classe: 'fantasma pequeno', icone: 'equipe' }, () => deps.aoAbrirModal('permissoes', item))
-        : null,
-      // Ação #7: Chave & Host Key
-      deps.aoAbrirModal
-        ? botao('Chave & Host Key', {
-          classe: est === 'chave_alterada' ? 'perigo pequeno' : 'fantasma pequeno',
-          icone: 'cadeado',
-        }, () => deps.aoAbrirModal(est === 'chave_alterada' ? 'chave_alterada' : 'chave', item, { ehNo }))
-        : null,
-      // Complementares: Editar, Pausar/Retomar
-      !ehNo && admin && deps.aoAbrirModal
-        ? botao('Editar', { classe: 'fantasma pequeno', icone: 'editar' }, () => deps.aoAbrirModal('editar', item))
-        : null,
-      !ehNo && admin
-        ? botao(est === 'pausado' ? 'Retomar' : 'Pausar', { classe: 'fantasma pequeno' }, () => acionarPausar(item))
-        : null,
-      // Ação #8: Remover (sempre N3 para SSH)
-      admin || (ehNo && souDonoOuAutorizado(item))
-        ? botao('Remover', { classe: 'perigo pequeno', icone: 'lixeira' }, () => acionarRemover(item, ehNo))
-        : null,
+      !ehNo ? botao('Terminal', { classe: 'primario pequeno', icone: 'terminal', disabled: !podeTerm }, (e) => { if (deps.aoAbrirTerminal) deps.aoAbrirTerminal(item, { split: !!e.altKey }); })
+        : botao('Sondar', { classe: 'primario pequeno', icone: 'recarregar', disabled: !podeSondar }, () => acionarSonda(item, ehNo)),
+      botao('Arquivos', { classe: 'fantasma pequeno', icone: 'pasta', disabled: !podeArq }, () => { if (deps.aoAbrirSftp) deps.aoAbrirSftp(item, { ehNo }); }),
+      acoesSec.length ? h('details.srv-mais', h('summary', { 'aria-label': 'Mais ações' }, '⋯'), h('div.srv-mais-pop', ...acoesSec)) : null,
     );
 
+    const detAberto = bloqueado || sondando.has(id) || !!subAberto.get(item.id);
     return h('article', {
       classe: bloqueado ? 'srv-card bloqueado' : 'srv-card',
       'data-servidor-id': id,
-    }, cab, meta, avisoRo, blocoTel, contadores, acoes, !ehNo ? renderSubpainel(item) : null);
+    }, cab, acoes, h('details.srv-det', { open: detAberto ? true : undefined }, h('summary', 'Detalhes'), meta, avisoRo, blocoTel, contadores), !ehNo ? renderSubpainel(item) : null);
   }
 
   function casaFiltros(item, ehNo) {
@@ -731,7 +696,7 @@ export function montarPainelServidores(el, deps = {}) {
           ? botao('Importar do SSH local', { classe: 'fantasma', icone: 'subir' }, () => deps.aoAbrirModal('importar'))
           : null,
         ehPessoa() && deps.aoAbrirModal
-          ? botao('Conectar servidor', { classe: 'primario', icone: 'novo' }, () => deps.aoAbrirModal('conectar'))
+          ? botao('Conectar servidor', { classe: deps.embutido ? 'fantasma pequeno' : 'primario', icone: 'novo' }, () => deps.aoAbrirModal('conectar'))
           : null,
       ),
     );
@@ -797,7 +762,7 @@ export function montarPainelServidores(el, deps = {}) {
         h('h2', 'Nenhum servidor conectado'),
         h('p.apoio', 'Conecte servidores remotos via SSH ou pareie um Nó do Núcleo para operar terminais, arquivos SFTP, tarefas e agentes em tempo real.'),
         h('div.srv-card-acoes',
-          ehPessoa() && deps.aoAbrirModal ? botao('Conectar servidor', { classe: 'primario', icone: 'novo' }, () => deps.aoAbrirModal('conectar')) : null,
+          ehPessoa() && deps.aoAbrirModal ? botao('Conectar servidor', { classe: deps.embutido ? 'fantasma' : 'primario', icone: 'novo' }, () => deps.aoAbrirModal('conectar')) : null,
           admin && deps.aoAbrirModal ? botao('Importar do SSH local', { classe: 'fantasma', icone: 'subir' }, () => deps.aoAbrirModal('importar')) : null,
         ),
       );

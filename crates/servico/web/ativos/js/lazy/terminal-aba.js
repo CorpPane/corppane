@@ -11,9 +11,27 @@ import {
 } from '../api.js';
 import { Fluxo } from '../sse.js';
 import { revelarEm, contarOcultos } from '../revelar.js';
-import { avisar } from '../dialogos.js';
+import { abrirDialogo, avisar } from '../dialogos.js';
 import { txt, bytesUtf8 } from '../util.js';
 import { botaoPedirIa, pedidoInvestigarM73, pedidoCorrigirErro } from './pedir-ia.js';
+
+const RE_COLAGEM_PERIGOSA = /\b(?:sudo|rm\s+-rf|chmod\s+777|dd\s+if=|mkfs|shutdown|reboot)\b/i;
+
+/** Converte tecla combinada com Ctrl sticky em caractere de controle (\x01..\x1a). */
+export function converterTeclaCtrl(tecla) {
+  const s = String(tecla ?? '');
+  if (s.length !== 1) return '';
+  const code = s.toUpperCase().charCodeAt(0);
+  if (code >= 65 && code <= 90) return String.fromCharCode(code - 64);
+  if (s === '[') return '\u001b';
+  return '';
+}
+
+/** Indica se a colagem merece confirmação (multilinha, ocultos M-73 ou comando perigoso). */
+export function colagemExigeConfirmacao(texto, ocultos = 0) {
+  const s = String(texto ?? '');
+  return s.includes('\n') || ocultos > 0 || RE_COLAGEM_PERIGOSA.test(s);
+}
 
 export const ESTADOS_TERM = Object.freeze(['conectando', 'ativo', 'encerrado', 'ocioso']);
 export const MAX_ENTRADA_TERM_BYTES = 16 * 1024;
@@ -158,6 +176,7 @@ export class AbaTerminal {
     this.vivosQtd = 0;
     this.teto = TETO_TERMINAIS_PADRAO;
     this.revelarM73 = false;
+    this.ctrlArmado = false;
     this.ocultosDetectados = 0;
     this.ultimoSeq = 0;
     this.sgr = estadoSgrInicial();
@@ -203,12 +222,23 @@ export class AbaTerminal {
     this.btReconectar = botao('Reconectar', { classe: 'fantasma pequeno', 'data-term-acao': 'reconectar' }, () => this.reconectar());
     this.btFechar = botao('Fechar', { classe: 'fantasma pequeno perigo', 'data-term-acao': 'fechar' }, () => this.fecharSessaoRemota());
 
-    const cab = h('div.term-cab',
+    this.cab = h('div.term-cab', { tabindex: '-1' },
       h('div.term-grp', this.elEstadoSelo, this.elDims, this.elCont),
       h('div.term-grp', this.btM73, this.btCtrlC, this.btCtrlD, this.btLimpar, this.btReconectar, this.btFechar),
     );
+    const cab = this.cab;
 
     this.faixaM73 = h('div.alerta.term-m73-alerta', { role: 'status', hidden: true });
+
+    this.sondaCelula = h('span.term-medida-celula', { 'aria-hidden': 'true' }, 'MMMMMMMMMM');
+    this.btIrFim = botao('↓ Ir ao fim', {
+      classe: 'primario pequeno term-ir-fim',
+      hidden: true,
+      'data-term-acao': 'ir-fim',
+    }, () => {
+      this.saida.scrollTop = this.saida.scrollHeight;
+      this.btIrFim.hidden = true;
+    });
 
     this.saida = h('div.term-saida', {
       role: 'log',
@@ -216,15 +246,19 @@ export class AbaTerminal {
       'aria-label': 'Saída do terminal interativo',
       tabindex: '0',
     });
+    this.saida.addEventListener('scroll', () => {
+      const noFundo = !this.saida.scrollHeight || (this.saida.scrollHeight - this.saida.scrollTop - this.saida.clientHeight) < 28;
+      this.btIrFim.hidden = noFundo;
+    });
     this.saida.addEventListener('keydown', (e) => this.tratarTeclaTela(e));
     this.saida.addEventListener('paste', (e) => {
       const t = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
       if (!t) return;
       e.preventDefault();
-      this.enviarDados(t);
+      this.colarSeguro(t);
     });
 
-    this.palco = h('div.term-palco', this.saida);
+    this.palco = h('div.term-palco', this.sondaCelula, this.saida, this.btIrFim);
 
     this.faixaEstado = h('div.term-estado-faixa', { role: 'status', hidden: true });
 
@@ -236,6 +270,25 @@ export class AbaTerminal {
       spellcheck: 'false',
     });
     this.campoEntrada.addEventListener('keydown', (e) => this.tratarTeclaEntrada(e));
+    this.campoEntrada.addEventListener('paste', (e) => {
+      const t = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+      if (!t) return;
+      if (colagemExigeConfirmacao(t, contarOcultos(t))) {
+        e.preventDefault();
+        this.colarSeguro(t);
+      }
+    });
+    this.campoEntrada.addEventListener('input', () => {
+      if (!this.ctrlArmado) return;
+      const val = txt(this.campoEntrada.value);
+      if (!val) return;
+      const seq = converterTeclaCtrl(val[0]);
+      this.desarmarCtrl();
+      if (seq) {
+        this.campoEntrada.value = '';
+        this.enviarDados(seq + val.slice(1));
+      }
+    });
     this.btEnviar = botao('Enviar', { classe: 'primario pequeno', 'data-term-acao': 'enviar' }, () => this.submeterCampo());
     const barraEntrada = h('div.term-entrada-barra',
       h('span.term-prompt-simb', { 'aria-hidden': 'true' }, '$'),
@@ -243,12 +296,30 @@ export class AbaTerminal {
       this.btEnviar,
     );
 
-    const barraMob = h('div.term-mob-barra', { 'aria-label': 'Teclas rápidas mobile do terminal' },
-      botao('Tab', { classe: 'fantasma pequeno mono', 'data-term-mob': 'tab' }, () => this.enviarDados('\t')),
+    this.btCtrl = botao('Ctrl', {
+      classe: 'fantasma pequeno mono',
+      'aria-pressed': 'false',
+      'data-tecla-ctrl': '1',
+      'data-term-mob': 'ctrl',
+    }, () => {
+      this.ctrlArmado = !this.ctrlArmado;
+      this.btCtrl.setAttribute('aria-pressed', String(this.ctrlArmado));
+      if (typeof this.campoEntrada.focus === 'function') this.campoEntrada.focus();
+    });
+
+    const barraMob = h('div.term-mob-barra', { role: 'toolbar', 'aria-label': 'Teclas rápidas mobile do terminal' },
       botao('Esc', { classe: 'fantasma pequeno mono', 'data-term-mob': 'esc' }, () => this.enviarDados('\u001b')),
+      botao('Tab', { classe: 'fantasma pequeno mono', 'data-term-mob': 'tab' }, () => this.enviarDados('\t')),
+      this.btCtrl,
       botao('Ctrl+C', { classe: 'fantasma pequeno mono', 'data-term-mob': 'ctrl-c' }, () => this.enviarDados('\u0003')),
       botao('↑', { classe: 'fantasma pequeno mono', 'data-term-mob': 'cima', rotuloAria: 'Seta para cima' }, () => this.enviarDados('\u001b[A')),
       botao('↓', { classe: 'fantasma pequeno mono', 'data-term-mob': 'baixo', rotuloAria: 'Seta para baixo' }, () => this.enviarDados('\u001b[B')),
+      botao('←', { classe: 'fantasma pequeno mono', 'data-term-mob': 'esq', rotuloAria: 'Seta para esquerda' }, () => this.enviarDados('\u001b[D')),
+      botao('→', { classe: 'fantasma pequeno mono', 'data-term-mob': 'dir', rotuloAria: 'Seta para direita' }, () => this.enviarDados('\u001b[C')),
+      botao('/', { classe: 'fantasma pequeno mono', 'data-term-mob': 'barra' }, () => this.enviarDados('/')),
+      botao('-', { classe: 'fantasma pequeno mono', 'data-term-mob': 'hifen' }, () => this.enviarDados('-')),
+      botao('|', { classe: 'fantasma pequeno mono', 'data-term-mob': 'pipe' }, () => this.enviarDados('|')),
+      botao('Colar', { classe: 'fantasma pequeno', 'data-term-mob': 'colar' }, () => this.colarSeguro()),
     );
 
     this.el = h('section.term-aba', {
@@ -321,11 +392,62 @@ export class AbaTerminal {
     }
   }
 
+  desarmarCtrl() {
+    if (!this.ctrlArmado) return;
+    this.ctrlArmado = false;
+    if (this.btCtrl) this.btCtrl.setAttribute('aria-pressed', 'false');
+  }
+
+  confirmarColagemSegura(texto, ocultos) {
+    return new Promise((resolver) => {
+      let ok = false;
+      const pre = h('pre.term-s24-cru.mono', { tabindex: '0' });
+      revelarEm(pre, texto);
+      const aviso = h('p',
+        `O conteúdo contém ${texto.length} caractere(s)${ocultos > 0 ? `, incluindo ${ocultos} caractere(s) oculto(s) M-73` : ''}, múltiplas linhas ou comando sensível. Revise antes de colar no terminal:`);
+      const dlg = abrirDialogo({
+        titulo: 'Confirmar colagem no terminal',
+        corpo: [aviso, pre],
+        rodape: [
+          botao('Cancelar', {}, () => dlg.close()),
+          botao('Colar no terminal', { classe: 'perigo', 'data-confirmar': '' }, () => {
+            ok = true;
+            dlg.close();
+          }),
+        ],
+        aoFechar: () => resolver(ok),
+      });
+    });
+  }
+
+  async colarSeguro(textoBruto) {
+    let texto = textoBruto;
+    if (texto === undefined && typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.readText) {
+      try { texto = await navigator.clipboard.readText(); } catch { texto = ''; }
+    }
+    if (!texto) return false;
+    const ocultos = contarOcultos(texto);
+    if (colagemExigeConfirmacao(texto, ocultos)) {
+      const ok = await this.confirmarColagemSegura(texto, ocultos);
+      if (!ok) return false;
+    }
+    return this.enviarDados(texto);
+  }
+
+  medirCelula() {
+    if (this.sondaCelula && typeof this.sondaCelula.getBoundingClientRect === 'function') {
+      const rc = this.sondaCelula.getBoundingClientRect();
+      if (rc && rc.width > 0 && rc.height > 0) return { larg: rc.width / 10, alt: rc.height };
+    }
+    return { larg: 8, alt: 19 };
+  }
+
   calcularColsRows() {
     const r = this.palco && typeof this.palco.getBoundingClientRect === 'function' ? this.palco.getBoundingClientRect() : null;
     if (!r || r.width < 120 || r.height < 80) return limitarDimensoesTerminal(this.cols, this.rows);
-    const cols = Math.floor((r.width - 28) / 8);
-    const rows = Math.floor((r.height - 24) / 19);
+    const cel = this.medirCelula();
+    const cols = Math.floor((r.width - 28) / Math.max(1, cel.larg));
+    const rows = Math.floor((r.height - 24) / Math.max(1, cel.alt));
     return limitarDimensoesTerminal(cols, rows);
   }
 
@@ -440,6 +562,7 @@ export class AbaTerminal {
   }
 
   acrescentarSaida(pedaco) {
+    const estavaNoFundo = !this.saida.scrollHeight || (this.saida.scrollHeight - this.saida.scrollTop - this.saida.clientHeight) < 28;
     this.historicoSaida.push(pedaco);
     if (this.historicoSaida.length > MAX_LINHAS_SCROLLBACK) {
       this.historicoSaida.splice(0, this.historicoSaida.length - MAX_LINHAS_SCROLLBACK);
@@ -451,7 +574,12 @@ export class AbaTerminal {
     }
     this.anexarSegmentos(analisarAnsi(pedaco, this.sgr));
     this.podarLinhasDom();
-    this.saida.scrollTop = this.saida.scrollHeight;
+    if (estavaNoFundo) {
+      this.saida.scrollTop = this.saida.scrollHeight;
+      this.btIrFim.hidden = true;
+    } else {
+      this.btIrFim.hidden = false;
+    }
   }
 
   atualizarAlertaM73() {
@@ -535,6 +663,21 @@ export class AbaTerminal {
   }
 
   tratarTeclaEntrada(e) {
+    if (e.shiftKey && e.key === 'Escape') {
+      e.preventDefault();
+      if (this.cab && typeof this.cab.focus === 'function') this.cab.focus();
+      return;
+    }
+    if (this.ctrlArmado && e.key && e.key.length === 1) {
+      const seq = converterTeclaCtrl(e.key);
+      this.desarmarCtrl();
+      if (seq) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.enviarDados(seq);
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.isComposing) {
       e.preventDefault();
       e.stopPropagation();
@@ -558,6 +701,27 @@ export class AbaTerminal {
 
   tratarTeclaTela(e) {
     if (this.estadoTerm !== 'ativo') return;
+    if (e.shiftKey && e.key === 'Escape') {
+      e.preventDefault();
+      if (this.cab && typeof this.cab.focus === 'function') this.cab.focus();
+      return;
+    }
+    if ((e.ctrlKey && (e.key === 'k' || e.key === 'b' || e.key === 'K' || e.key === 'B'))
+      || (e.altKey && (e.key === 'w' || /^[1-9]$/.test(e.key)))) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    if (this.ctrlArmado && e.key && e.key.length === 1) {
+      const seq = converterTeclaCtrl(e.key);
+      this.desarmarCtrl();
+      if (seq) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.enviarDados(seq);
+        return;
+      }
+    }
     if (e.ctrlKey && !e.altKey && (e.key === 'c' || e.key === 'C')) {
       e.preventDefault();
       e.stopPropagation();

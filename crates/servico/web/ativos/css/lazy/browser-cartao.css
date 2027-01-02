@@ -100,3 +100,9 @@
   font-size: 13px;
   color: var(--erro-texto);
 }
+
+@media (max-width: 720px), (pointer: coarse) {
+  .browser-cartao-bt {
+    min-height: 44px;
+  }
+}

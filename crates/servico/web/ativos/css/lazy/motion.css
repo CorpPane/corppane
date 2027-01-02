@@ -1,0 +1,317 @@
+/* Sistema único de animações e micro-interações do CorpPane (lazy, 0 B na Faixa 1).
+   GPU-only (transform/opacity), compatível com CSP style-src 'self' e iOS 16+ (sem @starting-style
+   ou interpolate-size obrigatórios). Usa tokens de :root em app.css; @keyframes cp-gira mora em app.css. */
+
+@keyframes cp-entrar-baixo {
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes cp-entrar-escala {
+  from { opacity: 0; transform: scale(0.96); }
+  to   { opacity: 1; transform: scale(1); }
+}
+
+@keyframes cp-sair-baixo {
+  from { opacity: 1; transform: translateY(0); }
+  to   { opacity: 0; transform: translateY(8px); }
+}
+
+@keyframes cp-pulso-vivo {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50%      { opacity: 0.42; transform: scale(0.88); }
+}
+
+@keyframes cp-pop {
+  0%   { transform: scale(0.86); }
+  65%  { transform: scale(1.06); }
+  100% { transform: scale(1); }
+}
+
+@keyframes cp-brilho {
+  from { opacity: 0.52; }
+  to   { opacity: 1; }
+}
+
+/* ---------- Accordion compatível com iOS 16+ (grid-template-rows: 0fr → 1fr) ---------- */
+.cp-acordeao {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows var(--dur-base) var(--curva-sai), opacity var(--dur-rapido) var(--curva-sai);
+}
+
+.cp-acordeao[data-aberto="1"],
+.cp-acordeao.aberto {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.cp-acordeao > .cp-acordeao-corpo {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* ---------- Popovers, menus, folhas, modais e toasts ---------- */
+.menu:not([hidden]),
+.menu-ctx,
+.pop-maquinas:not([hidden]),
+.abas-pop:not([hidden]),
+.n3a-troca-pop:not([hidden]) {
+  animation: cp-entrar-escala var(--dur-rapido) var(--curva-sai);
+}
+
+.menu-ctx[data-anc-x="esq"][data-anc-y="cima"] { transform-origin: top left; }
+.menu-ctx[data-anc-x="dir"][data-anc-y="cima"] { transform-origin: top right; }
+.menu-ctx[data-anc-x="esq"][data-anc-y="baixo"] { transform-origin: bottom left; }
+.menu-ctx[data-anc-x="dir"][data-anc-y="baixo"] { transform-origin: bottom right; }
+
+.mais-folha:not([hidden]),
+.n3a-folha:not([hidden]) {
+  animation: cp-entrar-baixo var(--dur-base) var(--curva-drawer);
+}
+
+dialog[open] {
+  animation: cp-entrar-escala var(--dur-base) var(--curva-sai);
+}
+
+.mais-folha.saindo,
+.n3a-folha.saindo,
+.aviso-flutua.saindo,
+[data-saindo="1"] {
+  animation: cp-sair-baixo var(--dur-saida) var(--curva-sai) forwards;
+  pointer-events: none;
+}
+
+/* ---------- Entrada de item novo em listas e micro-feedbacks ---------- */
+[data-novo="1"] {
+  animation: cp-entrar-baixo var(--dur-base) var(--curva-sai);
+}
+
+.cp-vivo,
+.n3b-led.vez,
+.n3a-filha-dot[data-est="trabalhando"],
+.n3a-filha-dot[data-est="rodando"] {
+  animation: cp-pulso-vivo var(--dur-vivo) var(--curva-sai) infinite;
+}
+
+.cp-brilho,
+.esqueleto-item {
+  animation: cp-brilho 1.6s var(--curva-sai) infinite alternate;
+}
+
+.botao:active:not(:disabled),
+.chip:active:not(:disabled),
+.sub-aba:active,
+.mob-nav-bt:active {
+  transform: scale(0.97);
+  transition: transform var(--dur-micro) var(--curva-sai);
+}
+
+[data-copiado="1"],
+.contador-vez.mudou {
+  animation: cp-pop var(--dur-base) var(--curva-mola);
+}
+
+.inicial .marca-simbolo {
+  animation: cp-brilho 1.6s var(--curva-sai) infinite alternate;
+}
+
+@media (max-width: 720px) {
+  .menu-ctx,
+  .n3a-troca-pop:not([hidden]),
+  dialog[open] {
+    transform-origin: bottom center;
+    animation: cp-entrar-baixo var(--dur-base) var(--curva-drawer);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cp-acordeao,
+  .botao:active:not(:disabled),
+  .chip:active:not(:disabled),
+  .sub-aba:active,
+  .mob-nav-bt:active {
+    transition: none;
+    transform: none;
+  }
+
+  .menu:not([hidden]),
+  .menu-ctx,
+  .pop-maquinas:not([hidden]),
+  .abas-pop:not([hidden]),
+  .n3a-troca-pop:not([hidden]),
+  .mais-folha:not([hidden]),
+  .n3a-folha:not([hidden]),
+  .mais-folha.saindo,
+  .n3a-folha.saindo,
+  dialog[open],
+  .aviso-flutua.saindo,
+  [data-novo="1"],
+  [data-saindo="1"],
+  [data-copiado="1"],
+  .contador-vez.mudou,
+  .cp-vivo,
+  .cp-brilho,
+  .esqueleto-item,
+  .n3b-led.vez,
+  .n3a-filha-dot[data-est="trabalhando"],
+  .n3a-filha-dot[data-est="rodando"],
+  .inicial .marca-simbolo {
+    animation: none;
+  }
+}
+
+/* ---------- Folha de atalhos (?) e sheet "Mais" mobile ---------- */
+.atalhos-lista {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+}
+
+.atalhos-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--linha);
+  font-size: var(--t-apoio);
+}
+
+.atalhos-item:last-child {
+  border-bottom: 0;
+}
+
+.atalhos-item dt {
+  margin: 0;
+  flex: none;
+}
+
+.atalhos-item dd {
+  margin: 0;
+  color: var(--texto-2);
+  text-align: right;
+}
+
+.atalho-kbd {
+  display: inline-block;
+  min-width: 24px;
+  padding: 2px 7px;
+  border: 1px solid var(--linha-botao);
+  border-radius: 6px;
+  background: var(--campo);
+  color: var(--texto);
+  font-family: var(--f-mono);
+  font-size: 13px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.mais-alca {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--linha-botao);
+  margin: -4px auto 0;
+}
+
+.mais-grade {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.mais-item {
+  justify-content: flex-start;
+  gap: 10px;
+  min-height: 48px;
+  padding: 0 12px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-2);
+  background: var(--campo);
+  font-size: var(--t-corpo);
+  font-weight: 600;
+}
+
+.mais-item:hover {
+  background: var(--realce);
+}
+
+/* ---------- Nova conversa (Opções avançadas) e VistaConversas (Lista | Grade) ---------- */
+.ns-avancadas {
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-1);
+  background: var(--campo);
+  padding: 4px 10px;
+}
+
+.ns-avancadas > summary {
+  cursor: pointer;
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  font-size: var(--t-apoio);
+  font-weight: 600;
+  color: var(--texto-2);
+}
+
+.ns-avancadas-corpo {
+  display: grid;
+  gap: 10px;
+  padding: 8px 0 6px;
+}
+
+.conv-modo-toggle {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-1);
+  background: var(--campo);
+}
+
+.conv-modo-toggle > .sub-aba[aria-pressed="true"] {
+  background: var(--painel);
+  color: var(--texto);
+  box-shadow: var(--sombra-cartao);
+}
+
+.conv-lista-densa {
+  display: grid;
+  gap: 4px;
+}
+
+.conv-lista-densa .cartao-sessao {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 7px 10px;
+  min-height: 42px;
+}
+
+.conv-lista-densa .cs-meta {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  font-size: 13px;
+}
+
+@media (min-width: 721px) {
+  .conv-lista-densa .cartao-sessao {
+    grid-template-columns: auto minmax(0, 1.6fr) minmax(0, 1.2fr) auto;
+  }
+
+  .conv-lista-densa .cs-meta {
+    grid-column: 3;
+    flex-wrap: nowrap;
+    overflow: hidden;
+  }
+
+  .conv-lista-densa .cs-hora {
+    grid-column: 4;
+  }
+}

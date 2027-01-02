@@ -244,6 +244,12 @@ export class AbaNavegador {
     this.quadroEmVoo = false;
     this.visivelNoPalco = true;
     this.ultimoEscMs = 0;
+    this.ultimoPonto = null;
+    this.cliqueDireitoArmado = false;
+    this.menuMaisAberto = false;
+    this.timerLongPress = null;
+    this.inicioLongPress = null;
+    this.longPressDisparou = false;
     this.fluxo = null;
     this.timerPausa = null;
     this.timerResize = null;
@@ -328,12 +334,20 @@ export class AbaNavegador {
       this.btEscala.textContent = this.escala === 'caber' ? 'Caber' : '1:1';
     });
 
+    this.btMenuMais = botao('⋯', {
+      classe: 'fantasma pequeno nav-menu-mais-bt',
+      rotuloAria: 'Mais controles do navegador',
+      'aria-expanded': 'false',
+      'data-nav-acao': 'menu-mais',
+    }, () => this.alternarMenuMais());
+
     const barraNav = h('div.nav-barra',
       h('div.nav-grp', this.btVoltar, this.btAvancar, this.btRecarregar),
       this.formUrl,
+      this.btMenuMais,
     );
 
-    const barraControles = h('div.nav-controles',
+    const barraControles = h('div.nav-controles', { 'data-nav-controles': '1' },
       h('div.nav-grp', this.selPerfil, this.btLigar, segModo),
       h('div.nav-grp', this.btColar, this.btCopiar, this.btPrint, this.btEscala),
     );
@@ -377,22 +391,34 @@ export class AbaNavegador {
     this.btMobDevolver = botao('Assumir', { classe: 'pequeno', 'data-nav-mob': 'modo' }, () => {
       this.definirModo(this.modo === 'assumir' ? 'observar' : 'assumir');
     });
+    this.btMobDir = botao('Clique direito', {
+      classe: 'fantasma pequeno',
+      'data-nav-mob': 'dir',
+      'aria-pressed': 'false',
+    }, () => {
+      if (this.modo !== 'assumir') {
+        avisar('Mude para Assumir para clicar na página.');
+        return;
+      }
+      if (this.cliqueDireitoArmado && this.ultimoPonto) {
+        this.dispararCliqueDireito(this.ultimoPonto.x, this.ultimoPonto.y);
+        return;
+      }
+      if (this.cliqueDireitoArmado) {
+        this.definirCliqueDireitoArmado(false);
+        avisar('Toque na página para escolher o ponto.');
+        return;
+      }
+      this.definirCliqueDireitoArmado(true);
+      avisar('Toque no ponto da página para disparar o clique direito.');
+    });
     this.mobBarra = h('div.nav-mob-barra', { 'aria-label': 'Controles auxiliares mobile do navegador' },
       botao('Teclado', { classe: 'fantasma pequeno', 'data-nav-mob': 'teclado' }, () => {
         this.mobTecWrap.hidden = !this.mobTecWrap.hidden;
         if (!this.mobTecWrap.hidden) this.mobTecInput.focus();
       }),
       botao('Colar', { classe: 'fantasma pequeno', 'data-nav-mob': 'colar' }, () => this.abrirModalColar()),
-      botao('Clique direito', { classe: 'fantasma pequeno', 'data-nav-mob': 'dir' }, () => {
-        if (this.modo !== 'assumir') {
-          avisar('Mude para Assumir para clicar na página.');
-          return;
-        }
-        const x = Math.round(this.viewW / 2);
-        const y = Math.round(this.viewH / 2);
-        this.filaEntrada.enfileirar({ tipo: 'mouse', acao: 'pressionar', botao: 'direito', x, y });
-        this.filaEntrada.enfileirar({ tipo: 'mouse', acao: 'soltar', botao: 'direito', x, y });
-      }),
+      this.btMobDir,
       this.btMobDevolver,
       this.mobTecWrap,
     );
@@ -400,6 +426,7 @@ export class AbaNavegador {
     this.el = h('section.nav-aba', {
       'data-nav-estado': this.estadoNav,
       'data-nav-modo': this.modo,
+      'data-nav-menu-aberto': '0',
       'aria-label': 'Navegador interno ao vivo',
     },
       barraNav,
@@ -422,6 +449,36 @@ export class AbaNavegador {
     }
   }
 
+  alternarMenuMais(forcar) {
+    this.menuMaisAberto = forcar === undefined ? !this.menuMaisAberto : !!forcar;
+    this.el.setAttribute('data-nav-menu-aberto', this.menuMaisAberto ? '1' : '0');
+    if (this.btMenuMais) this.btMenuMais.setAttribute('aria-expanded', String(this.menuMaisAberto));
+  }
+
+  definirCliqueDireitoArmado(ativo) {
+    this.cliqueDireitoArmado = !!ativo;
+    if (this.btMobDir) this.btMobDir.setAttribute('aria-pressed', String(this.cliqueDireitoArmado));
+    if (this.canvas) {
+      if (this.cliqueDireitoArmado) this.canvas.setAttribute('data-clique-dir', '1');
+      else this.canvas.removeAttribute('data-clique-dir');
+    }
+  }
+
+  dispararCliqueDireito(x, y) {
+    this.ultimoPonto = { x, y };
+    this.definirCliqueDireitoArmado(false);
+    this.filaEntrada.enfileirar({ tipo: 'mouse', acao: 'pressionar', botao: 'direito', x, y });
+    this.filaEntrada.enfileirar({ tipo: 'mouse', acao: 'soltar', botao: 'direito', x, y });
+  }
+
+  cancelarLongPress() {
+    if (this.timerLongPress) {
+      clearTimeout(this.timerLongPress);
+      this.timerLongPress = null;
+    }
+    this.inicioLongPress = null;
+  }
+
   vincularEventosCanvas() {
     const mapPt = (e) => mapearCoordenadasCanvas(
       e.clientX,
@@ -438,7 +495,25 @@ export class AbaNavegador {
       if (this.modo !== 'assumir' || !this.abaRemotaId) return;
       this.canvas.focus();
       const { x, y } = mapPt(e);
+      this.ultimoPonto = { x, y };
+      this.longPressDisparou = false;
+      this.cancelarLongPress();
+      if (this.cliqueDireitoArmado) {
+        if (typeof e.preventDefault === 'function') e.preventDefault();
+        this.dispararCliqueDireito(x, y);
+        return;
+      }
       if (e.pointerType === 'touch') {
+        this.inicioLongPress = { clientX: Number(e.clientX) || 0, clientY: Number(e.clientY) || 0 };
+        this.timerLongPress = setTimeout(() => {
+          this.timerLongPress = null;
+          this.longPressDisparou = true;
+          this.canvas.classList.add('nav-longpress');
+          const tLimpa = setTimeout(() => this.canvas.classList.remove('nav-longpress'), 260);
+          if (tLimpa && typeof tLimpa.unref === 'function') tLimpa.unref();
+          this.dispararCliqueDireito(x, y);
+        }, 500);
+        if (this.timerLongPress && typeof this.timerLongPress.unref === 'function') this.timerLongPress.unref();
         this.filaEntrada.enfileirar({ tipo: 'toque', acao: 'inicio', x, y });
       } else {
         this.filaEntrada.enfileirar({ tipo: 'mouse', acao: 'pressionar', botao: nomeBotao(e.button), x, y });
@@ -448,17 +523,34 @@ export class AbaNavegador {
     this.canvas.addEventListener('pointermove', (e) => {
       if (this.modo !== 'assumir' || !this.abaRemotaId) return;
       const { x, y } = mapPt(e);
+      this.ultimoPonto = { x, y };
+      if (this.inicioLongPress) {
+        const dx = (Number(e.clientX) || 0) - this.inicioLongPress.clientX;
+        const dy = (Number(e.clientY) || 0) - this.inicioLongPress.clientY;
+        if (Math.hypot(dx, dy) > 10) this.cancelarLongPress();
+      }
       this.filaEntrada.enfileirar({ tipo: 'mouse', acao: 'mover', x, y });
     });
 
     this.canvas.addEventListener('pointerup', (e) => {
+      this.cancelarLongPress();
       if (this.modo !== 'assumir' || !this.abaRemotaId) return;
       const { x, y } = mapPt(e);
+      this.ultimoPonto = { x, y };
+      if (this.longPressDisparou) {
+        this.longPressDisparou = false;
+        return;
+      }
       if (e.pointerType === 'touch') {
         this.filaEntrada.enfileirar({ tipo: 'toque', acao: 'fim', x, y });
       } else {
         this.filaEntrada.enfileirar({ tipo: 'mouse', acao: 'soltar', botao: nomeBotao(e.button), x, y });
       }
+    });
+
+    this.canvas.addEventListener('pointercancel', () => {
+      this.cancelarLongPress();
+      this.longPressDisparou = false;
     });
 
     this.canvas.addEventListener('contextmenu', (e) => {
@@ -951,6 +1043,8 @@ export class AbaNavegador {
   }
 
   pararFluxo() {
+    this.cancelarLongPress();
+    this.definirCliqueDireitoArmado(false);
     clearTimeout(this.timerPausa);
     this.timerPausa = null;
     this.filaEntrada.parar();
@@ -1211,7 +1305,7 @@ export class AbaNavegador {
       }
       const campo = h('textarea.campo', { rows: '5', readonly: true, 'aria-label': 'Texto copiado do navegador' });
       campo.value = texto;
-      abrirDialogo({ titulo: 'Texto copiado', corpo: [campo], rodape: [botao('Fechar', { classe: 'primario' }, () => document.querySelector('dialog[open]')?.close())] });
+      const dlg = abrirDialogo({ titulo: 'Texto copiado', corpo: [campo], rodape: [botao('Fechar', { classe: 'primario' }, () => dlg.close())] });
     } catch (e) {
       if (!(e instanceof ErroApi && e.status === 401)) avisar(mensagemAmigavel(e), true);
     }

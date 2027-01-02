@@ -511,3 +511,120 @@ async fn roteador_externo_antigravity_visao_encaminha_imagens_e_checa_entregues(
     );
     assert_eq!(r_fail.codigo(), "texto.falhou");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn escudo_l7_poupa_roteador_externo_autenticado_e_bloqueia_anonimo() {
+    let amb = i2_comum::subir_com(|c| {
+        c.cadernos.ip_cliente.cabecalho = Some("x-real-ip".to_owned());
+    })
+    .await;
+    inserir_conta_claude_ana(&amb).await;
+    let pedidos = Arc::new(Mutex::new(Vec::new()));
+    registrar_motor_revisor(
+        &amb.nucleo.pasta_dados,
+        Arc::new(MotorFalso {
+            aceita_img: false,
+            entregar_img_divergente: false,
+            sem_conta: false,
+            pedidos: Arc::clone(&pedidos),
+        }),
+    );
+
+    sqlx::query(
+        "UPDATE rede_config SET escudo_l7 = 'ligado', escudo_l7_por_min = 60, \
+         escudo_l7_por_hora = 600 WHERE id = 1",
+    )
+    .execute(amb.nucleo.c11.pool_nucleo())
+    .await
+    .expect("ligar escudo L7");
+    amb.srv.filtro_l7.acordar();
+    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+
+    let cab_ana = [bearer(TOK_ANA), origem(), acao()];
+    let corpo_criar = json!({
+        "nome": "diretorios-l7",
+        "max_concorrencia": 4,
+        "max_chamadas_hora": 200,
+    })
+    .to_string();
+    let r_criar = pedir(
+        amb.porta,
+        "POST",
+        "/api/v1/roteador/tokens",
+        &cab_ana,
+        Some(&corpo_criar),
+    )
+    .await;
+    assert_eq!(r_criar.status, 201, "{}", String::from_utf8_lossy(&r_criar.corpo));
+    let tok = r_criar.json()["token"].as_str().unwrap().to_owned();
+
+    let ip_valido = "203.0.113.90";
+    let corpo_ok = json!({ "pedido": "ok l7" }).to_string();
+    for i in 0..65 {
+        let r = i2_comum::pedir_proxy(
+            &amb,
+            "POST",
+            "/api/v1/roteador/texto",
+            &[("x-real-ip", ip_valido.to_owned()), bearer(&tok)],
+            Some(&corpo_ok),
+        )
+        .await;
+        assert_eq!(
+            r.status,
+            200,
+            "chamada autenticada #{i} bloqueada pelo EscudoL7: {}",
+            String::from_utf8_lossy(&r.corpo)
+        );
+    }
+    let blq_valido: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM rede_bloqueios WHERE cidr = '203.0.113.90/32' AND removido_em IS NULL",
+    )
+    .fetch_one(amb.nucleo.c11.pool_nucleo())
+    .await
+    .unwrap();
+    assert_eq!(blq_valido, 0);
+
+    let ip_robo = "203.0.113.91";
+    let tok_invalido = format!("cp_rot_{}", "0".repeat(64));
+    let mut bloqueou = false;
+    for _ in 0..80 {
+        let r = i2_comum::pedir_proxy(
+            &amb,
+            "POST",
+            "/api/v1/roteador/texto",
+            &[("x-real-ip", ip_robo.to_owned()), bearer(&tok_invalido)],
+            Some(&corpo_ok),
+        )
+        .await;
+        if r.status == 403 && r.codigo() == "rede.origem_bloqueada" {
+            bloqueou = true;
+            break;
+        }
+        assert_eq!(r.status, 401, "{}", String::from_utf8_lossy(&r.corpo));
+    }
+    assert!(bloqueou, "EscudoL7 deve bloquear tokens invalidos");
+
+    let t0 = std::time::Instant::now();
+    loop {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM rede_bloqueios WHERE cidr = '203.0.113.91/32' \
+             AND origem = 'auto_l7' AND removido_em IS NULL",
+        )
+        .fetch_one(amb.nucleo.c11.pool_nucleo())
+        .await
+        .unwrap();
+        if n == 1 { break; }
+        assert!(t0.elapsed() < std::time::Duration::from_secs(3), "auto_l7 nao gravado");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    let r_depois = i2_comum::pedir_proxy(
+        &amb,
+        "POST",
+        "/api/v1/roteador/texto",
+        &[("x-real-ip", ip_valido.to_owned()), bearer(&tok)],
+        Some(&corpo_ok),
+    )
+    .await;
+    assert_eq!(r_depois.status, 200);
+}

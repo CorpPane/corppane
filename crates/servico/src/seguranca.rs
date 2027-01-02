@@ -64,6 +64,12 @@ impl Par {
 #[derive(Debug, Clone)]
 pub struct Identidade(pub Result<Ator, &'static str>);
 
+/// Marca interna inserida na resposta por rotas em `ROTAS_PUBLICAS` que validam credencial
+/// própria de máquina (ex.: `POST /api/v1/roteador/texto` com `cp_rot_...`), sinalizando ao
+/// `EscudoL7` (`C11-24.3`) que a chamada foi autenticada sem ampliar o escopo de `Identidade`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AutenticadoEscudoL7;
+
 /// Como o pedido se autenticou (C-12: `modo_auth`) e, por cookie de
 /// navegador, o resumo da sessão (C-13: a saída derruba os fluxos dela).
 #[derive(Debug, Clone)]
@@ -1615,10 +1621,12 @@ pub async fn filtro(
         Err(e) => e.into_response(),
     };
     if let Some(ip) = ip_escudo {
+        let autenticado_escudo =
+            autenticado || r.extensions().get::<AutenticadoEscudoL7>().is_some();
         srv.filtro_l7.registrar_resposta(
             &srv,
             ip,
-            autenticado,
+            autenticado_escudo,
             r.status().as_u16(),
             crate::util::agora_unix(),
         );

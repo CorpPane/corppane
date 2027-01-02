@@ -14,6 +14,7 @@ import { revelarEm } from '../revelar.js';
 import { esqueleto } from '../vistas.js';
 import { txt, PRODUTO } from '../util.js';
 import { carregarCssN4, blocoErroN4 } from './n4t-comum.js';
+import { trocarVistaSuave } from './motion.js';
 
 export const SECOES_CONFIG = [
   ['conta', 'Conta'],
@@ -32,6 +33,14 @@ export const SECOES_CONFIG = [
   ['aparencia', 'Aparência'],
   ['ajuda', 'Ajuda'],
   ['sobre', 'Sobre'],
+];
+
+/** 4 grupos temáticos exibidos no menu lateral desktop e em `<optgroup>` no celular. */
+export const GRUPOS_CONFIG = [
+  ['voce', 'Você', ['conta', 'aparencia', 'avisos']],
+  ['ia-voz', 'IA e Voz', ['agentes', 'trabalho', 'filtros-revisao', 'ditado']],
+  ['organizacao', 'Organização', ['empresa', 'pessoas', 'areas']],
+  ['sistema', 'Sistema', ['instalacao', 'rede', 'meu-uso-rede', 'atualizacoes', 'ajuda']],
 ];
 
 const souPessoa = () => !!estado.eu && estado.eu.tipo_ator === 'pessoa';
@@ -267,13 +276,16 @@ export function seguirPadraoEmpresa(doc = typeof document !== 'undefined' ? docu
     ? { ...APARENCIA_PADRAO, paleta: estado.aparenciaEmpresa.paleta, matiz: estado.aparenciaEmpresa.matiz }
     : { ...APARENCIA_PADRAO };
   if (doc && doc.documentElement) {
-    piscarSemTransicao(doc);
-    ligarPaleta(alvo.paleta, doc);
-    doc.documentElement.setAttribute('data-paleta', alvo.paleta);
-    if (alvo.paleta === 'grade') doc.documentElement.setAttribute('data-matiz', String(alvo.matiz));
-    else doc.documentElement.removeAttribute('data-matiz');
-    doc.documentElement.setAttribute('data-cantos', APARENCIA_PADRAO.cantos);
-    doc.documentElement.setAttribute('data-texto', APARENCIA_PADRAO.texto);
+    const aplicar = () => {
+      piscarSemTransicao(doc);
+      ligarPaleta(alvo.paleta, doc);
+      doc.documentElement.setAttribute('data-paleta', alvo.paleta);
+      if (alvo.paleta === 'grade') doc.documentElement.setAttribute('data-matiz', String(alvo.matiz));
+      else doc.documentElement.removeAttribute('data-matiz');
+      doc.documentElement.setAttribute('data-cantos', APARENCIA_PADRAO.cantos);
+      doc.documentElement.setAttribute('data-texto', APARENCIA_PADRAO.texto);
+    };
+    trocarVistaSuave(aplicar);
   }
   return alvo;
 }
@@ -291,9 +303,12 @@ function guardarAparencia(ap) {
     salvarPref('portal.aparencia', JSON.stringify(salvo));
   }
   if (typeof document !== 'undefined' && document.documentElement) {
-    piscarSemTransicao();
-    ligarPaleta(ap.paleta);
-    for (const [k, v] of Object.entries(atributosAparencia(ap))) document.documentElement.setAttribute(k, v);
+    const aplicar = () => {
+      piscarSemTransicao();
+      ligarPaleta(ap.paleta);
+      for (const [k, v] of Object.entries(atributosAparencia(ap))) document.documentElement.setAttribute(k, v);
+    };
+    trocarVistaSuave(aplicar);
   }
   return ap;
 }
@@ -375,28 +390,52 @@ export class VistaConfig {
     this.areasSituacao = 'inicial';
     this.corpo = h('div.cfg-corpo');
     this.abas = new Map();
+    this.gruposNav = new Map();
+    this.gruposSelect = new Map();
+    this.opcoesSecao = [];
+    this.compararPadrao = false;
+    this.rolarSobre = false;
 
+    const rotuloPorId = new Map(SECOES_CONFIG);
     const nav = h('nav.cfg-nav', { role: 'tablist', 'aria-label': 'Seções de Configurações' },
-      SECOES_CONFIG.map(([id, rot]) => {
-        const b = h('a.cfg-aba', {
-          href: `/config/${id}`,
-          role: 'tab',
-          'aria-selected': id === this.secao ? 'true' : 'false',
-          'data-config': id,
-        }, rot);
-        b.addEventListener('click', (e) => {
-          if (e && (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey)) return;
-          if (e) e.preventDefault();
-          this.definirSecao(id, true);
+      GRUPOS_CONFIG.map(([gid, grot, ids]) => {
+        const links = ids.map((id) => {
+          const rot = rotuloPorId.get(id) || id;
+          const b = h('a.cfg-aba', {
+            href: `/config/${id}`,
+            role: 'tab',
+            'aria-selected': id === this.secao ? 'true' : 'false',
+            'data-config': id,
+          }, rot);
+          b.addEventListener('click', (e) => {
+            if (e && ((typeof e.button === 'number' && e.button !== 0) || e.metaKey || e.ctrlKey || e.shiftKey)) return;
+            if (e) e.preventDefault();
+            this.definirSecao(id, true);
+          });
+          this.abas.set(id, b);
+          return b;
         });
-        this.abas.set(id, b);
-        return b;
+        const grpEl = h('div.cfg-grupo', { role: 'group', 'aria-label': grot, 'data-grupo-config': gid },
+          h('div.cfg-grupo-tit', grot),
+          ...links,
+        );
+        this.gruposNav.set(gid, [grpEl, ids]);
+        return grpEl;
       }),
     );
 
-    // Celular: <select> no topo e Anterior/Próxima no rodapé (§5).
-    this.opcoesSecao = SECOES_CONFIG.map(([id, rot]) => h('option', { value: id }, rot));
-    this.selSecao = h('select.campo.cfg-select', { 'aria-label': 'Seção de Configurações', 'data-config-select': '' }, this.opcoesSecao);
+    // Celular: <select> agrupado com <optgroup> no topo e Anterior/Próxima no rodapé (§5).
+    const optgroups = GRUPOS_CONFIG.map(([gid, grot, ids]) => {
+      const opts = ids.map((id) => {
+        const op = h('option', { value: id }, rotuloPorId.get(id) || id);
+        this.opcoesSecao.push(op);
+        return op;
+      });
+      const og = h('optgroup', { label: grot, 'data-grupo-select': gid }, ...opts);
+      this.gruposSelect.set(gid, [og, ids]);
+      return og;
+    });
+    this.selSecao = h('select.campo.cfg-select', { 'aria-label': 'Seção de Configurações', 'data-config-select': '' }, optgroups);
     this.selSecao.addEventListener('change', () => this.definirSecao(this.selSecao.value, true));
     this.rodape = h('nav.cfg-rodape', { 'aria-label': 'Seção anterior e próxima' });
     this.conteudo = h('div.cfg-conteudo', this.corpo, this.rodape);
@@ -406,8 +445,8 @@ export class VistaConfig {
       this.selSecao,
       h('div.cfg', nav, this.conteudo),
     );
-    ouvir('nos-lista', () => { if (this.secao === 'sobre') this.render(); });
-    ouvir('sessoes-lista', () => { if (this.secao === 'sobre') this.render(); });
+    ouvir('nos-lista', () => { if (this.secao === 'ajuda' && vistaVisivel(this.raiz)) this.render(); });
+    ouvir('sessoes-lista', () => { if (this.secao === 'ajuda' && vistaVisivel(this.raiz)) this.render(); });
     ouvir('areas-lista', () => { if (this.secao === 'areas' && vistaVisivel(this.raiz)) this.render(); });
     // PS-C2: a lista admin de áreas marca a ativa; na troca, some e volta da API se a seção estiver aberta.
     ouvir('area-trocada', () => {
@@ -436,11 +475,15 @@ export class VistaConfig {
     });
   }
 
-  /** Esconde as seções que o papel não vê e acerta o <select> e o rodapé. */
+  /** Esconde as seções e grupos vazios para o papel e acerta o <select> e o rodapé. */
   pintarNav() {
-    const visiveis = SECOES_CONFIG.filter(([id]) => secaoVisivel(id));
+    const rotuloPorId = new Map(SECOES_CONFIG);
+    const ordemNav = GRUPOS_CONFIG.flatMap(([, , ids]) => ids);
+    const visiveis = ordemNav.filter((id) => secaoVisivel(id)).map((id) => [id, rotuloPorId.get(id) || id]);
     for (const [k, bt] of this.abas) bt.hidden = !secaoVisivel(k);
     for (const op of this.opcoesSecao) op.hidden = !secaoVisivel(op.getAttribute('value'));
+    for (const [grpEl, ids] of this.gruposNav.values()) grpEl.hidden = !ids.some((id) => secaoVisivel(id));
+    for (const [og, ids] of this.gruposSelect.values()) og.hidden = !ids.some((id) => secaoVisivel(id));
     this.selSecao.value = this.secao;
     const i = visiveis.findIndex(([id]) => id === this.secao);
     const ant = i > 0 ? visiveis[i - 1] : null;
@@ -482,6 +525,12 @@ export class VistaConfig {
   }
 
   definirSecao(id, porClique = false) {
+    if (id === 'sobre') {
+      id = 'ajuda';
+      this.rolarSobre = true;
+    } else {
+      this.rolarSobre = false;
+    }
     if (!SECOES_CONFIG.some((x) => x[0] === id) || !secaoVisivel(id)) id = 'conta';
     const antes = this.secao;
     const pAntes = this.paineis.get(antes);
@@ -612,7 +661,7 @@ export class VistaConfig {
           botao('Atualizar', { classe: 'pequeno', icone: 'recarregar' }, () => this.carregarAreasAdmin()),
         ),
         this.areasSituacao === 'indisponivel'
-          ? h('p.apoio', 'Endpoint /api/v1/areas aguardando integração; exibindo áreas da sessão atual.')
+          ? h('p.apoio', 'Sincronização de áreas indisponível no momento; exibindo áreas da sessão atual.')
           : null,
         h('ul.lista.areas-cfg-lista', lista.map((a) => h('li',
           h('article.cartao.orq-card', { 'data-area-cfg': a.id },
@@ -703,7 +752,7 @@ export class VistaConfig {
       const chkConfigProjeto = h('input', { type: 'checkbox', 'data-campo': 'config-projeto-area' });
       const campoConfigProjeto = h('label.n4t-check',
         chkConfigProjeto,
-        h('span', 'Pasta confiável: carregar CLAUDE.md, AGENTS.md e .mcp.json desta área (M-55, começa desligado por segurança)'),
+        h('span', 'Pasta confiável: carregar CLAUDE.md, AGENTS.md e .mcp.json desta área (começa desligado por segurança)'),
       );
       const erro = h('div.alerta', { role: 'alert', hidden: true });
       const btCriar = botao('Criar área', { classe: 'primario', tipo: 'submit', 'data-acao': 'criar-area' });
@@ -889,27 +938,70 @@ export class VistaConfig {
       h('h2', 'Cor da marca'),
       h('p.apoio', 'Botão principal, aba ativa, links, foco e a fala da pessoa seguem esta cor. Âmbar (tua vez), verde (feito) e vermelho (erro) não mudam.'),
       h('div.matiz-grupo', { role: 'group', 'aria-label': 'Atalhos de cor da marca' }, atalhos),
-      h('div.matiz-linha', h('label', { for: 'cfg-matiz' }, 'Ajuste fino'), regua, saida),
+      h('div.matiz-linha',
+        h('label', { for: 'cfg-matiz' }, 'Ajuste fino'),
+        regua,
+        saida,
+        botao('Resetar 268°', {
+          classe: 'pequeno fantasma',
+          'data-acao': 'resetar-matiz',
+          disabled: ap.matiz === APARENCIA_PADRAO.matiz ? true : undefined,
+        }, () => this.mudarAparencia({ matiz: APARENCIA_PADRAO.matiz })),
+      ),
     );
   }
 
-  blocoPrevia() {
-    return h('section.cartao.cfg-bloco', { 'aria-label': 'Prévia das cores' },
-      h('h2', 'Prévia'),
-      h('div.aparencia-previa', { inert: true },
+  blocoPrevia(ap = this.aparenciaAtual()) {
+    const chkAmostra = h('input', { type: 'checkbox', checked: true, 'aria-label': 'Interruptor de exemplo' });
+    const inpAmostra = h('input.campo.aparencia-previa-input', { type: 'text', value: 'Exemplo de campo com foco', 'aria-label': 'Campo de texto de exemplo' });
+    const btAmostra = botao('Principal', { classe: 'primario pequeno' }, () => {
+      const novo = btAmostra.getAttribute('data-copiado') === '1';
+      if (novo) {
+        btAmostra.removeAttribute('data-copiado');
+        btAmostra.textContent = 'Principal';
+      } else {
+        btAmostra.setAttribute('data-copiado', '1');
+        btAmostra.textContent = 'Salvo ✓';
+      }
+    });
+    const painelComparar = h('div.aparencia-comparar', { hidden: !this.compararPadrao, 'data-comparar-padrao': '1' },
+      h('div.aparencia-comparar-item', h('span.amostra-matiz', { 'aria-hidden': 'true', 'data-amostra': '268' }), h('span', 'Padrão (Grade 268°)')),
+      h('div.aparencia-comparar-item', h('span.amostra-matiz', {
+        'aria-hidden': 'true',
+        ...(ap.paleta === 'grade' ? { 'data-amostra': String(ap.matiz) } : ap.paleta === 'oldschool' ? { 'data-amostra': 'oldschool' } : { 'data-amostra-paleta': ap.paleta }),
+      }), h('span', `Atual (${(PALETAS.find(([id]) => id === ap.paleta) || [, ap.paleta])[1]}${ap.paleta === 'grade' ? ` ${ap.matiz}°` : ''})`)),
+    );
+    const btComparar = botao(this.compararPadrao ? 'Ocultar comparação' : 'Comparar com padrão', {
+      classe: 'pequeno fantasma',
+      'data-acao': 'comparar-padrao',
+      'aria-pressed': this.compararPadrao ? 'true' : 'false',
+    }, () => {
+      this.compararPadrao = !this.compararPadrao;
+      painelComparar.hidden = !this.compararPadrao;
+      btComparar.textContent = this.compararPadrao ? 'Ocultar comparação' : 'Comparar com padrão';
+      btComparar.setAttribute('aria-pressed', this.compararPadrao ? 'true' : 'false');
+    });
+    return h('section.cartao.cfg-bloco', { 'aria-label': 'Prévia das cores', 'data-bloco': 'previa-aparencia' },
+      h('div.orq-card-cab', h('h2', 'Prévia ao vivo'), btComparar),
+      h('div.aparencia-previa',
         h('div.acoes',
-          botao('Principal', { classe: 'primario' }),
-          botao('Comum'),
-          botao('Parar', { classe: 'perigo' }),
+          btAmostra,
+          botao('Comum', { classe: 'pequeno' }),
+          botao('Parar', { classe: 'perigo pequeno' }),
         ),
-        h('div.previa-selos',
-          h('span.selo.marca', 'marca'),
-          h('span.selo.vez', 'tua vez'),
-          h('span.selo.ok', 'feito'),
-          h('span.selo.erro', 'erro'),
+        h('div.aparencia-previa-interativa',
+          h('label.n4t-check', chkAmostra, ' Opção ativa'),
+          h('div.previa-selos',
+            h('span.selo.marca', 'marca'),
+            h('span.selo.vez', 'tua vez'),
+            h('span.selo.ok', 'feito'),
+            h('span.selo.erro', 'erro'),
+          ),
         ),
+        inpAmostra,
         h('p.previa-fala', 'Fala da pessoa no chat, sobre a cor suave da marca.'),
-        h('p.apoio', h('span.previa-link', 'Texto na cor da marca'), ' · texto de apoio · ', h('code', 'código')),
+        h('p.apoio', h('span.previa-link', 'Texto na cor da marca'), ' · apoio · ', h('code', 'código')),
+        painelComparar,
       ),
     );
   }
@@ -945,24 +1037,28 @@ export class VistaConfig {
     const ap = this.aparenciaAtual();
     const padrao = Object.keys(APARENCIA_PADRAO).every((k) => ap[k] === APARENCIA_PADRAO[k]);
     return [
-      this.blocoTema(),
-      this.blocoPadraoEmpresa(),
-      this.blocoPaleta(ap),
-      ...(ap.paleta === 'grade' ? [this.blocoMatiz(ap)] : []),
-      h('section.cartao.cfg-bloco', { 'aria-label': 'Forma e texto' },
-        h('h2', 'Cantos e texto'),
-        h('p.apoio', 'Cantos retos são os da Grade (4, 8 e 12 px). Texto grande sobe um ponto em toda a interface.'),
-        this.grupoEscolha('Selecionar cantos', 'cantos', ap.cantos, [['arredondados', 'Arredondados'], ['retos', 'Retos']]),
-        this.grupoEscolha('Selecionar tamanho do texto', 'texto', ap.texto, [['padrao', 'Texto padrão'], ['grande', 'Texto grande']]),
-      ),
-      this.blocoPrevia(),
-      h('section.cartao.cfg-bloco',
-        h('h2', 'Tipografia e movimento'),
-        h('p.apoio', 'Bricolage Grotesque nos títulos, Geist no texto e Geist Mono em códigos e caminhos. Animações respeitam a preferência de movimento reduzido do sistema. As escolhas desta página ficam salvas só neste navegador.'),
-        h('div.acoes', botao('Voltar ao padrão', {
-          'data-acao': 'aparencia-padrao',
-          disabled: padrao ? true : undefined,
-        }, () => this.mudarAparencia({ ...APARENCIA_PADRAO }))),
+      h('div.aparencia-layout',
+        h('div.aparencia-controles',
+          this.blocoTema(),
+          this.blocoPadraoEmpresa(),
+          this.blocoPaleta(ap),
+          ...(ap.paleta === 'grade' ? [this.blocoMatiz(ap)] : []),
+          h('section.cartao.cfg-bloco', { 'aria-label': 'Forma e texto' },
+            h('h2', 'Cantos e texto'),
+            h('p.apoio', 'Cantos retos são os da Grade (4, 8 e 12 px). Texto grande sobe um ponto em toda a interface.'),
+            this.grupoEscolha('Selecionar cantos', 'cantos', ap.cantos, [['arredondados', 'Arredondados'], ['retos', 'Retos']]),
+            this.grupoEscolha('Selecionar tamanho do texto', 'texto', ap.texto, [['padrao', 'Texto padrão'], ['grande', 'Texto grande']]),
+          ),
+          h('section.cartao.cfg-bloco',
+            h('h2', 'Tipografia e movimento'),
+            h('p.apoio', 'Bricolage Grotesque nos títulos, Geist no texto e Geist Mono em códigos e caminhos. Animações respeitam movimento reduzido do sistema. As escolhas ficam salvas só neste navegador.'),
+            h('div.acoes', botao('Voltar ao padrão', {
+              'data-acao': 'aparencia-padrao',
+              disabled: padrao ? true : undefined,
+            }, () => this.mudarAparencia({ ...APARENCIA_PADRAO }))),
+          ),
+        ),
+        h('div.aparencia-previa-col', this.blocoPrevia(ap)),
       ),
     ];
   }
@@ -972,6 +1068,15 @@ export class VistaConfig {
     if (this.secao === 'conta') {
       const eu = estado.eu || {};
       const extra = estado.eu && souPessoa() ? this.blocoN4('conta') : null;
+      const linkAp = h('a.cfg-link-aparencia', {
+        href: '/config/aparencia',
+        'data-acao': 'ir-aparencia',
+      }, 'Ajustar tema e cores em Aparência →');
+      linkAp.addEventListener('click', (e) => {
+        if (e && ((typeof e.button === 'number' && e.button !== 0) || e.metaKey || e.ctrlKey || e.shiftKey)) return;
+        if (e) e.preventDefault();
+        this.definirSecao('aparencia', true);
+      });
       limpar(this.corpo,
         h('section.cartao.cfg-bloco', { 'aria-label': 'Dados da conta' },
           h('h2', 'Conta'),
@@ -981,9 +1086,11 @@ export class VistaConfig {
             h('div', h('dt', 'Papel'), h('dd', eu.papel === 'administrador' ? 'administrador' : 'usuário')),
             h('div', h('dt', 'Autenticação'), h('dd', txt(eu.modo_auth, 'sessão web'))),
           ),
-          h('div.acoes', botao('Sair desta conta', { classe: 'perigo', 'data-acao': 'sair-conta' }, () => this.aoSair && this.aoSair())),
+          h('div.acoes',
+            botao('Sair desta conta', { classe: 'perigo', 'data-acao': 'sair-conta' }, () => this.aoSair && this.aoSair()),
+            linkAp,
+          ),
         ),
-        this.blocoTema(),
         ...[].concat(extra || []),
       );
       return;
@@ -1004,6 +1111,13 @@ export class VistaConfig {
           if (selIni !== null && typeof alvo.setSelectionRange === 'function') {
             try { alvo.setSelectionRange(selIni, selFim ?? selIni); } catch { /* ignora */ }
           }
+        }
+      }
+      if (this.secao === 'ajuda' && this.rolarSobre) {
+        const secSobre = this.corpo.querySelector('#cfg-sobre');
+        if (secSobre) {
+          this.rolarSobre = false;
+          if (typeof secSobre.scrollIntoView === 'function') secSobre.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }
       }
       return;

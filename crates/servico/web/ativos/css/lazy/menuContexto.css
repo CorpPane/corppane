@@ -1,0 +1,252 @@
+/* Menu de contexto flutuante (lazy): movido de app.css para descomprimir a Faixa 1.
+   Posicionamento por atributos data-anc-*/data-mx/data-my (zero inline style, CSP C-8). */
+
+.menu-ctx-veu {
+  position: fixed; inset: 0; z-index: 84; background: transparent;
+}
+.menu-ctx {
+  position: fixed; z-index: 85;
+  min-width: 224px; max-width: min(300px, calc(100vw - 16px));
+  max-height: min(76dvh, 460px); overflow-y: auto;
+  padding: 6px; border: 1px solid var(--linha); border-radius: var(--raio-2);
+  background: var(--painel); box-shadow: var(--sombra-flutua);
+  display: grid; gap: 2px;
+}
+.menu-ctx-cab {
+  padding: 6px 10px 7px; margin-bottom: 2px;
+  border-bottom: 1px solid var(--linha);
+  display: grid; gap: 2px;
+}
+.menu-ctx-tit {
+  font-size: var(--t-apoio); font-weight: 700; color: var(--texto);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.menu-ctx-sub {
+  font-size: var(--t-apoio); color: var(--apagado);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.menu-ctx-item {
+  width: 100%; min-height: 34px; padding: 0 10px; gap: 9px;
+  justify-content: flex-start; text-align: left;
+  font-size: var(--t-apoio); font-weight: 550; border-radius: var(--raio-1);
+}
+.menu-ctx-item svg { width: 16px; height: 16px; flex: none; color: var(--texto-2); }
+.menu-ctx-item.perigo svg { color: var(--erro-texto); }
+.menu-ctx-item.ativo { background: var(--marca-suave); color: var(--texto); font-weight: 650; }
+.menu-ctx-esp { display: inline-block; width: 16px; height: 16px; flex: none; }
+.menu-ctx-rot { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.menu-ctx-atalho {
+  font-family: var(--f-mono); font-size: var(--t-apoio); color: var(--apagado);
+  flex: none; margin-left: 8px;
+}
+.menu-ctx-sep { height: 1px; background: var(--linha); margin: 4px 6px; }
+
+.menu-ctx[data-anc-x="esq"][data-mx="0"] { left: 0%; }
+.menu-ctx[data-anc-x="dir"][data-mx="0"] { right: 0%; }
+.menu-ctx[data-anc-y="cima"][data-my="0"] { top: 0%; }
+.menu-ctx[data-anc-y="baixo"][data-my="0"] { bottom: 0%; }
+.menu-ctx[data-anc-x="esq"][data-mx="2"] { left: 2%; }
+.menu-ctx[data-anc-x="dir"][data-mx="2"] { right: 2%; }
+.menu-ctx[data-anc-y="cima"][data-my="2"] { top: 2%; }
+.menu-ctx[data-anc-y="baixo"][data-my="2"] { bottom: 2%; }
+.menu-ctx[data-anc-x="esq"][data-mx="4"] { left: 4%; }
+.menu-ctx[data-anc-x="dir"][data-mx="4"] { right: 4%; }
+.menu-ctx[data-anc-y="cima"][data-my="4"] { top: 4%; }
+.menu-ctx[data-anc-y="baixo"][data-my="4"] { bottom: 4%; }
+.menu-ctx[data-anc-x="esq"][data-mx="6"] { left: 6%; }
+.menu-ctx[data-anc-x="dir"][data-mx="6"] { right: 6%; }
+.menu-ctx[data-anc-y="cima"][data-my="6"] { top: 6%; }
+.menu-ctx[data-anc-y="baixo"][data-my="6"] { bottom: 6%; }
+.menu-ctx[data-anc-x="esq"][data-mx="8"] { left: 8%; }
+.menu-ctx[data-anc-x="dir"][data-mx="8"] { right: 8%; }
+.menu-ctx[data-anc-y="cima"][data-my="8"] { top: 8%; }
+.menu-ctx[data-anc-y="baixo"][data-my="8"] { bottom: 8%; }
+.menu-ctx[data-anc-x="esq"][data-mx="10"] { left: 10%; }
+.menu-ctx[data-anc-x="dir"][data-mx="10"] { right: 10%; }
+.menu-ctx[data-anc-y="cima"][data-my="10"] { top: 10%; }
+.menu-ctx[data-anc-y="baixo"][data-my="10"] { bottom: 10%; }
+.menu-ctx[data-anc-x="esq"][data-mx="12"] { left: 12%; }
+.menu-ctx[data-anc-x="dir"][data-mx="12"] { right: 12%; }
+.menu-ctx[data-anc-y="cima"][data-my="12"] { top: 12%; }
+.menu-ctx[data-anc-y="baixo"][data-my="12"] { bottom: 12%; }
+.menu-ctx[data-anc-x="esq"][data-mx="14"] { left: 14%; }
+.menu-ctx[data-anc-x="dir"][data-mx="14"] { right: 14%; }
+.menu-ctx[data-anc-y="cima"][data-my="14"] { top: 14%; }
+.menu-ctx[data-anc-y="baixo"][data-my="14"] { bottom: 14%; }
+.menu-ctx[data-anc-x="esq"][data-mx="16"] { left: 16%; }
+.menu-ctx[data-anc-x="dir"][data-mx="16"] { right: 16%; }
+.menu-ctx[data-anc-y="cima"][data-my="16"] { top: 16%; }
+.menu-ctx[data-anc-y="baixo"][data-my="16"] { bottom: 16%; }
+.menu-ctx[data-anc-x="esq"][data-mx="18"] { left: 18%; }
+.menu-ctx[data-anc-x="dir"][data-mx="18"] { right: 18%; }
+.menu-ctx[data-anc-y="cima"][data-my="18"] { top: 18%; }
+.menu-ctx[data-anc-y="baixo"][data-my="18"] { bottom: 18%; }
+.menu-ctx[data-anc-x="esq"][data-mx="20"] { left: 20%; }
+.menu-ctx[data-anc-x="dir"][data-mx="20"] { right: 20%; }
+.menu-ctx[data-anc-y="cima"][data-my="20"] { top: 20%; }
+.menu-ctx[data-anc-y="baixo"][data-my="20"] { bottom: 20%; }
+.menu-ctx[data-anc-x="esq"][data-mx="22"] { left: 22%; }
+.menu-ctx[data-anc-x="dir"][data-mx="22"] { right: 22%; }
+.menu-ctx[data-anc-y="cima"][data-my="22"] { top: 22%; }
+.menu-ctx[data-anc-y="baixo"][data-my="22"] { bottom: 22%; }
+.menu-ctx[data-anc-x="esq"][data-mx="24"] { left: 24%; }
+.menu-ctx[data-anc-x="dir"][data-mx="24"] { right: 24%; }
+.menu-ctx[data-anc-y="cima"][data-my="24"] { top: 24%; }
+.menu-ctx[data-anc-y="baixo"][data-my="24"] { bottom: 24%; }
+.menu-ctx[data-anc-x="esq"][data-mx="26"] { left: 26%; }
+.menu-ctx[data-anc-x="dir"][data-mx="26"] { right: 26%; }
+.menu-ctx[data-anc-y="cima"][data-my="26"] { top: 26%; }
+.menu-ctx[data-anc-y="baixo"][data-my="26"] { bottom: 26%; }
+.menu-ctx[data-anc-x="esq"][data-mx="28"] { left: 28%; }
+.menu-ctx[data-anc-x="dir"][data-mx="28"] { right: 28%; }
+.menu-ctx[data-anc-y="cima"][data-my="28"] { top: 28%; }
+.menu-ctx[data-anc-y="baixo"][data-my="28"] { bottom: 28%; }
+.menu-ctx[data-anc-x="esq"][data-mx="30"] { left: 30%; }
+.menu-ctx[data-anc-x="dir"][data-mx="30"] { right: 30%; }
+.menu-ctx[data-anc-y="cima"][data-my="30"] { top: 30%; }
+.menu-ctx[data-anc-y="baixo"][data-my="30"] { bottom: 30%; }
+.menu-ctx[data-anc-x="esq"][data-mx="32"] { left: 32%; }
+.menu-ctx[data-anc-x="dir"][data-mx="32"] { right: 32%; }
+.menu-ctx[data-anc-y="cima"][data-my="32"] { top: 32%; }
+.menu-ctx[data-anc-y="baixo"][data-my="32"] { bottom: 32%; }
+.menu-ctx[data-anc-x="esq"][data-mx="34"] { left: 34%; }
+.menu-ctx[data-anc-x="dir"][data-mx="34"] { right: 34%; }
+.menu-ctx[data-anc-y="cima"][data-my="34"] { top: 34%; }
+.menu-ctx[data-anc-y="baixo"][data-my="34"] { bottom: 34%; }
+.menu-ctx[data-anc-x="esq"][data-mx="36"] { left: 36%; }
+.menu-ctx[data-anc-x="dir"][data-mx="36"] { right: 36%; }
+.menu-ctx[data-anc-y="cima"][data-my="36"] { top: 36%; }
+.menu-ctx[data-anc-y="baixo"][data-my="36"] { bottom: 36%; }
+.menu-ctx[data-anc-x="esq"][data-mx="38"] { left: 38%; }
+.menu-ctx[data-anc-x="dir"][data-mx="38"] { right: 38%; }
+.menu-ctx[data-anc-y="cima"][data-my="38"] { top: 38%; }
+.menu-ctx[data-anc-y="baixo"][data-my="38"] { bottom: 38%; }
+.menu-ctx[data-anc-x="esq"][data-mx="40"] { left: 40%; }
+.menu-ctx[data-anc-x="dir"][data-mx="40"] { right: 40%; }
+.menu-ctx[data-anc-y="cima"][data-my="40"] { top: 40%; }
+.menu-ctx[data-anc-y="baixo"][data-my="40"] { bottom: 40%; }
+.menu-ctx[data-anc-x="esq"][data-mx="42"] { left: 42%; }
+.menu-ctx[data-anc-x="dir"][data-mx="42"] { right: 42%; }
+.menu-ctx[data-anc-y="cima"][data-my="42"] { top: 42%; }
+.menu-ctx[data-anc-y="baixo"][data-my="42"] { bottom: 42%; }
+.menu-ctx[data-anc-x="esq"][data-mx="44"] { left: 44%; }
+.menu-ctx[data-anc-x="dir"][data-mx="44"] { right: 44%; }
+.menu-ctx[data-anc-y="cima"][data-my="44"] { top: 44%; }
+.menu-ctx[data-anc-y="baixo"][data-my="44"] { bottom: 44%; }
+.menu-ctx[data-anc-x="esq"][data-mx="46"] { left: 46%; }
+.menu-ctx[data-anc-x="dir"][data-mx="46"] { right: 46%; }
+.menu-ctx[data-anc-y="cima"][data-my="46"] { top: 46%; }
+.menu-ctx[data-anc-y="baixo"][data-my="46"] { bottom: 46%; }
+.menu-ctx[data-anc-x="esq"][data-mx="48"] { left: 48%; }
+.menu-ctx[data-anc-x="dir"][data-mx="48"] { right: 48%; }
+.menu-ctx[data-anc-y="cima"][data-my="48"] { top: 48%; }
+.menu-ctx[data-anc-y="baixo"][data-my="48"] { bottom: 48%; }
+.menu-ctx[data-anc-x="esq"][data-mx="50"] { left: 50%; }
+.menu-ctx[data-anc-x="dir"][data-mx="50"] { right: 50%; }
+.menu-ctx[data-anc-y="cima"][data-my="50"] { top: 50%; }
+.menu-ctx[data-anc-y="baixo"][data-my="50"] { bottom: 50%; }
+.menu-ctx[data-anc-x="esq"][data-mx="52"] { left: 52%; }
+.menu-ctx[data-anc-x="dir"][data-mx="52"] { right: 52%; }
+.menu-ctx[data-anc-y="cima"][data-my="52"] { top: 52%; }
+.menu-ctx[data-anc-y="baixo"][data-my="52"] { bottom: 52%; }
+.menu-ctx[data-anc-x="esq"][data-mx="54"] { left: 54%; }
+.menu-ctx[data-anc-x="dir"][data-mx="54"] { right: 54%; }
+.menu-ctx[data-anc-y="cima"][data-my="54"] { top: 54%; }
+.menu-ctx[data-anc-y="baixo"][data-my="54"] { bottom: 54%; }
+.menu-ctx[data-anc-x="esq"][data-mx="56"] { left: 56%; }
+.menu-ctx[data-anc-x="dir"][data-mx="56"] { right: 56%; }
+.menu-ctx[data-anc-y="cima"][data-my="56"] { top: 56%; }
+.menu-ctx[data-anc-y="baixo"][data-my="56"] { bottom: 56%; }
+.menu-ctx[data-anc-x="esq"][data-mx="58"] { left: 58%; }
+.menu-ctx[data-anc-x="dir"][data-mx="58"] { right: 58%; }
+.menu-ctx[data-anc-y="cima"][data-my="58"] { top: 58%; }
+.menu-ctx[data-anc-y="baixo"][data-my="58"] { bottom: 58%; }
+.menu-ctx[data-anc-x="esq"][data-mx="60"] { left: 60%; }
+.menu-ctx[data-anc-x="dir"][data-mx="60"] { right: 60%; }
+.menu-ctx[data-anc-y="cima"][data-my="60"] { top: 60%; }
+.menu-ctx[data-anc-y="baixo"][data-my="60"] { bottom: 60%; }
+.menu-ctx[data-anc-x="esq"][data-mx="62"] { left: 62%; }
+.menu-ctx[data-anc-x="dir"][data-mx="62"] { right: 62%; }
+.menu-ctx[data-anc-y="cima"][data-my="62"] { top: 62%; }
+.menu-ctx[data-anc-y="baixo"][data-my="62"] { bottom: 62%; }
+.menu-ctx[data-anc-x="esq"][data-mx="64"] { left: 64%; }
+.menu-ctx[data-anc-x="dir"][data-mx="64"] { right: 64%; }
+.menu-ctx[data-anc-y="cima"][data-my="64"] { top: 64%; }
+.menu-ctx[data-anc-y="baixo"][data-my="64"] { bottom: 64%; }
+.menu-ctx[data-anc-x="esq"][data-mx="66"] { left: 66%; }
+.menu-ctx[data-anc-x="dir"][data-mx="66"] { right: 66%; }
+.menu-ctx[data-anc-y="cima"][data-my="66"] { top: 66%; }
+.menu-ctx[data-anc-y="baixo"][data-my="66"] { bottom: 66%; }
+.menu-ctx[data-anc-x="esq"][data-mx="68"] { left: 68%; }
+.menu-ctx[data-anc-x="dir"][data-mx="68"] { right: 68%; }
+.menu-ctx[data-anc-y="cima"][data-my="68"] { top: 68%; }
+.menu-ctx[data-anc-y="baixo"][data-my="68"] { bottom: 68%; }
+.menu-ctx[data-anc-x="esq"][data-mx="70"] { left: 70%; }
+.menu-ctx[data-anc-x="dir"][data-mx="70"] { right: 70%; }
+.menu-ctx[data-anc-y="cima"][data-my="70"] { top: 70%; }
+.menu-ctx[data-anc-y="baixo"][data-my="70"] { bottom: 70%; }
+.menu-ctx[data-anc-x="esq"][data-mx="72"] { left: 72%; }
+.menu-ctx[data-anc-x="dir"][data-mx="72"] { right: 72%; }
+.menu-ctx[data-anc-y="cima"][data-my="72"] { top: 72%; }
+.menu-ctx[data-anc-y="baixo"][data-my="72"] { bottom: 72%; }
+.menu-ctx[data-anc-x="esq"][data-mx="74"] { left: 74%; }
+.menu-ctx[data-anc-x="dir"][data-mx="74"] { right: 74%; }
+.menu-ctx[data-anc-y="cima"][data-my="74"] { top: 74%; }
+.menu-ctx[data-anc-y="baixo"][data-my="74"] { bottom: 74%; }
+.menu-ctx[data-anc-x="esq"][data-mx="76"] { left: 76%; }
+.menu-ctx[data-anc-x="dir"][data-mx="76"] { right: 76%; }
+.menu-ctx[data-anc-y="cima"][data-my="76"] { top: 76%; }
+.menu-ctx[data-anc-y="baixo"][data-my="76"] { bottom: 76%; }
+.menu-ctx[data-anc-x="esq"][data-mx="78"] { left: 78%; }
+.menu-ctx[data-anc-x="dir"][data-mx="78"] { right: 78%; }
+.menu-ctx[data-anc-y="cima"][data-my="78"] { top: 78%; }
+.menu-ctx[data-anc-y="baixo"][data-my="78"] { bottom: 78%; }
+.menu-ctx[data-anc-x="esq"][data-mx="80"] { left: 80%; }
+.menu-ctx[data-anc-x="dir"][data-mx="80"] { right: 80%; }
+.menu-ctx[data-anc-y="cima"][data-my="80"] { top: 80%; }
+.menu-ctx[data-anc-y="baixo"][data-my="80"] { bottom: 80%; }
+.menu-ctx[data-anc-x="esq"][data-mx="82"] { left: 82%; }
+.menu-ctx[data-anc-x="dir"][data-mx="82"] { right: 82%; }
+.menu-ctx[data-anc-y="cima"][data-my="82"] { top: 82%; }
+.menu-ctx[data-anc-y="baixo"][data-my="82"] { bottom: 82%; }
+.menu-ctx[data-anc-x="esq"][data-mx="84"] { left: 84%; }
+.menu-ctx[data-anc-x="dir"][data-mx="84"] { right: 84%; }
+.menu-ctx[data-anc-y="cima"][data-my="84"] { top: 84%; }
+.menu-ctx[data-anc-y="baixo"][data-my="84"] { bottom: 84%; }
+.menu-ctx[data-anc-x="esq"][data-mx="86"] { left: 86%; }
+.menu-ctx[data-anc-x="dir"][data-mx="86"] { right: 86%; }
+.menu-ctx[data-anc-y="cima"][data-my="86"] { top: 86%; }
+.menu-ctx[data-anc-y="baixo"][data-my="86"] { bottom: 86%; }
+.menu-ctx[data-anc-x="esq"][data-mx="88"] { left: 88%; }
+.menu-ctx[data-anc-x="dir"][data-mx="88"] { right: 88%; }
+.menu-ctx[data-anc-y="cima"][data-my="88"] { top: 88%; }
+.menu-ctx[data-anc-y="baixo"][data-my="88"] { bottom: 88%; }
+.menu-ctx[data-anc-x="esq"][data-mx="90"] { left: 90%; }
+.menu-ctx[data-anc-x="dir"][data-mx="90"] { right: 90%; }
+.menu-ctx[data-anc-y="cima"][data-my="90"] { top: 90%; }
+.menu-ctx[data-anc-y="baixo"][data-my="90"] { bottom: 90%; }
+.menu-ctx[data-anc-x="esq"][data-mx="92"] { left: 92%; }
+.menu-ctx[data-anc-x="dir"][data-mx="92"] { right: 92%; }
+.menu-ctx[data-anc-y="cima"][data-my="92"] { top: 92%; }
+.menu-ctx[data-anc-y="baixo"][data-my="92"] { bottom: 92%; }
+.menu-ctx[data-anc-x="esq"][data-mx="94"] { left: 94%; }
+.menu-ctx[data-anc-x="dir"][data-mx="94"] { right: 94%; }
+.menu-ctx[data-anc-y="cima"][data-my="94"] { top: 94%; }
+.menu-ctx[data-anc-y="baixo"][data-my="94"] { bottom: 94%; }
+.menu-ctx[data-anc-x="esq"][data-mx="96"] { left: 96%; }
+.menu-ctx[data-anc-x="dir"][data-mx="96"] { right: 96%; }
+.menu-ctx[data-anc-y="cima"][data-my="96"] { top: 96%; }
+.menu-ctx[data-anc-y="baixo"][data-my="96"] { bottom: 96%; }
+
+@media (max-width: 720px), (pointer: coarse) {
+  .menu-ctx-veu { background: var(--veu); }
+  .menu-ctx,
+  .menu-ctx[data-anc-x][data-mx],
+  .menu-ctx[data-anc-y][data-my] {
+    left: 8px; right: 8px; top: auto; bottom: calc(8px + env(safe-area-inset-bottom));
+    min-width: 0; max-width: none; width: auto;
+    max-height: 75dvh; border-radius: var(--raio-3); padding: 10px;
+  }
+  .menu-ctx-item { min-height: 44px; font-size: var(--t-corpo); }
+  .menu-ctx-atalho { display: none; }
+}

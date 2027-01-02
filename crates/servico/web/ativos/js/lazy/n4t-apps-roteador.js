@@ -81,16 +81,19 @@ export function abrirDialogoRoteadorApp(app, { aoMudar } = {}) {
     };
 
     // --- Etapa 1: Manifesto ---
+    const manCorpo = man.declarado
+      ? h('dl.n4t-meta',
+        h('div', h('dt', 'Motivo'), h('dd', seguro(man.motivo))),
+        h('div', h('dt', 'Modo pedido'), h('dd', ROT_MODO[man.modo] || seguro(man.modo))),
+        h('div', h('dt', 'Visibilidade'), h('dd', ROT_VIS[man.visibilidade] || seguro(man.visibilidade))),
+        h('div', h('dt', 'Chats simultâneos'), h('dd', String(man.rodando_max || 3))),
+      )
+      : h('p.apoio', 'Este app não declara bloco "roteador" no manifesto. O administrador pode liberar o acesso manualmente abaixo.');
     const secMan = h('section.n4t-bloco', { 'data-etapa': 'manifesto' },
-      h('h3', '1. Declaração do manifesto'),
-      man.declarado
-        ? h('dl.n4t-meta',
-          h('div', h('dt', 'Motivo'), h('dd', seguro(man.motivo))),
-          h('div', h('dt', 'Modo pedido'), h('dd', ROT_MODO[man.modo] || seguro(man.modo))),
-          h('div', h('dt', 'Visibilidade'), h('dd', ROT_VIS[man.visibilidade] || seguro(man.visibilidade))),
-          h('div', h('dt', 'Chats simultâneos'), h('dd', String(man.rodando_max || 3))),
-        )
-        : h('p.apoio', 'O manifesto deste app não declara um bloco "roteador". O administrador ainda pode liberar e limitar o acesso manualmente abaixo.'),
+      h('details.n4t-detalhe-tecnico', { open: ap.precisa_reaprovacao ? true : undefined },
+        h('summary', '1. Declaração do manifesto'),
+        h('div.n4t-detalhe-corpo', manCorpo),
+      ),
     );
 
     // --- Etapa 2: Aprovação do administrador ---
@@ -158,8 +161,8 @@ export function abrirDialogoRoteadorApp(app, { aoMudar } = {}) {
     const ocultoLiberadoAdmin = Boolean(ef.permite_oculto_admin);
     const chkOculto = criarCheck(
       ocultoLiberadoAdmin
-        ? 'Permitir que este app crie chats ocultos (fora da barra lateral, mas visíveis em /conversas e Por ti)'
-        : 'Chats ocultos (não liberado pelo administrador para este app)',
+        ? 'Permitir chats ocultos (listados em /conversas e Por ti)'
+        : 'Chats ocultos (não liberado pelo administrador)',
       Boolean(cons.permite_chat_oculto) && ocultoLiberadoAdmin,
       'pessoa-oculto',
       !ocultoLiberadoAdmin,

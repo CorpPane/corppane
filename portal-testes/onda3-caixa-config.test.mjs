@@ -15,11 +15,9 @@ import { instalarDomFalso } from './dom-falso.mjs';
 import { WEB } from './medir.mjs';
 import { estado, limparEstado, ouvir, sessaoParada } from '../crates/servico/web/ativos/js/estado.js';
 import { VistaCaixa } from '../crates/servico/web/ativos/js/caixa.js';
-import { VistaPorTi } from '../crates/servico/web/ativos/js/vistas.js';
+import { VistaPorTi } from '../crates/servico/web/ativos/js/lazy/vista-porti.js';
 import { envolverCaixa } from '../crates/servico/web/ativos/js/lazy/n3a-caixa.js';
 import { normalizarOpcoesRoteador } from '../crates/servico/web/ativos/js/lazy/caixa-orq.js';
-import { agentesAtivosEscritorio } from '../crates/servico/web/ativos/js/lazy/escritorio-vivo.js';
-import { resumirCotasPainel } from '../crates/servico/web/ativos/js/lazy/cotas-mostrador.js';
 import {
   RAIAS_QUADRO, sessaoPodeContinuar, classificarRaiaQuadro, agruparQuadro, montarListaEnviados,
   calcularEtapasPedido, rotuloModeloColega, resumoColegasTexto, rodapeVivoTexto,
@@ -128,53 +126,7 @@ describe('Onda 3 · Modelos do roteador (caixa-orq.js e n4t-config-a.js)', () =>
   });
 });
 
-describe('Onda 3 · Funções puras (escritorio-vivo, cotas-mostrador, caixa-quadro)', () => {
-  test('agentesAtivosEscritorio filtra rodando e esperando_permissao e ordena Por ti primeiro', () => {
-    const ativos = agentesAtivosEscritorio([
-      { sessao: 's-livre', agente: 'claude', estado: 'livre', titulo: 'Parada' },
-      { sessao: 's-rod', agente: 'codex', estado: 'rodando', titulo: 'Build', ultima_atividade: '2026-12-17T10:00:00Z', funcionario: { slug: 'backend', nome: 'Marina', cargo: 'Backend' } },
-      { sessao: 's-perm', agente: 'claude', estado: 'esperando_permissao', titulo: 'Deploy', ultima_atividade: '2026-12-17T09:00:00Z', funcionario: { slug: 'infra', nome: 'Carlos', especialidade: 'Infraestrutura' } },
-    ]);
-    assert.deepEqual(ativos.map((a) => a.sessao), ['s-perm', 's-rod']);
-    assert.equal(ativos[0].cargo, 'Infraestrutura');
-    assert.equal(ativos[1].nome, 'Marina');
-    assert.equal(ativos[1].tarefa, 'Build');
-  });
-
-  test('resumirCotasPainel consolida janelas 5h/semanal, sem_cota_total e troca automática', () => {
-    const agora = Date.UTC(2026, 11, 17, 12, 0, 0);
-    const r = resumirCotasPainel({
-      contas: [
-        {
-          conta_id: 'ct-1',
-          apelido: 'Claude Pro',
-          provedor: 'claude',
-          estado_conta: 'ativa',
-          grupos: [{ grupo_cota: 'padrao', uso_5h_pct: 35.4, uso_semanal_pct: 70.8, volta_5h_em: Math.floor(agora / 1000) + 1800, livre: true }],
-        },
-        {
-          conta_id: 'ct-2',
-          apelido: 'Codex Reserva',
-          provedor: 'codex',
-          estado_conta: 'ativa',
-          grupos: [{ grupo_cota: 'codex', uso_5h_pct: 100, uso_semanal_pct: 90, volta_5h_em: Math.floor(agora / 1000) + 3600, livre: false }],
-        },
-      ],
-      resumo_por_grupo: [{ provedor: 'claude', grupo_cota: 'padrao', contas_livres: 1, contas_total: 1 }],
-      esperas_ativas_qtd: 2,
-      sem_cota_total: false,
-    }, { troca_automatica: true, itens: [{ conta_id: 'ct-1', entra: true }, { conta_id: 'ct-2', entra: true }] }, agora);
-
-    assert.equal(r.contas.length, 2);
-    assert.equal(r.contas[0].uso5h, 35);
-    assert.equal(r.contas[0].usoSem, 71);
-    assert.equal(r.contas[0].livre, true);
-    assert.equal(r.contas[1].livre, false);
-    assert.equal(r.trocaAutomatica, true);
-    assert.equal(r.elegiveisTroca, 2);
-    assert.equal(r.esperasAtivas, 2);
-  });
-
+describe('Onda 3 · Funções puras (caixa-quadro)', () => {
   test('caixa-quadro classifica 5 raias, detecta sessaoPodeContinuar e monta Enviados cronologicamente', () => {
     assert.deepEqual(RAIAS_QUADRO.map(([id]) => id), ['fila', 'rodando', 'porti', 'parou', 'concluidos']);
 
@@ -392,6 +344,7 @@ describe('Onda 3 · Integração Caixa (áudio único, Opções, Escritório ao 
 
       const btDescartar = raiz.querySelector('.caixa-enviado').querySelector('[data-acao="descartar-item"]');
       assert.ok(btDescartar);
+      vc.caixaDesfazerMs = 0;
       clicar(btDescartar);
       await assentar(25);
       assert.ok(chamadas.some((c) => c.metodo === 'POST' && c.url === '/api/orq/itens/90/descartar'));
@@ -788,7 +741,8 @@ describe('Onda 3 · Config do projeto no Roteador e nível sem especialista nos 
       const swProj = raiz.querySelector('[data-switch="config-projeto"]');
       assert.ok(swProj, 'interruptor config-projeto presente no cartão Roteador');
       assert.equal(swProj.getAttribute('aria-checked'), 'false', 'começa desligado por padrão');
-      assert.match(raiz.textContent, /M-55/);
+      assert.match(raiz.textContent, /Por segurança, começa desligado/);
+      assert.ok(!raiz.textContent.includes('M-55'), 'sem jargão técnico M-55 exposto');
       assert.match(raiz.textContent, /pastas confiáveis/);
 
       clicar(raiz.querySelector('[data-acao="salvar-roteador"]'));
@@ -932,8 +886,6 @@ describe('Onda 3 · Auditoria CSP C-8 e orçamento de tamanho', () => {
   const arquivosJs = [
     'lazy/n3a-caixa.js',
     'lazy/caixa-orq.js',
-    'lazy/escritorio-vivo.js',
-    'lazy/cotas-mostrador.js',
     'lazy/caixa-quadro.js',
     'lazy/n4t-config-a.js',
     'lazy/n4t-config-agentes.js',
@@ -941,8 +893,6 @@ describe('Onda 3 · Auditoria CSP C-8 e orçamento de tamanho', () => {
     'lazy/nos.js',
   ];
   const arquivosCss = [
-    'css/lazy/escritorio-vivo.css',
-    'css/lazy/cotas-mostrador.css',
     'css/lazy/caixa-quadro.css',
   ];
 
@@ -952,7 +902,7 @@ describe('Onda 3 · Auditoria CSP C-8 e orçamento de tamanho', () => {
       const src = readFileSync(p, 'utf8');
       assert.doesNotMatch(src, /\.innerHTML|outerHTML|insertAdjacentHTML|\.style\b(?!sheet)|\beval\(|new Function\(|console\./);
       assert.ok(gzipSync(src).length <= 60 * 1024, `${rel} gzip <= 60 KiB`);
-      if (['lazy/escritorio-vivo.js', 'lazy/cotas-mostrador.js', 'lazy/caixa-quadro.js'].includes(rel)) {
+      if (rel === 'lazy/caixa-quadro.js') {
         assert.ok(statSync(p).size <= 60 * 1024, `${rel} bruto <= 60 KiB`);
       }
     });
@@ -977,7 +927,7 @@ describe('Onda 3 · N-F07: +N em curso abre Conversas com filtro ativas', () => 
     try {
       limparEstado();
       const { Sidebar } = await import('../crates/servico/web/ativos/js/sidebar.js');
-      const { VistaConversas } = await import('../crates/servico/web/ativos/js/vistas.js');
+      const { VistaConversas } = await import('../crates/servico/web/ativos/js/lazy/vista-conversas.js');
 
       for (const id of ['rail', 'rail-veu', 'bt-mob-menu', 'bt-rail-recolher', 'bt-area', 'area-cor', 'area-nome', 'area-sinal', 'menu-area', 'rail-vivo-sec', 'rail-vivo-cont', 'rail-vivo-lista', 'rail-apps-sec', 'rail-apps-lista']) {
         const tag = id === 'rail' ? 'aside' : id.startsWith('bt-') ? 'button' : 'div';
@@ -1001,16 +951,16 @@ describe('Onda 3 · N-F07: +N em curso abre Conversas com filtro ativas', () => 
       document.body.append(rConv);
       const vc = new VistaConversas(rConv, { aoRecarregar() {}, aoNova() {} });
       vc.definirSubvista('ativas');
-      assert.equal(vc.filtro, 'ativas');
-      assert.equal(estado.subvista.conversas, 'ativas');
-      assert.equal(rConv.querySelector('[data-filtro="ativas"]').getAttribute('aria-selected'), 'true');
-      assert.equal(rConv.querySelector('[data-filtro="todas"]').getAttribute('aria-selected'), 'false');
+      assert.equal(vc.filtro, 'aberto');
+      assert.equal(estado.subvista.conversas, 'aberto');
+      assert.equal(rConv.querySelector('[data-filtro="aberto"]').getAttribute('aria-selected'), 'true');
+      assert.equal(rConv.querySelector('[data-filtro="todos"]').getAttribute('aria-selected'), 'false');
 
       vc.definirSubvista('desconhecida');
-      assert.equal(vc.filtro, 'todas', 'fallback seguro para todas');
+      assert.equal(vc.filtro, 'todos', 'fallback seguro para todos');
 
       const mainSrc = readFileSync(join(WEB, 'ativos', 'js', 'main.js'), 'utf8');
-      assert.match(mainSrc, /vistas\.conversas\.definirSubvista\(aba\.subvista\);\s*aba\.subvista = null;/);
+      assert.match(mainSrc, /inst\.definirSubvista\(aba\.subvista\);\s*aba\.subvista = null;/);
     } finally {
       limparEstado();
       des();
