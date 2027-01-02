@@ -17,9 +17,9 @@ use nucleo_equipe::bastao::{
 use nucleo_equipe::benchmarks::{
     EntradaRanking, FuncionarioModeloRef, OpcoesResolverModelo, PerfilBenchmark, ResolucaoModelo,
     agentes_com_conta, catalogo_modelos_curado, dividir_modelo, esforco_que_cabe,
-    garantir_migracao_calibracao_helium_elo, garantir_migracao_revisao_sem_grok,
-    harness_sem_conta, ler_limitados, ler_opcoes_agentes, limitados_das_contas,
-    modelos_ausentes_das_contas, normalizar_id_modelo, resolver_modelo,
+    garantir_migracao_calibracao_helium_elo, garantir_migracao_funcionarios_helium,
+    garantir_migracao_revisao_sem_grok, harness_sem_conta, ler_limitados, ler_opcoes_agentes,
+    limitados_das_contas, modelos_ausentes_das_contas, normalizar_id_modelo, resolver_modelo,
 };
 use nucleo_fundacao::Recusa;
 use nucleo_fundacao::esquema::guarda_do_registro_recusa;
@@ -3473,6 +3473,10 @@ impl ServicoRegras {
         let mut nota_coord = String::new();
         let func_id = conv.funcionario_id.or(item.funcionario_id);
         let opcoes_ag = ler_opcoes_agentes(self.cfg.opcoes_conta_json.as_deref());
+
+        if func_id.is_some() {
+            garantir_migracao_funcionarios_helium(&self.nucleo, t).await?;
+        }
 
         if let Some(fid) = func_id
             && let Some(r) = sqlx::query(

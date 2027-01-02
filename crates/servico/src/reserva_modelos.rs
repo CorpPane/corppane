@@ -583,6 +583,12 @@ pub(crate) async fn montar_candidatos_fallback_abertura(
         ));
         brutos.push((
             "antigravity".to_owned(),
+            "gemini-helium".to_owned(),
+            String::new(),
+            true,
+        ));
+        brutos.push((
+            "antigravity".to_owned(),
             "gemini-4-hydrogen".to_owned(),
             String::new(),
             true,
@@ -592,6 +598,12 @@ pub(crate) async fn montar_candidatos_fallback_abertura(
         brutos.push((
             "antigravity".to_owned(),
             "gemini-4-neon".to_owned(),
+            String::new(),
+            true,
+        ));
+        brutos.push((
+            "antigravity".to_owned(),
+            "gemini-helium".to_owned(),
             String::new(),
             true,
         ));

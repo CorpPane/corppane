@@ -72,9 +72,9 @@ const MAX_CONTAS: i64 = 32;
 /// (quando todas as contas Claude elegíveis estão limitadas ou indisponíveis; usa o mesmo
 /// `revisor.perguntar` com CLI provada já usado pelo roteador da Caixa em `nucleo_passo.rs`).
 pub(crate) const MODELOS_RESERVA_ANTIGRAVITY: &[&str] = &[
-    "gemini-4-hydrogen",
-    "gemini-4-neon",
     "gemini-helium",
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
 ];
 
 /// Modelos Claude servidos pelo próprio pool Antigravity (`grupo_cota: claude_gpt`).
@@ -1702,7 +1702,17 @@ mod testes {
             false,
         );
         assert_eq!(m_gem[0], "gemini-4-neon");
+        assert_eq!(m_gem[1], "gemini-helium");
         assert!(m_gem.contains(&"gemini-4-hydrogen"));
+
+        let m_padrao = construir_modelos_antigravity(
+            PreferenciaAgenteTexto::Auto,
+            None,
+            false,
+        );
+        assert_eq!(m_padrao[0], "gemini-helium");
+        assert_eq!(m_padrao[1], "gemini-4-neon");
+        assert_eq!(m_padrao[2], "gemini-4-hydrogen");
     }
 
     #[test]

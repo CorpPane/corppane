@@ -459,6 +459,13 @@ pub struct ResultadoMigracaoCalibracaoHeliumElo {
     pub benchmarks: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultadoMigracaoFuncionariosHelium {
+    pub mudou: bool,
+    pub funcionarios: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BenchmarkLinha {
@@ -1870,12 +1877,14 @@ pub fn resolver_modelo(
         };
     }
 
-    // 3) Revisor sem nenhuma outra família livre e com o padrão dele também fora:
-    // revisar na mesma família do autor é melhor que nascer num modelo que vai parar no limite.
+    // 3) Revisor sem nenhuma outra família livre:
+    // - em modo `benchmark`, o campo legado `func.modelo` não é escolha fixa — degrada sempre
+    //   para o topo livre do ranking (ex.: Neon ou Helium, nunca um padrão legado inferior);
+    // - em modo `fixo`, só degrada para o topo livre do ranking se o modelo fixo estiver bloqueado.
     // Só aqui, e o motivo diz que não é cross-model.
     if precisa_cross
         && opc.mesma_familia_se_nada
-        && bloqueado(&func.harness, &func.modelo)
+        && (func.modo_modelo != "fixo" || bloqueado(&func.harness, &func.modelo))
         && let Some(livre) = lista
             .iter()
             .find(|c| !bloqueado(&c.entrada.harness, &c.entrada.modelo))
@@ -3909,6 +3918,7 @@ pub async fn garantir_benchmarks(pool: &SqlitePool, agora_ms: i64) -> Result<(),
     garantir_migracao_lyber_modelos(pool, agora_ms).await?;
     garantir_migracao_claude_56(pool, agora_ms).await?;
     garantir_migracao_calibracao_helium_elo(pool, agora_ms).await?;
+    garantir_migracao_funcionarios_helium(pool, agora_ms).await?;
     Ok(())
 }
 
@@ -6794,6 +6804,173 @@ pub async fn garantir_migracao_calibracao_helium_elo(
     res
 }
 
+const CHAVE_MIGRACAO_FUNCIONARIOS_HYDROGEN_PARA_HELIUM: &str =
+    "migracao_funcionarios_hydrogen_para_helium_20270102";
+
+/// Migração única e idempotente que substitui o legado `antigravity/gemini-4-hydrogen`
+/// (gravado em lote quando Neon ficou indisponível) por `antigravity/gemini-helium`
+/// (mesmo preço $1.5/$7.5 e superior em todas as especialidades) nas colunas `modelo` e
+/// `fallback_modelo` da tabela `funcionarios`, preservando `modo_modelo` e `esforco`.
+pub async fn garantir_migracao_funcionarios_helium(
+    pool: &SqlitePool,
+    agora_ms: i64,
+) -> Result<ResultadoMigracaoFuncionariosHelium, Recusa> {
+    let ja: Option<String> = sqlx::query_scalar("SELECT valor FROM empresa_config WHERE chave = ?")
+        .bind(CHAVE_MIGRACAO_FUNCIONARIOS_HYDROGEN_PARA_HELIUM)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    if ja.is_some() {
+        return Ok(ResultadoMigracaoFuncionariosHelium {
+            mudou: false,
+            funcionarios: 0,
+        });
+    }
+
+    let pool_conn = pool
+        .acquire()
+        .await
+        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+    let mut guarda = GuardaTxImediataBench::nova(pool_conn);
+    let res: Result<ResultadoMigracaoFuncionariosHelium, Recusa> = {
+        let conn = guarda
+            .conn
+            .as_deref_mut()
+            .ok_or_else(|| Recusa::erro_interno("Conexão SQLite ausente.".to_owned()))?;
+        let mut tx = sqlx::Connection::begin_with(conn, "BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+        let ja_tx: Option<String> =
+            sqlx::query_scalar("SELECT valor FROM empresa_config WHERE chave = ?")
+                .bind(CHAVE_MIGRACAO_FUNCIONARIOS_HYDROGEN_PARA_HELIUM)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+        if ja_tx.is_some() {
+            tx.rollback()
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            Ok(ResultadoMigracaoFuncionariosHelium {
+                mudou: false,
+                funcionarios: 0,
+            })
+        } else {
+            let tem_tabela: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'funcionarios'",
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+            let total_funcs: i64 = if tem_tabela.is_some() {
+                sqlx::query_scalar("SELECT COUNT(*) FROM funcionarios")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?
+            } else {
+                0
+            };
+            if total_funcs == 0 {
+                tx.rollback()
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                Ok(ResultadoMigracaoFuncionariosHelium {
+                    mudou: false,
+                    funcionarios: 0,
+                })
+            } else {
+                let rows = sqlx::query(
+                    "SELECT id, harness, modelo, fallback_harness, fallback_modelo \
+                     FROM funcionarios \
+                     WHERE (harness = 'antigravity' AND modelo = 'gemini-4-hydrogen') \
+                        OR (fallback_harness = 'antigravity' AND fallback_modelo = 'gemini-4-hydrogen')",
+                )
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+                let mut n_funcionarios = 0usize;
+                for row in rows {
+                    let id: i64 = row
+                        .try_get("id")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    let harness: String = row
+                        .try_get("harness")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    let modelo: String = row
+                        .try_get("modelo")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    let fb_harness: String = row
+                        .try_get("fallback_harness")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    let fb_modelo: String = row
+                        .try_get("fallback_modelo")
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    let muda_mod = harness == "antigravity" && modelo == "gemini-4-hydrogen";
+                    let muda_fb = fb_harness == "antigravity" && fb_modelo == "gemini-4-hydrogen";
+                    if muda_mod && muda_fb {
+                        sqlx::query(
+                            "UPDATE funcionarios SET modelo = 'gemini-helium', \
+                             fallback_modelo = 'gemini-helium', atualizado_em = ? WHERE id = ?",
+                        )
+                        .bind(agora_ms)
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    } else if muda_mod {
+                        sqlx::query(
+                            "UPDATE funcionarios SET modelo = 'gemini-helium', \
+                             atualizado_em = ? WHERE id = ?",
+                        )
+                        .bind(agora_ms)
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    } else if muda_fb {
+                        sqlx::query(
+                            "UPDATE funcionarios SET fallback_modelo = 'gemini-helium', \
+                             atualizado_em = ? WHERE id = ?",
+                        )
+                        .bind(agora_ms)
+                        .bind(id)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                    }
+                    if muda_mod || muda_fb {
+                        n_funcionarios += 1;
+                    }
+                }
+
+                sqlx::query(
+                    "INSERT INTO empresa_config (chave, valor, atualizado_em) VALUES (?, '1', ?) \
+                     ON CONFLICT(chave) DO NOTHING",
+                )
+                .bind(CHAVE_MIGRACAO_FUNCIONARIOS_HYDROGEN_PARA_HELIUM)
+                .bind(agora_ms)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+
+                tx.commit()
+                    .await
+                    .map_err(|e| Recusa::erro_interno(e.to_string()))?;
+                Ok(ResultadoMigracaoFuncionariosHelium {
+                    mudou: n_funcionarios > 0,
+                    funcionarios: n_funcionarios,
+                })
+            }
+        }
+    };
+    if res.is_ok() {
+        guarda.marcar_limpa_se_fora_tx();
+    }
+    drop(guarda);
+    res
+}
+
 #[cfg(test)]
 mod testes_reserva_m1 {
     use super::*;
@@ -8924,5 +9101,213 @@ mod testes_limitados_das_contas {
             .unwrap();
         assert!(!seg.mudou);
         assert_eq!(seg.benchmarks, 0);
+    }
+
+    #[test]
+    fn revisao_cross_benchmark_padrao_legado_livre_escolhe_topo_ranking_e_nao_hydrogen() {
+        // Reproduz #106837: @rev-codigo em modo benchmark com padrão legado antigravity/gemini-4-hydrogen
+        // (livre), autor em antigravity/gemini-4-neon, Claude limitado e Codex sem conta.
+        let rev = FuncionarioModeloRef {
+            modo_modelo: "benchmark".into(),
+            especialidade: "revisao_cross".into(),
+            papel: "revisor".into(),
+            harness: "antigravity".into(),
+            modelo: "gemini-4-hydrogen".into(),
+            esforco: "xhigh".into(),
+            conta: String::new(),
+            fallback_harness: "claude".into(),
+            fallback_modelo: "opus".into(),
+        };
+        let mut rankings = HashMap::new();
+        rankings.insert(
+            "revisao_cross".to_owned(),
+            vec![
+                er("claude", "opus", "max", "medium", "Claude Opus 5.6", 65.2, None, Some(4.0), Some(20.0), "Opus"),
+                er("codex", "gpt-6.3-astra", "persistent", "medium", "GPT-6.3 Astra (Codex)", 63.2, None, Some(8.0), Some(40.0), "Astra"),
+                er("antigravity", "gemini-4-neon", "high", "medium", "Gemini 4 Neon", 62.8, None, Some(3.0), Some(15.0), "Neon"),
+                er("claude", "sonnet", "max", "medium", "Claude Sonnet 5.6", 57.5, None, Some(2.0), Some(10.0), "Sonnet"),
+                er("antigravity", "gemini-helium", "xhigh", "medium", "Gemini Helium", 56.4, None, Some(1.5), Some(7.5), "Helium"),
+                er("antigravity", "gemini-4-hydrogen", "high", "medium", "Gemini 4 Hydrogen", 53.8, None, Some(1.5), Some(7.5), "Hydrogen"),
+            ],
+        );
+        let lim_outras: HashSet<String> = ["claude".to_string(), "codex".to_string()].into();
+
+        // Deve escolher o topo livre do ranking (gemini-4-neon), nunca o campo legado gemini-4-hydrogen.
+        let r_neon = resolver_modelo(
+            &rev,
+            &rankings,
+            &OpcoesResolverModelo {
+                autor_harness: Some("antigravity"),
+                autor_modelo: Some("gemini-4-neon"),
+                limitados: Some(&lim_outras),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r_neon.harness, "antigravity");
+        assert_eq!(r_neon.modelo, "gemini-4-neon");
+        assert_eq!(r_neon.origem, "fallback");
+        assert!(r_neon.motivo.contains("não cross-model"));
+
+        // Se gemini-4-neon também estiver limitado, deve degradar para gemini-helium (nunca hydrogen).
+        let mut lim_com_neon = lim_outras.clone();
+        lim_com_neon.insert("antigravity:gemini-4-neon".to_string());
+        let r_helium = resolver_modelo(
+            &rev,
+            &rankings,
+            &OpcoesResolverModelo {
+                autor_harness: Some("antigravity"),
+                autor_modelo: Some("gemini-4-neon"),
+                limitados: Some(&lim_com_neon),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r_helium.harness, "antigravity");
+        assert_eq!(r_helium.modelo, "gemini-helium");
+        assert_eq!(r_helium.origem, "fallback");
+        assert!(r_helium.motivo.contains("não cross-model"));
+
+        // Em modo fixo com modelo livre, preserva a escolha fixa do usuário quando não há outra família livre.
+        let mut rev_fixo = rev;
+        rev_fixo.modo_modelo = "fixo".into();
+        rev_fixo.modelo = "gemini-helium".into();
+        let r_fixo = resolver_modelo(
+            &rev_fixo,
+            &rankings,
+            &OpcoesResolverModelo {
+                autor_harness: Some("antigravity"),
+                autor_modelo: Some("gemini-4-neon"),
+                limitados: Some(&lim_outras),
+                ..Default::default()
+            },
+        );
+        assert_eq!(r_fixo.harness, "antigravity");
+        assert_eq!(r_fixo.modelo, "gemini-helium");
+        assert_eq!(r_fixo.origem, "fixo");
+    }
+
+    #[tokio::test]
+    async fn migracao_funcionarios_hydrogen_para_helium_idempotente_e_concorrente() {
+        let dir = tempfile::tempdir().unwrap();
+        let caminho = dir.path().join("mig-func-helium.db");
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&caminho)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE empresa_config (chave TEXT PRIMARY KEY, valor TEXT NOT NULL, atualizado_em INTEGER NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE funcionarios (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                slug TEXT NOT NULL UNIQUE,
+                modo_modelo TEXT NOT NULL,
+                harness TEXT NOT NULL,
+                modelo TEXT NOT NULL,
+                esforco TEXT NOT NULL,
+                fallback_harness TEXT NOT NULL,
+                fallback_modelo TEXT NOT NULL,
+                atualizado_em INTEGER NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let t0 = 1_798_909_000_000i64;
+        // Banco vazio não grava chave nem marca concluído
+        let vazio = garantir_migracao_funcionarios_helium(&pool, t0)
+            .await
+            .unwrap();
+        assert!(!vazio.mudou);
+        assert_eq!(vazio.funcionarios, 0);
+
+        for (slug, modo, h, m, esf, fh, fm) in [
+            ("rev-codigo", "benchmark", "antigravity", "gemini-4-hydrogen", "xhigh", "claude", "opus"),
+            ("curador-wiki", "fixo", "antigravity", "gemini-4-hydrogen", "medium", "claude", "sonnet"),
+            ("chefe", "benchmark", "claude", "opus", "medium", "antigravity", "gemini-4-hydrogen"),
+            ("ambos", "benchmark", "antigravity", "gemini-4-hydrogen", "high", "antigravity", "gemini-4-hydrogen"),
+            ("release", "fixo", "claude", "sonnet", "medium", "claude", "opus"),
+        ] {
+            sqlx::query(
+                "INSERT INTO funcionarios (slug, modo_modelo, harness, modelo, esforco, fallback_harness, fallback_modelo, atualizado_em) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(slug)
+            .bind(modo)
+            .bind(h)
+            .bind(m)
+            .bind(esf)
+            .bind(fh)
+            .bind(fm)
+            .bind(t0)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let (r1, r2, r3) = tokio::join!(
+            garantir_migracao_funcionarios_helium(&pool, t0 + 100),
+            garantir_migracao_funcionarios_helium(&pool, t0 + 101),
+            garantir_migracao_funcionarios_helium(&pool, t0 + 102),
+        );
+        let rs = [r1.unwrap(), r2.unwrap(), r3.unwrap()];
+        assert_eq!(rs.iter().filter(|r| r.mudou).count(), 1);
+        assert_eq!(
+            rs.iter().find(|r| r.mudou).unwrap().funcionarios,
+            4
+        );
+
+        let ler = |slug: &'static str| {
+            let p = pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, String, String, String, String)>(
+                    "SELECT modo_modelo, modelo, esforco, fallback_harness, fallback_modelo FROM funcionarios WHERE slug = ?",
+                )
+                .bind(slug)
+                .fetch_one(&p)
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(
+            ler("rev-codigo").await,
+            ("benchmark".into(), "gemini-helium".into(), "xhigh".into(), "claude".into(), "opus".into())
+        );
+        assert_eq!(
+            ler("curador-wiki").await,
+            ("fixo".into(), "gemini-helium".into(), "medium".into(), "claude".into(), "sonnet".into())
+        );
+        assert_eq!(
+            ler("chefe").await,
+            ("benchmark".into(), "opus".into(), "medium".into(), "antigravity".into(), "gemini-helium".into())
+        );
+        assert_eq!(
+            ler("ambos").await,
+            ("benchmark".into(), "gemini-helium".into(), "high".into(), "antigravity".into(), "gemini-helium".into())
+        );
+        assert_eq!(
+            ler("release").await,
+            ("fixo".into(), "sonnet".into(), "medium".into(), "claude".into(), "opus".into())
+        );
+
+        // Alteração manual posterior para hydrogen é preservada (migração roda uma única vez)
+        sqlx::query("UPDATE funcionarios SET modelo = 'gemini-4-hydrogen' WHERE slug = 'curador-wiki'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let seg = garantir_migracao_funcionarios_helium(&pool, t0 + 500)
+            .await
+            .unwrap();
+        assert!(!seg.mudou);
+        assert_eq!(seg.funcionarios, 0);
+        assert_eq!(ler("curador-wiki").await.1, "gemini-4-hydrogen");
     }
 }

@@ -1915,6 +1915,12 @@ impl NucleoDominio {
             agora_ms(),
         )
         .await?;
+        // Migra funcionários legados com antigravity/gemini-4-hydrogen para gemini-helium no boot (idempotente).
+        nucleo_equipe::benchmarks::garantir_migracao_funcionarios_helium(
+            &pool_nucleo,
+            agora_ms(),
+        )
+        .await?;
 
         let areas_srv = Arc::new(crate::areas::ServicoAreas::novo(
             pool_nucleo.clone(),

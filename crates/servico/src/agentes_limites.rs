@@ -2305,12 +2305,13 @@ async fn aplicar_failover_ou_espera_travada(
             "claude" => &["sonnet", "opus", "claude-sonnet-5-6", "claude-opus-5-6"],
             "antigravity" => &[
                 "gemini-4-neon",
+                "gemini-helium",
                 "claude-sonnet-5-5",
                 "claude-opus-5-5",
                 "gemini-4-hydrogen",
             ],
             "codex" => &["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.1-sol"],
-            "gemini" => &["gemini-4-neon", "gemini-4-hydrogen"],
+            "gemini" => &["gemini-4-neon", "gemini-helium", "gemini-4-hydrogen"],
             "grok" => &["grok-4.7", "grok-4.7-build-fast"],
             _ => &[],
         };

@@ -479,6 +479,7 @@ pub fn opcoes_roteador_padrao() -> OpcoesRoteadorSaida {
         "codex/gpt-6-astra",
         "codex/gpt-6.2-sol",
         "antigravity/gemini-4-neon",
+        "antigravity/gemini-helium",
         "antigravity/gemini-4-hydrogen",
         "grok/grok-4.7-build-fast",
     ] {
