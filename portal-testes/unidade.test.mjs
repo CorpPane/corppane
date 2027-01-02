@@ -18,16 +18,17 @@ import { extrairTokens, avaliarPares, PARES_W2, lerOklch, lerCor, contraste } fr
 import { medirPacote, medirModulosLazy, auditar, documentosObrigatorios, fontes, RAIZ, WEB, ORCAMENTO_KIB, ORCAMENTO_LAZY_KIB } from './medir.mjs';
 import { ROTAS_SIM_USADAS, CENARIOS_SIM_USADOS, barreira } from './tw-playwright.mjs';
 
-import { urlSegura, analisar, inline, renderizar } from '../crates/servico/web/ativos/js/formatar.js';
+import { urlSegura, analisar, inline, renderizar } from '../crates/servico/web/ativos/js/lazy/formatar.js';
 import { tipoOculto, marcador, segmentar, contarOcultos, revelarEm, lerPonteiro, textoDeTerminal } from '../crates/servico/web/ativos/js/revelar.js';
 import {
   PALETAS, CHAVES_PALETA, OLHOS, ACESSORIOS, PRESETS, fnv1a32, aparencia, estadoAvatar, indicadorAtivo,
   desenhar, criarAvatar, definirEstadoAvatar, reviverAvataresEm, repintarTodos, estatisticasAvatares, pausarAvataresPor,
 } from '../crates/servico/web/ativos/js/avatar.js';
-import { renderFerramenta } from '../crates/servico/web/ativos/js/ferramenta.js';
+import { renderFerramenta } from '../crates/servico/web/ativos/js/lazy/ferramenta.js';
 import { abrirDialogo } from '../crates/servico/web/ativos/js/dialogos.js';
 import { Conversa, LOTE_RENDER, LIMITE_PAGINA, assinaturaFila, textoDivisor, PAUSA_AVATARES_ROLAGEM_MS, FLUXO_RESERVA_MS } from '../crates/servico/web/ativos/js/conversa.js';
-import { VistaSessoes, cartaoDaOrigem, mesmosFilhos, camposConta } from '../crates/servico/web/ativos/js/vistas.js';
+import { cartaoDaOrigem, mesmosFilhos, camposConta } from '../crates/servico/web/ativos/js/vistas.js';
+import { VistaSessoes } from '../crates/servico/web/ativos/js/lazy/vista-conversas.js';
 import { estado, limparEstado, souDonoOuAutorizado, contarDuvidasAbertas, duvidaAberta, rotuloNo, nomeMaquina } from '../crates/servico/web/ativos/js/estado.js';
 import { VistaNos, rotuloRelacao, linhaAutorizados, erroNomeNo } from '../crates/servico/web/ativos/js/lazy/nos.js';
 import * as util from '../crates/servico/web/ativos/js/util.js';
@@ -2069,18 +2070,18 @@ describe('Rodada 003 · regressões do Chrome real (TW-1, TW-4, TW-6, TW-8, TW-1
       let p0 = conta();
       rel.rodar(5);
       let p1 = conta();
-      assert.deepEqual(p1.slice(0, 4).map((x, i) => x - p0[i]), [5, 5, 5, 5], 'visíveis repintados a cada tique');
+      assert.deepEqual(p1.slice(0, 4).map((x, i) => x - p0[i]), [0, 5, 0, 5], 'só visíveis trabalhando repintados a cada tique (livre não anima)');
       assert.ok(p1.slice(4).every((x, i) => x === p0[i + 4]), '116 fora da tela: zero repinturas');
       // ancestral [hidden]
       const caixa = document.createElement('div');
       caixa.hidden = true;
       document.body.append(caixa);
-      caixa.append(vis[0]);
+      caixa.append(vis[1]);
       p0 = conta();
       rel.rodar(2);
       p1 = conta();
-      assert.equal(p1[0] - p0[0], 0, '[hidden] não é repintado');
-      assert.equal(p1[1] - p0[1], 2);
+      assert.equal(p1[1] - p0[1], 0, '[hidden] não é repintado');
+      assert.equal(p1[3] - p0[3], 2);
       // document.hidden pausa e desliga o loop
       document.hidden = true;
       p0 = conta();
@@ -2259,7 +2260,7 @@ describe('Rodada 004 · TW-13, TW-14 e TW-15 (cache de avatar, foco na lista, hi
       const e0 = estatisticasAvatares();
       // 120 avatares do mesmo agente, estado e tamanho (turnos de uma sessão): 1 desenho
       for (let i = 0; i < 120; i++) {
-        const c = criarAvatar('r004-mesmo', 'livre', 'p');
+        const c = criarAvatar('r004-mesmo', 'rodando', 'p');
         document.body.append(c);
         casulos.push(c);
       }
@@ -2281,13 +2282,13 @@ describe('Rodada 004 · TW-13, TW-14 e TW-15 (cache de avatar, foco na lista, hi
         assert.deepEqual([cp.x, cp.y, cp.w, cp.h, cp.suave], [0, 0, k.width, k.height, false], 'cópia 1:1 ao tamanho do canvas, pixelada');
       }
       // aparências, estados e tamanhos em pixels diferentes têm mestres próprios
-      const outro = criarAvatar('r004-outro-id', 'livre', 'p');
-      const rodando = criarAvatar('r004-mesmo', 'rodando', 'p');
-      const medio = criarAvatar('r004-mesmo', 'livre', 'm');
-      document.body.append(outro, rodando, medio);
-      casulos.push(outro, rodando, medio);
+      const outro = criarAvatar('r004-outro-id', 'rodando', 'p');
+      const parado = criarAvatar('r004-mesmo', 'livre', 'p');
+      const medio = criarAvatar('r004-mesmo', 'rodando', 'm');
+      document.body.append(outro, parado, medio);
+      casulos.push(outro, parado, medio);
       assert.notEqual(cv(outro).copias[0].origem, mestre, 'outra aparência, outro mestre');
-      assert.notEqual(cv(rodando).copias[0].origem, mestre, 'outro estado, outro mestre');
+      assert.notEqual(cv(parado).copias[0].origem, mestre, 'outro estado, outro mestre');
       assert.notEqual(cv(medio).copias[0].origem, mestre, 'outro tamanho em pixels, outro mestre nítido');
       assert.equal(cv(medio).copias[0].origem.width, cv(medio).width);
       // a fase da semente e o tamanho entram na chave: não há colisão
@@ -2416,7 +2417,7 @@ describe('Rodada 004 · TW-13, TW-14 e TW-15 (cache de avatar, foco na lista, hi
       const io0 = IOFalso.instancias.at(-1);
       if (io0) io0.disparar([...io0.alvos], false);
       for (let i = 0; i < 60; i++) {
-        const c = criarAvatar(`r004-rola-${i % 3}`, 'livre', 'p');
+        const c = criarAvatar(`r004-rola-${i % 3}`, 'rodando', 'p');
         document.body.append(c);
         casulos.push(c);
       }
@@ -3844,7 +3845,7 @@ describe('Entrega Tela-3 · Casca N1b do Orquestrador (W-30..W-42)', () => {
   });
 
   test('W-36 / W-40: VistaPorTi (6 sub-vistas + Dúvidas vivas), VistaAreaRoteiro (Onda 2/3 honestos) e VistaConfig (Conta + Áreas + tema + Sair)', async () => {
-    const { VistaPorTi } = await import(new URL('../crates/servico/web/ativos/js/vistas.js', import.meta.url));
+    const { VistaPorTi } = await import(new URL('../crates/servico/web/ativos/js/lazy/vista-porti.js', import.meta.url));
     const { VistaAreaRoteiro } = await import(new URL('../crates/servico/web/ativos/js/lazy/areas.js', import.meta.url));
     const { VistaConfig } = await import(new URL('../crates/servico/web/ativos/js/lazy/config.js', import.meta.url));
     const des = instalarDomFalso();
@@ -3868,10 +3869,10 @@ describe('Entrega Tela-3 · Casca N1b do Orquestrador (W-30..W-42)', () => {
       document.body.append(rPt);
       const vp = new VistaPorTi(rPt, { aoRecarregar() {} });
       vp.render();
-      assert.equal(vp.abas.size, 6, 'Por ti com 6 sub-vistas');
+      assert.equal(vp.abas.size, 4, 'Por ti com 4 grupos primários');
       assert.equal(vp.abas.get('paradas').cont.textContent, '1');
-      assert.equal(vp.abas.get('duvidas').cont.textContent, '1');
-      clicar(vp.abas.get('duvidas').bt);
+      assert.equal(vp.chipsEls.get('duvidas').cont.textContent, '1');
+      clicar(vp.chipsEls.get('duvidas').bt);
       assert.match(rPt.textContent, /Aprovar ajuste de orçamento/);
       assert.doesNotMatch(rPt.textContent, /já entregue|descartada\?|respondida\?/, '#5825: só a aberta aparece');
       clicar(vp.abas.get('avisos').bt);
@@ -3902,8 +3903,11 @@ describe('Entrega Tela-3 · Casca N1b do Orquestrador (W-30..W-42)', () => {
       vc.render();
       assert.match(rc.textContent, /Ana Silva/);
       assert.match(rc.textContent, /administrador/);
+      assert.equal(rc.querySelector('[data-tema-config]'), null, 'tema consolidado em Aparência');
+      clicar(rc.querySelector('[data-acao="ir-aparencia"]'));
       clicar(rc.querySelector('[data-tema-config="escuro"]'));
       assert.equal(temaEscolhido, 'escuro');
+      vc.definirSecao('conta');
       clicar(rc.querySelector('[data-acao="sair-conta"]'));
       assert.equal(saiu, true);
       rc.remove();
@@ -4135,9 +4139,10 @@ describe('Redimensionamento do painel de chat (#1570) · divisor arrastável, te
     assert.match(html, /id="divisor-chat"[^>]*tabindex="0"/);
     assert.match(html, /id="divisor-chat"[^>]*\bhidden\b/);
 
+    const CSS_DIVISOR = readFileSync(new URL('../crates/servico/web/ativos/css/lazy/divisor-chat.css', import.meta.url), 'utf8');
     for (let pct = 25; pct <= 90; pct++) {
       assert.match(
-        CSS,
+        CSS_DIVISOR,
         new RegExp(`\\.palco\\.com-conversa\\[data-chat-larg="${pct}"\\]\\s*\\{\\s*grid-template-columns:\\s*minmax\\(260px, 1fr\\) 8px clamp\\(340px, ${pct}%, calc\\(100% - 268px\\)\\);\\s*\\}`),
         `regra CSS para data-chat-larg="${pct}"`,
       );
@@ -4526,8 +4531,9 @@ describe('Onda 1 · correções do frontend (C-F1..C-F6, auditorias G e R do 05d
   test('C-F3 / R M-2 / G A-02: portal.pastas por pessoa e área entra na limpeza; Caixa, Conversas, Por ti, painel lateral, barra e roteiro zeram no estado-limpo', async () => {
     const E = await import(js('estado.js'));
     const { VistaCaixa } = await import(js('caixa.js'));
-    const { VistaConversas, VistaPorTi } = await import(js('vistas.js'));
-    const { PainelLateral } = await import(js('painelLateral.js'));
+    const { VistaConversas } = await import(js('lazy/vista-conversas.js'));
+    const { VistaPorTi } = await import(js('lazy/vista-porti.js'));
+    const { PainelLateral } = await import(js('lazy/painelLateral.js'));
     const { Sidebar } = await import(js('sidebar.js'));
     const { VistaAreaRoteiro } = await import(js('lazy/areas.js'));
     const lsOrig = globalThis.localStorage;
@@ -4706,7 +4712,7 @@ describe('Onda 1 · correções do frontend (C-F1..C-F6, auditorias G e R do 05d
       assert.deepEqual(rs.querySelectorAll('article.orq-card').map((a) => a.getAttribute('data-entrega')), ['1', '2']);
       assert.equal(rs.querySelectorAll('button[data-acao="aprovar-entrega"]').length, 2);
       vs.definirSubvista('no-ar');
-      assert.deepEqual(rs.querySelectorAll('article.orq-card').map((a) => a.getAttribute('data-entrega')), ['5', '6']);
+      assert.deepEqual(rs.querySelectorAll('[data-entrega]').map((a) => a.getAttribute('data-entrega')), ['5', '6']);
       assert.equal(rs.querySelectorAll('button[data-acao="aprovar-entrega"]').length, 0, 'no_ar/retirada sem Aprovar');
       vs.definirSubvista('subindo');
       await assentar();
@@ -4922,7 +4928,14 @@ describe('Onda 1 · correções do frontend (C-F1..C-F6, auditorias G e R do 05d
         const botoes = raiz.querySelectorAll('button').map((b) => b.textContent);
         v.definirSubvista('gatilhos');
         await assentar(60);
-        const forms = raiz.querySelectorAll('form').length;
+        let forms = 0;
+        for (const abaId of ['fontes', 'regras', 'chaves', 'simulador']) {
+          const btAba = raiz.querySelector(`button[data-gatilho-aba="${abaId}"]`);
+          if (btAba) btAba.dispatch('click');
+          const btToggle = raiz.querySelector(`button[data-acao="toggle-form-${abaId}"]`);
+          if (btToggle) btToggle.dispatch('click');
+          forms += raiz.querySelectorAll('form').length;
+        }
         raiz.remove();
         return { botoes, forms };
       };
@@ -4972,7 +4985,8 @@ describe('Onda 1 · correções do frontend (C-F1..C-F6, auditorias G e R do 05d
   test('C-F6 / R §6 / G A-01: somente_leitura esconde a escrita (Caixa, Conversas, permissão, dúvida, Subir, Agenda, Drive, Memória, Conversa) e a empresa é do admin', async () => {
     const E = await import(js('estado.js'));
     const { VistaCaixa } = await import(js('caixa.js'));
-    const { VistaConversas, VistaPorTi } = await import(js('vistas.js'));
+    const { VistaConversas } = await import(js('lazy/vista-conversas.js'));
+    const { VistaPorTi } = await import(js('lazy/vista-porti.js'));
     const { criarCartaoPermissao } = await import(js('permissao.js'));
     const { VistaSubir } = await import(js('lazy/orq-subir.js'));
     const { VistaAgenda } = await import(js('lazy/orq-agenda.js'));

@@ -91,9 +91,8 @@
   border-radius: 50%;
   border: 2px solid var(--linha-botao);
   border-top-color: var(--marca);
-  animation: csGirar 0.9s linear infinite;
+  animation: cp-gira 0.9s linear infinite;
 }
-@keyframes csGirar { to { transform: rotate(360deg); } }
 
 .cs-acoes {
   display: flex;

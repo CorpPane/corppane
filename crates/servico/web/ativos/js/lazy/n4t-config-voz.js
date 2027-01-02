@@ -5,7 +5,7 @@ import { h, botao, icone } from '../dom.js';
 import { estado, podeEscrever } from '../estado.js';
 import { avisar } from '../dialogos.js';
 import { txt } from '../util.js';
-import { urlSegura } from '../formatar.js';
+import { urlSegura } from './formatar.js';
 import {
   carregarCssN4, lista, obj, enc, ler, mudar, textoErro, interruptor, seletor, campoSegredo, cabSecao,
 } from './n4t-comum.js';
@@ -532,16 +532,23 @@ function montarSecaoNosVoz(painel, cfg, nosDisponiveis) {
     h('p.apoio', '2. Coloque o nó como 1º Principal acima e mantenha uma API (AssemblyAI / ElevenLabs) ou a voz do navegador logo abaixo como 2º Fallback para quando a máquina estiver desligada.'),
   );
 
-  return h('section.cartao.cfg-bloco', {
+  const temPronto = nos.some((n) => n && n.conectado && (n.voz_stt_pronto || n.voz_tts_pronto));
+  return h('details.cartao.cfg-bloco.n4t-detalhe-tecnico', {
     'aria-label': 'Processamento nas máquinas e nós do CorpPane',
     'data-voz-nos': '1',
+    open: temPronto ? true : undefined,
   },
-    h('h2', 'Processamento nas máquinas e nós do CorpPane'),
-    h('p.apoio', 'Você pode gerar voz narrada (TTS) e transcrever áudios (STT) usando a GPU/CPU dos seus nós conectados — sem custo por minuto e com fallback automático para API na nuvem ou voz do navegador quando o nó estiver offline.'),
-    nos.length
-      ? h('div.n4t-voz-nos-grid', cardsNos)
-      : h('p.apoio', 'Nenhum nó do CorpPane conectado nesta conta ainda. Pareie uma máquina em Configurações › Onde roda para processar voz localmente nela.'),
-    guia,
+    h('summary', nos.length ? `Máquinas com GPU/CPU (${nos.length})` : 'Máquinas com GPU/CPU (nenhuma conectada)'),
+    h('div.n4t-detalhe-corpo',
+      h('p.apoio', 'Gere voz narrada (TTS) e transcreva áudios (STT) usando GPU/CPU dos seus nós conectados, com fallback automático para API ou navegador.'),
+      nos.length
+        ? h('div.n4t-voz-nos-grid', cardsNos)
+        : h('div.n4t-vazio-cta',
+          h('p.apoio', 'Nenhuma máquina conectada nesta conta ainda. Pareie em Conexões › Máquinas para processar voz localmente.'),
+          h('a.botao.pequeno', { href: '/conexoes/servidores/parear', 'data-acao': 'voz-ir-maquinas' }, 'Abrir Conexões › Máquinas'),
+        ),
+      guia,
+    ),
   );
 }
 
@@ -945,6 +952,29 @@ export function montarPainelVozMulti(painel, d) {
     }
   });
 
+  const msgSalvar = h('span.n4t-barra-salvar-msg', { role: 'status', 'aria-live': 'polite' }, 'Tudo salvo.');
+  const btDescartar = botao('Descartar', {
+    classe: 'fantasma pequeno',
+    'data-acao': 'salvar-ditado-descartar',
+    hidden: true,
+  }, () => {
+    painel.rascunho = null;
+    if (painel.rec && typeof painel.rec.carregar === 'function') painel.rec.carregar(true);
+    else painel.aoMudar();
+  });
+  const barraSalvarEl = h('div.n4t-barra-salvar', { 'data-barra-salvar': 'salvar-ditado', 'data-sujo': '0' },
+    msgSalvar,
+    h('div.acoes', btDescartar, null),
+  );
+  const marcarSujoVoz = () => {
+    barraSalvarEl.removeAttribute('data-salvo');
+    barraSalvarEl.setAttribute('data-sujo', '1');
+    msgSalvar.textContent = 'Alterações não salvas';
+    btDescartar.hidden = false;
+  };
+  selIdioma.addEventListener('change', marcarSujoVoz);
+  atalho.addEventListener('input', marcarSujoVoz);
+
   const btSalvar = botao('Salvar', { classe: 'primario', 'data-acao': 'salvar-ditado' }, async () => {
     const corpo = montarCorpoSalvarVoz(cfg, {
       etag,
@@ -961,6 +991,10 @@ export function montarPainelVozMulti(painel, d) {
       const r = await mudar('PUT', `${C}/voz`, corpo);
       const res = r && r.dados ? r.dados : null;
       import('./n3a-narrador.js').then((m) => m.invalCacheVoz && m.invalCacheVoz(res)).catch(() => {});
+      barraSalvarEl.setAttribute('data-sujo', '0');
+      barraSalvarEl.setAttribute('data-salvo', '1');
+      msgSalvar.textContent = 'Salvo ✓';
+      btDescartar.hidden = true;
       avisar('Configurações de voz salvas.');
       painel.rascunho = null;
       if (painel.rec && typeof painel.rec.carregar === 'function') painel.rec.carregar(true);
@@ -968,13 +1002,25 @@ export function montarPainelVozMulti(painel, d) {
       avisar(textoErro(e), true);
     }
   });
+  barraSalvarEl.lastChild.replaceChildren(btDescartar, btSalvar);
+
+  const sttAtivo = cfg.stt.metodos.find((m) => m.ativo);
+  const ttsAtivo = cfg.tts.metodos.find((m) => m.ativo);
+  const resumoVoz = h('div.n4t-resumo.n4t-voz-resumo', { role: 'list', 'aria-label': 'Resumo de voz' },
+    h('div.n4t-resumo-item', { role: 'listitem' }, h('span.apoio', 'Ouvir (STT)'), h('strong', sttAtivo ? sttAtivo.provedor : 'desligado')),
+    h('div.n4t-resumo-item', { role: 'listitem' }, h('span.apoio', 'Narrar (TTS)'), h('strong', ttsAtivo ? ttsAtivo.provedor : 'desligado')),
+    h('div.n4t-resumo-item', { role: 'listitem' }, h('span.apoio', 'Atalho'), h('strong.mono', cfg.atalho || 'Alt+D')),
+  );
 
   return [
-    cabSecao('Voz', 'Entrada por áudio (ouvir microfone ou arquivo) e voz narrada (TTS) usando seus nós do CorpPane, APIs na nuvem ou o navegador, com fallback ordenado.'),
+    cabSecao('Voz', 'Entrada por áudio e voz narrada com fallback automático.',
+      h('div.acoes', btTestarVoz, btMic)),
+    resumoVoz,
+    statusTesteVoz,
     montarSecaoNosVoz(painel, cfg, nosDisponiveis),
     h('section.cartao.cfg-bloco', { 'aria-label': 'Transcrição (áudio para texto)' },
       h('h2', 'Transcrição (falar e enviar áudio)'),
-      h('p.apoio', 'Ordem de prioridade: tenta do 1º Principal em diante até um nó do CorpPane, API ou motor local responder.'),
+      h('p.apoio', 'Ordem de prioridade: tenta do 1º Principal em diante até um nó, API ou motor local responder.'),
       h('div.n4t-voz-lista', { 'data-voz-lista': 'stt' },
         cardsStt.length ? cardsStt : h('p.apoio', 'Nenhum método de transcrição na lista. Adicione um método abaixo.')),
       h('div.acoes', btAddStt)),
@@ -983,21 +1029,21 @@ export function montarPainelVozMulti(painel, d) {
       h('p.apoio', 'Ordem de prioridade: se um provedor falhar, cai para o próximo e para a voz do navegador.'),
       h('div.n4t-voz-lista', { 'data-voz-lista': 'tts' },
         cardsTts.length ? cardsTts : h('p.apoio', 'Nenhum método de leitura na lista (leitura em voz alta desligada).')),
-      h('div.acoes', btAddTts, btTestarVoz),
-      statusTesteVoz),
-    h('section.cartao.cfg-bloco', { 'aria-label': 'Ajustes de voz' },
-      h('h2', 'Ajustes gerais'),
-      h('label.rotulo', 'Idioma principal', selIdioma),
-      h('div.n4t-linha', h('span', 'Pontuação automática'), interruptor('Pontuação automática', cfg.pontuacao, (v) => { cfg.pontuacao = v; }, { id: 'pontuacao' })),
-      h('div.n4t-linha', h('span', 'Aprender nomes dos projetos e do time'), interruptor('Vocabulário', cfg.vocabulario, (v) => { cfg.vocabulario = v; }, { id: 'vocabulario' })),
-      h('div.n4t-linha', h('span', 'Ler respostas novas automaticamente'), interruptor('Auto-ler respostas', cfg.auto_ler_respostas, (v) => { cfg.auto_ler_respostas = v; }, { id: 'auto-ler' })),
-      h('label.rotulo', 'Atalho para falar', atalho)),
-    h('section.cartao.cfg-bloco', { 'aria-label': 'Microfone' },
-      h('h2', 'Microfone'),
-      h('p.apoio', 'O teste fica só neste navegador e ajuda a conferir o nível de entrada.'),
-      canvas,
-      h('div.acoes', btMic)),
-    h('div.acoes', btSalvar),
+      h('div.acoes', btAddTts)),
+    h('details.cartao.cfg-bloco.n4t-detalhe-tecnico', { 'aria-label': 'Ajustes de voz', 'data-detalhe': 'voz-ajustes' },
+      h('summary', 'Ajustes gerais'),
+      h('div.n4t-detalhe-corpo',
+        h('label.rotulo', 'Idioma principal', selIdioma),
+        h('div.n4t-linha', h('span', 'Pontuação automática'), interruptor('Pontuação automática', cfg.pontuacao, (v) => { cfg.pontuacao = v; marcarSujoVoz(); }, { id: 'pontuacao' })),
+        h('div.n4t-linha', h('span', 'Aprender nomes dos projetos e do time'), interruptor('Vocabulário', cfg.vocabulario, (v) => { cfg.vocabulario = v; marcarSujoVoz(); }, { id: 'vocabulario' })),
+        h('div.n4t-linha', h('span', 'Ler respostas novas automaticamente'), interruptor('Auto-ler respostas', cfg.auto_ler_respostas, (v) => { cfg.auto_ler_respostas = v; marcarSujoVoz(); }, { id: 'auto-ler' })),
+        h('label.rotulo', 'Atalho para falar', atalho))),
+    h('details.cartao.cfg-bloco.n4t-detalhe-tecnico', { 'aria-label': 'Microfone', 'data-detalhe': 'voz-mic' },
+      h('summary', 'Microfone e teste de nível'),
+      h('div.n4t-detalhe-corpo',
+        h('p.apoio', 'O teste fica só neste navegador e ajuda a conferir o nível de entrada.'),
+        canvas)),
+    barraSalvarEl,
   ];
 }
 

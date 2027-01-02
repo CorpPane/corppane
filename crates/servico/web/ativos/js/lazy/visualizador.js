@@ -237,7 +237,25 @@ export function abrirVisualizador(itens, indice = 0, opcoes = {}) {
         if (!renderMd) renderMd = (await import('./markdown-doc.js')).renderizarMarkdown;
         if (minhaVez !== vez) return;
         const res = renderMd(acumulado, {});
-        limpar(corpo, res && res.el ? res.el : null);
+        const btCopiarMd = botao('Copiar Markdown', {
+          classe: 'fantasma pequeno',
+          icone: 'copiar',
+          'data-acao': 'vz-copiar',
+        }, async () => {
+          try {
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+              await navigator.clipboard.writeText(acumulado);
+              btCopiarMd.textContent = 'Copiado';
+              const t = setTimeout(() => { btCopiarMd.textContent = 'Copiar Markdown'; }, 1500);
+              if (t && typeof t.unref === 'function') t.unref();
+            }
+          } catch { /* sem permissão */ }
+        });
+        const barraMd = h('div.cod-barra',
+          h('span.cod-barra-esq', h('span.cod-lang', { 'data-lang-grupo': 'doc' }, 'Markdown')),
+          h('span.cod-bloco-acoes', btCopiarMd),
+        );
+        limpar(corpo, barraMd, res && res.el ? res.el : null);
       } else {
         if (!realceMod) realceMod = await import('./realce-codigo.js');
         if (minhaVez !== vez) return;
@@ -396,6 +414,23 @@ export function abrirVisualizador(itens, indice = 0, opcoes = {}) {
       definirZoom('ajustar');
     }
   });
+
+  // Swipe horizontal touch (limiar >= 56 px) para trocar itens em galeria
+  let swipeInicio = null;
+  palco.addEventListener('pointerdown', (e) => {
+    if (lista.length < 2 || zoom !== 'ajustar' || (e && e.pointerType && e.pointerType !== 'touch')) return;
+    swipeInicio = { x: Number(e.clientX) || 0, y: Number(e.clientY) || 0 };
+  });
+  palco.addEventListener('pointerup', (e) => {
+    if (!swipeInicio || lista.length < 2 || zoom !== 'ajustar') { swipeInicio = null; return; }
+    const dx = (Number(e.clientX) || 0) - swipeInicio.x;
+    const dy = (Number(e.clientY) || 0) - swipeInicio.y;
+    swipeInicio = null;
+    if (Math.abs(dx) >= 56 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      ir(dx < 0 ? 1 : -1);
+    }
+  });
+  palco.addEventListener('pointercancel', () => { swipeInicio = null; });
 
   montar();
   if (typeof palco.focus === 'function') palco.focus();

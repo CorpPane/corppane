@@ -93,7 +93,7 @@ describe('Trabalhando agora na rail', () => {
     sb.renderVivo();
     assert.equal(sec.hidden, false);
     assert.equal(document.getElementById('rail-vivo-cont').textContent, '2');
-    const bts = document.getElementById('rail-vivo-lista').querySelectorAll('button.rail-vivo-item');
+    const bts = document.getElementById('rail-vivo-lista').querySelectorAll('.rail-vivo-item');
     assert.equal(bts.length, 2);
     assert.equal(bts[0].getAttribute('data-vivo-sessao'), 'a2', 'esperando_permissao aparece primeiro');
     assert.match(bts[0].textContent, /aguardando/);
@@ -116,8 +116,8 @@ describe('Trabalhando agora na rail', () => {
     }
     sb.renderVivo();
     assert.equal(document.getElementById('rail-vivo-cont').textContent, '6');
-    assert.equal(document.getElementById('rail-vivo-lista').querySelectorAll('button.rail-vivo-item').length, 4);
-    const btMais = document.getElementById('rail-vivo-lista').querySelector('button.rail-mais-apps');
+    assert.equal(document.getElementById('rail-vivo-lista').querySelectorAll('.rail-vivo-item').length, 4);
+    const btMais = document.getElementById('rail-vivo-lista').querySelector('.rail-mais-apps');
     assert.ok(btMais && btMais.textContent === '+2 em curso');
   });
 });

@@ -15,6 +15,7 @@ import { txt } from '../util.js';
 import {
   carregarCssN4, seguro, quando, num, lista, obj, enc, ler, mudar, textoErro, vazioN4, Recurso, segmentos,
   tabela, seletor, dialogoForm, campoSegredo, confirmarDestrutivo, copiarTexto, cabSecao, seloEstado, barraUso, contagem, blocoErroN4,
+  abasInternas, resumoTopo,
 } from './n4t-comum.js';
 import { obterDesafio } from './n4t-desafio.js';
 import { comSimbolo, nomeDoAgente } from './simbolos-agentes.js';
@@ -206,6 +207,7 @@ export class PainelAgentes {
     carregarCssN4();
     this.aoMudar = aoMudar;
     this.porConsumo = 'funcionario';
+    this.abaAtiva = 'contas';
     this.ocultarEmails = lerPref(PREF_OCULTAR_EMAILS) === '1';
     this.logins = new Map(); // login_id → { login, ctl }
     this.rec = new Recurso(async (s) => {
@@ -248,19 +250,48 @@ export class PainelAgentes {
       const pessoais = contas.filter((c) => c.escopo_conta !== 'time');
       const time = contas.filter((c) => c.escopo_conta === 'time');
       const ligados = agentes.filter((a) => a && a.ligado !== false);
-      return [
-        cabSecao('Contas de agentes', 'Cada agente usa uma conta tua ou do time. Assinatura é o jeito padrão: o login é conduzido na máquina, sem senha nem token no navegador.',
-          botao('Adicionar conta', { classe: 'primario', icone: 'novo', 'data-acao': 'adicionar-conta' }, () => this.adicionar(agentes, d))),
+      const ativas = contas.filter((c) => !c.pausada && c.estado_conta === 'ativa').length;
+      const limitadas = contas.filter((c) => {
+        const l = limites.get(txt(c.conta_id));
+        return lista(obj(l).grupos).some((g) => g && g.livre === false);
+      }).length;
+      const alertasAvancado = lista(d.provedores_sem_prova_no_no).length
+        + lista(d.provedores_desligados_no_no).length
+        + lista(d.residuos).length
+        + lista(d.perfis_locais_nao_registrados).length;
+      const algumaElegivelRedef = contas.some((c) => {
+        const l = limites.get(txt(c.conta_id));
+        return obj(obj(l).redefinicao).disponivel === true;
+      });
+      const subAbas = abasInternas('Seções de Agentes e consumo', [
+        ['contas', 'Contas', lista(d.logins_aguardando_administrador).length],
+        ['consumo', 'Consumo', 0],
+        ['cli', 'CLI e Regras', 0],
+        ['avancado', 'Avançado', alertasAvancado],
+      ], this.abaAtiva, (id) => {
+        this.abaAtiva = id;
+        this.aoMudar();
+      }, 'ag');
+      const redefBloco = contas.length ? this.blocoRedefinicao(d, contas) : null;
+      const blocoRedefRecolhivel = redefBloco
+        ? h('details.cartao.cfg-bloco.n4t-detalhe-tecnico', {
+          open: algumaElegivelRedef ? true : undefined,
+          'data-detalhe': 'redefinicao-limite',
+        },
+        h('summary', algumaElegivelRedef ? 'Redefinição gratuita de limite (disponível)' : 'Redefinição gratuita de limite'),
+        h('div.n4t-detalhe-corpo', redefBloco))
+        : null;
+      const abaContas = h('div.n4t-ag-painel', { 'data-ag-painel': 'contas', hidden: this.abaAtiva !== 'contas' ? true : undefined },
         ...[...this.logins.values()].map((x) => this.painelLogin(x)),
-        blocoGithub({ aoMudar: this.aoMudar, aoRecarregar: () => this.rec.carregar(true), chaves: d.chavesCofre, cofres: d.cofres, admin }),
-        blocoWrangler({ aoMudar: this.aoMudar, aoRecarregar: () => this.rec.carregar(true), chaves: d.chavesCofre, cofres: d.cofres, admin }),
         this.blocoPedidosTime(d),
-        this.blocoAgentes(agentes),
+        alertasAvancado > 0 ? h('div.alerta', { role: 'note' },
+          `${alertasAvancado} alerta(s) técnico(s) pendente(s). `,
+          botao('Ver em Avançado', { classe: 'fantasma pequeno', 'data-acao': 'ir-ag-avancado' }, () => { this.abaAtiva = 'avancado'; this.aoMudar(); })) : null,
         h('section', { 'aria-label': 'Minhas contas' },
           h('div.n4t-sub-cab', h('h2.n4t-sub', 'Minhas contas'), contas.length ? this.botaoOcultarEmails() : null),
           pessoais.length
             ? this.blocoContasPessoais(pessoais, limites, d, agentes)
-            : h('div.n4t-contas-vazio',
+            : h('div.n4t-vazio-cta',
               h('p.apoio', 'Nenhuma conta pessoal ainda.'),
               ligados.length ? h('div.acoes', ligados.map((a) => {
                 const prov = txt(a.provedor);
@@ -271,14 +302,42 @@ export class PainelAgentes {
                 }, () => this.adicionar(agentes, d, prov));
               })) : null)),
         h('section', { 'aria-label': 'Contas do time' }, h('h2.n4t-sub', 'Contas do time'),
-          time.length ? h('div.n4t-grade', time.map((c) => this.cartaoConta(c, limites.get(txt(c.conta_id)), d))) : h('p.apoio', admin ? 'Nenhuma conta do time.' : 'Nenhuma conta do time ao teu alcance.')),
-        this.blocoLocais(d),
+          time.length
+            ? h('div.n4t-grade', time.map((c) => this.cartaoConta(c, limites.get(txt(c.conta_id)), d)))
+            : h('div.n4t-vazio-cta',
+              h('p.apoio', admin ? 'Nenhuma conta do time.' : 'Nenhuma conta do time ao teu alcance.'),
+              admin ? botao('Adicionar conta do time', { classe: 'pequeno', 'data-acao': 'adicionar-conta-time-vazio' }, () => this.adicionar(agentes, d)) : null,
+            )),
+        blocoRedefRecolhivel,
+      );
+      const abaConsumo = h('div.n4t-ag-painel', { 'data-ag-painel': 'consumo', hidden: this.abaAtiva !== 'consumo' ? true : undefined },
+        this.abaAtiva === 'consumo' ? this.blocoConsumo() : null,
+      );
+      const abaCli = h('div.n4t-ag-painel', { 'data-ag-painel': 'cli', hidden: this.abaAtiva !== 'cli' ? true : undefined },
+        blocoGithub({ aoMudar: this.aoMudar, aoRecarregar: () => this.rec.carregar(true), chaves: d.chavesCofre, cofres: d.cofres, admin }),
+        blocoWrangler({ aoMudar: this.aoMudar, aoRecarregar: () => this.rec.carregar(true), chaves: d.chavesCofre, cofres: d.cofres, admin }),
+        this.blocoAgentes(agentes),
+        admin ? this.blocoRegras(d) : null,
+      );
+      const abaAvancado = h('div.n4t-ag-painel', { 'data-ag-painel': 'avancado', hidden: this.abaAtiva !== 'avancado' ? true : undefined },
         this.blocoProvedoresSemProva(d),
         this.blocoProvedoresDesligados(d),
         this.blocoResiduos(d),
-        contas.length ? this.blocoRedefinicao(d, contas) : null,
-        admin ? this.blocoRegras(d) : null,
-        this.blocoConsumo(),
+        this.blocoLocais(d),
+      );
+      return [
+        cabSecao('Contas de agentes', 'Assinatura é o padrão: login na máquina, sem senha nem token no navegador.',
+          botao('Adicionar conta', { classe: 'primario', icone: 'novo', 'data-acao': 'adicionar-conta' }, () => this.adicionar(agentes, d))),
+        resumoTopo([
+          [ativas, 'ativas', 'ok'],
+          [limitadas, 'no limite', limitadas ? 'vez' : ''],
+          [alertasAvancado, 'alertas', alertasAvancado ? 'vez' : ''],
+        ]),
+        subAbas.barra,
+        abaContas,
+        abaConsumo,
+        abaCli,
+        abaAvancado,
       ];
     });
   }
@@ -360,7 +419,9 @@ export class PainelAgentes {
           grupos.length ? null : conferir),
       ),
       c.provedor === 'opencode' && c.tipo === 'login_assinatura'
-        ? h('p.apoio', 'Piloto Google AI Ultra (até 09/01/2027): reautentica a cada 7 dias, cota mensal única e Unpaid Terms (não usar em código sigiloso).')
+        ? h('details.n4t-detalhe-tecnico.n4t-card-detalhe',
+          h('summary', 'Piloto Google AI Ultra · regras até 09/01/2027'),
+          h('div.n4t-detalhe-corpo', h('p.apoio', 'Reautentica a cada 7 dias, cota mensal única e Unpaid Terms (não usar em código sigiloso).')))
         : null,
       c.motivo_estado ? h('p.apoio', 'Motivo: ', seguro(rotuloMotivo(c.motivo_estado))) : null,
       h('dl.n4t-meta',
@@ -749,7 +810,7 @@ export class PainelAgentes {
     const blocoChave = h('div.form-grade', { hidden: true, 'data-bloco': 'chave' }, blocoVariante, blocoVarianteDeepseek, seg.el, dicaChave);
     const blocoPiloto = h('label.n4t-check', { hidden: true, 'data-bloco': 'piloto-google-ultra' },
       cientePiloto,
-      ' Piloto Google AI Ultra (até 09/01/2027): só @gmail.com pessoal com Ultra ativo, reautenticação a cada 7 dias, cota mensal única e Unpaid Terms (não usar em código sigiloso). Para Paid Terms com créditos mensais Ultra, use Chave de API · Gemini.');
+      ' Piloto Google AI Ultra (até 09/01/2027): @gmail.com pessoal com Ultra, reautentica em 7 dias, Unpaid Terms.');
     const blocoRisco = h('label.n4t-check', { hidden: true }, risco, ' Li o aviso: conta do time é usada por várias pessoas e as regras do fornecedor podem restringir esse uso.');
     const segTipo = segmentos('Forma da conta', [['login_assinatura', 'Assinatura (padrão)'], ['chave_api', 'Chave de API']], tipo, (v) => { tipoManual = true; tipo = v; atualizarVisibilidade(); }, 'tipo-conta');
     const atualizarVisibilidade = () => {

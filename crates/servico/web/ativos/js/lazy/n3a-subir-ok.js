@@ -1,7 +1,7 @@
 // Aprovação direta de subida em conversas/cartões "Esperando teu ok · Subir" e atualização
 // imediata do estado local ao aprovar ou enviar mensagem.
 // Carregado sob demanda por n3a-porti.js, n3a-lembrete.js, n3a-topo-conversa.js e n3a-conversa.js.
-// CSP C-8 / Trusted Types: sem estilo inline nem innerHTML.
+// CSP C-8 / Trusted Types: sem estilo inline nem HTML cru.
 
 import { api, chamar, enc, novaChave, mensagemAmigavel } from '../api.js';
 import { confirmar, avisar } from '../dialogos.js';

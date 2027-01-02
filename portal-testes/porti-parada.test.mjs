@@ -14,7 +14,10 @@ import { instalarDomFalso } from './dom-falso.mjs';
 const desfazerDom = instalarDomFalso();
 const domMod = await import(new URL('../crates/servico/web/ativos/js/dom.js', import.meta.url));
 const estadoMod = await import(new URL('../crates/servico/web/ativos/js/estado.js', import.meta.url));
-const vistasMod = await import(new URL('../crates/servico/web/ativos/js/vistas.js', import.meta.url));
+const vistasMod = {
+  ...(await import(new URL('../crates/servico/web/ativos/js/vistas.js', import.meta.url))),
+  ...(await import(new URL('../crates/servico/web/ativos/js/lazy/vista-porti.js', import.meta.url))),
+};
 const portiMod = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-porti.js', import.meta.url));
 test.after(() => desfazerDom());
 
@@ -380,8 +383,10 @@ describe('Por ti aberto não muda sozinho · casca', () => {
 
   test('reabrir a aba passa pela sub-aba e o "Recarregar" do menu da aba usa o Atualizar', () => {
     const main = readFileSync(new URL('../crates/servico/web/ativos/js/main.js', import.meta.url), 'utf8');
-    assert.match(main, /vistas\.porti\.definirSubvista\(aba\.subvista \|\| vistas\.porti\.subvista\)/);
-    assert.match(main, /vista === 'porti' && vistas\) vistas\.porti\.atualizar\(\)/);
-    assert.match(main, /porti: new VistaPorTi\(\$\('vista-porti'\), \{ aoRecarregar: \(\) => Promise\.allSettled\(\[recarregarPendentes\(\), carregarOrqEstado\(\)\]\) \}\)/);
+    const lazy = readFileSync(new URL('../crates/servico/web/ativos/js/lazy/vistas-lazy.js', import.meta.url), 'utf8');
+    assert.match(main, /inst\.definirSubvista\(aba\.subvista \|\| inst\.subvista\)/);
+    assert.match(main, /if \(vistas && vistas\.porti\) vistas\.porti\.atualizar\(\)/);
+    assert.match(main, /aoRecarregarPorTi: \(\) => Promise\.allSettled\(\[recarregarPendentes\(\), carregarOrqEstado\(\)\]\)/);
+    assert.match(lazy, /new m\.VistaPorTi\(raiz, \{ aoRecarregar: dep\.aoRecarregarPorTi \}\)/);
   });
 });

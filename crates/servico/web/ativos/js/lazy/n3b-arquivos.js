@@ -15,6 +15,8 @@ import {
 } from './n3b-base.js';
 import { abrirVisualizador, tipoDeMidia } from './visualizador.js';
 import { montarBlocoCodigo } from './realce-codigo.js';
+import { renderizarMarkdown, urlHttpSegura } from './markdown-doc.js';
+import { reconciliarLista, atualizarSlot } from './dom-patch.js';
 import {
   seloNuvem, faixaSomenteNuvem, abrirDialogoEnviarNuvem, executarTrazerDisco, executarDesvincularNuvem,
 } from './nuvem-arquivos.js';
@@ -90,8 +92,11 @@ export function tabelaDrive(vc, itens) {
               ['Arquivar na nuvem (liberar espaço)', () => abrirDialogoEnviarNuvem({ area: it.area_id, origem: 'drive', driveArquivoId: it.id, nome: it.nome || it.caminho, liberarLocal: true, aoConcluir: () => vc.carregar('drive', true) })],
             ])
           : [];
+        const subMob = !pasta
+          ? [Number.isFinite(Number(it.tamanho)) ? bytes(num(it.tamanho)) : '', it.atualizado_em ? quando(it.atualizado_em) : ''].filter(Boolean).join(' · ')
+          : (it.atualizado_em ? quando(it.atualizado_em) : '');
         return h('tr', { 'data-drive-item': pasta ? 'pasta' : 'arquivo' },
-          h('td', nome, !pasta && it.versao ? h('span.selo', `v${txt(it.versao)}`) : null, !pasta && it.nuvem ? seloNuvem(it.nuvem) : null, pasta && Number.isFinite(Number(it.itens)) ? h('span.apoio', ` ${it.itens} itens`) : null),
+          h('td', nome, !pasta && it.versao ? h('span.selo', `v${txt(it.versao)}`) : null, !pasta && it.nuvem ? seloNuvem(it.nuvem) : null, pasta && Number.isFinite(Number(it.itens)) ? h('span.apoio', ` ${it.itens} itens`) : null, subMob ? h('span.apoio.n3b-drive-sub', subMob) : null),
           h('td.n3b-col-autor', pasta ? '' : salvoPor(it)),
           h('td.n3b-col-quando', it.atualizado_em ? quando(it.atualizado_em) : ''),
           h('td.num', pasta ? null : menuMais(`Ações de ${txt(it.nome)}`, [
@@ -355,6 +360,74 @@ export async function abrirLixeira(vc) {
   return dlg;
 }
 
+/** Envia um arquivo individual ao Drive (usado pelo botão Enviar e pelo drag-and-drop). */
+export async function enviarArquivoDrive(vc, f) {
+  if (!f) return false;
+  if (f.size > 25 * 1024 * 1024) {
+    avisar(`Arquivo "${txt(f.name)}" maior que 25 MB: envie por outro caminho.`, true);
+    return false;
+  }
+  const caminho = vc.pastaDrive ? `${vc.pastaDrive}/${f.name}` : f.name;
+  if (/^text\/|json|xml|yaml|markdown|csv/.test(f.type) || /\.(md|txt|csv|json|ya?ml|log)$/i.test(f.name)) {
+    await mandar('POST', '/api/orq/drive/arquivo', { caminho, conteudo: await f.text(), nota: 'enviado pelo portal' });
+  } else {
+    const buf = new Uint8Array(await f.arrayBuffer());
+    let bin = '';
+    for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+    await mandar('POST', '/api/v1/drive/envios', { caminho, conteudo_base64: btoa(bin), tipo: f.type, nota: 'enviado pelo portal' });
+  }
+  return true;
+}
+
+/** Zona de arrastar e soltar arquivos no Drive com feedback via classe CSS (zero el.style). */
+export function zonaDropDrive(vc, conteudo) {
+  const aviso = h('div.n3b-drive-drop-aviso', { 'aria-hidden': 'true' }, icone('anexar'), h('span', 'Solte para enviar ao Drive'));
+  const zona = h('div.n3b-drive-drop', conteudo, aviso);
+  if (!podeEscrever()) return zona;
+  let prof = 0;
+  const temArquivos = (e) => {
+    const dt = e && e.dataTransfer;
+    if (!dt) return false;
+    if (dt.types && typeof dt.types.includes === 'function') return dt.types.includes('Files');
+    return Boolean(dt.files && dt.files.length);
+  };
+  zona.addEventListener('dragenter', (e) => {
+    if (!temArquivos(e)) return;
+    e.preventDefault();
+    prof += 1;
+    zona.classList.add('arrastando');
+  });
+  zona.addEventListener('dragover', (e) => {
+    if (!temArquivos(e)) return;
+    e.preventDefault();
+    zona.classList.add('arrastando');
+  });
+  zona.addEventListener('dragleave', () => {
+    prof = Math.max(0, prof - 1);
+    if (prof === 0) zona.classList.remove('arrastando');
+  });
+  zona.addEventListener('drop', async (e) => {
+    prof = 0;
+    zona.classList.remove('arrastando');
+    const arquivos = e && e.dataTransfer && e.dataTransfer.files ? [...e.dataTransfer.files] : [];
+    if (!arquivos.length) return;
+    e.preventDefault();
+    let enviados = 0;
+    try {
+      for (const f of arquivos) {
+        if (await enviarArquivoDrive(vc, f)) enviados += 1;
+      }
+      if (enviados) {
+        avisar(enviados === 1 ? 'Arquivo enviado.' : `${enviados} arquivos enviados.`);
+        await vc.carregar('drive', true);
+      }
+    } catch (err) {
+      avisar(err && err.message ? err.message : 'Não deu pra enviar.', true);
+    }
+  });
+  return zona;
+}
+
 /** Envio do computador (POST /api/orq/drive/arquivo, texto em base64 no corpo JSON). */
 export function botaoEnviar(vc) {
   if (!podeEscrever()) return null;
@@ -363,19 +436,11 @@ export function botaoEnviar(vc) {
   inp.addEventListener('change', async () => {
     const f = inp.files && inp.files[0];
     if (!f) return;
-    if (f.size > 25 * 1024 * 1024) { avisar('Arquivo maior que 25 MB: envie por outro caminho.', true); return; }
     try {
-      const caminho = vc.pastaDrive ? `${vc.pastaDrive}/${f.name}` : f.name;
-      if (/^text\/|json|xml|yaml|markdown|csv/.test(f.type) || /\.(md|txt|csv|json|ya?ml|log)$/i.test(f.name)) {
-        await mandar('POST', '/api/orq/drive/arquivo', { caminho, conteudo: await f.text(), nota: 'enviado pelo portal' });
-      } else {
-        const buf = new Uint8Array(await f.arrayBuffer());
-        let bin = '';
-        for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
-        await mandar('POST', '/api/v1/drive/envios', { caminho, conteudo_base64: btoa(bin), tipo: f.type, nota: 'enviado pelo portal' });
+      if (await enviarArquivoDrive(vc, f)) {
+        avisar('Arquivo enviado.');
+        await vc.carregar('drive', true);
       }
-      avisar('Arquivo enviado.');
-      await vc.carregar('drive', true);
     } catch (e) { avisar(e.message, true); }
     inp.value = '';
   });
@@ -460,74 +525,115 @@ export function partesComLigacoes(texto, existe) {
 
 const norm = (x) => txt(x).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 
-/** Leitor da página: blocos (## título, cercas de código, - item, parágrafo) com ligações e M-73 por trecho. */
+/** Leitor da página: alinhado ao renderizarMarkdown (markdown-doc.js), com [[wikilinks]] e M-73. */
 export function corpoDaPagina(conteudo, existe, aoAbrir) {
-  const raiz = h('div.n3b-wiki-texto');
-  let lista = null;
-  const emitirTrecho = (el, txtTrecho) => {
+  const fonte = String(conteudo || '');
+  let tokPrefixo = 'WIKILNKQ';
+  while (fonte.includes(tokPrefixo)) tokPrefixo += 'Z';
+  const tokens = [];
+  // Troca [[...]] fora de cercas e código inline por marcador alfanumérico antes do parser Markdown
+  // (evita que revelarEm quebre [[alvo]] com caracteres ocultos M-73 antes de virar botão).
+  const prepararLinha = (linha) => {
+    let out = '';
     let i = 0;
-    let buf = '';
-    const flush = () => {
-      if (!buf) return;
-      const sp = h('span');
-      revelarEm(sp, buf);
-      el.append(sp);
-      buf = '';
-    };
-    while (i < txtTrecho.length) {
-      if (txtTrecho[i] === '`') {
-        const fim = txtTrecho.indexOf('`', i + 1);
-        if (fim > i + 1) {
-          flush();
-          const c = h('code');
-          revelarEm(c, txtTrecho.slice(i + 1, fim));
-          el.append(c);
-          i = fim + 1;
+    while (i < linha.length) {
+      if (linha[i] === '`') {
+        let len = 1;
+        while (linha[i + len] === '`') len += 1;
+        const fecha = linha.indexOf('`'.repeat(len), i + len);
+        if (fecha > i) {
+          out += linha.slice(i, fecha + len);
+          i = fecha + len;
           continue;
         }
       }
-      buf += txtTrecho[i];
-      i++;
-    }
-    flush();
-  };
-  const montar = (el, txtLinha) => {
-    for (const p of partesComLigacoes(txtLinha, existe)) {
-      if (p.t != null) emitirTrecho(el, p.t);
-      else {
-        const b = h(`button.n3b-wiki-link${p.ok ? '' : '.quebrado'}`, { type: 'button', 'data-wiki-link': p.link, title: p.ok ? `Abrir ${textoRevelado(p.link)}` : `Página "${textoRevelado(p.link)}" não existe` });
-        revelarEm(b, p.rot);
-        if (p.ok) b.addEventListener('click', () => aoAbrir(p.link));
-        el.append(b);
+      if (linha[i] === '[' && linha[i + 1] === '[') {
+        const fecha = linha.indexOf(']]', i + 2);
+        if (fecha > i + 2 && fecha - (i + 2) <= 200) {
+          const bruto = linha.slice(i + 2, fecha);
+          if (!bruto.includes('\n')) {
+            const idx = tokens.length;
+            const sep = bruto.indexOf('|');
+            const alvo = (sep >= 0 ? bruto.slice(0, sep) : bruto).trim();
+            const rot = (sep >= 0 ? bruto.slice(sep + 1) : alvo).trim();
+            tokens.push({ link: alvo, rot, ok: Boolean(existe(alvo)) });
+            out += `${tokPrefixo}${idx}Q`;
+            i = fecha + 2;
+            continue;
+          }
+        }
       }
+      out += linha[i];
+      i += 1;
     }
-    return el;
+    return out;
   };
-  const linhas = String(conteudo || '').replace(/\r\n?/g, '\n').split('\n');
-  for (let i = 0; i < linhas.length; i++) {
-    const linha = linhas[i];
-    const mf = /^\s{0,3}(`{3,}|~{3,})\s*([^`\s]*)\s*$/.exec(linha);
+  const linhas = fonte.replace(/\r\n?/g, '\n').split('\n');
+  let cercaAtiva = '';
+  const preparado = linhas.map((linha) => {
+    const mf = /^\s{0,3}(`{3,}|~{3,})/.exec(linha);
     if (mf) {
-      lista = null;
-      const cerca = mf[1];
-      const lang = mf[2] || '';
-      const corpo = [];
-      i++;
-      while (i < linhas.length) {
-        const t = linhas[i].trim();
-        if (t.startsWith(cerca[0].repeat(cerca.length)) && t.replace(/[`~]/g, '') === '') break;
-        corpo.push(linhas[i]);
-        i++;
+      if (!cercaAtiva) { cercaAtiva = mf[1]; return linha; }
+      const limpo = linha.trim();
+      if (limpo.startsWith(cercaAtiva[0].repeat(cercaAtiva.length)) && limpo.replace(/[`~]/g, '') === '') {
+        cercaAtiva = '';
       }
-      raiz.append(montarBlocoCodigo(corpo.join('\n'), { lang }).el);
-      continue;
+      return linha;
     }
-    if (/^#{1,3}\s/.test(linha)) { lista = null; raiz.append(montar(h('h3'), linha.replace(/^#{1,3}\s+/, ''))); } else if (/^\s*[-*]\s/.test(linha)) {
-      if (!lista) { lista = h('ul'); raiz.append(lista); }
-      lista.append(montar(h('li'), linha.replace(/^\s*[-*]\s+/, '')));
-    } else if (linha.trim()) { lista = null; raiz.append(montar(h('p'), linha)); } else lista = null;
-  }
-  return raiz;
+    return cercaAtiva ? linha : prepararLinha(linha);
+  }).join('\n');
+
+  const md = renderizarMarkdown(preparado, { maxBytes: 512 * 1024, maxNos: 4000, maxProf: 16 });
+  const reTok = tokens.length ? new RegExp(`${tokPrefixo}(\\d+)Q`, 'g') : null;
+  const transformar = (pai) => {
+    let mudou = false;
+    const novos = [];
+    for (const no of [...pai.childNodes]) {
+      if (no.nodeType === 1) {
+        const tag = no.tagName;
+        if (tag !== 'CODE' && tag !== 'PRE' && tag !== 'BUTTON') {
+          if (tag === 'H1' || tag === 'H2') {
+            const h3 = h('h3');
+            if (no.id) h3.id = no.id;
+            while (no.firstChild) h3.append(no.firstChild);
+            transformar(h3);
+            novos.push(h3);
+            mudou = true;
+            continue;
+          }
+          transformar(no);
+        }
+        novos.push(no);
+      } else if (reTok && no.nodeType === 3) {
+        const val = no.data !== undefined ? no.data : no.textContent;
+        reTok.lastIndex = 0;
+        if (!reTok.test(val)) { novos.push(no); continue; }
+        reTok.lastIndex = 0;
+        let ult = 0;
+        let m;
+        while ((m = reTok.exec(val))) {
+          if (m.index > ult) novos.push(document.createTextNode(val.slice(ult, m.index)));
+          const p = tokens[Number(m[1])];
+          const b = h(`button.n3b-wiki-link${p.ok ? '' : '.quebrado'}`, {
+            type: 'button',
+            'data-wiki-link': p.link,
+            title: p.ok ? `Abrir ${textoRevelado(p.link)}` : `Página "${textoRevelado(p.link)}" não existe`,
+          });
+          revelarEm(b, p.rot);
+          if (p.ok) b.addEventListener('click', () => aoAbrir(p.link));
+          novos.push(b);
+          ult = reTok.lastIndex;
+        }
+        if (ult < val.length) novos.push(document.createTextNode(val.slice(ult)));
+        mudou = true;
+      } else {
+        novos.push(no);
+      }
+    }
+    if (mudou) pai.replaceChildren(...novos);
+  };
+  transformar(md.el);
+  return h('div.n3b-wiki-texto', md.el);
 }
 
 export function cartaoPagina(vc, pg) {
@@ -545,11 +651,30 @@ export function cartaoPagina(vc, pg) {
       Number.isFinite(nFontes) ? h('span', `${nFontes} fontes`) : null));
 }
 
+function juntarIndiceWiki(vc) {
+  const mapa = new Map();
+  const adicionar = (arr) => {
+    for (const p of Array.isArray(arr) ? arr : []) {
+      if (!p || typeof p !== 'object') continue;
+      const k = txt(p.caminho) || (p.id != null ? `id:${p.id}` : '') || norm(p.slug) || norm(p.titulo);
+      if (k && !mapa.has(k)) mapa.set(k, p);
+    }
+  };
+  adicionar(vc && vc.wikiIndice);
+  adicionar(vc && vc.wikiPaginas);
+  return [...mapa.values()];
+}
+
 export async function abrirPagina(vc, pgOuTitulo) {
   garantirCss('arquivos');
-  const todas = vc.wikiPaginas || [];
+  let todas = juntarIndiceWiki(vc);
   const achar = (alvo) => todas.find((p) => txt(p.caminho) === alvo || String(p.id) === alvo || norm(p.titulo) === norm(alvo) || norm(p.slug) === norm(alvo) || (Array.isArray(p.aliases) && p.aliases.some((a) => norm(a) === norm(alvo))));
-  const pg = typeof pgOuTitulo === 'string' ? achar(pgOuTitulo) : pgOuTitulo;
+  let pg = typeof pgOuTitulo === 'string' ? achar(pgOuTitulo) : pgOuTitulo;
+  if (!pg && typeof pgOuTitulo === 'string' && vc && typeof vc.garantirIndiceWiki === 'function' && (!vc.wikiIndice || !vc.wikiIndice.length)) {
+    await vc.garantirIndiceWiki();
+    todas = juntarIndiceWiki(vc);
+    pg = achar(pgOuTitulo);
+  }
   if (!pg) { avisar('Página não encontrada.', true); return; }
   const leitor = h('div.n3b-wiki-leitor', h('p.apoio', 'Carregando…'));
   const lado = h('aside.n3b-wiki-lado', { 'aria-label': 'Ligações e fontes' });
@@ -743,8 +868,11 @@ export function atividadesMemoria(paginas = [], revisoes = [], limite = 6) {
 export function feedMemoria(vc, paginas = [], revisoes = []) {
   const itens = atividadesMemoria(paginas, revisoes, 6);
   if (!itens.length) return null;
-  return h('section.n3b-mem-feed', { 'aria-label': 'Agora na memória' },
-    h('div.n3b-mem-cab', h('span.led.estado-rodando', { 'aria-hidden': 'true' }), h('strong', 'Agora na memória')),
+  const ult = itens[0];
+  const resumoUlt = h('span.apoio.n3b-mem-resumo');
+  revelarEm(resumoUlt, `última: ${ult.quem ? `@${ult.quem}` : 'equipe'} ${ult.acao} ${ult.titulo}`);
+  return h('details.n3b-mem-feed', { 'aria-label': 'Agora na memória' },
+    h('summary.n3b-mem-cab', h('span.led.estado-rodando', { 'aria-hidden': 'true' }), h('strong', 'Agora na memória'), resumoUlt, h('span.apoio.n3b-mem-quando', quando(ult.ts))),
     h('ul.n3b-mem-lista', itens.map((it) => {
       const bt = h('button.n3b-wiki-link.n3b-mem-alvo', { type: 'button' });
       revelarEm(bt, it.titulo);
@@ -1033,12 +1161,15 @@ export function renderFontes(vc, fontes) {
     podeEscrever() ? h('div.n3b-barra', botao('Adicionar fonte', { classe: 'pequeno', icone: 'novo' }, () => adicionarFonte(vc))) : null,
     fontes.length ? h('div.n3b-tabela-wrap', h('table.n3b-tabela',
       h('thead', h('tr', h('th', 'Fonte'), h('th', 'Tipo'), h('th.num', 'Páginas'), h('th', 'Lida'), h('th', h('span.so-leitor', 'Ações')))),
-      h('tbody', fontes.map((f) => h('tr', { 'data-fonte-id': txt(f.id) },
-        h('td', T(f.titulo || f.caminho)),
-        h('td', h('span.selo', txt(ler(f, 'tipo', 'origem'), '—'))),
-        h('td.num', String(num(ler(f, 'paginas', 'citada_em')))),
-        h('td', f.lida_em ? quando(f.lida_em) : '—'),
-        h('td', podeEscrever() ? botao('Ler de novo', { classe: 'fantasma pequeno' }, () => pedidoNaCaixa(`Ler de novo a fonte da Wiki "${txt(f.titulo || f.caminho)}" e propor na Revisão o que mudou.`)) : null)))))) : h('p.apoio', 'Nenhuma fonte vinculada.'));
+      h('tbody', fontes.map((f) => {
+        const href = urlHttpSegura(txt(ler(f, 'url_origem', 'url')));
+        return h('tr', { 'data-fonte-id': txt(f.id) },
+          h('td', href ? h('a.n3b-wiki-link', { href, target: '_blank', rel: 'noopener noreferrer' }, T(f.titulo || f.caminho)) : T(f.titulo || f.caminho)),
+          h('td', h('span.selo', txt(ler(f, 'tipo', 'origem'), '—'))),
+          h('td.num', String(num(ler(f, 'paginas', 'citada_em')))),
+          h('td', f.lida_em ? quando(f.lida_em) : '—'),
+          h('td', podeEscrever() ? botao('Ler de novo', { classe: 'fantasma pequeno' }, () => pedidoNaCaixa(`Ler de novo a fonte da Wiki "${txt(f.titulo || f.caminho)}" e propor na Revisão o que mudou.`)) : null));
+      })))) : h('p.apoio', 'Nenhuma fonte vinculada.'));
 }
 
 const SLUGS_ROTINA_WIKI = new Set([
@@ -1179,30 +1310,81 @@ export function filtrarMidia(itens, tipo, busca) {
 export function gradeMidia(vc, itens) {
   garantirCss('arquivos');
   const u = vc.n3bMidia || (vc.n3bMidia = { tipo: 'tudo', busca: '' });
-  const todas = itens.filter((it) => tipoMidia(it));
-  const cont = Object.fromEntries(TIPOS_MIDIA.map(([id]) => [id, id === 'tudo' ? todas.length : todas.filter((x) => tipoMidia(x) === id).length]));
-  const vis = filtrarMidia(itens, u.tipo, u.busca);
-  const busca = campoTexto({ type: 'search', placeholder: 'Buscar por nome, @agente ou #conversa', 'aria-label': 'Buscar mídia', value: u.busca });
-  let tmr = null;
-  busca.addEventListener('input', () => { clearTimeout(tmr); tmr = setTimeout(() => { u.busca = busca.value; vc.render(); }, 200); });
-  return h('div.n3b-corpo',
-    h('div.n3b-barra', segmentado('Tipo de mídia', TIPOS_MIDIA.map(([id, rot]) => [id, rot, cont[id]]), u.tipo, (t) => { u.tipo = t; vc.render(); }), busca),
-    vis.length ? h('div.mid-grade', vis.map((it, i) => {
-      const tm = tipoMidia(it);
-      const b = h('button.mid-cartao', { type: 'button', 'data-midia-id': txt(it.id), 'aria-label': `Abrir ${txt(it.nome)}` },
-        h(`div.mid-mini.t-${tm}`, tm === 'imagem' ? h('img', { src: urlMiniatura(it, 256), alt: '', loading: 'lazy', decoding: 'async' }) : icone(tm === 'pdf' ? 'arquivo' : tm)),
-        h('span.mid-nome', T(it.nome)),
-        h('span.apoio.mid-meta', `${tm} · ${bytes(num(it.tamanho))}${it.atualizado_em ? ` · ${quando(it.atualizado_em)}` : ''}`));
-      b.addEventListener('click', () => verMidia(vis, i));
-      const conv = ler(it, 'conversa_id');
-      const a = autorDe(it);
-      let chip = null;
-      if (conv) {
-        chip = h('button.n3b-chip-bt', { type: 'button', 'data-abrir-sessao': txt(conv) }, a.func ? avatarDe(a.func, 'livre', 'pp') : null, `conversa #${txt(conv)}`);
-        chip.addEventListener('click', () => abrirConversa(conv, chip));
+  const criarCardMidia = (it) => {
+    const tm = tipoMidia(it);
+    const b = h('button.mid-cartao', { type: 'button', 'data-midia-id': txt(it.id), 'aria-label': `Abrir ${txt(it.nome)}` },
+      h(`div.mid-mini.t-${tm}`, tm === 'imagem' ? h('img', { src: urlMiniatura(it, 256), alt: '', loading: 'lazy', decoding: 'async' }) : icone(tm === 'pdf' ? 'arquivo' : tm)),
+      h('span.mid-nome', T(it.nome)),
+      h('span.apoio.mid-meta', `${tm} · ${bytes(num(it.tamanho))}${it.atualizado_em ? ` · ${quando(it.atualizado_em)}` : ''}`));
+    const el = h('div.mid-item', b);
+    el._midiaVis = [];
+    el._midiaIdx = 0;
+    b.addEventListener('click', () => verMidia(el._midiaVis, el._midiaIdx));
+    const conv = ler(it, 'conversa_id');
+    const a = autorDe(it);
+    if (conv) {
+      const chip = h('button.n3b-chip-bt', { type: 'button', 'data-abrir-sessao': txt(conv) }, a.func ? avatarDe(a.func, 'livre', 'pp') : null, `conversa #${txt(conv)}`);
+      chip.addEventListener('click', () => abrirConversa(conv, chip));
+      el.append(chip);
+    }
+    return el;
+  };
+  let casca = vc._midiaCasca;
+  if (!casca) {
+    const pastaInfo = h('p.apoio.n3b-mid-pasta');
+    const segSlot = h('div.n3b-mid-seg-slot');
+    const busca = campoTexto({ type: 'search', placeholder: 'Buscar por nome, @agente ou #conversa', 'aria-label': 'Buscar mídia', value: u.busca });
+    const grade = h('div.mid-grade');
+    const vazioTit = h('h2');
+    const vazio = h('div.n3b-vazio', vazioTit, h('p.apoio', 'Imagens, vídeos, áudios e PDFs salvos no Drive aparecem aqui.'));
+    const raiz = h('div.n3b-corpo', pastaInfo, h('div.n3b-barra', segSlot, busca), grade, vazio);
+    let tmr = null;
+    casca = { raiz, pastaInfo, segSlot, busca, grade, vazio, vazioTit, itensAtuais: itens, atualizar: null };
+    casca.atualizar = (novosItens) => {
+      if (novosItens !== undefined) casca.itensAtuais = novosItens;
+      const listaAtual = Array.isArray(casca.itensAtuais) ? casca.itensAtuais : [];
+      const pastaAtual = txt(vc.pastaDrive).replace(/^\/+|\/+$/g, '');
+      casca.pastaInfo.textContent = pastaAtual ? `Pasta atual: /${pastaAtual}` : 'Pasta atual: / (raiz do Drive)';
+      const todas = listaAtual.filter((it) => tipoMidia(it));
+      const cont = Object.fromEntries(TIPOS_MIDIA.map(([id]) => [id, id === 'tudo' ? todas.length : todas.filter((x) => tipoMidia(x) === id).length]));
+      const assinSeg = `${u.tipo}|${TIPOS_MIDIA.map(([id]) => cont[id]).join(',')}`;
+      atualizarSlot(casca.segSlot, assinSeg, (slot) => {
+        limpar(slot, segmentado('Tipo de mídia', TIPOS_MIDIA.map(([id, rot]) => [id, rot, cont[id]]), u.tipo, (t) => {
+          u.tipo = t;
+          casca.atualizar();
+        }));
+      });
+      if (typeof document === 'undefined' || document.activeElement !== casca.busca) {
+        casca.busca.value = u.busca;
       }
-      return h('div.mid-item', b, chip);
-    })) : h('div.n3b-vazio', h('h2', u.tipo !== 'tudo' || u.busca ? 'Nada com esse filtro' : 'Nenhuma mídia ainda'), h('p.apoio', 'Imagens, vídeos, áudios e PDFs salvos no Drive aparecem aqui.')));
+      const vis = filtrarMidia(listaAtual, u.tipo, u.busca);
+      casca.grade.hidden = vis.length === 0;
+      casca.vazio.hidden = vis.length > 0;
+      casca.vazioTit.textContent = u.tipo !== 'tudo' || u.busca ? 'Nada com esse filtro' : 'Nenhuma mídia ainda';
+      reconciliarLista(
+        casca.grade,
+        vis,
+        (it, i) => txt(it.id || it.caminho || it.nome || i),
+        criarCardMidia,
+        (el, it, i) => {
+          el._midiaVis = vis;
+          el._midiaIdx = i;
+          const bt = el.querySelector && el.querySelector('button.mid-cartao');
+          if (bt) bt.setAttribute('aria-label', `Abrir ${txt(it.nome)}`);
+        },
+      );
+    };
+    busca.addEventListener('input', () => {
+      clearTimeout(tmr);
+      tmr = setTimeout(() => {
+        u.busca = busca.value;
+        casca.atualizar();
+      }, 200);
+    });
+    vc._midiaCasca = casca;
+  }
+  casca.atualizar(itens);
+  return casca.raiz;
 }
 
 /** Visualizador de mídia do Drive: o módulo comum (setas, zoom, espaço, Baixar), com miniatura e faixa. */

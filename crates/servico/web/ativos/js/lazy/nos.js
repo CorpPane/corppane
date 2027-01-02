@@ -8,6 +8,7 @@ import { blocoErro } from '../conversa.js';
 import { esqueleto, estadoVazio } from '../vistas.js';
 import { ROTULO_CONEXAO, txt, tempoRelativo, bytes, grupos4, dataHora } from '../util.js';
 import { historico7d } from './n3b-maquinas.js';
+import { capturarDetalhesAbertos, restaurarDetalhesAbertos } from './dom-patch.js';
 
 /**
  * Erro do PUT /nos/{no}/autorizados. WIRE-1b-b2: 403 `no.isolamento_usuario_so` (o usuário do SO fixado
@@ -103,6 +104,9 @@ export class VistaNos {
     this.subvista = 'maquinas';
     this.resultados = new Map(); // no → resultado de sondar
     this.errosTentativa = new Map();
+    this.histEls = new Map(); // no → <details.n3b-hist7> preservado entre SSE
+    this.tiqueId = null;
+    this.desligar = [];
     this.corpo = h('div.lista');
     this.btParear = botao('Parear máquina', { classe: 'primario', icone: 'novo', 'data-acao': 'parear' }, () => this.parear());
     this.abas = new Map();
@@ -129,15 +133,47 @@ export class VistaNos {
         this.corpo,
       );
     }
-    ouvir('nos-lista', () => this.render());
+    this.desligar.push(ouvir('nos-lista', () => this.render()));
     // W-95: sair / 401 apaga sondagens e erros de pareamento da pessoa anterior.
-    ouvir('estado-limpo', () => {
+    this.desligar.push(ouvir('estado-limpo', () => {
+      this.pararTique();
       this.resultados.clear();
       this.errosTentativa.clear();
+      this.histEls.clear();
       limpar(this.corpo);
-    });
-    const tiqueId = setInterval(() => this.tique(), 1000);
-    if (tiqueId && typeof tiqueId.unref === 'function') tiqueId.unref();
+    }));
+  }
+
+  garantirTique() {
+    const c = estado.codigoPareamento;
+    if (!c || !c.codigo) {
+      this.pararTique();
+      return;
+    }
+    const s = Math.floor((Date.parse(c.expira_em) - Date.now()) / 1000);
+    if (s <= 0) {
+      this.pararTique();
+      return;
+    }
+    if (this.tiqueId) return;
+    this.tiqueId = setInterval(() => this.tique(), 1000);
+    if (this.tiqueId && typeof this.tiqueId.unref === 'function') this.tiqueId.unref();
+  }
+
+  pararTique() {
+    if (this.tiqueId) clearInterval(this.tiqueId);
+    this.tiqueId = null;
+  }
+
+  ocultar() {
+    this.pararTique();
+  }
+
+  destruir() {
+    this.pararTique();
+    for (const d of this.desligar) d();
+    this.desligar = [];
+    this.histEls.clear();
   }
 
   definirSubvista(id) {
@@ -151,10 +187,14 @@ export class VistaNos {
 
   tique() {
     const c = estado.codigoPareamento;
-    if (!c || !this.elValidade) return;
+    if (!c || !c.codigo || !this.elValidade || (this.raiz && this.raiz.isConnected === false)) {
+      this.pararTique();
+      return;
+    }
     const s = Math.floor((Date.parse(c.expira_em) - Date.now()) / 1000);
     if (s <= 0) {
       this.elValidade.textContent = 'Código vencido. Gere outro.';
+      this.pararTique();
       return;
     }
     this.elValidade.textContent = `Válido por ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
@@ -218,14 +258,22 @@ export class VistaNos {
         h('p.apoio', 'O código é de uso único. Quando a máquina se conectar, a impressão digital aparece aqui para você conferir.'),
       ));
       this.tique();
+      this.garantirTique();
+    } else {
+      this.elValidade = null;
+      this.pararTique();
     }
     for (const t of estado.pareamentos) partes.push(this.cartaoTentativa(t));
     if (!estado.nos.length) {
       partes.push(estadoVazio('nos-vazio', 'Nenhuma máquina pareada', 'Pareie a máquina onde o motor roda para abrir conversas nela.',
         botao('Parear máquina', { classe: 'primario' }, () => this.parear())));
     }
+    const ativosIds = new Set(estado.nos.map((n) => n && n.no).filter(Boolean));
+    for (const k of this.histEls.keys()) if (!ativosIds.has(k)) this.histEls.delete(k);
+    const abertosDet = capturarDetalhesAbertos(this.corpo);
     for (const no of estado.nos) partes.push(this.cartaoNo(no));
     limpar(this.corpo, ...partes);
+    restaurarDetalhesAbertos(this.corpo, abertosDet);
   }
 
   cartaoTentativa(t) {
@@ -275,50 +323,84 @@ export class VistaNos {
   cartaoNo(no) {
     const meu = souDonoOuAutorizado(no);
     const podeGerir = no.dono === (estado.eu && estado.eu.pessoa) || souAdmin();
+    const ehDono = no.dono === (estado.eu && estado.eu.pessoa);
     const st = txt(no.estado_conexao, 'desconectado');
-    const partes = [
-      h('div.no-cab',
+    const conectado = st === 'conectado';
+    const e = meu && no.ultimo_estado && typeof no.ultimo_estado === 'object' ? no.ultimo_estado : null;
+    const resumoBits = [];
+    if (e && e.carga && Number.isFinite(e.carga.cpu_pct)) resumoBits.push(`CPU ${Math.round(e.carga.cpu_pct)}%`);
+    if (e && Number.isFinite(e.sessoes_abertas)) resumoBits.push(`${e.sessoes_abertas} sess.`);
+    if (no.versao_motor) resumoBits.push(`v${txt(no.versao_motor)}`);
+    if (no.ultimo_sinal_em) resumoBits.push(tempoRelativo(no.ultimo_sinal_em));
+
+    const acoesMais = [];
+    let selAg = null;
+    if (meu) {
+      const agentes = e && Array.isArray(e.agentes) ? e.agentes.filter((a) => a && a.instalado) : [];
+      if (agentes.length) {
+        selAg = h('select.campo', { 'aria-label': 'Agente para sondar' }, agentes.map((a) => h('option', { value: a.agente }, txt(a.agente))));
+        acoesMais.push(selAg);
+      }
+      acoesMais.push(
+        botao('Sondar agente', { classe: 'fantasma pequeno', disabled: !conectado || !agentes.length, 'data-acao': 'sondar' }, (ev) => this.sondar(no, selAg ? selAg.value : '', ev.currentTarget)),
+        botao('Atualizar estado', { classe: 'fantasma pequeno', disabled: !conectado }, (ev) => this.estadoAoVivo(no, ev.currentTarget)),
+      );
+    }
+    if (podeGerir) {
+      if (ehDono) acoesMais.push(botao('Áreas', { classe: 'fantasma pequeno', 'data-acao': 'areas-no' }, () => this.dialogoAreas(no)));
+      acoesMais.push(
+        botao('Renomear', { classe: 'fantasma pequeno', 'data-acao': 'renomear' }, () => this.dialogoRenomear(no)),
+        botao('Autorizar usuário', { classe: 'fantasma pequeno', 'data-acao': 'autorizados' }, () => this.dialogoAutorizados(no)),
+      );
+      if (st !== 'revogado') acoesMais.push(botao('Revogar máquina', { classe: 'perigo pequeno', 'data-acao': 'revogar' }, () => this.revogar(no)));
+    }
+
+    const menuMais = acoesMais.length
+      ? h('details.cx-mais-menu', { 'data-detalhe-chave': `no-menu:${no.no}` },
+        h('summary', { 'aria-label': `Mais ações para ${nomeDoNo(no)}`, title: 'Mais ações' }, '⋯'),
+        h('div.cx-mais-corpo', ...acoesMais))
+      : null;
+
+    const cabLinha = h('div.cx-card-topo',
+      h('div.cx-card-id',
+        h('span', { classe: `led estado-${st}`, 'aria-hidden': 'true' }),
         h('h2', nomeDoNo(no)),
-        h('span.cs-estado', h('span', { classe: `led estado-${st}`, 'aria-hidden': 'true' }), ' ', ROTULO_CONEXAO[st] || st),
-        rotuloRelacao(no)),
-      h('div.no-meta',
-        h('span.mono', txt(no.no)),
-        no.nome && no.maquina ? h('span', { 'data-hostname': '' }, `hostname ${txt(no.maquina)}`) : null,
-        no.versao_motor ? h('span', `motor ${txt(no.versao_motor)}`) : null,
-        no.ultimo_sinal_em ? h('span', `último sinal ${tempoRelativo(no.ultimo_sinal_em)}`) : null,
-        h('span', `dono: ${txt(no.dono, '—')}`),
-        linhaAutorizados(no)),
-    ];
+        h('span.cs-estado.apoio', ROTULO_CONEXAO[st] || st),
+        rotuloRelacao(no),
+        resumoBits.length ? h('span.cx-card-resumo', resumoBits.join(' · ')) : null),
+      h('div.cx-card-dir',
+        meu ? botao('Abrir conversa', { classe: 'primario pequeno', disabled: !conectado, 'data-acao': 'abrir-no', title: 'Abrir conversa nesta máquina' }, (ev) => this.aoNovaSessao && this.aoNovaSessao(ev.currentTarget, no.no)) : null,
+        menuMais),
+    );
+
+    const partes = [cabLinha];
     if (st === 'versao_incompativel') {
       partes.push(h('div.faixa.erro', { role: 'status' }, h('span.faixa-tit', 'Versão incompatível'), h('span', 'A máquina e o servidor não têm versão do contrato em comum. Nenhum comando é enviado até ela reconectar com versão compatível.')));
     }
+    const metaNo = h('div.no-meta',
+      h('span.mono', txt(no.no)),
+      no.nome && no.maquina ? h('span', { 'data-hostname': '' }, `hostname ${txt(no.maquina)}`) : null,
+      no.versao_motor ? h('span', `motor ${txt(no.versao_motor)}`) : null,
+      no.ultimo_sinal_em ? h('span', `último sinal ${tempoRelativo(no.ultimo_sinal_em)}`) : null,
+      h('span', `dono: ${txt(no.dono, '—')}`),
+      linhaAutorizados(no));
     if (meu) {
-      const e = no.ultimo_estado && typeof no.ultimo_estado === 'object' ? no.ultimo_estado : null;
-      if (e) partes.push(detalheEstado(e));
-      else partes.push(h('p.apoio', 'Sem retrato de estado ainda.'));
-      const agentes = e && Array.isArray(e.agentes) ? e.agentes.filter((a) => a && a.instalado) : [];
-      const selAg = h('select.campo', { 'aria-label': 'Agente para sondar' }, agentes.map((a) => h('option', { value: a.agente }, txt(a.agente))));
       const res = this.resultados.get(no.no);
-      const conectado = st === 'conectado';
-      partes.push(h('div.acoes',
-        agentes.length ? selAg : null,
-        botao('Sondar agente', { classe: 'pequeno', disabled: !conectado || !agentes.length, 'data-acao': 'sondar' }, (ev) => this.sondar(no, selAg.value, ev.currentTarget)),
-        botao('Abrir conversa nesta máquina', { classe: 'primario pequeno', disabled: !conectado, 'data-acao': 'abrir-no' }, (ev) => this.aoNovaSessao && this.aoNovaSessao(ev.currentTarget, no.no)),
-        botao('Atualizar estado', { classe: 'pequeno', disabled: !conectado }, (ev) => this.estadoAoVivo(no, ev.currentTarget)),
-      ));
       if (res) partes.push(res);
-      partes.push(historico7d(no));
+      let hist = this.histEls ? this.histEls.get(no.no) : null;
+      if (!hist) {
+        hist = historico7d(no);
+        if (this.histEls) this.histEls.set(no.no, hist);
+      }
+      partes.push(h('details.cx-detalhes', { 'data-detalhe-chave': `no-det:${no.no}` },
+        h('summary', 'Detalhes'),
+        h('div.cx-detalhes-corpo',
+          metaNo,
+          e ? detalheEstado(e) : h('p.apoio', 'Sem retrato de estado ainda.'),
+          hist)));
     } else {
+      partes.push(metaNo);
       partes.push(h('div.nota', { role: 'note' }, `Você não é dono desta máquina nem consta em autorizados. Detalhes, sondagem de agentes e abertura de conversas ficam indisponíveis${souAdmin() ? ', mesmo para administrador' : ''} (S-22).`));
-    }
-    const ehDono = no.dono === (estado.eu && estado.eu.pessoa);
-    if (podeGerir) {
-      partes.push(h('div.acoes',
-        ehDono ? botao('Áreas', { classe: 'pequeno', 'data-acao': 'areas-no' }, () => this.dialogoAreas(no)) : null,
-        botao('Renomear', { classe: 'pequeno', 'data-acao': 'renomear' }, () => this.dialogoRenomear(no)),
-        botao('Autorizar usuário', { classe: 'pequeno', 'data-acao': 'autorizados' }, () => this.dialogoAutorizados(no)),
-        st !== 'revogado' ? botao('Revogar máquina', { classe: 'perigo pequeno', 'data-acao': 'revogar' }, () => this.revogar(no)) : null,
-      ));
     }
     return h('article.cartao.cartao-no.cx-maq', { 'data-no': no.no, 'aria-label': `Máquina ${nomeDoNo(no)}` }, ...partes);
   }
@@ -685,10 +767,22 @@ function detalheEstado(e) {
 }
 
 function copiar(texto, bt) {
+  const original = bt && bt.dataset && bt.dataset.rotuloOrig ? bt.dataset.rotuloOrig : (bt ? bt.textContent : 'Copiar');
+  if (bt && bt.dataset && !bt.dataset.rotuloOrig) bt.dataset.rotuloOrig = original;
+  const marcar = (msg, ok) => {
+    if (!bt) return;
+    bt.textContent = msg;
+    if (ok && typeof bt.setAttribute === 'function') bt.setAttribute('data-copiado', '1');
+    const t = setTimeout(() => {
+      bt.textContent = original;
+      if (typeof bt.removeAttribute === 'function') bt.removeAttribute('data-copiado');
+    }, 1500);
+    if (t && typeof t.unref === 'function') t.unref();
+  };
   try {
     const p = navigator.clipboard && navigator.clipboard.writeText(texto);
-    if (p && p.then) p.then(() => (bt.textContent = 'Copiado'), () => (bt.textContent = 'Não copiou'));
+    if (p && p.then) p.then(() => marcar('Copiado', true), () => marcar('Não copiou', false));
   } catch {
-    bt.textContent = 'Não copiou';
+    marcar('Não copiou', false);
   }
 }

@@ -362,6 +362,7 @@ export class PainelFiltrosRevisao {
     carregarCssN4();
     this.aoMudar = aoMudar;
     this.abaFluxo = 'todos';
+    this.filtroEstado = 'todas';
     this.busca = '';
     this.teste = { fluxo: 'ssh', operacao: 'executar', alvo: '', funcionario_id: '', texto: '', fora_da_pasta: false, resultado: null, erro: '' };
     this.rec = new Recurso((s) => ler(ROTA, s).then((x) => x.dados), { aoMudar });
@@ -425,6 +426,9 @@ export class PainelFiltrosRevisao {
         const q = this.busca.trim().toLowerCase();
         const visiveis = regras.filter((r) => {
           if (this.abaFluxo !== 'todos' && r.fluxo !== this.abaFluxo) return false;
+          if (this.filtroEstado === 'ativas' && r.ativa === false) return false;
+          if (this.filtroEstado === 'pausadas' && r.ativa !== false) return false;
+          if (this.filtroEstado === 'portao2' && !r.permitir_privilegiado && !r.permitir_fora_da_pasta) return false;
           if (!q) return true;
           return [r.nome, r.padrao, r.alvo, r.observacao, rotuloAlvoRegra(r, opcoes), rotuloFuncionarioRegra(r, opcoes)]
             .some((x) => txt(x).toLowerCase().includes(q));
@@ -451,8 +455,23 @@ export class PainelFiltrosRevisao {
       });
       inBusca.addEventListener('input', () => { this.busca = inBusca.value; desenharLista(); });
 
-      const presetsEl = podeEditar ? h('section.cartao.cfg-bloco', { 'aria-label': 'Atalhos seguros' },
-        h('h2', 'Atalhos rápidos (seguros, Portão 2 continua protegido)'),
+      const filtrosEstadoEl = h('div.acoes', { role: 'group', 'aria-label': 'Filtrar por estado' },
+        [['todas', 'Todas'], ['ativas', 'Ativas'], ['pausadas', 'Pausadas'], ['portao2', 'Portão 2 liberado']].map(([id, rot]) => {
+          const bt = h('button.chip', {
+            type: 'button',
+            'data-filtro-estado': id,
+            'aria-pressed': this.filtroEstado === id ? 'true' : 'false',
+          }, rot);
+          bt.addEventListener('click', () => {
+            this.filtroEstado = id;
+            this.aoMudar();
+          });
+          return bt;
+        }),
+      );
+
+      const presetsEl = podeEditar ? h('details.cartao.cfg-bloco', { 'aria-label': 'Atalhos seguros', open: regras.length === 0 },
+        h('summary', 'Atalhos rápidos (seguros, Portão 2 continua protegido)'),
         h('div.acoes', ...PRESETS_SEGUROS.map((pr) => botao(`+ ${pr.rotulo}`, { classe: 'pequeno fantasma', 'data-preset': pr.regra.padrao }, async () => {
           try {
             const { dados } = await mudar('POST', `${ROTA}/regras`, { regra: pr.regra });
@@ -476,12 +495,13 @@ export class PainelFiltrosRevisao {
           [qtdCon, 'Conectores'],
           [qtdSes, 'Sessões'],
         ]),
+        regras.length === 0 ? presetsEl : null,
         h('section.cartao.cfg-bloco', { 'aria-label': 'Regras cadastradas' },
           abas.barra,
-          h('div.n4t-rede-barra-filtros', inBusca),
+          h('div.n4t-rede-barra-filtros', inBusca, filtrosEstadoEl),
           slotLista,
         ),
-        presetsEl,
+        regras.length > 0 ? presetsEl : null,
         this.renderTestador(opcoes),
       ];
     });
@@ -492,14 +512,20 @@ export class PainelFiltrosRevisao {
       ? lista(r.operacoes).map((o) => rotuloOp(r.fluxo, o)).join(', ')
       : (r.fluxo === 'conector' ? 'Ferramenta MCP' : 'Todas as operações');
 
+    const seloSeguranca = r.permitir_privilegiado
+      ? h('span.selo.erro', r.permitir_fora_da_pasta ? 'Portão 2 + fora da pasta (N3)' : 'Portão 2 liberado (N3)')
+      : r.permitir_fora_da_pasta
+        ? h('span.selo.erro', 'Fora da pasta (N3)')
+        : h('span.selo.ok', 'Portão 2 protegido');
     const selos = [
       h('span.selo.marca', rotuloFluxo(r.fluxo)),
-      h('span.selo', rotuloModo(r.modo)),
-      h('span.selo', rotuloAlvoRegra(r, opcoes)),
-      h('span.selo', rotuloFuncionarioRegra(r, opcoes)),
-      r.permitir_privilegiado ? h('span.selo.erro', 'Portão 2 liberado (N3)') : h('span.selo.ok', 'Portão 2 protegido'),
-      r.permitir_fora_da_pasta ? h('span.selo.erro', 'Fora da pasta (N3)') : null,
-    ].filter(Boolean);
+      seloSeguranca,
+    ];
+    const metaLinha = [
+      rotuloModo(r.modo),
+      rotuloAlvoRegra(r, opcoes),
+      rotuloFuncionarioRegra(r, opcoes),
+    ].filter(Boolean).join(' · ');
 
     const swAtiva = podeEditar
       ? interruptor(`Ativar regra ${txt(r.nome || r.padrao)}`, r.ativa !== false, async (ligar) => {
@@ -509,7 +535,7 @@ export class PainelFiltrosRevisao {
           return ok !== false;
         } catch (e) { avisar(textoErro(e), true); return false; }
       }, { id: `regra-${r.id}` })
-      : h('span.selo', r.ativa !== false ? 'ativa' : 'pausada');
+      : h('span.apoio.n4t-filtro-estado', r.ativa !== false ? 'ativa' : 'pausada');
 
     const acoes = podeEditar ? h('div.acoes',
       botao('Editar', { classe: 'pequeno fantasma', 'data-acao': 'editar-regra' }, () => this.abrirModalRegra(d, r)),
@@ -536,6 +562,7 @@ export class PainelFiltrosRevisao {
         swAtiva,
       ),
       h('div.n4t-filtro-selos', ...selos),
+      h('p.apoio.n4t-filtro-meta', metaLinha),
       r.observacao ? h('p.apoio', seguro(r.observacao)) : null,
       acoes,
     );
@@ -611,8 +638,9 @@ export class PainelFiltrosRevisao {
       );
     }
 
-    return h('section.cartao.cfg-bloco', { 'aria-label': 'Testar filtro' },
-      h('h2', 'Simular comando ou ferramenta'),
+    const aberto = Boolean(t.resultado || t.erro);
+    return h('details.cartao.cfg-bloco', { 'aria-label': 'Testar filtro', 'data-detalhe-chave': 'testador-filtro', open: aberto },
+      h('summary', 'Simular comando ou ferramenta'),
       h('p.apoio', 'Confira na hora se um comando SSH, ferramenta de conector ou comando local seria liberado pelas regras atuais ou retido pelo Portão 2.'),
       h('div.n4t-rede-form-grid',
         h('label.rotulo', 'Fluxo', selFluxo),

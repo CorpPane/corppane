@@ -10,13 +10,15 @@
 <link rel="apple-touch-icon" href="/ativos/pwa/lazy/apple-touch-icon.png">
 <link rel="icon" href="/ativos/icone.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/ativos/app.css">
-<link rel="preload" href="/ativos/css/lazy/config.css" as="style">
 <script src="/ativos/js/tema.js"></script>
 <script type="module" src="/ativos/js/main.js"></script>
 </head>
 <body>
 <div class="inicial" id="inicial" aria-busy="true" aria-label="Carregando">
-  <span class="marca"><img class="marca-simbolo" src="/ativos/icone.svg" alt="" width="30" height="30"><span class="marca-nome">CorpPane</span></span>
+  <div class="inicial-miolo">
+    <span class="marca"><img class="marca-simbolo" src="/ativos/icone.svg" alt="" width="30" height="30"><span class="marca-nome">CorpPane</span></span>
+    <span class="inicial-txt" aria-hidden="true">Carregando…</span>
+  </div>
 </div>
 
 <div class="acesso" id="acesso" hidden></div>
@@ -24,6 +26,7 @@
 <div class="casca" id="casca" data-rail="aberta" data-lat="fechado" data-lat-w="280" data-modo-casca="completo" hidden>
   <header class="topo mob-topo">
     <button class="botao fantasma mob-menu-bt" id="bt-mob-menu" type="button" aria-label="Abrir menu lateral" aria-expanded="false" aria-controls="rail">
+      <svg class="icone-svg mob-menu-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16"/><path d="M4 12h16"/><path d="M4 17h16"/></svg>
       <img class="marca-simbolo" src="/ativos/icone.svg" alt="" width="24" height="24">
       <span class="mob-sinal" id="mob-menu-sinal" hidden aria-hidden="true"></span>
     </button>
@@ -196,9 +199,9 @@
           <button class="botao fantasma perigo" id="bt-sair" type="button" role="menuitem">Sair</button>
         </div>
       </div>
-      <a class="botao fantasma pequeno icone" id="bt-sino" href="/por-ti/avisos" aria-label="Avisos" title="Avisos">
-        <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a7 7 0 0 0-7 7v4l-2 2h18l-2-2v-4a7 7 0 0 0-7-7z"/><path d="M9.5 19a2.5 2.5 0 0 0 5 0"/></svg>
-        <span class="contador-vez sino-cont" id="contador-sino" hidden>0</span>
+      <a class="botao fantasma pequeno icone" id="bt-sino" href="/por-ti/avisos" aria-label="Avisos do sistema" title="Avisos do sistema">
+        <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H7l-3 3z"/><path d="M12 9v3"/><path d="M12 14.5h.01"/></svg>
+        <span class="contador-aba sino-cont" id="contador-sino" hidden>0</span>
       </a>
       <button class="botao fantasma pequeno icone" id="bt-tema-rapido" type="button" aria-label="Alternar tema claro e escuro" title="Alternar tema claro/escuro">
         <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>
@@ -262,14 +265,15 @@
       <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/></svg>
       <span>Conversas</span>
     </a>
-    <button class="mob-nav-bt" id="mob-nav-mesa" type="button" data-mob-vista="mesa">
-      <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3z"/><path d="M9 5v14"/></svg>
-      <span>Mesa</span>
+    <button class="mob-nav-bt" id="mob-nav-mesa" type="button" data-mob-vista="mesa" aria-haspopup="dialog" aria-controls="folha-mais" aria-expanded="false">
+      <svg class="icone-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h6.5v6.5H4z"/><path d="M13.5 4H20v6.5h-6.5z"/><path d="M4 13.5h6.5V20H4z"/><path d="M13.5 13.5H20V20h-6.5z"/></svg>
+      <span>Mais</span>
     </button>
   </nav>
 
   <div class="mais-veu" id="folha-abas-veu" hidden></div>
   <aside class="mais-folha" id="folha-abas" role="dialog" aria-modal="true" aria-label="Abas abertas" hidden></aside>
+  <aside class="mais-folha" id="folha-mais" role="dialog" aria-modal="true" aria-label="Mais seções" hidden></aside>
 </div>
 
 <div class="avisos" id="avisos" role="status" aria-live="polite"></div>

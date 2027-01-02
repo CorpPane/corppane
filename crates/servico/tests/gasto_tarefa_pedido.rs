@@ -948,7 +948,9 @@ async fn t03_orq_estado_coalescing_enriquecimento_subarvore_e_read_after_write()
             let v: Value = serde_json::from_slice(&bytes)?;
             assert_eq!(v["rodada"], 1);
         }
-        SaidaEstadoOrq::NaoModificado { .. } => return Err("hit sem If-None-Match não é 304".into()),
+        SaidaEstadoOrq::NaoModificado { .. } => {
+            return Err("hit sem If-None-Match não é 304".into());
+        }
     }
     assert_eq!(execucoes.load(Ordering::SeqCst), 1);
 
@@ -977,7 +979,10 @@ async fn t03_orq_estado_coalescing_enriquecimento_subarvore_e_read_after_write()
         SaidaEstadoOrq::Corpo {
             bytes, do_cache, ..
         } => {
-            assert!(!do_cache, "escrita no SQLite deve invalidar cache imediatamente");
+            assert!(
+                !do_cache,
+                "escrita no SQLite deve invalidar cache imediatamente"
+            );
             let v: Value = serde_json::from_slice(&bytes)?;
             assert_eq!(v["ok"], true);
             assert_eq!(v["rodada"], 2);
@@ -1161,6 +1166,83 @@ async fn t03_orq_estado_coalescing_enriquecimento_subarvore_e_read_after_write()
     .await?;
     assert_eq!(r_304.status, 304);
     assert!(r_304.corpo.is_empty());
+
+    // 5) Ruído operacional (credencial em eventos.db, nos_metricas, heartbeat em servico_nos)
+    //    NÃO invalida `304 Not Modified` nem recomputa o estado.
+    let exec_antes_ruido = amb.nucleo.total_execucoes_estado_orq();
+    sqlx::query(
+        "INSERT INTO registro (email, via, acao, alvo, detalhe, em) \
+         VALUES ('ana@exemplo.com', 'servidor', 'credencial.emitida', 'no-ana', '{}', ?1), \
+                ('ana@exemplo.com', 'servidor', 'credencial.revogada', 'no-ana', '{}', ?1)",
+    )
+    .bind(agora + 2_000)
+    .execute(pool_ev)
+    .await?;
+    sqlx::query(
+        "INSERT INTO nos_metricas (no_id, em, cpu_pct, ram_pct, disco_pct, rede_rx_bps, rede_tx_bps) \
+         VALUES ('no-ana', ?1, 15.0, 35.0, 60.0, 500, 900)",
+    )
+    .bind(agora + 2_000)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE servico_nos SET ultimo_seq = ultimo_seq + 1, atualizado_em = atualizado_em + 1 \
+         WHERE no_id = 'no-ana'",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO servico_meta (chave, valor_json, atualizado_em) \
+         VALUES ('ultimo_evento_id', '9001', ?1), \
+                ('eventos_registro_cursor', '{\"ultimo_id\":9001}', ?1) \
+         ON CONFLICT(chave) DO UPDATE SET valor_json = excluded.valor_json, atualizado_em = excluded.atualizado_em",
+    )
+    .bind(agora / 1000 + 2)
+    .execute(pool)
+    .await?;
+
+    let r_304_ruido = http_req(
+        amb.porta,
+        "GET",
+        "/api/orq/estado?area=trabalho",
+        &[("Authorization", &auth_ana), ("If-None-Match", &inm_v2)],
+        None,
+    )
+    .await?;
+    assert_eq!(r_304_ruido.status, 304, "ruído não pode invalidar 304");
+    assert_eq!(
+        amb.nucleo.total_execucoes_estado_orq(),
+        exec_antes_ruido,
+        "304 sob ruído não pode recomputar o estado"
+    );
+
+    // 6) Novo gasto em uma sessão (`s-raiz`) invalida apenas o necessário e reflete imediatamente.
+    let voo_extra = voo_teste("ana@exemplo.com", None, None, None);
+    aplicar_eventos(
+        &amb.srv,
+        "no-ana",
+        Some(&voo_extra),
+        &[
+            json!({ "sessao": "s-raiz", "nome": "uso", "dados": { "custo": { "valor": "0.15", "moeda": "USD" } } }),
+            json!({ "sessao": "s-raiz", "nome": "turno.fim", "dados": { "turno": "t1b", "motivo": "fim", "tokens": { "entrada": 700, "saida": 300, "total": 1000 } } }),
+        ],
+    )?;
+    let r_gasto2 = http_req(
+        amb.porta,
+        "GET",
+        "/api/orq/estado?area=trabalho",
+        &[("Authorization", &auth_ana)],
+        None,
+    )
+    .await?;
+    assert_eq!(r_gasto2.status, 200);
+    let j_gasto2 = r_gasto2.json();
+    let conv701_g2 = j_gasto2["conversas"]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x["id"] == 701))
+        .ok_or("conversa 701 ausente após novo gasto")?;
+    assert_eq!(conv701_g2["gasto"]["tokens_total"], 13_000);
+    assert_eq!(conv701_g2["gasto"]["custo_micros"], 1_050_000);
 
     Ok(())
 }

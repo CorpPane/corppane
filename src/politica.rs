@@ -388,6 +388,8 @@ pub struct ArquivoConfig {
     pub degrau2_eventos: Option<u64>,
     pub degrau2_bytes: Option<u64>,
     pub teto_registro_eventos_bytes: Option<u64>,
+    pub teto_registro_confirmados_bytes: Option<u64>,
+    pub teto_saidas_total_bytes: Option<u64>,
     pub reserva_disco_bytes: Option<u64>,
     pub dormir_apos_s: Option<f64>,
     pub sinal_de_vida_s: Option<f64>,
@@ -435,6 +437,10 @@ pub struct Config {
     pub degrau2_eventos: u64,
     pub degrau2_bytes: u64,
     pub teto_registro_bytes: u64,
+    /// M-34: teto de eventos já confirmados mantidos em disco.
+    pub teto_confirmados_bytes: u64,
+    /// M-36: teto total da tabela `saidas` em disco (0 desliga poda de `saidas`).
+    pub teto_saidas_bytes: u64,
     /// M-72: espaço livre mínimo no disco do armazenamento (0 desliga).
     pub reserva_disco_bytes: u64,
     /// M-24: tempo sem atividade até a sessão dormir.
@@ -525,6 +531,12 @@ impl Config {
             teto_registro_bytes: a
                 .teto_registro_eventos_bytes
                 .unwrap_or(padroes::TETO_REGISTRO_EVENTOS_BYTES),
+            teto_confirmados_bytes: a
+                .teto_registro_confirmados_bytes
+                .unwrap_or(padroes::TETO_REGISTRO_CONFIRMADOS_BYTES),
+            teto_saidas_bytes: a
+                .teto_saidas_total_bytes
+                .unwrap_or(padroes::TETO_SAIDAS_TOTAL_BYTES),
             reserva_disco_bytes: a
                 .reserva_disco_bytes
                 .unwrap_or(padroes::RESERVA_DISCO_BYTES),
@@ -770,10 +782,22 @@ mod testes {
 
     #[test]
     fn teto_memoria_no_padrao_escala_com_ram_do_host() {
-        assert_eq!(teto_mem_no_de_meminfo("MemTotal:        4096000 kB\n"), 8192);
-        assert_eq!(teto_mem_no_de_meminfo("MemTotal:       16777216 kB\n"), 12288);
-        assert_eq!(teto_mem_no_de_meminfo("MemTotal:       33554432 kB\n"), 24576);
-        assert_eq!(teto_mem_no_de_meminfo("MemTotal:       67108864 kB\n"), 49152);
+        assert_eq!(
+            teto_mem_no_de_meminfo("MemTotal:        4096000 kB\n"),
+            8192
+        );
+        assert_eq!(
+            teto_mem_no_de_meminfo("MemTotal:       16777216 kB\n"),
+            12288
+        );
+        assert_eq!(
+            teto_mem_no_de_meminfo("MemTotal:       33554432 kB\n"),
+            24576
+        );
+        assert_eq!(
+            teto_mem_no_de_meminfo("MemTotal:       67108864 kB\n"),
+            49152
+        );
         assert_eq!(teto_mem_no_de_meminfo("invalido"), 8192);
     }
 }

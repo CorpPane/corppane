@@ -21,7 +21,10 @@ const ditadoMod = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a
 const browserMod = await import(new URL('../crates/servico/web/ativos/js/lazy/browser-cartao.js', import.meta.url));
 const simplesMod = await import(new URL('../crates/servico/web/ativos/js/lazy/conversa-simples.js', import.meta.url));
 const subabasMod = await import(new URL('../crates/servico/web/ativos/js/lazy/conversa-subabas.js', import.meta.url));
-const vistasMod = await import(new URL('../crates/servico/web/ativos/js/vistas.js', import.meta.url));
+const vistasMod = {
+  ...(await import(new URL('../crates/servico/web/ativos/js/vistas.js', import.meta.url))),
+  ...(await import(new URL('../crates/servico/web/ativos/js/lazy/vista-porti.js', import.meta.url))),
+};
 const portiMod = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-porti.js', import.meta.url));
 test.after(() => desfazerDom());
 
@@ -61,7 +64,7 @@ describe('1. Ícones SVG e unificação de áudio', () => {
     assert.match(duvConv, /botao\('Ouvir'[^)]*icone:\s*'altoFalante'/);
     assert.doesNotMatch(duvConv, /duv-acoes[^)]*btArquivo/, 'sem btArquivo ao lado do microfone');
 
-    const vistas = lerAtivo('js/vistas.js');
+    const vistas = lerAtivo('js/lazy/vista-porti.js');
     assert.match(vistas, /btAudio\s*=\s*botao\([^)]*icone:\s*'microfone'/);
     assert.match(vistas, /botao\('Ouvir'[^)]*icone:\s*'altoFalante'/);
     assert.match(vistas, /duvida-audio-arquivo[^)]*hidden:\s*true|hidden:\s*true[^)]*duvida-audio-arquivo/);
@@ -79,7 +82,7 @@ describe('2. CSS: gasto-chip e sino sem sobreposição', () => {
     assert.match(css, /\.agora-meta\s*\{[^}]*min-width:\s*0[^}]*overflow:\s*hidden/s);
     assert.match(css, /\.pedido-meta\s*\{[^}]*min-width:\s*0[^}]*overflow:\s*hidden/s);
     assert.match(css, /#bt-sino\s*\{[^}]*margin-right:\s*4px/s);
-    assert.match(css, /\.sino-cont\s*\{[^}]*top:\s*-2px;\s*right:\s*-2px[^}]*background:\s*var\(--vez\);\s*color:\s*var\(--vez-sobre\);\s*font-weight:\s*700/s);
+    assert.match(css, /\.sino-cont\s*\{[^}]*top:\s*-2px;\s*right:\s*-2px[^}]*background:\s*var\(--campo\);\s*color:\s*var\(--texto-2\);[^}]*font-weight:\s*700/s);
   });
 });
 
@@ -358,7 +361,7 @@ describe('6. Por ti: rascunho preservado, descarte otimista, dúvidas antigas e 
         { id: 202, pergunta: 'Dúvida B', estado: 'aberta' },
       ];
       v.render();
-      assert.equal(v.abas.get('duvidas').cont.textContent, '2');
+      assert.equal(v.chipsEls.get('duvidas').cont.textContent, '2');
 
       // Caso 1: /api/orq dá 404 -> fallback /api/v1/por-ti/duvidas/201/descartar (200)
       const chamadas = [];
@@ -380,7 +383,7 @@ describe('6. Por ti: rascunho preservado, descarte otimista, dúvidas antigas e 
       btDesc.dispatch('click');
       // Otimista: já sumiu antes da resposta do servidor
       assert.equal(raiz.querySelector('[data-duvida="201"]'), null, 'cartão removido imediatamente');
-      assert.equal(v.abas.get('duvidas').cont.textContent, '1', 'contador decrementado no ato');
+      assert.equal(v.chipsEls.get('duvidas').cont.textContent, '1', 'contador decrementado no ato');
 
       await pFetch;
       liberarFetch();
@@ -401,7 +404,7 @@ describe('6. Por ti: rascunho preservado, descarte otimista, dúvidas antigas e 
       assert.equal(raiz.querySelector('[data-duvida="202"]'), null, 'sumiu otimisticamente');
       await new Promise((r) => setTimeout(r, 25));
       assert.ok(raiz.querySelector('[data-duvida="202"]'), 'restaurado após falha 500');
-      assert.equal(v.abas.get('duvidas').cont.textContent, '1');
+      assert.equal(v.chipsEls.get('duvidas').cont.textContent, '1');
     } finally {
       globalThis.fetch = fetchAntes;
       limparDom();

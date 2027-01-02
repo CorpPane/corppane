@@ -136,7 +136,7 @@ export function ligarCelular(c, header) {
   else if (acoes) acoes.append(bt);
   else return false;
 
-  // custo (o botão de uso some do topo no celular): pílula na faixa de identidade, dentro da gaveta
+  // custo (o botão de uso some do topo no celular): pílula no DOM único .n3a-topo-bar (dentro da gaveta)
   const gastoTxt = h('span.n3a-cel-gasto-txt');
   const gasto = h('button.n3a-cel-gasto', {
     type: 'button',
@@ -147,9 +147,7 @@ export function ligarCelular(c, header) {
   gasto.addEventListener('click', () => {
     if (typeof c.dialogoContexto === 'function') c.dialogoContexto();
   });
-  const identSlot = c.n3aTopo.identSlot;
-  if (identSlot && identSlot.parentNode && typeof identSlot.after === 'function') identSlot.after(gasto);
-  else if (c.n3aTopo.identBar) c.n3aTopo.identBar.append(gasto);
+  if (c.n3aTopo.bar) c.n3aTopo.bar.append(gasto);
 
   c.n3aCel = { bt, gasto, gastoTxt, chave: '', css: false };
   garantirCssCelular(() => {

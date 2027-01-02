@@ -77,7 +77,46 @@
   overflow-wrap: anywhere;
 }
 
+.n4t-comp-resumo {
+  color: var(--texto-2);
+  font-size: var(--t-apoio);
+  font-variant-numeric: tabular-nums;
+}
+
+.n4t-comp-detalhes {
+  border-top: 1px solid var(--linha);
+  padding-top: 6px;
+}
+
+.n4t-comp-detalhes > summary,
+.n4t-comp-guia-sum {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: var(--raio-1);
+  color: var(--texto-2);
+  font-size: var(--t-apoio);
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+
+.n4t-comp-detalhes > summary:hover,
+.n4t-comp-guia-sum:hover {
+  background: var(--realce);
+  color: var(--texto);
+}
+
+.n4t-comp-guia-det > .n4t-grade {
+  margin-top: 10px;
+}
+
 @media (max-width: 720px) {
+  .n4t-comp-detalhes > summary,
+  .n4t-comp-guia-sum {
+    min-height: 44px;
+  }
   .n4t-comp-card .acoes {
     display: grid;
     grid-template-columns: minmax(0, 1fr);

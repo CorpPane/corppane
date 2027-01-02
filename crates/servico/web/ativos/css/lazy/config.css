@@ -40,7 +40,10 @@
 
 /* ---------- Configurações (W-40), fora do app.css (C-33): este arquivo já vem em toda carga pelo tema.js ---------- */
 .cfg { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 16px; align-items: start; }
-.cfg-nav { display: grid; gap: 2px; }
+.cfg-nav { display: grid; gap: 8px; }
+.cfg-grupo { display: grid; gap: 2px; }
+.cfg-grupo[hidden] { display: none; }
+.cfg-grupo-tit { padding: 6px 12px 2px; font-size: var(--t-apoio); font-weight: 700; color: var(--apagado); letter-spacing: 0.02em; }
 .cfg-aba {
   display: flex; align-items: center;
   width: 100%; text-align: left; padding: 8px 12px; min-height: var(--alt);
@@ -66,9 +69,27 @@
 /* ---------- Aparência padrão da empresa ---------- */
 .aparencia-empresa-faixa { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border: 1px solid var(--marca-linha); border-radius: var(--raio-1); background: var(--marca-suave); color: var(--texto); }
 .aparencia-empresa-faixa .botao { min-height: 40px; }
+.aparencia-layout { display: grid; gap: 14px; min-width: 0; align-items: start; }
+.aparencia-controles { display: grid; gap: 14px; min-width: 0; }
+.aparencia-previa-col { display: grid; gap: 14px; min-width: 0; }
+.aparencia-previa-interativa { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.aparencia-previa-input { width: 100%; min-width: 0; }
+.aparencia-comparar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 10px; border: 1px dashed var(--linha-botao); border-radius: var(--raio-1); background: var(--painel); }
+.aparencia-comparar[hidden] { display: none; }
+.aparencia-comparar-item { display: flex; align-items: center; gap: 8px; font-size: var(--t-apoio); color: var(--texto-2); }
+.aparencia-empresa-previa { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--linha); border-radius: var(--raio-2); background: var(--campo); }
+.aparencia-empresa-previa-cab { display: flex; align-items: center; gap: 8px; }
+.cfg-link-aparencia { display: inline-flex; align-items: center; gap: 6px; font-size: var(--t-apoio); color: var(--marca-texto); text-decoration: none; font-weight: 600; }
+.cfg-link-aparencia:hover { text-decoration: underline; }
+@media (min-width: 960px) {
+  .aparencia-layout { grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); }
+  .aparencia-previa-col { position: sticky; top: 16px; }
+}
 @container coluna (max-width: 720px) {
   .cfg { grid-template-columns: minmax(0, 1fr); }
   .cfg-nav { display: flex; flex-wrap: wrap; gap: 4px; }
+  .cfg-grupo { display: contents; }
+  .cfg-grupo-tit { display: none; }
   .cfg-aba { width: auto; padding: 0 11px; border-radius: 999px; border-color: var(--linha-botao); background: var(--painel); font-size: var(--t-apoio); }
 }
 
@@ -80,7 +101,7 @@ details > summary { list-style: none; }
 .dlg > *, .form-grade > * { min-width: 0; }
 select, select.campo { height: var(--alt); white-space: nowrap; overflow-wrap: normal; text-overflow: ellipsis; }
 .mc-mob-bt { position: relative; flex: none; overflow: visible; }
-.mc-mob-bt .mob-badge { position: absolute; top: -4px; right: -4px; min-width: 18px; height: 18px; padding: 0 5px; font-size: 11px; line-height: 18px; text-align: center; pointer-events: none; }
+.mc-mob-bt .mob-badge { position: absolute; top: -4px; right: -4px; min-width: 20px; height: 20px; padding: 0 5px; font-size: 13px; line-height: 20px; text-align: center; pointer-events: none; }
 /* rail-recolher atua como fechar no mobile */
 @media (max-width: 1023px) {
   .rail { background: var(--fundo); isolation: isolate; backface-visibility: hidden; overflow: hidden; }
@@ -89,6 +110,9 @@ select, select.campo { height: var(--alt); white-space: nowrap; overflow-wrap: n
 @media (max-width: 720px), (pointer: coarse) {
   .menu-texto-chat button, .aparencia-empresa-faixa .botao { min-height: 44px; }
   .mc-mob-bt .mob-badge { top: 2px; right: 2px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cfg-aba { transition: none; }
 }
 
 /* ---------- Visual nucleo-ui: topo horizontal em 2 linhas (padrão) + densidade refinada (0 B Faixa 1) ---------- */
