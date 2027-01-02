@@ -3398,7 +3398,7 @@ mod testes {
         // Mesmo desligando o gatilho de falha, o Database antigo continua envenenado.
         falhar.store(false, Ordering::SeqCst);
         let err_veneno = (|| -> Res<()> {
-            let mut tx = db.begin_write().map_err(erro)?;
+            let tx = db.begin_write().map_err(erro)?;
             {
                 let mut m = tx.open_table(META).map_err(erro)?;
                 m.insert("teste_veneno", b"1".as_slice()).map_err(erro)?;
