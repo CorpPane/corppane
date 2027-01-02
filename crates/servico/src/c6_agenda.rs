@@ -182,6 +182,9 @@ use nucleo_agenda::gatilhos::{
     EntradaEditarFonteWebhook, EntradaEditarRegraGatilho,
 };
 use nucleo_arquivos_eventos::eventos::CATALOGO as CATALOGO_EVENTOS;
+use nucleo_arquivos_eventos::tarefas::{
+    AcaoTarefaTela, AreaTarefa, EntradaAcaoTarefaTela, id_tarefa_valido,
+};
 use nucleo_fundacao::Recusa;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -192,8 +195,11 @@ use crate::autenticacao::Ator;
 use crate::i2_comum::{
     agora_ms, chave_idempotencia, com_idempotencia, erro_c6, erro_nao_ligado, exigir_acao,
     exigir_chave_idempotencia, exigir_humano, exigir_nivel3, json_corpo, nao_ligado,
+    resumo_corpo_idempotencia,
 };
-use crate::nucleo::rotas_api::{ObjetoOrq, autorizar_objeto, exigir_alguma_area};
+use crate::nucleo::rotas_api::{
+    ObjetoOrq, autorizar_objeto, exigir_alguma_area, resolver_area_orq,
+};
 use crate::nucleo::{ChamadorOrq, EstadoOrq, NucleoDominio, recusa_para_erro};
 use crate::seguranca::{Credencial, Identidade, IpCliente, chave_ip, muitos_em};
 
@@ -246,6 +252,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("PATCH", "/api/v1/agenda/agendados/{id}"),
     ("DELETE", "/api/v1/agenda/agendados/{id}"),
     ("POST", "/api/v1/agenda/agendados/{id}/mandar-agora"),
+    ("POST", "/api/v1/agenda/tarefas/{id}/acao"),
 ];
 
 /// Subconjunto de [`ROTAS`] em que o filtro não exige login (a fatia autentica por conta própria).
@@ -359,6 +366,7 @@ pub(crate) fn rotas() -> Router<Arc<Srv>> {
             "/api/v1/agenda/agendados/{id}/mandar-agora",
             post(mandar_agendado_agora),
         )
+        .route("/api/v1/agenda/tarefas/{id}/acao", post(acao_tarefa))
 }
 
 /// Configuração da fatia (`[cadernos.c6_agenda]`).
@@ -3182,6 +3190,166 @@ async fn mandar_agendado_agora(
             Err(conversa_fica_com_o_passo())
         }
     }
+}
+
+// ------------------------------------------------------------ tarefas N3-B (ações da Agenda)
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CorpoAcaoTarefaV1 {
+    acao: String,
+    #[serde(default)]
+    area: Option<String>,
+    #[serde(default)]
+    motivo: Option<String>,
+    #[serde(default)]
+    nota: Option<String>,
+    #[serde(default)]
+    condicao: Option<String>,
+    #[serde(default)]
+    evidencia: Option<String>,
+    #[serde(default)]
+    dono: Option<String>,
+    #[serde(default)]
+    para: Option<String>,
+}
+
+/// Atualiza `pendencias.md` em segundo plano se a área tiver `scripts/pendencias.mjs` real.
+fn disparar_pendencias_area(srv: &Arc<Srv>, caminho_area: String) {
+    if cfg!(test) {
+        return;
+    }
+    let srv_w = Arc::downgrade(srv);
+    tokio::spawn(async move {
+        let Some(srv) = srv_w.upgrade() else {
+            return;
+        };
+        if srv.desligando.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let dir = std::path::PathBuf::from(&caminho_area);
+        let script = dir.join("scripts").join("pendencias.mjs");
+        let eh_arquivo = std::fs::symlink_metadata(&script)
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(false);
+        if !eh_arquivo {
+            return;
+        }
+        let mut c = tokio::process::Command::new("node");
+        c.arg(&script)
+            .current_dir(&dir)
+            .env_remove("TAREFAS_AGORA")
+            .env_remove("NODE_OPTIONS")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), c.status()).await;
+    });
+}
+
+async fn executar_acao_tarefa_corpo(
+    srv: &Arc<Srv>,
+    quem: &Quem,
+    area: &AreaTarefa,
+    id: &str,
+    acao: AcaoTarefaTela,
+    entrada: EntradaAcaoTarefaTela,
+) -> Res {
+    let res = quem
+        .st
+        .nucleo
+        .tarefas
+        .executar_acao_tela(&quem.ch.como_pessoa_tarefa(), area, id, acao, entrada, agora_ms())
+        .await
+        .map_err(|r| {
+            if r.status == 404 {
+                // Código próprio (sem `nao_encontrad`): não dispara Auto-correção nem `ehFaltando`.
+                ErroApi::novo(404, "tarefa.ausente", &r.mensagem, false)
+            } else {
+                recusa_para_erro(r)
+            }
+        })?;
+    quem.st.nucleo.emitir_aviso_orq(
+        "tarefas.executadas",
+        &area.id,
+        None,
+        json!({ "feitos": 1, "erros": 0 }),
+    );
+    disparar_pendencias_area(srv, area.caminho.clone());
+    Ok(resposta(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "acao": res.acao,
+            "pedido_id": res.pedido_id,
+            "tarefa_id": res.tarefa_id,
+            "area": area.id,
+            "status": res.status,
+            "status_anterior": res.status_anterior,
+            "owner": res.owner,
+        }),
+    ))
+}
+
+/// `POST /api/v1/agenda/tarefas/{id}/acao`: executa `concluir`, `reabrir`, `aprovar`, `negar`,
+/// `bloquear`, `dono` ou `mover` na fila da área (`operacao/tarefas`), com sessão de pessoa
+/// (`tipo_ator == pessoa`, fora de `so_apps`, escrita na área) e idempotência opcional.
+async fn acao_tarefa(
+    State(srv): State<Arc<Srv>>,
+    Extension(ident): Extension<Identidade>,
+    Extension(cred): Extension<Credencial>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    corpo: Bytes,
+) -> Res {
+    exigir_mutacao(&headers)?;
+    let quem = quem_humano(&srv, &ident, &cred)?;
+    exigir_nao_so_apps(&quem.st.nucleo, &quem.ator).await?;
+    quem.ch.exigir_tela_com_login("Ação em tarefa")?;
+    if !id_tarefa_valido(&id) {
+        return Err(ErroApi::invalido("Identificador de tarefa inválido."));
+    }
+    let ent: CorpoAcaoTarefaV1 = json_corpo(&corpo)?;
+    let Some(acao) = AcaoTarefaTela::parse(&ent.acao) else {
+        return Err(ErroApi::invalido(
+            "acao de tarefa inválida (use concluir, reabrir, aprovar, negar, bloquear, dono ou mover).",
+        ));
+    };
+    let area_pedida = ent
+        .area
+        .as_deref()
+        .or_else(|| q.get("area").map(String::as_str));
+    let reg = resolver_area_orq(&quem.st, &quem.ch, area_pedida, true).await?;
+    let area = AreaTarefa {
+        id: reg.id,
+        caminho: reg.caminho,
+    };
+    let entrada = EntradaAcaoTarefaTela {
+        motivo: ent.motivo,
+        nota: ent.nota,
+        condicao: ent.condicao,
+        evidencia: ent.evidencia,
+        dono: ent.dono,
+        para: ent.para,
+    };
+    if let Some(chave) = chave_idempotencia(&headers)? {
+        let resumo = resumo_corpo_idempotencia(&srv, &corpo[..])?;
+        let rota = format!("/api/v1/agenda/tarefas/{id}/acao");
+        let (srv_r, quem_r, area_r, id_r) = (&srv, &quem, &area, &id);
+        return com_idempotencia(
+            &srv,
+            &quem.ator.pessoa,
+            "POST",
+            &rota,
+            &chave,
+            &resumo,
+            || async move { executar_acao_tarefa_corpo(srv_r, quem_r, area_r, id_r, acao, entrada).await },
+        )
+        .await;
+    }
+    executar_acao_tarefa_corpo(&srv, &quem, &area, &id, acao, entrada).await
 }
 
 #[cfg(test)]

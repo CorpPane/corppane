@@ -3503,7 +3503,7 @@ const PORTAL_N1B: &[(&str, &str)] = &[
     ),
     (
         "ativos/js/lazy/n3b-agenda.js",
-        "8d8c1e3cb57b926d25b926bb3103a2fdef9085931ef0b81e031042cd4f4c5c8b",
+        "b9568ccb8ab139d64b982f26726950906c885f0d8bdeaea9f950328a7b65ad9a",
     ),
     (
         "ativos/js/lazy/n3b-arquivos.js",
