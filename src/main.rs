@@ -476,9 +476,23 @@ fn executar() -> ExitCode {
         let iso = Box::new(SemIsolamento::conferir());
         let m = Motor::novo(p, arm, mascara, cfg, tabela, segredos, chave_resumo, iso);
         sessao::restaurar(&m).await;
+        m.gravar_estado_vivo();
         let t_con = tokio::spawn(conexao::manter(m.clone()));
         let t_dis = tokio::spawn(m.clone().vigiar_disco());
         let t_lot = tokio::spawn(m.clone().fechar_lotes());
+        let m_est = m.clone();
+        let t_est = tokio::spawn(async move {
+            let mut pulso = tokio::time::interval(motor::padroes::SINAL_DE_VIDA);
+            pulso.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            pulso.tick().await;
+            while !m_est.saindo() {
+                pulso.tick().await;
+                if m_est.saindo() {
+                    break;
+                }
+                m_est.gravar_estado_vivo();
+            }
+        });
         {
             use motor::sistema::diversos::{Atual, Diversos};
             Atual::esperar_termino().await;
@@ -489,6 +503,7 @@ fn executar() -> ExitCode {
         t_con.abort();
         t_dis.abort();
         t_lot.abort();
+        t_est.abort();
         // Fecha o último lote (sem podar), lê as sessões e solta o `Database` do redb
         // antes de limpar processos e pastas: mesmo que a saída seja cortada depois,
         // o arquivo já está fechado limpo em disco.

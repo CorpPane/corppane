@@ -106,6 +106,13 @@ impl Pastas {
         self.execucao.join("a").join(sessao)
     }
 
+    /// Retrato leve `0600` (sem segredos) com os contadores de sessões ativas
+    /// do motor, para vigias locais (ex.: reinício de Docker no PC) evitarem
+    /// derrubar o nó no meio de um turno aberto.
+    pub fn estado_vivo(&self) -> PathBuf {
+        self.execucao.join("estado-vivo.json")
+    }
+
     /// Cria as pastas próprias do motor, todas `0700`.
     pub fn preparar(&self) -> io::Result<()> {
         for p in [
