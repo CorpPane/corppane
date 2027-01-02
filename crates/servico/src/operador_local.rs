@@ -30,7 +30,7 @@
 //! | `conta remover` | `--conta` | `agentes_rotas::efetivar_remocao_conta` (o `DELETE .../contas/{id}`, sem reautenticação) |
 //! | `perfil remover` | `--no --perfil c10-ct_<id>` | `agentes_rotas_extra::remover_perfil_no_no`, só perfil órfão da importação |
 //! | `hospedagem configurar` | `--portal (--apps --publicados \| --modo caminho --host) [--mesmo-site-aceito]` | `c4_apps::configurar_hospedagem_pelo_operador`: `validar_dominios_hospedagem_com` (ou, no modo caminho, `validar_hospedagem_por_caminho` contra portal, hosts de webhook e domínios próprios) + `salvar_hospedagem_config` (mantém TTL e modo dev gravados; a prévia isolada só no modo subdomínio; `--mesmo-site-aceito` aceita irmãos no mesmo eTLD+1, sem ela grava desligado) |
-//! | `publicado criar` | `--area` + (`--slug --titulo --modo foto\|aovivo\|porta --origem-rel [--entrada] [--junto] [--porta]` ou `--de-ratoeira <ratoeira-play.json>`) `--visibilidade time` | `c4_apps::criar_publicado_pelo_operador` → `efeito_criar_publicado` da rota; só `time`; `aovivo` aponta para a pasta com `arquivos_permitidos` `["*"]` (pasta inteira, padrão e manifesto sem `modo`) ou o `--junto`/`junto`; porta responde `501` como a rota |
+//! | `publicado criar` | `--area` + (`--slug --titulo --modo foto\|aovivo\|porta --origem-rel [--entrada] [--junto] [--porta]` ou `--de-manifesto <nucleo-play.json>`) `--visibilidade time` | `c4_apps::criar_publicado_pelo_operador` → `efeito_criar_publicado` da rota; só `time`; `aovivo` aponta para a pasta com `arquivos_permitidos` `["*"]` (pasta inteira, padrão e manifesto sem `modo`) ou o `--junto`/`junto`; porta responde `501` como a rota |
 //! | `app publicar` | `--app --manifesto <arquivo> [--area] [--pasta]` | `c4_apps::publicar_pelo_operador`: o miolo de `POST /apps/{app}/publicar` (mesmo Nível 3 `apps.publicar`), com o manifesto lido do arquivo pelo cliente |
 //! | `rotina webhook` | `--slug` | `operador_agenda::rotina_webhook`: `rotacionar_token_rotina` do C6; o token sai só na resposta e gira a cada chamada |
 //! | `conversa arquivar` | `--conversa <id>` | `ServicoRegras::arquivar_conversa_nascendo`: só conversa `nascendo` sem sessão com todo item em `erro`/`cancelado` |
@@ -128,9 +128,9 @@ pub const USO_OPERAR: &str = "uso:
   servico operar hospedagem configurar --portal <fqdn> --apps <fqdn> --publicados <fqdn> [--mesmo-site-aceito]
   servico operar hospedagem configurar --modo caminho --portal <fqdn> --host <fqdn> [--mesmo-site-aceito]
       (apps e publicados em https://<host>/<nome>/; o portal fica no host dele)
-  servico operar publicado criar --area <id> (--slug <s> --titulo <t> --modo foto|aovivo|porta --origem-rel <pasta> [--entrada index.html] [--junto a,b,pasta] [--porta N] | --de-ratoeira <playground/x/ratoeira-play.json>) --visibilidade time
+  servico operar publicado criar --area <id> (--slug <s> --titulo <t> --modo foto|aovivo|porta --origem-rel <pasta> [--entrada index.html] [--junto a,b,pasta] [--porta N] | --de-manifesto <playground/x/nucleo-play.json>) --visibilidade time
       (aovivo lê a pasta a cada pedido: sem --junto, a pasta inteira; com ele, o index.html e os
-       nomes dados. --de-ratoeira: página sem modo vira aovivo da pasta inteira, modo aovivo leva
+       nomes dados. --de-manifesto: página sem modo vira aovivo da pasta inteira, modo aovivo leva
        o junto, modo foto copia)
   servico operar app publicar --app <slug> --manifesto <nucleo-app.json> [--area <id>] [--pasta <rel>] [--tarefas ligadas|desligadas]
   servico operar app tarefas ligar|desligar --app <slug> [--tarefa <id>]

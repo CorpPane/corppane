@@ -9,7 +9,7 @@
 //! - publicado estático (`c4_estatico.rs`): a cópia `foto` sai da área sem os links e a página é
 //!   servida pelo host por caminho; o ao vivo (`aovivo`) lê a pasta da área a cada pedido, sem
 //!   seguir link (nem para dentro da pasta);
-//! - `publicado criar --de-ratoeira` (`c4_apps.rs`, o erro da): lê o `ratoeira-play.json`
+//! - `publicado criar --de-manifesto` (`c4_apps.rs`): lê o `nucleo-play.json`
 //!   e recusa o que passa por link.
 //!
 //! As suítes grandes também rodam inteiras na queda com `NUCLEO_TESTE_QUEDA_OPENAT2=1` (o
@@ -322,10 +322,10 @@ async fn publicado_estatico_copia_e_serve_na_queda() {
     }
 }
 
-// ------------------------------------------------------------ c4_apps.rs (--de-ratoeira)
+// ------------------------------------------------------------ c4_apps.rs (--de-manifesto)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn publicado_de_ratoeira_pelo_operador_na_queda() {
+async fn publicado_de_manifesto_pelo_operador_na_queda() {
     queda();
     let amb = subir().await;
     hospedagem(&amb, None).await;
@@ -333,7 +333,7 @@ async fn publicado_de_ratoeira_pelo_operador_na_queda() {
     escrever(&r.join("playground/dramas/index.html"), "<h1>dramas</h1>");
     escrever(&r.join("playground/dramas/img/capa.svg"), "<svg/>");
     escrever(
-        &r.join("playground/dramas/ratoeira-play.json"),
+        &r.join("playground/dramas/nucleo-play.json"),
         "{\"nome\":\"dramas\",\"tipo\":\"pagina\",\"titulo\":\"Dramas\",\"descricao\":\"d\",\
           \"dono\":\"leo@exemplo.com\",\"acesso\":\"time\",\"entrada\":\"index.html\"}",
     );
@@ -355,7 +355,7 @@ async fn publicado_de_ratoeira_pelo_operador_na_queda() {
             "--json",
             "--area",
             "trabalho",
-            "--de-ratoeira",
+            "--de-manifesto",
             json_rel,
         ]
         .iter()
@@ -367,7 +367,7 @@ async fn publicado_de_ratoeira_pelo_operador_na_queda() {
     };
 
     // Página sem `modo`: ao vivo da pasta inteira.
-    let v = operar("playground/dramas/ratoeira-play.json").await;
+    let v = operar("playground/dramas/nucleo-play.json").await;
     assert_eq!(v["ok"], true, "{v}");
     assert_eq!(v["resultado"]["publicado"]["modo"], "aovivo", "{v}");
     assert_eq!(
@@ -375,16 +375,16 @@ async fn publicado_de_ratoeira_pelo_operador_na_queda() {
         json!(["*"]),
         "{v}"
     );
-    let v = operar("playground/link/ratoeira-play.json").await;
+    let v = operar("playground/link/nucleo-play.json").await;
     assert_eq!(v["ok"], false, "{v}");
     assert_eq!(
-        v["erro"]["codigo"], "publicado.ratoeira_symlink_proibido",
+        v["erro"]["codigo"], "publicado.manifesto_symlink_proibido",
         "{v}"
     );
-    let v = operar("playground/nada/ratoeira-play.json").await;
+    let v = operar("playground/nada/nucleo-play.json").await;
     assert_eq!(v["ok"], false, "{v}");
     assert_eq!(
-        v["erro"]["codigo"], "publicado.ratoeira_nao_encontrado",
+        v["erro"]["codigo"], "publicado.manifesto_nao_encontrado",
         "{v}"
     );
 }

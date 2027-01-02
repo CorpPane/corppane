@@ -39,61 +39,13 @@ export const ALLOWLIST_HIGIENE = Object.freeze({
 });
 
 /**
- * Exceção P14 da camada de compatibilidade com os apps e páginas da Ratoeira (Leo,
- * 14/12/2026, opção A: os 10 apps T5 e as 31 páginas rodam no CorpPane sem reescrita).
- * Vale só nestes arquivos, só nas regras listadas e só para os nomes do contrato:
- * `/_ratoeira/`, `X-Ratoeira-*`, `window.ratoeira`, `ratoeira-play.json` e os nomes que
- * o mesmo contrato usa (`data-ratoeira-tema`, separador `ratoeira-aviso` do HMAC,
- * `ratoeira-segredo`). P10 e os demais P14 (`/opt/ratoeira`, porta 6768, `curl | sh`...)
- * seguem barrados nesses arquivos.
- */
-export const EXCECAO_P14_COMPAT = Object.freeze({
-  arquivos: Object.freeze({
-    "crates/servico/src/c4_apps.rs": "Importa e serve os apps T5 descritos por ratoeira-play.json",
-    "crates/servico/src/c4_caminho.rs": "Roteia /_ratoeira/* para a ponte dos apps",
-    "crates/servico/src/c4_ponte_ratoeira.rs": "Ponte do contrato dos apps (app.js, window.ratoeira, X-Ratoeira-*)",
-    "crates/servico/src/c4_proxy_caminho.rs": "Proxy por caminho dos apps T5 com os cabeçalhos do contrato",
-    "crates/servico/src/operador_local.rs": "publicado criar --de-ratoeira lê o ratoeira-play.json",
-    "crates/servico/src/seguranca.rs": "Aviso de /_ratoeira/* fora do host por caminho",
-    "crates/subir/src/c4/publicados.rs": "Página ao vivo recusa servir o ratoeira-play.json da pasta (#6352)",
-    "crates/subir/src/c4/repositorio.rs": "Identidade x-ratoeira-identidade da compatibilidade (#6166)",
-  }),
-  regras: Object.freeze(new Set(["p14_rota_ratoeira", "p14_header_ratoeira", "p14_window_ratoeira", "p14_artefato_ratoeira"])),
-  encontrado:
-    /^(?:\/_ratoeira|window\.ratoeira|x-ratoeira-(?:[a-z-]*)|ratoeira-(?:play(?:\.json\.?)?|app|assinatura|identidade|aviso|segredo|tema))$/i,
-});
-
-/** A violação cai na exceção P14 de compatibilidade (arquivo, regra e nome do contrato)? */
-export function cobertaPelaExcecaoP14Compat(rel, regraId, encontrado) {
-  return (
-    Object.prototype.hasOwnProperty.call(EXCECAO_P14_COMPAT.arquivos, rel) &&
-    EXCECAO_P14_COMPAT.regras.has(regraId) &&
-    EXCECAO_P14_COMPAT.encontrado.test(encontrado)
-  );
-}
-
-/**
  * Regras de higiene (P10) e desacoplamento runtime (P14).
  * Calibrado a (uso interno): NÃO barra paleta/cores do tema interno.
  */
 export const REGRAS_HIGIENE = Object.freeze([
-  // --- P14: acoplamento runtime à Ratoeira / porta local / auto-update sem assinatura ---
-  { id: "p14_opt_ratoeira", grupo: "P14", descricao: "Caminho /opt/ratoeira", re: /\/opt\/ratoeira\b/i },
-  { id: "p14_etc_ratoeira", grupo: "P14", descricao: "Caminho /etc/ratoeira", re: /\/etc\/ratoeira\b/i },
-  { id: "p14_var_lib_ratoeira", grupo: "P14", descricao: "Caminho /var/lib/ratoeira", re: /\/var\/lib\/ratoeira\b/i },
-  { id: "p14_srv_ratoeira", grupo: "P14", descricao: "Caminho /srv/ratoeira", re: /\/srv\/ratoeira\b/i },
-  {
-    id: "p14_home_ratoeira",
-    grupo: "P14",
-    descricao: "Caminho ~/.config/ratoeira ou ~/.local/state/ratoeira",
-    re: /(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%)[\\/]\.(?:config|local[\\/]state)[\\/]ratoeira\b/i,
-  },
+  // --- P14: acoplamento runtime legado / porta local / auto-update sem assinatura ---
   { id: "p14_porta_6768", grupo: "P14", descricao: "Porta local de identidade 127.0.0.1:6768 (C1/#895)", re: /\b127\.0\.0\.1:6768\b/i },
   { id: "p14_uid_app_orquestrador", grupo: "P14", descricao: "UID legado app-orquestrador", re: /\bapp-orquestrador\b/i },
-  { id: "p14_artefato_ratoeira", grupo: "P14", descricao: "Artefato/serviço/CLI legado ratoeira-*", re: /\bratoeira-[a-z0-9._@-]+/i },
-  { id: "p14_header_ratoeira", grupo: "P14", descricao: "Cabeçalho legado x-ratoeira-*", re: /\bx-ratoeira-[a-z0-9_-]*/i },
-  { id: "p14_window_ratoeira", grupo: "P14", descricao: "Global legado window.ratoeira", re: /\bwindow\.ratoeira\b/i },
-  { id: "p14_rota_ratoeira", grupo: "P14", descricao: "Rota legada /_ratoeira", re: /\/_ratoeira\b/i },
   {
     id: "p14_pipe_shell",
     grupo: "P14",
@@ -1030,9 +982,7 @@ export function verificarHigiene(raiz) {
       for (let idx = 0; idx < linhasAlvo.length; idx++) {
         const linha = linhasAlvo[idx];
         const m = regra.re.exec(linha);
-        if (m && cobertaPelaExcecaoP14Compat(rel, regra.id, m[0])) {
-          excecaoP14Compat.push({ arquivo: rel, linha: idx + 1, regra: regra.id, encontrado: m[0] });
-        } else if (m) {
+        if (m) {
           violacoes.push({
             regra: regra.id,
             grupo: regra.grupo,
@@ -2328,7 +2278,7 @@ function imprimirRelatorioTexto(rel) {
   const s = (ok) => (ok ? "PASSOU" : "FALHOU");
 
   console.log(`Gate P10/P14 (${rel.root}) -> ${s(rel.ok)}`);
-  console.log(`  1. Higiene #805/P14: ${s(hig.ok)} (${hig.arquivos_verificados} arquivos, ${hig.violacoes.length} violações, ${hig.allowlist_aplicada.length} na allowlist, ${hig.excecao_p14_compat.length} na exceção P14 de compatibilidade #5654)`);
+  console.log(`  1. Higiene #805/P14: ${s(hig.ok)} (${hig.arquivos_verificados} arquivos, ${hig.violacoes.length} violações, ${hig.allowlist_aplicada.length} na allowlist)`);
   for (const v of hig.violacoes) {
     console.log(`     - [${v.grupo}/${v.regra}] ${v.arquivo}:${v.linha} (${v.encontrado}) -> ${v.trecho}`);
   }

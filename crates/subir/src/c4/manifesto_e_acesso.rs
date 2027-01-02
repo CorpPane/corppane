@@ -1865,7 +1865,7 @@ mod testes_roteador_app {
 
         // Alias legado `conversas`
         let m2 = parsear_e_validar_manifesto_app(
-            base(r#""conversas": { "motivo": "Compatibilidade Ratoeira", "modo": "aceita_edicoes", "visibilidade": "oculto", "rodando": 2 }"#)
+            base(r#""conversas": { "motivo": "Compatibilidade legado", "modo": "aceita_edicoes", "visibilidade": "oculto", "rodando": 2 }"#)
                 .as_bytes(),
         );
         assert!(m2.is_ok(), "{m2:?}");

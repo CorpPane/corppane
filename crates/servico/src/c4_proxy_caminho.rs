@@ -1,7 +1,7 @@
 //! , etapa 3: proxy reverso do app na hospedagem por caminho (`https://<host>/<app>/…`).
 //!
 //! Chamado por `c4_caminho::atender` depois da normalização do caminho, para um nome que é app
-//! hospedado (`apps_hospedados`). O app recebe o caminho **com** o prefixo (`RATOEIRA_BASE=/<app>`;
+//! hospedado (`apps_hospedados`). O app recebe o caminho **com** o prefixo (`NUCLEO_BASE=/<app>`;
 //! nada é tirado) no laço local (`127.0.0.1:<porta_local>`).
 //!
 //! Ordem (tudo falha fechado; o erro sai com a moldura fechada de quem chama):
@@ -14,11 +14,10 @@
 //!    sem identidade e sem cookie nenhum; senão sessão `__Secure-app_<app>` (`Path=/<app>/`) do
 //!    host, presa ao app, e acesso atual da pessoa (`C4-12`). Sem sessão: `GET`/`HEAD` → `303`
 //!    para o lançador do portal; o resto → `401`;
-//! 4. entrada: sem `x-nucleo-*`, `x-ratoeira-*`, `DPoP`, `Authorization` (só o não-`Bearer` em webhook),
+//! 4. entrada: sem `x-nucleo-*`, `DPoP`, `Authorization` (só o não-`Bearer` em webhook),
 //!    `Forwarded`/`X-Forwarded-*`/`X-Real-IP` do cliente e salto a salto; `Cookie` só com os nomes
 //!    de `cookies_proprios`, nunca `__Host-*` (no host único é de todos os apps) nem sessão do
-//!    núcleo; `x-ratoeira-identidade` no formato do `APPS.md` da Ratoeira, assinada com o segredo
-//!    do app (TTL 60 s; etapa 4: o `x-nucleo-identidade` não vai, ver `CABECALHO_IDENTIDADE_RATOEIRA`),
+//!    núcleo; `x-nucleo-identidade` (`C4-11.2`), assinada com o segredo HMAC do app (TTL 60 s),
 //!    `x-nucleo-ip-cliente` e `X-Forwarded-{Host,Proto,Prefix}`;
 //! 5. saída: sem salto a salto; `Set-Cookie` sem `Domain`, sem `__Host-*` e sem nome do núcleo,
 //!    com `Path` sempre dentro de `/<app>/`; cabeçalhos `RespostaNormal` da tabela `C4-06.4` (a CSP
@@ -27,7 +26,7 @@
 //! 6. WebSocket: depois do `101` do app, túnel com os dois lados; reconfere sessão, app no ar e
 //!    acesso a cada 30 s e fecha em 12 h.
 //!
-//! `/_ratoeira/*` (ponte do `window.ratoeira`) fica em `c4_ponte_ratoeira`.
+//! `/<app>/_nucleo/*` (ponte do `window.nucleo`) fica em `c4_ponte`.
 //!
 //! Faltam (respondem `501`): transporte `uds` e app manual (`apps_manuais`).
 
@@ -60,7 +59,9 @@ use nucleo_subir::c4::dominios_e_proxy::{
     verificar_mutacao_proxy, verificar_upgrade_websocket,
 };
 use nucleo_subir::c4::manifesto_e_acesso::{
-    CABECALHO_IP_CLIENTE, ModoEntradaProxyApp, RotaPublicaApp, filtrar_cabecalhos_entrada_app,
+    CABECALHO_IDENTIDADE, CABECALHO_IP_CLIENTE, DadosIdentidadeApp, ModoEntradaProxyApp,
+    PapelConta, RotaPublicaApp, construir_payload_identidade, emitir_identidade_assinada,
+    filtrar_cabecalhos_entrada_app,
 };
 use zeroize::Zeroizing;
 
@@ -283,56 +284,52 @@ async fn sessao_do_app(
     })
 }
 
-/// TTL do `x-ratoeira-identidade` (o mesmo do `APPS.md`).
-const TTL_IDENTIDADE_RATOEIRA_S: i64 = 60;
+/// TTL do `x-nucleo-identidade` (`C4-11.2`).
+const TTL_IDENTIDADE_APP_S: i64 = 60;
 
-/// Quem vai no `x-ratoeira-identidade`.
-pub(crate) struct DadosIdentidadeRatoeira<'a> {
+/// Quem vai no `x-nucleo-identidade` emitido pelo proxy por caminho.
+pub(crate) struct DadosIdentidadeCaminho<'a> {
     pub email: &'a str,
     pub nome: &'a str,
     /// Nome do app, sem barra.
     pub app: &'a str,
+    pub papel: PapelConta,
     pub papel_app: &'a str,
-    /// Conta Linux da pessoa no host (`usuario` da Ratoeira), quando tem ambiente próprio.
+    /// Conta Linux da pessoa no host, quando tem ambiente próprio validado.
     pub usuario: Option<&'a str>,
-    /// `uid` dessa conta no host (`/etc/passwd`), só se `usuario` veio.
-    pub uid: Option<u32>,
 }
 
-/// `x-ratoeira-identidade` no formato do `APPS.md`: `{email, nome, app: "/<app>", papel, exp}`
-/// e, com conta Linux, `usuario` e `uid`. Público no crate para o teste conferir com o
-/// algoritmo que os apps usam.
-pub(crate) fn assinar_identidade_ratoeira(
-    d: &DadosIdentidadeRatoeira<'_>,
+/// Emite `x-nucleo-identidade` (`C4-11.2`) assinado via HMAC-SHA256 com o segredo do app.
+pub(crate) fn assinar_identidade_nucleo(
+    d: &DadosIdentidadeCaminho<'_>,
     agora: i64,
     segredo: &[u8],
 ) -> Result<String, ErroApi> {
-    use base64::Engine as _;
-    use hmac::{KeyInit, Mac};
-    let mut corpo = serde_json::json!({
-        "email": d.email,
-        "nome": d.nome,
-        "app": format!("/{}", d.app),
-        "papel": d.papel_app,
-        "exp": agora.saturating_add(TTL_IDENTIDADE_RATOEIRA_S),
-    });
-    if let Some(u) = d.usuario {
-        corpo["usuario"] = serde_json::Value::String(u.to_owned());
-        if let Some(uid) = d.uid {
-            corpo["uid"] = serde_json::Value::from(uid);
-        }
-    }
-    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let payload = b64.encode(corpo.to_string().as_bytes());
-    let mut m = <hmac::Hmac<sha2::Sha256> as KeyInit>::new_from_slice(segredo)
-        .map_err(|_| ErroApi::interno("proxy caminho: chave HMAC"))?;
-    m.update(payload.as_bytes());
-    let assinatura = b64.encode(m.finalize().into_bytes());
-    Ok(format!("{payload}.{assinatura}"))
+    let sessao_ref: String = util::aleatorio::<8>()
+        .map_err(|e| ErroApi::interno(&e))?
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect();
+    let payload = construir_payload_identidade(
+        DadosIdentidadeApp {
+            app: d.app.to_owned(),
+            pessoa: d.email.to_owned(),
+            nome: d.nome.to_owned(),
+            papel: d.papel,
+            papel_app: d.papel_app.to_owned(),
+            usuario_so: d.usuario.map(str::to_owned),
+            areas: None,
+            sessao_ref,
+        },
+        agora,
+        Some(TTL_IDENTIDADE_APP_S),
+    )
+    .map_err(erro_c4)?;
+    emitir_identidade_assinada(&payload, segredo).map_err(erro_c4)
 }
 
-/// `x-ratoeira-identidade` da pessoa no app, assinada com o segredo do app aberto no cofre.
-async fn identidade_ratoeira(
+/// `x-nucleo-identidade` da pessoa no app, assinada com o segredo do app aberto no cofre.
+async fn identidade_nucleo(
     nucleo: &crate::nucleo::NucleoDominio,
     app: &str,
     s: &Sessao,
@@ -376,22 +373,25 @@ async fn identidade_ratoeira(
     );
     let agora = util::agora_unix();
     let usuario = conta.usuario_so.as_deref().filter(|u| usuario_so_valido(u));
-    let uid = match usuario {
-        Some(u) => uid_no_host(u).await.filter(|uid| {
-            conta
-                .uid_so
-                .is_none_or(|gravado| gravado == i64::from(*uid))
-        }),
+    let usuario_confirmado = match usuario {
+        Some(u) => uid_no_host(u)
+            .await
+            .filter(|uid| {
+                conta
+                    .uid_so
+                    .is_none_or(|gravado| gravado == i64::from(*uid))
+            })
+            .map(|_| u),
         None => None,
     };
-    assinar_identidade_ratoeira(
-        &DadosIdentidadeRatoeira {
+    assinar_identidade_nucleo(
+        &DadosIdentidadeCaminho {
             email: &conta.email,
             nome: &conta.nome,
             app,
+            papel: conta.papel,
             papel_app: &papel_app,
-            usuario,
-            uid,
+            usuario: usuario_confirmado,
         },
         agora,
         segredo.as_bytes(),
@@ -424,14 +424,6 @@ async fn uid_no_host(usuario: &str) -> Option<u32> {
     let passwd = tokio::fs::read_to_string("/etc/passwd").await.ok()?;
     uid_em_passwd(&passwd, usuario)
 }
-
-/// Só o `x-ratoeira-identidade` vai ao app no modo caminho (medido nos apps da Ratoeira):
-/// há apps que, ao ver o `x-nucleo-identidade`, validam só com o segredo do núcleo e dão 401 ao
-/// processo que tem só o `ratoeira-segredo`; nenhum app aceita o do núcleo
-/// sem `NUCLEO_*` no ambiente, e quem põe esse ambiente é o runtime de apps, que ainda não existe.
-/// Quando existir, ele escolhe o contrato e este ponto passa a mandar o `x-nucleo-identidade`.
-/// Cabeçalho de identidade do contrato de apps da Ratoeira (`APPS.md`).
-pub(crate) const CABECALHO_IDENTIDADE_RATOEIRA: &str = "x-ratoeira-identidade";
 
 /// A cada quanto o túnel WebSocket reconfere sessão, app no ar e acesso da pessoa.
 const REVALIDAR_WS: Duration = Duration::from_secs(30);
@@ -802,7 +794,7 @@ pub(crate) async fn atender_app(
             }
             Err(e) => return Err(e),
         };
-        assinada = Some(identidade_ratoeira(&nucleo, app, &s).await?);
+        assinada = Some(identidade_nucleo(&nucleo, app, &s).await?);
         sessao = Some(s);
     }
 
@@ -814,7 +806,6 @@ pub(crate) async fn atender_app(
         .filter(|(n, _)| {
             let n = n.as_str();
             n != "cookie"
-                && !n.starts_with("x-ratoeira-")
                 && !SALTO_A_SALTO.contains(&n)
                 && !ENCAMINHAMENTO_DO_CLIENTE.contains(&n)
                 && !n.starts_with("x-forwarded-")
@@ -867,7 +858,7 @@ pub(crate) async fn atender_app(
     if let Some(id) = assinada.as_deref()
         && let Ok(v) = HeaderValue::from_str(id)
     {
-        cab.insert(HeaderName::from_static(CABECALHO_IDENTIDADE_RATOEIRA), v);
+        cab.insert(HeaderName::from_static(CABECALHO_IDENTIDADE), v);
     }
     if ws {
         cab.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
@@ -876,7 +867,7 @@ pub(crate) async fn atender_app(
         cab.remove(header::SEC_WEBSOCKET_EXTENSIONS);
     }
 
-    // O app recebe o caminho com o prefixo (`RATOEIRA_BASE`), como na Ratoeira.
+    // O app recebe o caminho com o prefixo (`NUCLEO_BASE`).
     let alvo_uri = partes
         .uri
         .path_and_query()

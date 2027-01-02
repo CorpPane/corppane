@@ -17,7 +17,7 @@ CREATE TABLE `conversas` (
 	`item_origem` integer,
 	`criado_em` integer NOT NULL,
 	`atualizado_em` integer NOT NULL
-, `situacao_em` integer, `cwd` text DEFAULT '' NOT NULL, `inicio` text DEFAULT '' NOT NULL, `espera` text DEFAULT '' NOT NULL, `pessoa_em` integer, `parou_em` integer, `pede` text DEFAULT '' NOT NULL, `visto_em` integer, `situacao_de` text DEFAULT '' NOT NULL, `pede_subir` text DEFAULT '' NOT NULL, `declarar_em` integer, `limite` text DEFAULT '' NOT NULL, `rodando` integer DEFAULT 0 NOT NULL, `rodando_desde` integer, `area_ratoeira` text DEFAULT '' NOT NULL, `funcionario_id` integer, `startup_id` integer, `branch` text DEFAULT '' NOT NULL, `worktree_path` text DEFAULT '' NOT NULL, `epoca_prompt` integer DEFAULT 1 NOT NULL, `ultimo_checkpoint` text DEFAULT '' NOT NULL, `modelo_atual` text DEFAULT '' NOT NULL, `mae_id` integer, `sessoes_antes` text DEFAULT '[]' NOT NULL, `vistas` text DEFAULT '' NOT NULL, `vistas_desde` integer, `resumo_em` integer, `sem_resumo_em` integer, `escopo` text DEFAULT '' NOT NULL, `espera_opcoes` text DEFAULT '[]' NOT NULL);
+, `situacao_em` integer, `cwd` text DEFAULT '' NOT NULL, `inicio` text DEFAULT '' NOT NULL, `espera` text DEFAULT '' NOT NULL, `pessoa_em` integer, `parou_em` integer, `pede` text DEFAULT '' NOT NULL, `visto_em` integer, `situacao_de` text DEFAULT '' NOT NULL, `pede_subir` text DEFAULT '' NOT NULL, `declarar_em` integer, `limite` text DEFAULT '' NOT NULL, `rodando` integer DEFAULT 0 NOT NULL, `rodando_desde` integer, `area_legada` text DEFAULT '' NOT NULL, `funcionario_id` integer, `startup_id` integer, `branch` text DEFAULT '' NOT NULL, `worktree_path` text DEFAULT '' NOT NULL, `epoca_prompt` integer DEFAULT 1 NOT NULL, `ultimo_checkpoint` text DEFAULT '' NOT NULL, `modelo_atual` text DEFAULT '' NOT NULL, `mae_id` integer, `sessoes_antes` text DEFAULT '[]' NOT NULL, `vistas` text DEFAULT '' NOT NULL, `vistas_desde` integer, `resumo_em` integer, `sem_resumo_em` integer, `escopo` text DEFAULT '' NOT NULL, `espera_opcoes` text DEFAULT '[]' NOT NULL);
 CREATE TABLE `itens` (
 	`id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,
 	`email` text NOT NULL,
@@ -35,7 +35,7 @@ CREATE TABLE `itens` (
 	`criado_em` integer NOT NULL,
 	`decidido_em` integer,
 	`entregue_em` integer
-, `modelo_tarefa` text DEFAULT '' NOT NULL, `esforco_tarefa` text DEFAULT '' NOT NULL, `anexos` text DEFAULT '[]' NOT NULL, `area_ratoeira` text DEFAULT '' NOT NULL, `funcionario_id` integer, `startup_id` integer, `especialidade` text DEFAULT '' NOT NULL, `origem` text DEFAULT 'manual' NOT NULL, `autoridade` text DEFAULT '' NOT NULL);
+, `modelo_tarefa` text DEFAULT '' NOT NULL, `esforco_tarefa` text DEFAULT '' NOT NULL, `anexos` text DEFAULT '[]' NOT NULL, `area_legada` text DEFAULT '' NOT NULL, `funcionario_id` integer, `startup_id` integer, `especialidade` text DEFAULT '' NOT NULL, `origem` text DEFAULT 'manual' NOT NULL, `autoridade` text DEFAULT '' NOT NULL);
 CREATE TABLE `entregas` (
 	`id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,
 	`email` text NOT NULL,
@@ -88,7 +88,7 @@ CREATE TABLE `duvidas` (
 	`criado_em` integer NOT NULL,
 	`respondida_em` integer,
 	`entregue_em` integer
-, `origem` text DEFAULT '' NOT NULL, `chave` text DEFAULT '' NOT NULL, `titulo` text DEFAULT '' NOT NULL, `contexto` text DEFAULT '' NOT NULL, `area_ratoeira` text DEFAULT '' NOT NULL, `item_id` integer, `motivo` text DEFAULT '' NOT NULL, `mandando_em` integer, `anexos` text DEFAULT '[]' NOT NULL, `resposta_via` text DEFAULT '' NOT NULL, `modo` text DEFAULT '' NOT NULL, `livre` text DEFAULT '' NOT NULL, `dados` text DEFAULT '{}' NOT NULL, `resultado` text DEFAULT '' NOT NULL);
+, `origem` text DEFAULT '' NOT NULL, `chave` text DEFAULT '' NOT NULL, `titulo` text DEFAULT '' NOT NULL, `contexto` text DEFAULT '' NOT NULL, `area_legada` text DEFAULT '' NOT NULL, `item_id` integer, `motivo` text DEFAULT '' NOT NULL, `mandando_em` integer, `anexos` text DEFAULT '[]' NOT NULL, `resposta_via` text DEFAULT '' NOT NULL, `modo` text DEFAULT '' NOT NULL, `livre` text DEFAULT '' NOT NULL, `dados` text DEFAULT '{}' NOT NULL, `resultado` text DEFAULT '' NOT NULL);
 CREATE TABLE `agendados` (
 	`id` integer PRIMARY KEY AUTOINCREMENT NOT NULL,
 	`email` text NOT NULL,
@@ -98,7 +98,7 @@ CREATE TABLE `agendados` (
 	`repetir` integer DEFAULT 0 NOT NULL,
 	`origem` text DEFAULT 'pessoa' NOT NULL,
 	`estado` text DEFAULT 'agendado' NOT NULL,
-	`area_ratoeira` text DEFAULT '' NOT NULL,
+	`area_legada` text DEFAULT '' NOT NULL,
 	`vezes` integer DEFAULT 0 NOT NULL,
 	`ultimo_em` integer,
 	`item_id` integer,
@@ -127,7 +127,7 @@ CREATE TABLE `startups` (
 	`slug` text NOT NULL,
 	`nome` text NOT NULL,
 	`descricao` text DEFAULT '' NOT NULL,
-	`area_ratoeira` text DEFAULT '' NOT NULL,
+	`area_legada` text DEFAULT '' NOT NULL,
 	`cwd_padrao` text DEFAULT '' NOT NULL,
 	`repos` text DEFAULT '[]' NOT NULL,
 	`cor` text DEFAULT '#3b82f6' NOT NULL,
@@ -544,7 +544,7 @@ CREATE TABLE `rotinas_so` (
 	`funcionario_id` integer,
 	`conversa_id` integer,
 	`item_id` integer,
-	`area_ratoeira` text DEFAULT '' NOT NULL,
+	`area_legada` text DEFAULT '' NOT NULL,
 	`proxima_em` integer,
 	`rodando_desde` integer,
 	`execucao_atual` text DEFAULT '' NOT NULL,

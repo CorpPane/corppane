@@ -16360,7 +16360,7 @@ pub(crate) async fn sincronizar_rotina_so_shell_tx(
             .fetch_optional(&mut *conn)
             .await?
         {
-            raizes_abs.push(format!("/srv/ratoeira/areas/{aid}"));
+            raizes_abs.push(format!("/srv/corppane/areas/{aid}"));
             let tem_nos_areas: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'nos_areas'",
             )

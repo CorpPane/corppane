@@ -245,44 +245,6 @@ describe("Gate CI P10/P14 (scripts/gate-p10.mjs)", () => {
     });
   });
 
-  test("3b. Exceção P14 de compatibilidade (#5654): só nos arquivos listados, só nos nomes do contrato", () => {
-    comTempDir("gate-p10-compat-", (dir) => {
-      montarFixtureLimpo(dir);
-      // Coberto: arquivo da lista + nomes do contrato.
-      escrever(
-        dir,
-        "crates/servico/src/c4_ponte_ratoeira.rs",
-        [
-          'pub const ROTA: &str = "/_ratoeira/app.js";',
-          'pub const CAB: &str = "x-ratoeira-assinatura";',
-          'pub const JANELA: &str = "window.ratoeira";',
-          'pub const DESCRITOR: &str = "ratoeira-play.json";',
-          "",
-        ].join("\n"),
-      );
-      const ok = rodarGate(["--root", dir, "--json"]);
-      assert.equal(ok.status, 0, `esperado exit 0:\n${ok.stdout}\n${ok.stderr}`);
-      const hig = ok.json.secoes.higiene_p10_p14;
-      assert.equal(hig.violacoes.length, 0);
-      assert.ok(hig.excecao_p14_compat.length >= 4, "os 4 nomes do contrato vão para a exceção, não somem");
-
-      // Não coberto: outro P14 no mesmo arquivo, P10 no mesmo arquivo e o mesmo nome fora da lista.
-      escrever(
-        dir,
-        "crates/servico/src/c4_ponte_ratoeira.rs",
-        ['pub const ROTA: &str = "/_ratoeira/app.js";', 'pub const LEGADO: &str = "/opt/ratoeira/bin/motor";', 'pub const X: &str = "agentes.chat";', ""].join("\n"),
-      );
-      escrever(dir, "crates/servico/src/outro.rs", ['pub const ROTA: &str = "/_ratoeira/app.js";', ""].join("\n"));
-      const r = rodarGate(["--root", dir, "--json"]);
-      assert.equal(r.status, 1, `esperado exit 1:\n${r.stdout}`);
-      const v = r.json.secoes.higiene_p10_p14.violacoes;
-      assert.ok(v.some((x) => x.arquivo === "crates/servico/src/c4_ponte_ratoeira.rs" && x.regra === "p14_opt_ratoeira"), "/opt/ratoeira segue barrado no arquivo da exceção");
-      assert.ok(v.some((x) => x.arquivo === "crates/servico/src/c4_ponte_ratoeira.rs" && x.grupo === "P10"), "P10 segue barrado no arquivo da exceção");
-      assert.ok(v.some((x) => x.arquivo === "crates/servico/src/outro.rs" && x.regra === "p14_rota_ratoeira"), "/_ratoeira fora da lista segue barrado");
-      assert.ok(!v.some((x) => x.arquivo === "crates/servico/src/c4_ponte_ratoeira.rs" && x.regra === "p14_rota_ratoeira"));
-    });
-  });
-
   test("3. Caso negativo (a): strings e acoplamento proibidos P10/P14 em produção retornam exit 1", () => {
     comTempDir("gate-p10-higiene-", (dir) => {
       montarFixtureLimpo(dir);
@@ -290,7 +252,7 @@ describe("Gate CI P10/P14 (scripts/gate-p10.mjs)", () => {
         dir,
         "src/acoplado.rs",
         [
-          'pub const LEGADO_PATH: &str = "/opt/ratoeira/bin/motor";',
+          'pub const LEGADO_UID: &str = "app-orquestrador";',
           'pub const QUEIJEIRA: &str = "http://127.0.0.1:6768/publico/gancho.sh";',
           'pub const SPINNER: &str = "PixelOrbit";',
           'pub const REF_EXTERNA: &str = "https://agentes.chat/x";',
@@ -303,7 +265,7 @@ describe("Gate CI P10/P14 (scripts/gate-p10.mjs)", () => {
       assert.equal(r.status, 1, "deve falhar com exit 1");
       assert.equal(r.json.ok, false);
       const regras = new Set(r.json.secoes.higiene_p10_p14.violacoes.map((v) => v.regra));
-      assert.ok(regras.has("p14_opt_ratoeira"), "deve detectar /opt/ratoeira");
+      assert.ok(regras.has("p14_uid_app_orquestrador"), "deve detectar app-orquestrador");
       assert.ok(regras.has("p14_porta_6768"), "deve detectar 127.0.0.1:6768");
       assert.ok(regras.has("p10_pixel_orbit"), "deve detectar PixelOrbit");
       assert.ok(regras.has("p10_agentes_chat"), "deve detectar agentes.chat");
@@ -982,7 +944,7 @@ describe("Gate CI P10/P14 (scripts/gate-p10.mjs)", () => {
     });
   });
 
-  test("11. Regressão Bloco 3: higiene em dados/ + ratoeira-* genérico + CSP com {nonce} e default-src", () => {
+  test("11. Regressão Bloco 3: higiene em dados/ + legado P14 + CSP com {nonce} e default-src", () => {
     comTempDir("gate-p10-b3-dados-csp-", (dir) => {
       montarFixtureLimpo(dir);
       escrever(
@@ -990,8 +952,8 @@ describe("Gate CI P10/P14 (scripts/gate-p10.mjs)", () => {
         "dados/agentes.toml",
         [
           "[agente]",
-          'servico = "ratoeira-navegador"',
-          'unit = "ratoeira-app@orquestrador"',
+          'usuario = "app-orquestrador"',
+          'endpoint = "http://127.0.0.1:6768/saude"',
           "",
         ].join("\n"),
       );
@@ -1010,12 +972,12 @@ describe("Gate CI P10/P14 (scripts/gate-p10.mjs)", () => {
       assert.equal(r.status, 1);
       const higViols = r.json.secoes.higiene_p10_p14.violacoes;
       assert.ok(
-        higViols.some((v) => v.arquivo === "dados/agentes.toml" && v.regra === "p14_artefato_ratoeira" && v.encontrado === "ratoeira-navegador"),
-        "deve detectar ratoeira-navegador em dados/agentes.toml",
+        higViols.some((v) => v.arquivo === "dados/agentes.toml" && v.regra === "p14_uid_app_orquestrador" && v.encontrado === "app-orquestrador"),
+        "deve detectar app-orquestrador em dados/agentes.toml",
       );
       assert.ok(
-        higViols.some((v) => v.arquivo === "dados/agentes.toml" && v.regra === "p14_artefato_ratoeira" && v.encontrado === "ratoeira-app@orquestrador"),
-        "deve detectar ratoeira-app@orquestrador em dados/agentes.toml",
+        higViols.some((v) => v.arquivo === "dados/agentes.toml" && v.regra === "p14_porta_6768" && v.encontrado === "127.0.0.1:6768"),
+        "deve detectar 127.0.0.1:6768 em dados/agentes.toml",
       );
 
       const cspRegras = new Set(r.json.secoes.rust_e_csp.csp.violacoes.map((v) => v.regra));

@@ -583,7 +583,7 @@ const FORA: &[(&str, &str)] = &[
 /// Colunas do antigo com outro nome no CorpPane.
 fn nome_no_destino(coluna: &str) -> &str {
     match coluna {
-        "area_ratoeira" => "area_trabalho",
+        "area_legada" => "area_trabalho",
         c => c,
     }
 }
