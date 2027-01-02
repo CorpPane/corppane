@@ -15,9 +15,9 @@ use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
 
 use crate::texto::{
-    bytes_para_hex, cortar_chars, data_br, definir_permissao, dia_compacto_br, garantir_dir_seguro,
-    hex_aleatorio, ler_arquivo_limitado, parsear_dia_iso_utc_ms, sem_acento_minusculo,
-    usuario_seguro,
+    bytes_para_hex, cortar_chars, data_br, definir_permissao, dentro_de_raiz, dia_compacto_br,
+    garantir_dir_seguro, hex_aleatorio, iso_utc_ms, ler_arquivo_limitado, parsear_dia_iso_utc_ms,
+    sem_acento_minusculo, usuario_seguro,
 };
 
 pub const MAX_PENDENTES: usize = 20;
@@ -269,12 +269,86 @@ pub struct ListaTarefas {
     pub pedidos: Vec<PedidoTarefaTela>,
 }
 
+/// Ações diretas da tela `/agenda` (N3-B: `POST /api/v1/agenda/tarefas/{id}/acao`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcaoTarefaTela {
+    Concluir,
+    Reabrir,
+    Aprovar,
+    Negar,
+    Bloquear,
+    Dono,
+    Mover,
+}
+
+impl AcaoTarefaTela {
+    pub fn parse(bruta: &str) -> Option<Self> {
+        match bruta.trim() {
+            "concluir" => Some(Self::Concluir),
+            "reabrir" => Some(Self::Reabrir),
+            "aprovar" => Some(Self::Aprovar),
+            "negar" => Some(Self::Negar),
+            "bloquear" => Some(Self::Bloquear),
+            "dono" => Some(Self::Dono),
+            "mover" => Some(Self::Mover),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Concluir => "concluir",
+            Self::Reabrir => "reabrir",
+            Self::Aprovar => "aprovar",
+            Self::Negar => "negar",
+            Self::Bloquear => "bloquear",
+            Self::Dono => "dono",
+            Self::Mover => "mover",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EntradaAcaoTarefaTela {
+    pub motivo: Option<String>,
+    pub nota: Option<String>,
+    pub condicao: Option<String>,
+    pub evidencia: Option<String>,
+    pub dono: Option<String>,
+    pub para: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResultadoAcaoTarefaTela {
+    pub pedido_id: String,
+    pub acao: String,
+    pub tarefa_id: String,
+    pub status_anterior: StatusTarefa,
+    pub status: StatusTarefa,
+    pub owner: Option<String>,
+}
+
 /// Valida o formato de id de tarefa: `^[a-z0-9-]{3,64}$`.
 pub fn id_tarefa_valido(id: &str) -> bool {
     let b = id.as_bytes();
     (3..=64).contains(&b.len())
         && b.iter()
             .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+/// Valida identificador de dono/funcionário (`^[a-z0-9][a-z0-9._:-]{0,79}$`, sem `@`).
+pub fn dono_tarefa_valido(dono: &str) -> bool {
+    let b = dono.as_bytes();
+    if b.is_empty() || b.len() > 80 {
+        return false;
+    }
+    let primeiro_ok = b[0].is_ascii_lowercase() || b[0].is_ascii_digit();
+    primeiro_ok
+        && b[1..].iter().all(|&c| {
+            c.is_ascii_lowercase()
+                || c.is_ascii_digit()
+                || matches!(c, b'.' | b'_' | b':' | b'-')
+        })
 }
 
 /// Valida o formato de id de pedido na fila: `^[a-z0-9]{6,32}$`.
@@ -574,13 +648,7 @@ impl GerenciadorTarefas {
     }
 
     fn ler_retrato_arquivo(&self, arq: &Path) -> Option<(RetratoTarefas, String)> {
-        let bytes = ler_arquivo_limitado(arq, "retrato de tarefas", MAX_ARQUIVO_TAREFAS).ok()?;
-        let r: RetratoTarefas = serde_json::from_slice(&bytes).ok()?;
-        let versao = bytes_para_hex(&Sha256::digest(&bytes))
-            .chars()
-            .take(12)
-            .collect();
-        Some((r, versao))
+        ler_retrato_arquivo_em(arq)
     }
 
     fn retrato(&self, area_id: &str) -> Option<(RetratoTarefas, String)> {
@@ -731,57 +799,12 @@ impl GerenciadorTarefas {
     /// Aplica um retrato recebido de uma área ou de um usuário sem fila.
     pub fn importar_retrato(
         &self,
-        mut retrato: RetratoTarefas,
+        retrato: RetratoTarefas,
         area_id: Option<&str>,
         usuario: &str,
         agora_ms: i64,
     ) -> Result<(), Recusa> {
-        if !usuario_seguro(usuario) {
-            return Err(Recusa::entrada_invalida("Nome de usuário inválido."));
-        }
-        if retrato.tipo != "tarefas" || retrato.em <= 0 {
-            return Err(Recusa::entrada_invalida("Retrato de tarefas inválido."));
-        }
-        if retrato.tarefas.len() > 3000 || retrato.concluidas.len() > 300 {
-            return Err(Recusa::entrada_invalida(
-                "Retrato de tarefas excede o limite permitido.",
-            ));
-        }
-        for t in retrato.tarefas.iter().chain(retrato.concluidas.iter()) {
-            if !id_tarefa_valido(&t.id) {
-                return Err(Recusa::entrada_invalida(format!(
-                    "Id de tarefa inválido no retrato: {}",
-                    t.id
-                )));
-            }
-        }
-        retrato.recebido = agora_ms;
-        retrato.de = Some(usuario.to_owned());
-
-        if let Some(aid) = area_id {
-            area_id_seguro(aid)?;
-            gravar_json_atomico(&self.arq_retrato(aid), &retrato)?;
-            let arq_sf = self.arq_sem_fila(usuario)?;
-            let _ = fs::remove_file(arq_sf);
-        } else if retrato.area.is_none() {
-            let arq_sf = self.arq_sem_fila(usuario)?;
-            gravar_json_atomico(&arq_sf, &retrato)?;
-            if let Ok(entries) = fs::read_dir(&self.pasta_tarefas) {
-                for ent in entries.flatten() {
-                    let nome = ent.file_name();
-                    let Some(s) = nome.to_str() else { continue };
-                    if s.starts_with("area-")
-                        && s.ends_with(".json")
-                        && !s.ends_with("-pedidos.json")
-                        && let Some((r, _)) = self.ler_retrato_arquivo(&ent.path())
-                        && r.de.as_deref() == Some(usuario)
-                    {
-                        let _ = fs::remove_file(ent.path());
-                    }
-                }
-            }
-        }
-        Ok(())
+        gravar_retrato_em_pasta(&self.pasta_tarefas, retrato, area_id, usuario, agora_ms)
     }
 
     pub async fn criar(
@@ -1096,6 +1119,161 @@ impl GerenciadorTarefas {
         self.anotar_registro(&p.email, &p.via, "tarefa-desbloquear", &t.id, "", agora_ms)
             .await?;
         Ok(ped.id)
+    }
+
+    /// Executa diretamente em `<área>/operacao/tarefas` uma ação da Agenda N3-B
+    /// (`concluir`, `reabrir`, `aprovar`, `negar`, `bloquear`, `dono` ou `mover`), respeitando o
+    /// mutex `.locks/<id>.lock`, `.journal/<id>.json`, confinamento anti-symlink, preservação de
+    /// todos os campos de `task.json` (como `testes` e `onde`) e a ordem "mover pasta antes de
+    /// salvar". Após gravar, atualiza o retrato da área e grava auditoria em `registro`.
+    pub async fn executar_acao_tela(
+        &self,
+        p: &PessoaTarefa,
+        area: &AreaTarefa,
+        tarefa_id: &str,
+        acao: AcaoTarefaTela,
+        entrada: EntradaAcaoTarefaTela,
+        agora_ms: i64,
+    ) -> Result<ResultadoAcaoTarefaTela, Recusa> {
+        area_id_seguro(&area.id)?;
+        if !id_tarefa_valido(tarefa_id) {
+            return Err(Recusa::entrada_invalida("Identificador de tarefa inválido."));
+        }
+        let motivo = validar_texto_opcional(entrada.motivo.as_deref(), "motivo", 4000)?;
+        let nota = validar_texto_opcional(entrada.nota.as_deref(), "nota", 4000)?;
+        let condicao = validar_texto_opcional(entrada.condicao.as_deref(), "condicao", 1000)?;
+        let evidencia = validar_texto_opcional(entrada.evidencia.as_deref(), "evidencia", 4000)?;
+
+        let mut dono_limpo: Option<String> = None;
+        let mut destino_mover: Option<StatusTarefa> = None;
+        match acao {
+            AcaoTarefaTela::Bloquear => {
+                if motivo.is_none() && nota.is_none() {
+                    return Err(Recusa::entrada_invalida("Informe o motivo do bloqueio."));
+                }
+            }
+            AcaoTarefaTela::Dono => {
+                let bruto = entrada
+                    .dono
+                    .as_deref()
+                    .map(str::trim)
+                    .map(|s| s.trim_start_matches('@').trim())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if !dono_tarefa_valido(&bruto) {
+                    return Err(Recusa::entrada_invalida(
+                        "Identificador de dono inválido (use letras, números, '-', '_' ou '.').",
+                    ));
+                }
+                dono_limpo = Some(bruto);
+            }
+            AcaoTarefaTela::Mover => {
+                let para = entrada
+                    .para
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                destino_mover = Some(match para.as_str() {
+                    "prontas" => StatusTarefa::Prontas,
+                    "bloqueadas" => StatusTarefa::Bloqueadas,
+                    "concluidas" => StatusTarefa::Concluidas,
+                    _ => {
+                        return Err(Recusa::entrada_invalida(
+                            "Coluna de destino inválida (use prontas, bloqueadas ou concluidas).",
+                        ));
+                    }
+                });
+            }
+            AcaoTarefaTela::Concluir
+            | AcaoTarefaTela::Reabrir
+            | AcaoTarefaTela::Aprovar
+            | AcaoTarefaTela::Negar => {}
+        }
+
+        let Some(raiz) = fila_da_area(Path::new(&area.caminho)) else {
+            return Err(Recusa::conflito(
+                "Essa área ainda não tem fila de tarefas em disco (operacao/tarefas).",
+            ));
+        };
+        let usuario_por = p
+            .usuario
+            .as_deref()
+            .filter(|u| usuario_seguro(u))
+            .or_else(|| p.email.split('@').next().filter(|s| !s.is_empty()))
+            .unwrap_or("tela");
+        let por = por_de(usuario_por);
+        let usuario_ret = p
+            .usuario
+            .as_deref()
+            .filter(|u| usuario_seguro(u))
+            .unwrap_or("servidor")
+            .to_owned();
+        let nome_curto = primeiro_nome(p);
+        let tid = tarefa_id.to_owned();
+        let params = ParamsMutacaoDisco {
+            acao,
+            por,
+            nome_curto,
+            motivo,
+            nota,
+            condicao,
+            evidencia,
+            dono: dono_limpo,
+            destino_mover,
+            agora_ms,
+        };
+        let pasta_tarefas = self.pasta_tarefas.clone();
+        let area_sync = area.clone();
+        let usuario_sync = usuario_ret.clone();
+        let (res_disco, marca_sync) = tokio::task::spawn_blocking(move || {
+            let res = executar_acao_tela_em_disco(&raiz, &tid, params)?;
+            let marca =
+                sincronizar_area_em_pasta(&pasta_tarefas, &area_sync, &usuario_sync, agora_ms)
+                    .ok()
+                    .flatten();
+            Ok::<_, Recusa>((res, marca))
+        })
+        .await
+        .map_err(|e| Recusa::erro_interno(format!("falha ao executar ação na tarefa: {e}")))??;
+
+        let pedido_id = hex_aleatorio(8)?;
+        if let Some(marca) = marca_sync {
+            self.ultimas_marcas
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(area.id.clone(), marca);
+        }
+        let detalhe = match acao {
+            AcaoTarefaTela::Dono => res_disco
+                .owner
+                .as_deref()
+                .map(|o| format!("dono @{o}"))
+                .unwrap_or_default(),
+            AcaoTarefaTela::Mover => format!(
+                "{} -> {}",
+                res_disco.status_anterior.as_str(),
+                res_disco.status.as_str()
+            ),
+            _ => res_disco.status.as_str().to_owned(),
+        };
+        self.anotar_registro(
+            &p.email,
+            &p.via,
+            &format!("tarefa-{}", acao.as_str()),
+            tarefa_id,
+            &detalhe,
+            agora_ms,
+        )
+        .await?;
+        Ok(ResultadoAcaoTarefaTela {
+            pedido_id,
+            acao: acao.as_str().to_owned(),
+            tarefa_id: tarefa_id.to_owned(),
+            status_anterior: res_disco.status_anterior,
+            status: res_disco.status,
+            owner: res_disco.owner,
+        })
     }
 
     pub fn cancelar(
@@ -1483,13 +1661,7 @@ fn marca_espera(texto: &str) -> Option<bool> {
     }
 }
 
-fn espera_leo(v: &serde_json::Value, status: StatusTarefa) -> bool {
-    if !matches!(
-        status,
-        StatusTarefa::Prontas | StatusTarefa::Bloqueadas | StatusTarefa::Retomar
-    ) {
-        return false;
-    }
+fn historico_tem_espera_leo(v: &serde_json::Value) -> bool {
     let mut espera = false;
     for h in v["historico"]
         .as_array()
@@ -1506,6 +1678,103 @@ fn espera_leo(v: &serde_json::Value, status: StatusTarefa) -> bool {
         }
     }
     espera
+}
+
+fn encerrar_espera_na_nota(v: &serde_json::Value, texto: &str) -> String {
+    if historico_tem_espera_leo(v) && marca_espera(texto).is_none() {
+        cortar_chars(&format!("espera-leo: não — {texto}"), 4000, true)
+    } else {
+        texto.to_owned()
+    }
+}
+
+fn espera_leo(v: &serde_json::Value, status: StatusTarefa) -> bool {
+    matches!(
+        status,
+        StatusTarefa::Prontas | StatusTarefa::Bloqueadas | StatusTarefa::Retomar
+    ) && historico_tem_espera_leo(v)
+}
+
+fn ler_retrato_arquivo_em(arq: &Path) -> Option<(RetratoTarefas, String)> {
+    let bytes = ler_arquivo_limitado(arq, "retrato de tarefas", MAX_ARQUIVO_TAREFAS).ok()?;
+    let r: RetratoTarefas = serde_json::from_slice(&bytes).ok()?;
+    let versao = bytes_para_hex(&Sha256::digest(&bytes))
+        .chars()
+        .take(12)
+        .collect();
+    Some((r, versao))
+}
+
+fn gravar_retrato_em_pasta(
+    pasta_tarefas: &Path,
+    mut retrato: RetratoTarefas,
+    area_id: Option<&str>,
+    usuario: &str,
+    agora_ms: i64,
+) -> Result<(), Recusa> {
+    if !usuario_seguro(usuario) {
+        return Err(Recusa::entrada_invalida("Nome de usuário inválido."));
+    }
+    if retrato.tipo != "tarefas" || retrato.em <= 0 {
+        return Err(Recusa::entrada_invalida("Retrato de tarefas inválido."));
+    }
+    if retrato.tarefas.len() > 3000 || retrato.concluidas.len() > 300 {
+        return Err(Recusa::entrada_invalida(
+            "Retrato de tarefas excede o limite permitido.",
+        ));
+    }
+    for t in retrato.tarefas.iter().chain(retrato.concluidas.iter()) {
+        if !id_tarefa_valido(&t.id) {
+            return Err(Recusa::entrada_invalida(format!(
+                "Id de tarefa inválido no retrato: {}",
+                t.id
+            )));
+        }
+    }
+    retrato.recebido = agora_ms;
+    retrato.de = Some(usuario.to_owned());
+
+    let arq_sf = pasta_tarefas.join(format!("{usuario}.json"));
+    if let Some(aid) = area_id {
+        area_id_seguro(aid)?;
+        gravar_json_atomico(&pasta_tarefas.join(format!("area-{aid}.json")), &retrato)?;
+        let _ = fs::remove_file(arq_sf);
+    } else if retrato.area.is_none() {
+        gravar_json_atomico(&arq_sf, &retrato)?;
+        if let Ok(entries) = fs::read_dir(pasta_tarefas) {
+            for ent in entries.flatten() {
+                let nome = ent.file_name();
+                let Some(s) = nome.to_str() else { continue };
+                if s.starts_with("area-")
+                    && s.ends_with(".json")
+                    && !s.ends_with("-pedidos.json")
+                    && let Some((r, _)) = ler_retrato_arquivo_em(&ent.path())
+                    && r.de.as_deref() == Some(usuario)
+                {
+                    let _ = fs::remove_file(ent.path());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sincronizar_area_em_pasta(
+    pasta_tarefas: &Path,
+    area: &AreaTarefa,
+    usuario: &str,
+    agora_ms: i64,
+) -> Result<Option<MarcaPastasStatus>, Recusa> {
+    area_id_seguro(&area.id)?;
+    let Some(raiz) = fila_da_area(Path::new(&area.caminho)) else {
+        return Ok(None);
+    };
+    let marca_agora = marca_pastas_status(&raiz);
+    let Some(ret) = coletar_retrato_area(Path::new(&area.caminho), agora_ms)? else {
+        return Ok(None);
+    };
+    gravar_retrato_em_pasta(pasta_tarefas, ret, Some(&area.id), usuario, agora_ms)?;
+    Ok(Some(marca_agora))
 }
 
 /// Projeta um `task.json` da CLI no formato `Tarefa` do retrato. `None` = ilegível/divergente.
@@ -1795,6 +2064,787 @@ fn achar_tarefa_disco(raiz: &Path, id: &str) -> Option<(StatusTarefa, serde_json
 pub const ACOES_EXECUTOR: [&str; 3] = ["criar", "anotar", "desbloquear"];
 /// Tentativas de resultado incerto antes de desistir com erro.
 pub const MAX_TENTATIVAS_INCERTAS: i64 = 3;
+
+// ------------------------------------------------------------------ Mutação direta em disco (N3-B)
+//
+// Compatível com `scripts/tarefas.mjs` e `scripts/pendencias.mjs`:
+// - serializa por `<raiz>/.locks/<id>.lock` (`create_new`, espera até 5 s, sem apagar lock órfão);
+// - recusa se `<raiz>/.journal/<id>.json` existir (transação pendente da CLI);
+// - rejeita symlinks, caminhos fora de `raiz`, IDs duplicados e `task.json` divergente;
+// - preserva todas as chaves desconhecidas (`testes`, `onde`, `run_id`, etc.);
+// - move a pasta ANTES de salvar `task.json`;
+// - grava `task.json` atomicamente SEM `chmod 0o600`, preservando as ACLs POSIX da área.
+
+const ESPERA_LOCK_TAREFA_MS: u64 = 5_000;
+const MAX_CLAIM_LOCK: usize = 64 * 1024;
+
+struct ParamsMutacaoDisco {
+    acao: AcaoTarefaTela,
+    por: String,
+    nome_curto: String,
+    motivo: Option<String>,
+    nota: Option<String>,
+    condicao: Option<String>,
+    evidencia: Option<String>,
+    dono: Option<String>,
+    destino_mover: Option<StatusTarefa>,
+    agora_ms: i64,
+}
+
+struct ResMutacaoDisco {
+    status_anterior: StatusTarefa,
+    status: StatusTarefa,
+    owner: Option<String>,
+}
+
+struct MutexTarefaDisco {
+    caminho: PathBuf,
+}
+
+impl Drop for MutexTarefaDisco {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.caminho);
+    }
+}
+
+fn pid_morto_em_linux(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let proc_dir = Path::new("/proc");
+        proc_dir.is_dir() && !proc_dir.join(pid.to_string()).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn exigir_dir_real_sob_raiz(raiz_real: &Path, dir: &Path) -> Result<PathBuf, Recusa> {
+    let meta = fs::symlink_metadata(dir).map_err(|e| {
+        Recusa::erro_interno(format!("falha ao inspecionar {}: {e}", dir.display()))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(Recusa::conflito(format!(
+            "Pasta da fila recusada (symlink ou não-diretório): {}",
+            dir.display()
+        )));
+    }
+    let real = fs::canonicalize(dir).map_err(|e| {
+        Recusa::erro_interno(format!("falha ao resolver {}: {e}", dir.display()))
+    })?;
+    if !dentro_de_raiz(&real, raiz_real) {
+        return Err(Recusa::conflito(
+            "Pasta da fila resolve para fora da raiz de tarefas.",
+        ));
+    }
+    Ok(real)
+}
+
+fn garantir_subdir_fila(raiz_real: &Path, nome: &str) -> Result<PathBuf, Recusa> {
+    let dir = raiz_real.join(nome);
+    match fs::symlink_metadata(&dir) {
+        Ok(_) => exigir_dir_real_sob_raiz(raiz_real, &dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match fs::create_dir(&dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => {
+                    return Err(Recusa::erro_interno(format!(
+                        "falha ao criar pasta da fila {}: {err}",
+                        dir.display()
+                    )));
+                }
+            }
+            exigir_dir_real_sob_raiz(raiz_real, &dir)
+        }
+        Err(e) => Err(Recusa::erro_interno(format!(
+            "falha ao inspecionar pasta da fila {}: {e}",
+            dir.display()
+        ))),
+    }
+}
+
+impl MutexTarefaDisco {
+    fn adquirir(raiz_real: &Path, id: &str, agora_ms: i64) -> Result<Self, Recusa> {
+        let dir_locks = garantir_subdir_fila(raiz_real, ".locks")?;
+        let lock = dir_locks.join(format!("{id}.lock"));
+        let inicio = std::time::Instant::now();
+        let pid_proprio = std::process::id();
+        let corpo = serde_json::json!({
+            "pid": pid_proprio,
+            "quando": iso_utc_ms(agora_ms),
+        })
+        .to_string();
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&lock) {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(corpo.as_bytes()) {
+                        drop(f);
+                        let _ = fs::remove_file(&lock);
+                        return Err(Recusa::erro_interno(format!(
+                            "falha ao gravar lock da tarefa: {e}"
+                        )));
+                    }
+                    return Ok(Self { caminho: lock });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let obs = fs::read_to_string(&lock).ok();
+                    let dono_pid = obs
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                        .and_then(|v| v["pid"].as_u64())
+                        .and_then(|p| u32::try_from(p).ok());
+                    if let (Some(pid), Some(obs_antes)) = (dono_pid, obs.as_deref())
+                        && pid != pid_proprio
+                        && pid_morto_em_linux(pid)
+                    {
+                        if fs::read_to_string(&lock).ok().as_deref() != Some(obs_antes) {
+                            continue;
+                        }
+                        return Err(Recusa::conflito(format!(
+                            "Mutex órfão do processo {pid} nesta tarefa; confira antes de remover o lock."
+                        )));
+                    }
+                    if inicio.elapsed() >= std::time::Duration::from_millis(ESPERA_LOCK_TAREFA_MS) {
+                        return Err(Recusa::conflito(
+                            "Essa tarefa está travada por outro processo agora; tente de novo em instantes.",
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => {
+                    return Err(Recusa::erro_interno(format!(
+                        "falha ao adquirir lock da tarefa: {e}"
+                    )));
+                }
+            }
+        }
+    }
+}
+
+fn gravar_task_json_atomico(arq: &Path, valor: &serde_json::Value) -> Result<(), Recusa> {
+    let dir = arq
+        .parent()
+        .ok_or_else(|| Recusa::erro_interno("caminho de task.json sem diretório pai"))?;
+    let sufixo = hex_aleatorio(4)?;
+    let tmp = dir.join(format!("task.json.tmp-{}-{sufixo}", std::process::id()));
+    let mut bytes = serde_json::to_vec_pretty(valor)
+        .map_err(|e| Recusa::erro_interno(format!("falha ao serializar task.json: {e}")))?;
+    bytes.push(b'\n');
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| Recusa::erro_interno(format!("falha ao criar task.json temporário: {e}")))?;
+    if let Err(e) = f.write_all(&bytes) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(Recusa::erro_interno(format!(
+            "falha ao gravar task.json temporário: {e}"
+        )));
+    }
+    drop(f);
+    if let Err(e) = fs::rename(&tmp, arq) {
+        let _ = fs::remove_file(&tmp);
+        return Err(Recusa::erro_interno(format!(
+            "falha ao substituir task.json: {e}"
+        )));
+    }
+    Ok(())
+}
+
+fn localizar_tarefa_em_disco(
+    raiz_real: &Path,
+    id: &str,
+) -> Result<(StatusTarefa, PathBuf, serde_json::Value), Recusa> {
+    let journal = raiz_real.join(".journal").join(format!("{id}.json"));
+    match fs::symlink_metadata(&journal) {
+        Ok(_) => {
+            return Err(Recusa::conflito(
+                "Há uma transação pendente nesta tarefa; aguarde concluir e tente de novo.",
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(Recusa::erro_interno(format!(
+                "falha ao conferir transação pendente: {e}"
+            )));
+        }
+    }
+
+    let mut achadas: Vec<(StatusTarefa, PathBuf, serde_json::Value)> = Vec::new();
+    for st in ORDEM_STATUS {
+        let dir_st = raiz_real.join(st.as_str());
+        let meta_st = match fs::symlink_metadata(&dir_st) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(Recusa::erro_interno(format!(
+                    "falha ao inspecionar {}: {e}",
+                    dir_st.display()
+                )));
+            }
+        };
+        if meta_st.file_type().is_symlink() || !meta_st.is_dir() {
+            return Err(Recusa::conflito("Pasta de status inválida na fila."));
+        }
+        let pasta = dir_st.join(id);
+        let meta_p = match fs::symlink_metadata(&pasta) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(Recusa::erro_interno(format!(
+                    "falha ao inspecionar pasta da tarefa: {e}"
+                )));
+            }
+        };
+        if meta_p.file_type().is_symlink() || !meta_p.is_dir() {
+            return Err(Recusa::conflito(
+                "Pasta da tarefa recusada (symlink ou não-diretório).",
+            ));
+        }
+        let pasta_real = exigir_dir_real_sob_raiz(raiz_real, &pasta)?;
+        let arq = pasta_real.join("task.json");
+        match fs::symlink_metadata(&arq) {
+            Ok(m) if !m.file_type().is_symlink() && m.is_file() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && pasta_sem_arquivos(&pasta_real, 0) => {
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Recusa::conflito(
+                    "Pasta da tarefa está incompleta (sem task.json).",
+                ));
+            }
+            _ => {
+                return Err(Recusa::conflito(
+                    "Arquivo task.json recusado (symlink ou não-arquivo).",
+                ));
+            }
+        }
+        let bytes = ler_arquivo_limitado(&arq, "task.json", MAX_TASK_JSON)?;
+        let v: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| Recusa::conflito("O arquivo task.json desta tarefa está corrompido."))?;
+        if !v.is_object() {
+            return Err(Recusa::conflito("O arquivo task.json desta tarefa é inválido."));
+        }
+        if v["id"].as_str() != Some(id) {
+            return Err(Recusa::conflito(
+                "O id dentro do task.json diverge do nome da pasta.",
+            ));
+        }
+        if let Some(st_json) = v["status"].as_str()
+            && st_json != st.as_str()
+        {
+            return Err(Recusa::conflito(
+                "O status dentro do task.json diverge da pasta onde a tarefa está.",
+            ));
+        }
+        achadas.push((st, pasta_real, v));
+    }
+
+    if achadas.len() > 1 {
+        let onde: Vec<&str> = achadas.iter().map(|(s, _, _)| s.as_str()).collect();
+        return Err(Recusa::conflito(format!(
+            "ID duplicado em mais de uma pasta ({}); resolva a duplicata antes de alterar.",
+            onde.join(", ")
+        )));
+    }
+    achadas.into_iter().next().ok_or_else(|| {
+        Recusa::nao_encontrado("Tarefa não encontrada na fila desta área.")
+    })
+}
+
+fn ler_claim_dono(dir: &Path) -> Option<String> {
+    let lock = dir.join("claim.lock");
+    let meta = fs::symlink_metadata(&lock).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let bytes = ler_arquivo_limitado(&lock, "claim.lock", MAX_CLAIM_LOCK).ok()?;
+    let dono = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|v| v["owner"].as_str().map(str::to_owned))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "?".to_owned());
+    Some(dono)
+}
+
+fn soltar_claim_disco(dir: &Path, agora_ms: i64) {
+    let lock = dir.join("claim.lock");
+    let Ok(meta) = fs::symlink_metadata(&lock) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return;
+    }
+    let mut dest = dir.join(format!("claim.{agora_ms}.encerrado"));
+    if fs::symlink_metadata(&dest).is_ok()
+        && let Ok(suf) = hex_aleatorio(4)
+    {
+        dest = dir.join(format!("claim.{agora_ms}.{suf}.encerrado"));
+    }
+    let _ = fs::rename(&lock, &dest);
+}
+
+fn mover_pasta_tarefa(
+    raiz_real: &Path,
+    de_dir: &Path,
+    destino: StatusTarefa,
+    id: &str,
+) -> Result<PathBuf, Recusa> {
+    let dir_dest_st = garantir_subdir_fila(raiz_real, destino.as_str())?;
+    let para_dir = dir_dest_st.join(id);
+    if para_dir == de_dir {
+        return Ok(para_dir);
+    }
+    match fs::symlink_metadata(&para_dir) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.is_dir() || !pasta_sem_arquivos(&para_dir, 0) {
+                return Err(Recusa::conflito(format!(
+                    "Já existe outra pasta de tarefa em {}/{id}; nada foi sobrescrito.",
+                    destino.as_str()
+                )));
+            }
+            fs::remove_dir_all(&para_dir).map_err(|e| {
+                Recusa::erro_interno(format!("falha ao limpar pasta vazia no destino: {e}"))
+            })?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(Recusa::erro_interno(format!(
+                "falha ao inspecionar destino da tarefa: {e}"
+            )));
+        }
+    }
+    fs::rename(de_dir, &para_dir)
+        .map_err(|e| Recusa::erro_interno(format!("falha ao mover pasta da tarefa: {e}")))?;
+    Ok(para_dir)
+}
+
+fn tem_progresso_task_json(v: &serde_json::Value) -> bool {
+    let tem_tent = v["tentativas"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty());
+    let tem_chk = v["checkpoint"]["nota"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty());
+    tem_tent || tem_chk
+}
+
+fn fechar_tentativa_aberta(
+    v: &mut serde_json::Value,
+    iso: &str,
+    resultado: &str,
+    prova: Option<&str>,
+) {
+    if let Some(tentativas) = v.get_mut("tentativas").and_then(serde_json::Value::as_array_mut)
+        && let Some(ultima) = tentativas.last_mut().and_then(serde_json::Value::as_object_mut)
+    {
+        let aberta = ultima
+            .get("ended_at")
+            .is_none_or(serde_json::Value::is_null);
+        if aberta {
+            ultima.insert("ended_at".to_owned(), serde_json::json!(iso));
+            ultima.insert("resultado".to_owned(), serde_json::json!(resultado));
+            if let Some(pr) = prova {
+                ultima.insert("prova".to_owned(), serde_json::json!(pr));
+            }
+        }
+    }
+}
+
+fn anexar_historico_task(
+    v: &mut serde_json::Value,
+    iso: &str,
+    evento: &str,
+    por: &str,
+    nota: Option<&str>,
+    extras: &[(&str, serde_json::Value)],
+) {
+    let mut item = serde_json::Map::new();
+    item.insert("quando".to_owned(), serde_json::json!(iso));
+    item.insert("evento".to_owned(), serde_json::json!(evento));
+    item.insert("por".to_owned(), serde_json::json!(por));
+    item.insert(
+        "nota".to_owned(),
+        nota.map(|s| serde_json::json!(s))
+            .unwrap_or(serde_json::Value::Null),
+    );
+    for (k, val) in extras {
+        item.insert((*k).to_owned(), val.clone());
+    }
+    if let Some(obj) = v.as_object_mut() {
+        let hist = obj
+            .entry("historico".to_owned())
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        if !hist.is_array() {
+            *hist = serde_json::Value::Array(Vec::new());
+        }
+        if let Some(arr) = hist.as_array_mut() {
+            arr.push(serde_json::Value::Object(item));
+        }
+        obj.insert("updated_at".to_owned(), serde_json::json!(iso));
+    }
+}
+
+fn anexar_evidencia_task(v: &mut serde_json::Value, iso: &str, por: &str, texto: &str) {
+    if let Some(obj) = v.as_object_mut() {
+        let evs = obj
+            .entry("evidencias".to_owned())
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        if !evs.is_array() {
+            *evs = serde_json::Value::Array(Vec::new());
+        }
+        if let Some(arr) = evs.as_array_mut() {
+            arr.push(serde_json::json!({
+                "quando": iso,
+                "por": por,
+                "texto": texto,
+            }));
+        }
+    }
+}
+
+fn aplicar_concluir_em_json(
+    v: &mut serde_json::Value,
+    iso: &str,
+    por: &str,
+    ev: &str,
+) {
+    let nota_hist = encerrar_espera_na_nota(v, ev);
+    anexar_evidencia_task(v, iso, por, ev);
+    fechar_tentativa_aberta(v, iso, "concluida", Some(ev));
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("completed_at".to_owned(), serde_json::json!(iso));
+        obj.insert("status".to_owned(), serde_json::json!("concluidas"));
+        obj.insert("owner".to_owned(), serde_json::Value::Null);
+        obj.insert("bloqueio".to_owned(), serde_json::Value::Null);
+    }
+    anexar_historico_task(v, iso, "concluida", por, Some(&nota_hist), &[]);
+}
+
+fn aplicar_bloquear_em_json(
+    v: &mut serde_json::Value,
+    iso: &str,
+    por: &str,
+    motivo: &str,
+    condicao: Option<&str>,
+    extras_hist: &[(&str, serde_json::Value)],
+) {
+    let nota_hist = if condicao.and_then(marca_espera).is_some() {
+        motivo.to_owned()
+    } else {
+        encerrar_espera_na_nota(v, motivo)
+    };
+    let cond_val = condicao
+        .map(|s| serde_json::json!(s))
+        .unwrap_or(serde_json::Value::Null);
+    fechar_tentativa_aberta(v, iso, "bloqueada", Some(motivo));
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert(
+            "bloqueio".to_owned(),
+            serde_json::json!({
+                "motivo": motivo,
+                "condicao": cond_val.clone(),
+                "desde": iso,
+                "por": por,
+            }),
+        );
+        obj.insert("status".to_owned(), serde_json::json!("bloqueadas"));
+        obj.insert("owner".to_owned(), serde_json::Value::Null);
+    }
+    let mut extras = Vec::with_capacity(extras_hist.len() + 1);
+    extras.push(("condicao", cond_val));
+    extras.extend_from_slice(extras_hist);
+    anexar_historico_task(v, iso, "bloqueada", por, Some(&nota_hist), &extras);
+}
+
+fn executar_acao_tela_em_disco(
+    raiz: &Path,
+    tarefa_id: &str,
+    params: ParamsMutacaoDisco,
+) -> Result<ResMutacaoDisco, Recusa> {
+    let meta_raiz = fs::symlink_metadata(raiz).map_err(|e| {
+        Recusa::erro_interno(format!("falha ao inspecionar raiz de tarefas: {e}"))
+    })?;
+    if meta_raiz.file_type().is_symlink() || !meta_raiz.is_dir() {
+        return Err(Recusa::conflito("Raiz de tarefas inválida."));
+    }
+    let raiz_real = fs::canonicalize(raiz)
+        .map_err(|e| Recusa::erro_interno(format!("falha ao resolver raiz de tarefas: {e}")))?;
+
+    let _guard = MutexTarefaDisco::adquirir(&raiz_real, tarefa_id, params.agora_ms)?;
+    let (status_anterior, pasta_atual, mut v) = localizar_tarefa_em_disco(&raiz_real, tarefa_id)?;
+    let espera_atual = espera_leo(&v, status_anterior);
+    let iso = iso_utc_ms(params.agora_ms);
+    let por = &params.por;
+    let nome_curto = &params.nome_curto;
+
+    let (destino, soltar_claim) = match params.acao {
+        AcaoTarefaTela::Concluir => {
+            if status_anterior == StatusTarefa::Concluidas {
+                return Err(Recusa::conflito("Essa tarefa já está concluída."));
+            }
+            let ev = params
+                .evidencia
+                .or(params.nota)
+                .or(params.motivo)
+                .unwrap_or_else(|| format!("Concluída por {nome_curto} pelo Orquestrador."));
+            aplicar_concluir_em_json(&mut v, &iso, por, &ev);
+            (StatusTarefa::Concluidas, true)
+        }
+        AcaoTarefaTela::Reabrir => {
+            if status_anterior != StatusTarefa::Concluidas {
+                return Err(Recusa::conflito("Essa tarefa já está aberta."));
+            }
+            let tx = params
+                .nota
+                .or(params.motivo)
+                .unwrap_or_else(|| format!("Reaberta por {nome_curto} pelo Orquestrador."));
+            let nota_hist = encerrar_espera_na_nota(&v, &tx);
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("status".to_owned(), serde_json::json!("prontas"));
+                obj.insert("completed_at".to_owned(), serde_json::Value::Null);
+                obj.insert("bloqueio".to_owned(), serde_json::Value::Null);
+                obj.insert("owner".to_owned(), serde_json::Value::Null);
+            }
+            anexar_historico_task(&mut v, &iso, "reaberta", por, Some(&nota_hist), &[]);
+            (StatusTarefa::Prontas, false)
+        }
+        AcaoTarefaTela::Aprovar => {
+            if status_anterior == StatusTarefa::Concluidas {
+                return Err(Recusa::conflito("Essa tarefa já está concluída."));
+            }
+            if !espera_atual {
+                return Err(Recusa::conflito(
+                    "Essa tarefa não está esperando aprovação.",
+                ));
+            }
+            let bruto = match params.nota.or(params.motivo) {
+                Some(ex) => {
+                    format!("espera-leo: não — {nome_curto} aprovou pelo Orquestrador: {ex}")
+                }
+                None => format!("espera-leo: não — {nome_curto} aprovou pelo Orquestrador."),
+            };
+            let tx = cortar_chars(&bruto, 4000, true);
+            if status_anterior == StatusTarefa::Bloqueadas {
+                let dest = if tem_progresso_task_json(&v) {
+                    StatusTarefa::Retomar
+                } else {
+                    StatusTarefa::Prontas
+                };
+                let bloq_ant = v
+                    .get("bloqueio")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("bloqueio".to_owned(), serde_json::Value::Null);
+                    obj.insert("status".to_owned(), serde_json::json!(dest.as_str()));
+                }
+                anexar_historico_task(
+                    &mut v,
+                    &iso,
+                    "desbloqueada",
+                    por,
+                    Some(&tx),
+                    &[
+                        ("decisao", serde_json::json!("aprovada")),
+                        ("bloqueio_anterior", bloq_ant),
+                    ],
+                );
+                (dest, false)
+            } else {
+                anexar_historico_task(
+                    &mut v,
+                    &iso,
+                    "nota",
+                    por,
+                    Some(&tx),
+                    &[("decisao", serde_json::json!("aprovada"))],
+                );
+                (status_anterior, false)
+            }
+        }
+        AcaoTarefaTela::Negar => {
+            if status_anterior == StatusTarefa::Concluidas {
+                return Err(Recusa::conflito("Essa tarefa já está concluída."));
+            }
+            if !espera_atual {
+                return Err(Recusa::conflito(
+                    "Essa tarefa não está esperando decisão.",
+                ));
+            }
+            let bruto = match params.motivo.or(params.nota) {
+                Some(ex) => {
+                    format!("espera-leo: não — {nome_curto} negou pelo Orquestrador: {ex}")
+                }
+                None => format!("espera-leo: não — {nome_curto} negou pelo Orquestrador."),
+            };
+            let tx = cortar_chars(&bruto, 4000, true);
+            aplicar_bloquear_em_json(
+                &mut v,
+                &iso,
+                por,
+                &tx,
+                None,
+                &[("decisao", serde_json::json!("negada"))],
+            );
+            (StatusTarefa::Bloqueadas, true)
+        }
+        AcaoTarefaTela::Bloquear => {
+            if status_anterior == StatusTarefa::Concluidas {
+                return Err(Recusa::conflito(
+                    "Não dá pra bloquear tarefa concluída.",
+                ));
+            }
+            if status_anterior == StatusTarefa::Bloqueadas {
+                return Err(Recusa::conflito("Essa tarefa já está bloqueada."));
+            }
+            let mot = params
+                .motivo
+                .or(params.nota)
+                .ok_or_else(|| Recusa::entrada_invalida("Informe o motivo do bloqueio."))?;
+            aplicar_bloquear_em_json(&mut v, &iso, por, &mot, params.condicao.as_deref(), &[]);
+            (StatusTarefa::Bloqueadas, true)
+        }
+        AcaoTarefaTela::Dono => {
+            if status_anterior == StatusTarefa::Concluidas {
+                return Err(Recusa::conflito(
+                    "Não dá pra mudar o dono de tarefa concluída.",
+                ));
+            }
+            let novo_dono = params
+                .dono
+                .ok_or_else(|| Recusa::entrada_invalida("Informe o novo dono."))?;
+            if status_anterior == StatusTarefa::EmAndamento
+                && let Some(dono_claim) = ler_claim_dono(&pasta_atual)
+                && dono_claim != novo_dono
+            {
+                return Err(Recusa::conflito(format!(
+                    "Essa tarefa está em andamento com {dono_claim} (claim ativo). Mova ou solte antes de trocar o dono."
+                )));
+            }
+            let owner_ant = v
+                .get("owner")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("owner".to_owned(), serde_json::json!(&novo_dono));
+            }
+            let tx = params.nota.or(params.motivo).unwrap_or_else(|| {
+                format!("Dono alterado para @{novo_dono} por {nome_curto} pelo Orquestrador.")
+            });
+            anexar_historico_task(
+                &mut v,
+                &iso,
+                "dono",
+                por,
+                Some(&tx),
+                &[
+                    ("owner", serde_json::json!(&novo_dono)),
+                    (
+                        "owner_anterior",
+                        owner_ant
+                            .as_deref()
+                            .map(|s| serde_json::json!(s))
+                            .unwrap_or(serde_json::Value::Null),
+                    ),
+                ],
+            );
+            (status_anterior, false)
+        }
+        AcaoTarefaTela::Mover => {
+            let dest = params
+                .destino_mover
+                .ok_or_else(|| Recusa::entrada_invalida("Informe a coluna de destino."))?;
+            if status_anterior == dest {
+                return Err(Recusa::conflito(format!(
+                    "Essa tarefa já está em {}.",
+                    dest.as_str()
+                )));
+            }
+            match dest {
+                StatusTarefa::Concluidas => {
+                    let ev = params
+                        .evidencia
+                        .or(params.nota)
+                        .or(params.motivo)
+                        .unwrap_or_else(|| {
+                            format!("Concluída por {nome_curto} pelo Orquestrador.")
+                        });
+                    aplicar_concluir_em_json(&mut v, &iso, por, &ev);
+                    (StatusTarefa::Concluidas, true)
+                }
+                StatusTarefa::Bloqueadas => {
+                    let mot = params.motivo.or(params.nota).unwrap_or_else(|| {
+                        format!("Movida para bloqueadas por {nome_curto} pelo Orquestrador.")
+                    });
+                    aplicar_bloquear_em_json(
+                        &mut v,
+                        &iso,
+                        por,
+                        &mot,
+                        params.condicao.as_deref(),
+                        &[("status_anterior", serde_json::json!(status_anterior.as_str()))],
+                    );
+                    (StatusTarefa::Bloqueadas, true)
+                }
+                StatusTarefa::Prontas => {
+                    let tx = params.nota.or(params.motivo).unwrap_or_else(|| {
+                        format!("Movida para prontas por {nome_curto} pelo Orquestrador.")
+                    });
+                    let nota_hist = encerrar_espera_na_nota(&v, &tx);
+                    fechar_tentativa_aberta(&mut v, &iso, "parado", Some(&tx));
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("status".to_owned(), serde_json::json!("prontas"));
+                        obj.insert("completed_at".to_owned(), serde_json::Value::Null);
+                        obj.insert("bloqueio".to_owned(), serde_json::Value::Null);
+                        obj.insert("owner".to_owned(), serde_json::Value::Null);
+                    }
+                    let ev_nome = match status_anterior {
+                        StatusTarefa::Concluidas => "reaberta",
+                        StatusTarefa::Bloqueadas => "desbloqueada",
+                        _ => "movida",
+                    };
+                    anexar_historico_task(
+                        &mut v,
+                        &iso,
+                        ev_nome,
+                        por,
+                        Some(&nota_hist),
+                        &[("status_anterior", serde_json::json!(status_anterior.as_str()))],
+                    );
+                    (StatusTarefa::Prontas, true)
+                }
+                StatusTarefa::EmAndamento | StatusTarefa::Retomar => {
+                    return Err(Recusa::entrada_invalida(
+                        "Coluna de destino inválida (use prontas, bloqueadas ou concluidas).",
+                    ));
+                }
+            }
+        }
+    };
+
+    let pasta_destino = if destino != status_anterior {
+        mover_pasta_tarefa(&raiz_real, &pasta_atual, destino, tarefa_id)?
+    } else {
+        pasta_atual
+    };
+    gravar_task_json_atomico(&pasta_destino.join("task.json"), &v)?;
+    if soltar_claim {
+        soltar_claim_disco(&pasta_destino, params.agora_ms);
+    }
+    let owner_final = v
+        .get("owner")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    Ok(ResMutacaoDisco {
+        status_anterior,
+        status: destino,
+        owner: owner_final,
+    })
+}
 
 /// Um comando fechado para `node scripts/tarefas.mjs` (rodado na pasta da área).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2853,8 +3903,464 @@ mod testes_retrato_executor {
 
         assert_eq!(iso_para_ms("1970-01-01T00:00:01.5Z"), Some(1_500));
         assert_eq!(iso_para_ms("2026-12-23T00:00:00Z"), Some(1_797_984_000_000));
+        assert_eq!(iso_para_ms(&iso_utc_ms(1_797_984_123_456)), Some(1_797_984_123_456));
         assert_eq!(iso_para_ms("2026-12-23"), None);
         assert_eq!(marca_espera("Espera-Leo: não — ok"), Some(false));
         assert_eq!(marca_espera("espera-leo: simples"), None);
+    }
+
+    #[tokio::test]
+    async fn acoes_tela_concluir_reabrir_aprovar_negar_bloquear_dono_mover() -> Res {
+        let tmp = tempfile::tempdir()?;
+        let ger = gerente(tmp.path()).await?;
+        let area = criar_area(tmp.path())?;
+        let p = pessoa();
+
+        // 1) Tarefa bloqueada esperando o Leo (mesmo formato da vps-disco-100gb-e-cache-de-pacotes-20261223)
+        escrever_task(
+            &area,
+            "bloqueadas",
+            "vps-disco-100gb-e-cache-de-pacotes-20261223",
+            json!({
+                "onde": "vps",
+                "bloqueio": {
+                    "motivo": "Faltam du -x e limpeza",
+                    "condicao": "espera-leo: sim — rodar sudo du -xh"
+                },
+                "tentativas": [{ "n": 1, "owner": "chefe-104724", "started_at": "2026-12-23T17:11:23.235Z", "ended_at": "2026-12-25T18:44:04.666Z", "resultado": "bloqueada" }],
+                "historico": [{
+                    "quando": "2026-12-25T18:44:04.666Z",
+                    "evento": "bloqueada",
+                    "por": "chefe-104724",
+                    "nota": "Faltam du -x e limpeza",
+                    "condicao": "espera-leo: sim — rodar sudo du -xh"
+                }],
+                "testes": [{ "nome": "Disco abaixo de 75%", "como": "Monitor VPS", "criterio": "< 75%" }]
+            }),
+        )?;
+
+        // Aprovar tira de bloqueadas -> retomar (pois tem tentativa) e limpa espera-leo
+        let r_ap = ger
+            .executar_acao_tela(
+                &p,
+                &area,
+                "vps-disco-100gb-e-cache-de-pacotes-20261223",
+                AcaoTarefaTela::Aprovar,
+                EntradaAcaoTarefaTela::default(),
+                AGORA + 1_000,
+            )
+            .await?;
+        assert_eq!(r_ap.status_anterior, StatusTarefa::Bloqueadas);
+        assert_eq!(r_ap.status, StatusTarefa::Retomar);
+        let (st_ap, v_ap) =
+            achar_tarefa_disco(&fila(&area), "vps-disco-100gb-e-cache-de-pacotes-20261223")
+                .ok_or("tarefa sumiu após aprovar")?;
+        assert_eq!(st_ap, StatusTarefa::Retomar);
+        assert!(!espera_leo(&v_ap, st_ap), "aprovar tem que zerar espera-leo");
+        assert!(v_ap["bloqueio"].is_null());
+        assert_eq!(
+            v_ap["testes"].as_array().map(Vec::len),
+            Some(1),
+            "campos extras preservados"
+        );
+        // Repetir aprovar quando não espera mais: 409
+        let Err(err_ap) = ger
+            .executar_acao_tela(
+                &p,
+                &area,
+                "vps-disco-100gb-e-cache-de-pacotes-20261223",
+                AcaoTarefaTela::Aprovar,
+                EntradaAcaoTarefaTela::default(),
+                AGORA + 2_000,
+            )
+            .await
+        else {
+            return Err("não está mais esperando aprovação".into());
+        };
+        assert_eq!(err_ap.status, 409);
+
+        // 2) Mudar dono
+        let r_dono = ger
+            .executar_acao_tela(
+                &p,
+                &area,
+                "vps-disco-100gb-e-cache-de-pacotes-20261223",
+                AcaoTarefaTela::Dono,
+                EntradaAcaoTarefaTela {
+                    dono: Some("@Dev-Infra".to_owned()),
+                    ..Default::default()
+                },
+                AGORA + 3_000,
+            )
+            .await?;
+        assert_eq!(r_dono.owner.as_deref(), Some("dev-infra"));
+        let (_, v_dono) =
+            achar_tarefa_disco(&fila(&area), "vps-disco-100gb-e-cache-de-pacotes-20261223")
+                .ok_or("tarefa sumiu após dono")?;
+        assert_eq!(v_dono["owner"].as_str(), Some("dev-infra"));
+
+        // 3) Bloquear
+        let r_bloq = ger
+            .executar_acao_tela(
+                &p,
+                &area,
+                "vps-disco-100gb-e-cache-de-pacotes-20261223",
+                AcaoTarefaTela::Bloquear,
+                EntradaAcaoTarefaTela {
+                    motivo: Some("Aguardando janela de manutenção".to_owned()),
+                    ..Default::default()
+                },
+                AGORA + 4_000,
+            )
+            .await?;
+        assert_eq!(r_bloq.status, StatusTarefa::Bloqueadas);
+        let (st_bloq, v_bloq) =
+            achar_tarefa_disco(&fila(&area), "vps-disco-100gb-e-cache-de-pacotes-20261223")
+                .ok_or("tarefa sumiu após bloquear")?;
+        assert_eq!(st_bloq, StatusTarefa::Bloqueadas);
+        assert_eq!(
+            v_bloq["bloqueio"]["motivo"].as_str(),
+            Some("Aguardando janela de manutenção")
+        );
+
+        // 4) Concluir direto de bloqueadas (sem precisar iniciar antes)
+        let r_conc = ger
+            .executar_acao_tela(
+                &p,
+                &area,
+                "vps-disco-100gb-e-cache-de-pacotes-20261223",
+                AcaoTarefaTela::Concluir,
+                EntradaAcaoTarefaTela::default(),
+                AGORA + 5_000,
+            )
+            .await?;
+        assert_eq!(r_conc.status, StatusTarefa::Concluidas);
+        let (st_conc, v_conc) =
+            achar_tarefa_disco(&fila(&area), "vps-disco-100gb-e-cache-de-pacotes-20261223")
+                .ok_or("tarefa sumiu após concluir")?;
+        assert_eq!(st_conc, StatusTarefa::Concluidas);
+        assert!(v_conc["completed_at"].as_str().is_some());
+        assert!(v_conc["bloqueio"].is_null());
+        assert!(
+            v_conc["evidencias"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        );
+        // Retrato atualizado imediatamente na lista
+        let lista = ger.lista(&p, &area, AGORA + 5_000).await?;
+        assert!(
+            lista
+                .concluidas
+                .iter()
+                .any(|t| t.id == "vps-disco-100gb-e-cache-de-pacotes-20261223")
+        );
+
+        // 5) Reabrir de concluidas -> prontas
+        let r_reab = ger
+            .executar_acao_tela(
+                &p,
+                &area,
+                "vps-disco-100gb-e-cache-de-pacotes-20261223",
+                AcaoTarefaTela::Reabrir,
+                EntradaAcaoTarefaTela::default(),
+                AGORA + 6_000,
+            )
+            .await?;
+        assert_eq!(r_reab.status_anterior, StatusTarefa::Concluidas);
+        assert_eq!(r_reab.status, StatusTarefa::Prontas);
+        let (st_reab, v_reab) =
+            achar_tarefa_disco(&fila(&area), "vps-disco-100gb-e-cache-de-pacotes-20261223")
+                .ok_or("tarefa sumiu após reabrir")?;
+        assert_eq!(st_reab, StatusTarefa::Prontas);
+        assert!(v_reab["completed_at"].is_null());
+
+        // 6) Negar tarefa esperando decisão em prontas -> bloqueadas sem espera-leo
+        escrever_task(
+            &area,
+            "prontas",
+            "gasto-extra-ads-20270102",
+            json!({
+                "historico": [{
+                    "quando": "2027-01-02T01:00:00.000Z",
+                    "evento": "nota",
+                    "por": "ads",
+                    "nota": "espera-leo: sim — liberar verba extra"
+                }]
+            }),
+        )?;
+        let r_neg = ger
+            .executar_acao_tela(
+                &p,
+                &area,
+                "gasto-extra-ads-20270102",
+                AcaoTarefaTela::Negar,
+                EntradaAcaoTarefaTela {
+                    motivo: Some("manter teto atual".to_owned()),
+                    ..Default::default()
+                },
+                AGORA + 7_000,
+            )
+            .await?;
+        assert_eq!(r_neg.status, StatusTarefa::Bloqueadas);
+        let (st_neg, v_neg) = achar_tarefa_disco(&fila(&area), "gasto-extra-ads-20270102")
+            .ok_or("tarefa negada sumiu")?;
+        assert_eq!(st_neg, StatusTarefa::Bloqueadas);
+        assert!(!espera_leo(&v_neg, st_neg), "negar encerra espera-leo");
+
+        // 7) Mover (bloqueadas -> prontas -> bloqueadas -> concluidas)
+        let r_mv1 = ger
+            .executar_acao_tela(
+                &p,
+                &area,
+                "gasto-extra-ads-20270102",
+                AcaoTarefaTela::Mover,
+                EntradaAcaoTarefaTela {
+                    para: Some("prontas".to_owned()),
+                    ..Default::default()
+                },
+                AGORA + 8_000,
+            )
+            .await?;
+        assert_eq!(r_mv1.status, StatusTarefa::Prontas);
+        let r_mv2 = ger
+            .executar_acao_tela(
+                &p,
+                &area,
+                "gasto-extra-ads-20270102",
+                AcaoTarefaTela::Mover,
+                EntradaAcaoTarefaTela {
+                    para: Some("bloqueadas".to_owned()),
+                    ..Default::default()
+                },
+                AGORA + 9_000,
+            )
+            .await?;
+        assert_eq!(r_mv2.status, StatusTarefa::Bloqueadas);
+        let r_mv3 = ger
+            .executar_acao_tela(
+                &p,
+                &area,
+                "gasto-extra-ads-20270102",
+                AcaoTarefaTela::Mover,
+                EntradaAcaoTarefaTela {
+                    para: Some("concluidas".to_owned()),
+                    ..Default::default()
+                },
+                AGORA + 10_000,
+            )
+            .await?;
+        assert_eq!(r_mv3.status, StatusTarefa::Concluidas);
+
+        // 8) Proteções: claim.lock ativo em em-andamento impede trocar dono, journal bloqueia, duplicata bloqueia
+        escrever_task(
+            &area,
+            "em-andamento",
+            "com-claim-20270102",
+            json!({ "owner": "agente-x" }),
+        )?;
+        fs::write(
+            fila(&area).join("em-andamento/com-claim-20270102/claim.lock"),
+            r#"{"owner":"agente-x","quando":"2027-01-02T00:00:00Z","pid":1}"#,
+        )?;
+        let Err(err_claim) = ger
+            .executar_acao_tela(
+                &p,
+                &area,
+                "com-claim-20270102",
+                AcaoTarefaTela::Dono,
+                EntradaAcaoTarefaTela {
+                    dono: Some("outro".to_owned()),
+                    ..Default::default()
+                },
+                AGORA + 11_000,
+            )
+            .await
+        else {
+            return Err("claim ativo deve barrar troca de dono".into());
+        };
+        assert_eq!(err_claim.status, 409);
+
+        // Concluir tarefa com claim solta o claim.lock para *.encerrado
+        let r_cc = ger
+            .executar_acao_tela(
+                &p,
+                &area,
+                "com-claim-20270102",
+                AcaoTarefaTela::Concluir,
+                EntradaAcaoTarefaTela::default(),
+                AGORA + 12_000,
+            )
+            .await?;
+        assert_eq!(r_cc.status, StatusTarefa::Concluidas);
+        let dir_cc = fila(&area).join("concluidas/com-claim-20270102");
+        assert!(!dir_cc.join("claim.lock").exists(), "claim.lock precisa ser solto");
+        assert!(dir_cc.join(format!("claim.{}.encerrado", AGORA + 12_000)).exists());
+
+        // Transação pendente em .journal/<id>.json -> 409
+        fs::create_dir_all(fila(&area).join(".journal"))?;
+        fs::write(fila(&area).join(".journal/com-claim-20270102.json"), "{}")?;
+        let Err(err_j) = ger
+            .executar_acao_tela(
+                &p,
+                &area,
+                "com-claim-20270102",
+                AcaoTarefaTela::Reabrir,
+                EntradaAcaoTarefaTela::default(),
+                AGORA + 13_000,
+            )
+            .await
+        else {
+            return Err("journal pendente deve barrar".into());
+        };
+        assert_eq!(err_j.status, 409);
+        let _ = fs::remove_file(fila(&area).join(".journal/com-claim-20270102.json"));
+
+        // ID inexistente -> 404
+        let Err(err_404) = ger
+            .executar_acao_tela(
+                &p,
+                &area,
+                "nao-existe-20270102",
+                AcaoTarefaTela::Concluir,
+                EntradaAcaoTarefaTela::default(),
+                AGORA + 14_000,
+            )
+            .await
+        else {
+            return Err("id ausente deve dar 404".into());
+        };
+        assert_eq!(err_404.status, 404);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn espera_leo_nao_ressuscita_ao_reabrir_mover_ou_bloquear() -> Res {
+        let tmp = tempfile::tempdir()?;
+        let ger = gerente(tmp.path()).await?;
+        let area = criar_area(tmp.path())?;
+        let p = pessoa();
+        let hist_espera = || {
+            json!({
+                "historico": [{
+                    "quando": "2027-01-02T01:00:00.000Z",
+                    "evento": "nota",
+                    "por": "chefe",
+                    "nota": "espera-leo: sim — precisa aval"
+                }]
+            })
+        };
+
+        // Caso A: prontas com espera-leo: sim -> Concluir -> Reabrir (sem nota) => espera == false
+        escrever_task(&area, "prontas", "esp-conc-reab-20270102", hist_espera())?;
+        ger.executar_acao_tela(
+            &p,
+            &area,
+            "esp-conc-reab-20270102",
+            AcaoTarefaTela::Concluir,
+            EntradaAcaoTarefaTela::default(),
+            AGORA + 1_000,
+        )
+        .await?;
+        ger.executar_acao_tela(
+            &p,
+            &area,
+            "esp-conc-reab-20270102",
+            AcaoTarefaTela::Reabrir,
+            EntradaAcaoTarefaTela::default(),
+            AGORA + 2_000,
+        )
+        .await?;
+        let (st_a, v_a) = achar_tarefa_disco(&fila(&area), "esp-conc-reab-20270102")
+            .ok_or("caso A sumiu")?;
+        assert_eq!(st_a, StatusTarefa::Prontas);
+        assert!(
+            !espera_leo(&v_a, st_a),
+            "concluir -> reabrir não pode ressuscitar espera-leo"
+        );
+
+        // Caso B: tarefa concluída pelo CLI antigo (sem espera-leo: não na conclusão) -> Reabrir => espera == false
+        escrever_task(&area, "concluidas", "esp-cli-reab-20270102", hist_espera())?;
+        ger.executar_acao_tela(
+            &p,
+            &area,
+            "esp-cli-reab-20270102",
+            AcaoTarefaTela::Reabrir,
+            EntradaAcaoTarefaTela::default(),
+            AGORA + 3_000,
+        )
+        .await?;
+        let (st_b, v_b) = achar_tarefa_disco(&fila(&area), "esp-cli-reab-20270102")
+            .ok_or("caso B sumiu")?;
+        assert_eq!(st_b, StatusTarefa::Prontas);
+        assert!(
+            !espera_leo(&v_b, st_b),
+            "reabrir de conclusão legada precisa encerrar espera-leo"
+        );
+
+        // Caso C: retomar com espera-leo: sim -> Mover para prontas => espera == false
+        escrever_task(&area, "retomar", "esp-ret-mv-20270102", hist_espera())?;
+        ger.executar_acao_tela(
+            &p,
+            &area,
+            "esp-ret-mv-20270102",
+            AcaoTarefaTela::Mover,
+            EntradaAcaoTarefaTela {
+                para: Some("prontas".to_owned()),
+                ..Default::default()
+            },
+            AGORA + 4_000,
+        )
+        .await?;
+        let (st_c, v_c) = achar_tarefa_disco(&fila(&area), "esp-ret-mv-20270102")
+            .ok_or("caso C sumiu")?;
+        assert_eq!(st_c, StatusTarefa::Prontas);
+        assert!(
+            !espera_leo(&v_c, st_c),
+            "mover de retomar -> prontas não pode manter espera-leo antigo"
+        );
+
+        // Caso D: prontas com espera-leo: sim -> Bloquear comum => espera == false e bloqueio.motivo limpo
+        escrever_task(&area, "prontas", "esp-bloq-comum-20270102", hist_espera())?;
+        ger.executar_acao_tela(
+            &p,
+            &area,
+            "esp-bloq-comum-20270102",
+            AcaoTarefaTela::Bloquear,
+            EntradaAcaoTarefaTela {
+                motivo: Some("aguardando terceiro".to_owned()),
+                ..Default::default()
+            },
+            AGORA + 5_000,
+        )
+        .await?;
+        let (st_d, v_d) = achar_tarefa_disco(&fila(&area), "esp-bloq-comum-20270102")
+            .ok_or("caso D sumiu")?;
+        assert_eq!(st_d, StatusTarefa::Bloqueadas);
+        assert!(!espera_leo(&v_d, st_d), "bloqueio comum encerra espera-leo");
+        assert_eq!(v_d["bloqueio"]["motivo"].as_str(), Some("aguardando terceiro"));
+
+        // Caso E: Bloquear com condicao explícita espera-leo: sim => espera == true preservado
+        escrever_task(&area, "prontas", "esp-bloq-sim-20270102", json!({}))?;
+        ger.executar_acao_tela(
+            &p,
+            &area,
+            "esp-bloq-sim-20270102",
+            AcaoTarefaTela::Bloquear,
+            EntradaAcaoTarefaTela {
+                motivo: Some("aguardando ok".to_owned()),
+                condicao: Some("espera-leo: sim — liberar DNS".to_owned()),
+                ..Default::default()
+            },
+            AGORA + 6_000,
+        )
+        .await?;
+        let (st_e, v_e) = achar_tarefa_disco(&fila(&area), "esp-bloq-sim-20270102")
+            .ok_or("caso E sumiu")?;
+        assert_eq!(st_e, StatusTarefa::Bloqueadas);
+        assert!(
+            espera_leo(&v_e, st_e),
+            "bloqueio com condicao espera-leo: sim mantém espera"
+        );
+        Ok(())
     }
 }

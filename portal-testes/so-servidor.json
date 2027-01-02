@@ -718,6 +718,10 @@
       "dono": "c6_agenda"
     },
     {
+      "op": "POST /api/v1/agenda/tarefas/{id}/acao",
+      "dono": "c6_agenda"
+    },
+    {
       "op": "POST /api/v1/script/texto",
       "dono": "c6_agenda"
     },

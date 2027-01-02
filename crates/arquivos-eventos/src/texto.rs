@@ -155,6 +155,17 @@ pub fn dia_iso_utc(ms: i64) -> String {
     format!("{a:04}-{m:02}-{d:02}")
 }
 
+/// Formata `YYYY-MM-DDTHH:MM:SS.mmmZ` em UTC a partir de `ms` Unix (compatível com `Date.toISOString`).
+pub fn iso_utc_ms(ms: i64) -> String {
+    let (a, m, d) = data_civil_ms(ms, 0);
+    let no_dia = ms.rem_euclid(86_400_000);
+    let h = no_dia / 3_600_000;
+    let min = (no_dia % 3_600_000) / 60_000;
+    let s = (no_dia % 60_000) / 1_000;
+    let mili = no_dia % 1_000;
+    format!("{a:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}.{mili:03}Z")
+}
+
 /// Formata `YYYYMMDD` em Brasília (`UTC-3`).
 pub(crate) fn dia_compacto_br(ms: i64) -> String {
     let (a, m, d) = data_civil_ms(ms, -3);

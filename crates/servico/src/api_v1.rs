@@ -471,6 +471,7 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("PATCH", "/api/v1/agenda/agendados/{id}"),
     ("DELETE", "/api/v1/agenda/agendados/{id}"),
     ("POST", "/api/v1/agenda/agendados/{id}/mandar-agora"),
+    ("POST", "/api/v1/agenda/tarefas/{id}/acao"),
     // I-2l (`c6_avisos.rs`): C6 avisos, Por ti e leituras.
     ("GET", "/api/v1/avisos/{ref}"),
     ("POST", "/api/v1/avisos/emitir"),

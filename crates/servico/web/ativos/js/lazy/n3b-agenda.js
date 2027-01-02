@@ -98,13 +98,13 @@ export function passaFiltro(t, filtro) {
 }
 
 // ---------- Rotas ----------
-// Existe: POST /api/orq/tarefas/{id}/acao (anotar|desbloquear|fazer), PATCH /api/orq/agendados/{id} e
-// POST /api/orq/tarefas/pedidos/{id}/cancelar (as mudanças pedidas vêm em `pedidos` de GET /api/orq/tarefas).
-// Faltando (ROTAS-FALTANDO-N3B.md): /api/v1/agenda/tarefas/{id}/acao (concluir, reabrir, aprovar,
-// negar, bloquear, dono, mover).
+// Existe: POST /api/orq/tarefas/{id}/acao (anotar|desbloquear|fazer),
+// POST /api/v1/agenda/tarefas/{id}/acao (concluir|reabrir|aprovar|negar|bloquear|dono|mover),
+// PATCH /api/orq/agendados/{id} e POST /api/orq/tarefas/pedidos/{id}/cancelar
+// (as mudanças pedidas vêm em `pedidos` de GET /api/orq/tarefas).
 
 const acaoOrq = (id, corpo, chave) => mandar('POST', `/api/orq/tarefas/${enc(id)}/acao`, { ...corpo, area: estado.areaAtiva || undefined }, chave);
-const acaoV1 = (id, corpo, chave) => mandar('POST', `/api/v1/agenda/tarefas/${enc(id)}/acao`, corpo, chave);
+const acaoV1 = (id, corpo, chave) => mandar('POST', `/api/v1/agenda/tarefas/${enc(id)}/acao`, { ...corpo, area: estado.areaAtiva || undefined }, chave);
 
 function dono(t) {
   return txt(ler(t, 'owner', 'agente', 'responsavel')).replace(/^@/, '');

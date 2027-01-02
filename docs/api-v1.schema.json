@@ -81895,6 +81895,246 @@
           }
         }
       }
+    },
+    "/api/v1/agenda/tarefas/{id}/acao": {
+      "post": {
+        "summary": "N3-B Agenda: executa ação direta em tarefa da área (concluir, reabrir, aprovar, negar, bloquear, dono ou mover)",
+        "x-fatia": "I-2k",
+        "x-arquivo": "crates/servico/src/c6_agenda.rs",
+        "x-quem": "login (pessoa fora de so_apps com escrita na área)",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9-]{3,64}$"
+            }
+          },
+          {
+            "name": "area",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identificador da área (opcional; reserva de corpo.area)"
+          },
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "acao"
+                ],
+                "properties": {
+                  "acao": {
+                    "type": "string",
+                    "enum": [
+                      "concluir",
+                      "reabrir",
+                      "aprovar",
+                      "negar",
+                      "bloquear",
+                      "dono",
+                      "mover"
+                    ]
+                  },
+                  "area": {
+                    "type": "string"
+                  },
+                  "motivo": {
+                    "type": "string",
+                    "maxLength": 4000
+                  },
+                  "nota": {
+                    "type": "string",
+                    "maxLength": 4000
+                  },
+                  "condicao": {
+                    "type": "string",
+                    "maxLength": 1000
+                  },
+                  "evidencia": {
+                    "type": "string",
+                    "maxLength": 4000
+                  },
+                  "dono": {
+                    "type": "string",
+                    "maxLength": 81
+                  },
+                  "para": {
+                    "type": "string",
+                    "enum": [
+                      "prontas",
+                      "bloqueadas",
+                      "concluidas"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Ação aplicada na fila de tarefas da área",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "acao",
+                    "pedido_id",
+                    "tarefa_id",
+                    "area",
+                    "status",
+                    "status_anterior"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "acao": {
+                      "type": "string",
+                      "enum": [
+                        "concluir",
+                        "reabrir",
+                        "aprovar",
+                        "negar",
+                        "bloquear",
+                        "dono",
+                        "mover"
+                      ]
+                    },
+                    "pedido_id": {
+                      "type": "string"
+                    },
+                    "tarefa_id": {
+                      "type": "string"
+                    },
+                    "area": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "em-andamento",
+                        "retomar",
+                        "prontas",
+                        "bloqueadas",
+                        "concluidas"
+                      ]
+                    },
+                    "status_anterior": {
+                      "type": "string",
+                      "enum": [
+                        "em-andamento",
+                        "retomar",
+                        "prontas",
+                        "bloqueadas",
+                        "concluidas"
+                      ]
+                    },
+                    "owner": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }
