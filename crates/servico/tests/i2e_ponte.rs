@@ -2239,41 +2239,6 @@ async fn app_falso() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     (porta, vistos)
 }
 
-/// Conferência do `x-ratoeira-identidade` copiada do `APPS.md` da Ratoeira ("Identidade: quem é a
-/// pessoa"), como os apps fazem: `payload.assinatura` em base64url sem `=`, HMAC-SHA256 do texto
-/// `payload` com o segredo do app, comparação em tempo constante, `exp` não vencido, `app` igual
-/// ao do app e papel da lista dele. Devolve o JSON do payload.
-fn conferir_identidade_ratoeira(
-    cabecalho: &str,
-    segredo: &str,
-    app: &str,
-    papeis: &[String],
-) -> Option<serde_json::Value> {
-    use base64::Engine as _;
-    use hmac::{KeyInit, Mac};
-    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    let (payload, assinatura) = cabecalho.split_once('.')?;
-    if payload.contains('=') || assinatura.contains('=') || assinatura.contains('.') {
-        return None;
-    }
-    let mut m = <hmac::Hmac<sha2::Sha256> as KeyInit>::new_from_slice(segredo.as_bytes()).ok()?;
-    m.update(payload.as_bytes());
-    m.verify_slice(&b64.decode(assinatura).ok()?).ok()?;
-    let d: serde_json::Value = serde_json::from_slice(&b64.decode(payload).ok()?).ok()?;
-    let agora = servico::util::agora_unix();
-    let exp = d["exp"].as_i64()?;
-    if exp < agora || exp > agora + 60 {
-        return None;
-    }
-    if d["app"] != app || !d["email"].as_str()?.contains('@') {
-        return None;
-    }
-    if !papeis.iter().any(|p| d["papel"] == p.as_str()) {
-        return None;
-    }
-    Some(d)
-}
-
 /// Valor do cabeçalho `nome` (minúsculo) numa cabeça de pedido guardada pelo app falso.
 fn cab_pedido(cabeca: &str, nome: &str) -> Vec<String> {
     cabeca
@@ -2357,8 +2322,6 @@ async fn k_proxy_do_app_pelo_caminho() {
             ),
             par("X-Forwarded-For", "6.6.6.6"),
             par("X-Nucleo-Identidade", "forjada.forjada"),
-            par("X-Ratoeira-Identidade", "forjada.forjada"),
-            par("X-Ratoeira-Mensagem", "forjada"),
             par("Authorization", "Bearer forjado"),
         ],
         None,
@@ -2409,32 +2372,28 @@ async fn k_proxy_do_app_pelo_caminho() {
         1,
         "{pedido}"
     );
-    // Etapa 4: só o cabeçalho da Ratoeira; o do núcleo junto dá 401 em parte dos apps.
-    assert!(
-        cab_pedido(&pedido, "x-nucleo-identidade").is_empty(),
-        "{pedido}"
-    );
-    // Etapa 4: a identidade da Ratoeira, conferida com o algoritmo do `APPS.md`, como o app faz.
-    let rat = cab_pedido(&pedido, "x-ratoeira-identidade");
-    assert_eq!(rat.len(), 1, "{pedido}");
-    let d = conferir_identidade_ratoeira(&rat[0], SEGREDO, "/achados", &manifesto_achados().papeis)
-        .expect("x-ratoeira-identidade válida pelo APPS.md");
-    assert_eq!(d["email"], "ana@exemplo.invalid", "{d}");
-    assert_eq!(d["nome"], "Ana", "{d}");
-    assert_eq!(d["papel"], "operador", "{d}");
-    assert!(
-        cab_pedido(&pedido, "x-ratoeira-mensagem").is_empty(),
-        "{pedido}"
-    );
+    // Identidade oficial do núcleo (`C4-11.2`), conferida com o algoritmo do domínio.
+    let ids = cab_pedido(&pedido, "x-nucleo-identidade");
+    assert_eq!(ids.len(), 1, "{pedido}");
+    let d = nucleo_subir::c4::manifesto_e_acesso::verificar_identidade_assinada(
+        &ids[0],
+        "achados",
+        SEGREDO.as_bytes(),
+        servico::util::agora_unix(),
+    )
+    .expect("x-nucleo-identidade válida");
+    assert_eq!(d.pessoa, "ana@exemplo.invalid", "{d:?}");
+    assert_eq!(d.nome, "Ana", "{d:?}");
+    assert_eq!(d.papel_app, "operador", "{d:?}");
     // Assinada com outro segredo, a mesma identidade não passa (o teste confere de verdade).
     assert!(
-        conferir_identidade_ratoeira(
-            &rat[0],
-            "outro-segredo-com-mais-de-32-bytes-000000",
-            "/achados",
-            &manifesto_achados().papeis
+        nucleo_subir::c4::manifesto_e_acesso::verificar_identidade_assinada(
+            &ids[0],
+            "achados",
+            b"outro-segredo-com-mais-de-32-bytes-000000",
+            servico::util::agora_unix(),
         )
-        .is_none()
+        .is_err()
     );
 
     // Mutação da mesma origem passa, com corpo.
@@ -2558,11 +2517,11 @@ async fn app_ws_falso() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<(String, St
     (porta, vistos)
 }
 
-/// , etapa 4: a ponte `/_ratoeira/app.js` no host único (com a origem do portal, sem
-/// sessão), as rotas da Ratoeira que dependem do portal dela em `501`, e WebSocket ida e volta
-/// pelo proxy com a trava de origem, a sessão do app e as duas identidades no handshake.
+/// , etapa 4: a ponte `/<app>/_nucleo/app.js` e `/<app>/_nucleo/tema.css` no host único
+/// (com a origem do portal, sem sessão), e WebSocket ida e volta pelo proxy com a trava de
+/// origem, a sessão do app e a identidade `x-nucleo-identidade` no handshake.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn k_ponte_ratoeira_e_ws_pelo_caminho() {
+async fn k_ponte_nucleo_e_ws_pelo_caminho() {
     use futures_util::{SinkExt, StreamExt};
     use nucleo_subir::c4::ciclo_vida_e_ponte::escopo_cofre_app;
     use tokio_tungstenite::tungstenite::Message;
@@ -2583,11 +2542,11 @@ async fn k_ponte_ratoeira_e_ws_pelo_caminho() {
     app_achados_com(&amb, man, segredo_enc).await;
     hospedagem_por_caminho(&amb).await;
 
-    // A ponte dos apps da Ratoeira.
+    // A ponte oficial dos apps no host por caminho.
     let r = pedir_host(
         amb.porta,
         "GET",
-        "/_ratoeira/app.js",
+        "/achados/_nucleo/app.js",
         HOST_CAMINHO,
         &[],
         None,
@@ -2607,23 +2566,32 @@ async fn k_ponte_ratoeira_e_ws_pelo_caminho() {
         js.contains(&format!("var PORTAL=\"{ORIGEM_PORTAL}\";")),
         "{js}"
     );
-    assert!(js.contains("window.ratoeira="), "{js}");
-    let r = pedir_host(
-        amb.porta,
-        "POST",
-        "/_ratoeira/aviso",
-        HOST_CAMINHO,
-        &[],
-        Some(JSON),
-        "{}",
-    )
-    .await;
-    assert_eq!(r.status, 501, "{}", texto(&r));
-    assert_eq!(r.codigo(), "hospedagem.ponte_ratoeira_indisponivel");
+    assert!(js.contains("var BASE=\"/achados\";"), "{js}");
+    assert!(js.contains("window.nucleo=api;window.orquestradorApp=api;"), "{js}");
+
     let r = pedir_host(
         amb.porta,
         "GET",
-        "/_ratoeira/outra",
+        "/achados/_nucleo/tema.css",
+        HOST_CAMINHO,
+        &[],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    assert!(
+        r.h("content-type")
+            .unwrap_or_default()
+            .starts_with("text/css")
+    );
+    assert_eq!(r.h("x-content-type-options"), Some("nosniff"));
+    assert!(r.h("set-cookie").is_none());
+
+    let r = pedir_host(
+        amb.porta,
+        "GET",
+        "/achados/_nucleo/outra",
         HOST_CAMINHO,
         &[],
         None,
@@ -2645,7 +2613,7 @@ async fn k_ponte_ratoeira_e_ws_pelo_caminho() {
             req.headers_mut().insert("cookie", c.parse().unwrap());
         }
         req.headers_mut()
-            .insert("x-ratoeira-identidade", "forjada.forjada".parse().unwrap());
+            .insert("x-nucleo-identidade", "forjada.forjada".parse().unwrap());
         req
     };
     // Origem de outro host, ou sem sessão: recusado antes do app.
@@ -2698,28 +2666,22 @@ async fn k_ponte_ratoeira_e_ws_pelo_caminho() {
     };
     assert_eq!(valor("_caminho"), vec!["/achados/ws?canal=1".to_owned()]);
     assert!(valor("cookie").is_empty(), "{h:?}");
-    let rat = valor("x-ratoeira-identidade");
-    assert_eq!(rat.len(), 1, "{h:?}");
+    let ids = valor("x-nucleo-identidade");
+    assert_eq!(ids.len(), 1, "{h:?}");
     assert!(
-        conferir_identidade_ratoeira(&rat[0], SEGREDO, "/achados", &manifesto_achados().papeis)
-            .is_some(),
+        nucleo_subir::c4::manifesto_e_acesso::verificar_identidade_assinada(
+            &ids[0],
+            "achados",
+            SEGREDO.as_bytes(),
+            servico::util::agora_unix(),
+        )
+        .is_ok(),
         "{h:?}"
     );
-    assert!(valor("x-nucleo-identidade").is_empty(), "{h:?}");
     assert_eq!(valor("x-forwarded-prefix"), vec!["/achados".to_owned()]);
 }
 
-/// Assina um aviso no contrato da Ratoeira (`APPS.md`, "Avisar no sino"): base64url sem `=` do
-/// HMAC-SHA256 do corpo cru.
-fn assinar_aviso_ratoeira(segredo: &str, corpo: &str) -> String {
-    use base64::Engine as _;
-    use hmac::{KeyInit, Mac};
-    let mut m = <hmac::Hmac<sha2::Sha256> as KeyInit>::new_from_slice(segredo.as_bytes()).unwrap();
-    m.update(corpo.as_bytes());
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(m.finalize().into_bytes())
-}
-
-/// Uma conta de pessoa do `/etc/passwd` desta máquina (`uid` 1000..65534), para conferir o `uid`.
+/// Uma conta de pessoa do `/etc/passwd` desta máquina (`uid` 1000..65534), para conferir `usuario_so`.
 fn conta_linux_do_host() -> Option<(String, u32)> {
     let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
     passwd.lines().find_map(|l| {
@@ -2762,34 +2724,10 @@ async fn ws_pelo_caminho(
     ws
 }
 
-/// `POST /_ratoeira/aviso` pelo laço local (`Host: 127.0.0.1:<porta>`), assinado como o app.
-async fn aviso_pelo_laco(
-    porta: u16,
-    corpo: String,
-    assinatura: String,
-    extra: Vec<(&'static str, String)>,
-) -> Resp {
-    let mut cab = vec![
-        par("x-ratoeira-app", "achados"),
-        par("x-ratoeira-assinatura", &assinatura),
-    ];
-    cab.extend(extra);
-    pedir_host(
-        porta,
-        "POST",
-        "/_ratoeira/aviso",
-        &format!("127.0.0.1:{porta}"),
-        &cab,
-        Some(JSON),
-        &corpo,
-    )
-    .await
-}
-
-/// , etapa 5: `usuario`/`uid` na identidade da Ratoeira, `POST /_ratoeira/aviso` no laço
-/// (e só nele), teto de quadro WebSocket e túnel que cai na saída do portal, na hora.
+/// , etapa 5: `usuario_so` na identidade do núcleo (`x-nucleo-identidade`), teto de quadro
+/// WebSocket e túnel que cai na saída do portal, na hora.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn k_etapa5_usuario_aviso_no_laco_e_ws() {
+async fn k_etapa5_usuario_e_ws_pelo_caminho() {
     use futures_util::{SinkExt, StreamExt};
     use nucleo_subir::c4::ciclo_vida_e_ponte::escopo_cofre_app;
     use tokio_tungstenite::tungstenite::Message;
@@ -2809,7 +2747,7 @@ async fn k_etapa5_usuario_aviso_no_laco_e_ws() {
     app_achados_com(&amb, man, segredo_enc).await;
     hospedagem_por_caminho(&amb).await;
 
-    // 1) `usuario` (e `uid`, se a conta existe no host) na identidade da Ratoeira.
+    // 1) `usuario_so` na identidade do núcleo, quando a conta existe no host.
     let conta = conta_linux_do_host();
     let (usuario, uid) = match &conta {
         Some((n, u)) => (n.clone(), Some(*u)),
@@ -2865,22 +2803,21 @@ async fn k_etapa5_usuario_aviso_no_laco_e_ws() {
                 .collect()
         };
         assert!(valor("sec-websocket-extensions").is_empty(), "{h:?}");
-        let rat = valor("x-ratoeira-identidade");
-        let d = conferir_identidade_ratoeira(
-            rat.last().unwrap(),
-            SEGREDO,
-            "/achados",
-            &manifesto_achados().papeis,
+        let ids = valor("x-nucleo-identidade");
+        let d = nucleo_subir::c4::manifesto_e_acesso::verificar_identidade_assinada(
+            ids.last().unwrap(),
+            "achados",
+            SEGREDO.as_bytes(),
+            servico::util::agora_unix(),
         )
         .expect("identidade válida");
-        assert_eq!(d["usuario"], usuario.as_str(), "{d}");
         match uid {
-            Some(u) => assert_eq!(d["uid"], u, "{d}"),
-            None => assert!(d.get("uid").is_none(), "{d}"),
+            Some(_) => assert_eq!(d.usuario_so.as_deref(), Some(usuario.as_str()), "{d:?}"),
+            None => assert!(d.usuario_so.is_none(), "{d:?}"),
         }
     }
 
-    // 3a) Quadro acima de 1 MiB derruba o túnel; o app não o recebe.
+    // 2a) Quadro acima de 1 MiB derruba o túnel; o app não o recebe.
     ws.send(Message::binary(vec![7u8; 1024 * 1024 + 1]))
         .await
         .unwrap();
@@ -2896,7 +2833,7 @@ async fn k_etapa5_usuario_aviso_no_laco_e_ws() {
     .await;
     assert!(fim.is_ok(), "o túnel devia cair com o quadro grande");
 
-    // 3b) A saída do portal derruba o túnel na hora (não espera os 30 s da reconferência).
+    // 2b) A saída do portal derruba o túnel na hora (não espera os 30 s da reconferência).
     let mut ws = ws_pelo_caminho(amb.porta, &sessao).await;
     ws.send(Message::text("ainda")).await.unwrap();
     let m = tokio::time::timeout(Duration::from_secs(10), ws.next())
@@ -2927,120 +2864,6 @@ async fn k_etapa5_usuario_aviso_no_laco_e_ws() {
         caiu.is_ok(),
         "o túnel devia cair em até 5 s depois da saída"
     );
-
-    // 2) Aviso no contrato da Ratoeira, pelo laço local.
-    let laco = format!("127.0.0.1:{}", amb.porta);
-    let avisar = |corpo: String, assinatura: String, extra: Vec<(&'static str, String)>| {
-        aviso_pelo_laco(amb.porta, corpo, assinatura, extra)
-    };
-    let agora = servico::util::agora_unix();
-    let corpo = format!(
-        r#"{{"para":["ana@exemplo.invalid","ninguem@exemplo.invalid"],"texto":"Nota 153 recusada","detalhe":"CNPJ inválido","grave":true,"caminho":"/notas/153","chave":"nota-153","em":{agora}}}"#
-    );
-    let ass = assinar_aviso_ratoeira(SEGREDO, &corpo);
-    let r = avisar(corpo.clone(), ass.clone(), vec![]).await;
-    assert_eq!(r.status, 200, "{}", texto(&r));
-    assert_eq!(
-        r.json(),
-        serde_json::json!({"avisados": ["ana@exemplo.invalid"], "ignorados": ["ninguem@exemplo.invalid"]})
-    );
-    let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM avisos_central WHERE destinatario = 'ana' AND origem_tipo = 'app' AND origem_id = 'achados'",
-    )
-    .fetch_one(amb.nucleo.c4.nucleo())
-    .await
-    .unwrap();
-    assert_eq!(n, 1);
-    // O mesmo corpo não passa duas vezes.
-    let r = avisar(corpo.clone(), ass.clone(), vec![]).await;
-    assert_eq!(r.status, 409, "{}", texto(&r));
-    // Por papel.
-    let corpo_papel =
-        format!(r#"{{"para":{{"papel":"operador"}},"texto":"Robô parou","em":{agora}}}"#);
-    let r = avisar(
-        corpo_papel.clone(),
-        assinar_aviso_ratoeira(SEGREDO, &corpo_papel),
-        vec![],
-    )
-    .await;
-    assert_eq!(r.status, 200, "{}", texto(&r));
-    assert!(
-        r.json()["avisados"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e == "ana@exemplo.invalid"),
-        "{}",
-        texto(&r)
-    );
-    // Assinatura de outro segredo, `em` velho e campo desconhecido.
-    let outro = format!(r#"{{"para":"ana@exemplo.invalid","texto":"x","em":{agora}}}"#);
-    let r = avisar(
-        outro.clone(),
-        assinar_aviso_ratoeira("outro-segredo-com-mais-de-32-bytes-000000", &outro),
-        vec![],
-    )
-    .await;
-    assert_eq!(r.status, 401, "{}", texto(&r));
-    let velho = format!(
-        r#"{{"para":"ana@exemplo.invalid","texto":"x","em":{}}}"#,
-        agora - 600
-    );
-    let r = avisar(
-        velho.clone(),
-        assinar_aviso_ratoeira(SEGREDO, &velho),
-        vec![],
-    )
-    .await;
-    assert_eq!(r.status, 401, "{}", texto(&r));
-    let torto = format!(r#"{{"para":"ana@exemplo.invalid","texto":"x","em":{agora},"x":1}}"#);
-    let r = avisar(
-        torto.clone(),
-        assinar_aviso_ratoeira(SEGREDO, &torto),
-        vec![],
-    )
-    .await;
-    assert_eq!(r.status, 400, "{}", texto(&r));
-    // Fora do laço: com cabeçalho de proxy, pelo soquete da borda, pelo portal: 404. No host
-    // por caminho: 501.
-    let novo = format!(r#"{{"para":"ana@exemplo.invalid","texto":"y","em":{agora}}}"#);
-    let ass_novo = assinar_aviso_ratoeira(SEGREDO, &novo);
-    let r = avisar(
-        novo.clone(),
-        ass_novo.clone(),
-        vec![par("cf-connecting-ip", "203.0.113.9")],
-    )
-    .await;
-    assert_eq!(r.status, 404, "{}", texto(&r));
-    let cab_aviso = [
-        par("x-ratoeira-app", "achados"),
-        par("x-ratoeira-assinatura", &ass_novo),
-    ];
-    let r = pedir_host_proxy(
-        &amb,
-        "POST",
-        "/_ratoeira/aviso",
-        &laco,
-        &cab_aviso,
-        Some(JSON),
-        &novo,
-    )
-    .await;
-    assert_eq!(r.status, 404, "{}", texto(&r));
-    let r = pedir_host(
-        amb.porta,
-        "POST",
-        "/_ratoeira/aviso",
-        HOST_CAMINHO,
-        &cab_aviso,
-        Some(JSON),
-        &novo,
-    )
-    .await;
-    assert_eq!(r.status, 501, "{}", texto(&r));
-    // Nada disso gastou o corpo: pelo laço ele ainda passa.
-    let r = avisar(novo, ass_novo, vec![]).await;
-    assert_eq!(r.status, 200, "{}", texto(&r));
 }
 
 /// : o portal nunca sai no host por caminho (também pelo soquete do proxy da borda), e o

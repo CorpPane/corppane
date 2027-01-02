@@ -2239,11 +2239,11 @@ pub(crate) async fn configurar_hospedagem_pelo_operador(
     }))
 }
 
-/// `playground/<nome>/ratoeira-play.json` da Ratoeira: dado de terceiro, lido com esquema
+/// `playground/<nome>/nucleo-play.json`: dado de terceiro, lido com esquema
 /// estrito (campo desconhecido recusa).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RatoeiraPlay {
+struct ManifestoPlay {
     nome: String,
     tipo: String,
     titulo: String,
@@ -2288,14 +2288,14 @@ struct RatoeiraPlay {
     origem_sessao_id: Option<String>,
 }
 
-/// Teto do `ratoeira-play.json`.
-const MAX_RATOEIRA_PLAY_BYTES: usize = 16 * 1024;
+/// Teto do `nucleo-play.json`.
+const MAX_MANIFESTO_PLAY_BYTES: usize = 16 * 1024;
 
-fn ratoeira_invalido(msg: &str) -> ErroApi {
-    ErroApi::novo(400, "publicado.ratoeira_invalido", msg, false)
+fn manifesto_play_invalido(msg: &str) -> ErroApi {
+    ErroApi::novo(400, "publicado.manifesto_invalido", msg, false)
 }
 
-/// Caminho do `ratoeira-play.json` relativo à área: absoluto só se começa pela raiz da área
+/// Caminho do `nucleo-play.json` relativo à área: absoluto só se começa pela raiz da área
 /// (comparação léxica, sem resolver links); depois, sem `..`, oculto nem barra invertida.
 fn rel_na_area(raiz: &Path, bruto: &str) -> Result<String, ErroApi> {
     let bruto = bruto.trim();
@@ -2308,8 +2308,8 @@ fn rel_na_area(raiz: &Path, bruto: &str) -> Result<String, ErroApi> {
             .ok_or_else(|| {
                 ErroApi::novo(
                     400,
-                    "publicado.ratoeira_fora_da_area",
-                    "O ratoeira-play.json tem de estar dentro da área.",
+                    "publicado.manifesto_fora_da_area",
+                    "O nucleo-play.json tem de estar dentro da área.",
                     false,
                 )
             })?
@@ -2319,22 +2319,22 @@ fn rel_na_area(raiz: &Path, bruto: &str) -> Result<String, ErroApi> {
     let rel = validar_pasta_rel_app(rel).map_err(|_| {
         ErroApi::novo(
             400,
-            "publicado.ratoeira_fora_da_area",
-            "Caminho do ratoeira-play.json inválido (relativo à área, sem '..' nem oculto).",
+            "publicado.manifesto_fora_da_area",
+            "Caminho do nucleo-play.json inválido (relativo à área, sem '..' nem oculto).",
             false,
         )
     })?;
-    if rel.rsplit('/').next() != Some("ratoeira-play.json") {
-        return Err(ratoeira_invalido(
-            "O arquivo tem de se chamar ratoeira-play.json.",
+    if rel.rsplit('/').next() != Some("nucleo-play.json") {
+        return Err(manifesto_play_invalido(
+            "O arquivo tem de se chamar nucleo-play.json.",
         ));
     }
     Ok(rel)
 }
 
-/// Lê o `ratoeira-play.json` confinado à área (`openat2` sem links simbólicos em nenhum
+/// Lê o `nucleo-play.json` confinado à área (`openat2` sem links simbólicos em nenhum
 /// componente, sem sair da área), arquivo regular de até 16 KiB.
-fn ler_ratoeira_play_confinado(raiz_area: &Path, rel: &str) -> Result<Vec<u8>, ErroApi> {
+fn ler_manifesto_play_confinado(raiz_area: &Path, rel: &str) -> Result<Vec<u8>, ErroApi> {
     let raiz_fd = openat(
         CWD,
         raiz_area,
@@ -2353,24 +2353,24 @@ fn ler_ratoeira_play_confinado(raiz_area: &Path, rel: &str) -> Result<Vec<u8>, E
         Err(Errno::NOENT | Errno::NOTDIR) => {
             return Err(ErroApi::novo(
                 404,
-                "publicado.ratoeira_nao_encontrado",
-                "ratoeira-play.json não encontrado na área.",
+                "publicado.manifesto_nao_encontrado",
+                "nucleo-play.json não encontrado na área.",
                 false,
             ));
         }
         Err(Errno::LOOP) => {
             return Err(ErroApi::novo(
                 400,
-                "publicado.ratoeira_symlink_proibido",
-                "O caminho do ratoeira-play.json passa por link simbólico.",
+                "publicado.manifesto_symlink_proibido",
+                "O caminho do nucleo-play.json passa por link simbólico.",
                 false,
             ));
         }
         Err(Errno::XDEV) => {
             return Err(ErroApi::novo(
                 400,
-                "publicado.ratoeira_fora_da_area",
-                "O ratoeira-play.json está fora da área.",
+                "publicado.manifesto_fora_da_area",
+                "O nucleo-play.json está fora da área.",
                 false,
             ));
         }
@@ -2381,24 +2381,24 @@ fn ler_ratoeira_play_confinado(raiz_area: &Path, rel: &str) -> Result<Vec<u8>, E
     let arq = std::fs::File::from(fd);
     let meta = arq
         .metadata()
-        .map_err(|e| ErroApi::interno(&format!("c4 stat ratoeira-play: {e}")))?;
+        .map_err(|e| ErroApi::interno(&format!("c4 stat nucleo-play: {e}")))?;
     if !meta.is_file() {
-        return Err(ratoeira_invalido(
-            "ratoeira-play.json tem de ser arquivo regular.",
+        return Err(manifesto_play_invalido(
+            "nucleo-play.json tem de ser arquivo regular.",
         ));
     }
     use std::io::Read as _;
     let mut buf = Vec::new();
-    arq.take(MAX_RATOEIRA_PLAY_BYTES as u64 + 1)
+    arq.take(MAX_MANIFESTO_PLAY_BYTES as u64 + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| ErroApi::interno(&format!("c4 ler ratoeira-play: {e}")))?;
-    if buf.len() > MAX_RATOEIRA_PLAY_BYTES {
-        return Err(ratoeira_invalido("ratoeira-play.json maior que 16 KiB."));
+        .map_err(|e| ErroApi::interno(&format!("c4 ler nucleo-play: {e}")))?;
+    if buf.len() > MAX_MANIFESTO_PLAY_BYTES {
+        return Err(manifesto_play_invalido("nucleo-play.json maior que 16 KiB."));
     }
     Ok(buf)
 }
 
-/// O que o operador vai publicar, já mapeado (das opções ou do `ratoeira-play.json`).
+/// O que o operador vai publicar, já mapeado (das opções ou do `nucleo-play.json`).
 #[derive(Debug)]
 struct PlanoPublicadoOperador {
     slug: String,
@@ -2421,23 +2421,23 @@ fn texto_de<'a>(dados: &'a Value, nome: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn plano_de_ratoeira(bytes: &[u8], rel_json: &str) -> Result<PlanoPublicadoOperador, ErroApi> {
-    let p: RatoeiraPlay = serde_json::from_slice(bytes)
-        .map_err(|e| ratoeira_invalido(&format!("ratoeira-play.json fora do esquema: {e}")))?;
+fn plano_de_manifesto(bytes: &[u8], rel_json: &str) -> Result<PlanoPublicadoOperador, ErroApi> {
+    let p: ManifestoPlay = serde_json::from_slice(bytes)
+        .map_err(|e| manifesto_play_invalido(&format!("nucleo-play.json fora do esquema: {e}")))?;
     if let Some(m) = p.modo.as_deref()
         && m != "foto"
         && m != "aovivo"
     {
-        return Err(ratoeira_invalido("modo tem de ser foto ou aovivo."));
+        return Err(manifesto_play_invalido("modo tem de ser foto ou aovivo."));
     }
-    // Página sem `modo` a Ratoeira serve com a pasta inteira (menos oculto e manifesto): vira
+    // Página sem `modo` serve a pasta inteira (menos oculto e manifesto): vira
     // `aovivo` com `["*"]`. `modo: "aovivo"` serve a entrada e o `junto`; `modo: "foto"`, a cópia.
     let (modo, alcance_aovivo) = match (p.tipo.as_str(), p.modo.as_deref()) {
         ("pagina", None) => (ModoPublicado::Aovivo, vec![AOVIVO_PASTA_INTEIRA.to_owned()]),
         ("pagina", Some("aovivo")) => (ModoPublicado::Aovivo, p.junto.clone().unwrap_or_default()),
         ("pagina", _) => (ModoPublicado::Foto, Vec::new()),
         ("programa", _) => (ModoPublicado::Porta, Vec::new()),
-        _ => return Err(ratoeira_invalido("tipo tem de ser pagina ou programa.")),
+        _ => return Err(manifesto_play_invalido("tipo tem de ser pagina ou programa.")),
     };
     if p.acesso != "time" {
         return Err(visibilidade_so_time());
@@ -2447,7 +2447,7 @@ fn plano_de_ratoeira(bytes: &[u8], rel_json: &str) -> Result<PlanoPublicadoOpera
         None => rel_json
             .rsplit_once('/')
             .map(|(d, _)| d.to_owned())
-            .ok_or_else(|| ratoeira_invalido("ratoeira-play.json sem pasta."))?,
+            .ok_or_else(|| manifesto_play_invalido("nucleo-play.json sem pasta."))?,
     };
     Ok(PlanoPublicadoOperador {
         slug: p.nome,
@@ -2469,8 +2469,8 @@ fn visibilidade_so_time() -> ErroApi {
     )
 }
 
-/// Vizinhos da página: o que está na pasta dela (como a Ratoeira serve a página: a pasta
-/// inteira), fora o principal, o `ratoeira-play.json`, ocultos e links simbólicos.
+/// Vizinhos da página: o que está na pasta dela (a pasta inteira), fora o principal,
+/// o `nucleo-play.json`, ocultos e links simbólicos.
 fn vizinhos_da_pasta(
     raiz_area: &Path,
     pasta_rel: &str,
@@ -2514,7 +2514,7 @@ fn vizinhos_da_pasta(
     for ent in it {
         let ent = ent.map_err(|e| ErroApi::interno(&format!("c4 listar pasta da página: {e}")))?;
         let nome = ent.file_name().to_string_lossy().into_owned();
-        if nome.starts_with('.') || nome == "ratoeira-play.json" || nome == entrada {
+        if nome.starts_with('.') || nome == "nucleo-play.json" || nome == entrada {
             continue;
         }
         // `d_type` pode vir desconhecido: o tipo sai do `statat` sem seguir link.
@@ -2587,7 +2587,7 @@ pub(crate) fn endereco_por_caminho(
 /// `servico operar publicado criar`: o miolo de `POST /api/v1/publicados`
 /// (`efeito_criar_publicado`) com a área autorizada para escrita como na rota. Campos pelas
 /// opções (`--slug --titulo --modo foto|aovivo|porta --origem-rel <pasta> [--entrada]
-/// [--junto a,b] [--porta]`) ou por `--de-ratoeira <playground/x/ratoeira-play.json>` (esquema
+/// [--junto a,b] [--porta]`) ou por `--de-manifesto <playground/x/nucleo-play.json>` (esquema
 /// estrito, confinado à área, sem link simbólico; `pagina` sem `modo` vira `aovivo` da pasta
 /// inteira, `modo: "aovivo"` vira `aovivo` da entrada mais o `junto`, `modo: "foto"` vira foto;
 /// `programa` vira porta). Só visibilidade `time`. A foto leva o principal (`entrada`, padrão
@@ -2612,7 +2612,7 @@ pub(crate) async fn criar_publicado_pelo_operador(
         .autorizar_ativa(ator, area_id, true)
         .await?;
     let raiz = PathBuf::from(&area.caminho);
-    let plano = if let Some(caminho) = texto_de(dados, "de_ratoeira") {
+    let plano = if let Some(caminho) = texto_de(dados, "de_manifesto") {
         if [
             "slug",
             "titulo",
@@ -2626,16 +2626,16 @@ pub(crate) async fn criar_publicado_pelo_operador(
         .any(|k| texto_de(dados, k).is_some())
         {
             return Err(ErroApi::invalido(
-                "--de-ratoeira já traz slug, título, modo, pasta, entrada e junto; não misture com as opções.",
+                "--de-manifesto já traz slug, título, modo, pasta, entrada e junto; não misture com as opções.",
             ));
         }
         let rel = rel_na_area(&raiz, caminho)?;
         let raiz2 = raiz.clone();
         let rel2 = rel.clone();
-        let bytes = tokio::task::spawn_blocking(move || ler_ratoeira_play_confinado(&raiz2, &rel2))
+        let bytes = tokio::task::spawn_blocking(move || ler_manifesto_play_confinado(&raiz2, &rel2))
             .await
-            .map_err(|e| ErroApi::interno(&format!("c4 ler ratoeira-play: {e}")))??;
-        plano_de_ratoeira(&bytes, &rel)?
+            .map_err(|e| ErroApi::interno(&format!("c4 ler nucleo-play: {e}")))??;
+        plano_de_manifesto(&bytes, &rel)?
     } else {
         let campo = |k: &str| {
             texto_de(dados, k)
@@ -6931,7 +6931,7 @@ mod testes {
 
     #[test]
     #[allow(clippy::unwrap_used)]
-    fn ratoeira_play_aceita_metadados_criador_e_bloqueia_campo_desconhecido() {
+    fn manifesto_play_aceita_metadados_criador_e_bloqueia_campo_desconhecido() {
         let ok = br#"{
             "nome": "estudo-antes-depois",
             "tipo": "pagina",
@@ -6943,7 +6943,7 @@ mod testes {
             "criado_por_agente": "@dev",
             "origem_sessao_id": "c68154d1-e297-4523-a5de-8dfc37e6a087"
         }"#;
-        let parsed: RatoeiraPlay = serde_json::from_slice(ok).unwrap();
+        let parsed: ManifestoPlay = serde_json::from_slice(ok).unwrap();
         assert_eq!(parsed.nome, "estudo-antes-depois");
         assert_eq!(parsed.criado_na_conversa, Some(12345));
         assert_eq!(
@@ -6957,6 +6957,6 @@ mod testes {
             "titulo": "Estudo",
             "campo_inesperado": true
         }"#;
-        assert!(serde_json::from_slice::<RatoeiraPlay>(desconhecido).is_err());
+        assert!(serde_json::from_slice::<ManifestoPlay>(desconhecido).is_err());
     }
 }

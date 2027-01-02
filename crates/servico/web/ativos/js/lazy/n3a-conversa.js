@@ -1638,11 +1638,13 @@ export function mapaRotulosCurtos(caminhos) {
   return res;
 }
 
-// `![alt](caminho)` (imagem) e `[](caminho)` (rótulo vazio) também: o agente entrega imagem assim (#105544)
+// `![alt](caminho)` (imagem/vídeo) e `[](caminho)` (rótulo vazio) também: o agente entrega mídia assim (#105544)
 const RE_MD_LINK_ARQ = /(!?)\[([^\]\n]{0,500})\]\(([^()\s]{1,2048})\)/g;
 const RE_ARQ_IMAGEM = /\.(png|jpe?g|webp|gif|avif|bmp|ico|svg)$/i;
+const RE_ARQ_VIDEO = /\.(mp4|m4v|webm|mov|ogv)$/i;
 const RE_ARQ_MD = /\.(md|markdown|mdx)$/i;
-const RE_CAMINHO_SOLTO_DUV = /(^|[\s([{"'«:;,])((?:\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+|[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+)\.(?:md|markdown|mdx|txt|json|jsonl|toml|ya?ml|mjs|cjs|jsx?|tsx?|rs|py|sh|ps1|sql|css|html?|xml|csv|log|patch|diff|pdf|png|jpe?g|webp|gif|avif|svg|env|ini|conf)(?:(?::\d{1,7}(?:-\d{1,7})?)|(?:#L\d{1,7}(?:-L?\d{1,7})?))?)(?=$|[\s)\]}"'».,;:!?])/gi;
+const RE_CAMINHO_WIN_ABS = /^[A-Za-z]:\\/;
+const RE_CAMINHO_SOLTO_DUV = /(^|[\s([{"'«:;,])((?:[A-Za-z]:\\[A-Za-z0-9._-]+(?:\\[A-Za-z0-9._-]+)+|\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+|[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+)\.(?:md|markdown|mdx|txt|json|jsonl|toml|ya?ml|mjs|cjs|jsx?|tsx?|rs|py|sh|ps1|sql|css|html?|xml|csv|log|patch|diff|pdf|png|jpe?g|webp|gif|avif|svg|mp4|m4v|webm|mov|ogv|mp3|wav|m4a|ogg|env|ini|conf)(?:(?::\d{1,7}(?:-\d{1,7})?)|(?:#L\d{1,7}(?:-L?\d{1,7})?))?)(?=$|[\s)\]}"'».,;:!?])/gi;
 const RE_DOMINIO_PRIMEIRO_SEG = /\.(?:com|net|org|io|dev|me|br|app|ai|gov|edu|co|uk|us|xyz|info|biz|tv|gg|pt|es|de|fr)$/i;
 
 function garantirCssLeitorMd() {
@@ -1687,21 +1689,30 @@ function copiarTextoComFeedback(el, textoCopia, msgOk) {
 }
 
 /**
- * Resolve caminho citado (`file:///...`, `/...` ou relativo) contra `areas` (e `pastaConversa` como fallback).
- * Recusa `..`, `\\` e caracteres de controle.
+ * Resolve caminho citado (`file:///...`, `/...`, `X:\...` de nó Windows ou relativo) contra `areas`
+ * (e `pastaConversa` como fallback). Recusa `..`, `\\` fora de caminho absoluto Windows e controle.
  */
 export function resolverCaminhoEmArea(bruto, areas = estado.areas, areaAtivaId = estado.areaAtiva, pastaConversa = '') {
   if (typeof bruto !== 'string') return null;
   let s = bruto.trim();
-  if (!s || /[\u0000-\u001f\u007f\\]/.test(s)) return null;
+  if (!s || /[\u0000-\u001f\u007f]/.test(s)) return null;
+
+  const ehWin = RE_CAMINHO_WIN_ABS.test(s);
+  if (!ehWin && s.includes('\\')) return null;
+  if (ehWin) {
+    if (s.includes('/')) return null;
+    s = s.replace(/\\/g, '/');
+  }
   if (contarOcultos(s) > 0) return null;
 
-  if (/^file:\/\//i.test(s)) {
-    if (/^file:\/\/\//i.test(s)) s = s.slice(7);
-    else if (/^file:\/\/localhost\//i.test(s)) s = s.slice(16);
-    else return null;
-  } else if (/^[a-z][a-z0-9+.-]*:/i.test(s)) {
-    return null;
+  if (!ehWin) {
+    if (/^file:\/\//i.test(s)) {
+      if (/^file:\/\/\//i.test(s)) s = s.slice(7);
+      else if (/^file:\/\/localhost\//i.test(s)) s = s.slice(16);
+      else return null;
+    } else if (/^[a-z][a-z0-9+.-]*:/i.test(s)) {
+      return null;
+    }
   }
 
   let linha = null;
@@ -1730,13 +1741,13 @@ export function resolverCaminhoEmArea(bruto, areas = estado.areas, areaAtivaId =
   if (!cam || /[\u0000-\u001f\u007f\\]/.test(cam) || contarOcultos(cam) > 0) return null;
   const caminhoCompleto = (() => {
     const suf = mHash ? mHash[0] : (/:(\d{1,7})(?:-(\d{1,7})|:(\d{1,7}))?$/.exec(s)?.[0] || '');
-    return `${cam}${suf}`;
+    return `${ehWin ? bruto.trim() : cam + suf}`;
   })();
 
   const segs = cam.split('/').filter((seg, idx) => !(idx === 0 && seg === ''));
   if (!segs.length || segs.some((seg) => seg === '' || seg === '..' || seg === '.')) {
     // Permite `./` apenas no início de caminho relativo
-    if (!cam.startsWith('./') || cam.slice(2).split('/').some((seg) => !seg || seg === '..' || seg === '.')) return null;
+    if (ehWin || !cam.startsWith('./') || cam.slice(2).split('/').some((seg) => !seg || seg === '..' || seg === '.')) return null;
     cam = cam.slice(2);
   }
 
@@ -1744,9 +1755,32 @@ export function resolverCaminhoEmArea(bruto, areas = estado.areas, areaAtivaId =
   const listaAreas = Array.isArray(areas) ? areas : [];
   const areasComCaminho = coletarRaizesAreas(listaAreas, areaAtivaId);
 
+  if (ehWin) {
+    const camLower = cam.toLowerCase();
+    for (const a of areasComCaminho) {
+      if (a.win && camLower.startsWith(`${a.baseLower}/`)) {
+        const rel = cam.slice(a.base.length + 1);
+        if (rel) return { dentro: true, areaId: a.id, caminhoRel: rel, linha, nome, caminhoCompleto };
+      }
+    }
+    // Nó Windows em container Linux (`raiz_no` = `/workspaces/<Repo>` vs `E:\<Repo>\...`):
+    // casa o primeiro segmento após `<drive>:/` com o nome da pasta raiz de alguma área.
+    const segWin = segs[1] ? segs[1].toLowerCase() : '';
+    if (segWin && segs.length >= 3) {
+      for (const a of areasComCaminho) {
+        const ult = a.base.split('/').pop() || '';
+        if (ult && ult.toLowerCase() === segWin) {
+          const rel = segs.slice(2).join('/');
+          if (rel) return { dentro: true, areaId: a.id, caminhoRel: rel, linha, nome, caminhoCompleto };
+        }
+      }
+    }
+    return { dentro: false, areaId: null, caminhoRel: '', linha, nome, caminhoCompleto };
+  }
+
   if (cam.startsWith('/')) {
     for (const a of areasComCaminho) {
-      if (cam.startsWith(`${a.base}/`)) {
+      if (!a.win && cam.startsWith(`${a.base}/`)) {
         const rel = cam.slice(a.base.length + 1);
         if (rel) return { dentro: true, areaId: a.id, caminhoRel: rel, linha, nome, caminhoCompleto };
       }
@@ -1781,12 +1815,14 @@ function coletarRaizesAreas(listaAreas, areaAtivaId) {
   const out = [];
   const add = (id, bruto) => {
     if (!id || typeof bruto !== 'string') return;
-    const base = bruto.trim().replace(/\/+$/, '');
-    if (!base || !base.startsWith('/')) return;
-    const chave = `${id}\0${base}`;
+    const cru = bruto.trim();
+    const win = /^[A-Za-z]:[\\/]/.test(cru);
+    const base = (win ? cru.replace(/\\/g, '/') : cru).replace(/\/+$/, '');
+    if (!base || (!win && !base.startsWith('/'))) return;
+    const chave = `${id}\0${win ? base.toLowerCase() : base}`;
     if (vistas.has(chave)) return;
     vistas.add(chave);
-    out.push({ id, base });
+    out.push({ id, base, baseLower: base.toLowerCase(), win });
   };
   for (const a of listaAreas) {
     if (!a || !a.id) continue;
@@ -1940,6 +1976,26 @@ function criarImagemArquivo(info, alt) {
   return h('span.n3a-img-chat', { 'data-caminho-completo': info.caminhoCompleto }, abrir, criarChipArquivo(info, alt || info.nome));
 }
 
+/**
+ * Player de vídeo inline para vídeos da área citados em dúvida ou conversa (#103545):
+ * toca direto dentro do CorpPane via `/api/v1/areas/{area}/arquivos/conteudo` (Range 206,
+ * `media-src 'self'`), com chip de abrir no leitor/baixar/copiar abaixo. Se o vídeo não existir
+ * (404), remove o `<video>` e preserva o chip.
+ */
+function criarVideoArquivo(info, rotulo) {
+  garantirCssLeitorMd();
+  const video = h('video.n3a-vid-arq', {
+    src: api.urlArquivoConteudo(info.areaId, info.caminhoRel, info.noId),
+    controls: true,
+    playsinline: true,
+    preload: 'metadata',
+    'aria-label': rotulo || info.nome,
+  });
+  const moldura = h('span.n3a-vid-moldura', video);
+  video.addEventListener('error', () => moldura.remove());
+  return h('span.n3a-vid-chat', { 'data-caminho-completo': info.caminhoCompleto }, moldura, criarChipArquivo(info, rotulo || info.nome));
+}
+
 function pareceDestinoArquivo(dest) {
   if (!dest || typeof dest !== 'string') return false;
   if (/^file:\/\//i.test(dest)) return true;
@@ -1999,11 +2055,11 @@ export function vincularArquivosNaDuvida(raiz, ctx = {}) {
     return true;
   };
 
-  const criarNoArquivo = (info, rotulo) => (
-    info.dentro && RE_ARQ_IMAGEM.test(info.caminhoRel)
-      ? criarImagemArquivo(info, rotulo || info.nome)
-      : criarChipArquivo(info, rotulo || info.nome)
-  );
+  const criarNoArquivo = (info, rotulo) => {
+    if (info.dentro && RE_ARQ_IMAGEM.test(info.caminhoRel)) return criarImagemArquivo(info, rotulo || info.nome);
+    if (info.dentro && RE_ARQ_VIDEO.test(info.caminhoRel)) return criarVideoArquivo(info, rotulo || info.nome);
+    return criarChipArquivo(info, rotulo || info.nome);
+  };
 
   const proibidoEmDuvida = (el) => {
     for (let p = el; p && p !== raiz; p = p.parentNode) {
@@ -2013,6 +2069,7 @@ export function vincularArquivosNaDuvida(raiz, ctx = {}) {
       if (p.classList && (
         p.classList.contains('n3a-arq-chip')
         || p.classList.contains('n3a-img-chat')
+        || p.classList.contains('n3a-vid-chat')
         || p.classList.contains('bloco-fer')
         || p.classList.contains('dif')
         || p.classList.contains('cru')
@@ -2036,7 +2093,7 @@ export function vincularArquivosNaDuvida(raiz, ctx = {}) {
   for (const code of [...raiz.querySelectorAll('code')]) {
     if (proibidoEmDuvida(code)) continue;
     const bruto = (code.textContent || '').trim();
-    if (!bruto || /\s/.test(bruto) || !bruto.includes('/') || !caminhoValido(bruto)) continue;
+    if (!bruto || /\s/.test(bruto) || (!bruto.includes('/') && !RE_CAMINHO_WIN_ABS.test(bruto)) || !caminhoValido(bruto)) continue;
     RE_CAMINHO_SOLTO_DUV.lastIndex = 0;
     const mCode = RE_CAMINHO_SOLTO_DUV.exec(bruto);
     if (!mCode || mCode[2] !== bruto) continue;
@@ -2046,14 +2103,14 @@ export function vincularArquivosNaDuvida(raiz, ctx = {}) {
     alterados++;
   }
 
-  // 3) Caminhos soltos em nós de texto (ex.: `operacao/hp-cobasi-aviso-20261227/aviso.md` e `conteudo/.../folha.jpg`)
+  // 3) Caminhos soltos em nós de texto (ex.: `operacao/hp-cobasi-aviso-20261227/aviso.md`, `conteudo/.../folha.jpg`, `conteudo/.../video.mp4` ou `E:\Nerd-ofertas-SO\...`)
   const nosTexto = [];
   const coletar = (el) => {
     if (!el || !el.childNodes) return;
     for (const f of [...el.childNodes]) {
       if (f.nodeType === 3) {
         const s = f.data ?? f.nodeValue ?? f.textContent ?? '';
-        if (s.includes('/') && s.includes('.')) nosTexto.push(f);
+        if ((s.includes('/') || s.includes('\\')) && s.includes('.')) nosTexto.push(f);
       } else if (f.nodeType === 1) {
         const tag = (f.tagName || '').toLowerCase();
         if (tag === 'code' || proibidoEmDuvida(f)) continue;
@@ -2146,10 +2203,17 @@ export function processarLinksArquivosNaProsa(raiz, ctx = {}) {
         const info = comNo(resolverCaminhoEmArea(dest, areasCtx, areaAtivaCtx, pastaCtx));
         if (!info) continue;
         const imagem = !!m[1] && info.dentro && RE_ARQ_IMAGEM.test(info.caminhoRel);
-        // `!` de frase colado num link que não é imagem continua no texto
-        const antes = txtNo.slice(ultimo, m.index) + (m[1] && !imagem ? '!' : '');
+        const video = info.dentro && RE_ARQ_VIDEO.test(info.caminhoRel);
+        // `!` de frase colado num link que não é imagem/vídeo continua no texto
+        const antes = txtNo.slice(ultimo, m.index) + (m[1] && !imagem && !video ? '!' : '');
         if (antes) partes.push(document.createTextNode(antes));
-        partes.push(imagem ? criarImagemArquivo(info, m[2]) : criarChipArquivo(info, m[2] || info.nome));
+        partes.push(
+          imagem
+            ? criarImagemArquivo(info, m[2])
+            : video
+              ? criarVideoArquivo(info, m[2] || info.nome)
+              : criarChipArquivo(info, m[2] || info.nome),
+        );
         ultimo = m.index + m[0].length;
         alterados++;
       }

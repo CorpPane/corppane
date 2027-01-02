@@ -8,7 +8,7 @@
 //!   (mudar e criar arquivo aparece na hora); moldura do host isolado; `noindex`; nada copiado;
 //! - `b_*`: por segmento (`junto`): entrada, arquivo e pasta listados saem, o resto `404`;
 //! - `c_*`: caminhos hostis (`..`, `%2e%2e`, `%252e`, `//`, `\`, NUL, `;`, ocultos, trancados,
-//!   link para fora e para dentro da pasta, `nucleo-play.json`, `ratoeira-play.json`, `.git`)
+//!   link para fora e para dentro da pasta, `nucleo-play.json`, `.git`)
 //!   dão o mesmo `404`, mesmo com `["*"]`;
 //! - `d_*`: `Range` (`206`, `416`), `If-None-Match` (`304`), `If-Range`, `HEAD` num `.mp4`, sem
 //!   teto de tamanho (o ao vivo não tem o teto da cópia);
@@ -196,9 +196,8 @@ fn origem_site(amb: &Ambiente) {
     escrever(&r.join("pub/site/.git/config"), b"[core]");
     escrever(&r.join("pub/site/chave.key"), b"PRIVADA");
     escrever(&r.join("pub/site/nucleo-play.json"), b"{\"segredo\":1}");
-    escrever(&r.join("pub/site/ratoeira-play.json"), b"{\"segredo\":2}");
     escrever(
-        &r.join("pub/site/midia/ratoeira-play.json"),
+        &r.join("pub/site/midia/nucleo-play.json"),
         b"{\"segredo\":3}",
     );
     escrever(&r.join("fora.txt"), b"fora-da-pasta");
@@ -446,9 +445,8 @@ async fn c_caminhos_hostis_dao_404_uniforme_mesmo_com_pasta_inteira() {
         "/principal-link.html",
         "/pasta-link/v.mp4",
         "/nucleo-play.json",
-        "/ratoeira-play.json",
-        "/RATOEIRA-PLAY.JSON",
-        "/midia/ratoeira-play.json",
+        "/NUCLEO-PLAY.JSON",
+        "/midia/nucleo-play.json",
         "/vazia/",
         "/css/",
     ] {
@@ -688,7 +686,7 @@ async fn g_publico_pelo_caminho_e_origem_trocada_por_link() {
     assert_eq!(r.h("location"), Some("docs/"));
     let r = pedir_host(amb.porta, "GET", "/vivo/docs/", HOST_CAMINHO, &[], None, "").await;
     assert_eq!(r.status, 200);
-    for ruim in ["/vivo/.env", "/vivo/ratoeira-play.json", "/vivo/link"] {
+    for ruim in ["/vivo/.env", "/vivo/nucleo-play.json", "/vivo/link"] {
         let r = pedir_host(amb.porta, "GET", ruim, HOST_CAMINHO, &[], None, "").await;
         assert_eq!(r.status, 404, "{ruim}");
     }

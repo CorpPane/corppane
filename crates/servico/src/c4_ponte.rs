@@ -1492,7 +1492,7 @@ async fn tema_css(
 
 /// Ajudante leve da ponte (`C4-21.1`): `postMessage` só com `targetOrigin` exato do portal,
 /// chamadas à ponte na mesma origem, sem `innerHTML`/`eval`. `__PORTAL__` vira literal JSON.
-const APP_JS: &str = r#"(function(){"use strict";var PORTAL=__PORTAL__;var BASE=__BASE__;function enviar(m){if(window.parent!==window){window.parent.postMessage(m,PORTAL);}}function post(c,b){return fetch(BASE+c,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)});}function txt(v,n){return v==null?null:String(v).slice(0,n);}window.nucleo=Object.freeze({rascunho:function(t){return post("/_nucleo/ponte/rascunho",{texto:String(t)}).then(function(r){return r.json();}).then(function(j){if(j&&j.ok&&typeof j.id==="string"){enviar({tipo:"nucleo:rascunho",id:j.id});}return j;});},rotear:function(opts){var b=typeof opts==="string"?{texto:opts}:Object.assign({},opts||{});return post("/_nucleo/ponte/rotear",b).then(function(r){return r.json();});},rotearStatus:function(id){return fetch(BASE+"/_nucleo/ponte/rotear/"+encodeURIComponent(String(id)),{credentials:"same-origin"}).then(function(r){return r.json();});},conversas:function(opts){return post("/_nucleo/ponte/conversas",Object.assign({},opts||{})).then(function(r){return r.json();});},abrirChat:function(sessaoId){if(typeof sessaoId==="string"&&sessaoId){enviar({tipo:"nucleo:abrir_sessao",sessao:sessaoId.slice(0,128)});return true;}return false;},tela:function(t,d){var b={titulo:txt(t,120),detalhe:txt(d,140)};enviar({tipo:"nucleo:tela",titulo:b.titulo,detalhe:b.detalhe});return post("/_nucleo/ponte/tela",b);},altura:function(px){enviar({tipo:"nucleo:altura",px:Math.max(80,Math.min(1200,px|0))});},tema:function(){return fetch(BASE+"/_nucleo/ponte/tema",{credentials:"same-origin"}).then(function(r){return r.json();});}});})();"#;
+const APP_JS: &str = r#"(function(){"use strict";var PORTAL=__PORTAL__;var BASE=__BASE__;function enviar(m){if(window.parent!==window){window.parent.postMessage(m,PORTAL);}}function post(c,b){return fetch(BASE+c,{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)});}function txt(v,n){return v==null?null:String(v).slice(0,n);}var api=Object.freeze({rascunho:function(t){return post("/_nucleo/ponte/rascunho",{texto:String(t)}).then(function(r){return r.json();}).then(function(j){if(j&&j.ok&&typeof j.id==="string"){enviar({tipo:"nucleo:rascunho",id:j.id});}return j;});},rotear:function(opts){var b=typeof opts==="string"?{texto:opts}:Object.assign({},opts||{});return post("/_nucleo/ponte/rotear",b).then(function(r){return r.json();});},rotearStatus:function(id){return fetch(BASE+"/_nucleo/ponte/rotear/"+encodeURIComponent(String(id)),{credentials:"same-origin"}).then(function(r){return r.json();});},conversas:function(opts){return post("/_nucleo/ponte/conversas",Object.assign({},opts||{})).then(function(r){return r.json();});},abrirChat:function(sessaoId){if(typeof sessaoId==="string"&&sessaoId){enviar({tipo:"nucleo:abrir_sessao",sessao:sessaoId.slice(0,128)});return true;}return false;},tela:function(t,d){var b={titulo:txt(t,120),detalhe:txt(d,140)};enviar({tipo:"nucleo:tela",titulo:b.titulo,detalhe:b.detalhe});return post("/_nucleo/ponte/tela",b);},altura:function(px){enviar({tipo:"nucleo:altura",px:Math.max(80,Math.min(1200,px|0))});},tema:function(){return fetch(BASE+"/_nucleo/ponte/tema",{credentials:"same-origin"}).then(function(r){return r.json();});}});window.nucleo=api;window.orquestradorApp=api;})();"#;
 
 async fn app_js(
     State(srv): State<Arc<Srv>>,
@@ -1510,6 +1510,22 @@ async fn app_js(
         "text/javascript; charset=utf-8",
         js.into_bytes(),
     ))
+}
+
+/// Serve `/<slug>/_nucleo/tema.css` ou `/_nucleo/tema.css` no host por caminho.
+pub(crate) fn tema_css_por_caminho(metodo: &Method) -> Result<Response, ErroApi> {
+    if !matches!(*metodo, Method::GET | Method::HEAD) {
+        let mut r = ErroApi::novo(405, "pedido.metodo", "Só GET.", false).into_response();
+        r.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+        return Ok(r);
+    }
+    let bytes = if *metodo == Method::HEAD {
+        Vec::new()
+    } else {
+        gerar_tema_css().into_bytes()
+    };
+    cabecalhos_ativo(resposta("text/css; charset=utf-8", bytes))
 }
 
 /// Serve `/<slug>/_nucleo/app.js` no host por caminho com `BASE="/<slug>"`.

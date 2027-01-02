@@ -4,7 +4,7 @@
 -- física varia em bancos reais migrados do Orquestrador legado, como na 088 `conversas_lembretes`):
 -- - `itens_origem_app`: origem (`origem_app`) e visibilidade (`chat_visivel`) de pedidos criados por apps;
 -- - `conversas_origem_app`: origem (`origem_app`) e estado oculto (`oculta`) de conversas de apps;
--- - `apps_roteador_manifesto`: declaração lida do `nucleo-app.json` (ou `ratoeira-app.json`);
+-- - `apps_roteador_manifesto`: declaração lida do `nucleo-app.json`;
 -- - `apps_roteador_aprovacoes`: liberação do admin (etapa 2), invalidada se o manifesto escalar;
 -- - `apps_roteador_consentimentos`: consentimento por pessoa (etapa 3), com modo e opt-in de chat oculto;
 -- - `apps_roteador_nonces`: anti-replay e taxa por app para chamadas HMAC ao roteador.

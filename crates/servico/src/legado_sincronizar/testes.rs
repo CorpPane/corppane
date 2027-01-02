@@ -53,7 +53,7 @@ async fn ambiente() -> Amb {
         &origem,
         &[
             // As do 10/12 (iguais nos dois).
-            "INSERT INTO conversas (id, email, titulo, resumo, sessao, area_ratoeira, criado_em, atualizado_em) VALUES \
+            "INSERT INTO conversas (id, email, titulo, resumo, sessao, area_legada, criado_em, atualizado_em) VALUES \
              (1, 'leo@x', 'um', 'r1', 's-1', 'trabalho', 100, 100), \
              (2, 'leo@x', 'dois', 'r2', 's-2', 'trabalho', 200, 200)",
             "INSERT INTO itens (id, email, texto, estado, conversa_id, criado_em, entregue_em) VALUES \
@@ -63,7 +63,7 @@ async fn ambiente() -> Amb {
             "UPDATE conversas SET resumo = 'r1 do antigo', atualizado_em = 1000 WHERE id = 1",
             "UPDATE conversas SET titulo = 'dois do antigo', atualizado_em = 1000 WHERE id = 2",
             "INSERT INTO conversas (id, email, titulo, sessao, mae_id, item_origem, rodando, rodando_desde, \
-             area_ratoeira, espera_opcoes, criado_em, atualizado_em) VALUES \
+             area_legada, espera_opcoes, criado_em, atualizado_em) VALUES \
              (3, 'leo@x', 'tres do antigo', 's-3', 1, 2, 1, 900, 'trabalho', '[\"a\"]', 900, 900)",
             "INSERT INTO itens (id, email, texto, estado, conversa_id, criado_em, entregue_em) VALUES \
              (2, 'leo@x', 'pedido dois', 'entregue', 3, 910, 920), \
@@ -74,11 +74,11 @@ async fn ambiente() -> Amb {
             "INSERT INTO trocas (id, email, tipo, origem_conversa_id, destino_funcionario_id, destino_conversa_id, \
              entrega_id, cadeia, mensagem, estado, criado_em, atualizado_em) VALUES \
              (1, 'leo@x', 'subchat', 1, 7, 3, 1, '[\"conv-1\",\"conv-3\"]', 'oi', 'devolvida', 950, 950)",
-            "INSERT INTO duvidas (id, email, conversa_id, pergunta, estado, item_id, area_ratoeira, criado_em) VALUES \
+            "INSERT INTO duvidas (id, email, conversa_id, pergunta, estado, item_id, area_legada, criado_em) VALUES \
              (1, 'leo@x', 3, 'sobe?', 'entregue', 2, 'trabalho', 960), \
              (2, 'leo@x', 3, 'e agora?', 'aberta', NULL, 'trabalho', 961)",
             "INSERT INTO agendados (id, email, conversa_id, texto, quando, estado, evento, evento_filtro, \
-             area_ratoeira, criado_em, atualizado_em) VALUES \
+             area_legada, criado_em, atualizado_em) VALUES \
              (1, 'leo@x', 3, 'lembra', 5000, 'mandado', 'conversa.concluida', '{\"conversa\":3}', 'trabalho', 970, 970), \
              (2, 'leo@x', 3, 'depois', 9000, 'agendado', '', '{}', 'trabalho', 971, 971)",
             "INSERT INTO retomadas (id, email, item_id, conversa_id, estado, criado_em, atualizado_em) VALUES \

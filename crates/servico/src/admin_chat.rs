@@ -266,7 +266,7 @@ async fn raizes_env_permitidas(nucleo: &NucleoDominio) -> Vec<PathBuf> {
         raizes.push(c);
     }
     if let Ok(home) = std::env::var("HOME") {
-        let p = Path::new(&home).join(".config").join("ratoeira");
+        let p = Path::new(&home).join(".config").join("corppane");
         if let Ok(c) = fs::canonicalize(p) {
             raizes.push(c);
         }
