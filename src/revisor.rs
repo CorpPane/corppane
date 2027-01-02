@@ -782,40 +782,13 @@ async fn rodar_acp_imagem(
             return Err(FimAcp::Erro("saida_invalida"));
         };
 
-        let tem_plan = new_res["modes"]["availableModes"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|m| m["id"].as_str() == Some("plan")));
-        if tem_plan {
-            enviar_frame_acp(
-                &mut stdin,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": 3,
-                    "method": "session/set_mode",
-                    "params": {
-                        "sessionId": sessao_id,
-                        "modeId": "plan",
-                    },
-                }),
-            )
-            .await
-            .map_err(|()| FimAcp::Erro("erro_da_cli"))?;
-            let _ = ler_ate_resposta_acp(
-                &mut reader,
-                3,
-                false,
-                &mut texto_out,
-                &mut tokens_in,
-                &mut tokens_out,
-            )
-            .await?;
-        }
-
+        // Fixa o modelo ANTES do modo (mesma ordem de sessao.rs:2953 / M-18, M-19, M-78),
+        // evitando que a troca de modelo redefina o modo plan.
         enviar_frame_acp(
             &mut stdin,
             &json!({
                 "jsonrpc": "2.0",
-                "id": 4,
+                "id": 3,
                 "method": "session/set_config_option",
                 "params": {
                     "sessionId": sessao_id,
@@ -828,13 +801,79 @@ async fn rodar_acp_imagem(
         .map_err(|()| FimAcp::Erro("erro_da_cli"))?;
         let _ = ler_ate_resposta_acp(
             &mut reader,
-            4,
+            3,
             false,
             &mut texto_out,
             &mut tokens_in,
             &mut tokens_out,
         )
         .await?;
+
+        let tem_plan_modo = new_res["modes"]["availableModes"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|m| m["id"].as_str() == Some("plan")));
+        let opcao_modo_plan = new_res["configOptions"].as_array().and_then(|arr| {
+            arr.iter().find_map(|o| {
+                let eh_modo = o["category"].as_str() == Some("mode")
+                    || o["id"].as_str() == Some("mode");
+                let tem_plan = o["options"]
+                    .as_array()
+                    .is_some_and(|opts| opts.iter().any(|v| v["value"].as_str() == Some("plan")));
+                (eh_modo && tem_plan)
+                    .then(|| o["id"].as_str().map(str::to_owned))
+                    .flatten()
+            })
+        });
+        if tem_plan_modo {
+            enviar_frame_acp(
+                &mut stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/set_mode",
+                    "params": {
+                        "sessionId": sessao_id,
+                        "modeId": "plan",
+                    },
+                }),
+            )
+            .await
+            .map_err(|()| FimAcp::Erro("erro_da_cli"))?;
+            let _ = ler_ate_resposta_acp(
+                &mut reader,
+                4,
+                false,
+                &mut texto_out,
+                &mut tokens_in,
+                &mut tokens_out,
+            )
+            .await?;
+        } else if let Some(config_id) = opcao_modo_plan {
+            enviar_frame_acp(
+                &mut stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": sessao_id,
+                        "configId": config_id,
+                        "value": "plan",
+                    },
+                }),
+            )
+            .await
+            .map_err(|()| FimAcp::Erro("erro_da_cli"))?;
+            let _ = ler_ate_resposta_acp(
+                &mut reader,
+                4,
+                false,
+                &mut texto_out,
+                &mut tokens_in,
+                &mut tokens_out,
+            )
+            .await?;
+        }
 
         let texto_final = if suporta_sistema {
             texto.to_owned()
@@ -2725,8 +2764,8 @@ mod testes {
         }))
         .unwrap();
 
-        // 1) Caminho feliz: recebe initialize, session/new (mcpServers: []), set_mode plan,
-        //    set_config_option model e session/prompt com ImageContentBlock + TextContentBlock.
+        // 1) Caminho feliz: recebe initialize, session/new (mcpServers: []), set_config_option model,
+        //    set_mode plan e session/prompt com ImageContentBlock + TextContentBlock.
         let registro = area.join("acp-ok.jsonl");
         let exe_ok = area.join("fake-agy-ok");
         let script_ok = format!(
@@ -2740,10 +2779,10 @@ mod testes {
                  *'\"method\":\"session/new\"'*)\n\
                    printf '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"sessionId\":\"sess-1\",\"modes\":{{\"availableModes\":[{{\"id\":\"plan\"}}]}}}}}}\\n'\n\
                    ;;\n\
-                 *'\"method\":\"session/set_mode\"'*)\n\
+                 *'\"method\":\"session/set_config_option\"'*)\n\
                    printf '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{}}}}\\n'\n\
                    ;;\n\
-                 *'\"method\":\"session/set_config_option\"'*)\n\
+                 *'\"method\":\"session/set_mode\"'*)\n\
                    printf '{{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{{}}}}\\n'\n\
                    ;;\n\
                  *'\"method\":\"session/prompt\"'*)\n\
@@ -2787,10 +2826,10 @@ mod testes {
         assert_eq!(frames.len(), 5);
         assert_eq!(frames[1]["method"], "session/new");
         assert_eq!(frames[1]["params"]["mcpServers"], json!([]));
-        assert_eq!(frames[2]["method"], "session/set_mode");
-        assert_eq!(frames[2]["params"]["modeId"], "plan");
-        assert_eq!(frames[3]["method"], "session/set_config_option");
-        assert_eq!(frames[3]["params"]["value"], "gemini-helium");
+        assert_eq!(frames[2]["method"], "session/set_config_option");
+        assert_eq!(frames[2]["params"]["value"], "gemini-helium");
+        assert_eq!(frames[3]["method"], "session/set_mode");
+        assert_eq!(frames[3]["params"]["modeId"], "plan");
         assert_eq!(frames[4]["method"], "session/prompt");
         assert_eq!(frames[4]["params"]["prompt"][0]["type"], "image");
         assert_eq!(frames[4]["params"]["prompt"][0]["mimeType"], "image/png");
@@ -2808,7 +2847,7 @@ mod testes {
                    printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-2\"}}\\n'\n\
                    ;;\n\
                  *'\"method\":\"session/set_config_option\"'*)\n\
-                   printf '{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}\\n'\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\\n'\n\
                    ;;\n\
                  *'\"method\":\"session/prompt\"'*)\n\
                    printf '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"sess-2\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"read_file\"}}}\\n'\n\
@@ -2844,7 +2883,7 @@ mod testes {
                    printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-3\"}}\\n'\n\
                    ;;\n\
                  *'\"method\":\"session/set_config_option\"'*)\n\
-                   printf '{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{}}\\n'\n\
+                   printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\\n'\n\
                    ;;\n\
                  *'\"method\":\"session/prompt\"'*)\n\
                    printf '{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"sess-3\"}}\\n'\n\

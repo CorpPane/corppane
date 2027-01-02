@@ -1119,11 +1119,11 @@ pub const SQL_NUCLEO_TROCA_INLINE: &str = include_str!(concat!(
 // Tokens gerenciáveis para clientes externos do roteador de IA (`cp_rot_...`, Workers/serviços).
 macro_rules! arquivo_migracao_roteador_externos_nucleo {
     () => {
-        "127-roteador-clientes-externos.sql"
+        "128-roteador-clientes-externos.sql"
     };
 }
 /// Versão (`user_version`) da tabela `roteador_tokens_externos` em `nucleo.db`.
-pub const VERSAO_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO: u32 = 127;
+pub const VERSAO_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO: u32 = 128;
 pub const NOME_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO: &str =
     arquivo_migracao_roteador_externos_nucleo!();
 pub const SQL_NUCLEO_ROTEADOR_EXTERNOS: &str = include_str!(concat!(
@@ -1997,7 +1997,7 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         "table",
         "thread_sessoes",
     ),
-    // Tokens de clientes externos do roteador de IA (127).
+    // Tokens de clientes externos do roteador de IA (128).
     sentinela(
         VERSAO_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO,
         "table",

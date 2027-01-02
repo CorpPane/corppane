@@ -6153,3 +6153,61 @@ async fn operador_fila_soltar_e_duvida_descartar() {
         "aviso fiscal-acao-{duv_id} deve ser marcado como lido ao descartar"
     );
 }
+
+#[tokio::test]
+async fn operar_roteador_token_criar_imagens_listar_e_revogar() {
+    let amb = ambiente().await;
+    let op_bool = opcoes(
+        &amb,
+        &["roteador-token", "criar"],
+        "adm@exemplo.com",
+        &["--nome", "diretorios", "--imagens", "--concorrencia", "4", "--limite-hora", "240"],
+    );
+    assert_eq!(op_bool.dados.get("imagens"), Some(&Value::Bool(true)));
+    assert_eq!(op_bool.dados.get("concorrencia"), Some(&Value::String("4".to_owned())));
+    assert_eq!(op_bool.dados.get("limite_hora"), Some(&Value::String("240".to_owned())));
+
+    let op_false = opcoes(
+        &amb,
+        &["roteador-token", "criar"],
+        "adm@exemplo.com",
+        &["--nome", "so-texto", "--imagens", "false"],
+    );
+    assert_eq!(op_false.dados.get("imagens"), Some(&Value::Bool(false)));
+
+    let r_ens = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["roteador-token", "criar"],
+            "adm@exemplo.com",
+            &["--nome", "diretorios", "--imagens", "--concorrencia", "4", "--limite-hora", "240", "--ensaiar"],
+        ),
+    )
+    .await;
+    assert_eq!(r_ens["ok"], true, "{r_ens}");
+    assert_eq!(r_ens["resultado"]["ensaio"], true);
+    assert_eq!(r_ens["resultado"]["permite_imagens"], true);
+    assert_eq!(r_ens["resultado"]["max_concorrencia"], 4);
+    assert_eq!(r_ens["resultado"]["max_chamadas_hora"], 240);
+    assert_eq!(contar(&amb.srv, "SELECT COUNT(*) FROM roteador_tokens_externos").await, 0);
+
+    let r_criar = operar(&amb, &op_bool).await;
+    assert_eq!(r_criar["ok"], true, "{r_criar}");
+    assert!(r_criar["resultado"]["token"].as_str().unwrap_or_default().starts_with("cp_rot_"), "{r_criar}");
+    assert_eq!(r_criar["resultado"]["registro"]["permite_imagens"], true);
+    assert_eq!(r_criar["resultado"]["registro"]["max_concorrencia"], 4);
+    assert_eq!(r_criar["resultado"]["registro"]["max_chamadas_hora"], 240);
+    let tid = r_criar["resultado"]["registro"]["id"].as_str().unwrap().to_owned();
+
+    let r_listar = operar(&amb, &opcoes(&amb, &["roteador-token", "listar"], "adm@exemplo.com", &[])).await;
+    assert_eq!(r_listar["ok"], true, "{r_listar}");
+    let lista = r_listar["resultado"]["tokens"].as_array().unwrap();
+    assert_eq!(lista.len(), 1);
+    assert_eq!(lista[0]["id"], tid);
+    assert_eq!(lista[0]["permite_imagens"], true);
+
+    let r_rev = operar(&amb, &opcoes(&amb, &["roteador-token", "revogar"], "adm@exemplo.com", &["--id", &tid])).await;
+    assert_eq!(r_rev["ok"], true, "{r_rev}");
+    assert_eq!(r_rev["resultado"]["revogado"], true);
+}

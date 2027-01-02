@@ -2,7 +2,7 @@
 //! `cp_rot_<64 hex>` para clientes fora da VPS (ex.: Cloudflare Workers atrás de Cloudflare Access
 //! com Service Token):
 //!
-//! - Tokens armazenados apenas por hash SHA-256 em `roteador_tokens_externos` (migração 127),
+//! - Tokens armazenados apenas por hash SHA-256 em `roteador_tokens_externos` (migração 128),
 //!   com `permite_imagens`, `max_concorrencia` (`1..=8`), `max_chamadas_hora` (`1..=2000`) e
 //!   revogação irreversível (trigger SQLite).
 //! - Na borda pública (domínio do portal), `POST /api/v1/roteador/texto` NÃO entra em

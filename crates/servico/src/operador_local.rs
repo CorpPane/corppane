@@ -1306,6 +1306,7 @@ const CAMPOS_BOOLEANOS: &[&str] = &[
     "permitir-agentes-padrao",
     "desligar-ausentes",
     "sincronizar-agora",
+    "imagens",
 ];
 
 /// Teto do valor lido da entrada padrão em `cofre gravar` (o C5 aceita até 8 KiB numa linha).

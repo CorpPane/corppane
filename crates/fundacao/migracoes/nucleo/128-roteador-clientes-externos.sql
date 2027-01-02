@@ -1,4 +1,4 @@
--- Migração 127 em nucleo.db: tokens gerenciáveis para clientes externos do roteador de IA
+-- Migração 128 em nucleo.db: tokens gerenciáveis para clientes externos do roteador de IA
 -- (`cp_rot_...`), com hash SHA-256 único, permissão explícita de imagens, tetos por hora e de
 -- concorrência, e revogação irreversível.
 --
