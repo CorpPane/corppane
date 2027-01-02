@@ -868,7 +868,7 @@ async fn c4_sqlite_concorrencia_bilhetes_app_previa_e_revogacao_lote() -> Res {
     assert!(
         vencedores_app[0]
             .set_cookie
-            .starts_with("__Host-app_painel-vendas=")
+            .starts_with("__Host-app_emb_painel-vendas=")
     );
 
     // (b) Também emite sessão Lax na mesma sessao_origem_ref para testar revogação dupla CHIPS+Lax.

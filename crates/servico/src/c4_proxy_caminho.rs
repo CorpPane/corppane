@@ -55,8 +55,8 @@ use hyper_util::rt::TokioIo;
 use nucleo_subir::c4::ciclo_vida_e_ponte::escopo_cofre_app;
 use nucleo_subir::c4::dominios_e_proxy::{
     ClasseRotaCsp, ContextoMutacaoProxy, RotaPublicaProxy, TipoHostIsolado, TipoRotaPublicaProxy,
-    caminho_casa_prefixo, gerar_cabecalhos_seguros, nome_cookie_sessao_caminho,
-    verificar_mutacao_proxy, verificar_upgrade_websocket,
+    caminho_casa_prefixo, gerar_cabecalhos_seguros, verificar_mutacao_proxy,
+    verificar_upgrade_websocket,
 };
 use nucleo_subir::c4::manifesto_e_acesso::{
     CABECALHO_IDENTIDADE, CABECALHO_IP_CLIENTE, DadosIdentidadeApp, ModoEntradaProxyApp,
@@ -248,7 +248,8 @@ struct Sessao {
     origem_web: Option<String>,
 }
 
-/// Sessão `__Secure-app_<app>` do host único, presa ao app.
+/// Sessão `__Secure-app_<app>` (aba própria) ou `__Secure-app_emb_<app>` (embutido CHIPS)
+/// do host único, presa ao app.
 async fn sessao_do_app(
     srv: &Srv,
     nucleo: &crate::nucleo::NucleoDominio,
@@ -256,26 +257,10 @@ async fn sessao_do_app(
     host: &str,
     app: &str,
 ) -> Result<Sessao, ErroApi> {
-    let sid = crate::c4_ponte::cookie(cab, &nome_cookie_sessao_caminho(false, app))
-        .ok_or_else(sem_sessao)?;
-    let epoca = crate::c4_ponte::epoca_global(srv)?;
-    let s = nucleo
-        .c4
-        .validar_sessao_isolada(&sid, host, epoca, util::agora_unix())
-        .await
-        .map_err(|e| {
-            if e.status >= 500 {
-                erro_c4(e)
-            } else {
-                sem_sessao()
-            }
-        })?;
+    let (sid, s) = crate::c4_ponte::sessao_app_no_cab(srv, nucleo, cab, host, true, app).await?;
     let Some(pessoa) = s.pessoa else {
         return Err(sem_sessao());
     };
-    if s.tipo_alvo != "app" || s.alvo_slug != app {
-        return Err(sem_sessao());
-    }
     let origem_web = (s.origem_tipo == "web").then_some(s.sessao_origem_ref);
     Ok(Sessao {
         pessoa,

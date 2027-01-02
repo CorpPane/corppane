@@ -9295,6 +9295,8 @@ fn mascarar_cookies_e_segredos(redator: &RedatorSegredos, texto: &str, max_chars
         "__Host-pub_",
         "__Host-previa_",
         "__Host-motor_web",
+        "__Secure-app_",
+        "__Secure-pub_",
         "__Secure-motor_midia",
     ] {
         while let Some(pos) = saida.find(prefixo) {

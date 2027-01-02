@@ -1312,7 +1312,8 @@ pub fn formatar_set_cookie_sessao(alvo: &AlvoCookieSessao, sid: &str) -> Result<
                 .com_regra("C4-04.4"));
             }
             Ok(format!(
-                "__Host-app_{slug}={sid}; HttpOnly; Secure; SameSite=None; Partitioned; Path=/"
+                "{}={sid}; HttpOnly; Secure; SameSite=None; Partitioned; Path=/",
+                nome_cookie_sessao_embutido_isolado(slug)
             ))
         }
         AlvoCookieSessao::Publicado { slug, max_age_s } => {
@@ -1371,6 +1372,13 @@ pub fn formatar_set_cookie_sessao(alvo: &AlvoCookieSessao, sid: &str) -> Result<
     }
 }
 
+/// Nome do cookie de sessão CHIPS (embutido em iframe) no host isolado: `__Host-app_emb_<slug>`.
+/// Distinto de `__Host-app_<slug>` (aba própria, `SameSite=Lax` sem `Partitioned`) para evitar
+/// que navegadores same-site enviem dois cookies com o mesmo nome no cabeçalho `Cookie`.
+pub fn nome_cookie_sessao_embutido_isolado(slug: &str) -> String {
+    format!("__Host-app_emb_{slug}")
+}
+
 /// Nome do cookie de sessão na hospedagem por caminho: `__Secure-app_<slug>` ou
 /// `__Secure-pub_<slug>`. Todos os nomes dividem um host só; o `Path=/<slug>/` é que separa.
 pub fn nome_cookie_sessao_caminho(publicado: bool, slug: &str) -> String {
@@ -1381,9 +1389,44 @@ pub fn nome_cookie_sessao_caminho(publicado: bool, slug: &str) -> String {
     }
 }
 
+/// Nome do cookie de sessão CHIPS (embutido em iframe) na hospedagem por caminho:
+/// `__Secure-app_emb_<slug>`. Separado de `__Secure-app_<slug>` (aba própria, sem `Partitioned`)
+/// porque em domínios same-site (ex.: portal + `app.<dominio>`) o navegador armazena cookies
+/// particionados e não particionados em compartimentos separados e envia ambos quando têm o mesmo nome.
+pub fn nome_cookie_sessao_embutido_caminho(slug: &str) -> String {
+    format!("__Secure-app_emb_{slug}")
+}
+
+/// `Set-Cookie` de limpeza (`Max-Age=0`) para expirar o antigo cookie particionado emitido sob o
+/// mesmo nome da sessão de aba própria (`__Secure-app_<slug>` / `__Host-app_<slug>`), sem tocar
+/// no cookie não particionado da aba própria.
+pub fn formatar_limpeza_cookie_embutido_legado(
+    por_caminho: bool,
+    slug: &str,
+) -> Result<String, ErroC4> {
+    if !validar_slug_com_max(slug, 32) {
+        return Err(ErroC4::entrada_invalida(
+            ERRO_HOSPEDAGEM_DOMINIO_INVALIDO,
+            "Slug inválido para limpeza de cookie embutido legado.",
+        )
+        .com_regra("C4-04.4"));
+    }
+    if por_caminho {
+        Ok(format!(
+            "{}=; HttpOnly; Secure; SameSite=None; Partitioned; Path=/{slug}/; Max-Age=0",
+            nome_cookie_sessao_caminho(false, slug)
+        ))
+    } else {
+        Ok(format!(
+            "__Host-app_{slug}=; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=0"
+        ))
+    }
+}
+
 /// `Set-Cookie` da sessão na hospedagem por caminho: `__Secure-{app,pub}_<slug>`,
-/// `HttpOnly; Secure; SameSite=Lax; Path=/<slug>/` (ou `SameSite=None; Partitioned; Path=/<slug>/`
-/// para app embutido no palco do portal), sem `Domain`. Prévia isolada não existe nesse modo.
+/// `HttpOnly; Secure; SameSite=Lax; Path=/<slug>/` (ou `__Secure-app_emb_<slug>` com
+/// `SameSite=None; Partitioned; Path=/<slug>/` para app embutido no palco do portal), sem `Domain`.
+/// Prévia isolada não existe nesse modo.
 pub fn formatar_set_cookie_sessao_caminho(
     alvo: &AlvoCookieSessao,
     sid: &str,
@@ -1418,7 +1461,7 @@ pub fn formatar_set_cookie_sessao_caminho(
             }
             Ok(format!(
                 "{}={sid}; HttpOnly; Secure; SameSite=None; Partitioned; Path=/{slug}/",
-                nome_cookie_sessao_caminho(false, slug)
+                nome_cookie_sessao_embutido_caminho(slug)
             ))
         }
         AlvoCookieSessao::Publicado { slug, max_age_s } => {
@@ -1824,6 +1867,8 @@ pub(crate) fn eh_cookie_reservado_nucleo(nome_lower: &str) -> bool {
         || nome_lower.starts_with("__host-pub_")
         || nome_lower.starts_with("__host-previa_")
         || nome_lower == "__host-motor_web"
+        || nome_lower.starts_with("__secure-app_")
+        || nome_lower.starts_with("__secure-pub_")
         || nome_lower == "__secure-motor_midia"
 }
 

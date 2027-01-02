@@ -562,7 +562,7 @@ fn c4_03_c4_04_bilhete_caminho_entrar_e_cookies() -> Res {
     )?;
     assert_eq!(
         ck_chips,
-        "__Host-app_vendas=sid_abc123; HttpOnly; Secure; SameSite=None; Partitioned; Path=/"
+        "__Host-app_emb_vendas=sid_abc123; HttpOnly; Secure; SameSite=None; Partitioned; Path=/"
     );
 
     let ck_pub = formatar_set_cookie_sessao(
@@ -2476,7 +2476,19 @@ fn cookie_de_sessao_por_caminho() -> Res {
     )?;
     assert_eq!(
         app_emb,
-        "__Secure-app_achados=abc_DEF-123; HttpOnly; Secure; SameSite=None; Partitioned; Path=/achados/"
+        "__Secure-app_emb_achados=abc_DEF-123; HttpOnly; Secure; SameSite=None; Partitioned; Path=/achados/"
+    );
+    assert_eq!(
+        nucleo_subir::c4::dominios_e_proxy::formatar_limpeza_cookie_embutido_legado(
+            true, "achados"
+        )?,
+        "__Secure-app_achados=; HttpOnly; Secure; SameSite=None; Partitioned; Path=/achados/; Max-Age=0"
+    );
+    assert_eq!(
+        nucleo_subir::c4::dominios_e_proxy::formatar_limpeza_cookie_embutido_legado(
+            false, "achados"
+        )?,
+        "__Host-app_achados=; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=0"
     );
     let publ = formatar_set_cookie_sessao_caminho(
         &AlvoCookieSessao::Publicado {

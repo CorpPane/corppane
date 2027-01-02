@@ -114,8 +114,10 @@ use nucleo_subir::c4::ciclo_vida_e_ponte::{
 };
 use nucleo_subir::c4::dominios_e_proxy::{
     CabecalhosRespostaSegura, ClasseRotaCsp, RequisicaoEntrar, TipoHostIsolado,
-    contem_parametro_proibido_query, extrair_bilhete_corpo_entrar, gerar_cabecalhos_seguros,
-    nome_cookie_sessao_caminho, validar_caminho_relativo, validar_fqdn_ascii,
+    contem_parametro_proibido_query, extrair_bilhete_corpo_entrar,
+    formatar_limpeza_cookie_embutido_legado, gerar_cabecalhos_seguros,
+    nome_cookie_sessao_caminho, nome_cookie_sessao_embutido_caminho,
+    nome_cookie_sessao_embutido_isolado, validar_caminho_relativo, validar_fqdn_ascii,
     validar_requisicao_embutir, validar_requisicao_entrar,
 };
 use nucleo_subir::c4::mcp_e_range::{
@@ -1188,6 +1190,12 @@ async fn entrar_post(
     let mut r = StatusCode::SEE_OTHER.into_response();
     r.headers_mut().insert(header::LOCATION, local);
     r.headers_mut().insert(header::SET_COOKIE, biscoito);
+    if emitida.sessao.tipo_alvo == "app"
+        && let Ok(limpa) = formatar_limpeza_cookie_embutido_legado(false, &emitida.sessao.alvo_slug)
+        && let Ok(val) = HeaderValue::from_str(&limpa)
+    {
+        r.headers_mut().append(header::SET_COOKIE, val);
+    }
     Ok(aplicar(r, &cab_troca))
 }
 
@@ -1272,6 +1280,12 @@ pub(crate) async fn entrar_por_caminho(
     let mut r = StatusCode::SEE_OTHER.into_response();
     r.headers_mut().insert(header::LOCATION, local);
     r.headers_mut().insert(header::SET_COOKIE, biscoito);
+    if emitida.sessao.tipo_alvo == "app"
+        && let Ok(limpa) = formatar_limpeza_cookie_embutido_legado(true, &emitida.sessao.alvo_slug)
+        && let Ok(val) = HeaderValue::from_str(&limpa)
+    {
+        r.headers_mut().append(header::SET_COOKIE, val);
+    }
     Ok(aplicar(r, &cab_troca))
 }
 
@@ -1614,6 +1628,60 @@ async fn sessao_isolada(
     Ok(s)
 }
 
+/// Lê e valida a sessão de um app a partir do cabeçalho `Cookie`, aceitando tanto o cookie de
+/// aba própria (`__Secure-app_<slug>` / `__Host-app_<slug>`) quanto o cookie CHIPS de palco/iframe
+/// (`__Secure-app_emb_<slug>` / `__Host-app_emb_<slug>`), mantendo a rejeição a nomes duplicados
+/// em [`cookie`]. Em `Sec-Fetch-Dest: iframe`, tenta o cookie embutido primeiro; nos demais
+/// pedidos, tenta o de aba própria primeiro e cai no embutido se ausente ou rejeitado com 401.
+pub(crate) async fn sessao_app_no_cab(
+    srv: &Srv,
+    nucleo: &NucleoDominio,
+    cab: &HeaderMap,
+    host: &str,
+    por_caminho: bool,
+    slug: &str,
+) -> Result<(String, SessaoIsoladaLinha), ErroApi> {
+    let (nome_topo, nome_emb) = if por_caminho {
+        (
+            nome_cookie_sessao_caminho(false, slug),
+            nome_cookie_sessao_embutido_caminho(slug),
+        )
+    } else {
+        (
+            format!("__Host-app_{slug}"),
+            nome_cookie_sessao_embutido_isolado(slug),
+        )
+    };
+    let eh_iframe = texto(cab, "sec-fetch-dest")
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("iframe"));
+    let ordem = if eh_iframe {
+        [nome_emb.as_str(), nome_topo.as_str()]
+    } else {
+        [nome_topo.as_str(), nome_emb.as_str()]
+    };
+    let epoca = epoca_global(srv)?;
+    let agora = util::agora_unix();
+    for nome in ordem {
+        let Some(sid) = cookie(cab, nome) else {
+            continue;
+        };
+        match nucleo
+            .c4
+            .validar_sessao_isolada(&sid, host, epoca, agora)
+            .await
+        {
+            Ok(s) if s.tipo_alvo == "app" && s.alvo_slug == slug && s.pessoa.is_some() => {
+                return Ok((sid, s));
+            }
+            Ok(_) => continue,
+            Err(e) if e.status >= 500 => return Err(erro_c4(e)),
+            Err(_) => continue,
+        }
+    }
+    Err(sem_sessao())
+}
+
 /// Borda comum da ponte autenticada (`C4-21.1`): método, caminho, mesma origem (`403`) e
 /// só então sessão do app (`401`) e acesso atual da pessoa ao app.
 async fn chamada_ponte(
@@ -1641,16 +1709,7 @@ async fn chamada_ponte(
         return Err(nao_encontrado());
     }
     let nucleo = nucleo_arc(srv)?;
-    let s = sessao_isolada(
-        srv,
-        &nucleo,
-        cab,
-        &ped.host,
-        &format!("__Host-app_{slug}"),
-        "app",
-        slug,
-    )
-    .await?;
+    let (_, s) = sessao_app_no_cab(srv, &nucleo, cab, &ped.host, false, slug).await?;
     let pessoa = s.pessoa.ok_or_else(sem_sessao)?;
     // "Acesso atual": app tirado do ar derruba a ponte na hora, mesmo com sessão ainda válida.
     // Pessoa suspensa já cai em `validar_sessao_isolada` (`repositorio.rs:5131`, `conta.estado != "ativa"` → 401).
@@ -1871,16 +1930,7 @@ pub(crate) async fn ponte_por_caminho(
         return Err(nao_encontrado());
     }
     let nucleo = nucleo_arc(srv)?;
-    let s = sessao_isolada(
-        srv,
-        &nucleo,
-        cab,
-        &alvo.host,
-        &format!("__Secure-app_{slug}"),
-        "app",
-        slug,
-    )
-    .await?;
+    let (_, s) = sessao_app_no_cab(srv, &nucleo, cab, &alvo.host, true, slug).await?;
     let pessoa = s.pessoa.ok_or_else(sem_sessao)?;
     let no_ar = nucleo
         .c4

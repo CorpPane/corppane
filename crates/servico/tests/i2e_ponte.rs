@@ -2063,7 +2063,10 @@ async fn k_app_pelo_caminho_redireciona_e_troca() {
     assert_eq!(t_emb.status, 303, "{}", texto(&t_emb));
     assert_eq!(t_emb.h("location"), Some("/achados/"));
     let set_emb = t_emb.h("set-cookie").unwrap_or_default().to_owned();
-    assert!(set_emb.starts_with("__Secure-app_achados="), "{set_emb}");
+    assert!(
+        set_emb.starts_with("__Secure-app_emb_achados="),
+        "{set_emb}"
+    );
     for parte in [
         "; HttpOnly",
         "; Secure",
@@ -2074,6 +2077,15 @@ async fn k_app_pelo_caminho_redireciona_e_troca() {
         assert!(set_emb.contains(parte), "{parte}: {set_emb}");
     }
     assert!(!set_emb.to_ascii_lowercase().contains("domain="), "{set_emb}");
+    let todos_set_emb = t_emb.cab.get("set-cookie").cloned().unwrap_or_default();
+    assert!(
+        todos_set_emb.iter().any(|c| {
+            c.starts_with("__Secure-app_achados=;")
+                && c.contains("Partitioned")
+                && c.contains("Max-Age=0")
+        }),
+        "esperava limpeza do cookie particionado legado: {todos_set_emb:?}"
+    );
 
     let r = pedir(
         amb.porta,
@@ -2987,8 +2999,156 @@ async fn k_caminho_e_portal_nao_se_cruzam() {
     );
     // Cookie com nome de app ou publicado por caminho nunca é sessão do portal.
     let valor = ck.trim_start_matches("__Host-motor_web=");
-    for nome in ["__Secure-app_achados", "__Secure-pub_site", "motor_web"] {
+    for nome in [
+        "__Secure-app_achados",
+        "__Secure-app_emb_achados",
+        "__Secure-pub_site",
+        "motor_web",
+    ] {
         let r = atual_com(&amb, &format!("{nome}={valor}")).await;
         assert_eq!(r.status, 401, "{nome}: {}", texto(&r));
     }
+}
+
+/// Regressão CHIPS same-site: quando a mesma pessoa abre um app em aba própria (`SameSite=Lax`,
+/// `__Secure-app_<slug>`) e embutido no palco (`SameSite=None; Partitioned`,
+/// `__Secure-app_emb_<slug>`), navegadores same-site enviam ambos os cookies no mesmo cabeçalho
+/// `Cookie`. Com nomes distintos, proxy e ponte autenticam sem falso 401 (`nucleo:sem_sessao`),
+/// preservando a rejeição a duplicatas do mesmo nome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q_caminho_sessao_embutida_e_aba_propria_nao_colidem() {
+    use nucleo_subir::c4::ciclo_vida_e_ponte::escopo_cofre_app;
+    const SEGREDO: &str = "segredo-do-app-achados-com-mais-de-32-bytes-0123456789";
+
+    let amb = subir().await;
+    hospedagem(&amb, false).await;
+    let (porta, _vistos) = app_falso().await;
+    let mut man = manifesto_achados();
+    man.transporte.porta = Some(porta);
+    let segredo_enc = amb
+        .nucleo
+        .cofre
+        .cifrar_no_escopo(&escopo_cofre_app("achados").unwrap(), SEGREDO)
+        .expect("cifrar segredo do app");
+    app_achados_com(&amb, man, segredo_enc).await;
+    hospedagem_por_caminho(&amb).await;
+
+    // 1. Sessão de aba própria (__Secure-app_achados).
+    let ck_topo = sessao_app_caminho(&amb).await;
+    assert!(ck_topo.starts_with("__Secure-app_achados="), "{ck_topo}");
+
+    // 2. Sessão embutida (__Secure-app_emb_achados).
+    let r = pedir(
+        amb.porta,
+        "POST",
+        "/api/v1/apps/achados/bilhete",
+        &[bearer(TOK_ANA), origem(), acao()],
+        Some(r#"{"modo_embutido":true}"#),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", texto(&r));
+    let b_emb = r.json()["bilhete"].as_str().unwrap().to_owned();
+    let t_emb = pedir_host(
+        amb.porta,
+        "POST",
+        "/achados/_nucleo/entrar",
+        HOST_CAMINHO,
+        &[
+            par("Origin", ORIGEM_CAMINHO),
+            par("Sec-Fetch-Dest", "iframe"),
+            par("Sec-Fetch-Site", "same-site"),
+        ],
+        Some(FORM),
+        &format!("bilhete={b_emb}"),
+    )
+    .await;
+    assert_eq!(t_emb.status, 303, "{}", texto(&t_emb));
+    let ck_emb = biscoito(&t_emb, "__Secure-app_emb_achados=").expect("cookie embutido");
+
+    // 3. Navegador same-site envia os dois cookies juntos em iframe, sub-recurso e ponte.
+    let ambos = format!("{ck_emb}; {ck_topo}");
+    let r_iframe = pedir_host(
+        amb.porta,
+        "GET",
+        "/achados/",
+        HOST_CAMINHO,
+        &[par("Cookie", &ambos), par("Sec-Fetch-Dest", "iframe")],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r_iframe.status, 200, "{}", texto(&r_iframe));
+
+    let r_fetch = pedir_host(
+        amb.porta,
+        "GET",
+        "/achados/api/ok",
+        HOST_CAMINHO,
+        &[par("Cookie", &ambos), par("Sec-Fetch-Dest", "empty")],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r_fetch.status, 200, "{}", texto(&r_fetch));
+
+    let r_ponte = pedir_host(
+        amb.porta,
+        "GET",
+        "/achados/_nucleo/ponte/tema",
+        HOST_CAMINHO,
+        &[
+            par("Cookie", &ambos),
+            par("Origin", ORIGEM_CAMINHO),
+            par("Sec-Fetch-Site", "same-origin"),
+        ],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r_ponte.status, 200, "{}", texto(&r_ponte));
+
+    // 4. Só o cookie embutido (cross-site iframe) também funciona em iframe, fetch e ponte.
+    let r_so_emb = pedir_host(
+        amb.porta,
+        "GET",
+        "/achados/api/ok",
+        HOST_CAMINHO,
+        &[par("Cookie", &ck_emb), par("Sec-Fetch-Dest", "empty")],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r_so_emb.status, 200, "{}", texto(&r_so_emb));
+
+    // 5. Duplicata do mesmo nome SEM cookie embutido válido continua recusada (anti cookie-tossing).
+    let dup = format!("{ck_topo}; {ck_topo}");
+    let r_dup = pedir_host(
+        amb.porta,
+        "GET",
+        "/achados/",
+        HOST_CAMINHO,
+        &[par("Cookie", &dup), par("Sec-Fetch-Dest", "iframe")],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r_dup.status, 401, "{}", texto(&r_dup));
+    assert!(texto(&r_dup).contains("nucleo:sem_sessao"), "{}", texto(&r_dup));
+
+    // 6. Mesmo se o legado __Secure-app_achados vier duplicado, o cookie embutido novo autentica.
+    let dup_com_emb = format!("{ck_emb}; {ck_topo}; __Secure-app_achados=velho");
+    let r_recuperado = pedir_host(
+        amb.porta,
+        "GET",
+        "/achados/",
+        HOST_CAMINHO,
+        &[
+            par("Cookie", &dup_com_emb),
+            par("Sec-Fetch-Dest", "iframe"),
+        ],
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(r_recuperado.status, 200, "{}", texto(&r_recuperado));
 }
