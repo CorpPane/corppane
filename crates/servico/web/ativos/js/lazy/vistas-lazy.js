@@ -5,6 +5,14 @@ import { estado } from '../estado.js';
 
 export async function instanciarVistaLazy(chave, raiz, dep) {
   if (!raiz) return null;
+  if (chave === 'porti') {
+    const m = await import('./vista-porti.js');
+    return new m.VistaPorTi(raiz, { aoRecarregar: dep.aoRecarregarPorTi });
+  }
+  if (chave === 'conversas') {
+    const m = await import('./vista-conversas.js');
+    return new m.VistaConversas(raiz, { aoRecarregar: dep.aoRecarregarSessoes, aoNova: dep.aoNovaSessao });
+  }
   if (chave === 'ideias') {
     const m = await import('./ideias.js');
     return new m.VistaIdeias(raiz, { aoNovoPedido: dep.aoNovoPedido });

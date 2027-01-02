@@ -12,7 +12,7 @@ import {
   botaoForaDeOnda, MOTIVO_FORA_DE_ONDA, MOTIVO_EM_BREVE, MOTIVO_RESTAURAR,
 } from './n4t-comum.js';
 import { obterDesafio } from './n4t-desafio.js';
-import { souAdminPessoaCfg } from './n4t-config-a.js';
+import { souAdminPessoaCfg, criarBarraSalvar } from './n4t-config-a.js';
 import { githubPronto } from './login-cli.js';
 import {
   PALETAS, MATIZES_NOMEADAS, APARENCIA_PADRAO, matizValida, ligarPaleta,
@@ -31,7 +31,7 @@ const C = '/api/v1/config';
 // ---------------------------------------------------------------------------
 export const PRIMEIROS_PASSOS = [
   ['areas', 'Escolher ou criar a pasta de trabalho (Áreas)'],
-  ['config_projeto', 'Carregar CLAUDE.md, AGENTS.md e .mcp.json das pastas confiáveis (M-55)', 'trabalho'],
+  ['config_projeto', 'Carregar CLAUDE.md, AGENTS.md e .mcp.json das pastas confiáveis', 'trabalho'],
   ['maquinas', 'Conectar a primeira máquina (nó de execução)', 'vista:conexoes'],
   ['empresa', 'Dar nome à empresa e escolher o fuso'],
   ['pessoas', 'Convidar o time'],
@@ -68,7 +68,7 @@ export async function ativarConfigProjetoConfiavel() {
       contingencia_cota: rec.contingencia_cota !== false,
     },
     limites_maquina: lista(d.limites_maquina).map((l) => ({
-      no: txt(l.no),
+      no_id: txt(l.no_id || l.no),
       max_sessoes: Number(l.max_sessoes) || 1,
     })),
     etag_base: txt(d.etag),
@@ -145,7 +145,7 @@ export class PainelEmpresa {
     if (st === 'indisponivel') {
       return h('section.cartao.cfg-bloco', { 'aria-label': 'Aparência padrão da empresa', 'data-aparencia-empresa': 'indisponivel' },
         h('h2', 'Aparência padrão da empresa'),
-        h('p.apoio', 'Endpoint /api/v1/config/aparencia indisponível neste servidor.'));
+        h('p.apoio', 'Aparência padrão da empresa indisponível neste servidor.'));
     }
     if (st === 'erro') {
       return h('section.cartao.cfg-bloco', { 'aria-label': 'Aparência padrão da empresa', 'data-aparencia-empresa': 'erro' },
@@ -241,11 +241,27 @@ export class PainelEmpresa {
       }
     });
 
+    const amostraPrev = draft.paleta === 'grade'
+      ? { 'data-amostra': String(draft.matiz) }
+      : draft.paleta === 'oldschool'
+        ? { 'data-amostra': 'oldschool' }
+        : { 'data-amostra-paleta': draft.paleta };
+    const infoPal = PALETAS.find(([id]) => id === draft.paleta);
+    const previaEmpresa = h('div.aparencia-empresa-previa', { 'data-previa-empresa': '1' },
+      h('div.aparencia-empresa-previa-cab',
+        h('span.amostra-matiz', { 'aria-hidden': 'true', ...amostraPrev }),
+        h('strong', infoPal ? infoPal[1] : draft.paleta),
+        draft.paleta === 'grade' ? h('span.apoio.mono', `${draft.matiz}°`) : null,
+      ),
+      h('p.apoio', 'Prévia da paleta padrão aplicada à tela de entrar e a quem não escolheu preferência pessoal.'),
+    );
+
     return h('section.cartao.cfg-bloco', { 'aria-label': 'Aparência padrão da empresa', 'data-aparencia-empresa': 'ok' },
       h('h2', 'Aparência padrão da empresa'),
       h('p.apoio', 'Vale na tela de entrar e para quem não escolheu preferência pessoal. As 10 paletas passam no contraste WCAG AA; a tipografia mantém Bricolage Grotesque nos títulos, Geist no texto e Geist Mono em código.'),
       h('div.paleta-grupo', { role: 'group', 'aria-label': 'Selecionar paleta padrão da empresa' }, palOpcoes),
       blocoMatiz,
+      previaEmpresa,
       h('div.acoes', btSalvarAp));
   }
 
@@ -255,12 +271,13 @@ export class PainelEmpresa {
     return this.rec.render((d) => {
       const cfg = { nome: txt(d.nome), fuso: txt(d.fuso, 'America/Sao_Paulo'), idioma: txt(d.idioma, 'pt-BR'), primeiro_dia: txt(d.primeiro_dia, 'domingo') };
       let simbolo = null;
+      let marcarEmp = () => {};
       const off = admin ? undefined : true;
       const nome = h('input.campo', { type: 'text', value: cfg.nome, maxlength: '80', autocomplete: 'organization', 'aria-label': 'Nome da empresa', disabled: off });
-      nome.addEventListener('change', () => { cfg.nome = nome.value.trim(); });
+      nome.addEventListener('change', () => { cfg.nome = nome.value.trim(); marcarEmp(); });
       const lst = fusos();
       const selFuso = seletor('Fuso horário', (lst.includes(cfg.fuso) ? lst : [cfg.fuso, ...lst]).map((f) => [f, f]), cfg.fuso, { disabled: off });
-      selFuso.addEventListener('change', () => { cfg.fuso = selFuso.value; });
+      selFuso.addEventListener('change', () => { cfg.fuso = selFuso.value; marcarEmp(); });
       const selIdioma = seletor('Idioma da interface', [['pt-BR', 'Português (Brasil)']], cfg.idioma, { disabled: off });
       const arq = h('input.campo', { type: 'file', accept: '.svg,.png,image/svg+xml,image/png', 'aria-label': 'Símbolo 16×16 (SVG ou PNG)', disabled: off });
       arq.addEventListener('change', async () => {
@@ -271,7 +288,23 @@ export class PainelEmpresa {
         let s = '';
         for (const x of b) s += String.fromCharCode(x);
         simbolo = { tipo: f.type === 'image/png' ? 'png' : 'svg', conteudo_b64: btoa(s) };
+        marcarEmp();
       });
+      const barraEmpresa = admin ? criarBarraSalvar({
+        rotuloSalvar: 'Salvar',
+        dataAcao: 'salvar-empresa',
+        aoSalvar: async () => {
+          if (!cfg.nome) { avisar('Informe o nome da empresa.', true); return; }
+          try {
+            await mudar('PUT', `${C}/empresa`, { ...cfg, idioma: selIdioma.value, simbolo: simbolo || undefined, etag_base: txt(d.etag) });
+            barraEmpresa.marcarSalvo();
+            avisar('Salvo.');
+            this.rec.carregar(true);
+          } catch (e) { avisar(textoErro(e), true); }
+        },
+        aoDescartar: () => this.rec.carregar(true),
+      }) : null;
+      marcarEmp = () => { if (barraEmpresa) barraEmpresa.marcarSujo(true); };
       const projetos = lista(d.projetos);
       const pp = obj(d.primeiros_passos);
       return [
@@ -284,25 +317,23 @@ export class PainelEmpresa {
         h('section.cartao.cfg-bloco', { 'aria-label': 'Região' },
           h('label.rotulo', 'Fuso oficial (rotinas, agendados e silêncio)', selFuso),
           h('label.rotulo', 'Idioma da interface', selIdioma),
-          h('label.rotulo', 'Primeiro dia da semana', segmentos('Primeiro dia da semana', [['domingo', 'Domingo'], ['segunda', 'Segunda']], cfg.primeiro_dia, (v) => { if (!admin) return false; cfg.primeiro_dia = v; return true; }, 'primeiro-dia'))),
+          h('label.rotulo', 'Primeiro dia da semana', segmentos('Primeiro dia da semana', [['domingo', 'Domingo'], ['segunda', 'Segunda']], cfg.primeiro_dia, (v) => { if (!admin) return false; cfg.primeiro_dia = v; marcarEmp(); return true; }, 'primeiro-dia'))),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Projetos' },
           cabSecao('Projetos', 'Cada projeto é uma área com pasta própria.', admin ? botao('Novo projeto', { classe: 'pequeno', icone: 'novo', 'data-acao': 'novo-projeto' }, () => this.aoIrSecao('areas')) : null),
-          projetos.length ? tabela('Projetos', ['Projeto', 'Integrantes', 'Pasta', ''], projetos.map((p) => h('tr', { 'data-projeto': txt(p.id) },
-            h('td', seguro(p.nome, p.id)), h('td.num', num(p.integrantes)), h('td.mono', seguro(p.pasta, '—')),
-            h('td', p.pasta ? botao('Abrir pasta', { classe: 'pequeno', icone: 'pasta', 'data-acao': 'abrir-pasta-projeto' }, () => this.aoIrSecao(`pasta:${txt(p.pasta)}`)) : null)))) : h('p.apoio', 'Nenhum projeto.')),
+          projetos.length
+            ? tabela('Projetos', ['Projeto', 'Integrantes', 'Pasta', ''], projetos.map((p) => h('tr', { 'data-projeto': txt(p.id) },
+              h('td', seguro(p.nome, p.id)), h('td.num', num(p.integrantes)), h('td.mono', seguro(p.pasta, '—')),
+              h('td', p.pasta ? botao('Abrir pasta', { classe: 'pequeno', icone: 'pasta', 'data-acao': 'abrir-pasta-projeto' }, () => this.aoIrSecao(`pasta:${txt(p.pasta)}`)) : null))))
+            : h('div.n4t-vazio-cta',
+              h('p.apoio', 'Nenhum projeto criado ainda.'),
+              admin ? botao('Criar área', { classe: 'pequeno', 'data-acao': 'criar-area-vazio' }, () => this.aoIrSecao('areas')) : null,
+            )),
         h('section.cartao.cfg-bloco', { 'aria-label': 'Primeiros passos' },
           h('h2', 'Primeiros passos'),
           barraUso('Configuração inicial', feitosDoGuia(pp.feitos).length, PRIMEIROS_PASSOS.length, `${feitosDoGuia(pp.feitos).length} de ${PRIMEIROS_PASSOS.length}`),
           h('div.acoes', botao('Abrir guia de primeiros passos', { classe: 'pequeno', 'data-acao': 'abrir-guia' }, () => abrirGuia(pp.feitos, this.aoIrSecao)))),
         admin ? this.blocoAparenciaEmpresa() : null,
-        admin ? h('div.acoes', botao('Salvar', { classe: 'primario', 'data-acao': 'salvar-empresa' }, async () => {
-          if (!cfg.nome) { avisar('Informe o nome da empresa.', true); return; }
-          try {
-            await mudar('PUT', `${C}/empresa`, { ...cfg, idioma: selIdioma.value, simbolo: simbolo || undefined, etag_base: txt(d.etag) });
-            avisar('Salvo.');
-            this.rec.carregar(true);
-          } catch (e) { avisar(textoErro(e), true); }
-        })) : null,
+        barraEmpresa ? barraEmpresa.el : null,
       ];
     });
   }
@@ -402,8 +433,12 @@ export class PainelInstalacao {
       titulo: `Trocar modo para ${rotulo}`,
       rotuloOk: 'Confirmar troca (Nível 3)',
       corpo: [
-        h('p.apoio', 'Esta ação atualiza o modo da instalação no banco (instalacao_estado e autenticação) e exige confirmação Nível 3.'),
-        h('p.apoio', 'Se mudar exposição de rede ou systemd, confira também [cadernos.c8_instalacao] modo em servico.toml.'),
+        h('p.apoio', 'Esta ação atualiza o modo da instalação e exige confirmação Nível 3.'),
+        h('details.n4t-detalhe-tecnico',
+          h('summary', 'Detalhes técnicos'),
+          h('div.n4t-detalhe-corpo',
+            h('p.apoio', 'Se mudar exposição de rede ou serviço do sistema, ajuste também o arquivo de configuração do servidor.'),
+          )),
       ],
       enviar: async () => {
         const desafioId = await obterDesafio('admin_nivel3', { acao_codigo: 'instalacao.trocar_modo', alvo: { modo: modoAlvo } });
@@ -438,12 +473,12 @@ export class PainelInstalacao {
       titulo: 'Trocar endereço e hospedagem',
       rotuloOk: 'Salvar endereço (Nível 3)',
       corpo: [
-        h('p.apoio', 'Atualiza os domínios de hospedagem do portal e dos apps com validação PSL e recarrega o roteamento imediatamente.'),
+        h('p.apoio', 'Atualiza os domínios de hospedagem do portal e dos apps com validação automática e recarrega o roteamento imediatamente.'),
         h('label.rotulo', 'Domínio do portal', inpPortal),
         h('label.rotulo', 'Modo de hospedagem', selModoHosp),
         blocoCam,
         blocoSub,
-        h('div.n4t-linha', h('span', 'Permitir mesmo domínio-raiz (eTLD+1) entre portal e apps'), interruptor('Permitir mesmo domínio-raiz', mesmoSite, (v) => { mesmoSite = v; }, { id: 'troca-end-mesmo-site' })),
+        h('div.n4t-linha', h('span', 'Permitir mesmo domínio principal entre portal e apps'), interruptor('Permitir mesmo domínio principal', mesmoSite, (v) => { mesmoSite = v; }, { id: 'troca-end-mesmo-site' })),
       ],
       enviar: async () => {
         const portal = inpPortal.value.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase();
@@ -569,7 +604,7 @@ export class PainelInstalacao {
               d.backupConfigurado && !copia.chave_mestra_presente ? [' ', h('span.selo.erro', 'chave mestra ausente')] : null)),
             h('div', h('dt', 'Última'), h('dd', quando(copia.ultima_em), ' ', seloUltima)),
             h('div', h('dt', 'Agenda'), h('dd', `${txt(copia.agenda, '0 4 * * *')} UTC · guarda ${num(copia.retencao_dias || 14)} dias`,
-              d.backupConfigurado && copia.agendado === false ? [' ', h('span.selo.vez', 'agendamento desligado em servico.toml')] : null))),
+              d.backupConfigurado && copia.agendado === false ? [' ', h('span.selo.vez', 'agendamento desligado')] : null))),
           d.copias.length ? tabela('Cópias', ['Quando', 'Tamanho', 'Estado', 'Detalhe', ''], d.copias.slice(0, 20).map((c) => h('tr', { 'data-copia': txt(c.id) },
             h('td', quando(c.em)), h('td.num', bytesCurto(c.tamanho)), h('td', seloEstado(txt(c.estado))),
             h('td', seguro(c.erro, '—')),
@@ -628,7 +663,7 @@ export class PainelAtualizacoes {
       const disp = txt(dispObj.versao || (typeof d.disponivel === 'string' ? d.disponivel : ''));
       const novo = !!disp && disp !== instalada;
       const canal = txt(est.canal || d.canal, 'estavel');
-      const canalRotulo = canal === 'previa' ? 'Prévia (previa · configurado em servico.toml)' : 'Estável (estavel · configurado em servico.toml)';
+      const canalRotulo = canal === 'previa' ? 'Prévia' : 'Estável';
       const rollbackOk = !!(d.anterior_integra || est.rollback_disponivel);
       const notasTxt = txt(dispObj.notas);
       const mudancas = lista(d.mudancas).length
@@ -658,33 +693,35 @@ export class PainelAtualizacoes {
             icone: 'recarregar',
             'data-acao': 'procurar-atualizacao',
             disabled: semConfig || this.verificando,
-            title: semConfig ? 'Configure [cadernos.c8_instalacao] em servico.toml para habilitar a verificação pela tela.' : undefined,
+            title: semConfig ? 'Verificação automática ainda não configurada no servidor.' : undefined,
           }, () => this.verificar()) : null),
         ultErroTxt ? h('p.alerta', { role: 'alert', 'data-erro-atualizacao': '1' }, ultErroTxt) : null,
         semConfig
-          ? h('p.alerta', { role: 'note' }, 'Configure o modo código-fonte (qualquer servidor Git, sem depender de GitHub pago) ou um feed Minisign em [cadernos.c8_instalacao] no servico.toml.')
+          ? h('p.alerta', { role: 'note' }, 'Verificação automática não configurada neste servidor. Expanda um dos guias abaixo para ativar.')
           : null,
         semConfig
-          ? h('section.cartao.cfg-bloco', { 'aria-label': 'Ativar atualização 1-clique do código-fonte', 'data-bloco': 'orientacao-fonte' },
-            h('h2', 'Atualizar pelo botão da tela (código-fonte · x86_64 e ARM64)'),
-            h('p.apoio', 'Funciona com qualquer servidor Git (Forgejo/Gitea próprio, Codeberg, GitLab, espelho SSH ou GitHub), sem CI nem hospedagem paga. Compila online, faz backup dos binários e bancos SQLite, confere /saude e reverte sozinho se falhar.'),
-            h('p.apoio', '1. Adicione em servico.toml e ative deploy/systemd/corppane-atualizar.path:'),
-            preSeguro(tomlFonte, 'Configuração do atualizador do código-fonte'),
-            h('p.apoio', '2. Ou rode direto no servidor quando quiser:'),
-            preSeguro(cmdFonte, 'Comando para atualizar do código-fonte'),
-            h('div.acoes',
-              botao('Copiar bloco servico.toml', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-cmd-fonte' }, () => copiarTexto(tomlFonte, avisar))))
+          ? h('details.cartao.cfg-bloco.n4t-detalhe-tecnico', { 'aria-label': 'Ativar atualização 1-clique do código-fonte', 'data-bloco': 'orientacao-fonte' },
+            h('summary', 'Atualizar pelo botão da tela (código-fonte · x86_64 e ARM64)'),
+            h('div.n4t-detalhe-corpo',
+              h('p.apoio', 'Funciona com qualquer servidor Git (Forgejo/Gitea próprio, Codeberg, GitLab, espelho SSH ou GitHub), sem CI pago. Compila online, faz backup, confere saúde e reverte se falhar.'),
+              h('p.apoio', '1. Adicione no arquivo de configuração do servidor e ative o gatilho systemd:'),
+              preSeguro(tomlFonte, 'Configuração do atualizador do código-fonte'),
+              h('p.apoio', '2. Ou rode direto no servidor quando quiser:'),
+              preSeguro(cmdFonte, 'Comando para atualizar do código-fonte'),
+              h('div.acoes',
+                botao('Copiar bloco de configuração', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-cmd-fonte' }, () => copiarTexto(tomlFonte, avisar)))))
           : null,
         semConfig
-          ? h('section.cartao.cfg-bloco', { 'aria-label': 'Como configurar atualizações assinadas', 'data-bloco': 'orientacao-minisign' },
-            h('h2', 'Opcional: feed binário assinado (Minisign em R2 ou HTTPS próprio)'),
-            h('p.apoio', '1. Gere as duas chaves Minisign (primária e rotação) fora do servidor e guarde os arquivos .key em cofre offline/CI:'),
-            preSeguro(cmdChaves, 'Comando para gerar chaves Minisign'),
-            h('p.apoio', '2. Assine o manifesto com a chave primária para gerar release-manifest.json e .minisig:'),
-            preSeguro(cmdFeed, 'Comando para gerar feed assinado'),
-            h('p.apoio', '3. Publique os arquivos em qualquer HTTPS (ex.: Cloudflare R2, sem custo de saída), cole [cadernos.c8_instalacao] em servico.toml e reinicie.'),
-            h('div.acoes',
-              botao('Copiar comando de chaves', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-cmd-minisign' }, () => copiarTexto(cmdChaves, avisar))))
+          ? h('details.cartao.cfg-bloco.n4t-detalhe-tecnico', { 'aria-label': 'Como configurar atualizações assinadas', 'data-bloco': 'orientacao-minisign' },
+            h('summary', 'Opcional: feed binário assinado (Minisign em R2 ou HTTPS próprio)'),
+            h('div.n4t-detalhe-corpo',
+              h('p.apoio', '1. Gere as duas chaves Minisign fora do servidor e guarde os arquivos .key em cofre offline/CI:'),
+              preSeguro(cmdChaves, 'Comando para gerar chaves Minisign'),
+              h('p.apoio', '2. Assine o manifesto com a chave primária para gerar release-manifest.json e .minisig:'),
+              preSeguro(cmdFeed, 'Comando para gerar feed assinado'),
+              h('p.apoio', '3. Publique os arquivos em HTTPS (ex.: Cloudflare R2), configure o feed no servidor e reinicie.'),
+              h('div.acoes',
+                botao('Copiar comando de chaves', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-cmd-minisign' }, () => copiarTexto(cmdChaves, avisar)))))
           : null,
         h('section.cartao.cfg-bloco', { 'aria-label': 'Versão' },
           h('dl.n4t-meta',
@@ -734,7 +771,7 @@ export class PainelAtualizacoes {
 
   async verificar() {
     if (this.rec.dados && this.rec.dados.verificacao_configurada === false) {
-      avisar('Configure [cadernos.c8_instalacao] em servico.toml (veja as instruções abaixo) para habilitar a verificação pela tela.');
+      avisar('A verificação automática ainda não está configurada neste servidor. Abra as instruções abaixo para ativar.');
       return;
     }
     this.verificando = true;
@@ -855,14 +892,17 @@ export class PainelAjuda {
             h('span', seguro(s.texto)),
             botao(`${s.votei ? 'Votado' : 'Votar'} · ${num(s.votos)}`, { classe: 'pequeno', 'aria-pressed': s.votei ? 'true' : 'false', 'data-acao': 'votar-sugestao' }, async () => {
               try { await mudar('POST', '/api/v1/ajuda/sugestoes', { voto: txt(s.id), votar: !s.votei }); this.sug.carregar(true); } catch (e) { avisar(textoErro(e), true); }
-            })))) : h('p.apoio', { 'data-estado': 'vazio' }, 'Nenhuma sugestão ainda.');
+            })))) : h('div.n4t-vazio-cta',
+              h('p.apoio', { 'data-estado': 'vazio' }, 'Nenhuma sugestão ainda.'),
+              botao('Enviar primeira sugestão', { classe: 'pequeno', 'data-acao': 'sugerir-vazio' }, () => this.sugerir()),
+            );
         })),
       h('section.cartao.cfg-bloco', { 'aria-label': 'Licenças' },
         h('h2', 'Licenças'),
         h('p.apoio', 'Os componentes do servidor (Rust, MIT e Apache-2.0) estão listados com o texto integral no THIRD-PARTY-NOTICES.md que acompanha a instalação.'),
         tabela('Licenças de terceiros', ['Componente', 'Licença', ''], LICENCAS.map(([n, l, u]) => h('tr', { 'data-licenca': l },
           h('td', n), h('td.mono', l), h('td', h('a', { href: urlDeAtivo(u), target: '_blank', rel: 'noopener noreferrer' }, 'Texto integral')))))),
-      h('section.cartao.cfg-bloco', { 'aria-label': 'Sobre' },
+      h('section.cartao.cfg-bloco', { id: 'cfg-sobre', 'aria-label': 'Sobre' },
         h('h2', 'Sobre'),
         preSeguro(this.resumoDiagnostico(), 'Resumo diagnóstico'),
         h('div.acoes', botao('Copiar resumo', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-diagnostico' }, () => copiarTexto(this.resumoDiagnostico(), avisar)))),

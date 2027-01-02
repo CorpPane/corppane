@@ -112,7 +112,52 @@
   border-bottom: 0;
   border-top: 1px solid var(--linha);
   background: var(--campo);
-  justify-content: space-between;
+  justify-content: flex-start;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.term-mob-barra::-webkit-scrollbar {
+  display: none;
+}
+
+.term-mob-barra .botao {
+  flex: 0 0 auto;
+}
+
+.term-mob-barra .botao[aria-pressed="true"] {
+  background: var(--marca);
+  color: var(--marca-sobre);
+  border-color: var(--marca);
+}
+
+.term-medida-celula {
+  position: absolute;
+  visibility: hidden;
+  pointer-events: none;
+  white-space: pre;
+  font-family: var(--f-mono);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.term-ir-fim {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 4;
+  box-shadow: var(--sombra-flutua);
+}
+
+.term-s24-cru {
+  background: var(--campo);
+  border: 1px solid var(--linha-botao);
+  border-radius: var(--raio-1);
+  padding: 10px;
+  overflow: auto;
+  max-height: 220px;
+  margin: 0;
 }
 
 .term-estado-faixa {
@@ -132,42 +177,42 @@
   display: none;
 }
 
-/* ANSI básico 16 cores + negrito/esmaecido (100% CSS estático, contraste legível sobre e0b) */
-.ansi-bold { font-weight: 700; }
-.ansi-dim { opacity: 0.7; }
-.ansi-fg-0 { color: #8c897f; }
-.ansi-fg-1 { color: #ff887c; }
-.ansi-fg-2 { color: #29c090; }
-.ansi-fg-3 { color: #ffd666; }
-.ansi-fg-4 { color: #79b8ff; }
-.ansi-fg-5 { color: #d2a8ff; }
-.ansi-fg-6 { color: #76e3ea; }
-.ansi-fg-7 { color: #ecebe8; }
-.ansi-fg-8 { color: #a5a298; }
-.ansi-fg-9 { color: #ffa198; }
-.ansi-fg-10 { color: #9be9a8; }
-.ansi-fg-11 { color: #ffe58f; }
-.ansi-fg-12 { color: #a5d6ff; }
-.ansi-fg-13 { color: #e2c5ff; }
-.ansi-fg-14 { color: #a5f3fc; }
-.ansi-fg-15 { color: #ffffff; }
+/* ANSI básico 16 cores + negrito/esmaecido (escopado em .term-aba, sem colidir com Terminal SSH) */
+.term-aba .ansi-bold { font-weight: 700; }
+.term-aba .ansi-dim { opacity: 0.7; }
+.term-aba .ansi-fg-0 { color: #8c897f; }
+.term-aba .ansi-fg-1 { color: #ff887c; }
+.term-aba .ansi-fg-2 { color: #29c090; }
+.term-aba .ansi-fg-3 { color: #ffd666; }
+.term-aba .ansi-fg-4 { color: #79b8ff; }
+.term-aba .ansi-fg-5 { color: #d2a8ff; }
+.term-aba .ansi-fg-6 { color: #76e3ea; }
+.term-aba .ansi-fg-7 { color: #ecebe8; }
+.term-aba .ansi-fg-8 { color: #a5a298; }
+.term-aba .ansi-fg-9 { color: #ffa198; }
+.term-aba .ansi-fg-10 { color: #9be9a8; }
+.term-aba .ansi-fg-11 { color: #ffe58f; }
+.term-aba .ansi-fg-12 { color: #a5d6ff; }
+.term-aba .ansi-fg-13 { color: #e2c5ff; }
+.term-aba .ansi-fg-14 { color: #a5f3fc; }
+.term-aba .ansi-fg-15 { color: #ffffff; }
 
-.ansi-bg-0 { background: #242420; }
-.ansi-bg-1 { background: #5c1e1a; }
-.ansi-bg-2 { background: #19452a; }
-.ansi-bg-3 { background: #574108; }
-.ansi-bg-4 { background: #173a63; }
-.ansi-bg-5 { background: #3f225c; }
-.ansi-bg-6 { background: #12484f; }
-.ansi-bg-7 { background: #5a5851; }
-.ansi-bg-8 { background: #383832; }
-.ansi-bg-9 { background: #7a2822; }
-.ansi-bg-10 { background: #235c38; }
-.ansi-bg-11 { background: #73570e; }
-.ansi-bg-12 { background: #204e85; }
-.ansi-bg-13 { background: #552e7d; }
-.ansi-bg-14 { background: #19626b; }
-.ansi-bg-15 { background: #78756c; }
+.term-aba .ansi-bg-0 { background: #242420; }
+.term-aba .ansi-bg-1 { background: #5c1e1a; }
+.term-aba .ansi-bg-2 { background: #19452a; }
+.term-aba .ansi-bg-3 { background: #574108; }
+.term-aba .ansi-bg-4 { background: #173a63; }
+.term-aba .ansi-bg-5 { background: #3f225c; }
+.term-aba .ansi-bg-6 { background: #12484f; }
+.term-aba .ansi-bg-7 { background: #5a5851; }
+.term-aba .ansi-bg-8 { background: #383832; }
+.term-aba .ansi-bg-9 { background: #7a2822; }
+.term-aba .ansi-bg-10 { background: #235c38; }
+.term-aba .ansi-bg-11 { background: #73570e; }
+.term-aba .ansi-bg-12 { background: #204e85; }
+.term-aba .ansi-bg-13 { background: #552e7d; }
+.term-aba .ansi-bg-14 { background: #19626b; }
+.term-aba .ansi-bg-15 { background: #78756c; }
 
 .term-saida .u-oculto {
   background: var(--vez);
@@ -185,12 +230,12 @@
   .term-cab .botao,
   .term-entrada-barra .botao,
   .term-mob-barra .botao {
-    min-height: 40px;
-    min-width: 40px;
+    min-height: 44px;
+    min-width: 44px;
   }
 
   .term-input {
     font-size: 16px;
-    min-height: 40px;
+    min-height: 44px;
   }
 }

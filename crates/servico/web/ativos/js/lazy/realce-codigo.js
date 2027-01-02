@@ -8,6 +8,18 @@ import { revelarEm } from '../revelar.js';
 export const MAX_LINHAS_REALCE = 4000;
 export const MAX_CHARS_LINHA = 2000;
 export const MAX_BYTES_REALCE = 320 * 1024;
+export const LIMIAR_VIRTUAL_LINHAS = 600;
+export const JANELA_VIRTUAL_LINHAS = 200;
+
+/** Calcula faixa [ini, fim) 0-based para renderização em janela de arquivos grandes (sem style inline). */
+export function calcularJanelaVirtual(inicioDesejado, totalLinhas, janela = JANELA_VIRTUAL_LINHAS) {
+  const tot = Math.max(0, Number(totalLinhas) || 0);
+  const tam = Math.max(20, Number(janela) || JANELA_VIRTUAL_LINHAS);
+  if (tot <= LIMIAR_VIRTUAL_LINHAS) return { virtual: false, ini: 0, fim: tot, total: tot };
+  const maxIni = Math.max(0, tot - tam);
+  const ini = Math.max(0, Math.min(maxIni, Math.floor(Number(inicioDesejado) || 0)));
+  return { virtual: true, ini, fim: Math.min(tot, ini + tam), total: tot };
+}
 
 /** Carrega css/lazy/codigo.css sob demanda (uma vez por documento). */
 export function garantirCssCodigo() {

@@ -10,7 +10,9 @@ import { instalarDomFalso } from './dom-falso.mjs';
 const desfazerDom = instalarDomFalso();
 const domMod = await import(new URL('../crates/servico/web/ativos/js/dom.js', import.meta.url));
 const estadoMod = await import(new URL('../crates/servico/web/ativos/js/estado.js', import.meta.url));
-const vistasMod = await import(new URL('../crates/servico/web/ativos/js/vistas.js', import.meta.url));
+const vistaPortiMod = await import(new URL('../crates/servico/web/ativos/js/lazy/vista-porti.js', import.meta.url));
+const vistaConvMod = await import(new URL('../crates/servico/web/ativos/js/lazy/vista-conversas.js', import.meta.url));
+const vistasMod = { VistaPorTi: vistaPortiMod.VistaPorTi, VistaConversas: vistaConvMod.VistaConversas };
 const portiMod = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-porti.js', import.meta.url));
 const lembMod = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-lembrete.js', import.meta.url));
 const topoMod = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-topo-conversa.js', import.meta.url));
@@ -107,7 +109,7 @@ describe('Aprovar subida em conversas Esperando teu ok', () => {
       btAprovar.dispatch('click');
       await Promise.resolve();
       clicarConfirmarDialogo();
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 80));
 
       assert.ok(chamadas.some((c) => c.url.includes('/api/orq/subidas/lotes/aprovar') && c.body.entregas[0] === 2761), 'aprovou lote da entrega #2761');
       assert.ok(chamadas.some((c) => c.url.includes('/api/orq/subidas/lotes/501/mandar')), 'mandou lote #501 para subida');
@@ -159,7 +161,7 @@ describe('Aprovar subida em conversas Esperando teu ok', () => {
       btAprovar.dispatch('click');
       await Promise.resolve();
       clicarConfirmarDialogo();
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 80));
 
       const envio = chamadas.find((c) => c.url.includes('/api/v1/sessoes/ses-chat-subir/mensagens'));
       assert.ok(envio, 'enviou mensagem de aprovação na sessão');

@@ -29,10 +29,15 @@ export class VistaApps {
     this.corpo = h('div.lista.n4t-corpo');
     this.abas = new Map();
     const redesenhar = () => { if (vistaVisivel(this.raiz)) this.render(); };
+    const irParaBiblioteca = (filtroTipo) => {
+      if (filtroTipo) this.biblioteca.filtroTipo = filtroTipo;
+      this.definirSubvista('biblioteca', true);
+    };
+    const irParaHabilidades = () => this.definirSubvista('habilidades', true);
     this.internos = new PainelAppsInternos({ aoAbrirApp, aoNovoPedido, aoMudar: () => { if (aoRecarregarApps) aoRecarregarApps(); else redesenhar(); } });
     this.publicados = new PainelPublicados({ aoMudar: redesenhar, aoAbrirPasta, aoCitar, aoNovoPedido });
-    this.habilidades = new PainelHabilidades({ aoMudar: redesenhar, aoNovoPedido });
-    this.biblioteca = new PainelBiblioteca({ aoMudar: redesenhar, aoNovoPedido });
+    this.habilidades = new PainelHabilidades({ aoMudar: redesenhar, aoNovoPedido, aoIrBiblioteca: irParaBiblioteca });
+    this.biblioteca = new PainelBiblioteca({ aoMudar: redesenhar, aoNovoPedido, aoIrHabilidades: irParaHabilidades });
 
     const barra = h('div.sub-abas', { role: 'tablist', 'aria-label': 'Sub-vistas de Apps' },
       SUBVISTAS_APPS.map(([id, rot]) => {

@@ -4,7 +4,7 @@
 import { h, botao, limpar } from '../dom.js';
 import { api, ErroApi, mensagemAmigavel } from '../api.js';
 import { estado, areaAtual, emitir } from '../estado.js';
-import { renderFerramenta } from '../ferramenta.js';
+import { renderFerramenta } from './ferramenta.js';
 import { revelarEm } from '../revelar.js';
 import { txt, bytes } from '../util.js';
 import { montarAbaTerminal, desmontarAbaTerminal } from './terminal-aba.js';

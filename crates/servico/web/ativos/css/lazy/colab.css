@@ -289,6 +289,87 @@
   min-width: 0;
 }
 
+.clb-conta-resumo {
+  font-size: var(--t-apoio);
+  color: var(--texto-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.clb-exec-filtros {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.clb-mais-menu {
+  position: relative;
+  display: inline-block;
+}
+
+.clb-mais-menu > summary,
+.clb-detalhes > summary {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 2px 9px;
+  border-radius: var(--raio-1);
+  color: var(--texto-2);
+  font-size: var(--t-apoio);
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+
+.clb-mais-menu > summary {
+  border: 1px solid var(--linha-botao);
+  background: var(--painel);
+  min-width: 34px;
+  justify-content: center;
+}
+
+.clb-mais-menu > summary::-webkit-details-marker,
+.clb-detalhes > summary::-webkit-details-marker {
+  display: none;
+}
+
+.clb-mais-menu > summary:hover,
+.clb-detalhes > summary:hover {
+  background: var(--realce);
+  color: var(--texto);
+}
+
+.clb-mais-corpo {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 62;
+  min-width: 210px;
+  padding: 6px;
+  display: grid;
+  gap: 4px;
+  border: 1px solid var(--linha-botao);
+  border-radius: var(--raio-2);
+  background: var(--painel);
+  box-shadow: var(--sombra-flutua);
+}
+
+.clb-mais-corpo .botao {
+  width: 100%;
+  justify-content: flex-start;
+}
+
+.clb-detalhes {
+  border-top: 1px solid var(--linha);
+  padding-top: 6px;
+  min-width: 0;
+}
+
+.clb-detalhes > .clb-meta {
+  margin-top: 8px;
+}
+
 /* Painel de Sessões ativas & Reconciliação */
 .clb-lista {
   display: grid;

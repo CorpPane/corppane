@@ -68,7 +68,7 @@
 }
 
 .comp-ajustes .n3a-troca-modo-nota {
-  font-size: 12px;
+  font-size: var(--t-apoio);
   color: var(--vez-texto);
   padding: 1px 6px;
   border-radius: 999px;
@@ -182,7 +182,7 @@
   border-radius: var(--raio-1);
   background: var(--campo);
   color: var(--texto-2);
-  font-size: 12.5px;
+  font-size: var(--t-apoio);
   line-height: 1.35;
 }
 .n3a-troca-aviso[hidden] {
@@ -191,7 +191,7 @@
 .n3a-troca-erro {
   flex: none;
   margin: 0;
-  font-size: 12.5px;
+  font-size: var(--t-apoio);
 }
 .n3a-troca-erro[hidden] {
   display: none;
@@ -213,7 +213,7 @@
   align-items: center;
   gap: 5px 6px;
   padding: 7px 6px 3px;
-  font-size: 12px;
+  font-size: var(--t-apoio);
   color: var(--texto-2);
 }
 .n3a-troca-grupo:first-child {
@@ -286,7 +286,7 @@
 }
 .n3a-troca-atual {
   flex: none;
-  font-size: 12px;
+  font-size: var(--t-apoio);
   color: var(--marca-texto);
   font-weight: 600;
 }
@@ -328,14 +328,14 @@
   text-align: center;
 }
 .n3a-troca-div-nota {
-  font-size: 12.5px;
+  font-size: var(--t-apoio);
   color: var(--apagado);
   text-align: center;
   max-width: 60ch;
 }
 .n3a-troca-det {
   max-width: min(560px, 100%);
-  font-size: 12.5px;
+  font-size: var(--t-apoio);
   color: var(--texto-2);
 }
 .n3a-troca-det > summary {
@@ -399,8 +399,8 @@
     display: block;
     position: fixed;
     inset: 0;
-    z-index: 74;
-    background: rgba(0, 0, 0, 0.36);
+    z-index: 78;
+    background: var(--veu);
   }
   .n3a-troca-veu[hidden] {
     display: none;
@@ -411,7 +411,7 @@
     right: 0;
     bottom: 0;
     top: auto;
-    z-index: 75;
+    z-index: 79;
     width: 100%;
     max-height: 76vh;
     max-height: 76dvh;
@@ -432,7 +432,7 @@
   }
   .n3a-troca-busca {
     font-size: 16px;
-    min-height: 40px;
+    min-height: 44px;
   }
   .n3a-troca-op {
     min-height: 44px;
@@ -441,7 +441,7 @@
   }
   .n3a-troca-faixa .botao,
   .n3a-troca-2plano .botao {
-    min-height: 38px;
+    min-height: 44px;
   }
 }
 
@@ -450,5 +450,60 @@
   .comp-ajustes .n3a-troca-bt-chev,
   .n3a-troca-op {
     transition: none;
+  }
+}
+
+/* ---------- Popover único de Modelo · Modo · Esforço · Trocar agente ---------- */
+.comp-ajustes {
+  position: relative;
+}
+
+.n3a-ajuste-gatilho {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--linha-botao);
+  border-radius: 999px;
+  background: var(--campo);
+  color: var(--texto);
+  font-family: var(--f-texto);
+  font-size: var(--t-apoio);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.n3a-ajuste-gatilho:hover,
+.n3a-ajuste-gatilho[aria-expanded="true"] {
+  background: var(--realce);
+  border-color: var(--foco);
+}
+
+.n3a-ajustes-pop {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 64;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: min(320px, calc(100vw - 24px));
+  padding: 8px;
+  border: 1px solid var(--linha);
+  border-radius: var(--raio-2);
+  background: var(--painel);
+  box-shadow: var(--sombra-flutua);
+}
+
+.n3a-ajustes-pop[hidden] {
+  display: none;
+}
+
+@media (max-width: 720px), (pointer: coarse) {
+  .n3a-ajuste-gatilho {
+    min-height: 44px;
   }
 }

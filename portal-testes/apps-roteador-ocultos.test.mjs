@@ -9,7 +9,7 @@ import { instalarDomFalso } from './dom-falso.mjs';
 const desfazerDom = instalarDomFalso();
 const domMod = await import(new URL('../crates/servico/web/ativos/js/dom.js', import.meta.url));
 const estMod = await import(new URL('../crates/servico/web/ativos/js/estado.js', import.meta.url));
-const visMod = await import(new URL('../crates/servico/web/ativos/js/vistas.js', import.meta.url));
+const visMod = await import(new URL('../crates/servico/web/ativos/js/lazy/vista-conversas.js', import.meta.url));
 const lembMod = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-lembrete.js', import.meta.url));
 const rotMod = await import(new URL('../crates/servico/web/ativos/js/lazy/n4t-apps-roteador.js', import.meta.url));
 lembMod.ligarCasca();

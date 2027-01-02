@@ -12,11 +12,11 @@
   position: absolute;
   top: -4px;
   right: -4px;
-  min-width: 18px;
-  height: 18px;
+  min-width: 20px;
+  height: 20px;
   padding: 0 5px;
-  font-size: 11px;
-  line-height: 18px;
+  font-size: 13px;
+  line-height: 20px;
   text-align: center;
   pointer-events: none;
 }
@@ -31,7 +31,7 @@
 .mc-overlay {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  z-index: 68;
   background: var(--fundo);
   color: var(--texto);
   display: flex;
@@ -65,6 +65,7 @@
   align-items: center;
   gap: 10px;
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .mc-marca-ico {
@@ -127,6 +128,24 @@
   gap: 6px;
 }
 
+.mc-cab-fixos {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.mc-bt-ajustes {
+  display: none;
+  font-size: 13px;
+}
+
+.mc-bt-ajustes[aria-expanded="true"] {
+  background: var(--marca-suave);
+  border-color: var(--marca-linha);
+  color: var(--marca-texto);
+}
+
 .mc-bt-modo[aria-pressed="true"] {
   background: var(--ok-suave);
   border-color: var(--ok-linha);
@@ -164,7 +183,7 @@
 }
 
 .mc-vol-pct {
-  font-size: 12px;
+  font-size: var(--t-apoio);
   color: var(--texto-2);
   min-width: 34px;
   text-align: right;
@@ -190,7 +209,7 @@
 }
 
 .mc-3d-selo {
-  font-size: 12px;
+  font-size: var(--t-apoio);
   font-weight: 700;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -238,7 +257,7 @@
 }
 
 .mc-3d-legenda {
-  font-size: 12px;
+  font-size: var(--t-apoio);
   color: var(--texto-2);
   line-height: 1.35;
 }
@@ -312,7 +331,7 @@
 }
 
 .mc-item-slug {
-  font-size: 12px;
+  font-size: var(--t-apoio);
   color: var(--marca-texto);
   background: var(--marca-suave);
   border: 1px solid var(--marca-linha);
@@ -634,6 +653,49 @@
   flex: none;
 }
 
+.mc-fila-menu-wrap {
+  display: none;
+  position: relative;
+  align-items: flex-start;
+  flex: none;
+}
+
+.mc-fila-mais {
+  min-width: 44px;
+  min-height: 44px;
+  font-size: 13px;
+}
+
+.mc-fila-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 20;
+  min-width: 196px;
+  padding: 4px;
+  display: grid;
+  gap: 2px;
+  background: var(--painel);
+  border: 1px solid var(--linha-botao);
+  border-radius: var(--raio-1);
+  box-shadow: var(--sombra-flutua);
+}
+
+.mc-fila-menu-cima {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+
+.mc-fila-menu-bt {
+  width: 100%;
+  min-width: 44px;
+  min-height: 44px;
+  justify-content: flex-start;
+  text-align: left;
+  font-size: 13px;
+  padding: 8px 12px;
+}
+
 .mc-fila-acao {
   min-width: 32px;
   min-height: 32px;
@@ -714,11 +776,27 @@
 /* ---------- Mobile 360px - 859px ---------- */
 @media (max-width: 859px) {
   .mc-cab {
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px 12px;
     padding: 10px 12px;
   }
 
+  .mc-cab-esq {
+    grid-column: 1;
+    grid-row: 1;
+    min-width: 0;
+  }
+
+  .mc-cab-fixos {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
   .mc-cab-acoes {
+    grid-column: 1 / -1;
+    grid-row: 2;
     width: 100%;
     justify-content: flex-start;
   }
@@ -799,6 +877,73 @@
   .mc-texto-rapido {
     width: 100%;
     flex: 1 1 100%;
+  }
+}
+
+@media (max-width: 720px) {
+  .mc-cab {
+    gap: 8px;
+  }
+
+  .mc-cab-esq {
+    gap: 8px;
+  }
+
+  .mc-marca-ico {
+    width: 32px;
+    height: 32px;
+  }
+
+  .mc-tit {
+    font-size: 16px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mc-status {
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mc-bt-ajustes {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 10px;
+  }
+
+  .mc-bt-fechar {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 10px;
+    font-size: 13px;
+  }
+
+  .mc-cab-acoes {
+    display: none;
+    padding-top: 8px;
+    border-top: 1px solid var(--linha);
+  }
+
+  .mc-cab-acoes[data-aberto="1"] {
+    display: flex;
+  }
+
+  .mc-fila-linha {
+    flex-wrap: nowrap;
+    align-items: stretch;
+  }
+
+  .mc-fila-acoes {
+    display: none;
+  }
+
+  .mc-fila-menu-wrap {
+    display: flex;
   }
 }
 

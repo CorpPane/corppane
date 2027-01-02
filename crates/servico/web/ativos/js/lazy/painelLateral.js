@@ -1,17 +1,19 @@
-// Painel lateral retrátil (Ctrl+\) alternando Conversas (vivo na Onda 1) e
-// Arquivos da VPS (molde canônico /api/v1/areas/{area}/arquivos/arvore?caminho= pronto para Onda 2).
+// Painel lateral retrátil (Ctrl+\) — módulo lazy (Faixa 2, C-33 / PS-C4).
+// Alterna Conversas e Arquivos da VPS. Casca de busca montada 1× + lista reconciliada keyed
+// via dom-patch.js para nunca perder foco em <input.lat-busca> durante eventos SSE.
 // Largura em degraus fechados data-lat-w="240|280|320|360|420" (zero element.style, PS-C4).
-import { h, botao, limpar, icone } from './dom.js';
+import { h, botao, limpar } from '../dom.js';
 import {
-  estado, ouvir, emitir, validarLista, LARGURAS_LAT, MODOS_LAT,
-  lerPref, salvarPref, sinalAreaAtual, pendentesDaSessao, sessaoParada, sessaoFixada, sessaoNaoLida, logado, aindaValido, podeEscrever,
-} from './estado.js';
-import { api, ehIndisponivel, mensagemAmigavel } from './api.js';
-import { criarAvatar } from './avatar.js';
-import { ordenarSessoes, textoBusca, normalizarBusca } from './vistas.js';
-import { ehFilhaAgrupada, resumoGrupoSessao, casaGrupo } from './multiAgente.js';
-import { revelarEm } from './revelar.js';
-import { ROTULO_ESTADO, txt, tempoRelativo, resumoPasta } from './util.js';
+  estado, ouvir, validarLista, LARGURAS_LAT, MODOS_LAT,
+  lerPref, salvarPref, pendentesDaSessao, sessaoParada, sessaoFixada, sessaoNaoLida, logado, aindaValido, podeEscrever,
+} from '../estado.js';
+import { ehIndisponivel, mensagemAmigavel } from '../api.js';
+import { criarAvatar, definirEstadoAvatar } from '../avatar.js';
+import { ordenarSessoes, textoBusca } from '../vistas.js';
+import { ehFilhaAgrupada, resumoGrupoSessao, casaGrupo } from '../multiAgente.js';
+import { revelarEm } from '../revelar.js';
+import { ROTULO_ESTADO, txt, tempoRelativo, resumoPasta } from '../util.js';
+import { reconciliarLista, esquecerContainer } from './dom-patch.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -33,6 +35,8 @@ export class PainelLateral {
     this.modo = validarLista(lerPref('nucleo.lat'), MODOS_LAT, 'fechado');
     this.largura = validarLista(lerPref('nucleo.latW'), LARGURAS_LAT, '280');
     this.buscaConv = '';
+    this.campoBuscaConv = null;
+    this.listaConvEl = null;
     this.arvoreEstado = 'ocioso'; // 'ocioso' | 'carregando' | 'ok' | 'indisponivel' | 'erro'
     this.arvoreItens = [];
     this.arvoreErro = null;
@@ -59,6 +63,7 @@ export class PainelLateral {
     ouvir('area-trocada', () => {
       this.arvoreItens = [];
       this.arvoreErro = null;
+      if (this.listaConvEl) esquecerContainer(this.listaConvEl);
       if (this.modo === 'arquivos') {
         if (this.arvoreInst) {
           this.arvoreEstado = 'ok';
@@ -74,7 +79,16 @@ export class PainelLateral {
     });
 
     ouvir('estado-limpo', () => {
+      if (this._tBuscaConv) {
+        clearTimeout(this._tBuscaConv);
+        this._tBuscaConv = null;
+      }
       this.buscaConv = '';
+      if (this.campoBuscaConv) this.campoBuscaConv.value = '';
+      if (this.listaConvEl) {
+        esquecerContainer(this.listaConvEl);
+        this.listaConvEl.replaceChildren();
+      }
       this.arvoreEstado = 'ocioso';
       this.arvoreItens = [];
       this.arvoreErro = null;
@@ -114,7 +128,7 @@ export class PainelLateral {
       arr = true;
       this.div.classList.add('arrastando');
       if (typeof this.div.setPointerCapture === 'function' && e.pointerId !== undefined) {
-        try { this.div.setPointerCapture(e.pointerId); } catch {  }
+        try { this.div.setPointerCapture(e.pointerId); } catch { /* noop */ }
       }
     });
     this.div.addEventListener('pointermove', (e) => {
@@ -183,7 +197,7 @@ export class PainelLateral {
     if (this.arvoreInst) return this.arvoreInst;
     if (this.promArvore) return this.promArvore;
     this.promArvore = (async () => {
-      const m = await import('./lazy/arvore-vps.js');
+      const m = await import('./arvore-vps.js');
       if (!logado()) return null;
       this.arvoreHost = h('div.lat-arvore-host');
       this.arvoreInst = new m.ArvoreVps(this.arvoreHost, {
@@ -241,33 +255,46 @@ export class PainelLateral {
     }
   }
 
-  renderConversas() {
-    const campo = h('input.campo.lat-busca', {
-      type: 'search',
-      placeholder: 'Filtrar conversas…',
-      'aria-label': 'Filtrar conversas no painel lateral',
-      value: this.buscaConv,
-      on: {
-        input: (e) => {
-          const v = e.target.value.trim().toLowerCase();
-          this.buscaConv = v;
-          if (this._tBuscaConv) clearTimeout(this._tBuscaConv);
-          this._tBuscaConv = setTimeout(() => {
-            this._tBuscaConv = null;
-            this.renderListaConversas(listaEl);
-          }, 120);
+  garantirCascaConversas() {
+    if (!this.campoBuscaConv) {
+      this.campoBuscaConv = h('input.campo.lat-busca', {
+        type: 'search',
+        placeholder: 'Filtrar conversas…',
+        'aria-label': 'Filtrar conversas no painel lateral',
+        value: this.buscaConv,
+        on: {
+          input: (e) => {
+            const v = e.target.value.trim().toLowerCase();
+            this.buscaConv = v;
+            if (this._tBuscaConv) clearTimeout(this._tBuscaConv);
+            this._tBuscaConv = setTimeout(() => {
+              this._tBuscaConv = null;
+              if (this.listaConvEl) this.renderListaConversas(this.listaConvEl);
+            }, 120);
+          },
         },
-      },
-    });
-    const listaEl = h('div.lat-conv-lista');
-    this.renderListaConversas(listaEl);
-    limpar(this.corpo, campo, listaEl);
+      });
+    }
+    if (!this.listaConvEl) this.listaConvEl = h('div.lat-conv-lista');
+    if (this.campoBuscaConv.parentNode !== this.corpo || this.listaConvEl.parentNode !== this.corpo) {
+      limpar(this.corpo, this.campoBuscaConv, this.listaConvEl);
+    }
+  }
+
+  renderConversas() {
+    this.garantirCascaConversas();
+    const focado = typeof document !== 'undefined' && document.activeElement === this.campoBuscaConv;
+    if (!focado && this.campoBuscaConv.value !== this.buscaConv) {
+      this.campoBuscaConv.value = this.buscaConv;
+    }
+    this.renderListaConversas(this.listaConvEl);
   }
 
   renderListaConversas(alvo) {
     const todas = ordenarSessoes([...estado.sessoes.values()])
       .filter((s) => !ehFilhaAgrupada(s, estado.sessoes) && (!this.buscaConv || casaGrupo(s, estado.sessoes, { busca: this.buscaConv, textoBuscaFn: textoBusca })));
     if (!todas.length) {
+      esquecerContainer(alvo);
       limpar(alvo, h('p.apoio.lat-vazio', 'Nenhuma conversa nesta área.'));
       return;
     }
@@ -281,43 +308,77 @@ export class PainelLateral {
       else if (recentes.length < 30) recentes.push(s);
     }
 
-    const bloco = (titulo, lista, destaque) => {
-      if (!lista.length) return null;
-      return h('section.lat-grupo',
-        h('h3.lat-grupo-tit', destaque ? h('span.aba-ponto.vez', { 'aria-hidden': 'true' }) : null, `${titulo} (${lista.length})`),
-        h('ul.lat-lista', lista.map((s) => {
-          const g = grupos.get(s.sessao);
-          const stEf = g.ativo ? g.estado : s.estado;
-          const ativa = s.sessao === estado.sessaoAberta;
-          const naoLida = sessaoNaoLida(s.sessao);
-          const fix = sessaoFixada(s.sessao);
-          const sp = h('span.lat-item-tit');
-          revelarEm(sp, txt(s.titulo) || resumoPasta(s.pasta) || s.sessao);
-          const agSuf = g.totalAgentes > 1 ? ` · ${g.totalAgentes} agentes` : '';
-          return h('li',
-            h('button.lat-item', {
-              type: 'button',
-              classe: `${ativa ? 'ativa' : ''}${destaque ? ' vez' : ''}${naoLida ? ' nao-lida' : ''}${fix ? ' fixada' : ''}`.trim(),
-              'data-sessao': s.sessao,
-              on: { click: (e) => this.aoAbrirSessao(s.sessao, e.currentTarget) },
-            },
-              criarAvatar(txt(s.agente) || s.sessao, stEf, 'pp', undefined, { animar: g.rodando }),
-              h('span.lat-item-txt',
-                sp,
-                h('span.apoio', `${ROTULO_ESTADO[stEf] || txt(stEf)}${agSuf} · ${tempoRelativo(s.ultima_atividade)}`),
-              ),
-              naoLida ? h('span.conv-nao-lida', { title: 'Não lida', 'aria-label': 'Não lida' }) : null,
-            ),
-          );
-        })),
-      );
-    };
+    const secoes = [
+      { id: 'esperando', titulo: 'Esperando por ti', lista: esperando, destaque: true },
+      { id: 'fixadas', titulo: 'Fixadas', lista: fixadas, destaque: false },
+      { id: 'rodando', titulo: 'Rodando agora', lista: rodando, destaque: false },
+      { id: 'recentes', titulo: 'Recentes', lista: recentes, destaque: false },
+    ].filter((x) => x.lista.length > 0);
 
-    limpar(alvo,
-      bloco('Esperando por ti', esperando, true),
-      bloco('Fixadas', fixadas, false),
-      bloco('Rodando agora', rodando, false),
-      bloco('Recentes', recentes, false),
+    reconciliarLista(
+      alvo,
+      secoes,
+      (sec) => sec.id,
+      (sec) => {
+        const titTxt = document.createTextNode('');
+        const h3 = h('h3.lat-grupo-tit', sec.destaque ? h('span.aba-ponto.vez', { 'aria-hidden': 'true' }) : null, titTxt);
+        const ul = h('ul.lat-lista');
+        const el = h('section.lat-grupo', { 'data-grupo': sec.id }, h3, ul);
+        el._titTxt = titTxt;
+        el._ul = ul;
+        return el;
+      },
+      (secEl, sec) => {
+        const rot = `${sec.titulo} (${sec.lista.length})`;
+        if (secEl._titTxt.data !== rot) secEl._titTxt.data = rot;
+        reconciliarLista(
+          secEl._ul,
+          sec.lista,
+          (s) => s.sessao,
+          (s) => {
+            const g = grupos.get(s.sessao);
+            const stEf = g.ativo ? g.estado : s.estado;
+            const av = criarAvatar(txt(s.agente) || s.sessao, stEf, 'pp', undefined, { animar: g.rodando });
+            const sp = h('span.lat-item-tit');
+            const sub = h('span.apoio');
+            const ponto = h('span.conv-nao-lida', { title: 'Não lida', 'aria-label': 'Não lida', hidden: true });
+            const bt = h('button.lat-item', {
+              type: 'button',
+              'data-sessao': s.sessao,
+              on: { click: (e) => this.aoAbrirSessao(bt._sessaoId, e.currentTarget) },
+            }, av, h('span.lat-item-txt', sp, sub), ponto);
+            bt._sessaoId = s.sessao;
+            const li = h('li', bt);
+            li._bt = bt;
+            li._av = av;
+            li._sp = sp;
+            li._sub = sub;
+            li._ponto = ponto;
+            li._titAnt = null;
+            return li;
+          },
+          (li, s) => {
+            const g = grupos.get(s.sessao);
+            const stEf = g.ativo ? g.estado : s.estado;
+            const ativa = s.sessao === estado.sessaoAberta;
+            const naoLida = sessaoNaoLida(s.sessao);
+            const fix = sessaoFixada(s.sessao);
+            const titTexto = txt(s.titulo) || resumoPasta(s.pasta) || s.sessao;
+            if (li._titAnt !== titTexto) {
+              li._titAnt = titTexto;
+              li._sp.replaceChildren();
+              revelarEm(li._sp, titTexto);
+            }
+            const agSuf = g.totalAgentes > 1 ? ` · ${g.totalAgentes} agentes` : '';
+            const subTxt = `${ROTULO_ESTADO[stEf] || txt(stEf)}${agSuf} · ${tempoRelativo(s.ultima_atividade)}`;
+            if (li._sub.textContent !== subTxt) li._sub.textContent = subTxt;
+            li._bt._sessaoId = s.sessao;
+            li._bt.className = `lat-item${ativa ? ' ativa' : ''}${sec.destaque ? ' vez' : ''}${naoLida ? ' nao-lida' : ''}${fix ? ' fixada' : ''}`;
+            li._ponto.hidden = !naoLida;
+            definirEstadoAvatar(li._av, stEf, { animar: g.rodando });
+          },
+        );
+      },
     );
   }
 
@@ -342,7 +403,7 @@ export class PainelLateral {
       const msgErro = mensagemAmigavel(this.arvoreErro);
       const btIa = podeEscrever()
         ? botao('Pedir pra IA', { classe: 'pequeno', icone: 'conversas', 'data-acao': 'pedir-ia', 'data-pedir-ia': 'painel-arquivos-erro' }, () => {
-          import('./lazy/pedir-ia.js').then((m) => m.pedirPraIa(m.pedidoCorrigirErro({ onde: 'Arquivos da área', mensagem: msgErro, codigo: this.arvoreErro && this.arvoreErro.codigo, status: this.arvoreErro && this.arvoreErro.status })));
+          import('./pedir-ia.js').then((m) => m.pedirPraIa(m.pedidoCorrigirErro({ onde: 'Arquivos da área', mensagem: msgErro, codigo: this.arvoreErro && this.arvoreErro.codigo, status: this.arvoreErro && this.arvoreErro.status })));
         })
         : null;
       limpar(this.corpo, cab,
@@ -359,7 +420,7 @@ export class PainelLateral {
 
     const btIaDesl = podeEscrever()
       ? botao('Pedir pra IA', { classe: 'primario pequeno', icone: 'conversas', 'data-acao': 'pedir-ia', 'data-pedir-ia': 'painel-arquivos-desligado' }, () => {
-        import('./lazy/pedir-ia.js').then((m) => m.pedirPraIa(m.pedidoLigarRecurso({ titulo: 'Arquivos da área', detalhe: 'Desligados neste servidor.', secaoConfig: 'servico.toml, domínio do núcleo' })));
+        import('./pedir-ia.js').then((m) => m.pedirPraIa(m.pedidoLigarRecurso({ titulo: 'Arquivos da área', detalhe: 'Desligados neste servidor.', secaoConfig: 'servico.toml, domínio do núcleo' })));
       })
       : null;
     limpar(this.corpo, cab,

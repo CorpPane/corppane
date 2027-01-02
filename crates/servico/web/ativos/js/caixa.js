@@ -331,12 +331,18 @@ export class VistaCaixa {
     this.renderLista();
   }
 
+  destruir() {
+    clearTimeout(this.ag);
+    this.ag = null;
+  }
+
   agendar() {
     if (this.ag) return;
     this.ag = setTimeout(() => {
       this.ag = null;
-      this.renderLista();
+      if (this.raiz && this.raiz.isConnected) this.renderLista();
     }, 50);
+    if (this.ag && typeof this.ag.unref === 'function') this.ag.unref();
   }
 
   nosAutorizados() {
@@ -558,6 +564,10 @@ export class VistaCaixa {
     this.agoraCont.textContent = filtroAtivo && ativas.length !== ativasBase.length
       ? `${ativas.length}/${ativasBase.length}`
       : String(ativas.length);
+    if (this.secAgora) {
+      if (!ativas.length) this.secAgora.setAttribute('data-vazia', '1');
+      else this.secAgora.removeAttribute('data-vazia');
+    }
     if (!ativas.length) {
       const msgVazioAgora = filtroAtivo && ativasBase.length
         ? 'Nenhuma conversa ativa combina com a busca.'
