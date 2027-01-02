@@ -335,6 +335,19 @@ fn sintaxe_caminho_relativo_basica_valida(rel: &str) -> bool {
         .all(|s| !s.is_empty() && s != "." && s != "..")
 }
 
+/// Valida a sintaxe relativa básica de `origem_rel` exigida pelo esquema SQLite de `publicados`
+/// para os modos `docker` e `porta` (`C4-28.1`, `C4-28.6`), evitando erro de persistência `500`.
+pub fn validar_origem_rel_basica(origem_rel: &str) -> Result<(), ErroC4> {
+    if !sintaxe_caminho_relativo_basica_valida(origem_rel) {
+        return Err(ErroC4::entrada_invalida(
+            ERRO_PUBLICADO_ORIGEM_INVALIDA,
+            format!("origem_rel inválido para publicado: \"{origem_rel}\"."),
+        )
+        .com_regra("C4-28.1"));
+    }
+    Ok(())
+}
+
 /// Item candidato a entrar em um snapshot de publicado modo `foto` (`C4-27.2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

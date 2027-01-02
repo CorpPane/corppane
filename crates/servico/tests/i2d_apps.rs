@@ -1183,3 +1183,74 @@ async fn registros_app_normaliza_em_segundos_e_milissegundos() {
         "timestamp em ms não foi normalizado para ISO válido: {texto}"
     );
 }
+
+#[tokio::test]
+async fn post_publicados_valida_titulo_e_descricao_400_sem_500() {
+    let a = subir().await;
+    com_hospedagem(&a).await;
+    com_origem(&a);
+
+    let a81 = "a".repeat(81);
+    let d301 = "d".repeat(301);
+    let titulo_88 =
+        "Estudo Antes × Depois — Módulo de Sincronização Fiscal V0078 e Pacote 29–31/12/2026 XXXX";
+    assert_eq!(titulo_88.chars().count(), 88);
+    let ruins = [
+        ("", ""),
+        ("   ", ""),
+        (a81.as_str(), ""),
+        (titulo_88, ""),
+        ("com\u{7}sino", ""),
+        ("duas\nlinhas", ""),
+        ("invi\u{200B}sivel", ""),
+        ("dir\u{202E}eita", ""),
+        ("Título ok", d301.as_str()),
+        ("Título ok", "com\u{1}controle"),
+    ];
+    for (i, (titulo, descricao)) in ruins.iter().enumerate() {
+        let mut corpo = corpo_publicado(&format!("pub-ruim-{i}"), "time", None);
+        corpo["titulo"] = json!(titulo);
+        if !descricao.is_empty() {
+            corpo["descricao"] = json!(descricao);
+        }
+        let r = mudar(
+            &a,
+            TOK_ANA,
+            "POST",
+            "/api/v1/publicados",
+            &format!("pub-texto-ruim-{i}"),
+            Some(&corpo),
+        )
+        .await;
+        assert_eq!(r.status, 400, "caso {i}: {:?}", r.json());
+        assert_eq!(r.codigo(), "publicado.texto_invalido", "caso {i}");
+    }
+
+    let lista = ler(&a, TOK_ANA, "/api/v1/publicados").await;
+    assert_eq!(lista.status, 200);
+    assert_eq!(
+        lista.json()["publicados"].as_array().unwrap().len(),
+        0,
+        "nenhum publicado inválido pode entrar"
+    );
+
+    // Limites exatos (80 e 300) com espaços nas pontas são aceitos e aparados.
+    let titulo_80 = "t".repeat(80);
+    let desc_300 = "d".repeat(300);
+    let mut corpo_ok = corpo_publicado("pub-texto-ok", "time", None);
+    corpo_ok["titulo"] = json!(format!("  {titulo_80}  "));
+    corpo_ok["descricao"] = json!(format!("  {desc_300}  "));
+    let r = mudar(
+        &a,
+        TOK_ANA,
+        "POST",
+        "/api/v1/publicados",
+        "pub-texto-ok-1",
+        Some(&corpo_ok),
+    )
+    .await;
+    assert_eq!(r.status, 201, "{:?}", r.json());
+    let pub_ok = &r.json()["publicado"];
+    assert_eq!(pub_ok["titulo"], titulo_80.as_str());
+    assert_eq!(pub_ok["descricao"], desc_300.as_str());
+}

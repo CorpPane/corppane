@@ -379,8 +379,8 @@ export function slugDeTitulo(t) {
  */
 export function origemPub(s) {
   const o = txt(s).trim().replace(/\/+$/, '');
-  if (!o || o.length > 512 || o.startsWith('/') || !o.includes('/')) return null;
-  return o.split('/').every((x) => x && x !== '..' && !x.startsWith('.')) ? o : null;
+  if (!o || o.length > 512 || o.startsWith('/') || !o.includes('/') || o.includes('\\') || o.includes('..')) return null;
+  return o.split('/').every((x) => x && x !== '.' && !x.startsWith('.')) ? o : null;
 }
 /** Alcance `["*"]`: a pasta inteira, lida a cada pedido (C4-27.3; menos oculto, trancado e manifesto). */
 export const AOVIVO_PASTA_INTEIRA = '*';
@@ -879,7 +879,7 @@ export class PainelPublicados {
     let areas = [];
     try { areas = lista(obj((await ler('/api/v1/areas')).dados).areas).filter((a) => a && !a.arquivada && txt(a.id)); } catch (e) { avisar(textoErro(e), true); return; }
     if (!areas.length) { avisar('Você não tem área para publicar.', true); return; }
-    const titulo = h('input.campo', { type: 'text', autocomplete: 'off', maxlength: '120', 'aria-label': 'Título' });
+    const titulo = h('input.campo', { type: 'text', autocomplete: 'off', maxlength: String(TITULO_PUB_MAX), 'aria-label': 'Título' });
     const slug = h('input.campo.mono', { type: 'text', autocomplete: 'off', spellcheck: 'false', maxlength: '32', 'aria-label': 'Endereço (slug)', placeholder: 'proposta-cliente' });
     let slugTocado = false;
     titulo.addEventListener('input', () => { if (!slugTocado) slug.value = slugDeTitulo(titulo.value); });
@@ -904,10 +904,9 @@ export class PainelPublicados {
         h('div.acoes', botaoForaDeOnda('Programa em contêiner', { acao: 'novo-programa', nome: 'publicado_programa', motivo: MOTIVO_PROGRAMA })),
       ],
       enviar: async () => {
-        const t = titulo.value.trim();
+        const { titulo: t } = textosPublicado(titulo.value, '');
         const s = slug.value.trim().toLowerCase();
         const o = origemPub(pasta.value);
-        if (!t) throw 'Informe o título.';
         if (!RE_SLUG_PUB.test(s)) throw 'Endereço: até 32 letras minúsculas, números e hífen.';
         if (!o) throw 'Pasta de origem: caminho dentro da área com ao menos uma subpasta (ex.: docs/proposta).';
         let senha;

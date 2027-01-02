@@ -4210,3 +4210,133 @@ async fn r3_preparar_exclusao_app_nivel3_false_fail_closed() -> Res {
     verificar_integridade_sqlite(amb.repo.nucleo()).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn criar_publicado_valida_textos_senha_porta_e_origem_sem_500() -> Res {
+    let amb = criar_ambiente(4).await?;
+    inserir_conta(
+        amb.repo.nucleo(),
+        "admin@exemplo.invalid",
+        "administrador",
+        "completo",
+    )
+    .await?;
+    inserir_area(amb.repo.nucleo(), "trabalho", "admin@exemplo.invalid").await?;
+    configurar_hospedagem_padrao(&amb.repo, true).await?;
+
+    let montar = |slug: &str, titulo: &str, descricao: &str| EntradaCriarPublicado {
+        slug: slug.to_owned(),
+        titulo: titulo.to_owned(),
+        descricao: descricao.to_owned(),
+        modo: ModoPublicado::Aovivo,
+        area_id: "trabalho".to_owned(),
+        origem_rel: "playground/demo".to_owned(),
+        arquivos_permitidos: vec!["*".to_owned()],
+        itens_snapshot_foto: vec![],
+        visibilidade: VisibilidadePublicado::Time,
+        senha_hash: None,
+        dominio_proprio: None,
+        ips_resolvidos_dominio: vec![],
+        porta_local: None,
+        container_nome: None,
+        memoria_max_mb: None,
+        cpu_quota_pct: None,
+        hibernar_inativo: None,
+        confirmar_servico_proprio_ou_publico: None,
+        portas_nucleo_reservadas: vec![],
+        permitir_indexacao: false,
+        permitir_embed_midia: false,
+        criado_por: "admin@exemplo.invalid".to_owned(),
+        aprovado_por_admin_nivel3: false,
+        origem_sha256: String::new(),
+        etag: format!("et-{slug}"),
+    };
+
+    let t81 = "a".repeat(81);
+    let d301 = "d".repeat(301);
+    for (i, (titulo, descricao)) in [
+        ("", ""),
+        ("   ", ""),
+        (t81.as_str(), ""),
+        ("linha\nquebrada", ""),
+        ("invi\u{200B}sivel", ""),
+        ("Ok", d301.as_str()),
+        ("Ok", "com\u{7}sino"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let e = amb
+            .repo
+            .criar_publicado(&montar(&format!("pub-inv-{i}"), titulo, descricao), AGORA)
+            .await
+            .err()
+            .ok_or("deveria recusar texto inválido com 400")?;
+        assert_eq!(e.status, 400, "caso {i}: {e:?}");
+        assert_eq!(e.codigo, "publicado.texto_invalido", "caso {i}");
+    }
+
+    // senha_hash inválida mesmo fora de visibilidade == senha não pode estourar CHECK (500).
+    let mut com_hash_ruim = montar("pub-hash-ruim", "Título válido", "");
+    com_hash_ruim.senha_hash = Some("hash-sem-prefixo".to_owned());
+    let e_hash = amb
+        .repo
+        .criar_publicado(&com_hash_ruim, AGORA)
+        .await
+        .err()
+        .ok_or("deveria recusar senha_hash inválida com 400")?;
+    assert_eq!(e_hash.status, 400);
+    assert_eq!(e_hash.codigo, "publicado.senha_invalida");
+
+    // porta_local em modo aovivo não pode estourar CHECK/UNIQUE com 500.
+    let mut com_porta_aovivo = montar("pub-porta-aovivo", "Título válido", "");
+    com_porta_aovivo.porta_local = Some(80);
+    let e_porta = amb
+        .repo
+        .criar_publicado(&com_porta_aovivo, AGORA)
+        .await
+        .err()
+        .ok_or("deveria recusar porta_local em modo aovivo com 400")?;
+    assert_eq!(e_porta.status, 400);
+    assert_eq!(e_porta.codigo, "publicado.porta_invalida");
+
+    // origem_rel inválida em modos docker e porta não pode estourar CHECK do SQLite com 500.
+    for (slug, modo, container) in [
+        ("pub-docker-orig", ModoPublicado::Docker, Some("app_demo")),
+        ("pub-porta-orig", ModoPublicado::Porta, None),
+    ] {
+        let mut ent = montar(slug, "Título válido", "");
+        ent.modo = modo;
+        ent.origem_rel = "../fora".to_owned();
+        ent.porta_local = Some(18910);
+        ent.container_nome = container.map(str::to_owned);
+        let e_orig = amb
+            .repo
+            .criar_publicado(&ent, AGORA)
+            .await
+            .err()
+            .ok_or("deveria recusar origem_rel inválida com 400")?;
+        assert_eq!(e_orig.status, 400, "{slug}: {e_orig:?}");
+        assert_eq!(e_orig.codigo, "publicado.origem_invalida", "{slug}");
+    }
+
+    // Limites exatos (80 / 300) com espaços nas pontas são normalizados e gravados.
+    let titulo_80 = "x".repeat(80);
+    let desc_300 = "y".repeat(300);
+    let criado = amb
+        .repo
+        .criar_publicado(
+            &montar(
+                "pub-limites-ok",
+                &format!("  {titulo_80}  "),
+                &format!("  {desc_300}  "),
+            ),
+            AGORA + 1,
+        )
+        .await?;
+    assert_eq!(criado.titulo, titulo_80);
+    assert_eq!(criado.descricao, desc_300);
+
+    verificar_integridade_sqlite(amb.repo.nucleo()).await?;
+    Ok(())
+}

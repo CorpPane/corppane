@@ -77,9 +77,9 @@ use crate::c4::publicados::{
     RATE_LIMIT_SENHA_JANELA_S, RATE_LIMIT_SENHA_MAX_FALHAS, TextosPublicado, VisibilidadePublicado,
     calcular_config_hash_sha256, canonizar_arquivos_permitidos_json, chave_rate_limit_ip,
     validar_dominio_proprio_publicado, validar_flags_visibilidade, validar_liberacao_pub15,
-    validar_origem_aovivo, validar_publicado_docker, validar_publicado_porta,
-    validar_slug_publicado, validar_snapshot_foto, validar_textos_publicado,
-    verificar_bloqueio_senha,
+    validar_origem_aovivo, validar_origem_rel_basica, validar_publicado_docker,
+    validar_publicado_porta, validar_slug_publicado, validar_snapshot_foto,
+    validar_textos_publicado, verificar_bloqueio_senha,
 };
 use crate::c4::{
     ERRO_ACESSO_NAO_AUTENTICADO, ERRO_ACESSO_SOMENTE_APPS, ERRO_APP_ACESSO_NEGADO,
@@ -87,10 +87,11 @@ use crate::c4::{
     ERRO_HOSPEDAGEM_CAMINHO_INVALIDO, ERRO_HOSPEDAGEM_COLISAO_DOMINIO_PUBLICADO,
     ERRO_HOSPEDAGEM_COLISAO_SLUG_OU_PORTA, ERRO_HOSPEDAGEM_DOMINIO_INVALIDO,
     ERRO_HOSPEDAGEM_DOMINIO_PUBLICADOS_AUSENTE, ERRO_HOSPEDAGEM_ENTROPIA_INDISPONIVEL,
-    ERRO_PUBLICADO_COLISAO_PORTA, ERRO_PUBLICADO_CONFIRMACAO_SERVICO_OBRIGATORIA,
-    ERRO_PUBLICADO_DOMINIO_EM_USO, ERRO_PUBLICADO_DOMINIO_RESERVADO,
-    ERRO_PUBLICADO_ESTADO_INVALIDO, ERRO_PUBLICADO_HASH_DIVERGENTE,
-    ERRO_PUBLICADO_MODO_EXIGE_AJUDANTE, ERRO_PUBLICADO_NAO_ENCONTRADO,
+    ERRO_PUBLICADO_COLISAO_PORTA, ERRO_PUBLICADO_COLISAO_SLUG,
+    ERRO_PUBLICADO_CONFIRMACAO_SERVICO_OBRIGATORIA, ERRO_PUBLICADO_DOMINIO_EM_USO,
+    ERRO_PUBLICADO_DOMINIO_RESERVADO, ERRO_PUBLICADO_ESTADO_INVALIDO,
+    ERRO_PUBLICADO_HASH_DIVERGENTE, ERRO_PUBLICADO_MODO_EXIGE_AJUDANTE,
+    ERRO_PUBLICADO_NAO_ENCONTRADO, ERRO_PUBLICADO_PORTA_INVALIDA,
     ERRO_PUBLICADO_REPUBLICAR_SO_FOTO, ERRO_PUBLICADO_SENHA_INVALIDA, ERRO_PUBLICADO_SLUG_INVALIDO,
     ErroC4, codificar_base64url_sem_padding, codificar_hex, decodificar_base64url_sem_padding,
     detectar_sinais_m73_completo, eh_hex_minusculo_exato, hmac_sha256, igual_tempo_constante,
@@ -1466,6 +1467,13 @@ fn mapear_erro_sqlx(err: sqlx::Error) -> ErroC4 {
                 "Slug de app inexistente em apps_hospedados e apps_manuais.",
             )
             .com_regra("C4-19.4");
+        }
+        if msg.contains("UNIQUE constraint failed: publicados.slug") {
+            return ErroC4::conflito(
+                ERRO_PUBLICADO_COLISAO_SLUG,
+                "Slug já está em uso por outro publicado.",
+            )
+            .com_regra("C4-27.1");
         }
         if msg.contains("UNIQUE constraint failed: publicados.dominio_proprio") {
             return ErroC4::conflito(
@@ -6734,6 +6742,10 @@ impl RepositorioC4 {
         entrada: &EntradaCriarPublicado,
         agora_unix_s: i64,
     ) -> Result<PublicadoLinha, ErroC4> {
+        let textos = validar_textos_publicado(&TextosPublicado {
+            titulo: Some(entrada.titulo.clone()),
+            descricao: Some(entrada.descricao.clone()),
+        })?;
         validar_flags_visibilidade(
             entrada.visibilidade,
             entrada.permitir_indexacao,
@@ -6750,9 +6762,19 @@ impl RepositorioC4 {
                     .com_regra("C4-29.2"));
                 }
             }
+        } else if let Some(h) = entrada.senha_hash.as_deref()
+            && !h.starts_with("$argon2id$v=19$")
+        {
+            return Err(ErroC4::entrada_invalida(
+                ERRO_PUBLICADO_SENHA_INVALIDA,
+                "senha_hash deve estar no formato Argon2id v19.",
+            )
+            .com_regra("C4-29.2"));
         }
 
-        let ent = entrada.clone();
+        let mut ent = entrada.clone();
+        ent.titulo = textos.titulo.unwrap_or_default();
+        ent.descricao = textos.descricao.unwrap_or_default();
         let linha = em_transacao_imediata(&self.nucleo, move |conn| {
             Box::pin(async move {
                 let doms = carregar_dominios_validados_conn(&mut *conn).await?;
@@ -6778,6 +6800,13 @@ impl RepositorioC4 {
                 let (itens_qtd, tamanho_bytes, memoria_mb, cpu_pct, hibernar, container_nome) =
                     match ent.modo {
                         ModoPublicado::Foto => {
+                            if ent.porta_local.is_some() {
+                                return Err(ErroC4::entrada_invalida(
+                                    ERRO_PUBLICADO_PORTA_INVALIDA,
+                                    "porta_local só vale nos modos docker e porta.",
+                                )
+                                .com_regra("C4-27.2"));
+                            }
                             let total_bytes =
                                 validar_snapshot_foto(&ent.origem_rel, &ent.itens_snapshot_foto)?;
                             let qtd = i64::try_from(ent.itens_snapshot_foto.len()).unwrap_or(0);
@@ -6785,10 +6814,18 @@ impl RepositorioC4 {
                             (qtd, tam, 512i64, 100i64, 0i64, None)
                         }
                         ModoPublicado::Aovivo => {
+                            if ent.porta_local.is_some() {
+                                return Err(ErroC4::entrada_invalida(
+                                    ERRO_PUBLICADO_PORTA_INVALIDA,
+                                    "porta_local só vale nos modos docker e porta.",
+                                )
+                                .com_regra("C4-27.3"));
+                            }
                             validar_origem_aovivo(&ent.origem_rel, &ent.arquivos_permitidos)?;
                             (1i64, 0i64, 512i64, 100i64, 0i64, None)
                         }
                         ModoPublicado::Docker => {
+                            validar_origem_rel_basica(&ent.origem_rel)?;
                             let porta = ent.porta_local.ok_or_else(|| {
                                 ErroC4::entrada_invalida(
                                     ERRO_PUBLICADO_COLISAO_PORTA,
@@ -6821,6 +6858,7 @@ impl RepositorioC4 {
                             )
                         }
                         ModoPublicado::Porta => {
+                            validar_origem_rel_basica(&ent.origem_rel)?;
                             let porta = ent.porta_local.ok_or_else(|| {
                                 ErroC4::entrada_invalida(
                                     ERRO_PUBLICADO_COLISAO_PORTA,
