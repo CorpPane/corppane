@@ -1131,7 +1131,22 @@ pub const SQL_NUCLEO_ORQ_ESTADO_REV: &str = include_str!(concat!(
     arquivo_migracao_orq_estado_rev_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_ORQ_ESTADO_REV_NUCLEO;
+// Tokens gerenciáveis para clientes externos do roteador de IA (`cp_rot_...`, Workers/serviços).
+macro_rules! arquivo_migracao_roteador_externos_nucleo {
+    () => {
+        "128-roteador-clientes-externos.sql"
+    };
+}
+/// Versão (`user_version`) da tabela `roteador_tokens_externos` em `nucleo.db`.
+pub const VERSAO_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO: u32 = 128;
+pub const NOME_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO: &str =
+    arquivo_migracao_roteador_externos_nucleo!();
+pub const SQL_NUCLEO_ROTEADOR_EXTERNOS: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_roteador_externos_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -1203,6 +1218,7 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_PROXIES_PROVEDORES_NUCLEO,
     NOME_MIGRACAO_TROCA_INLINE_NUCLEO,
     NOME_MIGRACAO_ORQ_ESTADO_REV_NUCLEO,
+    NOME_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO,
     NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS,
     NOME_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS,
 ];
@@ -1536,6 +1552,11 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_ORQ_ESTADO_REV_NUCLEO,
         nome: NOME_MIGRACAO_ORQ_ESTADO_REV_NUCLEO,
         sql: SQL_NUCLEO_ORQ_ESTADO_REV,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO,
+        nome: NOME_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO,
+        sql: SQL_NUCLEO_ROTEADOR_EXTERNOS,
     },
 ];
 
@@ -2002,6 +2023,12 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         VERSAO_MIGRACAO_ORQ_ESTADO_REV_NUCLEO,
         "table",
         "orq_estado_rev",
+    ),
+    // Tokens de clientes externos do roteador de IA (128).
+    sentinela(
+        VERSAO_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO,
+        "table",
+        "roteador_tokens_externos",
     ),
 ];
 

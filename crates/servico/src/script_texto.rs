@@ -623,7 +623,7 @@ pub(crate) async fn executar_texto_sem_ferramenta(
             CURSOR_ANTIGRAVITY_TEXTO.fetch_add(1, Ordering::Relaxed) % contas_antigravity.len();
         contas_antigravity.rotate_left(off);
     }
-    if motor.is_none() && (tem_imagem || contas_antigravity.is_empty()) {
+    if motor.is_none() && contas_antigravity.is_empty() {
         return Err(sem_conta(Vec::new()));
     }
 
@@ -683,8 +683,7 @@ pub(crate) async fn executar_texto_sem_ferramenta(
         && req
             .modelo_preferido
             .is_some_and(|m| m.starts_with("claude-"));
-    let tentar_antigravity_primeiro = !tem_imagem
-        && !contas_antigravity.is_empty()
+    let tentar_antigravity_primeiro = !contas_antigravity.is_empty()
         && (req.agente_preferido == PreferenciaAgenteTexto::Antigravity
             || (req.agente_preferido == PreferenciaAgenteTexto::Auto && modelo_eh_antigravity));
 
@@ -701,6 +700,7 @@ pub(crate) async fn executar_texto_sem_ferramenta(
             &contas_antigravity,
             &modelos_antigravity,
             req.pedido,
+            req.imagens,
             prazo,
             prazo_total,
             inicio,
@@ -878,16 +878,17 @@ pub(crate) async fn executar_texto_sem_ferramenta(
         }
     }
 
-    // Reserva só-texto no Antigravity via `revisor.perguntar` quando ainda não tentada.
+    // Reserva no Antigravity via `revisor.perguntar` (texto ou visão ACP) quando ainda não tentada.
     if !tentar_antigravity_primeiro
-        && !tem_imagem
         && !contas_antigravity.is_empty()
+        && req.agente_preferido != PreferenciaAgenteTexto::Claude
         && let Some(resp) = tentar_antigravity_texto(
             srv,
             nucleo.pool_nucleo(),
             &contas_antigravity,
             &modelos_antigravity,
             req.pedido,
+            req.imagens,
             prazo,
             prazo_total,
             inicio,
@@ -1364,6 +1365,7 @@ async fn tentar_antigravity_texto(
     contas_antigravity: &[(String, String)],
     modelos_antigravity: &[&'static str],
     pedido_texto: &str,
+    imagens: &[motor_contrato::contrato::ImagemRevisor],
     prazo: u64,
     prazo_total: Duration,
     inicio: Instant,
@@ -1454,18 +1456,27 @@ async fn tentar_antigravity_texto(
         let contas_restantes = contas_antigravity.len().saturating_sub(idx);
         let prazo_tent = prazo_tentativa_conta(restante, contas_restantes);
         let prazo_cmd_s = prazo_tent.as_secs().clamp(1, PRAZO_MAXIMO_S);
+        let mut payload_cmd = json!({
+            "perfil": perfil_nome,
+            "modelo": modelo,
+            "texto": pedido_texto,
+            "prazo_s": prazo_cmd_s,
+        });
+        if !imagens.is_empty() {
+            payload_cmd["imagens"] = json!(
+                imagens
+                    .iter()
+                    .map(|img| json!({ "mime": img.mime, "dados_b64": img.dados_b64 }))
+                    .collect::<Vec<_>>()
+            );
+        }
         let r = tokio::time::timeout(
             prazo_tent,
             crate::agentes_contas::encaminhar_no(
                 srv,
                 &no_id,
                 "revisor.perguntar",
-                json!({
-                    "perfil": perfil_nome,
-                    "modelo": modelo,
-                    "texto": pedido_texto,
-                    "prazo_s": prazo_cmd_s,
-                }),
+                payload_cmd,
                 Duration::from_secs(prazo_cmd_s.saturating_add(5)),
             ),
         )
@@ -1508,6 +1519,20 @@ async fn tentar_antigravity_texto(
                     atualizar_motivo(motivos, apelido, "resposta_vazia");
                     continue;
                 }
+                let imagens_entregues = usize::try_from(
+                    res["imagens_entregues"].as_u64().unwrap_or(0),
+                )
+                .unwrap_or(0);
+                if imagens_entregues != imagens.len() {
+                    *alguma_outra_falha = true;
+                    util::registrar(&format!(
+                        "texto sem ferramenta ({origem_log}, antigravity): antigravity / {conta_id} \
+                         confirmou {imagens_entregues} de {} imagem(ns); descartando resposta",
+                        imagens.len()
+                    ));
+                    atualizar_motivo(motivos, apelido, "imagem_nao_entregue");
+                    continue;
+                }
                 let tokens_entrada = res["tokens_entrada"].as_u64().unwrap_or(0);
                 let tokens_saida = res["tokens_saida"].as_u64().unwrap_or(0);
                 if tokens_entrada > TETO_TOKENS_ENTRADA || tokens_saida > TETO_TOKENS_SAIDA {
@@ -1523,8 +1548,8 @@ async fn tentar_antigravity_texto(
                 }
                 util::registrar(&format!(
                     "texto sem ferramenta ({origem_log}, antigravity): antigravity / {conta_id} \
-                     ({modelo}), {tokens_entrada} tokens de entrada, {tokens_saida} de saída, \
-                     {duracao_ms} ms"
+                     ({modelo}), {imagens_entregues} imagem(ns), {tokens_entrada} tokens de entrada, \
+                     {tokens_saida} de saída, {duracao_ms} ms"
                 ));
                 return Ok(Some(RespostaTextoSemFerramenta {
                     texto: texto.to_owned(),
@@ -1534,7 +1559,7 @@ async fn tentar_antigravity_texto(
                     tokens_entrada,
                     tokens_saida,
                     duracao_ms,
-                    imagens_entregues: 0,
+                    imagens_entregues,
                 }));
             }
             Ok(Ok(crate::comandos::Resultado::Resposta(v))) => {
@@ -1568,6 +1593,7 @@ async fn tentar_antigravity_texto(
                         *alguma_outra_falha = true;
                         "erro_da_cli"
                     }
+                    "revisor_sem_imagem" => "revisor_sem_imagem",
                     _ => {
                         *alguma_outra_falha = true;
                         "indisponivel"

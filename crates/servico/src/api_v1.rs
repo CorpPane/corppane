@@ -817,6 +817,11 @@ pub const ROTAS: &[(&str, &str)] = &[
     ("GET", "/api/v1/mcp/tokens"),
     ("POST", "/api/v1/mcp/tokens"),
     ("POST", "/api/v1/mcp/tokens/{id}/revogar"),
+    // Roteador externo de IA sem ferramenta (`roteador_externo.rs`): tokens `cp_rot_...` + `/texto`.
+    ("GET", "/api/v1/roteador/tokens"),
+    ("POST", "/api/v1/roteador/tokens"),
+    ("POST", "/api/v1/roteador/tokens/{id}/revogar"),
+    ("POST", "/api/v1/roteador/texto"),
     // Proxies conectados (`proxies_rotas.rs` + `proxies_provedores.rs`): listagem, CRUD, credenciais, exportação, sondas, túneis e provedores.
     ("GET", "/api/v1/conexoes/proxies"),
     ("POST", "/api/v1/conexoes/proxies"),
@@ -1187,6 +1192,7 @@ pub fn rotas() -> Router<Arc<Srv>> {
         .merge(crate::c5_ideias::rotas())
         .merge(crate::nuvem_rotas::rotas())
         .merge(crate::mcp_externo::rotas_api_v1())
+        .merge(crate::roteador_externo::rotas())
         .merge(crate::proxies_rotas::rotas())
         .merge(crate::config_sistema::rotas())
         .merge(crate::filtros_revisao_rotas::rotas())
