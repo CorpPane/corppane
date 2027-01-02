@@ -1666,6 +1666,194 @@ async fn scripts_env_grava_reaprova_e_recusa_segredo() {
     }
 }
 
+/// Regressão (01/01/2027, incidente `so-melhores-tech` / `so-publicados-indice`):
+/// `scripts env`, `scripts chaves` e `scripts aprovar` nunca podem religar um item pausado
+/// manualmente (`agenda_itens.ligada = 0, suspensa_por = 'manual'`), seja vinculado a `rotinas_so`
+/// com `rotinas_so.ligada = 0` ou script autônomo (`rotina_so_id IS NULL`).
+#[tokio::test]
+async fn scripts_env_chaves_e_aprovar_preservam_item_pausado_manualmente() {
+    let amb = ambiente().await;
+    let pool = amb.srv.banco.pool_nucleo();
+    let agora_s = util::agora_unix();
+    let depois = agora_s + 10;
+    chave_no_cofre(&amb, ADM, "GH_TOKEN", "ghp-pausa-teste-0101").await;
+
+    // 1) Item vinculado a `rotinas_so` pausada (`rotinas_so.ligada = 0`, `agenda_itens.ligada = 0`,
+    //    `suspensa_por = 'manual'`, já aprovado antes da pausa): reproduz o lote `CORPPANE_AREA_V2`.
+    let id_rso = "migrs_pausa_rso_01";
+    let _ = semear_importado(&amb, id_rso, "script", 1, true, Some(depois)).await;
+    let r = operar(
+        &amb,
+        &opcoes(&amb, &["scripts", "aprovar"], ADM, &["--item", id_rso]),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+
+    let rso_id: i64 = sqlx::query_scalar(
+        "INSERT INTO rotinas_so (email, slug, nome, descricao, cron, ligada, area_trabalho, criado_em, atualizado_em) \
+         VALUES (?1, 'so-melhores-tech-teste', 'Melhores Tech', 'teste', '7 12 * * *', 1, 'trabalho', ?2, ?2) \
+         RETURNING id",
+    )
+    .bind(ADM)
+    .bind(agora_s * 1000)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE agenda_itens SET dono_motor = 'novo', rotina_so_id = ?1 WHERE id = ?2",
+    )
+    .bind(rso_id)
+    .bind(id_rso)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Pausa manual via `pausar_ou_ligar_item(false)` (mesmo caminho da dúvida #103555 / tela).
+    let nucleo = amb.srv.nucleo().unwrap().clone();
+    let it_antes = nucleo.c6.obter_item(id_rso).await.unwrap().unwrap();
+    let (_, mudou) = nucleo
+        .c6
+        .pausar_ou_ligar_item(
+            id_rso,
+            &it_antes.etag,
+            false,
+            ADM,
+            "agenda",
+            "",
+            agora_s + 1,
+        )
+        .await
+        .unwrap();
+    assert!(mudou);
+    assert_eq!(estado_c6(pool, id_rso, rso_id).await, (0, "manual".to_owned(), 0, 0));
+
+    // Adiciona e remove `CORPPANE_AREA_V2` via `scripts env`: selo atualiza, pausa permanece intacta.
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["scripts", "env"],
+            ADM,
+            &["--item", id_rso, "--env", "CORPPANE_AREA_V2=1"],
+        ),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(estado_aprov(&amb, id_rso).await.0, "aprovado");
+    assert_eq!(
+        estado_c6(pool, id_rso, rso_id).await,
+        (0, "manual".to_owned(), 0, 0),
+        "scripts env (--env) não pode religar rotina pausada"
+    );
+
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["scripts", "env"],
+            ADM,
+            &["--item", id_rso, "--remover", "CORPPANE_AREA_V2"],
+        ),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(estado_aprov(&amb, id_rso).await.0, "aprovado");
+    assert_eq!(
+        estado_c6(pool, id_rso, rso_id).await,
+        (0, "manual".to_owned(), 0, 0),
+        "scripts env (--remover) não pode religar rotina pausada"
+    );
+
+    // `scripts chaves` no mesmo item pausado também preserva pausa.
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["scripts", "chaves"],
+            ADM,
+            &["--item", id_rso, "--chaves", "GH_TOKEN"],
+        ),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(estado_aprov(&amb, id_rso).await.0, "aprovado");
+    assert_eq!(
+        estado_c6(pool, id_rso, rso_id).await,
+        (0, "manual".to_owned(), 0, 0),
+        "scripts chaves não pode religar rotina pausada"
+    );
+
+    // 2) Script autônomo (`rotina_so_id IS NULL`) pausado manualmente via `pausar_ou_ligar_item`:
+    //    `scripts env` e `scripts chaves` mantêm `ligada = 0, suspensa_por = 'manual'`.
+    let id_solo = "migrs_pausa_solo_02";
+    let _ = semear_importado(&amb, id_solo, "script", 1, true, Some(depois)).await;
+    let it_solo = nucleo.c6.obter_item(id_solo).await.unwrap().unwrap();
+    let _ = nucleo
+        .c6
+        .pausar_ou_ligar_item(
+            id_solo,
+            &it_solo.etag,
+            false,
+            ADM,
+            "agenda",
+            "",
+            agora_s + 2,
+        )
+        .await
+        .unwrap();
+    let r = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["scripts", "env"],
+            ADM,
+            &["--item", id_solo, "--env", "MODO=teste"],
+        ),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    let (lig_solo, susp_solo): (i64, String) =
+        sqlx::query_as("SELECT ligada, suspensa_por FROM agenda_itens WHERE id = ?1")
+            .bind(id_solo)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!((lig_solo, susp_solo.as_str()), (0, "manual"));
+
+    // 3) `scripts aprovar` em item importado já pausado manualmente (`pendente_n3` + `manual`):
+    //    aprova o selo sem religar o item.
+    let id_ap = "migrs_pausa_aprov_03";
+    let _ = semear_importado(&amb, id_ap, "script", 1, true, Some(depois)).await;
+    let it_ap = nucleo.c6.obter_item(id_ap).await.unwrap().unwrap();
+    let _ = nucleo
+        .c6
+        .pausar_ou_ligar_item(
+            id_ap,
+            &it_ap.etag,
+            false,
+            ADM,
+            "agenda",
+            "",
+            agora_s + 3,
+        )
+        .await
+        .unwrap();
+    let r = operar(
+        &amb,
+        &opcoes(&amb, &["scripts", "aprovar"], ADM, &["--item", id_ap]),
+    )
+    .await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(estado_aprov(&amb, id_ap).await.0, "aprovado");
+    let (lig_ap, susp_ap): (i64, String) =
+        sqlx::query_as("SELECT ligada, suspensa_por FROM agenda_itens WHERE id = ?1")
+            .bind(id_ap)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!((lig_ap, susp_ap.as_str()), (0, "manual"));
+}
+
 /// Cofre local (`local_hkdf`) do escopo, como a tela cria.
 async fn cofre_local(amb: &Ambiente, dono: &str, escopo_time: bool) -> String {
     use nucleo_arquivos_eventos::c5::arquivos_e_previas::ContextoAutorizacaoC5;
@@ -6152,4 +6340,64 @@ async fn operador_fila_soltar_e_duvida_descartar() {
         lido_em.is_some(),
         "aviso fiscal-acao-{duv_id} deve ser marcado como lido ao descartar"
     );
+}
+
+#[tokio::test]
+async fn operar_roteador_token_criar_imagens_listar_e_revogar() {
+    let amb = ambiente().await;
+    let op_bool = opcoes(
+        &amb,
+        &["roteador-token", "criar"],
+        "adm@exemplo.com",
+        &["--nome", "diretorios", "--imagens", "--concorrencia", "4", "--limite-hora", "240"],
+    );
+    assert_eq!(op_bool.dados.get("imagens"), Some(&Value::Bool(true)));
+    assert_eq!(op_bool.dados.get("concorrencia"), Some(&Value::String("4".to_owned())));
+    assert_eq!(op_bool.dados.get("limite_hora"), Some(&Value::String("240".to_owned())));
+
+    let op_false = opcoes(
+        &amb,
+        &["roteador-token", "criar"],
+        "adm@exemplo.com",
+        &["--nome", "so-texto", "--imagens", "false"],
+    );
+    assert_eq!(op_false.dados.get("imagens"), Some(&Value::Bool(false)));
+
+    let r_ens = operar(
+        &amb,
+        &opcoes(
+            &amb,
+            &["roteador-token", "criar"],
+            "adm@exemplo.com",
+            &["--nome", "diretorios", "--imagens", "--concorrencia", "4", "--limite-hora", "240", "--ensaiar"],
+        ),
+    )
+    .await;
+    assert_eq!(r_ens["ok"], true, "{r_ens}");
+    assert_eq!(r_ens["resultado"]["ensaio"], true);
+    assert_eq!(r_ens["resultado"]["permite_imagens"], true);
+    assert_eq!(r_ens["resultado"]["max_concorrencia"], 4);
+    assert_eq!(r_ens["resultado"]["max_chamadas_hora"], 240);
+    assert_eq!(contar(&amb.srv, "SELECT COUNT(*) FROM roteador_tokens_externos").await, 0);
+
+    let r_criar = operar(&amb, &op_bool).await;
+    assert_eq!(r_criar["ok"], true, "{r_criar}");
+    assert!(r_criar["resultado"]["token"].as_str().unwrap_or_default().starts_with("cp_rot_"), "{r_criar}");
+    assert_eq!(r_criar["resultado"]["registro"]["permite_imagens"], true);
+    assert_eq!(r_criar["resultado"]["registro"]["max_concorrencia"], 4);
+    assert_eq!(r_criar["resultado"]["registro"]["max_chamadas_hora"], 240);
+    let tid = r_criar["resultado"]["registro"]["id"].as_str().unwrap().to_owned();
+
+    let r_listar = operar(&amb, &opcoes(&amb, &["roteador-token", "listar"], "adm@exemplo.com", &[])).await;
+    assert_eq!(r_listar["ok"], true, "{r_listar}");
+    let lista = r_listar["resultado"]["tokens"].as_array().unwrap();
+    assert_eq!(lista.len(), 1);
+    assert_eq!(lista[0]["id"], tid);
+    assert_eq!(lista[0]["permite_imagens"], true);
+
+    let r_rev = operar(&amb, &opcoes(&amb, &["roteador-token", "revogar"], "adm@exemplo.com", &["--id", &tid])).await;
+    assert_eq!(r_rev["ok"], true, "{r_rev}");
+    assert_eq!(r_rev["resultado"]["id"], tid);
+    assert_eq!(r_rev["resultado"]["ja_revogado"], false);
+    assert!(r_rev["resultado"]["revogado_em"].as_i64().unwrap_or(0) > 0, "{r_rev}");
 }

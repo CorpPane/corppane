@@ -27340,10 +27340,15 @@
                     "type": "string"
                   },
                   "titulo": {
-                    "type": "string"
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80,
+                    "description": "Aparado nas pontas; sem controle nem invisível (M-73)."
                   },
                   "descricao": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 300,
+                    "description": "Aparada nas pontas; sem controle nem invisível (M-73)."
                   },
                   "modo": {
                     "enum": [
@@ -49190,6 +49195,12 @@
                   },
                   "espera_ms": {
                     "type": "integer"
+                  },
+                  "muse_detectado": {
+                    "type": "boolean"
+                  },
+                  "ajuda_limpa_em": {
+                    "type": "integer"
                   }
                 },
                 "additionalProperties": false
@@ -54963,20 +54974,38 @@
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                  "dry_run": { "type": "boolean" },
-                  "todos": { "type": "boolean" },
-                  "min_idade_horas": { "type": "integer", "minimum": 0, "maximum": 8760 },
-                  "servidor_id": { "type": "string" },
-                  "area": { "type": "string" }
+                  "dry_run": {
+                    "type": "boolean"
+                  },
+                  "todos": {
+                    "type": "boolean"
+                  },
+                  "min_idade_horas": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 8760
+                  },
+                  "servidor_id": {
+                    "type": "string"
+                  },
+                  "area": {
+                    "type": "string"
+                  }
                 }
               }
             }
           }
         },
         "responses": {
-          "200": { "description": "Prévia ou resultado da limpeza em lote" },
-          "400": { "description": "Corpo inválido" },
-          "403": { "description": "Credencial sem permissão humana ou somente leitura" }
+          "200": {
+            "description": "Prévia ou resultado da limpeza em lote"
+          },
+          "400": {
+            "description": "Corpo inválido"
+          },
+          "403": {
+            "description": "Credencial sem permissão humana ou somente leitura"
+          }
         }
       }
     },
@@ -81328,6 +81357,773 @@
             }
           },
           "500": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/roteador/texto": {
+      "post": {
+        "summary": "Inferência sem ferramenta (texto e imagens base64 opcionais) para clientes externos via Bearer cp_rot_...",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "pedido"
+                ],
+                "properties": {
+                  "pedido": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 524288
+                  },
+                  "prazo_s": {
+                    "type": "integer",
+                    "minimum": 10,
+                    "maximum": 600
+                  },
+                  "agente": {
+                    "type": "string",
+                    "enum": [
+                      "auto",
+                      "antigravity",
+                      "claude"
+                    ]
+                  },
+                  "modelo": {
+                    "type": "string"
+                  },
+                  "imagens": {
+                    "type": "array",
+                    "maxItems": 5,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "dados_b64"
+                      ],
+                      "properties": {
+                        "mime": {
+                          "type": "string"
+                        },
+                        "dados_b64": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Resposta do modelo",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "cliente": {
+                      "type": "string"
+                    },
+                    "texto": {
+                      "type": "string"
+                    },
+                    "agente": {
+                      "type": "string"
+                    },
+                    "conta": {
+                      "type": "string"
+                    },
+                    "modelo": {
+                      "type": "string"
+                    },
+                    "tokens_entrada": {
+                      "type": "integer"
+                    },
+                    "tokens_saida": {
+                      "type": "integer"
+                    },
+                    "duracao_ms": {
+                      "type": "integer"
+                    },
+                    "imagens_entregues": {
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "cliente",
+                    "texto",
+                    "agente",
+                    "conta",
+                    "modelo",
+                    "tokens_entrada",
+                    "tokens_saida",
+                    "duracao_ms",
+                    "imagens_entregues"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "entrada.invalida",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "roteador.imagens_nao_permitidas",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "pedido.grande_demais",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "texto.teto_custo",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "roteador.limite",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "texto.falhou",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "texto.sem_conta",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "texto.prazo",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/roteador/tokens": {
+      "get": {
+        "summary": "Lista metadados dos tokens do roteador externo de IA do titular (nunca expõe hash ou segredo)",
+        "responses": {
+          "200": {
+            "description": "Lista de tokens do roteador externo",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "endpoint": {
+                      "type": "string"
+                    },
+                    "tokens": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "endpoint",
+                    "tokens"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Cria um token gerenciável (cp_rot_...) para cliente externo chamar POST /api/v1/roteador/texto",
+        "parameters": [
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "nome"
+                ],
+                "properties": {
+                  "nome": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80
+                  },
+                  "permite_imagens": {
+                    "type": "boolean"
+                  },
+                  "max_concorrencia": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 8
+                  },
+                  "max_chamadas_hora": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2000
+                  },
+                  "expira_em": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Token criado (segredo retornado apenas uma vez)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "endpoint": {
+                      "type": "string"
+                    },
+                    "token": {
+                      "type": "string"
+                    },
+                    "registro": {
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "endpoint",
+                    "token",
+                    "registro"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "entrada.invalida",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "recurso.nao_encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/roteador/tokens/{id}/revogar": {
+      "post": {
+        "summary": "Revoga permanentemente um token do roteador externo de IA",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Token revogado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "const": true
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "revogado_em": {
+                      "type": "integer"
+                    },
+                    "ja_revogado": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "id",
+                    "revogado_em",
+                    "ja_revogado"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "entrada.invalida",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "acesso.nao_autenticado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "acesso.proibido",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "recurso.nao_encontrado",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "servidor.indisponivel",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/agenda/tarefas/{id}/acao": {
+      "post": {
+        "summary": "N3-B Agenda: executa ação direta em tarefa da área (concluir, reabrir, aprovar, negar, bloquear, dono ou mover)",
+        "x-fatia": "I-2k",
+        "x-arquivo": "crates/servico/src/c6_agenda.rs",
+        "x-quem": "login (pessoa fora de so_apps com escrita na área)",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9-]{3,64}$"
+            }
+          },
+          {
+            "name": "area",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Identificador da área (opcional; reserva de corpo.area)"
+          },
+          {
+            "name": "X-Nucleo-Acao",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "acao"
+                ],
+                "properties": {
+                  "acao": {
+                    "type": "string",
+                    "enum": [
+                      "concluir",
+                      "reabrir",
+                      "aprovar",
+                      "negar",
+                      "bloquear",
+                      "dono",
+                      "mover"
+                    ]
+                  },
+                  "area": {
+                    "type": "string"
+                  },
+                  "motivo": {
+                    "type": "string",
+                    "maxLength": 4000
+                  },
+                  "nota": {
+                    "type": "string",
+                    "maxLength": 4000
+                  },
+                  "condicao": {
+                    "type": "string",
+                    "maxLength": 1000
+                  },
+                  "evidencia": {
+                    "type": "string",
+                    "maxLength": 4000
+                  },
+                  "dono": {
+                    "type": "string",
+                    "maxLength": 81
+                  },
+                  "para": {
+                    "type": "string",
+                    "enum": [
+                      "prontas",
+                      "bloqueadas",
+                      "concluidas"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Ação aplicada na fila de tarefas da área",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok",
+                    "acao",
+                    "pedido_id",
+                    "tarefa_id",
+                    "area",
+                    "status",
+                    "status_anterior"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    },
+                    "acao": {
+                      "type": "string",
+                      "enum": [
+                        "concluir",
+                        "reabrir",
+                        "aprovar",
+                        "negar",
+                        "bloquear",
+                        "dono",
+                        "mover"
+                      ]
+                    },
+                    "pedido_id": {
+                      "type": "string"
+                    },
+                    "tarefa_id": {
+                      "type": "string"
+                    },
+                    "area": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "em-andamento",
+                        "retomar",
+                        "prontas",
+                        "bloqueadas",
+                        "concluidas"
+                      ]
+                    },
+                    "status_anterior": {
+                      "type": "string",
+                      "enum": [
+                        "em-andamento",
+                        "retomar",
+                        "prontas",
+                        "bloqueadas",
+                        "concluidas"
+                      ]
+                    },
+                    "owner": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Erro no formato único S-44",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Erro"
+                }
+              }
+            }
+          },
+          "503": {
             "description": "Erro no formato único S-44",
             "content": {
               "application/json": {

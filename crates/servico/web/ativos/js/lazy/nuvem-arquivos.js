@@ -397,18 +397,18 @@ export class PainelNuvemArquivos {
         : null;
 
       return h('tr', { 'data-nuvem-destino': txt(dest.id) },
-        h('td', h('strong', seguro(dest.nome)), h('div.apoio.nuvem-caminho', seguro(detalhe))),
-        h('td', h('span.selo.nuvem-selo', rotuloProvedor(dest.provedor))),
-        h('td', h('span.mono', seguro(dest.cofre_ref || 'No Cofre'))),
-        h('td', dest.area_id ? h('span.mono', seguro(dest.area_id)) : h('span.apoio', 'Global')),
-        h('td', seloEstado(dest.ativo === false ? 'desligado' : 'ativo')),
-        h('td', h('div.nuvem-acoes-cel', btTestar, btIndexar, btRemover)),
+        h('td.nuvem-td-princ', { 'data-label': 'Destino' }, h('strong', seguro(dest.nome)), h('div.apoio.nuvem-caminho', seguro(detalhe))),
+        h('td', { 'data-label': 'Provedor' }, h('span.selo.nuvem-selo', rotuloProvedor(dest.provedor))),
+        h('td', { 'data-label': 'Chave no Cofre' }, h('span.mono', seguro(dest.cofre_ref || 'No Cofre'))),
+        h('td', { 'data-label': 'Escopo' }, dest.area_id ? h('span.mono', seguro(dest.area_id)) : h('span.apoio', 'Global')),
+        h('td', { 'data-label': 'Estado' }, seloEstado(dest.ativo === false ? 'desligado' : 'ativo')),
+        h('td.nuvem-td-acoes', { 'data-label': 'Ações' }, h('div.nuvem-acoes-cel', btTestar, btIndexar, btRemover)),
       );
     });
 
     return h('div.nuvem-painel',
       cab,
-      tabela('Destinos de nuvem', ['Destino', 'Provedor', 'Chave no Cofre', 'Escopo', 'Estado', 'Ações'], linhas),
+      h('div.nuvem-tab-wrap.nuvem-tab-cards', tabela('Destinos de nuvem', ['Destino', 'Provedor', 'Chave no Cofre', 'Escopo', 'Estado', 'Ações'], linhas)),
     );
   }
 
@@ -461,12 +461,12 @@ export class PainelNuvemArquivos {
         aoConcluir: () => this.rec.carregar(true),
       }));
       return h('tr', { 'data-nuvem-vinculo': txt(v.id) },
-        h('td', h('span.nuvem-caminho', seguro(v.caminho_rel))),
-        h('td', h('span.selo', v.origem === 'drive' ? 'Drive' : 'Área')),
-        h('td', selo),
-        h('td.num', bytesCurto(v.tamanho_bytes)),
-        h('td', quando(v.sincronizado_em || v.ultimo_sync_em)),
-        h('td', h('div.nuvem-acoes-cel', btTrazer, btDesv)),
+        h('td.nuvem-td-princ', { 'data-label': 'Caminho' }, h('span.nuvem-caminho', seguro(v.caminho_rel))),
+        h('td', { 'data-label': 'Origem' }, h('span.selo', v.origem === 'drive' ? 'Drive' : 'Área')),
+        h('td', { 'data-label': 'Estado' }, selo),
+        h('td.num', { 'data-label': 'Tamanho' }, bytesCurto(v.tamanho_bytes)),
+        h('td', { 'data-label': 'Último sync' }, quando(v.sincronizado_em || v.ultimo_sync_em)),
+        h('td.nuvem-td-acoes', { 'data-label': 'Ações' }, h('div.nuvem-acoes-cel', btTrazer, btDesv)),
       );
     });
 
@@ -477,7 +477,7 @@ export class PainelNuvemArquivos {
         botao('Atualizar', { classe: 'fantasma pequeno', icone: 'recarregar' }, () => this.rec.carregar(true)),
       ),
       filtros,
-      tabela('Vínculos na nuvem', ['Caminho', 'Origem', 'Estado', 'Tamanho', 'Último sync', 'Ações'], linhas),
+      h('div.nuvem-tab-wrap.nuvem-tab-cards', tabela('Vínculos na nuvem', ['Caminho', 'Origem', 'Estado', 'Tamanho', 'Último sync', 'Ações'], linhas)),
     );
   }
 
@@ -517,30 +517,30 @@ export class PainelNuvemArquivos {
         ? botao('Remover', { classe: 'fantasma pequeno perigo', 'data-acao': 'nuvem-remover-politica' }, () => this.removerPolitica(d.area, p))
         : null;
       return h('tr', { 'data-nuvem-politica': txt(p.id) },
-        h('td', h('span.nuvem-caminho', seguro(p.prefixo_caminho || '(toda a área)'))),
-        h('td', seguro(dest ? dest.nome : p.destino_id)),
-        h('td', h('span.selo', p.modo === 'descarregar' ? 'Arquivar (liberar disco)' : 'Copiar (manter local)')),
-        h('td.num', `${Number(p.dias_inativo) || 0}d · ≥ ${bytesCurto(p.tamanho_min_bytes)}`),
-        h('td', seloEstado(est)),
-        h('td', h('div.nuvem-acoes-cel', btPausar, btRem)),
+        h('td.nuvem-td-princ', { 'data-label': 'Prefixo' }, h('span.nuvem-caminho', seguro(p.prefixo_caminho || '(toda a área)'))),
+        h('td', { 'data-label': 'Destino' }, seguro(dest ? dest.nome : p.destino_id)),
+        h('td', { 'data-label': 'Modo' }, h('span.selo', p.modo === 'descarregar' ? 'Arquivar (liberar disco)' : 'Copiar (manter local)')),
+        h('td.num', { 'data-label': 'Critério' }, `${Number(p.dias_inativo) || 0}d · ≥ ${bytesCurto(p.tamanho_min_bytes)}`),
+        h('td', { 'data-label': 'Estado' }, seloEstado(est)),
+        h('td.nuvem-td-acoes', { 'data-label': 'Ações' }, h('div.nuvem-acoes-cel', btPausar, btRem)),
       );
     });
 
     return h('div.nuvem-painel',
       cab,
-      tabela('Políticas de nuvem', ['Prefixo', 'Destino', 'Modo', 'Critério', 'Estado', 'Ações'], linhas),
+      h('div.nuvem-tab-wrap.nuvem-tab-cards', tabela('Políticas de nuvem', ['Prefixo', 'Destino', 'Modo', 'Critério', 'Estado', 'Ações'], linhas)),
     );
   }
 
   secaoTrabalhos(d) {
     const trabs = lista(d.trabalhos);
     const linhas = trabs.map((t) => h('tr', { 'data-nuvem-trabalho': txt(t.id) },
-      h('td', h('span.selo', txt(t.tipo))),
-      h('td', h('span.nuvem-caminho', seguro(t.caminho_rel || '—'))),
-      h('td', seloEstado(t.estado === 'concluido' ? 'ok' : t.estado === 'rodando' ? 'publicando' : t.estado)),
-      h('td.num', bytesCurto(t.bytes_feitos)),
-      h('td', quando(t.criado_em)),
-      h('td', (t.motivo_erro || t.erro) ? h('span.apoio', seguro(t.motivo_erro || t.erro)) : h('span.apoio', '—')),
+      h('td', { 'data-label': 'Tipo' }, h('span.selo', txt(t.tipo))),
+      h('td.nuvem-td-princ', { 'data-label': 'Caminho' }, h('span.nuvem-caminho', seguro(t.caminho_rel || '—'))),
+      h('td', { 'data-label': 'Estado', 'data-nuvem-job-estado': txt(t.estado) }, seloEstado(t.estado === 'concluido' ? 'ok' : t.estado === 'rodando' ? 'publicando' : t.estado)),
+      h('td.num', { 'data-label': 'Bytes' }, bytesCurto(t.bytes_feitos)),
+      h('td', { 'data-label': 'Quando' }, quando(t.criado_em)),
+      h('td', { 'data-label': 'Observação' }, (t.motivo_erro || t.erro) ? h('span.apoio', seguro(t.motivo_erro || t.erro)) : h('span.apoio', '—')),
     ));
     return h('div.nuvem-painel',
       cabSecao(
@@ -548,7 +548,7 @@ export class PainelNuvemArquivos {
         'Acompanhe envios, arquivamentos, hidratações e indexações recentes desta área.',
         botao('Atualizar', { classe: 'fantasma pequeno', icone: 'recarregar' }, () => this.rec.carregar(true)),
       ),
-      tabela('Transferências de nuvem', ['Tipo', 'Caminho', 'Estado', 'Bytes', 'Quando', 'Observação'], linhas),
+      h('div.nuvem-tab-wrap.nuvem-tab-cards', tabela('Transferências de nuvem', ['Tipo', 'Caminho', 'Estado', 'Bytes', 'Quando', 'Observação'], linhas)),
     );
   }
 

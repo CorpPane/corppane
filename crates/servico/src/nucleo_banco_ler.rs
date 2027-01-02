@@ -28,6 +28,8 @@ const TABELAS_BLOQUEADAS: &[&str] = &[
     "webauthn",
     "sessoes_http",
     "mcp_externo_tokens",
+    "mcp_tokens_externos",
+    "roteador_tokens_externos",
     "agentes_contas_logins",
     "auth_passkeys",
     "auth_sessoes",

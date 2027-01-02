@@ -10,7 +10,7 @@
 
 import { h, limpar, icone } from '../dom.js';
 import { revelarEm } from '../revelar.js';
-import { tipoVisual } from '../ferramenta.js';
+import { tipoVisual } from './ferramenta.js';
 import { txt } from '../util.js';
 import { ehFerramentaNavegador } from './browser-cartao.js';
 

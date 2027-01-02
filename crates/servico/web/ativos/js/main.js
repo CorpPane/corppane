@@ -16,10 +16,9 @@ import { recarregarPendentes } from './permissao.js';
 import { Conversa, blocoErro } from './conversa.js';
 import { resolverRaizSessaoId } from './multiAgente.js';
 import { VistaCaixa } from './caixa.js';
-import { VistaConversas, VistaPorTi, cartaoDaOrigem, camposConta } from './vistas.js';
+import { cartaoDaOrigem, camposConta } from './vistas.js';
 import { Sidebar } from './sidebar.js';
 import { GerenciadorAbas, ROTULOS_VISTAS, validarOrigemAppIsolado } from './abas.js';
-import { PainelLateral } from './painelLateral.js';
 import { confirmar, avisar } from './dialogos.js';
 let menuCtxMod = null;
 const garantirMenuContexto = async () => (menuCtxMod ||= await imp(import('./lazy/menuContexto.js')));
@@ -96,10 +95,23 @@ function aplicarTema(pref) {
   repintarTodos();
 }
 
+function trocarVistaSuave(fn) {
+  const reduz = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (!reduz && typeof document !== 'undefined' && typeof document.startViewTransition === 'function') {
+    let rodou = false;
+    try {
+      return document.startViewTransition(() => { rodou = true; fn(); });
+    } catch {
+      if (rodou) return undefined;
+    }
+  }
+  return fn();
+}
+
 function definirPreferenciaTema(pref) {
   if (pref === 'claro' || pref === 'escuro') salvarPref('portal.tema', pref);
   else removerPref('portal.tema');
-  aplicarTema(pref);
+  trocarVistaSuave(() => aplicarTema(pref));
 }
 
 function alternarTemaClaroEscuro() {
@@ -151,15 +163,40 @@ function mostrarAcesso(mensagem) {
   const caixa = abrirTelaAcesso();
   const alerta = h('div.alerta', { role: 'alert', hidden: !mensagem }, mensagem || '');
   const { pessoa, senha } = camposConta();
+  senha.id = 'acesso-senha';
+  const btOlho = botao('', {
+    classe: 'fantasma pequeno icone acesso-olho',
+    icone: 'olho',
+    rotuloAria: 'Mostrar senha',
+    'aria-pressed': 'false',
+    title: 'Mostrar senha',
+    'data-acao': 'acesso-olho',
+  }, () => {
+    const ver = (senha.type || senha.getAttribute('type')) === 'password';
+    const tipo = ver ? 'text' : 'password';
+    senha.type = tipo;
+    senha.setAttribute('type', tipo);
+    btOlho.setAttribute('aria-pressed', ver ? 'true' : 'false');
+    btOlho.setAttribute('aria-label', ver ? 'Ocultar senha' : 'Mostrar senha');
+    btOlho.setAttribute('title', ver ? 'Ocultar senha' : 'Mostrar senha');
+  });
   const btEntrar = botao('Entrar', { classe: 'primario', tipo: 'submit' });
   const form = h('form.form-grade', { 'aria-label': 'Entrar com conta' },
     h('label.rotulo', 'Pessoa', pessoa),
-    h('label.rotulo', 'Senha', senha),
+    h('div.acesso-senha', h('label.rotulo', { for: 'acesso-senha' }, 'Senha'), h('div.acesso-campo-senha', senha, btOlho)),
     btEntrar,
   );
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
-    (await imp(import('./lazy/login-dois-passos.js')))?.entrar(form, alerta, pessoa, senha, btEntrar, iniciarSessaoWeb);
+    btEntrar.setAttribute('aria-busy', 'true');
+    btEntrar.disabled = true;
+    try {
+      const m = await imp(import('./lazy/login-dois-passos.js'));
+      if (m) await m.entrar(form, alerta, pessoa, senha, btEntrar, iniciarSessaoWeb);
+    } finally {
+      btEntrar.removeAttribute('aria-busy');
+      btEntrar.disabled = false;
+    }
   });
   const token = h('input.campo', { name: 'token', type: 'password', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Token de acesso' });
   const btToken = botao('Usar token', { tipo: 'submit' });
@@ -185,11 +222,11 @@ function mostrarAcesso(mensagem) {
   });
   limpar(caixa, h('section.cartao.acesso-caixa', { 'aria-labelledby': 'acesso-tit' },
     h('span.marca', h('img.marca-simbolo', { src: ICONE, alt: '', width: '30', height: '30' }), h('span.marca-nome', PRODUTO)),
-    h('h1', { id: 'acesso-tit' }, 'Acesso requerido'),
-    h('p.texto-2', 'Entre com sua conta para acompanhar seus pedidos, permissões e máquinas.'),
+    h('h1', { id: 'acesso-tit' }, `Entrar no ${PRODUTO}`),
+    h('p.texto-2', 'Entre para acompanhar pedidos, permissões e máquinas.'),
     alerta,
     form,
-    h('details', h('summary', 'Entrar com token de acesso (desenvolvimento)'), formToken),
+    h('details.acesso-tec', h('summary', 'Acesso técnico'), formToken),
   ));
   pessoa.focus();
 }
@@ -409,15 +446,20 @@ async function carregarOrqEstado() {
   if (orqVoo === ger) return void (orqP = 1);
   clearTimeout(orqAg); orqVoo = ger; orqP = 0;
   try {
-    const { dados } = await api.orqEstado(area, '', '', sinalAreaAtual());
+    const r = await api.orqEstado(area, '', '', sinalAreaAtual());
+    const { dados } = r;
     if (!aindaValido(ger, area)) return;
 
     if (dados === estado.orqEstado && dados.duvidas === estado.orqDuvidas && estado.orqDisponivel) return;
+    const mudou = r.mudou instanceof Set ? r.mudou : new Set(Object.keys(dados || {}));
+    try { Object.defineProperty(dados, 'mudou', { value: mudou, configurable: true, enumerable: false }); } catch {}
     estado.orqEstado = dados;
+    estado.orqMudou = mudou;
     estado.orqDisponivel = true;
     estado.orqDuvidas = Array.isArray(dados.duvidas) ? dados.duvidas : [];
     estado.orqAvisos = Array.isArray(dados.avisos) ? dados.avisos : [];
     emitir('orq-estado', dados);
+    emitir('orq-delta', { dados, mudou });
     emitir('contador', contarPendentes());
   } catch (e) {
     if (e?.name === 'AbortError' || !aindaValido(ger, area)) return;
@@ -747,6 +789,8 @@ async function garantirVistaLazy(chave) {
       aoAbrirApp: abrirApp,
       aoNovoPedido: (texto) => abrirPedidoNaCaixa(texto),
       aoNovaSessao: (_el, no) => abrirDialogoNovaSessao(no),
+      aoRecarregarSessoes: () => carregarSessoes(),
+      aoRecarregarPorTi: () => Promise.allSettled([recarregarPendentes(), carregarOrqEstado()]),
       obterAbas: () => abas,
       aoSair: () => sair(),
       aoMudarTema: (pref) => definirPreferenciaTema(pref),
@@ -1004,16 +1048,18 @@ async function ativarVistaNaAba(aba, _painel = null, push = true) {
   }
 
   if (v === 'caixa' && vistas && vistas.caixa) vistas.caixa.render();
-  else if (v === 'porti' && vistas && vistas.porti) vistas.porti.definirSubvista(aba.subvista || vistas.porti.subvista);
-  else if (v === 'conversas' && vistas && vistas.conversas) {
-    if (aba.subvista) {
-      vistas.conversas.definirSubvista(aba.subvista);
-      aba.subvista = null;
-    } else vistas.conversas.render();
-  } else {
+  else {
     const inst = await garantirVistaLazy(v);
     if (inst) {
-      if (v === 'arquivos' && typeof inst.carregarPasta === 'function' && inst.estadoRaiz === 'ocioso') inst.carregarPasta('', false);
+      if (v === 'porti') {
+        if (porTiN3a && !inst.n3a) await import('./lazy/n3a-porti.js').then((m) => m.ligar(inst), () => {});
+        inst.definirSubvista(aba.subvista || inst.subvista);
+      } else if (v === 'conversas') {
+        if (aba.subvista) {
+          inst.definirSubvista(aba.subvista);
+          aba.subvista = null;
+        } else inst.render();
+      } else if (v === 'arquivos' && typeof inst.carregarPasta === 'function' && inst.estadoRaiz === 'ocioso') inst.carregarPasta('', false);
       else if (aba.subvista && typeof inst.definirSubvista === 'function') inst.definirSubvista(aba.subvista);
       else if (aba.subvista && typeof inst.definirSecao === 'function') inst.definirSecao(aba.subvista);
       else if (typeof inst.render === 'function') inst.render();
@@ -1194,7 +1240,10 @@ async function encerrarSessaoPorId(sessaoId) {
 
 function recarregarVista(vista) {
   if (vista === 'caixa' || vista === 'conversas') carregarSessoes();
-  else if (vista === 'porti' && vistas) vistas.porti.atualizar();
+  else if (vista === 'porti') {
+    if (vistas && vistas.porti) vistas.porti.atualizar();
+    else Promise.allSettled([recarregarPendentes(), carregarOrqEstado()]);
+  }
   else if (vista === 'conexoes') carregarNos();
   else if (vista === 'apps') carregarApps();
   else if (['subir', 'equipe', 'agenda', 'conhecimento'].includes(vista)) carregarOrqEstado();
@@ -1302,6 +1351,23 @@ function tratarMenuContextoCasca(e, alvoExplicito = null) {
 }
 
 let buscaMod = null;
+let atalhosMod = null;
+async function garantirAtalhosMod() { return (atalhosMod ||= await imp(import('./lazy/atalhos-folha.js'))); }
+async function abrirAtalhos() {
+  if (document.querySelector('dialog[open]')) return;
+  fecharMenuContexto(false);
+  if (sidebar) sidebar.fecharGaveta();
+  (await garantirAtalhosMod())?.abrirFolhaAtalhos();
+}
+async function abrirMaisMobile() {
+  const m = await garantirAtalhosMod();
+  if (!m) return;
+  m.abrirFolhaMaisMobile({
+    aoNavegar: (v, sub) => { if (conversa && !largo()) fecharSessao(false); navegar(v, true, sub || null); },
+    aoAlternarPainelLat: (modo) => painelLat && painelLat.alternar(modo),
+    aoAtalhos: () => abrirAtalhos(),
+  });
+}
 async function abrirBusca(tudo) {
   if (document.querySelector('dialog[open]')) return;
   fecharMenuContexto(false);
@@ -1381,7 +1447,30 @@ function atualizarIndicadorNos() {
 let porTiN3a = false;
 function ligarPorTiN3a() {
   porTiN3a = true;
-  if (vistas) import('./lazy/n3a-porti.js').then((m) => vistas && m.ligar(vistas.porti), () => {});
+  if (!vistas) return;
+  Promise.all([garantirVistaLazy('porti'), import('./lazy/n3a-porti.js')]).then(([v, m]) => {
+    if (v && m) m.ligar(v);
+  }, () => {});
+}
+
+let painelLatInst = null;
+let promPainelLat = null;
+function garantirPainelLat() {
+  if (painelLatInst) return Promise.resolve(painelLatInst);
+  if (promPainelLat) return promPainelLat;
+  promPainelLat = imp(import('./lazy/painelLateral.js')).then((m) => {
+    if (!m) return null;
+    const p = (painelLatInst = new m.PainelLateral({
+      aoAbrirSessao: (s, orig) => abrirSessao(s, orig),
+      aoAbrirArquivo: (it, opc) => abrirArquivoVps(it, opc),
+      aoCitarArquivo: (cam) => citarArquivoNaConversa(cam),
+      aoMudarModo: (md) => { if (sidebar) sidebar.marcarAtiva(estado.vista, md); },
+    }));
+    if (p.modo === 'arquivos' && p.arvoreEstado === 'ocioso' && logado()) p.carregarArvore();
+    else if (p.modo !== 'fechado') p.render();
+    return p;
+  }).finally(() => { promPainelLat = null; });
+  return promPainelLat;
 }
 
 function montarVistasBase() {
@@ -1392,10 +1481,8 @@ function montarVistasBase() {
       aoParear: () => iniciarPareamento(),
       aoVerConversas: () => navegar('conversas'),
     }),
-    porti: new VistaPorTi($('vista-porti'), { aoRecarregar: () => Promise.allSettled([recarregarPendentes(), carregarOrqEstado()]) }),
-    conversas: new VistaConversas($('vista-conversas'), { aoRecarregar: () => carregarSessoes(), aoNova: () => abrirDialogoNovaSessao() }),
   };
-  for (const v of Object.values(vistas)) v.render();
+  vistas.caixa.render();
 }
 
 function prepararCasca() {
@@ -1423,15 +1510,34 @@ function prepararCasca() {
     aoBusca: () => abrirBusca(),
     aoTema: () => alternarTemaClaroEscuro(),
     aoAbrirAbasMobile: () => abas && abas.abrirFolhaMobile(),
+    aoMaisMobile: () => abrirMaisMobile(),
     aoNovaAba: () => abas && abas.abrir({ tipo: 'nova', titulo: 'Nova aba' }),
   });
 
-  painelLat = new PainelLateral({
-    aoAbrirSessao: (s, orig) => abrirSessao(s, orig),
-    aoAbrirArquivo: (it, opc) => abrirArquivoVps(it, opc),
-    aoCitarArquivo: (cam) => citarArquivoNaConversa(cam),
-    aoMudarModo: (m) => { if (sidebar) sidebar.marcarAtiva(estado.vista, m); },
-  });
+  const prefLat = lerPref('nucleo.lat');
+  let modoLatPendente = prefLat === 'arquivos' || prefLat === 'conversas' ? prefLat : 'fechado';
+  painelLat = {
+    get modo() { return painelLatInst ? painelLatInst.modo : modoLatPendente; },
+    definirModo(m) {
+      modoLatPendente = m;
+      if (painelLatInst) return painelLatInst.definirModo(m);
+      if (m === 'fechado') return;
+      garantirPainelLat().then((p) => p && p.definirModo(modoLatPendente));
+    },
+    alternar(preferido = 'conversas') {
+      if (painelLatInst) return painelLatInst.alternar(preferido);
+      const prox = modoLatPendente === 'fechado' ? preferido : 'fechado';
+      modoLatPendente = prox;
+      garantirPainelLat().then((p) => {
+        if (!p) return;
+        p.definirModo(modoLatPendente);
+        if (sidebar) sidebar.marcarAtiva(estado.vista, p.modo);
+      });
+    },
+    expandirPasta(c) { garantirPainelLat().then((p) => p && p.expandirPasta(c)); },
+    carregarArvore(c = '') { garantirPainelLat().then((p) => p && p.carregarArvore(c)); },
+  };
+  if (modoLatPendente !== 'fechado') garantirPainelLat();
 
   abas = new GerenciadorAbas({
     aoAtivar: (aba, painel, push) => ativarVistaNaAba(aba, painel, push),
@@ -1557,9 +1663,11 @@ function prepararCasca() {
       if (/^[1-9]$/.test(km)) { e.preventDefault(); abas.navegarIndice(Number(km)); return; }
     }
 
+    if (!emCampo && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === '?') { e.preventDefault(); abrirAtalhos(); return; }
     if (e.key !== 'Escape' || e.defaultPrevented) return;
     if (menuContextoAberto()) { fecharMenuContexto(true); return; }
     if (document.querySelector('dialog[open]')) return;
+    if (atalhosMod && atalhosMod.folhaMaisAberta()) { atalhosMod.fecharFolhaMaisMobile(true); return; }
     if (abas && abas.folha && !abas.folha.hidden) { abas.fecharFolhaMobile(true); return; }
     if (abas && abas.popListaAberto) { abas.fecharPopLista(); return; }
     if (sidebar && sidebar.menuArea && !sidebar.menuArea.hidden) { sidebar.fecharMenuArea(true); return; }
@@ -1604,6 +1712,29 @@ function prepararCasca() {
     if (mq.addEventListener) mq.addEventListener('change', ajustar);
   }
 
+  const folhaAbas = $('folha-abas');
+  if (folhaAbas && typeof folhaAbas.addEventListener === 'function') {
+    let sy = 0, sx = 0, ativo = false;
+    folhaAbas.addEventListener('pointerdown', (e) => {
+      if (folhaAbas.hidden) return;
+      sx = e.clientX || 0; sy = e.clientY || 0; ativo = true;
+    });
+    folhaAbas.addEventListener('pointermove', (e) => {
+      if (!ativo || folhaAbas.hidden) return;
+      const dy = (e.clientY || 0) - sy;
+      const dx = (e.clientX || 0) - sx;
+      if (dy > 70 && dy > Math.abs(dx) * 1.4 && (folhaAbas.scrollTop || 0) <= 0) {
+        ativo = false;
+        if (typeof folhaAbas.animate === 'function') {
+          try { folhaAbas.animate([{ transform: 'translateY(0)' }, { transform: 'translateY(40px)', opacity: 0.4 }], { duration: 150, easing: 'cubic-bezier(0.32, 0.72, 0, 1)' }); } catch {}
+        }
+        if (abas) abas.fecharFolhaMobile(true);
+      }
+    });
+    const fim = () => { ativo = false; };
+    folhaAbas.addEventListener('pointerup', fim);
+    folhaAbas.addEventListener('pointercancel', fim);
+  }
   ouvir('abrir-sessao', ({ sessao, filha, origem, emAba, dividir }) => (emAba ? abrirConversaEmAba(sessao, { dividir }) : abrirSessao(sessao, origem, true, { filha })));
   ouvir('contador', () => { if (sidebar) sidebar.atualizarBadges(); });
   ouvir('nos-lista', atualizarIndicadorNos);
@@ -1611,6 +1742,7 @@ function prepararCasca() {
   ouvir('espacos', () => imp(import('./lazy/n3a-espacos.js')).then((m) => m?.abrir(abas)));
   ouvir('arquivo:abrir', (x) => abrirArquivoVps(x.caminho, x));
   aoReceber401(() => naoAutenticado());
+  import('./lazy/topo-mais.js').then((m) => m.ligarTopoMais(), () => {});
   setTimeout(() => {
     ligarPorTiN3a();
     import('./lazy/n3a-pwa.js').then((m) => m.iniciarPwa(), () => {});

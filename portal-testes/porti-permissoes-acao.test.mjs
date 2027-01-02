@@ -13,7 +13,10 @@ import { criarSimuladoServidoresN3 } from './servidor-simulado/servidores-n3.mjs
 const desfazerDom = instalarDomFalso();
 const domMod = await import(new URL('../crates/servico/web/ativos/js/dom.js', import.meta.url));
 const estadoMod = await import(new URL('../crates/servico/web/ativos/js/estado.js', import.meta.url));
-const vistasMod = await import(new URL('../crates/servico/web/ativos/js/vistas.js', import.meta.url));
+const vistasMod = {
+  ...(await import(new URL('../crates/servico/web/ativos/js/vistas.js', import.meta.url))),
+  ...(await import(new URL('../crates/servico/web/ativos/js/lazy/vista-porti.js', import.meta.url))),
+};
 const portiMod = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-porti.js', import.meta.url));
 const duvPermMod = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-duvida-permissoes.js', import.meta.url));
 const srvApiMod = await import(new URL('../crates/servico/web/ativos/js/lazy/servidores-api.js', import.meta.url));
@@ -317,7 +320,7 @@ describe('Por ti › Permissões com dúvidas de permissão e S-24 (#105445)', (
       v.definirSubvista('permissoes');
 
       // Contador de Permissões = 2 orq (#102631, #102665) + 1 v1 exclusiva (#200001) + 1 sp24 avulso = 4.
-      assert.equal(v.abas.get('permissoes').cont.textContent, '4');
+      assert.equal(v.chipsEls.get('permissoes').cont.textContent, '4');
       // Contador de Tudo NÃO duplica permissões nem dúvidas já em orqDuvidas: 4 duvOrq + 1 duvN3a exclusiva (#200001) + 2 envios = 7.
       assert.equal(v.abas.get('tudo').cont.textContent, '7');
 
@@ -454,7 +457,7 @@ describe('Por ti › Permissões com dúvidas de permissão e S-24 (#105445)', (
       v.btAtualizar.dispatch('click');
       await esperar(20);
       assert.ok(raiz.querySelector('article[data-duvida="102665"]'), 'Atualizar traz a nova permissão');
-      assert.equal(v.abas.get('permissoes').cont.textContent, '2');
+      assert.equal(v.chipsEls.get('permissoes').cont.textContent, '2');
     } finally {
       raiz.remove();
     }

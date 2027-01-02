@@ -315,10 +315,9 @@ describe('contrato tela × servidor da Agenda (#106026)', () => {
     assert.deepEqual(citam, []);
   });
 
-  test('a Agenda só chama rota /api/v1 que está em api_v1::ROTAS (fora a dívida conhecida)', () => {
-    // Dívida registrada no próprio n3b-agenda.js (ROTAS-FALTANDO-N3B.md): os botões Concluir, Reabrir, Aprovar,
-    // Negar, Bloquear, Mudar o dono e Mover. Só disparam por clique, e a tela diz "ainda não está ligada".
-    const DIVIDA = ['/api/v1/agenda/tarefas/{}/acao'];
+  test('a Agenda só chama rota /api/v1 que está em api_v1::ROTAS (sem dívida pendente)', () => {
+    // /api/v1/agenda/tarefas/{id}/acao foi ligada no servidor (#107188): nenhuma dívida restante.
+    const DIVIDA = [];
     const existentes = [...caminhosV1()].map((r) => r.split('/'));
     // `${enc(id)}` vira `{}` (casa com qualquer segmento). Caminho que continua num `${cond ? … : …}` (query ou
     // último segmento por condição) é cortado ali: se sobrar barra no fim, casa por prefixo.
@@ -344,6 +343,49 @@ describe('contrato tela × servidor da Agenda (#106026)', () => {
     const visto = [...exemplo.matchAll(/[`'"](\/api\/v1\/[^`'"?\s]+)/g)].map((m) => normal(m[1]));
     assert.deepEqual(visto, [ROTA_QUE_NUNCA_EXISTIU]);
     assert.equal(existe(ROTA_QUE_NUNCA_EXISTIU), false);
+  });
+
+  test('botões de ação da tarefa mandam POST /api/v1/agenda/tarefas/{id}/acao com area ativa e 404 tarefa.ausente não dispara Auto-correção (#107188)', async () => {
+    const id = 'vps-disco-100gb-e-cache-de-pacotes-20261223';
+    const enviados = [];
+    const tarefaEspera = {
+      id,
+      titulo: 'VPS: disco 100GB',
+      status: 'bloqueadas',
+      espera: true,
+      prioridade: 1,
+      pede: 'espera-leo: sim — rodar du',
+    };
+    const { raiz, f } = await abrirTarefas({
+      'GET /api/orq/tarefas': { tarefas: [tarefaEspera], concluidas: [], pedidos: [] },
+      [`POST /api/v1/agenda/tarefas/${id}/acao`]: (_u, corpo) => {
+        enviados.push(corpo);
+        return { ok: true, acao: corpo.acao, pedido_id: 'abcd1234abcd1234', tarefa_id: id, area: 'trabalho', status: 'concluidas', status_anterior: 'bloqueadas', owner: null };
+      },
+    });
+    const btAprovar = [...raiz.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Aprovar');
+    const btConcluir = [...raiz.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Concluir');
+    assert.ok(btAprovar, 'botão Aprovar presente para tarefa em espera');
+    assert.ok(btConcluir, 'botão Concluir presente');
+
+    btAprovar.dispatch('click');
+    await assentar();
+    btConcluir.dispatch('click');
+    await assentar();
+
+    assert.equal(enviados.length, 2);
+    assert.deepEqual(enviados[0], { acao: 'aprovar', area: 'trabalho' });
+    assert.deepEqual(enviados[1], { acao: 'concluir', area: 'trabalho' });
+    assert.ok(f.conta('GET', '/api/orq/tarefas') >= 3, 'recarrega a lista após cada ação');
+
+    // 404 tarefa.ausente (código próprio da rota) não confunde ehFaltando nem aciona auto-erro.
+    const { ErroApi } = await import('../crates/servico/web/ativos/js/api.js');
+    const { ehFaltando } = await import('../crates/servico/web/ativos/js/lazy/n3b-base.js');
+    const { erroEhAcionavel } = await import('../crates/servico/web/ativos/js/lazy/auto-erro.js');
+    const errAusente = new ErroApi(404, { codigo: 'tarefa.ausente', mensagem: 'Tarefa não encontrada na fila desta área.' });
+    assert.equal(ehFaltando(errAusente), false, 'tarefa.ausente não é rota faltando');
+    assert.equal(erroEhAcionavel({ tipo: 'api', status: 404, codigo: 'tarefa.ausente', caminho: `/api/v1/agenda/tarefas/${id}/acao`, metodo: 'POST', erro: errAusente }), false, 'tarefa.ausente não dispara auto-erro');
+    raiz.remove();
   });
 
   test('o cancelar que a tela chama é rota do servidor (/api/orq/tarefas/pedidos/{id}/cancelar)', () => {

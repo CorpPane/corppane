@@ -22,6 +22,7 @@ import {
   TIMEOUT_APROVACAO_TRANSFER_MS,
 } from '../extensao/background.js';
 import { ACOES_CHROME, normalizarTeclaCdp } from '../extensao/lib/acoes.js';
+import { descreverAcaoOverlay } from '../extensao/lib/overlay-texto.js';
 import { MAX_PRINT_BYTES, normalizarCodigoPareamento, validarUrlRascunho } from '../extensao/lib/protocolo.js';
 
 const EXT_ID = 'ext-orq-v03-teste';
@@ -428,12 +429,17 @@ async function iniciarServidorMock() {
             atualizar: true,
           });
         }
+        if (body?.ajuda_limpa_em && estado.ajudaServidor && (estado.ajudaServidor.em || 0) <= body.ajuda_limpa_em) {
+          estado.ultimoAjudaLimpaEm = body.ajuda_limpa_em;
+          estado.ajudaServidor = null;
+        }
         const cmds = estado.filaPoll.splice(0, estado.filaPoll.length);
         return responderJson(200, {
           comandos: cmds,
           substituido: false,
-          versao_disponivel: '0.4.3',
+          versao_disponivel: '0.5.8',
           atualizar: false,
+          ajuda: estado.ajudaServidor || null,
         });
       } finally {
         estado.pollsEmVoo--;
@@ -959,7 +965,7 @@ test('todas as 25 ações ACOES_CHROME, tabGroups roxo, overlay em print, cookie
   // 1. estado
   const rEstado = await rodar('estado');
   assert.equal(rEstado.ok, true);
-  assert.equal(rEstado.dados.versao, '0.5.4');
+  assert.equal(rEstado.dados.versao, '0.5.8');
   assert.equal(rEstado.dados.muse_aprovacao, 'perguntar');
   assert.deepEqual(rEstado.dados.allowlist_transfer, []);
 
@@ -2910,4 +2916,118 @@ test('v0.5.1: modo acesso_total libera domínios novos, mensageiros, pendências
   assert.equal(rLiberado.ok, true, JSON.stringify(rLiberado));
   const stDepois = await ctrl.armazenamento.lerEstadoSessao();
   assert.equal(stDepois.aprovacoes_pendentes.length, 0);
+});
+
+test('v0.5.8: overlay exibe instrução exata de ajuda do servidor, preserva durante ativar_aba/ler, limpa via Já fiz e descreve ações sem vazar segredos', async (t) => {
+  // 1) Descrições humanas e privacidade de descreverAcaoOverlay
+  const dClicar = descreverAcaoOverlay({ acao: 'clicar', params: { texto: 'Gerar DARF' }, fase: 'executando' });
+  assert.match(dClicar.subtitulo, /Clicando em "Gerar DARF"/);
+  const dDigitar = descreverAcaoOverlay({
+    acao: 'digitar',
+    params: { seletor: '#senha-portal', texto: 'SENHA_SUPER_SECRETA_123' },
+    fase: 'executando',
+  });
+  assert.equal(dDigitar.subtitulo.includes('SENHA_SUPER_SECRETA_123'), false, 'Nunca pode expor texto digitado');
+  assert.match(dDigitar.subtitulo, /Digitando no campo #senha-portal/);
+  const dPreencher = descreverAcaoOverlay({
+    acao: 'preencher',
+    params: { campos: [{ seletor: '#cpf', valor: '12345678900' }, { seletor: '#pin', valor: '9988' }] },
+    fase: 'executando',
+  });
+  assert.equal(dPreencher.subtitulo.includes('12345678900'), false);
+  assert.equal(dPreencher.subtitulo.includes('9988'), false);
+  assert.match(dPreencher.subtitulo, /Preenchendo 2 campos/);
+  const dCofre = descreverAcaoOverlay({
+    acao: 'preencher_cofre',
+    params: { chave: 'ecac-principal', valor_cofre: 'SEGREDO_COFRE' },
+    fase: 'executando',
+  });
+  assert.equal(dCofre.subtitulo.includes('SEGREDO_COFRE'), false);
+  assert.match(dCofre.subtitulo, /ecac-principal/);
+
+  // 2) Sincronização de ajuda via /poll, preservação frente a ativar_aba/ler e limpeza via Já fiz
+  const srv = await iniciarServidorMock();
+  t.after(() => srv.fechar());
+
+  const chromeApi = criarMockChrome({
+    abasIniciais: [
+      { id: 10, windowId: 1, active: false, title: 'Portal e-CAC', url: 'https://loja.exemplo.org/ecac', groupId: -1 },
+      { id: 11, windowId: 1, active: true, title: 'Outra aba', url: 'https://exemplo.org/', groupId: -1 },
+    ],
+  });
+  const ctrl = criarControladorExtensao({
+    chromeApi,
+    resolverDns: resolverDnsTestePublico,
+    fetchImpl: fetchTesteComMockExemplo,
+    autoPoll: false,
+  });
+  await ctrl.parear({ urlBase: srv.urlBase, codigo: srv.estado.codigoValido, nome: 'Overlay v0.5.8' });
+  await ctrl.atualizarConfig({ perguntar_dominio_novo: false });
+
+  // Sem ajuda ativa, ORQ_LIMPAR_AJUDA vindo de aba web é recusado
+  const rSemAjuda = await ctrl.tratarMensagem(
+    { tipo: 'ORQ_LIMPAR_AJUDA' },
+    { id: chromeApi.runtime.id, tab: { id: 10, url: 'https://loja.exemplo.org/ecac' }, frameId: 0 },
+  );
+  assert.equal(rSemAjuda.ok, false);
+
+  // Servidor registra ajuda com instrução completa na aba 10
+  const emAjuda = Date.now();
+  const instrucao = 'Faça login no portal com certificado digital, selecione a procuração e aguarde a tela inicial carregar.';
+  srv.estado.ajudaServidor = { motivo: instrucao, tab_id: 10, em: emAjuda };
+  await ctrl.passoPoll(200);
+
+  const stComAjuda = await ctrl.armazenamento.lerEstadoSessao();
+  assert.equal(stComAjuda.ajuda?.motivo, instrucao);
+  assert.equal(stComAjuda.ajuda?.tab_id, 10);
+  // Aba 10 recebeu foco automaticamente e overlay no estado ajuda com a instrução exata
+  assert.equal((await chromeApi.tabs.get(10)).active, true);
+  const msgAjuda = chromeApi._mensagensAba.filter((m) => m.tabId === 10 && m.msg?.tipo === 'ORQ_OVERLAY_ATUALIZAR').at(-1);
+  assert.equal(msgAjuda?.msg?.estado, 'ajuda');
+  assert.equal(msgAjuda?.msg?.acao, 'ajuda');
+  assert.equal(msgAjuda?.msg?.contexto, instrucao);
+
+  // ativar_aba e ler subsequentes NÃO sobrescrevem o banner de ajuda na aba 10
+  srv.estado.filaPoll.push({ id: 701, acao: 'ativar_aba', parametros: { tabId: 10 }, contexto: '' });
+  await ctrl.passoPoll(200);
+  const aposAtivar = chromeApi._mensagensAba.filter((m) => m.tabId === 10 && m.msg?.tipo === 'ORQ_OVERLAY_ATUALIZAR').at(-1);
+  assert.equal(aposAtivar?.msg?.estado, 'ajuda', 'ativar_aba nunca pode sobrescrever instrução de ajuda ativa');
+  assert.equal(aposAtivar?.msg?.contexto, instrucao);
+
+  // Pessoa clica "Já fiz" no overlay da aba 10 (frameId 0) -> limpa ajuda e envia ajuda_limpa_em no próximo poll
+  const rLimpar = await ctrl.tratarMensagem(
+    { tipo: 'ORQ_LIMPAR_AJUDA' },
+    { id: chromeApi.runtime.id, tab: { id: 10, url: 'https://loja.exemplo.org/ecac' }, frameId: 0 },
+  );
+  assert.equal(rLimpar.ok, true);
+  const aposLimpar = chromeApi._mensagensAba.filter((m) => m.tabId === 10 && m.msg?.tipo === 'ORQ_OVERLAY_ATUALIZAR').at(-1);
+  assert.equal(aposLimpar?.msg?.estado, 'concluido');
+  assert.match(aposLimpar?.msg?.contexto || '', /confirmada/i);
+
+  // Próximo poll informa ajuda_limpa_em ao servidor e limpa no mock
+  await ctrl.passoPoll(200);
+  assert.equal(srv.estado.ultimoAjudaLimpaEm, emAjuda);
+  assert.equal(srv.estado.ajudaServidor, null);
+
+  // 3) Sequência de ações gera descrições humanas + trilha de passos (passos[]) e erro exibe estado 'erro'
+  chromeApi._mensagensAba.length = 0;
+  srv.estado.filaPoll.push({ id: 702, acao: 'ler', parametros: { tabId: 10 }, contexto: '' });
+  await ctrl.passoPoll(200);
+  srv.estado.filaPoll.push({ id: 703, acao: 'clicar', parametros: { tabId: 10, texto: 'Gerar DARF' }, contexto: '' });
+  await ctrl.passoPoll(200);
+
+  const msgsSeq = chromeApi._mensagensAba.filter((m) => m.tabId === 10 && m.msg?.tipo === 'ORQ_OVERLAY_ATUALIZAR');
+  assert.ok(msgsSeq.some((m) => m.msg.estado === 'executando' && /Lendo conteúdo/.test(m.msg.contexto)));
+  assert.ok(msgsSeq.some((m) => m.msg.estado === 'executando' && /Clicando em "Gerar DARF"/.test(m.msg.contexto)));
+  const ultimoOk = msgsSeq.at(-1)?.msg;
+  assert.equal(ultimoOk?.estado, 'concluido');
+  assert.match(ultimoOk?.contexto || '', /Clique em "Gerar DARF" concluído/);
+  assert.ok(Array.isArray(ultimoOk?.passos) && ultimoOk.passos.length >= 2, 'Deve incluir trilha de passos recentes');
+
+  // Erro numa ação atualiza overlay para estado 'erro' em vez de ficar travado em executando
+  srv.estado.filaPoll.push({ id: 704, acao: 'selecionar', parametros: { tabId: 10, seletor: '' }, contexto: '' });
+  await ctrl.passoPoll(200);
+  const ultimoErro = chromeApi._mensagensAba.filter((m) => m.tabId === 10 && m.msg?.tipo === 'ORQ_OVERLAY_ATUALIZAR').at(-1)?.msg;
+  assert.equal(ultimoErro?.estado, 'erro');
+  assert.match(ultimoErro?.contexto || '', /seletor/i);
 });

@@ -3971,3 +3971,197 @@ async fn estado_orq_suporta_etag_304_e_gzip() {
         assert_eq!(j3, j1_sem_agora);
     }
 }
+
+#[tokio::test]
+async fn t20_sessao_nao_encontrada_no_reabre_conversa_sem_desistir() {
+    // Regressão #107042: quando a projeção `SESSOES` ainda tem a sessão no servidor, mas o motor
+    // do nó conectado já não a possui e responde `404 sessao.nao_encontrada` a `sessao.enviar`,
+    // `mandar_na_sessao_existente` deve devolver `SessaoSumida` (disparando `destino_sumiu` e
+    // reabrindo a conversa sucessora) em vez de cair em retry passageiro até desistir.
+    let pilha = subir_com(None, None, None).await;
+    let pool = pilha.nucleo.pool_nucleo();
+    let agora = servico::nucleo::agora_ms();
+    let _ = pedir(
+        pilha.porta,
+        "POST",
+        "/api/orq/configurar",
+        TOK_ANA,
+        Some(r#"{"entrega_servidor":true}"#),
+    )
+    .await;
+
+    let h_ana = ligar_no_falso(&pilha.srv, NO_ANA, ANA, &[], |nome, _| match nome {
+        "sessao.abrir" => json!({
+            "v": 1, "tipo": "resposta", "ok": true,
+            "resultado": {
+                "sessao": "s-ana-antiga-no",
+                "agente": "claude",
+                "primeiro_pedido": {"situacao": "entregue_agora", "item": "p-antiga"}
+            }
+        }),
+        _ => json!({"v": 1, "tipo": "resposta", "ok": true, "resultado": {}}),
+    })
+    .await;
+
+    // 1) Abre conversa real e grava a projeção `SESSOES["s-ana-antiga-no"]` no servidor.
+    let r_ini = pedir(
+        pilha.porta,
+        "POST",
+        "/api/orq/itens",
+        TOK_ANA,
+        Some(r#"{"texto":"Abrir conversa inicial da Ana"}"#),
+    )
+    .await;
+    assert_eq!(r_ini.status, 201);
+    let item_ini = r_ini.json()["id"].as_i64().unwrap();
+    let rel_ini = executar_passo_com_entrega(&pilha.nucleo, agora + 1_000, None).await;
+    assert_eq!(rel_ini.caixa_entregues, 1, "erros={:?}", rel_ini.erros);
+    let conv_antiga: i64 = sqlx::query_scalar("SELECT conversa_id FROM itens WHERE id = ?1")
+        .bind(item_ini)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert!(
+        pilha
+            .srv
+            .banco
+            .ler::<Value>(SESSOES, "s-ana-antiga-no")
+            .unwrap()
+            .is_some(),
+        "SESSOES deve manter a cópia obsoleta da sessão no servidor"
+    );
+
+    // 2) Nó conectado passa a responder `sessao.nao_encontrada` (HTTP 404) ao `sessao.enviar`
+    //    para a sessão antiga, e aceita abrir a sucessora `s-ana-reaberta-no`.
+    h_ana.definir(|nome, v| match nome {
+        "sessao.enviar" if v["dados"]["sessao"] == "s-ana-antiga-no" => json!({
+            "v": 1, "tipo": "resposta", "ok": false,
+            "erro": {
+                "codigo": "sessao.nao_encontrada",
+                "mensagem": "Sessão não encontrada.",
+                "pode_repetir": false
+            }
+        }),
+        "sessao.abrir" => json!({
+            "v": 1, "tipo": "resposta", "ok": true,
+            "resultado": {
+                "sessao": "s-ana-reaberta-no",
+                "agente": "claude",
+                "primeiro_pedido": {"situacao": "entregue_agora", "item": "p-reab-no"}
+            }
+        }),
+        _ => json!({"v": 1, "tipo": "resposta", "ok": true, "resultado": {}}),
+    });
+
+    let item_rotina: i64 = sqlx::query_scalar(
+        "INSERT INTO itens (email, area_trabalho, texto, estado, destino, conversa_id, origem, autoridade, criado_em, decidido_em) \
+         VALUES (?1, 'trabalho', 'Disparo de rotina na conversa com sessão apagada no nó', 'decidido', 'existente', ?2, 'rotina', 'pessoa', ?3, ?3) RETURNING id",
+    )
+    .bind(ANA)
+    .bind(conv_antiga)
+    .bind(agora + 2_000)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+
+    // Passo 1: detecta `SessaoSumida` pelo 404 `sessao.nao_encontrada` do nó, arquiva a conversa
+    // antiga e migra o item para `destino = 'nova'` numa conversa sucessora.
+    let _ = executar_passo_com_entrega(&pilha.nucleo, agora + 3_000, None).await;
+    let (estado_pos, dest_pos, conv_sucessora, erro_pos): (
+        String,
+        Option<String>,
+        Option<i64>,
+        String,
+    ) = sqlx::query_as(
+        "SELECT estado, destino, conversa_id, erro FROM itens WHERE id = ?1",
+    )
+    .bind(item_rotina)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(estado_pos, "decidido", "item não pode ficar em erro: {erro_pos}");
+    assert_eq!(
+        dest_pos.as_deref(),
+        Some("nova"),
+        "404 sessao.nao_encontrada do nó deve disparar destino_sumiu e virar destino='nova'"
+    );
+    let conv_sucessora = conv_sucessora.expect("deve criar conversa sucessora");
+    assert_ne!(conv_sucessora, conv_antiga);
+
+    let (estado_antiga, resumo_sucessora): (String, String) = (
+        sqlx::query_scalar("SELECT estado FROM conversas WHERE id = ?1")
+            .bind(conv_antiga)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+        sqlx::query_scalar("SELECT resumo FROM conversas WHERE id = ?1")
+            .bind(conv_sucessora)
+            .fetch_one(pool)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(estado_antiga, "arquivada");
+    assert!(
+        resumo_sucessora.contains("não existe mais no agente"),
+        "sucessora deve carregar o contexto da conversa anterior: {resumo_sucessora}"
+    );
+
+    // Passo 2: entrega o item abrindo a nova sessão `s-ana-reaberta-no`.
+    let rel_reab = executar_passo_com_entrega(&pilha.nucleo, agora + 4_000, None).await;
+    assert_eq!(rel_reab.caixa_entregues, 1, "erros={:?}", rel_reab.erros);
+    let estado_final: String = sqlx::query_scalar("SELECT estado FROM itens WHERE id = ?1")
+        .bind(item_rotina)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(estado_final, "entregue");
+    let sessao_sucessora: String = sqlx::query_scalar("SELECT sessao FROM conversas WHERE id = ?1")
+        .bind(conv_sucessora)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(sessao_sucessora, "s-ana-reaberta-no");
+
+    // 3) Controle negativo: um 404 que NÃO é de sessão sumida (ex.: `midia.nao_encontrada`)
+    //    continua sendo tratado como passageiro sem arquivar nem reabrir a conversa.
+    h_ana.definir(|nome, v| match nome {
+        "sessao.enviar" if v["dados"]["sessao"] == "s-ana-reaberta-no" => json!({
+            "v": 1, "tipo": "resposta", "ok": false,
+            "erro": {
+                "codigo": "midia.nao_encontrada",
+                "mensagem": "Mídia não encontrada.",
+                "pode_repetir": false
+            }
+        }),
+        _ => json!({"v": 1, "tipo": "resposta", "ok": true, "resultado": {}}),
+    });
+    let item_outro_404: i64 = sqlx::query_scalar(
+        "INSERT INTO itens (email, area_trabalho, texto, estado, destino, conversa_id, origem, autoridade, criado_em, decidido_em) \
+         VALUES (?1, 'trabalho', 'Item com 404 de mídia', 'decidido', 'existente', ?2, 'manual', 'pessoa', ?3, ?3) RETURNING id",
+    )
+    .bind(ANA)
+    .bind(conv_sucessora)
+    .bind(agora + 5_000)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let _ = executar_passo_com_entrega(&pilha.nucleo, agora + 6_000, None).await;
+    let (dest_m, conv_m): (Option<String>, Option<i64>) =
+        sqlx::query_as("SELECT destino, conversa_id FROM itens WHERE id = ?1")
+            .bind(item_outro_404)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        dest_m.as_deref(),
+        Some("existente"),
+        "404 de outro recurso não pode acionar destino_sumiu"
+    );
+    assert_eq!(conv_m, Some(conv_sucessora));
+    let estado_suc: String = sqlx::query_scalar("SELECT estado FROM conversas WHERE id = ?1")
+        .bind(conv_sucessora)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(estado_suc, "ativa");
+}

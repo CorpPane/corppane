@@ -14,6 +14,35 @@ import {
   cabSecao, resumoTopo, seloEstado, pilhaAgentes, botaoForaDeOnda, MOTIVO_AJUDANTE,
 } from './n4t-comum.js';
 import { obterDesafio } from './n4t-desafio.js';
+import { pulsoPop } from './motion.js';
+
+function criarMenuMais(rotuloAria, itens) {
+  const validos = itens.filter(Boolean);
+  if (!validos.length) return null;
+  const pop = h('div.n4t-menu-mais-pop', { role: 'group', 'aria-label': rotuloAria }, validos);
+  const det = h('details.n4t-menu-mais', { 'data-menu-mais': '1' },
+    h('summary', { 'aria-label': rotuloAria, title: rotuloAria }, '⋯'),
+    pop,
+  );
+  pop.addEventListener('click', (e) => {
+    const bt = e && e.target && typeof e.target.closest === 'function' ? e.target.closest('button, a') : null;
+    if (bt && !bt.disabled && !bt.hasAttribute('data-fora-de-onda')) det.open = false;
+  });
+  return det;
+}
+
+function copiarComFeedback(bt, texto, rotuloNormal = 'Copiar') {
+  copiarTexto(texto, avisar);
+  if (!bt) return;
+  bt.setAttribute('data-copiado', '1');
+  bt.textContent = 'Copiado ✓';
+  pulsoPop(bt);
+  clearTimeout(bt._tmCopiado);
+  bt._tmCopiado = setTimeout(() => {
+    bt.removeAttribute('data-copiado');
+    bt.textContent = rotuloNormal;
+  }, 1800);
+}
 
 export function souAdminPessoa() {
   return souAdmin() && !!estado.eu && estado.eu.tipo_ator === 'pessoa';
@@ -117,34 +146,43 @@ export class PainelAppsInternos {
     const papeis = lista(a.papeis).map((p) => txt(p)).filter(Boolean);
     const urlSegura = validarOrigemAppIsolado(txt(a.url_isolada || a.endereco));
     const urlJanela = urlSegura || (slug ? `/apps/${enc(slug)}/abrir` : '');
+    const temMeta = Boolean(a.url_isolada || a.endereco || papeis.length || a.autor || a.pasta || a.caminho_codigo);
+    const menuMais = criarMenuMais(`Mais ações de ${nome}`, [
+      urlJanela ? botao('Nova janela', { classe: 'fantasma pequeno', icone: 'externo', 'data-acao': 'abrir-app-janela', disabled: est === 'parado' ? true : undefined }, () => globalThis.open && globalThis.open(urlJanela, '_blank', 'noopener,noreferrer')) : null,
+      botao('Conversar com o app', { classe: 'fantasma pequeno', 'data-acao': 'conversar-app' }, () => this.conversar(a)),
+      botao('Roteador IA', { classe: 'fantasma pequeno', 'data-acao': 'roteador-app' }, () => this.roteador(a)),
+      admin ? h('div.n4t-menu-mais-sep', { role: 'separator' }) : null,
+      admin ? botao('Quem acessa', { classe: 'fantasma pequeno', 'data-acao': 'acessos-app' }, () => this.acessos(a)) : null,
+      admin ? botao('Chaves do app', { classe: 'fantasma pequeno', icone: 'cadeado', 'data-acao': 'chaves-app' }, () => this.chaves(a)) : null,
+      admin ? botao('Ver registros', { classe: 'fantasma pequeno', 'data-acao': 'registros-app' }, () => this.registros(a)) : null,
+      admin && est !== 'parado' ? botao('Tirar do ar', { classe: 'fantasma pequeno', 'data-acao': 'parar-app' }, () => this.parar(a)) : null,
+      // c4_apps.rs `sem_ajudante`: publicar, chaves (gravar/remover) e apagar/preparar respondem 501 antes do Nível 3.
+      admin ? botaoForaDeOnda(est === 'parado' ? 'Publicar' : 'Publicar de novo', { acao: 'publicar-app', nome: 'app_publicar', motivo: MOTIVO_AJUDANTE }) : null,
+      admin ? botaoForaDeOnda('Apagar app', { classe: 'perigo pequeno', acao: 'apagar-app', nome: 'app_apagar', motivo: MOTIVO_AJUDANTE }) : null,
+    ]);
     return h('article.cartao.orq-card.n4t-app', { 'data-app': slug },
       h('div.orq-card-cab',
         iconeAppEl(slug, nome),
         h('strong', seguro(nome)),
         seloEstado(est),
       ),
-      a.url_isolada || a.endereco ? h('div.mono.apoio.n4t-quebra', seguro(a.endereco || a.url_isolada)) : null,
       a.resumo || a.descricao ? h('p.orq-card-texto', seguro(a.resumo || a.descricao)) : null,
       est === 'parado' && a.motivo ? h('p.nota', 'Parado: ', seguro(a.motivo)) : null,
-      h('dl.n4t-meta',
-        papeis.length ? h('div', h('dt', 'Quem acessa'), h('dd', papeis.join(', '))) : null,
-        a.autor ? h('div', h('dt', 'Publicado por'), h('dd', seguro(`@${txt(a.autor).replace(/^@/, '')}`), ' · ', quando(a.publicado_em))) : null,
-        a.pasta || a.caminho_codigo ? h('div', h('dt', 'Código'), h('dd.mono', seguro(a.pasta || a.caminho_codigo))) : null,
-      ),
-      h('div.acoes',
-        botao('Abrir ao lado', { classe: 'primario pequeno', icone: 'dividir', 'data-acao': 'abrir-app-lado', disabled: est === 'parado' ? true : undefined }, () => this.aoAbrirApp(a, true)),
-        botao('Abrir', { classe: 'pequeno', 'data-acao': 'abrir-app', disabled: est === 'parado' ? true : undefined }, () => this.aoAbrirApp(a, false)),
-        urlJanela ? botao('Nova janela', { classe: 'pequeno', icone: 'externo', 'data-acao': 'abrir-app-janela', disabled: est === 'parado' ? true : undefined }, () => globalThis.open && globalThis.open(urlJanela, '_blank', 'noopener,noreferrer')) : null,
-        botao('Conversar com o app', { classe: 'pequeno', 'data-acao': 'conversar-app' }, () => this.conversar(a)),
-        botao('Roteador IA', { classe: 'pequeno', 'data-acao': 'roteador-app' }, () => this.roteador(a)),
-        // c4_apps.rs `sem_ajudante`: publicar, chaves (gravar/remover) e apagar/preparar respondem 501 antes do
-        // Nível 3 (o efeito é do ajudante): desligados com o motivo (Leo).
-        admin ? botaoForaDeOnda(est === 'parado' ? 'Publicar' : 'Publicar de novo', { acao: 'publicar-app', nome: 'app_publicar', motivo: MOTIVO_AJUDANTE }) : null,
-        admin && est !== 'parado' ? botao('Tirar do ar', { classe: 'pequeno', 'data-acao': 'parar-app' }, () => this.parar(a)) : null,
-        admin ? botao('Quem acessa', { classe: 'pequeno', 'data-acao': 'acessos-app' }, () => this.acessos(a)) : null,
-        admin ? botao('Chaves do app', { classe: 'pequeno', icone: 'cadeado', 'data-acao': 'chaves-app' }, () => this.chaves(a)) : null,
-        admin ? botao('Ver registros', { classe: 'pequeno', 'data-acao': 'registros-app' }, () => this.registros(a)) : null,
-        admin ? botaoForaDeOnda('Apagar app', { classe: 'perigo pequeno', acao: 'apagar-app', nome: 'app_apagar', motivo: MOTIVO_AJUDANTE }) : null,
+      temMeta ? h('details.n4t-detalhe-tecnico.n4t-card-detalhe',
+        h('summary', 'Detalhes'),
+        h('div.n4t-detalhe-corpo',
+          h('dl.n4t-meta',
+            a.url_isolada || a.endereco ? h('div', h('dt', 'Endereço'), h('dd.mono.n4t-quebra', seguro(a.endereco || a.url_isolada))) : null,
+            papeis.length ? h('div', h('dt', 'Quem acessa'), h('dd', papeis.join(', '))) : null,
+            a.autor ? h('div', h('dt', 'Publicado por'), h('dd', seguro(`@${txt(a.autor).replace(/^@/, '')}`), ' · ', quando(a.publicado_em))) : null,
+            a.pasta || a.caminho_codigo ? h('div', h('dt', 'Código'), h('dd.mono', seguro(a.pasta || a.caminho_codigo))) : null,
+          ),
+        ),
+      ) : null,
+      h('div.n4t-card-acoes-linha',
+        botao('Abrir', { classe: 'primario pequeno', 'data-acao': 'abrir-app', disabled: est === 'parado' ? true : undefined }, () => this.aoAbrirApp(a, false)),
+        botao('Ao lado', { classe: 'pequeno', icone: 'dividir', 'data-acao': 'abrir-app-lado', disabled: est === 'parado' ? true : undefined }, () => this.aoAbrirApp(a, true)),
+        menuMais,
       ),
     );
   }
@@ -216,7 +254,10 @@ export class PainelAppsInternos {
               botaoForaDeOnda('Trocar', { acao: 'trocar-chave-app', nome: 'app_chave_gravar', motivo: MOTIVO_AJUDANTE }),
               botaoForaDeOnda('Remover', { classe: 'perigo pequeno', acao: 'remover-chave-app', nome: 'app_chave_remover', motivo: MOTIVO_AJUDANTE }),
             )))))
-          : h('p.apoio', 'Este app ainda não tem chaves.'));
+          : h('div.n4t-vazio-cta',
+            h('p.apoio', 'Este app ainda não tem chaves configuradas.'),
+            botao('Pedir orientação na Caixa', { classe: 'pequeno', 'data-acao': 'pedir-chave-app-caixa' }, () => this.aoNovoPedido(`Configurar chaves do app ${txt(a.nome, a.slug)}: `)),
+          ));
       } catch (e) { limpar(corpoLista, h('p.alerta', textoErro(e))); }
     };
     dialogoForm({
@@ -255,7 +296,10 @@ export class PainelAppsInternos {
         h('p.apoio', 'Ferramentas que o manifesto do app declara. O pedido vai para a Caixa com o app como contexto.'),
         ferr.length
           ? h('ul.lista.n4t-ferramentas', ferr.map((f) => h('li', h('code', seguro(f.nome || f)), f.descricao ? h('span.apoio', ' — ', seguro(f.descricao)) : null)))
-          : h('p.apoio', 'O manifesto não declara ferramentas.'),
+          : h('div.n4t-vazio-cta',
+            h('p.apoio', 'O manifesto não declara ferramentas para chamada direta.'),
+            botao('Pedir ferramenta na Caixa', { classe: 'pequeno', 'data-acao': 'pedir-ferramenta-app-caixa' }, () => this.aoNovoPedido(`Adicionar ferramenta MCP no app ${txt(a.nome, a.slug)}: `)),
+          ),
       ],
       enviar: async () => { this.aoNovoPedido(`Sobre o app ${txt(a.nome, a.slug)}: `); },
     });
@@ -335,8 +379,8 @@ export function slugDeTitulo(t) {
  */
 export function origemPub(s) {
   const o = txt(s).trim().replace(/\/+$/, '');
-  if (!o || o.length > 512 || o.startsWith('/') || !o.includes('/')) return null;
-  return o.split('/').every((x) => x && x !== '..' && !x.startsWith('.')) ? o : null;
+  if (!o || o.length > 512 || o.startsWith('/') || !o.includes('/') || o.includes('\\') || o.includes('..')) return null;
+  return o.split('/').every((x) => x && x !== '.' && !x.startsWith('.')) ? o : null;
 }
 /** Alcance `["*"]`: a pasta inteira, lida a cada pedido (C4-27.3; menos oculto, trancado e manifesto). */
 export const AOVIVO_PASTA_INTEIRA = '*';
@@ -373,8 +417,7 @@ const ROT_MODO = { aovivo: 'página ao vivo', foto: 'cópia', docker: 'programa'
 const ROT_TLS = { pendente_dns: 'esperando o DNS', ativo: 'ativo', erro: 'com erro' };
 // ligar_publicado (c4_apps.rs): página (`foto` e `aovivo`) liga e desliga; programa e serviço dão 501.
 /** Estados que `alternar_ligado_publicado` aceita: `ativo` desliga; `desligado`/`hibernado` ligam. */
-// republicar_publicado: `aovivo` dá 422 republicar_so_foto (acompanha a pasta, não há cópia).
-const MOTIVO_REPUBLICAR = 'A página ao vivo acompanha a pasta: não há cópia para republicar.';
+// republicar_publicado: `aovivo` acompanha a pasta (não há cópia para republicar — oculto na tela).
 const ESTADOS_LIGAVEIS = ['ativo', 'desligado', 'hibernado'];
 // c4_estatico.rs serve página (`foto`: a cópia; `aovivo`: a pasta) ativa; c4_ponte.rs `lancador_publicado`
 // abre `ativo`/`hibernado`.
@@ -499,13 +542,30 @@ export class PainelPublicados {
         ...(pendentes ? [[pendentes, 'esperando liberação', 'vez']] : []),
         [num(acessos), 'acessos totais', ''],
       ];
+      const contFiltros = {
+        todas: pubs.length,
+        ativas: ativos,
+        publicas: abertos,
+        senha: pubs.filter((p) => visibilidadeDe(p) === 'senha').length,
+        pendentes,
+        desligadas: pubs.filter((p) => txt(p.estado, 'ativo') === 'desligado').length,
+      };
+      const segFiltros = segmentos('Filtrar páginas publicadas', FILTROS_PUB, this.filtro, (v) => { this.filtro = v; this.aoMudar(); }, 'filtro-pub');
+      for (const btFiltro of segFiltros.querySelectorAll('.n4t-seg-op')) {
+        const val = btFiltro.getAttribute('data-valor');
+        if (val && Object.hasOwn(contFiltros, val)) {
+          btFiltro.setAttribute('data-cont', String(contFiltros[val]));
+          const par = FILTROS_PUB.find(([k]) => k === val);
+          btFiltro.setAttribute('aria-label', `${par ? par[1] : val} (${contFiltros[val]})`);
+        }
+      }
       const topo = h('div.n4t-secao',
-        cabSecao('Páginas publicadas', 'Gerencie links publicados das pastas da área, controle quem vê e cite qualquer página direto para a IA.',
+        cabSecao('Páginas publicadas', 'Gerencie links publicados das pastas da área, controle quem vê e peça ajustes direto à IA.',
           podeCriar ? botao('Publicar num link', { classe: 'primario', icone: 'link', 'data-acao': 'novo-publicado' }, () => this.novo()) : null),
         resumoTopo(resumo),
         pubs.length ? h('div.n4t-filtros',
           this.campoBusca,
-          segmentos('Filtrar páginas publicadas', FILTROS_PUB, this.filtro, (v) => { this.filtro = v; this.aoMudar(); }, 'filtro-pub'),
+          segFiltros,
         ) : null,
       );
       if (!pubs.length) return [topo, vazioN4('Nada publicado ainda', 'Publique uma pasta da área e escolha quem vê.', podeCriar ? botao('Publicar num link', { classe: 'pequeno' }, () => this.novo()) : null)];
@@ -523,58 +583,82 @@ export class PainelPublicados {
     const dom = txt(p.dominio_proprio);
     const processo = p.modo === 'docker' || p.modo === 'porta';
     const linkCopiavel = dom ? `https://${dom}/` : (abreLink(p) ? urlPublicado(p) : '');
+    const rotVisAtual = p.pendente_liberacao === true ? `${rotuloVis(vis)} · pendente` : rotuloVis(vis);
+    const seloVis = pode
+      ? h('details.n4t-vis-pop', { 'data-vis-pop': slug },
+        h('summary', { class: `selo${vis === 'publico' || p.pendente_liberacao === true ? ' vez' : ''}`, 'aria-label': `Quem vê: ${rotVisAtual}. Clique para alterar` }, rotVisAtual),
+        h('div.n4t-vis-pop-lista',
+          h('span.apoio', 'Quem pode abrir este link:'),
+          segmentos('Quem vê', visOpcoes(vis), vis, (v) => this.mudarVisibilidade(p, v), 'quem-ve'),
+          vis !== 'publico' ? botao('Abrir para qualquer um', { classe: 'pequeno', 'data-acao': 'abrir-publico' }, () => this.abrirPublico(p)) : null,
+          vis === 'senha' ? h('p.apoio', 'Senha armazenada apenas como resumo seguro.') : null,
+          vis === 'publico' && p.pendente_liberacao !== true ? h('p.apoio', 'Aberto para qualquer pessoa com o link, sem login.') : null,
+        ),
+      )
+      : h(`span.selo${vis === 'publico' ? ' vez' : ''}`, rotVisAtual);
+
+    const btCopiar = linkCopiavel
+      ? botao('Copiar', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-link' }, (e) => copiarComFeedback(e && e.currentTarget ? e.currentTarget : btCopiar, linkCopiavel, 'Copiar'))
+      : null;
+
+    const menuMais = criarMenuMais(`Mais ações de ${txt(p.titulo || slug)}`, [
+      !abreLink(p) ? botaoForaDeOnda('Abrir link', { acao: 'abrir-publicado', icone: 'externo', nome: 'publicado_abrir', motivo: ehPagina(p) ? MOTIVO_ABRIR_DESLIGADO : MOTIVO_PROGRAMA }) : null,
+      botao('Citar na conversa', { classe: 'fantasma pequeno', 'data-acao': 'citar-publicado' }, () => this.citarParaIA(p)),
+      p.origem_rel ? botao('Ver pasta em Arquivos', { classe: 'fantasma pequeno', icone: 'pasta', 'data-acao': 'ver-pasta' }, () => (this.aoAbrirPasta ? this.aoAbrirPasta(p.origem_rel) : copiarTexto(p.origem_rel, avisar))) : null,
+      pode ? h('div.n4t-menu-mais-sep', { role: 'separator' }) : null,
+      pode && !tituloPedeConfirmacao(p) ? botao('Editar título', { classe: 'fantasma pequeno', icone: 'editar', 'data-acao': 'editar-publicado' }, () => this.editarTextos(p)) : null,
+      pode && tituloPedeConfirmacao(p) ? botaoForaDeOnda('Editar título', { acao: 'editar-publicado', nome: 'publicado_titulo_porta', motivo: MOTIVO_TITULO_PORTA }) : null,
+      pode && vis === 'senha' ? botao('Trocar senha', { classe: 'fantasma pequeno', 'data-acao': 'trocar-senha-pub' }, () => this.senha(p)) : null,
+      pode ? botao(dom ? 'Trocar domínio' : 'Domínio próprio', { classe: 'fantasma pequeno', 'data-acao': 'dominio-pub' }, () => this.dominio(p)) : null,
+      pode && dom ? botao('Remover domínio', { classe: 'fantasma pequeno', 'data-acao': 'remover-dominio' }, () => this.tirarDominio(p)) : null,
+      // ligar (c4_apps.rs): de verdade na página (cópia e ao vivo). Republicar: só na cópia (oculto em aovivo).
+      pode && ehPagina(p) && ESTADOS_LIGAVEIS.includes(txt(p.estado, 'ativo'))
+        ? botao(txt(p.estado, 'ativo') === 'ativo' ? 'Desligar' : 'Ligar', { classe: 'fantasma pequeno', 'data-acao': 'ligar-publicado' }, () => this.ligar(p, txt(p.estado, 'ativo') !== 'ativo'))
+        : null,
+      pode && p.modo === 'foto' ? botao('Republicar', { classe: 'fantasma pequeno', 'data-acao': 'republicar' }, () => this.republicar(p)) : null,
+      pode && processo ? botaoForaDeOnda(p.estado === 'desligado' ? 'Ligar' : 'Desligar', { acao: 'ligar-publicado', nome: 'publicado_ligar_processo', motivo: MOTIVO_PROGRAMA }) : null,
+      pode && processo ? botaoForaDeOnda('Republicar', { acao: 'republicar', nome: 'publicado_republicar_processo', motivo: MOTIVO_PROGRAMA }) : null,
+      pode && processo ? botaoForaDeOnda('Apagar', { classe: 'perigo pequeno', acao: 'apagar-publicado', nome: 'publicado_apagar_processo', motivo: MOTIVO_PROGRAMA }) : null,
+      pode && !processo ? botao('Apagar', { classe: 'perigo fantasma pequeno', icone: 'lixeira', 'data-acao': 'apagar-publicado' }, () => this.apagar(p)) : null,
+    ]);
+
     return h('article.cartao.orq-card.n4t-pub', { 'data-publicado': slug },
       h('div.orq-card-cab',
         h('strong', seguro(p.titulo || slug)),
-        h('span.selo', ROT_MODO[p.modo] || txt(p.modo, 'página')),
+        seloVis,
         seloEstado(txt(p.estado, 'ativo')),
       ),
-      h('div.mono.apoio.n4t-quebra', seguro(slug)),
-      p.descricao ? h('p.orq-card-texto', seguro(p.descricao)) : null,
-      p.erro_sanitizado ? h('p.alerta', { role: 'note' }, seguro(p.erro_sanitizado)) : null,
       h('div.orq-card-meta',
+        h('span.mono', seguro(slug)),
+        h('span', ROT_MODO[p.modo] || txt(p.modo, 'página')),
         h('span', `${num(p.acessos_total)} acessos`),
         p.ultimo_acesso_em ? h('span', 'último ', quando(p.ultimo_acesso_em)) : null,
-        p.origem_rel ? h('span.mono', seguro(`${txt(p.area_id)}/${txt(p.origem_rel)}`)) : null,
       ),
+      p.descricao ? h('p.orq-card-texto', seguro(p.descricao)) : null,
+      p.erro_sanitizado ? h('p.alerta', { role: 'note' }, seguro(p.erro_sanitizado)) : null,
       p.origem_alterada === true ? h('p.apoio', 'A pasta de origem mudou desde a última publicação.') : null,
-      pode ? h('label.rotulo', 'Quem vê', segmentos('Quem vê', visOpcoes(vis), vis, (v) => this.mudarVisibilidade(p, v), 'quem-ve')) : h('div.apoio', `Quem vê: ${rotuloVis(vis)}`),
-      pode && vis !== 'publico' ? botao('Abrir para qualquer um', { classe: 'pequeno', 'data-acao': 'abrir-publico' }, () => this.abrirPublico(p)) : null,
       p.pendente_liberacao === true
         ? h('p.alerta', { role: 'note', 'data-pendente-liberacao': '' }, 'Esperando a liberação de um administrador: o link ainda não abre para fora.',
           admin ? botao('Liberar', { classe: 'pequeno', 'data-acao': 'liberar-publicado' }, () => this.liberar(p)) : null)
-        : vis === 'publico' ? h('p.alerta', { role: 'note' }, 'Aberto para qualquer pessoa com o link, sem login.') : null,
-      vis === 'senha' ? h('p.apoio', 'A senha fica guardada só como resumo e nunca é mostrada de novo.') : null,
-      h('div.n4t-dominio',
-        h('span.apoio', 'Domínio próprio: '),
-        dom ? [h('span.mono', seguro(dom)), ' ', h('span.selo', { 'data-tls': txt(p.dominio_tls_estado) }, ROT_TLS[p.dominio_tls_estado] || txt(p.dominio_tls_estado, '—'))] : h('span.apoio', 'nenhum'),
-      ),
-      h('div.acoes',
-        // Lançador GET /publicados/{slug}/abrir (c4_ponte.rs `lancador_publicado`); o conteúdo de página
-        // (cópia e ao vivo) sai do c4_estatico.rs. Desligada ou programa/serviço: desligado com o motivo.
+        : null,
+      dom || p.origem_rel ? h('details.n4t-detalhe-tecnico.n4t-card-detalhe',
+        h('summary', dom ? `Domínio: ${dom}` : 'Detalhes da pasta'),
+        h('div.n4t-detalhe-corpo',
+          p.origem_rel ? h('div.apoio.mono.n4t-quebra', seguro(`${txt(p.area_id)}/${txt(p.origem_rel)}`)) : null,
+          dom ? h('div.n4t-dominio',
+            h('span.apoio', 'Domínio próprio: '),
+            h('span.mono', seguro(dom)), ' ',
+            h('span.selo', { 'data-tls': txt(p.dominio_tls_estado) }, ROT_TLS[p.dominio_tls_estado] || txt(p.dominio_tls_estado, '—')),
+          ) : null,
+        ),
+      ) : null,
+      h('div.n4t-card-acoes-linha',
         abreLink(p)
-          ? h('a.botao.pequeno', { href: `/publicados/${enc(slug)}/abrir`, target: '_blank', rel: 'noopener noreferrer', 'data-acao': 'abrir-publicado' }, 'Abrir link ↗')
-          : botaoForaDeOnda('Abrir link', { acao: 'abrir-publicado', icone: 'externo', nome: 'publicado_abrir', motivo: ehPagina(p) ? MOTIVO_ABRIR_DESLIGADO : MOTIVO_PROGRAMA }),
-        linkCopiavel ? botao('Copiar link', { classe: 'pequeno', icone: 'copiar', 'data-acao': 'copiar-link' }, () => copiarTexto(linkCopiavel, avisar)) : null,
-        botao('Citar pra IA', { classe: 'primario pequeno', 'data-acao': 'citar-publicado' }, () => this.citarParaIA(p)),
-        botao('Pedir ajuste à IA', { classe: 'pequeno', 'data-acao': 'conversar-publicado' }, () => this.conversarSobre(p)),
-        p.origem_rel ? botao('Ver pasta em Arquivos', { classe: 'pequeno', icone: 'pasta', 'data-acao': 'ver-pasta' }, () => (this.aoAbrirPasta ? this.aoAbrirPasta(p.origem_rel) : copiarTexto(p.origem_rel, avisar))) : null,
-        // ligar (c4_apps.rs): de verdade na página (cópia e ao vivo). Republicar: só a cópia; o ao vivo
-        // acompanha a pasta (422 republicar_so_foto). Programa e serviço dependem do ajudante (501).
-        pode && ehPagina(p) && ESTADOS_LIGAVEIS.includes(txt(p.estado, 'ativo'))
-          ? botao(txt(p.estado, 'ativo') === 'ativo' ? 'Desligar' : 'Ligar', { classe: 'pequeno', 'data-acao': 'ligar-publicado' }, () => this.ligar(p, txt(p.estado, 'ativo') !== 'ativo'))
+          ? h('a.botao.pequeno', { href: `/publicados/${enc(slug)}/abrir`, target: '_blank', rel: 'noopener noreferrer', 'data-acao': 'abrir-publicado' }, 'Abrir ↗')
           : null,
-        pode && p.modo === 'foto' ? botao('Republicar', { classe: 'pequeno', 'data-acao': 'republicar' }, () => this.republicar(p)) : null,
-        pode && p.modo === 'aovivo' ? botaoForaDeOnda('Republicar', { acao: 'republicar', nome: 'publicado_republicar', motivo: MOTIVO_REPUBLICAR }) : null,
-        pode && processo ? botaoForaDeOnda(p.estado === 'desligado' ? 'Ligar' : 'Desligar', { acao: 'ligar-publicado', nome: 'publicado_ligar_processo', motivo: MOTIVO_PROGRAMA }) : null,
-        pode && processo ? botaoForaDeOnda('Republicar', { acao: 'republicar', nome: 'publicado_republicar_processo', motivo: MOTIVO_PROGRAMA }) : null,
-        pode && !tituloPedeConfirmacao(p) ? botao('Editar título', { classe: 'pequeno', icone: 'editar', 'data-acao': 'editar-publicado' }, () => this.editarTextos(p)) : null,
-        pode && tituloPedeConfirmacao(p) ? botaoForaDeOnda('Editar título', { acao: 'editar-publicado', nome: 'publicado_titulo_porta', motivo: MOTIVO_TITULO_PORTA }) : null,
-        pode && vis === 'senha' ? botao('Trocar senha', { classe: 'pequeno', 'data-acao': 'trocar-senha-pub' }, () => this.senha(p)) : null,
-        pode ? botao(dom ? 'Trocar domínio' : 'Domínio próprio', { classe: 'pequeno', 'data-acao': 'dominio-pub' }, () => this.dominio(p)) : null,
-        pode && dom ? botao('Remover domínio', { classe: 'pequeno', 'data-acao': 'remover-dominio' }, () => this.tirarDominio(p)) : null,
-        pode && processo ? botaoForaDeOnda('Apagar', { classe: 'perigo pequeno', acao: 'apagar-publicado', nome: 'publicado_apagar_processo', motivo: MOTIVO_PROGRAMA }) : null,
-        pode && !processo ? botao('Apagar', { classe: 'perigo pequeno', icone: 'lixeira', 'data-acao': 'apagar-publicado' }, () => this.apagar(p)) : null,
+        btCopiar,
+        botao('Pedir à IA', { classe: 'primario pequeno', 'data-acao': 'conversar-publicado' }, () => this.conversarSobre(p)),
+        menuMais,
       ),
     );
   }
@@ -738,7 +822,7 @@ export class PainelPublicados {
     dialogoForm({
       titulo: mudandoModo ? 'Proteger com senha' : 'Trocar senha',
       rotuloOk: 'Salvar senha',
-      corpo: [h('p.apoio', `De ${SENHA_PUB_MIN} a ${SENHA_PUB_MAX} caracteres. A senha fica guardada só como resumo (Argon2id) e nunca é mostrada de novo. Link com senha também passa pela liberação de um administrador.`), s1.el, s2.el],
+      corpo: [h('p.apoio', `De ${SENHA_PUB_MIN} a ${SENHA_PUB_MAX} caracteres. A senha fica guardada apenas como resumo seguro e nunca é exibida de novo. Link com senha também passa pela liberação de um administrador.`), s1.el, s2.el],
       enviar: async () => {
         const a = s1.lerEZerar();
         const b = s2.lerEZerar();
@@ -795,7 +879,7 @@ export class PainelPublicados {
     let areas = [];
     try { areas = lista(obj((await ler('/api/v1/areas')).dados).areas).filter((a) => a && !a.arquivada && txt(a.id)); } catch (e) { avisar(textoErro(e), true); return; }
     if (!areas.length) { avisar('Você não tem área para publicar.', true); return; }
-    const titulo = h('input.campo', { type: 'text', autocomplete: 'off', maxlength: '120', 'aria-label': 'Título' });
+    const titulo = h('input.campo', { type: 'text', autocomplete: 'off', maxlength: String(TITULO_PUB_MAX), 'aria-label': 'Título' });
     const slug = h('input.campo.mono', { type: 'text', autocomplete: 'off', spellcheck: 'false', maxlength: '32', 'aria-label': 'Endereço (slug)', placeholder: 'proposta-cliente' });
     let slugTocado = false;
     titulo.addEventListener('input', () => { if (!slugTocado) slug.value = slugDeTitulo(titulo.value); });
@@ -820,10 +904,9 @@ export class PainelPublicados {
         h('div.acoes', botaoForaDeOnda('Programa em contêiner', { acao: 'novo-programa', nome: 'publicado_programa', motivo: MOTIVO_PROGRAMA })),
       ],
       enviar: async () => {
-        const t = titulo.value.trim();
+        const { titulo: t } = textosPublicado(titulo.value, '');
         const s = slug.value.trim().toLowerCase();
         const o = origemPub(pasta.value);
-        if (!t) throw 'Informe o título.';
         if (!RE_SLUG_PUB.test(s)) throw 'Endereço: até 32 letras minúsculas, números e hífen.';
         if (!o) throw 'Pasta de origem: caminho dentro da área com ao menos uma subpasta (ex.: docs/proposta).';
         let senha;
@@ -897,10 +980,11 @@ const FILTROS_HAB = [['todas', 'Todas'], ['ligadas', 'Ligadas'], ['instalacao', 
 const ESCOPOS = [['pessoal', 'Pessoal'], ['equipe', 'Equipe'], ['pasta', 'Pasta']];
 
 export class PainelHabilidades {
-  constructor({ aoMudar, aoNovoPedido }) {
+  constructor({ aoMudar, aoNovoPedido, aoIrBiblioteca }) {
     carregarCssN4();
     this.aoMudar = aoMudar || (() => {});
     this.aoNovoPedido = aoNovoPedido || (() => {});
+    this.aoIrBiblioteca = aoIrBiblioteca || null;
     this.filtro = 'todas';
     this.busca = '';
     this.rec = new Recurso((s) => ler('/api/v1/habilidades', s).then((r) => r.dados), { aoMudar: () => this.aoMudar() });
@@ -914,9 +998,19 @@ export class PainelHabilidades {
     this.rec.carregar();
     const admin = souAdminPessoa();
     const barra = h('div.n4t-secao',
-      cabSecao('Habilidades', 'Roteiros que os agentes seguem. Nada vem de loja: instale de uma pasta, de um pacote ou de um repositório, sempre com revisão antes de ligar.',
+      cabSecao('Habilidades', 'Roteiros usados pelos agentes, instalados com revisão antes de ligar.',
         botao('Criar habilidade', { classe: 'pequeno', icone: 'novo', 'data-acao': 'criar-habilidade' }, () => this.criar()),
         botao('Instalar habilidade', { classe: 'primario', icone: 'baixar', 'data-acao': 'instalar-habilidade' }, () => this.instalar(admin))),
+      this.aoIrBiblioteca ? h('div.n4t-hab-modo',
+        segmentos('Origem das habilidades', [['instaladas', 'Instaladas'], ['comunidade', 'Comunidade']], 'instaladas', (v) => {
+          if (v === 'comunidade') this.aoIrBiblioteca('skill');
+        }, 'modo-habilidades'),
+        h('button.n4t-ponteiro-sub', {
+          type: 'button',
+          'data-acao': 'ir-biblioteca-skills',
+          on: { click: () => this.aoIrBiblioteca('skill') },
+        }, 'Explorar skills na Biblioteca →'),
+      ) : null,
       h('div.n4t-filtros', this.campoBusca, segmentos('Filtrar habilidades', FILTROS_HAB, this.filtro, (v) => { this.filtro = v; this.aoMudar(); }, 'filtro-hab')),
     );
     return [barra, this.rec.render((d) => {
@@ -929,7 +1023,10 @@ export class PainelHabilidades {
         return [x.nome, x.descricao, x.quando_usar].map((v) => txt(v).toLowerCase()).some((v) => v.includes(this.busca));
       });
       if (!todas.length) return vazioN4('Nenhuma habilidade ainda', 'Crie uma do zero ou instale de uma pasta, pacote ou repositório.', botao('Instalar habilidade', { classe: 'pequeno' }, () => this.instalar(admin)));
-      if (!vis.length) return vazioN4('Nada com esse filtro', 'Troque o filtro ou a busca.');
+      if (!vis.length) {
+        return vazioN4('Nada com esse filtro', 'Troque o filtro ou limpe a busca.',
+          botao('Limpar filtro', { classe: 'pequeno', 'data-acao': 'limpar-filtro-hab' }, () => { this.filtro = 'todas'; this.busca = ''; this.campoBusca.value = ''; this.aoMudar(); }));
+      }
       return h('div.n4t-grade', vis.map((x) => this.cartao(x, admin, obj(d.politica))));
     })];
   }
@@ -1162,10 +1259,11 @@ export function promptRevisaoBiblioteca(item) {
 }
 
 export class PainelBiblioteca {
-  constructor({ aoMudar, aoNovoPedido }) {
+  constructor({ aoMudar, aoNovoPedido, aoIrHabilidades }) {
     carregarCssN4();
     this.aoNovoPedido = aoNovoPedido || (() => {});
     this.aoMudar = aoMudar || (() => {});
+    this.aoIrHabilidades = aoIrHabilidades || null;
     this.filtroTipo = 'todos';
     this.busca = '';
     this.forcarAtualizar = false;
@@ -1186,7 +1284,7 @@ export class PainelBiblioteca {
     return [
       cabSecao(
         'Biblioteca da Comunidade',
-        'Apps isolados, Plugins, Skills e Templates compartilhados em corppane.com. Toda instalação passa por revisão de código por IA.',
+        'Apps isolados, Plugins, Skills e Templates auditados pela IA antes de instalar.',
         h('div.acoes',
           urlCom ? h('a.botao.pequeno', { href: urlCom, target: '_blank', rel: 'noopener noreferrer', 'data-acao': 'abrir-comunidade' }, 'Publicar / votar ↗') : null,
           urlIdeias ? h('a.botao.pequeno', { href: urlIdeias, target: '_blank', rel: 'noopener noreferrer', 'data-acao': 'abrir-ideias' }, 'Ideias ↗') : null,
@@ -1204,7 +1302,8 @@ export class PainelBiblioteca {
         const urlComDados = urlSeguraHttps(d.url_comunidade);
 
         if (!todos.length) {
-          return vazioN4('Biblioteca vazia', 'Nenhum app, plugin, skill ou template listado neste catálogo.');
+          return vazioN4('Biblioteca vazia', 'Nenhum app, plugin, skill ou template listado neste catálogo.',
+            botao('Atualizar catálogo', { classe: 'pequeno', 'data-acao': 'atualizar-biblioteca-vazia' }, () => { this.forcarAtualizar = true; this.rec.carregar(true); }));
         }
 
         const barraFiltros = h('div.n4t-barra',
@@ -1240,6 +1339,13 @@ export class PainelBiblioteca {
         ].filter(([cod, , , arr]) => (this.filtroTipo === 'todos' ? arr.length > 0 : this.filtroTipo === cod));
 
         const blocos = [];
+        if (this.filtroTipo === 'skill' && this.aoIrHabilidades) {
+          blocos.push(h('button.n4t-ponteiro-sub', {
+            type: 'button',
+            'data-acao': 'ir-habilidades-instaladas',
+            on: { click: () => this.aoIrHabilidades() },
+          }, '← Ver habilidades instaladas'));
+        }
         for (const [, titulo, sub, arr] of secoes) {
           const vis = filtrar(arr);
           if (this.busca && !vis.length) continue;
@@ -1249,7 +1355,10 @@ export class PainelBiblioteca {
             vis.length ? h('div.n4t-grade', vis.map((it) => this.cartao(it, urlComDados))) : h('p.apoio', 'Nenhum item neste filtro.'),
           );
         }
-        if (!blocos.length) blocos.push(vazioN4('Nada com esse filtro', 'Troque a busca ou a categoria.'));
+        if (!blocos.length) {
+          blocos.push(vazioN4('Nada com esse filtro', 'Troque a busca ou a categoria.',
+            botao('Limpar filtro', { classe: 'pequeno', 'data-acao': 'limpar-filtro-bib' }, () => { this.filtroTipo = 'todos'; this.busca = ''; this.aoMudar(); })));
+        }
         return [barraFiltros, ...blocos];
       }),
     ];

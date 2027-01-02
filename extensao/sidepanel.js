@@ -8,7 +8,48 @@ import { criarCanvasAvatar, repintarCanvasAvatar } from './lib/avatar.js';
 import { normalizarDominio, normalizarEntradaAllowlist, validarUrlBase } from './lib/dominios.js';
 import { normalizarCodigoPareamento } from './lib/protocolo.js';
 import { parsearEVerificarConvite } from './lib/convite.js';
+import { PALETAS_PAINEL } from './lib/armazenamento.js';
 import { PRODUTO } from './lib/produto.js';
+
+const PALETAS_SO_ESCURAS = new Set(['matrix', 'ambar']);
+let timerAviso = null;
+
+function normalizarPaletaPainel(valor) {
+  return PALETAS_PAINEL.includes(valor) ? valor : 'grade';
+}
+
+function pulsoCopiado(el, rotuloTemp = null) {
+  if (!el) return;
+  const orig = rotuloTemp !== null ? el.textContent : null;
+  el.setAttribute('data-copiado', '1');
+  if (rotuloTemp !== null) el.textContent = rotuloTemp;
+  clearTimeout(el._tmCopiado);
+  el._tmCopiado = setTimeout(() => {
+    el.removeAttribute('data-copiado');
+    if (orig !== null) el.textContent = orig;
+  }, 1600);
+}
+
+function vincularDoisToques(btn, rotuloNormal, rotuloArmado, aoConfirmar, janelaMs = 4000) {
+  if (!btn) return;
+  let tm = null;
+  const desarmar = () => {
+    clearTimeout(tm);
+    tm = null;
+    btn.removeAttribute('data-armado');
+    btn.textContent = rotuloNormal;
+  };
+  btn.addEventListener('click', async () => {
+    if (!btn.hasAttribute('data-armado')) {
+      btn.setAttribute('data-armado', '1');
+      btn.textContent = rotuloArmado;
+      tm = setTimeout(desarmar, janelaMs);
+      return;
+    }
+    desarmar();
+    await aoConfirmar();
+  });
+}
 
 const DESCRICOES_MODO = {
   acesso_total: 'Libera todas as abas sem pedir aprovação (domínios novos, mensageiros e Muse AI), mantendo sua lista de domínios bloqueados.',
@@ -44,7 +85,7 @@ function obterPonte() {
       if (msg.tipo === 'ORQ_OBTER_ESTADO') {
         return {
           ok: true,
-          versao: '0.5.6',
+          versao: '0.5.8',
           cfg: {
             url_base: '',
             conectado: false,
@@ -112,10 +153,12 @@ function aplicarTema(pref, prefPaleta) {
   const efetivo = temaResolvido(pref);
   document.documentElement.setAttribute('data-tema', efetivo);
   if (prefPaleta) {
-    document.documentElement.setAttribute('data-paleta', prefPaleta === 'oldschool' ? 'oldschool' : 'grade');
+    document.documentElement.setAttribute('data-paleta', normalizarPaletaPainel(prefPaleta));
   } else if (!document.documentElement.getAttribute('data-paleta')) {
     document.documentElement.setAttribute('data-paleta', 'grade');
   }
+  const paletaAtiva = document.documentElement.getAttribute('data-paleta') || 'grade';
+  const escuroVisual = efetivo === 'escuro' || PALETAS_SO_ESCURAS.has(paletaAtiva);
   const btnTema = document.getElementById('btn-tema');
   if (btnTema) {
     limpar(btnTema, icone(efetivo === 'escuro' ? 'sol' : 'lua'));
@@ -123,25 +166,32 @@ function aplicarTema(pref, prefPaleta) {
   }
   const ativo = Boolean(estadoAtual?.runtime?.atividade);
   if (avatarMarcaCanvas) {
-    repintarCanvasAvatar(avatarMarcaCanvas, { escuro: efetivo === 'escuro', ativo, quadro: quadroAvatar });
+    repintarCanvasAvatar(avatarMarcaCanvas, { escuro: escuroVisual, ativo, quadro: quadroAvatar });
   }
   if (avatarFuncCanvas) {
-    repintarCanvasAvatar(avatarFuncCanvas, { escuro: efetivo === 'escuro', ativo: false, quadro: 0 });
+    repintarCanvasAvatar(avatarFuncCanvas, { escuro: escuroVisual, ativo: false, quadro: 0 });
   }
 }
 
 function mostrarAviso(texto, tipo = 'erro') {
   const el = document.getElementById('aviso-global');
+  const txtEl = document.getElementById('aviso-global-texto');
   if (!el) return;
+  clearTimeout(timerAviso);
   if (!texto) {
     el.hidden = true;
-    el.textContent = '';
+    if (txtEl) txtEl.textContent = '';
+    else el.textContent = '';
     el.className = 'aviso-faixa';
     return;
   }
-  el.textContent = texto;
+  if (txtEl) txtEl.textContent = texto;
+  else el.textContent = texto;
   el.className = tipo === 'ok' ? 'aviso-faixa ok' : 'aviso-faixa';
   el.hidden = false;
+  if (tipo === 'ok') {
+    timerAviso = setTimeout(() => mostrarAviso(''), 3500);
+  }
 }
 
 function selecionarAba(nome) {
@@ -405,6 +455,8 @@ function renderizarCitacao(runtime) {
   }
   if (atalhos) atalhos.hidden = selecionando;
   if (blocoSel) blocoSel.hidden = !selecionando;
+  const detCitar = document.getElementById('detalhes-caixa-citar');
+  if (detCitar && (selecionando || pilha.length > 0)) detCitar.open = true;
   mostrarAvisoCitacao(runtime?.aviso_citacao || '');
 
   const idsVivos = new Set(pilha.map((c) => c.id).filter(Boolean));
@@ -697,9 +749,24 @@ function renderizarMuseAjustes(cfg, muse) {
   const ulPastas = document.getElementById('lista-muse-pastas');
   const pastas = muse?.pastas && typeof muse.pastas === 'object' ? muse.pastas : { grupos: [], atribuicoes: {} };
   const grupos = Array.isArray(pastas.grupos) ? pastas.grupos : [];
+  const contPastas = document.getElementById('cont-muse-pastas');
+  if (contPastas) contPastas.textContent = String(grupos.length);
   if (ulPastas) {
     if (!grupos.length) {
-      limpar(ulPastas, h('li.apoio', { texto: 'Nenhuma pasta criada.' }));
+      limpar(ulPastas, h('li.vazio-chips',
+        h('span.apoio', { texto: 'Nenhuma pasta criada. Sugestões rápidas:' }),
+        h('div.chips-rapidos', ['Trabalho', 'Campanhas'].map((sug) =>
+          h('button.chip-rapido', {
+            type: 'button',
+            texto: sug,
+            on: {
+              click: () => {
+                const inp = document.getElementById('inp-muse-pasta-nome');
+                if (inp) { inp.value = sug; inp.focus(); }
+              },
+            },
+          }))),
+      ));
     } else {
       const atr = pastas.atribuicoes && typeof pastas.atribuicoes === 'object' ? pastas.atribuicoes : {};
       limpar(
@@ -741,9 +808,24 @@ function renderizarMuseAjustes(cfg, muse) {
 
   const ulGatilhos = document.getElementById('lista-muse-gatilhos');
   const gatilhos = Array.isArray(muse?.gatilhos) ? muse.gatilhos : [];
+  const contGatilhos = document.getElementById('cont-muse-gatilhos');
+  if (contGatilhos) contGatilhos.textContent = String(gatilhos.length);
   if (ulGatilhos) {
     if (!gatilhos.length) {
-      limpar(ulGatilhos, h('li.apoio', { texto: 'Nenhum gatilho salvo.' }));
+      limpar(ulGatilhos, h('li.vazio-chips',
+        h('span.apoio', { texto: 'Nenhum gatilho salvo. Sugestões rápidas:' }),
+        h('div.chips-rapidos', ['/resumo', '/traduzir'].map((sug) =>
+          h('button.chip-rapido', {
+            type: 'button',
+            texto: sug,
+            on: {
+              click: () => {
+                const inp = document.getElementById('inp-muse-gatilho-cmd');
+                if (inp) { inp.value = sug; inp.focus(); }
+              },
+            },
+          }))),
+      ));
     } else {
       limpar(
         ulGatilhos,
@@ -908,18 +990,24 @@ function renderizar(estado) {
     await ponte.enviar({ tipo: 'ORQ_SALVAR_CONFIG', parcial: { allowlist_transfer: proxima } });
     await carregarEstado();
   });
+  const contAllow = document.getElementById('cont-allowlist');
+  if (contAllow) contAllow.textContent = String((cfg.allowlist_transfer || []).length);
 
   renderizarListaDominios('lista-bloqueados', cfg.dominios_bloqueados, async (dom) => {
     const proxima = cfg.dominios_bloqueados.filter((d) => d !== dom);
     await ponte.enviar({ tipo: 'ORQ_SALVAR_CONFIG', parcial: { dominios_bloqueados: proxima } });
     await carregarEstado();
   });
+  const contBloq = document.getElementById('cont-bloqueados');
+  if (contBloq) contBloq.textContent = String((cfg.dominios_bloqueados || []).length);
 
   renderizarListaDominios('lista-mensageiros', cfg.mensageiros_protegidos || [], async (dom) => {
     const proxima = (cfg.mensageiros_protegidos || []).filter((d) => d !== dom);
     await ponte.enviar({ tipo: 'ORQ_SALVAR_CONFIG', parcial: { mensageiros_protegidos: proxima } });
     await carregarEstado();
   });
+  const contMens = document.getElementById('cont-mensageiros');
+  if (contMens) contMens.textContent = String((cfg.mensageiros_protegidos || []).length);
 
   const selMuse = document.getElementById('sel-muse-aprovacao');
   if (selMuse) {
@@ -931,7 +1019,7 @@ function renderizar(estado) {
   }
   const selPaleta = document.getElementById('sel-paleta');
   if (selPaleta) {
-    selPaleta.value = cfg.paleta === 'oldschool' ? 'oldschool' : 'grade';
+    selPaleta.value = normalizarPaletaPainel(cfg.paleta);
   }
   renderizarMusePainel(cfg, muse);
   renderizarMuseAjustes(cfg, muse);
@@ -976,6 +1064,44 @@ function vincularEventos() {
     await ponte.enviar({ tipo: 'ORQ_SALVAR_CONFIG', parcial: { tema: proximo } });
   });
 
+  // Fechar aviso global
+  document.getElementById('btn-fechar-aviso')?.addEventListener('click', () => mostrarAviso(''));
+
+  // Colar convite em 1 toque
+  document.getElementById('btn-colar-convite')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    if (!navigator.clipboard?.readText) {
+      mostrarAviso('Área de transferência indisponível neste contexto. Cole com Ctrl+V.', 'erro');
+      return;
+    }
+    try {
+      const texto = String(await navigator.clipboard.readText() || '').trim();
+      if (!texto) {
+        mostrarAviso('A área de transferência está vazia.', 'erro');
+        return;
+      }
+      const inpConvite = document.getElementById('inp-convite');
+      if (inpConvite) inpConvite.value = texto;
+      await atualizarStatusConvite(texto);
+      pulsoCopiado(btn, 'Colado ✓');
+      mostrarAviso('Convite colado.', 'ok');
+    } catch {
+      mostrarAviso('Permita leitura da área de transferência ou cole manualmente.', 'erro');
+    }
+  });
+
+  // Chips rápidos de pedido na aba Caixa
+  for (const chip of document.querySelectorAll('[data-chip-pedido]')) {
+    chip.addEventListener('click', () => {
+      const inp = document.getElementById('inp-pedido');
+      if (!inp) return;
+      const texto = chip.getAttribute('data-chip-pedido') || '';
+      inp.value = inp.value.trim() ? `${inp.value.trim()} ${texto}` : texto;
+      inp.focus();
+      pulsoCopiado(chip);
+    });
+  }
+
   // Abas
   document.getElementById('aba-btn-painel')?.addEventListener('click', () => selecionarAba('painel'));
   document.getElementById('aba-btn-muse')?.addEventListener('click', () => selecionarAba('muse'));
@@ -994,7 +1120,7 @@ function vincularEventos() {
         elStatus.textContent = '';
         elStatus.classList.remove('ok', 'aviso-ok', 'aviso-erro');
       }
-      if (inpNome) inpNome.placeholder = 'Ex.: Chrome de trabalho (Leo)';
+      if (inpNome) inpNome.placeholder = 'Chrome do trabalho';
       return null;
     }
     const ver = await parsearEVerificarConvite(texto);
@@ -1099,16 +1225,28 @@ function vincularEventos() {
     await carregarEstado();
   });
 
-  document.getElementById('btn-parar')?.addEventListener('click', async () => {
-    await ponte.enviar({ tipo: 'ORQ_PARAR' });
-    await carregarEstado();
-  });
+  vincularDoisToques(
+    document.getElementById('btn-parar'),
+    'Parar',
+    'Confirmar parada?',
+    async () => {
+      await ponte.enviar({ tipo: 'ORQ_PARAR' });
+      await carregarEstado();
+    },
+    4000,
+  );
 
-  document.getElementById('btn-desconectar')?.addEventListener('click', async () => {
-    await ponte.enviar({ tipo: 'ORQ_DESCONECTAR' });
-    equipeCarregada = [];
-    await carregarEstado();
-  });
+  vincularDoisToques(
+    document.getElementById('btn-desconectar'),
+    'Desconectar',
+    'Confirmar desconexão?',
+    async () => {
+      await ponte.enviar({ tipo: 'ORQ_DESCONECTAR' });
+      equipeCarregada = [];
+      await carregarEstado();
+    },
+    4000,
+  );
 
   // Modo de atuação
   document.getElementById('seletor-modo')?.addEventListener('change', async (ev) => {
@@ -1256,12 +1394,17 @@ function vincularEventos() {
             if (btnAbrirCaixa) btnAbrirCaixa.hidden = false;
           }
         } else if (res.destino === 'rascunho') {
+          if (res.rascunho_url) {
+            ultimaCaixaUrl = res.rascunho_url;
+            if (btnAbrirCaixa) btnAbrirCaixa.hidden = false;
+          }
           txt = res.aba_aberta
             ? 'Rascunho aberto no portal: revise e envie por lá. Nada foi enviado ainda.'
             : `Rascunho criado: abra ${res.rascunho_url} para revisar e enviar (vale 10 minutos).`;
         } else {
           txt = `Enviado para a Caixa (conversa #${res.conversa_id}).`;
         }
+        pulsoCopiado(modoEnvio === 'rascunho' ? btnRasc : btnEnviar, modoEnvio === 'rascunho' ? 'Aberto ✓' : 'Enviado ✓');
         if (res.citacao_enviada && res.contexto_aba_ignorado) {
           txt += ' O texto da aba não foi junto: a aba ativa não é a da citação.';
         }
@@ -1288,6 +1431,7 @@ function vincularEventos() {
       tipo: 'ORQ_SALVAR_CONFIG',
       parcial: { perguntar_dominio_novo: Boolean(ev.target.checked) },
     });
+    pulsoCopiado(ev.target.closest('label'));
     await carregarEstado();
   });
 
@@ -1296,6 +1440,7 @@ function vincularEventos() {
       tipo: 'ORQ_SALVAR_CONFIG',
       parcial: { usar_debugger: Boolean(ev.target.checked) },
     });
+    pulsoCopiado(ev.target.closest('label'));
     await carregarEstado();
   });
 
@@ -1304,6 +1449,7 @@ function vincularEventos() {
       tipo: 'ORQ_SALVAR_CONFIG',
       parcial: { permitir_rede_privada: Boolean(ev.target.checked) },
     });
+    pulsoCopiado(ev.target.closest('label'));
     await carregarEstado();
   });
 
@@ -1441,9 +1587,10 @@ function vincularEventos() {
   });
 
   document.getElementById('sel-paleta')?.addEventListener('change', async (ev) => {
-    const valor = ev.target?.value === 'oldschool' ? 'oldschool' : 'grade';
+    const valor = normalizarPaletaPainel(ev.target?.value);
     aplicarTema(estadoAtual?.cfg?.tema || 'sistema', valor);
     await ponte.enviar({ tipo: 'ORQ_SALVAR_CONFIG', parcial: { paleta: valor } });
+    pulsoCopiado(ev.target);
     await carregarEstado();
   });
 

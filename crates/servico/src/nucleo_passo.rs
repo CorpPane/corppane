@@ -237,7 +237,7 @@ pub enum ResultadoDespachoCaixa {
         erro: String,
         passageiro: bool,
     },
-    /// A sessão vinculada à conversa não existe mais neste servidor: dispara `destino_sumiu`.
+    /// A sessão vinculada à conversa não existe mais neste servidor nem no nó: dispara `destino_sumiu`.
     SessaoSumida(String),
     Passageiro(String),
     Permanente(String),
@@ -5786,6 +5786,27 @@ fn aviso_do_aceite(v: &Value) -> Option<String> {
         .map(|m| format!("na fila: {m}"))
 }
 
+/// Classifica a resposta HTTP de erro devolvida por [`api::enviar_na_sessao`].
+/// Quando o nó confirma que a sessão não existe mais (`404 sessao.nao_encontrada`) ou a
+/// projeção sumiu entre a leitura e o envio (`404 recurso.nao_encontrado` / `"Sessão desconhecida."`),
+/// devolve [`ResultadoDespachoCaixa::SessaoSumida`] para acionar `destino_sumiu` / reencaminhamento
+/// imediato em vez de repetir em vão até desistir. Outros `404` (ex.: anexo/mídia) seguem passageiros.
+fn classificar_erro_envio_sessao(st: u16, v: &Value) -> ResultadoDespachoCaixa {
+    use ResultadoDespachoCaixa as R;
+    let msg = msg_erro_corpo(st, v);
+    let cod = v["erro"]["codigo"].as_str().unwrap_or_default();
+    if st == 404
+        && (cod == motor_contrato::contrato::SESSAO_NAO_ENCONTRADA.codigo
+            || (cod == "recurso.nao_encontrado" && msg == "Sessão desconhecida."))
+    {
+        return R::SessaoSumida(msg);
+    }
+    match st {
+        202 | 404 | 409 | 429 | 500..=599 => R::Passageiro(msg),
+        _ => R::Permanente(msg),
+    }
+}
+
 /// Manda um texto numa sessão que já existe neste servidor, com a chave de idempotência dada.
 /// É o miolo do ramo `Abrir` dos pedidos, da ordem de subida e da entrega de resposta de
 /// dúvida: confere a sessão e a máquina, monta o ator (pessoa ou serviço) e classifica o erro
@@ -5852,11 +5873,7 @@ async fn mandar_na_sessao_existente(
         },
         Err(resp) => {
             let (st, v) = ler_corpo_resposta(*resp).await;
-            let msg = msg_erro_corpo(st, &v);
-            match st {
-                202 | 404 | 409 | 429 | 500..=599 => R::Passageiro(msg),
-                _ => R::Permanente(msg),
-            }
+            classificar_erro_envio_sessao(st, &v)
         }
     }
 }
@@ -7436,5 +7453,97 @@ mod testes_failover_fixado_conta {
             None,
             "O nó fixado em \"Onde roda\" para esta área não pode abrir este trabalho (sem acesso, fora da área, sem a pasta, o agente ou a conta)."
         ));
+    }
+
+    #[test]
+    fn classificar_erro_envio_sessao_distingue_sessao_sumida_de_outros_404() {
+        assert_eq!(
+            classificar_erro_envio_sessao(
+                404,
+                &json!({
+                    "erro": {
+                        "codigo": "sessao.nao_encontrada",
+                        "mensagem": "Sessão não encontrada.",
+                        "pode_repetir": false
+                    }
+                })
+            ),
+            ResultadoDespachoCaixa::SessaoSumida("Sessão não encontrada.".to_owned())
+        );
+        assert_eq!(
+            classificar_erro_envio_sessao(
+                404,
+                &json!({
+                    "erro": {
+                        "codigo": "recurso.nao_encontrado",
+                        "mensagem": "Sessão desconhecida.",
+                        "pode_repetir": false
+                    }
+                })
+            ),
+            ResultadoDespachoCaixa::SessaoSumida("Sessão desconhecida.".to_owned())
+        );
+        assert_eq!(
+            classificar_erro_envio_sessao(
+                404,
+                &json!({
+                    "erro": {
+                        "codigo": "midia.nao_encontrada",
+                        "mensagem": "Mídia não encontrada.",
+                        "pode_repetir": false
+                    }
+                })
+            ),
+            ResultadoDespachoCaixa::Passageiro("Mídia não encontrada.".to_owned())
+        );
+        assert_eq!(
+            classificar_erro_envio_sessao(
+                404,
+                &json!({
+                    "erro": {
+                        "codigo": "recurso.nao_encontrado",
+                        "mensagem": "Nó desconhecido.",
+                        "pode_repetir": false
+                    }
+                })
+            ),
+            ResultadoDespachoCaixa::Passageiro("Nó desconhecido.".to_owned())
+        );
+        assert_eq!(
+            classificar_erro_envio_sessao(
+                409,
+                &json!({
+                    "erro": {
+                        "codigo": "sessao.em_turno",
+                        "mensagem": "Sessão ocupada."
+                    }
+                })
+            ),
+            ResultadoDespachoCaixa::Passageiro("Sessão ocupada.".to_owned())
+        );
+        assert_eq!(
+            classificar_erro_envio_sessao(
+                503,
+                &json!({
+                    "erro": {
+                        "codigo": "servidor.interno",
+                        "mensagem": "Falha interna."
+                    }
+                })
+            ),
+            ResultadoDespachoCaixa::Passageiro("Falha interna.".to_owned())
+        );
+        assert_eq!(
+            classificar_erro_envio_sessao(
+                403,
+                &json!({
+                    "erro": {
+                        "codigo": "acesso.proibido",
+                        "mensagem": "Sem permissão."
+                    }
+                })
+            ),
+            ResultadoDespachoCaixa::Permanente("Sem permissão.".to_owned())
+        );
     }
 }

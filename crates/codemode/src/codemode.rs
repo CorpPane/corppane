@@ -60,7 +60,7 @@ const GUIA_AJUDA: &str = concat!(
     "orq.wiki.ingerir(caminhoOuOpcoes?, opcoes?) | orq.wiki.ingestaoAtualizar(idOuArgs, opcoes?) | orq.wiki.revisoes(opcoes?) | orq.wiki.criarRevisao(args) | orq.wiki.resolverRevisao(id, opcoes?) | orq.wiki.lint(opcoes?) | orq.wiki.revarrer(projeto?)\n",
     "orq.rotinas.listar(filtro?: string): Promise<string>\n",
     "orq.rotinas.historico(slug: string): Promise<string>\n",
-    "orq.rotinas.pausar(slug: string) | orq.rotinas.ligar(slug: string) | orq.rotinas.disparar(slug: string) | orq.rotinas.gatilho(args) | orq.rotinas.modelo(args) | orq.rotinas.agenda(args) | orq.rotinas.propor(args)\n",
+    "orq.rotinas.pausar(slug: string) | orq.rotinas.ligar(slug: string) | orq.rotinas.retomar(slug: string) | orq.rotinas.disparar(slug: string) | orq.rotinas.gatilho(args) | orq.rotinas.modelo(args) | orq.rotinas.agenda(args) | orq.rotinas.editar(args) | orq.rotinas.propor(args)\n",
     "orq.fiscal.diagnosticar(produto?: string) | orq.fiscal.provarGit(produto?: string) | orq.fiscal.cobrar(args: { entrega?: number; lote?: number; conversa?: number; motivo?: string; mensagem: string }) | orq.fiscal.proporAcao(args: { pergunta: string; titulo?: string; contexto?: string; acoes: Array<{ acao: \"voltar\"|\"voltar_e_subir_lote\"|\"retirar\"|\"no_ar\"; entregas: number[]; parar_conversa?: boolean }> })\n",
     "orq.agendar(args: Record<string, unknown>) | orq.agendados.listar() | orq.agendados.cancelar(id: number)\n",
     "orq.computador(acaoOuOpcoes: \"usar\"|\"estado\"|\"ajuda\"|\"desligar\"|\"listar_sites\" | object): Promise<string> (usar: { site, operacao: \"ler\"|\"clicar\"|\"digitar\"|\"tecla\"|\"navegar\"|…, ref?, seletor?, texto?, tecla? })\n",
@@ -250,11 +250,13 @@ globalThis.orq = Object.freeze({{
     listar: (f) => __pedir('rotinas', 'listar', typeof f === 'string' ? {{ filtro: f }} : (f ?? {{}})),
     historico: (s) => __pedir('rotinas', 'historico', typeof s === 'string' ? {{ slug: s }} : (s ?? {{}})),
     pausar: (s) => __pedir('rotinas', 'pausar', typeof s === 'string' ? {{ slug: s }} : (s ?? {{}})),
-    ligar: (s) => __pedir('rotinas', 'ligar', typeof s === 'string' ? {{ slug: s }} : (s ?? {{}})),
+    ligar: (s) => __pedir('rotinas', 'retomar', typeof s === 'string' ? {{ slug: s }} : (s ?? {{}})),
+    retomar: (s) => __pedir('rotinas', 'retomar', typeof s === 'string' ? {{ slug: s }} : (s ?? {{}})),
     disparar: (s) => __pedir('rotinas', 'disparar', typeof s === 'string' ? {{ slug: s }} : (s ?? {{}})),
     gatilho: (args) => __pedir('rotinas', 'gatilho', args ?? {{}}),
     modelo: (args) => __pedir('rotinas', 'modelo', args ?? {{}}),
     agenda: (args) => __pedir('rotinas', 'agenda', args ?? {{}}),
+    editar: (args) => __pedir('rotinas', 'editar', args ?? {{}}),
     propor: (args) => __pedir('rotinas', 'propor', typeof args === 'string' ? {{ catalogo_slug: args }} : (args ?? {{}})),
   }}),
   fiscal: Object.freeze({{
@@ -1954,14 +1956,15 @@ impl PonteCodeMode {
         if metodo != "listar" && metodo != "historico" {
             self.exigir_sem_contaminacao(&format!("orq.rotinas.{metodo}"))?;
         }
+        let acao = if metodo == "ligar" { "retomar" } else { metodo };
         let mut norm = normalizar_args_rotinas(&args);
-        norm.insert("acao".to_owned(), Value::String(metodo.to_owned()));
+        norm.insert("acao".to_owned(), Value::String(acao.to_owned()));
         desp.chamar_modulo_com_opcoes(
             &self.pessoa,
             &self.conversa,
             ChamadaHostModulo {
                 alvo: "rotinas".to_owned(),
-                metodo: metodo.to_owned(),
+                metodo: acao.to_owned(),
                 args: norm,
             },
             &self.opcoes,

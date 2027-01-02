@@ -25,6 +25,7 @@ import {
 } from './dominios.js';
 import { estimarBytesImagemBase64, MAX_PRINT_BYTES, VERSAO_EXTENSAO } from './protocolo.js';
 import { PRODUTO } from './produto.js';
+import { descreverAcaoOverlay } from './overlay-texto.js';
 import {
   HOST_MUSE,
   LIMITES_MUSE,
@@ -1918,6 +1919,23 @@ export function criarExecutorAcoes({
     return true;
   }
 
+  const avisarOverlayExecutando = async (tabId, acaoNome, paramsAcao, contextoAcao) => {
+    if (!tabId || !notificarOverlay) return;
+    const desc = descreverAcaoOverlay({
+      acao: acaoNome,
+      params: paramsAcao,
+      contexto: contextoAcao,
+      fase: 'executando',
+    });
+    await notificarOverlay(tabId, {
+      estado: 'executando',
+      acao: acaoNome,
+      titulo: desc.titulo,
+      contexto: desc.subtitulo,
+      detalhe: desc.detalhe,
+    });
+  };
+
   /** Despacha um comando da lista fechada de 25 ações (`ACOES_CHROME`). */
   async function executarComando(cmd) {
     const acao = String(cmd?.acao || '').trim();
@@ -2064,14 +2082,26 @@ export function criarExecutorAcoes({
           const motivo = String(params.motivo || 'Preciso da sua ajuda nesta aba.').trim().slice(0, 500);
           const aba = await resolverAbaAlvo(params, cfg, false);
           const tabId = aba?.id ?? extrairTabIdParam(params);
+          const agoraAjuda = Date.now();
           await armazenamento.salvarEstadoSessao({
-            ajuda: { motivo, tab_id: tabId, em: Date.now() },
+            ajuda: { motivo, tab_id: tabId, em: agoraAjuda },
           });
+          if (aba && !aba.active && chromeApi?.tabs?.update) {
+            await chromeApi.tabs.update(aba.id, { active: true }).catch(() => {});
+          }
           if (tabId && notificarOverlay) {
+            const desc = descreverAcaoOverlay({
+              acao: 'ajuda',
+              params: { motivo },
+              contexto: motivo,
+              fase: 'ajuda',
+            });
             await notificarOverlay(tabId, {
               estado: 'ajuda',
               acao: 'ajuda',
-              contexto: motivo,
+              titulo: desc.titulo,
+              contexto: desc.subtitulo,
+              detalhe: desc.detalhe,
             });
           }
           return {
@@ -2143,9 +2173,7 @@ export function criarExecutorAcoes({
             }
           }
 
-          if (notificarOverlay) {
-            await notificarOverlay(criada.id, { estado: 'executando', acao: 'abrir', contexto });
-          }
+          await avisarOverlayExecutando(criada.id, 'abrir', { ...params, url: urlFinal }, contexto);
           return {
             ok: true,
             dados: {
@@ -2197,6 +2225,7 @@ export function criarExecutorAcoes({
           }
           violacoesSsrfAba.delete(aba.id);
           const grupoId = await garantirGrupoRoxo(aba.id);
+          await avisarOverlayExecutando(aba.id, 'navegar', { ...params, url: v.url }, contexto);
           const monitor = await prepararMonitorCdpNavegacao(aba.id, cfg);
           let atualizada = await chromeApi.tabs.update(aba.id, { url: v.url });
           await Promise.resolve();
@@ -2208,9 +2237,7 @@ export function criarExecutorAcoes({
             await chromeApi.tabs.update(aba.id, { url: 'about:blank' }).catch(() => {});
             throw new Error(monitor.violacao);
           }
-          if (notificarOverlay) {
-            await notificarOverlay(aba.id, { estado: 'executando', acao: 'navegar', contexto });
-          }
+          await avisarOverlayExecutando(aba.id, 'navegar', { ...params, url: v.url }, contexto);
           return {
             ok: true,
             dados: {
@@ -2276,9 +2303,7 @@ export function criarExecutorAcoes({
             await validarDestinoNavegacaoOuErro(urlAtual, cfg);
           }
           await garantirGrupoRoxo(aba.id);
-          if (notificarOverlay) {
-            await notificarOverlay(aba.id, { estado: 'executando', acao: 'ler', contexto });
-          }
+          await avisarOverlayExecutando(aba.id, 'ler', params, contexto);
           const maxChars = params.max_chars ?? params.maxChars ?? 18_000;
           const dados = await executarNaPagina(aba.id, fnLerPagina, [maxChars]);
           const urlExtraida = String(dados?.url || '').trim();
@@ -2292,6 +2317,7 @@ export function criarExecutorAcoes({
         case 'print': {
           const aba = await resolverAbaAlvo(params, cfg, true);
           await garantirGrupoRoxo(aba.id);
+          await avisarOverlayExecutando(aba.id, acao, params, contexto);
           const cap = await capturarImagemAba(aba, params, cfg);
           return {
             ok: true,
@@ -2313,9 +2339,7 @@ export function criarExecutorAcoes({
           aba = await exigirAprovacaoERevalidar('clicar', aba);
           garantirNaoAlvoAprovacaoMuseParams(aba, params);
           await garantirGrupoRoxo(aba.id);
-          if (notificarOverlay) {
-            await notificarOverlay(aba.id, { estado: 'executando', acao: 'clicar', contexto });
-          }
+          await avisarOverlayExecutando(aba.id, 'clicar', params, contexto);
           const seletor = params.seletor ?? params.selector ?? '';
           const textoAlvo = params.texto ?? params.text ?? '';
           const xParam = typeof params.x === 'number' ? params.x : null;
@@ -2381,9 +2405,7 @@ export function criarExecutorAcoes({
           aba = await exigirAprovacaoERevalidar('digitar', aba);
           garantirNaoAlvoAprovacaoMuseParams(aba, params);
           await garantirGrupoRoxo(aba.id);
-          if (notificarOverlay) {
-            await notificarOverlay(aba.id, { estado: 'executando', acao: 'digitar', contexto });
-          }
+          await avisarOverlayExecutando(aba.id, 'digitar', params, contexto);
           const texto = String(params.texto ?? params.text ?? '');
           const seletor = params.seletor ?? params.selector ?? '';
           const limpar = Boolean(params.limpar);
@@ -2423,9 +2445,7 @@ export function criarExecutorAcoes({
           aba = await exigirAprovacaoERevalidar('preencher', aba);
           garantirNaoAlvoAprovacaoMuseParams(aba, params);
           await garantirGrupoRoxo(aba.id);
-          if (notificarOverlay) {
-            await notificarOverlay(aba.id, { estado: 'executando', acao: 'preencher', contexto });
-          }
+          await avisarOverlayExecutando(aba.id, 'preencher', params, contexto);
           const campos = Array.isArray(params.campos)
             ? params.campos.map((c) => ({
                 seletor: c.seletor ?? c.selector ?? '',
@@ -2503,13 +2523,7 @@ export function criarExecutorAcoes({
           }
           garantirNaoAlvoAprovacaoMuseParams(aba, params);
           await garantirGrupoRoxo(aba.id);
-          if (notificarOverlay) {
-            await notificarOverlay(aba.id, {
-              estado: 'executando',
-              acao: 'preencher_cofre',
-              contexto: contexto || `Preencher login (${nomeChave || 'cofre'})`,
-            });
-          }
+          await avisarOverlayExecutando(aba.id, 'preencher_cofre', { chave: nomeChave, campo: params.campo }, contexto);
           const campoPedido = String(params.campo || '').trim().toLowerCase();
           let ordem = [];
           if (campoPedido && campoPedido !== 'todos') {
@@ -2605,6 +2619,7 @@ export function criarExecutorAcoes({
           let aba = await resolverAbaAlvo(params, cfg, true);
           aba = await exigirAprovacaoERevalidar('selecionar', aba);
           await garantirGrupoRoxo(aba.id);
+          await avisarOverlayExecutando(aba.id, 'selecionar', params, contexto);
           const seletor = String(params.seletor ?? params.selector ?? '');
           if (!seletor) throw new Error('Informe o seletor do campo <select>.');
           const res = await executarNaPagina(aba.id, fnSelecionar, [
@@ -2629,6 +2644,7 @@ export function criarExecutorAcoes({
           }
           await garantirGrupoRoxo(aba.id);
           const tecla = String(params.tecla ?? params.key ?? 'Enter');
+          await avisarOverlayExecutando(aba.id, 'tecla', { ...params, tecla }, contexto);
           const usarReal = params.real !== false && cfg.usar_debugger && Boolean(chromeApi?.debugger?.sendCommand);
           if (usarReal && (await anexarDebugger(aba.id, cfg))) {
             if (!aba.active) await aplicarFocoEmuladoSegundoPlano(aba.id, cfg);
@@ -2647,6 +2663,7 @@ export function criarExecutorAcoes({
           let aba = await resolverAbaAlvo(params, cfg, true);
           aba = await exigirAprovacaoERevalidar('rolar', aba, { verificarMensageiro: false });
           await garantirGrupoRoxo(aba.id);
+          await avisarOverlayExecutando(aba.id, 'rolar', params, contexto);
           const seletor = params.seletor ?? params.selector ?? null;
           const dx = Number(params.dx ?? 0) || 0;
           const dy = Number(params.dy ?? 400) || 0;
@@ -2705,6 +2722,7 @@ export function criarExecutorAcoes({
           }
 
           const aba = await resolverAbaAlvo(params, cfg, true);
+          await avisarOverlayExecutando(aba.id, 'esperar', params, contexto);
           const limite = inicio + ms;
           while (Date.now() <= limite) {
             const okCond = await executarNaPagina(aba.id, fnVerificarCondicaoEspera, [seletor, texto, ausente]);
@@ -2735,6 +2753,7 @@ export function criarExecutorAcoes({
             optsRevalidacao: { bloquearAvaliarMensageiro: true },
           });
           await garantirGrupoRoxo(aba.id);
+          await avisarOverlayExecutando(aba.id, 'avaliar', params, contexto);
           const expressao = String(params.expressao ?? params.codigo ?? '').trim();
           if (!expressao) throw new Error('Informe a expressão para avaliar na página.');
           const anexado = await anexarDebugger(aba.id, cfg);
@@ -2865,6 +2884,7 @@ export function criarExecutorAcoes({
 
         case 'rede': {
           const aba = await resolverAbaAlvo(params, cfg, true);
+          await avisarOverlayExecutando(aba.id, 'rede', params, contexto);
           const sub = String(params.acao_rede || params.modo || 'ler').toLowerCase();
           if (sub === 'limpar') {
             buffers.rede.set(aba.id, []);
@@ -2879,6 +2899,7 @@ export function criarExecutorAcoes({
 
         case 'console': {
           const aba = await resolverAbaAlvo(params, cfg, true);
+          await avisarOverlayExecutando(aba.id, 'console', params, contexto);
           const sub = String(params.acao_console || params.modo || 'ler').toLowerCase();
           if (sub === 'limpar') {
             buffers.console.set(aba.id, []);
@@ -2936,6 +2957,7 @@ export function criarExecutorAcoes({
             if (!v.ok) throw new Error(v.erro);
           }
           await garantirGrupoRoxo(aba.id);
+          await avisarOverlayExecutando(aba.id, 'transferir_arquivo', params, contexto);
           const ctrl = new AbortController();
           const timer = setTimeout(() => ctrl.abort(), TIMEOUT_TRANSFER_MS);
           let resp;
@@ -3103,13 +3125,7 @@ export function criarExecutorAcoes({
             const novaAba = await chromeApi.tabs.create({ url: URL_MUSE_INICIAL, active: ativa });
             const grupoId = await garantirGrupoRoxo(novaAba.id);
             const focoEmulado = !ativa ? await aplicarFocoEmuladoSegundoPlano(novaAba.id, cfg) : false;
-            if (notificarOverlay) {
-              await notificarOverlay(novaAba.id, {
-                estado: 'executando',
-                acao: 'muse:abrir',
-                contexto: contexto || 'Abrindo Meta Muse AI',
-              });
-            }
+            await avisarOverlayExecutando(novaAba.id, 'muse:abrir', params, contexto);
             return {
               ok: true,
               dados: {
@@ -3172,13 +3188,7 @@ export function criarExecutorAcoes({
             }
           }
 
-          if (notificarOverlay) {
-            await notificarOverlay(aba.id, {
-              estado: 'executando',
-              acao: `muse:${operacao}`,
-              contexto: contexto || `Meta Muse AI (${operacao})`,
-            });
-          }
+          await avisarOverlayExecutando(aba.id, `muse:${operacao}`, params, contexto);
 
           if (operacao === 'estado') {
             const ponte = await garantirPonteMuseMain(aba.id, Boolean(params.atualizar_cota));

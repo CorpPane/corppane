@@ -16,7 +16,7 @@
 //! servidor confirmar; o descarte normal (M-34) só tira evento já
 //! confirmado. Os degraus do M-72 estão em `retencao` e em `Transacao::evento`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +41,7 @@ const SESSOES: TableDefinition<&str, &[u8]> = TableDefinition::new("sessoes");
 const PEDIDOS: TableDefinition<&str, &[u8]> = TableDefinition::new("pedidos");
 const PERGUNTAS: TableDefinition<&str, &[u8]> = TableDefinition::new("perguntas");
 const SAIDAS: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("saidas");
+const SAIDAS_ORDEM: TableDefinition<u64, (&str, &str)> = TableDefinition::new("saidas_ordem");
 
 /// Erro de armazenamento. `cheio` quando o disco não tem espaço (M-72).
 #[derive(Debug, Clone)]
@@ -146,7 +147,11 @@ pub fn agora_ms() -> u64 {
 /// queda do processo só se perde o que estava em memória (pedaços de texto,
 /// uso, plano, ferramenta, sinal de vida); evento de estado, comando,
 /// pedido e pergunta continuam fechando na hora, com `fsync`.
-pub const PRAZO_LOTE: std::time::Duration = std::time::Duration::from_millis(100);
+pub const PRAZO_LOTE: std::time::Duration = std::time::Duration::from_millis(250);
+/// Prazo para gravar apenas o avanço de `confirmado_ate` quando o nó fica ocioso
+/// (sem eventos novos em andamento). Durante atividade, `confirmado_ate` pega carona
+/// de graça na próxima transação de eventos/estado sem disparar um `fsync` próprio.
+pub const PRAZO_LOTE_CONFIRMACAO: std::time::Duration = std::time::Duration::from_secs(5);
 /// Prazo original do lote, sem lote em memória, para comparação. (Entre os dois
 /// houve 50 ms, ainda com uma transação por pedaço.)
 pub const PRAZO_LOTE_ANTIGO: std::time::Duration = std::time::Duration::from_millis(5);
@@ -220,6 +225,8 @@ struct Contadores {
     confirmado_ate: u64,
     bytes_nao_confirmados: u64,
     bytes_total: u64,
+    proxima_saida_seq: u64,
+    saidas_bytes: u64,
     lacunas: HashMap<String, Lacuna>,
     /// Transações confirmadas desde a abertura (com e sem `fsync`).
     geracao: u64,
@@ -227,6 +234,8 @@ struct Contadores {
     lote_gravacoes: u64,
     lote_bytes: u64,
     lote_desde: Option<std::time::Instant>,
+    /// Hora em que `confirmado_ate` avançou em memória sem commit próprio ainda.
+    confirmado_sujo_desde: Option<std::time::Instant>,
     /// Eventos de volume de cada sessão no lote aberto. Se o lote se
     /// perder (falha de escrita ao fechar), viram `lacuna` (M-72).
     lote_sessoes: HashMap<String, Lacuna>,
@@ -378,6 +387,8 @@ impl Armazenamento {
             msg: format!("outro motor já usa este armazenamento ({e})"),
         })?;
         let arquivo = pastas.armazenamento();
+        // Remove eventual arquivo temporário de reconstrução interrompida em boot anterior.
+        let _ = std::fs::remove_file(arquivo.with_file_name("armazenamento.redb.reconstruir"));
         // Cria o arquivo `0600` antes de o redb abrir (M-66).
         drop(caminhos::abrir_privado(&arquivo).map_err(erro)?);
         let eh_corrompido = |e: &redb::DatabaseError| match e {
@@ -429,37 +440,81 @@ impl Armazenamento {
             tx.open_table(EVENTOS).map_err(erro)?;
             tx.open_table(EV_SESSAO).map_err(erro)?;
             tx.open_table(SAIDAS).map_err(erro)?;
+            tx.open_table(SAIDAS_ORDEM).map_err(erro)?;
         }
-        let c = {
-            let mut meta = tx.open_table(META).map_err(erro)?;
-            let ler = |m: &redb::Table<&str, &[u8]>, k: &str| -> Res<Option<Value>> {
-                Ok(m.get(k)
-                    .map_err(erro)?
-                    .and_then(|v| serde_json::from_slice(v.value()).ok()))
+        let mut c = {
+            let (
+                epoca,
+                proximo_seq,
+                confirmado_ate,
+                bytes_nao_confirmados,
+                bytes_total,
+                saidas_opt,
+            ) = {
+                let mut meta = tx.open_table(META).map_err(erro)?;
+                let ler = |m: &redb::Table<&str, &[u8]>, k: &str| -> Res<Option<Value>> {
+                    Ok(m.get(k)
+                        .map_err(erro)?
+                        .and_then(|v| serde_json::from_slice(v.value()).ok()))
+                };
+                let epoca = match ler(&meta, "epoca")?.and_then(|v| v.as_str().map(str::to_owned)) {
+                    Some(e) => e,
+                    None => {
+                        let e = uuid::Uuid::new_v4().to_string();
+                        meta.insert("epoca", serde_json::to_vec(&e).map_err(erro)?.as_slice())
+                            .map_err(erro)?;
+                        e
+                    }
+                };
+                let num = |k: &str, p: u64| -> Res<u64> {
+                    Ok(ler(&meta, k)?.and_then(|v| v.as_u64()).unwrap_or(p))
+                };
+                let saidas_opt = if meta.get("saidas_bytes").map_err(erro)?.is_some() {
+                    Some((num("proxima_saida_seq", 1)?, num("saidas_bytes", 0)?))
+                } else {
+                    None
+                };
+                (
+                    epoca,
+                    num("proximo_seq", 1)?,
+                    num("confirmado_ate", 0)?,
+                    num("bytes_nao_confirmados", 0)?,
+                    num("bytes_total", 0)?,
+                    saidas_opt,
+                )
             };
-            let epoca = match ler(&meta, "epoca")?.and_then(|v| v.as_str().map(str::to_owned)) {
-                Some(e) => e,
+            let (proxima_saida_seq, saidas_bytes) = match saidas_opt {
+                Some(par) => par,
                 None => {
-                    let e = uuid::Uuid::new_v4().to_string();
-                    meta.insert("epoca", serde_json::to_vec(&e).unwrap().as_slice())
-                        .map_err(erro)?;
-                    e
+                    let (prox, bytes) = backfill_saidas_no_boot(&tx, cfg.teto_saidas_bytes)?;
+                    let mut meta = tx.open_table(META).map_err(erro)?;
+                    meta.insert(
+                        "proxima_saida_seq",
+                        serde_json::to_vec(&prox).map_err(erro)?.as_slice(),
+                    )
+                    .map_err(erro)?;
+                    meta.insert(
+                        "saidas_bytes",
+                        serde_json::to_vec(&bytes).map_err(erro)?.as_slice(),
+                    )
+                    .map_err(erro)?;
+                    (prox, bytes)
                 }
             };
-            let num = |k: &str, p: u64| -> Res<u64> {
-                Ok(ler(&meta, k)?.and_then(|v| v.as_u64()).unwrap_or(p))
-            };
             Contadores {
-                proximo_seq: num("proximo_seq", 1)?,
-                confirmado_ate: num("confirmado_ate", 0)?,
-                bytes_nao_confirmados: num("bytes_nao_confirmados", 0)?,
-                bytes_total: num("bytes_total", 0)?,
+                proximo_seq,
+                confirmado_ate,
+                bytes_nao_confirmados,
+                bytes_total,
+                proxima_saida_seq,
+                saidas_bytes,
                 epoca,
                 lacunas: HashMap::new(),
                 geracao: 0,
                 lote_gravacoes: 0,
                 lote_bytes: 0,
                 lote_desde: None,
+                confirmado_sujo_desde: None,
                 lote_sessoes: HashMap::new(),
                 pend_sessoes: Vec::new(),
                 pend_eventos: Vec::new(),
@@ -468,30 +523,43 @@ impl Armazenamento {
         };
         tx.set_quick_repair(true);
         tx.commit().map_err(erro)?;
-        // Compacta uma vez no boot se o arquivo físico inchou muito além do conteúdo lógico
-        // (o redb não encolhe o arquivo no filesystem após remoções sem `compact()`).
+        // Em arquivos já grandes (>= 256 MiB), poda eventos confirmados, saídas excedentes
+        // e comandos vencidos antes da decisão de reconstrução compacta, garantindo que um
+        // arquivo inchado (ex.: 4 GiB em produção) encolha de verdade na primeira subida.
         let mut tam_disco_log = 0u64;
         if let Ok(meta_arq) = std::fs::metadata(&arquivo) {
             let tam_disco = meta_arq.len();
             tam_disco_log = tam_disco;
-            let limite_folga = cfg
-                .teto_registro_bytes
-                .saturating_add(PISO_COMPACTACAO_BOOT_BYTES);
-            let muito_vazio = tam_disco >= PISO_COMPACTACAO_BOOT_BYTES
-                && tam_disco > c.bytes_total.saturating_mul(2).max(128 * 1024 * 1024);
-            if tam_disco > limite_folga || muito_vazio {
-                let forcar_compactacao = std::env::var("CORPPANE_COMPACTAR_BOOT")
-                    .ok()
-                    .is_some_and(|v| matches!(v.trim(), "1" | "true" | "sim"));
-                if tam_disco > TETO_COMPACTACAO_BOOT_SINCRONA_BYTES && !forcar_compactacao {
-                    eprintln!(
-                        "motor: armazenamento.redb ({} MiB) acima do limite de compactação síncrona no boot ({} MiB); pulando para não atrasar a conexão (use CORPPANE_COMPACTAR_BOOT=1 em manutenção)",
-                        tam_disco >> 20,
-                        TETO_COMPACTACAO_BOOT_SINCRONA_BYTES >> 20
-                    );
-                } else {
-                    let (_, novo_tam) = compactar_no_boot(&mut db, &arquivo, tam_disco);
+            let mut poda_falhou = false;
+            if tam_disco >= PISO_COMPACTACAO_BOOT_BYTES
+                && let Err(e) = podar_no_boot_se_grande(&db, &mut c, &cfg)
+            {
+                eprintln!("motor: poda no boot falhou ({e}); reabrindo armazenamento limpo");
+                db = reabrir_db_limpo(db, &arquivo)?;
+                poda_falhou = true;
+            }
+            if !poda_falhou && deve_reconstruir_no_boot(tam_disco, &c, &cfg) {
+                let bytes_vivos = c.bytes_total.saturating_add(c.saidas_bytes);
+                let (db_atual, reconstruido) =
+                    reconstruir_compacto_no_boot(db, &arquivo, tam_disco, bytes_vivos)?;
+                db = db_atual;
+                if let Some(novo_tam) = reconstruido {
                     tam_disco_log = novo_tam;
+                } else {
+                    let forcar_compactacao = std::env::var("CORPPANE_COMPACTAR_BOOT")
+                        .ok()
+                        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "sim"));
+                    if tam_disco > TETO_COMPACTACAO_BOOT_SINCRONA_BYTES && !forcar_compactacao {
+                        eprintln!(
+                            "motor: armazenamento.redb ({} MiB) acima do limite de compactação síncrona no boot ({} MiB) e sem espaço para reconstrução atômica; pulando para não atrasar a conexão",
+                            tam_disco >> 20,
+                            TETO_COMPACTACAO_BOOT_SINCRONA_BYTES >> 20
+                        );
+                    } else {
+                        let (db_pos, _, novo_tam) = compactar_no_boot(db, &arquivo, tam_disco)?;
+                        db = db_pos;
+                        tam_disco_log = novo_tam;
+                    }
                 }
             }
         }
@@ -649,6 +717,8 @@ impl Armazenamento {
             c.confirmado_ate = num("confirmado_ate", 0)?;
             c.bytes_nao_confirmados = num("bytes_nao_confirmados", 0)?;
             c.bytes_total = num("bytes_total", 0)?;
+            c.proxima_saida_seq = num("proxima_saida_seq", 1)?;
+            c.saidas_bytes = num("saidas_bytes", 0)?;
         }
         // M-72: o que o lote perdido tinha de cada sessão vira `lacuna`
         // antes do próximo evento gravado dela.
@@ -665,6 +735,36 @@ impl Armazenamento {
                     c.lacunas.insert(s, l);
                 }
             }
+        }
+        // M-72: se o lote em memória falhou por disco cheio, os pedaços de texto que
+        // não couberam no arquivo também viram `lacuna` (`motivo: "disco_cheio"`) antes
+        // do próximo evento gravado da sessão.
+        if self.esta_cheio() && !c.pend_eventos.is_empty() {
+            let mut manter = Vec::new();
+            let mut bytes_manter = 0u64;
+            for (ev, hora) in std::mem::take(&mut c.pend_eventos) {
+                if ev.nome == "mensagem.pedaco"
+                    && let Some(s) = ev.sessao.as_deref()
+                {
+                    let b = ev.dados["texto"].as_str().map_or(0, str::len) as u64;
+                    let l = c.lacunas.entry(s.to_owned()).or_insert_with(|| Lacuna {
+                        seq_anterior: ultimo,
+                        de_hora: hora.clone(),
+                        ate_hora: hora.clone(),
+                        pedacos: 0,
+                        bytes: 0,
+                        motivo: Some("disco_cheio"),
+                    });
+                    l.ate_hora = hora;
+                    l.pedacos += 1;
+                    l.bytes += b;
+                } else {
+                    bytes_manter += ev.dados["texto"].as_str().map_or(0, str::len) as u64 + 160;
+                    manter.push((ev, hora));
+                }
+            }
+            c.pend_eventos = manter;
+            c.pend_bytes = bytes_manter;
         }
         *g = Some(novo);
         drop(g);
@@ -713,6 +813,7 @@ impl Armazenamento {
         self.lote_falhou.store(false, Ordering::SeqCst);
         c.lote_gravacoes = 0;
         c.lote_bytes = 0;
+        c.confirmado_sujo_desde = None;
         // O lote em memória (se a reabertura o deixou) segue esperando o
         // próximo fechamento: o prazo recomeça.
         c.lote_desde = if c.tem_pendentes() {
@@ -740,7 +841,7 @@ impl Armazenamento {
     }
 
     fn gravar_lote_travado(&self, c: &mut Contadores) -> Res<()> {
-        if c.lote_desde.is_none() && !c.tem_pendentes() {
+        if c.lote_desde.is_none() && !c.tem_pendentes() && c.confirmado_sujo_desde.is_none() {
             return Ok(());
         }
         let falhou = |e: ErroArm| {
@@ -784,7 +885,7 @@ impl Armazenamento {
         if self.esta_fechado() {
             return Ok(());
         }
-        if c.lote_desde.is_none() && !c.tem_pendentes() {
+        if c.lote_desde.is_none() && !c.tem_pendentes() && c.confirmado_sujo_desde.is_none() {
             return Ok(());
         }
         self.gravar_lote_travado(&mut c)?;
@@ -926,8 +1027,19 @@ impl Armazenamento {
     }
 
     /// Hora da primeira gravação do lote aberto.
+    /// Quando só há avanço de `confirmado_ate` pendente em memória (sem eventos/sessões),
+    /// aguarda `PRAZO_LOTE_CONFIRMACAO` de ociosidade antes de disparar um commit próprio.
     pub fn lote_desde(&self) -> Option<std::time::Instant> {
-        self.escrita.lock().expect("trava").lote_desde
+        let c = self.escrita.lock().expect("trava");
+        if let Some(t) = c.lote_desde {
+            return Some(t);
+        }
+        if let Some(t_conf) = c.confirmado_sujo_desde
+            && t_conf.elapsed() >= PRAZO_LOTE_CONFIRMACAO
+        {
+            return Some(t_conf);
+        }
+        None
     }
 
     /// Espera até que tudo o que foi gravado até agora esteja durável. Se
@@ -1145,29 +1257,58 @@ impl Armazenamento {
         }
         c.confirmado_ate = ate_valido;
         c.bytes_nao_confirmados = c.bytes_nao_confirmados.saturating_sub(liberados);
-        if c.lote_desde.is_none() {
+        if self.lote_em_memoria() {
+            // Não abre lote curto de streaming: pega carona na próxima gravação e só
+            // força commit próprio após `PRAZO_LOTE_CONFIRMACAO` de ociosidade (ou na saída).
+            c.confirmado_sujo_desde
+                .get_or_insert_with(std::time::Instant::now);
+        } else if c.lote_desde.is_none() {
             c.lote_desde = Some(std::time::Instant::now());
             self.lote_aberto.notify_one();
         }
         Ok(ate <= ultimo)
     }
 
-    /// O registro passou do teto e há evento confirmado para tirar.
-    fn precisa_podar(&self, c: &Contadores) -> bool {
-        c.bytes_total > self.cfg.teto_registro_bytes && c.bytes_total > c.bytes_nao_confirmados
+    fn teto_confirmados(&self) -> u64 {
+        self.cfg
+            .teto_confirmados_bytes
+            .min(self.cfg.teto_registro_bytes)
     }
 
-    /// M-34: tira os eventos mais antigos **já confirmados** em bloco até 75% do teto
-    /// (histerese de 25% para evitar uma transação+fsync de poda a cada evento novo).
-    /// Evento não confirmado não sai por aqui.
+    fn precisa_podar_eventos(&self, c: &Contadores) -> bool {
+        let confirmados = c.bytes_total.saturating_sub(c.bytes_nao_confirmados);
+        confirmados > 0
+            && (c.bytes_total > self.cfg.teto_registro_bytes
+                || confirmados > self.teto_confirmados())
+    }
+
+    fn precisa_podar_saidas(&self, c: &Contadores) -> bool {
+        self.cfg.teto_saidas_bytes > 0 && c.saidas_bytes > self.cfg.teto_saidas_bytes
+    }
+
+    /// O registro passou do teto (total ou de confirmados) ou `saidas` passou do teto.
+    fn precisa_podar(&self, c: &Contadores) -> bool {
+        self.precisa_podar_eventos(c) || self.precisa_podar_saidas(c)
+    }
+
+    /// M-34 e M-36: tira eventos mais antigos **já confirmados** e saídas mais antigas
+    /// em bloco até 75% do respectivo teto (histerese de 25% para evitar uma
+    /// transação+fsync de poda a cada gravação). Evento não confirmado não sai por aqui.
     fn podar(&self) -> Res<()> {
         let mut c = self.escrita.lock().expect("trava");
         if self.esta_fechado() || !self.precisa_podar(&c) {
             return Ok(());
         }
-        let alvo = (self
+        let alvo_total = (self
             .cfg
             .teto_registro_bytes
+            .saturating_mul(HISTERESE_PODA_NUM))
+            / HISTERESE_PODA_DEN;
+        let alvo_confirmados =
+            (self.teto_confirmados().saturating_mul(HISTERESE_PODA_NUM)) / HISTERESE_PODA_DEN;
+        let alvo_saidas = (self
+            .cfg
+            .teto_saidas_bytes
             .saturating_mul(HISTERESE_PODA_NUM))
             / HISTERESE_PODA_DEN;
         let copia = c.clone();
@@ -1183,10 +1324,16 @@ impl Armazenamento {
             bytes: 0,
             volume: Vec::new(),
         };
-        let r = t
-            .drenar_pendentes()
-            .and_then(|_| t.podar_ate(alvo))
-            .and_then(|removidos| t.gravar_contadores().map(|_| removidos));
+        let r = t.drenar_pendentes().and_then(|_| {
+            let mut removidos = 0u64;
+            if self.precisa_podar_eventos(t.c) {
+                removidos += t.podar_eventos_ate(alvo_total, alvo_confirmados)?;
+            }
+            if self.precisa_podar_saidas(t.c) {
+                removidos += t.podar_saidas_ate(alvo_saidas)?;
+            }
+            t.gravar_contadores().map(|_| removidos)
+        });
         match r {
             // Nada confirmado para tirar: desfaz sem `fsync`, e o lote em
             // memória (se havia) volta a esperar o próximo fechamento.
@@ -1443,8 +1590,10 @@ impl Transacao<'_> {
             ("confirmado_ate", self.c.confirmado_ate),
             ("bytes_nao_confirmados", self.c.bytes_nao_confirmados),
             ("bytes_total", self.c.bytes_total),
+            ("proxima_saida_seq", self.c.proxima_saida_seq),
+            ("saidas_bytes", self.c.saidas_bytes),
         ] {
-            meta.insert(k, serde_json::to_vec(&v).unwrap().as_slice())
+            meta.insert(k, serde_json::to_vec(&v).map_err(erro)?.as_slice())
                 .map_err(erro)?;
         }
         Ok(())
@@ -1469,12 +1618,19 @@ impl Transacao<'_> {
     }
 
     /// M-34: tira os eventos mais antigos **já confirmados** até caber em
-    /// `alvo`. Evento não confirmado não sai por aqui. Devolve quantos saíram.
-    fn podar_ate(&mut self, alvo: u64) -> Res<u64> {
+    /// `alvo_total` e `alvo_confirmados`. Evento não confirmado não sai por aqui.
+    /// Devolve quantos saíram.
+    fn podar_eventos_ate(&mut self, alvo_total: u64, alvo_confirmados: u64) -> Res<u64> {
         let mut removidos = 0u64;
         let mut ev = self.tx.open_table(EVENTOS).map_err(erro)?;
         let mut idx = self.tx.open_table(EV_SESSAO).map_err(erro)?;
-        while self.c.bytes_total > alvo {
+        while self.c.bytes_total > alvo_total
+            || self
+                .c
+                .bytes_total
+                .saturating_sub(self.c.bytes_nao_confirmados)
+                > alvo_confirmados
+        {
             let Some((seq, tam, sessao)) = ev.first().map_err(erro)?.map(|(k, v)| {
                 let s = serde_json::from_slice::<Value>(v.value())
                     .ok()
@@ -1492,6 +1648,32 @@ impl Transacao<'_> {
             }
             self.c.bytes_total = self.c.bytes_total.saturating_sub(tam);
             removidos += 1;
+        }
+        Ok(removidos)
+    }
+
+    /// M-36: tira as saídas mais antigas (FIFO via `SAIDAS_ORDEM`) até `saidas_bytes <= alvo`.
+    fn podar_saidas_ate(&mut self, alvo: u64) -> Res<u64> {
+        let mut removidos = 0u64;
+        let mut ord = self.tx.open_table(SAIDAS_ORDEM).map_err(erro)?;
+        let mut saidas = self.tx.open_table(SAIDAS).map_err(erro)?;
+        while self.c.saidas_bytes > alvo {
+            let Some((seq, sessao, chamada)) = ord
+                .first()
+                .map_err(erro)?
+                .map(|(k, v)| (k.value(), v.value().0.to_owned(), v.value().1.to_owned()))
+            else {
+                self.c.saidas_bytes = 0;
+                break;
+            };
+            ord.remove(seq).map_err(erro)?;
+            if let Some(val) = saidas
+                .remove((sessao.as_str(), chamada.as_str()))
+                .map_err(erro)?
+            {
+                self.c.saidas_bytes = self.c.saidas_bytes.saturating_sub(val.value().len() as u64);
+                removidos += 1;
+            }
         }
         Ok(removidos)
     }
@@ -1651,7 +1833,7 @@ impl Transacao<'_> {
     }
 
     /// Guarda a saída completa de uma chamada (M-36), já mascarada e cortada
-    /// no teto.
+    /// no teto. Mantém índice FIFO em `SAIDAS_ORDEM` e contador `saidas_bytes`.
     pub fn saida(&mut self, sessao: &str, chamada: &str, texto: &str, teto: usize) -> Res<()> {
         let mascarado = self.arm.mascara.texto(texto);
         let t0 = mascarado.as_deref().unwrap_or(texto);
@@ -1659,15 +1841,429 @@ impl Transacao<'_> {
         while !t0.is_char_boundary(fim) {
             fim -= 1;
         }
-        let mut t = self.tx.open_table(SAIDAS).map_err(erro)?;
-        t.insert((sessao, chamada), &t0.as_bytes()[..fim])
-            .map_err(erro)?;
+        let novo_tam = fim as u64;
+        let anterior = {
+            let mut t = self.tx.open_table(SAIDAS).map_err(erro)?;
+            t.insert((sessao, chamada), &t0.as_bytes()[..fim])
+                .map_err(erro)?
+                .map(|v| v.value().len() as u64)
+        };
+        match anterior {
+            Some(ant_tam) => {
+                self.c.saidas_bytes = self
+                    .c
+                    .saidas_bytes
+                    .saturating_sub(ant_tam)
+                    .saturating_add(novo_tam);
+            }
+            None => {
+                let seq = self.c.proxima_saida_seq;
+                let mut ord = self.tx.open_table(SAIDAS_ORDEM).map_err(erro)?;
+                ord.insert(seq, (sessao, chamada)).map_err(erro)?;
+                self.c.proxima_saida_seq = seq.saturating_add(1);
+                self.c.saidas_bytes = self.c.saidas_bytes.saturating_add(novo_tam);
+            }
+        }
         Ok(())
     }
 }
 
-fn compactar_no_boot(db: &mut Database, arquivo: &Path, tam_disco: u64) -> (Option<bool>, u64) {
+/// Migração única no boot para bancos criados antes de `SAIDAS_ORDEM`: calcula o total
+/// atual em `SAIDAS`, poda o excesso acima de `teto_saidas_bytes` (priorizando remover
+/// saídas de sessões já fechadas) e preenche `SAIDAS_ORDEM` em ordem determinística.
+fn backfill_saidas_no_boot(tx: &redb::WriteTransaction, teto_saidas_bytes: u64) -> Res<(u64, u64)> {
+    let mut saidas = tx.open_table(SAIDAS).map_err(erro)?;
+    if saidas.first().map_err(erro)?.is_none() {
+        return Ok((1, 0));
+    }
+    let ativas: HashSet<String> = {
+        let sessoes = tx.open_table(SESSOES).map_err(erro)?;
+        let mut s = HashSet::new();
+        for r in sessoes.iter().map_err(erro)? {
+            let (k, v) = r.map_err(erro)?;
+            let fechada = serde_json::from_slice::<Value>(v.value())
+                .ok()
+                .and_then(|j| j["estado"].as_str().map(|e| e == "fechada"))
+                .unwrap_or(false);
+            if !fechada {
+                s.insert(k.value().to_owned());
+            }
+        }
+        s
+    };
+    // Coleta apenas metadados (sem copiar payloads para RAM).
+    let mut entradas: Vec<(bool, String, String, u64)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for r in saidas.iter().map_err(erro)? {
+        let (k, v) = r.map_err(erro)?;
+        let (ses, ch) = k.value();
+        let tam = v.value().len() as u64;
+        total_bytes = total_bytes.saturating_add(tam);
+        entradas.push((ativas.contains(ses), ses.to_owned(), ch.to_owned(), tam));
+    }
+    // Sessões fechadas vêm primeiro (descartadas antes das ativas se exceder o teto).
+    entradas.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let mut removidas = 0u64;
+    let mut bytes_removidos = 0u64;
+    let mut inicio_mantidas = 0usize;
+    if teto_saidas_bytes > 0 && total_bytes > teto_saidas_bytes {
+        let alvo = (teto_saidas_bytes.saturating_mul(HISTERESE_PODA_NUM)) / HISTERESE_PODA_DEN;
+        let mut restante = total_bytes;
+        for (idx, (_, ses, ch, tam)) in entradas.iter().enumerate() {
+            if restante <= alvo {
+                inicio_mantidas = idx;
+                break;
+            }
+            saidas.remove((ses.as_str(), ch.as_str())).map_err(erro)?;
+            restante = restante.saturating_sub(*tam);
+            removidas += 1;
+            bytes_removidos = bytes_removidos.saturating_add(*tam);
+            inicio_mantidas = idx + 1;
+        }
+        total_bytes = restante;
+    }
+    drop(saidas);
+
+    let mut ord = tx.open_table(SAIDAS_ORDEM).map_err(erro)?;
+    let mut prox_seq = 1u64;
+    for (_, ses, ch, _) in &entradas[inicio_mantidas..] {
+        ord.insert(prox_seq, (ses.as_str(), ch.as_str()))
+            .map_err(erro)?;
+        prox_seq = prox_seq.saturating_add(1);
+    }
+    if removidas > 0 || total_bytes >= 16 * 1024 * 1024 {
+        eprintln!(
+            "motor: índice de saidas inicializado no boot: removidas {removidas} ({} MiB), mantidas {} ({} MiB)",
+            bytes_removidos >> 20,
+            entradas.len().saturating_sub(inicio_mantidas),
+            total_bytes >> 20
+        );
+    }
+    Ok((prox_seq, total_bytes))
+}
+
+/// Fecha uma instância `redb::Database` possivelmente envenenada após erro de E/S
+/// (`PreviousIo`) durante manutenção no boot e reabre o arquivo limpo na última
+/// transação válida.
+fn reabrir_db_limpo(db: Database, arquivo: &Path) -> Res<Database> {
+    drop(db);
+    Database::open(arquivo).map_err(erro)
+}
+
+/// Grava um commit vazio com `set_quick_repair(true)` para manter `ALLOCATOR_STATE_TABLE`
+/// quente após reconstrução ou compactação no boot. Se a escrita falhar (ex.: `ENOSPC`/`EIO`),
+/// fecha e reabre o arquivo para nunca devolver um `Database` envenenado com `PreviousIo`.
+fn garantir_reparo_rapido_ou_reabrir(db: Database, arquivo: &Path) -> Res<Database> {
+    let res = (|| -> Res<()> {
+        let mut tx = db.begin_write().map_err(erro)?;
+        tx.set_quick_repair(true);
+        tx.commit().map_err(erro)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => Ok(db),
+        Err(e) => {
+            eprintln!(
+                "motor: falha ao gravar quick_repair no boot ({e}); reabrindo armazenamento limpo"
+            );
+            reabrir_db_limpo(db, arquivo)
+        }
+    }
+}
+
+/// Decide no boot se vale reconstruir/compactar `armazenamento.redb` em disco.
+/// Considera `c.bytes_nao_confirmados` no teto lógico para que um nó desconectado
+/// com backlog grande (até `teto_registro_bytes`, ex.: 600 MiB) não dispare
+/// reconstrução inútil a cada reinício enquanto estiver offline.
+fn deve_reconstruir_no_boot(tam_disco: u64, c: &Contadores, cfg: &Config) -> bool {
+    let teto_eventos_vivo = cfg
+        .teto_confirmados_bytes
+        .min(cfg.teto_registro_bytes)
+        .saturating_add(c.bytes_nao_confirmados)
+        .min(cfg.teto_registro_bytes.max(c.bytes_nao_confirmados));
+    let teto_logico = teto_eventos_vivo.saturating_add(cfg.teto_saidas_bytes);
+    let folga_extra = PISO_COMPACTACAO_BOOT_BYTES.max(teto_logico / 2);
+    let limite_folga = teto_logico
+        .max(PISO_COMPACTACAO_BOOT_BYTES)
+        .saturating_add(folga_extra);
+    let bytes_vivos = c.bytes_total.saturating_add(c.saidas_bytes);
+    let muito_vazio = tam_disco >= PISO_COMPACTACAO_BOOT_BYTES
+        && tam_disco > bytes_vivos.saturating_mul(2).max(128 * 1024 * 1024);
+    tam_disco > limite_folga || muito_vazio
+}
+
+/// Poda no boot (somente quando o arquivo em disco já está >= 256 MiB) eventos
+/// confirmados excedentes, saídas excedentes e comandos expirados antes de avaliar
+/// a reconstrução compacta. Em qualquer erro, restaura `c` para o estado anterior.
+fn podar_no_boot_se_grande(db: &Database, c: &mut Contadores, cfg: &Config) -> Res<()> {
+    let teto_conf = cfg.teto_confirmados_bytes.min(cfg.teto_registro_bytes);
+    let confirmados = c.bytes_total.saturating_sub(c.bytes_nao_confirmados);
+    let podar_ev =
+        confirmados > 0 && (c.bytes_total > cfg.teto_registro_bytes || confirmados > teto_conf);
+    let podar_sd = cfg.teto_saidas_bytes > 0 && c.saidas_bytes > cfg.teto_saidas_bytes;
+    let limite_cmd = agora_ms().saturating_sub(cfg.janela_idempotencia.as_millis() as u64);
+
+    let copia = c.clone();
+    let res = (|| -> Res<(u64, u64, u64)> {
+        let mut tx = db.begin_write().map_err(erro)?;
+        let mut removidos_ev = 0u64;
+        let mut removidos_sd = 0u64;
+        let mut removidos_cmd = 0u64;
+
+        if podar_ev {
+            let alvo_total =
+                (cfg.teto_registro_bytes.saturating_mul(HISTERESE_PODA_NUM)) / HISTERESE_PODA_DEN;
+            let alvo_conf = (teto_conf.saturating_mul(HISTERESE_PODA_NUM)) / HISTERESE_PODA_DEN;
+            let mut ev = tx.open_table(EVENTOS).map_err(erro)?;
+            let mut idx = tx.open_table(EV_SESSAO).map_err(erro)?;
+            while c.bytes_total > alvo_total
+                || c.bytes_total.saturating_sub(c.bytes_nao_confirmados) > alvo_conf
+            {
+                let Some((seq, tam, sessao)) = ev.first().map_err(erro)?.map(|(k, v)| {
+                    let s = serde_json::from_slice::<Value>(v.value())
+                        .ok()
+                        .and_then(|j| j["sessao"].as_str().map(str::to_owned));
+                    (k.value(), v.value().len() as u64, s)
+                }) else {
+                    break;
+                };
+                if seq > c.confirmado_ate {
+                    break;
+                }
+                ev.remove(seq).map_err(erro)?;
+                if let Some(s) = sessao {
+                    idx.remove((s.as_str(), seq)).map_err(erro)?;
+                }
+                c.bytes_total = c.bytes_total.saturating_sub(tam);
+                removidos_ev += 1;
+            }
+        }
+
+        if podar_sd {
+            let alvo_sd =
+                (cfg.teto_saidas_bytes.saturating_mul(HISTERESE_PODA_NUM)) / HISTERESE_PODA_DEN;
+            let mut ord = tx.open_table(SAIDAS_ORDEM).map_err(erro)?;
+            let mut saidas = tx.open_table(SAIDAS).map_err(erro)?;
+            while c.saidas_bytes > alvo_sd {
+                let Some((seq, sessao, chamada)) = ord
+                    .first()
+                    .map_err(erro)?
+                    .map(|(k, v)| (k.value(), v.value().0.to_owned(), v.value().1.to_owned()))
+                else {
+                    c.saidas_bytes = 0;
+                    break;
+                };
+                ord.remove(seq).map_err(erro)?;
+                if let Some(val) = saidas
+                    .remove((sessao.as_str(), chamada.as_str()))
+                    .map_err(erro)?
+                {
+                    c.saidas_bytes = c.saidas_bytes.saturating_sub(val.value().len() as u64);
+                    removidos_sd += 1;
+                }
+            }
+        }
+
+        {
+            let mut tab = tx.open_table(COMANDOS).map_err(erro)?;
+            let mut expirados = Vec::new();
+            for r in tab.iter().map_err(erro)? {
+                let (k, v) = r.map_err(erro)?;
+                if let Ok(reg) = serde_json::from_slice::<RegistroComando>(v.value())
+                    && reg.hora_ms < limite_cmd
+                {
+                    expirados.push(k.value().to_owned());
+                }
+            }
+            for k in expirados {
+                tab.remove(k.as_str()).map_err(erro)?;
+                removidos_cmd += 1;
+            }
+        }
+
+        if removidos_ev == 0 && removidos_sd == 0 && removidos_cmd == 0 {
+            let _ = tx.abort();
+            return Ok((0, 0, 0));
+        }
+
+        {
+            let mut meta = tx.open_table(META).map_err(erro)?;
+            for (k, v) in [
+                ("proximo_seq", c.proximo_seq),
+                ("confirmado_ate", c.confirmado_ate),
+                ("bytes_nao_confirmados", c.bytes_nao_confirmados),
+                ("bytes_total", c.bytes_total),
+                ("proxima_saida_seq", c.proxima_saida_seq),
+                ("saidas_bytes", c.saidas_bytes),
+            ] {
+                meta.insert(k, serde_json::to_vec(&v).map_err(erro)?.as_slice())
+                    .map_err(erro)?;
+            }
+        }
+        tx.set_quick_repair(true);
+        tx.commit().map_err(erro)?;
+        Ok((removidos_ev, removidos_sd, removidos_cmd))
+    })();
+
+    match res {
+        Ok((0, 0, 0)) => Ok(()),
+        Ok((removidos_ev, removidos_sd, removidos_cmd)) => {
+            eprintln!(
+                "motor: poda no boot concluída: eventos={removidos_ev}, saidas={removidos_sd}, comandos={removidos_cmd} (vivos: eventos={} MiB, saidas={} MiB)",
+                c.bytes_total >> 20,
+                c.saidas_bytes >> 20
+            );
+            Ok(())
+        }
+        Err(e) => {
+            *c = copia;
+            Err(e)
+        }
+    }
+}
+
+/// Reconstrói `armazenamento.redb` copiando apenas os registros vivos de todas as
+/// 9 tabelas para um arquivo temporário `0600` e trocando-o atomicamente com `rename`.
+/// Muito mais rápido que `redb::compact(Balanced)` em arquivos multi-GiB fragmentados
+/// (segundos em vez de >10 minutos) e à prova de queda antes do `rename`.
+fn reconstruir_compacto_no_boot(
+    db: Database,
+    arquivo: &Path,
+    tam_disco: u64,
+    bytes_vivos: u64,
+) -> Res<(Database, Option<u64>)> {
+    let minimo_livre = bytes_vivos
+        .saturating_mul(2)
+        .saturating_add(128 * 1024 * 1024);
+    if let Some(livre) = espaco_livre(arquivo)
+        && livre < minimo_livre
+    {
+        eprintln!(
+            "motor: reconstrução compacta pulada por pouco espaço livre ({} MiB livres < {} MiB necessários)",
+            livre >> 20,
+            minimo_livre >> 20
+        );
+        return Ok((db, None));
+    }
+
+    let t0 = std::time::Instant::now();
+    let tmp = arquivo.with_file_name("armazenamento.redb.reconstruir");
+    let _ = std::fs::remove_file(&tmp);
+
+    let copia = (|| -> Res<()> {
+        drop(caminhos::abrir_privado(&tmp).map_err(erro)?);
+        let novo = Database::create(&tmp).map_err(erro)?;
+        let rtx = db.begin_read().map_err(erro)?;
+        let mut wtx = novo.begin_write().map_err(erro)?;
+
+        for def in [META, COMANDOS, SESSOES, PEDIDOS, PERGUNTAS] {
+            let src = rtx.open_table(def).map_err(erro)?;
+            let mut dst = wtx.open_table(def).map_err(erro)?;
+            for r in src.iter().map_err(erro)? {
+                let (k, v) = r.map_err(erro)?;
+                dst.insert(k.value(), v.value()).map_err(erro)?;
+            }
+        }
+        {
+            let src = rtx.open_table(EVENTOS).map_err(erro)?;
+            let mut dst = wtx.open_table(EVENTOS).map_err(erro)?;
+            for r in src.iter().map_err(erro)? {
+                let (k, v) = r.map_err(erro)?;
+                dst.insert(k.value(), v.value()).map_err(erro)?;
+            }
+        }
+        {
+            let src = rtx.open_table(EV_SESSAO).map_err(erro)?;
+            let mut dst = wtx.open_table(EV_SESSAO).map_err(erro)?;
+            for r in src.iter().map_err(erro)? {
+                let (k, _) = r.map_err(erro)?;
+                dst.insert(k.value(), ()).map_err(erro)?;
+            }
+        }
+        {
+            let src = rtx.open_table(SAIDAS).map_err(erro)?;
+            let mut dst = wtx.open_table(SAIDAS).map_err(erro)?;
+            for r in src.iter().map_err(erro)? {
+                let (k, v) = r.map_err(erro)?;
+                dst.insert(k.value(), v.value()).map_err(erro)?;
+            }
+        }
+        {
+            let src = rtx.open_table(SAIDAS_ORDEM).map_err(erro)?;
+            let mut dst = wtx.open_table(SAIDAS_ORDEM).map_err(erro)?;
+            for r in src.iter().map_err(erro)? {
+                let (k, v) = r.map_err(erro)?;
+                dst.insert(k.value(), v.value()).map_err(erro)?;
+            }
+        }
+
+        drop(rtx);
+        wtx.set_quick_repair(true);
+        wtx.commit().map_err(erro)?;
+        novo.close().map_err(erro)?;
+        File::open(&tmp).and_then(|f| f.sync_all()).map_err(erro)?;
+        Ok(())
+    })();
+
+    if let Err(e) = copia {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!(
+            "motor: reconstrução compacta de armazenamento.redb falhou antes da troca ({e}); reabrindo arquivo original"
+        );
+        let reaberto = reabrir_db_limpo(db, arquivo)?;
+        return Ok((reaberto, None));
+    }
+
+    if let Err(e) = db.close() {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!(
+            "motor: falha ao fechar armazenamento.redb para troca compacta ({e}); reabrindo original"
+        );
+        let reaberto = Database::open(arquivo).map_err(erro)?;
+        return Ok((reaberto, None));
+    }
+
+    if let Err(e) = std::fs::rename(&tmp, arquivo) {
+        let _ = std::fs::remove_file(&tmp);
+        eprintln!("motor: falha ao renomear arquivo reconstruído ({e}); reabrindo original");
+        let reaberto = Database::open(arquivo).map_err(erro)?;
+        return Ok((reaberto, None));
+    }
+
+    if let Some(dir) = arquivo.parent()
+        && let Ok(d) = File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+
+    let db_novo = Database::open(arquivo).map_err(erro)?;
+    // Garante tabela de reparo rápido quente na nova instância aberta sem risco
+    // de devolver um `Database` envenenado caso o commit falhe por E/S.
+    let db_novo = garantir_reparo_rapido_ou_reabrir(db_novo, arquivo)?;
+    let novo_tam = std::fs::metadata(arquivo)
+        .map(|m| m.len())
+        .unwrap_or(tam_disco);
+    eprintln!(
+        "motor: armazenamento.redb reconstruído compacto no boot em {}ms: {} MiB -> {} MiB",
+        t0.elapsed().as_millis(),
+        tam_disco >> 20,
+        novo_tam >> 20
+    );
+    Ok((db_novo, Some(novo_tam)))
+}
+
+fn compactar_no_boot(
+    mut db: Database,
+    arquivo: &Path,
+    tam_disco: u64,
+) -> Res<(Database, Option<bool>, u64)> {
     let mut tam_final = tam_disco;
+    let mut erro_cheio = false;
     let resultado = match db.compact(redb::CompactionMode::Balanced) {
         Ok(true) => {
             let novo_tam = std::fs::metadata(arquivo)
@@ -1683,7 +2279,13 @@ fn compactar_no_boot(db: &mut Database, arquivo: &Path, tam_disco: u64) -> (Opti
         }
         Ok(false) => Some(false),
         Err(e) => {
-            eprintln!("motor: compactação de armazenamento.redb ignorada ({e})");
+            let ea = erro(&e);
+            erro_cheio = ea.cheio;
+            eprintln!(
+                "motor: compactação de armazenamento.redb ignorada ({}); reabrindo armazenamento limpo",
+                ea.msg
+            );
+            db = reabrir_db_limpo(db, arquivo)?;
             None
         }
     };
@@ -1691,12 +2293,11 @@ fn compactar_no_boot(db: &mut Database, arquivo: &Path, tam_disco: u64) -> (Opti
     // em um commit durável sem `quick_repair`, apagando `ALLOCATOR_STATE_TABLE`
     // mesmo quando devolve `Ok(false)` ou falha após esse primeiro commit.
     // Regravamos um commit rápido fora do `Ok(true)` para que um SIGKILL logo
-    // após o boot não force reparo completo.
-    if let Ok(mut tx_pos) = db.begin_write() {
-        tx_pos.set_quick_repair(true);
-        let _ = tx_pos.commit();
+    // após o boot não force reparo completo (reabrindo limpo se o commit falhar).
+    if !erro_cheio {
+        db = garantir_reparo_rapido_ou_reabrir(db, arquivo)?;
     }
-    (resultado, tam_final)
+    Ok((db, resultado, tam_final))
 }
 
 #[cfg(test)]
@@ -2222,7 +2823,7 @@ mod testes {
             tx.commit().unwrap();
         }
         let tam = std::fs::metadata(&arquivo).unwrap().len();
-        let (compactou, _) = compactar_no_boot(&mut db, &arquivo, tam);
+        let (db, compactou, _) = compactar_no_boot(db, &arquivo, tam).unwrap();
         assert_eq!(
             compactou,
             Some(false),
@@ -2248,6 +2849,625 @@ mod testes {
             !reparou.load(Ordering::SeqCst),
             "SIGKILL após compact() == Ok(false) não pode exigir reparo completo"
         );
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn confirmar_nao_dispara_lote_rapido_de_streaming() {
+        let (raiz, p) = pastas("confirmar_lote");
+        let m = Arc::new(Mascara::nova());
+        let a = Armazenamento::abrir(&p, m.clone(), cfg(100, 300)).unwrap();
+
+        let estado = || {
+            EventoNovo::novo(
+                "turno.inicio",
+                Some("s1"),
+                Some("t1"),
+                json!({"turno": "t1"}),
+            )
+        };
+        a.escrever(|t| t.evento(estado())).unwrap();
+        let g1 = a.geracao_atual();
+        assert!(a.lote_desde().is_none());
+
+        // ACK do servidor não abre lote de 250 ms; só marca confirmação suja em memória.
+        a.confirmar(1).unwrap();
+        assert_eq!(a.confirmado_ate(), 1);
+        assert_eq!(a.geracao_atual(), g1);
+        assert!(
+            a.lote_desde().is_none(),
+            "confirmar() não deve disparar lote imediato de streaming"
+        );
+
+        // Quando vence PRAZO_LOTE_CONFIRMACAO de ociosidade, lote_desde() acorda fechar_lote.
+        {
+            let mut c = a.escrita.lock().unwrap();
+            c.confirmado_sujo_desde = Some(
+                std::time::Instant::now()
+                    .checked_sub(PRAZO_LOTE_CONFIRMACAO + std::time::Duration::from_millis(10))
+                    .unwrap(),
+            );
+        }
+        assert!(a.lote_desde().is_some());
+        a.fechar_lote().unwrap();
+        assert!(a.lote_desde().is_none());
+
+        // Em atividade, confirmar() pega carona na próxima transação sem commit próprio.
+        a.escrever(|t| t.evento(estado())).unwrap();
+        a.confirmar(2).unwrap();
+        assert!(a.escrita.lock().unwrap().confirmado_sujo_desde.is_some());
+        a.escrever(|t| t.evento(estado())).unwrap();
+        assert!(
+            a.escrita.lock().unwrap().confirmado_sujo_desde.is_none(),
+            "próxima transação deve persistir confirmado_ate e limpar marca suja"
+        );
+
+        drop(a);
+        let b = Armazenamento::abrir(&p, m, cfg(100, 300)).unwrap();
+        assert_eq!(b.confirmado_ate(), 2);
+        drop(b);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn poda_saidas_respeita_teto_com_histerese() {
+        let (raiz, p) = pastas("poda_saidas");
+        let mut c = cfg(10_000, 50_000);
+        c.teto_saidas_bytes = 20_000;
+        let a = Armazenamento::abrir(&p, Arc::new(Mascara::nova()), c.clone()).unwrap();
+        let corpo = "S".repeat(1_000);
+
+        for i in 0..18u32 {
+            a.escrever(|t| t.saida("s1", &format!("c{i:02}"), &corpo, corpo.len()))
+                .unwrap();
+        }
+        assert_eq!(a.escrita.lock().unwrap().saidas_bytes, 18_000);
+        assert!(a.saida("s1", "c00").unwrap().is_some());
+
+        // Ultrapassar 20 KiB no 21º item (c20) dispara poda FIFO até <= 75% (15 KiB).
+        for i in 18..=20u32 {
+            a.escrever(|t| t.saida("s1", &format!("c{i:02}"), &corpo, corpo.len()))
+                .unwrap();
+        }
+        let bytes = a.escrita.lock().unwrap().saidas_bytes;
+        assert!(
+            bytes <= 15_000,
+            "esperava saidas_bytes <= 15 KiB após poda, veio {bytes}"
+        );
+        assert!(
+            a.saida("s1", "c00").unwrap().is_none(),
+            "saída mais antiga deve ter sido podada"
+        );
+        assert!(
+            a.saida("s1", "c20").unwrap().is_some(),
+            "saída mais recente deve permanecer"
+        );
+
+        // Histerese: próxima escrita (c21) eleva para 16 KiB sem nova poda imediata.
+        let duravel_pos_poda = *a.observar_duravel().borrow();
+        a.escrever(|t| t.saida("s1", "c21", &corpo, corpo.len()))
+            .unwrap();
+        assert_eq!(a.escrita.lock().unwrap().saidas_bytes, bytes + 1_000);
+        assert_eq!(
+            *a.observar_duravel().borrow(),
+            duravel_pos_poda,
+            "histerese deve evitar poda+fsync na escrita seguinte"
+        );
+        assert!(
+            a.saida("s1", "c21").unwrap().is_some(),
+            "saída mais recente deve permanecer"
+        );
+
+        // Sobrescrever a mesma chave ajusta contador pela diferença, sem duplicar ordem.
+        let antes = a.escrita.lock().unwrap().saidas_bytes;
+        let maior = "M".repeat(2_000);
+        a.escrever(|t| t.saida("s1", "c21", &maior, maior.len()))
+            .unwrap();
+        assert_eq!(a.escrita.lock().unwrap().saidas_bytes, antes + 1_000);
+        assert_eq!(
+            a.saida("s1", "c21").unwrap().as_deref(),
+            Some(maior.as_str())
+        );
+
+        drop(a);
+        let b = Armazenamento::abrir(&p, Arc::new(Mascara::nova()), c).unwrap();
+        assert_eq!(b.escrita.lock().unwrap().saidas_bytes, antes + 1_000);
+        drop(b);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn poda_eventos_confirmados_respeita_teto_sem_tocar_nao_confirmados() {
+        let (raiz, p) = pastas("poda_confirmados");
+        let mut c = cfg(10_000, 50_000);
+        c.teto_registro_bytes = 200_000;
+        c.teto_confirmados_bytes = 20_000;
+        let a = Armazenamento::abrir(&p, Arc::new(Mascara::nova()), c).unwrap();
+        let corpo = "x".repeat(800);
+
+        for _ in 0..18 {
+            a.gravar_volume(None, vec![pedaco("s1", &corpo)]).unwrap();
+        }
+        a.fechar_lote().unwrap();
+        a.confirmar(18).unwrap();
+
+        // Mais 10 não confirmados: total ~28 KiB (< 200 KiB) e confirmados ~18 KiB (< 20 KiB).
+        for _ in 0..10 {
+            a.gravar_volume(None, vec![pedaco("s1", &corpo)]).unwrap();
+        }
+        a.fechar_lote().unwrap();
+        assert_eq!(a.primeiro_seq().unwrap(), Some(1));
+
+        // Confirmar até 24 empurra confirmados acima de 20 KiB -> fechar_lote poda só confirmados.
+        a.confirmar(24).unwrap();
+        a.fechar_lote().unwrap();
+        let confirmados = {
+            let g = a.escrita.lock().unwrap();
+            g.bytes_total.saturating_sub(g.bytes_nao_confirmados)
+        };
+        assert!(
+            confirmados <= 15_000,
+            "esperava confirmados <= 15 KiB após poda, veio {confirmados}"
+        );
+        let primeiro = a.primeiro_seq().unwrap().unwrap();
+        assert!(
+            primeiro > 1 && primeiro <= 25,
+            "primeiro_seq esperado em 2..=25, veio {primeiro}"
+        );
+        // Todos os não confirmados (25..=28) permanecem intactos.
+        let nao_conf = a.eventos_desde(25, 10).unwrap();
+        assert_eq!(nao_conf.len(), 4);
+        assert_eq!(a.ultimo_seq(), 28);
+
+        drop(a);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn reconstruir_compacto_no_boot_encolhe_arquivo_grande_e_preserva_dados_e_reparo_rapido() {
+        let (raiz, p) = pastas("reconstruir_compacto");
+        let m = Arc::new(Mascara::nova());
+        let mut c = cfg(10_000, 50_000);
+        c.teto_saidas_bytes = 64 * 1024 * 1024;
+        let a = Armazenamento::abrir(&p, m.clone(), c.clone()).unwrap();
+
+        // Popula todas as tabelas + 12 MiB em SAIDAS (fechada vs ativa) para inchar o arquivo.
+        let reg_fechada = json!({"sessao": "s-fechada", "estado": "fechada"});
+        let reg_ativa = json!({"sessao": "s-ativa", "estado": "rodando"});
+        let cmd = RegistroComando {
+            nome: "sessao.enviar".into(),
+            conteudo: "hash-1".into(),
+            hora_ms: agora_ms(),
+            resposta: Some(RespostaGuardada {
+                ok: true,
+                resultado: Some(json!({"ok": true})),
+                erro: None,
+            }),
+        };
+        a.escrever(|t| {
+            t.sessao("s-fechada", &reg_fechada)?;
+            t.sessao("s-ativa", &reg_ativa)?;
+            t.pedido("ped-1", &json!({"id": "ped-1", "estado": "aprovado"}))?;
+            t.pergunta("prg-1", &json!({"id": "prg-1", "estado": "aberta"}))?;
+            t.comando("cmd-1", &cmd)?;
+            t.evento(EventoNovo::novo(
+                "turno.inicio",
+                Some("s-ativa"),
+                Some("t1"),
+                json!({"turno": "t1"}),
+            ))?;
+            t.saida("s-ativa", "keep-1", "saida-ativa-viva", 1024)?;
+            Ok(())
+        })
+        .unwrap();
+        let bloco = "B".repeat(256 * 1024);
+        for i in 0..48u32 {
+            a.escrever(|t| t.saida("s-fechada", &format!("bulk-{i:03}"), &bloco, bloco.len()))
+                .unwrap();
+        }
+        a.confirmar(1).unwrap();
+        let epoca = a.epoca();
+        let saida_enc = a.encerrar();
+        assert!(saida_enc.erro_lote.is_none());
+        assert!(saida_enc.erro_fechar.is_none());
+        drop(a);
+
+        // Simula banco legado (sem saidas_bytes em META e SAIDAS_ORDEM vazia) e reabre com teto baixo.
+        let arquivo = p.armazenamento();
+        {
+            let db_leg = Database::open(&arquivo).unwrap();
+            let mut tx = db_leg.begin_write().unwrap();
+            {
+                let mut meta = tx.open_table(META).unwrap();
+                meta.remove("saidas_bytes").unwrap();
+                meta.remove("proxima_saida_seq").unwrap();
+            }
+            {
+                let mut ord = tx.open_table(SAIDAS_ORDEM).unwrap();
+                let chaves: Vec<u64> = ord.iter().unwrap().map(|r| r.unwrap().0.value()).collect();
+                for k in chaves {
+                    ord.remove(k).unwrap();
+                }
+            }
+            tx.set_quick_repair(true);
+            tx.commit().unwrap();
+            db_leg.close().unwrap();
+        }
+        let tam_inchado = std::fs::metadata(&arquivo).unwrap().len();
+        assert!(
+            tam_inchado >= 10 * 1024 * 1024,
+            "esperava arquivo >= 10 MiB antes da reconstrução, veio {tam_inchado}"
+        );
+
+        // Reabre com teto de saídas 64 KiB: backfill remove as saídas da sessão fechada e mantém a ativa.
+        let mut c_baixo = c;
+        c_baixo.teto_saidas_bytes = 64 * 1024;
+        let a2 = Armazenamento::abrir(&p, m.clone(), c_baixo.clone()).unwrap();
+        assert_eq!(
+            a2.saida("s-ativa", "keep-1").unwrap().as_deref(),
+            Some("saida-ativa-viva")
+        );
+        assert!(
+            a2.saida("s-fechada", "bulk-000").unwrap().is_none(),
+            "backfill deve descartar saídas de sessão fechada antes das ativas"
+        );
+        let bytes_vivos = {
+            let g = a2.escrita.lock().unwrap();
+            g.bytes_total.saturating_add(g.saidas_bytes)
+        };
+        let _ = a2.encerrar();
+        drop(a2);
+
+        // Executa reconstruir_compacto_no_boot e valida encolhimento, 0600, integridade e quick_repair.
+        let db_in = Database::open(&arquivo).unwrap();
+        let (db_out, novo_tam_opt) =
+            reconstruir_compacto_no_boot(db_in, &arquivo, tam_inchado, bytes_vivos).unwrap();
+        let novo_tam = novo_tam_opt.expect("reconstrução deveria ter ocorrido");
+        assert!(
+            novo_tam < tam_inchado / 4,
+            "esperava arquivo encolher >4x: {tam_inchado} -> {novo_tam}"
+        );
+        let modo = std::fs::metadata(&arquivo).unwrap().permissions().mode() & 0o777;
+        assert_eq!(modo, 0o600, "permissão 0600 deve ser preservada");
+
+        // Snapshot com o banco ainda aberto simula SIGKILL logo após o boot: não pode exigir reparo completo.
+        let copia = p.dados.join("snapshot-reconstruido-sigkill.redb");
+        std::fs::copy(&arquivo, &copia).unwrap();
+        db_out.close().unwrap();
+
+        let reparou = Arc::new(AtomicBool::new(false));
+        let reparou_cb = reparou.clone();
+        let db_snap = Database::builder()
+            .set_repair_callback(move |_| {
+                reparou_cb.store(true, Ordering::SeqCst);
+            })
+            .open(&copia)
+            .unwrap();
+        drop(db_snap);
+        assert!(
+            !reparou.load(Ordering::SeqCst),
+            "SIGKILL logo após reconstrução compacta não pode exigir reparo completo"
+        );
+
+        // Reabre normalmente via Armazenamento e valida todos os registros preservados.
+        let a3 = Armazenamento::abrir(&p, m, c_baixo).unwrap();
+        assert!(!a3.reparou_na_abertura());
+        assert_eq!(a3.epoca(), epoca);
+        assert_eq!(a3.ultimo_seq(), 1);
+        assert_eq!(a3.confirmado_ate(), 1);
+        assert_eq!(a3.sessao("s-ativa").unwrap(), Some(reg_ativa));
+        assert_eq!(a3.sessao("s-fechada").unwrap(), Some(reg_fechada));
+        assert!(a3.pedido("ped-1").unwrap().is_some());
+        assert!(a3.pergunta("prg-1").unwrap().is_some());
+        assert!(a3.comando("cmd-1").unwrap().is_some());
+        assert_eq!(
+            a3.saida("s-ativa", "keep-1").unwrap().as_deref(),
+            Some("saida-ativa-viva")
+        );
+        let (evs, _) = a3.eventos_da_sessao("s-ativa", 0, 10).unwrap();
+        assert_eq!(evs.len(), 1);
+
+        drop(a3);
+        std::fs::remove_dir_all(raiz).unwrap();
+    }
+
+    #[test]
+    fn decisao_reconstrucao_boot_respeita_backlog_nao_confirmado() {
+        const MIB: u64 = 1024 * 1024;
+        let cfg = cfg(10_000, 50_000);
+        let cont = |bytes_total: u64, bytes_nao_confirmados: u64, saidas_bytes: u64| Contadores {
+            epoca: "ep-1".into(),
+            proximo_seq: 1,
+            confirmado_ate: 0,
+            bytes_nao_confirmados,
+            bytes_total,
+            proxima_saida_seq: 1,
+            saidas_bytes,
+            lacunas: HashMap::new(),
+            geracao: 0,
+            lote_gravacoes: 0,
+            lote_bytes: 0,
+            lote_desde: None,
+            confirmado_sujo_desde: None,
+            lote_sessoes: HashMap::new(),
+            pend_sessoes: Vec::new(),
+            pend_eventos: Vec::new(),
+            pend_bytes: 0,
+        };
+
+        // Arquivo abaixo do piso de 256 MiB nunca reconstrói.
+        assert!(!deve_reconstruir_no_boot(
+            200 * MIB,
+            &cont(10 * MIB, 0, 0),
+            &cfg
+        ));
+
+        // Nó offline com 600 MiB não confirmados (tam_disco 620 MiB ou 850 MiB com overhead B-tree)
+        // não pode reconstruir a cada reinício enquanto offline.
+        let offline_600 = cont(600 * MIB, 600 * MIB, 20 * MIB);
+        assert!(!deve_reconstruir_no_boot(620 * MIB, &offline_600, &cfg));
+        assert!(!deve_reconstruir_no_boot(850 * MIB, &offline_600, &cfg));
+
+        // Nó offline com 950 MiB não confirmados e overhead normal (~1.3x) também não reconstrói.
+        let offline_950 = cont(950 * MIB, 950 * MIB, 32 * MIB);
+        assert!(!deve_reconstruir_no_boot(1250 * MIB, &offline_950, &cfg));
+
+        // Mesmo nó offline com 600 MiB não confirmados, mas arquivo inchado em 2 GiB, reconstrói.
+        assert!(deve_reconstruir_no_boot(2000 * MIB, &offline_600, &cfg));
+
+        // Caso de produção online (4,1 GiB em disco, 96 MiB vivos após poda) reconstrói.
+        let online_pos_poda = cont(48 * MIB, 0, 48 * MIB);
+        assert!(deve_reconstruir_no_boot(4100 * MIB, &online_pos_poda, &cfg));
+        assert!(deve_reconstruir_no_boot(
+            600 * MIB,
+            &cont(64 * MIB, 0, 64 * MIB),
+            &cfg
+        ));
+    }
+
+    #[derive(Debug)]
+    struct BackendEnospc {
+        inner: redb::backends::FileBackend,
+        falhar: Arc<AtomicBool>,
+        injetou: Arc<AtomicBool>,
+    }
+
+    impl BackendEnospc {
+        fn checar(&self) -> Result<(), redb::BackendError> {
+            if self.falhar.load(Ordering::SeqCst) {
+                self.injetou.store(true, Ordering::SeqCst);
+                return Err(redb::BackendError::Io(std::io::Error::from_raw_os_error(
+                    libc::ENOSPC,
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    impl redb::StorageBackend for BackendEnospc {
+        fn len(&self) -> Result<u64, redb::BackendError> {
+            self.inner.len()
+        }
+
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
+            self.inner.read(offset, out)
+        }
+
+        fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
+            self.checar()?;
+            self.inner.set_len(len)
+        }
+
+        fn sync_data(&self) -> Result<(), redb::BackendError> {
+            self.checar()?;
+            self.inner.sync_data()
+        }
+
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
+            self.checar()?;
+            self.inner.write(offset, data)
+        }
+
+        fn close(&self) -> Result<(), redb::BackendError> {
+            self.inner.close()
+        }
+
+        fn try_lock_range(
+            &self,
+            start: std::ops::Bound<u64>,
+            end: std::ops::Bound<u64>,
+        ) -> Result<bool, redb::BackendError> {
+            self.inner.try_lock_range(start, end)
+        }
+
+        fn try_lock_shared_range(
+            &self,
+            start: std::ops::Bound<u64>,
+            end: std::ops::Bound<u64>,
+        ) -> Result<bool, redb::BackendError> {
+            self.inner.try_lock_shared_range(start, end)
+        }
+
+        fn lock_range(
+            &self,
+            start: std::ops::Bound<u64>,
+            end: std::ops::Bound<u64>,
+        ) -> Result<(), redb::BackendError> {
+            self.inner.lock_range(start, end)
+        }
+
+        fn lock_shared_range(
+            &self,
+            start: std::ops::Bound<u64>,
+            end: std::ops::Bound<u64>,
+        ) -> Result<(), redb::BackendError> {
+            self.inner.lock_shared_range(start, end)
+        }
+
+        fn unlock_range(
+            &self,
+            start: std::ops::Bound<u64>,
+            end: std::ops::Bound<u64>,
+        ) -> Result<(), redb::BackendError> {
+            self.inner.unlock_range(start, end)
+        }
+
+        fn query_lock_range(
+            &self,
+            start: std::ops::Bound<u64>,
+            end: std::ops::Bound<u64>,
+        ) -> Result<bool, redb::BackendError> {
+            self.inner.query_lock_range(start, end)
+        }
+    }
+
+    #[test]
+    fn recuperacao_boot_reabre_db_apos_enospc_sem_envenenar() {
+        let (raiz, p) = pastas("enospc_boot");
+        let mut c_cfg = cfg(10_000, 50_000);
+        c_cfg.teto_registro_bytes = 200_000;
+        c_cfg.teto_confirmados_bytes = 200_000;
+        c_cfg.teto_saidas_bytes = 200_000;
+
+        let a = Armazenamento::abrir(&p, Arc::new(Mascara::nova()), c_cfg.clone()).unwrap();
+        let corpo_ev = "x".repeat(800);
+        for _ in 0..20 {
+            a.gravar_volume(None, vec![pedaco("s1", &corpo_ev)])
+                .unwrap();
+        }
+        a.fechar_lote().unwrap();
+        a.confirmar(a.ultimo_seq()).unwrap();
+
+        let corpo_sd = "S".repeat(1_000);
+        for i in 0..5u32 {
+            a.escrever(|t| t.saida("s1", &format!("c{i:02}"), &corpo_sd, corpo_sd.len()))
+                .unwrap();
+        }
+        let saida_enc = a.encerrar();
+        assert!(saida_enc.erro_lote.is_none());
+        assert!(saida_enc.erro_fechar.is_none());
+        let mut contadores = a.escrita.lock().unwrap().clone();
+        drop(a);
+
+        assert!(contadores.bytes_total > 15_000);
+        assert_eq!(contadores.saidas_bytes, 5_000);
+        assert_eq!(contadores.confirmado_ate, 20);
+
+        // Parte 1: podar_no_boot_se_grande falha com ENOSPC, restaura contadores,
+        // deixa o Database antigo envenenado (Previous I/O error) e reabrir_db_limpo recupera.
+        let arquivo = p.armazenamento();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&arquivo)
+            .unwrap();
+        let falhar = Arc::new(AtomicBool::new(false));
+        let injetou = Arc::new(AtomicBool::new(false));
+        let db = Database::builder()
+            .create_with_backend(BackendEnospc {
+                inner: redb::backends::FileBackend::new(file),
+                falhar: falhar.clone(),
+                injetou: injetou.clone(),
+            })
+            .unwrap();
+
+        falhar.store(true, Ordering::SeqCst);
+        let mut cfg_poda = c_cfg;
+        cfg_poda.teto_confirmados_bytes = 4_000;
+        cfg_poda.teto_saidas_bytes = 1_000;
+
+        let antes_bytes_total = contadores.bytes_total;
+        let antes_saidas_bytes = contadores.saidas_bytes;
+        let antes_confirmado_ate = contadores.confirmado_ate;
+        let antes_proximo_seq = contadores.proximo_seq;
+
+        let err_poda = podar_no_boot_se_grande(&db, &mut contadores, &cfg_poda).unwrap_err();
+        assert!(
+            injetou.load(Ordering::SeqCst),
+            "backend deveria ter injetado ENOSPC durante podar_no_boot_se_grande"
+        );
+        assert!(
+            err_poda.cheio,
+            "esperava err_poda.cheio == true, veio: {err_poda:?}"
+        );
+        assert_eq!(contadores.bytes_total, antes_bytes_total);
+        assert_eq!(contadores.saidas_bytes, antes_saidas_bytes);
+        assert_eq!(contadores.confirmado_ate, antes_confirmado_ate);
+        assert_eq!(contadores.proximo_seq, antes_proximo_seq);
+
+        // Mesmo desligando o gatilho de falha, o Database antigo continua envenenado.
+        falhar.store(false, Ordering::SeqCst);
+        let err_veneno = (|| -> Res<()> {
+            let tx = db.begin_write().map_err(erro)?;
+            {
+                let mut m = tx.open_table(META).map_err(erro)?;
+                m.insert("teste_veneno", b"1".as_slice()).map_err(erro)?;
+            }
+            tx.commit().map_err(erro)?;
+            Ok(())
+        })()
+        .unwrap_err();
+        assert!(
+            err_veneno.msg.contains("Previous I/O error"),
+            "esperava banco antigo envenenado com Previous I/O error, veio: {}",
+            err_veneno.msg
+        );
+
+        let db_limpo = reabrir_db_limpo(db, &arquivo).unwrap();
+        {
+            let mut tx = db_limpo.begin_write().unwrap();
+            {
+                let mut m = tx.open_table(META).unwrap();
+                m.insert("pos_reabrir_poda", b"ok".as_slice()).unwrap();
+            }
+            tx.set_quick_repair(true);
+            tx.commit().unwrap();
+        }
+        {
+            let rtx = db_limpo.begin_read().unwrap();
+            let m = rtx.open_table(META).unwrap();
+            assert_eq!(m.get("pos_reabrir_poda").unwrap().unwrap().value(), b"ok");
+        }
+        db_limpo.close().unwrap();
+
+        // Parte 2: garantir_reparo_rapido_ou_reabrir recupera via reabrir_db_limpo
+        // quando o commit de quick_repair falha por ENOSPC.
+        let file2 = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&arquivo)
+            .unwrap();
+        let falhar2 = Arc::new(AtomicBool::new(false));
+        let injetou2 = Arc::new(AtomicBool::new(false));
+        let db_enospc = Database::builder()
+            .create_with_backend(BackendEnospc {
+                inner: redb::backends::FileBackend::new(file2),
+                falhar: falhar2.clone(),
+                injetou: injetou2.clone(),
+            })
+            .unwrap();
+
+        falhar2.store(true, Ordering::SeqCst);
+        let db_rec = garantir_reparo_rapido_ou_reabrir(db_enospc, &arquivo).unwrap();
+        assert!(
+            injetou2.load(Ordering::SeqCst),
+            "garantir_reparo_rapido_ou_reabrir deveria ter sofrido ENOSPC no commit"
+        );
+        {
+            let mut tx = db_rec.begin_write().unwrap();
+            {
+                let mut m = tx.open_table(META).unwrap();
+                m.insert("pos_reabrir_reparo", b"ok".as_slice()).unwrap();
+            }
+            tx.set_quick_repair(true);
+            tx.commit().unwrap();
+        }
+        {
+            let rtx = db_rec.begin_read().unwrap();
+            let m = rtx.open_table(META).unwrap();
+            assert_eq!(m.get("pos_reabrir_reparo").unwrap().unwrap().value(), b"ok");
+        }
+        db_rec.close().unwrap();
         std::fs::remove_dir_all(raiz).unwrap();
     }
 }

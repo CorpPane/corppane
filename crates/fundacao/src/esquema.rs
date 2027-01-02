@@ -1116,7 +1116,37 @@ pub const SQL_NUCLEO_TROCA_INLINE: &str = include_str!(concat!(
     arquivo_migracao_troca_inline_nucleo!()
 ));
 
-pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_TROCA_INLINE_NUCLEO;
+// Revisão semântica (`orq_estado_rev`, `servico_sessoes_gasto_rev`) e índices aditivos para
+// `GET /api/orq/estado` (desacopla cache 304/delta do `PRAGMA data_version` global).
+macro_rules! arquivo_migracao_orq_estado_rev_nucleo {
+    () => {
+        "127-orq-estado-rev.sql"
+    };
+}
+/// Versão (`user_version`) da revisão semântica e índices de `GET /api/orq/estado` em `nucleo.db`.
+pub const VERSAO_MIGRACAO_ORQ_ESTADO_REV_NUCLEO: u32 = 127;
+pub const NOME_MIGRACAO_ORQ_ESTADO_REV_NUCLEO: &str = arquivo_migracao_orq_estado_rev_nucleo!();
+pub const SQL_NUCLEO_ORQ_ESTADO_REV: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_orq_estado_rev_nucleo!()
+));
+
+// Tokens gerenciáveis para clientes externos do roteador de IA (`cp_rot_...`, Workers/serviços).
+macro_rules! arquivo_migracao_roteador_externos_nucleo {
+    () => {
+        "128-roteador-clientes-externos.sql"
+    };
+}
+/// Versão (`user_version`) da tabela `roteador_tokens_externos` em `nucleo.db`.
+pub const VERSAO_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO: u32 = 128;
+pub const NOME_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO: &str =
+    arquivo_migracao_roteador_externos_nucleo!();
+pub const SQL_NUCLEO_ROTEADOR_EXTERNOS: &str = include_str!(concat!(
+    "../migracoes/nucleo/",
+    arquivo_migracao_roteador_externos_nucleo!()
+));
+
+pub const VERSAO_ESQUEMA_NUCLEO: u32 = VERSAO_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO;
 pub const VERSAO_ESQUEMA_BUSCA: u32 = 1;
 
 /// Migrações oficiais sujeitas à guarda de forma do executor (`C3-40.1`): as consolidadas dos
@@ -1187,6 +1217,8 @@ pub const MIGRACOES_COM_GUARDA_DE_FORMA: &[&str] = &[
     NOME_MIGRACAO_CHAVES_CAMPOS_NUCLEO,
     NOME_MIGRACAO_PROXIES_PROVEDORES_NUCLEO,
     NOME_MIGRACAO_TROCA_INLINE_NUCLEO,
+    NOME_MIGRACAO_ORQ_ESTADO_REV_NUCLEO,
+    NOME_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO,
     NOME_MIGRACAO_INDICES_REGISTRO_EVENTOS,
     NOME_MIGRACAO_INDICES_EVENTOS_CONSUMO_EVENTOS,
 ];
@@ -1515,6 +1547,16 @@ pub const MIGRACOES_NUCLEO: &[MigracaoSql<'static>] = &[
         versao: VERSAO_MIGRACAO_TROCA_INLINE_NUCLEO,
         nome: NOME_MIGRACAO_TROCA_INLINE_NUCLEO,
         sql: SQL_NUCLEO_TROCA_INLINE,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_ORQ_ESTADO_REV_NUCLEO,
+        nome: NOME_MIGRACAO_ORQ_ESTADO_REV_NUCLEO,
+        sql: SQL_NUCLEO_ORQ_ESTADO_REV,
+    },
+    MigracaoSql {
+        versao: VERSAO_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO,
+        nome: NOME_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO,
+        sql: SQL_NUCLEO_ROTEADOR_EXTERNOS,
     },
 ];
 
@@ -1975,6 +2017,18 @@ pub const SENTINELAS_NUCLEO: &[SentinelaMigracao] = &[
         VERSAO_MIGRACAO_TROCA_INLINE_NUCLEO,
         "table",
         "thread_sessoes",
+    ),
+    // Revisão semântica e índices para `GET /api/orq/estado` (127).
+    sentinela(
+        VERSAO_MIGRACAO_ORQ_ESTADO_REV_NUCLEO,
+        "table",
+        "orq_estado_rev",
+    ),
+    // Tokens de clientes externos do roteador de IA (128).
+    sentinela(
+        VERSAO_MIGRACAO_ROTEADOR_EXTERNOS_NUCLEO,
+        "table",
+        "roteador_tokens_externos",
     ),
 ];
 

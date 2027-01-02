@@ -15,6 +15,7 @@ import {
 import { criarClienteProtocolo, VERSAO_EXTENSAO } from './lib/protocolo.js';
 import { PRODUTO } from './lib/produto.js';
 import { criarExecutorAcoes } from './lib/acoes.js';
+import { descreverAcaoOverlay } from './lib/overlay-texto.js';
 import { hostCasaComDominios, normalizarDominio } from './lib/dominios.js';
 import { gerarNonceExtensao, pareceConviteCripto, parsearEVerificarConvite } from './lib/convite.js';
 import { ehUrlMuse, fnMuseExtrairCotaMain, normalizarCotaMuse, URL_MUSE_INICIAL } from './lib/muse.js';
@@ -48,6 +49,18 @@ const LIMIAR_PRAZO_EXPIRADO_MS = 2_000;
 const MARGEM_PRAZO_SERVIDOR_MS = 3_000;
 const PRAZO_MINIMO_APROVACAO_MS = 1_000;
 const ACOES_PERMITIDAS_DE_ABA = new Set(['ORQ_PAUSAR', 'ORQ_PARAR']);
+// Ações de leitura/foco que não devem apagar um pedido de ajuda ativa exibido no rodapé da aba.
+const ACOES_PASSIVAS_OVERLAY_AJUDA = new Set([
+  'ativar_aba',
+  'ler',
+  'capturar',
+  'print',
+  'esperar',
+  'rede',
+  'console',
+  'limpar_destaques',
+]);
+const MAX_PASSOS_TRILHA_ABA = 3;
 // Retorno do modo de citação: aceito da aba só se casar com a seleção aberta (aba, quadro e nonce).
 const RETORNOS_CITACAO_DE_ABA = new Set(['ORQ_CITACAO_RESULTADO', 'ORQ_CITACAO_CANCELADA']);
 const COMANDOS_CITACAO = new Set(['pai', 'filho', 'confirmar', 'cancelar']);
@@ -131,18 +144,43 @@ export function criarControladorExtensao({
 
   const aprovacoesEmEspera = new Map(); // id -> { resolve, item, timer }
   const ultimosOverlaysPorAba = new Map(); // tabId -> payload
+  const trilhaPorAba = new Map(); // tabId -> string[]
   const abasAprovacaoOrfasParaLimpar = new Set();
   let overlayAprovacaoTabId = null;
   let overlaysHidratados = false;
   let promessaHidratarOverlays = null;
+  let ajudaLimpaPendenteEm = null;
+  let ultimoAjudaServidorFocadaChave = '';
 
   function sanitizarPayloadOverlay(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const out = {};
     if (typeof raw.estado === 'string' && raw.estado) out.estado = raw.estado;
     if (typeof raw.acao === 'string' && raw.acao) out.acao = raw.acao;
-    if (typeof raw.contexto === 'string' && raw.contexto) out.contexto = raw.contexto;
+    if (typeof raw.titulo === 'string' && raw.titulo) out.titulo = raw.titulo.slice(0, 120);
+    if (typeof raw.contexto === 'string' && raw.contexto) out.contexto = raw.contexto.slice(0, 500);
+    if (typeof raw.detalhe === 'string' && raw.detalhe) out.detalhe = raw.detalhe.slice(0, 220);
+    if (Array.isArray(raw.passos)) {
+      const passosLimpos = raw.passos
+        .map((p) => (typeof p === 'string' ? p.trim().slice(0, 64) : ''))
+        .filter(Boolean)
+        .slice(-MAX_PASSOS_TRILHA_ABA);
+      if (passosLimpos.length > 0) out.passos = passosLimpos;
+    }
     return Object.keys(out).length > 0 ? out : null;
+  }
+
+  function registrarPassoTrilha(tabId, resumoCurto) {
+    if (!tabId || !resumoCurto) return [];
+    const limpo = String(resumoCurto).trim().slice(0, 64);
+    if (!limpo) return trilhaPorAba.get(tabId) || [];
+    const atual = trilhaPorAba.get(tabId) || [];
+    if (atual[atual.length - 1] !== limpo) {
+      atual.push(limpo);
+      while (atual.length > MAX_PASSOS_TRILHA_ABA) atual.shift();
+      trilhaPorAba.set(tabId, atual);
+    }
+    return [...atual];
   }
 
   async function garantirOverlaysRestaurados() {
@@ -202,6 +240,7 @@ export function criarControladorExtensao({
 
   async function removerOverlayRegistrado(tabId) {
     if (!tabId) return;
+    trilhaPorAba.delete(tabId);
     await garantirOverlaysRestaurados();
     if (ultimosOverlaysPorAba.delete(tabId)) {
       await persistirOverlaysSessao();
@@ -228,10 +267,14 @@ export function criarControladorExtensao({
       };
     }
 
-    // Mensagem vinda de uma aba web (content script): aceita EXCLUSIVAMENTE Pausar e Parar,
+    // Mensagem vinda de uma aba web (content script): aceita Pausar/Parar,
+    // confirmação de ajuda ativa pelo botão "Já fiz" no quadro principal,
     // retorno da citação (conferido contra a seleção aberta) e cota vinda exclusivamente de muse.ai.
     if (sender.tab) {
       if (ACOES_PERMITIDAS_DE_ABA.has(msg.tipo) || RETORNOS_CITACAO_DE_ABA.has(msg.tipo)) {
+        return { ok: true, origem: 'aba' };
+      }
+      if (msg.tipo === 'ORQ_LIMPAR_AJUDA' && (sender.frameId === undefined || sender.frameId === 0)) {
         return { ok: true, origem: 'aba' };
       }
       if (
@@ -280,7 +323,30 @@ export function criarControladorExtensao({
   async function notificarOverlay(tabId, payload) {
     if (!tabId) return;
     await garantirOverlaysRestaurados();
-    const payloadLimpo = sanitizarPayloadOverlay(payload) || { estado: 'executando' };
+    const anterior = ultimosOverlaysPorAba.get(tabId);
+    const forcar = Boolean(payload?.forcar);
+    let payloadLimpo = sanitizarPayloadOverlay(payload) || { estado: 'executando' };
+
+    // Não deixa ações passivas (ativar_aba, ler, print, esperar...) apagarem o pedido de ajuda ativa.
+    if (
+      !forcar &&
+      anterior?.estado === 'ajuda' &&
+      anterior?.acao === 'ajuda' &&
+      payloadLimpo.estado !== 'ajuda' &&
+      payloadLimpo.estado !== 'pausado' &&
+      ACOES_PASSIVAS_OVERLAY_AJUDA.has(payloadLimpo.acao || '')
+    ) {
+      payloadLimpo = anterior;
+    } else if (
+      (payloadLimpo.estado === 'executando' || payloadLimpo.estado === 'concluido') &&
+      !payloadLimpo.passos
+    ) {
+      const passosAba = trilhaPorAba.get(tabId);
+      if (passosAba && passosAba.length > 0) {
+        payloadLimpo = { ...payloadLimpo, passos: [...passosAba] };
+      }
+    }
+
     ultimosOverlaysPorAba.set(tabId, payloadLimpo);
     await persistirOverlaysSessao();
     await injetarOverlaySeNecessario(tabId);
@@ -316,6 +382,7 @@ export function criarControladorExtensao({
       }
     }
     ultimosOverlaysPorAba.clear();
+    trilhaPorAba.clear();
     await persistirOverlaysSessao();
   }
 
@@ -424,11 +491,17 @@ export function criarControladorExtensao({
         return;
       }
       const alvo = item.dominio || item.acao;
+      const detalheAcao = item.contexto || item.resumo || '';
+      const textoAprov = detalheAcao && detalheAcao !== alvo
+        ? `Aprovação pendente (${alvo}): ${detalheAcao} — clique no ícone ${PRODUTO} para aprovar.`
+        : `Aprovação pendente (${alvo}) — clique no ícone ${PRODUTO} para aprovar.`;
       overlayAprovacaoTabId = aba.id;
       await notificarOverlay(aba.id, {
         estado: 'ajuda',
         acao: 'aprovacao',
-        contexto: `Aprovação pendente (${alvo}) — clique no ícone ${PRODUTO} para aprovar.`,
+        titulo: 'Aprovação necessária',
+        contexto: textoAprov,
+        detalhe: `Abra o painel lateral do ${PRODUTO} para aprovar ou negar.`,
       });
       if (!aprovacoesEmEspera.has(item.id)) {
         await limparOverlayAprovacaoSeVazio();
@@ -706,7 +779,7 @@ export function criarControladorExtensao({
       // ignora em ambiente mínimo
     }
     const museDetectado = await detectarUsoMuse(abas);
-    return {
+    const pulso = {
       versao: VERSAO_EXTENSAO,
       navegador: detectarNavegador(),
       abas_total: abasTotal,
@@ -715,6 +788,162 @@ export function criarControladorExtensao({
       muse_detectado: museDetectado,
       espera_ms: esperaMs,
     };
+    if (typeof ajudaLimpaPendenteEm === 'number' && ajudaLimpaPendenteEm > 0) {
+      pulso.ajuda_limpa_em = ajudaLimpaPendenteEm;
+    }
+    return pulso;
+  }
+
+  async function resolverAbaParaAjudaServidor(tabIdPreferido, cfg) {
+    const tabsApi = chromeApi?.tabs;
+    if (!tabsApi) return null;
+    if (Number.isInteger(tabIdPreferido) && tabIdPreferido > 0 && typeof tabsApi.get === 'function') {
+      try {
+        const aba = await tabsApi.get(tabIdPreferido);
+        if (aba?.id && /^https?:\/\//i.test(String(aba.url || ''))) {
+          return aba;
+        }
+      } catch {
+        // aba pode ter fechado; tenta fallback para aba ativa
+      }
+    }
+    if (typeof tabsApi.query === 'function') {
+      try {
+        const ativas = (await tabsApi.query({ active: true, currentWindow: true })) || [];
+        const aba = ativas[0];
+        if (!aba?.id || !/^https?:\/\//i.test(String(aba.url || ''))) return null;
+        let host = normalizarDominio(aba.url || '');
+        if (!host) {
+          try {
+            host = new URL(aba.url).hostname.toLowerCase();
+          } catch {
+            host = '';
+          }
+        }
+        if (host && cfg?.dominios_bloqueados?.length > 0 && hostCasaComDominios(host, cfg.dominios_bloqueados)) {
+          return null;
+        }
+        return aba;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  async function sincronizarAjudaServidor(ajudaSrv, cfg) {
+    const runtime = await armazenamento.lerEstadoSessao();
+    const ajudaLocal = runtime?.ajuda || null;
+
+    if (ajudaSrv && ajudaSrv.motivo) {
+      const emSrv = typeof ajudaSrv.em === 'number' && Number.isFinite(ajudaSrv.em) ? ajudaSrv.em : Date.now();
+      // Ignora eco de ajuda que a pessoa acabou de confirmar como pronta localmente.
+      if (typeof ajudaLimpaPendenteEm === 'number' && emSrv <= ajudaLimpaPendenteEm) {
+        return;
+      }
+      const abaAlvo = await resolverAbaParaAjudaServidor(ajudaSrv.tab_id, cfg);
+      const tabIdFinal = abaAlvo?.id ?? ajudaSrv.tab_id ?? null;
+      const mudou =
+        !ajudaLocal ||
+        ajudaLocal.motivo !== ajudaSrv.motivo ||
+        ajudaLocal.tab_id !== tabIdFinal ||
+        ajudaLocal.em !== emSrv;
+
+      if (mudou) {
+        await armazenamento.salvarEstadoSessao({
+          ajuda: { motivo: ajudaSrv.motivo, tab_id: tabIdFinal, em: emSrv, origem: 'servidor' },
+        });
+      }
+
+      const chaveFoco = `${emSrv}:${tabIdFinal || 0}:${ajudaSrv.motivo}`;
+      if (
+        abaAlvo?.id &&
+        ajudaSrv.tab_id &&
+        !abaAlvo.active &&
+        ultimoAjudaServidorFocadaChave !== chaveFoco &&
+        chromeApi?.tabs?.update
+      ) {
+        ultimoAjudaServidorFocadaChave = chaveFoco;
+        await chromeApi.tabs.update(abaAlvo.id, { active: true }).catch(() => {});
+      }
+
+      if (tabIdFinal) {
+        const desc = descreverAcaoOverlay({
+          acao: 'ajuda',
+          params: { motivo: ajudaSrv.motivo },
+          contexto: ajudaSrv.motivo,
+          fase: 'ajuda',
+        });
+        await notificarOverlay(tabIdFinal, {
+          estado: 'ajuda',
+          acao: 'ajuda',
+          titulo: desc.titulo,
+          contexto: desc.subtitulo,
+          detalhe: desc.detalhe,
+          forcar: true,
+        });
+      }
+      return;
+    }
+
+    // Sem ajuda ativa no servidor: limpa ajuda sincronizada anteriormente se ainda estiver exibida.
+    if (ajudaLocal && ajudaLocal.origem === 'servidor') {
+      await armazenamento.salvarEstadoSessao({ ajuda: null });
+      await garantirOverlaysRestaurados();
+      const abasParaAtualizar = new Set();
+      if (ajudaLocal.tab_id) abasParaAtualizar.add(ajudaLocal.tab_id);
+      for (const [tabId, payload] of ultimosOverlaysPorAba.entries()) {
+        if (payload?.estado === 'ajuda' && payload?.acao === 'ajuda') {
+          abasParaAtualizar.add(tabId);
+        }
+      }
+      for (const tabId of abasParaAtualizar) {
+        await notificarOverlay(tabId, {
+          estado: 'concluido',
+          acao: 'ajuda_concluida',
+          titulo: `${PRODUTO} pronto`,
+          contexto: 'Ajuda concluída. Aguardando próximo passo.',
+          forcar: true,
+        });
+      }
+    }
+  }
+
+  async function limparAjudaAtiva(origem) {
+    const runtime = await armazenamento.lerEstadoSessao();
+    const ajudaAnterior = runtime?.ajuda || null;
+    if (origem === 'aba' && !ajudaAnterior?.motivo) {
+      return { ok: false, motivo: 'sem_ajuda_ativa' };
+    }
+    await armazenamento.salvarEstadoSessao({ ajuda: null });
+    const emLimpo =
+      typeof ajudaAnterior?.em === 'number' && Number.isFinite(ajudaAnterior.em) && ajudaAnterior.em > 0
+        ? ajudaAnterior.em
+        : Date.now();
+    ajudaLimpaPendenteEm = Math.max(ajudaLimpaPendenteEm || 0, emLimpo);
+
+    await garantirOverlaysRestaurados();
+    const abasParaLimpar = new Set();
+    if (ajudaAnterior?.tab_id) abasParaLimpar.add(ajudaAnterior.tab_id);
+    for (const [tabId, payload] of ultimosOverlaysPorAba.entries()) {
+      if (payload?.estado === 'ajuda' && payload?.acao === 'ajuda') {
+        abasParaLimpar.add(tabId);
+      }
+    }
+    for (const tabId of abasParaLimpar) {
+      await notificarOverlay(tabId, {
+        estado: 'concluido',
+        acao: 'ajuda_concluida',
+        titulo: `${PRODUTO} pronto`,
+        contexto: 'Etapa confirmada por você. Aguardando próximo passo.',
+        forcar: true,
+      });
+    }
+    notificarPainel();
+    if (autoPoll && !executandoComando && pollGeracaoAtiva !== 0) {
+      garantirPollVivo(25_000, { forcar: true }).catch(() => {});
+    }
+    return { ok: true };
   }
 
   function calcularTimeoutExecucaoComando(cmd) {
@@ -774,9 +1003,19 @@ export function criarControladorExtensao({
       }
     }
 
+    const descConcluido = resultado.ok
+      ? descreverAcaoOverlay({
+          acao: cmd.acao,
+          params: cmd.parametros,
+          contexto: cmd.contexto,
+          fase: 'concluido',
+          dados: resultado.dados,
+        })
+      : null;
+
     await armazenamento.registrarHistorico({
       acao: cmd.acao,
-      resumo: resultado.ok ? (cmd.contexto || `Ação ${cmd.acao} concluída`) : resultado.erro,
+      resumo: resultado.ok ? descConcluido.subtitulo : resultado.erro,
       ok: resultado.ok,
     });
     notificarPainel();
@@ -811,11 +1050,39 @@ export function criarControladorExtensao({
     if (cmd.acao === 'fechar_aba' && resultado.ok && resultado.dados?.tab_id) {
       await removerOverlayRegistrado(resultado.dados.tab_id);
     } else if (resultado.dados?.tab_id && resultado.ok && cmd.acao !== 'ajuda') {
+      const passos = registrarPassoTrilha(resultado.dados.tab_id, descConcluido.resumoCurto);
       await notificarOverlay(resultado.dados.tab_id, {
         estado: 'concluido',
         acao: cmd.acao,
-        contexto: cmd.contexto || `Ação ${cmd.acao} concluída.`,
+        titulo: descConcluido.titulo,
+        contexto: descConcluido.subtitulo,
+        detalhe: descConcluido.detalhe,
+        passos,
       });
+    } else if (!resultado.ok && cmd.acao !== 'fechar_aba') {
+      const tabIdErro =
+        resultado.dados?.tab_id ??
+        (Number.isInteger(cmd.parametros?.tabId)
+          ? cmd.parametros.tabId
+          : Number.isInteger(cmd.parametros?.tab_id)
+            ? cmd.parametros.tab_id
+            : null);
+      if (tabIdErro) {
+        const descErro = descreverAcaoOverlay({
+          acao: cmd.acao,
+          params: cmd.parametros,
+          contexto: cmd.contexto,
+          fase: 'erro',
+          erro: resultado.erro,
+        });
+        await notificarOverlay(tabIdErro, {
+          estado: 'erro',
+          acao: cmd.acao,
+          titulo: descErro.titulo,
+          contexto: descErro.subtitulo,
+          detalhe: descErro.detalhe,
+        });
+      }
     }
 
     return { revogado: false, resultado };
@@ -909,6 +1176,9 @@ export function criarControladorExtensao({
       return { continuar: false, motivo: 'substituido' };
     }
 
+    if (pulso.ajuda_limpa_em && ajudaLimpaPendenteEm === pulso.ajuda_limpa_em) {
+      ajudaLimpaPendenteEm = null;
+    }
     await armazenamento.salvarEstadoSessao({
       estado_conexao: 'conectado',
       ultimo_erro: '',
@@ -918,6 +1188,7 @@ export function criarControladorExtensao({
     if (res.config_servidor) {
       await sincronizarConfigServidorSeMudou(res.config_servidor);
     }
+    await sincronizarAjudaServidor(res.ajuda ?? null, cfg);
     notificarPainel();
 
     for (const cmd of res.comandos) {
@@ -2038,9 +2309,7 @@ export function criarControladorExtensao({
       case 'ORQ_RESOLVER_APROVACAO':
         return { ok: await resolverAprovacao(msg.id, msg.decisao) };
       case 'ORQ_LIMPAR_AJUDA':
-        await armazenamento.salvarEstadoSessao({ ajuda: null });
-        notificarPainel();
-        return { ok: true };
+        return limparAjudaAtiva(aut.origem);
       case 'ORQ_ENVIAR_CAIXA':
         return enviarCaixa(msg);
       case 'ORQ_LISTAR_EQUIPE':

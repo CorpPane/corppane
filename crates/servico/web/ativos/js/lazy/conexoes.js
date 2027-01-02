@@ -26,7 +26,27 @@ export const SUBVISTAS_CONEXOES = [
   ['colab', 'Colab'],
 ];
 
+export const GRUPOS_CONEXOES = [
+  { id: 'maquinas', rotulo: 'Máquinas', itens: ['servidores', 'computadores'] },
+  { id: 'rede_web', rotulo: 'Rede & Web', itens: ['navegadores', 'proxies'] },
+  { id: 'apps_cofre', rotulo: 'Apps & Cofre', itens: ['conectores', 'integracoes', 'nuvem', 'chaves'] },
+  { id: 'compute', rotulo: 'Compute', itens: ['colab'] },
+];
+
 const RE_NO = /^(?!\.+$)[A-Za-z0-9._:-]{1,128}$/;
+
+let cssConexoesPedido = false;
+export function garantirCssConexoes() {
+  if (cssConexoesPedido || typeof document === 'undefined' || !document.head) return;
+  cssConexoesPedido = true;
+  if (document.getElementById('css-lazy-conexoes')) return;
+  if (!/^(?:https?|tauri|app|corppane|capacitor):/.test(import.meta.url)) return;
+  const link = document.createElement('link');
+  link.id = 'css-lazy-conexoes';
+  link.rel = 'stylesheet';
+  link.href = new URL('../../css/lazy/conexoes.css', import.meta.url).href;
+  document.head.append(link);
+}
 
 /** URL canônica de uma sub-vista (a de Rede leva o nó). */
 export function rotaSubvistaConexoes(id) {
@@ -40,13 +60,16 @@ export class VistaConexoes {
   constructor(raiz, { aoNovaSessao, aoNovoPedido, obterAbas } = {}) {
     this.depsSrv = { aoNovaSessao, aoNovoPedido, obterAbas };
     carregarCssN4();
+    garantirCssConexoes();
     this.raiz = raiz;
     this.subvista = 'servidores';
     this.noRede = '';
     this.abas = new Map();
     this.conts = new Map();
+    this.optsSel = new Map();
     this.contadores = null;
     this.ctlCont = null;
+    this.menuConectarAberto = false;
 
     const redesenhar = () => { if (vistaVisivel(this.raiz)) this.renderExtra(); };
     this.paineis = {
@@ -58,7 +81,26 @@ export class VistaConexoes {
     };
     this.rede = null;
 
-    this.btParear = botao('Parear máquina', { classe: 'primario', icone: 'novo', 'data-acao': 'parear' }, () => this.parear());
+    this.btParear = botao('Parear máquina', { classe: 'fantasma pequeno', icone: 'novo', 'data-acao': 'parear', hidden: true }, () => this.parear());
+    this.btConectar = botao('+ Conectar', {
+      classe: 'primario',
+      'data-acao': 'conectar-rapido',
+      'aria-expanded': 'false',
+      'aria-haspopup': 'menu',
+    }, (e) => {
+      if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+      this.alternarMenuConectar();
+    });
+    this.menuConectar = h('div.cx-conectar-pop', { role: 'menu', 'aria-label': 'Adicionar conexão', hidden: true },
+      botao('Servidor SSH', { classe: 'fantasma pequeno', icone: 'terminal', role: 'menuitem', 'data-conectar-opcao': 'ssh' }, () => this.conectarOpcao('ssh')),
+      botao('Parear Nó', { classe: 'fantasma pequeno', icone: 'novo', role: 'menuitem', 'data-conectar-opcao': 'parear' }, () => this.conectarOpcao('parear')),
+      botao('PC Desktop', { classe: 'fantasma pequeno', icone: 'globo', role: 'menuitem', 'data-conectar-opcao': 'computadores' }, () => this.conectarOpcao('computadores')),
+      botao('Extensão Chrome', { classe: 'fantasma pequeno', icone: 'globo', role: 'menuitem', 'data-conectar-opcao': 'navegadores' }, () => this.conectarOpcao('navegadores')),
+      botao('Proxy', { classe: 'fantasma pequeno', icone: 'chave', role: 'menuitem', 'data-conectar-opcao': 'proxies' }, () => this.conectarOpcao('proxies')),
+      botao('Conta Colab', { classe: 'fantasma pequeno', icone: 'novo', role: 'menuitem', 'data-conectar-opcao': 'colab' }, () => this.conectarOpcao('colab')),
+    );
+    this.cabAcoes = h('div.cx-cab-acoes', this.btParear, this.btConectar, this.menuConectar);
+
     this.boxMaquinas = h('div.lista');
     this.boxRedeAtalho = h('div.n4t-rede-atalhos', { hidden: true });
     this.boxExtra = h('div.lista.n4t-corpo', { hidden: true });
@@ -75,14 +117,30 @@ export class VistaConexoes {
     this.contadorColab = 0;
     this.vistaNos = new VistaNos(this.boxMaquinas, { aoNovaSessao, embutida: true });
 
-    const barra = h('div.sub-abas', { role: 'tablist', 'aria-label': 'Sub-vistas de Conexões' },
-      SUBVISTAS_CONEXOES.map(([id, rot]) => {
+    const mapaRotulo = new Map(SUBVISTAS_CONEXOES);
+    this.selSubvista = h('select.campo.cx-subvista-sel', {
+      'aria-label': 'Escolher sub-vista de Conexões',
+      'data-cx-select': '1',
+      on: { change: () => this.definirSubvista(this.selSubvista.value, true) },
+    }, GRUPOS_CONEXOES.map((g) => h('optgroup', { label: g.rotulo },
+      g.itens.map((id) => {
+        const opt = h('option', { value: id, selected: id === this.subvista ? true : undefined }, mapaRotulo.get(id) || id);
+        this.optsSel.set(id, opt);
+        return opt;
+      }))));
+
+    const itensTrilho = [];
+    GRUPOS_CONEXOES.forEach((g, gi) => {
+      if (gi > 0) itensTrilho.push(h('span.cx-grupo-sep', { 'aria-hidden': 'true' }));
+      for (const id of g.itens) {
+        const rot = mapaRotulo.get(id) || id;
         const cont = h('span.sub-cont.n4t-cont', { hidden: true, 'data-cont': id });
         const b = h('a.sub-aba', {
           href: rotaSubvistaConexoes(id),
           role: 'tab',
           'aria-selected': id === this.subvista ? 'true' : 'false',
           'data-subvista': id,
+          'data-grupo': g.id,
         }, rot, cont);
         b.addEventListener('click', (e) => {
           if (e && (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey)) return;
@@ -91,13 +149,16 @@ export class VistaConexoes {
         });
         this.abas.set(id, b);
         this.conts.set(id, cont);
-        return b;
-      }),
-    );
+        itensTrilho.push(b);
+      }
+    });
+
+    const barra = h('div.sub-abas.cx-trilho', { role: 'tablist', 'aria-label': 'Sub-vistas de Conexões' }, ...itensTrilho);
+    const navWrap = h('div.cx-nav-wrap', this.selSubvista, barra);
 
     limpar(raiz,
-      h('div.vista-cab', h('h1', 'Conexões'), this.btParear),
-      barra,
+      h('div.vista-cab', h('h1', 'Conexões'), this.cabAcoes),
+      navWrap,
       this.boxRedeAtalho,
       this.boxMaquinas,
       this.boxServidores,
@@ -106,6 +167,23 @@ export class VistaConexoes {
       this.boxColab,
       this.boxExtra,
     );
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      this._fecharMenuFora = (e) => {
+        if (!this.menuConectarAberto) return;
+        const alvo = e && e.target;
+        if (alvo && typeof alvo.closest === 'function' && alvo.closest('.cx-cab-acoes')) return;
+        this.fecharMenuConectar();
+      };
+      this._teclaMenu = (e) => {
+        if (this.menuConectarAberto && e && e.key === 'Escape') {
+          this.fecharMenuConectar();
+          if (typeof this.btConectar.focus === 'function') this.btConectar.focus();
+        }
+      };
+      document.addEventListener('click', this._fecharMenuFora);
+      document.addEventListener('keydown', this._teclaMenu);
+    }
 
     ouvir('nos-lista', () => { if (this.subvista === 'parear' && vistaVisivel(this.raiz)) this.desenharAtalhosRede(); });
     // PS-C2: troca de área zera o cache. L-01: só busca de novo se a vista estiver na tela;
@@ -152,7 +230,41 @@ export class VistaConexoes {
     this.pintarContadores();
   }
 
+  alternarMenuConectar() {
+    this.menuConectarAberto = !this.menuConectarAberto;
+    this.menuConectar.hidden = !this.menuConectarAberto;
+    this.btConectar.setAttribute('aria-expanded', String(this.menuConectarAberto));
+    if (this.menuConectarAberto) {
+      const prim = this.menuConectar.querySelector('button');
+      if (prim && typeof prim.focus === 'function') prim.focus();
+    }
+  }
+
+  fecharMenuConectar() {
+    this.menuConectarAberto = false;
+    this.menuConectar.hidden = true;
+    this.btConectar.setAttribute('aria-expanded', 'false');
+  }
+
+  conectarOpcao(tipo) {
+    this.fecharMenuConectar();
+    if (tipo === 'ssh') {
+      this.definirSubvista('servidores', true);
+      import('./servidores-modais.js').then(
+        (m) => m.abrirModalServidor('conectar', null, { aoIrParear: () => this.parear() }),
+        (e) => { if (ehErroImportModulo(e)) this.falhaSubmodulo(null, e); else throw e; },
+      );
+      return;
+    }
+    if (tipo === 'parear') {
+      this.parear();
+      return;
+    }
+    this.definirSubvista(tipo, true);
+  }
+
   parear() {
+    this.fecharMenuConectar();
     this.definirSubvista('parear', true);
     return this.vistaNos.parear();
   }
@@ -188,6 +300,8 @@ export class VistaConexoes {
     estado.subvista.conexoes = id === 'rede' ? `rede:${noRede}` : id;
     const abaMarcada = id === 'rede' || id === 'parear' ? 'servidores' : id;
     for (const [k, bt] of this.abas) bt.setAttribute('aria-selected', k === abaMarcada ? 'true' : 'false');
+    if (this.selSubvista && this.selSubvista.value !== abaMarcada) this.selSubvista.value = abaMarcada;
+    this.fecharMenuConectar();
     if (typeof history !== 'undefined' && typeof location !== 'undefined' && estado.vista === 'conexoes' && !estado.sessaoAberta) {
       const alvo = rotaSubvistaConexoes(estado.subvista.conexoes);
       if (location.pathname !== alvo) {
@@ -201,6 +315,7 @@ export class VistaConexoes {
     const ehProxies = id === 'proxies';
     const ehColab = id === 'colab';
     this.btParear.hidden = !ehMaq && !ehSrv;
+    this.btConectar.hidden = ehMaq;
     this.boxMaquinas.hidden = !ehMaq;
     this.boxRedeAtalho.hidden = !ehMaq;
     this.boxServidores.hidden = !ehSrv;
@@ -236,8 +351,11 @@ export class VistaConexoes {
       const n = id === 'colab' ? (Number(this.contadorColab) || 0) : (this.contadores ? Number(this.contadores[id]) || 0 : 0);
       el.hidden = n <= 0;
       el.textContent = n > 0 ? String(n) : '';
+      const rot = SUBVISTAS_CONEXOES.find((x) => x[0] === id)[1];
       const bt = this.abas.get(id);
-      if (bt) bt.setAttribute('aria-label', n > 0 ? `${SUBVISTAS_CONEXOES.find((x) => x[0] === id)[1]}, ${n} pendente(s)` : SUBVISTAS_CONEXOES.find((x) => x[0] === id)[1]);
+      if (bt) bt.setAttribute('aria-label', n > 0 ? `${rot}, ${n} pendente(s)` : rot);
+      const opt = this.optsSel.get(id);
+      if (opt) opt.textContent = n > 0 ? `${rot} (${n})` : rot;
     }
   }
 

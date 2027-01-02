@@ -419,6 +419,18 @@ export function criarBotaoCopiarId(ident, { compacto = false } = {}) {
   const dica = ident.conversaId > 0
     ? `Copiar ${ident.idCopia} para citar ou corrigir`
     : `Copiar ID da sessão (${ident.idCopia})`;
+  const icoCopia = icone('copiar');
+  const criarIcoCheck = () => {
+    if (typeof document === 'undefined' || typeof document.createElementNS !== 'function') return h('span', '✓');
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('class', 'icone-svg');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', 'M5 13l4 4L19 7');
+    svg.append(path);
+    return svg;
+  };
   const bt = h(`button.n3a-id-copiar${compacto ? '.compacto' : ''}`, {
     type: 'button',
     'data-acao': 'copiar-id-conversa',
@@ -426,7 +438,7 @@ export function criarBotaoCopiarId(ident, { compacto = false } = {}) {
     'data-sessao-id': ident.sessaoId || '',
     title: dica,
     'aria-label': dica,
-  }, icone('copiar'), rotuloEl);
+  }, icoCopia, rotuloEl);
   let timer = null;
   bt.addEventListener('click', async (e) => {
     if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
@@ -434,11 +446,17 @@ export function criarBotaoCopiarId(ident, { compacto = false } = {}) {
     if (ok) {
       rotuloEl.textContent = 'Copiado';
       bt.classList.add('copiado');
+      bt.setAttribute('data-copiado', '1');
+      const atualIco = bt.firstChild;
+      if (atualIco && typeof atualIco.replaceWith === 'function') atualIco.replaceWith(criarIcoCheck());
       avisar(`ID ${ident.idCopia} copiado.`);
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         rotuloEl.textContent = ident.idRotulo || ident.idCopia;
         bt.classList.remove('copiado');
+        bt.removeAttribute('data-copiado');
+        const checkAtual = bt.firstChild;
+        if (checkAtual && checkAtual !== icoCopia && typeof checkAtual.replaceWith === 'function') checkAtual.replaceWith(icoCopia);
       }, 1500);
     } else {
       avisar(`Não deu para copiar ${ident.idCopia}.`, true);

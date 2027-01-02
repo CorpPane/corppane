@@ -580,3 +580,85 @@ async fn desafio_do_lote_no_teto_cabe_e_um_byte_a_mais_volta_400() {
     assert_eq!(r.status, 400, "{:?}", r.json());
     assert_eq!(r.json()["erro"]["mensagem"], json!("alvo grande demais."));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aprovar_lote_preserva_itens_pausados_manualmente() {
+    let amb = subir_lote().await;
+    let pool = amb.nucleo.pool_nucleo();
+    let agora = servico::util::agora_unix();
+
+    let h_ativo = semear_com_script(&amb, "lote-pausa-ativo", "script").await;
+    let h_solo_pausado = semear_com_script(&amb, "lote-pausa-solo", "script").await;
+    let h_rso_pausado = semear_com_script(&amb, "lote-pausa-rso", "rotina_agente").await;
+
+    // Pausa manual do script autônomo.
+    let it_solo = amb
+        .nucleo
+        .c6
+        .obter_item("lote-pausa-solo")
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = amb
+        .nucleo
+        .c6
+        .pausar_ou_ligar_item(
+            "lote-pausa-solo",
+            &it_solo.etag,
+            false,
+            "adm",
+            "agenda",
+            "",
+            agora + 1,
+        )
+        .await
+        .unwrap();
+
+    // Vincula `lote-pausa-rso` a uma `rotinas_so` pausada (`ligada = 0`) e pausa no C6.
+    let rso_id: i64 = sqlx::query_scalar(
+        "INSERT INTO rotinas_so (email, slug, nome, descricao, cron, ligada, area_trabalho, criado_em, atualizado_em) \
+         VALUES ('adm@exemplo.invalid', 'lote-pausa-rso', 'Lote Pausa RSO', 'teste', '0 8 * * *', 0, 'trabalho', ?1, ?1) \
+         RETURNING id",
+    )
+    .bind(agora * 1000)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE agenda_itens \
+            SET rotina_so_id = ?1, ligada = 0, suspensa_por = 'manual', atualizado_em = ?2 \
+          WHERE id = 'lote-pausa-rso'",
+    )
+    .bind(rso_id)
+    .bind(agora + 1)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let itens = [
+        ("script", "lote-pausa-ativo", h_ativo.as_str()),
+        ("script", "lote-pausa-solo", h_solo_pausado.as_str()),
+        ("rotina", "lote-pausa-rso", h_rso_pausado.as_str()),
+    ];
+    let id = confirmar_n3(&amb, ACAO_APROVACAO_LOTE_N3, &alvo(&itens)).await;
+    let r = postar(&amb, TOK_ADM, &corpo(&itens, Some(&id)), &chave_nova()).await;
+    assert_eq!(r.status, 200, "{:?}", r.json());
+    assert_eq!(r.json()["aprovados"], json!(3));
+
+    for item_id in ["lote-pausa-ativo", "lote-pausa-solo", "lote-pausa-rso"] {
+        assert_eq!(estado_script(&amb, item_id).await.0, "aprovado", "{item_id}");
+    }
+
+    let estado = |item_id: &'static str| async move {
+        sqlx::query_as::<_, (i64, String)>(
+            "SELECT ligada, suspensa_por FROM agenda_itens WHERE id = ?1",
+        )
+        .bind(item_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(estado("lote-pausa-ativo").await, (1, String::new()));
+    assert_eq!(estado("lote-pausa-solo").await, (0, "manual".to_owned()));
+    assert_eq!(estado("lote-pausa-rso").await, (0, "manual".to_owned()));
+}

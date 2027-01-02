@@ -80,16 +80,84 @@ export function abrirLeitorMemoria(opcoes = {}) {
   });
   fundo.append(modal);
 
-  const renderizarModal = () => {
-    const corpo = h('div.leitor-md-corpo', {
-      classe: modo === 'codigo' ? 'modo-codigo' : '',
-    });
-    let ocultos = 0;
+  const corpo = h('div.leitor-md-corpo');
+  const seloOcultos = h('span.selo.erro', { hidden: true }, 'M-73');
 
+  const btCopiar = botao('Copiar', {
+    classe: 'fantasma pequeno',
+    icone: 'copiar',
+    'data-acao': 'leitor-copiar',
+  }, () => {
+    try {
+      const p = navigator.clipboard && typeof navigator.clipboard.writeText === 'function'
+        ? navigator.clipboard.writeText(conteudo)
+        : null;
+      const ok = () => {
+        btCopiar.textContent = 'Copiado';
+        setTimeout(() => { if (btCopiar.isConnected) btCopiar.textContent = 'Copiar'; }, 1400);
+        avisar('Conteúdo copiado.');
+      };
+      if (p && typeof p.then === 'function') p.then(ok, () => avisar('Não foi possível copiar.', true));
+      else ok();
+    } catch {
+      avisar('Não foi possível copiar.', true);
+    }
+  });
+
+  const btFormatado = ehMd ? botao('Formatado', {
+    classe: 'fantasma pequeno',
+    'aria-pressed': modo === 'formatado' ? 'true' : 'false',
+    'data-acao': 'leitor-modo-formatado',
+  }, () => { modo = 'formatado'; atualizarCorpo(); }) : null;
+
+  const btCodigo = ehMd ? botao('Código', {
+    classe: 'fantasma pequeno',
+    'aria-pressed': modo === 'codigo' ? 'true' : 'false',
+    'data-acao': 'leitor-modo-codigo',
+  }, () => { modo = 'codigo'; atualizarCorpo(); }) : null;
+
+  const seg = ehMd
+    ? h('div.cod-bloco-seg', { role: 'group', 'aria-label': 'Modo de leitura' }, btFormatado, btCodigo)
+    : null;
+
+  const btQuebra = botao('Quebrar', {
+    classe: 'fantasma pequeno',
+    'aria-pressed': quebra ? 'true' : 'false',
+    'data-acao': 'leitor-quebra',
+    hidden: modo !== 'codigo',
+  }, () => { quebra = !quebra; atualizarCorpo(); });
+
+  const btBaixar = botao('Baixar', {
+    classe: 'fantasma pequeno',
+    icone: 'baixar',
+    'data-acao': 'leitor-baixar',
+  }, () => dispararDownloadTexto(conteudo, nomeArquivo));
+
+  const btFechar = botao('Fechar', {
+    classe: 'fantasma pequeno',
+    icone: 'fechar',
+    rotuloAria: 'Fechar leitor',
+    'data-acao': 'leitor-fechar',
+  }, fecharLeitorMemoria);
+
+  const cab = h('header.leitor-md-cab',
+    h('div.leitor-md-tit-wrap',
+      h('h2.leitor-md-tit', titulo),
+      opcoes.rotuloLang ? h('span.selo', opcoes.rotuloLang) : null,
+      seloOcultos,
+    ),
+    h('div.leitor-md-acoes', seg, btQuebra, btCopiar, btBaixar, btFechar),
+  );
+
+  // Monta cabeçalho e botões 1× e troca só o conteúdo de `corpo` preservando foco e rolagem.
+  const atualizarCorpo = () => {
+    const scrollAnterior = Number(corpo.scrollTop) || 0;
+    let ocultos = 0;
+    corpo.classList.toggle('modo-codigo', modo === 'codigo');
     if (ehMd && modo === 'formatado') {
       const res = renderizarMarkdown(conteudo, { maxBytes: 512 * 1024, maxNos: 4000, maxProf: 16 });
       ocultos = res.ocultos || 0;
-      corpo.append(res.el);
+      limpar(corpo, res.el);
     } else {
       const code = document.createElement('code');
       const pre = h('pre.cod-pre', code);
@@ -102,91 +170,62 @@ export function abrirLeitorMemoria(opcoes = {}) {
       });
       if (res.linhas >= 4) wrap.append(criarGutterLinhas(res.linhas), pre);
       else wrap.append(pre);
-      corpo.append(wrap);
+      limpar(corpo, wrap);
     }
-
-    const btCopiar = botao('Copiar', {
-      classe: 'fantasma pequeno',
-      icone: 'copiar',
-      'data-acao': 'leitor-copiar',
-    }, () => {
-      try {
-        const p = navigator.clipboard && typeof navigator.clipboard.writeText === 'function'
-          ? navigator.clipboard.writeText(conteudo)
-          : null;
-        const ok = () => {
-          btCopiar.textContent = 'Copiado';
-          setTimeout(() => { if (btCopiar.isConnected) btCopiar.textContent = 'Copiar'; }, 1400);
-          avisar('Conteúdo copiado.');
-        };
-        if (p && typeof p.then === 'function') p.then(ok, () => avisar('Não foi possível copiar.', true));
-        else ok();
-      } catch {
-        avisar('Não foi possível copiar.', true);
-      }
-    });
-
-    const seg = ehMd
-      ? h('div.cod-bloco-seg', { role: 'group', 'aria-label': 'Modo de leitura' },
-        botao('Formatado', {
-          classe: 'fantasma pequeno',
-          'aria-pressed': modo === 'formatado' ? 'true' : 'false',
-          'data-acao': 'leitor-modo-formatado',
-        }, () => { modo = 'formatado'; renderizarModal(); }),
-        botao('Código', {
-          classe: 'fantasma pequeno',
-          'aria-pressed': modo === 'codigo' ? 'true' : 'false',
-          'data-acao': 'leitor-modo-codigo',
-        }, () => { modo = 'codigo'; renderizarModal(); }),
-      )
-      : null;
-
-    const btQuebra = modo === 'codigo'
-      ? botao('Quebrar', {
-        classe: 'fantasma pequeno',
-        'aria-pressed': quebra ? 'true' : 'false',
-        'data-acao': 'leitor-quebra',
-      }, () => { quebra = !quebra; renderizarModal(); })
-      : null;
-
-    const btBaixar = botao('Baixar', {
-      classe: 'fantasma pequeno',
-      icone: 'baixar',
-      'data-acao': 'leitor-baixar',
-    }, () => dispararDownloadTexto(conteudo, nomeArquivo));
-
-    const btFechar = botao('Fechar', {
-      classe: 'fantasma pequeno',
-      icone: 'fechar',
-      rotuloAria: 'Fechar leitor',
-      'data-acao': 'leitor-fechar',
-    }, fecharLeitorMemoria);
-
-    const cab = h('header.leitor-md-cab',
-      h('div.leitor-md-tit-wrap',
-        h('h2.leitor-md-tit', titulo),
-        opcoes.rotuloLang ? h('span.selo', opcoes.rotuloLang) : null,
-        ocultos > 0 ? h('span.selo.erro', { title: `${ocultos} caractere(s) invisível/bidi revelado(s)` }, 'M-73') : null,
-      ),
-      h('div.leitor-md-acoes', seg, btQuebra, btCopiar, btBaixar, btFechar),
-    );
-
-    limpar(modal, cab, corpo);
-    return btFechar;
+    if (btFormatado) btFormatado.setAttribute('aria-pressed', modo === 'formatado' ? 'true' : 'false');
+    if (btCodigo) btCodigo.setAttribute('aria-pressed', modo === 'codigo' ? 'true' : 'false');
+    btQuebra.hidden = modo !== 'codigo';
+    btQuebra.setAttribute('aria-pressed', quebra ? 'true' : 'false');
+    seloOcultos.hidden = ocultos === 0;
+    if (ocultos > 0) seloOcultos.setAttribute('title', `${ocultos} caractere(s) invisível/bidi revelado(s)`);
+    corpo.scrollTop = scrollAnterior;
   };
 
-  const btFecharInicial = renderizarModal();
+  modal.append(cab, corpo);
+  atualizarCorpo();
+
+  const focaveis = () => {
+    const sel = ['button', 'a', 'input', 'select', 'textarea'];
+    const saida = [];
+    for (const tag of sel) {
+      for (const el of modal.querySelectorAll(tag)) {
+        if (el.disabled || el.hidden || el.hasAttribute('hidden')) continue;
+        if (tag === 'a' && !el.hasAttribute('href')) continue;
+        if (el.getAttribute('tabindex') === '-1') continue;
+        if (typeof el.closest === 'function' && el.closest('[hidden]')) continue;
+        saida.push(el);
+      }
+    }
+    return saida;
+  };
+
   const aoTecla = (e) => {
     if (e.key === 'Escape') {
       e.preventDefault();
       fecharLeitorMemoria();
+      return;
+    }
+    if (e.key === 'Tab') {
+      const lista = focaveis();
+      if (!lista.length) return;
+      const atual = document.activeElement;
+      const idx = lista.indexOf(atual);
+      if (e.shiftKey) {
+        if (idx <= 0) {
+          e.preventDefault();
+          lista[lista.length - 1].focus?.();
+        }
+      } else if (idx === -1 || idx === lista.length - 1) {
+        e.preventDefault();
+        lista[0].focus?.();
+      }
     }
   };
   document.addEventListener('keydown', aoTecla);
   document.body.append(fundo);
   leitorAtivo = { fundo, modal, aoTecla, focoAnterior };
-  if (btFecharInicial && typeof btFecharInicial.focus === 'function') {
-    try { btFecharInicial.focus(); } catch { /* ignora */ }
+  if (btFechar && typeof btFechar.focus === 'function') {
+    try { btFechar.focus(); } catch { /* ignora */ }
   }
   return leitorAtivo;
 }

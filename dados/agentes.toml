@@ -1061,7 +1061,7 @@ remota_possivel = true
 
 [agente.revisor]
 # Roteador da Caixa / `revisor.perguntar` com Antigravity CLI 1.5.25 (decisão #102380):
-# permite rodar modelos rápidos da família Helium (`gemini-helium-low`) sem criar método novo.
+# permite rodar modelos rápidos da família Gemini/Helium sem criar método novo.
 # A revisão de plugins (Plugins §1.13, `MotorRevisorNo::modelo_do_revisor`) continua restrita
 # ao Claude porque a CLI 1.5.25 não tem `--tools ""` e mantém `search_web` acessível mesmo em
 # `strict`.
@@ -1075,6 +1075,20 @@ argumentos = [
   "--output-format", "json",
   "--disable-slash-commands",
   "--settings", '{"toolPermission":"strict","allowNonWorkspaceAccess":false,"permissions":{"deny":["read_file(*)","write_file(*)","command(*)","mcp(*)","read_url(*)","execute_url(*)","download_url(*)"]}}',
+]
+# Imagens em `revisor.perguntar` no Antigravity 1.5.25: `printmode` não envia mídia inline, então
+# pedidos com `imagens` usam `antigravity acp --stdio` (que aceita `ImageContentBlock` base64 em
+# `session/prompt`) numa pasta privada vazia, sem customizações padrão, sem MCP (`mcpServers: []`),
+# modo `plan` e encerramento imediato (`ferramenta_inesperada`) em qualquer `tool_call` ou pedido
+# de permissão. Pedidos sem imagem seguem no caminho `printmode` acima, idênticos byte a byte.
+versoes_provadas_imagem = ["1.5.25"]
+formato_imagem = "antigravity_acp"
+argumentos_imagem = [
+  "acp",
+  "--stdio",
+  "--disable-telemetry",
+  "--include-default-customizations=false",
+  "--log-file", "{log}",
 ]
 # M12-01: o token OAuth fica em `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` dentro da
 # pasta do perfil; conferir o arquivo antes de subir a CLI evita travar esperando login interativo.

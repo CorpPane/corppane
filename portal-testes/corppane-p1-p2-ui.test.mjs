@@ -22,7 +22,10 @@ const estadoMod = await import(new URL('../crates/servico/web/ativos/js/estado.j
 const convMod = await import(new URL('../crates/servico/web/ativos/js/conversa.js', import.meta.url));
 const maMod = await import(new URL('../crates/servico/web/ativos/js/multiAgente.js', import.meta.url));
 const permMod = await import(new URL('../crates/servico/web/ativos/js/permissao.js', import.meta.url));
-const vistasMod = await import(new URL('../crates/servico/web/ativos/js/vistas.js', import.meta.url));
+const vistasMod = {
+  ...(await import(new URL('../crates/servico/web/ativos/js/vistas.js', import.meta.url))),
+  ...(await import(new URL('../crates/servico/web/ativos/js/lazy/vista-porti.js', import.meta.url))),
+};
 const n3aConv = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-conversa.js', import.meta.url));
 const folhaMod = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-conversa-folha.js', import.meta.url));
 const portiN3a = await import(new URL('../crates/servico/web/ativos/js/lazy/n3a-porti.js', import.meta.url));

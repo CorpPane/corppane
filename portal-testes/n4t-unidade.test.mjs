@@ -815,7 +815,8 @@ describe('#3853: as 6 rotas no caminho e corpo do api-v1.schema.json, desafio do
     // : ligar ao vivo é real; o motivo velho saiu da tela.
     assert.ok(!fora.has('publicado_ligar'), 'publicado_ligar já ligado');
     for (const velho of ['MOTIVO_LIGAR', 'MOTIVO_ABRIR ', "MOTIVO_ABRIR =", 'aovivo_nao_servido']) assert.ok(!telas.includes(velho), `tela ainda tem ${velho}`);
-    for (const [n, mot] of [['publicado_republicar', 'MOTIVO_REPUBLICAR'], ['publicado_ligar_processo', 'MOTIVO_PROGRAMA'], ['publicado_republicar_processo', 'MOTIVO_PROGRAMA'], ['publicado_programa', 'MOTIVO_PROGRAMA'], ['publicado_apagar_processo', 'MOTIVO_PROGRAMA'], ['publicado_titulo_porta', 'MOTIVO_TITULO_PORTA']]) assert.equal(motivoDe(n), mot, n);
+    assert.ok(!fora.has('publicado_republicar'), 'publicado_republicar ocultado em ao vivo');
+    for (const [n, mot] of [['publicado_ligar_processo', 'MOTIVO_PROGRAMA'], ['publicado_republicar_processo', 'MOTIVO_PROGRAMA'], ['publicado_programa', 'MOTIVO_PROGRAMA'], ['publicado_apagar_processo', 'MOTIVO_PROGRAMA'], ['publicado_titulo_porta', 'MOTIVO_TITULO_PORTA']]) assert.equal(motivoDe(n), mot, n);
     const apps = ler('n4t-apps.js');
     for (const velho of ["quem_ve: 'senha'", 'editar({ ligado', 'pasta: pasta.value.trim(), tipo', '/republicar`, {}', 'p.id || p.slug', '{ dominio: d }', '/dominio`, {}']) assert.ok(!apps.includes(velho), `Publicados ainda manda ${velho}`);
     // T1 (onda das ações): estas três saíram da onda e viraram ação de verdade.
@@ -1833,6 +1834,35 @@ describe('#4064: título de publicado porta exposto e invisíveis do M-73', () =
     }
     assert.deepEqual(textosPublicado('Olá — 2027', 'Ç ã é'), { titulo: 'Olá — 2027', descricao: 'Ç ã é' }, 'texto comum passa');
   });
+
+  test('POST /api/v1/publicados e diálogo novo() validam título 1..80, descrição até 300 e origemPub', async () => {
+    const { corpoNovoPublicado, origemPub, TITULO_PUB_MAX } = await import(jsUrl('lazy/n4t-apps.js'));
+    const { m, pedir } = novoMundo();
+    m.origensPub.add('trabalho/playground/demo');
+    const base = { slug: 'demo-pub', area_id: 'trabalho', origem_rel: 'playground/demo', visibilidade: 'time' };
+    const titulo88 = 'Estudo Antes × Depois — Módulo de Sincronização Fiscal V0078 e Pacote 29–31/12/2026 XXXX';
+    assert.ok([...titulo88].length > TITULO_PUB_MAX);
+    assert.notDeepEqual(conferirCorpo('POST', '/api/v1/publicados', corpoNovoPublicado({ ...base, titulo: titulo88 })), [], 'título > 80 fora do esquema');
+    assert.notDeepEqual(conferirCorpo('POST', '/api/v1/publicados', { ...corpoNovoPublicado({ ...base, titulo: 'Ok' }), descricao: 'd'.repeat(301) }), [], 'descrição > 300 fora do esquema');
+    assert.equal(pedir('POST', '/api/v1/publicados', corpoNovoPublicado({ ...base, titulo: titulo88 })).status, 400);
+    for (const ruim of ['   ', 'a\u200bb', 'duas\nlinhas']) {
+      const r = pedir('POST', '/api/v1/publicados', corpoNovoPublicado({ ...base, titulo: ruim }));
+      assert.equal(r.status, 400);
+      assert.equal(r.json.erro.codigo, 'publicado.texto_invalido');
+    }
+    const rDesc = pedir('POST', '/api/v1/publicados', { ...corpoNovoPublicado({ ...base, titulo: 'Ok' }), descricao: 'x\u034Fy' });
+    assert.equal(rDesc.status, 400);
+    assert.equal(rDesc.json.erro.codigo, 'publicado.texto_invalido');
+    const rOk = pedir('POST', '/api/v1/publicados', corpoNovoPublicado({ ...base, titulo: 't'.repeat(80) }));
+    assert.equal(rOk.status, 201);
+    for (const o of ['docs/a\\b', 'docs/a..b', 'docs/./sub']) assert.equal(origemPub(o), null, o);
+    const tela = readFileSync(js('lazy/n4t-apps.js'), 'utf8');
+    const iniNovo = tela.indexOf('  async novo() {');
+    const blocoNovo = tela.slice(iniNovo, tela.indexOf('\n  }\n', iniNovo));
+    assert.ok(blocoNovo.includes('maxlength: String(TITULO_PUB_MAX)'), 'campo título de novo() usa teto de 80');
+    assert.ok(!blocoNovo.includes("maxlength: '120'"), 'sem maxlength 120 divergente do banco');
+    assert.ok(blocoNovo.includes("textosPublicado(titulo.value, '')"), 'novo() valida título por textosPublicado antes do POST');
+  });
 });
 
 describe('T3 (#4034, A4): CAS das áreas nos projetos', () => {
@@ -2284,8 +2314,10 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
       const { raiz } = await painel(PainelPublicados, { aoAbrirPasta: () => {}, obter });
       const cartao = (slug) => raiz.querySelectorAll('[data-publicado]').find((x) => x.getAttribute('data-publicado') === slug);
       const confirmar = async () => { document.body.querySelectorAll('dialog[open]').at(-1).querySelector('button[data-confirmar]').dispatch('click'); await assentar(); };
-      // republicar ao vivo e porta: sem chamada, com o motivo de cada modo
-      for (const [slug, nomes] of [['proposta', ['publicado_republicar']], ['metabase', ['publicado_ligar_processo', 'publicado_republicar_processo']]]) {
+      // republicar fica oculto em ao vivo; controles de processo seguem desligados com o motivo do modo
+      assert.ok(!cartao('proposta').querySelector('button[data-fora-de-onda="publicado_republicar"]'), 'proposta: republicar oculto em ao vivo');
+      assert.ok(!cartao('proposta').querySelector('button[data-acao="republicar-publicado"]'), 'proposta: sem botão republicar ativo em ao vivo');
+      for (const [slug, nomes] of [['metabase', ['publicado_ligar_processo', 'publicado_republicar_processo']]]) {
         for (const n of nomes) assert.ok(cartao(slug).querySelector(`button[data-fora-de-onda="${n}"]`).disabled, `${slug}: ${n} desligado`);
       }
       assert.ok(!cartao('proposta').querySelector('[data-fora-de-onda="publicado_ligar"]'), '#6352: ligar ao vivo não está fora de onda');
@@ -2991,7 +3023,7 @@ describe('Leo #3769 (item b): botões que já têm rota, ligados como o Rust', (
     const portiFonte = readFileSync(js('lazy/n3a-porti.js'), 'utf8');
     assert.ok(portiFonte.includes('ligarAudioNoCampo'), 'dúvida de Por ti inclui áudio');
     assert.ok(portiFonte.includes('ouvirTexto'), 'dúvida de Por ti inclui botão Ouvir');
-    const vistasFonte = readFileSync(js('vistas.js'), 'utf8');
+    const vistasFonte = readFileSync(js('lazy/vista-porti.js'), 'utf8');
     assert.ok(vistasFonte.includes('duvida-audio') && vistasFonte.includes('duvida-audio-arquivo'), 'cartão de dúvida base inclui microfone e envio de áudio');
   });
 

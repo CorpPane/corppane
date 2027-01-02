@@ -1,9 +1,12 @@
-(function (o, d, k, p, v) {
+(function (o, d, k, p, v, j) {
   d = o.documentElement.dataset;
   d.tema = matchMedia('(prefers-color-scheme:dark)').matches ? 'escuro' : 'claro';
   try {
     d.tema = localStorage.getItem('portal.tema') || d.tema;
-    ({ paleta: d.paleta, matiz: d.matiz, cantos: d.cantos, texto: d.texto, v } = JSON.parse(localStorage.getItem('portal.aparencia')));
+    j = JSON.parse(localStorage.getItem('portal.aparencia'));
+    v = j.v;
+    for (p of ['paleta', 'matiz', 'cantos', 'texto']) if (j[p] !== undefined) d[p] = j[p];
+    if (j.nav == 'lateral') d.nav = j.nav;
   } catch {}
   for (p of ['config', v == 2 && /^(?!(grade|oldschool|undefined)$)[a-z]+$/.test(d.paleta) && 'paleta-' + d.paleta])
     if (p) {

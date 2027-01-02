@@ -570,6 +570,38 @@ export class ArvoreVps {
       role: 'menu',
       'aria-label': `Ações para ${item.nome}`,
       'data-ctx-caminho': item.caminho,
+      on: {
+        keydown: (e) => {
+          const itens = [...menu.querySelectorAll('button')];
+          if (!itens.length) return;
+          const idx = itens.indexOf(document.activeElement);
+          if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            e.stopPropagation();
+            const prox = itens[(idx + 1 + itens.length) % itens.length];
+            if (prox && typeof prox.focus === 'function') prox.focus();
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            e.stopPropagation();
+            const ant = itens[(idx - 1 + itens.length) % itens.length];
+            if (ant && typeof ant.focus === 'function') ant.focus();
+          } else if (e.key === 'Home') {
+            e.preventDefault();
+            e.stopPropagation();
+            if (itens[0] && typeof itens[0].focus === 'function') itens[0].focus();
+          } else if (e.key === 'End') {
+            e.preventDefault();
+            e.stopPropagation();
+            const ult = itens[itens.length - 1];
+            if (ult && typeof ult.focus === 'function') ult.focus();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            this.fecharMenu();
+            if (origem && typeof origem.focus === 'function') origem.focus();
+          }
+        },
+      },
     }, acoes.map(([rotulo, ic, fn, perigo]) => {
       const b = botao(rotulo, {
         classe: `fantasma pequeno${perigo ? ' perigo' : ''}`,
@@ -587,6 +619,33 @@ export class ArvoreVps {
     this.ctxAberto = { caminho: item.caminho, el: menu, origem };
     const primeiro = menu.querySelector('button');
     if (primeiro) primeiro.focus();
+  }
+
+  focarVizinhoArvore(btAtual, delta) {
+    const arvore = this.corpoLista ? this.corpoLista.querySelector('.arvore') : null;
+    if (!arvore) return;
+    const todos = [...arvore.querySelectorAll('.arvore-item')];
+    const idx = todos.indexOf(btAtual);
+    if (idx < 0) return;
+    const prox = todos[Math.max(0, Math.min(todos.length - 1, idx + delta))];
+    if (prox && typeof prox.focus === 'function') prox.focus();
+  }
+
+  focarExtremoArvore(fim) {
+    const arvore = this.corpoLista ? this.corpoLista.querySelector('.arvore') : null;
+    if (!arvore) return;
+    const todos = [...arvore.querySelectorAll('.arvore-item')];
+    const alvo = fim ? todos[todos.length - 1] : todos[0];
+    if (alvo && typeof alvo.focus === 'function') alvo.focus();
+  }
+
+  focarPaiArvore(liEl) {
+    const paiGrupo = liEl && liEl.parentNode ? liEl.parentNode : null;
+    const paiLi = paiGrupo && paiGrupo.parentNode ? paiGrupo.parentNode : null;
+    if (!paiLi || typeof paiLi.querySelector !== 'function') return;
+    if (paiLi.getAttribute && paiLi.getAttribute('role') !== 'treeitem') return;
+    const btPai = paiLi.querySelector('.arvore-item');
+    if (btPai && typeof btPai.focus === 'function') btPai.focus();
   }
 
   dialogoCriar(tipo, pastaBase) {
@@ -829,12 +888,30 @@ export class ArvoreVps {
           if ((e.shiftKey && e.key === 'F10') || e.key === 'ContextMenu') {
             e.preventDefault();
             this.abrirMenuContexto(item, li, btPrincipal);
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            this.focarVizinhoArvore(btPrincipal, 1);
+          } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            this.focarVizinhoArvore(btPrincipal, -1);
+          } else if (e.key === 'Home') {
+            e.preventDefault();
+            this.focarExtremoArvore(false);
+          } else if (e.key === 'End') {
+            e.preventDefault();
+            this.focarExtremoArvore(true);
           } else if (e.key === 'ArrowRight' && ehPasta && !aberta) {
             e.preventDefault();
             this.alternarPasta(item.caminho);
+          } else if (e.key === 'ArrowRight' && ehPasta && aberta) {
+            e.preventDefault();
+            this.focarVizinhoArvore(btPrincipal, 1);
           } else if (e.key === 'ArrowLeft' && ehPasta && aberta) {
             e.preventDefault();
             this.alternarPasta(item.caminho);
+          } else if (e.key === 'ArrowLeft') {
+            e.preventDefault();
+            this.focarPaiArvore(li);
           }
         },
         dragstart: (e) => {

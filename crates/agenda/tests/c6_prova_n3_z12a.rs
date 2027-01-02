@@ -422,3 +422,186 @@ async fn z12a_2_rotacionar_token_rotina_uma_vez_e_so_hash() {
         .unwrap_err();
     assert_eq!(e.status_http, 400);
 }
+
+#[tokio::test]
+async fn aprovar_script_autonomo_preserva_pausa_manual_e_opcao_preservar_pausa_preserva_freio() {
+    let (_dir, repo, n) = abrir().await;
+    let hash1 = semear_script(&repo, &n).await;
+    let chave = ChaveAprovacao::de_bytes([0x5Au8; 32]);
+    let red = RedatorSegredos::novo();
+
+    // 1) Aprova inicialmente o script autônomo (`rotina_so_id = NULL`).
+    desafio(
+        &n,
+        "desafio-z12-p1-0123456789abcdef0123456789",
+        "admin",
+        "agenda.script.aprovar",
+        HASH_C3,
+    )
+    .await;
+    let _ = repo
+        .aprovar_script_nivel3_com_prova(
+            "item-z12-scr1",
+            "admin",
+            "desafio-z12-p1-0123456789abcdef0123456789",
+            HASH_C3,
+            &hash1,
+            &chave,
+            T0 + 1,
+            &red,
+        )
+        .await
+        .unwrap();
+
+    // 2) Pausa manualmente via `pausar_ou_ligar_item(false)` -> `ligada = 0, suspensa_por = 'manual'`.
+    let item = repo.obter_item("item-z12-scr1").await.unwrap().unwrap();
+    let (pausado, mudou) = repo
+        .pausar_ou_ligar_item(
+            "item-z12-scr1",
+            &item.etag,
+            false,
+            "admin",
+            "agenda",
+            "",
+            T0 + 2,
+        )
+        .await
+        .unwrap();
+    assert!(mudou);
+    assert!(!pausado.ligada);
+
+    // 3) Edita a especificação e reaprova com `aprovar_script_nivel3_com_prova`:
+    //    NÃO pode religar item autônomo pausado manualmente.
+    let prop2 = repo
+        .salvar_proposta_script(
+            &NovoScriptC6 {
+                item_id: "item-z12-scr1".to_owned(),
+                modo_exec: ModoExecScript::Argv,
+                executavel: "/usr/bin/env".to_owned(),
+                args: vec!["node".to_owned(), "scripts/sync.mjs".to_owned()],
+                comando_shell: String::new(),
+                cwd_rel: "scripts".to_owned(),
+                env_nao_secreto: BTreeMap::from([("MODO".to_owned(), "v2".to_owned())]),
+                chaves_refs: Vec::new(),
+                codigo_vazia: None,
+            },
+            T0 + 3,
+        )
+        .await
+        .unwrap();
+    desafio(
+        &n,
+        "desafio-z12-p2-0123456789abcdef0123456789",
+        "admin",
+        "agenda.script.aprovar",
+        HASH_C3,
+    )
+    .await;
+    let ap2 = repo
+        .aprovar_script_nivel3_com_prova(
+            "item-z12-scr1",
+            "admin",
+            "desafio-z12-p2-0123456789abcdef0123456789",
+            HASH_C3,
+            &prop2.hash_exec_sha256,
+            &chave,
+            T0 + 4,
+            &red,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ap2.estado_aprovacao, EstadoAprovacaoScript::Aprovado);
+    let (lig2, susp2): (i64, String) =
+        sqlx::query_as("SELECT ligada, suspensa_por FROM agenda_itens WHERE id = 'item-z12-scr1'")
+            .fetch_one(&n)
+            .await
+            .unwrap();
+    assert_eq!((lig2, susp2.as_str()), (0, "manual"));
+
+    // 4) Item em pausa pelo freio (`ligada = 1, suspensa_por = 'freio', falhas_seguidas = 5`):
+    //    `aprovar_script_nivel3_com_prova_preservando_pausa` preserva `freio` e `falhas_seguidas`;
+    //    aprovação explícita normal limpa `freio` e zera `falhas_seguidas`.
+    sqlx::query(
+        "UPDATE agenda_itens \
+            SET ligada = 1, suspensa_por = 'freio', falhas_seguidas = 5, atualizado_em = ?1 \
+          WHERE id = 'item-z12-scr1'",
+    )
+    .bind(T0 + 5)
+    .execute(&n)
+    .await
+    .unwrap();
+    let prop3 = repo
+        .salvar_proposta_script(
+            &NovoScriptC6 {
+                item_id: "item-z12-scr1".to_owned(),
+                modo_exec: ModoExecScript::Argv,
+                executavel: "/usr/bin/env".to_owned(),
+                args: vec!["node".to_owned(), "scripts/sync.mjs".to_owned()],
+                comando_shell: String::new(),
+                cwd_rel: "scripts".to_owned(),
+                env_nao_secreto: BTreeMap::from([("MODO".to_owned(), "v3".to_owned())]),
+                chaves_refs: Vec::new(),
+                codigo_vazia: None,
+            },
+            T0 + 6,
+        )
+        .await
+        .unwrap();
+    desafio(
+        &n,
+        "desafio-z12-p3-0123456789abcdef0123456789",
+        "admin",
+        "agenda.script.aprovar",
+        HASH_C3,
+    )
+    .await;
+    let _ = repo
+        .aprovar_script_nivel3_com_prova_preservando_pausa(
+            "item-z12-scr1",
+            "admin",
+            "desafio-z12-p3-0123456789abcdef0123456789",
+            HASH_C3,
+            &prop3.hash_exec_sha256,
+            &chave,
+            T0 + 7,
+            &red,
+        )
+        .await
+        .unwrap();
+    let (lig3, susp3, falhas3): (i64, String, i64) = sqlx::query_as(
+        "SELECT ligada, suspensa_por, falhas_seguidas FROM agenda_itens WHERE id = 'item-z12-scr1'",
+    )
+    .fetch_one(&n)
+    .await
+    .unwrap();
+    assert_eq!((lig3, susp3.as_str(), falhas3), (1, "freio", 5));
+
+    desafio(
+        &n,
+        "desafio-z12-p4-0123456789abcdef0123456789",
+        "admin",
+        "agenda.script.aprovar",
+        HASH_C3,
+    )
+    .await;
+    let _ = repo
+        .aprovar_script_nivel3_com_prova(
+            "item-z12-scr1",
+            "admin",
+            "desafio-z12-p4-0123456789abcdef0123456789",
+            HASH_C3,
+            &prop3.hash_exec_sha256,
+            &chave,
+            T0 + 8,
+            &red,
+        )
+        .await
+        .unwrap();
+    let (lig4, susp4, falhas4): (i64, String, i64) = sqlx::query_as(
+        "SELECT ligada, suspensa_por, falhas_seguidas FROM agenda_itens WHERE id = 'item-z12-scr1'",
+    )
+    .fetch_one(&n)
+    .await
+    .unwrap();
+    assert_eq!((lig4, susp4.as_str(), falhas4), (1, "", 0));
+}

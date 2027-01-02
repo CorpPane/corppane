@@ -24,7 +24,7 @@ async fn migracao_126_cria_tabelas_e_garante_uma_sessao_ativa_por_thread()
         .fetch_one(&pool)
         .await?;
     assert_eq!(uv as u32, VERSAO_ESQUEMA_NUCLEO);
-    assert_eq!(VERSAO_ESQUEMA_NUCLEO, VERSAO_MIGRACAO_TROCA_INLINE_NUCLEO);
+    assert!(VERSAO_ESQUEMA_NUCLEO >= VERSAO_MIGRACAO_TROCA_INLINE_NUCLEO);
 
     let agora = 1_767_225_600_i64;
     sqlx::query(
@@ -115,7 +115,7 @@ async fn migracao_126_cria_tabelas_e_garante_uma_sessao_ativa_por_thread()
     let uv2: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&conj2.nucleo.pool)
         .await?;
-    assert_eq!(uv2 as u32, VERSAO_MIGRACAO_TROCA_INLINE_NUCLEO);
+    assert_eq!(uv2 as u32, VERSAO_ESQUEMA_NUCLEO);
     conj2.fechar().await;
     Ok(())
 }

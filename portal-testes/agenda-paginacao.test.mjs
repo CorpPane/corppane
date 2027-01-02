@@ -284,17 +284,17 @@ describe('Paginação da Agenda (#106562)', () => {
     v.definirSubvista('rotinas');
     await assentar();
 
-    // C6: 52 itens totais → 20 na página 1
+    // C6 na sub-vista Rotinas: filtra só rotinas (22 itens → 20 na página 1)
     const secC6 = raiz.querySelector('[data-secao-c6="1"]');
     assert.equal(secC6.querySelectorAll('article[data-c6-item-id]').length, A.POR_PAGINA_C6);
-    assert.match(navPag(raiz, 'c6').textContent, /Mostrando 1–20 de 52 · Página 1 de 3/);
+    assert.match(navPag(raiz, 'c6-rotina_agente').textContent, /Mostrando 1–20 de 22 · Página 1 de 2/);
 
     // Seleção em lote sobrevive à troca de página
     const chk1 = secC6.querySelector('input[data-c6-check]');
     const id1 = chk1.getAttribute('data-c6-check');
     chk1.checked = true;
     chk1.dispatch('change');
-    navPag(raiz, 'c6').querySelector('[data-acao="pag-proxima"]').dispatch('click');
+    navPag(raiz, 'c6-rotina_agente').querySelector('[data-acao="pag-proxima"]').dispatch('click');
     const chk2 = raiz.querySelector('[data-secao-c6="1"]').querySelector('input[data-c6-check]');
     const id2 = chk2.getAttribute('data-c6-check');
     assert.notEqual(id1, id2);
@@ -303,11 +303,12 @@ describe('Paginação da Agenda (#106562)', () => {
     assert.equal(A.ui(v).c6Sel.size, 2, 'seleção C6 preservada entre páginas');
     assert.match(raiz.querySelector('[data-acao="c6-dono-lote"]').textContent, /· 2/);
 
-    // Trocar filtro C6 reseta página C6 para 1
-    A.ui(v).c6Filtro = 'script';
-    v.render();
-    assert.equal(A.ui(v).paginas.c6, 1);
-    assert.match(navPag(raiz, 'c6').textContent, /Mostrando 1–20 de 30 · Página 1 de 2/);
+    // Na sub-vista Scripts, C6 filtra só os 30 scripts e pagina 20/pág
+    v.definirSubvista('scripts');
+    await assentar();
+    assert.match(navPag(raiz, 'c6-script').textContent, /Mostrando 1–20 de 30 · Página 1 de 2/);
+    v.definirSubvista('rotinas');
+    await assentar();
 
     // Rotinas legadas: Por horário (45 → 20/pág) e Por evento (25 → 20/pág) independentes
     const secHor = raiz.querySelector('section[data-grupo-rotina="horario"]');
@@ -365,12 +366,15 @@ describe('Paginação da Agenda (#106562)', () => {
 
     assert.equal(raiz.querySelectorAll('li[data-fonte-slug]').length, A.POR_PAGINA_GATILHOS);
     assert.match(navPag(raiz, 'gatilhos-fontes').textContent, /Mostrando 1–20 de 25 · Página 1 de 2/);
+    raiz.querySelector('button[data-gatilho-aba="regras"]').dispatch('click');
     assert.equal(raiz.querySelectorAll('li[data-regra-id]').length, A.POR_PAGINA_GATILHOS);
     assert.match(navPag(raiz, 'gatilhos-regras').textContent, /Mostrando 1–20 de 24 · Página 1 de 2/);
+    raiz.querySelector('button[data-gatilho-aba="chaves"]').dispatch('click');
     assert.equal(raiz.querySelectorAll('li[data-chave-id]').length, A.POR_PAGINA_GATILHOS);
     assert.match(navPag(raiz, 'gatilhos-chaves').textContent, /Mostrando 1–20 de 22 · Página 1 de 2/);
 
     // Recentes: 30 entregas + 35 eventos = 65 itens (sem truncar em 15+15)
+    raiz.querySelector('button[data-gatilho-aba="recentes"]').dispatch('click');
     assert.match(navPag(raiz, 'gatilhos-recentes').textContent, /Mostrando 1–20 de 65 · Página 1 de 4/);
     navPag(raiz, 'gatilhos-recentes').querySelector('[data-acao="pag-ultima"]').dispatch('click');
     assert.match(navPag(raiz, 'gatilhos-recentes').textContent, /Mostrando 61–65 de 65 · Página 4 de 4/);

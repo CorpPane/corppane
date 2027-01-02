@@ -6,7 +6,18 @@ import { normalizarDominio, normalizarEntradaAllowlist, validarUrlBase } from '.
 import { normalizarPoliticaAprovacaoMuse } from './muse.js';
 
 export const MODOS_OPERACAO = Object.freeze(['acesso_total', 'todas', 'grupo', 'aprovar']);
-export const PALETAS_PAINEL = Object.freeze(['grade', 'oldschool']);
+export const PALETAS_PAINEL = Object.freeze([
+  'grade',
+  'oldschool',
+  'matrix',
+  'ambar',
+  'contraste',
+  'neutro',
+  'noturno',
+  'solar',
+  'sepia',
+  'lavanda',
+]);
 export const CORES_PASTA_MUSE = Object.freeze([
   'ultramar',
   'roxo',
@@ -73,7 +84,7 @@ export const CONFIG_PADRAO = Object.freeze({
   muse_canais_no_final: true,
   muse_som_concluir: true,
   muse_som_aprovar: true,
-  paleta: 'grade', // 'grade' | 'oldschool'
+  paleta: 'grade', // uma das 10 paletas em PALETAS_PAINEL
   tema: 'sistema', // 'sistema' | 'claro' | 'escuro'
   usar_debugger: true,
   permitir_rede_privada: false,

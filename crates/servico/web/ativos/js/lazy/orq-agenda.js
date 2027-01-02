@@ -19,6 +19,7 @@ import {
 import { abrirDialogoGastoTarefaModal } from './gasto-dialogo.js';
 import * as N3 from './n3b-agenda.js';
 import { garantirCss } from './n3b-base.js';
+import { capturarDetalhesAbertos, restaurarDetalhesAbertos } from './dom-patch.js';
 
 export const SUBVISTAS_AGENDA = [
   ['tarefas', 'Tarefas'],
@@ -290,6 +291,10 @@ export class VistaAgenda {
     this.execucoesPorRotina = new Map();
     this.rotinaEditando = null;
     this.ultimaSimulacao = null;
+    this.abaGatilho = 'fontes';
+    this.formGatilhoAberto = { fontes: false, regras: false, chaves: false };
+    this.filtroRecentes = 'todos';
+    this.objTarefaAberto = false;
     this.rascunhos = new Map();
     this.enviando = new Set();
     this.tmrEvento = null;
@@ -675,7 +680,6 @@ export class VistaAgenda {
       ),
       h('div.orq-card-meta',
         dono ? h('span', `@${dono}`) : null,
-        t.prioridade != null ? h('span', `prioridade ${txt(t.prioridade)}`) : null,
         t.onde ? h('span.mono', txt(t.onde)) : null,
         quando ? h('span', quando) : null,
         btGasto,
@@ -718,26 +722,36 @@ export class VistaAgenda {
     const resumo = this.dados.tarefas && this.dados.tarefas.gasto_resumo;
     const totResumo = resumo && gastoEfetivo(resumo.total);
     const semTarefas = totResumo ? pctSemanaDe(resumo.total, resumo.semanal_20x || resumo.total.semanal_20x) : '';
-    const barraGasto = totResumo ? h('section.cartao.gasto-resumo-barra', { 'aria-label': 'Resumo de gasto das tarefas' },
-      h('div.gasto-resumo-tit', h('strong', 'Gasto nas tarefas'), h('span.apoio', `${milhar(Number(resumo.tarefas_com_gasto) || 0)} com consumo · ${milhar(Number(resumo.sessoes) || 0)} sessões`)),
-      h('div.gasto-resumo-vals',
-        h('span.gasto-chip.mono.num', { title: `${milhar(Number(totResumo.tokens_total) || 0)} tokens` }, `${tokensCurto(Number(totResumo.tokens_total) || 0)} tok`),
-        h('span.gasto-chip.gasto-chip-usd.mono.num', { title: dicaGasto(totResumo) },
-          totResumo.origem_custo === 'indisponivel'
-            ? 'sem preço'
-            : dolar(Number(totResumo.custo_usd), { aproximado: custoAproximado(totResumo.origem_custo) }) || 'US$ 0,00'),
-        semTarefas ? h('span.gasto-chip.mono.num', { 'data-semana-20x': '1', title: `Equivale a ${semTarefas} da semana de uma conta Claude Max 20x` }, `${semTarefas} da semana (20x)`) : null,
-      ),
+    const barraGasto = totResumo ? h('span.gasto-resumo-barra.gasto-chip.n3b-gasto-pill.mono.num', {
+      'aria-label': 'Resumo de gasto das tarefas',
+      title: `${milhar(Number(resumo.tarefas_com_gasto) || 0)} com consumo · ${milhar(Number(resumo.sessoes) || 0)} sessões · ${dicaGasto(totResumo)}`,
+    },
+      `${tokensCurto(Number(totResumo.tokens_total) || 0)} tok · `,
+      totResumo.origem_custo === 'indisponivel'
+        ? 'sem preço'
+        : dolar(Number(totResumo.custo_usd), { aproximado: custoAproximado(totResumo.origem_custo) }) || 'US$ 0,00',
+      semTarefas ? ' · ' : null,
+      semTarefas ? h('span', { 'data-semana-20x': '1' }, `${semTarefas} da semana (20x)`) : null,
     ) : null;
 
     const inpTit = this.campo('tarefa.titulo', 'input.campo', { type: 'text', placeholder: 'Nova tarefa…', title: 'Título da nova tarefa nesta área', 'aria-label': 'Título da nova tarefa', autocomplete: 'off', maxlength: '200' });
     const inpObj = this.campo('tarefa.objetivo', 'input.campo', { type: 'text', placeholder: 'Objetivo (opc.)', title: 'Objetivo da tarefa (vazio: usa o título)', 'aria-label': 'Objetivo da nova tarefa', autocomplete: 'off', maxlength: '2000' });
-    const form = this.formulario('Criar tarefa', [inpTit, inpObj, botao('Criar tarefa', { classe: 'primario pequeno', tipo: 'submit' })], async (marca) => {
-      const titulo = inpTit.value.trim();
+    const objVisivel = Boolean(this.objTarefaAberto || String(inpObj.value || '').trim());
+    inpObj.hidden = !objVisivel;
+    const btObj = botao(objVisivel ? '− Objetivo' : '+ Objetivo', { classe: 'fantasma pequeno', 'data-acao': 'toggle-objetivo', 'aria-expanded': objVisivel ? 'true' : 'false' }, () => {
+      this.objTarefaAberto = !this.objTarefaAberto;
+      inpObj.hidden = !this.objTarefaAberto;
+      btObj.textContent = this.objTarefaAberto ? '− Objetivo' : '+ Objetivo';
+      btObj.setAttribute('aria-expanded', this.objTarefaAberto ? 'true' : 'false');
+      if (this.objTarefaAberto && typeof inpObj.focus === 'function') inpObj.focus();
+    });
+    const form = this.formulario('Criar tarefa', [inpTit, btObj, inpObj, barraGasto, botao('Criar tarefa', { classe: 'primario pequeno', tipo: 'submit' })], async (marca) => {
+      const titulo = String(inpTit.value || '').trim();
       if (!titulo) return;
       // A-4 / C-F4: a tarefa nasce na área do clique (post_tarefas lê `area` do corpo).
-      await api.orqCriarTarefa({ titulo, objetivo: inpObj.value.trim() || titulo, fazer: false, area: marca.area });
+      await api.orqCriarTarefa({ titulo, objetivo: String(inpObj.value || '').trim() || titulo, fazer: false, area: marca.area });
       if (!this._marcaValida(marca)) return;
+      this.objTarefaAberto = false;
       this.esquecer('tarefa.');
       avisar('Tarefa criada.');
       await this.carregarSubvista('tarefas', true, { silencioso: true });
@@ -755,7 +769,7 @@ export class VistaAgenda {
       return N3.ui(this).modo === 'kanban' ? comMudancas(N3.kanban(this, itens, concluidas)) : N3.listaTarefas(this, itens, concluidas);
     });
     const ok = this.situacao.tarefas === 'ok' || this.situacao.tarefas === 'atualizando';
-    return h('div.lista', ok ? N3.precisaDeTi(this, itens) : null, barraGasto, form, ok ? N3.barraTarefas(this, [...itens, ...concluidas]) : null, lista);
+    return h('div.lista', ok ? N3.precisaDeTi(this, itens) : null, form, ok ? N3.barraTarefas(this, [...itens, ...concluidas]) : null, lista);
   }
 
   // ---------- Agendados ----------
@@ -887,8 +901,9 @@ export class VistaAgenda {
     if (st === 'carregando') return esqueleto(2);
     if (st === 'indisponivel') return h('div.nota', 'Rotinas do sistema operacional (/api/orq/rotinas-so) aguardando integração neste servidor.');
     if (st === 'erro') return this.notaErro();
-    const secaoC6 = N3.secaoNucleoC6(this);
-    const temItensC6 = N3.unificarItensC6(this.dados.c6Scripts, this.dados.c6Rotinas).length > 0;
+    const tipoFiltroC6 = ehScript ? 'script' : 'rotina_agente';
+    const secaoC6 = N3.secaoNucleoC6(this, { tipoFiltro: tipoFiltroC6 });
+    const temItensC6 = N3.unificarItensC6(this.dados.c6Scripts, this.dados.c6Rotinas).some((it) => it.tipo === tipoFiltroC6);
     const todas = listaDe(this.dados.rotinas, 'rotinas');
     const itens = todas.filter((r) => ehRotinaScript(r) === ehScript);
 
@@ -1172,12 +1187,29 @@ export class VistaAgenda {
       autocomplete: 'off',
       list: 'agenda-catalogo-eventos',
     });
-    const sDados = this.campo('sim.dados', 'input.campo', { type: 'text', value: '{}', placeholder: 'Dados JSON', title: 'Dados do evento em JSON', 'aria-label': 'Dados JSON do evento', autocomplete: 'off' });
+    const sDados = this.campo('sim.dados', 'textarea.campo.mono', { rows: '3', value: '{}', placeholder: '{}', title: 'Dados do evento em JSON', 'aria-label': 'Dados JSON do evento', autocomplete: 'off' });
+    const sJsonStatus = h('span.apoio.n3b-json-status', { 'aria-live': 'polite' }, 'JSON válido');
+    const checarJsonSim = () => {
+      const v = sDados.value.trim();
+      if (!v) { sJsonStatus.textContent = 'JSON vazio (usa {})'; sJsonStatus.classList.remove('erro'); return true; }
+      try {
+        JSON.parse(v);
+        sJsonStatus.textContent = 'JSON válido';
+        sJsonStatus.classList.remove('erro');
+        return true;
+      } catch {
+        sJsonStatus.textContent = 'JSON inválido';
+        sJsonStatus.classList.add('erro');
+        return false;
+      }
+    };
+    sDados.addEventListener('input', checarJsonSim);
+    checarJsonSim();
     const sModo = this.campo('sim.modo', 'select.campo', { 'aria-label': 'Modo da simulação' }, [
       h('option', { value: '1' }, 'Simulação (dry-run)'),
       h('option', { value: '0' }, 'Disparar de verdade'),
     ]);
-    const formSim = this.formularioAdmin('Simular evento no barramento', [sEv, sDados, sModo, botao('Simular', { classe: 'primario pequeno', tipo: 'submit' })], async (marca) => {
+    const formSim = this.formularioAdmin('Simular evento no barramento', [sEv, sDados, sJsonStatus, sModo, botao('Simular', { classe: 'primario pequeno', tipo: 'submit' })], async (marca) => {
       const evento = sEv.value.trim();
       if (!evento) return;
       let dadosJson = {};
@@ -1314,13 +1346,24 @@ export class VistaAgenda {
       })), pagChaves.barra]
       : h('p.apoio', 'Nenhuma chave API externa emitida.');
 
-    const recentesItens = [
+    const recentesTodos = [
       ...entregas.map((e) => ({ tipo: 'entrega', item: e })),
       ...eventos.map((ev) => ({ tipo: 'evento', item: ev })),
     ];
+    const recentesItens = recentesTodos.filter((reg) => {
+      if (this.filtroRecentes === 'entregas') return reg.tipo === 'entrega';
+      if (this.filtroRecentes === 'eventos') return reg.tipo === 'evento';
+      if (this.filtroRecentes === 'falhas') {
+        if (reg.tipo !== 'entrega') return false;
+        const st = Number(reg.item.status_http ?? reg.item.status);
+        return (Number.isFinite(st) && st >= 400) || /erro|falh/.test(txt(reg.item.situacao).toLowerCase());
+      }
+      return true;
+    });
     const pagRecentes = N3.paginarLista(this, 'gatilhos-recentes', recentesItens, {
       porPagina: N3.POR_PAGINA_GATILHOS,
       rotulo: 'entregas e eventos recentes',
+      assinatura: this.filtroRecentes,
     });
     const recentes = pagRecentes.fatia.map((reg) => {
       if (reg.tipo === 'entrega') {
@@ -1354,26 +1397,85 @@ export class VistaAgenda {
       );
     });
 
-    return h('div.lista', { 'data-subvista-ativa': 'gatilhos' },
-      this.renderSegredoUnico(),
-      h('datalist', { id: 'agenda-catalogo-eventos' }, catalogo.map((n) => h('option', { value: n }))),
-      h('div.cx-resumo.cartao',
-        h('div.cx-resumo-item', h('span.cx-resumo-num.num', String(fontes.length)), h('span.apoio', 'fontes webhook')),
-        h('div.cx-resumo-item', h('span.cx-resumo-num.num', String(regras.length)), h('span.apoio', 'regras fan-out')),
-        h('div.cx-resumo-item', h('span.cx-resumo-num.num', String(entregas.length)), h('span.apoio', 'entregas recentes')),
-        h('div.cx-resumo-item', h('span.cx-resumo-num.num', String(eventos.length)), h('span.apoio', 'eventos')),
-        h('div.cx-resumo-item', h('span.cx-resumo-num.num', String(chaves.length)), h('span.apoio', 'chaves API')),
-      ),
-      this.secaoGatilho('Fontes de webhook', h('div.orq-card-cab', h('h2', 'Fontes de webhook'), basePublica ? h('span.mono.apoio', basePublica) : null), 'fontes', [formFonte, listaFontes]),
-      this.secaoGatilho('Regras de gatilho', h('h2', 'Regras fan-out (Caixa · tarefa · webhook de saída)'), 'regras', [formRegra, listaRegras]),
-      this.secaoGatilho('Chaves API de eventos', h('h2', 'Chaves API (externo.*)'), 'chaves', [formChave, listaChaves]),
-      h('section.cartao.orq-card', { 'aria-label': 'Simulador de eventos' },
+    const abaAtiva = this.abaGatilho || 'fontes';
+    const subAbasGatilho = h('div.sub-abas.n3b-gatilho-abas', { role: 'tablist', 'aria-label': 'Seções de Webhooks e Eventos' },
+      [
+        ['fontes', 'Fontes', fontes.length],
+        ['regras', 'Regras', regras.length],
+        ['chaves', 'Chaves', chaves.length],
+        ['simulador', 'Simulador', null],
+        ['recentes', 'Recentes', recentesTodos.length],
+      ].map(([id, rot, n]) => {
+        const bt = h('button.sub-aba.n3b-gatilho-tab', {
+          type: 'button',
+          role: 'tab',
+          'data-gatilho-aba': id,
+          'aria-selected': abaAtiva === id ? 'true' : 'false',
+        }, rot, n !== null ? [' ', h('span.sub-cont', String(n))] : null);
+        bt.addEventListener('click', () => {
+          this.abaGatilho = id;
+          this.render();
+        });
+        return bt;
+      }),
+    );
+    const btToggleForm = (chave, rotulo) => this.soAdmin(botao(this.formGatilhoAberto[chave] ? 'Fechar formulário' : rotulo, {
+      classe: this.formGatilhoAberto[chave] ? 'fantasma pequeno' : 'primario pequeno',
+      'data-acao': `toggle-form-${chave}`,
+      'aria-expanded': this.formGatilhoAberto[chave] ? 'true' : 'false',
+    }, () => {
+      this.formGatilhoAberto[chave] = !this.formGatilhoAberto[chave];
+      this.render();
+    }));
+    const barraFiltroRec = h('div.acoes', { role: 'group', 'aria-label': 'Filtrar recentes' },
+      [['todos', 'Todos'], ['entregas', 'Entregas'], ['eventos', 'Eventos'], ['falhas', 'Só falhas']].map(([id, rot]) => {
+        const bt = h('button.chip', {
+          type: 'button',
+          'data-filtro-recentes': id,
+          'aria-pressed': this.filtroRecentes === id ? 'true' : 'false',
+        }, rot);
+        bt.addEventListener('click', () => {
+          this.filtroRecentes = id;
+          this.render();
+        });
+        return bt;
+      }),
+    );
+
+    let painelGatilho;
+    if (abaAtiva === 'fontes') {
+      painelGatilho = this.secaoGatilho('Fontes de webhook',
+        h('div.orq-card-cab', h('h2', 'Fontes de webhook'), basePublica ? h('span.mono.apoio', basePublica) : null, btToggleForm('fontes', '+ Nova fonte')),
+        'fontes',
+        [this.formGatilhoAberto.fontes ? formFonte : null, listaFontes]);
+    } else if (abaAtiva === 'regras') {
+      painelGatilho = this.secaoGatilho('Regras de gatilho',
+        h('div.orq-card-cab', h('h2', 'Regras fan-out'), btToggleForm('regras', '+ Nova regra')),
+        'regras',
+        [this.formGatilhoAberto.regras ? formRegra : null, listaRegras]);
+    } else if (abaAtiva === 'chaves') {
+      painelGatilho = this.secaoGatilho('Chaves API de eventos',
+        h('div.orq-card-cab', h('h2', 'Chaves API (externo.*)'), btToggleForm('chaves', '+ Nova chave')),
+        'chaves',
+        [this.formGatilhoAberto.chaves ? formChave : null, listaChaves]);
+    } else if (abaAtiva === 'simulador') {
+      painelGatilho = h('section.cartao.orq-card', { 'aria-label': 'Simulador de eventos' },
         h('h2', 'Simulador de eventos'),
         formSim,
         this.renderSimulacao(this.ultimaSimulacao),
-      ),
-      this.secaoGatilho('Entregas e eventos recentes', h('h2', 'Entregas de webhook & eventos recentes'), 'entregas',
-        recentesItens.length ? [h('ul.orq-mini-lista', recentes), pagRecentes.barra] : h('p.apoio', 'Nenhuma entrega de webhook ou evento recebido nesta janela.')),
+      );
+    } else {
+      painelGatilho = this.secaoGatilho('Entregas e eventos recentes',
+        h('div.orq-card-cab', h('h2', 'Entregas de webhook & eventos recentes'), barraFiltroRec),
+        'entregas',
+        recentesItens.length ? [h('ul.orq-mini-lista', recentes), pagRecentes.barra] : h('p.apoio', 'Nenhuma entrega de webhook ou evento recebido com este filtro.'));
+    }
+
+    return h('div.lista', { 'data-subvista-ativa': 'gatilhos' },
+      this.renderSegredoUnico(),
+      h('datalist', { id: 'agenda-catalogo-eventos' }, catalogo.map((n) => h('option', { value: n }))),
+      subAbasGatilho,
+      painelGatilho,
     );
   }
 
@@ -1389,6 +1491,7 @@ export class VistaAgenda {
       return;
     }
     const foco = this._capturarFoco();
+    const abertos = capturarDetalhesAbertos(this.corpo);
     let conteudo;
     if (this.subvista === 'tarefas') conteudo = this.renderTarefas();
     else if (this.subvista === 'agendados') conteudo = this.renderAgendados();
@@ -1396,6 +1499,7 @@ export class VistaAgenda {
     else if (this.subvista === 'scripts') conteudo = this.renderRotinasOuScripts(true);
     else conteudo = this.renderGatilhos();
     limpar(this.corpo, conteudo);
+    restaurarDetalhesAbertos(this.corpo, abertos);
     this._restaurarFoco(foco);
   }
 }

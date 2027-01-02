@@ -1844,6 +1844,8 @@ struct CorpoPoll {
     muse_detectado: Option<bool>,
     #[serde(default, alias = "esperaMs")]
     espera_ms: Option<u64>,
+    #[serde(default, alias = "ajudaLimpaEm")]
+    ajuda_limpa_em: Option<i64>,
 }
 
 /// `POST …/extensao/poll` (público, `Bearer orqchrome:`): long-poll C06. Espera limitada a
@@ -1859,6 +1861,15 @@ async fn poll(State(srv): State<Arc<Srv>>, uri: Uri, cab: HeaderMap, corpo: Byte
         || c.abas_total.is_some_and(|n| !(0..=10_000).contains(&n))
     {
         return Err(campo_invalido("Pulso da extensão inválido."));
+    }
+    if let Some(limpa_em) = c.ajuda_limpa_em
+        && limpa_em > 0
+    {
+        let _ = x
+            .nucleo
+            .chrome
+            .confirmar_ajuda_pronta_pela_extensao(x.sessao.id, limpa_em)
+            .await;
     }
     let cfg = &srv.cfg.cadernos.c7_extensao;
     let espera = c
@@ -1894,13 +1905,26 @@ async fn poll(State(srv): State<Arc<Srv>>, uri: Uri, cab: HeaderMap, corpo: Byte
             })
         })
         .collect();
-    let modo_atual: String = sqlx::query_scalar("SELECT modo FROM chrome_sessoes WHERE id = ?1")
-        .bind(x.sessao.id)
-        .fetch_optional(srv.banco.pool_nucleo())
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| x.sessao.modo.clone());
+    let estado_srv: Option<(String, Option<String>, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT modo, ajuda_motivo, ajuda_tab_id, ajuda_em FROM chrome_sessoes WHERE id = ?1",
+    )
+    .bind(x.sessao.id)
+    .fetch_optional(srv.banco.pool_nucleo())
+    .await
+    .ok()
+    .flatten();
+    let (modo_atual, ajuda_json) = match estado_srv {
+        Some((modo, Some(motivo), tab_id, em)) if !motivo.trim().is_empty() => (
+            modo,
+            json!({
+                "motivo": motivo,
+                "tab_id": tab_id,
+                "em": em,
+            }),
+        ),
+        Some((modo, _, _, _)) => (modo, Value::Null),
+        None => (x.sessao.modo.clone(), Value::Null),
+    };
     let ext_cfg: Option<(String, i64)> = sqlx::query_as(
         "SELECT allowlist_transfer_json, perguntar_dominio_novo \
          FROM chrome_sessoes_ext_v3 WHERE sessao_id = ?1",
@@ -1925,6 +1949,7 @@ async fn poll(State(srv): State<Arc<Srv>>, uri: Uri, cab: HeaderMap, corpo: Byte
             "substituido": r.substituido,
             "versao_disponivel": r.versao_disponivel,
             "atualizar": r.atualizar,
+            "ajuda": ajuda_json,
             "config_servidor": {
                 "modo": modo_atual,
                 "perguntar_dominio_novo": perguntar_dominio_novo,

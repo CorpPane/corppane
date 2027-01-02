@@ -62,15 +62,19 @@ let verificandoVersao = null;
 
 const normVersao = (v) => (typeof v === 'string' ? v.trim().replace(/^v/, '').toLowerCase() : '');
 
-function garantirCssN3a(doc = typeof document !== 'undefined' ? document : null) {
-  if (!doc || typeof doc.getElementById !== 'function' || doc.getElementById('css-lazy-n3a')) return;
+function carregarCss(id, arquivo, doc = typeof document !== 'undefined' ? document : null) {
+  if (!doc || typeof doc.getElementById !== 'function' || doc.getElementById(id)) return;
   if (!/^(?:https?|tauri|app|corppane|capacitor):/.test(import.meta.url)) return;
   const link = h('link', {
-    id: 'css-lazy-n3a',
+    id,
     rel: 'stylesheet',
-    href: new URL('../../css/lazy/n3a.css', import.meta.url).href,
+    href: new URL(`../../css/lazy/${arquivo}`, import.meta.url).href,
   });
   if (doc.head) doc.head.append(link);
+}
+
+function garantirCssN3a(doc = typeof document !== 'undefined' ? document : null) {
+  carregarCss('css-lazy-n3a', 'n3a.css', doc);
 }
 
 /** Versão dos ativos carregada nesta aba (do próprio módulo ou dos links/scripts da página). */
@@ -222,7 +226,7 @@ export async function verificarVersaoAtual({
 }
 
 /**
- * Quando um `import()` dinâmico de módulo lazy falha (ex.: 404 em `/ativos/<hash-antigo>/js/lazy/...`
+ * Quando um `import()` dinâmico de módulo lazy falha (ex.: 404 em `ativos/<hash-antigo>/js/lazy/...`
  * após deploy), verifica se o servidor já está em versão nova e reexibe o banner de atualização
  * mesmo que a pessoa tenha clicado em "Depois" antes.
  */
@@ -322,6 +326,9 @@ export function injetarRecarregarMenuPessoa({
 function iniciarMelhoriasVisuais() {
   if (melhoriasLigadas || typeof document === 'undefined' || !document.getElementById('casca')) return;
   melhoriasLigadas = true;
+  carregarCss('css-lazy-motion', 'motion.css');
+  carregarCss('css-lazy-menu-ctx', 'menuContexto.css');
+  carregarCss('css-lazy-divisor-chat', 'divisor-chat.css');
   injetarRecarregarMenuPessoa();
   if (!observadoresAppLigados && typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     observadoresAppLigados = true;
@@ -343,6 +350,7 @@ function iniciarMelhoriasVisuais() {
   import('./n3a-lembrete.js').then((m) => m.ligarCasca(), () => {});
   import('./n3a-caixa.js').then((m) => m.envolverCaixa(), () => {});
   import('./mesa-chefe.js').then((m) => m.ligarMesaChefe(), () => {});
+  import('./topo-mais.js').then((m) => m.ligarTopoMais(), () => {});
 }
 
 export async function iniciarPwa() {
