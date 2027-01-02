@@ -4215,7 +4215,20 @@ impl ServidorMcp {
                 }
             }
             "rotinas" => {
-                validar_acao_enum(args_obj, "rotinas", &["listar", "propor", "historico", "pausar", "retomar"])?;
+                validar_acao_enum(
+                    args_obj,
+                    "rotinas",
+                    &[
+                        "listar",
+                        "propor",
+                        "historico",
+                        "pausar",
+                        "retomar",
+                        "ligar",
+                        "agenda",
+                        "editar",
+                    ],
+                )?;
             }
             "fiscal_subidas" => {
                 validar_acao_enum(

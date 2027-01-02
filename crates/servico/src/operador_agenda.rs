@@ -36,7 +36,8 @@ use crate::api::ErroApi;
 use crate::c6_agenda::{
     ACAO_APROVAR_ROTINA, ACAO_APROVAR_SCRIPT, ACAO_DONO_LOTE, ACAO_EDITAR_GATE_ROTINA,
     ACAO_EDITAR_SCRIPT, ACAO_TOKEN_ROTINA, DONO_LOTE_MAX_ITENS, aprovar_script_com_prova,
-    conferir_virada, virar_lote_com_prova, visao_script_publica,
+    aprovar_script_com_prova_preservando_pausa, conferir_virada, virar_lote_com_prova,
+    visao_script_publica,
 };
 use crate::i2_comum::erro_c6;
 use crate::nucleo::NucleoDominio;
@@ -465,10 +466,12 @@ async fn alvo_do_operador(
     })
 }
 
-/// Grava `spec` e reaprova pela regra da, sem Passkey: a edição passa pela prova Nível 3
+/// Grava `spec` e reaprova pela regra da casa, sem Passkey: a edição passa pela prova Nível 3
 /// do operador sobre o mesmo `alvo` do `PATCH /agenda/scripts/{id}` (na rotina, a ação de edição
 /// do gate), o C6 grava a proposta (zera o selo, recalcula o hash) e a aprovação passa pela prova
-/// de aprovação sobre `{ item_id, hash_exec_sha256 }`. Devolve o hash novo e o script aprovado.
+/// de aprovação sobre `{ item_id, hash_exec_sha256 }` preservando `agenda_itens.ligada` e
+/// `suspensa_por` (editar `env`/`chaves` nunca religa item pausado). Devolve o hash novo e o
+/// script aprovado.
 async fn regravar_e_reaprovar(
     srv: &Arc<Srv>,
     nucleo: &Arc<NucleoDominio>,
@@ -514,7 +517,10 @@ async fn regravar_e_reaprovar(
         &alvo_aprovar,
     )
     .await?;
-    let script = aprovar_script_com_prova(srv, nucleo, &item.id, pessoa, &prova, &hash).await?;
+    let script = aprovar_script_com_prova_preservando_pausa(
+        srv, nucleo, &item.id, pessoa, &prova, &hash,
+    )
+    .await?;
     Ok((hash, script))
 }
 

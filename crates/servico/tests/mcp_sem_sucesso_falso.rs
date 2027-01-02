@@ -496,3 +496,67 @@ async fn fiscal_subidas_cobrar_propor_acao_e_provar_git_chegam_ao_dominio() {
         "esperada recusa de domínio @fiscal-subidas: {texto}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codigo_rotinas_pausar_ligar_retomar_e_agenda_funcionam_de_ponta_a_ponta() {
+    let amb = subir().await;
+    let agora = servico::nucleo::agora_ms();
+    sqlx::query(
+        "INSERT INTO rotinas_so ( \
+            email, slug, nome, descricao, grupo, modo, cron, fuso, ligada, teto_min, \
+            cwd, comando, gate_cmd, prompt, executar_em, no_desktop_slug, area_trabalho, \
+            aprov_em, aprov_por, criado_em, atualizado_em \
+         ) VALUES ( \
+            ?1, 'rot-cm-teste', 'Rotina Code Mode', '', '', 'agente', '0 9 * * *', 'UTC', \
+            1, 30, '', '', '', 'Checar rotina', 'vps', '', 'trabalho', ?2, ?1, ?2, ?2 \
+         )",
+    )
+    .bind(EMAIL)
+    .bind(agora)
+    .execute(amb.nucleo.pool_nucleo())
+    .await
+    .expect("inserir rotina");
+
+    let (erro, texto) = chamar(
+        &amb,
+        "orq_codigo",
+        &json!({ "codigo": r#"
+            const p1 = await orq.rotinas.pausar("rot-cm-teste");
+            const l1 = await orq.rotinas.ligar("rot-cm-teste");
+            const p2 = await orq.rotinas.pausar("rot-cm-teste");
+            const r1 = await orq.rotinas.retomar("rot-cm-teste");
+            const ag = await orq.rotinas.agenda({ slug: "rot-cm-teste", cron: "30 10 * * *" });
+            return {
+                p1: p1.ligada,
+                l1: l1.ligada,
+                p2: p2.ligada,
+                r1: r1.ligada,
+                cron: ag.cron,
+            };
+        "# }),
+    )
+    .await;
+    assert!(!erro, "orq_codigo rotinas falhou: {texto}");
+    let v: Value = serde_json::from_str(&texto).expect("json retorno orq_codigo");
+    assert_eq!(v["p1"], json!(false), "{texto}");
+    assert_eq!(v["l1"], json!(true), "{texto}");
+    assert_eq!(v["p2"], json!(false), "{texto}");
+    assert_eq!(v["r1"], json!(true), "{texto}");
+    assert_eq!(v["cron"], json!("30 10 * * *"), "{texto}");
+
+    // Chamada direta MCP com `acao: "ligar"` e `acao: "editar"` também chega ao domínio.
+    let (erro_ed, texto_ed) = chamar(
+        &amb,
+        "orq_rotinas",
+        &json!({ "acao": "editar", "slug": "rot-cm-teste", "cron": "15 11 * * *" }),
+    )
+    .await;
+    assert!(!erro_ed, "orq_rotinas editar falhou: {texto_ed}");
+    let (erro_lg, texto_lg) = chamar(
+        &amb,
+        "orq_rotinas",
+        &json!({ "acao": "ligar", "slug": "rot-cm-teste" }),
+    )
+    .await;
+    assert!(!erro_lg, "orq_rotinas ligar falhou: {texto_lg}");
+}

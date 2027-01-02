@@ -7051,79 +7051,18 @@ impl RepositorioC6 {
             };
 
             let selo = selo_hmac_c6(chave, &hash_atual)?;
-
-            let row: ScriptAgendaRow = sqlx::query_as(
-                "UPDATE agenda_scripts \
-                    SET estado_aprovacao = 'aprovado', \
-                        hash_exec_sha256 = ?1, \
-                        aprov_selo_hmac = ?2, \
-                        aprovado_por = ?3, \
-                        desafio_n3_id = ?4, \
-                        desafio_n3_hash = ?5, \
-                        aprovado_em = ?6, \
-                        atualizado_em = ?6 \
-                  WHERE item_id = ?7 \
-                 RETURNING item_id, modo_exec, executavel, args_json, comando_shell, cwd_rel, \
-                    env_nao_secreto_json, chaves_refs_json, codigo_vazia, \
-                    estado_aprovacao, hash_exec_sha256, aprov_selo_hmac, aprovado_por, \
-                    desafio_n3_id, desafio_n3_hash, aprovado_em, atualizado_em",
+            let row = gravar_aprovacao_script_tx(
+                &mut *conn,
+                &item,
+                &hash_atual,
+                &selo,
+                aprovador,
+                desafio_n3_id,
+                &desafio_n3_hash,
+                agora_s,
+                false,
             )
-            .bind(&hash_atual)
-            .bind(&selo)
-            .bind(aprovador)
-            .bind(desafio_n3_id)
-            .bind(&desafio_n3_hash)
-            .bind(agora_s)
-            .bind(item_id)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(mapear_erro_sqlx)?;
-
-            // Uso único estrito: queima o desafio `admin_nivel3` na mesma transação atômica após
-            // gravar a aprovação (impede replay após edição H1 -> H2 -> H1 ou revogação).
-            sqlx::query(
-                "UPDATE auth_desafios SET estado = 'queimado' \
-                  WHERE id = ?1 AND estado = 'consumido'",
-            )
-            .bind(desafio_n3_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(mapear_erro_sqlx)?;
-
-            // Se o item estava suspenso por `'manual'` ou `'freio'`, restaura-o para elegível
-            // zerando falhas e recalculando `proxima_em`.
-            if matches!(
-                item.suspensa_por,
-                MotivoSuspensaoItem::Manual | MotivoSuspensaoItem::Freio
-            ) {
-                let era_freio = item.suspensa_por == MotivoSuspensaoItem::Freio;
-                let nova_proxima = if era_freio || item.proxima_em.is_none_or(|p| p < agora_s) {
-                    recalcular_proxima_em_restauracao(
-                        &item.cron_expr,
-                        &item.fuso,
-                        item.politica_misfire,
-                        agora_s,
-                        if era_freio { None } else { item.proxima_em },
-                    )
-                } else {
-                    item.proxima_em
-                };
-                sqlx::query(
-                    "UPDATE agenda_itens \
-                        SET ligada = 1, suspensa_por = '', falhas_seguidas = 0, \
-                            proxima_em = ?1, atualizado_em = ?2 \
-                      WHERE id = ?3 AND suspensa_por IN ('manual', 'freio')",
-                )
-                .bind(nova_proxima)
-                .bind(agora_s)
-                .bind(item_id)
-                .execute(&mut *conn)
-                .await
-                .map_err(mapear_erro_sqlx)?;
-                if era_freio {
-                    fechar_avisos_freio_tx(&mut *conn, &item.pessoa, &item.id, agora_s).await?;
-                }
-            }
+            .await?;
 
             ScriptAgendaRegistro::try_from(row)
         })?;
@@ -7168,8 +7107,10 @@ impl RepositorioC6 {
     /// `409 script.hash_divergente`, `409 script.desafio_n3_ja_utilizado`,
     /// `403 script.aprovacao_nivel3_obrigatoria` (desafio não é `admin_nivel3` consumido da pessoa
     /// com esse hash, ação fora de [`ACOES_APROVACAO_SCRIPT_N3`], ou aprovador não é administrador
-    /// completo ativo). Grava o selo, queima o desafio no `auth_desafios` e religa item suspenso
-    /// por `manual`, como a função antiga; audita `script.aprovado` com `desafio_id` e `acao_hash`.
+    /// completo ativo). Grava o selo, queima o desafio no `auth_desafios` e restaura item suspenso
+    /// apenas quando aguardava aprovação N3 ou em `freio` (preservando `ligada = 0` e
+    /// `suspensa_por = 'manual'` quando o item foi pausado manualmente); audita `script.aprovado`
+    /// com `desafio_id` e `acao_hash`.
     #[allow(clippy::too_many_arguments)]
     pub async fn aprovar_script_nivel3_com_prova(
         &self,
@@ -7181,6 +7122,63 @@ impl RepositorioC6 {
         chave: &ChaveAprovacao,
         agora_s: i64,
         redator: &RedatorSegredos,
+    ) -> Result<ScriptAgendaRegistro, ErroRepositorioC6> {
+        self.aprovar_script_nivel3_com_prova_interno(
+            item_id,
+            aprovador,
+            desafio_id,
+            acao_hash_desafio,
+            hash_exec_esperado,
+            chave,
+            agora_s,
+            redator,
+            false,
+        )
+        .await
+    }
+
+    /// Variante de [`Self::aprovar_script_nivel3_com_prova`] para reaprovacões após edição de
+    /// configuração (`operador_local scripts env` / `scripts chaves`): grava o selo HMAC e queima
+    /// o desafio preservando intactos `agenda_itens.ligada`, `suspensa_por`, `falhas_seguidas` e
+    /// `proxima_em` (nunca religa item pausado manualmente nem limpa `freio`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn aprovar_script_nivel3_com_prova_preservando_pausa(
+        &self,
+        item_id: &str,
+        aprovador: &str,
+        desafio_id: &str,
+        acao_hash_desafio: &str,
+        hash_exec_esperado: &str,
+        chave: &ChaveAprovacao,
+        agora_s: i64,
+        redator: &RedatorSegredos,
+    ) -> Result<ScriptAgendaRegistro, ErroRepositorioC6> {
+        self.aprovar_script_nivel3_com_prova_interno(
+            item_id,
+            aprovador,
+            desafio_id,
+            acao_hash_desafio,
+            hash_exec_esperado,
+            chave,
+            agora_s,
+            redator,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn aprovar_script_nivel3_com_prova_interno(
+        &self,
+        item_id: &str,
+        aprovador: &str,
+        desafio_id: &str,
+        acao_hash_desafio: &str,
+        hash_exec_esperado: &str,
+        chave: &ChaveAprovacao,
+        agora_s: i64,
+        redator: &RedatorSegredos,
+        preservar_pausa: bool,
     ) -> Result<ScriptAgendaRegistro, ErroRepositorioC6> {
         validar_timestamp(agora_s, "agora_s")?;
         let desafio_id = desafio_id.trim();
@@ -7278,6 +7276,7 @@ impl RepositorioC6 {
                 desafio_id,
                 &acao_hash_desafio,
                 agora_s,
+                preservar_pausa,
             )
             .await?;
             ScriptAgendaRegistro::try_from(row)
@@ -7457,6 +7456,7 @@ impl RepositorioC6 {
                     desafio_id,
                     &acao_hash_desafio,
                     agora_s,
+                    false,
                 )
                 .await?;
                 gravados.push(ScriptAgendaRegistro::try_from(row)?);
@@ -8297,7 +8297,8 @@ async fn desligar_rotina_so_tx(
 }
 
 /// Parte comum da aprovação Nível 3 de script dentro da transação (`C6-09.3`): grava selo e
-/// prova, queima o desafio `admin_nivel3` (uso único) e religa o item suspenso por `manual`.
+/// prova, queima o desafio `admin_nivel3` (uso único) e, quando aplicável, restaura o item em
+/// `agenda_itens` preservando pausas manuais.
 #[allow(clippy::too_many_arguments)]
 async fn gravar_aprovacao_script_tx(
     conn: &mut SqliteConnection,
@@ -8308,6 +8309,7 @@ async fn gravar_aprovacao_script_tx(
     desafio_id: &str,
     desafio_hash: &str,
     agora_s: i64,
+    preservar_pausa: bool,
 ) -> Result<ScriptAgendaRow, ErroRepositorioC6> {
     let row = gravar_selo_script_tx(
         &mut *conn,
@@ -8318,6 +8320,7 @@ async fn gravar_aprovacao_script_tx(
         desafio_id,
         desafio_hash,
         agora_s,
+        preservar_pausa,
     )
     .await?;
     queimar_desafio_aprovacao_tx(&mut *conn, desafio_id).await?;
@@ -8340,9 +8343,100 @@ async fn queimar_desafio_aprovacao_tx(
     Ok(())
 }
 
-/// Grava selo e prova de um script e religa o item suspenso por `manual`, **sem** queimar o
-/// desafio: os gatilhos `trg_agenda_scripts_aprovador_admin_*` exigem o desafio ainda
-/// `consumido`, então a aprovação em lote grava todos os itens e só queima no fim.
+/// Decide se a aprovação Nível 3 de um script deve restaurar `agenda_itens` para `ligada = 1,
+/// suspensa_por = ''` ou preservar a pausa existente.
+///
+/// - `preservar_pausa = true` (`operador_local scripts env` / `scripts chaves`): nunca altera
+///   `agenda_itens.ligada`, `suspensa_por`, `falhas_seguidas` ou `proxima_em`.
+/// - Item vinculado a `rotinas_so`: só restaura se `rotinas_so.ligada != 0`; quando a rotina está
+///   pausada (`rotinas_so.ligada = 0`), preserva `agenda_itens.ligada = 0, suspensa_por = 'manual'`.
+/// - Item autônomo (`rotina_so_id IS NULL`): preserva pausa manual (`pausar_ou_ligar_item`,
+///   `suspender_app_timers`, `app publicar --tarefas desligadas`, teto 24 h) e restaura apenas
+///   `freio` ou suspensão automática de bloqueio sem aprovação (`sem_aprovacao` / exit 126).
+async fn deve_religar_apos_aprovacao_tx(
+    conn: &mut SqliteConnection,
+    item: &ItemAgendaRegistro,
+    preservar_pausa: bool,
+) -> Result<bool, ErroRepositorioC6> {
+    if preservar_pausa {
+        return Ok(false);
+    }
+    match item.suspensa_por {
+        MotivoSuspensaoItem::Freio => {
+            if let Some(rotina_so_id) = item.rotina_so_id {
+                let rot_ligada: Option<i64> =
+                    sqlx::query_scalar("SELECT ligada FROM rotinas_so WHERE id = ?1")
+                        .bind(rotina_so_id)
+                        .fetch_optional(&mut *conn)
+                        .await
+                        .map_err(mapear_erro_sqlx)?;
+                if rot_ligada == Some(0) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        MotivoSuspensaoItem::Manual => {
+            if let Some(rotina_so_id) = item.rotina_so_id {
+                let rot_ligada: Option<i64> =
+                    sqlx::query_scalar("SELECT ligada FROM rotinas_so WHERE id = ?1")
+                        .bind(rotina_so_id)
+                        .fetch_optional(&mut *conn)
+                        .await
+                        .map_err(mapear_erro_sqlx)?;
+                return Ok(rot_ligada.is_some_and(|v| v != 0));
+            }
+            if item.ligada {
+                return Ok(false);
+            }
+            let etag_pausa_manual = calcular_etag_item(
+                &item.id,
+                &item.pessoa,
+                item.area_id.as_deref(),
+                item.no_id.as_deref(),
+                &item.nome,
+                &item.descricao,
+                &item.cron_expr,
+                &item.fuso,
+                false,
+                MotivoSuspensaoItem::Manual.as_str_sql(),
+                item.teto_min,
+                item.politica_misfire,
+                item.concorrencia,
+                item.politica_aviso,
+                item.proxima_em,
+                item.dono_motor,
+                item.atualizado_em,
+            );
+            if item.etag == etag_pausa_manual {
+                return Ok(false);
+            }
+            let ultimo_hist: Option<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+                "SELECT estado, codigo_saida, fim_em \
+                   FROM agenda_execucoes_hist \
+                  WHERE item_id = ?1 \
+                  ORDER BY rowid DESC \
+                  LIMIT 1",
+            )
+            .bind(&item.id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(mapear_erro_sqlx)?;
+            let foi_bloqueio_126 = ultimo_hist.is_some_and(|(estado, cod, fim_em)| {
+                estado == "sem_aprovacao"
+                    && cod == Some(i64::from(CODIGO_SAIDA_SEM_APROVACAO))
+                    && fim_em == Some(item.atualizado_em)
+            });
+            Ok(foi_bloqueio_126)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Grava selo e prova de um script e, quando permitido por [`deve_religar_apos_aprovacao_tx`],
+/// restaura o item suspenso, **sem** queimar o desafio: os gatilhos
+/// `trg_agenda_scripts_aprovador_admin_*` exigem o desafio ainda `consumido`, então a aprovação em
+/// lote grava todos os itens e só queima no fim.
 #[allow(clippy::too_many_arguments)]
 async fn gravar_selo_script_tx(
     conn: &mut SqliteConnection,
@@ -8353,6 +8447,7 @@ async fn gravar_selo_script_tx(
     desafio_id: &str,
     desafio_hash: &str,
     agora_s: i64,
+    preservar_pausa: bool,
 ) -> Result<ScriptAgendaRow, ErroRepositorioC6> {
     let row: ScriptAgendaRow = sqlx::query_as(
         "UPDATE agenda_scripts \
@@ -8381,10 +8476,7 @@ async fn gravar_selo_script_tx(
     .await
     .map_err(mapear_erro_sqlx)?;
 
-    if matches!(
-        item.suspensa_por,
-        MotivoSuspensaoItem::Manual | MotivoSuspensaoItem::Freio
-    ) {
+    if deve_religar_apos_aprovacao_tx(&mut *conn, item, preservar_pausa).await? {
         let era_freio = item.suspensa_por == MotivoSuspensaoItem::Freio;
         let nova_proxima = if era_freio || item.proxima_em.is_none_or(|p| p < agora_s) {
             recalcular_proxima_em_restauracao(
@@ -16339,50 +16431,6 @@ pub(crate) async fn sincronizar_rotina_so_shell_tx(
         return Ok(None);
     }
 
-    let mut area_id: Option<String> = None;
-    let mut raiz_rel: Option<String> = None;
-    let mut raizes_abs: Vec<String> = Vec::new();
-    if !area_raiz_hint.trim().is_empty() {
-        raizes_abs.push(area_raiz_hint.trim().to_owned());
-    }
-    let area_bruta = r.area_trabalho.trim();
-    if !area_bruta.is_empty() {
-        let tem_areas: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'areas'",
-        )
-        .fetch_one(&mut *conn)
-        .await?;
-        if tem_areas > 0
-            && let Some((aid, rrel)) = sqlx::query_as::<_, (String, String)>(
-                "SELECT id, COALESCE(raiz_rel, '') FROM areas WHERE id = ?1 LIMIT 1",
-            )
-            .bind(area_bruta)
-            .fetch_optional(&mut *conn)
-            .await?
-        {
-            raizes_abs.push(format!("/srv/corppane/areas/{aid}"));
-            let tem_nos_areas: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'nos_areas'",
-            )
-            .fetch_one(&mut *conn)
-            .await?;
-            if tem_nos_areas > 0 {
-                let raizes_nos: Vec<String> = sqlx::query_scalar(
-                    "SELECT raiz_no FROM nos_areas \
-                      WHERE area_id = ?1 AND trim(raiz_no) != '' \
-                      ORDER BY no_id ASC",
-                )
-                .bind(&aid)
-                .fetch_all(&mut *conn)
-                .await?;
-                raizes_abs.extend(raizes_nos);
-            }
-            area_id = Some(aid);
-            raiz_rel = (!rrel.trim().is_empty()).then_some(rrel);
-        }
-    }
-
-    let cwd_rel = normalizar_cwd_rel_ponte(&r.cwd, raiz_rel.as_deref(), &raizes_abs);
     let (tipo_str, comando_shell, codigo_vazia, politica_aviso) = if modo == "script" {
         ("script", comando_trim.to_owned(), None, PoliticaAviso::SoErro)
     } else {
@@ -16429,6 +16477,62 @@ pub(crate) async fn sincronizar_rotina_so_shell_tx(
         .await?,
     };
 
+    let mut area_id: Option<String> = None;
+    let mut raiz_rel: Option<String> = None;
+    let mut raizes_abs: Vec<String> = Vec::new();
+    if !area_raiz_hint.trim().is_empty() {
+        raizes_abs.push(area_raiz_hint.trim().to_owned());
+    }
+    let area_bruta = {
+        let da_rotina = r.area_trabalho.trim();
+        if !da_rotina.is_empty() {
+            da_rotina
+        } else {
+            item_prev
+                .as_ref()
+                .and_then(|p| p.area_id.as_deref())
+                .map(str::trim)
+                .unwrap_or("")
+        }
+    };
+    if !area_bruta.is_empty() {
+        let tem_areas: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'areas'",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if tem_areas > 0
+            && let Some((aid, rrel)) = sqlx::query_as::<_, (String, String)>(
+                "SELECT id, COALESCE(raiz_rel, '') FROM areas WHERE id = ?1 LIMIT 1",
+            )
+            .bind(area_bruta)
+            .fetch_optional(&mut *conn)
+            .await?
+        {
+            raizes_abs.push(format!("/srv/corppane/areas/{aid}"));
+            let tem_nos_areas: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'nos_areas'",
+            )
+            .fetch_one(&mut *conn)
+            .await?;
+            if tem_nos_areas > 0 {
+                let raizes_nos: Vec<String> = sqlx::query_scalar(
+                    "SELECT raiz_no FROM nos_areas \
+                      WHERE area_id = ?1 AND trim(raiz_no) != '' \
+                      ORDER BY no_id ASC",
+                )
+                .bind(&aid)
+                .fetch_all(&mut *conn)
+                .await?;
+                raizes_abs.extend(raizes_nos);
+            }
+            area_id = Some(aid);
+            raiz_rel = (!rrel.trim().is_empty()).then_some(rrel);
+        }
+    }
+
+    let cwd_rel = normalizar_cwd_rel_ponte(&r.cwd, raiz_rel.as_deref(), &raizes_abs);
+
     let slug_final = resolver_slug_disponivel_tx(
         &mut *conn,
         &pessoa,
@@ -16445,6 +16549,32 @@ pub(crate) async fn sincronizar_rotina_so_shell_tx(
     };
     let no_id_prev = item_prev.as_ref().and_then(|p| p.no_id.clone());
 
+    let script_prev: Option<(String, String, Option<i64>, String, String)> = if item_prev.is_some() {
+        sqlx::query_as(
+            "SELECT estado_aprovacao, hash_exec_sha256, codigo_vazia, \
+                    env_nao_secreto_json, chaves_refs_json \
+               FROM agenda_scripts WHERE item_id = ?1",
+        )
+        .bind(&alvo_id)
+        .fetch_optional(&mut *conn)
+        .await?
+    } else {
+        None
+    };
+
+    let env_nao_secreto: BTreeMap<String, String> = script_prev
+        .as_ref()
+        .and_then(|(_, _, _, env_json, _)| serde_json::from_str(env_json).ok())
+        .unwrap_or_default();
+    let chaves_refs: Vec<String> = script_prev
+        .as_ref()
+        .and_then(|(_, _, _, _, chaves_json)| serde_json::from_str(chaves_json).ok())
+        .unwrap_or_default();
+    let env_json_gravar =
+        serde_json::to_string(&env_nao_secreto).unwrap_or_else(|_| "{}".to_owned());
+    let chaves_json_gravar =
+        serde_json::to_string(&chaves_refs).unwrap_or_else(|_| "[]".to_owned());
+
     let entrada_script = EntradaScriptC6 {
         item_id: alvo_id.clone(),
         pessoa: pessoa.clone(),
@@ -16455,35 +16585,23 @@ pub(crate) async fn sincronizar_rotina_so_shell_tx(
         args: Vec::new(),
         comando_shell: comando_shell.clone(),
         cwd_rel: cwd_rel.clone(),
-        env_nao_secreto: BTreeMap::new(),
-        chaves_refs: Vec::new(),
+        env_nao_secreto,
+        chaves_refs,
     };
     if entrada_script.validar().is_err() {
         return Ok(None);
     }
     let hash_exec = hash_exec_sha256_c6(&entrada_script);
 
-    let script_prev: Option<(String, String, Option<i64>)> = if item_prev.is_some() {
-        sqlx::query_as(
-            "SELECT estado_aprovacao, hash_exec_sha256, codigo_vazia \
-               FROM agenda_scripts WHERE item_id = ?1",
-        )
-        .bind(&alvo_id)
-        .fetch_optional(&mut *conn)
-        .await?
-    } else {
-        None
-    };
-
     let era_aprovado = script_prev
         .as_ref()
-        .is_some_and(|(est, _, _)| est == "aprovado");
+        .is_some_and(|(est, _, _, _, _)| est == "aprovado");
     let mesmo_escopo = item_prev
         .as_ref()
         .is_some_and(|p| p.pessoa == pessoa && p.tipo == tipo_str && p.area_id == area_id);
     let preservar_aprovacao = era_aprovado
         && mesmo_escopo
-        && script_prev.as_ref().is_some_and(|(_, h, cv)| {
+        && script_prev.as_ref().is_some_and(|(_, h, cv, _, _)| {
             h == &hash_exec && *cv == codigo_vazia.map(i64::from)
         });
 
@@ -16685,7 +16803,7 @@ pub(crate) async fn sincronizar_rotina_so_shell_tx(
             env_nao_secreto_json, chaves_refs_json, codigo_vazia, \
             estado_aprovacao, hash_exec_sha256, atualizado_em \
          ) VALUES ( \
-            ?1, 'shell', '', '[]', ?2, ?3, '{}', '[]', ?4, 'pendente_n3', ?5, ?6 \
+            ?1, 'shell', '', '[]', ?2, ?3, ?4, ?5, ?6, 'pendente_n3', ?7, ?8 \
          ) \
          ON CONFLICT(item_id) DO UPDATE SET \
             modo_exec = 'shell', \
@@ -16693,8 +16811,8 @@ pub(crate) async fn sincronizar_rotina_so_shell_tx(
             args_json = '[]', \
             comando_shell = excluded.comando_shell, \
             cwd_rel = excluded.cwd_rel, \
-            env_nao_secreto_json = '{}', \
-            chaves_refs_json = '[]', \
+            env_nao_secreto_json = excluded.env_nao_secreto_json, \
+            chaves_refs_json = excluded.chaves_refs_json, \
             codigo_vazia = excluded.codigo_vazia, \
             estado_aprovacao = 'pendente_n3', \
             hash_exec_sha256 = excluded.hash_exec_sha256, \
@@ -16708,6 +16826,8 @@ pub(crate) async fn sincronizar_rotina_so_shell_tx(
     .bind(&alvo_id)
     .bind(&comando_shell)
     .bind(&cwd_rel)
+    .bind(&env_json_gravar)
+    .bind(&chaves_json_gravar)
     .bind(codigo_vazia.map(i64::from))
     .bind(&hash_exec)
     .bind(agora_s)
