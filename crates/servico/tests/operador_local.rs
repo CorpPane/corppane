@@ -6209,5 +6209,7 @@ async fn operar_roteador_token_criar_imagens_listar_e_revogar() {
 
     let r_rev = operar(&amb, &opcoes(&amb, &["roteador-token", "revogar"], "adm@exemplo.com", &["--id", &tid])).await;
     assert_eq!(r_rev["ok"], true, "{r_rev}");
-    assert_eq!(r_rev["resultado"]["revogado"], true);
+    assert_eq!(r_rev["resultado"]["id"], tid);
+    assert_eq!(r_rev["resultado"]["ja_revogado"], false);
+    assert!(r_rev["resultado"]["revogado_em"].as_i64().unwrap_or(0) > 0, "{r_rev}");
 }
