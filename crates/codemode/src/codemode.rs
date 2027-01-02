@@ -80,7 +80,8 @@ const GUIA_AJUDA: &str = concat!(
     "orq.proxies.listar(filtros?) | orq.proxies.status(proxy?) | orq.proxies.testar(proxy?) | orq.proxies.testar_todos() | orq.proxies.criar(args) | orq.proxies.atualizar(args) | orq.proxies.remover(proxy) | orq.proxies.requisitar({ url, metodo?, proxy?, pais?, cabecalhos?, corpo?, timeout_ms?, max_bytes? }) | orq.proxies.abrir_tunel({ proxy?, pais?, ttl_s? }) | orq.proxies.listar_tuneis() | orq.proxies.fechar_tunel(tunel_id) | orq.proxies.listar_provedores() | orq.proxies.conectar_provedor(args) | orq.proxies.sincronizar_provedor(provedorIdOuArgs) | orq.proxies.remover_provedor(provedorIdOuArgs)\n",
     "orq.muse(opOuArgs) | orq.muse.estado() | orq.muse.abrir() | orq.muse.listarConversas() | orq.muse.enviar(args) | orq.muse.lerMensagens(args?) | orq.muse.cota()\n",
     "orq.ideias.contexto(args?) | orq.ideias.listar(args?) | orq.ideias.propor(args) | orq.ideias.atualizar(args)\n",
-    "orq.publicados.listar(opcoes?: { area?: string; slug?: string }) | orq.publicados.apagar(slug: string | { slug: string }) // apaga publicado interno (time, sem domínio próprio) sem confirmação humana; preserva arquivos da área"
+    "orq.publicados.listar(opcoes?: { area?: string; slug?: string }) | orq.publicados.apagar(slug: string | { slug: string }) // apaga publicado interno (time, sem domínio próprio) sem confirmação humana; preserva arquivos da área\n",
+    "orq.operar.propor(args: { titulo: string; motivo?: string; operacoes: Array<{ acao: \"rotina_editar\"|\"rotina_ligar\"|\"rotina_pausar\"|\"rotina_rodar\"|\"scripts_chaves\"|\"scripts_env\"|\"scripts_rodar\"|\"app_tarefas_ligar\"|\"app_tarefas_desligar\"|\"lote_virar\"; slug?: string; item?: string; modelo?: string; chaves?: string[]; env?: string[]; remover?: string[]; app?: string; tarefa?: string; lote?: number; itens?: string[] }> }): Promise<{ ok: true; pendente: true; pedido_id: string }> // propõe operações do operador para aprovação em 1 clique na Dúvida (card ac_*)"
 );
 
 fn construir_preludio_sdk() -> String {
@@ -211,6 +212,9 @@ globalThis.orq = Object.freeze({{
   publicados: Object.freeze({{
     listar: (opcoes = {{}}) => __pedir('publicados', 'listar', typeof opcoes === 'string' ? {{ slug: opcoes }} : (opcoes ?? {{}})),
     apagar: (slugOuArgs) => __pedir('publicados', 'apagar', typeof slugOuArgs === 'string' ? {{ slug: slugOuArgs }} : (slugOuArgs ?? {{}})),
+  }}),
+  operar: Object.freeze({{
+    propor: (args = {{}}) => __pedir('operar', 'propor', args ?? {{}}),
   }}),
   memoria: Object.freeze({{
     buscar: (c, escopo, escopo_id) => __pedir('memoria', 'buscar', typeof c === 'string' ? {{ consulta: c, ...(escopo ? {{ escopo }} : {{}}), ...(escopo_id ? {{ escopo_id }} : {{}}) }} : (c ?? {{}})),
@@ -1104,6 +1108,11 @@ impl PonteCodeMode {
                         "Acesso a orq.publicados não é permitido para tokens MCP externos.",
                     ));
                 }
+                "operar" => {
+                    return Err(Recusa::proibido(
+                        "Acesso a orq.operar não é permitido para tokens MCP externos.",
+                    ));
+                }
                 _ => {}
             }
         }
@@ -1128,6 +1137,7 @@ impl PonteCodeMode {
             "muse" => Some("muse"),
             "ideias" => Some("ideias"),
             "publicados" => Some("publicados"),
+            "operar" => Some("operar_propor"),
             _ => None,
         };
         if let Some(canonica) = ferramenta_local
@@ -1324,6 +1334,9 @@ impl ChamadorHost for PonteCodeMode {
                     self.exigir_sem_contaminacao(&format!("orq.publicados.{metodo}"))?;
                 }
             }
+            "operar" => {
+                self.exigir_sem_contaminacao(&format!("orq.operar.{metodo}"))?;
+            }
             // `orq.http`: só leitura (GET) depois de dado externo; a fonte `http:<host>` é marcada
             // na volta (ver `tratar_cofre`). Pedir chave é ação que a pessoa vê: sem contaminação.
             "cofre" => match metodo {
@@ -1386,6 +1399,7 @@ impl ChamadorHost for PonteCodeMode {
                 "proxies" => self.tratar_proxies(&metodo, args).await,
                 "ideias" => self.tratar_ideias(&metodo, args).await,
                 "publicados" => self.tratar_publicados(&metodo, args).await,
+                "operar" => self.tratar_operar(&metodo, args).await,
                 "servidor" => self.tratar_servidor(&metodo, args).await,
                 "colab" => self.tratar_colab(&metodo, args).await,
                 "cofre" => self.tratar_cofre(&metodo, args).await,
@@ -2159,6 +2173,32 @@ impl PonteCodeMode {
                 &self.conversa,
                 ChamadaHostModulo {
                     alvo: "publicados".to_owned(),
+                    metodo: metodo.to_owned(),
+                    args,
+                },
+                &self.opcoes,
+            )
+            .await?;
+        Ok(decodificar_json_ou_mensagem(val))
+    }
+
+    async fn tratar_operar(
+        &self,
+        metodo: &str,
+        args: Map<String, Value>,
+    ) -> Result<Value, Recusa> {
+        if metodo != "propor" {
+            return Err(Recusa::nao_encontrado(format!(
+                "Método desconhecido em orq.operar: \"{metodo}\". Use orq.operar.propor({{ titulo, operacoes }})."
+            )));
+        }
+        let desp = self.exigir_despachante("Módulo Operar indisponível.")?;
+        let val = desp
+            .chamar_modulo_com_opcoes(
+                &self.pessoa,
+                &self.conversa,
+                ChamadaHostModulo {
+                    alvo: "operar".to_owned(),
                     metodo: metodo.to_owned(),
                     args,
                 },

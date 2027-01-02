@@ -1560,6 +1560,8 @@ pub struct NucleoDominio {
     pub vinculo_proxies: crate::proxies_rotas::VinculoSrv,
     /// Páginas publicadas: vínculo tardio ao `Srv` de `orq_publicados` e `orq.publicados.*`.
     pub vinculo_publicados: crate::servidores_rotas::VinculoSrv,
+    /// Propostas de operações do operador: vínculo tardio ao `Srv` de `orq_operar_propor`.
+    pub vinculo_operar_propor: crate::servidores_rotas::VinculoSrv,
     visibilidade_nos: Arc<VisibilidadeNoReal>,
     /// Ponte N2 → SSE (`orq.atualizado` por área, PS-C1), ligada por `conectar_avisos`.
     avisos_tx: Arc<OnceLock<tokio::sync::broadcast::Sender<crate::Aviso>>>,
@@ -2142,6 +2144,8 @@ impl NucleoDominio {
             Arc::new(std::sync::OnceLock::new());
         let vinculo_publicados: crate::servidores_rotas::VinculoSrv =
             Arc::new(std::sync::OnceLock::new());
+        let vinculo_operar_propor: crate::servidores_rotas::VinculoSrv =
+            Arc::new(std::sync::OnceLock::new());
         // F3: `orq.*` dentro do script vai às mesmas ferramentas do MCP; o `ServidorMcp` nasce
         // mais abaixo e é ligado aqui depois (vínculo fraco, sem ciclo).
         let vinculo_mcp: crate::nucleo::codemode_host::VinculoMcp =
@@ -2612,6 +2616,9 @@ impl NucleoDominio {
                 publicados: Some(Arc::new(crate::c4_apps::PortaPublicadosMcp {
                     vinculo: Arc::clone(&vinculo_publicados),
                 })),
+                operar_propor: Some(Arc::new(crate::operar_propor::PortaOperarProporMcp {
+                    vinculo: Arc::clone(&vinculo_operar_propor),
+                })),
                 conectores_diretos: Some(porta_diretos_mcp),
             },
         ));
@@ -2668,6 +2675,7 @@ impl NucleoDominio {
             vinculo_colab,
             vinculo_proxies,
             vinculo_publicados,
+            vinculo_operar_propor,
             visibilidade_nos,
             avisos_tx,
             situacao,

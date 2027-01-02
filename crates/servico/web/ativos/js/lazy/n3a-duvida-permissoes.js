@@ -385,6 +385,7 @@ function rotuloTipoPerm(p) {
     return alvo ? `Servidor SSH · ${alvo}` : 'Servidor SSH';
   }
   if (p.tipo === 'admin_chat') {
+    if (p.destino === 'operar') return 'Operação CorpPane';
     return p.destino ? `Admin · ${txt(p.destino)}` : 'Alteração admin';
   }
   if (p.tipo === 'conector') {
@@ -535,8 +536,11 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
         },
         chave: novaChave(),
       });
+      const ehOperar = p.tipo === 'admin_chat' && p.destino === 'operar';
+      const resObj = dados && dados.envio && dados.envio.resultado;
+      const resumoExec = txt(resObj && resObj.resumo).trim();
       const novoEstado = confirmar ? 'executado' : 'negado';
-      const resumoRes = formatarResumoResultado(dados && dados.envio && dados.envio.resultado);
+      const resumoRes = formatarResumoResultado(resObj);
       estadoLocalPerm.set(k, {
         estado: novoEstado,
         resultado_resumo: resumoRes,
@@ -544,15 +548,20 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
       });
       if (responderDuvida && d) {
         const obs = txt(lerTextoLivre()).trim();
-        const rot = p.tipo === 'admin_chat' ? 'admin' : 'conector';
-        const base = `[${rot} · pedido ${p.id}] ${confirmar ? 'Aprovado e executado na tela.' : 'Negado na tela.'}`;
+        const rot = ehOperar ? 'operação CorpPane' : (p.tipo === 'admin_chat' ? 'admin' : 'conector');
+        const acaoTxt = confirmar
+          ? (resumoExec ? `Aprovado e executado na tela (${resumoExec}).` : 'Aprovado e executado na tela.')
+          : 'Negado na tela.';
+        const base = `[${rot} · pedido ${p.id}] ${acaoTxt}`;
         const textoResp = obs ? `${base}\n\nObservação da pessoa: ${obs}` : base;
         try {
           await responderDuvidaAposEnvio(d, textoResp, { preferirV1, chamarImpl });
           d.respondida = true;
           d.estado = 'respondida';
           rascunhosDuvida.delete(String(d.id));
-          avisar(confirmar ? 'Envio confirmado e dúvida respondida.' : 'Envio negado e dúvida respondida.');
+          avisar(confirmar
+            ? (ehOperar ? 'Operação aprovada, executada e dúvida respondida.' : 'Envio confirmado e dúvida respondida.')
+            : (ehOperar ? 'Operação negada e dúvida respondida.' : 'Envio negado e dúvida respondida.'));
           emitir('orq-estado');
           emitir('n3a-porti');
           emitir('contador');
@@ -562,7 +571,9 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
           mostrarErro(`Envio decidido, mas a dúvida falhou ao responder: ${mensagemAmigavel(errDuv)}`);
         }
       } else {
-        avisar(confirmar ? 'Envio confirmado.' : 'Envio cancelado.');
+        avisar(confirmar
+          ? (ehOperar ? 'Operação aprovada e executada.' : 'Envio confirmado.')
+          : (ehOperar ? 'Operação negada.' : 'Envio cancelado.'));
       }
       emitir('orq-estado');
       emitir('n3a-porti');
@@ -753,14 +764,17 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
         acoes.push(btAmbos, btSo, btNegar);
       }
     } else if (p.tipo === 'admin_chat' || p.tipo === 'conector') {
+      const ehOperar = p.tipo === 'admin_chat' && p.destino === 'operar';
+      const temMultiplasOpcoes = Array.isArray(d && d.opcoes) && d.opcoes.length >= 2;
+      const apenasColateral = ehOperar && p.mencionado_na_duvida === false && temMultiplasOpcoes;
       const btAmbos = botao(
-        'Aprovar e responder',
-        { classe: 'primario pequeno', 'data-acao': 'duvida-perm-aprovar-responder', 'data-perm-id': p.id },
+        ehOperar ? 'Aprovar, executar e responder' : 'Aprovar e responder',
+        { classe: apenasColateral ? 'pequeno' : 'primario pequeno', 'data-acao': 'duvida-perm-aprovar-responder', 'data-perm-id': p.id },
         () => acionarEnvio(true, true),
       );
       const btSo = botao(
-        'Só aprovar',
-        { classe: 'pequeno', 'data-acao': 'duvida-perm-aprovar', 'data-perm-id': p.id },
+        ehOperar ? 'Só aprovar e executar' : 'Só aprovar',
+        { classe: apenasColateral ? 'primario pequeno' : 'pequeno', 'data-acao': 'duvida-perm-aprovar', 'data-perm-id': p.id },
         () => acionarEnvio(true, false),
       );
       const btNegar = botao(
@@ -768,8 +782,13 @@ function cartaoPermissaoEmbutida(p, d, ctx) {
         { classe: 'fantasma pequeno', 'data-acao': 'duvida-perm-negar', 'data-perm-id': p.id },
         () => acionarEnvio(false, false),
       );
-      bts.push(btAmbos, btSo, btNegar);
-      acoes.push(btAmbos, btSo, btNegar);
+      if (apenasColateral) {
+        bts.push(btSo, btAmbos, btNegar);
+        acoes.push(btSo, btAmbos, btNegar);
+      } else {
+        bts.push(btAmbos, btSo, btNegar);
+        acoes.push(btAmbos, btSo, btNegar);
+      }
     } else if (p.tipo === 'acp' && Array.isArray(p.opcoes) && p.opcoes.length) {
       const opPermitir = p.opcoes.find((o) => o && (
         o.tipo === 'permitir_uma_vez'

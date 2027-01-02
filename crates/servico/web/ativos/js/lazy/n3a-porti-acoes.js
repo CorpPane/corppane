@@ -1133,6 +1133,7 @@ export function cartaoEnvio(v, e) {
   const erro = h('div.alerta', { role: 'alert', hidden: true });
   const int = new Intencao();
   const ehAdmin = e.canal === 'admin_chat';
+  const ehOperar = ehAdmin && e.destino === 'operar';
   const ehServidorS24 = e.canal === 'servidor_ssh';
   const decidir = async (decisao) => {
     if (!souPessoa()) return mostrar(erro, 'Só uma pessoa confirma envios (S-24).');
@@ -1187,7 +1188,9 @@ export function cartaoEnvio(v, e) {
       const r = await int.executar(`/api/v1/por-ti/envios/${enc(e.id)}/responder`, { metodo: 'POST', corpo });
       if (r) {
         e.situacao = decisao === 'confirmar' ? 'confirmado' : 'cancelado';
-        avisar(decisao === 'confirmar' ? 'Envio confirmado.' : 'Envio cancelado.');
+        avisar(decisao === 'confirmar'
+          ? (ehOperar ? 'Operação aprovada e executada.' : 'Envio confirmado.')
+          : (ehOperar ? 'Operação negada.' : 'Envio cancelado.'));
         v.render();
       }
     } catch (err) {
@@ -1199,22 +1202,26 @@ export function cartaoEnvio(v, e) {
     role: 'group',
     'aria-label': ehServidorS24
       ? 'Confirmar operação SSH'
-      : ehAdmin
-        ? 'Confirmar alteração administrativa'
-        : 'Confirmar envio',
+      : ehOperar
+        ? 'Confirmar operação CorpPane'
+        : ehAdmin
+          ? 'Confirmar alteração administrativa'
+          : 'Confirmar envio',
   },
     h('p', ehServidorS24
       ? 'Aprovar e executar esta operação no servidor agora?'
-      : ehAdmin
-        ? 'Aplicar esta alteração administrativa agora?'
-        : `Isto sai do ${PRODUTO} e não dá para desfazer. Confirmar?`),
+      : ehOperar
+        ? 'Aprovar e executar esta operação do CorpPane agora?'
+        : ehAdmin
+          ? 'Aplicar esta alteração administrativa agora?'
+          : `Isto sai do ${PRODUTO} e não dá para desfazer. Confirmar?`),
     h('div.acoes',
       botao('Voltar', { classe: 'pequeno' }, () => {
         passo2.hidden = true;
         passo1.hidden = false;
       }),
       botao(
-        ehServidorS24 ? 'Sim, executar agora' : ehAdmin ? 'Sim, aplicar agora' : 'Sim, enviar agora',
+        ehServidorS24 || ehOperar ? 'Sim, executar agora' : ehAdmin ? 'Sim, aplicar agora' : 'Sim, enviar agora',
         { classe: 'primario pequeno', 'data-acao': 'envio-confirmar-2' },
         () => decidir('confirmar'),
       )));
@@ -1236,7 +1243,7 @@ export function cartaoEnvio(v, e) {
     : null;
   const passo1 = h('div.acoes',
     botao(
-      ehServidorS24 ? 'Aprovar operação SSH' : ehAdmin ? 'Confirmar alteração' : 'Confirmar envio',
+      ehServidorS24 ? 'Aprovar operação SSH' : ehOperar ? 'Aprovar e executar' : ehAdmin ? 'Confirmar alteração' : 'Confirmar envio',
       { classe: 'primario pequeno', 'data-acao': 'envio-confirmar' },
       () => {
         if (exigePasskeyDireto) {
@@ -1248,7 +1255,7 @@ export function cartaoEnvio(v, e) {
       },
     ),
     btSempreLiberar,
-    botao(ehServidorS24 ? 'Negar' : 'Cancelar', { classe: 'pequeno', 'data-acao': 'envio-cancelar' }, () => decidir('cancelar')));
+    botao(ehServidorS24 || ehOperar ? 'Negar' : 'Cancelar', { classe: 'pequeno', 'data-acao': 'envio-cancelar' }, () => decidir('cancelar')));
   const previa = h('pre.n3a-envio-previa');
   revelarEm(previa, txt(e.previa || e.conteudo).slice(0, 20000));
   const textoOuvirEnvio = ehServidorS24
@@ -1264,7 +1271,8 @@ export function cartaoEnvio(v, e) {
             ? txt(e.titulo, 'Alteração administrativa')
             : `Envio por ${txt(e.canal, 'canal externo')}`),
         h('div.perm-sessao',
-          ehServidorS24 ? h('span.selo.vez', 'Operação SSH') : (e.agente ? h('span.agente-nome', `@${txt(e.agente)}`) : null),
+          ehServidorS24 ? h('span.selo.vez', 'Operação SSH') : ehOperar ? h('span.selo.vez', 'Operação CorpPane') : (e.agente ? h('span.agente-nome', `@${txt(e.agente)}`) : null),
+          ehOperar && e.agente ? h('span.agente-nome', `@${txt(e.agente)}`) : null,
           ehServidorS24 && Number(e.nivel_acao) >= 3 ? h('span.selo.erro', 'Nível 3') : null,
           ehServidorS24 && pedidoSshAntigo(e) ? h('span.selo.n3a-ssh-antigo', 'Antigo') : null,
           ehServidorS24 && e.destinatario ? h('span.selo', txt(e.destinatario)) : null,

@@ -953,6 +953,101 @@ pub const FERRAMENTAS_BANCO_LER: [&str; 1] = ["banco_ler"];
 /// está ligada.
 pub const FERRAMENTAS_PUBLICADOS: [&str; 1] = ["publicados"];
 
+/// Nomes canônicos da ferramenta de proposta de operações do operador (`orq_operar_propor`),
+/// fora das 26 e fora de `FERRAMENTAS_SO_NO_CODIGO`: aparece em `tools/list` quando
+/// `ServicosMcp::operar_propor` está ligada.
+pub const FERRAMENTAS_OPERAR_PROPOR: [&str; 1] = ["operar_propor"];
+
+/// Ações permitidas em cada item de `operacoes` em `orq_operar_propor`.
+pub const ACOES_OPERAR_PROPOR: [&str; 10] = [
+    "rotina_editar",
+    "rotina_ligar",
+    "rotina_pausar",
+    "rotina_rodar",
+    "scripts_chaves",
+    "scripts_env",
+    "scripts_rodar",
+    "app_tarefas_ligar",
+    "app_tarefas_desligar",
+    "lote_virar",
+];
+
+/// Catálogo estrito da ferramenta `operar_propor` (`orq_operar_propor`), esquema plano sem
+/// `anyOf`/`oneOf`. Propõe 1 a 25 operações do operador do CorpPane para aprovação em 1 clique
+/// do admin em Por ti › Envios e inline na Dúvida (`ac_*`), nunca executando sozinha.
+pub fn catalogo_ferramentas_operar_propor(prefixo: &str) -> Vec<DefinicaoFerramentaMcp> {
+    vec![def_tool(
+        prefixo,
+        "operar_propor",
+        "Propõe 1 a 25 operações do operador do CorpPane (rotina_editar modelo, rotina_ligar, rotina_pausar, rotina_rodar, scripts_chaves, scripts_env, scripts_rodar, app_tarefas_ligar, app_tarefas_desligar, lote_virar) para aprovação em 1 clique do admin em Por ti e inline dentro da Dúvida (card ac_*), em vez de pedir comando SSH manual. Nunca executa sozinha; segredos nunca vão no payload (em scripts_chaves informe só nomes de chaves já no Cofre).",
+        json!({
+            "type": "object",
+            "properties": {
+                "titulo": { "type": "string", "minLength": 1, "maxLength": 140 },
+                "motivo": { "type": "string", "maxLength": 500 },
+                "operacoes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 25,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "acao": {
+                                "type": "string",
+                                "enum": [
+                                    "rotina_editar",
+                                    "rotina_ligar",
+                                    "rotina_pausar",
+                                    "rotina_rodar",
+                                    "scripts_chaves",
+                                    "scripts_env",
+                                    "scripts_rodar",
+                                    "app_tarefas_ligar",
+                                    "app_tarefas_desligar",
+                                    "lote_virar"
+                                ]
+                            },
+                            "slug": { "type": "string", "maxLength": 120 },
+                            "item": { "type": "string", "maxLength": 120 },
+                            "modelo": { "type": "string", "maxLength": 120 },
+                            "chaves": {
+                                "type": "array",
+                                "items": { "type": "string", "maxLength": 120 },
+                                "maxItems": 32
+                            },
+                            "env": {
+                                "type": "array",
+                                "items": { "type": "string", "maxLength": 512 },
+                                "maxItems": 32
+                            },
+                            "remover": {
+                                "type": "array",
+                                "items": { "type": "string", "maxLength": 120 },
+                                "maxItems": 32
+                            },
+                            "app": { "type": "string", "maxLength": 64 },
+                            "tarefa": { "type": "string", "maxLength": 120 },
+                            "lote": { "type": "integer", "minimum": 0, "maximum": 3 },
+                            "itens": {
+                                "type": "array",
+                                "items": { "type": "string", "maxLength": 120 },
+                                "maxItems": 200
+                            }
+                        },
+                        "required": ["acao"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["titulo", "operacoes"],
+            "additionalProperties": false
+        }),
+        false,
+        false,
+        false,
+    )]
+}
+
 /// Ações permitidas em `orq_publicados`.
 pub const ACOES_PUBLICADOS_MCP: [&str; 2] = ["listar", "apagar"];
 
@@ -2397,6 +2492,7 @@ pub const FERRAMENTAS_CATALOGO_COMPACTO: &[&str] = &[
     "nuvem",
     "banco_ler",
     "publicados",
+    "operar_propor",
     "equipe",
     "falar",
     "abrir",
@@ -2703,11 +2799,14 @@ fn compactar_ferramenta(mut f: DefinicaoFerramentaMcp, prefixo: &str) -> Definic
         "publicados" => {
             f.description = "Lista ou apaga páginas publicadas internas (time, sem domínio próprio) sem confirmação humana; preserva arquivos da área.".to_owned();
         }
+        "operar_propor" => {
+            f.description = "Propõe 1 a 25 operações do operador do CorpPane (rotinas, scripts chaves/env, app tarefas, lote virar) para aprovação em 1 clique na Dúvida (card ac_*).".to_owned();
+        }
         "codigo" => {
             f.description = com_topico_com_prefixo(
                 &f.name,
                 prefixo,
-                "Executa JS/TS isolado (QuickJS) com conectores.<slug>.<tool>() e orq.* (agendar, rotinas, fiscal, parar, proxies, colab, servidor, ideias, publicados, chrome, desktop, muse, drive, wiki). Use orq.ajuda().",
+                "Executa JS/TS isolado (QuickJS) com conectores.<slug>.<tool>() e orq.* (agendar, rotinas, operar, fiscal, parar, proxies, colab, servidor, ideias, publicados, chrome, desktop, muse, drive, wiki). Use orq.ajuda().",
             );
         }
         _ => {}
@@ -2746,6 +2845,7 @@ pub fn chamada_no_codigo(canonico: &str) -> String {
     match canonico {
         "usar" => "conectores.<slug>.<ferramenta>({...})".to_owned(),
         "fiscal_subidas" => "orq.fiscal.<acao>({...})".to_owned(),
+        "operar_propor" => "orq.operar.propor({...})".to_owned(),
         "memoria" | "drive" | "wiki" | "rotinas" | "desktop" | "colab" | "proxies"
         | "publicados" => {
             format!("orq.{canonico}.<acao>({{...}})")
@@ -2832,6 +2932,9 @@ pub struct ServicosMcp {
     /// Páginas publicadas internas (`orq_publicados`): lista e apaga publicados `time` sem
     /// domínio próprio via MCP/Code Mode sem confirmação humana.
     pub publicados: Option<Arc<dyn PortaFerramentaMcp>>,
+    /// Proposta de lote de operações do operador (`orq_operar_propor`): enfileira card `ac_*`
+    /// para aprovação em 1 clique do admin em Por ti / Dúvida.
+    pub operar_propor: Option<Arc<dyn PortaFerramentaMcp>>,
     /// Conectores no modo direto (ver [`PortaConectoresDiretosMcp`]).
     pub conectores_diretos: Option<Arc<dyn PortaConectoresDiretosMcp>>,
 }
@@ -3241,6 +3344,11 @@ impl ServidorMcp {
         }
         if self.servicos.publicados.is_some() {
             v.extend(catalogo_ferramentas_publicados(
+                &self.cfg.prefixo_ferramenta,
+            ));
+        }
+        if self.servicos.operar_propor.is_some() {
+            v.extend(catalogo_ferramentas_operar_propor(
                 &self.cfg.prefixo_ferramenta,
             ));
         }
@@ -3874,6 +3982,20 @@ impl ServidorMcp {
                 ));
             };
             validar_args_publicados_mcp(args_obj)?;
+            let saida = porta.chamar(nome_canonico, ctx, args).await?;
+            return Ok(mascarar_segredos_mcp(&saida));
+        }
+
+        if FERRAMENTAS_OPERAR_PROPOR.contains(&nome_canonico) {
+            let Some(ref porta) = self.servicos.operar_propor else {
+                return Err(self.erro_ferramenta_desconhecida(nome_req));
+            };
+            let Some(args_obj) = args.as_object() else {
+                return Err(Recusa::entrada_invalida(
+                    "Argumentos devem ser um objeto JSON.",
+                ));
+            };
+            validar_args_operar_propor_mcp(args_obj)?;
             let saida = porta.chamar(nome_canonico, ctx, args).await?;
             return Ok(mascarar_segredos_mcp(&saida));
         }
@@ -4575,6 +4697,90 @@ fn validar_args_publicados_mcp(args: &Map<String, Value>) -> Result<(), Recusa> 
             return Err(Recusa::entrada_invalida(
                 "Informe \"slug\" (1..=32 caracteres) em publicados(acao=\"apagar\").",
             ));
+        }
+    }
+    Ok(())
+}
+
+fn validar_args_operar_propor_mcp(args: &Map<String, Value>) -> Result<(), Recusa> {
+    for k in args.keys() {
+        if !matches!(k.as_str(), "titulo" | "motivo" | "operacoes") {
+            return Err(Recusa::entrada_invalida(format!(
+                "Campo desconhecido \"{k}\" em operar_propor."
+            )));
+        }
+    }
+    let titulo = args
+        .get("titulo")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if titulo.is_empty() || titulo.chars().count() > 140 {
+        return Err(Recusa::entrada_invalida(
+            "Campo \"titulo\" em operar_propor é obrigatório (1..=140 caracteres).",
+        ));
+    }
+    if let Some(m) = args.get("motivo") {
+        let Some(s) = m.as_str() else {
+            return Err(Recusa::entrada_invalida(
+                "Campo \"motivo\" em operar_propor deve ser texto.",
+            ));
+        };
+        if s.chars().count() > 500 {
+            return Err(Recusa::entrada_invalida(
+                "Campo \"motivo\" em operar_propor deve ter no máximo 500 caracteres.",
+            ));
+        }
+    }
+    let Some(ops) = args.get("operacoes").and_then(Value::as_array) else {
+        return Err(Recusa::entrada_invalida(
+            "Campo \"operacoes\" em operar_propor deve ser uma lista com 1 a 25 operações.",
+        ));
+    };
+    if ops.is_empty() || ops.len() > 25 {
+        return Err(Recusa::entrada_invalida(
+            "Campo \"operacoes\" em operar_propor aceita de 1 a 25 operações por pedido.",
+        ));
+    }
+    for (idx, op) in ops.iter().enumerate() {
+        let Some(obj) = op.as_object() else {
+            return Err(Recusa::entrada_invalida(format!(
+                "Operação #{} em operar_propor deve ser um objeto JSON.",
+                idx + 1
+            )));
+        };
+        let acao = obj
+            .get("acao")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !ACOES_OPERAR_PROPOR.contains(&acao) {
+            return Err(Recusa::entrada_invalida(format!(
+                "Operação #{}: ação \"{acao}\" inválida em operar_propor (aceitas: {}).",
+                idx + 1,
+                ACOES_OPERAR_PROPOR.join(", ")
+            )));
+        }
+        for k in obj.keys() {
+            if !matches!(
+                k.as_str(),
+                "acao"
+                    | "slug"
+                    | "item"
+                    | "modelo"
+                    | "chaves"
+                    | "env"
+                    | "remover"
+                    | "app"
+                    | "tarefa"
+                    | "lote"
+                    | "itens"
+            ) {
+                return Err(Recusa::entrada_invalida(format!(
+                    "Operação #{}: campo desconhecido \"{k}\" em operar_propor.",
+                    idx + 1
+                )));
+            }
         }
     }
     Ok(())

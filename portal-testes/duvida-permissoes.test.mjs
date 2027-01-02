@@ -526,4 +526,84 @@ describe('Permissões vinculadas na própria Dúvida (S-24)', () => {
     assert.ok(bts[0].className.includes('primario'), 'Só aprovar deve ser primário em dúvida multi-opção colateral');
     assert.equal(bts[1].getAttribute('data-acao'), 'duvida-perm-aprovar-responder');
   });
+
+  test('Operação CorpPane (admin_chat destino=operar) exibe comandos, botão Aprovar, executar e responder e inclui recibo na resposta da dúvida', async () => {
+    const art = document.createElement('article');
+    const perg = document.createElement('div');
+    perg.className = 'duv-pergunta';
+    art.append(perg);
+
+    const duvida = {
+      id: 109903,
+      conversa_id: 903,
+      pergunta: 'Restaurar chaves_refs das 3 rotinas e religar so-vigia-saude (ac_op00000000000000000001)?',
+      opcoes: ['Aprovar e rodar'],
+      respondida: false,
+      permissoes_vinculadas: [{
+        tipo: 'admin_chat',
+        id: 'ac_op00000000000000000001',
+        titulo: 'Restaurar chaves e religar so-vigia-saude',
+        destino: 'operar',
+        acao: 'lote',
+        conteudo_cru: '1. scripts chaves --item migrs_1 --chaves GH_TOKEN\n2. rotina ligar --slug so-vigia-saude',
+        nivel_acao: 2,
+        estado: 'pendente',
+        expirado: false,
+        resumo: 'ac24 ac_op00000000000000000001 · 1234567890abcdef',
+        pode_aprovar: true,
+        mencionado_na_duvida: true,
+      }],
+    };
+
+    const chamadas = [];
+    let respondida = false;
+    const chamarImpl = async (url, opts) => {
+      chamadas.push({ url, metodo: opts.metodo, corpo: opts.corpo });
+      if (url.includes('/api/v1/por-ti/envios/ac_op00000000000000000001/responder')) {
+        return {
+          dados: {
+            ok: true,
+            envio: {
+              id: 'ac_op00000000000000000001',
+              situacao: 'confirmado',
+              estado: 'executado',
+              resultado: {
+                ok: true,
+                total: 2,
+                executadas: 2,
+                resumo: '2/2 operação(ões) executada(s): scripts chaves --item migrs_1 --chaves GH_TOKEN; rotina ligar --slug so-vigia-saude',
+              },
+            },
+          },
+        };
+      }
+      return { dados: { ok: true } };
+    };
+
+    const n = duvPermMod.sincronizarPermissoesNaDuvida(art, duvida, {
+      preferirV1: false,
+      chamarImpl,
+      aoDuvidaRespondida: () => { respondida = true; },
+    });
+    assert.equal(n, 1);
+    assert.match(art.textContent, /Operação CorpPane/);
+    assert.match(art.querySelector('.n3a-duv-perm-cod').textContent, /scripts chaves --item migrs_1 --chaves GH_TOKEN/);
+
+    const btAmbos = art.querySelector('[data-acao="duvida-perm-aprovar-responder"]');
+    assert.ok(btAmbos);
+    assert.equal(btAmbos.textContent, 'Aprovar, executar e responder');
+    assert.equal(art.querySelector('[data-acao="duvida-perm-aprovar"]').textContent, 'Só aprovar e executar');
+
+    btAmbos.dispatch('click');
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(respondida, true);
+    assert.equal(duvida.respondida, true);
+    assert.equal(chamadas.length, 2);
+    assert.equal(chamadas[0].url, '/api/v1/por-ti/envios/ac_op00000000000000000001/responder');
+    assert.equal(chamadas[0].corpo.decisao, 'confirmar');
+    assert.equal(chamadas[1].url, '/api/orq/duvidas/109903/responder');
+    assert.match(chamadas[1].corpo.resposta, /operação CorpPane · pedido ac_op00000000000000000001/);
+    assert.match(chamadas[1].corpo.resposta, /2\/2 operação\(ões\) executada\(s\)/);
+  });
 });

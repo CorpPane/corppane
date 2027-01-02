@@ -23,6 +23,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use nucleo_arquivos_eventos::c5::PapelConta;
 use nucleo_arquivos_eventos::c5::arquivos_e_previas::EscopoAcessoConta;
@@ -46,6 +47,8 @@ const ESCOPO_COFRE_ADMIN_CHAT: &str = "admin_chat_pedido";
 const MAX_ENV_ARQUIVO_BYTES: u64 = 65_536;
 const MAX_SENHA_CHARS: usize = 256;
 const TETO_LISTA_ENVIO: i64 = 100;
+const TETO_PENDENTES_OPERAR_CONVERSA: i64 = 10;
+const TETO_PENDENTES_OPERAR_EMAIL: i64 = 30;
 
 pub fn eh_pedido_admin_chat(id: &str) -> bool {
     id.starts_with(PREFIXO_PEDIDO_ADMIN_CHAT)
@@ -108,9 +111,11 @@ fn calcular_resumo(
 }
 
 /// Garante que a chamada veio de uma conversa local de administrador ativo (nunca MCP externo).
-pub(crate) async fn verificar_chamador_admin_chat(
+/// Se `permitir_rotina` for `false`, bloqueia conversas iniciadas por rotinas automáticas.
+async fn verificar_chamador_admin_chat_interno(
     srv: &Srv,
     ctx: &ContextoChamadaMcp,
+    permitir_rotina: bool,
 ) -> Result<ChamadorAdminChat, Recusa> {
     if ctx.externo.is_some() {
         return Err(Recusa::proibido(
@@ -204,7 +209,7 @@ pub(crate) async fn verificar_chamador_admin_chat(
         }
     };
 
-    if eh_rotina {
+    if eh_rotina && !permitir_rotina {
         return Err(Recusa::proibido(
             "Rotinas automáticas não podem executar alterações administrativas pelo chat.",
         ));
@@ -218,6 +223,24 @@ pub(crate) async fn verificar_chamador_admin_chat(
         area_trabalho,
         eh_rotina,
     })
+}
+
+/// Garante que a chamada veio de uma conversa local de administrador ativo (nunca MCP externo nem rotina).
+pub(crate) async fn verificar_chamador_admin_chat(
+    srv: &Srv,
+    ctx: &ContextoChamadaMcp,
+) -> Result<ChamadorAdminChat, Recusa> {
+    verificar_chamador_admin_chat_interno(srv, ctx, false).await
+}
+
+/// Garante que a chamada veio de uma conversa local de administrador ativo (inclusive conversa
+/// iniciada por rotina, nunca MCP externo), usada apenas por `orq_operar_propor` que SEMPRE
+/// exige confirmação humana em 1 clique (`S-24`) e nunca executa diretamente.
+pub(crate) async fn verificar_chamador_operar_propor(
+    srv: &Srv,
+    ctx: &ContextoChamadaMcp,
+) -> Result<ChamadorAdminChat, Recusa> {
+    verificar_chamador_admin_chat_interno(srv, ctx, true).await
 }
 
 pub(crate) enum FonteSegredoChat {
@@ -401,9 +424,86 @@ async fn executar_carga(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn despachar_mutacao_admin(
+async fn executar_carga_com_arc(
+    srv: &Arc<Srv>,
+    chamador: &ChamadorAdminChat,
+    dominio: &str,
+    acao: &str,
+    carga: &Value,
+) -> Result<Value, Recusa> {
+    if dominio == crate::operar_propor::DOMINIO_OPERAR {
+        return crate::operar_propor::executar_mutacao_admin_chat(srv, chamador, acao, carga).await;
+    }
+    executar_carga(srv, chamador, dominio, acao, carga).await
+}
+
+/// Registra um lote de operações do operador (`dominio = "operar"`) em `admin_chat_pedidos`
+/// SEMPRE como pendente `S-24` (nunca `modo_direto`), com teto de pendentes por conversa e titular.
+pub(crate) async fn despachar_mutacao_operar(
     srv: &Srv,
+    chamador: &ChamadorAdminChat,
+    titulo: &str,
+    previa: &str,
+    parametros_sanitizados: &Value,
+    carga: &Value,
+) -> Result<Value, Recusa> {
+    let nucleo = srv
+        .nucleo()
+        .ok_or_else(|| Recusa::indisponivel("Domínio do núcleo indisponível."))?;
+    let pool = nucleo.pool_nucleo();
+    let agora = agora_s();
+    expirar_vencidos(pool, agora).await;
+
+    let pend_conv: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM admin_chat_pedidos \
+         WHERE dominio = ?1 AND conversa_id = ?2 AND estado = 'pendente' AND vence_em >= ?3",
+    )
+    .bind(crate::operar_propor::DOMINIO_OPERAR)
+    .bind(chamador.conversa_id)
+    .bind(agora)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| Recusa::erro_interno(format!("admin_chat contar operar conv: {e}")))?;
+    if pend_conv >= TETO_PENDENTES_OPERAR_CONVERSA {
+        return Err(Recusa::conflito(format!(
+            "Esta conversa já tem {pend_conv} propostas de operação pendentes (teto {TETO_PENDENTES_OPERAR_CONVERSA}); aguarde a decisão antes de abrir novas."
+        )));
+    }
+    let pend_email: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM admin_chat_pedidos \
+         WHERE dominio = ?1 AND solicitante_email = ?2 AND estado = 'pendente' AND vence_em >= ?3",
+    )
+    .bind(crate::operar_propor::DOMINIO_OPERAR)
+    .bind(&chamador.email)
+    .bind(agora)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| Recusa::erro_interno(format!("admin_chat contar operar email: {e}")))?;
+    if pend_email >= TETO_PENDENTES_OPERAR_EMAIL {
+        return Err(Recusa::conflito(format!(
+            "Já existem {pend_email} propostas de operação pendentes em Por ti (teto {TETO_PENDENTES_OPERAR_EMAIL}); aprove ou recuse antes de criar mais."
+        )));
+    }
+
+    enfileirar_pedido_s24(
+        srv,
+        nucleo,
+        chamador,
+        crate::operar_propor::DOMINIO_OPERAR,
+        "lote",
+        titulo,
+        previa,
+        parametros_sanitizados,
+        carga,
+        agora,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enfileirar_pedido_s24(
+    srv: &Srv,
+    nucleo: &NucleoDominio,
     chamador: &ChamadorAdminChat,
     dominio: &str,
     acao: &str,
@@ -411,25 +511,9 @@ pub(crate) async fn despachar_mutacao_admin(
     previa: &str,
     parametros_sanitizados: &Value,
     carga: &Value,
+    agora: i64,
 ) -> Result<Value, Recusa> {
-    let modo_direto = config_sistema::admin_chat_direto_ativo(srv).await && !chamador.eh_rotina;
-    if modo_direto {
-        let resultado = executar_carga(srv, chamador, dominio, acao, carga).await?;
-        return Ok(json!({
-            "ok": true,
-            "executado": true,
-            "modo": "direto",
-            "dominio": dominio,
-            "acao": acao,
-            "resultado": resultado,
-        }));
-    }
-
-    let nucleo = srv
-        .nucleo()
-        .ok_or_else(|| Recusa::indisponivel("Domínio do núcleo indisponível."))?;
     let id = novo_pedido_id()?;
-    let agora = agora_s();
     let vence_em = agora + TTL_PEDIDO_ADMIN_CHAT_S;
     let params_str =
         serde_json::to_string(parametros_sanitizados).unwrap_or_else(|_| "{}".to_owned());
@@ -491,8 +575,50 @@ pub(crate) async fn despachar_mutacao_admin(
         "dominio": dominio,
         "acao": acao,
         "vence_em": vence_em,
-        "mensagem": "Pedido registrado em Por ti › Envios aguardando sua confirmação em 1 clique.",
+        "mensagem": "Pedido registrado em Por ti › Envios e vinculado à Dúvida aguardando sua confirmação em 1 clique.",
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn despachar_mutacao_admin(
+    srv: &Srv,
+    chamador: &ChamadorAdminChat,
+    dominio: &str,
+    acao: &str,
+    titulo: &str,
+    previa: &str,
+    parametros_sanitizados: &Value,
+    carga: &Value,
+) -> Result<Value, Recusa> {
+    let modo_direto = config_sistema::admin_chat_direto_ativo(srv).await && !chamador.eh_rotina;
+    if modo_direto {
+        let resultado = executar_carga(srv, chamador, dominio, acao, carga).await?;
+        return Ok(json!({
+            "ok": true,
+            "executado": true,
+            "modo": "direto",
+            "dominio": dominio,
+            "acao": acao,
+            "resultado": resultado,
+        }));
+    }
+
+    let nucleo = srv
+        .nucleo()
+        .ok_or_else(|| Recusa::indisponivel("Domínio do núcleo indisponível."))?;
+    enfileirar_pedido_s24(
+        srv,
+        nucleo,
+        chamador,
+        dominio,
+        acao,
+        titulo,
+        previa,
+        parametros_sanitizados,
+        carga,
+        agora_s(),
+    )
+    .await
 }
 
 async fn expirar_vencidos(pool: &sqlx::SqlitePool, agora: i64) {
@@ -619,7 +745,7 @@ pub(crate) async fn contar_pendentes_por_area(
 /// Decide (`confirmar` ou `cancelar`) um pedido `ac_...` via `POST /api/v1/por-ti/envios/{id}/responder`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn responder_pedido_admin_chat(
-    srv: &Srv,
+    srv: &Arc<Srv>,
     nucleo: &NucleoDominio,
     pessoa: &str,
     email: &str,
@@ -744,7 +870,7 @@ pub(crate) async fn responder_pedido_admin_chat(
         eh_rotina: false,
     };
 
-    match executar_carga(srv, &chamador, &dominio, &acao, &carga).await {
+    match executar_carga_com_arc(srv, &chamador, &dominio, &acao, &carga).await {
         Ok(res) => {
             let res_txt = serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_owned());
             sqlx::query(

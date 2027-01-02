@@ -128,6 +128,7 @@ pub fn ferramenta_do_modulo(
             args = com_acao(args);
             "publicados"
         }
+        ("operar", _) => "operar_propor",
         _ => return None,
     };
     Some((canonica, args))

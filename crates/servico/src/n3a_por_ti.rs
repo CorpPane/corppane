@@ -2740,6 +2740,7 @@ async fn responder_envio(
             crate::config::Papel::Usuario => "usuario",
         }
         .to_owned();
+        let srv_arc = Arc::clone(&srv);
         let srv_r: &Srv = &srv;
         let nucleo = q.nucleo;
         let id_owned = id.clone();
@@ -2752,7 +2753,7 @@ async fn responder_envio(
             &resumo_idem,
             || async move {
                 let body = crate::admin_chat::responder_pedido_admin_chat(
-                    srv_r,
+                    &srv_arc,
                     nucleo,
                     &pessoa,
                     &email,

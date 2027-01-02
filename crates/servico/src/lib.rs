@@ -139,6 +139,7 @@ pub mod nucleo_migracao;
 pub mod nuvem_rotas;
 pub(crate) mod operador_agenda;
 pub mod operador_local;
+pub(crate) mod operar_propor;
 pub mod ouvinte;
 pub mod projecao;
 pub mod proxies_provedores;
@@ -877,6 +878,7 @@ pub fn montar_app(srv: Arc<Srv>, dominio: Option<Arc<nucleo::NucleoDominio>>) ->
         let _ = n.vinculo_colab.set(Arc::downgrade(&srv));
         let _ = n.vinculo_proxies.set(Arc::downgrade(&srv));
         let _ = n.vinculo_publicados.set(Arc::downgrade(&srv));
+        let _ = n.vinculo_operar_propor.set(Arc::downgrade(&srv));
     }
     let base = api::rotas(srv.clone());
     let porta = srv.clone();

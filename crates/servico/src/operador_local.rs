@@ -391,7 +391,7 @@ pub(crate) struct PessoaOperador {
     pub nome: String,
 }
 
-async fn exigir_admin_local(srv: &Srv, pessoa: &str) -> Result<PessoaOperador, ErroApi> {
+pub(crate) async fn exigir_admin_local(srv: &Srv, pessoa: &str) -> Result<PessoaOperador, ErroApi> {
     let conta: Option<(String, String, String, String)> = sqlx::query_as(
         "SELECT papel, escopo_acesso, estado, nome FROM auth_contas WHERE pessoa = ?1 LIMIT 1",
     )
@@ -790,7 +790,7 @@ async fn app_publicar(
 
 /// `app tarefas ligar|desligar --app <slug> [--tarefa <id>]`: os `app_timer` do app
 /// pelo pausar/ligar da tela (`c4_apps::tarefas_pelo_operador`).
-async fn app_tarefas(
+pub(crate) async fn app_tarefas(
     srv: &Arc<Srv>,
     p: &PessoaOperador,
     dados: &Value,
@@ -1060,7 +1060,7 @@ async fn duvida_descartar(
 /// `POST /api/v1/agenda/{rotinas,scripts}/{id}/rodar` pelo mesmo miolo
 /// (`c6_agenda::rodar_pelo_operador`). A rotina se acha pelo slug da pessoa do operador ou pelo
 /// id do item (que a rota aceita de qualquer pessoa quando quem pede administra).
-async fn rodar_item(
+pub(crate) async fn rodar_item(
     srv: &Arc<Srv>,
     p: &PessoaOperador,
     grupo: &str,
@@ -1101,7 +1101,7 @@ async fn rodar_item(
 /// de `POST /api/v1/agenda/rotinas/{id}/pausar|ligar` (`c6_agenda::pausar_ou_ligar_item_c6`), que
 /// muda o item do C6 e o espelho `rotinas_so` juntos. Rotina ainda do motor antigo: o mesmo
 /// caminho de `POST /api/orq/rotinas-so/{id}/alternar` (`rotinas_so.alternar`, que espelha no A6).
-async fn rotina_alternar(
+pub(crate) async fn rotina_alternar(
     srv: &Arc<Srv>,
     p: &PessoaOperador,
     slug: &str,
@@ -1457,7 +1457,11 @@ pub fn parsear_args(args: &[String]) -> Result<OpcoesOperar, String> {
                 op.dados.insert(n.replace('-', "_"), Value::Bool(val));
             }
             n => {
-                if n.is_empty() || !n.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+                if n.is_empty()
+                    || !n
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                {
                     return Err(format!("opção inválida: {flag}\n{USO_OPERAR}"));
                 }
                 if matches!(
