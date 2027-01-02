@@ -18,9 +18,12 @@ mod i2_comum;
 use std::time::{Duration, Instant};
 
 use i2_comum::{
-    Ambiente, TOK_ADM, TOK_BOB, TOK_SO_APPS, TOK_SVC, acao, bearer, origem, pedir, subir, subir_com,
+    Ambiente, TOK_ADM, TOK_ANA, TOK_BOB, TOK_SO_APPS, TOK_SVC, acao, bearer, origem, pedir, subir,
+    subir_com,
 };
 use serde_json::Value;
+use servico::config::{Papel, TipoAtor, Token};
+use servico::nucleo::estado::sha256_hex;
 
 const EXT: &str = "/api/v1/conexoes/navegadores/extensao";
 const WARP: &str = "/api/v1/conexoes/proxy/warp";
@@ -809,6 +812,389 @@ async fn i2n_disponibilidade_sem_segredo_e_consulta_invalida_400() {
     .await;
     assert_eq!(r.status, 400);
     assert_eq!(r.codigo(), "contrato.campo_invalido");
+}
+
+fn token_servico_gate(
+    tok: &str,
+    pessoa: &str,
+    nome: &str,
+    papel: Papel,
+    escopos: &[&str],
+) -> Token {
+    Token {
+        resumo: format!("sha256:{}", sha256_hex(tok)),
+        pessoa: pessoa.to_owned(),
+        nome: nome.to_owned(),
+        papel,
+        tipo_ator: TipoAtor::Servico,
+        escopos: escopos.iter().map(|e| (*e).to_owned()).collect(),
+    }
+}
+
+fn cab_gate(tok: &str) -> Vec<(&'static str, String)> {
+    vec![
+        bearer(tok),
+        ("Accept", "application/json".to_owned()),
+        ("User-Agent", "orquestrador-chrome-online-gate/1.0".to_owned()),
+    ]
+}
+
+#[tokio::test]
+async fn i2n_disponibilidade_servico_com_escopo_e_isolamento_s22() {
+    const SVC_BOB_GATE: &str = "tok-i2n-svc-bob-gate-0123456789abcdef";
+    const SVC_ANA_GATE: &str = "tok-i2n-svc-ana-gate-0123456789abcdef";
+    const SVC_ADM_GATE: &str = "tok-i2n-svc-adm-gate-0123456789abcdef";
+
+    let amb = subir_com(|cfg| {
+        cfg.token.extend([
+            token_servico_gate(
+                SVC_BOB_GATE,
+                "bob",
+                "agenda-scripts",
+                Papel::Usuario,
+                &[
+                    "avisos:emitir",
+                    "agentes:limites:ler",
+                    "navegadores:gate:ler",
+                ],
+            ),
+            token_servico_gate(
+                SVC_ANA_GATE,
+                "ana",
+                "agenda-ana",
+                Papel::Usuario,
+                &["navegadores:gate:ler"],
+            ),
+            token_servico_gate(
+                SVC_ADM_GATE,
+                "adm",
+                "agenda-adm",
+                Papel::Administrador,
+                &["navegadores:gate:ler"],
+            ),
+        ]);
+    })
+    .await;
+
+    // Sem sessão pareada: serviço escopado (sem Origin / X-Nucleo-Acao, como chrome-online-gate.mjs) recebe 200 offline.
+    let r = pedir(
+        amb.porta,
+        "GET",
+        &format!("{EXT}/disponibilidade?janela_s=90&versao_min=0.2.2"),
+        &cab_gate(SVC_BOB_GATE),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", corpo_txt(&r));
+    assert_eq!(r.h("cache-control"), Some("no-store"));
+    assert_eq!(r.h("x-content-type-options"), Some("nosniff"));
+    assert_eq!(r.json()["ok"], Value::Bool(true));
+    assert_eq!(r.json()["disponivel"], Value::Bool(false));
+    assert_eq!(r.json()["motivo"], Value::from("nenhuma sessão pareada"));
+    assert!(r.json().get("sessao").is_none());
+
+    // Pareia extensão do Bob e registra pulso com aba_ativa_url e aba_ativa_titulo privados.
+    let (sid, token_ext) = parear_extensao(&amb, TOK_BOB, "k-disp-svc", "Desktop Bob").await;
+    let r_poll = pedir(
+        amb.porta,
+        "POST",
+        &format!("{EXT}/poll"),
+        &ext(&token_ext),
+        Some(
+            r#"{"espera_ms":50,"versao":"0.3.0","abas_total":4,"aba_ativa_titulo":"Aba Privada Secreta","aba_ativa_url":"https://segredo.exemplo.invalid/privado"}"#,
+        ),
+    )
+    .await;
+    assert_eq!(r_poll.status, 200, "{}", corpo_txt(&r_poll));
+
+    // Serviço escopado do Bob vê a sessão online sem URL de aba nem segredo.
+    let r = pedir(
+        amb.porta,
+        "GET",
+        &format!("{EXT}/disponibilidade?janela_s=90&versao_min=0.2.2"),
+        &cab_gate(SVC_BOB_GATE),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", corpo_txt(&r));
+    let txt = corpo_txt(&r);
+    let v = r.json();
+    assert_eq!(v["ok"], Value::Bool(true));
+    assert_eq!(v["disponivel"], Value::Bool(true));
+    assert_eq!(v["motivo"], Value::from("ok"));
+    assert_eq!(v["sessao"]["id"], Value::from(sid));
+    assert_eq!(v["sessao"]["slug"], Value::from("desktop-bob"));
+    assert_eq!(v["sessao"]["versao"], Value::from("0.3.0"));
+    assert_eq!(v["sessao"]["estado"], Value::from("ativo"));
+    assert_eq!(v["sessao"]["abas_total"], Value::from(4));
+    assert!(v["sessao"]["visto_ha_s"].as_u64().is_some());
+    for proibido in [
+        token_ext.as_str(),
+        SVC_BOB_GATE,
+        "token_hash",
+        "token_dica",
+        "aba_ativa_url",
+        "aba_ativa_titulo",
+        "segredo.exemplo.invalid",
+        "Aba Privada Secreta",
+    ] {
+        assert!(!txt.contains(proibido), "vazou {proibido:?} em {txt}");
+    }
+
+    // Versão mínima acima da extensão -> 200 com disponivel=false e motivo "versão insuficiente".
+    let r = pedir(
+        amb.porta,
+        "GET",
+        &format!("{EXT}/disponibilidade?slug=desktop-bob&janela_s=90&versao_min=9.9.9"),
+        &cab_gate(SVC_BOB_GATE),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", corpo_txt(&r));
+    assert_eq!(r.json()["disponivel"], Value::Bool(false));
+    assert_eq!(r.json()["motivo"], Value::from("versão insuficiente"));
+
+    // S-22: serviço escopado de outro titular (inclusive com papel administrador) nunca enxerga a sessão do Bob.
+    for tok_outro in [SVC_ANA_GATE, SVC_ADM_GATE] {
+        for qs in [
+            "",
+            "?slug=desktop-bob",
+            "?pessoa=bob&slug=desktop-bob&janela_s=90",
+        ] {
+            let r = pedir(
+                amb.porta,
+                "GET",
+                &format!("{EXT}/disponibilidade{qs}"),
+                &cab_gate(tok_outro),
+                None,
+            )
+            .await;
+            assert_eq!(r.status, 200, "{qs}: {}", corpo_txt(&r));
+            let txt_outro = corpo_txt(&r);
+            assert_eq!(r.json()["disponivel"], Value::Bool(false));
+            assert_eq!(r.json()["motivo"], Value::from("nenhuma sessão pareada"));
+            assert!(r.json().get("sessao").is_none());
+            assert!(!txt_outro.contains("desktop-bob"), "{txt_outro}");
+            assert!(!txt_outro.contains("Desktop Bob"), "{txt_outro}");
+        }
+    }
+
+    // Extensão pausada -> 200 com disponivel=false e motivo "extensão pausada".
+    let r_pausa = pedir(
+        amb.porta,
+        "PATCH",
+        &format!("{EXT}/sessoes/{sid}"),
+        &[bearer(TOK_BOB), origem(), acao()],
+        Some(r#"{"estado":"pausado"}"#),
+    )
+    .await;
+    assert_eq!(r_pausa.status, 200, "{}", corpo_txt(&r_pausa));
+    let r = pedir(
+        amb.porta,
+        "GET",
+        &format!("{EXT}/disponibilidade?janela_s=90&versao_min=0.2.2"),
+        &cab_gate(SVC_BOB_GATE),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", corpo_txt(&r));
+    assert_eq!(r.json()["disponivel"], Value::Bool(false));
+    assert_eq!(r.json()["motivo"], Value::from("extensão pausada"));
+
+    // Escopo navegadores:gate:ler NUNCA abre outras rotas C7 (nem para token com papel administrador).
+    for tok_svc in [SVC_BOB_GATE, SVC_ADM_GATE] {
+        for (metodo, caminho, corpo) in [
+            ("GET", format!("{EXT}/sessoes"), None),
+            ("GET", format!("{EXT}/pacote.zip"), None),
+            (
+                "GET",
+                "/api/v1/conexoes/navegadores/obscura/estado".to_owned(),
+                None,
+            ),
+            ("GET", format!("{WARP}/estado"), None),
+            ("GET", format!("{NUVEM}/sessoes"), None),
+            ("POST", format!("{EXT}/pareamentos"), Some("{}")),
+            (
+                "POST",
+                format!("{EXT}/comandos"),
+                Some(r#"{"acao":"listar_abas"}"#),
+            ),
+        ] {
+            let mut cab = vec![bearer(tok_svc), origem()];
+            if metodo == "POST" {
+                cab.push(acao());
+                cab.push(chave("k-svc-bloqueado"));
+            }
+            let r = pedir(amb.porta, metodo, &caminho, &cab, corpo).await;
+            assert_eq!(r.status, 403, "{metodo} {caminho}: {}", corpo_txt(&r));
+        }
+    }
+}
+
+#[tokio::test]
+async fn i2n_disponibilidade_servico_fail_closed_escopo_e_conta() {
+    const SVC_BOB_SEM_GATE: &str = "tok-i2n-svc-bob-sem-gate-0123456789ab";
+    const SVC_BOB_CURINGA: &str = "tok-i2n-svc-bob-curinga-0123456789abc";
+    const SVC_BOB_CAIXA: &str = "tok-i2n-svc-bob-caixa-0123456789abcde";
+    const SVC_SO_APPS_GATE: &str = "tok-i2n-svc-soapps-gate-0123456789abc";
+    const SVC_FANTASMA_GATE: &str = "tok-i2n-svc-fantasma-0123456789abcdef";
+    const SVC_ANA_GATE: &str = "tok-i2n-svc-ana-susp-0123456789abcdef";
+
+    let amb = subir_com(|cfg| {
+        cfg.token.extend([
+            token_servico_gate(
+                SVC_BOB_SEM_GATE,
+                "bob",
+                "agenda-sem-gate",
+                Papel::Usuario,
+                &["avisos:emitir", "agentes:limites:ler"],
+            ),
+            token_servico_gate(
+                SVC_BOB_CURINGA,
+                "bob",
+                "agenda-curinga",
+                Papel::Usuario,
+                &["navegadores:gate:*"],
+            ),
+            token_servico_gate(
+                SVC_BOB_CAIXA,
+                "bob",
+                "agenda-caixa",
+                Papel::Usuario,
+                &["NAVEGADORES:GATE:LER"],
+            ),
+            token_servico_gate(
+                SVC_SO_APPS_GATE,
+                "soapps",
+                "agenda-soapps",
+                Papel::Usuario,
+                &["navegadores:gate:ler"],
+            ),
+            token_servico_gate(
+                SVC_FANTASMA_GATE,
+                "fantasma",
+                "agenda-fantasma",
+                Papel::Usuario,
+                &["navegadores:gate:ler"],
+            ),
+            token_servico_gate(
+                SVC_ANA_GATE,
+                "ana",
+                "agenda-ana-susp",
+                Papel::Usuario,
+                &["navegadores:gate:ler"],
+            ),
+        ]);
+    })
+    .await;
+
+    // Serviço sem o escopo exato `navegadores:gate:ler` -> 403 (antes de validar query string).
+    for tok in [TOK_SVC, SVC_BOB_SEM_GATE, SVC_BOB_CURINGA, SVC_BOB_CAIXA] {
+        let r = pedir(
+            amb.porta,
+            "GET",
+            &format!("{EXT}/disponibilidade?janela_s=abc"),
+            &cab_gate(tok),
+            None,
+        )
+        .await;
+        assert_eq!(r.status, 403, "{tok}: {}", corpo_txt(&r));
+        assert_eq!(r.codigo(), "acesso.proibido");
+    }
+
+    // Serviço de conta `so_apps` -> 403 acesso.somente_apps.
+    let r = pedir(
+        amb.porta,
+        "GET",
+        &format!("{EXT}/disponibilidade"),
+        &cab_gate(SVC_SO_APPS_GATE),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", corpo_txt(&r));
+    assert_eq!(r.codigo(), "acesso.somente_apps");
+
+    // Serviço de conta ausente em `auth_contas` -> 403 acesso.proibido.
+    let r = pedir(
+        amb.porta,
+        "GET",
+        &format!("{EXT}/disponibilidade"),
+        &cab_gate(SVC_FANTASMA_GATE),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 403, "{}", corpo_txt(&r));
+    assert_eq!(r.codigo(), "acesso.proibido");
+
+    // Conta suspensa -> bloqueia tanto serviço escopado quanto sessão humana.
+    sqlx::query(
+        "UPDATE auth_contas SET estado = 'suspensa', desativado_em = 1798900000000 WHERE pessoa = 'ana'",
+    )
+    .execute(amb.srv.banco.pool_nucleo())
+    .await
+    .unwrap();
+    let r_svc = pedir(
+        amb.porta,
+        "GET",
+        &format!("{EXT}/disponibilidade"),
+        &cab_gate(SVC_ANA_GATE),
+        None,
+    )
+    .await;
+    assert_eq!(r_svc.status, 403, "{}", corpo_txt(&r_svc));
+    assert_eq!(r_svc.codigo(), "acesso.proibido");
+    let r_hum = pedir(
+        amb.porta,
+        "GET",
+        &format!("{EXT}/disponibilidade"),
+        &leitura(TOK_ANA),
+        None,
+    )
+    .await;
+    assert_eq!(r_hum.status, 403, "{}", corpo_txt(&r_hum));
+    assert_eq!(r_hum.codigo(), "acesso.proibido");
+
+    // CM-18: token em query string sempre recusa com 401 mesmo com header Bearer válido.
+    let r_url = pedir(
+        amb.porta,
+        "GET",
+        &format!("{EXT}/disponibilidade?token=qualquer"),
+        &cab_gate(SVC_ANA_GATE),
+        None,
+    )
+    .await;
+    assert_eq!(r_url.status, 401, "{}", corpo_txt(&r_url));
+    assert_eq!(r_url.codigo(), "acesso.nao_autenticado");
+
+    // Auditoria registra recusas de serviço sem vazar o segredo do token.
+    let aud: Vec<Value> = amb
+        .srv
+        .banco
+        .auditoria()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e["tipo"] == "extensao.disponibilidade.servico_recusado")
+        .collect();
+    assert!(aud.iter().any(|e| e["motivo"] == "sem_escopo"), "{aud:?}");
+    assert!(
+        aud.iter()
+            .any(|e| e["pessoa"] == "soapps" && e["motivo"] == "conta_dona_so_apps"),
+        "{aud:?}"
+    );
+    assert!(
+        aud.iter()
+            .any(|e| e["pessoa"] == "ana" && e["motivo"] == "conta_dona_inativa"),
+        "{aud:?}"
+    );
+    let aud_txt = serde_json::to_string(&aud).unwrap();
+    for segredo in [
+        SVC_BOB_SEM_GATE,
+        SVC_SO_APPS_GATE,
+        SVC_FANTASMA_GATE,
+        SVC_ANA_GATE,
+    ] {
+        assert!(!aud_txt.contains(segredo), "token vazou na auditoria");
+    }
 }
 
 /// O `nucleo_estado.rs` embute a extensão Chrome compilada junto com o binário `servico`:

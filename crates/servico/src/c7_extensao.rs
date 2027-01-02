@@ -189,7 +189,9 @@ use zeroize::Zeroizing;
 
 use crate::Srv;
 use crate::api::ErroApi;
-use crate::c7_conexoes::{conflito_idempotencia, e7, json_corpo_mudo, quem, quem_mutacao};
+use crate::c7_conexoes::{
+    conflito_idempotencia, e7, json_corpo_mudo, quem, quem_gate_extensao, quem_mutacao,
+};
 use crate::i2_comum::{
     agora_ms, chave_idempotencia, com_idempotencia, erro_nao_ligado, exigir_chave_idempotencia,
     exigir_nivel3, resumo_corpo_idempotencia,
@@ -950,14 +952,15 @@ struct QueryDisponibilidade {
     versao_min: Option<String>,
 }
 
-/// `GET …/extensao/disponibilidade`: gate C7-24 da própria pessoa (sem URL de aba nem segredo).
+/// `GET …/extensao/disponibilidade`: gate C7-24 do titular (sessão humana completa ou credencial
+/// de serviço `Bearer` com escopo `navegadores:gate:ler`, sem URL de aba nem segredo).
 async fn disponibilidade(
     State(srv): State<Arc<Srv>>,
     Extension(ident): Extension<Identidade>,
     Extension(cred): Extension<Credencial>,
     Query(f): Query<QueryDisponibilidade>,
 ) -> Res {
-    let q = quem(&srv, &ident, &cred).await?;
+    let titular = quem_gate_extensao(&srv, &ident, &cred).await?;
     let slug = texto_consulta(f.slug.as_deref(), "slug", 64)?;
     let versao_min = texto_consulta(f.versao_min.as_deref(), "versao_min", 32)?;
     let janela_s = match f.janela_s.as_deref().map(str::trim) {
@@ -967,10 +970,15 @@ async fn disponibilidade(
                 .map_err(|_| campo_invalido("janela_s inválida."))?,
         ),
     };
-    let r = q
+    let r = titular
         .nucleo
         .chrome
-        .disponibilidade(q.email(), slug.as_deref(), janela_s, versao_min.as_deref())
+        .disponibilidade(
+            &titular.email,
+            slug.as_deref(),
+            janela_s,
+            versao_min.as_deref(),
+        )
         .await
         .map_err(er)?;
     let corpo = serde_json::to_value(&r)
