@@ -327,3 +327,132 @@ async fn fluxo_completo_7_acoes_idempotencia_e_reflexo_na_lista() {
     .unwrap();
     assert!(audit_qtd >= 9, "esperava >= 9 registros de auditoria, veio {audit_qtd}");
 }
+
+#[tokio::test]
+async fn idempotencia_separa_area_na_query_e_espera_leo_nao_ressuscita() {
+    let slot_outra = std::sync::Arc::new(std::sync::Mutex::new(std::path::PathBuf::new()));
+    let slot_cl = std::sync::Arc::clone(&slot_outra);
+    let amb = subir_com(move |cfg| {
+        let base = cfg.raiz_areas.clone().unwrap();
+        let raiz_outra = base.join("outra");
+        fs::create_dir_all(&raiz_outra).unwrap();
+        let raiz_outra = fs::canonicalize(&raiz_outra).unwrap();
+        *slot_cl.lock().unwrap() = raiz_outra.clone();
+        cfg.area.push(servico::config::AreaConfig {
+            id: "outra".to_owned(),
+            nome: "Outra".to_owned(),
+            descricao: String::new(),
+            caminho: raiz_outra,
+            cor: "verde".to_owned(),
+            arquivada: false,
+            membros: vec!["adm".to_owned()],
+        });
+    })
+    .await;
+    let raiz_outra = slot_outra.lock().unwrap().clone();
+
+    let id = "mesmo-id-duas-areas-20270102";
+    let hist_espera = || {
+        json!({
+            "historico": [{
+                "quando": "2027-01-02T01:00:00.000Z",
+                "evento": "nota",
+                "por": "chefe",
+                "nota": "espera-leo: sim — precisa aval"
+            }]
+        })
+    };
+    escrever_task(&amb.raiz_trabalho, "prontas", id, hist_espera());
+    escrever_task(&raiz_outra, "prontas", id, json!({}));
+
+    let corpo = json!({ "acao": "concluir" }).to_string();
+    let chave = "chave-area-query-20270102";
+
+    // 1) ?area=trabalho com Idempotency-Key -> 200 na área trabalho
+    let r1 = pedir(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/agenda/tarefas/{id}/acao?area=trabalho"),
+        &mutacao_idem(TOK_ADM, chave),
+        Some(&corpo),
+    )
+    .await;
+    assert_eq!(r1.status, 200, "trabalho: {:?}", r1.json());
+    assert_eq!(r1.json()["area"], "trabalho");
+    let pid1 = r1.json()["pedido_id"].as_str().unwrap().to_owned();
+
+    // 2) Replay exato em ?area=trabalho -> 200 com mesmo pedido_id
+    let r2 = pedir(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/agenda/tarefas/{id}/acao?area=trabalho"),
+        &mutacao_idem(TOK_ADM, chave),
+        Some(&corpo),
+    )
+    .await;
+    assert_eq!(r2.status, 200, "replay trabalho: {:?}", r2.json());
+    assert_eq!(r2.json()["pedido_id"].as_str(), Some(pid1.as_str()));
+
+    // 3) Mesma Idempotency-Key e mesmo corpo, mas ?area=outra -> 409 (não devolve replay de trabalho)
+    let r3 = pedir(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/agenda/tarefas/{id}/acao?area=outra"),
+        &mutacao_idem(TOK_ADM, chave),
+        Some(&corpo),
+    )
+    .await;
+    assert_eq!(r3.status, 409, "esperava 409 em ?area=outra: {:?}", r3.json());
+    assert!(
+        raiz_outra
+            .join("operacao/tarefas/prontas")
+            .join(id)
+            .join("task.json")
+            .exists(),
+        "tarefa em outra não pode ter sido alterada no 409"
+    );
+
+    // 4) Nova chave em ?area=outra -> 200 na área outra
+    let r4 = pedir(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/agenda/tarefas/{id}/acao?area=outra"),
+        &mutacao_idem(TOK_ADM, "chave-area-outra-20270102"),
+        Some(&corpo),
+    )
+    .await;
+    assert_eq!(r4.status, 200, "outra nova chave: {:?}", r4.json());
+    assert_eq!(r4.json()["area"], "outra");
+
+    // 5) Reabrir a tarefa de trabalho (que tinha espera-leo: sim antes de concluir) não ressuscita espera
+    let r_reab = pedir(
+        amb.porta,
+        "POST",
+        &format!("/api/v1/agenda/tarefas/{id}/acao?area=trabalho"),
+        &mutacao(TOK_ADM),
+        Some(&json!({ "acao": "reabrir" }).to_string()),
+    )
+    .await;
+    assert_eq!(r_reab.status, 200, "reabrir: {:?}", r_reab.json());
+    let r_lista = pedir(
+        amb.porta,
+        "GET",
+        "/api/orq/tarefas?area=trabalho",
+        &[bearer(TOK_ADM), origem()],
+        None,
+    )
+    .await;
+    assert_eq!(r_lista.status, 200);
+    let tarefa_reab = r_lista.json()["tarefas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"].as_str() == Some(id))
+        .cloned()
+        .expect("tarefa reaberta precisa aparecer em GET /api/orq/tarefas");
+    assert_eq!(
+        tarefa_reab["espera"],
+        json!(false),
+        "reabrir não pode ressuscitar espera-leo: {tarefa_reab}"
+    );
+}

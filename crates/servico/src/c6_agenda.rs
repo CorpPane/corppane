@@ -3214,37 +3214,221 @@ struct CorpoAcaoTarefaV1 {
     para: Option<String>,
 }
 
-/// Atualiza `pendencias.md` em segundo plano se a área tiver `scripts/pendencias.mjs` real.
+#[derive(Default)]
+struct EstadoFilaPendencias {
+    rodando: bool,
+    pendente: bool,
+}
+
+#[derive(Default)]
+struct FilaPendenciasArea {
+    estado: std::sync::Mutex<EstadoFilaPendencias>,
+}
+
+impl FilaPendenciasArea {
+    /// Marca que uma nova atualização de `pendencias.md` é necessária.
+    /// Retorna `true` somente para o chamador que deve subir o worker serializado da área.
+    fn pedir(&self) -> bool {
+        let mut st = self
+            .estado
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.pendente = true;
+        if st.rodando {
+            return false;
+        }
+        st.rodando = true;
+        st.pendente = false;
+        true
+    }
+
+    /// Ao final de uma passada: se chegou novo pedido durante a execução e `continuar` é `true`,
+    /// consome `pendente` e retorna `true` para rodar mais uma passada; senão encerra o worker.
+    fn concluir_passada(&self, continuar: bool) -> bool {
+        let mut st = self
+            .estado
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if continuar && st.pendente {
+            st.pendente = false;
+            return true;
+        }
+        st.rodando = false;
+        st.pendente = false;
+        false
+    }
+
+    fn tem_pendente(&self) -> bool {
+        self.estado
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pendente
+    }
+
+    fn soltar_em_abandono(&self) {
+        let mut st = self
+            .estado
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.rodando = false;
+        st.pendente = false;
+    }
+}
+
+struct GuardaFilaPendencias {
+    fila: Arc<FilaPendenciasArea>,
+    ativo: bool,
+}
+
+impl GuardaFilaPendencias {
+    fn nova(fila: Arc<FilaPendenciasArea>) -> Self {
+        Self { fila, ativo: true }
+    }
+
+    fn concluir(&mut self, continuar: bool) -> bool {
+        let mais = self.fila.concluir_passada(continuar);
+        if !mais {
+            self.ativo = false;
+        }
+        mais
+    }
+}
+
+impl Drop for GuardaFilaPendencias {
+    fn drop(&mut self) {
+        if self.ativo {
+            self.fila.soltar_em_abandono();
+        }
+    }
+}
+
+static FILAS_PENDENCIAS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<std::path::PathBuf, Arc<FilaPendenciasArea>>>,
+> = std::sync::OnceLock::new();
+
+fn fila_pendencias_da_area(caminho_area: &str) -> Arc<FilaPendenciasArea> {
+    let chave = std::path::PathBuf::from(caminho_area.trim_end_matches('/'));
+    let mapa = FILAS_PENDENCIAS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let mut g = mapa
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if g.len() > 256 {
+        g.retain(|_, v| {
+            Arc::strong_count(v) > 1
+                || v.estado
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .rodando
+        });
+    }
+    g.entry(chave)
+        .or_insert_with(|| Arc::new(FilaPendenciasArea::default()))
+        .clone()
+}
+
+async fn drenar_fila_pendencias<F, Fut>(
+    fila: Arc<FilaPendenciasArea>,
+    pode_continuar: impl Fn() -> bool,
+    mut executar: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mut guarda = GuardaFilaPendencias::nova(fila);
+    loop {
+        if !pode_continuar() {
+            let _ = guarda.concluir(false);
+            return;
+        }
+        executar().await;
+        if !guarda.concluir(pode_continuar()) {
+            return;
+        }
+    }
+}
+
+/// Atualiza `pendencias.md` em segundo plano, serializado por área e coalescendo rajadas.
+/// Sem `kill_on_drop(true)` para não interromper o `finally { unlinkSync('pendencias.md.lock') }`
+/// durante shutdown ou timeout curto.
 fn disparar_pendencias_area(srv: &Arc<Srv>, caminho_area: String) {
     if cfg!(test) {
         return;
     }
+    let dir = std::path::PathBuf::from(&caminho_area);
+    let fila = fila_pendencias_da_area(&caminho_area);
+    if !fila.pedir() {
+        return;
+    }
     let srv_w = Arc::downgrade(srv);
     tokio::spawn(async move {
-        let Some(srv) = srv_w.upgrade() else {
-            return;
+        let srv_w_cont = srv_w.clone();
+        let pode_continuar = move || {
+            srv_w_cont
+                .upgrade()
+                .is_some_and(|s| !s.desligando.load(std::sync::atomic::Ordering::Relaxed))
         };
-        if srv.desligando.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
-        }
-        let dir = std::path::PathBuf::from(&caminho_area);
-        let script = dir.join("scripts").join("pendencias.mjs");
-        let eh_arquivo = std::fs::symlink_metadata(&script)
-            .map(|m| !m.file_type().is_symlink() && m.is_file())
-            .unwrap_or(false);
-        if !eh_arquivo {
-            return;
-        }
-        let mut c = tokio::process::Command::new("node");
-        c.arg(&script)
-            .current_dir(&dir)
-            .env_remove("TAREFAS_AGORA")
-            .env_remove("NODE_OPTIONS")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), c.status()).await;
+        let fila_obs = Arc::clone(&fila);
+        drenar_fila_pendencias(fila, pode_continuar, move || {
+            let dir_c = dir.clone();
+            let srv_w_c = srv_w.clone();
+            let fila_c = Arc::clone(&fila_obs);
+            async move {
+                let script = dir_c.join("scripts").join("pendencias.mjs");
+                let eh_arquivo = tokio::fs::symlink_metadata(&script)
+                    .await
+                    .map(|m| !m.file_type().is_symlink() && m.is_file())
+                    .unwrap_or(false);
+                if !eh_arquivo {
+                    return;
+                }
+                for tentativa in 0..2 {
+                    let mut c = tokio::process::Command::new("node");
+                    c.arg(&script)
+                        .current_dir(&dir_c)
+                        .env_remove("TAREFAS_AGORA")
+                        .env_remove("NODE_OPTIONS")
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .kill_on_drop(false);
+                    let Ok(mut filho) = c.spawn() else {
+                        return;
+                    };
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(60),
+                        filho.wait(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(st)) if st.success() => return,
+                        Ok(Ok(_)) => {
+                            // Se outra mutação chegou durante a leitura, o loop da fila já vai
+                            // rodar outra passada imediatamente. Caso tenha sido alteração externa
+                            // (ex.: CLI concorrente), repete uma vez após curta espera.
+                            let desligando = srv_w_c.upgrade().is_none_or(|s| {
+                                s.desligando.load(std::sync::atomic::Ordering::Relaxed)
+                            });
+                            if tentativa == 0 && !desligando && !fila_c.tem_pendente() {
+                                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                                continue;
+                            }
+                            return;
+                        }
+                        Ok(Err(_)) => return,
+                        Err(_) => {
+                            crate::util::registrar(&format!(
+                                "tarefas: pendencias.mjs excedeu 60 s em {}; encerrando processo",
+                                dir_c.display()
+                            ));
+                            let _ = filho.kill().await;
+                            let _ = filho.wait().await;
+                            return;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
     });
 }
 
@@ -3335,7 +3519,11 @@ async fn acao_tarefa(
         para: ent.para,
     };
     if let Some(chave) = chave_idempotencia(&headers)? {
-        let resumo = resumo_corpo_idempotencia(&srv, &corpo[..])?;
+        let mut canon = Vec::with_capacity(area.id.len() + 1 + corpo.len());
+        canon.extend_from_slice(area.id.as_bytes());
+        canon.push(0);
+        canon.extend_from_slice(&corpo[..]);
+        let resumo = resumo_corpo_idempotencia(&srv, &canon)?;
         let rota = format!("/api/v1/agenda/tarefas/{id}/acao");
         let (srv_r, quem_r, area_r, id_r) = (&srv, &quem, &area, &id);
         return com_idempotencia(
@@ -3470,5 +3658,51 @@ mod testes {
         assert!(parsear_cursor_execucao("abc:agexec_log_0001").is_err());
         assert!(parsear_cursor_execucao("1700000000:").is_err());
         assert!(parsear_cursor_execucao("1700000000:a b").is_err());
+    }
+
+    #[tokio::test]
+    async fn fila_pendencias_serializa_e_coalesce_por_area() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fila = Arc::new(super::FilaPendenciasArea::default());
+        let ativas = Arc::new(AtomicUsize::new(0));
+        let pico_concorrencia = Arc::new(AtomicUsize::new(0));
+        let total_execucoes = Arc::new(AtomicUsize::new(0));
+
+        // 5 pedidos simultâneos: apenas o primeiro sobe o worker; os outros 4 marcam pendente e
+        // coalescem em no máximo 2 passadas sequenciais (nunca em paralelo).
+        assert!(fila.pedir());
+        for _ in 0..4 {
+            assert!(!fila.pedir());
+        }
+
+        let f_cl = Arc::clone(&fila);
+        let at_cl = Arc::clone(&ativas);
+        let pico_cl = Arc::clone(&pico_concorrencia);
+        let tot_cl = Arc::clone(&total_execucoes);
+        super::drenar_fila_pendencias(
+            f_cl,
+            || true,
+            move || {
+                let at = Arc::clone(&at_cl);
+                let pico = Arc::clone(&pico_cl);
+                let tot = Arc::clone(&tot_cl);
+                async move {
+                    let cur = at.fetch_add(1, Ordering::SeqCst) + 1;
+                    pico.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    tot.fetch_add(1, Ordering::SeqCst);
+                    at.fetch_sub(1, Ordering::SeqCst);
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(pico_concorrencia.load(Ordering::SeqCst), 1);
+        assert_eq!(total_execucoes.load(Ordering::SeqCst), 2);
+        // Após encerrar o dreno, novo pedido volta a iniciar normalmente.
+        assert!(fila.pedir());
+        assert!(!fila.concluir_passada(true));
     }
 }
