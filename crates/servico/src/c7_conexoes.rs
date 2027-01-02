@@ -151,8 +151,8 @@ use crate::api::ErroApi;
 use crate::autenticacao::Ator;
 use crate::config::Papel;
 use crate::i2_comum::{
-    agora_ms, erro_c7, erro_nao_ligado, exigir_acao, exigir_chave_idempotencia, exigir_humano,
-    json_corpo,
+    agora_ms, erro_c7, erro_nao_ligado, exigir_acao, exigir_ator, exigir_chave_idempotencia,
+    exigir_humano, json_corpo,
 };
 use crate::i2_manutencao::cutucar_dreno;
 use crate::nucleo::NucleoDominio;
@@ -568,6 +568,14 @@ impl Quem<'_> {
     }
 }
 
+/// Escopo explícito exigido de credencial de serviço (`[[token]]`, `Authorization: Bearer`)
+/// para consultar o gate de disponibilidade da extensão Chrome (`CADERNO-7`, `C7-04`/`C7-24.1`).
+pub const ESCOPO_NAVEGADORES_GATE_LER: &str = "navegadores:gate:ler";
+
+/// Teto por minuto de recusas auditadas por conta dona no gate de disponibilidade por serviço.
+/// Limita a escrita em auditoria (`eventos.db`) sem impor taxa às consultas válidas (`TC7-34`).
+const AUDITORIA_RECUSAS_GATE_POR_MINUTO: usize = 30;
+
 /// Pessoa autenticada, conta `completo` e o `AtorC7` montado da identidade, da credencial e de
 /// `auth_contas` (só leitura). O repositório reconfere a conta dentro de cada transação.
 ///
@@ -580,14 +588,14 @@ pub(crate) async fn quem<'a>(
     cred: &Credencial,
 ) -> Result<Quem<'a>, ErroApi> {
     let (ator, nucleo) = exigir_humano(srv, ident)?;
-    let conta: Option<(String, String, i64)> = sqlx::query_as(
-        "SELECT email, escopo_acesso, totp_ativo FROM auth_contas WHERE pessoa = ?1",
+    let conta: Option<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT email, escopo_acesso, estado, totp_ativo FROM auth_contas WHERE pessoa = ?1",
     )
     .bind(&ator.pessoa)
     .fetch_optional(srv.banco.pool_nucleo())
     .await
     .map_err(|e| ErroApi::interno(&format!("c7_conexoes: consultar conta: {e}")))?;
-    let Some((email, escopo, totp_ativo)) = conta else {
+    let Some((email, escopo, estado, totp_ativo)) = conta else {
         return Err(ErroApi::novo(
             401,
             "acesso.nao_autenticado",
@@ -595,6 +603,9 @@ pub(crate) async fn quem<'a>(
             false,
         ));
     };
+    if estado != "ativa" {
+        return Err(ErroApi::proibido("Conta inativa ou suspensa."));
+    }
     if escopo != "completo" {
         return Err(ErroApi::novo(
             403,
@@ -626,6 +637,132 @@ pub(crate) async fn quem<'a>(
         dois_passos_ok: totp_ativo == 0,
     };
     Ok(Quem { ator, a7, nucleo })
+}
+
+/// Titular autorizado para `GET /api/v1/conexoes/navegadores/extensao/disponibilidade`
+/// (`C7-04`, `C7-24.1`, `S-22`): sessão humana completa ou credencial de serviço configurada
+/// (`Authorization: Bearer`) com escopo explícito `navegadores:gate:ler`.
+pub(crate) struct TitularGateExtensao<'a> {
+    pub(crate) email: String,
+    pub(crate) nucleo: &'a Arc<NucleoDominio>,
+}
+
+/// Motivo fechado de recusa (`403`) para credencial de serviço no gate da extensão.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecusaGateServico {
+    CredencialNaoAceita,
+    SemEscopo,
+    ContaDonaInativa,
+    ContaDonaSoApps,
+}
+
+impl RecusaGateServico {
+    const fn motivo(self) -> &'static str {
+        match self {
+            Self::CredencialNaoAceita => "credencial_nao_aceita",
+            Self::SemEscopo => "sem_escopo",
+            Self::ContaDonaInativa => "conta_dona_inativa",
+            Self::ContaDonaSoApps => "conta_dona_so_apps",
+        }
+    }
+
+    fn erro(self) -> ErroApi {
+        match self {
+            Self::CredencialNaoAceita => ErroApi::proibido(
+                "Só token de serviço da configuração, por Authorization: Bearer, consulta o gate da extensão.",
+            ),
+            Self::SemEscopo => {
+                ErroApi::proibido("Credencial de serviço sem o escopo navegadores:gate:ler.")
+            }
+            Self::ContaDonaInativa => {
+                ErroApi::proibido("A conta dona do token de serviço não está ativa.")
+            }
+            Self::ContaDonaSoApps => ErroApi::novo(
+                403,
+                "acesso.somente_apps",
+                "Contas com escopo so_apps não usam navegadores, a extensão, a nuvem nem os proxies.",
+                false,
+            ),
+        }
+    }
+}
+
+/// Só token de serviço da configuração (`Authorization: Bearer`, sem sessão web nem escopo de
+/// aparelho) com o escopo exato `navegadores:gate:ler` pode consultar o gate da extensão.
+fn credencial_de_servico_gate(ator: &Ator, cred: &Credencial) -> Result<(), RecusaGateServico> {
+    if cred.modo != "bearer" || cred.escopo_aparelho.is_some() || cred.sessao_web.is_some() {
+        return Err(RecusaGateServico::CredencialNaoAceita);
+    }
+    if !ator.tem_escopo(ESCOPO_NAVEGADORES_GATE_LER) {
+        return Err(RecusaGateServico::SemEscopo);
+    }
+    Ok(())
+}
+
+/// Conta dona do token de serviço (`email`, `escopo_acesso`, `estado` em `auth_contas`): precisa
+/// existir, estar `ativa`, com `escopo_acesso == "completo"` e e-mail não vazio.
+fn conta_dona_gate(conta: Option<(&str, &str, &str)>) -> Result<String, RecusaGateServico> {
+    match conta {
+        Some((email, "completo", "ativa")) if !email.trim().is_empty() => Ok(email.to_owned()),
+        Some((_, escopo, "ativa")) if escopo != "completo" => {
+            Err(RecusaGateServico::ContaDonaSoApps)
+        }
+        _ => Err(RecusaGateServico::ContaDonaInativa),
+    }
+}
+
+/// Autorização fechada de `GET /api/v1/conexoes/navegadores/extensao/disponibilidade`
+/// (`C7-04`, `C7-24.1`, `S-22`):
+/// - pessoa autenticada: mesma cadeia de [`quem`] (`ativa` + `completo`), restrita às próprias
+///   sessões;
+/// - serviço: apenas `[[token]]` via `Authorization: Bearer` com escopo explícito
+///   `navegadores:gate:ler`, vinculado estritamente à conta dona (`[[token]].pessoa`, `ativa` e
+///   `completo`). Papel `administrador` no token nunca amplia o acesso para outros titulares.
+pub(crate) async fn quem_gate_extensao<'a>(
+    srv: &'a Srv,
+    ident: &Identidade,
+    cred: &Credencial,
+) -> Result<TitularGateExtensao<'a>, ErroApi> {
+    let (ator, nucleo) = exigir_ator(srv, ident)?;
+    if ator.humano() {
+        let q = quem(srv, ident, cred).await?;
+        return Ok(TitularGateExtensao {
+            email: q.a7.email,
+            nucleo: q.nucleo,
+        });
+    }
+    let recusar = |r: RecusaGateServico| {
+        if srv.taxa.contar(
+            &ator.pessoa,
+            "extensao_gate_recusa",
+            AUDITORIA_RECUSAS_GATE_POR_MINUTO,
+        ) {
+            srv.banco.auditar(json!({
+                "tipo": "extensao.disponibilidade.servico_recusado",
+                "pessoa": ator.pessoa,
+                "token": ator.nome,
+                "motivo": r.motivo(),
+            }));
+        }
+        r.erro()
+    };
+    if let Err(r) = credencial_de_servico_gate(&ator, cred) {
+        return Err(recusar(r));
+    }
+    let conta: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT email, escopo_acesso, estado FROM auth_contas WHERE pessoa = ?1 LIMIT 1",
+    )
+    .bind(&ator.pessoa)
+    .fetch_optional(srv.banco.pool_nucleo())
+    .await
+    .map_err(|e| ErroApi::interno(&format!("c7_conexoes: consultar conta do gate: {e}")))?;
+    let email = conta_dona_gate(
+        conta
+            .as_ref()
+            .map(|(em, esc, est)| (em.as_str(), esc.as_str(), est.as_str())),
+    )
+    .map_err(recusar)?;
+    Ok(TitularGateExtensao { email, nucleo })
 }
 
 /// Mutação: pessoa + `X-Nucleo-Acao: 1` (nessa ordem: sem login, `401`).
@@ -2160,4 +2297,128 @@ async fn remover_rota(
         StatusCode::OK,
         json!({ "ok": true, "id": dominio }),
     ))
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use crate::config::TipoAtor;
+
+    fn ator_servico(escopos: &[&str]) -> Ator {
+        Ator {
+            pessoa: "ana".to_owned(),
+            nome: "agenda-scripts".to_owned(),
+            papel: Papel::Usuario,
+            tipo_ator: TipoAtor::Servico,
+            escopos: escopos.iter().map(|e| (*e).to_owned()).collect(),
+        }
+    }
+
+    fn cred_bearer() -> Credencial {
+        Credencial {
+            modo: "bearer",
+            sessao_web: None,
+            escopo_aparelho: None,
+        }
+    }
+
+    #[test]
+    fn servico_gate_exige_bearer_limpo_e_escopo_exato() {
+        assert_eq!(ESCOPO_NAVEGADORES_GATE_LER, "navegadores:gate:ler");
+        let com = ator_servico(&[ESCOPO_NAVEGADORES_GATE_LER]);
+        assert_eq!(credencial_de_servico_gate(&com, &cred_bearer()), Ok(()));
+
+        let com_multi = ator_servico(&[
+            "avisos:emitir",
+            "agentes:limites:ler",
+            "navegadores:gate:ler",
+        ]);
+        assert_eq!(
+            credencial_de_servico_gate(&com_multi, &cred_bearer()),
+            Ok(())
+        );
+
+        for modo in [
+            "cookie",
+            "proxy",
+            "nenhum",
+            "Bearer",
+            crate::m1_push::MODO_AVISOS,
+            crate::m1_aparelhos::MODO_DPOP,
+        ] {
+            let cred = Credencial {
+                modo,
+                sessao_web: None,
+                escopo_aparelho: None,
+            };
+            assert_eq!(
+                credencial_de_servico_gate(&com, &cred),
+                Err(RecusaGateServico::CredencialNaoAceita),
+                "modo {modo}"
+            );
+        }
+
+        let com_aparelho = Credencial {
+            modo: "bearer",
+            sessao_web: None,
+            escopo_aparelho: Some("leitura".to_owned()),
+        };
+        assert_eq!(
+            credencial_de_servico_gate(&com, &com_aparelho),
+            Err(RecusaGateServico::CredencialNaoAceita)
+        );
+
+        let com_sessao = Credencial {
+            modo: "bearer",
+            sessao_web: Some("resumo".to_owned()),
+            escopo_aparelho: None,
+        };
+        assert_eq!(
+            credencial_de_servico_gate(&com, &com_sessao),
+            Err(RecusaGateServico::CredencialNaoAceita)
+        );
+
+        let sem: [&[&str]; 8] = [
+            &[],
+            &["avisos:emitir"],
+            &["agentes:limites:ler"],
+            &["avisos:emitir", "agentes:limites:ler"],
+            &["navegadores:gate:*"],
+            &["navegadores:gate:ler:tudo"],
+            &["navegadores:gate:le"],
+            &["NAVEGADORES:GATE:LER"],
+        ];
+        for escopos in sem {
+            assert_eq!(
+                credencial_de_servico_gate(&ator_servico(escopos), &cred_bearer()),
+                Err(RecusaGateServico::SemEscopo),
+                "escopos {escopos:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn conta_dona_gate_exige_ativa_completa_e_email() {
+        assert_eq!(
+            conta_dona_gate(Some(("ana@exemplo.invalid", "completo", "ativa"))),
+            Ok("ana@exemplo.invalid".to_owned())
+        );
+        assert_eq!(
+            conta_dona_gate(Some(("so@exemplo.invalid", "so_apps", "ativa"))),
+            Err(RecusaGateServico::ContaDonaSoApps)
+        );
+        assert_eq!(
+            conta_dona_gate(Some(("ana@exemplo.invalid", "completo", "suspensa"))),
+            Err(RecusaGateServico::ContaDonaInativa)
+        );
+        assert_eq!(
+            conta_dona_gate(Some(("so@exemplo.invalid", "so_apps", "suspensa"))),
+            Err(RecusaGateServico::ContaDonaInativa)
+        );
+        assert_eq!(
+            conta_dona_gate(Some(("   ", "completo", "ativa"))),
+            Err(RecusaGateServico::ContaDonaInativa)
+        );
+        assert_eq!(conta_dona_gate(None), Err(RecusaGateServico::ContaDonaInativa));
+    }
 }
