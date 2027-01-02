@@ -16,6 +16,7 @@
 //!   isolamento estrito `S-22`/`S-23`/`C-B2` (dono + nó autorizado + área autorizada).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Mutex;
 
 use nucleo_arquivos_eventos::tarefas::{ListaTarefas, Tarefa, id_tarefa_valido};
 use nucleo_equipe::benchmarks::{catalogo_modelos_curado, normalizar_id_modelo};
@@ -1586,6 +1587,124 @@ struct ItemRow {
 
 const MAX_PROFUNDIDADE_CONVERSA_GASTO: i64 = 32;
 const TAMANHO_LOTE_SQL_GASTO: usize = 400;
+const MAX_ENTRADAS_CACHE_SESSAO_GASTO: usize = 2_048;
+
+#[derive(Debug, Clone)]
+struct EntradaSessaoGastoCache {
+    atualizado_em: i64,
+    gasto_rev: i64,
+    dono_sessao: String,
+    no_efetivo: String,
+    area_json: Option<String>,
+    pasta_json: Option<String>,
+    sessao_mae: Option<String>,
+    estado: EstadoGastoSessao,
+    ultimo_acesso_ms: i64,
+}
+
+/// Cache leve em memória por `sessao_id` para o enriquecimento de `GET /api/orq/estado`.
+///
+/// Evita reler e parsear dezenas de megabytes de `servico_sessoes.dados_json` (~33 KB/sessão ×
+/// ~400 sessões) a cada atualização: guarda apenas o `EstadoGastoSessao` (~1,7 KB) e metadados
+/// mínimos de visibilidade/árvore, invalidados por `servico_sessoes_gasto_rev.rev` (migração 127)
+/// ou `atualizado_em`.
+#[derive(Debug, Default)]
+pub struct CacheGastoSessoes {
+    entradas: Mutex<HashMap<String, EntradaSessaoGastoCache>>,
+}
+
+impl CacheGastoSessoes {
+    pub fn novo() -> Self {
+        Self::default()
+    }
+
+    fn obter(
+        &self,
+        sid: &str,
+        dono: &str,
+        atualizado_em: i64,
+        gasto_rev: i64,
+        agora_s: i64,
+        agora_ms: i64,
+    ) -> Option<EntradaSessaoGastoCache> {
+        // Com `gasto_rev > 0` (trigger 127 ativo), a revisão é estritamente monotônica por mutação
+        // de gasto/metadados — segura mesmo dentro do mesmo segundo. Sem linha no índice (`rev == 0`,
+        // sessão antiga pré-127 nunca mais alterada), exige guarda de 1 s sobre `atualizado_em`.
+        // `gasto_rev < 0` indica fallback sem tabela `servico_sessoes_gasto_rev` (não usa cache).
+        if gasto_rev < 0 || (gasto_rev == 0 && atualizado_em >= agora_s - 1) {
+            return None;
+        }
+        let mut mapa = self.entradas.lock().unwrap_or_else(|e| e.into_inner());
+        let ent = mapa.get_mut(sid)?;
+        let valido = ent.dono_sessao == dono
+            && ent.gasto_rev == gasto_rev
+            && (gasto_rev > 0 || ent.atualizado_em == atualizado_em);
+        if valido {
+            ent.ultimo_acesso_ms = agora_ms;
+            Some(ent.clone())
+        } else {
+            None
+        }
+    }
+
+    fn guardar(&self, sid: String, ent: EntradaSessaoGastoCache) {
+        if ent.gasto_rev < 0 {
+            return;
+        }
+        let mut mapa = self.entradas.lock().unwrap_or_else(|e| e.into_inner());
+        if mapa.len() >= MAX_ENTRADAS_CACHE_SESSAO_GASTO && !mapa.contains_key(&sid) {
+            if let Some(antiga) = mapa
+                .iter()
+                .min_by_key(|(_, v)| v.ultimo_acesso_ms)
+                .map(|(k, _)| k.clone())
+            {
+                mapa.remove(&antiga);
+            }
+        }
+        mapa.insert(sid, ent);
+    }
+}
+
+fn sessao_resumo_visivel_na_area(
+    srv: &Srv,
+    pessoa_casca: &str,
+    area_id: &str,
+    dono_sessao: &str,
+    no_efetivo: &str,
+    area_json: Option<&str>,
+    pasta_json: Option<&str>,
+    nos_ok: &HashMap<String, bool>,
+) -> bool {
+    if dono_sessao != pessoa_casca {
+        return false;
+    }
+    if no_efetivo.is_empty() || !nos_ok.get(no_efetivo).copied().unwrap_or(false) {
+        return false;
+    }
+    let area_s = match area_json.map(str::trim).filter(|x| !x.is_empty()) {
+        Some(a) => a.to_owned(),
+        None => {
+            if let Some(n) = srv.nucleo() {
+                let mut obj = serde_json::Map::new();
+                if let Some(p) = pasta_json {
+                    obj.insert("pasta".to_owned(), Value::String(p.to_owned()));
+                }
+                n.areas_srv.area_da_sessao_sync(&Value::Object(obj))
+            } else {
+                String::new()
+            }
+        }
+    };
+    if let Some(n) = srv.nucleo()
+        && !n.areas_srv.eh_membro_sync(pessoa_casca, &area_s)
+    {
+        return false;
+    }
+    if !area_id.is_empty() && !area_s.is_empty() && area_s != area_id {
+        return false;
+    }
+    true
+}
 
 async fn carregar_nos_permitidos(
     pool: &SqlitePool,
@@ -1856,8 +1975,9 @@ impl IndiceOrqArea {
     }
 
     /// Versão enxuta para `GET /api/orq/estado`: carrega apenas as conversas realmente presentes
-    /// na resposta (e suas sub-conversas via `mae_id`) e as sessões ligadas a elas (e descendentes
-    /// via `servico_sessoes_filhas`), sem ler `itens` nem varrer todas as conversas/sessões.
+    /// na resposta (e suas sub-conversas via `mae_id`) e os metadados de gasto das sessões ligadas
+    /// a elas (e descendentes via `servico_sessoes_filhas`), usando `cache_sessoes` por
+    /// `(sessao_id, gasto_rev)` e `json_extract` direcionado para nunca ler 20–30 MB de `dados_json`.
     async fn carregar_para_conversas(
         srv: &Srv,
         pool: &SqlitePool,
@@ -1865,6 +1985,7 @@ impl IndiceOrqArea {
         email: &str,
         area_id: &str,
         cids_raiz: &[i64],
+        cache_sessoes: Option<&CacheGastoSessoes>,
     ) -> Self {
         let mut conversas = HashMap::new();
         let mut filhas_conversa: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -1950,16 +2071,18 @@ impl IndiceOrqArea {
 
         let sids_vec: Vec<String> = sids_raiz.into_iter().collect();
         let mut vistas_sid: HashSet<String> = HashSet::new();
-        let mut brutas: Vec<(String, String, Value)> = Vec::new();
+        let mut metadados: Vec<(String, String, i64, i64)> = Vec::new();
         let mut arestas_filhas: Vec<(String, String)> = Vec::new();
         let max_prof = i64::from(MAX_PROFUNDIDADE);
 
+        // Passo 1: expande a árvore de sessões lendo apenas colunas escalares (zero `dados_json`).
+        let mut tem_tabela_gasto_rev = true;
         for lote in sids_vec.chunks(TAMANHO_LOTE_SQL_GASTO) {
             let ph = (0..lote.len())
                 .map(|i| format!("?{}", i + 2))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let sql_ses = format!(
+            let sql_com_rev = format!(
                 "WITH RECURSIVE ses_arvore(sid, prof) AS ( \
                    SELECT sessao_id, 0 FROM servico_sessoes \
                    WHERE dono_sessao = ?1 AND sessao_id IN ({ph}) \
@@ -1969,30 +2092,281 @@ impl IndiceOrqArea {
                    JOIN ses_arvore a ON f.mae_sessao = a.sid \
                    WHERE a.prof < {max_prof} \
                  ) \
-                 SELECT DISTINCT s.sessao_id, s.no_id, s.dados_json \
+                 SELECT DISTINCT s.sessao_id, s.no_id, s.atualizado_em, \
+                        COALESCE(r.rev, 0) AS gasto_rev \
                  FROM servico_sessoes s \
                  JOIN ses_arvore a ON s.sessao_id = a.sid \
+                 LEFT JOIN servico_sessoes_gasto_rev r ON r.sessao_id = s.sessao_id \
                  WHERE s.dono_sessao = ?1"
             );
-            let mut q = sqlx::query(&sql_ses).bind(pessoa_casca);
-            for sid in lote {
-                q = q.bind(sid);
+            let rows_opt = if tem_tabela_gasto_rev {
+                let mut q = sqlx::query(&sql_com_rev).bind(pessoa_casca);
+                for sid in lote {
+                    q = q.bind(sid);
+                }
+                match q.fetch_all(pool).await {
+                    Ok(rows) => Some((rows, true)),
+                    Err(_) => {
+                        tem_tabela_gasto_rev = false;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let (rows, usou_rev) = match rows_opt {
+                Some(pair) => pair,
+                None => {
+                    let sql_sem_rev = format!(
+                        "WITH RECURSIVE ses_arvore(sid, prof) AS ( \
+                           SELECT sessao_id, 0 FROM servico_sessoes \
+                           WHERE dono_sessao = ?1 AND sessao_id IN ({ph}) \
+                           UNION \
+                           SELECT f.filha_sessao, a.prof + 1 \
+                           FROM servico_sessoes_filhas f \
+                           JOIN ses_arvore a ON f.mae_sessao = a.sid \
+                           WHERE a.prof < {max_prof} \
+                         ) \
+                         SELECT DISTINCT s.sessao_id, s.no_id, s.atualizado_em \
+                         FROM servico_sessoes s \
+                         JOIN ses_arvore a ON s.sessao_id = a.sid \
+                         WHERE s.dono_sessao = ?1"
+                    );
+                    let mut q = sqlx::query(&sql_sem_rev).bind(pessoa_casca);
+                    for sid in lote {
+                        q = q.bind(sid);
+                    }
+                    match q.fetch_all(pool).await {
+                        Ok(r) => (r, false),
+                        Err(_) => continue,
+                    }
+                }
+            };
+            for r in rows {
+                let Ok(sid) = r.try_get::<String, _>("sessao_id") else {
+                    continue;
+                };
+                if !vistas_sid.insert(sid.clone()) {
+                    continue;
+                }
+                let no_id: String = r.try_get("no_id").unwrap_or_default();
+                let atu: i64 = r.try_get("atualizado_em").unwrap_or(0);
+                let rev: i64 = if usou_rev {
+                    r.try_get("gasto_rev").unwrap_or(0)
+                } else {
+                    -1
+                };
+                metadados.push((sid, no_id, atu, rev));
             }
-            if let Ok(rows) = q.fetch_all(pool).await {
-                for r in rows {
-                    let Ok(sid) = r.try_get::<String, _>("sessao_id") else {
-                        continue;
-                    };
-                    if !vistas_sid.insert(sid.clone()) {
-                        continue;
+        }
+
+        if metadados.is_empty() {
+            return Self {
+                sessoes: HashMap::new(),
+                estados: HashMap::new(),
+                filhas_sessao: HashMap::new(),
+                conversas,
+                filhas_conversa,
+                itens: HashMap::new(),
+                semanal_20x: None,
+            };
+        }
+
+        let agora_s = crate::util::agora_unix();
+        let agora_ms = agora_s.saturating_mul(1_000);
+        let mut prontas: Vec<(String, EntradaSessaoGastoCache)> =
+            Vec::with_capacity(metadados.len());
+        let mut faltam_sids: Vec<(String, i64)> = Vec::new();
+
+        for (sid, _no_id, atu, rev) in metadados {
+            if let Some(cache) = cache_sessoes
+                && let Some(hit) = cache.obter(&sid, pessoa_casca, atu, rev, agora_s, agora_ms)
+            {
+                prontas.push((sid, hit));
+            } else {
+                faltam_sids.push((sid, rev));
+            }
+        }
+
+        // Passo 2: busca apenas as sessões ausentes/alteradas, projetando só os campos usados
+        // (`gasto_estado` tem ~1,7 KB vs ~33 KB de `dados_json`).
+        let mut pendentes_recomp: Vec<(
+            String,
+            String,
+            i64,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = Vec::new();
+        if !faltam_sids.is_empty() {
+            let rev_por_sid: HashMap<String, i64> = faltam_sids.iter().cloned().collect();
+            let lista_sids: Vec<String> = faltam_sids.into_iter().map(|(s, _)| s).collect();
+            for lote in lista_sids.chunks(TAMANHO_LOTE_SQL_GASTO) {
+                let ph = (0..lote.len())
+                    .map(|i| format!("?{}", i + 2))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql_proj = format!(
+                    "SELECT sessao_id, no_id, atualizado_em, \
+                            json_extract(dados_json, '$.dono_sessao') AS dono_json, \
+                            json_extract(dados_json, '$.no') AS no_json, \
+                            json_extract(dados_json, '$.area') AS area_json, \
+                            json_extract(dados_json, '$.pasta') AS pasta_json, \
+                            json_extract(dados_json, '$.sessao_mae') AS sessao_mae, \
+                            json_extract(dados_json, '$.tarefa_id') AS tarefa_id, \
+                            json_extract(dados_json, '$.gasto_estado') AS gasto_estado_json, \
+                            CASE WHEN json_extract(dados_json, '$.gasto_estado') IS NULL \
+                                  AND json_extract(dados_json, '$.ultimo_turno_fim') IS NOT NULL \
+                                 THEN dados_json ELSE NULL END AS dados_fallback \
+                     FROM servico_sessoes \
+                     WHERE dono_sessao = ?1 AND sessao_id IN ({ph})"
+                );
+                let mut q = sqlx::query(&sql_proj).bind(pessoa_casca);
+                for sid in lote {
+                    q = q.bind(sid);
+                }
+                if let Ok(rows) = q.fetch_all(pool).await {
+                    for r in rows {
+                        let Ok(sid) = r.try_get::<String, _>("sessao_id") else {
+                            continue;
+                        };
+                        let atu: i64 = r.try_get("atualizado_em").unwrap_or(0);
+                        let rev = rev_por_sid.get(&sid).copied().unwrap_or(-1);
+                        let dono_json: String = r
+                            .try_get::<Option<String>, _>("dono_json")
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                        let no_json: String = r
+                            .try_get::<Option<String>, _>("no_json")
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default();
+                        let no_efetivo = no_json;
+                        let area_json: Option<String> =
+                            r.try_get::<Option<String>, _>("area_json").ok().flatten();
+                        let pasta_json: Option<String> =
+                            r.try_get::<Option<String>, _>("pasta_json").ok().flatten();
+                        let sessao_mae: Option<String> = r
+                            .try_get::<Option<String>, _>("sessao_mae")
+                            .ok()
+                            .flatten()
+                            .filter(|s| !s.is_empty() && s != &sid);
+                        let tarefa_id: Option<String> =
+                            r.try_get::<Option<String>, _>("tarefa_id").ok().flatten();
+                        let gasto_raw: Option<String> = r
+                            .try_get::<Option<String>, _>("gasto_estado_json")
+                            .ok()
+                            .flatten();
+                        let dados_fallback: Option<String> = r
+                            .try_get::<Option<String>, _>("dados_fallback")
+                            .ok()
+                            .flatten();
+
+                        let mut st = gasto_raw
+                            .as_deref()
+                            .and_then(|g| serde_json::from_str::<EstadoGastoSessao>(g).ok())
+                            .unwrap_or_else(|| {
+                                let mut novo = EstadoGastoSessao {
+                                    versao: VERSAO_GASTO_ESTADO,
+                                    ..EstadoGastoSessao::default()
+                                };
+                                if let Some(ref tid) = tarefa_id {
+                                    registrar_tarefa_tocada(&mut novo, tid);
+                                }
+                                novo
+                            });
+
+                        let precisa_tabela = st.acum.turnos_sem_preco > 0
+                            || (gasto_raw.is_none()
+                                && !st.acum.tem_dados()
+                                && dados_fallback.is_some());
+                        if precisa_tabela {
+                            pendentes_recomp.push((
+                                sid,
+                                dono_json,
+                                atu,
+                                rev,
+                                Some(no_efetivo),
+                                area_json,
+                                pasta_json,
+                                sessao_mae,
+                            ));
+                            continue;
+                        }
+                        let _ = &mut st;
+                        let ent = EntradaSessaoGastoCache {
+                            atualizado_em: atu,
+                            gasto_rev: rev,
+                            dono_sessao: dono_json,
+                            no_efetivo,
+                            area_json,
+                            pasta_json,
+                            sessao_mae,
+                            estado: st,
+                            ultimo_acesso_ms: agora_ms,
+                        };
+                        if let Some(cache) = cache_sessoes {
+                            cache.guardar(sid.clone(), ent.clone());
+                        }
+                        prontas.push((sid, ent));
                     }
-                    let no_id: String = r.try_get("no_id").unwrap_or_default();
-                    let Ok(raw) = r.try_get::<String, _>("dados_json") else {
-                        continue;
-                    };
-                    if let Ok(s) = serde_json::from_str::<Value>(&raw) {
-                        brutas.push((sid, no_id, s));
+                }
+            }
+        }
+
+        // Caso raro (sessão legada sem `gasto_estado` ou com `turnos_sem_preco > 0`): lê `dados_json`
+        // apenas dessa sessão e recomputa com `TabelaPrecos` sem guardar no cache por sessão.
+        if !pendentes_recomp.is_empty() {
+            let tabela = TabelaPrecos::carregar_do_banco(pool).await;
+            let sids_rec: Vec<String> = pendentes_recomp.iter().map(|x| x.0.clone()).collect();
+            let mut raw_por_sid: HashMap<String, Value> = HashMap::new();
+            for lote in sids_rec.chunks(TAMANHO_LOTE_SQL_GASTO) {
+                let ph = (0..lote.len())
+                    .map(|i| format!("?{}", i + 2))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql_raw = format!(
+                    "SELECT sessao_id, dados_json FROM servico_sessoes \
+                     WHERE dono_sessao = ?1 AND sessao_id IN ({ph})"
+                );
+                let mut q = sqlx::query(&sql_raw).bind(pessoa_casca);
+                for sid in lote {
+                    q = q.bind(sid);
+                }
+                if let Ok(rows) = q.fetch_all(pool).await {
+                    for r in rows {
+                        if let (Ok(sid), Ok(raw)) = (
+                            r.try_get::<String, _>("sessao_id"),
+                            r.try_get::<String, _>("dados_json"),
+                        ) && let Ok(v) = serde_json::from_str::<Value>(&raw)
+                        {
+                            raw_por_sid.insert(sid, v);
+                        }
                     }
+                }
+            }
+            for (sid, dono_json, atu, rev, no_ef_opt, area_json, pasta_json, sessao_mae) in
+                pendentes_recomp
+            {
+                if let Some(val_s) = raw_por_sid.get(&sid) {
+                    let st = recomputar_com_tabela(val_s, &tabela);
+                    prontas.push((
+                        sid,
+                        EntradaSessaoGastoCache {
+                            atualizado_em: atu,
+                            gasto_rev: rev,
+                            dono_sessao: dono_json,
+                            no_efetivo: no_ef_opt.unwrap_or_default(),
+                            area_json,
+                            pasta_json,
+                            sessao_mae,
+                            estado: st,
+                            ultimo_acesso_ms: agora_ms,
+                        },
+                    ));
                 }
             }
         }
@@ -2028,8 +2402,43 @@ impl IndiceOrqArea {
             }
         }
 
-        let (sessoes, estados, mut filhas_sessao) =
-            finalizar_sessoes_carregadas(srv, pool, pessoa_casca, area_id, brutas).await;
+        let mut no_ids = BTreeSet::new();
+        for (_, ent) in &prontas {
+            if !ent.no_efetivo.is_empty() {
+                no_ids.insert(ent.no_efetivo.clone());
+            }
+        }
+        let nos_ok = carregar_nos_permitidos(pool, pessoa_casca, &no_ids).await;
+
+        let mut sessoes = HashMap::with_capacity(prontas.len());
+        let mut estados = HashMap::with_capacity(prontas.len());
+        let mut filhas_sessao: HashMap<String, Vec<String>> = HashMap::new();
+        for (sid, ent) in prontas {
+            if !sessao_resumo_visivel_na_area(
+                srv,
+                pessoa_casca,
+                area_id,
+                &ent.dono_sessao,
+                &ent.no_efetivo,
+                ent.area_json.as_deref(),
+                ent.pasta_json.as_deref(),
+                &nos_ok,
+            ) {
+                continue;
+            }
+            if let Some(mae) = ent.sessao_mae
+                && !mae.is_empty()
+                && mae != sid
+            {
+                let ent_f = filhas_sessao.entry(mae).or_default();
+                if !ent_f.iter().any(|x| x == &sid) {
+                    ent_f.push(sid.clone());
+                }
+            }
+            sessoes.insert(sid.clone(), Value::Null);
+            estados.insert(sid, ent.estado);
+        }
+
         for (m, f) in arestas_filhas {
             if sessoes.contains_key(&f) {
                 let ent = filhas_sessao.entry(m).or_default();
@@ -2546,6 +2955,19 @@ pub async fn enriquecer_estado_orq_json(
     area_id: &str,
     val: &mut Value,
 ) {
+    enriquecer_estado_orq_json_com_cache(srv, pool, pessoa_casca, email, area_id, val, None).await;
+}
+
+/// Versão com cache por sessão (`CacheGastoSessoes`) para o caminho quente de `GET /api/orq/estado`.
+pub async fn enriquecer_estado_orq_json_com_cache(
+    srv: &Srv,
+    pool: &SqlitePool,
+    pessoa_casca: &str,
+    email: &str,
+    area_id: &str,
+    val: &mut Value,
+    cache_sessoes: Option<&CacheGastoSessoes>,
+) {
     let mut cids = BTreeSet::new();
     for chave in [
         "conversas",
@@ -2582,9 +3004,16 @@ pub async fn enriquecer_estado_orq_json(
     }
 
     let cids_vec: Vec<i64> = cids.into_iter().collect();
-    let idx =
-        IndiceOrqArea::carregar_para_conversas(srv, pool, pessoa_casca, email, area_id, &cids_vec)
-            .await;
+    let idx = IndiceOrqArea::carregar_para_conversas(
+        srv,
+        pool,
+        pessoa_casca,
+        email,
+        area_id,
+        &cids_vec,
+        cache_sessoes,
+    )
+    .await;
     if idx.sessoes.is_empty() {
         return;
     }

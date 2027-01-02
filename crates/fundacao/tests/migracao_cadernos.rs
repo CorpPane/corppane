@@ -181,11 +181,17 @@ async fn instalacao_nova_chega_na_versao_oficial_com_sementes() -> Res {
     // do Service Token Cloudflare Access no cofre em `servidores_ssh`, a 121 do motivo `'freio'`
     // em `agenda_itens.suspensa_por`, a 122 das redefinições de limite, a 123 do roteador de apps,
     // a 124 dos campos declarados no cofre, a 125 dos provedores externos de proxies (Proxy-Seller)
-    // e a 126 da troca inline de agente/modelo (`thread_estado`/`thread_sessoes`), última do núcleo.
+    // e a 126 da troca inline de agente/modelo (`thread_estado`/`thread_sessoes`), e a 127 da
+    // revisão semântica + índices de `GET /api/orq/estado` (`orq_estado_rev`), última do núcleo.
     assert_eq!(
         VERSAO_ESQUEMA_NUCLEO,
-        nucleo_fundacao::esquema::VERSAO_MIGRACAO_TROCA_INLINE_NUCLEO
+        nucleo_fundacao::esquema::VERSAO_MIGRACAO_ORQ_ESTADO_REV_NUCLEO
     );
+    const {
+        assert!(
+            nucleo_fundacao::esquema::VERSAO_MIGRACAO_TROCA_INLINE_NUCLEO < VERSAO_ESQUEMA_NUCLEO
+        )
+    };
     const {
         assert!(
             nucleo_fundacao::esquema::VERSAO_MIGRACAO_PROXIES_PROVEDORES_NUCLEO
@@ -212,9 +218,7 @@ async fn instalacao_nova_chega_na_versao_oficial_com_sementes() -> Res {
         )
     };
     const {
-        assert!(
-            nucleo_fundacao::esquema::VERSAO_MIGRACAO_ADMIN_CHAT_NUCLEO < VERSAO_ESQUEMA_NUCLEO
-        )
+        assert!(nucleo_fundacao::esquema::VERSAO_MIGRACAO_ADMIN_CHAT_NUCLEO < VERSAO_ESQUEMA_NUCLEO)
     };
     const {
         assert!(
@@ -4876,10 +4880,11 @@ async fn migracao_016_indices_eventos_consumo_evitam_full_scan() -> Res {
     assert_eq!(ler_versao_esquema(p).await?, VERSAO_ESQUEMA_EVENTOS);
 
     let plano = |sql: &'static str| async move {
-        let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
-            .fetch_all(p)
-            .await
-            .unwrap();
+        let rows: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .fetch_all(p)
+                .await
+                .unwrap();
         rows.into_iter()
             .map(|(_, _, _, det)| det)
             .collect::<Vec<_>>()
@@ -4904,7 +4909,8 @@ async fn migracao_016_indices_eventos_consumo_evitam_full_scan() -> Res {
     )
     .await;
     assert!(
-        p_ev.contains("idx_ev_consumo_sessao_ev_cheio") || p_ev.contains("idx_ev_consumo_sessao_ev"),
+        p_ev.contains("idx_ev_consumo_sessao_ev_cheio")
+            || p_ev.contains("idx_ev_consumo_sessao_ev"),
         "esperava índice por sessao_id+evento_id, veio: {p_ev}"
     );
 
@@ -4932,12 +4938,8 @@ async fn migracao_120_adiciona_cf_access_token_em_servidores_ssh_preservando_exi
         .copied()
         .filter(|m| m.versao <= nucleo_fundacao::esquema::VERSAO_MIGRACAO_S24_SEM_LIMITE_NUCLEO)
         .collect();
-    let b119 = abrir_banco_com_migracoes(
-        caminho_nucleo.to_str().ok_or("caminho")?,
-        2,
-        &ate_119,
-    )
-    .await?;
+    let b119 =
+        abrir_banco_com_migracoes(caminho_nucleo.to_str().ok_or("caminho")?, 2, &ate_119).await?;
     assert_eq!(
         ler_versao_esquema(&b119.pool).await?,
         nucleo_fundacao::esquema::VERSAO_MIGRACAO_S24_SEM_LIMITE_NUCLEO
@@ -5010,7 +5012,11 @@ async fn migracao_120_adiciona_cf_access_token_em_servidores_ssh_preservando_exi
     .await
     .err()
     .ok_or("gatilho 120 deveria bloquear transporte != cloudflared_access")?;
-    assert!(err_trg.to_string().contains("servidor.cf_access_token_so_cloudflared"));
+    assert!(
+        err_trg
+            .to_string()
+            .contains("servidor.cf_access_token_so_cloudflared")
+    );
 
     Ok(())
 }
