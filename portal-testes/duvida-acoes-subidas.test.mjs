@@ -354,4 +354,60 @@ describe('Ações executáveis inline nas dúvidas (subidas e lotes)', () => {
     ]);
     limparEstado();
   });
+
+  test('#103581: opções mistas (Aprovar N3 + pausar Worker), ações opostas (ligar+pausar) e alvos não-rotina não viram rotina_pausar automático', () => {
+    limparEstado();
+    estado.eu = { pessoa: 'leo', papel: 'administrador', tipo_ator: 'pessoa' };
+    const duv103581 = {
+      id: 103581,
+      pergunta: [
+        'Rotinas — exige Passkey N3 em Agenda › aprovar em lote:',
+        '6 prioritárias: so-vigia-saude, so-latencia, so-latencia-diario, orquestrador-backup-r2, crawlseo-backup, so-nota-backup-confere.',
+        '+10 ativas em 31/12: so-fiscal-subidas, limpa-disco-vps, so-seguranca-ronda, so-vigia-feed, so-crawlseo-analisar, crawlseo-sync-gsc, so-actions-cota, so-produtos-fetch, so-wiki-coletor, so-wiki-lint-semanal.',
+        'Bot de cupom Amazon (Worker 32a7f877): 97,8% bloqueadas.',
+      ].join('\n'),
+      opcoes: [
+        'Aprovar N3 (6 prioritárias + 10 ativas de 31/12) e pausar/aposentar o Worker amazon-cupom-bot',
+        'Pausar o Worker amazon-cupom-bot',
+        'Pausar amazon-cupom-bot',
+        'Worker amazon-cupom-bot: pausar',
+        'Desligar a rotina so-vigia-saude e pausar o Worker amazon-cupom-bot',
+        'Ligar so-vigia-saude e pausar so-latencia',
+        'Aprovar N3 as 6 prioritárias e pausar as 9 encerradas',
+        'Pausar e remover a rotina so-latencia',
+        'Pausar só a rotina so-latencia',
+      ],
+    };
+
+    for (let i = 0; i < 8; i++) {
+      assert.equal(
+        resolverPlanoOpcaoDuvida(duv103581, duv103581.opcoes[i]),
+        null,
+        `opção [${i}] "${duv103581.opcoes[i]}" não pode virar execução automática de rotina`,
+      );
+    }
+
+    // Opção simples e inequívoca de pausar uma rotina específica da pergunta continua funcionando
+    const pValida = resolverPlanoOpcaoDuvida(duv103581, duv103581.opcoes[8]);
+    assert.ok(pValida, 'pausar rotina específica sem conflito continua executável');
+    assert.equal(pValida.acao, 'rotina_pausar');
+    assert.deepEqual(pValida.itens.map((x) => x.slug), ['so-latencia']);
+
+    // Cron de Worker citado na pergunta com menção a outra rotina não deve virar rotina_editar
+    const duvCronWorker = {
+      id: 103599,
+      pergunta: 'Rotina so-vigia-saude ok. Worker amazon-cupom-bot roda em */5 * * * *.',
+      opcoes: [
+        'Alterar o cron do Worker amazon-cupom-bot para */15 * * * *',
+        'Alterar o cron da rotina so-vigia-saude para */30 * * * *',
+      ],
+    };
+    assert.equal(resolverPlanoOpcaoDuvida(duvCronWorker, duvCronWorker.opcoes[0]), null);
+    const pCronValido = resolverPlanoOpcaoDuvida(duvCronWorker, duvCronWorker.opcoes[1]);
+    assert.ok(pCronValido);
+    assert.equal(pCronValido.acao, 'rotina_editar');
+    assert.equal(pCronValido.itens[0].slug, 'so-vigia-saude');
+    assert.equal(pCronValido.itens[0].cron, '*/30 * * * *');
+    limparEstado();
+  });
 });

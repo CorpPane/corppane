@@ -79,13 +79,21 @@ function textoOpcaoNegativa(norm) {
   return /\b(deixa|deixar|antes|investigar|nao\b|cancelar|manter|depois|aguardar|esperar|pausar|segurar)\b/.test(norm);
 }
 
+const RE_VERBO_PAUSAR_ROTINA = /\b(pausei|pausar|desliguei|desligar)\b/;
+const RE_VERBO_LIGAR_ROTINA = /\b(liguei|ligar|retomei|retomar|reativei|reativar)\b/;
+const RE_VERBO_ACAO_NAO_ROTINA = /\b(?:pausei|pausar|desliguei|desligar|liguei|ligar|retomei|retomar|reativei|reativar|atualizei|atualizar|troquei|trocar|mudei|mudar|alterei|alterar)(?:\s*\/\s*[a-z]+)?\s+(?:(?:so|apenas|todos?|todas?)\s+)?(?:(?:os?|as?|esses?|essas?|estes?|estas?|uns?|umas?)\s+)?(?:\d+\s+)?(?:workers?|bots?|cloudflare|wrangler|containers?|docker|apps?|servicos?|systemd|timers?|campanhas?|anuncios?|contas?|servidores?|prox(?:y|ies)|plugins?|sites?|webhooks?|filas?|entregas?|lotes?|deploys?|workflows?|daemons?|processos?)\b/;
+const RE_ALVO_EXTERNO_OPCAO = /\b(workers?|cloudflare|wrangler|containers?|docker|campanhas?|anuncios?|systemd)\b/;
+const RE_ESCOPO_ROTINA_OPCAO = /\b(rotina|rotinas|agenda|agendados|scripts?|so-[a-z0-9-]+)\b/;
+const RE_SLUG_ALVO_DIRETO_OPCAO = /\b(?:pausei|pausar|desliguei|desligar|liguei|ligar|retomei|retomar|reativei|reativar)(?:\s*\/\s*[a-z]+)?\s+(?:(?:so|apenas)\s+)?(?:(?:o|a|os|as|esse|essa|este|esta)\s+)?`?([a-z][a-z0-9]*(?:-[a-z0-9]+)+)`?(?![./\\\w-])/gi;
+const RE_SUFIXO_SLUG_NAO_ROTINA = /-(?:worker|bot|app|service|timer|api|mcp|site|proxy)$/;
+
 function textoOpcaoNegativaRotina(norm) {
   if (/\b(deixa|deixar|mudei\s+de\s+ideia|nao\b|cancelar|antes|investigar|aguardar|esperar|segurar)\b/.test(norm)) {
     return true;
   }
-  // Opção mista que exige trabalho de código/migração além de alternar rotina não deve
-  // fingir execução completa em 1 clique.
-  if (/\b(migrar|implementar|refatorar|reescrever|codar)\b/.test(norm)) {
+  // Opção mista que exige trabalho de código, aprovação N3, remoção/aposentadoria ou deploy
+  // além de alternar rotina não deve fingir execução completa em 1 clique (#103230, #103581).
+  if (/\b(migrar|implementar|refatorar|reescrever|codar|aprovar|aprovei|recusar|recusei|aposentar|aposentei|descomissionar|excluir|deletar|remover|apagar|desinstalar|arquivar|deploy|deployar|publicar)\b/.test(norm)) {
     return true;
   }
   // "Manter como está" é negativa; "(manter só nos timers ...)" acompanhando
@@ -97,6 +105,16 @@ function textoOpcaoNegativaRotina(norm) {
   if (!temAcaoExplicita && /\bmanter\b/.test(norm)) {
     return true;
   }
+  return false;
+}
+
+function acaoApontaParaNaoRotina(normOp) {
+  // Verbo de alternar/editar seguido diretamente por recurso que não é rotina do CorpPane
+  // (ex.: "pausar/aposentar o Worker amazon-cupom-bot", "desligar o container X").
+  if (RE_VERBO_ACAO_NAO_ROTINA.test(normOp)) return true;
+  // Opção que cita infraestrutura externa (Worker, Cloudflare, Docker, campanha, systemd)
+  // sem citar explicitamente rotina/agenda/script não deve acionar rotinas da pergunta.
+  if (RE_ALVO_EXTERNO_OPCAO.test(normOp) && !RE_ESCOPO_ROTINA_OPCAO.test(normOp)) return true;
   return false;
 }
 
@@ -197,6 +215,7 @@ function extrairRefsRotinasDe(pergunta, opTexto) {
   // Primeiro: slugs citados explicitamente na própria opção (subconjunto específico,
   // ex.: "Desliguei só os 2 em alarme (backup-postgres-cruzado e securo-backup)").
   const slugsOp = [];
+  const slugsDesconhecidosOp = [];
   const vistosOp = new Set();
   for (const m of txt(opTexto).matchAll(/(?<![./\\\w-])([a-z][a-z0-9]*(?:-[a-z0-9]+)+)(?![./\\\w-])/gi)) {
     const k = m[1].toLowerCase();
@@ -206,10 +225,26 @@ function extrairRefsRotinasDe(pergunta, opTexto) {
     if (slugsPergSet.size === 0 || slugsPergSet.has(k) || k.startsWith('so-')) {
       vistosOp.add(k);
       slugsOp.push(k);
+    } else {
+      slugsDesconhecidosOp.push(k);
     }
   }
   if (slugsOp.length) {
     return slugsOp.map((slug) => ({ slug, nome: '' }));
+  }
+
+  // Se a opção nomeou explicitamente um slug fora das rotinas da pergunta (ex.: "Pausar amazon-cupom-bot")
+  // como objeto direto do verbo ou com sufixo de recurso externo (-worker/-bot/-app/...),
+  // nunca cair no fallback de agir sobre todas as rotinas citadas na pergunta (#103581).
+  if (slugsDesconhecidosOp.length) {
+    const normOp = normalizarAscii(opTexto);
+    const alvosDiretos = new Set();
+    for (const m of normOp.matchAll(RE_SLUG_ALVO_DIRETO_OPCAO)) {
+      alvosDiretos.add(m[1].toLowerCase());
+    }
+    if (slugsDesconhecidosOp.some((k) => alvosDiretos.has(k) || RE_SUFIXO_SLUG_NAO_ROTINA.test(k))) {
+      return [];
+    }
   }
 
   if (slugsPerg.length) {
@@ -224,11 +259,17 @@ function extrairRefsRotinasDe(pergunta, opTexto) {
 
 function resolverPlanoRotinaDuvida(d, opTexto) {
   const normOp = normalizarAscii(opTexto).trim();
-  if (!normOp || textoOpcaoNegativaRotina(normOp)) return null;
+  if (!normOp || textoOpcaoNegativaRotina(normOp) || acaoApontaParaNaoRotina(normOp)) return null;
   const pergunta = txt(d && (d.pergunta || d.texto || d.titulo));
   const normPerg = normalizarAscii(pergunta);
   const mencionaRotina = /\b(rotina|rotinas|agendados|agenda|cron|scripts?|so-[a-z0-9-]+)\b/.test(`${normPerg} ${normOp}`);
   if (!mencionaRotina) return null;
+
+  const temPausar = RE_VERBO_PAUSAR_ROTINA.test(normOp);
+  const temLigar = RE_VERBO_LIGAR_ROTINA.test(normOp);
+  // Opção com ações opostas na mesma escolha (ex.: "Ligar X e pausar Y") não pode ser
+  // reduzida a um único verbo sobre todos os alvos.
+  if (temPausar && temLigar) return null;
 
   const refs = extrairRefsRotinasDe(pergunta, opTexto);
   if (!refs.length) return null;
@@ -247,14 +288,14 @@ function resolverPlanoRotinaDuvida(d, opTexto) {
     };
   }
 
-  if (/\b(pausei|pausar|desliguei|desligar)\b/.test(normOp)) {
+  if (temPausar) {
     return {
       acao: 'rotina_pausar',
       itens: refs.map(({ slug, nome }) => ({ tipo: 'rotina', id: 0, slug, nome, ligada: false })),
     };
   }
 
-  if (/\b(liguei|ligar|retomei|retomar|reativei|reativar)\b/.test(normOp)) {
+  if (temLigar) {
     return {
       acao: 'rotina_ligar',
       itens: refs.map(({ slug, nome }) => ({ tipo: 'rotina', id: 0, slug, nome, ligada: true })),
